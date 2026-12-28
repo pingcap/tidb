@@ -37,21 +37,6 @@ pub struct PasswordExpiry {
     pub last_changed: i64,
 }
 
-/// The `PASSWORD EXPIRE ...` policy a `CREATE`/`ALTER USER` clause writes.
-/// Mirrors `tidb_ast::AlterUserPasswordExpire` without depending on it, which
-/// keeps the account table a storage layer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PasswordExpireSetting {
-    /// `PASSWORD EXPIRE`: expire the password right now.
-    Now,
-    /// `PASSWORD EXPIRE DEFAULT`: defer to `default_password_lifetime`.
-    Default,
-    /// `PASSWORD EXPIRE NEVER`.
-    Never,
-    /// `PASSWORD EXPIRE INTERVAL n DAY`.
-    Interval(i64),
-}
-
 /// Go's error 3955 (`ErUserAccessDeniedForUserAccountBlockedByPasswordLock`)
 /// with its arguments already resolved, so every path that must report it
 /// renders the identical sentence.

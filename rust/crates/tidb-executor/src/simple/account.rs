@@ -840,7 +840,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     ///
     /// Nothing rejects a self-grant or a cycle: `GRANT r1 TO r1` reports OK
     /// (captured).
-    fn grant_role_stmt(
+    fn execute_grant_role(
         &mut self,
         grant: &tidb_ast::GrantRoleStmt,
     ) -> Result<(), DriverError> {
@@ -854,17 +854,27 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         let grantees = self.resolve_role_grantees(&grant.users, "GRANT ROLE")?;
         for grantee in &grantees {
             for role in &roles {
-                self.mirror_role_edge((&role.0, &role.1), (&grantee.0, &grantee.1), true)?;
+                if !self.user_table_present() {
+                    continue;
+                }
+                self.run_role_write(&format!(
+                    "INSERT IGNORE INTO mysql.role_edges (FROM_HOST, FROM_USER, TO_HOST, TO_USER) VALUES ({},{},{},{})",
+                    sql_str(&role.1),
+                    sql_str(&role.0),
+                    sql_str(&grantee.1),
+                    sql_str(&grantee.0),
+                ))
+                .map_err(|_| cannot_user("GRANT ROLE", format!("{}@{}", grantee.0, grantee.1)))?;
             }
         }
-        Ok(())
+        self.notify_update_privilege(grant.users.iter().map(|user| user.user.clone()).collect())
     }
 
     /// `REVOKE <role> [, ...] FROM <account> [, ...]`. Unlike `GRANT`, a
     /// missing ROLE here reports `ErrCannotUser`/1396 -- backtick-quoted, as
     /// `auth.RoleIdentity.String` prints it -- rather than 3523. Revoking a
     /// role the account never held is a silent no-op (captured).
-    fn revoke_role_stmt(
+    fn execute_revoke_role(
         &mut self,
         revoke: &tidb_ast::RevokeRoleStmt,
     ) -> Result<(), DriverError> {
@@ -874,7 +884,19 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         let grantees = self.resolve_role_grantees(&revoke.users, "REVOKE ROLE")?;
         for grantee in &grantees {
             for role in &roles {
-                self.mirror_role_edge((&role.0, &role.1), (&grantee.0, &grantee.1), false)?;
+                if !self.user_table_present() {
+                    continue;
+                }
+                let (role_user, role_host) = (sql_str(&role.0), sql_str(&role.1));
+                let (user, host) = (sql_str(&grantee.0), sql_str(&grantee.1));
+                self.run_user_table_write(&format!(
+                    "DELETE IGNORE FROM mysql.role_edges WHERE FROM_HOST={role_host} and FROM_USER={role_user} \
+                     and TO_HOST={host} and TO_USER={user}"
+                ))?;
+                self.run_user_table_write(&format!(
+                    "DELETE IGNORE FROM mysql.default_roles WHERE DEFAULT_ROLE_HOST={role_host} and \
+                     DEFAULT_ROLE_USER={role_user} and HOST={host} and USER={user}"
+                ))?;
             }
         }
         // Go drops a revoked role from the CURRENT session's active set in
@@ -886,7 +908,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 Arc::make_mut(&mut self.session_vars_mut().active_roles).retain(|role| !roles.contains(role));
             }
         }
-        Ok(())
+        self.notify_update_privilege(revoke.users.iter().map(|user| user.user.clone()).collect())
     }
 
     /// `SET DEFAULT ROLE <selection> TO <account> [, ...]`: replaces each
@@ -896,7 +918,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     /// `ALL` means every role granted to THAT account, resolved per account.
     /// A named role that the account does not hold reports 3530, the same
     /// gate `SET ROLE` uses.
-    fn set_default_role_stmt(
+    fn execute_set_default_role(
         &mut self,
         set_default: &tidb_ast::SetDefaultRoleStmt,
     ) -> Result<(), DriverError> {
@@ -996,7 +1018,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             };
             self.mirror_default_roles(&account.0, &account.1, roles)?;
         }
-        Ok(())
+        self.notify_update_privilege(set_default.users.iter().map(|user| user.user.clone()).collect())
     }
 
     /// `accounts`, each of which must have a `mysql.user` row as of now (Go
@@ -1115,7 +1137,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     /// (captured: after the rename the new account holds all three scoped
     /// grant lines and the old one reports `ErrNonexistingGrant`), and
     /// reports `ErrCannotUser` for a missing source or an occupied target.
-    fn rename_user_stmt(
+    fn execute_rename_user(
         &mut self,
         pairs: &[tidb_ast::RenameUserPair],
     ) -> Result<(), DriverError> {
@@ -1154,7 +1176,9 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 return Err(failed(&format!("{what} error")));
             }
         }
-        Ok(())
+        self.notify_update_privilege(
+            pairs.iter().flat_map(|pair| [pair.old_user.user.clone(), pair.new_user.user.clone()]).collect(),
+        )
     }
 
     /// Resolves one written account identity, expanding the `CURRENT_USER`
@@ -1188,7 +1212,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     /// NOTHING else: Go does not check that the account is really a role, so
     /// `DROP ROLE` on a plain user and `DROP USER` on a role both succeed
     /// (captured). One row, one delete.
-    fn drop_user_stmt(
+    fn execute_drop_user(
         &mut self,
         is_role: bool,
         if_exists: bool,
@@ -1245,7 +1269,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 .iter()
                 .any(|spec| &spec.user == role && &spec.host == host)
         });
-        Ok(())
+        self.notify_update_privilege(users.iter().map(|user| user.user.clone()).collect())
     }
 
     /// Go's `grant.go` GLOBAL/DATABASE/TABLE privileges and shared REQUIRE
@@ -1401,7 +1425,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 )?;
             }
         }
-        Ok(())
+        self.notify_update_privilege(grant.users.iter().map(|spec| spec.user.user.clone()).collect())
     }
 
     /// `users` with `CURRENT_USER` replaced by the session's own account (Go
@@ -1515,7 +1539,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             check_dynamic_privilege_usage(revoke)?;
             self.revoke_one_user(revoke, &spec.user.user, &spec.user.host)?;
         }
-        Ok(())
+        self.notify_update_privilege(revoke.users.iter().map(|spec| spec.user.user.clone()).collect())
     }
 
     /// Go `RevokeExec.revokeOneUser`.

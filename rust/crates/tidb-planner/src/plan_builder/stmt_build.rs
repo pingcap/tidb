@@ -306,15 +306,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     statement: Some(admin.clone()),
                 }))
             }
-            AdminStmt::CreateProcedure(_) => {
-                // Go `PlanBuilder.Build` has no builder for `ast.ProcedureInfo`
-                // (a plain `stmtNode`, not a `DDLNode`): the statement falls
-                // through to the closing `ErrUnsupportedType`.
-                return Err(PlanError::from(
-                    tidb_plannererrors::ERR_UNSUPPORTED_TYPE
-                        .gen_with_stack("Unsupported type *ast.ProcedureInfo"),
-                ));
-            }
+            // Go `PlanBuilder.Build` has no case for these (`ast.ProcedureInfo`
+            // is a plain `stmtNode`), so its default names the AST node.
+            AdminStmt::CreateProcedure(_) => return Err(unsupported_type("*ast.ProcedureInfo")),
+            AdminStmt::CreateStatistics(_) => return Err(unsupported_type("*ast.CreateStatisticsStmt")),
+            AdminStmt::DropStatistics(_) => return Err(unsupported_type("*ast.DropStatisticsStmt")),
+            AdminStmt::GrantProxy(_) => return Err(unsupported_type("*ast.GrantProxyStmt")),
+            AdminStmt::ServerControl(control) => match &**control {
+                tidb_ast::ServerControlStmt::Shutdown => return self.build_simple(stmt),
+                tidb_ast::ServerControlStmt::Restart => return Err(unsupported_type("*ast.RestartStmt")),
+                tidb_ast::ServerControlStmt::Help(_) => return Err(unsupported_type("*ast.HelpStmt")),
+            },
             AdminStmt::SplitRegion(split) => return self.build_split_region(split),
             AdminStmt::RecommendIndex(recommend) => Plan::RecommendIndex(recommend.clone()),
             AdminStmt::CompactTable(compact) => {
@@ -329,16 +331,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 Plan::CompactTable(compact.clone())
             }
             AdminStmt::Grant(_)
-            | AdminStmt::GrantProxy(_)
             | AdminStmt::GrantRole(_)
             | AdminStmt::Revoke(_)
             | AdminStmt::RevokeRole(_)
             | AdminStmt::Brie(_)
             | AdminStmt::Binlog(_)
             | AdminStmt::Kill(_)
-            | AdminStmt::CreateStatistics(_)
-            | AdminStmt::DropStatistics(_)
-            | AdminStmt::ServerControl(_)
             | AdminStmt::CancelDistributionJob(_)
             | AdminStmt::CalibrateResource(_)
             | AdminStmt::AddQueryWatch(_)
@@ -1845,6 +1843,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             table_denied("REFERENCES", &table),
         ));
     }
+}
+
+/// Go `ErrUnsupportedType.GenWithStack("Unsupported type %T", node)`.
+fn unsupported_type(node: &str) -> PlanError {
+    PlanError::from(tidb_plannererrors::ERR_UNSUPPORTED_TYPE.gen_with_stack(format!("Unsupported type {node}")))
 }
 
 /// Go `Simple{Statement: node}` for a statement with no visit of its own.

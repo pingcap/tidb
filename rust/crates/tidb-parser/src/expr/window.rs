@@ -326,13 +326,7 @@ impl<'sql> Parser<'sql> {
         // references) the outer `SELECT`'s own `ORDER BY` does, via the
         // same `parse_order_list`, confirmed via `godump restore`:
         // `GROUP_CONCAT(a, b ORDER BY 1 DESC, a)`.
-        let order_by = if self.is_kw(kw::ORDER) {
-            self.advance();
-            self.expect_kw(kw::BY)?;
-            self.parse_order_list()?
-        } else {
-            Vec::new()
-        };
+        let order_by = self.parse_order_by_clause()?;
         let separator = if self.is_kw(kw::SEPARATOR) {
             self.advance();
             let t = self.peek().clone();

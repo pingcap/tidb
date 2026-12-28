@@ -1886,13 +1886,7 @@ impl<'sql> Parser<'sql> {
         } else {
             None
         };
-        let order_by = if self.is_kw(kw::ORDER) {
-            self.advance();
-            self.expect_kw(kw::BY)?;
-            self.parse_order_list()?
-        } else {
-            Vec::new()
-        };
+        let order_by = self.parse_order_by_clause()?;
         let limit = self.parse_select_limit()?.map(Box::new);
         Ok(PlanReplayerTarget::SlowQuery {
             where_clause,

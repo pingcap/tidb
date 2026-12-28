@@ -584,17 +584,21 @@ impl<'sql> Parser<'sql> {
         Ok((order_by, limit))
     }
 
+    /// The grammar's `OrderByOptional`.
+    pub(crate) fn parse_order_by_clause(&mut self) -> PResult<Vec<OrderItem>> {
+        if !self.is_kw(kw::ORDER) {
+            return Ok(Vec::new());
+        }
+        self.advance();
+        self.expect_kw(kw::BY)?;
+        self.parse_order_list()
+    }
+
     fn parse_order_limit_maybe_lock(
         &mut self,
         accept_lock: bool,
     ) -> PResult<(Vec<OrderItem>, Option<Limit>, Option<tidb_ast::SelectLock>)> {
-        let order_by = if self.is_kw(kw::ORDER) {
-            self.advance();
-            self.expect_kw(kw::BY)?;
-            self.parse_order_list()?
-        } else {
-            Vec::new()
-        };
+        let order_by = self.parse_order_by_clause()?;
         let limit = self.parse_select_limit()?;
         let lock = if accept_lock && (self.is_kw(kw::FOR) || self.is_kw(kw::LOCK)) {
             Some(self.parse_select_lock()?)

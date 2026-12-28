@@ -1156,37 +1156,6 @@ pub trait UserTableExec: AccountSession {
         })
     }
 
-    /// Go `executeGrantRole` (`INSERT IGNORE INTO mysql.role_edges`) and
-    /// `executeRevokeRole` (the edge and the matching default role).
-    fn mirror_role_edge(
-        &mut self,
-        role: (&str, &str),
-        user: (&str, &str),
-        grant: bool,
-    ) -> Result<(), DriverError> {
-        if !self.user_table_present() {
-            return Ok(());
-        }
-        let (role_user, role_host) = (sql_str(role.0), sql_str(role.1));
-        let (to_user, to_host) = (sql_str(user.0), sql_str(user.1));
-        if grant {
-            return self
-                .run_role_write(&format!(
-                    "INSERT IGNORE INTO mysql.role_edges (FROM_HOST, FROM_USER, TO_HOST, TO_USER) \
-                     VALUES ({role_host},{role_user},{to_host},{to_user})"
-                ))
-                .map_err(|_| super::account::cannot_user("GRANT ROLE", format!("{}@{}", user.0, user.1)));
-        }
-        self.run_user_table_write(&format!(
-            "DELETE IGNORE FROM mysql.role_edges WHERE FROM_HOST={role_host} and \
-             FROM_USER={role_user} and TO_HOST={to_host} and TO_USER={to_user}"
-        ))?;
-        self.run_user_table_write(&format!(
-            "DELETE IGNORE FROM mysql.default_roles WHERE DEFAULT_ROLE_HOST={role_host} and \
-             DEFAULT_ROLE_USER={role_user} and HOST={to_host} and USER={to_user}"
-        ))
-    }
-
     /// Go `setDefaultRoleNone` / `setDefaultRoleRegular` / `setDefaultRoleAll`:
     /// the account's `mysql.default_roles` rows replaced.
     fn mirror_default_roles(

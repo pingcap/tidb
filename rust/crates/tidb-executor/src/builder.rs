@@ -168,6 +168,38 @@ pub trait BuildSession:
 
 /// Go `executorBuilder.build` and the built executor's `Next`.
 pub trait ExecutorBuild: BuildSession {
+    /// Go `executorBuilder.buildSimple`: the statements with an executor of
+    /// their own, else `SimpleExec`.
+    fn build_simple(&mut self, stmt: &Stmt) -> Result<Option<StmtOutput>, DriverError> {
+        let Stmt::Admin(admin) = stmt else {
+            return crate::simple::exec::SimpleExec::simple_next(self, stmt);
+        };
+        match &**admin {
+            tidb_ast::AdminStmt::Grant(grant) => {
+                self.grant_stmt(grant)?;
+                Ok(Some(StmtOutput::Affected(0)))
+            }
+            tidb_ast::AdminStmt::Revoke(revoke) => {
+                self.revoke_stmt(revoke)?;
+                Ok(Some(StmtOutput::Affected(0)))
+            }
+            tidb_ast::AdminStmt::Brie(brie) => self.brie_stmt(brie),
+            tidb_ast::AdminStmt::CalibrateResource(calibrate) => self.calibrate_resource_stmt(calibrate).map(Some),
+            tidb_ast::AdminStmt::AddQueryWatch(add) => crate::admin::AdminExec::add_query_watch(self, add).map(Some),
+            tidb_ast::AdminStmt::CancelImportJob(job_id) => {
+                crate::import_into::ImportIntoExec::cancel_import_job(self, *job_id).map(Some)
+            }
+            tidb_ast::AdminStmt::CancelDistributionJob(job_id) => {
+                crate::distribute::cancel_distribution_job(*job_id as u64)?;
+                Ok(Some(StmtOutput::Affected(0)))
+            }
+            tidb_ast::AdminStmt::CancelMaterializedViewJob(cancel) => {
+                crate::mview::mview_task::MviewTaskExec::cancel_materialized_view_job(self, cancel).map(Some)
+            }
+            _ => crate::simple::exec::SimpleExec::simple_next(self, stmt),
+        }
+    }
+
     /// The executor of a common plan, run: `None` for a plan another door
     /// runs (a query, a DML, SET).
     ///
@@ -184,24 +216,8 @@ pub trait ExecutorBuild: BuildSession {
             // The account statements' executors write the domain's
             // privilege tables.
             Plan::Simple(_) if self.is_account_statement(stmt) => self
-                .with_account_service(stmt, &mut |session| crate::simple::exec::SimpleExec::simple_next(session, stmt)),
-            // Go `ImportIntoActionExec`.
-            Plan::Simple(_)
-                if matches!(stmt, Stmt::Admin(admin) if matches!(&**admin, tidb_ast::AdminStmt::CancelImportJob(_))) =>
-            {
-                let Stmt::Admin(admin) = stmt else { unreachable!() };
-                let tidb_ast::AdminStmt::CancelImportJob(job_id) = &**admin else { unreachable!() };
-                crate::import_into::ImportIntoExec::cancel_import_job(self, *job_id).map(Some)
-            }
-            // Go master `CancelMaterializedViewJobExec`.
-            Plan::Simple(_)
-                if matches!(stmt, Stmt::Admin(admin) if matches!(&**admin, tidb_ast::AdminStmt::CancelMaterializedViewJob(_))) =>
-            {
-                let Stmt::Admin(admin) = stmt else { unreachable!() };
-                let tidb_ast::AdminStmt::CancelMaterializedViewJob(cancel) = &**admin else { unreachable!() };
-                crate::mview::mview_task::MviewTaskExec::cancel_materialized_view_job(self, cancel).map(Some)
-            }
-            Plan::Simple(_) => crate::simple::exec::SimpleExec::simple_next(self, stmt),
+                .with_account_service(stmt, &mut |session| session.build_simple(stmt)),
+            Plan::Simple(_) => self.build_simple(stmt),
             Plan::ImportInto(plan) => {
                 let Stmt::Dml(dml) = stmt else { unreachable!("ImportInto plan has an IMPORT statement") };
                 let tidb_ast::DmlStmt::ImportInto(import) = dml.as_ref() else {

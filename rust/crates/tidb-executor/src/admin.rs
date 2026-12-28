@@ -38,50 +38,6 @@ use tidb_meta::transaction::{Mutator, StoreTransaction};
 use crate::DriverError;
 use crate::StmtOutput;
 
-/// Go `SimpleExec.executeFlush`.
-///
-/// Most targets are accepted and do nothing observable here: the counters and
-/// caches they reset are per-instance, and this node re-reads accounts from
-/// the cluster rather than holding the privilege cache Go notifies. The two
-/// that are NOT no-ops keep Go's exact answers.
-pub fn flush_stmt(flush: &tidb_ast::FlushStmt) -> Result<StmtOutput, DriverError> {
-    match &flush.target {
-        tidb_ast::FlushStmtType::Tables { read_lock, .. } => {
-            if *read_lock {
-                // Go returns this as a plain error, double space and all.
-                return Err(DriverError::unsupported(
-                    "FLUSH TABLES WITH READ LOCK is not supported.  Please use @@tidb_snapshot",
-                ));
-            }
-        }
-        // Go `plugin.NotifyFlush` fails for a name no loaded plugin answers
-        // to, and no plugin framework runs here, so every name fails.
-        tidb_ast::FlushStmtType::TiDbPlugins(plugins) => {
-            if let Some(name) = plugins.first() {
-                return Err(DriverError::unsupported(format!(
-                    "plugin '{name}' not found"
-                )));
-            }
-        }
-        // Go `executeFlushStatsDeltaOnCurrentInstance` dumps the domain's
-        // buffered deltas through the statistics handle: the session's node
-        // routes the statement to its statistics service.
-        tidb_ast::FlushStmtType::StatsDelta { .. } => {
-            return Err(DriverError::unsupported(
-                "statistics statements run on the session's node",
-            ));
-        }
-        tidb_ast::FlushStmtType::ClientErrorsSummary => {
-            tidb_errno::infoschema::flush_stats();
-        }
-        tidb_ast::FlushStmtType::Status
-        | tidb_ast::FlushStmtType::Privileges
-        | tidb_ast::FlushStmtType::Hosts
-        | tidb_ast::FlushStmtType::Logs(_) => {}
-    }
-    Ok(StmtOutput::Done(true))
-}
-
 /// Go's ADMIN executors (`ShowDDLJobsExec`, `ShowDDLJobQueriesExec`,
 /// `ShowSlowExec`, `ChecksumTableExec`, `SplitTableRegionExec`,
 /// `CancelDDLJobsExec` and its siblings) over the session primitives.
@@ -871,7 +827,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         sql: &str,
     ) -> Result<StmtOutput, DriverError>;
     /// Go `SimpleExec.executeAdminFlushPlanCache`.
-    fn flush_session_plan_cache(
+    fn execute_admin_flush_plan_cache(
         &mut self,
         scope: tidb_ast::AdminPlanCacheScope,
     ) -> Result<(), DriverError>;
@@ -976,10 +932,12 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     ) -> Result<Option<StmtOutput>, DriverError>;
     /// Go `querywatch.AddExecutor.Next` / `ExecDropQueryWatch` over the
     /// domain's runaway manager.
-    fn query_watch_stmt(&mut self, stmt: &tidb_ast::AdminStmt) -> Result<StmtOutput, DriverError>;
+    fn add_query_watch(&mut self, stmt: &tidb_ast::AddQueryWatchStmt) -> Result<StmtOutput, DriverError>;
+    /// Go `SimpleExec.executeDropQueryWatch`.
+    fn execute_drop_query_watch(&mut self, stmt: &tidb_ast::DropQueryWatchStmt) -> Result<(), DriverError>;
 
     /// Go `SimpleExec.executeAlterRange` against the statement's infoschema.
-    fn alter_range_stmt(&mut self, stmt: &tidb_ast::AlterRangeStmt) -> Result<StmtOutput, DriverError>;
+    fn execute_alter_range(&mut self, stmt: &tidb_ast::AlterRangeStmt) -> Result<(), DriverError>;
     /// Go `calibrateresource.Executor.Next`.
     fn calibrate_resource_stmt(
         &mut self,
@@ -1038,68 +996,48 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     fn server_info_syncer(&self)
         -> Option<&std::sync::Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>>;
 
-    /// The `AdminStmt` dispatch for the whole admin/inspection surface: the `SHOW` family here, plus
-    /// `EXPLAIN`, `GRANT`/`REVOKE`/`SHOW GRANTS`, and `KILL` delegated to
-    /// their own modules.
-    /// Go `executorBuilder.build` over the ADMIN plans and the executors
-    /// `Next` runs: one arm per statement.
+    /// Go `executorBuilder.buildBRIE` and the `Next` of what it builds.
+    fn brie_stmt(&mut self, stmt: &tidb_ast::BrieStmt) -> Result<Option<StmtOutput>, DriverError> {
+        crate::brie::require_brie_privilege(self, stmt.kind)?;
+        match stmt.kind {
+            tidb_ast::BrieKind::ShowBackupMetadata => {
+                {
+                    let rows = crate::brie::show_meta_next(stmt, &self.session_time_zone())?;
+                    Ok(Some(self.plan_rows(tidb_planner::show_schema::build_brie_schema(stmt.kind), rows)))
+                }
+            }
+            tidb_ast::BrieKind::ShowQuery => {
+                let rows = crate::brie::show_query_next(&crate::brie::GLOBAL_BRIE_QUEUE, stmt.job_id as u64);
+                Ok(Some(self.plan_rows(tidb_planner::show_schema::build_brie_schema(stmt.kind), rows)))
+            }
+            tidb_ast::BrieKind::CancelJob => Ok(Some(crate::brie::cancel_job_next(
+                &crate::brie::GLOBAL_BRIE_QUEUE, stmt.job_id as u64, self,
+            ))),
+            tidb_ast::BrieKind::Backup | tidb_ast::BrieKind::Restore => {
+                let exec = crate::brie::build_brie(stmt, &self.session_time_zone())?;
+                let conn_id = self.session_vars().connection_id.unwrap_or(0);
+                {
+                    let rows = crate::brie::brie_next(&tidb_gocontext::Context::background(), exec, conn_id, self.brie_sql_killer())?;
+                    Ok(Some(self.plan_rows(tidb_planner::show_schema::build_brie_schema(stmt.kind), rows)))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Go's `Next` of the executors `executorBuilder.build` makes of the ADMIN
+    /// family's own plans (those of its `Simple` plans are
+    /// [`crate::simple::exec::SimpleExec::simple_next`]'s).
     fn admin_next(
         &mut self,
         admin: &tidb_ast::AdminStmt,
     ) -> Result<Option<StmtOutput>, DriverError> {
         match admin {
-            // `EXPLAIN <select>`: plan the statement and report the plan,
-            // running nothing. Go's EXPLAIN plans without executing (an
-            // `EXPLAIN INSERT` inserts no row, captured), and so does
-            // this: `crate::explain_select_stmt` re-runs the
-            // driver's own read-path decisions without touching storage.
-            //
-            // See `crate::explain`'s module doc for every place
-            // this tier's plan text diverges from Go's and why.
-            tidb_ast::AdminStmt::Brie(stmt) => {
-                crate::brie::require_brie_privilege(self, stmt.kind)?;
-                match stmt.kind {
-                    tidb_ast::BrieKind::ShowBackupMetadata => {
-                        {
-                            let rows = crate::brie::show_meta_next(stmt, &self.session_time_zone())?;
-                            Ok(Some(self.plan_rows(tidb_planner::show_schema::build_brie_schema(stmt.kind), rows)))
-                        }
-                    }
-                    tidb_ast::BrieKind::ShowQuery => {
-                        let rows = crate::brie::show_query_next(&crate::brie::GLOBAL_BRIE_QUEUE, stmt.job_id as u64);
-                        Ok(Some(self.plan_rows(tidb_planner::show_schema::build_brie_schema(stmt.kind), rows)))
-                    }
-                    tidb_ast::BrieKind::CancelJob => Ok(Some(crate::brie::cancel_job_next(
-                        &crate::brie::GLOBAL_BRIE_QUEUE, stmt.job_id as u64, self,
-                    ))),
-                    tidb_ast::BrieKind::Backup | tidb_ast::BrieKind::Restore => {
-                        let exec = crate::brie::build_brie(stmt, &self.session_time_zone())?;
-                        let conn_id = self.session_vars().connection_id.unwrap_or(0);
-                        {
-                            let rows = crate::brie::brie_next(&tidb_gocontext::Context::background(), exec, conn_id, self.brie_sql_killer())?;
-                            Ok(Some(self.plan_rows(tidb_planner::show_schema::build_brie_schema(stmt.kind), rows)))
-                        }
-                    }
-                    _ => Ok(None),
-                }
-            }
             tidb_ast::AdminStmt::Explain(explain) => self.explain_stmt(explain),
-            tidb_ast::AdminStmt::SetBdrRole(role) => {
-                self.execute_admin_set_bdr_role(*role)?;
-                Ok(Some(StmtOutput::Done(true)))
-            }
-            tidb_ast::AdminStmt::UnsetBdrRole => {
-                self.execute_admin_unset_bdr_role()?;
-                Ok(Some(StmtOutput::Done(true)))
-            }
             tidb_ast::AdminStmt::ShowBdrRole => {
                 let role = self.admin_show_bdr_role_next()?;
                 let rows = vec![vec![Datum::Bytes(role)]];
                 Ok(Some(self.plan_rows(tidb_planner::show_schema::build_admin_show_bdr_role_fields(), rows)))
-            }
-            tidb_ast::AdminStmt::FlushPlanCache(scope) => {
-                self.flush_session_plan_cache(*scope)?;
-                Ok(Some(StmtOutput::Done(true)))
             }
             // SQL bindings. See `crate::binding_arm`, and `crate::binding`
             // for the normalization and hint-transfer they are built on.
@@ -1128,10 +1066,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 take_snapshot()?;
                 Ok(Some(StmtOutput::Done(true)))
             }
-            // `ADMIN RELOAD <blacklist>`: Go's `ReloadExprPushdownBlacklist`
-            // and `ReloadOptRuleBlacklist` executors, each of which reads its
-            // `mysql.*` table and publishes what the optimizer consults. Both
-            // answer no rows, as every ADMIN maintenance statement does.
             tidb_ast::AdminStmt::Reload(tidb_ast::AdminReloadKind::ExprPushdownBlacklist) => {
                 self.reload_expr_pushdown_blacklist()?;
                 Ok(Some(StmtOutput::Done(true)))
@@ -1140,18 +1074,9 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 self.reload_opt_rule_blacklist()?;
                 Ok(Some(StmtOutput::Done(true)))
             }
-            // go `SimpleExec.executeReloadBindings` (`pkg/executor/simple.go`):
-            // the reload re-syncs the binding cache from storage and answers
-            // no rows, like every maintenance statement.
             tidb_ast::AdminStmt::Reload(tidb_ast::AdminReloadKind::Bindings) => {
                 self.reload_bindings()?;
                 Ok(Some(StmtOutput::Done(true)))
-            }
-            // Go `executeAdminReloadStatistics`.
-            tidb_ast::AdminStmt::Reload(tidb_ast::AdminReloadKind::Statistics) => {
-                Err(DriverError::Mysql(crate::MysqlError::unknown(
-                    "Extended statistics feature has been removed",
-                )))
             }
             // Go `plugin.ChangeDisableFlagAndFlush`: no plugin is loaded
             // here, so the first named plugin is unknown.
@@ -1161,12 +1086,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 )))),
                 None => Ok(Some(StmtOutput::Done(true))),
             },
-            // go `SimpleExec.executeAdminBindingControl` (`pkg/executor/simple.go`):
-            // `ADMIN FLUSH BINDINGS` publishes the cache and answers OK;
-            // `CAPTURE`/`EVOLVE` refuse with the two messages Go's own
-            // feature gates produce (`Auto Capture is not supported` when
-            // `tidb_capture_plan_baselines` is off, and the baseline-evolution
-            // GA refusal).
             tidb_ast::AdminStmt::BindingControl(kind) => match kind {
                 tidb_ast::AdminBindingControlKind::Flush => Ok(Some(StmtOutput::Done(true))),
                 tidb_ast::AdminBindingControlKind::Capture => {
@@ -1176,92 +1095,29 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                     "Cannot enable baseline evolution feature, it is not generally available now",
                 )),
             },
-            // go `execCommandOnDDLJobs` (`pkg/executor/admin.go`): one
-            // `(JOB_ID, RESULT)` row per requested id, not an error.
             tidb_ast::AdminStmt::DdlJobControl(control) => {
                 Ok(Some(self.ddl_job_control_stmt(control)?))
             }
             tidb_ast::AdminStmt::SplitRegion(split) => Ok(Some(self.split_region_stmt(split)?)),
-            // go `ChecksumTableExec` (`pkg/executor/checksum.go`).
             tidb_ast::AdminStmt::AdminChecksum(checksum) => {
                 Ok(Some(self.admin_checksum_stmt(&checksum.tables)?))
             }
-            // go `adminShowSlowExec` over the domain's slow-query memory.
             tidb_ast::AdminStmt::ShowSlow(show) => Ok(Some(self.admin_show_slow_stmt(show)?)),
-            // go `fetchShowDDLJobs` over the finished-job history.
             tidb_ast::AdminStmt::ShowDdlJobs(show) => {
                 Ok(Some(self.admin_show_ddl_jobs_stmt(show)?))
             }
-            // go `ShowDDLJobQueriesExec` / `...WithRangeExec`.
             tidb_ast::AdminStmt::ShowDdlJobQueries(show) => {
                 Ok(Some(self.admin_show_ddl_job_queries_stmt(show)?))
             }
-            // go `SimpleExec.executeExplainFor` (`pkg/executor/simple.go`).
             tidb_ast::AdminStmt::ExplainFor(explain_for) => {
                 let explained = self.explain_for_stmt(explain_for);
                 self.compile_step(explained)
             }
-            // Go `TraceExec`: runs the statement, then reports the spans.
             tidb_ast::AdminStmt::Trace(trace) => self.trace_stmt(trace),
-            // Go `PlanReplayerExec`.
             tidb_ast::AdminStmt::PlanReplayer(replayer) => self.plan_replayer_stmt(replayer),
-            // Go `querywatch.AddExecutor` and `SimpleExec.executeDropQueryWatch`.
-            tidb_ast::AdminStmt::AddQueryWatch(_) | tidb_ast::AdminStmt::DropQueryWatch(_) => {
-                self.query_watch_stmt(admin).map(Some)
-            }
-            // Go `calibrateresource.Executor`.
-            tidb_ast::AdminStmt::CalibrateResource(calibrate) => {
-                self.calibrate_resource_stmt(calibrate).map(Some)
-            }
-            // Go `executorBuilder.buildTraffic`.
             tidb_ast::AdminStmt::Traffic(traffic) => self.traffic_stmt(traffic).map(Some),
-            // Go `RecommendIndexExec` (`executor/recommend_index.go`).
             tidb_ast::AdminStmt::RecommendIndex(recommend) => {
                 self.recommend_index_stmt(recommend).map(Some)
-            }
-            tidb_ast::AdminStmt::Grant(grant) => {
-                self.grant_stmt(grant)?;
-                // Go `GrantExec.Next`: `NotifyUpdatePrivilege(userSpecToUserList(e.Users))`.
-                self.notify_update_privilege(grant.users.iter().map(|spec| spec.user.user.clone()).collect())?;
-                Ok(Some(StmtOutput::Affected(0)))
-            }
-            tidb_ast::AdminStmt::Revoke(revoke) => {
-                self.revoke_stmt(revoke)?;
-                // Go `RevokeExec.Next`.
-                self.notify_update_privilege(revoke.users.iter().map(|spec| spec.user.user.clone()).collect())?;
-                Ok(Some(StmtOutput::Affected(0)))
-            }
-            tidb_ast::AdminStmt::GrantRole(grant) => {
-                self.grant_role_stmt(grant)?;
-                // Go `executeGrantRole`.
-                self.notify_update_privilege(grant.users.iter().map(|user| user.user.clone()).collect())?;
-                Ok(Some(StmtOutput::Affected(0)))
-            }
-            tidb_ast::AdminStmt::RevokeRole(revoke) => {
-                self.revoke_role_stmt(revoke)?;
-                // Go `executeRevokeRole`.
-                self.notify_update_privilege(revoke.users.iter().map(|user| user.user.clone()).collect())?;
-                Ok(Some(StmtOutput::Affected(0)))
-            }
-            // Go `SimpleExec.executeFlush`.
-            tidb_ast::AdminStmt::Flush(flush) => {
-                // Go `Preprocess` resolves the statement's table names.
-                if let tidb_ast::FlushStmtType::Tables { tables, .. } = &flush.target {
-                    for path in tables {
-                        let (database, name) = self.split_table_path(path)?;
-                        self.with_catalog_mut(|catalog| {
-                            catalog.table_by_name(&tidb_hack::go_to_lower(&database), &name)?;
-                            Ok(())
-                        })?;
-                    }
-                }
-                if matches!(flush.target, tidb_ast::FlushStmtType::Status) {
-                    self.session_vars_mut().keys_examined = 0;
-                }
-                if matches!(flush.target, tidb_ast::FlushStmtType::Privileges) {
-                    self.flush_privileges()?;
-                }
-                return flush_stmt(flush).map(Some);
             }
             tidb_ast::AdminStmt::ShowDdl => {
                 let rows = self.show_ddl_rows()?;
@@ -1271,13 +1127,9 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             tidb_ast::AdminStmt::Show(show) if crate::show::is_planned_show(show.tp) => {
                 self.run_planned_show(show).map(Some)
             }
-            // Go `SimpleExec.executeKillStmt`.
-            tidb_ast::AdminStmt::Kill(kill) => self.kill_stmt(kill),
-            // Go `CheckTableExec` / `CheckIndexRangeExec`.
             tidb_ast::AdminStmt::AdminCheck(check) => {
                 self.admin_check_stmt(check.as_ref()).map(Some)
             }
-            // Go `RecoverIndexExec` / `CleanupIndexExec`.
             tidb_ast::AdminStmt::AdminRecoverIndex(recover) => {
                 self.admin_recover_index_stmt(recover.as_ref()).map(Some)
             }
@@ -1287,46 +1139,13 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             tidb_ast::AdminStmt::Show(show) if crate::show::answers_no_columns(show.tp) => {
                 Ok(Some(StmtOutput::Affected(0)))
             }
-            // Go `SimpleExec.executeShutdown` + `asyncDelayShutdown`
-            // (pkg/executor/simple.go:3584-3611): the statement answers
-            // success immediately, and a 1-second-delayed task SIGTERMs this
-            // very process, whose installed handler performs the graceful
-            // stop. `RESTART`/`HELP` keep their unsupported report.
-            tidb_ast::AdminStmt::AlterRange(range) => self.alter_range_stmt(range).map(Some),
-            // Go `CancelDistributionJobExec`.
-            tidb_ast::AdminStmt::CancelDistributionJob(job_id) => {
-                crate::distribute::cancel_distribution_job(*job_id as u64).map(|()| Some(StmtOutput::Affected(0)))
-            }
-            // Go `SimpleExec.Next`: `case *ast.BinlogStmt: // We just
-            // ignore it.`
-            tidb_ast::AdminStmt::Binlog(_) => Ok(Some(StmtOutput::Affected(0))),
-            // Go `PlanBuilder.Build` has no case for these, so its default
-            // names the AST node (`Unsupported type %T`, 8108).
-            tidb_ast::AdminStmt::CreateStatistics(_) => {
-                self.compile_step(Err(unsupported_type("*ast.CreateStatisticsStmt")))
-            }
-            tidb_ast::AdminStmt::DropStatistics(_) => {
-                self.compile_step(Err(unsupported_type("*ast.DropStatisticsStmt")))
-            }
-            tidb_ast::AdminStmt::GrantProxy(_) => self.compile_step(Err(unsupported_type("*ast.GrantProxyStmt"))),
-            tidb_ast::AdminStmt::ServerControl(control) => match &**control {
-                tidb_ast::ServerControlStmt::Shutdown => {
-                    execute_shutdown(self.session_vars().connection_id.unwrap_or(0));
-                    Ok(Some(StmtOutput::Affected(0)))
-                }
-                // Go's executor builder names the AST node of the statements
-                // it has no executor for (`Unsupported type *ast.HelpStmt`,
-                // 8108).
-                tidb_ast::ServerControlStmt::Restart => self.compile_step(Err(unsupported_type("*ast.RestartStmt"))),
-                tidb_ast::ServerControlStmt::Help(_) => self.compile_step(Err(unsupported_type("*ast.HelpStmt"))),
-            },
             _ => Ok(None),
         }
     }
 
     /// Go `KillStmt` (`executor/simple.go`'s `executeKillStmt`): kills a local
     /// connection or query, or forwards the kill to the server owning the id.
-    fn kill_stmt(&mut self, kill: &tidb_ast::KillStmt) -> Result<Option<StmtOutput>, DriverError> {
+    fn execute_kill_stmt(&mut self, kill: &tidb_ast::KillStmt) -> Result<Option<StmtOutput>, DriverError> {
         const INVALID_OPERATION: &str = "Invalid operation. Please use 'KILL TIDB [CONNECTION | QUERY] [connectionID | CONNECTION_ID()]' instead";
         let registry = self.process_registry();
         let target = match &kill.target {
@@ -1833,14 +1652,6 @@ impl<E: AdminExec + ?Sized> crate::check_table_index::CheckTableSession for Admi
     }
 }
 
-/// Go `PlanBuilder.Build`'s default: `ErrUnsupportedType.GenWithStack(
-/// "Unsupported type %T", node)` for the Go type `go_type`.
-fn unsupported_type(go_type: &str) -> DriverError {
-    DriverError::from(
-        (&tidb_plannererrors::ERR_UNSUPPORTED_TYPE).gen_with_stack(format!("Unsupported type {go_type}")),
-    )
-}
-
 /// Go `SimpleExec.executeAlterRange`: the `global` or `meta` range's rule
 /// bundle rebuilt from the policy (or emptied for `DEFAULT`) and put to PD.
 ///
@@ -1904,7 +1715,7 @@ pub fn kill_by_sql_stmt(
 
 /// Go `SimpleExec.executeShutdown`: the statement answers at once, and
 /// [`async_delay_shutdown`] stops this process after a second.
-fn execute_shutdown(connection_id: u64) {
+pub(crate) fn execute_shutdown(connection_id: u64) {
     tidb_logutil::bg_logger().info(
         "execute shutdown statement",
         &[tidb_log::Field::new("conn", tidb_log::Value::U64(connection_id))],

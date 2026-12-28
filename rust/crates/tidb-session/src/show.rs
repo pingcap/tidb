@@ -332,11 +332,11 @@ impl tidb_executor::admin::AdminExec for Session {
         Session::execute_statement_owned(self, stmt, sql)
     }
 
-    fn flush_session_plan_cache(
+    fn execute_admin_flush_plan_cache(
         &mut self,
         scope: tidb_ast::AdminPlanCacheScope,
     ) -> Result<(), DriverError> {
-        Session::flush_session_plan_cache(self, scope)
+        Session::execute_admin_flush_plan_cache(self, scope)
     }
 
     fn take_snapshot(&self) -> Option<tidb_executor::admin::TakeSnapshot> {
@@ -451,17 +451,16 @@ impl tidb_executor::admin::AdminExec for Session {
         tidb_executor::plan_replayer::PlanReplayerExec::plan_replayer_stmt(self, stmt)
     }
 
-    fn query_watch_stmt(&mut self, stmt: &tidb_ast::AdminStmt) -> Result<StmtOutput, DriverError> {
-        match stmt {
-            tidb_ast::AdminStmt::AddQueryWatch(add) => self.add_query_watch(add),
-            tidb_ast::AdminStmt::DropQueryWatch(drop) => self.drop_query_watch(drop).map(|()| StmtOutput::Done(true)),
-            _ => unreachable!("only QUERY WATCH reaches query_watch_stmt"),
-        }
+    fn add_query_watch(&mut self, stmt: &tidb_ast::AddQueryWatchStmt) -> Result<StmtOutput, DriverError> {
+        Session::add_query_watch(self, stmt)
     }
 
-    fn alter_range_stmt(&mut self, stmt: &tidb_ast::AlterRangeStmt) -> Result<StmtOutput, DriverError> {
-        self.with_planning_catalog(|is| tidb_executor::admin::execute_alter_range(stmt, is))?;
-        Ok(StmtOutput::Affected(0))
+    fn execute_drop_query_watch(&mut self, stmt: &tidb_ast::DropQueryWatchStmt) -> Result<(), DriverError> {
+        Session::execute_drop_query_watch(self, stmt)
+    }
+
+    fn execute_alter_range(&mut self, stmt: &tidb_ast::AlterRangeStmt) -> Result<(), DriverError> {
+        self.with_planning_catalog(|is| tidb_executor::admin::execute_alter_range(stmt, is))
     }
 
     fn calibrate_resource_stmt(
