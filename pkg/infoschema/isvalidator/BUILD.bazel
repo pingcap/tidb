@@ -23,6 +23,7 @@ go_test(
     srcs = ["validator_test.go"],
     embed = [":isvalidator"],
     flaky = True,
+    shard_count = 3,
     deps = [
         "//pkg/infoschema/validatorapi",
         "//pkg/sessionctx/vardef",

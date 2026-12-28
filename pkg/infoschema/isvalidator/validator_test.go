@@ -219,6 +219,117 @@ func subTestEnqueueActionType(t *testing.T) {
 	require.True(t, isTablesChanged)
 }
 
+type mockMembershipProvider struct {
+	leaseID    int64
+	validUntil time.Time
+	enforced   bool
+}
+
+func (m *mockMembershipProvider) CurrentMembership() (int64, time.Time, bool) {
+	return m.leaseID, m.validUntil, m.enforced
+}
+
+func TestValidatorRestartFenceAndResetInvariants(t *testing.T) {
+	v := New(time.Second).(*validator)
+	now := time.Now()
+	nowTS := oracle.GoTimeToTS(now)
+
+	v.Update(nowTS, 0, 71, &transaction.RelatedSchemaChange{PhyTblIDS: []int64{10}, ActionTypes: []uint64{1}})
+	require.True(t, v.IsStarted())
+
+	// Reset (triggered by full schema load) must not resume a stopped validator.
+	v.Stop()
+	require.False(t, v.IsStarted())
+	v.Reset()
+	require.False(t, v.IsStarted())
+	v.Update(nowTS, 71, 79, nil)
+	_, res := v.Check(nowTS, 71, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultUnknown, res)
+
+	// Restart resumes validation and sets restartSchemaVer monotonically.
+	v.Restart(80)
+	require.True(t, v.IsStarted())
+	v.Update(nowTS, 79, 80, &transaction.RelatedSchemaChange{PhyTblIDS: []int64{10}, ActionTypes: []uint64{1}})
+
+	_, res = v.Check(nowTS, 71, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultFail, res)
+	_, res = v.Check(nowTS, 79, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultFail, res)
+	_, res = v.Check(nowTS, 80, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultSucc, res)
+
+	// A lower Restart version or Reset() must never lower restartSchemaVer.
+	v.Restart(75)
+	v.Reset()
+	v.Update(nowTS, 80, 80, nil)
+	_, res = v.Check(nowTS, 79, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultFail, res)
+	_, res = v.Check(nowTS, 80, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultSucc, res)
+}
+
+func TestValidatorMDLMembershipAndLeaseExpiry(t *testing.T) {
+	origMDL := vardef.IsMDLEnabled()
+	t.Cleanup(func() {
+		vardef.SetEnableMDL(origMDL)
+	})
+	vardef.SetEnableMDL(true)
+
+	lease := 100 * time.Millisecond
+	v := New(lease).(*validator)
+	now := time.Now()
+	membership := &mockMembershipProvider{
+		leaseID:    1001,
+		validUntil: now.Add(time.Minute),
+		enforced:   true,
+	}
+	v.SetMembershipProvider(membership)
+
+	grantTS := oracle.GoTimeToTS(now)
+	v.UpdateWithMembership(grantTS, 0, 71, &transaction.RelatedSchemaChange{PhyTblIDS: []int64{1}, ActionTypes: []uint64{1}}, 1001, false)
+	v.Update(grantTS, 71, 79, &transaction.RelatedSchemaChange{PhyTblIDS: []int64{10}, ActionTypes: []uint64{1}})
+
+	// Valid synced membership + valid schema lease allows MDL old-schema commit.
+	_, res := v.Check(grantTS, 71, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultSucc, res)
+
+	// Expired membership deadline fails closed even when schemaVer < latestSchemaVer
+	// and latestSchemaExpire was freshly renewed by Reload().
+	membership.validUntil = now.Add(-time.Second)
+	_, res = v.Check(grantTS, 71, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultUnknown, res)
+
+	// Rapid lease replacement (L1 -> L2) fails closed until Reload() syncs L2.
+	membership.leaseID = 1002
+	membership.validUntil = now.Add(time.Minute)
+	_, res = v.Check(grantTS, 71, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultUnknown, res)
+
+	// Syncing L2 at v79 advances restartSchemaVer to 79 and accepts v79 while rejecting v71.
+	v.Reset()
+	v.UpdateWithMembership(grantTS, 79, 79, nil, 1002, false)
+	// Full-load Reset() must preserve lastSyncedLeaseID and restartSchemaVer.
+	v.Reset()
+	v.Update(grantTS, 79, 79, nil)
+	_, res = v.Check(grantTS, 71, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultFail, res)
+	_, res = v.Check(grantTS, 79, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultSucc, res)
+
+	// Another immediate lease change (L2 -> L3) fails closed again automatically.
+	membership.leaseID = 1003
+	_, res = v.Check(grantTS, 79, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultUnknown, res)
+
+	// Even with valid synced membership, an expired schema lease must not return ResultSucc
+	// when schemaVer < latestSchemaVer.
+	membership.leaseID = 1002
+	v.Update(grantTS, 79, 80, &transaction.RelatedSchemaChange{PhyTblIDS: []int64{10}, ActionTypes: []uint64{1}})
+	expiredTS := oracle.GoTimeToTS(now.Add(2 * lease))
+	_, res = v.Check(expiredTS, 79, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultUnknown, res)
+}
+
 type leaseGrantItem struct {
 	leaseGrantTS uint64
 	oldVer       int64

@@ -44,7 +44,9 @@ type validator struct {
 	latestSchemaExpire time.Time
 	// deltaSchemaInfos is a queue that maintain the history of changes.
 	// it's ordered by schema version in ascending order.
-	deltaSchemaInfos []deltaSchemaInfo
+	deltaSchemaInfos  []deltaSchemaInfo
+	lastSyncedLeaseID int64
+	membership        validatorapi.MembershipProvider
 }
 
 // New returns a Validator structure.
@@ -76,33 +78,62 @@ func (v *validator) Stop() {
 
 func (v *validator) Restart(currSchemaVer int64) {
 	metrics.LoadSchemaCounter.WithLabelValues(metrics.SchemaValidatorRestart).Inc()
-	logutil.BgLogger().Info("the schema validator restarts")
+	logutil.BgLogger().Info("the schema validator restarts", zap.Int64("currSchemaVer", currSchemaVer))
 	v.mux.Lock()
 	defer v.mux.Unlock()
 	v.isStarted = true
-	// When this instance reconnects PD, we should record the latest schema version after mustReload(),
-	// to prevent write txns using a stale schema version by aborting them before commit.
+	// When this instance reconnects PD/etcd, record the latest schema version
+	// monotonically after mustReload(), to prevent write txns using a stale
+	// schema version by aborting them before commit.
 	// However, the problem still exists for read-only txns.
-	v.restartSchemaVer = currSchemaVer
+	if currSchemaVer > v.restartSchemaVer {
+		v.restartSchemaVer = currSchemaVer
+	}
 }
 
 func (v *validator) Reset() {
 	metrics.LoadSchemaCounter.WithLabelValues(metrics.SchemaValidatorReset).Inc()
 	v.mux.Lock()
 	defer v.mux.Unlock()
-	v.isStarted = true
+	// Full reload clears cached schema deltas, but must never resume a stopped
+	// validator, lower restartSchemaVer, or clear lastSyncedLeaseID.
 	v.latestSchemaVer = 0
 	v.deltaSchemaInfos = v.deltaSchemaInfos[:0]
-	v.restartSchemaVer = 0
+}
+
+func (v *validator) SetMembershipProvider(provider validatorapi.MembershipProvider) {
+	v.mux.Lock()
+	v.membership = provider
+	v.mux.Unlock()
 }
 
 func (v *validator) Update(leaseGrantTS uint64, oldVer, currVer int64, change *transaction.RelatedSchemaChange) {
+	v.UpdateWithMembership(leaseGrantTS, oldVer, currVer, change, 0, false)
+}
+
+func (v *validator) UpdateWithMembership(leaseGrantTS uint64, oldVer, currVer int64, change *transaction.RelatedSchemaChange, membershipLeaseID int64, restart bool) {
 	v.mux.Lock()
 	defer v.mux.Unlock()
+
+	if restart {
+		metrics.LoadSchemaCounter.WithLabelValues(metrics.SchemaValidatorRestart).Inc()
+		logutil.BgLogger().Info("the schema validator restarts", zap.Int64("currSchemaVer", currVer))
+		v.isStarted = true
+		if currVer > v.restartSchemaVer {
+			v.restartSchemaVer = currVer
+		}
+	}
 
 	if !v.isStarted {
 		logutil.BgLogger().Info("the schema validator stopped before updating")
 		return
+	}
+
+	if membershipLeaseID != 0 && membershipLeaseID != v.lastSyncedLeaseID {
+		if currVer > v.restartSchemaVer {
+			v.restartSchemaVer = currVer
+		}
+		v.lastSyncedLeaseID = membershipLeaseID
 	}
 
 	// Renew the lease.
@@ -203,8 +234,24 @@ func (v *validator) Check(txnTS uint64, schemaVer int64, relatedPhysicalTableIDs
 
 	if schemaVer < v.restartSchemaVer {
 		logutil.BgLogger().Info("the schema version is too old, TiDB and PD maybe unhealthy after the transaction started",
-			zap.Int64("schemaVer", schemaVer))
+			zap.Int64("schemaVer", schemaVer), zap.Int64("restartSchemaVer", v.restartSchemaVer))
 		return nil, validatorapi.ResultFail
+	}
+
+	// Under MDL, commit-time delta checks are skipped only because DDL waits for
+	// every live server in /tidb/server/info. Fail closed unless this server's
+	// current membership lease is valid within its safety margin AND matches the
+	// lease epoch synced by Reload().
+	if vardef.IsMDLEnabled() && v.membership != nil {
+		curLease, validUntil, enforced := v.membership.CurrentMembership()
+		if enforced && (curLease == 0 || time.Now().After(validUntil) || curLease != v.lastSyncedLeaseID) {
+			logutil.BgLogger().Info("the server info lease is not synced before checking",
+				zap.Int64("schemaVer", schemaVer),
+				zap.Int64("latestSchemaVer", v.latestSchemaVer),
+				zap.Int64("curLease", curLease),
+				zap.Int64("lastSyncedLease", v.lastSyncedLeaseID))
+			return nil, validatorapi.ResultUnknown
+		}
 	}
 
 	// Schema changed, result decided by whether related tables change.
@@ -239,10 +286,11 @@ func (v *validator) Check(txnTS uint64, schemaVer int64, relatedPhysicalTableIDs
 				return nil, validatorapi.ResultFail
 			}
 		}
-		return nil, validatorapi.ResultSucc
 	}
 
-	// Schema unchanged, maybe success or the schema validator is unavailable.
+	// Always verify that the local schema lease covers txnTS, even when
+	// schemaVer < latestSchemaVer (otherwise an expired latestSchemaVer could
+	// mask newer DDL transitions).
 	t := oracle.GetTimeFromTS(txnTS)
 	if t.After(v.latestSchemaExpire) {
 		return nil, validatorapi.ResultUnknown
