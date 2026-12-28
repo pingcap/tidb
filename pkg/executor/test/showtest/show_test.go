@@ -683,6 +683,27 @@ func TestShowCreateUser(t *testing.T) {
 	tk.MustQuery("SHOW CREATE USER failed_login_user").Check(testkit.Rows("CREATE USER `failed_login_user`@`%` IDENTIFIED WITH 'mysql_native_password' AS '' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT FAILED_LOGIN_ATTEMPTS 1 PASSWORD_LOCK_TIME UNBOUNDED ATTRIBUTE '{\"comment\": \"testcomment\"}'"))
 	tk.MustExec("ALTER USER failed_login_user  ATTRIBUTE '{\"attribute\": \"testattribute\"}'")
 	tk.MustQuery("SHOW CREATE USER failed_login_user").Check(testkit.Rows("CREATE USER `failed_login_user`@`%` IDENTIFIED WITH 'mysql_native_password' AS '' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT FAILED_LOGIN_ATTEMPTS 1 PASSWORD_LOCK_TIME UNBOUNDED ATTRIBUTE '{\"attribute\": \"testattribute\", \"comment\": \"testcomment\"}'"))
+
+	// The ATTRIBUTE value must be escaped so that the output can be replayed. See #74630.
+	createAttrUser := "CREATE USER `attr_quote_user`@`%` IDENTIFIED WITH 'mysql_native_password' AS '' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT" +
+		` ATTRIBUTE '{"note": "it''s a\\\\b"}'`
+	tk.MustExec(`CREATE USER attr_quote_user ATTRIBUTE '{"note": "it''s a\\\\b"}'`)
+	tk.MustQuery("SHOW CREATE USER attr_quote_user").Check(testkit.RowsWithSep("|", createAttrUser))
+	tk.MustExec("DROP USER attr_quote_user")
+	tk.MustExec(createAttrUser)
+	tk.MustQuery("SHOW CREATE USER attr_quote_user").Check(testkit.RowsWithSep("|", createAttrUser))
+	tk.MustExec("DROP USER attr_quote_user")
+
+	// With NO_BACKSLASH_ESCAPES, a backslash is not an escape character, so only quotes are doubled.
+	tk.MustExec("SET SQL_MODE='NO_BACKSLASH_ESCAPES'")
+	createAttrUser = "CREATE USER `attr_quote_user`@`%` IDENTIFIED WITH 'mysql_native_password' AS '' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT" +
+		` ATTRIBUTE '{"note": "it''s a\\b"}'`
+	tk.MustExec(`CREATE USER attr_quote_user ATTRIBUTE '{"note": "it''s a\\b"}'`)
+	tk.MustQuery("SHOW CREATE USER attr_quote_user").Check(testkit.RowsWithSep("|", createAttrUser))
+	tk.MustExec("DROP USER attr_quote_user")
+	tk.MustExec(createAttrUser)
+	tk.MustQuery("SHOW CREATE USER attr_quote_user").Check(testkit.RowsWithSep("|", createAttrUser))
+	tk.MustExec("SET SQL_MODE=DEFAULT")
 }
 
 func TestUnprivilegedShow(t *testing.T) {
