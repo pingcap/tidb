@@ -3511,6 +3511,27 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	groupTk.MustQuery(`SELECT * FROM definer_secret.v_group_ok`).Check(testkit.Rows("10 2 1"))
 	groupTk.MustQuery(`SELECT * FROM definer_secret.v_group_not_exists_ok`).Check(testkit.Rows("10 2 0"))
 	groupTk.MustQuery(`SELECT * FROM definer_secret.v_group_scalar_ok`).Check(testkit.Rows("10 2 1"))
+
+	// A pre-evaluated view body returning 1242 must still finalize the view's
+	// visitInfo: lazy ON DUPLICATE KEY UPDATE planning continues after 1242 is
+	// saved, so the caller must keep the enclosing statement's privileges rather
+	// than checking the DEFINER view body's tables against the caller.
+	rootTk.MustExec(`CREATE TABLE definer_secret.lazy_src (a INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.lazy_src VALUES (10)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_lazy_def AS SELECT (SELECT a FROM definer_secret.lazy_src) AS x`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.lazy_dst (id INT PRIMARY KEY, a INT)`)
+	rootTk.MustExec(`CREATE USER 'definer_lazy'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_lazy_def TO 'definer_lazy'@'%'`)
+	rootTk.MustExec(`GRANT INSERT, UPDATE ON definer_secret.lazy_dst TO 'definer_lazy'@'%'`)
+	rootTk.MustExec(`INSERT INTO definer_secret.lazy_src VALUES (20)`)
+	lazyTk := testkit.NewTestKit(t, store)
+	require.NoError(t, lazyTk.Session().Auth(&auth.UserIdentity{
+		Username: "definer_lazy", Hostname: "%", AuthUsername: "definer_lazy", AuthHostname: "%",
+	}, nil, nil, nil))
+	lazyTk.MustGetErrCode(`SELECT * FROM definer_secret.v_lazy_def`, mysql.ErrSubqueryNo1Row)
+	lazyTk.MustExec(`INSERT INTO definer_secret.lazy_dst VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT x FROM definer_secret.v_lazy_def)`)
+	rootTk.MustQuery(`SELECT * FROM definer_secret.lazy_dst`).Check(testkit.Rows("1 0"))
+	lazyTk.MustGetErrCode(`INSERT INTO definer_secret.lazy_dst VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT x FROM definer_secret.v_lazy_def)`, mysql.ErrSubqueryNo1Row)
 }
 
 func TestSubqueryPreEvaluationSEMSysVar(t *testing.T) {

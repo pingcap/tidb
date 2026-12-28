@@ -5975,6 +5975,11 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 			terror.ErrorNotEqual(err, plannererrors.ErrNotSupportedYet) {
 			err = plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
 		}
+		if terror.ErrorEqual(err, exeerrors.ErrSubqueryMoreThan1Row) {
+			if finishErr := b.finishViewVisitInfo(privilege.GetPrivilegeManager(b.ctx), originalVisitInfo, dbName, tableInfo); finishErr != nil {
+				return nil, finishErr
+			}
+		}
 		failpoint.Inject("BuildDataSourceFailed", func() {})
 		return nil, err
 	}
@@ -5985,18 +5990,9 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 		!pm.RequestVerification(b.ctx.GetSessionVars().ActiveRoles, dbName.L, tableInfo.Name.L, "", mysql.SelectPriv) {
 		return nil, plannererrors.ErrViewNoExplain
 	}
-	if tableInfo.View.Security == pmodel.SecurityDefiner {
-		if pm != nil {
-			// DEFINER VIEWs always use default roles
-			for _, v := range b.visitInfo {
-				if !pm.RequestVerificationWithUser(v.db, v.table, v.column, v.privilege, tableInfo.View.Definer) {
-					return nil, plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
-				}
-			}
-		}
-		b.visitInfo = b.visitInfo[:0]
+	if err := b.finishViewVisitInfo(pm, originalVisitInfo, dbName, tableInfo); err != nil {
+		return nil, err
 	}
-	b.visitInfo = append(originalVisitInfo, b.visitInfo...)
 
 	if stmtCtx.InExplainStmt {
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ShowViewPriv, dbName.L, tableInfo.Name.L, "", plannererrors.ErrViewNoExplain)
@@ -6007,6 +6003,28 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 	}
 
 	return b.buildProjUponView(ctx, dbName, tableInfo, selectLogicalPlan)
+}
+
+// finishViewVisitInfo verifies and folds back the view body's visitInfo after
+// building the view body. DEFINER body privileges are validated against the
+// definer and removed; INVOKER body privileges remain part of the enclosing
+// statement's checks. It must also run when a deferred error such as 1242 is
+// preserved, because planning may continue after BuildDataSourceFromView
+// returns.
+func (b *PlanBuilder) finishViewVisitInfo(pm privilege.Manager, originalVisitInfo []visitInfo, dbName pmodel.CIStr, tableInfo *model.TableInfo) error {
+	if tableInfo.View.Security == pmodel.SecurityDefiner {
+		if pm != nil {
+			// DEFINER VIEWs always use default roles
+			for _, v := range b.visitInfo {
+				if !pm.RequestVerificationWithUser(v.db, v.table, v.column, v.privilege, tableInfo.View.Definer) {
+					return plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
+				}
+			}
+		}
+		b.visitInfo = b.visitInfo[:0]
+	}
+	b.visitInfo = append(originalVisitInfo, b.visitInfo...)
+	return nil
 }
 
 func (b *PlanBuilder) buildProjUponView(_ context.Context, dbName pmodel.CIStr, tableInfo *model.TableInfo, selectLogicalPlan base.Plan) (base.LogicalPlan, error) {
