@@ -861,7 +861,6 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.NotNil(t, selected)
 		require.Equal(t, 1, selected.removableCondIndexes.Len())
 		require.Equal(t, 2, selected.coveredCondIndexes.Len())
-		require.Equal(t, 1, selected.additionalCoveredConditionCount())
 
 		require.NoError(t, resolveFTS(ds))
 		requireExpressionSliceIdentity(t, []expression.Expression{residual}, ds.PossibleAccessPaths[0].TableFilters)
@@ -1057,8 +1056,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Same(t, indexB, selected.index)
 		require.Equal(t, 2, selected.removableCondIndexes.Len())
 		require.Equal(t, 2, selected.coveredCondIndexes.Len())
-		require.Equal(t, 1, selected.additionalCoveredConditionCount())
-		requiredClause := selected.bindings[selected.requiredRebuilt[0].(*expression.ScalarFunction)]
+		requiredClause := selected.bindings[selected.rebuiltConds[0].(*expression.ScalarFunction)]
 		require.NotNil(t, requiredClause)
 		require.Equal(t, string(ast.FullTextParserTypeMultilingualV1), requiredClause.Fields[0].IndexField)
 
@@ -1083,11 +1081,10 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.NotNil(t, selected)
 		require.Same(t, indexA, selected.index)
 		require.Same(t, pathA, selected.path)
-		require.Equal(t, 2, selected.matchedCondIndexes.Len())
-		require.True(t, selected.matchedCondIndexes.Has(0))
-		require.True(t, selected.matchedCondIndexes.Has(1))
-		require.Equal(t, 2, selected.coveredCondIndexes.Len())
 		require.Equal(t, paths, ds.PossibleAccessPaths)
+		ds.AllConds = ds.PushedDownConds
+		require.NoError(t, resolveFTS(ds))
+		requireExpressionSliceIdentity(t, ds.PushedDownConds, pathA.AccessConds)
 	})
 
 	for _, testCase := range []struct {

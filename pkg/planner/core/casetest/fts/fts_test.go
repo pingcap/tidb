@@ -198,6 +198,38 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		)
 	)`)
 	testkit.SetTiFlashReplica(t, dom, "test", "t_multi")
+	t.Run("legacy negation and query block score binding", func(t *testing.T) {
+		const a = "fts_match_word('apple', a)"
+		const b = "fts_match_word('berry', b)"
+		const subquery = "(select max(x.id) from t_multi x where x.d=t_multi.d)"
+		for _, query := range []string{
+			"select id from t_multi where not not " + a,
+			"select id from t_multi where not (not " + a + " and not " + b + ")",
+			"select id from t_multi where not (" + b + " and not " + a + ")",
+			"select id from t_multi where not (not " + a + " or d='tenant')",
+			"select id from t_multi where not (not " + a + " or id=1)",
+			"select " + a + " as s from t_multi where not not " + a + " order by s desc limit 1",
+			"select id, fts_score(), " + subquery + " from t_multi where " + a,
+			"select id, " + subquery + ", fts_score() from t_multi where " + a,
+			"select distinct id, fts_score() as s from t_multi where " + a + " order by fts_score() desc",
+			"select id, fts_score() as s from t_multi where " + a + " having id>0 order by fts_score() desc",
+			"select id from t_multi where " + a + " having id>0 order by fts_score() desc",
+			"select id, fts_score() from t_multi where " + a + " order by 2, fts_score()",
+			"select fts_score(), (select fts_score() from t_multi where " + b + " limit 1), fts_score() from t_multi where " + a,
+		} {
+			tk.MustQuery("explain " + query)
+		}
+		for _, order := range []string{"fts_score(), 2", "2, fts_score()"} {
+			tk.MustContainErrMsg("explain select id from t_multi where "+a+" order by "+order, "Unknown column '2'")
+		}
+		// A group has no single document score. DISTINCT on projected scores is different.
+		for _, query := range []string{
+			"select count(*), fts_score() from t_multi where " + a,
+			"select d from t_multi where " + a + " group by d order by fts_score()",
+		} {
+			tk.MustContainErrMsg("explain "+query, "FTS_SCORE()")
+		}
+	})
 	t.Run("boolean matches and total score", func(t *testing.T) {
 		const (
 			a      = "fts_match_word('apple', a with parser standard)"
@@ -245,6 +277,8 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			{"(" + a + " or d = 'tenant') and " + b, "((A OR T) AND B)"},
 			{a + " or (d = 'tenant' and not " + b + ")", "(A OR (T AND NOT(B)))"},
 			{a + " or not " + b, "(A OR NOT(B))"},
+			{a + " or not (d != 'tenant')", "(A OR T)"},
+			{a + " or (not (" + b + " and not " + c + ") and not (d != 'tenant'))", "(A OR (NOT((B AND NOT(C))) AND T))"},
 			{"not " + a + " and d = 'tenant'", "(NOT(A) AND T)"},
 			{"not " + a + " or d = 'tenant'", "(NOT(A) OR T)"},
 			{"(" + a + " or not " + b + ") and (" + c + " or not " + d + ")", "((A OR NOT(B)) AND (C OR NOT(D)))"},
@@ -313,6 +347,7 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			"select fts_score() from t_multi",
 			"select id from t_multi order by fts_score() desc limit 1",
 			"select fts_score() from (select id from t_multi where " + a + ") x",
+			"select fts_score(), (select fts_score()) from t_multi where " + a,
 			"select id from t_multi where " + a + " and fts_score() > 1",
 		} {
 			tk.MustContainErrMsg("explain "+sql, "FTS_SCORE()")

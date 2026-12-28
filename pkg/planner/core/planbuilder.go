@@ -277,6 +277,8 @@ type PlanBuilder struct {
 	hintState *hint.QBHintBuildState
 	// qbOffset is the offsets of current processing select stmts.
 	qbOffset []int
+	// ftsScore belongs to the current SELECT, including its ORDER BY.
+	ftsScore ftsScoreBinding
 
 	// SelectLock need this information to locate the lock on partitions.
 	partitionedTable []table.PartitionedTable

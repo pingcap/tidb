@@ -206,7 +206,7 @@ func applyPredicateSimplificationHelper(sctx base.PlanContext, predicates []expr
 	}
 	simplifiedPredicate := predicates
 	exprCtx := sctx.GetExprCtx()
-	simplifiedPredicate = PushDownNot(sctx.GetExprCtx(), simplifiedPredicate)
+	simplifiedPredicate = PushDownNot(sctx, simplifiedPredicate)
 	// In some scenarios, we need to perform constant propagation,
 	// while in others, we merely aim to achieve simplification.
 	// Thus, we utilize a switch to govern this particular logic.

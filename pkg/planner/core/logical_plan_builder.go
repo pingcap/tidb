@@ -2030,6 +2030,7 @@ func (b *PlanBuilder) buildProjection(ctx context.Context, p base.LogicalPlan, f
 	}
 	// implicitly project expand grouping set cols, if not used later, it will being pruned out in logical column pruner.
 	schema, newNames, proj.Exprs = b.implicitProjectGroupingSetCols(schema, newNames, proj.Exprs)
+	newNames = b.ftsScore.project(proj, schema, newNames)
 
 	proj.SetSchema(schema)
 	proj.SetOutputNames(newNames)
@@ -4551,10 +4552,53 @@ func (b *PlanBuilder) TableHints() *h.PlanHints {
 	return b.tableHintInfo[len(b.tableHintInfo)-1]
 }
 
+type ftsScoreFinder struct{ found bool }
+
+func (f *ftsScoreFinder) Enter(n ast.Node) bool {
+	switch v := n.(type) {
+	case *ast.SubqueryExpr:
+		return true
+	case *ast.FuncCallExpr:
+		f.found = v.FnName.L == ast.FTSScore
+		return f.found
+	}
+	return false
+}
+
+func (f *ftsScoreFinder) Leave(ast.Node) bool { return !f.found }
+
+// Bind before a projection subquery can add an Apply with a copy of the input schema.
+func (b *PlanBuilder) bindFTSScore(sel *ast.SelectStmt, p base.LogicalPlan) error {
+	selection, ok := p.(*logicalop.LogicalSelection)
+	if !ok || selection.QueryBlockOffset() != b.getSelectOffset() || !containsFullTextSearchFn(selection.Conditions) {
+		return nil
+	}
+	finder := &ftsScoreFinder{}
+	if sel.OrderBy != nil {
+		ast.Walk(sel.OrderBy, finder)
+	}
+	orderBy := finder.found
+	if !orderBy {
+		ast.Walk(sel.Fields, finder)
+		if !finder.found {
+			return nil
+		}
+	}
+	ds, ok := selection.Children()[0].(*logicalop.DataSource)
+	if !ok {
+		return plannererrors.ErrWrongUsage.FastGen("FTS_SCORE() requires a single full-text data source")
+	}
+	b.ftsScore = ftsScoreBinding{column: ds.EnsureFTSScoreColumn(), orderBy: orderBy}
+	return nil
+}
+
 func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p base.LogicalPlan, err error) {
+	outerScore := b.ftsScore
+	b.ftsScore = ftsScoreBinding{}
 	b.pushSelectOffset(sel.QueryBlockOffset)
 	b.pushTableHints(sel.TableHints, sel.QueryBlockOffset)
 	defer func() {
+		b.ftsScore = outerScore
 		b.popSelectOffset()
 		// table hints are only visible in the current SELECT statement.
 		b.popTableHints()
@@ -4816,6 +4860,12 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 		}
 		for agg, idx := range totalMap {
 			totalMap[agg] = aggIndexMap[idx]
+		}
+	} else if sel.Where != nil && b.ctx.GetSessionVars().StmtCtx.FTSFunctionIsUsed {
+		// An explicit aggregation has no per-document score. DISTINCT is
+		// applied later, after projecting scores from individual documents.
+		if err := b.bindFTSScore(sel, p); err != nil {
+			return nil, err
 		}
 	}
 

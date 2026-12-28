@@ -27,37 +27,35 @@ import (
 
 const maxFTSTopK = ^uint32(0)
 
-// resolveFTSScore binds the zero-argument call before folding and column
-// pruning, so ORDER BY treats it as a per-row value. Do not look through a
-// derived table or bind to a different query block's full-text predicate.
+type ftsScoreBinding struct {
+	column  *expression.Column
+	orderBy bool
+}
+
+// Resolve the bound column by identity, independently of intermediate operators.
 func (ctx *exprRewriterPlanCtx) resolveFTSScore() (*expression.Column, error) {
 	if ctx == nil || ctx.builder == nil || (ctx.curClause != fieldList && ctx.curClause != orderByClause) {
 		return nil, plannererrors.ErrWrongUsage.FastGen("FTS_SCORE() is only supported in SELECT and ORDER BY")
 	}
-	plan := ctx.plan
-	var projection *logicalop.LogicalProjection
-	if ctx.curClause == orderByClause {
-		projection, _ = plan.(*logicalop.LogicalProjection)
-		if projection != nil {
-			plan = projection.Children()[0]
+	if score := ctx.builder.ftsScore.column; score != nil && ctx.plan != nil {
+		if col := ctx.plan.Schema().RetrieveColumn(score); col != nil {
+			return col, nil
 		}
 	}
-	selection, ok := plan.(*logicalop.LogicalSelection)
-	if !ok || selection.QueryBlockOffset() != ctx.builder.getSelectOffset() || !containsFullTextSearchFn(selection.Conditions) {
-		return nil, plannererrors.ErrWrongUsage.FastGen("FTS_SCORE() requires a full-text match in WHERE of the same query block")
+	return nil, plannererrors.ErrWrongUsage.FastGen("FTS_SCORE() requires a full-text match in WHERE of the same query block")
+}
+
+func (s ftsScoreBinding) project(proj *logicalop.LogicalProjection, schema *expression.Schema, names types.NameSlice) types.NameSlice {
+	if !s.orderBy || schema.Contains(s.column) {
+		return names
 	}
-	ds, ok := selection.Children()[0].(*logicalop.DataSource)
-	if !ok {
-		return nil, plannererrors.ErrWrongUsage.FastGen("FTS_SCORE() requires a single full-text data source")
-	}
-	score := ds.EnsureFTSScoreColumn()
-	if projection != nil && !projection.Schema().Contains(score) {
-		// buildSelect trims auxiliary sort columns from the final result.
-		projection.Exprs = append(projection.Exprs, score)
-		projection.Schema().Append(score)
-		projection.SetOutputNames(append(projection.OutputNames(), types.EmptyName))
-	}
-	return score, nil
+	// Keep a sort-only score through HAVING and DISTINCT without making it
+	// addressable by a user-supplied ORDER BY position.
+	aux := s.column.Clone().(*expression.Column)
+	aux.IsHidden = true
+	proj.Exprs = append(proj.Exprs, s.column)
+	schema.Append(aux)
+	return append(names, types.EmptyName)
 }
 
 // FullTextIndexPlanVisitor tracks the parent chain above each DataSource for

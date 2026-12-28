@@ -130,14 +130,11 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 	if err != nil {
 		return plannererrors.ErrWrongUsage.FastGen("%s", err.Error())
 	}
-	if selected == nil || !selected.matchedCondIndexes.Equals(ftsCondIndexes) {
+	if selected == nil {
 		return nil
 	}
 	removableCondIndexes := selected.removableCondIndexes
 	rebuiltConds := selected.rebuiltConds
-	if len(selected.requiredRebuilt) != ftsCondIndexes.Len() || len(rebuiltConds) < ftsCondIndexes.Len() {
-		return plannererrors.ErrWrongUsage.FastGen("failed to rebuild the full-text query expression")
-	}
 	if removableCondIndexes.Len() > ftsCondIndexes.Len() {
 		if !ftsConditionsOwned(ds, removableCondIndexes) {
 			// Keep all rebuilt conditions as safe FTS prefilters, but fall back to
@@ -147,7 +144,7 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 		}
 	}
 	rebuiltExpr := expression.ComposeCNFCondition(ds.SCtx().GetExprCtx(), rebuiltConds...)
-	if !containsPositiveFTSMatch(rebuiltExpr) {
+	if !ContainsPositiveFTSMatch(rebuiltExpr) {
 		return plannererrors.ErrWrongUsage.FastGen("scored pure-negative FTS match expression is not supported")
 	}
 	if !expression.CanExprsPushDown(
@@ -225,9 +222,9 @@ func hasPublicFTSIndex(table *model.TableInfo) bool {
 	return false
 }
 
-// containsPositiveFTSMatch mirrors the scored-query validation in the columnar
+// ContainsPositiveFTSMatch mirrors the scored-query validation in the columnar
 // engine. A match below NOT does not make that subtree positive.
-func containsPositiveFTSMatch(expr expression.Expression) bool {
+func ContainsPositiveFTSMatch(expr expression.Expression) bool {
 	scalar, ok := expr.(*expression.ScalarFunction)
 	if !ok {
 		return false
@@ -236,13 +233,7 @@ func containsPositiveFTSMatch(expr expression.Expression) bool {
 	case ast.FTSMatchWord:
 		return true
 	case ast.LogicAnd, ast.LogicOr, ast.IsTruthWithNull:
-		for _, child := range scalar.GetArgs() {
-			if containsPositiveFTSMatch(child) {
-				return true
-			}
-		}
-	case ast.UnaryNot:
-		return false
+		return slices.ContainsFunc(scalar.GetArgs(), ContainsPositiveFTSMatch)
 	}
 	return false
 }
@@ -250,17 +241,12 @@ func containsPositiveFTSMatch(expr expression.Expression) bool {
 func (bindings ftsIndexBindings) collectFTSIndexCoveredConditions(
 	ds *DataSource,
 	index *model.IndexInfo,
-	requiredIndexes intset.FastIntSet,
 	requiredRebuilt map[int]expression.Expression,
 ) (removableIndexes, coveredIndexes intset.FastIntSet, rebuiltConds []expression.Expression) {
 	rebuiltConds = make([]expression.Expression, 0, len(ds.PushedDownConds))
 	pushDownCtx := util.GetPushDownCtx(ds.SCtx())
 	for i, condition := range ds.PushedDownConds {
-		if requiredIndexes.Has(i) {
-			rebuilt, ok := requiredRebuilt[i]
-			if !ok {
-				continue
-			}
+		if rebuilt, ok := requiredRebuilt[i]; ok {
 			removableIndexes.Insert(i)
 			coveredIndexes.Insert(i)
 			rebuiltConds = append(rebuiltConds, rebuilt)
@@ -381,8 +367,6 @@ type ftsIndexCandidate struct {
 	bindings             ftsIndexBindings
 	index                *model.IndexInfo
 	path                 *util.AccessPath
-	matchedCondIndexes   intset.FastIntSet
-	requiredRebuilt      map[int]expression.Expression
 	removableCondIndexes intset.FastIntSet
 	coveredCondIndexes   intset.FastIntSet
 	rebuiltConds         []expression.Expression
@@ -391,12 +375,6 @@ type ftsIndexCandidate struct {
 // ftsIndexBindings holds each match leaf's native query and analyzer choices while
 // evaluating one candidate index. Only the winning bindings are serialized.
 type ftsIndexBindings map[*expression.ScalarFunction]*expression.QueryClause
-
-// additionalCoveredConditionCount excludes the required FTS predicates,
-// which every eligible candidate must already cover.
-func (c *ftsIndexCandidate) additionalCoveredConditionCount() int {
-	return c.coveredCondIndexes.Len() - c.matchedCondIndexes.Len()
-}
 
 func selectFTSIndex(
 	ds *DataSource,
@@ -428,9 +406,7 @@ func selectFTSIndex(
 			continue
 		}
 		bindings := make(ftsIndexBindings)
-		matchedCondIndexes := intset.NewFastIntSet()
 		rebuiltExprs := make(map[int]expression.Expression, ftsCondIndexes.Len())
-		fullyCovered := true
 		ftsCondIndexes.ForEach(func(i int) {
 			searchExpr := unwrapFTSPredicate(ds.PushedDownConds[i])
 			rebuiltExpr, ok, err := bindings.checkExprCoveredByColumnarFTSAndRebuild(
@@ -440,29 +416,26 @@ func selectFTSIndex(
 				if bindingErr == nil && err != nil {
 					bindingErr = err
 				}
-				fullyCovered = false
 				return
 			}
-			matchedCondIndexes.Insert(i)
 			rebuiltExprs[i] = rebuiltExpr
 		})
-		if !fullyCovered {
+		// Only candidates covering every required match can compete on total coverage.
+		if len(rebuiltExprs) != ftsCondIndexes.Len() {
 			continue
 		}
 		removableCondIndexes, coveredCondIndexes, rebuiltConds := bindings.collectFTSIndexCoveredConditions(
-			ds, index, ftsCondIndexes, rebuiltExprs,
+			ds, index, rebuiltExprs,
 		)
 		candidate := &ftsIndexCandidate{
 			bindings:             bindings,
 			index:                index,
 			path:                 path,
-			matchedCondIndexes:   matchedCondIndexes,
-			requiredRebuilt:      rebuiltExprs,
 			removableCondIndexes: removableCondIndexes,
 			coveredCondIndexes:   coveredCondIndexes,
 			rebuiltConds:         rebuiltConds,
 		}
-		if best == nil || candidate.additionalCoveredConditionCount() > best.additionalCoveredConditionCount() {
+		if best == nil || candidate.coveredCondIndexes.Len() > best.coveredCondIndexes.Len() {
 			best = candidate
 		}
 	}
