@@ -1084,6 +1084,19 @@ func calculatePlanDigestFunc(sctx sessionctx.Context, stmt ast.StmtNode) (planDi
 	return digest.String(), nil
 }
 
+func getExecutedPlanDigest(sctx sessionctx.Context) (planDigest string) {
+	stmtCtx := sctx.GetSessionVars().StmtCtx
+	if _, digest := stmtCtx.GetPlanDigest(); digest != nil {
+		return digest.String()
+	}
+	p, ok := stmtCtx.GetPlan().(base.Plan)
+	if !ok {
+		return ""
+	}
+	_, digest := core.NormalizeFlatPlan(core.FlattenPhysicalPlan(p, false))
+	return digest.String()
+}
+
 func recordRelevantOptVarsAndFixes(sctx sessionctx.Context, stmt ast.StmtNode) (varNames []string, fixIDs []uint64, err error) {
 	sctx.GetSessionVars().ResetRelevantOptVarsAndFixes(true)
 	defer sctx.GetSessionVars().ResetRelevantOptVarsAndFixes(false)
@@ -1160,6 +1173,7 @@ func init() {
 		return dom.BindingHandle()
 	}
 	bindinfo.CalculatePlanDigest = calculatePlanDigestFunc
+	bindinfo.GetExecutedPlanDigest = getExecutedPlanDigest
 	bindinfo.RecordRelevantOptVarsAndFixes = recordRelevantOptVarsAndFixes
 	bindinfo.GenBriefPlanWithSCtx = genBriefPlanWithSCtx
 	stmtctx.PlanIDFunc = planIDFunc
