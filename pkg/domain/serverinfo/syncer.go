@@ -573,23 +573,7 @@ func (s *Syncer) TopologySyncLoop(exitCh chan struct{}) {
 	for {
 		select {
 		case <-ticker.C:
-			if isExitRequested(exitCh) {
-				return
-			}
-			err := s.StoreTopologyInfo(context.Background())
-			if err != nil {
-				logutil.BgLogger().Warn("refresh topology in loop failed", zap.Error(err))
-			}
 		case <-s.topologySyncCh:
-			if isExitRequested(exitCh) {
-				return
-			}
-			err := s.StoreTopologyInfo(context.Background())
-			if err != nil {
-				logutil.BgLogger().Warn("refresh topology in loop failed", zap.Error(err))
-			} else {
-				ticker.Reset(TopologyTimeToRefresh)
-			}
 		case <-s.TopologyDone():
 			if isExitRequested(exitCh) {
 				return
@@ -600,8 +584,16 @@ func (s *Syncer) TopologySyncLoop(exitCh chan struct{}) {
 			} else {
 				logutil.BgLogger().Info("server topology syncer restarted")
 			}
+			continue
 		case <-exitCh:
 			return
+		}
+		if isExitRequested(exitCh) {
+			return
+		}
+		err := s.StoreTopologyInfo(context.Background())
+		if err != nil {
+			logutil.BgLogger().Warn("refresh topology in loop failed", zap.Error(err))
 		}
 	}
 }
