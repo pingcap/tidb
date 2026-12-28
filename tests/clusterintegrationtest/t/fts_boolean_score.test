@@ -7,16 +7,44 @@ insert into fts_boolean_score values
     (1, 17, 'alpha', 'bravo charlie'),
     (2, 17, 'alpha', 'charlie'),
     (3, 17, 'delta', 'charlie'),
-    (4, 18, 'alpha alpha alpha', 'bravo bravo');
+    (4, 18, 'alpha alpha alpha delta', 'bravo bravo charlie'),
+    (5, 18, 'alpha', 'other'),
+    (6, null, 'other', 'charlie');
 --wait_tiflash_replica_ready
 
-# Row 2 matches A and C only. A contributes to A AND (B OR C), but not to (A AND B) OR C.
-select l.id, round(l.score - r.score, 5) > 0 as extra_score
-from (select id, fts_score() as score from fts_boolean_score
-      where fts_match_word('alpha', title) and (fts_match_word('bravo', body) or fts_match_word('charlie', body))) l
-join (select id, fts_score() as score from fts_boolean_score
-      where (fts_match_word('alpha', title) and fts_match_word('bravo', body)) or fts_match_word('charlie', body)) r
-on l.id = r.id order by l.id;
+# Keep every hit from each grouping. Row 2 scores A only in the first grouping.
+# D removes row 3 from the last query and suppresses C's score on row 4.
+with a as (
+    select id, fts_score() as s from fts_boolean_score where fts_match_word('alpha', title)
+), b as (
+    select id, fts_score() as s from fts_boolean_score where fts_match_word('bravo', body)
+), c as (
+    select id, fts_score() as s from fts_boolean_score where fts_match_word('charlie', body)
+), hits as (
+    select 'and_or' as form, id, fts_score() as s from fts_boolean_score
+    where fts_match_word('alpha', title) and (fts_match_word('bravo', body) or fts_match_word('charlie', body))
+    union all
+    select 'or_and', id, fts_score() from fts_boolean_score
+    where (fts_match_word('alpha', title) and fts_match_word('bravo', body)) or fts_match_word('charlie', body)
+    union all
+    select 'or_not', id, fts_score() from fts_boolean_score
+    where (fts_match_word('alpha', title) and fts_match_word('bravo', body))
+       or (fts_match_word('charlie', body) and not fts_match_word('delta', title))
+)
+select h.form, h.id, abs(h.s - case
+    when h.id = 4 and h.form = 'or_not' then a.s + b.s
+    when h.id = 2 and h.form = 'and_or' then a.s + c.s
+    when h.id in (2, 3, 6) then c.s
+    else a.s + b.s + c.s
+end) < 1e-5 as valid_score
+from hits h left join a on h.id = a.id left join b on h.id = b.id left join c on h.id = c.id
+order by h.form, h.id;
+
+# Row 5 matches only the first group and row 6 only the second.
+select id from fts_boolean_score
+where (fts_match_word('alpha', title) or fts_match_word('delta', title))
+  and (fts_match_word('bravo', body) or fts_match_word('charlie', body))
+order by id;
 
 # The higher-scoring row from tenant 18 must not displace the match from tenant 17.
 select id from fts_boolean_score where tenant_id = 17
@@ -26,6 +54,76 @@ order by fts_score() desc limit 1;
 select id, abs(s - single_score) < 0.00001 as same_score
 from (select id, fts_score() as s from fts_boolean_score
       where fts_match_word('alpha', title) and not fts_match_word('bravo', body)) n
-join (select id, fts_match_word('alpha', title) as single_score from fts_boolean_score
+left join (select id, fts_match_word('alpha', title) as single_score from fts_boolean_score
       where fts_match_word('alpha', title)) a using (id) order by id;
 drop table fts_boolean_score;
+
+# The same tenant value is available both as an EXACT lookup and as a residual filter.
+# Equal title lengths give the three text hits distinct scores in every index state.
+drop table if exists fts_boolean_tenant;
+create table fts_boolean_tenant(
+    id int primary key, title text, tenant_id int, tenant_copy int,
+    fulltext key ft(title with (standard), tenant_id with (exact))
+);
+insert into fts_boolean_tenant values
+    (1, 'database backup alpha',      17,   17),
+    (2, 'database database beta',     18,   18),
+    (3, 'backup other gamma',         17,   17),
+    (4, 'other delta zeta',           19,   19),
+    (5, 'database database database', null, null),
+    (6, 'other delta zeta',           null, null);
+--wait_tiflash_replica_ready
+
+# Both paths must keep the OR score, including both terms on row 1.
+with unfiltered as (
+    select id, fts_score() as s from fts_boolean_tenant
+    where fts_match_word('database', title) or fts_match_word('backup', title)
+), hits as (
+    select 'exact' as path, id, fts_score() as s from fts_boolean_tenant
+    where (fts_match_word('database', title) or fts_match_word('backup', title)) and tenant_id = 17
+    union all
+    select 'residual', id, fts_score() from fts_boolean_tenant
+    where (fts_match_word('database', title) or fts_match_word('backup', title)) and tenant_copy = 17
+)
+select h.path, h.id, u.s > 0 and abs(h.s - u.s) < 1e-5 as same_score
+from hits h left join unfiltered u on h.id = u.id order by h.path, h.id;
+
+# An exact branch can match independently, with or without a score request.
+select count(*) from fts_boolean_tenant where fts_match_word('database', title) or tenant_id = 17;
+select id from fts_boolean_tenant where tenant_id = 17 or fts_match_word('database', title) order by id;
+select id from fts_boolean_tenant where fts_match_word('database', title) or tenant_id in (17, 19) order by id;
+
+# Row 1 matches both branches. Row 3 matches only the tenant and must survive TopK at zero.
+with hits as (
+    select id, fts_score() as s from fts_boolean_tenant
+    where fts_match_word('database', title) or tenant_id = 17 order by s desc limit 4
+), term as (
+    select id, fts_score() as s from fts_boolean_tenant where fts_match_word('database', title)
+)
+select h.id, h.s = 0 as zero_score, abs(h.s - term.s) < 1e-5 as same_score
+from hits h left join term on h.id = term.id order by h.s desc;
+
+# Both higher-scoring rows fail the residual filter. Limiting the index to two would lose both hits.
+select id, fts_score() = 0 as zero_score from fts_boolean_tenant
+where (fts_match_word('database', title) or tenant_id = 17) and tenant_copy = 17
+order by fts_score() desc limit 2;
+
+# No text hits. The limit must still return the two tenant matches, in either order.
+select id, s from (
+    select id, fts_score() as s from fts_boolean_tenant
+    where fts_match_word('absent', title) or tenant_id = 17 order by s desc limit 2
+) hits order by id;
+
+# Only an exact filter supplies a positive lookup. Neither it nor the exclusion scores.
+select id, fts_score() as s from fts_boolean_tenant
+where not fts_match_word('database', title) or tenant_id = 17 order by id;
+select id, fts_score() as s from fts_boolean_tenant
+where not fts_match_word('database', title) and tenant_id = 17 order by id;
+
+# An uncovered condition can be rechecked after AND, but doing so after OR would miss row 3.
+select id from fts_boolean_tenant where fts_match_word('database', title) and tenant_copy = 17;
+-- error 1221
+select id from fts_boolean_tenant where fts_match_word('database', title) or tenant_copy = 17;
+-- error 1221
+select id from fts_boolean_tenant where fts_match_word('database', title) or tenant_id > 16;
+drop table fts_boolean_tenant;
