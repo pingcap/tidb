@@ -3666,38 +3666,6 @@ func (s *session) CloseForReset() {
 	s.close(false)
 }
 
-// CleanupForFailedReset releases transactions, locks, and session state when
-// COM_RESET_CONNECTION fails before replacing the session.
-func (s *session) CleanupForFailedReset(ctx context.Context) {
-	s.RollbackTxn(ctx)
-	s.sessionVars.TxnCtx.StartTS = 0
-	s.sessionVars.TxnCtx.TemporaryTables = nil
-	if s.HasLockedTables() && config.TableLockEnabled() {
-		lockedTables := s.GetAllTableLocks()
-		if err := domain.GetDomain(s).DDLExecutor().UnlockTables(s, lockedTables); err != nil {
-			logutil.Logger(ctx).Error("release table lock failed during failed connection reset",
-				zap.Uint64("conn", s.sessionVars.ConnectionID), zap.Error(err))
-		}
-	}
-	s.ReleaseAllAdvisoryLocks()
-	// Delete entries individually rather than calling WithdrawAllPreparedStmt so a
-	// later Close does not double-decrement PreparedStmtCount.
-	for stmtID := range s.sessionVars.PreparedStmts {
-		s.sessionVars.RemovePreparedStmt(stmtID)
-	}
-	clear(s.sessionVars.PreparedStmtNameToID)
-	if s.sessionPlanCache != nil && s.sessionPlanCache.Size() > 0 {
-		s.sessionPlanCache.DeleteAll()
-	}
-	s.sessionVars.LocalTemporaryTables = nil
-	s.sessionVars.TemporaryTableData = nil
-	s.sessionVars.ActiveRoles = nil
-	if s.sessionVars.UserVars != nil {
-		s.sessionVars.UserVars.Reset()
-	}
-	s.sessionVars.StmtCtx.PrevLastInsertID = 0
-}
-
 func (s *session) close(removeMemPool bool) {
 	// TODO: do clean table locks when session exited without execute Close.
 	// TODO: do clean table locks when tidb-server was `kill -9`.

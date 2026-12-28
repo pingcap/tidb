@@ -377,15 +377,6 @@ func (tc *TiDBContext) CloseForReset() {
 	tc.Session.CloseForReset()
 }
 
-// CleanupForFailedReset rolls back the active transaction, closes prepared
-// statements, and releases session resources while keeping the context usable.
-func (tc *TiDBContext) CleanupForFailedReset(ctx context.Context) {
-	// Roll back first so row locks are released and TxnCtx.CouldRetry is false before closing statements.
-	tc.Session.RollbackTxn(ctx)
-	tc.closeStatements()
-	tc.Session.CleanupForFailedReset(ctx)
-}
-
 // Close implements QueryCtx Close method.
 func (tc *TiDBContext) Close() error {
 	tc.closeStatements()

@@ -62,6 +62,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/executor"
@@ -2871,14 +2872,14 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 
 	tidbCtx, err := cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
 	if err != nil {
-		oldCtx.CleanupForFailedReset(ctx)
+		cleanupFailedResetContext(ctx, oldCtx)
 		return err
 	}
 	// Keep the old session only when account verification itself fails.
 	replaced, err := tidbCtx.ResetConnection(ctx, oldCtx.Session, cc.dbname)
 	if !replaced {
 		tidbCtx.CloseForReset()
-		oldCtx.CleanupForFailedReset(ctx)
+		cleanupFailedResetContext(ctx, oldCtx)
 		return err
 	}
 	if err != nil {
@@ -2896,6 +2897,37 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 		return err
 	}
 	return cc.handleCommonConnectionReset(ctx)
+}
+
+func cleanupFailedResetContext(ctx context.Context, tc *TiDBContext) {
+	// Roll back first so row locks are released and TxnCtx.CouldRetry is false before closing statements.
+	tc.Session.RollbackTxn(ctx)
+	tc.closeStatements()
+	vars := tc.GetSessionVars()
+	vars.TxnCtx.StartTS = 0
+	vars.TxnCtx.TemporaryTables = nil
+	if tc.Session.HasLockedTables() && config.TableLockEnabled() {
+		lockedTables := tc.Session.GetAllTableLocks()
+		if err := domain.GetDomain(tc.Session).DDLExecutor().UnlockTables(tc.Session, lockedTables); err != nil {
+			logutil.Logger(ctx).Error("release table lock failed during failed connection reset",
+				zap.Uint64("conn", vars.ConnectionID), zap.Error(err))
+		}
+	}
+	tc.Session.ReleaseAllAdvisoryLocks()
+	// Delete entries individually rather than calling WithdrawAllPreparedStmt so a
+	// later Close does not double-decrement PreparedStmtCount.
+	for stmtID := range vars.PreparedStmts {
+		vars.RemovePreparedStmt(stmtID)
+	}
+	clear(vars.PreparedStmtNameToID)
+	if cache := tc.Session.GetSessionPlanCache(); cache != nil && cache.Size() > 0 {
+		cache.DeleteAll()
+	}
+	vars.LocalTemporaryTables = nil
+	vars.TemporaryTableData = nil
+	vars.ActiveRoles = nil
+	vars.UserVars = variable.NewUserVars()
+	vars.StmtCtx.PrevLastInsertID = 0
 }
 
 func (cc *clientConn) handleCommonConnectionReset(ctx context.Context) error {
