@@ -34,7 +34,6 @@ import (
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
-	"github.com/pingcap/tidb/pkg/executor/importer/importuri"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -5197,6 +5196,27 @@ func (v *importIntoCollAssignmentChecker) Leave(node ast.Node) bool {
 	return v.err == nil
 }
 
+// importIntoUsesCredentialsFile checks the IMPORT INTO source and explicit cloud_storage_uri,
+// excluding the administrator-configured default.
+func importIntoUsesCredentialsFile(source *url.URL, options []*ast.LoadDataOpt) bool {
+	if objstore.UsesCredentialsFile(source) {
+		return true
+	}
+	// Options are literals. Leave malformed values to normal option validation.
+	for _, opt := range options {
+		if opt.Name != ast.CloudStorageURI {
+			continue
+		}
+		if value, ok := opt.Value.(ast.ValueExpr); ok {
+			u, err := objstore.ParseRawURL(value.GetString())
+			if err == nil && objstore.UsesCredentialsFile(u) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStmt) (base.Plan, error) {
 	mockTablePlan := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
 	var (
@@ -5211,7 +5231,7 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 			return nil, err
 		}
 		isLocal := objstore.IsLocal(u)
-		needsFilePriv = isLocal || importuri.UsesCredentialsFile(u, ld.Options)
+		needsFilePriv = isLocal || importIntoUsesCredentialsFile(u, ld.Options)
 		if semv1.IsEnabled() && needsFilePriv {
 			feature := "IMPORT INTO with credentials-file"
 			if isLocal {
