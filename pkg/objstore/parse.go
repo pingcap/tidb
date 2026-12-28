@@ -341,9 +341,9 @@ func IsLocal(u *url.URL) bool {
 	return u.Scheme == "local" || u.Scheme == "file" || u.Scheme == ""
 }
 
-// usesCredentialsFile reports whether parsing a GCS backend can read a server
+// UsesCredentialsFile reports whether parsing a GCS backend can read a server
 // file. Check all aliases before ExtractQueryParameters selects a value.
-func usesCredentialsFile(u *url.URL) bool {
+func UsesCredentialsFile(u *url.URL) bool {
 	if u.Scheme != "gs" && u.Scheme != "gcs" {
 		return false
 	}
@@ -358,27 +358,6 @@ func usesCredentialsFile(u *url.URL) bool {
 		}
 		for _, param := range params {
 			if param != "" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// ImportUsesCredentialsFile checks the source and explicit cloud_storage_uri,
-// excluding the administrator-configured default. A nil source denotes a client file.
-func ImportUsesCredentialsFile(source *url.URL, options []*ast.LoadDataOpt) bool {
-	if source != nil && usesCredentialsFile(source) {
-		return true
-	}
-	// Options are literals. Leave malformed values to normal option validation.
-	for _, opt := range options {
-		if opt.Name != ast.CloudStorageURI {
-			continue
-		}
-		if value, ok := opt.Value.(ast.ValueExpr); ok {
-			u, err := ParseRawURL(value.GetString())
-			if err == nil && usesCredentialsFile(u) {
 				return true
 			}
 		}

@@ -17,6 +17,7 @@ package sem
 import (
 	"net/url"
 
+	"github.com/pingcap/tidb/pkg/importinto"
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 )
@@ -110,10 +111,10 @@ var ImportFromLocalRule SQLRule = func(stmt ast.StmtNode) bool {
 		if err != nil {
 			return false
 		}
-		return objstore.IsLocal(u) || objstore.ImportUsesCredentialsFile(u, stmt.Options)
+		return objstore.IsLocal(u) || importinto.UsesCredentialsFile(u, stmt.Options)
 	case *ast.LoadDataStmt:
 		if stmt.FileLocRef == ast.FileLocClient {
-			return objstore.ImportUsesCredentialsFile(nil, stmt.Options)
+			return importinto.UsesCredentialsFile(nil, stmt.Options)
 		}
 
 		u, err := url.Parse(stmt.Path)
@@ -121,7 +122,7 @@ var ImportFromLocalRule SQLRule = func(stmt ast.StmtNode) bool {
 			return false
 		}
 
-		return objstore.IsLocal(u) || objstore.ImportUsesCredentialsFile(u, stmt.Options)
+		return objstore.IsLocal(u) || importinto.UsesCredentialsFile(u, stmt.Options)
 	}
 
 	return false
