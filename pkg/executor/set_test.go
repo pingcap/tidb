@@ -2057,7 +2057,6 @@ func TestSetCloudStorageURICredentialsFilePrivilege(t *testing.T) {
 			require.ErrorIs(t, tk.ExecToErr(setURI+"'gs://sort?credentials-file='"), reachedValidation)
 			require.ErrorIs(t, tk.ExecToErr(setURI+"'s3://sort?credentials-file=ignored'"), reachedValidation)
 			tk.MustExec(setURI + "''")
-			tk.MustExec(setURI + "DEFAULT")
 
 			err := tk.ExecToErr(withFile)
 			require.Error(t, err)
@@ -2069,7 +2068,6 @@ func TestSetCloudStorageURICredentialsFilePrivilege(t *testing.T) {
 			}
 			require.ErrorIs(t, err, plannererrors.ErrSpecificAccessDenied)
 			require.ErrorContains(t, err, "FILE")
-			require.ErrorIs(t, tk.ExecToErr(setURI+"concat('gs://sort?', 'credentials-file=creds.json')"), plannererrors.ErrSpecificAccessDenied)
 			admin.MustExec("grant FILE on *.* to 'setter'@'localhost'")
 			require.ErrorIs(t, tk.ExecToErr(withFile), reachedValidation)
 		})

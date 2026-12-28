@@ -1323,16 +1323,9 @@ func (n *VariableAssignment) Restore(ctx *format.RestoreCtx) error {
 		// API keys must not be exposed through statement restoration used by
 		// processlist, statement logging, and audit paths.
 		ctx.WriteString("******")
-	} else if strings.EqualFold(n.Name, TiDBCloudStorageURI) {
-		switch value := n.Value.(type) {
-		case ValueExpr:
-			ctx.WritePlain(RedactURL(value.GetString()))
-		case *DefaultExpr:
-			ctx.WriteKeyWord("DEFAULT")
-		default:
-			// Expressions can contain URI fragments that cannot be redacted separately.
-			ctx.WriteString("******")
-		}
+	} else if n.Name == TiDBCloudStorageURI {
+		// need to redact the url for safety when `show processlist;`
+		ctx.WritePlain(RedactURL(n.Value.(ValueExpr).GetString()))
 	} else if err := n.Value.Restore(ctx); err != nil {
 		return errors.Annotate(err, "An error occurred while restore VariableAssignment.Value")
 	}
