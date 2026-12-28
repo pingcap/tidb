@@ -30,6 +30,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	ks3aws "github.com/ks3sdklib/aws-sdk-go/aws"
 	"github.com/pingcap/kvproto/pkg/brpb"
+	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/objstore/ossstore/ecsmeta"
 	"github.com/pingcap/tidb/pkg/objstore/recording"
 	"github.com/pingcap/tidb/pkg/objstore/s3like"
@@ -37,6 +38,8 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -64,6 +67,22 @@ func TestAliyunEndpointPrefersAWSCredentialChain(t *testing.T) {
 }
 
 func TestOssRAMCredentialsProvider(t *testing.T) {
+	t.Run("warn on failure without logging credentials", func(t *testing.T) {
+		core, logs := observer.New(zap.WarnLevel)
+		t.Cleanup(log.ReplaceGlobals(zap.New(core), &log.ZapProperties{}))
+
+		fetchErr := fmt.Errorf("metadata failure: test-secret")
+		provider := &ossRAMCredentialsProvider{fetch: func(context.Context) (ecsmeta.Credentials, error) {
+			return ecsmeta.Credentials{}, fetchErr
+		}}
+		_, err := provider.Retrieve(t.Context())
+		require.ErrorIs(t, err, fetchErr)
+		entries := logs.FilterLevelExact(zap.WarnLevel).All()
+		require.Len(t, entries, 1)
+		require.Equal(t, "failed to get aliyun ram credential", entries[0].Message)
+		require.NotContains(t, fmt.Sprint(entries[0].ContextMap()), "test-secret")
+	})
+
 	var fetches atomic.Int32
 	fetch := func(context.Context) (ecsmeta.Credentials, error) {
 		n := fetches.Add(1)

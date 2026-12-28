@@ -463,6 +463,9 @@ type ossRAMCredentialsProvider struct {
 func (p *ossRAMCredentialsProvider) Retrieve(ctx context.Context) (aws.Credentials, error) {
 	cred, err := p.fetch(ctx)
 	if err != nil {
+		// SendCredentials is best-effort. Keep a diagnostic without logging
+		// the provider error, which may contain sensitive metadata.
+		log.Warn("failed to get aliyun ram credential")
 		return aws.Credentials{}, errors.Trace(err)
 	}
 	// The outer AWS CredentialsCache refreshes this provider based on Expires.
