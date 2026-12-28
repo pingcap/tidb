@@ -78,6 +78,28 @@ t	CREATE TABLE `t` (
   KEY `b` (`b`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
 PARTITION BY KEY (`a`) PARTITIONS 5
+DROP TABLE IF EXISTS t_system_time_alter;
+CREATE TABLE t_system_time_alter (
+a INT PRIMARY KEY
+) PARTITION BY HASH(a) PARTITIONS 2;
+SHOW CREATE TABLE t_system_time_alter;
+Table	Create Table
+t_system_time_alter	CREATE TABLE `t_system_time_alter` (
+  `a` int NOT NULL,
+  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+PARTITION BY HASH (`a`) PARTITIONS 2
+ALTER TABLE t_system_time_alter
+PARTITION BY SYSTEM_TIME (PARTITION p0 CURRENT);
+Error 8200 (HY000): ALTER TABLE ... PARTITION BY SYSTEM_TIME is not supported
+SHOW CREATE TABLE t_system_time_alter;
+Table	Create Table
+t_system_time_alter	CREATE TABLE `t_system_time_alter` (
+  `a` int NOT NULL,
+  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+PARTITION BY HASH (`a`) PARTITIONS 2
+DROP TABLE t_system_time_alter;
 drop table if exists test.issue50972_1, test.issue50972_2, test.issue50972_3;
 CREATE TABLE test.issue50972_1 (id1 int) PARTITION BY HASH( test.issue50972_1.id1 ) PARTITIONS 4;
 CREATE TABLE test.issue50972_2 (id2 int) PARTITION BY RANGE (test.issue50972_2.id2) ( PARTITION p0 VALUES LESS THAN (6));
