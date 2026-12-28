@@ -32,6 +32,8 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/util/benchdaily"
@@ -2140,4 +2142,67 @@ func BenchmarkPipelinedUpdate(b *testing.B) {
 		b.StopTimer()
 	}
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds()/int64(b.N*batchSize*batchNum)), "ns/row")
+}
+
+var briefPlanBenchSink string
+
+func BenchmarkSetProcessInfoLazyVsEagerBriefPlan(b *testing.B) {
+	logutil.InitLogger(&logutil.LogConfig{Config: log.Config{Level: "fatal"}})
+	se, do, st := prepareBenchSession()
+	defer func() {
+		se.Close()
+		do.Close()
+		st.Close()
+	}()
+	mustExecute(se, "create table t_proc_bench (id int primary key, k int, v varchar(64), index idx_k(k))")
+	mustExecute(se, "create table t_proc_bench2 (id int primary key, k int, v varchar(64))")
+	mustExecute(se, "insert into t_proc_bench values (1, 10, 'abc'), (2, 20, 'def')")
+	mustExecute(se, "insert into t_proc_bench2 values (1, 10, 'xyz')")
+
+	s := se.(*session)
+	ctx := context.Background()
+	queries := []struct {
+		name string
+		sql  string
+	}{
+		{name: "PointGet", sql: "select * from t_proc_bench where id = 1"},
+		{name: "JoinQuery", sql: "select t1.v, t2.v from t_proc_bench t1 left join t_proc_bench2 t2 on t1.k = t2.k where t1.k = 10"},
+	}
+
+	for _, q := range queries {
+		stmtNodes, err := s.Parse(ctx, q.sql)
+		require.NoError(b, err)
+		require.NoError(b, executor.ResetContextOfStmt(s, stmtNodes[0]))
+		compiler := executor.Compiler{Ctx: s}
+		execStmt, err := compiler.Compile(ctx, stmtNodes[0])
+		require.NoError(b, err)
+		plan := execStmt.Plan
+		now := time.Now()
+
+		b.Run(q.name+"/LazyComQueryAndSleep", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if pi := s.PeekProcessInfo(); pi != nil {
+					pi.FinalizeBriefBinaryPlanOnStmtReset()
+				}
+				s.currentPlan = plan
+				s.SetProcessInfo(q.sql, now, mysql.ComQuery, 0)
+				s.SetProcessInfo("", now, mysql.ComSleep, 0)
+			}
+		})
+
+		b.Run(q.name+"/EagerBaselineComQueryAndSleep", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if pi := s.PeekProcessInfo(); pi != nil {
+					pi.FinalizeBriefBinaryPlanOnStmtReset()
+				}
+				s.currentPlan = plan
+				briefPlanBenchSink = plannercore.GetBriefBinaryPlan(plan)
+				s.SetProcessInfo(q.sql, now, mysql.ComQuery, 0)
+				briefPlanBenchSink = plannercore.GetBriefBinaryPlan(plan)
+				s.SetProcessInfo("", now, mysql.ComSleep, 0)
+			}
+		})
+	}
 }

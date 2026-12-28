@@ -256,7 +256,23 @@ func (p *PhysicalTableReader) ExtractCorrelatedCols() (corCols []*expression.Cor
 
 // ExplainInfo implements Plan interface.
 func (p *PhysicalTableReader) ExplainInfo() string {
-	tablePlanInfo := "data:" + p.TablePlan.ExplainID().String()
+	return p.explainInfo(false)
+}
+
+// BriefExplainInfo returns ExplainInfo without child operator ID suffixes,
+// without mutating StmtCtx.IgnoreExplainIDSuffix.
+func (p *PhysicalTableReader) BriefExplainInfo() string {
+	return p.explainInfo(true)
+}
+
+func (p *PhysicalTableReader) explainInfo(brief bool) string {
+	var tablePlanID string
+	if brief {
+		tablePlanID = BriefExplainID(p.TablePlan)
+	} else {
+		tablePlanID = p.TablePlan.ExplainID().String()
+	}
+	tablePlanInfo := "data:" + tablePlanID
 
 	if p.ReadReqType == MPP {
 		return fmt.Sprintf("MppVersion: %d, %s", p.SCtx().GetSessionVars().ChooseMppVersion(), tablePlanInfo)

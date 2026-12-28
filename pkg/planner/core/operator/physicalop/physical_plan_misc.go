@@ -264,6 +264,23 @@ func (rf *RuntimeFilter) Assign(targetNode *PhysicalTableScan,
 		zap.String("RuntimeFilter", rf.String()))
 }
 
+// BriefExplainID returns the operator explain ID without the "_<id>" suffix
+// (matching ExplainID when StmtCtx.IgnoreExplainIDSuffix is true), without
+// reading or mutating StmtCtx.IgnoreExplainIDSuffix.
+func BriefExplainID(p base.Plan, isINLProbeChild ...bool) string {
+	if p.SCtx() == nil {
+		return p.ExplainID(isINLProbeChild...).String()
+	}
+	switch v := p.(type) {
+	case *CTEDefinition:
+		return v.ExplainID().String()
+	case *PhysicalCTEStorage:
+		return v.ExplainID().String()
+	default:
+		return p.TP(isINLProbeChild...)
+	}
+}
+
 // ExplainInfo explain info of runtime filter
 func (rf *RuntimeFilter) ExplainInfo(isBuildNode bool, ctx expression.EvalContext) string {
 	var builder strings.Builder

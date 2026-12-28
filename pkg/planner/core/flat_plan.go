@@ -185,6 +185,16 @@ type operatorCtx struct {
 
 // FlattenPhysicalPlan generates a FlatPhysicalPlan from a PhysicalPlan, Insert, Delete, Update, Explain or Execute.
 func FlattenPhysicalPlan(p base.Plan, buildSideFirst bool) *FlatPhysicalPlan {
+	var scalarSubQs []any
+	if p != nil && p.SCtx() != nil && p.SCtx().GetSessionVars() != nil {
+		scalarSubQs = p.SCtx().GetSessionVars().MapScalarSubQ
+	}
+	return FlattenPhysicalPlanWithScalarSubQ(p, buildSideFirst, scalarSubQs)
+}
+
+// FlattenPhysicalPlanWithScalarSubQ generates a FlatPhysicalPlan using a caller-captured
+// scalar subquery slice instead of reading SessionVars.MapScalarSubQ directly.
+func FlattenPhysicalPlanWithScalarSubQ(p base.Plan, buildSideFirst bool, scalarSubQs []any) *FlatPhysicalPlan {
 	if p == nil {
 		return nil
 	}
@@ -215,10 +225,7 @@ func FlattenPhysicalPlan(p base.Plan, buildSideFirst bool) *FlatPhysicalPlan {
 		res.CTEs = append(res.CTEs, cteExplained)
 		flattenedCTEPlan[cteDef.CTE.IDForStorage] = struct{}{}
 	}
-	if p.SCtx() == nil || p.SCtx().GetSessionVars() == nil {
-		return res
-	}
-	for _, scalarSubQ := range p.SCtx().GetSessionVars().MapScalarSubQ {
+	for _, scalarSubQ := range scalarSubQs {
 		castedScalarSubQ, ok := scalarSubQ.(*ScalarSubqueryEvalCtx)
 		if !ok {
 			logutil.BgLogger().Debug("Wrong item regiestered as scalar subquery", zap.String("the wrong item", fmt.Sprintf("%T", scalarSubQ)))
@@ -479,7 +486,9 @@ func (f *FlatPhysicalPlan) flattenRecursively(p base.Plan, info *operatorCtx, ta
 	case *Explain:
 		f.InExplain = true
 		// Explain is ignored in flattenSingle(). We start to explain its TargetPlan from a new operatorCtx.
-		if plan.TargetPlan != nil {
+		// Skip cross-session EXPLAIN FOR CONNECTION targets so digest/encoding on the
+		// observer session never walks another session's mutable plan concurrently.
+		if plan.TargetPlan != nil && (plan.TargetLivePlanGuard == nil || plan.TargetPlan.SCtx() == plan.SCtx()) {
 			initInfo := &operatorCtx{
 				depth:       0,
 				label:       Empty,

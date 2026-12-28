@@ -159,6 +159,12 @@ func (p *PhysicalIndexReader) ExplainInfo() string {
 	return "index:" + p.IndexPlan.ExplainID().String()
 }
 
+// BriefExplainInfo returns ExplainInfo without child operator ID suffixes,
+// without mutating StmtCtx.IgnoreExplainIDSuffix.
+func (p *PhysicalIndexReader) BriefExplainInfo() string {
+	return "index:" + BriefExplainID(p.IndexPlan)
+}
+
 // ExplainNormalizedInfo implements Plan interface.
 func (p *PhysicalIndexReader) ExplainNormalizedInfo() string {
 	return "index:" + p.IndexPlan.TP()

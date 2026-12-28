@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/mock"
+	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -332,4 +333,70 @@ func BenchmarkExplainRUForestRendering(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestBriefBinaryPlanWithoutMutatingStmtCtx(t *testing.T) {
+	ctx := mock.NewContext()
+	sc := ctx.GetSessionVars().StmtCtx
+	sc.IgnoreExplainIDSuffix = false
+
+	stats := &property.StatsInfo{RowCount: 10}
+	left := physicalop.PhysicalTableDual{RowCount: 1}.Init(ctx, stats, 0)
+	right := physicalop.PhysicalTableDual{RowCount: 1}.Init(ctx, stats, 0)
+
+	hashJoin := physicalop.PhysicalHashJoin{
+		BasePhysicalJoin: physicalop.BasePhysicalJoin{
+			JoinType:      base.LeftOuterJoin,
+			InnerChildIdx: 1,
+		},
+	}.Init(ctx, stats, 0)
+	hashJoin.SetChildren(left, right)
+
+	mergeJoin := physicalop.PhysicalMergeJoin{
+		BasePhysicalJoin: physicalop.BasePhysicalJoin{
+			JoinType: base.LeftOuterJoin,
+		},
+	}.Init(ctx, stats, 0)
+	mergeJoin.SetChildren(hashJoin, physicalop.PhysicalTableDual{RowCount: 1}.Init(ctx, stats, 0))
+
+	indexJoin := physicalop.PhysicalIndexJoin{
+		BasePhysicalJoin: physicalop.BasePhysicalJoin{
+			JoinType:      base.LeftOuterJoin,
+			InnerChildIdx: 1,
+		},
+	}.Init(ctx, stats, 0)
+	indexJoin.SetChildren(mergeJoin, physicalop.PhysicalTableDual{RowCount: 1}.Init(ctx, stats, 0))
+
+	indexHashJoin := physicalop.PhysicalIndexHashJoin{
+		PhysicalIndexJoin: *indexJoin,
+	}.Init(ctx)
+	indexHashJoin.SetChildren(indexJoin, physicalop.PhysicalTableDual{RowCount: 1}.Init(ctx, stats, 0))
+
+	require.False(t, HasBriefBinaryPlan(nil))
+	require.False(t, HasBriefBinaryPlan(&Simple{}))
+	require.False(t, HasBriefBinaryPlan(&Set{}))
+	require.True(t, HasBriefBinaryPlan(indexHashJoin))
+
+	eager := GetBriefBinaryPlan(indexHashJoin)
+	require.NotEmpty(t, eager)
+	require.False(t, sc.IgnoreExplainIDSuffix)
+
+	snap := BuildBriefBinaryPlanSnapshot(indexHashJoin, sc, sc.RuntimeStatsColl, nil)
+	require.Equal(t, eager, snap)
+	require.False(t, sc.IgnoreExplainIDSuffix)
+
+	briefRows, err := plancodec.DecodeBinaryPlan4Connection(snap, types.ExplainFormatBrief, false)
+	require.NoError(t, err)
+	require.NotEmpty(t, briefRows)
+	require.Equal(t, "IndexHashJoin", briefRows[0][0])
+	require.Contains(t, briefRows[0][4], "inner:TableDual, left side:IndexJoin")
+
+	rowRows, err := plancodec.DecodeBinaryPlan4Connection(snap, types.ExplainFormatROW, false)
+	require.NoError(t, err)
+	require.Len(t, rowRows, len(briefRows))
+	require.Contains(t, rowRows[0][0], "IndexHashJoin_")
+
+	sc.ReadsMaskedColumn = true
+	require.False(t, HasBriefBinaryPlan(indexHashJoin))
+	require.Empty(t, BuildBriefBinaryPlanSnapshot(indexHashJoin, sc, sc.RuntimeStatsColl, nil))
 }

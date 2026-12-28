@@ -1108,6 +1108,53 @@ func (e *RuntimeStatsColl) ExistsCopStats(planID int) bool {
 	return exists
 }
 
+// FormattedPlanRuntimeStats holds a thread-safe formatted snapshot of one
+// operator's root and coprocessor runtime stats.
+type FormattedPlanRuntimeStats struct {
+	HasRootStats      bool
+	HasCopStats       bool
+	RootActRows       int64
+	CopActRows        int64
+	RootBasicExecInfo string
+	RootGroupExecInfo []string
+	RootSummary       string
+	CopExecInfo       string
+}
+
+// FormatPlanStats formats the root and cop runtime stats of planID while holding
+// e.mu, avoiding data races when another goroutine inspects a running statement.
+func (e *RuntimeStatsColl) FormatPlanStats(planID int) (res FormattedPlanRuntimeStats) {
+	if e == nil {
+		return res
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if rootStats, ok := e.rootStats[planID]; ok && rootStats != nil {
+		res.HasRootStats = true
+		res.RootActRows = rootStats.GetActRows()
+		basic, groups := rootStats.MergeStats()
+		strs := make([]string, 0, len(groups)+1)
+		if basic != nil {
+			res.RootBasicExecInfo = basic.String()
+			strs = append(strs, res.RootBasicExecInfo)
+		}
+		for _, group := range groups {
+			str := group.String()
+			if len(str) > 0 {
+				res.RootGroupExecInfo = append(res.RootGroupExecInfo, str)
+				strs = append(strs, str)
+			}
+		}
+		res.RootSummary = strings.Join(strs, ", ")
+	}
+	if copStats, ok := e.copStats[planID]; ok && copStats != nil {
+		res.HasCopStats = true
+		res.CopActRows = copStats.GetActRows()
+		res.CopExecInfo = copStats.String()
+	}
+	return res
+}
+
 // ConcurrencyInfo is used to save the concurrency information of the executor operator
 type ConcurrencyInfo struct {
 	concurrencyName string
