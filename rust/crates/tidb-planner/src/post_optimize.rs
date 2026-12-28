@@ -72,8 +72,8 @@ pub(crate) fn set_point_get_lock(plan: &mut PhysicalPlan, lock: (tidb_planner_co
 /// `Batch_Point_Get`, the `UnionScan` (a point get reads its own transaction's
 /// rows itself) and the `SelectLock` above it disappear from the plan. The
 /// point get takes the lock over when `lock_eligible` says the statement locks
-/// (Go `getLockWaitTime`: inside a transaction, for a supported lock type);
-/// otherwise the lock is simply dropped.
+/// ([`crate::point_get_plan::get_lock_wait_time`]); otherwise the lock is
+/// simply dropped.
 #[must_use]
 pub fn eliminate_union_scan_and_lock(plan: PhysicalPlan, lock_eligible: bool) -> PhysicalPlan {
     let mut has_point_get = false;
@@ -97,8 +97,8 @@ pub fn eliminate_union_scan_and_lock(plan: PhysicalPlan, lock_eligible: bool) ->
         return plan;
     }
     let mut plan = plan;
-    if let Some(lock) = lock.filter(|(lock_type, _)| {
-        lock_eligible && *lock_type != tidb_planner_core_operator_logicalop::SelectLockType::None
+    if let Some(lock) = lock.and_then(|(lock_type, wait_sec)| {
+        crate::point_get_plan::get_lock_wait_time(lock_eligible, lock_type, wait_sec)
     }) {
         set_point_get_lock(&mut plan, lock);
     }

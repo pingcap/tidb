@@ -54,7 +54,7 @@ Sysvars: `python3 -I rust/scripts/go-vardef-audit.py ../gomaster` lists the Go `
 - 8024cc8885b (ANALYZE no longer builds the CM sketch): `tidb-stats-handle-globalstats` still loads, merges and saves it.
 - e6234880eb (`br/pkg/restore`: invalidate the region cache after a restore's split): unported; it only saves retries.
 - 852e1f1029 (Starter metrics carry a `keyspace_id` label): unported.
-- Go defect kept: `getSnapIter` (`pkg/executor/mem_reader.go`) reads a cached table's rows only when the session has no temporary-table data, so a session with a non-empty local temporary table reads a loaded cached table as empty. Rust answers the same (`temporary_table_snapshot` in `physical_builder.rs`); follow Go when it is fixed there.
+- Go defect kept: `getSnapIter` (`pkg/executor/mem_reader.go`) reads a cached table's rows only when the session has no temporary-table data, so a session with a non-empty local temporary table reads a loaded cached table as empty. Rust answers the same (`temporary_table_snapshot` in `mem_reader.rs`); follow Go when it is fixed there.
 
 ## Held
 

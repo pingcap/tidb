@@ -1677,6 +1677,29 @@ fn test_issue_59703() {
     tidb_failpoint::disable("github.com/pingcap/tidb/pkg/executor/internal/mpp/mpp_coordinator_execute_err");
 }
 
+/// Go `handleCachedTable` over an `MPPGather`: once the table is in the cache
+/// the gather is a dummy, which asks TiFlash for nothing.
+#[test]
+fn a_cached_table_sends_no_mpp_task() {
+    let (stack, mut session) = tiflash_session(1, 2196);
+    rows(&mut session, "create table t(a int not null primary key, b int not null)");
+    rows(&mut session, "alter table t set tiflash replica 1");
+    replica_available(&stack, &mut session, "t");
+    rows(&mut session, "insert into t values(1,0),(2,0)");
+    rows(&mut session, "alter table t cache");
+    rows(&mut session, "set @@session.tidb_isolation_read_engines=\"tiflash\"");
+    rows(&mut session, "set @@session.tidb_enforce_mpp=ON");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !session.read_from_table_cache() {
+        assert!(std::time::Instant::now() < deadline, "the table was never cached");
+        check(&mut session, "select * from t", &[&["1", "0"], &["2", "0"]]);
+    }
+    let _refused =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/internal/mpp/mpp_coordinator_execute_err", "return");
+    check(&mut session, "select * from t", &[&["1", "0"], &["2", "0"]]);
+    assert!(session.read_from_table_cache());
+}
+
 /// The table of Go's `TestDispatchTaskRetry` and `TestMppVersionError`.
 fn dispatch_retry_table(connection_id: u64) -> (UnistoreClusterStack, Session) {
     let (stack, mut session) = tiflash_session(2, connection_id);

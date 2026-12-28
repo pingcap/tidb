@@ -350,8 +350,8 @@ impl crate::optimizer::OptimizeContext for StmtContext {
     fn executor_concurrency(&self) -> usize {
         StmtContext::executor_concurrency(self)
     }
-    fn in_transaction(&self) -> bool {
-        self.pessimistic_transaction() || self.optimistic_transaction()
+    fn pessimistic_lock_eligible(&self) -> bool {
+        StmtContext::pessimistic_lock_eligible(self)
     }
     fn is_alloc_valid(&self) -> bool {
         StmtContext::is_alloc_valid(self)

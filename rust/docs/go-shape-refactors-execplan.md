@@ -115,7 +115,10 @@ Steps:
   d. (done) the connection is `clientConn` in `conn.rs`, `conn_stmt.rs` and
      `conn_stmt_retry.rs`; `show/exec.rs` is `ShowExec.fetchAll` over one function
      per SHOW; the columns of fixed results are in `tidb-planner/src/show_schema.rs`;
-  e. executor building: `build_with_state` (478); then the rest by size.
+  e. (done) executor building: `ExecutorBuilder` in `tidb-executor/src/builder.rs` has
+     one method per Go `executorBuilder` method, and each reader's own code is in Go's
+     file (`point_get.rs`, `mem_reader.rs`, `index_merge_reader.rs`, ...);
+  f. the rest by size.
   Not here: functions P3 removes or rewrites (`copy_statement_vars`,
   `execute_general`, `plan_and_execute_parsed_statement`).
   Done: no merged function; no function over twice Go's length without a reason.
@@ -124,6 +127,9 @@ Steps:
 - [ ] P4 Transactions and cancellation (R2b-5, R2e, R3, B2.3): `LazyTxn` over
   `tikvTxn`, one `kv.Transaction`, one `context.Context`, client-go's `KVStore`
   in the coprocessor and transaction code. Client changes go upstream together.
+  A locking point read is wrapped in `SelectLockExec` over a widened schema
+  (`point_get.rs`, `with_select_lock`); Go's `PointGetExecutor` locks its own key, also
+  in an optimistic transaction, where it flags it.
 - With P3 and P4: the remaining assert sites (R5-47) and testkit (E6, R4). In every
   step: the failpoints of the Go functions it touches (R5). F7 belongs to P0.
 - [ ] P5 Read everything P1-P4 changed against Go once more, until a pass finds
@@ -231,8 +237,7 @@ of this plan.
 - [ ] F7 Random tables and queries against Go: plans, rows, warnings.
   `difftests/compare-plans.py` does it with two running servers; wiring it into
   the pre-gate is open.
-- [ ] G5 Files: `tidb-sessionctx/src/stmt_context.rs`,
-  `tidb-executor/src/driver/physical_builder.rs`, then `tidb-session`: one Rust
+- [ ] G5 Files: `tidb-sessionctx/src/stmt_context.rs`, then `tidb-session`: one Rust
   file per Go file.
 - [ ] G7 ADD INDEX reads its rows as Go does. Go's `tableScanWorker` sends a
   coprocessor table scan (`buildTableScan`, `buildDAGPB`) with the index condition

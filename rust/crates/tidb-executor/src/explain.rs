@@ -14,13 +14,16 @@
 //! Go-shaped `EXPLAIN` and `EXPLAIN ANALYZE` over retained physical plans.
 //!
 //! Fresh queries, prepared cache hits, and DML all render the same physical
-//! tree that `physical_builder` lowers through the ordinary executor switch.
+//! tree that `ExecutorBuilder` lowers through the ordinary executor switch.
 //! `EXPLAIN ANALYZE` attaches row counters while draining that executor tree;
 //! plain `EXPLAIN` only renders it and never executes the target statement.
 
 mod memory_debug;
-pub(crate) use memory_debug::MemoryDebugMode;
 use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+use crate::builder::ExecutorBuilder;
+use crate::adapter::exec_stmt::record_tiflash_contained;
+use crate::mem_table_retrieval::{prepare_execution_plan, prepare_execution_plan_node};
+pub(crate) use memory_debug::MemoryDebugMode;
 use tidb_datatype::{Datum, FieldType};
 use tidb_planner::explain::{
     Explain as PlannerExplain, ExplainContext as PlannerExplainContext, ExplainOperator,
@@ -760,7 +763,7 @@ fn render_built_plan(
     // Go `ExecStmt.Exec` over the `Explain` plan: its target's plan digest
     // is published (and runaway-checked) before the executor is built.
     publish_physical_process_info(ctx, physical, catalog)?;
-    crate::driver::physical_builder::build_for_explain(physical, catalog, ctx)?;
+    crate::explain::build_for_explain(physical, catalog, ctx)?;
     render_physical_plan(ctx, ctx, physical, catalog, format, false, false, scalar_subqueries)
 }
 
@@ -776,15 +779,15 @@ fn render_physical_query(
     let (mut physical, scalar_subqueries) =
         crate::driver::optimize_query_stmt_with_scalar_subqueries(query, catalog, current_db, ctx)?;
     if analyze {
-        crate::driver::physical_builder::prepare_execution_plan(&mut physical, catalog, ctx)?;
+        crate::mem_table_retrieval::prepare_execution_plan(&mut physical, catalog, ctx)?;
     } else {
-        crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
+        crate::explain::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
         publish_physical_process_info(ctx, &physical, catalog)?;
-        crate::driver::physical_builder::build_for_explain(&physical, catalog, ctx)?;
+        crate::explain::build_for_explain(&physical, catalog, ctx)?;
     }
     crate::adapter::check_select_for_update(&physical, ctx)?;
     if analyze {
-        crate::driver::physical_builder::execute_for_explain(
+        crate::explain::execute_for_explain(
             &mut physical,
             catalog,
             ctx,
@@ -816,7 +819,7 @@ pub fn explain_mview_complete_delta_apply(
         .root
         .clone()
         .ok_or_else(|| DriverError::from(tidb_terror::MysqlError::unknown("MViewCompleteDeltaApply: the plan is not optimized")))?;
-    crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
+    crate::explain::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
     render_physical_plan(ctx, ctx, &physical, catalog, format, false, false, &[])
 }
 
@@ -830,7 +833,7 @@ pub fn explain_mview_delta_merge(
     format: ExplainFormat,
 ) -> Result<ExplainRows, DriverError> {
     let mut physical = crate::driver::mview_delta_merge::planned(plan)?.root.clone();
-    crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
+    crate::explain::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
     render_physical_plan(ctx, ctx, &physical, catalog, format, false, false, &[])
 }
 
@@ -878,7 +881,7 @@ pub fn explain_import_into(
         _ => unreachable!("the SELECT of an import is optimized"),
     });
     let mut physical = plan_of_operator("ImportInto", import.base.clone(), select_plan);
-    crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
+    crate::explain::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
     render_built_plan(ctx, &physical, catalog, format, &[])
 }
 
@@ -892,7 +895,7 @@ pub fn explain_physical_plan(
     format: ExplainFormat,
 ) -> Result<ExplainRows, DriverError> {
     let mut physical = physical.deep_clone();
-    crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
+    crate::explain::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
     render_built_plan(ctx, &physical, catalog, format, &[])
 }
 
@@ -906,7 +909,7 @@ pub fn explain_connection_plan(
     format: ExplainFormat,
 ) -> Result<ExplainRows, DriverError> {
     let mut physical = physical.deep_clone();
-    crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
+    crate::explain::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
     // Go `Explain.RenderResult`: the analyze rows, from the target's
     // `RuntimeStatsColl`, when it has one (`ctx` carries it).
     let runtime = ctx.executor_runtime_stats_source().is_some();
@@ -996,8 +999,8 @@ pub fn explain_analyze_physical_plan(
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
     let mut physical = physical.deep_clone();
-    crate::driver::physical_builder::prepare_execution_plan(&mut physical, catalog, ctx)?;
-    crate::driver::physical_builder::execute_for_explain(
+    crate::mem_table_retrieval::prepare_execution_plan(&mut physical, catalog, ctx)?;
+    crate::explain::execute_for_explain(
         &mut physical,
         catalog,
         ctx,
@@ -1264,9 +1267,7 @@ pub fn explain_analyze_insert_stmt(
 
 /// Plans an `UPDATE` and reports the plan as EXPLAIN rows, executing nothing.
 /// `Update_N`'s one child is the read the driver performs to find the rows to
-/// update -- a `Point_Get`, a `TableRangeScan` or a `TableFullScan`, whichever
-/// `driver::access::write_read_path` chose -- with a `Selection` above it for
-/// the `WHERE` (divergences 7 and 8).
+/// update, with a `Selection` above it for the rest of the `WHERE`.
 pub fn explain_update_stmt(
     update: &tidb_ast::UpdateStmt,
     catalog: &mut SessionExtendedInfoSchema,
@@ -1488,4 +1489,92 @@ pub fn record_relevant_opt_vars_and_fixes(
     ctx: &crate::StmtContext,
 ) -> Result<(Vec<String>, Vec<u64>), DriverError> {
     tidb_planner::optimize::record_relevant_opt_vars_and_fixes(&crate::driver::planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx)
+}
+
+/// [`prepare_execution_plan`] for a plan that is only reported, never run
+/// (plain `EXPLAIN`): no memory-table retrieval is requested, as Go's
+/// `MemTableReaderExec` retrieves only when it is read.
+pub(crate) fn prepare_plan_for_explain(
+    plan: &mut PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<(), DriverError> {
+    record_tiflash_contained(plan, ctx);
+    prepare_execution_plan_node(plan, catalog, ctx, false)
+}
+
+/// Go `buildExplain`'s `b.build(v.TargetPlan)` for a plain EXPLAIN: the
+/// executor tree is built (its checks and side effects happen) and dropped
+/// unopened. A DML root's own executor is the write the session drives; its
+/// source plan is what is built here.
+pub(crate) fn build_for_explain(
+    plan: &PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<(), DriverError> {
+    let target = match plan {
+        PhysicalPlan::Dml(root) => {
+            crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
+            match root.select_plan.as_ref() {
+                Some(select) => select,
+                None => return Ok(()),
+            }
+        }
+        _ => plan,
+    };
+    ExecutorBuilder::new(catalog, ctx).build(target).map(drop)
+}
+
+/// Builds and drains the target of `EXPLAIN ANALYZE` through the same
+/// physical executor switch used by ordinary and cached execution; its
+/// executors record into the statement's `RuntimeStatsColl`.
+pub(crate) fn execute_for_explain(
+    physical: &mut PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+    explain_fields: &[tidb_datatype::FieldType],
+) -> Result<(), DriverError> {
+    prepare_execution_plan(physical, catalog, ctx)?;
+    crate::explain::publish_physical_process_info(ctx, physical, catalog)?;
+    let mut root = ExecutorBuilder::new(catalog, ctx).build(physical)?;
+    crate::notify_before_executor_first_run(ctx)?;
+    let mut memory_debug_mode = None;
+    let result = (|| {
+        // Go `ExplainExec.Open` opens the analyzed tree; the connection then
+        // takes its write chunk (`rs.NewChunk`) before `Next` runs the tree.
+        root.open()?;
+        ctx.new_result_write_chunk(explain_fields);
+        ctx.set_reading_rows();
+        memory_debug_mode = crate::explain::MemoryDebugMode::start(ctx);
+        let mut req = root.new_chunk();
+        loop {
+            crate::driver::next_executor(root.as_mut(), &mut req, &ctx.statement_memory())?;
+            if req.num_rows() == 0 {
+                break;
+            }
+        }
+        // Go `ExplainExec.FoundRows`: the analyzed executor's completed
+        // total, which the EXPLAIN's result set publishes at its EOF.
+        if let Some(total) = root.found_rows() {
+            ctx.set_found_rows(total);
+        }
+        Ok::<(), DriverError>(())
+    })();
+    // Go `executeAnalyzeExec` registers the RU before its deferred `Close`.
+    crate::explain::register_ru_runtime_stats(ctx, i64::from(physical.id()));
+    drop(memory_debug_mode);
+    with_close_error(result, root.close().map_err(DriverError::from))
+}
+
+/// Go `executeAnalyzeExec`'s deferred close: its error joins the drain's, as
+/// `errors.New(err.Error() + ", " + err1.Error())`.
+pub(crate) fn with_close_error(result: Result<(), DriverError>, close_result: Result<(), DriverError>) -> Result<(), DriverError> {
+    match (result, close_result) {
+        (Err(error), Err(close_error)) => Err(DriverError::from(tidb_terror::MysqlError::unknown(format!(
+            "{}, {}",
+            error.error_string(),
+            close_error.error_string()
+        )))),
+        (result, close_result) => result.and(close_result),
+    }
 }

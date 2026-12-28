@@ -30,7 +30,7 @@ code	tidb-executor-join::close tidb-executor-join::close	136
 code	tidb-executor-join::drain_probe_chunk tidb-executor-join::naaj_residual_matches	144
 code	tidb-executor-join::try_to_match_outers tidb-executor-join::try_to_match_outers	105
 code	tidb-executor::add_function tidb-planner-core-operator-physicalop::with_heavy_cost_function_for_tiflash_prefetch	51
-code	tidb-executor::build_batch_point_get tidb-executor::build_point_get	132
+code	tidb-executor::batch_point_get_executor tidb-executor::point_get_executor	134	Go has both: buildPointGet and buildBatchPointGet build two executors; what they share is PointRead
 code	tidb-executor::build_mem_index_lookup_reader tidb-executor::build_mem_index_merge_reader	119
 code	tidb-executor::build_mem_index_lookup_reader tidb-executor::build_mem_index_reader	152
 code	tidb-executor::extract_task_handles tidb-executor::extract_task_handles	102
@@ -364,7 +364,6 @@ name	bootstrap_session	2
 name	build_create_view	2
 name	build_fk_triggers	2
 name	build_value	2
-name	build_window	2
 name	byte_unit	2
 name	bytes_to_string	2
 name	calculate_plan_digest	2
@@ -847,6 +846,7 @@ same	tidb-executor-join::clone_joiner@joiner.rs tidb-executor-join::clone_joiner
 same	tidb-executor-join::on_match tidb-executor-join::on_miss_match	31
 same	tidb-executor-join::try_to_match_inners@joiner.rs tidb-executor-join::try_to_match_inners@joiner.rs	184
 same	tidb-executor::admits@mem_reader.rs tidb-executor::admits@mem_reader.rs	57
+same	tidb-executor::build_batch_point_get tidb-executor::build_point_get	45	Go has both; each is one call of build_point_reader
 same	tidb-executor::compare_float64 tidb-expr::compare_real	30
 same	tidb-executor::get_mem_rows_iter@mem_reader.rs tidb-executor::get_mem_rows_iter@mem_reader.rs	73
 same	tidb-executor::new_chunk@record_set.rs tidb-executor::new_chunk@staticrecordset.rs	74
@@ -1358,7 +1358,6 @@ words	tidb-executor-aggfuncs::bad_number tidb-executor-join::bad_number	3
 words	tidb-executor-aggfuncs::decode tidb-executor-aggfuncs::decode_value	22
 words	tidb-executor-aggfuncs::encode tidb-executor-aggfuncs::encode_value	22
 words	tidb-executor-importer::wrong_format tidb-executor::wrong_format_config_by_args	5
-words	tidb-executor-internal-exec::from_expression tidb-executor::from_expression	29
 words	tidb-executor-join::collect_outer_join_candidates_mode tidb-executor-join::mark_build_rows	20
 words	tidb-executor-join::collect_outer_join_candidates_mode tidb-executor-join::probe_right_build	20
 words	tidb-executor-join::collect_outer_join_candidates_mode tidb-executor-join::produce_result	24

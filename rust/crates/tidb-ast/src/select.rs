@@ -428,6 +428,16 @@ pub struct SelectLock {
     pub wait: LockWait,
 }
 
+impl SelectLock {
+    /// Whether this is a `FOR SHARE [NOWAIT]` / `LOCK IN SHARE MODE`, the
+    /// clauses Go `checkSelectNoopFuncs` checks. `FOR UPDATE` is a real lock,
+    /// and SKIP LOCKED and `FOR SHARE WAIT n` are never checked.
+    #[must_use]
+    pub fn is_share_lock(&self) -> bool {
+        self.kind == LockKind::Share && matches!(self.wait, LockWait::Default | LockWait::NoWait)
+    }
+}
+
 /// [`SelectLock`]'s own lock strength.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockKind {

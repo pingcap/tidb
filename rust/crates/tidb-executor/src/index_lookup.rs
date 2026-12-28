@@ -599,7 +599,7 @@ impl IndexLookUpExecutor {
             group_by_col_idxs: scan.group_by_col_idxs.clone(),
             nulls_high_col_idxs: scan.nulls_high_col_idxs.clone(),
             grouped_ranges: scan.grouped_ranges.clone(),
-            range_rebuild: crate::driver::physical_builder::correlated_index_range_rebuilder(scan, ctx),
+            range_rebuild: crate::builder::correlated_index_range_rebuilder(scan, ctx),
             desc: scan.desc,
             by_items,
             index_output_offsets,
@@ -2242,17 +2242,11 @@ impl Executor for SelectResultExec {
     }
 }
 
-/// Go `indexUsageReporter.reportCopIndexUsageForTable(e.table, e.index.ID,
-/// e.idxPlans[0].ID())`'s source.
-impl tidb_executor_internal_exec::table_access::TableAccess for IndexLookUpExecutor {
+impl Executor for IndexLookUpExecutor {
+    /// Go `indexUsageReporter.reportCopIndexUsageForTable(e.table, e.index.ID,
+    /// e.idxPlans[0].ID())`'s source.
     fn index_usage_plan_id(&self) -> Option<i64> {
         Some(self.shared.index_scan_plan_id as i64)
-    }
-}
-
-impl Executor for IndexLookUpExecutor {
-    fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
-        Some(self)
     }
 
     /// Go `IndexLookUpExecutor.Detach`: its context becomes static; it has no child.

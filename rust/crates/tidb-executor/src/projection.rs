@@ -168,12 +168,13 @@ impl<C: Columns> ProjectionExec<C> {
         child: Box<dyn Executor>,
         ctx: C,
     ) -> Self {
-        Self::new_projection_exec(meta, exprs, child, ctx, false)
+        Self::with_column_evaluator(meta, exprs, child, ctx, false)
     }
 
-    /// Go `newProjectionExec`: the physical plan controls column swapping.
+    /// [`Self::new`] with Go `v.AvoidColumnEvaluator`: the physical plan controls
+    /// column swapping.
     #[must_use]
-    pub fn new_projection_exec(
+    pub fn with_column_evaluator(
         meta: ExecutorMeta,
         exprs: Vec<Expression>,
         child: Box<dyn Executor>,

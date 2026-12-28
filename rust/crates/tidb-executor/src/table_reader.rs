@@ -623,7 +623,7 @@ impl TableReaderExecutor {
             physical_table_id: ts.physical_table_id,
             is_common_handle,
             ranges: ts.ranges.clone(),
-            range_rebuild: crate::driver::physical_builder::correlated_table_range_rebuilder(ts, ctx),
+            range_rebuild: crate::builder::correlated_table_range_rebuilder(ts, ctx),
             partitions: None,
             keep_order: ts.keep_order,
             desc: ts.desc,
@@ -1035,17 +1035,11 @@ fn update_executor_table_id(dag: &mut tipb::DagRequest, pids: &[i64]) -> Result<
         .map_err(|error| ExecError::Internal(error.into()))
 }
 
-/// Go `e.plans[0].ID()`, whose cop counts the reader's index usage report
-/// reads.
-impl tidb_executor_internal_exec::table_access::TableAccess for TableReaderExecutor {
+impl Executor for TableReaderExecutor {
+    /// Go `e.plans[0].ID()`, whose cop counts the reader's index usage report
+    /// reads.
     fn index_usage_plan_id(&self) -> Option<i64> {
         self.plan_ids.first().map(|&plan_id| plan_id as i64)
-    }
-}
-
-impl Executor for TableReaderExecutor {
-    fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
-        Some(self)
     }
 
     /// Go `TableReaderExecutor.Detach`: its context becomes static; it has no child.

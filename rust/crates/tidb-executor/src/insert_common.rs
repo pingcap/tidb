@@ -39,7 +39,7 @@ use crate::batch_checker::{self, KeyValueWithDupInfo, ToBeCheckedRow};
 use crate::driver::batch_dml::BatchDml;
 use crate::driver::delete_record::DeleteRecords;
 use crate::driver::exchange_partition::{exchange_partition_check, ExchangePartitionCheck};
-use crate::driver::physical_builder::DmlExec;
+use crate::adapter::exec_stmt::DmlExec;
 use crate::driver::write_cast::{
     cast_value_shaped, complete_insert_err, complete_new_warnings, handle_cast_err,
     materialize_generated_for_write, CastShape, GeneratedWrite,

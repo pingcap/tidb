@@ -260,7 +260,6 @@ impl StatementLifecycle<'_> {
                     tidb_kv::transaction::LockWaitTime::Timeout(
                         self.session.lock_wait_timeout(),
                     ),
-                    self.session.vars().shared_lock_promotion(),
                 )
                 .with_read_committed(self.session.is_read_committed())
                 .with_lock_state_observer(self.session.transaction_lock_state_observer())
@@ -445,7 +444,6 @@ impl StatementLifecycle<'_> {
         let selected = pessimistic.then(|| {
             tidb_sessionctx::select_lock::SelectedLockKeys::new(
                 tidb_kv::transaction::LockWaitTime::Timeout(self.session.lock_wait_timeout()),
-                self.session.vars().shared_lock_promotion(),
             )
             .with_read_committed(self.session.is_read_committed())
             .with_lock_state_observer(self.session.transaction_lock_state_observer())
@@ -808,7 +806,6 @@ impl StatementLifecycle<'_> {
                     tidb_kv::transaction::LockWaitTime::Timeout(
                         self.session.lock_wait_timeout(),
                     ),
-                    self.session.vars().shared_lock_promotion(),
                 )
                 .with_lock_state_observer(self.session.transaction_lock_state_observer()),
             ));

@@ -190,9 +190,8 @@ pub trait OptimizeContext:
     fn enable_parallel_apply(&self) -> bool;
     /// Go `SessionVars.ExecutorConcurrency`.
     fn executor_concurrency(&self) -> usize;
-    /// Go `SessionVars.TxnCtx.IsPessimistic || ...`: whether a transaction
-    /// is active (the UnionScan elimination reads it).
-    fn in_transaction(&self) -> bool;
+    /// Go `SessionVars.PessimisticLockEligible`.
+    fn pessimistic_lock_eligible(&self) -> bool;
     /// Go `SessionVars.IsAllocValid()`.
     fn is_alloc_valid(&self) -> bool;
     /// Go `SessionVars.SetAlloc(nil)` / `ClearAlloc`.
@@ -788,7 +787,7 @@ pub fn physical_optimize<C: OptimizeContext>(
     crate::post_optimize::merge_continuous_selections(&mut physical);
     // Go postOptimize: eliminateUnionScanAndLock (the UnionScan half).
     let mut physical =
-        crate::post_optimize::eliminate_union_scan_and_lock(physical, ctx.in_transaction());
+        crate::post_optimize::eliminate_union_scan_and_lock(physical, ctx.pessimistic_lock_eligible());
     // Go postOptimize: avoidColumnEvaluatorForProjBelowUnion.
     crate::post_optimize::avoid_column_evaluator_for_proj_below_union(&mut physical);
     tidb_planner_core_operator_physicalop::shuffle::install_receivers(&mut physical, plan_ids)?;

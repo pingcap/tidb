@@ -1139,14 +1139,14 @@ pub struct Session {
     binary_prepared_execution: bool,
     /// The running statement is a text `EXECUTE`.
     in_execute: bool,
-    /// Go `PlanCacheStmt.SnapshotTSEvaluator` of the prepared statement the
-    /// running EXECUTE runs, which its preprocess hands the stale read
-    /// processor (`resolveExecuteStmt`).
     /// The statement an EXECUTE runs was preprocessed at PREPARE under this
     /// schema version ([`PreprocessContext::preprocessed_at_prepare`]).
     ///
     /// [`PreprocessContext::preprocessed_at_prepare`]: tidb_planner::preprocess::PreprocessContext::preprocessed_at_prepare
     executing_preprocessed: bool,
+    /// Go `PlanCacheStmt.SnapshotTSEvaluator` of the prepared statement the
+    /// running EXECUTE runs, which its preprocess hands the stale read
+    /// processor (`resolveExecuteStmt`).
     executing_snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
     /// Go `currentPlan` is nil for the running statement: a binary-protocol
     /// EXECUTE, whose process info keeps the last valid plan.

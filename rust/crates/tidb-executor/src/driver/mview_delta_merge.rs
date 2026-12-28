@@ -460,17 +460,17 @@ pub fn run_mview_delta_merge(
     // at the target, over the target's schema.
     let full_update_reader = full_update
         .map(|lookup| match &lookup.snapshot {
-            Some(snapshot) => super::physical_builder::full_update_reader_builder(
+            Some(snapshot) => crate::builder::full_update_reader_builder(
                 &lookup.inner,
                 &lookup.join,
                 &snapshot.info_schema,
                 &snapshot_reader(snapshot.ts)?,
             ),
-            None => super::physical_builder::full_update_reader_builder(&lookup.inner, &lookup.join, catalog, ctx),
+            None => crate::builder::full_update_reader_builder(&lookup.inner, &lookup.join, catalog, ctx),
         })
         .transpose()?;
     crate::explain::publish_physical_process_info(ctx, &root, catalog)?;
-    let dml = super::physical_builder::DmlExec::new(&root, ctx);
+    let dml = crate::adapter::exec_stmt::DmlExec::new(&root, ctx);
     let root_id = i64::from(root.id());
     if mlog_empty {
         // Go `Open` with `MLogEmpty`: nothing to merge.
@@ -484,7 +484,7 @@ pub fn run_mview_delta_merge(
         unreachable!("an MViewDeltaMerge plan is a DML root")
     };
     let physical = root_plan.select_plan.as_mut().expect("the merge source");
-    let source = super::physical_builder::build_dml_source(physical, catalog, ctx)?;
+    let source = crate::adapter::exec_stmt::build_dml_source(physical, catalog, ctx)?;
     let source_types = source.ret_field_types().to_vec();
     // Go `buildMViewDeltaMerge`.
     let mut agg_mappings = super::mview_delta_merge_agg_builder::build_mview_delta_merge_agg_mappings(build, &source_types)?;

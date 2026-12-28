@@ -87,9 +87,8 @@ pub fn ids_for_selected_partitions(
 /// an unprunable PREDICATE never reaches here, because the ranger answers
 /// `None` for it one level up.
 ///
-/// An EMPTY `ranges` is therefore the ranger's contradictory `WHERE` -- the
-/// same reading the executor's `TableAccess::accept_handle_ranges`
-/// gives it -- and prunes every partition away. Reading it as "no
+/// An EMPTY `ranges` is therefore the ranger's contradictory `WHERE`
+/// and prunes every partition away. Reading it as "no
 /// restriction" instead would turn `a >= 10 AND a < 10` into a full scan.
 ///
 /// # The NULL partition is never pruned away by a range

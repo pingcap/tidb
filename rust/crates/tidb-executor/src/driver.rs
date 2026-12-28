@@ -38,9 +38,7 @@ use tidb_datatype::{Datum, FieldType};
 use tidb_expr::expression::Expression;
 use tidb_expr::column_resolver::ColumnResolver;
 
-use tidb_planner::plan_builder::field_name::default_field_display_name;
 
-pub mod access;
 use tidb_planner::point_get_plan;
 #[cfg(test)]
 mod catalog_planner_view_tests;
@@ -53,7 +51,7 @@ mod catalog_statistics_tests;
 mod table_resolver;
 pub(crate) use table_resolver::TableResolver;
 pub mod batch_dml;
-mod dml;
+pub(crate) mod dml;
 #[cfg(any(test, feature = "test-util"))]
 pub use crate::insert_common::insert_target_layout_builds;
 #[cfg(any(test, feature = "test-util"))]
@@ -86,7 +84,6 @@ pub fn query_visit_info(
 }
 mod record_set;
 pub use record_set::{RecordSet, ResultColumns};
-pub(crate) mod physical_builder;
 pub use tidb_planner::plan_cache;
 pub(crate) mod planner_bridge;
 pub(crate) mod set_opr;
@@ -96,7 +93,6 @@ pub(crate) mod write_cast;
 
 // Re-exported flat, so every caller inside this module keeps naming these as
 // `driver::…` exactly as before the split.
-pub(crate) use access::*;
 use tidb_infoschema::*;
 pub use dml::*;
 pub(crate) use from::*;
@@ -418,11 +414,11 @@ pub fn open_query_meta_stmt_with_physical(
     match physical {
         Some(physical) => {
             validate_sequence_names(query, ctx)?;
-            physical_builder::open_query(query, physical, catalog, ctx)
+            crate::adapter::exec_stmt::open_query(query, physical, catalog, ctx)
         }
         None => {
             let mut physical = std::sync::Arc::new(compile_query_plan(query, catalog, current_db, ctx)?);
-            physical_builder::open_query(query, &mut physical, catalog, ctx)
+            crate::adapter::exec_stmt::open_query(query, &mut physical, catalog, ctx)
         }
     }
 }
@@ -460,7 +456,7 @@ pub fn open_compiled_query(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<RecordSet, DriverError> {
-    physical_builder::open_query(query, physical, catalog, ctx)
+    crate::adapter::exec_stmt::open_query(query, physical, catalog, ctx)
 }
 
 /// Opens a prepared query whose sequence expressions were checked when the
@@ -474,7 +470,7 @@ pub fn open_query_meta_stmt_with_physical_without_sequence_validation(
     ctx: &crate::StmtContext,
 ) -> Result<RecordSet, DriverError> {
     match physical {
-        Some(physical) => physical_builder::open_query(query, physical, catalog, ctx),
+        Some(physical) => crate::adapter::exec_stmt::open_query(query, physical, catalog, ctx),
         None => open_query_meta_stmt_with_physical(query, None, catalog, current_db, ctx),
     }
 }
@@ -700,7 +696,7 @@ pub fn open_show_plan(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<RecordSet, DriverError> {
-    physical_builder::open_show(physical, catalog, ctx)
+    crate::adapter::exec_stmt::open_show(physical, catalog, ctx)
 }
 
 /// Plans one parsed query, also handing back the optimized child of every
@@ -752,7 +748,7 @@ pub fn prepared_query_columns(
     let schema = plan
         .schema()
         .ok_or_else(|| DriverError::unsupported("a query plan has no schema"))?;
-    let columns = physical_builder::planned_result_columns(query, schema, plan.output_names());
+    let columns = crate::adapter::exec_stmt::planned_result_columns(query, schema, plan.output_names());
     plan.dismantle();
     Ok(columns)
 }
@@ -770,21 +766,21 @@ pub type PlannedResultColumns = (Vec<(String, FieldType)>, Vec<tidb_datatype::Fi
 ///
 /// With `dml`, the reading is that write executor's: its `Open` and `Close`
 /// open and close the source, and the caller times the read as (part of)
-/// its `Next` ([`physical_builder::DmlExec::next`]). `charge_chunks` is Go
+/// its `Next` ([`crate::adapter::exec_stmt::DmlExec::next`]). `charge_chunks` is Go
 /// `DeleteExec.deleteMultiTablesByChunk`'s read: the child chunk is charged
 /// to `dml`'s tracker while it is read. (Go takes a new chunk per call,
 /// `exec.TryNewCacheChunk`, because its rows alias the chunk; these own
 /// their values.)
-fn visit_executor_row_chunks(
+pub(crate) fn visit_executor_row_chunks(
     mut exec: Box<dyn Executor>,
     types: &[FieldType],
     memory: &crate::StatementMemory,
-    dml: Option<&physical_builder::DmlExec>,
+    dml: Option<&crate::adapter::exec_stmt::DmlExec>,
     charge_chunks: bool,
     mut visit: impl FnMut(Vec<Datum>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     let tracker = dml.filter(|_| charge_chunks).map(|dml| &dml.mem_tracker);
-    let timed = |phase: fn(&physical_builder::DmlExec, &mut dyn FnMut() -> Result<(), DriverError>) -> Result<(), DriverError>,
+    let timed = |phase: fn(&crate::adapter::exec_stmt::DmlExec, &mut dyn FnMut() -> Result<(), DriverError>) -> Result<(), DriverError>,
                  run: &mut dyn FnMut() -> Result<(), DriverError>| match dml {
         Some(dml) => phase(dml, run),
         None => run(),
@@ -839,11 +835,11 @@ pub(crate) fn log_no_delay_close(close: Result<(), DriverError>) {
 /// time on the executor's `memTracker`. Go renews that chunk after each one
 /// (`chunk.Renew`) because its datum rows alias the chunk; these rows own
 /// their values, so the chunk is reused.
-fn visit_executor_rows_writing<C: ?Sized>(
+pub(crate) fn visit_executor_rows_writing<C: ?Sized>(
     mut exec: Box<dyn Executor>,
     ctx: &crate::StmtContext,
     memory: &crate::StatementMemory,
-    dml: &physical_builder::DmlExec,
+    dml: &crate::adapter::exec_stmt::DmlExec,
     state: &mut C,
     mut visit: impl FnMut(&mut C, Vec<Datum>, tidb_chunk::row::Row<'_>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
@@ -892,7 +888,7 @@ pub(crate) struct DmlSourceCursor<'a> {
     chunk: tidb_chunk::chunk::Chunk,
     types: Vec<FieldType>,
     memory: crate::StatementMemory,
-    dml: Option<&'a physical_builder::DmlExec>,
+    dml: Option<&'a crate::adapter::exec_stmt::DmlExec>,
     closed: bool,
 }
 
@@ -904,7 +900,7 @@ impl<'a> DmlSourceCursor<'a> {
     pub(crate) fn open(
         exec: Box<dyn Executor>,
         memory: crate::StatementMemory,
-        dml: Option<&'a physical_builder::DmlExec>,
+        dml: Option<&'a crate::adapter::exec_stmt::DmlExec>,
         alloc_pool: Option<std::sync::Arc<dyn tidb_chunk::alloc::Allocator>>,
     ) -> Result<Self, DriverError> {
         let types = exec.ret_field_types().to_vec();
@@ -986,7 +982,7 @@ impl ImportSelectSource {
         catalog: &SessionExtendedInfoSchema,
         ctx: &crate::StmtContext,
     ) -> Result<Self, DriverError> {
-        let exec = physical_builder::build_dml_source(physical, catalog, ctx)?;
+        let exec = crate::adapter::exec_stmt::build_dml_source(physical, catalog, ctx)?;
         let cursor = DmlSourceCursor::open(exec, ctx.statement_memory(), None, ctx.chunk_allocator())?;
         Ok(Self { cursor })
     }
@@ -1032,7 +1028,7 @@ fn estimate_dml_child_chunk_init_cap(fields: &[FieldType], max_chunk_size: usize
     max_chunk_size.min(max_init_cap).min(by_width).max(1)
 }
 
-fn next_executor(
+pub(crate) fn next_executor(
     exec: &mut dyn Executor,
     req: &mut tidb_chunk::chunk::Chunk,
     memory: &crate::StatementMemory,

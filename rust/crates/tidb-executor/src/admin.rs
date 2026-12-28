@@ -798,7 +798,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 name,
                 only_index,
             )?;
-            let srcs = crate::driver::physical_builder::build_check_table_lookups(
+            let srcs = crate::builder::build_check_table_lookups(
                 &plan.index_look_up_readers,
                 catalog,
                 ctx,

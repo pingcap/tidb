@@ -2541,17 +2541,15 @@ impl<'s> ClusterServerSession<'s> {
             // The shape is structural: the unbound template has the bound
             // statement's.
             match prepared_ast.filter(|_| checked_unbound) {
-                Some(prepared) => prepared.lock_clauses().query_shape(self.session.vars().shared_lock_promotion()),
-                None => bound_template.as_ref().map_or(StatementReadShape::Unknown, |bound| {
-                    self.session.statement_read_shape_bound(bound)
-                }),
+                Some(prepared) => tidb_executor::access_path::query_shape(prepared.has_lock_clause()),
+                None => bound_template.as_ref().map_or(StatementReadShape::Unknown, tidb_executor::access_path::statement_read_shape),
             }
         } else if direct_dml {
             StatementReadShape::Write
         } else {
             bound_template.as_ref().map_or_else(
                 || self.session.statement_read_shape(&sql, &params),
-                |bound| self.session.statement_read_shape_bound(bound),
+                tidb_executor::access_path::statement_read_shape,
             )
         };
         if effective.is_some_and(|stmt| matches!(stmt, Stmt::Query(_))) {

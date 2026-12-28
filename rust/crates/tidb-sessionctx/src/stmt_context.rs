@@ -1313,6 +1313,9 @@ impl StatementRunaway {
 pub struct StmtCtxShared {
     /// Go `StmtCtx.IgnoreCalcFoundRows`.
     ignore_calc_found_rows: AtomicBool,
+    /// Go `StmtCtx.ForShareLockEnabledByNoop`: the statement's `FOR SHARE`
+    /// was accepted as a noop, so the statement locks nothing.
+    for_share_lock_enabled_by_noop: AtomicBool,
     /// Go `StmtCtx.DisableSkipScan`: a `NO_SKIP_SCAN()` hint keeps the
     /// statement's stream aggregates from asking for a skip scan.
     disable_skip_scan: AtomicBool,
@@ -1391,6 +1394,17 @@ impl StmtCtxShared {
     /// Go `StmtCtx.IgnoreCalcFoundRows = value`.
     pub fn set_ignore_calc_found_rows(&self, value: bool) {
         self.ignore_calc_found_rows.store(value, Ordering::Release);
+    }
+
+    /// Go `StmtCtx.ForShareLockEnabledByNoop`.
+    #[must_use]
+    pub fn for_share_lock_enabled_by_noop(&self) -> bool {
+        self.for_share_lock_enabled_by_noop.load(Ordering::Acquire)
+    }
+
+    /// Go `StmtCtx.ForShareLockEnabledByNoop = true`.
+    pub fn set_for_share_lock_enabled_by_noop(&self) {
+        self.for_share_lock_enabled_by_noop.store(true, Ordering::Release);
     }
 
     /// Go `StmtCtx.DisableSkipScan`.
@@ -1479,6 +1493,7 @@ impl StmtCtxShared {
     pub fn reset_in_place(&mut self) {
         let Self {
             ignore_calc_found_rows,
+            for_share_lock_enabled_by_noop,
             disable_skip_scan,
             found_rows,
             read_from_table_cache,
@@ -1500,6 +1515,7 @@ impl StmtCtxShared {
         *redact_diagnostics.get_mut() = false;
         txn_redact_diagnostics.take();
         *ignore_calc_found_rows.get_mut() = false;
+        *for_share_lock_enabled_by_noop.get_mut() = false;
         *disable_skip_scan.get_mut() = false;
         *found_rows.get_mut() = 0;
         *read_from_table_cache.get_mut() = false;
@@ -7560,6 +7576,18 @@ impl StmtContext {
         self.prepared_execution
     }
 
+    /// Go `SessionVars.PessimisticLockEligible`: whether the statement's
+    /// locking reads lock. They do inside a transaction, and in an autocommit
+    /// write whose transaction is pessimistic, unless a `FOR SHARE` of the
+    /// statement was accepted as a noop.
+    #[must_use]
+    pub fn pessimistic_lock_eligible(&self) -> bool {
+        !self.0.shared().for_share_lock_enabled_by_noop()
+            && (self.pessimistic_transaction()
+                || self.optimistic_transaction()
+                || self.selected_lock_keys.is_some())
+    }
+
     /// Go `TxnCtx.IsPessimistic` of the statement's current transaction.
     #[must_use]
     pub fn pessimistic_transaction(&self) -> bool {
@@ -9896,6 +9924,7 @@ mod tests {
     fn stmt_ctx_shared_reset_in_place_clears_statement_ru_root_eof() {
         let mut shared = StmtCtxShared::default();
         shared.set_ignore_calc_found_rows(true);
+        shared.set_for_share_lock_enabled_by_noop();
         shared.set_found_rows(123);
         shared.set_read_from_table_cache(true);
         shared.set_short_point_get(true);
@@ -9905,6 +9934,7 @@ mod tests {
 
         shared.reset_in_place();
         assert!(!shared.ignore_calc_found_rows());
+        assert!(!shared.for_share_lock_enabled_by_noop());
         assert_eq!(shared.found_rows(), None);
         assert!(!shared.read_from_table_cache());
         assert!(!shared.short_point_get());
@@ -10400,6 +10430,7 @@ mod tests {
         let mut shared = Arc::new(StmtCtxShared::default());
         let ptr = Arc::as_ptr(&shared);
         shared.set_ignore_calc_found_rows(true);
+        shared.set_for_share_lock_enabled_by_noop();
         shared.set_found_rows(42);
         shared.set_read_from_table_cache(true);
         shared.set_short_point_get(true);
@@ -10408,6 +10439,7 @@ mod tests {
         Arc::get_mut(&mut shared).unwrap().reset_in_place();
         assert_eq!(Arc::as_ptr(&shared), ptr);
         assert!(!shared.ignore_calc_found_rows());
+        assert!(!shared.for_share_lock_enabled_by_noop());
         assert_eq!(shared.found_rows(), None);
         assert!(!shared.read_from_table_cache());
         assert!(!shared.short_point_get());

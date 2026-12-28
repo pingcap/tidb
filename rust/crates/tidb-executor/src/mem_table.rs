@@ -17,7 +17,6 @@
 
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::predicate_pushdown::{PushedScanFilter, ScanFilterProbe};
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType};
 use tidb_expr::schema::Schema;
@@ -32,14 +31,15 @@ enum MemTableRows {
     Pending(Option<MemTableRowsFn>),
 }
 
+/// Go `memtableRetriever.retrieve`'s `maxCount`: the rows one `Next` answers.
+const MAX_COUNT: usize = 1024;
+
 /// A source that emits the given rows once, then EOF.
 pub struct MemTableSourceExec {
     meta: ExecutorMeta,
     rows: MemTableRows,
-    emitted: bool,
-    /// Conjuncts this source took over from the `Selection` above it; every
-    /// row it emits has passed all of them.
-    filter: Option<ScanFilterProbe>,
+    /// Go `rowIdx`: how many rows were emitted.
+    row_idx: usize,
 }
 
 impl MemTableSourceExec {
@@ -49,8 +49,7 @@ impl MemTableSourceExec {
         MemTableSourceExec {
             meta,
             rows: MemTableRows::Ready(rows),
-            emitted: false,
-            filter: None,
+            row_idx: 0,
         }
     }
 
@@ -62,23 +61,19 @@ impl MemTableSourceExec {
         MemTableSourceExec {
             meta,
             rows: MemTableRows::Pending(Some(retrieve)),
-            emitted: false,
-            filter: None,
+            row_idx: 0,
         }
     }
 }
 
 impl Executor for MemTableSourceExec {
     fn open(&mut self) -> Result<(), ExecError> {
-        self.emitted = false;
+        self.row_idx = 0;
         Ok(())
     }
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         req.reset();
-        if self.emitted {
-            return Ok(());
-        }
         if let MemTableRows::Pending(retrieve) = &mut self.rows {
             let retrieve = retrieve
                 .take()
@@ -88,17 +83,13 @@ impl Executor for MemTableSourceExec {
         let MemTableRows::Ready(rows) = &self.rows else {
             unreachable!("the rows were retrieved just above")
         };
-        for row in rows {
-            if let Some(filter) = self.filter.as_mut() {
-                if !filter.admits(row)? {
-                    continue;
-                }
-            }
+        let batch = &rows[self.row_idx..rows.len().min(self.row_idx + MAX_COUNT)];
+        for row in batch {
             for (c, value) in row.iter().enumerate() {
                 req.append_datum(c, value);
             }
         }
-        self.emitted = true;
+        self.row_idx += batch.len();
         Ok(())
     }
 
@@ -125,32 +116,6 @@ impl Executor for MemTableSourceExec {
     fn new_chunk(&self) -> Chunk {
         self.meta.new_chunk()
     }
-
-    fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
-        Some(self)
-    }
-}
-
-impl tidb_executor_internal_exec::table_access::TableAccess for MemTableSourceExec {
-    /// Every row this source can emit is in `rows`, and each one is tested,
-    /// so the promise `accept_scan_filter` makes holds unconditionally --
-    /// there is no second, unfiltered half of the stream to lose.
-    fn accept_scan_filter(&mut self, filter: &PushedScanFilter, ctx: &crate::StmtContext) -> bool {
-        if filter.is_empty() {
-            return false;
-        }
-        match self.filter.as_mut() {
-            Some(existing) => existing.conjoin(filter),
-            None => {
-                self.filter = Some(ScanFilterProbe::new(
-                    filter.clone(),
-                    ctx.clone(),
-                    self.meta.new_chunk(),
-                ));
-            }
-        }
-        true
-    }
 }
 
 #[cfg(test)]
@@ -165,6 +130,18 @@ mod tests {
         let mut column = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
         column.index = 0;
         ExecutorMeta::new(Schema::new(vec![column]), 0, 4, 1024)
+    }
+
+    /// Go `memtableRetriever.retrieve`: at most `maxCount` rows a `Next`.
+    #[test]
+    fn a_scan_answers_1024_rows_at_a_time() {
+        let mut scan = MemTableSourceExec::new(meta(), (0..1500).map(|n| vec![Datum::Int(n)]).collect());
+        scan.open().unwrap();
+        let mut chunk = scan.new_chunk();
+        for rows in [1024, 476, 0] {
+            scan.next(&mut chunk).unwrap();
+            assert_eq!(chunk.num_rows(), rows);
+        }
     }
 
     /// Go's `MemTableReaderExec.Open` retrieves nothing and the first `Next`

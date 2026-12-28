@@ -70,6 +70,9 @@ pub struct MppGather {
     virtual_column_ret_field_types: Vec<FieldType>,
     /// Go `kvRanges`: what a `UnionScan` above reads the mem buffer with.
     kv_ranges: Vec<KeyRange>,
+    /// Go `dummy`: only the KV ranges are asked of it, by the union scan over a
+    /// cached table.
+    dummy: bool,
     exhausted: bool,
 }
 
@@ -207,8 +210,14 @@ impl MppGather {
             virtual_column_index,
             virtual_column_ret_field_types,
             kv_ranges: Vec::new(),
+            dummy: false,
             exhausted: false,
         })
+    }
+
+    /// Go `setDummy`.
+    pub(crate) fn set_dummy(&mut self) {
+        self.dummy = true;
     }
 
     /// Go `kvRanges`.
@@ -282,6 +291,17 @@ impl Executor for MppGather {
     /// Go `MPPGather.Open`: `NewExecutorWithRetry`, then
     /// `GenSelectResultFromMPPResponse` over the gather's field types.
     fn open(&mut self) -> Result<(), ExecError> {
+        if self.dummy {
+            self.kv_ranges = crate::local_mpp_coordinator::root_kv_ranges(
+                &self.ctx,
+                &self.is,
+                &self.client,
+                &self.original_plan,
+                self.start_ts,
+                self.mpp_query_id,
+            )?;
+            return Ok(());
+        }
         let mut plan_ids = Vec::new();
         collect_plan_ids(&self.original_plan, &mut plan_ids);
         let (coord, kv_ranges) = setup_mpp_coordinator(

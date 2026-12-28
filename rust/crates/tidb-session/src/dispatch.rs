@@ -189,7 +189,7 @@ fn sem_stmt_view(stmt: &Stmt) -> tidb_sem_v2::StmtView {
 /// or set-operation wrapper, so those statements must populate the MDL map
 /// even under autocommit.
 pub(crate) fn query_has_lock(stmt: &Stmt) -> bool {
-    tidb_executor::access_path::LockClauses::of(stmt).any()
+    tidb_executor::access_path::has_lock_clause(stmt)
 }
 
 /// A planner-owned SELECT tree offered to the ordinary statement executor.
@@ -1539,6 +1539,7 @@ impl Session {
                         table_names: tidb_planner::preprocess::TableNames::Shared(std::sync::Arc::clone(&kept.table_names)),
                         has_as_of: kept.has_as_of,
                         ignore_calc_found_rows: kept.ignore_calc_found_rows,
+                        for_share_lock_enabled_by_noop: kept.for_share_lock_enabled_by_noop,
                         ..Default::default()
                     };
                     return Some((tree.clone(), scan, Some((kept, (tree, params)))));
@@ -1565,6 +1566,7 @@ impl Session {
                     table_names: scan.table_names.share(),
                     has_as_of: scan.has_as_of,
                     ignore_calc_found_rows: scan.ignore_calc_found_rows,
+                    for_share_lock_enabled_by_noop: scan.for_share_lock_enabled_by_noop,
                     spare: std::sync::Mutex::new(None),
                 });
                 slot.set(std::sync::Arc::clone(&entry));
@@ -3351,7 +3353,8 @@ impl Session {
             && non_prepared.is_none()
             && matches!(&stmt, Stmt::Query(query) if matches!(query.as_ref(),
                 tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_none()))
-            && self.statement_read_shape_bound(&stmt) == tidb_executor::access_path::StatementReadShape::LockingRead
+            && query_has_lock(&stmt)
+            && !self.stmt_ctx_shared.for_share_lock_enabled_by_noop()
         {
             let (compiled, ctx) = self.compile_locking_query(stmt, binding, warnings_start)?;
             return self
@@ -4096,6 +4099,7 @@ struct CachedDmlPreprocess {
     table_names: std::sync::Arc<[(tidb_ast::Name, tidb_ast::Name)]>,
     has_as_of: bool,
     ignore_calc_found_rows: bool,
+    for_share_lock_enabled_by_noop: bool,
     /// The bound tree of the last execution, which the next one binds again
     /// (Go `PlanCacheStmt.PreparedAst` and its `Params`). An execution keeps
     /// it out of here while it runs, so no other execution binds it then.

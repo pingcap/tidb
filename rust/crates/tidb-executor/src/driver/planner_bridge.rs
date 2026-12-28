@@ -112,7 +112,7 @@ fn reads_parameter(expression: &Expression) -> bool {
     }
 }
 
-pub(super) fn materialize_physical_expression(expression: &mut Expression) {
+pub(crate) fn materialize_physical_expression(expression: &mut Expression) {
     match expression {
         Expression::Column(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {
         }
@@ -282,7 +282,7 @@ impl tidb_planner::optimize::PlanningHooks for DriverHooks<'_> {
     }
 
     fn eval_subquery_first_row(&self) -> tidb_planner::optimize::EvalSubqueryFirstRow {
-        crate::driver::physical_builder::eval_subquery_first_row
+        crate::select::eval_subquery_first_row
     }
 
     fn prepare_plan(
@@ -290,7 +290,7 @@ impl tidb_planner::optimize::PlanningHooks for DriverHooks<'_> {
         plan: &mut PhysicalPlan,
         ctx: &crate::StmtContext,
     ) -> Result<(), crate::DriverError> {
-        crate::driver::physical_builder::prepare_plan_for_explain(plan, self.catalog, ctx)
+        crate::explain::prepare_plan_for_explain(plan, self.catalog, ctx)
     }
 
     fn field_default(

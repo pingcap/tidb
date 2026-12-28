@@ -244,7 +244,7 @@ impl Session {
     #[must_use]
     pub fn statement_read_shape_bound(&self, stmt: &Stmt) -> StatementReadShape {
         // Go `ExecuteExec` runs the prepared plan as the statement's own.
-        tidb_executor::access_path::statement_read_shape(self.execute_target(stmt), self.vars.shared_lock_promotion())
+        tidb_executor::access_path::statement_read_shape(self.execute_target(stmt))
     }
 
     /// Classifies a statement by parsing alone (no execution), so a caller can

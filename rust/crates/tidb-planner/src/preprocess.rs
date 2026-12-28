@@ -238,6 +238,8 @@ pub struct PreprocessorReturn {
     /// `SQL_CALC_FOUND_ROWS` has no native count plan and
     /// `tidb_enable_noop_functions` accepted it as a noop.
     pub ignore_calc_found_rows: bool,
+    /// Go `StmtCtx.ForShareLockEnabledByNoop`.
+    pub for_share_lock_enabled_by_noop: bool,
     /// Whether the statement holds a parameter marker.
     pub has_param_marker: bool,
 }
@@ -572,7 +574,7 @@ impl Preprocessor<'_> {
         use tidb_variable::set_hooks::NoopFuncsMode;
         // Go rewrites a shared lock to the FOR UPDATE path before the check
         // when shared-lock promotion is on.
-        let shared_lock = share_lock(&select.lock) && !self.ctx.shared_lock_promotion();
+        let shared_lock = select.lock.as_ref().is_some_and(tidb_ast::SelectLock::is_share_lock) && !self.ctx.shared_lock_promotion();
         let ordered_group = select.group_by.iter().any(|item| item.desc.is_some());
         let clauses = [
             shared_lock.then_some("LOCK IN SHARE MODE"),
@@ -581,8 +583,12 @@ impl Preprocessor<'_> {
         if clauses == [None, None] {
             return;
         }
+        if self.ctx.preprocessed_at_prepare() {
+            return;
+        }
         let mode = self.ctx.noop_funcs_mode();
-        if mode == NoopFuncsMode::On || self.ctx.preprocessed_at_prepare() {
+        self.result.for_share_lock_enabled_by_noop |= shared_lock && mode != NoopFuncsMode::Off;
+        if mode == NoopFuncsMode::On {
             return;
         }
         for clause in clauses.into_iter().flatten() {
@@ -2813,19 +2819,6 @@ fn function_not_exists(schema: &str, name: &str) -> PlanError {
         tidb_mysql::to_lowercase(schema),
         tidb_mysql::to_lowercase(name)
     )))
-}
-
-/// Whether a locking clause is a gated shared one: Go checks `FOR SHARE` and
-/// `FOR SHARE NOWAIT` only. `FOR UPDATE` is a real lock and never gated.
-fn share_lock(lock: &Option<tidb_ast::SelectLock>) -> bool {
-    matches!(
-        lock,
-        Some(tidb_ast::SelectLock {
-            kind: tidb_ast::LockKind::Share,
-            wait: tidb_ast::LockWait::Default | tidb_ast::LockWait::NoWait,
-            ..
-        })
-    )
 }
 
 #[cfg(test)]

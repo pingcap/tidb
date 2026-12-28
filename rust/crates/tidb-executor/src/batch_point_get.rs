@@ -17,6 +17,17 @@
 //! one `BatchGet` on the first `Next` (`initialize`) and decoded a chunk at a
 //! time.
 
+use tidb_hack::collect::CollectResults;
+use std::sync::Arc;
+use tidb_executor_internal_exec::index_usage_reporter::PointCommand;
+use crate::table_dual::TableDualExec;
+use tidb_hack::GoCaseCompare;
+use tidb_planner_core_operator_physicalop::BatchPointGetPlan;
+use tidb_planner_core_operator_physicalop::PhysicalPlan;
+use tidb_infoschema::SessionExtendedInfoSchema;
+use crate::driver::DriverError;
+use crate::builder::{meta, plan_schema, table_with_plan_index};
+use crate::point_get::{point_handles, point_lock, PointRead, point_range_values, point_row_decode_context, point_store, unique_index_point_values, wrap_point_index_usage};
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType};
 use tidb_driver_error::ExecError;
@@ -425,13 +436,240 @@ impl Executor for BatchPointGetExec {
     fn new_chunk(&self) -> Chunk {
         self.meta.new_chunk()
     }
-
-    fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
-        Some(self)
-    }
 }
 
-/// A batch point get refuses every offer by taking the fail-closed defaults:
-/// its handle list is fixed by the statement text (Go keeps `Limit_10 | root`
-/// over `Batch_Point_Get_12`), and nothing is scanned.
-impl tidb_executor_internal_exec::table_access::TableAccess for BatchPointGetExec {}
+/// Go `BatchPointGetExec.initialize`'s `slices.SortFunc(e.handles, less)`.
+/// Unsigned integer handles compare their stored bits, while signed and
+/// common handles use their natural order.
+pub(crate) fn sort_handles_for_keep_order(
+    handles: &mut [TableHandle],
+    desc: bool,
+    unsigned_pk_is_handle: bool,
+) {
+    handles.sort_by(|left, right| {
+        let ordering = if unsigned_pk_is_handle {
+            match (left, right) {
+                (TableHandle::Int(left), TableHandle::Int(right)) => {
+                    (*left as u64).cmp(&(*right as u64))
+                }
+                _ => left.cmp(right),
+            }
+        } else {
+            left.cmp(right)
+        };
+        if desc {
+            ordering.reverse()
+        } else {
+            ordering
+        }
+    });
+}
+
+/// The routing half of Go `BatchPointGetPlan.PrunePartitionsAndValues`: the
+/// partition each range's key reads (`None`: it has none), or `None` for a
+/// batch that is not routed: an ordinary table, one partition of a statically
+/// pruned read, or a global index, whose entries name their rows' partitions.
+pub(crate) fn batch_partition_routes(
+    batch: &BatchPointGetPlan,
+    table: &crate::TableCommon,
+    ctx: &crate::StmtContext,
+) -> Result<Option<Vec<Option<i64>>>, DriverError> {
+    if table.partition().is_none() || table.read_meta().id != batch.table_id {
+        return Ok(None);
+    }
+    let offsets = match batch.index_id {
+        Some(index_id) => {
+            let index = table
+                .plan_indexes()
+                .find(|index| index.read().id == index_id)
+                .ok_or_else(|| DriverError::unsupported("batch point partition index is absent"))?;
+            if index.read().global {
+                return Ok(None);
+            }
+            index.column_offsets.as_slice()
+        }
+        None if table.common_handle_offsets().is_empty() => {
+            // An integer handle routes as the handle column's value.
+            let handles = point_handles(table, &batch.ranges, ctx)?;
+            let routes = table
+                .handle_partition_routes(&handles, &ctx.session_zone(), ctx)
+                .map_err(tidb_driver_error::ExecError::from)?;
+            return Ok(Some(routes.into_iter().map(|route| route.map(|(_, id)| id)).collect()));
+        }
+        None => table.common_handle_offsets(),
+    };
+    // Go `getPartitionIdxs`.
+    batch
+        .ranges
+        .iter()
+        .map(|range| {
+            let mut row = vec![tidb_datatype::Datum::Null; table.columns().len()];
+            for (&offset, value) in offsets.iter().zip(point_range_values(range)?) {
+                row[offset] = value.clone();
+            }
+            // "Skip on any error, like: No matching partition, overflow etc."
+            Ok(table.row_partition_route(&row, ctx).ok().flatten().map(|(_, id)| id))
+        })
+        .collect_results()
+        .map(Some)
+}
+
+/// Go `BatchPointGetPlan.PrunePartitionsAndValues`: keeps the keys that have
+/// a partition beside the partitions they read. When none has one the keys
+/// stay and the partitions are empty (Go's TableDual answer).
+pub(crate) fn prune_batch_partitions(
+    batch: &mut BatchPointGetPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<(), DriverError> {
+    let table = catalog
+        .physical_kv_table_ref_by_id(batch.table_id)
+        .ok_or_else(|| DriverError::unsupported("physical batch-point table ID is absent"))?;
+    if table.partition().is_none() {
+        return Ok(());
+    }
+    let table = table_with_plan_index(table, batch.index_id, ctx)?;
+    let Some(routes) = batch_partition_routes(batch, &table, ctx)? else {
+        batch.partition_ids = None;
+        return Ok(());
+    };
+    let ids: Vec<i64> = routes.iter().flatten().copied().collect();
+    if !ids.is_empty() && ids.len() != routes.len() {
+        let mut routes = routes.iter();
+        batch.ranges.retain(|_| routes.next().is_some_and(Option::is_some));
+    }
+    batch.partition_ids = Some(ids);
+    Ok(())
+}
+
+/// Go `matchPartitionNames`' id set: the physical ids the PARTITION clause
+/// names, or `None` when it names none.
+pub(crate) fn partition_ids_named(table: &tidb_table::tables::TableCommon, names: &[String]) -> Option<Vec<i64>> {
+    if names.is_empty() {
+        return None;
+    }
+    let pi = table.read_meta().get_partition_info()?;
+    let definitions = pi.read().definitions.snapshot();
+    Some(
+        definitions
+            .iter()
+            .filter(|definition| {
+                names.iter().any(|name| definition.name.original().go_lower_eq(name))
+            })
+            .map(|definition| definition.id)
+            .collect(),
+    )
+}
+
+pub(crate) fn batch_point_get_executor(
+    plan: &PhysicalPlan,
+    batch: &BatchPointGetPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+    snapshot_stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>,
+) -> Result<Box<dyn Executor>, DriverError> {
+    if batch.partition_ids.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(Box::new(TableDualExec::new(
+            meta(ctx, plan, plan_schema(plan)?),
+            0,
+        )));
+    }
+    let PointRead { table, schema, output, snapshot_stats } =
+        PointRead::new(plan, batch.table_id, batch.index_id, &batch.exec_memo, catalog, ctx, snapshot_stats)?;
+    if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertBatchPointReplicaOption") {
+        let assert_scope = val.string();
+        if ctx.replica_read().is_closest_read() && assert_scope != ctx.read_replica_scope() {
+            panic!("batch point get replica option fail");
+        }
+    }
+    // Go buildBatchPointGet sizes both capacities to the retained access keys.
+    let capacity = batch.ranges.len();
+    let executor_meta =
+        ExecutorMeta::new_shared(schema, i64::from(plan.base().base.id()), capacity, capacity)
+            .with_alloc_pool(ctx.chunk_allocator());
+    if let Some(index_id) = batch.index_id {
+        let index_values = unique_index_point_values(
+            &table,
+            index_id,
+            &batch.ranges,
+            ctx,
+            true,
+            batch.keep_order,
+            batch.desc,
+        )?;
+        let allowed = partition_ids_named(&table, &batch.partition_names);
+        let child = Box::new(
+            BatchPointGetExec::new_by_unique_index(
+                executor_meta,
+                std::sync::Arc::clone(&table),
+                point_store(&table, ctx),
+                index_id,
+                index_values,
+                output,
+                point_row_decode_context(&table, catalog, ctx),
+            )
+            .with_partition_names(allowed)
+            .with_lock(point_lock(&table, batch.lock, batch.select_lock, ctx))
+            .with_masking(batch.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())))
+            .with_consistency_report((!ctx.weak_consistency()).then(|| crate::admin_check::ReportContext::of(ctx))),
+        );
+        return Ok(wrap_point_index_usage(
+            child,
+            table,
+            catalog,
+            ctx,
+            Some(index_id),
+            PointCommand::BatchGet,
+            snapshot_stats,
+        ));
+    }
+    let mut handles = point_handles(&table, &batch.ranges, ctx)?;
+    let routes = if let Some(ids) = &batch.partition_ids {
+        if ids.len() != handles.len() {
+            return Err(DriverError::unsupported(
+                "batch point partition routes lost alignment",
+            ));
+        }
+        Some(
+            handles
+                .iter()
+                .cloned()
+                .zip(ids.iter().copied())
+                .collect::<std::collections::HashMap<_, _>>(),
+        )
+    } else {
+        None
+    };
+    let mut seen = std::collections::HashSet::with_capacity(handles.len());
+    handles.retain(|handle| seen.insert(handle.clone()));
+    if batch.keep_order {
+        let unsigned_pk_is_handle = table
+            .pk_handle_offset()
+            .and_then(|offset| table.columns().get(offset))
+            .is_some_and(|column| column.read().field_type.is_unsigned());
+        sort_handles_for_keep_order(&mut handles, batch.desc, unsigned_pk_is_handle);
+    }
+    let partition_ids = routes.map(|routes| handles.iter().map(|handle| routes[handle]).collect());
+    let child = Box::new(
+        BatchPointGetExec::new_by_handles(
+            executor_meta,
+            std::sync::Arc::clone(&table),
+            point_store(&table, ctx),
+            handles,
+            output,
+            point_row_decode_context(&table, catalog, ctx),
+        )
+        .with_partition_ids(partition_ids)
+        .with_lock(point_lock(&table, batch.lock, batch.select_lock, ctx))
+            .with_masking(batch.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone()))),
+    );
+    Ok(wrap_point_index_usage(
+        child,
+        table,
+        catalog,
+        ctx,
+        None,
+        PointCommand::BatchGet,
+        snapshot_stats,
+    ))
+}

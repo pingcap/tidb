@@ -6263,28 +6263,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
 
         if let Some(lock) = &select.lock {
-            use tidb_planner_core_operator_logicalop::SelectLockType;
-            use tidb_ast::{LockKind, LockWait};
-            let lock_type = match (lock.kind, lock.wait) {
-                (LockKind::Update, LockWait::Default) => SelectLockType::ForUpdate,
-                (LockKind::Update, LockWait::NoWait) => SelectLockType::ForUpdateNoWait,
-                (LockKind::Update, LockWait::Wait(_)) => SelectLockType::ForUpdateWaitN,
-                // Go `IsSupportedSelectLockType` lists neither SKIP LOCKED
-                // type: the statement takes no lock.
-                (LockKind::Update, LockWait::SkipLocked) => SelectLockType::ForUpdateSkipLocked,
-                (LockKind::Share, LockWait::Default) => SelectLockType::ForShare,
-                (LockKind::Share, LockWait::NoWait) => SelectLockType::ForShareNoWait,
-                (LockKind::Share, LockWait::Wait(_)) => SelectLockType::ForShareWaitN,
-                (LockKind::Share, LockWait::SkipLocked) => SelectLockType::ForShareSkipLocked,
-            };
-            let wait_sec = match lock.wait {
-                LockWait::Wait(seconds) => seconds,
-                _ => 0,
-            };
-            plan = self.build_select_lock(
-                plan,
-                tidb_planner_core_operator_logicalop::lock::SelectLockInfo { lock_type, wait_sec, tables: lock.of.iter().map(|path| path.to_strings()).collect() },
-            )?;
+            plan = self.build_select_lock(plan, lock.into())?;
             if lock.of.is_empty() {
                 if let Some(from) = &select.from {
                     self.append_lock_visits_for_from(from);

@@ -261,7 +261,7 @@ impl IndexReaderExecutor {
             group_by_col_idxs: scan.group_by_col_idxs.clone(),
             nulls_high_col_idxs: scan.nulls_high_col_idxs.clone(),
             grouped_ranges: scan.grouped_ranges.clone(),
-            range_rebuild: crate::driver::physical_builder::correlated_index_range_rebuilder(scan, ctx),
+            range_rebuild: crate::builder::correlated_index_range_rebuilder(scan, ctx),
             fixed_kv_ranges: None,
             keep_order: scan.keep_order,
             desc: scan.desc,
@@ -426,17 +426,11 @@ impl IndexReaderExecutor {
     }
 }
 
-/// Go `e.plans[0].ID()`, whose cop counts the reader's index usage report
-/// reads.
-impl tidb_executor_internal_exec::table_access::TableAccess for IndexReaderExecutor {
+impl Executor for IndexReaderExecutor {
+    /// Go `e.plans[0].ID()`, whose cop counts the reader's index usage report
+    /// reads.
     fn index_usage_plan_id(&self) -> Option<i64> {
         self.plan_ids.first().map(|&plan_id| plan_id as i64)
-    }
-}
-
-impl Executor for IndexReaderExecutor {
-    fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
-        Some(self)
     }
 
     /// Go `IndexReaderExecutor.Detach`: its context becomes static; it has no child.

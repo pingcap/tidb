@@ -1331,7 +1331,7 @@ use tidb_charset::Collation;
             data_source: PhysicalPlan::TableDual(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableDual::default())),
             receiver: Default::default(),
         };
-        assert!(crate::driver::physical_builder::build_shuffle_receiver_stub(&stub).is_err());
+        assert!(crate::builder::build_shuffle_receiver_stub(&stub).is_err());
         assert_eq!(
             PhysicalPlan::ShuffleReceiver(tidb_planner_core_operator_physicalop::PlanBox::new(stub.clone())).memory_usage(),
             stub.base.go_schema_producer_memory_usage() + 24 + stub.data_source.memory_usage(),
@@ -1346,7 +1346,7 @@ use tidb_charset::Collation;
         )));
         *stub.receiver.lock().unwrap() = Some(first.clone());
         let mut built_first =
-            crate::driver::physical_builder::build_shuffle_receiver_stub(&stub).unwrap();
+            crate::builder::build_shuffle_receiver_stub(&stub).unwrap();
         let second_inbox = InboxHandle::new();
         second_inbox.push(chunk_of(&[22]));
         second_inbox.close();
@@ -1357,7 +1357,7 @@ use tidb_charset::Collation;
         )));
         *stub.receiver.lock().unwrap() = Some(second.clone());
         let mut built_second =
-            crate::driver::physical_builder::build_shuffle_receiver_stub(&stub).unwrap();
+            crate::builder::build_shuffle_receiver_stub(&stub).unwrap();
         let mut chunk = built_first.new_chunk();
         built_first.open().unwrap();
         built_second.open().unwrap();

@@ -105,11 +105,77 @@ fn what_an_operator_counts_and_how_many_workers_it_has() {
             "explain analyze select row_number() over(partition by b order by a) from t",
             &["Projection 3 5", "Window 3", "IndexReader 3", "IndexFullScan 3"],
         ),
+        // A system table's reader answers every row it read; the filter above
+        // it, also on a column the reader looked up by, counts its own.
+        (
+            "explain analyze select column_name from information_schema.columns where table_schema='test' and ordinal_position>1",
+            &["Projection 2 5", "Selection 2", "MemTableScan 4"],
+        ),
+        (
+            "explain analyze select 1 from information_schema.statistics where table_schema='test' and non_unique=0 limit 1",
+            &["Projection 1 OFF", "Limit 1", "Selection 1", "MemTableScan 4"],
+        ),
     ];
     for (sql, go) in statements {
         let answer = displayed(rows(&mut tk, sql));
         if sql.starts_with("explain") {
             assert_eq!(operators(answer), *go, "{sql}");
+        }
+    }
+}
+
+go_answers! { "fix_a25_go.txt":
+    /// Go `TryFastPlan` and `getLockWaitTime`: every locking clause keeps the
+    /// point plan, and only one that locks says so.
+    point_plans_under_each_lock_clause,
+}
+
+/// Go `checkSelectNoopFuncs`, `PessimisticLockEligible` and
+/// `buildSelectLock`: a `FOR SHARE` accepted as a noop locks nothing and takes
+/// the statement's other locks with it, unless the statement was prepared,
+/// whose EXECUTE runs no `Preprocess`. In a pessimistic transaction every
+/// `SelectLock` reads the latest rows, one that locks nothing too. The rows and
+/// locks are Go master's.
+#[test]
+fn what_each_lock_clause_reads_and_locks() {
+    const LATEST: &str = "[[\"1\", \"11\"], [\"2\", \"12\"]]";
+    let (stack, ..) = cop_backed_stack();
+    let mut tk = session(&stack, 912);
+    let mut other = session(&stack, 913);
+    exec_all(&mut tk, &["set tidb_enable_noop_functions=1", "create table t(a int primary key,b int)"]);
+    for (sql, text, prepared) in [
+        ("select * from t", ("[[\"1\", \"1\"], [\"2\", \"2\"]]", false), ("[[\"1\", \"1\"], [\"2\", \"2\"]]", false)),
+        ("select * from t for update", (LATEST, true), (LATEST, true)),
+        ("select * from t for update skip locked", (LATEST, false), (LATEST, false)),
+        ("select * from t for share", (LATEST, false), (LATEST, true)),
+        ("select * from t for share nowait", (LATEST, false), (LATEST, true)),
+        ("select * from t for share skip locked", (LATEST, false), (LATEST, false)),
+        ("select * from t where a=1 for update", ("[[\"1\", \"11\"]]", true), ("[[\"1\", \"11\"]]", true)),
+        ("select * from t where a=1 for update skip locked", ("[[\"1\", \"1\"]]", false), ("[[\"1\", \"1\"]]", false)),
+        ("select * from t where a=1 for share", ("[[\"1\", \"1\"]]", false), ("[[\"1\", \"11\"]]", true)),
+        ("select * from t where a=1 for share skip locked", ("[[\"1\", \"1\"]]", false), ("[[\"1\", \"1\"]]", false)),
+        (
+            "select x.b,(select b from t where a=1 for update) from t x for share",
+            ("[[\"11\", \"1\"], [\"12\", \"1\"]]", false),
+            ("[[\"11\", \"11\"], [\"12\", \"11\"]]", true),
+        ),
+    ] {
+        for (is_prepared, (read, locks)) in [(false, text), (true, prepared)] {
+            exec_all(&mut other, &["delete from t", "insert into t values(1,1),(2,2)"]);
+            exec_all(&mut tk, &["begin pessimistic", "select 1 from t"]);
+            exec_all(&mut other, &["update t set b=b+10"]);
+            let answer = if is_prepared {
+                exec_all(&mut tk, &[&format!("prepare s from '{sql}'")]);
+                q(&mut tk, "execute s")
+            } else {
+                q(&mut tk, sql)
+            };
+            assert_eq!(format!("{answer:?}"), read, "{sql} prepared: {is_prepared}");
+            exec_all(&mut other, &["begin pessimistic"]);
+            let refused = exec_to_err(&mut other, "select * from t where a=1 for update nowait");
+            assert_eq!(refused.is_some(), locks, "{sql} prepared: {is_prepared}: {:?}", refused.map(|error| error.message));
+            exec_all(&mut other, &["rollback"]);
+            exec_all(&mut tk, &["rollback"]);
         }
     }
 }

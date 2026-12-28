@@ -12,59 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The tests of `tidb_executor_internal_exec::predicate_pushdown` that drive
-//! the executor.
+//! What the planner admits for TiKV against what `ExprToPB` expresses.
 
 mod tests {
-    use std::sync::Arc;
-    use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-
-    fn long() -> FieldType {
-        FieldType::new(FieldTypeCode::LongLong)
-    }
-
-    #[test]
-    fn a_later_selection_offer_keeps_the_pushdown_blacklist() {
-        use tidb_expr::expression::Expression;
-        let gt = |column_id: i64, index: i64, value: i64| {
-            let mut column = tidb_expr::column::Column::new(column_id, long());
-            column.index = index;
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "gt",
-                long(),
-                vec![
-                    Expression::Column(column),
-                    Expression::Constant(tidb_expr::constant::Constant::new(
-                        Datum::Int(value),
-                        long(),
-                    )),
-                ],
-            ).unwrap()
-        };
-        let mut blacklist = tidb_expr::infer_pushdown::ExprPushDownBlacklist::new();
-        blacklist.insert(
-            "gt".to_owned(),
-            tidb_expr::infer_pushdown::blacklist_store_mask("tikv"),
-        );
-        let blocked = crate::StmtContext::for_query()
-            .with_pushdown_blacklists((Arc::new(blacklist), Arc::default()));
-        let open = crate::StmtContext::for_query();
-        let mut first = tidb_executor_internal_exec::predicate_pushdown::PushedScanFilter::from_physical_conditions(vec![gt(1, 0, 5)], &open);
-        assert!(first.fully_pushable());
-        let later = tidb_executor_internal_exec::predicate_pushdown::PushedScanFilter::from_physical_conditions(vec![gt(2, 1, 6)], &blocked);
-        assert!(!later.fully_pushable(), "the blacklist refuses `gt`");
-        first.conjoin(&later);
-        assert_eq!(first.filters().len(), 2, "both conditions still filter");
-        assert_eq!(
-            first.conditions().len(),
-            2,
-            "the request builder is offered every condition, never a subset"
-        );
-        assert!(
-            !first.fully_pushable(),
-            "one refused condition keeps the whole Selection local"
-        );
+    /// Whether TiKV evaluates `condition` and `ExprToPB` expresses it.
+    fn converts(condition: &tidb_expr::expression::Expression, context: &crate::StmtContext) -> bool {
+        tidb_expr::infer_pushdown::can_exprs_push_down_tikv(std::slice::from_ref(condition))
+            && tidb_expr::expr_to_pb::PbConverter::new(context, true, tidb_datatype::SessionTimeZone::utc_ref())
+                .expr_to_pb(condition)
+                .is_some()
     }
 
     /// The planner splits a Selection per conjunct (Go `PushDownExprs`); the
@@ -167,7 +123,7 @@ mod tests {
             if !tidb_expr::infer_pushdown::can_exprs_push_down_tikv(std::slice::from_ref(&condition)) {
                 continue;
             }
-            if tidb_executor_internal_exec::predicate_pushdown::condition_to_pb(&condition, Some(&context), tidb_datatype::SessionTimeZone::utc_ref()).is_none() {
+            if !converts(&condition, &context) {
                 refused.push(*sql);
             }
         }
@@ -186,8 +142,7 @@ mod tests {
     /// Go `scalarExprSupportedByTiKV`: `round` travels to TiKV only as the
     /// one-argument `RoundInt`/`RoundReal`/`RoundDec` ("We don't push round
     /// with frac"), though `ExprToPB` itself expresses `RoundWithFrac*`, for
-    /// TiFlash. The request builder asks TiKV's list, with a statement context
-    /// and without one.
+    /// TiFlash.
     #[test]
     fn the_request_carries_only_what_tikv_evaluates() {
         use tidb_datatype::{FieldType, FieldTypeCode};
@@ -226,17 +181,7 @@ mod tests {
                     .is_some(),
                 "ExprToPB expresses {sql}"
             );
-            use tidb_executor_internal_exec::predicate_pushdown::condition_to_pb;
-            assert_eq!(
-                condition_to_pb(&condition, None, &zone).is_some(),
-                travels,
-                "{sql} without a statement"
-            );
-            assert_eq!(
-                condition_to_pb(&condition, Some(&context), &zone).is_some(),
-                travels,
-                "{sql}"
-            );
+            assert_eq!(converts(&condition, &context), travels, "{sql}");
         }
     }
 

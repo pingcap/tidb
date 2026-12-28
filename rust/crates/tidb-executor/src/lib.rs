@@ -64,6 +64,8 @@ pub mod account_state;
 pub mod admin;
 pub mod operate_ddl_jobs;
 pub mod builder;
+mod internal_exec;
+mod select;
 pub mod ddl_exec;
 pub mod stats_exec;
 /// The record sets a statement returns (Go `ExecStmt`'s `recordSet`).
@@ -222,14 +224,13 @@ pub use apply::ApplyExec;
 #[cfg(any(test, feature = "test-util"))]
 pub use ddl::run_create_table_on;
 #[cfg(any(test, feature = "test-util"))]
-pub use driver::physical_builder::POINT_GET_EXECUTORS_RECREATED;
+pub use crate::point_get::POINT_GET_EXECUTORS_RECREATED;
 pub use ddl_sequence::show_create_sequence;
 pub use driver::plan_cache::{PlanCacheInvalidation, SessionPlanCache};
 pub use driver::planner_bridge::driver_hooks;
+pub use tidb_planner::plan_cache::{PlanCacheExecution, PlanCacheStmt};
+pub use tidb_planner::plan_cache_utils::PreparedPlanCacheEnvironment;
 pub use driver::{
-    access::{
-        PreparedPlanCacheEnvironment, PlanCacheExecution, PlanCacheStmt,
-    },
     bind_statement, bound_parameter_values, check_bind,
     parameter_count, parsed_parameter_count,
     plan_query_meta_stmt_with_subqueries, prepared_query_columns, PlannedResultColumns,

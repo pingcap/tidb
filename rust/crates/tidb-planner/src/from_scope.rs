@@ -14,7 +14,7 @@
 
 //! Compatibility name scopes for DML assignments and scalar rewriting.
 //! Logical source construction belongs to `tidb-planner::plan_builder`;
-//! physical row execution belongs to `driver::physical_builder`.
+//! physical row execution belongs to `tidb-executor::builder`.
 
 use tidb_datatype::{Datum, FieldType};
 use tidb_driver_error::DriverError;

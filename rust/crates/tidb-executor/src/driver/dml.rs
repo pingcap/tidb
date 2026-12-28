@@ -226,7 +226,7 @@ fn execute_insert_plan(
     batch: Option<&mut super::batch_dml::BatchDml<'_>>,
 ) -> Result<(u64, Option<u64>), DriverError> {
     use tidb_planner_core_operator_physicalop::PhysicalPlan;
-    super::physical_builder::prepare_execution_plan(PhysicalPlan::make_unique(plan), catalog, ctx)?;
+    crate::mem_table_retrieval::prepare_execution_plan(PhysicalPlan::make_unique(plan), catalog, ctx)?;
     crate::isolation_advise::advise_optimize_with_plan(ctx, plan, insert.replace || !insert.on_duplicate.is_empty());
     crate::explain::publish_shared_physical_process_info(ctx, plan, catalog)?;
     crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
@@ -236,7 +236,7 @@ fn execute_insert_plan(
     } else {
         "*executor.InsertExec.Next"
     });
-    let dml = super::physical_builder::DmlExec::new_insert(plan, ctx);
+    let dml = crate::adapter::exec_stmt::DmlExec::new_insert(plan, ctx);
     let root = dml_root(plan, "Insert")?;
     let target_layout = InsertTargetLayout::of(insert, catalog, current_db, ctx, Some(&root.exec_memo))?;
     let mut fk_triggers = root.fk_triggers.clone();
@@ -280,7 +280,7 @@ pub(crate) fn build_insert_plan(
         unreachable!("build_insert returned a physical INSERT");
     };
     let expressions = root.insert_expressions.take().expect("a fresh INSERT has expressions");
-    super::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
+    crate::explain::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
     let planned = PlannedInsert::new(expressions, &physical, visits, scalar_subqueries, table_mode_check_tables);
     Ok((physical, planned))
 }
@@ -363,11 +363,11 @@ pub(crate) fn run_fk_cascade(
     batch: Option<&mut super::batch_dml::BatchDml<'_>>,
 ) -> Result<crate::foreign_key::WithForeignKeyTrigger, DriverError> {
     mark_dml_point_source_lock(plan, ctx.pessimistic_transaction());
-    super::physical_builder::prepare_execution_plan(plan, catalog, ctx)?;
+    crate::mem_table_retrieval::prepare_execution_plan(plan, catalog, ctx)?;
     match stmt {
         crate::foreign_key::FKCascadeStmt::Delete(delete) => {
             let current_db = cascade_database(&delete.kind_table())?;
-            let dml = super::physical_builder::DmlExec::new(plan, ctx);
+            let dml = crate::adapter::exec_stmt::DmlExec::new(plan, ctx);
             let root = dml_root(plan, "Delete")?;
             let (_, fk) = run_delete_with_physical(
                 delete,
@@ -385,7 +385,7 @@ pub(crate) fn run_fk_cascade(
         }
         crate::foreign_key::FKCascadeStmt::Update(update) => {
             let current_db = cascade_database(&update.kind_table())?;
-            let dml = super::physical_builder::DmlExec::new_update(plan, ctx);
+            let dml = crate::adapter::exec_stmt::DmlExec::new_update(plan, ctx);
             let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = plan else {
                 return Err(DriverError::unsupported(
                     "UPDATE execution received a non-DML physical root",
@@ -686,7 +686,7 @@ fn run_insert_exec(
     ctx: &crate::StmtContext,
     select_plan: Option<&tidb_planner_core_operator_physicalop::PhysicalPlan>,
     fk_site: FkTriggerSite<'_>,
-    dml: &super::physical_builder::DmlExec,
+    dml: &crate::adapter::exec_stmt::DmlExec,
     mut batch: Option<&mut super::batch_dml::BatchDml<'_>>,
 ) -> Result<(u64, Option<u64>), DriverError> {
     use tidb_table::tables::mview_log::MLogSourceStmt;
@@ -711,7 +711,7 @@ fn run_insert_exec(
     let select_exec = select_plan
         .map(|plan| {
             let source_ctx = super::batch_dml::source_context(batch.as_deref(), ctx);
-            super::physical_builder::build_prepared_dml_source(plan, catalog, source_ctx.as_ref().unwrap_or(ctx))
+            crate::adapter::exec_stmt::build_prepared_dml_source(plan, catalog, source_ctx.as_ref().unwrap_or(ctx))
         })
         .transpose()?;
     let mut values =
@@ -1150,7 +1150,7 @@ fn prepare_update_plan(
     ctx: &crate::StmtContext,
 ) -> Result<(), DriverError> {
     mark_dml_point_source_lock(plan, ctx.pessimistic_transaction());
-    super::physical_builder::prepare_execution_plan(plan, catalog, ctx)?;
+    crate::mem_table_retrieval::prepare_execution_plan(plan, catalog, ctx)?;
     crate::isolation_advise::advise_optimize_with_plan(ctx, plan, false);
     Ok(())
 }
@@ -1168,7 +1168,7 @@ fn run_prepared_update(
     crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
     // Go `runStmt` -> `handleNoDelayExecutor` -> the DML executor's `Next`.
     let execution = super::begin_dml_execution("*executor.UpdateExec.Next");
-    let dml = super::physical_builder::DmlExec::new_update(plan, ctx);
+    let dml = crate::adapter::exec_stmt::DmlExec::new_update(plan, ctx);
     let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = plan else {
         return Err(DriverError::unsupported(
             "UPDATE execution received a non-DML physical root",
@@ -1212,7 +1212,7 @@ pub fn prefetch_point_plan_keys(
     let point = try_point_plan(stmt, catalog, current_db, ctx);
     let keys = match (&point.plan, point.kind) {
         (Some(plan), PointPlanKind::Dml) => {
-            Some(super::physical_builder::point_plan_prefetch_keys(plan, catalog, ctx)?)
+            Some(crate::point_get::point_plan_prefetch_keys(plan, catalog, ctx)?)
         }
         _ => None,
     };
@@ -1324,12 +1324,8 @@ fn mark_dml_point_source_lock(plan: &mut tidb_planner_core_operator_physicalop::
 
 /// [`run_update_stmt`], recording the plan it builds into `trace`.
 ///
-/// The read plan is the one this function performs -- the `Point_Get`,
-/// `TableRangeScan` or `TableFullScan` [`super::access::write_read_path`]
-/// chose, with a `Selection` above it for the `WHERE`. Its `actRows` are
-/// counted off the very read and predicate the update runs. The one access
-/// path a write is still never offered is a non-unique INDEX; see `explain`'s
-/// divergence 8.
+/// The read plan is the one this function performs, so its `actRows` are
+/// counted off the very read and predicate the update runs.
 fn run_update_with_physical(
     update: &tidb_ast::UpdateStmt,
     catalog: &mut SessionExtendedInfoSchema,
@@ -1342,7 +1338,7 @@ fn run_update_with_physical(
         &[tidb_planner_core_operator_physicalop::UpdateTablePos],
         &[tidb_planner_core_operator_physicalop::UpdateAssign],
     ),
-    dml: &super::physical_builder::DmlExec,
+    dml: &crate::adapter::exec_stmt::DmlExec,
     memo: Option<&tidb_planner_core_operator_physicalop::ExecMemo>,
 ) -> Result<UpdateWritten, DriverError> {
     // A `RETURNING` clause is parsed and silently ignored, matching Go: the
@@ -1542,7 +1538,7 @@ fn record_updated_row_key(
     updated_row_keys: &mut tidb_kv::MemAwareHandleMap<bool>,
     id: &TableHandle,
     outcome: update_record::UpdateOutcome,
-    dml: &super::physical_builder::DmlExec,
+    dml: &crate::adapter::exec_stmt::DmlExec,
 ) -> Result<(), DriverError> {
     if !outcome.touched() {
         return Ok(());
@@ -1876,13 +1872,13 @@ pub fn run_delete_stmt_with_physical(
     }
     let prepared = PhysicalPlan::make_unique(plan);
     mark_dml_point_source_lock(prepared, ctx.pessimistic_transaction());
-    super::physical_builder::prepare_execution_plan(prepared, catalog, ctx)?;
+    crate::mem_table_retrieval::prepare_execution_plan(prepared, catalog, ctx)?;
     crate::isolation_advise::advise_optimize_with_plan(ctx, prepared, false);
     crate::explain::publish_shared_physical_process_info(ctx, plan, catalog)?;
     crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
     // Go `runStmt` -> `handleNoDelayExecutor` -> the DML executor's `Next`.
     let _execution = super::begin_dml_execution("*executor.DeleteExec.Next");
-    let dml = super::physical_builder::DmlExec::new(plan, ctx);
+    let dml = crate::adapter::exec_stmt::DmlExec::new(plan, ctx);
     let root = dml_root(plan, "Delete")?;
     let (_, fk) = run_delete_with_physical(
         delete,
@@ -1914,7 +1910,7 @@ fn run_delete_with_physical(
     fk_triggers: &[FkTriggerNode],
     delete_col_pos: Option<&tidb_planner_core_operator_physicalop::DeleteColPos>,
     delete_tables: &[tidb_planner_core_operator_physicalop::DeleteTablePos],
-    dml: &super::physical_builder::DmlExec,
+    dml: &crate::adapter::exec_stmt::DmlExec,
     mut batch: Option<&mut super::batch_dml::BatchDml<'_>>,
 ) -> Result<(u64, crate::foreign_key::WithForeignKeyTrigger), DriverError> {
     // `DELETE IGNORE` differs from a plain `DELETE` only in what it does with
@@ -2160,7 +2156,7 @@ impl PhysicalWriteShape {
 /// Go `recordWriteCPUWork(e.writeStats, tbl, rows)` for the table the
 /// catalog names `database`.`name`.
 pub(crate) fn record_write_cpu_work_in(
-    dml: &super::physical_builder::DmlExec,
+    dml: &crate::adapter::exec_stmt::DmlExec,
     catalog: &SessionExtendedInfoSchema,
     database: &str,
     name: &str,
@@ -2182,7 +2178,7 @@ fn stream_physical_write_rows(
     database: &str,
     name: &str,
     ctx: &crate::StmtContext,
-    dml: &super::physical_builder::DmlExec,
+    dml: &crate::adapter::exec_stmt::DmlExec,
     pruning: Option<&tidb_planner_core_operator_physicalop::DeleteColPos>,
     mut apply: impl FnMut(
         &mut SessionExtendedInfoSchema,
@@ -2191,7 +2187,7 @@ fn stream_physical_write_rows(
     ) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     let shape = PhysicalWriteShape::new(physical, catalog, database, name, pruning)?;
-    super::physical_builder::execute_dml_source_writing(
+    crate::adapter::exec_stmt::execute_dml_source_writing(
         physical,
         catalog,
         ctx,

@@ -408,7 +408,7 @@ impl MppTaskGeneratorContext for GeneratorContext<'_> {
         &self,
         ts: &PhysicalTableScan,
     ) -> Result<Vec<tidb_ranger::types::Range>, PlanError> {
-        let rebuild = crate::driver::physical_builder::correlated_table_range_rebuilder(ts, self.ctx)
+        let rebuild = crate::builder::correlated_table_range_rebuilder(ts, self.ctx)
             .ok_or_else(|| PlanError::internal("an MPP scan's correlated access conditions have no range rebuild"))?;
         rebuild().map_err(|err| PlanError::internal(format!("{err:?}")))
     }
@@ -651,6 +651,27 @@ pub struct LocalMppCoordinator {
     ruv2_metrics: Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>,
     /// Go `cancelFunc` of the dispatch context (`ctxChild`).
     cancel_func: Option<tidb_gocontext::CancelFunc>,
+}
+
+/// The key ranges `sender`'s scans read, without a task sent: Go
+/// `MPPGather.Open`'s `GenerateRootMPPTasks` of a dummy gather.
+///
+/// # Errors
+/// The fragments or their tasks could not be built.
+pub(crate) fn root_kv_ranges(
+    ctx: &crate::StmtContext,
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    client: &Arc<dyn MppClient>,
+    sender: &PhysicalPlan,
+    start_ts: u64,
+    mpp_query_id: MppQueryId,
+) -> Result<Vec<KeyRange>, ExecError> {
+    let statement = crate::remote_scan::pushdown_statement_context(ctx);
+    let mpp_ctx = statement.memory.execution_context();
+    let gen_ctx = GeneratorContext { ctx, catalog, statement: &statement, client, mpp_ctx: &mpp_ctx, start_ts };
+    generate_root_mpp_tasks(&gen_ctx, start_ts, 0, mpp_query_id, sender)
+        .map(|(_, kv_ranges, _)| kv_ranges)
+        .map_err(exec_error)
 }
 
 impl LocalMppCoordinator {

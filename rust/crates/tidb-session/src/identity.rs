@@ -995,6 +995,9 @@ impl Session {
         if scan.ignore_calc_found_rows {
             self.stmt_ctx_shared.set_ignore_calc_found_rows(true);
         }
+        if scan.for_share_lock_enabled_by_noop {
+            self.stmt_ctx_shared.set_for_share_lock_enabled_by_noop();
+        }
         for warning in std::mem::take(&mut scan.noop_warnings) {
             if warning.message().contains("SQL_CALC_FOUND_ROWS")
                 && self.warnings.iter().any(|existing| existing.message() == warning.message())

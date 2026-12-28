@@ -233,7 +233,7 @@ pub fn run_mview_complete_delta_apply(
     crate::explain::publish_physical_process_info(ctx, &root, catalog)?;
     // Go `buildMViewCompleteDeltaApply`'s `updateForUpdateTS`.
     crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
-    let dml = super::physical_builder::DmlExec::new(&root, ctx);
+    let dml = crate::adapter::exec_stmt::DmlExec::new(&root, ctx);
     let root_id = i64::from(root.id());
     let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root_plan) = &mut root else {
         unreachable!("an MViewCompleteDeltaApply plan is a DML root")
@@ -273,7 +273,7 @@ pub fn run_mview_complete_delta_apply(
         ));
     }
     let mut source = super::DmlSourceCursor::open(
-        super::physical_builder::build_dml_source(physical, catalog, ctx)?,
+        crate::adapter::exec_stmt::build_dml_source(physical, catalog, ctx)?,
         ctx.statement_memory(),
         None,
         ctx.chunk_allocator(),

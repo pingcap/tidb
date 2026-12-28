@@ -510,6 +510,7 @@ impl Session {
             return;
         }
         if !self.binary_prepared_execution {
+            self.executing_preprocessed = false;
             self.vars.set_prepared_charset_info(None);
         }
         self.reset_text_prepared_params(stmt);

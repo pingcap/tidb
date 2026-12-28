@@ -64,9 +64,6 @@
 //! * [`tidb_tablecodec::decode_index_kv_refs`] is Go `tablecodec.DecodeIndexKVEx`;
 //!   [`tidb_tablecodec::decode_index_handle`] is `tablecodec.DecodeIndexHandle`;
 //!   [`tidb_tablecodec::split_index_value`] is `tablecodec.SplitIndexValue`.
-//! * [`tidb_executor_internal_exec::predicate_pushdown::ScanFilterProbe`] is Go
-//!   `expression.EvalBool(ctx, m.conditions, mutableRow.ToRow())` -- it owns
-//!   the scratch chunk that Go's `chunk.MutRowFromTypes` owns.
 //! * [`tidb_table::tables::TableHandle`] is Go `kv.Handle`. Go's
 //!   `kv.PartitionHandle` is [`MemHandle`] here, a handle plus an optional
 //!   partition id, because `TableHandle` deliberately has no partition arm.
@@ -114,6 +111,13 @@
 //!   `memIndexMergeReader.getMemRowsHandle` (:1146) return an error in Go;
 //!   they are the same error here.
 
+use std::sync::Arc;
+use tidb_executor_internal_exec::Executor;
+use tidb_expr::schema::Schema;
+use tidb_infoschema::SessionExtendedInfoSchema;
+use crate::driver::DriverError;
+use crate::builder::{embedded_index_scan, embedded_table_scan, resolve_expressions};
+use crate::index_merge_reader::build_partial_worker_kv_ranges;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1554,6 +1558,383 @@ fn convert_handle(handle: &KvHandle) -> Result<MemHandle, MemReaderError> {
 /// The raw bytes of a key, for the decoders that take `&[u8]`.
 fn key_bytes(key: &Key) -> &[u8] {
     key.as_ref()
+}
+
+/// Go `buildMemTableReader(ctx, us, x.kvRanges).getMemRowsIter(ctx)`: the
+/// buffered rows of the open `TableReaderExecutor` below a union scan, over
+/// its `kvRanges` and `columns`, filtered by the union scan's conditions
+/// without virtual columns and sorted by its `compareExec` when the order
+/// needs it.
+pub(crate) fn build_mem_table_reader(
+    mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
+    table: tidb_model::GoShared<tidb_model::TableInfo>,
+    conditions: Vec<tidb_expr::expression::Expression>,
+    schema: &Schema,
+    ctx: &crate::StmtContext,
+    keep_order: bool,
+) -> Result<crate::union_scan::BuildAddedRows, DriverError> {
+    let conditions = resolve_expressions(&conditions, schema)?;
+    let ctx = ctx.clone();
+    Ok(Box::new(move |child: &mut dyn Executor, compare: &crate::union_scan::CompareExec| {
+        // Go `UnionScanExec.open`'s `*TableReaderExecutor` and `*MPPGather`
+        // arms: the reader's `columns` over its `kvRanges`.
+        let reader = child
+            .union_scan_reader()
+            .ok_or_else(|| crate::ExecError::internal("unexpected union scan children"))?;
+        let (columns, kv_ranges) = if let Some(reader) = reader.downcast_ref::<crate::table_reader::TableReaderExecutor>() {
+            (reader.columns(), reader.kv_ranges())
+        } else if let Some(gather) = reader.downcast_ref::<crate::mpp_gather::MppGather>() {
+            (gather.columns(), gather.kv_ranges())
+        } else {
+            return Err(crate::ExecError::internal("unexpected union scan children"));
+        };
+        let decoder = crate::mem_reader::MemTableDecoder::new(&table.read(), columns, ctx.location());
+        let kv_ranges = kv_ranges
+            .iter()
+            .map(|range| (range.start_key.clone(), range.end_key.clone()))
+            .collect();
+        let mut mem_reader = crate::mem_reader::MemTableReader::new(
+            decoder,
+            kv_ranges,
+            conditions.clone(),
+            ctx.clone(),
+            compare.desc,
+            keep_order,
+            compare.need_extra_sorting,
+        );
+        let rows = mem_reader
+            .get_mem_rows(&*mem_buf_snap, Some(compare))
+            .map_err(crate::union_scan::from_mem_reader_error)?;
+        Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(rows)) as Box<dyn crate::mem_reader::MemRowsIter>)
+    }))
+}
+
+/// Go `buildMemIndexMergeReader(ctx, us, x).getMemRowsIter(ctx)`: the
+/// handles each partial's mem reader finds in the buffer over its
+/// `partialWorkerKVRanges` (a union keeps them all, an intersection those
+/// every partial found), then the buffered rows of those handles decoded to
+/// the reader's `columns` under the union scan's conditions, ordered when the
+/// read keeps order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_mem_index_merge_reader(
+    mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
+    table: &crate::TableCommon,
+    merge: &tidb_planner_core_operator_physicalop::PhysicalIndexMergeReader,
+    conditions: Vec<tidb_expr::expression::Expression>,
+    schema: &Schema,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+    keep_order: bool,
+) -> Result<crate::union_scan::BuildAddedRows, DriverError> {
+    let conditions = resolve_expressions(&conditions, schema)?;
+    let table_meta = table.meta();
+    let table_info = table.read_meta();
+    // Under static pruning the reader's table is one partition.
+    let (columns, physical_table_id) = merge
+        .table_plan
+        .as_ref()
+        .and_then(embedded_table_scan)
+        .map(|scan| (scan.columns.clone(), scan.physical_table_id))
+        .ok_or_else(|| DriverError::unsupported("an index merge's table plan has no table scan"))?;
+    // Go `partitionTableMode`, `prunedPartitions` and a global index's
+    // `partitionIDMap`.
+    let pruned_partitions = if table_info.get_partition_info().is_some() && !ctx.static_partition_prune() {
+        Some(
+            crate::index_reader::get_partition_ids_after_pruning(catalog, &table_info, merge.plan_part_info.as_deref(), ctx)
+                .map_err(DriverError::Exec)?,
+        )
+    } else {
+        None
+    };
+    let partition_mode = pruned_partitions.is_some();
+    let mut partition_id_map = std::collections::BTreeSet::new();
+    let mut partial_readers = Vec::with_capacity(merge.partial_plans_raw.len());
+    for partial in &merge.partial_plans_raw {
+        if let Some(scan) = embedded_index_scan(partial) {
+            let index = table_info
+                .indices
+                .iter_deref()
+                .find(|index| index.read().id == scan.index_id)
+                .map(|index| index.read().clone())
+                .ok_or_else(|| DriverError::unsupported("an index-merge partial's index is absent from its table"))?;
+            if index.global {
+                if let Some(partitions) = &pruned_partitions {
+                    partition_id_map.extend(partitions.iter().copied());
+                }
+            }
+            let meta = crate::mem_reader::IndexDecodeMeta::new(&table_info, &index, tidb_datatype::new_collation_enabled());
+            let output_offset = vec![meta.index_columns];
+            partial_readers.push((Some((meta, output_offset)), scan.desc));
+        } else {
+            let scan = embedded_table_scan(partial)
+                .ok_or_else(|| DriverError::unsupported("an index-merge partial has no scan"))?;
+            partial_readers.push((None, scan.desc));
+        }
+    }
+    let partial_kv_ranges: Vec<Vec<(i64, Vec<crate::mem_reader::MemKeyRange>)>> =
+        build_partial_worker_kv_ranges(merge, &table_info, pruned_partitions.as_deref(), ctx)?
+            .into_iter()
+            .map(|groups| {
+                groups
+                    .into_iter()
+                    .map(|(pid, ranges)| (pid, ranges.into_iter().map(|range| (range.start_key, range.end_key)).collect()))
+                    .collect()
+            })
+            .collect();
+    let is_intersection = merge.is_intersection_type;
+    let ctx = ctx.clone();
+    Ok(Box::new(move |_child: &mut dyn Executor, compare: &crate::union_scan::CompareExec| {
+        let readers = partial_readers
+            .iter()
+            .map(|(index, desc)| match index {
+                Some((meta, output_offset)) => crate::mem_reader::MemReader::Index(Box::new(crate::mem_reader::MemIndexReader::new(
+                    meta.clone(),
+                    Vec::new(),
+                    output_offset.clone(),
+                    None,
+                    partition_id_map.clone(),
+                    Vec::new(),
+                    ctx.clone(),
+                    ctx.location(),
+                    *desc,
+                    false,
+                    false,
+                ))),
+                None => crate::mem_reader::MemReader::Table(Box::new(crate::mem_reader::MemTableReader::new(
+                    crate::mem_reader::MemTableDecoder::new(&table_meta.read(), &columns, ctx.location()),
+                    Vec::new(),
+                    conditions.clone(),
+                    ctx.clone(),
+                    false,
+                    false,
+                    false,
+                ))),
+            })
+            .collect();
+        let mut merge_reader = crate::mem_reader::MemIndexMergeReader::new(
+            readers,
+            partial_kv_ranges.clone(),
+            is_intersection,
+            partition_mode,
+            keep_order,
+        );
+        let handles = merge_reader.get_handles(&*mem_buf_snap).map_err(crate::union_scan::from_mem_reader_error)?;
+        if handles.is_empty() {
+            return Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(Vec::new())) as Box<dyn crate::mem_reader::MemRowsIter>);
+        }
+        let handles = handles
+            .into_iter()
+            .map(|handle| {
+                let inner = match handle.handle {
+                    tidb_table::tables::TableHandle::Int(value) => tidb_kv::Handle::Int(tidb_kv::IntHandle::new(value)),
+                    tidb_table::tables::TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded)
+                        .map(tidb_kv::Handle::Common)
+                        .map_err(|error| crate::ExecError::internal(format!("{error:?}")))?,
+                };
+                Ok(match handle.partition_id {
+                    Some(partition_id) => tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(partition_id, Some(inner))),
+                    None => inner,
+                })
+            })
+            .collect::<Result<Vec<_>, crate::ExecError>>()?;
+        // Go: a partition handle's `tid` is useless, so 0.
+        let (tbl_kv_ranges, _) =
+            tidb_distsql::table_handles_to_kv_ranges(if partition_mode { 0 } else { physical_table_id }, &handles);
+        // Go's memTableReader here keeps no order; the merge sorts.
+        let mut mem_tbl_reader = crate::mem_reader::MemTableReader::new(
+            crate::mem_reader::MemTableDecoder::new(&table_meta.read(), &columns, ctx.location()),
+            tbl_kv_ranges.into_iter().map(|range| (range.start_key, range.end_key)).collect(),
+            conditions.clone(),
+            ctx.clone(),
+            false,
+            false,
+            false,
+        );
+        let mut rows = mem_tbl_reader.get_mem_rows(&*mem_buf_snap, None).map_err(crate::union_scan::from_mem_reader_error)?;
+        merge_reader.sort_rows_if_needed(&mut rows, Some(compare)).map_err(crate::union_scan::from_mem_reader_error)?;
+        Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(rows)) as Box<dyn crate::mem_reader::MemRowsIter>)
+    }))
+}
+
+/// Go `buildMemIndexReader(ctx, us, x).getMemRowsIter(ctx)`: the buffered
+/// entries of the index the open `IndexReaderExecutor` below a union scan
+/// reads, over its `kvRanges`, each decoded to its `outputColumns`.
+pub(crate) fn build_mem_index_reader(
+    mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
+    table: &tidb_model::TableInfo,
+    index_id: i64,
+    conditions: Vec<tidb_expr::expression::Expression>,
+    schema: &Schema,
+    ctx: &crate::StmtContext,
+    keep_order: bool,
+) -> Result<crate::union_scan::BuildAddedRows, DriverError> {
+    let conditions = resolve_expressions(&conditions, schema)?;
+    let index = table
+        .indices
+        .iter_deref()
+        .find(|index| index.read().id == index_id)
+        .map(|index| index.read().clone())
+        .ok_or_else(|| DriverError::unsupported("a union scan's index is absent from its table"))?;
+    let meta = crate::mem_reader::IndexDecodeMeta::new(table, &index, tidb_datatype::new_collation_enabled());
+    // Go `us.physTblIDIdx`: the last `_tidb_tid` column.
+    let phys_tbl_id_idx =
+        schema.columns.iter().rposition(|column| column.id == tidb_model::column::EXTRA_PHYS_TBL_ID);
+    let ctx = ctx.clone();
+    Ok(Box::new(move |child: &mut dyn Executor, compare: &crate::union_scan::CompareExec| {
+        let reader = child
+            .union_scan_reader()
+            .and_then(|reader| reader.downcast_mut::<crate::index_reader::IndexReaderExecutor>())
+            .ok_or_else(|| crate::ExecError::internal("unexpected union scan children"))?;
+        let (kv_ranges, output_offsets) = reader.kv_ranges_and_output_offsets();
+        let mut mem_reader = crate::mem_reader::MemIndexReader::new(
+            meta.clone(),
+            kv_ranges.iter().map(|range| (range.start_key.clone(), range.end_key.clone())).collect(),
+            output_offsets.iter().map(|offset| *offset as usize).collect(),
+            phys_tbl_id_idx,
+            // Go `us.partitionIDMap = x.partitionIDMap`.
+            reader.partition_id_map().clone(),
+            conditions.clone(),
+            ctx.clone(),
+            ctx.location(),
+            compare.desc,
+            keep_order,
+            compare.need_extra_sorting,
+        );
+        let rows = mem_reader
+            .get_mem_rows(&*mem_buf_snap, Some(compare))
+            .map_err(crate::union_scan::from_mem_reader_error)?;
+        Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(rows)) as Box<dyn crate::mem_reader::MemRowsIter>)
+    }))
+}
+
+/// Go `buildMemIndexLookUpReader(ctx, us, x).getMemRowsIter(ctx)`: the
+/// handles of the buffered entries of the index the open
+/// `IndexLookUpExecutor` below a union scan reads (over each of its
+/// `groupedKVRanges`), then the buffered rows of those handles, decoded over
+/// its `columns`.
+pub(crate) fn build_mem_index_lookup_reader(
+    mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
+    table: tidb_model::GoShared<tidb_model::TableInfo>,
+    index_id: i64,
+    conditions: Vec<tidb_expr::expression::Expression>,
+    schema: &Schema,
+    ctx: &crate::StmtContext,
+    keep_order: bool,
+) -> Result<crate::union_scan::BuildAddedRows, DriverError> {
+    let conditions = resolve_expressions(&conditions, schema)?;
+    let index = table
+        .read()
+        .indices
+        .iter_deref()
+        .find(|index| index.read().id == index_id)
+        .map(|index| index.read().clone())
+        .ok_or_else(|| DriverError::unsupported("a union scan's index is absent from its table"))?;
+    let meta = crate::mem_reader::IndexDecodeMeta::new(&table.read(), &index, tidb_datatype::new_collation_enabled());
+    let ctx = ctx.clone();
+    Ok(Box::new(move |child: &mut dyn Executor, compare: &crate::union_scan::CompareExec| {
+        let reader = child
+            .union_scan_reader()
+            .and_then(|reader| reader.downcast_mut::<crate::index_lookup::IndexLookUpExecutor>())
+            .ok_or_else(|| crate::ExecError::internal("unexpected union scan children"))?;
+        let partition_id_map = reader.partition_id_map().clone();
+        let (groups, columns) = reader.grouped_kv_ranges_and_columns();
+        // Go's `memIdxReader`: the index entries' handles (`outputOffset`
+        // is the handle's), no conditions, ascending, a global index's of
+        // the union scan's `partitionIDMap`.
+        let mut idx_reader = crate::mem_reader::MemIndexReader::new(
+            meta.clone(),
+            Vec::new(),
+            vec![meta.index_columns],
+            None,
+            partition_id_map,
+            Vec::new(),
+            ctx.clone(),
+            ctx.location(),
+            false,
+            false,
+            false,
+        );
+        let mut tbl_kv_ranges = Vec::new();
+        let mut num_handles = 0;
+        for (physical_table_id, ranges) in groups {
+            idx_reader.set_kv_ranges(ranges.iter().map(|range| (range.start_key.clone(), range.end_key.clone())).collect());
+            let handles = idx_reader.get_mem_rows_handle(&*mem_buf_snap).map_err(crate::union_scan::from_mem_reader_error)?;
+            if handles.is_empty() {
+                continue;
+            }
+            num_handles += handles.len();
+            // A global index's handle is Go's `PartitionHandle`, whose rows
+            // `TableHandlesToKVRanges` reads in its partition.
+            let handles = handles
+                .into_iter()
+                .map(|handle| {
+                    let inner = match handle.handle {
+                        tidb_table::tables::TableHandle::Int(value) => tidb_kv::Handle::Int(tidb_kv::IntHandle::new(value)),
+                        tidb_table::tables::TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded)
+                            .map(tidb_kv::Handle::Common)
+                            .map_err(|error| crate::ExecError::internal(format!("{error:?}")))?,
+                    };
+                    Ok(match handle.partition_id {
+                        Some(partition_id) => tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(partition_id, Some(inner))),
+                        None => inner,
+                    })
+                })
+                .collect::<Result<Vec<_>, crate::ExecError>>()?;
+            let (ranges, _) = tidb_distsql::table_handles_to_kv_ranges(physical_table_id, &handles);
+            tbl_kv_ranges.extend(ranges.into_iter().map(|range| (range.start_key, range.end_key)));
+        }
+        if num_handles == 0 {
+            return Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(Vec::new())) as Box<dyn crate::mem_reader::MemRowsIter>);
+        }
+        // Go reverses the ranges for a descending read; `MemTableReader::new`
+        // does that.
+        let decoder = crate::mem_reader::MemTableDecoder::new(&table.read(), columns, ctx.location());
+        let mut mem_reader = crate::mem_reader::MemTableReader::new(
+            decoder,
+            tbl_kv_ranges,
+            conditions.clone(),
+            ctx.clone(),
+            compare.desc,
+            keep_order,
+            compare.need_extra_sorting,
+        );
+        let rows = mem_reader.get_mem_rows(&*mem_buf_snap, Some(compare)).map_err(crate::union_scan::from_mem_reader_error)?;
+        Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(rows)) as Box<dyn crate::mem_reader::MemRowsIter>)
+    }))
+}
+
+/// Go `UnionIter(memBuffer, cacheTable)`: the buffer's entries over the
+/// cached rows, its tombstones hiding theirs.
+pub(crate) fn union_cache_under_buffer(
+    cache: &tidb_kv::mem_buffer::MemBufferSnapshot,
+    buffer: &tidb_kv::mem_buffer::MemBufferSnapshot,
+) -> Arc<tidb_kv::mem_buffer::MemBufferSnapshot> {
+    let mut entries = cache.entries.clone();
+    entries.extend(buffer.entries.iter().map(|(key, value)| (key.clone(), value.clone())));
+    Arc::new(tidb_kv::mem_buffer::MemBufferSnapshot { entries })
+}
+
+/// Go `getSnapIter`'s `TemporaryTableData`: the session's temporary-table
+/// entries over `ranges`, when the session has any.
+pub(crate) fn temporary_table_snapshot(
+    ctx: &crate::StmtContext,
+    ranges: &[(tidb_kv::Key, tidb_kv::Key)],
+) -> Result<Option<Arc<tidb_kv::mem_buffer::MemBufferSnapshot>>, DriverError> {
+    let Some(data) = ctx.temporary_table_data() else {
+        return Ok(None);
+    };
+    let storage_err = |error: tidb_kv::storage::StorageError| DriverError::unsupported(format!("{error:?}"));
+    let mut data = data.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut entries = std::collections::BTreeMap::new();
+    for (start, end) in ranges {
+        let mut iter = data.iter(Some(start), Some(end)).map_err(storage_err)?;
+        while iter.valid() {
+            entries.insert(iter.key().as_bytes().to_vec(), iter.value().to_vec());
+            iter.next().map_err(storage_err)?;
+        }
+        iter.close();
+    }
+    Ok(Some(Arc::new(tidb_kv::mem_buffer::MemBufferSnapshot { entries })))
 }
 
 #[cfg(test)]

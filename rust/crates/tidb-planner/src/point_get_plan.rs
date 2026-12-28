@@ -29,6 +29,8 @@ use crate::plan_builder::field_name::default_field_display_name;
 use crate::from_scope::{single_table_scope, FromScope, ScopeResolver};
 use crate::point_get_key::point_get_value;
 use tidb_driver_error::DriverError;
+use tidb_planner_core_operator_logicalop::lock::{is_select_for_update_lock_type, is_supported_select_lock_type, SelectLockInfo};
+use tidb_planner_core_operator_logicalop::SelectLockType;
 use tidb_planner_core_operator_physicalop::range_rebuild::PointKeyKind;
 use tidb_table::tables::TableCommon;
 use tidb_hack::GoCaseCompare;
@@ -256,6 +258,18 @@ fn fast_point_lock_of_warnings(
     Some(warnings)
 }
 
+/// Go `getLockWaitTime`: the lock a point plan takes for a locking clause,
+/// `None` when the clause's type locks nothing (SKIP LOCKED) or the
+/// statement's locking reads do not (`PessimisticLockEligible`). The executor
+/// turns the type into the time to wait.
+pub(crate) fn get_lock_wait_time(
+    pessimistic_lock_eligible: bool,
+    lock_type: SelectLockType,
+    wait_sec: u64,
+) -> Option<(SelectLockType, u64)> {
+    (pessimistic_lock_eligible && is_supported_select_lock_type(lock_type)).then_some((lock_type, wait_sec))
+}
+
 fn try_fast_point_physical_plan_with_allocator_mode(
     select: &tidb_ast::SelectStmt,
     catalog: &SessionExtendedInfoSchema,
@@ -461,32 +475,16 @@ fn build_fast_point_physical_plan(
         // Go `TryFastPlan`: SQL_CALC_FOUND_ROWS must reach PlanBuilder to
         // build the count branch (`shouldCalcFoundRows`).
         || (select.calc_found_rows && !ctx.ignore_calc_found_rows())
-        // Go `tryPointGetPlan` accepts a locking read and `getLockWaitTime`
-        // sets `Lock` only when `PessimisticLockEligible` (autocommit off, or
-        // a transaction open): an autocommit `FOR UPDATE` is a plain
-        // `Point_Get` with no `SelectLock` above it, and inside a transaction
-        // the point plan itself carries `lock`. Shared locks and `SKIP
-        // LOCKED` keep the ordinary plan.
-        || select.lock.as_ref().is_some_and(|lock| {
-            lock.kind != tidb_ast::LockKind::Update
-                || lock.wait == tidb_ast::LockWait::SkipLocked
-        })
     {
         return Ok(None);
     }
-    // Go `getLockWaitTime`: the lock a locking SELECT takes inside a
-    // transaction. A write's point plan locks its rows through the statement.
-    let select_lock = (!dml_source
-        && (ctx.pessimistic_transaction() || ctx.optimistic_transaction()))
-    .then_some(select.lock.as_ref())
-    .flatten()
-    .map(|lock| match lock.wait {
-        tidb_ast::LockWait::NoWait => (tidb_planner_core_operator_logicalop::SelectLockType::ForUpdateNoWait, 0),
-        tidb_ast::LockWait::Wait(seconds) => {
-            (tidb_planner_core_operator_logicalop::SelectLockType::ForUpdateWaitN, seconds)
-        }
-        _ => (tidb_planner_core_operator_logicalop::SelectLockType::ForUpdate, 0),
-    });
+    // A write's point plan locks its rows through the statement.
+    let lock = select.lock.as_ref().map(SelectLockInfo::from).unwrap_or_default();
+    let select_lock = (!dml_source)
+        .then(|| get_lock_wait_time(ctx.pessimistic_lock_eligible(), lock.lock_type, lock.wait_sec))
+        .flatten();
+    // Go `isForUpdateReadSelectLock`.
+    let is_for_update_read = dml_source || is_select_for_update_lock_type(lock.lock_type);
     // The PARTITION clause is decided below, against the table and pin.
     let Some(table_ref) = sole_table_ref(&select.from) else {
         return Ok(None);
@@ -649,7 +647,7 @@ fn build_fast_point_physical_plan(
     }
 
     let mut table_dual = false;
-    let mut latest_indexes = LatestPublicIndexes::of_statement(ctx, table.table_id(), dml_source || select.lock.is_some());
+    let mut latest_indexes = LatestPublicIndexes::of_statement(ctx, table.table_id(), is_for_update_read);
     let Some(point) = try_point_get(
         &PointPlanStmt::of_select(select),
         table,

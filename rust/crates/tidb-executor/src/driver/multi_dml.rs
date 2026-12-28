@@ -129,7 +129,7 @@ pub(crate) fn run_multi_update(
     ),
     expressions: &[Option<Expression>],
     fk_triggers: &[tidb_planner_core_operator_physicalop::FkTriggerNode],
-    dml: &super::physical_builder::DmlExec,
+    dml: &crate::adapter::exec_stmt::DmlExec,
 ) -> Result<super::dml::UpdateWritten, DriverError> {
     let (tables, assigns) = layout;
     if tables.is_empty() {
@@ -271,7 +271,7 @@ pub(crate) fn run_multi_update(
     let mut row_index = 0usize;
     // Go `UpdateExec.updateRows`: each row is composed and written before the
     // child is asked for its next chunk.
-    super::physical_builder::execute_dml_source_writing(
+    crate::adapter::exec_stmt::execute_dml_source_writing(
         plan,
         catalog,
         ctx,
@@ -580,7 +580,7 @@ pub(crate) fn run_multi_delete(
     physical_plan: Option<&tidb_planner_core_operator_physicalop::PhysicalPlan>,
     tables: &[tidb_planner_core_operator_physicalop::DeleteTablePos],
     fk_triggers: &[tidb_planner_core_operator_physicalop::FkTriggerNode],
-    dml: &super::physical_builder::DmlExec,
+    dml: &crate::adapter::exec_stmt::DmlExec,
 ) -> Result<(u64, crate::foreign_key::WithForeignKeyTrigger), DriverError> {
     if tables.is_empty() {
         return Err(DriverError::unsupported(
@@ -781,11 +781,11 @@ fn visit_delete_source_rows(
     plan: &tidb_planner_core_operator_physicalop::PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
-    dml: &super::physical_builder::DmlExec,
+    dml: &crate::adapter::exec_stmt::DmlExec,
     mut visit: impl FnMut(DeleteSourceRow, i64) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     let split = delete_source_splitter(tables, catalog, ctx)?;
-    super::physical_builder::execute_dml_source(
+    crate::adapter::exec_stmt::execute_dml_source(
         plan,
         catalog,
         ctx,
