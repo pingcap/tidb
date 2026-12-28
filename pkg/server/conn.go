@@ -183,6 +183,7 @@ type clientConn struct {
 	chunkAlloc   chunk.Allocator
 	lastCommand  packetio.Command // latest command, currently used for logging errors.
 	querySQLType string           // SQL type of the current command, if known.
+	cmdMetrics   commandMetrics
 	// ShowProcess() and mysql.ComChangeUser both visit this field, ShowProcess() read information through
 	// the TiDBContext and mysql.ComChangeUser re-create it, so a lock is required here.
 	ctx struct {
@@ -200,6 +201,8 @@ type clientConn struct {
 	authPlugin    string                 // default authentication plugin
 	isUnixSocket  bool                   // connection is Unix Socket file
 	closeOnce     sync.Once              // closeOnce is used to make sure clientConn closes only once
+	resultCharset string                 // character_set_results used to initialize rsEncoder
+	inputCharset  string                 // character_set_client used to initialize inputDecoder
 	rsEncoder     *textrow.ResultEncoder // rsEncoder is used to encode the string result to different charsets
 	inputDecoder  *util2.InputDecoder    // inputDecoder is used to decode the different charsets of incoming strings to utf-8
 	socketCredUID uint32                 // UID from the other end of the Unix Socket
@@ -561,8 +564,9 @@ func (cc *clientConn) writePacket(data []byte) error {
 			failpoint.Return(nil)
 		}
 	})
-	if cc.getCtx() != nil {
-		cc.ctx.GetSessionVars().OutPacketBytes.Add(uint64(len(data)))
+	// Only the connection handler writes packets and replaces its session.
+	if ctx := cc.ctx.TiDBContext; ctx != nil {
+		ctx.GetSessionVars().OutPacketBytes.Add(uint64(len(data)))
 	}
 	return cc.pkt.WritePacket(data)
 }
@@ -1106,23 +1110,44 @@ func (cc *clientConn) skipInitConnect() bool {
 	return checker != nil && checker.RequestDynamicVerification(activeRoles, "CONNECTION_ADMIN", false)
 }
 
-// initResultEncoder initialize the result encoder for current connection.
-func (cc *clientConn) initResultEncoder(ctx context.Context) {
-	chs, err := cc.ctx.GetSessionVars().GetSessionOrGlobalSystemVar(context.Background(), vardef.CharacterSetResults)
-	if err != nil {
-		chs = ""
-		logutil.Logger(ctx).Warn("get character_set_results system variable failed", zap.Error(err))
+// protocolCharset reads the session value directly once loaded. Neither
+// character_set_client nor character_set_results uses a custom getter.
+func (cc *clientConn) protocolCharset(ctx context.Context, name string) string {
+	vars := cc.ctx.GetSessionVars()
+	if chs, ok := vars.GetSystemVar(name); ok {
+		return chs
 	}
-	cc.rsEncoder = textrow.NewResultEncoder(chs)
+	chs, err := vars.GetSessionOrGlobalSystemVar(context.Background(), name)
+	if err != nil {
+		logutil.Logger(ctx).Warn("get protocol character set failed", zap.String("variable", name), zap.Error(err))
+		return ""
+	}
+	return chs
+}
+
+func (cc *clientConn) initResultEncoder(ctx context.Context) {
+	chs := cc.protocolCharset(ctx, vardef.CharacterSetResults)
+	if cc.rsEncoder == nil || cc.resultCharset != chs {
+		cc.rsEncoder = textrow.NewResultEncoder(chs)
+		cc.resultCharset = chs
+	}
+}
+
+func (cc *clientConn) releaseResultEncoder() {
+	// UTF-8 output passes through unchanged, including binary columns, so
+	// its scratch space cannot grow with the size of a returned value.
+	if !mysql.IsUTF8Charset(cc.resultCharset) {
+		cc.rsEncoder.Clean()
+		cc.rsEncoder = nil
+	}
 }
 
 func (cc *clientConn) initInputEncoder(ctx context.Context) {
-	chs, err := cc.ctx.GetSessionVars().GetSessionOrGlobalSystemVar(context.Background(), vardef.CharacterSetClient)
-	if err != nil {
-		chs = ""
-		logutil.Logger(ctx).Warn("get character_set_client system variable failed", zap.Error(err))
+	chs := cc.protocolCharset(ctx, vardef.CharacterSetClient)
+	if cc.inputDecoder == nil || cc.inputCharset != chs {
+		cc.inputDecoder = util2.NewInputDecoder(chs)
+		cc.inputCharset = chs
 	}
-	cc.inputDecoder = util2.NewInputDecoder(chs)
 }
 
 // initConnect runs the initConnect SQL statement if it has been specified.
@@ -1253,7 +1278,7 @@ func (cc *clientConn) Run(ctx context.Context) {
 		}
 
 		startTime := time.Now()
-		err = cc.dispatch(ctx, command)
+		err = cc.dispatchAt(ctx, command, startTime)
 		cc.ctx.GetSessionVars().ClearAlloc(&cc.chunkAlloc, err != nil)
 		cc.chunkAlloc.Reset()
 		trace.DiscardOrFlush(ctx)
@@ -1411,6 +1436,42 @@ func (cc *clientConn) addConnMetrics() {
 	}
 }
 
+// commandMetrics holds just the last label combination on this connection.
+// Only the command handler accesses it. Resolve scan metrics lazily to avoid
+// creating time series for statements that never scan any keys.
+type commandMetrics struct {
+	sqlType, commandType, db, group string
+	duration, rpc, processed        prometheus.Observer
+	hits, segments, bytes           prometheus.Counter
+}
+
+func (m *commandMetrics) bind(sqlType, commandType, db, group string) {
+	if m.db == db && m.group == group {
+		if m.sqlType == sqlType && m.commandType == commandType && m.duration != nil {
+			return
+		}
+		db, group = m.db, m.group
+	} else {
+		// Qualified database names and RESOURCE_GROUP hints can be slices
+		// of a much larger query packet. Keep only the labels.
+		db, group = strings.Clone(db), strings.Clone(group)
+	}
+	*m = commandMetrics{
+		sqlType: sqlType, commandType: commandType, db: db, group: group,
+		duration: metrics.CommandDurationHistogram.WithLabelValues(commandType, db, group),
+		rpc:      metrics.QueryRPCHistogram.WithLabelValues(sqlType, db),
+	}
+}
+
+func (m *commandMetrics) bindScan() {
+	if m.processed == nil {
+		m.processed = metrics.QueryProcessedKeyHistogram.WithLabelValues(m.sqlType, m.db)
+		m.hits = metrics.IACacheHitCount.WithLabelValues(m.sqlType, m.db)
+		m.segments = metrics.IARemoteReadSegmentCount.WithLabelValues(m.sqlType, m.db)
+		m.bytes = metrics.IARemoteReadSegmentSize.WithLabelValues(m.sqlType, m.db)
+	}
+}
+
 // Per query metrics
 func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) {
 	if cmd == mysql.ComQuery && cc.ctx.Value(sessionctx.LastExecuteDDL) != nil {
@@ -1451,11 +1512,10 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 	sqlTypeCounter.Inc()
 
 	cost := time.Since(startTime)
-	sessionVar := cc.ctx.GetSessionVars()
 	affectedRows := cc.ctx.AffectedRows()
-	cc.ctx.GetTxnWriteThroughputSLI().FinishExecuteStmt(cost, affectedRows, sessionVar.InTxn())
+	cc.ctx.GetTxnWriteThroughputSLI().FinishExecuteStmt(cost, affectedRows, vars.InTxn())
 
-	stmtType := sessionVar.StmtCtx.StmtType
+	stmtType := vars.StmtCtx.StmtType
 	sqlType := metrics.LblGeneral
 	if stmtType != "" {
 		sqlType = stmtType
@@ -1469,16 +1529,19 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 	execDetails := vars.StmtCtx.GetExecDetails()
 
 	for _, dbName := range metricsutil.GetDBNames(vars) {
-		metrics.CommandDurationHistogram.WithLabelValues(commandSQLType, dbName, vars.StmtCtx.ResourceGroupName).Observe(cost.Seconds())
-		metrics.QueryRPCHistogram.WithLabelValues(sqlType, dbName).Observe(float64(execDetails.RequestCount))
+		m := &cc.cmdMetrics
+		m.bind(sqlType, commandSQLType, dbName, vars.StmtCtx.ResourceGroupName)
+		m.duration.Observe(cost.Seconds())
+		m.rpc.Observe(float64(execDetails.RequestCount))
 		if execDetails.ScanDetail != nil {
-			metrics.QueryProcessedKeyHistogram.WithLabelValues(sqlType, dbName).Observe(float64(execDetails.ScanDetail.ProcessedKeys))
-			metrics.IACacheHitCount.WithLabelValues(sqlType, dbName).Add(float64(execDetails.ScanDetail.IaCacheHitCount))
+			m.bindScan()
+			m.processed.Observe(float64(execDetails.ScanDetail.ProcessedKeys))
+			m.hits.Add(float64(execDetails.ScanDetail.IaCacheHitCount))
 			iaStats := execdetails.GetIARemoteReadSegmentStats(execDetails.ScanDetail)
-			metrics.IARemoteReadSegmentCount.WithLabelValues(sqlType, dbName).Add(float64(iaStats.Count))
-			metrics.IARemoteReadSegmentSize.WithLabelValues(sqlType, dbName).Add(float64(iaStats.Bytes))
+			m.segments.Add(float64(iaStats.Count))
+			m.bytes.Add(float64(iaStats.Bytes))
 			if iaStats.WaitTime > 0 {
-				metrics.IARemoteReadSegmentWaitDuration.WithLabelValues(sqlType, dbName).Observe(iaStats.WaitTime.Seconds())
+				metrics.IARemoteReadSegmentWaitDuration.WithLabelValues(m.sqlType, m.db).Observe(iaStats.WaitTime.Seconds())
 			}
 		}
 	}
@@ -1488,16 +1551,20 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 // It also gets a token from server which is used to limit the concurrently handling clients.
 // The most frequently used command is ComQuery.
 func (cc *clientConn) dispatch(ctx context.Context, command packetio.Command) error {
+	return cc.dispatchAt(ctx, command, time.Now())
+}
+
+func (cc *clientConn) dispatchAt(ctx context.Context, command packetio.Command, t time.Time) error {
 	// clear SQL type set by the previous call
 	cc.querySQLType = ""
 
 	defer func() {
 		// reset killed for each request
-		cc.ctx.GetSessionVars().SQLKiller.Reset()
-		cc.ctx.GetSessionVars().InPacketBytes.Store(0)
-		cc.ctx.GetSessionVars().OutPacketBytes.Store(0)
+		vars := cc.ctx.GetSessionVars()
+		vars.SQLKiller.Reset()
+		vars.InPacketBytes.Store(0)
+		vars.OutPacketBytes.Store(0)
 	}()
-	t := time.Now()
 	if (cc.ctx.Status() & mysql.ServerStatusInTrans) > 0 {
 		server_metrics.ConnIdleDurationHistogramInTxn.Observe(t.Sub(cc.lastActive).Seconds())
 	} else {
@@ -2223,11 +2290,10 @@ func (cc *clientConn) setSQLKillerConnectionAlive() func() {
 	isAlive := cc.isConnectionAlive
 	sessVars.SQLKiller.IsConnectionAlive.Store(&isAlive)
 
-	var clearOnce sync.Once
+	// Each install publishes a distinct pointer. CAS makes repeated cleanup
+	// safe and leaves a newer statement's probe untouched.
 	return func() {
-		clearOnce.Do(func() {
-			sessVars.SQLKiller.IsConnectionAlive.CompareAndSwap(&isAlive, nil)
-		})
+		sessVars.SQLKiller.IsConnectionAlive.CompareAndSwap(&isAlive, nil)
 	}
 }
 
@@ -2526,7 +2592,7 @@ func (cc *clientConn) handleFieldList(ctx context.Context, sql string) (err erro
 	}
 	data := cc.alloc.AllocWithLen(4, 1024)
 	cc.initResultEncoder(ctx)
-	defer cc.rsEncoder.Clean()
+	defer cc.releaseResultEncoder()
 	for _, column := range columns {
 		data = data[0:4]
 		data = column.DumpWithDefault(data, cc.rsEncoder)
@@ -2566,7 +2632,7 @@ func (cc *clientConn) writeResultSet(ctx context.Context, rs resultset.ResultSet
 		logutil.Logger(ctx).Error("write query result panic", zap.Stringer("lastSQL", getLastStmtInConn{cc}), zap.Stack("stack"), zap.Any("recover", r))
 	}()
 	cc.initResultEncoder(ctx)
-	defer cc.rsEncoder.Clean()
+	defer cc.releaseResultEncoder()
 	if mysql.HasCursorExistsFlag(serverStatus) {
 		crs, ok := rs.(resultset.CursorResultSet)
 		if !ok {
@@ -2652,17 +2718,21 @@ func (cc *clientConn) writeChunks(ctx context.Context, rs resultset.ResultSet, b
 					return false, err
 				}
 			}
-			finishWriteSQLRespDuration(stmtDetail, &start)
 			gotColumnInfo = true
 		}
 		rowCount := req.NumRows()
 		if rowCount == 0 {
+			finishWriteSQLRespDuration(stmtDetail, &start)
 			break
+		}
+		// The first batch immediately follows the column packets. Keep
+		// their timer running, but exclude every call to Next and Finish.
+		if !firstNext {
+			start = beginWriteSQLRespDuration(stmtDetail)
 		}
 		validNextCount++
 		firstNext = false
 		reg := trace.StartRegion(ctx, "WriteClientConn")
-		start = beginWriteSQLRespDuration(stmtDetail)
 		for i := range rowCount {
 			data = data[0:4]
 			if binary {

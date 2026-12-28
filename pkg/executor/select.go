@@ -310,11 +310,18 @@ func getMaxExecutionDeadline(sctx sessionctx.Context) (time.Time, bool) {
 	if sctx == nil {
 		return time.Time{}, false
 	}
-	processInfo := sctx.ShowProcess()
-	if processInfo == nil || processInfo.Time.IsZero() || processInfo.MaxExecutionTime == 0 {
+	var start time.Time
+	var timeout uint64
+	// Frequent deadline checks do not need the full EXPLAIN snapshot.
+	if provider, ok := sctx.(interface{ ProcessInfoTimeAndTimeout() (time.Time, uint64) }); ok {
+		start, timeout = provider.ProcessInfoTimeAndTimeout()
+	} else if info := sctx.ShowProcess(); info != nil {
+		start, timeout = info.Time, info.MaxExecutionTime
+	}
+	if start.IsZero() || timeout == 0 {
 		return time.Time{}, false
 	}
-	return processInfo.Time.Add(time.Duration(processInfo.MaxExecutionTime) * time.Millisecond), true
+	return start.Add(time.Duration(timeout) * time.Millisecond), true
 }
 
 // checkMaxExecutionTimeExceeded returns an error if the statement deadline has passed.
