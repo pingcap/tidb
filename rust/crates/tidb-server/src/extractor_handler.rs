@@ -16,10 +16,8 @@
 //! `/extract_task/dump`, which runs an extract task and answers its file
 //! name, or streams the file with `isDump`.
 
-use std::sync::Arc;
-
 use chrono::{DateTime, FixedOffset};
-use tidb_domain::extract::{ExtractHandle, ExtractTask, ExtractType};
+use tidb_domain::extract::{ExtractTask, ExtractType};
 
 const EXTRACT_PLAN_TASK_TYPE: &str = "plan";
 
@@ -33,14 +31,7 @@ const IS_SKIP_STATS: &str = "isSkipStats";
 const IS_HISTORY_VIEW: &str = "isHistoryView";
 
 /// Go `ExtractTaskServeHandler.ServeHTTP`; `None` for another route.
-pub fn extract_task_serve_response(
-    path: &str,
-    handler: Option<&Arc<ExtractHandle>>,
-) -> Option<axum::response::Response> {
-    let (route, query) = (&*crate::http_status::url_path(path), crate::http_status::raw_query(path));
-    if route != "/extract_task/dump" {
-        return None;
-    }
+pub(crate) fn extract_task_serve_response(r: &crate::http_status::Request<'_>) -> axum::response::Response {
     let respond = |code: u16, content_type: &str, disposition: Option<String>, body: Vec<u8>| {
         let mut builder = axum::http::Response::builder()
             .status(code)
@@ -53,38 +44,35 @@ pub fn extract_task_serve_response(
     };
     // Go `handler.WriteError`.
     let write_error = |message: String| respond(400, "text/plain; charset=utf-8", None, message.into_bytes());
-    let values = tidb_go_url::parse_query(query).0;
+    let values = tidb_go_url::parse_query(r.query).0;
     let (task, is_dump) = match build_extract_task(&values) {
         Ok(built) => built,
         Err(error) => {
             tidb_logutil::bg_logger().error("build extract task failed", &[tidb_logutil::zap_error(&error)]);
-            return Some(write_error(error));
+            return write_error(error);
         }
     };
-    let Some(handler) = handler else {
-        return Some(write_error("the extract handle is not set up".to_owned()));
+    let Some(handler) = &r.server.extract_handle else {
+        return write_error("the extract handle is not set up".to_owned());
     };
     let name = match handler.extract_task(&task) {
         Ok(name) => name,
         Err(error) => {
             tidb_logutil::bg_logger().error("extract task failed", &[tidb_logutil::zap_error(error.to_string())]);
-            return Some(write_error(error.to_string()));
+            return write_error(error.to_string());
         }
     };
     if !is_dump {
-        return Some(respond(200, "text/plain; charset=utf-8", None, name.into_bytes()));
+        return respond(200, "text/plain; charset=utf-8", None, name.into_bytes());
     }
     // For dump mode, stream the file content directly.
     match stream_extract_response(&name) {
-        Ok(body) => Some(respond(
-            200,
-            "application/zip",
-            Some(format!("attachment; filename=\"{name}.zip\"")),
-            body,
-        )),
+        Ok(body) => {
+            respond(200, "application/zip", Some(format!("attachment; filename=\"{name}.zip\"")), body)
+        }
         Err(error) => {
             tidb_logutil::bg_logger().warn("stream extract response failed", &[tidb_logutil::zap_error(&error)]);
-            Some(write_error(error))
+            write_error(error)
         }
     }
 }

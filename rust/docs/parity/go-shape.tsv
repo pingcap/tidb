@@ -56,7 +56,6 @@ long	tidb-planner::flatten_plan_children	163
 long	tidb-planner::lower_scalar_subqueries_below	326
 long	tidb-planner::rewrite_leaf_call	226
 long	tidb-planner::rewrite_leaf_literal	251
-long	tidb-server::route_response_with_context	189
 long	tidb-session::create_session_with_opt	242
 long	tidb-session::execute_general	393
 long	tidb-session::open_storage_session_over	272

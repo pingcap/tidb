@@ -430,7 +430,8 @@ fn test_keyspace_active_jobs_route_not_registered_in_classic() {
         return;
     }
     let (_store, domain) = mock_domain();
-    let request = "POST /keyspaces/jobs/active HTTP/1.1\r\n\r\n{\"keyspaces\":[\"ks1\"]}";
-    assert!(serve("/keyspaces/jobs/active", request, Some(&domain), &Context::background()).is_none());
+    let routes = crate::http_status::StatusRoutes { keyspace_domain: Some(domain), ..Default::default() };
+    let body = r#"{"keyspaces":["ks1"]}"#;
+    assert!(crate::http_status::route_answer("POST", "/keyspaces/jobs/active", body, &routes).is_none());
     let _ = unavailable;
 }

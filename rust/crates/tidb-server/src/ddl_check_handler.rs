@@ -3,7 +3,6 @@
 
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use tidb_domain_core::domain::Domain;
 use tidb_session::domain::cluster_session_node::DomainSessions;
 use tidb_session::domain::resultset_source::ResultSetSource;
 
@@ -45,26 +44,13 @@ fn collect_record_set_rows(
 
 /// Go `DDLCheckHandler.ServeHTTP`: execution errors are diagnostic results;
 /// session construction and record-set collection errors are HTTP errors.
-pub(crate) fn serve(
-    path: &str,
-    request: &str,
-    domain: Option<&std::sync::Arc<Domain>>,
-) -> Option<axum::response::Response> {
-    if !tidb_config_kerneltype::is_next_gen() {
-        return None;
-    }
-    let domain = domain?;
-    let route = &*crate::http_status::url_path(path);
-    let ["", "ddl", "check", db, table, index] = route.split('/').collect::<Vec<_>>()[..] else {
-        return None;
-    };
+pub(crate) fn ddl_check_response(r: &crate::http_status::Request<'_>) -> axum::response::Response {
+    let (db, table, index) = (r.vars[0], r.vars[1], r.vars[2]);
     let result = (|| {
-        if request.split_whitespace().next() != Some("POST") {
+        if r.method != "POST" {
             return Err("This api only support POST method".to_owned());
         }
-        if db.is_empty() || table.is_empty() || index.is_empty() {
-            return Err("db, table and index are required".into());
-        }
+        let domain = crate::http_status::served(&r.server.keyspace_domain)?;
         let mut session = domain
             .open_system_session()
             .map_err(|error| error.to_string())?;
@@ -102,7 +88,7 @@ pub(crate) fn serve(
         }
         Ok(result)
     })();
-    Some(match result {
+    match result {
         Ok(value) => (
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -110,5 +96,5 @@ pub(crate) fn serve(
         )
             .into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, error).into_response(),
-    })
+    }
 }

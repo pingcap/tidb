@@ -657,13 +657,12 @@ impl StandbyServer for NodeServer {
 
 /// Go `svr.StandbyController.Handler(svr)` on the status server: the
 /// `/tidb-pool/` API of an activated node.
-pub(crate) fn serve(path: &str, body: &str, is_auto_id_owner: bool) -> Option<axum::response::Response> {
+pub(crate) fn serve(r: &crate::http_status::Request<'_>, is_auto_id_owner: bool) -> Option<axum::response::Response> {
     let controller = standby_controller()?;
-    let (route, raw_query) = (&*crate::http_status::url_path(path), crate::http_status::raw_query(path));
-    let query = decode_query(raw_query);
+    let query = decode_query(r.query);
     let response = controller.serve(
         Some(&NodeServer(is_auto_id_owner)),
-        &Request { path: route, query: &query, body: body.as_bytes(), client_closed: &|| false },
+        &Request { path: r.path, query: &query, body: r.body.as_bytes(), client_closed: &|| false },
     )?;
     let mut builder = axum::http::Response::builder().status(response.status);
     if let Some(content_type) = response.content_type {

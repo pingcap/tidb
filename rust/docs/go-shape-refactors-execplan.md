@@ -75,9 +75,7 @@ Steps:
   a. the 280 idle ports, those with a live twin first;
   b. statement semantics written twice between planner, executor and DDL;
   c. standard-library behaviour still written in place: quoting, times, varints;
-  d. autoid, statistics, import and task-framework helpers, with B4 (the second
-     region scan of the ingestor, which retries at a fixed second where Go backs off
-     from 10 ms);
+  d. autoid, statistics, import and task-framework helpers;
   e. messages and records declared twice; the missing log messages, one Go file at a
      time, with the product `eprintln!` lines that bypass the logger.
   Found, open: Go's one `ddl/util.Watcher` is written in `tidb-schemaver` and in
@@ -184,16 +182,6 @@ of this plan.
   drop `TikvStore` from them before the sync-over-async glue has a home.
   B2.3 therefore rides with R3-5 (one client context, whose calls the
   blocking callers wait on).
-- [ ] B4 (found 2026-12-11) The ingestor scans regions through its own
-  `localhelper::SplitClient` and a per-key `ImportClient::get_region`, retried
-  a fixed second at a time up to 20 times (`region_job.rs`
-  `generate_region_jobs`). Go `generateJobForRange` (ingestctrl/local.go)
-  calls br's `split.PaginateScanRegionWithCodecAware` over `split.SplitClient`
-  (10 ms -> 2 s backoff, 1800 attempts), both already ported in
-  `tidb-br::restore::split`. Port: the ingestor holds `tidb_br`'s
-  `SplitClient`, `generateJobForRange` + `newRegionJobs` as Go writes them,
-  and the local trait goes. Visible cost today: `region_job::tests::
-  test_do_import` waits 40 s on the fixed retries.
 
 ### C. Commit error path (R2 continued, after B)
 

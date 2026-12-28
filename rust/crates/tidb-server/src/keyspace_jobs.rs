@@ -75,37 +75,10 @@ impl Answer {
     }
 }
 
-/// Go `Server.startHTTPServer`: the route exists only for the SYSTEM keyspace
-/// (`kv.IsSystemKS`), and `Methods(http.MethodPost)` answers any other method
-/// with gorilla/mux's bare 405.
-pub(crate) fn serve(
-    path: &str,
-    request: &str,
-    domain: Option<&Domain>,
-    request_context: &Context,
-) -> Option<axum::response::Response> {
-    let domain = domain?;
-    if !tidb_config_kerneltype::is_next_gen() || domain.store_keyspace() != tidb_keyspace::SYSTEM {
-        return None;
-    }
-    let route = &*crate::http_status::url_path(path);
-    if route != "/keyspaces/jobs/active" {
-        return None;
-    }
-    if request.split_whitespace().next() != Some("POST") {
-        return Some(
-            axum::http::Response::builder()
-                .status(405)
-                .body(axum::body::Body::empty())
-                .expect("method not allowed response"),
-        );
-    }
-    let handler = KeyspaceActiveJobsHandler { domain: Some(domain), acquire_runtime: None };
-    Some(into_response(handler.serve_http("POST", request_body(request), request_context)))
-}
-
-fn request_body(request: &str) -> &str {
-    request.split_once("\r\n\r\n").map_or("", |(_, body)| body)
+/// Go `KeyspaceActiveJobsHandler.ServeHTTP` (`/keyspaces/jobs/active`).
+pub(crate) fn keyspace_active_jobs_response(r: &crate::http_status::Request<'_>) -> axum::response::Response {
+    let handler = KeyspaceActiveJobsHandler { domain: r.server.keyspace_domain.as_deref(), acquire_runtime: None };
+    into_response(handler.serve_http(r.method, r.body, r.context))
 }
 
 fn into_response(answer: Answer) -> axum::response::Response {

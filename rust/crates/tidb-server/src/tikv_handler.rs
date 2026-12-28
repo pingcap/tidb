@@ -68,27 +68,17 @@ impl TableFlashReplicaStatus {
     }
 }
 
-/// Go `FlashReplicaDeprecatedHandler.ServeHTTP`; `None` for another route.
-/// A GET answers the replica list as JSON, a POST the status report's
-/// error, if any.
+/// Go `FlashReplicaDeprecatedHandler.ServeHTTP`: a GET answers the replica
+/// list as JSON, a POST the status report's error, if any.
 pub fn flash_replica_deprecated_response(
-    path: &str,
-    request: &str,
+    method: &str,
+    body: &str,
     handler: Option<&FlashReplicaDeprecated>,
-) -> Option<Result<Option<String>, String>> {
-    let route = &*crate::http_status::url_path(path);
-    if route != "/tiflash/replica-deprecated" {
-        return None;
-    }
-    let Some(handler) = handler else {
-        return Some(Err("the domain is not started".to_owned()));
-    };
-    let Some(domain) = handler.domain.upgrade() else {
-        return Some(Err("the domain is closed".to_owned()));
-    };
-    if request.split_whitespace().next() == Some("POST") {
-        let body = request.split_once("\r\n\r\n").map_or("", |(_, body)| body);
-        return Some(handler.handle_status_report(&domain, body).map(|()| None));
+) -> Result<Option<String>, String> {
+    let handler = handler.ok_or_else(|| "the domain is not started".to_owned())?;
+    let domain = handler.domain.upgrade().ok_or_else(|| "the domain is closed".to_owned())?;
+    if method == "POST" {
+        return handler.handle_status_report(&domain, body).map(|()| None);
     }
     let schema = domain.catalog_snapshot();
     let mut replica_infos = Vec::new();
@@ -98,16 +88,8 @@ pub fn flash_replica_deprecated_response(
             append_tiflash_replica_info(&mut replica_infos, &tbl.read());
         }
     }
-    let dropped_or_truncate_replica_infos = match handler.get_drop_or_truncate_table_tiflash(&domain, &schema) {
-        Ok(infos) => infos,
-        Err(error) => return Some(Err(error)),
-    };
-    replica_infos.extend(dropped_or_truncate_replica_infos);
-    Some(
-        serde_json::to_string(&replica_infos)
-            .map(Some)
-            .map_err(|error| error.to_string()),
-    )
+    replica_infos.extend(handler.get_drop_or_truncate_table_tiflash(&domain, &schema)?);
+    serde_json::to_string(&replica_infos).map(Some).map_err(|error| error.to_string())
 }
 
 fn append_tiflash_replica_info(replica_infos: &mut Vec<TableFlashReplicaInfo>, tbl_info: &TableInfo) {
@@ -272,13 +254,9 @@ fn local_profile_time(time: chrono::DateTime<chrono::FixedOffset>) -> tidb_execu
 /// and `start` to ten minutes before it) by `type` (`sum`, `avg` or
 /// `count`), as graphviz `dot`. Go `handler.WriteError` answers 400 with the
 /// error text.
-pub(crate) fn metrics_profile_response(path: &str, session: Option<&MetricsProfileSession>) -> Option<(u16, String)> {
-    let (route, query) = (&*crate::http_status::url_path(path), crate::http_status::raw_query(path));
-    if route != "/metrics/profile" {
-        return None;
-    }
+pub(crate) fn metrics_profile_response(query: &str, session: Option<&MetricsProfileSession>) -> (u16, String) {
     let Some(session) = session else {
-        return Some((400, "metric profile has no session on this node".to_owned()));
+        return (400, "metric profile has no session on this node".to_owned());
     };
     let form_value = |key: &str| crate::http_status::query_value(query, key);
     let parse = |key: &str| -> Result<Option<chrono::DateTime<chrono::FixedOffset>>, String> {
@@ -303,8 +281,8 @@ pub(crate) fn metrics_profile_response(path: &str, session: Option<&MetricsProfi
             Ok(pb.build())
         })
     })();
-    Some(match result {
+    match result {
         Ok(dot) => (200, String::from_utf8_lossy(&dot).into_owned()),
         Err(error) => (400, error),
-    })
+    }
 }

@@ -66,15 +66,17 @@ mod handshake_response;
 mod init_connect;
 pub mod http_settings;
 pub mod http_status;
+mod mux;
 /// Go `IngestConcurrencyHandler`.
 pub mod ingest_handler;
 mod mvcc_routes;
 mod net_listen;
+mod region_cache_handler;
 mod region_routes;
 pub mod upgrade_handler;
 pub mod tikv_handler;
 mod extractor_handler;
-mod dxf_handler;
+mod dxf;
 mod keyspace_jobs;
 mod ddl_check_handler;
 pub mod main_flags;

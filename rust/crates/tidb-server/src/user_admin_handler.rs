@@ -30,7 +30,6 @@ use tidb_session::domain::resultset_source::ResultSetSource;
 use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 
-const INTERNAL_USER_PARAM_ROUTE: &str = "/internal/v1/users";
 const DEFAULT_USER_HOST: &str = "%";
 const AUDIT_REDACTED_PASSWORD: &str = "******";
 const USER_ADMIN_SESSION_ALIAS: &str = "status-api";
@@ -55,55 +54,30 @@ pub(crate) struct StatusPeer {
     pub client_common_name: String,
 }
 
-/// The routes this module serves, Go's `router.Handle(...)` for them.
-pub(crate) fn serve(
-    path: &str,
-    request: &str,
-    domain: Option<&std::sync::Arc<Domain>>,
-    peer: &StatusPeer,
-) -> Option<axum::response::Response> {
-    let route = &*crate::http_status::url_path(path);
-    let rest = route.strip_prefix(INTERNAL_USER_PARAM_ROUTE)?;
-    let handler = if rest.is_empty() {
-        Handler::Create
-    } else {
-        let rest = rest.strip_prefix('/')?;
-        let (username, tail) = rest.split_once('/').map_or((rest, ""), |(user, tail)| (user, tail));
-        // Gorilla's `{username}` matches one non-empty path segment.
-        if username.is_empty() {
-            return None;
-        }
-        let username = username.to_owned();
-        match tail {
-            "" => Handler::Delete(username),
-            "reset-password" => Handler::ResetPassword(username),
-            "roles" => Handler::Roles(username),
-            _ => return None,
-        }
+/// One of this module's four Go handlers.
+type UserHandler = fn(
+    &UserAdminRequest<'_>,
+    Option<&std::sync::Arc<Domain>>,
+    &tidb_config::config_tree::config::Config,
+) -> axum::response::Response;
+
+/// Runs `handler` for the request's `{username}`.
+pub(crate) fn serve(r: &crate::http_status::Request<'_>, handler: UserHandler) -> axum::response::Response {
+    let request = UserAdminRequest {
+        method: r.method,
+        body: r.body,
+        peer: r.peer,
+        username: r.vars.first().map_or("", |username| username.trim()),
     };
-    let method = request.split_whitespace().next().unwrap_or_default();
-    let body = request.split_once("\r\n\r\n").map_or("", |(_, body)| body);
-    let request = UserAdminRequest { method, body, peer };
-    let config = tidb_config::config_tree::config::get_global_config();
-    Some(match handler {
-        Handler::Create => create_user(&request, domain, &config),
-        Handler::Delete(username) => delete_user(&request, domain, &config, username.trim()),
-        Handler::ResetPassword(username) => reset_password(&request, domain, &config, username.trim()),
-        Handler::Roles(username) => grant_roles(&request, domain, &config, username.trim()),
-    })
+    handler(&request, r.server.keyspace_domain.as_ref(), &tidb_config::config_tree::config::get_global_config())
 }
 
-enum Handler {
-    Create,
-    Delete(String),
-    ResetPassword(String),
-    Roles(String),
-}
-
-struct UserAdminRequest<'a> {
+pub(crate) struct UserAdminRequest<'a> {
     method: &'a str,
     body: &'a str,
     peer: &'a StatusPeer,
+    /// Go `strings.TrimSpace(mux.Vars(req)["username"])`.
+    username: &'a str,
 }
 
 /// Go `WriteErrorWithCode`: the status and `err.Error()`.
@@ -206,12 +180,12 @@ impl AdminSession {
     }
 }
 
-fn reset_password(
+pub(crate) fn reset_password(
     request: &UserAdminRequest<'_>,
     domain: Option<&std::sync::Arc<Domain>>,
     config: &tidb_config::config_tree::config::Config,
-    username: &str,
 ) -> axum::response::Response {
+    let username = request.username;
     #[derive(serde::Deserialize, Default)]
     #[serde(default)]
     struct ResetPasswordRequest {
@@ -265,12 +239,12 @@ fn reset_password(
     write_data(&status_response("Password reset done."))
 }
 
-fn delete_user(
+pub(crate) fn delete_user(
     request: &UserAdminRequest<'_>,
     domain: Option<&std::sync::Arc<Domain>>,
     config: &tidb_config::config_tree::config::Config,
-    username: &str,
 ) -> axum::response::Response {
+    let username = request.username;
     let audit_stmt = build_drop_user_audit_sql(username);
     let fail = |code: StatusCode, error: String| {
         audit_user_admin_stmt(request, &audit_stmt, Some(&error));
@@ -329,7 +303,7 @@ fn delete_user(
     response
 }
 
-fn create_user(
+pub(crate) fn create_user(
     request: &UserAdminRequest<'_>,
     domain: Option<&std::sync::Arc<Domain>>,
     config: &tidb_config::config_tree::config::Config,
@@ -407,12 +381,12 @@ fn create_user(
         .into_response()
 }
 
-fn grant_roles(
+pub(crate) fn grant_roles(
     request: &UserAdminRequest<'_>,
     domain: Option<&std::sync::Arc<Domain>>,
     config: &tidb_config::config_tree::config::Config,
-    username: &str,
 ) -> axum::response::Response {
+    let username = request.username;
     #[derive(serde::Deserialize, Default)]
     #[serde(default)]
     struct BindRolesRequest {

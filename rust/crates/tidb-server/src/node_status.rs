@@ -183,6 +183,7 @@ pub(crate) fn schema_storage(factory: &Arc<Domain>) -> crate::http_status::Schem
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::http_status::{route_answer, route_request, StatusRoutes};
 
     pub(crate) fn stack() -> tidb_session::domain::unistore_node::UnistoreClusterStack {
         let mut config = crate::parse_node_config([
@@ -239,6 +240,12 @@ pub(crate) mod tests {
         (stack, status)
     }
 
+    /// What the status server over `factory` answers.
+    fn respond(factory: &Arc<Domain>, path: &str, request: &str) -> axum::response::Response {
+        let routes = StatusRoutes { keyspace_domain: Some(Arc::clone(factory)), ..StatusRoutes::default() };
+        crate::http_status::route_response(path, request, &Default::default(), "v", "h", &routes)
+    }
+
     /// Go `TestGlobalVariables` (`handler/tests/global_variables_test.go`).
     #[test]
     fn test_global_variables_handler() {
@@ -246,19 +253,19 @@ pub(crate) mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let call = |method: &str| {
             let request = format!("{method} /variables/global HTTP/1.1\r\n\r\n");
-            let response = crate::global_variables_handler::serve("/variables/global", &request, Some(&stack.factory))?;
+            let response = respond(&stack.factory, "/variables/global", &request);
             let status = response.status().as_u16();
             let headers = response.headers().clone();
             let body = runtime.block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
-            Some((status, headers, String::from_utf8(body.to_vec()).unwrap()))
+            (status, headers, String::from_utf8(body.to_vec()).unwrap())
         };
         if !tidb_config_kerneltype::is_next_gen() {
             // Go registers the route only for NextGen: the router answers 404.
-            assert!(call("GET").is_none());
+            assert_eq!(call("GET").0, 404);
             return;
         }
         let fetch = || {
-            let (status, headers, body) = call("GET").unwrap();
+            let (status, headers, body) = call("GET");
             assert_eq!(status, 200, "{body}");
             assert_eq!(headers["content-type"], "application/json");
             assert_eq!(headers["cache-control"], "no-store");
@@ -279,7 +286,7 @@ pub(crate) mod tests {
         assert_eq!(fetch()["max_execution_time"], "4321");
 
         // "GET only"
-        assert_eq!(call("POST").unwrap().0, 405);
+        assert_eq!(call("POST").0, 405);
 
         // Sensitive values are masked; an empty one stays unset.
         run(&stack.factory, "SET GLOBAL init_connect = 'SELECT 1'");
@@ -301,9 +308,10 @@ pub(crate) mod tests {
             tls: true,
             client_common_name: "tidb-client".to_owned(),
         };
+        let routes = StatusRoutes { keyspace_domain: Some(Arc::clone(&stack.factory)), ..StatusRoutes::default() };
         let call = |method: &str, path: &str, body: &str| {
             let request = format!("{method} {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-            let response = crate::user_admin_handler::serve(path, &request, Some(&stack.factory), &peer).expect("routed");
+            let response = crate::http_status::serve_request(path, &request, &routes, &tidb_gocontext::Context::background(), &peer);
             let status = response.status().as_u16();
             let body = runtime.block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
             (status, String::from_utf8(body.to_vec()).unwrap())
@@ -378,7 +386,7 @@ pub(crate) mod tests {
         let call = |method, index| {
             let path = format!("/ddl/check/tidb/test/{index}");
             let request = format!("{method} {path} HTTP/1.1\r\n\r\n");
-            let response = crate::ddl_check_handler::serve(&path, &request, Some(&stack.factory)).unwrap();
+            let response = respond(&stack.factory, &path, &request);
             let status = response.status();
             let body = runtime.block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
             (status.as_u16(), String::from_utf8(body.to_vec()).unwrap())
@@ -412,7 +420,8 @@ pub(crate) mod tests {
         tidb_dxf_storage::set_dxf_svc_task_mgr(manager);
         let (ctx,cancel)=tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         cancel.cancel();
-        let response=crate::dxf_handler::serve_with_context("/dxf/task/history","GET /dxf/task/history HTTP/1.1\r\n\r\n",Some(&factory),&ctx).unwrap();
+        let routes=StatusRoutes{keyspace_domain:Some(factory.clone()),..StatusRoutes::default()};
+        let response=crate::http_status::serve_request("/dxf/task/history","GET /dxf/task/history HTTP/1.1\r\n\r\n",&routes,&ctx,&Default::default());
         assert_eq!(response.status().as_u16(),500);
         let body=tokio::runtime::Runtime::new().unwrap().block_on(axum::body::to_bytes(response.into_body(),usize::MAX)).unwrap();
         assert!(String::from_utf8(body.to_vec()).unwrap().contains("context canceled"));
@@ -462,7 +471,7 @@ pub(crate) mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let call = |method, path: &str| {
             let request = format!("{method} {path} HTTP/1.1\r\n\r\n");
-            let response = crate::dxf_handler::serve(path, &request, Some(&stack.factory)).unwrap();
+            let response = respond(&stack.factory, path, &request);
             let code = response.status().as_u16();
             let body = runtime.block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
             (code, String::from_utf8(body.to_vec()).unwrap())
@@ -484,14 +493,10 @@ pub(crate) mod tests {
             )
             .unwrap();
         let (code, body) = call("GET", "/dxf/nodes");
-        assert_eq!(code, 200, "{body}");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-            serde_json::json!([
-                {"host": ":4001", "role": "", "cpu_count": 4},
-                {"host": ":4002", "role": "background", "cpu_count": 8},
-            ])
-        );
+        // Go `handler.WriteData` indents the answer and keeps the fields' order.
+        let node = |host: &str, role: &str, cpus: u32| format!("{{\n  \"host\": \"{host}\",\n  \"role\": \"{role}\",\n  \"cpu_count\": {cpus}\n }}");
+        let nodes = format!("[\n {},\n {}\n]", node(":4001", "", 4), node(":4002", "background", 8));
+        assert_eq!((code, body), (200, nodes));
         manager.execute_sql_with_new_session(&ctx, "delete from mysql.dist_framework_meta", &[]).unwrap();
         manager.init_meta(&ctx, ":4000", "").unwrap();
         let (code, body) = call("GET", "/dxf/schedule/status");
@@ -626,7 +631,7 @@ pub(crate) mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let call = |method, path: &str| {
             let request = format!("{method} {path} HTTP/1.1\r\n\r\n");
-            let response = crate::dxf_handler::serve(path, &request, Some(&stack.factory)).unwrap();
+            let response = respond(&stack.factory, path, &request);
             let code = response.status().as_u16();
             let body = runtime.block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
             (code, String::from_utf8(body.to_vec()).unwrap())
@@ -864,14 +869,12 @@ pub(crate) mod tests {
             pd_addrs: Vec::new(),
             regions: vec![(7, record_start, record_end), (8, index_start, index_end)],
         };
-        let answer = crate::region_routes::region_response(
-            "/regions/hot",
-            &store,
-            &schema,
-            &tidb_pd_client::ClusterSecurity::plaintext(),
-        )
-        .expect("served")
-        .unwrap();
+        let routes = StatusRoutes {
+            regions: Some(Arc::new(store)),
+            schema: Some(Arc::new(schema)),
+            ..StatusRoutes::default()
+        };
+        let answer = route_answer("GET", "/regions/hot", "", &routes).expect("served").unwrap();
         let hot: serde_json::Value = serde_json::from_str(&answer).unwrap();
         assert_eq!(hot["read"][0]["region_id"], 7);
         assert_eq!(hot["read"][0]["region_metric"]["max_hot_degree"], 3);
@@ -897,12 +900,8 @@ pub(crate) mod tests {
         let stack = stack();
         let upgrade = crate::node_status::cluster_upgrade(&stack.factory).expect("the DDL is started");
         let answer = |path: &str, method: &str| {
-            crate::upgrade_handler::cluster_upgrade_response(
-                path,
-                &format!("{method} {path} HTTP/1.1\r\n\r\n"),
-                Some(&upgrade),
-            )
-            .expect(path)
+            let op = path.strip_prefix("/upgrade/").expect(path);
+            crate::upgrade_handler::cluster_upgrade_response(op, method, Some(&upgrade))
         };
         let is_upgrading = || {
             tidb_session::sync_upgrade::is_upgrading_cluster_state(upgrade.state_syncer.as_ref()).unwrap()
@@ -1026,23 +1025,13 @@ pub(crate) mod tests {
             high_priority: bool,
         }
         let fetch = || -> Vec<Info> {
-            let answer = crate::tikv_handler::flash_replica_deprecated_response(
-                "/tiflash/replica-deprecated",
-                "GET /tiflash/replica-deprecated HTTP/1.1\r\n\r\n",
-                Some(&handler),
-            )
-            .expect("served")
-            .unwrap()
+            let answer = crate::tikv_handler::flash_replica_deprecated_response("GET", "", Some(&handler))
+                .unwrap()
             .expect("a GET answers a list");
             serde_json::from_str(&answer).unwrap()
         };
         let post = |body: &str| -> Result<(), String> {
-            crate::tikv_handler::flash_replica_deprecated_response(
-                "/tiflash/replica-deprecated",
-                &format!("POST /tiflash/replica-deprecated HTTP/1.1\r\n\r\n{body}"),
-                Some(&handler),
-            )
-            .expect("served")
+            crate::tikv_handler::flash_replica_deprecated_response("POST", body, Some(&handler))
             .map(|answer| assert!(answer.is_none()))
         };
         run(factory, "create database tidb");
@@ -1150,9 +1139,9 @@ pub(crate) mod tests {
         )));
         let stack = stack();
         tidb_session::domain::cluster_session_node::setup_extract_handle(&stack.factory);
-        let handle = stack.factory.get_extract_handle();
+        let routes = StatusRoutes { extract_handle: stack.factory.get_extract_handle(), ..StatusRoutes::default() };
         let answer = |path: &str| {
-            let response = crate::extractor_handler::extract_task_serve_response(path, handle.as_ref()).expect(path);
+            let response = crate::http_status::route_response(path, "GET / HTTP/1.1\r\n\r\n", &Default::default(), "v", "h", &routes);
             let status = response.status().as_u16();
             let headers = response.headers().clone();
             let body = tokio::runtime::Builder::new_current_thread()
@@ -1163,7 +1152,6 @@ pub(crate) mod tests {
                 .to_vec();
             (status, headers, body)
         };
-        assert!(crate::extractor_handler::extract_task_serve_response("/extract_task", handle.as_ref()).is_none());
 
         let (status, _, body) = answer("/extract_task/dump?type=other");
         assert_eq!((status, String::from_utf8(body).unwrap().as_str()), (400, "unknown extract task type"));
@@ -1201,6 +1189,36 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    /// Go `RegionCacheHandler` over the embedded store, whose regions all work
+    /// on store 1: a refresh finds that store still leading them.
+    #[test]
+    fn the_region_cache_routes_ask_the_nodes_store() {
+        let stack = stack();
+        let routes = StatusRoutes { mvcc: stack.factory.region_store.clone(), ..StatusRoutes::default() };
+        let json = |method: &str, path: &str| -> serde_json::Value {
+            serde_json::from_str(&route_answer(method, path, "", &routes).expect(path).unwrap()).unwrap()
+        };
+        let status = json("GET", "/regions/cache/status?store_id=1");
+        assert!(status["remaining"].as_u64().unwrap() > 0 && status["ready"] == false, "{status}");
+        let started = json("POST", "/regions/cache/refresh?store_id=1&detail=1");
+        assert!(started["in_progress"] == true && started["ready"] == false, "{started}");
+        assert_eq!(started["stores"].as_array().unwrap().len(), 1, "{started}");
+        let begun = std::time::Instant::now();
+        let ended = loop {
+            let status = json("GET", "/regions/cache/status?store_id=1");
+            if status.get("in_progress").is_none() {
+                break status;
+            }
+            assert!(begun.elapsed() < std::time::Duration::from_secs(60), "{status}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(ended["failed"].as_u64().unwrap() > 0 && ended["ready"] == false, "{ended}");
+        assert_eq!(json("GET", "/regions/cache/status?store_id=99")["ready"], true);
+        for (method, path) in [("POST", "/regions/cache/status?store_id=1"), ("GET", "/regions/cache/refresh?store_id=1")] {
+            assert_eq!(route_answer(method, path, "", &routes), Some(Err(String::new())), "{method} {path}");
+        }
+    }
+
     /// Go `MvccTxnHandler` over the embedded store: a row's MVCC record by
     /// handle, by hex key and by its transaction's start ts.
     #[test]
@@ -1212,7 +1230,8 @@ pub(crate) mod tests {
         let store = factory.region_store.clone().expect("the embedded store has a region cache");
         let catalog_factory = Arc::clone(factory);
         let schema = move || catalog_factory.catalog_snapshot();
-        let answer = |path: &str| crate::mvcc_routes::mvcc_response(path, store.as_ref(), &schema).expect(path);
+        let routes = StatusRoutes { mvcc: Some(store), schema: Some(Arc::new(schema)), ..StatusRoutes::default() };
+        let answer = |path: &str| route_answer("GET", path, "", &routes).expect(path);
         let json = |path: &str| -> serde_json::Value { serde_json::from_str(&answer(path).unwrap()).unwrap() };
         let table_id = factory
             .catalog_snapshot()
@@ -1267,8 +1286,13 @@ pub(crate) mod tests {
         let factory = &stack.factory;
         let catalog_factory = Arc::clone(factory);
         let schema = move || catalog_factory.catalog_snapshot();
+        let routes = StatusRoutes {
+            schema: Some(Arc::new(schema)),
+            transactions: Some(factory.transactions.clone()),
+            ..StatusRoutes::default()
+        };
         let answer = |method: &str, path: &str| {
-            crate::mvcc_routes::delete_key_response(path, &format!("{method} {path} HTTP/1.1"), &schema, &factory.transactions)
+            route_answer(method, path, "", &routes)
         };
         // Go `FastCheckTableExec` (`tidb_enable_fast_table_check`, the
         // default) or, with `fast` off, `CheckTableExec`.
@@ -1479,13 +1503,10 @@ pub(crate) mod tests {
         let stack = stack();
         let factory = &stack.factory;
         let hook = |method: &str, body: &str| {
-            crate::http_status::ddl_hook_answer(
-                "/test/ddl/hook",
-                &format!(
-                    "{method} /test/ddl/hook HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n{body}"
-                ),
-            )
-            .unwrap()
+            let request = format!(
+                "{method} /test/ddl/hook HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n{body}"
+            );
+            route_request("/test/ddl/hook", &request, &StatusRoutes::default()).unwrap()
         };
         run(factory, "create table test.hooked (a int)");
         run(factory, "insert into test.hooked values (1)");
@@ -1538,7 +1559,8 @@ pub(crate) mod tests {
         let store = factory.region_store.clone().expect("the embedded store has a region cache");
         let catalog_factory = Arc::clone(factory);
         let schema = move || catalog_factory.catalog_snapshot();
-        let answer = |path: &str| crate::mvcc_routes::mvcc_response(path, store.as_ref(), &schema).expect(path);
+        let routes = StatusRoutes { mvcc: Some(store), schema: Some(Arc::new(schema)), ..StatusRoutes::default() };
+        let answer = |path: &str| route_answer("GET", path, "", &routes).expect(path);
         let json = |path: &str| -> serde_json::Value {
             serde_json::from_str(&answer(path).unwrap_or_else(|error| panic!("{path}: {error}"))).unwrap()
         };
@@ -1666,10 +1688,8 @@ pub(crate) mod tests {
         let store = factory.region_store.clone().expect("the embedded store has a region cache");
         let catalog_factory = Arc::clone(factory);
         let schema = move || catalog_factory.catalog_snapshot();
-        let security = tidb_pd_client::ClusterSecurity::plaintext();
-        let answer = |path: &str| {
-            crate::region_routes::region_response(path, store.as_ref(), &schema, &security).expect(path)
-        };
+        let routes = StatusRoutes { regions: Some(store), schema: Some(Arc::new(schema)), ..StatusRoutes::default() };
+        let answer = |path: &str| route_answer("GET", path, "", &routes).expect(path);
         let json = |path: &str| -> serde_json::Value { serde_json::from_str(&answer(path).unwrap()).unwrap() };
 
         let table_id = factory

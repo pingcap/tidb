@@ -593,18 +593,6 @@ pkg/server	stat.go	Error	Failed to get ServerInfo for uptime status
 pkg/server	stat.go	Error	Failed to parse TLS certficates to get server status
 pkg/server	stat.go	Warn	Failed to get TLS certificates while acquiring server status
 pkg/server/handler/extractorhandler	extractor.go	Error	extract handler failed
-pkg/server/handler/tikvhandler	dxf.go	Info	DXF schedule flag
-pkg/server/handler/tikvhandler	dxf.go	Info	current DXF schedule status
-pkg/server/handler/tikvhandler	dxf.go	Info	set DXF schedule tune factors
-pkg/server/handler/tikvhandler	dxf.go	Info	set DXF task max runtime slots
-pkg/server/handler/tikvhandler	dxf.go	Info	set in-memory DXF max concurrent task
-pkg/server/handler/tikvhandler	dxf.go	Info	set in-memory DXF task cleanup batch size
-pkg/server/handler/tikvhandler	dxf.go	Warn	failed to get DXF active task summary
-pkg/server/handler/tikvhandler	dxf.go	Warn	failed to get DXF schedule status
-pkg/server/handler/tikvhandler	dxf.go	Warn	failed to get DXF schedule tune factors
-pkg/server/handler/tikvhandler	dxf.go	Warn	failed to list DXF history tasks
-pkg/server/handler/tikvhandler	dxf.go	Warn	failed to load keyspace from PD
-pkg/server/handler/tikvhandler	dxf.go	Warn	failed to set DXF schedule tune factors
 pkg/server/handler/tikvhandler	tikv_handler.go	Error	can not find the database of the table
 pkg/server/handler/tikvhandler	tikv_handler.go	Error	failed to close response body
 pkg/server/handler/tikvhandler	tikv_handler.go	Error	failed to get owner id
