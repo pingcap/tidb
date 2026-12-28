@@ -124,6 +124,20 @@ Steps:
   Done: no merged function; no function over twice Go's length without a reason.
 - [ ] P3 Statement state (E2-E5): one `StmtCtx` per statement, session variables
   read instead of copied, one `ExecuteStmt` and one `Compile`.
+  Two halves that touch different files: the statement context and the session
+  variables (E2, E4), and the one `ExecuteStmt`/`Compile` (E3, E5).
+  Order of the first half:
+  a. what a statement writes into its context although only a `SET`, a `USE` or
+     a login changes it moves to one shared value the context points at. This is
+     the part a statement pays for: of the 158 us per read_write_text
+     transaction that `statement_context_of` takes (7.4 us per statement,
+     g142a), about 48 us are these writes and the context's reset. Trackers and
+     runtime statistics, about 50 us, are reset per statement in Go too;
+  b. `StmtVars` and `StatementVarSnapshot` become one struct of typed values
+     behind that pointer, filled by the variables' `SetSession` hooks as Go's
+     `SessionVars` fields are, one family per commit. `copy_statement_vars` runs
+     only after a `SET`, so this is for maintenance, not speed;
+  c. `PlanBuilder` reads the statement context instead of its copied fields.
 - [ ] P4 Transactions and cancellation (R2b-5, R2e, R3, B2.3): `LazyTxn` over
   `tikvTxn`, one `kv.Transaction`, one `context.Context`, client-go's `KVStore`
   in the coprocessor and transaction code. Client changes go upstream together.
