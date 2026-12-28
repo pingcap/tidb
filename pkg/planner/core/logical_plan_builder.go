@@ -4526,7 +4526,7 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 	)
 
 	// set for update read to true before building result set node
-	if isForUpdateReadSelectLock(sel.LockInfo) {
+	if isForUpdateReadSelectLock(b.ctx, sel.LockInfo) {
 		b.isForUpdateRead = true
 	}
 
@@ -4659,13 +4659,20 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 	}
 	l := sel.LockInfo
 	if l != nil && l.LockType != ast.SelectLockNone {
-		for _, tName := range l.Tables {
+		tableList := l.Tables
+		if l.IsForShare() && len(tableList) == 0 && sel.From != nil {
+			// Promoted shared reads also need lock privileges without an explicit OF list.
+			tableList = ExtractTableList(resolve.NewNodeWWithCtx(sel.From, b.resolveCtx), false)
+		}
+		for _, tName := range tableList {
 			// CTE has no *model.HintedTable, we need to skip it.
 			tNameW := b.resolveCtx.GetTableName(tName)
 			if tNameW == nil {
 				continue
 			}
-			b.ctx.GetSessionVars().StmtCtx.LockTableIDs[tNameW.TableInfo.ID] = struct{}{}
+			if len(l.Tables) != 0 {
+				b.ctx.GetSessionVars().StmtCtx.LockTableIDs[tNameW.TableInfo.ID] = struct{}{}
+			}
 			// Use the already-resolved DBInfo to derive the privilege-check DB name.
 			// For OF-alias targets, tName.Schema is empty; falling back to currentDB via getLowerDB would
 			// authorize against the wrong database when the aliased table lives in a different schema.
@@ -4680,7 +4687,11 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 			if user := b.ctx.GetSessionVars().User; user != nil {
 				authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT with locking clause", user.AuthUsername, user.AuthHostname, tNameW.TableInfo.Name.L)
 			}
-			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv, dbName, tNameW.TableInfo.Name.L, "", authErr)
+			if l.IsForShare() {
+				b.forShareLockVisitInfo = appendVisitInfo(b.forShareLockVisitInfo, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv, dbName, tNameW.TableInfo.Name.L, "", authErr)
+			} else {
+				b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv, dbName, tNameW.TableInfo.Name.L, "", authErr)
+			}
 		}
 		p, err = b.buildSelectLock(p, l)
 		if err != nil {
@@ -5962,6 +5973,9 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 			terror.ErrorNotEqual(err, plannererrors.ErrFieldNotInGroupBy) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrMixOfGroupFuncAndFields) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrViewNoExplain) &&
+			terror.ErrorNotEqual(err, expression.ErrFunctionsNoopImpl) &&
+			terror.ErrorNotEqual(err, exeerrors.ErrDeadlock) &&
+			terror.ErrorNotEqual(err, kv.ErrSharedLockLost) &&
 			// A subquery denied by the pre-evaluation privilege check reports
 			// the caller's access-denied error; definer-side failures become
 			// the invalid-view error below.

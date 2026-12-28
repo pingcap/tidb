@@ -218,7 +218,8 @@ func GeneratePlanCacheStmtWithAST(ctx context.Context, sctx sessionctx.Context, 
 		ResolveCtx:          nodeW.GetResolveContext(),
 		StmtDB:              vars.CurrentDB,
 		StmtText:            paramSQL,
-		VisitInfos:          destBuilder.GetVisitInfo(),
+		VisitInfos:          destBuilder.visitInfo,
+		PromotedVisitInfos:  destBuilder.forShareLockVisitInfo,
 		NormalizedSQL:       normalizedSQL,
 		SQLDigest:           digest,
 		ForUpdateRead:       destBuilder.GetIsForUpdateRead(),
@@ -237,7 +238,7 @@ func GeneratePlanCacheStmtWithAST(ctx context.Context, sctx sessionctx.Context, 
 	stmtProcessor := &planCacheStmtProcessor{ctx: ctx, is: is, stmt: preparedObj}
 	paramStmt.Accept(stmtProcessor)
 
-	if err = checkPreparedPriv(ctx, sctx, preparedObj, ret.InfoSchema); err != nil {
+	if err = CheckPreparedPriv(ctx, sctx, preparedObj, ret.InfoSchema); err != nil {
 		return nil, nil, 0, err
 	}
 	return preparedObj, p, paramCount, nil
@@ -273,7 +274,7 @@ func NewPlanCacheKey(sctx sessionctx.Context, stmt *PlanCacheStmt) (key, binding
 	// In rc or for update read, we need the latest schema version to decide whether we need to
 	// rebuild the plan. So we set this value in rc or for update read. In other cases, let it be 0.
 	var latestSchemaVersion int64
-	if sctx.GetSessionVars().IsIsolation(ast.ReadCommitted) || stmt.ForUpdateRead {
+	if sctx.GetSessionVars().IsIsolation(ast.ReadCommitted) || stmt.isForUpdateRead(sctx.GetSessionVars()) {
 		// In Rc or ForUpdateRead, we should check if the information schema has been changed since
 		// last time. If it changed, we should rebuild the plan. Here, we use a different and more
 		// up-to-date schema version which can lead plan cache miss and thus, the plan will be rebuilt.
@@ -432,6 +433,7 @@ func NewPlanCacheKey(sctx sessionctx.Context, stmt *PlanCacheStmt) (key, binding
 	hash = append(hash, bool2Byte(config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Load()))
 	hash = append(hash, bool2Byte(vars.StmtCtx.ForShareLockEnabledByNoop))
 	hash = append(hash, bool2Byte(vars.SharedLockPromotion))
+	hash = append(hash, bool2Byte(vars.EnableSelectForShare))
 
 	return string(hash), binding, true, "", nil
 }
@@ -541,6 +543,10 @@ func (f *planCacheStmtProcessor) Enter(in ast.Node) (out ast.Node, skipChildren 
 	switch node := in.(type) {
 	case *ast.Limit:
 		f.stmt.limits = append(f.stmt.limits, node)
+	case *ast.SelectStmt:
+		if node.LockInfo.IsForShare() {
+			f.stmt.hasForShare = true
+		}
 	case *ast.SubqueryExpr, *ast.ExistsSubqueryExpr:
 		f.stmt.hasSubquery = true
 	case *ast.TableName:
@@ -579,11 +585,12 @@ const (
 
 // PlanCacheStmt store prepared ast from PrepareExec and other related fields
 type PlanCacheStmt struct {
-	PreparedAst *ast.Prepared
-	ResolveCtx  *resolve.Context
-	StmtDB      string // which DB the statement will be processed over
-	VisitInfos  []visitInfo
-	Params      []ast.ParamMarkerExpr
+	PreparedAst        *ast.Prepared
+	ResolveCtx         *resolve.Context
+	StmtDB             string // which DB the statement will be processed over
+	VisitInfos         []visitInfo
+	PromotedVisitInfos []visitInfo
+	Params             []ast.ParamMarkerExpr
 
 	PointGet PointGetExecutorCache
 
@@ -601,6 +608,7 @@ type PlanCacheStmt struct {
 
 	limits      []*ast.Limit
 	hasSubquery bool
+	hasForShare bool
 	// schemaReadOnlyTarget caches whether the statement has a node that may
 	// need a database read-only check. It depends only on the statement.
 	schemaReadOnlyTarget schemaReadOnlyTargetState
@@ -654,6 +662,10 @@ func ExtractAndSortParamMarkers(stmtNode ast.StmtNode) []ast.ParamMarkerExpr {
 		p.InExecute = false
 	}
 	return extractor.markers
+}
+
+func (s *PlanCacheStmt) isForUpdateRead(vars *variable.SessionVars) bool {
+	return s.ForUpdateRead || (s.hasForShare && vars.EnableSelectForShare)
 }
 
 // CollectPlanCacheStmtInfo walks the AST to populate the limits, hasSubquery,
