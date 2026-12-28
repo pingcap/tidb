@@ -194,31 +194,54 @@ request that was proposed when the leader changed:
 - Without a primary, the second attempt can lock a different first key, and the
   transaction would then hold locks that point at two primaries.
 
-Before sending again, client-go rolls back the keys of the request and waits for the
-rollback. Today `RegionRequestSender` sends a request again by itself after a send
-error and after a `StaleCommand` region error, so the lock action cannot step in.
-The request therefore carries a flag (`tikvrpc.Request.NoResendAfterSendFail`) that
-makes the sender return to the lock action in both cases instead of sending again;
-the lock action then rolls back and sends again. The keys of the request
-are never keys the transaction held before the call (see Transaction Client), so the
-rollback does not release an earlier lock. A request without a limit and with a
-primary can be sent again as it is:
-the second attempt reports the keys locked by the first as locked (Semantics 3).
-The other region errors are not affected, because the request was not executed. A first attempt
-that TiKV executes late, after the rollback, can still leave a lock the client does
-not know about. If the request had no primary, the lock refers to itself as the
-primary and is removed by other transactions when its TTL expires. If it had one,
-the lock stays until the transaction ends and is then removed by the transaction
-that meets it (resolve-lock). Pessimistic lock requests behave like this today: a
-pessimistic rollback deletes the lock and writes no record, so TiKV cannot reject a
-lock request that is executed after it. What is different for skip-locked is the
-effect: other skip-locked statements skip the row during that time instead of
-waiting for it. The rule is not covered by the benchmark prototype. A trial
-implementation has tests for it that lose the response of the first attempt, as a
-send error and as `StaleCommand`. With the rule they pass on unistore and on TiKV.
-Without the rule, the send-error tests show the unknown lock and the two primaries
-described above (run on unistore), and the `StaleCommand` test shows the unknown
-lock (run on unistore and on TiKV).
+In that case the lock call fails. client-go rolls back the keys of the call, as it
+does after any other lock error, and returns an error for which TiDB retries the
+statement with a new `for_update_ts`. Today `RegionRequestSender` sends a request
+again by itself after a send error and after a `StaleCommand` region error, so the
+lock action cannot step in. The request therefore carries a flag
+(`tikvrpc.Request.NoResendAfterSendFail`) that makes the sender return to the lock
+action in both cases instead of sending again. The keys of the call are never keys
+the transaction held before the call (see Transaction Client), so the rollback does
+not release an earlier lock. A request without a limit and with a primary can be
+sent again as it is: the second attempt reports the keys locked by the first as
+locked (Semantics 3). The other region errors are not affected, because the request
+was not executed.
+
+The new `for_update_ts` protects the retry from the rollback of the first attempt. A
+pessimistic rollback removes a lock only if the `for_update_ts` of the lock is not
+later than its own, so the retry does not wait for the rollback. If the rollback
+arrives first, the retry locks the key again. If the retry arrives first, it raises
+the `for_update_ts` of the lock that the first attempt left, and the rollback does
+not remove it. Sending the request again with the `for_update_ts` of the first
+attempt is not safe, also after waiting for a rollback: the rollback request can
+itself be sent twice, and a copy that arrives after the second attempt removes the
+lock that the second attempt reported, so that another transaction can lock the
+row. TiDB gets a new `for_update_ts` after other lock errors for the same reason.
+
+A first attempt that TiKV executes late, after the rollback, can still leave a lock
+the client does not know about. If the request had no primary, the lock refers to
+itself as the primary and is removed by other transactions when its TTL expires. If
+it had one, the lock stays until the transaction ends and is then removed by the
+transaction that meets it (resolve-lock). Pessimistic lock requests behave like this
+today: a pessimistic rollback deletes the lock and writes no record, so TiKV cannot
+reject a lock request that is executed after it, and it accepts a lock request with
+an earlier `for_update_ts` on a key that has no lock. What is different for
+skip-locked is the effect: other skip-locked statements skip the row during that
+time instead of waiting for it. If the retried statement meets such a lock, it
+takes it over like any lock of its own transaction.
+
+The rule is not covered by the benchmark prototype. A trial implementation has
+tests for it that lose the response of the first attempt, as a send error and as
+`StaleCommand`, and hold back the rollback until the retry has run. They pass on
+unistore and on TiKV: the locks of the retry stay, for a request with a limit and a
+primary, and for a request without a primary, where the retry takes over the locks
+of the first attempt and all locks refer to one primary. With the `for_update_ts`
+of the first attempt, the rollback removes the lock of the retry (unistore and
+TiKV). In TiDB, a statement whose first lock response is lost returns its row
+after one retry, in RR and RC, with and without a primary (TiKV). When the sender
+sends the request again by itself, the send-error tests show the unknown lock and
+the two primaries described above (run on unistore), and the `StaleCommand` test
+shows the unknown lock (run on unistore and on TiKV).
 
 Two contract details implementations must uphold:
 
@@ -530,8 +553,9 @@ unsafe-for-SBR warning.
   selection reverted; with other locks: kept, and those locks survive a resolve
   attempt by another transaction after their TTL), primary selected by TiKV (the
   transaction commits with the key reported as locked first; all keys skipped leaves
-  no primary; keys in several regions; the keys of a request without a primary are
-  rolled back before it is sent again after an RPC error), `SkipLockedLimit` over
+  no primary; keys in several regions; when the outcome of a request with a
+  limit or without a primary is unknown, the call fails, its keys are rolled back,
+  and a rollback that arrives late does not remove a lock of the retry), `SkipLockedLimit` over
   several regions in the order given by the caller, old-TiKV backstop via mock RPC,
   abandoned-lock handling (a lock whose
   owner stopped without rolling back is skipped until its TTL expires, then
@@ -695,13 +719,20 @@ where a request carries fewer keys (see Transaction Client).
 - How client-go sends a request with a limit or without a primary a second time (see
   Protocol). The alternative to the rule there is that TiKV, before
   it locks anything, looks for locks of the same transaction on the keys of the
-  request, counts them towards the limit and uses their primary. It costs one read
-  of the lock CF for each key of the request, including the keys after the limit.
+  request, counts them towards the limit and uses their primary. The request could
+  then be sent again as it is, without a rollback and without a statement retry. It
+  costs one read of the lock CF for each key of the request, including the keys
+  after the limit, and it does not cover a second attempt that is split into other
+  requests because the region changed in between.
 - Whether a lock request that is executed after its pessimistic rollback needs a
   fence (see Protocol). Neither the rule nor the alternative above prevents the
-  lock it leaves when it is executed after the second attempt. A fence would change
-  every pessimistic lock request, not only skip-locked ones, so it is left to the
-  TiKV and client-go PRs.
+  lock it leaves when it is executed after the second attempt. A fence needs
+  something the rollback leaves behind on the key, for example a record with the
+  `for_update_ts` up to which lock requests of the transaction are rejected. A value
+  in the lock, like the `generation` of pipelined transactions or the
+  `for_update_ts`, is not enough: TiKV compares it with a lock that exists, and
+  after the rollback the key has none. A fence would change every pessimistic lock
+  request, not only skip-locked ones, so it is left to the TiKV and client-go PRs.
 - What TiKV does when a skip-locked request meets a lock of its own transaction
   whose primary is not the primary the request uses. The client does not send keys
   it holds, so this is a lock the client does not know about (a first attempt that
