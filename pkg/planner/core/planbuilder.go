@@ -7264,14 +7264,6 @@ func (b *PlanBuilder) checkSEMStmt(stmt ast.Node) error {
 		return nil
 	}
 
-	// Import statements may contain credentials in the source or sort URI.
-	switch stmtNode.(type) {
-	case *ast.ImportIntoStmt, *ast.LoadDataStmt:
-		if semv2.ImportFromLocalRule(stmtNode) {
-			return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs(stmtNode.SEMCommand() + " from server disk")
-		}
-		return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs(stmtNode.SEMCommand())
-	}
 	return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs(stmtNode.Text())
 }
 

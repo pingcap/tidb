@@ -17,7 +17,6 @@ package sem
 import (
 	"net/url"
 
-	"github.com/pingcap/tidb/pkg/executor/importer/importuri"
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 )
@@ -97,7 +96,7 @@ var SelectIntoFileRule SQLRule = func(stmt ast.StmtNode) bool {
 	return false
 }
 
-// ImportFromLocalRule matches server-side data, credential files and plan replayer archives.
+// ImportFromLocalRule matches statements that import data or a plan replayer archive from the server's local filesystem.
 var ImportFromLocalRule SQLRule = func(stmt ast.StmtNode) bool {
 	switch stmt := stmt.(type) {
 	case *ast.ExplainStmt:
@@ -111,10 +110,10 @@ var ImportFromLocalRule SQLRule = func(stmt ast.StmtNode) bool {
 		if err != nil {
 			return false
 		}
-		return objstore.IsLocal(u) || importuri.UsesCredentialsFile(u, stmt.Options)
+		return objstore.IsLocal(u)
 	case *ast.LoadDataStmt:
 		if stmt.FileLocRef == ast.FileLocClient {
-			return importuri.UsesCredentialsFile(nil, stmt.Options)
+			return false
 		}
 
 		u, err := url.Parse(stmt.Path)
@@ -122,7 +121,7 @@ var ImportFromLocalRule SQLRule = func(stmt ast.StmtNode) bool {
 			return false
 		}
 
-		return objstore.IsLocal(u) || importuri.UsesCredentialsFile(u, stmt.Options)
+		return objstore.IsLocal(u)
 	}
 
 	return false
