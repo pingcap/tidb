@@ -151,6 +151,18 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 	return nil
 }
 
+// WaitSecToMillis converts a lock wait time in seconds, as parsed from
+// `SELECT ... FOR UPDATE WAIT N`, into milliseconds. Values that would overflow
+// int64 are saturated to tikvstore.LockAlwaysWait (math.MaxInt64) instead of
+// wrapping around to a negative value, which client-go would treat as an
+// already expired timeout or as LockNoWait.
+func WaitSecToMillis(waitSec uint64) int64 {
+	if waitSec > uint64(math2.MaxInt64/1000) {
+		return tikvstore.LockAlwaysWait
+	}
+	return int64(waitSec) * 1000
+}
+
 func getLockWaitTime(ctx base.PlanContext, lockInfo *ast.SelectLockInfo) (lock bool, waitTime int64) {
 	if lockInfo != nil {
 		if logicalop.IsSupportedSelectLockType(lockInfo.LockType) {
@@ -163,7 +175,7 @@ func getLockWaitTime(ctx base.PlanContext, lockInfo *ast.SelectLockInfo) (lock b
 				lock = true
 				waitTime = sessVars.LockWaitTimeout
 				if lockInfo.LockType == ast.SelectLockForUpdateWaitN {
-					waitTime = int64(lockInfo.WaitSec * 1000)
+					waitTime = WaitSecToMillis(lockInfo.WaitSec)
 				} else if lockInfo.LockType == ast.SelectLockForUpdateNoWait || lockInfo.LockType == ast.SelectLockForShareNoWait {
 					waitTime = tikvstore.LockNoWait
 				}
