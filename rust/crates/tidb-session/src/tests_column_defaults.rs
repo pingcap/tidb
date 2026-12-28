@@ -709,7 +709,9 @@ fn malformed_literal_timestamp_default_has_surface_specific_error_handling() {
             else {
                 panic!("bad_ts is not storage-backed");
             };
-            std::sync::Arc::make_mut(table).columns_mut()[0].default_value =
+            let column = &mut std::sync::Arc::make_mut(table).columns_mut()[0];
+            column.info.write().set_default_value(tidb_model::ColumnDefaultValue::string_bytes(b"not-a-timestamp".to_vec())).unwrap();
+            column.default_value =
                 Some(tidb_table::column_default::ColumnDefault::Value(
                     Datum::new_string_datum("not-a-timestamp"),
                 ));

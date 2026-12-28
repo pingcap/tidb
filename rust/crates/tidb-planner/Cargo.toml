@@ -26,6 +26,8 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-stmtctx = { path = "../tidb-stmtctx" }
 tidb-lock = { path = "../tidb-lock" }
+tidb-log = { path = "../tidb-log" }
+tidb-logutil = { path = "../tidb-logutil" }
 tidb-privilege = { path = "../tidb-privilege" }
 tidb-stats-handle = { path = "../tidb-stats-handle" }
 tidb-mviewutil = { path = "../tidb-mviewutil" }

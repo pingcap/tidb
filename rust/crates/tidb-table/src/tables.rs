@@ -523,14 +523,6 @@ pub struct TableCommon {
     meta: tidb_model::GoShared<tidb_model::TableInfo>,
     /// The table id (Go `TableInfo.ID`), the record-key prefix.
     pub(crate) table_id: i64,
-    /// `(row count, average row length, data length, index length)` from Go
-    /// `TableSizeStats.EstimateDataLength` for this catalog image.
-    storage_statistics: (u64, u64, u64, u64),
-    /// Per-physical-partition values used by Go
-    /// `information_schema.PARTITIONS`. The logical table's aggregate stays
-    /// in `storage_statistics`; these entries retain each partition's own
-    /// row count and lengths.
-    partition_storage_statistics: std::collections::BTreeMap<i64, (u64, u64, u64, u64)>,
     /// Go `TableCommon.Columns`: every column of `TableInfo.Columns` in
     /// metadata order, the ones a DDL is adding, dropping or changing
     /// included. A column's place here is its Go `ColumnInfo.Offset`: the
@@ -1199,8 +1191,6 @@ impl TableCommon {
         TableCommon {
             meta,
             table_id,
-            storage_statistics: (0, 0, 0, 0),
-            partition_storage_statistics: std::collections::BTreeMap::new(),
             public_columns,
             columns,
             hidden_offsets: Vec::new(),
@@ -1232,43 +1222,6 @@ impl TableCommon {
             read_partitions: None,
             cached: None,
         }
-    }
-
-    /// Publishes Go's four `information_schema.tables` statistics values.
-    pub fn set_storage_statistics(&mut self, statistics: (u64, u64, u64, u64)) {
-        self.storage_statistics = statistics;
-    }
-
-    /// Go `TableSizeStats.EstimateDataLength` for this catalog image.
-    #[must_use]
-    pub const fn storage_statistics(&self) -> (u64, u64, u64, u64) {
-        self.storage_statistics
-    }
-
-    /// Publishes one physical partition's Go row/length estimates.
-    pub fn set_partition_storage_statistics(
-        &mut self,
-        physical_id: i64,
-        statistics: (u64, u64, u64, u64),
-    ) {
-        self.partition_storage_statistics
-            .insert(physical_id, statistics);
-    }
-
-    /// Go `TableSizeStats.GetTableRows` plus
-    /// `GetDataAndIndexLength` for one physical partition.
-    #[must_use]
-    pub fn partition_storage_statistics(&self, physical_id: i64) -> (u64, u64, u64, u64) {
-        self.partition_storage_statistics
-            .get(&physical_id)
-            .copied()
-            .unwrap_or_default()
-    }
-
-    /// Clears statement-derived information-schema size values.
-    pub fn clear_storage_statistics(&mut self) {
-        self.storage_statistics = (0, 0, 0, 0);
-        self.partition_storage_statistics.clear();
     }
 
     /// Rebinds a freshly loaded table to a collation mode its outer plan

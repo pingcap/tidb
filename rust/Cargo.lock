@@ -12011,6 +12011,7 @@ dependencies = [
  "tidb-kvcache",
  "tidb-lexer",
  "tidb-lock",
+ "tidb-log",
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",

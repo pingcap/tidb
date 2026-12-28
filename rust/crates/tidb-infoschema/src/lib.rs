@@ -641,6 +641,45 @@ impl SessionExtendedInfoSchema {
         Ok(self.schema_by_name(schema).map(|db| db.read().deprecated_tables.iter_deref().collect()).unwrap_or_default())
     }
 
+    /// Go `infoschema.TableInfosByNames`: the tables of `schema` with one of
+    /// `names`, the session's own (a local temporary one, or one its
+    /// transaction pinned) first. A name without a table is left out, and a
+    /// table read from the store does not enter the cache.
+    pub fn table_infos_by_names(&self, schema: &str, names: &[tidb_ast::CiString]) -> Result<Vec<tidb_model::GoShared<tidb_model::TableInfo>>, cluster_catalog::ClusterCatalogError> {
+        let mut tables = Vec::new();
+        let mut remaining = Vec::with_capacity(names.len());
+        for name in names {
+            match self.session_table_by_name(&CatalogTableKey::new(schema, name.lowercase())) {
+                Some(TableEntry::Kv(table)) => tables.push(table.meta()),
+                Some(TableEntry::View(view)) => tables.push(view.clone()),
+                _ => remaining.push(name),
+            }
+        }
+        let v2 = self.v2().filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower()));
+        for name in remaining {
+            let Some(v2) = v2 else {
+                tables.extend(self.table_info_by_name(schema, name.original()).map(|(_, table)| table));
+                continue;
+            };
+            if v2.table_item_by_name(schema, name.lowercase()).is_some() {
+                tables.push(v2.table_by_name(schema, name.lowercase(), Some(false))?.info.clone());
+            }
+        }
+        Ok(tables)
+    }
+
+    /// Go `SessionExtendedInfoSchema.sessionTableByName`.
+    fn session_table_by_name(&self, key: &CatalogTableKey) -> Option<&TableEntry> {
+        self.local_temporary_entry(key)
+            .or_else(|| self.mdl_tables.iter().find(|(pinned, _)| pinned == key).map(|(_, entry)| entry))
+            .map(Arc::as_ref)
+    }
+
+    /// Go `infoschema.SchemaByTable`.
+    pub fn schema_by_table(&self, table: &tidb_model::TableInfo) -> Option<tidb_model::GoShared<tidb_model::db::DBInfo>> {
+        self.schema_by_id(table.db_id)
+    }
+
     /// Go `SessionExtendedInfoSchema.TableExists`: a local temporary table,
     /// else the stored table by name -- under V2 from the name index alone,
     /// without loading the table (Go `infoschemaV2.TableExists`).
@@ -826,10 +865,10 @@ impl SessionExtendedInfoSchema {
         if let Some(metadata) = &self.schema.v1_metadata_by_id {
             return metadata.tables.get(&id).map(|(_, table)| table.clone());
         }
-        self.stored_schemas().iter().flat_map(|db| db.read().deprecated_tables.iter_deref()).find(|t| t.read().id == id)
+        self.all_schemas().iter().flat_map(|db| db.read().deprecated_tables.iter_deref()).find(|t| t.read().id == id)
     }
 
-    /// Go `InfoSchema.FindTableInfoByPartitionID`'s table metadata.
+    /// The table that is `id` or has it as a partition.
     pub fn physical_table_info_by_id(&self, id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
         if let Some(v2) = self.v2() { return self.table_info_by_id(v2.table_id_by_partition_id(id).unwrap_or(id)); }
         self.stored_schemas().iter().flat_map(|db| db.read().deprecated_tables.iter_deref()).find(|t| {
@@ -838,6 +877,12 @@ impl SessionExtendedInfoSchema {
                 pi.read().definitions.with_visible(|partitions| partitions.iter().any(|part| part.id == id))
             })
         })
+    }
+
+    /// Go `InfoSchema.FindTableInfoByPartitionID`: the table that has the
+    /// partition `partition_id`. A table's own ID is no partition's.
+    pub fn find_table_info_by_partition_id(&self, partition_id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
+        self.physical_table_info_by_id(partition_id).filter(|table| table.read().id != partition_id)
     }
 
     /// Go `InfoSchema.TableItemByID`: the table's schema and table names,
@@ -2769,37 +2814,6 @@ impl SessionExtendedInfoSchema {
     #[must_use]
     pub fn contains_in(&self, database: &str, name: &str) -> bool {
         self.get_in(database, name).is_some()
-    }
-
-    /// Registers a TiKV-format-byte-backed table in `database`, or reports
-    /// 1049 when that schema does not exist.
-    /// go's stats meta bumps the table's row count on every write
-    /// (`stats_meta.count`), which `I_S.TABLES`' TABLE_ROWS reads back.
-    /// A DML that changed `delta` rows adjusts the stored estimate.
-    pub fn adjust_table_row_count(&mut self, database: &str, name: &str, delta: i64) {
-        if self
-            .schema
-            .databases
-            .get(database)
-            .and_then(|db| db.tables.get(name))
-            .is_none()
-        {
-            return;
-        }
-        let Some(database) = Arc::make_mut(&mut self.schema_mut().databases).get_mut(database) else {
-            return;
-        };
-        let database = std::sync::Arc::make_mut(database);
-        let Some(entry) = database.tables.get_mut(name) else {
-            return;
-        };
-        let crate::TableEntry::Kv(table) = std::sync::Arc::make_mut(entry) else {
-            return;
-        };
-        let table = std::sync::Arc::make_mut(table);
-        let (rows, average, data, index) = table.storage_statistics();
-        let updated = (i64::try_from(rows).unwrap_or(i64::MAX) + delta).max(0) as u64;
-        table.set_storage_statistics((updated, average, data, index));
     }
 
     /// Go `SessionExtendedInfoSchema.UpdateTableInfo` (`MdlTables`): from now

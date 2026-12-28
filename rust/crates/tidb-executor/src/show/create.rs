@@ -266,7 +266,7 @@ pub fn construct_result_of_show_create_table(
                         tidb_table::column_default::ColumnDefault::Value(value) => {
                             literal_column_default_text(
                                 value,
-                                column,
+                                &column.read(),
                                 ctx.show_default_conversion_flags(),
                                 &ctx.session_zone(),
                             )

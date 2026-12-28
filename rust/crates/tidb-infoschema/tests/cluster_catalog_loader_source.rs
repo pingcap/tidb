@@ -73,12 +73,6 @@ fn batched_schema_uses_current_runtime_entries_and_keeps_stored_metadata() {
         assert_eq!(catalog.table_info_by_id(id).unwrap().read().id, id);
         assert_eq!(catalog.schema_name_by_table_id(id).as_deref(), Some("ApP"));
     }
-
-    let mut overlay = catalog.clone();
-    overlay.adjust_table_row_count("app", "mixed", 5);
-    assert!(Arc::ptr_eq(&overlay.table_id_names, &catalog.table_id_names));
-    assert_eq!(overlay.kv_table_by_id(72).unwrap().storage_statistics().0, 5);
-    assert_eq!(catalog.kv_table_by_id(72).unwrap().storage_statistics().0, 0);
 }
 
 #[test]

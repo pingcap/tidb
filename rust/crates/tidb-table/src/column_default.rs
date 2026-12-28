@@ -138,40 +138,6 @@ impl ColumnDefault {
             Self::Computed(computed) => computed.added_origin_safety,
         }
     }
-
-    /// The `Default` cell of `SHOW COLUMNS` / `DESCRIBE`.
-    ///
-    /// Go `pkg/table/column.go`'s `NewColDesc` reports the STORED string, and
-    /// appends the fsp only to the `CURRENT_TIMESTAMP` marker on a
-    /// `TIMESTAMP`/`DATETIME` column -- so an expression default reports its
-    /// text with no parentheses, unlike `SHOW CREATE TABLE`.
-    #[must_use]
-    pub fn column_desc_text(&self, field_type: &FieldType) -> Option<String> {
-        match self {
-            ColumnDefault::Value(_) => None,
-            ColumnDefault::Computed(computed)
-                if computed.kind == ComputedDefaultKind::CurrentTimestamp =>
-            {
-                let fsp = field_type.decimal();
-                let temporal = matches!(
-                    field_type.code(),
-                    FieldTypeCode::Timestamp | FieldTypeCode::Datetime
-                );
-                Some(if temporal && fsp > 0 {
-                    format!("{}({fsp})", computed.text)
-                } else {
-                    computed.text.clone()
-                })
-            }
-            ColumnDefault::Computed(computed) => Some(computed.text.clone()),
-        }
-    }
-
-    /// Go `NewColDesc`'s `Extra` for a column whose default is an expression.
-    #[must_use]
-    pub fn is_default_generated(&self) -> bool {
-        matches!(self, ColumnDefault::Computed(computed) if computed.is_expr())
-    }
 }
 
 fn function_args<'a>(expr: &'a Expr, expected: &str) -> Option<&'a [Expr]> {

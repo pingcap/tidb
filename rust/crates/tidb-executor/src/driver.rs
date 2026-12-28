@@ -174,20 +174,6 @@ pub(crate) fn build_create_view(
         .map_err(planner_error_to_driver)
 }
 
-/// Go `tryFillViewColumnType`: the static type of each of the view's
-/// `columns`, from `BuildDataSourceFromView` over `database`.`view_name`; see
-/// [`planner_bridge::try_fill_view_column_type`].
-pub(crate) fn try_fill_view_column_type(
-    database: &str,
-    view_name: &str,
-    columns: &[String],
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-) -> Result<Vec<Option<FieldType>>, DriverError> {
-    planner_bridge::try_fill_view_column_type(&crate::driver::planner_bridge::driver_hooks(catalog), database, view_name, columns, catalog, ctx)
-        .map_err(planner_error_to_driver)
-}
-
 /// Go's expression builder resolves the name argument of every sequence
 /// builtin before it constructs a physical executor. Keep that ordering for
 /// Rust's row/chunk evaluators: a later invalid projection item must not allow

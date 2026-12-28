@@ -75,9 +75,6 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     fn require_visible_database(&self, database: &str) -> Result<(), DriverError>;
     /// Go `ErrNoDB` for an unqualified name with no current database.
     fn require_current_database(&self) -> Result<&str, DriverError>;
-    /// Go `infoschema`'s `TableSizeStats` image: the statement's catalog
-    /// with the table-size cache folded in.
-    fn table_storage_statistics_catalog(&mut self) -> Result<crate::SessionExtendedInfoSchema, DriverError>;
     /// The `ctx` Go hands `ShowExec.Next`: the running command's.
     fn execution_context(&self) -> tidb_gocontext::Context;
     /// Go `ExecRestrictedSQL` with `options` on the session's restricted
@@ -110,7 +107,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         Self: crate::sessionctx::SessionContext,
     {
         self.require_visible_database(database)?;
-        if self.table_storage_statistics_catalog()?.table_names(database).is_none() {
+        if !self.with_catalog_mut(|catalog| Ok(catalog.schema_exists(database)))? {
             return Err(DriverError::from(
                 tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[database.into()]),
             ));
@@ -797,18 +794,15 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         let ctx = self.statement_context(false);
         let rows = self.with_catalog_mut(|catalog| {
             let entry = catalog.table_by_name(&go_to_lower(database), table_name)?;
+            let row = |column: &tidb_model::ColumnInfo| crate::show::columns::show_columns_row(table_name, column, full, &ctx);
             if let crate::TableEntry::View(view) = entry {
                 // Go re-plans the body here (`tryFillViewColumnType`), so the
                 // types reported are the ones the base tables have now, and a
                 // body that no longer resolves fails the statement with its
                 // own error rather than with ErrViewInvalid.
                 let view = view.clone();
-                let columns = crate::view_column_list(&view.read(), database, catalog, &ctx)?;
-                return Ok(columns
-                    .iter()
-                    .filter(|(candidate, _)| admits(candidate))
-                    .map(|(name, field_type)| crate::show::columns::view_column_description(name, field_type, full))
-                    .collect::<Vec<_>>());
+                let columns = crate::try_fill_view_column_type(&view.read(), database, catalog, &ctx)?;
+                return columns.iter().filter(|column| admits(column.name.original())).map(row).collect::<Result<Vec<_>, _>>();
             }
             let table = match entry {
                 crate::TableEntry::Kv(table) => table,
@@ -818,15 +812,12 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             };
             // `EXTENDED` adds the hidden columns MySQL keeps internally
             // (`tb.Cols()` rather than `tb.VisibleCols()`).
-            let listed = if extended {
-                table.columns().iter().enumerate().collect()
-            } else {
-                table.visible_columns()
-            };
-            listed
-                .into_iter()
-                .filter(|(_, candidate)| admits(candidate.read().name.original()))
-                .map(|(offset, candidate)| crate::show::columns::new_col_desc(candidate, offset, table, full, &ctx))
+            table
+                .columns()
+                .iter()
+                .map(|column| column.read())
+                .filter(|column| (extended || !column.hidden) && admits(column.name.original()))
+                .map(|column| row(&column))
                 .collect::<Result<Vec<_>, _>>()
         })?;
         Ok(rows)

@@ -361,15 +361,6 @@ fn loaded_column_ndv_reaches_grouped_cluster_plans() {
         storage_stats_reads.load(std::sync::atomic::Ordering::Acquire),
         1
     );
-    {
-        let catalog = session.shared_catalog();
-        let catalog = catalog.lock().unwrap();
-        assert_eq!(
-            kv_table(&catalog, "order_line").storage_statistics(),
-            (0, 0, 0, 0),
-            "statement-local TableSizeStats must not mutate the shared catalog"
-        );
-    }
     let rows = result_rows(session.run(
         "WITH s AS (SELECT TABLE_ROWS FROM information_schema.tables \
          WHERE TABLE_SCHEMA = 'app' AND TABLE_NAME = 'order_line') \

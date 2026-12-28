@@ -353,7 +353,7 @@ use tidb_exprctx::BlockEncryptionMode;
 use tidb_exprctx::EvalError;
 use tidb_datatype::SessionTimeZone;
 use tidb_mathutil::MysqlRng;
-pub use view::{resolve_view_definition, view_column_list};
+pub use view::{resolve_view_definition, try_fill_view_column_type};
 
 /// Explicit isolated spill authorities for executor tests.
 #[cfg(test)]

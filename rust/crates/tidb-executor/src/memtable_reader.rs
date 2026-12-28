@@ -566,11 +566,12 @@ impl MemTableRetriever for InstanceStateRetriever {
             return Ok(tidb_servermemorylimit::GLOBAL_MEMORY_OPS_HISTORY_MANAGER.get_rows());
         }
         if table.go_lower_eq("TIDB_INDEX_USAGE") {
-            return Ok(crate::infoschema_reader::set_data_from_index_usage(
+            return crate::infoschema_reader::set_data_from_index_usage(
                 catalog,
                 &self.viewer.visibility,
+                &*crate::infoschema_reader::info_schema_extractor(read.extractor.as_ref(), table)?,
                 self.viewer.index_usage.as_ref(),
-            ));
+            );
         }
         if Self::is_client_errors_summary(table) {
             return set_data_for_client_errors_summary(

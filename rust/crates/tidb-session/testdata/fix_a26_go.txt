@@ -1,0 +1,125 @@
+## information_schema_lists_in_gos_order
+set global tidb_enable_check_constraint = 1
+create database zdb
+create database Adb
+create table zdb.b1 (a int primary key, b int, key kb(b), unique key kc(b, a))
+create table zdb.a1 (a varchar(10), b int, primary key (a) nonclustered, key e((b + 1)))
+create table Adb.t3 (a int auto_increment primary key, b int) partition by range (a) (partition p0 values less than (10), partition p1 values less than maxvalue)
+create table Adb.c2 (a int, parent int, constraint fk1 foreign key (parent) references zdb.b1(a))
+create view Adb.v1 as select * from zdb.b1
+create sequence Adb.s1 start 5 increment 2 comment 'sq'
+create table zdb.B3 (a int, b int comment 'cb', c int as (a + 1) virtual, constraint ck check (b > 0))
+select table_schema, table_name from information_schema.tables where table_schema in ('zdb', 'Adb')
+=> ROWS zdb|B3;zdb|b1;zdb|a1;Adb|v1;Adb|t3;Adb|s1;Adb|c2
+select table_schema, table_name, table_type from information_schema.tables where table_schema in ('zdb', 'Adb')
+=> ROWS Adb|t3|BASE TABLE;Adb|c2|BASE TABLE;Adb|v1|VIEW;Adb|s1|SEQUENCE;zdb|b1|BASE TABLE;zdb|a1|BASE TABLE;zdb|B3|BASE TABLE
+select table_schema, table_name, table_type from information_schema.tables where table_name in ('b1', 'V1', 't3', 'nope')
+=> ROWS Adb|t3|BASE TABLE;zdb|b1|BASE TABLE
+select table_schema, table_name, table_type, engine, version, row_format, table_rows, max_data_length, data_free, auto_increment, table_collation, create_options, table_comment, tidb_row_id_sharding_info, tidb_pk_type, tidb_placement_policy_name, tidb_table_mode, tidb_affinity from information_schema.tables where table_schema = 'Adb'
+=> ROWS Adb|t3|BASE TABLE|InnoDB|10|Compact|0|0|0|0|utf8mb4_bin|partitioned||NOT_SHARDED(PK_IS_HANDLE)|CLUSTERED|NULL|Normal|NULL;Adb|c2|BASE TABLE|InnoDB|10|Compact|0|0|0|NULL|utf8mb4_bin|||NOT_SHARDED|NONCLUSTERED|NULL|Normal|NULL;Adb|v1|VIEW|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|VIEW|NULL|NONCLUSTERED|NULL|NULL|NULL;Adb|s1|SEQUENCE|InnoDB|10|Compact|1|0|0|NULL|utf8mb4_bin|||NOT_SHARDED|NONCLUSTERED|NULL|Normal|NULL
+select table_schema, table_name, table_type from information_schema.tables where table_name like '%1' and table_schema like '%db'
+=> ROWS Adb|v1|VIEW;Adb|s1|SEQUENCE;zdb|b1|BASE TABLE;zdb|a1|BASE TABLE
+select table_schema, table_name, table_type from information_schema.tables where table_schema = 'nope'
+=> ROWS 
+select schema_name, default_character_set_name from information_schema.schemata where schema_name in ('zdb', 'Adb', 'mysql')
+=> ROWS Adb|utf8mb4;mysql|utf8mb4;zdb|utf8mb4
+select schema_name from information_schema.schemata where schema_name = 'ZDB'
+=> ROWS 
+select table_name, column_name, ordinal_position, extra, generation_expression from information_schema.columns where table_schema in ('zdb', 'Adb')
+=> ROWS t3|a|1|auto_increment|;t3|b|2||;c2|a|1||;c2|parent|2||;v1|a|1||;v1|b|2||;b1|a|1||;b1|b|2||;a1|a|1||;a1|b|2||;B3|a|1||;B3|b|2||;B3|c|3|VIRTUAL GENERATED|`a` + 1
+select table_name, column_name, ordinal_position from information_schema.columns where table_schema = 'zdb' and column_name = 'b'
+=> ROWS b1|b|2;a1|b|2;B3|b|2
+select table_name, column_name from information_schema.columns where table_name like 'b%' and table_schema = 'zdb' and column_name like 'a%'
+=> ROWS b1|a
+select table_schema, table_name, index_name, seq_in_index, column_name, non_unique, expression from information_schema.statistics where table_schema in ('zdb', 'Adb')
+=> ROWS Adb|t3|PRIMARY|1|a|0|NULL;Adb|c2|fk1|1|parent|1|NULL;zdb|b1|PRIMARY|1|a|0|NULL;zdb|b1|kb|1|b|1|NULL;zdb|b1|kc|1|b|0|NULL;zdb|b1|kc|2|a|0|NULL;zdb|a1|PRIMARY|1|a|0|NULL;zdb|a1|e|1|NULL|1|`b` + 1
+select table_name, index_name from information_schema.statistics where table_schema = 'zdb' and index_name = 'kc'
+=> ROWS b1|kc;b1|kc
+select constraint_name, table_schema, table_name, constraint_type from information_schema.table_constraints where table_schema in ('zdb', 'Adb')
+=> ROWS PRIMARY|Adb|t3|PRIMARY KEY;fk1|Adb|c2|FOREIGN KEY;PRIMARY|zdb|b1|PRIMARY KEY;kc|zdb|b1|UNIQUE;PRIMARY|zdb|a1|PRIMARY KEY;ck|zdb|B3|CHECK
+select constraint_name, table_name from information_schema.table_constraints where constraint_name = 'primary' and table_schema = 'zdb'
+=> ROWS 
+select constraint_name, table_name, column_name, ordinal_position, referenced_table_schema, referenced_table_name, referenced_column_name from information_schema.key_column_usage where table_schema in ('zdb', 'Adb')
+=> ROWS PRIMARY|t3|a|1|NULL|NULL|NULL;fk1|c2|parent|1|zdb|b1|a;PRIMARY|b1|a|1|NULL|NULL|NULL;kc|b1|b|1|NULL|NULL|NULL;kc|b1|a|2|NULL|NULL|NULL;PRIMARY|a1|a|1|NULL|NULL|NULL
+select constraint_name, table_name, referenced_table_name, update_rule, delete_rule from information_schema.referential_constraints where constraint_schema = 'Adb'
+=> ROWS fk1|c2|b1|NO ACTION|NO ACTION
+select table_schema, table_name, partition_name, partition_ordinal_position, partition_method, partition_expression, partition_description from information_schema.partitions where table_schema in ('zdb', 'Adb')
+=> ROWS Adb|t3|p0|1|RANGE|`a`|10;Adb|t3|p1|2|RANGE|`a`|MAXVALUE;Adb|c2|NULL|NULL|NULL|NULL|NULL;Adb|v1|NULL|NULL|NULL|NULL|NULL;Adb|s1|NULL|NULL|NULL|NULL|NULL;zdb|b1|NULL|NULL|NULL|NULL|NULL;zdb|a1|NULL|NULL|NULL|NULL|NULL;zdb|B3|NULL|NULL|NULL|NULL|NULL
+select table_schema, table_name, partition_name from information_schema.partitions where partition_name = 'p1' and table_schema = 'Adb'
+=> ROWS Adb|t3|p1
+select table_schema, table_name, view_definition, check_option, is_updatable, security_type from information_schema.views where table_schema = 'Adb'
+=> ROWS Adb|v1|SELECT `zdb`.`b1`.`a` AS `a`,`zdb`.`b1`.`b` AS `b` FROM `zdb`.`b1`|CASCADED|NO|DEFINER
+select * from information_schema.sequences where sequence_schema = 'Adb'
+=> ROWS def|Adb|s1|1|1000|0|2|9223372036854775806|1|5|sq
+select table_schema, table_name, non_unique, key_name, seq_in_index, column_name, expression, is_visible, clustered from information_schema.tidb_indexes where table_schema in ('zdb', 'Adb')
+=> ROWS Adb|t3|0|PRIMARY|1|a|NULL|YES|YES;Adb|c2|1|fk1|1|parent|NULL|YES|NO;zdb|b1|0|PRIMARY|1|a|NULL|YES|YES;zdb|b1|1|kb|1|b|NULL|YES|NO;zdb|b1|0|kc|1|b|NULL|YES|NO;zdb|b1|0|kc|2|a|NULL|YES|NO;zdb|a1|0|PRIMARY|1|a|NULL|YES|NO;zdb|a1|1|e|1|NULL|`b` + 1|YES|NO
+select constraint_name, check_clause from information_schema.check_constraints where constraint_schema = 'zdb'
+=> ROWS ck|(`b` > 0)
+select constraint_name, check_clause, table_name from information_schema.tidb_check_constraints where constraint_schema = 'zdb'
+=> ROWS ck|(`b` > 0)|B3
+select table_name, index_name, query_total from information_schema.tidb_index_usage where table_schema = 'zdb'
+=> ROWS b1|PRIMARY|0;b1|kb|0;b1|kc|0;a1|PRIMARY|0;a1|e|0
+set global tidb_enable_check_constraint = 0
+## the_primary_constraint_is_named_as_stored
+create table pad (a int) partition by hash (a) partitions 32
+drop table pad
+create table t1 (a int, b int, primary key (a, b))
+create table t2 (a int primary key)
+create table t3 (a int, primary key (a) nonclustered)
+select constraint_name, table_name, constraint_type from information_schema.table_constraints where table_schema = 'test'
+=> ROWS PRIMARY|t1|PRIMARY KEY;PRIMARY|t2|PRIMARY KEY;PRIMARY|t3|PRIMARY KEY
+select constraint_name, table_name, column_name from information_schema.key_column_usage where table_schema = 'test'
+=> ROWS PRIMARY|t1|a;PRIMARY|t1|b;PRIMARY|t2|a;PRIMARY|t3|a
+select constraint_name, table_name from information_schema.table_constraints where table_schema = 'test' and constraint_name = 'PRIMARY'
+=> ROWS PRIMARY|t1;PRIMARY|t2;PRIMARY|t3
+## columns_describes_a_view_and_a_computed_default
+create table pad (a int) partition by hash (a) partitions 32
+drop table pad
+create table t (id bigint primary key auto_increment, ts timestamp default (str_to_date('1980-01-01','%Y-%m-%d')), t2 timestamp default '1981-02-03 04:05:06', b bit(8) default 250, ts3 timestamp(3) null on update current_timestamp(3), dt datetime(2) default current_timestamp(2), d date default (current_date), n int not null, vb varbinary(4) default 'ab', dc decimal(8,2) default 1.5, en enum('a','b') default 'b', y year default 2020, tx text not null, g int as (n + 1) stored)
+create view v as select * from t
+create table gone (a int)
+create view v2 as select * from gone
+drop table gone
+desc t
+=> ROWS id|bigint|NO|PRI|NULL|auto_increment;ts|timestamp|YES||1980-01-01 00:00:00|DEFAULT_GENERATED;t2|timestamp|YES||1981-02-03 04:05:06|;b|bit(8)|YES||b'11111010'|;ts3|timestamp(3)|YES||NULL|DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3);dt|datetime(2)|YES||CURRENT_TIMESTAMP(2)|;d|date|YES||CURRENT_DATE|;n|int|NO||NULL|;vb|varbinary(4)|YES||ab|;dc|decimal(8,2)|YES||1.5|;en|enum('a','b')|YES||b|;y|year(4)|YES||2020|;tx|text|NO||NULL|;g|int|YES||NULL|STORED GENERATED
+desc v
+=> ROWS id|bigint|NO|PRI|NULL|auto_increment;ts|timestamp|YES||NULL|;t2|timestamp|YES||NULL|;b|bit(8)|YES||NULL|;ts3|timestamp(3)|YES||NULL|DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3);dt|datetime(2)|YES||NULL|;d|date|YES||NULL|;n|int|NO||NULL|;vb|varbinary(4)|YES||NULL|;dc|decimal(8,2)|YES||NULL|;en|enum('a','b')|YES||NULL|;y|year(4)|YES||NULL|;tx|text|NO||NULL|;g|int|YES||NULL|
+show full columns from v
+=> ROWS id|bigint|NULL|NO|PRI|NULL|auto_increment|select,insert,update,references|;ts|timestamp|NULL|YES||NULL||select,insert,update,references|;t2|timestamp|NULL|YES||NULL||select,insert,update,references|;b|bit(8)|NULL|YES||NULL||select,insert,update,references|;ts3|timestamp(3)|NULL|YES||NULL|DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3)|select,insert,update,references|;dt|datetime(2)|NULL|YES||NULL||select,insert,update,references|;d|date|NULL|YES||NULL||select,insert,update,references|;n|int|NULL|NO||NULL||select,insert,update,references|;vb|varbinary(4)|NULL|YES||NULL||select,insert,update,references|;dc|decimal(8,2)|NULL|YES||NULL||select,insert,update,references|;en|enum('a','b')|utf8mb4_bin|YES||NULL||select,insert,update,references|;y|year(4)|NULL|YES||NULL||select,insert,update,references|;tx|text|utf8mb4_bin|NO||NULL||select,insert,update,references|;g|int|NULL|YES||NULL||select,insert,update,references|
+show columns from v2
+=> ERR 1356 View 'test.v2' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+select * from information_schema.columns where table_schema = 'test'
+=> ROWS def|test|t|id|1|NULL|NO|bigint|NULL|NULL|19|0|NULL|NULL|NULL|bigint|PRI|auto_increment|select,insert,update,references|||NULL;def|test|t|ts|2|1980-01-01 00:00:00|YES|timestamp|NULL|NULL|NULL|NULL|0|NULL|NULL|timestamp||DEFAULT_GENERATED|select,insert,update,references|||NULL;def|test|t|t2|3|1981-02-03 04:05:06|YES|timestamp|NULL|NULL|NULL|NULL|0|NULL|NULL|timestamp|||select,insert,update,references|||NULL;def|test|t|b|4|b'11111010'|YES|bit|NULL|NULL|8|0|NULL|NULL|NULL|bit(8)|||select,insert,update,references|||NULL;def|test|t|ts3|5|NULL|YES|timestamp|NULL|NULL|NULL|NULL|3|NULL|NULL|timestamp(3)||DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3)|select,insert,update,references|||NULL;def|test|t|dt|6|CURRENT_TIMESTAMP(2)|YES|datetime|NULL|NULL|NULL|NULL|2|NULL|NULL|datetime(2)|||select,insert,update,references|||NULL;def|test|t|d|7|CURRENT_DATE|YES|date|NULL|NULL|NULL|NULL|NULL|NULL|NULL|date|||select,insert,update,references|||NULL;def|test|t|n|8|NULL|NO|int|NULL|NULL|10|0|NULL|NULL|NULL|int|||select,insert,update,references|||NULL;def|test|t|vb|9|ab|YES|varbinary|4|4|NULL|NULL|NULL|NULL|NULL|varbinary(4)|||select,insert,update,references|||NULL;def|test|t|dc|10|1.5|YES|decimal|NULL|NULL|8|2|NULL|NULL|NULL|decimal(8,2)|||select,insert,update,references|||NULL;def|test|t|en|11|b|YES|enum|1|4|NULL|NULL|NULL|utf8mb4|utf8mb4_bin|enum('a','b')|||select,insert,update,references|||NULL;def|test|t|y|12|2020|YES|year|NULL|NULL|NULL|NULL|NULL|NULL|NULL|year(4)|||select,insert,update,references|||NULL;def|test|t|tx|13|NULL|NO|text|65535|262140|NULL|NULL|NULL|utf8mb4|utf8mb4_bin|text|||select,insert,update,references|||NULL;def|test|t|g|14|NULL|YES|int|NULL|NULL|10|0|NULL|NULL|NULL|int||STORED GENERATED|select,insert,update,references||`n` + 1|NULL;def|test|v|id|1|NULL|YES|bigint|NULL|NULL|19|0|NULL|NULL|NULL|bigint|||select,insert,update,references|||NULL;def|test|v|ts|2|NULL|YES|timestamp|NULL|NULL|NULL|NULL|0|NULL|NULL|timestamp|||select,insert,update,references|||NULL;def|test|v|t2|3|NULL|YES|timestamp|NULL|NULL|NULL|NULL|0|NULL|NULL|timestamp|||select,insert,update,references|||NULL;def|test|v|b|4|NULL|YES|bit|NULL|NULL|8|0|NULL|NULL|NULL|bit(8)|||select,insert,update,references|||NULL;def|test|v|ts3|5|NULL|YES|timestamp|NULL|NULL|NULL|NULL|3|NULL|NULL|timestamp(3)|||select,insert,update,references|||NULL;def|test|v|dt|6|NULL|YES|datetime|NULL|NULL|NULL|NULL|2|NULL|NULL|datetime(2)|||select,insert,update,references|||NULL;def|test|v|d|7|NULL|YES|date|NULL|NULL|NULL|NULL|NULL|NULL|NULL|date|||select,insert,update,references|||NULL;def|test|v|n|8|NULL|YES|int|NULL|NULL|10|0|NULL|NULL|NULL|int|||select,insert,update,references|||NULL;def|test|v|vb|9|NULL|YES|varbinary|4|4|NULL|NULL|NULL|NULL|NULL|varbinary(4)|||select,insert,update,references|||NULL;def|test|v|dc|10|NULL|YES|decimal|NULL|NULL|8|2|NULL|NULL|NULL|decimal(8,2)|||select,insert,update,references|||NULL;def|test|v|en|11|NULL|YES|enum|1|4|NULL|NULL|NULL|NULL|NULL|enum('a','b')|||select,insert,update,references|||NULL;def|test|v|y|12|NULL|YES|year|NULL|NULL|NULL|NULL|NULL|NULL|NULL|year(4)|||select,insert,update,references|||NULL;def|test|v|tx|13|NULL|YES|text|65535|262140|NULL|NULL|NULL|NULL|NULL|text|||select,insert,update,references|||NULL;def|test|v|g|14|NULL|YES|int|NULL|NULL|10|0|NULL|NULL|NULL|int|||select,insert,update,references|||NULL
+show warnings
+=> ROWS Warning|1356|View 'test.v2' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+select column_name from information_schema.columns where table_schema = 'test' and table_name = 'v2'
+=> ROWS 
+show warnings
+=> ROWS Warning|1356|View 'test.v2' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+set time_zone = '+03:00'
+desc t
+=> ROWS id|bigint|NO|PRI|NULL|auto_increment;ts|timestamp|YES||1980-01-01 00:00:00|DEFAULT_GENERATED;t2|timestamp|YES||1981-02-02 23:05:06|;b|bit(8)|YES||b'11111010'|;ts3|timestamp(3)|YES||NULL|DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3);dt|datetime(2)|YES||CURRENT_TIMESTAMP(2)|;d|date|YES||CURRENT_DATE|;n|int|NO||NULL|;vb|varbinary(4)|YES||ab|;dc|decimal(8,2)|YES||1.5|;en|enum('a','b')|YES||b|;y|year(4)|YES||2020|;tx|text|NO||NULL|;g|int|YES||NULL|STORED GENERATED
+select column_name, column_default from information_schema.columns where table_schema = 'test' and table_name = 't'
+=> ROWS id|NULL;ts|1980-01-01 00:00:00;t2|1981-02-02 23:05:06;b|b'11111010';ts3|NULL;dt|CURRENT_TIMESTAMP(2);d|CURRENT_DATE;n|NULL;vb|ab;dc|1.5;en|b;y|2020;tx|NULL;g|NULL
+alter table t modify n bigint not null
+=> ERR 3106 '[ddl:3108]Column 'n' has a generated column dependency.' is not supported for generated columns.
+select column_name, column_type from information_schema.columns where table_schema = 'test' and table_name = 'v'
+=> ROWS id|bigint;ts|timestamp;t2|timestamp;b|bit(8);ts3|timestamp(3);dt|datetime(2);d|date;n|int;vb|varbinary(4);dc|decimal(8,2);en|enum('a','b');y|year(4);tx|text;g|int
+## a_temporary_table_among_the_listed_ones
+create table pad (a int) partition by hash (a) partitions 32
+drop table pad
+create table t1 (a int)
+create table t2 (a int, b int)
+create temporary table t1 (x int, y int)
+create temporary table t9 (z int)
+create global temporary table g1 (a int) on commit delete rows
+select table_name from information_schema.tables where table_schema = 'test'
+=> ROWS t2;t1;g1
+select table_name, table_type from information_schema.tables where table_schema = 'test'
+=> ROWS t1|BASE TABLE;t2|BASE TABLE;g1|BASE TABLE
+select table_name, table_type from information_schema.tables where table_schema = 'test' and table_name = 't1'
+=> ROWS 
+select table_name, column_name from information_schema.columns where table_schema = 'test'
+=> ROWS t1|a;t2|a;t2|b;g1|a
+select table_name, column_name from information_schema.columns where table_schema = 'test' and table_name in ('t1', 't9')
+=> ROWS 

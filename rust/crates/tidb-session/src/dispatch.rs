@@ -1439,9 +1439,6 @@ impl Session {
         sql: &str,
         privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
     ) -> Result<StmtOutput, DriverError> {
-        // go's stats meta bumps the target table's row count on every INSERT
-        // (`stats_meta.count`), which `I_S.TABLES`' TABLE_ROWS reads back.
-        let mut stats_update: Option<(String, String, i64)> = None;
         let parameters = execution.parameters();
         let output = execution
             .with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, digest, preprocessed, .. }| {
@@ -1483,36 +1480,13 @@ impl Session {
                 if let Some((entry, tree)) = kept {
                     entry.put_back(tree);
                 }
-                let output = output?;
-                if let (StmtOutput::Affected(count), tidb_ast::Stmt::Dml(dml)) =
-                    (&output, statement)
-                {
-                    if let tidb_ast::DmlStmt::Insert(insert) = dml.as_ref() {
-                        let name = insert.table.last().cloned();
-                        let database = insert
-                            .table
-                            .len()
-                            .ge(&2)
-                            .then(|| insert.table[0].to_string())
-                            .unwrap_or_else(|| self.vars.current_db.clone());
-                        if let Some(name) = name {
-                            stats_update = Some((database, name.to_string(), *count as i64));
-                        }
-                    }
-                }
-                Ok::<_, DriverError>(output)
+                output
             })
             .ok_or_else(|| {
                 DriverError::unsupported(
                     "cached DML plan generation changed before executor construction",
                 )
             })??;
-        if let Some((database, name, delta)) = stats_update {
-            let _ = self.with_catalog_mut(|catalog| {
-                catalog.adjust_table_row_count(&database, &name, delta);
-                Ok::<_, DriverError>(())
-            });
-        }
         self.vars.found_in_plan_cache = execution.cache_hit();
         Ok(output)
     }

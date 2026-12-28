@@ -448,8 +448,6 @@ pkg/planner/core	indexmerge_path.go	Debug	something wrong happened, use the defa
 pkg/planner/core	indexmerge_unfinished_path.go	Debug	something wrong happened, use the default selectivity
 pkg/planner/core	logical_plan_builder.go	Warn	Error occurred while maintaining the functional dependency
 pkg/planner/core	logical_plan_builder.go	Warn	build plan for view failed
-pkg/planner/core	memtable_infoschema_extractor.go	Warn	compile regexp failed in infoSchema extractor
-pkg/planner/core	memtable_infoschema_extractor.go	Warn	schema not found for table info
 pkg/planner/core	memtable_predicate_extractor.go	Error	extract table_id failed
 pkg/planner/core	memtable_predicate_extractor.go	Warn	fail to get param
 pkg/planner/core	optimizer.go	Debug	Finish runtime filter generator

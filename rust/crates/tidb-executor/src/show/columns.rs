@@ -74,17 +74,17 @@ pub fn column_default_text(
 /// report.
 pub fn literal_column_default_text(
     value: &Datum,
-    column: &tidb_table::column::Column,
+    column: &tidb_model::ColumnInfo,
     flags: tidb_datatype::ConversionFlags,
     session_zone: &tidb_datatype::SessionTimeZone,
 ) -> Result<Option<String>, tidb_datatype::DatumValueError> {
-    if column.read().field_type.code() != tidb_datatype::FieldTypeCode::Timestamp {
-        return Ok(column_default_text(value, &column.read().field_type));
+    if column.field_type.code() != tidb_datatype::FieldTypeCode::Timestamp {
+        return Ok(column_default_text(value, &column.field_type));
     }
     let converted = tidb_table::column_default::materialize_stored_literal(
         value,
-        &column.read().field_type,
-        column.read().version,
+        &column.field_type,
+        column.version,
         &tidb_datatype::ConversionContext::new(
             flags,
             tidb_datatype::ConversionLocation::from_time_zone(session_zone),
@@ -97,7 +97,7 @@ pub fn literal_column_default_text(
     }
     Ok(match converted.value {
         Datum::Time(time) => Some(time.to_string()),
-        other => column_default_text(&other, &column.read().field_type),
+        other => column_default_text(&other, &column.field_type),
     })
 }
 
@@ -113,211 +113,151 @@ fn column_collation_cell(field_type: &tidb_datatype::FieldType) -> Datum {
     }
 }
 
-/// Go's mock session's fixed grant string for every column of every table
-/// (`fetchShowColumns`): this tier grants no per-column privileges of its
-/// own, so it reports the same static capture MySQL/TiDB print for a column
-/// the current user can select, insert, update, and reference.
-const FULL_COL_DESC_PRIVILEGES: &str = "select,insert,update,references";
+/// Go `table.defaultPrivileges`.
+const DEFAULT_PRIVILEGES: &str = "select,insert,update,references";
 
-/// Go `table.NewColDesc`, restricted to the facts this seed's metadata holds.
+/// Go `table.ColDesc`: what `SHOW COLUMNS` and `information_schema.COLUMNS`
+/// say of a column. The type and the privileges are the readers' own.
+pub struct ColDesc {
+    /// Go `Charset`: NULL without a character set.
+    pub charset: Datum,
+    /// Go `Collation`: NULL without a character set.
+    pub collation: Datum,
+    /// Go `Null`.
+    pub null: &'static str,
+    /// Go `Key`.
+    pub key: &'static str,
+    /// Go `DefaultValue`, printed with `%v`.
+    pub default_value: Option<Vec<u8>>,
+    /// Go `Extra`.
+    pub extra: String,
+}
+
+/// Go `table.NewColDesc`.
+pub fn new_col_desc(column: &tidb_model::ColumnInfo) -> ColDesc {
+    use tidb_datatype::{FieldTypeCode, FieldTypeFlags};
+    let field_type = &column.field_type;
+    // A column carrying `NoDefaultValueFlag` reports no default, whatever
+    // value its metadata still stores (a NOT NULL TEXT/BLOB given
+    // `DEFAULT ''` under a non-strict sql_mode).
+    let default = (!field_type.has_flag(FieldTypeFlags::NO_DEFAULT_VALUE))
+        .then(|| column.get_default_value())
+        .filter(|value| !value.is_nil());
+    let default_value = default.map(|value| {
+        let mut text = value.go_format_bytes();
+        if matches!(field_type.code(), FieldTypeCode::Timestamp | FieldTypeCode::Datetime)
+            && text.eq_ignore_ascii_case(CURRENT_TIMESTAMP.as_bytes())
+            && field_type.decimal() > 0
+        {
+            text.extend_from_slice(format!("({})", field_type.decimal()).as_bytes());
+        }
+        text
+    });
+    let charset = if field_type.has_charset() {
+        Datum::Bytes(field_type.charset_name().as_bytes().to_vec())
+    } else {
+        Datum::Null
+    };
+    ColDesc {
+        charset,
+        collation: column_collation_cell(field_type),
+        null: if field_type.has_flag(FieldTypeFlags::NOT_NULL) { "NO" } else { "YES" },
+        key: column_key_flag(field_type),
+        default_value,
+        extra: column_extra(column),
+    }
+}
+
+/// Go `ast.CurrentTimestamp`.
+const CURRENT_TIMESTAMP: &str = "CURRENT_TIMESTAMP";
+
+/// The default a TIMESTAMP column of `table_name` prints, in the session's
+/// time zone, when its description holds `stored`: Go `GetColDefaultValue`.
+/// `None` when the stored text is printed: another type's, a zero time or
+/// `CURRENT_TIMESTAMP`.
 ///
-/// `Null` is NO when the column carries `NotNullFlag`; `Key` is PRI for a
-/// primary-key column, UNI for a column that is the whole of a unique index,
-/// and MUL for one that leads a non-unique index -- Go reads those from the
-/// column's key flags, which the DDL sets from the same index definitions.
+/// # Errors
+/// A default that has no value.
+pub fn timestamp_default_text(
+    table_name: &str,
+    column: &tidb_model::ColumnInfo,
+    stored: &[u8],
+    flags: tidb_datatype::ConversionFlags,
+    zone: &tidb_datatype::SessionTimeZone,
+) -> Result<Option<String>, DriverError> {
+    let current = stored.get(..CURRENT_TIMESTAMP.len()).is_some_and(|word| word.eq_ignore_ascii_case(CURRENT_TIMESTAMP.as_bytes()));
+    if column.field_type.code() != tidb_datatype::FieldTypeCode::Timestamp || current || stored == b"0000-00-00 00:00:00" {
+        return Ok(None);
+    }
+    if column.default_is_expr {
+        return tidb_table::table_from_meta::default_value_from_meta(table_name, column, zone)
+            .map(|value| datum_text(&value))
+            .map_err(|error| DriverError::Exec(crate::ExecError::Eval(error)));
+    }
+    literal_column_default_text(&Datum::Bytes(stored.to_vec()), column, flags, zone).map_err(|_| {
+        DriverError::from(
+            tidb_table::table_errors::ERR_GET_DEFAULT_FAILED
+                .gen_with_stack_by_args(&[column.name.original().to_owned().into()]),
+        )
+    })
+}
+
+/// One column's row of Go `ShowExec.fetchShowColumns`.
 ///
-/// `Default` is the column's stored `DEFAULT`, or NULL when none was written.
-///
-/// `Extra` follows Go `NewColDesc`'s ordered precedence: auto increment,
-/// ON UPDATE CURRENT_TIMESTAMP, generated-column kind, then expression
-/// default.
-pub fn new_col_desc(
-    column: &tidb_table::column::Column,
-    offset: usize,
-    table: &crate::TableCommon,
+/// # Errors
+/// A TIMESTAMP default that has no value.
+pub fn show_columns_row(
+    table_name: &str,
+    column: &tidb_model::ColumnInfo,
     full: bool,
     ctx: &crate::StmtContext,
 ) -> Result<Vec<Datum>, DriverError> {
-    let null_flag = if column.read().field_type.flags() & NOT_NULL_FLAG != 0 {
-        "NO"
-    } else {
-        "YES"
-    };
-    let extra = column_extra(
-        &column.read().field_type,
-        table.auto_increment_offset() == Some(offset),
-        column.generated.as_ref().map(|generated| generated.stored),
-        column
-            .default_value
-            .as_ref()
-            .is_some_and(tidb_table::column_default::ColumnDefault::is_default_generated),
-    );
-    let key_flag = column_key_flag(&column.read().field_type);
-    // Go `NewColDesc`: a column carrying `NoDefaultValueFlag` reports no
-    // default, whatever value its metadata still stores (a NOT NULL TEXT/BLOB
-    // given `DEFAULT ''` under a non-strict sql_mode).
-    let no_default = column
-        .read().field_type
-        .has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE);
-    let default = match &column.default_value {
-        _ if no_default => Datum::Null,
-        Some(tidb_table::column_default::ColumnDefault::Value(value)) => {
-            match literal_column_default_text(
-                value,
-                column,
-                ctx.show_default_conversion_flags(),
-                &ctx.session_zone(),
-            )
-            .map_err(|_| {
-                DriverError::from(
-                    tidb_table::table_errors::ERR_GET_DEFAULT_FAILED
-                        .gen_with_stack_by_args(&[column.read().name.original().to_owned().into()]),
-                )
-            })? {
-                Some(text) => Datum::Bytes(text.into_bytes()),
-                None => Datum::Null,
-            }
-        }
-        // Go `NewColDesc` reports a computed default's STORED string here,
-        // which is not the parenthesised form `SHOW CREATE TABLE` prints.
-        Some(computed) => match computed.column_desc_text(&column.read().field_type) {
-            Some(text) => Datum::Bytes(text.into_bytes()),
-            None => Datum::Null,
-        },
+    let desc = new_col_desc(column);
+    let default = match desc.default_value {
         None => Datum::Null,
+        Some(stored) => {
+            let converted =
+                timestamp_default_text(table_name, column, &stored, ctx.show_default_conversion_flags(), &ctx.session_zone())?;
+            Datum::Bytes(match converted {
+                Some(converted) => converted.into_bytes(),
+                None if column.field_type.code() == tidb_datatype::FieldTypeCode::Bit => {
+                    tidb_datatype::BinaryLiteral::from(stored).to_bit_literal_string(true).into_bytes()
+                }
+                None => stored,
+            })
+        }
     };
-    if !full {
-        return Ok(vec![
-            Datum::Bytes(column.read().name.original().to_owned().into_bytes()),
-            type_desc_cell(&column.read().field_type),
-            Datum::Bytes(null_flag.as_bytes().to_vec()),
-            Datum::Bytes(key_flag.as_bytes().to_vec()),
-            default,
-            Datum::Bytes(extra.clone().into_bytes()),
-        ]);
+    let text = |value: &str| Datum::Bytes(value.as_bytes().to_vec());
+    let mut row = vec![text(column.name.original()), type_desc_cell(&column.field_type)];
+    if full {
+        row.push(desc.collation);
     }
-    let collation = column_collation_cell(&column.read().field_type);
-    Ok(vec![
-        Datum::Bytes(column.read().name.original().to_owned().into_bytes()),
-        type_desc_cell(&column.read().field_type),
-        collation,
-        Datum::Bytes(null_flag.as_bytes().to_vec()),
-        Datum::Bytes(key_flag.as_bytes().to_vec()),
-        default,
-        Datum::Bytes(extra.into_bytes()),
-        Datum::Bytes(FULL_COL_DESC_PRIVILEGES.as_bytes().to_vec()),
-        // Go `table.NewColDesc`'s `Comment`, from `ColumnInfo.Comment`.
-        Datum::Bytes(column.read().comment.clone().into_bytes()),
-    ])
+    row.extend([text(desc.null), text(desc.key), default, text(&desc.extra)]);
+    if full {
+        row.extend([text(DEFAULT_PRIVILEGES), text(&column.comment)]);
+    }
+    Ok(row)
 }
 
-/// Go `table.NewColDesc`'s `Extra` field, kept as a pure formatter so every
-/// metadata producer supplies the same four source facts in the same order.
-pub fn column_extra(
-    field_type: &tidb_datatype::FieldType,
-    auto_increment: bool,
-    generated_stored: Option<bool>,
-    default_is_expr: bool,
-) -> String {
-    if auto_increment {
-        return "auto_increment".to_owned();
-    }
-    if field_type.has_flag(tidb_datatype::FieldTypeFlags::ON_UPDATE_NOW) {
-        let fsp = field_type.decimal();
-        return if fsp > 0 {
-            format!("DEFAULT_GENERATED on update CURRENT_TIMESTAMP({fsp})")
-        } else {
-            "DEFAULT_GENERATED on update CURRENT_TIMESTAMP".to_owned()
-        };
-    }
-    if let Some(stored) = generated_stored {
-        return if stored {
-            "STORED GENERATED".to_owned()
-        } else {
-            "VIRTUAL GENERATED".to_owned()
-        };
-    }
-    if default_is_expr {
-        return "DEFAULT_GENERATED".to_owned();
-    }
-    String::new()
-}
-
-/// A view column's `SHOW COLUMNS` row.
-///
-/// A view carries no storage metadata, so Go reports no key, no default and
-/// no extra for every one of its columns; only the name, the type the body
-/// produced, and nullability come from the definition.
-///
-/// # Why this disagrees with `information_schema.columns`, on purpose
-///
-/// Go's `tryFillViewColumnType` (`pkg/executor/show.go`) OVERWRITES the stored
-/// column's `FieldType` with the re-planned one and then rewrites `VarString`
-/// to `Varchar` in place, so every cell this row prints -- type text, charset,
-/// collation, nullability -- is read off the PLAN's type.
-/// `dataForColumnsInTable` does not: it keeps the re-planned type for
-/// `COLUMN_TYPE`/`DATA_TYPE` only and builds the rest from the STORED column,
-/// and it does the `VarString` remap for `DATA_TYPE` alone.
-///
-/// One captured view makes both halves visible at once:
-///
-/// ```text
-/// desc v                            ->  event_id | varchar(32)    | NO
-/// information_schema.columns for v  ->  event_id | var_string(32) | YES
-/// ```
-///
-/// Making the two surfaces agree would be the regression, not the fix.
-pub fn view_column_description(
-    name: &str,
-    field_type: &tidb_datatype::FieldType,
-    full: bool,
-) -> Vec<Datum> {
-    let field_type = &show_columns_view_type(field_type);
-    let null_flag = if field_type.flags() & NOT_NULL_FLAG != 0 {
-        "NO"
+/// Go `table.NewColDesc`'s `Extra` field.
+fn column_extra(column: &tidb_model::ColumnInfo) -> String {
+    use tidb_datatype::FieldTypeFlags;
+    let field_type = &column.field_type;
+    if field_type.has_flag(FieldTypeFlags::AUTO_INCREMENT) {
+        "auto_increment".to_owned()
+    } else if field_type.has_flag(FieldTypeFlags::ON_UPDATE_NOW) {
+        // Go `OptionalFsp`.
+        match field_type.decimal() {
+            0 => "DEFAULT_GENERATED on update CURRENT_TIMESTAMP".to_owned(),
+            fsp => format!("DEFAULT_GENERATED on update CURRENT_TIMESTAMP({fsp})"),
+        }
+    } else if column.is_generated() {
+        if column.generated_stored { "STORED GENERATED" } else { "VIRTUAL GENERATED" }.to_owned()
+    } else if column.default_is_expr {
+        "DEFAULT_GENERATED".to_owned()
     } else {
-        "YES"
-    };
-    // Go `NewColDesc`: the key column reads the type's own flags, which a
-    // view column inherits from the base column it projects.
-    let key_flag = column_key_flag(field_type);
-    if !full {
-        return vec![
-            Datum::Bytes(name.as_bytes().to_vec()),
-            type_desc_cell(field_type),
-            Datum::Bytes(null_flag.as_bytes().to_vec()),
-            Datum::Bytes(key_flag.as_bytes().to_vec()),
-            Datum::Null,
-            Datum::Bytes(Vec::new()),
-        ];
+        String::new()
     }
-    let collation = column_collation_cell(field_type);
-    vec![
-        Datum::Bytes(name.as_bytes().to_vec()),
-        type_desc_cell(field_type),
-        collation,
-        Datum::Bytes(null_flag.as_bytes().to_vec()),
-        Datum::Bytes(key_flag.as_bytes().to_vec()),
-        Datum::Null,
-        Datum::Bytes(Vec::new()),
-        Datum::Bytes(FULL_COL_DESC_PRIVILEGES.as_bytes().to_vec()),
-        Datum::Bytes(Vec::new()),
-    ]
-}
-
-/// Go `tryFillViewColumnType`'s closing rewrite: a re-planned view column
-/// whose type came back `VarString` is reported as a `VARCHAR`.
-///
-/// `CAST(... AS CHAR(32))` yields a `VarString` in the plan, so without this a
-/// view over one describes itself with a type name no `CREATE TABLE` can
-/// spell. The rewrite is confined to the `SHOW` surface; see
-/// [`view_column_description`] for the surface that deliberately does not.
-fn show_columns_view_type(field_type: &tidb_datatype::FieldType) -> tidb_datatype::FieldType {
-    let mut field_type = field_type.clone();
-    if field_type.code() == tidb_datatype::FieldTypeCode::VarString {
-        field_type.set_code(tidb_datatype::FieldTypeCode::Varchar);
-    }
-    field_type
 }
 
 /// Go `mysql.NotNullFlag`.
@@ -349,34 +289,26 @@ mod column_description_source_tests {
         // Direct port of pkg/table/column_test.go::TestDesc. The Go test
         // drives NewColDesc by replacing the column flags, then toggles the
         // generated-column storage bit and asks for both result schemas.
-        let auto = FieldType::new(FieldTypeCode::Long).with_flags(
-            FieldTypeFlags::AUTO_INCREMENT | FieldTypeFlags::NOT_NULL | FieldTypeFlags::PRI_KEY,
-        );
-        assert_eq!(column_extra(&auto, true, None, false), "auto_increment");
-
-        let multiple = FieldType::new(FieldTypeCode::Long).with_flags(FieldTypeFlags::MULTIPLE_KEY);
-        assert_eq!(column_extra(&multiple, false, None, false), "");
-
+        let extra = |field_type: FieldType, set: fn(&mut tidb_model::ColumnInfo)| {
+            let mut column = tidb_model::ColumnInfo { field_type, ..Default::default() };
+            set(&mut column);
+            new_col_desc(&column).extra
+        };
+        let long = || FieldType::new(FieldTypeCode::Long);
+        let auto = FieldTypeFlags::AUTO_INCREMENT | FieldTypeFlags::NOT_NULL | FieldTypeFlags::PRI_KEY;
+        assert_eq!(extra(long().with_flags(auto), |_| {}), "auto_increment");
+        assert_eq!(extra(long().with_flags(FieldTypeFlags::MULTIPLE_KEY), |_| {}), "");
         let on_update = FieldType::new(FieldTypeCode::Timestamp)
+            .with_decimal(0)
             .with_flags(FieldTypeFlags::UNIQUE_KEY | FieldTypeFlags::ON_UPDATE_NOW);
-        assert_eq!(
-            column_extra(&on_update, false, None, false),
-            "DEFAULT_GENERATED on update CURRENT_TIMESTAMP"
-        );
-
-        let ordinary = FieldType::new(FieldTypeCode::Long);
-        assert_eq!(
-            column_extra(&ordinary, false, Some(true), false),
-            "STORED GENERATED"
-        );
-        assert_eq!(
-            column_extra(&ordinary, false, Some(false), false),
-            "VIRTUAL GENERATED"
-        );
-        assert_eq!(
-            column_extra(&ordinary, false, None, true),
-            "DEFAULT_GENERATED"
-        );
+        assert_eq!(extra(on_update, |_| {}), "DEFAULT_GENERATED on update CURRENT_TIMESTAMP");
+        let stored = |column: &mut tidb_model::ColumnInfo| {
+            column.generated_expr_string = "a".to_owned();
+            column.generated_stored = true;
+        };
+        assert_eq!(extra(long(), stored), "STORED GENERATED");
+        assert_eq!(extra(long(), |column| column.generated_expr_string = "a".to_owned()), "VIRTUAL GENERATED");
+        assert_eq!(extra(long(), |column| column.default_is_expr = true), "DEFAULT_GENERATED");
 
         assert_eq!(
             tidb_planner::show_schema::col_desc_field_names(false),

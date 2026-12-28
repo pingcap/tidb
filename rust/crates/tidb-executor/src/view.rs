@@ -173,39 +173,50 @@ fn build_view_info_select(
     text
 }
 
-/// The columns a view reports today: its stored names, paired with the types
-/// its body resolves to *now*.
-///
-/// Go fills a view's column types for every metadata answer
-/// (`tryFillViewColumnType` for `DESCRIBE`/`SHOW COLUMNS`, and the same build
-/// for `information_schema.columns`) by building the view as a data source,
-/// `BuildDataSourceFromView`, so an `ALTER TABLE base MODIFY COLUMN`
+/// Go `tryFillViewColumnType`: the columns of `view` with the types its body
+/// produces NOW, by building the view as a data source
+/// (`BuildDataSourceFromView`), so an `ALTER TABLE base MODIFY COLUMN`
 /// underneath a view shows through on the next read. A column the build does
-/// not name keeps its stored type.
+/// not name keeps its stored type, and `VAR_STRING` reads `VARCHAR`.
 ///
 /// Go builds it in a system session (`runWithSystemSession`), see
 /// [`crate::StmtContext::for_system_session`].
 ///
-/// A body that no longer resolves is that build's error -- `ErrViewInvalid`
-/// for most -- which the caller shapes: `DESCRIBE` reports it and
-/// `information_schema.columns` omits the view.
-pub fn view_column_list(
+/// # Errors
+/// A body that no longer resolves: `ErrViewInvalid` for most.
+pub fn try_fill_view_column_type(
     view: &tidb_model::TableInfo,
     database: &str,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
-) -> Result<Vec<(String, FieldType)>, DriverError> {
-    let mut columns: Vec<_> = view.present_cols().iter().map(|column| column.read().name_and_type()).collect();
-    let names: Vec<String> = columns.iter().map(|(name, _)| name.clone()).collect();
-    let system_session = ctx.for_system_session();
-    let types =
-        crate::driver::try_fill_view_column_type(database, view.name.original(), &names, catalog, &system_session)?;
-    for ((_, stored), planned) in columns.iter_mut().zip(types) {
+) -> Result<Vec<tidb_model::ColumnInfo>, DriverError> {
+    let mut columns: Vec<tidb_model::ColumnInfo> = view.columns.iter_deref().map(|column| column.read().clone()).collect();
+    for (column, planned) in columns.iter_mut().zip(planned_view_column_types(view, database, catalog, ctx)?) {
         if let Some(planned) = planned {
-            *stored = planned;
+            column.field_type = planned;
+        }
+        if column.field_type.code() == tidb_datatype::FieldTypeCode::VarString {
+            column.field_type.set_code(tidb_datatype::FieldTypeCode::Varchar);
         }
     }
     Ok(columns)
+}
+
+/// The type the body of `view` gives each of its columns; `None` for one the
+/// body does not name.
+///
+/// # Errors
+/// A body that no longer resolves: `ErrViewInvalid` for most.
+pub(crate) fn planned_view_column_types(
+    view: &tidb_model::TableInfo,
+    database: &str,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<Vec<Option<FieldType>>, DriverError> {
+    let names: Vec<String> = view.columns.iter_deref().map(|column| column.read().name.original().to_owned()).collect();
+    let hooks = crate::driver_hooks(catalog);
+    tidb_planner::statement_plan::view_column_types(&hooks, database, view.name.original(), &names, catalog, &ctx.for_system_session())
+        .map_err(crate::driver::planner_error_to_driver)
 }
 
 /// Go `executor.CreateView`'s `BuildTableInfo` of the view `view`: a column

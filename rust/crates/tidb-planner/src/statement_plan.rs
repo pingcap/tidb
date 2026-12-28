@@ -662,7 +662,7 @@ pub fn build_create_view(
 /// mapping. Each of `columns` takes the static type of the output column of
 /// its name (`expression.FindFieldNameIdxByColName`), `None` when there is
 /// none.
-pub fn try_fill_view_column_type(
+pub fn view_column_types(
     hooks: &dyn crate::optimize::PlanningHooks,
     database: &str,
     view_name: &str,

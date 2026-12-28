@@ -404,7 +404,7 @@ impl ViewerState {
         // Go's DDL owner reads `TIFLASH_REPLICA` with its memtable retriever
         // (`dataForTableTiFlashReplica`); it has no INSTANCE column.
         if table_name.eq_ignore_ascii_case("TIFLASH_REPLICA") {
-            return crate::infoschema_reader::tiflash_replica_rows(catalog, &self.visibility);
+            return crate::infoschema_reader::data_for_table_tiflash_replica(catalog, &self.visibility);
         }
         let source = tidb_infoschema::infoschema_meta::cluster_table_source(table_name)
             .ok_or_else(|| DriverError::unsupported("unsupported TiDB cluster table"))?;
@@ -496,7 +496,7 @@ impl ViewerState {
                 }
                 rows
             }
-            _ => self.diagnostic_rows(ctx, catalog, source, registry, required)?,
+            _ => self.diagnostic_rows(ctx, catalog, source, registry, required, extractor)?,
         };
         let instance = self.cluster_instance_address();
         for row in &mut rows {
@@ -514,6 +514,7 @@ impl ViewerState {
         source: &str,
         registry: Option<&tidb_sessmgr::ProcessRegistry>,
         required: Option<&std::collections::HashSet<String>>,
+        extractor: Option<&tidb_planner::memtable_predicate_extractor::MemTableExtractor>,
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
         let needs = |name: &str| required.is_none_or(|set| set.contains(name));
         Ok(match source {
@@ -537,8 +538,9 @@ impl ViewerState {
             "TIDB_INDEX_USAGE" => crate::infoschema_reader::set_data_from_index_usage(
                 catalog,
                 &self.visibility,
+                &*crate::infoschema_reader::info_schema_extractor(extractor, source)?,
                 self.index_usage.as_ref(),
-            ),
+            )?,
             // Go `setDataFromPlanCache` lists the instance plan cache, which
             // is off by default (`tidb_enable_instance_plan_cache`) and not
             // modelled here.
@@ -1243,6 +1245,7 @@ impl ClusterTablesRetriever {
                 &table.to_ascii_uppercase(),
                 None,
                 required.as_ref(),
+                read.extractor.as_ref(),
             );
         }
         if table.go_lower_eq("DATA_LOCK_WAITS") {

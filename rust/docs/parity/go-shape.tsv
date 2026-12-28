@@ -44,7 +44,6 @@ long	tidb-executor::run_multi_update	325
 long	tidb-executor::run_mview_complete_delta_apply	183
 long	tidb-executor::run_update_with_physical	174
 long	tidb-executor::session_statement_context_over	290
-long	tidb-executor::tables_rows	195
 long	tidb-executor::write_slow_log	269
 long	tidb-expr::cast_to_time_value_in	203
 long	tidb-expr::derive_collation_with_arg_tps	187

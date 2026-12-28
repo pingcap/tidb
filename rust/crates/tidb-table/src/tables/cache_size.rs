@@ -129,7 +129,6 @@ impl TableCommon {
             .new_table_global_indexes
             .as_ref()
             .map_or(0, |(_, ids)| vec_bytes(ids));
-        bytes += self.partition_storage_statistics.len() * size_of::<(i64, (u64, u64, u64, u64))>();
         bytes += self
             .mv_key_part_sources
             .iter()

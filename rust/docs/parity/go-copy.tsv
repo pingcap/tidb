@@ -13,7 +13,6 @@ code	tidb-ddl::alter_materialized_view_steps tidb-ddl::drop_materialized_view_ta
 code	tidb-ddl::do_modify_column_index_reorg tidb-ddl::do_modify_column_type_with_data	567
 code	tidb-ddl::index_contains_other_reorg tidb-planner::rebuild_table_scan	43
 code	tidb-ddl::on_recover_schema tidb-ddl::on_recover_table	199
-code	tidb-ddl::prepare_executor_job tidb-infoschema::table_info_by_id	42
 code	tidb-ddl::split_subtask_meta_for_one_kv_meta_group tidb-dxf-importinto::split_for_one_subtask	99
 code	tidb-ddl::stage tidb-session::apply	77
 code	tidb-ddl::validate_masking_policy_expression_of_job tidb-ddl::validate_masking_policy_target	113
@@ -589,7 +588,6 @@ name	time_unit	2
 name	to_json	2
 name	to_pb_field_type_with_check	2
 name	trace_event	2
-name	try_fill_view_column_type	2
 name	unescape_from	3
 name	unix_nanos	3
 name	unix_timestamp	2
@@ -1133,6 +1131,7 @@ tiny	tidb-planner-core-operator-logicalop::set_child tidb-planner-core-operator-
 tiny	tidb-planner-core-operator-logicalop::set_stats tidb-planner-core-operator-physicalop::set_stats	15
 tiny	tidb-planner-core-operator-logicalop::with_id tidb-planner-core-operator-physicalop::with_id	21
 tiny	tidb-planner-util::index_path tidb-session::new	17	two one-field constructors over Default
+tiny	tidb-planner::extract_str_table_info tidb-table::column_name	17	Go has both: extractStrTableInfo reads a table's name, a generated column slot its column's
 tiny	tidb-resourcemanager-pool-workerpool::last_tuner_ts tidb-resourcemanager-pool::last_tuner_ts	15
 tiny	tidb-resourcemanager-util::new tidb-stats-asyncload::new	20
 tiny	tidb-schemaver::lock tidb-topsql-stmtstats::lock	21
@@ -1368,7 +1367,6 @@ words	tidb-executor-join::scan_row_table@lib.rs tidb-executor-join::scan_row_tab
 words	tidb-executor-sortexec::close@lib.rs tidb-executor-sortexec::close@topn.rs	13
 words	tidb-executor-windows::append_frame_results tidb-executor-windows::produce	15
 words	tidb-executor::build_dml_visit_info tidb-planner::cached_dml_physical_plan	16
-words	tidb-executor::column_row tidb-executor::new_col_desc	29
 words	tidb-executor::datum_i64 tidb-mvservice::datum_i64	6
 words	tidb-executor::decode_index_cmsketch tidb-stats-handle-storage::cmsketch_from_json	14
 words	tidb-executor::default tidb-stats::default	5
@@ -1382,7 +1380,6 @@ words	tidb-executor::report_missing_row@batch_point_get.rs tidb-executor::report
 words	tidb-executor::select_result@index_merge_reader.rs tidb-executor::select_result@index_reader.rs	20
 words	tidb-executor::set_data_for_hot_region_by_metrics tidb-server::from	10
 words	tidb-executor::set_data_for_tidb_hot_regions tidb-server::regions_hot	11
-words	tidb-executor::show_create_default_clause tidb-table::column_desc_text	10
 words	tidb-executor::split_table_path tidb-infoschema::split_table_path	4
 words	tidb-executor::unix_nanos tidb-expr::unix_nanos	4
 words	tidb-executor::unix_nanos tidb-systimemon::unix_nanos	3

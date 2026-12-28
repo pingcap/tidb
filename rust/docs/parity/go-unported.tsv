@@ -23,7 +23,7 @@ func	pkg/dxf/importinto/taskinfo	3
 func	pkg/dxf/operator	1
 func	pkg/errctx	1
 func	pkg/errno	1
-func	pkg/executor	250
+func	pkg/executor	239
 func	pkg/executor/aggfuncs	59
 func	pkg/executor/aggregate	4
 func	pkg/executor/importer	8
@@ -54,7 +54,7 @@ func	pkg/inference/embedding/jina	4
 func	pkg/inference/embedding/nvidia	5
 func	pkg/inference/embedding/openai	4
 func	pkg/inference/embedding/tidbcloud	5
-func	pkg/infoschema	66
+func	pkg/infoschema	62
 func	pkg/infoschema/issyncer	6
 func	pkg/infoschema/perfschema	1
 func	pkg/ingestor/globalsort	3
@@ -86,7 +86,7 @@ func	pkg/planner	2
 func	pkg/planner/cardinality	9
 func	pkg/planner/cascades/memo	1
 func	pkg/planner/cascades/old	115
-func	pkg/planner/core	213
+func	pkg/planner/core	198
 func	pkg/planner/core/constraint	1
 func	pkg/planner/core/generator/hash64_equals	5
 func	pkg/planner/core/generator/plan_cache	3
@@ -149,7 +149,7 @@ func	pkg/store/driver/options	1
 func	pkg/store/driver/txn	5
 func	pkg/store/helper	3
 func	pkg/structure	5
-func	pkg/table	14
+func	pkg/table	13
 func	pkg/table/tables	46
 func	pkg/table/tblctx	2
 func	pkg/table/temptable	2
