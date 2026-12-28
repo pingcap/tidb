@@ -60,8 +60,181 @@ func (e *LoadDataController) sampleIndexSizeRatio(
 	if len(e.dataFiles) == 0 {
 		return 0, nil
 	}
+<<<<<<< HEAD
 	perm := rand.Perm(len(e.dataFiles))
 	files := make([]*mydump.SourceFileMeta, min(len(e.dataFiles), maxSampleFileCount))
+=======
+	return float64(result.IndexKVSize) / float64(result.DataKVSize), nil
+}
+
+func (e *LoadDataController) sampleKVSize(
+	ctx context.Context,
+	ksCodec []byte,
+) (*SampledKVSizeResult, error) {
+	sampler, err := newKVSizeSampler(e.buildKVSizeSampleConfig(), e.Table, e.dataStore, e.dataFiles, e.logger)
+	if err != nil {
+		return nil, err
+	}
+	return sampler.sample(ctx, ksCodec)
+}
+
+func (e *LoadDataController) buildKVSizeSampleConfig() *KVSizeSampleConfig {
+	return &KVSizeSampleConfig{
+		Format:             e.Format,
+		SQLMode:            e.SQLMode,
+		Charset:            e.Charset,
+		ImportantSysVars:   e.ImportantSysVars,
+		FieldNullDef:       append([]string(nil), e.FieldNullDef...),
+		LineFieldsInfo:     e.LineFieldsInfo,
+		IgnoreLines:        e.IgnoreLines,
+		ColumnsAndUserVars: e.ColumnsAndUserVars,
+		ColumnAssignments:  e.ColumnAssignments,
+	}
+}
+
+func newKVSizeSampler(
+	cfg *KVSizeSampleConfig,
+	tbl table.Table,
+	dataStore storeapi.Storage,
+	dataFiles []*mydump.SourceFileMeta,
+	logger *zap.Logger,
+) (*kvSizeSampler, error) {
+	if cfg == nil {
+		return nil, errors.New("kv size sample config is nil")
+	}
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	if err := validateKVSizeSampleConfig(cfg); err != nil {
+		return nil, err
+	}
+	fieldMappings, columnNames := buildFieldMappings(tbl, cfg.ColumnsAndUserVars)
+	insertColumns, err := buildInsertColumns(tbl, columnNames, cfg.ColumnAssignments)
+	if err != nil {
+		return nil, err
+	}
+	return &kvSizeSampler{
+		cfg:           cfg,
+		table:         tbl,
+		dataStore:     dataStore,
+		dataFiles:     dataFiles,
+		logger:        logger,
+		fieldMappings: fieldMappings,
+		insertColumns: insertColumns,
+	}, nil
+}
+
+func validateKVSizeSampleConfig(cfg *KVSizeSampleConfig) error {
+	switch cfg.Format {
+	case DataFormatCSV, DataFormatSQL, DataFormatParquet:
+	default:
+		return exeerrors.ErrLoadDataUnsupportedFormat.GenWithStackByArgs(cfg.Format)
+	}
+	if len(cfg.LineFieldsInfo.FieldsEnclosedBy) > 0 &&
+		(strings.HasPrefix(cfg.LineFieldsInfo.FieldsEnclosedBy, cfg.LineFieldsInfo.FieldsTerminatedBy) ||
+			strings.HasPrefix(cfg.LineFieldsInfo.FieldsTerminatedBy, cfg.LineFieldsInfo.FieldsEnclosedBy)) {
+		return exeerrors.ErrLoadDataWrongFormatConfig.GenWithStackByArgs("FIELDS ENCLOSED BY and TERMINATED BY must not be prefix of each other")
+	}
+	return nil
+}
+
+func (s *kvSizeSampler) CreateColAssignSimpleExprs(
+	ctx expression.BuildContext,
+) (_ []expression.Expression, _ []contextutil.SQLWarn, retErr error) {
+	return createColAssignSimpleExprs(
+		s.cfg.ColumnAssignments,
+		ctx,
+		&s.colAssignMu,
+	)
+}
+
+func (s *kvSizeSampler) generateCSVConfig() *config.CSVConfig {
+	return generateCSVConfig(s.cfg.FieldNullDef, s.cfg.LineFieldsInfo, true, false)
+}
+
+func (s *kvSizeSampler) getParser(
+	ctx context.Context,
+	chunk *Chunk,
+) (mydump.Parser, error) {
+	fileMeta := chunk.toSourceFileMeta()
+	info := LoadDataReaderInfo{
+		Opener: func(ctx context.Context) (io.ReadSeekCloser, error) {
+			reader, err := mydump.OpenReader(ctx, &fileMeta, s.dataStore, compressedio.DecompressConfig{
+				ZStdDecodeConcurrency: 1,
+			})
+			if err != nil {
+				return nil, errors.Trace(err)
+			}
+			return reader, nil
+		},
+		Remote: &fileMeta,
+	}
+	parser, err := newLoadDataParser(
+		ctx,
+		s.logger,
+		s.cfg.Format,
+		s.cfg.SQLMode,
+		s.cfg.Charset,
+		s.generateCSVConfig(),
+		s.fieldMappings,
+		s.dataStore,
+		info,
+	)
+	if err != nil {
+		return nil, err
+	}
+	parserReady := false
+	defer func() {
+		if parserReady {
+			return
+		}
+		if err2 := parser.Close(); err2 != nil {
+			s.logger.Warn("close parser failed", zap.Error(err2))
+		}
+	}()
+	if chunk.Offset == 0 {
+		if err = HandleSkipNRows(parser, s.cfg.IgnoreLines); err != nil {
+			return nil, err
+		}
+		parser.SetRowID(chunk.PrevRowIDMax)
+	} else {
+		if err = parser.SetPos(chunk.Offset, chunk.PrevRowIDMax); err != nil {
+			return nil, err
+		}
+	}
+	parserReady = true
+	return parser, nil
+}
+
+func (s *kvSizeSampler) getKVEncoder(
+	logger *zap.Logger,
+	chunk *Chunk,
+	encTable table.Table,
+) (*TableKVEncoder, error) {
+	cfg := &encode.EncodingConfig{
+		SessionOptions: encode.SessionOptions{
+			SQLMode:        s.cfg.SQLMode,
+			Timestamp:      chunk.Timestamp,
+			SysVars:        s.cfg.ImportantSysVars,
+			AutoRandomSeed: chunk.PrevRowIDMax,
+		},
+		Path:   chunk.Path,
+		Table:  encTable,
+		Logger: log.Logger{Logger: logger.With(zap.String("path", chunk.Path))},
+	}
+	return newTableKVEncoderInner(cfg, s, s.fieldMappings, s.insertColumns)
+}
+
+func (s *kvSizeSampler) sample(
+	ctx context.Context,
+	ksCodec []byte,
+) (*SampledKVSizeResult, error) {
+	if len(s.dataFiles) == 0 {
+		return &SampledKVSizeResult{}, nil
+	}
+	perm := rand.Perm(len(s.dataFiles))
+	files := make([]*mydump.SourceFileMeta, min(len(s.dataFiles), maxSampleFileCount))
+>>>>>>> 22427786d41 (executor, lightning: preserve binary bytes during CSV import (#75242))
 	for i := range files {
 		files[i] = e.dataFiles[perm[i]]
 	}

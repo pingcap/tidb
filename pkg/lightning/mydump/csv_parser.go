@@ -57,7 +57,9 @@ type CSVParser struct {
 	escapedBy      string
 	unescapeRegexp *regexp.Regexp
 
-	charsetConvertor *CharsetConvertor
+	charsetConvertor     *CharsetConvertor
+	binaryColumns        []bool
+	resolveBinaryColumns func([]string) []bool
 	// These variables are used with IndexAnyByte to search a byte slice for the
 	// first index which some special character may appear.
 	// quoteByteSet is used inside quoted fields (so the first characters of
@@ -223,6 +225,23 @@ func (parser *CSVParser) unescapeString(input field) (unescaped string, isNull b
 		}
 	}
 	return
+}
+
+// SetBinaryColumns selects input fields whose unescaped bytes must be preserved.
+// Columns are in file order; unspecified fields and header names are decoded normally.
+func (parser *CSVParser) SetBinaryColumns(columns []bool) {
+	parser.binaryColumns = columns
+	parser.resolveBinaryColumns = nil
+}
+
+// SetBinaryColumnResolver selects binary fields once the normalized header is
+// available. For positional input it calls resolve immediately with nil.
+func (parser *CSVParser) SetBinaryColumnResolver(resolve func([]string) []bool) {
+	if parser.shouldParseHeader && parser.cfg.HeaderSchemaMatch {
+		parser.resolveBinaryColumns = resolve
+		return
+	}
+	parser.SetBinaryColumns(resolve(nil))
 }
 
 // csvToken is a type representing either a normal byte or some CSV-specific
@@ -640,7 +659,6 @@ func (parser *CSVParser) ReadRow() error {
 		if err != nil {
 			return errors.Trace(err)
 		}
-		parser.shouldParseHeader = false
 	}
 
 	parser.beginRowLenCheck()
@@ -673,6 +691,20 @@ func (parser *CSVParser) ReadRow() error {
 		}
 		if isNull {
 			row.Row[i].SetNull()
+		} else if i < len(parser.binaryColumns) && parser.binaryColumns[i] {
+			// Only unescape the source bytes again if decoding for NULL detection
+			// could have replaced invalid bytes.
+			if parser.charsetConvertor.precheck(f.content) {
+				unescaped = f.content
+				if len(parser.escapedBy) > 0 && strings.IndexByte(unescaped, parser.escapedBy[0]) >= 0 {
+					unescaped = parser.charsetConvertor.unescapeBinary(unescaped, parser.escapedBy[0])
+				} else if len(unescaped) < len(parser.recordBuffer)/8 {
+					// A small raw field can outlive the other fields. Don't let it
+					// pin the entire record when LOAD DATA discards the rest.
+					unescaped = strings.Clone(unescaped)
+				}
+			}
+			row.Row[i].SetString(unescaped, "binary")
 		} else {
 			row.Row[i].SetString(unescaped, "utf8mb4_bin")
 		}
@@ -689,6 +721,7 @@ func (parser *CSVParser) ReadColumns() error {
 	if err != nil {
 		return errors.Trace(err)
 	}
+	parser.shouldParseHeader = false
 	if !parser.cfg.HeaderSchemaMatch {
 		return nil
 	}
@@ -699,6 +732,9 @@ func (parser *CSVParser) ReadColumns() error {
 			return errors.Trace(err)
 		}
 		parser.columns = append(parser.columns, strings.ToLower(colNameStr))
+	}
+	if parser.resolveBinaryColumns != nil {
+		parser.SetBinaryColumns(parser.resolveBinaryColumns(parser.columns))
 	}
 	return nil
 }

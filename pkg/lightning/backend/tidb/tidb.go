@@ -39,7 +39,9 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/verification"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	parsertypes "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
@@ -251,6 +253,17 @@ func (b *targetInfoGetter) FetchRemoteTableModels(
 
 						ft := types.FieldType{}
 						ft.SetFlag(flag)
+						// CSV parsing needs to distinguish raw binary columns from text columns.
+						typeName := columnType
+						if end := strings.IndexAny(typeName, "( "); end >= 0 {
+							typeName = typeName[:end]
+						}
+						switch typeName {
+						case "binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob", "bit":
+							ft.SetType(parsertypes.StrToType(typeName))
+							ft.SetCharset(charset.CharsetBin)
+							ft.SetCollate(charset.CollationBin)
+						}
 						curTable.Columns = append(curTable.Columns, &model.ColumnInfo{
 							Name:                ast.NewCIStr(columnName),
 							Offset:              curColOffset,
