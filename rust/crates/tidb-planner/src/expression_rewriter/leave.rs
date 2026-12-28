@@ -1299,7 +1299,7 @@ fn rewrite_leaf_literal(
             let mut field_type = value.field_type.clone();
             if value.datum.is_null() {
                 field_type.del_flag(tidb_datatype::FieldTypeFlags::NOT_NULL);
-            } else {
+            } else if !value.system_variable {
                 field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
             }
             let datum = match &value.datum {

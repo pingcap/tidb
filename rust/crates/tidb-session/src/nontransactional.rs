@@ -1328,6 +1328,7 @@ fn value_expr(datum: &Datum, field_type: &FieldType) -> Option<Expr> {
         value: tidb_ast::ParamValue::new(tidb_expr::ValueExprDatum {
             datum: datum.clone(),
             field_type: field_type.clone(),
+            system_variable: false,
         }),
         restored: value_literal(datum, field_type)?.restore_with_flags(restore_flags()),
     }))

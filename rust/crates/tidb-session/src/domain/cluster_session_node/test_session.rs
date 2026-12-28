@@ -282,9 +282,9 @@ impl<'s> ClusterServerSession<'s> {
                 tidb_ast::DdlStmt::CreatePlacementPolicy(_)
                 | tidb_ast::DdlStmt::AlterPlacementPolicy(_)
                 | tidb_ast::DdlStmt::DropPlacementPolicy(_) => StmtOutput::Done(false),
-                _ => StmtOutput::Affected(self.node.ok_packet.affected_rows),
+                _ => StmtOutput::Affected(self.session.affected_rows()),
             },
-            _ => StmtOutput::Affected(self.node.ok_packet.affected_rows),
+            _ => StmtOutput::Affected(self.session.affected_rows()),
         }))
     }
 }

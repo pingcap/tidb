@@ -205,7 +205,7 @@ fn test_purge_materialized_view_log_disallow_explicit_transaction() {
 
 /// Go `sessionctx.LastExecuteDDL` after a statement: set by a DDL node
 /// (`session.go`), which the server's query metrics skip; this node's server
-/// keys that skip on `Stmt::Ddl` (`mysql_connection.rs`).
+/// keys that skip on `Stmt::Ddl` (`conn.rs`).
 fn last_execute_ddl(tk: &Session, sql: &str) -> bool {
     matches!(tk.parse(sql).unwrap(), tidb_ast::Stmt::Ddl(_))
 }

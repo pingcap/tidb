@@ -46,18 +46,16 @@ pub fn set_binary_charset(ft: &mut FieldType) {
 pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
     use tidb_ast::CastType;
     let ft = match cast_type {
-        // parser.y `"SIGNED" OptInteger`: TypeLonglong + CharsetBin/
-        // CollationBin/BinaryFlag.
-        CastType::Signed => {
+        // parser.y `"SIGNED" OptInteger` and `"UNSIGNED" OptInteger`:
+        // TypeLonglong + the binary charset/collation/flag, and UnsignedFlag.
+        CastType::Signed | CastType::Unsigned => {
             let mut ft = FieldType::new(FieldTypeCode::LongLong);
-            set_binary_charset(&mut ft);
-            ft
-        }
-        // parser.y `"UNSIGNED" OptInteger`: TypeLonglong +
-        // UnsignedFlag|BinaryFlag + the binary charset.
-        CastType::Unsigned => {
-            let mut ft = FieldType::new(FieldTypeCode::LongLong);
-            ft.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
+            let (flen, decimal) = ft.code().get_default_field_length_and_decimal_for_cast();
+            ft.set_flen(flen);
+            ft.set_decimal(decimal);
+            if matches!(cast_type, CastType::Unsigned) {
+                ft.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
+            }
             set_binary_charset(&mut ft);
             ft
         }

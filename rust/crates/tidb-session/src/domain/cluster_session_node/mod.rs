@@ -368,9 +368,6 @@ pub struct NodeConn {
     buffer: MutationBuffer,
     /// This connection's id, the registry's key.
     connection_id: u64,
-    /// Go `QueryCtx.AffectedRows` / `LastInsertID` of the last statement
-    /// Go `QueryCtx.ExecuteStmt` answered without a result set.
-    ok_packet: WriteOutcome,
     /// Go `LoadDataVarKey` / `LoadStatsVarKey`: the statement a LOCAL load
     /// parked until the connection brings the client's file.
     parked_local_infile: Option<ParkedLocalInfile>,
@@ -1684,17 +1681,6 @@ impl<'s> ClusterServerSession<'s> {
 /// Go `session.Session`'s reads of the last statement a server connection
 /// ran, which the driver's `QueryCtx` answers the wire with.
 impl Session {
-    /// Go `session.AffectedRows`: the OK packet's count.
-    pub fn affected_rows(&self) -> u64 {
-        self.node().ok_packet.affected_rows
-    }
-
-    /// Go `session.LastInsertID`: the OK packet's id, not `LAST_INSERT_ID()`
-    /// ([`Session::last_insert_id`]).
-    pub fn statement_last_insert_id(&self) -> u64 {
-        self.node().ok_packet.last_insert_id
-    }
-
     /// Go `ctx.Value(LoadDataVarKey)` / `ctx.Value(LoadStatsVarKey)`: the
     /// client-local path the last statement parked.
     pub fn local_infile_request(&self) -> Option<String> {
@@ -2058,9 +2044,6 @@ impl<'s> ClusterServerSession<'s> {
         if self.node.domain.is_none() && matches!(stmt, Stmt::Ddl(_)) {
             return Err(MysqlError::unknown("DDL is not supported in cross keyspace session"));
         }
-        // Go builds a fresh statement context per statement: the previous
-        // statement's counts and any file exchange it left unfinished end here.
-        self.node.ok_packet = WriteOutcome::default();
         self.node.txn.events_mut().begin_stmt();
         // Go `PrepareTxnCtx`'s `decideTxnMode`, before the statement plans.
         self.session.decide_autocommit_statement_txn_mode(stmt);
@@ -2203,7 +2186,7 @@ impl<'s> ClusterServerSession<'s> {
         match executed {
             Ok(outcome) => {
                 self.session.count_executed_statement();
-                self.node.ok_packet = outcome;
+                self.session.set_statement_outcome(outcome);
                 Ok(Executed::Done(outcome))
             }
             Err(error) => {
@@ -2234,7 +2217,8 @@ impl<'s> ClusterServerSession<'s> {
         let parked = self.node.parked_local_infile.take().ok_or_else(|| {
             MysqlError::unknown("statement did not request a client-local file")
         })?;
-        self.node.ok_packet = self.execute_local_infile_parsed(&parked.sql, &parked.stmt, &parked.path, &file)?;
+        let outcome = self.execute_local_infile_parsed(&parked.sql, &parked.stmt, &parked.path, &file)?;
+        self.session.set_statement_outcome(outcome);
         Ok(())
     }
 
@@ -2360,9 +2344,6 @@ impl<'s> ClusterServerSession<'s> {
         statement: &PreparedGeneral,
         values: &[tidb_param::PreparedValue],
     ) -> Result<GeneralExecuteOutcome<'s>, MysqlError> {
-        // Go builds a fresh statement context per statement, so the previous
-        // statement's counts (`session.AffectedRows`) end here.
-        self.node.ok_packet = WriteOutcome::default();
         self.node.txn.events_mut().begin_stmt();
         self.session.restore_statement_variables();
         self.session.reset_plan_cache_tracker();
@@ -2426,7 +2407,7 @@ impl<'s> ClusterServerSession<'s> {
                 self.session.routed_uncacheable_reason = None;
                 self.session.set_binary_prepared_execution(false);
                 if let Some(outcome) = result? {
-                    self.node.ok_packet = outcome;
+                    self.session.set_statement_outcome(outcome);
                     return Ok(GeneralExecuteOutcome::Write(outcome));
                 }
             }
@@ -2831,7 +2812,7 @@ impl<'s> ClusterServerSession<'s> {
             affected_rows,
             last_insert_id: self.session.statement_insert_id(),
         };
-        self.node.ok_packet = outcome;
+        self.session.set_statement_outcome(outcome);
         Ok(GeneralExecuteOutcome::Write(outcome))
     }
 
@@ -2952,7 +2933,6 @@ impl<'s> ClusterServerSession<'s> {
         path: &str,
         file: &std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
     ) -> Result<WriteOutcome, MysqlError> {
-        self.session.clear_statement_message();
         if matches!(stmt, Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::LoadData(_)))
         {
             // The load is an ordinary write over the client's file.
@@ -3030,8 +3010,8 @@ impl<'s> ClusterServerSession<'s> {
             let compile_started = tidb_goruntime::time::Instant::now();
             compile_simple_statement(sql);
             self.session.observe_compile_duration(compile_started.elapsed());
+            self.session.begin_routed_statement_warnings();
             self.session.begin_routed_statement_observation(sql, stmt);
-            self.session.clear_statement_message();
         }
         let result = self
             .control_transaction_parsed_inner(sql, stmt)
@@ -3166,7 +3146,6 @@ impl<'s> ClusterServerSession<'s> {
             self.session.start_statement_transaction_scope();
         }
         self.session.count_txn_statement(self.node.txn.explicit().is_none());
-        self.session.clear_statement_message();
         // No plan the previous statement compiled outlives it.
         self.session.clear_precompiled_statement();
         // A statement without a query result leaves no result field names.

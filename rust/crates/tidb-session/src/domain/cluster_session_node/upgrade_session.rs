@@ -76,7 +76,7 @@ impl UpgradeSession for BootstrapSession<'_> {
 
     fn affected_rows(&mut self) -> Result<u64, MysqlError> {
         cluster_stats_session(&*self.context)
-            .with_session(|session| Ok(session.node.ok_packet.affected_rows))
+            .with_session(|session| Ok(session.session.affected_rows()))
             .map_err(|error| MysqlError::unknown(error.to_string()))
     }
 

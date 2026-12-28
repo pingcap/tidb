@@ -5530,3 +5530,71 @@ fn a_statement_that_does_not_compile_is_measured_as_general() {
         }
     }
 }
+
+/// Every command but the connection's own, packet by packet, as Go answers
+/// it (`difftests/compare-packets.py --record`): the terminators and their
+/// warning counts under both EOF protocols, cursors, several statements in
+/// one text, result character sets, malformed commands, a client's file, the
+/// counts and the message each statement leaves, and column definitions.
+#[test]
+fn packets_match_go() {
+    fn bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len()).step_by(2).map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap()).collect()
+    }
+    let store = users();
+    let node = node_over(&store);
+    let mut different = Vec::new();
+    for case in include_str!("../testdata/command_packets_go.txt").split("case ").skip(1) {
+        let (head, exchanges) = case.split_once('\n').unwrap();
+        let (name, capabilities) = head.split_once(' ').unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (worker_node, worker_store) = (Arc::clone(&node), store.clone());
+        let worker = std::thread::spawn(move || {
+            let (stream, peer_addr) = listener.accept().unwrap();
+            serve_mysql_connection(
+                stream,
+                peer_addr,
+                ConnectionCancellation::default(),
+                worker_node.factory().as_ref(),
+                &worker_store,
+                &Arc::new(ConnectionTracker::default()),
+                DEFAULT_MAX_ALLOWED_PACKET,
+            )
+            .unwrap()
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+        let mut reader = PacketReader::new(client.try_clone().unwrap());
+        let salt = handshake_salt(&reader.read_packet().unwrap());
+        let mut login = capabilities.parse::<u32>().unwrap().to_le_bytes().to_vec();
+        login.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
+        login.push(46);
+        login.extend_from_slice(&[0; 23]);
+        login.extend_from_slice(b"alice\0\x14");
+        login.extend_from_slice(&native_response(b"secret", &salt));
+        login.extend_from_slice(b"test\0mysql_native_password\0");
+        write_packet(&mut client, 1, &login);
+        reader.set_sequence(2);
+        assert_eq!(reader.read_packet().unwrap()[0], 0, "{name}: login");
+        let mut command = String::new();
+        for line in exchanges.lines() {
+            let mut words = line.split(' ');
+            let (side, sequence) = (words.next().unwrap(), words.next().unwrap().parse::<u8>().unwrap());
+            let packet = bytes(words.next().unwrap_or_default());
+            if side == ">" {
+                command = packet.escape_ascii().to_string();
+                write_packet(&mut client, sequence, &packet);
+                continue;
+            }
+            reader.set_sequence(sequence);
+            let answer = reader.read_packet().unwrap_or_else(|error| panic!("{name}: {command}: {error}"));
+            if answer != packet {
+                different.push(format!("{name}: {command}\n  go   {}\n  rust {}", packet.escape_ascii(), answer.escape_ascii()));
+            }
+        }
+        write_packet(&mut client, 0, &[0x01]);
+        assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit, "{name}");
+    }
+    assert!(different.is_empty(), "{} packets differ:\n{}", different.len(), different.join("\n"));
+}

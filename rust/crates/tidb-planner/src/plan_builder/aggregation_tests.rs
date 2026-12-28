@@ -1816,6 +1816,7 @@ fn test_get_insert_col_expr_deep_copies_value_expr_field_type() {
     insert.rows[0][0] = tidb_expr::ValueExprDatum {
         datum: Datum::Int(1),
         field_type,
+        system_variable: false,
     }.into_expr();
     let mut builder = harness.builder();
     let PhysicalPlan::Dml(mut plan) = builder.build_insert(

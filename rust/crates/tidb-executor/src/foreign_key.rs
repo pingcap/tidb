@@ -1167,6 +1167,7 @@ fn value_expr(datum: Datum, field_type: &FieldType) -> tidb_ast::Expr {
     tidb_expr::ValueExprDatum {
         datum,
         field_type: field_type.clone(),
+        system_variable: false,
     }
     .into_expr()
 }

@@ -175,7 +175,7 @@ impl QuerySession for Session {
     }
 
     fn last_insert_id(&self) -> u64 {
-        self.statement_last_insert_id()
+        self.statement_insert_id()
     }
 
     fn take_local_infile_request(&mut self) -> Option<String> {

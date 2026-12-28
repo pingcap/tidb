@@ -24,6 +24,9 @@ pub struct ValueExprDatum {
     pub datum: Datum,
     /// Go `ValueExpr.Type`.
     pub field_type: FieldType,
+    /// The value of a system variable, for which Go builds a constant and no
+    /// `ValueExpr`: the constant does not say that it is not NULL.
+    pub system_variable: bool,
 }
 
 impl ValueExprDatum {

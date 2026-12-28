@@ -42,7 +42,7 @@ impl<'a> StatementStatus<'a> {
         Self {
             warnings: session.wire_warning_count(),
             status: crate::domain::wire_status::session_status(session),
-            affected_rows: session.statement_affected_rows(),
+            affected_rows: session.affected_rows(),
             last_insert_id: session.statement_insert_id(),
             info: session.statement_message().as_bytes(),
         }

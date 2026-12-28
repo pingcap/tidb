@@ -4906,7 +4906,7 @@ fn run_load_data_cases(cases: &[(&str, &str, &[u8], &str, &str)], connection_id:
                     }
                     Ok(tidb_executor::ddl_exec::WriteOutcome {
                         affected_rows: session.affected_rows(),
-                        last_insert_id: session.statement_last_insert_id(),
+                        last_insert_id: session.statement_insert_id(),
                     })
                 })();
                 let actual = match outcome {

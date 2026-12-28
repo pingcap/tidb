@@ -288,7 +288,6 @@ impl DomainSessions for Domain {
             }),
             buffer: buffer.clone(),
             connection_id: connection_id,
-            ok_packet: WriteOutcome::default(),
             parked_local_infile: None,
             new_txn_in_stmt: None,
             store: None,
@@ -1060,7 +1059,7 @@ impl tidb_syssession::SessionContext for ClusterStatsSessionContext {
 impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext {
     /// Go `StatementContext.AffectedRows()`: the last statement's OK-packet count.
     fn affected_rows(&self) -> u64 {
-        self.with_session(|session| Ok(session.node.ok_packet.affected_rows))
+        self.with_session(|session| Ok(session.session.affected_rows()))
             .unwrap_or(0)
     }
 

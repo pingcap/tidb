@@ -2552,8 +2552,9 @@ impl Session {
         &self.retry_info
     }
 
-    /// The id the last statement allocated, which the OK packet reports and
-    /// which is 0 when the statement allocated nothing.
+    /// Go `session.LastInsertID`: the id the last statement allocated, which
+    /// the OK packet reports and which is 0 when the statement allocated
+    /// nothing. `LAST_INSERT_ID()` is [`Session::last_insert_id`].
     #[must_use]
     pub fn statement_insert_id(&self) -> u64 {
         self.vars.statement_insert_id
@@ -2565,23 +2566,21 @@ impl Session {
         &self.statement_message
     }
 
-    /// The affected rows a result-set statement's terminal OK packet reports
-    /// (Go `cc.ctx.AffectedRows()` in `writeEOF`).
+    /// Go `session.AffectedRows`.
     #[must_use]
-    pub fn statement_affected_rows(&self) -> u64 {
+    pub fn affected_rows(&self) -> u64 {
         self.statement_affected_rows
     }
 
-    /// Clears the statement info for command paths that do not enter the
-    /// normal executor lifecycle (for example `SET` and routed DDL).
+    /// What a statement that ran outside the ordinary executors affected.
+    pub(crate) fn set_statement_outcome(&mut self, outcome: tidb_executor::ddl_exec::WriteOutcome) {
+        self.statement_affected_rows = outcome.affected_rows;
+        self.vars.statement_insert_id = outcome.last_insert_id;
+    }
+
     /// Go `StatementContext.SetMessage`: the OK packet's info for this statement.
     pub(crate) fn set_statement_message(&mut self, message: String) {
         self.statement_message = message;
-    }
-
-    /// Clears the statement's info message (Go `StmtCtx.SetMessage("")`).
-    pub fn clear_statement_message(&mut self) {
-        self.statement_message.clear();
     }
 
     /// Install the domain notification owner; it survives scratch globals used by SET.
@@ -3337,6 +3336,8 @@ impl Session {
         }
         self.reset_for_retry();
         if std::mem::take(&mut self.retrying_statement) {
+            self.statement_message.clear();
+            self.statement_affected_rows = 0;
             return Ok(());
         }
         self.mdl_tables_recorded_by_plan_cache = false;
@@ -3468,8 +3469,6 @@ impl Session {
         self.hints_from_cached_plan = false;
         self.statement_kind = StatementKind::Other;
         self.vars.in_set_session_states_stmt = false;
-        self.statement_message.clear();
-        self.statement_affected_rows = 0;
         *self
             .published_last_insert_id
             .write() = None;

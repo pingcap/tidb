@@ -575,6 +575,7 @@ impl Session {
         // parser's own warnings for it, which the statement must keep.
         if !std::mem::take(&mut self.statement_boundary_open) {
             self.reset_plan_cache_tracker();
+            self.reset_statement_outcome();
             self.snapshot_previous_warning_counts();
             self.warnings.clear();
             self.in_show_warning = false;
@@ -606,6 +607,7 @@ impl Session {
             // retained authority delays Drop beyond the statement boundary.
             previous.statement_memory().finish_statement();
         }
+        self.reset_statement_outcome();
         self.snapshot_previous_warning_counts();
         self.warnings.clear();
         self.in_show_warning = false;
@@ -672,6 +674,7 @@ impl Session {
             self.in_show_warning = false;
             return;
         }
+        self.reset_statement_outcome();
         self.set_previous_warning_counts(&previous);
         // go `clientConn.handleLoadData`: a LOCAL load without the client
         // capability refuses BEFORE any statement context reset, so the
@@ -696,6 +699,14 @@ impl Session {
         if self.in_show_warning {
             self.warnings = previous;
         }
+    }
+
+    /// Go `ResetContextOfStmt`: the new `StmtCtx` has affected nothing and
+    /// says nothing.
+    fn reset_statement_outcome(&mut self) {
+        self.statement_message.clear();
+        self.statement_affected_rows = 0;
+        self.vars.statement_insert_id = 0;
     }
 
     /// Restores the preceding SET_VAR overlay at Go's ResetContextOfStmt
