@@ -787,6 +787,49 @@ func TestInternalUserAdminAPIMTLS(t *testing.T) {
 		require.Equal(t, http.StatusNoContent, resp2.StatusCode)
 	})
 
+	t.Run("delete lock contention returns conflict and canceled context returns internal error", func(t *testing.T) {
+		ts, client, db := startUserAdminMTLSServer(t)
+		_, err := db.Exec("CREATE USER 'lock_error_target'@'%' IDENTIFIED BY 'Passw0rd!'")
+		require.NoError(t, err)
+
+		// Hold the internal lock row in an uncommitted pessimistic transaction so DELETE times out with 409 Conflict.
+		conn, err := db.Conn(context.Background())
+		require.NoError(t, err)
+		defer func() {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+			require.NoError(t, conn.Close())
+		}()
+		_, err = conn.ExecContext(context.Background(), "BEGIN PESSIMISTIC")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(context.Background(), "INSERT INTO mysql.tidb (VARIABLE_NAME, VARIABLE_VALUE) VALUES ('tidb_status_api_user_admin_delete', '')")
+		require.NoError(t, err)
+
+		req, err := http.NewRequest(http.MethodDelete, ts.StatusURL("/internal/v1/users/lock_error_target"), nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, http.StatusConflict, resp.StatusCode)
+
+		_, err = conn.ExecContext(context.Background(), "ROLLBACK")
+		require.NoError(t, err)
+
+		// Non-contention errors (such as a canceled context) return 500 Internal Server Error.
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		h := handler.NewUserDeleteHandler(ts.store, config.GetGlobalConfig())
+		canceledReq := httptest.NewRequest(http.MethodDelete, "/internal/v1/users/lock_error_target", nil).WithContext(canceledCtx)
+		canceledReq = mux.SetURLVars(canceledReq, map[string]string{"username": "lock_error_target"})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, canceledReq)
+		require.Equal(t, http.StatusInternalServerError, rec.Code)
+
+		var remaining int
+		require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM mysql.user WHERE User = 'lock_error_target' AND Host = '%'").Scan(&remaining))
+		require.Equal(t, 1, remaining)
+	})
+
 	t.Run("only default host is managed", func(t *testing.T) {
 		ts, client, db := startUserAdminMTLSServer(t)
 		_, err := db.Exec("CREATE USER 'hostscope'@'127.0.0.1' IDENTIFIED BY 'LocalPassw0rd!'")
