@@ -697,10 +697,6 @@ pub struct Session {
     warnings: Vec<SqlWarn>,
     /// Go `handleQuery`'s `parserWarns` of the running multi-statement text.
     multi_statements: warnings::MultiStatements,
-    /// Why Go's prepared plan cache refused the running EXECUTE (`hint_only`
-    /// without `use_plan_cache()`, or an `ignore_plan_cache()` hint),
-    /// reported after the uncached statement's boundary.
-    pending_plan_cache_refusal: Option<&'static str>,
     /// The statement's plan is a cached one, whose hints were parsed when it
     /// was built (Go `PlanCacheValue.StmtHints`).
     hints_from_cached_plan: bool,
@@ -1278,7 +1274,6 @@ impl Session {
             statement_retargets_txn_resource_group: false,
             warnings: Vec::new(),
             multi_statements: warnings::MultiStatements::default(),
-            pending_plan_cache_refusal: None,
             hints_from_cached_plan: false,
             in_show_warning: false,
             advisory_locks: tidb_sessionctx::advisory_lock_state::AdvisoryLockSession::default(),
@@ -2744,37 +2739,6 @@ impl Session {
     ) -> Result<StmtOutput, DriverError> {
         self.run_with_columns_using(sql, false, move |session| {
             session.execute_statement_owned(stmt, sql)
-        })
-        .map(|(output, _)| output)
-    }
-
-    /// Runs an owned bound statement while reusing the prepared SQL text.
-    /// Binary-protocol callers already have both values, so restoring the AST
-    /// merely to obtain text would add work to every execute.
-    pub fn run_parsed_bound_owned_for(
-        &mut self,
-        bound: tidb_ast::Stmt,
-        prepared: &PreparedAst,
-    ) -> Result<StmtOutput, DriverError> {
-        self.run_parsed_bound_owned_with_requests(
-            bound,
-            prepared.sql(),
-            prepared.privilege_requests(),
-            prepared.uncacheable_reason(),
-        )
-    }
-
-    /// [`Self::run_parsed_bound_owned_for`] with the retained definition's
-    /// pieces already in hand (the text `EXECUTE` path keeps its own).
-    pub(crate) fn run_parsed_bound_owned_with_requests(
-        &mut self,
-        bound: tidb_ast::Stmt,
-        sql: &str,
-        privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
-        uncacheable_reason: Option<&str>,
-    ) -> Result<StmtOutput, DriverError> {
-        self.run_with_columns_using(sql, false, move |session| {
-            session.execute_statement_parsed(bound, sql, privilege_requests, uncacheable_reason)
         })
         .map(|(output, _)| output)
     }

@@ -1979,7 +1979,7 @@ fn session_plan_cache_eviction_does_not_destroy_an_open_execution() {
         .unwrap();
     session.bind_committed_snapshot().unwrap();
     let output = session
-        .execute_prepared_record_set_for(&execution, &prepared)
+        .open_cached_for_test(&execution, &prepared)
         .unwrap();
     let crate::StmtOutput::Rows { rows, .. } = crate::tests_support::collect_record_set(output)
     else {
@@ -2107,12 +2107,12 @@ fn instance_cache_bindings_do_not_invalidate_another_sessions_open_execution() {
     first.bind_committed_snapshot().unwrap();
     let first_rows = crate::tests_support::collect_record_set(
         first
-            .execute_prepared_record_set_for(&first_bound, &a)
+            .open_cached_for_test(&first_bound, &a)
             .unwrap(),
     );
     peer.bind_committed_snapshot().unwrap();
     let peer_rows = crate::tests_support::collect_record_set(
-        peer.execute_prepared_record_set_for(&peer_bound, &b)
+        peer.open_cached_for_test(&peer_bound, &b)
             .unwrap(),
     );
     for (rows, expected) in [(first_rows, 10), (peer_rows, 20)] {
@@ -3819,5 +3819,18 @@ fn a_plan_chosen_by_a_parameters_value_names_why_it_is_not_cached() {
             [["Warning", "1105", &format!("skip prepared plan-cache: {reason}")]],
             "{query} using {value}"
         );
+    }
+}
+
+impl Session {
+    /// Opens `execution`, a plan the cache answered for `prepared`.
+    fn open_cached_for_test<'a>(
+        &'a mut self,
+        execution: &tidb_executor::PlanCacheExecution,
+        prepared: &crate::PreparedAst,
+    ) -> Result<crate::StatementExecution<'a>, crate::DriverError> {
+        self.begin_statement_execution(prepared.sql())?;
+        let result = self.open_cached_prepared_select(execution, prepared);
+        Ok(self.return_opened_record_set(result)?.attach(self))
     }
 }

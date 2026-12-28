@@ -1109,45 +1109,6 @@ impl Session {
         self.execute_parsed_statement(sql, stmt, None)
     }
 
-    /// Executes a statement tree already parsed and bound by the prepared
-    /// protocol path.  The surrounding session lifecycle is still applied by
-    /// `run_with_columns_using`; this seam only avoids reparsing the SQL text.
-    pub(crate) fn execute_statement_parsed(
-        &mut self,
-        stmt: Stmt,
-        sql: &str,
-        privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
-        uncacheable_reason: Option<&str>,
-    ) -> Result<StmtOutput, DriverError> {
-        self.execute_prepared_ast(sql, stmt, privilege_requests, uncacheable_reason)
-    }
-
-    /// `privilege_requests` are the ones PREPARE derived for this statement
-    /// (Go `PlanCacheStmt.VisitInfos`, checked by `checkPreparedPriv`).
-    pub(crate) fn execute_prepared_ast(
-        &mut self,
-        sql: &str,
-        stmt: Stmt,
-        privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
-        uncacheable_reason: Option<&str>,
-    ) -> Result<StmtOutput, DriverError> {
-        match self.prepare_bound_execution(sql, stmt, privilege_requests, uncacheable_reason) {
-            Ok(pending) => pending.collect(self),
-            Err(error) => {
-                // A statement that fails at plan time produced no record set,
-                // so the record-set drain never runs: the fold's diagnostics
-                // must still reach the statement's warning list beside the
-                // error (go's FORMAT('x', 'y') keeps both coercion warnings
-                // beside the 1582, and the error itself stays out of the
-                // buffer on the read door).
-                for warning in tidb_context::fold_warnings::take_fold_warnings() {
-                    self.append_sql_warning(warning);
-                }
-                Err(error)
-            }
-        }
-    }
-
     /// Go `PlanCacheTracker.warnSkipPlanCache` for a prepared execution:
     /// the statement's unqualified reason (the first one recorded) and the
     /// `skip prepared plan-cache: <reason>` warning.
@@ -1176,11 +1137,8 @@ impl Session {
     ) -> Result<PendingExecution, DriverError> {
         let parameters = tidb_executor::bound_parameter_values(&stmt)?;
         self.begin_prepared_statement_boundary(&stmt, parameters);
-        if let Some(reason) = self.pending_plan_cache_refusal.take() {
-            self.warn_skip_prepared_plan_cache(reason);
-        }
-        // Go `GetPlanFromPlanCache` warns of the reason PREPARE recorded on
-        // every EXECUTE.
+        // Go `GetPlanFromPlanCache` warns on every EXECUTE, of the reason
+        // PREPARE recorded or of this EXECUTE's own.
         if let Some(reason) = uncacheable_reason {
             self.warn_skip_prepared_plan_cache(reason);
         }
@@ -1193,55 +1151,26 @@ impl Session {
         )
     }
 
-    /// Opens a bound PREPARE tree for a front end that owns session teardown.
-    pub fn open_bound_record_set_for(
-        &mut self,
-        stmt: Stmt,
-        prepared: &crate::PreparedAst,
-    ) -> Result<crate::OpenedStatement, DriverError> {
-        self.begin_statement_execution(prepared.sql())?;
-        let result =
-            self.prepare_bound_execution(prepared.sql(), stmt, prepared.privilege_requests(), prepared.uncacheable_reason());
-        self.return_opened_record_set(result)
-    }
-
-    /// Opens the retained prepared plan without collecting its query results.
-    pub fn execute_prepared_record_set_for<'a>(
-        &'a mut self,
-        execution: &tidb_executor::PlanCacheExecution,
-        prepared: &crate::PreparedAst,
-    ) -> Result<crate::StatementExecution<'a>, DriverError> {
-        Ok(self
-            .open_prepared_record_set_for(execution, prepared)?
-            .attach(self))
-    }
-
-    /// Opens a cached SELECT for a front end that owns session teardown.
-    pub fn open_prepared_record_set_for(
-        &mut self,
-        execution: &tidb_executor::PlanCacheExecution,
-        prepared: &crate::PreparedAst,
-    ) -> Result<crate::OpenedStatement, DriverError> {
-        self.begin_statement_execution(prepared.sql())?;
-        self.observe_statement_node_retained(prepared.statement(), true, Some(prepared.shared_statement()));
-        let result = self.open_cached_prepared_select(execution, prepared)?;
-        let result = match result {
-            Some(result) => Ok(result),
-            None => self.prepare_cached_select_execution(
-                execution,
-                prepared.sql(),
-                prepared.privilege_requests(),
-            ),
-        };
-        self.return_opened_record_set(result)
-    }
-
     /// Opens a cache-rebuilt SELECT without re-running the ordinary
     /// preprocess/planner funnel. Go's plan-cache hit returns the rebuilt
     /// physical tree directly to executor construction; the old Rust path fed
     /// that tree back through prepare_parsed_statement, which made every
     /// prepared SELECT pay the full compile cost again.
-    fn open_cached_prepared_select(
+    ///
+    /// A cached plan that is not the statement's any more takes the funnel.
+    pub(crate) fn open_cached_prepared_select(
+        &mut self,
+        execution: &tidb_executor::PlanCacheExecution,
+        prepared: &crate::PreparedAst,
+    ) -> Result<PendingExecution, DriverError> {
+        self.observe_statement_node_retained(prepared.statement(), true, Some(prepared.shared_statement()));
+        match self.open_cached_select_plan(execution, prepared)? {
+            Some(opened) => Ok(opened),
+            None => self.prepare_cached_select_execution(execution, prepared.sql(), prepared.privilege_requests()),
+        }
+    }
+
+    fn open_cached_select_plan(
         &mut self,
         execution: &tidb_executor::PlanCacheExecution,
         prepared: &crate::PreparedAst,
@@ -1254,7 +1183,7 @@ impl Session {
         self.active_resource_group.clone_from(&self.vars.resource_group);
         self.statement_retargets_txn_resource_group = false;
         self.publish_statement_resource_group();
-        self.begin_cached_prepared_query_boundary();
+        self.begin_cached_prepared_query_boundary(parameters.clone());
         self.append_planning_warnings(execution.take_planning_warnings());
         self.stmt_ctx_shared.set_short_point_get(false);
         // Checked once the cached plan opens: a plan that falls back (a stale
@@ -1276,9 +1205,13 @@ impl Session {
             self.statement_read_only = statement.is_read_only(true);
             // With autocommit off the read joins a transaction.
             self.begin_implicit_transaction()?;
-            // Go `GetPlanFromPlanCache` step 3: a table changed since the
-            // transaction began makes the cached plan stale, which replans.
-            if self.in_transaction() && self.record_mdl_related_table_names(execution.plan().table_names(), statement.is_read_only(true))? {
+            // Go `GetPlanFromPlanCache` step 3, unless the EXECUTE took it in
+            // its transaction already: a table changed since the transaction
+            // began makes the cached plan stale, which replans.
+            if self.in_transaction()
+                && !std::mem::take(&mut self.mdl_tables_recorded_by_plan_cache)
+                && self.record_mdl_related_table_names(execution.plan().table_names(), statement.is_read_only(true))?
+            {
                 return Ok(None);
             }
             let current_db = self.statement_db();
@@ -1379,54 +1312,6 @@ impl Session {
             self.append_sql_warning(warning);
         }
         failure.error
-    }
-
-    /// [`Self::fail_generate_new_plan`] for a binary EXECUTE that opens a
-    /// record set, whose statement lifecycle opens here.
-    pub fn open_failed_generate_new_plan_for(
-        &mut self,
-        statement: &Stmt,
-        parameters: &[tidb_datatype::Datum],
-        failure: tidb_executor::compiler::GenerateNewPlanError,
-        prepared: &crate::PreparedAst,
-    ) -> Result<crate::OpenedStatement, DriverError> {
-        self.begin_statement_execution(prepared.sql())?;
-        let error = self.fail_generate_new_plan(statement, parameters, failure);
-        self.return_opened_record_set(Err(error))
-    }
-
-    /// [`Self::fail_generate_new_plan`] for a binary EXECUTE of a write,
-    /// whose statement lifecycle opens here.
-    pub fn run_failed_generate_new_plan_for(
-        &mut self,
-        statement: &Stmt,
-        parameters: &[tidb_datatype::Datum],
-        failure: tidb_executor::compiler::GenerateNewPlanError,
-        prepared: &crate::PreparedAst,
-    ) -> Result<StmtOutput, DriverError> {
-        self.run_with_columns_using(prepared.sql(), false, |session| {
-            Err(session.fail_generate_new_plan(statement, parameters, failure))
-        })
-        .map(|(output, _)| output)
-    }
-
-    /// Runs a cached prepared DML for the definition PREPARE retained (see
-    /// [`Self::execute_prepared_select_for`]): a binary EXECUTE, whose
-    /// statement lifecycle opens here (Go `ExecutePreparedStmt` reaching
-    /// `ExecuteStmt`'s `ResetContextOfStmt`).
-    pub fn execute_cached_prepared_dml_for(
-        &mut self,
-        execution: &tidb_executor::PlanCacheExecution,
-        prepared: &crate::PreparedAst,
-    ) -> Result<StmtOutput, DriverError> {
-        self.run_with_columns_using(prepared.sql(), false, |session| {
-            session.execute_cached_prepared_dml(
-                execution,
-                prepared.sql(),
-                prepared.privilege_requests(),
-            )
-        })
-        .map(|(output, _)| output)
     }
 
     /// Executes a bound prepared DML statement through the ordinary statement

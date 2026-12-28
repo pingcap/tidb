@@ -941,7 +941,9 @@ impl Session {
     /// [`Self::observe_statement_node_retained`]).
     fn begin_routed_statement_observation_retained(&mut self, sql: &str, stmt: &Stmt, retained: Option<&Arc<Stmt>>) {
         self.begin_statement_observation(sql);
-        self.observe_statement_node_retained(stmt, self.binary_prepared_execution, retained);
+        // Go `inheritContextFromExecuteStmt`: an EXECUTE's body is prepared,
+        // whichever protocol carried it.
+        self.observe_statement_node_retained(stmt, self.binary_prepared_execution || self.in_prepare, retained);
         // The outer routed execution owns one LazyTxn.onStmtStart, including
         // transaction control and SET. Its inner executor only republishes.
         if self.routed_statement_observation_depth == 0 {

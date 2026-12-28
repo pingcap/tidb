@@ -107,9 +107,6 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
 /// Go `SessionVars.PreparedStmts` / `PreparedStmtNameToID`.
     fn prepared_statements_mut(&mut self) -> &mut crate::compiler::prepared::PreparedStore;
 
-    /// Go `StmtCtx`'s pending plan-cache refusal, reported at EXECUTE.
-    fn pending_plan_cache_refusal_mut(&mut self) -> &mut Option<&'static str>;
-
     /// [`Self::with_catalog_retrieving`] over any way of running the
     /// statement, such as a staged catalog for a write.
     fn retrieving_memory_tables<T>(&mut self, ctx: &crate::StmtContext, run: impl FnMut(&mut Self) -> Result<T, DriverError>, ) -> Result<T, DriverError>;

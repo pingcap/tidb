@@ -1,0 +1,19 @@
+## a_text_execute_is_summarized_as_prepared
+create table t (a int primary key, b int)
+insert into t values (1, 1)
+set global tidb_enable_stmt_summary = 0
+set global tidb_enable_stmt_summary = 1
+prepare s1 from 'analyze table t'
+execute s1
+prepare s2 from 'create table if not exists v (a int)'
+execute s2
+prepare s3 from 'truncate table t'
+execute s3
+prepare s4 from 'select * from t where a > ?'
+set @a = 1
+execute s4 using @a
+=> RS 
+prepare s6 from 'use test'
+execute s6
+select query_sample_text, prepared, digest_text, stmt_type, plan_in_cache from information_schema.statements_summary order by query_sample_text
+=> RS SET @@GLOBAL.`tidb_enable_stmt_summary`=1|0|set global `tidb_enable_stmt_summary` = ?|Set|0;SET @`a`=1|0|set @a = ?|Set|0;analyze table t|1|analyze table `t`|AnalyzeTable|0;create table if not exists v (a int)|1|create table if not exists `v` ( `a` int )|CreateTable|0;select * from t where a > ? [arguments: 1]|1|select * from `t` where `a` > ?|Select|0;truncate table t|1|truncate table `t`|TruncateTable|0;use test|1|use `test`|Use|0

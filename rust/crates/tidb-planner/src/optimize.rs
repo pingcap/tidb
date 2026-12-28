@@ -1537,24 +1537,6 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         catalog: &'a tidb_infoschema::SessionExtendedInfoSchema,
     ) -> Box<dyn PlanningHooks + 'a>;
 
-    /// Execute-time prepared-cache policy from Go `GetPlanFromPlanCache`.
-    /// The explicit statement hint and `hint_only` strategy are evaluated for
-    /// every EXECUTE because the strategy may change after PREPARE.
-    #[must_use]
-    fn prepared_plan_cache_allowed_for_statement(&self, statement: &Stmt) -> bool {
-        if !self.get_session_vars().enable_prepared_plan_cache() {
-            return false;
-        }
-        let hints = self.parse_statement_hints_without_catalog(
-            statement,
-            self.get_session_vars().current_db.as_str(),
-        );
-        if hints.ignore_plan_cache {
-            return false;
-        }
-        !self.get_session_vars().plan_cache_strategy_is_hint_only() || hints.use_plan_cache
-    }
-
     /// Why Go's prepared plan cache refuses this EXECUTE, as its warning
     /// names it: the `hint_only` strategy without `use_plan_cache()`
     /// (`GetPlanFromPlanCache`), or an `ignore_plan_cache()` hint from the

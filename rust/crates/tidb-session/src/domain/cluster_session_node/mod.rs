@@ -165,7 +165,6 @@
 //! [`StatementSnapshot`]: tidb_store_driver_txn::cluster_table_storage::StatementSnapshot
 //! [`SessionTransaction`]: tidb_store_driver_txn::cluster_table_storage::SessionTransaction
 
-use tidb_planner::optimize::PlanCacheContext as _;
 use tidb_executor::ddl_exec::TemporaryTableDdlExec;
 use crate::statement_lifecycle::CatalogFollowing as _;
 use crate::store_session::StoreTxnOps;

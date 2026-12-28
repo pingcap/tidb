@@ -212,14 +212,16 @@ pub(super) fn answer(tk: &mut Session, sql: &str) -> String {
     rows.join(";").replace('\n', "\\n")
 }
 
-/// `text` with the digits after each `ts: ` replaced by `N`.
+/// `text` with the digits after each `ts: ` replaced by `N` (`arguments: ` is
+/// another word).
 fn mask_timestamps(text: &str) -> String {
     let mut parts = text.split("ts: ");
     let mut masked = parts.next().unwrap_or_default().to_owned();
     for part in parts {
         let rest = part.trim_start_matches(|c: char| c.is_ascii_digit());
-        masked.push_str(if rest.len() < part.len() { "ts: N" } else { "ts: " });
-        masked.push_str(rest);
+        let timestamp = !masked.ends_with(|c: char| c.is_ascii_alphabetic()) && rest.len() < part.len();
+        masked.push_str(if timestamp { "ts: N" } else { "ts: " });
+        masked.push_str(if timestamp { rest } else { part });
     }
     masked
 }

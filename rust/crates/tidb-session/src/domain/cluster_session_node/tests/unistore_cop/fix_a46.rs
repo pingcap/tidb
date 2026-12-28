@@ -14,6 +14,7 @@
 
 //! Go runs `COM_QUERY` and `COM_STMT_EXECUTE` through one `ExecuteStmt`, so a
 //! statement leaves the same session behind whichever protocol carried it.
+//! `testdata/fix_a46_go.txt` holds Go's answers.
 
 use super::sql_kit::*;
 use crate::Session;
@@ -182,4 +183,127 @@ fn a_prepared_read_with_autocommit_off_keeps_its_snapshot() {
         assert_ne!(read(&mut reader), before, "{sql}");
         reader.run("set autocommit = 1").unwrap();
     }
+}
+
+/// What an EXECUTE of `sql` with `values` answers, by the protocol it came
+/// through, once `between` has run.
+fn execute_answers(sql: &str, values: &[&str], between: &[&str], binary: bool) -> Vec<String> {
+    let stack = super::cop_backed_stack().0;
+    let mut session = session(&stack, 1973);
+    exec_all(&mut session, &TABLES);
+    session.run("set tidb_enable_noop_functions = 'warn'").unwrap();
+    // The statement summary is the process's: this forgets the last case's.
+    session.run("set global tidb_enable_stmt_summary = 0").unwrap();
+    session.run("set global tidb_enable_stmt_summary = 1").unwrap();
+    let prepared = session.node_conn().prepare_general(sql).expect(sql);
+    session.run(&format!("prepare st from '{}'", sql.replace('\'', "''"))).expect(sql);
+    let names = (0..values.len()).map(|index| format!("@p{index}")).collect::<Vec<_>>();
+    for (name, value) in names.iter().zip(values) {
+        session.run(&format!("set {name} = {value}")).unwrap();
+    }
+    let params = values
+        .iter()
+        .map(|value| match value.trim_matches('\'') {
+            text if text.len() != value.len() => tidb_param::PreparedValue::String(text.as_bytes().to_vec()),
+            "null" => tidb_param::PreparedValue::Null,
+            number => tidb_param::PreparedValue::SignedLongLong(number.parse().unwrap()),
+        })
+        .collect::<Vec<_>>();
+    let using = if names.is_empty() { String::new() } else { format!(" using {}", names.join(", ")) };
+    let mut answers = Vec::new();
+    for round in 0..4 {
+        if round == 2 {
+            exec_all(&mut session, between);
+        }
+        let answer = if binary {
+            session.node_conn().execute_prepared_output(&prepared, &params)
+        } else {
+            session.node_conn().run_statement_output(&format!("execute st{using}"))
+        };
+        answers.push(format!("{answer:?}"));
+        answers.extend(session.warnings().iter().map(|row| format!("{:?} {} {}", row.warning_level(), row.code(), row.message())));
+        let cached = session.node_conn().run_statement_output("select @@last_plan_from_cache, @@last_plan_from_binding");
+        answers.push(format!("cached, bound: {:?}", cached.map(|output| output_rows(&output))));
+    }
+    let samples = session.node_conn().run_statement_output(
+        "select query_sample_text, plan_in_cache from information_schema.statements_summary where prepared order by query_sample_text",
+    );
+    answers.push(format!("samples: {:?}", samples.map(|output| output_rows(&output))));
+    answers
+}
+
+fn output_rows(output: &crate::StmtOutput) -> String {
+    match output {
+        crate::StmtOutput::Rows { rows, .. } => format!("{rows:?}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Go plans a text EXECUTE and `COM_STMT_EXECUTE` in one
+/// `GetPlanFromPlanCache`.
+#[test]
+fn both_executes_take_their_plan_from_one_place() {
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        ("select * from t where a = ?", &["1"], &["alter table t add column d int default 5"]),
+        ("select * from t where a = ?", &["1"], &["drop table t"]),
+        ("select * from t where a = ?", &["1"], &["rename table t to t1"]),
+        ("select * from t where a = ?", &["1"], &["rename table t to t1", "create table t (a int primary key, b int)"]),
+        ("select * from t where a = ?", &["1"], &["set @@tidb_enable_prepared_plan_cache = 0"]),
+        ("select * from t where a = ?", &["1"], &["begin", "update t set b = 9 where a = 1"]),
+        ("select * from t where a = ?", &["'x'"], &[]),
+        ("select * from t where a = ?", &["null"], &[]),
+        ("select * from t where b > ? order by a", &["1"], &["create session binding for select * from t where b > 1 order by a using select /*+ use_index(t, b) */ * from t where b > 1 order by a"]),
+        ("select * from t where b > ? order by a", &["1"], &["alter table t drop index b"]),
+        ("select /*+ ignore_plan_cache() */ * from t where a = ?", &["1"], &[]),
+        ("select * from t where a = ?", &["1"], &["set @@tidb_plan_cache_strategy = 'hint_only'"]),
+        ("delete from t where a = ?", &["1"], &["set @@tidb_plan_cache_strategy = 'hint_only'"]),
+        ("select ? + 1", &["1"], &[]),
+        ("select 1 from t where 1 = ?", &["0"], &[]),
+        ("select * from t where a > 1 and a < ?", &["1"], &[]),
+        ("select * from t limit ?", &["1"], &[]),
+        ("select * from t limit ?", &["20000"], &[]),
+        ("select * from t where a in (select b from t where b > ?)", &["1"], &["set @@tidb_enable_plan_cache_for_subquery = 0"]),
+        ("select * from t where a = ? for update", &["1"], &["begin"]),
+        ("select sql_calc_found_rows * from t where b > ?", &["1"], &["set tidb_enable_noop_functions = 'warn'"]),
+        ("select a from t where a = ? for share", &["1"], &["create table z (a int)"]),
+        ("select a from t where a = ? for share", &["1"], &["set tidb_enable_noop_functions = 'off'"]),
+        ("select a from t where a = ? for share", &["1"], &["create table z (a int)", "set tidb_enable_noop_functions = 'off'"]),
+        ("insert into u (b) select a from t where a = ? for share", &["1"], &["create table z (a int)", "set tidb_enable_noop_functions = 'off'"]),
+        ("select * from g where a = ?", &["1"], &[]),
+        ("select a, sleep(?) from t where a = 1", &["0"], &[]),
+        ("select * from t where a = @low + ?", &["1"], &["set @low = 0"]),
+        ("update t set b = b + ? where a = 1", &["1"], &["alter table t add column d int default 5"]),
+        ("update t set b = b + ? where a = 1", &["1"], &["drop table t"]),
+        ("update t set b = b + ? where b > 1", &["1"], &["create session binding for update t set b = b + 1 where b > 1 using update /*+ use_index(t, b) */ t set b = b + 1 where b > 1"]),
+        ("update t set a = ? where b > 1", &["1"], &["create session binding for update t set a = 1 where b > 1 using update /*+ use_index(t, b) */ t set a = 1 where b > 1"]),
+        ("insert into u (b) values (?)", &["7"], &["delete from u"]),
+        ("insert into t select a + ?, b, c from t where a = 1", &["10"], &["delete from t where a > 10"]),
+        ("delete from t where a = ?", &["1"], &["insert into t values (1, 1, 'x')"]),
+        ("delete from t where a > ? limit 1", &["0"], &[]),
+        ("replace into t values (?, 1, 'r')", &["1"], &["set tidb_mem_quota_query = 1073741824"]),
+        ("show tables like 't'", &[], &["drop table t"]),
+        ("explain format = 'brief' select * from t where a = ?", &["1"], &["drop table t"]),
+        ("analyze table t", &[], &["drop table t"]),
+        ("set @x = ?", &["1"], &[]),
+        ("create table if not exists v (a int)", &[], &["drop table v"]),
+        ("truncate table t", &[], &["drop table t"]),
+        ("use test", &[], &[]),
+    ];
+    let mut differ = Vec::new();
+    for (sql, values, between) in cases {
+        let (text, binary) =
+            (execute_answers(sql, values, between, false), execute_answers(sql, values, between, true));
+        if text != binary {
+            let lines = |answers: &[String], others: &[String]| {
+                answers.iter().filter(|line| !others.contains(line)).cloned().collect::<Vec<_>>().join("\n        ")
+            };
+            differ.push(format!("{sql} {values:?} {between:?}\n   text   {}\n   binary {}", lines(&text, &binary), lines(&binary, &text)));
+        }
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+go_answers! {
+    "fix_a46_go.txt":
+    a_text_execute_is_summarized_as_prepared,
 }

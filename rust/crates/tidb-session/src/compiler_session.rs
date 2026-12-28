@@ -104,11 +104,6 @@ impl tidb_executor::compiler::CompilerSession for Session {
         &mut self.prepared_statements
     }
 
-    fn pending_plan_cache_refusal_mut(&mut self) -> &mut Option<&'static str> {
-        &mut self.pending_plan_cache_refusal
-    }
-
-
     fn retrieving_memory_tables<T>(&mut self, ctx: &tidb_sessionctx::StmtContext, run: impl FnMut(&mut Self) -> Result<T, DriverError>, ) -> Result<T, DriverError> {
         Session::retrieving_memory_tables(self, ctx, run)
     }

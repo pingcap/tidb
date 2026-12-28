@@ -28,6 +28,9 @@ Rules for performance work:
 
 - Slow log: Go logs an autocommit prepared point get as `Prepared: false`, and
   as `Storage_from_kv: false` when its plan is reused. Rust logs what happened.
+- Slow log and statement summary: Go writes the raw text of an EXECUTE whose
+  prepared statement holds a password (`CREATE USER ... IDENTIFIED BY`), or is a
+  `SET`. Rust writes the masked text, as both do without PREPARE.
 - Statement summary: Go names no table for a fast batch point get (an `IN` list
   over the primary or a unique key), and has no row for `SHOW TABLE STATUS`.
 - `SELECT COUNT(DISTINCT s)` over TiFlash, with a string column `s` and

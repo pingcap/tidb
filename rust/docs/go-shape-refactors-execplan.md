@@ -326,7 +326,8 @@ AST equality) disappears with E3.
     preprocess answers; `precompiled`/`take_precompiled_preprocess` go.
   - One `execute_stmt` in `executeStmtImpl` order; the node's `run_statement`
     keeps connection-level work only.
-  - The four inlined `GetPlanFromPlanCache` step-3 sites become one call.
+  - Done: a text EXECUTE and `COM_STMT_EXECUTE` are one `PreparedExecution`
+    (`execute_prepared.rs`) inside the statement lifecycle of every statement.
 - [ ] E4 One `planner.Optimize` entry. Today: `optimize_query`, `optimize_dml`, `insert_plan` and `optimize_stmt` (SHOW, IMPORT's query, ADMIN SHOW DDL JOBS), all over one `PlanState`; joining them waits for the one `Compile` (E3).
 - [ ] E5 Statement `context.Context` (with R3): the StmtCtx owns a cancel
   context; `Executor::open/next` take it; port Go's `ctx.Err()` sites and
