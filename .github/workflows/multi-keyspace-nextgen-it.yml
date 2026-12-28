@@ -5,6 +5,10 @@
 # tests/realtikvtest/scripts/next-gen/bootstrap-test-with-cluster.sh, the script
 # PingCAP's own next-gen CI uses.
 #
+# The corpus is not this branch's copy but that of the Go commit the Rust server
+# follows, named in rust/difftests/result-tests/testdata/gomaster/PIN. It moves
+# when rust/scripts/vendor-gomaster-recordings.sh writes a new PIN.
+#
 #   build             cargo build -p tidb-server --features nextgen --profile gate
 #   integrationtest   the cases split into 4 shards that run in parallel,
 #                     each on a cluster of its own (~30 min per shard)
@@ -12,10 +16,8 @@
 #                     with it as the PD (pushes to the branch and manual runs)
 #   report            one summary of all shards: passed, failed, why
 #
-# Report-only: failing cases never fail the run (they are listed in the
-# summary and counted in a notice). A job fails only when the setup breaks:
-# the build, the cluster, a tidb-server that does not start or exits mid-run.
-# Nothing on the rust-pd side fails the run.
+# A case that fails, or gives no result, fails its shard and the run; the summary
+# lists the failed cases. Nothing on the rust-pd side fails the run.
 #
 # PD, TiKV and tikv-worker come from PingCAP's public OCI registry (anonymous,
 # no secret, so pull requests from forks run this too). The newest next-gen
@@ -35,7 +37,6 @@ on:
     branches: [multi-keyspace]
     paths:
       - "rust/**"
-      - "tests/integrationtest/**"
       - "tests/realtikvtest/scripts/next-gen/**"
       - "tests/realtikvtest/configs/next-gen/**"
       - ".github/workflows/multi-keyspace-nextgen-it.yml"
@@ -45,7 +46,6 @@ on:
     branches: [multi-keyspace]
     paths:
       - "rust/**"
-      - "tests/integrationtest/**"
       - "tests/realtikvtest/scripts/next-gen/**"
       - "tests/realtikvtest/configs/next-gen/**"
       - ".github/workflows/multi-keyspace-nextgen-it.yml"
@@ -88,8 +88,16 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    outputs:
+      corpus: ${{ steps.corpus.outputs.pin }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Go commit whose tests run
+        id: corpus
+        run: |
+          pin=$(cat rust/difftests/result-tests/testdata/gomaster/PIN)
+          [[ "$pin" =~ ^[0-9a-f]{11,40}$ ]] || { echo "::error::PIN holds no commit: $pin"; exit 1; }
+          echo "pin=$pin" >> "$GITHUB_OUTPUT"
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
@@ -214,6 +222,15 @@ jobs:
         with:
           go-version: stable
           cache: false
+      - name: Test files of the Go commit the Rust server follows
+        env:
+          CORPUS: ${{ needs.build.outputs.corpus }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/go-tidb.tar.gz" "https://codeload.github.com/pingcap/tidb/tar.gz/$CORPUS"
+          rm -rf tests/integrationtest
+          tar xzf "$RUNNER_TEMP/go-tidb.tar.gz" --strip-components=1 --wildcards '*/tests/integrationtest/*'
+          rm "$RUNNER_TEMP/go-tidb.tar.gz"
+          echo "pingcap/tidb $CORPUS: $(find tests/integrationtest/t -name '*.test' | wc -l) cases"
       - name: Build mysql-tester (the commit run-tests.sh pins)
         working-directory: tests/integrationtest
         run: |
@@ -287,8 +304,12 @@ jobs:
           if os.environ.get("IT_TESTS", "").strip():
               cases = os.environ["IT_TESTS"].split()
           else:
-              cases = sorted(str(p.relative_to("t").with_suffix(""))
-                             for p in pathlib.Path("t").rglob("*.test"))
+              # Refreshing a materialized view crashes the public next-gen TiKV and fails every
+              # later case, so the cases that create one are left out.
+              tests = {str(p.relative_to("t").with_suffix("")): p.read_bytes().lower()
+                       for p in pathlib.Path("t").rglob("*.test")}
+              cases = sorted(c for c, sql in tests.items() if b"create materialized view" not in sql)
+              print("left out (materialized views):", *sorted(tests.keys() - set(cases)))
           n, me = int(os.environ["SHARDS"]), int(os.environ["SHARD"]) - 1
           load, shards = [0] * n, [[] for _ in range(n)]
           for case in sorted(cases, key=lambda c: (-weight.get(c, 5), c)):
@@ -328,7 +349,10 @@ jobs:
           # only for a server it starts itself).
           export TZ=Asia/Shanghai
           # split-table off: on this cluster every pre-split waits out a 40 s backoff.
-          { echo "split-table = false"; cat config.toml; } > "$RUNNER_TEMP/it-config.toml"
+          # pessimistic-auto-commit off, the classic default: next-gen turns it on, which
+          # adds locks to plans that were recorded without them.
+          { echo "split-table = false"; cat config.toml
+            printf '\n[pessimistic-txn]\npessimistic-auto-commit = false\n'; } > "$RUNNER_TEMP/it-config.toml"
           # The flags run-tests.sh passes when it starts a NEXT_GEN server itself.
           # tidb-server runs in a cgroup of its own capped at 10 GB: past that the
           # kernel stops tidb-server alone, not the whole runner, and the cases run
@@ -384,6 +408,7 @@ jobs:
             exit 3
           fi
           kill $pid
+          echo "All cases ran. The cluster script now stops the cluster with kill -9; a \"Killed\" line below is that."
           exit 0
           SH
           chmod +x "$RUNNER_TEMP/run-it.sh"
@@ -507,6 +532,14 @@ jobs:
                   out.write(f"{case}\t{status}\t{secs}\t{err}\n")
           ok = sum(1 for r in rows.values() if r[0] == "ok")
           print(f"shard {os.environ['SHARD']}: {ok} passed, {len(rows) - ok} failed")
+          failed = sorted(c for c, r in rows.items() if r[0] != "ok")
+          planned = f"{os.environ.get('IT_CASES', '')} {os.environ.get('IT_LAST', '')}".split()
+          missing = sorted(set(planned) - rows.keys())
+          with open(os.path.join(tmp, "verdict"), "w") as out:
+              if failed:
+                  out.write(f"::error title=Failed cases::{len(failed)} of {len(planned)}: {' '.join(failed)}\n")
+              if missing:
+                  out.write(f"::error title=Cases without a result::{len(missing)} of {len(planned)}: {' '.join(missing)}\n")
           PY
           mkdir -p "$RUNNER_TEMP/logs"
           cp "$RUNNER_TEMP"/*.out "$RUNNER_TEMP/rustfs.log" tests/integrationtest/*.log "$RUNNER_TEMP/logs/" 2>/dev/null || true
@@ -531,9 +564,14 @@ jobs:
           name: nextgen-it-logs-${{ matrix.pd }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/logs
           retention-days: 7
+      - name: Every case passed
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/verdict"
+          [ ! -s "$RUNNER_TEMP/verdict" ]
 
   report:
-    needs: [rust-pd, integrationtest]
+    needs: [build, rust-pd, integrationtest]
     if: always() && needs.integrationtest.result != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -547,6 +585,7 @@ jobs:
         env:
           RUST_PD: ${{ contains(needs.rust-pd.outputs.impls, 'rust') }}
           RUST_PD_SHA: ${{ needs.rust-pd.outputs.sha }}
+          CORPUS: ${{ needs.build.outputs.corpus }}
         run: |
           python3 -I - <<'PY'
           import glob, os
@@ -566,7 +605,7 @@ jobs:
               ok = len(rows) - len(bad)
               s += [f"### integrationtest on next-gen with {label}: {ok} of {len(rows)} cases passed",
                     "",
-                    f"TiKV `{env['TIKV_TAG']}`. Report-only.",
+                    f"TiKV `{env['TIKV_TAG']}`, test files of pingcap/tidb `{env['CORPUS']}`.",
                     "",
                     "| shard | cases | seconds |", "|---|---|---|"]
               s += [f"| {n} | {c} | {t} |" for n, c, t in shards]
@@ -580,7 +619,7 @@ jobs:
                   s += ["", "</details>"]
               s += [""]
               name = "Go PD" if pd == "go" else "rust-pd"
-              print(f"::notice title=next-gen integrationtest with {name}::{ok} of {len(rows)} cases passed ({len(bad)} failed, report-only)")
+              print(f"::notice title=next-gen integrationtest with {name}::{ok} of {len(rows)} cases passed ({len(bad)} failed)")
           if "rust" in pds:
               both = sorted(result["go"].keys() & result["rust"].keys())
               diff = [(c, result["go"][c], result["rust"][c]) for c in both if result["go"][c][1] != result["rust"][c][1]]
