@@ -21,9 +21,9 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
-	"strings"
 
 	"github.com/gorilla/mux"
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/planner/extstore"
 	"github.com/pingcap/tidb/pkg/server/handler"
@@ -53,22 +53,21 @@ func NewPlanReplayerHandler(infoGetter *infosync.InfoSyncer, address string, sta
 func (prh PlanReplayerHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	params := mux.Vars(req)
 	name := params[handler.FileName]
-	if strings.HasPrefix(name, "capture_replayer_") {
-		// Older TiDB versions used this prefix both for bundles with embedded
-		// statistics and for bundles that expected statistics to be injected at
-		// download time. The filename alone cannot distinguish the two cases.
-		logutil.BgLogger().Warn("legacy plan replayer capture file may have no statistics", zap.String("filename", name))
+	if !replayer.IsCurrentPlanReplayerFile(name) {
+		handler.WriteErrorWithCode(w, http.StatusGone, errors.New("regenerate the plan replayer bundle to download it"))
+		return
 	}
-	handler := downloadFileHandler{
-		filePath:           filepath.Join(replayer.GetPlanReplayerDirName(), name),
-		infoGetter:         prh.infoGetter,
-		address:            prh.address,
-		statusPort:         prh.statusPort,
-		urlPath:            fmt.Sprintf("plan_replayer/dump/%s", name),
-		downloadedFilename: "plan_replayer",
-		scheme:             util.InternalHTTPSchema(),
+	download := downloadFileHandler{
+		filePath:             filepath.Join(replayer.GetPlanReplayerDirName(), name),
+		infoGetter:           prh.infoGetter,
+		address:              prh.address,
+		statusPort:           prh.statusPort,
+		urlPath:              fmt.Sprintf("plan_replayer/dump/%s", name),
+		downloadedFilename:   "plan_replayer",
+		scheme:               util.InternalHTTPSchema(),
+		reportForwardFailure: true,
 	}
-	handleDownloadFile(handler, w, req)
+	handleDownloadFile(download, w, req)
 }
 
 func handleDownloadFile(dfHandler downloadFileHandler, w http.ResponseWriter, req *http.Request) {
@@ -125,6 +124,7 @@ func handleDownloadFile(dfHandler downloadFileHandler, w http.ResponseWriter, re
 		return
 	}
 	client := util.InternalHTTPClient()
+	forwardFailed := false
 	// transfer each remote tidb-server and try to find dump file
 	for _, topo := range topos {
 		if topo.IP == dfHandler.address && topo.StatusPort == dfHandler.statusPort {
@@ -134,12 +134,14 @@ func handleDownloadFile(dfHandler downloadFileHandler, w http.ResponseWriter, re
 		url := fmt.Sprintf("%s://%s/%s?forward=true", dfHandler.scheme, remoteAddr, dfHandler.urlPath)
 		resp, err := client.Get(url)
 		if err != nil {
+			forwardFailed = true
 			logutil.BgLogger().Warn("forward request failed",
 				zap.String("remote-addr", remoteAddr), zap.Error(err))
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
+			forwardFailed = forwardFailed || resp.StatusCode != http.StatusNotFound
 			logutil.BgLogger().Info("can't find file in remote server", zap.String("filename", name),
 				zap.String("remote-addr", remoteAddr), zap.Int("status-code", resp.StatusCode))
 			continue
@@ -159,6 +161,10 @@ func handleDownloadFile(dfHandler downloadFileHandler, w http.ResponseWriter, re
 			zap.String("filename", name), zap.String("remote-addr", remoteAddr))
 		return
 	}
+	if dfHandler.reportForwardFailure && forwardFailed {
+		handler.WriteErrorWithCode(w, http.StatusBadGateway, errors.New("could not download file from a remote TiDB instance"))
+		return
+	}
 	// we can't find dump file in any tidb-server, return 404 directly
 	logutil.BgLogger().Info("can't find dump file in any remote server", zap.String("filename", name))
 	w.WriteHeader(http.StatusNotFound)
@@ -169,11 +175,12 @@ func handleDownloadFile(dfHandler downloadFileHandler, w http.ResponseWriter, re
 }
 
 type downloadFileHandler struct {
-	scheme             string
-	filePath           string
-	infoGetter         *infosync.InfoSyncer
-	address            string
-	statusPort         uint
-	urlPath            string
-	downloadedFilename string
+	infoGetter           *infosync.InfoSyncer
+	scheme               string
+	filePath             string
+	address              string
+	urlPath              string
+	downloadedFilename   string
+	statusPort           uint
+	reportForwardFailure bool
 }

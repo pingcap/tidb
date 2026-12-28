@@ -80,7 +80,7 @@ func generateTestCert(
 	certPath string,
 	opts ...func(*x509.Certificate),
 ) (*x509.Certificate, *rsa.PrivateKey) {
-	privateKey, err := rsa.GenerateKey(crand.Reader, 1024)
+	privateKey, err := rsa.GenerateKey(crand.Reader, 2048)
 	require.NoError(t, err)
 
 	now := time.Now().UTC()

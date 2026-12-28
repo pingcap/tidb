@@ -70,10 +70,10 @@ type configOverrider func(*mysql.Config)
 // TestServerClient config server connect parameters and provider several
 // method to communicate with server and run tests
 type TestServerClient struct {
+	statusClient *http.Client
 	StatusScheme string
 	Port         uint
 	StatusPort   uint
-	statusClient *http.Client
 }
 
 // NewTestServerClient return a TestServerClient with unique address

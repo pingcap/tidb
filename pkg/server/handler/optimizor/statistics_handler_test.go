@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -49,7 +50,7 @@ func TestDumpStatsAPI(t *testing.T) {
 	cfg.Port = client.Port
 	cfg.Status.StatusPort = client.StatusPort
 	cfg.Status.ReportStatus = true
-	cfg.Socket = filepath.Join(tmp, fmt.Sprintf("tidb-mock-%d.sock", time.Now().UnixNano()))
+	client.EnableStatusMTLS(t, cfg)
 
 	// RunInGoTestChan is a global channel and will be closed after the first server starts.
 	// Recreate it to avoid racing on subsequent server starts in the same test binary.
@@ -82,6 +83,7 @@ func TestDumpStatsAPI(t *testing.T) {
 	defer func() {
 		require.NoError(t, resp0.Body.Close())
 	}()
+	require.Equal(t, http.StatusOK, resp0.StatusCode)
 
 	path := filepath.Join(tmp, "stats.json")
 	fp, err := os.Create(path)
@@ -107,6 +109,7 @@ func TestDumpStatsAPI(t *testing.T) {
 	defer func() {
 		require.NoError(t, resp1.Body.Close())
 	}()
+	require.Equal(t, http.StatusOK, resp1.StatusCode)
 	js, err = io.ReadAll(resp1.Body)
 	require.NoError(t, err)
 	require.Equal(t, "null", string(js))
@@ -152,6 +155,7 @@ func testDumpPartitionTableStats(t *testing.T, client *testserverclient.TestServ
 		defer func() {
 			resp0.Body.Close()
 		}()
+		require.Equal(t, http.StatusOK, resp0.StatusCode)
 		b, err := io.ReadAll(resp0.Body)
 		require.NoError(t, err)
 		jsonTable := &statsutil.JSONTable{}

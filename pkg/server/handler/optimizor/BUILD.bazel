@@ -19,6 +19,7 @@ go_library(
         "//pkg/util/logutil",
         "//pkg/util/replayer",
         "@com_github_gorilla_mux//:mux",
+        "@com_github_pingcap_errors//:errors",
         "@org_uber_go_zap//:zap",
     ],
 )
@@ -39,6 +40,7 @@ go_test(
         "//pkg/domain",
         "//pkg/kv",
         "//pkg/metrics",
+        "//pkg/planner/extstore",
         "//pkg/server",
         "//pkg/server/internal/testserverclient",
         "//pkg/server/internal/testutil",

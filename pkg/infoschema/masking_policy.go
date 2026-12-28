@@ -90,6 +90,21 @@ func (is *infoSchema) AllMaskingPolicies(ctx context.Context) ([]*model.MaskingP
 	return policies, nil
 }
 
+// EnabledMaskingPolicyTableIDs returns the logical table IDs with enabled masking policies.
+func EnabledMaskingPolicyTableIDs(ctx context.Context, is InfoSchema) (map[int64]struct{}, error) {
+	policies, err := is.AllMaskingPolicies(ctx)
+	if err != nil {
+		return nil, err
+	}
+	maskedTables := make(map[int64]struct{})
+	for _, policy := range policies {
+		if policy.Status == model.MaskingPolicyStatusEnable {
+			maskedTables[policy.TableID] = struct{}{}
+		}
+	}
+	return maskedTables, nil
+}
+
 // sortMaskingPolicies sorts policies by name, then by ID.
 func sortMaskingPolicies(policies []*model.MaskingPolicyInfo) {
 	sort.Slice(policies, func(i, j int) bool {

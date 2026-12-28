@@ -27,15 +27,25 @@ listener entirely. Normal-mode HTTP API availability is unchanged.
 
 ## Sensitive diagnostic APIs
 
-The MVCC routes under `/mvcc/`, statistics export at `/stats/dump/{db}/{table}`,
-Plan Replayer downloads at `/plan_replayer/dump/{filename}`, and
+The MVCC routes under `/mvcc/`, Region details at `/regions/{regionID}`,
+statistics export at `/stats/dump/{db}/{table}`, Plan Replayer downloads at
+`/plan_replayer/dump/{filename}`, and
 `/extract_task/dump` require cluster mTLS. Configure `security.cluster-ssl-ca`,
 `security.cluster-ssl-cert`, `security.cluster-ssl-key`, and
 `security.cluster-verify-cn` on the status listener. Requests that reach these
 routes without a verified client certificate receive HTTP 403. A connection
 that fails the listener's certificate checks is rejected during the handshake.
 Supply the cluster CA and an allowed client certificate with the HTTPS examples
-for these routes.
+for these routes. MVCC, Region details, and HTTP statistics export can return
+raw values from columns with enabled masking policies. Limit diagnostic access
+to identities authorized to read these values. SQL `SHOW STATS_BUCKETS` and
+`SHOW STATS_TOPN` omit statistics for tables with an enabled masking policy.
+
+The client certificate requirement applies at the shared status listener to HTTP
+and gRPC connections, including health checks, metrics, and inter-node traffic.
+During a rolling upgrade, prepare and verify the certificates for all of these
+clients before enabling CN verification. Restrict access to old nodes' sensitive
+routes until all nodes have the new route checks.
 
 ```shell
 curl --cacert ca.pem --cert client.pem --key client-key.pem \
@@ -158,11 +168,11 @@ API handlers. Each endpoint determines which methods and parameters it accepts.
 5. Get the information of a specific region by ID
 
     ```shell
-    curl http://{TiDBIP}:10080/regions/{regionID}
+    curl https://{TiDBIP}:10080/regions/{regionID}
     ```
 
     ```shell
-    $curl http://127.0.0.1:10080/regions/4001
+    $curl https://127.0.0.1:10080/regions/4001
     {
         "end_key": "dIAAAAAAAAEk",
         "frames": [
@@ -692,12 +702,12 @@ timezone.*
 
      Method: `GET`. `{filename}` is the file token that `PLAN REPLAYER DUMP` returns, or a `token` value in `mysql.plan_replayer_status`.
 
-     The response is the ZIP file. If this TiDB instance does not have the file, it requests the file from the other TiDB instances. If no instance has the file, the API returns HTTP 404.
+     The response is the ZIP file. If this TiDB instance does not have the file, it requests the file from the other TiDB instances. If no instance has the file, the API returns HTTP 404. If a remote request fails and no instance provides the file, it returns HTTP 502.
      For cross-node downloads, include the TiDB nodes' client certificate Common Names in the status listeners' `cluster-verify-cn` settings.
 
      Newly generated Plan Replayer packages omit statistics for tables with an enabled masking policy.
 
-     TiDB returns the file as it is stored and does not add statistics to it. A `capture_replayer_*` file from an older TiDB version can have no statistics, if `tidb_enable_historical_stats_for_capture` was `ON` when TiDB captured it. TiDB writes a warning to its log for each request for a `capture_replayer_*` file.
+     TiDB returns newly generated files as stored. The endpoint returns HTTP 410 for legacy file tokens because those bundles can contain unfiltered statistics. Generate a new bundle to download it from TiDB. Existing files remain subject to the configured cleanup schedule. Review access to previously generated bundles when enabling a masking policy. For external object storage, include direct access and previously issued presigned URLs in this review. The status listener's mTLS checks apply to requests to TiDB.
 
 31. Resume the binlog writing when Pump is recovered.
 
@@ -854,14 +864,15 @@ These APIs manage database accounts through the status port. They are
 registered whenever the normal status server is running; they are not available
 in diagnostic mode.
 
-The APIs only work when both `security.cluster-ssl-ca` and
-`security.cluster-verify-cn` are configured. With that configuration, the status
-port only accepts TLS connections that present a client certificate signed by
-the cluster CA whose Common Name is listed in `cluster-verify-cn`; a connection
-without a valid certificate fails during the TLS handshake, before any HTTP
-handling, so it gets no HTTP response and produces no audit event. If either
-option is not configured, requests reach the handler and are rejected with
-HTTP 403.
+Configure `security.cluster-ssl-ca`, `security.cluster-verify-cn`, and
+`security.status-user-admin-verify-cn`. The status port verifies the client
+certificate and its Common Name against `cluster-verify-cn` during the TLS
+handshake. A failed handshake produces no HTTP response or audit event. The
+account handlers also require the certificate Common Name to appear in
+`status-user-admin-verify-cn`. A missing or unmatched account-admin entry
+returns HTTP 403. Set this list to the authorized account administrators in each
+upgraded node's configuration before restarting it. Diagnostic and node
+forwarding certificates need only the shared listener allowlist.
 
 All APIs operate only on the account `'<username>'@'%'`; accounts of the same
 user name with other hosts are not touched. Each request that reaches the

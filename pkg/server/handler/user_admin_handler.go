@@ -142,7 +142,7 @@ func (h UserResetPasswordHandler) ServeHTTP(w http.ResponseWriter, req *http.Req
 		WriteErrorWithCode(w, http.StatusMethodNotAllowed, err)
 		return
 	}
-	if err := requireMTLS(req, h.cfg); err != nil {
+	if err := requireUserAdmin(req, h.cfg); err != nil {
 		auditUserAdminStmt(req, auditStmt, err)
 		WriteErrorWithCode(w, http.StatusForbidden, err)
 		return
@@ -226,7 +226,7 @@ func (h UserDeleteHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		WriteErrorWithCode(w, http.StatusMethodNotAllowed, err)
 		return
 	}
-	if err := requireMTLS(req, h.cfg); err != nil {
+	if err := requireUserAdmin(req, h.cfg); err != nil {
 		auditUserAdminStmt(req, auditStmt, err)
 		WriteErrorWithCode(w, http.StatusForbidden, err)
 		return
@@ -309,7 +309,7 @@ func (h UserCreateHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		WriteErrorWithCode(w, http.StatusMethodNotAllowed, err)
 		return
 	}
-	if err := requireMTLS(req, h.cfg); err != nil {
+	if err := requireUserAdmin(req, h.cfg); err != nil {
 		auditUserAdminStmt(req, auditStmt, err)
 		WriteErrorWithCode(w, http.StatusForbidden, err)
 		return
@@ -414,7 +414,7 @@ func (h UserRolesHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		WriteErrorWithCode(w, http.StatusMethodNotAllowed, err)
 		return
 	}
-	if err := requireMTLS(req, h.cfg); err != nil {
+	if err := requireUserAdmin(req, h.cfg); err != nil {
 		auditUserAdminStmt(req, auditStmt, err)
 		WriteErrorWithCode(w, http.StatusForbidden, err)
 		return
@@ -597,6 +597,19 @@ func requireMTLS(req *http.Request, cfg *config.Config) error {
 		}
 	}
 	return errors.New("client certificate invalid or missing (mTLS failure)")
+}
+
+func requireUserAdmin(req *http.Request, cfg *config.Config) error {
+	if err := requireMTLS(req, cfg); err != nil {
+		return err
+	}
+	cn := clientCertCommonName(req)
+	for _, allowed := range cfg.Security.StatusUserAdminVerifyCN {
+		if cn != "" && cn == strings.TrimSpace(allowed) {
+			return nil
+		}
+	}
+	return errors.New("client certificate is not authorized for user administration")
 }
 
 func buildAlterUserPasswordSQL(username, host, password string) string {

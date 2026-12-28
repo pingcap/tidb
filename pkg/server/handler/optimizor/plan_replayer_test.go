@@ -20,6 +20,7 @@ import (
 	"database/sql"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -32,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/planner/extstore"
 	"github.com/pingcap/tidb/pkg/server"
 	"github.com/pingcap/tidb/pkg/server/internal/testserverclient"
 	"github.com/pingcap/tidb/pkg/server/internal/testutil"
@@ -260,6 +262,15 @@ func TestDumpPlanReplayerAPI(t *testing.T) {
 	body, err = io.ReadAll(resp2.Body)
 	require.NoError(t, err)
 	require.Contains(t, string(body), "can't find dump file")
+
+	legacyName := fmt.Sprintf("replayer_legacy_%d.zip", time.Now().UnixNano())
+	storage, err := extstore.GetGlobalExtStorage(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, storage.WriteFile(t.Context(), filepath.Join(replayer.GetPlanReplayerDirName(), legacyName), []byte("legacy bundle")))
+	legacy, err := client.FetchStatus("/plan_replayer/dump/" + legacyName)
+	require.NoError(t, err)
+	require.NoError(t, legacy.Body.Close())
+	require.Equal(t, http.StatusGone, legacy.StatusCode)
 }
 
 func TestPlanReplayerLoadWithSemicolonInColumnComment(t *testing.T) {

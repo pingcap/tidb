@@ -263,6 +263,21 @@ func TestShowMaskingPolicies(t *testing.T) {
 	rows := tk.MustQuery("show create table t").Rows()
 	require.Len(t, rows, 1)
 	require.Contains(t, rows[0][1], "/* MASKING POLICY `p` ENABLED */")
+
+	tk.MustExec("set tidb_analyze_version = 2")
+	tk.MustExec("create table stats_visible (c int, key idx(c))")
+	tk.MustExec("create table stats_masked like stats_visible")
+	for _, table := range []string{"stats_visible", "stats_masked"} {
+		tk.MustExec("insert into " + table + " values (1), (1), (1), (1), (2), (3)")
+		tk.MustExec("analyze table " + table + " with 1 topn")
+	}
+	for _, show := range []string{"show stats_buckets", "show stats_topn"} {
+		require.NotEmpty(t, tk.MustQuery(show+" where table_name = 'stats_visible' and column_name = 'idx'").Rows())
+	}
+	tk.MustExec("create masking policy stats_policy on stats_masked(c) as c")
+	for _, show := range []string{"show stats_buckets", "show stats_topn"} {
+		tk.MustQuery(show + " where table_name = 'stats_masked'").Check(testkit.Rows())
+	}
 }
 
 func TestShowIndex(t *testing.T) {

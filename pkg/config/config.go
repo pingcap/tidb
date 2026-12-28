@@ -788,6 +788,8 @@ type Security struct {
 	ClusterSSLCert  string   `toml:"cluster-ssl-cert" json:"cluster-ssl-cert"`
 	ClusterSSLKey   string   `toml:"cluster-ssl-key" json:"cluster-ssl-key"`
 	ClusterVerifyCN []string `toml:"cluster-verify-cn" json:"cluster-verify-cn"`
+	// StatusUserAdminVerifyCN authorizes verified cluster clients to manage SQL users.
+	StatusUserAdminVerifyCN []string `toml:"status-user-admin-verify-cn" json:"status-user-admin-verify-cn"`
 	// Used for auth plugin `tidb_session_token`.
 	SessionTokenSigningCert string `toml:"session-token-signing-cert" json:"session-token-signing-cert"`
 	SessionTokenSigningKey  string `toml:"session-token-signing-key" json:"session-token-signing-key"`

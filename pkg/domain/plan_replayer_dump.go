@@ -31,7 +31,6 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	domain_metrics "github.com/pingcap/tidb/pkg/domain/metrics"
 	"github.com/pingcap/tidb/pkg/infoschema"
-	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/extstore"
 	"github.com/pingcap/tidb/pkg/sessionctx"
@@ -553,15 +552,9 @@ func dumpStatsMemStatus(zw *zip.Writer, pairs map[tableNamePair]struct{}, do *Do
 
 func dumpStats(ctx context.Context, zw *zip.Writer, pairs map[tableNamePair]struct{}, do *Domain) error {
 	is := do.InfoSchema()
-	policies, err := is.AllMaskingPolicies(ctx)
+	maskedTables, err := infoschema.EnabledMaskingPolicyTableIDs(ctx, is)
 	if err != nil {
 		return err
-	}
-	maskedTables := make(map[int64]struct{})
-	for _, policy := range policies {
-		if policy.Status == model.MaskingPolicyStatusEnable {
-			maskedTables[policy.TableID] = struct{}{}
-		}
 	}
 
 	h := do.StatsHandle()
