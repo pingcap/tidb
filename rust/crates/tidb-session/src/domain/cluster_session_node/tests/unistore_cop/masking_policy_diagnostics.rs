@@ -459,6 +459,18 @@ fn masking_policy_diagnostics_compile() {
             "{sql}"
         );
     }
+    // A locking read keeps its compiled plan for a retry; its compile error
+    // is redacted as any other's.
+    run(&mut root, "grant all on test.plain to 'u2'@'%'");
+    let locking = "select 1 from plain where 'x' in (uuid_to_bin((select min(c) from ts)), b) for update";
+    assert_eq!(
+        diagnostics(&mut reader, locking),
+        ["Error 1411 (HY000): Incorrect string value: '?' for function uuid_to_bin"]
+    );
+    assert_eq!(
+        diagnostics(&mut root, locking),
+        ["Error 1411 (HY000): Incorrect string value: 'secret' for function uuid_to_bin"]
+    );
     // An error raised before a masked value is read is kept.
     assert_eq!(
         diagnostics(&mut reader, "select 1 from ts where nosuch = (select min(c) from ts)"),

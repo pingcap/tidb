@@ -287,46 +287,30 @@ impl Drop for CompileDepth {
     }
 }
 
-/// Go `ExecStmt` for an INSERT / UPDATE / DELETE the funnel compiled
-/// ([`Session::compile_dml`]): the statement as compiled (its variables bound,
-/// its binding applied), the database it resolved names in, its final plan,
-/// the statement's hints, and where its warnings began. A pessimistic retry
-/// executes the same plan again (Go `handlePessimisticLockError` re-runs
-/// `buildExecutor` over `ExecStmt.Plan`).
-pub(crate) struct CompiledDml {
+/// Go `ExecStmt` for an INSERT / UPDATE / DELETE ([`Session::compile_dml`]) or
+/// a locking SELECT ([`Session::compile_locking_query`]) the funnel compiled:
+/// the statement as compiled (its variables bound, its binding applied), its
+/// final plan, the statement's hints, and where its warnings began. A
+/// pessimistic retry executes the same plan again (Go
+/// `handlePessimisticLockError` re-runs `buildExecutor` over
+/// `ExecStmt.Plan`).
+pub(crate) struct ExecStmt {
     stmt: Stmt,
-    current_db: std::sync::Arc<str>,
-    plan: CompiledDmlPlan,
+    plan: ExecPlan,
     stmt_hints: tidb_hint::StmtHints,
     warnings_start: usize,
 }
 
-/// A locking SELECT the funnel compiled ([`Session::compile_locking_query`]):
-/// the statement, its database, its final plan, the statement's hints, and
-/// where its warnings began. Go `ExecStmt` for a `SELECT ... FOR UPDATE`,
-/// whose pessimistic retry opens the same plan again.
-pub(crate) struct CompiledQuery {
-    stmt: Stmt,
-    physical: std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
-    stmt_hints: tidb_hint::StmtHints,
-    warnings_start: usize,
-}
-
-/// The statements whose compiled form outlives an execution for a
-/// pessimistic retry (Go `ExecStmt`).
-pub(crate) enum ExecStmt {
-    Dml(CompiledDml),
-    Query(CompiledQuery),
-}
-
-enum CompiledDmlPlan {
+/// [`ExecStmt`]'s plan.
+enum ExecPlan {
     Insert(tidb_executor::driver::CompiledInsert),
     Update(std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>),
     Delete(std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>),
+    LockingQuery(std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>),
 }
 
 /// An INSERT, UPDATE or DELETE: the statements the funnel compiles to a
-/// [`CompiledDml`].
+/// [`ExecStmt`].
 fn compiles_to_dml_plan(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Dml(dml) if matches!(
         dml.as_ref(),
@@ -2185,7 +2169,7 @@ impl Session {
         stmt: Stmt,
         binding: Option<&tidb_planner::optimize::SqlBinding>,
         warnings_start: usize,
-    ) -> Result<(CompiledDml, tidb_sessionctx::StmtContext), DriverError> {
+    ) -> Result<(ExecStmt, tidb_sessionctx::StmtContext), DriverError> {
         use tidb_planner::dml_optimize::DmlWrite;
         let current_db = self.statement_db();
         let ctx = self.dml_stmt_ctx(&stmt)?;
@@ -2200,18 +2184,18 @@ impl Session {
                 self.with_catalog_retrieving(&ctx, |catalog| {
                     tidb_executor::driver::compile_insert_plan(insert, catalog, &current_db, &ctx)
                 })
-                .map(CompiledDmlPlan::Insert)
+                .map(ExecPlan::Insert)
             }
             DmlStmt::Update(update) => self
                 .with_catalog_retrieving(&ctx, |catalog| {
                     tidb_executor::driver::compile_dml_plan(DmlWrite::Update(update), catalog, &current_db, &ctx)
                 })
-                .map(CompiledDmlPlan::Update),
+                .map(ExecPlan::Update),
             DmlStmt::Delete(delete) => self
                 .with_catalog_retrieving(&ctx, |catalog| {
                     tidb_executor::driver::compile_dml_plan(DmlWrite::Delete(delete), catalog, &current_db, &ctx)
                 })
-                .map(CompiledDmlPlan::Delete),
+                .map(ExecPlan::Delete),
             _ => unreachable!("a compiled DML statement"),
         };
         let plan = match plan {
@@ -2233,9 +2217,8 @@ impl Session {
         self.planned_with_binding(binding, &ctx);
         let stmt_hints = self.stmt_hints.clone();
         Ok((
-            CompiledDml {
+            ExecStmt {
                 stmt,
-                current_db,
                 plan,
                 stmt_hints,
                 warnings_start,
@@ -2250,7 +2233,7 @@ impl Session {
     /// top-level statement keeps its compiled form for a pessimistic retry.
     fn exec_compiled_dml(
         &mut self,
-        mut compiled: CompiledDml,
+        mut compiled: ExecStmt,
         ctx: Option<tidb_sessionctx::StmtContext>,
     ) -> Result<StmtOutput, DriverError> {
         let ctx = match ctx {
@@ -2258,12 +2241,13 @@ impl Session {
             None => self.dml_stmt_ctx(&compiled.stmt)?,
         };
         self.in_no_delay_executor = true;
-        let CompiledDml { stmt, current_db, plan, .. } = &mut compiled;
+        let current_db = &*self.statement_db();
+        let ExecStmt { stmt, plan, .. } = &mut compiled;
         let Stmt::Dml(dml) = &*stmt else {
             unreachable!("a compiled DML statement")
         };
         let output = match (dml.as_ref(), plan) {
-            (DmlStmt::Insert(insert), CompiledDmlPlan::Insert(plan)) => {
+            (DmlStmt::Insert(insert), ExecPlan::Insert(plan)) => {
                 let result = self.retrieving_memory_tables(&ctx, |session| {
                     session.with_batch_dml_catalog(|catalog, batch| {
                         tidb_executor::driver::run_compiled_insert(insert, catalog, current_db, &ctx, plan, batch)
@@ -2282,7 +2266,7 @@ impl Session {
                 self.publish_statement_info(&ctx);
                 result.map(|(affected, _)| StmtOutput::Affected(affected))
             }
-            (DmlStmt::Update(update), CompiledDmlPlan::Update(plan)) => {
+            (DmlStmt::Update(update), ExecPlan::Update(plan)) => {
                 let result = self.retrieving_memory_tables(&ctx, |session| {
                     session.with_staged_catalog(|catalog| {
                         tidb_executor::run_update_stmt_with_physical(update, catalog, current_db, &ctx, Some(&mut *plan))
@@ -2292,7 +2276,7 @@ impl Session {
                 self.publish_statement_info(&ctx);
                 result.map(StmtOutput::Affected)
             }
-            (DmlStmt::Delete(delete), CompiledDmlPlan::Delete(plan)) => {
+            (DmlStmt::Delete(delete), ExecPlan::Delete(plan)) => {
                 let result = self.retrieving_memory_tables(&ctx, |session| {
                     session.with_batch_dml_catalog(|catalog, batch| {
                         tidb_executor::run_delete_stmt_with_physical(delete, catalog, current_db, &ctx, Some(&mut *plan), batch)
@@ -2311,7 +2295,7 @@ impl Session {
             ctx.record_statement_ru_root_eof();
         }
         if CompileDepth::depth() <= 1 {
-            self.exec_stmt = Some(Box::new(ExecStmt::Dml(compiled)));
+            self.exec_stmt = Some(Box::new(compiled));
         }
         // Go `ExecStmt.Exec`: `handleNoDelay`'s error is
         // `StmtCtx.RedactExecError(err)`.
@@ -2326,7 +2310,7 @@ impl Session {
         stmt: Stmt,
         binding: Option<&tidb_planner::optimize::SqlBinding>,
         warnings_start: usize,
-    ) -> Result<(CompiledQuery, tidb_sessionctx::StmtContext), DriverError> {
+    ) -> Result<(ExecStmt, tidb_sessionctx::StmtContext), DriverError> {
         let current_db = self.statement_db();
         let ctx = self.with_plan_privilege_check(self.statement_context_for_stmt(&stmt, false), &stmt)?;
         let Stmt::Query(query) = &stmt else {
@@ -2336,14 +2320,17 @@ impl Session {
             .with_catalog_retrieving(&ctx, |catalog| {
                 tidb_executor::driver::compile_query_plan(query, catalog, &current_db, &ctx)
             })
-            // The warnings planning raised stay when it fails afterwards.
-            .inspect_err(|_| self.drain_eval_warnings(&ctx))?;
+            .map_err(|error| {
+                // The warnings planning raised stay when it fails afterwards.
+                self.drain_eval_warnings(&ctx);
+                tidb_executor::adapter::redact_exec_error(&ctx, error)
+            })?;
         self.planned_with_binding(binding, &ctx);
         let stmt_hints = self.stmt_hints.clone();
         Ok((
-            CompiledQuery {
+            ExecStmt {
                 stmt,
-                physical: std::sync::Arc::new(physical),
+                plan: ExecPlan::LockingQuery(std::sync::Arc::new(physical)),
                 stmt_hints,
                 warnings_start,
             },
@@ -2357,7 +2344,7 @@ impl Session {
     /// its compiled form for a pessimistic retry.
     fn open_compiled_locking_query(
         &mut self,
-        mut compiled: CompiledQuery,
+        mut compiled: ExecStmt,
         ctx: Option<tidb_sessionctx::StmtContext>,
     ) -> Result<PendingQuery, DriverError> {
         let ctx = match ctx {
@@ -2367,17 +2354,18 @@ impl Session {
                 &compiled.stmt,
             )?,
         };
-        let CompiledQuery { stmt, physical, .. } = &mut compiled;
-        let Stmt::Query(query) = &*stmt else {
+        let ExecStmt { stmt, plan, .. } = &mut compiled;
+        let (Stmt::Query(query), ExecPlan::LockingQuery(physical)) = (&*stmt, plan) else {
             unreachable!("a locking SELECT")
         };
         let opened = self.with_catalog_retrieving(&ctx, |catalog| {
             tidb_executor::driver::open_compiled_query(query, physical, catalog, &ctx)
         });
         if CompileDepth::depth() <= 1 {
-            self.exec_stmt = Some(Box::new(ExecStmt::Query(compiled)));
+            self.exec_stmt = Some(Box::new(compiled));
         }
-        Ok(PendingQuery::new(opened?, ctx))
+        let opened = opened.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))?;
+        Ok(PendingQuery::new(opened, ctx))
     }
 
     /// Go `ExecStmt.handlePessimisticLockError`'s re-execution of a compiled
@@ -2385,27 +2373,32 @@ impl Session {
     /// again, with no compile.
     pub(crate) fn open_compiled_query_retry(
         &mut self,
-        compiled: Box<CompiledQuery>,
+        compiled: ExecStmt,
         sql: &str,
     ) -> Result<crate::OpenedStatement, DriverError> {
         let result = self.begin_statement_execution(sql).and_then(|()| {
-            self.warnings.truncate(compiled.warnings_start);
-            self.classify_statement(&compiled.stmt);
-            self.stmt_hints = compiled.stmt_hints.clone();
-            // Go `handlePessimisticLockError` builds the executor again
-            // (`buildExecutor`'s check), then `ResetForRetry`.
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor", |_| {
-                self.record_assert("assertTxnManagerAfterBuildExecutor");
-                self.assert_txn_manager_info_schema(None);
-            });
-            tidb_failpoint::inject(
-                "github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterPessimisticLockErrorRetry",
-                |_| self.record_assert("assertTxnManagerAfterPessimisticLockErrorRetry"),
-            );
-            self.open_compiled_locking_query(*compiled, None)
+            self.reset_exec_stmt_for_retry(&compiled);
+            self.open_compiled_locking_query(compiled, None)
                 .map(PendingExecution::Query)
         });
         self.return_opened_record_set(result)
+    }
+
+    /// Go `handlePessimisticLockError` before the statement executes again:
+    /// it builds the executor (`buildExecutor`'s check), then
+    /// `StatementContext.ResetForRetry`.
+    fn reset_exec_stmt_for_retry(&mut self, compiled: &ExecStmt) {
+        self.warnings.truncate(compiled.warnings_start);
+        self.classify_statement(&compiled.stmt);
+        self.stmt_hints = compiled.stmt_hints.clone();
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor", |_| {
+            self.record_assert("assertTxnManagerAfterBuildExecutor");
+            self.assert_txn_manager_info_schema(None);
+        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterPessimisticLockErrorRetry",
+            |_| self.record_assert("assertTxnManagerAfterPessimisticLockErrorRetry"),
+        );
     }
 
     /// The statement [`Self::exec_compiled_dml`] kept, when the statement is
@@ -2427,23 +2420,11 @@ impl Session {
     /// with no compile.
     pub(crate) fn exec_compiled_dml_retry(
         &mut self,
-        compiled: CompiledDml,
+        compiled: ExecStmt,
         sql: &str,
     ) -> Result<StmtOutput, DriverError> {
         self.run_with_columns_using(sql, false, move |session| {
-            session.warnings.truncate(compiled.warnings_start);
-            session.classify_statement(&compiled.stmt);
-            session.stmt_hints = compiled.stmt_hints.clone();
-            // Go `handlePessimisticLockError` builds the executor again
-            // (`buildExecutor`'s check), then `ResetForRetry`.
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor", |_| {
-                session.record_assert("assertTxnManagerAfterBuildExecutor");
-                session.assert_txn_manager_info_schema(None);
-            });
-            tidb_failpoint::inject(
-                "github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterPessimisticLockErrorRetry",
-                |_| session.record_assert("assertTxnManagerAfterPessimisticLockErrorRetry"),
-            );
+            session.reset_exec_stmt_for_retry(&compiled);
             let output = session.exec_compiled_dml(compiled, None)?;
             // Go `handleNoDelayExecutor`'s `TryNewCacheChunk`.
             let _ = session.statement_pool_chunk(&[]);

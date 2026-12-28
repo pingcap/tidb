@@ -1032,11 +1032,9 @@ impl<'s> ClusterServerSession<'s> {
             shape,
             &resource_group,
             is_dml,
-            move |session| match match session.take_retry_exec_stmt().map(|kept| *kept) {
-                Some(crate::dispatch::ExecStmt::Dml(compiled)) => {
-                    session.exec_compiled_dml_retry(compiled, &owned)
-                }
-                _ => session.exec_statement_parsed(stmt.clone(), &owned, compiled.as_deref_mut()),
+            move |session| match match session.take_retry_exec_stmt() {
+                Some(compiled) => session.exec_compiled_dml_retry(*compiled, &owned),
+                None => session.exec_statement_parsed(stmt.clone(), &owned, compiled.as_deref_mut()),
             }
             .map_err(MysqlError::from)?
             {
@@ -2728,11 +2726,9 @@ impl<'s> ClusterServerSession<'s> {
         // `handlePessimisticLockError` re-opens the compiled plan.
         self.session.forget_exec_stmt();
         self.run_stmt(shape, &resource_group, process_statement, |session| {
-            match session.take_retry_exec_stmt().map(|kept| *kept) {
-                Some(crate::dispatch::ExecStmt::Query(compiled)) => {
-                    session.open_compiled_query_retry(Box::new(compiled), sql)
-                }
-                _ => session.open_record_set_parsed(stmt.clone(), sql, compiled.as_deref_mut()),
+            match session.take_retry_exec_stmt() {
+                Some(compiled) => session.open_compiled_query_retry(*compiled, sql),
+                None => session.open_record_set_parsed(stmt.clone(), sql, compiled.as_deref_mut()),
             }
             .map_err(MysqlError::from)
         })

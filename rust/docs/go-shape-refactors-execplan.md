@@ -321,10 +321,10 @@ maps.
   - Then typed sysvars behind one copy-on-write `Arc`, one family per slice,
     with a sysbench ladder before and after.
 - [ ] E3 One `ExecuteStmt`/`Compile`:
-  - Go's one `ExecStmt` is still three types: `identity::CompiledStmt` (a
+  - Go's one `ExecStmt` is still two types: `identity::CompiledStmt` (a
     statement that is no query or DML, handed from the node's compile to its
-    executor), `CompiledDml` and `CompiledQuery` (kept for a pessimistic
-    retry). Join them.
+    executor) and `dispatch::ExecStmt` (a write or a locking read, kept for a
+    pessimistic retry). Join them.
   - One `execute_stmt` in `executeStmtImpl` order; the node's `run_statement`
     keeps connection-level work only.
   - Done: a text EXECUTE and `COM_STMT_EXECUTE` are one `PreparedExecution`
