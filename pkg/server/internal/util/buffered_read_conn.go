@@ -111,7 +111,10 @@ func (conn *BufferedReadConn) Read(data []byte) (int, error) {
 		return nonBlockingReadFD(conn.sc, data)
 	}
 	n, err := conn.rb.Read(data)
-	if n == 0 && conn.shouldRetryReadTimeout(err) {
+	if err != nil && conn.shouldRetryReadTimeout(err) {
+		if n > 0 {
+			return n, nil
+		}
 		n, err = conn.rb.Read(data)
 	}
 	conn.observeReadError(err)
@@ -261,6 +264,10 @@ func (conn *BufferedReadConn) IsAlive() int {
 	if conn.alive.Load() == 0 {
 		return 0
 	}
+	// An empty socket can still have a close_notify buffered by TLS or its reader.
+	if conn.canProbeTLSNonBlocking() {
+		return conn.probeTLSOrFallback()
+	}
 	if conn.sc != nil {
 		switch probeConnAliveDetailed(conn.sc) {
 		case probeUnknown:
@@ -279,6 +286,10 @@ func (conn *BufferedReadConn) IsAlive() int {
 	return conn.probeTLSOrFallback()
 }
 
+func (conn *BufferedReadConn) canProbeTLSNonBlocking() bool {
+	return conn.isTLS && supportsNonBlockingFD && conn.innerBRC != nil && conn.innerBRC.sc != nil
+}
+
 func (conn *BufferedReadConn) probeTLSOrFallback() (alive int) {
 	if !conn.readMu.TryLock() {
 		return -1
@@ -287,7 +298,7 @@ func (conn *BufferedReadConn) probeTLSOrFallback() (alive int) {
 	if conn.rb.Buffered() >= conn.rb.Size() {
 		return 1
 	}
-	if supportsNonBlockingFD && conn.innerBRC != nil && conn.innerBRC.sc != nil {
+	if conn.canProbeTLSNonBlocking() {
 		conn.innerBRC.probeMode.Store(true)
 		defer conn.innerBRC.probeMode.Store(false)
 	} else {

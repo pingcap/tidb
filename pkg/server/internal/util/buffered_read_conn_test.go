@@ -274,9 +274,17 @@ type splitRecordConn struct {
 	net.Conn
 	split bool
 	tail  []byte
+	batch *bytes.Buffer
 }
 
 func (c *splitRecordConn) Write(p []byte) (int, error) {
+	if c.batch != nil {
+		if c.batch.Len() == 0 {
+			return c.batch.Write(p)
+		}
+		_, err := c.Conn.Write(append(c.batch.Bytes(), p...))
+		return len(p), err
+	}
 	if !c.split {
 		return c.Conn.Write(p)
 	}
@@ -288,7 +296,7 @@ func (c *splitRecordConn) Write(p []byte) (int, error) {
 
 func TestTLSProbe(t *testing.T) {
 	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
-		for _, scenario := range []string{"split", "notify", "notify and FIN", "FIN", "partial FIN", "pipeline", "concurrent"} {
+		for _, scenario := range []string{"split", "coalesced", "notify", "notify and FIN", "FIN", "partial FIN", "pipeline", "concurrent"} {
 			t.Run(tls.VersionName(version)+"/"+scenario, func(t *testing.T) {
 				raw, server := testutil.NewTCPConnPair(t)
 				wire := &splitRecordConn{Conn: raw}
@@ -328,6 +336,17 @@ func TestTLSProbe(t *testing.T) {
 						return
 					}
 					require.NoError(t, raw.Close())
+				case "coalesced":
+					// Deliver both records in one TCP write, leaving the socket open.
+					wire.batch = new(bytes.Buffer)
+					write()
+					require.NoError(t, client.CloseWrite())
+					read()
+					if supportsNonBlockingFD {
+						require.Equal(t, probeAliveEmpty, probeConnAliveDetailed(conn.sc))
+					}
+					require.Equal(t, 0, conn.IsAlive())
+					return
 				case "FIN":
 					require.NoError(t, raw.Close())
 				case "notify", "notify and FIN", "pipeline":
@@ -379,4 +398,45 @@ func TestSetPacketReadTimeout(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, [4]byte{1}, header)
 	require.Equal(t, conn.deadline, conn.netDeadline)
+}
+
+type partialTimeoutConn struct {
+	net.Conn
+	deadline time.Time
+	reads    int
+}
+
+func (c *partialTimeoutConn) SetReadDeadline(deadline time.Time) error {
+	c.deadline = deadline
+	return nil
+}
+
+func (c *partialTimeoutConn) Read(p []byte) (int, error) {
+	c.reads++
+	if c.reads == 1 {
+		return copy(p, "part"), os.ErrDeadlineExceeded
+	}
+	return copy(p, "ial"), nil
+}
+
+func TestSetPacketReadTimeoutPartialRead(t *testing.T) {
+	transport := &partialTimeoutConn{}
+	conn := NewBufferedReadConn(transport)
+	require.NoError(t, conn.SetPacketReadTimeout(time.Minute))
+	first := transport.deadline
+	require.NoError(t, conn.SetPacketReadTimeout(2*time.Minute))
+	require.Equal(t, first, transport.deadline)
+	want := conn.deadline
+	require.True(t, want.After(first))
+
+	// A large read bypasses bufio and exposes the bytes and timeout together.
+	buf := make([]byte, DefaultReaderSize)
+	n, err := conn.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, 4, n)
+	require.Equal(t, 1, transport.reads)
+	require.Equal(t, want, transport.deadline)
+	_, err = io.ReadFull(conn, buf[n:len("partial")])
+	require.NoError(t, err)
+	require.Equal(t, "partial", string(buf[:len("partial")]))
 }
