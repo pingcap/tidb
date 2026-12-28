@@ -166,6 +166,8 @@ func TestCreateMaterializedViewLogPurgeExprTypeValidation(t *testing.T) {
 	require.ErrorContains(t, err, "PURGE START WITH expression cannot use session-dependent function RELEASE_ALL_LOCKS()")
 	err = tk.ExecToErr("create materialized view log on t (a) purge start with if(benchmark(1, 1) = 0, now(), null) next now() + interval 1 hour")
 	require.ErrorContains(t, err, "PURGE START WITH expression cannot use function BENCHMARK()")
+	err = tk.ExecToErr("create materialized view log on t (a) purge start with if(true, now(), tidb_bounded_staleness(now(), now())) next now() + interval 1 hour")
+	require.ErrorContains(t, err, "PURGE START WITH expression cannot use functions that require additional session or server state")
 	tk.MustExec("create table t_date_schedule (a int)")
 	tk.MustExec("create materialized view log on t_date_schedule (a) purge next cast('2030-01-02' as date)")
 	tk.MustExec("create table t_current_date_schedule (a int)")
@@ -229,6 +231,8 @@ func TestAlterMaterializedViewLogPurgeExprTypeValidation(t *testing.T) {
 
 	err = tk.ExecToErr("alter materialized view log on t purge next if(@@session.time_zone = 'UTC', now(), current_date)")
 	require.ErrorContains(t, err, "PURGE NEXT expression cannot reference variables")
+	err = tk.ExecToErr("alter materialized view log on t purge next if(tidb_current_tso() is null, current_date, now())")
+	require.ErrorContains(t, err, "PURGE NEXT expression cannot use functions that require additional session or server state")
 
 	tk.MustExec("create sequence test.s")
 	for _, tc := range []struct{ call, name string }{
@@ -248,7 +252,7 @@ func TestAlterMaterializedViewLogPurgeExprTypeValidation(t *testing.T) {
 
 	tk.MustExec("alter materialized view log on t purge next cast('2030-01-02' as date)")
 	tk.MustExec("alter materialized view log on t purge start with current_date next date_add(now(), interval 1 hour)")
-	tk.MustExec("alter materialized view log on t purge start with now() next date_add(now(), interval 1 hour)")
+	tk.MustExec("alter materialized view log on t purge start with now() next now() + interval 1 hour")
 }
 
 func TestCreateMaterializedViewLogPurgeInfoNextUnixSecondsDerivation(t *testing.T) {

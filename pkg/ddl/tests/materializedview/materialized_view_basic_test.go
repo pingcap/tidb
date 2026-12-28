@@ -303,9 +303,11 @@ func TestCreateMaterializedViewRefreshExprTypeValidation(t *testing.T) {
 	tk.MustQuery("select nextval(test.s)").Check(testkit.Rows("1"))
 	err = tk.ExecToErr("create materialized view mv_bad_seq (a, s, cnt) refresh fast start with if(lastval(test.s) is null, null, now()) next now() + interval 1 hour as select a, sum(b), count(1) from t group by a")
 	require.ErrorContains(t, err, "REFRESH START WITH expression cannot use session-dependent function LASTVAL()")
+	err = tk.ExecToErr("create materialized view mv_bad_owner (a, s, cnt) refresh fast start with if(tidb_is_ddl_owner(), now(), current_date) next now() + interval 1 hour as select a, sum(b), count(1) from t group by a")
+	require.ErrorContains(t, err, "REFRESH START WITH expression cannot use functions that require additional session or server state")
 	tk.MustExec("create materialized view mv_date_schedule (a, s, cnt) refresh fast next cast('2030-01-02' as date) as select a, sum(b), count(1) from t group by a")
 	tk.MustExec("create materialized view mv_current_date_schedule (a, s, cnt) refresh fast start with current_date next date_add(now(), interval 1 hour) as select a, sum(b), count(1) from t group by a")
-	tk.MustExec("create materialized view mv_ok (a, s, cnt) refresh fast start with now() next date_add(now(), interval 1 hour) as select a, sum(b), count(1) from t group by a")
+	tk.MustExec("create materialized view mv_ok (a, s, cnt) refresh fast start with now() next now() + interval 1 hour as select a, sum(b), count(1) from t group by a")
 }
 
 func TestDropMaterializedViewWhenDisabled(t *testing.T) {
@@ -384,6 +386,13 @@ func TestAlterMaterializedViewRefreshExprTypeValidation(t *testing.T) {
 	}
 	err = tk.ExecToErr("alter materialized view mv refresh next if(sleep(0) = 0, now() + interval 1 hour, null)")
 	require.ErrorContains(t, err, "REFRESH NEXT expression cannot use function SLEEP()")
+	// Validation must inspect even branches that constant folding would discard.
+	for _, call := range []string{"tidb_mvcc_info(null)", "tidb_decode_sql_digests(null)", "embed_text(null, null)"} {
+		t.Run(call, func(t *testing.T) {
+			err := tk.ExecToErr(fmt.Sprintf("alter materialized view mv refresh next case when true then now() when %s is null then current_date end", call))
+			require.ErrorContains(t, err, "REFRESH NEXT expression cannot use functions that require additional session or server state")
+		})
+	}
 
 	tk.MustExec("alter materialized view mv refresh next cast('2030-01-02' as date)")
 	tk.MustExec("alter materialized view mv refresh start with current_date next date_add(now(), interval 1 hour)")

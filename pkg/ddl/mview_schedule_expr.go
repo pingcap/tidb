@@ -69,7 +69,8 @@ func (c *mviewScheduleExprChecker) Leave(ast.Node) bool {
 // and returns its canonical SQL for later evaluation.
 func BuildAndValidateMViewScheduleExpr(sctx sessionctx.Context, expr ast.ExprNode, clause string) (string, error) {
 	// DDL workers and MV service evaluate the stored SQL in other sessions.
-	// Check the original AST before constant folding can hide session dependencies.
+	// Variables and functions such as DATABASE() and BENCHMARK() need explicit
+	// checks because they do not require optional evaluation properties.
 	checker := &mviewScheduleExprChecker{clause: clause}
 	ast.Walk(expr, checker)
 	if checker.err != nil {
@@ -81,9 +82,15 @@ func BuildAndValidateMViewScheduleExpr(sctx sessionctx.Context, expr ast.ExprNod
 		return "", err
 	}
 
-	builtExpr, err := expression.BuildSimpleExpr(sctx.GetExprCtx(), expr)
+	// Check every branch before folding can hide a function's dependencies
+	// or evaluate it in the submitting session.
+	builtExpr, err := expression.BuildSimpleExpr(sctx.GetExprCtx(), expr, expression.WithDisableConstantFolding())
 	if err != nil {
 		return "", errors.Trace(err)
+	}
+	if !expression.GetOptionalEvalPropsForExpr(builtExpr).IsEmpty() {
+		return "", dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
+			fmt.Sprintf("%s expression cannot use functions that require additional session or server state", clause))
 	}
 
 	ft := builtExpr.GetType(sctx.GetExprCtx().GetEvalCtx())
