@@ -16,7 +16,7 @@ package executor
 
 import (
 	"context"
-	"crypto/rand"
+	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -59,7 +59,7 @@ func publishRemoteKill(ctx context.Context, sctx sessionctx.Context, serverID ui
 		return nil, errors.New("remote KILL requires the cluster control plane")
 	}
 	token := make([]byte, remoteKillTokenSize)
-	if _, err := rand.Read(token); err != nil {
+	if _, err := cryptorand.Read(token); err != nil {
 		return nil, err
 	}
 	data, err := json.Marshal(authorization)

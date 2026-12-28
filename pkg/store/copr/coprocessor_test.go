@@ -66,20 +66,6 @@ func buildTestCopTasks(bo *Backoffer, cache *RegionCache, ranges *KeyRanges, req
 	})
 }
 
-func TestTiDBSendErrorForRemoteKill(t *testing.T) {
-	worker := &copIteratorWorker{req: &kv.Request{Tp: kv.ReqTypeTiDBKill}}
-	task := &copTask{storeType: kv.TiDB}
-	result, err := worker.handleTiDBSendReqErr(context.DeadlineExceeded, task)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Nil(t, result)
-
-	// A cluster table scan can still return partial results with a warning.
-	worker.req.Tp = kv.ReqTypeDAG
-	result, err = worker.handleTiDBSendReqErr(context.DeadlineExceeded, task)
-	require.NoError(t, err)
-	require.NotEmpty(t, result.resp.GetData())
-}
-
 func TestEnsureMonotonicKeyRanges(t *testing.T) {
 	ctx := context.Background()
 	ranges := NewKeyRanges([]kv.KeyRange{
@@ -794,6 +780,19 @@ func TestBuildCopTaskContext(t *testing.T) {
 		require.True(t, ok)
 		want, _ := ctx.Deadline()
 		require.Equal(t, want, deadline)
+	})
+	t.Run("remote KILL propagates TiDB send timeout", func(t *testing.T) {
+		worker := &copIteratorWorker{req: &kv.Request{Tp: kv.ReqTypeTiDBKill}}
+		task := &copTask{storeType: kv.TiDB}
+		result, err := worker.handleTiDBSendReqErr(context.DeadlineExceeded, task)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Nil(t, result)
+
+		// A cluster table scan can still return partial results with a warning.
+		worker.req.Tp = kv.ReqTypeDAG
+		result, err = worker.handleTiDBSendReqErr(context.DeadlineExceeded, task)
+		require.NoError(t, err)
+		require.NotEmpty(t, result.resp.GetData())
 	})
 	t.Run("statement timeout during PD region scan", testBuildCopTasksTimeoutDuringPDRegionScan)
 	t.Run("batch statement timeout during PD region scan", testBuildBatchCopTasksTimeoutDuringPDRegionScan)

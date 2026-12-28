@@ -85,7 +85,9 @@ cd tests/globalkilltest
 
 * TiDB is built by [Makefile](https://github.com/pingcap/tidb/blob/master/tests/globalkilltest/Makefile), to hack some timeout variables, as the default value of these variables are too long _(several hours)_ for automated testing.
 
-* The SQL KILL tests wait for `SELECT SLEEP(30)` to appear in the target's process list. They check that it returns 1, that the issuer has no warnings, and that the target still has the same connection ID.
+* The KILL QUERY tests wait for the statement to appear in the target's process list before issuing KILL. Both cases verify that the target keeps the same connection ID.
+  * An accepted KILL interrupts `SELECT SLEEP(30)`, which returns 1. The issuer receives no warnings.
+  * A rejected KILL leaves `SELECT SLEEP(3)` to finish normally and return 0. The issuer receives the expected rejection warning.
 
 
 ## Usage
