@@ -751,6 +751,15 @@ pub trait PdClient: Send + Sync + 'static {
 
     async fn invalidate_region_cache(&self, ver_id: RegionVerId);
 
+    /// The refresh of this client's region cache for `store`; `None` for a
+    /// client without one.
+    fn store_cache_refresher(
+        &self,
+        _store: crate::tikv::RefreshedStore,
+    ) -> Option<Box<dyn crate::tikv::StoreCacheRefresh>> {
+        None
+    }
+
     /// Source `InvalidateCachedRegionWithReason`.
     async fn invalidate_cached_region_with_reason(
         &self,
@@ -1903,6 +1912,13 @@ where
     P: RetryClientTrait + Send + Sync + 'static,
 {
     type KvClient = KvC::KvClient;
+
+    fn store_cache_refresher(
+        &self,
+        store: crate::tikv::RefreshedStore,
+    ) -> Option<Box<dyn crate::tikv::StoreCacheRefresh>> {
+        Some(Box::new(crate::tikv::StoreCacheRefresher::new(self.region_cache(), store)))
+    }
 
     async fn split_regions(
         self: Arc<Self>,

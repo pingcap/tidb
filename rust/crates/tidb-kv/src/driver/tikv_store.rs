@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use tikv_client::pd_http;
 use tikv_client::tikv::KvStore;
+pub use tikv_client::tikv::{StoreCacheRefreshBusy, StoreCacheStatus};
 use tikv_client::{PdClient, PdRpcClient};
 
 use crate::gc_state::StoreVisibility;
@@ -95,6 +96,49 @@ impl tidb_metaservice::etcd::PdClient for MetaServicePd<'_> {
 /// Go `store/driver.mc`: one storage authority per cluster and keyspace.
 static STORE_CACHE: std::sync::LazyLock<tidb_goruntime::sync::Mutex<std::collections::BTreeMap<String, TikvStore>>> =
     std::sync::LazyLock::new(|| tidb_goruntime::sync::Mutex::new(std::collections::BTreeMap::new()));
+
+/// Go `driver.ListCachedStores`: the fully initialized, registered TiKV
+/// stores as they are now. One of them can close after this returns.
+pub fn list_cached_stores() -> Vec<TikvStore> {
+    STORE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values().cloned().collect()
+}
+
+/// Go `tikvhandler`'s `regionCacheStore`: a store whose region cache can
+/// move the regions that work on one TiKV store to their new leaders.
+pub trait RegionCacheStore: Send + Sync {
+    /// client-go `KVStore.GetStoreCacheStatus`.
+    fn get_store_cache_status(&self, store_id: u64) -> StoreCacheStatus;
+    /// client-go `KVStore.StartRefreshStoreCache`.
+    fn start_refresh_store_cache(&self, store_id: u64) -> StoreCacheStatus;
+    /// client-go `KVStore.ResetStoreCacheRefresh`.
+    fn reset_store_cache_refresh(&self, store_id: u64) -> Result<(), StoreCacheRefreshBusy>;
+    /// client-go `KVStore.GetClusterID`.
+    fn get_cluster_id(&self) -> u64;
+    /// Go `tikvStore.GetKeyspace`.
+    fn get_keyspace(&self) -> &str;
+}
+
+impl<PdC: PdClient> RegionCacheStore for TikvStore<PdC> {
+    fn get_store_cache_status(&self, store_id: u64) -> StoreCacheStatus {
+        self.store.get_store_cache_status(store_id)
+    }
+
+    fn start_refresh_store_cache(&self, store_id: u64) -> StoreCacheStatus {
+        self.store.start_refresh_store_cache(store_id)
+    }
+
+    fn reset_store_cache_refresh(&self, store_id: u64) -> Result<(), StoreCacheRefreshBusy> {
+        self.store.reset_store_cache_refresh(store_id)
+    }
+
+    fn get_cluster_id(&self) -> u64 {
+        self.cluster_id()
+    }
+
+    fn get_keyspace(&self) -> &str {
+        Self::get_keyspace(self)
+    }
+}
 
 /// Go `storeCache.keyspaceLocks` (f40c81944cc): each keyspace name's
 /// lifecycle lock and its holders and waiters.
