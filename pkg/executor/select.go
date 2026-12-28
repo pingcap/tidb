@@ -1033,6 +1033,7 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	if vars.InRestrictedSQL && vars.InternalSQLScanUserTable {
 		failpoint.InjectCall("beforeResetSQLKillerForTTLScan", s)
 	}
+	failpoint.InjectCall("beforeResetSQLKiller", vars.ConnectionID)
 	vars.SQLKiller.Reset()
 	vars.SQLKiller.ConnID.Store(vars.ConnectionID)
 	vars.ResetRelevantOptVarsAndFixes(false)

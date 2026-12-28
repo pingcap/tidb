@@ -209,7 +209,7 @@ type clientConn struct {
 	// mu is used for cancelling the execution of current transaction.
 	mu struct {
 		sync.RWMutex
-		cancelFunc context.CancelFunc
+		cancelFunc context.CancelCauseFunc
 	}
 	// quit is close once clientConn quit Run().
 	quit       chan struct{}
@@ -1578,8 +1578,8 @@ func (cc *clientConn) dispatchAt(ctx context.Context, command packetio.Command, 
 		defer r.End()
 	}
 
-	var cancelFunc context.CancelFunc
-	ctx, cancelFunc = context.WithCancel(ctx)
+	var cancelFunc context.CancelCauseFunc
+	ctx, cancelFunc = context.WithCancelCause(ctx)
 	cc.mu.Lock()
 	cc.mu.cancelFunc = cancelFunc
 	cc.mu.Unlock()
@@ -2307,12 +2307,13 @@ func (cc *clientConn) isConnectionAlive() bool {
 	return true
 }
 
-func (cc *clientConn) cancelDispatch() {
+// cancelDispatch cancels the running command. The cause tells the command why it was canceled.
+func (cc *clientConn) cancelDispatch(cause error) {
 	cc.mu.RLock()
 	cancelFunc := cc.mu.cancelFunc
 	cc.mu.RUnlock()
 	if cancelFunc != nil {
-		cancelFunc()
+		cancelFunc(cause)
 	}
 }
 

@@ -1266,14 +1266,16 @@ func (s *Server) GetTLSConfig() *tls.Config {
 
 func killQuery(conn *clientConn, maxExecutionTime, runaway bool) {
 	sessVars := conn.ctx.GetSessionVars()
+	reason := sqlkiller.QueryInterrupted
 	if runaway {
-		sessVars.SQLKiller.SendKillSignal(sqlkiller.RunawayQueryExceeded)
+		reason = sqlkiller.RunawayQueryExceeded
 	} else if maxExecutionTime {
-		sessVars.SQLKiller.SendKillSignal(sqlkiller.MaxExecTimeExceeded)
-	} else {
-		sessVars.SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
+		reason = sqlkiller.MaxExecTimeExceeded
 	}
-	conn.cancelDispatch()
+	sessVars.SQLKiller.SendKillSignal(reason)
+	// ResetContextOfStmt can clear the signal of a kill that arrives while the
+	// statement is starting, so the canceled context also carries the reason.
+	conn.cancelDispatch(sessVars.SQLKiller.KillError(reason))
 	sessVars.SQLKiller.FinishResultSet()
 }
 

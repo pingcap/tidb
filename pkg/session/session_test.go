@@ -223,33 +223,43 @@ func TestMDLInitializationPolicies(t *testing.T) {
 func TestNormalizeStmtCancellationError(t *testing.T) {
 	vars := variable.NewSessionVars(nil)
 	require.NoError(t, handlePendingSQLKillerSignal(vars))
-	require.ErrorIs(t, executor.NormalizeStmtCancellationError(vars, context.Canceled), context.Canceled)
+	require.ErrorIs(t, executor.NormalizeStmtCancellationError(context.Background(), vars, context.Canceled), context.Canceled)
 	vars.SQLKiller.SendKillSignal(sqlkiller.MaxExecTimeExceeded)
 	require.True(t, exeerrors.ErrMaxExecTimeExceeded.Equal(handlePendingSQLKillerSignal(vars)))
 
 	// A successful or undetermined commit result takes priority over a timeout signal.
-	require.NoError(t, executor.NormalizeStmtCancellationError(vars, nil))
+	require.NoError(t, executor.NormalizeStmtCancellationError(context.Background(), vars, nil))
 	require.True(t, terror.ErrResultUndetermined.Equal(
-		executor.NormalizeStmtCancellationError(vars, terror.ErrResultUndetermined),
+		executor.NormalizeStmtCancellationError(context.Background(), vars, terror.ErrResultUndetermined),
 	))
 
 	otherErr := errors.New("other error")
-	require.ErrorIs(t, executor.NormalizeStmtCancellationError(vars, otherErr), otherErr)
+	require.ErrorIs(t, executor.NormalizeStmtCancellationError(context.Background(), vars, otherErr), otherErr)
 
-	err := executor.NormalizeStmtCancellationError(vars, context.Canceled)
+	err := executor.NormalizeStmtCancellationError(context.Background(), vars, context.Canceled)
 	require.True(t, exeerrors.ErrMaxExecTimeExceeded.Equal(err))
-	err = executor.NormalizeStmtCancellationError(vars, context.DeadlineExceeded)
+	err = executor.NormalizeStmtCancellationError(context.Background(), vars, context.DeadlineExceeded)
 	require.True(t, exeerrors.ErrMaxExecTimeExceeded.Equal(err))
-	err = executor.NormalizeStmtCancellationError(vars, fmt.Errorf("request canceled: %w", context.Canceled))
+	err = executor.NormalizeStmtCancellationError(context.Background(), vars, fmt.Errorf("request canceled: %w", context.Canceled))
 	require.True(t, exeerrors.ErrMaxExecTimeExceeded.Equal(err))
-	err = executor.NormalizeStmtCancellationError(vars, fmt.Errorf("request deadline exceeded: %w", context.DeadlineExceeded))
+	err = executor.NormalizeStmtCancellationError(context.Background(), vars, fmt.Errorf("request deadline exceeded: %w", context.DeadlineExceeded))
 	require.True(t, exeerrors.ErrMaxExecTimeExceeded.Equal(err))
-	err = executor.NormalizeStmtCancellationError(vars, status.Error(codes.Canceled, "canceled"))
+	err = executor.NormalizeStmtCancellationError(context.Background(), vars, status.Error(codes.Canceled, "canceled"))
 	require.True(t, exeerrors.ErrMaxExecTimeExceeded.Equal(err))
-	err = executor.NormalizeStmtCancellationError(vars, status.Error(codes.DeadlineExceeded, "deadline exceeded"))
+	err = executor.NormalizeStmtCancellationError(context.Background(), vars, status.Error(codes.DeadlineExceeded, "deadline exceeded"))
 	require.True(t, exeerrors.ErrMaxExecTimeExceeded.Equal(err))
 
 	vars.SQLKiller.Reset()
+	// The context keeps the kill reason after the signal is cleared.
+	killedCtx, kill := context.WithCancelCause(context.Background())
+	kill(vars.SQLKiller.KillError(sqlkiller.QueryInterrupted))
+	require.True(t, exeerrors.ErrQueryInterrupted.Equal(executor.NormalizeStmtCancellationError(killedCtx, vars, killedCtx.Err())))
+	require.ErrorIs(t, executor.NormalizeStmtCancellationError(killedCtx, vars, otherErr), otherErr)
+	// Other cancellation causes are not kills.
+	canceledCtx, cancel := context.WithCancelCause(context.Background())
+	cancel(otherErr)
+	require.ErrorIs(t, executor.NormalizeStmtCancellationError(canceledCtx, vars, canceledCtx.Err()), context.Canceled)
+
 	// A background kill can arrive just before a successful Exec detaches
 	// its trackers and resets the session signal, ahead of autocommit.
 	checker := runaway.NewChecker(&runaway.Manager{}, "test", &rmpb.RunawaySettings{
@@ -265,14 +275,14 @@ func TestNormalizeStmtCancellationError(t *testing.T) {
 	ctx, stop := w.CommitContext(context.Background())
 	defer stop()
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
-	require.True(t, exeerrors.ErrResourceGroupQueryRunawayInterrupted.Equal(executor.NormalizeStmtCancellationError(vars, ctx.Err())))
-	require.NoError(t, executor.NormalizeStmtCancellationError(vars, nil))
-	require.ErrorIs(t, executor.NormalizeStmtCancellationError(vars, otherErr), otherErr)
-	require.True(t, terror.ErrResultUndetermined.Equal(executor.NormalizeStmtCancellationError(vars, terror.ErrResultUndetermined)))
+	require.True(t, exeerrors.ErrResourceGroupQueryRunawayInterrupted.Equal(executor.NormalizeStmtCancellationError(context.Background(), vars, ctx.Err())))
+	require.NoError(t, executor.NormalizeStmtCancellationError(context.Background(), vars, nil))
+	require.ErrorIs(t, executor.NormalizeStmtCancellationError(context.Background(), vars, otherErr), otherErr)
+	require.True(t, terror.ErrResultUndetermined.Equal(executor.NormalizeStmtCancellationError(context.Background(), vars, terror.ErrResultUndetermined)))
 
 	vars.SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
 	require.True(t, exeerrors.ErrQueryInterrupted.Equal(handlePendingSQLKillerSignal(vars)))
-	require.True(t, exeerrors.ErrQueryInterrupted.Equal(executor.NormalizeStmtCancellationError(vars, context.Canceled)))
+	require.True(t, exeerrors.ErrQueryInterrupted.Equal(executor.NormalizeStmtCancellationError(context.Background(), vars, context.Canceled)))
 }
 
 func TestLastTxnInfoBeforeTxnEnd(t *testing.T) {

@@ -1535,6 +1535,92 @@ func TestConnCopRPCExecutionTimeout(t *testing.T) {
 	}
 }
 
+// TestConnKillDuringStmtReset covers a kill that races with ResetContextOfStmt.
+// The reset clears the kill signal, but the statement must still report why it was killed.
+func TestConnKillDuringStmtReset(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create table test.kill_during_reset (v int)")
+	tk.MustExec("insert into test.kill_during_reset values (1)")
+	srv := CreateMockServer(t, store)
+	defer srv.Close()
+
+	// The inline Cop worker sends the request in the statement's goroutine.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/distsql/TryCopLiteWorker", "return(0)")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientSendHook", "return(true)")
+	query := append([]byte{mysql.ComQuery}, "select v from test.kill_during_reset"...)
+
+	for _, tt := range []struct {
+		name             string
+		maxExecutionTime bool
+		runaway          bool
+		wantErr          error
+	}{
+		{name: "kill query", wantErr: exeerrors.ErrQueryInterrupted},
+		{name: "max execution time", maxExecutionTime: true, wantErr: exeerrors.ErrMaxExecTimeExceeded},
+		{name: "runaway", runaway: true, wantErr: exeerrors.ErrResourceGroupQueryRunawayInterrupted},
+	} {
+		t.Run(tt.name+"/canceled before reset", func(t *testing.T) {
+			conn := CreateMockConn(t, srv)
+			defer conn.Close()
+
+			var killed atomic.Bool
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/beforeResetSQLKiller", func(connID uint64) {
+				if connID == conn.ID() && killed.CompareAndSwap(false, true) {
+					srv.Kill(conn.ID(), true, tt.maxExecutionTime, tt.runaway)
+				}
+			})
+
+			err := conn.Dispatch(context.Background(), query)
+			require.True(t, killed.Load(), "the statement was not killed")
+			require.ErrorIs(t, err, tt.wantErr)
+			// The kill must not affect the next statement.
+			require.NoError(t, conn.Dispatch(context.Background(), query))
+		})
+
+		t.Run(tt.name+"/canceled after reset", func(t *testing.T) {
+			conn := CreateMockConn(t, srv)
+			defer conn.Close()
+
+			signalSent, cancelAllowed, killDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			allowCancel := sync.OnceFunc(func() { close(cancelAllowed) })
+			defer allowCancel()
+
+			// Pause the kill after it sets the signal and before it cancels the statement.
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/util/sqlkiller/beforeLogKillSignal", func() {
+				close(signalSent)
+				<-cancelAllowed
+			})
+			var killed atomic.Bool
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/beforeResetSQLKiller", func(connID uint64) {
+				if connID == conn.ID() && killed.CompareAndSwap(false, true) {
+					go func() {
+						defer close(killDone)
+						srv.Kill(conn.ID(), true, tt.maxExecutionTime, tt.runaway)
+					}()
+					<-signalSent
+				}
+			})
+			// Cancel the statement while it fetches rows.
+			var sent atomic.Bool
+			hook := func(req *tikvrpc.Request) {
+				if req.Type == tikvrpc.CmdCop && req.Cop().GetConnectionId() == conn.ID() && sent.CompareAndSwap(false, true) {
+					allowCancel()
+					<-killDone
+				}
+			}
+			previousHook := unistore.UnistoreRPCClientSendHook.Swap(&hook)
+			defer unistore.UnistoreRPCClientSendHook.Store(previousHook)
+
+			err := conn.Dispatch(context.Background(), query)
+			require.True(t, sent.Load(), "Cop RPC did not reach SendRequest")
+			require.ErrorIs(t, err, tt.wantErr)
+			// The kill must not affect the next statement.
+			require.NoError(t, conn.Dispatch(context.Background(), query))
+		})
+	}
+}
+
 func TestConnDMLExecutionTimeout(t *testing.T) {
 	const dmlTimeout = 500
 
