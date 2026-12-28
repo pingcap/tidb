@@ -382,3 +382,9 @@ replace (
 	sourcegraph.com/sourcegraph/appdash => github.com/sourcegraph/appdash v0.0.0-20190731080439-ebfcffb1b5c0
 	sourcegraph.com/sourcegraph/appdash-data => github.com/sourcegraph/appdash-data v0.0.0-20151005221446-73f23eafcf67
 )
+
+// Temporary pins for pingcap/kvproto#1611 and tikv/client-go#2221.
+replace (
+	github.com/pingcap/kvproto v0.0.0-20261029034354-9192d38c8b67 => github.com/lcwangchao/kvproto v0.0.0-20261217104517-9c856422193b
+	github.com/tikv/client-go/v2 v2.0.8-0.20261210061849-fd38ce5d11a7 => github.com/lcwangchao/client-go/v2 v2.0.0-alpha.0.20261217112448-856035ff8696
+)
