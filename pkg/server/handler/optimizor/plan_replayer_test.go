@@ -103,6 +103,7 @@ func prepareServerAndClientForTest(t *testing.T, store kv.Storage, dom *domain.D
 	cfg.Port = client.Port
 	cfg.Status.StatusPort = client.StatusPort
 	cfg.Status.ReportStatus = true
+	client.EnableStatusMTLS(t, cfg)
 
 	// RunInGoTestChan is a global channel and will be closed after the first server starts.
 	// Recreate it to avoid racing on subsequent server starts in the same test binary.

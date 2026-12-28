@@ -73,6 +73,7 @@ type TestServerClient struct {
 	StatusScheme string
 	Port         uint
 	StatusPort   uint
+	statusClient *http.Client
 }
 
 // NewTestServerClient return a TestServerClient with unique address
@@ -95,19 +96,26 @@ func (cli *TestServerClient) StatusURL(path string) string {
 	return fmt.Sprintf("%s://localhost:%d%s", cli.StatusScheme, cli.StatusPort, path)
 }
 
+func (cli *TestServerClient) statusHTTPClient() *http.Client {
+	if cli.statusClient != nil {
+		return cli.statusClient
+	}
+	return http.DefaultClient
+}
+
 // FetchStatus exec http.Get to server status port
 func (cli *TestServerClient) FetchStatus(path string) (*http.Response, error) {
-	return http.Get(cli.StatusURL(path))
+	return cli.statusHTTPClient().Get(cli.StatusURL(path))
 }
 
 // PostStatus exec http.Port to server status port
 func (cli *TestServerClient) PostStatus(path, contentType string, body io.Reader) (*http.Response, error) {
-	return http.Post(cli.StatusURL(path), contentType, body)
+	return cli.statusHTTPClient().Post(cli.StatusURL(path), contentType, body)
 }
 
 // FormStatus post a form request to server status address
 func (cli *TestServerClient) FormStatus(path string, data url.Values) (*http.Response, error) {
-	return http.PostForm(cli.StatusURL(path), data)
+	return cli.statusHTTPClient().PostForm(cli.StatusURL(path), data)
 }
 
 // GetDSN generates a DSN string for MySQL connection.

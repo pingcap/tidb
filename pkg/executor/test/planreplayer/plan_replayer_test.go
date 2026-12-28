@@ -348,6 +348,48 @@ func TestPlanReplayerDumpSingle(t *testing.T) {
 	}
 }
 
+func TestPlanReplayerOmitsMaskedTableStats(t *testing.T) {
+	ctx := context.Background()
+	storage, err := extstore.NewExtStorage(ctx, "file://"+t.TempDir(), "")
+	require.NoError(t, err)
+	extstore.SetGlobalExtStorageForTest(storage)
+	t.Cleanup(func() {
+		extstore.SetGlobalExtStorageForTest(nil)
+		storage.Close()
+	})
+
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table masked (id int primary key, a int, key idx(a, id)) partition by hash(id) partitions 2")
+	tk.MustExec("create table visible (a int)")
+	tk.MustExec("create table disabled (a int)")
+	tk.MustExec("insert into masked values (1, 100), (2, 200)")
+	tk.MustExec("insert into visible values (300)")
+	tk.MustExec("insert into disabled values (400)")
+	tk.MustExec("analyze table masked, visible, disabled")
+	tk.MustExec("create masking policy p on masked(a) as 0 enable")
+	tk.MustExec("create masking policy p on disabled(a) as 0 enable")
+	tk.MustExec("alter table disabled disable masking policy p")
+
+	rows := tk.MustQuery("plan replayer dump explain select * from masked, visible, disabled").Rows()
+	fileName := requirePlanReplayerFileToken(t, rows)
+	file, err := storage.Open(ctx, filepath.Join(replayer.GetPlanReplayerDirName(), fileName), nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, file.Close()) }()
+	content, err := io.ReadAll(file)
+	require.NoError(t, err)
+	archive, err := zip.NewReader(bytes.NewReader(content), int64(len(content)))
+	require.NoError(t, err)
+	entries := make(map[string]struct{}, len(archive.File))
+	for _, entry := range archive.File {
+		entries[entry.Name] = struct{}{}
+	}
+	require.Contains(t, entries, "stats/test.visible.json")
+	require.Contains(t, entries, "stats/test.disabled.json")
+	require.Contains(t, entries, "schema/test.masked.schema.txt")
+	require.NotContains(t, entries, "stats/test.masked.json")
+}
+
 func TestExplainExploreReplayer(t *testing.T) {
 	ctx := context.Background()
 	tempDir := t.TempDir()

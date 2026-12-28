@@ -578,11 +578,23 @@ func splitRole(role string) (name string, host string, err error) {
 	return role[:at], role[at+1:], nil
 }
 
-func requireMTLS(_ *http.Request, cfg *config.Config) error {
-	// cmux may hide TLS state from net/http, so this check relies on the status
-	// listener being configured to verify client certificate CNs.
+// RequireStatusMTLS restricts a status API to verified cluster clients.
+func RequireStatusMTLS(cfg *config.Config, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if err := requireMTLS(req, cfg); err != nil {
+			WriteErrorWithCode(w, http.StatusForbidden, err)
+			return
+		}
+		next.ServeHTTP(w, req)
+	})
+}
+
+func requireMTLS(req *http.Request, cfg *config.Config) error {
+	// The status listener enforces the CN allowlist during the TLS handshake.
 	if cfg != nil && cfg.Security.ClusterSSLCA != "" && len(cfg.Security.ClusterVerifyCN) > 0 {
-		return nil
+		if state := requestTLSState(req); state != nil && len(state.VerifiedChains) > 0 {
+			return nil
+		}
 	}
 	return errors.New("client certificate invalid or missing (mTLS failure)")
 }

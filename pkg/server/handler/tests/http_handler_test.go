@@ -18,8 +18,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	crand "crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -27,16 +25,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
-	"math/big"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
-	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -406,6 +400,10 @@ func TestGetRegionByIDWithError(t *testing.T) {
 }
 
 func (ts *basicHTTPHandlerTestSuite) startServer(t *testing.T, storeOpts ...mockstore.MockTiKVStoreOption) {
+	ts.startServerWithStatusTLS(t, false, storeOpts...)
+}
+
+func (ts *basicHTTPHandlerTestSuite) startServerWithStatusTLS(t *testing.T, mtls bool, storeOpts ...mockstore.MockTiKVStoreOption) {
 	var err error
 	ts.store, err = teststore.NewMockStoreWithoutBootstrap(storeOpts...)
 	require.NoError(t, err)
@@ -418,6 +416,9 @@ func (ts *basicHTTPHandlerTestSuite) startServer(t *testing.T, storeOpts ...mock
 	cfg.Port = 0
 	cfg.Status.StatusPort = 0
 	cfg.Status.ReportStatus = true
+	if mtls {
+		ts.EnableStatusMTLS(t, cfg)
+	}
 	server2.RunInGoTestChan = make(chan struct{})
 	server, err := server2.NewServer(cfg, ts.tidbdrv)
 	require.NoError(t, err)
@@ -527,9 +528,78 @@ partition by range (a)
 	dbt.MustExec("insert into t values(1.1,'111',1),(2.2,'222',2)")
 }
 
+func TestDiagnosticStatusAPIMTLS(t *testing.T) {
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/MockDisableDistTask", "return(true)")
+	artifacts := testserverclient.NewStatusTLSArtifacts(t)
+	for _, mode := range []string{"plaintext", "tls", "mtls"} {
+		t.Run(mode, func(t *testing.T) {
+			ts := createBasicHTTPHandlerTestSuite()
+			cfg := util.NewTestConfig()
+			cfg.Store = config.StoreTypeMockTiKV
+			cfg.Port = 0
+			cfg.Status.StatusPort = 0
+			cfg.Status.ReportStatus = true
+			cfg.Performance.ForceInitStats = false
+			client := &http.Client{Timeout: 5 * time.Second}
+			t.Cleanup(client.CloseIdleConnections)
+			if mode != "plaintext" {
+				artifacts.ConfigureMTLS(cfg)
+				withClientCert := mode == "mtls"
+				if !withClientCert {
+					cfg.Security.ClusterVerifyCN = nil
+				}
+				ts.StatusScheme = "https"
+				client = artifacts.HTTPClient(t, withClientCert)
+			}
+			ts.startServerWithConfig(t, cfg)
+			t.Cleanup(func() { ts.stopServer(t) })
+			waitForStatus(t, client, ts.StatusURL("/status"))
+
+			resp, err := client.Get(ts.StatusURL("/status"))
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+
+			if mode == "mtls" {
+				tk := testkit.NewTestKit(t, ts.store)
+				tk.MustExec("create table test.diagnostic_stats (a int)")
+				anonymous := artifacts.HTTPClient(t, false)
+				url := ts.StatusURL("/stats/dump/test/diagnostic_stats")
+				resp, err := anonymous.Get(url)
+				if resp != nil {
+					require.NoError(t, resp.Body.Close())
+				}
+				require.Error(t, err)
+				resp, err = client.Get(url)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				return
+			}
+
+			for _, path := range []string{
+				"/mvcc/key/test/diagnostic_stats",
+				"/mvcc/key/test/diagnostic_stats/1",
+				"/mvcc/txn/1/test/diagnostic_stats",
+				"/mvcc/hex/00",
+				"/mvcc/index/test/diagnostic_stats/idx",
+				"/mvcc/index/test/diagnostic_stats/idx/1",
+				"/stats/dump/test/diagnostic_stats",
+				"/plan_replayer/dump/missing.zip",
+				"/extract_task/dump",
+			} {
+				resp, err := client.Get(ts.StatusURL(path))
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				require.Equal(t, http.StatusForbidden, resp.StatusCode, path)
+			}
+		})
+	}
+}
+
 func TestInternalUserAdminAPIMTLS(t *testing.T) {
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/MockDisableDistTask", "return(true)")
-	artifacts := generateTLSArtifacts(t)
+	artifacts := testserverclient.NewStatusTLSArtifacts(t)
 	startUserAdminMTLSServer := func(t *testing.T) (*basicHTTPHandlerTestSuite, *http.Client, *sql.DB) {
 		ts := createBasicHTTPHandlerTestSuite()
 		cfg := util.NewTestConfig()
@@ -543,10 +613,7 @@ func TestInternalUserAdminAPIMTLS(t *testing.T) {
 		cfg.Status.StatusPort = 0
 		cfg.Status.ReportStatus = true
 		cfg.Performance.ForceInitStats = false
-		cfg.Security.ClusterSSLCA = artifacts.caCert
-		cfg.Security.ClusterSSLCert = artifacts.serverCert
-		cfg.Security.ClusterSSLKey = artifacts.serverKey
-		cfg.Security.ClusterVerifyCN = []string{"tidb-client"}
+		artifacts.ConfigureMTLS(cfg)
 
 		ts.startServerWithConfig(t, cfg)
 		t.Cleanup(func() {
@@ -560,7 +627,7 @@ func TestInternalUserAdminAPIMTLS(t *testing.T) {
 			require.NoError(t, db.Close())
 		})
 
-		client := newTLSHTTPClient(t, artifacts.caCert, artifacts.clientCert, artifacts.clientKey)
+		client := artifacts.HTTPClient(t, true)
 		waitForStatus(t, client, ts.StatusURL("/status"))
 		return ts, client, db
 	}
@@ -569,9 +636,8 @@ func TestInternalUserAdminAPIMTLS(t *testing.T) {
 		statusAPIAuditTestRecorder.Reset()
 		cfg := util.NewTestConfig()
 		cfg.Store = config.StoreTypeMockTiKV
-		cfg.Security.ClusterSSLCA = artifacts.caCert
-		cfg.Security.ClusterSSLCert = artifacts.serverCert
-		cfg.Security.ClusterSSLKey = artifacts.serverKey
+		artifacts.ConfigureMTLS(cfg)
+		cfg.Security.ClusterVerifyCN = nil
 
 		req := httptest.NewRequest(http.MethodPost, "/internal/v1/users/testuser/reset-password",
 			bytes.NewBufferString(`{"new_password":"KXMF*ivNaLWd*oNhKC+REY2+"}`))
@@ -600,10 +666,7 @@ func TestInternalUserAdminAPIMTLS(t *testing.T) {
 		cfg.Status.StatusPort = 0
 		cfg.Status.ReportStatus = true
 		cfg.Performance.ForceInitStats = false
-		cfg.Security.ClusterSSLCA = artifacts.caCert
-		cfg.Security.ClusterSSLCert = artifacts.serverCert
-		cfg.Security.ClusterSSLKey = artifacts.serverKey
-		cfg.Security.ClusterVerifyCN = []string{"tidb-client"}
+		artifacts.ConfigureMTLS(cfg)
 
 		ts.startServerWithConfig(t, cfg)
 		defer ts.stopServer(t)
@@ -615,7 +678,7 @@ func TestInternalUserAdminAPIMTLS(t *testing.T) {
 		_, err = db.Exec("CREATE ROLE diagnoser_role")
 		require.NoError(t, err)
 
-		client := newTLSHTTPClient(t, artifacts.caCert, artifacts.clientCert, artifacts.clientKey)
+		client := artifacts.HTTPClient(t, true)
 		waitForStatus(t, client, ts.StatusURL("/status"))
 
 		resp, err := client.Post(ts.StatusURL("/internal/v1/users"),
@@ -789,123 +852,6 @@ func TestInternalUserAdminAPIMTLS(t *testing.T) {
 	})
 }
 
-type tlsArtifacts struct {
-	caCert     string
-	serverCert string
-	serverKey  string
-	clientCert string
-	clientKey  string
-}
-
-func generateTLSArtifacts(t *testing.T) tlsArtifacts {
-	dir := t.TempDir()
-	caKeyPath := filepath.Join(dir, "ca-key.pem")
-	caCertPath := filepath.Join(dir, "ca-cert.pem")
-	serverKeyPath := filepath.Join(dir, "server-key.pem")
-	serverCertPath := filepath.Join(dir, "server-cert.pem")
-	clientKeyPath := filepath.Join(dir, "client-key.pem")
-	clientCertPath := filepath.Join(dir, "client-cert.pem")
-
-	caCert, caKey := generateTestCert(t, 1, "tidb-ca", nil, nil, caKeyPath, caCertPath)
-	generateTestCert(t, 2, "localhost", caCert, caKey, serverKeyPath, serverCertPath, func(c *x509.Certificate) {
-		c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
-		c.DNSNames = []string{"localhost"}
-	})
-	generateTestCert(t, 3, "tidb-client", caCert, caKey, clientKeyPath, clientCertPath, func(c *x509.Certificate) {
-		c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
-	})
-
-	return tlsArtifacts{
-		caCert:     caCertPath,
-		serverCert: serverCertPath,
-		serverKey:  serverKeyPath,
-		clientCert: clientCertPath,
-		clientKey:  clientKeyPath,
-	}
-}
-
-func generateTestCert(
-	t *testing.T,
-	serial int64,
-	commonName string,
-	parentCert *x509.Certificate,
-	parentKey *rsa.PrivateKey,
-	keyPath string,
-	certPath string,
-	opts ...func(*x509.Certificate),
-) (*x509.Certificate, *rsa.PrivateKey) {
-	privateKey, err := rsa.GenerateKey(crand.Reader, 1024)
-	require.NoError(t, err)
-
-	now := time.Now().UTC()
-	template := x509.Certificate{
-		SerialNumber:          big.NewInt(serial),
-		Subject:               pkix.Name{CommonName: commonName},
-		DNSNames:              []string{commonName},
-		NotBefore:             now.Add(-10 * time.Minute),
-		NotAfter:              now.Add(2 * time.Hour),
-		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-		BasicConstraintsValid: true,
-	}
-	for _, opt := range opts {
-		opt(&template)
-	}
-
-	if parentCert == nil || parentKey == nil {
-		template.IsCA = true
-		template.KeyUsage |= x509.KeyUsageCertSign
-		parentCert = &template
-		parentKey = privateKey
-	}
-
-	derBytes, err := x509.CreateCertificate(crand.Reader, &template, parentCert, &privateKey.PublicKey, parentKey)
-	require.NoError(t, err)
-
-	cert, err := x509.ParseCertificate(derBytes)
-	require.NoError(t, err)
-
-	certOut, err := os.Create(certPath)
-	require.NoError(t, err)
-	err = pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
-	require.NoError(t, err)
-	require.NoError(t, certOut.Close())
-
-	keyOut, err := os.OpenFile(keyPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-	require.NoError(t, err)
-	err = pem.Encode(keyOut, &pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(privateKey)})
-	require.NoError(t, err)
-	require.NoError(t, keyOut.Close())
-
-	return cert, privateKey
-}
-
-func newTLSHTTPClient(t *testing.T, caFile, certFile, keyFile string) *http.Client {
-	caBytes, err := os.ReadFile(caFile)
-	require.NoError(t, err)
-	caPool := x509.NewCertPool()
-	require.True(t, caPool.AppendCertsFromPEM(caBytes))
-
-	tlsConfig := &tls.Config{
-		RootCAs: caPool,
-		// Allow test certificates with localhost CN/SAN.
-		InsecureSkipVerify: true,
-	}
-	if certFile != "" && keyFile != "" {
-		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-		require.NoError(t, err)
-		tlsConfig.Certificates = []tls.Certificate{cert}
-		tlsConfig.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			return &cert, nil
-		}
-	}
-	tlsConfig.BuildNameToCertificate()
-	return &http.Client{
-		Timeout:   5 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: tlsConfig},
-	}
-}
-
 func waitForStatus(t *testing.T, client *http.Client, url string) {
 	for i := 0; i < 100; i++ {
 		resp, err := client.Get(url)
@@ -936,7 +882,7 @@ func decodeKeyMvcc(closer io.ReadCloser, t *testing.T, valid bool) {
 
 func TestGetTableMVCC(t *testing.T) {
 	ts := createBasicHTTPHandlerTestSuite()
-	ts.startServer(t)
+	ts.startServerWithStatusTLS(t, true)
 	ts.prepareData(t)
 	defer ts.stopServer(t)
 
@@ -1039,7 +985,7 @@ func TestGetTableMVCC(t *testing.T) {
 
 func TestGetMVCCNotFound(t *testing.T) {
 	ts := createBasicHTTPHandlerTestSuite()
-	ts.startServer(t)
+	ts.startServerWithStatusTLS(t, true)
 	ts.prepareData(t)
 	defer ts.stopServer(t)
 	resp, err := ts.FetchStatus("/mvcc/key/tidb/test/1234")
@@ -1121,7 +1067,7 @@ func TestDecodeColumnValue(t *testing.T) {
 
 func TestGetIndexMVCC(t *testing.T) {
 	ts := createBasicHTTPHandlerTestSuite()
-	ts.startServer(t)
+	ts.startServerWithStatusTLS(t, true)
 	ts.prepareData(t)
 	defer ts.stopServer(t)
 

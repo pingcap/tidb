@@ -68,6 +68,7 @@ func testExtractHandler(t *testing.T, store kv.Storage) {
 	cfg.Port = client.Port
 	cfg.Status.StatusPort = client.StatusPort
 	cfg.Status.ReportStatus = true
+	client.EnableStatusMTLS(t, cfg)
 
 	server, err := server2.NewServer(cfg, driver)
 	require.NoError(t, err)
