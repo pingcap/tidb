@@ -311,7 +311,6 @@ pkg/infoschema/issyncer	syncer.go	Info	reload the schema failed
 pkg/infoschema/issyncer	syncer.go	Info	session manager is nil
 pkg/infoschema/issyncer	syncer.go	Info	use this schema and update ts
 pkg/infoschema/issyncer	syncer.go	Warn	loading schema takes a long time
-pkg/infoschema/issyncer	syncer.go	Warn	reload schema in loop, schema syncer need rewatch
 pkg/ingestor/globalsort	merge_v2.go	Info	sort one group in MergeOverlappingFiles
 pkg/ingestor/globalsort	merge_v2.go	Warn	read all data failed
 pkg/ingestor/globalsort	merge_v2.go	Warn	split one ranges group failed

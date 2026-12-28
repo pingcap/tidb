@@ -75,11 +75,6 @@ pub const KEY_OP_RETRY_INTERVAL: Duration = Duration::from_millis(30);
 /// HTTP/2 transport.
 const ETCD_GOROUTINE_STACK: usize = 2 << 20;
 
-/// The etcd key TiDB publishes the cluster's schema version under.
-///
-/// Source of truth: `pkg/ddl/util/util.go` `DDLGlobalSchemaVersion`.
-pub const DDL_GLOBAL_SCHEMA_VERSION_KEY: &str = tidb_ddl_util::DDL_GLOBAL_SCHEMA_VERSION;
-
 /// The etcd key TiDB notifies privilege changes on.
 ///
 /// Source of truth: `pkg/domain/domain.go` `privilegeKey`, watched by
@@ -505,7 +500,8 @@ impl EtcdClient {
         is_cancelled: impl Fn() -> bool + Send + 'static,
         on_response: impl Fn(&WatchResponse) + Send + 'static,
     ) -> Result<EtcdWatcher, EtcdError> {
-        self.watch_namespaced_responses(key.into(), start_revision, false, is_cancelled, on_response)
+        let options = WatchOptions { start_revision, ..WatchOptions::default() };
+        self.watch_namespaced_responses(key.into(), options, is_cancelled, on_response)
     }
 
     /// Go `namespace.NewWatcher`: watch a prefix and return logical response keys.
@@ -516,26 +512,41 @@ impl EtcdClient {
         is_cancelled: impl Fn() -> bool + Send + 'static,
         on_response: impl Fn(&WatchResponse) + Send + 'static,
     ) -> Result<EtcdWatcher, EtcdError> {
-        self.watch_namespaced_responses(prefix.into(), start_revision, true, is_cancelled, on_response)
+        let options = WatchOptions { start_revision, with_prefix: true, ..WatchOptions::default() };
+        self.watch_namespaced_responses(prefix.into(), options, is_cancelled, on_response)
+    }
+
+    /// clientv3 `Watcher.Watch(ctx, key, opts...)`; `is_cancelled` is `ctx`'s
+    /// end. The watch ends with the last handle of its channel. A client that
+    /// cannot start it answers a closed channel.
+    pub fn watch(
+        &self,
+        is_cancelled: impl Fn() -> bool + Send + 'static,
+        key: &str,
+        options: WatchOptions,
+    ) -> WatchChan {
+        let (sender, responses) = mpsc::unbounded();
+        let watcher = self.watch_namespaced_responses(key.into(), options, is_cancelled, move |response| {
+            let _ = sender.send(response.clone());
+        });
+        WatchChan(Arc::new(OpenWatch { responses: Mutex::new(responses), _watcher: watcher.ok() }))
     }
 
     /// Go `watcherPrefix.Watch`: prefix requests and unprefix event keys.
     fn watch_namespaced_responses(
         &self,
         key: Vec<u8>,
-        start_revision: i64,
-        prefix: bool,
+        options: WatchOptions,
         is_cancelled: impl Fn() -> bool + Send + 'static,
         on_response: impl Fn(&WatchResponse) + Send + 'static,
     ) -> Result<EtcdWatcher, EtcdError> {
         let namespace = self.namespace.clone();
-        EtcdWatcher::spawn_responses_from_revision(
+        EtcdWatcher::spawn_responses(
             self.shared.endpoints.clone(),
             self.shared.timeout,
             Arc::clone(&self.shared.security),
             self.namespace_key(&key),
-            start_revision,
-            prefix,
+            options,
             is_cancelled,
             move |response| {
                 let mut response = response.clone();
@@ -888,18 +899,6 @@ impl EtcdClient {
         })
     }
 
-    /// Publishes a schema version under the key TiDB's own owner writes.
-    ///
-    /// The value is the decimal ASCII text of the `int64`
-    /// (`strconv.FormatInt(version, 10)` in `OwnerUpdateGlobalVersion`), and
-    /// the PUT carries no lease, so the key outlives the writer's session.
-    pub fn put_global_schema_version(&self, version: i64) -> Result<(), EtcdError> {
-        self.put(
-            DDL_GLOBAL_SCHEMA_VERSION_KEY.as_bytes(),
-            version.to_string().as_bytes(),
-        )
-    }
-
     /// Go `notifyUpdatePrivilege`'s `PutKVToEtcd(privilegeKey, data)`:
     /// announces a change of the cluster's accounts, `event` being Go's
     /// JSON-encoded `PrivilegeEvent`, so every peer's privilege watch reloads
@@ -914,14 +913,6 @@ impl EtcdClient {
     /// key (see [`SYSVAR_UPDATE_KEY`]).
     pub fn notify_sysvar_update(&self) -> Result<(), EtcdError> {
         self.put(SYSVAR_UPDATE_KEY.as_bytes(), b"")
-    }
-
-    /// Reads back whatever schema version the cluster last published.
-    pub fn global_schema_version(&self) -> Result<Option<i64>, EtcdError> {
-        let Some(value) = self.get(DDL_GLOBAL_SCHEMA_VERSION_KEY.as_bytes())? else {
-            return Ok(None);
-        };
-        parse_global_schema_version(&value).map(Some)
     }
 }
 
@@ -950,15 +941,6 @@ impl Drop for EtcdClient {
     fn drop(&mut self) {
         if Arc::strong_count(&self.shared) == 1 {self.close();}
     }
-}
-
-/// The decimal ASCII int64 contract of the global schema version value.
-fn parse_global_schema_version(value: &[u8]) -> Result<i64, EtcdError> {
-    let text = std::str::from_utf8(value)
-        .map_err(|_| EtcdError::UnexpectedResponse(format!("non-UTF-8 version value {value:?}")))?;
-    text.trim().parse::<i64>().map_err(|error| {
-        EtcdError::UnexpectedResponse(format!("version value {text:?} is not an int64: {error}"))
-    })
 }
 
 /// What every command shares: the endpoints, the default timeout, the
@@ -1383,6 +1365,12 @@ pub struct WatchResponse {
 }
 
 impl WatchResponse {
+    /// clientv3 `WatchResponse.Err`.
+    #[must_use]
+    pub fn err(&self) -> Option<String> {
+        (self.canceled || self.compact_revision != 0).then(|| self.cancel_error())
+    }
+
     /// clientv3 `WatchResponse.Err` of a canceled watch.
     #[must_use]
     pub fn cancel_error(&self) -> String {
@@ -1393,6 +1381,56 @@ impl WatchResponse {
         } else {
             self.cancel_reason.clone()
         }
+    }
+}
+
+/// The clientv3 `OpOption`s of a watch, and `WithRequireLeader` of its context.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WatchOptions {
+    /// `WithRev`; 0 watches from the store's current revision.
+    pub start_revision: i64,
+    /// `WithPrefix`.
+    pub with_prefix: bool,
+    /// `WithRequireLeader`: a server that loses its leader ends the watch.
+    pub require_leader: bool,
+}
+
+/// clientv3 `WatchChan`. Handles share one channel, as Go's do; it is closed
+/// once the watch has ended.
+#[derive(Clone, Debug)]
+pub struct WatchChan(Arc<OpenWatch>);
+
+#[derive(Debug)]
+struct OpenWatch {
+    responses: Mutex<mpsc::Receiver<WatchResponse>>,
+    /// Ends the watch with the channel's last handle.
+    _watcher: Option<EtcdWatcher>,
+}
+
+impl From<mpsc::Receiver<WatchResponse>> for WatchChan {
+    fn from(responses: mpsc::Receiver<WatchResponse>) -> Self {
+        Self(Arc::new(OpenWatch { responses: Mutex::new(responses), _watcher: None }))
+    }
+}
+
+impl WatchChan {
+    fn responses(&self) -> tidb_goruntime::sync::MutexGuard<'_, mpsc::Receiver<WatchResponse>> {
+        self.0.responses.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `<-ch`.
+    pub fn recv(&self) -> Result<WatchResponse, mpsc::RecvError> {
+        self.responses().recv()
+    }
+
+    /// `<-ch` beside a timer.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<WatchResponse, mpsc::RecvTimeoutError> {
+        self.responses().recv_timeout(timeout)
+    }
+
+    /// `<-ch` beside `default`.
+    pub fn try_recv(&self) -> Result<WatchResponse, mpsc::TryRecvError> {
+        self.responses().try_recv()
     }
 }
 
@@ -1490,13 +1528,12 @@ impl EtcdWatcher {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        Self::spawn_responses_from_revision(
+        Self::spawn_responses(
             endpoints,
             timeout,
             security,
             key,
-            start_revision,
-            false,
+            WatchOptions { start_revision, ..WatchOptions::default() },
             || false,
             move |response| {
                 for event in &response.events {
@@ -1506,13 +1543,12 @@ impl EtcdWatcher {
         )
     }
 
-    fn spawn_responses_from_revision<I, S>(
+    fn spawn_responses<I, S>(
         endpoints: I,
         timeout: Duration,
         security: Arc<ClusterSecurity>,
         key: impl Into<Vec<u8>>,
-        start_revision: i64,
-        with_prefix: bool,
+        options: WatchOptions,
         is_cancelled: impl Fn() -> bool + Send + 'static,
         on_response: impl Fn(&WatchResponse) + Send + 'static,
     ) -> Result<Self, EtcdError>
@@ -1534,8 +1570,7 @@ impl EtcdWatcher {
                 timeout,
                 &security,
                 &key,
-                start_revision,
-                with_prefix,
+                options,
                 &is_cancelled,
                 &on_response,
                 &worker_stats,
@@ -1571,6 +1606,9 @@ impl Drop for EtcdWatcher {
     }
 }
 
+/// `rpctypes.ErrNoLeader`.
+const ERR_NO_LEADER: &str = "etcdserver: no leader";
+
 /// Pinned clientv3's maximum unavailable-stream backoff.
 const WATCH_RECONNECT_DELAY: Duration = Duration::from_millis(100);
 
@@ -1579,8 +1617,7 @@ async fn watch_forever(
     timeout: Duration,
     security: &ClusterSecurity,
     key: &[u8],
-    mut next_revision: i64,
-    with_prefix: bool,
+    mut options: WatchOptions,
     is_cancelled: &(impl Fn() -> bool + Send + 'static),
     on_response: &(impl Fn(&WatchResponse) + Send + 'static),
     stats: &WatchCounters,
@@ -1604,8 +1641,7 @@ async fn watch_forever(
                 timeout,
                 security,
                 key,
-                &mut next_revision,
-                with_prefix,
+                &mut options,
                 is_cancelled,
                 on_response,
                 stats,
@@ -1675,8 +1711,7 @@ async fn watch_one_stream(
     timeout: Duration,
     security: &ClusterSecurity,
     key: &[u8],
-    next_revision: &mut i64,
-    with_prefix: bool,
+    options: &mut WatchOptions,
     is_cancelled: &(impl Fn() -> bool + Send + 'static),
     on_response: &(impl Fn(&WatchResponse) + Send + 'static),
     stats: &WatchCounters,
@@ -1693,18 +1728,23 @@ async fn watch_one_stream(
         () = wait_until_cancelled(is_cancelled) => return WatchEnd::ContextCancelled,
     };
     // clientv3 `Watch(key, WithRev(rev), WithPrefix())`.
-    let (key, range_end) = if with_prefix { etcd_rpc::prefix_range(key) } else { (key.to_vec(), Vec::new()) };
+    let (key, range_end) = if options.with_prefix { etcd_rpc::prefix_range(key) } else { (key.to_vec(), Vec::new()) };
     let create = WatchRequest {
         request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
             key,
             range_end,
-            start_revision: (*next_revision).max(0),
+            start_revision: options.start_revision.max(0),
             ..WatchCreateRequest::default()
         })),
     };
     let mut watch = client.watch();
+    let mut request = tonic::Request::new(etcd_rpc::open_stream(create));
+    if options.require_leader {
+        // clientv3 `WithRequireLeader`.
+        request.metadata_mut().insert("hasleader", tonic::metadata::MetadataValue::from_static("true"));
+    }
     let mut stream = tokio::select! {
-        result = watch.watch(tonic::Request::new(etcd_rpc::open_stream(create))) => {
+        result = watch.watch(request) => {
             let Ok(stream) = result else {
                 return WatchEnd::NotEstablished;
             };
@@ -1720,12 +1760,22 @@ async fn watch_one_stream(
             _ = shutdown.changed() => return WatchEnd::Shutdown,
             () = wait_until_cancelled(is_cancelled) => return WatchEnd::ContextCancelled,
         };
-        let Ok(Some(response)) = message else {
-            return WatchEnd::Disconnected;
+        let response = match message {
+            Ok(Some(response)) => response,
+            // clientv3's watch grpc stream ends for good on `ErrNoLeader`.
+            Err(status) if status.message() == ERR_NO_LEADER => {
+                on_response(&WatchResponse {
+                    canceled: true,
+                    cancel_reason: ERR_NO_LEADER.to_owned(),
+                    ..WatchResponse::default()
+                });
+                return WatchEnd::Canceled;
+            }
+            Ok(None) | Err(_) => return WatchEnd::Disconnected,
         };
         let header_revision = response.header.as_ref().map_or(0, |header| header.revision);
         let created = response.created;
-        *next_revision = resume_revision(*next_revision, &response);
+        options.start_revision = resume_revision(options.start_revision, &response);
         if created {
             continue;
         }
@@ -1789,36 +1839,6 @@ mod tests {
     }
 
     #[test]
-    fn the_global_schema_version_value_is_decimal_ascii() {
-        // `OwnerUpdateGlobalVersion` writes `strconv.FormatInt(version, 10)`:
-        // text, not a fixed-width or varint encoding.
-        assert_eq!(parse_global_schema_version(b"127").unwrap(), 127);
-        assert_eq!(parse_global_schema_version(b"-1").unwrap(), -1);
-        assert_eq!(
-            parse_global_schema_version(i64::MAX.to_string().as_bytes()).unwrap(),
-            i64::MAX
-        );
-        assert!(matches!(
-            parse_global_schema_version(&[0, 0, 0, 7]),
-            Err(EtcdError::UnexpectedResponse(_))
-        ));
-        assert!(matches!(
-            parse_global_schema_version(b"1.5"),
-            Err(EtcdError::UnexpectedResponse(_))
-        ));
-    }
-
-    #[test]
-    fn the_watched_key_is_the_one_the_ddl_owner_writes() {
-        // A typo here would make the watch silently never fire, which is
-        // exactly the failure the lease tick would hide.
-        assert_eq!(
-            DDL_GLOBAL_SCHEMA_VERSION_KEY,
-            "/tidb/ddl/global_schema_version"
-        );
-    }
-
-    #[test]
     fn a_client_without_endpoints_is_refused_rather_than_started() {
         assert_eq!(
             EtcdClient::connect(Vec::<String>::new(), Duration::from_secs(1)).unwrap_err(),
@@ -1861,7 +1881,7 @@ mod tests {
         // rather than block the DDL path that is best-effort calling it.
         let client = EtcdClient::connect(["127.0.0.1:1"], Duration::from_millis(200)).unwrap();
         assert!(matches!(
-            client.put_global_schema_version(9),
+            client.put(b"/k", b"9"),
             Err(EtcdError::Unreachable { .. })
         ));
     }
@@ -1894,7 +1914,7 @@ mod tests {
         let mut watcher = EtcdWatcher::spawn(
             ["127.0.0.1:1"],
             Duration::from_millis(100),
-            DDL_GLOBAL_SCHEMA_VERSION_KEY,
+            "/k",
             |_| unreachable!("no event can arrive from a closed port"),
         )
         .unwrap();
@@ -1917,7 +1937,7 @@ mod tests {
             panic!("set TIDB_ETCD_PROBE_PD to a PD client address");
         };
         let timeout = Duration::from_secs(5);
-        let key = "/tidb/ddl/global_schema_version";
+        let key = "/tidb/etcd-probe";
         let (sender, receiver) = tidb_goruntime::chan::unbounded();
         let mut watcher = EtcdWatcher::spawn([endpoint.as_str()], timeout, key, move |event| {
             let _ = sender.send(event.clone());
@@ -1928,13 +1948,12 @@ mod tests {
         tidb_goruntime::proc::sleep(Duration::from_millis(500));
 
         let client = EtcdClient::connect([endpoint.as_str()], timeout).unwrap();
-        client.put_global_schema_version(4242).unwrap();
+        client.put(key.as_bytes(), b"4242").unwrap();
         let event = receiver
             .recv_timeout(Duration::from_secs(10))
             .expect("the watch must deliver the PUT");
         assert_eq!(event.value, b"4242");
         assert!(!event.deleted);
-        assert_eq!(client.global_schema_version().unwrap(), Some(4242));
         assert!(watcher.stats().streams >= 1);
         watcher.shutdown();
     }

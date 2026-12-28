@@ -129,17 +129,7 @@ impl std::fmt::Display for SyncSummary {
 pub type AllServerInfo = Arc<dyn Fn() -> Result<Vec<ServerInfo>, String> + Send + Sync>;
 
 pub use tidb_gocontext::{Context, CtxError};
-
-/// One etcd key change, the projection of `mvccpb.Event` both watchers need.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct WatchEvent {
-    /// The changed key.
-    pub key: String,
-    /// The value written; empty for a delete.
-    pub value: Vec<u8>,
-    /// Whether the key was deleted.
-    pub deleted: bool,
-}
+pub use tidb_pd_client::{WatchChan, WatchResponse};
 
 /// A receive end shared by any number of holders, like one Go channel passed
 /// to several goroutines. Cloning shares the SAME queue.
@@ -183,9 +173,6 @@ impl<T> SharedRecv<T> {
     }
 }
 
-/// Go `clientv3.WatchChan` for the global schema version.
-pub type GlobalVerRx = SharedRecv<WatchEvent>;
-
 /// Go `Done() <-chan struct{}`.
 pub type DoneCh = SharedRecv<()>;
 
@@ -216,8 +203,9 @@ pub trait Syncer: Send + Sync {
     /// Etcd failures after unlimited retries, or the context stopping first.
     fn owner_update_global_version(&self, ctx: &Context, version: i64) -> Result<(), String>;
 
-    /// Go `GlobalVersionCh`: the channel global-version events arrive on.
-    fn global_version_ch(&self) -> GlobalVerRx;
+    /// Go `GlobalVersionCh`: the channel global-version events arrive on;
+    /// `None` is Go's nil channel.
+    fn global_version_ch(&self) -> Option<WatchChan>;
 
     /// Go `WatchGlobalSchemaVer`: (re)establish the watch feeding
     /// [`Syncer::global_version_ch`].

@@ -21,18 +21,17 @@
 //! a direct forward, with the client's typed error rendered as the string
 //! the syncer logs.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tidb_goruntime::chan as mpsc;
 use std::time::Duration;
 
 use tidb_domain_serverinfo::serverinfo::KEY_OP_DEFAULT_TIMEOUT;
 use tidb_domain_serverinfo::serverinfo_syncer::EtcdOps;
 use tidb_domain_serverinfo::status_endpoint_claim::{ObservedStatusEndpointClaim, StatusEndpointClaimCreate};
-use tidb_pd_client::EtcdClient;
+use tidb_pd_client::{EtcdClient, WatchChan, WatchOptions};
 use tidb_util::etcd::LeaseClient;
-use tidb_schemaver::etcd_syncer::{EtcdWatchOps, WatchStream};
-use tidb_schemaver::{SharedRecv, WatchEvent};
+use tidb_ddl_util::watcher::EtcdWatch;
+use tidb_gocontext::Context;
+use tidb_schemaver::etcd_syncer::EtcdWatchOps;
 
 /// [`EtcdOps`] over a connected [`EtcdClient`].
 pub struct EtcdClientOps {
@@ -242,67 +241,10 @@ impl EtcdWatchOps for EtcdClientOps {
             .create(key.as_bytes(), value)
             .map_err(|error| error.to_string())
     }
+}
 
-    fn watch(
-        &self,
-        key: &str,
-        start_revision: i64,
-        with_prefix: bool,
-        require_leader: bool,
-    ) -> Result<WatchStream, String> {
-        // Go attaches `WithRequireLeader` through gRPC header metadata. The
-        // etcd-client crate exposes no metadata hook for watch requests, so
-        // the flag is accepted here but not yet enforceable in transport;
-        // the watch still fails over via its ordinary error paths.
-        let _ = require_leader;
-        let (sender, receiver) = mpsc::unbounded();
-        let stop = Arc::new(AtomicBool::new(false));
-        let canceled = Arc::clone(&stop);
-        let on_response = move |response: &tidb_pd_client::WatchResponse| {
-            if response.canceled {
-                let _ = sender.send(Err(response.cancel_error()));
-                return;
-            }
-            for event in &response.events {
-                let _ = sender.send(Ok(WatchEvent {
-                    key: String::from_utf8_lossy(&event.key).into_owned(),
-                    value: event.value.clone(),
-                    deleted: event.deleted,
-                }));
-            }
-        };
-        let watcher = if with_prefix {
-            self.client.watch_prefix_responses(
-                key.as_bytes(),
-                start_revision,
-                move || canceled.load(Ordering::Acquire),
-                on_response,
-            )
-        } else {
-            self.client.watch_key_responses(
-                key.as_bytes(),
-                start_revision,
-                move || canceled.load(Ordering::Acquire),
-                on_response,
-            )
-        }
-        .map_err(|error| error.to_string())?;
-        let thread_stop = Arc::clone(&stop);
-        tidb_goruntime::go::Builder::new()
-            .name("schemaver-etcd-watch".to_owned())
-            .spawn(move || {
-                // This thread only keeps the watcher alive until `stop`;
-                // 100 ms slices bound the stop latency without waking a
-                // hundred times a second on an idle node.
-                let _watcher = watcher;
-                while !thread_stop.load(Ordering::Acquire) {
-                    tidb_goruntime::proc::sleep(Duration::from_millis(100));
-                }
-            })
-            .map_err(|error| error.to_string())?;
-        Ok(WatchStream {
-            events: SharedRecv::new(receiver),
-            stop,
-        })
+impl EtcdWatch for EtcdClientOps {
+    fn watch(&self, ctx: &Context, key: &str, options: WatchOptions) -> WatchChan {
+        EtcdWatch::watch(self.client.as_ref(), ctx, key, options)
     }
 }

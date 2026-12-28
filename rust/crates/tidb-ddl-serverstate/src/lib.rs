@@ -20,7 +20,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use tidb_goruntime::chan::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
+use tidb_goruntime::chan::Sender;
 use tidb_goruntime::chan as mpsc;
 use std::sync::{Arc, OnceLock};
 use tidb_goruntime::sync::{Mutex, RwLock};
@@ -34,7 +34,9 @@ use tidb_metrics::ret_label;
 use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserializer, Serialize};
 use tidb_log::{Field, Value};
-use tidb_pd_client::{EtcdClient, EtcdError, EtcdWatcher};
+use tidb_ddl_util::watcher::Watcher;
+use tidb_pd_client::{EtcdClient, EtcdError};
+pub use tidb_pd_client::{WatchChan, WatchResponse};
 use tidb_util::etcd::{new_session, LeaseClient, Session, NEW_SESSION_DEFAULT_RETRY_CNT};
 use tidb_gocontext::{Context, CtxError};
 
@@ -163,71 +165,6 @@ impl<'de> DeserializeSeed<'de> for StateInfoSeed<'_> {
     }
 }
 
-/// One event delivered by Go `WatchChan`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WatchEvent {
-    /// Exact watched key.
-    pub key: Vec<u8>,
-    /// Exact value bytes (empty for deletion).
-    pub value: Vec<u8>,
-    /// Whether etcd deleted the key.
-    pub deleted: bool,
-    /// Etcd modification revision.
-    pub mod_revision: i64,
-}
-
-/// One Go `clientv3.WatchResponse`, retaining its event batch.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct WatchResponse {
-    /// Store revision carried by the etcd response header.
-    pub header_revision: i64,
-    /// Events delivered together by etcd. The memory syncer deliberately
-    /// sends an empty response as a reload notification.
-    pub events: Vec<WatchEvent>,
-    /// Whether etcd canceled this watch.
-    pub canceled: bool,
-    /// Minimum available revision for a compacted watch.
-    pub compact_revision: i64,
-    /// Server-provided cancellation reason.
-    pub cancel_reason: String,
-}
-
-/// A clonable handle onto one Go-style watch channel.
-#[derive(Clone, Debug)]
-pub struct WatchChannel(Arc<Mutex<Receiver<WatchResponse>>>);
-
-impl From<Receiver<WatchResponse>> for WatchChannel {
-    fn from(receiver: Receiver<WatchResponse>) -> Self {
-        Self(Arc::new(Mutex::new(receiver)))
-    }
-}
-
-impl WatchChannel {
-    /// Blocks for the next watch response.
-    pub fn recv(&self) -> Result<WatchResponse, RecvError> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .recv()
-    }
-
-    /// Waits at most `timeout` for the next watch response.
-    pub fn recv_timeout(&self, timeout: Duration) -> Result<WatchResponse, RecvTimeoutError> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .recv_timeout(timeout)
-    }
-
-    /// Receives an already-buffered response without blocking.
-    pub fn try_recv(&self) -> Result<WatchResponse, TryRecvError> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .try_recv()
-    }
-}
-
 /// Failures exposed by the server-state syncer.
 #[derive(Debug)]
 pub enum Error {
@@ -283,7 +220,7 @@ pub trait Syncer: Send + Sync {
     /// Whether the last loaded state is upgrading.
     fn is_upgrading_state(&self) -> bool;
     /// Returns the syncer's watch channel.
-    fn watch_chan(&self) -> Option<WatchChannel>;
+    fn watch_chan(&self) -> Option<WatchChan>;
     /// Re-establishes the watch.
     fn rewatch(&self, context: &Context);
 }
@@ -291,67 +228,29 @@ pub trait Syncer: Send + Sync {
 /// Go `etcdSyncer`.
 pub struct EtcdSyncer {
     client: Arc<EtcdClient>,
-    path: Vec<u8>,
+    path: String,
     cluster_state: RwLock<StateInfo>,
-    watcher: Arc<Mutex<Option<(EtcdWatcher, WatchChannel)>>>,
+    watcher: Watcher,
     session: Mutex<Option<Session>>,
 }
 
 impl EtcdSyncer {
     /// Go `NewEtcdSyncer`.
-    pub fn new(client: Arc<EtcdClient>, path: impl Into<Vec<u8>>) -> Self {
+    pub fn new(client: Arc<EtcdClient>, path: &str) -> Self {
         Self {
             client,
-            path: path.into(),
+            path: path.to_owned(),
             cluster_state: RwLock::new(StateInfo::new(STATE_NORMAL_RUNNING)),
-            watcher: Arc::new(Mutex::new(None)),
+            watcher: Watcher::default(),
             session: Mutex::new(None),
         }
-    }
-
-    fn make_watch(
-        client: &EtcdClient,
-        path: Vec<u8>,
-        context: Context,
-    ) -> Result<(EtcdWatcher, WatchChannel), EtcdError> {
-        let (sender, receiver) = mpsc::unbounded();
-        let event_key = path.clone();
-        let cancel_context = context.clone();
-        let watcher = client.watch_key_responses(
-            path,
-            0,
-            move || cancel_context.err().is_some(),
-            move |response| {
-                let _ = sender.send(WatchResponse {
-                    header_revision: response.header_revision,
-                    events: response
-                        .events
-                        .iter()
-                        .map(|event| WatchEvent {
-                            key: event_key.clone(),
-                            value: event.value.clone(),
-                            deleted: event.deleted,
-                            mod_revision: event.mod_revision,
-                        })
-                        .collect(),
-                    canceled: response.canceled,
-                    compact_revision: response.compact_revision,
-                    cancel_reason: response.cancel_reason.clone(),
-                });
-            },
-        )?;
-        Ok((watcher, WatchChannel(Arc::new(Mutex::new(receiver)))))
-    }
-
-    fn start_watch(&self, context: &Context) -> Result<(EtcdWatcher, WatchChannel), EtcdError> {
-        Self::make_watch(&self.client, self.path.clone(), context.clone())
     }
 
     fn get_with_retry(&self, context: &Context) -> Result<Option<Vec<u8>>, Error> {
         let mut last = None;
         for _ in 0..KEY_OP_DEFAULT_RETRY_COUNT {
             let timeout = child_timeout(context, GET_KEY_TIMEOUT)?;
-            match self.client.get_with_timeout(&self.path, timeout) {
+            match self.client.get_with_timeout(self.path.as_bytes(), timeout) {
                 Ok(value) => return Ok(value),
                 Err(error) => {
                     tidb_ddl_logutil::ddl_logger().info(
@@ -359,7 +258,7 @@ impl EtcdSyncer {
                         &[
                             Field::new(
                                 "key",
-                                Value::Str(String::from_utf8_lossy(&self.path).into_owned()),
+                                Value::Str(self.path.clone()),
                             ),
                             Field::new(
                                 "error",
@@ -384,7 +283,7 @@ impl EtcdSyncer {
         let mut last = None;
         for retry_count in 0..KEY_OP_DEFAULT_RETRY_COUNT {
             let timeout = child_timeout(context, PUT_KEY_TIMEOUT)?;
-            match self.client.put_with_timeout(&self.path, value, timeout) {
+            match self.client.put_with_timeout(self.path.as_bytes(), value, timeout) {
                 Ok(()) => return Ok(()),
                 Err(error) => {
                     RETRYABLE_ERROR_COUNT
@@ -395,7 +294,7 @@ impl EtcdSyncer {
                         &[
                             Field::new(
                                 "key",
-                                Value::Str(String::from_utf8_lossy(&self.path).into_owned()),
+                                Value::Str(self.path.clone()),
                             ),
                             Field::new(
                                 "value",
@@ -426,7 +325,7 @@ impl Syncer for EtcdSyncer {
     fn init(&self, context: &Context) -> Result<(), Error> {
         let started = Instant::now();
         let result = (|| {
-            let log_prefix = format!("[{STATE_PROMPT}] {}", String::from_utf8_lossy(&self.path));
+            let log_prefix = format!("[{STATE_PROMPT}] {}", self.path);
             let etcd_cli = Arc::clone(&self.client) as Arc<dyn LeaseClient>;
             let session =
                 new_session(context, &log_prefix, &etcd_cli, NEW_SESSION_DEFAULT_RETRY_CNT, SESSION_TTL_SECONDS)
@@ -436,12 +335,7 @@ impl Syncer for EtcdSyncer {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
             self.get_global_state(context)?;
-            if let Ok(watcher) = self.start_watch(context) {
-                *self
-                    .watcher
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(watcher);
-            }
+            self.watcher.watch(context, self.client.as_ref(), &self.path);
             Ok(())
         })();
         DDL_DEPLOY_SYNCER_DURATION
@@ -476,7 +370,7 @@ impl Syncer for EtcdSyncer {
                 &[
                     Field::new(
                         "key",
-                        Value::Str(String::from_utf8_lossy(&self.path).into_owned()),
+                        Value::Str(self.path.clone()),
                     ),
                     Field::new("value", Value::ByteString(value)),
                     Field::new(
@@ -508,34 +402,12 @@ impl Syncer for EtcdSyncer {
             == STATE_UPGRADING
     }
 
-    fn watch_chan(&self) -> Option<WatchChannel> {
-        self.watcher
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|(_, receiver)| receiver.clone())
+    fn watch_chan(&self) -> Option<WatchChan> {
+        self.watcher.watch_chan()
     }
 
     fn rewatch(&self, context: &Context) {
-        let started = Instant::now();
-        *self
-            .watcher
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        let client = Arc::clone(&self.client);
-        let path = self.path.clone();
-        let context = context.clone();
-        let watcher_slot = Arc::clone(&self.watcher);
-        let _ = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
-            .name("ddl-state-rewatch".to_owned()), move || {
-                let watcher = Self::make_watch(&client, path, context);
-                if let Ok(watcher) = watcher {
-                    *watcher_slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(watcher);
-                }
-                tidb_ddl_util::watcher::rewatch_finished(started);
-            });
+        self.watcher.rewatch(context, self.client.clone(), &self.path);
     }
 }
 
@@ -546,7 +418,7 @@ fn memory_cluster_state() -> &'static RwLock<Option<StateInfo>> {
 
 /// Go `memSyncer`.
 pub struct MemSyncer {
-    watch: Mutex<Option<(Sender<WatchResponse>, WatchChannel)>>,
+    watch: Mutex<Option<(Sender<WatchResponse>, WatchChan)>>,
 }
 
 impl MemSyncer {
@@ -571,7 +443,7 @@ impl Syncer for MemSyncer {
             .watch
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((sender, WatchChannel(Arc::new(Mutex::new(receiver)))));
+            Some((sender, receiver.into()));
         let mut state = memory_cluster_state()
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -622,7 +494,7 @@ impl Syncer for MemSyncer {
             == STATE_UPGRADING
     }
 
-    fn watch_chan(&self) -> Option<WatchChannel> {
+    fn watch_chan(&self) -> Option<WatchChan> {
         self.watch
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -636,6 +508,7 @@ impl Syncer for MemSyncer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tidb_goruntime::chan::{RecvTimeoutError, TryRecvError};
     use prometheus::core::Collector;
 
     fn memory_test_guard() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
@@ -780,13 +653,13 @@ mod tests {
             Arc::new(EtcdClient::connect(["127.0.0.1:1"], Duration::from_secs(1)).unwrap());
         let syncer = EtcdSyncer::new(client, SERVER_GLOBAL_STATE);
         let (context, cancel) = Context::with_cancel(&Context::background());
-        let (watcher, channel) = syncer.start_watch(&context).unwrap();
+        syncer.watcher.watch(&context, syncer.client.as_ref(), &syncer.path);
+        let channel = syncer.watch_chan().unwrap();
         cancel.cancel();
         assert_eq!(
             channel.recv_timeout(Duration::from_secs(1)),
             Err(RecvTimeoutError::Disconnected)
         );
-        drop(watcher);
     }
 
     #[cfg(feature = "failpoints")]

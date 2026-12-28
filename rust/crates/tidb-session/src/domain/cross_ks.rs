@@ -132,7 +132,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         let server_state: Arc<dyn tidb_ddl_serverstate::Syncer> = match &etcd {
             Some(client) => Arc::new(tidb_ddl_serverstate::EtcdSyncer::new(
                 client.clone(),
-                tidb_ddl_serverstate::SERVER_GLOBAL_STATE.as_bytes(),
+                tidb_ddl_serverstate::SERVER_GLOBAL_STATE,
             )),
             None => Arc::new(tidb_ddl_serverstate::MemSyncer::new()),
         };

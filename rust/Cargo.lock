@@ -6111,11 +6111,13 @@ dependencies = [
  "tidb-config-kerneltype",
  "tidb-ddl-logutil",
  "tidb-dev-unify",
+ "tidb-gocontext",
  "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
  "tidb-metrics",
+ "tidb-pd-client",
  "tidb-tracing",
 ]
 
@@ -11863,7 +11865,6 @@ dependencies = [
  "futures",
  "rustls",
  "tidb-config-kerneltype",
- "tidb-ddl-util",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-grpc-transport",

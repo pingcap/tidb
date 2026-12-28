@@ -17,6 +17,9 @@ workspace = true
 [dependencies]
 tidb-ddl-logutil = { path = "../tidb-ddl-logutil" }
 tidb-metrics = { path = "../tidb-metrics" }
+tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-pd-client = { path = "../tidb-pd-client" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

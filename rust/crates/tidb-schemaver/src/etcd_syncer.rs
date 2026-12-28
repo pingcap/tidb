@@ -46,7 +46,6 @@
 //! Its session is [`tidb_util::etcd::Session`].
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tidb_goruntime::chan as mpsc;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -59,7 +58,8 @@ use tidb_domain_serverinfo::serverinfo_syncer::{
     delete_key_from_etcd, join_host_port, log_put_kv_failed, put_kv_to_etcd, EtcdOps,
 };
 use tidb_log::{Field, Value};
-use tidb_pd_client::KEY_OP_RETRY_INTERVAL;
+use tidb_ddl_util::watcher::{EtcdWatch, Watcher};
+use tidb_pd_client::{WatchOptions, KEY_OP_RETRY_INTERVAL};
 use tidb_logutil::zap_error;
 use tidb_metrics::ddl::{
     DDL_DEPLOY_SYNCER_DURATION, DDL_OWNER_HANDLE_SYNCER_DURATION, DDL_UPDATE_SELF_VER_DURATION,
@@ -70,8 +70,8 @@ use tidb_util::etcd::{
 };
 
 use crate::{
-    mdl_enabled, AllServerInfo, Context, DoneCh, GlobalVerRx, SharedRecv, SyncSummary, Syncer,
-    WatchEvent, CHECK_VERS_INTERVAL, DDL_ALL_SCHEMA_VERSIONS, DDL_ALL_SCHEMA_VERSIONS_BY_JOB,
+    mdl_enabled, AllServerInfo, Context, DoneCh, SharedRecv, SyncSummary, Syncer,
+    WatchChan, CHECK_VERS_INTERVAL, DDL_ALL_SCHEMA_VERSIONS, DDL_ALL_SCHEMA_VERSIONS_BY_JOB,
     DDL_GLOBAL_SCHEMA_VERSION, DDL_PROMPT, INITIAL_VERSION, KEY_OP_DEFAULT_RETRY_CNT,
     KEY_OP_DEFAULT_TIMEOUT, PUT_KEY_RETRY_UNLIMITED,
     SESSION_TTL_SECONDS,
@@ -82,7 +82,7 @@ pub type PrefixRead = (Vec<(String, Vec<u8>)>, i64);
 
 /// The extra etcd surface this package needs beyond
 /// [`EtcdOps`](tidb_domain_serverinfo::serverinfo_syncer::EtcdOps).
-pub trait EtcdWatchOps: EtcdOps {
+pub trait EtcdWatchOps: EtcdOps + EtcdWatch {
     /// `KV.Get` with `WithPrefix()`, answering the entries plus the store
     /// revision the read saw (`resp.Header.Revision`).
     ///
@@ -117,44 +117,6 @@ pub trait EtcdWatchOps: EtcdOps {
     /// # Errors
     /// Transport or store failure.
     fn put_if_not_exists(&self, key: &str, value: &[u8]) -> Result<bool, String>;
-
-    /// `Watch(key, WithRev(start_revision))`, optionally with `WithPrefix()`:
-    /// events from `start_revision` on, streamed until the stream ends or
-    /// [`WatchStream::stop_watching`] fires. A reconnected implementation is
-    /// expected to resume from where it left off, like Go's watch channel.
-    ///
-    /// `require_leader` mirrors Go's `clientv3.WithRequireLeader`: when set,
-    /// the stream must error out promptly if the connected etcd loses its
-    /// leader, so the caller rebuilds the watch instead of idling on a
-    /// follower (Go sets it only for the job-version mirror watch,
-    /// syncer.go:519).
-    ///
-    /// # Errors
-    /// Failure establishing the watch.
-    fn watch(
-        &self,
-        key: &str,
-        start_revision: i64,
-        with_prefix: bool,
-        require_leader: bool,
-    ) -> Result<WatchStream, String>;
-}
-
-/// One running prefix watch: an event queue plus the switch that ends it.
-#[derive(Debug)]
-pub struct WatchStream {
-    /// Events in store order; an `Err` is Go's `wresp.Err()` -- the watch
-    /// itself failed (compaction, transport) and the caller must restart.
-    pub events: SharedRecv<Result<WatchEvent, String>>,
-    /// Set this to ask the implementation to stop promptly.
-    pub stop: Arc<AtomicBool>,
-}
-
-impl WatchStream {
-    /// Ends the watch. Idempotent.
-    pub fn stop_watching(&self) {
-        self.stop.store(true, Ordering::Release);
-    }
 }
 
 /// Go `util.PutKVToEtcdMono`: PUT monotonously, via read-modify-CAS on the
@@ -310,138 +272,6 @@ impl NodeVersions {
     }
 }
 
-/// Go `util.Watcher` reduced to this package's single use: one watch on the
-/// global schema version key, re-established by `rewatch`. The stream object
-/// itself parks in a thread whose only job is to keep it alive until the
-/// next `rewatch` ends it.
-struct GlobalVerWatcher {
-    etcd: Arc<dyn EtcdWatchOps>,
-    current: Mutex<Option<ActiveGlobalWatch>>,
-}
-
-struct ActiveGlobalWatch {
-    receiver: GlobalVerRx,
-    stop: Arc<AtomicBool>,
-}
-
-impl GlobalVerWatcher {
-    fn new(etcd: Arc<dyn EtcdWatchOps>) -> Self {
-        Self {
-            etcd,
-            current: Mutex::new(None),
-        }
-    }
-
-    /// Go `Watcher.Watch`: start feeding the global-version channel.
-    fn watch(&self, ctx: &Context) {
-        self.start_watch(ctx, false);
-    }
-
-    /// Go `Watcher.Rewatch`: end the old watch, start a fresh one. A new
-    /// channel replaces the old, exactly as upstream swaps `watchCh`.
-    fn rewatch(&self, ctx: &Context) {
-        let start_time = std::time::Instant::now();
-        self.start_watch(ctx, true);
-        tidb_ddl_util::watcher::rewatch_finished(start_time);
-    }
-
-    fn start_watch(&self, ctx: &Context, replay_current: bool) {
-        if let Some(previous) = self
-            .current
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            previous.stop.store(true, Ordering::Release);
-        }
-        // Establish the replacement watch from an authoritative read.  A
-        // watch created at revision 0 can miss a version published between a
-        // failed watch and its replacement; replay the current value and
-        // continue from the read revision, matching Go's range-then-watch
-        // handoff semantics.
-        let (current_value, revision) = if replay_current {
-            self.etcd
-                .get_with_mod_revision(DDL_GLOBAL_SCHEMA_VERSION)
-                .unwrap_or((None, 0))
-        } else {
-            (None, 0)
-        };
-        let start_revision = if revision > 0 { revision + 1 } else { 0 };
-        match self
-            .etcd
-            .watch(DDL_GLOBAL_SCHEMA_VERSION, start_revision, false, false)
-        {
-            Ok(stream) => {
-                // A forwarding thread turns the raw stream into Go's watch
-                // channel: plain events for the consumer, ended on error.
-                let (sender, receiver) = mpsc::unbounded::<WatchEvent>();
-                *self
-                    .current
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ActiveGlobalWatch {
-                    receiver: SharedRecv::new(receiver),
-                    stop: Arc::clone(&stream.stop),
-                });
-                let watch_ctx = ctx.clone();
-                if let Some(value) = current_value {
-                    let _ = sender.send(WatchEvent {
-                        key: DDL_GLOBAL_SCHEMA_VERSION.to_owned(),
-                        value,
-                        deleted: false,
-                    });
-                }
-                tidb_goruntime::go::Builder::new()
-                    .name("ddl-global-ver-watch".to_owned())
-                    .spawn(move || {
-                        loop {
-                            match stream.events.recv_timeout(Duration::from_millis(50)) {
-                                crate::Recv::Item(Ok(event)) => {
-                                    if sender.send(event).is_err() {
-                                        return;
-                                    }
-                                }
-                                // A failed watch ends this channel, exactly
-                                // like Go's closed watchCh; the consumer's
-                                // rewatch starts a new one.
-                                crate::Recv::Item(Err(_)) | crate::Recv::Closed => return,
-                                crate::Recv::Timeout => {
-                                    if stream.stop.load(Ordering::Acquire)
-                                        || watch_ctx.err().is_some()
-                                    {
-                                        stream.stop_watching();
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    })
-                    .ok();
-            }
-            // Go's `etcdCli.Watch` cannot fail here: its errors arrive on
-            // the channel, whose close makes the consumer rewatch. A watch
-            // this seam cannot start leaves no channel to close, a Rust-only
-            // degraded state Go has no line for.
-            Err(error) => {
-                eprintln!(
-                    "{{\"level\":\"warn\",\"event\":\"watch global schema version failed\",\"error\":{error:?}}}"
-                );
-            }
-        }
-    }
-
-    /// Go `Watcher.WatchChan`.
-    fn watch_chan(&self) -> GlobalVerRx {
-        let current = self
-            .current
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match &*current {
-            Some(active) => SharedRecv::clone(&active.receiver),
-            None => never_channel(),
-        }
-    }
-}
-
 fn never_channel<T>() -> SharedRecv<T> {
     let (sender, receiver) = mpsc::unbounded::<T>();
     std::mem::forget(sender);
@@ -454,7 +284,7 @@ pub struct EtcdSyncer {
     self_schema_ver_path: String,
     ddl_id: String,
     session: Mutex<Option<Arc<Session>>>,
-    global_ver_watcher: GlobalVerWatcher,
+    global_ver_watcher: Watcher,
     all_server_info: Mutex<Option<AllServerInfo>>,
     job_node_versions: Mutex<HashMap<i64, Arc<NodeVersions>>>,
     job_node_ver_prefix: String,
@@ -464,7 +294,7 @@ pub struct EtcdSyncer {
 /// [`Syncer::set_server_info_syncer`], exactly like Go.
 pub fn new_etcd_syncer(etcd: Arc<dyn EtcdWatchOps>, id: &str) -> EtcdSyncer {
     EtcdSyncer {
-        global_ver_watcher: GlobalVerWatcher::new(Arc::clone(&etcd)),
+        global_ver_watcher: Watcher::default(),
         etcd,
         self_schema_ver_path: format!("{DDL_ALL_SCHEMA_VERSIONS}/{id}"),
         ddl_id: id.to_owned(),
@@ -685,7 +515,7 @@ impl Syncer for EtcdSyncer {
             self.etcd
                 .put_if_not_exists(DDL_GLOBAL_SCHEMA_VERSION, INITIAL_VERSION.as_bytes())?;
             let session = self.new_session(ctx, NEW_SESSION_DEFAULT_RETRY_CNT)?;
-            self.global_ver_watcher.watch(ctx);
+            self.global_ver_watcher.watch(ctx, self.etcd.as_ref(), DDL_GLOBAL_SCHEMA_VERSION);
             put_kv_to_etcd(
                 ctx,
                 self.etcd.as_ref(),
@@ -730,13 +560,13 @@ impl Syncer for EtcdSyncer {
     }
 
     /// Go `GlobalVersionCh`.
-    fn global_version_ch(&self) -> GlobalVerRx {
+    fn global_version_ch(&self) -> Option<WatchChan> {
         self.global_ver_watcher.watch_chan()
     }
 
     /// Go `WatchGlobalSchemaVer`.
     fn watch_global_schema_ver(&self, ctx: &Context) {
-        self.global_ver_watcher.rewatch(ctx);
+        self.global_ver_watcher.rewatch(ctx, self.etcd.clone(), DDL_GLOBAL_SCHEMA_VERSION);
     }
 
     /// Go `UpdateSelfVersion`: MDL ON reports under the job prefix with a
@@ -868,49 +698,24 @@ impl EtcdSyncer {
             self.handle_job_schema_ver_kv(key, value, false);
         }
 
-        let stream = match self
-            .etcd
-            .watch(&self.job_node_ver_prefix, revision + 1, true, true)
-        {
-            Ok(stream) => stream,
-            Err(error) => {
+        let options = WatchOptions { start_revision: revision + 1, with_prefix: true, require_leader: true };
+        let watch_ch = self.etcd.watch(ctx, &self.job_node_ver_prefix, options);
+        while ctx.err().is_none() {
+            let mut wresp = match watch_ch.recv_timeout(Duration::from_millis(50)) {
+                Ok(wresp) => wresp,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                // The context was canceled, else a response with an error came first.
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            };
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/schemaver/mockCompaction").is_some() {
+                wresp.compact_revision = 123;
+            }
+            if let Some(error) = wresp.err() {
                 ddl_logger().warn("watch job version failed", &[zap_error(error)]);
                 return;
             }
-        };
-        loop {
-            if ctx.err().is_some() {
-                stream.stop_watching();
-                return;
-            }
-            match stream.events.recv_timeout(Duration::from_millis(50)) {
-                crate::Recv::Item(Ok(event)) => {
-                    // Go sets the response's CompactRevision, so wresp.Err()
-                    // is clientv3's ErrCompacted.
-                    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/schemaver/mockCompaction").is_some() {
-                        ddl_logger().warn(
-                            "watch job version failed",
-                            &[zap_error("etcdserver: mvcc: required revision has been compacted")],
-                        );
-                        stream.stop_watching();
-                        return;
-                    }
-                    self.handle_job_schema_ver_kv(&event.key, &event.value, event.deleted);
-                }
-                crate::Recv::Item(Err(error)) => {
-                    ddl_logger().warn("watch job version failed", &[zap_error(&error)]);
-                    stream.stop_watching();
-                    return;
-                }
-                crate::Recv::Closed => {
-                    stream.stop_watching();
-                    return;
-                }
-                crate::Recv::Timeout => {
-                    if stream.stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                }
+            for event in &wresp.events {
+                self.handle_job_schema_ver_kv(&String::from_utf8_lossy(&event.key), &event.value, event.deleted);
             }
         }
     }
@@ -1111,9 +916,11 @@ mod tests {
 
     use tidb_domain_serverinfo::serverinfo::{DynamicInfo, ServerInfo, StaticInfo};
 
+    use tidb_pd_client::EtcdWatchEvent;
+
     use super::*;
     use crate::{
-        globals_test_lock, set_check_vers_first_wait_time, Context, Syncer,
+        WatchResponse, globals_test_lock, set_check_vers_first_wait_time, Context, Syncer,
         DDL_ALL_SCHEMA_VERSIONS_BY_JOB, DDL_GLOBAL_SCHEMA_VERSION,
     };
 
@@ -1130,7 +937,7 @@ mod tests {
     struct FakeState {
         kv: Mutex<BTreeMap<String, FakeEntry>>,
         /// Revision-ordered MVCC events retained for watch replay.
-        events: Mutex<Vec<(i64, WatchEvent)>>,
+        events: Mutex<Vec<EtcdWatchEvent>>,
         cond: Condvar,
         revision: AtomicI64,
         leases: AtomicI64,
@@ -1152,6 +959,12 @@ mod tests {
     }
 
     impl FakeEtcd {
+        fn record(&self, mod_revision: i64, key: &str, value: &[u8], deleted: bool) {
+            let event = EtcdWatchEvent { key: key.into(), deleted, value: value.to_vec(), mod_revision };
+            self.state.events.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+            self.state.cond.notify_all();
+        }
+
         fn put_raw(&self, key: &str, value: &str) {
             let mut kv = self.state.kv.lock().unwrap_or_else(|e| e.into_inner());
             let rev = self.state.revision.fetch_add(1, AtomicOrdering::SeqCst) + 1;
@@ -1163,19 +976,7 @@ mod tests {
                     lease: None,
                 },
             );
-            self.state
-                .events
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((
-                    rev,
-                    WatchEvent {
-                        key: key.to_owned(),
-                        value: value.as_bytes().to_vec(),
-                        deleted: false,
-                    },
-                ));
-            self.state.cond.notify_all();
+            self.record(rev, key, value.as_bytes(), false);
         }
 
         fn delete_raw(&self, key: &str) {
@@ -1184,19 +985,7 @@ mod tests {
             drop(kv);
             if existed {
                 let rev = self.state.revision.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-                self.state
-                    .events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((
-                        rev,
-                        WatchEvent {
-                            key: key.to_owned(),
-                            value: Vec::new(),
-                            deleted: true,
-                        },
-                    ));
-                self.state.cond.notify_all();
+                self.record(rev, key, b"", true);
             }
         }
 
@@ -1256,19 +1045,7 @@ mod tests {
                     lease: Some(lease),
                 },
             );
-            self.state
-                .events
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((
-                    rev,
-                    WatchEvent {
-                        key: key.to_owned(),
-                        value: value.to_vec(),
-                        deleted: false,
-                    },
-                ));
-            self.state.cond.notify_all();
+            self.record(rev, key, value, false);
             Ok(())
         }
         fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
@@ -1295,21 +1072,9 @@ mod tests {
                 for key in &doomed {
                     kv.remove(key);
                 }
-                self.state
-                    .events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend(doomed.into_iter().map(|key| {
-                        (
-                            rev,
-                            WatchEvent {
-                                key,
-                                value: Vec::new(),
-                                deleted: true,
-                            },
-                        )
-                    }));
-                self.state.cond.notify_all();
+                for key in &doomed {
+                    self.record(rev, key, b"", true);
+                }
             }
             Ok(())
         }
@@ -1361,19 +1126,7 @@ mod tests {
                     lease: previous_lease,
                 },
             );
-            self.state
-                .events
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((
-                    rev,
-                    WatchEvent {
-                        key: key.to_owned(),
-                        value: value.to_vec(),
-                        deleted: false,
-                    },
-                ));
-            self.state.cond.notify_all();
+            self.record(rev, key, value, false);
             Ok(true)
         }
         fn put_if_not_exists(&self, key: &str, value: &[u8]) -> Result<bool, String> {
@@ -1390,82 +1143,49 @@ mod tests {
                     lease: None,
                 },
             );
-            self.state
-                .events
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((
-                    rev,
-                    WatchEvent {
-                        key: key.to_owned(),
-                        value: value.to_vec(),
-                        deleted: false,
-                    },
-                ));
-            self.state.cond.notify_all();
+            self.record(rev, key, value, false);
             Ok(true)
         }
-        fn watch(
-            &self,
-            key: &str,
-            start_revision: i64,
-            with_prefix: bool,
-            _require_leader: bool,
-        ) -> Result<WatchStream, String> {
-            let (sender, receiver) = mpsc::unbounded::<Result<WatchEvent, String>>();
-            let stop = Arc::new(AtomicBool::new(false));
-            let state = Arc::clone(&self.state);
-            let key = key.to_owned();
-            let thread_stop = Arc::clone(&stop);
+    }
+
+    impl EtcdWatch for FakeEtcd {
+        fn watch(&self, ctx: &Context, key: &str, options: WatchOptions) -> WatchChan {
+            let (sender, receiver) = mpsc::unbounded();
+            let (state, ctx, key) = (Arc::clone(&self.state), ctx.clone(), key.as_bytes().to_vec());
             // An etcd watch without `WithRev` starts after the revision
             // current when the watch is created; an explicit revision is
             // inclusive.
-            let start_revision = if start_revision == 0 {
-                state.revision.load(AtomicOrdering::SeqCst) + 1
-            } else {
-                start_revision
+            let mut next_revision = match options.start_revision {
+                0 => state.revision.load(AtomicOrdering::SeqCst) + 1,
+                revision => revision,
             };
             std::thread::Builder::new()
                 .name("fake-etcd-watch".to_owned())
                 .spawn(move || {
-                    let mut next_revision = start_revision;
-                    loop {
-                        let events: Vec<(i64, WatchEvent)> = state
+                    while ctx.err().is_none() {
+                        let events: Vec<EtcdWatchEvent> = state
                             .events
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .iter()
-                            .filter(|(revision, event)| {
-                                *revision >= next_revision
-                                    && if with_prefix {
-                                        event.key.starts_with(&key)
-                                    } else {
-                                        event.key == key
-                                    }
+                            .filter(|event| {
+                                event.mod_revision >= next_revision
+                                    && if options.with_prefix { event.key.starts_with(&key) } else { event.key == key }
                             })
                             .cloned()
                             .collect();
-                        for (revision, event) in events {
-                            if thread_stop.load(AtomicOrdering::Acquire) {
+                        if let Some(last) = events.last() {
+                            next_revision = last.mod_revision + 1;
+                            if sender.send(WatchResponse { events, ..WatchResponse::default() }).is_err() {
                                 return;
                             }
-                            if sender.send(Ok(event)).is_err() {
-                                return;
-                            }
-                            next_revision = next_revision.max(revision + 1);
-                        }
-                        if thread_stop.load(AtomicOrdering::Acquire) {
-                            return;
                         }
                         let kv = state.kv.lock().unwrap_or_else(|e| e.into_inner());
                         let _unused_guard = state.cond.wait_timeout(kv, Duration::from_millis(2));
                     }
                 })
-                .map_err(|error| error.to_string())?;
-            Ok(WatchStream {
-                events: SharedRecv::new(receiver),
-                stop,
-            })
+                .expect("start the fake watch");
+            receiver.into()
         }
     }
 
@@ -1587,21 +1307,28 @@ mod tests {
 
     // ---- Go TestSyncJobSchemaVerLoop ----
 
+    /// Go `watcher.Rewatch`: there is no channel until the new watch exists,
+    /// and that one carries only what is written after it.
     #[test]
-    fn global_watch_replays_version_published_before_rewatch() {
+    fn a_rewatch_reads_only_newer_global_versions() {
         let _guard = globals_test_lock();
         let etcd = FakeEtcd::default();
         etcd.put_raw(DDL_GLOBAL_SCHEMA_VERSION, "39");
         let syncer = new_syncer(&etcd);
         let ctx = Context::background();
+        assert!(syncer.global_version_ch().is_none());
         syncer.init(&ctx).unwrap();
         syncer.watch_global_schema_ver(&ctx);
-
-        let event = watch_rx_next(&syncer.global_version_ch(), Duration::from_secs(1))
-            .expect("authoritative global version replay");
-        assert_eq!(event.key, DDL_GLOBAL_SCHEMA_VERSION);
-        assert_eq!(event.value, b"39");
-        assert!(!event.deleted);
+        let watch_ch = loop {
+            match syncer.global_version_ch() {
+                Some(watch_ch) => break watch_ch,
+                None => tidb_goruntime::proc::sleep(Duration::from_millis(1)),
+            }
+        };
+        etcd.put_raw(DDL_GLOBAL_SCHEMA_VERSION, "40");
+        let response = watch_ch.recv_timeout(Duration::from_secs(5)).unwrap();
+        let values: Vec<_> = response.events.iter().map(|event| event.value.as_slice()).collect();
+        assert_eq!(values, [b"40"]);
     }
 
     #[test]
@@ -1953,19 +1680,12 @@ mod tests {
         }
 
         // for watchCh: OwnerUpdateGlobalVersion must reach GlobalVersionCh.
-        let watch_rx = one.global_version_ch();
-        let (tx, rx) = mpsc::unbounded::<WatchEvent>();
-        std::thread::spawn(move || {
-            if let Some(event) = watch_rx_next(&watch_rx, Duration::from_secs(3)) {
-                let _ = tx.send(event);
-            }
-        });
+        let watch_ch = one.global_version_ch().expect("watched by init");
         let current_ver: i64 = 123;
         one.owner_update_global_version(&ctx, current_ver).unwrap();
-        let event = rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("get update version failed");
-        assert_eq!(DDL_GLOBAL_SCHEMA_VERSION, event.key);
+        let response = watch_ch.recv_timeout(Duration::from_secs(3)).expect("get update version failed");
+        let event = &response.events[0];
+        assert_eq!(DDL_GLOBAL_SCHEMA_VERSION.as_bytes(), event.key);
         assert_eq!(current_ver.to_string().as_bytes(), event.value.as_slice());
 
         // for CheckAllVersions: nothing has reported 123 yet.
@@ -2024,18 +1744,6 @@ mod tests {
         set_check_vers_first_wait_time(origin);
         tidb_vardef::set_enable_mdl(false);
         drop(guard);
-    }
-
-    fn watch_rx_next(rx: &GlobalVerRx, wait: Duration) -> Option<WatchEvent> {
-        let deadline = std::time::Instant::now() + wait;
-        while std::time::Instant::now() < deadline {
-            match rx.recv_timeout(Duration::from_millis(20)) {
-                crate::Recv::Item(item) => return Some(item),
-                crate::Recv::Closed => return None,
-                crate::Recv::Timeout => {}
-            }
-        }
-        None
     }
 
     fn is_deadline_error(result: Result<SyncSummary, String>) -> bool {

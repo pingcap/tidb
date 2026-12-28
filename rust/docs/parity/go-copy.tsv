@@ -960,7 +960,6 @@ text	column index is outside the input row	2
 text	cross keyspace runtime holderID must not be empty	2
 text	encoding/hex: odd length hex string	2
 text	etcd-cli put kv failed	3
-text	etcdserver: mvcc: required revision has been compacted	2	the second is the error the mockCompaction failpoint makes
 text	external timestamp is greater than global tso	3
 text	failed to create file	3
 text	failed to open file	3
@@ -1135,8 +1134,6 @@ type	tidb-datatype::ScalarStringValue tidb-executor-aggfuncs::MaxMinKind	11
 type	tidb-datatype::TimezoneParts tidb-datatype::TimezoneSuffix	5
 type	tidb-ddl-label::RegionLabel tikv-client-rs::RegionLabel	4
 type	tidb-ddl-label::Rule tikv-client-rs::LabelRule	5
-type	tidb-ddl-serverstate::WatchEvent tidb-schemaver::WatchEvent	3
-type	tidb-ddl-serverstate::WatchResponse tidb-pd-client::WatchResponse	5
 type	tidb-ddl::MultiSchemaNames tidb-model::MultiSchemaInfo	9
 type	tidb-ddl::RecordedObjStore tidb-dxf-importinto::RecordedObjStore	4
 type	tidb-distsql::PagingConfig tidb-kv::Paging	4

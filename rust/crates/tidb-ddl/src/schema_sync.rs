@@ -47,7 +47,8 @@ use tidb_infoschema_issyncer::mdl_info_load::{refresh_mdl_check_table_info, MdlJ
 use tidb_infoschema_isvalidator::{SchemaValidator, Validator as _};
 use tidb_pd_client::EtcdClient;
 use tidb_schemaver::etcd_syncer::new_etcd_syncer;
-use tidb_schemaver::{Context as SchemaVersionContext, Recv, Syncer as SchemaVersionSyncer};
+use tidb_goruntime::chan::RecvTimeoutError;
+use tidb_schemaver::{Context as SchemaVersionContext, Recv, Syncer as SchemaVersionSyncer, WatchResponse};
 
 /// The tables live local work still reads at older schema versions.
 ///
@@ -590,9 +591,6 @@ impl Drop for SchemaSyncAck {
 }
 
 /// Forwards Go's `GlobalVersionCh` events to the catalog reload waker.
-///
-/// The receiver is reacquired after a closed watch because the etcd syncer
-/// replaces its channel when `watch_global_schema_ver` re-establishes it.
 fn run_global_version_watch_loop(
     syncer: &dyn SchemaVersionSyncer,
     context: &SchemaVersionContext,
@@ -600,10 +598,14 @@ fn run_global_version_watch_loop(
     stop: &AtomicBool,
 ) {
     while !stop.load(Ordering::SeqCst) {
+        let wait = Duration::from_millis(50);
+        // The channel is taken again each time: a rewatch replaces it.
+        let Some(global_version_ch) = syncer.global_version_ch() else {
+            tidb_goruntime::proc::sleep(wait);
+            continue;
+        };
         handle_global_version_recv(
-            syncer
-                .global_version_ch()
-                .recv_timeout(Duration::from_millis(50)),
+            global_version_ch.recv_timeout(wait),
             syncer,
             context,
             reload_waker,
@@ -612,20 +614,21 @@ fn run_global_version_watch_loop(
 }
 
 fn handle_global_version_recv(
-    recv: Recv<tidb_schemaver::WatchEvent>,
+    recv: Result<WatchResponse, RecvTimeoutError>,
     syncer: &dyn SchemaVersionSyncer,
     context: &SchemaVersionContext,
     reload_waker: &CatalogReloadWaker,
 ) {
     match recv {
-        Recv::Item(_) => reload_waker.nudge(),
-        Recv::Timeout => {}
-        Recv::Closed => {
+        Ok(_) => reload_waker.nudge(),
+        Err(RecvTimeoutError::Timeout) => {}
+        Err(RecvTimeoutError::Disconnected) => {
             // Go's SyncLoop handles the watch result before rebuilding a
             // closed channel: every close is a reload request, even when
             // the replacement watch cannot replay the event that caused
             // the close.
             reload_waker.nudge();
+            tidb_logutil::bg_logger().warn("reload schema in loop, schema syncer need rewatch", &[]);
             syncer.watch_global_schema_ver(context);
         }
     }
@@ -1062,7 +1065,7 @@ mod tests {
         let closed = {
             let (sender, receiver) = tidb_goruntime::chan::unbounded();
             drop(sender);
-            tidb_schemaver::SharedRecv::new(receiver)
+            tidb_schemaver::WatchChan::from(receiver)
         };
         let waker = reloader.waker();
 
@@ -1230,7 +1233,7 @@ mod tests {
         if crate::isolate_process_globals() {
             return;
         }
-        use tidb_schemaver::{AllServerInfo, Context, DoneCh, GlobalVerRx, SyncSummary};
+        use tidb_schemaver::{AllServerInfo, Context, DoneCh, SyncSummary, WatchChan};
         struct Reporter {
             inner: tidb_schemaver::mem_syncer::MemSyncer,
             reports: Mutex<Vec<(i64, i64)>>,
@@ -1256,7 +1259,7 @@ mod tests {
             fn owner_update_global_version(&self, _: &Context, _: i64) -> Result<(), String> {
                 unreachable!()
             }
-            fn global_version_ch(&self) -> GlobalVerRx {
+            fn global_version_ch(&self) -> Option<WatchChan> {
                 unreachable!()
             }
             fn watch_global_schema_ver(&self, _: &Context) {
@@ -1348,7 +1351,7 @@ mod tests {
         if crate::isolate_process_globals() {
             return;
         }
-        use tidb_schemaver::{AllServerInfo, Context, DoneCh, GlobalVerRx, SyncSummary};
+        use tidb_schemaver::{AllServerInfo, Context, DoneCh, SyncSummary, WatchChan};
         struct Reporter {
             inner: tidb_schemaver::mem_syncer::MemSyncer,
             reports: Mutex<Vec<(i64, i64)>>,
@@ -1367,7 +1370,7 @@ mod tests {
             fn owner_update_global_version(&self, _: &Context, _: i64) -> Result<(), String> {
                 unreachable!()
             }
-            fn global_version_ch(&self) -> GlobalVerRx {
+            fn global_version_ch(&self) -> Option<WatchChan> {
                 unreachable!()
             }
             fn watch_global_schema_ver(&self, _: &Context) {

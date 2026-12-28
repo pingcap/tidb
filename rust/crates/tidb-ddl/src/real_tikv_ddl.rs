@@ -400,7 +400,7 @@ pub trait SchemaVersionNotifier {
 
 impl SchemaVersionNotifier for tidb_pd_client::EtcdClient {
     fn notify(&self, version: i64) -> Result<(), String> {
-        self.put_global_schema_version(version)
+        self.put(tidb_ddl_util::DDL_GLOBAL_SCHEMA_VERSION.as_bytes(), version.to_string().as_bytes())
             .map_err(|error| error.to_string())
     }
 }

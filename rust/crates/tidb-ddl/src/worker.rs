@@ -4048,7 +4048,7 @@ mod schema_sync_tests {
     /// Go `flakyStateSyncer`: a watch channel and a state read the test sets.
     #[derive(Default)]
     struct FlakyStateSyncer {
-        watch: tidb_goruntime::sync::Mutex<Option<tidb_ddl_serverstate::WatchChannel>>,
+        watch: tidb_goruntime::sync::Mutex<Option<tidb_ddl_serverstate::WatchChan>>,
         rewatches: std::sync::atomic::AtomicUsize,
         fail_read: std::sync::atomic::AtomicBool,
     }
@@ -4084,7 +4084,7 @@ mod schema_sync_tests {
         fn is_upgrading_state(&self) -> bool {
             false
         }
-        fn watch_chan(&self) -> Option<tidb_ddl_serverstate::WatchChannel> {
+        fn watch_chan(&self) -> Option<tidb_ddl_serverstate::WatchChan> {
             self.watch.lock().unwrap().clone()
         }
         fn rewatch(&self, _: &GoContext) {
