@@ -183,12 +183,89 @@ impl NormalToken<'_> {
         }
     }
 
-    fn rendered_len(&self) -> usize {
-        match self.kind {
-            Kind::Charset => "(_charset)".len(),
-            Kind::Ident | Kind::QuotedIdent => self.literal.len() + 2,
-            _ => self.literal.len(),
+}
+
+/// The tokens read so far, as the normalized text they make: a token is a
+/// mark in that text, so a reduction cuts the text back to an earlier mark.
+struct RenderedTokens {
+    text: String,
+    marks: Vec<Mark>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Mark {
+    kind: Kind,
+    /// Where the token, with the space before it, begins.
+    begin: usize,
+    /// Its literal, without an identifier's backticks.
+    literal: (usize, usize),
+}
+
+/// One rendered token, read back.
+#[derive(Clone, Copy)]
+struct Rendered<'t> {
+    kind: Kind,
+    literal: &'t str,
+}
+
+impl RenderedTokens {
+    fn with_capacity_for(sql: &str) -> Self {
+        Self {
+            // Backticks and spaces outgrow the literals they replace a little.
+            text: String::with_capacity(sql.len() + sql.len() / 2 + 16),
+            marks: Vec::with_capacity((sql.len() / 3).min(32)),
         }
+    }
+
+    fn len(&self) -> usize {
+        self.marks.len()
+    }
+
+    fn push(&mut self, token: &NormalToken<'_>) {
+        let begin = self.text.len();
+        if !self.marks.is_empty() {
+            self.text.push(' ');
+        }
+        let quoted = matches!(token.kind, Kind::Ident | Kind::QuotedIdent);
+        if quoted {
+            self.text.push('`');
+        }
+        let start = self.text.len();
+        self.text.push_str(if token.kind == Kind::Charset { "(_charset)" } else { &token.literal });
+        let literal = (start, self.text.len());
+        if quoted {
+            self.text.push('`');
+        }
+        self.marks.push(Mark { kind: token.kind, begin, literal });
+    }
+
+    fn truncate(&mut self, len: usize) {
+        if let Some(cut) = self.marks.get(len) {
+            self.text.truncate(cut.begin);
+            self.marks.truncate(len);
+        }
+    }
+
+    fn pop(&mut self) {
+        self.truncate(self.len().saturating_sub(1));
+    }
+
+    /// The token `back` places before the end; 0 is the last one.
+    fn from_end(&self, back: usize) -> Option<Rendered<'_>> {
+        let mark = self.marks[..self.len().checked_sub(back)?].last()?;
+        Some(Rendered { kind: mark.kind, literal: &self.text[mark.literal.0..mark.literal.1] })
+    }
+
+    /// The last `N` tokens, when there are as many.
+    fn tail<const N: usize>(&self) -> Option<[Rendered<'_>; N]> {
+        let marks = self.marks.last_chunk::<N>()?;
+        Some(marks.map(|mark| Rendered { kind: mark.kind, literal: &self.text[mark.literal.0..mark.literal.1] }))
+    }
+}
+
+impl Rendered<'_> {
+    fn is_generic(&self) -> bool {
+        matches!(self.kind, Kind::Generic | Kind::GenericList)
     }
 }
 
@@ -196,7 +273,7 @@ struct Normalizer<'a> {
     sql: &'a str,
     lexer: Lexer<'a>,
     keep_hint: bool,
-    tokens: Vec<NormalToken<'a>>,
+    tokens: RenderedTokens,
 }
 
 impl<'a> Normalizer<'a> {
@@ -214,7 +291,7 @@ impl<'a> Normalizer<'a> {
             sql,
             lexer,
             keep_hint,
-            tokens: Vec::with_capacity((sql.len() / 3).min(32)),
+            tokens: RenderedTokens::with_capacity_for(sql),
         }
     }
 
@@ -230,7 +307,7 @@ impl<'a> Normalizer<'a> {
                 if !self.is_textless(&source) {
                     break;
                 }
-                self.tokens.push(NormalToken {
+                self.tokens.push(&NormalToken {
                     kind: Kind::Other,
                     literal: Cow::Borrowed(""),
                 });
@@ -254,31 +331,9 @@ impl<'a> Normalizer<'a> {
                 self.reduce_in_list_with_single_literal(&current);
                 self.reduce_in_row_list_with_single_literal(&current);
             }
-            self.tokens.push(current);
+            self.tokens.push(&current);
         }
-
-        let mut output = String::with_capacity(
-            self.tokens
-                .iter()
-                .map(NormalToken::rendered_len)
-                .sum::<usize>()
-                + self.tokens.len().saturating_sub(1),
-        );
-        for (index, token) in self.tokens.into_iter().enumerate() {
-            if index != 0 {
-                output.push(' ');
-            }
-            match token.kind {
-                Kind::Charset => output.push_str("(_charset)"),
-                Kind::Ident | Kind::QuotedIdent => {
-                    output.push('`');
-                    output.push_str(&token.literal);
-                    output.push('`');
-                }
-                _ => output.push_str(&token.literal),
-            }
-        }
-        output
+        self.tokens.text
     }
 
     /// Whether Go's scanner reads this token as one without text rather than
@@ -338,8 +393,8 @@ impl<'a> Normalizer<'a> {
         if token.literal == "index"
             && self
                 .tokens
-                .last()
-                .is_some_and(|last| matches!(last.literal.as_ref(), "force" | "use" | "ignore"))
+                .from_end(0)
+                .is_some_and(|last| matches!(last.literal, "force" | "use" | "ignore"))
         {
             loop {
                 let next = self.lexer.next_token_borrowed();
@@ -382,7 +437,7 @@ impl<'a> Normalizer<'a> {
             return;
         }
         if token.literal == "*" {
-            if self.tokens.last().is_some_and(|last| last.literal == "(") {
+            if self.tokens.from_end(0).is_some_and(|last| last.literal == "(") {
                 *token = NormalToken::generic();
             }
             return;
@@ -430,140 +485,87 @@ impl<'a> Normalizer<'a> {
     }
 
     fn is_prefixed_by_unary(&self) -> bool {
-        let Some(last) = self.tokens.last() else {
-            return false;
-        };
-        if !matches!(last.literal.as_ref(), "-" | "+") {
+        if !self.tokens.from_end(0).is_some_and(|last| matches!(last.literal, "-" | "+")) {
             return false;
         }
-        let Some(before) = self.tokens.iter().rev().nth(1) else {
-            return true;
-        };
-        matches!(
-            before.literal.as_ref(),
-            "(" | "," | "+" | "-" | ">=" | "is" | "<=" | "=" | "<" | ">" | "select"
-        )
+        self.tokens.from_end(1).is_none_or(|before| {
+            matches!(
+                before.literal,
+                "(" | "," | "+" | "-" | ">=" | "is" | "<=" | "=" | "<" | ">" | "select"
+            )
+        })
     }
 
     fn is_generic_list(&self) -> bool {
-        let Some(last) = self.tokens.get(self.tokens.len().saturating_sub(2)..) else {
-            return false;
-        };
-        last.len() == 2
-            && matches!(last[0].kind, Kind::Generic | Kind::GenericList)
-            && last[1].literal == ","
+        self.tokens.tail().is_some_and(|[value, comma]| value.is_generic() && comma.literal == ",")
     }
 
     fn generic_list_with_charset(&self) -> Option<usize> {
-        if self.tokens.len() < 4 {
-            return None;
-        }
-        let last = &self.tokens[self.tokens.len() - 4..];
-        let slice = &last[1..];
-        let first_charset = last[0].kind == Kind::Charset;
-        (slice[2].kind == Kind::Charset
-            && matches!(slice[0].kind, Kind::Generic | Kind::GenericList)
-            && slice[1].literal == ",")
-            .then_some(3 + usize::from(first_charset))
+        let [before, value, comma, charset] = self.tokens.tail()?;
+        (charset.kind == Kind::Charset && value.is_generic() && comma.literal == ",")
+            .then_some(3 + usize::from(before.kind == Kind::Charset))
     }
 
     fn is_generic_lists(&self) -> bool {
-        let Some(last) = self.tokens.get(self.tokens.len().saturating_sub(4)..) else {
-            return false;
-        };
-        last.len() == 4
-            && matches!(last[0].kind, Kind::Generic | Kind::GenericList)
-            && last[1].literal == ")"
-            && last[2].literal == ","
-            && last[3].literal == "("
+        self.tokens.tail().is_some_and(|[value, close, comma, open]| {
+            value.is_generic() && close.literal == ")" && comma.literal == "," && open.literal == "("
+        })
     }
 
     fn is_generic_row_lists_with_in(&self) -> bool {
-        let Some(last) = self.tokens.get(self.tokens.len().saturating_sub(9)..) else {
-            return false;
-        };
-        last.len() >= 9
-            && last[0].literal == "in"
-            && last[1].literal == "("
-            && last[2].literal == "row"
-            && last[3].literal == "("
-            && matches!(last[4].kind, Kind::Generic | Kind::GenericList)
-            && last[5].literal == ")"
-            && last[6].literal == ","
-            && last[7].literal == "row"
-            && last[8].literal == "("
+        self.tokens.tail().is_some_and(|[a, b, c, d, value, e, f, g, h]| {
+            [a, b, c, d].map(|token| token.literal) == ["in", "(", "row", "("]
+                && value.is_generic()
+                && [e, f, g, h].map(|token| token.literal) == [")", ",", "row", "("]
+        })
     }
 
     fn replace_single_literal_with_in_list(&mut self, current: &NormalToken<'_>) {
-        let Some(last) = self.tokens.get(self.tokens.len().saturating_sub(5)..) else {
-            return;
-        };
-        if last.len() == 5
-            && last[0].literal == "in"
-            && last[1].literal == "("
-            && last[2..].iter().all(|token| token.literal == ".")
-            && current.literal == ")"
+        if current.literal == ")"
+            && self.tokens.tail().is_some_and(|tail: [_; 5]| {
+                tail.map(|token| token.literal) == ["in", "(", ".", ".", "."]
+            })
         {
             self.tokens.truncate(self.tokens.len() - 3);
-            self.tokens.push(NormalToken::generic());
+            self.tokens.push(&NormalToken::generic());
         }
     }
 
     fn reduce_in_list_with_single_literal(&mut self, current: &NormalToken<'_>) {
-        let Some(last) = self.tokens.get(self.tokens.len().saturating_sub(3)..) else {
-            return;
-        };
-        if last.len() == 3
-            && last[0].literal == "in"
-            && last[1].literal == "("
-            && last[2].kind == Kind::Generic
-            && current.literal == ")"
+        if current.literal == ")"
+            && self.tokens.tail().is_some_and(|[name, open, value]| {
+                name.literal == "in" && open.literal == "(" && value.kind == Kind::Generic
+            })
         {
             self.tokens.pop();
-            self.tokens.push(NormalToken::generic_list());
+            self.tokens.push(&NormalToken::generic_list());
         }
     }
 
     fn reduce_in_row_list_with_single_literal(&mut self, current: &NormalToken<'_>) {
-        let Some(last) = self.tokens.get(self.tokens.len().saturating_sub(6)..) else {
-            return;
-        };
-        if last.len() == 6
-            && last[0].literal == "in"
-            && last[1].literal == "("
-            && last[2].literal == "row"
-            && last[3].literal == "("
-            && matches!(last[4].kind, Kind::Generic | Kind::GenericList)
-            && last[5].literal == ")"
-            && current.literal == ")"
+        if current.literal == ")"
+            && self.tokens.tail().is_some_and(|[a, b, c, d, value, close]| {
+                [a, b, c, d].map(|token| token.literal) == ["in", "(", "row", "("]
+                    && value.is_generic()
+                    && close.literal == ")"
+            })
         {
             self.tokens.truncate(self.tokens.len() - 4);
-            self.tokens.push(NormalToken::generic_list());
+            self.tokens.push(&NormalToken::generic_list());
         }
     }
 
     fn is_order_or_group_by(&self) -> bool {
-        let mut n = 2;
-        loop {
-            if self.tokens.len() < n {
-                return false;
-            }
-            let last = &self.tokens[self.tokens.len() - n..];
-            if last[1].literal != "," {
-                let (first, second) = if last[1].literal == "(" {
-                    if self.tokens.len() < n + 1 {
-                        return false;
-                    }
-                    let expanded = &self.tokens[self.tokens.len() - n - 1..];
-                    (&expanded[0], &expanded[1])
-                } else {
-                    (&last[0], &last[1])
-                };
-                return matches!(first.literal.as_ref(), "order" | "group")
-                    && second.literal == "by";
-            }
-            n += 2;
+        let is = |back, literals: &[&str]| {
+            self.tokens.from_end(back).is_some_and(|token| literals.contains(&token.literal))
+        };
+        // Over the `column,` pairs before this one, and one `(`, to `by`.
+        let mut back = 0;
+        while self.tokens.from_end(back + 1).is_some() && is(back, &[","]) {
+            back += 2;
         }
+        let by = back + usize::from(is(back, &["("]));
+        is(by, &["by"]) && is(by + 1, &["order", "group"])
     }
 }
 
