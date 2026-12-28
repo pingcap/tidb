@@ -23,8 +23,8 @@ use tidb_goruntime::proc;
 const STACK: usize = 2 * 1024 * 1024;
 
 enum Input {
-    Probe(mpsc::Sender<()>),
-    Build(mpsc::Receiver<()>, Arc<AtomicBool>),
+    Probe(mpsc::Receiver<()>),
+    Build(mpsc::Sender<()>, mpsc::Receiver<()>, Arc<AtomicBool>),
 }
 
 struct Child {
@@ -40,14 +40,14 @@ impl Executor for Child {
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         req.reset();
         match &self.input {
-            Input::Probe(tx) => {
-                // Queue the lock holder on this worker immediately before
-                // the session waits for the build, even on a probe error.
-                let tx = tx.clone();
-                drop(proc::spawn_local(STACK, move || tx.send(()).is_ok()).unwrap());
+            Input::Probe(started) => {
+                // Both children now run on goroutine threads. Report the
+                // error only once the build is waiting for the commit.
+                started.recv_timeout(Duration::from_secs(3)).expect("the build started");
                 Err(ExecError::internal("probe failed"))
             }
-            Input::Build(rx, released) => {
+            Input::Build(started, rx, released) => {
+                started.send(()).expect("the probe is waiting");
                 // The timeout breaks the deadlock on the blocking implementation.
                 let ok = rx.recv_timeout(Duration::from_secs(3)).is_ok();
                 released.store(ok, Ordering::Release);
@@ -82,6 +82,7 @@ fn build_progress_on_probe_error() {
         let key = FieldType::new(FieldTypeCode::LongLong);
         let meta =
             |id| ExecutorMeta::new(Schema::new(vec![Column::new(id, key.clone())]), id, 32, 32);
+        let (started, ready) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
         let released = Arc::new(AtomicBool::new(false));
         let plan = HashJoinV2Plan {
@@ -106,11 +107,11 @@ fn build_progress_on_probe_error() {
             plan,
             Box::new(Child {
                 meta: meta(1),
-                input: Input::Probe(tx),
+                input: Input::Probe(ready),
             }),
             Box::new(Child {
                 meta: meta(2),
-                input: Input::Build(rx, Arc::clone(&released)),
+                input: Input::Build(started, rx, Arc::clone(&released)),
             }),
             NoColumns,
             StatementMemory::default(),
@@ -118,7 +119,11 @@ fn build_progress_on_probe_error() {
         join.open().unwrap();
         let mut output = join.new_chunk();
         let error = join.next(&mut output).unwrap_err();
+        // Only this session runs on the local scheduler. Its Close must
+        // let a commit on the same worker run while waiting for the build.
+        let commit = proc::spawn_local(STACK, move || tx.send(()).is_ok()).unwrap();
         join.close().unwrap();
+        assert!(commit.join().unwrap());
         assert!(matches!(error, ExecError::Internal(s) if s == "probe failed"));
         assert!(
             released.load(Ordering::Acquire),

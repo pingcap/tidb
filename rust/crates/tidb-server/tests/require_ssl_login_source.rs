@@ -519,6 +519,11 @@ fn a_require_ssl_account_is_refused_in_the_clear_and_admitted_over_tls() {
 /// connection whose session is refused counts in neither TLS metric.
 #[test]
 fn only_a_logged_in_tls_connection_is_counted() {
+    // The TLS counters start at zero only in a fresh process. Other tests
+    // in this binary also log in over TLS.
+    if tidb_test_isolation::isolate_process_globals() {
+        return;
+    }
     let counted = || {
         prometheus::gather()
             .iter()

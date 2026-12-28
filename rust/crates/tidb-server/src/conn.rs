@@ -1471,12 +1471,19 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             .as_ref()
             .and_then(|identity| self.accounts().match_again(identity, &self.user, &self.peer.host()))
             .ok_or_else(|| MysqlError::unknown("Could not reset connection"))?;
-        self.identity = Some(identity);
-        if let Some(ctx) = &mut self.ctx {
+        // Keep the old session registered until the replacement is admitted.
+        // Losing the server ID can invalidate the ticket during a reset.
+        let last_identity = self.identity.replace(identity);
+        let last_ctx = self.ctx.take();
+        if let Err(error) = self.open_ctx() {
+            self.identity = last_identity;
+            self.ctx = last_ctx;
+            return Err(error.into());
+        }
+        if let Some(mut ctx) = last_ctx {
             ctx.close_for_reset();
         }
         self.stmts = PreparedStatementRegistry::default();
-        self.open_ctx()?;
         self.ctx.as_mut().expect("the new session").auth_without_verification();
         // The new session is the connection's before its database is selected:
         // when that is gone, the client still gets a clean one.

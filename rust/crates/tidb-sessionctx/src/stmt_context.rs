@@ -3743,21 +3743,7 @@ context_configuration! {
         self
     }
 
-    /// Installs the two published blacklists: `mysql.expr_pushdown_blacklist`
-    /// (Go `IsPushDownEnabled`) and `mysql.opt_rule_blacklist`.
-    #[must_use]
-    pub fn with_pushdown_blacklists(
-        mut self,
-        published: (
-            std::sync::Arc<std::collections::HashMap<String, u32>>,
-            std::sync::Arc<std::collections::HashSet<String>>,
-        ),
-    ) -> Self {
-        (self.expr_pushdown_blacklist, self.disabled_logical_rules) = published;
-        self
-    }
-
-    /// [`Self::with_pushdown_blacklists`] from `blacklists` as published now;
+    /// Refresh both pushdown and optimizer rule blacklists from the domain;
     /// a reused context keeps its handles while nothing was published.
     #[must_use]
     pub fn refresh_pushdown_blacklists(mut self, blacklists: &crate::pushdown_blacklists::PushdownBlacklists) -> Self {
@@ -4870,7 +4856,7 @@ impl StmtContext {
     /// another session's `SET GLOBAL` counts at once.
     #[must_use]
     pub fn ignore_inlist_plan_digest(&self) -> bool {
-        tidb_vardef::IGNORE_INLIST_PLAN_DIGEST.load(Ordering::Relaxed)
+        self.vardef().ignore_inlist_plan_digest().load(Ordering::Relaxed)
     }
 
     /// Go `checkStableResultMode`: the variable is on and the statement is
@@ -5482,7 +5468,7 @@ impl StmtContext {
     /// session's `SET GLOBAL` counts at once.
     #[must_use]
     pub fn stats_load_pseudo_timeout(&self) -> bool {
-        tidb_vardef::STATS_LOAD_PSEUDO_TIMEOUT.load(Ordering::Relaxed)
+        self.vardef().stats_load_pseudo_timeout().load(Ordering::Relaxed)
     }
 
     /// The statement's snapshot of Go `SessionVars.OptIndexPruneThreshold`.
@@ -10316,3 +10302,6 @@ mod context_id_tests {
         assert!(!all.contains(&0));
     }
 }
+
+#[cfg(test)]
+mod keyspace_tests;

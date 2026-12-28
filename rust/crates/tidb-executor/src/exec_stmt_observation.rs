@@ -741,7 +741,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             }
         }
 
-        if should_skip_slow_log_for_internal_mv_maintenance(&observation.label) {
+        if should_skip_slow_log_for_internal_mv_maintenance(self.session_vars(), &observation.label) {
             return;
         }
 
@@ -1420,9 +1420,9 @@ pub(crate) fn plan_storage_flags(plan: &tidb_planner_core_operator_physicalop::P
 
 /// Go `shouldSkipSlowLogForInternalMVMaintenance`: `tidb_mlog_log_slow_purge`
 /// off keeps PURGE MATERIALIZED VIEW LOG out of the slow log.
-fn should_skip_slow_log_for_internal_mv_maintenance(stmt_type: &str) -> bool {
+fn should_skip_slow_log_for_internal_mv_maintenance(vars: &tidb_variable::SessionVars, stmt_type: &str) -> bool {
     stmt_type == "PurgeMaterializedViewLog"
-        && !tidb_vardef::M_LOG_LOG_SLOW_PURGE.load(std::sync::atomic::Ordering::SeqCst)
+        && !vars.vardef().m_log_log_slow_purge().load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Go `executor.sampleLoggerFactory`: one entry per minute, category
@@ -2004,3 +2004,6 @@ pub fn top_profiling_begin_info(
     }
     info
 }
+
+#[cfg(test)]
+mod keyspace_tests;

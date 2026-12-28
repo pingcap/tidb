@@ -317,85 +317,6 @@ pub fn update_truncate_partition_label_rules(
     )))
 }
 
-/// Which of Go's partition jobs a statement ran, for its label-rule step.
-#[derive(Clone, Copy, Debug)]
-pub enum PartitionLabelJob {
-    /// `onAddTablePartition` and `onReorganizePartition` (REORGANIZE,
-    /// COALESCE, HASH/KEY ADD, PARTITION BY, REMOVE PARTITIONING): the
-    /// table's rule spans the table, the partitions it had, and the ones the
-    /// job added (Go's `getIDs(tblInfo)` plus `AddingDefinitions`).
-    AddOrReorganize,
-    /// `onDropTablePartition`: the dropped partitions' rules go, and the
-    /// table's rule spans what remains.
-    Drop,
-    /// `onTruncateTablePartition`: `updateTruncatePartitionLabelRules`.
-    Truncate,
-}
-
-/// The label-rule step Go's job worker takes for a partition job, derived
-/// from the table's partitions before and after it: the IDs it added,
-/// dropped or replaced. A job that changed nothing (an `IF EXISTS` or
-/// `IF NOT EXISTS` with nothing to do) submits none in Go, so takes no step.
-pub fn partition_label_writes(
-    manager: &dyn LabelRuleManager,
-    codec: &dyn LabelCodec,
-    schema_name: &str,
-    before: &LabelRuleTable,
-    after: &LabelRuleTable,
-    job: PartitionLabelJob,
-) -> Result<Vec<LabelRuleWrite>, String> {
-    let after_ids = after.ids();
-    let before_ids = before.ids();
-    if after_ids == before_ids && after.partitions == before.partitions {
-        return Ok(Vec::new());
-    }
-    let mut writes = Vec::new();
-    match job {
-        PartitionLabelJob::AddOrReorganize => {
-            let mut ids = before_ids;
-            for id in after_ids {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-            writes.extend(alter_table_label_rule(manager, codec, schema_name, after, &ids)?);
-        }
-        PartitionLabelJob::Drop => {
-            let dropped = before
-                .partitions
-                .iter()
-                .filter(|(_, id)| !after_ids.contains(id))
-                .map(|(name, _)| name.clone())
-                .collect::<Vec<_>>();
-            writes.push(drop_label_rules(codec, schema_name, &after.name, &dropped));
-            writes.extend(alter_table_label_rule(
-                manager,
-                codec,
-                schema_name,
-                after,
-                &after_ids,
-            )?);
-        }
-        PartitionLabelJob::Truncate => {
-            let replaced = after
-                .partitions
-                .iter()
-                .filter(|partition| !before.partitions.contains(partition))
-                .cloned()
-                .collect::<Vec<_>>();
-            writes.push(update_truncate_partition_label_rules(
-                manager,
-                codec,
-                schema_name,
-                after,
-                &before_ids,
-                &replaced,
-            )?);
-        }
-    }
-    Ok(writes)
-}
-
 /// The rule IDs Go's `onDropSchema` collects when the schema leaves the
 /// public state: each table's partition rules, then its own.
 #[must_use]
@@ -460,17 +381,6 @@ pub fn partition_attributes_rule(
         &[partition_id],
     );
     Ok(rule)
-}
-
-/// Go `onAlterTableAttributes` / `onAlterTablePartitionAttributes`: a rule
-/// with no labels (`ATTRIBUTES=DEFAULT`, or an empty list) deletes the rule
-/// ID; any other replaces the stored rule.
-#[must_use]
-pub fn on_alter_table_attributes(rule: Rule) -> LabelRuleWrite {
-    if rule.labels.with_visible(<[_]>::is_empty) {
-        return LabelRuleWrite::Patch(ddl_label::new_rule_patch(Vec::new(), vec![rule.id]));
-    }
-    LabelRuleWrite::Put(rule)
 }
 
 /// The names and post-exchange physical IDs Go uses to swap the standalone
