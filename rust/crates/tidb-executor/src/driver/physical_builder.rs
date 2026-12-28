@@ -117,26 +117,23 @@ impl CteStorageMap {
     }
 }
 
-#[derive(Default)]
-struct BuildState {
+/// Go `executorBuilder`: builds the executors of a physical plan over the
+/// statement's infoschema and context.
+struct ExecutorBuilder<'a> {
+    is: &'a SessionExtendedInfoSchema,
+    /// The statement at the timestamp its readers read: Go's `getSnapshotTS`
+    /// chooses it by `inSelectLockStmt`.
+    ctx: &'a crate::StmtContext,
     /// Go `handleCachedTable`'s `x.setDummy()`: the reader below a union
     /// scan over a cached table only provides its KV ranges.
     dummy_reader: bool,
-    /// Building a `UnionScanExec`'s mem reader: Go's mem readers are not
-    /// executors, so the copy records no `exec.Next` regions and no runtime
-    /// statistics.
-    untraced: bool,
+    /// Go `StmtCtx.CTEStorageMap`.
     cte_storages: CteStorageMap,
-    executor_runtime_stats_source: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
-    /// Go `executorStats`' Top SQL registration of the statement being built.
-    top_profiling: Option<Arc<dyn tidb_sessionctx::StatementHooks>>,
-    /// Whether a `PhysicalProjection` may run Go's projection workers. Go
-    /// keeps every projection serial inside INSERT/UPDATE/DELETE (its
-    /// `inUpdateStmt`/`inDeleteStmt`/`inInsertStmt` builder flags, because
-    /// those statements write the membuffer the workers would race).
-    projection_workers_allowed: bool,
-    /// Go `executorBuilder.hasLock`: a `SELECT ... FOR UPDATE` below keeps the
-    /// projections above it serial for the same reason.
+    /// Go `inUpdateStmt`, `inDeleteStmt` and `inInsertStmt`: the statement
+    /// writes the membuffer a projection's workers would race with.
+    in_write_stmt: bool,
+    /// Go `hasLock`: a `SELECT ... FOR UPDATE` below keeps the projections
+    /// above it serial for the same reason.
     has_lock: bool,
 }
 
@@ -377,27 +374,75 @@ impl Drop for DmlExec {
     }
 }
 
-/// Go `RuntimeStatsColl.RegisterStats(id, &RuntimeStatsWithConcurrencyInfo{..})`
-/// with one `name:num` (`name:OFF` for `num == 0`).
-fn register_concurrency_info(ctx: &crate::StmtContext, plan: &PhysicalPlan, name: &str, num: usize) {
-    let Some(source) = ctx.executor_runtime_stats_source() else {
-        return;
-    };
+/// Go `RuntimeStatsWithConcurrencyInfo` with one `name:num` (`name:OFF` for
+/// `num == 0`).
+fn concurrency_info(name: &str, num: usize) -> tidb_execdetails::RuntimeStatsWithConcurrencyInfo {
     let stats = tidb_execdetails::RuntimeStatsWithConcurrencyInfo::default();
     stats.set_concurrency_info(vec![tidb_execdetails::ConcurrencyInfo::new(
         name,
         i64::try_from(num).unwrap_or(i64::MAX),
     )]);
-    source.register_stats(i64::from(plan.id()), Box::new(stats));
+    stats
 }
 
-impl BuildState {
+/// Go `ProjectionExec.Close` / `ExpandExec.Close`'s registration of the
+/// executor's workers.
+fn register_concurrency_on_close(
+    executor: Box<dyn Executor>,
+    ctx: &crate::StmtContext,
+    plan: &PhysicalPlan,
+    workers: usize,
+) -> Box<dyn Executor> {
+    crate::runtime_stats_groups::RegisterStatsOnClose::wrap(executor, ctx, i64::from(plan.id()), move || {
+        Box::new(concurrency_info("Concurrency", workers))
+    })
+}
+
+impl<'a> ExecutorBuilder<'a> {
+    /// Go `newExecutorBuilder`.
+    fn new(is: &'a SessionExtendedInfoSchema, ctx: &'a crate::StmtContext) -> Self {
+        Self {
+            is,
+            ctx,
+            dummy_reader: false,
+            cte_storages: CteStorageMap::default(),
+            in_write_stmt: false,
+            has_lock: false,
+        }
+    }
+
+    /// Runs `build` with the builder's `ctx` replaced.
+    fn with_ctx<T>(&mut self, ctx: &crate::StmtContext, build: impl FnOnce(&mut ExecutorBuilder<'_>) -> T) -> T {
+        let mut builder = ExecutorBuilder {
+            is: self.is,
+            ctx,
+            dummy_reader: self.dummy_reader,
+            cte_storages: std::mem::take(&mut self.cte_storages),
+            in_write_stmt: self.in_write_stmt,
+            has_lock: self.has_lock,
+        };
+        let built = build(&mut builder);
+        self.cte_storages = builder.cte_storages;
+        self.has_lock = builder.has_lock;
+        built
+    }
+
+    /// Runs `build` with Go's `inSelectLockStmt` set: the readers it builds
+    /// read at the for-update timestamp (`getSnapshotTS`).
+    fn in_select_lock_stmt<T>(&mut self, build: impl FnOnce(&mut ExecutorBuilder<'_>) -> T) -> T {
+        match self.ctx.for_update_view() {
+            Some(ctx) => self.with_ctx(&ctx, build),
+            None => build(self),
+        }
+    }
+
     /// Go `PointGetExecutor.Init` / `buildBatchPointGet`: with
     /// `RuntimeStats() != nil` (EXPLAIN ANALYZE, or execution-info collection),
     /// a point reader owns a `SnapshotRuntimeStats` its snapshot collects
     /// into, registered on the plan's runtime stats.
     fn point_snapshot_runtime_stats(&self) -> Option<Arc<tikv_client::SnapshotRuntimeStats>> {
-        self.executor_runtime_stats_source
+        self.ctx
+            .executor_runtime_stats_source()
             .is_some()
             .then(|| Arc::new(tikv_client::SnapshotRuntimeStats::default()))
     }
@@ -405,50 +450,2152 @@ impl BuildState {
     /// Go `e.RuntimeStats() != nil`: an apply publishes its cache use when the
     /// statement collects stats.
     fn apply_runtime_sink(&self) -> Option<crate::apply::native::ApplyRuntimeSink> {
-        self.executor_runtime_stats_source
+        self.ctx
+            .executor_runtime_stats_source()
             .is_some()
             .then(|| Arc::new(Mutex::new(None)))
     }
 
-    fn meter(
-        &mut self,
-        plan: &PhysicalPlan,
-        executor: Box<dyn Executor>,
-        memory: crate::StatementMemory,
-    ) -> Box<dyn Executor> {
-        let next_region = go_executor_next_region(plan);
-        self.meter_as(plan, executor, memory, next_region)
-    }
-
-    /// [`Self::meter`] for an executor whose Go `exec.Next` region is
-    /// `next_region` (`<Go type>.Next`), `None` for a node Go builds no
-    /// executor for.
-    fn meter_as(
-        &mut self,
-        plan: &PhysicalPlan,
-        mut executor: Box<dyn Executor>,
-        memory: crate::StatementMemory,
-        next_region: Option<&'static str>,
-    ) -> Box<dyn Executor> {
-        let next_region = next_region.filter(|_| !self.untraced);
+    /// `executor` under what Go's `exec.Open`, `exec.Next` and `exec.Close` do
+    /// around `plan`'s executor.
+    fn meter(&self, plan: &PhysicalPlan, executor: Box<dyn Executor>) -> Box<dyn Executor> {
+        let next_region = go_executor_next_region(plan, self.ctx);
         let plan_id = i64::from(plan.base().base.id());
-        let runtime_stats = (plan_id > 0 && !self.untraced)
-            .then(|| {
-                self.executor_runtime_stats_source
-                    .as_ref()
-                    .and_then(|source| source.for_executor(plan_id))
-            })
-            .flatten();
-        let trace = next_region.and_then(|_| GoExecutorTrace::for_plan(plan));
-        executor = Box::new(SqlKillerCheckExec {
+        let runtime_stats = self
+            .ctx
+            .executor_runtime_stats_source()
+            .filter(|_| plan_id > 0)
+            .and_then(|source| source.for_executor(plan_id));
+        Box::new(SqlKillerCheckExec {
             child: executor,
-            memory: Some(memory),
+            memory: Some(self.ctx.statement_memory()),
             runtime_stats,
             next_region,
-            trace,
-            top_profiling: self.top_profiling.clone(),
+            trace: next_region.and_then(|_| GoExecutorTrace::for_plan(plan)),
+            top_profiling: self.ctx.statement_hooks(),
+        })
+    }
+
+    /// Go `executorBuilder.build`.
+    fn build(&mut self, plan: &PhysicalPlan) -> Result<Box<dyn Executor>, DriverError> {
+        let executor = match plan {
+            PhysicalPlan::CalcFoundRows(_) => self.build_calc_found_rows(plan),
+            PhysicalPlan::PointGet(point) => self.build_point_get(plan, point),
+            PhysicalPlan::BatchPointGet(batch) => self.build_batch_point_get(plan, batch),
+            PhysicalPlan::Limit(limit) => self.build_limit(plan, limit),
+            // These may be their child's executor, and count no rows then.
+            PhysicalPlan::Lock(lock) => return self.build_select_lock(plan, lock),
+            PhysicalPlan::UnionScan(union_scan) => return self.build_union_scan_exec(plan, union_scan),
+            PhysicalPlan::NominalSort(_) => return self.build(only_child(plan)?),
+            PhysicalPlan::Show(_) | PhysicalPlan::ShowDDLJobs(_) => self.build_show(plan),
+            PhysicalPlan::Sort(sort) => self.build_sort(plan, sort),
+            PhysicalPlan::TopN(topn) => self.build_top_n(plan, topn),
+            PhysicalPlan::UnionAll(_) => self.build_union_all(plan),
+            PhysicalPlan::HashJoin(join) => self.build_hash_join(plan, join),
+            PhysicalPlan::MergeJoin(join) => self.build_merge_join(plan, join),
+            PhysicalPlan::IndexJoin(join) => self.build_index_join(plan, join, None),
+            PhysicalPlan::IndexHashJoin(join) => {
+                self.build_index_join(plan, &join.physical_index_join, Some(join.keep_outer_order))
+            }
+            PhysicalPlan::Selection(selection) => self.build_selection(plan, selection),
+            PhysicalPlan::HashAgg(agg) => self.build_hash_agg(plan, agg),
+            PhysicalPlan::StreamAgg(agg) => self.build_stream_agg(plan, agg),
+            PhysicalPlan::Projection(projection) => self.build_projection(plan, projection),
+            PhysicalPlan::MemTable(scan) => self.build_mem_table(plan, scan),
+            PhysicalPlan::TableDual(dual) => self.build_table_dual(plan, dual),
+            PhysicalPlan::Apply(apply) => self.build_apply(plan, apply),
+            PhysicalPlan::MaxOneRow(_) => self.build_max_one_row(plan),
+            PhysicalPlan::TableReader(reader) => self.build_table_reader(plan, reader),
+            // The TiDB store's side of a cluster table's reader.
+            PhysicalPlan::TableScan(scan) if scan.store_type == tidb_kv::store_type::StoreType::TiDb => {
+                self.build_cluster_table_scan(plan, scan)
+            }
+            PhysicalPlan::TableSample(sample) => self.build_table_sample(plan, sample),
+            PhysicalPlan::IndexReader(reader) => self.build_index_reader(plan, reader),
+            PhysicalPlan::IndexLookUpReader(reader) => self.build_index_look_up_reader(plan, reader),
+            PhysicalPlan::Window(window) => self.build_window(plan, window),
+            PhysicalPlan::Shuffle(shuffle) => self.build_shuffle(plan, shuffle),
+            PhysicalPlan::ShuffleReceiver(stub) => build_shuffle_receiver_stub(stub),
+            PhysicalPlan::IndexMergeReader(reader) => self.build_index_merge_reader(plan, reader),
+            PhysicalPlan::CTE(cte) => self.build_cte(plan, cte),
+            PhysicalPlan::CTETable(table) => self.build_cte_table_reader(plan, table),
+            PhysicalPlan::Expand(expand) => self.build_expand(plan, expand),
+            _ => Err(DriverError::unsupported(format!(
+                "physical executor construction for {} is not implemented",
+                plan.base().base.tp()
+            ))),
+        }?;
+        Ok(self.meter(plan, executor))
+    }
+
+    /// Go `buildCalcFoundRows`: the data child, then the count child, both of
+    /// the statement's one build.
+    fn build_calc_found_rows(&mut self, plan: &PhysicalPlan) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        let [data_plan, count_plan] = plan.children() else {
+            return Err(DriverError::unsupported("CalcFoundRows needs a data and a count child"));
+        };
+        let data = self.build(data_plan)?;
+        let count = self.build(count_plan)?;
+        // Go `StmtCtx.CTEStorageMap`: the producers both builds set up.
+        let cte_producers = self.cte_storages.producers();
+        let schema = data.schema().clone();
+        Ok(Box::new(crate::calc_found_rows::CalcFoundRowsExec::new(
+            meta(ctx, plan, schema),
+            data,
+            count,
+            cte_producers,
+        )) as Box<dyn Executor>)
+    }
+
+    /// Go `buildSelectLock`.
+    fn build_select_lock(
+        &mut self,
+        plan: &PhysicalPlan,
+        lock: &tidb_planner_core_operator_physicalop::PhysicalLock,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        self.in_select_lock_stmt(|b| {
+            crate::isolation_advise::update_for_update_ts(b.ctx, b.is)?;
+            let child = b.build(only_child(plan)?)?;
+            // Go `PessimisticLockEligible`: outside a transaction nothing is
+            // locked, and the child is the whole of it.
+            let Some(selected) = b.ctx.selected_lock_keys() else {
+                return Ok(child);
+            };
+            b.has_lock = true;
+            let executor = select_lock_executor(lock, child, selected, b.is, b.ctx)?;
+            Ok(b.meter(plan, executor))
+        })
+    }
+
+    /// Go `buildLimit`.
+    fn build_limit(
+        &mut self,
+        plan: &PhysicalPlan,
+        limit: &tidb_planner_core_operator_physicalop::PhysicalLimit,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        let child_plan = only_child(plan)?;
+        let mut child = self.build(child_plan)?;
+        let adaptive_limit_controller =
+            attach_adaptive_limit_controller(limit.offset.saturating_add(limit.count), child.as_mut(), ctx);
+        let schema = unary_schema(plan, child.as_ref());
+        let max_chunk_size = ctx.executor_chunk_sizes().1;
+        let init_cap = limit.count.min(max_chunk_size as u64) as usize;
+        let executor = LimitExec::new(
+            ExecutorMeta::new_shared(
+                schema,
+                i64::from(plan.base().base.id()),
+                init_cap,
+                max_chunk_size,
+            )
+            .with_alloc_pool(ctx.chunk_allocator()),
+            limit.offset,
+            limit.count,
+            child,
+        );
+        let mut executor = executor;
+        if let Some(controller) = adaptive_limit_controller {
+            executor.set_adaptive_limit_controller(controller);
+        }
+        Ok(Box::new(executor) as Box<dyn Executor>)
+    }
+
+    /// Go `buildShow` / `buildShowDDLJobs`: a `ShowExec` / `ShowDDLJobsExec` whose
+    /// rows the session supplied for this node.
+    fn build_show(&mut self, plan: &PhysicalPlan) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        let rows = ctx
+            .show_retrieval()
+            .rows(plan.base().base.id())
+            .ok_or_else(|| DriverError::unsupported("SHOW rows were not fetched"))?;
+        Ok(Box::new(crate::mem_table::MemTableSourceExec::new(
+            meta(ctx, plan, plan_schema(plan)?),
+            rows.as_ref().clone(),
+        )) as Box<dyn Executor>)
+    }
+
+    fn build_union_scan_exec(
+        &mut self,
+        plan: &PhysicalPlan,
+        union_scan: &tidb_planner_core_operator_physicalop::PhysicalUnionScan,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let catalog = self.is;
+        let ctx = self.ctx;
+        let child_plan = only_child(plan)?;
+        // Go: "If the push-downed condition contains virtual column, we may
+        // build a selection upon reader."
+        let reader_plan = match child_plan {
+            PhysicalPlan::Selection(_) => only_child(child_plan)?,
+            other => other,
+        };
+        if matches!(
+            reader_plan,
+            PhysicalPlan::PointGet(_)
+                | PhysicalPlan::BatchPointGet(_)
+                | PhysicalPlan::TableDual(_)
+                | PhysicalPlan::TableSample(_)
+        ) {
+            return self.build(child_plan);
+        }
+        let Some(source) = union_scan_source(plan, union_scan, reader_plan, catalog, ctx)? else {
+            return Err(DriverError::unsupported(format!("unexpected operator {} under UnionScan", reader_plan.tp())));
+        };
+        // Go `handleCachedTable`: the reader is a dummy that only provides its KV
+        // ranges, and the mem reader reads the cache under the buffer.
+        let previous = std::mem::replace(&mut self.dummy_reader, source.cache_table.is_some());
+        let child = self.build(child_plan);
+        self.dummy_reader = previous;
+        let mut child = child?;
+        // Go `buildUnionScanFromReader`: a reader that pruned all partitions into a
+        // `TableDualExec` produces no rows, so skip UnionScan and return it directly.
+        if child
+            .union_scan_reader()
+            .is_some_and(|reader| reader.is::<crate::table_dual::TableDualExec>())
+        {
+            return Ok(child);
+        }
+        let executor = build_union_scan_from_reader(plan, union_scan, reader_plan, source, child, catalog, ctx)?;
+        Ok(self.meter(plan, Box::new(executor)))
+    }
+
+    /// Go `buildMergeJoin`.
+    fn build_merge_join(
+        &mut self,
+        plan: &PhysicalPlan,
+        join: &tidb_planner_core_operator_physicalop::PhysicalMergeJoin,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        let [left, right] = plan.children() else {
+            return Err(DriverError::unsupported(
+                "a physical merge join has the wrong child count",
+            ));
+        };
+        let mut keys = join_key_offsets(
+            &join.left_join_keys,
+            &join.right_join_keys,
+            &*plan_schema(left)?,
+            &*plan_schema(right)?,
+        )?;
+        // Go `MergeJoinExec.CompareFuncs = v.CompareFuncs`.
+        for (key, compare) in keys.iter_mut().zip(&join.compare_funcs) {
+            key.collation = match compare {
+                tidb_expr::builtin_compare::CompareFunc::String(collation) => *collation,
+                _ => tidb_charset::Collation::Binary,
+            };
+        }
+        let mut executor = build_join_from_child_execs(
+            plan,
+            join.join_type,
+            &join.left_join_keys,
+            &join.right_join_keys,
+            &join.is_null_eq,
+            &join.left_conditions,
+            &join.right_conditions,
+            &join.other_conditions,
+            self.build(left)?,
+            self.build(right)?,
+            ctx,
+        )?;
+        executor.set_merge_plan(tidb_executor_join::merge_join_plan::MergeJoinPlan {
+            keys,
+            desc: join.desc,
         });
         executor
+            .set_default_values(join.default_values.clone())
+            .map_err(DriverError::Exec)?;
+        tidb_metrics::executor::EXECUTOR_COUNTER_MERGE_JOIN_EXEC.inc();
+        Ok(Box::new(executor) as Box<dyn Executor>)
+    }
+
+    /// Go `buildHashJoinV2`: the children, then
+    /// [`build_hash_join_v2_from_child_execs`].
+    #[inline(never)] // seldom run: kept out of its hot caller
+    fn build_hash_join_v2(
+        &mut self,
+        plan: &PhysicalPlan,
+        join: &tidb_planner_core_operator_physicalop::PhysicalHashJoin,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        let [left_plan, right_plan] = plan.children() else {
+            return Err(DriverError::unsupported(
+                "a physical hash join has the wrong child count",
+            ));
+        };
+        let left = self.build(left_plan)?;
+        let right = self.build(right_plan)?;
+        Ok(build_hash_join_v2_from_child_execs(plan, join, left, right, ctx)?.into_executor(ctx))
+    }
+
+    /// Go `buildHashJoin`.
+    fn build_hash_join(
+        &mut self,
+        plan: &PhysicalPlan,
+        join: &tidb_planner_core_operator_physicalop::PhysicalHashJoin,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        if uses_hash_join_v2(self.ctx, join) {
+            return self.build_hash_join_v2(plan, join);
+        }
+        let [left_plan, right_plan] = plan.children() else {
+            return Err(DriverError::unsupported("a physical join has the wrong child count"));
+        };
+        let left = self.build(left_plan)?;
+        let right = self.build(right_plan)?;
+        Ok(Box::new(build_hash_join_from_child_execs(plan, join, left, right, self.ctx)?))
+    }
+
+    /// Go `buildHashAgg`.
+    fn build_hash_agg(
+        &mut self,
+        plan: &PhysicalPlan,
+        agg: &tidb_planner_core_operator_physicalop::PhysicalHashAgg,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let child = self.build(only_child(plan)?)?;
+        let build = build_hash_agg_from_child_exec(
+            plan,
+            &agg.agg_funcs,
+            &agg.group_by_items,
+            &child,
+            self.ctx,
+        )?;
+        Ok(Box::new(build.ok_or_else(no_go_agg_func)?(child)))
+    }
+
+    /// Go `buildStreamAgg`.
+    fn build_stream_agg(
+        &mut self,
+        plan: &PhysicalPlan,
+        agg: &tidb_planner_core_operator_physicalop::PhysicalStreamAgg,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let child = self.build(only_child(plan)?)?;
+        let build = build_stream_agg_from_child_exec(plan, &agg.agg_funcs, &agg.group_by_items, &child, self.ctx)?;
+        Ok(Box::new(build.ok_or_else(no_go_agg_func)?(child)))
+    }
+
+    /// Go `buildSelection`.
+    fn build_selection(
+        &mut self,
+        plan: &PhysicalPlan,
+        selection: &tidb_planner_core_operator_physicalop::PhysicalSelection,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        let mut child = self.build(only_child(plan)?)?;
+        let filters = resolve_expressions(&selection.conditions, child.schema())?;
+        // Go decides push-down in the planner: a `PhysicalSelection` still
+        // standing above a reader is exactly what `PredicatePushDown` LEFT
+        // there. The driver must not re-decide, because fusing a refused
+        // condition skips Go's `SelectionExec` -- including its statement
+        // memory accounting -- and hands the cop task a predicate the
+        // planner never admitted (`oct(a) > '0'`, `RAND()` without a
+        // seed). Only a condition the shared admission would have pushed
+        // may be offered to the source.
+        let pushed = tidb_executor_internal_exec::predicate_pushdown::PushedScanFilter::from_physical_conditions(
+            filters.clone(),
+            ctx,
+        );
+        if tidb_expr::infer_pushdown::can_exprs_push_down_tikv(&filters)
+            && child
+                .table_access()
+                .is_some_and(|access| access.accept_scan_filter(&pushed, ctx))
+        {
+            let output = unary_schema(plan, child.as_ref());
+            if output.len() != child.schema().len() {
+                let expressions = output
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        position_in_child(column, child.schema())
+                            .map(|at| Expression::Column(child.schema().columns[at].clone()))
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| {
+                        DriverError::unsupported("selection output column is absent from child")
+                    })?;
+                return Ok(Box::new(ProjectionExec::new(
+                    meta(ctx, plan, output),
+                    expressions,
+                    child,
+                    ctx.clone(),
+                )));
+            }
+            Ok(child)
+        } else {
+            let schema = unary_schema(plan, child.as_ref());
+            Ok::<Box<dyn Executor>, DriverError>(Box::new(SelectionExec::new(
+                meta(ctx, plan, schema),
+                filters,
+                child,
+                ctx.clone(),
+                ctx.statement_memory(),
+            )))
+        }
+    }
+
+    /// Go `buildExpand`.
+    fn build_expand(
+        &mut self,
+        plan: &PhysicalPlan,
+        expand: &tidb_planner_core_operator_physicalop::expand::PhysicalExpand,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        let child = self.build(only_child(plan)?)?;
+        // Go buildExpand consumes positions resolved before postOptimize.
+        let mut levels = expand.level_exprs.clone();
+        for expression in levels.iter_mut().flatten() {
+            super::planner_bridge::materialize_physical_expression(expression);
+        }
+        let executor = crate::expand::ExpandExec::new(
+            meta(ctx, plan, plan_schema(plan)?),
+            levels,
+            child,
+            ctx.clone(),
+            ctx.statement_memory(),
+        );
+        // Go `ExpandExec.Open`: "todo: implement the parallel execution logic".
+        Ok(register_concurrency_on_close(Box::new(executor), ctx, plan, 0))
+    }
+
+    /// Go `buildProjection`.
+    fn build_projection(
+        &mut self,
+        plan: &PhysicalPlan,
+        projection: &tidb_planner_core_operator_physicalop::PhysicalProjection,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let child = self.build(only_child(plan)?)?;
+        let (executor, workers) = self.new_projection_exec(child, plan, projection)?;
+        Ok(register_concurrency_on_close(Box::new(executor), self.ctx, plan, workers))
+    }
+
+    /// Go `newProjectionExec`, and how many workers the projection has: none
+    /// when the estimated row count is under one chunk ("to reduce the
+    /// goroutine overhead"), inside a writing statement or above a lock.
+    fn new_projection_exec(
+        &self,
+        child: Box<dyn Executor>,
+        plan: &PhysicalPlan,
+        projection: &tidb_planner_core_operator_physicalop::PhysicalProjection,
+    ) -> Result<(ProjectionExec<crate::StmtContext>, usize), DriverError> {
+        let ctx = self.ctx;
+        let expressions = resolve_expressions(&projection.exprs, child.schema())?;
+        let meta = meta(ctx, plan, plan_schema(plan)?);
+        let fills_a_chunk = plan.stats_count().is_some_and(|rows| rows >= meta.max_chunk_size() as f64);
+        let workers =
+            if fills_a_chunk && !self.in_write_stmt && !self.has_lock { ctx.projection_concurrency() } else { 0 };
+        let executor = ProjectionExec::new_projection_exec(
+            meta,
+            expressions,
+            child,
+            ctx.clone(),
+            projection.avoid_column_evaluator,
+        )
+        .with_workers(workers)
+        .with_mem_tracker(ctx.statement_memory().operator_tracker(i64::from(plan.id())));
+        Ok((executor, workers))
+    }
+
+    /// Go `buildTableDual`.
+    fn build_table_dual(
+        &mut self,
+        plan: &PhysicalPlan,
+        dual: &tidb_planner_core_operator_physicalop::PhysicalTableDual,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        Ok(Box::new(TableDualExec::new(
+            ExecutorMeta::new(
+                plan.base()
+                    .base
+                    .schema()
+                    .cloned()
+                    .unwrap_or_else(|| Schema::new(Vec::new())),
+                i64::from(plan.base().base.id()),
+                dual.row_count,
+                ctx.executor_chunk_sizes().1,
+            )
+            .with_alloc_pool(ctx.chunk_allocator()),
+            dual.row_count,
+        )) as Box<dyn Executor>)
+    }
+
+    /// Go `getSnapshotTS` / `getSnapshot`: building a reader takes the
+    /// statement's read timestamp, which activates its transaction
+    /// (`GetStmtReadTS` -> `ActivateTxn`) -- under a plain EXPLAIN too, whose
+    /// executors are built and never read.
+    fn get_snapshot_ts(&self) -> Result<(), DriverError> {
+        get_snapshot_ts(self.ctx)
+    }
+
+    #[inline(never)] // seldom run: kept out of its hot caller
+    fn build_mem_table(
+        &mut self,
+        plan: &PhysicalPlan,
+        scan: &PhysicalMemTable,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let catalog = self.is;
+        let ctx = self.ctx;
+        if scan.db_name.go_lower_eq("metrics_schema") {
+            // Go's `buildMemTable` gives every `metrics_schema` table a
+            // `MetricRetriever`, which queries when it is read, not when built.
+            let Some(tidb_planner::memtable_predicate_extractor::MemTableExtractor::MetricTable(extractor)) =
+                tidb_planner::memtable_predicate_extractor::extractor_of(scan).cloned()
+            else {
+                return Err(DriverError::unsupported(
+                    "a metrics_schema scan without its MetricTableExtractor",
+                ));
+            };
+            let sysvar_int = |name: &str, default: i64| {
+                tidb_exprctx::Columns::sysvar(ctx, None, name)
+                    .and_then(|value| value.sql_string().ok())
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(default)
+            };
+            let metric_schema_step = sysvar_int(
+                tidb_vardef::tidb_vars::TIDB_METRIC_SCHEMA_STEP,
+                tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_STEP,
+            );
+            let metric_schema_range_duration = sysvar_int(
+                tidb_vardef::tidb_vars::TIDB_METRIC_SCHEMA_RANGE_DURATION,
+                tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_RANGE_DURATION,
+            );
+            let table = scan.table.read().name.original().to_lowercase();
+            let columns: Vec<String> = scan.columns.iter().map(|column| column.name.to_lowercase()).collect();
+            let meta = meta(ctx, plan, plan_schema(plan)?);
+            return Ok(Box::new(MemTableSourceExec::lazy(
+                meta,
+                Box::new(move || {
+                    let unknown = |error: String| {
+                        retrieval_error(DriverError::Mysql(crate::driver::MysqlError::unknown(error)))
+                    };
+                    let rows = crate::metrics_reader::MetricRetriever {
+                        table: &table,
+                        extractor: &extractor,
+                        metric_schema_step,
+                        metric_schema_range_duration,
+                    }
+                    .retrieve()
+                    .map_err(unknown)?;
+                    // A row is in the table's column order (`genColumnInfos`).
+                    let names = crate::metrics_reader::column_names(&table);
+                    columns
+                        .iter()
+                        .map(|column| names.iter().position(|name| name == column))
+                        .collect::<Option<Vec<_>>>()
+                        .and_then(|offsets| {
+                            rows.iter()
+                                .map(|row| offsets.iter().map(|offset| row.get(*offset).cloned()).collect())
+                                .collect::<Option<Vec<Vec<tidb_datatype::Datum>>>>()
+                        })
+                        .ok_or_else(|| {
+                            retrieval_error(DriverError::unsupported(
+                                "a metrics_schema row is not its table's columns",
+                            ))
+                        })
+                }),
+            )));
+        }
+        let table = memory_table_rows(plan, &scan.db_name, scan.table.read().name.original(), catalog, ctx)?;
+
+        let offsets = scan
+            .columns
+            .iter()
+            .map(|column| {
+                table
+                    .column_names
+                    .iter()
+                    .position(|name| name.eq_ignore_ascii_case(&column.name))
+                    .ok_or_else(|| {
+                        DriverError::unsupported(
+                            "a physical memory-table output column is absent from its table",
+                        )
+                    })
+            })
+            .collect_results()?;
+        // The extractor's claimed predicates left the Selection above this scan;
+        // Go's reader requests only what they keep, so the whole materialized
+        // table is filtered by them here.
+        let column_names = table.column_names.clone();
+        let extractor = tidb_planner::memtable_predicate_extractor::extractor_of(scan).cloned();
+        let shape = move |rows: &[Vec<tidb_datatype::Datum>]| {
+            let names: Vec<&str> = column_names.iter().map(String::as_str).collect();
+            rows.iter()
+                .filter(|row| {
+                    extractor
+                        .as_ref()
+                        .is_none_or(|extractor| extractor.keeps_row(&names, row))
+                })
+                .map(|row| {
+                    offsets
+                        .iter()
+                        .map(|offset| {
+                            row.get(*offset).cloned().ok_or_else(|| {
+                                DriverError::unsupported(
+                                    "a memory-table row is shorter than its declared schema",
+                                )
+                            })
+                        })
+                        .collect_results()
+                })
+                .collect_results()
+        };
+        let meta = meta(ctx, plan, plan_schema(plan)?);
+        // Go's builder gives a `memtableRetriever` table's reader a tracker
+        // (`memory.NewTracker(v.ID(), -1)` on the statement's), and the
+        // retriever accounts every row it builds (`recordMemoryConsume`).
+        let memory = (scan.db_name.go_lower_eq("information_schema")
+            && MEMTABLE_RETRIEVER_TABLES
+                .iter()
+                .any(|name| scan.table.read().name.original().go_lower_eq(name)))
+        .then(|| ctx.statement_memory().operator_tracker(i64::from(plan.base().base.id())))
+        .filter(|_| {
+            !MEMTABLE_RETRIEVER_UNCHARGED_TABLES
+                .iter()
+                .any(|name| scan.table.read().name.original().go_lower_eq(name))
+        });
+        let record_memory_consume = move |rows: &[Vec<tidb_datatype::Datum>]| {
+            if let Some(tracker) = &memory {
+                let _ = tracker.consume(rows.iter().map(|row| tidb_datatype::estimated_mem_usage(row, 1)).sum());
+            }
+        };
+        Ok(match table.rows() {
+            MemoryTableRowsOrRetriever::Rows(rows) => {
+                let shaped = shape(rows)?;
+                let rows = rows.to_vec();
+                Box::new(MemTableSourceExec::lazy(
+                    meta,
+                    Box::new(move || {
+                        record_memory_consume(&rows);
+                        Ok(shaped)
+                    }),
+                ))
+            }
+            MemoryTableRowsOrRetriever::Owned(read, retriever) => {
+                let (snapshot, ctx) = (catalog.clone(), ctx.clone());
+                Box::new(MemTableSourceExec::lazy(
+                    meta,
+                    Box::new(move || {
+                        let rows = retriever
+                            .retrieve(&read, &snapshot, &ctx)
+                            .map_err(retrieval_error)?;
+                        record_memory_consume(&rows);
+                        shape(&rows).map_err(retrieval_error)
+                    }),
+                ))
+            }
+        })
+    }
+
+    /// Go `buildSort`.
+    fn build_sort(
+        &mut self,
+        plan: &PhysicalPlan,
+        sort: &tidb_planner_core_operator_physicalop::PhysicalSort,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        // Go buildSort consumes the positions bound before postOptimize.
+        // An eliminated identity projection can leave different column IDs.
+        let child = self.build(only_child(plan)?)?;
+        let by_items = sort
+            .by_items
+            .iter()
+            .map(|item| {
+                Ok::<ByItems, DriverError>(ByItems {
+                    expr: {
+                        let mut expr = item.expr.clone();
+                        super::planner_bridge::materialize_physical_expression(&mut expr);
+                        expr
+                    },
+                    desc: item.desc,
+                    nulls_high: item.nulls_high,
+                })
+            })
+            .collect_results()?;
+        let schema = unary_schema(plan, child.as_ref());
+        tidb_metrics::executor::EXECUTOR_COUNTER_SORT_EXEC.inc();
+        Ok(Box::new(
+            SortExec::new(
+                meta(ctx, plan, schema),
+                by_items,
+                child,
+                ctx.clone(),
+                ctx.statement_memory(),
+            )
+            .with_concurrency(ctx.executor_concurrency()),
+        ) as Box<dyn Executor>)
+    }
+
+    /// Go `buildTopN`.
+    fn build_top_n(
+        &mut self,
+        plan: &PhysicalPlan,
+        topn: &tidb_planner_core_operator_physicalop::PhysicalTopN,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        let child = self.build(only_child(plan)?)?;
+        let by_items = topn
+            .by_items
+            .iter()
+            .map(|item| {
+                let mut expr = item.expr.clone();
+                super::planner_bridge::materialize_physical_expression(&mut expr);
+                Ok::<_, DriverError>(ByItems {
+                    expr,
+                    desc: item.desc,
+                    nulls_high: item.nulls_high,
+                })
+            })
+            .collect_results()?;
+        let schema = unary_schema(plan, child.as_ref());
+        let output_offsets = inline_projection_offsets(&schema, child.schema());
+        let child_schema = child.schema().clone();
+        let child_field_types = child.ret_field_types().to_vec();
+        let mut executor = TopNExec::new(
+            meta(ctx, plan, schema),
+            by_items,
+            child,
+            ctx.clone(),
+            topn.offset,
+            topn.count,
+            ctx.statement_memory(),
+        )
+        .with_output_offsets(output_offsets)
+        .with_parallelism(ctx.executor_concurrency());
+        if let Some(prefix_col) = topn.prefix_col {
+            let index = child_schema
+                .columns
+                .iter()
+                .position(|column| column.unique_id == prefix_col)
+                .ok_or_else(|| {
+                    DriverError::unsupported(
+                        "a physical TopN prefix column is absent from its child schema",
+                    )
+                })?;
+            let field_type = child_field_types.get(index).cloned().ok_or_else(|| {
+                DriverError::unsupported(
+                    "a physical TopN prefix column has no child field type",
+                )
+            })?;
+            executor = executor.with_rank_prefix(index, topn.prefix_len as i64, field_type);
+        }
+        tidb_metrics::executor::EXECUTOR_COUNTER_TOPN_EXEC.inc();
+        Ok(Box::new(executor) as Box<dyn Executor>)
+    }
+
+    /// Go `executorBuilder.buildApply`.
+    fn build_apply(
+        &mut self,
+        plan: &PhysicalPlan,
+        apply: &tidb_planner_core_operator_physicalop::PhysicalApply,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        let [left_plan, right_plan] = plan.children() else {
+            return Err(DriverError::unsupported(
+                "a physical Apply has the wrong child count",
+            ));
+        };
+        if apply.hash_join.inner_child_idx > 1 {
+            return Err(DriverError::unsupported(
+                "a physical Apply has an invalid inner child",
+            ));
+        }
+        // Go Next gives both outerWorker and the inner workers workerCtx.
+        // Capture that scope in both trees, including any nested outer Apply.
+        let worker_ctx = (apply.concurrency > 1)
+            .then(|| ctx.clone().with_coprocessor_worker_scope());
+        let child_ctx = worker_ctx.as_ref().unwrap_or(ctx);
+        let (left, right) = match &worker_ctx {
+            Some(worker_ctx) => self.with_ctx(worker_ctx, |b| Ok::<_, DriverError>((b.build(left_plan)?, b.build(right_plan)?)))?,
+            None => (self.build(left_plan)?, self.build(right_plan)?),
+        };
+        let left_types = left.ret_field_types().to_vec();
+        let right_types = right.ret_field_types().to_vec();
+        let condition_schema =
+            tidb_expr::schema::merge_schema(Some(left.schema()), Some(right.schema()))
+                .ok_or_else(|| DriverError::unsupported("a physical Apply has no condition schema"))?;
+        let mut conditions = apply
+            .hash_join
+            .equal_conditions
+            .iter()
+            .chain(&apply.hash_join.na_equal_conditions)
+            .cloned()
+            .map(Expression::from)
+            .map(|condition| resolve_expression(condition, &condition_schema))
+            .collect_results()?;
+        conditions.extend(resolve_expressions(
+            &apply.hash_join.other_conditions,
+            &condition_schema,
+        )?);
+        let left_filter = resolve_expressions(&apply.hash_join.left_conditions, left.schema())?;
+        let right_filter = resolve_expressions(&apply.hash_join.right_conditions, right.schema())?;
+        let inner_width = if apply.hash_join.inner_child_idx == 0 {
+            left_types.len()
+        } else {
+            right_types.len()
+        };
+        let default_values = if apply.hash_join.default_values.is_empty() {
+            vec![tidb_datatype::Datum::Null; inner_width]
+        } else {
+            apply.hash_join.default_values.clone()
+        };
+        if default_values.len() < inner_width {
+            return Err(DriverError::unsupported(
+                "a physical Apply has too few default inner values",
+            ));
+        }
+        let worker_conditions = conditions.clone();
+        let joiner = new_joiner(
+            ctx.clone(),
+            joiner_type(apply.hash_join.join_type),
+            apply.hash_join.inner_child_idx == 0,
+            &default_values,
+            conditions,
+            &left_types,
+            &right_types,
+            None,
+            false,
+            JoinerChunkSizes {
+                vectorized: ctx.enable_vectorized_expression(),
+                init_chunk_size: ctx.executor_chunk_sizes().0,
+                max_chunk_size: ctx.executor_chunk_sizes().1,
+            },
+        );
+        let (outer, inner, outer_filter, inner_filter) = if apply.hash_join.inner_child_idx == 0 {
+            (right, left, right_filter, left_filter)
+        } else {
+            (left, right, left_filter, right_filter)
+        };
+        if apply.concurrency > 1 {
+            use crate::apply::parallel::{
+                ApplyWorker, ParallelNestedLoopApplyExec,
+            };
+            let inner_plan = if apply.hash_join.inner_child_idx == 0 {
+                left_plan
+            } else {
+                right_plan
+            };
+            // Go `buildApply`: an inner tree `SafeClone` refuses runs serially.
+            // Every other runs on the workers, a CTE correlated to the outer row
+            // included: the workers share the one producer built from the
+            // original inner plan (`CTEStorageMap`), whose correlated cells no
+            // worker binds, so Go answers such a CTE from NULL bindings.
+            if tidb_planner_core_operator_physicalop::safe_clone(inner_plan).is_ok() {
+                let worker_ctx = child_ctx.clone();
+                let mut workers = Vec::with_capacity(apply.concurrency);
+                for _ in 0..apply.concurrency {
+                    let mut cloned = tidb_planner_core_operator_physicalop::clone_for_apply_worker(inner_plan);
+                    let columns =
+                        tidb_planner_core_operator_physicalop::extract_cor_columns_by_schema_4_physical_plan(
+                            &mut cloned,
+                            outer.schema(),
+                        );
+                    // Every worker's CTE reads the producer the first build set up.
+                    let mut worker_builder = ExecutorBuilder {
+                    cte_storages: self.cte_storages.share(),
+                    in_write_stmt: self.in_write_stmt,
+                    has_lock: self.has_lock,
+                    ..ExecutorBuilder::new(self.is, &worker_ctx)
+                };
+                let Ok(worker_inner) = worker_builder.build(&cloned) else {
+                        workers.clear();
+                        break;
+                    };
+                    let mut worker_conditions = worker_conditions.clone();
+                    let mut worker_inner_filter = inner_filter.clone();
+                    tidb_planner_core_operator_physicalop::rebind_apply_worker_expressions(
+                        &mut worker_conditions,
+                        &columns,
+                    );
+                    tidb_planner_core_operator_physicalop::rebind_apply_worker_expressions(
+                        &mut worker_inner_filter,
+                        &columns,
+                    );
+                    let worker_joiner = new_joiner(
+                        worker_ctx.clone(),
+                        joiner_type(apply.hash_join.join_type),
+                        apply.hash_join.inner_child_idx == 0,
+                        &default_values,
+                        worker_conditions,
+                        &left_types,
+                        &right_types,
+                        None,
+                        false,
+                        JoinerChunkSizes {
+                            vectorized: ctx.enable_vectorized_expression(),
+                            init_chunk_size: ctx.executor_chunk_sizes().0,
+                            max_chunk_size: ctx.executor_chunk_sizes().1,
+                        },
+                    );
+                    workers.push(ApplyWorker::new(
+                        worker_inner,
+                        worker_inner_filter,
+                        columns,
+                        worker_joiner,
+                    ));
+                }
+                if workers.len() == apply.concurrency {
+                    let sink = self.apply_runtime_sink();
+                    let executor = Box::new(ParallelNestedLoopApplyExec::new(
+                        meta(ctx, plan, plan_schema(plan)?),
+                        outer,
+                        outer_filter,
+                        workers,
+                        apply.hash_join.join_type != LogicalJoinType::Inner,
+                        apply.keep_order,
+                        apply.can_use_cache,
+                        worker_ctx.clone(),
+                        sink.clone(),
+                    ));
+                    return Ok(register_apply_stats_on_close(executor, ctx, plan, sink));
+                }
+            }
+        }
+        let executor = NestedLoopApplyExec::new(
+            meta(ctx, plan, plan_schema(plan)?),
+            outer,
+            inner,
+            outer_filter,
+            inner_filter,
+            apply.outer_schema.clone(),
+            joiner,
+            apply.hash_join.join_type != LogicalJoinType::Inner,
+            apply.can_use_cache,
+            ctx.clone(),
+        );
+        tidb_metrics::executor::EXECUTOR_COUNTER_NESTED_LOOP_APPLY_EXEC.inc();
+        let sink = self.apply_runtime_sink();
+        let executor = Box::new(executor.with_runtime_sink(sink.clone()));
+        Ok(register_apply_stats_on_close(executor, ctx, plan, sink))
+    }
+
+    /// Go `buildMaxOneRow`.
+    fn build_max_one_row(&mut self, plan: &PhysicalPlan) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        let child = self.build(only_child(plan)?)?;
+        // Go `buildMaxOneRow`: `SetInitCap(2)`, `SetMaxChunkSize(2)` over
+        // `newBaseExecutor`, whose `AllocPool` is the session's.
+        let executor_meta = ExecutorMeta::new(plan_schema_owned(plan)?, i64::from(plan.base().base.id()), 2, 2)
+            .with_alloc_pool(ctx.chunk_allocator());
+        Ok(Box::new(crate::max_one_row::MaxOneRowExec::new(executor_meta, child)) as Box<dyn Executor>)
+    }
+
+    /// Go `buildUnionAll`.
+    fn build_union_all(&mut self, plan: &PhysicalPlan) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        let children = plan
+            .children()
+            .iter()
+            .map(|child| self.build(child))
+            .collect_results()?;
+        Ok(Box::new(crate::union_all::UnionExec::new(
+            meta(ctx, plan, plan_schema(plan)?),
+            children,
+            // Go `UnionConcurrency()` is the executor concurrency.
+            ctx.executor_concurrency(),
+        )) as Box<dyn Executor>)
+    }
+
+    /// Go `buildIndexLookUpJoin`, or, for a `PhysicalIndexHashJoin`
+    /// (`keep_outer_order` set), `buildIndexNestedLoopHashJoin`, which wraps the
+    /// same lookup join with one joiner per inner worker.
+    fn build_index_join(
+        &mut self,
+        plan: &PhysicalPlan,
+        join: &tidb_planner_core_operator_physicalop::PhysicalIndexJoin,
+        keep_outer_order: Option<bool>,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let catalog = self.is;
+        let ctx = self.ctx;
+        let [left_plan, right_plan] = plan.children() else {
+            return Err(DriverError::unsupported(
+                "a physical index join has the wrong child count",
+            ));
+        };
+        if join.inner_child_idx > 1 {
+            return Err(DriverError::unsupported(
+                "a physical index join has an invalid inner child",
+            ));
+        }
+        let (inner_plan, outer_plan, inner_conditions, outer_conditions) = if join.inner_child_idx == 0
+        {
+            (
+                left_plan,
+                right_plan,
+                &join.left_conditions,
+                &join.right_conditions,
+            )
+        } else {
+            (
+                right_plan,
+                left_plan,
+                &join.right_conditions,
+                &join.left_conditions,
+            )
+        };
+        if !inner_conditions.is_empty() {
+            return Err(DriverError::unsupported(
+                "a physical index join retained a condition on its inner side",
+            ));
+        }
+        // Go `OuterCtx.Filter`: the outer filter only marks `outerMatch`, so an
+        // outer row that fails it looks nothing up and reaches the joiner's miss
+        // path.
+        let outer = self.build(outer_plan)?;
+        let outer_filter = resolve_expressions(outer_conditions, outer.schema())?;
+        let left_schema = plan_schema(left_plan)?;
+        let right_schema = plan_schema(right_plan)?;
+        let condition_schema = tidb_expr::schema::merge_schema(Some(&left_schema), Some(&right_schema))
+            .ok_or_else(|| DriverError::unsupported("a physical index join has no condition schema"))?;
+        let (left_keys, right_keys) = if join.outer_hash_keys.is_empty() {
+            (&join.left_join_keys, &join.right_join_keys)
+        } else if join.inner_child_idx == 0 {
+            (&join.inner_hash_keys, &join.outer_hash_keys)
+        } else {
+            (&join.outer_hash_keys, &join.inner_hash_keys)
+        };
+        // Go `buildIndexLookUpJoin`: "Use the probe table's collation" -- the
+        // lookup keys and the outer hash types both take the INNER key's
+        // collation, so `ascii_bin` 'A' finds and matches `general_ci` 'a'.
+        let inner_keys = if join.inner_child_idx == 0 {
+            left_keys
+        } else {
+            right_keys
+        };
+        let equalities = left_keys
+            .iter()
+            .zip(right_keys)
+            .enumerate()
+            .map(|(index, (left, right))| {
+                let collation = inner_keys
+                    .get(index)
+                    .and_then(|inner| inner.ret_type.as_deref())
+                    .filter(|field_type| field_type.eval_type() == tidb_datatype::EvalType::String)
+                    .map(FieldType::collation);
+                join_key_equality(
+                    left,
+                    right,
+                    &left_schema,
+                    &right_schema,
+                    join.is_null_eq.get(index).copied().unwrap_or(false),
+                    collation,
+                )
+            })
+            .collect_results()?;
+        let key_flags = |key: &tidb_expr::column::Column| key.ret_type.as_deref().map_or(0, FieldType::raw_flags);
+        let hash_key_flags: Vec<(u64, u64)> = left_keys
+            .iter()
+            .zip(right_keys)
+            .map(|(left, right)| (key_flags(left), key_flags(right)))
+            .collect();
+        let other_conditions = resolve_expressions(&join.other_conditions, &condition_schema)?;
+        let (probe_keys, probe_parts) = index_join_probe_shape(join)?;
+        let probe_key_domains = index_join_probe_key_domains(join, &probe_parts, catalog, ctx)?;
+        let probe_bounds = join
+            .compare_filters
+            .as_ref()
+            .map(|filters| {
+                filters
+                    .ops
+                    .iter()
+                    .copied()
+                    .zip(&filters.args)
+                    .map(|(_, argument)| {
+                        resolve_expression(argument.clone(), outer.schema())
+                            .map(|arg| LookupProbeBound { arg })
+                    })
+                    .collect_results()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let source = IndexLookupSource::Builder(Arc::new(self.new_data_reader_builder(inner_plan, join)?));
+        let lookup_is_left = join.inner_child_idx == 0;
+        let lookup = IndexLookupPlan {
+            lookup_is_left,
+            probe_keys,
+            probe_key_domains,
+            source,
+            outer_filter,
+            outer_not_null: Vec::new(),
+            inner_not_null: Vec::new(),
+            probe_bounds,
+        };
+        let schema_types = |schema: &Schema| -> Vec<FieldType> {
+            schema
+                .columns
+                .iter()
+                .map(|column| {
+                    column
+                        .ret_type
+                        .as_deref()
+                        .map_or_else(|| FieldType::new(FieldTypeCode::LongLong), tidb_datatype::FieldType::clone)
+                })
+                .collect()
+        };
+        let (left_types, right_types) = (schema_types(&left_schema), schema_types(&right_schema));
+        let output_offsets =
+            physical_join_output_offsets(plan, join.join_type, &left_schema, &right_schema)?;
+        // Go's joiner appends the left child's columns before the right's; a
+        // physical index join's schema is never interleaved.
+        let Some(children_used) =
+            index_join_children_used(join.join_type, &output_offsets, left_types.len())
+        else {
+            return Err(DriverError::unsupported(
+                "an index join's output interleaves its children's columns",
+            ));
+        };
+        tidb_metrics::executor::EXECUTOR_COUNTER_INDEX_LOOKUP_JOIN.inc();
+        self.build_index_look_up_join(
+            plan,
+            join,
+            outer,
+            lookup,
+            equalities,
+            hash_key_flags,
+            other_conditions,
+            left_types,
+            right_types,
+            children_used,
+            keep_outer_order,
+        )
+    }
+
+    /// Go `executorBuilder.buildIndexLookUpJoin` (and, for an `IndexHashJoin`,
+    /// `buildIndexNestedLoopHashJoin`): the executor over Go's `Joiner`
+    /// (`NewJoiner(..., v.OtherConditions, ..., childrenUsedSchema)`).
+    #[allow(clippy::too_many_arguments)]
+    fn build_index_look_up_join(
+        &mut self,
+        plan: &PhysicalPlan,
+        join: &tidb_planner_core_operator_physicalop::PhysicalIndexJoin,
+        outer: Box<dyn Executor>,
+        lookup: IndexLookupPlan,
+        equalities: Vec<Expression>,
+        hash_key_flags: Vec<(u64, u64)>,
+        other_conditions: Vec<Expression>,
+        left_types: Vec<FieldType>,
+        right_types: Vec<FieldType>,
+        children_used: (Vec<usize>, Vec<usize>),
+        keep_outer_order: Option<bool>,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        let inner_width = if join.inner_child_idx == 0 {
+            left_types.len()
+        } else {
+            right_types.len()
+        };
+        let default_values = if join.default_values.is_empty() {
+            vec![tidb_datatype::Datum::Null; inner_width]
+        } else {
+            join.default_values.clone()
+        };
+        let joiner = new_joiner(
+            ctx.clone(),
+            joiner_type(join.join_type),
+            join.inner_child_idx == 0,
+            &default_values,
+            other_conditions,
+            &left_types,
+            &right_types,
+            Some(children_used),
+            false,
+            JoinerChunkSizes {
+                vectorized: ctx.enable_vectorized_expression(),
+                init_chunk_size: ctx.executor_chunk_sizes().0,
+                max_chunk_size: ctx.executor_chunk_sizes().1,
+            },
+        );
+        let build = tidb_executor_join::join::IndexLookUpJoinBuild {
+            meta: meta(ctx, plan, plan_schema(plan)?),
+            outer,
+            plan: lookup,
+            equalities,
+            hash_key_flags,
+            left_width: left_types.len(),
+            joiner,
+            is_outer_join: matches!(
+                join.join_type,
+                LogicalJoinType::LeftOuter
+                    | LogicalJoinType::RightOuter
+                    | LogicalJoinType::LeftOuterSemi
+                    | LogicalJoinType::AntiLeftOuterSemi
+            ),
+            ctx: ctx.clone(),
+            memory: ctx.statement_memory(),
+            vectorized: ctx.enable_vectorized_expression(),
+            concurrency: ctx.index_lookup_join_concurrency(),
+            max_batch_size: ctx.index_join_batch_size(),
+            index_ranges: join.ranges.clone(),
+            // Go `AdaptiveLimitEligible`: the outer physical property keeps order.
+            adaptive_limit_eligible: plan
+                .child_req_prop(1 - join.inner_child_idx)
+                .is_some_and(tidb_planner_property::PhysicalProperty::need_keep_order),
+            runtime_stats: ctx
+                .executor_runtime_stats_source()
+                .cloned()
+                .map(|source| (source, i64::from(plan.id()))),
+        };
+        // Go `buildIndexNestedLoopHashJoin` wraps the same executor with one
+        // joiner per inner worker.
+        if let Some(keep_outer_order) = keep_outer_order {
+            return Ok(Box::new(
+                tidb_executor_join::join::IndexNestedLoopHashJoin::new(build, keep_outer_order)
+                    .map_err(DriverError::Exec)?,
+            ));
+        }
+        Ok(Box::new(
+            tidb_executor_join::join::IndexLookUpJoin::new(build).map_err(DriverError::Exec)?,
+        ))
+    }
+
+    /// Go `buildTableReader`.
+    fn build_table_reader(
+        &mut self,
+        plan: &PhysicalPlan,
+        reader: &tidb_planner_core_operator_physicalop::PhysicalTableReader,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        // A cluster table's reader (Go `IsClusterTable`: the CLUSTER_* tables
+        // and `TIFLASH_REPLICA`) sends its pushed plan to the TiDBs.
+        if reader.store_type == tidb_kv::store_type::StoreType::TiDb {
+            let read = cluster_table_reader_read(plan, reader)?
+                .ok_or_else(|| DriverError::unsupported("a cluster table reader has no read"))?;
+            return self.build_cluster_table_reader(plan, read);
+        }
+        self.get_snapshot_ts()?;
+        let (catalog, ctx) = (self.is, self.ctx);
+        if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/checkUseMPP").map(|val| val.bool()) {
+            if !ctx.request_source().internal && val != crate::mpp_gather::use_mpp_execution(ctx, reader) {
+                return Err(DriverError::unsupported(if val {
+                    "expect mpp but not used"
+                } else {
+                    "don't expect mpp but we used it"
+                }));
+            }
+        }
+        // Go `buildTableReader`: a TiFlash read under a replica-read
+        // policy other than all replicas warns when this TiDB has no zone
+        // label to choose replicas by.
+        let use_mpp = crate::mpp_gather::use_mpp_execution(ctx, reader);
+        let use_tiflash_batch_cop = reader.read_req_type
+            == tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType::BatchCop;
+        if use_mpp || use_tiflash_batch_cop {
+            let config = tidb_config::config_tree::config::get_global_config();
+            let replica_read = ctx.tiflash_replica_read();
+            if !replica_read.is_all_replicas()
+                && !config.labels.contains_key(crate::local_mpp_coordinator::DC_LABEL_KEY)
+            {
+                ctx.append_warning_parts(
+                    1105,
+                    &format!(
+                        "the variable tiflash_replica_read is ignored, because the entry TiDB[{}] does not set the zone attribute and tiflash_replica_read is '{}'",
+                        config.advertise_address,
+                        tidb_tiflash::get_tiflash_replica_read(replica_read),
+                    ),
+                );
+            }
+        }
+        // Go `buildTableReader`: `if useMPPExecution(b.ctx, v) { return
+        // b.buildMPPGather(v) }`.
+        if use_mpp {
+            let gather = crate::mpp_gather::MppGather::build(meta(ctx, plan, plan_schema(plan)?), ctx, catalog, reader)
+                .map_err(DriverError::from)?;
+            ctx.mark_physical_table_reader();
+            return Ok(Box::new(gather));
+        }
+        // Go `buildNoRangeTableReader` over the `kv.TiFlash` store: a
+        // tree-based request, sent as `batchCop` or `cop`. A union scan
+        // reads the buffer through its own mem table reader.
+        let executor: Box<dyn Executor> = if self.dummy_reader {
+            let mut e = crate::table_reader::TableReaderExecutor::build_no_range(
+                meta(ctx, plan, plan_schema(plan)?),
+                ctx,
+                catalog,
+                reader,
+            )
+            .map_err(DriverError::from)?
+            .ok_or_else(|| DriverError::unsupported("a dummy reader's table has no partition to read"))?;
+            e.set_dummy();
+            Box::new(e)
+        } else {
+            crate::table_reader::TableReaderExecutor::build(
+                meta(ctx, plan, plan_schema(plan)?),
+                ctx,
+                catalog,
+                reader,
+            )
+            .map_err(DriverError::from)?
+        };
+        ctx.mark_physical_table_reader();
+        if reader.store_type == tidb_kv::store_type::StoreType::TiFlash {
+            return Ok(executor);
+        }
+        let scan = reader
+            .table_plan
+            .as_ref()
+            .and_then(embedded_table_scan)
+            .ok_or_else(|| DriverError::unsupported("a TiKV table reader has no table scan"))?;
+        self.build_index_usage_reporter(executor, scan.physical_table_id, None)
+    }
+
+    /// Go `TableReaderExecutor` for a CLUSTER_* table on the `kv.TiDB` store:
+    /// its rows are what the TiDBs answer its coprocessor request with, already
+    /// shaped by the plans pushed into it.
+    #[inline(never)] // seldom run: kept out of its hot caller
+    fn build_cluster_table_reader(
+        &mut self,
+        plan: &PhysicalPlan,
+        read: crate::mem_table_retrieval::MemTableRead,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let catalog = self.is;
+        let ctx = self.ctx;
+        let meta = meta(ctx, plan, plan_schema(plan)?);
+        if let Some(retriever) = ctx.mem_table_retrieval().retriever_for(&read) {
+            if let (Some(reader), Some(destination)) =
+                (retriever.tidb_store_reader(&read, catalog, ctx), read.cop_destination)
+            {
+                // Go `buildTableReader` over `kv.TiDB`: the one
+                // `TableReaderExecutor`, sending through that store's client.
+                let PhysicalPlan::TableReader(table_reader) = plan else {
+                    return Err(DriverError::unsupported("a TiDB-store read is not a table reader"));
+                };
+                let table_plan = table_reader
+                    .table_plan
+                    .as_ref()
+                    .ok_or_else(|| DriverError::unsupported("a TiDB-store reader has no pushed plan"))?;
+                let executor = crate::table_reader::TableReaderExecutor::over_plan_with_client(
+                    meta,
+                    ctx,
+                    catalog,
+                    table_plan,
+                    tidb_kv::store_type::StoreType::TiDb,
+                    false,
+                    Some(std::sync::Arc::clone(&reader.client)),
+                )
+                .map_err(DriverError::from)?
+                .with_tidb_store(reader, destination);
+                return Ok(Box::new(executor));
+            }
+            let (snapshot, ctx) = (catalog.clone(), ctx.clone());
+            return Ok(Box::new(MemTableSourceExec::lazy(
+                meta,
+                Box::new(move || retriever.retrieve(&read, &snapshot, &ctx).map_err(retrieval_error)),
+            )));
+        }
+        let rows = match ctx.mem_table_retrieval().rows(&read) {
+            Some(rows) => rows.as_ref().clone(),
+            // A plain EXPLAIN builds the reader and never reads it.
+            None if ctx.in_explain_stmt() && !ctx.in_explain_analyze_stmt() => Vec::new(),
+            None => return Err(DriverError::MemTableRetrievalNeeded),
+        };
+        Ok(Box::new(MemTableSourceExec::new(meta, rows)))
+    }
+
+    /// A cluster table's scan (`PhysicalTableScan` on the TiDB store): Go sends a
+    /// coprocessor request to every TiDB, each of which answers from its own
+    /// memory table. This node materializes the same rows the session generated
+    /// for the statement and the operators the planner pushed into the reader
+    /// run above it as ordinary executors, which is what the cop handler does.
+    #[inline(never)] // seldom run: kept out of its hot caller
+    fn build_cluster_table_scan(
+        &mut self,
+        plan: &PhysicalPlan,
+        scan: &PhysicalTableScan,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let catalog = self.is;
+        let ctx = self.ctx;
+        let table = memory_table_rows(plan, &scan.db_name, &scan.table_name, catalog, ctx)?;
+        let schema = plan_schema(plan)?;
+        // Memory-table column ids are offset + 1 (`planner_schema_view`).
+        let offsets = schema
+            .columns
+            .iter()
+            .map(|column| {
+                usize::try_from(column.id - 1)
+                    .ok()
+                    .filter(|offset| *offset < table.column_names.len())
+                    .ok_or_else(|| {
+                        DriverError::unsupported(
+                            "a cluster table scan column is absent from its table",
+                        )
+                    })
+            })
+            .collect_results()?;
+        // `pushLimitDownToTiDBCop` keeps the scan in handle order for its pushed
+        // Limit: Go's slow-query retriever then reads its files forwards, or
+        // backwards for a descending scan (`SlowQueryExtractor.Desc`).
+        let handle_position = scan
+            .keep_order
+            .then(|| {
+                scan.handle_cols.as_ref().map(|handle_cols| handle_cols.get_col(0).unique_id).and_then(|unique_id| {
+                    schema
+                        .columns
+                        .iter()
+                        .position(|column| column.unique_id == unique_id)
+                })
+            })
+            .flatten();
+        let desc = scan.desc;
+        let shape = move |rows: &[Vec<tidb_datatype::Datum>]| {
+            let mut rows = rows
+                .iter()
+                .map(|row| {
+                    offsets
+                        .iter()
+                        .map(|offset| {
+                            row.get(*offset).cloned().ok_or_else(|| {
+                                DriverError::unsupported(
+                                    "a memory-table row is shorter than its declared schema",
+                                )
+                            })
+                        })
+                        .collect_results()
+                })
+                .collect_results()?;
+            if let Some(position) = handle_position {
+                rows.sort_by(|left, right| {
+                    let order = left[position]
+                        .compare(&right[position], tidb_charset::Collation::Binary)
+                        .unwrap_or(std::cmp::Ordering::Equal);
+                    if desc {
+                        order.reverse()
+                    } else {
+                        order
+                    }
+                });
+            }
+            Ok::<_, DriverError>(rows)
+        };
+        let meta = meta(ctx, plan, schema);
+        Ok(match table.rows() {
+            MemoryTableRowsOrRetriever::Rows(rows) => {
+                Box::new(MemTableSourceExec::new(meta, shape(rows)?))
+            }
+            MemoryTableRowsOrRetriever::Owned(read, retriever) => {
+                let (snapshot, ctx) = (catalog.clone(), ctx.clone());
+                Box::new(MemTableSourceExec::lazy(
+                    meta,
+                    Box::new(move || {
+                        let rows = retriever
+                            .retrieve(&read, &snapshot, &ctx)
+                            .map_err(retrieval_error)?;
+                        shape(&rows).map_err(retrieval_error)
+                    }),
+                ))
+            }
+        })
+    }
+
+    /// Go `buildIndexReader`.
+    fn build_index_reader(
+        &mut self,
+        plan: &PhysicalPlan,
+        reader: &tidb_planner_core_operator_physicalop::PhysicalIndexReader,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        self.get_snapshot_ts()?;
+        let (catalog, ctx) = (self.is, self.ctx);
+        let scan = reader.index_plan.as_ref().and_then(embedded_index_scan);
+        let scan = scan.ok_or_else(|| DriverError::unsupported("an index reader has no index scan"))?;
+        let executor: Box<dyn Executor> = if self.dummy_reader {
+            let mut e = crate::index_reader::IndexReaderExecutor::build_no_range(
+                meta(ctx, plan, plan_schema(plan)?),
+                ctx,
+                catalog,
+                reader,
+            )
+            .map_err(DriverError::from)?
+            .ok_or_else(|| DriverError::unsupported("a dummy reader's table has no partition to read"))?;
+            e.set_dummy();
+            Box::new(e)
+        } else {
+            crate::index_reader::IndexReaderExecutor::build(
+                meta(ctx, plan, plan_schema(plan)?),
+                ctx,
+                catalog,
+                reader,
+            )
+            .map_err(DriverError::from)?
+        };
+        self.build_index_usage_reporter(executor, scan.physical_table_id, Some(scan.index_id))
+    }
+
+    /// Go `buildIndexLookUpReader`.
+    fn build_index_look_up_reader(
+        &mut self,
+        plan: &PhysicalPlan,
+        reader: &tidb_planner_core_operator_physicalop::PhysicalIndexLookUpReader,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let (catalog, ctx) = (self.is, self.ctx);
+        ctx.telemetry_info().use_table_lookup = true;
+        self.get_snapshot_ts()?;
+        let scan = reader.index_plans().0.into_iter().next().and_then(|plan| match plan {
+            PhysicalPlan::IndexScan(scan) => Some(scan),
+            _ => None,
+        });
+        let scan = scan.ok_or_else(|| DriverError::unsupported("an index lookup has no index scan"))?;
+        let executor: Box<dyn Executor> = if self.dummy_reader {
+            let mut e = crate::index_lookup::IndexLookUpExecutor::build_no_range(
+                meta(ctx, plan, plan_schema(plan)?),
+                ctx,
+                catalog,
+                reader,
+            )
+            .map_err(DriverError::from)?
+            .ok_or_else(|| DriverError::unsupported("a dummy reader's table has no partition to read"))?;
+            e.set_dummy();
+            Box::new(e)
+        } else {
+            crate::index_lookup::IndexLookUpExecutor::build(
+                meta(ctx, plan, plan_schema(plan)?),
+                ctx,
+                catalog,
+                reader,
+            )
+            .map_err(DriverError::from)?
+        };
+        ctx.mark_physical_table_reader();
+        tidb_metrics::executor::EXECUTOR_COUNTER_INDEX_LOOKUP_EXECUTOR.inc();
+        self.build_index_usage_reporter(executor, scan.physical_table_id, Some(scan.index_id))
+    }
+
+    /// Go `buildIndexUsageReporter`: `executor` with the report its `Close`
+    /// makes, of `index_id` or of a clustered table's own index.
+    fn build_index_usage_reporter(
+        &self,
+        executor: Box<dyn Executor>,
+        physical_table_id: i64,
+        index_id: Option<i64>,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let table = self
+            .is
+            .physical_kv_table_by_id(physical_table_id)
+            .ok_or_else(|| DriverError::unsupported("physical table ID is absent from the catalog"))?;
+        Ok(Box::new(CopIndexUsageExec::new(
+            executor,
+            table.table_id(),
+            crate::access_cost::load_table_stats(self.ctx, self.is, table.stats_physical_id()),
+            self.ctx.index_usage_collector().cloned(),
+            self.ctx.executor_runtime_stats_source().cloned(),
+            index_id.or_else(|| tidb_executor_internal_exec::index_usage_reporter::get_cluster_index_id(&table)),
+        )))
+    }
+
+    #[inline(never)] // seldom run: kept out of its hot caller
+    fn build_index_merge_reader(
+        &mut self,
+        plan: &PhysicalPlan,
+        reader: &tidb_planner_core_operator_physicalop::PhysicalIndexMergeReader,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let catalog = self.is;
+        let ctx = self.ctx;
+        {
+            let mut ti = ctx.telemetry_info();
+            ti.use_index_merge = true;
+            ti.use_table_lookup = true;
+        }
+        let Some(table_plan) = reader.table_plan.as_ref() else {
+            // Go 44174cf4745: an index-only merge has no table plan. A
+            // plain EXPLAIN never runs its target, so Go builds nothing
+            // (a nil executor) and displays the plan; anything else fails.
+            if ctx.in_explain_stmt() && !ctx.in_explain_analyze_stmt() {
+                return Ok(Box::new(TableDualExec::new(meta(ctx, plan, plan_schema(plan)?), 0)));
+            }
+            return Err(DriverError::unsupported(
+                "IndexMerge executor requires a table scan under IndexMerge",
+            ));
+        };
+        self.get_snapshot_ts()?;
+        let first = reader.partial_plans_raw.first().ok_or_else(|| {
+            DriverError::unsupported("a physical index-merge reader has no partial plan")
+        })?;
+        let table_id = retained_table_id(first)?;
+        for partial in &reader.partial_plans_raw[1..] {
+            if retained_table_id(partial)? != table_id {
+                return Err(DriverError::unsupported(
+                    "physical index-merge partial plans read different tables",
+                ));
+            }
+        }
+        if retained_table_id(table_plan)? != table_id {
+            return Err(DriverError::unsupported(
+                "a physical index-merge final table plan reads a different table",
+            ));
+        }
+        let table = catalog.physical_kv_table_by_id(table_id).ok_or_else(|| {
+            DriverError::unsupported("physical index-merge table ID is absent from the catalog")
+        })?;
+        let physical_ids = table.record_physical_ids();
+        // Go starts one worker goroutine per partial in plan order, all racing to
+        // push handle tasks into one fetch channel. The lighter index requests
+        // consistently complete first, so go's ARRIVAL order -- the union's
+        // emission order -- is the index partials first, then the table partials,
+        // whatever the DNF order the plans carry (go itself flips under load;
+        // that residual race is nondeterministic there). This port is
+        // deterministic, so it drains in go's modal order: build every source,
+        // then let the index-partial sources overtake the table ones while
+        // keeping their relative order inside each wave.
+        let mut built: Vec<(bool, Box<dyn PartialHandleSource>)> = Vec::new();
+        // The partial plan root of each built source whose basic stats the
+        // reader records, in `built` order: an executor-built partial records
+        // its own through the operator wrapper.
+        let mut built_ids: Vec<Option<i64>> = Vec::new();
+        let client = crate::statement_store(ctx)
+            .client()
+            .ok_or_else(|| DriverError::unsupported("the store has no coprocessor client"))?;
+        let table_info = table.read_meta();
+        // Go `v.HandleCols`.
+        let handle_cols = reader
+            .handle_cols
+            .clone()
+            .ok_or_else(|| DriverError::unsupported("an index merge's table scan has no handle columns"))?;
+        for partial in &reader.partial_plans_raw {
+            let selected = index_merge_partition_indexes(partial, &table)?;
+            if let Some(scan) = embedded_index_scan(partial) {
+                let worker = build_partial_index_worker(
+                    plan,
+                    partial,
+                    scan,
+                    &table,
+                    &table_info,
+                    &selected,
+                    &physical_ids,
+                    handle_cols.clone(),
+                    Arc::clone(&client),
+                    catalog,
+                    ctx,
+                )?;
+                built_ids.push(Some(i64::from(partial.id())));
+                built.push((matches!(partial, PhysicalPlan::IndexScan(_)) && reader.by_items.is_empty(), Box::new(worker)));
+                continue;
+            }
+            let scan = embedded_table_scan(partial)
+                .ok_or_else(|| DriverError::unsupported("an index-merge partial has no scan"))?;
+            let worker = build_partial_table_worker(
+                plan,
+                partial,
+                scan,
+                reader,
+                &table,
+                &table_info,
+                &selected,
+                &physical_ids,
+                handle_cols.clone(),
+                catalog,
+                ctx,
+            )?;
+            built_ids.push(Some(i64::from(partial.id())));
+            built.push((false, Box::new(worker)));
+        }
+        // The drain order: index partials first, as below.
+        let partial_plan_ids: Vec<Option<i64>> = built
+            .iter()
+            .zip(&built_ids)
+            .filter(|((index_first, _), _)| *index_first)
+            .chain(
+                built
+                    .iter()
+                    .zip(&built_ids)
+                    .filter(|((index_first, _), _)| !*index_first),
+            )
+            .map(|(_, id)| *id)
+            .collect();
+        let (index_first, rest): (Vec<_>, Vec<_>) =
+            built.into_iter().partition(|(index_first, _)| *index_first);
+        let mut partials: Vec<Box<dyn PartialHandleSource>> =
+            index_first.into_iter().map(|(_, source)| source).collect();
+        partials.extend(rest.into_iter().map(|(_, source)| source));
+
+        let schema = plan_schema(plan)?;
+        let mut table_scan = table_plan;
+        while !matches!(table_scan, PhysicalPlan::TableScan(_)) {
+            table_scan = only_child(table_scan)?;
+        }
+        let by_items = reader
+            .by_items
+            .iter()
+            .map(|item| MergeByItem {
+                collation: tidb_expr::collation_derive::collation_of_node(&item.expr),
+                desc: item.desc,
+            })
+            .collect();
+        let mut executor = IndexMergeReaderExecutor::new(
+            meta(ctx, plan, schema.clone()),
+            (*table).clone(),
+            RowDecodeContext::for_query(ctx),
+            partials,
+            reader.is_intersection_type,
+        )
+        .with_batch_size(ctx.index_lookup_size())
+        .with_by_items(by_items)
+        .with_table_workers(ctx.index_lookup_concurrency());
+        // Go `IndexMergeReaderExecutor`'s `stats` (`Concurrency:
+        // IndexLookupConcurrency`) and its partial and table readers' basic stats.
+        if let Some(runtime_source) = ctx.executor_runtime_stats_source() {
+            executor = executor.with_runtime_stats(Some(
+                crate::index_lookup_stats::IndexMergeStatsHandle {
+                    stats: Arc::new(crate::index_lookup_stats::IndexMergeRuntimeStat::new(
+                        ctx.index_lookup_concurrency(),
+                    )),
+                    partial_basic: partial_plan_ids
+                        .iter()
+                        .map(|id| id.and_then(|id| runtime_source.basic_runtime_stats(id)))
+                        .collect(),
+                    source: Arc::clone(runtime_source),
+                    table_root_plan_id: i64::from(table_plan.id()),
+                    plan_id: i64::from(plan.id()),
+                },
+            ));
+        }
+        if let Some(limit) = reader.pushed_limit {
+            executor = executor.with_pushed_limit(ExecutorPushedDownLimit {
+                offset: limit.offset,
+                count: limit.count,
+            });
+        }
+        // Go `buildFinalTableReader`.
+        if let PhysicalPlan::TableScan(ts) = table_scan {
+            let table_info = table.read_meta();
+            let keep_order = if reader.keep_order {
+                // Go `v.HandleCols`, resolved over the reader's schema.
+                let handle_cols = reader
+                    .handle_cols
+                    .clone()
+                    .ok_or_else(|| DriverError::unsupported("an index merge's table scan has no handle columns"))?;
+                let phys_tbl_id_idx =
+                    schema.columns.iter().position(|column| column.id == tidb_model::column::EXTRA_PHYS_TBL_ID);
+                Some((handle_cols, phys_tbl_id_idx))
+            } else {
+                None
+            };
+            let reader_meta = meta(ctx, plan, schema.clone());
+            executor = executor.with_final_table_reader(crate::index_merge_reader::FinalTableReader {
+                meta: ExecutorMeta::new_shared(
+                    schema.clone(),
+                    i64::from(table_plan.id()),
+                    reader_meta.init_cap(),
+                    reader_meta.max_chunk_size(),
+                ),
+                ctx: ctx.clone(),
+                client,
+                table_plans: tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(table_plan).into_iter().cloned().collect(),
+                columns: ts.columns.as_slice().into(),
+                start_ts: crate::statement_store_ref(ctx).start_ts(),
+                avg_row_size: table_plan.cop_avg_row_size(
+                    false,
+                    crate::builder_utils::enable_chunk_rpc(ctx),
+                ),
+                physical_table_id: ts.physical_table_id,
+                is_common_handle: table_info.is_common_handle,
+                partition_ids: table.partition().is_some().then(|| table.record_physical_ids()),
+                keep_order,
+                table_request: None,
+            });
+        }
+        ctx.mark_physical_table_reader();
+        tidb_metrics::executor::EXECUTOR_COUNTER_INDEX_MERGE_READER_EXECUTOR.inc();
+        Ok(Box::new(executor))
+    }
+
+    /// Go `executorBuilder.buildWindow`: `windows.Build(sctx, v, childExec,
+    /// false)` over the window plan, its expressions resolved against the
+    /// child's schema (Go `PhysicalWindow.ResolveIndices`).
+    #[inline(never)] // seldom run: kept out of its hot caller
+    fn build_window(
+        &mut self,
+        plan: &PhysicalPlan,
+        window: &tidb_planner_core_operator_physicalop::PhysicalWindow,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        let child = self.build(only_child(plan)?)?;
+        let child_schema = child.schema();
+        let output_schema = plan_schema(plan)?;
+        let resolve_column = |column: &tidb_expr::column::Column| {
+            match resolve_expression(Expression::Column(column.clone()), child_schema)? {
+                Expression::Column(column) => Ok(column),
+                _ => Err(DriverError::unsupported("a window ORDER BY item is not a column")),
+            }
+        };
+        let partition_by = window
+            .partition_by
+            .iter()
+            .map(|item| resolve_expression(Expression::Column(item.col.clone()), child_schema))
+            .collect_results()?;
+        let order_by = window
+            .order_by
+            .iter()
+            .map(|item| Ok((resolve_column(&item.col)?, item.desc)))
+            .collect::<Result<Vec<_>, DriverError>>()?;
+        let window_func_descs = window
+            .window_func_descs
+            .iter()
+            .map(|descriptor| {
+                let mut descriptor = descriptor.clone();
+                descriptor.base.args = resolve_expressions(&descriptor.base.args, child_schema)?.into();
+                Ok(descriptor)
+            })
+            .collect::<Result<Vec<_>, DriverError>>()?;
+        let frame = window
+            .frame
+            .clone()
+            .map(|mut frame| {
+                for bound in frame.start.iter_mut().chain(frame.end.iter_mut()) {
+                    bound.calc_funcs = resolve_expressions(&bound.calc_funcs, child_schema)?;
+                }
+                Ok::<_, DriverError>(frame)
+            })
+            .transpose()?;
+        // Go f5cf8f63376: the window executor's tracker, labelled with its plan
+        // ID, attaches to the statement's on Open.
+        let memory = ctx.statement_memory();
+        let trackers = tidb_executor_windows::WindowTrackers {
+            tracker: Some(memory.operator_tracker(i64::from(plan.id()))),
+            stmt_tracker: Some(std::sync::Arc::clone(memory.stmt_tracker())),
+        };
+        tidb_executor_windows::build(
+            meta(ctx, plan, output_schema),
+            ctx.clone(),
+            tidb_executor_windows::WindowPlan { partition_by, order_by, window_func_descs, frame },
+            child,
+            false,
+            ctx.enable_pipelined_window_exec(),
+            trackers,
+        )
+        .map_err(DriverError::from)
+    }
+
+    /// Go `executorBuilder.buildShuffle`.
+    #[inline(never)] // seldom run: kept out of its hot caller
+    fn build_shuffle(
+        &mut self,
+        plan: &PhysicalPlan,
+        shuffle: &tidb_planner_core_operator_physicalop::PhysicalShuffle,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        // Go `ShuffleExec.Open` registers its concurrency.
+        if let Some(source) = self.ctx.executor_runtime_stats_source() {
+            source.register_stats(
+                i64::from(plan.id()),
+                Box::new(concurrency_info("ShuffleConcurrency", shuffle.concurrency)),
+            );
+        }
+        use crate::shuffle::{
+            FinishFlag, InboxHandle, PartitionHashSplitter, PartitionRangeSplitter, PartitionSplitter,
+            ShuffleExec, ShuffleReceiver, ShuffleWorker,
+        };
+        use tidb_planner_core_operator_physicalop::shuffle::PartitionSplitterType;
+        let mut sources = Vec::with_capacity(shuffle.data_sources.len());
+        let mut splitters: Vec<Box<dyn PartitionSplitter<crate::StmtContext>>> = Vec::new();
+        let mut source_plans = Vec::new();
+        let mut receiver_plans = Vec::new();
+        for (i, id) in shuffle.data_sources.iter().enumerate() {
+            let source = shuffle
+                .referenced_plan(*id)
+                .map_err(|error| DriverError::unsupported(format!("{error:?}")))?;
+            let schema = plan_schema(source)?;
+            let items = shuffle
+                .by_item_arrays
+                .get(i)
+                .ok_or_else(|| DriverError::unsupported("shuffle partition expressions are absent"))?
+                .iter()
+                .cloned()
+                .map(|item| resolve_expression(item, &schema))
+                .collect_results()?;
+            splitters.push(match shuffle.splitter_type {
+                PartitionSplitterType::Hash => {
+                    Box::new(PartitionHashSplitter::new(shuffle.concurrency, items))
+                }
+                PartitionSplitterType::Range => {
+                    Box::new(PartitionRangeSplitter::new(shuffle.concurrency, items))
+                }
+            });
+            sources.push(self.build(source)?);
+            source_plans.push(source);
+            let tail = shuffle
+                .referenced_plan(shuffle.tails[i])
+                .map_err(|error| DriverError::unsupported(format!("{error:?}")))?;
+            let receiver = only_child(tail)?;
+            if !matches!(receiver, PhysicalPlan::ShuffleReceiver(_)) {
+                return Err(DriverError::unsupported(
+                    "shuffle receiver boundary was not prepared",
+                ));
+            }
+            receiver_plans.push(receiver);
+        }
+        let finish = FinishFlag::new();
+        let mut workers = Vec::with_capacity(shuffle.concurrency);
+        for _ in 0..shuffle.concurrency {
+            let inboxes: Vec<_> = source_plans.iter().map(|_| InboxHandle::new()).collect();
+            let result = (|| {
+                for (receiver_plan, inbox) in receiver_plans.iter().zip(&inboxes) {
+                    let receiver = ShuffleReceiver::new(
+                        meta(ctx, receiver_plan, plan_schema(receiver_plan)?),
+                        inbox.clone(),
+                        finish.clone(),
+                    );
+                    let PhysicalPlan::ShuffleReceiver(stub) = receiver_plan else {
+                        unreachable!("validated receiver boundary")
+                    };
+                    *stub.receiver.lock().unwrap() = Some(Arc::new(Mutex::new(receiver)));
+                }
+                self.build(only_child(plan)?)
+            })();
+            workers.push(ShuffleWorker::new(result?, inboxes, finish.clone()));
+        }
+        Ok(Box::new(ShuffleExec::new(
+            meta(ctx, plan, plan_schema(plan)?),
+            ctx.clone(),
+            workers,
+            splitters,
+            sources,
+            finish,
+        )))
+    }
+
+    /// Go `buildPointGet`: a locking read reads in `inSelectLockStmt`, at the for-update
+    /// timestamp.
+    fn build_point_get(&mut self, plan: &PhysicalPlan, point: &PointGetPlan) -> Result<Box<dyn Executor>, DriverError> {
+        if point.select_lock.is_none() {
+            return self.build_point_get_reader(plan, point);
+        }
+        self.in_select_lock_stmt(|b| b.build_point_get_reader(plan, point))
+    }
+
+    /// The reader itself, under `SelectLockExec` when it locks.
+    fn build_point_get_reader(&mut self, plan: &PhysicalPlan, point: &PointGetPlan) -> Result<Box<dyn Executor>, DriverError> {
+        self.get_snapshot_ts()?;
+        let (catalog, ctx) = (self.is, self.ctx);
+        let snapshot_stats = self.point_snapshot_runtime_stats();
+        with_select_lock(plan, point.select_lock, point.table_id, catalog, ctx, |plan| {
+            let executor = point_get_executor(plan, point, catalog, ctx, snapshot_stats.clone())?;
+            Ok(register_snapshot_stats_on_close(executor, ctx, plan, snapshot_stats.as_ref()))
+        })
+    }
+
+    /// Go `buildBatchPointGet`: a locking read reads in `inSelectLockStmt`, at the for-update
+    /// timestamp.
+    fn build_batch_point_get(&mut self, plan: &PhysicalPlan, batch: &BatchPointGetPlan) -> Result<Box<dyn Executor>, DriverError> {
+        if batch.select_lock.is_none() {
+            return self.build_batch_point_get_reader(plan, batch);
+        }
+        self.in_select_lock_stmt(|b| b.build_batch_point_get_reader(plan, batch))
+    }
+
+    /// The reader itself, under `SelectLockExec` when it locks.
+    fn build_batch_point_get_reader(&mut self, plan: &PhysicalPlan, batch: &BatchPointGetPlan) -> Result<Box<dyn Executor>, DriverError> {
+        self.get_snapshot_ts()?;
+        let (catalog, ctx) = (self.is, self.ctx);
+        let snapshot_stats = self.point_snapshot_runtime_stats();
+        with_select_lock(plan, batch.select_lock, batch.table_id, catalog, ctx, |plan| {
+            let executor = batch_point_get_executor(plan, batch, catalog, ctx, snapshot_stats.clone())?;
+            Ok(register_snapshot_stats_on_close(executor, ctx, plan, snapshot_stats.as_ref()))
+        })
+    }
+
+    #[inline(never)] // seldom run: kept out of its hot caller
+    fn build_table_sample(
+        &mut self,
+        plan: &PhysicalPlan,
+        sample: &PhysicalTableSample,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let catalog = self.is;
+        let ctx = self.ctx;
+        self.get_snapshot_ts()?;
+        // Go `buildTableSample`: `v.TableInfo.Meta().TempTableType` refuses a
+        // local temporary table and samples nothing of a global one
+        // (`emptySampler`).
+        let temp_table_type = sample
+            .table_info
+            .as_ref()
+            .map_or(tidb_model::TempTableType::NONE, |table| table.read().temp_table_type);
+        if temp_table_type != tidb_model::TempTableType::NONE {
+            if temp_table_type != tidb_model::TempTableType::GLOBAL {
+                return Err(DriverError::unsupported(
+                    "TABLESAMPLE clause can not be applied to local temporary tables",
+                ));
+            }
+            return Ok(Box::new(TableSampleExecutor::new(
+                meta(ctx, plan, plan_schema(plan)?),
+                Box::new(EmptySampler),
+            )));
+        }
+        let physical_ids = if sample.table_sample_info.partition_ids.is_empty() {
+            vec![sample.physical_table_id]
+        } else {
+            sample.table_sample_info.partition_ids.clone()
+        };
+        // Go samples `GetSnapshot(TxnCtx.StartTS)`, never the membuffer: the
+        // table's storage reads its snapshot (`TableStorage::snapshot_first`).
+        let tables = physical_ids
+            .iter()
+            .map(|physical_id| {
+                catalog
+                    .physical_kv_table_by_id(*physical_id)
+                    .ok_or_else(|| {
+                        DriverError::unsupported("physical table-sample ID is absent from the catalog")
+                    })
+            })
+            .collect_results()?;
+        let table = tables
+            .first()
+            .ok_or_else(|| DriverError::unsupported("a physical table sample has no table"))?;
+        let schema = plan_schema(plan)?;
+        let output_columns = schema
+            .columns
+            .iter()
+            .map(|column| {
+                if column.id == tidb_model::column::EXTRA_HANDLE_ID {
+                    return Ok(SampleOutputColumn::ExtraHandle);
+                }
+                if column.id == tidb_model::column::EXTRA_COMMIT_TS_ID {
+                    return Ok(SampleOutputColumn::ExtraCommitTs);
+                }
+                table
+                    .columns()
+                    .iter()
+                    .position(|stored| stored.read().id == column.id)
+                    .map(SampleOutputColumn::Stored)
+                    .ok_or_else(|| {
+                        DriverError::unsupported(format!(
+                            "table-sample output column {} is absent from physical table {}",
+                            column.id, table.table_id()
+                        ))
+                    })
+            })
+            .collect_results()?;
+        let stores = tables
+            .iter()
+            .map(|_| crate::statement_store(ctx))
+            .collect();
+        let tables = tables
+            .into_iter()
+            .map(std::sync::Arc::unwrap_or_clone)
+            .collect();
+        Ok(Box::new(TableSampleExecutor::new(
+            meta(ctx, plan, schema),
+            Box::new(TableRegionSampler::new(
+                ctx.region_store().clone(),
+                physical_ids,
+                tables,
+                stores,
+                output_columns,
+                RowDecodeContext::for_query(ctx),
+                sample.desc,
+            )),
+        )))
+    }
+
+    fn build_cte(
+        &mut self,
+        plan: &PhysicalPlan,
+        cte: &tidb_planner_core_operator_physicalop::PhysicalCTE,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let ctx = self.ctx;
+        let (id_for_storage, is_distinct, has_limit, limit_end) = {
+            let class = cte.cte.read().unwrap();
+            (
+                class.id_for_storage,
+                class.is_distinct,
+                class.has_limit,
+                class.limit_end,
+            )
+        };
+        // Go `buildCTE`'s telemetry, under `withStmtCtxLock`.
+        {
+            let mut ti = ctx.telemetry_info();
+            ti.use_non_recursive = true;
+            if cte.recur_plan.is_some() {
+                ti.use_recursive = true;
+            }
+        }
+        let storages = self.cte_storages.load_or_store(id_for_storage);
+        let mut producer_slot = storages.producer.lock().unwrap();
+        if let Some(producer) = producer_slot.as_ref() {
+            return cte_reader(plan, cte, Arc::clone(producer), ctx);
+        }
+
+        let mut cor_cols = tidb_planner_core_operator_physicalop::extract_outer_apply_correlated_cols(&cte.seed_plan);
+        let seed = self.build(&cte.seed_plan)?;
+        let output_types = seed.ret_field_types().to_vec();
+        // Go `cteProducer.openProducer`: `memory.NewTracker(cteExec.ID(), -1)`
+        // and its disk twin, which every storage of the CTE attaches to.
+        let storage_parents = (
+            ctx.statement_memory().operator_tracker(i64::from(plan.id())),
+            ctx.statement_memory().operator_disk_tracker(i64::from(plan.id())),
+        );
+        let mut result_storage = tidb_cteutil::CteStorage::new(
+            output_types.clone(),
+            ctx.executor_chunk_sizes().1,
+            ctx.statement_memory(),
+        )
+        .with_parents(storage_parents.clone());
+        result_storage.open_and_ref()?;
+        let result = Arc::new(Mutex::new(result_storage));
+        let mut iter_in_storage = tidb_cteutil::CteStorage::new(
+            output_types.clone(),
+            ctx.executor_chunk_sizes().1,
+            ctx.statement_memory(),
+        )
+        .with_parents(storage_parents.clone());
+        if let Err(error) = iter_in_storage.open_and_ref() {
+            result.lock().unwrap().deref_and_close()?;
+            return Err(error.into());
+        }
+        let iter_in = Arc::new(Mutex::new(iter_in_storage));
+        *storages.iter_in.lock().unwrap() = Some(Arc::clone(&iter_in));
+
+        let recursive = cte
+            .recur_plan
+            .as_ref()
+            .map(|recursive| self.build(recursive))
+            .transpose()?;
+        if let Some(recursive) = cte.recur_plan.as_ref() {
+            cor_cols.extend(tidb_planner_core_operator_physicalop::extract_outer_apply_correlated_cols(recursive));
+        }
+        let producer = Arc::new(Mutex::new(CteProducer::new(
+            seed,
+            recursive,
+            result,
+            iter_in,
+            is_distinct,
+            has_limit,
+            limit_end,
+            ctx.clone(),
+            output_types,
+            ctx.executor_chunk_sizes().1,
+            cor_cols,
+        )
+        .with_storage_parents(storage_parents)));
+        *producer_slot = Some(Arc::clone(&producer));
+        cte_reader(plan, cte, producer, ctx)
+    }
+
+    /// Go `buildCTETableReader`.
+    fn build_cte_table_reader(
+        &mut self,
+        plan: &PhysicalPlan,
+        table: &tidb_planner_core_operator_physicalop::PhysicalCTETable,
+    ) -> Result<Box<dyn Executor>, DriverError> {
+        let iter_in = self
+            .cte_storages
+            .load(table.id_for_storage)
+            .and_then(|storages| storages.iter_in.lock().unwrap().clone())
+            .ok_or_else(|| {
+                DriverError::unsupported(format!(
+                    "iterInTbl should already be set up by CTEExec(id: {})",
+                    table.id_for_storage
+                ))
+            })?;
+        Ok(Box::new(CteTableReaderExec::new(
+            meta(self.ctx, plan, plan_schema(plan)?),
+            iter_in,
+        )))
+    }
+
+    /// Go `newDataReaderBuilder`.
+    fn new_data_reader_builder(
+        &self,
+        inner: &PhysicalPlan,
+        join: &tidb_planner_core_operator_physicalop::PhysicalIndexJoin,
+    ) -> Result<DataReaderBuilder, DriverError> {
+        self.get_snapshot_ts()?;
+        DataReaderBuilder::new(inner, join, self)?.ok_or_else(|| {
+            DriverError::unsupported(format!("physical {} cannot be built as an index-join inner plan", inner.tp()))
+        })
     }
 }
 
@@ -548,7 +2695,7 @@ impl GoExecutorTrace {
 /// Go `reflect.TypeOf(e).String() + ".Next"` for the executor
 /// `executorBuilder.build` makes from `plan`; `None` for a node Go builds no
 /// executor of its own for.
-fn go_executor_next_region(plan: &PhysicalPlan) -> Option<&'static str> {
+fn go_executor_next_region(plan: &PhysicalPlan, ctx: &crate::StmtContext) -> Option<&'static str> {
     Some(match plan {
         PhysicalPlan::Projection(_) => "*executor.ProjectionExec.Next",
         PhysicalPlan::Selection(_) => "*executor.SelectionExec.Next",
@@ -564,6 +2711,7 @@ fn go_executor_next_region(plan: &PhysicalPlan) -> Option<&'static str> {
         PhysicalPlan::Sort(_) => "*sortexec.SortExec.Next",
         PhysicalPlan::HashAgg(_) => "*aggregate.HashAggExec.Next",
         PhysicalPlan::StreamAgg(_) => "*aggregate.StreamAggExec.Next",
+        PhysicalPlan::HashJoin(join) if uses_hash_join_v2(ctx, join) => "*join.HashJoinV2Exec.Next",
         PhysicalPlan::HashJoin(_) => "*join.HashJoinV1Exec.Next",
         PhysicalPlan::MergeJoin(_) => "*join.MergeJoinExec.Next",
         PhysicalPlan::Apply(_) => "*join.NestedLoopApplyExec.Next",
@@ -1053,97 +3201,6 @@ pub(crate) fn correlated_table_range_rebuilder(
     }))
 }
 
-#[inline(never)] // seldom run: kept out of its hot caller
-fn build_table_sample(
-    plan: &PhysicalPlan,
-    sample: &PhysicalTableSample,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-) -> Result<Box<dyn Executor>, DriverError> {
-    // Go `buildTableSample`: `v.TableInfo.Meta().TempTableType` refuses a
-    // local temporary table and samples nothing of a global one
-    // (`emptySampler`).
-    let temp_table_type = sample
-        .table_info
-        .as_ref()
-        .map_or(tidb_model::TempTableType::NONE, |table| table.read().temp_table_type);
-    if temp_table_type != tidb_model::TempTableType::NONE {
-        if temp_table_type != tidb_model::TempTableType::GLOBAL {
-            return Err(DriverError::unsupported(
-                "TABLESAMPLE clause can not be applied to local temporary tables",
-            ));
-        }
-        return Ok(Box::new(TableSampleExecutor::new(
-            meta(ctx, plan, plan_schema(plan)?),
-            Box::new(EmptySampler),
-        )));
-    }
-    let physical_ids = if sample.table_sample_info.partition_ids.is_empty() {
-        vec![sample.physical_table_id]
-    } else {
-        sample.table_sample_info.partition_ids.clone()
-    };
-    // Go samples `GetSnapshot(TxnCtx.StartTS)`, never the membuffer: the
-    // table's storage reads its snapshot (`TableStorage::snapshot_first`).
-    let tables = physical_ids
-        .iter()
-        .map(|physical_id| {
-            catalog
-                .physical_kv_table_by_id(*physical_id)
-                .ok_or_else(|| {
-                    DriverError::unsupported("physical table-sample ID is absent from the catalog")
-                })
-        })
-        .collect_results()?;
-    let table = tables
-        .first()
-        .ok_or_else(|| DriverError::unsupported("a physical table sample has no table"))?;
-    let schema = plan_schema(plan)?;
-    let output_columns = schema
-        .columns
-        .iter()
-        .map(|column| {
-            if column.id == tidb_model::column::EXTRA_HANDLE_ID {
-                return Ok(SampleOutputColumn::ExtraHandle);
-            }
-            if column.id == tidb_model::column::EXTRA_COMMIT_TS_ID {
-                return Ok(SampleOutputColumn::ExtraCommitTs);
-            }
-            table
-                .columns()
-                .iter()
-                .position(|stored| stored.read().id == column.id)
-                .map(SampleOutputColumn::Stored)
-                .ok_or_else(|| {
-                    DriverError::unsupported(format!(
-                        "table-sample output column {} is absent from physical table {}",
-                        column.id, table.table_id()
-                    ))
-                })
-        })
-        .collect_results()?;
-    let stores = tables
-        .iter()
-        .map(|_| crate::statement_store(ctx))
-        .collect();
-    let tables = tables
-        .into_iter()
-        .map(std::sync::Arc::unwrap_or_clone)
-        .collect();
-    Ok(Box::new(TableSampleExecutor::new(
-        meta(ctx, plan, schema),
-        Box::new(TableRegionSampler::new(
-            ctx.region_store().clone(),
-            physical_ids,
-            tables,
-            stores,
-            output_columns,
-            RowDecodeContext::for_query(ctx),
-            sample.desc,
-        )),
-    )))
-}
-
 /// The declared columns and the rows a memory-table scan reads.
 struct MemoryTableRows {
     column_names: Vec<String>,
@@ -1276,164 +3333,6 @@ fn memory_table_rows(
     }
 }
 
-#[inline(never)] // seldom run: kept out of its hot caller
-fn build_mem_table(
-    plan: &PhysicalPlan,
-    scan: &PhysicalMemTable,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-) -> Result<Box<dyn Executor>, DriverError> {
-    if scan.db_name.go_lower_eq("metrics_schema") {
-        // Go's `buildMemTable` gives every `metrics_schema` table a
-        // `MetricRetriever`, which queries when it is read, not when built.
-        let Some(tidb_planner::memtable_predicate_extractor::MemTableExtractor::MetricTable(extractor)) =
-            tidb_planner::memtable_predicate_extractor::extractor_of(scan).cloned()
-        else {
-            return Err(DriverError::unsupported(
-                "a metrics_schema scan without its MetricTableExtractor",
-            ));
-        };
-        let sysvar_int = |name: &str, default: i64| {
-            tidb_exprctx::Columns::sysvar(ctx, None, name)
-                .and_then(|value| value.sql_string().ok())
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(default)
-        };
-        let metric_schema_step = sysvar_int(
-            tidb_vardef::tidb_vars::TIDB_METRIC_SCHEMA_STEP,
-            tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_STEP,
-        );
-        let metric_schema_range_duration = sysvar_int(
-            tidb_vardef::tidb_vars::TIDB_METRIC_SCHEMA_RANGE_DURATION,
-            tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_RANGE_DURATION,
-        );
-        let table = scan.table.read().name.original().to_lowercase();
-        let columns: Vec<String> = scan.columns.iter().map(|column| column.name.to_lowercase()).collect();
-        let meta = meta(ctx, plan, plan_schema(plan)?);
-        return Ok(Box::new(MemTableSourceExec::lazy(
-            meta,
-            Box::new(move || {
-                let unknown = |error: String| {
-                    retrieval_error(DriverError::Mysql(crate::driver::MysqlError::unknown(error)))
-                };
-                let rows = crate::metrics_reader::MetricRetriever {
-                    table: &table,
-                    extractor: &extractor,
-                    metric_schema_step,
-                    metric_schema_range_duration,
-                }
-                .retrieve()
-                .map_err(unknown)?;
-                // A row is in the table's column order (`genColumnInfos`).
-                let names = crate::metrics_reader::column_names(&table);
-                columns
-                    .iter()
-                    .map(|column| names.iter().position(|name| name == column))
-                    .collect::<Option<Vec<_>>>()
-                    .and_then(|offsets| {
-                        rows.iter()
-                            .map(|row| offsets.iter().map(|offset| row.get(*offset).cloned()).collect())
-                            .collect::<Option<Vec<Vec<tidb_datatype::Datum>>>>()
-                    })
-                    .ok_or_else(|| {
-                        retrieval_error(DriverError::unsupported(
-                            "a metrics_schema row is not its table's columns",
-                        ))
-                    })
-            }),
-        )));
-    }
-    let table = memory_table_rows(plan, &scan.db_name, scan.table.read().name.original(), catalog, ctx)?;
-
-    let offsets = scan
-        .columns
-        .iter()
-        .map(|column| {
-            table
-                .column_names
-                .iter()
-                .position(|name| name.eq_ignore_ascii_case(&column.name))
-                .ok_or_else(|| {
-                    DriverError::unsupported(
-                        "a physical memory-table output column is absent from its table",
-                    )
-                })
-        })
-        .collect_results()?;
-    // The extractor's claimed predicates left the Selection above this scan;
-    // Go's reader requests only what they keep, so the whole materialized
-    // table is filtered by them here.
-    let column_names = table.column_names.clone();
-    let extractor = tidb_planner::memtable_predicate_extractor::extractor_of(scan).cloned();
-    let shape = move |rows: &[Vec<tidb_datatype::Datum>]| {
-        let names: Vec<&str> = column_names.iter().map(String::as_str).collect();
-        rows.iter()
-            .filter(|row| {
-                extractor
-                    .as_ref()
-                    .is_none_or(|extractor| extractor.keeps_row(&names, row))
-            })
-            .map(|row| {
-                offsets
-                    .iter()
-                    .map(|offset| {
-                        row.get(*offset).cloned().ok_or_else(|| {
-                            DriverError::unsupported(
-                                "a memory-table row is shorter than its declared schema",
-                            )
-                        })
-                    })
-                    .collect_results()
-            })
-            .collect_results()
-    };
-    let meta = meta(ctx, plan, plan_schema(plan)?);
-    // Go's builder gives a `memtableRetriever` table's reader a tracker
-    // (`memory.NewTracker(v.ID(), -1)` on the statement's), and the
-    // retriever accounts every row it builds (`recordMemoryConsume`).
-    let memory = (scan.db_name.go_lower_eq("information_schema")
-        && MEMTABLE_RETRIEVER_TABLES
-            .iter()
-            .any(|name| scan.table.read().name.original().go_lower_eq(name)))
-    .then(|| ctx.statement_memory().operator_tracker(i64::from(plan.base().base.id())))
-    .filter(|_| {
-        !MEMTABLE_RETRIEVER_UNCHARGED_TABLES
-            .iter()
-            .any(|name| scan.table.read().name.original().go_lower_eq(name))
-    });
-    let record_memory_consume = move |rows: &[Vec<tidb_datatype::Datum>]| {
-        if let Some(tracker) = &memory {
-            let _ = tracker.consume(rows.iter().map(|row| tidb_datatype::estimated_mem_usage(row, 1)).sum());
-        }
-    };
-    Ok(match table.rows() {
-        MemoryTableRowsOrRetriever::Rows(rows) => {
-            let shaped = shape(rows)?;
-            let rows = rows.to_vec();
-            Box::new(MemTableSourceExec::lazy(
-                meta,
-                Box::new(move || {
-                    record_memory_consume(&rows);
-                    Ok(shaped)
-                }),
-            ))
-        }
-        MemoryTableRowsOrRetriever::Owned(read, retriever) => {
-            let (snapshot, ctx) = (catalog.clone(), ctx.clone());
-            Box::new(MemTableSourceExec::lazy(
-                meta,
-                Box::new(move || {
-                    let rows = retriever
-                        .retrieve(&read, &snapshot, &ctx)
-                        .map_err(retrieval_error)?;
-                    record_memory_consume(&rows);
-                    shape(&rows).map_err(retrieval_error)
-                }),
-            ))
-        }
-    })
-}
-
 /// The tables Go's `buildMemTable` serves through a `memtableRetriever`,
 /// whose reader carries a memory tracker.
 const MEMTABLE_RETRIEVER_TABLES: &[&str] = &[
@@ -1458,55 +3357,9 @@ const MEMTABLE_RETRIEVER_TABLES: &[&str] = &[
 const MEMTABLE_RETRIEVER_UNCHARGED_TABLES: &[&str] =
     &["ANALYZE_STATUS", "USER_PRIVILEGES", "KEYSPACE_META"];
 
-fn build_aggregation(
-    plan: &PhysicalPlan,
-    descriptors: &[AggFuncDesc],
-    group_by: &[Expression],
-    stream: bool,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-) -> Result<Box<dyn Executor>, DriverError> {
-    let child = build_with_state(only_child(plan)?, catalog, ctx, state)?;
-    let register = !state.untraced;
-    build_agg_from_child_exec(plan, descriptors, group_by, stream, child, ctx, register)
-}
-
-/// [`build_stream_agg_from_child_exec`] or [`build_hash_agg_from_child_exec`],
-/// boxed.
-fn agg_from_child_exec(
-    plan: &PhysicalPlan,
-    descriptors: &[AggFuncDesc],
-    group_by: &[Expression],
-    stream: bool,
-    child: &Box<dyn Executor>,
-    ctx: &crate::StmtContext,
-    register: bool,
-) -> Result<Option<Box<dyn FnOnce(Box<dyn Executor>) -> Box<dyn Executor>>>, DriverError> {
-    Ok(if stream {
-        build_stream_agg_from_child_exec(plan, descriptors, group_by, child, ctx)?
-            .map(|build| Box::new(move |child| Box::new(build(child)) as Box<dyn Executor>) as Box<dyn FnOnce(_) -> _>)
-    } else {
-        build_hash_agg_from_child_exec(plan, descriptors, group_by, child, ctx, register)?
-            .map(|build| Box::new(move |child| Box::new(build(child)) as Box<dyn Executor>) as Box<dyn FnOnce(_) -> _>)
-    })
-}
-
-/// Go `buildStreamAggFromChildExec` / `buildHashAggFromChildExec`: a
-/// TiDB-tier aggregate over an already built child.
-fn build_agg_from_child_exec(
-    plan: &PhysicalPlan,
-    descriptors: &[AggFuncDesc],
-    group_by: &[Expression],
-    stream: bool,
-    child: Box<dyn Executor>,
-    ctx: &crate::StmtContext,
-    register: bool,
-) -> Result<Box<dyn Executor>, DriverError> {
-    match agg_from_child_exec(plan, descriptors, group_by, stream, &child, ctx, register)? {
-        Some(executor) => Ok(executor(child)),
-        None => Err(DriverError::unsupported("an aggregate function has no Go aggfuncs implementation")),
-    }
+/// A TiDB-tier aggregate with a function Go has no `aggfuncs` for.
+fn no_go_agg_func() -> DriverError {
+    DriverError::unsupported("an aggregate function has no Go aggfuncs implementation")
 }
 
 /// Go `aggfuncs.Build` of each descriptor over `child_schema`, or `None`
@@ -1567,7 +3420,6 @@ fn build_hash_agg_from_child_exec(
     group_by: &[Expression],
     child: &Box<dyn Executor>,
     ctx: &crate::StmtContext,
-    register_runtime_stats: bool,
 ) -> Result<
     Option<Box<dyn FnOnce(Box<dyn Executor>) -> tidb_executor_aggregate::agg_hash_executor::HashAggExec<crate::StmtContext>>>,
     DriverError,
@@ -1640,7 +3492,7 @@ fn build_hash_agg_from_child_exec(
         });
     let plan_id = i64::from(plan.id());
     let memory = ctx.statement_memory();
-    let runtime_stats = ctx.executor_runtime_stats_source().filter(|_| register_runtime_stats).cloned();
+    let runtime_stats = ctx.executor_runtime_stats_source().cloned();
     let ctx = ctx.clone();
     tidb_metrics::executor::EXECUTOR_COUNTER_HASH_AGG_EXEC.inc();
     Ok(Some(Box::new(move |child| {
@@ -1741,74 +3593,6 @@ fn build_stream_agg_from_child_exec(
             stmt_mem_tracker,
         )
     })))
-}
-
-/// Go `executorBuilder.buildWindow`: `windows.Build(sctx, v, childExec,
-/// false)` over the window plan, its expressions resolved against the
-/// child's schema (Go `PhysicalWindow.ResolveIndices`).
-#[inline(never)] // seldom run: kept out of its hot caller
-fn build_window(
-    plan: &PhysicalPlan,
-    window: &tidb_planner_core_operator_physicalop::PhysicalWindow,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-) -> Result<Box<dyn Executor>, DriverError> {
-    let child = build_with_state(only_child(plan)?, catalog, ctx, state)?;
-    let child_schema = child.schema();
-    let output_schema = plan_schema(plan)?;
-    let resolve_column = |column: &tidb_expr::column::Column| {
-        match resolve_expression(Expression::Column(column.clone()), child_schema)? {
-            Expression::Column(column) => Ok(column),
-            _ => Err(DriverError::unsupported("a window ORDER BY item is not a column")),
-        }
-    };
-    let partition_by = window
-        .partition_by
-        .iter()
-        .map(|item| resolve_expression(Expression::Column(item.col.clone()), child_schema))
-        .collect_results()?;
-    let order_by = window
-        .order_by
-        .iter()
-        .map(|item| Ok((resolve_column(&item.col)?, item.desc)))
-        .collect::<Result<Vec<_>, DriverError>>()?;
-    let window_func_descs = window
-        .window_func_descs
-        .iter()
-        .map(|descriptor| {
-            let mut descriptor = descriptor.clone();
-            descriptor.base.args = resolve_expressions(&descriptor.base.args, child_schema)?.into();
-            Ok(descriptor)
-        })
-        .collect::<Result<Vec<_>, DriverError>>()?;
-    let frame = window
-        .frame
-        .clone()
-        .map(|mut frame| {
-            for bound in frame.start.iter_mut().chain(frame.end.iter_mut()) {
-                bound.calc_funcs = resolve_expressions(&bound.calc_funcs, child_schema)?;
-            }
-            Ok::<_, DriverError>(frame)
-        })
-        .transpose()?;
-    // Go f5cf8f63376: the window executor's tracker, labelled with its plan
-    // ID, attaches to the statement's on Open.
-    let memory = ctx.statement_memory();
-    let trackers = tidb_executor_windows::WindowTrackers {
-        tracker: Some(memory.operator_tracker(i64::from(plan.id()))),
-        stmt_tracker: Some(std::sync::Arc::clone(memory.stmt_tracker())),
-    };
-    tidb_executor_windows::build(
-        meta(ctx, plan, output_schema),
-        ctx.clone(),
-        tidb_executor_windows::WindowPlan { partition_by, order_by, window_func_descs, frame },
-        child,
-        false,
-        ctx.enable_pipelined_window_exec(),
-        trackers,
-    )
-    .map_err(DriverError::from)
 }
 
 fn embedded_index_scan(plan: &PhysicalPlan) -> Option<&PhysicalIndexScan> {
@@ -2379,20 +4163,6 @@ fn index_join_lookup_child_idx(plan: &PhysicalPlan, keys: &[Column]) -> Option<u
     }
 }
 
-fn build_index_lookup_source(
-    inner: &PhysicalPlan,
-    join: &tidb_planner_core_operator_physicalop::PhysicalIndexJoin,
-    _probe_parts: &[LookupProbePart],
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-) -> Result<IndexLookupSource, DriverError> {
-    let builder = DataReaderBuilder::new(inner, join, catalog, ctx, state)?.ok_or_else(|| {
-        DriverError::unsupported(format!("physical {} cannot be built as an index-join inner plan", inner.tp()))
-    })?;
-    Ok(IndexLookupSource::Builder(Arc::new(builder)))
-}
-
 /// Go master `MViewDeltaMerge`'s full-update lookup as Go's executor
 /// builder wraps it in a `dataReaderBuilder`: the template IndexJoin's inner
 /// child, rebuilt for each changed group's key.
@@ -2402,11 +4172,7 @@ pub(crate) fn full_update_reader_builder(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<Arc<dyn tidb_executor_join::index_lookup::IndexJoinReaderBuilder>, DriverError> {
-    let state = BuildState::default();
-    let builder = DataReaderBuilder::new(inner, join, catalog, ctx, &state)?.ok_or_else(|| {
-        DriverError::unsupported(format!("physical {} cannot be built as an index-join inner plan", inner.tp()))
-    })?;
-    Ok(Arc::new(builder))
+    Ok(Arc::new(ExecutorBuilder::new(catalog, ctx).new_data_reader_builder(inner, join)?))
 }
 
 /// Go `dataReaderBuilder` for an index join's inner side
@@ -2441,8 +4207,9 @@ struct DataReaderBuilder {
     stats: Option<tidb_stmtctx::used_stats::SharedUsedStatsInfo>,
     /// The statement's CTE storages, for a CTE a task's hash join reads.
     cte_storages: CteStorageMap,
-    /// Where each task's executors record their basic stats.
-    runtime_stats: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+    /// The copied `executorBuilder`'s flags.
+    in_write_stmt: bool,
+    has_lock: bool,
 }
 
 impl DataReaderBuilder {
@@ -2453,10 +4220,9 @@ impl DataReaderBuilder {
     fn new(
         inner: &PhysicalPlan,
         join: &tidb_planner_core_operator_physicalop::PhysicalIndexJoin,
-        catalog: &SessionExtendedInfoSchema,
-        ctx: &crate::StmtContext,
-        state: &BuildState,
+        builder: &ExecutorBuilder<'_>,
     ) -> Result<Option<Self>, DriverError> {
+        let (catalog, ctx) = (builder.is, builder.ctx);
         let mut leaf = inner;
         loop {
             leaf = match leaf {
@@ -2526,9 +4292,20 @@ impl DataReaderBuilder {
             logical_table_id: table.table_id(),
             usage_index_id,
             stats: crate::access_cost::load_table_stats(ctx, catalog, table.stats_physical_id()),
-            cte_storages: state.cte_storages.share(),
-            runtime_stats: (!state.untraced).then(|| ctx.executor_runtime_stats_source().cloned()).flatten(),
+            cte_storages: builder.cte_storages.share(),
+            in_write_stmt: builder.in_write_stmt,
+            has_lock: builder.has_lock,
         }))
+    }
+
+    /// The `executorBuilder` Go's `dataReaderBuilder` embeds a copy of.
+    fn executor_builder(&self) -> ExecutorBuilder<'_> {
+        ExecutorBuilder {
+            cte_storages: self.cte_storages.share(),
+            in_write_stmt: self.in_write_stmt,
+            has_lock: self.has_lock,
+            ..ExecutorBuilder::new(&self.is, &self.ctx)
+        }
     }
 
     /// `executor` with Go's `exec.Next` / `exec.Close` stats of `plan`: a task's executor is a new one, its own basic stats under the
@@ -2538,8 +4315,8 @@ impl DataReaderBuilder {
         Box::new(MeteredIndexJoinInner {
             inner: executor,
             runtime_stats: self
-                .runtime_stats
-                .as_ref()
+                .ctx
+                .executor_runtime_stats_source()
                 .map(|source| IndexJoinInnerStats::new(Arc::clone(source), i64::from(plan.id()))),
         })
     }
@@ -2627,7 +4404,6 @@ impl DataReaderBuilder {
                     &agg.group_by_items,
                     &child,
                     &self.ctx,
-                    self.runtime_stats.is_some(),
                 )
                 .map_err(driver)?
                 .ok_or_else(|| crate::ExecError::internal("an index join's inner aggregate has no Go aggfuncs"))?;
@@ -2653,23 +4429,14 @@ impl DataReaderBuilder {
                     .ok_or_else(|| crate::ExecError::internal("index join inner hash join cannot locate lookup child"))?;
                 let mut children: [Option<Box<dyn Executor>>; 2] = [None, None];
                 children[child_idx] = Some(self.build_internal(&plan.children()[child_idx], probes)?);
-                let mut state = BuildState {
-                    untraced: self.runtime_stats.is_none(),
-                    cte_storages: self.cte_storages.share(),
-                    ..BuildState::default()
-                };
-                let mut other = build_with_state(&plan.children()[1 - child_idx], &self.is, &self.ctx, &mut state)
-                    .map_err(driver)?;
+                let mut other = self.executor_builder().build(&plan.children()[1 - child_idx]).map_err(driver)?;
                 other.open()?;
                 children[1 - child_idx] = Some(other);
                 let [Some(left), Some(right)] = children else {
                     unreachable!("both children are built");
                 };
-                let executor: Box<dyn Executor> = if self.ctx.optimizer_cost_env().session.use_hash_join_v2
-                    && tidb_executor_join_joinversion::is_hash_join_v2_supported()
-                    && join.can_use_hash_join_v2()
-                {
-                    build_hash_join_v2_from_child_execs(plan, join, left, right, &self.ctx, self.runtime_stats.is_some())
+                let executor: Box<dyn Executor> = if uses_hash_join_v2(&self.ctx, join) {
+                    build_hash_join_v2_from_child_execs(plan, join, left, right, &self.ctx)
                         .map_err(driver)?
                         .into_opened_executor(&self.ctx)?
                 } else {
@@ -2682,13 +4449,8 @@ impl DataReaderBuilder {
             // Go `buildProjectionForIndexJoin`.
             PhysicalPlan::Projection(projection) => {
                 let child = self.build_internal(only_child(plan).map_err(driver)?, probes)?;
-                let expressions = resolve_expressions(&projection.exprs, child.schema()).map_err(driver)?;
-                let mut e = ProjectionExec::new(
-                    meta(&self.ctx, plan, plan_schema(plan).map_err(driver)?),
-                    expressions,
-                    child,
-                    self.ctx.clone(),
-                );
+                let (mut e, workers) =
+                    self.executor_builder().new_projection_exec(child, plan, projection).map_err(driver)?;
                 // Go's deferred `recover` turns the panic into the error.
                 tidb_driver_error::panic_recovery::recover_worker_panic(|| {
                     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/buildProjectionForIndexJoinPanic", |val| {
@@ -2698,7 +4460,7 @@ impl DataReaderBuilder {
                     });
                     e.open_self()
                 })?;
-                Ok(self.metered(plan, Box::new(e)))
+                Ok(self.metered(plan, register_concurrency_on_close(Box::new(e), &self.ctx, plan, workers)))
             }
             _ => {
                 let reader = self.build_reader(plan, probes)?;
@@ -3174,172 +4936,6 @@ impl IndexJoinInnerStats {
     }
 }
 
-/// Go `buildIndexLookUpJoin`, or, for a `PhysicalIndexHashJoin`
-/// (`keep_outer_order` set), `buildIndexNestedLoopHashJoin`, which wraps the
-/// same lookup join with one joiner per inner worker.
-fn build_index_join(
-    plan: &PhysicalPlan,
-    join: &tidb_planner_core_operator_physicalop::PhysicalIndexJoin,
-    keep_outer_order: Option<bool>,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-) -> Result<Box<dyn Executor>, DriverError> {
-    let [left_plan, right_plan] = plan.children() else {
-        return Err(DriverError::unsupported(
-            "a physical index join has the wrong child count",
-        ));
-    };
-    if join.inner_child_idx > 1 {
-        return Err(DriverError::unsupported(
-            "a physical index join has an invalid inner child",
-        ));
-    }
-    let (inner_plan, outer_plan, inner_conditions, outer_conditions) = if join.inner_child_idx == 0
-    {
-        (
-            left_plan,
-            right_plan,
-            &join.left_conditions,
-            &join.right_conditions,
-        )
-    } else {
-        (
-            right_plan,
-            left_plan,
-            &join.right_conditions,
-            &join.left_conditions,
-        )
-    };
-    if !inner_conditions.is_empty() {
-        return Err(DriverError::unsupported(
-            "a physical index join retained a condition on its inner side",
-        ));
-    }
-    // Go `OuterCtx.Filter`: the outer filter only marks `outerMatch`, so an
-    // outer row that fails it looks nothing up and reaches the joiner's miss
-    // path.
-    let outer = build_with_state(outer_plan, catalog, ctx, state)?;
-    let outer_filter = resolve_expressions(outer_conditions, outer.schema())?;
-    let left_schema = plan_schema(left_plan)?;
-    let right_schema = plan_schema(right_plan)?;
-    let condition_schema = tidb_expr::schema::merge_schema(Some(&left_schema), Some(&right_schema))
-        .ok_or_else(|| DriverError::unsupported("a physical index join has no condition schema"))?;
-    let (left_keys, right_keys) = if join.outer_hash_keys.is_empty() {
-        (&join.left_join_keys, &join.right_join_keys)
-    } else if join.inner_child_idx == 0 {
-        (&join.inner_hash_keys, &join.outer_hash_keys)
-    } else {
-        (&join.outer_hash_keys, &join.inner_hash_keys)
-    };
-    // Go `buildIndexLookUpJoin`: "Use the probe table's collation" -- the
-    // lookup keys and the outer hash types both take the INNER key's
-    // collation, so `ascii_bin` 'A' finds and matches `general_ci` 'a'.
-    let inner_keys = if join.inner_child_idx == 0 {
-        left_keys
-    } else {
-        right_keys
-    };
-    let equalities = left_keys
-        .iter()
-        .zip(right_keys)
-        .enumerate()
-        .map(|(index, (left, right))| {
-            let collation = inner_keys
-                .get(index)
-                .and_then(|inner| inner.ret_type.as_deref())
-                .filter(|field_type| field_type.eval_type() == tidb_datatype::EvalType::String)
-                .map(FieldType::collation);
-            join_key_equality(
-                left,
-                right,
-                &left_schema,
-                &right_schema,
-                join.is_null_eq.get(index).copied().unwrap_or(false),
-                collation,
-            )
-        })
-        .collect_results()?;
-    let key_flags = |key: &tidb_expr::column::Column| key.ret_type.as_deref().map_or(0, FieldType::raw_flags);
-    let hash_key_flags: Vec<(u64, u64)> = left_keys
-        .iter()
-        .zip(right_keys)
-        .map(|(left, right)| (key_flags(left), key_flags(right)))
-        .collect();
-    let other_conditions = resolve_expressions(&join.other_conditions, &condition_schema)?;
-    let (probe_keys, probe_parts) = index_join_probe_shape(join)?;
-    let probe_key_domains = index_join_probe_key_domains(join, &probe_parts, catalog, ctx)?;
-    let probe_bounds = join
-        .compare_filters
-        .as_ref()
-        .map(|filters| {
-            filters
-                .ops
-                .iter()
-                .copied()
-                .zip(&filters.args)
-                .map(|(_, argument)| {
-                    resolve_expression(argument.clone(), outer.schema())
-                        .map(|arg| LookupProbeBound { arg })
-                })
-                .collect_results()
-        })
-        .transpose()?
-        .unwrap_or_default();
-    let source = build_index_lookup_source(inner_plan, join, &probe_parts, catalog, ctx, state)?;
-    let lookup_is_left = join.inner_child_idx == 0;
-    let lookup = IndexLookupPlan {
-        lookup_is_left,
-        probe_keys,
-        probe_key_domains,
-        source,
-        outer_filter,
-        outer_not_null: Vec::new(),
-        inner_not_null: Vec::new(),
-        probe_bounds,
-    };
-    let schema_types = |schema: &Schema| -> Vec<FieldType> {
-        schema
-            .columns
-            .iter()
-            .map(|column| {
-                column
-                    .ret_type
-                    .as_deref()
-                    .map_or_else(|| FieldType::new(FieldTypeCode::LongLong), tidb_datatype::FieldType::clone)
-            })
-            .collect()
-    };
-    let (left_types, right_types) = (schema_types(&left_schema), schema_types(&right_schema));
-    let output_offsets =
-        physical_join_output_offsets(plan, join.join_type, &left_schema, &right_schema)?;
-    // Go's joiner appends the left child's columns before the right's; a
-    // physical index join's schema is never interleaved.
-    let Some(children_used) =
-        index_join_children_used(join.join_type, &output_offsets, left_types.len())
-    else {
-        return Err(DriverError::unsupported(
-            "an index join's output interleaves its children's columns",
-        ));
-    };
-    tidb_metrics::executor::EXECUTOR_COUNTER_INDEX_LOOKUP_JOIN.inc();
-    build_index_look_up_join(
-        plan,
-        join,
-        outer,
-        lookup,
-        equalities,
-        hash_key_flags,
-        other_conditions,
-        left_types,
-        right_types,
-        children_used,
-        keep_outer_order,
-        ctx,
-        state,
-    )
-}
-
 /// Go `markChildrenUsedCols` over a physical join's output offsets into its
 /// left-then-right row (a semi join's marker dropped): each child's used
 /// columns in output order. `None` when an output interleaves the children,
@@ -3363,132 +4959,8 @@ fn index_join_children_used(
     })
 }
 
-/// Go `executorBuilder.buildIndexLookUpJoin` (and, for an `IndexHashJoin`,
-/// `buildIndexNestedLoopHashJoin`): the executor over Go's `Joiner`
-/// (`NewJoiner(..., v.OtherConditions, ..., childrenUsedSchema)`).
 #[allow(clippy::too_many_arguments)]
-fn build_index_look_up_join(
-    plan: &PhysicalPlan,
-    join: &tidb_planner_core_operator_physicalop::PhysicalIndexJoin,
-    outer: Box<dyn Executor>,
-    lookup: IndexLookupPlan,
-    equalities: Vec<Expression>,
-    hash_key_flags: Vec<(u64, u64)>,
-    other_conditions: Vec<Expression>,
-    left_types: Vec<FieldType>,
-    right_types: Vec<FieldType>,
-    children_used: (Vec<usize>, Vec<usize>),
-    keep_outer_order: Option<bool>,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-) -> Result<Box<dyn Executor>, DriverError> {
-    let inner_width = if join.inner_child_idx == 0 {
-        left_types.len()
-    } else {
-        right_types.len()
-    };
-    let default_values = if join.default_values.is_empty() {
-        vec![tidb_datatype::Datum::Null; inner_width]
-    } else {
-        join.default_values.clone()
-    };
-    let joiner = new_joiner(
-        ctx.clone(),
-        joiner_type(join.join_type),
-        join.inner_child_idx == 0,
-        &default_values,
-        other_conditions,
-        &left_types,
-        &right_types,
-        Some(children_used),
-        false,
-        JoinerChunkSizes {
-            vectorized: ctx.enable_vectorized_expression(),
-            init_chunk_size: ctx.executor_chunk_sizes().0,
-            max_chunk_size: ctx.executor_chunk_sizes().1,
-        },
-    );
-    let build = tidb_executor_join::join::IndexLookUpJoinBuild {
-        meta: meta(ctx, plan, plan_schema(plan)?),
-        outer,
-        plan: lookup,
-        equalities,
-        hash_key_flags,
-        left_width: left_types.len(),
-        joiner,
-        is_outer_join: matches!(
-            join.join_type,
-            LogicalJoinType::LeftOuter
-                | LogicalJoinType::RightOuter
-                | LogicalJoinType::LeftOuterSemi
-                | LogicalJoinType::AntiLeftOuterSemi
-        ),
-        ctx: ctx.clone(),
-        memory: ctx.statement_memory(),
-        vectorized: ctx.enable_vectorized_expression(),
-        concurrency: ctx.index_lookup_join_concurrency(),
-        max_batch_size: ctx.index_join_batch_size(),
-        index_ranges: join.ranges.clone(),
-        // Go `AdaptiveLimitEligible`: the outer physical property keeps order.
-        adaptive_limit_eligible: plan
-            .child_req_prop(1 - join.inner_child_idx)
-            .is_some_and(tidb_planner_property::PhysicalProperty::need_keep_order),
-        runtime_stats: ctx
-            .executor_runtime_stats_source()
-            .filter(|_| !state.untraced)
-            .cloned()
-            .map(|source| (source, i64::from(plan.id()))),
-    };
-    // Go `buildIndexNestedLoopHashJoin` wraps the same executor with one
-    // joiner per inner worker.
-    if let Some(keep_outer_order) = keep_outer_order {
-        return Ok(Box::new(
-            tidb_executor_join::join::IndexNestedLoopHashJoin::new(build, keep_outer_order)
-                .map_err(DriverError::Exec)?,
-        ));
-    }
-    Ok(Box::new(
-        tidb_executor_join::join::IndexLookUpJoin::new(build).map_err(DriverError::Exec)?,
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(never)] // seldom run: kept out of its hot caller
-fn build_join(
-    plan: &PhysicalPlan,
-    join_type: LogicalJoinType,
-    left_join_keys: &[Column],
-    right_join_keys: &[Column],
-    is_null_eq: &[bool],
-    left_conditions: &[Expression],
-    right_conditions: &[Expression],
-    other_conditions: &[Expression],
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-) -> Result<JoinExec<crate::StmtContext>, DriverError> {
-    let [left_plan, right_plan] = plan.children() else {
-        return Err(DriverError::unsupported(
-            "a physical join has the wrong child count",
-        ));
-    };
-    build_join_over_children(
-        plan,
-        join_type,
-        left_join_keys,
-        right_join_keys,
-        is_null_eq,
-        left_conditions,
-        right_conditions,
-        other_conditions,
-        build_with_state(left_plan, catalog, ctx, state)?,
-        build_with_state(right_plan, catalog, ctx, state)?,
-        ctx,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_join_over_children(
+fn build_join_from_child_execs(
     plan: &PhysicalPlan,
     join_type: LogicalJoinType,
     left_join_keys: &[Column],
@@ -3618,7 +5090,7 @@ fn build_hash_join_from_child_execs(
     right: Box<dyn Executor>,
     ctx: &crate::StmtContext,
 ) -> Result<JoinExec<crate::StmtContext>, DriverError> {
-    let mut executor = build_join_over_children(
+    let mut executor = build_join_from_child_execs(
         plan,
         join.join_type,
         &join.left_join_keys,
@@ -3650,26 +5122,6 @@ fn build_hash_join_from_child_execs(
     executor.set_default_values(join.default_values.clone()).map_err(DriverError::Exec)?;
     tidb_metrics::executor::EXECUTOR_COUNT_HASH_JOIN_EXEC.inc();
     Ok(executor)
-}
-
-/// Go `buildHashJoinV2`: the children, then
-/// [`build_hash_join_v2_from_child_execs`].
-#[inline(never)] // seldom run: kept out of its hot caller
-fn build_hash_join_v2(
-    plan: &PhysicalPlan,
-    join: &tidb_planner_core_operator_physicalop::PhysicalHashJoin,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-) -> Result<Box<dyn Executor>, DriverError> {
-    let [left_plan, right_plan] = plan.children() else {
-        return Err(DriverError::unsupported(
-            "a physical hash join has the wrong child count",
-        ));
-    };
-    let left = build_with_state(left_plan, catalog, ctx, state)?;
-    let right = build_with_state(right_plan, catalog, ctx, state)?;
-    Ok(build_hash_join_v2_from_child_execs(plan, join, left, right, ctx, !state.untraced)?.into_executor(ctx))
 }
 
 /// Go `buildHashJoinV2FromChildExecs`' join, and the projection that puts
@@ -3738,7 +5190,6 @@ fn build_hash_join_v2_from_child_execs(
     left: Box<dyn Executor>,
     right: Box<dyn Executor>,
     ctx: &crate::StmtContext,
-    traced: bool,
 ) -> Result<HashJoinV2FromChildExecs, DriverError> {
     if join.inner_child_idx > 1 || join.left_join_keys.len() != join.right_join_keys.len() {
         return Err(DriverError::unsupported(
@@ -3889,200 +5340,11 @@ fn build_hash_join_v2_from_child_execs(
         ctx.statement_memory(),
     )
     .with_runtime_stats(
-        ctx.executor_runtime_stats_source()
-            .filter(|_| traced)
-            .cloned(),
+        ctx.executor_runtime_stats_source().cloned(),
         join.is_ga_for_hash_join_v2(),
     );
     tidb_metrics::executor::EXECUTOR_COUNT_HASH_JOIN_EXEC.inc();
     Ok(HashJoinV2FromChildExecs { executor, plan: plan.clone(), output_schema, output_order })
-}
-
-/// Go `executorBuilder.buildApply`.
-fn build_apply(
-    plan: &PhysicalPlan,
-    apply: &tidb_planner_core_operator_physicalop::PhysicalApply,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-) -> Result<Box<dyn Executor>, DriverError> {
-    let [left_plan, right_plan] = plan.children() else {
-        return Err(DriverError::unsupported(
-            "a physical Apply has the wrong child count",
-        ));
-    };
-    if apply.hash_join.inner_child_idx > 1 {
-        return Err(DriverError::unsupported(
-            "a physical Apply has an invalid inner child",
-        ));
-    }
-    // Go Next gives both outerWorker and the inner workers workerCtx.
-    // Capture that scope in both trees, including any nested outer Apply.
-    let worker_ctx = (apply.concurrency > 1)
-        .then(|| ctx.clone().with_coprocessor_worker_scope());
-    let child_ctx = worker_ctx.as_ref().unwrap_or(ctx);
-    let left = build_with_state(left_plan, catalog, child_ctx, state)?;
-    let right = build_with_state(right_plan, catalog, child_ctx, state)?;
-    let left_types = left.ret_field_types().to_vec();
-    let right_types = right.ret_field_types().to_vec();
-    let condition_schema =
-        tidb_expr::schema::merge_schema(Some(left.schema()), Some(right.schema()))
-            .ok_or_else(|| DriverError::unsupported("a physical Apply has no condition schema"))?;
-    let mut conditions = apply
-        .hash_join
-        .equal_conditions
-        .iter()
-        .chain(&apply.hash_join.na_equal_conditions)
-        .cloned()
-        .map(Expression::from)
-        .map(|condition| resolve_expression(condition, &condition_schema))
-        .collect_results()?;
-    conditions.extend(resolve_expressions(
-        &apply.hash_join.other_conditions,
-        &condition_schema,
-    )?);
-    let left_filter = resolve_expressions(&apply.hash_join.left_conditions, left.schema())?;
-    let right_filter = resolve_expressions(&apply.hash_join.right_conditions, right.schema())?;
-    let inner_width = if apply.hash_join.inner_child_idx == 0 {
-        left_types.len()
-    } else {
-        right_types.len()
-    };
-    let default_values = if apply.hash_join.default_values.is_empty() {
-        vec![tidb_datatype::Datum::Null; inner_width]
-    } else {
-        apply.hash_join.default_values.clone()
-    };
-    if default_values.len() < inner_width {
-        return Err(DriverError::unsupported(
-            "a physical Apply has too few default inner values",
-        ));
-    }
-    let worker_conditions = conditions.clone();
-    let joiner = new_joiner(
-        ctx.clone(),
-        joiner_type(apply.hash_join.join_type),
-        apply.hash_join.inner_child_idx == 0,
-        &default_values,
-        conditions,
-        &left_types,
-        &right_types,
-        None,
-        false,
-        JoinerChunkSizes {
-            vectorized: ctx.enable_vectorized_expression(),
-            init_chunk_size: ctx.executor_chunk_sizes().0,
-            max_chunk_size: ctx.executor_chunk_sizes().1,
-        },
-    );
-    let (outer, inner, outer_filter, inner_filter) = if apply.hash_join.inner_child_idx == 0 {
-        (right, left, right_filter, left_filter)
-    } else {
-        (left, right, left_filter, right_filter)
-    };
-    if apply.concurrency > 1 {
-        use crate::apply::parallel::{
-            ApplyWorker, ParallelNestedLoopApplyExec,
-        };
-        let inner_plan = if apply.hash_join.inner_child_idx == 0 {
-            left_plan
-        } else {
-            right_plan
-        };
-        // Go `buildApply`: an inner tree `SafeClone` refuses runs serially.
-        // Every other runs on the workers, a CTE correlated to the outer row
-        // included: the workers share the one producer built from the
-        // original inner plan (`CTEStorageMap`), whose correlated cells no
-        // worker binds, so Go answers such a CTE from NULL bindings.
-        if tidb_planner_core_operator_physicalop::safe_clone(inner_plan).is_ok() {
-            let worker_ctx = child_ctx.clone();
-            let mut workers = Vec::with_capacity(apply.concurrency);
-            for _ in 0..apply.concurrency {
-                let mut cloned = tidb_planner_core_operator_physicalop::clone_for_apply_worker(inner_plan);
-                let columns =
-                    tidb_planner_core_operator_physicalop::extract_cor_columns_by_schema_4_physical_plan(
-                        &mut cloned,
-                        outer.schema(),
-                    );
-                let mut worker_state = BuildState {
-                    projection_workers_allowed: state.projection_workers_allowed,
-                    has_lock: state.has_lock,
-                    executor_runtime_stats_source: state.executor_runtime_stats_source.clone(),
-                    // Every worker's CTE reads the producer the first build
-                    // set up.
-                    cte_storages: state.cte_storages.share(),
-                    ..BuildState::default()
-                };
-                let Ok(worker_inner) = build_with_state(&cloned, catalog, &worker_ctx, &mut worker_state) else {
-                    workers.clear();
-                    break;
-                };
-                let mut worker_conditions = worker_conditions.clone();
-                let mut worker_inner_filter = inner_filter.clone();
-                tidb_planner_core_operator_physicalop::rebind_apply_worker_expressions(
-                    &mut worker_conditions,
-                    &columns,
-                );
-                tidb_planner_core_operator_physicalop::rebind_apply_worker_expressions(
-                    &mut worker_inner_filter,
-                    &columns,
-                );
-                let worker_joiner = new_joiner(
-                    worker_ctx.clone(),
-                    joiner_type(apply.hash_join.join_type),
-                    apply.hash_join.inner_child_idx == 0,
-                    &default_values,
-                    worker_conditions,
-                    &left_types,
-                    &right_types,
-                    None,
-                    false,
-                    JoinerChunkSizes {
-                        vectorized: ctx.enable_vectorized_expression(),
-                        init_chunk_size: ctx.executor_chunk_sizes().0,
-                        max_chunk_size: ctx.executor_chunk_sizes().1,
-                    },
-                );
-                workers.push(ApplyWorker::new(
-                    worker_inner,
-                    worker_inner_filter,
-                    columns,
-                    worker_joiner,
-                ));
-            }
-            if workers.len() == apply.concurrency {
-                let sink = state.apply_runtime_sink();
-                let executor = Box::new(ParallelNestedLoopApplyExec::new(
-                    meta(ctx, plan, plan_schema(plan)?),
-                    outer,
-                    outer_filter,
-                    workers,
-                    apply.hash_join.join_type != LogicalJoinType::Inner,
-                    apply.keep_order,
-                    apply.can_use_cache,
-                    worker_ctx.clone(),
-                    sink.clone(),
-                ));
-                return Ok(register_apply_stats_on_close(executor, ctx, plan, sink));
-            }
-        }
-    }
-    let executor = NestedLoopApplyExec::new(
-        meta(ctx, plan, plan_schema(plan)?),
-        outer,
-        inner,
-        outer_filter,
-        inner_filter,
-        apply.outer_schema.clone(),
-        joiner,
-        apply.hash_join.join_type != LogicalJoinType::Inner,
-        apply.can_use_cache,
-        ctx.clone(),
-    );
-    tidb_metrics::executor::EXECUTOR_COUNTER_NESTED_LOOP_APPLY_EXEC.inc();
-    let sink = state.apply_runtime_sink();
-    let executor = Box::new(executor.with_runtime_sink(sink.clone()));
-    Ok(register_apply_stats_on_close(executor, ctx, plan, sink))
 }
 
 /// Go `NestedLoopApplyExec.Close` / `ParallelNestedLoopApplyExec.Close`'s
@@ -4750,17 +6012,14 @@ fn partition_ids_named(table: &tidb_table::tables::TableCommon, names: &[String]
 
 /// Go `PhysicalLock`'s executor (`SelectLockExec`) around an already built
 /// `child`: a locking read inside a transaction locks every row it returns.
-/// The lock is a no-op outside one, and a shared lock stays one unless the
-/// session promotes it.
+/// A shared lock is a no-op unless the session promotes it.
 fn select_lock_executor(
     lock: &tidb_planner_core_operator_physicalop::PhysicalLock,
     child: Box<dyn Executor>,
+    selected: tidb_sessionctx::select_lock::SelectedLockKeys,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<Box<dyn Executor>, DriverError> {
-    let Some(selected) = ctx.selected_lock_keys() else {
-        return Ok(child);
-    };
     use tidb_planner_core_operator_logicalop::SelectLockType;
     use tidb_kv::transaction::LockWaitTime;
     // Go `SelectLockExec.Next`: `if !logicalop.IsSupportedSelectLockType(e.Lock.LockType)`
@@ -4888,9 +6147,9 @@ fn with_select_lock(
     let Some((lock_type, wait_sec)) = select_lock else {
         return build(plan);
     };
-    if ctx.selected_lock_keys().is_none() {
+    let Some(selected) = ctx.selected_lock_keys() else {
         return build(plan);
-    }
+    };
     let (table, single_partition) = locked_table(catalog, table_id).ok_or_else(|| {
         DriverError::unsupported("a locking point read's table ID is absent from the catalog")
     })?;
@@ -4957,7 +6216,7 @@ fn with_select_lock(
             .map(|column| (table_id, column))
             .collect(),
     };
-    let locked = select_lock_executor(&lock, child, catalog, ctx)?;
+    let locked = select_lock_executor(&lock, child, selected, catalog, ctx)?;
     let expressions = resolve_expressions(
         &schema
             .columns
@@ -5108,7 +6367,7 @@ fn point_row_decode_context(
     decode
 }
 
-fn build_point_get(
+fn point_get_executor(
     plan: &PhysicalPlan,
     point: &PointGetPlan,
     catalog: &SessionExtendedInfoSchema,
@@ -5208,7 +6467,7 @@ fn build_point_get(
     ))
 }
 
-fn build_batch_point_get(
+fn batch_point_get_executor(
     plan: &PhysicalPlan,
     batch: &BatchPointGetPlan,
     catalog: &SessionExtendedInfoSchema,
@@ -5581,206 +6840,6 @@ fn build_partial_table_worker(
     })
 }
 
-#[inline(never)] // seldom run: kept out of its hot caller
-fn build_index_merge_reader(
-    plan: &PhysicalPlan,
-    reader: &tidb_planner_core_operator_physicalop::PhysicalIndexMergeReader,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-) -> Result<Box<dyn Executor>, DriverError> {
-    let first = reader.partial_plans_raw.first().ok_or_else(|| {
-        DriverError::unsupported("a physical index-merge reader has no partial plan")
-    })?;
-    let table_id = retained_table_id(first)?;
-    for partial in &reader.partial_plans_raw[1..] {
-        if retained_table_id(partial)? != table_id {
-            return Err(DriverError::unsupported(
-                "physical index-merge partial plans read different tables",
-            ));
-        }
-    }
-    let table_plan = reader.table_plan.as_ref().ok_or_else(|| {
-        DriverError::unsupported("a physical index-merge reader has no final table plan")
-    })?;
-    if retained_table_id(table_plan)? != table_id {
-        return Err(DriverError::unsupported(
-            "a physical index-merge final table plan reads a different table",
-        ));
-    }
-    let table = catalog.physical_kv_table_by_id(table_id).ok_or_else(|| {
-        DriverError::unsupported("physical index-merge table ID is absent from the catalog")
-    })?;
-    let physical_ids = table.record_physical_ids();
-    // Go starts one worker goroutine per partial in plan order, all racing to
-    // push handle tasks into one fetch channel. The lighter index requests
-    // consistently complete first, so go's ARRIVAL order -- the union's
-    // emission order -- is the index partials first, then the table partials,
-    // whatever the DNF order the plans carry (go itself flips under load;
-    // that residual race is nondeterministic there). This port is
-    // deterministic, so it drains in go's modal order: build every source,
-    // then let the index-partial sources overtake the table ones while
-    // keeping their relative order inside each wave.
-    let mut built: Vec<(bool, Box<dyn PartialHandleSource>)> = Vec::new();
-    // The partial plan root of each built source whose basic stats the
-    // reader records, in `built` order: an executor-built partial records
-    // its own through the operator wrapper.
-    let mut built_ids: Vec<Option<i64>> = Vec::new();
-    let client = crate::statement_store(ctx)
-        .client()
-        .ok_or_else(|| DriverError::unsupported("the store has no coprocessor client"))?;
-    let table_info = table.read_meta();
-    // Go `v.HandleCols`.
-    let handle_cols = reader
-        .handle_cols
-        .clone()
-        .ok_or_else(|| DriverError::unsupported("an index merge's table scan has no handle columns"))?;
-    for partial in &reader.partial_plans_raw {
-        let selected = index_merge_partition_indexes(partial, &table)?;
-        if let Some(scan) = embedded_index_scan(partial) {
-            let worker = build_partial_index_worker(
-                plan,
-                partial,
-                scan,
-                &table,
-                &table_info,
-                &selected,
-                &physical_ids,
-                handle_cols.clone(),
-                Arc::clone(&client),
-                catalog,
-                ctx,
-            )?;
-            built_ids.push(Some(i64::from(partial.id())));
-            built.push((matches!(partial, PhysicalPlan::IndexScan(_)) && reader.by_items.is_empty(), Box::new(worker)));
-            continue;
-        }
-        let scan = embedded_table_scan(partial)
-            .ok_or_else(|| DriverError::unsupported("an index-merge partial has no scan"))?;
-        let worker = build_partial_table_worker(
-            plan,
-            partial,
-            scan,
-            reader,
-            &table,
-            &table_info,
-            &selected,
-            &physical_ids,
-            handle_cols.clone(),
-            catalog,
-            ctx,
-        )?;
-        built_ids.push(Some(i64::from(partial.id())));
-        built.push((false, Box::new(worker)));
-    }
-    // The drain order: index partials first, as below.
-    let partial_plan_ids: Vec<Option<i64>> = built
-        .iter()
-        .zip(&built_ids)
-        .filter(|((index_first, _), _)| *index_first)
-        .chain(
-            built
-                .iter()
-                .zip(&built_ids)
-                .filter(|((index_first, _), _)| !*index_first),
-        )
-        .map(|(_, id)| *id)
-        .collect();
-    let (index_first, rest): (Vec<_>, Vec<_>) =
-        built.into_iter().partition(|(index_first, _)| *index_first);
-    let mut partials: Vec<Box<dyn PartialHandleSource>> =
-        index_first.into_iter().map(|(_, source)| source).collect();
-    partials.extend(rest.into_iter().map(|(_, source)| source));
-
-    let schema = plan_schema(plan)?;
-    let mut table_scan = table_plan;
-    while !matches!(table_scan, PhysicalPlan::TableScan(_)) {
-        table_scan = only_child(table_scan)?;
-    }
-    let by_items = reader
-        .by_items
-        .iter()
-        .map(|item| MergeByItem {
-            collation: tidb_expr::collation_derive::collation_of_node(&item.expr),
-            desc: item.desc,
-        })
-        .collect();
-    let mut executor = IndexMergeReaderExecutor::new(
-        meta(ctx, plan, schema.clone()),
-        (*table).clone(),
-        RowDecodeContext::for_query(ctx),
-        partials,
-        reader.is_intersection_type,
-    )
-    .with_batch_size(ctx.index_lookup_size())
-    .with_by_items(by_items)
-    .with_table_workers(ctx.index_lookup_concurrency());
-    // Go `IndexMergeReaderExecutor`'s `stats` (`Concurrency:
-    // IndexLookupConcurrency`) and its partial and table readers' basic stats.
-    if let Some(runtime_source) = ctx.executor_runtime_stats_source().filter(|_| !state.untraced) {
-        executor = executor.with_runtime_stats(Some(
-            crate::index_lookup_stats::IndexMergeStatsHandle {
-                stats: Arc::new(crate::index_lookup_stats::IndexMergeRuntimeStat::new(
-                    ctx.index_lookup_concurrency(),
-                )),
-                partial_basic: partial_plan_ids
-                    .iter()
-                    .map(|id| id.and_then(|id| runtime_source.basic_runtime_stats(id)))
-                    .collect(),
-                source: Arc::clone(runtime_source),
-                table_root_plan_id: i64::from(table_plan.id()),
-                plan_id: i64::from(plan.id()),
-            },
-        ));
-    }
-    if let Some(limit) = reader.pushed_limit {
-        executor = executor.with_pushed_limit(ExecutorPushedDownLimit {
-            offset: limit.offset,
-            count: limit.count,
-        });
-    }
-    // Go `buildFinalTableReader`.
-    if let PhysicalPlan::TableScan(ts) = table_scan {
-        let table_info = table.read_meta();
-        let keep_order = if reader.keep_order {
-            // Go `v.HandleCols`, resolved over the reader's schema.
-            let handle_cols = reader
-                .handle_cols
-                .clone()
-                .ok_or_else(|| DriverError::unsupported("an index merge's table scan has no handle columns"))?;
-            let phys_tbl_id_idx =
-                schema.columns.iter().position(|column| column.id == tidb_model::column::EXTRA_PHYS_TBL_ID);
-            Some((handle_cols, phys_tbl_id_idx))
-        } else {
-            None
-        };
-        let reader_meta = meta(ctx, plan, schema.clone());
-        executor = executor.with_final_table_reader(crate::index_merge_reader::FinalTableReader {
-            meta: ExecutorMeta::new_shared(
-                schema.clone(),
-                i64::from(table_plan.id()),
-                reader_meta.init_cap(),
-                reader_meta.max_chunk_size(),
-            ),
-            ctx: ctx.clone(),
-            client,
-            table_plans: tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(table_plan).into_iter().cloned().collect(),
-            columns: ts.columns.as_slice().into(),
-            start_ts: crate::statement_store_ref(ctx).start_ts(),
-            avg_row_size: table_plan.cop_avg_row_size(
-                false,
-                crate::builder_utils::enable_chunk_rpc(ctx),
-            ),
-            physical_table_id: ts.physical_table_id,
-            is_common_handle: table_info.is_common_handle,
-            partition_ids: table.partition().is_some().then(|| table.record_physical_ids()),
-            keep_order,
-            table_request: None,
-        });
-    }
-    Ok(Box::new(executor))
-}
-
 fn index_merge_partition_indexes(
     plan: &PhysicalPlan,
     table: &crate::TableCommon,
@@ -5872,11 +6931,7 @@ pub(crate) fn build_for_explain(
         }
         _ => plan,
     };
-    let mut state = BuildState {
-        projection_workers_allowed: true,
-        ..BuildState::default()
-    };
-    build_with_state(target, catalog, ctx, &mut state).map(drop)
+    ExecutorBuilder::new(catalog, ctx).build(target).map(drop)
 }
 
 /// Go `ExecuteStmt`'s `plannercore.IsTiFlashContained(stmt.Plan)`, recorded
@@ -5975,58 +7030,6 @@ fn cluster_table_reader_read(
             &scan.table_name,
         )),
     }))
-}
-
-/// Go `TableReaderExecutor` for a CLUSTER_* table on the `kv.TiDB` store:
-/// its rows are what the TiDBs answer its coprocessor request with, already
-/// shaped by the plans pushed into it.
-#[inline(never)] // seldom run: kept out of its hot caller
-fn build_cluster_table_reader(
-    plan: &PhysicalPlan,
-    read: crate::mem_table_retrieval::MemTableRead,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-) -> Result<Box<dyn Executor>, DriverError> {
-    let meta = meta(ctx, plan, plan_schema(plan)?);
-    if let Some(retriever) = ctx.mem_table_retrieval().retriever_for(&read) {
-        if let (Some(reader), Some(destination)) =
-            (retriever.tidb_store_reader(&read, catalog, ctx), read.cop_destination)
-        {
-            // Go `buildTableReader` over `kv.TiDB`: the one
-            // `TableReaderExecutor`, sending through that store's client.
-            let PhysicalPlan::TableReader(table_reader) = plan else {
-                return Err(DriverError::unsupported("a TiDB-store read is not a table reader"));
-            };
-            let table_plan = table_reader
-                .table_plan
-                .as_ref()
-                .ok_or_else(|| DriverError::unsupported("a TiDB-store reader has no pushed plan"))?;
-            let executor = crate::table_reader::TableReaderExecutor::over_plan_with_client(
-                meta,
-                ctx,
-                catalog,
-                table_plan,
-                tidb_kv::store_type::StoreType::TiDb,
-                false,
-                Some(std::sync::Arc::clone(&reader.client)),
-            )
-            .map_err(DriverError::from)?
-            .with_tidb_store(reader, destination);
-            return Ok(Box::new(executor));
-        }
-        let (snapshot, ctx) = (catalog.clone(), ctx.clone());
-        return Ok(Box::new(MemTableSourceExec::lazy(
-            meta,
-            Box::new(move || retriever.retrieve(&read, &snapshot, &ctx).map_err(retrieval_error)),
-        )));
-    }
-    let rows = match ctx.mem_table_retrieval().rows(&read) {
-        Some(rows) => rows.as_ref().clone(),
-        // A plain EXPLAIN builds the reader and never reads it.
-        None if ctx.in_explain_stmt() && !ctx.in_explain_analyze_stmt() => Vec::new(),
-        None => return Err(DriverError::MemTableRetrievalNeeded),
-    };
-    Ok(Box::new(MemTableSourceExec::new(meta, rows)))
 }
 
 /// Records the retrieval a virtual-table scan at `plan` needs: the rows of an
@@ -6195,196 +7198,6 @@ fn cte_reader(
     )))
 }
 
-fn build_cte(
-    plan: &PhysicalPlan,
-    cte: &tidb_planner_core_operator_physicalop::PhysicalCTE,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-) -> Result<Box<dyn Executor>, DriverError> {
-    let (id_for_storage, is_distinct, has_limit, limit_end) = {
-        let class = cte.cte.read().unwrap();
-        (
-            class.id_for_storage,
-            class.is_distinct,
-            class.has_limit,
-            class.limit_end,
-        )
-    };
-    // Go `buildCTE`'s telemetry, under `withStmtCtxLock`.
-    {
-        let mut ti = ctx.telemetry_info();
-        ti.use_non_recursive = true;
-        if cte.recur_plan.is_some() {
-            ti.use_recursive = true;
-        }
-    }
-    let storages = state.cte_storages.load_or_store(id_for_storage);
-    let mut producer_slot = storages.producer.lock().unwrap();
-    if let Some(producer) = producer_slot.as_ref() {
-        return cte_reader(plan, cte, Arc::clone(producer), ctx);
-    }
-
-    let mut cor_cols = tidb_planner_core_operator_physicalop::extract_outer_apply_correlated_cols(&cte.seed_plan);
-    let seed = build_with_state(&cte.seed_plan, catalog, ctx, state)?;
-    let output_types = seed.ret_field_types().to_vec();
-    // Go `cteProducer.openProducer`: `memory.NewTracker(cteExec.ID(), -1)`
-    // and its disk twin, which every storage of the CTE attaches to.
-    let storage_parents = (
-        ctx.statement_memory().operator_tracker(i64::from(plan.id())),
-        ctx.statement_memory().operator_disk_tracker(i64::from(plan.id())),
-    );
-    let mut result_storage = tidb_cteutil::CteStorage::new(
-        output_types.clone(),
-        ctx.executor_chunk_sizes().1,
-        ctx.statement_memory(),
-    )
-    .with_parents(storage_parents.clone());
-    result_storage.open_and_ref()?;
-    let result = Arc::new(Mutex::new(result_storage));
-    let mut iter_in_storage = tidb_cteutil::CteStorage::new(
-        output_types.clone(),
-        ctx.executor_chunk_sizes().1,
-        ctx.statement_memory(),
-    )
-    .with_parents(storage_parents.clone());
-    if let Err(error) = iter_in_storage.open_and_ref() {
-        result.lock().unwrap().deref_and_close()?;
-        return Err(error.into());
-    }
-    let iter_in = Arc::new(Mutex::new(iter_in_storage));
-    *storages.iter_in.lock().unwrap() = Some(Arc::clone(&iter_in));
-
-    let recursive = cte
-        .recur_plan
-        .as_ref()
-        .map(|recursive| build_with_state(recursive, catalog, ctx, state))
-        .transpose()?;
-    if let Some(recursive) = cte.recur_plan.as_ref() {
-        cor_cols.extend(tidb_planner_core_operator_physicalop::extract_outer_apply_correlated_cols(recursive));
-    }
-    let producer = Arc::new(Mutex::new(CteProducer::new(
-        seed,
-        recursive,
-        result,
-        iter_in,
-        is_distinct,
-        has_limit,
-        limit_end,
-        ctx.clone(),
-        output_types,
-        ctx.executor_chunk_sizes().1,
-        cor_cols,
-    )
-    .with_storage_parents(storage_parents)));
-    *producer_slot = Some(Arc::clone(&producer));
-    cte_reader(plan, cte, producer, ctx)
-}
-
-fn build_cte_table(
-    plan: &PhysicalPlan,
-    table: &tidb_planner_core_operator_physicalop::PhysicalCTETable,
-    state: &BuildState,
-    ctx: &crate::StmtContext,
-) -> Result<Box<dyn Executor>, DriverError> {
-    let iter_in = state
-        .cte_storages
-        .load(table.id_for_storage)
-        .and_then(|storages| storages.iter_in.lock().unwrap().clone())
-        .ok_or_else(|| {
-            DriverError::unsupported(format!(
-                "iterInTbl should already be set up by CTEExec(id: {})",
-                table.id_for_storage
-            ))
-        })?;
-    Ok(Box::new(CteTableReaderExec::new(
-        meta(ctx, plan, plan_schema(plan)?),
-        iter_in,
-    )))
-}
-
-/// Go `executorBuilder.buildShuffle`.
-#[inline(never)] // seldom run: kept out of its hot caller
-fn build_shuffle(
-    plan: &PhysicalPlan,
-    shuffle: &tidb_planner_core_operator_physicalop::PhysicalShuffle,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-) -> Result<Box<dyn Executor>, DriverError> {
-    use crate::shuffle::{
-        FinishFlag, InboxHandle, PartitionHashSplitter, PartitionRangeSplitter, PartitionSplitter,
-        ShuffleExec, ShuffleReceiver, ShuffleWorker,
-    };
-    use tidb_planner_core_operator_physicalop::shuffle::PartitionSplitterType;
-    let mut sources = Vec::with_capacity(shuffle.data_sources.len());
-    let mut splitters: Vec<Box<dyn PartitionSplitter<crate::StmtContext>>> = Vec::new();
-    let mut source_plans = Vec::new();
-    let mut receiver_plans = Vec::new();
-    for (i, id) in shuffle.data_sources.iter().enumerate() {
-        let source = shuffle
-            .referenced_plan(*id)
-            .map_err(|error| DriverError::unsupported(format!("{error:?}")))?;
-        let schema = plan_schema(source)?;
-        let items = shuffle
-            .by_item_arrays
-            .get(i)
-            .ok_or_else(|| DriverError::unsupported("shuffle partition expressions are absent"))?
-            .iter()
-            .cloned()
-            .map(|item| resolve_expression(item, &schema))
-            .collect_results()?;
-        splitters.push(match shuffle.splitter_type {
-            PartitionSplitterType::Hash => {
-                Box::new(PartitionHashSplitter::new(shuffle.concurrency, items))
-            }
-            PartitionSplitterType::Range => {
-                Box::new(PartitionRangeSplitter::new(shuffle.concurrency, items))
-            }
-        });
-        sources.push(build_with_state(source, catalog, ctx, state)?);
-        source_plans.push(source);
-        let tail = shuffle
-            .referenced_plan(shuffle.tails[i])
-            .map_err(|error| DriverError::unsupported(format!("{error:?}")))?;
-        let receiver = only_child(tail)?;
-        if !matches!(receiver, PhysicalPlan::ShuffleReceiver(_)) {
-            return Err(DriverError::unsupported(
-                "shuffle receiver boundary was not prepared",
-            ));
-        }
-        receiver_plans.push(receiver);
-    }
-    let finish = FinishFlag::new();
-    let mut workers = Vec::with_capacity(shuffle.concurrency);
-    for _ in 0..shuffle.concurrency {
-        let inboxes: Vec<_> = source_plans.iter().map(|_| InboxHandle::new()).collect();
-        let result = (|| {
-            for (receiver_plan, inbox) in receiver_plans.iter().zip(&inboxes) {
-                let receiver = ShuffleReceiver::new(
-                    meta(ctx, receiver_plan, plan_schema(receiver_plan)?),
-                    inbox.clone(),
-                    finish.clone(),
-                );
-                let PhysicalPlan::ShuffleReceiver(stub) = receiver_plan else {
-                    unreachable!("validated receiver boundary")
-                };
-                *stub.receiver.lock().unwrap() = Some(Arc::new(Mutex::new(receiver)));
-            }
-            build_with_state(only_child(plan)?, catalog, ctx, state)
-        })();
-        workers.push(ShuffleWorker::new(result?, inboxes, finish.clone()));
-    }
-    Ok(Box::new(ShuffleExec::new(
-        meta(ctx, plan, plan_schema(plan)?),
-        ctx.clone(),
-        workers,
-        splitters,
-        sources,
-        finish,
-    )))
-}
-
 /// Go `executorBuilder.buildShuffleReceiverStub`: recover the exact receiver
 /// installed by buildShuffle, independent of the physical plan's ID.
 #[inline(never)] // seldom run: kept out of its hot caller
@@ -6403,185 +7216,6 @@ pub(crate) fn build_shuffle_receiver_stub(
     Ok(Box::new(crate::shuffle::SharedShuffleReceiver::new(
         receiver,
     )))
-}
-
-/// Builds one reader (or index scan lookup) as the plan describes it, without
-/// the per-node metering [`build_with_state`] adds.
-fn build_reader_node(
-    plan: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-) -> Result<Box<dyn Executor>, DriverError> {
-    match plan {
-        PhysicalPlan::TableReader(reader) => {
-            if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/checkUseMPP").map(|val| val.bool()) {
-                if !ctx.request_source().internal && val != crate::mpp_gather::use_mpp_execution(ctx, reader) {
-                    return Err(DriverError::unsupported(if val {
-                        "expect mpp but not used"
-                    } else {
-                        "don't expect mpp but we used it"
-                    }));
-                }
-            }
-            // Go `buildTableReader`: a TiFlash read under a replica-read
-            // policy other than all replicas warns when this TiDB has no zone
-            // label to choose replicas by.
-            let use_mpp = crate::mpp_gather::use_mpp_execution(ctx, reader);
-            let use_tiflash_batch_cop = reader.read_req_type
-                == tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType::BatchCop;
-            if use_mpp || use_tiflash_batch_cop {
-                let config = tidb_config::config_tree::config::get_global_config();
-                let replica_read = ctx.tiflash_replica_read();
-                if !replica_read.is_all_replicas()
-                    && !config.labels.contains_key(crate::local_mpp_coordinator::DC_LABEL_KEY)
-                {
-                    ctx.append_warning_parts(
-                        1105,
-                        &format!(
-                            "the variable tiflash_replica_read is ignored, because the entry TiDB[{}] does not set the zone attribute and tiflash_replica_read is '{}'",
-                            config.advertise_address,
-                            tidb_tiflash::get_tiflash_replica_read(replica_read),
-                        ),
-                    );
-                }
-            }
-            // Go `buildTableReader`: `if useMPPExecution(b.ctx, v) { return
-            // b.buildMPPGather(v) }`.
-            if use_mpp {
-                let gather = crate::mpp_gather::MppGather::build(meta(ctx, plan, plan_schema(plan)?), ctx, catalog, reader)
-                    .map_err(DriverError::from)?;
-                ctx.mark_physical_table_reader();
-                return Ok(Box::new(gather));
-            }
-            // Go `buildNoRangeTableReader` over the `kv.TiFlash` store: a
-            // tree-based request, sent as `batchCop` or `cop`. A union scan
-            // reads the buffer through its own mem table reader.
-            let executor: Box<dyn Executor> = if state.dummy_reader {
-                let mut e = crate::table_reader::TableReaderExecutor::build_no_range(
-                    meta(ctx, plan, plan_schema(plan)?),
-                    ctx,
-                    catalog,
-                    reader,
-                )
-                .map_err(DriverError::from)?
-                .ok_or_else(|| DriverError::unsupported("a dummy reader's table has no partition to read"))?;
-                e.set_dummy();
-                Box::new(e)
-            } else {
-                crate::table_reader::TableReaderExecutor::build(
-                    meta(ctx, plan, plan_schema(plan)?),
-                    ctx,
-                    catalog,
-                    reader,
-                )
-                .map_err(DriverError::from)?
-            };
-            ctx.mark_physical_table_reader();
-            if reader.store_type == tidb_kv::store_type::StoreType::TiFlash {
-                return Ok(executor);
-            }
-            // Go `TableReaderExecutor.Close`'s
-            // `indexUsageReporter.ReportCopIndexUsageForHandle`.
-            let scan = reader
-                .table_plan
-                .as_ref()
-                .and_then(embedded_table_scan)
-                .ok_or_else(|| DriverError::unsupported("a TiKV table reader has no table scan"))?;
-            let table = catalog
-                .physical_kv_table_by_id(scan.physical_table_id)
-                .ok_or_else(|| DriverError::unsupported("physical table ID is absent from the catalog"))?;
-            return Ok(Box::new(CopIndexUsageExec::new(
-                executor,
-                table.table_id(),
-                crate::access_cost::load_table_stats(ctx, catalog, table.stats_physical_id()),
-                ctx.index_usage_collector().cloned(),
-                ctx.executor_runtime_stats_source().cloned(),
-                tidb_executor_internal_exec::index_usage_reporter::get_cluster_index_id(&table),
-            )));
-        }
-        PhysicalPlan::IndexReader(reader) => {
-            // Go `buildIndexReader`.
-            let scan = reader.index_plan.as_ref().and_then(embedded_index_scan);
-            let scan = scan.ok_or_else(|| DriverError::unsupported("an index reader has no index scan"))?;
-            let executor: Box<dyn Executor> = if state.dummy_reader {
-                let mut e = crate::index_reader::IndexReaderExecutor::build_no_range(
-                    meta(ctx, plan, plan_schema(plan)?),
-                    ctx,
-                    catalog,
-                    reader,
-                )
-                .map_err(DriverError::from)?
-                .ok_or_else(|| DriverError::unsupported("a dummy reader's table has no partition to read"))?;
-                e.set_dummy();
-                Box::new(e)
-            } else {
-                crate::index_reader::IndexReaderExecutor::build(
-                    meta(ctx, plan, plan_schema(plan)?),
-                    ctx,
-                    catalog,
-                    reader,
-                )
-                .map_err(DriverError::from)?
-            };
-            // Go `IndexReaderExecutor.Close`'s
-            // `indexUsageReporter.ReportCopIndexUsageForTable`.
-            let table = catalog
-                .physical_kv_table_by_id(scan.physical_table_id)
-                .ok_or_else(|| DriverError::unsupported("physical table ID is absent from the catalog"))?;
-            return Ok(Box::new(CopIndexUsageExec::new(
-                executor,
-                table.table_id(),
-                crate::access_cost::load_table_stats(ctx, catalog, table.stats_physical_id()),
-                ctx.index_usage_collector().cloned(),
-                ctx.executor_runtime_stats_source().cloned(),
-                Some(scan.index_id),
-            )));
-        }
-        PhysicalPlan::IndexLookUpReader(reader) => {
-            // Go `buildIndexLookUpReader`.
-            let scan = reader.index_plans().0.into_iter().next().and_then(|plan| match plan {
-                PhysicalPlan::IndexScan(scan) => Some(scan),
-                _ => None,
-            });
-            let scan = scan.ok_or_else(|| DriverError::unsupported("an index lookup has no index scan"))?;
-            let executor: Box<dyn Executor> = if state.dummy_reader {
-                let mut e = crate::index_lookup::IndexLookUpExecutor::build_no_range(
-                    meta(ctx, plan, plan_schema(plan)?),
-                    ctx,
-                    catalog,
-                    reader,
-                )
-                .map_err(DriverError::from)?
-                .ok_or_else(|| DriverError::unsupported("a dummy reader's table has no partition to read"))?;
-                e.set_dummy();
-                Box::new(e)
-            } else {
-                crate::index_lookup::IndexLookUpExecutor::build(
-                    meta(ctx, plan, plan_schema(plan)?),
-                    ctx,
-                    catalog,
-                    reader,
-                )
-                .map_err(DriverError::from)?
-            };
-            ctx.mark_physical_table_reader();
-            let table = catalog
-                .physical_kv_table_by_id(scan.physical_table_id)
-                .ok_or_else(|| DriverError::unsupported("physical table ID is absent from the catalog"))?;
-            return Ok(Box::new(CopIndexUsageExec::new(
-                executor,
-                table.table_id(),
-                crate::access_cost::load_table_stats(ctx, catalog, table.stats_physical_id()),
-                ctx.index_usage_collector().cloned(),
-                ctx.executor_runtime_stats_source().cloned(),
-                Some(scan.index_id),
-            )));
-        }
-        _ => Err(DriverError::unsupported(
-            "a reader node was expected",
-        )),
-    }
 }
 
 /// Go `util.HandleCols` over resolved `columns` (`ResolveIndices`): a
@@ -6608,100 +7242,6 @@ fn exec_handle_cols(
             .next()
             .ok_or_else(|| DriverError::unsupported("a table has no handle column"))?,
     }))
-}
-
-/// A cluster table's scan (`PhysicalTableScan` on the TiDB store): Go sends a
-/// coprocessor request to every TiDB, each of which answers from its own
-/// memory table. This node materializes the same rows the session generated
-/// for the statement and the operators the planner pushed into the reader
-/// run above it as ordinary executors, which is what the cop handler does.
-#[inline(never)] // seldom run: kept out of its hot caller
-fn build_cluster_table_scan(
-    plan: &PhysicalPlan,
-    scan: &PhysicalTableScan,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-) -> Result<Box<dyn Executor>, DriverError> {
-    let table = memory_table_rows(plan, &scan.db_name, &scan.table_name, catalog, ctx)?;
-    let schema = plan_schema(plan)?;
-    // Memory-table column ids are offset + 1 (`planner_schema_view`).
-    let offsets = schema
-        .columns
-        .iter()
-        .map(|column| {
-            usize::try_from(column.id - 1)
-                .ok()
-                .filter(|offset| *offset < table.column_names.len())
-                .ok_or_else(|| {
-                    DriverError::unsupported(
-                        "a cluster table scan column is absent from its table",
-                    )
-                })
-        })
-        .collect_results()?;
-    // `pushLimitDownToTiDBCop` keeps the scan in handle order for its pushed
-    // Limit: Go's slow-query retriever then reads its files forwards, or
-    // backwards for a descending scan (`SlowQueryExtractor.Desc`).
-    let handle_position = scan
-        .keep_order
-        .then(|| {
-            scan.handle_cols.as_ref().map(|handle_cols| handle_cols.get_col(0).unique_id).and_then(|unique_id| {
-                schema
-                    .columns
-                    .iter()
-                    .position(|column| column.unique_id == unique_id)
-            })
-        })
-        .flatten();
-    let desc = scan.desc;
-    let shape = move |rows: &[Vec<tidb_datatype::Datum>]| {
-        let mut rows = rows
-            .iter()
-            .map(|row| {
-                offsets
-                    .iter()
-                    .map(|offset| {
-                        row.get(*offset).cloned().ok_or_else(|| {
-                            DriverError::unsupported(
-                                "a memory-table row is shorter than its declared schema",
-                            )
-                        })
-                    })
-                    .collect_results()
-            })
-            .collect_results()?;
-        if let Some(position) = handle_position {
-            rows.sort_by(|left, right| {
-                let order = left[position]
-                    .compare(&right[position], tidb_charset::Collation::Binary)
-                    .unwrap_or(std::cmp::Ordering::Equal);
-                if desc {
-                    order.reverse()
-                } else {
-                    order
-                }
-            });
-        }
-        Ok::<_, DriverError>(rows)
-    };
-    let meta = meta(ctx, plan, schema);
-    Ok(match table.rows() {
-        MemoryTableRowsOrRetriever::Rows(rows) => {
-            Box::new(MemTableSourceExec::new(meta, shape(rows)?))
-        }
-        MemoryTableRowsOrRetriever::Owned(read, retriever) => {
-            let (snapshot, ctx) = (catalog.clone(), ctx.clone());
-            Box::new(MemTableSourceExec::lazy(
-                meta,
-                Box::new(move || {
-                    let rows = retriever
-                        .retrieve(&read, &snapshot, &ctx)
-                        .map_err(retrieval_error)?;
-                    shape(&rows).map_err(retrieval_error)
-                }),
-            ))
-        }
-    })
 }
 
 /// Go `PointGetExecutor.Close` / `BatchPointGetExec.Close`'s
@@ -6734,6 +7274,13 @@ fn point_snapshot_registration(
     Some(crate::runtime_stats_groups::PointSnapshotRegistration { source, dist_sql_stats: ctx.dist_sql_stats(), stats })
 }
 
+/// Whether Go builds `join` as `HashJoinV2Exec`.
+fn uses_hash_join_v2(ctx: &crate::StmtContext, join: &tidb_planner_core_operator_physicalop::PhysicalHashJoin) -> bool {
+    ctx.optimizer_cost_env().session.use_hash_join_v2
+        && tidb_executor_join_joinversion::is_hash_join_v2_supported()
+        && join.can_use_hash_join_v2()
+}
+
 /// Go `executorBuilder.getSnapshotTS` / `getSnapshot`: building a reader
 /// takes the statement's read timestamp, which activates its transaction
 /// (`GetStmtReadTS` -> `ActivateTxn`) -- under a plain EXPLAIN too, whose
@@ -6744,539 +7291,6 @@ fn get_snapshot_ts(ctx: &crate::StmtContext) -> Result<(), DriverError> {
         store.stmt_read_ts()?;
     }
     Ok(())
-}
-
-fn build_with_state(
-    plan: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-) -> Result<Box<dyn Executor>, DriverError> {
-    if state.top_profiling.is_none() {
-        state.top_profiling = ctx.statement_hooks();
-    }
-    if state.executor_runtime_stats_source.is_none() && !state.untraced {
-        state.executor_runtime_stats_source = ctx.executor_runtime_stats_source().cloned();
-    }
-    let executor: Box<dyn Executor> = match plan {
-        PhysicalPlan::Shuffle(shuffle) => {
-            // Go `ShuffleExec.Open` registers its concurrency.
-            if !state.untraced {
-                register_concurrency_info(
-                    ctx,
-                    plan,
-                    "ShuffleConcurrency",
-                    usize::try_from(shuffle.concurrency).unwrap_or(0),
-                );
-            }
-            build_shuffle(plan, shuffle, catalog, ctx, state)
-        }
-        PhysicalPlan::ShuffleReceiver(stub) => build_shuffle_receiver_stub(stub),
-        PhysicalPlan::MemTable(scan) => build_mem_table(plan, scan, catalog, ctx),
-        PhysicalPlan::TableScan(scan)
-            if scan.store_type == tidb_kv::store_type::StoreType::TiDb =>
-        {
-            build_cluster_table_scan(plan, scan, catalog, ctx)
-        }
-        // A CLUSTER_* table's reader sends its pushed plan to every TiDB.
-        // A cluster table's reader (Go `IsClusterTable`: the CLUSTER_*
-        // tables and `TIFLASH_REPLICA`) sends its pushed plan to the TiDBs.
-        PhysicalPlan::TableReader(reader)
-            if reader.store_type == tidb_kv::store_type::StoreType::TiDb =>
-        {
-            let read = cluster_table_reader_read(plan, reader)?
-                .ok_or_else(|| DriverError::unsupported("a cluster table reader has no read"))?;
-            build_cluster_table_reader(plan, read, catalog, ctx)
-        }
-        PhysicalPlan::TableSample(sample) => {
-            get_snapshot_ts(ctx)?;
-            build_table_sample(plan, sample, catalog, ctx)
-        }
-        PhysicalPlan::TableReader(_) | PhysicalPlan::IndexReader(_) => {
-            get_snapshot_ts(ctx)?;
-            build_reader_node(plan, catalog, ctx, state)
-        }
-        PhysicalPlan::IndexLookUpReader(_) => {
-            // Go `buildIndexLookUpReader`: `b.Ti.UseTableLookUp.Store(true)`.
-            ctx.telemetry_info().use_table_lookup = true;
-            get_snapshot_ts(ctx)?;
-            let executor = build_reader_node(plan, catalog, ctx, state)?;
-            tidb_metrics::executor::EXECUTOR_COUNTER_INDEX_LOOKUP_EXECUTOR.inc();
-            Ok(executor)
-        }
-        PhysicalPlan::IndexMergeReader(reader) => {
-            // Go `buildIndexMergeReader`.
-            {
-                let mut ti = ctx.telemetry_info();
-                ti.use_index_merge = true;
-                ti.use_table_lookup = true;
-            }
-            if reader.table_plan.is_none() {
-                // Go 44174cf4745: an index-only merge has no table plan. A
-                // plain EXPLAIN never runs its target, so Go builds nothing
-                // (a nil executor) and displays the plan; anything else fails.
-                if ctx.in_explain_stmt() && !ctx.in_explain_analyze_stmt() {
-                    return Ok(Box::new(TableDualExec::new(meta(ctx, plan, plan_schema(plan)?), 0)));
-                }
-                return Err(DriverError::unsupported(
-                    "IndexMerge executor requires a table scan under IndexMerge",
-                ));
-            }
-            get_snapshot_ts(ctx)?;
-            let executor = build_index_merge_reader(plan, reader, catalog, ctx, state)?;
-            ctx.mark_physical_table_reader();
-            tidb_metrics::executor::EXECUTOR_COUNTER_INDEX_MERGE_READER_EXECUTOR.inc();
-            Ok(executor)
-        }
-        PhysicalPlan::PointGet(point) => {
-            // Go `buildPointGet`: a locking point get reads in
-            // `inSelectLockStmt`, at the for-update timestamp.
-            let lock_ctx = point.select_lock.and_then(|_| ctx.for_update_view());
-            let ctx = lock_ctx.as_ref().unwrap_or(ctx);
-            // Go `buildPointGet`'s `b.getSnapshot()`.
-            get_snapshot_ts(ctx)?;
-            let snapshot_stats = state.point_snapshot_runtime_stats();
-            with_select_lock(
-                plan,
-                point.select_lock,
-                point.table_id,
-                catalog,
-                ctx,
-                |plan| {
-                    let executor = build_point_get(plan, point, catalog, ctx, snapshot_stats.clone())?;
-                    Ok(register_snapshot_stats_on_close(executor, ctx, plan, snapshot_stats.as_ref()))
-                },
-            )
-        }
-        PhysicalPlan::BatchPointGet(batch) => {
-            // Go `buildBatchPointGet`: a locking batch point get reads in
-            // `inSelectLockStmt`, at the for-update timestamp.
-            let lock_ctx = batch.select_lock.and_then(|_| ctx.for_update_view());
-            let ctx = lock_ctx.as_ref().unwrap_or(ctx);
-            // Go `buildBatchPointGet`'s `b.getSnapshot()`.
-            get_snapshot_ts(ctx)?;
-            let snapshot_stats = state.point_snapshot_runtime_stats();
-            with_select_lock(
-                plan,
-                batch.select_lock,
-                batch.table_id,
-                catalog,
-                ctx,
-                |plan| {
-                    let executor = build_batch_point_get(plan, batch, catalog, ctx, snapshot_stats.clone())?;
-                    Ok(register_snapshot_stats_on_close(executor, ctx, plan, snapshot_stats.as_ref()))
-                },
-            )
-        }
-        PhysicalPlan::Lock(lock) => {
-            state.has_lock = true;
-            // Go `buildSelectLock`: `b.inSelectLockStmt = true` while its
-            // child builds, so the readers below it take the for-update
-            // snapshot (`getSnapshotTS`).
-            let lock_ctx = ctx.for_update_view();
-            let ctx = lock_ctx.as_ref().unwrap_or(ctx);
-            crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
-            let child = build_with_state(only_child(plan)?, catalog, ctx, state)?;
-            select_lock_executor(lock, child, catalog, ctx)
-        }
-        PhysicalPlan::Projection(projection) => {
-            let child = build_with_state(only_child(plan)?, catalog, ctx, state)?;
-            let expressions = resolve_expressions(&projection.exprs, child.schema())?;
-            let meta = meta(ctx, plan, plan_schema(plan)?);
-            // Go `newProjectionExec`: `tidb_projection_concurrency` workers,
-            // none when the estimated row count is under one chunk ("to
-            // reduce the goroutine overhead"), inside a writing statement or
-            // above a lock.
-            let workers = if state.projection_workers_allowed
-                && !state.has_lock
-                && plan
-                    .stats_count()
-                    .is_some_and(|rows| rows >= meta.max_chunk_size() as f64)
-            {
-                ctx.projection_concurrency()
-            } else {
-                0
-            };
-            // Go `newProjectionExec`: `NewEvaluatorSuite(v.Exprs,
-            // v.AvoidColumnEvaluator)`.
-            let mut projection = ProjectionExec::new_projection_exec(
-                meta,
-                expressions,
-                child,
-                ctx.clone(),
-                projection.avoid_column_evaluator,
-            )
-            .with_workers(workers);
-            if !state.untraced {
-                projection = projection.with_mem_tracker(
-                    ctx.statement_memory().operator_tracker(i64::from(plan.id())),
-                );
-            }
-            let executor: Box<dyn Executor> = Box::new(projection);
-            if state.untraced {
-                return Ok(executor);
-            }
-            // Go `ProjectionExec.Close` registers its concurrency
-            // (`Concurrency:OFF` for the serial path).
-            Ok(crate::runtime_stats_groups::RegisterStatsOnClose::wrap(
-                executor,
-                ctx,
-                i64::from(plan.id()),
-                move || {
-                    let stats = tidb_execdetails::RuntimeStatsWithConcurrencyInfo::default();
-                    stats.set_concurrency_info(vec![tidb_execdetails::ConcurrencyInfo::new(
-                        "Concurrency",
-                        i64::try_from(workers).unwrap_or(i64::MAX),
-                    )]);
-                    Box::new(stats)
-                },
-            ))
-        }
-        PhysicalPlan::Selection(selection) => {
-            let mut child = build_with_state(only_child(plan)?, catalog, ctx, state)?;
-            let filters = resolve_expressions(&selection.conditions, child.schema())?;
-            // Go decides push-down in the planner: a `PhysicalSelection` still
-            // standing above a reader is exactly what `PredicatePushDown` LEFT
-            // there. The driver must not re-decide, because fusing a refused
-            // condition skips Go's `SelectionExec` -- including its statement
-            // memory accounting -- and hands the cop task a predicate the
-            // planner never admitted (`oct(a) > '0'`, `RAND()` without a
-            // seed). Only a condition the shared admission would have pushed
-            // may be offered to the source.
-            let pushed = tidb_executor_internal_exec::predicate_pushdown::PushedScanFilter::from_physical_conditions(
-                filters.clone(),
-                ctx,
-            );
-            if tidb_expr::infer_pushdown::can_exprs_push_down_tikv(&filters)
-                && child
-                    .table_access()
-                    .is_some_and(|access| access.accept_scan_filter(&pushed, ctx))
-            {
-                let output = unary_schema(plan, child.as_ref());
-                if output.len() != child.schema().len() {
-                    let expressions = output
-                        .columns
-                        .iter()
-                        .map(|column| {
-                            position_in_child(column, child.schema())
-                                .map(|at| Expression::Column(child.schema().columns[at].clone()))
-                        })
-                        .collect::<Option<Vec<_>>>()
-                        .ok_or_else(|| {
-                            DriverError::unsupported("selection output column is absent from child")
-                        })?;
-                    return Ok(Box::new(ProjectionExec::new(
-                        meta(ctx, plan, output),
-                        expressions,
-                        child,
-                        ctx.clone(),
-                    )));
-                }
-                Ok(child)
-            } else {
-                let schema = unary_schema(plan, child.as_ref());
-                Ok::<Box<dyn Executor>, DriverError>(Box::new(SelectionExec::new(
-                    meta(ctx, plan, schema),
-                    filters,
-                    child,
-                    ctx.clone(),
-                    ctx.statement_memory(),
-                )))
-            }
-        }
-        PhysicalPlan::Limit(limit) => {
-            let child_plan = only_child(plan)?;
-            let mut child = build_with_state(child_plan, catalog, ctx, state)?;
-            let adaptive_limit_controller =
-                attach_adaptive_limit_controller(limit.offset.saturating_add(limit.count), child.as_mut(), ctx);
-            let schema = unary_schema(plan, child.as_ref());
-            let max_chunk_size = ctx.executor_chunk_sizes().1;
-            let init_cap = limit.count.min(max_chunk_size as u64) as usize;
-            let executor = LimitExec::new(
-                ExecutorMeta::new_shared(
-                    schema,
-                    i64::from(plan.base().base.id()),
-                    init_cap,
-                    max_chunk_size,
-                )
-                .with_alloc_pool(ctx.chunk_allocator()),
-                limit.offset,
-                limit.count,
-                child,
-            );
-            let mut executor = executor;
-            if let Some(controller) = adaptive_limit_controller {
-                executor.set_adaptive_limit_controller(controller);
-            }
-            Ok(Box::new(executor) as Box<dyn Executor>)
-        }
-        PhysicalPlan::Sort(sort) => {
-            // Go buildSort consumes the positions bound before postOptimize.
-            // An eliminated identity projection can leave different column IDs.
-            let child = build_with_state(only_child(plan)?, catalog, ctx, state)?;
-            let by_items = sort
-                .by_items
-                .iter()
-                .map(|item| {
-                    Ok::<ByItems, DriverError>(ByItems {
-                        expr: {
-                            let mut expr = item.expr.clone();
-                            super::planner_bridge::materialize_physical_expression(&mut expr);
-                            expr
-                        },
-                        desc: item.desc,
-                        nulls_high: item.nulls_high,
-                    })
-                })
-                .collect_results()?;
-            let schema = unary_schema(plan, child.as_ref());
-            tidb_metrics::executor::EXECUTOR_COUNTER_SORT_EXEC.inc();
-            Ok(Box::new(
-                SortExec::new(
-                    meta(ctx, plan, schema),
-                    by_items,
-                    child,
-                    ctx.clone(),
-                    ctx.statement_memory(),
-                )
-                .with_concurrency(ctx.executor_concurrency()),
-            ) as Box<dyn Executor>)
-        }
-        PhysicalPlan::TopN(topn) => {
-            let child = build_with_state(only_child(plan)?, catalog, ctx, state)?;
-            let by_items = topn
-                .by_items
-                .iter()
-                .map(|item| {
-                    let mut expr = item.expr.clone();
-                    super::planner_bridge::materialize_physical_expression(&mut expr);
-                    Ok::<_, DriverError>(ByItems {
-                        expr,
-                        desc: item.desc,
-                        nulls_high: item.nulls_high,
-                    })
-                })
-                .collect_results()?;
-            let schema = unary_schema(plan, child.as_ref());
-            let output_offsets = inline_projection_offsets(&schema, child.schema());
-            let child_schema = child.schema().clone();
-            let child_field_types = child.ret_field_types().to_vec();
-            let mut executor = TopNExec::new(
-                meta(ctx, plan, schema),
-                by_items,
-                child,
-                ctx.clone(),
-                topn.offset,
-                topn.count,
-                ctx.statement_memory(),
-            )
-            .with_output_offsets(output_offsets)
-            .with_parallelism(ctx.executor_concurrency());
-            if let Some(prefix_col) = topn.prefix_col {
-                let index = child_schema
-                    .columns
-                    .iter()
-                    .position(|column| column.unique_id == prefix_col)
-                    .ok_or_else(|| {
-                        DriverError::unsupported(
-                            "a physical TopN prefix column is absent from its child schema",
-                        )
-                    })?;
-                let field_type = child_field_types.get(index).cloned().ok_or_else(|| {
-                    DriverError::unsupported(
-                        "a physical TopN prefix column has no child field type",
-                    )
-                })?;
-                executor = executor.with_rank_prefix(index, topn.prefix_len as i64, field_type);
-            }
-            tidb_metrics::executor::EXECUTOR_COUNTER_TOPN_EXEC.inc();
-            Ok(Box::new(executor) as Box<dyn Executor>)
-        }
-        PhysicalPlan::HashAgg(aggregation) => build_aggregation(
-            plan,
-            &aggregation.agg_funcs,
-            &aggregation.group_by_items,
-            false,
-            catalog,
-            ctx,
-            state,
-        ),
-        PhysicalPlan::StreamAgg(aggregation) => build_aggregation(
-            plan,
-            &aggregation.agg_funcs,
-            &aggregation.group_by_items,
-            true,
-            catalog,
-            ctx,
-            state,
-        ),
-        PhysicalPlan::Expand(expand) => {
-            let child = build_with_state(only_child(plan)?, catalog, ctx, state)?;
-            // Go buildExpand consumes positions resolved before postOptimize.
-            let mut levels = expand.level_exprs.clone();
-            for expression in levels.iter_mut().flatten() {
-                super::planner_bridge::materialize_physical_expression(expression);
-            }
-            Ok(Box::new(crate::expand::ExpandExec::new(
-                meta(ctx, plan, plan_schema(plan)?),
-                levels,
-                child,
-                ctx.clone(),
-                ctx.statement_memory(),
-            )) as Box<dyn Executor>)
-        }
-        PhysicalPlan::Window(window) => build_window(plan, window, catalog, ctx, state),
-        PhysicalPlan::HashJoin(join) => {
-            if ctx.optimizer_cost_env().session.use_hash_join_v2
-                && tidb_executor_join_joinversion::is_hash_join_v2_supported()
-                && join.can_use_hash_join_v2()
-            {
-                return build_hash_join_v2(plan, join, catalog, ctx, state).map(|executor| {
-                    state.meter_as(
-                        plan,
-                        executor,
-                        ctx.statement_memory(),
-                        Some("*join.HashJoinV2Exec.Next"),
-                    )
-                });
-            }
-            let [left_plan, right_plan] = plan.children() else {
-                return Err(DriverError::unsupported("a physical join has the wrong child count"));
-            };
-            let left = build_with_state(left_plan, catalog, ctx, state)?;
-            let right = build_with_state(right_plan, catalog, ctx, state)?;
-            Ok(Box::new(build_hash_join_from_child_execs(plan, join, left, right, ctx)?) as Box<dyn Executor>)
-        }
-        PhysicalPlan::MergeJoin(join) => {
-            let [left, right] = plan.children() else {
-                return Err(DriverError::unsupported(
-                    "a physical merge join has the wrong child count",
-                ));
-            };
-            let mut keys = join_key_offsets(
-                &join.left_join_keys,
-                &join.right_join_keys,
-                &*plan_schema(left)?,
-                &*plan_schema(right)?,
-            )?;
-            // Go `MergeJoinExec.CompareFuncs = v.CompareFuncs`.
-            for (key, compare) in keys.iter_mut().zip(&join.compare_funcs) {
-                key.collation = match compare {
-                    tidb_expr::builtin_compare::CompareFunc::String(collation) => *collation,
-                    _ => tidb_charset::Collation::Binary,
-                };
-            }
-            let mut executor = build_join(
-                plan,
-                join.join_type,
-                &join.left_join_keys,
-                &join.right_join_keys,
-                &join.is_null_eq,
-                &join.left_conditions,
-                &join.right_conditions,
-                &join.other_conditions,
-                catalog,
-                ctx,
-                state,
-            )?;
-            executor.set_merge_plan(tidb_executor_join::merge_join_plan::MergeJoinPlan {
-                keys,
-                desc: join.desc,
-            });
-            executor
-                .set_default_values(join.default_values.clone())
-                .map_err(DriverError::Exec)?;
-            tidb_metrics::executor::EXECUTOR_COUNTER_MERGE_JOIN_EXEC.inc();
-            Ok(Box::new(executor) as Box<dyn Executor>)
-        }
-        PhysicalPlan::IndexJoin(join) => {
-            // Go `buildIndexLookUpJoin` -> `newDataReaderBuilder`'s
-            // `getSnapshotTS`, for the inner reader it builds per task.
-            get_snapshot_ts(ctx)?;
-            build_index_join(plan, join, None, catalog, ctx, state)
-        }
-        PhysicalPlan::IndexHashJoin(join) => {
-            get_snapshot_ts(ctx)?;
-            build_index_join(plan, &join.physical_index_join, Some(join.keep_outer_order), catalog, ctx, state)
-        }
-        PhysicalPlan::Apply(apply) => build_apply(plan, apply, catalog, ctx, state),
-        PhysicalPlan::TableDual(dual) => Ok(Box::new(TableDualExec::new(
-            ExecutorMeta::new(
-                plan.base()
-                    .base
-                    .schema()
-                    .cloned()
-                    .unwrap_or_else(|| Schema::new(Vec::new())),
-                i64::from(plan.base().base.id()),
-                dual.row_count,
-                ctx.executor_chunk_sizes().1,
-            )
-            .with_alloc_pool(ctx.chunk_allocator()),
-            dual.row_count,
-        )) as Box<dyn Executor>),
-        PhysicalPlan::UnionAll(_) => {
-            let children = plan
-                .children()
-                .iter()
-                .map(|child| build_with_state(child, catalog, ctx, state))
-                .collect_results()?;
-            Ok(Box::new(crate::union_all::UnionExec::new(
-                meta(ctx, plan, plan_schema(plan)?),
-                children,
-                // Go `UnionConcurrency()` is the executor concurrency.
-                ctx.executor_concurrency(),
-            )) as Box<dyn Executor>)
-        }
-        PhysicalPlan::MaxOneRow(_) => {
-            let child = build_with_state(only_child(plan)?, catalog, ctx, state)?;
-            // Go `buildMaxOneRow`: `SetInitCap(2)`, `SetMaxChunkSize(2)` over
-            // `newBaseExecutor`, whose `AllocPool` is the session's.
-            let executor_meta = ExecutorMeta::new(plan_schema_owned(plan)?, i64::from(plan.base().base.id()), 2, 2)
-                .with_alloc_pool(ctx.chunk_allocator());
-            Ok(Box::new(crate::max_one_row::MaxOneRowExec::new(executor_meta, child)) as Box<dyn Executor>)
-        }
-        PhysicalPlan::NominalSort(_) => build_with_state(only_child(plan)?, catalog, ctx, state),
-        PhysicalPlan::UnionScan(union_scan) => {
-            build_union_scan(plan, union_scan, catalog, ctx, state)
-        }
-        PhysicalPlan::CTE(cte) => build_cte(plan, cte, catalog, ctx, state),
-        PhysicalPlan::CTETable(table) => build_cte_table(plan, table, state, ctx),
-        // Go `executorBuilder.buildShow` / `buildShowDDLJobs`: a `ShowExec` /
-        // `ShowDDLJobsExec` whose rows the session supplied for this node.
-        PhysicalPlan::Show(_) | PhysicalPlan::ShowDDLJobs(_) => {
-            let rows = ctx
-                .show_retrieval()
-                .rows(plan.base().base.id())
-                .ok_or_else(|| DriverError::unsupported("SHOW rows were not fetched"))?;
-            Ok(Box::new(crate::mem_table::MemTableSourceExec::new(
-                meta(ctx, plan, plan_schema(plan)?),
-                rows.as_ref().clone(),
-            )) as Box<dyn Executor>)
-        }
-        // Go `executorBuilder.buildCalcFoundRows`: the data child, then the
-        // count child, both of the statement's one build.
-        PhysicalPlan::CalcFoundRows(_) => {
-            let [data_plan, count_plan] = plan.children() else {
-                return Err(DriverError::unsupported("CalcFoundRows needs a data and a count child"));
-            };
-            let data = build_with_state(data_plan, catalog, ctx, state)?;
-            let count = build_with_state(count_plan, catalog, ctx, state)?;
-            // Go `StmtCtx.CTEStorageMap`: the producers both builds set up.
-            let cte_producers = state.cte_storages.producers();
-            let schema = data.schema().clone();
-            Ok(Box::new(crate::calc_found_rows::CalcFoundRowsExec::new(
-                meta(ctx, plan, schema),
-                data,
-                count,
-                cte_producers,
-            )) as Box<dyn Executor>)
-        }
-        _ => Err(DriverError::unsupported(format!(
-            "physical executor construction for {} is not implemented",
-            plan.base().base.tp()
-        ))),
-    }?;
-    Ok(state.meter(plan, executor, ctx.statement_memory()))
 }
 
 /// Go `buildMemTableReader(ctx, us, x.kvRanges).getMemRowsIter(ctx)`: the
@@ -8154,49 +8168,6 @@ fn build_union_scan_from_reader(
     ))
 }
 
-fn build_union_scan(
-    plan: &PhysicalPlan,
-    union_scan: &tidb_planner_core_operator_physicalop::PhysicalUnionScan,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-) -> Result<Box<dyn Executor>, DriverError> {
-    let child_plan = only_child(plan)?;
-    // Go: "If the push-downed condition contains virtual column, we may
-    // build a selection upon reader."
-    let reader_plan = match child_plan {
-        PhysicalPlan::Selection(_) => only_child(child_plan)?,
-        other => other,
-    };
-    if matches!(
-        reader_plan,
-        PhysicalPlan::PointGet(_)
-            | PhysicalPlan::BatchPointGet(_)
-            | PhysicalPlan::TableDual(_)
-            | PhysicalPlan::TableSample(_)
-    ) {
-        return build_with_state(child_plan, catalog, ctx, state);
-    }
-    let Some(source) = union_scan_source(plan, union_scan, reader_plan, catalog, ctx)? else {
-        return Err(DriverError::unsupported(format!("unexpected operator {} under UnionScan", reader_plan.tp())));
-    };
-    // Go `handleCachedTable`: the reader is a dummy that only provides its KV
-    // ranges, and the mem reader reads the cache under the buffer.
-    let previous = std::mem::replace(&mut state.dummy_reader, source.cache_table.is_some());
-    let child = build_with_state(child_plan, catalog, ctx, state);
-    state.dummy_reader = previous;
-    let mut child = child?;
-    // Go `buildUnionScanFromReader`: a reader that pruned all partitions into a
-    // `TableDualExec` produces no rows, so skip UnionScan and return it directly.
-    if child
-        .union_scan_reader()
-        .is_some_and(|reader| reader.is::<crate::table_dual::TableDualExec>())
-    {
-        return Ok(child);
-    }
-    Ok(Box::new(build_union_scan_from_reader(plan, union_scan, reader_plan, source, child, catalog, ctx)?))
-}
-
 pub(super) fn build(
     plan: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
@@ -8208,11 +8179,7 @@ pub(super) fn build(
     // one.
     let read_ctx = ctx.statement_read_view();
     let ctx = read_ctx.as_ref().unwrap_or(ctx);
-    let mut state = BuildState {
-        projection_workers_allowed: true,
-        ..BuildState::default()
-    };
-    let child = build_with_state(plan, catalog, ctx, &mut state)?;
+    let child = ExecutorBuilder::new(catalog, ctx).build(plan)?;
     let output = plan_schema(plan)?;
     if output.len() != child.schema().len() {
         let expressions = output
@@ -8580,11 +8547,7 @@ pub(crate) fn execute_for_explain(
 ) -> Result<(), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
     crate::explain::publish_physical_process_info(ctx, physical, catalog)?;
-    let mut state = BuildState {
-        projection_workers_allowed: true,
-        ..BuildState::default()
-    };
-    let mut root = build_with_state(physical, catalog, ctx, &mut state)?;
+    let mut root = ExecutorBuilder::new(catalog, ctx).build(physical)?;
     crate::notify_before_executor_first_run(ctx)?;
     let mut memory_debug_mode = None;
     let result = (|| {
@@ -8734,8 +8697,9 @@ pub(crate) fn build_prepared_dml_source(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<Box<dyn Executor>, DriverError> {
-    let mut state = BuildState::default();
-    let root = build_with_state(physical, catalog, ctx, &mut state)?;
+    let mut builder = ExecutorBuilder::new(catalog, ctx);
+    builder.in_write_stmt = true;
+    let root = builder.build(physical)?;
     crate::notify_before_executor_first_run(ctx)?;
     Ok(root)
 }
@@ -9103,15 +9067,13 @@ use super::*;
         let memory = crate::StatementMemory::default();
         let plan = dual(1, 1);
         let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
-        let mut state = BuildState {
-            executor_runtime_stats_source: Some(coll.clone()),
-            ..BuildState::default()
-        };
+        let ctx = crate::StmtContext::for_query_with_memory(memory.clone())
+            .with_executor_runtime_stats_source(Some(coll.clone()));
         let child = PanickingExec {
             meta: ExecutorMeta::new(empty_schema(), 1, 1, 1),
             panic_at: PanicAt::Close,
         };
-        let mut executor = state.meter(&plan, Box::new(child), memory.clone());
+        let mut executor = ExecutorBuilder::new(&SessionExtendedInfoSchema::new(), &ctx).meter(&plan, Box::new(child));
         executor.open().unwrap();
         memory
             .sql_killer()
@@ -9285,15 +9247,12 @@ use super::*;
     fn metered_executor_records_lifecycle_time_when_child_panics() {
         let build = |panic_at| {
             let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
-            let mut state = BuildState {
-                executor_runtime_stats_source: Some(coll.clone()),
-                ..BuildState::default()
-            };
+            let ctx = crate::StmtContext::for_query().with_executor_runtime_stats_source(Some(coll.clone()));
             let child = PanickingExec {
                 meta: ExecutorMeta::new(empty_schema(), 1, 1, 1),
                 panic_at,
             };
-            let executor = state.meter(&dual(1, 1), Box::new(child), crate::StatementMemory::default());
+            let executor = ExecutorBuilder::new(&SessionExtendedInfoSchema::new(), &ctx).meter(&dual(1, 1), Box::new(child));
             (executor, coll)
         };
 
