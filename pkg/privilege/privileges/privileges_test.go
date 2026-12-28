@@ -3262,7 +3262,7 @@ func TestSelectForUpdateFastPlanPrivilege(t *testing.T) {
 		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE`,
 		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE NOWAIT`,
 		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE WAIT 1`,
-		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR SHARE`,
+		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE OF t`,
 		`SELECT * FROM lock_priv_db.t WHERE u = 10 FOR UPDATE`,
 		`SELECT * FROM lock_priv_db.t WHERE id IN (1, 2) FOR UPDATE`,
 		`SELECT * FROM lock_priv_db.t WHERE u IN (10, 20) FOR UPDATE`,
@@ -3274,8 +3274,14 @@ func TestSelectForUpdateFastPlanPrivilege(t *testing.T) {
 		require.Contains(t, err.Error(), "SELECT with locking clause", "sql=%s", sql)
 	}
 
+	roTk.MustExec(`SET @@tidb_enable_noop_functions = 1`)
+	err := roTk.ExecToErr(`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR SHARE`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "err=%v", err)
+	require.Contains(t, err.Error(), "SELECT with locking clause")
+	roTk.MustExec(`SET @@tidb_enable_noop_functions = 0`)
+
 	roTk.MustExec(`BEGIN`)
-	err := roTk.ExecToErr(`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE`)
+	err = roTk.ExecToErr(`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE`)
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "err=%v", err)
 	roTk.MustExec(`ROLLBACK`)
 
