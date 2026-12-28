@@ -515,7 +515,7 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                 }),
                 None => allow_fast_plan
                     .then(|| {
-                        crate::point_get_plan::try_fast_dml_point_physical_plan_with_allocator(
+                        crate::point_get_plan::try_dml_point_plan(
                             select,
                             catalog,
                             current_db,
@@ -1241,7 +1241,7 @@ pub fn physical_dml_source_plan_with_allocators(
     };
     // Go `buildUpdate` / `buildDelete` run inside `PlanBuilder.Build`.
     let built = {
-        parts.build(None, None, |builder| {
+        parts.build(None, |builder| {
             let source = builder.source;
             let session_zone = ctx.session_zone();
             builder.delete_prune_has_fk = delete_prune_has_fk;

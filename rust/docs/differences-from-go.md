@@ -62,6 +62,13 @@ Rules for performance work:
   integer primary key fails with 1105 "runtime error: invalid memory address or nil pointer
   dereference": `checkIndexLookUpPushDownSupported` reads the index of a table path. Rust
   plans the table scan.
+- `WHERE _tidb_rowid = '1'` (or `= 1.0`) finds no row: `tryPointGetPlan` reads the integer
+  field of a constant that is no integer, which is 0. On a table with a clustered primary
+  key `_tidb_rowid` is no column, but Go plans a point read of it, and `SELECT _tidb_rowid`
+  answers a value from the key's bytes. Rust finds the row, and answers 1054.
+- `WHERE (a, a) IN ((1, 1))` finds no row when a unique index is on `(a, b)`:
+  `newBatchPointGetPlan` takes the repeated column for both columns of the index. Rust
+  leaves the statement to the ordinary planner.
 
 ## Not ported yet
 

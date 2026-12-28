@@ -162,29 +162,6 @@ pub enum PointKeyKind {
     UniqueIndex,
 }
 
-impl PointKeyKind {
-    /// Whether a batch over this kind keeps `key` beside the `kept` ones.
-    #[must_use]
-    pub fn keeps(self, kept: &[Vec<Datum>], key: &[Datum]) -> bool {
-        match self {
-            Self::Single => true,
-            Self::IntHandle => !kept.iter().any(|other| same_key(other, key)),
-            Self::CommonHandle => !key.iter().any(Datum::is_null) && !kept.iter().any(|other| same_key(other, key)),
-            Self::UniqueIndex => !key.iter().any(Datum::is_null),
-        }
-    }
-}
-
-/// Whether two keys in their columns' domains name one handle: strings do
-/// when their collation finds them equal, as their encoded keys are.
-fn same_key(left: &[Datum], right: &[Datum]) -> bool {
-    left.len() == right.len()
-        && left.iter().zip(right).all(|(left, right)| match left {
-            Datum::String(text) => left.compare(right, text.collation()) == Ok(std::cmp::Ordering::Equal),
-            _ => left == right,
-        })
-}
-
 impl PointConstantsRebuild {
     /// Whether any key part reads an EXECUTE parameter.
     #[must_use]

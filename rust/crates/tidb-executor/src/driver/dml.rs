@@ -1256,7 +1256,7 @@ pub fn try_point_plan(
             match source {
                 Some(tidb_ast::QueryStmt::Select(select)) => (
                     PointPlanKind::Dml,
-                    super::point_get_plan::try_fast_dml_point_physical_plan_with_allocator(
+                    super::point_get_plan::try_dml_point_plan(
                         &select,
                         catalog,
                         current_db,

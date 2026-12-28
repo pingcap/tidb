@@ -471,7 +471,7 @@ fn a_create_tables_diff_adds_every_affected_table() {
 }
 
 #[test]
-#[should_panic(expected = "nil affected option in create-tables schema diff")]
+#[should_panic(expected = "nil affected option in schema diff")]
 fn a_create_tables_diff_panics_on_a_nil_affected_option() {
     let (mut snapshot, catalog) = started_cluster();
     snapshot.commit_diff(
@@ -1132,7 +1132,7 @@ fn an_unreadable_diff_takes_the_full_load() {
     };
     assert!(matches!(reason, FullReloadReason::DiffLoadFailed { .. }), "{reason}");
     assert_eq!(full.schema_meta_version(), 102);
-    assert!(full.table_in("campaign", "more").is_some());
+    assert!(full.table_info_by_name("campaign", "more").is_some());
 }
 
 /// Go `applyRefreshMeta`: the store decides. A table gone from the store is

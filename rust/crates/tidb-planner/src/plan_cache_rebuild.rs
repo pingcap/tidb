@@ -34,6 +34,8 @@ use tidb_planner_core_operator_physicalop::range_rebuild::{
 };
 use tidb_sessionctx::StmtContext;
 
+use crate::point_get_plan::{closed_point_ranges, BatchKeys};
+
 use tidb_datatype::Datum;
 use tidb_expr::expression::Expression;
 
@@ -1274,7 +1276,8 @@ fn rebuild_point_constants_into(
         range.low_exclude = false;
         range.high_exclude = false;
     }
-    ranges.retain(|range| constants.kind.keeps(&[], &range.low_val));
+    let mut batch_keys = BatchKeys::new(constants.kind, 0);
+    ranges.retain(|range| batch_keys.admits(&range.low_val));
     Ok(())
 }
 
@@ -1326,26 +1329,18 @@ fn rebuild_point_constants(
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<Ranges, PlanCacheRebuildError> {
     let mut keys: Vec<Vec<Datum>> = Vec::with_capacity(constants.rows.len());
+    let mut batch_keys = BatchKeys::new(constants.kind, constants.rows.len());
     for row in &constants.rows {
         check_point_row(row, constants, plan_id)?;
         let mut key = Vec::with_capacity(row.len());
         for (part, field_type) in row.iter().zip(&constants.field_types) {
             key.push(point_key_part(part, field_type, constants, context)?);
         }
-        if constants.kind.keeps(&keys, &key) {
+        if batch_keys.admits(&key) {
             keys.push(key);
         }
     }
-    Ok(keys
-        .into_iter()
-        .map(|values| tidb_ranger::types::Range {
-            collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, values.len()),
-            low_val: values.clone().into(),
-            high_val: values.into(),
-            low_exclude: false,
-            high_exclude: false,
-        })
-        .collect())
+    Ok(closed_point_ranges(keys))
 }
 
 /// Why a cached plan could not be rebuilt for an execute.

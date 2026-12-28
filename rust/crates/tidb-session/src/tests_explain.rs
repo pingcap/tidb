@@ -4533,7 +4533,7 @@ fn explain_insert_plans_without_writing() {
 /// `EXPLAIN UPDATE`/`EXPLAIN DELETE`: the write's plan is `Update_N`/
 /// `Delete_N` over the same read the write drivers actually build to
 /// find the target rows. A primary-key equality pins a whole key, so
-/// that read is a `Point_Get` -- from `try_point_get`, the same function
+/// that read is a `Point_Get` -- from `try_point_get_plan`, the same function
 /// the read side reaches through `TryFastPlan`, as Go's
 /// `tryUpdatePointPlan` does.
 ///

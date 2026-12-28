@@ -379,7 +379,7 @@ pub fn physical_show_plan(
         registry: &registry,
         session_ctx: None,
     };
-    let (plan, opt_flag, visits) = parts.build(None, None, |builder| {
+    let (plan, opt_flag, visits) = parts.build(None, |builder| {
         let plan = builder.build_show(show)?;
         Ok((plan, builder.get_opt_flag(), builder.visit_info.clone()))
     })?;
@@ -440,7 +440,7 @@ pub fn set_plan(
         session_ctx: None,
     };
     timed_build(ctx, || {
-        parts.build(None, None, |builder| {
+        parts.build(None, |builder| {
             let crate::common_plans::Plan::Set(plan) = builder.build_set(set)? else {
                 unreachable!("buildSet answers a Set plan");
             };
@@ -473,7 +473,7 @@ pub fn rewrite_ast_expr_with_plan_ctx(
         registry: &registry,
         session_ctx: None,
     };
-    parts.build(None, None, |builder| builder.rewrite_ast_expr_with_plan_ctx(expr))
+    parts.build(None, |builder| builder.rewrite_ast_expr_with_plan_ctx(expr))
 }
 
 /// Go `PlanBuilder.Build` for a statement that is not a query or DML: the
@@ -508,7 +508,7 @@ pub fn statement_plan(
         session_ctx: Some(session_ctx),
     };
     let (mut plan, visits, opt_flag) = timed_build(ctx, || {
-        parts.build(None, None, |builder| {
+        parts.build(None, |builder| {
             let plan = builder.build_stmt(stmt)?;
             Ok((plan, builder.visit_info.clone(), builder.get_opt_flag()))
         })
@@ -563,7 +563,7 @@ pub fn import_query_plan(
         registry: &registry,
         session_ctx: Some(session_ctx),
     };
-    let (logical, opt_flag) = parts.build(None, None, |builder| {
+    let (logical, opt_flag) = parts.build(None, |builder| {
         let logical = builder.build_query_stmt(query, false)?;
         Ok((logical, builder.get_opt_flag()))
     })?;
@@ -605,7 +605,7 @@ pub fn physical_admin_show_ddl_jobs_plan(
         registry: &registry,
         session_ctx: None,
     };
-    let (plan, opt_flag) = parts.build(None, None, |builder| {
+    let (plan, opt_flag) = parts.build(None, |builder| {
         let plan = builder.build_admin_show_ddl_jobs(job_number, where_clause)?;
         Ok((plan, builder.get_opt_flag()))
     })?;
@@ -649,8 +649,7 @@ pub fn build_create_view(
         registry: &registry,
         session_ctx: None,
     };
-    let body = (*create.query).clone();
-    parts.build(Some(&body), None, |builder| {
+    parts.build(None, |builder| {
         let plan = builder.build_create_view(view_schema, create)?;
         Ok(logical_column_types(&plan))
     })
@@ -687,7 +686,7 @@ pub fn view_column_types(
     };
     // Go builds the view on a system session, whose warnings stay there.
     let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
-    parts.build(None, None, |builder| {
+    parts.build(None, |builder| {
         // Go `PlanBuilderOptNoExecution`: building the view's body never runs
         // an executor, so an uncorrelated scalar subquery becomes an Apply
         // instead of being evaluated (issue 36426).
@@ -742,7 +741,7 @@ pub fn rewrite_statement_value(
         registry: &ScalarSubqueryRegistry::default(),
         session_ctx: None,
     }
-    .build(None, None, |builder| {
+    .build(None, |builder| {
         let mock_table_plan = builder.mock_table_plan_of(database, table);
         builder.rewrite_over_mock_table_plan(value, mock_table_plan)
     })
@@ -915,7 +914,7 @@ pub fn insert_plan(
     // too.
     ctx.phase_durations().reset_rewrite_phase_info();
     let begin_rewrite = std::time::Instant::now();
-    let (built, visits) = parts.build(insert.source.as_deref(), None, |builder| {
+    let (built, visits) = parts.build(None, |builder| {
         let built = builder.build_insert(
             insert,
             |builder, logical, opt_flag| {
@@ -1005,7 +1004,7 @@ pub fn cached_insert_expressions(
         registry: &registry,
         session_ctx: None,
     };
-    parts.build(insert.source.as_deref(), None, |builder| {
+    parts.build(None, |builder| {
         let target = builder.resolve_insert_target(insert)?;
         let select = match physical {
             PhysicalPlan::Dml(root) => root

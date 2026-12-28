@@ -1033,14 +1033,6 @@ fn kv_source_table(
     let mut source_table = crate::table_source::SourceTable {
         db_name: db_name.to_owned(),
         physical_table_id: table.table_id(),
-        partition_expression_is_column: table.partition().is_some_and(
-            |partition| {
-                matches!(
-                    partition.expr,
-                    tidb_expr::expression::Expression::Column(_)
-                )
-            },
-        ),
         columns,
         table: Some(std::sync::Arc::clone(table)),
         ..crate::table_source::SourceTable::default()

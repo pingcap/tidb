@@ -447,15 +447,12 @@ impl BuilderParts<'_> {
 
     /// Go `NewPlanBuilder().Init(sctx, is, ...)` for a query: a builder over
     /// this catalog with the session's planner variables, handed to `build`.
-    /// `query` is the statement the build is for, when there is one, which
-    /// decides static pruning's global-index exception.
     ///
     /// # Errors
     ///
     /// `build`'s.
     pub fn build<R>(
         &self,
-        query: Option<&tidb_ast::QueryStmt>,
         building_view: Option<(&str, &str)>,
         build: impl FnOnce(
             &mut PlanBuilder<'_, tidb_infoschema::PlannerCatalog, StmtContext>,
@@ -494,10 +491,7 @@ impl BuilderParts<'_> {
         builder.init_session_vars();
         builder.flags.disable_subquery_preprocessing = hooks.no_execution();
         builder.set_partition_processor_enabled(
-            ctx.static_partition_prune()
-                && !query.is_some_and(|query| {
-                    crate::point_get_plan::static_global_index_point_lookup(query, &source, ctx)
-                }),
+            ctx.static_partition_prune(),
         );
         builder.set_dynamic_prune_fallback(&prune_fallback);
         builder.on_delete_root = self.on_delete_root;
@@ -797,7 +791,7 @@ pub fn build_logical_plan(
     building_view: Option<(&str, &str)>,
 ) -> Result<(LogicalPlan, Option<LogicalPlan>, u64, Vec<VisitInfo>, Vec<(String, tidb_model::TableMode)>), PlanError> {
     let ctx = parts.ctx;
-    parts.build(Some(query), building_view, |builder| {
+    parts.build(building_view, |builder| {
         // The statement's AST, borrowed: Go's builder reads the node in place.
         let node = tidb_resolve::NodeW::new(query);
         // Go `PlanBuilder.Build`: SQL_CALC_FOUND_ROWS in views created before
