@@ -151,7 +151,7 @@ require (
 	golang.org/x/time v0.14.0
 	golang.org/x/tools v0.45.0
 	google.golang.org/api v0.230.0
-	google.golang.org/grpc v1.82.0
+	google.golang.org/grpc v1.82.1
 	gopkg.in/yaml.v2 v2.4.0
 	gorm.io/driver/mysql v1.5.7
 	gorm.io/gorm v1.25.12
