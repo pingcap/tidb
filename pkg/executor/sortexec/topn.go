@@ -17,6 +17,7 @@ package sortexec
 import (
 	"container/heap"
 	"context"
+	"math"
 	"math/rand"
 	"slices"
 	"sync"
@@ -469,7 +470,9 @@ func (e *TopNExec) findEndIdx(chk *chunk.Chunk) (int, error) {
 	idx := 0
 	rowCnt := chk.NumRows()
 	savedRowCount := e.chkHeap.rowChunks.Len()
-	totalLimit := int(e.chkHeap.totalLimit)
+	// totalLimit can be larger than math.MaxInt (e.g. LIMIT 18446744073709551615),
+	// saturate it rather than let the conversion wrap around to a negative number.
+	totalLimit := int(min(e.chkHeap.totalLimit, uint64(math.MaxInt)))
 
 	totalRecvRowCnt := savedRowCount + rowCnt
 	if totalRecvRowCnt <= totalLimit {
@@ -710,7 +713,7 @@ func (e *TopNExec) executeRankTopN() {
 	slices.SortFunc(e.chkHeap.rowPtrs, e.chkHeap.keyColumnsCompare)
 
 	rowCount := len(e.chkHeap.rowPtrs)
-	for ; e.chkHeap.idx < int(e.chkHeap.totalLimit) && e.chkHeap.idx < rowCount; e.chkHeap.idx++ {
+	for ; uint64(e.chkHeap.idx) < e.chkHeap.totalLimit && e.chkHeap.idx < rowCount; e.chkHeap.idx++ {
 		e.resultChannel <- rowWithError{row: e.chkHeap.rowChunks.GetRow(e.chkHeap.rowPtrs[e.chkHeap.idx])}
 	}
 }
