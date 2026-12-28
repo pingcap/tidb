@@ -52,7 +52,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut plan = Set::default();
         for vars in &set.variables {
             if vars.is_global || vars.is_instance {
-                self.append_dynamic_visit(
+                self.append_dynamic_visit_info(
                     &["SYSTEM_VARIABLES_ADMIN"],
                     false,
                     VisitAuthError::SpecificAccessDenied {
@@ -64,7 +64,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             if tidb_sem_compat::is_enabled()
                 && tidb_sem_compat::is_invisible_sys_var(&var_name)
             {
-                self.append_dynamic_visit(
+                self.append_dynamic_visit_info(
                     &["RESTRICTED_VARIABLES_ADMIN"],
                     false,
                     VisitAuthError::SpecificAccessDenied {

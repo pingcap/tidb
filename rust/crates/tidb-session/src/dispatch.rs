@@ -2316,6 +2316,7 @@ impl Session {
         binding: Option<&tidb_planner::optimize::SqlBinding>,
         warnings_start: usize,
     ) -> Result<(CompiledDml, tidb_sessionctx::StmtContext), DriverError> {
+        use tidb_planner::dml_optimize::DmlWrite;
         let current_db = self.statement_db();
         let ctx = self.dml_stmt_ctx(&stmt)?;
         let Stmt::Dml(dml) = &stmt else {
@@ -2333,12 +2334,12 @@ impl Session {
             }
             DmlStmt::Update(update) => self
                 .with_catalog_retrieving(&ctx, |catalog| {
-                    tidb_executor::driver::compile_update_plan(update, catalog, &current_db, &ctx)
+                    tidb_executor::driver::compile_dml_plan(DmlWrite::Update(update), catalog, &current_db, &ctx)
                 })
                 .map(CompiledDmlPlan::Update),
             DmlStmt::Delete(delete) => self
                 .with_catalog_retrieving(&ctx, |catalog| {
-                    tidb_executor::driver::compile_delete_plan(delete, catalog, &current_db, &ctx)
+                    tidb_executor::driver::compile_dml_plan(DmlWrite::Delete(delete), catalog, &current_db, &ctx)
                 })
                 .map(CompiledDmlPlan::Delete),
             _ => unreachable!("a compiled DML statement"),

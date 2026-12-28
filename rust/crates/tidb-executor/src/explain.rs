@@ -31,6 +31,7 @@ use tidb_planner_core_operator_physicalop::PhysicalPlan;
 
 use tidb_planner::find_best_task::coster::Ver2Coster;
 
+use tidb_planner::dml_optimize::DmlWrite;
 use crate::driver::{run_delete_stmt_with_physical, run_insert_stmt_with_physical_and_visits, run_update_stmt_with_physical, DriverError};
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_sessionctx::explain_format::ExplainFormat;
@@ -1205,70 +1206,31 @@ pub fn explain_analyze_insert_stmt(
     })
 }
 
-/// Plans an `UPDATE` and reports the plan as EXPLAIN rows, executing nothing.
-/// `Update_N`'s one child is the read the driver performs to find the rows to
-/// update, with a `Selection` above it for the rest of the `WHERE`.
-pub fn explain_update_stmt(
-    update: &tidb_ast::UpdateStmt,
+/// Plans an UPDATE or DELETE and reports the plan as EXPLAIN rows, executing
+/// nothing: the root's one child is the read that finds the rows to write.
+pub fn explain_dml_stmt(
+    write: DmlWrite<'_>,
     catalog: &mut SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
 ) -> Result<ExplainRows, DriverError> {
-    if let Some((physical, scalar_subqueries)) = crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Update(update),
-        catalog,
-        current_db,
-        ctx,
-    )? {
-        return render_built_plan(ctx, &physical, catalog, format, &scalar_subqueries);
-    }
-    let source = crate::driver::update_source_query(update).ok_or_else(|| {
-        DriverError::unsupported("UPDATE has no single-table source")
-    })?;
-    let fk_spec = crate::driver::build_tbl_2_update_columns(update, current_db)?;
-    let (physical, scalar_subqueries) = crate::driver::physical_dml_plan_and_scalar_subqueries(&crate::driver::planner_bridge::driver_hooks(catalog), "Update",
-        Some(&source),
-        crate::driver::MultiDmlRef::Update(update),
-        catalog,
-        current_db,
-        ctx,
-        &fk_spec,
-    )?;
+    let (physical, scalar_subqueries) = optimize_dml(write, catalog, current_db, ctx)?;
     render_built_plan(ctx, &physical, catalog, format, &scalar_subqueries)
 }
 
-/// Plans a `DELETE` and reports the plan as EXPLAIN rows, executing nothing.
-/// See [`explain_update_stmt`]: `Delete_N`'s child is the same read plan.
-pub fn explain_delete_stmt(
-    delete: &tidb_ast::DeleteStmt,
-    catalog: &mut SessionExtendedInfoSchema,
+fn optimize_dml(
+    write: DmlWrite<'_>,
+    catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
-    format: ExplainFormat,
-) -> Result<ExplainRows, DriverError> {
-    if let Some((physical, scalar_subqueries)) = crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Delete(delete),
-        catalog,
-        current_db,
-        ctx,
-    )? {
-        return render_built_plan(ctx, &physical, catalog, format, &scalar_subqueries);
-    }
-    let source = crate::driver::delete_source_query(delete).ok_or_else(|| {
-        DriverError::unsupported("DELETE has no single-table source")
-    })?;
-    let fk_spec = crate::driver::fk_spec_for_delete(delete, current_db)?;
-    let (physical, scalar_subqueries) = crate::driver::physical_dml_plan_and_scalar_subqueries(&crate::driver::planner_bridge::driver_hooks(catalog), "Delete",
-        Some(&source),
-        crate::driver::MultiDmlRef::Delete(delete),
-        catalog,
-        current_db,
-        ctx,
-        &fk_spec,
-    )?;
-    render_built_plan(ctx, &physical, catalog, format, &scalar_subqueries)
+) -> Result<(PhysicalPlan, Vec<std::sync::Arc<tidb_planner::optimize::ScalarSubqueryPlan>>), DriverError> {
+    let hooks = crate::driver::planner_bridge::driver_hooks(catalog);
+    let visits = tidb_planner::optimize::BuildVisits::Check;
+    tidb_planner::dml_optimize::optimize(&hooks, write, catalog, current_db, ctx, visits)
 }
 
-/// `EXPLAIN ANALYZE <update>`: unlike [`explain_update_stmt`], this really
+/// `EXPLAIN ANALYZE <update>`: unlike [`explain_dml_stmt`], this really
 /// runs the `UPDATE` (captured: the table's rows change afterward, both for a
 /// primary-key `WHERE` and an ordinary-column one). The read child's
 /// `actRows` come off that same run: the read node's is the number of records
@@ -1290,26 +1252,7 @@ pub fn explain_analyze_update_stmt(
         // A plan the plan cache has: its expressions are the statement's.
         Some(physical) => (physical, Vec::new()),
         None => {
-            let (physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Update(update),
-                catalog,
-                current_db,
-                ctx,
-            )? {
-                Some(planned) => planned,
-                None => {
-                    let source = crate::driver::update_source_query(update).ok_or_else(|| {
-                        DriverError::unsupported("UPDATE has no single-table source")
-                    })?;
-                    crate::driver::physical_dml_plan_and_scalar_subqueries(&crate::driver::planner_bridge::driver_hooks(catalog), "Update",
-                        Some(&source),
-                        crate::driver::MultiDmlRef::Update(update),
-                        catalog,
-                        current_db,
-                        ctx,
-                        &crate::driver::build_tbl_2_update_columns(update, current_db)?,
-                    )?
-                }
-            };
+            let (physical, scalar_subqueries) = optimize_dml(DmlWrite::Update(update), catalog, current_db, ctx)?;
             (std::sync::Arc::new(physical), scalar_subqueries)
         }
     };
@@ -1348,26 +1291,7 @@ pub fn explain_analyze_delete_stmt(
         // A plan the plan cache has: its expressions are the statement's.
         Some(physical) => (physical, Vec::new()),
         None => {
-            let (physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Delete(delete),
-                catalog,
-                current_db,
-                ctx,
-            )? {
-                Some(planned) => planned,
-                None => {
-                    let source = crate::driver::delete_source_query(delete).ok_or_else(|| {
-                        DriverError::unsupported("DELETE has no single-table source")
-                    })?;
-                    crate::driver::physical_dml_plan_and_scalar_subqueries(&crate::driver::planner_bridge::driver_hooks(catalog), "Delete",
-                        Some(&source),
-                        crate::driver::MultiDmlRef::Delete(delete),
-                        catalog,
-                        current_db,
-                        ctx,
-                        &crate::driver::fk_spec_for_delete(delete, current_db)?,
-                    )?
-                }
-            };
+            let (physical, scalar_subqueries) = optimize_dml(DmlWrite::Delete(delete), catalog, current_db, ctx)?;
             (std::sync::Arc::new(physical), scalar_subqueries)
         }
     };
@@ -1445,24 +1369,21 @@ pub(crate) fn prepare_plan_for_explain(
 
 /// Go `buildExplain`'s `b.build(v.TargetPlan)` for a plain EXPLAIN: the
 /// executor tree is built (its checks and side effects happen) and dropped
-/// unopened. A DML root's own executor is the write the session drives; its
-/// source plan is what is built here.
+/// unopened. A DML root's own executor is the write the session drives: its
+/// source plan is built here, and an UPDATE's assignments are checked.
 pub(crate) fn build_for_explain(
     plan: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<(), DriverError> {
-    let target = match plan {
-        PhysicalPlan::Dml(root) => {
-            crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
-            match root.select_plan.as_ref() {
-                Some(select) => select,
-                None => return Ok(()),
-            }
-        }
-        _ => plan,
+    let PhysicalPlan::Dml(root) = plan else {
+        return ExecutorBuilder::new(catalog, ctx).build(plan).map(drop);
     };
-    ExecutorBuilder::new(catalog, ctx).build(target).map(drop)
+    crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
+    if let Some(select) = &root.select_plan {
+        ExecutorBuilder::new(catalog, ctx).build(select).map(drop)?;
+    }
+    crate::update::check_for_explain(root, catalog)
 }
 
 /// Builds and drains the target of `EXPLAIN ANALYZE` through the same

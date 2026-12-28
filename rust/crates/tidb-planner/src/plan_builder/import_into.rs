@@ -4,7 +4,7 @@ use tidb_model::TableInfoHolder;
 use super::{
     PlanBuilder,
     insert_values::InsertTarget,
-    visit_info::{VisitAuthError, VisitInfo},
+    visit_info::VisitAuthError,
 };
 use crate::common_plans::{ImportInto, LoadDataOpt, Plan};
 use std::collections::BTreeMap;
@@ -80,31 +80,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             (tidb_mysql::DeletePriv, "DELETE"),
             (tidb_mysql::AlterPriv, "ALTER"),
         ] {
-            self.visit_info.push(VisitInfo {
-                privilege,
-                database: tidb_ast::lower_name(database),
-                table: tidb_ast::lower_name(name),
-                column: tidb_ast::Name::default(),
-                error: VisitAuthError::TableAccessDenied {
-                    command,
-                    table: name.into(),
-                },
-                dynamic_privs: Vec::new(),
-                dynamic_with_grant: false,
-                alter_writable: false,
-            });
+            let error = VisitAuthError::TableAccessDenied { command, table: name.into() };
+            self.append_visit_info(privilege, tidb_ast::lower_name(database), tidb_ast::lower_name(name), error);
         }
         if local {
-            self.visit_info.push(VisitInfo {
-                privilege: tidb_mysql::FilePriv,
-                database: tidb_ast::Name::default(),
-                table: tidb_ast::Name::default(),
-                column: tidb_ast::Name::default(),
-                error: VisitAuthError::SpecificAccessDenied { privilege: "FILE" },
-                dynamic_privs: Vec::new(),
-                dynamic_with_grant: false,
-                alter_writable: false,
-            });
+            self.append_visit_info(tidb_mysql::FilePriv, "", "", VisitAuthError::SpecificAccessDenied { privilege: "FILE" });
         }
         if self
             .source

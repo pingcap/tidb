@@ -1638,16 +1638,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             self.visit_info.extend(body_visit_info);
         }
         if self.in_explain_stmt {
-            self.visit_info.push(super::visit_info::VisitInfo {
-                privilege: tidb_mysql::ShowViewPriv,
-                database: db_lower.into(),
-                table: view_lower.into(),
-                column: tidb_ast::Name::default(),
-                error: super::visit_info::VisitAuthError::ViewNoExplain,
-                dynamic_privs: Vec::new(),
-                dynamic_with_grant: false,
-                alter_writable: false,
-            });
+            let error = super::visit_info::VisitAuthError::ViewNoExplain;
+            self.append_visit_info(tidb_mysql::ShowViewPriv, db_lower, view_lower, error);
         }
         if let Some(alias) = alias.filter(|alias| !alias.is_empty()) {
             let mut names = plan.output_names().to_vec();

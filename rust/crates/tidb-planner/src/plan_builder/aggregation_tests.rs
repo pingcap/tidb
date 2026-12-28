@@ -35,7 +35,10 @@ use super::marker::{MarkerKind, PlanMarker};
 use super::{PlanBuilder, ProjectionField};
 use tidb_planner_core_base::ColumnIdAllocator;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
-use tidb_planner_core_base::PlanIdAllocator;
+use tidb_planner_core_base::{PlanError, PlanIdAllocator};
+use tidb_planner_core_operator_physicalop::{
+    BasePhysicalPlan, FkTriggerKind, FkTriggerNode, PhysicalDmlRoot, PhysicalPlan, PhysicalTableDual, PlanBox,
+};
 
 // ***** the catalogue *****
 
@@ -1137,12 +1140,75 @@ fn aggregation_build_initializes_declared_index_keys_before_statistics() {
     assert!(seen);
 }
 
-fn delete_target(visible: &str) -> super::delete_pruning::DeleteTarget {
-    super::delete_pruning::DeleteTarget {
-        database: "test".to_owned(),
-        table: "t".to_owned(),
-        visible: visible.to_owned(),
+fn parse_dml(sql: &str) -> tidb_ast::DmlStmt {
+    match tidb_parser::parse(sql).expect("the statement parses") {
+        Stmt::Dml(dml) => (*dml).clone(),
+        other => panic!("not a DML statement: {other:?}"),
     }
+}
+
+/// A `DoOptimize` that keeps the read's schema alone.
+fn optimized_read(plan: &LogicalPlan) -> PhysicalPlan {
+    let mut base = BasePhysicalPlan::new(&PlanIdAllocator::new(), "Read", 0);
+    base.base.set_schema(plan.schema().cloned());
+    PhysicalPlan::TableDual(PlanBox::new(PhysicalTableDual { base, row_count: 0 }))
+}
+
+/// What the builder makes of an UPDATE or DELETE, and its visit infos.
+/// `has_fk` gives the statement a foreign key.
+fn build_dml(
+    harness: &Harness,
+    sql: &str,
+    allow_write_row_id: bool,
+    has_fk: bool,
+) -> Result<(PlanBox<PhysicalDmlRoot>, Vec<super::visit_info::VisitInfo>), PlanError> {
+    let trigger = || FkTriggerNode {
+        id: 0,
+        operator: "Foreign_Key_Check",
+        access: String::new(),
+        info: String::new(),
+        kind: FkTriggerKind::ParentCheck,
+        child_database: String::new(),
+        child_table: String::new(),
+        parent_database: String::new(),
+        parent_table: String::new(),
+        child_offsets: Vec::new(),
+        parent_offsets: Vec::new(),
+        lookup_index: None,
+        fk_string: String::new(),
+        idx_is_primary_key: false,
+        idx_is_exclusive: false,
+        cascade_plans: Vec::new(),
+    };
+    let fk_triggers = || has_fk.then(trigger).into_iter().collect::<Vec<_>>();
+    let default = |_: &str, _: &str, _: &str| {
+        Ok(Expression::Constant(tidb_expr::constant::Constant::new(
+            tidb_datatype::Datum::Int(7),
+            FieldType::new(FieldTypeCode::LongLong),
+        )))
+    };
+    let mut builder = harness.builder().with_default_evaluator(&default);
+    let plan = match parse_dml(sql) {
+        tidb_ast::DmlStmt::Update(update) => builder.build_update(
+            &update,
+            allow_write_row_id,
+            false,
+            |_, plan, _, _| Ok(optimized_read(&plan)),
+            |_, _| Ok(fk_triggers()),
+        ),
+        tidb_ast::DmlStmt::Delete(delete) => {
+            builder.build_delete(&delete, false, |_, plan, _| Ok(optimized_read(&plan)), |_| Ok(fk_triggers()))
+        }
+        other => panic!("not an UPDATE or DELETE: {other:?}"),
+    }?;
+    let PhysicalPlan::Dml(root) = plan else {
+        panic!("not a DML plan");
+    };
+    Ok((root, builder.visit_info))
+}
+
+fn read_width(root: &PhysicalDmlRoot) -> usize {
+    root.select_plan.as_ref().and_then(PhysicalPlan::schema).expect("the read has a schema").columns.len()
 }
 
 /// Where a written table's columns and the first column of its handle sit in
@@ -1158,46 +1224,39 @@ fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
     // handle's and the indexes' columns, so `c` leaves the read of
     // `t(a BIGINT PRIMARY KEY, b BIGINT, c BIGINT, KEY idx_b (b))`.
     let build_delete = |harness: &Harness, sql: &str, has_fk: bool| {
-        let mut builder = harness.builder();
-        let visible = if sql.contains(" AS x") { "x" } else { "t" };
-        builder.delete_targets = Some(super::delete_pruning::DeleteTargets { targets: vec![delete_target(visible)], has_fk });
-        builder.allocate_delete_root = true;
-        let select = parse_select(sql);
-        let (plan, _) = builder
-            .build_dml_source(&select, false)
+        let (root, _) = build_dml(harness, sql, false, has_fk)
             .unwrap_or_else(|error| panic!("{sql} should build: {}", error.message()));
-        let width = plan.schema().map(|schema| schema.columns.len());
-        let col_pos = &builder.tbl_col_pos_infos[0].col_pos;
+        let col_pos = &root.tbl_col_pos_infos[0].col_pos;
         assert_eq!(col_pos.start, 0);
-        (col_pos.kept.as_deref().map(|kept| (kept.to_vec(), col_pos.handle_cols.get_col(0).index)), width)
+        (col_pos.kept.as_deref().map(|kept| (kept.to_vec(), col_pos.handle_cols.get_col(0).index)), read_width(&root))
     };
     let harness = Harness::new();
     assert_eq!(
-        build_delete(&harness, "SELECT * FROM t WHERE b = 1", false),
-        (Some((vec![0, 1], 0)), Some(2))
+        build_delete(&harness, "DELETE FROM t WHERE b = 1", false),
+        (Some((vec![0, 1], 0)), 2)
     );
     // The alias is the name the kept columns are matched under.
     assert_eq!(
-        build_delete(&harness, "SELECT * FROM t AS x WHERE b = 1", false),
-        (Some((vec![0, 1], 0)), Some(2))
+        build_delete(&harness, "DELETE FROM t AS x WHERE b = 1", false),
+        (Some((vec![0, 1], 0)), 2)
     );
     // A foreign key referencing the table declines the pruning.
     assert_eq!(
-        build_delete(&harness, "SELECT * FROM t", true),
-        (None, Some(3))
+        build_delete(&harness, "DELETE FROM t", true),
+        (None, 3)
     );
     // A partitioned table and a partial index decline it too.
     let mut partitioned = Harness::new();
     partitioned.catalog.tables[0].set_is_partitioned(true);
     assert_eq!(
-        build_delete(&partitioned, "SELECT * FROM t", false),
-        (None, Some(3))
+        build_delete(&partitioned, "DELETE FROM t", false),
+        (None, 3)
     );
     let partial = Harness::new();
     partial.catalog.tables[0].table_indices()[0].write().condition_expr_string = "`c` > 0".to_owned();
     assert_eq!(
-        build_delete(&partial, "SELECT * FROM t", false),
-        (None, Some(3))
+        build_delete(&partial, "DELETE FROM t", false),
+        (None, 3)
     );
     // Go `hasMLog`: a table whose DML writes a materialized view log keeps
     // its whole row, which the log's tracked columns are read from.
@@ -1205,8 +1264,8 @@ fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
     logged.catalog.tables[0].table_info.as_ref().expect("the harness table has its TableInfo").write().materialized_view_base =
         Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewBaseInfo { mlog_id: 9, ..Default::default() }));
     assert_eq!(
-        build_delete(&logged, "SELECT * FROM t", false),
-        (None, Some(3))
+        build_delete(&logged, "DELETE FROM t", false),
+        (None, 3)
     );
     // A heap table (no integer primary key, no common handle) also reads
     // `_tidb_rowid`.
@@ -1217,8 +1276,8 @@ fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
         .write()
         .and_flag(!u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
     assert_eq!(
-        build_delete(&heap, "SELECT * FROM t", false),
-        (Some((vec![1], 1)), Some(2))
+        build_delete(&heap, "DELETE FROM t", false),
+        (Some((vec![1], 1)), 2)
     );
 }
 
@@ -1228,35 +1287,25 @@ fn multi_table_delete_lays_out_each_target_in_the_pruned_read() {
     // target keeps the handle's and the indexes' columns while the other
     // sources are read whole, and each target's `TblColPosInfo` says where
     // its columns and handle sit in a row of the pruned read.
-    use super::delete_pruning::{DeleteTarget, DeleteTargets};
-    let target = delete_target;
-    let build = |targets: Vec<DeleteTarget>, has_fk: bool| {
-        let harness = Harness::new();
-        let mut builder = harness.builder();
-        builder.delete_targets = Some(DeleteTargets { targets, has_fk });
-        builder.allocate_delete_root = true;
-        let select = parse_select("SELECT * FROM t AS t1, t AS t2");
-        let (plan, _) = builder
-            .build_dml_source(&select, false)
+    let build = |targets: &str, has_fk: bool| {
+        let sql = format!("DELETE {targets} FROM t AS t1, t AS t2");
+        let (root, _) = build_dml(&Harness::new(), &sql, false, has_fk)
             .unwrap_or_else(|error| panic!("should build: {}", error.message()));
-        (
-            plan.schema().map(|schema| schema.columns.len()),
-            builder.tbl_col_pos_infos,
-        )
+        (read_width(&root), root.tbl_col_pos_infos.clone())
     };
     // One target: t1 loses `c`, t2 is read whole.
-    let (width, tables) = build(vec![target("t1")], false);
-    assert_eq!(width, Some(5));
+    let (width, tables) = build("t1", false);
+    assert_eq!(width, 5);
     assert_eq!(tables.len(), 1);
     assert_eq!(tables[0].table, "t");
     assert_eq!(layout(&tables[0]), (0..2, 0, Some(&[0, 1][..])));
     // Both targets are pruned and the second starts after the first.
-    let (width, tables) = build(vec![target("t1"), target("t2")], false);
-    assert_eq!(width, Some(4));
+    let (width, tables) = build("t1, t2", false);
+    assert_eq!(width, 4);
     assert_eq!(layout(&tables[1]), (2..4, 2, Some(&[0, 1][..])));
     // A foreign key anywhere declines every pruning.
-    let (width, tables) = build(vec![target("t1"), target("t2")], true);
-    assert_eq!(width, Some(6));
+    let (width, tables) = build("t1, t2", true);
+    assert_eq!(width, 6);
     assert_eq!(layout(&tables[1]), (3..6, 3, None));
 }
 
@@ -1265,69 +1314,55 @@ fn update_lowers_every_assignment_over_the_read_not_only_those_with_subqueries()
     // Go `buildUpdateLists` rewrites each SET expression against the frozen
     // UPDATE input, so `SET b = c + 1` is a planner expression over the read's
     // row as every other SET expression is, after the read is built.
-    let harness = Harness::new();
-    let statement = tidb_parser::parse("UPDATE t SET c = c + 1, b = b * 2 WHERE a = 1").expect("the UPDATE parses");
-    let Stmt::Dml(dml) = statement else {
-        panic!("not a DML statement");
-    };
-    let tidb_ast::DmlStmt::Update(update) = (*dml).clone() else {
-        panic!("not an UPDATE");
-    };
-    let mut builder = harness.builder();
-    let select = parse_select("SELECT * FROM t WHERE a = 1");
-    let (plan, expressions, _) = builder
-        .build_update_dml_source(&select, &update, false, false)
+    let (root, _) = build_dml(&Harness::new(), "UPDATE t SET c = c + 1, b = b * 2 WHERE a = 1", false, false)
         .unwrap_or_else(|error| panic!("should build: {}", error.message()));
-    assert_eq!(builder.update_assigns.iter().map(|item| item.column).collect::<Vec<_>>(), vec![2, 1]);
+    assert_eq!(root.update_assigns.iter().map(|item| item.column).collect::<Vec<_>>(), vec![2, 1]);
+    let expressions = &root.update_expressions;
     assert_eq!(expressions.len(), 2);
     let plain = expressions[0].as_ref().expect("a plain assignment is lowered");
     let columns = tidb_expr::simple_expr::extract_columns(plain);
     assert_eq!(columns.len(), 1, "`c + 1` reads one column");
-    assert_eq!(
-        columns[0].unique_id,
-        plan.schema().unwrap().columns[2].unique_id,
-        "`c + 1` reads the read's `c`"
-    );
+    assert_eq!(columns[0].index, 2, "`c + 1` reads the read's `c`");
     assert!(expressions[1].is_some());
 }
 
 #[test]
-fn fast_point_update_ordered_list_rewrites_over_the_point_schema() {
+fn build_ordered_list_rewrites_over_the_point_plan() {
     // Go `buildOrderedList`: each SET value is rewritten over the point plan's
-    // own schema (the table's columns in order) and cast to its target column;
-    // a generated column's own DEFAULT has no expression.
+    // own schema (the table's columns in order) and cast to its target column,
+    // a bare DEFAULT is the assigned column's. The point plan names no
+    // `_tidb_rowid`, assigned or read.
     let harness = Harness::new();
-    let select = parse_select("SELECT * FROM t");
-    let table_ref = match &select.from.as_ref().expect("a FROM").left {
-        tidb_ast::JoinNode::Table(table_ref) => table_ref.clone(),
-        other => panic!("unexpected source {other:?}"),
+    let (plan, _) = harness.builder().build_select(&parse_select("SELECT * FROM t")).unwrap();
+    let mut schema = plan.schema().unwrap().clone();
+    let mut names = plan.output_names().to_vec();
+    let mut row_id = schema.columns[0].clone();
+    row_id.id = tidb_model::column::EXTRA_HANDLE_ID;
+    schema.columns.push(row_id);
+    let mut name = names[0].clone();
+    name.names.column = tidb_datatype::IdentifierMetadata::new(tidb_model::column::EXTRA_HANDLE_NAME);
+    names.push(name);
+    let default = |_: &str, _: &str, column: &str| {
+        assert_eq!(column, "c");
+        Ok(Expression::Constant(tidb_expr::constant::Constant::new(
+            tidb_datatype::Datum::Int(7),
+            FieldType::new(FieldTypeCode::LongLong),
+        )))
     };
-    let mut reader = harness.builder();
-    let (plan, _) = reader.build_select(&select).unwrap();
-    let schema = plan.schema().unwrap().clone();
-    let value = |sql: &str| {
-        let select = parse_select(&format!("SELECT {sql}"));
-        match select.fields.iter().next() {
-            Some(tidb_ast::SelectField::Expr { expr, .. }) => expr.clone(),
-            other => panic!("unexpected field {other:?}"),
-        }
+    let build = |sql: &str| {
+        let tidb_ast::DmlStmt::Update(update) = parse_dml(sql) else {
+            panic!("not an UPDATE");
+        };
+        harness.builder().with_default_evaluator(&default).build_ordered_list(&schema, &names, &update.assignments)
     };
-    let builder = harness.builder();
-    let list = builder
-        .build_point_ordered_list(
-            &table_ref,
-            &schema,
-            &[
-                (tidb_ast::name_path(["b"]), Some(value("c + 1"))),
-                (tidb_ast::name_path(["B"]), None),
-            ],
-        )
-        .unwrap_or_else(|error| panic!("should build: {}", error.message()));
-    assert_eq!(list.len(), 2);
-    let columns = tidb_expr::simple_expr::extract_columns(list[0].as_ref().unwrap());
-    assert_eq!(columns.len(), 1);
-    assert_eq!(columns[0].unique_id, schema.columns[2].unique_id);
-    assert!(list[1].is_none());
+    let (assigns, expressions) = build("UPDATE t SET B = c + 1, c = DEFAULT").unwrap();
+    assert_eq!(assigns.iter().map(|assign| (assign.column, assign.expr)).collect::<Vec<_>>(), vec![(1, 0), (2, 1)]);
+    let columns = tidb_expr::simple_expr::extract_columns(expressions[0].as_ref().unwrap());
+    assert_eq!(columns.iter().map(|column| column.index).collect::<Vec<_>>(), vec![2]);
+    assert!(expressions[1].is_some());
+    assert!(build("UPDATE t SET nope = 1").is_none());
+    assert!(build("UPDATE t SET _tidb_rowid = 1").is_none());
+    assert!(build("UPDATE t SET b = _tidb_rowid").is_none());
 }
 
 #[test]
@@ -1346,7 +1381,7 @@ fn multi_table_delete_targets_resolve_as_collect_table_name_does() {
         };
         harness.builder().resolve_delete_targets(delete)
     };
-    let names = |targets: Vec<super::delete_pruning::DeleteTarget>| {
+    let names = |targets: Vec<super::delete::DeleteTarget>| {
         targets
             .into_iter()
             .map(|target| (target.database, target.table, target.visible))
@@ -1384,23 +1419,11 @@ fn update_set_columns_resolve_to_the_updatable_base_tables() {
     // names and its source must be a base table of the outer FROM.
     let harness = Harness::new();
     let resolve = |sql: &str| {
-        let statement = tidb_parser::parse(sql).expect("the UPDATE parses");
-        let Stmt::Dml(dml) = statement else {
-            panic!("not a DML statement");
-        };
-        let tidb_ast::DmlStmt::Update(update) = &*dml else {
-            panic!("not an UPDATE");
-        };
-        harness.builder().resolve_update_targets(update)
+        let (root, _) = build_dml(&harness, sql, false, false)?;
+        Ok::<_, PlanError>(root.update_assigns.iter().map(|assign| (assign.table, assign.column)).collect::<Vec<_>>())
     };
     let targets = resolve("UPDATE t AS x, t AS y SET x.b = 1, y.c = 2, x.b = 3").unwrap();
-    assert_eq!(
-        targets
-            .iter()
-            .map(|target| (target.database.as_str(), target.table.as_str(), target.column.as_str()))
-            .collect::<Vec<_>>(),
-        vec![("test", "t", "b"), ("test", "t", "c")]
-    );
+    assert_eq!(targets, vec![(0, 1), (1, 2), (0, 1)]);
     let error = resolve("UPDATE (SELECT * FROM t) AS d, t SET d.b = 1")
         .err()
         .expect("refused");
@@ -1426,37 +1449,17 @@ fn multi_table_update_keeps_updated_aliases_and_what_set_reads() {
     use tidb_planner_core_operator_physicalop::UpdateAssign;
     let harness = Harness::new();
     let build = |sql: &str| {
-        let statement = tidb_parser::parse(sql).expect("the UPDATE parses");
-        let Stmt::Dml(dml) = statement else {
-            panic!("not a DML statement");
-        };
-        let tidb_ast::DmlStmt::Update(update) = &*dml else {
-            panic!("not an UPDATE");
-        };
-        let tidb_ast::UpdateKind::Multi { from, .. } = &update.kind else {
-            panic!("not a multi-table UPDATE");
-        };
-        let select = super::dml_source::dml_source_select(
-            update.with.as_ref(),
-            &update.hints,
-            (**from).clone(),
-            update.where_clause.as_ref(),
-            &update.order_by,
-            update.limit.as_ref(),
-        );
-        let mut builder = harness.builder();
-        let (plan, expressions, _) =
-            builder.build_update_dml_source(&select, update, false, false)?;
-        Ok::<_, tidb_planner_core_base::PlanError>((
-            plan.schema().map(|schema| schema.columns.len()),
-            expressions.len(),
-            builder.tbl_col_pos_infos,
-            builder.update_assigns,
+        let (root, _) = build_dml(&harness, sql, false, false)?;
+        Ok::<_, PlanError>((
+            read_width(&root),
+            root.update_expressions.len(),
+            root.tbl_col_pos_infos.clone(),
+            root.update_assigns.clone(),
         ))
     };
     let (width, expressions, tables, assigns) =
         build("UPDATE t AS t1, t AS t2 SET t1.b = t2.c + 1").unwrap();
-    assert_eq!(width, Some(4), "t1 whole, plus t2.c");
+    assert_eq!(width, 4, "t1 whole, plus t2.c");
     assert_eq!(expressions, 1);
     assert_eq!(tables.len(), 1);
     assert_eq!(tables[0].visible(), "t1");
@@ -1471,7 +1474,7 @@ fn multi_table_update_keeps_updated_aliases_and_what_set_reads() {
     );
     let (width, _, tables, assigns) =
         build("UPDATE t AS t1, t AS t2 SET t2.b = 1, t1.c = 2").unwrap();
-    assert_eq!(width, Some(6));
+    assert_eq!(width, 6);
     assert_eq!(tables.len(), 2);
     assert_eq!(tables[0].visible(), "t1", "the read's order, not the SET order");
     assert_eq!(layout(&tables[1]), (3..6, 3, None));
@@ -1483,56 +1486,42 @@ fn multi_table_update_keeps_updated_aliases_and_what_set_reads() {
 
 #[test]
 fn write_visits_follow_the_targets_the_builder_resolved() {
-    // Go `buildUpdateLists` appends `UpdatePriv` per assignment's base table
-    // (no authErr); `buildDelete` appends `DeletePriv` per target with the
-    // `ErrTableaccessDenied` authErr; a CTE target is `ErrNonUpdatableTable`.
+    // Go `buildUpdateLists` appends `UpdatePriv` for an assignment's base
+    // table (no authErr) once its value is rewritten, so a later value's
+    // subquery is visited after it; `buildDelete` appends `DeletePriv` per
+    // target with the `ErrTableaccessDenied` authErr.
     use super::visit_info::VisitAuthError;
     let harness = Harness::new();
-    let dml = |sql: &str| {
-        let statement = tidb_parser::parse(sql).expect("the statement parses");
-        let Stmt::Dml(dml) = statement else {
-            panic!("not a DML statement");
-        };
-        (*dml).clone()
+    let visits = |sql: &str| {
+        build_dml(&harness, sql, false, false)
+            .unwrap_or_else(|error| panic!("{sql} should build: {}", error.message()))
+            .1
     };
-    let tidb_ast::DmlStmt::Update(update) = dml("UPDATE t AS x, t AS y SET x.b = 1, y.c = 2") else {
-        panic!("not an UPDATE");
-    };
-    let visits = harness.builder().update_write_visits(&update).unwrap();
-    assert_eq!(visits.len(), 1, "both aliases are the one base table");
+    let privileges = |sql: &str| visits(sql).iter().map(|visit| visit.privilege).collect::<Vec<_>>();
+    use tidb_mysql::{DeletePriv, SelectPriv, UpdatePriv};
     assert_eq!(
-        (visits[0].database.as_str(), visits[0].table.as_str()),
-        ("test", "t")
+        privileges("UPDATE t AS x, t AS y SET x.b = 1, y.c = 2"),
+        vec![SelectPriv, SelectPriv, UpdatePriv],
+        "both aliases are the one base table"
     );
-    assert_eq!(visits[0].privilege, tidb_mysql::UpdatePriv);
-    assert_eq!(visits[0].error, VisitAuthError::None);
-
-    let tidb_ast::DmlStmt::Delete(delete) = dml("DELETE x FROM t AS x, t AS y WHERE x.a = y.a")
-    else {
-        panic!("not a DELETE");
-    };
-    let visits = harness.builder().delete_write_visits(&delete).unwrap();
-    assert_eq!(visits.len(), 1);
-    assert_eq!(visits[0].privilege, tidb_mysql::DeletePriv);
     assert_eq!(
-        visits[0].error,
-        VisitAuthError::TableAccessDenied {
-            command: "DELETE",
-            table: "t".into()
-        }
+        privileges("UPDATE t SET b = 1, c = (SELECT x.b FROM t AS x WHERE x.a = t.a)"),
+        vec![SelectPriv, UpdatePriv, SelectPriv]
     );
+    let update = visits("UPDATE t SET b = 1");
+    assert_eq!((update[1].database.as_str(), update[1].table.as_str()), ("test", "t"));
+    assert_eq!(update[1].error, VisitAuthError::None);
 
-    let tidb_ast::DmlStmt::Delete(delete) = dml("DELETE FROM t WHERE a = 1") else {
-        panic!("not a DELETE");
-    };
-    let visits = harness.builder().delete_write_visits(&delete).unwrap();
-    assert_eq!(visits.len(), 1);
-    assert_eq!(visits[0].table, "t");
+    let delete = visits("DELETE x FROM t AS x, t AS y WHERE x.a = y.a");
+    assert_eq!(delete.len(), 3);
+    assert_eq!(delete[2].privilege, DeletePriv);
+    assert_eq!(delete[2].error, VisitAuthError::TableAccessDenied { command: "DELETE", table: "t".into() });
+    // "Only an unqualified single-table delete can omit SELECT privileges."
+    assert_eq!(privileges("DELETE FROM t"), vec![DeletePriv]);
+    assert_eq!(privileges("DELETE t FROM t"), vec![DeletePriv]);
+    assert_eq!(privileges("DELETE FROM t WHERE a = 1"), vec![SelectPriv, DeletePriv]);
 
-    let tidb_ast::DmlStmt::Delete(delete) = dml("WITH c AS (SELECT 1) DELETE FROM c") else {
-        panic!("not a DELETE");
-    };
-    let error = harness.builder().delete_write_visits(&delete).err().unwrap();
+    let error = build_dml(&harness, "WITH c AS (SELECT 1) DELETE FROM c", false, false).err().unwrap();
     assert_eq!(error.message(), "The target table c of the DELETE is not updatable");
 }
 
@@ -1670,39 +1659,29 @@ fn single_table_update_assignments_resolve_to_table_columns() {
     // Go `buildUpdateLists`: each SET item is found among the table's names
     // (an alias replaces the table name as the only qualifier), a bare DEFAULT
     // names its own column, and a generated column accepts only DEFAULT.
-    let parse = |sql: &str| {
-        let statement = tidb_parser::parse(sql).expect("the UPDATE parses");
-        let Stmt::Dml(dml) = statement else {
-            panic!("not a DML statement");
-        };
-        let tidb_ast::DmlStmt::Update(update) = (*dml).clone() else {
-            panic!("not an UPDATE");
-        };
-        update
+    let resolve = |harness: &Harness, sql: &str, allow_write_row_id: bool| {
+        let (root, _) = build_dml(harness, sql, allow_write_row_id, false)?;
+        Ok::<_, PlanError>((
+            root.update_assigns.iter().map(|assign| assign.column).collect::<Vec<_>>(),
+            root.update_expressions.iter().map(Option::is_some).collect::<Vec<_>>(),
+        ))
     };
     let harness = Harness::new();
-    let resolve = |harness: &Harness, sql: &str| {
-        harness
-            .builder()
-            .resolve_single_update_assignments(&parse(sql), false)
-    };
-    let resolved = resolve(&harness, "UPDATE t SET c = DEFAULT, b = 1").unwrap();
-    assert_eq!(resolved.iter().map(|item| item.column).collect::<Vec<_>>(), vec![2, 1]);
-    assert!(matches!(
-        &resolved[0].value,
-        Some(tidb_ast::Expr::Default(Some(path))) if path == &vec!["c".to_owned()]
-    ));
-    assert!(resolve(&harness, "UPDATE t AS x SET x.b = 1").is_ok());
-    let error = resolve(&harness, "UPDATE t AS x SET t.b = 1").err().unwrap();
+    assert_eq!(resolve(&harness, "UPDATE t SET c = DEFAULT, b = 1", false).unwrap(), (vec![2, 1], vec![true, true]));
+    assert_eq!(resolve(&harness, "UPDATE t AS x SET x.b = 1", false).unwrap().0, vec![1]);
+    let error = resolve(&harness, "UPDATE t AS x SET t.b = 1", false).err().unwrap();
     assert_eq!(error.message(), "Unknown column 'b' in 'field list'");
-    let error = resolve(&harness, "UPDATE t SET nope = 1").err().unwrap();
+    let error = resolve(&harness, "UPDATE t SET nope = 1", false).err().unwrap();
     assert_eq!(error.message(), "Unknown column 'nope' in 'field list'");
 
     let generated = Harness::new();
     generated.catalog.tables[0].columns[2].info.write().generated_expr_string = "`a` + 1".to_owned();
-    let resolved = resolve(&generated, "UPDATE t SET c = DEFAULT").unwrap();
-    assert!(resolved[0].value.is_none(), "left to the generation expression");
-    let error = resolve(&generated, "UPDATE t SET c = 1").err().unwrap();
+    assert_eq!(
+        resolve(&generated, "UPDATE t SET c = DEFAULT", false).unwrap(),
+        (vec![2], vec![false]),
+        "left to the generation expression"
+    );
+    let error = resolve(&generated, "UPDATE t SET c = 1", false).err().unwrap();
     assert_eq!(
         error.message(),
         "The value specified for generated column 'c' in table 't' is not allowed."
@@ -1710,15 +1689,12 @@ fn single_table_update_assignments_resolve_to_table_columns() {
 
     let mut heap = Harness::new();
     heap.catalog.tables[0].set_pk_is_handle(false);
-    let error = resolve(&heap, "UPDATE t SET _tidb_rowid = 1").err().unwrap();
+    let error = resolve(&heap, "UPDATE t SET _tidb_rowid = 1", false).err().unwrap();
     assert_eq!(
         error.message(),
         "insert, update and replace statements for _tidb_rowid are not supported"
     );
-    assert!(heap
-        .builder()
-        .resolve_single_update_assignments(&parse("UPDATE t SET _tidb_rowid = 1"), true)
-        .is_ok());
+    assert!(resolve(&heap, "UPDATE t SET _tidb_rowid = 1", true).is_ok());
 }
 
 #[test]

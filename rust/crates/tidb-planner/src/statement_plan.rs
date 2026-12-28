@@ -18,7 +18,6 @@
 //! CREATE VIEW and a view's column types, INSERT, and the visit infos a
 //! discarded build collects.
 
-use tidb_planner_core_base::PlanTree;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -31,7 +30,7 @@ use tidb_sessionctx::StmtContext;
 
 use crate::catalog_ctx::statement_catalog;
 use crate::optimize::{
-    BuildVisits, BuilderParts, DiscardedSubquery, QueryBuild, ScalarSubqueryPlan,
+    BuildVisits, BuilderParts, DiscardedSubquery, ScalarSubqueryPlan,
     ScalarSubqueryRegistry, driver_error_to_plan, subquery_output_width,
 };
 use crate::optimizer::{optimize_built_logical, physical_plan_for_logical};
@@ -59,7 +58,6 @@ fn planner_physical_select(
         &ColumnIdAllocator::new(),
         &ScalarSubqueryRegistry::default(),
         BuildVisits::Discard,
-        QueryBuild::Statement,
     )
 }
 
@@ -88,7 +86,6 @@ pub fn planner_physical_query(
         &plan_ids,
         &column_ids,
         if use_plan_cache { BuildVisits::Cached } else { BuildVisits::Discard },
-        QueryBuild::Statement,
     )
 }
 
@@ -103,7 +100,6 @@ fn planner_physical_query_with_allocators(
     plan_ids: &PlanIdAllocator,
     column_ids: &ColumnIdAllocator,
     visits: BuildVisits<'_>,
-    build: QueryBuild,
 ) -> Result<(LogicalPlan, PhysicalPlan), tidb_planner_core_base::PlanError> {
     planner_physical_query_with_registry(
         hooks,
@@ -115,7 +111,6 @@ fn planner_physical_query_with_allocators(
         plan_ids,
         column_ids,
         visits,
-        build,
     )
     .map(|(logical, physical, _)| (logical, physical))
 }
@@ -134,7 +129,6 @@ pub fn planner_physical_query_with_registry(
     plan_ids: &PlanIdAllocator,
     column_ids: &ColumnIdAllocator,
     visits: BuildVisits<'_>,
-    build: QueryBuild,
 ) -> Result<
     (
         LogicalPlan,
@@ -155,7 +149,6 @@ pub fn planner_physical_query_with_registry(
         column_ids,
         &registry,
         visits,
-        build,
     )?;
     let registered = Rc::try_unwrap(registry)
         .map(RefCell::into_inner)
@@ -202,7 +195,6 @@ pub fn physical_select_plan_with_allocators(
         column_ids,
         &ScalarSubqueryRegistry::default(),
         BuildVisits::Discard,
-        QueryBuild::Statement,
     )
     .map(|(_, physical)| physical)
 }
@@ -247,7 +239,6 @@ pub fn physical_query_plan_with_scalar_subqueries(
         &plan_ids,
         &column_ids,
         visits,
-        QueryBuild::Statement,
     )
     .map(|(_, physical, registered)| (physical, registered))
 }
@@ -270,7 +261,6 @@ pub fn prepared_query_plan(
     let registry = ScalarSubqueryRegistry::default();
     let parts = BuilderParts {
         hooks,
-        on_delete_root: None,
         catalog,
         current_database,
         ctx,
@@ -298,7 +288,6 @@ pub fn optimize_query_stmt(
     let registry = ScalarSubqueryRegistry::default();
     let parts = BuilderParts {
         hooks,
-        on_delete_root: None,
         catalog,
         current_database,
         ctx,
@@ -330,11 +319,9 @@ pub fn planner_optimized_query_with_allocators(
     column_ids: &ColumnIdAllocator,
     registry: &ScalarSubqueryRegistry,
     visits: BuildVisits<'_>,
-    build: QueryBuild,
 ) -> Result<(LogicalPlan, PhysicalPlan), tidb_planner_core_base::PlanError> {
     let parts = BuilderParts {
         hooks,
-        on_delete_root: None,
         catalog,
         current_database,
         ctx,
@@ -344,7 +331,7 @@ pub fn planner_optimized_query_with_allocators(
         registry,
         session_ctx: None,
     };
-    crate::optimize::optimize_query(&parts, query, visits, build)
+    crate::optimize::optimize_query(&parts, query, visits)
 }
 
 /// Go `planner.Optimize` for a `ShowStmt`: `PlanBuilder.Build`'s
@@ -368,7 +355,6 @@ pub fn physical_show_plan(
     let registry = ScalarSubqueryRegistry::default();
     let parts = BuilderParts {
         hooks,
-        on_delete_root: None,
         catalog,
         current_database,
         ctx,
@@ -428,7 +414,6 @@ pub fn set_plan(
     let registry = ScalarSubqueryRegistry::default();
     let parts = BuilderParts {
         hooks,
-        on_delete_root: None,
         catalog,
         current_database,
         ctx,
@@ -462,7 +447,6 @@ pub fn rewrite_ast_expr_with_plan_ctx(
     let registry = ScalarSubqueryRegistry::default();
     let parts = BuilderParts {
         hooks,
-        on_delete_root: None,
         catalog,
         current_database,
         ctx,
@@ -496,7 +480,6 @@ pub fn statement_plan(
     let registry = ScalarSubqueryRegistry::default();
     let parts = BuilderParts {
         hooks,
-        on_delete_root: None,
         catalog,
         current_database,
         ctx,
@@ -552,7 +535,6 @@ pub fn import_query_plan(
     let registry = ScalarSubqueryRegistry::default();
     let parts = BuilderParts {
         hooks,
-        on_delete_root: None,
         catalog,
         current_database,
         ctx,
@@ -594,7 +576,6 @@ pub fn physical_admin_show_ddl_jobs_plan(
     let registry = ScalarSubqueryRegistry::default();
     let parts = BuilderParts {
         hooks,
-        on_delete_root: None,
         catalog,
         current_database,
         ctx,
@@ -638,7 +619,6 @@ pub fn build_create_view(
     let registry = ScalarSubqueryRegistry::default();
     let parts = BuilderParts {
         hooks,
-        on_delete_root: None,
         catalog,
         current_database,
         ctx,
@@ -673,7 +653,6 @@ pub fn view_column_types(
     let registry = ScalarSubqueryRegistry::default();
     let parts = BuilderParts {
         hooks,
-        on_delete_root: None,
         catalog,
         current_database: database,
         ctx,
@@ -730,7 +709,6 @@ pub fn rewrite_statement_value(
 ) -> Result<tidb_expr::expression::Expression, tidb_planner_core_base::PlanError> {
     BuilderParts {
         hooks,
-        on_delete_root: None,
         catalog,
         current_database,
         ctx,
@@ -744,44 +722,6 @@ pub fn rewrite_statement_value(
         let mock_table_plan = builder.mock_table_plan_of(database, table);
         builder.rewrite_over_mock_table_plan(value, mock_table_plan)
     })
-}
-
-/// The error a refused DML answers with: Go builds the statement's source
-/// before it looks at its target, so the source's own build error comes
-/// first.
-pub fn refusal_after_source(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    source: &tidb_ast::QueryStmt,
-    refusal: tidb_planner_core_base::PlanError,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-) -> tidb_planner_core_base::PlanError {
-    let parts = BuilderParts {
-        hooks,
-        on_delete_root: None,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache: false,
-        plan_ids: &PlanIdAllocator::new(),
-        column_ids: &ColumnIdAllocator::new(),
-        registry: &ScalarSubqueryRegistry::default(),
-        session_ctx: None,
-    };
-    // Go builds the read without a select list; a sequence has no column for
-    // `*` to list.
-    let mut source = source.clone();
-    if let tidb_ast::QueryStmt::Select(select) = &mut source {
-        select.fields = vec![tidb_ast::SelectField::Expr { expr: tidb_ast::Expr::Int("1".into()), alias: None }].into();
-    }
-    match crate::optimize::build_logical_plan(&parts, &source, None) {
-        Ok((plan, ..)) => {
-            plan.dismantle();
-            refusal
-        }
-        Err(error) => error,
-    }
 }
 
 /// The static type of each output column of a built logical plan.
@@ -899,7 +839,6 @@ pub fn insert_plan(
     let registry = ScalarSubqueryRegistry::default();
     let parts = BuilderParts {
         hooks,
-        on_delete_root: None,
         catalog,
         current_database,
         ctx,
@@ -993,7 +932,6 @@ pub fn cached_insert_expressions(
     let registry = ScalarSubqueryRegistry::default();
     let parts = BuilderParts {
         hooks,
-        on_delete_root: None,
         catalog,
         current_database,
         ctx,

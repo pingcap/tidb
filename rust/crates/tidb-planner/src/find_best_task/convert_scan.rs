@@ -176,7 +176,7 @@ pub(super) fn get_original_physical_index_scan(
 }
 
 /// The task `prop` asks for, made of a finished cop task.
-fn finish_cop_task(prop: &PhysicalProperty, cop: CopTask, ctx: &DispatchContext<'_>) -> Result<Task, PlanError> {
+pub(super) fn finish_cop_task(prop: &PhysicalProperty, cop: CopTask, ctx: &DispatchContext<'_>) -> Result<Task, PlanError> {
     let task = Task::Cop(Box::new(cop));
     if prop.task_tp == TaskType::Root {
         return task.into_root_task_in(ctx.allocator, ctx.expression_evaluator, ctx.mpp_warning_sink);

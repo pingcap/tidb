@@ -426,9 +426,6 @@ pub struct BuilderParts<'a> {
     pub registry: &'a ScalarSubqueryRegistry,
     /// The executor's half.
     pub hooks: &'a dyn PlanningHooks,
-    /// Called when an UPDATE/DELETE build allocates its root (see
-    /// [`PlanBuilder::on_delete_root`]).
-    pub on_delete_root: Option<&'a dyn Fn()>,
 }
 
 impl BuilderParts<'_> {
@@ -494,7 +491,6 @@ impl BuilderParts<'_> {
             ctx.static_partition_prune(),
         );
         builder.set_dynamic_prune_fallback(&prune_fallback);
-        builder.on_delete_root = self.on_delete_root;
         // Go `PlanBuilder.Build`: `b.optFlag |= FlagPruneColumns` for every
         // statement, which each evaluated subquery's `DoOptimize` reads.
         builder.add_opt_flag(tidb_planner_core_rule::flags::PRUNE_COLUMNS);
@@ -818,17 +814,6 @@ pub fn build_logical_plan(
     })
 }
 
-/// Whose build a query's is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum QueryBuild {
-    /// Go `planner.optimize` of a statement that is a query, with the
-    /// alternative rounds only a logical plan gets.
-    Statement,
-    /// The read of a DML, which Go builds inside the DML's `PlanBuilder`:
-    /// the DML's plan is no logical plan, so its one round is the only one.
-    DmlRead,
-}
-
 /// What one query build does with its `PlanBuilder`'s visit infos (Go
 /// `builder.GetVisitInfo()`).
 pub enum BuildVisits<'a> {
@@ -836,8 +821,8 @@ pub enum BuildVisits<'a> {
     /// (`CheckPrivilege`, `CheckTableLock`) between `buildLogicalPlan` and
     /// `DoOptimize`.
     Check,
-    /// The read of a DML, which Go builds inside the same `PlanBuilder` as
-    /// the write: its visits join the DML's, checked once the DML is built.
+    /// PREPARE's build of a DML: the visit infos are kept for the statement's
+    /// executions.
     Collect(&'a mut Vec<VisitInfo>),
     /// A build that is no statement's: PREPARE's (Go builds it with the
     /// plan builder alone) or an inspection's.
@@ -847,8 +832,7 @@ pub enum BuildVisits<'a> {
     Cached,
 }
 
-/// The part of Go `buildAndOptimizeLogicalPlanRound` every query build runs,
-/// a DML's read included: `buildLogicalPlan`, the statement's privilege
+/// Go `buildAndOptimizeLogicalPlanRound` of a query: `buildLogicalPlan`, the statement's privilege
 /// check (once: `checked`), and `core.DoOptimize` with the plan's cost.
 ///
 /// # Errors
@@ -863,7 +847,7 @@ pub fn build_and_optimize_logical_plan_round(
 ) -> Result<(LogicalPlan, PhysicalPlan, f64), PlanError> {
     use std::sync::atomic::Ordering;
     let ctx = parts.ctx;
-    let (plan, found_rows_plan, opt_flag, built_visits, table_mode_check_tables) =
+    let (mut plan, found_rows_plan, opt_flag, built_visits, table_mode_check_tables) =
         crate::statement_plan::timed_build(ctx, || build_logical_plan(parts, query, None))?;
     // Go `buildAndOptimizeLogicalPlanRound`: `CheckPrivilege` and
     // `CheckTableLock` over `builder.GetVisitInfo()`, once for the statement,
@@ -889,6 +873,11 @@ pub fn build_and_optimize_logical_plan_round(
         }
         *checked = true;
     }
+    // Go `core.RecheckCTE(logic)`: only a query's own plan says which CTEs
+    // it alone reads. A write's read, an evaluated subquery and the
+    // found-rows plan go to `DoOptimize` without it, and no predicate is
+    // pushed into the CTEs only they read.
+    tidb_planner_core_operator_logicalop::cte::recheck_cte(&mut plan);
     // Go `buildAndOptimizeLogicalPlanRound`: the optimization clock starts
     // before the first `DoOptimize` of a logical plan.
     ctx.phase_durations().begin_optimize();
@@ -1006,8 +995,7 @@ impl crate::optimize::LogicalPlanRounds for QueryRounds<'_, '_> {
 }
 
 /// Go `planner.optimize` over a query: its rounds
-/// ([`crate::optimize::optimize`]), or the one build of a DML's
-/// read.
+/// ([`crate::optimize::optimize`]).
 ///
 /// # Errors
 ///
@@ -1016,9 +1004,7 @@ pub fn optimize_query(
     parts: &BuilderParts<'_>,
     query: &tidb_ast::QueryStmt,
     visits: BuildVisits<'_>,
-    build: QueryBuild,
 ) -> Result<(LogicalPlan, PhysicalPlan), PlanError> {
-    use crate::optimize::LogicalPlanRounds as _;
     let mut rounds = QueryRounds {
         parts,
         query,
@@ -1026,13 +1012,7 @@ pub fn optimize_query(
         checked: false,
         round_start: (0, 0, 0),
     };
-    let planned = if build == QueryBuild::DmlRead {
-        rounds
-            .build_and_optimize(parts.ctx, |flag| flag)
-            .map(|(logical, physical, _)| (logical, physical))
-    } else {
-        crate::optimize::optimize(parts.ctx, &mut rounds)
-    }?;
+    let planned = crate::optimize::optimize(parts.ctx, &mut rounds)?;
     parts.keep_scalar_subqueries();
     Ok(planned)
 }
@@ -1101,7 +1081,7 @@ pub fn optimize_query_stmt(
     // `TryFastPlan`: the statement's one build, whose visit infos
     // `CheckPrivilege` reads before the optimizer runs.
     crate::privilege_check::check_select_into(query)?;
-    let (logical, physical) = optimize_query(parts, query, BuildVisits::Check, QueryBuild::Statement)
+    let (logical, physical) = optimize_query(parts, query, BuildVisits::Check)
         .map_err(planner_error_to_driver)?;
     // Go's collector frees the logical plan after the response is written.
     tidb_goruntime::deferred_drop::defer_drop(logical);

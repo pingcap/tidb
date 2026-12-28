@@ -17,16 +17,17 @@
 
 use std::collections::BTreeMap;
 
-use tidb_ast::{Expr, TableRef};
-use tidb_datatype::{FieldName, FieldNameMetadata, FieldType, FieldTypeCode};
+use tidb_ast::Assignment;
+use tidb_datatype::{FieldName, FieldType, FieldTypeCode};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 
 use tidb_infoschema::table_source::TableSource;
 use super::marker::MarkerKind;
+use super::update::{assignment_column, assignment_value};
 use super::PlanBuilder;
-use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_physicalop::UpdateAssign;
 
 /// Go `buildOrderedList`'s `expression.BuildCastFunction` of an assignment to
 /// its target column.
@@ -68,85 +69,40 @@ pub fn cast_point_update_assignment(
 }
 
 impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
-    /// The ordered list of a fast point UPDATE of `table_ref`: for each
-    /// assignment, `value` (None: no expression, a generated column's own
-    /// DEFAULT) rewritten over `schema` (the point plan's output, the table's
-    /// columns in order and then the hidden handle) and cast to the target
-    /// column named by the last element of `target`.
-    pub fn build_point_ordered_list(
+    /// Go `buildOrderedList`: the assignments of a fast point UPDATE over its
+    /// point plan's row, the table's columns in order and then the hidden
+    /// handle, which Go's names leave out. `None`, Go's nil list, for one
+    /// that does not resolve there: the statement has no fast plan.
+    pub fn build_ordered_list(
         &self,
-        table_ref: &TableRef,
         schema: &Schema,
-        assignments: &[(tidb_ast::NamePath, Option<Expr>)],
-    ) -> Result<Vec<Option<Expression>>, PlanError> {
-        let (database, name) = match table_ref.name.as_slice() {
-            [name] => (self.source.current_database(), name.as_str()),
-            [database, name] => (database.as_str(), name.as_str()),
-            _ => return Err(PlanError::internal("a fast UPDATE names no table")),
-        };
-        let table = self
-            .source
-            .try_find_table(database, name)?
-            .ok_or_else(|| PlanError::internal("a fast UPDATE's table is not in the catalog"))?;
-        let visible = table_ref.alias.as_deref().unwrap_or(name);
-        let field = |column: &str| {
-            FieldName::new(FieldNameMetadata {
-                original_table: tidb_datatype::IdentifierMetadata::new(name),
-                original_column: tidb_datatype::IdentifierMetadata::new(column),
-                database: tidb_datatype::IdentifierMetadata::new(database),
-                table: tidb_datatype::IdentifierMetadata::new(visible),
-                column: tidb_datatype::IdentifierMetadata::new(column),
-            })
-        };
-        let mut names: Vec<FieldName> = table
+        names: &[FieldName],
+        list: &[Assignment],
+    ) -> Option<(Vec<UpdateAssign>, Vec<Option<Expression>>)> {
+        let stored = schema
             .columns
             .iter()
-            .map(|column| field(column.read().name.original()))
-            .collect();
-        if schema.columns.len() > names.len() {
-            names.push(field(tidb_model::column::EXTRA_HANDLE_NAME));
-        }
-        if names.len() != schema.columns.len() {
-            return Err(PlanError::internal(
-                "a fast UPDATE's point plan does not match its table",
-            ));
-        }
+            .take_while(|column| column.id != tidb_model::column::EXTRA_HANDLE_ID)
+            .count();
+        let names = &names[..stored];
         let mut markers = BTreeMap::new();
         markers.insert(MarkerKind::Column, schema.columns.clone());
-        assignments
-            .iter()
-            .map(|(target, value)| {
-                let Some(value) = value else {
-                    return Ok(None);
-                };
-                let rewritten =
-                    self.rewrite_scalar(&Self::clause_scratch(value), schema, &names, &markers)?;
-                super::check_not_multi_column_row(&rewritten)?;
-                let target_type = target.last().and_then(|column| {
-                    table
-                        .columns
-                        .iter()
-                        .find(|candidate| candidate.read().name.original().eq_ignore_ascii_case(column))
-                        .map(|candidate| candidate.read().field_type.clone())
-                });
-                match target_type {
-                    Some(target_type) => {
-                        cast_point_update_assignment(rewritten, &target_type, self.ctx)
-                            .map(Some)
-                            .map_err(PlanError::eval)
-                    }
-                    // The hidden handle has no column metadata: it casts to
-                    // the BIGINT NOT NULL it is built as.
-                    None => cast_point_update_assignment(
-                        rewritten,
-                        &FieldType::new(FieldTypeCode::LongLong)
-                            .with_flags(tidb_datatype::FieldTypeFlags::NOT_NULL),
-                        self.ctx,
-                    )
-                    .map(Some)
-                    .map_err(PlanError::eval),
-                }
-            })
-            .collect()
+        let mut assigns = Vec::with_capacity(list.len());
+        let mut expressions = Vec::with_capacity(list.len());
+        for (expr, assignment) in list.iter().enumerate() {
+            let column = tidb_expr::find_field_name(names, &assignment_column(assignment).ok()?).ok()??;
+            // Go `rewriteAstExprWithPlanCtx` inits a `LogicalTableDual`.
+            self.plan_ids.alloc();
+            let rewritten = self
+                .rewrite_scalar(&Self::clause_scratch(&assignment_value(assignment)), schema, names, &markers)
+                .ok()?;
+            super::check_not_multi_column_row(&rewritten).ok()?;
+            let target = schema.columns[column].ret_type.as_deref()?;
+            let mut expression = cast_point_update_assignment(rewritten, target, self.ctx).ok()?;
+            tidb_expr::simple_expr::resolve_indices_in_place(&mut expression, schema).ok()?;
+            assigns.push(UpdateAssign { table: 0, column, expr });
+            expressions.push(Some(expression));
+        }
+        Some((assigns, expressions))
     }
 }

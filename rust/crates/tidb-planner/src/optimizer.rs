@@ -374,11 +374,6 @@ pub fn optimize_logical<C: OptimizeContext>(
     {
         plan = (services.initialize_statistics)(plan).map_err(|(_, error)| error)?;
     }
-    // Go `core.RecheckCTE(logic)` (`optimize.go:553`): fill
-    // `IsOuterMostCTE` on every CTE class before ANY optimization runs --
-    // `LogicalCTE.PredicatePushDown` refuses to record predicates for a
-    // non-outermost CTE.
-    tidb_planner_core_operator_logicalop::cte::recheck_cte(&mut plan);
     // Go `planner/optimize.go:525`: the result's field names are the logical
     // plan's `OutputNames()` captured BEFORE optimization. A rule may replace
     // the root (an always-false filter makes a TableDual) with a node that

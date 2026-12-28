@@ -17,30 +17,33 @@
 //! plans of `point_get_plan.go`), `OptimizeForForeignKeyCascade` and the
 //! foreign-key trigger plans (`foreign_key.go`).
 
-use crate::optimizer::{optimize_built_logical, physical_plan_for_logical_with_update_refs};
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use tidb_driver_error::DriverError;
-use tidb_expr::expression::Expression;
-use tidb_hack::{GoCaseCompare, GoToLower};
-use tidb_infoschema::SessionExtendedInfoSchema;
-use tidb_planner_core_base::ColumnIdAllocator;
-use tidb_planner_core_operator_physicalop::PhysicalPlan;
+use tidb_hack::GoCaseCompare;
+use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry};
+use tidb_planner_core_base::{ColumnIdAllocator, PlanIdAllocator};
+use tidb_planner_core_operator_physicalop::fk_plan::{FkPlanError, ForeignKeyCatalog, parent_action, parent_change, touches};
+use tidb_planner_core_operator_physicalop::physical_common_plans::{TblColPosInfo, WrittenTable};
+use tidb_planner_core_operator_physicalop::{
+    BasePhysicalPlan, FkTriggerNode, PhysicalDmlRoot, PhysicalPlan, PlanBox, UpdateAssign,
+};
 use tidb_sessionctx::StmtContext;
 
 use crate::catalog_ctx::statement_catalog;
 use crate::from_scope::single_table_name;
 use crate::optimize::{
-    BuildVisits, BuilderParts, QueryBuild, ScalarSubqueryPlan, ScalarSubqueryRegistry,
+    driver_error_to_plan, planner_error_to_driver, BuildVisits, BuilderParts, PlanningHooks,
+    ScalarSubqueryPlan, ScalarSubqueryRegistry,
 };
+use crate::optimizer::{optimize_built_logical, physical_plan_for_logical_with_update_refs};
 use crate::plan_builder::PlanBuilder;
-use crate::plan_builder::delete_pruning::{DeleteTarget, DeleteTargets};
+use crate::plan_builder::delete::DeleteTarget;
+use crate::plan_builder::visit_info::VisitInfo;
 use crate::point_get_plan::{PointPlanKind, handed_point_plan};
-use tidb_infoschema::TableEntry;
-use tidb_planner_core_base::PlanIdAllocator;
-use tidb_planner_core_operator_physicalop::FkTriggerNode;
-use tidb_planner_core_operator_physicalop::physical_common_plans::{TblColPosInfo, WrittenTable};
-use tidb_planner_core_operator_physicalop::fk_plan::{FkPlanError, ForeignKeyCatalog, parent_action, parent_change, touches};
 
+pub use crate::plan_builder::dml_source::DmlWrite;
 pub use tidb_planner_core_operator_physicalop::fk_plan::FkPlanSpec;
 
 struct CatalogForeignKeys<'a>(&'a SessionExtendedInfoSchema, &'a StmtContext);
@@ -160,556 +163,336 @@ pub fn build_fk_triggers(
     })
 }
 
-/// Go `FKCascadeExec.buildFKCascadePlan`'s planning half: `Preprocess` and
-/// `OptimizeForForeignKeyCascade` of the cascade statement, which build the
-/// plan with the statement's plan-id counter and without the fast point
-/// plans `planner.Optimize` alone tries.
+/// `BuildOnUpdateFKTriggers` / `BuildOnDeleteFKTriggers` over the tables a
+/// statement writes, by table id: all the checks, then all the cascades.
+fn build_statement_fk_triggers(
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &StmtContext,
+    operator: &str,
+    specs: &BTreeMap<i64, FkPlanSpec>,
+    plan_ids: &PlanIdAllocator,
+) -> Result<Vec<FkTriggerNode>, DriverError> {
+    let mut triggers = Vec::new();
+    for spec in specs.values() {
+        triggers.extend(build_fk_triggers(catalog, ctx, operator, spec, plan_ids)?);
+    }
+    triggers.sort_by_key(|node| node.operator == "Foreign_Key_Cascade");
+    Ok(triggers)
+}
+
+/// Go `buildTbl2UpdateColumns`: the columns an UPDATE assigns, by table.
+/// `_tidb_rowid` is no column of the table.
+fn build_tbl_2_update_columns(
+    catalog: &SessionExtendedInfoSchema,
+    written: &[WrittenTable],
+    assigns: &[UpdateAssign],
+) -> BTreeMap<i64, FkPlanSpec> {
+    let mut specs: BTreeMap<i64, FkPlanSpec> = BTreeMap::new();
+    for assign in assigns {
+        let target = &written[assign.table];
+        let Some(TableEntry::Kv(table)) = catalog.get_in(&target.database, &target.table) else {
+            continue;
+        };
+        let Some(column) = table.columns().get(assign.column) else {
+            continue;
+        };
+        let spec = specs.entry(target.col_pos.tbl_id).or_insert_with(|| FkPlanSpec {
+            database: target.database.to_string(),
+            table: target.table.to_string(),
+            ..FkPlanSpec::default()
+        });
+        let column = column.read().name.lowercase().to_owned();
+        if !spec.updated_cols.contains(&column) {
+            spec.updated_cols.push(column);
+        }
+    }
+    specs
+}
+
+/// The tables a DELETE removes rows from, by id.
+fn deleted_tables(targets: &[DeleteTarget]) -> BTreeMap<i64, FkPlanSpec> {
+    targets
+        .iter()
+        .map(|target| {
+            (target.table_id, FkPlanSpec {
+                database: target.database.clone(),
+                table: target.table.clone(),
+                ..FkPlanSpec::default()
+            })
+        })
+        .collect()
+}
+
+/// Go `planner.Optimize` for an UPDATE or DELETE: its fast point plan, else
+/// the plan its builder makes, whose privileges are then checked. The scalar
+/// subqueries the read evaluated (Go `SessionVars.MapScalarSubQ`) come with
+/// it for EXPLAIN. PREPARE, which collects the visit infos, runs the plan
+/// builder alone (Go `destBuilder.Build`).
+///
+/// # Errors
+///
+/// The build's refusal, the optimizer's or the privilege check's error.
+pub fn optimize(
+    hooks: &dyn PlanningHooks,
+    write: DmlWrite<'_>,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &StmtContext,
+    visits: BuildVisits<'_>,
+) -> Result<(PhysicalPlan, Vec<Arc<ScalarSubqueryPlan>>), DriverError> {
+    if !matches!(visits, BuildVisits::Collect(_)) {
+        if let Some(mut plan) = try_fast_plan(hooks, write, catalog, current_db, ctx) {
+            hooks.prepare_plan(&mut plan, ctx)?;
+            return Ok((plan, Vec::new()));
+        }
+        // Go `Optimize`'s warm-up (`optimize.go:361`).
+        ctx.advise_txn_warmup();
+    }
+    // Go's preprocessor runs before the planner builds anything.
+    match write {
+        DmlWrite::Update(update) => crate::preprocess::validate_query_usage(update, ctx),
+        DmlWrite::Delete(delete) => crate::preprocess::validate_query_usage(delete, ctx),
+    }?;
+    // A cached plan's build (Go `generateNewPlan`) plans with the cache on.
+    let use_plan_cache = matches!(visits, BuildVisits::Cached);
+    let built = build(hooks, write, catalog, current_db, ctx, use_plan_cache, &PlanIdAllocator::new())?;
+    // Go checks once `buildUpdate` / `buildDelete` returned, the read's
+    // `DoOptimize` included; then `CheckTableMode` with the tables the
+    // read's views expanded to.
+    match visits {
+        BuildVisits::Check | BuildVisits::Cached => {
+            crate::privilege_check::check_plan_privilege(ctx, catalog, &built.visit_info)?;
+            crate::privilege_check::check_table_mode_check_tables(&built.table_mode_check_tables)?;
+        }
+        BuildVisits::Collect(collected) => collected.extend(built.visit_info),
+        BuildVisits::Discard => {}
+    }
+    let mut plan = built.plan;
+    hooks.prepare_plan(&mut plan, ctx)?;
+    Ok((plan, built.scalar_subqueries))
+}
+
+/// Go `OptimizeForForeignKeyCascade`, the planning half of
+/// `FKCascadeExec.buildFKCascadePlan`: the cascade's plan continues the plan
+/// ids of the statement that runs it, tries no fast plan and checks no
+/// privilege.
+///
+/// # Errors
+///
+/// The build's or the optimizer's error.
 pub fn optimize_for_foreign_key_cascade(
-    hooks: &dyn crate::optimize::PlanningHooks,
+    hooks: &dyn PlanningHooks,
     stmt: &FKCascadeStmt,
     catalog: &SessionExtendedInfoSchema,
     ctx: &StmtContext,
-    plan_ids: &tidb_planner_core_base::PlanIdAllocator,
-) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
-    match stmt {
-        FKCascadeStmt::Delete(delete) => {
-            let current_db = cascade_database(&delete.kind_table())?;
-            let source = delete_source_query(delete);
-            physical_dml_plan_with_cache_mode(
-                hooks,
-                "Delete",
-                source.as_ref(),
-                Some(MultiDmlRef::Delete(delete)),
-                catalog,
-                &current_db,
-                ctx,
-                false,
-                &[fk_spec_for_delete(delete, &current_db)?],
-                None,
-                // Go's `buildFKCascadePlan` checks no privileges.
-                BuildVisits::Discard,
-                Some(plan_ids),
-            )
-        }
-        FKCascadeStmt::Update(update) => {
-            let current_db = cascade_database(&update.kind_table())?;
-            let source = update_source_query(update);
-            physical_dml_plan_with_cache_mode(
-                hooks,
-                "Update",
-                source.as_ref(),
-                Some(MultiDmlRef::Update(update)),
-                catalog,
-                &current_db,
-                ctx,
-                false,
-                &[build_tbl_2_update_columns(update, &current_db)?],
-                None,
-                BuildVisits::Discard,
-                Some(plan_ids),
-            )
-        }
-    }
-}
-
-/// The child schema a cascade statement names (`genTableRefsAST`).
-pub fn cascade_database(table: &Option<&tidb_ast::TableRef>) -> Result<String, DriverError> {
-    table
+    plan_ids: &PlanIdAllocator,
+) -> Result<PhysicalPlan, DriverError> {
+    let write = match stmt {
+        FKCascadeStmt::Delete(delete) => DmlWrite::Delete(delete),
+        FKCascadeStmt::Update(update) => DmlWrite::Update(update),
+    };
+    // The child's schema, which the statement names (`genTableRefsAST`).
+    let current_db = write
+        .single_table()
         .and_then(|table| (table.name.len() == 2).then(|| table.name[0].to_string()))
-        .ok_or_else(|| DriverError::unsupported("a cascade statement names no child table"))
-}
-
-/// Builds and prepares the same UPDATE or DELETE plan for execution and
-/// EXPLAIN, checking the statement's privileges once it is built.
-#[allow(clippy::too_many_arguments)]
-pub fn physical_dml_plan(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    operator: &str,
-    source: Option<&tidb_ast::QueryStmt>,
-    write: MultiDmlRef<'_>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &StmtContext,
-    fk_spec: &FkPlanSpec,
-) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
-    physical_dml_plan_with_cache_mode(
-        hooks,
-        operator,
-        source,
-        Some(write),
-        catalog,
-        current_db,
-        ctx,
-        false,
-        std::slice::from_ref(fk_spec),
-        None,
-        BuildVisits::Check,
-        None,
-    )
-}
-
-/// [`physical_dml_plan`] with the scalar subqueries its read evaluated, for
-/// EXPLAIN.
-#[allow(clippy::too_many_arguments)]
-pub fn physical_dml_plan_and_scalar_subqueries(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    operator: &str,
-    source: Option<&tidb_ast::QueryStmt>,
-    write: MultiDmlRef<'_>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &StmtContext,
-    fk_spec: &FkPlanSpec,
-) -> Result<
-    (
-        tidb_planner_core_operator_physicalop::PhysicalPlan,
-        Vec<std::sync::Arc<ScalarSubqueryPlan>>,
-    ),
-    DriverError,
-> {
-    physical_dml_plan_and_scalar_subqueries_with_cache_mode(
-        hooks,
-        operator,
-        source,
-        Some(write),
-        catalog,
-        current_db,
-        ctx,
-        false,
-        std::slice::from_ref(fk_spec),
-        None,
-        BuildVisits::Check,
-        None,
-    )
-}
-
-/// Multi-table callers carry all resolved table policies into the same DML
-/// allocator and source builder used by single-table writes.
-#[allow(clippy::too_many_arguments)]
-pub fn physical_multi_dml_plan(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    operator: &str,
-    source: &tidb_ast::QueryStmt,
-    write: MultiDmlRef<'_>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &StmtContext,
-    fk_specs: &[FkPlanSpec],
-    delete_targets: Option<DeleteTargets>,
-    visits: BuildVisits<'_>,
-) -> Result<
-    (
-        tidb_planner_core_operator_physicalop::PhysicalPlan,
-        Vec<std::sync::Arc<ScalarSubqueryPlan>>,
-    ),
-    DriverError,
-> {
-    // A cached plan's build (Go `generateNewPlan`) plans with the cache on.
-    let use_plan_cache = matches!(visits, BuildVisits::Cached);
-    physical_dml_plan_and_scalar_subqueries_with_cache_mode(
-        hooks,
-        operator,
-        Some(source),
-        Some(write),
-        catalog,
-        current_db,
-        ctx,
-        use_plan_cache,
-        fk_specs,
-        delete_targets,
-        visits,
-        None,
-    )
-}
-
-/// Shared UPDATE/DELETE construction, following Go's
-/// plan-builder allocation order and DML-local plan nodes:
-///
-/// * Go's single-table point UPDATE/DELETE (`point_get_plan.go:1254/1374`)
-///   builds the locked `PointGet` first; the UPDATE path allocates one extra
-///   plan before the `Update` root, the DELETE path does not.
-/// * Non-point UPDATE/DELETE build the source logically, allocate the
-///   `Update`/`Delete` root, then `DoOptimize` — with `buildSelectLock`
-///   wrapping the single-table source (`logical_plan_builder.go:6117/6552`).
-/// * `BuildOn{Update,Delete}FKTriggers` runs last, allocating the
-///   `Foreign_Key_Check` / `Foreign_Key_Cascade` leaves.
-#[allow(clippy::too_many_arguments)]
-///
-/// `write` is the UPDATE or DELETE being planned.
-/// `visits` is what becomes of the visit infos Go's one `PlanBuilder` would
-/// hold once `buildUpdate` / `buildDelete` returns: `Check`ed
-/// here (Go `planner.optimize`'s `CheckPrivilege` after the build, which for a
-/// DML includes the read's `DoOptimize`), `Collect`ed for PREPARE, or
-/// `Discard`ed for a cached plan's rebuild.
-/// A fast point plan is checked as Go's `checkFastPlanPrivilege` checks it,
-/// and a denied one leaves the statement to the ordinary build.
-#[allow(clippy::too_many_arguments)]
-pub fn physical_dml_plan_with_cache_mode(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    operator: &str,
-    source: Option<&tidb_ast::QueryStmt>,
-    write: Option<MultiDmlRef<'_>>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &StmtContext,
-    use_plan_cache: bool,
-    fk_specs: &[FkPlanSpec],
-    delete_targets: Option<DeleteTargets>,
-    visits: BuildVisits<'_>,
-    cascade_plan_ids: Option<&tidb_planner_core_base::PlanIdAllocator>,
-) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
-    physical_dml_plan_and_scalar_subqueries_with_cache_mode(
-        hooks,
-        operator,
-        source,
-        write,
-        catalog,
-        current_db,
-        ctx,
-        use_plan_cache,
-        fk_specs,
-        delete_targets,
-        visits,
-        cascade_plan_ids,
-    )
-    .map(|(plan, _)| plan)
-}
-
-/// [`physical_dml_plan_with_cache_mode`] with the scalar subqueries its read
-/// evaluated (Go `SessionVars.MapScalarSubQ`), which EXPLAIN renders.
-#[allow(clippy::too_many_arguments)]
-pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    operator: &str,
-    source: Option<&tidb_ast::QueryStmt>,
-    write: Option<MultiDmlRef<'_>>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &StmtContext,
-    use_plan_cache: bool,
-    fk_specs: &[FkPlanSpec],
-    delete_targets: Option<DeleteTargets>,
-    visits: BuildVisits<'_>,
-    cascade_plan_ids: Option<&tidb_planner_core_base::PlanIdAllocator>,
-) -> Result<
-    (
-        tidb_planner_core_operator_physicalop::PhysicalPlan,
-        Vec<std::sync::Arc<ScalarSubqueryPlan>>,
-    ),
-    DriverError,
-> {
-    use BuildVisits;
-    use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalDmlRoot, PhysicalPlan};
-
-    let mut scalar_subqueries = Vec::new();
-    // A foreign-key cascade's statement continues the plan ids of the
-    // statement that runs it (Go's one `SessionVars.PlanID`).
-    let own_plan_ids;
-    let plan_ids = match cascade_plan_ids {
-        Some(plan_ids) => plan_ids,
-        None => {
-            own_plan_ids = tidb_planner_core_base::PlanIdAllocator::new();
-            &own_plan_ids
-        }
-    };
-    let update = match write {
-        Some(MultiDmlRef::Update(update)) => Some(update),
-        _ => None,
-    };
-    // Go `Optimize` checks the build's privileges for the statement's own
-    // plan and a plan-cache miss's (`generateNewPlan`) alike.
-    let checking = matches!(visits, BuildVisits::Check | BuildVisits::Cached);
-    let collecting = !matches!(visits, BuildVisits::Discard);
-    let mut statement_visits = Vec::new();
-    let mut statement_table_modes = Vec::new();
-    let mut fast_plan_checked = false;
-
-    let column_ids = tidb_planner_core_base::ColumnIdAllocator::new();
-    let mut update_expressions = Vec::new();
-    let mut tbl_col_pos_infos = Vec::new();
-    let mut update_assigns = Vec::new();
-    let mut fast_update_list = false;
-    let build_fk_triggers = || -> Result<Vec<FkTriggerNode>, DriverError> {
-        let mut fk_triggers = Vec::new();
-        for spec in fk_specs {
-            fk_triggers.extend(build_fk_triggers(catalog, ctx, operator, spec, plan_ids)?);
-        }
-        Ok(fk_triggers)
-    };
-    // Go `buildDelete` builds its triggers once the `Delete` root is
-    // initialized, before the pruning projection and `DoOptimize`.
-    let delete_fk_triggers = std::cell::RefCell::new(None);
-    let build_delete_fk_triggers = || {
-        *delete_fk_triggers.borrow_mut() = Some(build_fk_triggers());
-    };
-
-    let mut root_base = None;
-    // Go `Optimize`'s warm-up (`optimize.go:361`), for the statement's own
-    // plan past `TryFastPlan`; a cascade (`OptimizeForForeignKeyCascade`)
-    // and PREPARE's build do not run `Optimize`.
-    let optimize_warmup = || {
-        if cascade_plan_ids.is_none() && !matches!(visits, BuildVisits::Collect(_)) {
-            ctx.advise_txn_warmup();
-        }
-    };
-
-    let select_plan = match source {
-        None => {
-            optimize_warmup();
-            None
-        }
-        Some(tidb_ast::QueryStmt::Select(select)) => {
-            let multi_update =
-                update.filter(|update| matches!(update.kind, tidb_ast::UpdateKind::Multi { .. }));
-            let multi_delete = matches!(
-                write,
-                Some(MultiDmlRef::Delete(delete)) if !matches!(delete.kind, tidb_ast::DeleteKind::Single(_))
-            );
-            // Go's `TryFastPlan` belongs to `planner.Optimize`, which a
-            // cascade's `OptimizeForForeignKeyCascade` does not run, and
-            // which tries it only when TiKV is an isolation read engine.
-            // PREPARE's `destBuilder.Build` is the plan builder alone.
-            let allow_fast_plan = multi_update.is_none()
-                // Go `tryDeletePointPlan`: `if delStmt.IsMultiTable { return nil }`.
-                && !multi_delete
-                && !matches!(visits, BuildVisits::Collect(_))
-                && cascade_plan_ids.is_none()
-                && ctx.isolation_read_contains_tikv()
-                && update.is_none_or(|update| try_update_point_plan(update))
-                // Go `TryFastPlan` (ff28966df4): no fast plan on a table
-                // not in `TableModeNormal`.
-                && ctx.protected_table_mode().is_none();
-            // Go `tryUpdatePointPlan` / `tryDeletePointPlan`'s
-            // `checkFastPlanPrivilege(..., SelectPriv, UpdatePriv /
-            // DeletePriv)`.
-            let write_privilege = if operator.eq_ignore_ascii_case("Update") {
-                tidb_mysql::UpdatePriv
-            } else {
-                tidb_mysql::DeletePriv
-            };
-            let fast_plan_privilege = |database: &str, table: &str| {
-                !checking
-                    || crate::privilege_check::check_fast_plan_privilege(
-                        ctx,
-                        catalog,
-                        database,
-                        table,
-                        &[tidb_mysql::SelectPriv, write_privilege],
-                    )
-            };
-            // Go `Optimize` tries the fast plan whether or not the plan cache
-            // builds this plan (`generateNewPlan` -> `OptimizeAstNodeNoCache`);
-            // a cached point plan's key is rebuilt from the EXECUTE parameters
-            // (`RebuildPlan4CachedPlan` -> `buildRangesForPointGet`).
-            let fast = match handed_point_plan(ctx, PointPlanKind::Dml).filter(|_| allow_fast_plan)
-            {
-                // Go `Optimize`: the point plan a multi-statement query's
-                // prefetch already tried (`PointPlanKey`), not `TryFastPlan`
-                // again; its plan ids come first.
-                Some(handed) => handed.plan.clone().inspect(|_| {
-                    for _ in 0..handed.plan_ids {
-                        plan_ids.alloc();
-                    }
-                }),
-                None => allow_fast_plan
-                    .then(|| {
-                        crate::point_get_plan::try_dml_point_plan(
-                            select,
-                            catalog,
-                            current_db,
-                            ctx,
-                            plan_ids,
-                            &fast_plan_privilege,
-                        )
-                    })
-                    .transpose()?
-                    .flatten(),
-            };
-            // Go `tryUpdatePointPlan`: `buildOrderedList` over the point plan,
-            // whose `rewriteAstExprWithPlanCtx` inits a `LogicalTableDual` for
-            // each assignment; an assignment it cannot resolve there (a
-            // column the point plan does not read, such as
-            // `_tidb_commit_ts`) leaves no fast plan, and the statement takes
-            // the full build.
-            let mut fast_update_parts = None;
-            let fast = match (fast, update.filter(|_| operator.eq_ignore_ascii_case("Update"))) {
-                // Go returns the `PhysicalTableDual` before `buildPointUpdatePlan`.
-                (Some(dual @ PhysicalPlan::TableDual(_)), _) => Some(dual),
-                (Some(point), Some(update)) => {
-                    for _ in &update.assignments {
-                        let _point_update_filler = plan_ids.alloc();
-                    }
-                    let parts = update_assignments_for_plan(update, catalog, current_db, ctx).and_then(|assignments| {
-                        let assigns = single_update_assigns(&assignments);
-                        fast_update_ordered_list(
-                            hooks,
-                            update,
-                            &assignments,
-                            &point,
-                            catalog,
-                            current_db,
-                            ctx,
-                            &plan_ids,
-                            &column_ids,
-                        )
-                        .map(|expressions| (assigns, expressions))
-                    });
-                    match parts {
-                        Ok(parts) => {
-                            fast_update_parts = Some(parts);
-                            Some(point)
-                        }
-                        Err(_) => None,
-                    }
-                }
-                (fast, _) => fast,
-            };
-            // Go `Optimize`: `core.RecordFastPlanMaskingPolicyReads`; a plan
-            // it refuses takes the normal planning.
-            let fast = fast.filter(|point| {
-                crate::masking_policy_restrict::record_fast_plan_masking_policy_reads(
-                    catalog,
-                    ctx,
-                    &column_ids,
-                    &ctx.session_zone(),
-                    point,
-                    fast_update_parts.as_ref().map_or(&[][..], |(_, expressions)| &expressions[..]),
-                )
-            });
-            if let Some(mut fast) = fast {
-                // Go `tryUpdatePointPlan` / `tryDeletePointPlan`: a predicate
-                // no row can satisfy is the statement's whole plan.
-                if matches!(fast, PhysicalPlan::TableDual(_)) {
-                    hooks.prepare_plan(&mut fast, ctx)?;
-                    return Ok((fast, scalar_subqueries));
-                }
-                // Go's `Optimize` returns the fast plan without `optimize`'s
-                // `CheckPrivilege`: `checkFastPlanPrivilege` was its check.
-                fast_plan_checked = true;
-                // Go's point plans carry `Lock` for UPDATE and DELETE, the
-                // batch one as well (`tryUpdatePointPlan`/`tryDeletePointPlan`).
-                match &mut fast {
-                    PhysicalPlan::PointGet(point) => point.lock = ctx.pessimistic_transaction(),
-                    PhysicalPlan::BatchPointGet(batch) => {
-                        batch.lock = ctx.pessimistic_transaction();
-                    }
-                    _ => {}
-                }
-                root_base = Some(BasePhysicalPlan::new(plan_ids, operator, 0));
-                if let Some((assigns, expressions)) = fast_update_parts {
-                    update_assigns = assigns;
-                    update_expressions = expressions;
-                    fast_update_list = true;
-                }
-                Some(fast)
-            } else {
-                optimize_warmup();
-                // Go `buildDelete` prunes the read to what removing a record
-                // needs (`pruneAndBuildColPositionInfoForDelete`); a point
-                // plan above keeps every column.
-                let delete_targets = delete_targets.or_else(|| {
-                    operator
-                        .eq_ignore_ascii_case("Delete")
-                        .then(|| single_delete_target(select, catalog, current_db, ctx))
-                        .flatten()
-                });
-                let built = physical_dml_source_plan_with_allocators(
-                    hooks,
-                    select,
-                    update,
-                    catalog,
-                    current_db,
-                    ctx,
-                    use_plan_cache,
-                    &plan_ids,
-                    &column_ids,
-                    operator,
-                    delete_targets,
-                    Some(&build_delete_fk_triggers),
-                    write.filter(|_| collecting),
-                )
-                .map_err(crate::optimize::planner_error_to_driver)?;
-                scalar_subqueries = built.scalar_subqueries;
-                statement_visits.extend(built.visit_info);
-                statement_table_modes = built.table_mode_check_tables;
-                update_expressions = built.update_expressions;
-                tbl_col_pos_infos = built.tbl_col_pos_infos;
-                update_assigns = built.update_assigns;
-                root_base = Some(built.root);
-                Some(built.plan)
-            }
-        }
-        Some(query) => Some({
-            optimize_warmup();
-            physical_query_plan_with_allocators(
-                hooks,
-                query,
-                catalog,
-                current_db,
-                ctx,
-                use_plan_cache,
-                &plan_ids,
-                &column_ids,
-                if collecting {
-                    BuildVisits::Collect(&mut statement_visits)
-                } else {
-                    BuildVisits::Discard
-                },
-            )
-            .map_err(crate::optimize::planner_error_to_driver)?
-        }),
-    };
-
-    let base = root_base.ok_or_else(|| DriverError::unsupported("DML build produced no root"))?;
-    // Go `BuildOn{Update,Delete}FKTriggers`, last in the builders but
-    // `buildDelete`, which runs them before optimizing its source.
-    let mut fk_triggers = match delete_fk_triggers.take() {
-        Some(built) => built?,
-        None => build_fk_triggers()?,
-    };
-    // Go flattens all checks before all cascades, preserving table order.
-    fk_triggers.sort_by_key(|node| node.operator == "Foreign_Key_Cascade");
-    // Go `planner.optimize`'s `CheckPrivilege` / `CheckTableLock` once
-    // `buildUpdate` / `buildDelete` returned.
-    // Then `CheckTableMode` with the tables the read's views expanded to.
-    // A plan-cache miss's build checks both too; PREPARE's checks neither.
-    match visits {
-        BuildVisits::Check | BuildVisits::Cached if !fast_plan_checked => {
-            crate::privilege_check::check_plan_privilege(ctx, catalog, &statement_visits)?;
-            crate::privilege_check::check_table_mode_check_tables(&statement_table_modes)?;
-        }
-        BuildVisits::Collect(collected) => collected.extend(statement_visits),
-        BuildVisits::Check | BuildVisits::Cached | BuildVisits::Discard => {}
-    }
-    // A read that keeps the table's whole row: a point plan's, or a DELETE's
-    // that declined the pruning.
-    let tbl_col_pos_infos = if tbl_col_pos_infos.is_empty() {
-        let table_ref = write.and_then(|write| match write {
-            MultiDmlRef::Update(update) => update.kind_table(),
-            MultiDmlRef::Delete(delete) => delete.kind_table(),
-        });
-        table_ref.and_then(|table_ref| whole_row_of(table_ref, catalog, current_db)).into_iter().collect()
-    } else {
-        std::sync::Arc::from(tbl_col_pos_infos)
-    };
-    let mut plan = PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalDmlRoot {
-        base,
-        go_operator: operator.to_owned(),
-        explain_info: None,
-        select_plan,
-        full_update_inner: None,
-        update_expressions,
-        fk_triggers,
-        tbl_col_pos_infos,
-        fast_update_list,
-        update_assigns,
-        insert_select: None,
-        insert_expressions: None,
-        plan_id: plan_ids.current(),
-        exec_memo: Default::default(),
-    }));
+        .ok_or_else(|| DriverError::unsupported("a cascade statement names no child table"))?;
+    let mut plan = build(hooks, write, catalog, &current_db, ctx, false, plan_ids)?.plan;
     hooks.prepare_plan(&mut plan, ctx)?;
-    Ok((plan, scalar_subqueries))
+    Ok(plan)
+}
+
+/// What Go's one `PlanBuilder` holds once `buildUpdate` / `buildDelete`
+/// returned.
+struct Built {
+    plan: PhysicalPlan,
+    visit_info: Vec<VisitInfo>,
+    table_mode_check_tables: Vec<(String, tidb_model::TableMode)>,
+    scalar_subqueries: Vec<Arc<ScalarSubqueryPlan>>,
+}
+
+/// Go `PlanBuilder.Build` of an UPDATE or DELETE. It runs the read's
+/// `DoOptimize` itself, so its `DurationRewrite` covers that too, and the
+/// non-logical `Update`/`Delete` never starts `optimize`'s total clock.
+fn build(
+    hooks: &dyn PlanningHooks,
+    write: DmlWrite<'_>,
+    catalog: &SessionExtendedInfoSchema,
+    current_database: &str,
+    ctx: &StmtContext,
+    use_plan_cache: bool,
+    plan_ids: &PlanIdAllocator,
+) -> Result<Built, DriverError> {
+    let column_ids = ColumnIdAllocator::new();
+    let registry = ScalarSubqueryRegistry::default();
+    let parts = BuilderParts {
+        catalog,
+        current_database,
+        ctx,
+        use_plan_cache,
+        plan_ids,
+        column_ids: &column_ids,
+        session_ctx: None,
+        registry: &registry,
+        hooks,
+    };
+    // Go `DoOptimize` of the read, with the columns an UPDATE's assignments
+    // read (`StmtCtx.ColRefFromUpdatePlan`).
+    let do_optimize = |builder: &PlanBuilder<'_, tidb_infoschema::PlannerCatalog, StmtContext>, plan, flags, update_refs: &_| {
+        ctx.set_block_as_names(builder.statement_block_as_names());
+        let zone = ctx.session_zone();
+        let logical =
+            optimize_built_logical(plan, flags, catalog, ctx, use_plan_cache, plan_ids, &column_ids, &zone)?;
+        physical_plan_for_logical_with_update_refs(&logical, plan_ids, &column_ids, catalog, ctx, update_refs)
+    };
+    let pessimistic = ctx.pessimistic_transaction();
+    let (plan, visit_info, table_mode_check_tables) = crate::statement_plan::timed_build(ctx, || {
+        parts.build(None, |builder| {
+            let plan = match write {
+                DmlWrite::Update(update) => builder.build_update(
+                    update,
+                    ctx.allow_write_row_id(),
+                    pessimistic,
+                    do_optimize,
+                    |written, assigns| {
+                        let specs = build_tbl_2_update_columns(catalog, written, assigns);
+                        build_statement_fk_triggers(catalog, ctx, "Update", &specs, plan_ids)
+                            .map_err(driver_error_to_plan)
+                    },
+                ),
+                DmlWrite::Delete(delete) => builder.build_delete(
+                    delete,
+                    pessimistic,
+                    |builder, plan, flags| do_optimize(builder, plan, flags, &Default::default()),
+                    |targets| {
+                        build_statement_fk_triggers(catalog, ctx, "Delete", &deleted_tables(targets), plan_ids)
+                            .map_err(driver_error_to_plan)
+                    },
+                ),
+            }?;
+            Ok((plan, std::mem::take(&mut builder.visit_info), std::mem::take(&mut builder.table_mode_check_tables)))
+        })
+    })
+    .map_err(planner_error_to_driver)?;
+    parts.keep_scalar_subqueries();
+    let scalar_subqueries = registry.borrow().clone();
+    Ok(Built { plan, visit_info, table_mode_check_tables, scalar_subqueries })
+}
+
+/// Go `TryFastPlan` for an UPDATE or DELETE (`tryUpdatePointPlan`,
+/// `tryDeletePointPlan`), which `Optimize` tries whether or not the plan
+/// cache builds the plan: a cached point plan's key is rebuilt from the
+/// EXECUTE parameters. Whatever such a plan cannot carry, a foreign key's
+/// refusal included, leaves the statement to the builder, which counts its
+/// plan ids from the start again.
+fn try_fast_plan(
+    hooks: &dyn PlanningHooks,
+    write: DmlWrite<'_>,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &StmtContext,
+) -> Option<PhysicalPlan> {
+    // Go tries it only when TiKV is an isolation read engine, and never on a
+    // table that is not in `TableModeNormal`.
+    if !ctx.isolation_read_contains_tikv() || ctx.protected_table_mode().is_some() {
+        return None;
+    }
+    let plan_ids = PlanIdAllocator::new();
+    let mut point = match handed_point_plan(ctx, PointPlanKind::Dml) {
+        // The point plan a multi-statement query's prefetch already tried
+        // (`PointPlanKey`); its plan ids come first.
+        Some(handed) => {
+            plan_ids.store(handed.plan_ids);
+            handed.plan.clone()
+        }
+        None => try_dml_point_plan(write, catalog, current_db, ctx, &plan_ids),
+    }?;
+    match &mut point {
+        PhysicalPlan::PointGet(point) => point.lock = ctx.pessimistic_transaction(),
+        PhysicalPlan::BatchPointGet(batch) => batch.lock = ctx.pessimistic_transaction(),
+        // A predicate no row can satisfy is the statement's whole plan.
+        _ => return Some(point),
+    }
+    let written: Arc<[WrittenTable]> = Arc::new([whole_row_of(write.single_table()?, catalog, current_db)?]);
+    let (go_operator, base, update_assigns, update_expressions, specs) = match write {
+        DmlWrite::Update(update) => {
+            let source = statement_catalog(catalog, current_db, ctx);
+            let defaults =
+                |database: &str, table: &str, column: &str| hooks.field_default(ctx, database, table, column);
+            let column_ids = ColumnIdAllocator::new();
+            let mut builder = PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, ctx.session_zone())
+                .with_default_evaluator(&defaults);
+            builder.init_session_vars();
+            let (assigns, expressions) =
+                builder.build_ordered_list(point.schema()?, point.output_names(), &update.assignments)?;
+            let specs = build_tbl_2_update_columns(catalog, &written, &assigns);
+            ("Update", BasePhysicalPlan::new(&plan_ids, "Update", 0), assigns, expressions, specs)
+        }
+        DmlWrite::Delete(_) => {
+            let [table] = &*written else { unreachable!("one written table") };
+            let specs = BTreeMap::from([(table.col_pos.tbl_id, FkPlanSpec {
+                database: table.database.to_string(),
+                table: table.table.to_string(),
+                ..FkPlanSpec::default()
+            })]);
+            ("Delete", BasePhysicalPlan::new(&plan_ids, "Delete", 0), Vec::new(), Vec::new(), specs)
+        }
+    };
+    let fk_triggers = build_statement_fk_triggers(catalog, ctx, go_operator, &specs, &plan_ids).ok()?;
+    // Go `Optimize`: `core.RecordFastPlanMaskingPolicyReads`.
+    if !crate::masking_policy_restrict::record_fast_plan_masking_policy_reads(
+        catalog,
+        ctx,
+        &ColumnIdAllocator::new(),
+        &ctx.session_zone(),
+        &point,
+        &update_expressions,
+    ) {
+        return None;
+    }
+    Some(PhysicalPlan::Dml(PlanBox::new(PhysicalDmlRoot {
+        base,
+        go_operator: go_operator.to_owned(),
+        select_plan: Some(point),
+        fast_update_list: matches!(write, DmlWrite::Update(_)),
+        update_expressions,
+        update_assigns,
+        fk_triggers,
+        tbl_col_pos_infos: written,
+        plan_id: plan_ids.current(),
+        ..PhysicalDmlRoot::default()
+    })))
+}
+
+/// The point read of Go `tryUpdatePointPlan` / `tryDeletePointPlan`: `None`
+/// for a statement that has none, and for one whose reader may not read and
+/// write the table (`checkFastPlanPrivilege`).
+#[must_use]
+pub fn try_dml_point_plan(
+    write: DmlWrite<'_>,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &StmtContext,
+    plan_ids: &PlanIdAllocator,
+) -> Option<PhysicalPlan> {
+    write.single_table()?;
+    let privilege = match write {
+        DmlWrite::Update(update) => {
+            // "avoid using the point_get when assignment_list contains the
+            // sub-query in the UPDATE."
+            if update.assignments.iter().any(|assignment| crate::plan_builder::window::has_subquery(&assignment.value)) {
+                return None;
+            }
+            tidb_mysql::UpdatePriv
+        }
+        DmlWrite::Delete(_) => tidb_mysql::DeletePriv,
+    };
+    let select = write.read();
+    let check = |database: &str, table: &str| {
+        let privileges = [tidb_mysql::SelectPriv, privilege];
+        crate::privilege_check::check_fast_plan_privilege(ctx, catalog, database, table, &privileges)
+    };
+    // Go answers no plan rather than an error.
+    crate::point_get_plan::try_dml_point_plan(&select, catalog, current_db, ctx, plan_ids, &check).ok().flatten()
 }
 
 /// The one table a single-table write names, read whole; `None` where the
@@ -730,704 +513,6 @@ fn whole_row_of(
         partitions: table_ref.partitions.clone(),
         col_pos: TblColPosInfo::of_table(table)?,
     })
-}
-
-/// Go `buildTbl2UpdateColumns` narrowed to the SET column names.
-pub fn build_tbl_2_update_columns(
-    update: &tidb_ast::UpdateStmt,
-    current_db: &str,
-) -> Result<FkPlanSpec, DriverError> {
-    let tidb_ast::UpdateKind::Single(table_ref) = &update.kind else {
-        return Err(DriverError::unsupported(
-            "multi-table UPDATE plans are not supported yet",
-        ));
-    };
-    let (database, table) = tidb_infoschema::split_table_path(&table_ref.name, current_db)?;
-    Ok(FkPlanSpec {
-        database: database.to_owned(),
-        table: table.to_owned(),
-        updated_cols: update
-            .assignments
-            .iter()
-            .filter_map(|assignment| assignment.col.last().map(|name| name.to_string()))
-            .collect(),
-        replace: false,
-        on_duplicate_cols: Vec::new(),
-    })
-}
-
-/// Go `buildOnDeleteFKTrigger`'s target: the DELETE's single table.
-///
-/// # Errors
-///
-/// A multi-table DELETE or a name without a database.
-pub fn fk_spec_for_delete(
-    delete: &tidb_ast::DeleteStmt,
-    current_db: &str,
-) -> Result<FkPlanSpec, DriverError> {
-    let tidb_ast::DeleteKind::Single(table_ref) = &delete.kind else {
-        return Err(DriverError::unsupported(
-            "multi-table DELETE plans are not supported yet",
-        ));
-    };
-    let (database, table) = tidb_infoschema::split_table_path(&table_ref.name, current_db)?;
-    Ok(FkPlanSpec {
-        database: database.to_owned(),
-        table: table.to_owned(),
-        updated_cols: Vec::new(),
-        replace: false,
-        on_duplicate_cols: Vec::new(),
-    })
-}
-
-///
-/// The SELECT carries the statement's hints, as Go's `tryUpdatePointPlan`
-/// builds its `SelectStmt{TableHints: updateStmt.TableHints}` and
-/// `buildUpdate` pushes them for the read.
-pub fn update_source_query(update: &tidb_ast::UpdateStmt) -> Option<tidb_ast::QueryStmt> {
-    match &update.kind {
-        tidb_ast::UpdateKind::Single(table_ref) => Some(multi_dml_select(
-            update.with.as_ref(),
-            &update.hints,
-            &crate::plan_builder::dml_source::single_table_join(table_ref),
-            update.where_clause.as_ref(),
-            &update.order_by,
-            update.limit.as_ref(),
-        )),
-        tidb_ast::UpdateKind::Multi { .. } => None,
-    }
-}
-
-/// Go `tryUpdatePointPlan` declines the complete fast DML plan when any SET
-/// expression contains a subquery. The ordinary builder must then attach the
-/// subquery plan while rewriting the assignment.
-pub fn try_update_point_plan(update: &tidb_ast::UpdateStmt) -> bool {
-    !update
-        .assignments
-        .iter()
-        .any(|assignment| crate::plan_builder::window::has_subquery(&assignment.value))
-}
-
-/// Go `tryUpdatePointPlan`'s `buildOrderedList`: the assignments of a point
-/// UPDATE as expressions over the point plan's row.
-pub fn fast_update_ordered_list(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    update: &tidb_ast::UpdateStmt,
-    assignments: &[crate::plan_builder::single_update::SingleUpdateAssignment],
-    fast: &tidb_planner_core_operator_physicalop::PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &StmtContext,
-    plan_ids: &tidb_planner_core_base::PlanIdAllocator,
-    column_ids: &tidb_planner_core_base::ColumnIdAllocator,
-) -> Result<Vec<Option<Expression>>, DriverError> {
-    let tidb_ast::UpdateKind::Single(table_ref) = &update.kind else {
-        return Ok(Vec::new());
-    };
-    let schema = fast
-        .schema()
-        .ok_or_else(|| DriverError::unsupported("a fast UPDATE's point plan has no schema"))?;
-    let targets: Vec<(tidb_ast::NamePath, Option<tidb_ast::Expr>)> = update
-        .assignments
-        .iter()
-        .map(|assignment| assignment.col.clone())
-        .zip(
-            assignments
-                .iter()
-                .map(|assignment| assignment.value.clone()),
-        )
-        .collect();
-    point_update_ordered_list(
-        hooks, table_ref, schema, &targets, catalog, current_db, ctx, plan_ids, column_ids,
-    )
-    .map_err(crate::optimize::planner_error_to_driver)
-}
-
-/// Go `buildOrderedList`'s resolution for a fast point UPDATE: every SET item
-/// resolved to its column (see `PlanBuilder::resolve_single_update_assignments`).
-pub fn update_assignments_for_plan(
-    update: &tidb_ast::UpdateStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &StmtContext,
-) -> Result<Vec<crate::plan_builder::single_update::SingleUpdateAssignment>, DriverError> {
-    single_update_assignments(update, catalog, current_db, ctx)
-        .map_err(crate::optimize::planner_error_to_driver)
-}
-
-/// The Update root's assignments of a point UPDATE.
-pub fn single_update_assigns(
-    assignments: &[crate::plan_builder::single_update::SingleUpdateAssignment],
-) -> Vec<tidb_planner_core_operator_physicalop::UpdateAssign> {
-    assignments
-        .iter()
-        .enumerate()
-        .map(
-            |(index, assignment)| tidb_planner_core_operator_physicalop::UpdateAssign {
-                table: 0,
-                column: assignment.column,
-                expr: index,
-            },
-        )
-        .collect()
-}
-
-/// A single-table DELETE's target; `None` for any other read.
-fn single_delete_target(
-    select: &tidb_ast::SelectStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &StmtContext,
-) -> Option<DeleteTargets> {
-    let table_ref = crate::point_get_plan::sole_table_ref(&select.from)?;
-    let (database, table) = single_table_name(table_ref, current_db).ok()?;
-    let target = DeleteTarget {
-        database: database.to_owned(),
-        table: table.to_owned(),
-        visible: table_ref.alias.as_deref().unwrap_or(table).go_to_lower(),
-    };
-    Some(delete_targets_with_fk(vec![target], catalog, ctx))
-}
-
-/// `targets` with Go's `hasFK` (`len(del.FKCascades) > 0 || len(del.FKChecks)
-/// > 0`): whether a foreign key another table declares references any of
-/// them.
-fn delete_targets_with_fk(
-    targets: Vec<DeleteTarget>,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &StmtContext,
-) -> DeleteTargets {
-    let has_fk = ctx.foreign_key_checks()
-        && targets.iter().any(|target| !referring(catalog, &target.database, &target.table).is_empty());
-    DeleteTargets { targets, has_fk }
-}
-
-/// The read a single-table DELETE plans (`buildDelete`'s source).
-#[must_use]
-pub fn delete_source_query(delete: &tidb_ast::DeleteStmt) -> Option<tidb_ast::QueryStmt> {
-    match &delete.kind {
-        tidb_ast::DeleteKind::Single(table_ref) => Some(multi_dml_select(
-            delete.with.as_ref(),
-            &delete.hints,
-            &crate::plan_builder::dml_source::single_table_join(table_ref),
-            delete.where_clause.as_ref(),
-            &delete.order_by,
-            delete.limit.as_ref(),
-        )),
-        tidb_ast::DeleteKind::Multi { .. } => None,
-    }
-}
-
-/// Go `buildUpdate`/`buildDelete`'s read: the `FROM` join with the `WHERE`,
-/// `ORDER BY` and `LIMIT` above it, as one SELECT for the planner, carrying
-/// the statement's `WITH` clause and hints (`pushTableHints(stmt.TableHints,
-/// 0)`).
-pub fn multi_dml_select(
-    with: Option<&tidb_ast::WithClause>,
-    hints: &[tidb_ast::Hint],
-    from: &tidb_ast::Join,
-    where_clause: Option<&tidb_ast::Expr>,
-    order_by: &[tidb_ast::OrderItem],
-    limit: Option<&tidb_ast::Limit>,
-) -> tidb_ast::QueryStmt {
-    tidb_ast::QueryStmt::Select(Box::new(
-        crate::plan_builder::dml_source::dml_source_select(
-            with,
-            hints,
-            from.clone(),
-            where_clause,
-            order_by,
-            limit,
-        ),
-    ))
-}
-
-/// Plan all writable targets before executing any source. Aliases of one
-/// physical table contribute to one FK policy, as Go's tblID2UpdateColumns
-/// and per-table FK maps do.
-pub fn multi_dml_physical_plan(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    dml: MultiDmlRef<'_>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &StmtContext,
-    visits: BuildVisits<'_>,
-) -> Result<
-    (
-        tidb_planner_core_operator_physicalop::PhysicalPlan,
-        Vec<std::sync::Arc<ScalarSubqueryPlan>>,
-    ),
-    DriverError,
-> {
-    use FkPlanSpec;
-    let mut specs: BTreeMap<(i64, String, String), FkPlanSpec> = BTreeMap::new();
-    let mut add_target = |database: String, table: String, column: Option<String>| {
-        let identity = match catalog.get_in(&database, &table) {
-            Some(TableEntry::Kv(table)) => (table.table_id(), String::new(), String::new()),
-            _ => (0, database.go_to_lower(), table.go_to_lower()),
-        };
-        let spec = specs.entry(identity).or_insert_with(|| FkPlanSpec {
-            database,
-            table,
-            ..FkPlanSpec::default()
-        });
-        if let Some(column) = column {
-            if !spec
-                .updated_cols
-                .iter()
-                .any(|existing| existing.go_lower_eq(&column))
-            {
-                spec.updated_cols.push(column);
-            }
-        }
-    };
-    let mut multi_delete_targets = None;
-    let (operator, select) = match dml {
-        MultiDmlRef::Update(update) => {
-            let tidb_ast::UpdateKind::Multi { from, .. } = &update.kind else {
-                return Err(DriverError::unsupported(
-                    "multi-table UPDATE plan requires a join",
-                ));
-            };
-            let select = multi_dml_select(
-                update.with.as_ref(),
-                &update.hints,
-                from,
-                update.where_clause.as_ref(),
-                &update.order_by,
-                update.limit.as_ref(),
-            );
-            // Go's preprocessor (1248 for an unnamed derived table) runs
-            // before the planner builds anything.
-            crate::preprocess::validate_query_usage(&select, ctx)?;
-            // The read's own build reports the warnings of the table refs.
-            let reported = ctx.warning_count();
-            let targets = update_target_columns(update, catalog, current_db, ctx)?;
-            ctx.truncate_warnings(reported);
-            for (database, table, column) in targets {
-                add_target(database, table, Some(column));
-            }
-            ("Update", select)
-        }
-        MultiDmlRef::Delete(delete) => {
-            let tidb_ast::DeleteKind::Multi { from, .. } = &delete.kind else {
-                return Err(DriverError::unsupported(
-                    "multi-table DELETE plan requires a join",
-                ));
-            };
-            let select = multi_dml_select(
-                delete.with.as_ref(),
-                &delete.hints,
-                from,
-                delete.where_clause.as_ref(),
-                &[],
-                None,
-            );
-            crate::preprocess::validate_query_usage(&select, ctx)?;
-            let targets = delete_targets(delete, catalog, current_db, ctx).map_err(|refusal| {
-                crate::optimize::planner_error_to_driver(crate::statement_plan::refusal_after_source(
-                    hooks, &select, refusal, catalog, current_db, ctx,
-                ))
-            })?;
-            for target in &targets {
-                add_target(target.database.clone(), target.table.clone(), None);
-            }
-            multi_delete_targets = Some(delete_targets_with_fk(targets, catalog, ctx));
-            ("Delete", select)
-        }
-    };
-    let specs: Vec<_> = specs.into_values().collect();
-    physical_multi_dml_plan(
-        hooks, operator, &select, dml, catalog, current_db, ctx, &specs, multi_delete_targets, visits,
-    )
-}
-
-/// The EXPLAIN plan of a multi-table `UPDATE`/`DELETE`: Go's `Update`/
-/// `Delete` root over the optimized join `SelectPlan`. `None` for a
-/// single-table statement, which keeps its own builder.
-pub fn multi_dml_explain_plan(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    dml: MultiDmlRef<'_>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &StmtContext,
-) -> Result<
-    Option<(
-        tidb_planner_core_operator_physicalop::PhysicalPlan,
-        Vec<std::sync::Arc<ScalarSubqueryPlan>>,
-    )>,
-    DriverError,
-> {
-    match dml {
-        MultiDmlRef::Update(update) => {
-            let tidb_ast::UpdateKind::Multi { .. } = &update.kind else {
-                return Ok(None);
-            };
-            multi_dml_physical_plan(
-                hooks,
-                MultiDmlRef::Update(update),
-                catalog,
-                current_db,
-                ctx,
-                BuildVisits::Check,
-            )
-            .map(Some)
-        }
-        MultiDmlRef::Delete(delete) => {
-            let tidb_ast::DeleteKind::Multi { .. } = &delete.kind else {
-                return Ok(None);
-            };
-            multi_dml_physical_plan(
-                hooks,
-                MultiDmlRef::Delete(delete),
-                catalog,
-                current_db,
-                ctx,
-                BuildVisits::Check,
-            )
-            .map(Some)
-        }
-    }
-}
-
-/// Which multi-table write [`multi_dml_explain_plan`] plans.
-#[derive(Clone, Copy)]
-pub enum MultiDmlRef<'a> {
-    /// An UPDATE.
-    Update(&'a tidb_ast::UpdateStmt),
-    /// A DELETE.
-    Delete(&'a tidb_ast::DeleteStmt),
-}
-
-/// Runs `resolve` with a builder that only resolves the statement's names.
-fn resolve_names<T>(
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-    resolve: impl FnOnce(&mut PlanBuilder<'_, tidb_infoschema::PlannerCatalog, StmtContext>) -> T,
-) -> T {
-    let source = statement_catalog(catalog, current_database, ctx);
-    let plan_ids = PlanIdAllocator::new();
-    let column_ids = ColumnIdAllocator::new();
-    resolve(
-        &mut PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, ctx.session_zone())
-            .for_name_resolution(),
-    )
-}
-
-/// Go `buildUpdate`'s assignment targets resolved to their columns.
-///
-/// # Errors
-///
-/// A target that does not resolve.
-pub fn update_target_columns(
-    update: &tidb_ast::UpdateStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &StmtContext,
-) -> Result<Vec<(String, String, String)>, DriverError> {
-    let targets = resolve_names(catalog, current_db, ctx, |builder| builder.resolve_update_targets(update))
-        .map_err(crate::optimize::planner_error_to_driver)?;
-    Ok(targets
-        .into_iter()
-        .map(|target| (target.database, target.table, target.column))
-        .collect())
-}
-
-/// Builds a query below a non-query physical root using that statement's
-/// plan and column allocators. Go's DML builders allocate the write root and
-/// its `SelectPlan` from the same session counters; keeping those counters
-/// shared preserves both tree ownership and explain identities.
-#[allow(clippy::too_many_arguments)]
-pub fn physical_query_plan_with_allocators(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    query: &tidb_ast::QueryStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-    use_plan_cache: bool,
-    plan_ids: &PlanIdAllocator,
-    column_ids: &ColumnIdAllocator,
-    visits: BuildVisits<'_>,
-) -> Result<PhysicalPlan, tidb_planner_core_base::PlanError> {
-    let registry = ScalarSubqueryRegistry::default();
-    let parts = BuilderParts {
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache,
-        plan_ids,
-        column_ids,
-        session_ctx: None,
-        registry: &registry,
-        hooks,
-        on_delete_root: None,
-    };
-    crate::optimize::optimize_query(&parts, query, visits, QueryBuild::DmlRead)
-        .map(|(_, physical)| physical)
-}
-
-/// Go `buildUpdateLists`'s resolution of a single-table UPDATE's SET items.
-pub fn single_update_assignments(
-    update: &tidb_ast::UpdateStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-) -> Result<
-    Vec<crate::plan_builder::single_update::SingleUpdateAssignment>,
-    tidb_planner_core_base::PlanError,
-> {
-    resolve_names(catalog, current_database, ctx, |builder| builder.resolve_single_update_assignments(update, ctx.allow_write_row_id()))
-}
-
-/// The shared DML-source build, following Go's allocation order:
-/// the source builds logically, `buildSelectLock` wraps the single-table
-/// UPDATE/DELETE source (`logical_plan_builder.go:6117/6552`, pessimistic
-/// mode), the `Update`/`Delete` root allocates, and only then `DoOptimize`
-/// lowers the tree. Returns the physical source, the UPDATE assignment
-/// expressions, and the allocated DML root base for `PhysicalDmlRoot`.
-///
-/// `write` is the statement whose `visitInfo` the build collects, Go's
-/// `buildUpdate` / `buildDelete` over one `PlanBuilder`: the read's (a
-/// non-qualified DELETE pops its last, `popVisitInfo`), then the write's
-/// (`UpdatePriv` per assigned table, `DeletePriv` per target); `None` for a
-/// cached plan's rebuild, whose statement checks the visit infos PREPARE
-/// kept.
-#[allow(clippy::too_many_arguments)]
-pub fn physical_dml_source_plan_with_allocators(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    select: &tidb_ast::SelectStmt,
-    update: Option<&tidb_ast::UpdateStmt>,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-    use_plan_cache: bool,
-    plan_ids: &PlanIdAllocator,
-    column_ids: &ColumnIdAllocator,
-    operator: &str,
-    delete_targets: Option<DeleteTargets>,
-    on_delete_root: Option<&dyn Fn()>,
-    write: Option<MultiDmlRef<'_>>,
-) -> Result<DmlSourcePlan, tidb_planner_core_base::PlanError> {
-    // Go builds an UPDATE/DELETE inside `builder.Build` (`buildUpdate` /
-    // `buildDelete` run the read plan's `DoOptimize` themselves), so its
-    // `DurationRewrite` covers the read plan's optimization too, and the
-    // non-logical `Update`/`Delete` never starts `optimize`'s total clock.
-    ctx.phase_durations().reset_rewrite_phase_info();
-    let begin_rewrite = std::time::Instant::now();
-    let registry = ScalarSubqueryRegistry::default();
-    let parts = BuilderParts {
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache,
-        plan_ids,
-        column_ids,
-        session_ctx: None,
-        registry: &registry,
-        hooks,
-        on_delete_root,
-    };
-    // Go `buildUpdate` / `buildDelete` run inside `PlanBuilder.Build`.
-    let built = {
-        parts.build(None, |builder| {
-            let source = builder.source;
-            let session_zone = ctx.session_zone();
-            builder.delete_targets = delete_targets;
-            builder.allocate_delete_root = operator.eq_ignore_ascii_case("Delete");
-            builder.in_delete_stmt = builder.allocate_delete_root;
-            // Go `buildUpdate`/`buildDelete` lock the read only for a single-table
-            // source (`TableRefs.Right == nil` / `!IsMultiTable`); a multi-table
-            // write locks the rows it writes instead.
-            let single_source = select.from.as_ref().is_some_and(|from| {
-                from.right.is_none() && matches!(from.left, tidb_ast::JoinNode::Table(_))
-            });
-            let wrap_lock = ctx.pessimistic_transaction() && single_source;
-            let (plan, mut update_expressions, mut plan_flags) = match update {
-                Some(update) => {
-                    builder.build_update_dml_source(select, update, ctx.allow_write_row_id(), wrap_lock)?
-                }
-                None => {
-                    let (plan, build_flags) = builder.build_dml_source(select, wrap_lock)?;
-                    (plan, Vec::new(), build_flags)
-                }
-            };
-            ctx.set_block_as_names(builder.statement_block_as_names());
-            // Go `buildUpdate` / `buildDelete`: the write's visit infos follow the
-            // read's, before the read is optimized. The write targets resolve on
-            // their own allocators: resolving a joined UPDATE's columns walks its
-            // table refs again, which must not shift this build's plan ids.
-            let mut visit_info = std::mem::take(&mut builder.visit_info);
-            if let Some(write) = write {
-                let (target_plan_ids, target_column_ids) =
-                    (PlanIdAllocator::new(), ColumnIdAllocator::new());
-                let mut targets = PlanBuilder::new(
-                    source,
-                    ctx,
-                    &target_plan_ids,
-                    &target_column_ids,
-                    session_zone.clone(),
-                )
-                .for_name_resolution();
-                match write {
-                    MultiDmlRef::Update(update) => {
-                        visit_info.extend(targets.update_write_visits(update)?);
-                    }
-                    MultiDmlRef::Delete(delete) => {
-                        // "Only an unqualified single-table delete can omit SELECT
-                        // privileges. Joined tables can be read by ON/USING even
-                        // without a WHERE clause."
-                        if delete.where_clause.is_none()
-                            && delete.order_by.is_empty()
-                            && deletes_from_a_single_table_name(delete)
-                        {
-                            visit_info.pop();
-                        }
-                        visit_info.extend(targets.delete_write_visits(delete)?);
-                    }
-                }
-            }
-            // Go `buildUpdate`: "We cannot apply projection elimination when building
-            // the subplan, because columns in orderedList cannot be resolved" -- the
-            // assignments live outside the plan, so a rewrite that substitutes a
-            // projected column never reaches them (`DoOptimize(..., b.optFlag &^
-            // rule.FlagEliminateProjection, p)`).
-            if operator.eq_ignore_ascii_case("Update") {
-                plan_flags &= !tidb_planner_core_rule::flags::ELIMINATE_PROJECTION;
-            }
-            // Go `buildUpdate`/`buildDelete` allocate the `Update`/`Delete` root
-            // after the logical build (which now includes `buildSelectLock` and the
-            // freezing projection) and before `DoOptimize`. The optimize pass then
-            // allocates the physical projection candidate (Go id 6 in the captured
-            // W51 receipt) before the physical `SelectLock` — reproducing Go's
-            // exact id sequence without a filler.
-            let root = builder.dml_root.take().unwrap_or_else(|| {
-                tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(plan_ids, operator, 0)
-            });
-            let logical = optimize_built_logical(
-                plan,
-                plan_flags,
-                catalog,
-                ctx,
-                use_plan_cache,
-                plan_ids,
-                column_ids,
-                &session_zone,
-            )?;
-            // Go `buildUpdateLists`: the columns a non-constant assignment reads
-            // join `StmtCtx.ColRefFromUpdatePlan`.
-            let col_ref_from_update_plan: std::collections::BTreeSet<i64> = update_expressions
-                .iter()
-                .flatten()
-                .flat_map(tidb_expr::simple_expr::extract_columns)
-                .map(|column| column.unique_id)
-                .collect();
-            let physical = physical_plan_for_logical_with_update_refs(
-                &logical,
-                plan_ids,
-                column_ids,
-                catalog,
-                ctx,
-                &col_ref_from_update_plan,
-            )?;
-            let schema = physical.schema().ok_or_else(|| {
-                tidb_planner_core_base::PlanError::internal("physical DML source has no schema")
-            })?;
-            for expression in update_expressions.iter_mut().flatten() {
-                tidb_expr::simple_expr::resolve_indices_in_place(expression, schema).map_err(
-                    |_| {
-                        tidb_planner_core_base::PlanError::internal(
-                            "UPDATE assignment does not resolve in its physical source",
-                        )
-                    },
-                )?;
-            }
-            ctx.phase_durations()
-                .set_duration_rewrite(begin_rewrite.elapsed());
-            Ok(DmlSourcePlan {
-                plan: physical,
-                update_expressions,
-                root,
-                tbl_col_pos_infos: std::mem::take(&mut builder.tbl_col_pos_infos),
-                update_assigns: std::mem::take(&mut builder.update_assigns),
-                visit_info,
-                scalar_subqueries: Vec::new(),
-                table_mode_check_tables: std::mem::take(&mut builder.table_mode_check_tables),
-            })
-        })
-    }?;
-    parts.keep_scalar_subqueries();
-    let scalar_subqueries = registry.borrow().clone();
-    Ok(DmlSourcePlan {
-        scalar_subqueries,
-        ..built
-    })
-}
-
-/// What the shared DML-source build produces for the `Update`/`Delete` root.
-pub struct DmlSourcePlan {
-    /// The optimized physical read.
-    pub plan: PhysicalPlan,
-    /// The statement's visit infos (Go `builder.GetVisitInfo()`): the read's,
-    /// then the write's.
-    pub visit_info: Vec<crate::plan_builder::visit_info::VisitInfo>,
-    /// The UPDATE assignments' expressions, resolved against the read.
-    pub update_expressions: Vec<Option<tidb_expr::expression::Expression>>,
-    /// The allocated root base.
-    pub root: tidb_planner_core_operator_physicalop::BasePhysicalPlan,
-    /// Where the written tables sit in a row of the read.
-    pub tbl_col_pos_infos: Vec<WrittenTable>,
-    /// An UPDATE's assignments.
-    pub update_assigns: Vec<tidb_planner_core_operator_physicalop::UpdateAssign>,
-    /// The scalar subqueries the read evaluated while it was built (Go
-    /// `SessionVars.MapScalarSubQ`), which EXPLAIN renders after the plan.
-    pub scalar_subqueries: Vec<std::sync::Arc<ScalarSubqueryPlan>>,
-    /// Go `builder.GetTableModeCheckTables()`: the tables the read's views
-    /// expanded to.
-    pub table_mode_check_tables: Vec<(String, tidb_model::TableMode)>,
-}
-
-/// Go `buildOrderedList` for the fast point UPDATE (`tryUpdatePointPlan`): the
-/// assignments rewritten over the point plan's schema and cast to their
-/// target columns, resolved to that schema's row.
-pub fn point_update_ordered_list(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    table_ref: &tidb_ast::TableRef,
-    schema: &tidb_expr::schema::Schema,
-    assignments: &[(tidb_ast::NamePath, Option<tidb_ast::Expr>)],
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-    plan_ids: &PlanIdAllocator,
-    column_ids: &ColumnIdAllocator,
-) -> Result<Vec<Option<Expression>>, tidb_planner_core_base::PlanError> {
-    let source = statement_catalog(catalog, current_database, ctx);
-    let defaults = |database: &str, table: &str, column: &str| {
-        hooks.field_default(ctx, database, table, column)
-    };
-    let mut builder = PlanBuilder::new(&source, ctx, plan_ids, column_ids, ctx.session_zone())
-        .with_default_evaluator(&defaults);
-    builder.init_session_vars();
-    let mut list = builder.build_point_ordered_list(table_ref, schema, assignments)?;
-    for expression in list.iter_mut().flatten() {
-        tidb_expr::simple_expr::resolve_indices_in_place(expression, schema).map_err(|_| {
-            tidb_planner_core_base::PlanError::internal(
-                "a fast UPDATE assignment does not resolve in its point plan",
-            )
-        })?;
-    }
-    Ok(list)
-}
-
-/// Go `buildDelete`'s resolution of a multi-table DELETE's targets.
-pub fn delete_targets(
-    delete: &tidb_ast::DeleteStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-) -> Result<Vec<crate::plan_builder::delete_pruning::DeleteTarget>, tidb_planner_core_base::PlanError>
-{
-    resolve_names(catalog, current_database, ctx, |builder| builder.resolve_delete_targets(delete))
 }
 
 /// Every `(schema, table, foreign key)` of Go
@@ -1504,8 +589,14 @@ pub fn fk_writes(
             .into_iter()
             .collect(),
         tidb_ast::DmlStmt::Update(update) => match &update.kind {
-            tidb_ast::UpdateKind::Single(_) => build_tbl_2_update_columns(update, current_db)
-                .map(|spec| ("Update", spec))
+            tidb_ast::UpdateKind::Single(table) => stored_table(table, current_db)
+                .map(|source| {
+                    let columns = update.assignments.iter().filter_map(|assignment| assignment.col.last());
+                    ("Update", FkPlanSpec {
+                        updated_cols: columns.map(ToString::to_string).collect(),
+                        ..source.spec()
+                    })
+                })
                 .into_iter()
                 .collect(),
             tidb_ast::UpdateKind::Multi { from, .. } => {
@@ -1531,8 +622,8 @@ pub fn fk_writes(
             }
         },
         tidb_ast::DmlStmt::Delete(delete) => match &delete.kind {
-            tidb_ast::DeleteKind::Single(_) => fk_spec_for_delete(delete, current_db)
-                .map(|spec| ("Delete", spec))
+            tidb_ast::DeleteKind::Single(table) => stored_table(table, current_db)
+                .map(|source| ("Delete", source.spec()))
                 .into_iter()
                 .collect(),
             tidb_ast::DeleteKind::Multi { targets, from, .. } => joined_tables(from, current_db)
@@ -1545,7 +636,7 @@ pub fn fk_writes(
     }
 }
 
-/// A stored table of a multi-table write's join.
+/// A stored table a write names.
 struct JoinedTable<'a> {
     database: &'a str,
     table: &'a str,
@@ -1572,15 +663,16 @@ impl JoinedTable<'_> {
     }
 }
 
+fn stored_table<'a>(table: &'a tidb_ast::TableRef, current_db: &'a str) -> Option<JoinedTable<'a>> {
+    let (database, name) = tidb_infoschema::split_table_path(&table.name, current_db).ok()?;
+    Some(JoinedTable { database, table: name, alias: table.alias.as_deref() })
+}
+
 fn joined_tables<'a>(join: &'a tidb_ast::Join, current_db: &'a str) -> Vec<JoinedTable<'a>> {
     let mut tables = Vec::new();
     for node in std::iter::once(&join.left).chain(&join.right) {
         match node {
-            tidb_ast::JoinNode::Table(table) => {
-                if let Ok((database, name)) = tidb_infoschema::split_table_path(&table.name, current_db) {
-                    tables.push(JoinedTable { database, table: name, alias: table.alias.as_deref() });
-                }
-            }
+            tidb_ast::JoinNode::Table(table) => tables.extend(stored_table(table, current_db)),
             tidb_ast::JoinNode::Join(join) => tables.extend(joined_tables(join, current_db)),
             tidb_ast::JoinNode::Derived { .. } => {}
         }
@@ -1654,39 +746,4 @@ pub enum FKCascadeStmt {
     Delete(tidb_ast::DeleteStmt),
     /// `GenCascadeSetNullAST` / `GenCascadeUpdateAST`.
     Update(tidb_ast::UpdateStmt),
-}
-
-/// The single table a cascade statement writes (`genTableRefsAST`).
-pub trait CascadeTarget {
-    /// The statement's one target table, `None` for a multi-table form.
-    fn kind_table(&self) -> Option<&tidb_ast::TableRef>;
-}
-
-impl CascadeTarget for tidb_ast::DeleteStmt {
-    fn kind_table(&self) -> Option<&tidb_ast::TableRef> {
-        match &self.kind {
-            tidb_ast::DeleteKind::Single(table) => Some(table),
-            tidb_ast::DeleteKind::Multi { .. } => None,
-        }
-    }
-}
-
-impl CascadeTarget for tidb_ast::UpdateStmt {
-    fn kind_table(&self) -> Option<&tidb_ast::TableRef> {
-        match &self.kind {
-            tidb_ast::UpdateKind::Single(table) => Some(table),
-            tidb_ast::UpdateKind::Multi { .. } => None,
-        }
-    }
-}
-
-/// Go `getSingleTableNameAndAlias(ds.TableRefs) != nil`: the statement reads
-/// one table, named directly (no join, no derived table).
-fn deletes_from_a_single_table_name(delete: &tidb_ast::DeleteStmt) -> bool {
-    match &delete.kind {
-        tidb_ast::DeleteKind::Single(_) => true,
-        tidb_ast::DeleteKind::Multi { from, .. } => {
-            from.right.is_none() && matches!(from.left, tidb_ast::JoinNode::Table(_))
-        }
-    }
 }

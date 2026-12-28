@@ -173,16 +173,12 @@ pub mod catalog;
 pub mod create_view;
 pub mod calc_found_rows;
 pub mod cte;
-pub mod delete_pruning;
+pub mod delete;
 pub mod dml_source;
-pub(crate) mod dml_targets;
-pub mod update_targets;
-pub mod update_build;
-mod dml_visits;
+pub mod update;
 pub mod insert;
 pub mod insert_on_duplicate;
 pub mod insert_values;
-pub mod single_update;
 pub mod ordered_list;
 pub mod generated_assignments;
 pub mod expand;
@@ -736,11 +732,6 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// session's privilege manager, for
     /// [`Self::check_sub_query_privilege`]; `None` where Go has no manager.
     pub sub_query_privilege_check: Option<SubQueryPrivilegeCheck<'a>>,
-    /// A builder that only resolves the names a DML statement writes
-    /// (`resolve_update_targets` and its siblings, a pass Go folds into its
-    /// one `buildUpdate`/`buildDelete`): an uncorrelated subquery stands in as
-    /// a typed NULL (EXISTS as 0) instead of running a second time.
-    pub resolve_names_only: bool,
     /// Go `PlanContext`'s session-side reach for the statement builders:
     /// the privilege manager, the login user and the session manager.
     /// `None` builds as Go does without a privilege manager.
@@ -869,30 +860,6 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub in_delete_stmt: bool,
     /// Go `StmtCtx.InInsertStmt`: the statement is an INSERT or REPLACE.
     pub in_insert_stmt: bool,
-    /// The table qualifiers (lower-case, `""` for an unqualified one) under
-    /// which an UPDATE's SET expressions read `_tidb_commit_ts`: Go
-    /// `buildUpdate` keeps such a commit timestamp (`colRef.Has`), every
-    /// other one is pruned from the write's read.
-    pub(crate) update_commit_ts_refs: BTreeSet<String>,
-    /// Go `buildDelete` initializes the `Delete` root right after its source
-    /// (the lock, sort and limit included) and before the pruning projection.
-    /// When set, [`Self::build_dml_source`] draws that root's plan id at that
-    /// point and leaves the root in [`Self::dml_root`].
-    pub allocate_delete_root: bool,
-    /// The root [`Self::allocate_delete_root`] drew.
-    pub dml_root: Option<tidb_planner_core_operator_physicalop::BasePhysicalPlan>,
-    /// Go `buildDelete`'s `BuildOnDeleteFKTriggers`, which runs right after
-    /// the `Delete` root is initialized and before the pruning projection
-    /// and `DoOptimize`: called once that root drew its plan id.
-    pub on_delete_root: Option<&'a dyn Fn()>,
-    /// Asks a DELETE's build to prune its read to what removing its targets'
-    /// rows needs (`pruneAndBuildColPositionInfoForDelete`).
-    pub delete_targets: Option<delete_pruning::DeleteTargets>,
-    /// Go `Update.TblColPosInfos` / `Delete.TblColPosInfos`: where the tables
-    /// the write names sit in a row of its read.
-    pub tbl_col_pos_infos: Vec<tidb_planner_core_operator_physicalop::physical_common_plans::WrittenTable>,
-    /// An UPDATE's assignments.
-    pub update_assigns: Vec<tidb_planner_core_operator_physicalop::UpdateAssign>,
 
     /// Go `SessionVars`, narrowed exactly as the rewriter narrows it.
     pub flags: RewriterSessionFlags,
@@ -1095,25 +1062,6 @@ pub fn snapshot_schema_and_names(
         plan.schema_shared().cloned().unwrap_or_default(),
         plan.output_names_shared().cloned().unwrap_or_default(),
     )
-}
-
-/// The table qualifiers under which `update`'s SET expressions read
-/// `_tidb_commit_ts` (lower-case; `""` when unqualified).
-pub(crate) fn update_commit_ts_refs(update: &tidb_ast::UpdateStmt) -> BTreeSet<String> {
-    let mut refs = BTreeSet::new();
-    for assignment in &update.assignments {
-        let mut value = assignment.value.clone();
-        aggregation::visit_exprs(&mut value, &mut |node| {
-            if let Expr::Column(path) = node {
-                if path.last().is_some_and(|name| tidb_hack::go_to_lower(&name) == EXTRA_COMMIT_TS_NAME) {
-                    let table = if path.len() >= 2 { tidb_hack::go_to_lower(path[path.len() - 2].clone()) } else { String::new() };
-                    refs.insert(table);
-                }
-            }
-            false
-        });
-    }
-    refs
 }
 
 /// Go `rewriteExprNode`'s deferred output-name reset
@@ -2006,7 +1954,6 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             handle_helper: HandleColHelper::new(),
             subquery_evaluator: None,
             sub_query_privilege_check: None,
-            resolve_names_only: false,
             session_ctx: None,
             mpp_warning_sink: None,
             default_evaluator: None,
@@ -2046,13 +1993,6 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             in_update_or_delete_stmt: false,
             in_delete_stmt: false,
             in_insert_stmt: false,
-            update_commit_ts_refs: BTreeSet::new(),
-            allocate_delete_root: false,
-            dml_root: None,
-            on_delete_root: None,
-            delete_targets: None,
-            tbl_col_pos_infos: Vec::new(),
-            update_assigns: Vec::new(),
             flags: RewriterSessionFlags::default(),
             hints: RewriterHints::default(),
             join_hints: std::sync::Arc::new(tidb_planner_util::misc::JoinHints::default()),
@@ -2727,22 +2667,6 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     ) -> Result<Expression, PlanError> {
         self.check_sub_query_privilege()?;
         let Some(evaluator) = self.subquery_evaluator else {
-            if self.resolve_names_only {
-                return Ok(match (kind, inner.schema()) {
-                    (SubqueryKind::Scalar, Some(schema)) if schema.len() == 1 => {
-                        Expression::Constant(Constant::new(
-                            tidb_datatype::Datum::Null,
-                            (schema.columns[0].ret_type.clone().unwrap_or_else(|| {
-                                tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Null))
-                            })).into_inner(),
-                        ))
-                    }
-                    _ => Expression::Constant(Constant::new(
-                        tidb_datatype::Datum::Int(0),
-                        tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                    )),
-                });
-            }
             return Err(PlanError::internal(
                 "uncorrelated subquery evaluation requires the executor hook",
             ));
@@ -3654,38 +3578,23 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// `ErrTableaccessDenied` error Go attaches when the session has a user.
     fn append_select_visit(&mut self, db_name: &str, table_name: &str) {
         let table = tidb_ast::lower_name(table_name);
-        self.visit_info.push(visit_info::VisitInfo {
-            privilege: tidb_mysql::SelectPriv,
-            database: tidb_ast::lower_name(db_name),
-            table: table.clone(),
-            column: tidb_ast::Name::default(),
-            error: visit_info::VisitAuthError::TableAccessDenied {
-                command: "SELECT",
-                table,
-            },
-            dynamic_privs: Vec::new(),
-            dynamic_with_grant: false,
-            alter_writable: false,
-        });
+        let error = visit_info::VisitAuthError::TableAccessDenied { command: "SELECT", table: table.clone() };
+        self.append_visit_info(tidb_mysql::SelectPriv, tidb_ast::lower_name(db_name), table, error);
     }
 
     /// Go's locking-read visit (`buildSelect`): `DELETE|UPDATE|LOCK TABLES` on
     /// each locked table, whichever one the account holds being enough, with
     /// the `SELECT with locking clause` denial.
     fn append_lock_visit(&mut self, database: &str, table: &str) {
-        self.visit_info.push(visit_info::VisitInfo {
-            privilege: tidb_mysql::DeletePriv | tidb_mysql::UpdatePriv | tidb_mysql::LockTablesPriv,
-            database: database.into(),
-            table: table.into(),
-            column: tidb_ast::Name::default(),
-            error: visit_info::VisitAuthError::TableAccessDenied {
+        self.append_visit_info(
+            tidb_mysql::DeletePriv | tidb_mysql::UpdatePriv | tidb_mysql::LockTablesPriv,
+            database,
+            table,
+            visit_info::VisitAuthError::TableAccessDenied {
                 command: "SELECT with locking clause",
                 table: table.into(),
             },
-            dynamic_privs: Vec::new(),
-            dynamic_with_grant: false,
-            alter_writable: false,
-        });
+        );
     }
 
     /// Go `ExtractTableList(sel.From, false)` for a locking read without `OF`:
@@ -3775,9 +3684,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             return Ok(());
         };
         let mut refs = Vec::new();
-        update_targets::collect_tables(&from.left, &mut refs);
+        update::collect_tables(&from.left, &mut refs);
         if let Some(right) = &from.right {
-            update_targets::collect_tables(right, &mut refs);
+            update::collect_tables(right, &mut refs);
         }
         // A reference's table, none for a CTE.
         let info_of = |table: &TableRef| {
@@ -4282,7 +4191,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `isPointGetConvertableSchema`.
         let dml_reads_non_public_columns = self.in_update_or_delete_stmt
             && if self.in_delete_stmt {
-                delete_pruning::delete_read_keeps_non_public_column(table, self.delete_targets.as_ref().is_some_and(|input| input.has_fk))
+                delete::delete_read_keeps_non_public_column(table)
             } else {
                 table
                     .table
@@ -5705,35 +5614,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         PlanError::from(tidb_plannererrors::ERR_WRONG_ARGUMENTS.gen_with_stack_by_args(&["LIMIT".into()]))
     }
 
-    /// Builds the logical child consumed by a single-table `UPDATE` or
-    /// `DELETE`.
-    ///
-    /// Go does not turn this child into `SELECT *`. `buildUpdate` and
-    /// `buildDelete` start from the complete `DataSource` schema, apply the
-    /// write's WHERE / ORDER BY / LIMIT, then freeze the columns the DML
-    /// executor needs in a projection. In particular, that schema retains
-    /// hidden generated columns and the row handle while dropping the
-    /// synthetic commit-ts column.
-    ///
-    /// `select` is the clause-only statement synthesized by the executor from
-    /// the DML AST. Its field list is intentionally ignored.
-    pub fn build_dml_source(
-        &mut self,
-        select: &SelectStmt,
-        wrap_lock: bool,
-    ) -> Result<(LogicalPlan, u64), PlanError> {
-        self.with_dml_hints(select, |builder| {
-            builder.with_dml_ctes(select, |builder| {
-                builder.build_dml_source_in_block(select, wrap_lock)
-            })
-        })
-    }
-
     /// Go `buildUpdate`/`buildDelete`'s `if stmt.With != nil {
     /// b.buildWith(ctx, stmt.With) }`, right after the hints are pushed. The
     /// CTEs stay visible through the whole statement build, SET lists
     /// included, until the deferred `b.outerCTEs = b.outerCTEs[:l]`; the
-    /// built list is discarded, so a write builds no `Sequence`.
+    /// built list is discarded, so a write builds no `Sequence`. Go counts a
+    /// CTE's consumers only under a query's own `WITH` (`cteStack`: "Only the
+    /// cteStack of SelectStmt and SetOprStmt will be set"), so a write's CTE
+    /// has none and is not inlined unless a hint or variable asks.
     fn with_dml_ctes<T>(
         &mut self,
         select: &SelectStmt,
@@ -5742,11 +5630,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let outer_cte_depth = self.outer_ctes.len();
         let result = match &select.with {
             Some(with) => {
-                let counts = cte::update_cte_consumer_count(
-                    &tidb_ast::QueryStmt::Select(Box::new(select.clone())),
-                    with,
-                );
-                self.build_with(with, &counts).and_then(|_| build(self))
+                self.build_with(with, &vec![0; with.ctes.len()]).and_then(|_| build(self))
             }
             None => build(self),
         };
@@ -5775,28 +5659,34 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         result
     }
 
-    fn build_dml_source_in_block(
+    /// What Go `buildUpdate` and `buildDelete` keep for the whole statement:
+    /// its hints and its CTEs, and that it reads what it writes.
+    fn with_dml_scope<T>(
         &mut self,
         select: &SelectStmt,
-        wrap_lock: bool,
-    ) -> Result<(LogicalPlan, u64), PlanError> {
-        self.is_for_update_read = true;
+        build: impl FnOnce(&mut Self) -> Result<T, PlanError>,
+    ) -> Result<T, PlanError> {
         self.in_update_or_delete_stmt = true;
+        self.is_for_update_read = true;
+        self.with_dml_hints(select, |builder| builder.with_dml_ctes(select, build))
+    }
+
+    /// The read Go `buildUpdate` and `buildDelete` begin with: the sources,
+    /// the WHERE, the lock of a single table's rows, ORDER BY and LIMIT; and
+    /// the sources' columns (Go `oldSchemaLen`), without what the WHERE's
+    /// subqueries appended. `select` ([`dml_source`]) names the clauses alone.
+    fn build_dml_read(
+        &mut self,
+        select: &SelectStmt,
+        lock: bool,
+    ) -> Result<(LogicalPlan, std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>), PlanError> {
         let mut plan = self.build_table_refs(select.from.as_ref())?;
-        // Go buildUpdate.oldSchemaLen / buildDelete.oldSchema: WHERE may
-        // append an Apply result, which is not a column of a target table.
-        let (source_schema, source_names) = snapshot_schema_and_names(&plan);
+        let (schema, names) = snapshot_schema_and_names(&plan);
         let markers = BTreeMap::new();
         if let Some(where_clause) = &select.where_clause {
             plan = self.build_selection(plan, where_clause, &markers)?;
         }
-        if wrap_lock {
-            // Go `buildUpdate`/`buildDelete`: a single-table DML source locks
-            // its rows pessimistically right after the WHERE clause
-            // (`logical_plan_builder.go:6117` / `:6552`) — before ORDER BY,
-            // LIMIT, and the trailing projection, which is what puts the
-            // physical `SelectLock` between the reader and the projection in
-            // the optimized tree.
+        if lock {
             plan = self.build_select_lock(
                 plan,
                 tidb_planner_core_operator_logicalop::lock::SelectLockInfo {
@@ -5815,69 +5705,27 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
         // Go's `checkMaskingStateWrite` of the WHERE and ORDER BY rewrites.
         self.check_masking_state_writes(&plan, None)?;
+        Ok((plan, schema, names))
+    }
 
-        if self.allocate_delete_root {
-            self.dml_root = Some(tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(self.plan_ids, "Delete", 0));
-            if let Some(on_delete_root) = self.on_delete_root {
-                on_delete_root();
-            }
-        }
-        // Go's write prunes ExtraCommitTS (DELETE's column-position
-        // projection, UPDATE's `used` set) unless an UPDATE's SET
-        // expressions read it ("The commit timestamp is outside the writable
-        // row, but assignments may read it"). Keep the original column
-        // identities so handle metadata and physical access paths resolve
-        // against the same DataSource columns.
+    /// The projection Go `buildUpdate` and `buildDelete` put over their read:
+    /// the columns of `schema` in `keep`. They keep their identities, so
+    /// handles and access paths resolve against the same columns.
+    fn project_dml_read(&mut self, plan: LogicalPlan, schema: &Schema, names: &[FieldName], keep: &[bool]) -> LogicalPlan {
         self.opt_flag |= flags::ELIMINATE_PROJECTION;
-        // Go prunes what the write does not need: a DELETE's target tables
-        // keep the handle's and the indexes' columns
-        // (`pruneAndBuildColPositionInfoForDelete`), a multi-table UPDATE
-        // keeps the updated aliases and what its SET expressions read.
-        let keep_mask = self
-            .delete_targets
-            .take()
-            .and_then(|input| self.prune_and_build_col_position_info_for_delete(&input, &source_schema, &source_names))
-            .map(|(keep, written)| {
-                self.tbl_col_pos_infos = written;
-                keep
-            });
-        let kept = source_schema
+        let (output, output_names) = kept_output(schema, names, keep);
+        let exprs = schema
             .columns
             .iter()
-            .enumerate()
-            .filter(|(position, column)| {
-                (column.id != EXTRA_COMMIT_TS_ID
-                    || source_names.get(*position).is_some_and(|name| {
-                        self.update_commit_ts_refs.contains("")
-                            || self.update_commit_ts_refs.contains(name.names.table.lower.as_str())
-                    }))
-                    && keep_mask.as_ref().is_none_or(|mask| mask[*position])
-            })
-            .collect::<Vec<_>>();
-        let expressions = kept
-            .iter()
-            .map(|(_, column)| Expression::Column((*column).clone()))
-            .collect::<Vec<_>>();
-        let mut output_columns = kept
-            .iter()
-            .map(|(_, column)| (*column).clone())
-            .collect::<Vec<_>>();
-        for (index, column) in output_columns.iter_mut().enumerate() {
-            column.index = index as i64;
-        }
-        let output_names = kept
-            .iter()
-            .filter_map(|(index, _)| source_names.get(*index).cloned())
-            .collect::<Vec<_>>();
-        let mut projection =
-            LogicalProjection::new(self.base(LogicalProjection::TYPE), expressions);
+            .zip(keep)
+            .filter(|(_, keep)| **keep)
+            .map(|(column, _)| Expression::Column(column.clone()))
+            .collect();
+        let mut projection = LogicalProjection::new(self.base(LogicalProjection::TYPE), exprs);
         projection.base.set_children(vec![plan]);
-        projection
-            .base
-            .base
-            .set_schema(Some(Schema::new(output_columns)));
+        projection.base.base.set_schema(Some(output));
         projection.base.base.set_output_names(output_names);
-        Ok((LogicalPlan::Projection(Box::new(projection)), self.get_opt_flag()))
+        LogicalPlan::Projection(Box::new(projection))
     }
 
     /// Go `PlannerSelectBlockAsName`: the alias each select block of the
@@ -6169,7 +6017,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             if !lock.of.is_empty() {
                 let mut refs = Vec::new();
                 for node in select.from.iter().flat_map(|from| std::iter::once(&from.left).chain(from.right.as_ref())) {
-                    update_targets::collect_tables(node, &mut refs);
+                    update::collect_tables(node, &mut refs);
                 }
                 // Go `StmtCtx.LockTableIDs`.
                 let mut table_ids = std::collections::BTreeSet::new();
@@ -6544,15 +6392,30 @@ impl<S: TableSource> PlanBuilder<'_, S, tidb_sessionctx::StmtContext> {
         self.enable_skew_distinct_agg = self.ctx.enable_skew_distinct_agg();
         self.index_lookup_push_down_session = self.ctx.index_lookup_push_down_session();
     }
+}
 
-    /// See [`Self::resolve_names_only`]. The names resolve under the
-    /// session's settings, as in the build this stands beside.
-    #[must_use]
-    pub fn for_name_resolution(mut self) -> Self {
-        self.init_session_vars();
-        self.resolve_names_only = true;
-        self
-    }
+/// Whether a write reads one stored table, named directly (Go
+/// `getSingleTableNameAndAlias(TableRefs) != nil`).
+fn reads_one_table(select: &SelectStmt) -> bool {
+    select
+        .from
+        .as_ref()
+        .is_some_and(|from| from.right.is_none() && matches!(from.left, tidb_ast::JoinNode::Table(_)))
+}
+
+/// The columns of `schema` in `keep`, each indexed by its new place, and
+/// their names.
+fn kept_output(schema: &Schema, names: &[FieldName], keep: &[bool]) -> (Schema, Vec<FieldName>) {
+    let kept = || keep.iter().enumerate().filter_map(|(position, keep)| keep.then_some(position));
+    let columns = kept()
+        .enumerate()
+        .map(|(index, position)| {
+            let mut column = schema.columns[position].clone();
+            column.index = index as i64;
+            column
+        })
+        .collect();
+    (Schema::new(columns), kept().filter_map(|position| names.get(position).cloned()).collect())
 }
 
 /// The `types.FieldName` of one column of a table read.

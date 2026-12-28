@@ -1824,6 +1824,7 @@ pub fn cached_dml_physical_plan(
     ctx: &StmtContext,
     cacheability: crate::plan_cache_rebuild::PlanCacheabilityContext,
 ) -> Result<Option<(tidb_planner_core_operator_physicalop::PhysicalPlan, bool)>, DriverError> {
+    use crate::dml_optimize::DmlWrite;
     let Stmt::Dml(dml) = statement else {
         return Ok(None);
     };
@@ -1845,70 +1846,15 @@ pub fn cached_dml_physical_plan(
         let cacheable = keeps_plan(&root, ctx, cacheability);
         return Ok(Some((root, cacheable)));
     }
-    let (operator, source, write) = match dml.as_ref() {
-        tidb_ast::DmlStmt::Update(update) => (
-            "Update",
-            crate::dml_optimize::update_source_query(update),
-            crate::dml_optimize::MultiDmlRef::Update(update.as_ref()),
-        ),
-        tidb_ast::DmlStmt::Delete(delete) => (
-            "Delete",
-            crate::dml_optimize::delete_source_query(delete),
-            crate::dml_optimize::MultiDmlRef::Delete(delete.as_ref()),
-        ),
+    let write = match dml.as_ref() {
+        tidb_ast::DmlStmt::Update(update) => DmlWrite::Update(update),
+        tidb_ast::DmlStmt::Delete(delete) => DmlWrite::Delete(delete),
         _ => return Ok(None),
-    };
-    let Some(source) = source else {
-        // A multi-table UPDATE or DELETE: Go caches its plan as it does a
-        // single table's.
-        ctx.start_prepared_range_tracking();
-        let (root, _) = crate::dml_optimize::multi_dml_physical_plan(
-            hooks,
-            write,
-            catalog,
-            current_database,
-            ctx,
-            crate::optimize::BuildVisits::Cached,
-        )?;
-        if ctx.skip_plan_cache() {
-            return Ok(Some((root, false)));
-        }
-        let cacheable = keeps_plan(&root, ctx, cacheability);
-        return Ok(Some((root, cacheable)));
-    };
-    let source = Some(source);
-    let write = Some(write);
-    let fk_spec = match dml.as_ref() {
-        tidb_ast::DmlStmt::Update(update) => {
-            crate::dml_optimize::build_tbl_2_update_columns(update, current_database)
-        }
-        tidb_ast::DmlStmt::Delete(delete) => {
-            crate::dml_optimize::fk_spec_for_delete(delete, current_database)
-        }
-        _ => return Ok(None),
-    };
-    let Ok(fk_spec) = fk_spec else {
-        return Ok(None);
     };
     ctx.start_prepared_range_tracking();
-    let root = crate::dml_optimize::physical_dml_plan_with_cache_mode(
-        hooks,
-        operator,
-        source.as_ref(),
-        write,
-        catalog,
-        current_database,
-        ctx,
-        true,
-        std::slice::from_ref(&fk_spec),
-        None,
-        crate::optimize::BuildVisits::Cached,
-        None,
-    )?;
-    if ctx.skip_plan_cache() {
-        return Ok(Some((root, false)));
-    }
-    let cacheable = keeps_plan(&root, ctx, cacheability);
+    let visits = crate::optimize::BuildVisits::Cached;
+    let (root, _) = crate::dml_optimize::optimize(hooks, write, catalog, current_database, ctx, visits)?;
+    let cacheable = !ctx.skip_plan_cache() && keeps_plan(&root, ctx, cacheability);
     Ok(Some((root, cacheable)))
 }
 

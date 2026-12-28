@@ -1793,19 +1793,16 @@ impl OwnedRewrite for PushDownTopN<'_> {
                     Descend::Children(crate::fold::Downs::from_elem(None, child_count))
                 }
             },
-            // Go `LogicalLock.PushDownTopN` (`logical_lock.go:96`): a lock TiDB
-            // does not implement lets the TopN through.
-            LogicalPlan::Lock(_) => {
-                let pushes = super::LogicalLock::pushes_topn_into_child(topn.is_some());
-                if pushes {
+            // Go `LogicalLock.PushDownTopN`: a TopN goes through the lock,
+            // and without one nothing below the lock is visited, so a
+            // `LIMIT` there stays a Limit over its Sort.
+            LogicalPlan::Lock(_) => match topn {
+                Some(topn) => {
                     self.stash.push(PendingTopN::Nothing);
-                    Descend::Children(crate::fold::Downs::from_iter([topn]))
-                } else {
-                    self.stash
-                        .push(topn.map_or(PendingTopN::Nothing, PendingTopN::Reattach));
-                    Descend::Children(crate::fold::Downs::from_iter([None]))
+                    Descend::Children(crate::fold::Downs::from_iter([Some(topn)]))
                 }
-            }
+                None => Descend::Stop(()),
+            },
             // Go `LogicalMemTable.PushDownTopN` (`logical_mem_table.go:114`):
             // the TopN is ALWAYS re-attached; only hints travel inward, to the
             // extractor.

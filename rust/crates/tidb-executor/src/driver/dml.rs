@@ -19,6 +19,7 @@
 //! the `executor` package's `InsertExec` / `UpdateExec` / `DeleteExec`.
 
 pub use tidb_planner::plan_cache::{PlanCacheExecution, PlanCacheStmt};
+pub use tidb_planner::dml_optimize::DmlWrite;
 pub(crate) use tidb_planner::dml_optimize::*;
 use super::*;
 use crate::insert::InsertExec;
@@ -385,57 +386,21 @@ fn build_dml_visit_info(
     ctx: &crate::StmtContext,
     no_execution: bool,
 ) -> Result<Vec<tidb_planner::plan_builder::visit_info::VisitInfo>, DriverError> {
-    use {multi_dml_physical_plan, MultiDmlRef};
-    use super::planner_bridge::BuildVisits;
     let hooks = &super::planner_bridge::driver_hooks(catalog).with_no_execution(no_execution);
-    let mut visits = Vec::new();
-    let (operator, write, source, fk_spec) = match dml {
-        tidb_ast::DmlStmt::Update(update) => match update_source_query(update) {
-            Some(source) => (
-                "Update",
-                MultiDmlRef::Update(update),
-                source,
-                build_tbl_2_update_columns(update, current_db)?,
-            ),
-            None => {
-                let write = MultiDmlRef::Update(update);
-                multi_dml_physical_plan(hooks, write, catalog, current_db, ctx, BuildVisits::Collect(&mut visits))?;
-                return Ok(visits);
-            }
-        },
-        tidb_ast::DmlStmt::Delete(delete) => match delete_source_query(delete) {
-            Some(source) => (
-                "Delete",
-                MultiDmlRef::Delete(delete),
-                source,
-                fk_spec_for_delete(delete, current_db)?,
-            ),
-            None => {
-                let write = MultiDmlRef::Delete(delete);
-                multi_dml_physical_plan(hooks, write, catalog, current_db, ctx, BuildVisits::Collect(&mut visits))?;
-                return Ok(visits);
-            }
-        },
+    let write = match dml {
+        tidb_ast::DmlStmt::Update(update) => DmlWrite::Update(update),
+        tidb_ast::DmlStmt::Delete(delete) => DmlWrite::Delete(delete),
         // Go `buildInsert`: the source, then the VALUES lists and the ON
         // DUPLICATE assignments.
         tidb_ast::DmlStmt::Insert(insert) => {
             let (_, planned) = build_insert_plan(hooks, insert, catalog, current_db, ctx, false)?;
             return Ok(planned.visits);
         }
-        _ => return Ok(visits),
+        _ => return Ok(Vec::new()),
     };
-    physical_dml_plan_with_cache_mode(hooks, operator,
-        Some(&source),
-        Some(write),
-        catalog,
-        current_db,
-        ctx,
-        false,
-        std::slice::from_ref(&fk_spec),
-        None,
-        BuildVisits::Collect(&mut visits),
-        None,
-    )?;
+    let mut visits = Vec::new();
+    let collect = super::planner_bridge::BuildVisits::Collect(&mut visits);
+    tidb_planner::dml_optimize::optimize(hooks, write, catalog, current_db, ctx, collect)?;
     Ok(visits)
 }
 
@@ -833,53 +798,29 @@ pub fn run_update_stmt(
     run_update_stmt_with_physical(update, catalog, current_db, ctx, None)
 }
 
-/// The ordinary UPDATE executor, optionally consuming the cached
-/// `Update.SelectPlan` selected by the shared physical planner.
-/// Go `Compiler.Compile` for an UPDATE: `buildUpdate`'s refusals,
-/// `planner.Optimize` and `CheckPrivilege` over the build's visit infos,
-/// answering the final plan [`run_update_stmt_with_physical`] executes.
+/// Go `Compiler.Compile` for an UPDATE or DELETE: the final plan
+/// [`run_update_stmt_with_physical`] or [`run_delete_stmt_with_physical`]
+/// executes.
 ///
 /// # Errors
 ///
 /// The build's refusals, the optimizer's and the privilege check's errors.
-pub fn compile_update_plan(
-    update: &tidb_ast::UpdateStmt,
+pub fn compile_dml_plan(
+    write: DmlWrite<'_>,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>, DriverError> {
-    // Go `buildUpdateLists` resolves a CTE target's assignment columns and
-    // then refuses it (1288); `update_target_columns` takes the same steps.
-    if let tidb_ast::UpdateKind::Single(table) = &update.kind {
-        if super::planner_bridge::is_cte(update.with.as_ref(), table) {
-            super::planner_bridge::update_target_columns(update, catalog, current_db, ctx)?;
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_NON_UPDATABLE_TABLE
-                    .gen_with_stack_by_args(&[(table.name.join(".")).into(), "UPDATE".into()]),
-            ));
-        }
-    }
-    let source = update_source_query(update);
-    // Go `planner.Optimize`.
-    let optimize = super::start_optimize_region();
-    let physical = match &update.kind {
-            tidb_ast::UpdateKind::Single(_) => physical_dml_plan(&crate::driver::planner_bridge::driver_hooks(catalog), "Update",
-                source.as_ref(),
-                MultiDmlRef::Update(update),
-                catalog,
-                current_db,
-                ctx,
-                &build_tbl_2_update_columns(update, current_db)?,
-            ),
-            tidb_ast::UpdateKind::Multi { .. } => multi_dml_physical_plan(&crate::driver::planner_bridge::driver_hooks(catalog), MultiDmlRef::Update(update),
-                catalog,
-                current_db,
-                ctx,
-                super::planner_bridge::BuildVisits::Check,
-            )
-            .map(|(plan, _)| plan),
-    }?;
-    optimize.end();
+    let region = super::start_optimize_region();
+    let (physical, _) = tidb_planner::dml_optimize::optimize(
+        &super::planner_bridge::driver_hooks(catalog),
+        write,
+        catalog,
+        current_db,
+        ctx,
+        super::planner_bridge::BuildVisits::Check,
+    )?;
+    region.end();
     Ok(std::sync::Arc::new(physical))
 }
 
@@ -895,14 +836,14 @@ pub fn run_update_stmt_with_physical(
     physical_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
 ) -> Result<u64, DriverError> {
     let Some(plan) = physical_plan else {
-        let mut plan = compile_update_plan(update, catalog, current_db, ctx)?;
+        let mut plan = compile_dml_plan(DmlWrite::Update(update), catalog, current_db, ctx)?;
         return run_update_stmt_with_physical(update, catalog, current_db, ctx, Some(&mut plan));
     };
     if is_table_dual(plan) {
         crate::explain::publish_shared_physical_process_info(ctx, plan, catalog)?;
         return Ok(0);
     }
-    prepare_update_plan(
+    prepare_dml_plan(
         tidb_planner_core_operator_physicalop::PhysicalPlan::make_unique(plan),
         catalog,
         ctx,
@@ -925,8 +866,9 @@ fn is_table_dual(plan: &tidb_planner_core_operator_physicalop::PhysicalPlan) -> 
     matches!(plan, tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(_))
 }
 
-/// Go `ExecStmt.buildExecutor`'s preparation of an UPDATE plan.
-fn prepare_update_plan(
+/// Go `ExecStmt.buildExecutor`'s preparation of an UPDATE or DELETE
+/// plan.
+fn prepare_dml_plan(
     plan: &mut tidb_planner_core_operator_physicalop::PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
@@ -1005,34 +947,17 @@ pub fn try_point_plan(
             tidb_ast::QueryStmt::SetOpr(_) => (PointPlanKind::Other, Ok(None)),
         },
         tidb_ast::Stmt::Dml(dml) => {
-            let (source, write_privilege) = match dml.as_ref() {
-                tidb_ast::DmlStmt::Update(update) if try_update_point_plan(update) => {
-                    (update_source_query(update), tidb_mysql::UpdatePriv)
-                }
-                tidb_ast::DmlStmt::Delete(delete) => (delete_source_query(delete), tidb_mysql::DeletePriv),
-                _ => (None, tidb_mysql::UpdatePriv),
+            let write = match dml.as_ref() {
+                tidb_ast::DmlStmt::Update(update) => Some(DmlWrite::Update(update)),
+                tidb_ast::DmlStmt::Delete(delete) => Some(DmlWrite::Delete(delete)),
+                _ => None,
             };
-            match source {
-                Some(tidb_ast::QueryStmt::Select(select)) => (
+            match write {
+                Some(write) => (
                     PointPlanKind::Dml,
-                    super::point_get_plan::try_dml_point_plan(
-                        &select,
-                        catalog,
-                        current_db,
-                        ctx,
-                        &plan_ids,
-                        &|database, table| {
-                            crate::table_privilege::check_fast_plan_privilege(
-                                ctx,
-                                catalog,
-                                database,
-                                table,
-                                &[tidb_mysql::SelectPriv, write_privilege],
-                            )
-                        },
-                    ),
+                    Ok(tidb_planner::dml_optimize::try_dml_point_plan(write, catalog, current_db, ctx, &plan_ids)),
                 ),
-                _ => (PointPlanKind::Other, Ok(None)),
+                None => (PointPlanKind::Other, Ok(None)),
             }
         }
         _ => (PointPlanKind::Other, Ok(None)),
@@ -1120,92 +1045,6 @@ pub fn run_delete_stmt(
     run_delete_stmt_with_physical(delete, catalog, current_db, ctx, None, None)
 }
 
-/// Go `buildDelete`'s refusals of a single-table DELETE's target. The outer
-/// error is a name without a database, which Go's preprocessor raises.
-fn check_delete_target(
-    delete: &tidb_ast::DeleteStmt,
-    table_ref: &tidb_ast::TableRef,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<Result<(), tidb_planner_core_base::PlanError>, DriverError> {
-    use tidb_planner_core_base::PlanError;
-    // `isCTE(tblW)` comes first: a CTE shadows any table of its name.
-    if super::planner_bridge::is_cte(delete.with.as_ref(), table_ref) {
-        return Ok(Err(PlanError::from(
-            tidb_plannererrors::ERR_NON_UPDATABLE_TABLE
-                .gen_with_stack_by_args(&[(table_ref.name.join(".")).into(), "DELETE".into()]),
-        )));
-    }
-    let (database, name) = single_table_name(table_ref, current_db)?;
-    Ok(match catalog.get_in(&database, &name) {
-        Some(TableEntry::View(_)) => {
-            Err(PlanError::internal(format!("delete view {name} is not supported now")))
-        }
-        Some(TableEntry::Sequence(_)) => {
-            Err(PlanError::internal(format!("delete sequence {name} is not supported now")))
-        }
-        Some(TableEntry::Kv(kv)) => tidb_planner::util::check_mview_updatable(
-            &tidb_planner::util::MViewSessionVars::of(ctx),
-            &kv.read_meta(),
-            &name,
-            "DELETE",
-        ),
-        _ => Ok(()),
-    })
-}
-
-/// The ordinary DELETE executor, optionally consuming the cached
-/// `Delete.SelectPlan` selected by the shared physical planner.
-/// Go `Compiler.Compile` for a DELETE: `buildDelete`'s refusals,
-/// `planner.Optimize` and `CheckPrivilege` over the build's visit infos,
-/// answering the final plan [`run_delete_stmt_with_physical`] executes.
-///
-/// # Errors
-///
-/// The build's refusals, the optimizer's and the privilege check's errors.
-pub fn compile_delete_plan(
-    delete: &tidb_ast::DeleteStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>, DriverError> {
-    let source = delete_source_query(delete);
-    if let (tidb_ast::DeleteKind::Single(table_ref), Some(source)) = (&delete.kind, &source) {
-        if let Err(refusal) = check_delete_target(delete, table_ref, catalog, current_db, ctx)? {
-            return Err(super::planner_error_to_driver(super::planner_bridge::refusal_after_source(
-                &super::planner_bridge::driver_hooks(catalog),
-                source,
-                refusal,
-                catalog,
-                current_db,
-                ctx,
-            )));
-        }
-    }
-    // Go `planner.Optimize`.
-    let optimize = super::start_optimize_region();
-    let physical = match &delete.kind {
-            tidb_ast::DeleteKind::Single(_) => physical_dml_plan(&crate::driver::planner_bridge::driver_hooks(catalog), "Delete",
-                source.as_ref(),
-                MultiDmlRef::Delete(delete),
-                catalog,
-                current_db,
-                ctx,
-                &fk_spec_for_delete(delete, current_db)?,
-            ),
-            tidb_ast::DeleteKind::Multi { .. } => multi_dml_physical_plan(&crate::driver::planner_bridge::driver_hooks(catalog), MultiDmlRef::Delete(delete),
-                catalog,
-                current_db,
-                ctx,
-                super::planner_bridge::BuildVisits::Check,
-            )
-            .map(|(plan, _)| plan),
-    }?;
-    optimize.end();
-    Ok(std::sync::Arc::new(physical))
-}
-
 /// Runs a DELETE through its already optimized physical plan (Go
 /// `DeleteExec`).
 pub fn run_delete_stmt_with_physical(
@@ -1218,17 +1057,14 @@ pub fn run_delete_stmt_with_physical(
 ) -> Result<u64, DriverError> {
     use tidb_planner_core_operator_physicalop::PhysicalPlan;
     let Some(plan) = physical_plan else {
-        let mut plan = compile_delete_plan(delete, catalog, current_db, ctx)?;
+        let mut plan = compile_dml_plan(DmlWrite::Delete(delete), catalog, current_db, ctx)?;
         return run_delete_stmt_with_physical(delete, catalog, current_db, ctx, Some(&mut plan), batch);
     };
     if is_table_dual(plan) {
         crate::explain::publish_shared_physical_process_info(ctx, plan, catalog)?;
         return Ok(0);
     }
-    let prepared = PhysicalPlan::make_unique(plan);
-    mark_dml_point_source_lock(prepared, ctx.pessimistic_transaction());
-    crate::mem_table_retrieval::prepare_execution_plan(prepared, catalog, ctx)?;
-    crate::isolation_advise::advise_optimize_with_plan(ctx, prepared, false);
+    prepare_dml_plan(PhysicalPlan::make_unique(plan), catalog, ctx)?;
     crate::explain::publish_shared_physical_process_info(ctx, plan, catalog)?;
     crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
     // Go `runStmt` -> `handleNoDelayExecutor` -> the DML executor's `Next`.

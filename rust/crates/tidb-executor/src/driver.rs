@@ -51,12 +51,10 @@ pub(crate) mod dml;
 pub use crate::insert_common::insert_target_layout_builds;
 #[cfg(any(test, feature = "test-util"))]
 pub use crate::update::update_table_meta_builds;
-pub(crate) use tidb_planner::from_scope as from;
 pub(crate) mod mview_cast;
 pub mod mview_complete_delta_apply;
 pub mod mview_delta_merge;
 pub(crate) mod mview_delta_merge_agg_builder;
-pub(crate) use tidb_planner::dml_optimize::{multi_dml_explain_plan, MultiDmlRef};
 
 pub use dml::dml_visit_info;
 /// Go `PlanBuilder.Build` for a query whose plan is discarded: the visit
@@ -89,7 +87,6 @@ pub(crate) mod write_cast;
 // `driver::…` exactly as before the split.
 use tidb_infoschema::*;
 pub use dml::*;
-pub(crate) use from::*;
 pub use tidb_planner::plan_cache::*;
 pub use set_opr::*;
 pub(crate) use write_cast::*;

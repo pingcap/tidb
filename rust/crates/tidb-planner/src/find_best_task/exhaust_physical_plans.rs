@@ -45,7 +45,6 @@ use tidb_planner_core_operator_physicalop::{
     PhysicalPlan, PlanBox,
 };
 use tidb_planner_property::stats_info::{HistCollExt, StatsInfo};
-use tidb_planner_property::task_type::TaskType;
 use tidb_planner_property::{IndexJoinRuntimeProp, MppPartitionType, PhysicalPropMatchResult, PhysicalProperty};
 use tidb_planner_util::path::AccessPath;
 use tidb_ranger::types::{Ranges, SharedRanges};
@@ -720,11 +719,7 @@ pub(super) fn get_best_index_join_inner_task_by_prop(
     if !prop.is_sort_item_empty() && !inner_cop_task.keep_order {
         return Ok(Task::invalid_task());
     }
-    let task = Task::Cop(Box::new(inner_cop_task));
-    if prop.task_tp == TaskType::Root {
-        return task.into_root_task_in(ctx.allocator, ctx.expression_evaluator, ctx.mpp_warning_sink);
-    }
-    Ok(task)
+    super::convert_scan::finish_cop_task(prop, inner_cop_task, ctx)
 }
 
 /// Whether the probe reads in the order `prop` asks for, and backward.

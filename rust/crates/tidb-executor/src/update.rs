@@ -312,7 +312,7 @@ pub(crate) fn execute(
         collect_stats,
     };
     if exec.targets.len() > 1 {
-        check_update_list(&exec.targets)?;
+        check_update_list(root, &metas)?;
         exec.find_tables_updated_twice();
     }
     let fk = std::cell::RefCell::new(crate::foreign_key::WithForeignKeyTrigger::build(&root.fk_triggers, catalog)?);
@@ -392,32 +392,51 @@ fn update_targets<'a>(
 /// neither its primary key nor its partition columns through either of them
 /// (`ER_MULTI_UPDATE_KEY_CONFLICT`, naming the first alias and the
 /// conflicting one).
-fn check_update_list(targets: &[UpdateTarget<'_>]) -> Result<(), DriverError> {
+fn check_update_list(root: &PhysicalDmlRoot, metas: &UpdateTableMetas) -> Result<(), DriverError> {
     let mut updated: Vec<(&WrittenTable, bool)> = Vec::new();
-    for target in targets.iter().filter(|target| !target.assigned.is_empty()) {
-        let partition = target.meta.table.partition();
-        let updates_key = target.assigned.iter().any(|offset| {
-            let column = &target.meta.columns[*offset];
-            column.field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)
+    for (position, (written, meta)) in root.tbl_col_pos_infos.iter().zip(&metas.0).enumerate() {
+        let partition = meta.table.partition();
+        let mut update = false;
+        let mut updates_key = false;
+        for assign in root.update_assigns.iter().filter(|assign| assign.table == position) {
+            let Some(column) = meta.columns.get(assign.column) else {
+                continue;
+            };
+            update = true;
+            updates_key |= column.field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)
                 || partition.is_some_and(|partition| {
                     partition
                         .dependencies
                         .iter()
                         .any(|name| tidb_hack::GoCaseCompare::go_lower_eq(name.as_str(), column.name.original()))
-                })
-        });
-        let other = updated.iter().find(|(other, _)| other.col_pos.tbl_id == target.written.col_pos.tbl_id);
-        match other {
-            None => updated.push((target.written, updates_key)),
+                });
+        }
+        if !update {
+            continue;
+        }
+        match updated.iter().find(|(other, _)| other.col_pos.tbl_id == written.col_pos.tbl_id) {
+            None => updated.push((written, updates_key)),
             Some((other, other_updates_key)) if updates_key || *other_updates_key => {
                 return Err(DriverError::from(tidb_plannererrors::ERR_MULTI_UPDATE_KEY_CONFLICT.gen_with_stack_by_args(
-                    &[other.visible().into(), target.written.visible().into()],
+                    &[other.visible().into(), written.visible().into()],
                 )));
             }
             Some(_) => {}
         }
     }
     Ok(())
+}
+
+/// What Go `buildUpdate` refuses once the read is built, for a plan that is
+/// only reported.
+pub(crate) fn check_for_explain(
+    root: &PhysicalDmlRoot,
+    catalog: &SessionExtendedInfoSchema,
+) -> Result<(), DriverError> {
+    if root.tbl_col_pos_infos.len() < 2 || root.update_assigns.is_empty() {
+        return Ok(());
+    }
+    check_update_list(root, &*UpdateTableMetas::of(&root.tbl_col_pos_infos, catalog, &root.exec_memo)?)
 }
 
 impl UpdateExec<'_> {

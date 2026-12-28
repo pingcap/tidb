@@ -22,7 +22,7 @@ use std::any::Any;
 use tidb_ast::{Visitable, Visitor};
 use tidb_hack::go_to_lower;
 
-use crate::plan_builder::dml_targets::DeleteSources;
+use crate::plan_builder::delete::DeleteSources;
 use tidb_mysql::consts::{
     MaxBitDisplayWidth, MaxDecimalScale, MaxDecimalWidth, MaxDoublePrecisionLength,
     MaxFieldCharLength, MaxFieldVarCharLength, MaxFloatingTypeScale, MaxFloatingTypeWidth,
@@ -2974,7 +2974,7 @@ mod preprocessor_tests {
 /// `select 1 from (select a from t0 limit 1 union all select a from t0 limit 1) tmp`,
 /// which Go rejects with 1221.
 pub fn validate_query_usage(
-    query: &tidb_ast::QueryStmt,
+    query: &impl tidb_ast::Visitable,
     ctx: &tidb_sessionctx::StmtContext,
 ) -> Result<(), tidb_driver_error::DriverError> {
     struct QueryUsage {

@@ -3086,9 +3086,6 @@ fn lock_pruning_keeps_handles_only_for_a_supported_lock() {
 
     op.lock.lock_type = SelectLockType::None;
     assert_eq!(op.prune_columns_local(vec![column(1)]).len(), 1);
-    // A TopN always goes through the lock rather than removing it.
-    assert!(LogicalLock::pushes_topn_into_child(true));
-    assert!(!LogicalLock::pushes_topn_into_child(false));
 }
 
 /// Go `LogicalSequence`'s three single-child rules (`logical_sequence.go:47`,

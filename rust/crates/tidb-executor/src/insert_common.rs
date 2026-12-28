@@ -28,7 +28,7 @@ use tidb_driver_error::{DriverError, ExecError};
 use tidb_expr::expression::Expression;
 use tidb_goruntime::sync::Mutex;
 use tidb_infoschema::{split_table_path, SessionExtendedInfoSchema, TableEntry};
-use tidb_planner::plan_builder::update_build::WRITE_ROW_ID_REFUSED;
+use tidb_planner::plan_builder::update::WRITE_ROW_ID_REFUSED;
 use tidb_table::tables::auto_increment::get_auto_record_id;
 use tidb_kv::storage::TableStorage;
 use tidb_kv::Key;
