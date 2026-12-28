@@ -1003,11 +1003,26 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 	if statsVer != statistics.Version2 {
 		return false, 0, nil
 	}
-	topnTotalCnt = topn.TotalCount()
+	// TopN.TotalCount sums uint64 counts without checking for overflow.
+	if topn != nil {
+		for _, item := range topn.TopN {
+			if item.Count > math.MaxUint64-topnTotalCnt {
+				return false, 0, nil
+			}
+			topnTotalCnt += item.Count
+		}
+	}
 	histTotalCnt = hist.NotNullCount()
 	totalCnt = float64(topnTotalCnt) + histTotalCnt + float64(nullCnt)
 	if totalCnt <= 0 || histTotalCnt < 0 || nullCnt < 0 {
 		return false, 0, nil
+	}
+	if histTotalCnt == 0 {
+		for _, bucket := range hist.Buckets {
+			if bucket.Count != 0 || bucket.Repeat != 0 {
+				return false, 0, nil
+			}
+		}
 	}
 	isStringIndex := isIndex && types.IsString(tp.GetType())
 
@@ -1118,14 +1133,14 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 		if len(selected) != 2*histBucketsLen {
 			return false, 0, nil
 		}
-		// Use the exact histogram count to check the sum before adding repeats.
-		// A malformed sum can overflow int64 and manufacture residual rows.
-		histCount := hist.Buckets[histBucketsLen-1].Count
-		var bucketRepeatTotalCnt, bucketRepeatSelectedCnt, lowerBoundMatchCnt int64
+		// Each repeat must fit in its bucket's mass. With nondecreasing counts,
+		// the accumulated repeats cannot exceed the histogram count.
+		var prevCount, bucketRepeatTotalCnt, bucketRepeatSelectedCnt, lowerBoundMatchCnt int64
 		for i, bucket := range hist.Buckets {
-			if bucket.Repeat < 0 || bucket.Repeat > histCount-bucketRepeatTotalCnt {
+			if bucket.Count < prevCount || bucket.Repeat < 0 || bucket.Repeat > bucket.Count-prevCount {
 				return false, 0, nil
 			}
+			prevCount = bucket.Count
 			bucketRepeatTotalCnt += bucket.Repeat
 			if selected[2*i] {
 				lowerBoundMatchCnt++
@@ -1134,7 +1149,7 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 				bucketRepeatSelectedCnt += bucket.Repeat
 			}
 		}
-		residualCount = float64(histCount - bucketRepeatTotalCnt)
+		residualCount = float64(prevCount - bucketRepeatTotalCnt)
 		var lowerBoundsRatio, upperBoundsRatio, lowerBoundsSel, upperBoundsSel float64
 		upperBoundsRatio = min(float64(bucketRepeatTotalCnt)/histTotalCnt, 1)
 		lowerBoundsRatio = 1 - upperBoundsRatio

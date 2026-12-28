@@ -2734,29 +2734,67 @@ func testLikeFilterStatsValidation(t *testing.T, collation string) {
 			StatsLoadedStatus: statistics.NewStatsFullLoadStatus()})
 		return coll
 	}
+	for _, tc := range []struct{ name, value string }{
+		{"overflowing-topn-match", "az"},
+		{"overflowing-topn-no-match", "aa"},
+	} {
+		for _, isIndex := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s-index-%t", tc.name, isIndex), func(t *testing.T) {
+				large, small := encode(tc.value), encode("bb")
+				topn := &statistics.TopN{TopN: []statistics.TopNMeta{
+					{Encoded: large.GetBytes(), Count: math.MaxUint64 - 4},
+					{Encoded: small.GetBytes(), Count: 10},
+				}}
+				var coll *statistics.HistColl
+				if isIndex {
+					coll, _ = indexStats(encode("cc"), encode("xx"), indexInfo)
+					coll.GetIdx(1).TopN = topn
+				} else {
+					hist := statistics.NewHistogram(1, 100, 0, 0, tp, 1, 0)
+					lo := types.NewBytesDatum(collate.GetCollator(collation).Key("cc"))
+					hi := types.NewBytesDatum(collate.GetCollator(collation).Key("xx"))
+					hist.AppendBucket(&lo, &hi, 100, 10)
+					coll = columnStats(hist)
+					coll.GetCol(col.UniqueID).TopN = topn
+				}
+				check(t, coll, false, 0)
+				sel, err := cardinality.Selectivity(sctx, coll, []expression.Expression{filter}, nil)
+				require.NoError(t, err)
+				require.InDelta(t, 0.8, sel, 1e-12)
+			})
+		}
+	}
 	for _, tc := range []struct {
-		name           string
-		ndv, nullCount int64
-		repeats        []int64
-		wantOK         bool
+		name            string
+		ndv, nullCount  int64
+		counts, repeats []int64
+		wantOK          bool
+		wantSel         float64
 	}{
-		{"negative-total", 100, -200, []int64{1}, false},
-		{"zero-total", 100, -100, []int64{1}, false},
-		{"residual-exceeds-total", 100, -50, []int64{1}, false},
-		{"repeat-equals-count", 100, 0, []int64{100}, true},
-		{"repeat-exceeds-count", 100, 0, []int64{101}, false},
-		{"overflowing-repeats", 100, 0, []int64{math.MaxInt64, math.MaxInt64}, false},
-		{"negative-repeat", 100, 0, []int64{-1}, false},
-		{"negative-ndv", -1, 0, []int64{1}, true},
+		{"negative-total", 100, -200, []int64{100}, []int64{1}, false, 0},
+		{"zero-total", 100, -100, []int64{100}, []int64{1}, false, 0},
+		{"residual-exceeds-total", 100, -50, []int64{100}, []int64{1}, false, 0},
+		{"repeat-equals-count", 100, 0, []int64{100}, []int64{100}, true, 0},
+		{"repeat-exceeds-count", 100, 0, []int64{100}, []int64{101}, false, 0},
+		{"overflowing-repeats", 100, 0, []int64{50, 100}, []int64{math.MaxInt64, math.MaxInt64}, false, 0},
+		{"negative-repeat", 100, 0, []int64{100}, []int64{-1}, false, 0},
+		{"negative-ndv", -1, 0, []int64{100}, []int64{1}, true, 0},
+		{"nonmonotonic-count", 100, 0, []int64{120, 100}, []int64{1, 1}, false, 0},
+		{"negative-intermediate-count", 100, 0, []int64{-10, 100}, []int64{1, 1}, false, 0},
+		{"repeat-exceeds-local-count", 100, 0, []int64{1, 100}, []int64{90, 1}, false, 0},
+		{"zero-count-positive-repeat", 100, 100, []int64{0}, []int64{1}, false, 0},
+		{"zero-count-negative-intermediate", 100, 100, []int64{-10, 0}, []int64{0, 0}, false, 0},
+		{"zero-count-zero-repeat", 100, 100, []int64{0}, []int64{0}, true, 0},
+		{"empty-bucket", 100, 0, []int64{0, 100}, []int64{0, 1}, true, 0.8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hist := statistics.NewHistogram(1, tc.ndv, tc.nullCount, 0, tp, len(tc.repeats), 0)
 			for i, repeat := range tc.repeats {
 				lo := types.NewBytesDatum(collate.GetCollator(collation).Key(fmt.Sprintf("%da", i)))
 				hi := types.NewBytesDatum(collate.GetCollator(collation).Key(fmt.Sprintf("%dx", i)))
-				hist.AppendBucket(&lo, &hi, int64(100*(i+1)/len(tc.repeats)), repeat)
+				hist.AppendBucket(&lo, &hi, tc.counts[i], repeat)
 			}
-			check(t, columnStats(hist), tc.wantOK, 0)
+			check(t, columnStats(hist), tc.wantOK, tc.wantSel)
 		})
 	}
 	t.Run("repeat-sum-at-int64-limit", func(t *testing.T) {
