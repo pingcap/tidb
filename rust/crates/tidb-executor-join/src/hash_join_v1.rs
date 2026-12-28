@@ -20,7 +20,7 @@
 //! another; the probe side is read by one and probed by `concurrency` ones,
 //! whose joined chunks `Next` receives.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -47,13 +47,14 @@ use tidb_goruntime::wait_group::WaitGroup;
 use tidb_memory::{ArcAction, Tracker, LABEL_FOR_BUILD_SIDE_RESULT};
 use tidb_variable::mem_quota::StatementMemory;
 
+use crate::base_join_probe::check_sql_killer;
 use crate::hash_join_base::{
-    fetch_build_side_rows, run_with_recover, BuildSideRows, HashJoinCtxBase, HashJoinWorkerResult, ProbeChkResource,
-    ProbeSideTupleFetcherBase, ProbeWorkerChannels,
+    fetch_build_side_rows, run_with_recover, BuildSideRows, HashJoinCtxBase, HashJoinRun, ProbeChkResource,
+    ProbeSideTupleFetcherBase, ProbeWorkerChannels, ProbeWorkerOutput,
 };
 use crate::hash_table_v1::{HashContext, HashRowContainer, RowContainerForProbe};
 use crate::joiner::{iterator_error, JoinType, Joiner, NAAJType, OuterRowStatusFlag};
-use crate::stats::HashJoinRuntimeStats;
+use crate::hash_join_stats::HashJoinRuntimeStats;
 
 /// Go `IsChildCloseCalledForTest`: a hash join has closed its children.
 pub static IS_CHILD_CLOSE_CALLED_FOR_TEST: AtomicBool = AtomicBool::new(false);
@@ -172,25 +173,16 @@ pub struct HashJoinV1Exec<C> {
     /// Go `hashStateStats`.
     hash_state_stats: Option<Arc<HashStateRuntimeStats>>,
     /// The goroutines, once Go's `Prepared` is true.
-    run: Option<HashJoinRun>,
+    run: Option<HashJoinV1Run>,
 }
 
-/// The goroutines of a join being read, as its consumer sees them.
-struct HashJoinRun {
-    /// Go `closeCh`.
-    close_ch: Sender<()>,
-    finished: Arc<AtomicBool>,
-    join_result_ch: Receiver<Result<HashJoinWorkerResult, ExecError>>,
-    /// Go `ProbeSideTupleFetcher.requiredRows`.
-    required_rows: Arc<AtomicUsize>,
-    /// Go `waiterWg`.
-    waiter_wg: Arc<WaitGroup>,
+/// The goroutines of a join being read, and what they use.
+struct HashJoinV1Run {
+    run: HashJoinRun,
     build_side: SharedBuildSide,
     /// The build side's rows, to close, and the tracker they are charged to.
     row_container: RowContainer,
     row_container_tracker: Arc<Tracker>,
-    /// The children on their way back.
-    children: Receiver<(usize, Box<dyn Executor>)>,
     /// Each worker's joiners on their way back, without the worker, which
     /// would hold `join_result_ch` open.
     joiners: Receiver<(usize, ProbeJoiners)>,
@@ -246,34 +238,14 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV1Exec<C> {
         self.hash_state_stats = has_stats.then(|| Arc::new(HashStateRuntimeStats::new()));
     }
 
-    /// Lends a child to a goroutine, which gives it back when it ends.
-    fn lend_child(
-        &mut self,
-        index: usize,
-        back: &Sender<(usize, Box<dyn Executor>)>,
-    ) -> Result<GiveBack<Box<dyn Executor>>, ExecError> {
-        let child = self.children[index].take().ok_or_else(|| ExecError::internal("a hash join has lost a child"))?;
-        let back = back.clone();
-        Ok(GiveBack::new(child, move |child| {
-            let _ = back.send((index, child));
-        }))
-    }
-
     /// Go `Next`'s `!e.Prepared` arm, `fetchAndProbeHashTable` and
     /// `initializeForProbe`: starts the goroutines.
-    fn fetch_and_probe_hash_table(&mut self) -> Result<HashJoinRun, ExecError> {
+    fn fetch_and_probe_hash_table(&mut self, required_rows: usize) -> Result<HashJoinV1Run, ExecError> {
         let hash_join_ctx = Arc::clone(&self.hash_join_ctx);
         let concurrency = hash_join_ctx.concurrency;
-        let (close_tx, close_ch) = bounded(0);
-        let (join_result_tx, join_result_ch) = bounded(concurrency + 1);
-        let base = HashJoinCtxBase {
-            join_result_ch: join_result_tx,
-            close_ch,
-            finished: Arc::new(AtomicBool::new(false)),
-        };
-        let (children_tx, children) = bounded(2);
-        let build_side_exec = self.lend_child(self.build_child_idx, &children_tx)?;
-        let probe_side_exec = self.lend_child(1 - self.build_child_idx, &children_tx)?;
+        let (base, run) = HashJoinRun::new(concurrency, required_rows);
+        let build_side_exec = run.lend_child(&mut self.children, self.build_child_idx)?;
+        let probe_side_exec = run.lend_child(&mut self.children, 1 - self.build_child_idx)?;
         let mut row_container = HashRowContainer::new(
             self.build_keys.hash_context(),
             build_side_exec.get().ret_field_types(),
@@ -281,7 +253,6 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV1Exec<C> {
             hash_join_ctx.memory.spill_storage(),
         );
         let build_side = SharedBuildSide::default();
-        let required_rows = Arc::new(AtomicUsize::new(self.meta.max_chunk_size()));
         let (build_finished_tx, build_finished) = bounded(1);
         let worker_wg = Arc::new(WaitGroup::new());
         let run_rows = row_container.row_container().shallow_copy();
@@ -314,7 +285,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV1Exec<C> {
             concurrency,
             base.clone(),
             probe_side_exec,
-            Arc::clone(&required_rows),
+            Arc::clone(&run.required_rows),
             build_finished,
             hash_join_ctx.memory.clone(),
         );
@@ -329,7 +300,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV1Exec<C> {
                 fetcher.fetch_probe_side_chunks(
                     max_chunk_size,
                     || fetcher_side.get().is_none_or(|side| side.row_container.is_empty()),
+                    || false,
                     can_skip_if_build_empty,
+                    false,
                     is_outer_join,
                 )
             },
@@ -344,20 +317,17 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV1Exec<C> {
         for (worker_id, (joiners, channels)) in std::mem::take(&mut self.joiners).into_iter().zip(channels).enumerate()
         {
             let ProbeWorkerChannels { probe_chk_resource_ch, probe_result_ch } = channels;
-            let (join_chk_tx, join_chk_rx) = bounded(1);
             let worker = ProbeWorkerV1 {
                 worker_id,
                 hash_join_ctx: Arc::clone(&hash_join_ctx),
                 joiners,
                 h_ctx: self.probe_keys.hash_context(),
                 build_side: Arc::clone(&build_side),
-                output: ProbeWorkerOutput {
-                    base: base.clone(),
-                    memory: hash_join_ctx.memory.clone(),
-                    join_chk_resource_ch: (join_chk_tx, join_chk_rx),
-                    join_chk: Some(self.meta.new_first_chunk()),
-                    wait_time: Duration::ZERO,
-                },
+                output: ProbeWorkerOutput::new(
+                    base.clone(),
+                    hash_join_ctx.memory.clone(),
+                    self.meta.new_first_chunk(),
+                ),
                 build_side_rows: Vec::new(),
                 build_side_row_ptrs: Vec::new(),
             };
@@ -373,12 +343,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV1Exec<C> {
         drop(probed_tx);
 
         let (joiners_tx, joiners) = bounded(concurrency);
-        let waiter_wg = Arc::new(WaitGroup::new());
-        let finished = Arc::clone(&base.finished);
         let scan_build_side = hash_join_ctx.use_outer_to_build || hash_join_ctx.join_type == JoinType::FullOuter;
         // `base` closes the result channel when the waiter ends.
         run_with_recover(
-            &waiter_wg,
+            &run.waiter_wg,
             move || {
                 let _base = base;
                 wait_join_workers_and_close_result_chan(&worker_wg, &probed, &joiners_tx, scan_build_side);
@@ -386,16 +354,11 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV1Exec<C> {
             },
             |_| {},
         );
-        Ok(HashJoinRun {
-            close_ch: close_tx,
-            finished,
-            join_result_ch,
-            required_rows,
-            waiter_wg,
+        Ok(HashJoinV1Run {
+            run,
             build_side,
             row_container: run_rows,
             row_container_tracker: run_tracker,
-            children,
             joiners,
         })
     }
@@ -418,26 +381,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV1Exec<C> {
 
     /// Go `Close` when `Prepared`: ends the goroutines and takes back what
     /// they were lent.
-    fn close_run(&mut self, run: HashJoinRun) {
-        let HashJoinRun {
-            close_ch,
-            finished,
-            join_result_ch,
-            waiter_wg,
-            build_side,
-            mut row_container,
-            row_container_tracker,
-            children,
-            joiners,
-            ..
-        } = run;
-        drop(close_ch);
-        finished.store(true, Ordering::SeqCst);
-        drop(join_result_ch);
-        waiter_wg.wait();
-        while let Ok((index, child)) = children.try_recv() {
-            self.children[index] = Some(child);
-        }
+    fn close_run(&mut self, run: HashJoinV1Run) {
+        let HashJoinV1Run { run, build_side, mut row_container, row_container_tracker, joiners } = run;
+        run.close(&mut self.children);
         let mut joiners: Vec<_> = joiners.try_iter().collect();
         joiners.sort_unstable_by_key(|(worker_id, _)| *worker_id);
         self.joiners = joiners.into_iter().map(|(_, joiners)| joiners).collect();
@@ -705,84 +651,6 @@ struct ProbeWorkerV1<C> {
     build_side_row_ptrs: Vec<RowPtr>,
 }
 
-/// The joined rows of a worker: Go's `joinResult` on its way through
-/// `joinResultCh` and back through `joinChkResourceCh`.
-struct ProbeWorkerOutput {
-    base: HashJoinCtxBase,
-    memory: StatementMemory,
-    /// Go `joinChkResourceCh`.
-    join_chk_resource_ch: (Sender<Chunk>, Receiver<Chunk>),
-    /// Go `joinResult.chk`, while the worker has it.
-    join_chk: Option<Chunk>,
-    /// Go `waitTime`: how long the worker waited for its parent.
-    wait_time: Duration,
-}
-
-impl ProbeWorkerOutput {
-    /// The chunk joined rows go to.
-    fn chk(&mut self) -> &mut Chunk {
-        self.join_chk.as_mut().expect("a worker joins rows into a chunk")
-    }
-
-    /// Go `getNewJoinResult`; false when the join is closed.
-    fn get_new_join_result(&mut self) -> bool {
-        if self.join_chk.is_none() {
-            self.join_chk = select_biased! {
-                recv(self.base.close_ch) -> _ => None,
-                recv(self.join_chk_resource_ch.1) -> chk => chk.ok(),
-            };
-        }
-        self.join_chk.is_some()
-    }
-
-    /// Go `joinResultCh <- joinResult`.
-    fn send(&mut self) -> bool {
-        let Some(chk) = self.join_chk.take() else {
-            return false;
-        };
-        self.base
-            .join_result_ch
-            .send(Ok(HashJoinWorkerResult { chk, src: self.join_chk_resource_ch.0.clone() }))
-            .is_ok()
-    }
-
-    /// Go's last send of a worker: what its chunk still holds.
-    fn send_rest(&mut self) {
-        if self.join_chk.as_ref().is_some_and(|chk| chk.num_rows() > 0) {
-            self.send();
-        }
-    }
-
-    /// Go `sendingResult`.
-    fn sending_result(&mut self) -> bool {
-        let start = Instant::now();
-        let ok = self.send() && self.get_new_join_result();
-        self.wait_time += start.elapsed();
-        ok
-    }
-
-    /// Go `sendingResultAndCheckSignal`, when the chunk is full; false when
-    /// the join is closed.
-    fn sending_result_and_check_signal(&mut self) -> Result<bool, ExecError> {
-        if !self.chk().is_full() {
-            return Ok(true);
-        }
-        if !self.sending_result() {
-            return Ok(false);
-        }
-        tidb_failpoint::inject(
-            "github.com/pingcap/tidb/pkg/executor/join/killedBeforeSendingResultSignalCheck",
-            |value| {
-                if value.bool() {
-                    self.memory.sql_killer().send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
-                }
-            },
-        );
-        self.memory.check()?;
-        Ok(true)
-    }
-}
-
 /// Go's loops over `TryToMatchInners`: joins a probe row with the build rows
 /// `rows` point to, all of them or, with `one`, up to the first match. Whether
 /// one matched and whether one was NULL; `None` when the join is closed.
@@ -852,15 +720,9 @@ fn try_to_match_outers(
     Ok(open.then_some(has_match))
 }
 
-/// Go's kill check before a chunk's rows are joined, with its failpoint.
+/// The kill check before a chunk's rows are joined.
 fn check_killed(memory: &StatementMemory, failpoint: &str) -> Result<(), ExecError> {
-    let mut killed = memory.check().map_err(ExecError::from);
-    tidb_failpoint::inject(failpoint, |value| {
-        if value.bool() {
-            killed = Err(ExecError::from(tidb_exeerrors::ERR_QUERY_INTERRUPTED.fast_gen_by_args(&[])));
-        }
-    });
-    killed
+    check_sql_killer(memory.sql_killer(), failpoint).map_err(ExecError::Killed)
 }
 
 impl<C> ProbeWorkerV1<C> {
@@ -1212,24 +1074,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for HashJoinV1Exec<C> 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         req.reset();
         if self.run.is_none() {
-            self.run = Some(self.fetch_and_probe_hash_table()?);
+            self.run = Some(self.fetch_and_probe_hash_table(req.required_rows())?);
         }
-        let run = self.run.as_ref().expect("the goroutines are started");
-        if self.hash_join_ctx.is_outer_join {
-            run.required_rows.store(req.required_rows(), Ordering::SeqCst);
-        }
-        match run.join_result_ch.recv() {
-            Err(_) => Ok(()),
-            Ok(Err(error)) => {
-                run.finished.store(true, Ordering::SeqCst);
-                Err(error)
-            }
-            Ok(Ok(HashJoinWorkerResult { mut chk, src })) => {
-                req.swap_columns(&mut chk);
-                let _ = src.send(chk);
-                Ok(())
-            }
-        }
+        self.run.as_ref().expect("the goroutines are started").run.next(req)
     }
 
     /// Go `Close`.
@@ -1272,11 +1119,7 @@ impl<C> Drop for HashJoinV1Exec<C> {
     /// A join dropped without its `Close` lets its goroutines go.
     fn drop(&mut self) {
         if let Some(run) = self.run.take() {
-            let HashJoinRun { close_ch, finished, join_result_ch, waiter_wg, .. } = run;
-            drop(close_ch);
-            finished.store(true, Ordering::SeqCst);
-            drop(join_result_ch);
-            waiter_wg.wait();
+            run.run.close(&mut self.children);
         }
     }
 }

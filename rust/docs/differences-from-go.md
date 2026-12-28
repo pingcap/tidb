@@ -76,6 +76,9 @@ Rules for performance work:
 - With `tidb_redact_log = ON` or `MARKER` a plan still shows the literal arguments of a
   window function, as in `lead(test.t.a, 1, secret)`: `FormatWindowFuncDescs` renders them
   with redaction off. Rust redacts them as it does every other literal.
+- When a version 2 hash join cannot read a spilled build partition back,
+  `startProbeJoinWorkers` drops the error and the join ends without that partition's rows.
+  Rust fails the statement.
 
 ## Not ported yet
 

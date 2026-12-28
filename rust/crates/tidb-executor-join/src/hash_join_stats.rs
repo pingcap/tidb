@@ -239,7 +239,29 @@ impl HashJoinRuntimeStatsV2 {
         self.max_worker_fetch_and_probe_for_current_round = 0;
     }
 
-    /// Go `HashJoinV2Exec.restoreAndBuild`'s `stats.spill.round`.
+    /// Go `collectSpillStats`' sums, for one round of a join that spilled.
+    pub fn collect_spill_stats(
+        &mut self,
+        round: usize,
+        build_row_table_bytes: i64,
+        build_hash_table_bytes: i64,
+        probe_bytes: i64,
+        spilled_partition_num: usize,
+    ) {
+        let spill = &mut self.spill;
+        if spill.total_spill_bytes_per_round.len() < round + 1 {
+            spill.total_spill_bytes_per_round.push(0);
+            spill.spill_build_row_table_bytes_per_round.push(0);
+            spill.spill_build_hash_table_bytes_per_round.push(0);
+            spill.spilled_partition_num_per_round.push(0);
+        }
+        spill.spill_build_row_table_bytes_per_round[round] += build_row_table_bytes;
+        spill.spill_build_hash_table_bytes_per_round[round] += build_hash_table_bytes;
+        spill.total_spill_bytes_per_round[round] += build_row_table_bytes + probe_bytes;
+        spill.spilled_partition_num_per_round[round] += spilled_partition_num;
+    }
+
+    /// Go `startBuildAndProbe`'s `stats.spill.round`.
     pub fn set_spill_round(&mut self, round: usize) {
         self.spill.round = self.spill.round.max(round);
     }

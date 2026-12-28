@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/executor/join/hash_join_base.go`: what the hash joins share. The
-//! version 2 join takes its build side's rows from here; its probe side is in
-//! `probe_stage.rs`.
+//! Go `pkg/executor/join/hash_join_base.go`: what the hash joins
+//! share.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tidb_chunk::chunk::Chunk;
 use tidb_driver_error::ExecError;
@@ -28,6 +28,8 @@ use tidb_goruntime::select_biased;
 use tidb_goruntime::wait_group::WaitGroup;
 use tidb_memory::Tracker;
 use tidb_variable::mem_quota::StatementMemory;
+
+use crate::hash_join_v2::{issue59377_intest, trigger_intest};
 
 /// Go `hashjoinWorkerResult`: joined rows, and where their chunk goes back.
 pub(crate) struct HashJoinWorkerResult {
@@ -53,6 +55,88 @@ impl HashJoinCtxBase {
     }
 }
 
+/// The goroutines of a join being read, as its consumer sees them.
+pub(crate) struct HashJoinRun {
+    /// Go `closeCh`.
+    close_ch: Sender<()>,
+    finished: Arc<AtomicBool>,
+    join_result_ch: Receiver<Result<HashJoinWorkerResult, ExecError>>,
+    /// Go `ProbeSideTupleFetcher.requiredRows`.
+    pub(crate) required_rows: Arc<AtomicUsize>,
+    /// Go `waiterWg`.
+    pub(crate) waiter_wg: Arc<WaitGroup>,
+    /// The children on their way back.
+    children: (Sender<(usize, Box<dyn Executor>)>, Receiver<(usize, Box<dyn Executor>)>),
+}
+
+impl HashJoinRun {
+    /// Go `initializeForProbe`'s channels for `concurrency` workers.
+    pub(crate) fn new(concurrency: usize, required_rows: usize) -> (HashJoinCtxBase, Self) {
+        let (close_tx, close_ch) = bounded(0);
+        let (join_result_tx, join_result_ch) = bounded(concurrency + 1);
+        let finished = Arc::new(AtomicBool::new(false));
+        let base = HashJoinCtxBase { join_result_ch: join_result_tx, close_ch, finished: Arc::clone(&finished) };
+        let run = Self {
+            close_ch: close_tx,
+            finished,
+            join_result_ch,
+            required_rows: Arc::new(AtomicUsize::new(required_rows)),
+            waiter_wg: Arc::new(WaitGroup::new()),
+            children: bounded(2),
+        };
+        (base, run)
+    }
+
+    /// Lends a child to a goroutine, which gives it back when it ends.
+    pub(crate) fn lend_child(
+        &self,
+        children: &mut [Option<Box<dyn Executor>>; 2],
+        index: usize,
+    ) -> Result<GiveBack<Box<dyn Executor>>, ExecError> {
+        let child = children[index].take().ok_or_else(|| ExecError::internal("a hash join has lost a child"))?;
+        let back = self.children.0.clone();
+        Ok(GiveBack::new(child, move |child| {
+            let _ = back.send((index, child));
+        }))
+    }
+
+    /// Go `Next` of a prepared join.
+    pub(crate) fn next(&self, req: &mut Chunk) -> Result<(), ExecError> {
+        self.required_rows.store(req.required_rows(), Ordering::SeqCst);
+        match self.join_result_ch.recv() {
+            Err(_) => Ok(()),
+            Ok(Err(error)) => {
+                self.finished.store(true, Ordering::SeqCst);
+                Err(error)
+            }
+            Ok(Ok(HashJoinWorkerResult { mut chk, src })) => {
+                req.swap_columns(&mut chk);
+                let _ = src.send(chk);
+                Ok(())
+            }
+        }
+    }
+
+    /// Go `Close` of a prepared join: ends the goroutines and takes back the
+    /// children they were lent.
+    pub(crate) fn close(self, lent: &mut [Option<Box<dyn Executor>>; 2]) {
+        let Self { close_ch, finished, join_result_ch, waiter_wg, children, .. } = self;
+        drop(close_ch);
+        finished.store(true, Ordering::SeqCst);
+        drop(join_result_ch);
+        waiter_wg.wait();
+        while let Ok((index, child)) = children.1.try_recv() {
+            lent[index] = Some(child);
+        }
+    }
+}
+
+/// Go `wg.Add(1)`, with the `wg.Done()` its end brings.
+pub(crate) fn added(wg: &Arc<WaitGroup>) -> GiveBack<Arc<WaitGroup>> {
+    wg.add(1);
+    GiveBack::new(Arc::clone(wg), |wg| wg.done())
+}
+
 /// Go `WaitGroupWrapper.RunWithRecover(exec, recoverFn)`: `exec` on a
 /// goroutine `wg` waits for. A panic is logged and is an error to `on_end`,
 /// which runs once `exec` has let go of all it held.
@@ -61,8 +145,7 @@ pub(crate) fn run_with_recover(
     exec: impl FnOnce() -> Result<(), ExecError> + Send + 'static,
     on_end: impl FnOnce(Result<(), ExecError>) + Send + 'static,
 ) {
-    wg.add(1);
-    let done = GiveBack::new(Arc::clone(wg), |wg| wg.done());
+    let done = added(wg);
     let span = tidb_tracing::current_span();
     drop(tidb_goruntime::goroutine::spawn(move || {
         let _done = done;
@@ -91,6 +174,8 @@ pub(crate) struct ProbeSideTupleFetcherBase {
     /// Go `buildFinished`: disconnected when the build side is built, after
     /// its error if it has one.
     pub(crate) build_finished: Receiver<ExecError>,
+    /// Go `buildSuccess`: the build side was built, and the fetcher knows.
+    pub(crate) build_success: Arc<AtomicBool>,
     pub(crate) memory: StatementMemory,
 }
 
@@ -128,6 +213,7 @@ impl ProbeSideTupleFetcherBase {
             probe_result_chs,
             required_rows,
             build_finished,
+            build_success: Arc::default(),
             memory,
         };
         (fetcher, workers)
@@ -137,17 +223,25 @@ impl ProbeSideTupleFetcherBase {
     fn wait4_build_side(
         &self,
         is_build_empty: &impl Fn() -> bool,
+        check_spill: &impl Fn() -> bool,
         can_skip_if_build_empty: bool,
+        need_scan_after_probe_done: bool,
     ) -> Result<bool, ExecError> {
         let skip_probe = select_biased! {
             // The join is closed.
             recv(self.hash_join_ctx.close_ch) -> _ => true,
-            recv(self.build_finished) -> error => match error {
-                Ok(error) => return Err(error),
-                Err(_) => can_skip_if_build_empty && is_build_empty(),
+            recv(self.build_finished) -> error => {
+                if let Ok(error) = error {
+                    return Err(error);
+                }
+                self.build_success.store(true, Ordering::SeqCst);
+                // A build side that is empty because it was spilled is not
+                // empty.
+                can_skip_if_build_empty && is_build_empty() && !check_spill()
             },
         };
-        if skip_probe {
+        // The rows of the hash table are still scanned without the probe.
+        if skip_probe && !need_scan_after_probe_done {
             self.hash_join_ctx.finished.store(true, Ordering::SeqCst);
         }
         Ok(skip_probe)
@@ -179,7 +273,9 @@ impl ProbeSideTupleFetcherBase {
         mut self,
         max_chunk_size: usize,
         is_build_empty: impl Fn() -> bool,
+        check_spill: impl Fn() -> bool,
         can_skip_if_build_empty: bool,
+        need_scan_after_probe_done: bool,
         should_limit_probe_fetch_size: bool,
     ) -> Result<(), ExecError> {
         let mut has_waited_for_build = false;
@@ -190,14 +286,19 @@ impl ProbeSideTupleFetcherBase {
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
             fetched?;
             self.memory.check()?;
-            crate::trigger_intest(2)?;
+            trigger_intest(2)?;
             if !has_waited_for_build {
                 tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue30289", |value| {
                     if value.bool() {
                         chk.reset();
                     }
                 });
-                if self.wait4_build_side(&is_build_empty, can_skip_if_build_empty)? {
+                if self.wait4_build_side(
+                    &is_build_empty,
+                    &check_spill,
+                    can_skip_if_build_empty,
+                    need_scan_after_probe_done,
+                )? {
                     return Ok(());
                 }
                 has_waited_for_build = true;
@@ -207,6 +308,95 @@ impl ProbeSideTupleFetcherBase {
             }
         }
         Ok(())
+    }
+}
+
+/// The joined rows of a worker: Go's `joinResult` on its way through
+/// `joinResultCh` and back through `joinChkResourceCh`.
+pub(crate) struct ProbeWorkerOutput {
+    pub(crate) base: HashJoinCtxBase,
+    pub(crate) memory: StatementMemory,
+    /// Go `joinChkResourceCh`.
+    join_chk_resource_ch: (Sender<Chunk>, Receiver<Chunk>),
+    /// Go `joinResult.chk`, while the worker has it.
+    join_chk: Option<Chunk>,
+    /// Go `waitTime`: how long the worker waited for its parent.
+    pub(crate) wait_time: Duration,
+}
+
+impl ProbeWorkerOutput {
+    /// A worker's output through `base`, with its first chunk.
+    pub(crate) fn new(base: HashJoinCtxBase, memory: StatementMemory, join_chk: Chunk) -> Self {
+        Self {
+            base,
+            memory,
+            join_chk_resource_ch: bounded(1),
+            join_chk: Some(join_chk),
+            wait_time: Duration::ZERO,
+        }
+    }
+
+    /// The chunk joined rows go to.
+    pub(crate) fn chk(&mut self) -> &mut Chunk {
+        self.join_chk.as_mut().expect("a worker joins rows into a chunk")
+    }
+
+    /// Go `getNewJoinResult`; false when the join is closed.
+    pub(crate) fn get_new_join_result(&mut self) -> bool {
+        if self.join_chk.is_none() {
+            self.join_chk = select_biased! {
+                recv(self.base.close_ch) -> _ => None,
+                recv(self.join_chk_resource_ch.1) -> chk => chk.ok(),
+            };
+        }
+        self.join_chk.is_some()
+    }
+
+    /// Go `joinResultCh <- joinResult`.
+    pub(crate) fn send(&mut self) -> bool {
+        let Some(chk) = self.join_chk.take() else {
+            return false;
+        };
+        self.base
+            .join_result_ch
+            .send(Ok(HashJoinWorkerResult { chk, src: self.join_chk_resource_ch.0.clone() }))
+            .is_ok()
+    }
+
+    /// Go's last send of a worker: what its chunk still holds.
+    pub(crate) fn send_rest(&mut self) {
+        if self.join_chk.as_ref().is_some_and(|chk| chk.num_rows() > 0) {
+            self.send();
+        }
+    }
+
+    /// Go `sendingResult`.
+    pub(crate) fn sending_result(&mut self) -> bool {
+        let start = Instant::now();
+        let ok = self.send() && self.get_new_join_result();
+        self.wait_time += start.elapsed();
+        ok
+    }
+
+    /// Go `sendingResultAndCheckSignal`, when the chunk is full; false when
+    /// the join is closed.
+    pub(crate) fn sending_result_and_check_signal(&mut self) -> Result<bool, ExecError> {
+        if !self.chk().is_full() {
+            return Ok(true);
+        }
+        if !self.sending_result() {
+            return Ok(false);
+        }
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/join/killedBeforeSendingResultSignalCheck",
+            |value| {
+                if value.bool() {
+                    self.memory.sql_killer().send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+                }
+            },
+        );
+        self.memory.check()?;
+        Ok(true)
     }
 }
 
@@ -266,8 +456,8 @@ pub(crate) fn fetch_build_side_rows<R: BuildSideRows>(
     });
     loop {
         rows.check_and_spill_row_table_if_needed()?;
-        crate::issue59377_intest()?;
-        crate::trigger_intest(2)?;
+        issue59377_intest()?;
+        trigger_intest(2)?;
         if rows.finished() {
             return Ok(());
         }

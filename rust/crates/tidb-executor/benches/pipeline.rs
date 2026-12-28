@@ -979,10 +979,10 @@ fn report_join(
 }
 
 /// The same three shapes through the server's default join, hash join v2
-/// (`tidb_hash_join_version = optimized`): `HashJoinV2Executor` with one
+/// (`tidb_hash_join_version = optimized`): `HashJoinV2Exec` with one
 /// worker, the probe side left and the build side right.
 fn bench_hash_join_v2_probe() {
-    use tidb_executor_join::executor::{HashJoinV2Executor, HashJoinV2Plan};
+    use tidb_executor_join::hash_join_v2::{HashJoinV2Exec, HashJoinV2Plan};
     use tidb_executor_join::joiner::JoinType;
     let rows: usize = std::env::var("BENCH_ROWS")
         .ok()
@@ -1006,7 +1006,7 @@ fn bench_hash_join_v2_probe() {
             black_box(drain(&mut Sequence::new(keys, keys as i64)));
         };
         let join = |probe_rows: usize| {
-            HashJoinV2Executor::new(
+            HashJoinV2Exec::new(
                 ExecutorMeta::new(schema_of(&out_types), 1, CHUNK, CHUNK),
                 HashJoinV2Plan {
                     concurrency: 1,

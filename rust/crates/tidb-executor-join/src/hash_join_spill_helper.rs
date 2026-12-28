@@ -24,6 +24,8 @@ use tidb_chunk::{chunk::Chunk, chunk_in_disk::DataInDiskByChunks};
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_memory::{ActionOnExceed, ArcAction, BaseOomAction, Tracker, DEF_SPILL_PRIORITY};
 
+use crate::base_join_probe::check_sql_killer;
+use crate::hash_join_v2::trigger_intest;
 use crate::join_row_table::{RowTable, RowTableSegment};
 use tidb_driver_error::panic_recovery::recover_worker_panic;
 use tidb_driver_error::ExecError;
@@ -298,7 +300,11 @@ impl HashJoinSpill {
     ) -> Result<(), ExecError> {
         self.action.control.lock().unwrap().status = SpillStatus::InSpilling;
         let result = recover_worker_panic(|| {
-            self.memory.check().map_err(ExecError::from)?;
+            check_sql_killer(
+                self.memory.sql_killer(),
+                "github.com/pingcap/tidb/pkg/executor/join/killedDuringBuildSpill",
+            )
+            .map_err(ExecError::Killed)?;
             // Go init/initTmpSpillBuildSideChunks are lazy: an in-memory join
             // must not allocate disk lanes or their spill chunks.
             if self.lanes.is_empty() {
@@ -437,7 +443,7 @@ impl HashJoinSpill {
             }
             self.valid_rows += valid_rows;
             self.tracker.consume(-released)?;
-            crate::trigger_intest(10)?;
+            trigger_intest(10)?;
             self.memory.check().map_err(ExecError::from)
         });
         self.action.finish_spill();
@@ -470,7 +476,7 @@ impl HashJoinSpill {
         last_round: usize,
         max_round: usize,
     ) -> Result<(), ExecError> {
-        crate::trigger_intest(10)?;
+        trigger_intest(10)?;
         self.memory.check().map_err(ExecError::from)?;
         if last_round + 1 > max_round {
             return Err(ExecError::internal("Exceed max spill round"));
@@ -545,7 +551,7 @@ fn spill_segments(
                     .map_err(|error| ExecError::SpillFailed(error.to_string()))?;
                 chunk.reset();
 
-                crate::trigger_intest(2)?;
+                trigger_intest(2)?;
             }
             chunk.append_uint64(0, segment.hash_values[row]);
             chunk.append_bytes(1, &valid[row..row + 1]);

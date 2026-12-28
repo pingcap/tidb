@@ -371,3 +371,49 @@ fn a_join_leaf_limit_counts_after_its_residual_selection() {
     assert_eq!(pks(&mut tk, &format!("{base} 20")), (1..=20).map(|i| i * 2).collect::<Vec<_>>());
     assert_eq!(pks(&mut tk, "SELECT c.pk FROM jr_core c FORCE INDEX (mi_m) LEFT JOIN jr_ts t ON (c.pk = t.pk) WHERE c.m = 7 AND c.mi = 'x' LIMIT 20"), (1..=20).collect::<Vec<_>>());
 }
+
+/// The tables of Go's two kill tests, for the version 2 hash join.
+fn kill_test_tables(tk: &mut Session) {
+    exec_all(tk, &[
+        "create table t(c1 int, c2 int)",
+        "create table t1(c1 int, c2 int)",
+        "insert into t values(1,1),(2,2)",
+        "insert into t1 values(2,3),(4,4)",
+        "set tidb_hash_join_version = optimized",
+    ]);
+}
+
+/// Go `TestKillDuringProbe` (pkg/executor/test/jointest/hashjoin).
+#[test]
+fn test_kill_during_probe() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 750);
+    kill_test_tables(&mut tk);
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/killedDuringProbe", "return(true)");
+    let build_left = "select /*+ HASH_JOIN_BUILD(t) */ * from t left outer join t1 on t.c1 = t1.c1 where t.c1 = 1 or t1.c2 > 20";
+    for sql in [
+        "select /*+ HASH_JOIN(t, t1) */ * from t join t1 on t.c1 = t1.c1",
+        "select /*+ HASH_JOIN(t, t1) */ * from t left join t1 on t.c1 = t1.c1 where t.c1 = 1 or t1.c2 > 20",
+        build_left,
+    ] {
+        assert_eq!(error(&mut tk, sql).code, 1317, "{sql}");
+    }
+    exec_all(&mut tk, &["insert into t1 values(1,30),(2,40)"]);
+    assert_eq!(error(&mut tk, build_left).code, 1317);
+}
+
+/// Go `TestKillDuringBuild` (pkg/executor/test/jointest/hashjoin).
+#[test]
+fn test_kill_during_build() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 750);
+    kill_test_tables(&mut tk);
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/killedDuringBuild", "return(true)");
+    for sql in [
+        "select /*+ HASH_JOIN(t, t1) */ * from t join t1 on t.c1 = t1.c1",
+        "select /*+ HASH_JOIN(t, t1) */ * from t left join t1 on t.c1 = t1.c1",
+        "select /*+ HASH_JOIN_BUILD(t) */ * from t left outer join t1 on t.c1 = t1.c1",
+    ] {
+        assert_eq!(error(&mut tk, sql).code, 1317, "{sql}");
+    }
+}

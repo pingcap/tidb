@@ -1339,9 +1339,8 @@ words	tidb-executor-importer::wrong_format tidb-executor::wrong_format_config_by
 words	tidb-executor-join::collect_outer_join_candidates_mode tidb-executor-join::mark_build_rows	20
 words	tidb-executor-join::collect_outer_join_candidates_mode tidb-executor-join::probe_right_build	20
 words	tidb-executor-join::collect_outer_join_candidates_mode tidb-executor-join::produce_result	24
-words	tidb-executor-join::init_for_scan_row_table@lib.rs tidb-executor-join::init_for_scan_row_table@semi_probe.rs	9
+words	tidb-executor-join::init_for_scan_row_table@base_semi_join.rs tidb-executor-join::init_for_scan_row_table@outer_join_probe.rs	9	Go defines InitForScanRowTable on each probe, one call of commonInitForScanRowTable
 words	tidb-executor-join::run_tasks@index_lookup_hash_join.rs tidb-executor-join::run_tasks@index_lookup_join.rs	15
-words	tidb-executor-join::scan_row_table@lib.rs tidb-executor-join::scan_row_table@semi_probe.rs	19
 words	tidb-executor-sortexec::close@lib.rs tidb-executor-sortexec::close@topn.rs	13
 words	tidb-executor-windows::append_frame_results tidb-executor-windows::produce	15
 words	tidb-executor::build_dml_visit_info tidb-planner::cached_dml_physical_plan	15

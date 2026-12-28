@@ -17,8 +17,17 @@
 
 use std::collections::VecDeque;
 
-use super::*;
+use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_util::copy_rows;
+use tidb_codec::JoinKeyColumns;
+use tidb_sqlkiller::SqlKiller;
+
+use crate::base_join_probe::{
+    check_probe_killed, common_init_for_scan_row_table, is_key_matched, new_join_probe, BaseJoinProbe,
+    JoinOtherCondition, ProbeContext, ProbeError, ProbeFilter, ProbeV2,
+};
+use crate::hash_table_v2::RowIter;
+use crate::joiner::JoinType;
 
 // Go baseSemiJoin.maxMatchedRowNum: round-robin visits bound each probe row's
 // contribution, not the total number of candidates it may eventually examine.
@@ -445,37 +454,8 @@ impl<'a> BaseSemiJoin<'a> {
         if output.is_full() {
             return Ok(());
         }
-        self.base.prepare_for_probe(&self.ctx, output);
-        let mut remaining = output.required_rows() - output.num_rows();
-        let rows = self.row_iter.as_mut().expect("scan before init");
-        while remaining > 0 && !rows.is_end() {
-            let location = rows.current_row_location();
-            if self
-                .ctx
-                .hash_table
-                .is_build_row_matched_at_location(location)
-                != self.anti
-            {
-                self.base
-                    .append_build_row_to_cached_build_rows_v1_with_location(
-                        &self.ctx,
-                        self.ctx.hash_table,
-                        0,
-                        0,
-                        Some(location),
-                        output,
-                        0,
-                        false,
-                    );
-                remaining -= 1;
-            }
-            rows.next();
-        }
-        check_probe_killed(killer)?;
-        if self.base.next_cached_build_row_index() > 0 {
-            self.base
-                .batch_construct_build_rows(&self.ctx, self.ctx.hash_table, output, 0, false);
-        }
+        self.base
+            .scan_build_rows(&self.ctx, self.row_iter.as_mut(), !self.anti, output, killer)?;
         Ok(())
     }
 

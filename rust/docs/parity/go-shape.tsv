@@ -19,12 +19,6 @@ long	tidb-ddl::run_local_reorg	234
 long	tidb-ddl::transit_one_job_step_and_wait_sync	155
 long	tidb-domain-core::new	153
 long	tidb-execdetails::fmt	183
-long	tidb-executor-join::drain_chunk_backed_probe	217
-long	tidb-executor-join::drain_probe_chunk	271
-long	tidb-executor-join::next_nested	238
-long	tidb-executor-join::prepare	214
-long	tidb-executor-join::probe_hashed_chunk	290
-long	tidb-executor-join::probe_unique_exact_int_chunk	269
 long	tidb-executor::build_load_data	173
 long	tidb-executor::optimizer_cost_env	222
 long	tidb-executor::point_prune_partitions	173

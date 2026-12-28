@@ -31,8 +31,8 @@ use crate::apply::NestedLoopApplyExec;
 use tidb_executor_internal_exec::index_usage_reporter::CopIndexUsageExec;
 use tidb_executor_internal_exec::Executor;
 use tidb_executor_internal_exec::ExecutorMeta;
-use tidb_executor_join::executor::HashJoinV2Executor;
-use tidb_executor_join::executor::HashJoinV2Plan;
+use tidb_executor_join::hash_join_v2::HashJoinV2Exec;
+use tidb_executor_join::hash_join_v2::HashJoinV2Plan;
 use crate::index_merge_reader::IndexMergeReaderExecutor;
 use crate::index_merge_reader::MergeByItem;
 use crate::index_merge_reader::PartialHandleSource;
@@ -4278,7 +4278,7 @@ fn build_hash_join_from_child_execs(
 /// its output in the plan's column order (the V2 executor emits its
 /// children's used columns in its own order).
 struct HashJoinV2FromChildExecs {
-    executor: HashJoinV2Executor<crate::StmtContext>,
+    executor: HashJoinV2Exec<crate::StmtContext>,
     plan: PhysicalPlan,
     output_schema: Schema,
     output_order: Vec<usize>,
@@ -4416,7 +4416,7 @@ fn build_hash_join_v2_from_child_execs(
             .map(|&index| output_schema.columns[index].clone())
             .collect(),
     );
-    let executor = HashJoinV2Executor::new(
+    let executor = HashJoinV2Exec::new(
         meta(ctx, plan, native_schema),
         HashJoinV2Plan {
             concurrency: join.concurrency,
