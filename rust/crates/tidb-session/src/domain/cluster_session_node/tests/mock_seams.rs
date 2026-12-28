@@ -518,16 +518,16 @@ impl MockAccountWriter {
 }
 
 impl ClusterAccountWriter for MockAccountWriter {
-    fn load_accounts(&self) -> Result<PrivilegeRegistry, String> {
+    fn load_accounts(&self) -> Result<PrivilegeRegistry, tidb_terror::MysqlError> {
         Ok(tidb_privilege::load::registry_from_cluster(&self.stored.lock().unwrap()).registry)
     }
 
     /// The mock's handle loads every user: a reload is `UpdateAll`.
-    fn notify_update_privilege(&self, _users: &[String]) -> Result<(), String> {
+    fn notify_update_privilege(&self, _users: &[String]) -> Result<(), tidb_terror::MysqlError> {
         self.notify_all_privileges_changed()
     }
 
-    fn notify_all_privileges_changed(&self) -> Result<(), String> {
+    fn notify_all_privileges_changed(&self) -> Result<(), tidb_terror::MysqlError> {
         self.live.replace_from(&self.load_accounts()?);
         Ok(())
     }
@@ -545,7 +545,7 @@ impl MockSysvarWriter {
     /// A bootstrapped cluster's `mysql.global_variables`, as every Go node
     /// finds them.
     pub(super) fn new() -> Self {
-        let rows = crate::mysql_bootstrap::bootstrapped_global_variables();
+        let rows = crate::bootstrap::global_variables();
         Self {
             stored: GlobalSysvars::from_cluster_rows(rows.clone()),
             live: GlobalSysvars::from_cluster_rows(rows),

@@ -533,7 +533,7 @@ fn wait_scatter_region_finish(ctx: &Context, store: &dyn RegionStore, region_ids
 /// one split (no scatter, the global scatter group), then every `mysql.*`
 /// table's `CREATE TABLE` pre-splits its record range
 /// (`preSplitAndScatterTable` with no scatter). `splits` names the ids the
-/// bootstrap gave its tables ([`tidb_session::mysql_bootstrap::BootstrapSplits`]).
+/// bootstrap gave its tables ([`BootstrapSplits`]).
 pub fn split_bootstrap_tables(
     store: &dyn RegionStore,
     splits: &BootstrapSplits,

@@ -178,21 +178,6 @@ impl NodeDdlSessionPool {
         Ok(pool)
     }
 
-    /// Go `mustExecute` for bootstrap DDL, on the domain's ordinary owner.
-    pub(crate) fn execute_bootstrap(
-        &self,
-        statement: &tidb_ast::Stmt,
-        view: Option<&tidb_model::TableInfo>,
-        context: tidb_ddl::cluster_ddl::DdlContext,
-    ) -> Result<(), String> {
-        execute_bootstrap_ddl(
-            &self.store_domain.as_ref().expect("store-owned domain").domain,
-            statement,
-            view,
-            context,
-        )
-    }
-
     /// Binds the pool to the domain whose sessions it hands out.
     pub fn bind(&self, domain: &Arc<Domain>) {
         if self.domain.set(Arc::downgrade(domain)).is_err() {

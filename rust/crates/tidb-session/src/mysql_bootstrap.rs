@@ -12,63 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Writing the `mysql` schema a TiDB cluster boots on: Go
-//! `pkg/session/bootstrap.go`'s `bootstrapSessionImpl` (`bootstrapSchemas`,
-//! `InitDDLTables`), `doDDLWorks` and `doDMLWorks`, as ONE transaction's worth
-//! of meta and row mutations.
+//! The `mysql` schema a TiDB cluster boots on: Go
+//! `pkg/session/bootstrap.go`'s `bootstrapNextGenSchemas` and `doDDLWorks`,
+//! and `pkg/session/session.go`'s `InitDDLTables`.
 //!
 //! The layout follows the kernel type, as in Go ([`BootstrapLayout`]):
 //!
 //! * **Classic.** `mysql` takes the first global id, the DDL-owned tables sit
-//!   at their reserved ids, and every other object is made by an ordinary DDL
-//!   job: `sys`, the 53 `mysql.*` tables, the two views, `test` and the
-//!   resource-group change. Ids, schema versions (one per job) and
-//!   `tidb_ddl_history` rows are the DDL engine's own.
+//!   at their reserved ids, and an ordinary DDL job makes every other object:
+//!   `sys`, the `mysql.*` tables, the two views and `test`.
 //! * **Next-gen.** `mysql`, `sys` and every `mysql.*` table sit at the
 //!   reserved ids of [`tidb_metadef`], written straight into meta without a
-//!   schema version; only the views, `test` and the resource-group change are
-//!   DDL jobs.
-//!
-//! Both are planned by [`jobs`], which runs those jobs through the persisted
-//! job planners against an overlay of the bootstrap's own writes. Two
-//! deliberate differences from Go remain, stated rather than hidden:
-//!
-//! * **One transaction.** Go commits each job on its own; this node is the
-//!   only writer, so the whole bootstrap and its seed rows land in one
-//!   transaction. The committed bytes are the same.
-//! * **New row format.** Go's bootstrap DML runs before
-//!   `tidb_row_format_version` takes effect, so a real cluster's seed rows are
-//!   in the OLD (v1) format. This writes v2, which every reader — Go's own and
-//!   [`tidb_syssession::mysql_system_tables`] — already handles, because there is no
-//!   reason to reproduce an accident of Go's startup ordering.
-//!
-//! **Idempotence is refusal, not merge.** If the `mysql` database is already
-//! present (found by name: no id is reserved for it under the classic kernel),
-//! [`plan_mysql_bootstrap`] fails and writes nothing: deciding what to do with
-//! a half-bootstrapped or already-bootstrapped cluster is Go's
-//! `checkBootstrapped`'s job ([`crate::bootstrap::check_bootstrapped`]).
+//!   schema version; only the views and `test` are DDL jobs.
 
 use std::fmt;
 
 use tidb_ast::{DdlStmt, Stmt};
 use tidb_meta::{key, value};
 use tidb_metadef::BootstrapTable;
-use tidb_model::schema_diff::SchemaDiff;
 use tidb_model::table_info::TableInfo;
-use tidb_kv::transaction::{BufferMutation, MutationSetError};
 
 use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaSnapshot};
-use tidb_ddl::pre_split::BootstrapSplits;
 use tidb_ddl_build::table_info_build::{build_table_info_from_ast, DdlAdmissionError};
 use tidb_mysql::consts::{SysDB, SystemDB};
-
-pub(crate) mod jobs;
-mod rows;
-#[cfg(test)]
-pub(crate) use rows::bootstrapped_global_variables;
-pub(crate) use rows::global_variables;
-
-pub use rows::BootstrapEnvironment;
 
 /// Go `mysql.DefaultCharset` / the collation TiDB's own `mysql` schema carries.
 const SYSTEM_DB_CHARSET: &str = "utf8mb4";
@@ -93,16 +59,11 @@ pub const VAR_TRUE: &str = "True";
 /// Go `varFalse`.
 pub const VAR_FALSE: &str = "False";
 
-/// Why a bootstrap cannot be planned.
+/// Why a bootstrap step failed.
 #[derive(Clone, Debug)]
 pub enum BootstrapError {
     /// The snapshot read itself failed.
     Snapshot(ClusterCatalogError),
-    /// A bootstrap object is already present, so this is not a fresh cluster.
-    AlreadyPresent {
-        /// What was found, named precisely.
-        object: String,
-    },
     /// A `mysql.*` `CREATE TABLE` did not lower.
     Admission {
         /// The table whose statement was refused.
@@ -110,15 +71,13 @@ pub enum BootstrapError {
         /// The refusal.
         error: DdlAdmissionError,
     },
-    /// A catalog object or seed row could not be encoded.
+    /// A stored value could not be decoded.
     Encode(String),
-    /// The mutation set was rejected before it could be published.
-    Mutations(MutationSetError),
-    /// A bootstrap DDL statement could not run as a DDL job.
+    /// A bootstrap DDL statement failed.
     Job {
         /// The statement's first line.
         statement: String,
-        /// Why the job planners refused it.
+        /// Its error.
         detail: String,
     },
 }
@@ -127,15 +86,10 @@ impl fmt::Display for BootstrapError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Snapshot(error) => write!(formatter, "{error}"),
-            Self::AlreadyPresent { object } => write!(
-                formatter,
-                "this cluster already carries {object}, so it is not a fresh keyspace to bootstrap"
-            ),
             Self::Admission { table, error } => {
                 write!(formatter, "mysql.{table} could not be built: {error}")
             }
             Self::Encode(detail) => write!(formatter, "bootstrap encode failed: {detail}"),
-            Self::Mutations(error) => write!(formatter, "bootstrap mutations: {error}"),
             Self::Job { statement, detail } => {
                 write!(formatter, "bootstrap statement `{statement}`: {detail}")
             }
@@ -149,52 +103,6 @@ impl From<ClusterCatalogError> for BootstrapError {
     fn from(error: ClusterCatalogError) -> Self {
         Self::Snapshot(error)
     }
-}
-
-impl From<MutationSetError> for BootstrapError {
-    fn from(error: MutationSetError) -> Self {
-        Self::Mutations(error)
-    }
-}
-
-
-/// Everything one bootstrap publishes, in a deterministic order.
-#[derive(Clone, Debug)]
-pub struct BootstrapWrite {
-    /// The region splits owed once the mutations commit.
-    pub splits: BootstrapSplits,
-    /// Every meta-key and row mutation.
-    pub mutations: Vec<BufferMutation>,
-    /// The schema version this bootstrap produces.
-    pub schema_version: i64,
-    /// The diff stored under `Diff:<schema_version>`.
-    pub diff: SchemaDiff,
-    /// The `mysql.*` tables created, in the order they were written.
-    pub created_tables: Vec<TableInfo>,
-    /// A resource-manager write a bootstrap job made, which the committing
-    /// caller makes before the meta record it pairs with is published. Go
-    /// master's fresh bootstrap makes none (32438d055a8 dropped `doDDLWorks`'
-    /// `ALTER RESOURCE GROUP default BACKGROUND=(TASK_TYPES='stats')`).
-    pub resource_group_update: Option<tidb_ddl::cluster_ddl::ResourceGroupUpdate>,
-}
-
-/// Plans the whole `mysql` schema, its seed rows, and the bootstrap marker.
-///
-/// Everything is read at the one snapshot and published in the one transaction
-/// that owns it, so a bootstrap either lands whole or not at all. The
-/// `SchemaVersionKey` write makes a competing writer — this node's or a real
-/// TiDB's — a definite write conflict rather than an interleaved half-cluster.
-pub fn plan_mysql_bootstrap<S: MetaSnapshot>(
-    snapshot: &mut S,
-    start_ts: u64,
-    environment: &BootstrapEnvironment,
-) -> Result<BootstrapWrite, BootstrapError> {
-    plan_mysql_bootstrap_with_layout(
-        snapshot,
-        start_ts,
-        environment,
-        BootstrapLayout::of_kernel(),
-    )
 }
 
 /// Which layout a bootstrap gives the `mysql` schema: Go chooses it from the
@@ -222,18 +130,77 @@ impl BootstrapLayout {
     }
 }
 
-/// [`plan_mysql_bootstrap`] under an explicit layout.
-pub fn plan_mysql_bootstrap_with_layout<S: MetaSnapshot>(
-    snapshot: &mut S,
-    start_ts: u64,
-    environment: &BootstrapEnvironment,
+/// Go `doDDLWorks` (`pkg/session/bootstrap.go`): the ordered DDL statements of
+/// a fresh bootstrap, each a job of `domain`'s DDL. The row Go's
+/// `insertBuiltinBindInfoRow` writes between them comes with `doDMLWorks`.
+///
+/// # Errors
+///
+/// A statement's error.
+pub(crate) fn do_ddl_works(
+    domain: &tidb_domain_core::domain::Domain,
     layout: BootstrapLayout,
-) -> Result<BootstrapWrite, BootstrapError> {
-    match layout {
-        BootstrapLayout::Classic | BootstrapLayout::NextGen => {
-            jobs::plan(snapshot, start_ts, environment, layout)
+) -> Result<(), BootstrapError> {
+    // for nextgen, system schemas are created before the domain starts
+    if layout == BootstrapLayout::Classic {
+        for db in [SystemDB, SysDB] {
+            must_execute(domain, &format!("CREATE DATABASE IF NOT EXISTS `{db}`"), None)?;
+        }
+        for table in classic_bootstrap_tables() {
+            must_execute(domain, table.create_sql, None)?;
         }
     }
+    // `mysql.tidb_mdl_view`, then `sys.schema_unused_indexes`.
+    for view in BOOTSTRAP_VIEWS {
+        must_execute(domain, view.create_sql, Some(&build_bootstrap_view(view)))?;
+    }
+    // Create a test database.
+    must_execute(domain, "CREATE DATABASE IF NOT EXISTS test", None)
+}
+
+/// The tables Go's classic `doDDLWorks` creates: every
+/// `versionedBootstrapSchemas` group but the `nextGenOnly` ones.
+pub(crate) fn classic_bootstrap_tables() -> impl Iterator<Item = &'static BootstrapTable> {
+    tidb_metadef::BOOTSTRAP_TABLES
+        .iter()
+        .filter(|table| !tidb_metadef::NEXT_GEN_ONLY_BOOTSTRAP_TABLES.contains(&table.name))
+}
+
+/// Go `mustExecute` for one bootstrap DDL statement, on `domain`'s DDL.
+fn must_execute(
+    domain: &tidb_domain_core::domain::Domain,
+    sql: &str,
+    view: Option<&TableInfo>,
+) -> Result<(), BootstrapError> {
+    let error = |detail: String| BootstrapError::Job {
+        statement: sql.lines().next().unwrap_or(sql).trim().to_owned(),
+        detail,
+    };
+    let statement = tidb_parser::parse(sql).map_err(|detail| error(format!("does not parse: {detail:?}")))?;
+    crate::ddl_session_pool::execute_bootstrap_ddl(
+        domain,
+        &statement,
+        view,
+        std::sync::Arc::new(bootstrap_context(sql)),
+    )
+    .map_err(error)
+}
+
+/// Go's bootstrap session: no SQL mode (so a TEXT column's `''` default is a
+/// warning, not an error), `tidb_enable_clustered_index` pinned to INT_ONLY
+/// "to be compatible with old TiDB versions" (`runInBootstrapSession`), and the
+/// statement text the job carries is the statement as written. Go's
+/// `mustExecute` runs it through `ExecuteInternal`, so it is restricted SQL
+/// (`InRestrictedSQL`), which maintenance-mode admission lets through.
+fn bootstrap_context(sql: &str) -> tidb_sessionctx::StmtContext {
+    tidb_ddl_build::table_info_build::default_ddl_statement_context()
+        .with_strict(false)
+        .with_ddl_sql_mode(0)
+        .with_clustered_index_def_mode(tidb_vardef::modes::ClusteredIndexDefMode::INT_ONLY)
+        .with_ddl_query(sql)
+        .configure(|ctx| {
+            let _ = ctx.with_mview_maintenance(false, true);
+        })
 }
 
 /// Reads Go `Mutator.GetDDLTableVersion` at this snapshot.
@@ -246,27 +213,6 @@ pub fn get_ddl_table_version<S: MetaSnapshot>(snapshot: &mut S) -> Result<i64, B
             .map_err(|error| BootstrapError::Encode(format!("DDLTableVersion: {error}"))),
         None => Ok(0),
     }
-}
-
-/// Reads Go `Mutator.GetSchemaCacheSize` at this snapshot.
-///
-/// `None` is Go's `isNull=true` result when a keyspace bootstrap has not yet
-/// initialized it.
-pub fn get_schema_cache_size<S: MetaSnapshot>(
-    snapshot: &mut S,
-) -> Result<Option<u64>, BootstrapError> {
-    match snapshot.get(&schema_cache_size_kv_key())? {
-        Some(stored) => std::str::from_utf8(&stored)
-            .map_err(|error| BootstrapError::Encode(format!("SchemaCacheSize: {error}")))?
-            .parse::<u64>()
-            .map(Some)
-            .map_err(|error| BootstrapError::Encode(format!("SchemaCacheSize: {error}"))),
-        None => Ok(None),
-    }
-}
-
-fn schema_cache_size_kv_key() -> Vec<u8> {
-    tidb_structure::encode_string_data_key(tidb_tablecodec::table_key::META_PREFIX, key::SCHEMA_CACHE_SIZE)
 }
 
 /// Go `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)` for a retried meta
@@ -585,6 +531,36 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
     Ok(batches)
 }
 
+/// Go `InitTiDBSchemaCacheSize` (`pkg/session/session.go`): the stored
+/// `tidb_schema_cache_size`, written at its default when the store has none,
+/// becomes the process's before any domain loads its schema.
+///
+/// # Errors
+///
+/// The transaction failed.
+pub fn init_tidb_schema_cache_size<S: tidb_store_driver_txn::transaction::StoreClient>(
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let mut size = 0;
+    let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
+    tidb_kv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
+        let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
+        size = match mutator.schema_cache_size()? {
+            Some(size) => size,
+            None => {
+                let default = tidb_vardef::defaults::DEF_TIDB_SCHEMA_CACHE_SIZE as u64;
+                mutator.set_schema_cache_size(default)?;
+                default
+            }
+        };
+        Ok(())
+    })
+    .map_err(|error| error.to_string())?;
+    tidb_vardef::SCHEMA_CACHE_SIZE.store(size, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
 /// The Go `versionedBootstrapSchemas` group `table` belongs to, as its
 /// `NextGenBootTableVersion`: `systemTablesOfMaskingPolicyNextGenVersion`,
 /// `...StorageClassTransition...`, `...MaterializedView...`,
@@ -646,21 +622,9 @@ const BOOTSTRAP_VIEWS: &[BootstrapView] = &[
     },
 ];
 
-/// How many views the fresh bootstrap creates beside its tables; each is named
-/// in the bootstrap's one schema diff.
-pub const BOOTSTRAP_VIEW_COUNT: usize = BOOTSTRAP_VIEWS.len();
-
-
-fn build_bootstrap_view(
-    view: &BootstrapView,
-    table_id: i64,
-    start_ts: u64,
-) -> TableInfo {
+fn build_bootstrap_view(view: &BootstrapView) -> TableInfo {
     use tidb_model::table::ViewInfo;
-    TableInfo {
-        id: table_id,
-        update_ts: start_ts,
-        ..tidb_executor::view::build_view_table_info(
+    tidb_executor::view::build_view_table_info(
             view.name,
             view.columns.iter().copied(),
             SYSTEM_DB_CHARSET,
@@ -677,7 +641,6 @@ fn build_bootstrap_view(
                 ..ViewInfo::default()
             },
         )
-    }
 }
 
 /// Builds one `mysql.*` table at its reserved ID.
@@ -741,38 +704,9 @@ fn check_system_table_constraint(info: &TableInfo) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn encode_error(error: impl fmt::Display) -> BootstrapError {
-    BootstrapError::Encode(error.to_string())
-}
-
 #[cfg(test)]
 mod source_tests {
-    use std::collections::BTreeMap;
-
-    use tidb_datatype::{Time, TimeType};
-
     use super::*;
-    use tidb_infoschema::cluster_catalog::MetaPairs;
-
-    #[derive(Default)]
-    struct Snapshot {
-        pairs: BTreeMap<Vec<u8>, Vec<u8>>,
-    }
-
-    impl MetaSnapshot for Snapshot {
-        fn get(&mut self, raw_key: &[u8]) -> Result<Option<Vec<u8>>, ClusterCatalogError> {
-            Ok(self.pairs.get(raw_key).cloned())
-        }
-
-        fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-            Ok(self
-                .pairs
-                .range(prefix.to_vec()..)
-                .take_while(|(key, _)| key.starts_with(prefix))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect())
-        }
-    }
 
     /// Go `TestBootstrapSchemasDeploymentCheck` (8ee91eaa0f6) under this
     /// build's deploy mode: the layouts NextGen schema bootstrap accepts,
@@ -887,87 +821,5 @@ mod source_tests {
         }
         all_table_ids.sort_unstable();
         assert!(all_table_ids.windows(2).all(|pair| pair[0] < pair[1]), "duplicate table ids");
-    }
-
-    // Go pkg/session/tidb_test.go::TestSchemaCacheSizeVar.
-    #[test]
-    fn test_schema_cache_size_var() {
-        let mut snapshot = Snapshot::default();
-        assert_eq!(get_schema_cache_size(&mut snapshot).unwrap(), None);
-
-        let environment = BootstrapEnvironment {
-            system_tz: "Asia/Shanghai".to_owned(),
-            new_collation_enabled: true,
-            cluster_id: 1,
-            current_timestamp: Time::from_date_checked(
-                2026,
-                8,
-                10,
-                0,
-                0,
-                0,
-                0,
-                TimeType::Timestamp,
-                0,
-            )
-            .unwrap(),
-            ddl_table_version: 0,
-        };
-        let write = plan_mysql_bootstrap(&mut snapshot, 1, &environment).unwrap();
-        let raw_key = schema_cache_size_kv_key();
-        let matching = write
-            .mutations
-            .iter()
-            .filter(|mutation| mutation.key() == raw_key);
-        let stored = matching
-            .map(|mutation| mutation.value().to_vec())
-            .collect::<Vec<_>>();
-        assert_eq!(stored, vec![b"536870912".to_vec()]);
-
-        snapshot.pairs.insert(raw_key, stored[0].clone());
-        assert_eq!(
-            get_schema_cache_size(&mut snapshot).unwrap(),
-            Some(536_870_912)
-        );
-    }
-
-    /// Go `bootstrap` persists `InitMDLVariableForBootstrap`'s metadata-lock
-    /// flag; Go master (32438d055a8) no longer alters the default resource
-    /// group, so the bootstrap stores no group record and sends nothing to
-    /// the resource manager.
-    #[test]
-    fn bootstrap_persists_metadata_lock_and_leaves_the_default_group() {
-        let mut snapshot = Snapshot::default();
-        let environment = BootstrapEnvironment {
-            system_tz: "UTC".to_owned(),
-            new_collation_enabled: true,
-            cluster_id: 1,
-            current_timestamp: Time::from_date_checked(
-                2026,
-                10,
-                20,
-                0,
-                0,
-                0,
-                0,
-                TimeType::Timestamp,
-                0,
-            )
-            .unwrap(),
-            ddl_table_version: 0,
-        };
-        let write = plan_mysql_bootstrap(&mut snapshot, 1, &environment).unwrap();
-        let stored = |raw_key: Vec<u8>| {
-            write
-                .mutations
-                .iter()
-                .filter(|mutation| mutation.key() == raw_key)
-                .map(|mutation| mutation.value().to_vec())
-                .collect::<Vec<_>>()
-        };
-
-        assert_eq!(stored(key::metadata_lock_kv_key()), vec![b"1".to_vec()]);
-        assert!(stored(key::resource_group_kv_key(1)).is_empty());
-        assert!(write.resource_group_update.is_none());
     }
 }

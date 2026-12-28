@@ -24,49 +24,12 @@
 
 use std::collections::BTreeMap;
 
-use tidb_datatype::{Time, TimeType};
 use tidb_infoschema::cluster_catalog::{
     load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot,
 };
-use tidb_session::mysql_bootstrap::{
-    plan_mysql_bootstrap_with_layout, BootstrapEnvironment, BootstrapError, BootstrapLayout,
-    BootstrapWrite, BOOTSTRAP_VIEW_COUNT,
-};
+use tidb_session::mysql_bootstrap::BootstrapLayout;
 use tidb_meta::key;
 use tidb_metadef::{BOOTSTRAP_TABLES, DDL_TABLE_VERSION_TABLES};
-use tidb_kv::transaction::BufferMutationOp;
-
-
-/// The next-gen plan, which is the layout every test here is about.
-fn plan_mysql_bootstrap(
-    snapshot: &mut MetaStore,
-    start_ts: u64,
-    environment: &BootstrapEnvironment,
-) -> Result<BootstrapWrite, BootstrapError> {
-    plan_mysql_bootstrap_with_layout(snapshot, start_ts, environment, BootstrapLayout::NextGen)
-}
-
-/// One fixed environment, so every plan here is byte-for-byte reproducible.
-fn environment() -> BootstrapEnvironment {
-    BootstrapEnvironment {
-        system_tz: "Asia/Shanghai".to_owned(),
-        new_collation_enabled: true,
-        cluster_id: 7_667_705_271_188_879_689,
-        current_timestamp: Time::from_date_checked(
-            2026,
-            7,
-            29,
-            6,
-            12,
-            55,
-            0,
-            TimeType::Timestamp,
-            0,
-        )
-        .expect("a fixed calendar date is a valid timestamp"),
-        ddl_table_version: 0,
-    }
-}
 
 #[derive(Default)]
 struct MetaStore {
@@ -88,28 +51,23 @@ impl MetaSnapshot for MetaStore {
     }
 }
 
-/// Applies one planned bootstrap, the way a committed transaction would.
-fn apply(store: &mut MetaStore, write: &BootstrapWrite) {
-    for mutation in &write.mutations {
-        match mutation.kind() {
-            BufferMutationOp::Delete => {
-                store.pairs.remove(mutation.key());
-            }
-            _ => {
-                store
-                    .pairs
-                    .insert(mutation.key().to_vec(), mutation.value().to_vec());
-            }
-        }
-    }
+/// What a fresh store holds once Go's `bootstrap(s)` ran on it in `layout`.
+fn bootstrapped_with(layout: BootstrapLayout) -> MetaStore {
+    use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
+    let timeout = std::time::Duration::from_secs(20);
+    tidb_session::bootstrap_publish::override_layout_on_this_thread(Some(layout));
+    let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
+    tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).expect("a fresh store bootstraps");
+    tidb_session::bootstrap_publish::override_layout_on_this_thread(None);
+    let mut transaction = opener.begin().unwrap();
+    let mut snapshot = TransactionMetaSnapshot::new(&mut *transaction, timeout);
+    let pairs = [b"m", b"t"].into_iter().flat_map(|prefix| snapshot.scan_prefix(prefix).unwrap()).collect();
+    MetaStore { pairs }
 }
 
+/// The next-gen layout, which every test here is about.
 fn bootstrapped() -> MetaStore {
-    let mut store = MetaStore::default();
-    let write = plan_mysql_bootstrap(&mut store, 467_996_279_696_261_139, &environment())
-        .expect("a fresh keyspace bootstraps");
-    apply(&mut store, &write);
-    store
+    bootstrapped_with(BootstrapLayout::NextGen)
 }
 
 #[test]
@@ -173,65 +131,21 @@ fn bootstrap_creates_all_ddl_tables_and_advances_their_version() {
     assert_eq!(notifier.id, tidb_metadef::system::TI_DBDDLNOTIFIER_TABLE_ID);
 }
 
-#[test]
-fn a_second_bootstrap_is_refused_rather_than_layered_on_top() {
-    let mut store = bootstrapped();
-    let error = plan_mysql_bootstrap(&mut store, 1, &environment())
-        .expect_err("a bootstrapped keyspace is refused");
-    assert!(
-        matches!(error, BootstrapError::AlreadyPresent { .. }),
-        "{error}"
-    );
-    // A keyspace where only the DATABASE survived — a bootstrap that died
-    // halfway — must be refused too, or the retry writes a second copy. The
-    // database is found by name.
-    let mut half = MetaStore::default();
-    let database = tidb_model::DBInfo {
-        id: tidb_metadef::system::SYSTEM_DATABASE_ID,
-        name: tidb_ast::CiString::new("mysql"),
-        state: tidb_model::SchemaState::PUBLIC,
-        ..tidb_model::DBInfo::default()
-    };
-    half.pairs.insert(
-        key::database_kv_key(tidb_metadef::system::SYSTEM_DATABASE_ID),
-        tidb_meta::value::serialize_db_info(&database).unwrap(),
-    );
-    let error = plan_mysql_bootstrap(&mut half, 1, &environment())
-        .expect_err("a half-bootstrapped keyspace is refused");
-    assert!(
-        matches!(error, BootstrapError::AlreadyPresent { .. }),
-        "{error}"
-    );
-}
-
 /// Go's next-gen bootstrap writes every table straight into meta, with no
 /// schema version, and spends one version on each of its three DDL jobs:
 /// the two views and `test` (Go master 32438d055a8 dropped the resource
 /// group's).
 #[test]
 fn a_next_gen_bootstrap_spends_one_schema_version_per_ddl_job() {
-    let mut store = MetaStore::default();
-    store
-        .pairs
-        .insert(key::schema_version_kv_key(), b"60".to_vec());
-    let write =
-        plan_mysql_bootstrap(&mut store, 7, &environment()).expect("the keyspace bootstraps");
-    assert_eq!(write.schema_version, 63);
-    assert_eq!(write.diff.version, 63);
-    assert_eq!(
-        write.diff.action_type,
-        tidb_model::action_type::ActionType::ACTION_CREATE_SCHEMA
-    );
-    apply(&mut store, &write);
-    assert_eq!(store.pairs[&key::schema_version_kv_key()], b"63");
-    for version in 61..=63 {
+    let mut store = bootstrapped();
+    assert_eq!(store.pairs[&key::schema_version_kv_key()], b"3");
+    for version in 1..=3 {
         assert!(
             store.pairs.contains_key(&key::schema_diff_kv_key(version)),
             "version {version} has a diff"
         );
     }
     // The three jobs are the bootstrap's whole history.
-    assert_eq!(BOOTSTRAP_VIEW_COUNT, 2);
     let catalog = load_info_schema(&mut store).expect("the catalog loads");
     assert_eq!(history_jobs(&mut store).len(), 3);
     // Go draws an id per object and per job from 1: the views are 1 and 3,
@@ -261,17 +175,15 @@ fn next_gen_table_infos_are_what_go_stores() {
     const GO: &str = include_str!("data/mysql_bootstrap_nextgen_tableinfos.json");
     let mut go: std::collections::BTreeMap<String, serde_json::Value> =
         serde_json::from_str(GO).unwrap();
-    let write = plan_mysql_bootstrap(&mut MetaStore::default(), 7, &environment())
-        .expect("the keyspace bootstraps");
     let mut seen = 0;
-    for mutation in &write.mutations {
-        let Ok((hash, field)) = tidb_tablecodec::table_key::decode_meta_key(mutation.key()) else {
+    for (raw_key, stored) in &bootstrapped().pairs {
+        let Ok((hash, field)) = tidb_tablecodec::table_key::decode_meta_key(raw_key) else {
             continue;
         };
         if !field.starts_with(b"Table:") || !hash.starts_with(b"DB:") {
             continue;
         }
-        let mut info: serde_json::Value = serde_json::from_slice(mutation.value()).unwrap();
+        let mut info: serde_json::Value = serde_json::from_slice(stored).unwrap();
         let database = match hash.as_slice() {
             h if h == format!("DB:{}", tidb_metadef::system::SYSTEM_DATABASE_ID).as_bytes() => {
                 "mysql"
@@ -381,7 +293,7 @@ fn history_jobs(store: &mut MetaStore) -> Vec<tidb_model::Job> {
 /// (`session/test/bootstraptest/bootstrap_upgrade_test.go`): a system table
 /// whose SQL (`mockCreateSystemTableSQL`) builds a partitioned table stops
 /// the bootstrap. Go skips it on the Classic kernel, where `BootstrapSession`
-/// never runs `bootstrapSchemas`; this file plans the NextGen layout on
+/// never runs `bootstrapSchemas`; this file bootstraps the NextGen layout on
 /// either kernel.
 #[test]
 fn test_bootstrap_in_next_gen_invalid_system_table() {
@@ -389,9 +301,9 @@ fn test_bootstrap_in_next_gen_invalid_system_table() {
         let table = arg.downcast_mut::<tidb_metadef::BootstrapTable>().expect("mockCreateSystemTableSQL passes the table");
         table.create_sql = "create table t(id int primary key) partition by hash(id) partitions 4";
     });
-    let mut store = MetaStore::default();
-    let err = plan_mysql_bootstrap(&mut store, 467_996_279_696_261_139, &environment())
-        .expect_err("a partitioned system table refuses the bootstrap")
-        .to_string();
+    tidb_session::bootstrap_publish::override_layout_on_this_thread(Some(BootstrapLayout::NextGen));
+    let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
+    let err = tidb_session::bootstrap_publish::init_system_tables(&opener, std::time::Duration::from_secs(20))
+        .expect_err("a partitioned system table refuses the bootstrap");
     assert!(err.contains("system table should not be partitioned table"), "{err}");
 }

@@ -331,15 +331,11 @@ fn with_mock_tiflash(regions: &tidb_unistore_tikv::region_manager::MockRegionMan
 pub struct BootstrapImage {
     /// [`tidb_unistore_tikv::mvcc_store::MvccStore::data_image`] of the store.
     pub data: Vec<u8>,
-    /// The schema version the bootstrap published.
-    pub schema_version: i64,
     /// The region splits the bootstrap's tables owe.
     pub splits: tidb_ddl::pre_split::BootstrapSplits,
-    /// The resource manager write the bootstrap made, if any.
-    pub resource_group_update: Option<tidb_ddl::cluster_ddl::ResourceGroupUpdate>,
 }
 
-const BOOTSTRAP_IMAGE_MAGIC: &[u8; 8] = b"TIDBIMG2";
+const BOOTSTRAP_IMAGE_MAGIC: &[u8; 8] = b"TIDBIMG3";
 
 impl BootstrapImage {
     /// Bootstraps a fresh embedded store and takes its image.
@@ -347,9 +343,6 @@ impl BootstrapImage {
         let stack = tidb_ddl::embedded_store::in_process_stack_from_image_for_keyspace(
             security, None, default_mock_keyspace(),
         ).map_err(|error| error.message)?;
-        // The bootstrap's resource group write lands in the mock resource
-        // manager, as the stack's own boot initializes it.
-        tidb_domain_infosync::resource_manager_client::init_resource_manager_client(None);
         // The image is a fresh bootstrap's store: Go `bootstrap(s)` commits
         // the legacy ECDSA session-token gate first, as a stack's own
         // bootstrap does.
@@ -357,14 +350,7 @@ impl BootstrapImage {
             &crate::bootstrap::TxnUpgradeStore::new(&stack.opener, IN_PROCESS_TIMEOUT),
             true,
         )?;
-        let published = crate::bootstrap_publish::publish_bootstrap_with_effects(
-            &stack.opener,
-            IN_PROCESS_TIMEOUT,
-        )?;
-        crate::bootstrap_publish::notify_committed_bootstrap(
-            published.schema_version,
-            None,
-        )?;
+        let splits = crate::bootstrap_publish::publish_bootstrap(&stack.opener, IN_PROCESS_TIMEOUT)?;
         crate::upgrade_run::finish_bootstrap(&crate::bootstrap::TxnUpgradeStore::new(
             &stack.opener,
             IN_PROCESS_TIMEOUT,
@@ -389,17 +375,13 @@ impl BootstrapImage {
             .data_image();
         Ok(Self {
             data,
-            schema_version: published.schema_version,
-            splits: published.splits,
-            resource_group_update: published.resource_group_update,
+            splits,
         })
     }
 
     /// The image as bytes, for a file other processes start from.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        use prost::Message as _;
-        use tidb_ddl::cluster_ddl::ResourceGroupUpdate;
         fn put(out: &mut Vec<u8>, bytes: &[u8]) {
             out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             out.extend_from_slice(bytes);
@@ -411,38 +393,17 @@ impl BootstrapImage {
             }
         }
         let mut out = BOOTSTRAP_IMAGE_MAGIC.to_vec();
-        out.extend_from_slice(&self.schema_version.to_le_bytes());
         out.extend_from_slice(&(self.splits.global_batches.len() as u64).to_le_bytes());
         for batch in &self.splits.global_batches {
             put_ids(&mut out, batch);
         }
         put_ids(&mut out, &self.splits.table_ids);
-        match &self.resource_group_update {
-            None => {
-                out.push(3);
-                put(&mut out, &[]);
-            }
-            Some(ResourceGroupUpdate::Add(group)) => {
-                out.push(0);
-                put(&mut out, &group.encode_to_vec());
-            }
-            Some(ResourceGroupUpdate::Modify(group)) => {
-                out.push(1);
-                put(&mut out, &group.encode_to_vec());
-            }
-            Some(ResourceGroupUpdate::Delete(name)) => {
-                out.push(2);
-                put(&mut out, name.as_bytes());
-            }
-        }
         put(&mut out, &self.data);
         out
     }
 
     /// Reads [`Self::to_bytes`] back.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        use prost::Message as _;
-        use tidb_ddl::cluster_ddl::ResourceGroupUpdate;
         struct Reader<'a>(&'a [u8]);
         impl<'a> Reader<'a> {
             fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
@@ -472,37 +433,18 @@ impl BootstrapImage {
         if reader.take(BOOTSTRAP_IMAGE_MAGIC.len())? != BOOTSTRAP_IMAGE_MAGIC {
             return Err("not a bootstrap image".to_owned());
         }
-        let schema_version = reader.u64()? as i64;
         let batches = reader.len()?;
         let global_batches = (0..batches)
             .map(|_| reader.ids())
             .collect::<Result<Vec<_>, _>>()?;
         let table_ids = reader.ids()?;
-        let tag = reader.take(1)?[0];
-        let payload = reader.bytes()?;
-        let decode = |payload: &[u8]| {
-            tidb_proto::resource_manager::ResourceGroup::decode(payload)
-                .map(Box::new)
-                .map_err(|error| error.to_string())
-        };
-        let resource_group_update = match tag {
-            0 => Some(ResourceGroupUpdate::Add(decode(payload)?)),
-            1 => Some(ResourceGroupUpdate::Modify(decode(payload)?)),
-            2 => Some(ResourceGroupUpdate::Delete(
-                String::from_utf8(payload.to_vec()).map_err(|error| error.to_string())?,
-            )),
-            3 => None,
-            other => return Err(format!("unknown resource group update {other}")),
-        };
         let data = reader.bytes()?.to_vec();
         Ok(Self {
             data,
-            schema_version,
             splits: tidb_ddl::pre_split::BootstrapSplits {
                 global_batches,
                 table_ids,
             },
-            resource_group_update,
         })
     }
 }
@@ -591,14 +533,8 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
                 true,
             )
             .map_err(|error| engine(MysqlError::unknown(error)))?;
-            let (_, schema_version, bootstrap_splits) =
-                crate::bootstrap_publish::publish_bootstrap_with_splits(
-                    &opener,
-                    IN_PROCESS_TIMEOUT,
-                )
-                .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
-            crate::bootstrap_publish::notify_committed_bootstrap(schema_version, None)
-            .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
+            let bootstrap_splits = crate::bootstrap_publish::publish_bootstrap(&opener, IN_PROCESS_TIMEOUT)
+                .map_err(|error| engine(MysqlError::unknown(error)))?;
             crate::bootstrap_publish::log_bootstrap_successful(bootstrap_started);
             crate::upgrade_run::finish_bootstrap(&crate::bootstrap::TxnUpgradeStore::new(
                 &opener,
@@ -608,11 +544,8 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             bootstrap_splits
         }
         Some(image) => {
-            if let Some(update) = &image.resource_group_update {
-                update
-                    .apply()
-                    .map_err(|error| engine(MysqlError::unknown(error)))?;
-            }
+            crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener, IN_PROCESS_TIMEOUT)
+                .map_err(|error| engine(MysqlError::unknown(error)))?;
             image.splits.clone()
         }
     };
