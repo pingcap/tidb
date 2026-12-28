@@ -1120,24 +1120,25 @@ func fetchRecordFromClusterStmtSummary(sctx base.PlanContext, planDigest string)
 		if user == "" {
 			continue
 		}
+		sampleSQL := row.GetString(5)
+		// If it is SQL command prepare / execute, we should remove the arguments
+		// If it is binary protocol prepare / execute, ssbd.normalizedSQL should be same as ssElement.sampleSQL.
+		if row.GetInt64(4) == 1 {
+			if idx := strings.LastIndex(sampleSQL, "[arguments:"); idx != -1 {
+				sampleSQL = sampleSQL[:idx]
+			}
+		}
 		supported := stmtType == "Select" || stmtType == "Delete" || stmtType == "Update" || stmtType == "Insert" || stmtType == "Replace"
 		if !supported {
 			// The statement summary has no type of its own for UNION, INTERSECT and EXCEPT.
-			supported = isSetOprQuery(row.GetString(5), row.GetString(6), row.GetString(7))
+			supported = isSetOprQuery(sampleSQL, row.GetString(6), row.GetString(7))
 		}
 		if supported {
 			schema = row.GetString(1)
-			query = row.GetString(5)
+			query = sampleSQL
 			planHint = row.GetString(8)
 			charset = row.GetString(6)
 			collation = row.GetString(7)
-			// If it is SQL command prepare / execute, we should remove the arguments
-			// If it is binary protocol prepare / execute, ssbd.normalizedSQL should be same as ssElement.sampleSQL.
-			if row.GetInt64(4) == 1 {
-				if idx := strings.LastIndex(query, "[arguments:"); idx != -1 {
-					query = query[:idx]
-				}
-			}
 			return
 		}
 	}
