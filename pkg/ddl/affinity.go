@@ -110,8 +110,13 @@ func ParseAffinityGroupID(codec tikv.Codec, groupID string) (tableID, partitionI
 }
 
 func buildAffinityGroupKeyRange(codec tikv.Codec, physicalID int64) pdhttp.AffinityGroupKeyRange {
-	startKey := tablecodec.EncodeTablePrefix(physicalID)
-	endKey := tablecodec.EncodeTablePrefix(physicalID + 1)
+	return buildAffinityGroupIDRange(codec, physicalID, physicalID+1)
+}
+
+// buildAffinityGroupIDRange covers the physical IDs [startID, endID).
+func buildAffinityGroupIDRange(codec tikv.Codec, startID, endID int64) pdhttp.AffinityGroupKeyRange {
+	startKey := tablecodec.EncodeTablePrefix(startID)
+	endKey := tablecodec.EncodeTablePrefix(endID)
 	if codec != nil {
 		startKey, endKey = codec.EncodeRegionRange(startKey, endKey)
 	}
