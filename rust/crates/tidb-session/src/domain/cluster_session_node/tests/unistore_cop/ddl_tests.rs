@@ -5782,13 +5782,15 @@ fn concurrent_create_tables_go_through_one_submit_loop() {
 }
 
 /// Go `executeFlashbackTable` / `executeRecoverTable` and `onRecoverTable`,
-/// pinned to gorun: a dropped table comes back under its id with fresh
-/// allocators over its recovered base (Go's mock store has already run the
-/// drop's delete range, so the rows are gone and the next AUTO_INCREMENT id
-/// is the persisted batch end's next), a second FLASHBACK is refused, `TO`
-/// renames, RECOVER finds the drop by name or BY JOB, and GC is on again.
+/// pinned to gorun: a dropped table comes back under its id with its rows
+/// (Go `TestFlashbackTable`, whose emulated GC is off as here) and fresh
+/// allocators over its recovered base (the next AUTO_INCREMENT id is the
+/// persisted batch end's next), a second FLASHBACK is refused, `TO` renames,
+/// RECOVER finds the drop by name or BY JOB, and GC is on again.
 #[test]
 fn flashback_and_recover_table_bring_a_dropped_table_back_as_go() {
+    // As Go's: the emulated GC would delete what the recovery brings back.
+    tidb_ddl_util::emulator_gc_disable();
     // The read-only job's transaction scan needs a status port.
     let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return(true)");
     let (stack, _users) = cop_backed_stack();
@@ -5815,7 +5817,8 @@ fn flashback_and_recover_table_bring_a_dropped_table_back_as_go() {
     assert_eq!(query(&mut session, table_id), id);
     assert_eq!(query(&mut session, auto_increment), [["0"]]);
     query(&mut session, "insert into test.rt (v) values (30)");
-    assert_eq!(query(&mut session, "select id, v from test.rt"), [["30001", "30"]]);
+    let kept = [["1", "10"], ["2", "20"], ["30001", "30"]];
+    assert_eq!(query(&mut session, "select id, v from test.rt"), kept);
     assert_eq!(
         query_error(&mut session, "flashback table test.rt"),
         (
@@ -5827,7 +5830,7 @@ fn flashback_and_recover_table_bring_a_dropped_table_back_as_go() {
     query(&mut session, "drop table test.rt");
     query(&mut session, "flashback table test.rt to rt2");
     assert_eq!(query(&mut session, "show tables in test"), [["rt2"]]);
-    assert_eq!(query(&mut session, "select id, v from test.rt2"), Vec::<Vec<String>>::new());
+    assert_eq!(query(&mut session, "select id, v from test.rt2"), kept);
     assert_eq!(
         query_error(&mut session, "flashback table test.rt to rt2"),
         (
@@ -5966,11 +5969,14 @@ fn test_flashback_table_foreign_keys() {
 
 /// Go `executeFlashbackDatabase` / `onRecoverSchema`, pinned to gorun: the
 /// dropped schema comes back with every table it had at its drop's
-/// snapshot (listed by the job on execute), each with fresh allocators over
-/// its recovered base; an existing name and an already recovered schema are
+/// snapshot (listed by the job on execute), each with its rows (Go
+/// `TestFlashbackSchema`, whose emulated GC is off as here) and fresh
+/// allocators over its recovered base; an existing name and an already recovered schema are
 /// refused, `TO` renames, and GC is on again afterwards.
 #[test]
 fn flashback_database_brings_a_dropped_schema_back_as_go() {
+    // As Go's: the emulated GC would delete what the recovery brings back.
+    tidb_ddl_util::emulator_gc_disable();
     let (stack, _users) = cop_backed_stack();
     let mut session = stack
         .factory
@@ -6000,7 +6006,7 @@ fn flashback_database_brings_a_dropped_schema_back_as_go() {
         [["0"]]
     );
     query(&mut session, "insert into d1.t (v) values (30)");
-    assert_eq!(query(&mut session, "select id, v from d1.t"), [["30001", "30"]]);
+    assert_eq!(query(&mut session, "select id, v from d1.t"), [["1", "10"], ["2", "20"], ["30001", "30"]]);
     assert_eq!(
         query_error(&mut session, "flashback database d1"),
         (1007, "Can't create database 'd1'; database exists".to_owned())

@@ -102,7 +102,7 @@ fn get_index_cols_schema(tbl_info: &TableInfo, idx: &IndexInfo, all_col_schema: 
     Schema::new(idx.columns.iter_deref().filter_map(|ic| column_of(ic.read().name.lowercase())).collect())
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildAdminCheckTable`.
     ///
     /// # Errors
@@ -171,7 +171,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let tbl_info = table_info.read().clone();
         let mut index_infos = Vec::with_capacity(tbl_info.indices.len());
         let mut index_look_up_readers = Vec::with_capacity(tbl_info.indices.len());
-        let mut check = (self.is_for_update_read || !self.index_lookup_push_down_session.repeatable_read)
+        let mut check = (self.is_for_update_read || !self.ctx.index_lookup_push_down_session().repeatable_read)
             && self.ctx.connection_id().is_some_and(|id| id > 0);
         let mut latest_indexes: Option<BTreeMap<i64, GoShared<IndexInfo>>> = None;
         for idx in indices {

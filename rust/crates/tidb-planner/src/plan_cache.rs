@@ -718,16 +718,14 @@ pub fn cached_physical_query_plan(
         None => {
             // Go `generateNewPlan` -> `Optimize`'s warm-up (`optimize.go:361`).
             ctx.advise_txn_warmup();
-            crate::statement_plan::planner_physical_query(
-                hooks,
-                query,
-                catalog,
-                current_database,
-                ctx,
-                true,
-            )
-            .map_err(crate::optimize::planner_error_to_driver)?
-            .1
+            let state = crate::optimize::PlanState::default();
+            let parts = crate::optimize::BuilderParts {
+                use_plan_cache: true,
+                ..state.parts(hooks, catalog, current_database, ctx)
+            };
+            crate::optimize::optimize_query(&parts, query, crate::optimize::BuildVisits::Check)
+                .map_err(crate::optimize::planner_error_to_driver)?
+                .1
         }
     };
     if ctx.skip_plan_cache() {
@@ -1852,8 +1850,12 @@ pub fn cached_dml_physical_plan(
         _ => return Ok(None),
     };
     ctx.start_prepared_range_tracking();
-    let visits = crate::optimize::BuildVisits::Cached;
-    let (root, _) = crate::dml_optimize::optimize(hooks, write, catalog, current_database, ctx, visits)?;
+    let state = crate::optimize::PlanState::default();
+    let parts = crate::optimize::BuilderParts {
+        use_plan_cache: true,
+        ..state.parts(hooks, catalog, current_database, ctx)
+    };
+    let root = crate::dml_optimize::optimize_dml(&parts, write, crate::optimize::BuildVisits::Check)?;
     let cacheable = !ctx.skip_plan_cache() && keeps_plan(&root, ctx, cacheability);
     Ok(Some((root, cacheable)))
 }

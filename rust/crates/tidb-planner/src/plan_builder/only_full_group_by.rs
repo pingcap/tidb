@@ -80,7 +80,6 @@ use tidb_datatype::{FieldName, FieldTypeFlags};
 use tidb_infoschema::table_source::TableSource;
 use super::{find_field_name, PlanBuilder, ProjectionField};
 use tidb_planner_core_base::PlanError;
-use tidb_exprctx::Columns;
 
 /// The clause an offending expression was written in, as Go names it in the
 /// error and as it decides which error is reported.
@@ -141,7 +140,7 @@ fn err_aggregate_order_non_agg_query(position: usize) -> PlanError {
     )
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `checkOnlyFullGroupBy(p, sel)` (`logical_plan_builder.go:3731`), over
     /// the plan's output names.
     ///
@@ -159,7 +158,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         group_by: &[Expr],
         names: &[FieldName],
     ) -> Result<(), PlanError> {
-        if !self.only_full_group_by || self.new_only_full_group_by_check || select.from.is_none() {
+        if !self.ctx.only_full_group_by() || self.ctx.new_only_full_group_by_check() || select.from.is_none() {
             return Ok(());
         }
         if group_by.is_empty() {

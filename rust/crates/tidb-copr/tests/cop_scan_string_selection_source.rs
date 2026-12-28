@@ -545,7 +545,7 @@ fn the_request_carries_the_statement_concurrency_and_resource_group() {
 #[test]
 fn the_request_carries_the_sessions_distsql_scan_concurrency() {
     let (catalog, region, storage) = fixture("utf8mb4_bin");
-    let context = StmtContext::for_query().with_txn_store(Box::new(storage.clone())).with_dist_sql_scan_concurrency(3);
+    let context = StmtContext::for_query().with_txn_store(Box::new(storage.clone())).with_vars(|vars| vars.dist_sql_scan_concurrency = 3);
     run_select_on("SELECT id, s FROM t WHERE s = 'a'", &catalog, &context)
         .expect("the scan is served by the coprocessor");
     assert_eq!(sole_observation(&region).concurrency, 3);

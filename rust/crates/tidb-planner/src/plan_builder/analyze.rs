@@ -518,7 +518,7 @@ fn is_special_global_index(index: &IndexInfo, table: &TableInfo) -> bool {
     tidb_stats_handle_util::is_special_global_index(index, table)
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     fn analyze_plan_vars(&self) -> AnalyzePlanVars {
         self.session_ctx.map(|session| session.analyze_plan_vars()).unwrap_or_default()
     }

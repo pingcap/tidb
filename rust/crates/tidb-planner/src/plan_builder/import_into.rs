@@ -13,7 +13,7 @@ use tidb_exprctx::Columns;
 use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::PlanError;
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `PlanBuilder.buildImportInto`. The bridge optimizes `SelectPlan`
     /// after this build, with the same `optFlag`, as for other query plans.
     pub fn build_import_into(&mut self, stmt: &ImportIntoStmt) -> Result<Plan, PlanError> {

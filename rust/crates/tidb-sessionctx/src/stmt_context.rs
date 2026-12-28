@@ -19,7 +19,7 @@ use tidb_stmtctx::ProcessPlanInfo;
 use tidb_kv::keys_read::KeysReadBudget;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use tidb_goruntime::sync::Mutex;
 
@@ -929,21 +929,6 @@ struct StmtCells {
     mem_table_retrieval: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     /// The rows the session fetched for this statement's `PhysicalShow`s.
     show_retrieval: crate::show_retrieval::ShowRetrieval,
-    /// Warnings raised while a coprocessor-equivalent evaluation ran
-    /// ([`StmtContext::enter_cop_eval`]).
-    ///
-    /// Go's pushed-down predicates evaluate inside TiKV, whose response
-    /// reports each DISTINCT warning once (`EvalWarnings::append_warning`
-    /// keeps the first of every equal `(code, message)` pair), and
-    /// `SelectResult` appends those to the session per response. This tier's
-    /// equivalent boundary is a scan source applying its accepted filter, so
-    /// the same reporting contract lives here: while the cop depth is open,
-    /// warnings accumulate deduplicated in this buffer instead of the row
-    /// buffer, and [`StmtContext::take_warnings`] appends them once.
-    cop_batch_warnings: SharedList<SqlWarn>,
-    /// How many coprocessor-equivalent evaluations are open on this thread.
-    /// An atomic so parallel agg workers sharing the context stay `Sync`.
-    cop_eval_depth: AtomicU32,
     /// Go `StatementContext.indexForce` (`stmtctx.go:1010`): a USE/FORCE
     /// INDEX hint matched a path somewhere in the statement, so
     /// `getTableScanPenalty` surcharges EVERY risky full table scan, hinted
@@ -1046,8 +1031,6 @@ impl StmtCells {
             scalar_subqueries: Default::default(),
             mem_table_retrieval: Default::default(),
             show_retrieval: Default::default(),
-            cop_batch_warnings: Default::default(),
-            cop_eval_depth: AtomicU32::new(0),
             index_force: Default::default(),
             entered_optimistic_txn: Default::default(),
             rand_seeded: Default::default(),
@@ -1089,8 +1072,6 @@ impl StmtCells {
             let _ = lock.take();
         });
         reset_in(&mut self.show_retrieval, |s| s.clear());
-        self.cop_batch_warnings.clear();
-        reset_in(&mut self.cop_eval_depth, |d| *d.get_mut() = 0);
         self.index_force.store(false, std::sync::atomic::Ordering::Relaxed);
         *self.entered_optimistic_txn.get_mut() = false;
         reset_in(&mut self.rand_seeded, |m| {
@@ -1731,12 +1712,6 @@ pub struct StmtSessionHandles {
     pub retry_info: Arc<tidb_hack::go_plain::GoPlain<RetryInfo>>,
     /// Go `TxnCtx.shardRand`'s shard generator for `SHARD_ROW_ID_BITS` row IDs.
     pub row_id_shards: Arc<tidb_hack::go_plain::GoPlain<RowIdShardGenerator>>,
-    /// Whether planning this statement built an Apply -- Go
-    /// `isPhysicalPlanCacheable`'s `*physicalop.PhysicalApply` arm, which
-    /// refuses to cache any plan containing one. A channel because the
-    /// prepared-statement layer that reads it is outside the driver that
-    /// knows.
-    pub planned_apply: Arc<std::sync::atomic::AtomicBool>,
     /// Go `SessionVars.RewritePhaseInfo` / `DurationOptimizer`: the
     /// session's planning-phase clocks, which this statement's planner sets.
     pub phase_durations: tidb_variable::phase_durations::SessionPhaseDurations,
@@ -1793,7 +1768,6 @@ impl Default for StmtSessionHandles {
             last_insert_id: Arc::default(),
             retry_info: Arc::default(),
             row_id_shards: Arc::default(),
-            planned_apply: Arc::default(),
             phase_durations: Default::default(),
             kv_vars: Default::default(),
             sql_cpu_usages: None,
@@ -3355,6 +3329,14 @@ context_configuration! {
         keep_or_share(&mut self.vars, vars);
         self
     }
+
+    /// This context with `set` applied to its variable values.
+    #[must_use]
+    pub fn with_vars(mut self, set: impl FnOnce(&mut StmtVars)) -> Self {
+        set(Arc::make_mut(&mut self.vars));
+        self
+    }
+
     /// Captures the task's collation mode without changing process globals.
     #[must_use]
     pub fn with_new_collation_enabled(mut self, enabled: bool) -> Self {
@@ -3722,20 +3704,6 @@ context_configuration! {
     #[must_use]
     pub fn with_stats_handle_any(mut self, handle: Arc<dyn std::any::Any + Send + Sync>) -> Self {
         Arc::make_mut(&mut self.handles).stats_handle = Some(handle);
-        self
-    }
-
-    /// Installs the two published blacklists: `mysql.expr_pushdown_blacklist`
-    /// (Go `IsPushDownEnabled`) and `mysql.opt_rule_blacklist`.
-    #[must_use]
-    pub fn with_pushdown_blacklists(
-        mut self,
-        published: (
-            std::sync::Arc<std::collections::HashMap<String, u32>>,
-            std::sync::Arc<std::collections::HashSet<String>>,
-        ),
-    ) -> Self {
-        (self.expr_pushdown_blacklist, self.disabled_logical_rules) = published;
         self
     }
 
@@ -4125,20 +4093,6 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Sets the session inputs of Go's `handleFineGrainedShuffle`.
-    #[must_use]
-    pub fn with_tiflash_fine_grained_shuffle(mut self, session: TiFlashFineGrainedShuffleSession) -> Self {
-        self.tiflash_fine_grained_shuffle = session;
-        self
-    }
-
-    /// Sets `@@tidb_stats_load_sync_wait` for this statement.
-    #[must_use]
-    pub fn with_stats_load_sync_wait_ms(mut self, wait_ms: u64) -> Self {
-        self.stats_load_sync_wait_ms = wait_ms;
-        self
-    }
-
     /// Sets `@@foreign_key_checks` for this statement.
     #[must_use]
     pub fn with_foreign_key_checks(mut self, foreign_key_checks: bool) -> Self {
@@ -4154,46 +4108,11 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Captures the session's expression execution setting for this statement.
-    pub fn with_enable_vectorized_expression(mut self, enabled: bool) -> Self {
-        self.enable_vectorized_expression = enabled;
-        self
-    }
-
     /// Attaches the statement-time implicit `LIKE` escape selected by the
     /// session's SQL mode and `tidb_enable_no_backslash_escapes_in_like`.
     #[must_use]
     pub fn with_like_default_escape(mut self, escape: u8) -> Self {
         self.like_default_escape = escape;
-        self
-    }
-
-    /// Attaches the session's general predicate selectivity factor.
-    #[must_use]
-    pub fn with_selectivity_factor(mut self, value: f64) -> Self {
-        self.selectivity_factor = value;
-        self
-    }
-
-    /// Sets skyline pruning's equality/IN range-count threshold; zero
-    /// disables it.
-    #[must_use]
-    pub fn with_range_max_count(mut self, count: i64) -> Self {
-        self.range_max_count = count;
-        self
-    }
-
-    /// Sets `@@tidb_opt_index_prune_threshold` for this statement.
-    #[must_use]
-    pub fn with_opt_index_prune_threshold(mut self, threshold: i32) -> Self {
-        self.opt_index_prune_threshold = threshold;
-        self
-    }
-
-    /// Sets `@@tidb_opt_prefix_index_single_scan` for this statement.
-    #[must_use]
-    pub fn with_opt_prefix_index_single_scan(mut self, enabled: bool) -> Self {
-        self.opt_prefix_index_single_scan = enabled;
         self
     }
 
@@ -4211,49 +4130,8 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Sets `@@tidb_opt_skew_distinct_agg` for this statement.
-    #[must_use]
-    pub fn with_enable_skew_distinct_agg(mut self, enable: bool) -> Self {
-        self.enable_skew_distinct_agg = enable;
-        self
-    }
-
-    /// Sets Go `SessionVars.IsPlanReplayerCaptureEnabled()` for this statement.
-    #[must_use]
-    pub fn with_plan_replayer_capture(mut self, enabled: bool) -> Self {
-        self.plan_replayer_capture_enabled = enabled;
-        self
-    }
-
-    /// Sets the session's `max_allowed_packet`.
-    ///
-    /// Go `EvalContext.GetMaxAllowedPacket` is what every result-sizing string
-    /// builtin captures at build time (`builtinSpaceSig.maxAllowedPacket` and
-    /// friends). Without this the trait default -- `DefMaxAllowedPacket`, 64
-    /// MiB -- stood for every statement, so `SET GLOBAL max_allowed_packet`
-    /// moved the wire limit and left `SPACE`/`REPEAT`/`RPAD` sizing results
-    /// against the shipped default.
-    #[must_use]
-    pub fn with_max_allowed_packet(mut self, max_allowed_packet: u64) -> Self {
-        self.max_allowed_packet = max_allowed_packet;
-        self
-    }
     /// Go EnableParallelApply, captured at statement start.
     pub fn with_parallel_apply(mut self, enabled: bool) -> Self { self.enable_parallel_apply = enabled; self }
-    /// Go `SessionVars.EnableChunkRPC`, captured at statement start.
-    #[must_use]
-    pub fn with_enable_chunk_rpc(mut self, enabled: bool) -> Self {
-        self.enable_chunk_rpc = enabled;
-        self
-    }
-
-    /// Sets the statement snapshot of `@@tidb_mem_quota_apply_cache`.
-    #[must_use]
-    pub fn with_apply_cache_capacity(mut self, capacity: i64) -> Self {
-        self.apply_cache_capacity = capacity;
-        self
-    }
-
     /// Sets the session's `default_week_format` and `div_precision_increment`.
     #[must_use]
     pub fn with_week_and_division_scale(
@@ -4263,48 +4141,6 @@ stmt_vars_configuration! {
     ) -> Self {
         self.default_week_format = default_week_format;
         self.div_precision_increment = div_precision_increment;
-        self
-    }
-
-    /// Sets Go's normal versus pipelined window execution choice.
-    #[must_use]
-    pub fn with_pipelined_window_exec(mut self, enabled: bool) -> Self {
-        self.enable_pipelined_window_exec = enabled;
-        self
-    }
-
-    /// Sets `@@tidb_opt_index_join_max_scan_rows_ratio` for this statement.
-    #[must_use]
-    pub fn with_index_join_max_scan_rows_ratio(mut self, ratio: f64) -> Self {
-        self.index_join_max_scan_rows_ratio = ratio;
-        self
-    }
-
-    /// Sets `@@tidb_opt_ordering_index_selectivity_ratio` for this statement.
-    #[must_use]
-    pub fn with_ordering_index_selectivity_ratio(mut self, ratio: f64) -> Self {
-        self.ordering_index_selectivity_ratio = ratio;
-        self
-    }
-
-    /// Sets `@@tidb_opt_ordering_index_selectivity_threshold` for this statement.
-    #[must_use]
-    pub fn with_ordering_index_selectivity_threshold(mut self, threshold: f64) -> Self {
-        self.ordering_index_selectivity_threshold = threshold;
-        self
-    }
-
-    /// Sets `@@tidb_opt_projection_push_down` for this statement.
-    #[must_use]
-    pub fn with_projection_push_down(mut self, allow: bool) -> Self {
-        self.allow_projection_push_down = allow;
-        self
-    }
-
-    /// Sets `@@tidb_opt_distinct_agg_push_down` for this statement.
-    #[must_use]
-    pub fn with_distinct_agg_push_down(mut self, allow: bool) -> Self {
-        self.allow_distinct_agg_push_down = allow;
         self
     }
 
@@ -4329,13 +4165,6 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Sets `@@tidb_opt_limit_push_down_threshold` for this statement.
-    #[must_use]
-    pub fn with_limit_push_down_threshold(mut self, threshold: u64) -> Self {
-        self.limit_push_down_threshold = threshold;
-        self
-    }
-
     /// Attaches the validated statement snapshot of
     /// `@@tidb_opt_fix_control`.
     #[must_use]
@@ -4347,48 +4176,12 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Sets Go `SessionVars.Enable3StageDistinctAgg` for this statement.
-    #[must_use]
-    pub fn with_enable_3_stage_distinct_agg(mut self, enabled: bool) -> Self {
-        self.enable_3_stage_distinct_agg = enabled;
-        self
-    }
-
-    /// Sets Go `SessionVars.Enable3StageMultiDistinctAgg` for this statement.
-    #[must_use]
-    pub fn with_enable_3_stage_multi_distinct_agg(mut self, enabled: bool) -> Self {
-        self.enable_3_stage_multi_distinct_agg = enabled;
-        self
-    }
-
     /// Sets Go `SessionVars.TiFlashPreAggMode` for this statement.
     #[must_use]
     pub fn with_tiflash_pre_agg_mode(mut self, mode: impl AsRef<str>) -> Self {
         use tidb_vardef::tidb_vars::{AUTO_STR, FORCE_PRE_AGG_STR, FORCE_STREAMING_STR};
         self.tiflash_pre_agg_mode =
             static_or_owned(mode.as_ref(), &[FORCE_PRE_AGG_STR, FORCE_STREAMING_STR, AUTO_STR]);
-        self
-    }
-
-    /// Sets Go's `tidb_opt_partial_ordered_index_for_topn` planning gate.
-    #[must_use]
-    pub fn with_partial_ordered_index_for_topn(mut self, enabled: bool) -> Self {
-        self.partial_ordered_index_for_topn = enabled;
-        self
-    }
-
-    /// Sets `@@tidb_partition_prune_mode` for this statement, as the one bit
-    /// the planner reads off it.
-    #[must_use]
-    pub fn with_static_partition_prune(mut self, static_prune: bool) -> Self {
-        self.static_partition_prune = static_prune;
-        self
-    }
-
-    /// Sets Go `SessionVars.DistSQLScanConcurrency()` for this statement.
-    #[must_use]
-    pub fn with_dist_sql_scan_concurrency(mut self, concurrency: u64) -> Self {
-        self.dist_sql_scan_concurrency = concurrency;
         self
     }
 
@@ -8460,15 +8253,6 @@ impl StmtContext {
         // column.
         let redact = self.redact_diagnostics();
         let evaluated = |warning: SqlWarn| if redact { redact_masking_warning(warning, true) } else { warning };
-        // The coprocessor-equivalent batch next: these are the warnings a
-        // pushed filter raised inside a source, reported TiKV-style (one entry
-        // per DISTINCT message; see the field's doc).
-        for warning in self.cells.cop_batch_warnings.take() {
-            if warnings.len() >= MAX_WARNING_COUNT {
-                break;
-            }
-            warnings.push(evaluated(warning));
-        }
         for warning in self.cop_warnings.take() {
             if warnings.len() >= MAX_WARNING_COUNT {
                 break;
@@ -8494,20 +8278,6 @@ impl StmtContext {
             }));
         }
         warnings
-    }
-
-    /// Opens one coprocessor-equivalent evaluation: while open, warnings the
-    /// evaluation raises accumulate deduplicated in the cop batch instead of
-    /// the row warning buffer.
-    ///
-    /// The guard is not `Send`: a scan applies its filter on one thread, and
-    /// nesting across sources shares the same statement's batch, which is
-    /// exactly how TiKV's per-response reporting composes with several scans
-    /// in one statement -- each distinct message still appears once.
-    #[must_use]
-    pub fn enter_cop_eval(&self) -> CopEvalGuard<'_> {
-        self.cells.cop_eval_depth.fetch_add(1, Ordering::Relaxed);
-        CopEvalGuard { context: self }
     }
 
     /// Go `StatementContext.AppendNote`: the level an `IF EXISTS` / `IF NOT EXISTS`
@@ -8549,21 +8319,6 @@ impl StmtContext {
         // Go `StaticWarnHandler`'s redactor, which `SetRedactTxnDiagnostics`
         // installs: `redactMaskingWarning`.
         let warning = if self.redact_diagnostics() { redact_masking_warning(warning, false) } else { warning };
-        if self.cells.cop_eval_depth.load(Ordering::Relaxed) > 0 {
-            // TiKV's EvalWarnings keeps the FIRST of every equal (code,
-            // message) pair and drops the rest, so a cast that fails once per
-            // row of a whole scan reports once.
-            self.cells.cop_batch_warnings.with(|batch| {
-                if batch.len() < MAX_WARNING_COUNT
-                    && !batch.iter().any(|seen| {
-                        seen.code() == warning.code() && seen.message() == warning.message()
-                    })
-                {
-                    batch.push(warning);
-                }
-            });
-            return;
-        }
         // Go keeps ONE warning buffer in order of occurrence, and a constant
         // fold raises its warnings while planning -- before anything the
         // executor raises. The fold stash is thread-local and joins this list
@@ -8597,19 +8352,6 @@ pub struct PendingStatisticsLoad {
     pub timeout: std::time::Duration,
     /// When the load was requested.
     pub started: std::time::Instant,
-}
-
-/// The open [`StmtContext::enter_cop_eval`] scope. Closing it returns warning
-/// routing to the statement buffer.
-#[must_use]
-pub struct CopEvalGuard<'a> {
-    context: &'a StmtContext,
-}
-
-impl Drop for CopEvalGuard<'_> {
-    fn drop(&mut self) {
-        self.context.cells.cop_eval_depth.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 use tidb_tblctx::resolve_statement_clock;
@@ -9527,7 +9269,7 @@ mod tests {
 
     #[test]
     fn stats_load_wait_is_capped_and_failure_state_is_shared_by_clones() {
-        let ctx = StmtContext::for_query().with_stats_load_sync_wait_ms(100).with_max_execution_time_ms(7);
+        let ctx = StmtContext::for_query().with_vars(|vars| vars.stats_load_sync_wait_ms = 100).with_max_execution_time_ms(7);
         let clone = ctx.clone().configure(|config| {
             let _ = config
                 .with_max_execution_time_ms(11)
@@ -9601,7 +9343,7 @@ mod tests {
         );
         assert!(default.take_warnings().is_empty());
 
-        let narrow = StmtContext::for_query().with_max_allowed_packet(1024);
+        let narrow = StmtContext::for_query().with_vars(|vars| vars.max_allowed_packet = 1024);
         assert_eq!(space_2000(&narrow), Datum::Null);
         let warnings = narrow.take_warnings();
         assert_eq!(warnings.len(), 1);
@@ -9617,7 +9359,7 @@ mod tests {
     fn a_strict_write_raises_the_packet_overflow_as_an_error() {
         
         // `for_dml(error_for_division_by_zero, strict, ignore_err)`.
-        let strict = StmtContext::for_dml(true, true, false).with_max_allowed_packet(1024);
+        let strict = StmtContext::for_dml(true, true, false).with_vars(|vars| vars.max_allowed_packet = 1024);
         let error = tidb_expr::expression_errors::handle_allowed_packet_overflowed(&strict, "space")
             .expect_err("a strict write must fail rather than warn");
         let wire =
@@ -9634,7 +9376,7 @@ mod tests {
 
         // Non-strict, and every read: the warning spelling, and the caller's
         // NULL stands.
-        let lenient = StmtContext::for_dml(true, false, false).with_max_allowed_packet(1024);
+        let lenient = StmtContext::for_dml(true, false, false).with_vars(|vars| vars.max_allowed_packet = 1024);
         tidb_expr::expression_errors::handle_allowed_packet_overflowed(&lenient, "space")
             .expect("a non-strict write warns");
         let warnings = lenient.take_warnings();

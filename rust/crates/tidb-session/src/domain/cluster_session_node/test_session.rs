@@ -158,25 +158,6 @@ impl<'s> ClusterServerSession<'s> {
         self.run_parsed_statement_output(sql, stmt)
     }
 
-    /// [`Self::run_statement_output`] with the result set's fields.
-    pub(crate) fn run_statement_fields(
-        &mut self,
-        sql: &str,
-    ) -> Result<(Vec<tidb_executor::adapter::ResultFieldMetadata>, StmtOutput), tidb_driver_error::DriverError> {
-        let stmt = match self.session.parse_at_statement_boundary(sql).map_err(MysqlError::from) {
-            Ok(stmt) => stmt,
-            Err(error) => {
-                self.session.record_parse_failure_coded(
-                    error.code,
-                    error.message.clone(),
-                    error.identity,
-                );
-                return Err(crate::DriverError::from(error));
-            }
-        };
-        self.run_parsed_statement_fields(sql, stmt)
-    }
-
     /// Replaces the domain's analyzer this session's statements reach (its
     /// services' `analyze`, which `AnalyzeExec` runs through), for a test
     /// that observes or fails the analysis.

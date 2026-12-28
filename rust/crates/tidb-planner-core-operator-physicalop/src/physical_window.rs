@@ -74,8 +74,8 @@ fn try_to_get_mpp_windows(
     ctx: &ExhaustContext<'_>,
 ) -> Vec<PhysicalPlan> {
     let raise = |message: &str| ctx.raise_warning_when_mpp_enforced(message);
-    let blacklist = ctx.blacklist;
-    let report = push_down_reporter(ctx.session);
+    let blacklist = ctx.sctx.expr_pushdown_blacklist();
+    let report = push_down_reporter(Some(ctx.sctx));
     if !prop.is_sort_item_all_for_partition() {
         return Vec::new();
     }
@@ -114,7 +114,7 @@ fn try_to_get_mpp_windows(
         .filter(|frame| frame.frame_type == window::FrameType::Ranges)
     {
         let bounds = [frame.start.as_ref(), frame.end.as_ref()];
-        let expr_ctx = get_expr_ctx(ctx.session);
+        let expr_ctx = get_expr_ctx(Some(ctx.sctx));
         let zone = expr_ctx.time_zone();
         let pc = tidb_expr::expr_to_pb::PbConverter::new(expr_ctx, false, &zone);
         for bound in bounds.into_iter().flatten() {

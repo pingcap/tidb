@@ -41,6 +41,7 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{extract_columns, extract_cor_columns};
 use tidb_exprctx::Columns;
+use tidb_sessionctx::StmtContext;
 use tidb_expression_aggregation::AggFuncDesc;
 use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::{LogicalJoinType, PlanError};
@@ -252,8 +253,8 @@ struct MaskingPolicySource {
 }
 
 /// Go `maskingResultBuilder`.
-struct MaskingResultBuilder<'m, 'b, 'a, S: TableSource, C: Columns> {
-    b: &'b mut PlanBuilder<'a, S, C>,
+struct MaskingResultBuilder<'m, 'b, 'a, S: TableSource> {
+    b: &'b mut PlanBuilder<'a, S>,
     main: &'m mut LogicalPlan,
     /// Go `outerPlan`: the plan a subquery is built for.
     outer: Option<&'m LogicalPlan>,
@@ -270,7 +271,7 @@ struct MaskingResultBuilder<'m, 'b, 'a, S: TableSource, C: Columns> {
 }
 
 /// The `TableSource` and session context a tracer reads.
-impl<S: TableSource, C: Columns> MaskingResultBuilder<'_, '_, '_, S, C> {
+impl<S: TableSource> MaskingResultBuilder<'_, '_, '_, S> {
     fn with_plan<R>(&self, r: &PlanRef, f: impl FnOnce(&LogicalPlan) -> R) -> R {
         match &self.roots[r.root] {
             PlanRoot::Main => f(node_at(self.main, &r.path)),
@@ -351,7 +352,7 @@ impl<S: TableSource, C: Columns> MaskingResultBuilder<'_, '_, '_, S, C> {
         })
     }
 
-    fn function_builder(&self) -> RealFunctionBuilder<'_, C> {
+    fn function_builder(&self) -> RealFunctionBuilder<'_, StmtContext> {
         RealFunctionBuilder::new(self.b.ctx)
     }
 
@@ -1366,7 +1367,7 @@ fn append_masking_input(plan: &mut LogicalPlan, col: Column) -> usize {
     idx
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `PlanBuilder.maskingEnabled`: only a plan reading a table with a
     /// policy can produce masked values. Other plans keep all the
     /// simplifications of ordinary statements, even when policies exist on

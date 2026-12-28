@@ -17,8 +17,7 @@
 use tidb_model::TableInfoHolder;
 use tidb_ast::Stmt;
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
-use tidb_exprctx::ZonedNoColumns;
-use tidb_datatype::SessionTimeZone;
+use tidb_sessionctx::StmtContext;
 use tidb_planner_core_base::ColumnIdAllocator;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_base::PlanIdAllocator;
@@ -108,15 +107,14 @@ fn type_regression_catalog() -> TypeRegressionCatalog {
 /// Go's `rs.Fields()[0].Column.FieldType.GetType()`.
 fn union_first_output_type(sql: &str) -> FieldType {
     let catalog = type_regression_catalog();
-    let ctx = ZonedNoColumns(SessionTimeZone::utc());
+    let ctx = StmtContext::for_query();
     let plan_ids = PlanIdAllocator::default();
     let column_ids = ColumnIdAllocator::new();
     let mut builder = PlanBuilder::new(
         &catalog,
         &ctx,
         &plan_ids,
-        &column_ids,
-        SessionTimeZone::utc(),
+        &column_ids
     );
     let query = match tidb_parser::parse(sql).expect("the union SQL parses") {
         Stmt::Query(query) => query.into_inner(),

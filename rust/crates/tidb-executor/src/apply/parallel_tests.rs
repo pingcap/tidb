@@ -173,7 +173,7 @@ fn fixture(
         Arc::new(Mutex::new((Some(input), false))),
     );
     let context = StmtContext::for_query()
-        .with_apply_cache_capacity(4096)
+        .with_vars(|vars| vars.apply_cache_capacity = 4096)
         .with_coprocessor_worker_scope();
     let output_meta = ExecutorMeta::new(
         Schema::new(vec![column.clone(), Column::new(2, ty.clone())]),

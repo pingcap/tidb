@@ -1083,10 +1083,6 @@ pub struct Session {
     /// The client half of the protocol's local-file transfer, which
     /// `LOAD STATS` reads its dump through (see [`load_stats_arm`]).
     client_local_file_reader: Option<load_stats_arm::ClientLocalFileReader>,
-    /// The channel `StmtContext::report_planned_apply` writes: whether the
-    /// statement now running planned an Apply. Read by the prepared plan
-    /// cache (Go's `PhysicalApply` refusal) and cleared per statement.
-    planned_apply: Arc<std::sync::atomic::AtomicBool>,
     /// The [`tidb_sessionctx::StmtCtxShared`] of the statement now running
     /// (Go `vars.StmtCtx`'s mutable part).
     pub(crate) stmt_ctx_shared: Arc<tidb_sessionctx::StmtCtxShared>,
@@ -1402,7 +1398,6 @@ impl Session {
             global_binding_writer: None,
             pushdown_blacklists: blacklist::PushdownBlacklists::default(),
             client_local_file_reader: None,
-            planned_apply: Arc::default(),
             stmt_ctx_shared: Arc::default(),
             statement_commit_details: Arc::default(),
             txn_fair_locking: (false, false),
@@ -2945,15 +2940,6 @@ impl Session {
         self.node_conn().execute_prepared_output(statement, values)
     }
 
-    /// [`Session::run_with_columns`] with the result set's fields (Go
-    /// `rs.Fields()`: `colNames2ResultFields` over the plan's output names).
-    pub fn run_with_fields(
-        &mut self,
-        sql: &str,
-    ) -> Result<(Vec<tidb_executor::adapter::ResultFieldMetadata>, StmtOutput), DriverError> {
-        self.node_conn().run_statement_fields(sql)
-    }
-
     /// Like [`Session::run`], but a query result also carries its column
     /// metadata (`(name, type)` per column) for wire-protocol fronts.
     ///
@@ -3541,23 +3527,6 @@ impl Session {
         result
     }
 
-    /// Go `session.go:1955-1968`'s parse-failure half, for front ends that
-    /// parse through the `&self` [`StmtCtx::parse_statement`] door and
-    /// surface the error without entering the statement lifecycle: the
-    /// statement boundary opens a FRESH warning context (the previous
-    /// statement's entries go — captured: after a failing `mid()` the next
-    /// failed parse reports ONLY its own 1064) and the syntax error is
-    /// appended into it, so `SHOW WARNINGS` after a failed parse reports the
-    /// error row.
-    /// go `ResetContextOfStmt` opens every statement with a fresh warning
-    /// context: the previous statement's entries go unless this statement
-    /// reports them itself. Front-end doors that bypass the session's own
-    /// statement boundary (transaction control, global-variable sets) must
-    /// still open that fresh context or a parse-failure row lingers.
-    pub fn drop_previous_statement_warnings(&mut self) {
-        self.warnings.clear();
-    }
-
     /// Records a statement that failed to parse, as Go's `session.Parse` error
     /// path does (last query info, metrics).
     pub fn record_parse_failure(&mut self, error: &DriverError) {
@@ -3602,13 +3571,6 @@ impl Session {
         self.warnings.last().is_some_and(|row| {
             row.warning_level() == WarningLevel::Error && row.code() == code && row.message() == message
         })
-    }
-
-    /// Clears the statement warning buffer (go `ResetContextOfStmt`'s
-    /// per-statement fresh start for write-door statements that bypass the
-    /// session's own statement boundary).
-    pub fn clear_statement_warnings(&mut self) {
-        self.warnings.clear();
     }
 
     /// Go `session.doCommit`'s cached-table step: the write locks of the
@@ -4569,7 +4531,7 @@ pub(crate) struct StatementHandles {
     /// The statement contexts' shared session handles, with the identities
     /// of the session handles they were built from.
     pub(crate) session_handles:
-        std::cell::RefCell<Option<([usize; 29], std::sync::Arc<tidb_sessionctx::StmtSessionHandles>)>>,
+        std::cell::RefCell<Option<([usize; 28], std::sync::Arc<tidb_sessionctx::StmtSessionHandles>)>>,
     /// The statement chunk pool composed over the session's `chunk_alloc` (Go
     /// `SetAlloc`'s), kept across statements with its hook re-armed, keyed by
     /// the allocator it wraps.

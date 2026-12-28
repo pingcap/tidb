@@ -399,8 +399,9 @@ fn build_dml_visit_info(
         _ => return Ok(Vec::new()),
     };
     let mut visits = Vec::new();
-    let collect = super::planner_bridge::BuildVisits::Collect(&mut visits);
-    tidb_planner::dml_optimize::optimize(hooks, write, catalog, current_db, ctx, collect)?;
+    let state = tidb_planner::optimize::PlanState::default();
+    let parts = state.parts(hooks, catalog, current_db, ctx);
+    optimize_dml(&parts, write, super::planner_bridge::BuildVisits::Collect(&mut visits))?;
     Ok(visits)
 }
 
@@ -812,14 +813,7 @@ pub fn compile_dml_plan(
     ctx: &crate::StmtContext,
 ) -> Result<std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>, DriverError> {
     let region = super::start_optimize_region();
-    let (physical, _) = tidb_planner::dml_optimize::optimize(
-        &super::planner_bridge::driver_hooks(catalog),
-        write,
-        catalog,
-        current_db,
-        ctx,
-        super::planner_bridge::BuildVisits::Check,
-    )?;
+    let (physical, _) = super::optimize_dml_stmt(write, catalog, current_db, ctx)?;
     region.end();
     Ok(std::sync::Arc::new(physical))
 }

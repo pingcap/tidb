@@ -68,7 +68,7 @@ pub fn cast_point_update_assignment(
     )?)
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildOrderedList`: the assignments of a fast point UPDATE over its
     /// point plan's row, the table's columns in order and then the hidden
     /// handle, which Go's names leave out. `None`, Go's nil list, for one

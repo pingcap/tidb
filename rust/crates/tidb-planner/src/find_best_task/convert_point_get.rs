@@ -46,7 +46,7 @@ pub(super) fn can_convert_point_get(
     ctx: &DispatchContext<'_>,
 ) -> bool {
     let ranges = &path.ranges;
-    if !ctx.enable_point_get_conversion
+    if ctx.sctx.optimizer_fix_control().get_bool_with_default(tidb_fixcontrol::FIX_52592, false)
         || prop.skip_scan_info.is_some()
         || ranges.is_empty()
         || path.store_type != StoreType::TiKv
@@ -121,7 +121,7 @@ fn new_point_base(
         ds.table_stats
             .as_ref()
             .or_else(|| ds.base.base.stats_shared())
-            .map(|stats| stats.scale_by_expect_cnt(access_cnt, ctx.skew_ratio)),
+            .map(|stats| stats.scale_by_expect_cnt(access_cnt, ctx.session.scale_ndv_skew_ratio)),
     );
     base
 }
@@ -171,7 +171,7 @@ fn point_get_task(
         point
     } else {
         let stats =
-            ds.base.base.stats_shared().map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio));
+            ds.base.base.stats_shared().map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.session.scale_ndv_skew_ratio));
         new_selection(ds, ctx, conditions, stats, point)
     };
     Task::root(plan)
@@ -241,7 +241,7 @@ pub(super) fn convert_to_batch_point_get(
         ds,
         ds.physical_table_id,
         path.ranges.clone().into_inner(),
-        get_expr_ctx(ctx.mpp_warning_sink),
+        get_expr_ctx(Some(ctx.sctx)),
         |table| match (table.pk_handle_offset(), &path.index) {
             (Some(offset), _) if path.is_int_handle_path => vec![offset],
             (_, Some(index)) => {

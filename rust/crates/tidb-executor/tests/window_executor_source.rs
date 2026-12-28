@@ -604,7 +604,7 @@ fn pipelined_ready_chunk_precedes_later_same_partition_error() {
             fail_after: Some(3),
         };
         let meta = ExecutorMeta::new(schema(2), 2, 1, 1);
-        let ctx = tidb_sessionctx::StmtContext::for_query().with_pipelined_window_exec(false);
+        let ctx = tidb_sessionctx::StmtContext::for_query().with_vars(|vars| vars.enable_pipelined_window_exec = false);
         let start = if unbounded_start { unbounded(BoundType::Preceding) } else { current_row() };
         let plan = WindowPlan {
             partition_by: vec![],
@@ -654,7 +654,7 @@ fn upstream_ordered_window_partitioned_row_number() {
     );
     let mut executor = tidb_executor_windows::build_ordered(
         ExecutorMeta::new(schema(3), 2, 4, 4),
-        tidb_sessionctx::StmtContext::for_query().with_pipelined_window_exec(false),
+        tidb_sessionctx::StmtContext::for_query().with_vars(|vars| vars.enable_pipelined_window_exec = false),
         WindowPlan {
             partition_by: vec![column(0)],
             order_by: vec![(col(1), false)],

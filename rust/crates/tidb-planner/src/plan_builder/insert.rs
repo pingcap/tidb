@@ -14,7 +14,6 @@
 
 use tidb_ast::InsertStmt;
 use tidb_expr::schema::Schema;
-use tidb_exprctx::Columns;
 use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
@@ -28,7 +27,7 @@ use super::visit_info::VisitAuthError;
 
 pub use tidb_planner_core_operator_physicalop::InsertExpressions;
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildInsert`'s first appends to `b.visitInfo`, before it builds
     /// any value or source: `InsertPriv` on the target (with the
     /// `ErrTableaccessDenied` authErr), then `DeletePriv` for `REPLACE` or

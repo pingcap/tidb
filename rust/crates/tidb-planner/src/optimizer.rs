@@ -22,7 +22,7 @@
 //! The planner owns the drive. What it needs from below -- the statement's
 //! session settings, the statistics the domain loads, a partitioned table's
 //! pruning, a CTE's lazy optimization -- reaches it through
-//! [`OptimizeContext`] and [`OptimizeServices`], as Go's `base.PlanContext`
+//! the statement context and [`OptimizeServices`], as Go's `base.PlanContext`
 //! and the statistics handle reach `pkg/planner/core`.
 //!
 //! Go `DoOptimize` (`pkg/planner/core/optimizer.go`) over one statement:
@@ -35,181 +35,22 @@ use tidb_planner_core_base::PlanTree;
 use tidb_model::TableInfoHolder;
 use crate::resolve_indices::ResolveIndices;
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
-use tidb_planner_core_base::PlanCacheMarker;
+use std::time::Instant;
 
-use crate::find_best_task::coster::{CostEnv, Ver2Coster};
-use crate::find_best_task::dispatch::{DispatchContext, TaskCoster, find_best_task};
+use crate::find_best_task::coster::Ver2Coster;
+use crate::find_best_task::dispatch::{DispatchContext, find_best_task};
 use crate::rule::{logical_optimize, normalize_optimize};
-use tidb_fixcontrol::OptimizerFixControl;
+use crate::stmt_ctx::PlannerStmtCtx as _;
 use tidb_planner_core_base::ColumnIdAllocator;
 use tidb_planner_core_base::{PlanError, PlanIdAllocator};
 use tidb_planner_core_operator_logicalop::plan_context::StatisticsLoadRequester;
 use tidb_planner_core_operator_logicalop::plan_context::{
-    CteOptimizer, DeriveStatsSink, DisabledLogicalRules, HintWarningSink, RuleContext,
-    UsedStatsRecorder,
+    CteOptimizer, DisabledLogicalRules, RuleContext, UsedStatsRecorder,
 };
 use tidb_planner_core_operator_logicalop::{LogicalPlan, prepare_possible_properties};
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
-use tidb_planner_core_operator_physicalop::enforce::MppWarningSink;
 use tidb_planner_core_rule::flags;
 use tidb_planner_property::PhysicalProperty;
-
-/// Go `base.PlanContext` as the optimizer reads it: the statement's session
-/// settings (`SessionVars`), its warnings and phase clocks (`StmtCtx`).
-pub trait OptimizeContext:
-    tidb_exprctx::Columns + PlanCacheMarker + HintWarningSink + MppWarningSink + DeriveStatsSink
-{
-    /// Go `SessionVars.Location()` as the expression resolver reads it.
-    fn session_zone(&self) -> tidb_datatype::SessionTimeZone;
-    /// Go `!SessionVars.UseDynamicPartitionPrune()`.
-    fn static_partition_prune(&self) -> bool;
-    /// Go `SessionVars.EnableStableResultMode`.
-    fn stable_result_mode(&self) -> bool;
-    /// The cost model's session inputs.
-    fn optimizer_cost_env(&self) -> &CostEnv;
-    /// Go `SessionVars.AllowDeriveTopN`.
-    fn allow_derive_topn(&self) -> bool;
-    /// Go `optRuleBlacklist`: whether a logical rule is disabled.
-    fn logical_rule_disabled(&self, name: &str) -> bool;
-    /// Go `SessionVars.OptIndexPruneThreshold`.
-    fn opt_index_prune_threshold(&self) -> i32;
-    /// Go `SessionVars.OptPrefixIndexSingleScan`.
-    fn opt_prefix_index_single_scan(&self) -> bool;
-    /// Go `SessionVars.GetAllowPreferRangeScan()`.
-    fn allow_prefer_range_scan(&self) -> bool;
-    /// Go `SessionVars.SQLMode.HasOnlyFullGroupBy()`.
-    fn only_full_group_by(&self) -> bool;
-    /// Go `StmtCtx.DisableSkipScan`.
-    fn disable_skip_scan(&self) -> bool;
-    /// Go `SessionVars`' inputs to the index-lookup-pushdown support check.
-    fn index_lookup_push_down_session(&self) -> tidb_sessionctx::IndexLookupPushDownSession;
-    /// Go `SessionVars.IsolationReadEngines`.
-    fn isolation_read_engines(&self) -> &str;
-    /// Go `StmtCtx.TiFlashEngineRemovedDueToStrictSQLMode`.
-    fn tiflash_engine_removed_due_to_strict_sql_mode(&self) -> bool;
-    /// Go `SessionVars`' inputs to `handleFineGrainedShuffle`.
-    fn tiflash_fine_grained_shuffle(&self) -> tidb_sessionctx::TiFlashFineGrainedShuffleSession;
-    /// Go `SessionVars.GetRuntimeFilterTypes()`, empty while
-    /// `IsRuntimeFilterEnabled()` is false.
-    fn runtime_filter_types(&self) -> &[tidb_variable::session_vars::RuntimeFilterType];
-    /// Go `GetMPPClient().GetMPPStoreCount()`.
-    fn get_mpp_store_count(&self) -> Result<usize, String>;
-    /// The TiFlash cluster `handleFineGrainedShuffle` sizes streams from.
-    fn tiflash_cluster_info(
-        &self,
-    ) -> Option<&std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>>;
-    /// Go `SessionVars.GetEnableIndexMerge()`.
-    fn get_enable_index_merge(&self) -> bool;
-    /// Go `StmtCtx.NoIndexMergeHint`.
-    fn no_index_merge_hint(&self) -> bool;
-    /// Go `StmtCtx.StraightJoinOrder`.
-    fn straight_join_order(&self) -> bool;
-    /// Go `StmtCtx.InExplainStmt`.
-    fn in_explain_stmt(&self) -> bool;
-    /// Go `StmtCtx.InExplainAnalyzeStmt`.
-    fn in_explain_analyze_stmt(&self) -> bool;
-    /// Go `SessionVars.RangeMaxSize`.
-    fn range_max_size(&self) -> i64;
-    /// Go `SessionVars.RangeMaxCount`.
-    fn range_max_count(&self) -> i64;
-    /// Go `SessionVars.SelectivityFactor`.
-    fn selectivity_factor(&self) -> f64;
-    /// Go's range-fallback warning hook (`StmtCtx.RecordRangeFallback`).
-    fn range_fallback_handler(&self) -> &tidb_context::RangeFallbackHandler;
-    /// Go `StmtCtx.MemTracker`: the statement tracker the planner charges
-    /// (`indexJoinPathBuildTmpRange`).
-    fn stmt_mem_tracker(&self) -> std::sync::Arc<tidb_memory::Tracker>;
-    /// Go `SessionVars.AlwaysKeepJoinKey`.
-    fn always_keep_join_key(&self) -> bool;
-    /// Go `SessionVars.EnableUnsafeSubstitute`.
-    fn enable_unsafe_substitute(&self) -> bool;
-    /// Go `SessionVars.EnableSemiJoinRewrite`.
-    fn enable_semi_join_rewrite(&self) -> bool;
-    /// Go `SessionVars.OptimizerEnableNAAJ`.
-    fn optimizer_enable_naaj(&self) -> bool;
-    /// Go `SessionVars.EnableNoDecorrelateInSelect`.
-    fn enable_no_decorrelate_in_select(&self) -> bool;
-    /// Go `SessionVars.OptimizerFixControl`.
-    fn optimizer_fix_control(&self) -> &OptimizerFixControl;
-    /// Go `SessionVars.TiDBOptJoinReorderThreshold`.
-    fn tidb_opt_join_reorder_threshold(&self) -> i32;
-    /// Go `SessionVars.AllowAggPushDown`.
-    fn allow_agg_push_down(&self) -> bool;
-    /// Go `SessionVars.TiDBOptEnableAdvancedJoinReorder`.
-    fn tidb_opt_enable_advanced_join_reorder(&self) -> bool;
-    /// Go `SessionVars.CartesianJoinOrderThreshold`.
-    fn cartesian_join_order_threshold(&self) -> f64;
-    /// Go `SessionVars.InternalSQLScanUserTable`.
-    fn internal_sql_scan_user_table(&self) -> bool;
-    /// Go `SessionVars.TiDBOptJoinReorderThroughProj`.
-    fn tidb_opt_join_reorder_through_proj(&self) -> bool;
-    /// Go `SessionVars.TiDBOptJoinReorderThroughSel`.
-    fn tidb_opt_join_reorder_through_sel(&self) -> bool;
-    /// Go `SessionVars.EnableOuterJoinReorder`.
-    fn enable_outer_join_reorder(&self) -> bool;
-    /// Go `SessionVars.EnableAdvancedJoinHint`.
-    fn enable_advanced_join_hint(&self) -> bool;
-    /// Go `StatementContext.GetIndexForce()`.
-    fn get_index_force(&self) -> bool;
-    /// Go `getPlanCost`'s `StmtCtx.ExplainFormat == ExplainFormatCostTrace`:
-    /// every cost keeps the formula it was computed by.
-    fn traces_plan_cost(&self) -> bool;
-    /// Go `SessionVars.EnableSkewDistinctAgg`.
-    fn enable_skew_distinct_agg(&self) -> bool;
-    /// Go `SessionVars.Enable3StageDistinctAgg`.
-    fn enable_3_stage_distinct_agg(&self) -> bool;
-    /// Go `SessionVars.Enable3StageMultiDistinctAgg`.
-    fn enable_3_stage_multi_distinct_agg(&self) -> bool;
-    /// Go `SessionVars.TiFlashPreAggMode`.
-    fn tiflash_pre_agg_mode(&self) -> &str;
-    /// Go `SessionVars.OptPartialOrderedIndexForTopN`.
-    fn is_partial_ordered_index_for_top_n_enabled(&self) -> bool;
-    /// Go `SessionVars.OptOrderingIdxSelRatio`.
-    fn opt_ordering_idx_sel_ratio(&self) -> f64;
-    /// Go `SessionVars.IndexJoinMaxScanRowsRatio`.
-    fn index_join_max_scan_rows_ratio(&self) -> f64;
-    /// Go `SessionVars.OptOrderingIdxSelThresh`.
-    fn opt_ordering_idx_sel_thresh(&self) -> f64;
-    /// Go `SessionVars.AllowProjectionPushDown`.
-    fn allow_projection_push_down(&self) -> bool;
-    /// Go `SessionVars.AllowDistinctAggPushDown`.
-    fn allow_distinct_agg_push_down(&self) -> bool;
-    /// Go `SessionVars.EnableCascadesPlanner`: `doOptimize` takes
-    /// `CascadesOptimize` instead of `VolcanoOptimize`.
-    fn enable_cascades_planner(&self) -> bool;
-    /// Go `SessionVars.EnableINLJoinInnerMultiPattern`.
-    fn enable_inl_join_inner_multi_pattern(&self) -> bool;
-    /// Go `SessionVars.LimitPushDownThreshold`.
-    fn limit_push_down_threshold(&self) -> u64;
-    /// Go `!SessionVars.DisableHashJoin`.
-    fn enable_hash_join(&self) -> bool;
-    /// Go `SessionVars.ApplyCacheCapacity`.
-    fn apply_cache_capacity(&self) -> i64;
-    /// Go `SessionVars.EnableParallelApply`.
-    fn enable_parallel_apply(&self) -> bool;
-    /// Go `SessionVars.ExecutorConcurrency`.
-    fn executor_concurrency(&self) -> usize;
-    /// Go `SessionVars.PessimisticLockEligible`.
-    fn pessimistic_lock_eligible(&self) -> bool;
-    /// Go `SessionVars.IsAllocValid()`.
-    fn is_alloc_valid(&self) -> bool;
-    /// Go `SessionVars.SetAlloc(nil)` / `ClearAlloc`.
-    fn set_alloc(&self, valid: bool);
-    /// Go `SessionVars.MaxChunkSize`.
-    fn max_chunk_size(&self) -> usize;
-    /// Go `StatementContext.AppendWarning` / `AppendNote` for a task warning.
-    fn append_task_warning(&self, note: bool, code: u16, message: &str);
-    /// Go `DurationOptimizer.LogicalOpt`.
-    fn set_logical_opt(&self, duration: Duration);
-    /// Go `DurationOptimizer.StatsDerive`, from `begin`.
-    fn finish_stats_derive(&self, begin: Instant);
-    /// The clock `physicalOptimize` starts before `RecursiveDeriveStats`, if
-    /// the logical half started it.
-    fn take_begin_physical_opt(&self) -> Option<Instant>;
-    /// Go `DurationOptimizer.PhysicalOpt`.
-    fn set_physical_opt(&self, duration: Duration);
-}
 
 /// What the optimizer reaches below the planner: the statistics handle's
 /// loading, a partitioned table's pruning, and a CTE's lazy `DoOptimize`.
@@ -236,14 +77,14 @@ pub struct OptimizeServices<'a> {
 /// `FTS_MATCH_WORD()` adds the four full-text index resolvers, the statistics points are on, and `FlagPruneColumnsAgain`
 /// follows.
 #[must_use]
-pub fn adjust_optimization_flags<C: OptimizeContext>(mut flags: u64, ctx: &C) -> u64 {
+pub fn adjust_optimization_flags(mut flags: u64, ctx: &StmtContext) -> u64 {
     if ctx.stable_result_mode() {
         flags |= flags::STABILIZE_RESULTS;
     }
     if ctx.straight_join_order() {
         flags &= !flags::JOIN_REORDER;
     }
-    if ctx.fts_function_is_used() {
+    if tidb_exprctx::Columns::fts_function_is_used(ctx) {
         flags |= flags::FULL_TEXT_INDEX_RESOLVE_WHERE
             | flags::FULL_TEXT_INDEX_RESOLVE_TOPN
             | flags::FULL_TEXT_INDEX_RESOLVE_PROJECTION
@@ -270,10 +111,10 @@ pub fn adjust_optimization_flags<C: OptimizeContext>(mut flags: u64, ctx: &C) ->
 ///
 /// A rule's or the statistics derivation's error.
 #[allow(clippy::too_many_arguments)]
-pub fn optimize_logical<C: OptimizeContext>(
+pub fn optimize_logical(
     plan: LogicalPlan,
     flags: u64,
-    ctx: &C,
+    ctx: &StmtContext,
     services: &OptimizeServices<'_>,
     use_plan_cache: bool,
     plan_ids: &PlanIdAllocator,
@@ -310,7 +151,7 @@ pub fn optimize_logical<C: OptimizeContext>(
             crate::rule::OPT_RULE_LIST
                 .iter()
                 .map(|rule| rule.name())
-                .filter(|name| ctx.logical_rule_disabled(name)),
+                .filter(|name| ctx.is_logical_rule_disabled(name)),
         ),
         statistics_load: Some(services.statistics_load),
         opt_index_prune_threshold: ctx.opt_index_prune_threshold(),
@@ -394,7 +235,7 @@ pub fn optimize_logical<C: OptimizeContext>(
         let begin_logical_opt = Instant::now();
         let logical_result = logical_optimize(&rule_context, flags, plan);
         // Go `logicalOptimize`'s deferred `DurationOptimizer.LogicalOpt`.
-        ctx.set_logical_opt(begin_logical_opt.elapsed());
+        ctx.phase_durations().set_logical_opt(begin_logical_opt.elapsed());
         logical_result.map_err(|(_, error)| error)?.plan
     };
     // Go `VolcanoOptimize` / `CascadesOptimize`: `recordMaskingPolicyReads`
@@ -427,7 +268,7 @@ pub fn optimize_logical<C: OptimizeContext>(
     // this function takes the start over.
     let begin_physical_opt = Instant::now();
     optimized.recursive_derive_stats_with_context(&[], &rule_context)?;
-    ctx.finish_stats_derive(begin_physical_opt);
+    ctx.phase_durations().finish_stats_derive(begin_physical_opt);
     let logical = prepare_possible_properties_for(ctx, optimized);
     Ok(logical)
 }
@@ -463,8 +304,8 @@ fn exists_cartesian_product(plan: &LogicalPlan) -> bool {
 
 /// Go `preparePossibleProperties` with the session's reads: TiFlash in
 /// `IsolationReadEngines`, and `IsMPPAllowed()`.
-pub fn prepare_possible_properties_for<C: OptimizeContext>(
-    ctx: &C,
+pub fn prepare_possible_properties_for(
+    ctx: &StmtContext,
     plan: LogicalPlan,
 ) -> LogicalPlan {
     let tiflash_in_isolation_read = crate::access_path::IsolationRead::reads_tiflash(
@@ -481,9 +322,9 @@ pub fn prepare_possible_properties_for<C: OptimizeContext>(
 
 /// Go `DataSource.CheckPartialIndexes` over every source, which Go's
 /// `DataSource.DeriveStats` runs with the statement's resolver.
-pub fn check_partial_index_paths<C: OptimizeContext>(
+pub fn check_partial_index_paths(
     plan: LogicalPlan,
-    ctx: &C,
+    ctx: &StmtContext,
     use_plan_cache: bool,
 ) -> LogicalPlan {
     use tidb_planner_core_operator_logicalop::fold::{Descend, OwnedRewrite, fold_owned};
@@ -584,11 +425,11 @@ fn attach_dynamic_partition_access(
 /// # Errors
 ///
 /// No physical plan found, or a resolution error.
-pub fn do_optimize_physical<C: OptimizeContext>(
+pub fn do_optimize_physical(
     logical: &LogicalPlan,
     plan_ids: &PlanIdAllocator,
     column_ids: &ColumnIdAllocator,
-    ctx: &C,
+    ctx: &StmtContext,
     col_ref_from_update_plan: &BTreeSet<i64>,
     used_stats_recorder: &dyn UsedStatsRecorder,
 ) -> Result<(PhysicalPlan, f64), PlanError> {
@@ -599,9 +440,9 @@ pub fn do_optimize_physical<C: OptimizeContext>(
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/core/ConsumeVolcanoOptimizePanic");
         // Go `physicalOptimize` starts its clock before it derives the
         // statistics, and stops it on every return.
-        let begin = ctx.take_begin_physical_opt().unwrap_or_else(Instant::now);
+        let begin = ctx.phase_durations().take_begin_physical_opt().unwrap_or_else(Instant::now);
         let found = physical_optimize(logical, plan_ids, column_ids, ctx, used_stats_recorder);
-        ctx.set_physical_opt(begin.elapsed());
+        ctx.phase_durations().set_physical_opt(begin.elapsed());
         found?
     };
     let mut physical = post_optimize(physical, plan_ids, column_ids, ctx, col_ref_from_update_plan)?;
@@ -614,27 +455,21 @@ pub fn do_optimize_physical<C: OptimizeContext>(
 
 /// Go `physicalOptimize`, whose search is `findBestTask`, or the memo's under
 /// the Cascades planner (`impl.ImplementMemoAndCost`).
-fn physical_optimize<C: OptimizeContext>(
+fn physical_optimize(
     logical: &LogicalPlan,
     plan_ids: &PlanIdAllocator,
     column_ids: &ColumnIdAllocator,
-    ctx: &C,
+    ctx: &StmtContext,
     used_stats_recorder: &dyn UsedStatsRecorder,
 ) -> Result<(PhysicalPlan, f64), PlanError> {
     let coster = Ver2Coster::from_env(ctx.optimizer_cost_env())
         .with_scan_penalty_vars(ctx.allow_prefer_range_scan(), ctx.get_index_force())
         .with_cost_trace(ctx.traces_plan_cost());
     let evaluate = tidb_ranger::points::StatementRangerEvaluator(ctx);
-    let get_mpp_store_count = || ctx.get_mpp_store_count();
-    let mut dispatch = dispatch_context(
-        plan_ids,
-        column_ids,
-        ctx,
-        &coster,
-        &evaluate,
-        &get_mpp_store_count,
-        used_stats_recorder,
-    );
+    let mut dispatch = DispatchContext::new(ctx, plan_ids, &coster)
+        .with_used_stats_recorder(used_stats_recorder)
+        .with_expression_evaluator(&evaluate)
+        .with_column_ids(column_ids);
     let task = if ctx.enable_cascades_planner() {
         let mut cas = crate::cascades::Optimizer::new(logical, plan_ids)?;
         cas.execute()?;
@@ -678,131 +513,12 @@ fn physical_optimize<C: OptimizeContext>(
     Ok((physical, cost))
 }
 
-/// What the search reads of the statement's session, where Go reads
-/// `SessionVars` as it goes.
-fn dispatch_context<'a, C: OptimizeContext>(
-    plan_ids: &'a PlanIdAllocator,
-    column_ids: &'a ColumnIdAllocator,
-    ctx: &'a C,
-    coster: &'a dyn TaskCoster,
-    evaluate: &'a tidb_ranger::points::ExpressionEvaluator<'a>,
-    get_mpp_store_count: &'a dyn Fn() -> Result<usize, String>,
-    used_stats_recorder: &'a dyn UsedStatsRecorder,
-) -> DispatchContext<'a> {
-    let optimizer_cost_env = ctx.optimizer_cost_env();
-    let mut dispatch = DispatchContext::new(
-        plan_ids,
-        coster,
-        optimizer_cost_env.session.scale_ndv_skew_ratio,
-    )
-    .with_mpp_store_count(get_mpp_store_count)
-    .with_used_stats_recorder(used_stats_recorder)
-    .with_estimator_options(optimizer_cost_env.session.estimator_options.clone())
-    .with_group_ndv_skew_ratio(optimizer_cost_env.session.group_ndv_skew_ratio)
-    .with_correlation_options(optimizer_cost_env.session.correlation_options)
-    .with_expression_evaluator(evaluate)
-    .with_mpp_allowed(optimizer_cost_env.session.mpp_allowed)
-    .with_tiflash_switches(
-        optimizer_cost_env.session.tiflash_cop_banned,
-        optimizer_cost_env.session.tiflash_fast_scan,
-        optimizer_cost_env.session.allow_batch_cop,
-        optimizer_cost_env.session.disaggregated_tiflash,
-    )
-    .with_enable_late_materialization(optimizer_cost_env.session.enable_late_materialization)
-    .with_mpp_join_inputs(
-        optimizer_cost_env.session.mpp_join,
-        crate::access_path::IsolationRead::reads_tiflash(
-            ctx.isolation_read_engines(),
-            ctx.tiflash_engine_removed_due_to_strict_sql_mode(),
-        ),
-        ctx.tiflash_engine_removed_due_to_strict_sql_mode(),
-        optimizer_cost_env.session.enable_chunk_rpc,
-    )
-    .with_enable_skew_distinct_agg(ctx.enable_skew_distinct_agg())
-    .with_enable_3_stage_distinct_agg(ctx.enable_3_stage_distinct_agg())
-    .with_enable_3_stage_multi_distinct_agg(ctx.enable_3_stage_multi_distinct_agg())
-    .with_tiflash_pre_agg_mode(ctx.tiflash_pre_agg_mode())
-    .with_partial_ordered_index_for_topn(ctx.is_partial_ordered_index_for_top_n_enabled())
-    .with_opt_prefix_index_single_scan(ctx.opt_prefix_index_single_scan())
-    .with_skip_scan_session(
-        optimizer_cost_env.session.enable_skip_scan,
-        ctx.only_full_group_by(),
-        ctx.disable_skip_scan(),
-    )
-    .with_allow_prefer_range_scan(ctx.allow_prefer_range_scan())
-    .with_range_max_count(ctx.range_max_count())
-    // Go `compareCandidates`: `fixcontrol.GetIntWithDefault(..., Fix45132, 1000)`.
-    .with_index_join_skyline_threshold(
-        ctx.optimizer_fix_control()
-            .get_int_with_default(tidb_fixcontrol::FIX_45132, 1000) as f64,
-    )
-    .with_prefer_index_merge_by_fix_control(
-        ctx.optimizer_fix_control()
-            .get_bool_with_default(tidb_fixcontrol::FIX_52869, false),
-    )
-    .with_explore_enforced_plan(
-        ctx.optimizer_fix_control()
-            .get_bool_with_default(tidb_fixcontrol::FIX_46177, true),
-    )
-    .with_mpp_warning_sink(ctx)
-    .with_for_update_read_session(
-        tidb_exprctx::Columns::txn_is_explicit(ctx),
-        crate::access_path::IsolationRead::new(
-            ctx.isolation_read_engines(),
-            ctx.tiflash_engine_removed_due_to_strict_sql_mode(),
-        ),
-    )
-    .with_plan_cache(
-        tidb_exprctx::Columns::use_plan_cache(ctx),
-        ctx,
-        ctx.optimizer_fix_control()
-            .get_bool_with_default(tidb_fixcontrol::FIX_44830, false),
-    )
-    .with_range_quota(ctx.range_max_size(), ctx.range_fallback_handler())
-    .with_stmt_mem_tracker(ctx.stmt_mem_tracker())
-    .with_selectivity_factor(ctx.selectivity_factor())
-    .with_ordering_index_selectivity_ratio(ctx.opt_ordering_idx_sel_ratio())
-    .with_index_join_max_scan_rows_ratio(ctx.index_join_max_scan_rows_ratio())
-    .with_ordering_index_selectivity_threshold(ctx.opt_ordering_idx_sel_thresh())
-    .with_projection_push_down(ctx.allow_projection_push_down())
-    .with_distinct_agg_push_down(ctx.allow_distinct_agg_push_down())
-    .with_heavy_function_optimize(
-        ctx.optimizer_fix_control()
-            .get_bool_with_default(tidb_fixcontrol::FIX_56318, true),
-    )
-    .with_inl_join_inner_multi_pattern(ctx.enable_inl_join_inner_multi_pattern())
-    .with_limit_push_down_threshold(ctx.limit_push_down_threshold())
-    .with_paging(optimizer_cost_env.session.enable_paging)
-    .with_hash_join_concurrency(optimizer_cost_env.session.hash_join_concurrency.max(1.0) as usize)
-    .with_in_restricted_sql(ctx.in_restricted_sql())
-    .with_plain_explain(ctx.in_explain_stmt() && !ctx.in_explain_analyze_stmt())
-    .with_use_hash_join_v2(optimizer_cost_env.session.use_hash_join_v2)
-    .with_disable_hash_join(!ctx.enable_hash_join())
-    .with_apply_cache_capacity(ctx.apply_cache_capacity())
-    .with_point_get_conversion(
-        !ctx.optimizer_fix_control()
-            .get_bool_with_default(tidb_fixcontrol::FIX_52592, false),
-    )
-    .with_index_join_row_count_upper_bound(
-        ctx.optimizer_fix_control()
-            .get_bool_with_default(tidb_fixcontrol::FIX_44855, false),
-    )
-    .with_index_join_access_rows_floor(
-        ctx.optimizer_fix_control()
-            .get_bool_with_default(tidb_fixcontrol::FIX_44855, true),
-    )
-    .with_column_ids(column_ids);
-    dispatch.expr_pushdown_blacklist = ctx.expr_pushdown_blacklist().clone();
-    dispatch.shuffle_options = optimizer_cost_env.session.shuffle_options;
-    dispatch
-}
-
 /// Go `postOptimize`.
-fn post_optimize<C: OptimizeContext>(
+fn post_optimize(
     physical: PhysicalPlan,
     plan_ids: &PlanIdAllocator,
     column_ids: &ColumnIdAllocator,
-    ctx: &C,
+    ctx: &StmtContext,
     col_ref_from_update_plan: &BTreeSet<i64>,
 ) -> Result<PhysicalPlan, PlanError> {
     let physical = crate::post_optimize::eliminate_physical_projection_for_update(
@@ -828,7 +544,7 @@ fn post_optimize<C: OptimizeContext>(
     if ctx.is_alloc_valid()
         && crate::chunk_reuse::should_disable_reuse_chunk(
             &physical,
-            ctx.max_chunk_size(),
+            ctx.executor_chunk_sizes().1,
             tidb_memory::mem_total().ok(),
         )
     {
@@ -1394,7 +1110,7 @@ impl StatementCteOptimizer<'_> {
         // clock) under `tidb_enable_cascades_planner`, else
         // `logicalOptimize` and `physicalOptimize`, which set the session's
         // optimizer clocks like any other pass.
-        let cascades = crate::optimizer::OptimizeContext::enable_cascades_planner(ctx);
+        let cascades = ctx.enable_cascades_planner();
         let optimized = if cascades {
             crate::rule::normalize_optimize(rule_context, opt_flag, plan)
                 .map_err(|(_, error)| error)?
@@ -1728,7 +1444,6 @@ mod predicate_column_tests {
 #[cfg(test)]
 mod statistics_initialization_tests {
     use super::*;
-    use crate::stmt_ctx::PlannerStmtCtx as _;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
     use tidb_expr::constant::{Constant, ParamMarker};

@@ -113,7 +113,7 @@ fn plain(message: impl Into<String>) -> DriverError {
     DriverError::Mysql(tidb_terror::MysqlError::unknown(message.into()))
 }
 
-/// Go `buildRefreshMaterializedViewImplement`: the diff source optimized
+/// A step of Go `buildRefreshMaterializedViewImplement`: the diff source optimized
 /// with FULL OUTER JOIN enabled and the cascades planner off, its layout
 /// checked against the view's.
 fn diff_source_physical_plan(
@@ -123,8 +123,15 @@ fn diff_source_physical_plan(
     ctx: &crate::StmtContext,
 ) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
     let plan_ctx = ctx.clone().with_full_outer_join(true).with_cascades_planner(false);
-    let physical = super::planner_bridge::physical_select_plan(&crate::driver::planner_bridge::driver_hooks(catalog), &plan.diff.diff_source_select, catalog, current_db, &plan_ctx)
-        .map_err(super::planner_error_to_driver)?;
+    let state = tidb_planner::optimize::PlanState::default();
+    let hooks = super::planner_bridge::driver_hooks(catalog);
+    let query = tidb_ast::QueryStmt::Select(Box::new(plan.diff.diff_source_select.clone()));
+    let (_, physical) = tidb_planner::optimize::optimize_query(
+        &state.parts(&hooks, catalog, current_db, &plan_ctx),
+        &query,
+        super::planner_bridge::BuildVisits::Discard,
+    )
+    .map_err(super::planner_error_to_driver)?;
     let source_len = physical.schema().map_or(0, |schema| schema.columns.len());
     plan.diff.validate_source_layout(source_len).map_err(plain)?;
     Ok(physical)

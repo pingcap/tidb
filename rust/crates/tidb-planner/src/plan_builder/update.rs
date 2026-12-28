@@ -22,7 +22,6 @@ use tidb_ast::{Assignment, Expr, JoinNode, TableRef, UpdateKind, UpdateStmt};
 use tidb_datatype::{FieldName, FieldNameMetadata, QualifiedColumnName};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_exprctx::Columns;
 
 use tidb_infoschema::table_source::{SourceTable, TableSource};
 use super::delete::tbl_col_pos_info;
@@ -121,7 +120,7 @@ pub(super) fn assignment_value(assignment: &Assignment) -> Expr {
     }
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildUpdate`. The callbacks supply `DoOptimize`, with the columns
     /// the assignments read (`StmtCtx.ColRefFromUpdatePlan`), and
     /// `Update.BuildOnUpdateFKTriggers`.

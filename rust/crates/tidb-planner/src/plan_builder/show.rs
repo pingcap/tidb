@@ -26,7 +26,6 @@ use tidb_ast::{Expr, ShowStmt, ShowStmtType};
 use tidb_expression_aggregation::ByItems;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_exprctx::Columns;
 use tidb_model::TempTableType;
 
 use tidb_infoschema::table_source::TableSource;
@@ -76,7 +75,7 @@ fn show_contents(show: &ShowStmt) -> ShowContents {
     }
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go master `materializedViewLogNameForBaseTable`, lowercased: the log
     /// of the base table as the schema spells it, else of the written name.
     fn materialized_view_log_name_for_base_table(&self, schema_l: &str, show: &ShowStmt) -> String {

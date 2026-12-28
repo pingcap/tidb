@@ -1839,6 +1839,8 @@ fn test_affinity_mixed_version_cluster_fallback() {
     const MIXED: &str = r#"return(`{"new":{"gc_affinity_groups":true},"old":{}}`)"#;
     let missing = |ids: &[String]| affinity_policies(ids).iter().all(|policy| policy == "missing");
     let present = |ids: &[String]| affinity_policies(ids).iter().all(|policy| policy != "missing");
+    // As Go's: the emulated GC would delete what the recovery brings back.
+    tidb_ddl_util::emulator_gc_disable();
     let mut s = new_affinity_ddl_test();
     let mixed = tidb_failpoint::enable_for_test(SERVERS, MIXED);
 

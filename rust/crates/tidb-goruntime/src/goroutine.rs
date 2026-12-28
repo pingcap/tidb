@@ -14,13 +14,12 @@
 
 //! Go's `go f()`.
 //!
-//! A goroutine blocks: on a channel, on a lock, on TiKV. Go's runtime parks
-//! it and keeps its OS threads (Ms) cached, starting a new one only when no
-//! idle one is free. [`go`] does the same with OS threads: every goroutine
-//! runs on a thread of its own for its whole life, so it may block exactly
-//! as Go's does (no fixed-size pool to deadlock, no state machine to
-//! reschedule), and a thread whose goroutine ended waits in a cache for the
-//! next one, so a goroutine start costs a hand-off, not a thread creation.
+//! A goroutine started by a goroutine is one of the runtime's
+//! ([`crate::proc::go`]): it blocks through this crate's channels and locks,
+//! which park it and free its worker. One started from a plain thread (a DDL
+//! job's or an import's, whose client blocks in the OS) has an OS thread of
+//! its own for its whole life, so it may block there; a thread whose
+//! goroutine ended waits in a cache for the next one.
 //!
 //! A thread is reused, so thread-local state a goroutine leaves behind is
 //! seen by the next one on that thread; scoped guards (spans, accumulators)
@@ -63,13 +62,14 @@ impl<T> GoHandle<T> {
     }
 }
 
-/// Go `go f()`: runs `f` on a goroutine thread of its own, taken from the
-/// idle cache or started.
+/// Go `go f()`: runs `f` on a goroutine of its own.
 ///
 /// # Errors
 ///
-/// No idle thread was free and a new one could not be created (Go's
-/// runtime aborts there; callers report it as their own failure).
+/// Off a goroutine, no idle thread was free and a new one could not be
+/// created (Go's runtime aborts there; callers report it as their own
+/// failure).
+#[track_caller]
 pub fn go<F, T>(f: F) -> std::io::Result<GoHandle<T>>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -87,15 +87,20 @@ where
 /// [`go`] for a caller that cannot go on without its goroutine: like
 /// `std::thread::spawn`, it panics when no thread can be had (Go's runtime
 /// aborts there).
+#[track_caller]
 pub fn spawn<F, T>(f: F) -> GoHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    go(f).expect("start a goroutine thread")
+    go(f).expect("start a goroutine")
 }
 
+#[track_caller]
 fn run(mut job: Job) -> std::io::Result<()> {
+    if crate::proc::is_goroutine() {
+        return crate::proc::go_detached(crate::worker_pool::LANE_STACK_BYTES, job);
+    }
     loop {
         let idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner).pop();
         let Some(thread) = idle else {

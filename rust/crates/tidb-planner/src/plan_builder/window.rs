@@ -570,7 +570,7 @@ pub fn cmp_func_token(eval_type: EvalType) -> &'static str {
 
 // ***** the builder methods *****
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildWindowSpecs(sel.WindowSpecs)` (`:7426`), which `buildSelect`
     /// calls at `:4541` — AFTER `HAVING` and before the grouping.
     ///
@@ -671,7 +671,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             new_spec.spec.frame = None;
             updated = true;
         }
-        if self.enable_pipelined_window_exec {
+        if self.ctx.enable_pipelined_window_exec() {
             if let Some(default) = use_default_frame(func_name) {
                 new_spec.spec.frame = Some(AstWindowFrame {
                     kind: if default.rows {

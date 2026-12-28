@@ -1215,19 +1215,8 @@ pub fn explain_dml_stmt(
     ctx: &crate::StmtContext,
     format: ExplainFormat,
 ) -> Result<ExplainRows, DriverError> {
-    let (physical, scalar_subqueries) = optimize_dml(write, catalog, current_db, ctx)?;
+    let (physical, scalar_subqueries) = crate::driver::optimize_dml_stmt(write, catalog, current_db, ctx)?;
     render_built_plan(ctx, &physical, catalog, format, &scalar_subqueries)
-}
-
-fn optimize_dml(
-    write: DmlWrite<'_>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<(PhysicalPlan, Vec<std::sync::Arc<tidb_planner::optimize::ScalarSubqueryPlan>>), DriverError> {
-    let hooks = crate::driver::planner_bridge::driver_hooks(catalog);
-    let visits = tidb_planner::optimize::BuildVisits::Check;
-    tidb_planner::dml_optimize::optimize(&hooks, write, catalog, current_db, ctx, visits)
 }
 
 /// `EXPLAIN ANALYZE <update>`: unlike [`explain_dml_stmt`], this really
@@ -1252,7 +1241,7 @@ pub fn explain_analyze_update_stmt(
         // A plan the plan cache has: its expressions are the statement's.
         Some(physical) => (physical, Vec::new()),
         None => {
-            let (physical, scalar_subqueries) = optimize_dml(DmlWrite::Update(update), catalog, current_db, ctx)?;
+            let (physical, scalar_subqueries) = crate::driver::optimize_dml_stmt(DmlWrite::Update(update), catalog, current_db, ctx)?;
             (std::sync::Arc::new(physical), scalar_subqueries)
         }
     };
@@ -1291,7 +1280,7 @@ pub fn explain_analyze_delete_stmt(
         // A plan the plan cache has: its expressions are the statement's.
         Some(physical) => (physical, Vec::new()),
         None => {
-            let (physical, scalar_subqueries) = optimize_dml(DmlWrite::Delete(delete), catalog, current_db, ctx)?;
+            let (physical, scalar_subqueries) = crate::driver::optimize_dml_stmt(DmlWrite::Delete(delete), catalog, current_db, ctx)?;
             (std::sync::Arc::new(physical), scalar_subqueries)
         }
     };

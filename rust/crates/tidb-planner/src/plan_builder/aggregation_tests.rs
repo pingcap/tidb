@@ -25,7 +25,7 @@ use tidb_ast::{Expr, SelectStmt, Stmt};
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_exprctx::ZonedNoColumns;
+use tidb_sessionctx::StmtContext;
 use tidb_intset::FastIntSet;
 
 use tidb_infoschema::table_source::SourceTable;
@@ -132,7 +132,7 @@ fn catalog() -> TestCatalog {
 
 struct Harness {
     catalog: TestCatalog,
-    ctx: ZonedNoColumns,
+    ctx: StmtContext,
     plan_ids: PlanIdAllocator,
     column_ids: ColumnIdAllocator,
 }
@@ -141,19 +141,18 @@ impl Harness {
     fn new() -> Self {
         Self {
             catalog: catalog(),
-            ctx: ZonedNoColumns(SessionTimeZone::utc()),
+            ctx: StmtContext::for_query(),
             plan_ids: PlanIdAllocator::default(),
             column_ids: ColumnIdAllocator::new(),
         }
     }
 
-    fn builder(&self) -> PlanBuilder<'_, TestCatalog, ZonedNoColumns> {
+    fn builder(&self) -> PlanBuilder<'_, TestCatalog> {
         PlanBuilder::new(
             &self.catalog,
             &self.ctx,
             &self.plan_ids,
             &self.column_ids,
-            SessionTimeZone::utc(),
         )
     }
 }
@@ -191,9 +190,9 @@ fn build_err(sql: &str) -> String {
 #[test]
 fn extract_fd_source_projection_and_aggregation_cases() {
     let build_with_fd_expression_ids = |sql: &str| {
-        let harness = Harness::new();
+        let mut harness = Harness::new();
+        harness.ctx = StmtContext::for_query().with_vars(|vars| vars.new_only_full_group_by_check = true);
         let mut builder = harness.builder();
-        builder.new_only_full_group_by_check = true;
         builder
             .build_select(&parse_select(sql))
             .unwrap_or_else(|error| panic!("{sql} should build: {}", error.message()))
@@ -399,9 +398,9 @@ fn test_having_resolves_an_alias_to_the_fields_expression_inside_an_aggregate() 
     // Go's `:2896` arm: `having sum(x) < 0` over `select a+1 as x` builds
     // `sum(a+1)`, which is only possible before the projection exists.
     // ONLY_FULL_GROUP_BY refuses the nonaggregated `a`, so it is off here.
-    let harness = Harness::new();
+    let mut harness = Harness::new();
+    harness.ctx = StmtContext::for_query().with_only_full_group_by(false);
     let mut builder = harness.builder();
-    builder.only_full_group_by = false;
     let plan = builder
         .build_select(&parse_select("SELECT a+1 AS x FROM t HAVING sum(x) < 100"))
         .unwrap_or_else(|error| panic!("should build: {}", error.message()))
@@ -435,7 +434,7 @@ fn test_the_agg_marker_round_trips_through_build_aggregation() {
     let (schema, names) = super::snapshot_schema_and_names(&plan);
 
     let mut fields =
-        PlanBuilder::<TestCatalog, ZonedNoColumns>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
     let aggs = builder.extract_agg_funcs_in_select_fields(&mut fields);
     assert_eq!(aggs.len(), 2, "both calls are extracted separately");
     // Rule 2: the marker occupies the WHOLE field expression.
@@ -488,7 +487,7 @@ fn test_a_having_column_reference_becomes_a_column_marker() {
         .expect("FROM");
     let (schema, names) = super::snapshot_schema_and_names(&plan);
     let mut fields =
-        PlanBuilder::<TestCatalog, ZonedNoColumns>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
 
     let mut having = select.having.clone().expect("a HAVING clause");
     let gby_exprs = builder
@@ -525,7 +524,7 @@ fn test_a_having_group_by_column_resolves_through_the_source_plan() {
         .expect("FROM");
     let (schema, names) = super::snapshot_schema_and_names(&plan);
     let mut fields =
-        PlanBuilder::<TestCatalog, ZonedNoColumns>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
     let old_len = fields.len();
 
     let mut having = select.having.clone().expect("a HAVING clause");
@@ -569,7 +568,7 @@ fn test_a_correlated_aggregate_is_lifted_into_the_outer_select_list() {
         .expect("FROM");
     let (schema, names) = super::snapshot_schema_and_names(&plan);
     let mut fields =
-        PlanBuilder::<TestCatalog, ZonedNoColumns>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
     let before = fields.len();
 
     let lifted = builder
@@ -610,7 +609,7 @@ fn test_an_aggregate_over_the_subquerys_own_columns_is_not_lifted() {
         .expect("FROM");
     let (schema, names) = super::snapshot_schema_and_names(&plan);
     let mut fields =
-        PlanBuilder::<TestCatalog, ZonedNoColumns>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
     let lifted = builder
         .resolve_correlated_aggregates(&mut fields, None, &mut Vec::new(), &names, &schema)
         .expect("correlated aggregates resolve");
@@ -834,9 +833,9 @@ fn group_by_error_names_auxiliary_order_by_column() {
         ("SELECT b FROM t GROUP BY b ORDER BY c", "test.t.c"),
         ("SELECT b FROM t AS x GROUP BY b ORDER BY x.c", "test.x.c"),
     ] {
-        let harness = Harness::new();
+        let mut harness = Harness::new();
+        harness.ctx = StmtContext::for_query().with_vars(|vars| vars.new_only_full_group_by_check = true);
         let mut builder = harness.builder();
-        builder.new_only_full_group_by_check = true;
         let Err(error) = builder.build_select(&parse_select(sql)) else {
             panic!("{sql} should have been refused");
         };
@@ -936,9 +935,9 @@ fn test_a_wildcard_is_checked_column_by_column_without_the_extra_handle() {
 fn test_clearing_the_sql_mode_restores_the_permissive_behaviour() {
     // The whole rule is gated on `SQLMode.HasOnlyFullGroupBy()`, which is what
     // clearing the mode turns off.
-    let harness = Harness::new();
+    let mut harness = Harness::new();
+    harness.ctx = StmtContext::for_query().with_only_full_group_by(false);
     let mut builder = harness.builder();
-    builder.only_full_group_by = false;
     let select = parse_select("SELECT b, c FROM t GROUP BY b");
     builder
         .build_select(&select)
@@ -1023,7 +1022,7 @@ fn test_add_alias_name_gives_every_field_an_explicit_alias() {
     // under `AsViewSchema` a repeated anonymous name is renamed.
     let mut select = parse_select("SELECT t.b, 1, 1, (b), b+1 AS x FROM t");
     select.as_view_schema = true;
-    let mut fields = PlanBuilder::<TestCatalog, ZonedNoColumns>::expand_fields(
+    let mut fields = PlanBuilder::<TestCatalog>::expand_fields(
         &select.fields,
         &Schema::new(Vec::new()),
         &[],
@@ -1100,7 +1099,7 @@ fn test_an_aggregate_order_by_term_is_appended_as_a_hidden_field() {
         .expect("FROM");
     let (schema, names) = super::snapshot_schema_and_names(&plan);
     let mut fields =
-        PlanBuilder::<TestCatalog, ZonedNoColumns>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
     assert_eq!(fields.len(), 2, "two select fields before ORDER BY");
     builder.resolve_order_by(&plan, &select.order_by, &mut fields).expect("ORDER BY resolves");
     assert_eq!(

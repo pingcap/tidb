@@ -27,7 +27,6 @@ use std::collections::BTreeMap;
 
 use tidb_ast::{DeleteKind, DeleteStmt, Join, JoinNode, Name, TableRef, WithClause};
 use tidb_expr::schema::Schema;
-use tidb_exprctx::Columns;
 use tidb_hack::go_to_lower;
 
 use tidb_infoschema::table_source::{SourceTable, TableSource};
@@ -290,7 +289,7 @@ pub(super) fn tbl_col_pos_info(
     })
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildDelete`. The callbacks supply `DoOptimize` and
     /// `Delete.BuildOnDeleteFKTriggers`.
     pub fn build_delete(

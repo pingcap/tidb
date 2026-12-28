@@ -35,7 +35,7 @@ const METRIC_TABLE_TIME_FORMAT: &str = "2006-01-02 15:04:05.999";
 /// Go's `defaultSummaryDuration`.
 const DEFAULT_SUMMARY_DURATION_MINUTES: i64 = 30;
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `timeRangeForSummaryTable`.
     pub(crate) fn time_range_for_summary_table(&mut self) -> QueryTimeRange {
         let default_duration = Duration::minutes(DEFAULT_SUMMARY_DURATION_MINUTES);

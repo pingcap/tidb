@@ -22,7 +22,7 @@ const STACK: usize = 2 * 1024 * 1024;
 #[test]
 fn joining_a_lookup_lets_its_lock_holder_run() {
     let (result, released) = proc::spawn(STACK, || {
-        let (commit, release) = channel();
+        let (commit, release) = crate::chan::bounded(1);
         // An external timeout breaks the cycle on a blocking implementation.
         let lookup = go(move || release.recv_timeout(Duration::from_secs(3))).unwrap();
         let holder = proc::spawn_local(STACK, move || commit.send(42)).unwrap();
@@ -33,6 +33,31 @@ fn joining_a_lookup_lets_its_lock_holder_run() {
     .unwrap();
     assert_eq!(result, Ok(42));
     released.unwrap();
+}
+
+/// An executor's workers are goroutines, not threads: 256 sessions of a join
+/// with a dozen each started and ended threads past the idle cache for every
+/// statement.
+#[test]
+fn a_goroutine_of_a_goroutine_takes_no_thread() {
+    proc::spawn(STACK, || {
+        let workers: Vec<_> = (0..64)
+            .map(|_| {
+                go(|| {
+                    proc::sleep(Duration::from_millis(1));
+                    (proc::is_goroutine(), std::thread::current().name().map(str::to_owned))
+                })
+                .unwrap()
+            })
+            .collect();
+        for worker in workers {
+            let (is_goroutine, thread) = worker.join().unwrap();
+            assert!(is_goroutine, "ran on {thread:?}");
+        }
+    })
+    .unwrap()
+    .join()
+    .unwrap();
 }
 
 #[test]

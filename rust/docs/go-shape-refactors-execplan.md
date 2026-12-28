@@ -141,7 +141,7 @@ Steps:
      `StmtVars` in one struct literal and `StatementVarSnapshot` keeps only what
      the context does not hold; both run only after a `SET`, so this is for
      maintenance, not speed;
-  c. `PlanBuilder` reads the statement context instead of its copied fields.
+  c. (done) `PlanBuilder` reads the statement context.
 - [ ] P4 Transactions and cancellation (R2b-5, R2e, R3, B2.3): `LazyTxn` over
   `tikvTxn`, one `kv.Transaction`, one `context.Context`, client-go's `KVStore`
   in the coprocessor and transaction code. Client changes go upstream together.
@@ -312,7 +312,7 @@ Root cause: Rust inverts Go's crate direction (`tidb-sessionctx` depends on
 copy-on-write `Arc` (~298 fields, 216 `with_*` setters; Go has 142 fields), so
 per-statement state lives in session-owned cells. Session variables are copied
 through `StatementVarSnapshot` (~130 fields), `StmtSessionVars`,
-`StmtCtxSession` (136 methods) and `PlanBuilder` fields. Go's `ExecuteStmt` →
+`StmtCtxSession` (105 methods). Go's `ExecuteStmt` →
 `ResetContextOfStmt` → `Compile` → `runStmt` runs as two orchestrators
 (`dispatch.rs` and the cluster node's `run_statement`), three compile
 functions and about 20 entry points.
@@ -326,8 +326,7 @@ AST equality) disappears with E3.
     property, a session handle, `TxnCtx`, or `session`.
   - `StmtCtxShared` (Go `stmtCtxMu` plus the atomics) is fresh at the
     `ResetContextOfStmt` boundary (`begin_statement_execution`). Move the
-    remaining cells into it, one per slice: `planned_apply`,
-    plan-cache-unqualified, related table ids, affected rows, statement kind,
+    remaining cells into it, one per slice: plan-cache-unqualified, related table ids, affected rows, statement kind,
     `in_set_session_states_stmt` (a Go StmtCtx field; set by SimpleExec, read
     at other statements' boundaries, so it waits for E3). Each slice deletes
     the session field, the session-state field, the accessor and the manual
@@ -340,8 +339,7 @@ AST equality) disappears with E3.
   - One `execute_stmt` in `executeStmtImpl` order; the node's `run_statement`
     keeps connection-level work only.
   - The four inlined `GetPlanFromPlanCache` step-3 sites become one call.
-- [ ] E4 `PlanBuilder` reads its statement context instead of copied fields;
-  one `planner.Optimize` entry (about 14 today).
+- [ ] E4 One `planner.Optimize` entry. Today: `optimize_query`, `optimize_dml`, `insert_plan` and `optimize_stmt` (SHOW, IMPORT's query, ADMIN SHOW DDL JOBS), all over one `PlanState`; joining them waits for the one `Compile` (E3).
 - [ ] E5 Statement `context.Context` (with R3): the StmtCtx owns a cancel
   context; `Executor::open/next` take it; port Go's `ctx.Err()` sites and
   cancel-mid-statement tests.

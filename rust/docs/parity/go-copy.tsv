@@ -1330,6 +1330,7 @@ words	tidb-executor-join::init_for_scan_row_table@base_semi_join.rs tidb-executo
 words	tidb-executor-join::run_tasks@index_lookup_hash_join.rs tidb-executor-join::run_tasks@index_lookup_join.rs	15
 words	tidb-executor-sortexec::close@lib.rs tidb-executor-sortexec::close@topn.rs	13
 words	tidb-executor-windows::append_frame_results tidb-executor-windows::produce	15
+words	tidb-executor::compile_dml_plan tidb-executor::compile_query_plan	3	The two arms of Go Compiler.Compile's one planner.Optimize call; they join when the statement gets one Compile (plan P3, E5).
 words	tidb-executor::datum_i64 tidb-mvservice::datum_i64	6
 words	tidb-executor::decode_index_cmsketch tidb-stats-handle-storage::cmsketch_from_json	14
 words	tidb-executor::default tidb-stats::default	5

@@ -52,6 +52,20 @@ pub trait PlannerStmtCtx {
     /// `planner/util/domainmisc.GetLatestIndexInfo` reads it: the statement's
     /// latest infoschema, when one is attached.
     fn latest_index_schema(&self) -> Option<Arc<tidb_infoschema::table_source::LatestIndexSchema>>;
+
+    /// Go `GetMPPClient().GetMPPStoreCount()`.
+    ///
+    /// # Errors
+    ///
+    /// The store has no MPP client, or the client's failure.
+    fn get_mpp_store_count(&self) -> Result<usize, String>;
+
+    /// Go `getPlanCost`'s `StmtCtx.ExplainFormat == ExplainFormatCostTrace`:
+    /// every cost keeps the formula it was computed by.
+    fn traces_plan_cost(&self) -> bool;
+
+    /// Go `StatementContext.AppendWarning` / `AppendNote` for a task warning.
+    fn append_task_warning(&self, note: bool, code: u16, message: &str);
 }
 
 /// The cost environment's values the statement context reads itself.
@@ -121,6 +135,22 @@ impl PlannerStmtCtx for StmtContext {
         self.latest_info_schema()?.downcast()
     }
 
+    fn get_mpp_store_count(&self) -> Result<usize, String> {
+        self.txn_store()
+            .and_then(|store| store.mpp_client())
+            .ok_or_else(|| "the store has no MPP client".to_owned())?
+            .get_mpp_store_count()
+    }
+
+    fn traces_plan_cost(&self) -> bool {
+        self.explain_format() == Some(tidb_sessionctx::explain_format::ExplainFormat::CostTrace)
+    }
+
+    fn append_task_warning(&self, note: bool, code: u16, message: &str) {
+        let level = if note { tidb_context::WarningLevel::Note } else { tidb_context::WarningLevel::Warning };
+        self.append_leveled(level, code, message);
+    }
+
     fn ranger_options(&self) -> RangerOptions {
         RangerOptions {
             opt_prefix_index_single_scan: self.opt_prefix_index_single_scan(),
@@ -155,232 +185,6 @@ impl PlannerStmtCtxData for StmtContextData {
             Some(env) => self.replace_optimizer_cost_env_any(env),
             None => self,
         }
-    }
-}
-
-/// Go `base.PlanContext` as `pkg/planner/core`'s optimizer reads it.
-impl crate::optimizer::OptimizeContext for StmtContext {
-    fn session_zone(&self) -> tidb_datatype::SessionTimeZone {
-        StmtContext::session_zone(self)
-    }
-    fn static_partition_prune(&self) -> bool {
-        StmtContext::static_partition_prune(self)
-    }
-    fn stable_result_mode(&self) -> bool {
-        StmtContext::stable_result_mode(self)
-    }
-    fn optimizer_cost_env(&self) -> &crate::find_best_task::coster::CostEnv {
-        PlannerStmtCtx::optimizer_cost_env(self)
-    }
-    fn allow_derive_topn(&self) -> bool {
-        StmtContext::allow_derive_topn(self)
-    }
-    fn logical_rule_disabled(&self, name: &str) -> bool {
-        StmtContext::is_logical_rule_disabled(self, name)
-    }
-    fn opt_index_prune_threshold(&self) -> i32 {
-        StmtContext::opt_index_prune_threshold(self)
-    }
-    fn opt_prefix_index_single_scan(&self) -> bool {
-        StmtContext::opt_prefix_index_single_scan(self)
-    }
-    fn allow_prefer_range_scan(&self) -> bool {
-        StmtContext::allow_prefer_range_scan(self)
-    }
-    fn only_full_group_by(&self) -> bool {
-        StmtContext::only_full_group_by(self)
-    }
-    fn disable_skip_scan(&self) -> bool {
-        StmtContext::disable_skip_scan(self)
-    }
-    fn index_lookup_push_down_session(&self) -> tidb_sessionctx::IndexLookupPushDownSession {
-        StmtContext::index_lookup_push_down_session(self)
-    }
-    fn isolation_read_engines(&self) -> &str {
-        StmtContext::isolation_read_engines(self)
-    }
-    fn tiflash_engine_removed_due_to_strict_sql_mode(&self) -> bool {
-        StmtContext::tiflash_engine_removed_due_to_strict_sql_mode(self)
-    }
-    fn tiflash_fine_grained_shuffle(&self) -> tidb_sessionctx::TiFlashFineGrainedShuffleSession {
-        StmtContext::tiflash_fine_grained_shuffle(self)
-    }
-    fn runtime_filter_types(&self) -> &[tidb_variable::session_vars::RuntimeFilterType] {
-        StmtContext::runtime_filter_types(self)
-    }
-    fn get_mpp_store_count(&self) -> Result<usize, String> {
-        self.txn_store()
-            .and_then(|store| store.mpp_client())
-            .ok_or_else(|| "the store has no MPP client".to_owned())?
-            .get_mpp_store_count()
-    }
-    fn tiflash_cluster_info(&self) -> Option<&Arc<dyn tidb_sessionctx::TiFlashClusterInfo>> {
-        StmtContext::tiflash_cluster_info(self)
-    }
-    fn get_enable_index_merge(&self) -> bool {
-        StmtContext::get_enable_index_merge(self)
-    }
-    fn no_index_merge_hint(&self) -> bool {
-        StmtContext::no_index_merge_hint(self)
-    }
-    fn straight_join_order(&self) -> bool {
-        StmtContext::straight_join_order(self)
-    }
-    fn in_explain_stmt(&self) -> bool {
-        StmtContext::in_explain_stmt(self)
-    }
-    fn in_explain_analyze_stmt(&self) -> bool {
-        StmtContext::in_explain_analyze_stmt(self)
-    }
-    fn range_max_size(&self) -> i64 {
-        StmtContext::range_max_size(self)
-    }
-    fn range_max_count(&self) -> i64 {
-        StmtContext::range_max_count(self)
-    }
-    fn selectivity_factor(&self) -> f64 {
-        StmtContext::selectivity_factor(self)
-    }
-    fn range_fallback_handler(&self) -> &tidb_context::RangeFallbackHandler {
-        StmtContext::range_fallback_handler(self)
-    }
-    fn stmt_mem_tracker(&self) -> std::sync::Arc<tidb_memory::Tracker> {
-        std::sync::Arc::clone(StmtContext::statement_memory(self).stmt_tracker())
-    }
-    fn always_keep_join_key(&self) -> bool {
-        StmtContext::always_keep_join_key(self)
-    }
-    fn enable_unsafe_substitute(&self) -> bool {
-        StmtContext::enable_unsafe_substitute(self)
-    }
-    fn enable_semi_join_rewrite(&self) -> bool {
-        StmtContext::enable_semi_join_rewrite(self)
-    }
-    fn optimizer_enable_naaj(&self) -> bool {
-        StmtContext::optimizer_enable_naaj(self)
-    }
-    fn enable_no_decorrelate_in_select(&self) -> bool {
-        StmtContext::enable_no_decorrelate_in_select(self)
-    }
-    fn optimizer_fix_control(&self) -> &tidb_fixcontrol::OptimizerFixControl {
-        StmtContext::optimizer_fix_control(self)
-    }
-    fn tidb_opt_join_reorder_threshold(&self) -> i32 {
-        StmtContext::tidb_opt_join_reorder_threshold(self)
-    }
-    fn allow_agg_push_down(&self) -> bool {
-        StmtContext::allow_agg_push_down(self)
-    }
-    fn tidb_opt_enable_advanced_join_reorder(&self) -> bool {
-        StmtContext::tidb_opt_enable_advanced_join_reorder(self)
-    }
-    fn internal_sql_scan_user_table(&self) -> bool {
-        StmtContext::internal_sql_scan_user_table(self)
-    }
-
-    fn cartesian_join_order_threshold(&self) -> f64 {
-        StmtContext::cartesian_join_order_threshold(self)
-    }
-    fn tidb_opt_join_reorder_through_proj(&self) -> bool {
-        StmtContext::tidb_opt_join_reorder_through_proj(self)
-    }
-    fn tidb_opt_join_reorder_through_sel(&self) -> bool {
-        StmtContext::tidb_opt_join_reorder_through_sel(self)
-    }
-    fn enable_outer_join_reorder(&self) -> bool {
-        StmtContext::enable_outer_join_reorder(self)
-    }
-    fn enable_advanced_join_hint(&self) -> bool {
-        StmtContext::enable_advanced_join_hint(self)
-    }
-    fn get_index_force(&self) -> bool {
-        StmtContext::get_index_force(self)
-    }
-    fn traces_plan_cost(&self) -> bool {
-        self.explain_format() == Some(tidb_sessionctx::explain_format::ExplainFormat::CostTrace)
-    }
-    fn enable_skew_distinct_agg(&self) -> bool {
-        StmtContext::enable_skew_distinct_agg(self)
-    }
-    fn enable_3_stage_distinct_agg(&self) -> bool {
-        StmtContext::enable_3_stage_distinct_agg(self)
-    }
-    fn enable_3_stage_multi_distinct_agg(&self) -> bool {
-        StmtContext::enable_3_stage_multi_distinct_agg(self)
-    }
-    fn tiflash_pre_agg_mode(&self) -> &str {
-        StmtContext::tiflash_pre_agg_mode(self)
-    }
-    fn is_partial_ordered_index_for_top_n_enabled(&self) -> bool {
-        StmtContext::is_partial_ordered_index_for_top_n_enabled(self)
-    }
-    fn opt_ordering_idx_sel_ratio(&self) -> f64 {
-        StmtContext::opt_ordering_idx_sel_ratio(self)
-    }
-    fn index_join_max_scan_rows_ratio(&self) -> f64 {
-        StmtContext::index_join_max_scan_rows_ratio(self)
-    }
-    fn opt_ordering_idx_sel_thresh(&self) -> f64 {
-        StmtContext::opt_ordering_idx_sel_thresh(self)
-    }
-    fn allow_projection_push_down(&self) -> bool {
-        StmtContext::allow_projection_push_down(self)
-    }
-    fn allow_distinct_agg_push_down(&self) -> bool {
-        StmtContext::allow_distinct_agg_push_down(self)
-    }
-    fn enable_cascades_planner(&self) -> bool {
-        StmtContext::enable_cascades_planner(self)
-    }
-    fn enable_inl_join_inner_multi_pattern(&self) -> bool {
-        StmtContext::enable_inl_join_inner_multi_pattern(self)
-    }
-    fn limit_push_down_threshold(&self) -> u64 {
-        StmtContext::limit_push_down_threshold(self)
-    }
-    fn enable_hash_join(&self) -> bool {
-        StmtContext::enable_hash_join(self)
-    }
-    fn apply_cache_capacity(&self) -> i64 {
-        StmtContext::apply_cache_capacity(self)
-    }
-    fn enable_parallel_apply(&self) -> bool {
-        StmtContext::enable_parallel_apply(self)
-    }
-    fn executor_concurrency(&self) -> usize {
-        StmtContext::executor_concurrency(self)
-    }
-    fn pessimistic_lock_eligible(&self) -> bool {
-        StmtContext::pessimistic_lock_eligible(self)
-    }
-    fn is_alloc_valid(&self) -> bool {
-        StmtContext::is_alloc_valid(self)
-    }
-    fn set_alloc(&self, valid: bool) {
-        StmtContext::set_alloc(self, valid);
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.executor_chunk_sizes().1
-    }
-    fn append_task_warning(&self, note: bool, code: u16, message: &str) {
-        let level = if note {
-            tidb_context::WarningLevel::Note
-        } else {
-            tidb_context::WarningLevel::Warning
-        };
-        self.append_leveled(level, code, message);
-    }
-    fn set_logical_opt(&self, duration: std::time::Duration) {
-        self.phase_durations().set_logical_opt(duration);
-    }
-    fn finish_stats_derive(&self, begin: std::time::Instant) {
-        self.phase_durations().finish_stats_derive(begin);
-    }
-    fn take_begin_physical_opt(&self) -> Option<std::time::Instant> {
-        self.phase_durations().take_begin_physical_opt()
-    }
-    fn set_physical_opt(&self, duration: std::time::Duration) {
-        self.phase_durations().set_physical_opt(duration);
     }
 }
 

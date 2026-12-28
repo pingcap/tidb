@@ -124,7 +124,7 @@ pub(crate) fn is_masking_policy_expr_cacheable(expr: &Expression) -> bool {
     }
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `getMaskingPolicyExpr`: the policy's expression and the placeholder
     /// column it reads.
     ///
@@ -137,7 +137,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         tbl_info: &tidb_model::GoShared<tidb_model::TableInfo>,
         col_info: &tidb_model::GoShared<tidb_model::ColumnInfo>,
     ) -> Result<(Expression, Column), PlanError> {
-        get_masking_policy_expr(self.ctx, self.column_ids, self.time_zone.clone(), policy, tbl_info, col_info)
+        get_masking_policy_expr(self.ctx, self.column_ids, self.ctx.session_zone(), policy, tbl_info, col_info)
     }
 }
 

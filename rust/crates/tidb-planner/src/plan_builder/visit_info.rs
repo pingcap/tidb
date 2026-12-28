@@ -22,7 +22,6 @@
 //! needs nothing, a view's body is verified against its definer) instead of a
 //! second, syntactic reading of the statement.
 
-use tidb_exprctx::Columns;
 use tidb_mysql::PrivilegeType;
 
 use super::{PlanBuilder, TableSource};
@@ -81,7 +80,7 @@ pub struct VisitInfo {
     pub alter_writable: bool,
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `appendVisitInfo(b.visitInfo, priv, db, tbl, "", err)`.
     pub(crate) fn append_visit_info(
         &mut self,

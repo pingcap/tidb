@@ -391,8 +391,8 @@ pub fn exhaust_physical_plans_4_logical_selection(
         && tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
             &p.conditions,
             tidb_kv::store_type::StoreType::TiFlash,
-            ctx.blacklist,
-            &enforce::push_down_reporter(ctx.session),
+            ctx.sctx.expr_pushdown_blacklist(),
+            &enforce::push_down_reporter(Some(ctx.sctx)),
         );
     if prop.task_tp != TaskType::Mpp && ctx.mpp_allowed && can_push_down_to_tiflash {
         child_props.push(PhysicalProperty { task_tp: TaskType::Mpp, ..prop.clone_essential_fields() });
@@ -511,7 +511,7 @@ pub fn exhaust_physical_plans_4_logical_projection(
         return Vec::new();
     };
     let stats = ctx.scale_by_expect_cnt(&p.base, prop);
-    let report = enforce::push_down_reporter(ctx.session);
+    let report = enforce::push_down_reporter(Some(ctx.sctx));
     let mut child_props = vec![child_prop.clone()];
     // lift the recursive check of canPushToCop(tiFlash)
     if child_prop.skip_scan_info.is_none()
@@ -521,7 +521,7 @@ pub fn exhaust_physical_plans_4_logical_projection(
         && tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
             &p.exprs,
             tidb_kv::store_type::StoreType::TiFlash,
-            ctx.blacklist,
+            ctx.sctx.expr_pushdown_blacklist(),
             &report,
         )
     {
@@ -538,11 +538,11 @@ pub fn exhaust_physical_plans_4_logical_projection(
     let contains_virtual_column = tidb_expr::expr_util::contain_virtual_column(&p.exprs);
     // lift the recursive check of canPushToCop(tikv)
     if child_prop.task_tp != TaskType::CopSingleRead
-        && ctx.allow_projection_push_down
+        && ctx.sctx.allow_projection_push_down()
         && tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
             &p.exprs,
             tidb_kv::store_type::StoreType::TiKv,
-            ctx.blacklist,
+            ctx.sctx.expr_pushdown_blacklist(),
             &report,
         )
         && !contains_virtual_column

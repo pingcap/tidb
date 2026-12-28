@@ -31,7 +31,6 @@ use tidb_datatype::{Datum, FieldName, FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_exprctx::Columns;
 use tidb_hack::GoCaseCompare;
 
 use tidb_infoschema::table_source::TableSource;
@@ -115,7 +114,7 @@ fn matches_select_field(field_path: &[tidb_ast::Name], path: &[tidb_ast::Name]) 
     same_name && parts.zip(field_parts).all(|(part, field_part)| part.go_lower_eq(field_part))
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildSelectPlanOfInsert`'s extension: an `INSERT ... SELECT` (a
     /// plain SELECT, no aggregation, no wildcard) whose ON DUPLICATE
     /// assignments name a column that is neither the target's nor a SELECT

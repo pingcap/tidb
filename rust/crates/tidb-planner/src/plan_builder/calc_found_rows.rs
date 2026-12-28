@@ -20,21 +20,16 @@ use std::collections::BTreeMap;
 use tidb_ast::{Expr, QueryStmt, SelectStmt};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_exprctx::Columns;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 
 use super::{PlanBuilder, TableSource};
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `shouldCalcFoundRows`: whether this SELECT builds a count branch.
     pub(crate) fn should_calc_found_rows(&self, select: &SelectStmt) -> bool {
-        select.calc_found_rows
-            && self
-                .found_rows_stmt_ctx
-                .as_ref()
-                .is_some_and(|ctx| !ctx.ignore_calc_found_rows())
+        select.calc_found_rows && !self.ctx.ignore_calc_found_rows()
     }
 
     /// Go `PlanBuilder.buildSelectWithFoundRows`: the data plan, and in
@@ -70,11 +65,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // the count branch altogether and never evaluates non-correlated
         // subqueries twice.
         let plan = self.build_query_stmt(&QueryStmt::Select(Box::new(select.clone())), false)?;
-        if self
-            .found_rows_stmt_ctx
-            .as_ref()
-            .is_none_or(tidb_sessionctx::StmtContext::ignore_calc_found_rows)
-        {
+        if self.ctx.ignore_calc_found_rows() {
             return Ok(plan);
         }
         // Each branch binds its own columns: Go clears `colMapper` and
@@ -120,14 +111,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ///
     /// A rejected shape's error under `tidb_enable_noop_functions = OFF`.
     pub(crate) fn check_view_for_found_rows(&self, view: &QueryStmt) -> Result<(), PlanError> {
-        let Some(ctx) = &self.found_rows_stmt_ctx else {
-            return Ok(());
-        };
-        if ctx.ignore_calc_found_rows() {
+        if self.ctx.ignore_calc_found_rows() {
             return Ok(());
         }
-        if let Some(unsupported) = crate::calc_found_rows::check_found_rows_view(ctx.noop_funcs_mode(), view)? {
-            unsupported.apply(ctx);
+        if let Some(unsupported) = crate::calc_found_rows::check_found_rows_view(self.ctx.noop_funcs_mode(), view)? {
+            unsupported.apply(self.ctx);
         }
         Ok(())
     }

@@ -63,7 +63,7 @@ pub struct InsertValues {
     pub lists: Vec<Vec<Option<Expression>>>,
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `getAffectCols` over `buildInsert`'s target: the columns a
     /// statement writes, by the names it lists or all visible ones.
     ///

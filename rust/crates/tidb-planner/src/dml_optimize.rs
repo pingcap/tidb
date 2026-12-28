@@ -23,7 +23,7 @@ use std::sync::Arc;
 use tidb_driver_error::DriverError;
 use tidb_hack::GoCaseCompare;
 use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry};
-use tidb_planner_core_base::{ColumnIdAllocator, PlanIdAllocator};
+use tidb_planner_core_base::PlanIdAllocator;
 use tidb_planner_core_operator_physicalop::fk_plan::{FkPlanError, ForeignKeyCatalog, parent_action, parent_change, touches};
 use tidb_planner_core_operator_physicalop::physical_common_plans::{TblColPosInfo, WrittenTable};
 use tidb_planner_core_operator_physicalop::{
@@ -34,10 +34,8 @@ use tidb_sessionctx::StmtContext;
 use crate::catalog_ctx::statement_catalog;
 use crate::from_scope::single_table_name;
 use crate::optimize::{
-    driver_error_to_plan, planner_error_to_driver, BuildVisits, BuilderParts, PlanningHooks,
-    ScalarSubqueryPlan, ScalarSubqueryRegistry,
+    driver_error_to_plan, planner_error_to_driver, BuildVisits, BuilderParts, PlanState, PlanningHooks,
 };
-use crate::optimizer::{optimize_built_logical, physical_plan_for_logical_with_update_refs};
 use crate::plan_builder::PlanBuilder;
 use crate::plan_builder::delete::DeleteTarget;
 use crate::plan_builder::visit_info::VisitInfo;
@@ -225,25 +223,23 @@ fn deleted_tables(targets: &[DeleteTarget]) -> BTreeMap<i64, FkPlanSpec> {
 
 /// Go `planner.Optimize` for an UPDATE or DELETE: its fast point plan, else
 /// the plan its builder makes, whose privileges are then checked. The scalar
-/// subqueries the read evaluated (Go `SessionVars.MapScalarSubQ`) come with
-/// it for EXPLAIN. PREPARE, which collects the visit infos, runs the plan
-/// builder alone (Go `destBuilder.Build`).
+/// subqueries the read evaluated are in `parts.registry` for EXPLAIN. PREPARE,
+/// which collects the visit infos, runs the plan builder alone (Go
+/// `destBuilder.Build`).
 ///
 /// # Errors
 ///
 /// The build's refusal, the optimizer's or the privilege check's error.
-pub fn optimize(
-    hooks: &dyn PlanningHooks,
+pub fn optimize_dml(
+    parts: &BuilderParts<'_>,
     write: DmlWrite<'_>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &StmtContext,
     visits: BuildVisits<'_>,
-) -> Result<(PhysicalPlan, Vec<Arc<ScalarSubqueryPlan>>), DriverError> {
+) -> Result<PhysicalPlan, DriverError> {
+    let ctx = parts.ctx;
     if !matches!(visits, BuildVisits::Collect(_)) {
-        if let Some(mut plan) = try_fast_plan(hooks, write, catalog, current_db, ctx) {
-            hooks.prepare_plan(&mut plan, ctx)?;
-            return Ok((plan, Vec::new()));
+        if let Some(mut plan) = try_fast_plan(parts, write) {
+            parts.hooks.prepare_plan(&mut plan, ctx)?;
+            return Ok(plan);
         }
         // Go `Optimize`'s warm-up (`optimize.go:361`).
         ctx.advise_txn_warmup();
@@ -253,23 +249,20 @@ pub fn optimize(
         DmlWrite::Update(update) => crate::preprocess::validate_query_usage(update, ctx),
         DmlWrite::Delete(delete) => crate::preprocess::validate_query_usage(delete, ctx),
     }?;
-    // A cached plan's build (Go `generateNewPlan`) plans with the cache on.
-    let use_plan_cache = matches!(visits, BuildVisits::Cached);
-    let built = build(hooks, write, catalog, current_db, ctx, use_plan_cache, &PlanIdAllocator::new())?;
+    let (mut plan, visit_info, table_mode_check_tables) = build(parts, write)?;
     // Go checks once `buildUpdate` / `buildDelete` returned, the read's
     // `DoOptimize` included; then `CheckTableMode` with the tables the
     // read's views expanded to.
     match visits {
-        BuildVisits::Check | BuildVisits::Cached => {
-            crate::privilege_check::check_plan_privilege(ctx, catalog, &built.visit_info)?;
-            crate::privilege_check::check_table_mode_check_tables(&built.table_mode_check_tables)?;
+        BuildVisits::Check => {
+            crate::privilege_check::check_plan_privilege(ctx, parts.catalog, &visit_info)?;
+            crate::privilege_check::check_table_mode_check_tables(&table_mode_check_tables)?;
         }
-        BuildVisits::Collect(collected) => collected.extend(built.visit_info),
+        BuildVisits::Collect(collected) => collected.extend(visit_info),
         BuildVisits::Discard => {}
     }
-    let mut plan = built.plan;
-    hooks.prepare_plan(&mut plan, ctx)?;
-    Ok((plan, built.scalar_subqueries))
+    parts.hooks.prepare_plan(&mut plan, ctx)?;
+    Ok(plan)
 }
 
 /// Go `OptimizeForForeignKeyCascade`, the planning half of
@@ -296,56 +289,30 @@ pub fn optimize_for_foreign_key_cascade(
         .single_table()
         .and_then(|table| (table.name.len() == 2).then(|| table.name[0].to_string()))
         .ok_or_else(|| DriverError::unsupported("a cascade statement names no child table"))?;
-    let mut plan = build(hooks, write, catalog, &current_db, ctx, false, plan_ids)?.plan;
+    let state = PlanState::default();
+    let parts = BuilderParts { plan_ids, ..state.parts(hooks, catalog, &current_db, ctx) };
+    let mut plan = build(&parts, write)?.0;
     hooks.prepare_plan(&mut plan, ctx)?;
     Ok(plan)
 }
 
-/// What Go's one `PlanBuilder` holds once `buildUpdate` / `buildDelete`
-/// returned.
-struct Built {
-    plan: PhysicalPlan,
-    visit_info: Vec<VisitInfo>,
-    table_mode_check_tables: Vec<(String, tidb_model::TableMode)>,
-    scalar_subqueries: Vec<Arc<ScalarSubqueryPlan>>,
-}
-
-/// Go `PlanBuilder.Build` of an UPDATE or DELETE. It runs the read's
+/// Go `PlanBuilder.Build` of an UPDATE or DELETE, with the builder's visit
+/// infos and the tables its views expanded to. It runs the read's
 /// `DoOptimize` itself, so its `DurationRewrite` covers that too, and the
 /// non-logical `Update`/`Delete` never starts `optimize`'s total clock.
 fn build(
-    hooks: &dyn PlanningHooks,
+    parts: &BuilderParts<'_>,
     write: DmlWrite<'_>,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-    use_plan_cache: bool,
-    plan_ids: &PlanIdAllocator,
-) -> Result<Built, DriverError> {
-    let column_ids = ColumnIdAllocator::new();
-    let registry = ScalarSubqueryRegistry::default();
-    let parts = BuilderParts {
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache,
-        plan_ids,
-        column_ids: &column_ids,
-        session_ctx: None,
-        registry: &registry,
-        hooks,
-    };
+) -> Result<(PhysicalPlan, Vec<VisitInfo>, Vec<(String, tidb_model::TableMode)>), DriverError> {
+    let BuilderParts { catalog, ctx, plan_ids, .. } = *parts;
     // Go `DoOptimize` of the read, with the columns an UPDATE's assignments
     // read (`StmtCtx.ColRefFromUpdatePlan`).
-    let do_optimize = |builder: &PlanBuilder<'_, tidb_infoschema::PlannerCatalog, StmtContext>, plan, flags, update_refs: &_| {
+    let do_optimize = |builder: &PlanBuilder<'_, tidb_infoschema::PlannerCatalog>, plan, flags, update_refs: &_| {
         ctx.set_block_as_names(builder.statement_block_as_names());
-        let zone = ctx.session_zone();
-        let logical =
-            optimize_built_logical(plan, flags, catalog, ctx, use_plan_cache, plan_ids, &column_ids, &zone)?;
-        physical_plan_for_logical_with_update_refs(&logical, plan_ids, &column_ids, catalog, ctx, update_refs)
+        parts.do_optimize_with_update_refs(plan, flags, update_refs).map(|(_, physical, _)| physical)
     };
     let pessimistic = ctx.pessimistic_transaction();
-    let (plan, visit_info, table_mode_check_tables) = crate::statement_plan::timed_build(ctx, || {
+    let built = crate::statement_plan::timed_build(ctx, || {
         parts.build(None, |builder| {
             let plan = match write {
                 DmlWrite::Update(update) => builder.build_update(
@@ -374,29 +341,33 @@ fn build(
     })
     .map_err(planner_error_to_driver)?;
     parts.keep_scalar_subqueries();
-    let scalar_subqueries = registry.borrow().clone();
-    Ok(Built { plan, visit_info, table_mode_check_tables, scalar_subqueries })
+    Ok(built)
+}
+
+/// [`build_fast_plan`], which takes back the ids it handed out when it makes
+/// no plan: the builder counts them from the start again.
+fn try_fast_plan(parts: &BuilderParts<'_>, write: DmlWrite<'_>) -> Option<PhysicalPlan> {
+    let (plan_id, column_id) = (parts.plan_ids.current(), parts.column_ids.current());
+    let plan = build_fast_plan(parts, write);
+    if plan.is_none() {
+        parts.plan_ids.store(plan_id);
+        parts.column_ids.store(column_id);
+    }
+    plan
 }
 
 /// Go `TryFastPlan` for an UPDATE or DELETE (`tryUpdatePointPlan`,
 /// `tryDeletePointPlan`), which `Optimize` tries whether or not the plan
 /// cache builds the plan: a cached point plan's key is rebuilt from the
 /// EXECUTE parameters. Whatever such a plan cannot carry, a foreign key's
-/// refusal included, leaves the statement to the builder, which counts its
-/// plan ids from the start again.
-fn try_fast_plan(
-    hooks: &dyn PlanningHooks,
-    write: DmlWrite<'_>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &StmtContext,
-) -> Option<PhysicalPlan> {
+/// refusal included, leaves the statement to the builder.
+fn build_fast_plan(parts: &BuilderParts<'_>, write: DmlWrite<'_>) -> Option<PhysicalPlan> {
+    let BuilderParts { hooks, catalog, current_database: current_db, ctx, plan_ids, column_ids, .. } = *parts;
     // Go tries it only when TiKV is an isolation read engine, and never on a
     // table that is not in `TableModeNormal`.
     if !ctx.isolation_read_contains_tikv() || ctx.protected_table_mode().is_some() {
         return None;
     }
-    let plan_ids = PlanIdAllocator::new();
     let mut point = match handed_point_plan(ctx, PointPlanKind::Dml) {
         // The point plan a multi-statement query's prefetch already tried
         // (`PointPlanKey`); its plan ids come first.
@@ -404,7 +375,7 @@ fn try_fast_plan(
             plan_ids.store(handed.plan_ids);
             handed.plan.clone()
         }
-        None => try_dml_point_plan(write, catalog, current_db, ctx, &plan_ids),
+        None => try_dml_point_plan(write, catalog, current_db, ctx, plan_ids),
     }?;
     match &mut point {
         PhysicalPlan::PointGet(point) => point.lock = ctx.pessimistic_transaction(),
@@ -418,14 +389,12 @@ fn try_fast_plan(
             let source = statement_catalog(catalog, current_db, ctx);
             let defaults =
                 |database: &str, table: &str, column: &str| hooks.field_default(ctx, database, table, column);
-            let column_ids = ColumnIdAllocator::new();
-            let mut builder = PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, ctx.session_zone())
-                .with_default_evaluator(&defaults);
-            builder.init_session_vars();
+            let builder =
+                PlanBuilder::new(&source, ctx, plan_ids, column_ids).with_default_evaluator(&defaults);
             let (assigns, expressions) =
                 builder.build_ordered_list(point.schema()?, point.output_names(), &update.assignments)?;
             let specs = build_tbl_2_update_columns(catalog, &written, &assigns);
-            ("Update", BasePhysicalPlan::new(&plan_ids, "Update", 0), assigns, expressions, specs)
+            ("Update", BasePhysicalPlan::new(plan_ids, "Update", 0), assigns, expressions, specs)
         }
         DmlWrite::Delete(_) => {
             let [table] = &*written else { unreachable!("one written table") };
@@ -434,15 +403,15 @@ fn try_fast_plan(
                 table: table.table.to_string(),
                 ..FkPlanSpec::default()
             })]);
-            ("Delete", BasePhysicalPlan::new(&plan_ids, "Delete", 0), Vec::new(), Vec::new(), specs)
+            ("Delete", BasePhysicalPlan::new(plan_ids, "Delete", 0), Vec::new(), Vec::new(), specs)
         }
     };
-    let fk_triggers = build_statement_fk_triggers(catalog, ctx, go_operator, &specs, &plan_ids).ok()?;
+    let fk_triggers = build_statement_fk_triggers(catalog, ctx, go_operator, &specs, plan_ids).ok()?;
     // Go `Optimize`: `core.RecordFastPlanMaskingPolicyReads`.
     if !crate::masking_policy_restrict::record_fast_plan_masking_policy_reads(
         catalog,
         ctx,
-        &ColumnIdAllocator::new(),
+        column_ids,
         &ctx.session_zone(),
         &point,
         &update_expressions,
