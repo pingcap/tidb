@@ -2667,7 +2667,7 @@ impl DataReaderBuilder {
                 };
                 let executor: Box<dyn Executor> = if self.ctx.optimizer_cost_env().session.use_hash_join_v2
                     && tidb_executor_join_joinversion::is_hash_join_v2_supported()
-                    && can_use_hash_join_v2(join)
+                    && join.can_use_hash_join_v2()
                 {
                     build_hash_join_v2_from_child_execs(plan, join, left, right, &self.ctx, self.runtime_stats.is_some())
                         .map_err(driver)?
@@ -3608,43 +3608,6 @@ fn build_join_over_children(
     Ok(executor)
 }
 
-/// Go `PhysicalHashJoin.CanUseHashJoinV2`: capability, not query size or
-/// workload. Go master's switch leaves a full outer join on V1.
-fn can_use_hash_join_v2(join: &tidb_planner_core_operator_physicalop::PhysicalHashJoin) -> bool {
-    if !is_ga_for_hash_join_v2(join) && !tidb_executor_join_joinversion::use_hash_join_v2_for_non_ga_join() {
-        return false;
-    }
-    match join.join_type {
-        LogicalJoinType::LeftOuter
-        | LogicalJoinType::RightOuter
-        | LogicalJoinType::Inner
-        | LogicalJoinType::LeftOuterSemi
-        | LogicalJoinType::Semi
-        | LogicalJoinType::AntiSemi
-        | LogicalJoinType::AntiLeftOuterSemi => {
-            join.na_equal_conditions.is_empty()
-                && !join.left_join_keys.is_empty()
-                && !join.is_null_eq.iter().any(|&null_eq| null_eq)
-        }
-        LogicalJoinType::FullOuter => false,
-    }
-}
-
-/// Go `physicalop.IsGAForHashJoinV2`.
-fn is_ga_for_hash_join_v2(join: &tidb_planner_core_operator_physicalop::PhysicalHashJoin) -> bool {
-    join.na_equal_conditions.is_empty()
-        && !join.left_join_keys.is_empty()
-        && !join.is_null_eq.iter().any(|&null_eq| null_eq)
-        && matches!(
-            join.join_type,
-            LogicalJoinType::Inner
-                | LogicalJoinType::LeftOuter
-                | LogicalJoinType::RightOuter
-                | LogicalJoinType::Semi
-                | LogicalJoinType::AntiSemi
-        )
-}
-
 /// Go `buildHashJoinFromChildExecs`: the V1 hash join over children already
 /// built.
 #[inline(never)] // seldom run: kept out of its hot caller
@@ -3929,7 +3892,7 @@ fn build_hash_join_v2_from_child_execs(
         ctx.executor_runtime_stats_source()
             .filter(|_| traced)
             .cloned(),
-        is_ga_for_hash_join_v2(join),
+        join.is_ga_for_hash_join_v2(),
     );
     tidb_metrics::executor::EXECUTOR_COUNT_HASH_JOIN_EXEC.inc();
     Ok(HashJoinV2FromChildExecs { executor, plan: plan.clone(), output_schema, output_order })
@@ -7166,7 +7129,7 @@ fn build_with_state(
         PhysicalPlan::HashJoin(join) => {
             if ctx.optimizer_cost_env().session.use_hash_join_v2
                 && tidb_executor_join_joinversion::is_hash_join_v2_supported()
-                && can_use_hash_join_v2(join)
+                && join.can_use_hash_join_v2()
             {
                 return build_hash_join_v2(plan, join, catalog, ctx, state).map(|executor| {
                     state.meter_as(

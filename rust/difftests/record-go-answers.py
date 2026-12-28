@@ -12,7 +12,9 @@ and once as NextGen. OUT.txt gets every statement with its answer below it:
     => NEXTGEN ...      NextGen's answer, where it differs
 
 The statement `schema diffs` lists what `updateSchemaVersion` stored since the
-last one, each schema and table id as the order it was first seen in.
+last one, each schema and table id as the order it was first seen in. The
+statement `tiflash replica T` gives table T of `test` an available TiFlash
+replica; its section runs on a store with one mock TiFlash node.
 
 Append OUT.txt to a file of `crates/tidb-session/testdata/` and name its sections
 in that file's `go_answers!`; leave no empty line between two sections, it would

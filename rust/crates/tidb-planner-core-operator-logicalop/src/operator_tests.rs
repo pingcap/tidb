@@ -1876,7 +1876,7 @@ fn union_all_child_topn_folds_the_offset_into_the_count() {
     );
     topn.prefer_limit_to_cop = true;
     topn.partition_by = vec![tidb_planner_property::SortItem::from_unique_id(1, false)];
-    let child = LogicalUnionAll::push_down_topn_for_child(&topn, &allocator);
+    let child = topn.new_for_child(topn.count + topn.offset, 0, &allocator);
     assert_eq!(child.offset, 0);
     assert_eq!(child.count, 15);
     assert!(child.prefer_limit_to_cop);

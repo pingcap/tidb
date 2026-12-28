@@ -19,7 +19,7 @@
 //! user-visible subquery error that motivates this physical operator.
 
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalMaxOneRow};
-use tidb_planner_core_operator_physicalop::{exhaust_physical_plans_4_logical_max_one_row, PhysicalPlan};
+use tidb_planner_core_operator_physicalop::{exhaust_physical_plans_4_logical_max_one_row, ExhaustContext, PhysicalPlan};
 use tidb_planner_property::{CteProducerStatus, PhysicalProperty, SortItem, TaskType};
 use tidb_planner_core_base::PlanIdAllocator;
 
@@ -32,12 +32,12 @@ fn unsupported_sort_or_flash_requirements_do_not_emit_a_plan() {
         sort_items: vec![SortItem::from_unique_id(1, false)],
         ..PhysicalProperty::default()
     };
-    assert!(exhaust_physical_plans_4_logical_max_one_row(&logical, &sorted, &allocator).is_empty());
+    assert!(exhaust_physical_plans_4_logical_max_one_row(&logical, &sorted, &ExhaustContext::new(&allocator)).is_empty());
     let mpp = PhysicalProperty {
         task_tp: TaskType::Mpp,
         ..PhysicalProperty::default()
     };
-    assert!(exhaust_physical_plans_4_logical_max_one_row(&logical, &mpp, &allocator).is_empty());
+    assert!(exhaust_physical_plans_4_logical_max_one_row(&logical, &mpp, &ExhaustContext::new(&allocator)).is_empty());
 }
 
 #[test]
@@ -50,7 +50,7 @@ fn supported_plan_requests_two_rows_and_forwards_property_fields() {
         no_cop_push_down: true,
         ..PhysicalProperty::default()
     };
-    let plans = exhaust_physical_plans_4_logical_max_one_row(&logical, &required, &allocator);
+    let plans = exhaust_physical_plans_4_logical_max_one_row(&logical, &required, &ExhaustContext::new(&allocator));
     let PhysicalPlan::MaxOneRow(plan) = &plans[0] else {
         panic!("a wired PhysicalMaxOneRow, got {:?}", plans[0]);
     };

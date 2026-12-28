@@ -1704,9 +1704,7 @@ impl PushDownTopN<'_> {
         } else {
             (topn.count + topn.offset, 0)
         };
-        let mut pushed = topn.clone();
-        pushed.count = count;
-        pushed.offset = offset;
+        let pushed = topn.new_for_child(count, offset, self.allocator);
         self.stash
             .push(if inner_unique && topn.by_items.is_empty() {
                 PendingTopN::Nothing
@@ -1782,10 +1780,9 @@ impl OwnedRewrite for PushDownTopN<'_> {
                 Some(topn) => {
                     let per_child = (0..child_count)
                         .map(|_| {
-                            Some(Box::new(LogicalUnionAll::push_down_topn_for_child(
-                                &topn,
-                                self.allocator,
-                            )))
+                            // Each branch must supply enough rows for the
+                            // union's own offset to be applied once, above.
+                            Some(Box::new(topn.new_for_child(topn.count + topn.offset, 0, self.allocator)))
                         })
                         .collect();
                     self.stash.push(PendingTopN::Reattach(topn));
@@ -1919,7 +1916,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                     .into_iter()
                     .zip(substituted_items)
                     .filter_map(|(mut item, substituted)| {
-                        if matches!(substituted, Expression::Constant(_)) {
+                        if matches!(substituted, Expression::Constant(_) | Expression::CorrelatedColumn(_)) {
                             return None;
                         }
                         item.expr = substituted;

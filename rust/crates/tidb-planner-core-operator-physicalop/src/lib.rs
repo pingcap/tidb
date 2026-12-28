@@ -53,7 +53,15 @@ pub mod enforce;
 pub mod final_mode_agg;
 pub mod fragment;
 pub mod fk_plan;
+pub mod base_physical_agg;
+pub mod exhaust_context;
 pub mod physical_calc_found_rows;
+pub mod physical_hash_agg;
+pub mod physical_hash_join;
+pub mod physical_merge_join;
+pub mod physical_stream_agg;
+pub mod physical_topn;
+pub mod physical_window;
 pub mod physical_table_reader;
 pub mod pushdown;
 
@@ -62,7 +70,15 @@ pub mod part_info;
 pub mod runtime_filter;
 pub mod range_rebuild;
 pub mod tiflash_predicate_push_down;
+pub use base_physical_agg::{exhaust_physical_plans_4_logical_aggregation, AggMppRunMode};
+pub use exhaust_context::ExhaustContext;
 pub use part_info::PhysPlanPartInfo;
+pub use physical_hash_agg::PhysicalHashAgg;
+pub use physical_hash_join::{can_use_hash_join_v2, new_physical_hash_join, PhysicalHashJoin};
+pub use physical_merge_join::{calc_child_expected_cnt, get_merge_join, should_skip_hash_join, PhysicalMergeJoin};
+pub use physical_stream_agg::PhysicalStreamAgg;
+pub use physical_topn::{exhaust_physical_plans_4_logical_top_n, PhysicalTopN};
+pub use physical_window::{exhaust_physical_plans_4_logical_window, PhysicalWindow};
 use tidb_hack::collect::CollectResults;
 use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_planner_cardinality::derive_stats::ScaleByExpectCnt;
@@ -78,8 +94,7 @@ use tidb_expr::schema::Schema;
 use tidb_planner_costusage::{CostVer2, PlanCostOption};
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_property::{
-    choose_partition_keys, ColumnSortItem, MppPartitionColumn, MppPartitionType, PhysicalProperty,
-    TaskType,
+    ColumnSortItem, MppPartitionType, PhysicalProperty, TaskType,
 };
 use crate::physical_table_reader::{
     MissingTableDescriptorError, ReadReqType, TableScanCountError,
@@ -336,6 +351,18 @@ pub struct PhysicalSelection {
     pub from_data_source: bool,
 }
 
+/// Go `admitIndexJoinProps`: an index join's request goes down to the
+/// operator's child, which then runs as a root or cop task, never as MPP.
+fn admit_index_join_props(
+    children: Vec<PhysicalProperty>,
+    prop: &PhysicalProperty,
+) -> impl Iterator<Item = PhysicalProperty> + '_ {
+    children
+        .into_iter()
+        .filter(|child| prop.index_join_prop.is_none() || child.task_tp != TaskType::Mpp)
+        .map(|child| PhysicalProperty { index_join_prop: prop.index_join_prop.clone(), ..child })
+}
+
 /// Go `ExhaustPhysicalPlans4LogicalSelection` (`physical_selection.go:54`):
 /// one root-side Selection per admitted child property, its stats scaled to
 /// the parent's expected count.
@@ -351,63 +378,28 @@ pub struct PhysicalSelection {
 pub fn exhaust_physical_plans_4_logical_selection(
     p: &tidb_planner_core_operator_logicalop::LogicalSelection,
     prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
+    ctx: &ExhaustContext<'_>,
 ) -> Vec<PhysicalPlan> {
-    exhaust_physical_plans_4_logical_selection_with_mpp(
-        p,
-        prop,
-        allocator,
-        skew_ratio,
-        false,
-        &Default::default(),
-        true,
-        &|_| {},
-    )
-}
-
-/// MPP-aware form of [`exhaust_physical_plans_4_logical_selection`].
-#[must_use]
-pub fn exhaust_physical_plans_4_logical_selection_with_mpp(
-    p: &tidb_planner_core_operator_logicalop::LogicalSelection,
-    prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
-    mpp_allowed: bool,
-    blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
-    tiflash_in_isolation_read: bool,
-    report: &dyn Fn(String),
-) -> Vec<PhysicalPlan> {
-    let child_prop = prop.clone_admitting_index_join();
-    let stats = p
-        .base
-        .base
-        .stats_shared()
-        .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
+    let stats = ctx.scale_by_expect_cnt(&p.base, prop);
     let contains_virtual_column = tidb_expr::expr_util::contain_virtual_column(&p.conditions);
-    let mut child_props = vec![child_prop];
+    let mut child_props = vec![prop.clone_essential_fields()];
     // we lift the p.CanPushDown(kv.TiFlash) check here, which may depend on the children.
     // Guard with TiFlash availability to avoid emitting TiFlash pushdown warnings when no TiFlash path exists.
-    let can_push_down_to_tiflash = p.base.has_tiflash()
-        && tiflash_in_isolation_read
+    let can_push_down_to_tiflash = ctx.should_check_tiflash_push_down(p.base.has_tiflash())
         && !contains_virtual_column
         && tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
             &p.conditions,
             tidb_kv::store_type::StoreType::TiFlash,
-            blacklist,
-            report,
+            ctx.blacklist,
+            &enforce::push_down_reporter(ctx.session),
         );
-    if prop.task_tp != TaskType::Mpp && mpp_allowed && can_push_down_to_tiflash
-    {
-        let mut mpp_prop = prop.clone_admitting_index_join();
-        mpp_prop.task_tp = TaskType::Mpp;
-        child_props.push(mpp_prop);
+    if prop.task_tp != TaskType::Mpp && ctx.mpp_allowed && can_push_down_to_tiflash {
+        child_props.push(PhysicalProperty { task_tp: TaskType::Mpp, ..prop.clone_essential_fields() });
     }
-    child_props
-        .into_iter()
+    admit_index_join_props(child_props, prop)
         .map(|child_prop| {
             let base = BasePhysicalPlan::init(
-                allocator,
+                ctx.allocator,
                 tidb_planner_core_operator_logicalop::LogicalSelection::TYPE,
                 p.base.base.query_block_offset(),
                 stats.clone(),
@@ -425,16 +417,20 @@ pub fn exhaust_physical_plans_4_logical_selection_with_mpp(
 /// Go `ExhaustPhysicalPlans4LogicalUnionScan` (`physical_union_scan.go:41`):
 /// one `PhysicalUnionScan` whose child is asked for the same property -- the
 /// keep-order requirement is passed straight down because the union-scan
-/// executor reads the underlying reader's order. A TiFlash property is
-/// refused (the caller raises Go's MPP warning).
+/// executor reads the underlying reader's order.
+#[must_use]
 pub fn exhaust_physical_plans_4_logical_union_scan(
     p: &tidb_planner_core_operator_logicalop::LogicalUnionScan,
     prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
+    ctx: &ExhaustContext<'_>,
 ) -> Vec<PhysicalPlan> {
+    if prop.is_flash_prop() {
+        ctx.raise_warning_when_mpp_enforced("MPP mode may be blocked because operator `UnionScan` is not supported now.");
+        return Vec::new();
+    }
     let child_prop = prop.clone_admitting_index_join();
     let base = BasePhysicalPlan::init(
-        allocator,
+        ctx.allocator,
         tidb_planner_core_operator_logicalop::LogicalUnionScan::TYPE,
         p.base.base.query_block_offset(),
         p.base.base.stats_shared().cloned(),
@@ -508,61 +504,28 @@ impl PhysicalProjection {
 pub fn exhaust_physical_plans_4_logical_projection(
     p: &tidb_planner_core_operator_logicalop::LogicalProjection,
     prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
-    allow_projection_push_down: bool,
-) -> Vec<PhysicalPlan> {
-    exhaust_physical_plans_4_logical_projection_with_mpp(
-        p,
-        prop,
-        allocator,
-        skew_ratio,
-        allow_projection_push_down,
-        false,
-        &Default::default(),
-        true,
-        &|_| {},
-    )
-}
-
-/// MPP-aware form of [`exhaust_physical_plans_4_logical_projection`].
-#[must_use]
-pub fn exhaust_physical_plans_4_logical_projection_with_mpp(
-    p: &tidb_planner_core_operator_logicalop::LogicalProjection,
-    prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
-    allow_projection_push_down: bool,
-    mpp_allowed: bool,
-    blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
-    tiflash_in_isolation_read: bool,
-    report: &dyn Fn(String),
+    ctx: &ExhaustContext<'_>,
 ) -> Vec<PhysicalPlan> {
     let Some(child_prop) = p.try_to_get_child_prop(prop) else {
         return Vec::new();
     };
-    let stats = p
-        .base
-        .base
-        .stats_shared()
-        .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
+    let stats = ctx.scale_by_expect_cnt(&p.base, prop);
+    let report = enforce::push_down_reporter(ctx.session);
     let mut child_props = vec![child_prop.clone()];
     // lift the recursive check of canPushToCop(tiFlash)
     if child_prop.skip_scan_info.is_none()
-        && p.base.has_tiflash()
-        && tiflash_in_isolation_read
+        && ctx.should_check_tiflash_push_down(p.base.has_tiflash())
         && child_prop.task_tp != TaskType::Mpp
-        && mpp_allowed
+        && ctx.mpp_allowed
         && tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
             &p.exprs,
             tidb_kv::store_type::StoreType::TiFlash,
-            blacklist,
-            report,
+            ctx.blacklist,
+            &report,
         )
     {
         let mut mpp_prop = child_prop.clone_essential_fields();
         mpp_prop.task_tp = TaskType::Mpp;
-        mpp_prop.index_join_prop = prop.index_join_prop.clone();
         child_props.push(mpp_prop);
     }
     let child_schema_len = p
@@ -574,12 +537,12 @@ pub fn exhaust_physical_plans_4_logical_projection_with_mpp(
     let contains_virtual_column = tidb_expr::expr_util::contain_virtual_column(&p.exprs);
     // lift the recursive check of canPushToCop(tikv)
     if child_prop.task_tp != TaskType::CopSingleRead
-        && allow_projection_push_down
+        && ctx.allow_projection_push_down
         && tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
             &p.exprs,
             tidb_kv::store_type::StoreType::TiKv,
-            blacklist,
-            report,
+            ctx.blacklist,
+            &report,
         )
         && !contains_virtual_column
         && tidb_expr::expr_util::projection_benefits_from_pushed_down(&p.exprs, child_schema_len)
@@ -590,12 +553,10 @@ pub fn exhaust_physical_plans_4_logical_projection_with_mpp(
         child_props.push(cop_prop);
     }
 
-    child_props
-        .into_iter()
-        .map(|mut child_prop| {
-            child_prop.index_join_prop = prop.index_join_prop.clone();
+    admit_index_join_props(child_props, prop)
+        .map(|child_prop| {
             let mut base = BasePhysicalPlan::init(
-                allocator,
+                ctx.allocator,
                 tidb_planner_core_operator_logicalop::LogicalProjection::TYPE,
                 p.base.base.query_block_offset(),
                 stats.clone(),
@@ -619,50 +580,6 @@ impl PhysicalProjection {
     pub fn requires_skip_scan(&self) -> bool {
         self.base.first_child_req_prop().is_some_and(|prop| prop.skip_scan_info.is_some())
     }
-}
-
-/// Go `physicalop.PhysicalHashJoin`.
-#[derive(Clone, Debug)]
-pub struct PhysicalHashJoin {
-    /// The shared physical base.
-    pub base: BasePhysicalPlan,
-    /// Go `PhysicalHashJoin.Concurrency`, copied from the session when this
-    /// candidate is created and retained as part of the cached plan.
-    pub concurrency: usize,
-    /// Go `BasePhysicalJoin.JoinType`.
-    pub join_type: LogicalJoinType,
-    /// Go `BasePhysicalJoin.InnerChildIdx`.
-    pub inner_child_idx: usize,
-    /// Go `PhysicalHashJoin.UseOuterToBuild`.
-    pub use_outer_to_build: bool,
-    /// Go `BasePhysicalJoin.LeftJoinKeys`.
-    pub left_join_keys: Vec<tidb_expr::column::Column>,
-    /// Go `BasePhysicalJoin.RightJoinKeys`.
-    pub right_join_keys: Vec<tidb_expr::column::Column>,
-    /// Go `BasePhysicalJoin.IsNullEQ`, aligned with the join keys.
-    pub is_null_eq: Vec<bool>,
-    /// Go `PhysicalHashJoin.EqualConditions`, retained as expressions in
-    /// addition to the derived hash keys because Apply evaluates them against
-    /// the merged child schema.
-    pub equal_conditions: Vec<tidb_expr::expression::SharedScalarFunction>,
-    /// Go `PhysicalHashJoin.NAEqualConditions`.
-    pub na_equal_conditions: Vec<tidb_expr::expression::SharedScalarFunction>,
-    /// Go `BasePhysicalJoin.LeftConditions`.
-    pub left_conditions: Vec<tidb_expr::expression::Expression>,
-    /// Go `BasePhysicalJoin.RightConditions`.
-    pub right_conditions: Vec<tidb_expr::expression::Expression>,
-    /// Go `BasePhysicalJoin.OtherConditions`.
-    pub other_conditions: Vec<tidb_expr::expression::Expression>,
-    /// Go `BasePhysicalJoin.DefaultValues`, used to pad the inner side of an
-    /// outer join when the planner supplied non-NULL defaults.
-    pub default_values: Vec<tidb_datatype::Datum>,
-    /// Go `StoreTp`: TiFlash for a join an MPP task runs.
-    pub store_tp: tidb_kv::store_type::StoreType,
-    /// Go `MppShuffleJoin`: an MPP join whose sides are hash-exchanged
-    /// rather than one side broadcast.
-    pub mpp_shuffle_join: bool,
-    /// Go `runtimeFilterList`: the filters built from this join's build side.
-    pub runtime_filter_list: Vec<runtime_filter::RuntimeFilter>,
 }
 
 /// Go `emptyBasePhysicalJoinSize` (`base_physical_join.go:143`):
@@ -704,85 +621,6 @@ fn base_physical_join_memory_usage(
         sum += value.mem_usage();
     }
     sum
-}
-
-impl PhysicalHashJoin {
-    /// Go `PhysicalHashJoin.RightIsBuildSide`.
-    #[must_use]
-    pub const fn right_is_build_side(&self) -> bool {
-        if self.use_outer_to_build { self.inner_child_idx == 0 } else { self.inner_child_idx != 0 }
-    }
-
-    /// Go `PhysicalHashJoin.MemoryUsage` (`physical_hash_join.go:354-368`):
-    /// the join base, the node's own scalars, and every `EqualConditions` /
-    /// `NAEqualConditions` function.
-    #[must_use]
-    pub fn memory_usage(&self) -> i64 {
-        use tidb_size::{SIZE_OF_BOOL, SIZE_OF_SLICE, SIZE_OF_UINT, SIZE_OF_UINT8};
-        base_physical_join_memory_usage(
-            &self.base,
-            &[
-                self.left_join_keys.as_slice(),
-                self.right_join_keys.as_slice(),
-            ],
-            &self.is_null_eq,
-            &[
-                self.left_conditions.as_slice(),
-                self.right_conditions.as_slice(),
-                self.other_conditions.as_slice(),
-            ],
-            &self.default_values,
-        ) + SIZE_OF_UINT
-            + SIZE_OF_SLICE
-            + SIZE_OF_BOOL * 2
-            + SIZE_OF_UINT8
-            + self
-                .equal_conditions
-                .iter()
-                .chain(&self.na_equal_conditions)
-                .map(|f| f.memory_usage())
-                .sum::<i64>()
-    }
-}
-
-impl PhysicalMergeJoin {
-    /// Go `initCompareFuncs`: one `GetCmpFunction` per key pair.
-    pub fn init_compare_funcs(&mut self) {
-        self.compare_funcs = self
-            .left_join_keys
-            .iter()
-            .zip(&self.right_join_keys)
-            .map(|(left, right)| {
-                tidb_expr::builtin_compare::get_cmp_function(
-                    &tidb_expr::expression::Expression::Column(left.clone()),
-                    &tidb_expr::expression::Expression::Column(right.clone()),
-                )
-            })
-            .collect();
-    }
-
-    /// Go `PhysicalMergeJoin.MemoryUsage` (`physical_merge_join.go:340-347`):
-    /// the join base plus one `CompareFunc` per key pair.
-    #[must_use]
-    pub fn memory_usage(&self) -> i64 {
-        use tidb_size::{SIZE_OF_BOOL, SIZE_OF_FUNC, SIZE_OF_SLICE};
-        base_physical_join_memory_usage(
-            &self.base,
-            &[
-                self.left_join_keys.as_slice(),
-                self.right_join_keys.as_slice(),
-            ],
-            &self.is_null_eq,
-            &[
-                self.left_conditions.as_slice(),
-                self.right_conditions.as_slice(),
-                self.other_conditions.as_slice(),
-            ],
-            &self.default_values,
-        ) + SIZE_OF_SLICE
-            + self.left_join_keys.len() as i64 * SIZE_OF_FUNC
-            + SIZE_OF_BOOL
-    }
 }
 
 impl PhysicalIndexJoin {
@@ -841,52 +679,6 @@ impl PhysicalApply {
                 .iter()
                 .map(|c| c.memory_usage())
                 .sum::<i64>()
-    }
-}
-
-/// Go `physicalop.PhysicalMergeJoin`.
-#[derive(Clone, Debug)]
-pub struct PhysicalMergeJoin {
-    /// The shared physical base.
-    pub base: BasePhysicalPlan,
-    /// Go `BasePhysicalJoin.JoinType`.
-    pub join_type: LogicalJoinType,
-    /// Go `BasePhysicalJoin.LeftJoinKeys`, in merge order.
-    pub left_join_keys: Vec<tidb_expr::column::Column>,
-    /// Go `BasePhysicalJoin.RightJoinKeys`, in merge order.
-    pub right_join_keys: Vec<tidb_expr::column::Column>,
-    /// Go `BasePhysicalJoin.IsNullEQ`, aligned with the merge keys.
-    pub is_null_eq: Vec<bool>,
-    /// Go `BasePhysicalJoin.LeftConditions`.
-    pub left_conditions: Vec<tidb_expr::expression::Expression>,
-    /// Go `BasePhysicalJoin.RightConditions`.
-    pub right_conditions: Vec<tidb_expr::expression::Expression>,
-    /// Go `BasePhysicalJoin.OtherConditions`.
-    pub other_conditions: Vec<tidb_expr::expression::Expression>,
-    /// Go `BasePhysicalJoin.DefaultValues`, used to pad the inner side of an
-    /// outer join when the planner supplied non-NULL defaults.
-    pub default_values: Vec<tidb_datatype::Datum>,
-    /// Go `PhysicalMergeJoin.Desc`.
-    pub desc: bool,
-    /// Go `PhysicalMergeJoin.CompareFuncs` (`initCompareFuncs`).
-    pub compare_funcs: Vec<tidb_expr::builtin_compare::CompareFunc>,
-}
-
-impl Default for PhysicalMergeJoin {
-    fn default() -> Self {
-        Self {
-            base: BasePhysicalPlan::default(),
-            join_type: LogicalJoinType::Inner,
-            left_join_keys: Vec::new(),
-            right_join_keys: Vec::new(),
-            is_null_eq: Vec::new(),
-            left_conditions: Vec::new(),
-            right_conditions: Vec::new(),
-            other_conditions: Vec::new(),
-            default_values: Vec::new(),
-            desc: false,
-            compare_funcs: Vec::new(),
-        }
     }
 }
 
@@ -1111,30 +903,6 @@ impl Default for PhysicalIndexJoin {
     }
 }
 
-impl Default for PhysicalHashJoin {
-    fn default() -> Self {
-        Self {
-            base: BasePhysicalPlan::default(),
-            concurrency: 5,
-            join_type: LogicalJoinType::Inner,
-            inner_child_idx: 1,
-            use_outer_to_build: false,
-            left_join_keys: Vec::new(),
-            right_join_keys: Vec::new(),
-            is_null_eq: Vec::new(),
-            equal_conditions: Vec::new(),
-            na_equal_conditions: Vec::new(),
-            left_conditions: Vec::new(),
-            right_conditions: Vec::new(),
-            other_conditions: Vec::new(),
-            default_values: Vec::new(),
-            store_tp: tidb_kv::store_type::StoreType::TiKv,
-            mpp_shuffle_join: false,
-            runtime_filter_list: Vec::new(),
-        }
-    }
-}
-
 /// Go `physicalop.PhysicalSort`.
 #[derive(Clone, Debug, Default)]
 pub struct PhysicalSort {
@@ -1168,8 +936,7 @@ impl PhysicalSort {
 pub fn exhaust_physical_plans_4_logical_sort(
     sort: &tidb_planner_core_operator_logicalop::LogicalSort,
     prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
+    ctx: &ExhaustContext<'_>,
 ) -> Vec<PhysicalPlan> {
     match prop.task_tp {
         TaskType::Root => {
@@ -1177,14 +944,14 @@ pub fn exhaust_physical_plans_4_logical_sort(
                 return Vec::new();
             }
             let mut plans = Vec::with_capacity(2);
-            plans.push(get_physical_sort(sort, prop, allocator, skew_ratio));
-            if let Some(nominal) = get_nominal_sort(sort, prop, allocator, skew_ratio) {
+            plans.push(get_physical_sort(sort, prop, ctx));
+            if let Some(nominal) = get_nominal_sort(sort, prop, ctx) {
                 plans.push(nominal);
             }
             plans
         }
         // Go: "just enumerate mpp task type requirement for child".
-        TaskType::Mpp => get_nominal_sort_simple(sort, prop, allocator, skew_ratio)
+        TaskType::Mpp => get_nominal_sort_simple(sort, prop, ctx)
             .into_iter()
             .collect(),
         _ => Vec::new(),
@@ -1196,17 +963,16 @@ pub fn exhaust_physical_plans_4_logical_sort(
 fn sort_base(
     sort: &tidb_planner_core_operator_logicalop::LogicalSort,
     expected_cnt: f64,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
     child_prop: PhysicalProperty,
+    ctx: &ExhaustContext<'_>,
 ) -> BasePhysicalPlan {
     let stats = sort
         .base
         .base
         .stats_shared()
-        .map(|stats| stats.scale_by_expect_cnt(expected_cnt, skew_ratio));
+        .map(|stats| stats.scale_by_expect_cnt(expected_cnt, ctx.skew_ratio));
     let mut base = BasePhysicalPlan::init(
-        allocator,
+        ctx.allocator,
         tidb_planner_core_operator_logicalop::LogicalSort::TYPE,
         sort.base.base.query_block_offset(),
         stats,
@@ -1220,8 +986,7 @@ fn sort_base(
 fn get_physical_sort(
     sort: &tidb_planner_core_operator_logicalop::LogicalSort,
     prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
+    ctx: &ExhaustContext<'_>,
 ) -> PhysicalPlan {
     let child_prop = PhysicalProperty {
         task_tp: prop.task_tp,
@@ -1231,7 +996,7 @@ fn get_physical_sort(
         ..PhysicalProperty::default()
     };
     PhysicalPlan::Sort(crate::PlanBox::new(PhysicalSort {
-        base: sort_base(sort, prop.expected_cnt, allocator, skew_ratio, child_prop),
+        base: sort_base(sort, prop.expected_cnt, child_prop, ctx),
         by_items: sort.by_items.clone(),
         is_partial_sort: false,
     }))
@@ -1242,8 +1007,7 @@ fn get_physical_sort(
 fn get_nominal_sort(
     sort: &tidb_planner_core_operator_logicalop::LogicalSort,
     req_prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
+    ctx: &ExhaustContext<'_>,
 ) -> Option<PhysicalPlan> {
     let (sort_items, only_column) = get_prop_by_order_by_items_contain_scalar_func(&sort.by_items)?;
     let child_prop = PhysicalProperty {
@@ -1253,7 +1017,7 @@ fn get_nominal_sort(
         ..PhysicalProperty::default()
     };
     Some(PhysicalPlan::NominalSort(crate::PlanBox::new(NominalSort {
-        base: sort_base(sort, child_prop.expected_cnt, allocator, skew_ratio, child_prop),
+        base: sort_base(sort, child_prop.expected_cnt, child_prop, ctx),
         by_items: sort.by_items.clone(),
         only_column,
     })))
@@ -1263,8 +1027,7 @@ fn get_nominal_sort(
 fn get_nominal_sort_simple(
     sort: &tidb_planner_core_operator_logicalop::LogicalSort,
     req_prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
+    ctx: &ExhaustContext<'_>,
 ) -> Option<PhysicalPlan> {
     let (sort_items, only_column) = get_prop_by_order_by_items_contain_scalar_func(&sort.by_items)?;
     if !only_column {
@@ -1273,7 +1036,7 @@ fn get_nominal_sort_simple(
     let mut child_prop = req_prop.clone_essential_fields();
     child_prop.sort_items = sort_items;
     Some(PhysicalPlan::NominalSort(crate::PlanBox::new(NominalSort {
-        base: sort_base(sort, req_prop.expected_cnt, allocator, skew_ratio, child_prop),
+        base: sort_base(sort, req_prop.expected_cnt, child_prop, ctx),
         by_items: sort.by_items.clone(),
         only_column: true,
     })))
@@ -1451,9 +1214,7 @@ impl PhysicalLimit {
 pub fn exhaust_physical_plans_4_logical_limit(
     p: &tidb_planner_core_operator_logicalop::LogicalLimit,
     prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    tiflash_in_isolation_read: bool,
-    mpp_allowed: bool,
+    ctx: &ExhaustContext<'_>,
 ) -> Vec<PhysicalPlan> {
     if !prop.is_sort_item_empty() {
         return Vec::new();
@@ -1464,10 +1225,10 @@ pub fn exhaust_physical_plans_4_logical_limit(
         TaskType::Root,
     ];
     // lift the recursive check of canPushToCop(tiFlash)
-    if p.base.has_tiflash() && tiflash_in_isolation_read && mpp_allowed {
+    if ctx.should_check_tiflash_push_down(p.base.has_tiflash()) && ctx.mpp_allowed {
         all_task_types.push(TaskType::Mpp);
     }
-    limit_candidates(&p.base, &p.partition_by, (p.offset, p.count), &all_task_types, prop, &[], allocator)
+    limit_candidates(&p.base, &p.partition_by, (p.offset, p.count), &all_task_types, prop, &[], ctx)
 }
 
 /// One `PhysicalLimit` per task type, in the given order (Go does not allow
@@ -1480,7 +1241,7 @@ fn limit_candidates(
     task_types: &[TaskType],
     prop: &PhysicalProperty,
     sort_items: &[tidb_planner_property::SortItem],
-    allocator: &PlanIdAllocator,
+    ctx: &ExhaustContext<'_>,
 ) -> Vec<PhysicalPlan> {
     let candidate = |&task_tp: &TaskType| {
         let child_prop = PhysicalProperty {
@@ -1492,7 +1253,7 @@ fn limit_candidates(
             ..PhysicalProperty::default()
         };
         let mut base = BasePhysicalPlan::init(
-            allocator,
+            ctx.allocator,
             tidb_planner_core_operator_logicalop::LogicalLimit::TYPE,
             source.base.query_block_offset(),
             source.base.stats_shared().cloned(),
@@ -1509,6 +1270,20 @@ fn limit_candidates(
         }))
     };
     task_types.iter().map(candidate).collect()
+}
+
+/// Go `getPhysLimits` (`physical_limit.go`): a TopN whose items are columns
+/// as limits over a child read in that order.
+fn get_phys_limits(
+    lt: &tidb_planner_core_operator_logicalop::LogicalTopN,
+    prop: &PhysicalProperty,
+    ctx: &ExhaustContext<'_>,
+) -> Vec<PhysicalPlan> {
+    let Some(sort_items) = get_prop_by_order_by_items(&lt.by_items) else {
+        return Vec::new();
+    };
+    let all_task_types = [TaskType::CopSingleRead, TaskType::CopMultiRead, TaskType::Root];
+    limit_candidates(&lt.base, &lt.partition_by, (lt.offset, lt.count), &all_task_types, prop, &sort_items, ctx)
 }
 
 /// Go `physicalop.ColumnarIndexExtra`: the extra information for a columnar
@@ -1996,19 +1771,18 @@ pub struct NominalSort {
 ///
 /// Go's second return value is `true` (enumeration complete) in both arms
 /// and its error is always nil, so the return narrows to the plan list.
-/// The refusing arm's `RaiseWarningWhenMPPEnforced` is the dispatcher's,
-/// which holds the warning sink.
 #[must_use]
 pub fn exhaust_physical_plans_4_logical_max_one_row(
     p: &tidb_planner_core_operator_logicalop::LogicalMaxOneRow,
     prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
+    ctx: &ExhaustContext<'_>,
 ) -> Vec<PhysicalPlan> {
-    if !prop.is_sort_item_empty() || prop.task_tp == tidb_planner_property::task_type::TaskType::Mpp {
+    if !prop.is_sort_item_empty() || prop.is_flash_prop() {
+        ctx.raise_warning_when_mpp_enforced("MPP mode may be blocked because operator `MaxOneRow` is not supported now.");
         return Vec::new();
     }
     let base = BasePhysicalPlan::init(
-        allocator,
+        ctx.allocator,
         tidb_planner_core_operator_logicalop::LogicalMaxOneRow::TYPE,
         p.base.base.query_block_offset(),
         p.base.base.stats_shared().cloned(),
@@ -2404,20 +2178,15 @@ impl PhysicalLock {
 pub fn exhaust_physical_plans_4_logical_lock(
     p: &tidb_planner_core_operator_logicalop::LogicalLock,
     prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
+    ctx: &ExhaustContext<'_>,
 ) -> Vec<PhysicalPlan> {
     if prop.task_tp == TaskType::Mpp {
         return Vec::new();
     }
     let child_prop = prop.clone_essential_fields();
-    let stats = p
-        .base
-        .base
-        .stats_shared()
-        .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
+    let stats = ctx.scale_by_expect_cnt(&p.base, prop);
     let base = BasePhysicalPlan::init(
-        allocator,
+        ctx.allocator,
         tidb_planner_core_operator_logicalop::LogicalLock::TYPE,
         0,
         stats,
@@ -2451,7 +2220,7 @@ pub struct PhysicalUnionAll {
 /// and the union's schema.
 ///
 /// Under an MPP parent property with no partition requirement the one
-/// candidate is the MPP-mode union over MPP children (`mpp_allowed` is Go's
+/// candidate is the MPP-mode union over MPP children (under Go's
 /// `IsMPPAllowed`); under a root one the extra `mppUA` follows it.
 /// Every child property preserves the parent's `CTEProducerStatus` and
 /// `NoCopPushDown` requirements.
@@ -2459,9 +2228,7 @@ pub struct PhysicalUnionAll {
 pub fn exhaust_physical_plans_4_logical_union_all(
     p: &tidb_planner_core_operator_logicalop::LogicalUnionAll,
     prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
-    mpp_allowed: bool,
+    ctx: &ExhaustContext<'_>,
 ) -> Vec<PhysicalPlan> {
     // TODO: UnionAll can not pass any order, but we can change it to sort merge to keep order.
     if !prop.is_sort_item_empty() || (prop.is_flash_prop() && prop.task_tp != TaskType::Mpp) {
@@ -2471,7 +2238,7 @@ pub fn exhaust_physical_plans_4_logical_union_all(
     if prop.task_tp == TaskType::Mpp && prop.mpp_partition_tp != MppPartitionType::Any {
         return Vec::new();
     }
-    let mpp = mpp_allowed && prop.task_tp == TaskType::Mpp;
+    let mpp = ctx.mpp_allowed && prop.task_tp == TaskType::Mpp;
     let ch_req_props: Vec<Option<PhysicalProperty>> = (0..p.base.child_len())
         .map(|_| {
             Some(PhysicalProperty {
@@ -2483,13 +2250,9 @@ pub fn exhaust_physical_plans_4_logical_union_all(
             })
         })
         .collect();
-    let stats = p
-        .base
-        .base
-        .stats_shared()
-        .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
+    let stats = ctx.scale_by_expect_cnt(&p.base, prop);
     let mut base = BasePhysicalPlan::init(
-        allocator,
+        ctx.allocator,
         tidb_planner_core_operator_logicalop::LogicalUnionAll::TYPE,
         p.base.base.query_block_offset(),
         stats.clone(),
@@ -2501,7 +2264,7 @@ pub fn exhaust_physical_plans_4_logical_union_all(
     // requirement, a second `PhysicalUnionAll{Mpp: true}` candidate is
     // constructed right after the root one (its children are then refused by
     // the non-root early return, consuming no further plan ids).
-    if mpp_allowed && prop.task_tp == TaskType::Root {
+    if ctx.mpp_allowed && prop.task_tp == TaskType::Root {
         let mpp_ch_req_props: Vec<Option<PhysicalProperty>> = (0..p.base.child_len())
             .map(|_| {
                 Some(PhysicalProperty {
@@ -2514,7 +2277,7 @@ pub fn exhaust_physical_plans_4_logical_union_all(
             })
             .collect();
         let mut mpp_base = BasePhysicalPlan::new(
-            allocator,
+            ctx.allocator,
             tidb_planner_core_operator_logicalop::LogicalUnionAll::TYPE,
             p.base.base.query_block_offset(),
         );
@@ -2536,17 +2299,9 @@ pub fn exhaust_physical_plans_4_logical_union_all(
 pub fn exhaust_physical_plans_4_logical_partition_union_all(
     p: &tidb_planner_core_operator_logicalop::LogicalPartitionUnionAll,
     prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
-    mpp_allowed: bool,
+    ctx: &ExhaustContext<'_>,
 ) -> Vec<PhysicalPlan> {
-    let mut plans = exhaust_physical_plans_4_logical_union_all(
-        &p.union_all,
-        prop,
-        allocator,
-        skew_ratio,
-        mpp_allowed,
-    );
+    let mut plans = exhaust_physical_plans_4_logical_union_all(&p.union_all, prop, ctx);
     for plan in &mut plans {
         plan.base_mut()
             .base
@@ -2591,8 +2346,7 @@ impl PhysicalSequence {
 pub fn exhaust_physical_plans_4_logical_sequence(
     p: &tidb_planner_core_operator_logicalop::LogicalSequence,
     prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    mpp_allowed: bool,
+    ctx: &ExhaustContext<'_>,
 ) -> Vec<PhysicalPlan> {
     use tidb_planner_property::{CteProducerStatus, MppPartitionType};
     let mut possible_children_props: Vec<(PhysicalProperty, PhysicalProperty)> = Vec::with_capacity(2);
@@ -2626,7 +2380,7 @@ pub fn exhaust_physical_plans_4_logical_sequence(
     }
     if prop.task_tp != TaskType::Mpp
         && prop.cte_producer_status != CteProducerStatus::SomeCteFailedMpp
-        && mpp_allowed
+        && ctx.mpp_allowed
         && prop.is_sort_item_empty()
     {
         possible_children_props.push((any_type.clone(), any_type.clone_essential_fields()));
@@ -2646,7 +2400,7 @@ pub fn exhaust_physical_plans_4_logical_sequence(
                 .collect();
             child_reqs.push(Some(main));
             let mut base = BasePhysicalPlan::init(
-                allocator,
+                ctx.allocator,
                 tidb_planner_core_operator_logicalop::LogicalSequence::TYPE,
                 p.base.base.query_block_offset(),
                 p.base.base.stats_shared().cloned(),
@@ -2665,10 +2419,10 @@ pub fn exhaust_physical_plans_4_logical_sequence(
 pub fn exhaust_physical_plans_4_logical_cte(
     p: &tidb_planner_core_operator_logicalop::LogicalCTE,
     prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
+    ctx: &ExhaustContext<'_>,
 ) -> Vec<PhysicalPlan> {
     let mut base = BasePhysicalPlan::init(
-        allocator,
+        ctx.allocator,
         "CTE",
         p.base.base.query_block_offset(),
         p.base.base.stats_shared().cloned(),
@@ -4110,1206 +3864,6 @@ fn literal_for_order(
         (EvalType::Int | EvalType::Decimal | EvalType::String | EvalType::Real, value) => Some(value.clone()),
         _ => None,
     }
-}
-
-/// Go `getPhysLimits` (`physical_limit.go:198`): TopN's LIMIT half — when
-/// the by-items derive a sort property, one Limit candidate per task type
-/// whose CHILD property carries that ORDER and the `Count + Offset` cap, so
-/// the keep-order paths serve it and the Limit attach's push-down finishes
-/// the job. MPP and the TopN half's own operators are separate slices.
-#[must_use]
-pub fn get_phys_limits(
-    topn: &tidb_planner_core_operator_logicalop::LogicalTopN,
-    prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-) -> Vec<PhysicalPlan> {
-    let Some(sort_items) = get_prop_by_order_by_items(&topn.by_items) else {
-        return Vec::new();
-    };
-    let all_task_types = [
-        TaskType::CopSingleRead,
-        TaskType::CopMultiRead,
-        TaskType::Root,
-    ];
-    limit_candidates(&topn.base, &topn.partition_by, (topn.offset, topn.count), &all_task_types, prop, &sort_items, allocator)
-}
-
-/// Go `physicalop.PhysicalTopN` (`physical_topn.go:37`), the planning
-/// slice: expression-borne `ByItems`, the K-heap partition order, the
-/// offset/count pair, and partial-order prefix-index metadata.
-#[derive(Clone, Debug, Default)]
-pub struct PhysicalTopN {
-    /// The shared physical base.
-    pub base: BasePhysicalPlan,
-    /// Go `ByItems`.
-    pub by_items: Vec<tidb_expression_aggregation::ByItems>,
-    /// Go `PartitionBy`.
-    pub partition_by: Vec<tidb_planner_property::SortItem>,
-    /// Go `Offset`.
-    pub offset: u64,
-    /// Go `Count`.
-    pub count: u64,
-    /// Go `PrefixCol`, by `UniqueID`; `None` when partial-order prefix-index
-    /// optimization is unused.
-    pub prefix_col: Option<i64>,
-    /// Go `PrefixLen`, in bytes.
-    pub prefix_len: usize,
-}
-
-/// Go `getPhysTopN` (`physical_topn.go:272`), the core loop: one TopN
-/// candidate per task type — cop-single, cop-multi, root, Go's fixed order
-/// — each child property `{tp, MaxFloat64}` (the TopN itself caps rows, so
-/// the child is uncapped). The MPP arm narrows with the tier; the
-/// advisory-sort-items and prefix-index partial-order candidates narrow
-/// with ranger, each named in `physical_topn.go`.
-#[must_use]
-pub fn get_phys_top_n(
-    topn: &tidb_planner_core_operator_logicalop::LogicalTopN,
-    prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    mpp_allowed: bool,
-    partial_ordered_index_for_topn: bool,
-) -> Vec<PhysicalPlan> {
-    let mut all_task_types = vec![
-        TaskType::CopSingleRead,
-        TaskType::CopMultiRead,
-        TaskType::Root,
-    ];
-    if mpp_allowed {
-        all_task_types.push(TaskType::Mpp);
-    }
-    let advisory_sort_items = matches!(
-        topn.base.children().first(),
-        Some(tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(_))
-    )
-    .then(|| {
-        topn.by_items
-            .iter()
-            .map(|item| match &item.expr {
-                tidb_expr::expression::Expression::Column(column) => Some(
-                    tidb_planner_property::SortItem::new(column.clone(), item.desc),
-                ),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-    })
-    .flatten()
-    .filter(|items| !items.is_empty());
-    let mut ret = Vec::with_capacity(all_task_types.len() + 2);
-    if partial_ordered_index_for_topn
-        && can_use_partial_order_topn(topn)
-        && !topn.by_items.is_empty()
-    {
-        let sort_items = topn
-            .by_items
-            .iter()
-            .map(|item| match &item.expr {
-                tidb_expr::expression::Expression::Column(column) => Some(
-                    tidb_planner_property::SortItem::new(column.clone(), item.desc),
-                ),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>();
-        if let Some(sort_items) = sort_items {
-            let result_prop = PhysicalProperty {
-                task_tp: TaskType::CopMultiRead,
-                expected_cnt: f64::MAX,
-                cte_producer_status: prop.cte_producer_status,
-                no_cop_push_down: prop.no_cop_push_down,
-                partial_order_info: Some(tidb_planner_property::PartialOrderInfo { sort_items }),
-                ..PhysicalProperty::default()
-            };
-            let mut base = BasePhysicalPlan::init(
-                allocator,
-                tidb_planner_core_operator_logicalop::LogicalTopN::TYPE,
-                topn.base.base.query_block_offset(),
-                topn.base.base.stats_shared().cloned(),
-                vec![Some(result_prop)],
-            );
-            base.base.set_schema_shared(topn.base.schema_or_child_schema().cloned());
-            ret.push(PhysicalPlan::TopN(crate::PlanBox::new(PhysicalTopN {
-                base,
-                by_items: topn.by_items.clone(),
-                partition_by: topn.partition_by.clone(),
-                offset: topn.offset,
-                count: topn.count,
-                prefix_col: None,
-                prefix_len: 0,
-            })));
-        }
-    }
-    for tp in all_task_types {
-        let result_prop = PhysicalProperty {
-            task_tp: tp,
-            expected_cnt: f64::MAX,
-            cte_producer_status: prop.cte_producer_status,
-            no_cop_push_down: prop.no_cop_push_down,
-            ..PhysicalProperty::default()
-        };
-        let mut base = BasePhysicalPlan::init(
-            allocator,
-            tidb_planner_core_operator_logicalop::LogicalTopN::TYPE,
-            topn.base.base.query_block_offset(),
-            topn.base.base.stats_shared().cloned(),
-            vec![Some(result_prop.clone())],
-        );
-        base.base.set_schema_shared(topn.base.schema_or_child_schema().cloned());
-        ret.push(PhysicalPlan::TopN(crate::PlanBox::new(PhysicalTopN {
-            base,
-            by_items: topn.by_items.clone(),
-            partition_by: topn.partition_by.clone(),
-            offset: topn.offset,
-            count: topn.count,
-            prefix_col: None,
-            prefix_len: 0,
-        })));
-        if tp == TaskType::CopMultiRead {
-            if let Some(advisory_sort_items) = &advisory_sort_items {
-                let mut advisory_prop = result_prop.clone_essential_fields();
-                advisory_prop.advisory_sort_items = advisory_sort_items.clone();
-                let mut base = BasePhysicalPlan::init(
-                    allocator,
-                    tidb_planner_core_operator_logicalop::LogicalTopN::TYPE,
-                    topn.base.base.query_block_offset(),
-                    topn.base.base.stats_shared().cloned(),
-                    vec![Some(advisory_prop)],
-                );
-                base.base.set_schema_shared(topn.base.schema_or_child_schema().cloned());
-                ret.push(PhysicalPlan::TopN(crate::PlanBox::new(PhysicalTopN {
-                    base,
-                    by_items: topn.by_items.clone(),
-                    partition_by: topn.partition_by.clone(),
-                    offset: topn.offset,
-                    count: topn.count,
-                    prefix_col: None,
-                    prefix_len: 0,
-                })));
-            }
-        }
-    }
-    // If we can generate MPP task and there's vector distance function in the
-    // order by column, we try to generate a property for possible vector
-    // indexes: one ascending distance over a DataSource with no filters.
-    if mpp_allowed && topn.by_items.len() == 1 && !topn.by_items[0].desc {
-        if let (Some(vs), Some(tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(ds))) = (
-            tidb_planner_property::interpret_vector_search_expr(&topn.by_items[0].expr),
-            topn.base.children().first(),
-        ) {
-            if ds.pushed_down_conds.is_empty() {
-                let mut result_prop = PhysicalProperty {
-                    task_tp: TaskType::Mpp,
-                    expected_cnt: f64::MAX,
-                    cte_producer_status: prop.cte_producer_status,
-                    ..PhysicalProperty::default()
-                };
-                result_prop.vector_prop.search_info = Some(Box::new(vs));
-                result_prop.vector_prop.top_k = (topn.count + topn.offset) as u32;
-                let mut base = BasePhysicalPlan::init(
-                    allocator,
-                    tidb_planner_core_operator_logicalop::LogicalTopN::TYPE,
-                    topn.base.base.query_block_offset(),
-                    topn.base.base.stats_shared().cloned(),
-                    vec![Some(result_prop)],
-                );
-                base.base.set_schema_shared(topn.base.schema_or_child_schema().cloned());
-                ret.push(PhysicalPlan::TopN(crate::PlanBox::new(PhysicalTopN {
-                    base,
-                    by_items: topn.by_items.clone(),
-                    partition_by: topn.partition_by.clone(),
-                    offset: topn.offset,
-                    count: topn.count,
-                    prefix_col: None,
-                    prefix_len: 0,
-                })));
-            }
-        }
-    }
-    ret
-}
-
-/// Go `canUsePartialOrder4TopN`/`checkPartialOrderPattern`: prefix-index
-/// ordering is only admitted through Selection/Projection wrappers directly
-/// above one DataSource. The projection itself transforms the partial-order
-/// columns when the child property is requested.
-fn can_use_partial_order_topn(topn: &tidb_planner_core_operator_logicalop::LogicalTopN) -> bool {
-    fn supported(plan: Option<&tidb_planner_core_operator_logicalop::LogicalPlan>) -> bool {
-        match plan {
-            Some(tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(_)) => true,
-            Some(tidb_planner_core_operator_logicalop::LogicalPlan::Selection(selection))
-                if selection.base.children().len() == 1 =>
-            {
-                supported(selection.base.children().first())
-            }
-            Some(tidb_planner_core_operator_logicalop::LogicalPlan::Projection(projection))
-                if projection.base.children().len() == 1 =>
-            {
-                supported(projection.base.children().first())
-            }
-            _ => false,
-        }
-    }
-    supported(topn.base.children().first())
-}
-
-/// Go `AggMppRunMode` (`base_physical_agg.go:40`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum AggMppRunMode {
-    /// The aggregate is a TiKV/root aggregate, not an MPP-specialized one.
-    #[default]
-    NoMpp,
-    /// One aggregate phase; the child must already have the group partition.
-    Mpp1Phase,
-    /// Partial aggregation, hash exchange, then final aggregation.
-    Mpp2Phase,
-    /// Partial aggregation in TiFlash and final aggregation in TiDB.
-    MppTiDB,
-    /// Scalar aggregation whose final result is gathered to one MPP worker.
-    MppScalar,
-}
-
-/// Go `physicalop.PhysicalHashAgg` (`physical_hash_agg.go:33`), the
-/// aggregate descriptors, grouping expressions, and MPP run contract.
-#[derive(Clone, Debug, Default)]
-pub struct PhysicalHashAgg {
-    /// The shared physical base.
-    pub base: BasePhysicalPlan,
-    /// Go `AggFuncs`.
-    pub agg_funcs: tidb_hack::shared::SharedList<tidb_expression_aggregation::AggFuncDesc>,
-    /// Go `GroupByItems`.
-    pub group_by_items: tidb_hack::shared::SharedList<tidb_expr::expression::Expression>,
-    /// Go `BasePhysicalAgg.MppRunMode`.
-    pub mpp_run_mode: AggMppRunMode,
-    /// Go `BasePhysicalAgg.MppPartitionCols`.
-    pub mpp_partition_cols: Vec<tidb_planner_property::MppPartitionColumn>,
-    /// Go `PhysicalHashAgg.TiflashPreAggMode`, set when the aggregate is
-    /// attached: only a partial aggregate below an exchange has one.
-    pub tiflash_pre_agg_mode: String,
-}
-
-/// Go `admitIndexJoinPropForAgg` (`base_physical_plan.go`, master
-/// 9e298833cf8): `admitIndexJoinProp` for an aggregation on the inner side
-/// of an index join. The join's other conditions in IndexJoinProp are only
-/// used to build runtime ranges (e.g. `a.c2 > t1.c2` on index(c1, c2)). A
-/// range on a column that is not a direct GROUP BY column would filter rows
-/// below the aggregation and split groups, so such conditions are dropped
-/// from the child prop. They are still evaluated by the index join above the
-/// aggregation, and equality-only access paths remain available.
-fn admit_index_join_prop_for_agg(
-    prop: &PhysicalProperty,
-    la: &tidb_planner_core_operator_logicalop::LogicalAggregation,
-) -> Option<std::sync::Arc<tidb_planner_property::IndexJoinRuntimeProp>> {
-    let mut child = prop.index_join_prop.clone()?;
-    if child.other_conditions.is_empty() {
-        return Some(child);
-    }
-    let group_by_cols: std::collections::HashSet<i64> = la
-        .group_by_items
-        .iter()
-        .filter_map(|item| match item {
-            tidb_expr::expression::Expression::Column(col) => Some(col.unique_id),
-            _ => None,
-        })
-        .collect();
-    let schema = la.base.base.schema();
-    std::sync::Arc::make_mut(&mut child).other_conditions.retain(|cond| {
-        tidb_expr::simple_expr::column_refs(cond).iter().all(|col| {
-            // columns from the outer side.
-            !schema.is_some_and(|schema| schema.contains(col)) || group_by_cols.contains(&col.unique_id)
-        })
-    });
-    Some(child)
-}
-
-/// Go `getHashAggs` (`physical_hash_agg.go:52`), the root/cop loop: a hash
-/// aggregate promises no order, so a required sort enumerates nothing; one
-/// candidate per task type — cop-single, cop-multi, root — each child
-/// property `{tp, MaxFloat64}` and the aggregate's stats scaled to the
-/// parent's expected count. `NoCopPushDown` restricts to root when set.
-/// The MPP arms (`checkCanPushDownToMPP`, `tryToGetMppHashAggs`) and the
-/// MPP hint warnings narrow with the tier; `admitIndexJoinProp` narrows
-/// with the runtime property, both named.
-#[must_use]
-pub fn get_hash_aggs(
-    agg: &tidb_planner_core_operator_logicalop::LogicalAggregation,
-    prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
-) -> Vec<PhysicalPlan> {
-    get_hash_aggs_with_mpp(agg, prop, allocator, skew_ratio, false, false)
-}
-
-/// MPP-aware form of [`get_hash_aggs`].
-#[must_use]
-pub fn get_hash_aggs_with_mpp(
-    agg: &tidb_planner_core_operator_logicalop::LogicalAggregation,
-    prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
-    mpp_allowed: bool,
-    enable_skew_distinct_agg: bool,
-) -> Vec<PhysicalPlan> {
-    get_hash_aggs_with_mpp_options(
-        agg,
-        prop,
-        allocator,
-        skew_ratio,
-        mpp_allowed,
-        enable_skew_distinct_agg,
-        &Default::default(),
-        true,
-        None,
-    )
-}
-
-/// MPP-aware hash aggregation enumeration with the statement switches that
-/// Go carries on `SessionVars` into `PhysicalHashAgg`.
-#[must_use]
-pub fn get_hash_aggs_with_mpp_options(
-    agg: &tidb_planner_core_operator_logicalop::LogicalAggregation,
-    prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
-    mpp_allowed: bool,
-    enable_skew_distinct_agg: bool,
-    blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
-    tiflash_in_isolation_read: bool,
-    session: Option<&dyn enforce::MppWarningSink>,
-) -> Vec<PhysicalPlan> {
-    if !prop.is_sort_item_empty() {
-        return Vec::new();
-    }
-    let report = enforce::push_down_reporter(session);
-    // Go `ShouldCheckTiFlashPushDown`: a TiFlash replica the session may read.
-    let can_push_down_to_mpp =
-        agg.base.has_tiflash() && tiflash_in_isolation_read && check_agg_can_push_mpp(agg, blacklist, &report);
-    if prop.task_tp == TaskType::Mpp && !can_push_down_to_mpp {
-        return Vec::new();
-    }
-    // lift the recursive check of canPushToCop(tiFlash)
-    let can_push_mpp = can_push_down_to_mpp && mpp_allowed;
-    if !can_push_mpp {
-        // Go keeps the message of the last hint.
-        let hint = if agg.prefer_agg_type & tidb_hint::PREFER_MPP_2_PHASE_AGG != 0 {
-            Some("MPP_2PHASE_AGG")
-        } else if agg.prefer_agg_type & tidb_hint::PREFER_MPP_1_PHASE_AGG != 0 {
-            Some("MPP_1PHASE_AGG")
-        } else {
-            None
-        };
-        if let (Some(hint), Some(session)) = (hint, session) {
-            session.set_hint_warning(&format!(
-                "The agg can not push down to the MPP side, the {hint}() hint is invalid"
-            ));
-        }
-    }
-    let task_types: &[TaskType] = if prop.is_flash_prop() {
-        &[TaskType::Mpp]
-    } else if prop.no_cop_push_down {
-        // Go `admitIndexJoinTypes` (base_physical_plan.go:412): with an
-        // index-join runtime prop the Mpp task type is dropped but CSR, CMR
-        // and Root are all still enumerated — getHashAggs RUNS for the
-        // index-join inner agg (nightly W52 ledger: three ctor burns per
-        // prop variant).
-        &[TaskType::Root]
-    } else {
-        &[
-            TaskType::CopSingleRead,
-            TaskType::CopMultiRead,
-            TaskType::Root,
-        ]
-    };
-    let mut hash_aggs = Vec::with_capacity(task_types.len() + 4);
-    for &tp in task_types {
-        // MPP candidates are built by `get_mpp_hash_aggs` below so the
-        // run-mode and TiFlash validity checks stay in one place.
-        if tp == TaskType::Mpp {
-            continue;
-        }
-        let child_prop = PhysicalProperty {
-            task_tp: tp,
-            expected_cnt: f64::MAX,
-            cte_producer_status: prop.cte_producer_status,
-            no_cop_push_down: prop.no_cop_push_down,
-            // mainly to fill indexJoinProp to childProp.
-            index_join_prop: admit_index_join_prop_for_agg(prop, agg),
-            ..PhysicalProperty::default()
-        };
-        let stats = agg
-            .base
-            .base
-            .stats_shared()
-            .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
-        let mut base =
-            BasePhysicalPlan::new(allocator, "HashAgg", agg.base.base.query_block_offset());
-        base.base.set_stats_shared(stats);
-        base.base.set_schema_shared(agg.base.base.schema_shared().cloned());
-        base.set_children_req_props(vec![Some(child_prop)]);
-        hash_aggs.push(PhysicalPlan::HashAgg(crate::PlanBox::new(PhysicalHashAgg {
-            base,
-            agg_funcs: agg.agg_funcs.clone(),
-            group_by_items: agg.group_by_items.clone(),
-            ..PhysicalHashAgg::default()
-        })));
-    }
-
-    // Go `getHashAggs` admits the TiFlash candidates only when the
-    // statement allows MPP, the logical subtree has a TiFlash replica, and
-    // every aggregate/group expression is accepted by the TiFlash pushdown
-    // contract.  Keep this gate before constructing candidates so a plan
-    // cannot become MPP merely because its parent asks for that task type.
-    if can_push_mpp && prop.index_join_prop.is_none() {
-        hash_aggs.extend(get_mpp_hash_aggs(
-            agg,
-            prop,
-            allocator,
-            skew_ratio,
-            enable_skew_distinct_agg,
-        ));
-    }
-    hash_aggs
-}
-
-/// Go `checkCanPushDownToMPP` plus the TiFlash half of
-/// `CheckAggCanPushCop`.  The caller has already established the TiFlash
-/// replica and MPP session gates.
-fn check_agg_can_push_mpp(
-    agg: &tidb_planner_core_operator_logicalop::LogicalAggregation,
-    blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
-    report: &dyn Fn(String),
-) -> bool {
-    crate::final_mode_agg::check_can_push_down_to_mpp(&agg.agg_funcs, &agg.group_by_items, blacklist, report)
-}
-
-fn get_mpp_hash_aggs(
-    agg: &tidb_planner_core_operator_logicalop::LogicalAggregation,
-    prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
-    enable_skew_distinct_agg: bool,
-) -> Vec<PhysicalPlan> {
-    let has_final_agg = agg
-        .agg_funcs
-        .first()
-        .is_some_and(|function| function.mode == tidb_expression_aggregation::AggFunctionMode::Final);
-    let contains_max_min_count = final_mode_agg::contains_max_min_count_agg(&agg.agg_funcs);
-    let stats = agg
-        .base
-        .base
-        .stats_shared()
-        .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
-    let mut result = Vec::new();
-    let build = |child_prop: PhysicalProperty,
-                 mode: AggMppRunMode,
-                 partition_cols: Vec<MppPartitionColumn>| {
-        let mut base =
-            BasePhysicalPlan::new(allocator, "HashAgg", agg.base.base.query_block_offset());
-        base.base.set_stats_shared(stats.clone());
-        base.base.set_schema_shared(agg.base.base.schema_shared().cloned());
-        base.set_children_req_props(vec![Some(child_prop)]);
-        let mut agg_funcs = agg.agg_funcs.clone();
-        if mode == AggMppRunMode::Mpp1Phase {
-            adjust_final_count_for_mpp(&mut agg_funcs);
-        }
-        PhysicalPlan::HashAgg(crate::PlanBox::new(PhysicalHashAgg {
-            base,
-            agg_funcs,
-            group_by_items: agg.group_by_items.clone(),
-            mpp_run_mode: mode,
-            mpp_partition_cols: partition_cols,
-            tiflash_pre_agg_mode: String::new(),
-        }))
-    };
-
-    // Go checks `validMppAgg` on the aggregates that run whole in TiFlash
-    // (1-phase and 2-phase) only; the `MppTiDB` and `MppScalar` candidates
-    // are appended as they are.
-    let mut push_candidate =
-        |child_prop: PhysicalProperty,
-         mode: AggMppRunMode,
-         partition_cols: Vec<MppPartitionColumn>| {
-            let candidate = build(child_prop, mode, partition_cols);
-            let valid = match (&candidate, mode) {
-                (
-                    PhysicalPlan::HashAgg(agg),
-                    AggMppRunMode::Mpp1Phase | AggMppRunMode::Mpp2Phase,
-                ) => valid_mpp_agg(&agg.agg_funcs),
-                _ => true,
-            };
-            if valid {
-                result.push(candidate);
-            }
-        };
-
-    let potential = agg.get_potential_partition_keys();
-    let partition_cols = match prop.mpp_partition_tp {
-        MppPartitionType::Any => potential.clone(),
-        MppPartitionType::Hash => {
-            let Some(matches) = prop.is_subset_of(&potential) else {
-                return Vec::new();
-            };
-            choose_partition_keys(&potential, &matches)
-        }
-        MppPartitionType::Broadcast
-        | MppPartitionType::SinglePartition
-        | MppPartitionType::Unknown(_) => return Vec::new(),
-    };
-    if !agg.group_by_items.is_empty() {
-        // Go's one-phase candidate requires a non-empty group partition.  A
-        // required hash property is carried to the child so the generic
-        // enforcer can add an exchange when the scan does not provide it.
-        if !partition_cols.is_empty() && !enable_skew_distinct_agg {
-            let child_prop = PhysicalProperty {
-                task_tp: TaskType::Mpp,
-                expected_cnt: f64::MAX,
-                mpp_partition_tp: MppPartitionType::Hash,
-                mpp_partition_cols: partition_cols.clone(),
-                can_add_enforcer: true,
-                cte_producer_status: prop.cte_producer_status,
-                no_cop_push_down: prop.no_cop_push_down,
-                ..PhysicalProperty::default()
-            };
-            push_candidate(child_prop, AggMppRunMode::Mpp1Phase, Vec::new());
-        }
-        // "Final agg and max_count/min_count can't be split into multi-stage
-        // aggregate, so exit early."
-        if has_final_agg || contains_max_min_count {
-            return result;
-        }
-
-        // Two-phase MPP aggregation leaves the child layout unconstrained;
-        // attachment inserts the hash exchange between partial and final.
-        let child_prop = PhysicalProperty {
-            task_tp: TaskType::Mpp,
-            expected_cnt: f64::MAX,
-            cte_producer_status: prop.cte_producer_status,
-            no_cop_push_down: prop.no_cop_push_down,
-            ..PhysicalProperty::default()
-        };
-        push_candidate(child_prop.clone(), AggMppRunMode::Mpp2Phase, partition_cols);
-        if prop.task_tp == TaskType::Root {
-            push_candidate(child_prop, AggMppRunMode::MppTiDB, Vec::new());
-        }
-    } else if !has_final_agg {
-        let child_prop = PhysicalProperty {
-            task_tp: TaskType::Mpp,
-            expected_cnt: f64::MAX,
-            cte_producer_status: prop.cte_producer_status,
-            no_cop_push_down: prop.no_cop_push_down,
-            ..PhysicalProperty::default()
-        };
-        let mode = if agg.has_distinct() || agg.has_order_by() || contains_max_min_count {
-            AggMppRunMode::MppScalar
-        } else {
-            AggMppRunMode::MppTiDB
-        };
-        push_candidate(child_prop, mode, Vec::new());
-    }
-
-    let preferred_mode = if agg.prefer_agg_type & tidb_hint::PREFER_MPP_1_PHASE_AGG != 0 {
-        Some(AggMppRunMode::Mpp1Phase)
-    } else if agg.prefer_agg_type & tidb_hint::PREFER_MPP_2_PHASE_AGG != 0 {
-        Some(AggMppRunMode::Mpp2Phase)
-    } else {
-        None
-    };
-    if let Some(preferred_mode) = preferred_mode {
-        result.retain(|plan| matches!(plan, PhysicalPlan::HashAgg(agg) if agg.mpp_run_mode == preferred_mode));
-    }
-    result
-}
-
-/// Go `finalAggAdjust` (`physical_hash_agg.go:133`): MPP one-phase final
-/// COUNT descriptors are represented as SUM because TiFlash's final mode
-/// consumes the partial count contract.
-fn adjust_final_count_for_mpp(agg_funcs: &mut [tidb_expression_aggregation::AggFuncDesc]) {
-    for function in agg_funcs {
-        if function.mode == tidb_expression_aggregation::AggFunctionMode::Final
-            && function.name() == tidb_expression_aggregation::names::COUNT
-        {
-            let return_type = function.base.ret_type.clone();
-            function.base.name = tidb_expression_aggregation::names::SUM.into();
-            function.has_distinct = false;
-            function.order_by_items.clear();
-            function.base.type_infer_4_final_count(&return_type);
-        }
-    }
-}
-
-/// Go `validMppAgg` (`physical_hash_agg.go:157`): TiFlash requires all
-/// aggregate descriptors in one physical operator to use either final/complete
-/// mode or a non-final mode, never a mixture.
-fn valid_mpp_agg(agg_funcs: &[tidb_expression_aggregation::AggFuncDesc]) -> bool {
-    let Some(first) = agg_funcs.first() else {
-        return false;
-    };
-    let first_is_final = matches!(
-        first.mode,
-        tidb_expression_aggregation::AggFunctionMode::Final
-            | tidb_expression_aggregation::AggFunctionMode::Complete
-    );
-    agg_funcs.iter().skip(1).all(|function| {
-        matches!(
-            function.mode,
-            tidb_expression_aggregation::AggFunctionMode::Final
-                | tidb_expression_aggregation::AggFunctionMode::Complete
-        ) == first_is_final
-    })
-}
-
-/// Go `physicalop.PhysicalStreamAgg` (planning slice): the order-riding
-/// aggregate.
-#[derive(Clone, Debug, Default)]
-pub struct PhysicalStreamAgg {
-    /// The shared physical base.
-    pub base: BasePhysicalPlan,
-    /// Go `AggFuncs`.
-    pub agg_funcs: tidb_hack::shared::SharedList<tidb_expression_aggregation::AggFuncDesc>,
-    /// Go `GroupByItems`.
-    pub group_by_items: tidb_hack::shared::SharedList<tidb_expr::expression::Expression>,
-}
-
-/// Go `getStreamAggs` (`physical_stream_agg.go:89`): stream aggregates ride
-/// a child order that COVERS the group-by columns. Go's gates, in order: an
-/// MPP (flash) property refuses; a mixed-direction property refuses; a
-/// Final-mode aggregate refuses; a group-by that is not all bare columns
-/// refuses ("group by a + b is not interested in any order"); then one
-/// candidate per possible child order that the required property prefixes,
-/// per task type — cop-single and root (a double read cannot promise the
-/// order, Go's own comment).
-///
-/// Narrowings by name: `admitIndexJoinProp`/`Types`, the
-/// distinct push-down gate (`AllowDistinctAggPushDown` defaults OFF, so a
-/// distinct aggregate is root-only), and the `STREAM_AGG`-hint enforced
-/// candidates (`getEnforcedStreamAggs`).
-#[must_use]
-pub fn get_stream_aggs(
-    agg: &tidb_planner_core_operator_logicalop::LogicalAggregation,
-    prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
-    prefer_agg_type: u32,
-    allow_distinct_agg_push_down: bool,
-    skip_scan_session: &dyn Fn() -> bool,
-) -> Option<Vec<PhysicalPlan>> {
-    // TODO: support CopTiFlash task type in stream agg
-    if prop.is_flash_prop() {
-        return None;
-    }
-    let (all, desc) = prop.all_same_order();
-    if !all {
-        return None;
-    }
-    if agg
-        .agg_funcs
-        .iter()
-        .any(|func| func.mode == tidb_expression_aggregation::AggFunctionMode::Final)
-    {
-        return None;
-    }
-    let group_by_cols = agg.get_group_by_cols();
-    // Go's column pruning removes constant group-by items WITHOUT a
-    // placeholder, so a group-less aggregate reaches this check with
-    // GroupByItems empty and enumerates StreamAgg (`count(1)` over a table
-    // scan plans StreamAgg, not HashAgg -- TPC-DS q41). The port keeps a
-    // `Constant(1)` placeholder; treating it as the group-less shape keeps
-    // the source check's meaning (the single-column group-bys still need
-    // one ordering column per item).
-    let group_less = group_by_cols.is_empty()
-        && agg
-            .group_by_items
-            .iter()
-            .all(|item| matches!(item, tidb_expr::expression::Expression::Constant(_)));
-    if !group_less && group_by_cols.len() != agg.group_by_items.len() {
-        return None;
-    }
-    let row_count = agg
-        .base
-        .base
-        .stats_info()
-        .map_or(1.0, |stats| stats.row_count());
-    let expected = if row_count > 0.0 {
-        (prop.expected_cnt * agg.input_count / row_count).max(prop.expected_cnt)
-    } else {
-        prop.expected_cnt
-    };
-    // Go (5d9691285f3): `!DisableSkipScan && HasOnlyFullGroupBy() &&
-    // GetEnableSkipScan()`, the switch read last because the getter records it
-    // as relevant to the plan.
-    let mut enable_skip_scan =
-        !group_by_cols.is_empty() && prop.index_join_prop.is_none() && skip_scan_session();
-    let (mut skip_target, mut skip_desc) = (None, false);
-    if enable_skip_scan {
-        (skip_target, skip_desc, enable_skip_scan) =
-            get_skip_scan_agg_requirement(&agg.agg_funcs, &group_by_cols, desc);
-    }
-    let mut stream_aggs = Vec::new();
-    let mut skip_scan_aggs = Vec::new();
-    for possible in &agg.possible_properties.orders {
-        if possible.len() < group_by_cols.len() {
-            continue;
-        }
-        let group_order = &possible[..group_by_cols.len()];
-        let child_sort: Vec<tidb_planner_property::SortItem> = group_order
-            .iter()
-            .map(|col| tidb_planner_property::SortItem::new(col.clone(), desc))
-            .collect();
-        let child_prop_probe = PhysicalProperty {
-            sort_items: child_sort.clone(),
-            ..PhysicalProperty::default()
-        };
-        if !prop.is_prefix(&child_prop_probe) {
-            continue;
-        }
-        // aggregation has a special case that it can be pushed down to TiKV which is indicated by the prop.NoCopPushDown
-        let task_types: &[TaskType] = if prop.no_cop_push_down {
-            &[TaskType::Root]
-        } else {
-            &[TaskType::CopSingleRead, TaskType::Root]
-        };
-        if agg.has_distinct() && allow_distinct_agg_push_down && !agg.distinct_args_meets_property() {
-            // if distinct agg push down is allowed, while the distinct args doesn't meet the required property, continue
-            // to next possible property check.
-            continue;
-        }
-        for &tp in task_types {
-            let child_prop = PhysicalProperty {
-                task_tp: tp,
-                expected_cnt: expected,
-                sort_items: child_sort.clone(),
-                no_cop_push_down: prop.no_cop_push_down,
-                index_join_prop: admit_index_join_prop_for_agg(prop, agg),
-                ..PhysicalProperty::default()
-            };
-            let make_stream_agg = |child: PhysicalProperty| {
-                let stats = agg
-                    .base
-                    .base
-                    .stats_shared()
-                    .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
-                let mut base =
-                    BasePhysicalPlan::new(allocator, "StreamAgg", agg.base.base.query_block_offset());
-                base.base.set_stats_shared(stats);
-                base.base.set_schema_shared(agg.base.base.schema_shared().cloned());
-                base.set_children_req_props(vec![Some(child)]);
-                PhysicalPlan::StreamAgg(crate::PlanBox::new(PhysicalStreamAgg {
-                    base,
-                    agg_funcs: agg.agg_funcs.clone(),
-                    group_by_items: agg.group_by_items.clone(),
-                }))
-            };
-            // Go 5d9691285f3: a second candidate asks its child for a skip
-            // scan over the grouping key, in the direction the aggregates need.
-            let skip_req = enable_skip_scan.then(|| {
-                let mut req = child_prop.clone();
-                req.sort_items = group_order
-                    .iter()
-                    .map(|col| tidb_planner_property::SortItem::new(col.clone(), skip_desc))
-                    .collect();
-                req
-            });
-            stream_aggs.push(make_stream_agg(child_prop));
-            if let Some(mut req) = skip_req {
-                if prop.is_prefix(&req) {
-                    req.skip_scan_info =
-                        Some(Box::new(tidb_planner_property::SkipScanInfo { target_col: skip_target.clone() }));
-                    skip_scan_aggs.push(make_stream_agg(req));
-                }
-            }
-        }
-    }
-    // Keep ordinary scans first when the costs tie.
-    stream_aggs.append(&mut skip_scan_aggs);
-    // Go appends `getEnforcedStreamAggs` when STREAM_AGG is present. The
-    // child's `CanAddEnforcer` is the essential difference: findBestTask may
-    // install the group-key Sort below the StreamAgg when no access path
-    // delivers that order naturally.
-    if prefer_agg_type & tidb_hint::PREFER_STREAM_AGG != 0
-        && prop.index_join_prop.is_none()
-    {
-        let child_sort = group_by_cols
-            .iter()
-            .map(|column| tidb_planner_property::SortItem::new(column.clone(), desc))
-            .collect::<Vec<_>>();
-        let child_prop_probe = PhysicalProperty {
-            sort_items: child_sort.clone(),
-            ..PhysicalProperty::default()
-        };
-        if prop.is_prefix(&child_prop_probe) {
-            for tp in [
-                TaskType::CopSingleRead,
-                TaskType::CopMultiRead,
-                TaskType::Root,
-            ] {
-                let child_prop = PhysicalProperty {
-                    task_tp: tp,
-                    expected_cnt: expected,
-                    sort_items: child_sort.clone(),
-                    can_add_enforcer: true,
-                    no_cop_push_down: prop.no_cop_push_down,
-                    index_join_prop: admit_index_join_prop_for_agg(prop, agg),
-                    ..PhysicalProperty::default()
-                };
-                let stats = agg
-                    .base
-                    .base
-                    .stats_shared()
-                    .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
-                let mut base = BasePhysicalPlan::init(
-                    allocator,
-                    "StreamAgg",
-                    agg.base.base.query_block_offset(),
-                    stats,
-                    vec![Some(child_prop)],
-                );
-                base.base.set_schema_shared(agg.base.base.schema_shared().cloned());
-                stream_aggs.push(PhysicalPlan::StreamAgg(crate::PlanBox::new(PhysicalStreamAgg {
-                    base,
-                    agg_funcs: agg.agg_funcs.clone(),
-                    group_by_items: agg.group_by_items.clone(),
-                })));
-            }
-        }
-    }
-    Some(stream_aggs)
-}
-
-/// Go `getSkipScanAggRequirement` (5d9691285f3): whether the aggregates can
-/// read one representative row per grouping prefix, and if so the target
-/// column after the prefix and the scan direction.
-///
-/// 1. Only MIN, MAX and FIRST_ROW, without DISTINCT or an aggregate ORDER BY.
-/// 2. Each over one non-virtual column.
-/// 3. All arguments outside GROUP BY refer to the same target column.
-/// 4. MIN and MAX on the target cannot be combined.
-/// 5. MIN and MAX on the target cannot use ENUM, SET or TIMESTAMP.
-/// 6. The scan matcher checks the grouping columns form a full-length
-///    leftmost key prefix.
-///
-/// With an index on `(a, b)`, `SELECT a, MIN(b) FROM t GROUP BY a` groups on
-/// `a`, targets `b` and needs an ascending scan. Aggregates on grouping
-/// columns take any representative row: `SELECT a, MIN(a) FROM t GROUP BY a`
-/// has no target and keeps `desc`.
-#[must_use]
-pub fn get_skip_scan_agg_requirement(
-    aggs: &[tidb_expression_aggregation::AggFuncDesc],
-    group_by: &[tidb_expr::column::Column],
-    mut desc: bool,
-) -> (Option<tidb_expr::column::Column>, bool, bool) {
-    use tidb_planner_core_operator_logicalop::aggregation::{AGG_FUNC_FIRST_ROW, AGG_FUNC_MAX, AGG_FUNC_MIN};
-    let mut target: Option<tidb_expr::column::Column> = None;
-    let (mut has_min, mut has_max) = (false, false);
-    for agg in aggs {
-        let name = agg.base.name.as_str();
-        if name != AGG_FUNC_MIN && name != AGG_FUNC_MAX && name != AGG_FUNC_FIRST_ROW {
-            return (None, false, false);
-        }
-        if agg.has_distinct || !agg.order_by_items.is_empty() || agg.base.args.len() != 1 {
-            return (None, false, false);
-        }
-        let Some(col) = agg.base.args[0].as_column() else {
-            return (None, false, false);
-        };
-        if col.virtual_expr.is_some() {
-            return (None, false, false);
-        }
-        if group_by.iter().any(|group| group.unique_id == col.unique_id) {
-            // Aggregates on grouping keys can use any representative row.
-            continue;
-        }
-        if target.as_ref().is_some_and(|target| target.unique_id != col.unique_id) {
-            return (None, false, false);
-        }
-        target = Some(col.clone());
-        if name != AGG_FUNC_FIRST_ROW {
-            // ENUM and SET extrema use name order; TIMESTAMP extrema can
-            // compare local times whose order differs from the UTC index
-            // order at DST transitions.
-            if col.ret_type.as_deref().is_some_and(|tp| {
-                matches!(
-                    tp.code(),
-                    tidb_datatype::FieldTypeCode::Enum
-                        | tidb_datatype::FieldTypeCode::Set
-                        | tidb_datatype::FieldTypeCode::Timestamp
-                )
-            }) {
-                return (None, false, false);
-            }
-            has_min |= name == AGG_FUNC_MIN;
-            has_max |= name == AGG_FUNC_MAX;
-        }
-    }
-    if has_min && has_max {
-        return (None, false, false);
-    }
-    if has_min || has_max {
-        desc = has_max;
-    }
-    (target, desc, true)
-}
-
-/// Go `physicalop.PhysicalWindow` (`physical_window.go:38`).
-#[derive(Clone, Debug, Default)]
-pub struct PhysicalWindow {
-    /// The shared physical base.
-    pub base: BasePhysicalPlan,
-    /// Go `WindowFuncDescs`, one per trailing schema column.
-    pub window_func_descs: Vec<tidb_expression_aggregation::WindowFuncDesc>,
-    /// Go `PartitionBy`.
-    pub partition_by: Vec<ColumnSortItem>,
-    /// Go `OrderBy`.
-    pub order_by: Vec<ColumnSortItem>,
-    /// Go `Frame`.
-    pub frame: Option<tidb_planner_core_operator_logicalop::window::WindowFrame>,
-    /// Go `StoreTp`: TiFlash for the window an MPP task runs.
-    pub store_tp: tidb_kv::store_type::StoreType,
-}
-
-/// Go `WindowFuncDesc.CanPushDownToTiFlash` (`window_func.go:145`).
-fn window_func_can_push_down_to_tiflash(
-    desc: &tidb_expression_aggregation::WindowFuncDesc,
-    blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
-    report: &dyn Fn(String),
-) -> bool {
-    tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
-        &desc.base.args,
-        tidb_kv::store_type::StoreType::TiFlash,
-        blacklist,
-        report,
-    ) && matches!(
-        desc.base.name.as_str(),
-        "row_number"
-            | "rank"
-            | "dense_rank"
-            | "lead"
-            | "lag"
-            | "first_value"
-            | "last_value"
-            | "sum"
-            | "count"
-            | "avg"
-            | "max"
-            | "min"
-    )
-}
-
-/// Go `tryToGetMppWindows` (`physical_window.go:340`).
-fn try_to_get_mpp_windows(
-    window: &tidb_planner_core_operator_logicalop::LogicalWindow,
-    prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
-    blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
-    warnings: Option<&dyn enforce::MppWarningSink>,
-) -> Vec<PhysicalPlan> {
-    use tidb_planner_property::MppPartitionType;
-    let raise = |message: &str| {
-        if let Some(sink) = warnings {
-            sink.raise_mpp_warning(format_args!("{message}"));
-        }
-    };
-    let report = enforce::push_down_reporter(warnings);
-    if !prop.is_sort_item_all_for_partition() {
-        return Vec::new();
-    }
-    if prop.task_tp != TaskType::Root && prop.task_tp != TaskType::Mpp {
-        return Vec::new();
-    }
-    if prop.mpp_partition_tp == MppPartitionType::Broadcast {
-        return Vec::new();
-    }
-    let mut all_supported = true;
-    for desc in &window.window_func_descs {
-        if !window_func_can_push_down_to_tiflash(desc, blacklist, &report) {
-            raise(&format!(
-                "MPP mode may be blocked because window function `{}` or its arguments are not supported now.",
-                desc.base.name
-            ));
-            all_supported = false;
-        } else if !tidb_expr::infer_pushdown::is_push_down_enabled(
-            blacklist,
-            &desc.base.name,
-            tidb_kv::store_type::StoreType::TiFlash,
-        ) {
-            raise(&format!(
-                "MPP mode may be blocked because window function `{}` is blocked by blacklist, check `table mysql.expr_pushdown_blacklist;` for more information.",
-                desc.base.name
-            ));
-            return Vec::new();
-        }
-    }
-    if !all_supported {
-        return Vec::new();
-    }
-    if let Some(frame) = window
-        .frame
-        .as_ref()
-        .filter(|frame| frame.frame_type == tidb_planner_core_operator_logicalop::window::FrameType::Ranges)
-    {
-        let bounds = [frame.start.as_ref(), frame.end.as_ref()];
-        let expr_ctx = enforce::get_expr_ctx(warnings);
-        let zone = expr_ctx.time_zone();
-        let pc = tidb_expr::expr_to_pb::PbConverter::new(expr_ctx, false, &zone);
-        for bound in bounds.into_iter().flatten() {
-            if let Err(error) = tidb_expr::expr_to_pb::expressions_to_pb_list(&pc, &bound.calc_funcs) {
-                raise(&format!(
-                    "MPP mode may be blocked because window function frame can't be pushed down, because {error}"
-                ));
-                return Vec::new();
-            }
-            if !tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
-                &bound.calc_funcs,
-                tidb_kv::store_type::StoreType::TiFlash,
-                blacklist,
-                &report,
-            ) {
-                raise("MPP mode may be blocked because window function frame can't be pushed down");
-                return Vec::new();
-            }
-        }
-        if !bounds
-            .into_iter()
-            .flatten()
-            .all(|bound| window.check_comparison_for_tiflash(bound))
-        {
-            raise("MPP mode may be blocked because window function frame can't be pushed down, because Duration vs Datetime is invalid comparison as TiFlash can't handle it so far.");
-            return Vec::new();
-        }
-    }
-
-    let by_items: Vec<tidb_planner_property::SortItem> = window
-        .partition_by
-        .iter()
-        .chain(&window.order_by)
-        .map(|item| tidb_planner_property::SortItem::new(item.col.clone(), item.desc))
-        .collect();
-    let mut child_prop = PhysicalProperty {
-        expected_cnt: f64::MAX,
-        can_add_enforcer: true,
-        sort_items: by_items.clone(),
-        task_tp: TaskType::Mpp,
-        sort_items_for_partition: by_items,
-        cte_producer_status: prop.cte_producer_status,
-        ..PhysicalProperty::default()
-    };
-    if !prop.is_prefix(&child_prop) {
-        return Vec::new();
-    }
-    if window.partition_by.is_empty() {
-        child_prop.mpp_partition_tp = MppPartitionType::SinglePartition;
-    } else {
-        // Go `LogicalWindow.GetPartitionKeys`.
-        let mut partition_cols: Vec<tidb_planner_property::MppPartitionColumn> = window
-            .partition_by
-            .iter()
-            .map(|item| tidb_planner_property::MppPartitionColumn::from_column(item.col.clone()))
-            .collect();
-        // Match the parent's required partition.
-        if prop.mpp_partition_tp == MppPartitionType::Hash {
-            match prop.is_subset_of(&partition_cols) {
-                Some(matches) if !matches.is_empty() => {
-                    partition_cols = tidb_planner_property::choose_partition_keys(&partition_cols, &matches);
-                }
-                _ => return Vec::new(),
-            }
-        }
-        child_prop.mpp_partition_tp = MppPartitionType::Hash;
-        child_prop.mpp_partition_cols = partition_cols;
-    }
-    if prop.mpp_partition_tp == MppPartitionType::SinglePartition
-        && child_prop.mpp_partition_tp != MppPartitionType::SinglePartition
-    {
-        return Vec::new();
-    }
-    vec![physical_window(
-        window,
-        prop,
-        allocator,
-        skew_ratio,
-        child_prop,
-        tidb_kv::store_type::StoreType::TiFlash,
-    )]
-}
-
-fn physical_window(
-    window: &tidb_planner_core_operator_logicalop::LogicalWindow,
-    prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
-    child_prop: PhysicalProperty,
-    store_tp: tidb_kv::store_type::StoreType,
-) -> PhysicalPlan {
-    let stats = window
-        .base
-        .base
-        .stats_shared()
-        .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
-    let mut base = BasePhysicalPlan::init(
-        allocator,
-        tidb_planner_core_operator_logicalop::LogicalWindow::TYPE,
-        window.base.base.query_block_offset(),
-        stats,
-        vec![Some(child_prop)],
-    );
-    base.base.set_schema_shared(window.base.base.schema_shared().cloned());
-    PhysicalPlan::Window(crate::PlanBox::new(PhysicalWindow {
-        base,
-        window_func_descs: window.window_func_descs.clone(),
-        partition_by: window.partition_by.clone(),
-        order_by: window.order_by.clone(),
-        frame: window.frame.clone(),
-        store_tp,
-    }))
-}
-
-/// Go `physicalop.ExhaustPhysicalPlans4LogicalWindow`
-/// (`physical_window.go:448`): the MPP windows when MPP may be used, then
-/// -- unless the parent needs an MPP task -- the TiDB-side window, which
-/// rides the `PartitionBy ++ OrderBy` child order and refuses when the
-/// required property is not a prefix of it.
-#[must_use]
-pub fn exhaust_physical_plans_4_logical_window(
-    window: &tidb_planner_core_operator_logicalop::LogicalWindow,
-    prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
-    mpp_allowed: bool,
-    blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
-    warnings: Option<&dyn enforce::MppWarningSink>,
-) -> Vec<PhysicalPlan> {
-    let mut windows = Vec::new();
-    if mpp_allowed && window.base.has_tiflash() {
-        windows.extend(try_to_get_mpp_windows(window, prop, allocator, skew_ratio, blacklist, warnings));
-    }
-    // A parent that needs an MPP task takes no TiDB window.
-    if prop.task_tp == TaskType::Mpp {
-        return windows;
-    }
-    let mut by_items = window.partition_by.clone();
-    by_items.extend(window.order_by.iter().cloned());
-    let child_prop = PhysicalProperty {
-        sort_items: by_items
-            .iter()
-            .map(|item| tidb_planner_property::SortItem::new(item.col.clone(), item.desc))
-            .collect(),
-        task_tp: TaskType::Root,
-        expected_cnt: f64::MAX,
-        can_add_enforcer: true,
-        cte_producer_status: prop.cte_producer_status,
-        no_cop_push_down: prop.no_cop_push_down,
-        ..PhysicalProperty::default()
-    };
-    if !prop.is_prefix(&child_prop) {
-        return windows;
-    }
-    windows.push(physical_window(
-        window,
-        prop,
-        allocator,
-        skew_ratio,
-        child_prop,
-        tidb_kv::store_type::StoreType::TiKv,
-    ));
-    windows
 }
 
 /// Which index-join operator an enumeration candidate builds (Go's

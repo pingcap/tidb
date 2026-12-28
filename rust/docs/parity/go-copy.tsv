@@ -265,10 +265,8 @@ idle	tidb-planner-core-operator-logicalop::materialized_schema	7
 idle	tidb-planner-core-operator-logicalop::resolve_grouping_func_args_in_group_by	27
 idle	tidb-planner-core-operator-logicalop::try_substitute_expr_with_grouping_set_col	12
 idle	tidb-planner-core-operator-physicalop::get_est_row_count_for_display	6
-idle	tidb-planner-core-operator-physicalop::get_hash_aggs	8
 idle	tidb-planner-core-operator-physicalop::get_plan_cost_ver1	51
 idle	tidb-planner-core-rule-util::is_col_from_inner_table	5
-idle	tidb-planner-property::all_cols_from_schema	8
 idle	tidb-planner-property::explain_partition_by	17
 idle	tidb-planner-property::get_all_possible_child_task_types	11
 idle	tidb-planner-property::new_physical_property	15
@@ -734,7 +732,7 @@ near	tidb-parser::parse_with_config_and_connection tidb-parser::parse_with_sql_m
 near	tidb-parser::reduce_in_list_with_single_literal tidb-parser::reduce_in_row_list_with_single_literal	80
 near	tidb-planner-core-joinorder::has_remaining_edges tidb-planner-core-joinorder::has_remaining_edges_in_subset	55
 near	tidb-planner-core-operator-logicalop::append_expr tidb-planner::append_expr	68	Go writes both: LogicalProjection.AppendExpr substitutes the child's columns, task.go's appendExpr adds a cast to a physical projection
-near	tidb-planner-core-operator-physicalop::find_best_task_4_logical_show tidb-planner-core-operator-physicalop::find_best_task_4_logical_show_ddl_jobs	77
+near	tidb-planner-core-operator-physicalop::find_best_task_4_logical_show tidb-planner-core-operator-physicalop::find_best_task_4_logical_show_ddl_jobs	76
 near	tidb-planner-core-operator-physicalop::to_pb tidb-planner-core-operator-physicalop::to_pb_v2	74
 near	tidb-planner-core-rule::range_columns_max_cmp tidb-planner-core-rule::range_columns_min_cmp	84
 near	tidb-planner-coretestsdk::mock_state_none_column_table tidb-planner-coretestsdk::mock_unsigned_table	104

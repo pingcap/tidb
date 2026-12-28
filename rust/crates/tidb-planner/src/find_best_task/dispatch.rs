@@ -54,12 +54,14 @@ use hashbrown::{HashMap, HashSet};
 
 use tidb_planner_core_operator_physicalop::enforce::enforce_property_in;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
-use tidb_planner_core_operator_physicalop::{self, PhysicalPlan};
+use tidb_planner_core_operator_physicalop::{self, ExhaustContext, PhysicalPlan};
 use tidb_planner_property::PhysicalProperty;
 use tidb_planner_core_base::{PlanError, PlanIdAllocator};
 use tidb_planner_core_operator_physicalop::task::Task;
 use tidb_planner_property::task_type::TaskType;
-use tidb_planner_cardinality::derive_stats::{ScaleByExpectCnt, StatsInfoScale};
+use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+
+use super::exhaust_physical_plans::exhaust_physical_plans;
 
 /// Go `getTaskPlanCost`'s pricing half: what a built task costs.
 ///
@@ -225,7 +227,7 @@ pub struct DispatchContext<'a> {
     /// Go SessionVars.OptPrefixIndexSingleScan.
     pub opt_prefix_index_single_scan: bool,
     /// Go `SessionVars.EnableSkipScan` (`tidb_opt_enable_skip_scan`), read
-    /// through [`Self::get_enable_skip_scan`] as Go's `GetEnableSkipScan`.
+    /// through [`ExhaustContext::get_enable_skip_scan`] as Go's `GetEnableSkipScan`.
     pub enable_skip_scan: bool,
     /// Go `SessionVars.SQLMode.HasOnlyFullGroupBy()`.
     pub only_full_group_by: bool,
@@ -270,7 +272,7 @@ pub struct DispatchContext<'a> {
     /// Aggregations and joins whose conflicting hints were already reset: Go
     /// clears `PreferAggType` / `PreferJoinType` on the first exhaust, so it
     /// warns once and nothing reads the hints afterwards.
-    hint_reset_plans: std::cell::RefCell<HashSet<i32>>,
+    hint_reset_plans: std::cell::RefCell<std::collections::BTreeSet<i32>>,
     /// Go `SessionVars.AllocPlanColumnID`: the column-id allocator the
     /// aggregate partial/final split draws fresh columns from. `None` keeps
     /// pre-split searches working; a search that can push aggregates sets it
@@ -279,12 +281,6 @@ pub struct DispatchContext<'a> {
 }
 
 impl<'a> DispatchContext<'a> {
-    /// Go's `PreferAggType = 0` / `PreferJoinType = 0` on the logical plan
-    /// `id`; true the first time.
-    pub(super) fn reset_hints(&self, id: i32) -> bool {
-        self.hint_reset_plans.borrow_mut().insert(id)
-    }
-
     /// Go `LogicalJoin.PreferJoinType`, 0 once a conflict reset it.
     pub(super) fn prefer_join_type(&self, join: &tidb_planner_core_operator_logicalop::LogicalJoin) -> u32 {
         if join.prefer_join_type == 0 || self.hint_reset_plans.borrow().contains(&join.base.base.id()) {
@@ -411,7 +407,7 @@ impl<'a> DispatchContext<'a> {
             task_key: Vec::with_capacity(64),
             part_infos: Vec::new(),
             forced_partial_order_paths: HashSet::new(),
-            hint_reset_plans: std::cell::RefCell::new(HashSet::new()),
+            hint_reset_plans: std::cell::RefCell::default(),
             column_ids: None,
         }
     }
@@ -494,6 +490,35 @@ impl<'a> DispatchContext<'a> {
             plan_cache_marker: self.plan_cache_marker.filter(|_| self.use_plan_cache),
             used_stats_recorder: self.used_stats_recorder,
             push_down_warning_sink: self.mpp_warning_sink.map(|sink| sink as _),
+        }
+    }
+
+    /// Go `LogicalPlan.ExtractFD()` under this statement's session.
+    pub(crate) fn extract_fd(&self, plan: &LogicalPlan) -> tidb_planner_property::FdSet {
+        let unit_test_ids = tidb_planner_core_base::ColumnIdAllocator::new();
+        plan.extract_fd(self.expression_evaluator.expr_ctx(), self.column_ids.unwrap_or(&unit_test_ids))
+    }
+
+    /// What the enumeration of physical operators reads of the statement.
+    pub(crate) fn exhaust_context(&self) -> ExhaustContext<'_> {
+        ExhaustContext {
+            allocator: self.allocator,
+            session: self.mpp_warning_sink,
+            blacklist: &self.expr_pushdown_blacklist,
+            hint_reset_plans: Some(&self.hint_reset_plans),
+            skew_ratio: self.skew_ratio,
+            mpp_allowed: self.mpp_allowed,
+            tiflash_in_isolation_read: self.tiflash_in_isolation_read,
+            allow_projection_push_down: self.allow_projection_push_down,
+            allow_distinct_agg_push_down: self.allow_distinct_agg_push_down,
+            enable_skew_distinct_agg: self.enable_skew_distinct_agg,
+            partial_ordered_index_for_topn: self.partial_ordered_index_for_topn,
+            disable_skip_scan: self.disable_skip_scan,
+            only_full_group_by: self.only_full_group_by,
+            enable_skip_scan: self.enable_skip_scan,
+            ordering_index_selectivity_ratio: self.ordering_index_selectivity_ratio,
+            disable_hash_join: self.disable_hash_join,
+            hash_join_concurrency: self.hash_join_concurrency,
         }
     }
 
@@ -819,14 +844,6 @@ impl<'a> DispatchContext<'a> {
         self
     }
 
-    /// Go `SessionVars.GetEnableSkipScan`: the switch, recorded as relevant
-    /// to the plan.
-    #[must_use]
-    pub fn get_enable_skip_scan(&self) -> bool {
-        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_SKIP_SCAN);
-        self.enable_skip_scan
-    }
-
     /// Installs the session state `findBestTask4LogicalDataSource` reads for
     /// a FOR UPDATE read.
     #[must_use]
@@ -927,939 +944,6 @@ fn task_key(key: &mut Vec<u8>, plan: &LogicalPlan, prop: &PhysicalProperty) {
     prop.write_hash_code(key);
 }
 
-/// Go `tryToEnumerateIndexJoin`'s warnings: "force hints like TIDB_INLJ > filter
-/// hints like NO_INDEX_JOIN".
-fn warn_conflicting_index_join_hints(
-    op: &tidb_planner_core_operator_logicalop::LogicalJoin,
-    sink: &dyn tidb_planner_core_operator_physicalop::enforce::MppWarningSink,
-) {
-    use tidb_hint::join_hint_flags as hint;
-    for (force, filter, message) in [
-        (
-            [hint::LEFT_AS_INLJ_INNER, hint::RIGHT_AS_INLJ_INNER],
-            hint::NO_INDEX_JOIN,
-            "Some INL_JOIN and NO_INDEX_JOIN hints conflict, NO_INDEX_JOIN may be ignored",
-        ),
-        (
-            [hint::LEFT_AS_INLHJ_INNER, hint::RIGHT_AS_INLHJ_INNER],
-            hint::NO_INDEX_HASH_JOIN,
-            "Some INL_HASH_JOIN and NO_INDEX_HASH_JOIN hints conflict, NO_INDEX_HASH_JOIN may be ignored",
-        ),
-        (
-            [hint::LEFT_AS_INLMJ_INNER, hint::RIGHT_AS_INLMJ_INNER],
-            hint::NO_INDEX_MERGE_JOIN,
-            "Some INL_MERGE_JOIN and NO_INDEX_MERGE_JOIN hints conflict, NO_INDEX_MERGE_JOIN may be ignored",
-        ),
-    ] {
-        if op.prefer_any(&force) && op.prefer_any(&[filter]) {
-            sink.set_hint_warning(message);
-        }
-    }
-}
-
-fn exhaust_physical_plans(
-    plan: &LogicalPlan,
-    prop: &PhysicalProperty,
-    ctx: &DispatchContext<'_>,
-) -> Result<(Vec<Vec<PhysicalPlan>>, bool), PlanError> {
-    // Go also returns hintWorksWithProp: candidates may exist while none
-    // satisfies the hint. The caller then retries with an enforced order.
-    let one = |plans: Vec<PhysicalPlan>| {
-        let slices = if plans.is_empty() {
-            Vec::new()
-        } else {
-            vec![plans]
-        };
-        (slices, true)
-    };
-    match plan {
-        LogicalPlan::Selection(op) => Ok(one(
-            tidb_planner_core_operator_physicalop::exhaust_physical_plans_4_logical_selection_with_mpp(
-                op,
-                prop,
-                ctx.allocator,
-                ctx.skew_ratio,
-                ctx.mpp_allowed,
-                &ctx.expr_pushdown_blacklist,
-                ctx.tiflash_in_isolation_read,
-                &tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink),
-            ),
-        )),
-        LogicalPlan::Projection(op) => Ok(one(
-            tidb_planner_core_operator_physicalop::exhaust_physical_plans_4_logical_projection_with_mpp(
-                op,
-                prop,
-                ctx.allocator,
-                ctx.skew_ratio,
-                ctx.allow_projection_push_down,
-                ctx.mpp_allowed,
-                &ctx.expr_pushdown_blacklist,
-                ctx.tiflash_in_isolation_read,
-                &tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink),
-            ),
-        )),
-        LogicalPlan::Sort(op) => Ok(one(tidb_planner_core_operator_physicalop::exhaust_physical_plans_4_logical_sort(
-            op,
-            prop,
-            ctx.allocator,
-            ctx.skew_ratio,
-        ))),
-        LogicalPlan::Limit(op) => Ok(one(tidb_planner_core_operator_physicalop::exhaust_physical_plans_4_logical_limit(
-            op,
-            prop,
-            ctx.allocator,
-            ctx.tiflash_in_isolation_read,
-            ctx.mpp_allowed,
-        ))),
-        // Go `ExhaustPhysicalPlans4LogicalUnionScan`: a TiFlash property cannot
-        // be met (the union scan is a root operator), and says so.
-        LogicalPlan::UnionScan(op) => {
-            if prop.is_flash_prop() {
-                if let Some(sink) = ctx.mpp_warning_sink {
-                    sink.raise_mpp_warning(
-                        format_args!("MPP mode may be blocked because operator `UnionScan` is not supported now."),
-                    );
-                }
-                return Ok((Vec::new(), true));
-            }
-            Ok(one(tidb_planner_core_operator_physicalop::exhaust_physical_plans_4_logical_union_scan(
-                op,
-                prop,
-                ctx.allocator,
-            )))
-        }
-        LogicalPlan::Lock(op) => Ok(one(tidb_planner_core_operator_physicalop::exhaust_physical_plans_4_logical_lock(
-            op,
-            prop,
-            ctx.allocator,
-            ctx.skew_ratio,
-        ))),
-        LogicalPlan::MaxOneRow(op) => {
-            if !prop.is_sort_item_empty() || prop.is_flash_prop() {
-                if let Some(sink) = ctx.mpp_warning_sink {
-                    sink.raise_mpp_warning(
-                        format_args!("MPP mode may be blocked because operator `MaxOneRow` is not supported now."),
-                    );
-                }
-            }
-            Ok(one(tidb_planner_core_operator_physicalop::exhaust_physical_plans_4_logical_max_one_row(
-                op,
-                prop,
-                ctx.allocator,
-            )))
-        }
-        LogicalPlan::UnionAll(op) => Ok(one(tidb_planner_core_operator_physicalop::exhaust_physical_plans_4_logical_union_all(
-            op,
-            prop,
-            ctx.allocator,
-            ctx.skew_ratio,
-            ctx.mpp_allowed,
-        ))),
-        LogicalPlan::PartitionUnionAll(op) => Ok(one(
-            tidb_planner_core_operator_physicalop::exhaust_physical_plans_4_logical_partition_union_all(
-                op,
-                prop,
-                ctx.allocator,
-                ctx.skew_ratio,
-                ctx.mpp_allowed,
-            ),
-        )),
-        LogicalPlan::Sequence(op) => Ok(one(tidb_planner_core_operator_physicalop::exhaust_physical_plans_4_logical_sequence(
-            op,
-            prop,
-            ctx.allocator,
-            ctx.mpp_allowed,
-        ))),
-        LogicalPlan::CTE(op) => Ok(one(tidb_planner_core_operator_physicalop::exhaust_physical_plans_4_logical_cte(
-            op,
-            prop,
-            ctx.allocator,
-        ))),
-        LogicalPlan::TopN(op) => {
-            // `ExhaustPhysicalPlans4LogicalTopN` (`physical_topn.go:55`):
-            // admitted only when the required order matches the by-items
-            // (`MatchItems`); TWO preference slices — the TopN operators
-            // and the LIMIT half. The TopN half needs the expression-borne
-            // push-down machinery (`getPhysTopN`/`CanExprsPushDown`) and
-            // refuses as an EMPTY slice here, named; the LIMIT half rides
-            // the keep-order paths (`getPhysLimits`).
-            if !tidb_planner_core_operator_physicalop::match_items(prop, &op.by_items) {
-                return Ok((Vec::new(), true));
-            }
-            // Go's two preference slices, in order: the TopN operators
-            // (`getPhysTopN`), then the LIMIT half (`getPhysLimits`).
-            let mut slices = Vec::with_capacity(2);
-            let topns = tidb_planner_core_operator_physicalop::get_phys_top_n(
-                op,
-                prop,
-                ctx.allocator,
-                ctx.mpp_allowed,
-                ctx.partial_ordered_index_for_topn,
-            );
-            if !topns.is_empty() {
-                slices.push(topns);
-            }
-            let limits = tidb_planner_core_operator_physicalop::get_phys_limits(op, prop, ctx.allocator);
-            if !limits.is_empty() {
-                slices.push(limits);
-            }
-            Ok((slices, true))
-        }
-        LogicalPlan::Expand(op) => Ok((
-            vec![tidb_planner_core_operator_physicalop::expand::exhaust(
-                op,
-                prop,
-                ctx.allocator,
-                ctx.skew_ratio,
-                ctx.mpp_allowed,
-            )],
-            prop.sort_items.is_empty(),
-        )),
-        LogicalPlan::Window(op) => Ok(one(tidb_planner_core_operator_physicalop::exhaust_physical_plans_4_logical_window(
-            op,
-            prop,
-            ctx.allocator,
-            ctx.skew_ratio,
-            ctx.mpp_allowed,
-            &ctx.expr_pushdown_blacklist,
-            ctx.mpp_warning_sink,
-        ))),
-        LogicalPlan::Aggregation(op) => {
-            // `ExhaustPhysicalPlans4LogicalAggregation`
-            // (`base_physical_agg.go:935`): Go enumerates HashAgg first and
-            // immediately returns it when HASH_AGG applies, then enumerates
-            // StreamAgg and immediately returns it when STREAM_AGG applies.
-            // With no applicable hint both families share one cost search in
-            // that same hash-then-stream order.
-            // Go `LogicalAggregation.ResetHintIfConflicted`.
-            let mut prefer_agg_type = op.prefer_agg_type;
-            let both = tidb_hint::PREFER_HASH_AGG
-                | tidb_hint::PREFER_STREAM_AGG;
-            if prefer_agg_type & both == both {
-                if ctx.reset_hints(op.base.base.id()) {
-                    if let Some(sink) = ctx.mpp_warning_sink {
-                        sink.set_hint_warning("Optimizer aggregation hints are conflicted");
-                    }
-                }
-                prefer_agg_type = 0;
-            }
-            let prefer_hash = prefer_agg_type & tidb_hint::PREFER_HASH_AGG != 0;
-            let prefer_stream =
-                prefer_agg_type & tidb_hint::PREFER_STREAM_AGG != 0;
-            let mut hash_aggs = tidb_planner_core_operator_physicalop::get_hash_aggs_with_mpp_options(
-                op,
-                prop,
-                ctx.allocator,
-                ctx.skew_ratio,
-                ctx.mpp_allowed,
-                ctx.enable_skew_distinct_agg,
-                &ctx.expr_pushdown_blacklist,
-                ctx.tiflash_in_isolation_read,
-                ctx.mpp_warning_sink,
-            );
-            if !hash_aggs.is_empty() && prefer_hash {
-                return Ok((vec![hash_aggs], true));
-            }
-            let stream_aggs = tidb_planner_core_operator_physicalop::get_stream_aggs(
-                op,
-                prop,
-                ctx.allocator,
-                ctx.skew_ratio,
-                prefer_agg_type,
-                ctx.allow_distinct_agg_push_down,
-                &|| !ctx.disable_skip_scan && ctx.only_full_group_by && ctx.get_enable_skip_scan(),
-            );
-            // Go's nil: a stream aggregation can not serve `prop` at all.
-            if stream_aggs.is_none() && prefer_stream && !prop.is_sort_item_empty() {
-                if let Some(sink) = ctx.mpp_warning_sink {
-                    sink.set_hint_warning("Optimizer Hint STREAM_AGG is inapplicable");
-                }
-            }
-            let stream_aggs = stream_aggs.unwrap_or_default();
-            if !stream_aggs.is_empty() && prefer_stream {
-                return Ok((vec![stream_aggs], true));
-            }
-            hash_aggs.extend(stream_aggs);
-            Ok((one(hash_aggs).0, !(prefer_hash || prefer_stream)))
-        }
-        LogicalPlan::Join(op) => {
-            use crate::find_best_task::JoinStrategy;
-            use tidb_hint::join_hint_flags;
-
-            // Go's MPP head runs before `getHashJoins`; a hint conflict
-            // clears the join's hints for everything after it.
-            let mut prefer_join_type = ctx.prefer_join_type(op);
-            let mpp_joins = match super::mpp_join::mpp_join_head(op, plan, prop, &mut prefer_join_type, ctx) {
-                super::mpp_join::MppJoinHead::Return(joins, hint_can_work) => return Ok((one(joins).0, hint_can_work)),
-                super::mpp_join::MppJoinHead::Continue(joins) => joins,
-            };
-            let unhinted;
-            let (op, plan) = if prefer_join_type == op.prefer_join_type {
-                (op, plan)
-            } else {
-                let mut cleared = op.clone();
-                cleared.prefer_join_type = prefer_join_type;
-                unhinted = LogicalPlan::Join(cleared);
-                let LogicalPlan::Join(cleared) = &unhinted else {
-                    unreachable!("just built a join");
-                };
-                (cleared, &unhinted)
-            };
-            let reduced = crate::find_best_task::project_one_join(op, plan)?;
-            let (left_columns, right_columns, is_null_eq, _) = op.get_join_keys();
-            let column = |columns: &[tidb_expr::column::Column], id: i64| {
-                columns
-                    .iter()
-                    .find(|column| column.unique_id == id)
-                    .cloned()
-            };
-            let mut joins = Vec::new();
-            // Go master (e510c50c933): neither a full outer join nor a
-            // null-aware join has a merge join; MERGE_JOIN is reported as
-            // inapplicable past the MPP early returns, before `getHashJoins`.
-            if (op.join_type == tidb_planner_core_base::LogicalJoinType::FullOuter || op.is_naaj())
-                && !(prop.index_join_prop.is_none() && prop.is_flash_prop())
-                && op.prefer_any(&[join_hint_flags::MERGE_JOIN])
-            {
-                if let Some(sink) = ctx.mpp_warning_sink {
-                    let tables = op.hint_info.as_ref().map(|hints| {
-                        hints.canonical.as_ref().map(|canonical| canonical.read().unwrap().sort_merge_join.clone())
-                    });
-                    let tables = tables.flatten().unwrap_or_default();
-                    sink.set_hint_warning(&format!(
-                        "Optimizer Hint {} or {} is inapplicable",
-                        tidb_hint::restore_2_join_hint("merge_join", &tables),
-                        tidb_hint::restore_2_join_hint("tidb_smj", &tables),
-                    ));
-                }
-            }
-            // Go `getHashJoins` resolves the hash-join hints (warning as it
-            // drops them) each time the join is enumerated under a property
-            // it reaches: past the MPP early returns, asking for no order.
-            let hash_hints = if prop.is_sort_item_empty() && !prop.is_flash_prop() {
-                let sink = ctx.mpp_warning_sink;
-                crate::find_best_task::resolve_hash_join_hints(
-                    &reduced,
-                    op.prefer_join_type,
-                    ctx.use_hash_join_v2,
-                    ctx.disable_hash_join,
-                    &mut |message| {
-                        if let Some(sink) = sink {
-                            sink.set_hint_warning(&message);
-                        }
-                    },
-                )
-            } else {
-                crate::find_best_task::HashJoinHints::default()
-            };
-            // Burn/construct hash candidates first (`getHashJoins` runs before
-            // `tryToEnumerateIndexJoin` in Go), then the merge/index family.
-            // Go `ShouldSkipHashJoin`, which `GetMergeJoin` reads whatever the
-            // required property.
-            let skip_hash_join =
-                op.prefer_any(&[join_hint_flags::NO_HASH_JOIN]) || ctx.disable_hash_join;
-            if reduced.no_merge
-                && reduced.force_merge
-                && prop.index_join_prop.is_none()
-                && !reduced.has_na_keys
-            {
-                if let Some(sink) = ctx.mpp_warning_sink {
-                    sink.set_hint_warning(
-                        "Some MERGE_JOIN and NO_MERGE_JOIN hints conflict, NO_MERGE_JOIN is ignored",
-                    );
-                }
-            }
-            // Go `enumerateIndexJoinByOuterIdx`'s ratio prune, per outer side:
-            // `buildRows` the outer child's rows, `avgInnerRowCnt` the
-            // equal-condition output per outer row. A forced index-join
-            // family hint keeps every index join (`hasForceIndexJoinFamilyHint`).
-            let force_index_join_family = op.prefer_any(&[
-                join_hint_flags::RIGHT_AS_INLJ_INNER,
-                join_hint_flags::RIGHT_AS_INLHJ_INNER,
-                join_hint_flags::RIGHT_AS_INLMJ_INNER,
-                join_hint_flags::LEFT_AS_INLJ_INNER,
-                join_hint_flags::LEFT_AS_INLHJ_INNER,
-                join_hint_flags::LEFT_AS_INLMJ_INNER,
-            ]);
-            let index_join_scan_ratio_pruned: [bool; 2] = std::array::from_fn(|outer_idx| {
-                if force_index_join_family {
-                    return false;
-                }
-                let build = plan.children().get(outer_idx).and_then(LogicalPlan::stats_info);
-                let probe = plan.children().get(1 - outer_idx).and_then(LogicalPlan::stats_info);
-                let build_rows =
-                    build.map_or(0.0, tidb_planner_property::stats_info::StatsInfo::row_count);
-                let avg_inner_row_count = if build_rows > 0.0 {
-                    op.equal_cond_out_cnt / build_rows
-                } else {
-                    0.0
-                };
-                crate::find_best_task::should_prune_index_join_by_scan_ratio(
-                    ctx.index_join_max_scan_rows_ratio,
-                    build_rows,
-                    avg_inner_row_count,
-                    build,
-                    probe,
-                )
-            });
-            // Go `GetMergeJoin`: "Extracting the join's FDs walks both
-            // children and, for a DataSource, every column and unique index of
-            // the table, which is costly for wide tables. ... compute them
-            // lazily, at most once per call."
-            let constant_cols = std::cell::OnceCell::new();
-            let get_constant_cols = || constant_cols.get_or_init(|| plan.extract_fd(ctx.expression_evaluator.expr_ctx()).constant_cols()).clone();
-            let all_join_candidates = crate::find_best_task::exhaust_join(
-                &reduced,
-                prop,
-                ctx.use_hash_join_v2,
-                (hash_hints.force_left, hash_hints.force_right),
-                skip_hash_join,
-                hash_hints.forced,
-                index_join_scan_ratio_pruned,
-                &get_constant_cols,
-            );
-            // A forced hash join or a preferred merge join returns before the
-            // index joins are enumerated.
-            if op.prefer_join_type != 0
-                && prop.index_join_prop.is_none()
-                && !prop.is_flash_prop()
-                && op.join_type != tidb_planner_core_base::LogicalJoinType::FullOuter
-                && !op.is_naaj()
-                && !all_join_candidates.iter().any(|candidate| match candidate.strategy {
-                    JoinStrategy::Hash(_) => hash_hints.forced,
-                    JoinStrategy::Merge { .. } => op.prefer_any(&[join_hint_flags::MERGE_JOIN]),
-                    JoinStrategy::Index { .. } => false,
-                })
-            {
-                if let Some(sink) = ctx.mpp_warning_sink {
-                    warn_conflicting_index_join_hints(op, sink);
-                }
-            }
-            let (hash_candidates, other_candidates): (Vec<_>, Vec<_>) = all_join_candidates
-                .into_iter()
-                .partition(|candidate| matches!(candidate.strategy, JoinStrategy::Hash(_)));
-            for candidate in hash_candidates.into_iter().chain(other_candidates.into_iter())
-            {
-                let strategy = candidate.strategy.clone();
-                // Go keeps an index join candidate of the unhinted side: force
-                // hints are applied after the children are optimized
-                // (`preferIndexJoinFamily`), so its inner task is still built.
-                let filtered = match &strategy {
-                    // Go: `if !forced && shouldSkipHashJoin && !p.IsNAAJ()
-                    // { return nil }`, after the hash joins were constructed
-                    // (ids spent): hash join is the only implementation of a
-                    // null-aware join (e510c50c933).
-                    JoinStrategy::Hash(_) => {
-                        if !hash_hints.forced && hash_hints.skip && !op.is_naaj() {
-                            let _ = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-                                ctx.allocator,
-                                op.base.base.tp(),
-                                op.base.base.query_block_offset(),
-                            );
-                            continue;
-                        }
-                        false
-                    }
-                    // NO_MERGE_JOIN was applied by `exhaust_join`.
-                    JoinStrategy::Merge { .. } => false,
-                    JoinStrategy::Index { kind, .. } => match kind {
-                        tidb_planner_core_operator_physicalop::IndexJoinKind::IndexJoin => {
-                            op.prefer_any(&[join_hint_flags::NO_INDEX_JOIN])
-                        }
-                        tidb_planner_core_operator_physicalop::IndexJoinKind::IndexHashJoin => {
-                            op.prefer_any(&[join_hint_flags::NO_INDEX_HASH_JOIN])
-                        }
-                    },
-                };
-                if filtered {
-                    // Go `handleFilterIndexJoinHints` drops an index join
-                    // AFTER `tryToEnumerateIndexJoin` constructed it.
-                    burn_index_join_candidate_ids(ctx, op, &strategy);
-                    continue;
-                }
-                if candidate.discarded {
-                    // Constructed, then dropped by the enumeration's early
-                    // return: only the plan id remains.
-                    let _ = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-                        ctx.allocator,
-                        op.base.base.tp(),
-                        op.base.base.query_block_offset(),
-                    );
-                    continue;
-                }
-                let mut child_props = candidate.child_props;
-                if matches!(&strategy, JoinStrategy::Merge { .. })
-                    && !child_props[0].can_add_enforcer
-                {
-                    // GetMergeJoin adjusts naturally ordered children; Go's
-                    // getEnforcedMergeJoin deliberately keeps unbounded inputs.
-                    let join_rows = op.base.base.stats_info().map_or(
-                        0.0, tidb_planner_property::stats_info::StatsInfo::row_count,
-                    );
-                    if prop.expected_cnt < join_rows {
-                        // Go master 8a7de761279: a semi/anti-semi join acts as
-                        // a filter on its outer side, so its ordered children
-                        // take the ordering penalty even when the parent (a
-                        // bare LIMIT) requires no order.
-                        let apply_ordering_penalty = !prop.is_sort_item_empty()
-                            || matches!(
-                                op.join_type,
-                                tidb_planner_core_base::LogicalJoinType::Semi
-                                    | tidb_planner_core_base::LogicalJoinType::AntiSemi
-                            );
-                        for (child_prop, child) in child_props.iter_mut().zip(plan.children()) {
-                            let child_rows = child.stats_info().map_or(
-                                0.0, tidb_planner_property::stats_info::StatsInfo::row_count,
-                            );
-                            child_prop.expected_cnt = calc_child_expected_cnt(
-                                prop.expected_cnt,
-                                apply_ordering_penalty,
-                                child_rows,
-                                join_rows,
-                                ctx.ordering_index_selectivity_ratio,
-                            );
-                        }
-                    }
-                }
-                if let JoinStrategy::Hash(shape) = &strategy {
-                    // Go `getHashJoin`'s `adjustStatsAndGetJoin`: a parent that
-                    // wants fewer rows than the join estimates asks the OUTER
-                    // child for the same fraction of its own rows.
-                    let join_rows = op.base.base.stats_info().map_or(
-                        0.0, tidb_planner_property::stats_info::StatsInfo::row_count,
-                    );
-                    if prop.expected_cnt < join_rows {
-                        let outer_rows = plan
-                            .children()
-                            .get(1 - shape.inner_idx)
-                            .and_then(LogicalPlan::stats_info)
-                            .map_or(0.0, tidb_planner_property::stats_info::StatsInfo::row_count);
-                        child_props[1 - shape.inner_idx].expected_cnt =
-                            outer_rows * (prop.expected_cnt / join_rows);
-                    }
-                }
-                if let JoinStrategy::Index {
-                    outer_idx,
-                    table_range_scan,
-                    ..
-                } = &strategy
-                {
-                    let inner_idx = 1 - *outer_idx;
-                    let (outer_join_keys, inner_join_keys) = if *outer_idx == 0 {
-                        (left_columns.clone(), right_columns.clone())
-                    } else {
-                        (right_columns.clone(), left_columns.clone())
-                    };
-                    let outer_rows = plan
-                        .children()
-                        .get(*outer_idx)
-                        .and_then(LogicalPlan::stats_info)
-                        .map_or(0.0, tidb_planner_property::stats_info::StatsInfo::row_count);
-                    // Go `enumerateIndexJoinByOuterIdx`: `avgInnerRowCnt =
-                    // p.EqualCondOutCnt / buildRows`. The equal-condition
-                    // output is what the per-outer-row probe sees; the join's
-                    // own profile is already scaled by every OTHER condition.
-                    let joined_rows = op.equal_cond_out_cnt;
-                    // Go `constructIndexJoin` (`exhaust_physical_plans.go`):
-                    // the outer side's expectation is
-                    // `CalcChildExpectedCnt(prop, outerRows, joinRows)`, i.e.
-                    // unbounded unless the join is asked for fewer rows than
-                    // it estimates, and scaled in proportion when it is. The
-                    // enumerator's placeholder handed the join's own
-                    // expectation to the outer scan, which (under a
-                    // MaxOneRow's expectation of 2 grown through a stream
-                    // aggregate) clipped an 800k-row scan to 64k rows and
-                    // let an IndexJoin underprice the hash join Go picks.
-                    let join_rows = op
-                        .base
-                        .base
-                        .stats_info()
-                        .map_or(0.0, tidb_planner_property::stats_info::StatsInfo::row_count);
-                    child_props[*outer_idx].expected_cnt = calc_child_expected_cnt(
-                        prop.expected_cnt,
-                        !prop.is_sort_item_empty(),
-                        outer_rows,
-                        join_rows,
-                        ctx.ordering_index_selectivity_ratio,
-                    );
-                    child_props[inner_idx].index_join_prop =
-                        Some(std::sync::Arc::new(tidb_planner_property::IndexJoinRuntimeProp {
-                            other_conditions: op.other_conditions.clone(),
-                            outer_join_keys,
-                            inner_join_keys,
-                            avg_inner_row_count: if outer_rows > 0.0 {
-                                joined_rows / outer_rows
-                            } else {
-                                0.0
-                            },
-                            table_range_scan: *table_range_scan,
-                        }));
-                }
-                // Go `constructIndexHashJoinStatic`: the embedded
-                // `PhysicalIndexJoin` is constructed first and then re-wrapped
-                // as an `IndexHashJoin` whose `Init` consumes another plan id
-                // without the traced constructor. Burn the embedded id so the
-                // ledger matches (R35: two ids per IHJ candidate).
-                if matches!(
-                    &strategy,
-                    JoinStrategy::Index {
-                        kind: tidb_planner_core_operator_physicalop::IndexJoinKind::IndexHashJoin,
-                        ..
-                    }
-                ) {
-                    let _embedded = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-                        ctx.allocator,
-                        "IndexJoin",
-                        op.base.base.query_block_offset(),
-                    );
-                }
-                let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-                    ctx.allocator,
-                    op.base.base.tp(),
-                    op.base.base.query_block_offset(),
-                );
-                // GO prices every join candidate with the parent's expected
-                // count folded in: GetMergeJoin/GetMergeJoin callers and the
-                // hash/index-join static constructors all Init with
-                // `statsInfo.ScaleByExpectCnt(vars, prop.ExpectedCnt)`
-                // (exhaust_physical_plans.go:223/340, physical_merge_join.go:62).
-                // Without the scaling an anti-semi join's ×0.8 logical stats
-                // stayed unscaled and the displayed rows diverged from GO's
-                // expectation-scaled ones (q78: 115203811.2 vs 144004764).
-                base.base.set_stats_shared(
-                    op.base
-                        .base
-                        .stats_shared()
-                        .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio)),
-                );
-                base.base.set_schema_shared(op.base.base.schema_shared().cloned());
-                base.set_children_req_props(child_props.into_iter().map(Some).collect());
-                let physical = match strategy {
-                    JoinStrategy::Hash(shape) => {
-                        PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalHashJoin {
-                            runtime_filter_list: Vec::new(),
-                            base: {
-                                let mut base = base;
-                                // Go's `Init` stores the physical join's own TP.
-                                base.base.set_tp("HashJoin");
-                                base
-                            },
-                            concurrency: ctx.hash_join_concurrency,
-                            join_type: op.join_type,
-                            inner_child_idx: shape.inner_idx,
-                            use_outer_to_build: shape.use_outer_to_build,
-                            left_join_keys: left_columns.clone(),
-                            right_join_keys: right_columns.clone(),
-                            is_null_eq: is_null_eq.clone(),
-                            equal_conditions: op.equal_conditions.clone(),
-                            na_equal_conditions: op.na_eq_conditions.clone(),
-                            left_conditions: op.left_conditions.clone(),
-                            right_conditions: op.right_conditions.clone(),
-                            other_conditions: op.other_conditions.clone(),
-                            default_values: op.default_values.clone(),
-                            store_tp: Default::default(),
-                            mpp_shuffle_join: false,
-                        }))
-                    }
-                    JoinStrategy::Merge {
-                        left_keys,
-                        right_keys,
-                        desc,
-                    } => {
-                        let Some(left_join_keys) = left_keys
-                            .into_iter()
-                            .map(|key| column(&left_columns, key.unique_id))
-                            .collect::<Option<Vec<_>>>()
-                        else {
-                            continue;
-                        };
-                        let Some(right_join_keys) = right_keys
-                            .into_iter()
-                            .map(|key| column(&right_columns, key.unique_id))
-                            .collect::<Option<Vec<_>>>()
-                        else {
-                            continue;
-                        };
-                        // Go `getEnforcedMergeJoin`: a keyless merge join (the
-                        // keys' collations conflict) evaluates its equal
-                        // conditions as other conditions.
-                        let mut other_conditions = op.other_conditions.clone();
-                        if left_join_keys.is_empty() {
-                            other_conditions.extend(
-                                op.equal_conditions
-                                    .iter()
-                                    .cloned()
-                                    .map(tidb_expr::expression::Expression::from),
-                            );
-                        }
-                        let mut merge_join = tidb_planner_core_operator_physicalop::PhysicalMergeJoin {
-                            base: {
-                                let mut base = base;
-                                // Go's `Init` stores the physical join's own TP.
-                                base.base.set_tp("MergeJoin");
-                                base
-                            },
-                            join_type: op.join_type,
-                            left_join_keys,
-                            right_join_keys,
-                            is_null_eq: Vec::new(),
-                            left_conditions: op.left_conditions.clone(),
-                            right_conditions: op.right_conditions.clone(),
-                            other_conditions,
-                            default_values: op.default_values.clone(),
-                            desc,
-                            compare_funcs: Vec::new(),
-                        };
-                        merge_join.init_compare_funcs();
-                        PhysicalPlan::MergeJoin(tidb_planner_core_operator_physicalop::PlanBox::new(merge_join))
-                    }
-                    JoinStrategy::Index {
-                        outer_idx,
-                        kind,
-                        keep_outer_order,
-                        ..
-                    } => {
-                        let (outer_join_keys, inner_join_keys) = if outer_idx == 0 {
-                            (left_columns.clone(), right_columns.clone())
-                        } else {
-                            (right_columns.clone(), left_columns.clone())
-                        };
-                        let physical_index_join = tidb_planner_core_operator_physicalop::PhysicalIndexJoin {
-                            base: {
-                                let mut base = base;
-                                // Go's `Init` stores the physical join's own TP.
-                                base.base.set_tp(match kind {
-                                    tidb_planner_core_operator_physicalop::IndexJoinKind::IndexJoin => "IndexJoin",
-                                    tidb_planner_core_operator_physicalop::IndexJoinKind::IndexHashJoin => "IndexHashJoin",
-                                });
-                                base
-                            },
-                            join_type: op.join_type,
-                            inner_child_idx: 1 - outer_idx,
-                            inner_access_table_id: None,
-                            inner_access_index_id: None,
-                            from_decorrelated_apply: op.from_decorrelated_apply && outer_idx == 0,
-                            left_join_keys: left_columns.clone(),
-                            right_join_keys: right_columns.clone(),
-                            outer_join_keys,
-                            inner_join_keys,
-                            is_null_eq: is_null_eq.clone(),
-                            left_conditions: op.left_conditions.clone(),
-                            right_conditions: op.right_conditions.clone(),
-                            other_conditions: op.other_conditions.clone(),
-                            default_values: op.default_values.clone(),
-                            outer_hash_keys: Vec::new(),
-                            inner_hash_keys: Vec::new(),
-                            equal_conditions: op.equal_conditions.clone(),
-                            ranges: tidb_ranger::types::Ranges::default(),
-                            key_off2_idx_off: Vec::new(),
-                            idx_col_lens: Vec::new(),
-                            compare_filters: None,
-                            range_rebuild: None,
-                        };
-                        // Go `constructIndexJoin` / `constructIndexHashJoin`.
-                        match kind {
-                            tidb_planner_core_operator_physicalop::IndexJoinKind::IndexJoin => {
-                                PhysicalPlan::IndexJoin(tidb_planner_core_operator_physicalop::PlanBox::new(physical_index_join))
-                            }
-                            tidb_planner_core_operator_physicalop::IndexJoinKind::IndexHashJoin => {
-                                PhysicalPlan::IndexHashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexHashJoin {
-                                    physical_index_join,
-                                    keep_outer_order,
-                                }))
-                            }
-                        }
-                    }
-                };
-                joins.push(physical);
-            }
-            // Go constructs the hash-join candidates BEFORE the index-join
-            // family (`getHashJoins` runs first in
-            // `exhaustPhysicalPlans4LogicalJoin`), so their plan ids are lower;
-            // the returned list still processes merge/index candidates first
-            // (`joins = append(joins, mergeJoins/indexJoins...)` then hash).
-            // Partition the constructed plans the same way: hashes burned
-            // first above, processing order non-hash first here.
-            let (hashes, others): (Vec<_>, Vec<_>) = joins
-                .into_iter()
-                .partition(|candidate| matches!(candidate, PhysicalPlan::HashJoin(_)));
-            if !reduced.has_na_keys && prop.index_join_prop.is_none() {
-                let mut only_index_hash_join = false;
-                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/MockOnlyEnableIndexHashJoinV2", |value| {
-                    only_index_hash_join = value.bool() && !ctx.in_restricted_sql;
-                });
-                if only_index_hash_join {
-                    let index_hash_joins = others
-                        .into_iter()
-                        .filter(|candidate| matches!(candidate, PhysicalPlan::IndexHashJoin(_)))
-                        .collect();
-                    return Ok(one(index_hash_joins));
-                }
-            }
-            // Go: the MPP joins first, then merge and index joins, then hash.
-            let mut joins = mpp_joins;
-            joins.extend(others);
-            joins.extend(hashes);
-            // Go returns a forced HashJoin/MergeJoin family immediately
-            // (`if forced && len(hashJoins) > 0`, then PreferMergeJoin).
-            // IndexJoin hints remain undecided until the inner task builds.
-            let tidb_hash_join = |candidate: &PhysicalPlan| {
-                matches!(candidate, PhysicalPlan::HashJoin(join)
-                    if join.store_tp != tidb_kv::store_type::StoreType::TiFlash)
-            };
-            for hash in [true, false] {
-                if joins.iter().any(|candidate| {
-                    if hash {
-                        hash_hints.forced && tidb_hash_join(candidate)
-                    } else {
-                        matches!(candidate, PhysicalPlan::MergeJoin(_))
-                            && logical_join_hint_applies(ctx, plan, candidate)
-                    }
-                }) {
-                    joins.retain(|candidate| {
-                        if hash {
-                            tidb_hash_join(candidate)
-                        } else {
-                            matches!(candidate, PhysicalPlan::MergeJoin(_))
-                        }
-                    });
-                    return Ok(one(joins));
-                }
-            }
-            Ok((one(joins).0, op.prefer_join_type == 0))
-        }
-        LogicalPlan::Apply(op) => {
-            // Go `exhaustPhysicalPlans4LogicalApply`: Apply can preserve only
-            // an order supplied by its OUTER child and never runs as MPP.
-            let outer_schema = plan
-                .children()
-                .first()
-                .and_then(LogicalPlan::schema)
-                .ok_or_else(|| PlanError::internal("LogicalApply has no outer schema"))?;
-            if prop.task_tp == TaskType::Mpp
-                || !prop.sort_items.iter().all(|item| {
-                    outer_schema
-                        .columns
-                        .iter()
-                        .any(|column| column.unique_id == item.col.unique_id)
-                })
-            {
-                if let Some(sink) = ctx.mpp_warning_sink {
-                    sink.raise_mpp_warning(
-                        format_args!("MPP mode may be blocked because operator `Apply` is not supported now."),
-                    );
-                }
-                return Ok((Vec::new(), true));
-            }
-
-            let outer_stats = plan.children().first().and_then(LogicalPlan::stats_info);
-            let outer_rows = outer_stats.map_or(0.0, tidb_planner_property::stats_info::StatsInfo::row_count);
-            let stats = op.base().base.stats_shared().cloned();
-            let apply_rows = stats
-                .as_deref()
-                .map_or(0.0, tidb_planner_property::stats_info::StatsInfo::row_count);
-            // Go only adjusts an Apply's outer requirement for ordered output.
-            // Reuse the same helper as index and natural merge joins.
-            let outer_expected_cnt = if prop.is_sort_item_empty() {
-                f64::MAX
-            } else {
-                calc_child_expected_cnt(
-                    prop.expected_cnt, true, outer_rows, apply_rows, ctx.ordering_index_selectivity_ratio,
-                )
-            };
-            let outer_prop = PhysicalProperty {
-                sort_items: prop.sort_items.clone(),
-                task_tp: TaskType::Root,
-                expected_cnt: outer_expected_cnt,
-                can_add_enforcer: false,
-                mpp_partition_cols: Vec::new(),
-                mpp_partition_tp: Default::default(),
-                sort_items_for_partition: Vec::new(),
-                cte_producer_status: prop.cte_producer_status,
-                vector_prop: Default::default(),
-                no_cop_push_down: true,
-                advisory_sort_items: Vec::new(),
-                index_join_prop: None,
-                partial_order_info: prop.partial_order_info.clone(),
-                skip_scan_info: None,
-            };
-            let inner_prop = PhysicalProperty {
-                cte_producer_status: prop.cte_producer_status,
-                no_cop_push_down: prop.no_cop_push_down,
-                ..PhysicalProperty::default()
-            };
-
-            // Cache hits reuse correlated keys across outer rows. Apply output
-            // may shrink (semi join) or multiply (LATERAL), so it is not the
-            // population whose NDV determines reuse.
-            let can_use_cache = outer_stats.is_some_and(|stats| {
-                if stats.row_count() == 0.0 || ctx.apply_cache_capacity <= 0 {
-                    return false;
-                }
-                let ids = op
-                    .cor_cols
-                    .iter()
-                    .map(|column| column.column.unique_id)
-                    .collect::<Vec<_>>();
-                let (ndv, _) = tidb_planner_cardinality::derive_stats::
-                    estimate_cols_ndv_with_matched_len_and_skew_ratio(
-                        &ids,
-                        stats,
-                        ctx.group_ndv_skew_ratio,
-                    );
-                1.0 - ndv / stats.row_count() > 0.1
-            });
-            let (left_join_keys, right_join_keys, is_null_eq, _) = op.join.get_join_keys();
-            // Go `GetHashJoin` builds the hash join the Apply embeds: one per
-            // index-join-pushed side with an index join prop, else one, and
-            // `PhysicalApply.Init` then draws a fresh id of its own.
-            let hash_joins_built = if prop.index_join_prop.is_some() { 2 } else { 1 };
-            for _ in 0..hash_joins_built {
-                ctx.allocator.alloc();
-            }
-            let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::init(
-                ctx.allocator,
-                tidb_planner_core_operator_logicalop::LogicalApply::TYPE,
-                op.base().base.query_block_offset(),
-                stats.map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio)),
-                vec![Some(outer_prop), Some(inner_prop)],
-            );
-            base.base.set_schema_shared(op.base().base.schema_shared().cloned());
-            let apply = tidb_planner_core_operator_physicalop::PhysicalApply {
-                hash_join: tidb_planner_core_operator_physicalop::PhysicalHashJoin {
-                    runtime_filter_list: Vec::new(),
-                    base,
-                    concurrency: ctx.hash_join_concurrency,
-                    join_type: op.join.join_type,
-                    inner_child_idx: 1,
-                    use_outer_to_build: false,
-                    left_join_keys,
-                    right_join_keys,
-                    is_null_eq,
-                    equal_conditions: op.join.equal_conditions.clone(),
-                    na_equal_conditions: op.join.na_eq_conditions.clone(),
-                    left_conditions: op.join.left_conditions.clone(),
-                    right_conditions: op.join.right_conditions.clone(),
-                    other_conditions: op.join.other_conditions.clone(),
-                    default_values: op.join.default_values.clone(),
-                    store_tp: Default::default(),
-                    mpp_shuffle_join: false,
-                },
-                can_use_cache,
-                concurrency: 0,
-                // Go sets `KeepOrder` in postOptimize `enableParallelApply`.
-                keep_order: false,
-                outer_schema: op.cor_cols.clone(),
-                no_decorrelate: op.no_decorrelate,
-            };
-            Ok(one(vec![PhysicalPlan::Apply(tidb_planner_core_operator_physicalop::PlanBox::new(apply))]))
-        }
-        other => Err(PlanError::internal(format!(
-            "exhaustPhysicalPlans over {} is not ported to the dispatcher",
-            other.tp()
-        ))),
-    }
-}
 
 /// Go `findBestTask` (`find_best_task.go:605`) over the enum world.
 pub fn find_best_task(
@@ -2102,25 +1186,6 @@ fn admits_index_join_inner_child_pattern(
         LogicalPlan::UnionScan(_) => true,
         _ => false,
     }
-}
-
-/// Go builds every index join candidate (`constructIndexJoinStatic` /
-/// `constructIndexHashJoinStatic`) before any hint drops it, so a dropped
-/// candidate has still spent its plan ids: one, plus the embedded
-/// `PhysicalIndexJoin` of an index hash join.
-fn burn_index_join_candidate_ids(
-    ctx: &DispatchContext<'_>,
-    join: &tidb_planner_core_operator_logicalop::LogicalJoin,
-    strategy: &crate::find_best_task::JoinStrategy,
-) {
-    let crate::find_best_task::JoinStrategy::Index { kind, .. } = strategy else {
-        return;
-    };
-    let query_block_offset = join.base.base.query_block_offset();
-    if matches!(kind, tidb_planner_core_operator_physicalop::IndexJoinKind::IndexHashJoin) {
-        let _ = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(ctx.allocator, "IndexJoin", query_block_offset);
-    }
-    let _ = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(ctx.allocator, join.base.base.tp(), query_block_offset);
 }
 
 /// Go `logicalop.CanSelfBeingPushedToCopImpl(lp, storeTp)` for the operators
@@ -3485,16 +2550,10 @@ fn enumerate_physical_plans_4_task(
         let mut normal_prefer_task = Task::invalid_task();
         let mut hint_task = Task::invalid_task();
         let mut state = EnumerateState::default();
-        // Only an MPP exchange reads the dependencies, so only an MPP
-        // property derives them.
         let fd = (add_enforcer
-            && prop.task_tp == TaskType::Mpp
             && !ops.is_empty()
-            && !plan.children().is_empty()
             && matches!(plan, LogicalPlan::Join(_) | LogicalPlan::Aggregation(_)))
-        .then(|| {
-            plan.extract_fd(tidb_planner_core_operator_physicalop::enforce::get_expr_ctx(ctx.mpp_warning_sink))
-        });
+        .then(|| ctx.extract_fd(plan));
         for pp in ops {
             let child_len = ge.map_or(plan.children().len(), |ge| ge.memo.ge(ge.ge).inputs_len());
             let child_tasks = if matches!(plan, LogicalPlan::Sequence(_)) {
@@ -6204,42 +5263,4 @@ mod tests {
         }));
         assert!(!admits_index_join_inner_child_pattern(&sort, &prop, true));
     }
-}
-
-/// Go `physicalop.CalcChildExpectedCnt` (`physical_utils.go`): what a join
-/// or apply asks of its outer child when the parent wants fewer rows than
-/// the operator estimates. Unbounded unless `prop.expected_cnt` is below the
-/// operator's own estimate (or, under an ordering requirement with
-/// `tidb_opt_ordering_index_selectivity_ratio` set, below the child's), then
-/// the child's rows scaled in the same proportion plus the ordered rows that
-/// must be read before the first match.
-fn calc_child_expected_cnt(
-    expected_cnt: f64,
-    apply_ordering_penalty: bool,
-    child_rows: f64,
-    estimated_rows: f64,
-    ordering_ratio: f64,
-) -> f64 {
-    // Go master 8a7de761279: the ordering penalty (`rowsToMeetFirst`) is the
-    // caller's choice, not only an ordered parent's.
-    let ordered = apply_ordering_penalty;
-    if ordered {
-        crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ORDERING_IDX_SEL_RATIO);
-    }
-    let ratio = if ordered { ordering_ratio } else { 0.0 };
-    if expected_cnt < estimated_rows
-        || (ordered
-            && ratio > 0.0
-            && child_rows > estimated_rows
-            && expected_cnt < child_rows
-            && estimated_rows > 0.0)
-    {
-        let rows_to_meet_first = if ordered && ratio > 0.0 {
-            ((child_rows - estimated_rows) * ratio).max(0.0)
-        } else {
-            0.0
-        };
-        return child_rows * (expected_cnt / estimated_rows) + rows_to_meet_first;
-    }
-    f64::MAX
 }

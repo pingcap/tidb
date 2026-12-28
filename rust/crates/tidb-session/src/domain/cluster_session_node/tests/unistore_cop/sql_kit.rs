@@ -288,11 +288,18 @@ impl SchemaDiffs {
 /// `=> ERR code message`; one without an answer line succeeds. A
 /// `=> NEXTGEN ` line gives the answer of Go's NextGen build where it is
 /// another one (`OK` for success). Timestamps in an error's text are not
-/// compared.
+/// compared. The statement `tiflash replica T` gives table T an available
+/// TiFlash replica, on a store with a mock TiFlash node.
 pub(super) fn replay_go_answers(recorded: &str, name: &str) {
-    let (stack, _users) = cop_backed_stack();
-    let mut tk = session(&stack, 910);
+    const TIFLASH_REPLICA: &str = "tiflash replica ";
     let mut lines = recorded.lines().skip_while(|line| line.strip_prefix("## ") != Some(name)).skip(1).peekable();
+    let mut section = lines.clone().take_while(|line| !line.starts_with("## "));
+    let stack = if section.any(|line| line.starts_with(TIFLASH_REPLICA)) {
+        super::tiflash_partition::tiflash_stack(1)
+    } else {
+        cop_backed_stack().0
+    };
+    let mut tk = session(&stack, 910);
     assert!(lines.peek().is_some(), "no section {name}");
     let mut differences = Vec::new();
     let mut previous = "";
@@ -300,6 +307,11 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
     diffs.next(&mut tk);
     diffs.ids.clear();
     while let Some(sql) = lines.next_if(|line| !line.starts_with("## ")) {
+        if let Some(table) = sql.strip_prefix(TIFLASH_REPLICA) {
+            rows(&mut tk, &format!("alter table {table} set tiflash replica 1"));
+            super::mpp_execution::replica_available(&stack, &mut tk, table);
+            continue;
+        }
         let mut expected = lines.next_if(|line| line.starts_with("=> ") && !line.starts_with("=> NEXTGEN ")).map(str::to_owned);
         if let Some(next_gen) = lines.next_if(|line| line.starts_with("=> NEXTGEN ")) {
             if tidb_config_kerneltype::is_next_gen() {

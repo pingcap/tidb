@@ -11,31 +11,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `exhaustPhysicalPlans4LogicalJoin`'s MPP head and `tryToGetMppHashJoin`
-//! (`pkg/planner/core/exhaust_physical_plans.go`): the TiFlash hash joins a
-//! join enumerates before its TiDB-side candidates.
+//! Go `tryToGetMppHashJoin` (`pkg/planner/core/exhaust_physical_plans.go`):
+//! the TiFlash hash joins a join enumerates before its TiDB-side candidates.
 
 use tidb_hint::join_hint_flags;
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_operator_logicalop::{LogicalJoin, LogicalPlan};
-use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalHashJoin, PhysicalPlan};
+use tidb_planner_core_operator_physicalop::{new_physical_hash_join, PhysicalHashJoin, PhysicalPlan, PlanBox};
 use tidb_planner_property::{
     choose_partition_keys, get_collate_id_by_name_for_partition, MppPartitionColumn, MppPartitionType,
     PhysicalProperty, TaskType,
 };
 
 use super::dispatch::DispatchContext;
-
-/// What the MPP head decides before the TiDB-side join candidates.
-pub(crate) enum MppJoinHead {
-    /// Go returns at once: a broadcast property, or a flash property after
-    /// the MPP joins (`return joins, true, nil`) or a blocked hint
-    /// (`return nil, false, nil`).
-    Return(Vec<PhysicalPlan>, bool),
-    /// The MPP joins lead the candidate list; the prefer-join type may have
-    /// been reset by a hint conflict.
-    Continue(Vec<PhysicalPlan>),
-}
 
 fn raise(ctx: &DispatchContext<'_>, message: &str) {
     if let Some(sink) = ctx.mpp_warning_sink {
@@ -50,14 +38,14 @@ fn hint_warning(ctx: &DispatchContext<'_>, message: &str) {
 }
 
 /// Go `hasMPPJoinHints`.
-const fn has_mpp_join_hints(prefer: u32) -> bool {
+pub(super) const fn has_mpp_join_hints(prefer: u32) -> bool {
     prefer & join_hint_flags::BC_JOIN > 0 || prefer & join_hint_flags::SHUFFLE_JOIN > 0
 }
 
 /// Go `isJoinHintSupportedInMPPMode`: TiFlash runs hash joins only, so a
 /// join method hint other than the hash-join family and the MPP hints is
 /// unsupported.
-const fn is_join_hint_supported_in_mpp_mode(prefer: u32) -> bool {
+pub(super) const fn is_join_hint_supported_in_mpp_mode(prefer: u32) -> bool {
     if prefer == 0 {
         return true;
     }
@@ -68,62 +56,6 @@ const fn is_join_hint_supported_in_mpp_mode(prefer: u32) -> bool {
         ^ join_hint_flags::LEFT_AS_HJ_PROBE
         ^ join_hint_flags::RIGHT_AS_HJ_PROBE;
     (prefer & !hash_join_family & !mpp_mask).count_ones() < 1
-}
-
-/// Go `exhaustPhysicalPlans4LogicalJoin` up to `getHashJoins`.
-/// `prefer_join_type` is the join's hint set, which a conflict clears.
-pub(crate) fn mpp_join_head(
-    op: &LogicalJoin,
-    plan: &LogicalPlan,
-    prop: &PhysicalProperty,
-    prefer_join_type: &mut u32,
-    ctx: &DispatchContext<'_>,
-) -> MppJoinHead {
-    if !is_join_hint_supported_in_mpp_mode(*prefer_join_type) {
-        if has_mpp_join_hints(*prefer_join_type) {
-            hint_warning(
-                ctx,
-                "The MPP join hints are in conflict, and you can only specify join method hints that are currently supported by MPP mode now",
-            );
-            ctx.reset_hints(op.base.base.id());
-            *prefer_join_type = 0;
-        } else {
-            raise(
-                ctx,
-                "MPP mode may be blocked because you have used hint to specify a join algorithm which is not supported by mpp now.",
-            );
-            if prop.is_flash_prop() {
-                return MppJoinHead::Return(Vec::new(), false);
-            }
-        }
-    }
-    if prop.mpp_partition_tp == MppPartitionType::Broadcast {
-        return MppJoinHead::Return(Vec::new(), false);
-    }
-    let mut joins = Vec::new();
-    if prop.index_join_prop.is_none() {
-        if can_try_mpp_join_for_join(plan, ctx) {
-            if has_mpp_join_hints(*prefer_join_type) {
-                // Both shapes; the attachment picks the hinted one.
-                joins.extend(try_to_get_mpp_hash_join(op, plan, prop, true, *prefer_join_type, ctx));
-                joins.extend(try_to_get_mpp_hash_join(op, plan, prop, false, *prefer_join_type, ctx));
-            } else {
-                let use_bcj = prefer_mpp_bcj(op, plan, ctx);
-                joins.extend(try_to_get_mpp_hash_join(op, plan, prop, use_bcj, *prefer_join_type, ctx));
-            }
-        } else {
-            // One warning: with both hints Go reports the broadcast one.
-            if *prefer_join_type & join_hint_flags::BC_JOIN > 0 {
-                hint_warning(ctx, "The join can not push down to the MPP side, the broadcast_join() hint is invalid");
-            } else if *prefer_join_type & join_hint_flags::SHUFFLE_JOIN > 0 {
-                hint_warning(ctx, "The join can not push down to the MPP side, the shuffle_join() hint is invalid");
-            }
-        }
-        if prop.is_flash_prop() {
-            return MppJoinHead::Return(joins, true);
-        }
-    }
-    MppJoinHead::Continue(joins)
 }
 
 /// Go `canTryMPPJoinForJoin`: both sides reach TiFlash and TiFlash is an
@@ -252,7 +184,7 @@ fn calc_hash_exchange_size_by_child(
 
 /// Go `preferMppBCJ`: if we can use mpp broadcast join, that's our first
 /// choice.
-fn prefer_mpp_bcj(op: &LogicalJoin, plan: &LogicalPlan, ctx: &DispatchContext<'_>) -> bool {
+pub(super) fn prefer_mpp_bcj(op: &LogicalJoin, plan: &LogicalPlan, ctx: &DispatchContext<'_>) -> bool {
     if op.join_type == LogicalJoinType::FullOuter {
         return false;
     }
@@ -352,7 +284,7 @@ fn potential_partition_keys(op: &LogicalJoin) -> (Vec<MppPartitionColumn>, Vec<M
 }
 
 /// Go `tryToGetMppHashJoin`.
-fn try_to_get_mpp_hash_join(
+pub(super) fn try_to_get_mpp_hash_join(
     op: &LogicalJoin,
     plan: &LogicalPlan,
     prop: &PhysicalProperty,
@@ -517,11 +449,11 @@ fn try_to_get_mpp_hash_join(
         cte_producer_status: prop.cte_producer_status,
         ..PhysicalProperty::default()
     };
-    let mut children_props: [Option<PhysicalProperty>; 2] = [None, None];
+    let mut children_props: [PhysicalProperty; 2] = Default::default();
     let (mut left_keys, mut right_keys) = potential_partition_keys(op);
     if use_bcj {
         children_props[preferred_build_index] =
-            Some(mpp_prop(MppPartitionType::Broadcast, Vec::new(), f64::MAX, true));
+            mpp_prop(MppPartitionType::Broadcast, Vec::new(), f64::MAX, true);
         let join_rows = op.base.base.stats_info().map_or(0.0, tidb_planner_property::stats_info::StatsInfo::row_count);
         let mut expected_cnt = f64::MAX;
         if prop.expected_cnt < join_rows {
@@ -532,7 +464,7 @@ fn try_to_get_mpp_hash_join(
                 .map_or(0.0, tidb_planner_property::stats_info::StatsInfo::row_count)
                 * scale;
         }
-        children_props[1 - preferred_build_index] = Some(if prop.mpp_partition_tp == MppPartitionType::Hash {
+        children_props[1 - preferred_build_index] = if prop.mpp_partition_tp == MppPartitionType::Hash {
             let hash_keys = if preferred_build_index == 1 { &left_keys } else { &right_keys };
             if prop.is_subset_of(hash_keys).is_none_or(|matches| matches.is_empty()) {
                 return Vec::new();
@@ -540,7 +472,7 @@ fn try_to_get_mpp_hash_join(
             mpp_prop(MppPartitionType::Hash, prop.mpp_partition_cols.clone(), expected_cnt, false)
         } else {
             mpp_prop(MppPartitionType::Any, Vec::new(), expected_cnt, false)
-        });
+        };
     } else {
         if prop.mpp_partition_tp == MppPartitionType::Hash {
             // Go: both sides of a full outer join are NULL-padded at random,
@@ -564,35 +496,23 @@ fn try_to_get_mpp_hash_join(
             left_keys = choose_partition_keys(&left_keys, &matches);
             right_keys = choose_partition_keys(&right_keys, &matches);
         }
-        children_props[0] = Some(mpp_prop(MppPartitionType::Hash, left_keys, f64::MAX, true));
-        children_props[1] = Some(mpp_prop(MppPartitionType::Hash, right_keys, f64::MAX, true));
+        children_props[0] = mpp_prop(MppPartitionType::Hash, left_keys, f64::MAX, true);
+        children_props[1] = mpp_prop(MppPartitionType::Hash, right_keys, f64::MAX, true);
     }
 
-    let (left_join_keys, right_join_keys, is_null_eq, _) = op.get_join_keys();
-    // Go `PhysicalHashJoin.Init` stores the physical join's own TP.
-    let mut base = BasePhysicalPlan::new(ctx.allocator, "HashJoin", op.base.base.query_block_offset());
-    // An MPP join's cost is heavy; a limit above cannot stop it in time, so
-    // the count is not scaled.
-    base.base.set_stats_shared(op.base.base.stats_shared().cloned());
-    base.base.set_schema_shared(op.base.base.schema_shared().cloned());
-    base.set_children_req_props(children_props.into_iter().collect());
-    vec![PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalHashJoin {
-        runtime_filter_list: Vec::new(),
-        base,
+    // Mpp Join has quite heavy cost. Even limit might not suspend it in time, so we don't scale the count.
+    let hash_join = new_physical_hash_join(
+        op,
+        preferred_build_index,
+        false,
+        op.base.base.stats_shared().cloned(),
+        children_props,
+        &ctx.exhaust_context(),
+    );
+    vec![PhysicalPlan::HashJoin(PlanBox::new(PhysicalHashJoin {
         concurrency: ctx.mpp_join.tiflash_concurrency_factor as usize,
-        join_type: op.join_type,
-        inner_child_idx: preferred_build_index,
-        use_outer_to_build: false,
-        left_join_keys,
-        right_join_keys,
-        is_null_eq,
-        equal_conditions: op.equal_conditions.clone(),
-        na_equal_conditions: op.na_eq_conditions.clone(),
-        left_conditions: op.left_conditions.clone(),
-        right_conditions: op.right_conditions.clone(),
-        other_conditions: op.other_conditions.clone(),
-        default_values: op.default_values.clone(),
         store_tp: tidb_kv::store_type::StoreType::TiFlash,
         mpp_shuffle_join: !use_bcj,
+        ..hash_join
     }))]
 }

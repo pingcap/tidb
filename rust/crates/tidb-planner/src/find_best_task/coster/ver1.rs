@@ -600,7 +600,7 @@ impl Ver2Coster {
     }
 
     /// Go `cardinality.EstimateFullJoinRowCount(sctx, false, ...)` over two
-    /// join children and their keys (no null-aware keys).
+    /// join children and their keys.
     fn full_join_row_count(
         &self,
         left: &PhysicalPlan,
@@ -614,10 +614,7 @@ impl Ver2Coster {
         };
         let skew = self.session.group_ndv_skew_ratio;
         let estimate = tidb_planner_cardinality::join::join_key_estimate;
-        // Go `GetNAJoinKeys`: the columns of each null-aware condition.
-        let na_keys = |side: usize| -> Vec<tidb_expr::column::Column> {
-            na_conditions.iter().filter_map(|condition| condition.get_args()[side].as_column().cloned()).collect()
-        };
+        let (left_na_keys, right_na_keys) = tidb_planner_core_operator_logicalop::join::get_na_join_keys(na_conditions);
         tidb_planner_cardinality::join::estimate_full_join_row_count(
             &tidb_planner_cardinality::join::FullJoinRowCountInput {
                 left_row_count: left_stats.row_count(),
@@ -625,8 +622,8 @@ impl Ver2Coster {
                 is_cartesian: false,
                 left_join_keys: estimate(left_keys, left_stats, skew),
                 right_join_keys: estimate(right_keys, right_stats, skew),
-                left_non_equi_keys: estimate(&na_keys(0), left_stats, skew),
-                right_non_equi_keys: estimate(&na_keys(1), right_stats, skew),
+                left_non_equi_keys: estimate(&left_na_keys, left_stats, skew),
+                right_non_equi_keys: estimate(&right_na_keys, right_stats, skew),
                 join_reorder_threshold: self.session.join_reorder_threshold,
             },
         )

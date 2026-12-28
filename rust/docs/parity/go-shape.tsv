@@ -83,13 +83,11 @@ long	tidb-planner-core-operator-physicalop::build_final_mode_aggregation_of	214
 long	tidb-planner-core-operator-physicalop::build_index_look_up_task	162
 long	tidb-planner-core-operator-physicalop::clone_shallow	454
 long	tidb-planner-core-operator-physicalop::convert_expanded_to_root_task	250
-long	tidb-planner-core-operator-physicalop::get_stream_aggs	169
 long	tidb-planner-core-operator-physicalop::go_node_memory_usage	195
 long	tidb-planner::build_fast_point_physical_plan	255
 long	tidb-planner::build_multi_update_dml_source	292
 long	tidb-planner::build_select_body	325
-long	tidb-planner::enumerate_physical_plans_4_task	170
-long	tidb-planner::exhaust_physical_plans	773
+long	tidb-planner::enumerate_physical_plans_4_task	166
 long	tidb-planner::extract_join_group	250
 long	tidb-planner::flatten_plan_children	163
 long	tidb-planner::lower_scalar_subqueries_below	326
@@ -154,9 +152,7 @@ merged	tidb-infoschema-issyncer::apply_schema_diff	12
 merged	tidb-planner::apply_table_index_hints	5
 merged	tidb-planner::build_fast_point_physical_plan	4
 merged	tidb-planner::build_physical_index_look_up_reader	5
-merged	tidb-planner::exhaust_physical_plans	9
 merged	tidb-planner::physical_explain_operator	5
-merged	tidb-planner::price_uncached	4
 merged	tidb-planner::rewrite_leaf_compound	6
 merged	tidb-planner::try_point_get	4
 merged	tidb-server::cluster_session_stack	5

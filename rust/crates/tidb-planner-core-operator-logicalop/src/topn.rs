@@ -82,6 +82,21 @@ impl LogicalTopN {
         &self.partition_by
     }
 
+    /// The `LogicalTopN{…}.Init(…)` Go pushes into a child: a plan of its own
+    /// (with its own plan id) that keeps `count` rows after `offset`.
+    #[must_use]
+    pub fn new_for_child(&self, count: u64, offset: u64, allocator: &tidb_planner_core_base::PlanIdAllocator) -> Self {
+        let base = BaseLogicalPlan::new(allocator, Self::TYPE, self.base.base.query_block_offset());
+        Self {
+            base,
+            by_items: self.by_items.clone(),
+            partition_by: Vec::new(),
+            offset,
+            count,
+            prefer_limit_to_cop: self.prefer_limit_to_cop,
+        }
+    }
+
     /// Go `LogicalTopN.IsLimit()` (`logical_top_n.go:194`): a TopN with no
     /// order is a plain limit.
     #[must_use]

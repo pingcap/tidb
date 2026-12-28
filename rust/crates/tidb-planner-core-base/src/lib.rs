@@ -430,11 +430,17 @@ impl BasePlan {
         PLAN_SIZE + self.tp.len() as i64
     }
 
+    /// Go's `Init` of a plan that embeds this finished one: a new type and a
+    /// new id.
+    pub fn init_as(&mut self, allocator: &PlanIdAllocator, tp: impl Into<tidb_ast::Name>) {
+        self.tp = tp.into();
+        self.id = allocator.alloc();
+    }
+
     /// Go `Plan.ReAlloc4Cascades(tp)`: new type, new id, dropped stats; the
     /// context and query block stay.
     pub fn realloc_for_cascades(&mut self, allocator: &PlanIdAllocator, tp: impl Into<tidb_ast::Name>) {
-        self.tp = tp.into();
-        self.id = allocator.alloc();
+        self.init_as(allocator, tp);
         self.stats = None;
     }
 }

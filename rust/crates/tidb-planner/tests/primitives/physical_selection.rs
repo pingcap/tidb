@@ -19,7 +19,7 @@ use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expr::{constant::Constant, expression::Expression};
 use tidb_planner_property::PhysicalProperty;
 use tidb_planner_core_base::PlanIdAllocator;
-use tidb_planner_core_operator_physicalop::{exhaust_physical_plans_4_logical_selection, PhysicalPlan};
+use tidb_planner_core_operator_physicalop::{exhaust_physical_plans_4_logical_selection, ExhaustContext, PhysicalPlan};
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalSelection};
 
 #[test]
@@ -39,7 +39,7 @@ fn logical_selection_enumerates_the_wired_physical_operator() {
     };
 
     let candidates =
-        exhaust_physical_plans_4_logical_selection(&logical, &property, &allocator, 1.0);
+        exhaust_physical_plans_4_logical_selection(&logical, &property, &ExhaustContext::new(&allocator));
     let [PhysicalPlan::Selection(selection)] = candidates.as_slice() else {
         panic!("Go's Selection enumeration must return one wired Selection")
     };
@@ -58,12 +58,7 @@ fn physical_selection_carries_go_fine_grained_shuffle_metadata_directly() {
         BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0),
         Vec::new(),
     );
-    let mut candidates = exhaust_physical_plans_4_logical_selection(
-        &logical,
-        &PhysicalProperty::default(),
-        &allocator,
-        1.0,
-    );
+    let mut candidates = exhaust_physical_plans_4_logical_selection(&logical, &PhysicalProperty::default(), &ExhaustContext::new(&allocator));
     let PhysicalPlan::Selection(selection) = &mut candidates[0] else {
         unreachable!()
     };

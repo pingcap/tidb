@@ -49,7 +49,6 @@ use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
 
 use crate::schema_producer;
-use crate::topn::LogicalTopN;
 use crate::BaseLogicalPlan;
 use tidb_planner_core_base::PossiblePropertiesInfo;
 use tidb_planner_property::stats_info::StatsInfo;
@@ -152,32 +151,6 @@ impl LogicalUnionAll {
         child_schema_len: usize,
     ) -> bool {
         self_schema_len < child_schema_len
-    }
-
-    /// Go `LogicalUnionAll.PushDownTopN(topN)`'s per-child TopN
-    /// (`logical_union_all.go:159`): a copy that keeps `count + offset` rows
-    /// and NO offset of its own.
-    ///
-    /// The offset is folded into the count because each branch must supply
-    /// enough rows for the union's own offset to be applied ONCE, above.
-    #[must_use]
-    pub fn push_down_topn_for_child(
-        topn: &LogicalTopN,
-        allocator: &tidb_planner_core_base::PlanIdAllocator,
-    ) -> LogicalTopN {
-        let base = BaseLogicalPlan::new(
-            allocator,
-            LogicalTopN::TYPE,
-            topn.base.base.query_block_offset(),
-        );
-        LogicalTopN {
-            base,
-            by_items: topn.by_items.clone(),
-            partition_by: Vec::new(),
-            offset: 0,
-            count: topn.count + topn.offset,
-            prefer_limit_to_cop: topn.prefer_limit_to_cop,
-        }
     }
 
     /// Go `LogicalUnionAll.DeriveStats(childStats, selfSchema, _, reloads)`

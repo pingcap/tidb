@@ -9,11 +9,13 @@ import (
 	"testing"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	parsertypes "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/session"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
 )
 
@@ -105,6 +107,10 @@ func (d *diffs) next(t *testing.T, store kv.Storage) string {
 	return "=> ROWS " + strings.Join(out, ";")
 }
 
+// tiflashReplica starts the statement that gives a table an available TiFlash
+// replica; a section with one runs on a store with a mock TiFlash node.
+const tiflashReplica = "tiflash replica "
+
 func TestRecord(t *testing.T) {
 	// A real server sets this from deprecate-integer-display-length (default true) in setGlobalVars.
 	if os.Getenv("LOOSE_WIDTH") == "" {
@@ -117,7 +123,11 @@ func TestRecord(t *testing.T) {
 	for _, sec := range strings.Split("\n"+strings.TrimSpace(string(b)), "\n## ")[1:] {
 		lines := strings.Split(sec, "\n")
 		t.Run(lines[0], func(t *testing.T) {
-			store := testkit.CreateMockStore(t)
+			opts := []mockstore.MockTiKVStoreOption{}
+			if strings.Contains(sec, "\n"+tiflashReplica) {
+				opts = append(opts, mockstore.WithMockTiFlash(1))
+			}
+			store := testkit.CreateMockStore(t, opts...)
 			tk := testkit.NewTestKit(t, store)
 			tk.MustExec("use test")
 			fmt.Println("REC ## " + lines[0])
@@ -128,6 +138,10 @@ func TestRecord(t *testing.T) {
 				fmt.Println("REC " + sql)
 				if sql == "schema diffs" {
 					fmt.Println("REC " + seen.next(t, store))
+					continue
+				}
+				if table, ok := strings.CutPrefix(sql, tiflashReplica); ok {
+					testkit.SetTiFlashReplica(t, domain.GetDomain(tk.Session()), "test", table)
 					continue
 				}
 				if a := answer(tk, sql); a != "" {

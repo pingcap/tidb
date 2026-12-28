@@ -5348,7 +5348,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // "delay the only-full-group-by-check in create view statement to
         // later query."
         if !self.is_create_view && self.new_only_full_group_by_check && self.only_full_group_by {
-            projection_group_check::check(self.ctx, &mut projection, fields, order_by_range)?;
+            projection_group_check::check(self.ctx, self.column_ids, &mut projection, fields, order_by_range)?;
         }
         Ok((LogicalPlan::Projection(Box::new(projection)), exprs))
     }
@@ -5494,7 +5494,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .set_schema(Some(Schema::new(projection_columns)));
         projection.base.base.set_output_names(projection_names);
         if !self.is_create_view && self.new_only_full_group_by_check && self.only_full_group_by {
-            projection_group_check::check(self.ctx, &mut projection, fields, None)?;
+            projection_group_check::check(self.ctx, self.column_ids, &mut projection, fields, None)?;
         }
         Ok((LogicalPlan::Projection(Box::new(projection)), exprs))
     }
