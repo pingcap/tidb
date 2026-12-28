@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
@@ -69,16 +70,24 @@ var (
 
 func TestLastQueryInfoRedactsMaskedErrors(t *testing.T) {
 	const fixtureValue = "private-fixture"
+	const redactedConversion = "Truncated incorrect INTEGER value: '?'"
 	ctx := context.Background()
 	conversionErr := types.ErrTruncatedWrongVal.GenWithStackByArgs("INTEGER", fixtureValue)
+	annotatedErr := errors.Annotate(table.ErrColumnCantNull.GenWithStackByArgs("c"), fixtureValue)
 	for _, tc := range []struct {
-		name   string
-		err    error
-		masked bool
+		name    string
+		err     error
+		wantMsg string
+		masked  bool
 	}{
-		{name: "ordinary statement", err: conversionErr},
-		{name: "protected statement", err: conversionErr, masked: true},
-		{name: "protected statement with joined errors", err: errors.Join(conversionErr, fmt.Errorf("another %s", fixtureValue)), masked: true},
+		{name: "ordinary statement", err: conversionErr, wantMsg: conversionErr.Error()},
+		{name: "protected statement", err: conversionErr, wantMsg: redactedConversion, masked: true},
+		{
+			name:    "protected statement with joined errors",
+			err:     errors.Join(errors.Join(conversionErr), annotatedErr, fmt.Errorf("another %s", fixtureValue)),
+			wantMsg: redactedConversion,
+			masked:  true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sctx := mock.NewContextDeprecated()
@@ -91,10 +100,10 @@ func TestLastQueryInfoRedactsMaskedErrors(t *testing.T) {
 			info, err := vars.GetSessionOrGlobalSystemVar(ctx, vardef.TiDBLastQueryInfo)
 			require.NoError(t, err)
 			require.Contains(t, info, `"error":`)
+			require.Contains(t, vars.LastQueryInfo.ErrMsg, tc.wantMsg)
 			if tc.masked {
+				require.Contains(t, vars.LastQueryInfo.ErrMsg, ":1292]")
 				require.NotContains(t, info, fixtureValue)
-			} else {
-				require.Contains(t, info, fixtureValue)
 			}
 		})
 	}
@@ -112,16 +121,24 @@ func (s *traceStatementObserver) ExecuteStmt(context.Context, ast.StmtNode) (sql
 
 func TestTraceChildMaskingAndAuditClassification(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		internal bool
+		name               string
+		internal           bool
+		restrictedAtFetch  bool
+		inTraceStmtAtFetch bool
 	}{
 		{name: "user TRACE"},
-		{name: "internal TRACE", internal: true},
+		{name: "internal TRACE", internal: true, restrictedAtFetch: true},
+		{name: "internal TRACE drained after session flags were restored", internal: true},
+		{name: "internal TRACE drained in another TRACE", internal: true, restrictedAtFetch: true, inTraceStmtAtFetch: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sctx := mock.NewContextDeprecated()
 			vars := sctx.GetSessionVars()
 			vars.InRestrictedSQL = tc.internal
+			b := &executorBuilder{sctx: sctx}
+			trace := b.buildTrace(&plannercore.Trace{StmtNode: &ast.SelectStmt{}}).(*TraceExec)
+			vars.InRestrictedSQL = tc.restrictedAtFetch
+			vars.InTraceStmt = tc.inTraceStmtAtFetch
 			called := false
 			se := &traceStatementObserver{
 				Context: sctx,
@@ -131,11 +148,10 @@ func TestTraceChildMaskingAndAuditClassification(t *testing.T) {
 					require.Equal(t, tc.internal, vars.SkipMaskingPolicy())
 				},
 			}
-			trace := &TraceExec{BaseExecutor: exec.NewBaseExecutor(sctx, nil, 0), stmtNode: &ast.SelectStmt{}}
 			trace.executeChild(context.Background(), se)
 			require.True(t, called)
-			require.Equal(t, tc.internal, vars.InRestrictedSQL)
-			require.False(t, vars.InTraceStmt)
+			require.Equal(t, tc.restrictedAtFetch, vars.InRestrictedSQL)
+			require.Equal(t, tc.inTraceStmtAtFetch, vars.InTraceStmt)
 		})
 	}
 }

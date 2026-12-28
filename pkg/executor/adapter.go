@@ -2032,9 +2032,26 @@ func (a *ExecStmt) recordLastQueryInfo(err error, statementRUTotal float64) {
 			RUV2Consumption: statementRUTotal,
 		}
 		if err != nil {
-			sessVars.LastQueryInfo.ErrMsg = sessVars.StmtCtx.RedactExecError(err).Error()
+			sessVars.LastQueryInfo.ErrMsg = lastQueryErrorMessage(sessVars.StmtCtx, err)
 		}
 	}
+}
+
+func lastQueryErrorMessage(sc *stmtctx.StatementContext, err error) string {
+	if !sc.RedactDiagnostics {
+		return err.Error()
+	}
+	err = errors.Cause(err)
+	// A record set joins its errors, so redact each cause to retain its SQL code.
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := joined.Unwrap()
+		messages := make([]string, 0, len(errs))
+		for _, cause := range errs {
+			messages = append(messages, lastQueryErrorMessage(sc, cause))
+		}
+		return strings.Join(messages, "\n")
+	}
+	return sc.RedactExecError(err).Error()
 }
 
 func (a *ExecStmt) checkPlanReplayerCapture(txnTS uint64) {

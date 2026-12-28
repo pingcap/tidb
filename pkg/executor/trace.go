@@ -64,6 +64,9 @@ type TraceExec struct {
 	builder *executorBuilder
 	format  string
 
+	// TRACE can be drained after ExecuteInternal has restored the session flags.
+	internal bool
+
 	// optimizerTrace indicates 'trace plan statement'
 	optimizerTrace       bool
 	optimizerTraceTarget string
@@ -158,7 +161,7 @@ func (e *TraceExec) executeChild(ctx context.Context, se sqlexec.SQLExecutor) {
 	origin, originInTraceStmt := vars.InRestrictedSQL, vars.InTraceStmt
 	vars.InRestrictedSQL = true
 	// The traced statement belongs to the user unless TRACE itself is internal.
-	vars.InTraceStmt = !origin
+	vars.InTraceStmt = !e.internal
 	defer func() {
 		vars.InRestrictedSQL = origin
 		vars.InTraceStmt = originInTraceStmt
