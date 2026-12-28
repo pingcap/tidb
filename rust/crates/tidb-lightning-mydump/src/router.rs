@@ -54,6 +54,29 @@ pub enum Compression {
     Snappy,
 }
 
+/// Both are ints in Go, and are stored as ints in a subtask's JSON.
+macro_rules! stored_as_int {
+    ($type:ident: $($variant:ident),+) => {
+        impl serde::Serialize for $type {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_i32(*self as i32)
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $type {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let stored = i32::deserialize(deserializer)?;
+                [$(Self::$variant),+]
+                    .into_iter()
+                    .find(|value| *value as i32 == stored)
+                    .ok_or_else(|| serde::de::Error::custom(format!("no {} {stored}", stringify!($type))))
+            }
+        }
+    };
+}
+stored_as_int!(SourceType: Ignore, SchemaSchema, TableSchema, SQL, CSV, Parquet, ViewSchema);
+stored_as_int!(Compression: None, GZ, LZ4, ZStd, XZ, LZO, Snappy);
+
 /// Go `ParseCompressionOnFileExtension`.
 pub fn parse_compression_on_file_extension(filename: &str) -> Compression {
     let base = filename.rsplit('/').next().unwrap_or(filename);

@@ -183,16 +183,6 @@ fn is_valid_name(name: &str, max_len: usize) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-/// Go `config.OpLevel.FromStringValue`.
-fn parse_op_level(text: &str) -> Option<PostOpLevel> {
-    match text.to_ascii_lowercase().as_str() {
-        "off" | "false" => Some(PostOpLevel::Off),
-        "required" | "true" => Some(PostOpLevel::Required),
-        "optional" => Some(PostOpLevel::Optional),
-        _ => None,
-    }
-}
-
 /// `option`'s string when `accept` admits it.
 fn string_that(option: &LoadDataOption, accept: impl Fn(&str) -> bool) -> Result<String, DriverError> {
     as_string(option).ok().filter(|value| accept(value)).ok_or_else(|| invalid(&option.name))
@@ -305,7 +295,7 @@ impl Plan {
             self.max_write_speed = byte_size_from(option, 0)?;
         }
         if let Some(option) = find("checksum_table") {
-            self.checksum = parse_op_level(&as_string(option)?).ok_or_else(|| invalid(&option.name))?;
+            self.checksum = PostOpLevel::from_string_value(&as_string(option)?).map_err(|_| invalid(&option.name))?;
         }
         if let Some(option) = find("on_duplicate_key") {
             let mode = as_string(option)?.to_ascii_lowercase();

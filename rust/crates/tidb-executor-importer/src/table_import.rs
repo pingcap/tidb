@@ -17,7 +17,7 @@ use tidb_ingestor_ingestctrl::local::{Backend, Ingestor};
 use tidb_lightning_backend::{ClosedEngine, EngineConfig, EngineManager, OpenedEngine, TableInfo};
 use tidb_lightning_backend_encode::{EncodingConfig, SessionOptions};
 use tidb_lightning_backend_kv::PanickingAllocators;
-use tidb_lightning_mydump::{Compression, Parser, SourceFileMeta, SourceType};
+use tidb_lightning_mydump::{Parser, SourceFileMeta};
 
 use tidb_lightning_verification::KvGroupChecksum;
 use tidb_log::{Field, Logger, Value};
@@ -744,35 +744,14 @@ pub fn post_process(
     result
 }
 
-fn source_type_of(t: i32) -> SourceType {
-    match t {
-        x if x == SourceType::SQL as i32 => SourceType::SQL,
-        x if x == SourceType::CSV as i32 => SourceType::CSV,
-        x if x == SourceType::Parquet as i32 => SourceType::Parquet,
-        _ => SourceType::Ignore,
-    }
-}
-
-fn compression_of(c: i32) -> Compression {
-    match c {
-        1 => Compression::GZ,
-        2 => Compression::LZ4,
-        3 => Compression::ZStd,
-        4 => Compression::XZ,
-        5 => Compression::LZO,
-        6 => Compression::Snappy,
-        _ => Compression::None,
-    }
-}
-
 impl Chunk {
     /// Go `toSourceFileMeta`.
     #[must_use]
     pub fn to_source_file_meta(&self) -> SourceFileMeta {
         SourceFileMeta {
             path: self.path.clone(),
-            r#type: source_type_of(self.r#type),
-            compression: compression_of(self.compression),
+            r#type: self.r#type,
+            compression: self.compression,
             file_size: self.file_size,
             parquet_meta: self.parquet_meta.clone(),
             ..SourceFileMeta::default()
@@ -890,8 +869,8 @@ impl LoadDataController {
                 end_offset: region.chunk.end_offset,
                 prev_row_id_max: region.chunk.prev_row_id_max,
                 row_id_max: region.chunk.row_id_max,
-                r#type: region.file_meta.r#type as i32,
-                compression: region.file_meta.compression as i32,
+                r#type: region.file_meta.r#type,
+                compression: region.file_meta.compression,
                 timestamp,
                 parquet_meta: region.file_meta.parquet_meta.clone(),
             });

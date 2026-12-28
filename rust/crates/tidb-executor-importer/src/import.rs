@@ -717,6 +717,7 @@ impl Plan {
             format,
             restrictive: tidb_mysql::SqlMode(session.sql_mode).has_strict_mode(),
             field_null_def: vec!["\\N".to_owned()],
+            // Go `newDefaultLineFieldsInfo`.
             fields_terminated_by: ",".to_owned(),
             fields_enclosed_by: "\"".to_owned(),
             fields_escaped_by: "\\".to_owned(),

@@ -46,10 +46,10 @@ pub struct Chunk {
     /// Go `RowIDMax`.
     #[serde(rename = "RowIDMax")]
     pub row_id_max: i64,
-    /// Go `Type`, a `mydump.SourceType`.
-    pub r#type: i32,
-    /// Go `Compression`, a `mydump.Compression`.
-    pub compression: i32,
+    /// Go `Type`.
+    pub r#type: tidb_lightning_mydump::SourceType,
+    /// Go `Compression`.
+    pub compression: tidb_lightning_mydump::Compression,
     /// Go `Timestamp`.
     pub timestamp: i64,
     /// Go `ParquetMeta`.
@@ -66,7 +66,7 @@ impl Chunk {
     /// Go `GetSize`: a Parquet chunk's size is its file's.
     #[must_use]
     pub fn get_size(&self) -> i64 {
-        if self.r#type == tidb_lightning_mydump::SourceType::Parquet as i32 {
+        if self.r#type == tidb_lightning_mydump::SourceType::Parquet {
             return self.file_size;
         }
         self.end_offset - self.offset
