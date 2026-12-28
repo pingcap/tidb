@@ -2362,9 +2362,11 @@ func exhaustPhysicalPlans4LogicalJoin(super base.LogicalPlan, prop *property.Phy
 			return mergeJoins, true, nil
 		}
 		joins = append(joins, mergeJoins...)
-		if len(mergeJoins) == 0 && len(hashJoins) == 0 {
+		if len(hashJoins) == 0 && physicalop.MergeJoinUnsupported(p) {
 			// Merge join cannot run this join. That happens when a join key is compared
-			// with <=>, as INTERSECT and EXCEPT do. An index join needs a usable index,
+			// with <=>, as INTERSECT and EXCEPT do, or is an ENUM or a SET. A join that
+			// has no merge join only because of the NO_MERGE_JOIN hint or the order of
+			// its children is not meant. An index join needs a usable index,
 			// which is not known here, so without the hash join the query may have no
 			// plan at all. Keep it, as for a null-aware anti join.
 			hashJoins = hashJoinsAsOnlyChoice(super, prop)

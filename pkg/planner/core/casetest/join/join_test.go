@@ -202,6 +202,10 @@ func TestJoinWithNullEQ(t *testing.T) {
 			"Warning 1815 The NO_HASH_JOIN hint does not apply to a join that merge join cannot execute"))
 		tk.MustQuery("select /*+ no_hash_join(n1, n2) */ n1.a from n1 join n2 on n1.a = n2.a").Check(testkit.Rows("1"))
 		tk.MustQuery("show warnings").Check(testkit.Rows())
+		// A join that merge join can run does not get the hash join back when the
+		// hints remove both.
+		tk.MustContainErrMsg("select /*+ no_hash_join(n1, n2), no_merge_join(n1, n2) */ n1.a from n1 join n2 on n1.a = n2.a",
+			"Can't find a proper physical plan for this query")
 
 		// Only the hash join runs a full outer join, with any join key.
 		tk.MustExec("set tidb_enable_full_outer_join = on")
