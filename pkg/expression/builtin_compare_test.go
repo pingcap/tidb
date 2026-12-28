@@ -104,7 +104,7 @@ func TestRefineNumericConstantCmpDatetimeFsp(t *testing.T) {
 		{"dt6 = 20250101120000.6", "2025-01-01 12:00:00.600000"},
 		{"20250101120000.123456 = dt6", "2025-01-01 12:00:00.123456"},
 		{"ts6 = 20250101120000.123456", "2025-01-01 12:00:00.123456"},
-		{"dt3 = 20250101120000.123456", "2025-01-01 12:00:00.123"},
+		{"dt3 = 20250101120000.123456", "2025-01-01 12:00:00.123456"},
 		{"dt0 = 20250101120000.6", "2025-01-01 12:00:01"},
 	}
 	for _, test := range tests {
@@ -558,4 +558,45 @@ func TestRefineArgsWithNullableColumn(t *testing.T) {
 		require.False(t, isNull)
 		require.Zero(t, value)
 	}
+}
+
+func TestIntervalClonePreservesNullable(t *testing.T) {
+	ctx := createContext(t)
+
+	intConstant := func(value any) Expression {
+		retType := types.NewFieldType(mysql.TypeLonglong)
+		if value != nil {
+			retType.AddFlag(mysql.NotNullFlag)
+		}
+		return &Constant{Value: types.NewDatum(value), RetType: retType}
+	}
+	args := []Expression{
+		intConstant(1),
+		intConstant(nil),
+		intConstant(nil),
+		intConstant(nil),
+		intConstant(2),
+	}
+	f, err := funcs[ast.Interval].getFunction(ctx, args)
+	require.NoError(t, err)
+	intSig, ok := f.(*builtinIntervalIntSig)
+	require.True(t, ok)
+	require.True(t, intSig.hasNullable)
+
+	eval := func(f builtinFunc) int64 {
+		v, err := evalBuiltinFunc(f, ctx, chunk.Row{})
+		require.NoError(t, err)
+		return v.GetInt64()
+	}
+	require.Equal(t, int64(3), eval(f))
+
+	cloned, ok := f.Clone().(*builtinIntervalIntSig)
+	require.True(t, ok)
+	require.True(t, cloned.hasNullable)
+	require.Equal(t, int64(3), eval(cloned))
+
+	clonedWithArgs, ok := f.CloneWithArgs(f.getArgs()).(*builtinIntervalIntSig)
+	require.True(t, ok)
+	require.True(t, clonedWithArgs.hasNullable)
+	require.Equal(t, int64(3), eval(clonedWithArgs))
 }

@@ -1880,6 +1880,7 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 	if arg0IsCon && arg0IsInt && arg1Type.GetType() == mysql.TypeYear && !arg0.Value.IsNull() {
 		adjusted, failed := types.AdjustYear(arg0.Value.GetInt64(), false)
 		if failed == nil {
+			arg0 = cloneIfShared(ctx.GetEvalCtx(), arg0).(*Constant)
 			arg0.Value.SetInt64(adjusted)
 			finalArg0 = arg0
 		}
@@ -1888,6 +1889,7 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 	if arg1IsCon && arg1IsInt && arg0Type.GetType() == mysql.TypeYear && !arg1.Value.IsNull() {
 		adjusted, failed := types.AdjustYear(arg1.Value.GetInt64(), false)
 		if failed == nil {
+			arg1 = cloneIfShared(ctx.GetEvalCtx(), arg1).(*Constant)
 			arg1.Value.SetInt64(adjusted)
 			finalArg1 = arg1
 		}
@@ -1923,12 +1925,15 @@ func (c *compareFunctionClass) refineNumericConstantCmpDatetime(ctx BuildContext
 	}
 	var datetimeDatum types.Datum
 	targetFieldType := types.NewFieldType(mysql.TypeDatetime)
-	// Preserve the fractional seconds precision of the compared
-	// DATETIME/TIMESTAMP expression; otherwise the numeric constant is
-	// rounded to fsp=0 and matches the wrong rows (issue #75643).
+	// Preserve fractional seconds for a positive-FSP DATETIME/TIMESTAMP
+	// expression; otherwise the numeric constant is rounded to fsp=0 and
+	// matches the wrong rows (issue #75643). Keep the literal's own
+	// precision up to MaxFsp rather than the column's FSP, so a finer
+	// literal (e.g. .123456 against DATETIME(3)) is not rounded into a
+	// false match. FSP 0 keeps the existing rounding behaviour.
 	if fsp, err := types.CheckFsp(args[1-constArgIdx].GetType(evalCtx).GetDecimal()); err == nil && fsp > 0 {
-		targetFieldType.SetDecimal(fsp)
-		targetFieldType.SetFlen(mysql.MaxDatetimeWidthNoFsp + 1 + fsp)
+		targetFieldType.SetDecimal(types.MaxFsp)
+		targetFieldType.SetFlen(mysql.MaxDatetimeWidthNoFsp + 1 + types.MaxFsp)
 	}
 	datetimeDatum, err = dt.ConvertTo(evalCtx.TypeCtx(), targetFieldType)
 	if err != nil || datetimeDatum.IsNull() {
@@ -2033,7 +2038,7 @@ func (c *compareFunctionClass) generateCmpSigs(ctx BuildContext, args []Expressi
 	if tp == types.ETJson {
 		// In compare, if we cast string to JSON, we shouldn't parse it.
 		for i := range args {
-			DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
+			args[i] = DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
 		}
 	}
 	bf.tp.SetFlen(1)
