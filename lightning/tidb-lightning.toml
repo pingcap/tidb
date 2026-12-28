@@ -58,7 +58,8 @@ max-backups = 14
 [security]
 # specifies certificates and keys for TLS connections within the cluster.
 # Server certificates must cover the DNS name or IP address used to connect.
-# With a client certificate and key but no CA, Lightning uses system roots.
+# For HTTPS requests, a client certificate and key without ca-path use system roots.
+# The local backend requires ca-path to enable TLS for TiKV gRPC connections.
 # ca-path = "/path/to/ca.pem"
 # public certificate of this service.
 # cert-path = "/path/to/lightning.pem"
@@ -320,7 +321,7 @@ checksum-table-concurrency = 2
 # defaults to a copy of the [security] section.
 #[tidb.security]
 # For verified TLS, the server certificate must cover the configured TiDB host.
-# With a client certificate and key but no CA, Lightning uses system roots.
+# For verified SQL TLS, a client certificate and key without ca-path use system roots.
 # ca-path = "/path/to/ca.pem"
 # public certificate of this service. Default to copy of `security.cert-path`
 # cert-path = "/path/to/lightning.pem"
