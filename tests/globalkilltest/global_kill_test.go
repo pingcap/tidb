@@ -16,11 +16,13 @@ package globalkilltest
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,13 +30,19 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/kvproto/pkg/coprocessor"
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/pingcap/kvproto/pkg/tikvpb"
 	"github.com/pingcap/log"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 var (
@@ -43,6 +51,8 @@ var (
 	tmpPath        = flag.String("tmp", "/tmp/tidb_globalkilltest", "temporary files path")
 
 	tidbBinaryPath = flag.String("s", "bin/globalkilltest_tidb-server", "tidb server binary path")
+	legacyTiDBPath = flag.String("legacy_tidb", "", "TiDB binary for the mixed-version test")
+	clusterTLS     = flag.Bool("cluster_tls", false, "enable cluster mutual TLS for the test")
 	pdBinaryPath   = flag.String("p", "bin/pd-server", "pd server binary path")
 	tikvBinaryPath = flag.String("k", "bin/tikv-server", "tikv server binary path")
 	tidbStartPort  = flag.Int("tidb_start_port", 5000, "first tidb server listening port")
@@ -74,24 +84,50 @@ type GlobalKillSuite struct {
 	clusterID string
 	pdProc    *exec.Cmd
 	tikvProc  *exec.Cmd
+	caPath    string
+	certPath  string
+	keyPath   string
+	tlsConfig *tls.Config
+	configDir string
 }
 
 func createGlobalKillSuite(t *testing.T, enable32bits bool) *GlobalKillSuite {
 	s := new(GlobalKillSuite)
 	s.enable32Bits = enable32bits
+	s.configDir = t.TempDir()
+	if *clusterTLS {
+		s.caPath, s.certPath, s.keyPath, s.tlsConfig = clusterTestCertificates(t, s.configDir)
+	}
+
+	for _, filename := range []string{"config.toml", "config-64.toml", "tikv.toml"} {
+		config, err := os.ReadFile(filename)
+		require.NoError(t, err)
+		if filename != "tikv.toml" {
+			config = append(config, "\nsplit-table = false\n"...)
+		}
+		if *clusterTLS {
+			if filename == "tikv.toml" {
+				config = fmt.Appendf(config, "\n[security]\nca-path = %q\ncert-path = %q\nkey-path = %q\n", s.caPath, s.certPath, s.keyPath)
+			} else {
+				config = fmt.Appendf(config, "\n[security]\ncluster-ssl-ca = %q\ncluster-ssl-cert = %q\ncluster-ssl-key = %q\ncluster-verify-cn = [\"globalkilltest\"]\n", s.caPath, s.certPath, s.keyPath)
+			}
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(s.configDir, filename), config, 0600))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(s.configDir, "pd.toml"), []byte("[replication]\nmax-replicas = 1\n"), 0600))
 
 	err := logutil.InitLogger(&logutil.LogConfig{Config: log.Config{Level: *logLevel}})
 	require.NoError(t, err)
 
 	s.clusterID = time.Now().Format(time.RFC3339Nano)
+	t.Cleanup(func() { require.NoError(t, s.cleanCluster()) })
 	err = s.startCluster()
 	require.NoError(t, err)
 	s.pdCli, s.pdErr = s.connectPD()
 	t.Cleanup(func() {
 		if s.pdCli != nil {
-			require.NoError(t, err)
+			require.NoError(t, s.pdCli.Close())
 		}
-		require.NoError(t, s.cleanCluster())
 	})
 
 	return s
@@ -128,6 +164,7 @@ func (s *GlobalKillSuite) connectPD() (cli *clientv3.Client, err error) {
 		cli, err = clientv3.New(clientv3.Config{
 			LogConfig:        &etcdLogCfg,
 			Endpoints:        strings.Split(*pdClientPath, ","),
+			TLS:              s.tlsConfig,
 			AutoSyncInterval: 30 * time.Second,
 			DialTimeout:      5 * time.Second,
 			DialOptions: []grpc.DialOption{
@@ -164,28 +201,34 @@ func (s *GlobalKillSuite) startTiKV(dataDir string) (err error) {
 		"--addr=127.0.0.1:20160",
 		fmt.Sprintf("--log-file=%s/tikv.log", *tmpPath),
 		"--advertise-addr=127.0.0.1:20160",
-		"--config=tikv.toml",
+		"--config="+filepath.Join(s.configDir, "tikv.toml"),
 	)
 	log.Info("starting tikv", zap.Any("cmd", s.tikvProc))
 	err = s.tikvProc.Start()
 	if err != nil {
 		return errors.Trace(err)
 	}
-	return errors.Trace(checkTiKVStatus())
+	return errors.Trace(checkTiKVStatus(s.tlsConfig))
 }
 
 func (s *GlobalKillSuite) startPD(dataDir string) (err error) {
-	s.pdProc = exec.Command(*pdBinaryPath,
+	args := []string{
 		"--name=pd",
+		"--config=" + filepath.Join(s.configDir, "pd.toml"),
 		fmt.Sprintf("--log-file=%s/pd.log", *tmpPath),
-		fmt.Sprintf("--client-urls=http://%s", *pdClientPath),
-		fmt.Sprintf("--data-dir=%s/pd-%s", *tmpPath, dataDir))
+		"--client-urls=" + clusterURL(*pdClientPath, s.tlsConfig),
+		fmt.Sprintf("--data-dir=%s/pd-%s", *tmpPath, dataDir),
+	}
+	if s.tlsConfig != nil {
+		args = append(args, "--cacert="+s.caPath, "--cert="+s.certPath, "--key="+s.keyPath)
+	}
+	s.pdProc = exec.Command(*pdBinaryPath, args...)
 	log.Info("starting pd", zap.Any("cmd", s.pdProc))
 	err = s.pdProc.Start()
 	if err != nil {
 		return errors.Trace(err)
 	}
-	return errors.Trace(checkPDHealth(*pdClientPath))
+	return errors.Trace(checkPDHealth(*pdClientPath, s.tlsConfig))
 }
 
 func (s *GlobalKillSuite) startCluster() (err error) {
@@ -202,7 +245,7 @@ func (s *GlobalKillSuite) startCluster() (err error) {
 }
 
 func (s *GlobalKillSuite) stopPD() (err error) {
-	if s.pdProc == nil {
+	if s.pdProc == nil || s.pdProc.Process == nil {
 		log.Info("PD already killed")
 		return nil
 	}
@@ -217,7 +260,7 @@ func (s *GlobalKillSuite) stopPD() (err error) {
 }
 
 func (s *GlobalKillSuite) stopTiKV() (err error) {
-	if s.tikvProc == nil {
+	if s.tikvProc == nil || s.tikvProc.Process == nil {
 		log.Info("TiKV already killed")
 		return nil
 	}
@@ -244,9 +287,9 @@ func (s *GlobalKillSuite) cleanCluster() (err error) {
 
 func (s *GlobalKillSuite) getTiDBConfigPath() string {
 	if s.enable32Bits {
-		return "./config.toml"
+		return filepath.Join(s.configDir, "config.toml")
 	}
-	return "./config-64.toml"
+	return filepath.Join(s.configDir, "config-64.toml")
 }
 
 func (s *GlobalKillSuite) startTiDBWithoutPD(port int, statusPort int) (cmd *exec.Cmd, err error) {
@@ -255,34 +298,43 @@ func (s *GlobalKillSuite) startTiDBWithoutPD(port int, statusPort int) (cmd *exe
 		fmt.Sprintf("-L=%s", *serverLogLevel),
 		fmt.Sprintf("--path=%s/mocktikv", *tmpPath),
 		fmt.Sprintf("-P=%d", port),
+		"--advertise-address=127.0.0.1",
 		fmt.Sprintf("--status=%d", statusPort),
 		fmt.Sprintf("--log-file=%s/tidb%d.log", *tmpPath, port),
 		fmt.Sprintf("--log-slow-query=%s/tidb-slow%d.log", *tmpPath, port),
 		fmt.Sprintf("--config=%s", s.getTiDBConfigPath()))
-	log.Info("starting tidb", zap.Any("cmd", cmd))
-	err = cmd.Start()
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-	return cmd, errors.Trace(checkTiDBStatus(statusPort))
+	return s.startTiDB(cmd, statusPort)
 }
 
 func (s *GlobalKillSuite) startTiDBWithPD(port int, statusPort int, pdPath string) (cmd *exec.Cmd, err error) {
-	cmd = exec.Command(*tidbBinaryPath,
+	return s.startTiDBWithBinary(*tidbBinaryPath, port, statusPort, pdPath)
+}
+
+func (s *GlobalKillSuite) startTiDBWithBinary(binary string, port int, statusPort int, pdPath string) (*exec.Cmd, error) {
+	cmd := exec.Command(binary,
 		"--store=tikv",
 		fmt.Sprintf("-L=%s", *serverLogLevel),
 		fmt.Sprintf("--path=%s", pdPath),
 		fmt.Sprintf("-P=%d", port),
+		"--advertise-address=127.0.0.1",
 		fmt.Sprintf("--status=%d", statusPort),
 		fmt.Sprintf("--log-file=%s/tidb%d.log", *tmpPath, port),
 		fmt.Sprintf("--log-slow-query=%s/tidb-slow%d.log", *tmpPath, port),
 		fmt.Sprintf("--config=%s", s.getTiDBConfigPath()))
+	return s.startTiDB(cmd, statusPort)
+}
+
+func (s *GlobalKillSuite) startTiDB(cmd *exec.Cmd, statusPort int) (*exec.Cmd, error) {
 	log.Info("starting tidb", zap.Any("cmd", cmd))
-	err = cmd.Start()
-	if err != nil {
+	if err := cmd.Start(); err != nil {
 		return nil, errors.Trace(err)
 	}
-	return cmd, errors.Trace(checkTiDBStatus(statusPort))
+	if err := checkTiDBStatus(statusPort, s.tlsConfig); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil, errors.Trace(err)
+	}
+	return cmd, nil
 }
 
 func (s *GlobalKillSuite) mustStartTiDBWithPD(t *testing.T, port int, statusPort int, pdPath string) *exec.Cmd {
@@ -573,6 +625,62 @@ func TestMultipleTiDB32(t *testing.T) {
 	doTestMultipleTiDB(t, true)
 }
 
+func TestMultipleTiDBRollingUpgrade(t *testing.T) {
+	if *legacyTiDBPath == "" {
+		t.Skip("legacy TiDB binary required")
+	}
+	s := createGlobalKillSuite(t, false)
+	require.NoError(t, s.pdErr)
+	newPort, oldPort := *tidbStartPort+1, *tidbStartPort+2
+	newStatusPort, oldStatusPort := *tidbStatusPort+1, *tidbStatusPort+2
+	tidbNew, err := s.startTiDBWithPD(newPort, newStatusPort, *pdClientPath)
+	require.NoError(t, err)
+	defer s.stopService("new TiDB", tidbNew, true)
+
+	t.Run("mixed versions", func(t *testing.T) {
+		tidbOld, err := s.startTiDBWithBinary(*legacyTiDBPath, oldPort, oldStatusPort, *pdClientPath)
+		require.NoError(t, err)
+		defer s.stopService("legacy TiDB", tidbOld, true)
+		for _, tc := range []struct {
+			name                   string
+			issuerPort, targetPort int
+			warning                string
+		}{
+			{name: "new to old", issuerPort: newPort, targetPort: oldPort, warning: "unsupported request type"},
+			{name: "old to new", issuerPort: oldPort, targetPort: newPort, warning: "exec type TypeKill"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), timeoutConnectDB)
+				defer cancel()
+				issuer := s.mustConnectTiDB(t, tc.issuerPort)
+				defer issuer.Close()
+				target := s.mustConnectTiDB(t, tc.targetPort)
+				defer target.Close()
+				_, err := issuer.conn.ExecContext(ctx, fmt.Sprintf("KILL CONNECTION %d", target.connID))
+				require.NoError(t, err)
+				var level, warning string
+				var code int
+				require.NoError(t, issuer.conn.QueryRowContext(ctx, "SHOW WARNINGS").Scan(&level, &code, &warning))
+				require.Contains(t, warning, tc.warning)
+				require.NoError(t, target.conn.PingContext(ctx))
+			})
+		}
+	})
+
+	// Rejoin the cluster with the new binary and verify remote KILL works again.
+	upgraded, err := s.startTiDBWithPD(oldPort, oldStatusPort, *pdClientPath)
+	require.NoError(t, err)
+	defer s.stopService("upgraded TiDB", upgraded, true)
+	issuer, err := s.connectTiDB(newPort)
+	require.NoError(t, err)
+	defer issuer.Close()
+	target, err := s.connectTiDB(oldPort)
+	require.NoError(t, err)
+	defer target.Close()
+	const sleepTime = 2
+	require.Less(t, s.killByKillStatement(t, issuer, target, sleepTime), sleepTime*time.Second)
+}
+
 func doTestMultipleTiDB(t *testing.T, enable32Bits bool) {
 	s := createGlobalKillSuite(t, enable32Bits)
 	require.NoErrorf(t, s.pdErr, msgErrConnectPD, s.pdErr)
@@ -616,6 +724,71 @@ func doTestMultipleTiDB(t *testing.T, enable32Bits bool) {
 	// kill remotely
 	elapsed = s.killByKillStatement(t, db1a, db2, sleepTime)
 	require.Less(t, elapsed, sleepTime*time.Second)
+
+	t.Run("non-TiDB client", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), timeoutConnectDB)
+		defer cancel()
+		var transport credentials.TransportCredentials = insecure.NewCredentials()
+		if s.tlsConfig != nil {
+			transport = credentials.NewTLS(s.tlsConfig)
+		}
+		conn, err := grpc.NewClient(fmt.Sprintf("127.0.0.1:%d", *tidbStatusPort+2), grpc.WithTransportCredentials(transport))
+		require.NoError(t, err)
+		defer conn.Close()
+		response, err := tikvpb.NewTikvClient(conn).Coprocessor(ctx, &coprocessor.Request{
+			Tp: kv.ReqTypeTiDBKill, Context: &kvrpcpb.Context{}, Data: make([]byte, 16),
+		})
+		require.NoError(t, err)
+		require.Contains(t, response.OtherError, "invalid remote KILL authorization")
+		require.NoError(t, db2.PingContext(ctx))
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeoutConnectDB)
+	defer cancel()
+	for _, stmt := range []string{
+		"CREATE USER global_kill_owner",
+		"CREATE USER global_kill_operator",
+		"CREATE ROLE global_kill_role",
+		"GRANT CONNECTION_ADMIN ON *.* TO global_kill_role",
+		"GRANT global_kill_role TO global_kill_operator",
+	} {
+		_, err := db1a.ExecContext(ctx, stmt)
+		require.NoError(t, err)
+	}
+
+	connect := func(t *testing.T, name string, port int) *sql.Conn {
+		t.Helper()
+		db, err := sql.Open("mysql", fmt.Sprintf("%s@tcp(127.0.0.1:%d)/", name, port))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		require.Eventually(t, func() bool { return db.PingContext(ctx) == nil }, 5*time.Second, 100*time.Millisecond)
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+	for _, tc := range []struct {
+		name, issuer string
+		activateRole bool
+	}{
+		{name: "same account", issuer: "global_kill_owner"},
+		{name: "active role", issuer: "global_kill_operator", activateRole: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			issuer := connect(t, tc.issuer, port1)
+			if tc.activateRole {
+				_, err := issuer.ExecContext(ctx, "SET ROLE global_kill_role")
+				require.NoError(t, err)
+			}
+			target := connect(t, "global_kill_owner", port2)
+			var connectionID uint64
+			require.NoError(t, target.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&connectionID))
+			_, err := issuer.ExecContext(ctx, fmt.Sprintf("KILL CONNECTION %d", connectionID))
+			require.NoError(t, err)
+			require.Error(t, target.PingContext(ctx))
+			require.NoError(t, ctx.Err())
+		})
+	}
 }
 
 func TestLostConnection(t *testing.T) {

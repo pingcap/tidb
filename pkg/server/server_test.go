@@ -65,6 +65,34 @@ func (*testStandbyController) OnServerCreated(*Server) {}
 
 func (*testStandbyController) OnServerShutdown(StandbyShutdownServer) {}
 
+func TestRemoteKillDoesNotInterruptReplacementSession(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	original := &TiDBContext{Session: testkit.NewTestKit(t, store).Session()}
+	replacement := &TiDBContext{Session: testkit.NewTestKit(t, store).Session()}
+	original.GetSessionVars().User = &auth.UserIdentity{AuthUsername: "app", AuthHostname: "%"}
+	replacement.GetSessionVars().User = &auth.UserIdentity{AuthUsername: "app", AuthHostname: "localhost"}
+	conn := &clientConn{connectionID: 1}
+	conn.publishAuthenticatedCtx(original)
+	server := &Server{clients: map[uint64]*clientConn{conn.connectionID: conn}}
+
+	err := server.KillRemote(conn.connectionID, false, func(account *auth.UserIdentity) error {
+		require.Equal(t, "%", account.AuthHostname)
+		conn.publishAuthenticatedCtx(replacement)
+		return nil
+	})
+	require.ErrorContains(t, err, "target session changed")
+	require.NotEqual(t, int32(connStatusWaitShutdown), conn.getStatus())
+	require.NoError(t, original.GetSessionVars().SQLKiller.HandleSignal())
+	require.NoError(t, replacement.GetSessionVars().SQLKiller.HandleSignal())
+
+	require.NoError(t, server.KillRemote(conn.connectionID, true, func(account *auth.UserIdentity) error {
+		require.Equal(t, "localhost", account.AuthHostname)
+		return nil
+	}))
+	require.NoError(t, original.GetSessionVars().SQLKiller.HandleSignal())
+	require.Error(t, replacement.GetSessionVars().SQLKiller.HandleSignal())
+}
+
 func TestIssue46197(t *testing.T) {
 	ctx := context.Background()
 	tempDir := t.TempDir()

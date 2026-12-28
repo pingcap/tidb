@@ -188,6 +188,7 @@ type clientConn struct {
 	ctx struct {
 		sync.RWMutex
 		*TiDBContext // an interface to execute sql statements.
+		account      *auth.UserIdentity
 	}
 	attrs         map[string]string      // attributes parsed from client handshake response.
 	serverHost    string                 // server host
@@ -229,6 +230,20 @@ func (cc *clientConn) getCtx() *TiDBContext {
 func (cc *clientConn) SetCtx(ctx *TiDBContext) {
 	cc.ctx.Lock()
 	cc.ctx.TiDBContext = ctx
+	cc.ctx.account = nil
+	cc.ctx.Unlock()
+}
+
+// publishAuthenticatedCtx binds an immutable account snapshot to this session.
+func (cc *clientConn) publishAuthenticatedCtx(ctx *TiDBContext) {
+	var account *auth.UserIdentity
+	if user := ctx.GetSessionVars().User; user != nil {
+		identity := *user
+		account = &identity
+	}
+	cc.ctx.Lock()
+	cc.ctx.TiDBContext = ctx
+	cc.ctx.account = account
 	cc.ctx.Unlock()
 }
 
@@ -905,6 +920,7 @@ func (cc *clientConn) openSessionAndDoAuth(authData []byte, authPlugin string, z
 		}
 	}
 	cc.ctx.SetSessionManager(cc.server)
+	cc.publishAuthenticatedCtx(cc.getCtx())
 	return nil
 }
 
@@ -2812,7 +2828,11 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 		if newCtx := cc.getCtx(); newCtx != nil && newCtx != oldCtx {
 			newCtx.CloseForReset()
 		}
-		cc.SetCtx(oldCtx)
+		if oldCtx == nil {
+			cc.SetCtx(nil)
+		} else {
+			cc.publishAuthenticatedCtx(oldCtx)
+		}
 		cc.moveResourceGroupCounter(newResourceGroup)
 		cc.user = oldUser
 		cc.dbname = oldDBName
@@ -2880,7 +2900,7 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	}
 
 	tidbCtx.SetSessionManager(cc.server)
-	cc.SetCtx(tidbCtx)
+	cc.publishAuthenticatedCtx(tidbCtx)
 	cc.moveResourceGroupCounter(oldResourceGroup)
 	oldCtx.CloseForReset()
 	return cc.handleCommonConnectionReset(ctx)

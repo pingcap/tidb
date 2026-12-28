@@ -70,6 +70,12 @@ func NewCoprocessorDAGHandler(sctx sessionctx.Context) *CoprocessorDAGHandler {
 
 // HandleRequest handles the coprocessor request.
 func (h *CoprocessorDAGHandler) HandleRequest(ctx context.Context, req *coprocessor.Request) (resp *coprocessor.Response) {
+	if req.GetTp() == kv.ReqTypeTiDBKill {
+		if err := consumeRemoteKill(ctx, h.sctx, req.GetData()); err != nil {
+			return h.buildErrorResponse(err)
+		}
+		return &coprocessor.Response{}
+	}
 	ctx = copHandlerCtx(ctx, req)
 
 	e, err := h.buildDAGExecutor(ctx, req)

@@ -1450,6 +1450,12 @@ func (do *Domain) SysProcTracker() sysproctrack.Tracker {
 	return &do.sysProcesses
 }
 
+// KillSysProcessIfAuthorized checks and interrupts the same tracked process.
+// The authorization callback must not access the process tracker or the store.
+func (do *Domain) KillSysProcessIfAuthorized(id uint64, authorize func() error) error {
+	return do.sysProcesses.killSysProcess(id, authorize)
+}
+
 // DDLNotifier returns the DDL notifier.
 func (do *Domain) DDLNotifier() *notifier.DDLNotifier {
 	return do.ddlNotifier
@@ -3290,11 +3296,21 @@ func (s *SysProcesses) GetSysProcessList() map[uint64]*sessmgr.ProcessInfo {
 
 // KillSysProcess kills sys process with specified ID
 func (s *SysProcesses) KillSysProcess(id uint64) {
+	_ = s.killSysProcess(id, nil)
+}
+
+func (s *SysProcesses) killSysProcess(id uint64, authorize func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if proc, ok := s.procMap[id]; ok {
+		if authorize != nil {
+			if err := authorize(); err != nil {
+				return err
+			}
+		}
 		proc.GetSessionVars().SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
 	}
+	return nil
 }
 
 // StartMVService starts background MV maintenance and cross-server DDL notifications.

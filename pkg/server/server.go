@@ -1195,6 +1195,56 @@ func (s *Server) KillWithNormalCloseMsg(connectionID uint64, query bool, maxExec
 	s.kill(connectionID, query, maxExecutionTime, runaway, normalCloseMsg)
 }
 
+// KillRemote authorizes the target session and interrupts it if it is still current.
+func (s *Server) KillRemote(connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error {
+	s.rwlock.RLock()
+	conn := s.clients[connectionID]
+	if conn == nil {
+		s.rwlock.RUnlock()
+		if s.dom != nil {
+			return s.dom.KillSysProcessIfAuthorized(connectionID, func() error { return authorize(nil) })
+		}
+		return nil
+	}
+	conn.ctx.RLock()
+	account, target := conn.ctx.account, conn.ctx.TiDBContext
+	conn.ctx.RUnlock()
+	s.rwlock.RUnlock()
+	if account == nil || target == nil {
+		return errors.New("remote KILL target has no authenticated session")
+	}
+
+	// Checking the target's privileges can load account data from the store.
+	identity := *account
+	if err := authorize(&identity); err != nil {
+		return err
+	}
+	killer, err := s.interruptRemoteSession(connectionID, conn, target, account, query)
+	if err != nil {
+		return err
+	}
+	killer.FinishResultSet()
+	return nil
+}
+
+func (s *Server) interruptRemoteSession(connectionID uint64, conn *clientConn, target *TiDBContext, account *auth.UserIdentity, query bool) (*sqlkiller.SQLKiller, error) {
+	s.rwlock.RLock()
+	defer s.rwlock.RUnlock()
+	conn.ctx.RLock()
+	defer conn.ctx.RUnlock()
+	if s.clients[connectionID] != conn || conn.ctx.TiDBContext != target || conn.ctx.account != account {
+		return nil, errors.New("remote KILL target session changed")
+	}
+	metrics.ServerEventCounter.WithLabelValues(metrics.EventKill).Inc()
+	if !query {
+		s.markConnectionForShutdown(conn, sessmgr.NormalCloseMsgKillStmtFromRemote)
+	}
+	killer := &target.GetSessionVars().SQLKiller
+	killer.SendKillSignal(sqlkiller.QueryInterrupted)
+	conn.cancelDispatch()
+	return killer, nil
+}
+
 func (s *Server) kill(connectionID uint64, query bool, maxExecutionTime bool, runaway bool, normalCloseMsg string) {
 	logutil.BgLogger().Info("kill", zap.Uint64("conn", connectionID),
 		zap.Bool("query", query), zap.Bool("maxExecutionTime", maxExecutionTime), zap.Bool("runawayExceed", runaway))
@@ -1203,29 +1253,32 @@ func (s *Server) kill(connectionID uint64, query bool, maxExecutionTime bool, ru
 	s.rwlock.RLock()
 	defer s.rwlock.RUnlock()
 	conn, ok := s.clients[connectionID]
-	if !ok && s.dom != nil {
-		s.dom.SysProcTracker().KillSysProcess(connectionID)
+	if !ok {
+		if s.dom != nil {
+			s.dom.SysProcTracker().KillSysProcess(connectionID)
+		}
 		return
 	}
 
 	if !query {
-		// Mark the client connection status as WaitShutdown, when clientConn.Run detect
-		// this, it will end the dispatch loop and exit.
-		conn.setStatus(connStatusWaitShutdown)
-		if conn.bufReadConn != nil {
-			// When attempting to 'kill connection' and TiDB is stuck in the network stack while writing packets,
-			// we can quickly exit the network stack and terminate the SQL execution by setting WriteDeadline.
-			if err := conn.bufReadConn.SetWriteDeadline(time.Now()); err != nil {
-				logutil.BgLogger().Warn("error setting write deadline for kill.", zap.Error(err))
-			}
-			conn.bufReadConn.AbortReads()
-		}
-		if normalCloseMsg != "" && s.StandbyController != nil {
-			tidbGatewayConnID := conn.attrs[tidbGatewayAttrsConnKey]
-			s.SetNormalClosedConn(keyspace.GetKeyspaceNameBySettings(), tidbGatewayConnID, normalCloseMsg)
-		}
+		s.markConnectionForShutdown(conn, normalCloseMsg)
 	}
 	killQuery(conn, maxExecutionTime, runaway)
+}
+
+func (s *Server) markConnectionForShutdown(conn *clientConn, normalCloseMsg string) {
+	conn.setStatus(connStatusWaitShutdown)
+	if conn.bufReadConn != nil {
+		// Wake connections blocked on reads or writes so their dispatch loop can exit.
+		if err := conn.bufReadConn.SetWriteDeadline(time.Now()); err != nil {
+			logutil.BgLogger().Warn("error setting write deadline for kill.", zap.Error(err))
+		}
+		conn.bufReadConn.AbortReads()
+	}
+	if normalCloseMsg != "" && s.StandbyController != nil {
+		tidbGatewayConnID := conn.attrs[tidbGatewayAttrsConnKey]
+		s.SetNormalClosedConn(keyspace.GetKeyspaceNameBySettings(), tidbGatewayConnID, normalCloseMsg)
+	}
 }
 
 // UpdateTLSConfig implements the SessionManager interface.

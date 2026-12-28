@@ -28,8 +28,12 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/privilege"
+	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/mock"
+	"github.com/pingcap/tidb/pkg/util/sem"
 	"github.com/pingcap/tipb/go-tipb"
 	"github.com/stretchr/testify/require"
 )
@@ -43,6 +47,78 @@ type coprocessorTestStream struct {
 func (s *coprocessorTestStream) Send(resp *coprocessor.Response) error {
 	s.responses = append(s.responses, resp)
 	return s.sendErr
+}
+
+func TestLegacyKillDAGIsRejected(t *testing.T) {
+	builder := infoschema.NewBuilder(nil, 0, nil, infoschema.NewData(), false)
+	require.NoError(t, builder.InitWithDBInfos(nil, nil, nil, nil, 0))
+	sctx := mock.NewContext()
+	sctx.SetInfoSchema(builder.Build(0))
+	dag := &tipb.DAGRequest{Executors: []*tipb.Executor{{
+		Tp: tipb.ExecType_TypeKill, Kill: &tipb.Kill{},
+	}}}
+	data, err := dag.Marshal()
+	require.NoError(t, err)
+	_, err = NewCoprocessorDAGHandler(sctx).buildDAGExecutor(context.Background(), &coprocessor.Request{Tp: kv.ReqTypeDAG, Data: data})
+	require.ErrorContains(t, err, "exec type TypeKill")
+}
+
+type remoteKillTestManager struct {
+	sessmgr.Manager
+	target *auth.UserIdentity
+	killed bool
+}
+
+type remoteKillTestPrivileges struct{ privilege.Manager }
+
+func (remoteKillTestPrivileges) RequestDynamicVerificationWithUser(_ context.Context, name string, _ bool, _ *auth.UserIdentity) bool {
+	return name == "RESTRICTED_USER_ADMIN"
+}
+
+func (m *remoteKillTestManager) KillRemote(_ uint64, _ bool, authorize func(*auth.UserIdentity) error) error {
+	if err := authorize(m.target); err != nil {
+		return err
+	}
+	m.killed = true
+	return nil
+}
+
+func TestCoprocessorAuthorizedKill(t *testing.T) {
+	issuer := remoteKillAuthorization{Username: "app", Hostname: "%"}
+	admin := remoteKillAuthorization{Username: "app", Hostname: "%", ConnectionAdmin: true}
+	restrictedAdmin := remoteKillAuthorization{Username: "app", Hostname: "%", ConnectionAdmin: true, RestrictedConnectionAdmin: true}
+	for _, tc := range []struct {
+		name    string
+		auth    remoteKillAuthorization
+		host    string
+		sem     bool
+		wantErr string
+	}{
+		{name: "same account", auth: issuer, host: "%"},
+		{name: "same name different account", auth: issuer, host: "localhost", wantErr: "SUPER or CONNECTION_ADMIN"},
+		{name: "authorized cross-account", auth: admin, host: "localhost"},
+		{name: "SEM protected target", auth: admin, host: "localhost", sem: true, wantErr: "RESTRICTED_CONNECTION_ADMIN"},
+		{name: "SEM authorized cross-account", auth: restrictedAdmin, host: "localhost", sem: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sctx := mock.NewContext()
+			if tc.sem {
+				sem.Enable()
+				t.Cleanup(sem.Disable)
+				privilege.BindPrivilegeManager(sctx, remoteKillTestPrivileges{})
+			}
+			manager := &remoteKillTestManager{target: &auth.UserIdentity{AuthUsername: "app", AuthHostname: tc.host}}
+			sctx.SetSessionManager(manager)
+			err := executeRemoteKill(context.Background(), sctx, tc.auth)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.True(t, manager.killed)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.False(t, manager.killed)
+			}
+		})
+	}
 }
 
 func TestCoprocessorExecutorClose(t *testing.T) {

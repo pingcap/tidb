@@ -258,6 +258,12 @@ type NormalCloseKiller interface {
 	KillWithNormalCloseMsg(connectionID uint64, query bool, maxExecutionTime bool, runaway bool, normalCloseMsg string)
 }
 
+// RemoteKiller authorizes and interrupts the same authenticated session.
+// A nil account denotes an internal process.
+type RemoteKiller interface {
+	KillRemote(connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error
+}
+
 // KillWithNormalCloseMsg kills a connection and records a normal-close reason when the session manager supports it.
 func KillWithNormalCloseMsg(sm Manager, connectionID uint64, query bool, maxExecutionTime bool, runaway bool, normalCloseMsg string) {
 	if normalCloseMsg != "" {
