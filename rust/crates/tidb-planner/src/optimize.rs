@@ -92,7 +92,7 @@ pub fn should_try_engine_restricted_rounds(ctx: &StmtContext) -> bool {
     let signals = ctx.alternative_logical_plan_signals();
     signal(&signals.mixed_storage_engines)
         && !signal(&signals.has_store_type_hint)
-        && !crate::optimizer::OptimizeContext::optimizer_cost_env(ctx)
+        && !crate::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx)
             .session
             .mpp_enforced
 }
@@ -204,7 +204,7 @@ pub const ALTERNATIVE_ROUNDS: [AlternativeRound; 8] = [
         enabled: |ctx| {
             should_try_engine_restricted_rounds(ctx)
                 && !signal(&ctx.alternative_logical_plan_signals().missing_tiflash_path)
-                && crate::optimizer::OptimizeContext::optimizer_cost_env(ctx)
+                && crate::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx)
                     .session
                     .mpp_allowed
         },

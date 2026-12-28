@@ -454,7 +454,7 @@ fn fast_plan_is_allowed(select: &tidb_ast::SelectStmt, ctx: &tidb_sessionctx::St
     // inapplicability."
     if tidb_hint::contain_table_hint(&select.hints, "skip_scan") {
         tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_SKIP_SCAN);
-        if crate::optimizer::OptimizeContext::optimizer_cost_env(ctx).session.enable_skip_scan {
+        if crate::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx).session.enable_skip_scan {
             return false;
         }
     }
