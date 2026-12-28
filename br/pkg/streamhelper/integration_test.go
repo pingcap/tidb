@@ -25,9 +25,9 @@ import (
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/kv"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
-	"go.etcd.io/etcd/server/v3/mvcc"
 )
 
 func getRandomLocalAddr() url.URL {
@@ -96,44 +96,47 @@ func simpleTask(name string, tableCount int) streamhelper.TaskInfo {
 	return *task
 }
 
-func keyIs(t *testing.T, key, value []byte, etcd *embed.Etcd) {
-	r, err := etcd.Server.KV().Range(context.TODO(), key, nil, mvcc.RangeOptions{})
+func readLocalRange(t *testing.T, etcd *embed.Etcd, key, end []byte) *etcdserverpb.RangeResponse {
+	t.Helper()
+	// Read from the same embedded member that applied the write, without a Raft read barrier.
+	resp, err := etcd.Server.Range(t.Context(), &etcdserverpb.RangeRequest{
+		Key:          key,
+		RangeEnd:     end,
+		Serializable: true,
+	})
 	require.NoError(t, err)
-	require.Len(t, r.KVs, 1)
-	require.Equal(t, key, r.KVs[0].Key)
-	require.Equal(t, value, r.KVs[0].Value)
+	return resp
+}
+
+func keyIs(t *testing.T, key, value []byte, etcd *embed.Etcd) {
+	r := readLocalRange(t, etcd, key, nil)
+	require.Len(t, r.Kvs, 1)
+	require.Equal(t, key, r.Kvs[0].Key)
+	require.Equal(t, value, r.Kvs[0].Value)
 }
 
 func keyExists(t *testing.T, key []byte, etcd *embed.Etcd) {
-	r, err := etcd.Server.KV().Range(context.TODO(), key, nil, mvcc.RangeOptions{})
-	require.NoError(t, err)
-	require.Len(t, r.KVs, 1)
+	r := readLocalRange(t, etcd, key, nil)
+	require.Len(t, r.Kvs, 1)
 }
 
 func keyNotExists(t *testing.T, key []byte, etcd *embed.Etcd) {
-	r, err := etcd.Server.KV().Range(context.TODO(), key, nil, mvcc.RangeOptions{})
-	require.NoError(t, err)
-	require.Len(t, r.KVs, 0)
+	r := readLocalRange(t, etcd, key, nil)
+	require.Len(t, r.Kvs, 0)
 }
 
 func rangeMatches(t *testing.T, ranges streamhelper.Ranges, etcd *embed.Etcd) {
-	r, err := etcd.Server.KV().Range(context.TODO(), ranges[0].StartKey, ranges[len(ranges)-1].EndKey, mvcc.RangeOptions{})
-	require.NoError(t, err)
-	if len(r.KVs) != len(ranges) {
-		t.Logf("len(ranges) not match len(response.KVs) [%d vs %d]", len(ranges), len(r.KVs))
-		t.Fail()
-		return
-	}
+	r := readLocalRange(t, etcd, ranges[0].StartKey, ranges[len(ranges)-1].EndKey)
+	require.Len(t, r.Kvs, len(ranges))
 	for i, rng := range ranges {
-		require.Equalf(t, r.KVs[i].Key, []byte(rng.StartKey), "the %dth of ranges not matched.(key)", i)
-		require.Equalf(t, r.KVs[i].Value, []byte(rng.EndKey), "the %dth of ranges not matched.(value)", i)
+		require.Equalf(t, []byte(rng.StartKey), r.Kvs[i].Key, "range %d start key", i)
+		require.Equalf(t, []byte(rng.EndKey), r.Kvs[i].Value, "range %d end key", i)
 	}
 }
 
 func rangeIsEmpty(t *testing.T, prefix []byte, etcd *embed.Etcd) {
-	r, err := etcd.Server.KV().Range(context.TODO(), prefix, kv.PrefixNextKey(prefix), mvcc.RangeOptions{})
-	require.NoError(t, err)
-	require.Len(t, r.KVs, 0)
+	r := readLocalRange(t, etcd, prefix, kv.PrefixNextKey(prefix))
+	require.Len(t, r.Kvs, 0)
 }
 
 func TestIntegration(t *testing.T) {
