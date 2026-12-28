@@ -73,6 +73,9 @@ Rules for performance work:
   first executed with `'abc'` answers the row of `'abc'` for every later parameter:
   `patternLikeOrIlikeToExpression` turns a pattern without wildcards into `=` with that
   value, and the plan is cached. Rust does so only for a literal pattern.
+- With `tidb_redact_log = ON` or `MARKER` a plan still shows the literal arguments of a
+  window function, as in `lead(test.t.a, 1, secret)`: `FormatWindowFuncDescs` renders them
+  with redaction off. Rust redacts them as it does every other literal.
 
 ## Not ported yet
 

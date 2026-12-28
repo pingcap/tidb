@@ -148,21 +148,6 @@ fn optional_subtree_usage(node: Option<&PhysicalPlan>) -> i64 {
     node.map_or(0, subtree_usage)
 }
 
-/// Go `ranger.FullIntRange` weighs this when a scan reads everything: this
-/// port leaves such a scan's range list empty ("reads as the full scan"), so
-/// the one range Go holds is charged here.
-fn scan_ranges_memory_usage(ranges: &tidb_ranger::types::Ranges, reads_by_handle: bool) -> i64 {
-    // A lookup's row-id side reads by handle and holds no ranges in Go either.
-    if ranges.is_empty() && !reads_by_handle {
-        tidb_ranger::points::full_int_range(false)
-            .iter()
-            .map(|range| range.mem_usage())
-            .sum()
-    } else {
-        ranges.iter().map(|range| range.mem_usage()).sum()
-    }
-}
-
 /// Go's `TableAsName` is always a non-nil `*CIStr`: the alias when one was
 /// written, an empty name otherwise.
 fn table_as_name_memory_usage(name: Option<&str>) -> i64 {
@@ -183,10 +168,7 @@ fn table_scan_usage(scan: &PhysicalTableScan) -> i64 {
         + exprs_memory_usage(&scan.access_condition)
         + exprs_memory_usage(&scan.filter_condition)
         + exprs_memory_usage(&scan.late_materialization_filter_condition)
-        + scan_ranges_memory_usage(
-            &scan.ranges,
-            scan.resolved_explain_id(true).as_deref() == Some("TableRowIDScan"),
-        )
+        + scan.ranges.iter().map(|range| range.mem_usage()).sum::<i64>()
         + columns_memory_usage(&scan.tbl_cols)
 }
 
@@ -205,7 +187,7 @@ fn index_scan_usage(scan: &super::PhysicalIndexScan) -> i64 {
         + scan.data_source_schema.as_ref().map_or(0, |schema| schema.memory_usage())
         + access_conditions
         + index_columns
-        + scan_ranges_memory_usage(&scan.ranges, false)
+        + scan.ranges.iter().map(|range| range.mem_usage()).sum::<i64>()
 }
 
 /// The node's own bytes under Go's `MemoryUsage`, children excluded (readers

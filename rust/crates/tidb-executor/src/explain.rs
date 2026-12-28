@@ -647,7 +647,7 @@ fn prepare_task_dot(plan: &PhysicalPlan, is_child_of_inl: bool, task_tp: &str, b
         plan.id()
     );
     if plan.children().is_empty() {
-        let _ = writeln!(buffer, "\"{}\"", plan.explain_id(is_child_of_inl));
+        let _ = writeln!(buffer, "\"{}\"", plan.explain_id_as_child(is_child_of_inl, false));
     }
     let mut cop_tasks: Vec<(&PhysicalPlan, bool)> = Vec::new();
     let mut pipelines = String::new();
@@ -678,8 +678,8 @@ fn prepare_task_dot(plan: &PhysicalPlan, is_child_of_inl: bool, task_tp: &str, b
             let _ = writeln!(
                 buffer,
                 "\"{}\" -> \"{}\"",
-                current.explain_id(is_child_of_inl),
-                child.explain_id(is_child_of_inl)
+                current.explain_id_as_child(is_child_of_inl, false),
+                child.explain_id_as_child(is_child_of_inl, false)
             );
             queue.push_back(child);
         }

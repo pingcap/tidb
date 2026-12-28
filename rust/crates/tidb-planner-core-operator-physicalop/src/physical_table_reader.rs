@@ -44,18 +44,6 @@ impl ReadReqType {
     }
 }
 
-/// Error returned when a raw DAG scan is used as a planner TableReader child.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MissingTableDescriptorError;
-
-impl std::fmt::Display for MissingTableDescriptorError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("table reader requires a source-resolved table descriptor")
-    }
-}
-
-impl std::error::Error for MissingTableDescriptorError {}
-
 /// Error returned when a reader does not contain exactly one table scan.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TableScanCountError {

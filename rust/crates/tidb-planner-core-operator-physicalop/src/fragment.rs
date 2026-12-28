@@ -840,7 +840,7 @@ mod tests {
         let shapes: Vec<String> = fragments.iter().map(|f| ids(f.sink.as_ref().unwrap())).collect();
         assert_eq!(
             shapes,
-            ["ExchangeSender_1(Projection_2(TableScan_4))", "ExchangeSender_1(Projection_2(TableScan_5))"]
+            ["ExchangeSender_1(Projection_2(TableFullScan_4))", "ExchangeSender_1(Projection_2(TableFullScan_5))"]
         );
         assert_eq!(fragments[0].table_scan, Some(4));
         assert_eq!(fragments[1].table_scan, Some(5));
@@ -865,8 +865,8 @@ mod tests {
         assert_eq!(
             shapes,
             [
-                "ExchangeSender_1(HashJoin_2(ExchangeReceiver_3(ExchangeSender_103),TableScan_5))",
-                "ExchangeSender_1(HashJoin_2(ExchangeReceiver_3(ExchangeSender_103),TableScan_6))",
+                "ExchangeSender_1(HashJoin_2(ExchangeReceiver_3(ExchangeSender_103),TableFullScan_5))",
+                "ExchangeSender_1(HashJoin_2(ExchangeReceiver_3(ExchangeSender_103),TableFullScan_6))",
             ]
         );
         assert_eq!(fragments[0].exchange_receivers, [3]);

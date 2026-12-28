@@ -1730,7 +1730,7 @@ mod task_tests {
                         .iter()
                         .map(|plan| plan.tp())
                         .collect::<Vec<_>>(),
-                    ["TableScan", "Selection", "Projection"]
+                    ["TableFullScan", "Selection", "Projection"]
                 );
                 assert_eq!(
                     index_plans
@@ -1738,9 +1738,9 @@ mod task_tests {
                         .map(|plan| plan.tp())
                         .collect::<Vec<_>>(),
                     [
-                        "IndexScan",
+                        "IndexFullScan",
                         "Limit",
-                        "TableScan",
+                        "TableFullScan",
                         "LocalIndexLookUp",
                         "Selection",
                         "Projection"
@@ -1751,13 +1751,13 @@ mod task_tests {
                     std::collections::BTreeMap::from([(1, 3)])
                 );
             } else {
-                assert_eq!(table_plans[0].tp(), "TableScan");
+                assert_eq!(table_plans[0].tp(), "TableFullScan");
                 assert_eq!(
                     index_plans
                         .iter()
                         .map(|plan| plan.tp())
                         .collect::<Vec<_>>(),
-                    ["IndexScan", "TableScan", "LocalIndexLookUp"]
+                    ["IndexFullScan", "TableFullScan", "LocalIndexLookUp"]
                 );
                 assert_eq!(
                     index_plans_un_nature_orders,

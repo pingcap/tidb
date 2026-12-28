@@ -20,7 +20,6 @@ use tidb_expr::schema::Schema;
 use tidb_kv::store_type::StoreType;
 use tidb_planner_cardinality::derive_stats::{ScaleByExpectCnt, StatsInfoScale};
 use tidb_planner_core_base::PlanError;
-use tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind;
 use tidb_planner_core_operator_logicalop::DataSource;
 use tidb_planner_core_operator_physicalop::enforce::push_down_reporter;
 use tidb_planner_core_operator_physicalop::pushdown::split_scan_filters;
@@ -41,11 +40,10 @@ use super::dispatch::{
 use super::scan::{
     add_pushed_down_selection_4_physical_index_scan, add_pushed_down_selection_4_physical_table_scan,
     append_common_handle_cols, append_extra_handle_col, new_lookup_table_scan, new_physical_index_scan,
-    new_physical_table_scan, new_selection, pushed_down_selection_conditions, table_descriptor, IndexScanFilters,
+    new_physical_table_scan, new_selection, pushed_down_selection_conditions, IndexScanFilters,
 };
 use super::skip_scan::apply_skip_scan_to_cop_task;
 use super::skyline_pruning::CandidatePath;
-use crate::access_path::ordinary::table_path_handle;
 
 /// `ds.StatsInfo().ScaleByExpectCnt(prop.ExpectedCnt)`: what the filters of
 /// a scan leave for `prop`.
@@ -94,14 +92,6 @@ pub(super) fn get_original_physical_table_scan(
     ts.filter_condition = path.table_filters.clone();
     ts.prop = Some(Box::new(prop.clone()));
     ts.used_columnar_indexes.extend(ds.fts_push_down.as_ref().map(build_full_text_index_extra));
-    // Go `PhysicalTableScan.TP` names a full scan by its ranges, whatever
-    // conditions produced them.
-    let unsigned_int_handle = ds.pk_is_handle() && table_path_handle(ds).1.is_unsigned();
-    let reads_all = path.ranges.iter().all(|range| range.is_full_range(unsigned_int_handle));
-    ts.resolved_descriptor = Some(table_descriptor(
-        ds,
-        if reads_all { ResolvedTableScanKind::Full } else { ResolvedTableScanKind::Range },
-    ));
     let desc = is_match_prop && prop.sort_items.first().is_some_and(|item| item.desc);
     let table_stats = ds.table_stats.as_ref().or_else(|| ds.base.base.stats_shared());
     let mut row_count =

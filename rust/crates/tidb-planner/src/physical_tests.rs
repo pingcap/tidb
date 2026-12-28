@@ -50,7 +50,6 @@ fn scan(id: i32, columns: &[i64]) -> PhysicalPlan {
         keep_order: false,
         desc: false,
         ranges: tidb_ranger::types::Ranges::new().into(),
-        resolved_descriptor: None,
         ..Default::default()
     }))
 }
@@ -1221,11 +1220,11 @@ fn flatten_tree_push_down_plan_records_non_adjacent_parents() {
     assert_eq!(
         flattened.iter().map(|plan| plan.tp()).collect::<Vec<_>>(),
         [
-            "IndexScan",
+            "IndexFullScan",
             "Projection",
             "Limit",
-            "IndexScan",
-            "TableScan",
+            "IndexFullScan",
+            "TableFullScan",
             "LocalIndexLookUp",
             "LocalIndexLookUp",
             "Limit"

@@ -358,7 +358,6 @@ pub(crate) fn count_star_rewrite(plan: &mut PhysicalPlan, column_ids: &tidb_plan
 
 fn count_star_rewrite_internal(plan: &mut PhysicalPlan, column_ids: &tidb_planner_core_base::ColumnIdAllocator) {
     use tidb_expr::expression::Expression;
-    use tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind;
     let (agg_funcs, group_by_items, children) = match plan {
         PhysicalPlan::HashAgg(agg) => { let agg = &mut **agg; (&mut agg.agg_funcs, &agg.group_by_items, agg.base.children_mut()) },
         PhysicalPlan::StreamAgg(agg) => { let agg = &mut **agg; (&mut agg.agg_funcs, &agg.group_by_items, agg.base.children_mut()) },
@@ -379,13 +378,10 @@ fn count_star_rewrite_internal(plan: &mut PhysicalPlan, column_ids: &tidb_planne
     let PhysicalPlan::TableScan(scan) = &mut children[0] else {
         return;
     };
-    let full_scan = scan
-        .resolved_descriptor
-        .is_some_and(|descriptor| descriptor.scan_kind() == ResolvedTableScanKind::Full);
     let Some(schema) = scan.base.base.schema() else {
         return;
     };
-    if !full_scan || scan.store_type != tidb_kv::store_type::StoreType::TiFlash || schema.columns.len() != 1 {
+    if !scan.is_full_scan() || scan.store_type != tidb_kv::store_type::StoreType::TiFlash || schema.columns.len() != 1 {
         return;
     }
     // Go `rewriteTableScanAndAggArgs`: prefer the narrowest NOT NULL column

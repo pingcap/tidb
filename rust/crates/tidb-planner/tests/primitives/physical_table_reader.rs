@@ -24,35 +24,37 @@ use tidb_planner_core_operator_physicalop::{
         BasePhysicalPlan, PhysicalHashJoin, PhysicalPlan, PhysicalTableReader, PhysicalTableScan,
     };
 use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
-use tidb_planner_core_operator_logicalop::data_source_paths::{ResolvedTableDescriptor, ResolvedTableScanKind, TableScanExplainIdSuffix};
 
 fn table_scan(id: i32) -> PhysicalTableScan {
     PhysicalTableScan {
         base: BasePhysicalPlan::with_id(id, "TableScan", 0),
         physical_table_id: i64::from(id),
-        resolved_descriptor: Some(ResolvedTableDescriptor::new(
-            i64::from(id),
-            false,
-            ResolvedTableScanKind::Full,
-            TableScanExplainIdSuffix::Omit,
-        )),
         ..PhysicalTableScan::default()
+    }
+}
+
+fn table_reader(id: i32) -> PhysicalTableReader {
+    PhysicalTableReader {
+        base: BasePhysicalPlan::with_id(id, "TableReader", 0),
+        table_plan: Some(PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(table_scan(id)))),
+        store_type: StoreType::TiKv,
+        read_req_type: ReadReqType::Cop,
+        ..PhysicalTableReader::default()
     }
 }
 
 #[test]
 fn request_type_supported_off_keeps_wired_table_reader_shape() {
-    let plan = PhysicalTableReader::from_table_scan(table_scan(1)).expect("resolved table scan");
+    let plan = table_reader(1);
     assert_eq!(plan.plan_type(), "TableReader");
-    assert_eq!(plan.explain_info(false, tidb_kv::MppVersion::NEWEST), "data:TableFullScan");
-    assert_eq!(plan.operator_info(false), "data:TableFullScan");
+    assert_eq!(plan.explain_info(false, tidb_kv::MppVersion::NEWEST), "data:TableFullScan_1");
+    assert_eq!(plan.explain_info(true, tidb_kv::MppVersion::NEWEST), "data:TableFullScan");
     assert_eq!(plan.read_req_name(), "cop");
 }
 
 #[test]
 fn table_reader_clone_rebuilds_the_owned_physical_tree() {
-    let mut reader =
-        PhysicalTableReader::from_table_scan(table_scan(42)).expect("resolved table scan");
+    let mut reader = table_reader(42);
     reader.store_type = StoreType::TiFlash;
     reader.read_req_type = ReadReqType::Cop;
     reader.is_common_handle = true;
@@ -102,14 +104,4 @@ fn multi_scan_reader_reports_the_real_tree_cardinality() {
     assert_eq!(error.actual(), 2);
     assert_eq!(error.to_string(), "the count of table scan != 1");
     assert_eq!(reader.explain_normalized_info(), "");
-}
-
-#[test]
-fn a_scan_without_its_table_cannot_become_a_table_reader() {
-    assert_eq!(
-        PhysicalTableReader::from_table_scan(PhysicalTableScan::default())
-            .expect_err("an unresolved scan is refused")
-            .to_string(),
-        "table reader requires a source-resolved table descriptor"
-    );
 }

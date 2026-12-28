@@ -26,7 +26,6 @@ use tidb_planner_cardinality::derive_stats::{
 };
 use tidb_planner_core_base::{LogicalJoinType, PlanError};
 use tidb_planner_core_operator_logicalop::data_source::index_covers_condition;
-use tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind;
 use tidb_planner_core_operator_logicalop::{DataSource, LogicalApply, LogicalJoin, LogicalPlan};
 use tidb_planner_core_operator_physicalop::enforce::get_expr_ctx;
 use tidb_planner_core_operator_physicalop::expand::exhaust_physical_plans_4_logical_expand;
@@ -63,7 +62,7 @@ use super::mpp_join::{
 use super::scan::{
     add_pushed_down_selection_4_physical_index_scan, add_pushed_down_selection_4_physical_table_scan,
     append_common_handle_cols, append_extra_handle_col, new_lookup_table_scan, new_physical_index_scan,
-    new_physical_table_scan, table_descriptor, IndexScanFilters,
+    new_physical_table_scan, IndexScanFilters,
 };
 
 /// Go `exhaustPhysicalPlans`: the physical plans `plan` may become under
@@ -980,7 +979,6 @@ fn construct_ds_2_table_scan_task(
     ts.range_info = probe.range_info;
     ts.keep_order = probe.keep_order;
     ts.desc = probe.desc;
-    ts.resolved_descriptor = Some(table_descriptor(ds, ResolvedTableScanKind::Range));
     // rowCount is computed from result row count of join, which has already
     // accounted the filters on DataSource, i.e, rowCount equals to
     // `countAfterAccess * selectivity`.

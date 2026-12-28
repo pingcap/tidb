@@ -89,6 +89,7 @@ pub mod import_into;
 pub mod cascades;
 pub mod common_plans;
 pub mod explain;
+mod explain_info;
 pub mod expression_rewriter;
 
 /// Go `core_init.go`'s package `init`, for the function variables lower

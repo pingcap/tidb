@@ -97,7 +97,7 @@ use tidb_planner_property::{
     ColumnSortItem, MppPartitionType, PhysicalProperty, TaskType,
 };
 use crate::physical_table_reader::{
-    MissingTableDescriptorError, ReadReqType, TableScanCountError,
+    ReadReqType, TableScanCountError,
 };
 use tidb_planner_core_base::{BasePlan, PlanError, PlanIdAllocator};
 use tidb_planner_property::stats_info::StatsInfo;
@@ -1426,9 +1426,6 @@ pub struct PhysicalTableScan {
     /// Go `RangeInfo`: an index join's probe scan's ranges, decided by the
     /// outer row (`indexJoinPathRangeInfo` / `indexJoinIntPKRangeInfo`).
     pub range_info: String,
-    /// The resolved table metadata behind Go's `Table` pointer. The Rust
-    /// schema boundary retains only the fields needed by this scan.
-    pub resolved_descriptor: Option<tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableDescriptor>,
     /// Go `PlanPartInfo` (`copTask.PhysPlanPartInfo`, shared with the reader
     /// above): kept so the plan cache charges what Go charges.
     pub plan_part_info: Option<std::sync::Arc<PhysPlanPartInfo>>,
@@ -1561,44 +1558,6 @@ impl PhysicalTableScan {
         }
         self.base.base.set_stats(Some(StatsInfo::new(rows, [])));
         Some(self)
-    }
-
-    /// Returns the source-authoritative table descriptor.
-    #[must_use]
-    pub const fn descriptor(&self) -> Option<tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableDescriptor> {
-        self.resolved_descriptor
-    }
-
-    /// Returns the source-resolved full/range scan kind.
-    #[must_use]
-    pub const fn scan_kind(&self) -> Option<tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind> {
-        match self.resolved_descriptor {
-            Some(descriptor) => Some(descriptor.scan_kind()),
-            None => None,
-        }
-    }
-
-    /// Returns Go's bounded `PhysicalTableScan.ExplainID` result.
-    #[must_use]
-    pub fn resolved_explain_id(&self, ignore_suffix: bool) -> Option<String> {
-        let descriptor = self.resolved_descriptor?;
-        let plan_type = descriptor.scan_kind().plan_type();
-        Some(match (ignore_suffix, descriptor.explain_id_suffix()) {
-            (true, _) => plan_type.to_owned(),
-            (false, tidb_planner_core_operator_logicalop::data_source_paths::TableScanExplainIdSuffix::IncludePlanId) => {
-                format!("{plan_type}_{}", self.base.base.id())
-            }
-            (false, tidb_planner_core_operator_logicalop::data_source_paths::TableScanExplainIdSuffix::Omit) => plan_type.to_owned(),
-        })
-    }
-
-    /// Returns whether the source table uses a common handle.
-    #[must_use]
-    pub const fn resolved_is_common_handle(&self) -> Option<bool> {
-        match self.resolved_descriptor {
-            Some(descriptor) => Some(descriptor.is_common_handle()),
-            None => None,
-        }
     }
 
     /// Returns source `CountAfterAccess` attached by task construction.
@@ -2628,38 +2587,6 @@ impl PhysicalTableReader {
             .unwrap_or_default()
     }
 
-    /// Converts one table-side Cop task into Go's root TableReader shape.
-    pub fn from_table_scan(
-        table_scan: PhysicalTableScan,
-    ) -> Result<Self, MissingTableDescriptorError> {
-        let is_common_handle = table_scan
-            .resolved_is_common_handle()
-            .ok_or(MissingTableDescriptorError)?;
-        table_scan
-            .resolved_explain_id(false)
-            .ok_or(MissingTableDescriptorError)?;
-        let mut base = BasePhysicalPlan::with_id(
-            table_scan.base.base.id(),
-            "TableReader",
-            table_scan.base.base.query_block_offset(),
-        );
-        base.base
-            .set_stats_shared(table_scan.base.base.stats_shared().cloned());
-        base.base.set_schema_shared(table_scan.base.base.schema_shared().cloned());
-        let store_type = table_scan.store_type;
-        let plan_part_info = table_scan.plan_part_info.clone();
-        Ok(Self {
-            base,
-            table_plan: Some(PhysicalPlan::TableScan(crate::PlanBox::new(table_scan))),
-            store_type,
-            is_common_handle,
-            read_req_type: ReadReqType::Cop,
-            plan_part_info,
-            table_scan_and_partition_infos: Vec::new(),
-            exec_memo: Default::default(),
-        })
-    }
-
     /// Returns every table scan in the pushed-down tree, matching Go's
     /// `GetTableScans` over the flattened plan.
     #[must_use]
@@ -2719,15 +2646,6 @@ impl PhysicalTableReader {
         self.is_common_handle
     }
 
-    /// The pushed-down root's explain identity.
-    #[must_use]
-    pub fn table_plan_explain(&self, ignore_suffix: bool) -> Option<String> {
-        match self.table_plan.as_ref()? {
-            PhysicalPlan::TableScan(scan) => scan.resolved_explain_id(ignore_suffix),
-            plan => Some(plan.explain_id(ignore_suffix)),
-        }
-    }
-
     /// Go `ExplainInfo` (`physical_table_reader.go:258`): an MPP reader
     /// prefixes the pushed-down explain id with the session's
     /// `ChooseMppVersion()`, `mpp_version`.
@@ -2735,7 +2653,7 @@ impl PhysicalTableReader {
     pub fn explain_info(&self, ignore_suffix: bool, mpp_version: tidb_kv::MppVersion) -> String {
         let data = format!(
             "data:{}",
-            self.table_plan_explain(ignore_suffix).unwrap_or_default()
+            self.table_plan.as_ref().map_or_else(String::new, |plan| plan.explain_id(ignore_suffix))
         );
         if self.read_req_type == ReadReqType::Mpp {
             return format!("MppVersion: {}, {data}", mpp_version.as_i64());
@@ -2747,15 +2665,6 @@ impl PhysicalTableReader {
     #[must_use]
     pub const fn explain_normalized_info(&self) -> &'static str {
         ""
-    }
-
-    /// Go `OperatorInfo`.
-    #[must_use]
-    pub fn operator_info(&self, ignore_suffix: bool) -> String {
-        format!(
-            "data:{}",
-            self.table_plan_explain(ignore_suffix).unwrap_or_default()
-        )
     }
 }
 
@@ -2984,22 +2893,6 @@ impl PhysicalIndexScan {
         drop((table, index));
         self.base.base.set_schema(Some(Schema::new(columns)));
         Ok(())
-    }
-
-    /// Go `PhysicalIndexScan.ExplainID`: the operator identity follows the
-    /// resolved range shape instead of the generic construction-time type.
-    #[must_use]
-    pub fn resolved_explain_id(&self, ignore_suffix: bool) -> String {
-        let plan_type = if self.is_full_scan() {
-            "IndexFullScan"
-        } else {
-            "IndexRangeScan"
-        };
-        if ignore_suffix {
-            plan_type.to_owned()
-        } else {
-            format!("{plan_type}_{}", self.base.base.id())
-        }
     }
 
     /// Returns the row count installed in the physical operator's statistics.
@@ -3332,12 +3225,31 @@ impl PhysicalTableScan {
         have_cor_col(&self.access_condition)
     }
 
-    /// Go `IsFullScan`. Go's `RangeInfo` (an index join's inner scan's) is
-    /// not carried; the plan-cache check that asks reads index merge
-    /// partials, which never have one.
+    /// Go `TP`: a cluster table's scan is a memory table scan whatever it
+    /// reads, and the table side of an index lookup reads by row id.
+    #[must_use]
+    pub fn tp(&self, is_child_of_index_look_up: bool) -> &'static str {
+        if self.store_type == tidb_kv::store_type::StoreType::TiDb {
+            tidb_plancodec::TYPE_MEM_TABLE_SCAN
+        } else if is_child_of_index_look_up {
+            tidb_plancodec::TYPE_TABLE_ROW_ID_SCAN
+        } else if self.is_full_scan() {
+            tidb_plancodec::TYPE_TABLE_FULL_SCAN
+        } else {
+            tidb_plancodec::TYPE_TABLE_RANGE_SCAN
+        }
+    }
+
+    /// Go `Table.IsCommonHandle`.
+    #[must_use]
+    pub fn is_common_handle(&self) -> bool {
+        self.table.as_ref().is_some_and(|table| table.read().is_common_handle)
+    }
+
+    /// Go `IsFullScan`: every range is full, and none is decided at run time.
     #[must_use]
     pub fn is_full_scan(&self) -> bool {
-        if self.have_cor_col() {
+        if !self.range_info.is_empty() || self.have_cor_col() {
             return false;
         }
         let unsigned_int_handle = self.table.as_ref().is_some_and(|table| {
@@ -3413,6 +3325,12 @@ impl PhysicalIndexScan {
     #[must_use]
     pub fn have_cor_col(&self) -> bool {
         have_cor_col(&self.access_condition)
+    }
+
+    /// Go `TP`.
+    #[must_use]
+    pub fn tp(&self) -> &'static str {
+        if self.is_full_scan() { tidb_plancodec::TYPE_INDEX_FULL_SCAN } else { tidb_plancodec::TYPE_INDEX_RANGE_SCAN }
     }
 
     /// Go `IsFullScan`: every range is full, and none is decided at run time.
@@ -4229,18 +4147,41 @@ impl PhysicalPlan {
     /// Go `Plan.TP()`.
     #[must_use]
     pub fn tp(&self) -> &str {
-        self.base().base.tp()
+        self.tp_as_child(false)
     }
 
-    /// Go `Plan.ExplainID(...)`.
+    /// Go `Plan.TP(isChildOfIndexLookUp)`.
+    #[must_use]
+    pub fn tp_as_child(&self, is_child_of_index_look_up: bool) -> &str {
+        match self {
+            Self::TableScan(scan) => scan.tp(is_child_of_index_look_up),
+            Self::IndexScan(scan) => scan.tp(),
+            Self::PointGet(_) => tidb_plancodec::TYPE_POINT_GET,
+            Self::BatchPointGet(_) => tidb_plancodec::TYPE_BATCH_POINT_GET,
+            // The joins of one logical join are built from one base, which
+            // holds the logical operator's name.
+            Self::HashJoin(_) => tidb_plancodec::TYPE_HASH_JOIN,
+            Self::MergeJoin(_) => tidb_plancodec::TYPE_MERGE_JOIN,
+            Self::IndexJoin(_) => tidb_plancodec::TYPE_INDEX_JOIN,
+            Self::IndexHashJoin(_) => tidb_plancodec::TYPE_INDEX_HASH_JOIN,
+            _ => self.base().base.tp(),
+        }
+    }
+
+    /// Go `Plan.ExplainID()`; `ignore_suffix` is the statement's
+    /// `IgnoreExplainIDSuffix`.
     #[must_use]
     pub fn explain_id(&self, ignore_suffix: bool) -> String {
+        self.explain_id_as_child(false, ignore_suffix)
+    }
+
+    /// Go `Plan.ExplainID(isChildOfIndexLookUp)`.
+    #[must_use]
+    pub fn explain_id_as_child(&self, is_child_of_index_look_up: bool, ignore_suffix: bool) -> String {
         match self {
-            Self::TableScan(scan) => scan
-                .resolved_explain_id(ignore_suffix)
-                .unwrap_or_else(|| self.base().base.explain_id(ignore_suffix)),
-            Self::IndexScan(scan) => scan.resolved_explain_id(ignore_suffix),
-            _ => self.base().base.explain_id(ignore_suffix),
+            Self::CTEStorage(storage) => storage.explain_id(),
+            _ if ignore_suffix => self.tp_as_child(is_child_of_index_look_up).to_owned(),
+            _ => format!("{}_{}", self.tp_as_child(is_child_of_index_look_up), self.id()),
         }
     }
 
@@ -4783,7 +4724,6 @@ impl PhysicalPlan {
                 ranges: op.ranges.clone(),
                 access_condition: op.access_condition.clone(),
                 range_info: op.range_info.clone(),
-                resolved_descriptor: op.resolved_descriptor,
                 plan_part_info: op.plan_part_info.clone(),
                 filter_condition: op.filter_condition.clone(),
                 late_materialization_filter_condition: op.late_materialization_filter_condition.clone(),

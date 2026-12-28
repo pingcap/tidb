@@ -1,0 +1,72 @@
+## a_plan_digest_reads_gos_normalized_operators
+create table t (a int, b int, c varchar(10), key ia(a))
+create table p (a int, b int) partition by hash(a) partitions 3
+create table s (a int primary key, b int)
+insert into t values (1,1,'x'),(2,2,'y')
+insert into p values (1,1),(2,2)
+insert into s values (1,1),(2,2)
+tiflash replica t
+tiflash replica p
+set global tidb_enable_stmt_summary = 0
+set global tidb_enable_stmt_summary = 1
+set tidb_isolation_read_engines = 'tiflash,tidb'
+set tidb_enforce_mpp = 1
+set tiflash_fine_grained_shuffle_stream_count = 8
+select count(*) from t group by b order by 1
+=> RS 1;1
+select count(*) from p
+=> RS 2
+select count(*) from p join t on p.a = t.b
+=> RS 2
+select t.a from t left join p on t.b = p.b and t.a > 1 and p.a > 2 order by 1
+=> RS 1;2
+select a from t where b = 3 and a in (1, 2, 3)
+=> RS 1;2
+set tidb_isolation_read_engines = 'tikv,tidb'
+select count(*) from information_schema.cluster_processlist where id = 0
+=> RS 0
+select t.a from t left join s on t.b = s.a and t.c = 'x' and s.b > 1 order by t.a
+=> RS 1;2
+select /*+ inl_join(s) */ t.a from t join s on t.b = s.a and s.b > t.a order by t.a
+=> RS 
+select /*+ inl_hash_join(s) */ t.a from t join s on t.b = s.a order by t.a
+=> RS 1;2
+select /*+ merge_join(t, s) */ t.a from t join s on t.b = s.a where t.a + s.b > 1 order by t.a
+=> RS 1;2
+select a from t where a > 1 order by a limit 1
+=> RS 2
+select a, b from t use index(ia) where a between 1 and 5 order by a desc
+=> RS 1|1;2|2
+select b from t order by b desc, a limit 1
+=> RS 2
+select b, max(a) from t group by b order by b
+=> RS 1|1;2|2
+select a from t where exists (select 1 from s where s.a = t.b and s.b > t.a) order by a
+=> RS 
+select b from s where a = 1
+=> RS 1
+select b from s where a in (1, 2) order by b
+=> RS 1;2
+select b from s where a = 1 for update
+=> RS 1
+select digest_text, plan_digest from information_schema.statements_summary where digest_text like 'select%' and digest_text not like '%statements_summary%' order by digest_text
+=> RS select `a` , `b` from `t` where `a` between ? and ? order by `a` desc|c699f8b4dfc9fc608d98c0c9dc142ab2878c4239a1c08508ed6b225953cabbde;select `a` from `t` where `a` > ? order by `a` limit ?|493d7b811a3e7f4073a94b98fc37c22263967d8b57a36ebeb778fad00d45c448;select `a` from `t` where `b` = ? and `a` in ( ... )|5de80be39b169f504da9871e348adca98ddc34c1e31e64d10f721c10e7f3a91b;select `a` from `t` where exists ( select ? from `s` where `s` . `a` = `t` . `b` and `s` . `b` > `t` . `a` ) order by `a`|959345cf82d07938b280d7ffd890a4ae1674e759b520174faade0676feb6a4dd;select `b` , max ( `a` ) from `t` group by `b` order by `b`|4e0a7772e726ef48f11c207faa020b038e66fea6b622b775e58a394c43f88cc6;select `b` from `s` where `a` = ? for update|5889447204756d4a0614d890c886bd7adcd1abb500dce72a7990eef88570f2a5;select `b` from `s` where `a` = ?|5889447204756d4a0614d890c886bd7adcd1abb500dce72a7990eef88570f2a5;select `b` from `s` where `a` in ( ... ) order by `b`|b72b35d1f1465cd97222ddbefae653346d55baafd8b34ce50994f68aebcfd588;select `b` from `t` order by `b` desc , `a` limit ?|4ad01a1679d54ebbc682ba788a1228035ba1e57bae48164d7e4c9d30c2c29df7;select `t` . `a` from `t` join `s` on `t` . `b` = `s` . `a` and `s` . `b` > `t` . `a` order by `t` . `a`|dd037c35b119d41ea43cdb48d82fa0c469aee6226dd5cb14d9e94112281c2841;select `t` . `a` from `t` join `s` on `t` . `b` = `s` . `a` order by `t` . `a`|9ac340a117493ca44efeb83532e40a1af0c0355ac2413a20505cd555eff3e50f;select `t` . `a` from `t` join `s` on `t` . `b` = `s` . `a` where `t` . `a` + `s` . `b` > ? order by `t` . `a`|8d31ba6165f8a1ee7565e4f1523fa21dc3372b9677743f79fa34f102a4c7d678;select `t` . `a` from `t` left join `p` on `t` . `b` = `p` . `b` and `t` . `a` > ? and `p` . `a` > ? order by 1|452a835231d846b981761ebe41084295bb55abda5bf8a36aebf5395acfaa0289;select `t` . `a` from `t` left join `s` on `t` . `b` = `s` . `a` and `t` . `c` = ? and `s` . `b` > ? order by `t` . `a`|e8d3e7ddb0c3863b22b6eb9223eb20386185985663be185fa6b1911f682a1e3c;select count ( ? ) from `information_schema` . `cluster_processlist` where `id` = ?|a09cc2597ae25cf8f80237d5134d82723d736a90f559e48465098751dd1cf399;select count ( ? ) from `p` join `t` on `p` . `a` = `t` . `b`|440c4a8d7f4ae93f70de218705a2ec8103c8cb37c0755bf237374c7a634d68e3;select count ( ? ) from `p`|f9f527b0a04e1c01e0b23327307f26f291174b34019fdd70a61b93c22da15e08;select count ( ? ) from `t` group by `b` order by 1|29a3697177d71cbdd2d14616e99033695b7aaf2e5e7ab14556fec1704a18d9e2
+## dot_names_every_operator_by_its_id
+create table d (a int, b int, c int, key ia(a))
+create table s (a int primary key, b int)
+explain format = 'dot' select * from d where a = 1 and b > 2
+=> RS \ndigraph IndexLookUp_8 {\nsubgraph cluster8{\nnode [style=filled, color=lightgrey]\ncolor=black\nlabel = "root"\n"IndexLookUp_8"\n}\nsubgraph cluster7{\nnode [style=filled, color=lightgrey]\ncolor=black\nlabel = "cop"\n"Selection_7" -> "TableRowIDScan_6"\n}\nsubgraph cluster5{\nnode [style=filled, color=lightgrey]\ncolor=black\nlabel = "cop"\n"IndexRangeScan_5"\n}\n"IndexLookUp_8" -> "Selection_7"\n"IndexLookUp_8" -> "IndexRangeScan_5"\n}\n
+explain format = 'dot' select * from d where a = 1
+=> RS \ndigraph IndexLookUp_7 {\nsubgraph cluster7{\nnode [style=filled, color=lightgrey]\ncolor=black\nlabel = "root"\n"IndexLookUp_7"\n}\nsubgraph cluster6{\nnode [style=filled, color=lightgrey]\ncolor=black\nlabel = "cop"\n"TableRowIDScan_6"\n}\nsubgraph cluster5{\nnode [style=filled, color=lightgrey]\ncolor=black\nlabel = "cop"\n"IndexRangeScan_5"\n}\n"IndexLookUp_7" -> "TableFullScan_6"\n"IndexLookUp_7" -> "IndexRangeScan_5"\n}\n
+explain format = 'dot' select /*+ inl_join(d) */ * from s join d on s.a = d.a
+=> RS \ndigraph Projection_10 {\nsubgraph cluster10{\nnode [style=filled, color=lightgrey]\ncolor=black\nlabel = "root"\n"Projection_10" -> "IndexJoin_21"\n"IndexJoin_21" -> "IndexLookUp_43"\n"IndexJoin_21" -> "TableReader_45"\n}\nsubgraph cluster41{\nnode [style=filled, color=lightgrey]\ncolor=black\nlabel = "cop"\n"TableRowIDScan_41"\n}\nsubgraph cluster42{\nnode [style=filled, color=lightgrey]\ncolor=black\nlabel = "cop"\n"Selection_42" -> "IndexRangeScan_40"\n}\nsubgraph cluster44{\nnode [style=filled, color=lightgrey]\ncolor=black\nlabel = "cop"\n"TableFullScan_44"\n}\n"IndexLookUp_43" -> "TableFullScan_41"\n"IndexLookUp_43" -> "Selection_42"\n"TableReader_45" -> "TableFullScan_44"\n}\n
+explain format = 'dot' select count(*) from d group by b
+=> RS \ndigraph HashAgg_9 {\nsubgraph cluster9{\nnode [style=filled, color=lightgrey]\ncolor=black\nlabel = "root"\n"HashAgg_9" -> "TableReader_10"\n}\nsubgraph cluster5{\nnode [style=filled, color=lightgrey]\ncolor=black\nlabel = "cop"\n"HashAgg_5" -> "TableFullScan_8"\n}\n"TableReader_10" -> "HashAgg_5"\n}\n
+## a_window_prints_its_arguments_unquoted
+create table t (a int, b int, c varchar(10))
+explain format = 'brief' select lead(c, 1, 'x') over (order by a), nth_value(b, 2) over (order by a) from t
+=> RS         └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;      └─TableReader|10000.00|root||data:TableFullScan;    └─Sort|10000.00|root||test.t.a;  └─Window|10000.00|root||nth_value(test.t.b, 2)->Column#8 over(order by test.t.a range between unbounded preceding and current row);Projection|10000.00|root||Column#9->Column#10, Column#8->Column#11;└─Window|10000.00|root||lead(test.t.c, 1, x)->Column#9 over(order by test.t.a)
+explain format = 'brief' select sum(b) over (order by a range between 1 preceding and 2 following) from t
+=> RS       └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;    └─TableReader|10000.00|root||data:TableFullScan;  └─Sort|10000.00|root||test.t.a;Projection|10000.00|root||Column#7->Column#8;└─Window|10000.00|root||sum(cast(test.t.b, decimal(10,0) BINARY))->Column#7 over(order by test.t.a range between 1 preceding and 2 following)
+explain format = 'brief' select sum(b) over (partition by b order by a rows between 1 preceding and current row) from t
+=> RS           └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;        └─TableReader|10000.00|root||data:TableFullScan;      └─ShuffleReceiver|10000.00|root||;    └─Sort|10000.00|root||test.t.b, test.t.a;  └─Window|10000.00|root||sum(cast(test.t.b, decimal(10,0) BINARY))->Column#7 over(partition by test.t.b order by test.t.a rows between 1 preceding and current row);Projection|10000.00|root||Column#7->Column#8;└─Shuffle|10000.00|root||execution info: concurrency:5, data sources:[TableReader]

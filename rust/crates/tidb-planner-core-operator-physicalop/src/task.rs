@@ -1134,9 +1134,7 @@ impl CopTask {
             &table_plan,
             PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_)
         );
-        let is_common_handle = scan
-            .resolved_is_common_handle()
-            .unwrap_or(!self.common_handle_cols.is_empty());
+        let is_common_handle = scan.is_common_handle();
         // Go `adjustReadReqType` (`physical_table_reader.go:299`): a TiFlash
         // reader over an `ExchangeSender` reads through MPP; one whose table
         // scans keep no order reads through a batch request when
