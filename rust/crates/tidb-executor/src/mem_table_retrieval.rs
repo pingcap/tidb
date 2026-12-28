@@ -33,7 +33,7 @@ use crate::driver::DriverError;
 use crate::batch_point_get::prune_batch_partitions;
 use crate::builder::{plan_schema, valid_can_read_temporary_or_cache_table};
 use crate::adapter::exec_stmt::record_tiflash_contained;
-use crate::point_get::point_prune_partitions;
+use crate::point_get::prune_partitions;
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::Mutex;
@@ -528,7 +528,7 @@ pub(crate) fn prepare_execution_plan_node(
         request_memory_table_rows(plan, catalog, ctx);
     }
     if let PhysicalPlan::PointGet(point) = plan {
-        let (_, partition_idx) = point_prune_partitions(point, catalog, ctx)?;
+        let (_, partition_idx) = prune_partitions(point, catalog, ctx)?;
         if let Some(partition) = &mut point.partition {
             partition.partition_idx = partition_idx;
         }
