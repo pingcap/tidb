@@ -33,7 +33,6 @@ long	tidb-expr::eval_binary_full	373
 long	tidb-expr::eval_borrowed_string	196
 long	tidb-expr::eval_numeric_cast_with_type	257
 long	tidb-expr::funcs	344
-long	tidb-expr::new	510
 long	tidb-expr::scalar_expr_supported_by_tikv	159
 long	tidb-go-jsonschema::validate	248
 long	tidb-model::get_args_v1	155

@@ -1152,7 +1152,6 @@ type	tidb-distsql::PagingConfig tidb-kv::Paging	4
 type	tidb-domain-affinity::AffinityGroup tikv-client-rs::AffinityGroup	5
 type	tidb-domain-affinity::AffinityGroupState tikv-client-rs::AffinityGroupState	4
 type	tidb-domain-infosync::ResourceManagerClient tikv-client-rs::ResourceGroupProvider	5
-type	tidb-domain::RelatedSchemaChange tidb-infoschema-isvalidator::RelatedSchemaChange	3
 type	tidb-dxf-execute::SubtaskSummary tidb-dxf-execute::SubtaskSummaryJson	6
 type	tidb-dxf-importinto::CollectConflictsStepExecutor tidb-dxf-importinto::ConflictResolutionStepExecutor	7	Go collectConflictsStepExecutor and conflictResolutionStepExecutor
 type	tidb-dxf-metering::MeteringData tidb-metering-sdk::MeteringData	4
