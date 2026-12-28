@@ -47,10 +47,15 @@ func (c *mviewScheduleExprChecker) Enter(node ast.Node) bool {
 		switch n.FnName.L {
 		case ast.Database, ast.Schema, ast.User, ast.SessionUser, ast.SystemUser,
 			ast.CurrentUser, ast.CurrentRole, ast.CurrentResourceGroup, ast.ConnectionID,
-			ast.LastInsertId, ast.RowCount, ast.FoundRows, ast.GetVar, ast.SetVar, ast.GetParam,
+			ast.LastInsertId, ast.LastVal, ast.RowCount, ast.FoundRows, ast.GetVar, ast.SetVar, ast.GetParam,
 			ast.GetLock, ast.ReleaseLock, ast.ReleaseAllLocks, ast.IsFreeLock, ast.IsUsedLock:
 			c.err = dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
 				fmt.Sprintf("%s expression cannot use session-dependent function %s()", c.clause, strings.ToUpper(n.FnName.L)))
+		case ast.Sleep, ast.Benchmark, ast.NextVal, ast.SetVal:
+			// Schedule evaluation runs synchronously in the DDL worker and may be
+			// retried. It must not block the worker or modify a sequence on retry.
+			c.err = dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
+				fmt.Sprintf("%s expression cannot use function %s()", c.clause, strings.ToUpper(n.FnName.L)))
 		}
 	}
 	return c.err != nil

@@ -164,6 +164,8 @@ func TestCreateMaterializedViewLogPurgeExprTypeValidation(t *testing.T) {
 	require.ErrorContains(t, err, "PURGE START WITH expression cannot use session-dependent function SCHEMA()")
 	err = tk.ExecToErr("create materialized view log on t (a) purge start with if(release_all_locks() = 0, now(), null) next now() + interval 1 hour")
 	require.ErrorContains(t, err, "PURGE START WITH expression cannot use session-dependent function RELEASE_ALL_LOCKS()")
+	err = tk.ExecToErr("create materialized view log on t (a) purge start with if(benchmark(1, 1) = 0, now(), null) next now() + interval 1 hour")
+	require.ErrorContains(t, err, "PURGE START WITH expression cannot use function BENCHMARK()")
 	tk.MustExec("create table t_date_schedule (a int)")
 	tk.MustExec("create materialized view log on t_date_schedule (a) purge next cast('2030-01-02' as date)")
 	tk.MustExec("create table t_current_date_schedule (a int)")
@@ -227,6 +229,19 @@ func TestAlterMaterializedViewLogPurgeExprTypeValidation(t *testing.T) {
 
 	err = tk.ExecToErr("alter materialized view log on t purge next if(@@session.time_zone = 'UTC', now(), current_date)")
 	require.ErrorContains(t, err, "PURGE NEXT expression cannot reference variables")
+
+	tk.MustExec("create sequence test.s")
+	for _, tc := range []struct{ call, name string }{
+		{"nextval(test.s)", "NEXTVAL"},
+		{"next value for test.s", "NEXTVAL"},
+		{"setval(test.s, 100)", "SETVAL"},
+	} {
+		t.Run(tc.call, func(t *testing.T) {
+			err := tk.ExecToErr(fmt.Sprintf("alter materialized view log on t purge next if(%s > 0, now() + interval 1 hour, null)", tc.call))
+			require.ErrorContains(t, err, "PURGE NEXT expression cannot use function "+tc.name+"()")
+		})
+	}
+	tk.MustQuery("select nextval(test.s)").Check(testkit.Rows("1"))
 
 	err = tk.ExecToErr("alter materialized view log on t purge immediate")
 	require.ErrorContains(t, err, "PURGE IMMEDIATE is not supported for ALTER MATERIALIZED VIEW LOG")
