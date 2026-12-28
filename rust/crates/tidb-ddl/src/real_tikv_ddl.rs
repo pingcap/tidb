@@ -285,6 +285,27 @@ impl ClusterDdlError {
     }
 }
 
+impl tidb_kv::NewTxnError for ClusterDdlError {
+    /// Go `kv.IsTxnRetryableError`.
+    fn is_retryable(&self) -> bool {
+        match self {
+            Self::ConcurrentSchemaChange { .. } => true,
+            Self::Commit(error) | Self::IndexBackfill(error) => is_txn_retryable_identity(error.identity),
+            Self::Plan(error) | Self::Backfill(error) => is_txn_retryable_job_error(error),
+            Self::Transaction(error) => is_txn_retryable_job_error(&DdlPlanError::from_cause(error.as_ref())),
+            Self::NotCommitted(_) | Self::Undetermined(_) | Self::SchemaSync(_) => false,
+        }
+    }
+
+    fn txn_retryable() -> Self {
+        classify_session_ddl_commit_error(0, MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE))
+    }
+
+    fn new_error(message: &str) -> Self {
+        Self::backfill_message(message)
+    }
+}
+
 impl From<tidb_gocontext::CtxError> for ClusterDdlError {
     fn from(error: tidb_gocontext::CtxError) -> Self {
         Self::backfill_message(error.to_string())
