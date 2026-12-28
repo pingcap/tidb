@@ -4335,9 +4335,9 @@ func (b *PlanBuilder) getDefaultValueForInsert(col *table.Column) (*expression.C
 }
 
 // resolveGeneratedColumns resolves generated columns with their generation expressions respectively.
-// If non-empty onDups is passed in, it will be **modified in place** and record columns in on-duplicate list
+// If not-nil onDups is passed in, it will be **modified in place** and record columns in on-duplicate list.
 func (b *PlanBuilder) resolveGeneratedColumns(ctx context.Context, columns []*table.Column, onDups map[string]struct{}, mockPlan base.LogicalPlan) (igc physicalop.InsertGeneratedColumns, err error) {
-	if len(onDups) > 0 {
+	if onDups != nil {
 		// Pre-populate columns with ON UPDATE CURRENT_TIMESTAMP before iterating generated
 		// columns, so generated columns declared earlier in the table still see them.
 		for _, column := range columns {
@@ -4375,7 +4375,7 @@ func (b *PlanBuilder) resolveGeneratedColumns(ctx context.Context, columns []*ta
 		}
 
 		igc.Exprs = append(igc.Exprs, expr)
-		if len(onDups) == 0 {
+		if onDups == nil {
 			continue
 		}
 		// There may be chain dependencies between columns,
@@ -4515,27 +4515,33 @@ func (b *PlanBuilder) buildInsert(ctx context.Context, insert *ast.InsertStmt) (
 		}
 	}
 
-	mockTablePlan.SetSchema(insertPlan.Schema4OnDuplicate)
-	mockTablePlan.SetOutputNames(insertPlan.Names4OnDuplicate)
+	// Keep onDupColSet nil when there is no ON DUPLICATE KEY UPDATE clause so
+	// resolveGeneratedColumns distinguishes plain INSERT from an upsert whose
+	// assignments were all skipped (e.g. ON DUPLICATE KEY UPDATE g = DEFAULT).
+	var onDupColSet map[string]struct{}
+	if len(insert.OnDuplicate) > 0 {
+		mockTablePlan.SetSchema(insertPlan.Schema4OnDuplicate)
+		mockTablePlan.SetOutputNames(insertPlan.Names4OnDuplicate)
 
-	var onDupMemo *onDuplicateExprMemo
-	if b.ctx.GetSessionVars().EnableOnDuplicateExprReuse && hasEnoughOnDuplicateFunctionsForExpressionReuse(insert.OnDuplicate) {
-		onDupMemo = newOnDuplicateExprMemo()
-		insertPlan.OnDuplicateExpressionReuseEnabled = true
-	}
-	onDupColSet, err := insertPlan.ResolveOnDuplicate(insert.OnDuplicate, tableInfo, func(node ast.ExprNode) (expression.Expression, error) {
-		return b.rewriteInsertOnDuplicateUpdate(ctx, node, mockTablePlan, insertPlan, onDupMemo)
-	})
-	if err != nil {
-		return nil, err
-	}
-	if err = b.checkMaskingPolicyRestrictOnDuplicate(ctx, insertPlan, tableInfo); err != nil {
-		return nil, err
-	}
-	if len(insertPlan.OnDuplicate) > 0 {
-		// The assignments are evaluated on the existing row.
-		if err = recordMaskingPolicyRowRead(ctx, b.ctx, b.is, tableInfo); err != nil {
+		var onDupMemo *onDuplicateExprMemo
+		if b.ctx.GetSessionVars().EnableOnDuplicateExprReuse && hasEnoughOnDuplicateFunctionsForExpressionReuse(insert.OnDuplicate) {
+			onDupMemo = newOnDuplicateExprMemo()
+			insertPlan.OnDuplicateExpressionReuseEnabled = true
+		}
+		onDupColSet, err = insertPlan.ResolveOnDuplicate(insert.OnDuplicate, tableInfo, func(node ast.ExprNode) (expression.Expression, error) {
+			return b.rewriteInsertOnDuplicateUpdate(ctx, node, mockTablePlan, insertPlan, onDupMemo)
+		})
+		if err != nil {
 			return nil, err
+		}
+		if err = b.checkMaskingPolicyRestrictOnDuplicate(ctx, insertPlan, tableInfo); err != nil {
+			return nil, err
+		}
+		if len(insertPlan.OnDuplicate) > 0 {
+			// The assignments are evaluated on the existing row.
+			if err = recordMaskingPolicyRowRead(ctx, b.ctx, b.is, tableInfo); err != nil {
+				return nil, err
+			}
 		}
 	}
 
