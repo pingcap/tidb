@@ -7369,9 +7369,9 @@ ENGINE=INNODB PARTITION BY LINEAR HASH (a) PARTITIONS 1;`, true, "CREATE TABLE `
 		{"create table t1 (a int) partition by range (a)", false, ""},
 		{"create table t1 (a int) partition by list (a)", false, ""},
 		{"create table t1 (a int) partition by system_time", false, ""},
-		// SYSTEM_TIME required 2 or more partitions
-		{"create table t1 (a int) partition by system_time (partition x history)", false, ""},
-		{"create table t1 (a int) partition by system_time (partition x current)", false, ""},
+		// SYSTEM_TIME partition definitions are syntactically accepted, although TiDB does not support SYSTEM_TIME partitioning.
+		{"create table t1 (a int) partition by system_time (partition x history)", true, "CREATE TABLE `t1` (`a` INT) PARTITION BY SYSTEM_TIME (PARTITION `x` HISTORY)"},
+		{"create table t1 (a int) partition by system_time (partition x current)", true, "CREATE TABLE `t1` (`a` INT) PARTITION BY SYSTEM_TIME (PARTITION `x` CURRENT)"},
 
 		// number of columns and number of values in VALUES clauses must match
 		{"create table t1 (a int, b int) partition by range (a) (partition x values less than (10, 20))", false, ""},

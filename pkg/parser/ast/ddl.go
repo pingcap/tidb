@@ -6057,7 +6057,7 @@ func (n *PartitionOptions) Validate() error {
 			return ErrPartitionsMustBeDefined.GenWithStackByArgs(n.Tp)
 		}
 	case PartitionTypeSystemTime:
-		if len(n.Definitions) < 2 {
+		if len(n.Definitions) == 0 {
 			return ErrSystemVersioningWrongPartitions
 		}
 	}
