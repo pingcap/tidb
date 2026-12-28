@@ -746,6 +746,38 @@ func TestInternalUserAdminAPIMTLS(t *testing.T) {
 		require.Equal(t, 1, loginCapableUsers)
 	})
 
+	t.Run("delete does not conflict with user advisory lock", func(t *testing.T) {
+		ts, client, db := startUserAdminMTLSServer(t)
+		_, err := db.Exec("CREATE USER 'advisory_lock_target'@'%' IDENTIFIED BY 'Passw0rd!'")
+		require.NoError(t, err)
+
+		conn, err := db.Conn(context.Background())
+		require.NoError(t, err)
+		defer func() {
+			_, _ = conn.ExecContext(context.Background(), "SELECT RELEASE_LOCK('tidb_status_api_user_admin_delete')")
+			require.NoError(t, conn.Close())
+		}()
+
+		var locked int
+		require.NoError(t, conn.QueryRowContext(context.Background(), "SELECT GET_LOCK('tidb_status_api_user_admin_delete', 0)").Scan(&locked))
+		require.Equal(t, 1, locked)
+
+		req, err := http.NewRequest(http.MethodDelete, ts.StatusURL("/internal/v1/users/advisory_lock_target"), nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, http.StatusNoContent, resp.StatusCode)
+
+		var remaining int
+		require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM mysql.user WHERE User = 'advisory_lock_target' AND Host = '%'").Scan(&remaining))
+		require.Equal(t, 0, remaining)
+		var lockRowCount int
+		require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM mysql.tidb WHERE VARIABLE_NAME = 'tidb_status_api_user_admin_delete'").Scan(&lockRowCount))
+		require.Equal(t, 0, lockRowCount)
+	})
+
 	t.Run("only default host is managed", func(t *testing.T) {
 		ts, client, db := startUserAdminMTLSServer(t)
 		_, err := db.Exec("CREATE USER 'hostscope'@'127.0.0.1' IDENTIFIED BY 'LocalPassw0rd!'")

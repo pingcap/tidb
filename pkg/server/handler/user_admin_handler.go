@@ -239,6 +239,21 @@ func (h UserDeleteHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	ctx := kv.WithInternalSourceType(req.Context(), kv.InternalTxnOthers)
+	lockSe, err := session.CreateSession(h.store)
+	if err != nil {
+		auditUserAdminStmt(req, auditStmt, err)
+		WriteErrorWithCode(w, http.StatusInternalServerError, err)
+		return
+	}
+	releaseLock, err := acquireUserAdminDeleteLock(ctx, lockSe, userAdminLockTimeoutInSeconds)
+	if err != nil {
+		err = errors.Annotate(err, "failed to acquire user admin delete lock")
+		auditUserAdminStmt(req, auditStmt, err)
+		WriteErrorWithCode(w, http.StatusConflict, err)
+		return
+	}
+	defer releaseLock()
+
 	se, err := session.CreateSession(h.store)
 	if err != nil {
 		auditUserAdminStmt(req, auditStmt, err)
@@ -246,13 +261,6 @@ func (h UserDeleteHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	defer se.Close()
-	if err := se.GetAdvisoryLock(userAdminDeleteLock, userAdminLockTimeoutInSeconds); err != nil {
-		err = errors.Annotate(err, "failed to acquire user admin delete lock")
-		auditUserAdminStmt(req, auditStmt, err)
-		WriteErrorWithCode(w, http.StatusConflict, err)
-		return
-	}
-	defer se.ReleaseAdvisoryLock(userAdminDeleteLock)
 
 	exists, err := userHostExists(ctx, se, username, defaultUserHost)
 	if err != nil {
@@ -496,6 +504,32 @@ func (h UserRolesHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 type roleIdentity struct {
 	name string
 	host string
+}
+
+func acquireUserAdminDeleteLock(ctx context.Context, lockSe sessionapi.Session, timeoutSeconds int64) (func(), error) {
+	release := func() {
+		rollbackCtx := kv.WithInternalSourceType(context.WithoutCancel(ctx), kv.InternalTxnOthers)
+		_, rollbackErr := lockSe.ExecuteInternal(rollbackCtx, "ROLLBACK")
+		terror.Log(rollbackErr)
+		lockSe.Close()
+	}
+	if _, err := lockSe.ExecuteInternal(ctx, "SET innodb_lock_wait_timeout = %?", timeoutSeconds); err != nil {
+		release()
+		return nil, err
+	}
+	if _, err := lockSe.ExecuteInternal(ctx, "BEGIN PESSIMISTIC"); err != nil {
+		release()
+		return nil, err
+	}
+	if _, err := lockSe.ExecuteInternal(
+		ctx,
+		"INSERT INTO mysql.tidb (VARIABLE_NAME, VARIABLE_VALUE) VALUES (%?, '')",
+		userAdminDeleteLock,
+	); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
 
 func userHostExists(ctx context.Context, se sessionapi.Session, username, host string) (bool, error) {
