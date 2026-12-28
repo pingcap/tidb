@@ -58,6 +58,7 @@ type Syncer struct {
 	endpointClaim   *statusEndpointClaim
 	session         *concurrency.Session
 	topologySession *concurrency.Session
+	topologySyncCh  chan struct{}
 }
 
 // serverInfoKeyPath returns the etcd key path for the given server ID under
@@ -123,6 +124,7 @@ func newSyncer(
 		reporter:       reporter,
 		serverInfoPath: serverInfoKeyPath(uuid),
 		endpointClaim:  newStatusEndpointClaim(etcdCli, info, claimEnabled),
+		topologySyncCh: make(chan struct{}, 1),
 	}
 	is.info.Store(info)
 	return is
@@ -245,7 +247,18 @@ func (s *Syncer) UpdateServerLabel(ctx context.Context, labels map[string]string
 	}
 	// update the dynamic info in the global info syncer after put etcd success.
 	s.setDynamicServerInfo(dynamicInfo)
+	s.triggerTopologySync()
 	return nil
+}
+
+func (s *Syncer) triggerTopologySync() {
+	if s.topologySyncCh == nil {
+		return
+	}
+	select {
+	case s.topologySyncCh <- struct{}{}:
+	default:
+	}
 }
 
 // cloneDynamicServerInfo returns a clone of the dynamic server info.
@@ -485,19 +498,27 @@ func (s *Syncer) TopologySyncLoop(exitCh chan struct{}) {
 	for {
 		select {
 		case <-ticker.C:
-			err := s.StoreTopologyInfo(context.Background())
-			if err != nil {
-				logutil.BgLogger().Warn("refresh topology in loop failed", zap.Error(err))
-			}
+		case <-s.topologySyncCh:
 		case <-s.TopologyDone():
+			if isExitRequested(exitCh) {
+				return
+			}
 			logutil.BgLogger().Info("server topology syncer need to restart")
 			if err := s.RestartTopology(context.Background()); err != nil {
 				logutil.BgLogger().Warn("server topology syncer restart failed", zap.Error(err))
 			} else {
 				logutil.BgLogger().Info("server topology syncer restarted")
 			}
+			continue
 		case <-exitCh:
 			return
+		}
+		if isExitRequested(exitCh) {
+			return
+		}
+		err := s.StoreTopologyInfo(context.Background())
+		if err != nil {
+			logutil.BgLogger().Warn("refresh topology in loop failed", zap.Error(err))
 		}
 	}
 }
