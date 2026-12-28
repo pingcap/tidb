@@ -1064,6 +1064,7 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 	// 4. Calculate the Histogram part selectivity.
 	// The buckets upper bounds and the Bucket.Repeat are used like the TopN above.
 	// The buckets lower bounds are used as random samples and are regarded equally.
+	var bucketRepeatTotalCnt int64
 	if hist != nil && histTotalCnt > 0 {
 		selected = selected[:0]
 		// hist.Bounds is a stats-cache chunk that can be shared by planner sessions.
@@ -1093,7 +1094,7 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 				return false, 0, err
 			}
 		}
-		var bucketRepeatTotalCnt, bucketRepeatSelectedCnt, lowerBoundMatchCnt int64
+		var bucketRepeatSelectedCnt, lowerBoundMatchCnt int64
 		for i := range hist.Buckets {
 			bucketRepeatTotalCnt += hist.Buckets[i].Repeat
 			if len(selected) < 2*i {
@@ -1118,6 +1119,16 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 		histSel *= histTotalCnt / totalCnt
 	}
 
+	// A zero-hit sample of a non-prefix LIKE can miss values inside histogram
+	// buckets. Only the rows outside TopN, NULL and the bucket upper-bound
+	// repeats can match. Keep the pattern-based estimate within that mass.
+	residualCount := histTotalCnt - float64(bucketRepeatTotalCnt)
+	if residualCount > 0 && topNSelectedCnt == 0 && histSel == 0 && !slices.Contains(selected, true) {
+		if ok, sel, err := estimateZeroHitLike(sctx, filters, col, hist, topn, isIndex, residualCount/totalCnt); ok || err != nil {
+			return ok, sel, err
+		}
+	}
+
 	// 5. Calculate the NULL part selectivity.
 	// Errors in this staged would be returned, but would not make this entire method fail.
 	if keyMatcher != nil {
@@ -1137,6 +1148,77 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 	// 6. Get the final result.
 	res := topNSel + histSel + nullSel
 	return true, res, err
+}
+
+// estimateZeroHitLike estimates a direct, positive LIKE with leading wildcards
+// and a literal when the sample may omit matching values. residualSel bounds
+// the estimate by the fraction of rows whose values are not accounted for.
+func estimateZeroHitLike(sctx planctx.PlanContext, filter expression.Expression, col *expression.Column,
+	hist *statistics.Histogram, topn *statistics.TopN, isIndex bool, residualSel float64) (bool, float64, error) {
+	if !sctx.GetSessionVars().EnableEvalTopNEstimationForStrMatch() || !types.IsString(col.RetType.GetType()) {
+		return false, 0, nil
+	}
+	like, ok := filter.(*expression.ScalarFunction)
+	if !ok || like.FuncName.L != ast.Like {
+		return false, 0, nil
+	}
+	pattern, escape, ok := constLikePattern(sctx, like)
+	if !ok {
+		return false, 0, nil
+	}
+	if argCol, ok := like.GetArgs()[0].(*expression.Column); !ok || argCol.UniqueID != col.UniqueID {
+		return false, 0, nil
+	}
+	_, patTypes := stringutil.CompilePatternInner(pattern, escape)
+	if len(patTypes) == 0 || patTypes[0] == stringutil.PatMatch ||
+		!slices.Contains(patTypes, stringutil.PatAny) || !slices.Contains(patTypes, stringutil.PatMatch) {
+		return false, 0, nil
+	}
+
+	// Stats v2 NDV includes TopN. Treat NDV <= observed distinct values as
+	// exhaustive for estimation purposes; NDV is itself an estimate. A zero
+	// NDV with residual histogram rows does not establish exhaustiveness.
+	observedNDV := int64(topn.Num())
+	if hist.NDV > 0 && hist.NDV <= observedNDV+int64(hist.Len())*2 {
+		if hist.NDV <= observedNDV {
+			return false, 0, nil
+		}
+		// Count the union of TopN and distinct histogram bounds. Global
+		// histograms may retain TopN values as bounds even though TopN owns
+		// their rows. Access the bound column directly to ignore the Sel on
+		// the shared histogram chunk.
+		bounds := hist.Bounds.Column(0)
+		var previous string
+		var encoded []byte
+		for i := range bounds.Rows() {
+			value := bounds.GetString(i)
+			if i > 0 && value == previous {
+				continue
+			}
+			previous = value
+			if topn.Num() > 0 {
+				key := bounds.GetBytes(i)
+				if !isIndex {
+					// Column bounds already store collation keys. Encode
+					// their bytes without applying the collation again.
+					var err error
+					encoded, err = codec.EncodeKey(sctx.GetSessionVars().StmtCtx.TimeZone(), encoded[:0], types.NewBytesDatum(key))
+					if err != nil {
+						return false, 0, err
+					}
+					key = encoded
+				}
+				if topn.FindTopN(key) >= 0 {
+					continue
+				}
+			}
+			observedNDV++
+			if hist.NDV <= observedNDV {
+				return false, 0, nil
+			}
+		}
+	}
+	return true, min(likePatternSelectivity(pattern, escape), residualSel), nil
 }
 
 // sortKeyLikeMatcher evaluates `col [NOT] LIKE 'pattern'` on the sort keys kept in the
@@ -1224,8 +1306,8 @@ const (
 )
 
 // likePatternSelectivity guesses the selectivity of a LIKE from its pattern alone.
-// It knows nothing about the data, so it is only for patterns that cannot be
-// checked against statistics.
+// It knows nothing about the data, so it is only for patterns without a
+// reliable estimate from statistics.
 // An empty pattern uses the default string match selectivity. A non-empty pattern
 // without a literal character, such as '%', filters nothing by content.
 // A pattern with one literal character gets the general default selectivity, and

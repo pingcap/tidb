@@ -2360,6 +2360,259 @@ func TestDefaultStringMatchSelectivityZeroImprovesLikeEstimation(t *testing.T) {
 
 	// The default estimate is 0.8 * 100 = 80, while the topN assisted estimate should be around 5, which is much closer to the actual row count.
 	require.Less(t, math.Abs(topNAssistedEstimate-actualRows), math.Abs(defaultEstimate-actualRows))
+
+	t.Run("NonExhaustiveZeroMatches", func(t *testing.T) {
+		oldCollation := collate.NewCollationEnabled()
+		collate.SetNewCollationEnabledForTest(true)
+		defer collate.SetNewCollationEnabledForTest(oldCollation)
+		for _, collation := range []string{"utf8mb4_bin", "utf8mb4_general_ci"} {
+			t.Run(collation, func(t *testing.T) {
+				testNonExhaustiveLikeZeroMatches(t, collation)
+			})
+		}
+	})
+}
+
+func testNonExhaustiveLikeZeroMatches(t *testing.T, collation string) {
+	sctx := mock.NewContext()
+	sctx.GetSessionVars().DefaultStrMatchSelectivity = 0
+	tp := types.NewFieldType(mysql.TypeVarchar)
+	tp.SetCharset("utf8mb4")
+	tp.SetCollate(collation)
+	appendBucket := func(hist *statistics.Histogram, lower, upper string, count, repeat int64) {
+		// A non-binary collation stores sort keys in the histogram.
+		lo := types.NewBytesDatum(collate.GetCollator(collation).Key(lower))
+		hi := types.NewBytesDatum(collate.GetCollator(collation).Key(upper))
+		hist.AppendBucket(&lo, &hi, count, repeat)
+	}
+
+	// Each bucket represents 1000 distinct values ending in "a", "m000"
+	// through "m996", "xy", and "z". Only "xy" matches the suffix, and
+	// neither of the two sampled bounds matches it.
+	const histCount, topNCount = 32000, 2000
+	hist := statistics.NewHistogram(1, histCount+1, 0, 0, tp, 32, 0)
+	for i := range 32 {
+		appendBucket(hist, fmt.Sprintf("%04d-a", i), fmt.Sprintf("%04d-z", i), int64((i+1)*1000), 1)
+	}
+	encoded, err := codec.EncodeKey(time.UTC, nil, types.NewCollationStringDatum("common", collation))
+	require.NoError(t, err)
+	colStats := &statistics.Column{
+		Info:              &model.ColumnInfo{ID: 1, Name: ast.NewCIStr("a"), FieldType: *tp},
+		Histogram:         *hist,
+		TopN:              &statistics.TopN{TopN: []statistics.TopNMeta{{Encoded: encoded, Count: topNCount}}},
+		StatsLoadedStatus: statistics.NewStatsFullLoadStatus(),
+		StatsVer:          statistics.Version2,
+	}
+	coll := statistics.NewHistColl(1, histCount+topNCount, 0, 1, 0)
+	coll.SetCol(1, colStats)
+	col := &expression.Column{ID: 1, UniqueID: 1, RetType: tp}
+	likeWithEscape := func(pattern string, escape byte) expression.Expression {
+		filter, err := expression.NewFunction(sctx, ast.Like, types.NewFieldType(mysql.TypeLonglong), col,
+			&expression.Constant{Value: types.NewCollationStringDatum(pattern, collation), RetType: tp},
+			&expression.Constant{Value: types.NewIntDatum(int64(escape)), RetType: types.NewFieldType(mysql.TypeLonglong)})
+		require.NoError(t, err)
+		return filter
+	}
+	like := func(pattern string) expression.Expression { return likeWithEscape(pattern, '\\') }
+	checkSample := func(filter expression.Expression, wantOK bool, wantSel float64) {
+		ok, sel, err := cardinality.GetSelectivityByFilter(sctx, coll, filter)
+		require.NoError(t, err)
+		require.Equal(t, wantOK, ok)
+		require.InDelta(t, wantSel, sel, 1e-12)
+	}
+	filter := like("%xy")
+	ok, sampled, err := cardinality.GetSelectivityByFilter(sctx, coll, filter)
+	require.NoError(t, err)
+	selectivity, err := cardinality.Selectivity(sctx, coll, []expression.Expression{filter}, nil)
+	require.NoError(t, err)
+	t.Logf("estimate accepted=%t, selectivity=%g, estimated rows=%g", ok, sampled, selectivity*float64(coll.RealtimeCount))
+	// The one-row floor would underestimate even a single matching interior
+	// value per bucket by a factor of 32. Zero sampled matches must fall back.
+	require.True(t, ok)
+	require.InEpsilon(t, 0.24, sampled, 1e-12)
+	require.InEpsilon(t, 0.24, selectivity, 1e-12)
+
+	// A match on either a histogram bound or a TopN item keeps the existing
+	// weighted estimate. A prefix pattern is still estimated as before.
+	checkSample(like("%z"), true, 32.0/(histCount+topNCount))
+	checkSample(like("%common"), true, float64(topNCount)/(histCount+topNCount))
+	checkSample(like("xy%"), true, 0)
+	checkSample(like(`\%xy`), true, 0)
+	negated, err := expression.NewFunction(sctx, ast.UnaryNot, types.NewFieldType(mysql.TypeLonglong), filter)
+	require.NoError(t, err)
+	checkSample(negated, true, 1)
+	ilike, err := expression.NewFunction(sctx, ast.Ilike, types.NewFieldType(mysql.TypeLonglong), col,
+		&expression.Constant{Value: types.NewCollationStringDatum("%xy", collation), RetType: tp},
+		&expression.Constant{Value: types.NewIntDatum(int64('\\')), RetType: types.NewFieldType(mysql.TypeLonglong)})
+	require.NoError(t, err)
+	checkSample(ilike, collation == "utf8mb4_bin", 0)
+	if collation == "utf8mb4_bin" {
+		regexp, err := expression.NewFunction(sctx, ast.Regexp, types.NewFieldType(mysql.TypeLonglong), col,
+			&expression.Constant{Value: types.NewCollationStringDatum("xy$", collation), RetType: tp})
+		require.NoError(t, err)
+		checkSample(regexp, true, 0)
+		equal, err := expression.NewFunction(sctx, ast.EQ, types.NewFieldType(mysql.TypeLonglong), col,
+			&expression.Constant{Value: types.NewCollationStringDatum("xy", collation), RetType: tp})
+		require.NoError(t, err)
+		checkSample(equal, true, 0)
+		combined, err := expression.NewFunction(sctx, ast.LogicAnd, types.NewFieldType(mysql.TypeLonglong), filter, like("%z"))
+		require.NoError(t, err)
+		checkSample(combined, true, 0)
+	}
+	for _, explicit := range []float64{0.3, 0.8} {
+		sctx.GetSessionVars().DefaultStrMatchSelectivity = explicit
+		checkSample(filter, true, 0)
+		sel, err := cardinality.Selectivity(sctx, coll, []expression.Expression{filter}, nil)
+		require.NoError(t, err)
+		require.InDelta(t, explicit, sel, 1e-12)
+	}
+	sctx.GetSessionVars().DefaultStrMatchSelectivity = 0
+
+	// A histogram without any TopN entries also has unobserved interior values.
+	topN := colStats.TopN
+	colStats.TopN = nil
+	colStats.NDV = histCount
+	coll.RealtimeCount = histCount
+	checkSample(filter, true, 0.24)
+	colStats.TopN = topN
+
+	// A singleton bucket's lower and upper bounds are the same distinct value.
+	// With one TopN item and three distinct bounds, NDV=4 is exhaustive but
+	// NDV=5 is not, even though there are four stored histogram bounds.
+	hist = statistics.NewHistogram(1, 4, 0, 0, tp, 2, 0)
+	appendBucket(hist, "alpha", "alpha", 3, 3)
+	appendBucket(hist, "beta", "gamma", 10, 4)
+	colStats.Histogram = *hist
+	coll.RealtimeCount = topNCount + 10
+	checkSample(filter, true, 0)
+	colStats.NDV = 5
+	checkSample(filter, true, 3.0/(topNCount+10))
+
+	// A TopN covering the entire NDV is also exhaustive.
+	colStats.Histogram = *statistics.NewHistogram(1, 1, 0, 0, tp, 0, 0)
+	coll.RealtimeCount = topNCount
+	checkSample(filter, true, 0)
+	colStats.NDV = 2
+	checkSample(filter, true, 0)
+
+	// Known non-matching values cannot contribute to the fallback estimate.
+	for _, tc := range []struct {
+		name      string
+		topNCount uint64
+		nullCount int64
+		histCount int64
+		repeat    int64
+		ndv       int64
+		want      float64
+	}{
+		{name: "high-topn", topNCount: 9900, histCount: 100, repeat: 20, ndv: 4, want: 0.008},
+		{name: "high-null", nullCount: 9900, histCount: 100, repeat: 20, ndv: 3, want: 0.008},
+		{name: "topn-only", topNCount: 10000, ndv: 4},
+		{name: "topn-and-null-only", topNCount: 500, nullCount: 9500, ndv: 4},
+		{name: "all-repeats", nullCount: 9900, histCount: 100, repeat: 100, ndv: 3},
+		{name: "unknown-ndv", histCount: 10000, repeat: 20, want: 0.24},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hist := statistics.NewHistogram(1, tc.ndv, tc.nullCount, 0, tp, 1, 0)
+			if tc.histCount > 0 {
+				appendBucket(hist, "a", "z", tc.histCount, tc.repeat)
+			}
+			colStats.Histogram = *hist
+			colStats.TopN = nil
+			if tc.topNCount > 0 {
+				colStats.TopN = &statistics.TopN{TopN: []statistics.TopNMeta{{Encoded: encoded, Count: tc.topNCount}}}
+			}
+			coll.RealtimeCount = 10000
+			ok, estimate, err := cardinality.GetSelectivityByFilter(sctx, coll, filter)
+			require.NoError(t, err)
+			selectivity, err := cardinality.Selectivity(sctx, coll, []expression.Expression{filter}, nil)
+			require.NoError(t, err)
+			t.Logf("sample accepted=%t, selectivity=%g, estimated rows=%g, residual upper bound=%d", ok, estimate, selectivity*10000, tc.histCount-tc.repeat)
+			require.True(t, ok)
+			require.InDelta(t, tc.want, estimate, 1e-12)
+			require.InDelta(t, max(tc.want, 1.0/10000), selectivity, 1e-12)
+		})
+	}
+
+	// A global histogram may retain a TopN value as a bound even though
+	// that value's rows belong to TopN. The two sets enumerate only a and z.
+	for _, isIndex := range []bool{false, true} {
+		t.Run(fmt.Sprintf("overlapping-bounds-index-%t", isIndex), func(t *testing.T) {
+			encode := func(value string) []byte {
+				key, err := codec.EncodeKey(time.UTC, nil, types.NewCollationStringDatum(value, collation))
+				require.NoError(t, err)
+				return key
+			}
+			topN := &statistics.TopN{TopN: []statistics.TopNMeta{{Encoded: encode("a"), Count: 100}}}
+			hist := statistics.NewHistogram(1, 3, 0, 0, tp, 1, 0)
+			overlapColl := statistics.NewHistColl(1, 200, 0, 1, 1)
+			if isIndex {
+				hist = statistics.NewHistogram(1, 3, 0, 0, types.NewFieldType(mysql.TypeBlob), 1, 0)
+				lo, hi := types.NewBytesDatum(encode("a")), types.NewBytesDatum(encode("z"))
+				hist.AppendBucket(&lo, &hi, 100, 20)
+				overlapColl.SetIdx(1, &statistics.Index{
+					Info:      &model.IndexInfo{ID: 1, Columns: []*model.IndexColumn{{Length: types.UnspecifiedLength}}},
+					Histogram: *hist, TopN: topN, StatsVer: statistics.Version2,
+					StatsLoadedStatus: statistics.NewStatsFullLoadStatus(),
+				})
+				overlapColl.Idx2ColUniqueIDs[1] = []int64{1}
+			} else {
+				appendBucket(hist, "a", "z", 100, 20)
+				overlapColl.SetCol(1, &statistics.Column{
+					Info: colStats.Info, Histogram: *hist, TopN: topN, StatsVer: statistics.Version2,
+					StatsLoadedStatus: statistics.NewStatsFullLoadStatus(),
+				})
+			}
+			// All bounds must be considered even if a concurrent evaluation
+			// has temporarily narrowed the shared chunk's selection vector.
+			hist.Bounds.SetSel([]int{0})
+			ok, sel, err := cardinality.GetSelectivityByFilter(sctx, overlapColl, filter)
+			require.NoError(t, err)
+			t.Logf("sample accepted=%t, selectivity=%g", ok, sel)
+			require.True(t, ok)
+			require.InDelta(t, 0.24, sel, 1e-12)
+			require.Equal(t, []int{0}, hist.Bounds.Sel())
+
+			// When NDV is two, the same union really does enumerate the
+			// distinct values according to the statistics.
+			if isIndex {
+				overlapColl.GetIdx(1).NDV = 2
+			} else {
+				overlapColl.GetCol(1).NDV = 2
+			}
+			ok, sel, err = cardinality.GetSelectivityByFilter(sctx, overlapColl, filter)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Zero(t, sel)
+			require.Equal(t, []int{0}, hist.Bounds.Sel())
+		})
+	}
+
+	// Exercise escaped literals and wildcard-only patterns on a histogram
+	// with unobserved interior values, but no matching bounds for "%a".
+	hist = statistics.NewHistogram(1, 100, 0, 0, tp, 1, 0)
+	appendBucket(hist, "bb", "zz", 100, 1)
+	colStats.Histogram = *hist
+	colStats.TopN = nil
+	coll.RealtimeCount = 100
+	checkSample(likeWithEscape("%a", '!'), true, 0.8)
+	checkSample(likeWithEscape("!%abc", '!'), true, 0)
+	checkSample(like("_%a"), true, 0.72)
+	checkSample(like("_"), true, 0)
+	checkSample(like("%_"), true, 1)
+	checkSample(like("%"), true, 1)
+
+	// NULL-only statistics prove that the predicate cannot match; an empty
+	// table stays empty regardless of the selectivity returned by Selectivity.
+	colStats.Histogram = *statistics.NewHistogram(1, 0, 100, 0, tp, 0, 0)
+	colStats.TopN = nil
+	coll.RealtimeCount = 100
+	checkSample(filter, true, 0)
+	colStats.NullCount = 0
+	coll.RealtimeCount = 0
+	sel, err := cardinality.Selectivity(sctx, coll, []expression.Expression{filter}, nil)
+	require.NoError(t, err)
+	require.Equal(t, 0.0, sel*float64(coll.RealtimeCount))
 }
 
 func TestStringMatchSelectivityDoesNotRestoreTransientHistogramBoundsSelection(t *testing.T) {
