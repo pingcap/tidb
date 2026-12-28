@@ -619,8 +619,12 @@ func TestDiagnosticStatusAPIMTLS(t *testing.T) {
 			} {
 				resp, err := client.Get(ts.StatusURL(path))
 				require.NoError(t, err)
+				body, err := io.ReadAll(resp.Body)
 				require.NoError(t, resp.Body.Close())
+				require.NoError(t, err)
 				require.Equal(t, http.StatusForbidden, resp.StatusCode, path)
+				// An invalid MVCC key can also return 403.
+				require.Equal(t, "client certificate invalid or missing (mTLS failure)", string(body), path)
 			}
 		})
 	}

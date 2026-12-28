@@ -651,7 +651,7 @@ timezone.*
 
      ```shell
      curl --cacert ca.pem --cert client.pem --key client-key.pem \
-         --get --data-urlencode 'rowBin={val}' 'https://{TiDBIP}:10080/tables/{colID}/{colTp}/{colFlag}/{colLen}'
+         --get --data-raw 'rowBin={val}' 'https://{TiDBIP}:10080/tables/{colID}/{colTp}/{colFlag}/{colLen}'
      ```
 
      *Hint: For the column which field type is timezone dependent, e.g. `timestamp`, convert its value to UTC timezone.*
