@@ -373,6 +373,7 @@ func TestAlterMaterializedViewRefreshExprTypeValidation(t *testing.T) {
 	for _, call := range []string{
 		"current_user", "user()", "session_user()", "system_user()", "current_role()", "current_resource_group()",
 		"connection_id()", "last_insert_id()", "row_count()", "found_rows()", "setvar('first', 1)", "getparam(0)",
+		"release_all_locks()", "get_lock('mv', 0)", "release_lock('mv')", "is_free_lock('mv')", "is_used_lock('mv')",
 	} {
 		err = tk.ExecToErr(fmt.Sprintf("alter materialized view mv refresh next if(%s is null, current_date, now())", call))
 		require.ErrorContains(t, err, "REFRESH NEXT expression cannot use session-dependent function", "function %s", call)

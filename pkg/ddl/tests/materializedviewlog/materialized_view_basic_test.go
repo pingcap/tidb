@@ -162,6 +162,8 @@ func TestCreateMaterializedViewLogPurgeExprTypeValidation(t *testing.T) {
 	require.ErrorContains(t, err, "PURGE NEXT expression must return DATE/DATETIME/TIMESTAMP")
 	err = tk.ExecToErr("create materialized view log on t (a) purge start with if(schema() = 'test', current_date, null) next now() + interval 1 hour")
 	require.ErrorContains(t, err, "PURGE START WITH expression cannot use session-dependent function SCHEMA()")
+	err = tk.ExecToErr("create materialized view log on t (a) purge start with if(release_all_locks() = 0, now(), null) next now() + interval 1 hour")
+	require.ErrorContains(t, err, "PURGE START WITH expression cannot use session-dependent function RELEASE_ALL_LOCKS()")
 	tk.MustExec("create table t_date_schedule (a int)")
 	tk.MustExec("create materialized view log on t_date_schedule (a) purge next cast('2030-01-02' as date)")
 	tk.MustExec("create table t_current_date_schedule (a int)")
