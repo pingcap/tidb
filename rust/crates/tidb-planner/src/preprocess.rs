@@ -96,6 +96,9 @@ pub trait PreprocessContext {
     /// Go `SessionVars.SQLMode.HasStrictMode()`, which decides whether an
     /// over-long VARCHAR is an error (`hasAutoConvertWarning`).
     fn strict_sql_mode(&self) -> bool;
+    /// Go `SessionVars.SQLMode & mysql.ModeOracle`: a derived table needs no
+    /// alias.
+    fn oracle_sql_mode(&self) -> bool;
     /// Whether `path` names one of the session's local temporary tables
     /// (Go `checkCreateTableGrammar`'s LIKE source).
     fn is_local_temporary_table(&self, path: &[tidb_ast::Name]) -> bool;
@@ -382,7 +385,7 @@ pub fn table_names_by_verb(stmt: &Stmt) -> Vec<(tidb_ast::NamePath, &'static str
         },
         _ => "SELECT",
     };
-    collect_table_names(inner, verb, true)
+    collect_table_names(inner, verb, true, None)
 }
 
 /// Go `generateNewPlan`'s `preparedMultiDeleteDBKey` and
@@ -459,10 +462,12 @@ fn preprocess_with(
     let mut preprocessor = Preprocessor {
         ctx,
         found_rows: Default::default(),
+        oracle_mode: ctx.oracle_sql_mode(),
         in_prepare,
         stmt_tp: StmtType::Invalid,
         vars_mutable: std::collections::HashSet::new(),
         result: PreprocessorReturn::default(),
+        query_usage: None,
         err: None,
     };
     // A query or a write is only read, where it is.
@@ -473,6 +478,16 @@ fn preprocess_with(
         // By address, so once the nodes are where the walk finds them.
         preprocessor.found_rows = crate::calc_found_rows::FoundRowsPlacement::new(stmt);
         stmt.accept_ref(&mut preprocessor);
+    }
+    if let Some(usage) = preprocessor.query_usage {
+        // Go resolves each table as its walk meets it, so one that does not
+        // resolve ahead of the misused query is the error.
+        if !preprocessor.result.has_as_of {
+            collect_table_names(stmt, "SELECT", true, Some(preprocessor.oracle_mode))
+                .iter()
+                .try_for_each(|(path, verb)| ctx.table_by_name(path, verb))?;
+        }
+        return Err(usage.into());
     }
     match preprocessor.err {
         Some(err) => Err(err),
@@ -486,12 +501,16 @@ struct Preprocessor<'a> {
     /// Go `foundRowsPreprocessor`'s placement, walked with the preprocessor
     /// (`preprocessSQLCalcFoundRows`).
     found_rows: crate::calc_found_rows::FoundRowsPlacement,
+    /// [`PreprocessContext::oracle_sql_mode`].
+    oracle_mode: bool,
     /// Go `preprocessor.flag & inPrepare`.
     in_prepare: bool,
     stmt_tp: StmtType,
     /// Go `varsMutable`.
     vars_mutable: std::collections::HashSet<String>,
     result: PreprocessorReturn,
+    /// The [`query_usage_error`] that stopped the walk.
+    query_usage: Option<tidb_terror::TerrorError>,
     err: Option<PlanError>,
 }
 
@@ -759,8 +778,10 @@ impl tidb_ast::VisitorRef for Preprocessor<'_> {
             self.enter_insert(insert);
         } else if let Some(table_ref) = node.downcast_ref::<tidb_ast::TableRef>() {
             self.enter_table_ref(table_ref);
+        } else {
+            self.query_usage = query_usage_error(node, self.oracle_mode);
         }
-        self.err.is_some()
+        self.err.is_some() || self.query_usage.is_some()
     }
 
     #[inline(always)]
@@ -773,7 +794,7 @@ impl tidb_ast::VisitorRef for Preprocessor<'_> {
         }
         // Go `Leave`'s `p.checkSchemaReadOnlyInStmt(in)` (bf712cf67f6).
         self.check_schema_read_only_in_stmt(node);
-        self.err.is_none()
+        self.err.is_none() && self.query_usage.is_none()
     }
 }
 
@@ -1290,10 +1311,12 @@ pub fn schema_read_only_checker(stmt: &tidb_ast::Stmt, ctx: &dyn PreprocessConte
     let mut checker = Checker(Preprocessor {
         ctx,
         found_rows: crate::calc_found_rows::FoundRowsPlacement::new(stmt),
+        oracle_mode: ctx.oracle_sql_mode(),
         in_prepare: false,
         stmt_tp: StmtType::Invalid,
         vars_mutable: std::collections::HashSet::new(),
         result: PreprocessorReturn::default(),
+        query_usage: None,
         err: None,
     });
     stmt.accept_ref(&mut checker);
@@ -1763,24 +1786,33 @@ fn in_create_or_drop_table(stmt: &Stmt) -> bool {
 /// not exist ([`in_create_or_drop_table`]).
 #[must_use]
 pub fn resolve_ctx_table_names(stmt: &Stmt) -> Vec<tidb_ast::NamePath> {
-    collect_table_names(stmt, "SELECT", false).into_iter().map(|(path, _)| path).collect()
+    collect_table_names(stmt, "SELECT", false, None).into_iter().map(|(path, _)| path).collect()
 }
 
 /// The walk of [`resolve_ctx_table_names`] and [`table_names_by_verb`]:
-/// `verb` stands until a nested statement replaces it.
+/// `verb` stands until a nested statement replaces it. With
+/// `until_misused_query` (its value is the ORACLE mode), the walk ends at the
+/// first [`query_usage_error`].
 fn collect_table_names(
     stmt: &Stmt,
     verb: &'static str,
     sequences: bool,
+    until_misused_query: Option<bool>,
 ) -> Vec<(tidb_ast::NamePath, &'static str)> {
     struct Names {
         scope: CteScope,
         verb: &'static str,
         sequences: bool,
+        until_misused_query: Option<bool>,
+        ended: bool,
         names: Vec<(tidb_ast::NamePath, &'static str)>,
     }
     impl Visitor for Names {
         fn enter(&mut self, node: &mut dyn Any) -> bool {
+            if self.until_misused_query.is_some_and(|oracle| query_usage_error(node, oracle).is_some()) {
+                self.ended = true;
+                return true;
+            }
             self.scope.enter(node);
             if node.is::<tidb_ast::SelectStmt>() {
                 self.verb = "SELECT";
@@ -1807,11 +1839,21 @@ fn collect_table_names(
         }
 
         fn leave(&mut self, node: &mut dyn Any) -> bool {
+            if self.ended {
+                return false;
+            }
             self.scope.leave(node);
             true
         }
     }
-    let mut collector = Names { scope: CteScope::default(), verb, sequences, names: Vec::new() };
+    let mut collector = Names {
+        scope: CteScope::default(),
+        verb,
+        sequences,
+        until_misused_query,
+        ended: false,
+        names: Vec::new(),
+    };
     if !in_create_or_drop_table(stmt) {
         stmt.clone().accept(&mut collector);
     }
@@ -2855,6 +2897,9 @@ mod preprocessor_tests {
         fn strict_sql_mode(&self) -> bool {
             true
         }
+        fn oracle_sql_mode(&self) -> bool {
+            false
+        }
         fn is_local_temporary_table(&self, _path: &[tidb_ast::Name]) -> bool {
             false
         }
@@ -3004,84 +3049,56 @@ pub fn validate_query_usage(
     query: &tidb_ast::QueryStmt,
     ctx: &tidb_sessionctx::StmtContext,
 ) -> Result<(), tidb_driver_error::DriverError> {
-    struct SetOprUsage {
-        error: Option<tidb_driver_error::DriverError>,
+    struct QueryUsage {
+        error: Option<tidb_terror::TerrorError>,
         oracle_mode: bool,
     }
 
-    impl tidb_ast::VisitorRef for SetOprUsage {
-        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-            if self.error.is_some() {
-                return true;
-            }
-            if let Some(tidb_ast::JoinNode::Derived { alias, .. }) =
-                node.downcast_ref::<tidb_ast::JoinNode>()
-            {
-                if !self.oracle_mode && alias.as_ref().is_none_or(|alias| alias.is_empty()) {
-                    self.error = Some(tidb_driver_error::DriverError::from(
-                        tidb_dbterror::ERR_DERIVED_MUST_HAVE_ALIAS.gen_with_stack_by_args(&[]),
-                    ));
-                    return true;
-                }
-            }
-            if let Some(set_opr) = node.downcast_ref::<tidb_ast::SetOprStmt>() {
-                if let Err(error) = check_set_opr_select_list(set_opr) {
-                    self.error = Some(error);
-                    return true;
-                }
-            }
-            false
+    impl tidb_ast::VisitorRef for QueryUsage {
+        fn enter(&mut self, node: &dyn Any) -> bool {
+            self.error = query_usage_error(node, self.oracle_mode);
+            self.error.is_some()
         }
 
-        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
+        fn leave(&mut self, _node: &dyn Any) -> bool {
             self.error.is_none()
         }
     }
 
-    let mut visitor = SetOprUsage {
+    let mut visitor = QueryUsage {
         error: None,
         oracle_mode: ctx.ddl_sql_mode() & tidb_mysql::ModeOracle.0 != 0,
     };
     tidb_ast::Visitable::accept_ref(query, &mut visitor);
-    match visitor.error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    visitor.error.map_or(Ok(()), |error| Err(error.into()))
 }
 
-/// Go `preprocessor.checkSetOprSelectList`: every nested set-operation list is
-/// checked, and every plain term except that list's last one must put its own
-/// `ORDER BY`/`LIMIT` inside parentheses. `INTO` is incompatible with UNION
-/// even when that term is parenthesized.
-pub fn check_set_opr_select_list(
-    stmt: &tidb_ast::SetOprStmt,
-) -> Result<(), tidb_driver_error::DriverError> {
-    for (index, term) in stmt.terms.iter().enumerate() {
+/// Go `preprocessor.Enter`'s `*ast.TableSource` and `*ast.SetOprSelectList`
+/// arms: a derived table without its alias, or a set operation whose terms
+/// carry what only the whole may.
+#[inline(always)]
+fn query_usage_error(node: &dyn Any, oracle_mode: bool) -> Option<tidb_terror::TerrorError> {
+    if let Some(tidb_ast::JoinNode::Derived { alias, .. }) = node.downcast_ref::<tidb_ast::JoinNode>() {
+        return (!oracle_mode && alias.as_ref().is_none_or(|alias| alias.is_empty()))
+            .then(|| tidb_dbterror::ERR_DERIVED_MUST_HAVE_ALIAS.gen_with_stack_by_args(&[]));
+    }
+    check_set_opr_select_list(node.downcast_ref::<tidb_ast::SetOprStmt>()?).err()
+}
+
+/// Go `preprocessor.checkSetOprSelectList`: every term but the last must put
+/// its own `ORDER BY`/`LIMIT` inside parentheses. `INTO` is incompatible with
+/// UNION even when that term is parenthesized. A set operation that is the
+/// last term is checked when the walk reaches it.
+fn check_set_opr_select_list(stmt: &tidb_ast::SetOprStmt) -> Result<(), tidb_terror::TerrorError> {
+    let wrong_usage =
+        |clause: &str| Err(tidb_plannererrors::ERR_WRONG_USAGE.gen_with_stack_by_args(&["UNION".into(), clause.into()]));
+    for term in stmt.terms.split_last().map_or(&[][..], |(_, terms)| terms) {
         match &term.body {
             tidb_ast::SetOprTermBody::Nested(nested) => check_set_opr_select_list(nested)?,
-            tidb_ast::SetOprTermBody::Select(select) if index + 1 < stmt.terms.len() => {
-                if select.into_outfile.is_some() {
-                    return Err(tidb_driver_error::DriverError::from(
-                        tidb_plannererrors::ERR_WRONG_USAGE
-                            .gen_with_stack_by_args(&["UNION".into(), ("INTO").into()]),
-                    ));
-                }
-                if term.in_braces {
-                    continue;
-                }
-                if select.limit.is_some() {
-                    return Err(tidb_driver_error::DriverError::from(
-                        tidb_plannererrors::ERR_WRONG_USAGE
-                            .gen_with_stack_by_args(&["UNION".into(), ("LIMIT").into()]),
-                    ));
-                }
-                if !select.order_by.is_empty() {
-                    return Err(tidb_driver_error::DriverError::from(
-                        tidb_plannererrors::ERR_WRONG_USAGE
-                            .gen_with_stack_by_args(&["UNION".into(), ("ORDER BY").into()]),
-                    ));
-                }
-            }
+            tidb_ast::SetOprTermBody::Select(select) if select.into_outfile.is_some() => return wrong_usage("INTO"),
+            tidb_ast::SetOprTermBody::Select(_) if term.in_braces => {}
+            tidb_ast::SetOprTermBody::Select(select) if select.limit.is_some() => return wrong_usage("LIMIT"),
+            tidb_ast::SetOprTermBody::Select(select) if !select.order_by.is_empty() => return wrong_usage("ORDER BY"),
             tidb_ast::SetOprTermBody::Select(_) => {}
         }
     }

@@ -269,6 +269,50 @@ fn definition_limit_caps_total_rows_and_ends_the_recursion() {
     );
 }
 
+/// Go's preprocessor resolves tables and checks derived tables and set
+/// operations in one walk, so the first of them in the statement is the
+/// error. Every code is Go master's.
+#[test]
+fn a_misused_query_and_a_missing_table_fail_in_statement_order() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (a INT)").unwrap();
+    let alias = "Every derived table must have its own alias";
+    let limit = "Incorrect usage of UNION and LIMIT";
+    let missing = "Table 'test.missing' doesn't exist";
+    for (sql, code, message) in [
+        ("SELECT * FROM missing, (SELECT 1)", 1146, missing),
+        ("SELECT * FROM (SELECT 1), missing", 1248, alias),
+        ("SELECT * FROM (SELECT a FROM missing)", 1248, alias),
+        ("WITH missing AS (SELECT 1) SELECT * FROM missing, (SELECT 1)", 1248, alias),
+        ("SELECT a FROM missing LIMIT 1 UNION ALL SELECT a FROM t", 1221, limit),
+        (
+            "SELECT a FROM missing UNION (SELECT a FROM t LIMIT 1 UNION ALL SELECT a FROM t)",
+            1146,
+            missing,
+        ),
+        (
+            "SELECT a FROM t UNION (SELECT a FROM t LIMIT 1 UNION ALL SELECT a FROM t)",
+            1221,
+            limit,
+        ),
+        (
+            "SELECT CAST(1 AS DECIMAL(70)) FROM t LIMIT 1 UNION ALL SELECT a FROM t",
+            1221,
+            limit,
+        ),
+        ("INSERT INTO t SELECT * FROM (SELECT 1)", 1248, alias),
+        ("UPDATE t, (SELECT 1) SET a = 1", 1248, alias),
+        ("DELETE t FROM t, (SELECT 1)", 1248, alias),
+        ("CREATE VIEW v AS SELECT * FROM (SELECT 1)", 1248, alias),
+        ("EXPLAIN SELECT * FROM (SELECT 1)", 1248, alias),
+        ("PREPARE s FROM 'SELECT * FROM (SELECT 1)'", 1248, alias),
+    ] {
+        assert_eq!(wire_error(&mut session, sql), (code, message.to_owned()), "{sql}");
+    }
+    session.run("SET sql_mode = 'ORACLE'").unwrap();
+    assert_eq!(row_text(session.run("SELECT * FROM (SELECT 1)")), [["1"]]);
+}
+
 /// Go's set-operation preprocessor rejects LIMIT on an unparenthesized term
 /// before the last UNION operand. Parentheses give the LIMIT its own scope;
 /// a trailing LIMIT belongs to the whole set operation.

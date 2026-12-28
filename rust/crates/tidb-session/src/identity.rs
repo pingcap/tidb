@@ -1919,6 +1919,10 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         self.vars.sql_mode().has_strict_mode()
     }
 
+    fn oracle_sql_mode(&self) -> bool {
+        self.vars.sql_mode().0 & tidb_mysql::ModeOracle.0 != 0
+    }
+
     fn is_local_temporary_table(&self, path: &[tidb_ast::Name]) -> bool {
         self.is_local_temporary_table_path(path)
     }

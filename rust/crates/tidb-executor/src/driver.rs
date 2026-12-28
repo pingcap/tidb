@@ -403,19 +403,20 @@ pub fn open_query_meta_stmt_with_physical(
             crate::adapter::exec_stmt::open_query(query, physical, catalog, ctx)
         }
         None => {
+            tidb_planner::preprocess::validate_query_usage(query, ctx)?;
             let mut physical = std::sync::Arc::new(compile_query_plan(query, catalog, current_db, ctx)?);
             crate::adapter::exec_stmt::open_query(query, &mut physical, catalog, ctx)
         }
     }
 }
 
-/// Go `Compiler.Compile` for a query: the preprocessor's checks
-/// (`validate_query_usage`, the sequence names) and `planner.Optimize`,
-/// answering the final plan [`open_compiled_query`] executes.
+/// Go `Compiler.Compile` for a preprocessed query: its sequence names are
+/// resolved, then `planner.Optimize` answers the final plan
+/// [`open_compiled_query`] executes.
 ///
 /// # Errors
 ///
-/// The checks' and the optimizer's errors.
+/// A sequence's and the optimizer's errors.
 pub fn compile_query_plan(
     query: &QueryStmt,
     catalog: &SessionExtendedInfoSchema,
@@ -423,7 +424,6 @@ pub fn compile_query_plan(
     ctx: &crate::StmtContext,
 ) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
     validate_sequence_names(query, ctx)?;
-    tidb_planner::preprocess::validate_query_usage(query, ctx)?;
     let optimize = start_optimize_region();
     let physical = optimize_query_stmt(query, catalog, current_db, ctx)?;
     optimize.end();
