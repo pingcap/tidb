@@ -385,12 +385,6 @@ func newJoinOrderDP(ctx base.PlanContext, group *joinGroup) *joinOrderDP {
 }
 
 func (j *joinOrderDP) optimize() (base.LogicalPlan, error) {
-	if len(j.group.leadingHints) > 0 {
-		// TODO: Old join reorder doesn't support leading hint either,
-		// we can consider supporting leading hint in DP join reorder in the future, but for now we just return a warning.
-		j.ctx.GetSessionVars().StmtCtx.SetHintWarning("leading hint is inapplicable for the DP join reorder algorithm")
-	}
-
 	detector := newConflictDetector(j.ctx)
 	nodes, err := detector.Build(j.group, LegacyLeafCost)
 	if err != nil {
@@ -399,7 +393,14 @@ func (j *joinOrderDP) optimize() (base.LogicalPlan, error) {
 
 	plan, ok, err := j.optimizeWithDetector(detector, nodes)
 	if err != nil {
+		// When the search is too large the caller orders the group with the
+		// greedy algorithm, which applies the leading hint, so no warning here.
 		return nil, err
+	}
+	if len(j.group.leadingHints) > 0 {
+		// TODO: Old join reorder doesn't support leading hint either,
+		// we can consider supporting leading hint in DP join reorder in the future, but for now we just return a warning.
+		j.ctx.GetSessionVars().StmtCtx.SetHintWarning("leading hint is inapplicable for the DP join reorder algorithm")
 	}
 	if !ok {
 		j.ctx.GetSessionVars().StmtCtx.SetHintWarning("no valid join order found, the original join order will be used")

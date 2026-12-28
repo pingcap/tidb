@@ -467,6 +467,12 @@ func TestDPJoinReorderSearchSize(tt *testing.T) {
 			Check(testkit.Rows("1"))
 		require.True(t, tooLarge())
 
+		// The greedy algorithm applies the leading hint, so the DP warning about it must not appear.
+		tk.MustQuery(strings.Replace(star(17), "select", "select /*+ leading(d3, f) */", 1)).Check(testkit.Rows("1"))
+		for _, w := range tk.MustQuery("show warnings").Rows() {
+			require.NotContains(t, fmt.Sprintf("%v", w), "leading hint is inapplicable")
+		}
+
 		// A small star still gets the full search.
 		tk.MustQuery("select count(*) from f, d1, d2, d3 where f.d1_id = d1.id and f.d2_id = d2.id and f.d3_id = d3.id").
 			Check(testkit.Rows("1"))
