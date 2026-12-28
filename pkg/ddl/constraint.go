@@ -377,7 +377,7 @@ func (w *worker) verifyRemainRecordsForCheckConstraint(
 	// can let the check expression restored string as the filter in where clause directly.
 	// Prepare internal SQL to fetch data from physical table under this filter.
 	tableName := sqlescape.MustEscapeSQL("%n.%n", dbInfo.Name.L, tableInfo.Name.L)
-	sql := fmt.Sprintf("select 1 from %s where not %s limit 1", tableName, constr.ExprString)
+	sql := fmt.Sprintf("select 1 from %s where not (%s) limit 1", tableName, constr.ExprString)
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)
 	rows, _, err := sctx.GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx, nil, sql)
 	if err != nil {

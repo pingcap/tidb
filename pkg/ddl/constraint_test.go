@@ -33,7 +33,12 @@ import (
 func TestAddCheckConstraintWithQuotedNames(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
+	origCheckConstraint := tk.MustQuery("select @@global.tidb_enable_check_constraint").Rows()[0][0].(string)
 	tk.MustExec("set @@global.tidb_enable_check_constraint = 1")
+	t.Cleanup(func() {
+		tk.MustExec("drop database if exists `d``1`")
+		tk.MustExec("set @@global.tidb_enable_check_constraint = " + origCheckConstraint)
+	})
 	tk.MustExec("drop database if exists `d``1`")
 	tk.MustExec("create database `d``1`")
 	tk.MustExec("use `d``1`")
@@ -46,6 +51,8 @@ func TestAddCheckConstraintWithQuotedNames(t *testing.T) {
 	tk.MustQuery("select a from `t``1`").Check(testkit.Rows("2"))
 
 	tk.MustGetErrCode("alter table `t``1` add constraint c2 check (a > 100)", errno.ErrCheckConstraintViolated)
+	// Compound expressions must be parenthesized under NOT during validation.
+	tk.MustGetErrCode("alter table `t``1` add constraint c_compound check (a > 0 and a < 2)", errno.ErrCheckConstraintViolated)
 
 	// A restored constraint expression can contain %, which must not be
 	// read as a format specifier while quoting the table name.
