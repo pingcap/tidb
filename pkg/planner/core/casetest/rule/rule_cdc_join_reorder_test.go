@@ -17,6 +17,7 @@ package rule
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -397,28 +398,78 @@ func TestOrderAwareJoinReorderAlternativeRound(tt *testing.T) {
 	})
 }
 
-// TestDPJoinReorderLeadingHint verifies that a leading hint produces a warning
-// when the DP algorithm is active, since DP does not support leading hints.
+// TestDPJoinReorderLeadingHint verifies that the DP algorithm applies a leading
+// hint: the hinted tables are joined first, in the order of the hint, and the
+// search orders that join and the other tables.
 func TestDPJoinReorderLeadingHint(tt *testing.T) {
 	testkit.RunTestUnderCascades(tt, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
 		tk.MustExec("use test")
-		tk.MustExec("drop table if exists t1, t2, t3")
-		tk.MustExec("CREATE TABLE t1 (a INT, b INT)")
-		tk.MustExec("CREATE TABLE t2 (a INT, b INT)")
-		tk.MustExec("CREATE TABLE t3 (a INT, b INT)")
-		tk.MustExec("set @@tidb_opt_enable_advanced_join_reorder = 1")
-		tk.MustExec("set @@tidb_opt_join_reorder_threshold = 10")
-
-		tk.MustQuery("SELECT /*+ LEADING(t2, t3) */ * FROM t1 JOIN t2 ON t1.a = t2.a JOIN t3 ON t2.a = t3.a")
-		warnings := tk.MustQuery("show warnings").Rows()
-		found := false
-		for _, w := range warnings {
-			if strings.Contains(fmt.Sprintf("%v", w), "leading hint is inapplicable for the DP join reorder algorithm") {
-				found = true
-				break
-			}
+		tk.MustExec("drop table if exists t1, t2, t3, t4, t5")
+		for i := 1; i <= 5; i++ {
+			tk.MustExec(fmt.Sprintf("CREATE TABLE t%d (a INT, b INT)", i))
+			tk.MustExec(fmt.Sprintf("INSERT INTO t%d VALUES (1, 1), (2, 2), (3, %d)", i, i))
 		}
-		require.Truef(t, found, "expected warning about leading hint being inapplicable for DP, got: %v", warnings)
+		tk.MustExec("set @@tidb_opt_enable_advanced_join_reorder = 1")
+
+		// order returns the tables of the plan from top to bottom, and the warnings.
+		order := func(threshold int, sql string) (string, string) {
+			tk.MustExec(fmt.Sprintf("set @@tidb_opt_join_reorder_threshold = %d", threshold))
+			var tables []string
+			for _, row := range tk.MustQuery("explain format = 'brief' " + sql).Rows() {
+				if op := fmt.Sprintf("%v", row[0]); strings.Contains(op, "TableFullScan") {
+					tables = append(tables, strings.TrimPrefix(fmt.Sprintf("%v", row[3]), "table:"))
+				}
+			}
+			return strings.Join(tables, ","), fmt.Sprintf("%v", tk.MustQuery("show warnings").Rows())
+		}
+
+		// together reports whether the tables are the leaves of one subtree of
+		// the plan: they are next to each other, in any order, because the
+		// physical plan chooses the sides of each join.
+		together := func(order string, tables []string) bool {
+			all := strings.Split(order, ",")
+			for start := 0; start+len(tables) <= len(all); start++ {
+				window := slices.Clone(all[start : start+len(tables)])
+				want := slices.Clone(tables)
+				slices.Sort(window)
+				slices.Sort(want)
+				if slices.Equal(window, want) {
+					return true
+				}
+			}
+			return false
+		}
+
+		chain := "* FROM t1 JOIN t2 ON t1.a = t2.a JOIN t3 ON t2.a = t3.a JOIN t4 ON t3.a = t4.a JOIN t5 ON t4.a = t5.a"
+		for _, tc := range []struct {
+			sql      string
+			together []string
+		}{
+			{"SELECT /*+ LEADING(t2, t3) */ * FROM t1 JOIN t2 ON t1.a = t2.a JOIN t3 ON t2.a = t3.a", []string{"t2", "t3"}},
+			{"SELECT /*+ LEADING(t3, t2) */ * FROM t1 JOIN t2 ON t1.a = t2.a JOIN t3 ON t2.a = t3.a", []string{"t3", "t2"}},
+			{"SELECT /*+ LEADING(t4, t5) */ " + chain, []string{"t4", "t5"}},
+			{"SELECT /*+ LEADING(t5, t4, t3) */ " + chain, []string{"t5", "t4", "t3"}},
+			{"SELECT /*+ LEADING(t3, (t5, t4)) */ " + chain, []string{"t3", "t5", "t4"}},
+			// The hinted tables have no join condition between them.
+			{"SELECT /*+ LEADING(t1, t5) */ " + chain, []string{"t1", "t5"}},
+			{"SELECT /*+ LEADING(t2, t3) */ * FROM t1 LEFT JOIN t2 ON t1.a = t2.a JOIN t3 ON t1.a = t3.a JOIN t4 ON t3.b = t4.b", nil},
+			{"SELECT /*+ LEADING(t3, t1) */ * FROM t1 LEFT JOIN t2 ON t1.a = t2.a JOIN t3 ON t1.a = t3.a JOIN t4 ON t3.b = t4.b", []string{"t3", "t1"}},
+		} {
+			greedy, greedyWarn := order(0, tc.sql)
+			dp, dpWarn := order(10, tc.sql)
+			require.NotContains(t, dpWarn, "leading hint is inapplicable for the DP join reorder algorithm", tc.sql)
+			// The hint applies under DP exactly when it applies under greedy.
+			require.Equal(t, greedyWarn, dpWarn, tc.sql)
+			if tc.together != nil {
+				require.Equal(t, "[]", dpWarn, tc.sql)
+				require.True(t, together(dp, tc.together), "%s: %s", tc.sql, dp)
+				require.True(t, together(greedy, tc.together), "%s: %s", tc.sql, greedy)
+			}
+			tk.MustExec("set @@tidb_opt_join_reorder_threshold = 0")
+			want := tk.MustQuery(tc.sql).Sort().Rows()
+			tk.MustExec("set @@tidb_opt_join_reorder_threshold = 10")
+			tk.MustQuery(tc.sql).Sort().Check(want)
+		}
 	})
 }
 

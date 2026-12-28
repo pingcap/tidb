@@ -329,6 +329,7 @@ func optimizeForJoinGroup(ctx base.PlanContext, group *joinGroup) (p base.Logica
 			return nil, err
 		}
 	} else {
+		warnings := ctx.GetSessionVars().StmtCtx.WarnHandler.WarningCount()
 		joinOrderDP := newJoinOrderDP(ctx, group)
 		p, err = joinOrderDP.optimize()
 		if errors.ErrorEqual(err, errDPSearchTooLarge) {
@@ -337,6 +338,8 @@ func optimizeForJoinGroup(ctx base.PlanContext, group *joinGroup) (p base.Logica
 			if err := ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
 				return nil, err
 			}
+			// The greedy algorithm applies the leading hint again.
+			ctx.GetSessionVars().StmtCtx.TruncateWarnings(warnings)
 			ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf(
 				"the DP join reorder search of %d tables is too large, the greedy algorithm is used instead", len(group.vertexes)))
 			p, err = newJoinOrderGreedy(ctx, group).optimize()
@@ -402,16 +405,19 @@ func (j *joinOrderDP) optimize() (base.LogicalPlan, error) {
 		return nil, err
 	}
 
-	plan, ok, err := j.optimizeWithDetector(detector, nodes)
+	// The tables of a leading hint are joined first, in the order the hint
+	// gives, and that join is one input of the search, like a table.
+	nodeWithHint, rest, err := j.buildJoinByHint(detector, nodes)
 	if err != nil {
-		// When the search is too large the caller orders the group with the
-		// greedy algorithm, which applies the leading hint, so no warning here.
 		return nil, err
 	}
-	if len(j.group.leadingHints) > 0 {
-		// TODO: Old join reorder doesn't support leading hint either,
-		// we can consider supporting leading hint in DP join reorder in the future, but for now we just return a warning.
-		j.ctx.GetSessionVars().StmtCtx.SetHintWarning("leading hint is inapplicable for the DP join reorder algorithm")
+	if nodeWithHint != nil {
+		nodes = append([]*Node{nodeWithHint}, rest...)
+	}
+
+	plan, ok, err := j.optimizeWithDetector(detector, nodes, nodeWithHint != nil)
+	if err != nil {
+		return nil, err
 	}
 	if !ok {
 		j.ctx.GetSessionVars().StmtCtx.SetHintWarning("no valid join order found, the original join order will be used")
@@ -420,111 +426,40 @@ func (j *joinOrderDP) optimize() (base.LogicalPlan, error) {
 	return plan, nil
 }
 
-func (j *joinOrderDP) optimizeWithDetector(detector *ConflictDetector, nodes []*Node) (base.LogicalPlan, bool, error) {
+// optimizeWithDetector searches the join order of nodes. With leading, nodes[0]
+// is the join that a leading hint asked for.
+func (j *joinOrderDP) optimizeWithDetector(detector *ConflictDetector, nodes []*Node, leading bool) (base.LogicalPlan, bool, error) {
 	if len(nodes) == 0 {
 		return nil, false, errors.New("internal error: join group has no nodes")
 	}
 	if len(nodes) == 1 {
 		return nodes[0].p, true, nil
 	}
-
-	nodeCount := len(nodes)
-	if nodeCount > dpMaxNodes {
+	if len(nodes) > dpMaxNodes {
 		return nil, false, errDPSearchTooLarge
 	}
 
-	bestPlan := make([]*Node, 1<<uint(nodeCount))
-	for _, node := range nodes {
-		// NOTE: Because hints are currently not effective in DP, the node here must be a single leaf vertex(i.e., only one bit is set to 1 and the rest are 0).
-		// Therefore, we can directly use node.bitSet as the mask. If hint support is added in the future, this part must be updated accordingly.
-		mask, err := node.bitSet.GetSmallUInt64()
+	var built uint64
+	if leading {
+		// The hinted join is the start of the join order: search the orders that
+		// add the other nodes to it one at a time. Some groups have no such
+		// order, for example when an outer join has to be joined before its
+		// result can be joined to the hinted tables; then the full search below
+		// keeps the hinted join as one input, as the greedy algorithm does.
+		bestPlan, err := j.search(detector, nodes, true, &built)
 		if err != nil {
 			return nil, false, err
 		}
-		bestPlan[mask] = node
-	}
-
-	cartesianFactor := j.ctx.GetSessionVars().CartesianJoinOrderThreshold
-	fullMask := (uint64(1) << uint(nodeCount)) - 1
-	var visited, built uint64
-	for subset := uint64(1); subset <= fullMask; subset++ {
-		if bits.OnesCount64(subset) == 1 {
-			continue
-		}
-		for left := (subset - 1) & subset; left > 0; left = (left - 1) & subset {
-			// The search is exponential in the number of nodes, so it has to stop
-			// when the statement is killed. Count every pair, also the ones skipped
-			// below: most pairs of a sparse join group are.
-			if visited++; visited&dpKillCheckMask == 0 {
-				if err := j.ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
-					return nil, false, err
-				}
-			}
-			right := subset ^ left
-			if left > right {
-				// We only need to consider one direction of the partition (left, right) and skip the other (right, left) to avoid duplicate work,
-				// because the join order (A join B) and (B join A) will be considered in the same iteration when left and right are swapped,
-				// check ConflictDetector.CheckConnection() for more details.
-				continue
-			}
-			leftPlan := bestPlan[left]
-			rightPlan := bestPlan[right]
-			if leftPlan == nil || rightPlan == nil {
-				// leftPlan or rightPlan will be nil if there is no valid join order for the corresponding subset,
-				// for example, when the subset contains two nodes but they cannot be joined together.
-				continue
-			}
-
-			var checkResult *CheckConnectionResult
-			var newNode *Node
-			var err error
-			if cartesianFactor > 0 {
-				checkResult, newNode, err = checkConnectionAndMakeJoin(detector, leftPlan, rightPlan, j.group.vertexHints, true)
-			} else {
-				// A join without an EQ edge costs +Inf here, and so does every plan
-				// built on it. Such plans never win and buildBushyTreeFromDP()
-				// ignores them, so do not build the join at all: building one for
-				// each pair of unconnected subsets makes the search take minutes
-				// from about 14 nodes.
-				checkResult, err = detector.CheckConnection(leftPlan, rightPlan)
-				if err == nil && checkResult.Connected() && !checkResult.NoEQEdge() {
-					// The cost of a join is its row count plus the cost of its inputs, so
-					// inputs that already cost as much as the best plan cannot beat it.
-					if best := bestPlan[subset]; best != nil && leftPlan.cumCost+rightPlan.cumCost >= best.cumCost {
-						continue
-					}
-					newNode, err = detector.MakeJoin(checkResult, j.group.vertexHints)
-				}
-			}
-			if err != nil {
-				return nil, false, err
-			}
-			if newNode == nil {
-				continue
-			}
-			if built++; built > dpMaxCandidateJoins {
-				return nil, false, errDPSearchTooLarge
-			}
-			// A dense join group builds a join for most of the pairs it visits, and
-			// each one costs far more than a visit, so check for a kill here too.
-			if built&dpKillCheckBuiltMask == 0 {
-				if err := j.ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
-					return nil, false, err
-				}
-			}
-			if checkResult.NoEQEdge() {
-				newNode.cumCost, err = applyCartesianFactor(newNode.cumCost, cartesianFactor)
-				if err != nil {
-					return nil, false, err
-				}
-			}
-			if bestPlan[subset] == nil || newNode.cumCost < bestPlan[subset].cumCost {
-				bestPlan[subset] = newNode
-			}
+		if full := bestPlan[len(bestPlan)-1]; full != nil && !math.IsInf(full.cumCost, 1) && !detector.HasRemainingEdges(full.usedEdges) {
+			return full.p, true, nil
 		}
 	}
 
-	finalPlan := bestPlan[fullMask]
+	bestPlan, err := j.search(detector, nodes, false, &built)
+	if err != nil {
+		return nil, false, err
+	}
+	finalPlan := bestPlan[len(bestPlan)-1]
 	// Example: for (t1 ⋈ t2), (t3 ⋈ t4) with cartesianFactor <= 0, every full plan
 	// needs one cartesian edge and therefore has +Inf cost. Returning the first
 	// non-nil fullMask plan directly could keep a shape like (t1 × (t3 ⋈ t4)) ⋈ t2.
@@ -548,6 +483,121 @@ func (j *joinOrderDP) optimizeWithDetector(detector *ConflictDetector, nodes []*
 	return nil, false, nil
 }
 
+// search returns the best plan of each subset of nodes, indexed by the mask of
+// the positions of its nodes. A mask is not a set of vertexes: the node of a
+// leading hint has several. With prefix, nodes[0] is the start of every join:
+// only the subsets with nodes[0] get a plan, built from a smaller one and one
+// more node. built counts the candidate joins of the group.
+func (j *joinOrderDP) search(detector *ConflictDetector, nodes []*Node, prefix bool, built *uint64) ([]*Node, error) {
+	nodeCount := len(nodes)
+	bestPlan := make([]*Node, 1<<uint(nodeCount))
+	for i, node := range nodes {
+		bestPlan[uint64(1)<<uint(i)] = node
+	}
+
+	cartesianFactor := j.ctx.GetSessionVars().CartesianJoinOrderThreshold
+	killer := &j.ctx.GetSessionVars().SQLKiller
+	var visited uint64
+	// tryJoin joins the best plans of left and right, which make up subset.
+	tryJoin := func(subset, left, right uint64) error {
+		// The search is exponential in the number of nodes, so it has to stop
+		// when the statement is killed. Count every pair, also the ones skipped
+		// below: most pairs of a sparse join group are.
+		if visited++; visited&dpKillCheckMask == 0 {
+			if err := killer.HandleSignal(); err != nil {
+				return err
+			}
+		}
+		leftPlan := bestPlan[left]
+		rightPlan := bestPlan[right]
+		if leftPlan == nil || rightPlan == nil {
+			// leftPlan or rightPlan will be nil if there is no valid join order for the corresponding subset,
+			// for example, when the subset contains two nodes but they cannot be joined together.
+			return nil
+		}
+
+		var checkResult *CheckConnectionResult
+		var newNode *Node
+		var err error
+		if cartesianFactor > 0 {
+			checkResult, newNode, err = checkConnectionAndMakeJoin(detector, leftPlan, rightPlan, j.group.vertexHints, true)
+		} else {
+			// A join without an EQ edge costs +Inf here, and so does every plan
+			// built on it. Such plans never win and buildBushyTreeFromDP()
+			// ignores them, so do not build the join at all: building one for
+			// each pair of unconnected subsets makes the search take minutes
+			// from about 14 nodes.
+			checkResult, err = detector.CheckConnection(leftPlan, rightPlan)
+			if err == nil && checkResult.Connected() && !checkResult.NoEQEdge() {
+				// The cost of a join is its row count plus the cost of its inputs, so
+				// inputs that already cost as much as the best plan cannot beat it.
+				if best := bestPlan[subset]; best != nil && leftPlan.cumCost+rightPlan.cumCost >= best.cumCost {
+					return nil
+				}
+				newNode, err = detector.MakeJoin(checkResult, j.group.vertexHints)
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if newNode == nil {
+			return nil
+		}
+		if *built++; *built > dpMaxCandidateJoins {
+			return errDPSearchTooLarge
+		}
+		// A dense join group builds a join for most of the pairs it visits, and
+		// each one costs far more than a visit, so check for a kill here too.
+		if *built&dpKillCheckBuiltMask == 0 {
+			if err := killer.HandleSignal(); err != nil {
+				return err
+			}
+		}
+		if checkResult.NoEQEdge() {
+			newNode.cumCost, err = applyCartesianFactor(newNode.cumCost, cartesianFactor)
+			if err != nil {
+				return err
+			}
+		}
+		if bestPlan[subset] == nil || newNode.cumCost < bestPlan[subset].cumCost {
+			bestPlan[subset] = newNode
+		}
+		return nil
+	}
+
+	fullMask := (uint64(1) << uint(nodeCount)) - 1
+	for subset := uint64(1); subset <= fullMask; subset++ {
+		if bits.OnesCount64(subset) == 1 {
+			continue
+		}
+		if prefix {
+			if subset&1 == 0 {
+				continue
+			}
+			for rest := subset &^ 1; rest > 0; rest &= rest - 1 {
+				one := rest & -rest
+				if err := tryJoin(subset, subset^one, one); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		for left := (subset - 1) & subset; left > 0; left = (left - 1) & subset {
+			right := subset ^ left
+			if left > right {
+				// We only need to consider one direction of the partition (left, right) and skip the other (right, left) to avoid duplicate work,
+				// because the join order (A join B) and (B join A) will be considered in the same iteration when left and right are swapped,
+				// check ConflictDetector.CheckConnection() for more details.
+				continue
+			}
+			if err := tryJoin(subset, left, right); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return bestPlan, nil
+}
+
 type joinOrderGreedy struct {
 	JoinOrder
 }
@@ -562,7 +612,7 @@ func newJoinOrderGreedy(ctx base.PlanContext, group *joinGroup) *joinOrderGreedy
 }
 
 // buildJoinByHint builds a join tree according to the leading hints.
-func (j *joinOrderGreedy) buildJoinByHint(detector *ConflictDetector, nodes []*Node) (*Node, []*Node, error) {
+func (j *JoinOrder) buildJoinByHint(detector *ConflictDetector, nodes []*Node) (*Node, []*Node, error) {
 	if len(j.group.leadingHints) == 0 {
 		return nil, nodes, nil
 	}
