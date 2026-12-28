@@ -244,7 +244,7 @@ func TestRegionIndexRangeWithStartNoLimit(t *testing.T) {
 
 func TestRegionsAPI(t *testing.T) {
 	ts := createBasicHTTPHandlerTestSuite()
-	ts.startServerWithStatusTLS(t, true)
+	ts.startServer(t)
 	defer ts.stopServer(t)
 	ts.prepareData(t)
 	resp, err := ts.FetchStatus("/tables/tidb/t/regions")
@@ -266,7 +266,7 @@ func TestRegionsAPI(t *testing.T) {
 
 func TestRegionsAPIForClusterIndex(t *testing.T) {
 	ts := createBasicHTTPHandlerTestSuite()
-	ts.startServerWithStatusTLS(t, true)
+	ts.startServer(t)
 	defer ts.stopServer(t)
 	ts.prepareData(t)
 	resp, err := ts.FetchStatus("/tables/tidb/t/regions")
@@ -340,7 +340,7 @@ func (ts *basicHTTPHandlerTestSuite) regionContainsTable(t *testing.T, regionID 
 
 func TestListTableRegions(t *testing.T) {
 	ts := createBasicHTTPHandlerTestSuite()
-	ts.startServerWithStatusTLS(t, true)
+	ts.startServer(t)
 	defer ts.stopServer(t)
 	ts.prepareData(t)
 	// Test list table regions with error
@@ -391,7 +391,7 @@ func TestListTableRanges(t *testing.T) {
 
 func TestGetRegionByIDWithError(t *testing.T) {
 	ts := createBasicHTTPHandlerTestSuite()
-	ts.startServerWithStatusTLS(t, true)
+	ts.startServer(t)
 	defer ts.stopServer(t)
 	resp, err := ts.FetchStatus("/regions/xxx")
 	require.NoError(t, err)
@@ -602,11 +602,6 @@ func TestDiagnosticStatusAPIMTLS(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, resp.Body.Close())
 				require.Equal(t, http.StatusOK, resp.StatusCode)
-
-				resp, err = client.Post(ts.StatusURL("/internal/v1/users"), "application/json", bytes.NewBufferString("{}"))
-				require.NoError(t, err)
-				require.NoError(t, resp.Body.Close())
-				require.Equal(t, http.StatusForbidden, resp.StatusCode)
 				return
 			}
 
@@ -619,7 +614,6 @@ func TestDiagnosticStatusAPIMTLS(t *testing.T) {
 				"/mvcc/index/test/diagnostic_stats/idx/1",
 				"/tables/1/8/0/20",
 				"/stats/dump/test/diagnostic_stats",
-				"/regions/1",
 				"/plan_replayer/dump/missing.zip",
 				"/extract_task/dump",
 			} {
@@ -649,7 +643,6 @@ func TestInternalUserAdminAPIMTLS(t *testing.T) {
 		cfg.Status.ReportStatus = true
 		cfg.Performance.ForceInitStats = false
 		artifacts.ConfigureMTLS(cfg)
-		cfg.Security.StatusUserAdminVerifyCN = cfg.Security.ClusterVerifyCN
 
 		ts.startServerWithConfig(t, cfg)
 		t.Cleanup(func() {
@@ -673,7 +666,6 @@ func TestInternalUserAdminAPIMTLS(t *testing.T) {
 		cfg := util.NewTestConfig()
 		cfg.Store = config.StoreTypeMockTiKV
 		artifacts.ConfigureMTLS(cfg)
-		cfg.Security.StatusUserAdminVerifyCN = cfg.Security.ClusterVerifyCN
 
 		req := httptest.NewRequest(http.MethodPost, "/internal/v1/users/testuser/reset-password",
 			bytes.NewBufferString(`{"new_password":"KXMF*ivNaLWd*oNhKC+REY2+"}`))
@@ -703,7 +695,6 @@ func TestInternalUserAdminAPIMTLS(t *testing.T) {
 		cfg.Status.ReportStatus = true
 		cfg.Performance.ForceInitStats = false
 		artifacts.ConfigureMTLS(cfg)
-		cfg.Security.StatusUserAdminVerifyCN = cfg.Security.ClusterVerifyCN
 
 		ts.startServerWithConfig(t, cfg)
 		defer ts.stopServer(t)

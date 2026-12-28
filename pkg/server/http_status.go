@@ -393,7 +393,7 @@ func (s *Server) startHTTPServer() {
 		router.Handle("/tables/{db}/{table}/disk-usage", tikvhandler.NewTableHandler(tikvHandlerTool, tikvhandler.OpTableDiskUsage))
 		router.Handle("/regions/meta", tikvhandler.NewRegionHandler(tikvHandlerTool)).Name("RegionsMeta")
 		router.Handle("/regions/hot", tikvhandler.NewRegionHandler(tikvHandlerTool)).Name("RegionHot")
-		handleSensitiveDiagnostic("/regions/{regionID}", tikvhandler.NewRegionHandler(tikvHandlerTool))
+		router.Handle("/regions/{regionID}", tikvhandler.NewRegionHandler(tikvHandlerTool))
 	}
 
 	// HTTP path for get MVCC info

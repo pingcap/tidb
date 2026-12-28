@@ -27,9 +27,9 @@ listener entirely. Normal-mode HTTP API availability is unchanged.
 
 ## Diagnostic API authentication
 
-The MVCC routes under `/mvcc/`, Region details at `/regions/{regionID}`,
-row decoding at `/tables/{colID}/{colTp}/{colFlag}/{colLen}`, statistics export
-at `/stats/dump/{db}/{table}`, Plan Replayer downloads at
+The MVCC routes under `/mvcc/`, row decoding at
+`/tables/{colID}/{colTp}/{colFlag}/{colLen}`, statistics export at
+`/stats/dump/{db}/{table}`, Plan Replayer downloads at
 `/plan_replayer/dump/{filename}`, and `/extract_task/dump` require cluster mTLS.
 Configure `security.cluster-ssl-ca`, `security.cluster-ssl-cert`,
 `security.cluster-ssl-key`, and `security.cluster-verify-cn` on the status
@@ -167,13 +167,11 @@ API handlers. Each endpoint determines which methods and parameters it accepts.
 5. Get the information of a specific region by ID
 
     ```shell
-    curl --cacert ca.pem --cert client.pem --key client-key.pem \
-        https://{TiDBIP}:10080/regions/{regionID}
+    curl http://{TiDBIP}:10080/regions/{regionID}
     ```
 
     ```shell
-    curl --cacert ca.pem --cert client.pem --key client-key.pem \
-        https://127.0.0.1:10080/regions/4001
+    $curl http://127.0.0.1:10080/regions/4001
     {
         "end_key": "dIAAAAAAAAEk",
         "frames": [
@@ -721,9 +719,9 @@ timezone.*
      Method: `GET`. `{filename}` is the file token that `PLAN REPLAYER DUMP` returns, or a `token` value in `mysql.plan_replayer_status`.
 
      The response is a ZIP file. Bundles omit statistics for tables with a masking policy enabled when the archive is created.
-     For cross-node downloads, include each forwarding node's client certificate Common Name in the receiving nodes' `cluster-verify-cn` settings.
+     For cross-node downloads, the receiving node must accept the forwarding node's client certificate under `cluster-verify-cn`.
 
-     The endpoint returns HTTP 404 if the bundle cannot be found, or HTTP 502 if a remote request fails and no node provides the file. If the endpoint returns HTTP 410, generate a new bundle and use its file token.
+     The endpoint returns HTTP 404 if no node provides the bundle. If the endpoint returns HTTP 410, generate a new bundle and use its file token.
 
 31. Resume the binlog writing when Pump is recovered.
 
@@ -880,13 +878,14 @@ These APIs manage database accounts through the status port. They are
 registered whenever the normal status server is running; they are not available
 in diagnostic mode.
 
-Use the [status listener mTLS configuration](#diagnostic-api-authentication)
-and list each account administrator's client certificate Common Name in both
-`security.cluster-verify-cn` and `security.status-user-admin-verify-cn`. A request
-with a verified certificate whose Common Name is missing from the account
-administrator allowlist receives HTTP 403. Set
-`security.status-user-admin-verify-cn` in each upgraded node's configuration
-before restarting it.
+The APIs only work when both `security.cluster-ssl-ca` and
+`security.cluster-verify-cn` are configured. With that configuration, the status
+port only accepts TLS connections that present a client certificate signed by
+the cluster CA whose Common Name is listed in `cluster-verify-cn`; a connection
+without a valid certificate fails during the TLS handshake, before any HTTP
+handling, so it gets no HTTP response and produces no audit event. If either
+option is not configured, requests reach the handler and are rejected with
+HTTP 403.
 
 All APIs operate only on the account `'<username>'@'%'`; accounts of the same
 user name with other hosts are not touched. Each request that reaches the
