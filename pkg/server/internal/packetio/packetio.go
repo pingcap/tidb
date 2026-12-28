@@ -181,15 +181,17 @@ func (p *PacketIO) readOnePacket() ([]byte, error) {
 	}
 
 	data := make([]byte, length)
-	var buffered int
-	if p.compressionAlgorithm != mysql.CompressionNone {
-		buffered = len(p.compressedReader.data) - p.compressedReader.pos
-	} else {
-		buffered = p.bufReadConn.Buffered()
-	}
-	if p.readTimeout > 0 && length > buffered {
-		if err := p.bufReadConn.SetReadDeadline(time.Now().Add(p.readTimeout)); err != nil {
-			return nil, err
+	if p.readTimeout > 0 {
+		var buffered int
+		if p.compressionAlgorithm != mysql.CompressionNone {
+			buffered = len(p.compressedReader.data) - p.compressedReader.pos
+		} else {
+			buffered = p.bufReadConn.Buffered()
+		}
+		if length > buffered {
+			if err := p.bufReadConn.SetReadDeadline(time.Now().Add(p.readTimeout)); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if _, err := io.ReadFull(r, data); err != nil {

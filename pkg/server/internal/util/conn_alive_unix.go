@@ -80,7 +80,7 @@ func nonBlockingReadFD(sc syscall.Conn, p []byte) (int, error) {
 		return 0, os.ErrDeadlineExceeded
 	case readErr != nil:
 		return 0, readErr
-	case n == 0 && len(p) > 0:
+	case n == 0:
 		return 0, io.EOF
 	default:
 		return n, nil

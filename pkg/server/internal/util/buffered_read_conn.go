@@ -17,6 +17,7 @@ package util
 import (
 	"bufio"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -38,24 +39,32 @@ const (
 	probeAliveData
 )
 
+type livenessProbeKind uint8
+
+const (
+	probePlainDeadline livenessProbeKind = iota
+	probeSocketPeek
+	probeTLSDeadline
+	probeTLSNonBlocking
+)
+
 // BufferedReadConn buffers protocol reads. Only transports that need a
 // consuming probe must serialize the protocol reader with IsAlive.
 type BufferedReadConn struct {
 	net.Conn
-	sc                 syscall.Conn
-	rb                 *bufio.Reader
-	innerBRC           *BufferedReadConn
-	terminalReadErr    error
-	deadline           time.Time  // Logical deadline requested by the protocol reader.
-	netDeadline        time.Time  // Deadline installed on the transport.
-	mu                 sync.Mutex // Serializes deadline changes, Close and AbortReads.
-	readMu             sync.Mutex
-	alive              atomic.Int32
-	interrupted        atomic.Bool
-	closed             atomic.Bool
-	probeMode          atomic.Bool
-	isTLS              bool
-	needsTransportPeek bool
+	sc              syscall.Conn
+	rb              *bufio.Reader
+	innerBRC        *BufferedReadConn
+	terminalReadErr error
+	deadline        time.Time  // Logical deadline requested by the protocol reader.
+	netDeadline     time.Time  // Deadline installed on the transport.
+	mu              sync.Mutex // Serializes deadline changes, Close and AbortReads.
+	readMu          sync.Mutex
+	alive           atomic.Int32
+	interrupted     atomic.Bool
+	closed          atomic.Bool
+	probeMode       atomic.Bool
+	probe           livenessProbeKind
 }
 
 // NewBufferedReadConn creates a BufferedReadConn.
@@ -67,34 +76,35 @@ func NewBufferedReadConn(conn net.Conn) *BufferedReadConn {
 	for conn != nil {
 		switch c := conn.(type) {
 		case *tls.Conn:
-			buffered.isTLS = true
+			buffered.probe = probeTLSDeadline
 			conn = c.NetConn()
 		case *BufferedReadConn:
-			if buffered.isTLS {
+			if buffered.probe == probeTLSDeadline && supportsNonBlockingFD && c.sc != nil {
+				buffered.probe = probeTLSNonBlocking
 				buffered.innerBRC = c
 			}
 			conn = c.Conn
 		case syscall.Conn:
 			if supportsNonBlockingFD {
 				buffered.sc = c
+				if buffered.probe == probePlainDeadline {
+					buffered.probe = probeSocketPeek
+				}
 			}
 			conn = nil
 		case interface{ NetConn() net.Conn }:
 			conn = c.NetConn()
-		case interface{ Unwrap() net.Conn }:
-			conn = c.Unwrap()
 		default:
 			conn = nil
 		}
 	}
-	buffered.needsTransportPeek = buffered.isTLS || buffered.sc == nil
 	buffered.alive.Store(1)
 	return buffered
 }
 
-// Read reads buffered bytes before returning a terminal error observed by Peek.
+// Read reads buffered bytes before returning a terminal error observed by IsAlive.
 func (conn *BufferedReadConn) Read(data []byte) (int, error) {
-	if conn.needsTransportPeek {
+	if conn.probe != probeSocketPeek {
 		conn.readMu.Lock()
 		defer conn.readMu.Unlock()
 	}
@@ -107,7 +117,7 @@ func (conn *BufferedReadConn) Read(data []byte) (int, error) {
 	if conn.rb.Buffered() == 0 && conn.terminalReadErr != nil {
 		return 0, conn.terminalReadErr
 	}
-	if supportsNonBlockingFD && conn.probeMode.Load() && conn.rb.Buffered() == 0 && conn.sc != nil {
+	if supportsNonBlockingFD && conn.probeMode.Load() && conn.rb.Buffered() == 0 {
 		return nonBlockingReadFD(conn.sc, data)
 	}
 	n, err := conn.rb.Read(data)
@@ -119,28 +129,6 @@ func (conn *BufferedReadConn) Read(data []byte) (int, error) {
 	}
 	conn.observeReadError(err)
 	return n, err
-}
-
-// Peek returns buffered bytes without consuming them. Terminal transport errors
-// are retained because bufio.Reader.Peek clears its underlying read error.
-func (conn *BufferedReadConn) Peek(n int) ([]byte, error) {
-	if conn.needsTransportPeek {
-		conn.readMu.Lock()
-		defer conn.readMu.Unlock()
-	}
-	if err := conn.readStopped(); err != nil {
-		return nil, err
-	}
-	if conn.terminalReadErr != nil && n > conn.rb.Buffered() {
-		data, _ := conn.rb.Peek(conn.rb.Buffered())
-		return data, conn.terminalReadErr
-	}
-	data, err := conn.rb.Peek(n)
-	if conn.shouldRetryReadTimeout(err) {
-		data, err = conn.rb.Peek(n)
-	}
-	conn.observeReadError(err)
-	return data, err
 }
 
 // Retry a cached timeout or a reused timer that fired before this packet's deadline.
@@ -161,16 +149,11 @@ func (conn *BufferedReadConn) shouldRetryReadTimeout(err error) bool {
 
 // Buffered reports the number of bytes available without a transport read.
 func (conn *BufferedReadConn) Buffered() int {
-	if conn.needsTransportPeek {
+	if conn.probe != probeSocketPeek {
 		conn.readMu.Lock()
 		defer conn.readMu.Unlock()
 	}
 	return conn.rb.Buffered()
-}
-
-// Size returns the fixed capacity available for liveness probes.
-func (conn *BufferedReadConn) Size() int {
-	return conn.rb.Size()
 }
 
 func (conn *BufferedReadConn) readStopped() error {
@@ -184,7 +167,7 @@ func (conn *BufferedReadConn) readStopped() error {
 }
 
 func (conn *BufferedReadConn) observeReadError(err error) {
-	if err == nil || err == bufio.ErrBufferFull || err == bufio.ErrNegativeCount {
+	if err == nil {
 		return
 	}
 	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
@@ -264,33 +247,22 @@ func (conn *BufferedReadConn) IsAlive() int {
 	if conn.alive.Load() == 0 {
 		return 0
 	}
-	// An empty socket can still have a close_notify buffered by TLS or its reader.
-	if conn.canProbeTLSNonBlocking() {
-		return conn.probeTLSOrFallback()
+	// TLS may already hold close_notify even when the socket is empty.
+	if conn.probe != probeSocketPeek {
+		return conn.probeBuffered()
 	}
-	if conn.sc != nil {
-		switch probeConnAliveDetailed(conn.sc) {
-		case probeUnknown:
-			return -1
-		case probeDead:
-			conn.alive.Store(0)
-			return 0
-		case probeAliveEmpty:
-			return 1
-		case probeAliveData:
-			if !conn.needsTransportPeek {
-				return 1
-			}
-		}
+	switch probeConnAliveDetailed(conn.sc) {
+	case probeDead:
+		conn.alive.Store(0)
+		return 0
+	case probeAliveEmpty, probeAliveData:
+		return 1
+	default:
+		return -1
 	}
-	return conn.probeTLSOrFallback()
 }
 
-func (conn *BufferedReadConn) canProbeTLSNonBlocking() bool {
-	return conn.isTLS && supportsNonBlockingFD && conn.innerBRC != nil && conn.innerBRC.sc != nil
-}
-
-func (conn *BufferedReadConn) probeTLSOrFallback() (alive int) {
+func (conn *BufferedReadConn) probeBuffered() (alive int) {
 	if !conn.readMu.TryLock() {
 		return -1
 	}
@@ -298,12 +270,12 @@ func (conn *BufferedReadConn) probeTLSOrFallback() (alive int) {
 	if conn.rb.Buffered() >= conn.rb.Size() {
 		return 1
 	}
-	if conn.canProbeTLSNonBlocking() {
+	if conn.probe == probeTLSNonBlocking {
 		conn.innerBRC.probeMode.Store(true)
 		defer conn.innerBRC.probeMode.Store(false)
 	} else {
 		if err := conn.SetReadDeadline(time.Now().Add(5 * time.Millisecond)); err != nil {
-			if err == net.ErrClosed || err == io.ErrClosedPipe {
+			if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
 				conn.alive.Store(0)
 				return 0
 			}
@@ -315,12 +287,11 @@ func (conn *BufferedReadConn) probeTLSOrFallback() (alive int) {
 			}
 		}()
 	}
-	// TLS may have read the next record (including close_notify) into
-	// rawInput already. Drain it before relying on another socket peek.
+	// Drain TLS records to discover a close_notify behind pending application data.
 	for conn.rb.Buffered() < conn.rb.Size() {
 		_, err := conn.rb.Peek(conn.rb.Buffered() + 1)
 		if err == nil {
-			if !conn.isTLS {
+			if conn.probe == probePlainDeadline {
 				return 1
 			}
 			continue
