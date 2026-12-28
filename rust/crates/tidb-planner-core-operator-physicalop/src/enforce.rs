@@ -267,7 +267,7 @@ pub fn enforce_property_in(
         by_items,
         is_partial_sort: prop.is_sort_item_all_for_partition(),
     }));
-    attacher.attach2_task(sort, vec![task], allocator, evaluate)
+    attacher.attach2_task(sort, vec![task])
 }
 
 

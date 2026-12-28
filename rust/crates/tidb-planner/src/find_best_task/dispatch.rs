@@ -298,17 +298,10 @@ impl<'a> DispatchContext<'a> {
     /// What the attachments of physical operators read of the statement.
     pub(crate) fn attach_context(&self) -> crate::task::AttachContext<'_> {
         crate::task::AttachContext {
+            sctx: self.sctx,
             column_ids: self.column_ids,
             allocator: self.allocator,
             evaluate: self.expression_evaluator,
-            blacklist: self.sctx.expr_pushdown_blacklist(),
-            session: Some(self.sctx),
-            group_ndv_skew_ratio: self.session.group_ndv_skew_ratio,
-            enable_3_stage_distinct_agg: self.sctx.enable_3_stage_distinct_agg(),
-            enable_3_stage_multi_distinct_agg: self.sctx.enable_3_stage_multi_distinct_agg(),
-            tiflash_pre_agg_mode: self.sctx.tiflash_pre_agg_mode(),
-            allow_projection_push_down: self.sctx.allow_projection_push_down(),
-            heavy_function_optimize: self.sctx.optimizer_fix_control().get_bool_with_default(tidb_fixcontrol::FIX_56318, true),
         }
     }
 
@@ -702,7 +695,7 @@ fn find_best_task_uncached(
                 ctx.allocator,
                 ctx.expression_evaluator,
                 Some(ctx.sctx),
-                &crate::task::CoreTaskAttacher,
+                &ctx.attach_context(),
                 self_satisfies_task_type,
             );
         }
@@ -850,7 +843,7 @@ fn find_best_task_4_logical_mem_table(
             ctx.allocator,
             ctx.expression_evaluator,
             Some(ctx.sctx),
-            &crate::task::CoreTaskAttacher,
+            &ctx.attach_context(),
             None,
         );
     }
@@ -1230,7 +1223,7 @@ fn find_best_task_4_logical_data_source(
         ctx.allocator,
         ctx.expression_evaluator,
         Some(ctx.sctx),
-        &crate::task::CoreTaskAttacher,
+        &ctx.attach_context(),
         None,
     )?;
     // Go `validateTableSamplePlan`: a sampled read answers in no order, and
@@ -2049,7 +2042,7 @@ fn enumerate_physical_plans_4_task(
                     ctx.allocator,
                     ctx.expression_evaluator,
                     Some(ctx.sctx),
-                    &crate::task::CoreTaskAttacher,
+                    &ctx.attach_context(),
                     fd.as_ref(),
                 )?;
             }

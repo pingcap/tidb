@@ -2363,7 +2363,7 @@ fn a_cte_scan_explains_as_cte_full_scan_like_go_master() {
         BaseLogicalPlan::new(&allocator, LogicalCTE::TYPE, 0),
         Arc::new(RwLock::new(class)),
     );
-    let task = find_best_task_4_logical_cte(&lp, &PhysicalProperty::default(), &allocator, &tidb_ranger::points::evaluate_static, None, &crate::task::CoreTaskAttacher, true)
+    let task = find_best_task_4_logical_cte(&lp, &PhysicalProperty::default(), &allocator, &tidb_ranger::points::evaluate_static, None, &crate::task::AttachContext { sctx: &tidb_sessionctx::StmtContext::for_query(), column_ids: None, allocator: &allocator, evaluate: &tidb_ranger::points::evaluate_static }, true)
         .expect("a root CTE build");
     let Some(PhysicalPlan::CTE(built)) = task.plan() else {
         panic!("a PhysicalCTE, got {:?}", task.plan());
@@ -2723,7 +2723,7 @@ fn test_physical_cte_class_sharing() {
         &allocator,
         &tidb_ranger::points::evaluate_static,
         None,
-        &crate::task::CoreTaskAttacher,
+        &crate::task::AttachContext { sctx: &tidb_sessionctx::StmtContext::for_query(), column_ids: None, allocator: &allocator, evaluate: &tidb_ranger::points::evaluate_static },
         true,
     )
     .unwrap();
@@ -2784,7 +2784,7 @@ fn test_physical_cte_class_sharing() {
         &allocator,
         &tidb_ranger::points::evaluate_static,
         None,
-        &crate::task::CoreTaskAttacher,
+        &crate::task::AttachContext { sctx: &tidb_sessionctx::StmtContext::for_query(), column_ids: None, allocator: &allocator, evaluate: &tidb_ranger::points::evaluate_static },
         true,
     ).unwrap();
     let recursive = recursive_task.plan().unwrap();

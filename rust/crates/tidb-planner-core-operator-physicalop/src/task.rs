@@ -64,8 +64,6 @@ pub trait TaskAttacher {
         &self,
         plan: PhysicalPlan,
         tasks: Vec<Task>,
-        allocator: &tidb_planner_core_base::PlanIdAllocator,
-        evaluate: &tidb_ranger::points::ExpressionEvaluator<'_>,
     ) -> Result<Task, PlanError>;
 }
 

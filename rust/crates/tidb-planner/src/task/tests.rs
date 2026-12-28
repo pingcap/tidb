@@ -23,9 +23,8 @@ fn attach(
     column_ids: Option<&ColumnIdAllocator>,
     allocator: &PlanIdAllocator,
 ) -> Result<Task, PlanError> {
-    let blacklist = ExprPushDownBlacklist::default();
     let evaluate = &tidb_ranger::points::evaluate_static;
-    attach2_task(&AttachContext::new(column_ids, allocator, evaluate, &blacklist), plan, tasks)
+    attach2_task(&AttachContext { sctx: &StmtContext::for_query(), column_ids, allocator, evaluate }, plan, tasks)
 }
 
 mod attach_tests {
@@ -627,12 +626,10 @@ mod attach_tests {
             MppPartitionType::Any,
             [],
         )));
-        let blacklist = ExprPushDownBlacklist::default();
         let evaluate = &tidb_ranger::points::evaluate_static;
-        let context = AttachContext {
-            enable_3_stage_multi_distinct_agg: true,
-            ..AttachContext::new(Some(&column_allocator), &plan_allocator, evaluate, &blacklist)
-        };
+        let sctx = StmtContext::for_query().with_vars(|vars| vars.enable_3_stage_multi_distinct_agg = true);
+        let context =
+            AttachContext { sctx: &sctx, column_ids: Some(&column_allocator), allocator: &plan_allocator, evaluate };
         let attached =
             attach2_task(&context, hash, vec![child]).expect("multi-distinct scalar MPP HashAgg attaches");
         let Task::Mpp(mpp) = attached else {
@@ -1570,9 +1567,10 @@ mod task_tests {
                 conditions: vec![].into(),
                 from_data_source: false,
             }));
-            let blacklist = ExprPushDownBlacklist::default();
+            let sctx = StmtContext::for_query();
+            let attacher = AttachContext { sctx: &sctx, column_ids: None, allocator: &allocator, evaluate: &evaluate };
             let attached =
-                attach2_task(&AttachContext::new(None, &allocator, &evaluate, &blacklist), parent, vec![task.copy()])
+                attach2_task(&attacher, parent, vec![task.copy()])
                     .unwrap();
             let attached = attached.into_root_task_in(&allocator, &evaluate).unwrap();
             assert_eq!(filter_rows(attached.plan().unwrap()), Some(10.0));
@@ -1588,7 +1586,7 @@ mod task_tests {
                     &allocator,
                     &evaluate,
                     None,
-                    &CoreTaskAttacher,
+                    &attacher,
                     None,
                 )
                     .unwrap();

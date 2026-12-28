@@ -22,7 +22,6 @@ use std::collections::HashMap;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::grouping_sets::GroupingSets;
-use tidb_expr::infer_pushdown::ExprPushDownBlacklist;
 use tidb_expr::schema::Schema;
 use tidb_expression_aggregation::{names, AggFunctionMode};
 use tidb_hack::shared::Shared;
@@ -44,62 +43,28 @@ use tidb_planner_core_operator_physicalop::{
 use tidb_planner_property::stats_info::{GroupNdv, StatsInfo};
 use tidb_planner_property::{MppPartitionColumn, MppPartitionType, PhysicalProperty, SortItem, TaskType};
 use tidb_ranger::points::ExpressionEvaluator;
+use tidb_sessionctx::StmtContext;
 
 use crate::find_best_task::skip_scan::set_skip_scan_rows;
+use crate::stmt_ctx::PlannerStmtCtx as _;
 
 #[cfg(test)]
 mod tests;
 
-/// What Go's attach functions read from the operator's `p.SCtx()`.
+/// What Go's attach functions reach through the operator's `p.SCtx()`.
 #[derive(Clone, Copy)]
 pub(crate) struct AttachContext<'a> {
+    /// The statement, its session variables and its warnings.
+    pub sctx: &'a StmtContext,
     /// Go `SessionVars.AllocPlanColumnID`.
     pub column_ids: Option<&'a ColumnIdAllocator>,
     /// Go `SessionVars.PlanID`.
     pub allocator: &'a PlanIdAllocator,
     /// The statement's evaluator of constant expressions.
     pub evaluate: &'a ExpressionEvaluator<'a>,
-    /// Go `util.GetPushDownCtx`'s blacklist.
-    pub blacklist: &'a ExprPushDownBlacklist,
-    /// The statement's session, for warnings and exchange settings.
-    pub session: Option<&'a dyn MppWarningSink>,
-    /// Go `SessionVars.RiskGroupNDVSkewRatio`.
-    pub group_ndv_skew_ratio: f64,
-    /// Go `SessionVars.Enable3StageDistinctAgg`.
-    pub enable_3_stage_distinct_agg: bool,
-    /// Go `SessionVars.Enable3StageMultiDistinctAgg`.
-    pub enable_3_stage_multi_distinct_agg: bool,
-    /// Go `SessionVars.TiFlashPreAggMode`.
-    pub tiflash_pre_agg_mode: &'a str,
-    /// Go `SessionVars.AllowProjectionPushDown`.
-    pub allow_projection_push_down: bool,
-    /// Go's fix control 56318: a TopN reuses the result of a heavy function.
-    pub heavy_function_optimize: bool,
 }
 
 impl<'a> AttachContext<'a> {
-    /// The context of a session with Go's default settings.
-    pub(crate) fn new(
-        column_ids: Option<&'a ColumnIdAllocator>,
-        allocator: &'a PlanIdAllocator,
-        evaluate: &'a ExpressionEvaluator<'a>,
-        blacklist: &'a ExprPushDownBlacklist,
-    ) -> Self {
-        Self {
-            column_ids,
-            allocator,
-            evaluate,
-            blacklist,
-            session: None,
-            group_ndv_skew_ratio: tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO,
-            enable_3_stage_distinct_agg: true,
-            enable_3_stage_multi_distinct_agg: false,
-            tiflash_pre_agg_mode: tidb_vardef::defaults::DEF_TIFLASH_PRE_AGG_MODE,
-            allow_projection_push_down: true,
-            heavy_function_optimize: true,
-        }
-    }
-
     fn column_ids(&self) -> Result<&'a ColumnIdAllocator, PlanError> {
         self.column_ids.ok_or_else(|| PlanError::internal("the attachment needs the statement's column ids"))
     }
@@ -117,8 +82,8 @@ impl<'a> AttachContext<'a> {
         tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
             exprs,
             store,
-            self.blacklist,
-            &push_down_reporter(self.session),
+            self.sctx.expr_pushdown_blacklist(),
+            &push_down_reporter(Some(self.sctx)),
         )
     }
 
@@ -138,14 +103,14 @@ impl<'a> AttachContext<'a> {
             self.allocator,
             store,
             is_mpp,
-            self.blacklist,
-            &push_down_reporter(self.session),
+            self.sctx.expr_pushdown_blacklist(),
+            &push_down_reporter(Some(self.sctx)),
         )
     }
 
     /// Go `mpp.EnforceExchanger(prop, nil)`; `None` is Go's invalid task.
     fn enforce_exchanger(&self, mpp: &MppTask, prop: &PhysicalProperty) -> Result<Option<Box<MppTask>>, PlanError> {
-        let mpp = mpp.enforce_exchanger(prop, self.allocator, self.session, None)?;
+        let mpp = mpp.enforce_exchanger(prop, self.allocator, Some(self.sctx), None)?;
         Ok(mpp.plan.is_some().then_some(mpp))
     }
 
@@ -155,26 +120,16 @@ impl<'a> AttachContext<'a> {
         mpp: &MppTask,
         prop: &PhysicalProperty,
     ) -> Result<Option<Box<MppTask>>, PlanError> {
-        let mpp = mpp.enforce_exchanger_impl(prop, self.allocator, self.session)?;
+        let mpp = mpp.enforce_exchanger_impl(prop, self.allocator, Some(self.sctx))?;
         Ok(mpp.plan.is_some().then_some(mpp))
     }
 }
 
 /// Core's `attach2Task`, registered for the operators (Go `core_init.go`'s
 /// `utilfuncp.Attach2Task4X`).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CoreTaskAttacher;
-
-impl TaskAttacher for CoreTaskAttacher {
-    fn attach2_task(
-        &self,
-        plan: PhysicalPlan,
-        tasks: Vec<Task>,
-        allocator: &PlanIdAllocator,
-        evaluate: &ExpressionEvaluator<'_>,
-    ) -> Result<Task, PlanError> {
-        let blacklist = ExprPushDownBlacklist::default();
-        attach2_task(&AttachContext::new(None, allocator, evaluate, &blacklist), plan, tasks)
+impl TaskAttacher for AttachContext<'_> {
+    fn attach2_task(&self, plan: PhysicalPlan, tasks: Vec<Task>) -> Result<Task, PlanError> {
+        attach2_task(self, plan, tasks)
     }
 }
 
@@ -398,7 +353,7 @@ fn index_join_attach_2_task(
     let mut root = attach_index_join_children(ctx, &mut p, left, right)?;
     if p.from_decorrelated_apply {
         // Go `StmtCtx.MarkAlternativeLogicalPlanSameOrderIndexJoin`.
-        if let Some(signals) = ctx.session.and_then(|session| session.get_expr_ctx().alternative_logical_plan_signals()) {
+        if let Some(signals) = tidb_exprctx::Columns::alternative_logical_plan_signals(ctx.sctx) {
             signals.same_order_index_join.store(true, std::sync::atomic::Ordering::Release);
         }
     }
@@ -668,9 +623,8 @@ fn convert_partition_keys(
             continue;
         };
         target.set_flag(key.col.get_static_type().map(tidb_datatype::FieldType::flags).unwrap_or_default());
-        let expr_ctx = tidb_planner_core_operator_physicalop::enforce::get_expr_ctx(ctx.session);
         let cast = tidb_expr::wrap_cast::build_cast_function(
-            &tidb_expr::wrap_cast::ColumnsBuildContext(expr_ctx),
+            &tidb_expr::wrap_cast::ColumnsBuildContext(ctx.sctx),
             Expression::Column(key.col.clone()),
             target,
         )
@@ -678,7 +632,7 @@ fn convert_partition_keys(
         key.col = append_expr(ctx, &mut proj, cast)?;
     }
     task.plan = Some(PhysicalPlan::Projection(PlanBox::new(proj)));
-    task.enforce_exchanger(&mpp_property(MppPartitionType::Hash, partition_cols), ctx.allocator, ctx.session, None)
+    task.enforce_exchanger(&mpp_property(MppPartitionType::Hash, partition_cols), ctx.allocator, Some(ctx.sctx), None)
 }
 
 /// Go `enforceExchangerByBackup4PhysicalHashJoin`: exchange optimization
@@ -1010,9 +964,9 @@ fn get_pushed_down_top_n(
     };
     let heavy: Vec<usize> = (0..p.by_items.len()).filter(|&index| contain_heavy_function(&p.by_items[index].expr)).collect();
     // TiKV computes the projection only when it may be pushed.
-    let reuse = ctx.heavy_function_optimize
+    let reuse = ctx.sctx.optimizer_fix_control().get_bool_with_default(tidb_fixcontrol::FIX_56318, true)
         && !heavy.is_empty()
-        && (store_tp != StoreType::TiKv || ctx.allow_projection_push_down);
+        && (store_tp != StoreType::TiKv || ctx.sctx.allow_projection_push_down());
     if !reuse {
         let mut top_n = new_top_n();
         top_n.base.base.set_schema_shared(child_plan.schema_shared().cloned());
@@ -2069,7 +2023,7 @@ fn adjust_partial_agg_4_grouping_sets(
 
     partial.group_by_items.push(Expression::Column(grouping_id_col.clone()));
     partial.base.base.append_schema_column(grouping_id_col.clone());
-    scale_stats_4_grouping_sets(partial, grouping_sets, grouping_id_col, child.stats_info(), ctx.group_ndv_skew_ratio);
+    scale_stats_4_grouping_sets(partial, grouping_sets, grouping_id_col, child.stats_info(), ctx.sctx.optimizer_cost_env().session.group_ndv_skew_ratio);
 
     let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
     let builder = RealFunctionBuilder::new(&eval_ctx);
@@ -2117,7 +2071,7 @@ fn attach_plan_2_mpp_task(plan: PhysicalPlan, mpp: Box<MppTask>) -> Box<MppTask>
 /// only when the exchange above it has partition columns.
 fn set_tiflash_pre_agg_mode(ctx: &AttachContext<'_>, partial: &mut PhysicalPlan, partition_cols: &[MppPartitionColumn]) {
     if let (PhysicalPlan::HashAgg(partial), false) = (partial, partition_cols.is_empty()) {
-        partial.tiflash_pre_agg_mode = ctx.tiflash_pre_agg_mode.to_owned();
+        partial.tiflash_pre_agg_mode = ctx.sctx.tiflash_pre_agg_mode().to_owned();
     }
 }
 
@@ -2183,13 +2137,9 @@ fn attach2_task_for_mpp(
             // The check must see the aggregate before it is split.
             let (can_use_3_stage_agg, grouping_sets) = scale_3_stage_for_distinct_agg(
                 &mut p,
-                ctx.enable_3_stage_distinct_agg,
-                ctx.enable_3_stage_multi_distinct_agg,
-                &mut |message| {
-                    if let Some(session) = ctx.session {
-                        session.append_warning(message);
-                    }
-                },
+                ctx.sctx.enable_3_stage_distinct_agg(),
+                ctx.sctx.enable_3_stage_multi_distinct_agg(),
+                &mut |message| MppWarningSink::append_warning(ctx.sctx, message),
             );
             let mut plan = PhysicalPlan::HashAgg(p);
             let proj = convert_avg_for_mpp(&mut plan, ctx.column_ids()?, ctx.allocator)?;
