@@ -1925,6 +1925,16 @@ func (c *compareFunctionClass) refineNumericConstantCmpDatetime(ctx BuildContext
 	}
 	var datetimeDatum types.Datum
 	targetFieldType := types.NewFieldType(mysql.TypeDatetime)
+	// Preserve fractional seconds for a positive-FSP DATETIME/TIMESTAMP
+	// expression; otherwise the numeric constant is rounded to fsp=0 and
+	// matches the wrong rows (issue #75643). Keep the literal's own
+	// precision up to MaxFsp rather than the column's FSP, so a finer
+	// literal (e.g. .123456 against DATETIME(3)) is not rounded into a
+	// false match. FSP 0 keeps the existing rounding behaviour.
+	if fsp, err := types.CheckFsp(args[1-constArgIdx].GetType(evalCtx).GetDecimal()); err == nil && fsp > 0 {
+		targetFieldType.SetDecimal(types.MaxFsp)
+		targetFieldType.SetFlen(mysql.MaxDatetimeWidthNoFsp + 1 + types.MaxFsp)
+	}
 	datetimeDatum, err = dt.ConvertTo(evalCtx.TypeCtx(), targetFieldType)
 	if err != nil || datetimeDatum.IsNull() {
 		return args
