@@ -104,8 +104,12 @@ func (p *PlacementSettings) Clone() *PlacementSettings {
 	return &cloned
 }
 
+// settingValueEscaper escapes a value for a double-quoted string literal. Backslashes
+// are escaped as well as double quotes, so that parsing the output gives back the same value.
+var settingValueEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+
 func writeSettingStringToBuilder(sb *strings.Builder, item string, value string, separatorFns ...func()) {
-	writeSettingItemToBuilder(sb, fmt.Sprintf("%s=\"%s\"", item, strings.ReplaceAll(value, "\"", "\\\"")), separatorFns...)
+	writeSettingItemToBuilder(sb, fmt.Sprintf("%s=\"%s\"", item, settingValueEscaper.Replace(value)), separatorFns...)
 }
 func writeSettingIntegerToBuilder(sb *strings.Builder, item string, value uint64, separatorFns ...func()) {
 	writeSettingItemToBuilder(sb, fmt.Sprintf("%s=%d", item, value), separatorFns...)

@@ -51,6 +51,13 @@ func TestPlacementSettingsString(t *testing.T) {
 		Constraints: "{\"+us-east-1\":1,+us-east-2:1}",
 	}
 	require.Equal(t, "CONSTRAINTS=\"{\\\"+us-east-1\\\":1,+us-east-2:1}\" VOTERS=3 FOLLOWERS=2 LEARNERS=1", settings.String())
+
+	// Backslashes are escaped too, so that the output can be parsed back to the same values.
+	settings = &PlacementSettings{
+		Constraints:       `[+disk=ss\d]`,
+		LeaderConstraints: `{"+zone=a\":1}`,
+	}
+	require.Equal(t, `CONSTRAINTS="[+disk=ss\\d]" LEADER_CONSTRAINTS="{\"+zone=a\\\":1}"`, settings.String())
 }
 
 func TestPlacementSettingsClone(t *testing.T) {
