@@ -55,15 +55,6 @@
 //! `hash_table_v2.go`, `join_row_table.go`, `row_table_builder.go`,
 //! `join_table_meta.go` and `tagged_ptr.go` already live in `tidb-exec`.
 //!
-//! REUSE. The pairing engine this crate already ships is
-//! `crate::join::JoinExec`, which inlines a fused subset of these semantics
-//! (`crate::join::JoinKind`, `emit_outer_row`) for the five join kinds its
-//! driver can build. That executor is untouched: this module is the faithful
-//! `joiner.go` surface, and it is the one a v2 probe or a full `hash_join_v1`
-//! port would be written against. The two are deliberately not merged yet --
-//! folding `JoinExec` onto `Joiner` changes the wired engine's behaviour and
-//! is a separate, testable step.
-//!
 //! NARROWINGS, each named:
 //!
 //! - `sessionctx.Context` is replaced by a [`Columns`] evaluation context,
@@ -598,6 +589,15 @@ pub trait Joiner: Send {
     }
 }
 
+/// Go `iter.Error()` after a loop over the iterator: a spilled row that
+/// could not be read back ended it early.
+pub(crate) fn iterator_error(iterator: &LendingIterator<'_>) -> Result<(), ExecError> {
+    match iterator.error() {
+        Some(error) => Err(ExecError::SpillFailed(error.to_owned())),
+        None => Ok(()),
+    }
+}
+
 /// How many more rows the caller's output chunk wants, Go's
 /// `chk.RequiredRows() - chk.NumRows()`.
 fn num_to_append(chk: &Chunk) -> usize {
@@ -647,6 +647,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for SemiJoiner<C> {
             }
             inners.next_row();
         }
+        iterator_error(inners)?;
         Ok((false, false))
     }
 
@@ -691,6 +692,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for SemiJoiner<C> {
             outers.next_row();
             budget -= 1;
         }
+        iterator_error(outers)?;
         Ok(())
     }
 
@@ -763,6 +765,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for NullAwareAntiSemiJoiner<C> 
             }
             inners.next_row();
         }
+        iterator_error(inners)?;
         Ok((false, false))
     }
 
@@ -843,6 +846,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiSemiJoiner<C> {
             has_null = has_null || is_null;
             inners.next_row();
         }
+        iterator_error(inners)?;
         Ok((false, has_null))
     }
 
@@ -887,6 +891,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiSemiJoiner<C> {
             outers.next_row();
             budget -= 1;
         }
+        iterator_error(outers)?;
         Ok(())
     }
 
@@ -968,6 +973,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for LeftOuterSemiJoiner<C> {
             has_null = has_null || is_null;
             inners.next_row();
         }
+        iterator_error(inners)?;
         Ok((false, has_null))
     }
 
@@ -1013,6 +1019,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for LeftOuterSemiJoiner<C> {
             outers.next_row();
             budget -= 1;
         }
+        iterator_error(outers)?;
         Ok(())
     }
 
@@ -1110,6 +1117,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for NullAwareAntiLeftOuterSemiJ
             }
             inners.next_row();
         }
+        iterator_error(inners)?;
         Ok((false, false))
     }
 
@@ -1203,6 +1211,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiLeftOuterSemiJoiner<C> 
             has_null = has_null || is_null;
             inners.next_row();
         }
+        iterator_error(inners)?;
         Ok((false, has_null))
     }
 
@@ -1248,6 +1257,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiLeftOuterSemiJoiner<C> 
             outers.next_row();
             budget -= 1;
         }
+        iterator_error(outers)?;
         Ok(())
     }
 
@@ -1385,6 +1395,7 @@ impl<C: Columns + Clone> RowJoiner<C> {
         if let Some(scratch) = scratch {
             self.base.chk = Some(scratch);
         }
+        iterator_error(inners)?;
         if !conditional {
             return Ok((true, false));
         }
@@ -1453,6 +1464,7 @@ impl<C: Columns + Clone> RowJoiner<C> {
         if let Some(scratch) = scratch {
             self.base.chk = Some(scratch);
         }
+        iterator_error(outers)?;
         outer_row_status.clear();
         outer_row_status.resize(cursor, OuterRowStatusFlag::Matched);
         if !conditional {

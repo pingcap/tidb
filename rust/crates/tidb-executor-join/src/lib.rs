@@ -35,7 +35,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod merge_join_plan;
+pub mod merge_join;
 pub mod hash_join;
 mod hash_join_base;
 pub mod index_lookup;

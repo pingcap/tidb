@@ -168,6 +168,19 @@ impl<'a> Iterator4Chunk<'a> {
     pub fn reset_chunk(&mut self, chk: &'a Chunk) {
         self.chk = chk;
     }
+
+    /// How many rows precede `Current`; [`ChunkIterator::len`] at the end.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        self.cursor.saturating_sub(1)
+    }
+
+    /// Makes the row [`Self::position`] counted `Current`: an owner that keeps
+    /// Go's iterator between calls keeps its position instead.
+    pub fn seek(&mut self, position: usize) {
+        self.num_rows = self.chk.num_rows();
+        self.cursor = position + 1;
+    }
 }
 
 impl<'a> ChunkIterator<'a> for Iterator4Chunk<'a> {
@@ -475,6 +488,8 @@ pub enum LendingIterator<'a> {
     RowPtr(Iterator4RowPtr<'a>),
     /// Go `iterator4RowContainer`.
     RowContainer(Iterator4RowContainer<'a>),
+    /// Go `multiIterator`.
+    Multi(LendingMultiIterator<'a>),
 }
 
 impl<'a> LendingIterator<'a> {
@@ -517,6 +532,7 @@ impl<'a> LendingIterator<'a> {
             Self::List(iterator) => iterator.begin(),
             Self::RowPtr(iterator) => iterator.begin(),
             Self::RowContainer(iterator) => iterator.begin(),
+            Self::Multi(iterator) => iterator.begin(),
         }
     }
 
@@ -528,6 +544,7 @@ impl<'a> LendingIterator<'a> {
             Self::List(iterator) => iterator.next_row(),
             Self::RowPtr(iterator) => iterator.next_row(),
             Self::RowContainer(iterator) => iterator.next_row(),
+            Self::Multi(iterator) => iterator.next_row(),
         }
     }
 
@@ -540,6 +557,7 @@ impl<'a> LendingIterator<'a> {
             Self::List(iterator) => iterator.current(),
             Self::RowPtr(iterator) => iterator.current(),
             Self::RowContainer(iterator) => iterator.current(),
+            Self::Multi(iterator) => iterator.current(),
         }
     }
 
@@ -551,6 +569,33 @@ impl<'a> LendingIterator<'a> {
             Self::List(iterator) => iterator.reach_end(),
             Self::RowPtr(iterator) => iterator.reach_end(),
             Self::RowContainer(iterator) => iterator.reach_end(),
+            Self::Multi(iterator) => iterator.reach_end(),
+        }
+    }
+
+    /// How many rows precede `Current`; [`Self::len`] at the end. Only the
+    /// iterators an executor keeps a position of have one.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        match self {
+            Self::Chunk(iterator) => iterator.position(),
+            Self::RowContainer(iterator) => iterator.position(),
+            Self::Multi(iterator) => iterator.position(),
+            Self::Slice(_) | Self::List(_) | Self::RowPtr(_) => {
+                unreachable!("no executor keeps the position of this iterator")
+            }
+        }
+    }
+
+    /// Makes the row [`Self::position`] counted `Current`.
+    pub fn seek(&mut self, position: usize) {
+        match self {
+            Self::Chunk(iterator) => iterator.seek(position),
+            Self::RowContainer(iterator) => iterator.seek(position),
+            Self::Multi(iterator) => iterator.seek(position),
+            Self::Slice(_) | Self::List(_) | Self::RowPtr(_) => {
+                unreachable!("no executor keeps the position of this iterator")
+            }
         }
     }
 
@@ -563,6 +608,7 @@ impl<'a> LendingIterator<'a> {
             Self::List(iterator) => iterator.len(),
             Self::RowPtr(iterator) => iterator.len(),
             Self::RowContainer(iterator) => iterator.len(),
+            Self::Multi(iterator) => iterator.len(),
         }
     }
 
@@ -572,11 +618,12 @@ impl<'a> LendingIterator<'a> {
         self.len() == 0
     }
 
-    /// Go `Error`. Only the row-container variant can fail.
+    /// Go `Error`. Only a row container can fail.
     #[must_use]
     pub fn error(&self) -> Option<&str> {
         match self {
             Self::RowContainer(iterator) => iterator.error(),
+            Self::Multi(iterator) => iterator.error(),
             Self::Slice(_) | Self::Chunk(_) | Self::List(_) | Self::RowPtr(_) => None,
         }
     }
@@ -624,6 +671,31 @@ impl<'a> LendingMultiIterator<'a> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.length == 0
+    }
+
+    /// How many rows precede `Current`; [`Self::len`] at the end.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        let before: usize = self.iters[..self.cur_ptr].iter().map(LendingIterator::len).sum();
+        match self.iters.get(self.cur_ptr) {
+            Some(current) => before + current.len() - self.remaining_in_current - 1,
+            None => before,
+        }
+    }
+
+    /// Makes the row [`Self::position`] counted `Current`, reading no other.
+    pub fn seek(&mut self, mut position: usize) {
+        for (index, iterator) in self.iters.iter_mut().enumerate() {
+            let length = iterator.len();
+            if position < length {
+                self.cur_ptr = index;
+                self.remaining_in_current = length - position - 1;
+                iterator.seek(position);
+                return;
+            }
+            position -= length;
+        }
+        self.reach_end();
     }
 
     /// Go `Begin`.

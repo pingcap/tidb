@@ -1345,7 +1345,6 @@ words	tidb-executor-join::collect_outer_join_candidates_mode tidb-executor-join:
 words	tidb-executor-join::collect_outer_join_candidates_mode tidb-executor-join::probe_right_build	20
 words	tidb-executor-join::collect_outer_join_candidates_mode tidb-executor-join::produce_result	24
 words	tidb-executor-join::init_for_scan_row_table@lib.rs tidb-executor-join::init_for_scan_row_table@semi_probe.rs	9
-words	tidb-executor-join::next_ptr@hash_join.rs tidb-executor-join::next_ptr@join.rs	8
 words	tidb-executor-join::run_tasks@index_lookup_hash_join.rs tidb-executor-join::run_tasks@index_lookup_join.rs	23
 words	tidb-executor-join::scan_row_table@lib.rs tidb-executor-join::scan_row_table@semi_probe.rs	19
 words	tidb-executor-sortexec::close@lib.rs tidb-executor-sortexec::close@topn.rs	13

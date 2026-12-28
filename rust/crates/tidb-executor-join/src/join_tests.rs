@@ -16,7 +16,7 @@ use super::*;
 use tidb_datatype::{Decimal, FieldTypeCode};
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
-pub(super) use tidb_exprctx::NoColumns;
+pub(crate) use tidb_exprctx::NoColumns;
 
 const CHUNK: usize = 1024;
 
@@ -72,7 +72,7 @@ fn decimal(text: &str) -> Decimal {
     value
 }
 
-fn schema_of(width: usize) -> Schema {
+pub(crate) fn schema_of(width: usize) -> Schema {
     schema_with_types(&vec![long(); width])
 }
 
@@ -92,7 +92,7 @@ fn schema_with_types(types: &[FieldType]) -> Schema {
 
 /// A source that hands out prebuilt rows in `max_chunk_size` batches, so
 /// the probe side really is pulled incrementally rather than in one go.
-struct RowSource {
+pub(crate) struct RowSource {
     meta: ExecutorMeta,
     rows: Vec<Vec<Datum>>,
     cursor: usize,
@@ -102,8 +102,13 @@ struct RowSource {
 }
 
 impl RowSource {
-    fn new(rows: Vec<Vec<Datum>>, width: usize) -> Self {
+    pub(crate) fn new(rows: Vec<Vec<Datum>>, width: usize) -> Self {
         Self::with_types(rows, &vec![long(); width])
+    }
+
+    /// A source that counts the rows it handed out in `read_rows`.
+    pub(crate) fn counting(rows: Vec<Vec<Datum>>, width: usize, read_rows: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self { read_rows: Some(read_rows), ..Self::new(rows, width) }
     }
 
     fn with_types(rows: Vec<Vec<Datum>>, types: &[FieldType]) -> Self {
@@ -130,7 +135,7 @@ impl Executor for RowSource {
                 "inner reader failed after its first window",
             ));
         }
-        let end = (self.cursor + CHUNK).min(self.rows.len());
+        let end = (self.cursor + CHUNK.min(req.required_rows())).min(self.rows.len());
         for row in &self.rows[self.cursor..end] {
             for (c, value) in row.iter().enumerate() {
                 req.append_datum(c, value);
@@ -166,7 +171,7 @@ impl Executor for RowSource {
 }
 
 /// `left.<lhs> = right.<rhs>`, addressed against the joined schema.
-pub(super) fn eq_on(lhs: usize, rhs: usize, left_width: usize) -> Expression {
+pub(crate) fn eq_on(lhs: usize, rhs: usize, left_width: usize) -> Expression {
     let column = |index: usize| {
         let mut column = Column::new(index as i64 + 1, long());
         column.index = index as i64;
@@ -180,7 +185,7 @@ pub(super) fn eq_on(lhs: usize, rhs: usize, left_width: usize) -> Expression {
     ).unwrap()
 }
 
-pub(super) fn join_of(
+pub(crate) fn join_of(
     kind: JoinKind,
     conditions: Vec<Expression>,
     left: Vec<Vec<Datum>>,
@@ -197,7 +202,7 @@ pub(super) fn join_of(
     )
 }
 
-pub(super) fn join_with_memory(
+pub(crate) fn join_with_memory(
     kind: JoinKind,
     conditions: Vec<Expression>,
     left: Vec<Vec<Datum>>,
@@ -392,7 +397,7 @@ fn general_residual_unique_integer_join_uses_parallel_probe_window() {
 
 /// Drains a join to completion, exactly as a caller does: repeated
 /// `next()` until an empty chunk.
-pub(super) fn run(join: &mut JoinExec<NoColumns>) -> Vec<Vec<i64>> {
+pub(crate) fn run(join: &mut dyn Executor) -> Vec<Vec<i64>> {
     join.open().unwrap();
     let types = join.ret_field_types().to_vec();
     let mut out = Vec::new();
@@ -956,7 +961,7 @@ fn parallel_exact_integer_probe_marks_preserved_build_rows() {
 /// of `LeftOuterSemi`/`AntiLeftOuterSemi` (`JoinOutput::all` keeps only the
 /// left columns for them and the executor appends the marker at
 /// `output.width()`).
-pub(super) fn join_of_marker(
+pub(crate) fn join_of_marker(
     kind: JoinKind,
     conditions: Vec<Expression>,
     left: Vec<Vec<Datum>>,
@@ -982,7 +987,7 @@ pub(super) fn join_of_marker(
 /// promotes it to a join key, so it survives as a residual whenever ANOTHER
 /// equality became the key (`select a in (select a from s where t.b = s.b)
 /// from t`, the example on `EvalBool` itself).
-pub(super) fn in_eq_residual(lhs: usize, rhs: usize, left_width: usize) -> Expression {
+pub(crate) fn in_eq_residual(lhs: usize, rhs: usize, left_width: usize) -> Expression {
     let mut left = Column::new(lhs as i64 + 1, long());
     left.index = lhs as i64;
     left.in_operand = true;

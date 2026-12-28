@@ -222,3 +222,44 @@ fn explain_analyze_ru_format_matches_go_recording() {
         "{error:?}"
     );
 }
+
+/// The rows a join's `ON` clause accepted are its `joinoutputrow` units (Go
+/// `registerJoinedRowsRuntimeStats`), under each of the root join operators.
+/// The figures are Go master's.
+#[test]
+fn a_joins_accepted_pairs_are_its_output_units() {
+    let _formula = use_formula(&tidb_config::config_tree::sections::RuFormula {
+        total_ru: "tidbRU + tikvRU + tiflashRU".to_owned(),
+        tidb_ru: "joinoutputrow".to_owned(),
+        tikv_ru: "joinoutputrow".to_owned(),
+        tiflash_ru: "joinoutputrow".to_owned(),
+    });
+    let mut session = Session::new();
+    run(&mut session, "create table mj1 (a int primary key, b int)");
+    run(&mut session, "create table mj2 (a int, b int, key(a))");
+    run(&mut session, "insert into mj1 values (1,1),(2,2),(3,3),(4,4)");
+    run(&mut session, "insert into mj2 values (1,1),(1,2),(2,3),(2,4),(3,5),(9,9)");
+    for (sql, want) in [
+        (
+            "select /*+ MERGE_JOIN(mj1, mj2) */ * from mj1 join mj2 on mj1.a = mj2.a",
+            ("MergeJoin", "5", "5.00"),
+        ),
+        (
+            "select /*+ MERGE_JOIN(mj1, mj2) */ * from mj1 left join mj2 on mj1.a = mj2.a and mj1.b + mj2.b > 4",
+            ("MergeJoin", "5", "5.00"),
+        ),
+        (
+            "select /*+ MERGE_JOIN(mj1, mj2) */ * from mj1 where a in (select a from mj2 where mj2.b > 1)",
+            ("MergeJoin", "3", "3.00"),
+        ),
+    ] {
+        let (_, rows) =
+            crate::tests_support::query_rows(&mut session, &format!("explain analyze format='ru' {sql}"));
+        let rows: Vec<Vec<String>> =
+            rows.iter().map(|row| row.iter().map(crate::tests_support::cell_text).collect()).collect();
+        let join = rows.iter().find(|row| row[0].contains("Join_")).unwrap_or_else(|| panic!("{sql}: {rows:?}"));
+        let operator = join[0].trim_start_matches(|character: char| !character.is_alphabetic());
+        let operator = operator.split('_').next().unwrap();
+        assert_eq!((operator, &*join[2], &*join[3]), want, "{sql}");
+    }
+}

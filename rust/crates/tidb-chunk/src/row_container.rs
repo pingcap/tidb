@@ -1510,8 +1510,9 @@ pub struct Iterator4RowContainer<'a> {
     chk_idx: usize,
     /// Go starts `Begin` at `rowIdx = -1`, so this is signed.
     row_idx: isize,
-    /// The owned chunk carrying the current row.
-    scratch: Option<Chunk>,
+    /// The chunk the current row is in, with its index: shared with the
+    /// container while that is in memory, else read back whole.
+    chunk: Option<(usize, Chunk)>,
     err: Option<String>,
 }
 
@@ -1522,7 +1523,7 @@ impl<'a> Iterator4RowContainer<'a> {
             c,
             chk_idx: 0,
             row_idx: 0,
-            scratch: None,
+            chunk: None,
             err: None,
         }
     }
@@ -1583,16 +1584,38 @@ impl<'a> Iterator4RowContainer<'a> {
         self.current()
     }
 
+    /// How many rows precede `Current`; [`Self::len`] at the end.
+    pub(crate) fn position(&self) -> usize {
+        let before: usize = (0..self.chk_idx).map(|chunk| self.c.num_rows_of_chunk(chunk)).sum();
+        before + usize::try_from(self.row_idx).unwrap_or(0)
+    }
+
+    /// Makes the row [`Self::position`] counted `Current`.
+    pub(crate) fn seek(&mut self, mut position: usize) {
+        self.chk_idx = 0;
+        while self.chk_idx < self.c.num_chunks() {
+            let rows = self.c.num_rows_of_chunk(self.chk_idx);
+            if position < rows {
+                self.row_idx = position as isize;
+                self.load_current();
+                return;
+            }
+            position -= rows;
+            self.chk_idx += 1;
+        }
+        self.reach_end();
+    }
+
     /// The read half of Go's `Current`.
     fn load_current(&mut self) {
-        self.scratch = None;
         if self.row_idx < 0 || self.chk_idx >= self.c.num_chunks() {
             return;
         }
-        let ptr = RowPtr::new(self.chk_idx as u32, self.row_idx as u32);
-        let mut chk = Chunk::new_chunk_with_capacity(&self.c.field_types(), 1);
-        match self.c.get_row_and_always_append_to_chunk(ptr, &mut chk) {
-            Ok(_) => self.scratch = Some(chk),
+        if self.chunk.as_ref().is_some_and(|(index, _)| *index == self.chk_idx) {
+            return;
+        }
+        match self.c.alias_chunk(self.chk_idx) {
+            Ok(chunk) => self.chunk = Some((self.chk_idx, chunk)),
             Err(error) => {
                 self.err = Some(error.to_string());
                 self.reach_end();
@@ -1606,9 +1629,9 @@ impl<'a> Iterator4RowContainer<'a> {
         if self.row_idx < 0 || self.chk_idx >= self.c.num_chunks() {
             return None;
         }
-        self.scratch
+        self.chunk
             .as_ref()
-            .map(|chk| chk.get_row(chk.num_rows() - 1))
+            .map(|(_, chunk)| chunk.get_row(self.row_idx as usize))
     }
 
     /// Go `End`: the invalid end position.

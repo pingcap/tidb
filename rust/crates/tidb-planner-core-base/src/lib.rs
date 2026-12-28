@@ -576,6 +576,15 @@ pub enum LogicalJoinType {
 }
 
 impl LogicalJoinType {
+    /// Go `IsOuterJoin`.
+    #[must_use]
+    pub const fn is_outer_join(self) -> bool {
+        matches!(
+            self,
+            Self::LeftOuter | Self::RightOuter | Self::FullOuter | Self::LeftOuterSemi | Self::AntiLeftOuterSemi
+        )
+    }
+
     /// Go `IsSemiJoin`: a semi or anti-semi join, the left outer ones included.
     #[must_use]
     pub const fn is_semi_join(self) -> bool {

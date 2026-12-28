@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::merge_path_tests::as_multiset;
+use crate::merge_join::tests::as_multiset;
 use super::tests::{eq_on, join_with_memory, run, NoColumns};
 use super::*;
 use tidb_variable::mem_quota::StatementMemory;

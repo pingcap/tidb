@@ -45,6 +45,7 @@ use tidb_executor_join::join::JoinKind;
 use tidb_executor_join::joiner::new_joiner;
 use tidb_executor_join::joiner::JoinType as JoinerType;
 use tidb_executor_join::joiner::JoinerChunkSizes;
+use tidb_executor_join::merge_join::{MergeJoinBuild, MergeJoinExec, MergeJoinTable};
 use tidb_table::tables::RowDecodeContext;
 use crate::limit::LimitExec;
 use crate::mem_table::MemTableSourceExec;
@@ -702,46 +703,86 @@ impl<'a> ExecutorBuilder<'a> {
         join: &tidb_planner_core_operator_physicalop::PhysicalMergeJoin,
     ) -> Result<Box<dyn Executor>, DriverError> {
         let ctx = self.ctx;
-        let [left, right] = plan.children() else {
+        let [left_plan, right_plan] = plan.children() else {
             return Err(DriverError::unsupported(
                 "a physical merge join has the wrong child count",
             ));
         };
-        let mut keys = join_key_offsets(
-            &join.left_join_keys,
-            &join.right_join_keys,
-            &*plan_schema(left)?,
-            &*plan_schema(right)?,
-        )?;
-        // Go `MergeJoinExec.CompareFuncs = v.CompareFuncs`.
-        for (key, compare) in keys.iter_mut().zip(&join.compare_funcs) {
-            key.collation = match compare {
-                tidb_expr::builtin_compare::CompareFunc::String(collation) => *collation,
-                _ => tidb_charset::Collation::Binary,
-            };
+        let left_exec = self.build(left_plan)?;
+        let right_exec = self.build(right_plan)?;
+        let (left_types, right_types) = (left_exec.ret_field_types(), right_exec.ret_field_types());
+        let inner_is_left = join.join_type == LogicalJoinType::RightOuter;
+        let default_values = if join.default_values.is_empty() {
+            let inner_types = if inner_is_left { left_types } else { right_types };
+            vec![tidb_datatype::Datum::Null; inner_types.len()]
+        } else {
+            join.default_values.clone()
+        };
+        let output_offsets =
+            physical_join_output_offsets(plan, join.join_type, left_exec.schema(), right_exec.schema())?;
+        let children_used = mark_children_used_cols(join.join_type, &output_offsets, left_types.len())
+            .ok_or_else(|| DriverError::unsupported("a merge join's output interleaves its children's columns"))?;
+        let condition_schema =
+            tidb_expr::schema::merge_schema(Some(left_exec.schema()), Some(right_exec.schema()))
+                .ok_or_else(|| DriverError::unsupported("a physical join has no condition schema"))?;
+        let (init_chunk_size, max_chunk_size) = ctx.executor_chunk_sizes();
+        let joiner = new_joiner(
+            ctx.clone(),
+            joiner_type(join.join_type),
+            inner_is_left,
+            &default_values,
+            resolve_expressions(&join.other_conditions, &condition_schema)?,
+            left_types,
+            right_types,
+            Some(children_used),
+            false,
+            JoinerChunkSizes {
+                vectorized: ctx.enable_vectorized_expression(),
+                init_chunk_size,
+                max_chunk_size,
+            },
+        );
+        let table = |child_index, child: &dyn Executor, keys: &[Column], filters: &[Expression]| {
+            let join_keys = keys.iter().cloned().map(Expression::Column).collect::<Vec<_>>();
+            Ok::<_, DriverError>(MergeJoinTable::new(
+                child_index,
+                resolve_expressions(&join_keys, child.schema())?,
+                resolve_expressions(filters, child.schema())?,
+            ))
+        };
+        let left_table = table(0, &*left_exec, &join.left_join_keys, &join.left_conditions)?;
+        let right_table = table(1, &*right_exec, &join.right_join_keys, &join.right_conditions)?;
+        let (inner_table, outer_table, inner_filters) = if inner_is_left {
+            (left_table, right_table, &join.left_conditions)
+        } else {
+            (right_table, left_table, &join.right_conditions)
+        };
+        // The optimizer pushes the inner table's filters down to TiKV or into
+        // a Selection.
+        if !inner_filters.is_empty() {
+            return Err(DriverError::Mysql(
+                tidb_terror::MysqlError::from_terror(&tidb_exeerrors::ERR_BUILD_EXECUTOR)
+                    .annotate("merge join's inner filter should be empty."),
+            ));
         }
-        let mut executor = build_join_from_child_execs(
-            plan,
-            join.join_type,
-            &join.left_join_keys,
-            &join.right_join_keys,
-            &join.is_null_eq,
-            &join.left_conditions,
-            &join.right_conditions,
-            &join.other_conditions,
-            self.build(left)?,
-            self.build(right)?,
-            ctx,
-        )?;
-        executor.set_merge_plan(tidb_executor_join::merge_join_plan::MergeJoinPlan {
-            keys,
-            desc: join.desc,
-        });
-        executor
-            .set_default_values(join.default_values.clone())
-            .map_err(DriverError::Exec)?;
         tidb_metrics::executor::EXECUTOR_COUNTER_MERGE_JOIN_EXEC.inc();
-        Ok(Box::new(executor) as Box<dyn Executor>)
+        Ok(Box::new(MergeJoinExec::new(MergeJoinBuild {
+            meta: meta(ctx, plan, plan_schema(plan)?),
+            children: [left_exec, right_exec],
+            compare_funcs: join.compare_funcs.clone(),
+            joiner,
+            is_outer_join: join.join_type.is_outer_join(),
+            desc: join.desc,
+            inner_table,
+            outer_table,
+            ctx: ctx.clone(),
+            memory: ctx.statement_memory(),
+            vectorized: ctx.enable_vectorized_expression(),
+            runtime_stats: ctx
+                .executor_runtime_stats_source()
+                .cloned()
+                .map(|source| (source, i64::from(plan.id()))),
+        })))
     }
 
     /// Go `buildHashJoinV2`: the children, then
@@ -1498,7 +1539,7 @@ impl<'a> ExecutorBuilder<'a> {
         // Go's joiner appends the left child's columns before the right's; a
         // physical index join's schema is never interleaved.
         let Some(children_used) =
-            index_join_children_used(join.join_type, &output_offsets, left_types.len())
+            mark_children_used_cols(join.join_type, &output_offsets, left_types.len())
         else {
             return Err(DriverError::unsupported(
                 "an index join's output interleaves its children's columns",
@@ -1573,13 +1614,7 @@ impl<'a> ExecutorBuilder<'a> {
             hash_key_flags,
             left_width: left_types.len(),
             joiner,
-            is_outer_join: matches!(
-                join.join_type,
-                LogicalJoinType::LeftOuter
-                    | LogicalJoinType::RightOuter
-                    | LogicalJoinType::LeftOuterSemi
-                    | LogicalJoinType::AntiLeftOuterSemi
-            ),
+            is_outer_join: join.join_type.is_outer_join(),
             ctx: ctx.clone(),
             memory: ctx.statement_memory(),
             vectorized: ctx.enable_vectorized_expression(),
@@ -4453,7 +4488,7 @@ impl IndexJoinInnerStats {
 /// columns in output order. `None` when an output interleaves the children,
 /// which Go's joiner, appending the left columns before the right, cannot
 /// produce.
-fn index_join_children_used(
+fn mark_children_used_cols(
     join_type: LogicalJoinType,
     output_offsets: &[usize],
     left_width: usize,
@@ -4736,15 +4771,15 @@ fn build_hash_join_v2_from_child_execs(
     )?;
     let mut left_types = Vec::with_capacity(keys.len());
     let mut right_types = Vec::with_capacity(keys.len());
-    for (index, key) in keys.iter().enumerate() {
-        let mut left_type = left.ret_field_types()[key.left].clone().with_flags(
+    for (index, &(left_key, right_key)) in keys.iter().enumerate() {
+        let mut left_type = left.ret_field_types()[left_key].clone().with_flags(
             join.left_join_keys[index]
                 .ret_type
                 .as_deref()
                 .ok_or_else(|| DriverError::unsupported("a left hash join key has no type"))?
                 .flags(),
         );
-        let mut right_type = right.ret_field_types()[key.right].clone().with_flags(
+        let mut right_type = right.ret_field_types()[right_key].clone().with_flags(
             join.right_join_keys[index]
                 .ret_type
                 .as_deref()
@@ -4763,15 +4798,15 @@ fn build_hash_join_v2_from_child_execs(
     let (build_key_indices, probe_key_indices, build_key_types, probe_key_types) =
         if right_as_build_side {
             (
-                keys.iter().map(|key| key.right).collect(),
-                keys.iter().map(|key| key.left).collect(),
+                keys.iter().map(|&(_, right)| right).collect(),
+                keys.iter().map(|&(left, _)| left).collect(),
                 right_types,
                 left_types,
             )
         } else {
             (
-                keys.iter().map(|key| key.left).collect(),
-                keys.iter().map(|key| key.right).collect(),
+                keys.iter().map(|&(left, _)| left).collect(),
+                keys.iter().map(|&(_, right)| right).collect(),
                 left_types,
                 right_types,
             )
@@ -4882,39 +4917,18 @@ fn join_key_offsets(
     right_keys: &[Column],
     left_schema: &Schema,
     right_schema: &Schema,
-) -> Result<Vec<tidb_executor_join::merge_join_plan::MergeJoinKey>, DriverError> {
+) -> Result<Vec<(usize, usize)>, DriverError> {
     left_keys
         .iter()
         .zip(right_keys)
         .map(|(left_key, right_key)| {
             let left = position_in_child(left_key, left_schema).ok_or_else(|| {
-                DriverError::unsupported("a physical merge key is absent on the left")
+                DriverError::unsupported("a physical join key is absent on the left")
             })?;
             let right = position_in_child(right_key, right_schema).ok_or_else(|| {
-                DriverError::unsupported("a physical merge key is absent on the right")
+                DriverError::unsupported("a physical join key is absent on the right")
             })?;
-            // Go `GetCmpFunction(lhs, rhs)` compares strings under the
-            // collation `CheckAndDeriveCollationFromExprs` derives from both.
-            let fallback = left_key
-                .ret_type
-                .as_deref()
-                .map_or(tidb_charset::Collation::Binary, |ty| ty.collation());
-            let collation = tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
-                "",
-                tidb_datatype::EvalType::Int,
-                &[
-                    tidb_expr::expression::Expression::Column(left_key.clone()),
-                    tidb_expr::expression::Expression::Column(right_key.clone()),
-                ],
-            )
-            .ok()
-            .and_then(|derived| tidb_charset::Collation::from_name(&derived.collation))
-            .unwrap_or(fallback);
-            Ok(tidb_executor_join::merge_join_plan::MergeJoinKey {
-                left,
-                right,
-                collation,
-            })
+            Ok((left, right))
         })
         .collect()
 }

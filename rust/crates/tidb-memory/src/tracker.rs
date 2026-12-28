@@ -120,6 +120,10 @@ pub const LABEL_FOR_CHUNK_LIST: i64 = -7;
 pub const LABEL_FOR_OUTER_LIST: i64 = -16;
 /// Go `LabelForInnerList`.
 pub const LABEL_FOR_INNER_LIST: i64 = -3;
+/// Go `LabelForInnerTable`: a merge join's inner side.
+pub const LABEL_FOR_INNER_TABLE: i64 = -4;
+/// Go `LabelForOuterTable`: a merge join's outer side.
+pub const LABEL_FOR_OUTER_TABLE: i64 = -5;
 /// Go `LabelForApplyCache`.
 pub const LABEL_FOR_APPLY_CACHE: i64 = -17;
 /// `LabelForGlobalSimpleLRUCache`.

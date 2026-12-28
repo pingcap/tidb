@@ -20,9 +20,7 @@ long	tidb-ddl::transit_one_job_step_and_wait_sync	155
 long	tidb-domain-core::new	153
 long	tidb-execdetails::fmt	183
 long	tidb-executor-join::drain_chunk_backed_probe	217
-long	tidb-executor-join::drain_merge_pending	166
 long	tidb-executor-join::drain_probe_chunk	271
-long	tidb-executor-join::next_merged	272
 long	tidb-executor-join::next_nested	238
 long	tidb-executor-join::prepare	214
 long	tidb-executor-join::probe_hashed_chunk	290
