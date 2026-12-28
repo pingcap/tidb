@@ -547,6 +547,37 @@ func TestDPJoinReorderSearchSize(tt *testing.T) {
 		require.ErrorIs(t, planKilled("select count(*) from "+strings.Join(names[:10], ", ")), exeerrors.ErrQueryInterrupted)
 		tk.MustExec("set @@tidb_opt_cartesian_join_order_threshold = default")
 
+		// A reduced search that ends without a plan for the whole group goes on
+		// with its partial plans. Here the group has 18 inputs, so it is searched
+		// left-deep, and the outer joins can only join the three inner-join
+		// chains as wholes, which a left-deep search does not try.
+		innerChain := func(from, to int) string {
+			parts := []string{names[from]}
+			for i := from + 1; i <= to; i++ {
+				parts = append(parts, fmt.Sprintf("join %s on %s.next_id = %s.id", names[i], names[i-1], names[i]))
+			}
+			return strings.Join(parts, " ")
+		}
+		// eachLeaf compares every table of names[lFrom..lTo] with a table of right
+		// and the other way round, so that the ON clause needs all of them.
+		eachLeaf := func(lFrom, lTo int, right []string) string {
+			var conds []string
+			for i := 0; i <= lTo-lFrom || i < len(right); i++ {
+				conds = append(conds, fmt.Sprintf("%s.v = %s.v", names[lFrom+i%(lTo-lFrom+1)], right[i%len(right)]))
+			}
+			return strings.Join(conds, " and ")
+		}
+		outer := "select count(*) from (" + innerChain(0, 7) + ") left join (" + innerChain(8, 10) + ") on " + eachLeaf(0, 7, names[8:11]) +
+			" left join (" + innerChain(11, 16) + " join f on f.d17_id = d17.id) on " + eachLeaf(0, 10, names[11:17]) + " and d1.v = f.d1_id"
+		tk.MustQuery(outer).Check(testkit.Rows("2"))
+		require.True(t, warned("is too large, "+leftDeep))
+
+		// The same for a group that needs a cartesian join: f has no join
+		// condition here, and the greedy algorithm adds it to the chain.
+		tk.MustQuery("select count(*) from f, " + strings.Join(names, ", ") + " where " + strings.Join(chainConds, " and ")).
+			Check(testkit.Rows("2"))
+		require.True(t, warned("is too large, "+leftDeep))
+
 		// A small star still gets the full search.
 		tk.MustQuery("select count(*) from f, d1, d2, d3 where f.d1_id = d1.id and f.d2_id = d2.id and f.d3_id = d3.id").
 			Check(testkit.Rows("1"))

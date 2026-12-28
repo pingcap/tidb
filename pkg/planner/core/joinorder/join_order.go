@@ -588,16 +588,32 @@ func (j *joinOrderDP) optimizeWithDetector(detector *ConflictDetector, nodes []*
 			return nil, false, err
 		}
 		if !s.exhausted {
-			return j.finishRound(detector, nodes, bestPlan)
+			if !s.leftDeep {
+				return j.finishRound(detector, nodes, bestPlan)
+			}
+			// A left-deep round does not try every join, so it can end without
+			// a plan for all of the nodes where the full search has one: when
+			// two partial plans can only be joined as wholes, as with outer
+			// joins between inner-join groups. Go on with the partial plans then.
+			full := bestPlan[len(bestPlan)-1]
+			if full != nil && !math.IsInf(full.cumCost, 1) && !detector.HasRemainingEdges(full.usedEdges) {
+				return full.p, true, nil
+			}
 		}
 		// Collapse: go on with the best plans of the largest subsets as inputs.
 		forest := dpForest(detector, nodes, bestPlan)
-		if len(forest) >= len(nodes) {
-			// Nothing to keep: no join was finished.
-			return nil, false, errDPSearchTooLarge
-		}
 		if len(forest) == 1 {
 			return forest[0].p, true, nil
+		}
+		if len(forest) >= len(nodes) {
+			if s.exhausted {
+				// Nothing to keep: the round was cut short before a join was finished.
+				return nil, false, errDPSearchTooLarge
+			}
+			// The round ran to its end and the search cannot join these inputs,
+			// for example when they need a cartesian join: the greedy algorithm
+			// connects them.
+			return j.connectGreedy(detector, forest)
 		}
 		nodes = forest
 		if s.outOfTime || s.totalBuilt > dpMaxTotalCandidateJoins {
