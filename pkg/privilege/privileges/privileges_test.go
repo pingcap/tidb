@@ -3266,7 +3266,7 @@ func TestSelectForUpdateFastPlanPrivilege(t *testing.T) {
 		`SELECT * FROM lock_priv_db.t WHERE u = 10 FOR UPDATE`,
 		`SELECT * FROM lock_priv_db.t WHERE id IN (1, 2) FOR UPDATE`,
 		`SELECT * FROM lock_priv_db.t WHERE u IN (10, 20) FOR UPDATE`,
-		`SELECT * FROM lock_priv_db.t WHERE id = 1 AND id = 2 FOR UPDATE`,
+		`SELECT * FROM lock_priv_db.t WHERE id = 9999999999 FOR UPDATE`,
 	}
 	for _, sql := range lockingQueries {
 		err := roTk.ExecToErr(sql)
