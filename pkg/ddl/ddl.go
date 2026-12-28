@@ -774,14 +774,15 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 	d.jobSubmitter = submitter
 
 	e := &executor{
-		ctx:             d.ctx,
-		uuid:            d.uuid,
-		store:           d.store,
-		autoidCli:       d.autoidCli,
-		infoCache:       d.infoCache,
-		limitJobCh:      limitJobCh,
-		lease:           d.lease,
-		ddlJobDoneChMap: &ddlJobDoneChMap,
+		serverStateSyncer: d.serverStateSyncer,
+		ctx:               d.ctx,
+		uuid:              d.uuid,
+		store:             d.store,
+		autoidCli:         d.autoidCli,
+		infoCache:         d.infoCache,
+		limitJobCh:        limitJobCh,
+		lease:             d.lease,
+		ddlJobDoneChMap:   &ddlJobDoneChMap,
 	}
 	d.executor = e
 
