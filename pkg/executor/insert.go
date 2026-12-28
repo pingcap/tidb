@@ -495,7 +495,10 @@ func (e *InsertExec) doDupRowUpdate(
 	e.evalBuffer4Dup.SetDatums(e.row4Update...)
 	sctx := e.Ctx()
 	evalCtx := sctx.GetExprCtx().GetEvalCtx()
-	for _, assign := range nonGenerated {
+	numNonGenerated := len(nonGenerated)
+	// Range over the count to avoid a heap copy in Go 1.27.3 (see https://go.dev/issue/79909).
+	for i := range numNonGenerated {
+		assign := nonGenerated[i]
 		var val types.Datum
 		if assign.LazyErr != nil {
 			return assign.LazyErr

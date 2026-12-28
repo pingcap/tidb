@@ -717,10 +717,62 @@ func (e *InsertValues) fillRow(ctx context.Context, row []types.Datum, hasValue 
 		}
 	}
 
+<<<<<<< HEAD
 	// Handle exchange partition
 	tbl := e.Table.Meta()
 	if tbl.ExchangePartitionInfo != nil && tbl.GetPartitionInfo() == nil {
 		if err := checkRowForExchangePartition(e.Ctx(), row, tbl); err != nil {
+=======
+	if numGeneratedCols := len(gCols); numGeneratedCols > 0 {
+		tbl := e.Table.Meta()
+		sctx := e.Ctx()
+		evalCtx := sctx.GetExprCtx().GetEvalCtx()
+		sc := sctx.GetSessionVars().StmtCtx
+		warnCnt := int(sc.WarningCount())
+		// Build the MutRow once and update it in-place after each generated column is
+		// evaluated. Previously MutRowFromDatums was called inside the loop, causing a
+		// full row copy O(columns) allocation for every generated column — O(G*C) total.
+		mutRow := chunk.MutRowFromDatums(row)
+		// Range over the count to avoid a heap copy in Go 1.27.3 (see https://go.dev/issue/79909).
+		for i := range numGeneratedCols {
+			gCol := gCols[i]
+			if expression.IsEmbedTextFuncCall(gCol.GeneratedExpr.Internal()) {
+				continue
+			}
+			colIdx := gCol.ColumnInfo.Offset
+			val, err := e.GenExprs[i].Eval(evalCtx, mutRow.ToRow())
+			if err != nil && gCol.FieldType.IsArray() {
+				return nil, completeError(tbl, gCol.Offset, rowIdx, err)
+			}
+			if e.Ctx().GetSessionVars().StmtCtx.HandleTruncate(err) != nil {
+				return nil, err
+			}
+			row[colIdx], err = table.CastValue(e.Ctx(), val, gCol.ToInfo(), false, false)
+			if err = e.handleErr(gCol, &val, rowIdx, err); err != nil {
+				return nil, err
+			}
+			if newWarnings := sc.TruncateWarnings(warnCnt); len(newWarnings) > 0 {
+				for k := range newWarnings {
+					newWarnings[k].Err = completeInsertErr(gCol.ColumnInfo, &val, rowIdx, newWarnings[k].Err)
+				}
+				sc.AppendWarnings(newWarnings)
+				warnCnt += len(newWarnings)
+			}
+			// Handle the bad null error.
+			if err = gCol.HandleBadNull(sc.ErrCtx(), &row[colIdx], rowCntInLoadData); err != nil {
+				return nil, err
+			}
+			// Keep mutRow in sync so subsequent generated columns that reference
+			// already-computed generated columns see the updated value.
+			mutRow.SetDatum(colIdx, row[colIdx])
+		}
+	}
+
+	// Validate exchange partition after generated columns and eager auto-IDs are populated;
+	// lazyFillAutoID rows are validated in insertRows after lazyAdjustAutoIncrementDatum.
+	if !e.lazyFillAutoID {
+		if err := e.checkRowsForExchangePartition([][]types.Datum{row}); err != nil {
+>>>>>>> 67cd4289fec (executor: avoid extra heap allocations in hash join and insert with Go 1.27.3 (#75618))
 			return nil, err
 		}
 	}
