@@ -50,6 +50,11 @@ impl<'s> ClusterServerSession<'s> {
         self.session
             .load_common_global_variables_if_needed()
             .map_err(MysqlError::from)?;
+        // Go `PrepareStmt` starts a `PrepareStmt` node without a text.
+        if self.node.txn.provider().is_some() {
+            self.node.txn.events_mut().begin_stmt();
+            self.node.txn.events_mut().on_stmt_start("", None, "");
+        }
         let parsed = self.session.parse_and_reset_context_to_prepare(sql).map_err(MysqlError::from)?;
         if classify_transaction_control_stmt(&parsed).is_some() {
             let prepared_ast = self.session.prepare_ast_parsed(sql, parsed).map_err(MysqlError::from)?;

@@ -1666,6 +1666,9 @@ pub(crate) struct TxnEvents {
     /// a statement once in `ExecuteStmt`, where a query here starts its
     /// provider again when it opens.
     stmt_started: bool,
+    /// A plan is built outside a statement's execution (a PREPARE's), which
+    /// Go's `finishStmt` does not end.
+    building: bool,
 }
 
 /// A transaction event's text: a fixed name, or a statement's SQL shared
@@ -1839,14 +1842,23 @@ impl TxnEvents {
         self.record_event("stmt end".into());
     }
 
+    /// Marks the start or the end of a build no `finishStmt` follows.
+    pub(crate) fn set_building(&mut self, building: bool) {
+        self.building = building;
+    }
+
     /// Go `OnStmtCommit`'s event.
     pub(crate) fn on_stmt_commit(&mut self) {
-        self.record_event("stmt commit".into());
+        if !self.building {
+            self.record_event("stmt commit".into());
+        }
     }
 
     /// Go `OnStmtRollback`'s event.
     pub(crate) fn on_stmt_rollback(&mut self) {
-        self.record_event("stmt rollback".into());
+        if !self.building {
+            self.record_event("stmt rollback".into());
+        }
     }
 
     /// Go `OnTxnEnd`'s events: a transaction that took at least

@@ -49,3 +49,28 @@ fn a_binary_execute_of_a_transaction_statement_warns() {
 fn rows(tk: &mut Session) -> Vec<String> {
     q(tk, "show warnings").iter().map(|row| row.join("|")).collect()
 }
+
+/// The events Go's slow-transaction log lists for a PREPARE in a
+/// transaction: a text one is a statement, a binary one only starts one.
+#[test]
+fn a_prepare_leaves_go_transaction_events() {
+    let (stack, _users) = super::cop_backed_stack();
+    let mut tk = session(&stack, 1);
+    exec_all(&mut tk, &["create table t (id int primary key, v int)"]);
+    let opened = ["enter txn", "stmt commit", "stmt end", "insert into t values (1, 1)", "stmt commit", "stmt end"];
+    let slept = ["do sleep(0)", "stmt end"];
+    let text = "prepare p from 'select * from t where v = 5'";
+    for (binary, prepared) in [(false, &[text, "stmt commit", "stmt end"][..]), (true, &[""][..])] {
+        exec_all(&mut tk, &["begin", "insert into t values (1, 1)"]);
+        if binary {
+            tk.node_conn().prepare_general("select * from t where v = 5").expect("prepares");
+        } else {
+            tk.run(text).expect("prepares");
+        }
+        exec_all(&mut tk, &["do sleep(0)"]);
+        let events = tk.node().txn_events_for_test().events();
+        let events = events.iter().map(|event| event.event().to_owned()).collect::<Vec<_>>();
+        assert_eq!(events, [&opened, prepared, &slept].concat(), "binary: {binary}");
+        exec_all(&mut tk, &["rollback"]);
+    }
+}

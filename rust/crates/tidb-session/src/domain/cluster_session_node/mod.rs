@@ -990,8 +990,11 @@ impl<'s> ClusterServerSession<'s> {
         run: impl FnMut(&mut Session) -> Result<T, MysqlError>,
     ) -> Result<T, MysqlError> {
         self.rebuild_catalog_if_stale();
-        self.lifecycle()
-            .with_bound_statement(shape, resource_group, false, false, run)
+        self.node.txn.events_mut().set_building(true);
+        let built = self.lifecycle()
+            .with_bound_statement(shape, resource_group, false, false, run);
+        self.node.txn.events_mut().set_building(false);
+        built
     }
 
     /// Runs an ordinary write statement (INSERT, UPDATE, DELETE and the like)
