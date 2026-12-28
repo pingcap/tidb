@@ -436,6 +436,8 @@ func newFunctionImpl(ctx BuildContext, fold int, funcName string, retType *types
 		return BuildFromBinaryFunction(ctx, args[0], retType, false), nil
 	case InternalFuncToBinary:
 		return BuildToBinaryFunction(ctx, args[0]), nil
+	case InternalFuncGeometryToBare:
+		return BuildGeometryToBareFunction(ctx, args[0])
 	case ast.Sysdate:
 		if ctx.GetSysdateIsNow() {
 			funcName = ast.Now
@@ -479,9 +481,28 @@ func newFunctionImpl(ctx BuildContext, fold int, funcName string, retType *types
 		typeInferForNull(ctx.GetEvalCtx(), funcArgs)
 	}
 
+	// Functions such as HEX and LENGTH read a geometry argument as its bare value (geocodec),
+	// without the stored version byte. One that can return its argument takes it stored.
+	var storedArgs []Expression
+	if _, ok := geometryPassThroughFuncs[funcName]; !ok {
+		if _, err := WrapGeometryArgs(ctx, funcName, funcArgs); err != nil {
+			return nil, err
+		}
+	} else if slices.ContainsFunc(funcArgs, func(e Expression) bool { return IsGeometry(ctx.GetEvalCtx(), e) }) {
+		storedArgs = slices.Clone(funcArgs)
+	}
 	f, err := fc.getFunction(ctx, funcArgs)
 	if err != nil {
 		return nil, err
+	}
+	// Mixed with another type, as in IF(c, g, 'x'), its result takes the bare value.
+	if storedArgs != nil && f.getRetTp().GetType() != mysql.TypeGeometry {
+		if _, err := WrapGeometryArgs(ctx, funcName, storedArgs); err != nil {
+			return nil, err
+		}
+		if f, err = fc.getFunction(ctx, storedArgs); err != nil {
+			return nil, err
+		}
 	}
 	if builtinRetTp := f.getRetTp(); builtinRetTp.GetType() != mysql.TypeUnspecified || retType.GetType() == mysql.TypeUnspecified {
 		retType = builtinRetTp

@@ -3820,3 +3820,9 @@ func (b *builtinMaskDateSig) CloneWithArgs(args []Expression) builtinFunc {
 	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
 	return newSig
 }
+
+func (b *builtinGeometryToBareSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinGeometryToBareSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}

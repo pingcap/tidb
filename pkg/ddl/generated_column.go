@@ -399,7 +399,7 @@ func checkModifyGeneratedColumn(sctx sessionctx.Context, schemaName ast.CIStr, t
 
 	if newCol.IsGenerated() {
 		// rule 3.
-		if err := checkIllegalFn4Generated(sctx.GetExprCtx(), schemaName, tbl.Meta(), newCol.Name.L, typeColumn, newCol.GeneratedExpr.Internal()); err != nil {
+		if err := checkIllegalFn4Generated(sctx.GetExprCtx(), schemaName, tbl.Meta(), newCol.Name.L, typeColumn, &newCol.FieldType, newCol.GeneratedExpr.Internal()); err != nil {
 			return errors.Trace(err)
 		}
 		if err := checkEmbedTextGeneratedColumn(newCol.Name.L, newCol.GeneratedExpr.Internal(), newCol.GeneratedStored); err != nil {
@@ -516,9 +516,9 @@ const (
 	typeIndex
 )
 
-// checkIllegalFn4Generated checks the expression of a generated column or an expression
-// index on the table tblInfo.
-func checkIllegalFn4Generated(ctx exprctx.BuildContext, schemaName ast.CIStr, tblInfo *model.TableInfo, name string, genType int, expr ast.ExprNode) error {
+// checkIllegalFn4Generated checks the expression of a generated column of type tp, or of
+// an expression index (tp nil), on the table tblInfo.
+func checkIllegalFn4Generated(ctx exprctx.BuildContext, schemaName ast.CIStr, tblInfo *model.TableInfo, name string, genType int, tp *types.FieldType, expr ast.ExprNode) error {
 	if expr == nil {
 		return nil
 	}
@@ -572,6 +572,10 @@ func checkIllegalFn4Generated(ctx exprctx.BuildContext, schemaName ast.CIStr, tb
 	}
 	if genType == typeColumn && c.hasCastArrayFunc {
 		return expression.ErrNotSupportedYet.GenWithStackByArgs("Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions")
+	}
+	// A generated value is not converted, so a geometry needs an explicit CAST to another type.
+	if tp != nil && tp.GetType() != mysql.TypeGeometry && c.isGeometry != nil && c.isGeometry(expr) {
+		return expression.ErrNotSupportedYet.GenWithStackByArgs("a GEOMETRY expression in a generated column of another type without an explicit CAST")
 	}
 	return nil
 }

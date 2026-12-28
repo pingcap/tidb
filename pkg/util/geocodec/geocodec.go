@@ -20,6 +20,30 @@
 //   - The stored format: a version byte, then the bare value.
 //
 // Both hold the seven OGC geometry types, type codes 1 to 7.
+//
+// # Axis order
+//
+// A bare value holds each position as X, Y, then Z and M if flagged. On a geographic SRS, X
+// is always the longitude and Y the latitude: TiDB and MySQL store this order, and PostGIS's
+// EWKB and EWKT, and TiDB's EWKB and EWKT functions, use it.
+//
+// TiDB's and MySQL's WKT and WKB functions (ST_GeomFromText, ST_GeomFromWKB, ST_AsText,
+// ST_AsBinary and their synonyms) and ST_X and ST_Y instead follow the standard, the axis
+// order of the SRS definition, which for EPSG 4326 is latitude first. The WKT and WKB
+// functions take an options argument, 'axis-order=srid-defined' (the default), 'lat-long' or
+// 'long-lat', that overrides it. A position's first and second coordinate, or what the first
+// and the second function get or set, are:
+//
+//	                               SRID 0          SRID 4326
+//	                               first   second  first         second
+//	bare value, EWKB, EWKT         X       Y       longitude     latitude
+//	WKT, WKB under srid-defined    X       Y       latitude      longitude
+//	WKT, WKB under lat-long        X       Y       latitude      longitude
+//	WKT, WKB under long-lat        X       Y       longitude     latitude
+//	ST_X, ST_Y                     X       Y       ST_X=latitude ST_Y=longitude
+//	ST_Latitude, ST_Longitude      ERROR 3726      latitude      longitude
+//
+// On a non-geographic SRS, such as SRID 0, the axis-order option is accepted and has no effect.
 package geocodec
 
 import (

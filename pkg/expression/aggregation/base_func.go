@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/pingcap/errors"
@@ -41,8 +42,37 @@ type baseFuncDesc struct {
 	RetTp *types.FieldType
 }
 
+// geometryPassThroughAggFuncs are the aggregate and window functions that can return a GEOMETRY
+// argument.
+var geometryPassThroughAggFuncs = map[string]struct{}{
+	ast.AggFuncMax: {}, ast.AggFuncMin: {}, ast.AggFuncFirstRow: {}, ast.AggFuncApproxPercentile: {},
+	ast.WindowFuncFirstValue: {}, ast.WindowFuncLastValue: {}, ast.WindowFuncNthValue: {},
+	ast.WindowFuncLead: {}, ast.WindowFuncLag: {},
+}
+
 func newBaseFuncDesc(ctx expression.BuildContext, name string, args []expression.Expression) (baseFuncDesc, error) {
 	b := baseFuncDesc{Name: strings.ToLower(name), Args: args}
+	// A geometry argument is read as its bare value, except by COUNT, which reads no byte, and
+	// by the functions that can return it, which take it stored.
+	var storedArgs []expression.Expression
+	if slices.ContainsFunc(args, func(a expression.Expression) bool { return expression.IsGeometry(ctx.GetEvalCtx(), a) }) {
+		if _, ok := geometryPassThroughAggFuncs[b.Name]; ok {
+			storedArgs = slices.Clone(args)
+		} else if b.Name != ast.AggFuncCount && b.Name != ast.AggFuncApproxCountDistinct {
+			b.Args = slices.Clone(args)
+			if _, err := expression.WrapGeometryArgs(ctx, b.Name, b.Args); err != nil {
+				return b, err
+			}
+		}
+	}
+	if err := b.TypeInfer(ctx); err != nil || storedArgs == nil || b.RetTp.GetType() == mysql.TypeGeometry {
+		return b, err
+	}
+	// Mixed with another type, as in LAG(g, 1, 'x'), the result takes the bare value.
+	b = baseFuncDesc{Name: b.Name, Args: storedArgs}
+	if _, err := expression.WrapGeometryArgs(ctx, b.Name, b.Args); err != nil {
+		return b, err
+	}
 	err := b.TypeInfer(ctx)
 	return b, err
 }

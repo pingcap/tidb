@@ -40,6 +40,7 @@ go_test(
         "//pkg/config/kerneltype",
         "//pkg/kv",
         "//pkg/meta/model",
+        "//pkg/parser/charset",
         "//pkg/parser/mysql",
         "//pkg/sessionctx/stmtctx",
         "//pkg/tablecodec",
