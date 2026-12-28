@@ -1923,6 +1923,13 @@ func (c *compareFunctionClass) refineNumericConstantCmpDatetime(ctx BuildContext
 	}
 	var datetimeDatum types.Datum
 	targetFieldType := types.NewFieldType(mysql.TypeDatetime)
+	// Preserve the fractional seconds precision of the compared
+	// DATETIME/TIMESTAMP expression; otherwise the numeric constant is
+	// rounded to fsp=0 and matches the wrong rows (issue #75643).
+	if fsp, err := types.CheckFsp(args[1-constArgIdx].GetType(evalCtx).GetDecimal()); err == nil && fsp > 0 {
+		targetFieldType.SetDecimal(fsp)
+		targetFieldType.SetFlen(mysql.MaxDatetimeWidthNoFsp + 1 + fsp)
+	}
 	datetimeDatum, err = dt.ConvertTo(evalCtx.TypeCtx(), targetFieldType)
 	if err != nil || datetimeDatum.IsNull() {
 		return args

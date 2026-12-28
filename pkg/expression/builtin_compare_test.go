@@ -77,6 +77,43 @@ func TestCompareFunctionWithRefine(t *testing.T) {
 	}
 }
 
+// TestRefineNumericConstantCmpDatetimeFsp is a regression test for issue #75643:
+// comparing a DATETIME(1..6)/TIMESTAMP(1..6) column with a numeric constant must
+// preserve the fractional part instead of rounding it to fsp=0.
+func TestRefineNumericConstantCmpDatetimeFsp(t *testing.T) {
+	ctx := createContext(t)
+	tblInfo := newTestTableBuilder("").
+		add("dt6", mysql.TypeDatetime, 0).
+		add("dt3", mysql.TypeDatetime, 0).
+		add("ts6", mysql.TypeTimestamp, 0).
+		add("dt0", mysql.TypeDatetime, 0).
+		build()
+	for i, fsp := range []int{6, 3, 6, 0} {
+		tblInfo.Columns[i].FieldType.SetDecimal(fsp)
+		flen := mysql.MaxDatetimeWidthNoFsp
+		if fsp > 0 {
+			flen += fsp + 1
+		}
+		tblInfo.Columns[i].FieldType.SetFlen(flen)
+	}
+	tests := []struct {
+		exprStr string
+		contain string
+	}{
+		{"dt6 = 20250101120000.123456", "2025-01-01 12:00:00.123456"},
+		{"dt6 = 20250101120000.6", "2025-01-01 12:00:00.600000"},
+		{"20250101120000.123456 = dt6", "2025-01-01 12:00:00.123456"},
+		{"ts6 = 20250101120000.123456", "2025-01-01 12:00:00.123456"},
+		{"dt3 = 20250101120000.123456", "2025-01-01 12:00:00.123"},
+		{"dt0 = 20250101120000.6", "2025-01-01 12:00:01"},
+	}
+	for _, test := range tests {
+		f, err := ParseSimpleExpr(ctx, test.exprStr, WithTableInfo("", tblInfo))
+		require.NoError(t, err)
+		require.Contains(t, f.StringWithCtx(ctx, errors.RedactLogDisable), test.contain, test.exprStr)
+	}
+}
+
 func TestCompare(t *testing.T) {
 	ctx := createContext(t)
 
