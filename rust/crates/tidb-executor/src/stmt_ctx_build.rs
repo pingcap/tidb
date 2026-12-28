@@ -465,16 +465,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             .map_or_else(Vec::new, tidb_sessionctx::select_lock::SelectedLockKeys::take)
     }
 
-    /// Drains physical locking operators without discarding their wait modes.
-    fn take_selected_lock_requests(
-        &self,
-    ) -> Vec<(tidb_kv::transaction::LockWaitTime, Vec<Vec<u8>>)> {
-        self.selected_lock_keys_ref().as_ref().map_or_else(
-            Vec::new,
-            tidb_sessionctx::select_lock::SelectedLockKeys::take_requests,
-        )
-    }
-
     /// Drains the current attempt's published keys, the unchanged matched
     /// rows apart from the locking reads' (see
     /// [`crate::select_lock::TakenLocks`]).
@@ -2121,49 +2111,27 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn statement_snapshot_ts(&self) -> Option<u64>;
     /// Go `SessionVars` / `StmtCtx` state `advisory_locks`, read.
     fn advisory_locks_ref(&self) -> &tidb_sessionctx::advisory_lock_state::AdvisoryLockSession;
-    /// Go `SessionVars` / `StmtCtx` state `advisory_locks`, mutably.
-    fn advisory_locks_mut(&mut self) -> &mut tidb_sessionctx::advisory_lock_state::AdvisoryLockSession;
     /// Go `SessionVars` / `StmtCtx` state `binary_prepared_execution`, read.
     fn binary_prepared_execution_ref(&self) -> &bool;
-    /// Go `SessionVars` / `StmtCtx` state `binary_prepared_execution`, mutably.
-    fn binary_prepared_execution_mut(&mut self) -> &mut bool;
     /// The running statement is a text `EXECUTE` (Go's process plan is the
     /// `Execute` plan).
     fn in_execute_ref(&self) -> &bool;
     /// Go `SessionVars` / `StmtCtx` state `cost_env_cache`, read.
     fn cost_env_cache_ref(&self) -> &std::cell::RefCell<Option<(u64, Arc<tidb_planner::find_best_task::coster::CostEnv>)>>;
-    /// Go `SessionVars` / `StmtCtx` state `cost_env_cache`, mutably.
-    fn cost_env_cache_mut(&mut self) -> &mut std::cell::RefCell<Option<(u64, Arc<tidb_planner::find_best_task::coster::CostEnv>)>>;
     /// Go `SessionVars` / `StmtCtx` state `current_sql_digest_key`, read.
     fn current_sql_digest_key_ref(&self) -> &String;
-    /// Go `SessionVars` / `StmtCtx` state `current_sql_digest_key`, mutably.
-    fn current_sql_digest_key_mut(&mut self) -> &mut String;
     /// Go `SessionVars` / `StmtCtx` state `executor_first_run_breakpoint`, read.
     fn executor_first_run_breakpoint_ref(&self) -> &Arc<std::sync::atomic::AtomicBool>;
     /// Go `StmtCtx.RunawayChecker` of the running statement.
     fn statement_runaway_ref(&self) -> &Arc<tidb_sessionctx::StatementRunaway>;
-    /// Go `SessionVars` / `StmtCtx` state `executor_first_run_breakpoint`, mutably.
-    fn executor_first_run_breakpoint_mut(&mut self) -> &mut Arc<std::sync::atomic::AtomicBool>;
     /// Go `SessionVars` / `StmtCtx` state `hypo_tiflash_replicas`, read.
     fn hypo_tiflash_replicas_ref(&self) -> &Arc<tidb_variable::hypo_index::HypoTiFlashReplicas>;
-    /// Go `SessionVars` / `StmtCtx` state `hypo_tiflash_replicas`, mutably.
-    fn hypo_tiflash_replicas_mut(&mut self) -> &mut Arc<tidb_variable::hypo_index::HypoTiFlashReplicas>;
     /// Go `SessionVars` / `StmtCtx` state `local_temporary_tables`, read.
     fn local_temporary_tables_ref(&self) -> &Vec<(String, String, crate::TableCommon)>;
-    /// Go `SessionVars` / `StmtCtx` state `local_temporary_tables`, mutably.
-    fn local_temporary_tables_mut(&mut self) -> &mut Vec<(String, String, crate::TableCommon)>;
     /// Go `SessionVars` / `StmtCtx` state `mpp_query_info`, read.
     fn mpp_query_info_ref(&self) -> &Arc<crate::MppQueryInfo>;
-    /// Go `SessionVars` / `StmtCtx` state `mpp_query_info`, mutably.
-    fn mpp_query_info_mut(&mut self) -> &mut Arc<crate::MppQueryInfo>;
     /// Go `SessionVars` / `StmtCtx` state `phase_durations`, read.
     fn phase_durations_ref(&self) -> &tidb_variable::phase_durations::SessionPhaseDurations;
-    /// Go `SessionVars` / `StmtCtx` state `phase_durations`, mutably.
-    fn phase_durations_mut(&mut self) -> &mut tidb_variable::phase_durations::SessionPhaseDurations;
-    /// Go `SessionVars` / `StmtCtx` state `planned_apply`, read.
-    fn planned_apply_ref(&self) -> &Arc<std::sync::atomic::AtomicBool>;
-    /// Go `SessionVars` / `StmtCtx` state `planned_apply`, mutably.
-    fn planned_apply_mut(&mut self) -> &mut Arc<std::sync::atomic::AtomicBool>;
     /// The current statement's [`tidb_sessionctx::StmtCtxShared`] (Go's
     /// `vars.StmtCtx`), which `ResetContextOfStmt` replaces.
     fn stmt_ctx_shared(&self) -> &Arc<tidb_sessionctx::StmtCtxShared>;
@@ -2171,16 +2139,10 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn telemetry_info_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::telemetry_info::TelemetryInfo>>;
     /// Go `SessionVars` / `StmtCtx` state `prepared_params`, read.
     fn prepared_params_ref(&self) -> &Option<Arc<[Datum]>>;
-    /// Go `SessionVars` / `StmtCtx` state `prepared_params`, mutably.
-    fn prepared_params_mut(&mut self) -> &mut Option<Arc<[Datum]>>;
     /// Go `SessionVars` / `StmtCtx` state `process_plan_info`, read.
     fn process_plan_info_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<crate::ProcessPlanInfo>>;
-    /// Go `SessionVars` / `StmtCtx` state `process_plan_info`, mutably.
-    fn process_plan_info_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<crate::ProcessPlanInfo>>;
     /// Go `SessionVars` / `StmtCtx` state `published_last_insert_id`, read.
     fn published_last_insert_id_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<Option<u64>>>;
-    /// Go `SessionVars` / `StmtCtx` state `published_last_insert_id`, mutably.
-    fn published_last_insert_id_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<Option<u64>>>;
     /// Go `PlanCtxExtended.readonlyUserVars`, read.
     fn readonly_user_vars_ref(&self) -> &Arc<std::collections::HashSet<String>>;
     /// Go `SessionVars` / `StmtCtx` state `rand`, read.
@@ -2188,42 +2150,26 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `session.BuiltinFunctionUsageInc`, as the statement's plan context
     /// calls it.
     fn builtin_function_usage_inc_fn(&self) -> Arc<dyn Fn(&'static str) + Send + Sync>;
-    /// Go `SessionVars` / `StmtCtx` state `rand`, mutably.
-    fn rand_mut(&mut self) -> &mut Arc<MysqlRng>;
     /// Go `SessionVars` / `StmtCtx` state `retry_info`, read.
     fn retry_info_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<crate::RetryInfo>>;
-    /// Go `SessionVars` / `StmtCtx` state `retry_info`, mutably.
-    fn retry_info_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<crate::RetryInfo>>;
     /// Go `SessionVars` / `StmtCtx` state `row_id_shards`, read.
     fn row_id_shards_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<crate::RowIdShardGenerator>>;
-    /// Go `SessionVars` / `StmtCtx` state `row_id_shards`, mutably.
-    fn row_id_shards_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<crate::RowIdShardGenerator>>;
     /// Go `SessionVars` / `StmtCtx` state `selected_lock_keys`, read.
     fn selected_lock_keys_ref(&self) -> &Option<tidb_sessionctx::select_lock::SelectedLockKeys>;
     /// Go `SessionVars` / `StmtCtx` state `selected_lock_keys`, mutably.
     fn selected_lock_keys_mut(&mut self) -> &mut Option<tidb_sessionctx::select_lock::SelectedLockKeys>;
     /// Go `SessionVars` / `StmtCtx` state `sequence_last_values`, read.
     fn sequence_last_values_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<HashMap<i64, i64>>>;
-    /// Go `SessionVars` / `StmtCtx` state `sequence_last_values`, mutably.
-    fn sequence_last_values_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<HashMap<i64, i64>>>;
     /// Go `SessionVars` / `StmtCtx` state `server_id_getter`, read.
     fn server_id_getter_ref(&self) -> &Arc<dyn Fn() -> u64 + Send + Sync>;
-    /// Go `SessionVars` / `StmtCtx` state `server_id_getter`, mutably.
-    fn server_id_getter_mut(&mut self) -> &mut Arc<dyn Fn() -> u64 + Send + Sync>;
     /// Go `SessionVars` / `StmtCtx` state `session_index_usage_collector`, read.
     fn session_index_usage_collector_ref(&self) -> &Option<Arc<Mutex<tidb_stats_handle_usage_indexusage::SessionIndexUsageCollector>>>;
-    /// Go `SessionVars` / `StmtCtx` state `session_index_usage_collector`, mutably.
-    fn session_index_usage_collector_mut(&mut self) -> &mut Option<Arc<Mutex<tidb_stats_handle_usage_indexusage::SessionIndexUsageCollector>>>;
     /// Go `SessionVars` / `StmtCtx` state `session_memory`, read.
     fn session_memory_ref(&self) -> &crate::SessionMemory;
-    /// Go `SessionVars` / `StmtCtx` state `session_memory`, mutably.
-    fn session_memory_mut(&mut self) -> &mut crate::SessionMemory;
     /// Go `SessionVars` / `StmtCtx` state `sql_cpu_usages`, read.
     fn sql_cpu_usages_ref(&self) -> &Arc<tidb_ppcpuusage::SqlCpuUsages>;
     /// Go `StmtCtx.PlanCacheTracker`'s unqualified reason, the statement's.
     fn plan_cache_unqualified_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<String>>;
-    /// Go `SessionVars` / `StmtCtx` state `sql_cpu_usages`, mutably.
-    fn sql_cpu_usages_mut(&mut self) -> &mut Arc<tidb_ppcpuusage::SqlCpuUsages>;
     /// Go `SessionVars` / `StmtCtx` state `staged_writes`, read.
     fn staged_writes_ref(&self) -> &std::sync::Arc<tidb_kv::staged_writes::StagedWrites>;
     /// Go `TxnCtx.TemporaryTables`, read.
@@ -2234,28 +2180,16 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn txn_store(&self) -> Option<Arc<dyn tidb_kv::storage::TableStorage>>;
     /// Go `SessionVars.TemporaryTableData`, read.
     fn temporary_table_data_ref(&self) -> Option<&tidb_variable::temporary_table_data::SessionData>;
-    /// Go `SessionVars` / `StmtCtx` state `staged_writes`, mutably.
-    fn staged_writes_mut(&mut self) -> &mut std::sync::Arc<tidb_kv::staged_writes::StagedWrites>;
     /// Go `SessionVars` / `StmtCtx` state `statement_affected_rows`, read.
     fn statement_affected_rows_ref(&self) -> &u64;
-    /// Go `SessionVars` / `StmtCtx` state `statement_affected_rows`, mutably.
-    fn statement_affected_rows_mut(&mut self) -> &mut u64;
     /// Go `SessionVars` / `StmtCtx` state `statement_in_select`, read.
     fn statement_in_select_ref(&self) -> &bool;
-    /// Go `SessionVars` / `StmtCtx` state `statement_in_select`, mutably.
-    fn statement_in_select_mut(&mut self) -> &mut bool;
     /// Go `SessionVars` / `StmtCtx` state `statement_keys_read`, read.
     fn statement_keys_read_ref(&self) -> &Arc<std::sync::atomic::AtomicU64>;
-    /// Go `SessionVars` / `StmtCtx` state `statement_keys_read`, mutably.
-    fn statement_keys_read_mut(&mut self) -> &mut Arc<std::sync::atomic::AtomicU64>;
     /// Go `SessionVars` / `StmtCtx` state `statement_kind`, read.
     fn statement_kind_ref(&self) -> &StatementKind;
-    /// Go `SessionVars` / `StmtCtx` state `statement_kind`, mutably.
-    fn statement_kind_mut(&mut self) -> &mut StatementKind;
     /// Go `SessionVars` / `StmtCtx` state `statement_result_authority`, read.
     fn statement_result_authority_ref(&self) -> &std::cell::RefCell<Option<ResultMaterializationAuthority>>;
-    /// Go `SessionVars` / `StmtCtx` state `statement_result_authority`, mutably.
-    fn statement_result_authority_mut(&mut self) -> &mut std::cell::RefCell<Option<ResultMaterializationAuthority>>;
     /// Go `ProcessInfo.StmtCtx`: publishes a new statement's memory tracker
     /// to the process list.
     fn publish_statement_context(&self, _tracker: &Arc<tidb_memory::Tracker>) {}
@@ -2264,8 +2198,6 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn sequence_snapshot_cache_ref(&self) -> &std::cell::RefCell<Option<Arc<tidb_infoschema::SequenceSnapshot>>>;
     /// Go `SessionVars` / `StmtCtx` state `statement_var_cache`, read.
     fn statement_var_cache_ref(&self) -> &std::cell::RefCell<Option<std::sync::Arc<StatementVarSnapshot>>>;
-    /// Go `SessionVars` / `StmtCtx` state `statement_var_cache`, mutably.
-    fn statement_var_cache_mut(&mut self) -> &mut std::cell::RefCell<Option<std::sync::Arc<StatementVarSnapshot>>>;
     /// Go `SessionVars.CurrentDB`, `None` while no database is selected,
     /// shared by every statement until a `USE` changes it.
     fn current_db_shared(&self) -> Option<Arc<str>>;
@@ -2278,8 +2210,6 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn stmt_hints_mut(&mut self) -> &mut tidb_hint::StmtHints;
     /// Go `SessionVars` / `StmtCtx` state `txn_writes`, read.
     fn txn_writes_ref(&self) -> &std::sync::Arc<tidb_variable::table_delta::TxnWrites>;
-    /// Go `SessionVars` / `StmtCtx` state `txn_writes`, mutably.
-    fn txn_writes_mut(&mut self) -> &mut std::sync::Arc<tidb_variable::table_delta::TxnWrites>;
     /// Whether a transaction is open (Go `SessionVars.InTxn`, the wire's
     /// `SERVER_STATUS_IN_TRANS`).
     fn in_transaction(&self) -> bool;
@@ -2355,12 +2285,6 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// compression `EnforceExchangerImpl` gives a sender; NONE otherwise.
     fn mpp_exchange_compression_mode(&self) -> tidb_vardef::modes::ExchangeCompressionMode {
         mpp_exchange_compression_mode_live(self.session_vars())
-    }
-
-    /// Go `SessionVars`' inputs to `handleFineGrainedShuffle` and the
-    /// session half of `CanTiFlashUseHashJoinV2`.
-    fn tiflash_fine_grained_shuffle_session(&self) -> tidb_sessionctx::TiFlashFineGrainedShuffleSession {
-        tiflash_fine_grained_shuffle_session_live(self.session_vars())
     }
 
     /// Go `SessionVars.GetReplicaRead` for a statement whose
@@ -2485,7 +2409,6 @@ pub fn build_statement_session_handles<S: StmtCtxSession>(session: &S) -> tidb_s
         last_insert_id: Arc::clone(session.published_last_insert_id_ref()),
         retry_info: Arc::clone(session.retry_info_ref()),
         row_id_shards: Arc::clone(session.row_id_shards_ref()),
-        planned_apply: Arc::clone(session.planned_apply_ref()),
         phase_durations: session.phase_durations_ref().clone(),
         kv_vars: session.kv_vars(),
         sql_cpu_usages: Some(Arc::clone(session.sql_cpu_usages_ref())),

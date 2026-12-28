@@ -19,7 +19,7 @@ use tidb_stmtctx::ProcessPlanInfo;
 use tidb_kv::keys_read::KeysReadBudget;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use tidb_goruntime::sync::Mutex;
 
@@ -929,21 +929,6 @@ struct StmtCells {
     mem_table_retrieval: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     /// The rows the session fetched for this statement's `PhysicalShow`s.
     show_retrieval: crate::show_retrieval::ShowRetrieval,
-    /// Warnings raised while a coprocessor-equivalent evaluation ran
-    /// ([`StmtContext::enter_cop_eval`]).
-    ///
-    /// Go's pushed-down predicates evaluate inside TiKV, whose response
-    /// reports each DISTINCT warning once (`EvalWarnings::append_warning`
-    /// keeps the first of every equal `(code, message)` pair), and
-    /// `SelectResult` appends those to the session per response. This tier's
-    /// equivalent boundary is a scan source applying its accepted filter, so
-    /// the same reporting contract lives here: while the cop depth is open,
-    /// warnings accumulate deduplicated in this buffer instead of the row
-    /// buffer, and [`StmtContext::take_warnings`] appends them once.
-    cop_batch_warnings: SharedList<SqlWarn>,
-    /// How many coprocessor-equivalent evaluations are open on this thread.
-    /// An atomic so parallel agg workers sharing the context stay `Sync`.
-    cop_eval_depth: AtomicU32,
     /// Go `StatementContext.indexForce` (`stmtctx.go:1010`): a USE/FORCE
     /// INDEX hint matched a path somewhere in the statement, so
     /// `getTableScanPenalty` surcharges EVERY risky full table scan, hinted
@@ -1046,8 +1031,6 @@ impl StmtCells {
             scalar_subqueries: Default::default(),
             mem_table_retrieval: Default::default(),
             show_retrieval: Default::default(),
-            cop_batch_warnings: Default::default(),
-            cop_eval_depth: AtomicU32::new(0),
             index_force: Default::default(),
             entered_optimistic_txn: Default::default(),
             rand_seeded: Default::default(),
@@ -1089,8 +1072,6 @@ impl StmtCells {
             let _ = lock.take();
         });
         reset_in(&mut self.show_retrieval, |s| s.clear());
-        self.cop_batch_warnings.clear();
-        reset_in(&mut self.cop_eval_depth, |d| *d.get_mut() = 0);
         self.index_force.store(false, std::sync::atomic::Ordering::Relaxed);
         *self.entered_optimistic_txn.get_mut() = false;
         reset_in(&mut self.rand_seeded, |m| {
@@ -1731,12 +1712,6 @@ pub struct StmtSessionHandles {
     pub retry_info: Arc<tidb_hack::go_plain::GoPlain<RetryInfo>>,
     /// Go `TxnCtx.shardRand`'s shard generator for `SHARD_ROW_ID_BITS` row IDs.
     pub row_id_shards: Arc<tidb_hack::go_plain::GoPlain<RowIdShardGenerator>>,
-    /// Whether planning this statement built an Apply -- Go
-    /// `isPhysicalPlanCacheable`'s `*physicalop.PhysicalApply` arm, which
-    /// refuses to cache any plan containing one. A channel because the
-    /// prepared-statement layer that reads it is outside the driver that
-    /// knows.
-    pub planned_apply: Arc<std::sync::atomic::AtomicBool>,
     /// Go `SessionVars.RewritePhaseInfo` / `DurationOptimizer`: the
     /// session's planning-phase clocks, which this statement's planner sets.
     pub phase_durations: tidb_variable::phase_durations::SessionPhaseDurations,
@@ -1793,7 +1768,6 @@ impl Default for StmtSessionHandles {
             last_insert_id: Arc::default(),
             retry_info: Arc::default(),
             row_id_shards: Arc::default(),
-            planned_apply: Arc::default(),
             phase_durations: Default::default(),
             kv_vars: Default::default(),
             sql_cpu_usages: None,
@@ -3722,20 +3696,6 @@ context_configuration! {
     #[must_use]
     pub fn with_stats_handle_any(mut self, handle: Arc<dyn std::any::Any + Send + Sync>) -> Self {
         Arc::make_mut(&mut self.handles).stats_handle = Some(handle);
-        self
-    }
-
-    /// Installs the two published blacklists: `mysql.expr_pushdown_blacklist`
-    /// (Go `IsPushDownEnabled`) and `mysql.opt_rule_blacklist`.
-    #[must_use]
-    pub fn with_pushdown_blacklists(
-        mut self,
-        published: (
-            std::sync::Arc<std::collections::HashMap<String, u32>>,
-            std::sync::Arc<std::collections::HashSet<String>>,
-        ),
-    ) -> Self {
-        (self.expr_pushdown_blacklist, self.disabled_logical_rules) = published;
         self
     }
 
@@ -8455,15 +8415,6 @@ impl StmtContext {
         // column.
         let redact = self.redact_diagnostics();
         let evaluated = |warning: SqlWarn| if redact { redact_masking_warning(warning, true) } else { warning };
-        // The coprocessor-equivalent batch next: these are the warnings a
-        // pushed filter raised inside a source, reported TiKV-style (one entry
-        // per DISTINCT message; see the field's doc).
-        for warning in self.cells.cop_batch_warnings.take() {
-            if warnings.len() >= MAX_WARNING_COUNT {
-                break;
-            }
-            warnings.push(evaluated(warning));
-        }
         for warning in self.cop_warnings.take() {
             if warnings.len() >= MAX_WARNING_COUNT {
                 break;
@@ -8489,20 +8440,6 @@ impl StmtContext {
             }));
         }
         warnings
-    }
-
-    /// Opens one coprocessor-equivalent evaluation: while open, warnings the
-    /// evaluation raises accumulate deduplicated in the cop batch instead of
-    /// the row warning buffer.
-    ///
-    /// The guard is not `Send`: a scan applies its filter on one thread, and
-    /// nesting across sources shares the same statement's batch, which is
-    /// exactly how TiKV's per-response reporting composes with several scans
-    /// in one statement -- each distinct message still appears once.
-    #[must_use]
-    pub fn enter_cop_eval(&self) -> CopEvalGuard<'_> {
-        self.cells.cop_eval_depth.fetch_add(1, Ordering::Relaxed);
-        CopEvalGuard { context: self }
     }
 
     /// Go `StatementContext.AppendNote`: the level an `IF EXISTS` / `IF NOT EXISTS`
@@ -8544,21 +8481,6 @@ impl StmtContext {
         // Go `StaticWarnHandler`'s redactor, which `SetRedactTxnDiagnostics`
         // installs: `redactMaskingWarning`.
         let warning = if self.redact_diagnostics() { redact_masking_warning(warning, false) } else { warning };
-        if self.cells.cop_eval_depth.load(Ordering::Relaxed) > 0 {
-            // TiKV's EvalWarnings keeps the FIRST of every equal (code,
-            // message) pair and drops the rest, so a cast that fails once per
-            // row of a whole scan reports once.
-            self.cells.cop_batch_warnings.with(|batch| {
-                if batch.len() < MAX_WARNING_COUNT
-                    && !batch.iter().any(|seen| {
-                        seen.code() == warning.code() && seen.message() == warning.message()
-                    })
-                {
-                    batch.push(warning);
-                }
-            });
-            return;
-        }
         // Go keeps ONE warning buffer in order of occurrence, and a constant
         // fold raises its warnings while planning -- before anything the
         // executor raises. The fold stash is thread-local and joins this list
@@ -8592,19 +8514,6 @@ pub struct PendingStatisticsLoad {
     pub timeout: std::time::Duration,
     /// When the load was requested.
     pub started: std::time::Instant,
-}
-
-/// The open [`StmtContext::enter_cop_eval`] scope. Closing it returns warning
-/// routing to the statement buffer.
-#[must_use]
-pub struct CopEvalGuard<'a> {
-    context: &'a StmtContext,
-}
-
-impl Drop for CopEvalGuard<'_> {
-    fn drop(&mut self) {
-        self.context.cells.cop_eval_depth.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 use tidb_tblctx::resolve_statement_clock;
