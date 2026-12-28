@@ -513,6 +513,8 @@ fn test_masking_policy_concurrent_rename_table_history_query() {
 /// the policy bound to the recovered table.
 #[test]
 fn test_masking_policy_recover_table() {
+    // As Go's: the emulated GC would delete what the recovery brings back.
+    tidb_ddl_util::emulator_gc_disable();
     for (n, recover_sql) in ["recover table t_recover_mask", "flashback table t_recover_mask to recovered_mask"]
         .into_iter()
         .enumerate()
