@@ -2871,18 +2871,30 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 
 	tidbCtx, err := cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
 	if err != nil {
+		oldCtx.CleanupForFailedReset(ctx)
 		return err
 	}
-	// Keep the old session until both account and database restoration succeed.
-	if err := tidbCtx.ResetConnection(ctx, oldCtx.Session, cc.dbname); err != nil {
+	// Keep the old session only when account verification itself fails.
+	replaced, err := tidbCtx.ResetConnection(ctx, oldCtx.Session, cc.dbname)
+	if !replaced {
 		tidbCtx.CloseForReset()
+		oldCtx.CleanupForFailedReset(ctx)
 		return err
+	}
+	if err != nil {
+		// DB restoration failed after authentication; install the clean session with no active DB.
+		cc.dbname = ""
+		tidbCtx.SetCommandValue(mysql.ComResetConnection)
 	}
 
+	tidbCtx.GetSessionVars().ConnectionInfo = cc.connectInfo()
 	tidbCtx.SetSessionManager(cc.server)
 	cc.SetCtx(tidbCtx)
 	cc.moveResourceGroupCounter(oldResourceGroup)
 	oldCtx.CloseForReset()
+	if err != nil {
+		return err
+	}
 	return cc.handleCommonConnectionReset(ctx)
 }
 

@@ -3666,6 +3666,38 @@ func (s *session) CloseForReset() {
 	s.close(false)
 }
 
+// CleanupForFailedReset releases transactions, locks, and session state when
+// COM_RESET_CONNECTION fails before replacing the session.
+func (s *session) CleanupForFailedReset(ctx context.Context) {
+	s.RollbackTxn(ctx)
+	s.sessionVars.TxnCtx.StartTS = 0
+	s.sessionVars.TxnCtx.TemporaryTables = nil
+	if s.HasLockedTables() && config.TableLockEnabled() {
+		lockedTables := s.GetAllTableLocks()
+		if err := domain.GetDomain(s).DDLExecutor().UnlockTables(s, lockedTables); err != nil {
+			logutil.Logger(ctx).Error("release table lock failed during failed connection reset",
+				zap.Uint64("conn", s.sessionVars.ConnectionID), zap.Error(err))
+		}
+	}
+	s.ReleaseAllAdvisoryLocks()
+	// Delete entries individually rather than calling WithdrawAllPreparedStmt so a
+	// later Close does not double-decrement PreparedStmtCount.
+	for stmtID := range s.sessionVars.PreparedStmts {
+		s.sessionVars.RemovePreparedStmt(stmtID)
+	}
+	clear(s.sessionVars.PreparedStmtNameToID)
+	if s.sessionPlanCache != nil && s.sessionPlanCache.Size() > 0 {
+		s.sessionPlanCache.DeleteAll()
+	}
+	s.sessionVars.LocalTemporaryTables = nil
+	s.sessionVars.TemporaryTableData = nil
+	s.sessionVars.ActiveRoles = nil
+	if s.sessionVars.UserVars != nil {
+		s.sessionVars.UserVars.Reset()
+	}
+	s.sessionVars.StmtCtx.PrevLastInsertID = 0
+}
+
 func (s *session) close(removeMemPool bool) {
 	// TODO: do clean table locks when session exited without execute Close.
 	// TODO: do clean table locks when tidb-server was `kill -9`.
@@ -4272,7 +4304,9 @@ func (s *session) MatchIdentity(ctx context.Context, username, remoteHost string
 
 // ResetConnection restores the authenticated account and saved database on a fresh session.
 // Matching the client host again could select a different account without a password check.
-func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, dbName string) error {
+// Once account verification succeeds it returns replaced=true, even if restoring dbName fails,
+// so the caller can still swap in the clean authenticated session and release the old one.
+func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, dbName string) (bool, error) {
 	user := *old.GetSessionVars().User
 	pm := privilege.GetPrivilegeManager(old)
 	info, err := pm.VerifyResetConnectionAccount(ctx, s, &user)
@@ -4284,7 +4318,7 @@ func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, d
 		}
 		logutil.Logger(ctx).Warn("account verification failed during connection reset",
 			zap.String("user", user.AuthUsername), zap.String("host", user.AuthHostname), zap.Error(err))
-		return errors.New("Could not reset connection")
+		return false, errors.New("Could not reset connection")
 	}
 	// Reuse the authenticated manager so the login plugin checks even the
 	// internal USE. Active roles still reset to the account's current defaults.
@@ -4294,10 +4328,9 @@ func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, d
 
 	// Restore the saved database before entering password sandbox mode. The
 	// executor still checks access, and the sandbox blocks subsequent client USE.
+	var useErr error
 	if dbName != "" {
-		if _, err := s.ExecuteStmt(ctx, &ast.UseStmt{DBName: dbName}); err != nil {
-			return err
-		}
+		_, useErr = s.ExecuteStmt(ctx, &ast.UseStmt{DBName: dbName})
 	}
 	if info.InSandBoxMode {
 		s.EnableSandBoxMode()
@@ -4309,7 +4342,7 @@ func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, d
 			s.sessionVars.ResourceGroupName = group
 		}
 	}
-	return nil
+	return true, useErr
 }
 
 // SetSessionStatesHandler implements the Session.SetSessionStatesHandler interface.

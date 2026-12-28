@@ -77,8 +77,13 @@ type Session interface {
 	Close()
 	// CloseForReset releases the session while keeping the connection's memory pool.
 	CloseForReset()
+	// CleanupForFailedReset releases transactions, locks, and session state when
+	// COM_RESET_CONNECTION fails before replacing the session.
+	CleanupForFailedReset(ctx context.Context)
 	Auth(user *auth.UserIdentity, auth, salt []byte, authConn conn.AuthConn) error
-	ResetConnection(ctx context.Context, old sessionctx.Context, dbName string) error
+	// ResetConnection restores the authenticated account and saved database on a fresh session.
+	// It returns replaced=true once account verification succeeds, even if restoring dbName fails.
+	ResetConnection(ctx context.Context, old sessionctx.Context, dbName string) (replaced bool, err error)
 	AuthPluginForUser(ctx context.Context, user *auth.UserIdentity) (string, error)
 	MatchIdentity(ctx context.Context, username, remoteHost string) (*auth.UserIdentity, error)
 	// Return the information of the txn current running

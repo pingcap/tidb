@@ -773,6 +773,14 @@ func (s *UserVars) UnsetUserVar(varName string) {
 	delete(s.types, varName)
 }
 
+// Reset clears all user-defined variable values and types.
+func (s *UserVars) Reset() {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	clear(s.values)
+	clear(s.types)
+}
+
 // GetUserVarVal get user defined variables' value
 func (s *UserVars) GetUserVarVal(name string) (types.Datum, bool) {
 	s.lock.RLock()
