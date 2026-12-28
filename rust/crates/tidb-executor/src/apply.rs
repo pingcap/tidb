@@ -788,7 +788,7 @@ use tidb_exprctx::Columns;
                 .flat_map(move |c| [false, true].map(|s| (v, c, s)))
         }) {
             let context =
-                crate::StmtContext::for_query().with_enable_vectorized_expression(vectorized);
+                crate::StmtContext::for_query().with_vars(|vars| vars.enable_vectorized_expression = vectorized);
             let joiner = tidb_executor_join::joiner::new_joiner(
                 context.clone(),
                 JoinType::Inner,
@@ -906,7 +906,7 @@ use tidb_exprctx::Columns;
                 joiner,
                 false,
                 false,
-                crate::StmtContext::for_query().with_enable_vectorized_expression(vectorized),
+                crate::StmtContext::for_query().with_vars(|vars| vars.enable_vectorized_expression = vectorized),
             );
             apply.open().unwrap();
             let mut output = apply.new_chunk();

@@ -1620,9 +1620,7 @@ mod tests {
     #[test]
     fn test_set_mpp_encode_type_respects_chunk_rpc_setting() {
         for enabled in [false, true] {
-            let ctx = crate::StmtContext::default().configure(|ctx| {
-                let _ = ctx.with_enable_chunk_rpc(enabled);
-            });
+            let ctx = crate::StmtContext::default().with_vars(|vars| vars.enable_chunk_rpc = enabled);
             let mut root = tipb::DagRequest::default();
             super::set_mpp_encode_type(&ctx, &mut root, true);
             let expected = if enabled { EncodeType::TypeChunk } else { EncodeType::TypeDefault };

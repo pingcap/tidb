@@ -816,7 +816,7 @@ use tidb_exprctx::NoColumns;
         use tidb_expr::constant::Constant;
         for vectorized in [false, true] {
             let ctx = tidb_sessionctx::StmtContext::default()
-                .with_enable_vectorized_expression(vectorized)
+                .with_vars(|vars| vars.enable_vectorized_expression = vectorized)
                 .with_truncate_level(tidb_exprctx::ErrorLevel::Warn);
             let field = FieldType::new(FieldTypeCode::LongLong);
             let constant =
@@ -895,7 +895,7 @@ use tidb_exprctx::NoColumns;
                         chunk.append_int64(2, i);
                     }
                     let ctx = tidb_sessionctx::StmtContext::default()
-                        .with_enable_vectorized_expression(vectorized);
+                        .with_vars(|vars| vars.enable_vectorized_expression = vectorized);
                     let mut checker = VecGroupChecker::new(vec![expression, column(2, integer)]);
                     let result = checker.split_into_groups(&ctx, &chunk);
                     let want_error = vectorized
@@ -1083,7 +1083,7 @@ use tidb_exprctx::NoColumns;
                     ],
                 ).unwrap();
                 let ctx = tidb_sessionctx::StmtContext::default()
-                    .with_enable_vectorized_expression(vectorized)
+                    .with_vars(|vars| vars.enable_vectorized_expression = vectorized)
                     .with_truncate_level(tidb_exprctx::ErrorLevel::Warn);
                 let mut input = Chunk::new_chunk_with_capacity(&[field], 4);
                 for value in [1, 1, 2, 2] {
@@ -1164,7 +1164,7 @@ use tidb_exprctx::NoColumns;
                     )),
                 };
                 let ctx = tidb_sessionctx::StmtContext::default()
-                    .with_enable_vectorized_expression(vectorized)
+                    .with_vars(|vars| vars.enable_vectorized_expression = vectorized)
                     .with_truncate_level(tidb_exprctx::ErrorLevel::Warn);
                 let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 4);
                 for value in [1, 1, 2, 2] {
@@ -1229,7 +1229,7 @@ use tidb_exprctx::NoColumns;
         }
         for vectorized in [false, true] {
             let ctx = tidb_sessionctx::StmtContext::default()
-                .with_enable_vectorized_expression(vectorized);
+                .with_vars(|vars| vars.enable_vectorized_expression = vectorized);
             let mut checker = VecGroupChecker::new(vec![Expression::Constant(constant.clone())]);
             let result = checker.split_into_groups(&ctx, &chunk);
             if vectorized {
@@ -1251,7 +1251,7 @@ use tidb_exprctx::NoColumns;
         use tidb_expr::constant::Constant;
         for vectorized in [false, true] {
             let ctx = tidb_sessionctx::StmtContext::default()
-                .with_enable_vectorized_expression(vectorized);
+                .with_vars(|vars| vars.enable_vectorized_expression = vectorized);
             let field = FieldType::new(FieldTypeCode::LongLong);
             let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 4);
             for value in [1, 1, 2, 2] {
@@ -1920,7 +1920,7 @@ use tidb_exprctx::ErrorLevel;
             assert_eq!(ranges(&mut checker), [(0, 1)], "{name}");
             for vectorized in [false, true] {
                 use tidb_expr::column::CorrelatedColumn;
-                let ctx = ctx.clone().with_enable_vectorized_expression(vectorized);
+                let ctx = ctx.clone().with_vars(|vars| vars.enable_vectorized_expression = vectorized);
                 let correlated = CorrelatedColumn::with_value(
                     tidb_expr::column::Column::new(1, field.clone()),
                     values[2].clone(),

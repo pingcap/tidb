@@ -3782,7 +3782,7 @@ mod tests {
             ..PhysicalProperty::default()
         };
         let column_ids = tidb_planner_core_base::ColumnIdAllocator::new();
-        let sctx = StmtContext::for_query().with_partial_ordered_index_for_topn(true);
+        let sctx = StmtContext::for_query().with_vars(|vars| vars.partial_ordered_index_for_topn = true);
         let mut ctx = DispatchContext::new(&sctx, &allocator, &coster).with_column_ids(&column_ids);
         let task =
             find_best_task_4_logical_data_source_without_enforcer(&source, &partial, &mut ctx)
@@ -3850,7 +3850,7 @@ mod tests {
                     .col
                     .unique_id = 99;
             }
-            let sctx = StmtContext::for_query().with_partial_ordered_index_for_topn(true);
+            let sctx = StmtContext::for_query().with_vars(|vars| vars.partial_ordered_index_for_topn = true);
             let mut ctx = DispatchContext::new(&sctx, &allocator, &coster).with_column_ids(&column_ids);
             let _ =
                 find_best_task_4_logical_data_source_without_enforcer(&source, &partial, &mut ctx)
@@ -3874,7 +3874,7 @@ mod tests {
         source.all_possible_access_paths[0].forced = true;
         source.all_possible_access_paths[0].force_no_keep_order = false;
         let other = source.clone();
-        let sctx = StmtContext::for_query().with_partial_ordered_index_for_topn(true);
+        let sctx = StmtContext::for_query().with_vars(|vars| vars.partial_ordered_index_for_topn = true);
         let mut ctx = DispatchContext::new(&sctx, &allocator, &coster).with_column_ids(&column_ids);
         let _ = find_best_task_4_logical_data_source_without_enforcer(&source, &partial, &mut ctx)
             .unwrap();
@@ -3896,7 +3896,7 @@ mod tests {
         covering.common_handle_cols = covering.base.base.schema().unwrap().columns.clone();
         covering.common_handle_lens = vec![-1];
         let covering = derive_paths(covering);
-        let sctx = StmtContext::for_query().with_partial_ordered_index_for_topn(true);
+        let sctx = StmtContext::for_query().with_vars(|vars| vars.partial_ordered_index_for_topn = true);
         let mut ctx = DispatchContext::new(&sctx, &allocator, &coster).with_column_ids(&column_ids);
         assert!(
             find_best_task_4_logical_data_source_without_enforcer(&covering, &partial, &mut ctx)
@@ -3939,7 +3939,7 @@ mod tests {
         unmatched.partial_order_info.as_mut().unwrap().sort_items[0]
             .col
             .unique_id = 99;
-        let sctx = StmtContext::for_query().with_partial_ordered_index_for_topn(true);
+        let sctx = StmtContext::for_query().with_vars(|vars| vars.partial_ordered_index_for_topn = true);
         let mut ctx = DispatchContext::new(&sctx, &allocator, &coster).with_column_ids(&column_ids);
         let empty =
             find_best_task_4_logical_data_source_without_enforcer(&source, &unmatched, &mut ctx)
