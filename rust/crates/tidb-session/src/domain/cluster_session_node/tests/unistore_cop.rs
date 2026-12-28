@@ -107,6 +107,7 @@ mod fix_a31;
 mod fix_a32;
 mod fix_a33;
 mod fix_a34;
+mod fix_a35;
 mod schema_diffs;
 mod ddl_reorg_errors;
 mod executor_logs;
@@ -296,6 +297,7 @@ pub(super) fn displayed(rows: Vec<Vec<Datum>>) -> Vec<Vec<String>> {
                         tidb_go_strconv::format_float(f64::from(v), b'f', -1, 32)
                     }
                     Datum::Null => "NULL".to_owned(),
+                    Datum::VectorFloat32(value) => value.to_string(),
                     other => format!("{other:?}"),
                 })
                 .collect()

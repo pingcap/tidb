@@ -57,7 +57,9 @@ use tidb_terror::MysqlError;
 use tidb_datatype::{
     ConversionFlags, Datum, DatumValueError, FieldType, FieldTypeCode, SessionTimeZone,
 };
+use tidb_expr::builtin_registry::verify_args_wrapper;
 use tidb_expr::expression::Expression;
+use tidb_expr::EvalErrorSql;
 use tidb_expr::column_resolver::{rewrite_expr_resolved, NoResolver};
 use tidb_model::column::COLUMN_INFO_VERSION1;
 
@@ -138,13 +140,6 @@ impl ColumnDefault {
             Self::Computed(computed) => computed.added_origin_safety,
         }
     }
-}
-
-fn function_args<'a>(expr: &'a Expr, expected: &str) -> Option<&'a [Expr]> {
-    let Expr::Func { name, args, .. } = expr else {
-        return None;
-    };
-    name.eq_ignore_ascii_case(expected).then_some(args)
 }
 
 fn string_value(expr: &Expr) -> Option<&str> {
@@ -239,8 +234,8 @@ fn default_restore_flags() -> tidb_parser_format::RestoreFlags {
 /// be on, and what it stores.
 ///
 /// `Ok(None)` is Go's `(nil, false, nil)` return, which means "not settled
-/// here, keep going" -- the clock marker on a column that is not temporal.
-fn func_call_default(
+/// here, keep going" -- a clock on a column that does not take one.
+fn get_func_call_default_value(
     column: &str,
     name: &str,
     args: &[Expr],
@@ -249,71 +244,34 @@ fn func_call_default(
     current_database: Option<&str>,
     string_charset: &str,
 ) -> Result<Option<ColumnDefault>, MysqlError> {
-    // Go's "%s with disallowed args" refusals print `expr.FnName.String()`,
-    // the name as written; only the dispatch is case-insensitive.
+    let not_allowed = |what: String| {
+        MysqlError::from_terror(
+            &tidb_dbterror::ERR_DEF_VAL_GENERATED_NAMED_FUNCTION_IS_NOT_ALLOWED
+                .gen_with_stack_by_args(&[column.into(), what.into()]),
+        )
+    };
+    // Go prints `expr.FnName.String()`, the name as written; only the dispatch
+    // is case-insensitive.
+    let disallowed_args = || not_allowed(format!("{name} with disallowed args"));
+    let computed = |safety| computed_default(expr, safety, string_charset);
     let lower = name.to_ascii_lowercase();
-    if lower == "current_date" {
-        if !field_type.code().is_type_time() {
-            return Ok(None);
+    match lower.as_str() {
+        "current_date" if field_type.code().is_type_time() => {
+            check_clock_fsp(column, args, field_type)?;
+            clock_default("CURRENT_DATE", ComputedDefaultKind::CurrentDate, expr)
         }
-        if matches!(
-            field_type.code(),
-            FieldTypeCode::Timestamp | FieldTypeCode::Datetime
-        ) {
-            let written_fsp = match args {
-                [only] => clock_fsp_argument(only).unwrap_or(0),
-                _ => 0,
-            };
-            if written_fsp != field_type.decimal() {
-                return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_INVALID_DEFAULT_VALUE
-                        .gen_with_stack_by_args(&[column.into()]),
-                ));
+        // On any other column Go's `EvalSimpleAst` freezes the clock reading
+        // into a literal, which the caller decides.
+        "current_date" => Ok(None),
+        clock if is_clock_marker(clock) => {
+            if !matches!(field_type.code(), FieldTypeCode::Timestamp | FieldTypeCode::Datetime) {
+                return Ok(None);
             }
-        }
-        return Ok(Some(ColumnDefault::Computed(Box::new(ComputedDefault {
-            text: "CURRENT_DATE".to_owned(),
-            kind: ComputedDefaultKind::CurrentDate,
-            expr: Ok(build_expression(expr)?),
-            added_origin_safety: AddedOriginSafety::Safe,
-        }))));
-    }
-    if is_clock_marker(&lower) {
-        // Go: the marker settles only on a temporal column; anywhere else it
-        // falls through to `EvalSimpleAst`, which FREEZES the clock reading
-        // into a literal. That frozen form is not modelled -- see below.
-        if !matches!(
-            field_type.code(),
-            FieldTypeCode::Timestamp | FieldTypeCode::Datetime
-        ) {
-            return Ok(None);
-        }
-        // Go `getFuncCallDefaultValue`: the fsp WRITTEN on the default -- 0
-        // when it is written bare -- must EQUAL the column's own, so
-        // `DATETIME(3)` demands `CURRENT_TIMESTAMP(3)` and refuses the bare
-        // word just as firmly as it refuses `CURRENT_TIMESTAMP(2)`. Go reads
-        // the argument only when there is exactly one; any other arity leaves
-        // the written fsp at 0, which a column with an fsp then rejects.
-        let written_fsp = match args {
-            [only] => clock_fsp_argument(only).unwrap_or(0),
-            _ => 0,
-        };
-        if written_fsp != field_type.decimal() {
-            return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_INVALID_DEFAULT_VALUE
-                    .gen_with_stack_by_args(&[column.into()]),
-            ));
-        }
-        return Ok(Some(ColumnDefault::Computed(Box::new(ComputedDefault {
+            check_clock_fsp(column, args, field_type)?;
             // Go stores the marker word itself, not the written spelling, so
             // `DEFAULT now()` and `DEFAULT current_timestamp` are one table.
-            text: "CURRENT_TIMESTAMP".to_owned(),
-            kind: ComputedDefaultKind::CurrentTimestamp,
-            expr: Ok(build_expression(expr)?),
-            added_origin_safety: AddedOriginSafety::Safe,
-        }))));
-    }
-    match lower.as_str() {
+            clock_default("CURRENT_TIMESTAMP", ComputedDefaultKind::CurrentTimestamp, expr)
+        }
         "nextval" => {
             if !field_type.code().is_integer_type() {
                 return Err(MysqlError::from_terror(
@@ -322,10 +280,7 @@ fn func_call_default(
                 ));
             }
             let [Expr::TableName(path)] = args else {
-                return Err(MysqlError::from_terror(
-                    &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
-                        .gen_with_stack_by_args(&["nextval".into()]),
-                ));
+                return Err(tidb_exprctx::EvalError::WrongParameterCount("nextval").to_mysql_error());
             };
             let mut path = path.clone();
             if path.len() == 1 {
@@ -333,12 +288,7 @@ fn func_call_default(
                     path.insert(0, database.to_owned());
                 }
             }
-            let Expr::Func {
-                name,
-                origin_position,
-                ..
-            } = expr
-            else {
+            let Expr::Func { name, origin_position, .. } = expr else {
                 unreachable!("the caller identified a function expression")
             };
             let qualified = Expr::Func {
@@ -346,234 +296,107 @@ fn func_call_default(
                 args: vec![Expr::TableName(path)],
                 origin_position: *origin_position,
             };
-            computed_default(
-                &qualified,
-                AddedOriginSafety::SequenceDefault,
-                string_charset,
-            )
-        }
-        "vec_from_text" => {
-            if args.len() != 1 {
-                return Err(MysqlError::from_terror(
-                    &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
-                        .gen_with_stack_by_args(&["vec_from_text".into()]),
-                ));
-            }
-            computed_default(expr, AddedOriginSafety::Safe, string_charset)
-        }
-        // Go's RAND/UUID arms preserve the expression for each omitted row;
-        // `VerifyArgsWrapper` still enforces their individual arities.
-        "rand" => {
-            if args.len() > 1 {
-                return Err(MysqlError::from_terror(
-                    &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
-                        .gen_with_stack_by_args(&["rand".into()]),
-                ));
-            }
-            computed_default(
-                expr,
-                AddedOriginSafety::UnsafeSystemFunction,
-                string_charset,
-            )
-        }
-        "uuid" => {
-            if !args.is_empty() {
-                return Err(MysqlError::from_terror(
-                    &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
-                        .gen_with_stack_by_args(&["uuid".into()]),
-                ));
-            }
-            computed_default(
-                expr,
-                AddedOriginSafety::UnsafeSystemFunction,
-                string_charset,
-            )
-        }
-        "uuid_to_bin" => {
-            if !(1..=2).contains(&args.len()) {
-                return Err(MysqlError::from_terror(
-                    &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
-                        .gen_with_stack_by_args(&["uuid_to_bin".into()]),
-                ));
-            }
-            computed_default(
-                expr,
-                AddedOriginSafety::UnsafeSystemFunction,
-                string_charset,
-            )
-        }
-        "date_format" => {
-            let [now, format] = args else {
-                return Err(MysqlError::from_terror(
-                    &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
-                        .gen_with_stack_by_args(&["date_format".into()]),
-                ));
-            };
-            let Some(now_args) = function_args(now, "now") else {
-                return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_DEF_VAL_GENERATED_NAMED_FUNCTION_IS_NOT_ALLOWED
-                        .gen_with_stack_by_args(&[
-                            column.into(),
-                            format!("{name} with disallowed args").into(),
-                        ]),
-                ));
-            };
-            if now_args.len() > 1 {
-                return Err(MysqlError::from_terror(
-                    &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
-                        .gen_with_stack_by_args(&["now".into()]),
-                ));
-            }
-            if !matches!(
-                string_value(format),
-                Some("%Y-%m" | "%Y-%m-%d" | "%Y-%m-%d %H.%i.%s" | "%Y-%m-%d %H:%i:%s")
-            ) {
-                return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_DEF_VAL_GENERATED_NAMED_FUNCTION_IS_NOT_ALLOWED
-                        .gen_with_stack_by_args(&[column.into(), value_expr_text(format).into()]),
-                ));
-            }
-            computed_default(expr, AddedOriginSafety::Safe, string_charset)
-        }
-        "replace" => {
-            let [source, _, _] = args else {
-                return Err(MysqlError::from_terror(
-                    &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
-                        .gen_with_stack_by_args(&["replace".into()]),
-                ));
-            };
-            let source = match source {
-                Expr::ConvertUsing { expr, .. } => expr.as_ref(),
-                source => source,
-            };
-            let Some(upper_args) = function_args(source, "upper") else {
-                return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_DEF_VAL_GENERATED_NAMED_FUNCTION_IS_NOT_ALLOWED
-                        .gen_with_stack_by_args(&[
-                            column.into(),
-                            format!("{name} with disallowed args").into(),
-                        ]),
-                ));
-            };
-            let [uuid] = upper_args else {
-                return Err(MysqlError::from_terror(
-                    &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
-                        .gen_with_stack_by_args(&["upper".into()]),
-                ));
-            };
-            let Some(uuid_args) = function_args(uuid, "uuid") else {
-                return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_DEF_VAL_GENERATED_NAMED_FUNCTION_IS_NOT_ALLOWED
-                        .gen_with_stack_by_args(&[
-                            column.into(),
-                            format!("{name} with disallowed args").into(),
-                        ]),
-                ));
-            };
-            if !uuid_args.is_empty() {
-                return Err(MysqlError::from_terror(
-                    &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
-                        .gen_with_stack_by_args(&["uuid".into()]),
-                ));
-            }
-            computed_default(
-                expr,
-                AddedOriginSafety::UnsafeSystemFunction,
-                string_charset,
-            )
-        }
-        "upper" => {
-            let [substring] = args else {
-                return Err(MysqlError::from_terror(
-                    &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
-                        .gen_with_stack_by_args(&["upper".into()]),
-                ));
-            };
-            let Some(substring_args) = function_args(substring, "substring_index") else {
-                return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_DEF_VAL_GENERATED_NAMED_FUNCTION_IS_NOT_ALLOWED
-                        .gen_with_stack_by_args(&[
-                            column.into(),
-                            format!("{name} with disallowed args").into(),
-                        ]),
-                ));
-            };
-            let [user, separator, _] = substring_args else {
-                return Err(MysqlError::from_terror(
-                    &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
-                        .gen_with_stack_by_args(&["substring_index".into()]),
-                ));
-            };
-            let Some(user_args) = function_args(user, "user") else {
-                return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_DEF_VAL_GENERATED_NAMED_FUNCTION_IS_NOT_ALLOWED
-                        .gen_with_stack_by_args(&[
-                            column.into(),
-                            format!("{name} with disallowed args").into(),
-                        ]),
-                ));
-            };
-            if !user_args.is_empty() {
-                return Err(MysqlError::from_terror(
-                    &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
-                        .gen_with_stack_by_args(&["user".into()]),
-                ));
-            }
-            if string_value(separator) != Some("@") {
-                return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_DEF_VAL_GENERATED_NAMED_FUNCTION_IS_NOT_ALLOWED
-                        .gen_with_stack_by_args(&[column.into(), value_expr_text(separator).into()]),
-                ));
-            }
-            computed_default(
-                expr,
-                AddedOriginSafety::UnsafeSystemFunction,
-                string_charset,
-            )
-        }
-        "str_to_date" => {
-            if args.len() != 2 {
-                return Err(MysqlError::from_terror(
-                    &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
-                        .gen_with_stack_by_args(&["str_to_date".into()]),
-                ));
-            }
-            if !args.iter().all(Expr::is_value_expr) {
-                return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_DEF_VAL_GENERATED_NAMED_FUNCTION_IS_NOT_ALLOWED
-                        .gen_with_stack_by_args(&[
-                            column.into(),
-                            format!("{name} with disallowed args").into(),
-                        ]),
-                ));
-            }
-            computed_default(expr, AddedOriginSafety::Safe, string_charset)
+            computed_default(&qualified, AddedOriginSafety::SequenceDefault, string_charset)
         }
         // An odd number of JSON_OBJECT arguments fails when a row needs the
         // value: `VerifyArgsWrapper` asks only for the declared bounds.
-        "json_object" | "json_array" => computed_default(
-            expr,
-            AddedOriginSafety::UnsafeSystemFunction,
-            string_charset,
-        ),
-        "json_quote" => {
-            if args.len() != 1 {
-                return Err(MysqlError::from_terror(
-                    &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
-                        .gen_with_stack_by_args(&["json_quote".into()]),
-                ));
-            }
-            computed_default(
-                expr,
-                AddedOriginSafety::UnsafeSystemFunction,
-                string_charset,
-            )
+        "rand" | "uuid" | "uuid_to_bin" | "json_object" | "json_array" | "json_quote" => {
+            verify_args(&lower, args)?;
+            computed(AddedOriginSafety::UnsafeSystemFunction)
         }
-        _ => Err(MysqlError::from_terror(
-            &tidb_dbterror::ERR_DEF_VAL_GENERATED_NAMED_FUNCTION_IS_NOT_ALLOWED
-                .gen_with_stack_by_args(&[column.into(), name.into()]),
-        )),
+        "vec_from_text" => {
+            verify_args(&lower, args)?;
+            computed(AddedOriginSafety::Safe)
+        }
+        // DATE_FORMAT(NOW(), '%Y-%m') and the three longer formats.
+        "date_format" => {
+            verify_args(&lower, args)?;
+            call_of(&args[0], "now")?.ok_or_else(disallowed_args)?;
+            if !matches!(
+                string_value(&args[1]),
+                Some("%Y-%m" | "%Y-%m-%d" | "%Y-%m-%d %H.%i.%s" | "%Y-%m-%d %H:%i:%s")
+            ) {
+                return Err(not_allowed(value_expr_text(&args[1])));
+            }
+            computed(AddedOriginSafety::Safe)
+        }
+        // REPLACE(CONVERT(UPPER(UUID()) USING UTF8MB4), '-', ''), the CONVERT
+        // optional.
+        "replace" => {
+            verify_args(&lower, args)?;
+            let source = match &args[0] {
+                Expr::ConvertUsing { expr, .. } => expr.as_ref(),
+                source => source,
+            };
+            let upper = call_of(source, "upper")?.ok_or_else(disallowed_args)?;
+            call_of(&upper[0], "uuid")?.ok_or_else(disallowed_args)?;
+            computed(AddedOriginSafety::UnsafeSystemFunction)
+        }
+        // UPPER(SUBSTRING_INDEX(USER(), '@', 1)).
+        "upper" => {
+            verify_args(&lower, args)?;
+            let substring = call_of(&args[0], "substring_index")?.ok_or_else(disallowed_args)?;
+            call_of(&substring[0], "user")?.ok_or_else(disallowed_args)?;
+            if string_value(&substring[1]) != Some("@") {
+                return Err(not_allowed(value_expr_text(&substring[1])));
+            }
+            computed(AddedOriginSafety::UnsafeSystemFunction)
+        }
+        // STR_TO_DATE('1980-01-01', '%Y-%m-%d').
+        "str_to_date" => {
+            verify_args(&lower, args)?;
+            if !args.iter().all(Expr::is_value_expr) {
+                return Err(disallowed_args());
+            }
+            computed(AddedOriginSafety::Safe)
+        }
+        _ => Err(not_allowed(name.to_owned())),
     }
+}
+
+/// Go `VerifyArgsWrapper(name, len(args))`.
+fn verify_args(name: &str, args: &[Expr]) -> Result<(), MysqlError> {
+    verify_args_wrapper(name, args.len()).map_err(|error| error.to_mysql_error())
+}
+
+/// The arguments of `expr` when it calls `expected`, in a number the function
+/// takes.
+fn call_of<'a>(expr: &'a Expr, expected: &str) -> Result<Option<&'a [Expr]>, MysqlError> {
+    let Expr::Func { name, args, .. } = expr else {
+        return Ok(None);
+    };
+    if !name.eq_ignore_ascii_case(expected) {
+        return Ok(None);
+    }
+    verify_args(expected, args)?;
+    Ok(Some(args))
+}
+
+/// The fsp written on a DATETIME or TIMESTAMP column's clock, 0 when it is
+/// written bare, must equal the column's own: `DATETIME(3)` refuses the bare
+/// word as it refuses `CURRENT_TIMESTAMP(2)`.
+fn check_clock_fsp(column: &str, args: &[Expr], field_type: &FieldType) -> Result<(), MysqlError> {
+    let written_fsp = match args {
+        [only] => clock_fsp_argument(only).unwrap_or(0),
+        _ => 0,
+    };
+    if matches!(field_type.code(), FieldTypeCode::Timestamp | FieldTypeCode::Datetime)
+        && written_fsp != field_type.decimal()
+    {
+        return Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_INVALID_DEFAULT_VALUE.gen_with_stack_by_args(&[column.into()]),
+        ));
+    }
+    Ok(())
+}
+
+fn clock_default(text: &str, kind: ComputedDefaultKind, expr: &Expr) -> Result<Option<ColumnDefault>, MysqlError> {
+    Ok(Some(ColumnDefault::Computed(Box::new(ComputedDefault {
+        text: text.to_owned(),
+        kind,
+        expr: Ok(build_expression(expr)?),
+        added_origin_safety: AddedOriginSafety::Safe,
+    }))))
 }
 
 /// [`build_expression`] for an expression default, which keeps the rewriter's
@@ -671,7 +494,7 @@ pub fn build_with_current_database(
         _ => clock_marker_call(expr).map(|args| (tidb_ast::Name::new_static("CURRENT_TIMESTAMP"), args)),
     };
     if let Some((name, args)) = call {
-        if let Some(default) = func_call_default(
+        if let Some(default) = get_func_call_default_value(
             column,
             &name,
             args,

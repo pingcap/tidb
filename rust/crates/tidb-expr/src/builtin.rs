@@ -150,7 +150,7 @@ impl<R: ColumnResolver> BuildContext for ResolverBuildContext<'_, R> {
 /// Go `functionClass`.
 pub trait FunctionClass: Sync {
     /// Go `getFunction`: the builtin function over `args`. The argument
-    /// count is verified by the caller (`verify_args_by_count`, Go
+    /// count is verified by the caller (`verify_args_wrapper`, Go
     /// `verifyArgs`).
     fn get_function(
         &self,

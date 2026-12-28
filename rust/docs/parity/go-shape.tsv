@@ -80,7 +80,6 @@ long	tidb-stmtsummary::apply_record_field	213
 long	tidb-stmtsummary::column_factory	332
 long	tidb-stmtsummary::column_value_factory	416
 long	tidb-stmtsummary::serialize_entries	237
-long	tidb-table::func_call_default	318
 long	tidb-table::rewrite_changed_index_entries	180
 long	tidb-table::update_record_staged	240
 long	tidb-unistore-cophandler::execute	299
