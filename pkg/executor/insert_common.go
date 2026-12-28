@@ -1471,7 +1471,8 @@ func (e *InsertValues) removeRow(
 	if ph, ok := handle.(kv.PartitionHandle); ok {
 		err = e.Table.(table.PartitionedTable).GetPartition(ph.PartitionID).RemoveRecord(e.Ctx().GetTableCtx(), txn, ph.Handle, oldRow)
 	} else if pt, ok := e.Table.(table.PartitionedTable); ok && inReplace &&
-		pt.Meta().Partition != nil && pt.Meta().Partition.DDLState == model.StatePublic {
+		pt.Meta().Partition != nil && pt.Meta().Partition.DDLState == model.StatePublic &&
+		pt.Meta().Partition.DDLAction == model.ActionReorganizePartition {
 		// A duplicate found through a local index carries a plain handle. During
 		// partition reorganization the same row exists in both physical
 		// partitions, so route the removal through the partitioned table to remove
