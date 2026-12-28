@@ -78,6 +78,12 @@ func buildMemIndexReader(ctx context.Context, us *UnionScanExec, idxReader *Inde
 		outputOffset = append(outputOffset, col.Index)
 	}
 	if us.desc {
+		// Clone before reversing: kvRanges aliases idxReader.kvRanges and the
+		// distsql request built from it, whose KeyRanges must stay ascending (the
+		// cop server reverses them for desc scans itself, and paging range splits
+		// assume ascending order). Reversing in place would reorder the ranges of
+		// the in-flight request and stall desc paging. See issue 69874.
+		kvRanges = slices.Clone(kvRanges)
 		slices.Reverse(kvRanges)
 	}
 	return &memIndexReader{
@@ -293,6 +299,9 @@ func buildMemTableReader(ctx context.Context, us *UnionScanExec, kvRanges []kv.K
 	cd := NewRowDecoder(us.Ctx(), us.Schema(), us.table.Meta())
 	rd := rowcodec.NewByteDecoder(colInfo, pkColIDs, defVal, us.Ctx().GetSessionVars().Location())
 	if us.desc {
+		// Clone before reversing, as in buildMemIndexReader: kvRanges may be
+		// aliased by the distsql request, whose ranges must stay ascending.
+		kvRanges = slices.Clone(kvRanges)
 		slices.Reverse(kvRanges)
 	}
 	return &memTableReader{

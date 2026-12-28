@@ -4,6 +4,7 @@ go_test(
     name = "issuetest_test",
     timeout = "moderate",
     srcs = [
+        "issue69874_test.go",
         "main_test.go",
         "panicrisk_tier2_test.go",
         "planner_issue_test.go",
@@ -13,11 +14,13 @@ go_test(
     shard_count = 9,
     deps = [
         "//pkg/errno",
+        "//pkg/kv",
         "//pkg/parser",
         "//pkg/planner",
         "//pkg/planner/core/base",
         "//pkg/planner/core/operator/physicalop",
         "//pkg/planner/core/resolve",
+        "//pkg/session",
         "//pkg/session/sessmgr",
         "//pkg/testkit",
         "//pkg/testkit/testdata",
