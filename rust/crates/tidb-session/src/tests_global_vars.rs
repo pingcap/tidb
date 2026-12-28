@@ -656,6 +656,23 @@ fn remaining_optimizer_defaults_match_go() {
     );
 }
 
+/// Go reads `vardef.StatsLoadPseudoTimeout` and `vardef.IgnoreInlistPlanDigest`
+/// when it needs them, so another session's `SET GLOBAL` reaches an open
+/// session's next statement.
+#[test]
+fn global_only_switches_reach_the_other_sessions_next_statement() {
+    let (mut session, mut other, _) = two_sessions_sharing_globals();
+    other.run("SELECT 1").unwrap();
+    for enabled in [false, true] {
+        for name in ["tidb_stats_load_pseudo_timeout", "tidb_ignore_inlist_plan_digest"] {
+            session.run(&format!("SET GLOBAL {name} = {}", u8::from(enabled))).unwrap();
+        }
+        let context = other.statement_context(false);
+        assert_eq!(context.stats_load_pseudo_timeout(), enabled);
+        assert_eq!(context.ignore_inlist_plan_digest(), enabled);
+    }
+}
+
 /// Transcreated from Go `TestTiDBTraceEventSysVar`: a valid JSON GLOBAL
 /// assignment is refused on the classic kernel without starting a recorder.
 /// The X-kernel success branch remains an upstream obligation.
