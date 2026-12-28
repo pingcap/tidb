@@ -1202,11 +1202,11 @@ func (er *expressionRewriter) handleExistSubquery(ctx context.Context, planCtx *
 	hasCorrelatedCols := len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0
 	hasCTE := hasCTEConsumerInSubPlan(np)
 	if b.disableSubQueryPreprocessing || hasCorrelatedCols || hasCTE {
-		// When preprocessing is disabled (a DEFINER view body), an uncorrelated
-		// EXISTS subquery in a JOIN ON condition cannot be folded into a constant
-		// nor turned into an Apply over the whole join: the ON handler rejects a
-		// changed plan. Attach it to the join's right child instead, so the ON
-		// condition can reference the resulting boolean column as an expression.
+		// When preprocessing is disabled, an uncorrelated EXISTS subquery in a
+		// JOIN ON condition cannot be folded into a constant nor turned into an
+		// Apply over the whole join: the ON handler rejects a changed plan.
+		// Attach it to the join's right child instead, so the ON condition can
+		// reference the resulting boolean column as an expression.
 		if planCtx.curClause == onClause && b.disableSubQueryPreprocessing && !hasCorrelatedCols && !hasCTE {
 			if joinPlan := onClauseJoinPlan(planCtx.plan); joinPlan != nil {
 				boolCol, err := b.attachExistsSubqueryToJoinRight(joinPlan, np, v.Not, semiJoinRewrite, noDecorrelate)

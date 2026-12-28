@@ -70,6 +70,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/hack"
 	h "github.com/pingcap/tidb/pkg/util/hint"
@@ -5861,10 +5862,7 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 		// Verify the enclosing statement's privileges before swapping in the
 		// view-body visit slice, so a nested pre-evaluation in an INVOKER view
 		// body cannot run before outer FROM/DML target or the view's own SELECT
-		// privileges are checked. DEFINER view bodies disable subquery
-		// pre-evaluation below and verify their references against the definer,
-		// so they keep the existing invalid-view error semantics and must not
-		// run this caller-side pre-check.
+		// privileges are checked.
 		if err := b.checkSubQueryPrivilege(ctx); err != nil {
 			return nil, err
 		}
@@ -5938,19 +5936,24 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 		b.ctx.GetSessionVars().PlannerSelectBlockAsName.Store(originPlannerSelectBlockAsName)
 	}()
 	nodeW := resolve.NewNodeWWithCtx(selectNode, b.resolveCtx)
-	// A DEFINER view's body is verified against the definer's privileges only
-	// after it is built (see below). Pre-evaluating non-correlated subqueries
-	// during the build would run them before that verification, and if the body
-	// turns out invalid or the caller is denied at statement level, their results
-	// could still be observed through error messages, warnings or timing. Defer
-	// them to execution time for DEFINER views. INVOKER views keep evaluating
-	// with the caller's privileges, checking each subquery before it runs.
-	originDisableSubQueryPreprocessing := b.disableSubQueryPreprocessing
+	// Keep subquery pre-evaluation and constant folding enabled inside DEFINER
+	// views so valid views keep their original plans. Instead, record the view
+	// context so checkSubQueryPrivilege verifies definer and caller privileges
+	// before any body subquery is pre-evaluated. Disabling preprocessing here
+	// turned uncorrelated subqueries into Apply operators and changed semantics
+	// of aggregates, DISTINCT ORDER BY and window functions (#75540).
 	if tableInfo.View.Security == pmodel.SecurityDefiner {
-		b.disableSubQueryPreprocessing = true
+		b.definerViewStack = append(b.definerViewStack, definerViewPrivilegeCtx{
+			definer:        tableInfo.View.Definer,
+			outerVisitInfo: originalVisitInfo,
+			dbName:         dbName.O,
+			tableName:      tableInfo.Name.O,
+		})
+		defer func() {
+			b.definerViewStack = b.definerViewStack[:len(b.definerViewStack)-1]
+		}()
 	}
 	selectLogicalPlan, err := b.Build(ctx, nodeW)
-	b.disableSubQueryPreprocessing = originDisableSubQueryPreprocessing
 	if err != nil {
 		logutil.BgLogger().Error("build plan for view failed", zap.Error(err))
 		if terror.ErrorNotEqual(err, plannererrors.ErrViewRecursive) &&
@@ -5959,14 +5962,23 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 			terror.ErrorNotEqual(err, plannererrors.ErrFieldNotInGroupBy) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrMixOfGroupFuncAndFields) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrViewNoExplain) &&
-			// A subquery denied by the pre-evaluation privilege check reports the
-			// same access-denied error the statement-level check would raise.
+			// A subquery denied by the pre-evaluation privilege check reports
+			// the caller's access-denied error; definer-side failures become
+			// the invalid-view error below.
 			terror.ErrorNotEqual(err, plannererrors.ErrTableaccessDenied) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrSpecificAccessDenied) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrPrivilegeCheckFail) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrDBaccessDenied) &&
+			// Preserve ErrSubqueryMoreThan1Row so INSERT ... ON DUPLICATE KEY UPDATE
+			// can defer it until the duplicate-update branch is executed.
+			terror.ErrorNotEqual(err, exeerrors.ErrSubqueryMoreThan1Row) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrNotSupportedYet) {
 			err = plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
+		}
+		if terror.ErrorEqual(err, exeerrors.ErrSubqueryMoreThan1Row) {
+			if finishErr := b.finishViewVisitInfo(privilege.GetPrivilegeManager(b.ctx), originalVisitInfo, dbName, tableInfo); finishErr != nil {
+				return nil, finishErr
+			}
 		}
 		failpoint.Inject("BuildDataSourceFailed", func() {})
 		return nil, err
@@ -5978,18 +5990,9 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 		!pm.RequestVerification(b.ctx.GetSessionVars().ActiveRoles, dbName.L, tableInfo.Name.L, "", mysql.SelectPriv) {
 		return nil, plannererrors.ErrViewNoExplain
 	}
-	if tableInfo.View.Security == pmodel.SecurityDefiner {
-		if pm != nil {
-			// DEFINER VIEWs always use default roles
-			for _, v := range b.visitInfo {
-				if !pm.RequestVerificationWithUser(v.db, v.table, v.column, v.privilege, tableInfo.View.Definer) {
-					return nil, plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
-				}
-			}
-		}
-		b.visitInfo = b.visitInfo[:0]
+	if err := b.finishViewVisitInfo(pm, originalVisitInfo, dbName, tableInfo); err != nil {
+		return nil, err
 	}
-	b.visitInfo = append(originalVisitInfo, b.visitInfo...)
 
 	if stmtCtx.InExplainStmt {
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ShowViewPriv, dbName.L, tableInfo.Name.L, "", plannererrors.ErrViewNoExplain)
@@ -6000,6 +6003,28 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 	}
 
 	return b.buildProjUponView(ctx, dbName, tableInfo, selectLogicalPlan)
+}
+
+// finishViewVisitInfo verifies and folds back the view body's visitInfo after
+// building the view body. DEFINER body privileges are validated against the
+// definer and removed; INVOKER body privileges remain part of the enclosing
+// statement's checks. It must also run when a deferred error such as 1242 is
+// preserved, because planning may continue after BuildDataSourceFromView
+// returns.
+func (b *PlanBuilder) finishViewVisitInfo(pm privilege.Manager, originalVisitInfo []visitInfo, dbName pmodel.CIStr, tableInfo *model.TableInfo) error {
+	if tableInfo.View.Security == pmodel.SecurityDefiner {
+		if pm != nil {
+			// DEFINER VIEWs always use default roles
+			for _, v := range b.visitInfo {
+				if !pm.RequestVerificationWithUser(v.db, v.table, v.column, v.privilege, tableInfo.View.Definer) {
+					return plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
+				}
+			}
+		}
+		b.visitInfo = b.visitInfo[:0]
+	}
+	b.visitInfo = append(originalVisitInfo, b.visitInfo...)
+	return nil
 }
 
 func (b *PlanBuilder) buildProjUponView(_ context.Context, dbName pmodel.CIStr, tableInfo *model.TableInfo, selectLogicalPlan base.Plan) (base.LogicalPlan, error) {
