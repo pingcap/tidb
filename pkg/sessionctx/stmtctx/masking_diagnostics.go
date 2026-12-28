@@ -70,7 +70,6 @@ var maskingNoDataArgCodes = map[uint16]struct{}{
 	errno.ErrBadDB:                      {},
 	errno.ErrBadField:                   {},
 	errno.ErrBadNull:                    {},
-	errno.ErrDataTooLong:                {},
 }
 
 // maskingTemplateAliases lists, for an error code, the other errors whose
@@ -245,6 +244,18 @@ func keepTxnRetryableMark(te *terror.Error, redacted error) error {
 // te is not a data-carrying error. Redacting its result again changes nothing.
 func redactMaskingDataValues(te *terror.Error) error {
 	tmpl, args := te.MessageTemplate(), te.Args()
+	if te.Code() == errno.ErrDataTooLong {
+		// The same code also reports the actual length of converted data.
+		switch tmpl {
+		case errno.MySQLErrName[errno.ErrDataTooLong].Raw, "Data Too Long, field len %d", "Data Too Long, field len %d, data len ?":
+			return te
+		case "Data Too Long, field len %d, data len %d":
+			if len(args) == 2 {
+				return te.FastGen("Data Too Long, field len %d, data len ?", args[0])
+			}
+		}
+		return te.FastGen("Data too long")
+	}
 	if pos, ok := maskingRedactArgPosByTemplate[tmpl]; ok && len(args) == len(printfVerb.FindAllStringIndex(tmpl, -1)) {
 		kept := make([]any, 0, len(args))
 		for i, arg := range args {

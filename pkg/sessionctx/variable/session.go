@@ -3390,6 +3390,7 @@ func (s *SessionVars) EncodeSessionStates(_ context.Context, sessionStates *sess
 	sessionStates.LastTxnInfo = s.LastTxnInfo
 	if s.LastQueryInfo.StartTS != 0 {
 		sessionStates.LastQueryInfo = &s.LastQueryInfo
+		sessionStates.LastQueryInfoErrorChecked = s.LastQueryInfo.ErrMsg != ""
 	}
 	if s.LastDDLInfo.SeqNum != 0 {
 		sessionStates.LastDDLInfo = &s.LastDDLInfo
@@ -3425,6 +3426,10 @@ func (s *SessionVars) DecodeSessionStates(_ context.Context, sessionStates *sess
 	s.LastTxnInfo = sessionStates.LastTxnInfo
 	if sessionStates.LastQueryInfo != nil {
 		s.LastQueryInfo = *sessionStates.LastQueryInfo
+		if !sessionStates.LastQueryInfoErrorChecked {
+			// Old snapshots may carry values from a statement that read masked columns.
+			s.LastQueryInfo.ErrMsg = ""
+		}
 	}
 	if sessionStates.LastDDLInfo != nil {
 		s.LastDDLInfo = *sessionStates.LastDDLInfo

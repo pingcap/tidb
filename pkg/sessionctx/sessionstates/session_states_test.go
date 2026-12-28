@@ -50,6 +50,25 @@ func TestGrammar(t *testing.T) {
 	tk.MustGetErrCode("set session_states 1", errno.ErrParse)
 }
 
+func TestSessionStatesQueryDiagnostic(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	reader := testkit.NewTestKit(t, store)
+	restored := testkit.NewTestKit(t, store)
+	reader.MustExec(`set session_states '{"query-info":{"start_ts":101,"for_update_ts":102,"ru_consumption":3,"ru_v2_consumption":4,"error":"old diagnostic"}}'`)
+	info := reader.Session().GetSessionVars().LastQueryInfo
+	require.Empty(t, info.ErrMsg)
+	require.Equal(t, uint64(101), info.StartTS)
+	require.Equal(t, uint64(102), info.ForUpdateTS)
+	require.Equal(t, float64(3), info.RUConsumption)
+	require.Equal(t, float64(4), info.RUV2Consumption)
+
+	// Seed the diagnostic as it would be recorded by an executor on the current node.
+	info.ErrMsg = "current diagnostic"
+	reader.Session().GetSessionVars().LastQueryInfo = info
+	showSessionStatesAndSet(t, reader, restored)
+	require.Equal(t, info, restored.Session().GetSessionVars().LastQueryInfo)
+}
+
 func TestUserVars(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

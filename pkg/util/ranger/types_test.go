@@ -96,6 +96,17 @@ func TestRange(t *testing.T) {
 	for _, v := range simpleTests {
 		require.Equal(t, v.str, v.ran.String())
 	}
+	t.Run("redact finite extrema", func(t *testing.T) {
+		for _, high := range []types.Datum{types.NewIntDatum(math.MaxInt64), types.NewUintDatum(math.MaxUint64)} {
+			rangeWithFiniteEnds := ranger.Range{LowVal: []types.Datum{types.NewIntDatum(math.MinInt64)}, HighVal: []types.Datum{high}}
+			require.Equal(t, "[?,?]", rangeWithFiniteEnds.Redact("ON"))
+			require.Equal(t, "[-inf,+inf]", rangeWithFiniteEnds.String())
+			require.Equal(t, fmt.Sprintf("[‹%d›,‹%v›]", int64(math.MinInt64), high.GetValue()), rangeWithFiniteEnds.Redact("MARKER"))
+		}
+		unbounded := ranger.Range{LowVal: []types.Datum{types.MinNotNullDatum()}, HighVal: []types.Datum{types.MaxValueDatum()}}
+		require.Equal(t, "[-inf,+inf]", unbounded.Redact("ON"))
+		require.Equal(t, "[-inf,+inf]", unbounded.Redact("MARKER"))
+	})
 
 	isPointTests := []struct {
 		ran     ranger.Range

@@ -74,6 +74,7 @@ func TestLastQueryInfoRedactsMaskedErrors(t *testing.T) {
 	ctx := context.Background()
 	conversionErr := types.ErrTruncatedWrongVal.GenWithStackByArgs("INTEGER", fixtureValue)
 	annotatedErr := errors.Annotate(table.ErrColumnCantNull.GenWithStackByArgs("c"), fixtureValue)
+	lengthErr := types.ErrDataTooLong.FastGen("Data Too Long, field len %d, data len %d", 5, 17)
 	for _, tc := range []struct {
 		name    string
 		err     error
@@ -84,7 +85,7 @@ func TestLastQueryInfoRedactsMaskedErrors(t *testing.T) {
 		{name: "protected statement", err: conversionErr, wantMsg: redactedConversion, masked: true},
 		{
 			name:    "protected statement with joined errors",
-			err:     errors.Join(errors.Join(conversionErr), annotatedErr, fmt.Errorf("another %s", fixtureValue)),
+			err:     errors.Join(errors.Join(conversionErr), annotatedErr, fmt.Errorf("another %s", fixtureValue), lengthErr),
 			wantMsg: redactedConversion,
 			masked:  true,
 		},
@@ -104,6 +105,12 @@ func TestLastQueryInfoRedactsMaskedErrors(t *testing.T) {
 			if tc.masked {
 				require.Contains(t, vars.LastQueryInfo.ErrMsg, ":1292]")
 				require.NotContains(t, info, fixtureValue)
+			}
+			if tc.name == "protected statement with joined errors" {
+				require.Contains(t, vars.LastQueryInfo.ErrMsg, ":1048]")
+				require.Contains(t, vars.LastQueryInfo.ErrMsg, "the error message is hidden because the statement reads a column masked by a masking policy")
+				require.Contains(t, vars.LastQueryInfo.ErrMsg, ":1406]")
+				require.NotContains(t, vars.LastQueryInfo.ErrMsg, "data len 17")
 			}
 		})
 	}

@@ -88,4 +88,7 @@ type SessionStates struct {
 	ResourceGroupName   string                                                `json:"rs-group,omitempty"`
 	HypoIndexes         map[string]map[string]map[string]*model.HypoIndexInfo `json:"hypo-indexes,omitempty"`
 	HypoTiFlashReplicas map[string]map[string]struct{}                        `json:"hypo-tiflash-replicas,omitempty"`
+
+	// LastQueryInfoErrorChecked marks diagnostic text processed under the current masking rules.
+	LastQueryInfoErrorChecked bool `json:"query-info-error-checked,omitempty"`
 }
