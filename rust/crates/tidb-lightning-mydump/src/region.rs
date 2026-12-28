@@ -329,26 +329,6 @@ fn get_header_column(ctx: &Context, cfg: &DataDivideConfig, path: &str) -> Resul
     Ok((parser.columns().to_vec(), start_offset))
 }
 
-/// Go `mathutil.Divide2Batches`.
-fn divide_2_batches(mut total: i64, batches: i64) -> Vec<i64> {
-    let mut result = Vec::with_capacity(batches.max(0) as usize);
-    if batches <= 0 {
-        return result;
-    }
-    let quotient = total / batches;
-    let mut remainder = total % batches;
-    while total > 0 {
-        let mut size = quotient;
-        if remainder > 0 {
-            size += 1;
-            remainder -= 1;
-        }
-        result.push(size);
-        total -= size;
-    }
-    result
-}
-
 /// Go `SplitLargeCSV`: regions of about `MaxChunkSize`, each ending after a
 /// line terminator.
 pub fn split_large_csv(ctx: &Context, cfg: &DataDivideConfig, data_file: &FileInfo, parallel: bool) -> Result<Regions, String> {
@@ -356,7 +336,7 @@ pub fn split_large_csv(ctx: &Context, cfg: &DataDivideConfig, data_file: &FileIn
     let (header_columns, data_start) = get_header_column(ctx, cfg, &data_file.file_meta.path)?;
     let file_size = data_file.file_meta.file_size;
     let region_cnt = (file_size - data_start + max_region_size - 1) / max_region_size;
-    let mut split_points = divide_2_batches(file_size - data_start, region_cnt);
+    let mut split_points = tidb_mathutil::divide_2_batches(file_size - data_start, region_cnt.max(1));
     split_points.pop();
     for i in 0..split_points.len() {
         if i == 0 {

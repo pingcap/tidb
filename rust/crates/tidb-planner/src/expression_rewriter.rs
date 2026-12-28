@@ -391,6 +391,12 @@ impl std::fmt::Display for RewriteError {
 
 impl std::error::Error for RewriteError {}
 
+impl From<tidb_exprctx::EvalError> for RewriteError {
+    fn from(error: tidb_exprctx::EvalError) -> Self {
+        Self::Eval(error)
+    }
+}
+
 // ***** coreusage/correlated_misc.go *****
 
 pub use tidb_planner_core_operator_logicalop::correlated_misc::{
@@ -676,72 +682,28 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
     }
 
     /// Go `constructBinaryOpFunction(l, r, op)`
-    /// (`expression_rewriter.go:413`), which turns a ROW comparison into the
-    /// scalar chain that implements it.
-    ///
-    /// 1. two scalars: `l op r`;
-    /// 2. mismatched widths: `ErrOperandColumns`;
-    /// 3. `=`/`!=`/`<=>`: the conjunction of the per-position comparisons;
-    /// 4. anything ordered: the lexicographic DNF, whose prefix comparisons
-    ///    are the STRICT form even when the operator is `>=`/`<=` — the only
-    ///    difference `>=` makes is in the last position.
+    /// ([`leave::construct_binary_op_function`]).
     ///
     /// # Errors
     ///
-    /// `ErrOperandColumns` on a width mismatch, or the builder's
-    /// error.
+    /// `ErrOperandColumns` on a width mismatch, or the builder's error.
     pub fn construct_binary_op_function(
         &self,
         l: &Expression,
         r: &Expression,
-        op: &str,
+        op: tidb_ast::BinaryOp,
     ) -> Result<Expression, RewriteError> {
-        let (l_len, r_len) = (get_row_len(l), get_row_len(r));
-        if l_len == 1 && r_len == 1 {
-            return self.new_function(op, tiny(), vec![l.clone(), r.clone()]);
-        }
-        if r_len != l_len {
-            return Err(RewriteError::Eval(tidb_exprctx::EvalError::OperandColumns(
-                l_len,
-            )));
-        }
-        let arg = |expr: &Expression, i: usize| -> Expression {
-            get_func_arg(expr, i)
-                .cloned()
-                .unwrap_or_else(|| expr.clone())
-        };
-        match op {
-            "eq" | "ne" | "nulleq" => {
-                let mut funcs = Vec::with_capacity(l_len);
-                for i in 0..l_len {
-                    funcs.push(self.construct_binary_op_function(&arg(l, i), &arg(r, i), op)?);
-                }
-                Ok(compose_cnf_condition(funcs).expect("l_len >= 2 here"))
-            }
-            _ => {
-                // Go's `larger`: the strict operator the prefix positions use.
-                let strict = match op {
-                    "ge" => "gt",
-                    "le" => "lt",
-                    other => other,
-                };
-                let mut dnf = Vec::with_capacity(l_len);
-                for i in 0..l_len {
-                    // Positions before `i` are equal; position `i` decides.
-                    let decider = if i + 1 == l_len { op } else { strict };
-                    let mut conj = Vec::with_capacity(i + 1);
-                    for j in 0..i {
-                        conj.push(self.new_function("eq", tiny(), vec![arg(l, j), arg(r, j)])?);
-                    }
-                    conj.push(self.new_function(decider, tiny(), vec![arg(l, i), arg(r, i)])?);
-                    dnf.push(compose_cnf_condition(conj).expect("conj is non-empty"));
-                }
-                Ok(compose_dnf_condition(dnf).expect("dnf is non-empty"))
-            }
-        }
+        leave::construct_binary_op_function(
+            l,
+            r,
+            op,
+            &|op, left, right| self.new_function(tidb_expr::scalar_function::binary_op_name(op), tiny(), vec![left, right]),
+            &|conditions, name| {
+                if name == "and" { compose_cnf_condition(conditions) } else { compose_dnf_condition(conditions) }
+                    .expect("a row comparison has at least one pair")
+            },
+        )
     }
-
-    // ***** logical_plan_builder.go: the plan constructors *****
 
     /// Go `PlanBuilder.buildMaxOneRow(p)`
     /// (`logical_plan_builder.go:5754`). Go's comment is kept: the query block
@@ -1072,7 +1034,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 }
             }
         }
-        let condition = self.construct_binary_op_function(&l, &r, "eq")?;
+        let condition = self.construct_binary_op_function(&l, &r, tidb_ast::BinaryOp::Eq)?;
         let as_scalar = self.as_scalar;
         self.build_semi_apply(
             outer,
@@ -1791,7 +1753,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 lhs = set_expr_column_in_operand(lhs);
                 rhs = mark_in_operand_expr(rhs);
             }
-            on_conds.push(self.construct_binary_op_function(&lhs, &rhs, "eq")?);
+            on_conds.push(self.construct_binary_op_function(&lhs, &rhs, tidb_ast::BinaryOp::Eq)?);
         }
         Ok(on_conds)
     }

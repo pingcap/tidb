@@ -23,7 +23,6 @@ code	tidb-dxf-scheduler::on_resuming tidb-dxf-scheduler::on_reverting	108
 code	tidb-dxf-scheduler::on_resuming tidb-dxf-scheduler::on_running	115
 code	tidb-dxf-scheduler::on_reverting tidb-dxf-scheduler::on_running	109
 code	tidb-dxf-scheduler::start_scheduler tidb-dxf-taskexecutor::start_allocated_task_executor	42
-code	tidb-executor-aggfuncs::build_max_min_count_func tidb-executor-aggfuncs::build_max_min_func	124
 code	tidb-executor-join::close tidb-executor-join::close	136
 code	tidb-executor-join::drain_probe_chunk tidb-executor-join::naaj_residual_matches	144
 code	tidb-executor-join::try_to_match_outers tidb-executor-join::try_to_match_outers	105
@@ -46,7 +45,6 @@ code	tidb-kv::first tidb-store-driver-txn::first	43
 code	tidb-logutil-consistency::decode_row_mvcc_data tidb-store-driver-txn::extract_key_exists_err_from_handle	42
 code	tidb-model::decode_add_primary_key_v1 tidb-model::decode_single_add_index_v1	121
 code	tidb-model::decode_v1 tidb-model::decode_v1	109
-code	tidb-model::go_json_merge tidb-model::go_json_merge	179
 code	tidb-mvservice::handle_purge_task_result_inner tidb-mvservice::handle_refresh_task_result_inner	163
 code	tidb-planner-cardinality::column_mask_and_ranges tidb-planner::estimate_int_table_path	41
 code	tidb-planner-core-joinorder::make_inner_join tidb-planner::correlate	41
@@ -405,8 +403,6 @@ name	decode_uint_desc	2
 name	decode_uvarint	3
 name	decode_value	2
 name	decode_varint	2
-name	dedup_stats_objects	2
-name	divide_2_batches	2
 name	duration_nanos	2
 name	elapsed_nanos	2
 name	enable_top_sql	2
@@ -725,7 +721,6 @@ near	tidb-planner-core-rule::range_columns_max_cmp tidb-planner-core-rule::range
 near	tidb-planner-coretestsdk::mock_state_none_column_table tidb-planner-coretestsdk::mock_unsigned_table	104
 near	tidb-planner-costusage::div_cost_ver2 tidb-planner-costusage::mul_cost_ver2	69
 near	tidb-planner-util::build_handle_from_index_row tidb-planner-util::build_partition_handle_from_index_row	74
-near	tidb-planner::check_view_for_found_rows tidb-planner::revalidate_sql_calc_found_rows	88
 near	tidb-planner::index_scan_operator_info tidb-planner::table_scan_operator_info	103	Go's PhysicalIndexScan.OperatorInfo and PhysicalTableScan.OperatorInfo
 near	tidb-protocol::write_logical_payload tidb-protocol::write_packet	80
 near	tidb-ranger::points_2_ranges tidb-ranger::points_2_table_ranges	121

@@ -380,7 +380,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 AdminStmt::Flush(flush) => match &mut flush.target {
                     tidb_ast::FlushStmtType::StatsDelta { objects, .. } => {
                         self.fill_default_db_for_stats_objects(objects)?;
-                        dedup_stats_objects(objects);
+                        tidb_ast::dedup_stats_objects(objects);
                         self.require_select_priv_for_stats_objects(objects);
                     }
                     _ => self.visit_info.push(visit(
@@ -800,7 +800,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if let Stmt::Admin(admin) = &mut statement {
             if let AdminStmt::RefreshStats(refresh) = admin.as_mut() {
                 self.fill_default_db_for_stats_objects(&mut refresh.objects)?;
-                dedup_stats_objects(&mut refresh.objects);
+                refresh.dedup();
                 let restore_admin = self.session_ctx.is_some_and(|session| {
                     session.request_dynamic_verification("RESTORE_ADMIN", false)
                 });
@@ -1864,40 +1864,6 @@ fn sql_bind(op: SqlBindOp) -> Plan {
         op,
         statement: None,
     }))
-}
-
-/// Go `FlushStmt.DedupFlushObjects` / `RefreshStatsStmt.Dedup`: a global
-/// object covers everything, a database covers its tables, and repeats go.
-fn dedup_stats_objects(objects: &mut Vec<tidb_ast::StatsObject>) {
-    if objects
-        .iter()
-        .any(|object| matches!(object, tidb_ast::StatsObject::Global))
-    {
-        *objects = vec![tidb_ast::StatsObject::Global];
-        return;
-    }
-    let databases: Vec<String> = objects
-        .iter()
-        .filter_map(|object| match object {
-            tidb_ast::StatsObject::Database(database) => Some(go_to_lower(database)),
-            _ => None,
-        })
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    objects.retain(|object| {
-        let key = match object {
-            tidb_ast::StatsObject::Global => "*.*".to_owned(),
-            tidb_ast::StatsObject::Database(database) => format!("{}.*", go_to_lower(database)),
-            tidb_ast::StatsObject::Table { database, table } => {
-                let database = go_to_lower(database.as_deref().unwrap_or_default());
-                if databases.contains(&database) {
-                    return false;
-                }
-                format!("{database}.{}", go_to_lower(table))
-            }
-        };
-        seen.insert(key)
-    });
 }
 
 /// Go `VisitInfo4PrivCheck` (`optimizer.go`): the visit infos the privilege

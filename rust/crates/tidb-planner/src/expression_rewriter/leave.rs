@@ -349,7 +349,7 @@ fn in_to_expression(
         let left = &args[0];
         let mut equalities = Vec::with_capacity(args.len() - 1);
         for right in &args[1..] {
-            equalities.push(construct_binary_op_function(left, right, BinaryOp::Eq, resolver)?);
+            equalities.push(compare(left, right, BinaryOp::Eq, resolver)?);
         }
         let call = compose_conditions(equalities, "or", resolver);
         return if not {
@@ -895,26 +895,27 @@ fn wrap_between_arguments(
 /// single values is `op`'s function; rows of one arity compare element by
 /// element. Equality and NULL-safe equality are a CNF, inequality a DNF, and
 /// an ordering the lexicographic DNF whose prefix elements compare strictly.
-fn construct_binary_op_function(
+/// `new_function` builds one comparison, `compose` joins some by AND or OR.
+pub(super) fn construct_binary_op_function<E: From<EvalError>>(
     l: &Expression,
     r: &Expression,
     op: BinaryOp,
-    resolver: &impl ColumnResolver,
-) -> Result<Expression, EvalError> {
+    new_function: &impl Fn(BinaryOp, Expression, Expression) -> Result<Expression, E>,
+    compose: &impl Fn(Vec<Expression>, &str) -> Expression,
+) -> Result<Expression, E> {
     let (l_len, r_len) = (tidb_expr::expr_util::get_row_len(l), tidb_expr::expr_util::get_row_len(r));
     if l_len == 1 && r_len == 1 {
-        return binary_expression(op, l.clone(), r.clone(), resolver);
+        return new_function(op, l.clone(), r.clone());
     } else if r_len != l_len {
-        return Err(EvalError::OperandColumns(l_len));
+        return Err(EvalError::OperandColumns(l_len).into());
     }
-    let pair = |op: BinaryOp, i: usize| -> Result<Expression, EvalError> {
+    let pair = |op: BinaryOp, i: usize| -> Result<Expression, E> {
         let arg = |row| tidb_expr::expr_util::get_func_arg(row, i).expect("a row has its length's arguments");
-        construct_binary_op_function(arg(l), arg(r), op, resolver)
+        construct_binary_op_function(arg(l), arg(r), op, new_function, compose)
     };
     if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::NullEq) {
-        let funcs = (0..l_len).map(|i| pair(op, i)).collect_results()?;
-        let join = if op == BinaryOp::Ne { "or" } else { "and" };
-        return Ok(compose_conditions(funcs, join, resolver));
+        let funcs = (0..l_len).map(|i| pair(op, i)).collect::<Result<_, _>>()?;
+        return Ok(compose(funcs, if op == BinaryOp::Ne { "or" } else { "and" }));
     }
     let mut result_dnf_list = Vec::with_capacity(l_len);
     for i in 0..l_len {
@@ -922,19 +923,26 @@ fn construct_binary_op_function(
         for j in 0..i {
             expr_list.push(pair(BinaryOp::Eq, j)?);
         }
-        let degenerated_op = if i + 1 < l_len {
-            match op {
-                BinaryOp::Ge => BinaryOp::Gt,
-                BinaryOp::Le => BinaryOp::Lt,
-                _ => op,
-            }
-        } else {
-            op
+        let degenerated_op = match op {
+            BinaryOp::Ge if i + 1 < l_len => BinaryOp::Gt,
+            BinaryOp::Le if i + 1 < l_len => BinaryOp::Lt,
+            _ => op,
         };
         expr_list.push(pair(degenerated_op, i)?);
-        result_dnf_list.push(compose_conditions(expr_list, "and", resolver));
+        result_dnf_list.push(compose(expr_list, "and"));
     }
-    Ok(compose_conditions(result_dnf_list, "or", resolver))
+    Ok(compose(result_dnf_list, "or"))
+}
+
+/// [`construct_binary_op_function`] over a rewriter step's own context.
+fn compare(l: &Expression, r: &Expression, op: BinaryOp, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+    construct_binary_op_function(
+        l,
+        r,
+        op,
+        &|op, left, right| binary_expression(op, left, right, resolver),
+        &|conditions, name| compose_conditions(conditions, name, resolver),
+    )
 }
 
 /// Go `ComposeCNFCondition` / `ComposeDNFCondition` over the rewriter's
@@ -1177,7 +1185,7 @@ pub(crate) fn rewrite_leaf(expr: &Expr, resolver: &impl ColumnResolver) -> Resul
                     | BinaryOp::Gt
                     | BinaryOp::Ge
             ) {
-                return construct_binary_op_function(&left, &right, *op, resolver);
+                return compare(&left, &right, *op, resolver);
             } else {
                 check_args_not_multi_column_row([&left, &right])?;
             }
@@ -1651,7 +1659,7 @@ fn pattern_like_or_ilike_to_expression(
         let (charset, collation) = resolver.connection_charset_info();
         let exact = Expression::Constant(string_constant(exact, charset, collation));
         let op = if not { BinaryOp::Ne } else { BinaryOp::Eq };
-        return construct_binary_op_function(&expr, &exact, op, resolver);
+        return compare(&expr, &exact, op, resolver);
     }
     let escape = Expression::Constant(Constant::new(
         Datum::Int(i64::from(escape)),

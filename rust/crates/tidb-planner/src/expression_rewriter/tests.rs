@@ -711,7 +711,7 @@ fn row_equality_becomes_a_conjunction() {
         )
         .expect("row");
     let cond = er
-        .construct_binary_op_function(&l, &r, "eq")
+        .construct_binary_op_function(&l, &r, tidb_ast::BinaryOp::Eq)
         .expect("row eq");
     let items = split_cnf_items(&cond);
     assert_eq!(items.len(), 2);
@@ -742,7 +742,7 @@ fn row_ordering_becomes_a_lexicographic_disjunction() {
         )
         .expect("row");
     let cond = er
-        .construct_binary_op_function(&l, &r, "ge")
+        .construct_binary_op_function(&l, &r, tidb_ast::BinaryOp::Ge)
         .expect("row ge");
     // `(a0,a1) >= (b0,b1)` is `a0 > b0 or (a0 = b0 and a1 >= b1)`: the PREFIX
     // comparison is strict even though the operator is not.
@@ -769,7 +769,7 @@ fn mismatched_row_widths_are_refused() {
         .expect("row");
     let r = Expression::Column(col(3));
     let err = er
-        .construct_binary_op_function(&l, &r, "eq")
+        .construct_binary_op_function(&l, &r, tidb_ast::BinaryOp::Eq)
         .expect_err("width mismatch");
     assert_eq!(
         err,

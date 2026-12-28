@@ -345,9 +345,16 @@ pub fn revalidate_sql_calc_found_rows(
     if !select.calc_found_rows {
         return Ok(());
     }
-    if let Some(UnsupportedCalcFoundRows::Ignore(warning)) =
-        placement.check_select(|| ctx.noop_funcs_mode(), select)?
-    {
+    if let Some(unsupported) = placement.check_select(|| ctx.noop_funcs_mode(), select)? {
+        unsupported.apply(ctx);
+    }
+    Ok(())
+}
+
+impl UnsupportedCalcFoundRows {
+    /// Ignores the statement's SQL_CALC_FOUND_ROWS, with its warning once.
+    pub(crate) fn apply(self, ctx: &tidb_sessionctx::StmtContext) {
+        let Self::Ignore(warning) = self;
         ctx.set_ignore_calc_found_rows();
         if let Some(warning) = warning {
             ctx.append_warning_once_parts(
@@ -356,5 +363,4 @@ pub fn revalidate_sql_calc_found_rows(
             );
         }
     }
-    Ok(())
 }

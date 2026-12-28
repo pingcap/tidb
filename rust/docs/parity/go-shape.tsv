@@ -117,9 +117,7 @@ twice	constructbinaryopfunction	2
 twice	constructmpptasks	2
 twice	createmaskingpolicywithinfo	2
 twice	createsessionmanager	2
-twice	dedupstatsobjects	2
 twice	dial	2
-twice	divide2batches	2
 twice	dumpplanreplayerinfo	2
 twice	establishmppconns	2
 twice	execbinaryparam	2

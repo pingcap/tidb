@@ -614,25 +614,6 @@ fn column_string(column: &tidb_expr::column::Column) -> String {
     }
 }
 
-/// Go `ExplainPartitionBy` with the source normalized-column behavior.
-pub fn explain_partition_by(partition_by: &[SortItem], normalized: bool) -> String {
-    if partition_by.is_empty() {
-        return String::new();
-    }
-    let columns = partition_by
-        .iter()
-        .map(|item| {
-            if normalized {
-                tidb_expr::expr_util::column_explain_info_normalized(&item.col)
-            } else {
-                column_string(&item.col)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("partition by {columns}")
-}
-
 /// Go `ExplainColumnList`.
 pub fn explain_column_list(ctx: &dyn tidb_exprctx::Columns, columns: &[MppPartitionColumn]) -> Vec<u8> {
     columns

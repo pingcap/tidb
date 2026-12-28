@@ -15,7 +15,7 @@
 //! Go `pkg/executor/aggfuncs/builder.go`: the `AggFunc` an aggregate
 //! descriptor runs as, chosen by its name, mode and argument eval type.
 
-use tidb_datatype::{EvalType, FieldTypeCode};
+use tidb_datatype::{EvalType, FieldType, FieldTypeCode};
 use tidb_expr::expression::Expression;
 use tidb_expression_aggregation::AggFuncDesc;
 use tidb_expression_aggregation::AggFunctionMode;
@@ -317,7 +317,32 @@ fn build_first_row(agg_func_desc: &AggFuncDesc, ordinal: usize) -> Option<Box<dy
     Some(Box::new(FirstRow { base, kind }))
 }
 
-/// Go `buildMaxMin`.
+/// The type a MAX or MIN over `field_type` compares by: `buildMaxMin` and
+/// `buildMaxMinCount`'s type switch.
+fn max_min_kind(field_type: &FieldType) -> Option<MaxMinKind> {
+    let eval_type = match field_type.code() {
+        FieldTypeCode::Enum => return Some(MaxMinKind::Enum),
+        FieldTypeCode::Set => return Some(MaxMinKind::Set),
+        FieldTypeCode::Bit => EvalType::String,
+        _ => field_type.eval_type(),
+    };
+    Some(match eval_type {
+        EvalType::Int if field_type.is_unsigned() => MaxMinKind::Uint,
+        EvalType::Int => MaxMinKind::Int,
+        EvalType::Real => match field_type.code() {
+            FieldTypeCode::Float => MaxMinKind::Float32,
+            FieldTypeCode::Double => MaxMinKind::Float64,
+            _ => return None,
+        },
+        EvalType::Decimal => MaxMinKind::Decimal,
+        EvalType::String => MaxMinKind::String,
+        EvalType::Datetime | EvalType::Timestamp => MaxMinKind::Time,
+        EvalType::Duration => MaxMinKind::Duration,
+        EvalType::Json => MaxMinKind::JSON,
+        EvalType::VectorFloat32 => MaxMinKind::VectorFloat32,
+    })
+}
+
 /// Go master `buildMaxMinCount`: typed by the ARGUMENT (the result is a
 /// count), compared under the argument's collation.
 fn build_max_min_count(agg_func_desc: &AggFuncDesc, ordinal: usize, is_max: bool) -> Option<Box<dyn AggFunc>> {
@@ -334,76 +359,30 @@ fn build_max_min_count_func(agg_func_desc: &AggFuncDesc, ordinal: usize, is_max:
         && agg_func_desc.base.args.len() > 1)
         .then_some(if is_max { "max_count" } else { "min_count" });
     let base = base_agg_func(agg_func_desc, ordinal);
-    let field_type = base.args.first()?.static_type()?.clone();
-    let mut eval_type = field_type.eval_type();
-    if field_type.code() == FieldTypeCode::Bit {
-        eval_type = EvalType::String;
-    }
-    let kind = match field_type.code() {
-        FieldTypeCode::Enum => crate::func_max_min::MaxMinKind::Enum,
-        FieldTypeCode::Set => crate::func_max_min::MaxMinKind::Set,
-        _ => match eval_type {
-            EvalType::Int if field_type.is_unsigned() => crate::func_max_min::MaxMinKind::Uint,
-            EvalType::Int => crate::func_max_min::MaxMinKind::Int,
-            EvalType::Real => match field_type.code() {
-                FieldTypeCode::Float => crate::func_max_min::MaxMinKind::Float32,
-                FieldTypeCode::Double => crate::func_max_min::MaxMinKind::Float64,
-                _ => return None,
-            },
-            EvalType::Decimal => crate::func_max_min::MaxMinKind::Decimal,
-            EvalType::String => crate::func_max_min::MaxMinKind::String,
-            EvalType::Datetime | EvalType::Timestamp => crate::func_max_min::MaxMinKind::Time,
-            EvalType::Duration => crate::func_max_min::MaxMinKind::Duration,
-            EvalType::Json => crate::func_max_min::MaxMinKind::JSON,
-            EvalType::VectorFloat32 => crate::func_max_min::MaxMinKind::VectorFloat32,
-            #[allow(unreachable_patterns)]
-            _ => return None,
-        },
-    };
+    let field_type = base.args.first()?.static_type()?;
+    let kind = max_min_kind(field_type)?;
     // Go `collate.GetCollator(argTp.GetCollate())`.
     let collation =
         tidb_charset::Collation::from_name(field_type.collation_name()).unwrap_or(tidb_charset::Collation::DEFAULT);
     Some(crate::func_max_min_count::MaxMinCount {
-        inner: crate::func_max_min::MaxMin { base, is_max, kind, collation },
+        inner: MaxMin { base, is_max, kind, collation },
         unsupported_row_based_final,
     })
 }
 
+/// Go `buildMaxMin`.
 fn build_max_min(agg_func_desc: &AggFuncDesc, ordinal: usize, is_max: bool) -> Option<Box<dyn AggFunc>> {
     build_max_min_func(agg_func_desc, ordinal, is_max).map(|func| Box::new(func) as Box<dyn AggFunc>)
 }
 
+/// [`build_max_min`]'s concrete function.
 fn build_max_min_func(agg_func_desc: &AggFuncDesc, ordinal: usize, is_max: bool) -> Option<MaxMin> {
-    let base = base_agg_func(agg_func_desc, ordinal);
-    let field_type = &agg_func_desc.base.ret_type;
-    let mut eval_type = field_type.eval_type();
-    if field_type.code() == FieldTypeCode::Bit {
-        eval_type = EvalType::String;
-    }
     if agg_func_desc.mode == AggFunctionMode::Dedup {
         return None;
     }
-    let kind = match field_type.code() {
-        FieldTypeCode::Enum => MaxMinKind::Enum,
-        FieldTypeCode::Set => MaxMinKind::Set,
-        _ => match eval_type {
-            EvalType::Int if field_type.is_unsigned() => MaxMinKind::Uint,
-            EvalType::Int => MaxMinKind::Int,
-            EvalType::Real => match field_type.code() {
-                FieldTypeCode::Float => MaxMinKind::Float32,
-                FieldTypeCode::Double => MaxMinKind::Float64,
-                _ => return None,
-            },
-            EvalType::Decimal => MaxMinKind::Decimal,
-            EvalType::String => MaxMinKind::String,
-            EvalType::Datetime | EvalType::Timestamp => MaxMinKind::Time,
-            EvalType::Duration => MaxMinKind::Duration,
-            EvalType::Json => MaxMinKind::JSON,
-            EvalType::VectorFloat32 => MaxMinKind::VectorFloat32,
-            #[allow(unreachable_patterns)]
-            _ => return None,
-        },
-    };
+    let base = base_agg_func(agg_func_desc, ordinal);
+    let field_type = &agg_func_desc.base.ret_type;
+    let kind = max_min_kind(field_type)?;
     // Go: a string compares under `args[0].GetType().GetCollate()`, an enum
     // or set under `collate.GetCollator(RetTp.GetCollate())`.
     let collation = if kind == MaxMinKind::String {

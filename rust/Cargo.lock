@@ -10969,6 +10969,7 @@ dependencies = [
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
+ "tidb-mathutil",
  "tidb-memory",
  "tidb-objstore",
  "tidb-sqlkiller",

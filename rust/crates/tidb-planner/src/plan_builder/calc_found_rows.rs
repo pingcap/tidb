@@ -26,7 +26,6 @@ use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 
 use super::{PlanBuilder, TableSource};
-use crate::calc_found_rows::UnsupportedCalcFoundRows;
 
 impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// Go `shouldCalcFoundRows`: whether this SELECT builds a count branch.
@@ -127,16 +126,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if ctx.ignore_calc_found_rows() {
             return Ok(());
         }
-        if let Some(UnsupportedCalcFoundRows::Ignore(warning)) =
-            crate::calc_found_rows::check_found_rows_view(ctx.noop_funcs_mode(), view)?
-        {
-            ctx.set_ignore_calc_found_rows();
-            if let Some(warning) = warning {
-                ctx.append_warning_once_parts(
-                    tidb_expr::expression_errors::ERR_FUNCTIONS_NOOP_IMPL.code().value() as u16,
-                    warning.message(),
-                );
-            }
+        if let Some(unsupported) = crate::calc_found_rows::check_found_rows_view(ctx.noop_funcs_mode(), view)? {
+            unsupported.apply(ctx);
         }
         Ok(())
     }
