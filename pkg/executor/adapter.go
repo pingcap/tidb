@@ -2032,7 +2032,7 @@ func (a *ExecStmt) recordLastQueryInfo(err error, statementRUTotal float64) {
 			RUV2Consumption: statementRUTotal,
 		}
 		if err != nil {
-			sessVars.LastQueryInfo.ErrMsg = err.Error()
+			sessVars.LastQueryInfo.ErrMsg = sessVars.StmtCtx.RedactExecError(err).Error()
 		}
 	}
 }
