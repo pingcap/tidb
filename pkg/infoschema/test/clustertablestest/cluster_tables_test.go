@@ -1317,6 +1317,26 @@ func TestCreateBindingFromHistory(t *testing.T) {
 			},
 			hint: "/*+ ignore_index(t, a) */",
 		},
+		// Set operations: the statement summary gives them no statement type of their own.
+		{
+			sqls: []string{
+				"select %s a from t1 where a = 1 union select a from t2 where a = 2",
+				"select %s a from test.t1 where a = 1 union select a from t2 where a = 2",
+			},
+			hint: "/*+ ignore_index(t1, a) */",
+		},
+		{
+			sqls: []string{"select %s id from t1 where a = 1 except select id from t2 where a = 2"},
+			hint: "/*+ ignore_index(t1, a) */",
+		},
+		{
+			sqls: []string{"(select %s a from t1 where a = 1) intersect (select a from t2 where a = 2) order by a limit 3"},
+			hint: "/*+ ignore_index(t1, a) */",
+		},
+		{
+			sqls: []string{"with c as (select a from t2 where a = 2) select %s a from t1 where a = 1 union all select a from c"},
+			hint: "/*+ ignore_index(t1, a) */",
+		},
 	}
 
 	for _, testCase := range testCases {

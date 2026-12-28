@@ -1116,8 +1116,16 @@ func fetchRecordFromClusterStmtSummary(sctx base.PlanContext, planDigest string)
 	for _, row := range rows {
 		user := row.GetString(3)
 		stmtType := row.GetString(0)
-		if user != "" && (stmtType == "Select" || stmtType == "Delete" || stmtType == "Update" || stmtType == "Insert" || stmtType == "Replace") {
-			// Empty auth users means that it is an internal queries.
+		// Empty auth users means that it is an internal queries.
+		if user == "" {
+			continue
+		}
+		supported := stmtType == "Select" || stmtType == "Delete" || stmtType == "Update" || stmtType == "Insert" || stmtType == "Replace"
+		if !supported {
+			// The statement summary has no type of its own for UNION, INTERSECT and EXCEPT.
+			supported = isSetOprQuery(row.GetString(5), row.GetString(6), row.GetString(7))
+		}
+		if supported {
 			schema = row.GetString(1)
 			query = row.GetString(5)
 			planHint = row.GetString(8)
@@ -1134,6 +1142,16 @@ func fetchRecordFromClusterStmtSummary(sctx base.PlanContext, planDigest string)
 		}
 	}
 	return
+}
+
+// isSetOprQuery reports whether the SQL text is a set operation: UNION, INTERSECT or EXCEPT.
+func isSetOprQuery(query, charset, collation string) bool {
+	stmt, err := parser.New().ParseOneStmt(query, charset, collation)
+	if err != nil {
+		return false
+	}
+	_, ok := stmt.(*ast.SetOprStmt)
+	return ok
 }
 
 func collectStrOrUserVarList(ctx base.PlanContext, list []*ast.StringOrUserVar) ([]string, error) {

@@ -97,6 +97,11 @@ func GenHintsFromPhysicalPlan(p base.Plan) []*ast.TableOptimizerHint {
 }
 
 func genHintsFromSingle(p base.PhysicalPlan, nodeType h.NodeType, storeType kv.StoreType, res []*ast.TableOptimizerHint) []*ast.TableOptimizerHint {
+	if p.QueryBlockOffset() < 0 {
+		// The operator belongs to no query block, for example the aggregation that removes the
+		// duplicates of a UNION. A hint cannot name it.
+		return res
+	}
 	qbName, err := h.GenerateQBName(nodeType, p.QueryBlockOffset())
 	if err != nil {
 		return res

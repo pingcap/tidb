@@ -108,14 +108,22 @@ func GenerateBindingSQL(stmtNode ast.StmtNode, planHint string, defaultDB string
 		// Remove possible `explain` prefix.
 		bindSQL = bindSQL[updateIdx:]
 		return strings.Replace(bindSQL, "UPDATE", fmt.Sprintf("UPDATE /*+ %s*/", planHint), 1)
-	case *ast.SelectStmt:
+	case *ast.SelectStmt, *ast.SetOprStmt:
+		// For a set operation the hints go into its first SELECT: they name their query blocks.
 		var selectIdx int
-		if n.With != nil {
+		var with *ast.WithClause
+		switch x := n.(type) {
+		case *ast.SelectStmt:
+			with = x.With
+		case *ast.SetOprStmt:
+			with = x.With
+		}
+		if with != nil {
 			var withSb strings.Builder
 			withIdx := strings.Index(bindSQL, "WITH")
 			restoreCtx := format.NewRestoreCtx(format.RestoreStringSingleQuotes|format.RestoreSpacesAroundBinaryOperation|format.RestoreStringWithoutCharset|format.RestoreNameBackQuotes, &withSb)
 			restoreCtx.DefaultDB = defaultDB
-			if err := n.With.Restore(restoreCtx); err != nil {
+			if err := with.Restore(restoreCtx); err != nil {
 				bindingLogger().Debug("restore SQL failed", zap.Error(err))
 				return ""
 			}
@@ -123,9 +131,12 @@ func GenerateBindingSQL(stmtNode ast.StmtNode, planHint string, defaultDB string
 			tmp := strings.Replace(bindSQL[withEnd:], "SELECT", fmt.Sprintf("SELECT /*+ %s*/", planHint), 1)
 			return strings.Join([]string{bindSQL[withIdx:withEnd], tmp}, "")
 		}
-		selectIdx = strings.Index(bindSQL, "SELECT")
-		// Remove possible `explain` prefix.
-		bindSQL = bindSQL[selectIdx:]
+		if _, isSetOpr := n.(*ast.SetOprStmt); !isSetOpr {
+			// Remove possible `explain` prefix. A set operation is kept whole: it may start
+			// with the parenthesis of its first SELECT.
+			selectIdx = strings.Index(bindSQL, "SELECT")
+			bindSQL = bindSQL[selectIdx:]
+		}
 		return strings.Replace(bindSQL, "SELECT", fmt.Sprintf("SELECT /*+ %s*/", planHint), 1)
 	case *ast.InsertStmt:
 		insertIdx := int(0)
