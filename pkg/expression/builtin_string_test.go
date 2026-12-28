@@ -521,6 +521,74 @@ func TestRepeat(t *testing.T) {
 	}
 }
 
+func TestRepeatSpaceUnsignedCount(t *testing.T) {
+	for _, funcName := range []string{ast.Repeat, ast.Space} {
+		for _, tc := range []struct {
+			name   string
+			count  any
+			isNull bool
+		}{
+			{"signed-negative", int64(-1), false},
+			{"signed-zero", int64(0), false},
+			{"unsigned-zero", uint64(0), false},
+			{"signed-max", int64(1<<63 - 1), true},
+			{"unsigned-signed-max", uint64(1<<63 - 1), true},
+			{"unsigned-high-bit", uint64(1 << 63), true},
+			{"unsigned-max", ^uint64(0), true},
+		} {
+			t.Run(funcName+"/"+tc.name, func(t *testing.T) {
+				ctx := createContext(t)
+				countTp := types.NewFieldType(mysql.TypeLonglong)
+				if _, unsigned := tc.count.(uint64); unsigned {
+					countTp.AddFlag(mysql.UnsignedFlag)
+				}
+				countArg := &Column{Index: 0, RetType: countTp}
+				args := []Expression{countArg}
+				if funcName == ast.Repeat {
+					args = append(datumsToConstants(types.MakeDatums("ab")), countArg)
+				}
+				f, err := funcs[funcName].getFunction(ctx, args)
+				require.NoError(t, err)
+				input := chunk.NewChunkWithCapacity([]*types.FieldType{countTp}, 1)
+				countDatum := types.NewDatum(tc.count)
+				input.AppendDatum(0, &countDatum)
+				sc := ctx.GetSessionVars().StmtCtx
+				checkWarnings := func(t *testing.T) {
+					t.Helper()
+					warnings := sc.GetWarnings()
+					if tc.isNull {
+						require.Len(t, warnings, 1)
+						require.True(t, terror.ErrorEqual(errWarnAllowedPacketOverflowed, warnings[0].Err))
+					} else {
+						require.Empty(t, warnings)
+					}
+				}
+				t.Run("scalar", func(t *testing.T) {
+					sc.SetWarnings(nil)
+					got, err := evalBuiltinFunc(f, ctx, input.GetRow(0))
+					require.NoError(t, err)
+					require.Equal(t, tc.isNull, got.IsNull())
+					if !tc.isNull {
+						require.Empty(t, got.GetString())
+					}
+					checkWarnings(t)
+				})
+				t.Run("vectorized", func(t *testing.T) {
+					sc.SetWarnings(nil)
+					result := chunk.NewColumn(f.getRetTp(), 1)
+					require.True(t, f.isChildrenVectorized())
+					require.NoError(t, f.vecEvalString(ctx, input, result))
+					require.Equal(t, tc.isNull, result.IsNull(0))
+					if !tc.isNull {
+						require.Empty(t, result.GetString(0))
+					}
+					checkWarnings(t)
+				})
+			})
+		}
+	}
+}
+
 func TestRepeatSig(t *testing.T) {
 	ctx := createContext(t)
 	colTypes := []*types.FieldType{
