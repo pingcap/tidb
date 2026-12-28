@@ -47,7 +47,6 @@ type PhysicalMergeJoin struct {
 	Desc bool
 }
 
-// GetMergeJoin convert the logical join to physical merge join based on the physical property.
 // mergeJoinUnsupported reports whether merge join cannot run a join with these keys.
 func mergeJoinUnsupported(leftJoinKeys, rightJoinKeys []*expression.Column, hasNullEQ bool) bool {
 	// EnumType/SetType Unsupported: merge join conflicts with index order.
@@ -74,6 +73,7 @@ func MergeJoinUnsupported(p *logicalop.LogicalJoin) bool {
 	return mergeJoinUnsupported(leftJoinKeys, rightJoinKeys, hasNullEQ)
 }
 
+// GetMergeJoin convert the logical join to physical merge join based on the physical property.
 func GetMergeJoin(p *logicalop.LogicalJoin, prop *property.PhysicalProperty, schema *expression.Schema, statsInfo *property.StatsInfo, leftStatsInfo *property.StatsInfo, rightStatsInfo *property.StatsInfo) []base.PhysicalPlan {
 	joins := make([]base.PhysicalPlan, 0, len(p.LeftProperties)+1)
 	// The LeftProperties caches all the possible properties that are provided by its children.
