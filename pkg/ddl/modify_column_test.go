@@ -28,6 +28,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/ddl/serverstate"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -2322,6 +2323,45 @@ func TestModifyColumnCheckQuotedIdentifiers(t *testing.T) {
 		tk.MustQuery("select `c``int` from `t``int`").Check(testkit.Rows("42"))
 		tk.MustExec("admin check table `t``int`")
 	})
+}
+
+func TestRenameColumnDuringUpgrade(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	syncer := dom.DDL().StateSyncer()
+	normal := serverstate.NewStateInfo(serverstate.StateNormalRunning)
+	tk.MustExec("create table mysql.t_rename_upgrade (a int)")
+	t.Cleanup(func() {
+		err := syncer.UpdateGlobalState(context.Background(), normal)
+		tk.MustExec("drop table if exists mysql.t_rename_upgrade")
+		require.NoError(t, err)
+	})
+
+	var submitted atomic.Pointer[model.ModifyColumnType]
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+		if job.Type != model.ActionModifyColumn || job.TableName != "t_rename_upgrade" {
+			return
+		}
+		args, err := model.GetModifyColumnArgs(job)
+		if err != nil {
+			t.Errorf("decode modify column args: %v", err)
+			return
+		}
+		modifyType := args.ModifyColumnType
+		submitted.CompareAndSwap(nil, &modifyType)
+	})
+
+	require.NoError(t, syncer.UpdateGlobalState(t.Context(), serverstate.NewStateInfo(serverstate.StateUpgrading)))
+	tk.MustExec("alter table mysql.t_rename_upgrade rename column a to b")
+	got := submitted.Swap(nil)
+	require.NotNil(t, got)
+	require.Equal(t, model.ModifyTypeNone, *got)
+
+	require.NoError(t, syncer.UpdateGlobalState(t.Context(), normal))
+	tk.MustExec("alter table mysql.t_rename_upgrade rename column b to a")
+	got = submitted.Load()
+	require.NotNil(t, got)
+	require.Equal(t, model.ModifyTypeRenameOnly, *got)
 }
 
 func TestRenameColumnRollbackFinishedArgs(t *testing.T) {

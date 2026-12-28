@@ -38,6 +38,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/ddl/resourcegroup"
+	"github.com/pingcap/tidb/pkg/ddl/serverstate"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/errctx"
@@ -217,8 +218,9 @@ type ExecutorForTest interface {
 
 // all fields are shared with ddl now.
 type executor struct {
-	sessPool    *sess.Pool
-	statsHandle *handle.Handle
+	serverStateSyncer serverstate.Syncer
+	sessPool          *sess.Pool
+	statsHandle       *handle.Handle
 
 	// startMode stores the start mode of the ddl executor, it's used to indicate
 	// whether the executor is responsible for auto ID rebase.
@@ -4117,9 +4119,16 @@ func (e *executor) renameColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Contex
 		return err
 	}
 
+	modifyType := model.ModifyTypeRenameOnly
+	if e.serverStateSyncer != nil && e.serverStateSyncer.IsUpgradingState() {
+		// Older DDL owners do not recognize ModifyTypeRenameOnly and would route it
+		// to the reorg path; submit ModifyTypeNone while rolling upgrades can still
+		// run system-DB DDLs on an older owner.
+		modifyType = model.ModifyTypeNone
+	}
 	args := &model.ModifyColumnArgs{
 		Column:           newCol,
-		ModifyColumnType: model.ModifyTypeRenameOnly,
+		ModifyColumnType: modifyType,
 		OldColumnName:    oldColName,
 		Position:         spec.Position,
 	}

@@ -39,7 +39,8 @@ validation, storage/index classification, execution-time restrictions, and
 - Post-precheck resolution: `pkg/ddl/modify_column_change.go:resolveModifyColumnTypeAfterPrecheck`
 - Fast-path predicate: `pkg/ddl/modify_column_change.go:isMetaOnlyChange` (strong check: “no reorg no matter what data is”)
 
-`RENAME COLUMN` sets `ModifyTypeRenameOnly` at submission. In `onModifyColumn`, the worker checks the column ID and applies the new name to a clone of the current column definition.
+`RENAME COLUMN` normally submits `ModifyTypeRenameOnly`. In `onModifyColumn`, the worker checks the column ID and applies the new name to a clone of the current column definition.
+When the executor observes an upgrade in progress, it submits `ModifyTypeNone` so older DDL owners can still process system database jobs. The owner then resolves the modify type during execution.
 
 For `MODIFY COLUMN` and `CHANGE COLUMN`, submission calls `analyzeModifyColumn` and initial execution calls
 `resolveModifyColumnType`, each using its own metadata snapshot. Conversion
