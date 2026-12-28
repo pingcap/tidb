@@ -1199,6 +1199,7 @@ impl<'s> ClusterServerSession<'s> {
             // result columns.
             self.session.in_no_delay_executor = true;
             let error = self.lifecycle().abort_txn_of_lazy_uniqueness_check(error);
+            self.node.txn.record_finish_stmt(false, true);
             return Err(redact(error));
         }
         // Go `runStmt` counts the statement in the transaction it leaves the
@@ -1207,6 +1208,7 @@ impl<'s> ClusterServerSession<'s> {
         self.session.count_txn_statement(
             matches!(control, Some(TransactionControl::Begin { .. })) || self.node.txn.explicit().is_none(),
         );
+        self.node.txn.record_finish_stmt(false, false);
         match control {
             Some(TransactionControl::Commit) => {
                 // Go `allowInReadOnlyMode` (`CommitStmt` case): reject a

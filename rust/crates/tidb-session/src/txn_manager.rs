@@ -359,6 +359,20 @@ impl TxnManager {
         &mut self.events
     }
 
+    /// Go `finishStmt`'s `StmtCommit`, or `StmtRollback` for a failed
+    /// statement, of a valid transaction: a read-only statement has neither.
+    pub(crate) fn record_finish_stmt(&mut self, read_only: bool, failed: bool) {
+        let valid = self.current().and_then(|txn| txn.start_ts_if_active()).is_some();
+        if read_only || !valid {
+            return;
+        }
+        if failed {
+            self.events.on_stmt_rollback();
+        } else {
+            self.events.on_stmt_commit();
+        }
+    }
+
     /// Go `txnManager`'s slow transaction log events.
     #[cfg(test)]
     pub(crate) fn events(&self) -> &TxnEvents {

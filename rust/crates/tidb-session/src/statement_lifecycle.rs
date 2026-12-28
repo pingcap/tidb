@@ -1272,10 +1272,7 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         if let Some(error) = finish_stmt_error(self.session) {
             return Err(error);
         }
-        // Go `finishStmt`: `StmtCommit` of a valid transaction.
-        if self.txn.current().and_then(|txn| txn.start_ts_if_active()).is_some() {
-            self.txn.events_mut().on_stmt_commit();
-        }
+        self.txn.record_finish_stmt(self.session.stmt_is_read_only(), false);
         if self.rollback_txn_after_stmt() {
             return Ok(());
         }
@@ -1297,10 +1294,7 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
     fn rollback_failed_statement(&mut self, committing: bool, savepoint: BufferCheckpoint) {
         // Go `autoCommitAfterStmt`: a statement that failed outside a
         // transaction is rolled back under `session.RollbackTxn`.
-        // Go `finishStmt`: `StmtRollback` of a valid transaction.
-        if self.txn.current().and_then(|txn| txn.start_ts_if_active()).is_some() {
-            self.txn.events_mut().on_stmt_rollback();
-        }
+        self.txn.record_finish_stmt(self.session.stmt_is_read_only(), true);
         if self.rollback_txn_after_stmt() {
             return;
         }
