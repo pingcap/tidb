@@ -334,7 +334,7 @@ func optimizeNoCache(ctx context.Context, sctx sessionctx.Context, node *resolve
 				sessVars.StmtCtx.AddSetVarHintRestore(name, oldV)
 			}
 
-			plan, curNames, _, err := optimize(ctx, pctx, node, is)
+			plan, curNames, _, err := optimizeRelaxingOrderIndexHint(ctx, pctx, node, is)
 			if err != nil {
 				sessVars.StmtCtx.AppendWarning(errors.Errorf("binding %s failed: %v", binding.BindSQL, err))
 			}
@@ -371,7 +371,7 @@ func optimizeNoCache(ctx context.Context, sctx sessionctx.Context, node *resolve
 	// No plan found from the bindings, or the bindings are ignored.
 	if bestPlan == nil {
 		sessVars.StmtCtx.StmtHints = originStmtHints
-		bestPlan, names, _, err = optimize(ctx, pctx, node, is)
+		bestPlan, names, _, err = optimizeRelaxingOrderIndexHint(ctx, pctx, node, is)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -782,6 +782,30 @@ var alternativeRounds = [...]alternativeRound{
 			return func() { sv.IsolationReadEngines = saved }
 		},
 	},
+}
+
+// optimizeRelaxingOrderIndexHint optimizes the statement. An ORDER_INDEX hint only allows the
+// hinted index scan where an operator above asks for its order, so a statement in which no
+// operator can use that order has no plan at all. Such a statement is planned again with
+// ORDER_INDEX acting as USE_INDEX, and a warning tells the user that the order was not kept.
+func optimizeRelaxingOrderIndexHint(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW, is infoschema.InfoSchema) (base.Plan, types.NameSlice, float64, error) {
+	stmtCtx := sctx.GetSessionVars().StmtCtx
+	stmtCtx.HasForcedKeepOrderHint, stmtCtx.RelaxForcedKeepOrder = false, false
+	warnings := stmtCtx.GetWarnings()
+	plan, names, cost, err := optimize(ctx, sctx, node, is)
+	if err == nil || !stmtCtx.HasForcedKeepOrderHint || !plannererrors.ErrInternal.Equal(err) {
+		return plan, names, cost, err
+	}
+	stmtCtx.RelaxForcedKeepOrder = true
+	defer func() { stmtCtx.RelaxForcedKeepOrder = false }()
+	stmtCtx.SetWarnings(warnings)
+	relaxedPlan, relaxedNames, relaxedCost, relaxedErr := optimize(ctx, sctx, node, is)
+	if relaxedErr != nil {
+		// The hint is not the reason, report the first error.
+		return plan, names, cost, err
+	}
+	stmtCtx.AppendWarning(errors.NewNoStackError("The ORDER_INDEX hint is applied as USE_INDEX because no plan can use the order of the index"))
+	return relaxedPlan, relaxedNames, relaxedCost, nil
 }
 
 func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW, is infoschema.InfoSchema) (base.Plan, types.NameSlice, float64, error) {
