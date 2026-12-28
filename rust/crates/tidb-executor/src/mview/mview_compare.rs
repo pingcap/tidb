@@ -585,7 +585,7 @@ pub trait MviewCompareExec: MvSession {
             let current = pair.current.unwrap_or(&null_row);
             let recomputed = pair.recomputed.unwrap_or(&null_row);
             let payload_changed = payload.iter().any(|&offset| {
-                crate::driver::mview_delta_apply::values_differ(&current[offset], &recomputed[offset])
+                values_differ(&current[offset], &recomputed[offset])
             });
             let Some(diff_type) = classify_compare_materialized_view_row_diff(
                 matches!(current.get(marker), None | Some(Datum::Null)),
@@ -659,3 +659,18 @@ pub trait MviewCompareExec: MvSession {
 }
 
 impl<T: MvSession> MviewCompareExec for T {}
+
+/// Go master `MarkTouchedRowsByColumn` for one row: whether the current and
+/// recomputed values differ -- NULL-aware, strings compared by bytes (the
+/// binary collator), numbers by value, decimals by `Compare`.
+fn values_differ(old: &Datum, new: &Datum) -> bool {
+    match (old, new) {
+        (Datum::Null, Datum::Null) => false,
+        (Datum::Null, _) | (_, Datum::Null) => true,
+        (Datum::Decimal(old), Datum::Decimal(new)) => old.cmp(new) != std::cmp::Ordering::Equal,
+        (Datum::String(old), Datum::String(new)) => old.bytes() != new.bytes(),
+        (Datum::Bytes(old), Datum::Bytes(new)) => old != new,
+        (Datum::Int(old), Datum::UInt(new)) | (Datum::UInt(new), Datum::Int(old)) => *old as u64 != *new,
+        (old, new) => old != new,
+    }
+}

@@ -1741,7 +1741,7 @@ pub struct JoinExec<C: Columns> {
     /// `MemTracker.UnbindActionFromHardLimit(e.RowContainer.ActionSpill())`.
     registered_action: Option<ArcAction>,
     /// Whether the build side reached disk, latched when the build finishes
-    /// (see [`JoinExec::build_table`]).
+    /// (see [`JoinExec::fetch_and_build_hash_table`]).
     build_spilled: bool,
     /// What the build side wrote to spill files, latched with the flag above.
     spilled_bytes: i64,
@@ -3176,7 +3176,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
     /// output row, because an empty `req` is the caller's EOF signal and a
     /// probe chunk whose rows all miss (an inner join) produces none.
     fn next_hashed(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
-        self.build_table()?;
+        self.fetch_and_build_hash_table()?;
         if self.can_parallelize_exact_int_probe() {
             return self.next_parallel_exact_int_hashed(req);
         }
@@ -4335,23 +4335,15 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         })
     }
 
-    /// Materializes and indexes the chosen build side, once per `open()`.
-    ///
-    /// Go `BuildWorkerV1.BuildHashTableForList`, in its order: hang the
-    /// container's trackers off this operator's, register the spill action on
-    /// the SESSION tracker when `tidb_enable_tmp_storage_on_oom` allows it,
-    /// then feed the child's chunks in.
-    fn build_table(&mut self) -> Result<(), ExecError> {
+    /// Go `HashJoinV1Exec.fetchAndBuildHashTable`: materializes and indexes
+    /// the chosen build side, once per `open()`, before any probe.
+    fn fetch_and_build_hash_table(&mut self) -> Result<(), ExecError> {
         if self.hash.is_some() {
             return Ok(());
         }
         let build_is_left = self.hash_build_is_left();
         let track_matches = self.hash_builds_preserved_side();
-        let build_types: Vec<FieldType> = if build_is_left {
-            self.left_types.clone()
-        } else {
-            self.right_types.clone()
-        };
+        let build_types = if build_is_left { self.left_types.clone() } else { self.right_types.clone() };
         let mut table = BuildTable::new(
             &build_types,
             self.meta.max_chunk_size(),
@@ -4368,138 +4360,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 ) && self.residual_conditions.is_empty()
                     && self.na_keys.is_empty()),
         );
-        // Go `BuildHashTableForList`: the row container's trackers attach
-        // under the join's and take `LabelForBuildSideResult`.
-        table.mem_tracker().attach_to(&self.tracker);
-        table.mem_tracker().set_label(tidb_memory::LABEL_FOR_BUILD_SIDE_RESULT);
-        table.disk_tracker().attach_to(&self.disk_tracker);
-        table.disk_tracker().set_label(tidb_memory::LABEL_FOR_BUILD_SIDE_RESULT);
-        // Go: `if vardef.EnableTmpStorageOnOOM.Load() { ...
-        // MemTracker.FallbackOldAndSetNewAction(actionSpill) }`. With the
-        // variable OFF no spill action exists, so an overrun goes straight to
-        // the cancellation that was already registered -- errno 8175, which
-        // is exactly what this executor did before spilling existed.
-        if self.memory.tmp_storage_on_oom() {
-            // Go `testRowContainerSpill` takes `ActionSpillForTest` and waits
-            // for its asynchronous spill; this spill is synchronous, so the
-            // action is the same.
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testRowContainerSpill", |_| {});
-            let action: ArcAction = table.action_spill();
-            self.memory
-                .session_tracker()
-                .fallback_old_and_set_new_action(Arc::clone(&action));
-            self.registered_action = Some(action);
-        }
-        let build: &mut dyn Executor = if build_is_left {
-            self.left.as_deref_mut()
-        } else {
-            self.right.as_deref_mut()
-        }
-        .ok_or_else(|| ExecError::internal("hash join has no build child"))?;
-        // Go's `updateEQCond` never lets both lists hold real entries at
-        // once: NA keys only ever get built when `EqualConditions` is empty.
-        let na_mode = !self.na_keys.is_empty();
-        let indexing_keys: &[EquiKey] = if na_mode { &self.na_keys } else { &self.keys };
-        // Go `fetchBuildSideRows`: each chunk is allocated at `nextChunkCap`,
-        // which starts at `InitChunkSize` and grows to the rows a full chunk
-        // returned.
-        let max_chunk_size = self.meta.max_chunk_size();
-        let mut next_chunk_cap = self.meta.init_cap().max(1);
-        let mut injected = Ok(());
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue30289", |value| {
-            if value.bool() {
-                injected = Err(ExecError::internal("issue30289 build return error"));
-            }
-        });
-        injected?;
-        let mut stop = false;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue42662_1", |value| {
-            if value.bool() {
-                if self.memory.session_tracker().session_id.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-                    // consume 170MB memory, this sql should be tracked into MemoryTop1Tracker
-                    let _ = self.tracker.consume(170 * 1024 * 1024);
-                }
-                stop = true;
-            }
-        });
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
-            if value.bool() {
-                tidb_goruntime::proc::sleep(std::time::Duration::from_secs(2));
-            }
-        });
-        while !stop {
-            crate::issue59377_intest()?;
-            crate::trigger_intest(2)?;
-            let chunk_cap = next_chunk_cap.min(max_chunk_size);
-            let mut chunk =
-                self.meta
-                    .new_chunk_with_capacity(build.ret_field_types(), chunk_cap, max_chunk_size);
-            let mut fetched = build.next(&mut chunk);
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
-                if value.bool() {
-                    fetched = Err(ExecError::internal("issue51998 build return error"));
-                }
-            });
-            fetched?;
-            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/errorFetchBuildSideRowsMockOOMPanic");
-            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
-            let rows = chunk.num_rows();
-            if rows == 0 {
-                break;
-            }
-            if rows >= chunk_cap && next_chunk_cap < max_chunk_size {
-                next_chunk_cap = (next_chunk_cap * 2).max(rows).min(max_chunk_size);
-            }
-            // Go `buildHashTableForList` with `UseOuterToBuild`: each build
-            // chunk's `bitmap.NewConcurrentBitmap(chk.NumRows())`, its
-            // `BytesConsumed` charged to the join's tracker before the put.
-            if track_matches {
-                let bytes = go_concurrent_bitmap_bytes(chunk.num_rows());
-                self.tracker.consume(bytes)?;
-                self.matched_status_bytes += bytes;
-            }
-            // The container's own tracker accounts the chunk as it lands,
-            // which is Go's accounting for this side; the spill action fires
-            // from that consume. `check` right after is what turns a
-            // still-exceeding budget -- the action's FALLBACK, the
-            // cancellation -- into the statement's error.
-            if !self.outer_filter.is_empty() && self.filter_is_left == build_is_left {
-                let selected = (0..chunk.num_rows())
-                    .map(|index| {
-                        crate::joiner::eval_bool(
-                            &self.ctx,
-                            &self.outer_filter,
-                            chunk.get_row(index),
-                        )
-                        .map(|result| result.0)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                let put = table.put_chunk_selected(
-                    chunk,
-                    indexing_keys,
-                    &build_types,
-                    build_is_left,
-                    &selected,
-                    na_mode,
-                );
-                // Go `BuildHashTableForList`.
-                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
-                put.map_err(build_error)?;
-            } else {
-                let put = table.put_chunk_selected(
-                    chunk,
-                    indexing_keys,
-                    &build_types,
-                    build_is_left,
-                    &[],
-                    na_mode,
-                );
-                // Go `BuildHashTableForList`.
-                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
-                put.map_err(build_error)?;
-            }
-            self.memory.check().map_err(ExecError::from)?;
-        }
+        self.build_hash_table_for_list(&mut table, &build_types, build_is_left, track_matches)?;
         let probe: &dyn Executor = if build_is_left {
             self.right_exec()
         } else {
@@ -4516,25 +4377,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         let parallel_exact_int_enabled = table.exact_int_is_unique();
         let build_buf = Chunk::new_chunk_with_capacity(&build_types, 1);
         let unmatched_build_scan = track_matches.then(|| table.first_ptr()).flatten();
-        // Go `wait4BuildSide` (`hash_join_base.go:119-121`) with the v2
-        // `canSkipProbeIfHashTableIsEmpty` rule (`hash_join_v2.go:763-775`;
-        // v1 passes `Inner || Semi`, `hash_join_v1.go:242`): an empty,
-        // unspilled build side has nothing an inner join, a semi join
-        // probing the build, or an outer join preserving the build could
-        // ever emit, so the probe child is never read at all.
-        let skip_probe = table.first_ptr().is_none()
-            && !self.build_spilled
-            && match self.kind {
-                JoinKind::Inner => true,
-                JoinKind::Semi => !build_is_left,
-                JoinKind::Left | JoinKind::Right => self.hash_builds_preserved_side(),
-                // Go master: the probe side of a full outer join is preserved
-                // too.
-                JoinKind::AntiSemi
-                | JoinKind::LeftOuterSemi
-                | JoinKind::AntiLeftOuterSemi
-                | JoinKind::Full => false,
-            };
+        let skip_probe = self.wait4_build_side(&table, build_is_left);
         self.parallel_probe = None;
         self.hash = Some(HashState {
             table: Arc::new(table),
@@ -4557,6 +4400,93 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             parallel_build_buf_rows: 0,
         });
         Ok(())
+    }
+
+    /// Go `BuildWorkerV1.BuildHashTableForList`: hang the container's
+    /// trackers off this operator's, register the spill action on the
+    /// SESSION tracker when `tidb_enable_tmp_storage_on_oom` allows it, then
+    /// file the build side's chunks.
+    fn build_hash_table_for_list(
+        &mut self,
+        table: &mut BuildTable,
+        build_types: &[FieldType],
+        build_is_left: bool,
+        track_matches: bool,
+    ) -> Result<(), ExecError> {
+        table.mem_tracker().attach_to(&self.tracker);
+        table.mem_tracker().set_label(tidb_memory::LABEL_FOR_BUILD_SIDE_RESULT);
+        table.disk_tracker().attach_to(&self.disk_tracker);
+        table.disk_tracker().set_label(tidb_memory::LABEL_FOR_BUILD_SIDE_RESULT);
+        // With the variable OFF no spill action exists, so an overrun goes
+        // straight to the cancellation that was already registered -- errno
+        // 8175.
+        if self.memory.tmp_storage_on_oom() {
+            // Go `testRowContainerSpill` takes `ActionSpillForTest` and waits
+            // for its asynchronous spill; this spill is synchronous, so the
+            // action is the same.
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testRowContainerSpill", |_| {});
+            let action: ArcAction = table.action_spill();
+            self.memory
+                .session_tracker()
+                .fallback_old_and_set_new_action(Arc::clone(&action));
+            self.registered_action = Some(action);
+        }
+        // Go's `updateEQCond` never lets both lists hold real entries at
+        // once: NA keys only ever get built when `EqualConditions` is empty.
+        let na_mode = !self.na_keys.is_empty();
+        let indexing_keys: &[EquiKey] = if na_mode { &self.na_keys } else { &self.keys };
+        let build_filter: &[Expression] =
+            if self.filter_is_left == build_is_left { &self.outer_filter } else { &[] };
+        let build = if build_is_left { self.left.as_deref_mut() } else { self.right.as_deref_mut() }
+            .ok_or_else(|| ExecError::internal("hash join has no build child"))?;
+        fetch_build_side_rows(build, &self.meta, &self.memory, &self.tracker, |chunk| {
+            // Go `UseOuterToBuild`: each build chunk's
+            // `bitmap.NewConcurrentBitmap(chk.NumRows())`, its `BytesConsumed`
+            // charged to the join's tracker before the put.
+            if track_matches {
+                let bytes = go_concurrent_bitmap_bytes(chunk.num_rows());
+                self.tracker.consume(bytes)?;
+                self.matched_status_bytes += bytes;
+            }
+            let selected = if build_filter.is_empty() {
+                Vec::new()
+            } else {
+                (0..chunk.num_rows())
+                    .map(|index| {
+                        crate::joiner::eval_bool(&self.ctx, build_filter, chunk.get_row(index)).map(|result| result.0)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            // The container's own tracker accounts the chunk as it lands,
+            // which is Go's accounting for this side; the spill action fires
+            // from that consume.
+            let put = table.put_chunk_selected(chunk, indexing_keys, build_types, build_is_left, &selected, na_mode);
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+            put.map_err(build_error)?;
+            // What turns a still-exceeding budget -- the action's FALLBACK,
+            // the cancellation -- into the statement's error.
+            self.memory.check().map_err(ExecError::from)
+        })
+    }
+
+    /// Go `wait4BuildSide` with the v2 `canSkipProbeIfHashTableIsEmpty` rule
+    /// (v1 passes `Inner || Semi`): an empty, unspilled build side has
+    /// nothing an inner join, a semi join probing the build, or an outer join
+    /// preserving the build could ever emit, so the probe child is never
+    /// read at all.
+    fn wait4_build_side(&self, table: &BuildTable, build_is_left: bool) -> bool {
+        table.first_ptr().is_none()
+            && !self.build_spilled
+            && match self.kind {
+                JoinKind::Inner => true,
+                JoinKind::Semi => !build_is_left,
+                JoinKind::Left | JoinKind::Right => self.hash_builds_preserved_side(),
+                // The probe side of a full outer join is preserved too.
+                JoinKind::AntiSemi
+                | JoinKind::LeftOuterSemi
+                | JoinKind::AntiLeftOuterSemi
+                | JoinKind::Full => false,
+            }
     }
 
     /// Pulls the next probe chunk when the current one is spent.
@@ -5698,6 +5628,68 @@ fn key_error(error: KeyError) -> ExecError {
 /// Indexing one build chunk failed: either the key error above, or the spill
 /// file rejecting the write (Go returns the `RowContainer.Add` error to the
 /// build worker, which fails the statement).
+/// Go `buildWorkerBase.fetchBuildSideRows`: hands every chunk of the build
+/// side to `put`. A chunk is allocated at `nextChunkCap`, which starts at
+/// `InitChunkSize` and grows to the rows a full chunk returned.
+fn fetch_build_side_rows(
+    build_side_exec: &mut dyn Executor,
+    meta: &ExecutorMeta,
+    memory: &StatementMemory,
+    tracker: &Arc<Tracker>,
+    mut put: impl FnMut(Chunk) -> Result<(), ExecError>,
+) -> Result<(), ExecError> {
+    let mut injected = Ok(());
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue30289", |value| {
+        if value.bool() {
+            injected = Err(ExecError::internal("issue30289 build return error"));
+        }
+    });
+    injected?;
+    let mut stop = false;
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue42662_1", |value| {
+        if value.bool() {
+            if memory.session_tracker().session_id.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                // consume 170MB memory, this sql should be tracked into MemoryTop1Tracker
+                let _ = tracker.consume(170 * 1024 * 1024);
+            }
+            stop = true;
+        }
+    });
+    if stop {
+        return Ok(());
+    }
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
+        if value.bool() {
+            tidb_goruntime::proc::sleep(std::time::Duration::from_secs(2));
+        }
+    });
+    let max_chunk_size = meta.max_chunk_size();
+    let mut next_chunk_cap = meta.init_cap().max(1);
+    loop {
+        crate::issue59377_intest()?;
+        crate::trigger_intest(2)?;
+        let chunk_cap = next_chunk_cap.min(max_chunk_size);
+        let mut chunk = meta.new_chunk_with_capacity(build_side_exec.ret_field_types(), chunk_cap, max_chunk_size);
+        let mut fetched = build_side_exec.next(&mut chunk);
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
+            if value.bool() {
+                fetched = Err(ExecError::internal("issue51998 build return error"));
+            }
+        });
+        fetched?;
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/errorFetchBuildSideRowsMockOOMPanic");
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+        let rows = chunk.num_rows();
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows >= chunk_cap && next_chunk_cap < max_chunk_size {
+            next_chunk_cap = (next_chunk_cap * 2).max(rows).min(max_chunk_size);
+        }
+        put(chunk)?;
+    }
+}
+
 fn build_error(error: BuildError) -> ExecError {
     match error {
         BuildError::Key(error) => key_error(error),

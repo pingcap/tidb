@@ -58,7 +58,11 @@ impl<'a> MViewRowCaster<'a> {
         let mut changed = false;
         for (i, dirty) in touched.iter_mut().enumerate().filter(|(_, dirty)| **dirty) {
             new_row[i] = self.cast(std::mem::take(&mut new_row[i]), &self.cols[i])?;
-            *dirty = super::mview_delta_apply::values_differ(&old_row[i], &new_row[i]);
+            // Go `val.Compare(typeCtx, &oldRow[i], collate.GetBinaryCollator())`.
+            *dirty = new_row[i]
+                .compare(&old_row[i], tidb_charset::Collation::Binary)
+                .map_err(|error| DriverError::Exec(crate::ExecError::internal(error.to_string())))?
+                .is_ne();
             changed |= *dirty;
         }
         Ok(changed)

@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/ddl/backfilling.go`'s result of one backfill batch.
+//! Go `pkg/ddl/backfilling.go`'s scan and result of one backfill batch.
+
+use tidb_kv::Key;
+use tidb_table::tables::KvTableError;
 
 /// What one reorganization batch did (Go `backfillTaskContext`).
 #[derive(Debug, Default)]
@@ -73,4 +76,51 @@ impl SlowIteration {
         log_slow_operations(opr_end_time - self.opr_start_time, self.slow_msg, 0);
         self.opr_start_time = opr_end_time;
     }
+}
+
+/// Go `iterateSnapshotKeys` as every worker's `fetchRowColVals` calls it: at
+/// most `batch_cnt` records of `[start, end)`, each with its key and what
+/// `read` makes of it, and the batch whose next key (`getNextKey`) and end
+/// they decide.
+///
+/// # Errors
+/// A failed read of the store, or of a record by `read`.
+pub(crate) fn iterate_snapshot_keys<R>(
+    store: &dyn tidb_kv::storage::TableStorage,
+    start: &[u8],
+    end: &[u8],
+    batch_cnt: usize,
+    slow_msg: &'static str,
+    mut read: impl FnMut(&[u8], &[u8]) -> Result<R, KvTableError>,
+) -> Result<(Vec<(Vec<u8>, R)>, ReorgBatch), KvTableError> {
+    let mut records: Vec<(Vec<u8>, R)> = Vec::new();
+    let mut batch = ReorgBatch::default();
+    let mut slow = SlowIteration::start(slow_msg);
+    let mut iter = store.iter(Some(&Key::from(start)), Some(&Key::from(end)))?;
+    loop {
+        if !iter.valid() {
+            batch.done = true;
+            break;
+        }
+        slow.next();
+        if records.len() >= batch_cnt {
+            break;
+        }
+        let key = iter.key().as_bytes().to_vec();
+        if key.as_slice() >= end {
+            batch.done = true;
+            break;
+        }
+        batch.read_bytes += (key.len() + iter.value().len()) as u64;
+        let record = read(&key, iter.value())?;
+        records.push((key, record));
+        iter.next()?;
+    }
+    iter.close();
+    batch.done |= records.is_empty();
+    batch.next_key = match records.last() {
+        Some((key, _)) if !batch.done => Key::from(key.as_slice()).next().into_bytes(),
+        _ => end.to_vec(),
+    };
+    Ok((records, batch))
 }

@@ -154,7 +154,7 @@ fn explain_complete_delta_apply(tables: &[&TableInfo], mv: &TableInfo) -> Vec<Ve
     };
     let ctx = mview_test_context()
         .with_txn_store(Box::new(tidb_store_driver_txn::cluster_storage_test_util::empty_mock_store()));
-    super::mview_delta_apply::optimize_mview_complete_delta_apply(&mut plan, &is, "test", &ctx).unwrap();
+    super::mview_complete_delta_apply::optimize_mview_complete_delta_apply(&mut plan, &is, "test", &ctx).unwrap();
     let rows = crate::explain_mview_complete_delta_apply(&plan, &is, &ctx, ExplainFormat::Brief).unwrap();
     rows.iter().map(|row| row_cells(row)).collect()
 }
@@ -403,7 +403,7 @@ fn build_complete_delta_apply(tables: &[&TableInfo], mv: &TableInfo, ctx: &crate
         diff,
         root: None,
     };
-    super::mview_delta_apply::optimize_mview_complete_delta_apply(&mut plan, &is, "test", ctx).unwrap();
+    super::mview_complete_delta_apply::optimize_mview_complete_delta_apply(&mut plan, &is, "test", ctx).unwrap();
     let physical = plan.root.clone().expect("the optimizer plans the source");
     let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = &physical else {
         panic!("not an MViewCompleteDeltaApply root");

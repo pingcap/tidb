@@ -76,6 +76,8 @@ pub struct IndexReaderExecutor {
     index_plan: PhysicalPlan,
     /// Go `getPhysicalPlanIDs(e.plans)`.
     plan_ids: Arc<[isize]>,
+    /// Go `table`'s metadata.
+    table_info: tidb_model::GoShared<tidb_model::TableInfo>,
     /// Go `physicalTableID`, or the pruned partitions' ids (Go
     /// `partitions`), ascending.
     table_ids: Vec<i64>,
@@ -147,37 +149,53 @@ impl IndexReaderExecutor {
             _ => false,
         }
     }
-    /// Go `buildIndexReader` for a `kv.TiKV` reader: `buildNoRangeIndexReader`,
-    /// then, for a dynamically pruned partitioned table, its partitions -- a
-    /// `TableDualExec` when none survive.
+
+    /// Go `buildIndexReader` for a `kv.TiKV` reader: a dynamically pruned
+    /// partitioned table reads its pruned partitions -- a `TableDualExec`
+    /// when none survive -- and a global index the table itself, keeping its
+    /// entries of those partitions (`partitionIDMap`).
     ///
     /// # Errors
     /// A reader without an index scan, a store without a client, or a
     /// failed partition pruning.
-    pub fn build(
+    pub fn build_index_reader(
         meta: ExecutorMeta,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
         v: &PhysicalIndexReader,
     ) -> Result<Box<dyn Executor>, ExecError> {
-        let dual = meta.clone();
-        Ok(match Self::build_no_range(meta, ctx, is, v)? {
-            Some(reader) => Box::new(reader),
-            None => Box::new(crate::table_dual::TableDualExec::new(dual, 0)),
-        })
+        let mut ret = Self::build_no_range_index_reader(meta, ctx, is, v)?;
+        let table_info = ret.table_info.clone();
+        let table_info = table_info.read();
+        if ctx.static_partition_prune()
+            || table_info.get_partition_info().is_none()
+            // Go `is.IsPartitionTable()`: the union rewriting is done.
+            || ret.table_ids[0] != table_info.id
+        {
+            return Ok(Box::new(ret));
+        }
+        let pids = get_partition_ids_after_pruning(is, &table_info, v.plan_part_info.as_deref(), ctx)?;
+        if table_info.indices.iter_deref().any(|index| index.read().id == ret.index_id && index.read().global) {
+            ret.partition_id_map = pids.into_iter().collect();
+        } else if pids.is_empty() {
+            return Ok(Box::new(crate::table_dual::TableDualExec::new(ret.meta, 0)));
+        } else {
+            ret.table_ids = pids;
+        }
+        Ok(Box::new(ret))
     }
 
-    /// Go `buildNoRangeIndexReader` and `buildIndexReader`'s partition
-    /// pruning: the reader, or `None` when no partition survives.
+    /// Go `buildNoRangeIndexReader`: the reader before its caller prunes
+    /// partitions.
     ///
     /// # Errors
-    /// As [`Self::build`].
-    pub(crate) fn build_no_range(
+    /// As [`Self::build_index_reader`].
+    pub(crate) fn build_no_range_index_reader(
         meta: ExecutorMeta,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
         v: &PhysicalIndexReader,
-    ) -> Result<Option<Self>, ExecError> {
+    ) -> Result<Self, ExecError> {
         let index_plan = v
             .index_plan
             .as_ref()
@@ -195,27 +213,7 @@ impl IndexReaderExecutor {
         let table = is
             .physical_kv_table_by_id(scan.physical_table_id)
             .ok_or_else(|| ExecError::Internal("the index reader's table is absent from the catalog".into()))?;
-        let table_info = table.read_meta();
-        let global = table_info
-            .indices
-            .iter_deref()
-            .find(|index| index.read().id == scan.index_id)
-            .is_some_and(|index| index.read().global);
-        let mut table_ids = vec![scan.physical_table_id];
-        let mut partition_id_map = std::collections::BTreeSet::new();
-        // Go `buildIndexReader`: a dynamically pruned partitioned table reads
-        // its pruned partitions; a global index reads the table itself and
-        // keeps its entries of the pruned partitions (`partitionIDMap`).
-        if !ctx.static_partition_prune() && scan.physical_table_id == table_info.id && table_info.get_partition_info().is_some() {
-            let pids = get_partition_ids_after_pruning(is, &table_info, v.plan_part_info.as_deref(), ctx)?;
-            if global {
-                partition_id_map = pids.into_iter().collect();
-            } else if pids.is_empty() {
-                return Ok(None);
-            } else {
-                table_ids = pids;
-            }
-        }
+        let table_info = table.meta();
         // Go `buildNoRangeIndexReader`: `dagReq.OutputOffsets` are the output
         // columns' `Index`, which `PhysicalIndexReader.ResolveIndices` set --
         // through `ResolveIndicesByVirtualExpr` for a generated column the
@@ -249,13 +247,15 @@ impl IndexReaderExecutor {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(Self {
+        let dummy = table_info.read().temp_table_type != tidb_model::TempTableType::NONE;
+        Ok(Self {
             meta,
             ctx: ctx.clone(),
             client,
             index_plan: index_plan.clone(),
             plan_ids: plans.iter().map(|plan| plan.id() as isize).collect(),
-            table_ids,
+            table_info,
+            table_ids: vec![scan.physical_table_id],
             index_id: scan.index_id,
             ranges: scan.ranges.to_vec(),
             group_by_col_idxs: scan.group_by_col_idxs.clone(),
@@ -274,13 +274,13 @@ impl IndexReaderExecutor {
             ),
             result: None,
             mem_tracker: None,
-            partition_id_map,
+            partition_id_map: std::collections::BTreeSet::new(),
             part_range_map: None,
             kv_ranges: Vec::new(),
             // Go: a temporary table's reader is a dummy; its rows are the
             // union scan's.
-            dummy: table_info.temp_table_type != tidb_model::TempTableType::NONE,
-        }))
+            dummy,
+        })
     }
 
     /// Go `IndexReaderExecutor.open(ctx, kvRanges)` over the key ranges its
@@ -374,24 +374,18 @@ impl IndexReaderExecutor {
     }
 
     /// Go `buildIndexReaderForIndexJoin` over a dynamically pruned
-    /// partitioned table: the task's partitions (`None` keeps the reader's,
-    /// a global index's table), ranges and per-partition ranges
-    /// (`partRangeMap`), then `exec.Open`.
+    /// partitioned table: the task's ranges and partitions, then `exec.Open`.
     ///
     /// # Errors
     /// As [`Executor::open`].
-    pub(crate) fn open_for_index_join(
-        &mut self,
-        partitions: Option<Vec<i64>>,
-        ranges: Vec<tidb_ranger::types::Range>,
-        part_range_map: Option<std::collections::HashMap<i64, Vec<tidb_ranger::types::Range>>>,
-    ) -> Result<(), ExecError> {
-        if let Some(partitions) = partitions {
-            self.table_ids = partitions;
+    pub(crate) fn open_for_index_join(&mut self, result: crate::builder::IndexJoinPartitionRanges) -> Result<(), ExecError> {
+        match result.partitions {
+            crate::builder::IndexJoinPartitions::Global(partition_id_map) => self.partition_id_map = partition_id_map,
+            crate::builder::IndexJoinPartitions::Pruned(partitions) => self.table_ids = partitions,
         }
-        self.ranges = ranges;
+        self.ranges = result.ranges;
         self.range_rebuild = None;
-        self.part_range_map = part_range_map;
+        self.part_range_map = result.range_map;
         self.open()
     }
 

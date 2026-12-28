@@ -59,7 +59,7 @@ pub use dml::update_table_meta_builds;
 pub(crate) use tidb_planner::from_scope as from;
 mod multi_dml;
 pub(crate) mod mview_cast;
-pub mod mview_delta_apply;
+pub mod mview_complete_delta_apply;
 pub mod mview_delta_merge;
 pub(crate) mod mview_delta_merge_agg_builder;
 pub(crate) use multi_dml::{multi_dml_explain_plan, MultiDmlRef};
@@ -561,7 +561,7 @@ pub fn optimize_refresh_implement(
             mview_delta_merge::optimize_mview_delta_merge(merge, catalog, current_db, ctx, retained_upper_tso, &snapshot)
         }
         tidb_planner::common_plans::Plan::MViewCompleteDeltaApply(apply) => {
-            mview_delta_apply::optimize_mview_complete_delta_apply(apply, catalog, current_db, ctx)
+            mview_complete_delta_apply::optimize_mview_complete_delta_apply(apply, catalog, current_db, ctx)
         }
         _ => Ok(()),
     }
@@ -912,11 +912,22 @@ impl<'a> DmlSourceCursor<'a> {
         Ok(cursor)
     }
 
+    /// Go `exec.Next(ctx, child, chk)`: whether the source had another chunk,
+    /// now in [`Self::chunk`].
+    pub(crate) fn next(&mut self) -> Result<bool, DriverError> {
+        next_executor(self.exec.as_mut(), &mut self.chunk, &self.memory)?;
+        Ok(self.chunk.num_rows() != 0)
+    }
+
+    /// The chunk the last [`Self::next`] read.
+    pub(crate) fn chunk(&self) -> &tidb_chunk::chunk::Chunk {
+        &self.chunk
+    }
+
     /// The next chunk's rows and the chunk's `MemoryUsage`, or `None` once
     /// the source is drained.
     pub(crate) fn next_chunk(&mut self) -> Result<Option<(Vec<Vec<Datum>>, i64)>, DriverError> {
-        next_executor(self.exec.as_mut(), &mut self.chunk, &self.memory)?;
-        if self.chunk.num_rows() == 0 {
+        if !self.next()? {
             return Ok(None);
         }
         let rows = (0..self.chunk.num_rows())

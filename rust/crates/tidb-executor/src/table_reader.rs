@@ -456,35 +456,48 @@ impl TableReaderExecutor {
     /// # Errors
     /// A reader without exactly one table scan, a store without a client,
     /// or a failed partition pruning.
-    pub fn build(
+    pub fn build_table_reader(
         meta: ExecutorMeta,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
         v: &PhysicalTableReader,
     ) -> Result<Box<dyn Executor>, ExecError> {
-        let dual = meta.clone();
-        let Some(reader) = Self::build_no_range(meta, ctx, is, v)? else {
-            return Ok(Box::new(crate::table_dual::TableDualExec::new(dual, 0)));
-        };
-        Ok(Box::new(reader.with_scan_grouped_ranges()))
+        let mut ret = Self::build_no_range_table_reader(meta, ctx, is, v)?.with_scan_grouped_ranges();
+        if !ctx.static_partition_prune() {
+            let table = ret.scanned_table_info()?;
+            let table = table.read();
+            // Go `ts.IsPartition()`: a statically pruned scan reads its partition.
+            if ret.physical_table_id == table.id && table.get_partition_info().is_some() {
+                let mut pids =
+                    crate::index_reader::get_partition_ids_after_pruning(is, &table, v.plan_part_info.as_deref(), ctx)?;
+                if pids.is_empty() {
+                    return Ok(Box::new(crate::table_dual::TableDualExec::new(ret.meta, 0)));
+                }
+                // Sort the partition is necessary to make the final
+                // multiple partition key ranges ordered.
+                pids.sort_unstable();
+                ret.partitions = Some(pids);
+            }
+        }
+        Ok(Box::new(ret))
     }
 
-    /// Go `buildNoRangeTableReader` and `buildTableReader`'s partition
-    /// pruning: the reader, or `None` when no partition survives.
+    /// Go `buildNoRangeTableReader`: the reader before its caller prunes
+    /// partitions.
     ///
     /// # Errors
-    /// As [`Self::build`].
-    pub(crate) fn build_no_range(
+    /// As [`Self::build_table_reader`].
+    pub(crate) fn build_no_range_table_reader(
         meta: ExecutorMeta,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
         v: &PhysicalTableReader,
-    ) -> Result<Option<Self>, ExecError> {
+    ) -> Result<Self, ExecError> {
         let table_plan = v
             .table_plan
             .as_ref()
             .ok_or_else(|| ExecError::Internal("the table reader has no plan".into()))?;
-        let mut reader = Self::over_plan_with_memo(
+        Self::over_plan_with_memo(
             meta,
             ctx,
             is,
@@ -493,44 +506,7 @@ impl TableReaderExecutor {
             v.read_req_type == ReadReqType::BatchCop,
             None,
             ReaderPlanMemo::of(v),
-        )?;
-        // The scan's table: its ID and partition info, read in place (its
-        // metadata is not copied, nor locked while partitions are pruned).
-        let (table_id, partition_info) = {
-            let table = reader.scanned_table_info()?;
-            let table = table.read();
-            (table.id, table.get_partition_info())
-        };
-        // Go `ts.IsPartition()`: a statically pruned scan reads its partition.
-        let is_partition = reader.physical_table_id != table_id;
-        if !ctx.static_partition_prune() && !is_partition {
-            if let Some(pi) = partition_info {
-                let info = v.plan_part_info.as_ref().ok_or_else(|| {
-                    ExecError::Internal("a partitioned table reader has no partition info".into())
-                })?;
-                let partition_names: Vec<String> =
-                    info.partition_names.iter().map(|name| name.original.to_string()).collect();
-                let idx_arr = crate::driver::planner_bridge::partition_pruning(
-                    is,
-                    table_id,
-                    &info.pruning_conds,
-                    &partition_names,
-                    &info.columns,
-                    ctx,
-                )
-                .map_err(|error| ExecError::Internal(error.to_string().into()))?;
-                if idx_arr.is_empty() {
-                    return Ok(None);
-                }
-                let definitions = pi.read().definitions.snapshot();
-                // Sort the partition is necessary to make the final
-                // multiple partition key ranges ordered.
-                let mut pids: Vec<i64> = idx_arr.iter().map(|&idx| definitions[idx].id).collect();
-                pids.sort_unstable();
-                reader.partitions = Some(pids);
-            }
-        }
-        Ok(Some(reader))
+        )
     }
 
     /// The scan's table metadata (shared, not copied).

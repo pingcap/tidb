@@ -2842,6 +2842,19 @@ pub struct PhysicalIndexScan {
 }
 
 impl PhysicalIndexScan {
+    /// Go `NeedExtraOutputCol`: whether the scan also answers the partition
+    /// id (a global index) or the physical table id (an ordered read over
+    /// dynamically pruned partitions).
+    #[must_use]
+    pub fn need_extra_output_col(
+        &self,
+        table: &tidb_model::TableInfo,
+        index: &tidb_model::IndexInfo,
+        dynamic_partition_prune: bool,
+    ) -> bool {
+        table.partition.is_some() && (index.global || (!self.by_items.is_empty() && dynamic_partition_prune))
+    }
+
     /// Go `PhysicalIndexScan.InitSchema(idxExprCols, isDoubleRead)`'s
     /// columns: the scan's `IdxCols`, then each remaining index column from
     /// `idx_expr_cols` or, absent there, a fresh column of the table's; a

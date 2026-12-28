@@ -2503,7 +2503,7 @@ pub trait MviewRefreshExec: MvSession {
         let sources = self.resolve_mv_complete_refresh_sources(apply.diff.mv_table_id, read_tso)?;
         self.set_refresh_plan_input(Some((read_tso, sources)));
         let stats = self.with_staged_catalog(|catalog| {
-            crate::driver::mview_delta_apply::run_mview_complete_delta_apply(apply, catalog, &ctx)
+            crate::driver::mview_complete_delta_apply::run_mview_complete_delta_apply(apply, catalog, &ctx)
         });
         for warning in ctx.take_warnings() {
             self.append_sql_warning(warning);

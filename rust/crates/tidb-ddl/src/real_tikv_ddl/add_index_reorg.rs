@@ -1622,14 +1622,14 @@ where
         };
         // Go `handleBackfillTask` (455bee4611b): an index backfill's rows are
         // the ones it scanned, so a partial index whose predicate excludes
-        // rows still reports them; a partition reorganization builds one
-        // element at a time.
+        // rows still reports them: one record per index, except that a
+        // partition reorganization builds one element at a time.
         let row_count = if !index_backfill {
             batch.added
         } else if reorg.partition_phase.is_some() {
-            batch.scanned * reorg.index_ids.len() as u64
-        } else {
             batch.scanned
+        } else {
+            batch.scanned / reorg.index_ids.len() as u64
         };
         let mut mutations = Vec::with_capacity(batch.locks.len());
         for key in &batch.locks {

@@ -8248,6 +8248,7 @@ dependencies = [
  "tidb-executor-importer",
  "tidb-executor-internal-applycache",
  "tidb-executor-internal-exec",
+ "tidb-executor-internal-util",
  "tidb-executor-internal-vecgroupchecker",
  "tidb-executor-join",
  "tidb-executor-join-joinversion",

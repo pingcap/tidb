@@ -5309,40 +5309,27 @@ impl IndexBackfiller for KvTableIndexBackfiller {
             } => {
                 let decode = RowDecodeContext::for_write(context).with_qualifier(&reorg.schema_name.to_string(), reorg.table.name.original());
                 add_partial_index_conditions(&mut table, reorg, context)?;
-                let mut combined: Option<tidb_ddl_build::backfilling::ReorgBatch> = None;
-                for index_id in &reorg.index_ids {
-                    let batch = table
-                        .backfill_index_batch(
-                            &mut storage.clone(),
-                            *index_id,
-                            physical_id,
-                            start,
-                            end,
-                            batch_size,
-                            &decode,
-                        )
-                        .map_err(backfill_failure)?;
-                    combined = Some(match combined {
-                        None => batch,
-                        Some(mut combined) => {
-                            // Every index walks the same rows.
-                            combined.locks.extend(batch.locks);
-                            combined.added += batch.added;
-                            combined
-                        }
-                    });
-                }
-                let mut batch = combined.unwrap_or_default();
-                batch.locks.sort();
-                batch.locks.dedup();
-                Ok(AddIndexReorgAnswer::Batch(batch))
+                table
+                    .backfill_index_batch(
+                        &mut storage.clone(),
+                        &reorg.index_ids,
+                        physical_id,
+                        start,
+                        end,
+                        batch_size,
+                        &decode,
+                    )
+                    .map(AddIndexReorgAnswer::Batch)
+                    .map_err(backfill_failure)
             }
             AddIndexReorgWork::CleanUpGlobalIndex {
                 physical_id,
                 start,
                 end,
                 batch_size,
-            } => table
+            } => {
+                add_partial_index_conditions(&mut table, reorg, context)?;
+                table
                 .clean_up_global_index_batch(
                     &mut storage.clone(),
                     &reorg.index_ids,
@@ -5353,7 +5340,8 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                     &RowDecodeContext::for_write(context),
                 )
                 .map(AddIndexReorgAnswer::Batch)
-                .map_err(backfill_failure),
+                .map_err(backfill_failure)
+            }
             AddIndexReorgWork::Merge {
                 index_id,
                 physical_id,

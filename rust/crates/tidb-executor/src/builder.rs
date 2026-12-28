@@ -1666,7 +1666,7 @@ impl<'a> ExecutorBuilder<'a> {
         // tree-based request, sent as `batchCop` or `cop`. A union scan
         // reads the buffer through its own mem table reader.
         let executor =
-            crate::table_reader::TableReaderExecutor::build(meta(ctx, plan, plan_schema(plan)?), ctx, catalog, reader)
+            crate::table_reader::TableReaderExecutor::build_table_reader(meta(ctx, plan, plan_schema(plan)?), ctx, catalog, reader)
                 .map_err(DriverError::from)?;
         ctx.mark_physical_table_reader();
         if reader.store_type == tidb_kv::store_type::StoreType::TiFlash {
@@ -1839,7 +1839,7 @@ impl<'a> ExecutorBuilder<'a> {
         let scan = reader.index_plan.as_ref().and_then(embedded_index_scan);
         let scan = scan.ok_or_else(|| DriverError::unsupported("an index reader has no index scan"))?;
         let executor =
-            crate::index_reader::IndexReaderExecutor::build(meta(ctx, plan, plan_schema(plan)?), ctx, catalog, reader)
+            crate::index_reader::IndexReaderExecutor::build_index_reader(meta(ctx, plan, plan_schema(plan)?), ctx, catalog, reader)
                 .map_err(DriverError::from)?;
         self.build_index_usage_reporter(executor, scan.physical_table_id, Some(scan.index_id))
     }
@@ -1859,7 +1859,7 @@ impl<'a> ExecutorBuilder<'a> {
         });
         let scan = scan.ok_or_else(|| DriverError::unsupported("an index lookup has no index scan"))?;
         let executor =
-            crate::index_lookup::IndexLookUpExecutor::build(meta(ctx, plan, plan_schema(plan)?), ctx, catalog, reader)
+            crate::index_lookup::IndexLookUpExecutor::build_index_look_up_reader(meta(ctx, plan, plan_schema(plan)?), ctx, catalog, reader)
                 .map_err(DriverError::from)?;
         ctx.mark_physical_table_reader();
         tidb_metrics::executor::EXECUTOR_COUNTER_INDEX_LOOKUP_EXECUTOR.inc();
@@ -3792,7 +3792,7 @@ impl DataReaderBuilder {
     }
 
     /// Go `buildExecutorForIndexJoinInternal`.
-    fn build_internal(
+    fn build_executor_for_index_join_internal(
         &self,
         plan: &PhysicalPlan,
         probes: &tidb_executor_join::index_lookup::IndexJoinProbes,
@@ -3800,7 +3800,7 @@ impl DataReaderBuilder {
         let driver = |error: DriverError| crate::ExecError::internal(error.to_string());
         match plan {
             PhysicalPlan::Selection(selection) => {
-                let child = self.build_internal(only_child(plan).map_err(driver)?, probes)?;
+                let child = self.build_executor_for_index_join_internal(only_child(plan).map_err(driver)?, probes)?;
                 let filters = resolve_expressions(&selection.conditions, child.schema()).map_err(driver)?;
                 let schema = unary_schema(plan, child.as_ref());
                 let mut e = SelectionExec::new(
@@ -3813,46 +3813,10 @@ impl DataReaderBuilder {
                 e.open_self()?;
                 Ok(self.metered(plan, Box::new(e)))
             }
-            // Go `buildUnionScanForIndexJoin`: the union scan over the task's
-            // reader (`buildUnionScanFromReader`, whose `handleCachedTable`
-            // makes a cached table's reader a dummy), opened over it.
-            PhysicalPlan::UnionScan(union_scan) => {
-                let child_plan = only_child(plan).map_err(driver)?;
-                let reader_plan = match child_plan {
-                    PhysicalPlan::Selection(_) => only_child(child_plan).map_err(driver)?,
-                    other => other,
-                };
-                if matches!(
-                    reader_plan,
-                    PhysicalPlan::PointGet(_)
-                        | PhysicalPlan::BatchPointGet(_)
-                        | PhysicalPlan::TableDual(_)
-                        | PhysicalPlan::TableSample(_)
-                ) {
-                    return self.build_internal(child_plan, probes);
-                }
-                let source = union_scan_source(plan, union_scan, reader_plan, &self.is, &self.ctx)
-                    .map_err(driver)?
-                    .ok_or_else(|| crate::ExecError::internal(format!("unexpected operator {} under UnionScan", reader_plan.tp())))?;
-                let mut child = self.build_internal(child_plan, probes)?;
-                // Go `buildUnionScanFromReader`: when partition pruning turns the
-                // underlying reader into a `TableDualExec`, skip UnionScan and
-                // return the child directly.
-                if child
-                    .union_scan_reader()
-                    .is_some_and(|reader| reader.is::<crate::table_dual::TableDualExec>())
-                {
-                    return Ok(child);
-                }
-                let mut e = build_union_scan_from_reader(plan, union_scan, reader_plan, source, child, &self.is, &self.ctx)
-                    .map_err(driver)?;
-                e.open_self()?;
-                Ok(self.metered(plan, Box::new(e)))
-            }
             // Go `buildHashAggFromChildExec` over the task's inner
             // executor, then `OpenSelf`.
             PhysicalPlan::HashAgg(agg) => {
-                let child = self.build_internal(only_child(plan).map_err(driver)?, probes)?;
+                let child = self.build_executor_for_index_join_internal(only_child(plan).map_err(driver)?, probes)?;
                 let build = build_hash_agg_from_child_exec(
                     plan,
                     &agg.agg_funcs,
@@ -3868,7 +3832,7 @@ impl DataReaderBuilder {
             }
             // Go `buildStreamAggFromChildExec`, then `OpenSelf`.
             PhysicalPlan::StreamAgg(agg) => {
-                let child = self.build_internal(only_child(plan).map_err(driver)?, probes)?;
+                let child = self.build_executor_for_index_join_internal(only_child(plan).map_err(driver)?, probes)?;
                 let build = build_stream_agg_from_child_exec(plan, &agg.agg_funcs, &agg.group_by_items, &child, &self.ctx)
                     .map_err(driver)?
                     .ok_or_else(|| crate::ExecError::internal("an index join's inner aggregate has no Go aggfuncs"))?;
@@ -3876,159 +3840,235 @@ impl DataReaderBuilder {
                 e.open_self()?;
                 Ok(self.metered(plan, Box::new(e)))
             }
-            // Go `buildHashJoinForIndexJoin`: the lookup child built for the
-            // task, the other child built and opened, then the hash join
-            // over them opened with `OpenSelf`.
-            PhysicalPlan::HashJoin(join) => {
-                let child_idx = index_join_lookup_child_idx(plan, &self.index_join_keys)
-                    .ok_or_else(|| crate::ExecError::internal("index join inner hash join cannot locate lookup child"))?;
-                let mut children: [Option<Box<dyn Executor>>; 2] = [None, None];
-                children[child_idx] = Some(self.build_internal(&plan.children()[child_idx], probes)?);
-                let mut other = self.executor_builder().build(&plan.children()[1 - child_idx]).map_err(driver)?;
-                other.open()?;
-                children[1 - child_idx] = Some(other);
-                let [Some(left), Some(right)] = children else {
-                    unreachable!("both children are built");
-                };
-                let executor: Box<dyn Executor> = if uses_hash_join_v2(&self.ctx, join) {
-                    build_hash_join_v2_from_child_execs(plan, join, left, right, &self.ctx)
-                        .map_err(driver)?
-                        .into_opened_executor(&self.ctx)?
-                } else {
-                    let mut e = build_hash_join_from_child_execs(plan, join, left, right, &self.ctx).map_err(driver)?;
-                    e.open_self();
-                    Box::new(e)
-                };
-                Ok(self.metered(plan, executor))
+            PhysicalPlan::UnionScan(v) => self.build_union_scan_for_index_join(plan, v, probes),
+            PhysicalPlan::HashJoin(v) => self.build_hash_join_for_index_join(plan, v, probes),
+            PhysicalPlan::Projection(v) => self.build_projection_for_index_join(plan, v, probes),
+            PhysicalPlan::TableReader(v) => Ok(self.metered(plan, self.build_table_reader_for_index_join(plan, v, probes)?)),
+            PhysicalPlan::IndexReader(v) => Ok(self.metered(plan, self.build_index_reader_for_index_join(plan, v, probes)?)),
+            PhysicalPlan::IndexLookUpReader(v) => {
+                Ok(self.metered(plan, self.build_index_look_up_reader_for_index_join(plan, v, probes)?))
             }
-            // Go `buildProjectionForIndexJoin`.
-            PhysicalPlan::Projection(projection) => {
-                let child = self.build_internal(only_child(plan).map_err(driver)?, probes)?;
-                let (mut e, workers) =
-                    self.executor_builder().new_projection_exec(child, plan, projection).map_err(driver)?;
-                // Go's deferred `recover` turns the panic into the error.
-                tidb_driver_error::panic_recovery::recover_worker_panic(|| {
-                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/buildProjectionForIndexJoinPanic", |val| {
-                        if val.as_bool() == Some(true) {
-                            panic!("buildProjectionForIndexJoinPanic");
-                        }
-                    });
-                    e.open_self()
-                })?;
-                Ok(self.metered(plan, register_concurrency_on_close(Box::new(e), &self.ctx, plan, workers)))
-            }
-            _ => {
-                let reader = self.build_reader(plan, probes)?;
-                Ok(self.metered(plan, reader))
-            }
+            _ => Err(crate::ExecError::internal("Wrong plan type for dataReaderBuilder")),
         }
     }
 
-    /// Go `buildIndexReaderForIndexJoin` / `buildIndexLookUpReaderForIndexJoin`
-    /// / `buildTableReaderForIndexJoin`: the no-range reader, opened over the
-    /// task's `buildKvRangesForIndexJoin`, reporting its index usage at
-    /// `Close`.
-    fn build_reader(
+    /// Go `buildUnionScanForIndexJoin`: the union scan over the task's reader
+    /// (`buildUnionScanFromReader`, whose `handleCachedTable` makes a cached
+    /// table's reader a dummy), opened over it.
+    fn build_union_scan_for_index_join(
         &self,
         plan: &PhysicalPlan,
+        union_scan: &tidb_planner_core_operator_physicalop::PhysicalUnionScan,
         probes: &tidb_executor_join::index_lookup::IndexJoinProbes,
     ) -> Result<Box<dyn Executor>, crate::ExecError> {
-        let meta = meta(&self.ctx, plan, plan_schema(plan).map_err(|error| crate::ExecError::internal(error.to_string()))?);
-        // Go's `TableDualExec{BaseExecutorV2: e.BaseExecutorV2}` when no
-        // partition is left.
-        let dual = |meta| Box::new(crate::table_dual::TableDualExec::new(meta, 0)) as Box<dyn Executor>;
-        let kv_ranges = |(table_id, index_id)| {
-            self.record_range_rows(probes);
-            crate::index_join_reader::build_kv_ranges_for_index_join(
-                &tidb_exprctx::Columns::time_zone(&self.ctx),
-                table_id,
-                index_id,
-                probes,
-                &self.ranges,
-                &self.key_off2_idx_off,
-                self.compare_filters.as_ref(),
-                probes.mem_tracker.as_ref(),
-            )
+        let driver = |error: DriverError| crate::ExecError::internal(error.to_string());
+        let child_plan = only_child(plan).map_err(driver)?;
+        let reader_plan = match child_plan {
+            PhysicalPlan::Selection(_) => only_child(child_plan).map_err(driver)?,
+            other => other,
         };
-        let reader: Box<dyn Executor> = match plan {
-            PhysicalPlan::IndexReader(v) => {
-                let Some(mut e) = crate::index_reader::IndexReaderExecutor::build_no_range(meta.clone(), &self.ctx, &self.is, v)? else {
-                    return Ok(dual(meta));
-                };
-                match self.index_join_partition_ranges(v.plan_part_info.as_deref(), probes)? {
-                    None => {
-                        let ids = e.physical_table_id_and_index_id();
-                        e.open_with_kv_ranges(kv_ranges(ids)?)?;
-                    }
-                    Some(None) => return Ok(dual(meta)),
-                    Some(Some(r)) => e.open_for_index_join(r.partitions, r.ranges, r.range_map)?,
-                }
-                Box::new(e)
-            }
-            PhysicalPlan::IndexLookUpReader(v) => {
-                let Some(mut e) = crate::index_lookup::IndexLookUpExecutor::build_no_range(meta.clone(), &self.ctx, &self.is, v)? else {
-                    return Ok(dual(meta));
-                };
-                match self.index_join_partition_ranges(v.plan_part_info.as_deref(), probes)? {
-                    None => {
-                        let ids = e.physical_table_id_and_index_id();
-                        e.open_with_kv_ranges(kv_ranges(ids)?)?;
-                    }
-                    Some(None) => return Ok(dual(meta)),
-                    Some(Some(r)) => e.open_for_index_join(r.partitions, r.ranges, r.range_map)?,
-                }
-                Box::new(e)
-            }
-            // A common handle reads the ranges of its keys
-            // (`buildTableReaderFromKvRanges`), an integer one its handles
-            // (`dedupHandles`, `buildTableReaderFromHandles` with
-            // `canReorderHandles`).
-            PhysicalPlan::TableReader(v) => {
-                let Some(mut e) = crate::table_reader::TableReaderExecutor::build_no_range(meta.clone(), &self.ctx, &self.is, v)? else {
-                    return Ok(dual(meta));
-                };
-                let (table_id, common_handle) = e.physical_table_id_and_common_handle();
-                if let Some(table) = &self.partitioned {
-                    // Go `buildPartitionedTableReaderKVRangesForIndexJoin`
-                    // over the condition-pruned partitions.
-                    let table_info = table.read_meta();
-                    let used = crate::index_reader::get_partition_ids_after_pruning(
-                        &self.is,
-                        &table_info,
-                        v.plan_part_info.as_deref(),
-                        &self.ctx,
-                    )?;
-                    let kv_ranges = self.build_partitioned_table_reader_kv_ranges_for_index_join(table, &used, probes, common_handle)?;
-                    e.build_table_reader_base(kv_ranges, Vec::new())?;
-                } else if common_handle {
-                    e.build_table_reader_base(kv_ranges((table_id, -1))?, Vec::new())?;
-                } else {
-                    let mut handles = probes
-                        .keys
-                        .iter()
-                        .filter_map(|keys| {
-                            let handle = keys.first()?.get_int64();
-                            keys.iter()
-                                .all(|key| key.get_int64() == handle)
-                                .then(|| tidb_kv::Handle::Int(tidb_kv::IntHandle::new(handle)))
-                        })
-                        .collect::<Vec<_>>();
-                    handles.sort_by(|a, b| a.compare(b).unwrap_or(std::cmp::Ordering::Equal));
-                    let (kv_ranges, hints) = tidb_distsql::table_handles_to_kv_ranges(table_id, &handles);
-                    e.build_table_reader_base(kv_ranges, hints)?;
-                }
-                Box::new(e)
-            }
-            _ => return Err(crate::ExecError::internal("an index join's reader builder reached no reader")),
+        if matches!(
+            reader_plan,
+            PhysicalPlan::PointGet(_)
+                | PhysicalPlan::BatchPointGet(_)
+                | PhysicalPlan::TableDual(_)
+                | PhysicalPlan::TableSample(_)
+        ) {
+            return self.build_executor_for_index_join_internal(child_plan, probes);
+        }
+        let source = union_scan_source(plan, union_scan, reader_plan, &self.is, &self.ctx)
+            .map_err(driver)?
+            .ok_or_else(|| crate::ExecError::internal(format!("unexpected operator {} under UnionScan", reader_plan.tp())))?;
+        let mut child = self.build_executor_for_index_join_internal(child_plan, probes)?;
+        // Go `buildUnionScanFromReader`: when partition pruning turns the
+        // underlying reader into a `TableDualExec`, skip UnionScan and
+        // return the child directly.
+        if child
+            .union_scan_reader()
+            .is_some_and(|reader| reader.is::<crate::table_dual::TableDualExec>())
+        {
+            return Ok(child);
+        }
+        let mut e = build_union_scan_from_reader(plan, union_scan, reader_plan, source, child, &self.is, &self.ctx)
+            .map_err(driver)?;
+        e.open_self()?;
+        Ok(self.metered(plan, Box::new(e)))
+    }
+
+    /// Go `buildHashJoinForIndexJoin`: the lookup child built for the task,
+    /// the other child built and opened, then the hash join over them opened
+    /// with `OpenSelf`.
+    fn build_hash_join_for_index_join(
+        &self,
+        plan: &PhysicalPlan,
+        join: &tidb_planner_core_operator_physicalop::PhysicalHashJoin,
+        probes: &tidb_executor_join::index_lookup::IndexJoinProbes,
+    ) -> Result<Box<dyn Executor>, crate::ExecError> {
+        let driver = |error: DriverError| crate::ExecError::internal(error.to_string());
+        let child_idx = index_join_lookup_child_idx(plan, &self.index_join_keys)
+            .ok_or_else(|| crate::ExecError::internal("index join inner hash join cannot locate lookup child"))?;
+        let mut children: [Option<Box<dyn Executor>>; 2] = [None, None];
+        children[child_idx] = Some(self.build_executor_for_index_join_internal(&plan.children()[child_idx], probes)?);
+        let mut other = self.executor_builder().build(&plan.children()[1 - child_idx]).map_err(driver)?;
+        other.open()?;
+        children[1 - child_idx] = Some(other);
+        let [Some(left), Some(right)] = children else {
+            unreachable!("both children are built");
         };
-        Ok(Box::new(CopIndexUsageExec::new(
+        let executor: Box<dyn Executor> = if uses_hash_join_v2(&self.ctx, join) {
+            build_hash_join_v2_from_child_execs(plan, join, left, right, &self.ctx)
+                .map_err(driver)?
+                .into_opened_executor(&self.ctx)?
+        } else {
+            let mut e = build_hash_join_from_child_execs(plan, join, left, right, &self.ctx).map_err(driver)?;
+            e.open_self();
+            Box::new(e)
+        };
+        Ok(self.metered(plan, executor))
+    }
+
+    /// Go `buildProjectionForIndexJoin`.
+    fn build_projection_for_index_join(
+        &self,
+        plan: &PhysicalPlan,
+        projection: &tidb_planner_core_operator_physicalop::PhysicalProjection,
+        probes: &tidb_executor_join::index_lookup::IndexJoinProbes,
+    ) -> Result<Box<dyn Executor>, crate::ExecError> {
+        let driver = |error: DriverError| crate::ExecError::internal(error.to_string());
+        let child = self.build_executor_for_index_join_internal(only_child(plan).map_err(driver)?, probes)?;
+        let (mut e, workers) =
+            self.executor_builder().new_projection_exec(child, plan, projection).map_err(driver)?;
+        // Go's deferred `recover` turns the panic into the error.
+        tidb_driver_error::panic_recovery::recover_worker_panic(|| {
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/buildProjectionForIndexJoinPanic", |val| {
+                if val.as_bool() == Some(true) {
+                    panic!("buildProjectionForIndexJoinPanic");
+                }
+            });
+            e.open_self()
+        })?;
+        Ok(self.metered(plan, register_concurrency_on_close(Box::new(e), &self.ctx, plan, workers)))
+    }
+
+    /// Go `buildTableReaderForIndexJoin`: a common handle reads the ranges of
+    /// its keys (`buildTableReaderFromKvRanges`), an integer one its handles
+    /// (`dedupHandles`, `buildTableReaderFromHandles` with
+    /// `canReorderHandles`).
+    fn build_table_reader_for_index_join(
+        &self,
+        plan: &PhysicalPlan,
+        v: &tidb_planner_core_operator_physicalop::PhysicalTableReader,
+        probes: &tidb_executor_join::index_lookup::IndexJoinProbes,
+    ) -> Result<Box<dyn Executor>, crate::ExecError> {
+        let meta = self.reader_meta(plan)?;
+        let mut e = crate::table_reader::TableReaderExecutor::build_no_range_table_reader(meta, &self.ctx, &self.is, v)?;
+        let (table_id, common_handle) = e.physical_table_id_and_common_handle();
+        if let Some(table) = &self.partitioned {
+            // Go `buildPartitionedTableReaderKVRangesForIndexJoin`
+            // over the condition-pruned partitions.
+            let table_info = table.read_meta();
+            let used = crate::index_reader::get_partition_ids_after_pruning(
+                &self.is,
+                &table_info,
+                v.plan_part_info.as_deref(),
+                &self.ctx,
+            )?;
+            let kv_ranges = self.build_partitioned_table_reader_kv_ranges_for_index_join(table, &used, probes, common_handle)?;
+            e.build_table_reader_base(kv_ranges, Vec::new())?;
+        } else if common_handle {
+            e.build_table_reader_base(self.build_kv_ranges_for_index_join((table_id, -1), probes)?, Vec::new())?;
+        } else {
+            let mut handles = probes
+                .keys
+                .iter()
+                .filter_map(|keys| {
+                    let handle = keys.first()?.get_int64();
+                    keys.iter()
+                        .all(|key| key.get_int64() == handle)
+                        .then(|| tidb_kv::Handle::Int(tidb_kv::IntHandle::new(handle)))
+                })
+                .collect::<Vec<_>>();
+            handles.sort_by(|a, b| a.compare(b).unwrap_or(std::cmp::Ordering::Equal));
+            let (kv_ranges, hints) = tidb_distsql::table_handles_to_kv_ranges(table_id, &handles);
+            e.build_table_reader_base(kv_ranges, hints)?;
+        }
+        Ok(self.report_index_usage(Box::new(e)))
+    }
+
+    /// Go `buildIndexReaderForIndexJoin`.
+    fn build_index_reader_for_index_join(
+        &self,
+        plan: &PhysicalPlan,
+        v: &tidb_planner_core_operator_physicalop::PhysicalIndexReader,
+        probes: &tidb_executor_join::index_lookup::IndexJoinProbes,
+    ) -> Result<Box<dyn Executor>, crate::ExecError> {
+        let meta = self.reader_meta(plan)?;
+        let mut e = crate::index_reader::IndexReaderExecutor::build_no_range_index_reader(meta.clone(), &self.ctx, &self.is, v)?;
+        match self.index_join_partition_ranges(v.plan_part_info.as_deref(), probes)? {
+            None => {
+                let ids = e.physical_table_id_and_index_id();
+                e.open_with_kv_ranges(self.build_kv_ranges_for_index_join(ids, probes)?)?;
+            }
+            Some(None) => return Ok(Box::new(crate::table_dual::TableDualExec::new(meta, 0))),
+            Some(Some(r)) => e.open_for_index_join(r)?,
+        }
+        Ok(self.report_index_usage(Box::new(e)))
+    }
+
+    /// Go `buildIndexLookUpReaderForIndexJoin`.
+    fn build_index_look_up_reader_for_index_join(
+        &self,
+        plan: &PhysicalPlan,
+        v: &tidb_planner_core_operator_physicalop::PhysicalIndexLookUpReader,
+        probes: &tidb_executor_join::index_lookup::IndexJoinProbes,
+    ) -> Result<Box<dyn Executor>, crate::ExecError> {
+        let meta = self.reader_meta(plan)?;
+        let mut e = crate::index_lookup::IndexLookUpExecutor::build_no_range_index_look_up_reader(meta.clone(), &self.ctx, &self.is, v)?;
+        match self.index_join_partition_ranges(v.plan_part_info.as_deref(), probes)? {
+            None => {
+                let ids = e.physical_table_id_and_index_id();
+                e.open_with_kv_ranges(self.build_kv_ranges_for_index_join(ids, probes)?)?;
+            }
+            Some(None) => return Ok(Box::new(crate::table_dual::TableDualExec::new(meta, 0))),
+            Some(Some(r)) => e.open_for_index_join(r)?,
+        }
+        Ok(self.report_index_usage(Box::new(e)))
+    }
+
+    fn reader_meta(&self, plan: &PhysicalPlan) -> Result<ExecutorMeta, crate::ExecError> {
+        let schema = plan_schema(plan).map_err(|error| crate::ExecError::internal(error.to_string()))?;
+        Ok(meta(&self.ctx, plan, schema))
+    }
+
+    /// Go `buildKvRangesForIndexJoin` over the task's keys.
+    fn build_kv_ranges_for_index_join(
+        &self,
+        (table_id, index_id): (i64, i64),
+        probes: &tidb_executor_join::index_lookup::IndexJoinProbes,
+    ) -> Result<Vec<tidb_kv::KeyRange>, crate::ExecError> {
+        self.record_range_rows(probes);
+        crate::index_join_reader::build_kv_ranges_for_index_join(
+            &tidb_exprctx::Columns::time_zone(&self.ctx),
+            table_id,
+            index_id,
+            probes,
+            &self.ranges,
+            &self.key_off2_idx_off,
+            self.compare_filters.as_ref(),
+            probes.mem_tracker.as_ref(),
+        )
+    }
+
+    /// The task's reader reporting its index usage at `Close`.
+    fn report_index_usage(&self, reader: Box<dyn Executor>) -> Box<dyn Executor> {
+        Box::new(CopIndexUsageExec::new(
             reader,
             self.logical_table_id,
             self.stats.clone(),
             self.ctx.index_usage_collector().cloned(),
             self.ctx.executor_runtime_stats_source().cloned(),
             self.usage_index_id,
-        )))
+        ))
     }
 
     /// Go `buildIndexReaderForIndexJoin` / `buildIndexLookUpReaderForIndexJoin`
@@ -4049,7 +4089,10 @@ impl DataReaderBuilder {
             self.record_range_rows(probes);
             let ranges =
                 crate::index_join_reader::build_ranges_for_index_join(probes, &self.ranges, &self.key_off2_idx_off, cwc)?;
-            return Ok(Some(Some(IndexJoinPartitionRanges { partitions: None, ranges, range_map: None })));
+            let partition_id_map =
+                crate::index_reader::get_partition_ids_after_pruning(&self.is, &table.read_meta(), plan_part_info, &self.ctx)?;
+            let partitions = IndexJoinPartitions::Global(partition_id_map.into_iter().collect());
+            return Ok(Some(Some(IndexJoinPartitionRanges { partitions, ranges, range_map: None })));
         }
         let (used_partition, can_prune, content_pos) =
             self.prune_partition_for_inner_executor(table, plan_part_info, probes)?;
@@ -4059,14 +4102,14 @@ impl DataReaderBuilder {
         if can_prune {
             let range_map = self.build_index_range_for_each_partition(&used_partition, &content_pos, probes)?;
             return Ok(Some(Some(IndexJoinPartitionRanges {
-                partitions: Some(used_partition),
+                partitions: IndexJoinPartitions::Pruned(used_partition),
                 ranges: self.ranges.clone(),
                 range_map: Some(range_map),
             })));
         }
         self.record_range_rows(probes);
         let ranges = crate::index_join_reader::build_ranges_for_index_join(probes, &self.ranges, &self.key_off2_idx_off, cwc)?;
-        Ok(Some(Some(IndexJoinPartitionRanges { partitions: Some(used_partition), ranges, range_map: None })))
+        Ok(Some(Some(IndexJoinPartitionRanges { partitions: IndexJoinPartitions::Pruned(used_partition), ranges, range_map: None })))
     }
 
     /// Go `prunePartitionForInnerExecutor`: the condition-pruned partitions
@@ -4244,17 +4287,26 @@ impl tidb_executor_join::index_lookup::IndexJoinReaderBuilder for DataReaderBuil
         &self,
         probes: tidb_executor_join::index_lookup::IndexJoinProbes,
     ) -> Result<Box<dyn Executor>, crate::ExecError> {
-        self.build_internal(&self.plan, &probes)
+        self.build_executor_for_index_join_internal(&self.plan, &probes)
     }
 }
 
+/// The partitions an index join task's reader reads.
+pub(crate) enum IndexJoinPartitions {
+    /// Go `partitionIDMap`: a global index's table, its entries of these
+    /// partitions kept.
+    Global(std::collections::BTreeSet<i64>),
+    /// Go `prunedPartitions`.
+    Pruned(Vec<i64>),
+}
+
 /// Go `indexJoinPartitionRanges`: the partitions an index join task's
-/// reader reads (`None` keeps a global index's table), its ranges, and each
-/// partition's own ranges when the contents could be routed.
-struct IndexJoinPartitionRanges {
-    partitions: Option<Vec<i64>>,
-    ranges: Vec<tidb_ranger::types::Range>,
-    range_map: Option<std::collections::HashMap<i64, Vec<tidb_ranger::types::Range>>>,
+/// reader reads, its ranges, and each partition's own ranges when the
+/// contents could be routed.
+pub(crate) struct IndexJoinPartitionRanges {
+    pub(crate) partitions: IndexJoinPartitions,
+    pub(crate) ranges: Vec<tidb_ranger::types::Range>,
+    pub(crate) range_map: Option<std::collections::HashMap<i64, Vec<tidb_ranger::types::Range>>>,
 }
 
 /// Go `getPartitionKeyColOffsets`: each key column's offset in the table's
@@ -5173,6 +5225,64 @@ struct UnionScanReader {
     /// reader's `byItems`, whose rows the union scan then sorts by
     /// (`needExtraSorting`). Empty when the reader has none.
     by_item_columns: Vec<i64>,
+}
+
+/// Go `buildIndexScanOutputOffsets`: the order-by columns, the handle after
+/// the index columns, where `InitSchema` appends it, then the partition or
+/// physical table id when the scan answers one.
+pub(crate) fn build_index_scan_output_offsets(
+    p: &tidb_planner_core_operator_physicalop::PhysicalIndexScan,
+    index_columns: usize,
+    handle_len: usize,
+    need_extra_output_col: bool,
+) -> Result<Vec<u32>, crate::ExecError> {
+    let mut output_offsets = Vec::with_capacity(p.by_items.len() + handle_len + usize::from(need_extra_output_col));
+    for item in &p.by_items {
+        let tidb_expr::expression::Expression::Column(column) = &item.expr else {
+            return Err(crate::ExecError::internal("Not support non-column in orderBy pushed down"));
+        };
+        let position = p
+            .base
+            .base
+            .schema()
+            .and_then(|schema| schema.columns.iter().position(|candidate| candidate.id == column.id))
+            .ok_or_else(|| crate::ExecError::internal("Not found order by related columns in indexScan.schema"))?;
+        output_offsets.push(position as u32);
+    }
+    let last = index_columns + handle_len + usize::from(need_extra_output_col);
+    output_offsets.extend((index_columns..last).map(|offset| offset as u32));
+    Ok(output_offsets)
+}
+
+/// The scan's `ByItems` over its request's output, which
+/// [`build_index_scan_output_offsets`] starts with their columns (Go
+/// `NewSortedSelectResults` with a nil schema).
+pub(crate) fn by_items_over_index_output(
+    items: &[tidb_expression_aggregation::ByItems],
+) -> Vec<tidb_expression_aggregation::ByItems> {
+    let mut items = items.to_vec();
+    for (position, item) in items.iter_mut().enumerate() {
+        if let tidb_expr::expression::Expression::Column(column) = &mut item.expr {
+            column.index = position as i64;
+        }
+    }
+    items
+}
+
+/// Go `item.Expr.GetType(evalCtx)` of each by-item column.
+pub(crate) fn by_item_types(items: &[tidb_expression_aggregation::ByItems]) -> Vec<FieldType> {
+    items
+        .iter()
+        .filter_map(|item| match &item.expr {
+            tidb_expr::expression::Expression::Column(column) => Some(column_type(column)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Go `column.RetType`.
+pub(crate) fn column_type(column: &tidb_expr::column::Column) -> FieldType {
+    column.ret_type.as_deref().map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null), FieldType::clone)
 }
 
 /// Go `collectColIdxFromByItems`'s input: the plan column identity

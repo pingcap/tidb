@@ -18,7 +18,6 @@
 //! `checkExchangePartitionRecordValidation` tests a row of the table being
 //! exchanged in against the partition's condition.
 
-use tidb_datatype::Datum;
 use tidb_table::tables::{TableCommon, KvTableError, RowDecodeContext, TableHandle};
 use tidb_kv::Key;
 
@@ -59,68 +58,45 @@ impl KvTablePartitionReorg for TableCommon {
     ) -> Result<ReorgBatch, KvTableError> {
         let decode_context = RowDecodeContext::for_write(ctx);
         let decoder = self.row_decoder(None, &decode_context)?;
-        // Go `fetchRowColVals`: the records with their raw values.
-        let mut records: Vec<(Vec<u8>, TableHandle, Vec<Datum>, Vec<u8>)> = Vec::new();
-        let mut task_done = false;
-        {
-            let mut slow =
-                crate::backfilling::SlowIteration::start("iterateSnapshotKeys in reorgPartitionWorker fetchRowColVals");
-            let mut iter = store.iter(
-                Some(&Key::from_bytes(start.to_vec())),
-                Some(&Key::from_bytes(end.to_vec())),
-            )?;
-            loop {
-                if !iter.valid() {
-                    task_done = true;
-                    break;
-                }
-                slow.next();
-                if records.len() >= batch_count {
-                    break;
-                }
-                let key = iter.key().as_bytes().to_vec();
-                if key.as_slice() >= end {
-                    task_done = true;
-                    break;
-                }
-                let value = iter.value().to_vec();
-                let (handle, row) = decoder.decode_record(&key, &value)?;
-                records.push((key, handle, row, value));
-                iter.next()?;
-            }
-            iter.close();
-        }
-        if records.is_empty() {
-            task_done = true;
-        }
-        let next_key = if task_done {
-            end.to_vec()
-        } else {
-            let mut next = records.last().expect("a full batch has rows").0.clone();
-            next.push(0);
-            next
-        };
-        let mut batch = ReorgBatch {
-            next_key,
-            done: task_done,
-            ..ReorgBatch::default()
-        };
+        // Go `fetchRowColVals`: the records with their raw values, and the key
+        // each has in the new partition.
+        let (records, mut batch) = crate::backfilling::iterate_snapshot_keys(
+            store,
+            start,
+            end,
+            batch_count,
+            "iterateSnapshotKeys in reorgPartitionWorker fetchRowColVals",
+            |key, value| {
+                let (handle, row) = decoder.decode_record(key, value)?;
+                let target = self
+                    .locate_reorg_partition(&row, ctx)?
+                    .ok_or_else(|| KvTableError::Decode("the table is not being reorganized".to_owned()))?;
+                Ok((handle, row, value.to_vec(), target))
+            },
+        )?;
         let zone = ctx.session_zone();
-        let clustered = self.clustered();
-        for (source_key, handle, row, value) in records {
+        let new_key = |target: i64, handle: &TableHandle| {
+            Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(target, &handle.record_handle()))
+        };
+        // A heap table's records may be in the new partition already: double
+        // written, or another row under the same `_tidb_rowid` after an
+        // EXCHANGE PARTITION.
+        let found = if self.clustered() {
+            std::collections::HashMap::new()
+        } else {
+            let new_keys: Vec<Key> = records.iter().map(|(_, (handle, _, _, target))| new_key(*target, handle)).collect();
+            store.batch_get(&new_keys)?
+        };
+        for (source_key, (mut handle, row, value, target)) in records {
             batch.scanned += 1;
-            let target = self.locate_reorg_partition(&row, ctx)?.ok_or_else(|| {
-                KvTableError::Decode("the table is not being reorganized".to_owned())
-            })?;
-            let mut handle = handle;
-            let mut rewritten = false;
-            if !clustered {
-                if let Some(copy) = self.partition_copy(store, target, &handle)? {
-                    if copy == value {
-                        // Already copied, or double written by DML.
-                        batch.locks.push(source_key);
-                        continue;
-                    }
+            let mut key = new_key(target, &handle);
+            match found.get(&key) {
+                // Already copied, or double written by DML.
+                Some(copy) if *copy == value => {
+                    batch.locks.push(source_key);
+                    continue;
+                }
+                Some(_) => {
                     // Go `RemoveRecord` + `AddRecord` in the source
                     // partition, which gives the row a fresh handle.
                     self.remove_record(store, physical_id, &row, &handle, &zone, ctx.connection_id())?;
@@ -137,18 +113,12 @@ impl KvTablePartitionReorg for TableCommon {
                         false,
                         ctx.row_encoding_config(),
                     )?;
-                    rewritten = true;
+                    key = new_key(target, &handle);
                 }
-            }
-            if !rewritten {
-                batch.locks.push(source_key);
+                None => batch.locks.push(source_key),
             }
             // The copy's indexes are built by the next phase, or by any DML
             // that touches the row.
-            let key = Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(
-                target,
-                &handle.record_handle(),
-            ));
             store.set(key, value).map_err(KvTableError::from)?;
             batch.added += 1;
         }

@@ -136,7 +136,6 @@
 #[allow(unused_imports)]
 use tidb_hack::collect::CollectResults;
 use std::sync::Arc;
-use tidb_expression_aggregation::ByItems;
 use tidb_expr::expression::Expression;
 use tidb_hack::GoCaseCompare;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
@@ -1459,9 +1458,8 @@ impl Executor for IndexMergeReaderExecutor {
     }
 }
 
-/// Go `startPartialIndexWorker`'s worker over `partial`, whose index scan
-/// is `scan`: `buildIndexReq`, `buildPartialWorkerKVRanges` and
-/// `getRetTpsForIndexScan`.
+/// The worker over `partial`, whose index scan is `scan`, which
+/// [`PartialIndexWorker::open`](PartialHandleSource::open) starts.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_partial_index_worker(
     plan: &PhysicalPlan,
@@ -1485,75 +1483,31 @@ pub(crate) fn build_partial_index_worker(
     let partitioned = table_info.get_partition_info().is_some();
     // Go `e.partitionTableMode`: a dynamically pruned partitioned table.
     let partition_table_mode = partitioned && !ctx.static_partition_prune() && scan.physical_table_id == table_info.id;
-    // Go `PhysicalIndexScan.NeedExtraOutputCol` and `needPartitionHandle`.
-    let need_extra_output_col = partitioned && (index.global || (!scan.by_items.is_empty() && !ctx.static_partition_prune()));
-    let need_partition_handle = (partition_table_mode && !scan.by_items.is_empty()) || index.global;
-    let index_schema = scan.base.base.schema().ok_or_else(|| DriverError::unsupported("the index scan has no schema"))?;
-    // Go `buildIndexScanOutputOffsets`.
-    let mut output_offsets = Vec::new();
-    let mut ret_types: Vec<FieldType> = Vec::new();
-    let mut by_items = Vec::new();
-    for item in &scan.by_items {
-        let Expression::Column(column) = &item.expr else {
-            return Err(DriverError::unsupported("Not support non-column in orderBy pushed down"));
-        };
-        let position = index_schema
-            .columns
-            .iter()
-            .position(|candidate| candidate.id == column.id)
-            .ok_or_else(|| DriverError::unsupported("Not found order by related columns in indexScan.schema"))?;
-        output_offsets.push(position as u32);
-        let field_type = column.ret_type.clone().unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(tidb_datatype::FieldTypeCode::Null)));
-        let mut key = column.clone();
-        key.index = by_items.len() as i64;
-        ret_types.push(FieldType::clone(&field_type));
-        key.ret_type = Some(field_type);
-        by_items.push(ByItems { expr: Expression::Column(key), desc: item.desc, nulls_high: item.nulls_high });
-    }
-    let index_columns = index.columns.len();
-    let handle_len = handle_cols.num_cols();
-    output_offsets.extend((0..handle_len).map(|i| (index_columns + i) as u32));
-    if need_extra_output_col {
-        output_offsets.push((index_columns + handle_len) as u32);
-    }
-    // Go `getRetTpsForIndexScan`.
-    ret_types.extend(handle_cols.get_fields_types());
-    if need_partition_handle {
-        ret_types.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
-    }
-    // Go `buildPartialWorkerKVRanges`: each range group over each table.
-    let grouped_ranges = if scan.grouped_ranges.is_empty() {
-        vec![scan.ranges.to_vec()]
-    } else {
-        scan.grouped_ranges.clone()
-    };
-    let tables: Vec<i64> = if partition_table_mode && !index.global {
-        selected.iter().map(|index| physical_ids[*index]).collect()
-    } else if partition_table_mode {
-        vec![table_info.id]
-    } else {
-        vec![scan.physical_table_id]
-    };
-    let zone = tidb_exprctx::Columns::time_zone(ctx);
-    let mut kv_ranges = Vec::with_capacity(grouped_ranges.len() * tables.len());
-    for ranges in &grouped_ranges {
-        for &pid in &tables {
-            let ranges = tidb_distsql::index_ranges_to_kv_ranges(Some(&zone), &[pid], scan.index_id, ranges)
-                .map_err(|error| DriverError::unsupported(format!("{error:?}")))?;
-            kv_ranges.push((pid, ranges.into_iter().flatten().collect()));
-        }
-    }
+    let output_offsets = crate::builder::build_index_scan_output_offsets(
+        scan,
+        index.columns.len(),
+        handle_cols.num_cols(),
+        scan.need_extra_output_col(table_info, &index, !ctx.static_partition_prune()),
+    )?;
+    let pruned: Vec<i64> = selected.iter().map(|index| physical_ids[*index]).collect();
+    let kv_ranges = build_partial_index_kv_ranges(
+        scan,
+        table_info.id,
+        index.global,
+        partition_table_mode.then_some(pruned.as_slice()),
+        &tidb_exprctx::Columns::time_zone(ctx),
+    )?;
     let max_chunk_size = ctx.executor_chunk_sizes().1;
     Ok(crate::index_merge_reader::PartialIndexWorker {
         ctx: ctx.clone(),
         client,
         plans: tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(partial).into_iter().cloned().collect(),
         output_offsets,
-        ret_types,
-        by_items,
+        by_items: crate::builder::by_items_over_index_output(&scan.by_items),
         kv_ranges,
         handle_cols,
-        need_partition_handle,
+        partition_table_mode,
+        global_index: index.global,
         physical_ids: if partitioned { physical_ids.to_vec() } else { Vec::new() },
         desc: scan.desc,
         keep_order: scan.keep_order,
@@ -1699,6 +1653,38 @@ pub(crate) fn index_merge_partition_indexes(
         .collect())
 }
 
+/// Go `buildPartialWorkerKVRanges`' index scan half: each range group over
+/// each table the partial reads.
+fn build_partial_index_kv_ranges(
+    scan: &tidb_planner_core_operator_physicalop::PhysicalIndexScan,
+    table_id: i64,
+    global: bool,
+    pruned_partitions: Option<&[i64]>,
+    zone: &tidb_datatype::SessionTimeZone,
+) -> Result<Vec<(i64, Vec<tidb_kv::KeyRange>)>, DriverError> {
+    let tables: &[i64] = match pruned_partitions {
+        Some(_) if global => &[table_id],
+        Some(partitions) => partitions,
+        None => &[scan.physical_table_id],
+    };
+    let flat;
+    let grouped_ranges = if scan.grouped_ranges.is_empty() {
+        flat = [scan.ranges.to_vec()];
+        &flat[..]
+    } else {
+        &scan.grouped_ranges[..]
+    };
+    let mut kv_ranges = Vec::with_capacity(grouped_ranges.len() * tables.len());
+    for ranges in grouped_ranges {
+        for &pid in tables {
+            let ranges = tidb_distsql::index_ranges_to_kv_ranges(Some(zone), &[pid], scan.index_id, ranges)
+                .map_err(|error| DriverError::unsupported(format!("{error:?}")))?;
+            kv_ranges.push((pid, ranges.into_iter().flatten().collect()));
+        }
+    }
+    Ok(kv_ranges)
+}
+
 /// Go `IndexMergeReaderExecutor.buildPartialWorkerKVRanges` over the
 /// reader's plan: each partial's range groups over the tables it reads --
 /// a global index its table, a dynamically pruned partitioned table its
@@ -1717,24 +1703,11 @@ pub(crate) fn build_partial_worker_kv_ranges(
         .map(|partial| {
             let mut partial_ranges = Vec::new();
             if let Some(scan) = embedded_index_scan(partial) {
-                let grouped_ranges =
-                    if scan.grouped_ranges.is_empty() { vec![scan.ranges.to_vec()] } else { scan.grouped_ranges.clone() };
                 let global = table_info
                     .indices
                     .iter_deref()
                     .any(|index| index.read().id == scan.index_id && index.read().global);
-                let tables = match pruned_partitions {
-                    Some(_) if global => vec![table_info.id],
-                    Some(partitions) => partitions.to_vec(),
-                    None => vec![scan.physical_table_id],
-                };
-                for ranges in &grouped_ranges {
-                    for &pid in &tables {
-                        let kv_ranges = tidb_distsql::index_ranges_to_kv_ranges(Some(&zone), &[pid], scan.index_id, ranges)
-                            .map_err(encoding)?;
-                        partial_ranges.push((pid, kv_ranges.into_iter().flatten().collect()));
-                    }
-                }
+                partial_ranges = build_partial_index_kv_ranges(scan, table_info.id, global, pruned_partitions, &zone)?;
             } else {
                 let scan = embedded_table_scan(partial)
                     .ok_or_else(|| DriverError::unsupported("an index-merge partial has no scan"))?;
@@ -2775,8 +2748,6 @@ pub(crate) struct PartialIndexWorker {
     pub plans: Vec<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     /// Go `buildIndexScanOutputOffsets`.
     pub output_offsets: Vec<u32>,
-    /// Go `getRetTpsForIndexScan`.
-    pub ret_types: Vec<FieldType>,
     /// The leading by-item columns of an index row.
     pub by_items: Vec<tidb_expression_aggregation::ByItems>,
     /// Go `partialWorkerKVRanges[workID]`: each request's physical table and
@@ -2784,8 +2755,10 @@ pub(crate) struct PartialIndexWorker {
     pub kv_ranges: Vec<(i64, Vec<tidb_kv::KeyRange>)>,
     /// Go `e.handleCols`.
     pub handle_cols: tidb_planner_util::handle_cols::HandleCols,
-    /// Go `needPartitionHandle`.
-    pub need_partition_handle: bool,
+    /// Go `partitionTableMode`.
+    pub partition_table_mode: bool,
+    /// Go `is.Index.Global`.
+    pub global_index: bool,
     /// The physical IDs `HandleRef::partition_index` names; empty for a table
     /// that is not partitioned.
     pub physical_ids: Vec<i64>,
@@ -2816,6 +2789,21 @@ pub(crate) struct PartialIndexWorker {
 }
 
 impl PartialIndexWorker {
+    /// Go `needPartitionHandle`.
+    fn need_partition_handle(&self) -> bool {
+        (self.partition_table_mode && !self.by_items.is_empty()) || self.global_index
+    }
+
+    /// Go `getRetTpsForIndexScan`.
+    fn get_ret_tps_for_index_scan(&self) -> Vec<FieldType> {
+        let mut tps = crate::builder::by_item_types(&self.by_items);
+        tps.extend(self.handle_cols.get_fields_types());
+        if self.need_partition_handle() {
+            tps.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+        }
+        tps
+    }
+
     /// `HandleRef::partition_index` of `pid`.
     fn partition_index(&self, pid: i64) -> Result<usize, ExecError> {
         self.physical_ids
@@ -2835,7 +2823,7 @@ impl PartialIndexWorker {
             let mut sort_keys = if self.by_items.is_empty() {
                 MergeSortKeys::default()
             } else {
-                MergeSortKeys::typed(self.ret_types.clone(), self.batch_size)
+                MergeSortKeys::typed(self.get_ret_tps_for_index_scan(), self.batch_size)
             };
             let mut chunk = self.chunk.take().expect("partial worker is open");
             let read = (|| {
@@ -2857,7 +2845,7 @@ impl PartialIndexWorker {
                     // more than were required), up to the pushed limit.
                     for row_index in 0..chunk.num_rows().min(maximum - handles.len()) {
                         let row = chunk.get_row(row_index);
-                        let handle = if self.need_partition_handle {
+                        let handle = if self.need_partition_handle() {
                             self.handle_cols.build_partition_handle_from_index_row(&zone, row)
                         } else {
                             self.handle_cols.build_handle_from_index_row(&zone, row)
@@ -2923,7 +2911,7 @@ impl PartialIndexWorker {
                     dag,
                     tidb_kv::PartitionedKeyRanges::new_non_partitioned(key_ranges),
                     self.start_ts,
-                    self.ret_types.clone(),
+                    self.get_ret_tps_for_index_scan(),
                 )
             },
         )
@@ -2978,7 +2966,7 @@ impl PartialHandleSource for PartialIndexWorker {
             results = vec![(None, crate::range_group_merge::ReaderResult::Sorted(merged))];
         }
         self.results = results;
-        self.chunk = Some(Chunk::new(&self.ret_types, self.max_chunk_size, self.max_chunk_size));
+        self.chunk = Some(Chunk::new(&self.get_ret_tps_for_index_scan(), self.max_chunk_size, self.max_chunk_size));
         self.memory = Some(memory);
         Ok(())
     }
