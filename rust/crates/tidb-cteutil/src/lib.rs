@@ -27,8 +27,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use tidb_chunk::chunk::Chunk;
+use tidb_chunk::list::RowPtr;
+use tidb_chunk::row::Row;
 use tidb_chunk::row_container::{RowContainer, RowContainerChunk};
-use tidb_datatype::{Datum, FieldType};
+use tidb_datatype::FieldType;
 use tidb_memory::{ArcAction, Tracker, LABEL_FOR_CTE_STORAGE};
 
 use tidb_driver_error::ExecError;
@@ -274,12 +276,19 @@ impl CteStorage {
             .map_err(|error| ExecError::SpillFailed(error.to_string()))
     }
 
-    /// Materializes one addressed row. This is the Rust value-returning
-    /// equivalent of Go `GetRow`'s borrowed chunk row.
-    pub fn get_row(&self, chunk_index: usize, row_index: usize) -> Result<Vec<Datum>, ExecError> {
-        self.data()?;
-        let chunk = self.get_chunk(chunk_index)?;
-        Ok(chunk.get_row(row_index).get_datum_row(&self.field_types))
+    /// Go `GetRow`: hands the row at a place to `f`, read into `chk_buf`
+    /// ([`Self::new_chunk`]) after a spill.
+    pub fn with_row<T>(&self, ptr: RowPtr, chk_buf: &mut Chunk, f: impl FnOnce(Row<'_>) -> T) -> Result<T, ExecError> {
+        self.data()?
+            .rows
+            .with_row(ptr, chk_buf, f)
+            .map_err(|error| ExecError::SpillFailed(error.to_string()))
+    }
+
+    /// An empty chunk of the storage's columns.
+    #[must_use]
+    pub fn new_chunk(&self) -> Chunk {
+        Chunk::new_chunk_with_capacity(&self.field_types, 1)
     }
 
     /// Number of stored chunks.

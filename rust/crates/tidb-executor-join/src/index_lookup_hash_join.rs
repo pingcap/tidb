@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `pkg/executor/join/index_lookup_hash_join.go`: Go's
+//! Go `pkg/executor/join/index_lookup_hash_join.go`:
 //! `IndexNestedLoopHashJoin`.
 //!
 //! One outer worker builds tasks as `IndexLookUpJoin`'s does; each of N inner
@@ -26,15 +26,29 @@
 //! Go builds the outer hash table on its own goroutine while the inner rows
 //! are fetched; here the worker builds it before the fetch.
 
-use super::index_lookup_join::{handle_lookup, IndexLookUpJoinParts};
-use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use tidb_chunk::chunk::Chunk;
+use tidb_chunk::iterator::{Iterator4RowPtr, LendingIterator};
+use tidb_chunk::list::RowPtr;
+use tidb_chunk::row::Row;
+use tidb_codec::{equal_chunk_row, hash_chunk_row, Fnv64};
+use tidb_datatype::FieldType;
+use tidb_driver_error::ExecError;
+use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_expr::schema::Schema;
+use tidb_exprctx::Columns;
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_goruntime::goroutine::GoHandle;
 
-use tidb_chunk::iterator::{Iterator4RowPtr, LendingIterator};
-
+use crate::hash_table_v1::{hash_key_error, UnsafeHashTable};
+use crate::index_lookup_join::{
+    HashKeys, IndexLookUpJoinBuild, IndexLookUpJoinParts, IndexTaskShared, InnerResult, OuterResult, OuterWorker,
+    TrackerCharge,
+};
 use crate::join_stats::IndexLookUpJoinRuntimeStats;
 use crate::joiner::{JoinType, Joiner, NAAJType, OuterRowStatusFlag};
 
@@ -46,21 +60,14 @@ const MAX_ROWS_PER_FETCH: usize = 4096;
 
 /// Go `indexHashJoinResult`: a filled join chunk and the worker's resource
 /// channel it goes back to, or an error.
-type HashJoinResult = Result<(Chunk, tidb_goruntime::chan::Sender<Chunk>), ExecError>;
+type HashJoinResult = Result<(Chunk, Sender<Chunk>), ExecError>;
 
 /// Go `indexHashJoinTask`, as the outer worker hands it on.
 struct IndexHashJoinTask {
-    outer: OuterBatch,
+    outer: OuterResult,
     _outer_charge: TrackerCharge,
     /// Go `task.resultCh`, with `KeepOuterOrder` only.
     result_ch: Option<Sender<HashJoinResult>>,
-}
-
-/// The hash keys of one side: Go `HashCols` and `HashTypes`.
-#[derive(Clone)]
-struct HashKeys {
-    cols: Vec<usize>,
-    types: Vec<FieldType>,
 }
 
 /// Go `IndexNestedLoopHashJoin`.
@@ -71,16 +78,11 @@ pub struct IndexNestedLoopHashJoin<C: Columns + Clone + Send + Sync + 'static> {
     /// Each inner worker hands back its joiner's `joinRowCounter` (Go's
     /// `e.Joiners`) when it stops.
     inner_workers: Vec<GoHandle<crate::joiner::JoinRowCounter>>,
-    source: Arc<IndexLookupSource>,
     shared: Arc<IndexTaskShared<C>>,
-    outer_filter: Vec<Expression>,
-    outer_not_null: Vec<usize>,
     /// Go `Joiners`, one per inner worker.
     joiner: Box<dyn Joiner>,
+    is_outer_join: bool,
     keep_outer_order: bool,
-    outer_hash: HashKeys,
-    inner_hash: HashKeys,
-    null_eq: Vec<bool>,
     /// Go `resultCh` (unordered).
     result_ch: Option<Receiver<HashJoinResult>>,
     /// Go `taskCh` (ordered): each task's result channel, in outer order.
@@ -93,7 +95,7 @@ pub struct IndexNestedLoopHashJoin<C: Columns + Clone + Send + Sync + 'static> {
     concurrency: usize,
     max_batch_size: usize,
     worker_ranges_bytes: i64,
-    runtime_stats: Option<(Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>, i64)>,
+    runtime_stats: Option<(Arc<dyn ExecutorRuntimeStatsSource>, i64)>,
     stats: Option<Arc<IndexLookUpJoinRuntimeStats>>,
     prepared: bool,
 }
@@ -101,57 +103,18 @@ pub struct IndexNestedLoopHashJoin<C: Columns + Clone + Send + Sync + 'static> {
 impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
     /// Go `executorBuilder.buildIndexNestedLoopHashJoin`'s executor, from the
     /// same parts as [`IndexLookUpJoin::new`].
-    pub fn new(build: IndexLookUpJoinBuild<C>, keep_outer_order: bool) -> Result<Self, ExecError> {
-        let parts = IndexLookUpJoinParts::new(build, false)?;
-        let outer_is_left = parts.shared.outer_is_left;
-        let side = |key: &EquiKey, outer: bool| {
-            if outer == outer_is_left {
-                key.left
-            } else {
-                key.right
-            }
-        };
-        let mut outer_hash = HashKeys { cols: Vec::new(), types: Vec::new() };
-        let mut inner_hash = HashKeys { cols: Vec::new(), types: Vec::new() };
-        for (key, (left_flags, right_flags)) in parts.shared.keys.iter().zip(&parts.hash_key_flags) {
-            let (outer_col, inner_col) = (side(key, true), side(key, false));
-            let (outer_flags, inner_flags) = if outer_is_left {
-                (*left_flags, *right_flags)
-            } else {
-                (*right_flags, *left_flags)
-            };
-            // Go `buildIndexLookUpJoin`: the hash types are the join KEY's
-            // ("When a hybrid type column is hashed multiple times, we need
-            // to distinguish what field types are used"), its flag word over
-            // the child's type.
-            let mut inner_type = parts.shared.inner_types[inner_col].clone();
-            inner_type.set_raw_flags(inner_flags);
-            // Go `buildIndexLookUpJoin`: "Use the probe table's collation".
-            let mut outer_type = parts.shared.outer_types[outer_col].clone();
-            if outer_type.eval_type() == tidb_datatype::EvalType::String {
-                outer_type.set_collation(inner_type.collation());
-            }
-            outer_type.set_raw_flags(outer_flags);
-            outer_hash.cols.push(outer_col);
-            outer_hash.types.push(outer_type);
-            inner_hash.cols.push(inner_col);
-            inner_hash.types.push(inner_type);
-        }
-        let null_eq = parts.shared.keys.iter().map(|key| key.null_safe).collect();
-        Ok(Self {
+    #[must_use]
+    pub fn new(build: IndexLookUpJoinBuild<C>, keep_outer_order: bool) -> Self {
+        let parts = IndexLookUpJoinParts::new(build, false);
+        Self {
             meta: parts.meta,
             outer_child: Some(parts.outer),
             outer_worker: None,
             inner_workers: Vec::new(),
-            source: Arc::new(parts.source),
             shared: parts.shared,
-            outer_filter: parts.outer_filter,
-            outer_not_null: parts.outer_not_null,
             joiner: parts.joiner,
+            is_outer_join: parts.is_outer_join,
             keep_outer_order,
-            outer_hash,
-            inner_hash,
-            null_eq,
             result_ch: None,
             task_ch: None,
             cur_task: None,
@@ -163,7 +126,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
             runtime_stats: parts.runtime_stats,
             stats: parts.stats,
             prepared: false,
-        })
+        }
     }
 
     /// Go `supportIncrementalLookUp`.
@@ -178,7 +141,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
     /// Go `startWorkers`.
     fn start_workers(&mut self, init_batch_size: usize) -> Result<(), ExecError> {
         let concurrency = self.concurrency;
-        let (inner_tx, inner_rx) = tidb_goruntime::chan::bounded::<IndexHashJoinTask>(concurrency);
+        let (inner_tx, inner_rx) = bounded::<IndexHashJoinTask>(concurrency);
         let (result_tx, result_rx) = bounded::<HashJoinResult>(concurrency);
         let (task_tx, task_rx) = bounded::<Receiver<HashJoinResult>>(concurrency);
         if self.keep_outer_order {
@@ -190,14 +153,18 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
             .outer_child
             .take()
             .ok_or_else(|| ExecError::internal("index hash join has no outer child"))?;
-        let outer = HashJoinOuterWorker {
-            shared: Arc::clone(&self.shared),
-            outer_filter: self.outer_filter.clone(),
-            outer_not_null: self.outer_not_null.clone(),
-            batch_size: init_batch_size.min(self.max_batch_size),
-            max_batch_size: self.max_batch_size,
+        let outer = IndexHashJoinOuterWorker {
+            outer_worker: OuterWorker {
+                adaptive: None,
+                shared: Arc::clone(&self.shared),
+                batch_size: init_batch_size.min(self.max_batch_size),
+                max_batch_size: self.max_batch_size,
+                is_outer_join: self.is_outer_join,
+                // Go's hash join never publishes its parent's required rows.
+                required_rows: Arc::new(AtomicUsize::new(0)),
+                finished: Arc::clone(&self.finished),
+            },
             keep_outer_order: self.keep_outer_order,
-            finished: Arc::clone(&self.finished),
         };
         let unordered_errors = (!self.keep_outer_order).then(|| result_tx.clone());
         let span = tidb_tracing::current_span();
@@ -222,14 +189,13 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
                 .stmt_tracker()
                 .consume(self.worker_ranges_bytes)?;
             // Go `joinChkResourceCh[i]`.
-            let (resource_tx, resource_rx) = tidb_goruntime::chan::bounded(held);
+            let (resource_tx, resource_rx) = bounded(held);
             for _ in 0..held {
                 // Go `exec.NewFirstChunk(e)`.
                 let _ = resource_tx.send(self.meta.new_first_chunk());
             }
-            let worker = HashJoinInnerWorker {
+            let worker = IndexHashJoinInnerWorker {
                 shared: Arc::clone(&self.shared),
-                source: Arc::clone(&self.source),
                 finished: Arc::clone(&self.finished),
                 ctx: worker_ctx.clone(),
                 joiner: {
@@ -239,9 +205,6 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
                     joiner.reset_joined_rows(self.runtime_stats.is_some());
                     joiner
                 },
-                outer_hash: self.outer_hash.clone(),
-                inner_hash: self.inner_hash.clone(),
-                null_eq: self.null_eq.clone(),
                 max_fetch_rows,
                 resource_tx,
                 resource_rx,
@@ -278,23 +241,18 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
 }
 
 /// Go `indexHashJoinOuterWorker`.
-struct HashJoinOuterWorker<C: Columns> {
-    shared: Arc<IndexTaskShared<C>>,
-    outer_filter: Vec<Expression>,
-    outer_not_null: Vec<usize>,
-    batch_size: usize,
-    max_batch_size: usize,
+struct IndexHashJoinOuterWorker<C: Columns> {
+    outer_worker: OuterWorker<C>,
     keep_outer_order: bool,
-    finished: Arc<AtomicBool>,
 }
 
-impl<C: Columns> HashJoinOuterWorker<C> {
+impl<C: Columns> IndexHashJoinOuterWorker<C> {
     /// Go `indexHashJoinOuterWorker.run`: a build error or a recovered panic
     /// reaches the main thread through the result path it reads.
     fn run(
         mut self,
         child: &mut dyn Executor,
-        inner_ch: &tidb_goruntime::chan::Sender<IndexHashJoinTask>,
+        inner_ch: &Sender<IndexHashJoinTask>,
         task_ch: &Sender<Receiver<HashJoinResult>>,
         result_ch: Option<&Sender<HashJoinResult>>,
     ) {
@@ -303,7 +261,7 @@ impl<C: Columns> HashJoinOuterWorker<C> {
             Ok(Ok(())) => return,
             Ok(Err(error)) => error,
             Err(panic) => {
-                self.finished.store(true, Ordering::SeqCst);
+                self.outer_worker.finished.store(true, Ordering::SeqCst);
                 // Go `util.WithRecovery`, after `finishJoinWorkers`.
                 tidb_logutil::log_with_recovery(&*panic);
                 tidb_driver_error::panic_recovery::get_recover_error(panic.as_ref())
@@ -324,27 +282,15 @@ impl<C: Columns> HashJoinOuterWorker<C> {
     fn run_tasks(
         &mut self,
         child: &mut dyn Executor,
-        inner_ch: &tidb_goruntime::chan::Sender<IndexHashJoinTask>,
+        inner_ch: &Sender<IndexHashJoinTask>,
         task_ch: &Sender<Receiver<HashJoinResult>>,
     ) -> Result<(), ExecError> {
         loop {
-            if self.finished.load(Ordering::SeqCst) {
+            if self.outer_worker.finished.load(Ordering::SeqCst) {
                 return Ok(());
             }
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/TestIssue30211");
-            // Go's hash join never publishes its parent's required rows.
-            let mut outer = build_outer_task(
-                child,
-                &self.shared.outer_types,
-                &self.outer_filter,
-                &self.outer_not_null,
-                &self.shared.ctx,
-                self.shared.vectorized,
-                &mut self.batch_size,
-                self.max_batch_size,
-                0,
-                None,
-            );
+            let mut outer = self.outer_worker.build_task(child);
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testIndexHashJoinOuterWorkerErr", |_| {
                 outer = Err(ExecError::internal("mockIndexHashJoinOuterWorkerErr"));
             });
@@ -353,12 +299,11 @@ impl<C: Columns> HashJoinOuterWorker<C> {
                     outer = Err(ExecError::internal("testIssue54055_1"));
                 }
             });
-            let outer = outer?;
-            if outer.rows.len() == 0 {
+            let Some(outer) = outer? else {
                 return Ok(());
-            }
+            };
             // Go `outerWorker`: the task's memory, and the kill its Consume meets.
-            let charge = TrackerCharge::new(&self.shared.tracker, outer.bytes)?;
+            let charge = TrackerCharge::new(&self.outer_worker.shared.tracker, outer.memory_usage())?;
             let (result_tx, result_rx) = if self.keep_outer_order {
                 let (tx, rx) = bounded(NUM_RES_CHK_HOLD);
                 (Some(tx), Some(rx))
@@ -386,31 +331,24 @@ impl<C: Columns> HashJoinOuterWorker<C> {
 }
 
 /// Go `indexHashJoinInnerWorker`.
-struct HashJoinInnerWorker<C: Columns> {
+struct IndexHashJoinInnerWorker<C: Columns> {
     shared: Arc<IndexTaskShared<C>>,
-    source: Arc<IndexLookupSource>,
     finished: Arc<AtomicBool>,
     /// Go `run(ctx, ...)`: the workers' context, done at `Close`.
     ctx: tidb_gocontext::Context,
     joiner: Box<dyn Joiner>,
-    outer_hash: HashKeys,
-    inner_hash: HashKeys,
-    null_eq: Vec<bool>,
     /// Go `maxFetchSize`.
     max_fetch_rows: Option<usize>,
-    resource_tx: tidb_goruntime::chan::Sender<Chunk>,
-    resource_rx: tidb_goruntime::chan::Receiver<Chunk>,
+    resource_tx: Sender<Chunk>,
+    resource_rx: Receiver<Chunk>,
     /// Go `iw.resultCh`, unordered only.
     result_ch: Option<Sender<HashJoinResult>>,
 }
 
-/// Go `task.lookupMap`: the outer rows by the hash of their join keys.
-type OuterLookupMap = FastBytesMap<Vec<RowPtr>>;
-
-impl<C: Columns> HashJoinInnerWorker<C> {
+impl<C: Columns> IndexHashJoinInnerWorker<C> {
     /// Go `indexHashJoinInnerWorker.run`; the worker's joined-rows counter
     /// is published by the executor's Close once the worker stopped.
-    fn run(mut self, task_ch: &tidb_goruntime::chan::Receiver<IndexHashJoinTask>) -> crate::joiner::JoinRowCounter {
+    fn run(mut self, task_ch: &Receiver<IndexHashJoinTask>) -> crate::joiner::JoinRowCounter {
         self.run_tasks(task_ch);
         std::mem::take(self.joiner.join_row_counter())
     }
@@ -426,7 +364,7 @@ impl<C: Columns> HashJoinInnerWorker<C> {
         }
     }
 
-    fn run_tasks(&mut self, task_ch: &tidb_goruntime::chan::Receiver<IndexHashJoinTask>) {
+    fn run_tasks(&mut self, task_ch: &Receiver<IndexHashJoinTask>) {
         let Some(mut join_chk) = self.get_new_join_chunk() else {
             return;
         };
@@ -494,14 +432,12 @@ impl<C: Columns> HashJoinInnerWorker<C> {
         });
         let lookup_map = self.build_hash_table_for_outer_result(&task.outer)?;
         let ordered = task.result_ch.is_some();
-        let source = Arc::clone(&self.source);
         let shared = Arc::clone(&self.shared);
         let max_fetch_rows = self.max_fetch_rows;
         let mut join_chk = Some(join_chk);
         // Go `task.outerRowStatus`, kept across the task's inner windows.
-        let mut status = FastBytesMap::default();
-        let outer = &mut task.outer;
-        let mut looked_up = handle_lookup(&shared, &source, outer, max_fetch_rows, |outer, inner, done| {
+        let mut status = outer_row_status(&task.outer);
+        let mut looked_up = shared.handle_task(&mut task.outer, max_fetch_rows, |outer, inner, done| {
             if ordered {
                 return Ok(());
             }
@@ -523,45 +459,31 @@ impl<C: Columns> HashJoinInnerWorker<C> {
         })
     }
 
-    fn hash_of(keys: &HashKeys, row: Row<'_>) -> Result<Vec<u8>, ExecError> {
-        let datums: Vec<Datum> = keys
-            .cols
-            .iter()
-            .zip(&keys.types)
-            .map(|(col, field_type)| row.get_datum(*col, field_type))
-            .collect();
-        let indices: Vec<usize> = (0..datums.len()).collect();
-        tidb_codec::hash_row(&datums, &keys.types, &indices)
-            .map_err(|error| ExecError::internal(format!("index hash join key hash: {error:?}")))
-    }
-
-    fn has_null_in_join_key(&self, keys: &HashKeys, row: Row<'_>) -> bool {
-        keys.cols
-            .iter()
-            .zip(&self.null_eq)
-            .any(|(col, null_eq)| row.is_null(*col) && !null_eq)
+    /// The hash of a row's join keys.
+    fn hash_of(keys: &HashKeys, row: Row<'_>) -> Result<u64, ExecError> {
+        let mut hash = Fnv64::default();
+        hash_chunk_row(&mut hash, row, &keys.types, &keys.cols).map_err(|error| hash_key_error(&error))?;
+        Ok(hash.sum64())
     }
 
     /// Go `buildHashTableForOuterResult`: every outer row passing the outer
     /// filter and carrying no NULL in a `=` key.
-    fn build_hash_table_for_outer_result(&self, outer: &OuterBatch) -> Result<OuterLookupMap, ExecError> {
+    fn build_hash_table_for_outer_result(&self, outer: &OuterResult) -> Result<UnsafeHashTable, ExecError> {
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/IndexHashJoinBuildHashTablePanic");
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
         let started = std::time::Instant::now();
-        let mut lookup_map = OuterLookupMap::default();
-        for index in 0..outer.len() {
-            if !outer.outer_matched(index) {
+        let mut lookup_map = UnsafeHashTable::new(outer.rows.len());
+        let outer_hash = &self.shared.outer_ctx.hash;
+        for ptr in outer.ptrs() {
+            let row = outer.rows.get_row(ptr);
+            if !outer.outer_matched(ptr) || self.shared.inner_ctx.has_null_in_join_key(outer_hash, row) {
                 continue;
             }
-            let row = outer.row(index);
-            if self.has_null_in_join_key(&self.outer_hash, row) {
-                continue;
-            }
-            let mut hashed = Self::hash_of(&self.outer_hash, row);
+            let mut hashed = Self::hash_of(outer_hash, row);
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testIndexHashJoinBuildErr", |_| {
                 hashed = Err(ExecError::internal("mockIndexHashJoinBuildErr"));
             });
-            lookup_map.entry(hashed?).or_default().push(outer.ptrs[index]);
+            lookup_map.put(hashed?, ptr);
         }
         if let Some(stats) = &self.shared.stats {
             stats.record_build(started.elapsed());
@@ -574,40 +496,37 @@ impl<C: Columns> HashJoinInnerWorker<C> {
     fn get_matched_outer_rows(
         &self,
         inner_row: Row<'_>,
-        outer: &OuterBatch,
-        lookup_map: &OuterLookupMap,
-        status: &FastBytesMap<OuterRowStatusFlag>,
-    ) -> Result<Vec<RowPtr>, ExecError> {
-        if self.has_null_in_join_key(&self.inner_hash, inner_row) {
-            return Ok(Vec::new());
+        outer: &OuterResult,
+        lookup_map: &UnsafeHashTable,
+        status: &[Vec<OuterRowStatusFlag>],
+        matched: &mut Vec<RowPtr>,
+    ) -> Result<(), ExecError> {
+        matched.clear();
+        let (outer_hash, inner_hash) = (&self.shared.outer_ctx.hash, &self.shared.inner_ctx.hash);
+        if self.shared.inner_ctx.has_null_in_join_key(inner_hash, inner_row) {
+            return Ok(());
         }
-        let Some(candidates) = lookup_map.get(&Self::hash_of(&self.inner_hash, inner_row)?) else {
-            return Ok(Vec::new());
-        };
         let is_semi_join = matches!(
             self.joiner.join_type(),
             JoinType::SemiJoin | JoinType::AntiSemiJoin | JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin
         );
-        let inner_datums = key_datums(&self.inner_hash, inner_row);
-        let indices: Vec<usize> = (0..inner_datums.len()).collect();
-        let mut matched = Vec::new();
-        for ptr in candidates {
-            let outer_datums = key_datums(&self.outer_hash, outer.rows.get_row(*ptr));
-            let equal = tidb_codec::equal_chunk_row(
-                &inner_datums,
-                &self.inner_hash.types,
-                &indices,
-                &outer_datums,
-                &self.outer_hash.types,
-                &indices,
+        for ptr in lookup_map.get(Self::hash_of(inner_hash, inner_row)?) {
+            let equal = equal_chunk_row(
+                inner_row,
+                &inner_hash.types,
+                &inner_hash.cols,
+                outer.rows.get_row(ptr),
+                &outer_hash.types,
+                &outer_hash.cols,
             )
-            .map_err(|error| ExecError::internal(format!("index hash join key compare: {error:?}")))?;
-            if !equal || (is_semi_join && status.get(&ptr_key(*ptr)) == Some(&OuterRowStatusFlag::Matched)) {
-                continue;
+            .map_err(|error| hash_key_error(&error))?;
+            let seen = is_semi_join
+                && status[ptr.chk_idx as usize][ptr.row_idx as usize] == OuterRowStatusFlag::Matched;
+            if equal && !seen {
+                matched.push(ptr);
             }
-            matched.push(*ptr);
         }
-        Ok(matched)
+        Ok(())
     }
 
     /// Hands a full join chunk to the main thread and takes a fresh one.
@@ -623,33 +542,30 @@ impl<C: Columns> HashJoinInnerWorker<C> {
     /// side is done, the outer rows nothing matched reach `OnMissMatch`.
     fn do_join_unordered(
         &mut self,
-        outer: &OuterBatch,
-        lookup_map: &OuterLookupMap,
-        inner: &PreparedIndexInner,
+        outer: &OuterResult,
+        lookup_map: &UnsafeHashTable,
+        inner: &InnerResult,
         done: bool,
         mut chk: Chunk,
-        status: &mut FastBytesMap<OuterRowStatusFlag>,
+        status: &mut [Vec<OuterRowStatusFlag>],
     ) -> Result<Chunk, ExecError> {
         let started = std::time::Instant::now();
         let result_ch = self.result_ch.clone().expect("an unordered worker's result channel");
-        let mut row_status = Vec::new();
+        let (mut row_status, mut matched) = (Vec::new(), Vec::new());
         for chk_idx in 0..inner.rows.num_chunks() {
             for row_idx in 0..inner.rows.num_rows_of_chunk(chk_idx) {
                 let inner_row = inner.rows.get_row(RowPtr::new(chk_idx as u32, row_idx as u32));
-                let matched = self.get_matched_outer_rows(inner_row, outer, lookup_map, status)?;
-                if matched.is_empty() {
-                    continue;
-                }
+                self.get_matched_outer_rows(inner_row, outer, lookup_map, status, &mut matched)?;
                 let mut cursor = 0;
-                let mut iter = LendingIterator::RowPtr(Iterator4RowPtr::new(&outer.rows, matched.clone()));
+                let mut iter = LendingIterator::RowPtr(Iterator4RowPtr::new(outer.rows.chunks(), matched.clone()));
                 iter.begin();
                 while iter.current().is_some() {
                     self.joiner.try_to_match_outers(&mut iter, inner_row, &mut chk, &mut row_status)?;
                     for flag in &row_status {
-                        let key = ptr_key(matched[cursor]);
-                        let current = status.get(&key).copied().unwrap_or(OuterRowStatusFlag::Unmatched);
-                        if *flag == OuterRowStatusFlag::Matched || current == OuterRowStatusFlag::Unmatched {
-                            status.insert(key, *flag);
+                        let ptr = matched[cursor];
+                        let current = &mut status[ptr.chk_idx as usize][ptr.row_idx as usize];
+                        if *flag == OuterRowStatusFlag::Matched || *current == OuterRowStatusFlag::Unmatched {
+                            *current = *flag;
                         }
                         cursor += 1;
                     }
@@ -667,16 +583,13 @@ impl<C: Columns> HashJoinInnerWorker<C> {
             }
         }
         if done {
-            for index in 0..outer.len() {
-                let flag = status
-                    .get(&ptr_key(outer.ptrs[index]))
-                    .copied()
-                    .unwrap_or(OuterRowStatusFlag::Unmatched);
+            for ptr in outer.ptrs() {
+                let flag = status[ptr.chk_idx as usize][ptr.row_idx as usize];
                 if flag == OuterRowStatusFlag::Matched {
                     continue;
                 }
                 self.joiner
-                    .on_miss_match(flag == OuterRowStatusFlag::HasNull, outer.row(index), &mut chk);
+                    .on_miss_match(flag == OuterRowStatusFlag::HasNull, outer.rows.get_row(ptr), &mut chk);
                 if chk.is_full() {
                     chk = self.send(chk, &result_ch)?;
                 }
@@ -692,33 +605,42 @@ impl<C: Columns> HashJoinInnerWorker<C> {
     /// outer order through the task's result channel, which closes after.
     fn do_join_in_order(
         &mut self,
-        outer: &OuterBatch,
-        lookup_map: &OuterLookupMap,
-        inner: &PreparedIndexInner,
+        outer: &OuterResult,
+        lookup_map: &UnsafeHashTable,
+        inner: &InnerResult,
         mut chk: Chunk,
         result_ch: &Sender<HashJoinResult>,
     ) -> Result<Chunk, ExecError> {
         let started = std::time::Instant::now();
-        let none = FastBytesMap::default();
-        let mut matched_inner: FastBytesMap<Vec<RowPtr>> = FastBytesMap::default();
+        let status = outer_row_status(outer);
+        // Go `task.matchedInnerRowPtrs`.
+        let mut matched_inner: Vec<Vec<Vec<RowPtr>>> = outer
+            .rows
+            .chunks()
+            .iter()
+            .map(|chk| vec![Vec::new(); chk.num_rows()])
+            .collect();
+        let mut matched_outer = Vec::new();
         for chk_idx in 0..inner.rows.num_chunks() {
             for row_idx in 0..inner.rows.num_rows_of_chunk(chk_idx) {
                 let inner_ptr = RowPtr::new(chk_idx as u32, row_idx as u32);
                 let inner_row = inner.rows.get_row(inner_ptr);
-                let mut matched = self.get_matched_outer_rows(inner_row, outer, lookup_map, &none);
+                let mut matched =
+                    self.get_matched_outer_rows(inner_row, outer, lookup_map, &status, &mut matched_outer);
                 tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/TestIssue31129", |_| {
                     matched = Err(ExecError::internal("TestIssue31129"));
                 });
-                for outer_ptr in matched? {
-                    matched_inner.entry(ptr_key(outer_ptr)).or_default().push(inner_ptr);
+                matched?;
+                for ptr in &matched_outer {
+                    matched_inner[ptr.chk_idx as usize][ptr.row_idx as usize].push(inner_ptr);
                 }
             }
         }
-        for index in 0..outer.len() {
-            let outer_row = outer.row(index);
-            let rows = matched_inner.remove(&ptr_key(outer.ptrs[index])).unwrap_or_default();
+        for ptr in outer.ptrs() {
+            let outer_row = outer.rows.get_row(ptr);
+            let rows = std::mem::take(&mut matched_inner[ptr.chk_idx as usize][ptr.row_idx as usize]);
             let (mut has_matched, mut has_null) = (false, false);
-            let mut iter = LendingIterator::RowPtr(Iterator4RowPtr::new(&inner.rows, rows));
+            let mut iter = LendingIterator::RowPtr(Iterator4RowPtr::new(inner.rows.chunks(), rows));
             iter.begin();
             while iter.current().is_some() {
                 let (matched, is_null) =
@@ -744,19 +666,9 @@ impl<C: Columns> HashJoinInnerWorker<C> {
     }
 }
 
-fn key_datums(keys: &HashKeys, row: Row<'_>) -> Vec<Datum> {
-    keys.cols
-        .iter()
-        .zip(&keys.types)
-        .map(|(col, field_type)| row.get_datum(*col, field_type))
-        .collect()
-}
-
-fn ptr_key(ptr: RowPtr) -> Vec<u8> {
-    let mut key = Vec::with_capacity(8);
-    key.extend_from_slice(&ptr.chk_idx.to_le_bytes());
-    key.extend_from_slice(&ptr.row_idx.to_le_bytes());
-    key
+/// Go `task.outerRowStatus`, every row unmatched.
+fn outer_row_status(outer: &OuterResult) -> Vec<Vec<OuterRowStatusFlag>> {
+    outer.rows.chunks().iter().map(|chk| vec![OuterRowStatusFlag::Unmatched; chk.num_rows()]).collect()
 }
 
 impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexNestedLoopHashJoin<C> {
@@ -765,7 +677,6 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexNestedLoopHas
             .as_mut()
             .ok_or_else(|| ExecError::internal("index hash join has no outer child"))?
             .open()?;
-        self.shared.inner_opened.store(false, Ordering::SeqCst);
         self.finished.store(false, Ordering::SeqCst);
         self.prepared = false;
         Ok(())
@@ -825,15 +736,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexNestedLoopHas
             }
         }
         self.prepared = false;
-        let closed = if self.shared.inner_opened.swap(false, Ordering::SeqCst) {
-            self.source.close()
-        } else {
-            Ok(())
-        };
-        if let Some(child) = self.outer_child.as_mut() {
-            child.close()?;
-        }
-        closed
+        self.outer_child.as_mut().map_or(Ok(()), |child| child.close())
     }
 
     fn schema(&self) -> &Schema {

@@ -716,57 +716,6 @@ fn test_decode_range_restores_index_field_types() {
 }
 
 #[test]
-fn test_hash_chunk_row() {
-    let integer = FieldType::new(FieldTypeCode::LongLong);
-    let string = varchar(Collation::Utf8Mb4GeneralCi);
-    let left = [Datum::Int(1), Datum::new_string_datum("a")];
-    let equal = [Datum::Int(1), Datum::new_string_datum("A ")];
-    let different = [Datum::Int(2), Datum::new_string_datum("a")];
-    assert!(equal_chunk_row(
-        &left,
-        &[integer.clone(), string.clone()],
-        &[0, 1],
-        &equal,
-        &[integer.clone(), string.clone()],
-        &[0, 1]
-    )
-    .unwrap());
-    assert!(!equal_chunk_row(
-        &left,
-        &[integer.clone(), string.clone()],
-        &[0, 1],
-        &different,
-        &[integer, string],
-        &[0, 1]
-    )
-    .unwrap());
-}
-
-#[test]
-fn test_hash_chunk_columns() {
-    let rows = vec![vec![Datum::Int(1)], vec![Datum::Null], vec![Datum::Int(2)]];
-    let (all, nulls) = hash_column(
-        &rows,
-        &FieldType::new(FieldTypeCode::LongLong),
-        0,
-        None,
-        false,
-    )
-    .unwrap();
-    assert!(all.iter().all(Option::is_some));
-    assert_eq!(nulls, [false, true, false]);
-    let (selected, _) = hash_column(
-        &rows,
-        &FieldType::new(FieldTypeCode::LongLong),
-        0,
-        Some(&[true, false, true]),
-        false,
-    )
-    .unwrap();
-    assert!(selected[1].is_none());
-}
-
-#[test]
 fn test_datum_hash_equals() {
     for (left, right, equal) in [
         (Datum::Int(1), Datum::Int(1), true),
@@ -819,28 +768,6 @@ fn test_hash_group_key_collation() {
         hash_group_key(&[Datum::new_string_datum("a")], &field_type).unwrap(),
         hash_group_key(&[Datum::new_string_datum("A ")], &field_type).unwrap()
     );
-}
-
-#[test]
-fn test_hash_chunk_row_collation() {
-    let field_type = varchar(Collation::Utf8Mb4GeneralCi);
-    assert!(equal_chunk_row(
-        &[Datum::new_string_datum("a")],
-        std::slice::from_ref(&field_type),
-        &[0],
-        &[Datum::new_string_datum("A ")],
-        std::slice::from_ref(&field_type),
-        &[0],
-    )
-    .unwrap());
-}
-
-#[test]
-fn test_hash_chunk_columns_collation() {
-    let rows = vec![vec![Datum::new_string_datum("a")], vec![Datum::new_string_datum("A ")]];
-    let (hashes, _) =
-        hash_column(&rows, &varchar(Collation::Utf8Mb4GeneralCi), 0, None, false).unwrap();
-    assert_eq!(hashes[0], hashes[1]);
 }
 
 #[test]
@@ -945,7 +872,8 @@ fn source_type_null_columns_follow_their_cells() {
         encode_hash_datum(&cell, &null_type).unwrap_err().to_string(),
         "unsupport column type for encode 6"
     );
-    let (hashed, nulls) = hash_column(&rows, &null_type, 0, None, false).unwrap();
+    let (mut hashed, mut nulls) = ([Fnv64::default(); 2], [false; 2]);
+    hash_chunk_columns(&mut hashed, &chunk, &null_type, 0, &mut nulls).unwrap();
     assert_eq!(hashed[0], hashed[1]);
     assert_eq!(nulls, [true, true]);
 }

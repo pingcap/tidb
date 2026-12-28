@@ -15,6 +15,7 @@
 //! Tests of the executor builder.
 
 use super::*;
+use tidb_datatype::FieldTypeCode;
 use std::time::Duration;
 use tidb_table::tables::TableHandle;
 use crate::batch_point_get::sort_handles_for_keep_order;

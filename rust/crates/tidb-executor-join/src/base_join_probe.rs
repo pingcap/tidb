@@ -1739,6 +1739,7 @@ pub fn new_join_probe(
             assert!(right_as_build_side, "unsupported join type");
         }
         JoinType::Inner | JoinType::LeftOuter | JoinType::RightOuter => {}
+        JoinType::FullOuter => panic!("unsupported join type"),
     }
 
     let has_nullable_key = probe_key_nullable.iter().take(key_index.len()).any(|n| *n);

@@ -318,33 +318,40 @@ impl<'a> ChunkIterator<'a> for Iterator4List<'a> {
     }
 }
 
-/// Go `iterator4RowPtr`: walks an arbitrary order of rows in a [`List`].
+/// Go `iterator4RowPtr`: walks an arbitrary order of rows in a list's
+/// chunks.
 #[derive(Debug)]
 pub struct Iterator4RowPtr<'a> {
-    li: &'a List,
+    chunks: &'a [Chunk],
     ptrs: Vec<RowPtr>,
     cursor: usize,
 }
 
 impl<'a> Iterator4RowPtr<'a> {
     /// Go `NewIterator4RowPtr`.
-    pub fn new(li: &'a List, ptrs: Vec<RowPtr>) -> Self {
+    pub fn new(chunks: &'a [Chunk], ptrs: Vec<RowPtr>) -> Self {
         Iterator4RowPtr {
-            li,
+            chunks,
             ptrs,
             cursor: 0,
         }
     }
 
     /// An iterator kept across calls by its rows and cursor, which a caller
-    /// that cannot hold the borrow of `li` stores between them.
-    pub fn resume(li: &'a List, ptrs: Vec<RowPtr>, cursor: usize) -> Self {
-        Iterator4RowPtr { li, ptrs, cursor }
+    /// that cannot hold the borrow of `chunks` stores between them.
+    pub fn resume(chunks: &'a [Chunk], ptrs: Vec<RowPtr>, cursor: usize) -> Self {
+        Iterator4RowPtr { chunks, ptrs, cursor }
     }
 
     /// The rows and cursor to [`Self::resume`] from.
     pub fn into_parts(self) -> (Vec<RowPtr>, usize) {
         (self.ptrs, self.cursor)
+    }
+
+    /// Go `li.GetRow(ptrs[index])`.
+    fn row(&self, index: usize) -> Row<'a> {
+        let ptr = self.ptrs[index];
+        self.chunks[ptr.chk_idx as usize].get_row(ptr.row_idx as usize)
     }
 }
 
@@ -354,7 +361,7 @@ impl<'a> ChunkIterator<'a> for Iterator4RowPtr<'a> {
             return self.end();
         }
         self.cursor = 1;
-        Some(self.li.get_row(self.ptrs[0]))
+        Some(self.row(0))
     }
 
     fn next_row(&mut self) -> Option<Row<'a>> {
@@ -363,7 +370,7 @@ impl<'a> ChunkIterator<'a> for Iterator4RowPtr<'a> {
             self.cursor = len + 1;
             return self.end();
         }
-        let row = self.li.get_row(self.ptrs[self.cursor]);
+        let row = self.row(self.cursor);
         self.cursor += 1;
         Some(row)
     }
@@ -372,7 +379,7 @@ impl<'a> ChunkIterator<'a> for Iterator4RowPtr<'a> {
         if self.cursor == 0 || self.cursor > self.len() {
             return self.end();
         }
-        Some(self.li.get_row(self.ptrs[self.cursor - 1]))
+        Some(self.row(self.cursor - 1))
     }
 
     fn reach_end(&mut self) {
@@ -513,8 +520,8 @@ impl<'a> LendingIterator<'a> {
 
     /// Wraps a row-pointer iterator.
     #[must_use]
-    pub fn row_ptrs(list: &'a List, ptrs: Vec<RowPtr>) -> Self {
-        Self::RowPtr(Iterator4RowPtr::new(list, ptrs))
+    pub fn row_ptrs(chunks: &'a [Chunk], ptrs: Vec<RowPtr>) -> Self {
+        Self::RowPtr(Iterator4RowPtr::new(chunks, ptrs))
     }
 
     /// Wraps a row-container iterator, whether the container is in memory or
@@ -928,7 +935,7 @@ mod tests {
             assert_eq!(it.begin(), Some(li.get_row(ptrs[0])));
         }
         {
-            let mut it = Iterator4RowPtr::new(&li, ptrs.clone());
+            let mut it = Iterator4RowPtr::new(li.chunks(), ptrs.clone());
             check_equal(&mut it, &expected);
             it.begin();
             for ptr in ptrs.iter().take(5) {
@@ -942,7 +949,7 @@ mod tests {
         {
             // The same ten rows through a list with a DIFFERENT chunk layout
             // (init 8 / max 16 rather than 1 / 2), so the pointers differ.
-            let mut it = Iterator4RowPtr::new(&li2, ptrs2.clone());
+            let mut it = Iterator4RowPtr::new(li2.chunks(), ptrs2.clone());
             check_equal(&mut it, &expected);
             it.begin();
             for ptr in ptrs2.iter().take(5) {
@@ -962,7 +969,7 @@ mod tests {
         let empty_list = List::new(&[], 32, 1024);
         let mut it = Iterator4List::new(&empty_list);
         assert_eq!(it.begin(), it.end());
-        let mut it = Iterator4RowPtr::new(&li, Vec::new());
+        let mut it = Iterator4RowPtr::new(li.chunks(), Vec::new());
         assert_eq!(it.begin(), it.end());
     }
 

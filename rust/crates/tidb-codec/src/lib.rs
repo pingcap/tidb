@@ -27,6 +27,7 @@ mod decimal;
 mod duration;
 mod error;
 mod float;
+mod hash_chunk_row;
 mod join_keys;
 mod json;
 mod number;
@@ -56,6 +57,9 @@ pub use duration::{
 };
 pub use error::CodecError;
 pub use float::{decode_float, decode_float_desc, encode_float, encode_float_desc};
+pub use hash_chunk_row::{
+    encode_hash_chunk_row_idx, equal_chunk_row, hash_chunk_columns, hash_chunk_row, hash_chunk_selected, Fnv64,
+};
 pub use join_keys::{FNV64_OFFSET_BASIS, FNV64_PRIME, JoinKeyColumns, SerializedJoinKeys};
 pub use json::{decode_json, peek_json_len, RawJson, RawJsonTemporal, RawJsonTemporalKind};
 pub use number::{
@@ -65,11 +69,11 @@ pub use number::{
     encode_int_to_cmp_uint, encode_uint, encode_uint_desc, encode_uvarint, encode_varint,
 };
 pub use package::{
-    append_hash_datum, append_hash_group_key_in_timezone, convert_by_collation, convert_by_collation_string,
+    append_hash_group_key_in_timezone, convert_by_collation, convert_by_collation_string,
     cut_column_id, decode_as_date_time, decode_as_float32, decode_one_to_chunk, decode_one_typed, ChunkValueDecoder,
-    decode_one_typed_in_timezone, encode_hash_datum, encode_mysql_time, equal_chunk_row, hash_column,
-    hash_group_key, hash_group_key_in_timezone, hash_row, serialize_keys, set_raw_values,
-    HashColumnOutput, SerializeMode,
+    decode_one_typed_in_timezone, encode_hash_datum, encode_mysql_time,
+    hash_group_key, hash_group_key_in_timezone, serialize_keys, set_raw_values,
+    SerializeMode,
 };
 pub(crate) use package::{value_size_of_signed_int, value_size_of_unsigned_int};
 pub use temporal::{decode_packed_time, encode_packed_time};

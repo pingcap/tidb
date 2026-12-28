@@ -18,9 +18,9 @@ use hashbrown::HashMap;
 use hashbrown::hash_map::RawEntryMut;
 use std::alloc::Layout;
 use std::borrow::Borrow;
-use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 /// Maximum Go Swiss-map table capacity before a directory split.
@@ -456,8 +456,8 @@ pub struct MemAwareMap<K, V> {
     map: HashMap<K, V, SeedableRandomState>,
     usage: MapMemoryUsage,
     source_capacity: usize,
-    real_bytes_floor: Cell<u64>,
-    valid_through: Cell<usize>,
+    real_bytes_floor: AtomicU64,
+    valid_through: AtomicUsize,
     seed_for_test: u64,
     clear_sequence: u64,
 }
@@ -479,8 +479,8 @@ where
         let usage = MapMemoryUsage::from_geometry::<K, V>(geometry, used);
         Self {
             map,
-            real_bytes_floor: Cell::new(usage.bytes()),
-            valid_through: Cell::new(used + spare),
+            real_bytes_floor: AtomicU64::new(usage.bytes()),
+            valid_through: AtomicUsize::new(used + spare),
             usage,
             source_capacity,
             seed_for_test: 0,
@@ -557,22 +557,28 @@ where
     /// Returns the current map header plus table allocation.
     pub fn real_bytes(&self) -> u64 {
         let used = self.map.len();
-        let floor = self.real_bytes_floor.get();
-        if used <= self.valid_through.get() {
+        let floor = self.real_bytes_floor.load(Ordering::Relaxed);
+        if used <= self.valid_through.load(Ordering::Relaxed) {
             return floor;
         }
         let (geometry, spare) =
             MapGeometry::measure(self.source_capacity, self.map.keys(), self.seed_for_test);
         let bytes = floor.max(geometry.size(self.usage.group_size));
-        self.real_bytes_floor.set(bytes);
-        self.valid_through.set(used + spare);
+        self.real_bytes_floor.store(bytes, Ordering::Relaxed);
+        self.valid_through.store(used + spare, Ordering::Relaxed);
         bytes
     }
 
     /// Inserts or replaces a value and returns Go's checkpointed memory delta.
     pub fn set(&mut self, key: K, value: V) -> i64 {
-        self.map.insert(key, value);
-        self.usage.after_insert(self.map.len())
+        self.replace(key, value).1
+    }
+
+    /// Go `old := m.M[key]; m.Set(key, value)`: the value `key` had before,
+    /// and the checkpointed memory delta.
+    pub fn replace(&mut self, key: K, value: V) -> (Option<V>, i64) {
+        let old = self.map.insert(key, value);
+        (old, self.usage.after_insert(self.map.len()))
     }
 
     /// Inserts using a key borrowed from the value and owns that key only on a miss.
@@ -636,7 +642,7 @@ where
         let _ = self.real_bytes();
         let capacity = self.map.capacity();
         self.map = HashMap::with_capacity_and_hasher(capacity, SeedableRandomState::default());
-        self.valid_through.set(0);
+        *self.valid_through.get_mut() = 0;
         self.clear_sequence = self.clear_sequence.wrapping_add(1);
         self.seed_for_test = self.seed_for_test.wrapping_add(1);
     }

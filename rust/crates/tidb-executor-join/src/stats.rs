@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/executor/join/hash_join_stats.go`'s `hashJoinRuntimeStatsV2`:
-//! what a hash join v2 registers on its plan when it closes
-//! (`build_hash_table:{...}, probe:{...}`).
+//! Go `pkg/executor/join/hash_join_stats.go`: what a hash join registers on
+//! its plan when it closes (`build_hash_table:{...}, probe:{...}`).
 
 use tidb_execdetails::exec_details::{duration_from_i64_nanos, duration_nanos_i64};
 use std::any::Any;
@@ -22,7 +21,98 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tidb_execdetails::{format_duration, RuntimeStats, TP_HASH_JOIN_RUNTIME_STATS_V2};
+use tidb_execdetails::{format_duration, RuntimeStats, TP_HASH_JOIN_RUNTIME_STATS, TP_HASH_JOIN_RUNTIME_STATS_V2};
+
+/// Go `hashJoinRuntimeStats` with its `hashStatistic`: the version 1 hash
+/// join's.
+#[derive(Clone, Debug, Default)]
+pub struct HashJoinRuntimeStats {
+    /// Go `fetchAndBuildHashTable`.
+    pub fetch_and_build_hash_table: Duration,
+    /// Go `hashStat.probeCollision`.
+    pub probe_collision: i64,
+    /// Go `hashStat.buildTableElapse`.
+    pub build_table_elapse: Duration,
+    /// Go `fetchAndProbe`, the sum over the workers.
+    pub fetch_and_probe: Duration,
+    /// Go `probe`, the sum over the workers.
+    pub probe: Duration,
+    /// Go `concurrent`.
+    pub concurrent: usize,
+    /// Go `maxFetchAndProbe`.
+    pub max_fetch_and_probe: Duration,
+}
+
+impl HashJoinRuntimeStats {
+    /// Go `runJoinWorker`'s deferred update.
+    pub fn add_worker(&mut self, fetch_and_probe: Duration, probe: Duration) {
+        self.probe += probe;
+        self.fetch_and_probe += fetch_and_probe;
+        self.max_fetch_and_probe = self.max_fetch_and_probe.max(fetch_and_probe);
+    }
+}
+
+impl RuntimeStats for HashJoinRuntimeStats {
+    /// Go `hashJoinRuntimeStats.String`.
+    fn string(&self) -> String {
+        let mut buf = String::with_capacity(128);
+        if !self.fetch_and_build_hash_table.is_zero() {
+            buf.push_str("build_hash_table:{total:");
+            buf.push_str(&format_duration(self.fetch_and_build_hash_table));
+            buf.push_str(", fetch:");
+            buf.push_str(&format_duration(self.fetch_and_build_hash_table.saturating_sub(self.build_table_elapse)));
+            buf.push_str(", build:");
+            buf.push_str(&format_duration(self.build_table_elapse));
+            buf.push('}');
+        }
+        if !self.probe.is_zero() {
+            buf.push_str(", probe:{concurrency:");
+            buf.push_str(&self.concurrent.to_string());
+            buf.push_str(", total:");
+            buf.push_str(&format_duration(self.fetch_and_probe));
+            buf.push_str(", max:");
+            buf.push_str(&format_duration(self.max_fetch_and_probe));
+            buf.push_str(", probe:");
+            buf.push_str(&format_duration(self.probe));
+            // Waiting for the probe side, and for the parent to take the
+            // joined rows.
+            buf.push_str(", fetch and wait:");
+            buf.push_str(&format_duration(self.fetch_and_probe.saturating_sub(self.probe)));
+            if self.probe_collision > 0 {
+                buf.push_str(", probe_collision:");
+                buf.push_str(&self.probe_collision.to_string());
+            }
+            buf.push('}');
+        }
+        buf
+    }
+
+    /// Go `hashJoinRuntimeStats.Clone`.
+    fn clone_box(&self) -> Box<dyn RuntimeStats> {
+        Box::new(self.clone())
+    }
+
+    /// Go `hashJoinRuntimeStats.Merge`.
+    fn merge(&mut self, other: &dyn RuntimeStats) {
+        let Some(other) = other.as_any().downcast_ref::<Self>() else {
+            return;
+        };
+        self.fetch_and_build_hash_table += other.fetch_and_build_hash_table;
+        self.build_table_elapse += other.build_table_elapse;
+        self.probe_collision += other.probe_collision;
+        self.fetch_and_probe += other.fetch_and_probe;
+        self.probe += other.probe;
+        self.max_fetch_and_probe = self.max_fetch_and_probe.max(other.max_fetch_and_probe);
+    }
+
+    fn tp(&self) -> i32 {
+        TP_HASH_JOIN_RUNTIME_STATS
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
 
 /// Go `spillStats`.
 #[derive(Clone, Debug, Default)]
@@ -321,6 +411,33 @@ mod tests {
              total_partition:30µs, max_build:957ns, total_build:957ns}, probe:{concurrency:5, \
              time:668µs, fetch_and_wait:655.4µs, max_worker_time:667µs, total_worker_time:3.29ms, \
              max_probe:12.6µs, total_probe:12.6µs}"
+        );
+    }
+
+    /// Go `TestHashJoinRuntimeStats`.
+    #[test]
+    fn test_hash_join_runtime_stats() {
+        let mut stats = HashJoinRuntimeStats {
+            fetch_and_build_hash_table: Duration::from_secs(2),
+            probe_collision: 1,
+            build_table_elapse: Duration::from_millis(100),
+            fetch_and_probe: Duration::from_secs(5),
+            probe: Duration::from_secs(4),
+            concurrent: 4,
+            max_fetch_and_probe: Duration::from_secs(2),
+        };
+        assert_eq!(
+            stats.string(),
+            "build_hash_table:{total:2s, fetch:1.9s, build:100ms}, probe:{concurrency:4, total:5s, max:2s, \
+             probe:4s, fetch and wait:1s, probe_collision:1}"
+        );
+        let other = stats.clone_box();
+        assert_eq!(other.string(), stats.string());
+        stats.merge(&*other);
+        assert_eq!(
+            stats.string(),
+            "build_hash_table:{total:4s, fetch:3.8s, build:200ms}, probe:{concurrency:4, total:10s, max:2s, \
+             probe:8s, fetch and wait:2s, probe_collision:2}"
         );
     }
 

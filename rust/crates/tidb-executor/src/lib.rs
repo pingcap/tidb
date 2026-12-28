@@ -22,7 +22,7 @@
 //! SCOPE: the `Executor` trait core (open/next/close/schema/ret_field_types/
 //! init_cap/max_chunk_size/new_chunk) plus the operator set: `TableDualExec`,
 //! `ProjectionExec`, `SelectionExec`, `HashAggExec`, `SortExec`, `LimitExec`,
-//! `HashJoinExec`/`JoinExec`, `ApplyExec`, `ExplainExec`, the KV
+//! the joins, `ApplyExec`, `ExplainExec`, the KV
 //! table scan and index-range/access-path sources, and the `driver` that builds
 //! them from an AST. One file per Go operator, comments citing the Go symbol.
 //!

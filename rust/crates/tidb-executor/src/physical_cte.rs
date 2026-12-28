@@ -18,15 +18,17 @@
 //! reader shares that producer and its complete result table; the recursive
 //! plan reads the producer's current delta through a shared CTE-table reader.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
 use tidb_chunk::chunk::Chunk;
+use tidb_chunk::row::Row;
 use tidb_datatype::{Datum, FieldType};
 use tidb_expr::schema::Schema;
 
+use tidb_chunk::list::RowPtr;
 use tidb_cteutil::CteStorage;
+use tidb_executor_join::hash_table_v1::{hash_key_error, ConcurrentMapHashTable, HashContext};
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_driver_error::ExecError;
 use crate::StmtContext;
@@ -146,12 +148,14 @@ pub(crate) struct CteProducer {
     open_error: Option<ExecError>,
     result_error: Option<ExecError>,
     is_distinct: bool,
-    seen: HashSet<Vec<u8>>,
+    /// Go `hashTbl`: the rows already in the result.
+    hash_tbl: ConcurrentMapHashTable,
+    /// Go `hCtx`: every column is a key.
+    h_ctx: HashContext,
     current_iteration: usize,
     has_limit: bool,
     limit_end: u64,
     context: StmtContext,
-    output_types: Vec<FieldType>,
     max_chunk_size: usize,
     /// Go `corCols`: the outer values the seed and recursive parts read.
     cor_cols: Vec<tidb_expr::column::CorrelatedColumn>,
@@ -195,6 +199,7 @@ impl CteProducer {
         max_chunk_size: usize,
         cor_cols: Vec<tidb_expr::column::CorrelatedColumn>,
     ) -> Self {
+        let key_col_idx = (0..output_types.len()).collect();
         let cor_col_hash_codes = cor_cols.iter().map(cor_col_hash_code).collect();
         Self {
             seed,
@@ -206,12 +211,12 @@ impl CteProducer {
             open_error: None,
             result_error: None,
             is_distinct,
-            seen: HashSet::new(),
+            hash_tbl: ConcurrentMapHashTable::new(),
+            h_ctx: HashContext::new(output_types, key_col_idx, Vec::new()),
             current_iteration: 0,
             has_limit,
             limit_end,
             context,
-            output_types,
             max_chunk_size,
             cor_cols,
             cor_col_hash_codes,
@@ -237,7 +242,7 @@ impl CteProducer {
     /// it again.
     pub(crate) fn reset(&mut self) -> Result<(), ExecError> {
         self.current_iteration = 0;
-        self.seen.clear();
+        self.hash_tbl = ConcurrentMapHashTable::new();
         self.executor_opened = false;
         self.open_error = None;
         self.result_error = None;
@@ -271,7 +276,7 @@ impl CteProducer {
                 iter_out.open_and_ref()?;
                 self.iter_out = Some(iter_out);
             }
-            self.seen.clear();
+            self.hash_tbl = ConcurrentMapHashTable::new();
             Ok(())
         })();
         self.executor_opened = true;
@@ -312,65 +317,84 @@ impl CteProducer {
         self.has_limit && storage.num_rows() as u64 >= self.limit_end
     }
 
-    /// The bytes Go `HashChunkSelected` and `EqualChunkRow` compare rows by.
-    fn row_key(&self, row: &[Datum]) -> Result<Vec<u8>, ExecError> {
-        if row.len() != self.output_types.len() {
-            return Err(ExecError::internal("CTE DISTINCT row width mismatch"));
+    /// Go `tryDedupAndAdd`: adds the chunk, its new rows alone for a UNION
+    /// DISTINCT, and returns the chunk added.
+    fn try_dedup_and_add(&mut self, mut chunk: Chunk, storage: &SharedCteStorage) -> Result<Chunk, ExecError> {
+        let mut storage = storage.lock().unwrap();
+        if self.is_distinct {
+            self.deduplicate(&mut chunk, &storage)?;
         }
-        let mut key = Vec::new();
-        let mut part = Vec::new();
-        for (value, field_type) in row.iter().zip(&self.output_types) {
-            part.clear();
-            // `HashChunkSelected` takes every row of a NULL column as NULL.
-            let value = if field_type.code() == tidb_datatype::FieldTypeCode::Null { &Datum::Null } else { value };
-            tidb_codec::append_hash_datum(value, field_type, &mut part).map_err(|error| match error {
-                // Go `MyDecimal.ToHashKey`'s ErrBadNumber.
-                tidb_codec::CodecError::DecimalOutOfRange => {
-                    ExecError::Eval(tidb_exprctx::EvalError::Conversion(
-                        tidb_datatype::types_errors::ERR_BAD_NUMBER.clone(),
-                    ))
-                }
-                error => ExecError::internal(error.to_string()),
-            })?;
-            key.extend_from_slice(&(part.len() as u64).to_le_bytes());
-            key.extend_from_slice(&part);
-        }
-        Ok(key)
+        storage.add_chunk(chunk.alias())?;
+        Ok(chunk)
     }
 
-    /// Go `deduplicate`: the chunk itself, selecting (`SetSel`) the rows that
-    /// neither an earlier row of it nor the storage already holds.
-    fn deduplicate(&mut self, mut chunk: Chunk) -> Result<Chunk, ExecError> {
+    /// Go `deduplicate`: selects (`SetSel`) the chunk's rows that neither an
+    /// earlier row of it nor the storage already holds.
+    fn deduplicate(&mut self, chunk: &mut Chunk, storage: &CteStorage) -> Result<(), ExecError> {
         let num_rows = chunk.num_rows();
         if num_rows == 0 {
-            return Ok(chunk);
+            return Ok(());
         }
-        let mut sel = Vec::with_capacity(num_rows);
-        for row_index in 0..num_rows {
-            let values = chunk.get_row(row_index).get_datum_row(&self.output_types);
-            if self.seen.insert(self.row_key(&values)?) {
-                sel.push(chunk.sel().map_or(row_index, |sel| sel[row_index]));
-                continue;
+        // Go `computeChunkHash`.
+        self.h_ctx.hash_chunk(chunk, None, &[])?;
+        // Filter the rows duplicated in the chunk.
+        let mut chunk_hash_tbl = ConcurrentMapHashTable::new();
+        let mut new_in_chunk = Vec::with_capacity(num_rows);
+        for i in 0..num_rows {
+            let (key, row) = (self.h_ctx.hash_vals[i].sum64(), chunk.get_row(i));
+            let has_dup = self.check_has_dup(key, row, &chunk_hash_tbl, |ptr, equal| {
+                equal(chunk.get_row(ptr.row_idx as usize))
+            })?;
+            if !has_dup {
+                new_in_chunk.push(i);
+                chunk_hash_tbl.put(key, RowPtr::new(0, i as u32));
             }
-            // Go `EqualChunkRow` compares the row with the one it repeats, and
-            // cannot encode a cell of a NULL column that is not NULL.
-            for (value, field_type) in values.iter().zip(&self.output_types) {
-                let code = field_type.code();
-                if code == tidb_datatype::FieldTypeCode::Null && !value.is_null() {
-                    return Err(ExecError::internal(
-                        tidb_codec::CodecError::UnsupportedEncodeType(code.mysql_type()).to_string(),
-                    ));
-                }
+        }
+        // Filter the rows duplicated in the storage.
+        let chk_idx = storage.num_chunks() as u32;
+        let mut sel = Vec::with_capacity(new_in_chunk.len());
+        let mut chk_buf = storage.new_chunk();
+        for i in new_in_chunk {
+            let (key, row) = (self.h_ctx.hash_vals[i].sum64(), chunk.get_row(i));
+            let has_dup = self.check_has_dup(key, row, &self.hash_tbl, |ptr, equal| {
+                storage.with_row(ptr, &mut chk_buf, equal)?
+            })?;
+            if !has_dup {
+                self.hash_tbl.put(key, RowPtr::new(chk_idx, sel.len() as u32));
+                sel.push(chunk.sel().map_or(i, |sel| sel[i]));
             }
         }
         chunk.set_sel(Some(sel));
-        Ok(chunk)
+        Ok(())
+    }
+
+    /// Go `checkHasDup`: whether a row of `hash_tbl` equals `row`.
+    /// `with_row` hands the row it finds at a place to the comparison.
+    fn check_has_dup(
+        &self,
+        probe_key: u64,
+        row: Row<'_>,
+        hash_tbl: &ConcurrentMapHashTable,
+        mut with_row: impl FnMut(RowPtr, &dyn Fn(Row<'_>) -> Result<bool, ExecError>) -> Result<bool, ExecError>,
+    ) -> Result<bool, ExecError> {
+        let HashContext { all_types, key_col_idx, .. } = &self.h_ctx;
+        let equal = |matched: Row<'_>| {
+            tidb_codec::equal_chunk_row(row, all_types, key_col_idx, matched, all_types, key_col_idx)
+                .map_err(|error| hash_key_error(&error))
+        };
+        for ptr in hash_tbl.get(probe_key) {
+            if with_row(ptr, &equal)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn compute_seed(&mut self) -> Result<(), ExecError> {
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testCTESeedPanic");
         self.current_iteration = 0;
-        self.iter_in.lock().unwrap().set_iter(0);
+        let iter_in = Arc::clone(&self.iter_in);
+        iter_in.lock().unwrap().set_iter(0);
         let mut chunks = Vec::new();
         loop {
             if self.limit_done(&self.iter_in.lock().unwrap()) {
@@ -381,12 +405,7 @@ impl CteProducer {
             if chunk.num_rows() == 0 {
                 break;
             }
-            // Go `tryDedupAndAdd`: both tables hold the chunk the seed
-            // returned.
-            if self.is_distinct {
-                chunk = self.deduplicate(chunk)?;
-            }
-            self.iter_in.lock().unwrap().add_chunk(chunk.alias())?;
+            let chunk = self.try_dedup_and_add(chunk, &iter_in)?;
             chunks.push(chunk);
         }
         // Go: the result table starts empty, so the seed's chunks are added
@@ -419,13 +438,12 @@ impl CteProducer {
                     .map(|index| Ok(output.alias_chunk(index)?.copy_construct()))
                     .collect::<Result<Vec<_>, ExecError>>()?
             };
-            // Go `tryDedupAndAdd`: the result and the next iteration's input
-            // hold the same deduplicated chunk.
+            // The result and the next iteration's input hold the same
+            // deduplicated chunk.
+            let result = Arc::clone(&self.result);
             let mut admitted = Vec::with_capacity(chunks.len());
             for chunk in chunks {
-                let mut chunk = self.deduplicate(chunk)?;
-                self.result.lock().unwrap().add_chunk(chunk.alias())?;
-                admitted.push(chunk);
+                admitted.push(self.try_dedup_and_add(chunk, &result)?);
             }
             self.iter_in.lock().unwrap().reopen()?;
             for chunk in admitted {

@@ -16,7 +16,6 @@
 //! columns a handle read answers, ranges rebuilt for an Apply's outer row, and
 //! an index lookup's batch size and probe parts.
 
-use tidb_datatype::Datum;
 use tidb_driver_error::ExecError;
 
 use tidb_ranger::types::Range;
@@ -259,18 +258,4 @@ pub(crate) fn calculate_lookup_batch_size_with_cap(
         }
     }
     batch_size
-}
-
-/// One object-key component of an index-join probe.
-///
-/// Go's ranger can combine `eq(inner_col, outer_col)` with constant access
-/// conditions on earlier key columns. `Dynamic` indexes the join-key tuple
-/// supplied by `JoinExec`; `Constant` is copied into every probe.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum LookupProbePart {
-    Dynamic(usize),
-    Constant(Datum),
-    // Values at this column in each ranger template. Alternative columns
-    // share the same ordinal, preserving correlated static range tuples.
-    Alternatives(Vec<Datum>),
 }

@@ -20,6 +20,7 @@ use chrono::Utc;
 use std::cmp::Ordering;
 use tidb_datatype::{BinaryJSON, BinaryLiteral, Datum, Decimal, FieldType, FieldTypeCode, FieldTypeFlags, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType};
 use tidb_charset::Collation;
+use tidb_chunk::{chunk::Chunk, mutrow::MutRow};
 
 fn parse_datetime_str(s: &str) -> Time {
     tidb_datatype::parse_datetime(s, &Utc, false, false)
@@ -1113,12 +1114,9 @@ fn test_hash_chunk_row_equal_matrix() {
     let indices: Vec<usize> = (0..types.len()).collect();
 
     // Deterministic hash + self equality over the whole fixture row.
-    let sum1 = hash_row(&rows[0], &types, &indices).expect("hash row");
-    let sum2 = hash_row(&rows[0], &types, &indices).expect("hash row");
-    assert_eq!(sum1, sum2);
-    assert!(
-        equal_chunk_row(&rows[0], &types, &indices, &rows[0], &types, &indices).expect("equal rows")
-    );
+    let row = MutRow::mut_row_from_datums(&rows[0]);
+    assert_eq!(hash_row(&rows[0], &types), hash_row(&rows[0], &types));
+    assert!(equal_chunk_row(row.to_row(), &types, &indices, row.to_row(), &types, &indices).expect("equal rows"));
 
     let mut unsigned_longlong = FieldType::new(FieldTypeCode::LongLong);
     unsigned_longlong.toggle_flag(FieldTypeFlags::UNSIGNED);
@@ -1126,8 +1124,9 @@ fn test_hash_chunk_row_equal_matrix() {
     let json_tp = FieldType::new(FieldTypeCode::Json);
 
     let check = |a: &[Datum], ta: &FieldType, b: &[Datum], tb: &FieldType, equal: bool| {
-        let ha = hash_row(a, std::slice::from_ref(ta), &[0]).expect("hash");
-        let hb = hash_row(b, std::slice::from_ref(tb), &[0]).expect("hash");
+        let (row_a, row_b) = (MutRow::mut_row_from_datums(a), MutRow::mut_row_from_datums(b));
+        let ha = hash_row(a, std::slice::from_ref(ta));
+        let hb = hash_row(b, std::slice::from_ref(tb));
         assert_eq!(
             ha == hb,
             equal,
@@ -1135,10 +1134,10 @@ fn test_hash_chunk_row_equal_matrix() {
         );
         assert_eq!(
             equal_chunk_row(
-                a,
+                row_a.to_row(),
                 std::slice::from_ref(ta),
                 &[0],
-                b,
+                row_b.to_row(),
                 std::slice::from_ref(tb),
                 &[0]
             )
@@ -1331,32 +1330,56 @@ fn test_value_size_of_decimal_keeps_unclamped_natural_scale() {
 fn test_hash_chunk_columns_agree_with_row_hashes_and_selection() {
     let (rows, types) = hash_fixture();
     let first_null_columns = 1; // only column 0 in the fixture is all-null
-    let selection = [true, true, true];
+    let mut chk = Chunk::new(&types, 0, 32);
+    for row in &rows {
+        chk.append_row(MutRow::mut_row_from_datums(row).to_row());
+    }
 
-    for col in 0..types.len() {
+    for (col, tp) in types.iter().enumerate() {
+        let hash = |sel: Option<&[bool]>, ignore_null| {
+            let (mut h, mut is_null) = (vec![Fnv64::default(); rows.len()], vec![false; rows.len()]);
+            hash_chunk_selected(&mut h, &chk, tp, col, &mut is_null, sel, ignore_null).expect("hash column");
+            (h, is_null)
+        };
         let all_null = col < first_null_columns;
-        let (encoded, has_null) =
-            hash_column(&rows, &types[col], col, Some(&selection), false).expect("hash column");
-        assert_eq!(encoded.len(), rows.len());
-
-        for (row_index, row) in rows.iter().enumerate() {
-            assert_eq!(has_null[row_index], all_null, "col {col}");
-            let per_row =
-                hash_row(row, std::slice::from_ref(&types[col]), &[col]).expect("hash row");
-            assert_eq!(
-                encoded[row_index].as_deref(),
-                Some(per_row.as_slice()),
-                "col {col}"
-            );
+        let (h, is_null) = hash(Some(&[true, true, true]), false);
+        assert_eq!(is_null, [all_null; 3], "col {col}");
+        for (hashed, row) in h.iter().zip(&rows) {
+            let row = MutRow::mut_row_from_datums(row);
+            let mut per_row = Fnv64::default();
+            hash_chunk_row(&mut per_row, row.to_row(), std::slice::from_ref(tp), &[col]).expect("hash row");
+            assert_eq!(*hashed, per_row, "col {col}");
         }
 
         // Deselected rows contribute no bytes but keep their slots.
-        let deselection = [false, false, false];
-        let (encoded, has_null) =
-            hash_column(&rows, &types[col], col, Some(&deselection), false).expect("hash column");
-        assert!(encoded.iter().all(Option::is_none));
-        assert!(has_null.iter().all(|null| !null));
+        assert_eq!(hash(Some(&[false; 3]), false), (vec![Fnv64::default(); 3], vec![false; 3]));
+        // An ignored NULL is hashed and not marked.
+        assert_eq!(hash(None, true), (h, vec![false; 3]));
+
+        // A chunk that selects rows is hashed by its logical rows.
+        let mut selecting = chk.alias();
+        selecting.set_sel(Some(vec![2, 0]));
+        let (mut h, mut is_null) = (vec![Fnv64::default(); 2], vec![false; 2]);
+        hash_chunk_columns(&mut h, &selecting, tp, col, &mut is_null).expect("hash column");
+        assert_eq!(is_null, [all_null; 2]);
     }
+}
+
+/// `HashChunkRow` over all of `row`'s columns.
+fn hash_row(row: &[Datum], types: &[FieldType]) -> Fnv64 {
+    let row = MutRow::mut_row_from_datums(row);
+    let mut h = Fnv64::default();
+    hash_chunk_row(&mut h, row.to_row(), types, &(0..types.len()).collect::<Vec<_>>()).expect("hash row");
+    h
+}
+
+/// `HashChunkColumns` over a chunk of one column that holds `values`.
+fn hash_columns(values: &[Datum], tp: &FieldType) -> Vec<Fnv64> {
+    let mut chk = Chunk::new(std::slice::from_ref(tp), 0, 32);
+    values.iter().for_each(|value| chk.append_datum(0, value));
+    let mut h = vec![Fnv64::default(); values.len()];
+    hash_chunk_columns(&mut h, &chk, tp, 0, &mut vec![false; values.len()]).expect("hash column");
+    h
 }
 
 /// Go `collation_test.go::prepareCollationData` string triples.
@@ -1425,18 +1448,8 @@ fn test_hash_chunk_row_collation() {
         let tp = FieldType::new(FieldTypeCode::String).with_collation(collation);
         let binary = collation_name == "binary";
         for (a, b) in collation_strings() {
-            let h1 = hash_row(
-                &[Datum::new_collation_string_datum(a, collation)],
-                std::slice::from_ref(&tp),
-                &[0],
-            )
-            .expect("hash row");
-            let h2 = hash_row(
-                &[Datum::new_collation_string_datum(b, collation)],
-                std::slice::from_ref(&tp),
-                &[0],
-            )
-            .expect("hash row");
+            let h1 = hash_row(&[Datum::new_collation_string_datum(a, collation)], std::slice::from_ref(&tp));
+            let h2 = hash_row(&[Datum::new_collation_string_datum(b, collation)], std::slice::from_ref(&tp));
             if binary {
                 assert_ne!(h1, h2, "{collation_name} {a}/{b}");
             } else {
@@ -1454,19 +1467,13 @@ fn test_hash_chunk_columns_collation() {
         ("utf8_general_ci", true),
         ("utf8_unicode_ci", true),
     ];
-    let rows_a: Vec<Vec<Datum>> = collation_strings()
-        .iter()
-        .map(|(a, _)| vec![Datum::new_string_datum(*a)])
-        .collect();
+    let rows_a: Vec<Datum> = collation_strings().iter().map(|(a, _)| Datum::new_string_datum(*a)).collect();
     for (collation_name, should_match) in collation_pairs {
         let collation = Collation::from_name(collation_name).expect("known collation");
         let tp = FieldType::new(FieldTypeCode::String).with_collation(collation);
-        let rows_b: Vec<Vec<Datum>> = collation_strings()
-            .iter()
-            .map(|(_, b)| vec![Datum::new_string_datum(*b)])
-            .collect();
-        let (h1s, _) = hash_column(&rows_a, &tp, 0, None, false).expect("hash column");
-        let (h2s, _) = hash_column(&rows_b, &tp, 0, None, false).expect("hash column");
+        let rows_b: Vec<Datum> = collation_strings().iter().map(|(_, b)| Datum::new_string_datum(*b)).collect();
+        let h1s = hash_columns(&rows_a, &tp);
+        let h2s = hash_columns(&rows_b, &tp);
         for (h1, h2) in h1s.iter().zip(h2s.iter()) {
             assert_eq!(h1 == h2, should_match, "{collation_name}");
         }

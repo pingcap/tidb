@@ -26,7 +26,6 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use tidb_goruntime::time::Instant;
 use crate::access_path::HandleOutputColumn;
-use crate::access_path::LookupProbePart;
 use tidb_executor_join::index_lookup::LookupProbeBound;
 use crate::apply::NestedLoopApplyExec;
 use tidb_executor_internal_exec::index_usage_reporter::CopIndexUsageExec;
@@ -37,11 +36,9 @@ use tidb_executor_join::executor::HashJoinV2Plan;
 use crate::index_merge_reader::IndexMergeReaderExecutor;
 use crate::index_merge_reader::MergeByItem;
 use crate::index_merge_reader::PartialHandleSource;
-use tidb_executor_join::join::IndexLookupPlan;
-use tidb_executor_join::join::IndexLookupSource;
-use tidb_executor_join::join::IndexProbeKeyDomain;
-use tidb_executor_join::join::JoinExec;
-use tidb_executor_join::join::JoinKind;
+use tidb_executor_join::hash_join_v1::{HashJoinCtxV1, HashJoinKeys, HashJoinV1Build, HashJoinV1Exec, ProbeJoiners};
+use tidb_executor_join::index_lookup_hash_join::IndexNestedLoopHashJoin;
+use tidb_executor_join::index_lookup_join::{HashKeys, IndexLookUpJoin, IndexLookUpJoinBuild, InnerCtx, OuterCtx};
 use tidb_executor_join::joiner::new_joiner;
 use tidb_executor_join::joiner::JoinType as JoinerType;
 use tidb_executor_join::joiner::JoinerChunkSizes;
@@ -68,7 +65,6 @@ use crate::table_sample::TableSampleExecutor;
 use tidb_executor_sortexec::topn::TopNExec;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
-use tidb_datatype::FieldTypeCode;
 use tidb_expression_aggregation::AggFuncDesc;
 use tidb_expression_aggregation::AggFunctionMode;
 use tidb_expr::column::Column;
@@ -532,9 +528,9 @@ impl<'a> ExecutorBuilder<'a> {
             PhysicalPlan::UnionAll(_) => self.build_union_all(plan),
             PhysicalPlan::HashJoin(join) => self.build_hash_join(plan, join),
             PhysicalPlan::MergeJoin(join) => self.build_merge_join(plan, join),
-            PhysicalPlan::IndexJoin(join) => self.build_index_join(plan, join, None),
+            PhysicalPlan::IndexJoin(join) => self.build_index_look_up_join(plan, join, None),
             PhysicalPlan::IndexHashJoin(join) => {
-                self.build_index_join(plan, &join.physical_index_join, Some(join.keep_outer_order))
+                self.build_index_look_up_join(plan, &join.physical_index_join, Some(join.keep_outer_order))
             }
             PhysicalPlan::Selection(selection) => self.build_selection(plan, selection),
             PhysicalPlan::HashAgg(agg) => self.build_hash_agg(plan, agg),
@@ -718,29 +714,19 @@ impl<'a> ExecutorBuilder<'a> {
         } else {
             join.default_values.clone()
         };
-        let output_offsets =
-            physical_join_output_offsets(plan, join.join_type, left_exec.schema(), right_exec.schema())?;
-        let children_used = mark_children_used_cols(join.join_type, &output_offsets, left_types.len())
-            .ok_or_else(|| DriverError::unsupported("a merge join's output interleaves its children's columns"))?;
-        let condition_schema =
-            tidb_expr::schema::merge_schema(Some(left_exec.schema()), Some(right_exec.schema()))
-                .ok_or_else(|| DriverError::unsupported("a physical join has no condition schema"))?;
-        let (init_chunk_size, max_chunk_size) = ctx.executor_chunk_sizes();
+        let children_used = join_children_used_cols(plan, join.join_type, left_exec.schema(), right_exec.schema())?;
+        let other_conditions = join_other_conditions(&join.other_conditions, left_exec.schema(), right_exec.schema())?;
         let joiner = new_joiner(
             ctx.clone(),
             joiner_type(join.join_type),
             inner_is_left,
             &default_values,
-            resolve_expressions(&join.other_conditions, &condition_schema)?,
+            other_conditions,
             left_types,
             right_types,
             Some(children_used),
             false,
-            JoinerChunkSizes {
-                vectorized: ctx.enable_vectorized_expression(),
-                init_chunk_size,
-                max_chunk_size,
-            },
+            joiner_chunk_sizes(ctx),
         );
         let table = |child_index, child: &dyn Executor, keys: &[Column], filters: &[Expression]| {
             let join_keys = keys.iter().cloned().map(Expression::Column).collect::<Vec<_>>();
@@ -760,10 +746,7 @@ impl<'a> ExecutorBuilder<'a> {
         // The optimizer pushes the inner table's filters down to TiKV or into
         // a Selection.
         if !inner_filters.is_empty() {
-            return Err(DriverError::Mysql(
-                tidb_terror::MysqlError::from_terror(&tidb_exeerrors::ERR_BUILD_EXECUTOR)
-                    .annotate("merge join's inner filter should be empty."),
-            ));
+            return Err(build_executor_error("merge join's inner filter should be empty."));
         }
         tidb_metrics::executor::EXECUTOR_COUNTER_MERGE_JOIN_EXEC.inc();
         Ok(Box::new(MergeJoinExec::new(MergeJoinBuild {
@@ -778,10 +761,7 @@ impl<'a> ExecutorBuilder<'a> {
             ctx: ctx.clone(),
             memory: ctx.statement_memory(),
             vectorized: ctx.enable_vectorized_expression(),
-            runtime_stats: ctx
-                .executor_runtime_stats_source()
-                .cloned()
-                .map(|source| (source, i64::from(plan.id()))),
+            runtime_stats: join_runtime_stats(ctx, plan),
         })))
     }
 
@@ -1400,219 +1380,127 @@ impl<'a> ExecutorBuilder<'a> {
     /// Go `buildIndexLookUpJoin`, or, for a `PhysicalIndexHashJoin`
     /// (`keep_outer_order` set), `buildIndexNestedLoopHashJoin`, which wraps the
     /// same lookup join with one joiner per inner worker.
-    fn build_index_join(
-        &mut self,
-        plan: &PhysicalPlan,
-        join: &tidb_planner_core_operator_physicalop::PhysicalIndexJoin,
-        keep_outer_order: Option<bool>,
-    ) -> Result<Box<dyn Executor>, DriverError> {
-        let catalog = self.is;
-        let ctx = self.ctx;
-        let [left_plan, right_plan] = plan.children() else {
-            return Err(DriverError::unsupported(
-                "a physical index join has the wrong child count",
-            ));
-        };
-        if join.inner_child_idx > 1 {
-            return Err(DriverError::unsupported(
-                "a physical index join has an invalid inner child",
-            ));
-        }
-        let (inner_plan, outer_plan, inner_conditions, outer_conditions) = if join.inner_child_idx == 0
-        {
-            (
-                left_plan,
-                right_plan,
-                &join.left_conditions,
-                &join.right_conditions,
-            )
-        } else {
-            (
-                right_plan,
-                left_plan,
-                &join.right_conditions,
-                &join.left_conditions,
-            )
-        };
-        if !inner_conditions.is_empty() {
-            return Err(DriverError::unsupported(
-                "a physical index join retained a condition on its inner side",
-            ));
-        }
-        // Go `OuterCtx.Filter`: the outer filter only marks `outerMatch`, so an
-        // outer row that fails it looks nothing up and reaches the joiner's miss
-        // path.
-        let outer = self.build(outer_plan)?;
-        let outer_filter = resolve_expressions(outer_conditions, outer.schema())?;
-        let left_schema = plan_schema(left_plan)?;
-        let right_schema = plan_schema(right_plan)?;
-        let condition_schema = tidb_expr::schema::merge_schema(Some(&left_schema), Some(&right_schema))
-            .ok_or_else(|| DriverError::unsupported("a physical index join has no condition schema"))?;
-        let (left_keys, right_keys) = if join.outer_hash_keys.is_empty() {
-            (&join.left_join_keys, &join.right_join_keys)
-        } else if join.inner_child_idx == 0 {
-            (&join.inner_hash_keys, &join.outer_hash_keys)
-        } else {
-            (&join.outer_hash_keys, &join.inner_hash_keys)
-        };
-        // Go `buildIndexLookUpJoin`: "Use the probe table's collation" -- the
-        // lookup keys and the outer hash types both take the INNER key's
-        // collation, so `ascii_bin` 'A' finds and matches `general_ci` 'a'.
-        let inner_keys = if join.inner_child_idx == 0 {
-            left_keys
-        } else {
-            right_keys
-        };
-        let equalities = left_keys
-            .iter()
-            .zip(right_keys)
-            .enumerate()
-            .map(|(index, (left, right))| {
-                let collation = inner_keys
-                    .get(index)
-                    .and_then(|inner| inner.ret_type.as_deref())
-                    .filter(|field_type| field_type.eval_type() == tidb_datatype::EvalType::String)
-                    .map(FieldType::collation);
-                join_key_equality(
-                    left,
-                    right,
-                    &left_schema,
-                    &right_schema,
-                    join.is_null_eq.get(index).copied().unwrap_or(false),
-                    collation,
-                )
-            })
-            .collect_results()?;
-        let key_flags = |key: &tidb_expr::column::Column| key.ret_type.as_deref().map_or(0, FieldType::raw_flags);
-        let hash_key_flags: Vec<(u64, u64)> = left_keys
-            .iter()
-            .zip(right_keys)
-            .map(|(left, right)| (key_flags(left), key_flags(right)))
-            .collect();
-        let other_conditions = resolve_expressions(&join.other_conditions, &condition_schema)?;
-        let (probe_keys, probe_parts) = index_join_probe_shape(join)?;
-        let probe_key_domains = index_join_probe_key_domains(join, &probe_parts, catalog, ctx)?;
-        let probe_bounds = join
-            .compare_filters
-            .as_ref()
-            .map(|filters| {
-                filters
-                    .ops
-                    .iter()
-                    .copied()
-                    .zip(&filters.args)
-                    .map(|(_, argument)| {
-                        resolve_expression(argument.clone(), outer.schema())
-                            .map(|arg| LookupProbeBound { arg })
-                    })
-                    .collect_results()
-            })
-            .transpose()?
-            .unwrap_or_default();
-        let source = IndexLookupSource::Builder(Arc::new(self.new_data_reader_builder(inner_plan, join)?));
-        let lookup_is_left = join.inner_child_idx == 0;
-        let lookup = IndexLookupPlan {
-            lookup_is_left,
-            probe_keys,
-            probe_key_domains,
-            source,
-            outer_filter,
-            outer_not_null: Vec::new(),
-            inner_not_null: Vec::new(),
-            probe_bounds,
-        };
-        let schema_types = |schema: &Schema| -> Vec<FieldType> {
-            schema
-                .columns
-                .iter()
-                .map(|column| {
-                    column
-                        .ret_type
-                        .as_deref()
-                        .map_or_else(|| FieldType::new(FieldTypeCode::LongLong), tidb_datatype::FieldType::clone)
-                })
-                .collect()
-        };
-        let (left_types, right_types) = (schema_types(&left_schema), schema_types(&right_schema));
-        let output_offsets =
-            physical_join_output_offsets(plan, join.join_type, &left_schema, &right_schema)?;
-        // Go's joiner appends the left child's columns before the right's; a
-        // physical index join's schema is never interleaved.
-        let Some(children_used) =
-            mark_children_used_cols(join.join_type, &output_offsets, left_types.len())
-        else {
-            return Err(DriverError::unsupported(
-                "an index join's output interleaves its children's columns",
-            ));
-        };
-        tidb_metrics::executor::EXECUTOR_COUNTER_INDEX_LOOKUP_JOIN.inc();
-        self.build_index_look_up_join(
-            plan,
-            join,
-            outer,
-            lookup,
-            equalities,
-            hash_key_flags,
-            other_conditions,
-            left_types,
-            right_types,
-            children_used,
-            keep_outer_order,
-        )
-    }
-
-    /// Go `executorBuilder.buildIndexLookUpJoin` (and, for an `IndexHashJoin`,
-    /// `buildIndexNestedLoopHashJoin`): the executor over Go's `Joiner`
-    /// (`NewJoiner(..., v.OtherConditions, ..., childrenUsedSchema)`).
-    #[allow(clippy::too_many_arguments)]
     fn build_index_look_up_join(
         &mut self,
         plan: &PhysicalPlan,
         join: &tidb_planner_core_operator_physicalop::PhysicalIndexJoin,
-        outer: Box<dyn Executor>,
-        lookup: IndexLookupPlan,
-        equalities: Vec<Expression>,
-        hash_key_flags: Vec<(u64, u64)>,
-        other_conditions: Vec<Expression>,
-        left_types: Vec<FieldType>,
-        right_types: Vec<FieldType>,
-        children_used: (Vec<usize>, Vec<usize>),
         keep_outer_order: Option<bool>,
     ) -> Result<Box<dyn Executor>, DriverError> {
         let ctx = self.ctx;
-        let inner_width = if join.inner_child_idx == 0 {
-            left_types.len()
-        } else {
-            right_types.len()
+        let [left_plan, right_plan] = plan.children() else {
+            return Err(DriverError::unsupported("a physical index join has the wrong child count"));
         };
+        let inner_is_left = join.inner_child_idx == 0;
+        let (inner_plan, outer_plan) = if inner_is_left { (left_plan, right_plan) } else { (right_plan, left_plan) };
+        let outer = self.build(outer_plan)?;
+        let inner_schema = plan_schema(inner_plan)?;
+        let mut inner_types = Vec::with_capacity(inner_schema.columns.len());
+        for column in &inner_schema.columns {
+            let ret_type = column.ret_type.as_ref();
+            let ret_type = ret_type.ok_or_else(|| DriverError::unsupported("an index join's inner column has no type"))?;
+            let mut inner_type = tidb_datatype::FieldType::clone(ret_type);
+            // `ConvertTo` converts the outer keys to these types, so a length
+            // would give a truncate error (issue 21232).
+            if inner_type.eval_type() == tidb_datatype::EvalType::String {
+                inner_type.set_flen(tidb_datatype::UNSPECIFIED_LENGTH);
+            }
+            inner_types.push(inner_type);
+        }
+        let hash_cols = |keys: &[Column], schema: &Schema| {
+            keys.iter()
+                .map(|key| {
+                    position_in_child(key, schema)
+                        .ok_or_else(|| DriverError::unsupported("an index join key is absent from its child"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let inner_hash_cols = hash_cols(&join.inner_hash_keys, &inner_schema)?;
+        let outer_hash_cols = hash_cols(&join.outer_hash_keys, outer.schema())?;
+        // Use the probe table's collation.
+        let mut outer_types = outer.ret_field_types().to_vec();
+        for ((outer_col, inner_col), key) in outer_hash_cols.iter().zip(&inner_hash_cols).zip(&join.outer_hash_keys) {
+            outer_types[*outer_col].set_collation(inner_types[*inner_col].collation());
+            outer_types[*outer_col].set_raw_flags(key_flags(key));
+        }
+        // The join keys give the types to hash by, and not the child's
+        // schema: under `enum = int and enum = string` one column is hashed
+        // as both.
+        let hash_keys = |cols: Vec<usize>, keys: &[Column], row_types: &[FieldType]| HashKeys {
+            types: cols
+                .iter()
+                .zip(keys)
+                .map(|(col, key)| {
+                    let mut hash_type = row_types[*col].clone();
+                    hash_type.set_raw_flags(key_flags(key));
+                    hash_type
+                })
+                .collect(),
+            cols,
+        };
+        let inner_hash = hash_keys(inner_hash_cols, &join.inner_hash_keys, &inner_types);
+        let outer_hash = hash_keys(outer_hash_cols, &join.outer_hash_keys, &outer_types);
+        let mut hash_is_null_eq = join.is_null_eq.clone();
+        hash_is_null_eq.resize(inner_hash.cols.len(), false);
+
+        let (left_types, right_types, inner_conditions, outer_conditions) = if inner_is_left {
+            (&inner_types, &outer_types, &join.left_conditions, &join.right_conditions)
+        } else {
+            (&outer_types, &inner_types, &join.right_conditions, &join.left_conditions)
+        };
+        if !inner_conditions.is_empty() {
+            return Err(build_executor_error("join's inner condition should be empty"));
+        }
+        let outer_filter = resolve_expressions(outer_conditions, outer.schema())?;
+        let last_col_helper = join
+            .compare_filters
+            .iter()
+            .flat_map(|filters| &filters.args)
+            .map(|argument| {
+                resolve_expression(argument.clone(), outer.schema()).map(|arg| LookupProbeBound { arg })
+            })
+            .collect_results()?;
+        // Go `ColLens[keyOff2IdxOff[i]]` of each key.
+        let col_lens = join
+            .key_off2_idx_off
+            .iter()
+            .map(|idx_off| join.idx_col_lens.get(*idx_off as usize).copied().unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH))
+            .collect();
         let default_values = if join.default_values.is_empty() {
-            vec![tidb_datatype::Datum::Null; inner_width]
+            vec![tidb_datatype::Datum::Null; inner_types.len()]
         } else {
             join.default_values.clone()
         };
+        let (left_schema, right_schema) = (plan_schema(left_plan)?, plan_schema(right_plan)?);
+        let other_conditions = join_other_conditions(&join.other_conditions, &left_schema, &right_schema)?;
+        let children_used = join_children_used_cols(plan, join.join_type, &left_schema, &right_schema)?;
         let joiner = new_joiner(
             ctx.clone(),
             joiner_type(join.join_type),
-            join.inner_child_idx == 0,
+            inner_is_left,
             &default_values,
             other_conditions,
-            &left_types,
-            &right_types,
+            left_types,
+            right_types,
             Some(children_used),
             false,
-            JoinerChunkSizes {
-                vectorized: ctx.enable_vectorized_expression(),
-                init_chunk_size: ctx.executor_chunk_sizes().0,
-                max_chunk_size: ctx.executor_chunk_sizes().1,
-            },
+            joiner_chunk_sizes(ctx),
         );
-        let build = tidb_executor_join::join::IndexLookUpJoinBuild {
+        let reader_builder = Arc::new(self.new_data_reader_builder(inner_plan, join)?);
+        tidb_metrics::executor::EXECUTOR_COUNTER_INDEX_LOOKUP_JOIN.inc();
+        let build = IndexLookUpJoinBuild {
             meta: meta(ctx, plan, plan_schema(plan)?),
             outer,
-            plan: lookup,
-            equalities,
-            hash_key_flags,
-            left_width: left_types.len(),
+            outer_ctx: OuterCtx { row_types: outer_types, hash: outer_hash, filter: outer_filter },
+            inner_ctx: InnerCtx {
+                reader_builder,
+                row_types: inner_types,
+                hash: inner_hash,
+                hash_is_null_eq,
+                // The hash keys start with the join keys.
+                key_cols: (0..join.inner_join_keys.len()).collect(),
+                col_lens,
+                last_col_helper,
+            },
             joiner,
             is_outer_join: join.join_type.is_outer_join(),
             ctx: ctx.clone(),
@@ -1621,26 +1509,15 @@ impl<'a> ExecutorBuilder<'a> {
             concurrency: ctx.index_lookup_join_concurrency(),
             max_batch_size: ctx.index_join_batch_size(),
             index_ranges: join.ranges.clone(),
-            // Go `AdaptiveLimitEligible`: the outer physical property keeps order.
             adaptive_limit_eligible: plan
                 .child_req_prop(1 - join.inner_child_idx)
                 .is_some_and(tidb_planner_property::PhysicalProperty::need_keep_order),
-            runtime_stats: ctx
-                .executor_runtime_stats_source()
-                .cloned()
-                .map(|source| (source, i64::from(plan.id()))),
+            runtime_stats: join_runtime_stats(ctx, plan),
         };
-        // Go `buildIndexNestedLoopHashJoin` wraps the same executor with one
-        // joiner per inner worker.
-        if let Some(keep_outer_order) = keep_outer_order {
-            return Ok(Box::new(
-                tidb_executor_join::join::IndexNestedLoopHashJoin::new(build, keep_outer_order)
-                    .map_err(DriverError::Exec)?,
-            ));
-        }
-        Ok(Box::new(
-            tidb_executor_join::join::IndexLookUpJoin::new(build).map_err(DriverError::Exec)?,
-        ))
+        Ok(match keep_outer_order {
+            Some(keep_outer_order) => Box::new(IndexNestedLoopHashJoin::new(build, keep_outer_order)),
+            None => Box::new(IndexLookUpJoin::new(build)),
+        })
     }
 
     /// Go `buildTableReader`.
@@ -3132,7 +3009,7 @@ fn attach_adaptive_limit_controller(
     // Only projections may intervene between Limit and an eligible join or
     // reader.
     let root = child.adaptive_limit_node()?;
-    if let Some(index_join) = root.downcast_mut::<tidb_executor_join::join::IndexLookUpJoin<crate::StmtContext>>() {
+    if let Some(index_join) = root.downcast_mut::<IndexLookUpJoin<crate::StmtContext>>() {
         if !index_join.adaptive_limit_eligible() {
             return None;
         }
@@ -3170,7 +3047,7 @@ fn attach_adaptive_limit_controller(
             let mut next: &mut dyn std::any::Any = outer;
             for _ in 0..nested_joins {
                 let nested_join = next
-                    .downcast_mut::<tidb_executor_join::join::IndexLookUpJoin<crate::StmtContext>>()
+                    .downcast_mut::<IndexLookUpJoin<crate::StmtContext>>()
                     .expect("checked by adaptive_limit_nested_index_joins");
                 let nested = AdaptiveLimitController::new_nested_join(
                     AdaptiveLimitConfig {
@@ -3250,9 +3127,9 @@ fn test_adaptive_limit_eligibility_windows() {
 fn adaptive_limit_nested_index_joins(outer: &mut dyn std::any::Any) -> usize {
     let mut count = 0;
     let mut outer = outer;
-    while outer.is::<tidb_executor_join::join::IndexLookUpJoin<crate::StmtContext>>() {
+    while outer.is::<IndexLookUpJoin<crate::StmtContext>>() {
         let nested_join = outer
-            .downcast_mut::<tidb_executor_join::join::IndexLookUpJoin<crate::StmtContext>>()
+            .downcast_mut::<IndexLookUpJoin<crate::StmtContext>>()
             .expect("checked by is");
         if !nested_join.adaptive_limit_eligible() || nested_join.has_adaptive_limit_controller() {
             return 0;
@@ -3287,19 +3164,6 @@ pub(crate) fn embedded_table_scan(plan: &PhysicalPlan) -> Option<&PhysicalTableS
     }
 }
 
-fn join_kind(join_type: LogicalJoinType) -> Result<JoinKind, DriverError> {
-    match join_type {
-        LogicalJoinType::Inner => Ok(JoinKind::Inner),
-        LogicalJoinType::LeftOuter => Ok(JoinKind::Left),
-        LogicalJoinType::RightOuter => Ok(JoinKind::Right),
-        LogicalJoinType::Semi => Ok(JoinKind::Semi),
-        LogicalJoinType::AntiSemi => Ok(JoinKind::AntiSemi),
-        LogicalJoinType::LeftOuterSemi => Ok(JoinKind::LeftOuterSemi),
-        LogicalJoinType::AntiLeftOuterSemi => Ok(JoinKind::AntiLeftOuterSemi),
-        LogicalJoinType::FullOuter => Ok(JoinKind::Full),
-    }
-}
-
 fn joiner_type(join_type: LogicalJoinType) -> JoinerType {
     match join_type {
         LogicalJoinType::Inner => JoinerType::Inner,
@@ -3309,67 +3173,61 @@ fn joiner_type(join_type: LogicalJoinType) -> JoinerType {
         LogicalJoinType::AntiSemi => JoinerType::AntiSemiJoin,
         LogicalJoinType::LeftOuterSemi => JoinerType::LeftOuterSemiJoin,
         LogicalJoinType::AntiLeftOuterSemi => JoinerType::AntiLeftOuterSemiJoin,
-        // Go master `NewJoiner`: a full outer join's hash join builds its two
-        // joiners as a left and a right outer join.
-        LogicalJoinType::FullOuter => panic!("unsupported join type in func NewJoiner()"),
+        LogicalJoinType::FullOuter => JoinerType::FullOuter,
     }
 }
 
-fn filtered_join_child(
-    plan: &PhysicalPlan,
-    child: Box<dyn Executor>,
+/// Go `errors.Annotate(exeerrors.ErrBuildExecutor, message)`.
+fn build_executor_error(message: &'static str) -> DriverError {
+    DriverError::Mysql(
+        tidb_terror::MysqlError::from_terror(&tidb_exeerrors::ERR_BUILD_EXECUTOR).annotate(message),
+    )
+}
+
+/// Go `col.RetType.GetFlag()` of a join key.
+fn key_flags(key: &Column) -> u64 {
+    key.ret_type.as_deref().map_or(0, FieldType::raw_flags)
+}
+
+/// A join's `OtherConditions` over its left child's columns, then its
+/// right one's.
+fn join_other_conditions(
     conditions: &[Expression],
-    ctx: &crate::StmtContext,
-) -> Result<Box<dyn Executor>, DriverError> {
-    if conditions.is_empty() {
-        return Ok(child);
-    }
-    let schema = child.schema().clone();
-    let filters = resolve_expressions(conditions, &schema)?;
-    Ok(Box::new(SelectionExec::new(
-        meta(ctx, plan, schema),
-        filters,
-        child,
-        ctx.clone(),
-        ctx.statement_memory(),
-    )))
-}
-
-/// The equality of one join key pair over the joined row, comparing strings
-/// under `collation` when one is given. Go binds each key to a position of
-/// its own child ([`position_in_child`]), so each is looked up there.
-fn join_key_equality(
-    left: &Column,
-    right: &Column,
     left_schema: &Schema,
     right_schema: &Schema,
-    null_safe: bool,
-    collation: Option<tidb_charset::Collation>,
-) -> Result<Expression, DriverError> {
-    let joined = |key: &Column, child: &Schema, start: usize| {
-        let at = position_in_child(key, child)
-            .ok_or_else(|| DriverError::unsupported("a physical join key does not resolve in its child"))?;
-        let mut key = key.clone();
-        key.index = (start + at) as i64;
-        Ok::<_, DriverError>(Expression::Column(key))
-    };
-    let mut expression = tidb_expr::new_function(
-        &tidb_exprctx::NoColumns,
-        if null_safe { "nulleq" } else { "eq" },
-        FieldType::new(FieldTypeCode::Tiny),
-        vec![
-            joined(left, left_schema, 0)?,
-            joined(right, right_schema, left_schema.len())?,
-        ],
-    )
-    .map_err(|error| DriverError::from(crate::ExecError::Eval(error)))?;
-    if let (Some(collation), Expression::ScalarFunction(function)) = (collation, &mut expression) {
-        function
-            .collation
-            .set_charset_and_collation(collation.charset().name(), collation.name());
+) -> Result<Vec<Expression>, DriverError> {
+    if conditions.is_empty() {
+        return Ok(Vec::new());
     }
-    crate::driver::planner_bridge::materialize_physical_expression(&mut expression);
-    Ok(expression)
+    let schema = tidb_expr::schema::merge_schema(Some(left_schema), Some(right_schema))
+        .ok_or_else(|| DriverError::unsupported("a physical join has no condition schema"))?;
+    resolve_expressions(conditions, &schema)
+}
+
+/// Each child's columns a physical join outputs ([`mark_children_used_cols`]).
+fn join_children_used_cols(
+    plan: &PhysicalPlan,
+    join_type: LogicalJoinType,
+    left_schema: &Schema,
+    right_schema: &Schema,
+) -> Result<(Vec<usize>, Vec<usize>), DriverError> {
+    let output_offsets = physical_join_output_offsets(plan, join_type, left_schema, right_schema)?;
+    mark_children_used_cols(join_type, &output_offsets, left_schema.len())
+        .ok_or_else(|| DriverError::unsupported("a join's output interleaves its children's columns"))
+}
+
+/// What Go's `NewJoiner` reads from the session.
+fn joiner_chunk_sizes(ctx: &crate::StmtContext) -> JoinerChunkSizes {
+    let (init_chunk_size, max_chunk_size) = ctx.executor_chunk_sizes();
+    JoinerChunkSizes { vectorized: ctx.enable_vectorized_expression(), init_chunk_size, max_chunk_size }
+}
+
+/// Where a join registers its runtime stats, with its plan id.
+fn join_runtime_stats(
+    ctx: &crate::StmtContext,
+    plan: &PhysicalPlan,
+) -> Option<(Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>, i64)> {
+    ctx.executor_runtime_stats_source().cloned().map(|source| (source, i64::from(plan.id())))
 }
 
 fn join_output_offsets(
@@ -3397,8 +3255,7 @@ fn join_output_offsets(
 }
 
 /// The output offsets of a physical join. A `LeftOuterSemi` join appends its
-/// 0/1 marker column AFTER the outer child's columns (`JoinExec`'s semi paths
-/// call `append_datum(outer_row.len(), ...)`), so the marker is in neither
+/// 0/1 marker column AFTER the outer child's columns, so the marker is in neither
 /// child schema and `join_output_offsets` cannot place it.
 fn physical_join_output_offsets(
     plan: &PhysicalPlan,
@@ -3422,220 +3279,6 @@ fn physical_join_output_offsets(
         }
         _ => join_output_offsets(&schema, left_schema, right_schema),
     }
-}
-
-fn index_join_probe_shape(
-    join: &tidb_planner_core_operator_physicalop::PhysicalIndexJoin,
-) -> Result<(Vec<usize>, Vec<LookupProbePart>), DriverError> {
-    let mut dynamic = join
-        .key_off2_idx_off
-        .iter()
-        .copied()
-        .enumerate()
-        .filter_map(|(key, index)| usize::try_from(index).ok().map(|index| (index, key)))
-        .collect::<Vec<_>>();
-    // Go `buildIndexJoinInner2TableScan` maps every join key on the handle
-    // to it but looks up by the first one only ("Add to newOuterJoinKeys
-    // only once"); the join still compares every key pair.
-    dynamic.sort_unstable();
-    dynamic.dedup_by_key(|(index, _)| *index);
-    // Go builds an index join with no join key on the index when its lookup
-    // is the constant prefix plus a compare filter on the next column
-    // (`t1.c_int in (?, ?)` and `t1.c_str <= t2.c_str`): each outer row then
-    // contributes only its filter bounds.
-    if dynamic.is_empty() && join.compare_filters.is_none() {
-        return Err(DriverError::unsupported(
-            "a physical index join retained no usable lookup key",
-        ));
-    }
-    // Go's template width covers the join keys and the EQ/IN columns; a
-    // comparison manager or a static next-column range owns the last slot.
-    let prefix_len = match &join.compare_filters {
-        Some(filters) => filters.target_index_offset,
-        None => {
-            let width = join.ranges.first().map_or(0, |range| range.low_val.len());
-            let width = if index_join_template_has_tail(join) { width - 1 } else { width };
-            width.max(dynamic.last().expect("non-empty above").0 + 1)
-        }
-    };
-    if dynamic
-        .last()
-        .is_some_and(|(index, _)| *index >= prefix_len)
-    {
-        return Err(DriverError::unsupported(
-            "a physical index-join CompareFilters target overlaps a lookup key",
-        ));
-    }
-    let probe_keys = dynamic.iter().map(|(_, key)| *key).collect::<Vec<_>>();
-    // A range's exclusion flags describe its last slot only.
-    let has_tail = index_join_template_has_tail(join);
-    let mut parts = Vec::with_capacity(prefix_len);
-    for index in 0..prefix_len {
-        if let Some((position, _)) = dynamic
-            .iter()
-            .enumerate()
-            .find(|(_, (object_index, _))| *object_index == index)
-        {
-            parts.push(LookupProbePart::Dynamic(position));
-            continue;
-        }
-        let values = join
-            .ranges
-            .iter()
-            .map(|range| {
-                let low = range.low_val.get(index)?;
-                let high = range.high_val.get(index)?;
-                (low == high && (has_tail || (!range.low_exclude && !range.high_exclude)))
-                    .then(|| low.clone())
-            })
-            .collect::<Option<Vec<_>>>()
-            .filter(|values| !values.is_empty())
-            .ok_or_else(|| {
-                DriverError::unsupported("an index-join lookup prefix has no fixed range template")
-            })?;
-        if values.iter().all(|value| value == &values[0]) {
-            parts.push(LookupProbePart::Constant(values[0].clone()));
-        } else {
-            parts.push(LookupProbePart::Alternatives(values));
-        }
-    }
-    Ok((probe_keys, parts))
-}
-
-/// Whether Go's template ranges end in a static next-column range
-/// (`nextColRange`) rather than a point.
-fn index_join_template_has_tail(join: &tidb_planner_core_operator_physicalop::PhysicalIndexJoin) -> bool {
-    join.compare_filters.is_none()
-        && join.ranges.iter().any(|range| {
-            range.low_exclude
-                || range.high_exclude
-                || range.low_val.last() != range.high_val.last()
-        })
-}
-
-fn index_join_probe_key_domains(
-    join: &tidb_planner_core_operator_physicalop::PhysicalIndexJoin,
-    probe_parts: &[LookupProbePart],
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-) -> Result<Vec<IndexProbeKeyDomain>, DriverError> {
-    let table_id = join.inner_access_table_id.ok_or_else(|| {
-        DriverError::unsupported("a physical index join has no retained inner table ID")
-    })?;
-    let table = catalog.physical_kv_table_ref_by_id(table_id).ok_or_else(|| {
-        DriverError::unsupported("a physical index-join table ID is absent from the catalog")
-    })?;
-    let table = table_with_plan_index(table, join.inner_access_index_id, ctx)?.into_owned();
-    let object_types = if let Some(index_id) = join.inner_access_index_id {
-        let index = table
-            .plan_indexes()
-            .find(|index| index.read().id == index_id)
-            .ok_or_else(|| {
-                DriverError::unsupported("a physical index-join index ID is absent from its table")
-            })?;
-        let mut types = index
-            .column_offsets
-            .iter()
-            .map(|offset| {
-                table
-                    .logical_columns()
-                    .get(*offset)
-                    .map(|column| column.read().field_type.clone())
-                    .ok_or_else(|| {
-                        DriverError::unsupported(
-                            "an index-join key column is absent from its retained table",
-                        )
-                    })
-            })
-            .collect_results()?;
-        // Go `fillIndexPath` (`DataSource::handle_cols_to_append`): a
-        // non-unique, non-primary secondary index carries the table's handle
-        // columns after its declared columns (either the integer handle or the
-        // clustered common-handle columns when none of them already appear in
-        // the index), which an index join may probe by.
-        if !index.read().unique && !index.read().primary {
-            if table.common_handle_offsets().is_empty() {
-                types.push(
-                    table
-                        .pk_handle_offset()
-                        .and_then(|offset| table.logical_columns().get(offset))
-                        .map_or_else(
-                            || FieldType::new(FieldTypeCode::LongLong),
-                            |column| column.read().field_type.clone(),
-                        ),
-                );
-            } else if !table
-                .common_handle_offsets()
-                .iter()
-                .any(|offset| index.column_offsets.contains(offset))
-            {
-                for offset in table.common_handle_offsets() {
-                    let field_type = table
-                        .logical_columns()
-                        .get(*offset)
-                        .map(|column| column.read().field_type.clone())
-                        .ok_or_else(|| {
-                            DriverError::unsupported(
-                                "a common-handle join key is absent from its retained table",
-                            )
-                        })?;
-                    types.push(field_type);
-                }
-            }
-        }
-        types
-    } else if !table.common_handle_offsets().is_empty() {
-        table
-            .common_handle_offsets()
-            .iter()
-            .map(|offset| {
-                table
-                    .logical_columns()
-                    .get(*offset)
-                    .map(|column| column.read().field_type.clone())
-                    .ok_or_else(|| {
-                        DriverError::unsupported(
-                            "a common-handle join key is absent from its retained table",
-                        )
-                    })
-            })
-            .collect_results()?
-    } else {
-        vec![table
-            .pk_handle_offset()
-            .and_then(|offset| table.logical_columns().get(offset))
-            .map_or_else(
-                || FieldType::new(FieldTypeCode::LongLong),
-                |column| column.read().field_type.clone(),
-            )]
-    };
-
-    let dynamic_count = probe_parts
-        .iter()
-        .filter(|part| matches!(part, LookupProbePart::Dynamic(_)))
-        .count();
-    let mut domains = vec![None; dynamic_count];
-    for (object_offset, part) in probe_parts.iter().enumerate() {
-        let LookupProbePart::Dynamic(dynamic_offset) = part else {
-            continue;
-        };
-        let field_type = object_types.get(object_offset).cloned().ok_or_else(|| {
-            DriverError::unsupported("an index-join lookup key exceeds its retained object")
-        })?;
-        let prefix_length = join
-            .idx_col_lens
-            .get(object_offset)
-            .copied()
-            .unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH);
-        domains[*dynamic_offset] = Some(IndexProbeKeyDomain {
-            field_type,
-            prefix_length,
-        });
-    }
-    domains
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| DriverError::unsupported("an index-join lookup key domain is incomplete"))
 }
 
 /// Go `indexJoinLookupChildIdx`: physical table IDs cannot distinguish aliases.
@@ -3676,8 +3319,6 @@ pub(crate) fn full_update_reader_builder(
 /// over `buildKvRangesForIndexJoin`.
 struct DataReaderBuilder {
     plan: PhysicalPlan,
-    /// Go `innerCtx.rowTypes`.
-    ret_types: Vec<FieldType>,
     ctx: crate::StmtContext,
     is: SessionExtendedInfoSchema,
     /// Go `PhysicalIndexJoin.Ranges`, `KeyOff2IdxOff` and `CompareFilters`.
@@ -3755,16 +3396,6 @@ impl DataReaderBuilder {
             .ok_or_else(|| DriverError::unsupported("physical table ID is absent from the catalog"))?;
         let usage_index_id = usage_index_id
             .or_else(|| tidb_executor_internal_exec::index_usage_reporter::get_cluster_index_id(&table));
-        // Go `KeyColIDs`, aligned with the probe keys, which arrive in the
-        // index's column order.
-        let mut key_col_ids: Vec<(i64, i64)> = join
-            .key_off2_idx_off
-            .iter()
-            .zip(&join.inner_join_keys)
-            .filter(|(off, _)| **off >= 0)
-            .map(|(off, key)| (*off, key.id))
-            .collect();
-        key_col_ids.sort_unstable();
         let table_info = table.read_meta();
         let global_index = usage_index_id.is_some_and(|index_id| {
             table_info.indices.iter_deref().any(|index| index.read().id == index_id && index.read().global)
@@ -3773,11 +3404,10 @@ impl DataReaderBuilder {
         let partitioned =
             (table_info.get_partition_info().is_some() && !ctx.static_partition_prune()).then(|| Arc::clone(&table));
         Ok(Some(Self {
-            key_col_ids: key_col_ids.into_iter().map(|(_, id)| id).collect(),
+            key_col_ids: join.inner_join_keys.iter().map(|key| key.id).collect(),
             partitioned,
             global_index,
             plan: inner.clone(),
-            ret_types: meta(ctx, inner, plan_schema(inner)?).ret_field_types().to_vec(),
             ctx: ctx.clone(),
             is: catalog.clone(),
             ranges: join.ranges.clone(),
@@ -4317,10 +3947,6 @@ impl DataReaderBuilder {
 }
 
 impl tidb_executor_join::index_lookup::IndexJoinReaderBuilder for DataReaderBuilder {
-    fn ret_field_types(&self) -> &[FieldType] {
-        &self.ret_types
-    }
-
     fn build_executor_for_index_join(
         &self,
         probes: tidb_executor_join::index_lookup::IndexJoinProbes,
@@ -4506,125 +4132,29 @@ fn mark_children_used_cols(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_join_from_child_execs(
-    plan: &PhysicalPlan,
-    join_type: LogicalJoinType,
-    left_join_keys: &[Column],
-    right_join_keys: &[Column],
-    is_null_eq: &[bool],
-    left_conditions: &[Expression],
-    right_conditions: &[Expression],
-    other_conditions: &[Expression],
-    left: Box<dyn Executor>,
-    right: Box<dyn Executor>,
-    ctx: &crate::StmtContext,
-) -> Result<JoinExec<crate::StmtContext>, DriverError> {
-    // ON predicates on a preserved side control matching, not whether that
-    // row exists. Go installs these as OuterFilter and emits failed rows
-    // through the joiner's unmatched path.
-    // A full outer join preserves both sides (Go master keeps both side
-    // filters inside the hash join: `FullOuterJoinBuildFilter` /
-    // `FullOuterJoinProbeFilter`).
-    let preserve_left = matches!(
-        join_type,
-        LogicalJoinType::LeftOuter
-            | LogicalJoinType::LeftOuterSemi
-            | LogicalJoinType::AntiSemi
-            | LogicalJoinType::AntiLeftOuterSemi
-            | LogicalJoinType::FullOuter
-    );
-    let preserve_right = matches!(join_type, LogicalJoinType::RightOuter | LogicalJoinType::FullOuter);
-    let left = filtered_join_child(
-        plan,
-        left,
-        if preserve_left { &[] } else { left_conditions },
-        ctx,
-    )?;
-    let right = filtered_join_child(
-        plan,
-        right,
-        if preserve_right {
-            &[]
-        } else {
-            right_conditions
-        },
-        ctx,
-    )?;
-    let left_schema = left.schema().clone();
-    let right_schema = right.schema().clone();
-    let condition_schema =
-        tidb_expr::schema::merge_schema(Some(left.schema()), Some(right.schema()))
-            .ok_or_else(|| DriverError::unsupported("a physical join has no condition schema"))?;
-    let mut conditions = left_join_keys
-        .iter()
-        .zip(right_join_keys)
-        .enumerate()
-        .map(|(index, (left, right))| {
-            // Go's hash-join builder takes the comparison collation from
-            // EqualConditions, not from a freshly constructed boolean type.
-            if let PhysicalPlan::HashJoin(join) = plan {
-                if let Some(condition) = join.equal_conditions.get(index) {
-                    return resolve_expression(
-                        Expression::ScalarFunction(condition.clone()),
-                        &condition_schema,
-                    );
-                }
-            }
-            join_key_equality(
-                left,
-                right,
-                &left_schema,
-                &right_schema,
-                is_null_eq.get(index).copied().unwrap_or(false),
-                None,
-            )
-        })
-        .collect_results()?;
-    // Go's null-aware anti-join keeps its `NAEQConditions` on its own field,
-    // separate from `EqualConditions`/`OtherConditions`
-    // (`buildHashJoinFromChildExecs`, `builder.go`); kept separate here too
-    // (`JoinExec::set_na_conditions`, below) rather than folded into the
-    // shared `conditions` list, so the executor never has to re-derive
-    // which entries came from that field.
-    let na_conditions = if let PhysicalPlan::HashJoin(join) = plan {
-        join.na_equal_conditions
-            .iter()
-            .map(|condition| {
-                resolve_expression(
-                    Expression::ScalarFunction(condition.clone()),
-                    &condition_schema,
-                )
-            })
-            .collect_results()?
-    } else {
-        Vec::new()
-    };
-    conditions.extend(resolve_expressions(other_conditions, &condition_schema)?);
-    if preserve_left {
-        conditions.extend(resolve_expressions(left_conditions, &condition_schema)?);
+/// The key columns of one child of a hash join and the types they are hashed
+/// as. The join keys give the types, and not the child's schema: under
+/// `enum = int and enum = string` one column is hashed as both. The
+/// comparison's collation is `conditions`'.
+fn hash_join_keys(
+    child: &dyn Executor,
+    keys: &[Column],
+    conditions: &[tidb_expr::expression::SharedScalarFunction],
+) -> Result<(Vec<usize>, Vec<FieldType>), DriverError> {
+    let mut key_col_idx = Vec::with_capacity(keys.len());
+    let mut types = Vec::with_capacity(keys.len());
+    for (i, key) in keys.iter().enumerate() {
+        let at = position_in_child(key, child.schema())
+            .ok_or_else(|| DriverError::unsupported("a hash join key is absent from its child"))?;
+        let mut key_type = child.ret_field_types()[at].clone();
+        key_type.set_raw_flags(key_flags(key));
+        if let Some(condition) = conditions.get(i) {
+            key_type.set_collation(condition.derived_collation());
+        }
+        key_col_idx.push(at);
+        types.push(key_type);
     }
-    if preserve_right {
-        conditions.extend(resolve_expressions(right_conditions, &condition_schema)?);
-    }
-    let mut executor = JoinExec::new(
-        meta(ctx, plan, plan_schema(plan)?),
-        join_kind(join_type)?,
-        conditions,
-        left,
-        right,
-        ctx.clone(),
-        ctx.statement_memory(),
-    );
-    if !na_conditions.is_empty() {
-        executor.set_na_conditions(na_conditions);
-    }
-    let output_offsets =
-        physical_join_output_offsets(plan, join_type, &left_schema, &right_schema)?;
-    executor
-        .set_output_offsets(output_offsets)
-        .map_err(DriverError::Exec)?;
-    Ok(executor)
+    Ok((key_col_idx, types))
 }
 
 /// Go `buildHashJoinFromChildExecs`: the V1 hash join over children already
@@ -4636,39 +4166,112 @@ fn build_hash_join_from_child_execs(
     left: Box<dyn Executor>,
     right: Box<dyn Executor>,
     ctx: &crate::StmtContext,
-) -> Result<JoinExec<crate::StmtContext>, DriverError> {
-    let mut executor = build_join_from_child_execs(
-        plan,
-        join.join_type,
-        &join.left_join_keys,
-        &join.right_join_keys,
-        &join.is_null_eq,
-        &join.left_conditions,
-        &join.right_conditions,
-        &join.other_conditions,
-        left,
-        right,
-        ctx,
-    )?;
-    // Go master `buildHashJoinFromChildExecs`.
-    if join.join_type == LogicalJoinType::FullOuter && join.use_outer_to_build {
-        return Err(DriverError::Mysql(
-            tidb_terror::MysqlError::from_terror(&tidb_exeerrors::ERR_BUILD_EXECUTOR)
-                .annotate("full outer join only supports UseOuterToBuild=false"),
-        ));
+) -> Result<HashJoinV1Exec<crate::StmtContext>, DriverError> {
+    let is_full_outer_join = join.join_type == LogicalJoinType::FullOuter;
+    if is_full_outer_join && join.use_outer_to_build {
+        return Err(build_executor_error("full outer join only supports UseOuterToBuild=false"));
     }
-    let build_child_idx = if join.use_outer_to_build {
-        1usize
-            .checked_sub(join.inner_child_idx)
-            .ok_or_else(|| DriverError::unsupported("a physical hash join has an invalid inner child"))?
-    } else {
-        join.inner_child_idx
+    let left_conditions = resolve_expressions(&join.left_conditions, left.schema())?;
+    let right_conditions = resolve_expressions(&join.right_conditions, right.schema())?;
+    let inner_is_left = join.inner_child_idx == 0;
+    let inner_conditions = if inner_is_left { &left_conditions } else { &right_conditions };
+    if !is_full_outer_join && !inner_conditions.is_empty() {
+        return Err(build_executor_error("join's inner condition should be empty"));
+    }
+    let left_is_build_side = inner_is_left != join.use_outer_to_build;
+    let hash_keys = |child: &dyn Executor, keys: &[Column], na_keys: &[Column]| {
+        let (key_col_idx, mut types) = hash_join_keys(child, keys, &join.equal_conditions)?;
+        let (na_key_col_idx, na_types) = hash_join_keys(child, na_keys, &join.na_equal_conditions)?;
+        types.extend(na_types);
+        Ok::<_, DriverError>(HashJoinKeys { types, key_col_idx, na_key_col_idx })
     };
-    executor.set_hash_build_is_left(build_child_idx == 0);
-    executor.set_parallelism(join.concurrency);
-    executor.set_default_values(join.default_values.clone()).map_err(DriverError::Exec)?;
+    let (left_na_keys, right_na_keys) =
+        tidb_planner_core_operator_logicalop::join::get_na_join_keys(&join.na_equal_conditions);
+    let is_null_aware = !left_na_keys.is_empty();
+    let left_keys = hash_keys(&*left, &join.left_join_keys, &left_na_keys)?;
+    let right_keys = hash_keys(&*right, &join.right_join_keys, &right_na_keys)?;
+    let (build_keys, probe_keys) = if left_is_build_side { (left_keys, right_keys) } else { (right_keys, left_keys) };
+
+    let (lhs_types, rhs_types) = (left.ret_field_types().to_vec(), right.ret_field_types().to_vec());
+    let default_values = if join.default_values.is_empty() {
+        vec![tidb_datatype::Datum::Null; if inner_is_left { lhs_types.len() } else { rhs_types.len() }]
+    } else {
+        join.default_values.clone()
+    };
+    let other_conditions = join_other_conditions(&join.other_conditions, left.schema(), right.schema())?;
+    let children_used = join_children_used_cols(plan, join.join_type, left.schema(), right.schema())?;
+    let joiner = |join_type, outer_is_right, default_values: &[tidb_datatype::Datum], conditions, is_na| {
+        new_joiner(
+            ctx.clone(),
+            join_type,
+            outer_is_right,
+            default_values,
+            conditions,
+            &lhs_types,
+            &rhs_types,
+            Some(children_used.clone()),
+            is_na,
+            joiner_chunk_sizes(ctx),
+        )
+    };
+    // A full outer join uses two outer joiners: the build one takes the
+    // matched rows and the unmatched build rows, the probe one the unmatched
+    // probe rows.
+    let outer_joiner = |outer_is_left: bool, conditions: Vec<Expression>| {
+        let (join_type, inner_types) =
+            if outer_is_left { (JoinerType::LeftOuter, &rhs_types) } else { (JoinerType::RightOuter, &lhs_types) };
+        joiner(join_type, !outer_is_left, &vec![tidb_datatype::Datum::Null; inner_types.len()], conditions, false)
+    };
+    let joiners = (0..join.concurrency)
+        .map(|_| {
+            if is_full_outer_join {
+                ProbeJoiners {
+                    joiner: outer_joiner(!left_is_build_side, Vec::new()),
+                    full_join_build_joiner: Some(outer_joiner(left_is_build_side, other_conditions.clone())),
+                }
+            } else {
+                let join_type = joiner_type(join.join_type);
+                let conditions = other_conditions.clone();
+                ProbeJoiners {
+                    joiner: joiner(join_type, inner_is_left, &default_values, conditions, is_null_aware),
+                    full_join_build_joiner: None,
+                }
+            }
+        })
+        .collect();
+    let (outer_filter, build_filter, probe_filter) = if is_full_outer_join {
+        // The build filter decides whether a build row enters the hash table;
+        // the probe filter whether a probe row enters the probe matching.
+        let (build, probe) =
+            if left_is_build_side { (left_conditions, right_conditions) } else { (right_conditions, left_conditions) };
+        (Vec::new(), build, probe)
+    } else {
+        (if inner_is_left { right_conditions } else { left_conditions }, Vec::new(), Vec::new())
+    };
     tidb_metrics::executor::EXECUTOR_COUNT_HASH_JOIN_EXEC.inc();
-    Ok(executor)
+    Ok(HashJoinV1Exec::new(HashJoinV1Build {
+        meta: meta(ctx, plan, plan_schema(plan)?),
+        children: [left, right],
+        build_child_idx: usize::from(!left_is_build_side),
+        build_keys,
+        probe_keys,
+        hash_join_ctx: HashJoinCtxV1 {
+            ctx: ctx.clone(),
+            memory: ctx.statement_memory(),
+            vectorized: ctx.enable_vectorized_expression(),
+            concurrency: join.concurrency,
+            join_type: joiner_type(join.join_type),
+            is_null_eq: join.is_null_eq.clone(),
+            is_null_aware,
+            use_outer_to_build: join.use_outer_to_build,
+            is_outer_join: join.join_type.is_outer_join(),
+            outer_filter,
+            full_outer_join_build_filter: build_filter,
+            full_outer_join_probe_filter: probe_filter,
+        },
+        joiners,
+        runtime_stats: join_runtime_stats(ctx, plan),
+    }))
 }
 
 /// Go `buildHashJoinV2FromChildExecs`' join, and the projection that puts
@@ -4753,9 +4356,7 @@ fn build_hash_join_v2_from_child_execs(
         )
     };
     if !inner_conditions.is_empty() {
-        return Err(DriverError::unsupported(
-            "hash join's inner condition should be empty",
-        ));
+        return Err(build_executor_error("join's inner condition should be empty"));
     }
     let outer_filter = resolve_expressions(outer_conditions, outer_schema)?;
     let (build_filter, probe_filter) = if join.use_outer_to_build {
@@ -4763,59 +4364,12 @@ fn build_hash_join_v2_from_child_execs(
     } else {
         (vec![], outer_filter)
     };
-    let keys = join_key_offsets(
-        &join.left_join_keys,
-        &join.right_join_keys,
-        left.schema(),
-        right.schema(),
-    )?;
-    let mut left_types = Vec::with_capacity(keys.len());
-    let mut right_types = Vec::with_capacity(keys.len());
-    for (index, &(left_key, right_key)) in keys.iter().enumerate() {
-        let mut left_type = left.ret_field_types()[left_key].clone().with_flags(
-            join.left_join_keys[index]
-                .ret_type
-                .as_deref()
-                .ok_or_else(|| DriverError::unsupported("a left hash join key has no type"))?
-                .flags(),
-        );
-        let mut right_type = right.ret_field_types()[right_key].clone().with_flags(
-            join.right_join_keys[index]
-                .ret_type
-                .as_deref()
-                .ok_or_else(|| DriverError::unsupported("a right hash join key has no type"))?
-                .flags(),
-        );
-        if let Some(equality) = join.equal_conditions.get(index) {
-            let collation = equality.derived_collation();
-            left_type = left_type.with_collation(collation);
-            right_type = right_type.with_collation(collation);
-        }
-        left_types.push(left_type);
-        right_types.push(right_type);
-    }
+    let left_keys = hash_join_keys(&*left, &join.left_join_keys, &join.equal_conditions)?;
+    let right_keys = hash_join_keys(&*right, &join.right_join_keys, &join.equal_conditions)?;
     let right_as_build_side = (join.inner_child_idx == 1) != join.use_outer_to_build;
-    let (build_key_indices, probe_key_indices, build_key_types, probe_key_types) =
-        if right_as_build_side {
-            (
-                keys.iter().map(|&(_, right)| right).collect(),
-                keys.iter().map(|&(left, _)| left).collect(),
-                right_types,
-                left_types,
-            )
-        } else {
-            (
-                keys.iter().map(|&(left, _)| left).collect(),
-                keys.iter().map(|&(_, right)| right).collect(),
-                left_types,
-                right_types,
-            )
-        };
-    let condition_schema =
-        tidb_expr::schema::merge_schema(Some(left.schema()), Some(right.schema())).ok_or_else(
-            || DriverError::unsupported("a physical hash join has no condition schema"),
-        )?;
-    let other_condition = resolve_expressions(&join.other_conditions, &condition_schema)?;
+    let ((build_key_indices, build_key_types), (probe_key_indices, probe_key_types)) =
+        if right_as_build_side { (right_keys, left_keys) } else { (left_keys, right_keys) };
+    let other_condition = join_other_conditions(&join.other_conditions, left.schema(), right.schema())?;
     let mut l_used_in_other_condition = vec![];
     let mut r_used_in_other_condition = vec![];
     for column in tidb_expr::simple_expr::extract_columns_from_expressions(&other_condition, None) {
@@ -4910,27 +4464,6 @@ fn register_apply_stats_on_close(
         let snapshot = (*sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).unwrap_or_default();
         Box::new(crate::runtime_stats_groups::ApplyJoinRuntimeStats { snapshot })
     })
-}
-
-fn join_key_offsets(
-    left_keys: &[Column],
-    right_keys: &[Column],
-    left_schema: &Schema,
-    right_schema: &Schema,
-) -> Result<Vec<(usize, usize)>, DriverError> {
-    left_keys
-        .iter()
-        .zip(right_keys)
-        .map(|(left_key, right_key)| {
-            let left = position_in_child(left_key, left_schema).ok_or_else(|| {
-                DriverError::unsupported("a physical join key is absent on the left")
-            })?;
-            let right = position_in_child(right_key, right_schema).ok_or_else(|| {
-                DriverError::unsupported("a physical join key is absent on the right")
-            })?;
-            Ok((left, right))
-        })
-        .collect()
 }
 
 fn retained_table_id(plan: &PhysicalPlan) -> Result<i64, DriverError> {

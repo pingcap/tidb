@@ -270,6 +270,7 @@ impl<C> HashJoinV2Executor<C> {
             }
             JoinType::LeftOuter | JoinType::SemiJoin | JoinType::AntiSemiJoin => !right_build,
             JoinType::RightOuter => right_build,
+            JoinType::FullOuter => unreachable!("unsupported join type"),
         };
         let mut table_meta = JoinTableMeta::new(
             &plan.build_key_indices,
@@ -585,6 +586,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
                     JoinType::AntiSemiJoin => probe!(AntiSemiJoinProbe),
                     JoinType::LeftOuterSemiJoin => probe!(LeftOuterSemiJoinProbe),
                     JoinType::AntiLeftOuterSemiJoin => probe!(AntiLeftOuterSemiJoinProbe),
+                    JoinType::FullOuter => unreachable!("unsupported join type"),
                 };
                 if runtime.restored_probe_in_disk.is_empty() {
                     worker.run(probe.as_mut(), memory);

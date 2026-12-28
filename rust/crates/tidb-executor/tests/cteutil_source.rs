@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tidb_chunk::chunk::Chunk;
+use tidb_chunk::list::RowPtr;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_cteutil::CteStorage;
 use tidb_executor::StatementMemory;
@@ -150,6 +151,15 @@ fn test_spill_to_disk() {
     }
 }
 
+/// The first ten rows, by Go `GetRow`.
+fn rows_of(storage: &CteStorage, field_type: &FieldType) -> Vec<Vec<Datum>> {
+    let types = std::slice::from_ref(field_type);
+    let mut chk_buf = storage.new_chunk();
+    (0..10)
+        .map(|row| storage.with_row(RowPtr::new(0, row), &mut chk_buf, |row| row.get_datum_row(types)).unwrap())
+        .collect()
+}
+
 #[test]
 fn test_reopen() {
     let mut storage = CteStorage::new(vec![int_type()], 10, unlimited_memory());
@@ -163,9 +173,7 @@ fn test_reopen() {
     storage.add_chunk(input.copy_construct_sel()).unwrap();
     assert_eq!(storage.num_chunks(), 1);
     assert_eq!(
-        (0..10)
-            .map(|row| storage.get_row(0, row).unwrap())
-            .collect::<Vec<_>>(),
+        rows_of(&storage, &int_type()),
         (0..10)
             .map(|value| vec![Datum::Int(value)])
             .collect::<Vec<_>>()
@@ -176,9 +184,7 @@ fn test_reopen() {
     storage.add_chunk(input).unwrap();
     assert_eq!(storage.num_chunks(), 1);
     assert_eq!(
-        (0..10)
-            .map(|row| storage.get_row(0, row).unwrap())
-            .collect::<Vec<_>>(),
+        rows_of(&storage, &int_type()),
         (0..10)
             .map(|value| vec![Datum::Int(value)])
             .collect::<Vec<_>>()
@@ -202,17 +208,13 @@ fn test_swap_data() {
 
     ints.swap_data(&mut strings).unwrap();
     assert_eq!(
-        (0..10)
-            .map(|row| ints.get_row(0, row).unwrap())
-            .collect::<Vec<_>>(),
+        rows_of(&ints, &string_type),
         (0..10)
             .map(|value| vec![Datum::new_string_datum(value.to_string())])
             .collect::<Vec<_>>()
     );
     assert_eq!(
-        (0..10)
-            .map(|row| strings.get_row(0, row).unwrap())
-            .collect::<Vec<_>>(),
+        rows_of(&strings, &int_type()),
         (0..10)
             .map(|value| vec![Datum::Int(value)])
             .collect::<Vec<_>>()

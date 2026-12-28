@@ -1131,6 +1131,18 @@ impl RowContainer {
         self.get_chunk(chk_idx).map(RowContainerChunk::into_snapshot)
     }
 
+    /// Every chunk, shared as [`Self::alias_chunk`] shares one, while the
+    /// container is in memory; `None` once it has spilled. A reader that
+    /// follows many [`RowPtr`]s takes the container's lock once for all.
+    pub fn alias_chunks(&self) -> Option<Vec<Chunk>> {
+        let mut records = write_unpoisoned(&self.shared.records);
+        if records.in_disk.is_some() {
+            return None;
+        }
+        let in_memory = &mut records.in_memory;
+        Some((0..in_memory.num_chunks()).map(|index| in_memory.get_chunk_mut(index).alias()).collect())
+    }
+
     pub(crate) fn get_chunk_snapshot(&self, chk_idx: usize) -> Result<Chunk, DiskError> {
         self.get_chunk(chk_idx)
             .map(RowContainerChunk::into_snapshot)
@@ -1147,24 +1159,28 @@ impl RowContainer {
         ptr: RowPtr,
         chk: &mut Chunk,
     ) -> Result<RowContainerRow, DiskError> {
-        let mut records = write_unpoisoned(&self.shared.records);
-        match &records.in_disk {
-            Some(in_disk) => {
+        {
+            let records = read_unpoisoned(&self.shared.records);
+            if let Some(in_disk) = &records.in_disk {
                 if let Some(error) = &records.spill_error {
                     return Err(DiskError::Owned(error.clone()));
                 }
                 let row_index = in_disk.get_row_and_append_to_existing_chunk(ptr, chk)?;
-                Ok(RowContainerRow {
+                return Ok(RowContainerRow {
                     inner: RowContainerRowInner::Appended { row_index },
-                })
-            }
-            None => {
-                let (chunk, row_index) = records.in_memory.alias_row_owner(ptr);
-                Ok(RowContainerRow {
-                    inner: RowContainerRowInner::InMemory { chunk, row_index },
-                })
+                });
             }
         }
+        // Sharing the row's columns changes the chunk they are in.
+        let mut records = write_unpoisoned(&self.shared.records);
+        if records.in_disk.is_some() {
+            drop(records);
+            return self.get_row_and_append_to_chunk_if_in_disk(ptr, chk);
+        }
+        let (chunk, row_index) = records.in_memory.alias_row_owner(ptr);
+        Ok(RowContainerRow {
+            inner: RowContainerRowInner::InMemory { chunk, row_index },
+        })
     }
 
     /// Visits a row without manufacturing an alias snapshot when the

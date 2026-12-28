@@ -1786,16 +1786,6 @@ impl<'a> MppExec<'a> for ProjExec<'a> {
     }
 }
 
-/// Go `hash/fnv.New64` (FNV-1) over `bytes`.
-fn fnv64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &byte in bytes {
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        hash ^= u64::from(byte);
-    }
-    hash
-}
-
 /// Go `exchSenderExec`: sends its child's rows through a tunnel to each
 /// target task (all of them to each, or each row to one by its hash).
 pub(crate) struct ExchSenderExec<'a> {
@@ -1845,14 +1835,18 @@ impl ExchSenderExec<'_> {
                 for row in chk {
                     // use hash values to get unique uint64 to mod.
                     // collect all the hash key datum.
-                    let hashed = match tidb_codec::hash_row(&row, &self.hash_key_types, &self.hash_key_offsets) {
-                        Ok(hashed) => hashed,
-                        Err(err) => {
-                            self.send_err(err.to_string());
-                            return;
-                        }
-                    };
-                    let hash_key = fnv64(&hashed) % self.tunnels.len() as u64;
+                    let mut hash_vals = tidb_codec::Fnv64::default();
+                    let hashed = tidb_chunk::mutrow::MutRow::mut_row_from_datums(&row);
+                    if let Err(err) = tidb_codec::hash_chunk_row(
+                        &mut hash_vals,
+                        hashed.to_row(),
+                        &self.hash_key_types,
+                        &self.hash_key_offsets,
+                    ) {
+                        self.send_err(err.to_string());
+                        return;
+                    }
+                    let hash_key = hash_vals.sum64() % self.tunnels.len() as u64;
                     target_chunks[hash_key as usize].push(row);
                 }
                 for (i, tunnel) in self.tunnels.iter().enumerate() {

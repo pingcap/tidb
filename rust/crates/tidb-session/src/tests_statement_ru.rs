@@ -239,6 +239,7 @@ fn a_joins_accepted_pairs_are_its_output_units() {
     run(&mut session, "create table mj2 (a int, b int, key(a))");
     run(&mut session, "insert into mj1 values (1,1),(2,2),(3,3),(4,4)");
     run(&mut session, "insert into mj2 values (1,1),(1,2),(2,3),(2,4),(3,5),(9,9)");
+    run(&mut session, "set tidb_hash_join_version = 'legacy'");
     for (sql, want) in [
         (
             "select /*+ MERGE_JOIN(mj1, mj2) */ * from mj1 join mj2 on mj1.a = mj2.a",
@@ -252,6 +253,14 @@ fn a_joins_accepted_pairs_are_its_output_units() {
             "select /*+ MERGE_JOIN(mj1, mj2) */ * from mj1 where a in (select a from mj2 where mj2.b > 1)",
             ("MergeJoin", "3", "3.00"),
         ),
+        // The version 1 hash join, by the setting or by the join's shape.
+        ("select /*+ HASH_JOIN(mj1, mj2) */ * from mj1 join mj2 on mj1.a = mj2.a", ("HashJoin", "5", "5.00")),
+        (
+            "select /*+ HASH_JOIN(mj1, mj2) */ * from mj1 left join mj2 on mj1.a = mj2.a and mj1.b + mj2.b > 4",
+            ("HashJoin", "5", "5.00"),
+        ),
+        ("select * from mj1 join mj2 on mj1.a < mj2.a", ("HashJoin", "8", "24.00")),
+        ("select * from mj1 where a not in (select a from mj2)", ("HashJoin", "1", "3.00")),
     ] {
         let (_, rows) =
             crate::tests_support::query_rows(&mut session, &format!("explain analyze format='ru' {sql}"));

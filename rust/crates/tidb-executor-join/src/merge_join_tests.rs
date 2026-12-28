@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::{ExecError, MergeJoinBuild, MergeJoinExec, MergeJoinTable};
-use crate::join::tests::{eq_on, in_eq_residual, join_of, run, schema_of, NoColumns, RowSource};
-use crate::join::JoinKind;
+use crate::hash_join_v1::tests::HashJoin;
+use crate::test_kit::{as_multiset, eq_on, in_eq_residual, run, schema_of, NoColumns, RowSource, CHUNK};
 use crate::joiner::{new_joiner, JoinType, JoinerChunkSizes};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -24,8 +24,6 @@ use tidb_expr::builtin_compare::get_cmp_function;
 use tidb_expr::expression::Expression;
 use tidb_vardef::OomAction;
 use tidb_variable::mem_quota::StatementMemory;
-
-const CHUNK: usize = 1024;
 
 /// A merge join over two sources of `width` integer columns, built as Go
 /// `buildMergeJoin` does.
@@ -108,11 +106,7 @@ impl Merge {
 }
 
 /// The kinds both the merge and the hash join test compare.
-const OUTER_KINDS: [(JoinType, JoinKind); 3] = [
-    (JoinType::Inner, JoinKind::Inner),
-    (JoinType::LeftOuter, JoinKind::Left),
-    (JoinType::RightOuter, JoinKind::Right),
-];
+const OUTER_KINDS: [JoinType; 3] = [JoinType::Inner, JoinType::LeftOuter, JoinType::RightOuter];
 
 /// What the statement wrote to spill files at most.
 fn spilled_bytes(memory: &StatementMemory) -> i64 {
@@ -150,29 +144,18 @@ fn large_duplicate_group_merge(memory: StatementMemory) -> MergeJoinExec<NoColum
     Merge { memory, ..Merge::on(JoinType::Inner, &[(0, 0)]) }.rows(left, right, 2)
 }
 
-/// A multiset comparison: the merge path emits in KEY order and the hash
-/// path in OUTER-ROW order, so the two agree on rows without agreeing on
-/// their sequence. That difference is the algorithm, not a bug -- Go's
-/// merge join reorders the result the same way, which is why its plans
-/// still carry a `Sort` above when the query asked for one.
-pub(crate) fn as_multiset(mut rows: Vec<Vec<i64>>) -> Vec<Vec<i64>> {
-    rows.sort_unstable();
-    rows
-}
-
 /// The merge path must produce the same ROWS as the hash path for every
 /// join kind, over sorted data with duplicate keys on BOTH sides (the
 /// group-by-group cross product), keys matched on neither side, and NULL
 /// keys (which must match nothing, not even each other).
 #[test]
 fn merge_path_matches_the_hash_path_row_for_row() {
-    for (join_type, kind) in OUTER_KINDS {
+    for join_type in OUTER_KINDS {
         let left = sorted_fixture(200, 7, true);
         let right = sorted_fixture(200, 5, true);
         let mut merged = Merge::on(join_type, &[(0, 0)]).rows(left.clone(), right.clone(), 2);
-        let mut hashed = join_of(kind, vec![eq_on(0, 0, 2)], left, right, 2);
-        assert!(hashed.is_hash_join());
-        assert_eq!(as_multiset(run(&mut merged)), as_multiset(run(&mut hashed)), "{kind:?}");
+        let mut hashed = HashJoin::on(join_type, &[(0, 0)]).rows(left, right, 2);
+        assert_eq!(as_multiset(run(&mut merged)), as_multiset(run(&mut hashed)), "{join_type:?}");
     }
 }
 
@@ -185,7 +168,7 @@ fn residual_conditions_still_filter_merged_groups() {
     let right = sorted_fixture(150, 5, false);
     let mut merged = Merge { other_conditions: vec![eq_on(1, 1, 2)], ..Merge::on(JoinType::LeftOuter, &[(0, 0)]) }
         .rows(left.clone(), right.clone(), 2);
-    let mut hashed = join_of(JoinKind::Left, vec![eq_on(0, 0, 2), eq_on(1, 1, 2)], left, right, 2);
+    let mut hashed = HashJoin::on(JoinType::LeftOuter, &[(0, 0), (1, 1)]).rows(left, right, 2);
     assert_eq!(as_multiset(run(&mut merged)), as_multiset(run(&mut hashed)));
 }
 
@@ -214,7 +197,7 @@ fn an_outer_filter_refuses_matches_not_rows() {
 /// the semantics.
 #[test]
 fn a_descending_merge_finds_the_same_matches() {
-    for (join_type, kind) in OUTER_KINDS {
+    for join_type in OUTER_KINDS {
         for composite in [false, true] {
             let mut left = sorted_fixture(120, 7, true);
             let mut right = sorted_fixture(120, 5, true);
@@ -224,18 +207,16 @@ fn a_descending_merge_finds_the_same_matches() {
             for row in &mut right {
                 row.swap(0, 1);
             }
-            let mut conditions = vec![eq_on(0, 1, 2)];
             let mut keys = vec![(0, 1)];
             if composite {
-                conditions.push(eq_on(1, 0, 2));
                 keys.push((1, 0));
             }
             let mut merged = Merge { desc: true, ..Merge::on(join_type, &keys) }.rows(left.clone(), right.clone(), 2);
-            let mut hashed = join_of(kind, conditions, left, right, 2);
+            let mut hashed = HashJoin::on(join_type, &keys).rows(left, right, 2);
             assert_eq!(
                 as_multiset(run(&mut merged)),
                 as_multiset(run(&mut hashed)),
-                "{kind:?}, composite={composite}"
+                "{join_type:?}, composite={composite}"
             );
         }
     }

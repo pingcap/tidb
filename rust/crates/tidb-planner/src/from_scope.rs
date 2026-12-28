@@ -24,7 +24,7 @@ use tidb_infoschema::{split_table_path, TableEntry};
 use tidb_hack::GoCaseCompare;
 
 /// The joined `FROM` scope: every table's columns concatenated left to right,
-/// which is the row layout [`JoinExec`] produces.
+/// which is the row layout the join executors produce.
 ///
 /// `NATURAL`/`USING` coalescing does not change that row layout at all -- it
 /// is expressed here, as the two pieces of naming a coalesced join adds on

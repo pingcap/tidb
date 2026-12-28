@@ -29,9 +29,6 @@ use tidb_kv::KeyRange;
 /// and, with a next-column comparison (`cwc`), the template's last slot
 /// rebuilt from each content's comparison values and the task's ranges
 /// unioned. `index_id` -1 is the common handle.
-///
-/// The probe keys arrive in the index's column order, so the `j`-th key
-/// fills the `j`-th smallest of the index offsets.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_kv_ranges_for_index_join(
     zone: &tidb_datatype::SessionTimeZone,
@@ -47,18 +44,15 @@ pub(crate) fn build_kv_ranges_for_index_join(
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
-    let mut idx_offs: Vec<usize> =
-        key_off2_idx_off.iter().filter_map(|off| usize::try_from(*off).ok()).collect();
-    idx_offs.sort_unstable();
     let last_pos = ranges[0].low_val.len() - 1;
     let mut ranges = ranges.to_vec();
     let mut kv_ranges = Vec::with_capacity(ranges.len() * probes.keys.len());
     let mut tmp_datum_ranges = Vec::with_capacity(probes.keys.len());
     for (keys, bounds) in probes.keys.iter().zip(probes.bound_values.iter().chain(std::iter::repeat(&Vec::new()))) {
         for ran in &mut ranges {
-            for (key, idx_off) in keys.iter().zip(&idx_offs) {
-                ran.low_val[*idx_off] = key.clone();
-                ran.high_val[*idx_off] = key.clone();
+            for (key, idx_off) in keys.iter().zip(key_off2_idx_off) {
+                ran.low_val[*idx_off as usize] = key.clone();
+                ran.high_val[*idx_off as usize] = key.clone();
             }
         }
         let Some(cwc) = cwc else {
@@ -124,18 +118,15 @@ pub(crate) fn build_ranges_for_index_join(
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
-    let mut idx_offs: Vec<usize> =
-        key_off2_idx_off.iter().filter_map(|off| usize::try_from(*off).ok()).collect();
-    idx_offs.sort_unstable();
     let last_pos = ranges[0].low_val.len() - 1;
     let mut ranges = ranges.to_vec();
     let mut ret_ranges = Vec::with_capacity(ranges.len() * probes.keys.len());
     let mut tmp_datum_ranges = Vec::with_capacity(probes.keys.len());
     for (keys, bounds) in probes.keys.iter().zip(probes.bound_values.iter().chain(std::iter::repeat(&Vec::new()))) {
         for ran in &mut ranges {
-            for (key, idx_off) in keys.iter().zip(&idx_offs) {
-                ran.low_val[*idx_off] = key.clone();
-                ran.high_val[*idx_off] = key.clone();
+            for (key, idx_off) in keys.iter().zip(key_off2_idx_off) {
+                ran.low_val[*idx_off as usize] = key.clone();
+                ran.high_val[*idx_off as usize] = key.clone();
             }
         }
         let Some(cwc) = cwc else {

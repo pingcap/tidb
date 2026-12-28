@@ -23,8 +23,6 @@ code	tidb-dxf-scheduler::on_resuming tidb-dxf-scheduler::on_reverting	108
 code	tidb-dxf-scheduler::on_resuming tidb-dxf-scheduler::on_running	115
 code	tidb-dxf-scheduler::on_reverting tidb-dxf-scheduler::on_running	109
 code	tidb-dxf-scheduler::start_scheduler tidb-dxf-taskexecutor::start_allocated_task_executor	42
-code	tidb-executor-join::close tidb-executor-join::close	136
-code	tidb-executor-join::drain_probe_chunk tidb-executor-join::naaj_residual_matches	144
 code	tidb-executor-join::try_to_match_outers tidb-executor-join::try_to_match_outers	105
 code	tidb-executor::add_function tidb-planner-core-operator-physicalop::with_heavy_cost_function_for_tiflash_prefetch	51
 code	tidb-executor::batch_point_get_executor tidb-executor::point_get_executor	134	Go has both: buildPointGet and buildBatchPointGet build two executors; what they share is PointRead
@@ -71,7 +69,6 @@ idle	tidb-ast::get_full_text_parser_type_by_name	14
 idle	tidb-autoid::transfer	21
 idle	tidb-bindinfo::set_binding	13
 idle	tidb-bitmap::unsafe_is_set	7
-idle	tidb-bitmap::unsafe_set	7
 idle	tidb-br::check_tidb_version	7
 idle	tidb-br::database_settings_compatible	11
 idle	tidb-br::get_incomplete_range	5
@@ -176,7 +173,6 @@ idle	tidb-extworkload::abort_gcv2_for_upgrade	7
 idle	tidb-filter::apply_on	17
 idle	tidb-funcdep::closure_of_lax	22
 idle	tidb-go-zoneinfo::go_time_quote	5
-idle	tidb-hack::mock_seed_for_test	11
 idle	tidb-hack::to_swiss_map	10
 idle	tidb-hint::register_restricted_hint_checker	5
 idle	tidb-infoschema::get_schema_version	4
@@ -456,8 +452,7 @@ name	grpc_code	2
 name	handle_column	2
 name	has_null_value	2
 name	has_prefix	3
-name	hash_column	4
-name	hash_row	2
+name	hash_column	3
 name	hex_bytes	2
 name	histogram_definitions	2
 name	histogram_opts	2
@@ -830,7 +825,6 @@ same	tidb-executor-aggfuncs::update_partial_result@func_max_min.rs tidb-executor
 same	tidb-executor-importer::as_int tidb-executor-importer::as_string	45
 same	tidb-executor-importer::open_data_engine tidb-executor-importer::open_index_engine	60
 same	tidb-executor-join::clone_joiner@joiner.rs tidb-executor-join::clone_joiner@joiner.rs	34
-same	tidb-executor-join::on_match tidb-executor-join::on_miss_match	31
 same	tidb-executor-join::try_to_match_inners@joiner.rs tidb-executor-join::try_to_match_inners@joiner.rs	184
 same	tidb-executor::admits@mem_reader.rs tidb-executor::admits@mem_reader.rs	57
 same	tidb-executor::build_batch_point_get tidb-executor::build_point_get	45	Go has both; each is one call of build_point_reader
@@ -1077,6 +1071,7 @@ tiny	tidb-autoid-service::seek_to_first_auto_id_unsigned tidb-autoid::seek_to_fi
 tiny	tidb-autoid::call tidb-store-driver-txn::call	15	a one-line deadline of each transaction type
 tiny	tidb-br::from_session tidb-expensivequery::new	19
 tiny	tidb-checksum::close tidb-encrypt::close	16
+tiny	tidb-chunk::get_row tidb-executor-join::row	21	the probe's chkBuf chunks, which it swaps for the build side's own; no List
 tiny	tidb-chunk::read_shared tidb-stats::read	19
 tiny	tidb-codec::encode_int tikv-client-rs::encode_int	17
 tiny	tidb-codec::encode_int_desc tikv-client-rs::encode_int_desc	20
@@ -1345,7 +1340,7 @@ words	tidb-executor-join::collect_outer_join_candidates_mode tidb-executor-join:
 words	tidb-executor-join::collect_outer_join_candidates_mode tidb-executor-join::probe_right_build	20
 words	tidb-executor-join::collect_outer_join_candidates_mode tidb-executor-join::produce_result	24
 words	tidb-executor-join::init_for_scan_row_table@lib.rs tidb-executor-join::init_for_scan_row_table@semi_probe.rs	9
-words	tidb-executor-join::run_tasks@index_lookup_hash_join.rs tidb-executor-join::run_tasks@index_lookup_join.rs	23
+words	tidb-executor-join::run_tasks@index_lookup_hash_join.rs tidb-executor-join::run_tasks@index_lookup_join.rs	15
 words	tidb-executor-join::scan_row_table@lib.rs tidb-executor-join::scan_row_table@semi_probe.rs	19
 words	tidb-executor-sortexec::close@lib.rs tidb-executor-sortexec::close@topn.rs	13
 words	tidb-executor-windows::append_frame_results tidb-executor-windows::produce	15

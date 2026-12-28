@@ -52,9 +52,9 @@ fn wrong_value_for_var(name: &str, value: &str) -> MysqlError {
     )
 }
 
-/// Go `w.wg.RunWithRecover(run, recoverFn, label)`: a panic ends this
+/// What the callers of `w.wg.RunWithRecover` do with a panic: it ends this
 /// goroutine alone, with its line.
-fn run_with_recover(what: &str, run: impl FnOnce()) {
+fn recover_with_log(what: &str, run: impl FnOnce()) {
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
         bg_logger().info(
             &format!("workload repository {what} panic"),
@@ -538,7 +538,7 @@ impl Worker {
         let worker = Arc::clone(self);
         let thread = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
             .name("workloadrepo-prestart".to_owned()), move || {
-                run_with_recover("prestart", || worker.run_repository(owner, store, stop));
+                recover_with_log("prestart", || worker.run_repository(owner, store, stop));
             })
             .map_err(|error| error.to_string())?;
         state.threads.push(thread);
@@ -640,11 +640,11 @@ impl Worker {
         stop: Arc<AtomicBool>,
     ) {
         tidb_goruntime::thread::scope(|scope| {
-            scope.spawn(|| run_with_recover("sample", || self.run_sampling_loop(&stop)));
-            scope.spawn(|| run_with_recover("snapshot", || {
+            scope.spawn(|| recover_with_log("sample", || self.run_sampling_loop(&stop)));
+            scope.spawn(|| recover_with_log("snapshot", || {
                 self.run_snapshot_loop(owner.as_ref(), store.as_ref(), &stop);
             }));
-            scope.spawn(|| run_with_recover("housekeeper", || {
+            scope.spawn(|| recover_with_log("housekeeper", || {
                 self.run_housekeeping_loop(owner.as_ref(), &stop);
             }));
         });
