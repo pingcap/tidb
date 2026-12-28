@@ -52,7 +52,9 @@ struct BasicJoinGroupInfo {
 struct JoinGroupResult {
     group: Vec<LogicalPlan>,
     has_outer_join: bool,
-    join_order_hints: Vec<Arc<tidb_planner_util::misc::JoinHints>>,
+    /// `None` is Go's nil `HintInfo`: a join whose LEADING hint was already
+    /// found inapplicable and cleared.
+    join_order_hints: Vec<Option<Arc<tidb_planner_util::misc::JoinHints>>>,
     info: BasicJoinGroupInfo,
     column_expressions: BTreeMap<i64, Expression>,
 }
@@ -99,7 +101,7 @@ fn optimize_recursive(
         let original_join_root = plan.clone();
         let original_schema = plan.schema().cloned();
         let original_names = plan.output_names().to_vec();
-        let result = extract_join_group(context, &mut plan);
+        let result = extract_join_group_impl(context, &mut plan);
         if result.group.len() > 1 {
             let attempt = (|| {
                 let mut group = Vec::with_capacity(result.group.len());
@@ -227,7 +229,8 @@ fn without_projection_inline<'a>(context: &RuleContext<'a>) -> RuleContext<'a> {
     }
 }
 
-fn extract_join_group(context: &RuleContext<'_>, plan: &mut LogicalPlan) -> JoinGroupResult {
+/// Go `extractJoinGroupImpl`.
+fn extract_join_group_impl(context: &RuleContext<'_>, plan: &mut LogicalPlan) -> JoinGroupResult {
     if let LogicalPlan::Selection(selection) = plan {
         if context.join_reorder_through_sel
             && !selection.conditions.iter().any(|condition| {
@@ -235,7 +238,7 @@ fn extract_join_group(context: &RuleContext<'_>, plan: &mut LogicalPlan) -> Join
             })
         {
             if let [child @ LogicalPlan::Join(_)] = selection.base.children_mut().as_mut_slice() {
-                let mut result = extract_join_group(context, child);
+                let mut result = extract_join_group_impl(context, child);
                 let conditions = tidb_planner_core_joinorder::substitute_cols_in_exprs(
                     &selection.conditions,
                     &result.column_expressions,
@@ -259,37 +262,43 @@ fn extract_join_group(context: &RuleContext<'_>, plan: &mut LogicalPlan) -> Join
         return single_group(plan.clone());
     };
     let mut join_order_hints = Vec::new();
-    let current_leading = if join.prefer_join_order {
-        join.hint_info.clone()
+    let mut current_leading = None;
+    if join.prefer_join_order {
+        // The hint may not take effect, for the join type or a join method
+        // hint; its information goes back for the warning.
+        join_order_hints.push(join.hint_info.clone());
+        current_leading = join.hint_info.clone();
     } else if join.internal_prefer_join_order {
-        join.internal_hint_info.clone()
-    } else {
-        None
-    };
-    if let Some(hint) = current_leading.as_ref() {
-        join_order_hints.push(Arc::clone(hint));
+        join_order_hints.push(join.internal_hint_info.clone());
+        current_leading = join.internal_hint_info.clone();
     }
     let is_outer = matches!(
         join.join_type,
         LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter
     );
-    let reorderable = !(join.prefer_join_type != 0 && !context.advanced_join_hint)
-        && !join.straight_join
-        && matches!(
-            join.join_type,
-            LogicalJoinType::Inner | LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter
-        )
-        && (!is_outer || !join.equal_conditions.is_empty())
-        && !join
+    if (join.prefer_join_type != 0 && !context.advanced_join_hint)
+        || join.straight_join
+        || !(is_outer || join.join_type == LogicalJoinType::Inner)
+        || (is_outer && join.equal_conditions.is_empty())
+        // The order of joins with a NULL-safe equality would have to consider
+        // the transitivity of NULL.
+        || join
             .equal_conditions
             .iter()
             .any(|condition| condition.func_name.lowercase() == "nulleq")
-        && (context.outer_join_reorder || !is_outer);
-    if !reorderable {
+    {
         if !join_order_hints.is_empty() {
+            // The leading hint cannot work: clear it in the join.
             join.hint_info = None;
             join.internal_hint_info = None;
         }
+        return JoinGroupResult {
+            group: vec![plan.clone()],
+            join_order_hints,
+            ..JoinGroupResult::default()
+        };
+    }
+    if !context.outer_join_reorder && is_outer {
         return JoinGroupResult {
             group: vec![plan.clone()],
             join_order_hints,
@@ -336,7 +345,7 @@ fn extract_join_group(context: &RuleContext<'_>, plan: &mut LogicalPlan) -> Join
         && !left_has_hint
         && !left_preserved
     {
-        extract_join_group(context, left)
+        extract_join_group_impl(context, left)
     } else {
         single_group(left.clone())
     };
@@ -358,7 +367,7 @@ fn extract_join_group(context: &RuleContext<'_>, plan: &mut LogicalPlan) -> Join
         && !right_has_hint
         && !right_preserved
     {
-        extract_join_group(context, right)
+        extract_join_group_impl(context, right)
     } else {
         single_group(right.clone())
     };
@@ -510,7 +519,7 @@ fn try_inline_projection(
     let [child @ LogicalPlan::Join(_)] = projection.base.children_mut().as_mut_slice() else {
         return None;
     };
-    let mut child_result = extract_join_group(context, child);
+    let mut child_result = extract_join_group_impl(context, child);
     if !can_inline_projection(projection, &child_result) {
         return None;
     }
@@ -641,20 +650,18 @@ fn restore_schema_if_changed(
     Ok(LogicalPlan::Projection(Box::new(projection)))
 }
 
+/// Go `CheckAndGenerateLeadingHint`: the one LEADING hint of a join group, and
+/// whether it has different ones.
 fn check_and_generate_leading_hint(
-    hints: &[Arc<tidb_planner_util::misc::JoinHints>],
+    hints: &[Option<Arc<tidb_planner_util::misc::JoinHints>>],
 ) -> (Option<Arc<tidb_planner_util::misc::JoinHints>>, bool) {
-    let Some(first) = hints.first() else {
-        return (None, false);
-    };
-    let conflicting = hints
+    let has_diff_leading_hint = hints
         .windows(2)
-        .any(|pair| !Arc::ptr_eq(&pair[0], &pair[1]));
-    if conflicting {
-        (None, true)
-    } else {
-        (Some(Arc::clone(first)), false)
+        .any(|pair| pair[0].as_ref().map(Arc::as_ptr) != pair[1].as_ref().map(Arc::as_ptr));
+    if has_diff_leading_hint {
+        return (None, true);
     }
+    (hints.first().cloned().flatten(), false)
 }
 
 struct LegacyGroupSolver<'a, 'ctx> {
@@ -1660,11 +1667,11 @@ mod tests {
     fn conflicting_leading_hints_use_shared_owner_identity() {
         let first = Arc::new(tidb_planner_util::misc::JoinHints::default());
         let same = Arc::clone(&first);
-        assert!(check_and_generate_leading_hint(&[first.clone(), same])
+        assert!(check_and_generate_leading_hint(&[Some(first.clone()), Some(same)])
             .0
             .is_some());
         let different = Arc::new(tidb_planner_util::misc::JoinHints::default());
-        let (hint, conflicting) = check_and_generate_leading_hint(&[first, different]);
+        let (hint, conflicting) = check_and_generate_leading_hint(&[Some(first), Some(different)]);
         assert!(hint.is_none());
         assert!(conflicting);
     }
