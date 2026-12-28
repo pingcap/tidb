@@ -185,6 +185,10 @@ type operatorCtx struct {
 
 // FlattenPhysicalPlan generates a FlatPhysicalPlan from a PhysicalPlan, Insert, Delete, Update, Explain or Execute.
 func FlattenPhysicalPlan(p base.Plan, buildSideFirst bool) *FlatPhysicalPlan {
+	return flattenPhysicalPlan(p, buildSideFirst, true)
+}
+
+func flattenPhysicalPlan(p base.Plan, buildSideFirst, includeScalarSubQ bool) *FlatPhysicalPlan {
 	if p == nil {
 		return nil
 	}
@@ -215,7 +219,7 @@ func FlattenPhysicalPlan(p base.Plan, buildSideFirst bool) *FlatPhysicalPlan {
 		res.CTEs = append(res.CTEs, cteExplained)
 		flattenedCTEPlan[cteDef.CTE.IDForStorage] = struct{}{}
 	}
-	if p.SCtx() == nil || p.SCtx().GetSessionVars() == nil {
+	if !includeScalarSubQ || p.SCtx() == nil || p.SCtx().GetSessionVars() == nil {
 		return res
 	}
 	for _, scalarSubQ := range p.SCtx().GetSessionVars().MapScalarSubQ {

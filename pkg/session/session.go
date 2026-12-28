@@ -244,6 +244,8 @@ type session struct {
 	// indexUsageCollector collects index usage information.
 	idxUsageCollector *indexusage.SessionIndexUsageCollector
 
+	memDBFootprintHook func(uint64)
+
 	functionUsageMu struct {
 		syncutil.RWMutex
 		builtinFunctionUsage telemetry.BuiltinFunctionsUsage
@@ -1843,13 +1845,30 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		sqlCPUUsages = nil
 	}
 
+	oldPi := s.processInfo.Load()
+	var briefBinaryPlan string
+	var briefBinaryPlanFn func(*sessmgr.ProcessInfo) string
+	if p != nil {
+		_, isExecute := p.(*plannercore.Execute)
+		if isExecute || s.sessionVars.StmtCtx.UseCache() || len(s.sessionVars.MapScalarSubQ) > 0 {
+			if oldPi != nil && oldPi.Plan == p && oldPi.BriefBinaryPlan != "" {
+				briefBinaryPlan = oldPi.BriefBinaryPlan
+			} else {
+				briefBinaryPlan = plannercore.GetBriefBinaryPlan(p)
+			}
+		} else {
+			briefBinaryPlanFn = plannercore.GetBriefBinaryPlanFromProcessInfo
+		}
+	}
+
 	pi := sessmgr.ProcessInfo{
 		ID:                    s.sessionVars.ConnectionID,
 		Port:                  s.sessionVars.Port,
 		DB:                    s.sessionVars.CurrentDB,
 		Command:               command,
 		Plan:                  p,
-		BriefBinaryPlan:       plannercore.GetBriefBinaryPlan(p),
+		BriefBinaryPlan:       briefBinaryPlan,
+		BriefBinaryPlanFn:     briefBinaryPlanFn,
 		RedactPlanValues:      p != nil && s.sessionVars.StmtCtx.ReadsMaskedColumn,
 		RuntimeStatsColl:      s.sessionVars.StmtCtx.RuntimeStatsColl,
 		Time:                  t,
@@ -1876,14 +1895,14 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 	if pi.RedactPlanValues {
 		pi.PlanExplainRows = plannercore.GetExplainRowsForPlan(p)
 	}
-	oldPi := s.ShowProcess()
 	if p == nil {
 		// Store the last valid plan when the current plan is nil.
 		// This is for `explain for connection` statement has the ability to query the last valid plan.
-		if oldPi != nil && oldPi.Plan != nil && (len(oldPi.BriefBinaryPlan) > 0 || len(oldPi.PlanExplainRows) > 0) {
+		if oldPi != nil && oldPi.Plan != nil && (len(oldPi.BriefBinaryPlan) > 0 || oldPi.BriefBinaryPlanFn != nil || len(oldPi.PlanExplainRows) > 0) {
 			pi.Plan = oldPi.Plan
 			pi.RuntimeStatsColl = oldPi.RuntimeStatsColl
 			pi.BriefBinaryPlan = oldPi.BriefBinaryPlan
+			pi.BriefBinaryPlanFn = oldPi.BriefBinaryPlanFn
 			pi.PlanExplainRows = oldPi.PlanExplainRows
 			pi.RedactPlanValues = oldPi.RedactPlanValues
 		}
@@ -1935,7 +1954,7 @@ func (s *session) ShowAsRunning(sql string) (done func()) {
 
 // UpdateProcessInfo updates the session's process info for the running statement.
 func (s *session) UpdateProcessInfo() {
-	pi := s.ShowProcess()
+	pi := s.processInfo.Load()
 	if pi == nil || pi.CurTxnStartTS != 0 {
 		return
 	}
@@ -6013,6 +6032,24 @@ func (s *session) GetStmtStats() *stmtstats.StatementStats {
 
 // SetMemoryFootprintChangeHook sets the hook that is called when the memdb changes its size.
 // Call this after s.txn becomes valid, since TxnInfo is initialized when the txn becomes valid.
+func (s *session) onMemDBFootprintChange(mem uint64) {
+	if s.sessionVars.MemDBFootprint == nil {
+		tracker := memory.NewTracker(memory.LabelForMemDB, -1)
+		tracker.AttachTo(s.sessionVars.MemTracker)
+		s.sessionVars.MemDBFootprint = tracker
+	}
+	if s.txn.inStmtBufCleanup {
+		// ART can report previously unaccounted node allocations during cleanup.
+		// Keep the footprint accurate without interrupting this cleanup; later
+		// statements must still use the live hook and normal memory enforcement.
+		s.sessionVars.MemDBFootprint.ReplaceBytesUsedForCleanup(int64(mem))
+	} else {
+		s.sessionVars.MemDBFootprint.ReplaceBytesUsed(int64(mem))
+	}
+}
+
+// SetMemoryFootprintChangeHook sets the hook to track memory consumption of MemDB.
+// Call this after s.txn becomes valid, since TxnInfo is initialized when the txn becomes valid.
 func (s *session) SetMemoryFootprintChangeHook() {
 	if s.txn.MemHookSet() {
 		return
@@ -6022,22 +6059,10 @@ func (s *session) SetMemoryFootprintChangeHook() {
 		// work as before.
 		return
 	}
-	hook := func(mem uint64) {
-		if s.sessionVars.MemDBFootprint == nil {
-			tracker := memory.NewTracker(memory.LabelForMemDB, -1)
-			tracker.AttachTo(s.sessionVars.MemTracker)
-			s.sessionVars.MemDBFootprint = tracker
-		}
-		if s.txn.inStmtBufCleanup {
-			// ART can report previously unaccounted node allocations during cleanup.
-			// Keep the footprint accurate without interrupting this cleanup; later
-			// statements must still use the live hook and normal memory enforcement.
-			s.sessionVars.MemDBFootprint.ReplaceBytesUsedForCleanup(int64(mem))
-		} else {
-			s.sessionVars.MemDBFootprint.ReplaceBytesUsed(int64(mem))
-		}
+	if s.memDBFootprintHook == nil {
+		s.memDBFootprintHook = s.onMemDBFootprintChange
 	}
-	s.txn.SetMemoryFootprintChangeHook(hook)
+	s.txn.SetMemoryFootprintChangeHook(s.memDBFootprintHook)
 }
 
 func (s *session) EncodeStates(ctx context.Context,

@@ -71,6 +71,7 @@ type ProcessInfo struct {
 	SessionAlias          string
 	RedactSQL             string
 	BriefBinaryPlan       string
+	BriefBinaryPlanFn     func(*ProcessInfo) string
 	IndexNames            []string
 	TableIDs              []int64
 	OOMAlarmVariablesInfo OOMAlarmVariablesInfo
@@ -87,6 +88,20 @@ type ProcessInfo struct {
 func (pi *ProcessInfo) Clone() *ProcessInfo {
 	cp := *pi
 	return &cp
+}
+
+// GetBriefBinaryPlan returns the brief binary plan snapshot, computing it lazily when possible.
+func (pi *ProcessInfo) GetBriefBinaryPlan() string {
+	if pi == nil {
+		return ""
+	}
+	if pi.BriefBinaryPlan != "" {
+		return pi.BriefBinaryPlan
+	}
+	if pi.BriefBinaryPlanFn != nil && pi.Plan != nil && !pi.RedactPlanValues {
+		return pi.BriefBinaryPlanFn(pi)
+	}
+	return ""
 }
 
 // ToRowForShow returns []interface{} for the row data of "SHOW [FULL] PROCESSLIST".

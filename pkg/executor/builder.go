@@ -854,6 +854,12 @@ func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Execu
 		tblID2Handle:       v.TblID2Handle,
 		tblID2PhysTblIDCol: v.TblID2PhysTblIDCol,
 	}
+	if srcInitCap := src.InitCap(); srcInitCap > 0 && srcInitCap < e.InitCap() {
+		e.SetInitCap(srcInitCap)
+	}
+	if srcMaxChunkSize := src.MaxChunkSize(); srcMaxChunkSize > 0 && srcMaxChunkSize < e.MaxChunkSize() {
+		e.SetMaxChunkSize(srcMaxChunkSize)
+	}
 
 	// filter out temporary tables because they do not store any record in tikv and should not write any lock
 	is := e.Ctx().GetInfoSchema().(infoschema.InfoSchema)

@@ -107,28 +107,36 @@ func checkDataConsistency(
 	if err != nil {
 		return errors.Trace(err)
 	}
+	if len(indexMutations) == 0 {
+		if rowInsertion.key != nil {
+			if _, err = tablecodec.DecodeRowKey(rowInsertion.key); err != nil {
+				return errors.Trace(err)
+			}
+		}
+		return nil
+	}
 
-	columnMaps := getColumnMaps(txn, t)
+	colMaps := getTableColumnMaps(t)
 
 	// Row insertion consistency check contributes the least to defending data-index consistency, but costs most CPU resources.
 	// So we disable it for now.
 	//
 	// if rowToInsert != nil {
 	// 	if err := checkRowInsertionConsistency(
-	// 		sessVars, rowToInsert, rowInsertion, columnMaps.ColumnIDToInfo, columnMaps.ColumnIDToFieldType, t.Meta().Name.O,
+	// 		sessVars, rowToInsert, rowInsertion, colMaps.ColumnIDToInfo, colMaps.ColumnIDToFieldType, t.Meta().Name.O,
 	// 	); err != nil {
 	// 		return errors.Trace(err)
 	// 	}
 	// }
 
 	if rowInsertion.key != nil {
-		if err = checkHandleConsistency(rowInsertion, indexMutations, columnMaps.IndexIDToInfo, t.Meta()); err != nil {
+		if err = checkHandleConsistency(rowInsertion, indexMutations, colMaps.IndexIDToInfo, t.Meta()); err != nil {
 			return errors.Trace(err)
 		}
 	}
 
 	if err := checkIndexKeys(
-		tc, t, rowToInsert, rowToRemove, indexMutations, columnMaps.IndexIDToInfo, columnMaps.IndexIDToRowColInfos, extraIndexesLayout,
+		tc, t, rowToInsert, rowToRemove, indexMutations, colMaps.IndexIDToInfo, colMaps.IndexIDToRowColInfos, extraIndexesLayout,
 	); err != nil {
 		return errors.Trace(err)
 	}
@@ -536,18 +544,33 @@ func CompareIndexAndVal(tc types.Context, rowVal types.Datum, idxVal types.Datum
 	return cmpRes, err
 }
 
-// getColumnMaps tries to get the columnMaps from transaction options. If there isn't one, it builds one and stores it.
-// It saves redundant computations of the map.
-func getColumnMaps(txn kv.Transaction, t *TableCommon) columnMaps {
-	getter := func() (map[int64]columnMaps, bool) {
-		m, ok := txn.GetOption(kv.TableToColumnMaps).(map[int64]columnMaps)
-		return m, ok
+func buildColumnMaps(t *TableCommon) *columnMaps {
+	maps := columnMaps{
+		make(map[int64]*model.ColumnInfo, len(t.Meta().Columns)),
+		make(map[int64]*types.FieldType, len(t.Meta().Columns)),
+		make(map[int64]*model.IndexInfo, len(t.Indices())),
+		make(map[int64][]rowcodec.ColInfo, len(t.Indices())),
 	}
-	setter := func(maps map[int64]columnMaps) {
-		txn.SetOption(kv.TableToColumnMaps, maps)
+
+	for _, col := range t.Meta().Columns {
+		maps.ColumnIDToInfo[col.ID] = col
+		maps.ColumnIDToFieldType[col.ID] = &(col.FieldType)
 	}
-	columnMaps := getOrBuildColumnMaps(getter, setter, t)
-	return columnMaps
+	for _, index := range t.Indices() {
+		if index.Meta().Primary && t.meta.IsCommonHandle {
+			continue
+		}
+		maps.IndexIDToInfo[index.Meta().ID] = index.Meta()
+		maps.IndexIDToRowColInfos[index.Meta().ID] = BuildRowcodecColInfoForIndexColumns(index.Meta(), t.Meta())
+	}
+	return &maps
+}
+
+func getTableColumnMaps(t *TableCommon) *columnMaps {
+	if t.mutationColMaps != nil {
+		return t.mutationColMaps
+	}
+	return buildColumnMaps(t)
 }
 
 // getOrBuildColumnMaps tries to get the columnMaps from some place. If there isn't one, it builds one and stores it.
@@ -561,25 +584,7 @@ func getOrBuildColumnMaps(
 	}
 	maps, ok := tableMaps[t.tableID]
 	if !ok {
-		maps = columnMaps{
-			make(map[int64]*model.ColumnInfo, len(t.Meta().Columns)),
-			make(map[int64]*types.FieldType, len(t.Meta().Columns)),
-			make(map[int64]*model.IndexInfo, len(t.Indices())),
-			make(map[int64][]rowcodec.ColInfo, len(t.Indices())),
-		}
-
-		for _, col := range t.Meta().Columns {
-			maps.ColumnIDToInfo[col.ID] = col
-			maps.ColumnIDToFieldType[col.ID] = &(col.FieldType)
-		}
-		for _, index := range t.Indices() {
-			if index.Meta().Primary && t.meta.IsCommonHandle {
-				continue
-			}
-			maps.IndexIDToInfo[index.Meta().ID] = index.Meta()
-			maps.IndexIDToRowColInfos[index.Meta().ID] = BuildRowcodecColInfoForIndexColumns(index.Meta(), t.Meta())
-		}
-
+		maps = *buildColumnMaps(t)
 		tableMaps[t.tableID] = maps
 		setter(tableMaps)
 	}
