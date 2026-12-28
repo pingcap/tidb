@@ -3328,7 +3328,7 @@ impl crate::stored_state_service::AccountService for ClusterAccountService {
     fn load_accounts(&self) -> Result<PrivilegeRegistry, tidb_driver_error::DriverError> {
         self.accounts
             .load_accounts()
-            .map_err(tidb_driver_error::DriverError::unsupported)
+            .map_err(tidb_driver_error::DriverError::from)
     }
 
     fn system_session(
@@ -3348,7 +3348,7 @@ impl crate::stored_state_service::AccountService for ClusterAccountService {
     fn notify_update_privilege(&self, users: &[String]) -> Result<(), tidb_driver_error::DriverError> {
         self.accounts
             .notify_update_privilege(users)
-            .map_err(tidb_driver_error::DriverError::unsupported)
+            .map_err(tidb_driver_error::DriverError::from)
     }
 }
 

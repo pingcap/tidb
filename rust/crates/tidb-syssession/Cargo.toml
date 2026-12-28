@@ -28,6 +28,7 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-resolve = { path = "../tidb-resolve" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-parser = { path = "../tidb-parser" }
+tidb-terror = { path = "../tidb-terror" }
 
 [dev-dependencies]
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }

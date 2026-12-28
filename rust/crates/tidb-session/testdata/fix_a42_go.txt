@@ -1,0 +1,31 @@
+## flush_privileges_needs_the_user_and_global_tables
+drop table mysql.columns_priv
+=> NEXTGEN ERR 8267 Drop tidb system table 'mysql.columns_priv' is forbidden
+flush privileges
+drop table mysql.default_roles
+=> NEXTGEN ERR 8267 Drop tidb system table 'mysql.default_roles' is forbidden
+drop table mysql.tables_priv
+=> NEXTGEN ERR 8267 Drop tidb system table 'mysql.tables_priv' is forbidden
+drop table mysql.db
+=> NEXTGEN ERR 8267 Drop tidb system table 'mysql.db' is forbidden
+drop table mysql.role_edges
+=> NEXTGEN ERR 8267 Drop tidb system table 'mysql.role_edges' is forbidden
+flush privileges
+create user u42
+drop table mysql.global_grants
+=> NEXTGEN ERR 8267 Drop tidb system table 'mysql.global_grants' is forbidden
+flush privileges
+=> ERR 1146 Table 'mysql.global_grants' doesn't exist
+=> NEXTGEN OK
+drop table mysql.global_priv
+=> NEXTGEN ERR 8267 Drop tidb system table 'mysql.global_priv' is forbidden
+flush privileges
+=> ERR 1146 Table 'mysql.global_priv' doesn't exist
+=> NEXTGEN OK
+alter table mysql.user drop column plugin
+flush privileges
+=> ERR 8049 mysql.user
+drop table mysql.user
+=> NEXTGEN ERR 8267 Drop tidb system table 'mysql.user' is forbidden
+flush privileges
+=> ERR 8049 mysql.user

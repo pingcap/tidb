@@ -187,25 +187,25 @@ const DB_COLUMNS: &[&str] = &[
 
 pub use crate::loaded::{LoadedUser, LoadedDbGrant, LoadedTableGrant, LoadedColumnGrant, LoadedDynamicGrant, LoadedRoleEdge, LoadedDefaultRole, LoadedGlobalPriv, ClusterPrivileges};
 
-/// Where [`load_all`] reads `mysql.<table>` from: Go's `loadTable` statements
-/// on a system session.
+/// Where [`load_all`] reads `mysql.<table>` from: Go's `loadTable`'s
+/// statement on a system session.
 pub trait PrivilegeTables {
     /// `mysql.<table>` projected to `columns`, with each row's decoded column
-    /// values keyed by column ID, or `None` when the table does not exist.
-    /// `timezone` decodes TIMESTAMP columns. `users` is Go's
+    /// values keyed by column ID. `timezone` decodes TIMESTAMP columns. `users` is Go's
     /// `addUserFilterCondition`: a source that can narrow the read to those
     /// users' rows does; the loader keeps only their rows either way.
     ///
     /// # Errors
     ///
-    /// A row the source cannot decode.
+    /// The statement's own, a missing table's included, or a row the source
+    /// cannot decode.
     fn rows(
         &mut self,
         table: &str,
         columns: &[&str],
         timezone: Option<&tidb_datatype::SessionTimeZone>,
         users: Option<&BTreeSet<String>>,
-    ) -> Result<Option<PrivilegeTableRows>, SystemTableError>;
+    ) -> Result<PrivilegeTableRows, SystemTableError>;
 }
 
 /// One `mysql.<table>`'s projected view and its rows' column values.
@@ -214,26 +214,101 @@ pub type PrivilegeTableRows = (
     Vec<std::collections::BTreeMap<i64, tidb_datatype::Datum>>,
 );
 
-/// Go `MySQLPrivilege.LoadAll` over any [`PrivilegeTables`]: one read per
-/// `mysql.*` table, `mysql.user` required and every other table optional.
+/// Go `noSuchTable`.
+fn no_such_table(error: &SystemTableError) -> bool {
+    matches!(error, SystemTableError::Sql(error) if error.code == tidb_errno::errcode::ErrNoSuchTable)
+}
+
+/// Go `errLoadPrivilege.FastGen(table)`.
+fn load_privilege_error(table: &'static str) -> SystemTableError {
+    SystemTableError::Sql(tidb_terror::MysqlError::from_terror(
+        &crate::privileges_errors::ERR_LOAD_PRIVILEGE.fast_gen(table, &[]),
+    ))
+}
+
+/// The rows of a table `LoadAll` can do without: a missing one is logged as
+/// `missing`, another failure as `failed` before it is refused by `table`.
+fn or_missing<T>(
+    rows: Result<Vec<T>, SystemTableError>,
+    table: &'static str,
+    failed: &str,
+    missing: &str,
+) -> Result<Vec<T>, SystemTableError> {
+    match rows {
+        Ok(rows) => Ok(rows),
+        Err(error) if no_such_table(&error) => {
+            tidb_logutil::bg_logger().warn(missing, &[]);
+            Ok(Vec::new())
+        }
+        Err(error) => {
+            tidb_logutil::bg_logger().warn(failed, &[tidb_logutil::zap_error(error)]);
+            Err(load_privilege_error(table))
+        }
+    }
+}
+
+/// Go `MySQLPrivilege.LoadAll`.
 ///
 /// # Errors
 ///
-/// A missing `mysql.user`, or a row whose stored value is not what its
-/// column declares.
+/// `mysql.user`, `mysql.global_priv` or `mysql.global_grants` is missing, or
+/// a table cannot be read.
 pub fn load_all(
     tables: &mut (impl PrivilegeTables + ?Sized),
 ) -> Result<ClusterPrivileges, SystemTableError> {
-    let mut loaded = load_tables(tables, None)?;
-    if let Some(role_edges) = read_role_graph(tables)? {
-        loaded.role_edges = role_edges;
+    let users = load_user_table(tables, None).map_err(|error| {
+        tidb_logutil::bg_logger().warn("load mysql.user fail", &[tidb_logutil::zap_error(error)]);
+        load_privilege_error("mysql.user")
+    })?;
+    if users.len() > 1024 {
+        let names = users.iter().map(|user| user.user.as_str()).collect::<BTreeSet<_>>().len();
+        if names > 1024 {
+            tidb_logutil::bg_logger().warn(
+                "load all called and user list is long, suggest enabling @@global.tidb_accelerate_user_creation_update",
+                &[tidb_log::Field::new("len", tidb_log::Value::I64(names as i64))],
+            );
+        }
     }
-    Ok(loaded)
+    Ok(ClusterPrivileges {
+        users,
+        global_priv: load_global_priv_table(tables, None)?,
+        dynamic_grants: load_global_grants_table(tables, None)?,
+        db_grants: or_missing(
+            load_db_table(tables, None),
+            "mysql.db",
+            "load mysql.db fail",
+            "mysql.db maybe missing",
+        )?,
+        table_grants: or_missing(
+            load_tables_priv_table(tables, None),
+            "mysql.tables_priv",
+            "load mysql.tables_priv fail",
+            "mysql.tables_priv missing",
+        )?,
+        default_roles: or_missing(
+            load_default_roles(tables, None),
+            "mysql.roles",
+            "load mysql.roles",
+            "mysql.default_roles missing",
+        )?,
+        column_grants: or_missing(
+            load_columns_priv_table(tables, None),
+            "mysql.columns_priv",
+            "load mysql.columns_priv",
+            "mysql.columns_priv missing",
+        )?,
+        role_edges: or_missing(
+            load_role_graph(tables),
+            "mysql.role_edges",
+            "load mysql.role_edges",
+            "mysql.role_edges missing",
+        )?,
+    })
 }
 
 /// Go `MySQLPrivilege.loadSomeUsers`: the rows of `users` in every table but
 /// `mysql.role_edges`, which Go's `updateUsers` reads whole beforehand
-/// ([`load_role_graph`]); each table is required here.
+/// ([`load_role_graph`]).
 ///
 /// # Errors
 ///
@@ -243,12 +318,50 @@ pub fn load_some_users(
     tables: &mut (impl PrivilegeTables + ?Sized),
     users: &BTreeSet<String>,
 ) -> Result<ClusterPrivileges, SystemTableError> {
-    load_tables(tables, Some(users))
+    let users = Some(users);
+    Ok(ClusterPrivileges {
+        users: load_user_table(tables, users)?,
+        global_priv: load_global_priv_table(tables, users)?,
+        dynamic_grants: load_global_grants_table(tables, users)?,
+        db_grants: load_db_table(tables, users)?,
+        table_grants: load_tables_priv_table(tables, users)?,
+        default_roles: load_default_roles(tables, users)?,
+        column_grants: load_columns_priv_table(tables, users)?,
+        role_edges: Vec::new(),
+    })
 }
 
-/// Go `loadTable(exec, sqlLoadRoleGraph, p.decodeRoleEdgesTable)`: the whole
-/// `mysql.role_edges`, which `updateUsers` reads before it picks the users
-/// to load.
+/// Go `loadTable`: each row of `mysql.<table>` decoded, those of `users` alone
+/// when it is given.
+fn load_table<T>(
+    tables: &mut (impl PrivilegeTables + ?Sized),
+    table: &str,
+    columns: &[&str],
+    timezone: Option<&tidb_datatype::SessionTimeZone>,
+    users: Option<&BTreeSet<String>>,
+    decode_table_row: fn(&SystemRow<'_>) -> Result<T, SystemTableError>,
+) -> Result<Vec<T>, SystemTableError> {
+    let (view, rows) = tables.rows(table, columns, timezone, users)?;
+    let mut decoded = Vec::with_capacity(rows.len());
+    for values in rows {
+        let row = SystemRow::from_values(&view, values);
+        if let Some(users) = users {
+            if !users.contains(&text(&row, "user")?) {
+                continue;
+            }
+        }
+        decoded.push(decode_table_row(&row)?);
+    }
+    Ok(decoded)
+}
+
+/// Go `row.GetString`.
+fn text(row: &SystemRow<'_>, column: &str) -> Result<String, SystemTableError> {
+    Ok(row.text(column)?.unwrap_or_default())
+}
+
+/// Go `LoadRoleGraph`: the whole `mysql.role_edges`, which `updateUsers` reads
+/// before it picks the users to load.
 ///
 /// # Errors
 ///
@@ -256,9 +369,69 @@ pub fn load_some_users(
 pub fn load_role_graph(
     tables: &mut (impl PrivilegeTables + ?Sized),
 ) -> Result<Vec<LoadedRoleEdge>, SystemTableError> {
-    read_role_graph(tables)?.ok_or_else(|| SystemTableError::Missing {
-        name: "mysql.role_edges".to_owned(),
-    })
+    let columns = &["from_host", "from_user", "to_host", "to_user"];
+    load_table(tables, "role_edges", columns, None, None, decode_role_edges_table)
+}
+
+/// Go `LoadUserTable`.
+fn load_user_table(
+    tables: &mut (impl PrivilegeTables + ?Sized),
+    users: Option<&BTreeSet<String>>,
+) -> Result<Vec<LoadedUser>, SystemTableError> {
+    let timezone = tidb_datatype::SessionTimeZone::utc();
+    load_table(tables, "user", USER_COLUMNS, Some(&timezone), users, decode_user_table_row)
+}
+
+/// Go `LoadGlobalPrivTable`.
+fn load_global_priv_table(
+    tables: &mut (impl PrivilegeTables + ?Sized),
+    users: Option<&BTreeSet<String>>,
+) -> Result<Vec<LoadedGlobalPriv>, SystemTableError> {
+    load_table(tables, "global_priv", &["host", "user", "priv"], None, users, decode_global_priv_table_row)
+}
+
+/// Go `LoadGlobalGrantsTable`.
+fn load_global_grants_table(
+    tables: &mut (impl PrivilegeTables + ?Sized),
+    users: Option<&BTreeSet<String>>,
+) -> Result<Vec<LoadedDynamicGrant>, SystemTableError> {
+    let columns = &["host", "user", "priv", "with_grant_option"];
+    load_table(tables, "global_grants", columns, None, users, decode_global_grants_table_row)
+}
+
+/// Go `LoadDBTable`.
+fn load_db_table(
+    tables: &mut (impl PrivilegeTables + ?Sized),
+    users: Option<&BTreeSet<String>>,
+) -> Result<Vec<LoadedDbGrant>, SystemTableError> {
+    load_table(tables, "db", DB_COLUMNS, None, users, decode_db_table_row)
+}
+
+/// Go `LoadTablesPrivTable`.
+fn load_tables_priv_table(
+    tables: &mut (impl PrivilegeTables + ?Sized),
+    users: Option<&BTreeSet<String>>,
+) -> Result<Vec<LoadedTableGrant>, SystemTableError> {
+    let columns = &["host", "user", "db", "table_name", "table_priv"];
+    load_table(tables, "tables_priv", columns, None, users, decode_tables_priv_table_row)
+}
+
+/// Go `LoadColumnsPrivTable`.
+fn load_columns_priv_table(
+    tables: &mut (impl PrivilegeTables + ?Sized),
+    users: Option<&BTreeSet<String>>,
+) -> Result<Vec<LoadedColumnGrant>, SystemTableError> {
+    let columns = &["host", "user", "db", "table_name", "column_name", "column_priv"];
+    load_table(tables, "columns_priv", columns, None, users, decode_columns_priv_table_row)
+}
+
+/// Go `LoadDefaultRoles`.
+fn load_default_roles(
+    tables: &mut (impl PrivilegeTables + ?Sized),
+    users: Option<&BTreeSet<String>>,
+) -> Result<Vec<LoadedDefaultRole>, SystemTableError> {
+    let columns = &["host", "user", "default_role_host", "default_role_user"];
+    load_table(tables, "default_roles", columns, None, users, decode_default_role_table_row)
 }
 
 /// Go `findUserAndAllRoles`: `user_list` and, transitively, every role
@@ -277,273 +450,116 @@ pub fn find_user_and_all_roles(user_list: &[String], role_edges: &[LoadedRoleEdg
     all
 }
 
-/// Go `LoadRoleGraph`'s read; `None` for a missing table.
-fn read_role_graph(
-    tables: &mut (impl PrivilegeTables + ?Sized),
-) -> Result<Option<Vec<LoadedRoleEdge>>, SystemTableError> {
-    let Some((view, rows)) = tables.rows(
-        "role_edges",
-        &["from_host", "from_user", "to_host", "to_user"],
-        None,
-        None,
-    )?
-    else {
-        return Ok(None);
+/// Go `decodeUserTableRow`.
+fn decode_user_table_row(row: &SystemRow<'_>) -> Result<LoadedUser, SystemTableError> {
+    let wrong = |detail: String| SystemTableError::Decode { name: "mysql.user".to_owned(), detail };
+    let user_attributes = match row.datum("user_attributes")? {
+        Some(tidb_datatype::Datum::Json(json)) => Some(json.to_string()),
+        None => None,
+        Some(value) => return Err(wrong(format!("user_attributes is not JSON: {value:?}"))),
     };
-    let mut role_edges = Vec::with_capacity(rows.len());
-    for values in rows {
-        let row = SystemRow::from_values(&view, values);
-        role_edges.push(LoadedRoleEdge {
-            role_host: row.text("from_host")?.unwrap_or_default(),
-            role_user: row.text("from_user")?.unwrap_or_default(),
-            grantee_host: row.text("to_host")?.unwrap_or_default(),
-            grantee_user: row.text("to_user")?.unwrap_or_default(),
-        });
-    }
-    Ok(Some(role_edges))
+    let password_locking =
+        crate::account_policy::PasswordLocking::from_attributes(user_attributes.as_deref()).map_err(wrong)?;
+    let password_last_changed = match row.datum("password_last_changed")? {
+        Some(tidb_datatype::Datum::Time(value)) => Some(*value),
+        None => None,
+        Some(value) => return Err(wrong(format!("password_last_changed is not a TIMESTAMP: {value:?}"))),
+    };
+    Ok(LoadedUser {
+        token_issuer: text(row, "token_issuer")?,
+        host: text(row, "host")?,
+        user: text(row, "user")?,
+        authentication_string: text(row, "authentication_string")?,
+        plugin: text(row, "plugin")?,
+        account_locked: row.is_yes("account_locked")?,
+        password_expired: row.is_yes("password_expired")?,
+        password_lifetime: row.i64("password_lifetime")?,
+        max_user_connections: row.i64("max_user_connections")?.unwrap_or(0),
+        password_last_changed,
+        password_reuse_history: row.i64("password_reuse_history")?,
+        password_reuse_time: row.i64("password_reuse_time")?,
+        user_attributes,
+        password_locking,
+        privileges: granted_names(row, USER_PRIVILEGE_COLUMNS)?,
+    })
 }
 
-/// Go `LoadAll`'s table reads without the role graph (`users` `None`), or
-/// `loadSomeUsers`' (each `decode*TableRow(userList)` keeping only those
-/// users' rows, every table required).
-fn load_tables(
-    tables: &mut (impl PrivilegeTables + ?Sized),
-    users: Option<&BTreeSet<String>>,
-) -> Result<ClusterPrivileges, SystemTableError> {
-    let mut loaded = ClusterPrivileges::default();
-    // Go: a `loadSomeUsers` read of a missing table is an error; `LoadAll`
-    // skips every optional one.
-    let mut rows_of = |table: &str,
-                       columns: &[&str],
-                       timezone: Option<&tidb_datatype::SessionTimeZone>|
-     -> Result<Option<PrivilegeTableRows>, SystemTableError> {
-        match tables.rows(table, columns, timezone, users)? {
-            None if users.is_some() => Err(SystemTableError::Missing {
-                name: format!("mysql.{table}"),
-            }),
-            rows => Ok(rows),
-        }
-    };
-    let wanted = |row: &SystemRow<'_>| -> Result<bool, SystemTableError> {
-        Ok(match users {
-            Some(users) => users.contains(&row.text("user")?.unwrap_or_default()),
-            None => true,
-        })
-    };
-
-    let timezone = tidb_datatype::SessionTimeZone::utc();
-    let Some((users_view, user_rows)) = rows_of("user", USER_COLUMNS, Some(&timezone))? else {
-        return Err(SystemTableError::Missing {
-            name: "mysql.user".to_owned(),
-        });
-    };
-    for values in user_rows {
-        let row = SystemRow::from_values(&users_view, values);
-        if !wanted(&row)? {
-            continue;
-        }
-        let user_attributes = if row.has_column("user_attributes") {
-            match row.datum("user_attributes")? {
-                Some(tidb_datatype::Datum::Json(json)) => Some(json.to_string()),
-                None => None,
-                Some(value) => {
-                    return Err(SystemTableError::Decode {
-                        name: "mysql.user".into(),
-                        detail: format!("user_attributes is not JSON: {value:?}"),
-                    })
-                }
-            }
-        } else {
-            None
-        };
-        let password_locking =
-            crate::account_policy::PasswordLocking::from_attributes(user_attributes.as_deref())
-                .map_err(|detail| SystemTableError::Decode {
-                    name: "mysql.user".into(),
-                    detail,
-                })?;
-        loaded.users.push(LoadedUser {
-            token_issuer: if row.has_column("token_issuer") {
-                row.text("token_issuer")?.unwrap_or_default()
-            } else {
-                String::new()
-            },
-            host: row.text("host")?.unwrap_or_default(),
-            user: row.text("user")?.unwrap_or_default(),
-            authentication_string: row.text("authentication_string")?.unwrap_or_default(),
-            plugin: row.text("plugin")?.unwrap_or_default(),
-            account_locked: row.is_yes("account_locked")?,
-            password_expired: row.is_yes("password_expired")?,
-            password_lifetime: if row.has_column("password_lifetime") {
-                row.i64("password_lifetime")?
-            } else {
-                None
-            },
-            max_user_connections: if row.has_column("max_user_connections") {
-                row.i64("max_user_connections")?.unwrap_or(0)
-            } else {
-                0
-            },
-            password_last_changed: if row.has_column("password_last_changed") {
-                match row.datum("password_last_changed")? {
-                    Some(tidb_datatype::Datum::Time(value)) => Some(*value),
-                    None => None,
-                    Some(value) => {
-                        return Err(SystemTableError::Decode {
-                            name: "mysql.user".to_owned(),
-                            detail: format!("password_last_changed is not a TIMESTAMP: {value:?}"),
-                        })
-                    }
-                }
-            } else {
-                None
-            },
-            password_reuse_history: if row.has_column("password_reuse_history") {
-                row.i64("password_reuse_history")?
-            } else {
-                None
-            },
-            password_reuse_time: if row.has_column("password_reuse_time") {
-                row.i64("password_reuse_time")?
-            } else {
-                None
-            },
-            user_attributes,
-            password_locking,
-            privileges: granted_names(&row, USER_PRIVILEGE_COLUMNS)?,
-        });
-    }
-
-    if let Some((view, rows)) = rows_of("global_priv", &["host", "user", "priv"], None)? {
-        for values in rows {
-            let row = SystemRow::from_values(&view, values);
-            if !wanted(&row)? {
-                continue;
-            }
-            loaded.global_priv.push(LoadedGlobalPriv {
-                host: row.text("host")?.unwrap_or_default(),
-                user: row.text("user")?.unwrap_or_default(),
-                priv_json: row.text("priv")?.unwrap_or_default(),
-            });
-        }
-    }
-
-    if let Some((view, rows)) = rows_of("db", DB_COLUMNS, None)? {
-        for values in rows {
-            let row = SystemRow::from_values(&view, values);
-            if !wanted(&row)? {
-                continue;
-            }
-            loaded.db_grants.push(LoadedDbGrant {
-                host: row.text("host")?.unwrap_or_default(),
-                user: row.text("user")?.unwrap_or_default(),
-                database: row.text("db")?.unwrap_or_default(),
-                privileges: granted_names(&row, DB_PRIVILEGE_COLUMNS)?,
-            });
-        }
-    }
-
-    if let Some((view, rows)) = rows_of(
-        "tables_priv",
-        &["host", "user", "db", "table_name", "table_priv"],
-        None,
-    )? {
-        for values in rows {
-            let row = SystemRow::from_values(&view, values);
-            if !wanted(&row)? {
-                continue;
-            }
-            loaded.table_grants.push(LoadedTableGrant {
-                host: row.text("host")?.unwrap_or_default(),
-                user: row.text("user")?.unwrap_or_default(),
-                database: row.text("db")?.unwrap_or_default(),
-                table: row.text("table_name")?.unwrap_or_default(),
-                privileges: row.set_labels("table_priv")?,
-            });
-        }
-    }
-
-    if let Some((view, rows)) = rows_of(
-        "columns_priv",
-        &[
-            "host",
-            "user",
-            "db",
-            "table_name",
-            "column_name",
-            "column_priv",
-        ],
-        None,
-    )? {
-        for values in rows {
-            let row = SystemRow::from_values(&view, values);
-            if !wanted(&row)? {
-                continue;
-            }
-            loaded.column_grants.push(LoadedColumnGrant {
-                host: row.text("host")?.unwrap_or_default(),
-                user: row.text("user")?.unwrap_or_default(),
-                database: row.text("db")?.unwrap_or_default(),
-                table: row.text("table_name")?.unwrap_or_default(),
-                column: row.text("column_name")?.unwrap_or_default(),
-                privileges: row.set_labels("column_priv")?,
-            });
-        }
-    }
-
-    if let Some((view, rows)) = rows_of(
-        "global_grants",
-        &["host", "user", "priv", "with_grant_option"],
-        None,
-    )? {
-        for values in rows {
-            let row = SystemRow::from_values(&view, values);
-            if !wanted(&row)? {
-                continue;
-            }
-            loaded.dynamic_grants.push(LoadedDynamicGrant {
-                host: row.text("host")?.unwrap_or_default(),
-                user: row.text("user")?.unwrap_or_default(),
-                privilege: row.text("priv")?.unwrap_or_default(),
-                with_grant_option: row.is_yes("with_grant_option")?,
-            });
-        }
-    }
-
-    if let Some((view, rows)) = rows_of(
-        "default_roles",
-        &["host", "user", "default_role_host", "default_role_user"],
-        None,
-    )? {
-        for values in rows {
-            let row = SystemRow::from_values(&view, values);
-            if !wanted(&row)? {
-                continue;
-            }
-            loaded.default_roles.push(LoadedDefaultRole {
-                host: row.text("host")?.unwrap_or_default(),
-                user: row.text("user")?.unwrap_or_default(),
-                role_host: row.text("default_role_host")?.unwrap_or_default(),
-                role_user: row.text("default_role_user")?.unwrap_or_default(),
-            });
-        }
-    }
-
-    Ok(loaded)
+/// Go `decodeGlobalPrivTableRow`; the registry reads the JSON.
+fn decode_global_priv_table_row(row: &SystemRow<'_>) -> Result<LoadedGlobalPriv, SystemTableError> {
+    Ok(LoadedGlobalPriv { host: text(row, "host")?, user: text(row, "user")?, priv_json: text(row, "priv")? })
 }
 
-/// Collects the printed privilege names whose `ENUM('N','Y')` column reads `Y`.
-///
-/// A column the stored schema does not carry is skipped rather than refused:
-/// the privilege columns grew over TiDB versions, and an older cluster simply
-/// cannot have granted a privilege whose column does not exist.
+/// Go `decodeGlobalGrantsTableRow`.
+fn decode_global_grants_table_row(row: &SystemRow<'_>) -> Result<LoadedDynamicGrant, SystemTableError> {
+    Ok(LoadedDynamicGrant {
+        host: text(row, "host")?,
+        user: text(row, "user")?,
+        privilege: text(row, "priv")?,
+        with_grant_option: row.is_yes("with_grant_option")?,
+    })
+}
+
+/// Go `decodeDBTableRow`.
+fn decode_db_table_row(row: &SystemRow<'_>) -> Result<LoadedDbGrant, SystemTableError> {
+    Ok(LoadedDbGrant {
+        host: text(row, "host")?,
+        user: text(row, "user")?,
+        database: text(row, "db")?,
+        privileges: granted_names(row, DB_PRIVILEGE_COLUMNS)?,
+    })
+}
+
+/// Go `decodeTablesPrivTableRow`.
+fn decode_tables_priv_table_row(row: &SystemRow<'_>) -> Result<LoadedTableGrant, SystemTableError> {
+    Ok(LoadedTableGrant {
+        host: text(row, "host")?,
+        user: text(row, "user")?,
+        database: text(row, "db")?,
+        table: text(row, "table_name")?,
+        privileges: row.set_labels("table_priv")?,
+    })
+}
+
+/// Go `decodeRoleEdgesTable`.
+fn decode_role_edges_table(row: &SystemRow<'_>) -> Result<LoadedRoleEdge, SystemTableError> {
+    Ok(LoadedRoleEdge {
+        role_host: text(row, "from_host")?,
+        role_user: text(row, "from_user")?,
+        grantee_host: text(row, "to_host")?,
+        grantee_user: text(row, "to_user")?,
+    })
+}
+
+/// Go `decodeDefaultRoleTableRow`.
+fn decode_default_role_table_row(row: &SystemRow<'_>) -> Result<LoadedDefaultRole, SystemTableError> {
+    Ok(LoadedDefaultRole {
+        host: text(row, "host")?,
+        user: text(row, "user")?,
+        role_host: text(row, "default_role_host")?,
+        role_user: text(row, "default_role_user")?,
+    })
+}
+
+/// Go `decodeColumnsPrivTableRow`.
+fn decode_columns_priv_table_row(row: &SystemRow<'_>) -> Result<LoadedColumnGrant, SystemTableError> {
+    Ok(LoadedColumnGrant {
+        host: text(row, "host")?,
+        user: text(row, "user")?,
+        database: text(row, "db")?,
+        table: text(row, "table_name")?,
+        column: text(row, "column_name")?,
+        privileges: row.set_labels("column_priv")?,
+    })
+}
+
+/// The printed names of the privileges whose `ENUM('N','Y')` column reads `Y`.
 fn granted_names(
     row: &SystemRow<'_>,
     columns: &'static [(&'static str, &'static str)],
 ) -> Result<Vec<&'static str>, SystemTableError> {
     let mut granted = Vec::new();
     for (column, printed) in columns {
-        if row.has_column(column) && row.is_yes(column)? {
+        if row.is_yes(column)? {
             granted.push(*printed);
         }
     }

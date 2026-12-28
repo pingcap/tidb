@@ -1978,7 +1978,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             ));
         };
         // Go `UserPrivileges.ShowGrants`: `ensureActiveUser(ctx, u)`.
-        registry.ensure_active_user(&user).map_err(DriverError::unsupported)?;
+        registry.ensure_active_user(&user)?;
         // Go `fetchShowGrants` merges the session's active roles only for a
         // bare SHOW GRANTS or FOR CURRENT_USER(); naming the account -- even
         // one's own -- shows its own grants.

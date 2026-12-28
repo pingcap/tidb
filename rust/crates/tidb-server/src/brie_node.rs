@@ -344,7 +344,7 @@ impl tidb_br::glue::Domain for BrDomain {
         self.0
             .accounts
             .notify_all_privileges_changed()
-            .map_err(errorf)
+            .map_err(|error| -> tidb_br::errors::Error { Arc::new(error) })
     }
 
     /// Go `GetEtcdClient()`; BR's keys are not keyspace-prefixed.

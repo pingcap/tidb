@@ -58,13 +58,13 @@ use crate::cluster_privileges::{priv_reload_event, PrivilegeEvent};
 /// [`RealClusterAccountWriter`].
 pub trait ClusterAccountWriter: Send + Sync {
     /// The cluster's accounts as of now: what one statement validates against.
-    fn load_accounts(&self) -> Result<PrivilegeRegistry, String>;
+    fn load_accounts(&self) -> Result<PrivilegeRegistry, tidb_terror::MysqlError>;
     /// Go `Domain.NotifyUpdatePrivilege(users)` after a committed account
     /// statement: peers are told and the live table reloads those users.
-    fn notify_update_privilege(&self, users: &[String]) -> Result<(), String>;
+    fn notify_update_privilege(&self, users: &[String]) -> Result<(), tidb_terror::MysqlError>;
     /// Go `NotifyUpdateAllUsersPrivilege` after FLUSH PRIVILEGES: peers are
     /// told and the live table reloads every user.
-    fn notify_all_privileges_changed(&self) -> Result<(), String>;
+    fn notify_all_privileges_changed(&self) -> Result<(), tidb_terror::MysqlError>;
 }
 
 /// The production account writer: reads of the cluster's tables, the live
@@ -105,7 +105,7 @@ impl RealClusterAccountWriter {
 }
 
 impl ClusterAccountWriter for RealClusterAccountWriter {
-    fn notify_all_privileges_changed(&self) -> Result<(), String> {
+    fn notify_all_privileges_changed(&self) -> Result<(), tidb_terror::MysqlError> {
         self.notify_update(&PrivilegeEvent {
             all: true,
             ..PrivilegeEvent::default()
@@ -114,11 +114,11 @@ impl ClusterAccountWriter for RealClusterAccountWriter {
 
     // Go loads `mysql.*` through the privilege handle's system session
     // (`LoadAll` over restricted SQL).
-    fn load_accounts(&self) -> Result<PrivilegeRegistry, String> {
+    fn load_accounts(&self) -> Result<PrivilegeRegistry, tidb_terror::MysqlError> {
         self.live.load_current()
     }
 
-    fn notify_update_privilege(&self, users: &[String]) -> Result<(), String> {
+    fn notify_update_privilege(&self, users: &[String]) -> Result<(), tidb_terror::MysqlError> {
         self.notify_update(&PrivilegeEvent {
             user_list: users.to_vec(),
             ..PrivilegeEvent::default()
@@ -129,7 +129,7 @@ impl ClusterAccountWriter for RealClusterAccountWriter {
 impl RealClusterAccountWriter {
     /// Go `Domain.notifyUpdatePrivilege`: the etcd announcement, stamped
     /// with this server's ID, then `privReloadEvent` on this node's handle.
-    fn notify_update(&self, event: &PrivilegeEvent) -> Result<(), String> {
+    fn notify_update(&self, event: &PrivilegeEvent) -> Result<(), tidb_terror::MysqlError> {
         let event = PrivilegeEvent {
             server_id: (self.server_id)(),
             ..event.clone()

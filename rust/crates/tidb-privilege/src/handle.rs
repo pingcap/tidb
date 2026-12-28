@@ -18,6 +18,7 @@
 //! (`fullData`), and the users loaded so far (`activeUsers`). Every clone of
 //! a registry shares its handle, as every Go session shares the domain's.
 
+use tidb_terror::MysqlError;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -42,7 +43,7 @@ pub trait PrivilegeLoader: Send + Sync {
     fn with_tables(
         &self,
         load: &mut dyn FnMut(&mut dyn PrivilegeTables) -> Result<(), SystemTableError>,
-    ) -> Result<(), String>;
+    ) -> Result<(), MysqlError>;
 
     /// Go `h.globalVars.GetGlobalSysVar(vardef.DefaultAuthPlugin)`, empty on
     /// its error.
@@ -84,13 +85,13 @@ impl PrivilegeRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(loader);
     }
 
-    fn privilege_loader(&self) -> Result<Arc<dyn PrivilegeLoader>, String> {
+    fn privilege_loader(&self) -> Result<Arc<dyn PrivilegeLoader>, MysqlError> {
         self.handle
             .loader
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-            .ok_or_else(|| "the privilege handle has no session pool".to_owned())
+            .ok_or_else(|| MysqlError::unknown("the privilege handle has no session pool"))
     }
 
     /// Go `Handle.fullData`: whether every user's rows are loaded.
@@ -109,7 +110,7 @@ impl PrivilegeRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = data;
     }
 
-    fn load_all_rows(&self) -> Result<ClusterPrivileges, String> {
+    fn load_all_rows(&self) -> Result<ClusterPrivileges, MysqlError> {
         let loader = self.privilege_loader()?;
         let mut loaded = None;
         loader.with_tables(&mut |tables| {
@@ -128,7 +129,7 @@ impl PrivilegeRegistry {
     /// # Errors
     ///
     /// No session pool, or the load failed.
-    pub fn load_current(&self) -> Result<PrivilegeRegistry, String> {
+    pub fn load_current(&self) -> Result<PrivilegeRegistry, MysqlError> {
         Ok(crate::load::registry_from_cluster(&self.load_all_rows()?).registry)
     }
 
@@ -138,7 +139,7 @@ impl PrivilegeRegistry {
     ///
     /// No session pool, or the load failed (a missing `mysql.user` included,
     /// Go `errLoadPrivilege`).
-    pub fn update_all(&self) -> Result<(), String> {
+    pub fn update_all(&self) -> Result<(), MysqlError> {
         self.publish(self.load_all_rows()?);
         self.handle.full_data.store(true, Ordering::Release);
         Ok(())
@@ -149,7 +150,7 @@ impl PrivilegeRegistry {
     /// # Errors
     ///
     /// See [`Self::update_all`].
-    pub fn update_all_active(&self) -> Result<(), String> {
+    pub fn update_all_active(&self) -> Result<(), MysqlError> {
         self.handle.full_data.store(false, Ordering::Release);
         let user_list: Vec<String> = self
             .handle
@@ -169,7 +170,7 @@ impl PrivilegeRegistry {
     /// # Errors
     ///
     /// See [`Self::update_all`].
-    pub fn update(&self, user_list: &[String]) -> Result<(), String> {
+    pub fn update(&self, user_list: &[String]) -> Result<(), MysqlError> {
         self.handle.full_data.store(false, Ordering::Release);
         let need_reload = {
             let active = self
@@ -192,7 +193,7 @@ impl PrivilegeRegistry {
     /// # Errors
     ///
     /// See [`Self::update_all`].
-    pub fn ensure_active_user(&self, user: &str) -> Result<(), String> {
+    pub fn ensure_active_user(&self, user: &str) -> Result<(), MysqlError> {
         if self.full_data() || self.privilege_loader().is_err() {
             return Ok(());
         }
@@ -212,14 +213,13 @@ impl PrivilegeRegistry {
     /// account other than the session's own and its login make it.
     pub fn log_ensure_active_user(&self, user: &str) {
         if let Err(error) = self.ensure_active_user(user) {
-            let error: Box<dyn std::error::Error> = error.into();
-            tidb_terror::log(Some(error.as_ref()));
+            tidb_terror::log(Some(&error));
         }
     }
 
     /// Go `Handle.updateUsers`: the whole role graph, then the rows of
     /// `user_list` and every role they hold, merged in.
-    fn update_users(&self, user_list: &[String]) -> Result<(), String> {
+    fn update_users(&self, user_list: &[String]) -> Result<(), MysqlError> {
         let loader = self.privilege_loader()?;
         let mut loaded = None;
         loader.with_tables(&mut |tables| {

@@ -410,7 +410,7 @@ impl DomainSessions for Domain {
         session.set_privilege_change_notifier(Arc::new(move || {
             accounts
                 .notify_all_privileges_changed()
-                .map_err(tidb_driver_error::DriverError::unsupported)
+                .map_err(tidb_driver_error::DriverError::from)
         }));
         if let Some(syncer) = &self.global_config_syncer {
             session.set_global_config_syncer(Arc::clone(syncer));
