@@ -32,10 +32,9 @@ use tidb_executor::exec_stmt_observation::ExecStmtObservation as _;
 use tidb_log::{Field, Value};
 use tidb_hack::GoCaseCompare;
 
-use crate::{Session, StmtOutput};
+use tidb_model::column::EXTRA_HANDLE_NAME;
 
-/// Go `model.ExtraHandleName`.
-const EXTRA_HANDLE_NAME: &str = "_tidb_rowid";
+use crate::{Session, StmtOutput};
 
 /// The flags Go restores both the condition of the shard SELECT and every
 /// split statement with.

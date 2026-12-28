@@ -25,7 +25,7 @@ use tidb_planner_cardinality::derive_stats::{
     estimate_cols_ndv_with_matched_len_and_skew_ratio, ScaleByExpectCnt, StatsInfoScale,
 };
 use tidb_planner_core_base::{LogicalJoinType, PlanError};
-use tidb_planner_core_operator_logicalop::data_source::{index_covers_condition, TableScanPenaltyInput};
+use tidb_planner_core_operator_logicalop::data_source::index_covers_condition;
 use tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind;
 use tidb_planner_core_operator_logicalop::{DataSource, LogicalApply, LogicalJoin, LogicalPlan};
 use tidb_planner_core_operator_physicalop::enforce::get_expr_ctx;
@@ -981,10 +981,6 @@ fn construct_ds_2_table_scan_task(
     ts.keep_order = probe.keep_order;
     ts.desc = probe.desc;
     ts.resolved_descriptor = Some(table_descriptor(ds, ResolvedTableScanKind::Range));
-    // Go `getTableScanPenalty` reads `PlanPartInfo.PruningConds`, which
-    // `buildPhysPlanPartInfo` sets to `ds.AllConds`.
-    ts.table_scan_penalty =
-        TableScanPenaltyInput { has_partition_scan: !ds.all_conds.is_empty(), ..ds.table_scan_penalty_input() };
     // rowCount is computed from result row count of join, which has already
     // accounted the filters on DataSource, i.e, rowCount equals to
     // `countAfterAccess * selectivity`.

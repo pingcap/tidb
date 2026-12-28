@@ -91,7 +91,7 @@ use tidb_expr::expression::Expression;
 use tidb_expr::expression::{Column, CorrelatedColumn};
 use tidb_expr::schema::Schema;
 
-use tidb_planner_costusage::{CostVer2, PlanCostOption};
+use tidb_planner_costusage::CostVer2;
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_property::{
     ColumnSortItem, MppPartitionType, PhysicalProperty, TaskType,
@@ -117,10 +117,6 @@ pub struct BasePhysicalPlan {
     /// Go `childrenReqProps`, `plan-cache-clone:"shallow"`: the property each
     /// child was planned under.
     children_req_props: Vec<Option<PhysicalProperty>>,
-    /// Go `PlanCostInit`.
-    pub plan_cost_init: bool,
-    /// Go `PlanCost`, the model-ver1 cost.
-    pub plan_cost: f64,
     /// Go `PlanCostVer2`, `plan-cache-clone:"shallow"`, with the
     /// `PlanCostInit` that guards it (see [`PlanCostVer2Cache`]).
     pub plan_cost_ver2: PlanCostVer2Cache,
@@ -1430,8 +1426,6 @@ pub struct PhysicalTableScan {
     /// Go `RangeInfo`: an index join's probe scan's ranges, decided by the
     /// outer row (`indexJoinPathRangeInfo` / `indexJoinIntPKRangeInfo`).
     pub range_info: String,
-    /// Go `getTableScanPenalty`'s table/session inputs.
-    pub table_scan_penalty: tidb_planner_core_operator_logicalop::data_source::TableScanPenaltyInput,
     /// The resolved table metadata behind Go's `Table` pointer. The Rust
     /// schema boundary retains only the fields needed by this scan.
     pub resolved_descriptor: Option<tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableDescriptor>,
@@ -2799,9 +2793,6 @@ pub struct PhysicalIndexScan {
     pub table_as_name: Option<tidb_ast::Name>,
     /// Dynamic partition access selected for the reader above this scan.
     pub dynamic_partition_access: Option<tidb_planner_core_access::DynamicPartitionAccessObject>,
-    /// Go's physical index-scan schema used by scan costing: all index
-    /// columns plus the encoded handle when it is not already present.
-    pub cost_columns: Vec<Column>,
     /// Go `Index.ID`.
     pub index_id: i64,
     /// Go `Index.Name.O`, for explain identity.
@@ -3345,6 +3336,51 @@ impl PhysicalTableScan {
         });
         self.ranges.iter().all(|ran| ran.is_full_range(unsigned_int_handle))
     }
+
+    /// Go `PhysicalTableScan.GetScanRowSize`.
+    #[must_use]
+    pub fn get_scan_row_size(&self, enable_chunk_rpc: bool) -> f64 {
+        use tidb_planner_cardinality::row_size::RowSizeStore;
+        let hist = self.tbl_col_hists.as_deref().map(tidb_planner_property::stats_info::TableColHists::get);
+        if self.store_type == tidb_kv::store_type::StoreType::TiKv {
+            // _tidb_commit_ts is not a real extra column stored in the disk, and it should not bring extra
+            // cost, so we exclude it from the cost here.
+            let cols = self.tbl_cols.iter().filter(|col| col.id != tidb_model::column::EXTRA_COMMIT_TS_ID);
+            return table_avg_row_size(hist, cols, RowSizeStore::TiKv, true, enable_chunk_rpc);
+        }
+        // If `p.handleCol` is nil, then the schema of tableScan doesn't have handle column.
+        // This logic can be ensured in column pruning.
+        let store = if self.store_type == tidb_kv::store_type::StoreType::TiFlash { RowSizeStore::TiFlash } else { RowSizeStore::TiDb };
+        let cols = self.base.base.schema().into_iter().flat_map(|schema| &schema.columns);
+        table_avg_row_size(hist, cols, store, self.handle_cols.is_some(), enable_chunk_rpc)
+    }
+}
+
+/// Go `cardinality.GetTableAvgRowSize(ctx, coll, cols, storeType, handleInCols)`.
+fn table_avg_row_size<'a>(
+    hist: Option<&tidb_planner_property::stats_info::HistColl>,
+    cols: impl Iterator<Item = &'a Column>,
+    store: tidb_planner_cardinality::row_size::RowSizeStore,
+    handle_in_cols: bool,
+    enable_chunk_rpc: bool,
+) -> f64 {
+    use tidb_planner_cardinality::row_size::{get_table_avg_row_size, RowSizeColumn};
+    let cols: Vec<_> = cols.map(|col| RowSizeColumn::of(col, hist)).collect();
+    let (pseudo, count) = hist.map_or((true, 0), |hist| (hist.pseudo(), hist.realtime_count()));
+    get_table_avg_row_size(&cols, pseudo, count, store, handle_in_cols, enable_chunk_rpc)
+}
+
+/// Go `cardinality.GetIndexAvgRowSize(ctx, coll, cols, isUnique)`.
+fn index_avg_row_size<'a>(
+    hist: Option<&tidb_planner_property::stats_info::HistColl>,
+    cols: impl Iterator<Item = &'a Column>,
+    is_unique: bool,
+    enable_chunk_rpc: bool,
+) -> f64 {
+    use tidb_planner_cardinality::row_size::{get_index_avg_row_size, RowSizeColumn};
+    let cols: Vec<_> = cols.map(|col| RowSizeColumn::of(col, hist)).collect();
+    let (pseudo, count) = hist.map_or((true, 0), |hist| (hist.pseudo(), hist.realtime_count()));
+    get_index_avg_row_size(&cols, pseudo, count, is_unique, enable_chunk_rpc)
 }
 
 impl PhysicalIndexScan {
@@ -3373,6 +3409,21 @@ impl PhysicalIndexScan {
             return false;
         }
         self.ranges.iter().all(|ran| ran.is_full_range(false))
+    }
+
+    /// Go `PhysicalIndexScan.GetScanRowSize`.
+    #[must_use]
+    pub fn get_scan_row_size(&self, enable_chunk_rpc: bool) -> f64 {
+        let hist = self.tbl_col_hists.as_deref().map(tidb_planner_property::stats_info::TableColHists::get);
+        let (index_columns, unique) = self.index.as_ref().map_or((0, false), |index| {
+            let index = index.read();
+            (index.columns.len(), index.unique)
+        });
+        let schema_cols = self.base.base.schema().map(|schema| schema.columns.as_slice()).unwrap_or_default();
+        // If `initSchema` has already appended the handle column in schema, just use schema columns,
+        // otherwise, add extra handle column.
+        let handle_col = self.pk_is_handle_col.iter().filter(|_| index_columns == schema_cols.len());
+        index_avg_row_size(hist, schema_cols.iter().chain(handle_col), unique, enable_chunk_rpc)
     }
 }
 
@@ -3866,17 +3917,6 @@ fn literal_for_order(
     }
 }
 
-/// Which index-join operator an enumeration candidate builds (Go's
-/// `constructIndexJoin` / `constructIndexHashJoin`), the `indexJoinType` the
-/// cost model reads. Go's planner never builds a `PhysicalIndexMergeJoin`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IndexJoinKind {
-    /// `IndexJoin`: the hash table is built over ALL probe rows.
-    IndexJoin,
-    /// `IndexHashJoin`: the hash table is built over the build side.
-    IndexHashJoin,
-}
-
 /// Go `PhysicalIndexHashJoin` (`physical_index_hash_join.go`): an index join
 /// whose executor hashes each inner batch, optionally keeping the outer
 /// order.
@@ -4259,37 +4299,19 @@ impl PhysicalPlan {
     /// Go PointGetPlan/BatchPointGetPlan.GetAvgRowSize; fast plans have no accessCols.
     #[must_use]
     pub fn point_avg_row_size(&self, enable_chunk_rpc: bool) -> f64 {
-        use tidb_planner_cardinality::row_size::{
-            get_index_avg_row_size, get_table_avg_row_size, RowSizeColumn, RowSizeStore,
-        };
+        use tidb_planner_cardinality::row_size::RowSizeStore;
         let access_cols = match self {
             Self::PointGet(point) => &point.access_cols,
             Self::BatchPointGet(point) => &point.access_cols,
             _ => return 0.0,
         };
-        let (columns, by_index) = match access_cols {
-            None => return 0.0,
-            Some(PointAccessCols::Row(columns)) => (columns, false),
-            Some(PointAccessCols::Index(columns)) => (columns, true),
-        };
         let hist = self.stats_info().and_then(StatsInfo::hist_coll).map(std::convert::AsRef::as_ref);
-        let columns: Vec<_> = columns
-            .iter()
-            .map(|column| RowSizeColumn::of(column, hist))
-            .collect();
-        let pseudo = hist.is_none_or(|hist| hist.pseudo());
-        let count = hist.map_or(0, |hist| hist.realtime_count());
-        if by_index {
-            get_index_avg_row_size(&columns, pseudo, count, true, enable_chunk_rpc)
-        } else {
-            get_table_avg_row_size(
-                &columns,
-                pseudo,
-                count,
-                RowSizeStore::TiKv,
-                true,
-                enable_chunk_rpc,
-            )
+        match access_cols {
+            None => 0.0,
+            Some(PointAccessCols::Row(cols)) => {
+                table_avg_row_size(hist, cols.iter(), RowSizeStore::TiKv, true, enable_chunk_rpc)
+            }
+            Some(PointAccessCols::Index(cols)) => index_avg_row_size(hist, cols.iter(), true, enable_chunk_rpc),
         }
     }
 
@@ -4305,73 +4327,6 @@ impl PhysicalPlan {
     }
 
     // ***** base.PhysicalPlan members *****
-
-    /// Go `GetPlanCostVer1(taskType, option)` (`<0th>`).
-    ///
-    /// The base body is dependency-closed and ported whole: the operator
-    /// itself costs nothing, so the plan cost is the sum of the children's,
-    /// computed once and cached unless `CostFlagRecalculate` is set.
-    pub fn get_plan_cost_ver1(
-        &mut self,
-        task_type: TaskType,
-        option: PlanCostOption,
-        recalculate: bool,
-    ) -> Result<f64, PlanError> {
-        // Neither is read by the base body: the operator itself is free, so
-        // the task type and the trace options only matter to the per-operator
-        // overrides a later batch adds. They stay in the signature because Go
-        // dispatches through it.
-        let _ = (task_type, option);
-
-        // Go recurses; this is the same computation over an explicit stack,
-        // in two passes so the read of the children and the write of the
-        // cache never borrow the tree at once. A cached node is a leaf for
-        // both passes, exactly as Go's early return makes it.
-        let costs = {
-            let mut nodes: Vec<(&Self, Option<usize>)> = Vec::new();
-            let mut stack: Vec<(&Self, Option<usize>)> = vec![(&*self, None)];
-            while let Some((node, parent)) = stack.pop() {
-                let index = nodes.len();
-                nodes.push((node, parent));
-                if node.base().plan_cost_init && !recalculate {
-                    continue;
-                }
-                for child in node.children().iter().rev() {
-                    stack.push((child, Some(index)));
-                }
-            }
-            let mut costs = vec![0.0_f64; nodes.len()];
-            for index in (0..nodes.len()).rev() {
-                let (node, parent) = nodes[index];
-                if node.base().plan_cost_init && !recalculate {
-                    costs[index] = node.base().plan_cost;
-                }
-                if let Some(parent) = parent {
-                    costs[parent] += costs[index];
-                }
-            }
-            costs
-        };
-
-        let total = costs.first().copied().unwrap_or(0.0);
-        let mut index = 0_usize;
-        let mut stack: Vec<&mut Self> = vec![self];
-        while let Some(node) = stack.pop() {
-            let cached = node.base().plan_cost_init && !recalculate;
-            if !cached {
-                node.base_mut().plan_cost = costs[index];
-                node.base_mut().plan_cost_init = true;
-            }
-            index += 1;
-            if cached {
-                continue;
-            }
-            for child in node.base_mut().children_mut().iter_mut().rev() {
-                stack.push(child);
-            }
-        }
-        Ok(total)
-    }
 
     // Go `Attach2Task(...Task) Task` (`<2nd>`) lives at
     // core's `attach2Task` (`task`), beside the task representation it
@@ -4693,8 +4648,6 @@ impl PhysicalPlan {
                 base: base.base.clone(),
                 children: Vec::new(),
                 children_req_props: base.children_req_props.clone(),
-                plan_cost_init: base.plan_cost_init,
-                plan_cost: base.plan_cost,
                 plan_cost_ver2: base.plan_cost_ver2.clone(),
                 probe_parents: base.probe_parents.clone(),
                 tiflash_fine_grained_shuffle_stream_count: base
@@ -4787,7 +4740,6 @@ impl PhysicalPlan {
                 ranges: op.ranges.clone(),
                 access_condition: op.access_condition.clone(),
                 range_info: op.range_info.clone(),
-                table_scan_penalty: op.table_scan_penalty,
                 resolved_descriptor: op.resolved_descriptor,
                 plan_part_info: op.plan_part_info.clone(),
                 filter_condition: op.filter_condition.clone(),
@@ -4956,7 +4908,6 @@ impl PhysicalPlan {
                 tbl_col_hists: op.tbl_col_hists.clone(),
                 table_as_name: op.table_as_name.clone(),
                 dynamic_partition_access: op.dynamic_partition_access.clone(),
-                cost_columns: op.cost_columns.clone(),
                 index_id: op.index_id,
                 index_name: op.index_name.clone(),
                 keep_order: op.keep_order,

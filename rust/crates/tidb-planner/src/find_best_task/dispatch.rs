@@ -145,7 +145,7 @@ pub struct DispatchContext<'a> {
     /// (`tidb_enable_inl_join_inner_multi_pattern`, default ON): whether
     /// Selection, Projection, an inner-type Join, or a matching Aggregation
     /// may sit between an index join's inner `DataSource` and the join
-    /// itself. Read by [`admits_index_join_inner_child_pattern`].
+    /// itself. Read by [`admit_index_join_inner_child_pattern`].
     pub enable_inl_join_inner_multi_pattern: bool,
     /// Go `SessionVars.LimitPushDownThreshold`, used by TopN's normal
     /// coprocessor preference. A physical Limit always prefers cop.
@@ -1130,21 +1130,16 @@ fn task_has_index_join_info(task: &Task) -> bool {
     }
 }
 
-/// Go `admitIndexJoinInnerChildPattern` (`exhaust_physical_plans.go:645`):
-/// whether `plan` may appear on the inner side of an index join. `DataSource`
-/// is unconditionally admitted here (barring a TiFlash-preferred read, which
-/// this port's TiFlash-less DataSource never carries); Selection, Projection,
-/// an inner-type Join and a group-key-matching Aggregation are admitted only
-/// when `multi_pattern` (Go's `tidb_enable_inl_join_inner_multi_pattern`,
-/// default ON) holds; everything else, including Sort/Limit/TopN/Window and
-/// any non-inner Join, is refused -- Go's own comment: "index join inner side
-/// couldn't allow join, sort, limit, because they are Optimization Fence."
-fn admits_index_join_inner_child_pattern(
+/// Go `admitIndexJoinInnerChildPattern`: whether `plan` may be on the inner
+/// side of an index join. `multi_pattern` is
+/// `tidb_enable_inl_join_inner_multi_pattern`.
+fn admit_index_join_inner_child_pattern(
     plan: &LogicalPlan,
     property: &tidb_planner_property::IndexJoinRuntimeProp,
     multi_pattern: bool,
 ) -> bool {
     match plan {
+        // DS that prefer tiFlash reading couldn't walk into index join.
         LogicalPlan::DataSource(ds) => {
             ds.prefer_store_type & tidb_planner_core_operator_logicalop::data_source::PREFER_TIFLASH == 0
         }
@@ -1184,6 +1179,8 @@ fn admits_index_join_inner_child_pattern(
                 })
         }
         LogicalPlan::UnionScan(_) => true,
+        // index join inner side couldn't allow join, sort, limit, because they
+        // are Optimization Fence.
         _ => false,
     }
 }
@@ -1240,6 +1237,16 @@ fn find_best_task_uncached(
     {
         return Ok(Task::invalid_task());
     }
+    // even enforce hint can not work with this.
+    if let Some(index_join_prop) = prop.index_join_prop.as_ref() {
+        if !admit_index_join_inner_child_pattern(
+            plan,
+            index_join_prop,
+            ctx.enable_inl_join_inner_multi_pattern,
+        ) {
+            return Ok(Task::invalid_task());
+        }
+    }
     match plan {
         LogicalPlan::TableDual(op) => {
             return Ok(tidb_planner_core_operator_physicalop::find_best_task_4_logical_table_dual(
@@ -1293,25 +1300,6 @@ fn find_best_task_uncached(
             return find_best_task_4_logical_mem_table(plan, op, prop, ctx);
         }
         _ => {}
-    }
-
-    // `findBestTask` (`find_best_task.go:624`): before anything else, an
-    // operator asked to serve as an index join's inner side must match one
-    // of Go's admitted walk-through patterns (Selection, Projection, an
-    // inner-type Join, a group-key-matching Aggregation, or UnionScan --
-    // `admitIndexJoinInnerChildPattern`). Everything else (Sort, Limit,
-    // TopN, Window, a non-inner Join, ...) is an "optimization fence" and is
-    // refused immediately, even before `exhaustPhysicalPlans` runs, exactly
-    // as Go's own comment states. `DataSource` has its own override above
-    // and never reaches this generic tail.
-    if let Some(index_join_prop) = prop.index_join_prop.as_ref() {
-        if !admits_index_join_inner_child_pattern(
-            plan,
-            index_join_prop,
-            ctx.enable_inl_join_inner_multi_pattern,
-        ) {
-            return Ok(Task::invalid_task());
-        }
     }
 
     // Go `checkOpSelfSatisfyPropTaskTypeRequirement`: before anything else, an
@@ -5104,7 +5092,7 @@ mod tests {
     /// `Sort` used here stands in for the whole "Optimization Fence" set --
     /// Sort, Limit, TopN, Window, a non-inner Join) always refused.
     #[test]
-    fn admits_index_join_inner_child_pattern_matches_go() {
+    fn admit_index_join_inner_child_pattern_matches_go() {
         use tidb_planner_core_base::LogicalJoinType;
         use tidb_planner_core_operator_logicalop::{
             DataSource, LogicalAggregation, LogicalJoin, LogicalSort, LogicalUnionScan,
@@ -5136,10 +5124,10 @@ mod tests {
             ..Default::default()
         }));
         let prop = runtime_prop(vec![col(1)]);
-        assert!(admits_index_join_inner_child_pattern(
+        assert!(admit_index_join_inner_child_pattern(
             &plain_ds, &prop, false
         ));
-        assert!(admits_index_join_inner_child_pattern(
+        assert!(admit_index_join_inner_child_pattern(
             &plain_ds, &prop, true
         ));
         let tiflash_ds = LogicalPlan::DataSource(Box::new(DataSource {
@@ -5147,7 +5135,7 @@ mod tests {
             prefer_store_type: PREFER_TIFLASH,
             ..Default::default()
         }));
-        assert!(!admits_index_join_inner_child_pattern(
+        assert!(!admit_index_join_inner_child_pattern(
             &tiflash_ds,
             &prop,
             false
@@ -5157,10 +5145,10 @@ mod tests {
         let mut sel_base = BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0);
         sel_base.set_children(vec![plain_ds.clone()]);
         let selection = LogicalPlan::Selection(Box::new(LogicalSelection::new(sel_base, Vec::new())));
-        assert!(!admits_index_join_inner_child_pattern(
+        assert!(!admit_index_join_inner_child_pattern(
             &selection, &prop, false
         ));
-        assert!(admits_index_join_inner_child_pattern(
+        assert!(admit_index_join_inner_child_pattern(
             &selection, &prop, true
         ));
 
@@ -5169,12 +5157,12 @@ mod tests {
         inner_join_base.set_children(vec![plain_ds.clone(), plain_ds.clone()]);
         let inner_join =
             LogicalPlan::Join(Box::new(LogicalJoin::new(inner_join_base, LogicalJoinType::Inner)));
-        assert!(!admits_index_join_inner_child_pattern(
+        assert!(!admit_index_join_inner_child_pattern(
             &inner_join,
             &prop,
             false
         ));
-        assert!(admits_index_join_inner_child_pattern(
+        assert!(admit_index_join_inner_child_pattern(
             &inner_join,
             &prop,
             true
@@ -5187,7 +5175,7 @@ mod tests {
             LogicalJoinType::LeftOuter,
         )));
         assert!(
-            !admits_index_join_inner_child_pattern(&outer_join, &prop, true),
+            !admit_index_join_inner_child_pattern(&outer_join, &prop, true),
             "a non-inner join is refused even with multi_pattern on -- Go's \
              own comment names join as an Optimization Fence"
         );
@@ -5201,12 +5189,12 @@ mod tests {
             Vec::new(),
             vec![Expression::Column(col(1))],
         )));
-        assert!(!admits_index_join_inner_child_pattern(
+        assert!(!admit_index_join_inner_child_pattern(
             &matching_agg,
             &prop,
             false
         ));
-        assert!(admits_index_join_inner_child_pattern(
+        assert!(admit_index_join_inner_child_pattern(
             &matching_agg,
             &prop,
             true
@@ -5220,7 +5208,7 @@ mod tests {
             vec![Expression::Column(col(2))],
         )));
         assert!(
-            !admits_index_join_inner_child_pattern(&mismatched_agg, &prop, true),
+            !admit_index_join_inner_child_pattern(&mismatched_agg, &prop, true),
             "the inner join key is not a GROUP BY column, so grouping may \
              split rows the probe expects intact -- Go `checkIndexJoinInnerTaskWithAgg`"
         );
@@ -5238,7 +5226,7 @@ mod tests {
             )].into();
         }
         assert!(
-            !admits_index_join_inner_child_pattern(&expression_agg, &prop, true),
+            !admit_index_join_inner_child_pattern(&expression_agg, &prop, true),
             "GROUP BY expressions must not split one group into per-key probes"
         );
 
@@ -5246,7 +5234,7 @@ mod tests {
         let mut union_scan_base = BaseLogicalPlan::new(&allocator, LogicalUnionScan::TYPE, 0);
         union_scan_base.set_children(vec![plain_ds.clone()]);
         let union_scan = LogicalPlan::UnionScan(Box::new(LogicalUnionScan::new(union_scan_base, Vec::new())));
-        assert!(admits_index_join_inner_child_pattern(
+        assert!(admit_index_join_inner_child_pattern(
             &union_scan,
             &prop,
             false
@@ -5261,6 +5249,6 @@ mod tests {
             base: sort_base,
             by_items: Vec::new(),
         }));
-        assert!(!admits_index_join_inner_child_pattern(&sort, &prop, true));
+        assert!(!admit_index_join_inner_child_pattern(&sort, &prop, true));
     }
 }

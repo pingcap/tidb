@@ -79,7 +79,6 @@ pub(super) fn new_physical_table_scan(
         is_temporary: ds.is_temporary(),
         // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
         used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
-        table_scan_penalty: ds.table_scan_penalty_input(),
         resolved_descriptor: Some(table_descriptor(ds, ResolvedTableScanKind::RowId)),
         ranges,
         handle_idx: Vec::new(),
@@ -198,9 +197,6 @@ pub(super) fn new_physical_index_scan(
         tbl_col_hists: ds.tbl_col_hists.clone(),
         table_as_name: ds.table_as_name.clone(),
         db_name: ds.db_name.clone(),
-        // Go `getPlanCostVer24PhysicalIndexScan` prices the scan's own
-        // physical schema.
-        cost_columns: schema,
         data_source_schema: data_source_schema.or_else(|| ds.base.base.schema().cloned()).map(Box::new),
         idx_cols,
         idx_col_lens,

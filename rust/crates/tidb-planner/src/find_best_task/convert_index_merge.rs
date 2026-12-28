@@ -30,7 +30,7 @@ use tidb_planner_property::{PhysicalPropMatchResult, PhysicalProperty, SortItem,
 use tidb_planner_util::path::AccessPath;
 
 use super::convert_scan::{
-    add_extra_phys_tbl_id_to_index_scan, add_extra_phys_tbl_id_to_table_scan, get_original_physical_index_scan,
+    add_extra_phys_tbl_id, add_extra_phys_tbl_id_to_table_scan, get_original_physical_index_scan,
     get_original_physical_table_scan, prunes_partitions_dynamically,
 };
 use super::dispatch::{add_selection_condition_for_global_index, DispatchContext};
@@ -241,7 +241,7 @@ fn convert_to_partial_index_scan(
     let index = path.index.as_ref().ok_or_else(|| PlanError::internal("a partial index scan reads an index path"))?;
     if order.matched() {
         if !index.read().global && prunes_partitions_dynamically(ds) {
-            add_extra_phys_tbl_id_to_index_scan(ctx, &mut is);
+            add_extra_phys_tbl_id(ctx, &mut is.base, &mut is.columns);
         }
         // The merge sort between partitions or range groups.
         is.by_items = partial_scan_by_items(prop, path, order);

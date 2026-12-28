@@ -265,7 +265,6 @@ idle	tidb-planner-core-operator-logicalop::materialized_schema	7
 idle	tidb-planner-core-operator-logicalop::resolve_grouping_func_args_in_group_by	27
 idle	tidb-planner-core-operator-logicalop::try_substitute_expr_with_grouping_set_col	12
 idle	tidb-planner-core-operator-physicalop::get_est_row_count_for_display	6
-idle	tidb-planner-core-operator-physicalop::get_plan_cost_ver1	51
 idle	tidb-planner-core-rule-util::is_col_from_inner_table	5
 idle	tidb-planner-property::explain_partition_by	17
 idle	tidb-planner-property::get_all_possible_child_task_types	11
@@ -903,6 +902,7 @@ same	tidb-planner::delete_source_query tidb-planner::update_source_query	71
 same	tidb-planner::extract_agg_funcs_in_by_items tidb-planner::extract_agg_funcs_in_select_fields	73
 same	tidb-planner::extract_string_from_bool_slice tidb-planner::extract_string_from_uint64_slice	38
 same	tidb-planner::float_keeps tidb-planner::uint_keeps	65
+same	tidb-planner::get_plan_cost_ver1_4_physical_index_scan tidb-planner::get_plan_cost_ver1_4_physical_table_scan	40	Go writes both; the shared part is Ver1Factors::scan_in_order
 same	tidb-planner::has_cte_consumer_in_sub_plan tidb-planner::has_limit	56
 same	tidb-planner::is_cte@dml_targets.rs tidb-planner::is_cte@update_targets.rs	60
 same	tidb-planner::matches@memtable_predicate_extractor.rs tidb-planner::matches@memtable_predicate_extractor.rs	42
@@ -1486,7 +1486,6 @@ words	tidb-planner-core-operator-physicalop::child_schema tidb-planner::child_sc
 words	tidb-planner-core-operator-physicalop::cop_avg_row_size tidb-planner::child_avg_row_size	13
 words	tidb-planner-core-operator-physicalop::go_name tidb-planner::compare_op	7
 words	tidb-planner-core-operator-physicalop::join_type tidb-planner::join_type	8
-words	tidb-planner-core-operator-physicalop::point_avg_row_size tidb-planner::scan_row_size	18
 words	tidb-planner-property::hash64 tidb-planner::compute_hash_u64	4
 words	tidb-planner::append_hint_warnings tidb-tblctx::append_error_warning	7
 words	tidb-planner::explain_info_for_encode tidb-planner::render_operator	21

@@ -7098,9 +7098,7 @@ impl StmtContext {
     /// shows the min-start-TS reporter.
     pub fn set_ddl_job_in_queue(&self, in_queue: bool) {
         if let Some(sink) = self.process_plan_info() {
-            sink.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_ddl_job_in_queue = in_queue;
+            ProcessPlanInfo::set_ddl_job_in_queue(sink, in_queue);
         }
     }
 

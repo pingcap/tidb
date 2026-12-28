@@ -36,12 +36,7 @@ use tidb_expr::simple_expr::extract_columns_from_expressions;
 use crate::BaseLogicalPlan;
 use tidb_planner_core_base::PossiblePropertiesInfo;
 
-/// Go `model.ExtraPhysTblID` (`pkg/meta/model/column.go`): the `_tidb_tid`
-/// pseudo-column that names the partition a row came from.
-///
-/// A literal here rather than an import: `pkg/meta/model` is not a dependency
-/// of this crate, and this constant is dependency-closed.
-pub const EXTRA_PHYS_TBL_ID: i64 = -3;
+pub use tidb_model::column::EXTRA_PHYS_TBL_ID;
 
 /// Go `logicalop.LogicalUnionScan` (`logical_union_scan.go:28`).
 #[derive(Clone, Debug, Default)]

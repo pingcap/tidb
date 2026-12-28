@@ -86,7 +86,7 @@ func	pkg/planner	2
 func	pkg/planner/cardinality	9
 func	pkg/planner/cascades/memo	1
 func	pkg/planner/cascades/old	115
-func	pkg/planner/core	248
+func	pkg/planner/core	219
 func	pkg/planner/core/constraint	1
 func	pkg/planner/core/generator/hash64_equals	5
 func	pkg/planner/core/generator/plan_cache	3
@@ -329,7 +329,7 @@ test	pkg/planner/core/casetest/enforcempp	10
 test	pkg/planner/core/casetest/flatplan	1
 test	pkg/planner/core/casetest/fts	7
 test	pkg/planner/core/casetest/fulljoin	10
-test	pkg/planner/core/casetest/hint	9
+test	pkg/planner/core/casetest/hint	8
 test	pkg/planner/core/casetest/index	9
 test	pkg/planner/core/casetest/indexmerge	9
 test	pkg/planner/core/casetest/instanceplancache	43

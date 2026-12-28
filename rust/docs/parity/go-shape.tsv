@@ -81,7 +81,7 @@ long	tidb-planner-core-operator-logicalop::hash64	164
 long	tidb-planner-core-operator-logicalop::predicate_push_down_local	233
 long	tidb-planner-core-operator-physicalop::build_final_mode_aggregation_of	214
 long	tidb-planner-core-operator-physicalop::build_index_look_up_task	162
-long	tidb-planner-core-operator-physicalop::clone_shallow	454
+long	tidb-planner-core-operator-physicalop::clone_shallow	450
 long	tidb-planner-core-operator-physicalop::convert_expanded_to_root_task	250
 long	tidb-planner-core-operator-physicalop::go_node_memory_usage	195
 long	tidb-planner::build_fast_point_physical_plan	255
@@ -97,8 +97,6 @@ long	tidb-planner::physical_dml_source_plan_with_allocators	161
 long	tidb-planner::physical_explain_operator	347
 long	tidb-planner::physical_operator_own_info	421
 long	tidb-planner::physical_optimize	195
-long	tidb-planner::price_uncached	693
-long	tidb-planner::price_ver1	424
 long	tidb-planner::resolve_indices_itself	308
 long	tidb-planner::rewrite_leaf_call	226
 long	tidb-planner::rewrite_leaf_literal	258

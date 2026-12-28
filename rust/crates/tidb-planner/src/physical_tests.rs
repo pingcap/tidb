@@ -29,7 +29,6 @@ use tidb_planner_core_operator_physicalop::*;
 use tidb_planner_core_operator_physicalop::physical_hash_agg::get_hash_aggs;
 use tidb_kv::store_type::StoreType;
 use tidb_planner_core_base::{BasePlan, LogicalJoinType, PlanIdAllocator};
-use tidb_planner_costusage::PlanCostOption;
 use tidb_planner_property::stats_info::StatsInfo;
 use tidb_planner_property::{MppPartitionType, PhysicalProperty, TaskType};
 
@@ -51,7 +50,6 @@ fn scan(id: i32, columns: &[i64]) -> PhysicalPlan {
         keep_order: false,
         desc: false,
         ranges: tidb_ranger::types::Ranges::new().into(),
-        table_scan_penalty: Default::default(),
         resolved_descriptor: None,
         ..Default::default()
     }))
@@ -185,7 +183,6 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
         physical_table_id: 1,
         table_as_name: None,
         dynamic_partition_access: None,
-        cost_columns: Vec::new(),
         index_id: 2,
         index_name: "idx_v".into(),
         keep_order: false,
@@ -891,29 +888,6 @@ fn stats_propagate_and_stats_count_reads_the_row_count() {
     tree.set_probe_parents(vec![99]);
     assert!(tree.get_est_row_count_for_display().is_none());
     assert!(tree.actual_probe_cnt().is_none());
-    tree.dismantle();
-}
-
-#[test]
-fn plan_cost_ver1_sums_the_children_and_caches() {
-    let mut tree = hash_join(3, selection(2, scan(1, &[1])), scan(4, &[2]));
-    let cost = tree
-        .get_plan_cost_ver1(TaskType::Root, PlanCostOption::new(), false)
-        .expect("the base body is dependency-closed");
-    // The base body prices no operator, so the sum of nothing is zero.
-    assert_eq!(cost, 0.0);
-    assert!(tree.base().plan_cost_init);
-
-    // A cached cost is returned without re-walking.
-    tree.base_mut().plan_cost = 12.5;
-    let cached = tree
-        .get_plan_cost_ver1(TaskType::Root, PlanCostOption::new(), false)
-        .expect("cached");
-    assert_eq!(cached, 12.5);
-    let recalculated = tree
-        .get_plan_cost_ver1(TaskType::Root, PlanCostOption::new(), true)
-        .expect("recalculated");
-    assert_eq!(recalculated, 0.0);
     tree.dismantle();
 }
 

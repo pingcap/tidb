@@ -576,6 +576,12 @@ pub enum LogicalJoinType {
 }
 
 impl LogicalJoinType {
+    /// Go `IsSemiJoin`: a semi or anti-semi join, the left outer ones included.
+    #[must_use]
+    pub const fn is_semi_join(self) -> bool {
+        matches!(self, Self::Semi | Self::AntiSemi | Self::LeftOuterSemi | Self::AntiLeftOuterSemi)
+    }
+
     /// Go `JoinType.String()` (`base/plan_base.go:353`).
     #[must_use]
     pub const fn string(self) -> &'static str {

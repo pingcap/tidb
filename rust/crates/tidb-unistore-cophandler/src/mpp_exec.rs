@@ -341,11 +341,11 @@ impl TableRowDecoder {
         primary_column_ids: &[i64],
         time_zone: SessionTimeZone,
     ) -> Self {
-        const EXTRA_PHYSICAL_TABLE_ID: i64 = -3;
+        use tidb_model::column::EXTRA_PHYS_TBL_ID;
         let mut column_types = BTreeMap::new();
         let mut phys_tbl_id_col_idx = None;
         for (offset, column) in columns.iter().enumerate() {
-            if column.column_id() == EXTRA_PHYSICAL_TABLE_ID {
+            if column.column_id() == EXTRA_PHYS_TBL_ID {
                 phys_tbl_id_col_idx = Some(offset);
             }
             column_types.insert(column.column_id(), crate::field_type_from_pb_column(column));

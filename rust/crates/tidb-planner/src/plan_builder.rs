@@ -257,14 +257,7 @@ use handle_col_helper::{HandleColHelper, HandleColMap, HandleCols};
 use marker::{MarkerKind, PlanMarker};
 use only_full_group_by::inner_from_parentheses_and_unary_plus;
 
-/// Go `model.ExtraPhysTblID` (`meta/model/table.go:43`).
-pub const EXTRA_PHYS_TBL_ID: i64 = -3;
-/// Go `model.ExtraCommitTSID` (`meta/model/table.go:52`).
-pub const EXTRA_COMMIT_TS_ID: i64 = -5;
-/// Go `model.ExtraHandleName` (`meta/model/table.go:92`).
-pub const EXTRA_HANDLE_NAME: &str = "_tidb_rowid";
-/// Go `model.ExtraCommitTSName` (`meta/model/table.go:98`).
-pub const EXTRA_COMMIT_TS_NAME: &str = "_tidb_commit_ts";
+pub use tidb_model::column::{EXTRA_COMMIT_TS_ID, EXTRA_COMMIT_TS_NAME, EXTRA_HANDLE_NAME, EXTRA_PHYS_TBL_ID};
 
 impl From<RewriteError> for PlanError {
     #[cold]

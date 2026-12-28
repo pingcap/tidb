@@ -131,7 +131,7 @@ fn allow_reuse_chunk_for_overlong_type(
     let mut estimated_bytes_per_row = total_flen as f64;
     if has_trusted_stats && has_usable_overlong_type_size_stats(stats, overlong_columns) {
         // Real stats give the observed average size, not the schema's worst case.
-        estimated_bytes_per_row = crate::plan_cost_ver2::plan_avg_row_size(overlong_columns.iter().copied(), stats);
+        estimated_bytes_per_row = crate::plan_cost_ver2::get_avg_row_size(overlong_columns.iter().copied(), stats);
     }
     rows_per_reusable_chunk * estimated_bytes_per_row <= MAX_FLEN_FOR_OVERLONG_TYPE
 }

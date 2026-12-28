@@ -141,10 +141,7 @@ use super::{
     EXTRA_HANDLE_NAME,
 };
 
-/// Go `model.ExtraPhysTblIDName` (`meta/model/table.go:95`), which
-/// [`PlanBuilder::coalesce_common_columns`] excludes from `NATURAL`/`USING`
-/// matching beside the other two extra columns.
-pub const EXTRA_PHYS_TBL_ID_NAME: &str = "_tidb_tid";
+pub use tidb_model::column::EXTRA_PHYS_TBL_ID_NAME;
 
 /// Go `LogicalJoin.SetPreferredJoinTypeAndOrder(hintInfo)`
 /// (`logical_join.go:1596`), over the two children's already-snapshotted

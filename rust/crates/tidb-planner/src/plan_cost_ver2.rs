@@ -12,101 +12,60 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cost model version 2 -- TiDB's DEFAULT cost model -- from
-//! `pkg/planner/core/plan_cost_ver2.go`, plus `compareTaskCost` /
-//! `getTaskPlanCost` from `pkg/planner/core/find_best_task.go`.
-//!
-//! # What this owns, and what it deliberately does not
-//!
-//! Go reads every cost input off a physical plan node: `getCardinality(p)`,
-//! `getAvgRowSize(p.StatsInfo(), p.Schema().Columns)`, the session variables,
-//! and the child plans it recurses into. This tier has no physical-plan IR,
-//! so the SAME arithmetic is expressed over explicit source-shaped inputs:
-//! every function takes the rows, row sizes, factors and already-computed
-//! child costs that Go would have read, and returns the same
-//! [`CostVer2`](tidb_planner_costusage::CostVer2). Nothing about the formulas,
-//! the factor values, the min/max clamps or the division order is changed.
-//!
-//! The row inputs have owners already: row counts come from
-//! [`tidb_planner_cardinality::row_count_estimator`] and row sizes from
-//! [`tidb_planner_cardinality::row_size`] -- this module never re-derives either.
-//!
-//! # Relationship to the other cost code in this workspace
-//!
-//! * [`tidb_planner_costusage`] is Go's `pkg/planner/util/costusage` -- the
-//!   cost/trace arithmetic this module is written on top of. It was ported
-//!   but never declared in `lib.rs`; this module is its first caller.
-//! * `tidb-executor`'s `access_cost` is Go's cost model version ONE
-//!   (`plan_cost_ver1.go` factors and the skyline/penalty rules the current
-//!   single-table choosers use). It is a different Go source file modelling a
-//!   different, non-default cost model -- not a fork of this one.
-//! * [`crate::implementation_cost`] is the cascades `Implementation` cost
-//!   accumulator (`pkg/planner/implementation/base.go`), unrelated arithmetic.
-//!
-//! # Named residue
-//!
-//! Session cost-factor variables (`tidb_opt_*_cost_factor`) and the
-//! concurrency variables are not owned by `tidb-session` yet, so
-//! [`CostSessionOpts`] carries the Go defaults from
-//! `pkg/sessionctx/vardef/tidb_vars.go`. Callers that later gain real session
-//! variables set the struct instead of changing a formula.
+//! Go `pkg/planner/core/plan_cost_ver2.go`: cost model version 2, TiDB's
+//! default. [`Ver2Coster`] holds what Go reads from the session, walks the
+//! plan and keeps each operator's cost; the functions here price one operator.
+//! `pkg/planner/util/costusage`, the arithmetic of costs and their traces, is
+//! [`tidb_planner_costusage`].
 
-use tidb_planner_core_operator_physicalop::IndexJoinKind;
-use tidb_planner_core_operator_logicalop::data_source::TableScanPenaltyInput;
 use tidb_expr::column::Column;
-use tidb_planner_property::stats_info::{HistCollExt, StatsInfo};
-use tidb_planner_cardinality::row_size::{RowSizeColumn, get_avg_row_size_data_in_disk_by_rows};
-use tidb_planner_costusage::{
-    CostVer2, CostVer2Factor, PlanCostOption, ZERO_COST_VER2, add_cost_without_trace,
-    div_cost_ver2, mul_cost_ver2, new_cost_ver2, new_zero_cost_ver2, sum_cost_ver2, trace_cost,
-};
+use tidb_expr::expression::Expression;
+use tidb_expression_aggregation::ByItems;
 use tidb_kv::store_type::StoreType;
+use tidb_planner_cardinality::row_size::{get_avg_row_size_data_in_disk_by_rows, RowSizeColumn};
+use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_operator_physicalop::{
+    BatchPointGetPlan, ExchangeType, PhysicalApply, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexJoin,
+    PhysicalIndexLookUpReader, PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalMergeJoin,
+    PhysicalPlan, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableReader,
+    PhysicalTableScan, PhysicalTopN, PhysicalUnionAll, PointGetPlan,
+};
+use tidb_planner_costusage::{
+    add_cost_without_trace, div_cost_ver2, mul_cost_ver2, new_cost_ver2, new_zero_cost_ver2, sum_cost_ver2, trace_cost,
+    CostVer2, CostVer2Factor, PlanCostOption, ZERO_COST_VER2,
+};
+use tidb_planner_property::stats_info::{StatsInfo, TableColHists};
 use tidb_planner_property::task_type::TaskType;
-use tidb_paging::THRESHOLD;
+use tidb_vardef::tidb_vars as vars;
+
+use crate::find_best_task::coster::Ver2Coster;
 
 /// Minimum row count used to avoid underestimation (`MinNumRows`).
-pub const MIN_NUM_ROWS: f64 = 1.0;
+const MIN_NUM_ROWS: f64 = 1.0;
 /// Minimum column length used by costing (`MinRowSize`).
-pub const MIN_ROW_SIZE: f64 = 2.0;
+const MIN_ROW_SIZE: f64 = 2.0;
 /// Startup row penalty that steers small scans away from TiFlash.
-pub const TIFLASH_STARTUP_ROW_PENALTY: f64 = 10000.0;
+const TIFLASH_STARTUP_ROW_PENALTY: f64 = 10000.0;
 /// Row count added as a penalty to a high-risk full table scan.
 pub const MAX_PENALTY_ROW_COUNT: f64 = 1000.0;
-/// Go's `getAvgRowSize` from `pkg/planner/core/task.go` -- the ONE row-size
-/// entry point cost model ver2 uses for a plan's own schema.
-///
-/// `hist_coll` is `Some((pseudo, realtime_count))` when the operator's
-/// `StatsInfo().HistColl` exists. When it does NOT -- an aggregate or a
-/// projection whose output is an expression -- Go falls back to the static
-/// type width alone, WITHOUT the eight-byte-per-column record overhead that
-/// `GetAvgRowSizeDataInDiskByRows` adds.
+/// What an enforced MPP plan's cost is divided by.
+const MPP_ENFORCED_DISCOUNT: f64 = 1_000_000_000.0;
+
+/// Go `getAvgRowSize`: without a `HistColl` (an aggregate, a projection or a
+/// join builds its statistics anew) only the static type widths count, without
+/// the per-column overhead of `GetAvgRowSizeDataInDiskByRows`.
 #[must_use]
-pub fn plan_avg_row_size<'a>(columns: impl Iterator<Item = &'a Column>, stats: Option<&StatsInfo>) -> f64 {
-    let hist_coll = stats.and_then(StatsInfo::hist_coll).map(std::convert::AsRef::as_ref);
-    let columns = columns
-        .map(|column| RowSizeColumn::of(column, hist_coll))
-        .collect::<smallvec::SmallVec<[_; 8]>>();
-    row_size_of(&columns, hist_coll.map(|hist_coll| (hist_coll.pseudo(), hist_coll.realtime_count())))
+pub fn get_avg_row_size<'a>(columns: impl Iterator<Item = &'a Column>, stats: Option<&StatsInfo>) -> f64 {
+    let Some(hist_coll) = stats.and_then(StatsInfo::hist_coll) else {
+        return columns.map(|column| RowSizeColumn::of(column, None).estimated_width.max(0.0)).sum();
+    };
+    let columns: smallvec::SmallVec<[_; 8]> = columns.map(|column| RowSizeColumn::of(column, Some(hist_coll))).collect();
+    get_avg_row_size_data_in_disk_by_rows(&columns, hist_coll.pseudo, hist_coll.realtime_count).max(0.0)
 }
 
-/// [`plan_avg_row_size`] over the columns' statistics.
-fn row_size_of(columns: &[RowSizeColumn], hist_coll: Option<(bool, i64)>) -> f64 {
-    match hist_coll {
-        Some((pseudo, realtime_count)) => {
-            get_avg_row_size_data_in_disk_by_rows(columns, pseudo, realtime_count).max(0.0)
-        }
-        None => columns
-            .iter()
-            .map(|column| column.estimated_width.max(0.0))
-            .sum(),
-    }
-}
-
-/// Go's `getCardinality` for cost model ver2: a non-positive estimate becomes
-/// one row, because a zero-cost operator makes plan choice unstable.
-#[must_use]
-pub fn cardinality(stats_count: f64) -> f64 {
-    if stats_count <= 0.0 { 1.0 } else { stats_count }
+/// [`get_avg_row_size`] of the plan's own columns.
+pub(crate) fn schema_row_size(plan: &PhysicalPlan) -> f64 {
+    get_avg_row_size(plan.schema().into_iter().flat_map(|schema| &schema.columns), plan.stats_info())
 }
 
 /// The `costVer2Factors` table. Values are `defaultVer2Factors`.
@@ -184,18 +143,6 @@ impl Default for Ver2Factors {
     }
 }
 
-/// Which network hop a `netCostVer2` caller sits on, replacing Go's
-/// `getTaskNetFactorVer2` plan-type switch.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NetOwner {
-    /// A `PhysicalExchangeReceiver`: TiFlash MPP traffic.
-    TiFlashMpp,
-    /// A `PhysicalTableReader` whose table plan is an exchange sender.
-    TiDbToTiFlash,
-    /// Everything else: TiDB reading from TiKV.
-    TiDbToTiKv,
-}
-
 impl Ver2Factors {
     /// Go `costVer2Factors.tolist`.
     pub(crate) fn tolist(&self) -> [&CostVer2Factor; 15] {
@@ -218,9 +165,7 @@ impl Ver2Factors {
         ]
     }
 
-    /// `getTaskCPUFactorVer2`.
-    #[must_use]
-    pub const fn task_cpu(&self, task_type: TaskType) -> &CostVer2Factor {
+    fn get_task_cpu_factor_ver2(&self, task_type: TaskType) -> &CostVer2Factor {
         match task_type {
             TaskType::Root => &self.tidb_cpu,
             TaskType::Mpp => &self.tiflash_cpu,
@@ -228,9 +173,7 @@ impl Ver2Factors {
         }
     }
 
-    /// `getTaskMemFactorVer2`.
-    #[must_use]
-    pub const fn task_mem(&self, task_type: TaskType) -> &CostVer2Factor {
+    fn get_task_mem_factor_ver2(&self, task_type: TaskType) -> &CostVer2Factor {
         match task_type {
             TaskType::Root => &self.tidb_mem,
             TaskType::Mpp => &self.tiflash_mem,
@@ -238,55 +181,39 @@ impl Ver2Factors {
         }
     }
 
-    /// `getTaskScanFactorVer2`. `desc` is the scan's own `Desc` flag, which
-    /// only a table or index scan carries.
-    #[must_use]
-    pub const fn task_scan(
-        &self,
-        is_temporary_table: bool,
-        store_type: StoreType,
-        task_type: TaskType,
-        desc: bool,
-    ) -> &CostVer2Factor {
-        if is_temporary_table {
+    fn get_task_scan_factor_ver2(&self, plan: &PhysicalPlan, store_type: StoreType, task_type: TaskType) -> &CostVer2Factor {
+        if is_temporary_table(plan) {
             return &self.tidb_temp;
         }
-        if matches!(store_type, StoreType::TiFlash) {
+        if store_type == StoreType::TiFlash || task_type == TaskType::Mpp {
             return &self.tiflash_scan;
         }
-        match task_type {
-            TaskType::Mpp => &self.tiflash_scan,
-            _ => {
-                if desc {
-                    &self.tikv_desc_scan
-                } else {
-                    &self.tikv_scan
-                }
-            }
+        match plan {
+            PhysicalPlan::IndexScan(scan) if scan.desc => &self.tikv_desc_scan,
+            PhysicalPlan::TableScan(scan) if scan.desc => &self.tikv_desc_scan,
+            _ => &self.tikv_scan,
         }
     }
 
-    /// `getTaskNetFactorVer2`.
-    #[must_use]
-    pub const fn task_net(&self, is_temporary_table: bool, owner: NetOwner) -> &CostVer2Factor {
-        if is_temporary_table {
+    fn get_task_net_factor_ver2(&self, plan: &PhysicalPlan) -> &CostVer2Factor {
+        if is_temporary_table(plan) {
             return &self.tidb_temp;
         }
-        match owner {
-            NetOwner::TiFlashMpp => &self.tiflash_mpp_net,
-            NetOwner::TiDbToTiFlash => &self.tidb_to_flash_net,
-            NetOwner::TiDbToTiKv => &self.tidb_to_kv_net,
+        match plan {
+            PhysicalPlan::ExchangeReceiver(_) => &self.tiflash_mpp_net,
+            // TiDB to TiFlash with mpp protocol
+            PhysicalPlan::TableReader(reader) if matches!(reader.table_plan, Some(PhysicalPlan::ExchangeSender(_))) => {
+                &self.tidb_to_flash_net
+            }
+            _ => &self.tidb_to_kv_net,
         }
     }
 
-    /// `getTaskRequestFactorVer2`.
-    #[must_use]
-    pub const fn task_request(&self, is_temporary_table: bool) -> &CostVer2Factor {
-        if is_temporary_table {
-            &self.tidb_temp
-        } else {
-            &self.tidb_request
+    fn get_task_request_factor_ver2(&self, plan: &PhysicalPlan) -> &CostVer2Factor {
+        if is_temporary_table(plan) {
+            return &self.tidb_temp;
         }
+        &self.tidb_request
     }
 }
 
@@ -507,1304 +434,981 @@ impl Default for CostFactorVars {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Primitive cost expressions
-// ---------------------------------------------------------------------------
-
 /// Go `SessionVars.RecordRelevantOptVar` at the cost-factor multiply.
 pub(crate) fn record_relevant_opt_var(var_name: &str) {
     tidb_variable::relevant_opt::record_relevant_opt_var(var_name);
 }
 
+/// A number of a formula, printed as Go's `%v` prints a float.
+struct V(f64);
 
-/// `scanCostVer2`: `rows * max(log2(row-size), 0) * scan-factor`, with a
-/// row size below one byte raised to one byte first.
-#[must_use]
-pub fn scan_cost(
-    option: Option<&PlanCostOption>,
-    rows: f64,
-    row_size: f64,
-    scan_factor: &CostVer2Factor,
-) -> CostVer2 {
-    let row_size = if row_size < 1.0 { 1.0 } else { row_size };
-    new_cost_ver2(
-        option,
-        scan_factor,
-        rows * row_size.log2().max(0.0) * scan_factor.value(),
-        || format!("scan({rows}*logrowsize({row_size})*{scan_factor})"),
-    )
-}
-
-/// `netCostVer2`: `rows * row-size * net-factor`.
-#[must_use]
-pub fn net_cost(
-    option: Option<&PlanCostOption>,
-    rows: f64,
-    row_size: f64,
-    net_factor: &CostVer2Factor,
-) -> CostVer2 {
-    new_cost_ver2(
-        option,
-        net_factor,
-        rows * row_size * net_factor.value(),
-        || format!("net({rows}*rowsize({row_size})*{net_factor})"),
-    )
-}
-
-/// `numFunctions`: a scalar function counts one, a column or constant counts
-/// the source's empirical `0.01`.
-#[must_use]
-pub fn num_functions(is_scalar_function: &[bool]) -> f64 {
-    let mut num = 0.0;
-    for scalar in is_scalar_function {
-        if *scalar {
-            num += 1.0;
-        } else {
-            num += 0.01;
-        }
+impl std::fmt::Display for V {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&tidb_datatype::format_float_g_shortest(self.0))
     }
-    num
 }
 
-/// `filterCostVer2`: `rows * num-functions(filters) * cpu-factor`.
-#[must_use]
-pub fn filter_cost(
-    option: Option<&PlanCostOption>,
-    rows: f64,
-    filter_is_scalar_function: &[bool],
-    cpu_factor: &CostVer2Factor,
-) -> CostVer2 {
-    let num_funcs = num_functions(filter_is_scalar_function);
-    new_cost_ver2(
-        option,
-        cpu_factor,
-        rows * num_funcs * cpu_factor.value(),
-        || format!("cpu({rows}*filters({num_funcs})*{cpu_factor})"),
-    )
+/// What a scalar function counts among the expressions an operator evaluates;
+/// a column or a constant counts the empirical 0.01.
+fn num_functions(exprs: &[Expression]) -> f64 {
+    exprs.iter().fold(0.0, |num, expr| if matches!(expr, Expression::ScalarFunction(_)) { num + 1.0 } else { num + 0.01 })
 }
 
-/// `aggCostVer2`: `rows * len(agg-funcs) * cpu-factor`.
-#[must_use]
-pub fn agg_cost(
-    option: Option<&PlanCostOption>,
-    rows: f64,
-    num_agg_funcs: usize,
-    cpu_factor: &CostVer2Factor,
-) -> CostVer2 {
-    new_cost_ver2(
-        option,
-        cpu_factor,
-        rows * num_agg_funcs as f64 * cpu_factor.value(),
-        || format!("agg({rows}*aggs({num_agg_funcs})*{cpu_factor})"),
-    )
+/// [`num_functions`] of `count` columns (Go `expression.Column2Exprs`).
+fn num_columns(count: usize) -> f64 {
+    (0..count).fold(0.0, |num, _| num + 0.01)
 }
 
-/// `groupCostVer2`: `rows * num-functions(group-items) * cpu-factor`.
-#[must_use]
-pub fn group_cost(
-    option: Option<&PlanCostOption>,
-    rows: f64,
-    group_item_is_scalar_function: &[bool],
-    cpu_factor: &CostVer2Factor,
-) -> CostVer2 {
-    let num_funcs = num_functions(group_item_is_scalar_function);
-    new_cost_ver2(
-        option,
-        cpu_factor,
-        rows * num_funcs * cpu_factor.value(),
-        || format!("group({rows}*cols({num_funcs})*{cpu_factor})"),
-    )
+/// Go multiplies an operator's cost by its `tidb_opt_*_cost_factor`, 1 unless
+/// the user changes it to influence the cost model, and records the variable
+/// as one the plan depends on.
+fn mul_cost_factor(cost: &CostVer2, factor: f64, var_name: &str) -> CostVer2 {
+    record_relevant_opt_var(var_name);
+    mul_cost_ver2(cost, factor)
 }
 
-/// `orderCostVer2`: the by-item expression CPU plus `rows * log2(n)` compares.
-/// Unlike [`num_functions`], a non-function by-item costs NOTHING here.
-#[must_use]
-pub fn order_cost(
-    option: Option<&PlanCostOption>,
-    rows: f64,
-    n: f64,
-    by_item_is_scalar_function: &[bool],
-    cpu_factor: &CostVer2Factor,
-) -> CostVer2 {
-    let num_funcs = by_item_is_scalar_function.iter().filter(|f| **f).count();
-    let expr_cost = new_cost_ver2(
-        option,
-        cpu_factor,
-        rows * num_funcs as f64 * cpu_factor.value(),
-        || format!("exprCPU({rows}*{num_funcs}*{cpu_factor})"),
-    );
-    let order_cost = new_cost_ver2(
-        option,
-        cpu_factor,
-        (rows * n.log2()).max(0.0) * cpu_factor.value(),
-        || format!("orderCPU({rows}*log({n})*{cpu_factor})"),
-    );
+type Trace<'a> = Option<&'a PlanCostOption>;
+
+fn index_join_seeking_cost_ver2(option: Trace<'_>, build_rows: f64, num_ranges: f64, scan_factor: &CostVer2Factor) -> CostVer2 {
+    if build_rows <= 1.0 || num_ranges <= 1.0 {
+        // ignore seeking cost
+        return ZERO_COST_VER2;
+    }
+    // Large IN lists like `a in (1, 2, 3...)` could generate a large number of
+    // ranges and seeking operations, which an index join magnifies (#62499). A
+    // seek is treated as a scan of 10 rows with 8 row-width.
+    new_cost_ver2(option, scan_factor, build_rows * 10.0 * 8.0_f64.log2() * num_ranges * scan_factor.value(), || {
+        format!("seeking({}*{}*10*log2(8)*{scan_factor})", V(build_rows), V(num_ranges))
+    })
+}
+
+/// [`index_join_seeking_cost_ver2`]'s model without the build rows.
+fn range_seek_cost_ver2(option: Trace<'_>, num_ranges: f64, scan_factor: &CostVer2Factor) -> CostVer2 {
+    new_cost_ver2(option, scan_factor, num_ranges * 10.0 * 8.0_f64.log2() * scan_factor.value(), || {
+        format!("rangeSeek({}*10*log2(8)*{scan_factor})", V(num_ranges))
+    })
+}
+
+fn scan_cost_ver2(option: Trace<'_>, rows: f64, row_size: f64, scan_factor: &CostVer2Factor) -> CostVer2 {
+    let row_size = if row_size < 1.0 { 1.0 } else { row_size };
+    // rows * log(row-size) * scanFactor, log2 from experiments
+    new_cost_ver2(option, scan_factor, rows * row_size.log2().max(0.0) * scan_factor.value(), || {
+        format!("scan({}*logrowsize({})*{scan_factor})", V(rows), V(row_size))
+    })
+}
+
+fn net_cost_ver2(option: Trace<'_>, rows: f64, row_size: f64, net_factor: &CostVer2Factor) -> CostVer2 {
+    new_cost_ver2(option, net_factor, rows * row_size * net_factor.value(), || {
+        format!("net({}*rowsize({})*{net_factor})", V(rows), V(row_size))
+    })
+}
+
+/// `num_funcs` is the filters' [`num_functions`].
+fn filter_cost_ver2(option: Trace<'_>, rows: f64, num_funcs: f64, cpu_factor: &CostVer2Factor) -> CostVer2 {
+    new_cost_ver2(option, cpu_factor, rows * num_funcs * cpu_factor.value(), || {
+        format!("cpu({}*filters({})*{cpu_factor})", V(rows), V(num_funcs))
+    })
+}
+
+fn agg_cost_ver2(option: Trace<'_>, rows: f64, agg_funcs: usize, cpu_factor: &CostVer2Factor) -> CostVer2 {
+    new_cost_ver2(option, cpu_factor, rows * agg_funcs as f64 * cpu_factor.value(), || {
+        format!("agg({}*aggs({agg_funcs})*{cpu_factor})", V(rows))
+    })
+}
+
+/// `num_funcs` is the group items' [`num_functions`].
+fn group_cost_ver2(option: Trace<'_>, rows: f64, num_funcs: f64, cpu_factor: &CostVer2Factor) -> CostVer2 {
+    new_cost_ver2(option, cpu_factor, rows * num_funcs * cpu_factor.value(), || {
+        format!("group({}*cols({})*{cpu_factor})", V(rows), V(num_funcs))
+    })
+}
+
+/// Unlike [`num_functions`], an item that is no function costs nothing here.
+fn order_cost_ver2(option: Trace<'_>, rows: f64, n: f64, by_items: &[ByItems], cpu_factor: &CostVer2Factor) -> CostVer2 {
+    let num_funcs = by_items.iter().filter(|item| matches!(item.expr, Expression::ScalarFunction(_))).count();
+    let expr_cost = new_cost_ver2(option, cpu_factor, rows * num_funcs as f64 * cpu_factor.value(), || {
+        format!("exprCPU({}*{num_funcs}*{cpu_factor})", V(rows))
+    });
+    let order_cost = new_cost_ver2(option, cpu_factor, (rows * n.log2()).max(0.0) * cpu_factor.value(), || {
+        format!("orderCPU({}*log({})*{cpu_factor})", V(rows), V(n))
+    });
     sum_cost_ver2(&[expr_cost, order_cost])
 }
 
-/// `hashBuildCostVer2`: hash-key CPU, hash-table memory, and build CPU.
-#[must_use]
-pub fn hash_build_cost(
-    option: Option<&PlanCostOption>,
+fn hash_build_cost_ver2(
+    option: Trace<'_>,
     build_rows: f64,
     build_row_size: f64,
-    num_keys: f64,
+    n_keys: f64,
     cpu_factor: &CostVer2Factor,
     mem_factor: &CostVer2Factor,
 ) -> CostVer2 {
-    let hash_key_cost = new_cost_ver2(
-        option,
-        cpu_factor,
-        build_rows * num_keys * cpu_factor.value(),
-        || format!("hashkey({build_rows}*{num_keys}*{cpu_factor})"),
-    );
-    let hash_mem_cost = new_cost_ver2(
-        option,
-        mem_factor,
-        build_rows * build_row_size * mem_factor.value(),
-        || format!("hashmem({build_rows}*{build_row_size}*{mem_factor})"),
-    );
-    let hash_build_cost =
-        new_cost_ver2(option, cpu_factor, build_rows * cpu_factor.value(), || {
-            format!("hashbuild({build_rows}*{cpu_factor})")
-        });
+    let hash_key_cost = new_cost_ver2(option, cpu_factor, build_rows * n_keys * cpu_factor.value(), || {
+        format!("hashkey({}*{}*{cpu_factor})", V(build_rows), V(n_keys))
+    });
+    let hash_mem_cost = new_cost_ver2(option, mem_factor, build_rows * build_row_size * mem_factor.value(), || {
+        format!("hashmem({}*{}*{mem_factor})", V(build_rows), V(build_row_size))
+    });
+    let hash_build_cost = new_cost_ver2(option, cpu_factor, build_rows * cpu_factor.value(), || {
+        format!("hashbuild({}*{cpu_factor})", V(build_rows))
+    });
     sum_cost_ver2(&[hash_key_cost, hash_mem_cost, hash_build_cost])
 }
 
-/// `hashProbeCostVer2`: hash-key CPU plus probe CPU.
-#[must_use]
-pub fn hash_probe_cost(
-    option: Option<&PlanCostOption>,
-    probe_rows: f64,
-    num_keys: f64,
-    cpu_factor: &CostVer2Factor,
-) -> CostVer2 {
-    let hash_key_cost = new_cost_ver2(
-        option,
-        cpu_factor,
-        probe_rows * num_keys * cpu_factor.value(),
-        || format!("hashkey({probe_rows}*{num_keys}*{cpu_factor})"),
-    );
-    let hash_probe_cost =
-        new_cost_ver2(option, cpu_factor, probe_rows * cpu_factor.value(), || {
-            format!("hashprobe({probe_rows}*{cpu_factor})")
-        });
+fn hash_probe_cost_ver2(option: Trace<'_>, probe_rows: f64, n_keys: f64, cpu_factor: &CostVer2Factor) -> CostVer2 {
+    let hash_key_cost = new_cost_ver2(option, cpu_factor, probe_rows * n_keys * cpu_factor.value(), || {
+        format!("hashkey({}*{}*{cpu_factor})", V(probe_rows), V(n_keys))
+    });
+    let hash_probe_cost = new_cost_ver2(option, cpu_factor, probe_rows * cpu_factor.value(), || {
+        format!("hashprobe({}*{cpu_factor})", V(probe_rows))
+    });
     sum_cost_ver2(&[hash_key_cost, hash_probe_cost])
 }
 
-/// `doubleReadCostVer2`: `num-tasks * request-factor`.
-#[must_use]
-pub fn double_read_cost(
-    option: Option<&PlanCostOption>,
-    num_tasks: f64,
-    request_factor: &CostVer2Factor,
-) -> CostVer2 {
-    new_cost_ver2(
-        option,
-        request_factor,
-        num_tasks * request_factor.value(),
-        || format!("doubleRead(tasks({num_tasks})*{request_factor})"),
-    )
+/// For simplicity and robust, only operators that need double-read like
+/// IndexLookup and IndexJoin consider this cost.
+fn double_read_cost_ver2(option: Trace<'_>, num_tasks: f64, request_factor: &CostVer2Factor) -> CostVer2 {
+    new_cost_ver2(option, request_factor, num_tasks * request_factor.value(), || {
+        format!("doubleRead(tasks({})*{request_factor})", V(num_tasks))
+    })
 }
 
-/// `indexJoinSeekingCostVer2`: a seek is charged as a scan of ten 8-byte rows,
-/// and only when both the build side and the range count exceed one.
-#[must_use]
-pub fn index_join_seeking_cost(
-    option: Option<&PlanCostOption>,
-    build_rows: f64,
-    num_ranges: f64,
-    scan_factor: &CostVer2Factor,
-) -> CostVer2 {
-    if build_rows <= 1.0 || num_ranges <= 1.0 {
-        return ZERO_COST_VER2;
-    }
-    new_cost_ver2(
-        option,
-        scan_factor,
-        build_rows * 10.0 * 8.0_f64.log2() * num_ranges * scan_factor.value(),
-        || format!("seeking({build_rows}*{num_ranges}*10*log2(8)*{scan_factor})"),
-    )
+/// The 10 rows * 3 functions an operator pays to start.
+fn start_cost(option: Trace<'_>, cpu_factor: &CostVer2Factor) -> CostVer2 {
+    new_cost_ver2(option, cpu_factor, 10.0 * 3.0 * cpu_factor.value(), || format!("cpu(10*3*{cpu_factor})"))
 }
 
-/// `rangeSeekCostVer2`: each seek is charged as a scan of ten 8-byte rows
-/// (from the experiments in Go #62499), `indexJoinSeekingCostVer2`'s model
-/// without the build-row multiplier (Go master 1c0793ea576).
-#[must_use]
-pub fn range_seek_cost(option: Option<&PlanCostOption>, num_ranges: f64, scan_factor: &CostVer2Factor) -> CostVer2 {
-    new_cost_ver2(
-        option,
-        scan_factor,
-        num_ranges * 10.0 * 8.0_f64.log2() * scan_factor.value(),
-        || format!("rangeSeek({num_ranges}*10*log2(8)*{scan_factor})"),
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Operator costs
-// ---------------------------------------------------------------------------
-
-/// `getPlanCostVer24PhysicalSelection`: child cost plus filter cost over the
-/// CHILD's row count.
-#[must_use]
-pub fn selection_cost(
-    option: Option<&PlanCostOption>,
-    input_rows: f64,
-    condition_is_scalar_function: &[bool],
-    cpu_factor: &CostVer2Factor,
-    child_cost: &CostVer2,
-) -> CostVer2 {
-    let filter = filter_cost(option, input_rows, condition_is_scalar_function, cpu_factor);
-    sum_cost_ver2(&[filter, child_cost.clone()])
-}
-
-/// `getPlanCostVer24PhysicalProjection`: child cost plus the projection's own
-/// cost divided by projection concurrency (zero concurrency means serial).
-#[must_use]
-pub fn projection_cost(
-    option: Option<&PlanCostOption>,
-    input_rows: f64,
-    expr_is_scalar_function: &[bool],
-    cpu_factor: &CostVer2Factor,
-    concurrency: f64,
-    child_cost: &CostVer2,
-) -> CostVer2 {
-    let concurrency = if concurrency == 0.0 { 1.0 } else { concurrency };
-    let proj = filter_cost(option, input_rows, expr_is_scalar_function, cpu_factor);
-    sum_cost_ver2(&[child_cost.clone(), div_cost_ver2(&proj, concurrency)])
-}
-
-/// `getPlanCostVer24PhysicalIndexScan`. `index_id` supplies the source's
-/// untraced tie-breaker `(index-id % 100) / 1e6`, which separates indexes that
-/// would otherwise cost the same; `None` is Go's `p.Index == nil`.
-/// `seek_ranges` is the scan's range count when it pays its own seeks (Go
-/// `len(p.Ranges)` with no `RangeInfo`; an index join inner scan's seeks are
-/// charged per build row by `indexJoinSeekingCostVer2`), else 0.
-#[must_use]
-pub fn index_scan_cost(
-    option: Option<&PlanCostOption>,
-    rows: f64,
-    row_size: f64,
-    scan_factor: &CostVer2Factor,
-    seek_ranges: usize,
-    index_scan_cost_factor: f64,
-    index_id: Option<i64>,
-) -> CostVer2 {
-    let mut cost = scan_cost(option, rows, row_size, scan_factor);
-    // Each range is a separate seek in TiKV; charge it so that many-range
-    // scans (typically from IN-lists) are not costed as if they were one
-    // contiguous scan.
-    if seek_ranges > 1 {
-        cost = sum_cost_ver2(&[cost, range_seek_cost(option, seek_ranges as f64, scan_factor)]);
-    }
-    let cost = mul_cost_ver2(&cost, index_scan_cost_factor);
-    record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_INDEX_SCAN_COST_FACTOR);
-    match index_id {
-        Some(id) => add_cost_without_trace(cost, (id % 100) as f64 / 1_000_000.0),
-        None => cost,
+/// Go `isTemporaryTable(getTableInfo(p))`: whether the table a plan reads is
+/// temporary. A plan with several inputs is judged by its first.
+pub(crate) fn is_temporary_table(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::IndexReader(reader) => reader.index_plan.as_ref().is_some_and(is_temporary_table),
+        PhysicalPlan::TableReader(reader) => reader.table_plan.as_ref().is_some_and(is_temporary_table),
+        PhysicalPlan::IndexLookUpReader(reader) => reader.table_plan.as_ref().is_some_and(is_temporary_table),
+        PhysicalPlan::IndexMergeReader(reader) => {
+            reader.table_plan.as_ref().or_else(|| reader.partial_plans_raw.first()).is_some_and(is_temporary_table)
+        }
+        PhysicalPlan::TableScan(scan) => scan.is_temporary,
+        PhysicalPlan::IndexScan(scan) => scan.is_temporary,
+        _ => plan.children().first().is_some_and(is_temporary_table),
     }
 }
 
-/// `getTableScanPenalty`: the extra row count charged to a risky full scan.
-/// Go reads `allow_prefer_range_scan` (`SessionVars.GetAllowPreferRangeScan()`)
-/// and `index_force` (`StmtCtx.GetIndexForce()`) at cost time.
-#[must_use]
-pub fn table_scan_penalty(
-    input: TableScanPenaltyInput,
-    allow_prefer_range_scan: bool,
-    index_force: bool,
-    rows: f64,
-) -> f64 {
-    if input.has_range_info {
-        return 0.0;
+/// Go `getNumberOfRanges`: the ranges of every scan under a plan. A large IN
+/// list may make many, which slow the query down.
+fn get_number_of_ranges(plan: &PhysicalPlan) -> usize {
+    match plan {
+        PhysicalPlan::TableReader(reader) => reader.table_plan.as_ref().map_or(0, get_number_of_ranges),
+        PhysicalPlan::IndexReader(reader) => reader.index_plan.as_ref().map_or(0, get_number_of_ranges),
+        PhysicalPlan::IndexLookUpReader(reader) => {
+            reader.index_plan.iter().chain(&reader.table_plan).map(get_number_of_ranges).sum()
+        }
+        PhysicalPlan::TableScan(scan) => scan.ranges.len(),
+        PhysicalPlan::IndexScan(scan) => scan.ranges.len(),
+        _ => plan.children().iter().map(get_number_of_ranges).sum(),
     }
-    // Go `SessionVars.GetAllowPreferRangeScan` records the variable.
-    crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_PREFER_RANGE_SCAN);
-    let has_unreliable_stats = input.pseudo_stats || input.analyze_row_count < 1;
-    let has_high_modify_count = input.modify_count > input.analyze_row_count;
-    let has_low_estimate = rows > 1.0
-        && input.modify_count < input.analyze_row_count
-        && (rows as i64) <= input.modify_count;
-    let prefer_range_scan_condition = allow_prefer_range_scan
-        && (has_unreliable_stats || has_high_modify_count || has_low_estimate);
-    if !(index_force || prefer_range_scan_condition) {
-        return 0.0;
-    }
-    let min_rows = MAX_PENALTY_ROW_COUNT.max(rows);
-    if input.has_partition_scan {
-        return min_rows;
-    }
-    min_rows.max(input.modify_count as f64)
 }
 
-/// Everything `getPlanCostVer24PhysicalTableScan` reads for a TiKV scan.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TableScanInput {
-    /// `getCardinality(p)`.
-    pub rows: f64,
-    /// `getAvgRowSize(p.StatsInfo(), p.TblCols)`, `_tidb_commit_ts` excluded.
-    pub row_size: f64,
-    /// Go's variadic `isChildOfINL`: `None` when the argument is absent.
-    pub is_child_of_inl: Option<bool>,
-    /// `len(p.Ranges)` of a TiKV scan that pays its own seeks (no
-    /// `RangeInfo`), else 0; a row-id scan's seeks are its parent's.
-    pub seek_ranges: usize,
-    /// `ranger.HasFullRange(p.Ranges, unsignedIntHandle)`.
-    pub has_full_range_scan: bool,
-    /// The penalty inputs.
-    pub penalty: TableScanPenaltyInput,
-    /// `SessionVars.GetAllowPreferRangeScan()`.
-    pub allow_prefer_range_scan: bool,
-    /// `StmtCtx.GetIndexForce()`.
-    pub index_force: bool,
-}
-
-/// `getPlanCostVer24PhysicalTableScan` for a non-TiFlash store.
-///
-/// The row and row-size minimums, the full-range penalty and the choice of
-/// row-id / range / full-scan cost factor all key off the same variadic
-/// `isChildOfINL` signal Go threads down from `IndexLookUpReader`.
-#[must_use]
-pub fn table_scan_cost(
-    option: Option<&PlanCostOption>,
-    input: TableScanInput,
-    scan_factor: &CostVer2Factor,
-    factors: &CostFactorVars,
-) -> CostVer2 {
-    let is_row_id_scan = input.is_child_of_inl == Some(true);
-    let (rows, row_size) = if is_row_id_scan {
-        (input.rows, input.row_size)
-    } else {
-        (
-            input.rows.max(MIN_NUM_ROWS),
-            input.row_size.max(MIN_ROW_SIZE),
-        )
-    };
-
-    let mut cost = scan_cost(option, rows, row_size, scan_factor);
-    // Per-range TiKV seeks, as for index scans (Go master 1c0793ea576).
-    if !is_row_id_scan && input.seek_ranges > 1 {
-        cost = sum_cost_ver2(&[cost, range_seek_cost(option, input.seek_ranges as f64, scan_factor)]);
-    }
-    if !is_row_id_scan && input.has_full_range_scan {
-        let penalty_rows = table_scan_penalty(
-            input.penalty,
-            input.allow_prefer_range_scan,
-            input.index_force,
-            rows,
-        );
-        if penalty_rows > 0.0 {
-            cost = sum_cost_ver2(&[cost, scan_cost(option, penalty_rows, row_size, scan_factor)]);
+/// Go `childCanProvideOrderForStreamAgg`: whether a child keeps the order of a
+/// base-table access path. Conservative: the path may still need a Sort, but
+/// the possible properties already dropped the stream aggregates no index can
+/// satisfy.
+fn child_can_provide_order_for_stream_agg(mut child: &PhysicalPlan) -> bool {
+    loop {
+        match child {
+            PhysicalPlan::Projection(_) | PhysicalPlan::Selection(_) | PhysicalPlan::UnionScan(_) => {
+                let [next] = child.children() else {
+                    return false;
+                };
+                child = next;
+            }
+            PhysicalPlan::IndexReader(_)
+            | PhysicalPlan::IndexLookUpReader(_)
+            | PhysicalPlan::IndexMergeReader(_)
+            | PhysicalPlan::TableReader(_) => return true,
+            _ => return false,
         }
     }
-    let (cost_factor, var_name) = if is_row_id_scan {
-        (factors.table_row_id_scan, tidb_vardef::tidb_vars::TIDB_OPT_TABLE_ROW_ID_SCAN_COST_FACTOR)
-    } else if input.has_full_range_scan {
-        (factors.table_full_scan, tidb_vardef::tidb_vars::TIDB_OPT_TABLE_FULL_SCAN_COST_FACTOR)
-    } else {
-        (factors.table_range_scan, tidb_vardef::tidb_vars::TIDB_OPT_TABLE_RANGE_SCAN_COST_FACTOR)
-    };
-    let cost = mul_cost_ver2(&cost, cost_factor);
-    record_relevant_opt_var(var_name);
-    cost
 }
 
-/// `getPlanCostVer24PhysicalTableScan` for TiFlash: under late
-/// materialization (`late_materialization`, the filter columns' row size and
-/// the conditions' selectivity) the [`tiflash_late_materialization_scan_cost`],
-/// otherwise the scan plus a fixed startup penalty of
-/// [`TIFLASH_STARTUP_ROW_PENALTY`] rows, which keeps small scans on TiKV; then
-/// the penalty of each columnar index the scan reads.
-#[must_use]
-pub fn tiflash_table_scan_cost(
-    option: Option<&PlanCostOption>,
-    rows: f64,
-    row_size: f64,
-    late_materialization: Option<(f64, f64)>,
-    columnar_indexes: &[tidb_planner_core_operator_physicalop::ColumnarIndexExtra],
-    factors: &Ver2Factors,
-    table_tiflash_scan_cost_factor: f64,
-) -> CostVer2 {
-    let rows = rows.max(MIN_NUM_ROWS);
-    let row_size = row_size.max(MIN_ROW_SIZE);
-    let scan_factor = &factors.tiflash_scan;
-    let cost = match late_materialization {
-        Some((lm_row_size, lm_selectivity)) => tiflash_late_materialization_scan_cost(
-            option,
-            rows,
-            row_size,
-            lm_row_size,
-            lm_selectivity,
-            factors,
-        ),
-        None => sum_cost_ver2(&[
-            scan_cost(option, rows, row_size, scan_factor),
-            scan_cost(option, TIFLASH_STARTUP_ROW_PENALTY, row_size, scan_factor),
-        ]),
-    };
-    // Go: "Add penalty for search index". Go's `QueryInfo == nil` arm
-    // (`ann-index-no-topk`) is unreachable: `buildVectorIndexExtra` always
-    // sets the query, which is not optional here.
-    let cost = columnar_indexes.iter().fold(cost, |cost, idx| {
-        if idx.index_info.read().vector_info.is_some() {
-            let top_k = match &idx.query_info.index {
-                Some(tidb_proto::tipb::columnar_index_info::Index::AnnQueryInfo(ann)) => ann.top_k(),
-                _ => 0,
-            };
-            let start = &factors.ann_index_start;
-            let scan_row = &factors.ann_index_scan_row;
-            sum_cost_ver2(&[
-                cost,
-                new_cost_ver2(option, start, rows * start.value(), || {
-                    format!("ann-index-start({rows}*{start})")
-                }),
-                new_cost_ver2(option, scan_row, f64::from(top_k) * scan_row.value(), || {
-                    format!("ann-index-topk({top_k}*{scan_row})")
-                }),
-            ])
-        } else if idx.index_info.read().inverted_info.is_some() {
-            // penalty = rows * inverted-index-scan-factor + inverted-index-search-factor * rows
-            let search = &factors.inverted_index_search;
-            sum_cost_ver2(&[
-                mul_cost_ver2(&cost, factors.inverted_index_scan.value()),
-                new_cost_ver2(option, search, rows * search.value(), || {
-                    format!("inverted-index-search({rows}*{search})")
-                }),
-            ])
+/// The pushed-down side of a reader, which every built reader has.
+fn side(plan: &Option<PhysicalPlan>) -> &PhysicalPlan {
+    plan.as_ref().expect("a reader reads a pushed-down plan")
+}
+
+/// The cost of each operator. A function named after Go's
+/// `getPlanCostVer24<Operator>` prices `plan`, whose operator is `p`;
+/// `is_child_of_inl` is Go's variadic `isChildOfINL`, true below the table
+/// side of an index lookup or index merge.
+impl Ver2Coster {
+    /// Go `GetPlanCostVer2`'s dispatch, without its cache.
+    pub(crate) fn get_plan_cost_ver2(&self, plan: &PhysicalPlan, task_type: TaskType, is_child_of_inl: Option<bool>) -> CostVer2 {
+        match plan {
+            PhysicalPlan::Selection(p) => self.get_plan_cost_ver2_4_physical_selection(plan, p, task_type, is_child_of_inl),
+            PhysicalPlan::Projection(p) => self.get_plan_cost_ver2_4_physical_projection(plan, p, task_type, is_child_of_inl),
+            PhysicalPlan::IndexScan(p) => self.get_plan_cost_ver2_4_physical_index_scan(plan, p, task_type),
+            PhysicalPlan::TableScan(p) => self.get_plan_cost_ver2_4_physical_table_scan(plan, p, task_type, is_child_of_inl),
+            PhysicalPlan::IndexReader(p) => self.get_plan_cost_ver2_4_physical_index_reader(plan, p),
+            PhysicalPlan::TableReader(p) => self.get_plan_cost_ver2_4_physical_table_reader(plan, p),
+            PhysicalPlan::IndexLookUpReader(p) => self.get_plan_cost_ver2_4_physical_index_look_up_reader(plan, p, task_type),
+            PhysicalPlan::IndexMergeReader(p) => self.get_plan_cost_ver2_4_physical_index_merge_reader(plan, p, task_type),
+            PhysicalPlan::Sort(p) => self.get_plan_cost_ver2_4_physical_sort(plan, p, task_type, is_child_of_inl),
+            PhysicalPlan::TopN(p) => self.get_plan_cost_ver2_4_physical_top_n(plan, p, task_type, is_child_of_inl),
+            PhysicalPlan::StreamAgg(p) => self.get_plan_cost_ver2_4_physical_stream_agg(plan, p, task_type, is_child_of_inl),
+            PhysicalPlan::HashAgg(p) => self.get_plan_cost_ver2_4_physical_hash_agg(plan, p, task_type, is_child_of_inl),
+            PhysicalPlan::MergeJoin(p) => self.get_plan_cost_ver2_4_physical_merge_join(plan, p, task_type),
+            PhysicalPlan::HashJoin(p) => self.get_plan_cost_ver2_4_physical_hash_join(plan, p, task_type),
+            PhysicalPlan::IndexJoin(p) => self.get_index_join_cost_ver2_4_physical_index_join(plan, p, task_type, false),
+            PhysicalPlan::IndexHashJoin(p) => {
+                self.get_index_join_cost_ver2_4_physical_index_join(plan, &p.physical_index_join, task_type, true)
+            }
+            PhysicalPlan::Apply(p) => self.get_plan_cost_ver2_4_physical_apply(plan, p, task_type),
+            PhysicalPlan::UnionAll(p) => self.get_plan_cost_ver2_4_physical_union_all(plan, p, task_type),
+            PhysicalPlan::PointGet(p) => self.get_plan_cost_ver2_4_point_get_plan(plan, p),
+            PhysicalPlan::BatchPointGet(p) => self.get_plan_cost_ver2_4_batch_point_get_plan(plan, p),
+            PhysicalPlan::ExchangeReceiver(_) => self.get_plan_cost_ver2_physical_exchange_receiver(plan, task_type),
+            PhysicalPlan::CTE(_) => self.get_plan_cost_ver2_4_physical_cte(plan, task_type),
+            // `BasePhysicalPlan.GetPlanCostVer2`: the children, which do not
+            // learn of `isChildOfINL`.
+            _ if plan.children().is_empty() => new_zero_cost_ver2(trace_cost(self.cost_option())),
+            _ => sum_cost_ver2(&self.child_costs(plan, task_type)),
+        }
+    }
+
+    fn child_costs(&self, plan: &PhysicalPlan, task_type: TaskType) -> smallvec::SmallVec<[CostVer2; 2]> {
+        plan.children().iter().map(|child| self.get_plan_cost(child, task_type, None)).collect()
+    }
+
+    /// plan-cost = child-cost + filter-cost
+    fn get_plan_cost_ver2_4_physical_selection(
+        &self,
+        plan: &PhysicalPlan,
+        p: &PhysicalSelection,
+        task_type: TaskType,
+        is_child_of_inl: Option<bool>,
+    ) -> CostVer2 {
+        let child = &plan.children()[0];
+        let input_rows = self.get_cardinality(child);
+        let cpu_factor = self.factors.get_task_cpu_factor_ver2(task_type);
+
+        let filter_cost = filter_cost_ver2(self.cost_option(), input_rows, num_functions(&p.conditions), cpu_factor);
+        let child_cost = self.get_plan_cost(child, task_type, is_child_of_inl);
+        sum_cost_ver2(&[filter_cost, child_cost])
+    }
+
+    /// plan-cost = child-cost + proj-cost / concurrency
+    /// proj-cost = input-rows * len(expressions) * cpu-factor
+    fn get_plan_cost_ver2_4_physical_projection(
+        &self,
+        plan: &PhysicalPlan,
+        p: &PhysicalProjection,
+        task_type: TaskType,
+        is_child_of_inl: Option<bool>,
+    ) -> CostVer2 {
+        let child = &plan.children()[0];
+        let input_rows = self.get_cardinality(child);
+        let cpu_factor = self.factors.get_task_cpu_factor_ver2(task_type);
+        let mut concurrency = self.session.projection_concurrency;
+        if concurrency == 0.0 {
+            concurrency = 1.0; // un-parallel execution
+        }
+
+        let proj_cost = filter_cost_ver2(self.cost_option(), input_rows, num_functions(&p.exprs), cpu_factor);
+        let child_cost = self.get_plan_cost(child, task_type, is_child_of_inl);
+        sum_cost_ver2(&[child_cost, div_cost_ver2(&proj_cost, concurrency)])
+    }
+
+    /// plan-cost = rows * log2(row-size) * scan-factor
+    /// log2(row-size) is from experiments.
+    fn get_plan_cost_ver2_4_physical_index_scan(&self, plan: &PhysicalPlan, p: &PhysicalIndexScan, task_type: TaskType) -> CostVer2 {
+        let option = self.cost_option();
+        let rows = self.get_cardinality(plan);
+        let row_size = schema_row_size(plan); // consider all index columns
+        let scan_factor = self.factors.get_task_scan_factor_ver2(plan, StoreType::TiKv, task_type);
+
+        let mut cost = scan_cost_ver2(option, rows, row_size, scan_factor);
+        // Each range is a separate seek in TiKV; charge it so that many-range
+        // scans (typically from IN-lists) are not costed as if they were one
+        // contiguous scan. An IndexJoin inner scan (RangeInfo set) is skipped:
+        // `index_join_seeking_cost_ver2` already charges its seeks per build
+        // row.
+        if p.ranges.len() > 1 && p.range_info.is_empty() {
+            cost = sum_cost_ver2(&[cost, range_seek_cost_ver2(option, p.ranges.len() as f64, scan_factor)]);
+        }
+        let cost = mul_cost_factor(&cost, self.session_factors.index_scan, vars::TIDB_OPT_INDEX_SCAN_COST_FACTOR);
+        // A small tie-breaker from the last 2 digits of the index ID tells
+        // indexes apart that would otherwise cost the same. The trace leaves
+        // it out.
+        if p.index.is_none() {
+            return cost;
+        }
+        add_cost_without_trace(cost, (p.index_id % 100) as f64 / 1_000_000.0)
+    }
+
+    /// plan-cost = rows * log2(row-size) * scan-factor
+    /// log2(row-size) is from experiments.
+    fn get_plan_cost_ver2_4_physical_table_scan(
+        &self,
+        plan: &PhysicalPlan,
+        p: &PhysicalTableScan,
+        task_type: TaskType,
+        is_child_of_inl: Option<bool>,
+    ) -> CostVer2 {
+        let option = self.cost_option();
+        let is_row_id_scan = is_child_of_inl == Some(true);
+        let columns = if p.store_type == StoreType::TiKv {
+            p.tbl_cols.as_slice() // Assume all columns for TiKV
         } else {
-            cost
+            plan.schema().map_or(&[][..], |schema| schema.columns.as_slice())
+        };
+        // _tidb_commit_ts is not a real extra column stored in the disk, so it
+        // brings no extra cost.
+        let columns = columns.iter().filter(|column| column.id != crate::plan_builder::EXTRA_COMMIT_TS_ID);
+        let mut rows = self.get_cardinality(plan);
+        let mut row_size = get_avg_row_size(columns, plan.stats_info());
+        if !is_row_id_scan {
+            // a reasonable minimum value avoids underestimation
+            rows = rows.max(MIN_NUM_ROWS);
+            row_size = row_size.max(MIN_ROW_SIZE);
         }
-    });
-    let cost = mul_cost_ver2(&cost, table_tiflash_scan_cost_factor);
-    record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_TABLE_TIFLASH_SCAN_COST_FACTOR);
-    cost
-}
+        let scan_factor = self.factors.get_task_scan_factor_ver2(plan, p.store_type, task_type);
+        if p.store_type == StoreType::TiFlash {
+            return self.tiflash_table_scan_cost(plan, p, rows, row_size, scan_factor);
+        }
 
-/// `getPlanCostVer24PhysicalTableScan`'s late-materialization branch: the
-/// filter columns are scanned over the whole pre-filter row count, and the
-/// remaining columns pay [`Ver2Factors::late_materialization_scan`] because
-/// the surviving rows are discrete.
-#[must_use]
-pub fn tiflash_late_materialization_scan_cost(
-    option: Option<&PlanCostOption>,
-    rows: f64,
-    row_size: f64,
-    lm_row_size: f64,
-    lm_selectivity: f64,
-    factors: &Ver2Factors,
-) -> CostVer2 {
-    let scan_factor = &factors.tiflash_scan;
-    let lm_factor = &factors.late_materialization_scan;
-    let total_row_count = rows / lm_selectivity + TIFLASH_STARTUP_ROW_PENALTY;
-    let lm_scan = new_cost_ver2(
-        option,
-        scan_factor,
-        total_row_count * lm_row_size.log2().max(0.0) * scan_factor.value(),
-        || format!("lm_col_scan({total_row_count}*logrowsize({lm_row_size})*{scan_factor})"),
-    );
-    let rest_row_size = row_size - lm_row_size;
-    let rest_scan = new_cost_ver2(
-        option,
-        scan_factor,
-        rows * rest_row_size.log2().max(0.0) * scan_factor.value() * lm_factor.value(),
-        || {
-            format!(
-                "lm_rest_col_scan({rows}*logrowsize({rest_row_size})*{scan_factor}*lm_scan_factor({}))",
-                lm_factor.value()
-            )
-        },
-    );
-    sum_cost_ver2(&[lm_scan, rest_scan])
-}
-
-/// `getPlanCostVer24PhysicalIndexReader` and
-/// `getPlanCostVer24PhysicalTableReader` share one formula:
-/// `(child-cost + net-cost) / dist-concurrency`, then the reader's cost
-/// factor. The table reader clamps the row size to [`MIN_ROW_SIZE`] first;
-/// the index reader does not.
-#[must_use]
-pub fn reader_cost(
-    option: Option<&PlanCostOption>,
-    rows: f64,
-    row_size: f64,
-    net_factor: &CostVer2Factor,
-    concurrency: f64,
-    child_cost: &CostVer2,
-    reader_cost_factor: f64,
-) -> CostVer2 {
-    let net = net_cost(option, rows, row_size, net_factor);
-    let cost = div_cost_ver2(&sum_cost_ver2(&[child_cost.clone(), net]), concurrency);
-    mul_cost_ver2(&cost, reader_cost_factor)
-}
-
-/// The `tidb_enforce_mpp` discount a TiFlash `PhysicalTableReader` applies
-/// before its cost factor, so an enforced MPP plan still compares through the
-/// normal cost path.
-pub const MPP_ENFORCED_DISCOUNT: f64 = 1_000_000_000.0;
-
-/// Everything `getPlanCostVer24PhysicalIndexLookUpReader` reads.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct IndexLookUpInput {
-    /// `getCardinality(p.IndexPlan)`, before the pushed-limit clamp.
-    pub index_rows: f64,
-    /// `getCardinality(p.TablePlan)`, before the pushed-limit clamp.
-    pub table_rows: f64,
-    /// `cardinality.GetAvgRowSize(.., isEncodedKey = true, isForScan = false)`
-    /// over the index plan's schema.
-    pub index_row_size: f64,
-    /// `cardinality.GetAvgRowSize(.., isEncodedKey = false, isForScan = false)`
-    /// over the table plan's schema.
-    pub table_row_size: f64,
-    /// `p.PushedLimit.Count`, when a limit was pushed into the lookup.
-    pub pushed_limit: Option<u64>,
-    /// `p.ExpectedCnt`, which decides the paging discount.
-    pub expected_cnt: f64,
-    /// Go `isTemporaryTable(getTableInfo(p))`.
-    pub is_temporary: bool,
-}
-
-/// `getPlanCostVer24PhysicalIndexLookUpReader`.
-///
-/// `plan-cost = index-side + (table-side + double-read) / double-read-concurrency`,
-/// where the double read charges one CPU per index row plus a request cost for
-/// `index-rows / batch-size * 32` tasks.
-#[must_use]
-pub fn index_lookup_reader_cost(
-    option: Option<&PlanCostOption>,
-    input: IndexLookUpInput,
-    costs: (&CostVer2, &CostVer2),
-    factors: (&Ver2Factors, &CostFactorVars),
-    session: &CostSessionOpts,
-    task_type: TaskType,
-) -> CostVer2 {
-    let (index_child_cost, table_child_cost) = costs;
-    let (ver2, cost_factors) = factors;
-    let (mut index_rows, mut table_rows) = (input.index_rows, input.table_rows);
-    if let Some(limit) = input.pushed_limit {
-        index_rows = index_rows.min(limit as f64);
-        table_rows = table_rows.min(limit as f64);
-    }
-    let cpu_factor = ver2.task_cpu(task_type);
-    let net_factor = ver2.task_net(input.is_temporary, NetOwner::TiDbToTiKv);
-    let request_factor = ver2.task_request(input.is_temporary);
-    let dist_concurrency = session.distsql_scan_concurrency;
-    let double_read_concurrency = session.index_lookup_concurrency;
-
-    let index_net = net_cost(option, index_rows, input.index_row_size, net_factor);
-    let index_side = div_cost_ver2(
-        &sum_cost_ver2(&[index_net, index_child_cost.clone()]),
-        dist_concurrency,
-    );
-
-    let table_net = net_cost(option, table_rows, input.table_row_size, net_factor);
-    let table_side = div_cost_ver2(
-        &sum_cost_ver2(&[table_net, table_child_cost.clone()]),
-        dist_concurrency,
-    );
-
-    let double_read_rows = index_rows;
-    let double_read_cpu =
-        new_cost_ver2(option, cpu_factor, index_rows * cpu_factor.value(), || {
-            format!("double-read-cpu({double_read_rows}*{cpu_factor})")
+        let unsigned_int_handle = p.table.as_ref().is_some_and(|table| {
+            let table = table.read();
+            table.pk_is_handle && table.get_pk_col_info().is_some_and(|column| column.read().field_type.is_unsigned())
         });
-    let task_per_batch = 32.0;
-    let double_read_tasks = double_read_rows / session.index_lookup_size * task_per_batch;
-    let double_read_request = double_read_cost(option, double_read_tasks, request_factor);
-    let double_read = sum_cost_ver2(&[double_read_cpu, double_read_request]);
-
-    let mut cost = sum_cost_ver2(&[
-        index_side,
-        div_cost_ver2(
-            &sum_cost_ver2(&[table_side, double_read]),
-            double_read_concurrency,
-        ),
-    ]);
-    if session.enable_paging
-        && input.expected_cnt > 0.0
-        && input.expected_cnt <= THRESHOLD as f64
-    {
-        cost = mul_cost_ver2(&cost, 0.6);
-    }
-    if let Some(limit) = input.pushed_limit {
-        if table_rows <= limit as f64 {
-            cost = mul_cost_ver2(&cost, cost_factors.limit);
+        let has_full_range_scan = tidb_ranger::types::has_full_range(&p.ranges, unsigned_int_handle);
+        let mut cost = scan_cost_ver2(option, rows, row_size, scan_factor);
+        // Charge per-range TiKV seeks as for index scans. RowID scans under
+        // IndexLookUp and IndexJoin inner scans (RangeInfo set) are skipped;
+        // their seeks are costed by the parent.
+        if p.store_type == StoreType::TiKv && p.ranges.len() > 1 && p.range_info.is_empty() && !is_row_id_scan {
+            cost = sum_cost_ver2(&[cost, range_seek_cost_ver2(option, p.ranges.len() as f64, scan_factor)]);
         }
-    }
-    mul_cost_ver2(&cost, cost_factors.index_lookup)
-}
-
-/// One side of `GetPlanCostVer24PhysicalIndexMergeReader`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct IndexMergeSide {
-    /// `getCardinality(path)`.
-    pub rows: f64,
-    /// `getAvgRowSize(path.StatsInfo(), path.Schema().Columns)`.
-    pub row_size: f64,
-    /// The path's own child cost.
-    pub child_cost: CostVer2,
-}
-
-/// `GetPlanCostVer24PhysicalIndexMergeReader`: the table side plus every
-/// partial index side, each `(child + net) / dist-concurrency`. A pushed-down
-/// limit earns a `0.99` bias so it beats the identically-costed alternative
-/// that keeps the limit outside.
-#[must_use]
-pub fn index_merge_reader_cost(
-    option: Option<&PlanCostOption>,
-    table_side: Option<&IndexMergeSide>,
-    index_sides: &[IndexMergeSide],
-    net_factor: &CostVer2Factor,
-    args: (f64, bool, &CostFactorVars),
-) -> CostVer2 {
-    let (dist_concurrency, has_pushed_limit, cost_factors) = args;
-    let side_cost = |side: &IndexMergeSide| {
-        let net = net_cost(option, side.rows, side.row_size, net_factor);
-        div_cost_ver2(
-            &sum_cost_ver2(&[net, side.child_cost.clone()]),
-            dist_concurrency,
-        )
-    };
-    let table_cost = table_side.map_or_else(|| ZERO_COST_VER2, side_cost);
-    let index_costs: Vec<CostVer2> = index_sides.iter().map(side_cost).collect();
-    let mut cost = sum_cost_ver2(&[table_cost, sum_cost_ver2(&index_costs)]);
-    if has_pushed_limit {
-        cost = mul_cost_ver2(&cost, 0.99);
-        cost = mul_cost_ver2(&cost, cost_factors.limit);
-        record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_LIMIT_COST_FACTOR);
-    }
-    let cost = mul_cost_ver2(&cost, cost_factors.index_merge);
-    record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_INDEX_MERGE_COST_FACTOR);
-    cost
-}
-
-/// `getPlanCostVer24PhysicalSort`. Spilling replaces the in-memory row cost
-/// with the memory quota and adds a disk cost; only a root task can spill.
-#[must_use]
-pub fn sort_cost(
-    option: Option<&PlanCostOption>,
-    rows_and_size: (f64, f64),
-    by_item_is_scalar_function: &[bool],
-    factors: (&Ver2Factors, &CostFactorVars),
-    session: &CostSessionOpts,
-    task_type: TaskType,
-    child_cost: &CostVer2,
-) -> CostVer2 {
-    let (ver2, cost_factors) = factors;
-    let rows = rows_and_size.0.max(MIN_NUM_ROWS);
-    let row_size = rows_and_size.1.max(MIN_ROW_SIZE);
-    let cpu_factor = ver2.task_cpu(task_type);
-    let mem_factor = ver2.task_mem(task_type);
-    let disk_factor = &ver2.tidb_disk;
-    let mem_quota = session.mem_quota;
-    let spill = matches!(task_type, TaskType::Root)
-        && session.enable_tmp_storage_on_oom
-        && mem_quota > 0
-        && row_size * rows > mem_quota as f64;
-
-    let sort_cpu = order_cost(option, rows, rows, by_item_is_scalar_function, cpu_factor);
-    let (sort_mem, sort_disk) = if spill {
-        (
-            new_cost_ver2(
-                option,
-                mem_factor,
-                mem_quota as f64 * mem_factor.value(),
-                || format!("sortMem({mem_quota}*{mem_factor})"),
-            ),
-            new_cost_ver2(
-                option,
-                disk_factor,
-                rows * row_size * disk_factor.value(),
-                || format!("sortDisk({rows}*{row_size}*{disk_factor})"),
-            ),
-        )
-    } else {
-        (
-            new_cost_ver2(
-                option,
-                mem_factor,
-                rows * row_size * mem_factor.value(),
-                || format!("sortMem({rows}*{row_size}*{mem_factor})"),
-            ),
-            ZERO_COST_VER2,
-        )
-    };
-    let cost = sum_cost_ver2(&[child_cost.clone(), sort_cpu, sort_mem, sort_disk]);
-    let cost = mul_cost_ver2(&cost, cost_factors.sort);
-    record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_SORT_COST_FACTOR);
-    cost
-}
-
-/// `getPlanCostVer24PhysicalTopN`. `n` is `count + offset`, raised off small
-/// values by the source's 100-row floor so an under-estimated child cannot
-/// make the heap look free.
-#[must_use]
-pub fn top_n_cost(
-    option: Option<&PlanCostOption>,
-    child_rows: f64,
-    count_and_offset: (u64, u64),
-    row_size: f64,
-    by_item_is_scalar_function: &[bool],
-    factors: (&CostVer2Factor, &CostVer2Factor, f64),
-    child_cost: &CostVer2,
-) -> CostVer2 {
-    let (cpu_factor, mem_factor, topn_cost_factor) = factors;
-    let (count, offset) = count_and_offset;
-    let rows = child_rows.max(MIN_NUM_ROWS);
-    let mut n = MIN_NUM_ROWS.max(count.wrapping_add(offset) as f64);
-    let min_topn_threshold = 100.0;
-    if n > min_topn_threshold {
-        if rows < offset as f64 {
-            n = rows + offset as f64;
+        if !is_row_id_scan && has_full_range_scan {
+            let new_row_count = self.get_table_scan_penalty(p, rows);
+            if new_row_count > 0.0 {
+                cost = sum_cost_ver2(&[cost, scan_cost_ver2(option, new_row_count, row_size, scan_factor)]);
+            }
+        }
+        let factors = &self.session_factors;
+        if is_row_id_scan {
+            mul_cost_factor(&cost, factors.table_row_id_scan, vars::TIDB_OPT_TABLE_ROW_ID_SCAN_COST_FACTOR)
+        } else if !has_full_range_scan {
+            // a predicate exists on the PK
+            mul_cost_factor(&cost, factors.table_range_scan, vars::TIDB_OPT_TABLE_RANGE_SCAN_COST_FACTOR)
         } else {
-            n = n.min(rows).max(min_topn_threshold);
+            mul_cost_factor(&cost, factors.table_full_scan, vars::TIDB_OPT_TABLE_FULL_SCAN_COST_FACTOR)
         }
     }
-    let row_size = row_size.max(MIN_ROW_SIZE);
 
-    let topn_cpu = order_cost(option, rows, n, by_item_is_scalar_function, cpu_factor);
-    let topn_mem = new_cost_ver2(
-        option,
-        mem_factor,
-        n * row_size * mem_factor.value(),
-        || format!("topMem({n}*{row_size}*{mem_factor})"),
-    );
-    let cost = sum_cost_ver2(&[child_cost.clone(), topn_cpu, topn_mem]);
-    let cost = mul_cost_ver2(&cost, topn_cost_factor);
-    record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_TOP_N_COST_FACTOR);
-    cost
-}
+    /// The second half of Go `getPlanCostVer24PhysicalTableScan`, for TiFlash.
+    fn tiflash_table_scan_cost(
+        &self,
+        plan: &PhysicalPlan,
+        p: &PhysicalTableScan,
+        rows: f64,
+        row_size: f64,
+        scan_factor: &CostVer2Factor,
+    ) -> CostVer2 {
+        let option = self.cost_option();
+        let mut cost = if p.late_materialization_filter_condition.is_empty() {
+            sum_cost_ver2(&[
+                scan_cost_ver2(option, rows, row_size, scan_factor),
+                // Apply TiFlash startup cost to prefer TiKV for small table scans
+                scan_cost_ver2(option, TIFLASH_STARTUP_ROW_PENALTY, row_size, scan_factor),
+            ])
+        } else {
+            // The filter columns are scanned for all rows of the table or the
+            // given range first. The rows of the rest columns after filtering
+            // may be discrete, so they get a penalty.
+            let cols = tidb_expr::simple_expr::extract_columns_from_expressions(&p.late_materialization_filter_condition, None);
+            let lm_row_size = get_avg_row_size(cols.iter(), plan.stats_info());
+            let total_row_count = rows / p.late_materialization_selectivity + TIFLASH_STARTUP_ROW_PENALTY;
+            let lm_factor = self.factors.late_materialization_scan.value();
+            let rest_row_size = row_size - lm_row_size;
+            sum_cost_ver2(&[
+                new_cost_ver2(option, scan_factor, total_row_count * lm_row_size.log2().max(0.0) * scan_factor.value(), || {
+                    format!("lm_col_scan({}*logrowsize({})*{scan_factor})", V(total_row_count), V(lm_row_size))
+                }),
+                new_cost_ver2(option, scan_factor, rows * rest_row_size.log2().max(0.0) * scan_factor.value() * lm_factor, || {
+                    format!("lm_rest_col_scan({}*logrowsize({})*{scan_factor}*lm_scan_factor({}))", V(rows), V(rest_row_size), V(lm_factor))
+                }),
+            ])
+        };
 
-/// `getPlanCostVer24PhysicalStreamAgg`: child cost plus per-row aggregate and
-/// grouping CPU. A stream aggregate keeps no hash table, so it has no memory
-/// term at all.
-#[must_use]
-pub fn stream_agg_cost(
-    option: Option<&PlanCostOption>,
-    input_rows: f64,
-    num_agg_funcs: usize,
-    group_item_is_scalar_function: &[bool],
-    factors: (&CostVer2Factor, f64),
-    child_cost: &CostVer2,
-) -> CostVer2 {
-    let (cpu_factor, stream_agg_cost_factor) = factors;
-    let agg = agg_cost(option, input_rows, num_agg_funcs, cpu_factor);
-    let group = group_cost(
-        option,
-        input_rows,
-        group_item_is_scalar_function,
-        cpu_factor,
-    );
-    let cost = sum_cost_ver2(&[child_cost.clone(), agg, group]);
-    let cost = mul_cost_ver2(&cost, stream_agg_cost_factor);
-    record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_STREAM_AGG_COST_FACTOR);
-    cost
-}
+        // Add penalty for search index. Go's `QueryInfo == nil` arm
+        // (`ann-index-no-topk`) is unreachable: `buildVectorIndexExtra` always
+        // sets the query, which is not optional here.
+        for idx in &p.used_columnar_indexes {
+            let index_info = idx.index_info.read();
+            if index_info.vector_info.is_some() {
+                let top_k = match &idx.query_info.index {
+                    Some(tidb_proto::tipb::columnar_index_info::Index::AnnQueryInfo(ann)) => ann.top_k(),
+                    _ => 0,
+                };
+                let (start, scan_row) = (&self.factors.ann_index_start, &self.factors.ann_index_scan_row);
+                cost = sum_cost_ver2(&[
+                    cost,
+                    new_cost_ver2(option, start, rows * start.value(), || format!("ann-index-start({}*{start})", V(rows))),
+                ]);
+                cost = sum_cost_ver2(&[
+                    cost,
+                    new_cost_ver2(option, scan_row, f64::from(top_k) * scan_row.value(), || {
+                        format!("ann-index-topk({top_k}*{scan_row})")
+                    }),
+                ]);
+            } else if index_info.inverted_info.is_some() {
+                // penalty = rows * inverted-index-scan-factor + inverted-index-search-factor * rows
+                let search = &self.factors.inverted_index_search;
+                cost = sum_cost_ver2(&[
+                    mul_cost_ver2(&cost, self.factors.inverted_index_scan.value()),
+                    new_cost_ver2(option, search, rows * search.value(), || format!("inverted-index-search({}*{search})", V(rows))),
+                ]);
+            }
+        }
+        mul_cost_factor(&cost, self.session_factors.table_tiflash_scan, vars::TIDB_OPT_TABLE_TIFLASH_SCAN_COST_FACTOR)
+    }
 
-/// Everything `getPlanCostVer24PhysicalHashAgg` reads.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HashAggInput {
-    /// `getCardinality(child)`.
-    pub input_rows: f64,
-    /// `getCardinality(p)` -- the aggregate's own NDV-shaped output.
-    pub output_rows: f64,
-    /// `getAvgRowSize(p.StatsInfo(), p.Schema().Columns)`.
-    pub output_row_size: f64,
-    /// `len(p.AggFuncs)`.
-    pub num_agg_funcs: usize,
-    /// Whether `childCanProvideOrderForStreamAgg(p.Children()[0])` holds, which
-    /// is the only case a root hash aggregate pays the per-worker hash-table
-    /// memory penalty.
-    pub child_can_provide_order: bool,
-}
+    /// plan-cost = (child-cost + net-cost) / concurrency
+    /// net-cost = rows * row-size * net-factor
+    fn get_plan_cost_ver2_4_physical_index_reader(&self, plan: &PhysicalPlan, p: &PhysicalIndexReader) -> CostVer2 {
+        let index_plan = side(&p.index_plan);
+        let rows = self.get_cardinality(index_plan);
+        let net_factor = self.factors.get_task_net_factor_ver2(plan);
 
-/// `getPlanCostVer24PhysicalHashAgg`.
-///
-/// On a ROOT task the per-worker hash-table memory sits OUTSIDE the
-/// concurrency division -- each partial worker keeps its own table -- and is
-/// charged only when the child could have fed a stream aggregate instead. On
-/// MPP and cop tasks the source's original all-inside-the-division formula
-/// applies.
-#[must_use]
-pub fn hash_agg_cost(
-    option: Option<&PlanCostOption>,
-    input: HashAggInput,
-    group_item_is_scalar_function: &[bool],
-    factors: (&CostVer2Factor, &CostVer2Factor, f64),
-    concurrency: f64,
-    task_type: TaskType,
-    child_cost: &CostVer2,
-) -> CostVer2 {
-    let (cpu_factor, mem_factor, hash_agg_cost_factor) = factors;
-    let input_rows = input.input_rows.max(MIN_NUM_ROWS);
-    let output_rows = input.output_rows.max(MIN_NUM_ROWS);
-    let output_row_size = input.output_row_size.max(MIN_ROW_SIZE);
-    let num_keys = group_item_is_scalar_function.len() as f64;
+        let net_cost = net_cost_ver2(self.cost_option(), rows, schema_row_size(plan), net_factor);
+        let child_cost = self.get_plan_cost(index_plan, TaskType::CopSingleRead, None);
+        let cost = div_cost_ver2(&sum_cost_ver2(&[child_cost, net_cost]), self.session.distsql_scan_concurrency);
+        mul_cost_factor(&cost, self.session_factors.index_reader, vars::TIDB_OPT_INDEX_READER_COST_FACTOR)
+    }
 
-    let agg = agg_cost(option, input_rows, input.num_agg_funcs, cpu_factor);
-    let group = group_cost(
-        option,
-        input_rows,
-        group_item_is_scalar_function,
-        cpu_factor,
-    );
-    let hash_probe = hash_probe_cost(option, input_rows, num_keys, cpu_factor);
-    let start = new_cost_ver2(option, cpu_factor, 10.0 * 3.0 * cpu_factor.value(), || {
-        format!("cpu(10*3*{cpu_factor})")
-    });
+    /// plan-cost = (child-cost + net-cost) / concurrency
+    /// net-cost = rows * row-size * net-factor
+    fn get_plan_cost_ver2_4_physical_table_reader(&self, plan: &PhysicalPlan, p: &PhysicalTableReader) -> CostVer2 {
+        let table_plan = side(&p.table_plan);
+        let rows = self.get_cardinality(table_plan);
+        let row_size = schema_row_size(plan).max(MIN_ROW_SIZE);
+        let net_factor = self.factors.get_task_net_factor_ver2(plan);
+        let is_tiflash = p.store_type == StoreType::TiFlash;
+        let child_type = if is_tiflash { TaskType::Mpp } else { TaskType::CopSingleRead }; // mpp protocol
 
-    let cost = if matches!(task_type, TaskType::Root) {
-        let hash_mem = if input.child_can_provide_order {
-            new_cost_ver2(
-                option,
-                mem_factor,
-                concurrency * output_rows * output_row_size * mem_factor.value(),
-                || format!("hashmem({concurrency}*{output_rows}*{output_row_size}*{mem_factor})"),
+        let net_cost = net_cost_ver2(self.cost_option(), rows, row_size, net_factor);
+        let child_cost = self.get_plan_cost(table_plan, child_type, None);
+        let mut cost = div_cost_ver2(&sum_cost_ver2(&[child_cost, net_cost]), self.session.distsql_scan_concurrency);
+        // consider tidb_enforce_mpp
+        if is_tiflash && self.session.mpp_enforced && !self.recalculates() {
+            // show the real cost in explain-statements
+            cost = div_cost_ver2(&cost, MPP_ENFORCED_DISCOUNT);
+        }
+        mul_cost_factor(&cost, self.session_factors.table_reader, vars::TIDB_OPT_TABLE_READER_COST_FACTOR)
+    }
+
+    /// plan-cost = index-side-cost + (table-side-cost + double-read-cost) / double-read-concurrency
+    /// index-side-cost = (index-child-cost + index-net-cost) / dist-concurrency # same with IndexReader
+    /// table-side-cost = (table-child-cost + table-net-cost) / dist-concurrency # same with TableReader
+    /// double-read-cost = double-read-request-cost + double-read-cpu-cost
+    /// double-read-request-cost = double-read-tasks * request-factor
+    /// double-read-cpu-cost = index-rows * cpu-factor
+    /// double-read-tasks = index-rows / batch-size * task-per-batch # task-per-batch is a magic number now
+    fn get_plan_cost_ver2_4_physical_index_look_up_reader(
+        &self,
+        plan: &PhysicalPlan,
+        p: &PhysicalIndexLookUpReader,
+        task_type: TaskType,
+    ) -> CostVer2 {
+        let option = self.cost_option();
+        let (index_plan, table_plan) = (side(&p.index_plan), side(&p.table_plan));
+        let mut index_rows = self.get_cardinality(index_plan);
+        let mut table_rows = self.get_cardinality(table_plan);
+        if let Some(limit) = &p.pushed_limit {
+            index_rows = index_rows.min(limit.count as f64); // rows returned from the index side
+            table_rows = table_rows.min(limit.count as f64); // rows to scan on the table side
+        }
+
+        let index_row_size = index_plan.cop_avg_row_size(true, self.session.enable_chunk_rpc);
+        let table_row_size = table_plan.cop_avg_row_size(false, self.session.enable_chunk_rpc);
+        let cpu_factor = self.factors.get_task_cpu_factor_ver2(task_type);
+        let net_factor = self.factors.get_task_net_factor_ver2(plan);
+        let request_factor = self.factors.get_task_request_factor_ver2(plan);
+        let dist_concurrency = self.session.distsql_scan_concurrency;
+
+        // index-side
+        let index_net_cost = net_cost_ver2(option, index_rows, index_row_size, net_factor);
+        let index_child_cost = self.get_plan_cost(index_plan, TaskType::CopMultiRead, None);
+        let index_side_cost = div_cost_ver2(&sum_cost_ver2(&[index_net_cost, index_child_cost]), dist_concurrency);
+
+        // table-side
+        let table_net_cost = net_cost_ver2(option, table_rows, table_row_size, net_factor);
+        let table_child_cost = self.get_plan_cost(table_plan, TaskType::CopMultiRead, Some(true));
+        let table_side_cost = div_cost_ver2(&sum_cost_ver2(&[table_net_cost, table_child_cost]), dist_concurrency);
+
+        let double_read_cpu_cost = new_cost_ver2(option, cpu_factor, index_rows * cpu_factor.value(), || {
+            format!("double-read-cpu({}*{cpu_factor})", V(index_rows))
+        });
+        let task_per_batch = 32.0;
+        let double_read_tasks = index_rows / self.session.index_lookup_size * task_per_batch;
+        let double_read_request_cost = double_read_cost_ver2(option, double_read_tasks, request_factor);
+        let double_read_cost = sum_cost_ver2(&[double_read_cpu_cost, double_read_request_cost]);
+
+        let mut cost = sum_cost_ver2(&[
+            index_side_cost,
+            div_cost_ver2(&sum_cost_ver2(&[table_side_cost, double_read_cost]), self.session.index_lookup_concurrency),
+        ]);
+        if self.session.enable_paging && p.expected_cnt > 0 && p.expected_cnt <= tidb_paging::THRESHOLD {
+            // if the expectCnt is below the paging threshold, using paging API
+            cost = mul_cost_ver2(&cost, 0.6);
+        }
+        if p.pushed_limit.as_ref().is_some_and(|limit| table_rows <= limit.count as f64) {
+            cost = mul_cost_factor(&cost, self.session_factors.limit, vars::TIDB_OPT_LIMIT_COST_FACTOR);
+        }
+        mul_cost_factor(&cost, self.session_factors.index_lookup, vars::TIDB_OPT_INDEX_LOOKUP_COST_FACTOR)
+    }
+
+    /// plan-cost = table-side-cost + sum(index-side-cost)
+    /// index-side-cost = (index-child-cost + index-net-cost) / dist-concurrency # same with IndexReader
+    /// table-side-cost = (table-child-cost + table-net-cost) / dist-concurrency # same with TableReader
+    fn get_plan_cost_ver2_4_physical_index_merge_reader(
+        &self,
+        plan: &PhysicalPlan,
+        p: &PhysicalIndexMergeReader,
+        task_type: TaskType,
+    ) -> CostVer2 {
+        let net_factor = self.factors.get_task_net_factor_ver2(plan);
+        let side_cost = |path: &PhysicalPlan, is_child_of_inl: Option<bool>| {
+            let net_cost = net_cost_ver2(self.cost_option(), self.get_cardinality(path), schema_row_size(path), net_factor);
+            let child_cost = self.get_plan_cost(path, task_type, is_child_of_inl);
+            div_cost_ver2(&sum_cost_ver2(&[net_cost, child_cost]), self.session.distsql_scan_concurrency)
+        };
+        let table_side_cost = p.table_plan.as_ref().map_or(ZERO_COST_VER2, |path| side_cost(path, Some(true)));
+        let index_side_cost: smallvec::SmallVec<[_; 4]> =
+            p.partial_plans_raw.iter().map(|path| side_cost(path, None)).collect();
+
+        let mut cost = sum_cost_ver2(&[table_side_cost, sum_cost_ver2(&index_side_cost)]);
+        // give a bias to pushDown limit, since it will get the same cost with
+        // NON_PUSH_DOWN_LIMIT case via expect count. push down limit case may
+        // reduce cop request consumption if any in some cases.
+        if p.pushed_limit.is_some() {
+            cost = mul_cost_ver2(&cost, 0.99);
+            cost = mul_cost_factor(&cost, self.session_factors.limit, vars::TIDB_OPT_LIMIT_COST_FACTOR);
+        }
+        mul_cost_factor(&cost, self.session_factors.index_merge, vars::TIDB_OPT_INDEX_MERGE_COST_FACTOR)
+    }
+
+    /// plan-cost = child-cost + sort-cpu-cost + sort-mem-cost + sort-disk-cost
+    /// sort-cpu-cost = rows * log2(rows) * len(sort-items) * cpu-factor
+    /// if no spill:
+    /// 1. sort-mem-cost = rows * row-size * mem-factor
+    /// 2. sort-disk-cost = 0
+    ///
+    /// else if spill:
+    /// 1. sort-mem-cost = mem-quota * mem-factor
+    /// 2. sort-disk-cost = rows * row-size * disk-factor
+    fn get_plan_cost_ver2_4_physical_sort(
+        &self,
+        plan: &PhysicalPlan,
+        p: &PhysicalSort,
+        task_type: TaskType,
+        is_child_of_inl: Option<bool>,
+    ) -> CostVer2 {
+        let option = self.cost_option();
+        let child = &plan.children()[0];
+        let rows = self.get_cardinality(child).max(MIN_NUM_ROWS);
+        let row_size = schema_row_size(plan).max(MIN_ROW_SIZE);
+        let cpu_factor = self.factors.get_task_cpu_factor_ver2(task_type);
+        let mem_factor = self.factors.get_task_mem_factor_ver2(task_type);
+        let disk_factor = &self.factors.tidb_disk;
+        let mem_quota = self.session.mem_quota;
+        let spill = task_type == TaskType::Root // only TiDB can spill
+            && self.session.enable_tmp_storage_on_oom // spill is enabled
+            && mem_quota > 0 // mem-quota is set
+            && row_size * rows > mem_quota as f64; // exceed the mem-quota
+
+        let sort_cpu_cost = order_cost_ver2(option, rows, rows, &p.by_items, cpu_factor);
+        let (sort_mem_cost, sort_disk_cost) = if spill {
+            (
+                new_cost_ver2(option, mem_factor, mem_quota as f64 * mem_factor.value(), || {
+                    format!("sortMem({mem_quota}*{mem_factor})")
+                }),
+                new_cost_ver2(option, disk_factor, rows * row_size * disk_factor.value(), || {
+                    format!("sortDisk({}*{}*{disk_factor})", V(rows), V(row_size))
+                }),
             )
+        } else {
+            (
+                new_cost_ver2(option, mem_factor, rows * row_size * mem_factor.value(), || {
+                    format!("sortMem({}*{}*{mem_factor})", V(rows), V(row_size))
+                }),
+                ZERO_COST_VER2,
+            )
+        };
+        let child_cost = self.get_plan_cost(child, task_type, is_child_of_inl);
+        let cost = sum_cost_ver2(&[child_cost, sort_cpu_cost, sort_mem_cost, sort_disk_cost]);
+        mul_cost_factor(&cost, self.session_factors.sort, vars::TIDB_OPT_SORT_COST_FACTOR)
+    }
+
+    /// plan-cost = child-cost + topn-cpu-cost + topn-mem-cost
+    /// topn-cpu-cost = rows * log2(N) * len(sort-items) * cpu-factor
+    /// topn-mem-cost = N * row-size * mem-factor
+    fn get_plan_cost_ver2_4_physical_top_n(
+        &self,
+        plan: &PhysicalPlan,
+        p: &PhysicalTopN,
+        task_type: TaskType,
+        is_child_of_inl: Option<bool>,
+    ) -> CostVer2 {
+        let option = self.cost_option();
+        let child = &plan.children()[0];
+        let rows = self.get_cardinality(child).max(MIN_NUM_ROWS);
+        let mut n = MIN_NUM_ROWS.max(p.count.wrapping_add(p.offset) as f64);
+        let min_top_n_threshold = 100.0; // set a minimum of 100 to avoid too low n
+        if n > min_top_n_threshold {
+            // `rows` may be under-estimated. We need to adjust 'n' to ensure we keep a reasonable value.
+            n = if rows < p.offset as f64 { rows + p.offset as f64 } else { n.min(rows).max(min_top_n_threshold) };
+        }
+        let row_size = schema_row_size(plan).max(MIN_ROW_SIZE);
+        let cpu_factor = self.factors.get_task_cpu_factor_ver2(task_type);
+        let mem_factor = self.factors.get_task_mem_factor_ver2(task_type);
+
+        let top_n_cpu_cost = order_cost_ver2(option, rows, n, &p.by_items, cpu_factor);
+        let top_n_mem_cost = new_cost_ver2(option, mem_factor, n * row_size * mem_factor.value(), || {
+            format!("topMem({}*{}*{mem_factor})", V(n), V(row_size))
+        });
+        let child_cost = self.get_plan_cost(child, task_type, is_child_of_inl);
+        let cost = sum_cost_ver2(&[child_cost, top_n_cpu_cost, top_n_mem_cost]);
+        mul_cost_factor(&cost, self.session_factors.topn, vars::TIDB_OPT_TOP_N_COST_FACTOR)
+    }
+
+    /// plan-cost = child-cost + agg-cost + group-cost
+    fn get_plan_cost_ver2_4_physical_stream_agg(
+        &self,
+        plan: &PhysicalPlan,
+        p: &PhysicalStreamAgg,
+        task_type: TaskType,
+        is_child_of_inl: Option<bool>,
+    ) -> CostVer2 {
+        let option = self.cost_option();
+        let child = &plan.children()[0];
+        let rows = self.get_cardinality(child);
+        let cpu_factor = self.factors.get_task_cpu_factor_ver2(task_type);
+
+        let agg_cost = agg_cost_ver2(option, rows, p.agg_funcs.len(), cpu_factor);
+        let group_cost = group_cost_ver2(option, rows, num_functions(&p.group_by_items), cpu_factor);
+        let child_cost = self.get_plan_cost(child, task_type, is_child_of_inl);
+        let cost = sum_cost_ver2(&[child_cost, agg_cost, group_cost]);
+        mul_cost_factor(&cost, self.session_factors.stream_agg, vars::TIDB_OPT_STREAM_AGG_COST_FACTOR)
+    }
+
+    /// For TiDB root tasks:
+    ///
+    /// plan-cost = child-cost + hash-mem-cost + (agg-cost + group-cost + hash-build-cpu-cost + hash-probe-cost) / concurrency
+    ///
+    /// The partial workers share the CPU work, but each keeps a hash table of
+    /// its own, so the memory is not divided. It is charged only when the
+    /// child can provide the order on the GROUP BY keys: otherwise the stream
+    /// aggregate would need a Sort whose own cost already disfavors it.
+    ///
+    /// For TiFlash MPP and TiKV cop tasks:
+    ///
+    /// plan-cost = child-cost + (agg-cost + group-cost + hash-build-cost + hash-probe-cost) / concurrency
+    fn get_plan_cost_ver2_4_physical_hash_agg(
+        &self,
+        plan: &PhysicalPlan,
+        p: &PhysicalHashAgg,
+        task_type: TaskType,
+        is_child_of_inl: Option<bool>,
+    ) -> CostVer2 {
+        let option = self.cost_option();
+        let child = &plan.children()[0];
+        let input_rows = self.get_cardinality(child).max(MIN_NUM_ROWS);
+        let output_rows = self.get_cardinality(plan).max(MIN_NUM_ROWS);
+        let output_row_size = schema_row_size(plan).max(MIN_ROW_SIZE);
+        let cpu_factor = self.factors.get_task_cpu_factor_ver2(task_type);
+        let mem_factor = self.factors.get_task_mem_factor_ver2(task_type);
+        let concurrency = self.session.hashagg_final_concurrency;
+        let n_keys = p.group_by_items.len() as f64;
+
+        let agg_cost = agg_cost_ver2(option, input_rows, p.agg_funcs.len(), cpu_factor);
+        let group_cost = group_cost_ver2(option, input_rows, num_functions(&p.group_by_items), cpu_factor);
+        let hash_probe_cost = hash_probe_cost_ver2(option, input_rows, n_keys, cpu_factor);
+        let child_cost = self.get_plan_cost(child, task_type, is_child_of_inl);
+
+        let (hash_mem_cost, hash_build_cost) = if task_type == TaskType::Root {
+            let hash_mem_cost = if child_can_provide_order_for_stream_agg(child) {
+                new_cost_ver2(option, mem_factor, concurrency * output_rows * output_row_size * mem_factor.value(), || {
+                    format!("hashmem({}*{}*{}*{mem_factor})", V(concurrency), V(output_rows), V(output_row_size))
+                })
+            } else {
+                ZERO_COST_VER2
+            };
+            // just the CPU portion of the hash build (key computation + build)
+            let hash_build_cpu = output_rows * n_keys * cpu_factor.value() + output_rows * cpu_factor.value();
+            let hash_build_cpu_cost = new_cost_ver2(option, cpu_factor, hash_build_cpu, || {
+                format!("hashkey({}*{}*{cpu_factor})+hashbuild({}*{cpu_factor})", V(output_rows), V(n_keys), V(output_rows))
+            });
+            (hash_mem_cost, hash_build_cpu_cost)
+        } else {
+            (ZERO_COST_VER2, hash_build_cost_ver2(option, output_rows, output_row_size, n_keys, cpu_factor, mem_factor))
+        };
+        let cost = sum_cost_ver2(&[
+            start_cost(option, cpu_factor),
+            child_cost,
+            hash_mem_cost,
+            div_cost_ver2(&sum_cost_ver2(&[agg_cost, group_cost, hash_build_cost, hash_probe_cost]), concurrency),
+        ]);
+        mul_cost_factor(&cost, self.session_factors.hash_agg, vars::TIDB_OPT_HASH_AGG_COST_FACTOR)
+    }
+
+    /// plan-cost = left-child-cost + right-child-cost + filter-cost + group-cost
+    fn get_plan_cost_ver2_4_physical_merge_join(&self, plan: &PhysicalPlan, p: &PhysicalMergeJoin, task_type: TaskType) -> CostVer2 {
+        let option = self.cost_option();
+        let (left, right) = (&plan.children()[0], &plan.children()[1]);
+        let left_rows = self.get_cardinality(left).max(MIN_NUM_ROWS);
+        let right_rows = self.get_cardinality(right).max(MIN_NUM_ROWS);
+        let cpu_factor = self.factors.get_task_cpu_factor_ver2(task_type);
+
+        let filter_cost = sum_cost_ver2(&[
+            filter_cost_ver2(option, left_rows, num_functions(&p.left_conditions), cpu_factor),
+            filter_cost_ver2(option, right_rows, num_functions(&p.right_conditions), cpu_factor),
+            // OtherConditions are applied to both sides
+            filter_cost_ver2(option, left_rows + right_rows, num_functions(&p.other_conditions), cpu_factor),
+        ]);
+        let group_cost = sum_cost_ver2(&[
+            group_cost_ver2(option, left_rows, num_columns(p.left_join_keys.len()), cpu_factor),
+            group_cost_ver2(option, right_rows, num_columns(p.right_join_keys.len()), cpu_factor),
+        ]);
+        let left_child_cost = self.get_plan_cost(left, task_type, None);
+        let right_child_cost = self.get_plan_cost(right, task_type, None);
+        let cost = sum_cost_ver2(&[left_child_cost, right_child_cost, filter_cost, group_cost]);
+        mul_cost_factor(&cost, self.session_factors.merge_join, vars::TIDB_OPT_MERGE_JOIN_COST_FACTOR)
+    }
+
+    /// plan-cost = build-child-cost + probe-child-cost +
+    /// build-hash-cost + build-filter-cost +
+    /// (probe-filter-cost + probe-hash-cost + scan-build-unmatched-cost) / concurrency
+    fn get_plan_cost_ver2_4_physical_hash_join(&self, plan: &PhysicalPlan, p: &PhysicalHashJoin, task_type: TaskType) -> CostVer2 {
+        let option = self.cost_option();
+        let (mut build, mut probe) = (&plan.children()[0], &plan.children()[1]);
+        let (mut build_filters, mut probe_filters) = (&p.left_conditions, &p.right_conditions);
+        let (build_keys, probe_keys) = (&p.left_join_keys, &p.right_join_keys);
+        if (p.inner_child_idx == 1) != p.use_outer_to_build {
+            (build, probe) = (probe, build);
+            (build_filters, probe_filters) = (probe_filters, build_filters);
+        }
+        let build_rows = self.get_cardinality(build).max(MIN_NUM_ROWS);
+        let probe_rows = self.get_cardinality(probe);
+        let build_row_size = schema_row_size(build).max(MIN_ROW_SIZE);
+        let mpp_concurrency = 3.0;
+        let cpu_factor = self.factors.get_task_cpu_factor_ver2(task_type);
+        let mem_factor = self.factors.get_task_mem_factor_ver2(task_type);
+
+        let build_filter_cost = filter_cost_ver2(option, build_rows, num_functions(build_filters), cpu_factor);
+        let build_hash_cost =
+            hash_build_cost_ver2(option, build_rows, build_row_size, build_keys.len() as f64, cpu_factor, mem_factor);
+        let probe_filter_cost = filter_cost_ver2(option, probe_rows, num_functions(probe_filters), cpu_factor);
+        let probe_hash_cost = hash_probe_cost_ver2(option, probe_rows, probe_keys.len() as f64, cpu_factor);
+        let scan_build_side_cost = if p.join_type == LogicalJoinType::FullOuter {
+            // Probe tail still needs to scan build-side rows to emit unmatched rows.
+            new_cost_ver2(option, cpu_factor, build_rows * cpu_factor.value(), || {
+                format!("scanBuildUnmatched({}*{cpu_factor})", V(build_rows))
+            })
         } else {
             ZERO_COST_VER2
         };
-        let hash_build_cpu = new_cost_ver2(
-            option,
-            cpu_factor,
-            output_rows * num_keys * cpu_factor.value() + output_rows * cpu_factor.value(),
-            || {
-                format!(
-                    "hashkey({output_rows}*{num_keys}*{cpu_factor})+hashbuild({output_rows}*{cpu_factor})"
-                )
-            },
-        );
-        sum_cost_ver2(&[
-            start,
-            child_cost.clone(),
-            hash_mem,
-            div_cost_ver2(
-                &sum_cost_ver2(&[agg, group, hash_build_cpu, hash_probe]),
-                concurrency,
-            ),
-        ])
-    } else {
-        let hash_build = hash_build_cost(
-            option,
-            output_rows,
-            output_row_size,
-            num_keys,
-            cpu_factor,
-            mem_factor,
-        );
-        sum_cost_ver2(&[
-            start,
-            child_cost.clone(),
-            div_cost_ver2(
-                &sum_cost_ver2(&[agg, group, hash_build, hash_probe]),
-                concurrency,
-            ),
-        ])
-    };
-    let cost = mul_cost_ver2(&cost, hash_agg_cost_factor);
-    record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_HASH_AGG_COST_FACTOR);
-    cost
-}
+        let build_child_cost = self.get_plan_cost(build, task_type, None);
+        let probe_child_cost = self.get_plan_cost(probe, task_type, None);
 
-/// `getPlanCostVer24PhysicalMergeJoin`: both child costs, the three condition
-/// groups, and one grouping cost per side's join keys. `other_conditions`
-/// apply to `left-rows + right-rows`, because they run on both sides.
-#[must_use]
-pub fn merge_join_cost(
-    option: Option<&PlanCostOption>,
-    child_rows: (f64, f64),
-    conditions: (&[bool], &[bool], &[bool]),
-    num_join_keys: (usize, usize),
-    factors: (&CostVer2Factor, f64),
-    child_costs: (&CostVer2, &CostVer2),
-) -> CostVer2 {
-    let (cpu_factor, merge_join_cost_factor) = factors;
-    let left_rows = child_rows.0.max(MIN_NUM_ROWS);
-    let right_rows = child_rows.1.max(MIN_NUM_ROWS);
-    let (left_conditions, right_conditions, other_conditions) = conditions;
-    let filter = sum_cost_ver2(&[
-        filter_cost(option, left_rows, left_conditions, cpu_factor),
-        filter_cost(option, right_rows, right_conditions, cpu_factor),
-        filter_cost(option, left_rows + right_rows, other_conditions, cpu_factor),
-    ]);
-    // Join keys are columns, so each contributes `numFunctions`' 0.01.
-    let left_keys = vec![false; num_join_keys.0];
-    let right_keys = vec![false; num_join_keys.1];
-    let group = sum_cost_ver2(&[
-        group_cost(option, left_rows, &left_keys, cpu_factor),
-        group_cost(option, right_rows, &right_keys, cpu_factor),
-    ]);
-    let cost = sum_cost_ver2(&[child_costs.0.clone(), child_costs.1.clone(), filter, group]);
-    let cost = mul_cost_ver2(&cost, merge_join_cost_factor);
-    record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_MERGE_JOIN_COST_FACTOR);
-    cost
-}
+        let cost = if task_type == TaskType::Mpp {
+            // BCast or Shuffle Join, use mppConcurrency
+            let work = [build_hash_cost, build_filter_cost, probe_hash_cost, probe_filter_cost, scan_build_side_cost];
+            sum_cost_ver2(&[build_child_cost, probe_child_cost, div_cost_ver2(&sum_cost_ver2(&work), mpp_concurrency)])
+        } else {
+            // TiDB HashJoin
+            let probe_work = [probe_filter_cost, probe_hash_cost, scan_build_side_cost];
+            sum_cost_ver2(&[
+                start_cost(option, cpu_factor),
+                build_child_cost,
+                probe_child_cost,
+                build_hash_cost,
+                build_filter_cost,
+                div_cost_ver2(&sum_cost_ver2(&probe_work), p.concurrency as f64),
+            ])
+        };
+        mul_cost_factor(&cost, self.session_factors.hash_join, vars::TIDB_OPT_HASH_JOIN_COST_FACTOR)
+    }
 
-/// Everything `getPlanCostVer24PhysicalHashJoin` reads, already resolved to
-/// build/probe sides (Go swaps them for `InnerChildIdx`/`UseOuterToBuild`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HashJoinInput {
-    /// `getCardinality(build)`.
-    pub build_rows: f64,
-    /// `getCardinality(probe)`.
-    pub probe_rows: f64,
-    /// `getAvgRowSize(build.StatsInfo(), build.Schema().Columns)`.
-    pub build_row_size: f64,
-    /// `len(buildKeys)`.
-    pub num_build_keys: usize,
-    /// `len(probeKeys)`.
-    pub num_probe_keys: usize,
-    /// `p.Concurrency`, used by a TiDB hash join.
-    pub tidb_concurrency: f64,
-    /// `p.JoinType == base.FullOuterJoin`: the probe tail also scans the
-    /// build rows, to return the unmatched ones.
-    pub is_full_outer: bool,
-}
+    /// plan-cost = build-child-cost + build-filter-cost + build-task-cost + seeking-cost +
+    /// (double-read-cost + probe-cost + probe-filter-cost + hash-table-cost) / probe-concurrency
+    fn get_index_join_cost_ver2_4_physical_index_join(
+        &self,
+        plan: &PhysicalPlan,
+        p: &PhysicalIndexJoin,
+        task_type: TaskType,
+        is_index_hash_join: bool,
+    ) -> CostVer2 {
+        let option = self.cost_option();
+        let (build, probe) = (&plan.children()[1 - p.inner_child_idx], &plan.children()[p.inner_child_idx]);
+        let build_rows = self.get_cardinality(build);
+        let probe_rows_one = self.get_cardinality(probe);
+        let probe_rows_tot = probe_rows_one * build_rows;
+        let cpu_factor = self.factors.get_task_cpu_factor_ver2(task_type);
+        let mem_factor = self.factors.get_task_mem_factor_ver2(task_type);
+        let request_factor = self.factors.get_task_request_factor_ver2(plan);
+        let scan_factor = self.factors.get_task_scan_factor_ver2(plan, StoreType::TiKv, task_type);
 
-/// The MPP hash-join concurrency, an empirical value in the source.
-pub const MPP_CONCURRENCY: f64 = 3.0;
-
-/// `getPlanCostVer24PhysicalHashJoin`.
-///
-/// A TiDB hash join pays the build side in full and divides only the probe
-/// filter and probe hash by concurrency; an MPP join divides all four.
-#[must_use]
-pub fn hash_join_cost(
-    option: Option<&PlanCostOption>,
-    input: HashJoinInput,
-    build_and_probe_filters: (&[bool], &[bool]),
-    factors: (&CostVer2Factor, &CostVer2Factor, f64),
-    task_type: TaskType,
-    child_costs: (&CostVer2, &CostVer2),
-) -> CostVer2 {
-    let (cpu_factor, mem_factor, hash_join_cost_factor) = factors;
-    let (build_filters, probe_filters) = build_and_probe_filters;
-    let (build_child_cost, probe_child_cost) = child_costs;
-    let build_rows = input.build_rows.max(MIN_NUM_ROWS);
-    let probe_rows = input.probe_rows;
-    let build_row_size = input.build_row_size.max(MIN_ROW_SIZE);
-
-    let build_filter = filter_cost(option, build_rows, build_filters, cpu_factor);
-    let build_hash = hash_build_cost(
-        option,
-        build_rows,
-        build_row_size,
-        input.num_build_keys as f64,
-        cpu_factor,
-        mem_factor,
-    );
-    let probe_filter = filter_cost(option, probe_rows, probe_filters, cpu_factor);
-    let probe_hash = hash_probe_cost(option, probe_rows, input.num_probe_keys as f64, cpu_factor);
-    let scan_build_side = if input.is_full_outer {
-        new_cost_ver2(option, cpu_factor, build_rows * cpu_factor.value(), || {
-            format!("scanBuildUnmatched({build_rows}*{cpu_factor})")
-        })
-    } else {
-        new_zero_cost_ver2(trace_cost(option))
-    };
-
-    let cost = if matches!(task_type, TaskType::Mpp) {
-        sum_cost_ver2(&[
-            build_child_cost.clone(),
-            probe_child_cost.clone(),
-            div_cost_ver2(
-                &sum_cost_ver2(&[build_hash, build_filter, probe_hash, probe_filter, scan_build_side]),
-                MPP_CONCURRENCY,
-            ),
-        ])
-    } else {
-        let start = new_cost_ver2(option, cpu_factor, 10.0 * 3.0 * cpu_factor.value(), || {
-            format!("cpu(10*3*{cpu_factor})")
+        // Go takes the left conditions as the build side's whichever side
+        // that is.
+        let build_filter_cost = filter_cost_ver2(option, build_rows, num_functions(&p.left_conditions), cpu_factor);
+        let build_child_cost = self.get_plan_cost(build, task_type, None);
+        let build_task_cost = new_cost_ver2(option, cpu_factor, build_rows * 10.0 * cpu_factor.value(), || {
+            format!("cpu({}*10*{cpu_factor})", V(build_rows))
         });
-        sum_cost_ver2(&[
-            start,
-            build_child_cost.clone(),
-            probe_child_cost.clone(),
-            build_hash,
-            build_filter,
-            div_cost_ver2(
-                &sum_cost_ver2(&[probe_filter, probe_hash, scan_build_side]),
-                input.tidb_concurrency,
-            ),
-        ])
-    };
-    let cost = mul_cost_ver2(&cost, hash_join_cost_factor);
-    record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_HASH_JOIN_COST_FACTOR);
-    cost
-}
+        let probe_filter_cost = filter_cost_ver2(option, probe_rows_tot, num_functions(&p.right_conditions), cpu_factor);
+        let probe_child_cost = self.get_plan_cost(probe, task_type, None);
 
-/// Everything `getIndexJoinCostVer24PhysicalIndexJoin` reads.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct IndexJoinInput {
-    /// `getCardinality(build)` -- the OUTER side, read once.
-    pub build_rows: f64,
-    /// `getAvgRowSize(build.StatsInfo(), build.Schema().Columns)`.
-    pub build_row_size: f64,
-    /// `getCardinality(probe)` -- inner rows PER outer row.
-    pub probe_rows_one: f64,
-    /// `getAvgRowSize(probe.StatsInfo(), probe.Schema().Columns)`.
-    pub probe_row_size: f64,
-    /// `len(p.RightJoinKeys)`, used by `IndexHashJoin`.
-    pub num_right_join_keys: usize,
-    /// `len(p.LeftJoinKeys)`, used by `IndexJoin`.
-    pub num_left_join_keys: usize,
-    /// `getNumberOfRanges(probe)`, which drives the seeking cost.
-    pub num_ranges: f64,
-    /// Whether the join is any semi/anti-semi variant, which cannot stop at
-    /// the first match per key and so over-reads the probe side.
-    pub is_semi_join: bool,
-    /// Which index-join executor is being costed.
-    pub kind: IndexJoinKind,
-    /// Go `isTemporaryTable(getTableInfo(p))`.
-    pub is_temporary: bool,
-}
+        let (hash_rows, hash_side) = if is_index_hash_join { (build_rows, build) } else { (probe_rows_tot, probe) };
+        // Go counts `LeftJoinKeys` / `RightJoinKeys`, which an index join never
+        // fills: its keys are `OuterJoinKeys` and `InnerJoinKeys`.
+        let hash_table_cost =
+            hash_build_cost_ver2(option, hash_rows, schema_row_size(hash_side), 0.0, cpu_factor, mem_factor);
 
-/// The empirical batch ratio: an index join reads a BATCH of outer keys at a
-/// time, so the inner cost is not paid once per outer row.
-pub const INDEX_JOIN_BATCH_RATIO: f64 = 6.0;
+        // IndexJoin executes a batch of rows at a time, so the actual cost of
+        // this part should be `innerCostPerBatch * numberOfBatches` instead of
+        // `innerCostPerRow * numberOfOuterRow`. An empirical value handles it.
+        let batch_ratio = 6.0;
+        let mut probe_cost = div_cost_ver2(&mul_cost_ver2(&probe_child_cost, build_rows), batch_ratio);
+        // A batch reads ALL matching inner rows, so unlike Apply a semi join
+        // cannot stop at a key's first match: scale by the inner rows per key.
+        if probe_rows_one > 1.0 && p.join_type.is_semi_join() {
+            probe_cost = mul_cost_ver2(&probe_cost, probe_rows_one);
+        }
 
-/// `getIndexJoinCostVer24PhysicalIndexJoin`.
-///
-/// The dominant terms are `build-rows * 10 * cpu-factor` (the task-building
-/// cost Go charges per outer row) and the probe-side hash table over
-/// `probe-rows-one * build-rows` rows. The double-read request penalty is off
-/// by default (`tidb_index_join_double_read_penalty_cost_rate = 0`).
-#[must_use]
-pub fn index_join_cost(
-    option: Option<&PlanCostOption>,
-    input: IndexJoinInput,
-    build_and_probe_filters: (&[bool], &[bool]),
-    factors: (&Ver2Factors, &CostFactorVars),
-    session: &CostSessionOpts,
-    task_type: TaskType,
-    child_costs: (&CostVer2, &CostVer2),
-) -> CostVer2 {
-    let (ver2, cost_factors) = factors;
-    let (build_filters, probe_filters) = build_and_probe_filters;
-    let (build_child_cost, probe_child_cost) = child_costs;
-    let build_rows = input.build_rows;
-    let probe_rows_tot = input.probe_rows_one * build_rows;
-    let probe_concurrency = session.index_lookup_join_concurrency;
-    let cpu_factor = ver2.task_cpu(task_type);
-    let mem_factor = ver2.task_mem(task_type);
-    let request_factor = ver2.task_request(input.is_temporary);
-    let scan_factor = ver2.task_scan(input.is_temporary, StoreType::TiKv, task_type, false);
+        // Double Read Cost
+        let penalty_rate = self.session.index_join_double_read_penalty_cost_rate;
+        let double_read_cost = if penalty_rate > 0.0 {
+            let task_per_batch = 1024.0;
+            let double_read_tasks = build_rows / self.session.index_join_batch_size * task_per_batch;
+            mul_cost_ver2(&double_read_cost_ver2(option, double_read_tasks, request_factor), penalty_rate)
+        } else {
+            ZERO_COST_VER2
+        };
 
-    let build_filter = filter_cost(option, build_rows, build_filters, cpu_factor);
-    let build_task = new_cost_ver2(
-        option,
-        cpu_factor,
-        build_rows * 10.0 * cpu_factor.value(),
-        || format!("cpu({build_rows}*10*{cpu_factor})"),
-    );
-    let start = new_cost_ver2(option, cpu_factor, 10.0 * 3.0 * cpu_factor.value(), || {
-        format!("cpu(10*3*{cpu_factor})")
-    });
-    let probe_filter = filter_cost(option, probe_rows_tot, probe_filters, cpu_factor);
+        // the seeking cost of the probe side might be magnified by index join, see #62499.
+        let seeking_cost = index_join_seeking_cost_ver2(option, build_rows, get_number_of_ranges(probe) as f64, scan_factor);
 
-    let hash_table = match input.kind {
-        IndexJoinKind::IndexHashJoin => hash_build_cost(
-            option,
-            build_rows,
-            input.build_row_size,
-            input.num_right_join_keys as f64,
-            cpu_factor,
-            mem_factor,
-        ),
-        IndexJoinKind::IndexJoin => hash_build_cost(
-            option,
-            probe_rows_tot,
-            input.probe_row_size,
-            input.num_left_join_keys as f64,
-            cpu_factor,
-            mem_factor,
-        ),
-    };
-
-    let mut probe = div_cost_ver2(
-        &mul_cost_ver2(probe_child_cost, build_rows),
-        INDEX_JOIN_BATCH_RATIO,
-    );
-    if input.probe_rows_one > 1.0 && input.is_semi_join {
-        probe = mul_cost_ver2(&probe, input.probe_rows_one);
+        let probe_work = [double_read_cost, probe_cost, probe_filter_cost, hash_table_cost];
+        let cost = sum_cost_ver2(&[
+            start_cost(option, cpu_factor),
+            build_child_cost,
+            build_filter_cost,
+            build_task_cost,
+            seeking_cost,
+            div_cost_ver2(&sum_cost_ver2(&probe_work), self.session.index_lookup_join_concurrency),
+        ]);
+        mul_cost_factor(&cost, self.session_factors.index_join, vars::TIDB_OPT_INDEX_JOIN_COST_FACTOR)
     }
 
-    let mut double_read = new_zero_cost_ver2(trace_cost(option));
-    if session.index_join_double_read_penalty_cost_rate > 0.0 {
-        let task_per_batch = 1024.0;
-        let double_read_tasks = build_rows / session.index_join_batch_size * task_per_batch;
-        double_read = double_read_cost(option, double_read_tasks, request_factor);
-        double_read = mul_cost_ver2(
-            &double_read,
-            session.index_join_double_read_penalty_cost_rate,
-        );
+    /// plan-cost = build-child-cost + build-filter-cost + probe-cost + probe-filter-cost
+    /// probe-cost = probe-child-cost * build-rows
+    fn get_plan_cost_ver2_4_physical_apply(&self, plan: &PhysicalPlan, p: &PhysicalApply, task_type: TaskType) -> CostVer2 {
+        let option = self.cost_option();
+        let (build, probe) = (&plan.children()[0], &plan.children()[1]);
+        let build_rows = self.get_cardinality(build);
+        let probe_rows_tot = build_rows * self.get_cardinality(probe);
+        let cpu_factor = self.factors.get_task_cpu_factor_ver2(task_type);
+
+        let build_filter_cost = filter_cost_ver2(option, build_rows, num_functions(&p.hash_join.left_conditions), cpu_factor);
+        let build_child_cost = self.get_plan_cost(build, task_type, None);
+        let probe_filter_cost = filter_cost_ver2(option, probe_rows_tot, num_functions(&p.hash_join.right_conditions), cpu_factor);
+        let probe_child_cost = self.get_plan_cost(probe, task_type, None);
+        let probe_cost = mul_cost_ver2(&probe_child_cost, build_rows);
+        sum_cost_ver2(&[build_child_cost, build_filter_cost, probe_cost, probe_filter_cost])
     }
 
-    let seeking = index_join_seeking_cost(option, build_rows, input.num_ranges, scan_factor);
-
-    let cost = sum_cost_ver2(&[
-        start,
-        build_child_cost.clone(),
-        build_filter,
-        build_task,
-        seeking,
-        div_cost_ver2(
-            &sum_cost_ver2(&[double_read, probe, probe_filter, hash_table]),
-            probe_concurrency,
-        ),
-    ]);
-    let cost = mul_cost_ver2(&cost, cost_factors.index_join);
-    record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_INDEX_JOIN_COST_FACTOR);
-    cost
-}
-
-/// `getPlanCostVer24PhysicalApply`: unlike an index join, the probe side is
-/// re-executed once per build row with no batching discount.
-#[must_use]
-pub fn apply_cost(
-    option: Option<&PlanCostOption>,
-    build_rows: f64,
-    probe_rows_one: f64,
-    conditions: (&[bool], &[bool]),
-    cpu_factor: &CostVer2Factor,
-    child_costs: (&CostVer2, &CostVer2),
-) -> CostVer2 {
-    let (build_conditions, probe_conditions) = conditions;
-    let probe_rows_tot = build_rows * probe_rows_one;
-    let build_filter = filter_cost(option, build_rows, build_conditions, cpu_factor);
-    let probe_filter = filter_cost(option, probe_rows_tot, probe_conditions, cpu_factor);
-    let probe = mul_cost_ver2(child_costs.1, build_rows);
-    sum_cost_ver2(&[child_costs.0.clone(), build_filter, probe, probe_filter])
-}
-
-/// `getPlanCostVer24PhysicalUnionAll`: the summed child costs divided by union
-/// concurrency, then the enforced-MPP discount when it applies.
-#[must_use]
-pub fn union_all_cost(child_costs: &[CostVer2], concurrency: f64, mpp_enforced: bool) -> CostVer2 {
-    union_all_cost_with_option(None, child_costs, concurrency, mpp_enforced)
-}
-
-/// `union_all_cost` with the source option that controls the enforced-MPP
-/// display-cost exception. Explain's recalculation flag must show the real
-/// cost instead of the comparison discount.
-#[must_use]
-pub fn union_all_cost_with_option(
-    option: Option<&PlanCostOption>,
-    child_costs: &[CostVer2],
-    concurrency: f64,
-    mpp_enforced: bool,
-) -> CostVer2 {
-    let cost = div_cost_ver2(&sum_cost_ver2(child_costs), concurrency);
-    if mpp_enforced
-        && !tidb_planner_costusage::has_cost_flag(
-            option.map_or(0, |option| option.cost_flag()),
-            tidb_planner_costusage::COST_FLAG_RECALCULATE,
-        )
-    {
-        div_cost_ver2(&cost, MPP_ENFORCED_DISCOUNT)
-    } else {
+    /// plan-cost = sum(child-cost) / concurrency
+    fn get_plan_cost_ver2_4_physical_union_all(&self, plan: &PhysicalPlan, p: &PhysicalUnionAll, task_type: TaskType) -> CostVer2 {
+        let cost = div_cost_ver2(&sum_cost_ver2(&self.child_costs(plan, task_type)), self.session.union_concurrency);
+        if p.mpp && self.session.mpp_enforced && !self.recalculates() {
+            // Keep enforced MPP UnionAll comparable through cost instead of
+            // bypassing the normal plan comparison path.
+            return div_cost_ver2(&cost, MPP_ENFORCED_DISCOUNT);
+        }
         cost
     }
-}
 
-/// `getPlanCostVer24PointGetPlan` and `getPlanCostVer24BatchPointGetPlan`:
-/// pure network cost. A plan from the fast path has no access columns and
-/// costs nothing.
-#[must_use]
-pub fn point_get_cost(
-    option: Option<&PlanCostOption>,
-    rows: f64,
-    row_size: f64,
-    net_factor: &CostVer2Factor,
-    has_access_cols: bool,
-) -> CostVer2 {
-    if !has_access_cols {
-        return ZERO_COST_VER2;
-    }
-    net_cost(option, rows, row_size, net_factor)
-}
-
-/// `getPlanCostVer2PhysicalExchangeReceiver`: child cost plus network cost,
-/// tripled for a broadcast exchange (the source's empirical three nodes).
-#[must_use]
-pub fn exchange_receiver_cost(
-    option: Option<&PlanCostOption>,
-    rows: f64,
-    row_size: f64,
-    net_factor: &CostVer2Factor,
-    is_broadcast: bool,
-    child_cost: &CostVer2,
-) -> CostVer2 {
-    let num_node = 3.0;
-    let mut net = net_cost(option, rows, row_size, net_factor);
-    if is_broadcast {
-        net = mul_cost_ver2(&net, num_node);
-    }
-    sum_cost_ver2(&[child_cost.clone(), net])
-}
-
-/// `getPlanCostVer24PhysicalCTE`: the projection cost of its own schema
-/// columns, and nothing else -- a CTE consumer does not re-pay its producer.
-#[must_use]
-pub fn cte_cost(
-    option: Option<&PlanCostOption>,
-    input_rows: f64,
-    num_schema_columns: usize,
-    cpu_factor: &CostVer2Factor,
-) -> CostVer2 {
-    let columns = vec![false; num_schema_columns];
-    filter_cost(option, input_rows, &columns, cpu_factor)
-}
-
-// ---------------------------------------------------------------------------
-// Task comparison
-// ---------------------------------------------------------------------------
-
-/// A task's cost and whether the task is valid, as `getTaskPlanCost` returns
-/// them. An invalid task reports `f64::MAX`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TaskPlanCost {
-    /// The task's total plan cost.
-    pub cost: f64,
-    /// Whether the task is invalid (`t.Invalid()`).
-    pub invalid: bool,
-}
-
-impl TaskPlanCost {
-    /// A valid task with the given cost.
-    #[must_use]
-    pub const fn valid(cost: f64) -> Self {
-        Self {
-            cost,
-            invalid: false,
+    fn get_plan_cost_ver2_4_point_get_plan(&self, plan: &PhysicalPlan, p: &PointGetPlan) -> CostVer2 {
+        if p.access_cols.is_none() {
+            return ZERO_COST_VER2; // from fast plan code path
         }
+        net_cost_ver2(self.cost_option(), 1.0, schema_row_size(plan), self.factors.get_task_net_factor_ver2(plan))
     }
 
-    /// `getTaskPlanCost`'s invalid-task answer.
-    #[must_use]
-    pub const fn invalid() -> Self {
-        Self {
-            cost: f64::MAX,
-            invalid: true,
+    /// plan-cost = child-cost + net-cost
+    fn get_plan_cost_ver2_physical_exchange_receiver(&self, plan: &PhysicalPlan, task_type: TaskType) -> CostVer2 {
+        let child = &plan.children()[0];
+        let rows = self.get_cardinality(plan);
+        let net_factor = self.factors.get_task_net_factor_ver2(plan);
+        let is_bcast = matches!(child, PhysicalPlan::ExchangeSender(sender) if sender.exchange_type == ExchangeType::Broadcast);
+        let num_node = 3.0;
+
+        let mut net_cost = net_cost_ver2(self.cost_option(), rows, schema_row_size(plan), net_factor);
+        if is_bcast {
+            net_cost = mul_cost_ver2(&net_cost, num_node);
         }
+        let child_cost = self.get_plan_cost(child, task_type, None);
+        sum_cost_ver2(&[child_cost, net_cost])
+    }
+
+    fn get_plan_cost_ver2_4_batch_point_get_plan(&self, plan: &PhysicalPlan, p: &BatchPointGetPlan) -> CostVer2 {
+        if p.access_cols.is_none() {
+            return ZERO_COST_VER2; // from fast plan code path
+        }
+        let rows = self.get_cardinality(plan);
+        net_cost_ver2(self.cost_option(), rows, schema_row_size(plan), self.factors.get_task_net_factor_ver2(plan))
+    }
+
+    fn get_plan_cost_ver2_4_physical_cte(&self, plan: &PhysicalPlan, task_type: TaskType) -> CostVer2 {
+        let input_rows = self.get_cardinality(plan);
+        let cpu_factor = self.factors.get_task_cpu_factor_ver2(task_type);
+        let columns = plan.schema().map_or(0, |schema| schema.columns.len());
+        filter_cost_ver2(self.cost_option(), input_rows, num_columns(columns), cpu_factor)
+    }
+
+    /// Go `getTableScanPenalty`: the rows added to a full scan that carries a
+    /// high risk of underestimation, but not to the inner scan of an index
+    /// join (RangeInfo set).
+    fn get_table_scan_penalty(&self, p: &PhysicalTableScan, rows: f64) -> f64 {
+        if !p.range_info.is_empty() {
+            return 0.0;
+        }
+        // Go `SessionVars.GetAllowPreferRangeScan` records the variable.
+        record_relevant_opt_var(vars::TIDB_OPT_PREFER_RANGE_SCAN);
+        let hists = p.tbl_col_hists.as_deref().map(TableColHists::get);
+        let original_rows = hists.map_or(0, |hists| hists.analyze_row_count() as i64);
+        let modify_count = hists.map_or(0, |hists| hists.modify_count);
+
+        // pseudo or zero stats
+        let has_unreliable_stats = hists.is_none_or(|hists| hists.pseudo) || original_rows < 1;
+        // auto-analyze had not yet updated the table row count
+        let has_high_modify_count = modify_count > original_rows;
+        let has_low_estimate = rows > 1.0 && modify_count < original_rows && rows as i64 <= modify_count;
+        // same as in skylinePruning
+        let prefer_range_scan_condition =
+            self.allow_prefer_range_scan && (has_unreliable_stats || has_high_modify_count || has_low_estimate);
+        // A USE/FORCE index is assumed to force a range scan, so the penalty
+        // goes to any full table scan of the query.
+        if !(self.index_force || prefer_range_scan_condition) {
+            return 0.0;
+        }
+        let min_rows = MAX_PENALTY_ROW_COUNT.max(rows);
+        // a partition level scan is not penalized by the table's ModifyCount
+        let has_partition_scan = p.plan_part_info.as_ref().is_some_and(|info| !info.pruning_conds.is_empty());
+        if has_partition_scan {
+            return min_rows;
+        }
+        min_rows.max(modify_count as f64)
     }
 }
-
-/// `compareTaskCost`: whether `current` should replace `best`.
-///
-/// The tie direction is STRICT `<`, so an exactly equal alternative never
-/// displaces the incumbent -- that is what makes the enumeration order, not
-/// the cost, decide a tie. An invalid current task never wins; an invalid best
-/// task always loses, even to a more expensive current task.
-#[must_use]
-pub fn compare_task_cost(current: TaskPlanCost, best: TaskPlanCost) -> bool {
-    if current.invalid {
-        return false;
-    }
-    if best.invalid {
-        return true;
-    }
-    current.cost < best.cost
-}
-
-#[cfg(test)]
-mod golden_tests;

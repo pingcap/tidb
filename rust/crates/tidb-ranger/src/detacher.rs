@@ -2178,7 +2178,7 @@ pub fn merge_dnf_items_4_col(
     dnf_items: &[Expression],
     opt_prefix_index_single_scan: bool,
 ) -> Vec<Expression> {
-    const EXTRA_HANDLE_ID: i64 = -1;
+    use tidb_model::column::EXTRA_HANDLE_ID;
     let mut merged = Vec::with_capacity(dnf_items.len());
     let mut col_order: Vec<i64> = Vec::new();
     let mut col_to_items: std::collections::HashMap<i64, Vec<Expression>> =

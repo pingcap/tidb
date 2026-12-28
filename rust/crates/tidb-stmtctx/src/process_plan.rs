@@ -501,6 +501,11 @@ impl ProcessPlanInfo {
         self.plan_facts.as_deref().unwrap_or(&NONE)
     }
 
+    /// Go `StmtCtx.IsDDLJobInQueue.Store(in_queue)` on a session's shared row.
+    pub fn set_ddl_job_in_queue(row: &tidb_goruntime::sync::Mutex<Self>, in_queue: bool) {
+        row.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_ddl_job_in_queue = in_queue;
+    }
+
     /// Go `SetProcessInfo` as a statement starts, in place: a statement
     /// that published a plan (or an EXPLAIN marker) becomes the previous
     /// one, a planless one keeps the last valid plan, and everything of the

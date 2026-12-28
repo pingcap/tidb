@@ -59,7 +59,7 @@ pub(super) fn prunes_partitions_dynamically(ds: &DataSource) -> bool {
 }
 
 /// Go `AddExtraPhysTblIDColumn` over a scan's own columns and schema.
-fn add_extra_phys_tbl_id(
+pub(super) fn add_extra_phys_tbl_id(
     ctx: &DispatchContext<'_>,
     base: &mut BasePhysicalPlan,
     columns: &mut Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>,
@@ -70,14 +70,6 @@ fn add_extra_phys_tbl_id(
         base.base.set_schema(Some(schema));
     }
     added
-}
-
-/// [`add_extra_phys_tbl_id`] for an index scan, which is priced by its
-/// schema.
-pub(super) fn add_extra_phys_tbl_id_to_index_scan(ctx: &DispatchContext<'_>, is: &mut PhysicalIndexScan) {
-    if add_extra_phys_tbl_id(ctx, &mut is.base, &mut is.columns) {
-        is.cost_columns = is.base.base.schema().map(|schema| schema.columns.clone()).unwrap_or_default();
-    }
 }
 
 /// [`add_extra_phys_tbl_id`] for a table scan; reports whether the column
@@ -297,7 +289,7 @@ pub(super) fn convert_to_index_scan(
         }
         if let Some(ts) = lookup.as_mut().filter(|_| prunes_partitions_dynamically(ds)) {
             if !is_global {
-                add_extra_phys_tbl_id_to_index_scan(ctx, &mut is);
+                add_extra_phys_tbl_id(ctx, &mut is.base, &mut is.columns);
             }
             // The table side of a global index needs the partition id too.
             cop.need_extra_proj |= add_extra_phys_tbl_id_to_table_scan(ctx, ts);
@@ -366,9 +358,6 @@ pub(super) fn convert_to_table_scan(
     }
     let phys_plan_part_info = ctx.phys_plan_part_info(ds);
     ts.plan_part_info = Some(std::sync::Arc::clone(&phys_plan_part_info));
-    // Go `getTableScanPenalty` reads `PlanPartInfo.PruningConds`, which
-    // `buildPhysPlanPartInfo` sets to `ds.AllConds`.
-    ts.table_scan_penalty.has_partition_scan = !ds.all_conds.is_empty();
 
     if use_mpp {
         if let Some(index) = vector_index {

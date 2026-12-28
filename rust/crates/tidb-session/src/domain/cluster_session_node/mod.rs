@@ -1709,11 +1709,7 @@ impl Session {
 /// steps the node takes for it.
 impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
     fn clear_ddl_job_in_queue(&mut self) {
-        self.session
-            .process_plan_info
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_ddl_job_in_queue = false;
+        tidb_stmtctx::ProcessPlanInfo::set_ddl_job_in_queue(&self.session.process_plan_info, false);
     }
 
     /// Go `DDLExec.toErr` over `DDLExec.Next`'s error path.
