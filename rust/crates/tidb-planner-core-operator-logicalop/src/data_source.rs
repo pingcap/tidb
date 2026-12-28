@@ -837,6 +837,39 @@ impl DataSource {
         self_schema.columns.get(position)
     }
 
+    /// Go `DataSource.PredicatePushDown(predicates)`: the predicates the
+    /// parent must still apply.
+    ///
+    /// # Errors
+    ///
+    /// The table dual that replaces the source when a condition is constant
+    /// false or NULL. It is asked over all the conditions, before the split: a
+    /// comparison such as `gt(cast(col), NULL)` is one a store can take.
+    pub(crate) fn predicate_push_down(
+        &mut self,
+        ctx: &crate::plan_context::RuleContext<'_>,
+        predicates: Vec<Expression>,
+        own_schema: &Schema,
+    ) -> Result<Vec<Expression>, crate::LogicalPlan> {
+        let predicates = crate::plan_context::apply_predicate_simplification(ctx, predicates, true, None);
+        let predicates = self.add_prefix_4_shard_indexes(
+            ctx.eval_context,
+            predicates,
+            ctx.estimator_options.regard_null_as_point,
+        );
+        let query_block_offset = self.base.base.query_block_offset();
+        if let Some(dual) =
+            crate::plan_context::conds_to_table_dual(ctx, &predicates, Some(own_schema), query_block_offset)
+        {
+            return Err(dual);
+        }
+        Ok(self.predicate_push_down_local(
+            predicates,
+            &ctx.expr_pushdown_blacklist,
+            ctx.in_explain_stmt.then_some(ctx.eval_context),
+        ))
+    }
+
     /// Go `DataSource.PredicatePushDown(predicates)`'s LOCAL half
     /// (`logical_datasource.go:185`): a data source ACCEPTS every predicate,
     /// recording all of them in `AllConds` in the order they arrived and

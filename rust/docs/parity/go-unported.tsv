@@ -91,7 +91,7 @@ func	pkg/planner/core/generator/hash64_equals	5
 func	pkg/planner/core/generator/plan_cache	3
 func	pkg/planner/core/generator/shallow_ref	3
 func	pkg/planner/core/joinorder	24
-func	pkg/planner/core/operator/logicalop	44
+func	pkg/planner/core/operator/logicalop	43
 func	pkg/planner/core/operator/physicalop	44
 func	pkg/planner/core/rule	67
 func	pkg/planner/extstore	1

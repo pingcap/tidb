@@ -570,11 +570,7 @@ impl super::shuffle::PhysicalShuffle {
 impl super::NominalSort {
     /// Go `NominalSort.MemoryUsage`.
     pub(crate) fn memory_usage(&self) -> i64 {
-        self.base.go_memory_usage()
-            + SIZE_OF_SLICE
-            + self.by_items.len() as i64 * SIZE_OF_POINTER
-            + SIZE_OF_BOOL
-            + self.by_items.iter().map(ByItems::memory_usage).sum::<i64>()
+        sort_memory_usage(&self.base, &self.by_items)
     }
 }
 
@@ -733,14 +729,14 @@ fn names_memory_usage(base: &BasePhysicalPlan) -> i64 {
     count * SIZE_OF_POINTER + bytes
 }
 
-/// Go `PhysicalSort.MemoryUsage` (`physical_sort.go`): the physical base, the
-/// order items, and the partial-sort flag.
-pub(super) fn sort_memory_usage(op: &super::PhysicalSort) -> i64 {
-    op.base.go_memory_usage()
+/// The body Go's `PhysicalSort.MemoryUsage` and `NominalSort.MemoryUsage`
+/// have in common: the base, the order items and one flag.
+pub(super) fn sort_memory_usage(base: &BasePhysicalPlan, by_items: &[ByItems]) -> i64 {
+    base.go_memory_usage()
         + SIZE_OF_SLICE
-        + op.by_items.len() as i64 * SIZE_OF_POINTER
+        + by_items.len() as i64 * SIZE_OF_POINTER
         + SIZE_OF_BOOL
-        + op.by_items.iter().map(ByItems::memory_usage).sum::<i64>()
+        + by_items.iter().map(ByItems::memory_usage).sum::<i64>()
 }
 
 /// Go `collectPartitionInfosFromMPPPlan`: an MPP reader keeps a

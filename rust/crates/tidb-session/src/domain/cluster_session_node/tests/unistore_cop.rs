@@ -121,6 +121,8 @@ mod fix_a45;
 mod fix_a46;
 mod fix_a47;
 mod fix_a48;
+mod fix_a49;
+mod fix_a50;
 mod schema_diffs;
 mod ddl_reorg_errors;
 mod executor_logs;

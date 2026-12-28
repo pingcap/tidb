@@ -866,7 +866,6 @@ same	tidb-planner-core-operator-logicalop::extract_correlated_cols@sort.rs tidb-
 same	tidb-planner-core-operator-logicalop::hash_column_sort_items tidb-planner-core-operator-logicalop::hash_sort_items	50
 same	tidb-planner-core-operator-logicalop::prepare_possible_properties@sequence.rs tidb-planner-core-operator-logicalop::prepare_possible_properties@union_all.rs	56
 same	tidb-planner-core-operator-logicalop::prepare_possible_properties@sort.rs tidb-planner-core-operator-logicalop::prepare_possible_properties@topn.rs	63
-same	tidb-planner-core-operator-logicalop::prune_columns tidb-planner-core-operator-logicalop::prune_schema	59
 same	tidb-planner-core-operator-physicalop::append_note tidb-planner-core-operator-physicalop::append_warning	40
 same	tidb-planner-property::from_raw@lib.rs tidb-planner-property::from_raw@task_type.rs	34
 same	tidb-planner-property::raw@lib.rs tidb-planner-property::raw@task_type.rs	34

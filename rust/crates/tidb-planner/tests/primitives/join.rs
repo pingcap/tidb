@@ -12,145 +12,61 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Source-shaped tests for `pkg/planner/cardinality/join.go`.
+//! Tests for `pkg/planner/cardinality/join.go`.
 
-use tidb_planner_cardinality::join::{
-    estimate_full_join_row_count, FullJoinRowCountInput, JoinKeyEstimate,
-};
+use tidb_datatype::{FieldType, FieldTypeCode};
+use tidb_expr::column::Column;
+use tidb_planner_cardinality::join::estimate_full_join_row_count;
+use tidb_planner_property::stats_info::{GroupNdv, StatsInfo};
 
-fn estimate(input: FullJoinRowCountInput) -> f64 {
-    estimate_full_join_row_count(&input)
+fn keys(ids: &[i64]) -> Vec<Column> {
+    ids.iter().map(|id| Column::new(*id, FieldType::new(FieldTypeCode::LongLong))).collect()
 }
 
-fn input(
-    rows: (f64, f64),
-    is_cartesian: bool,
-    keys: [JoinKeyEstimate; 4],
-    threshold: i32,
-) -> FullJoinRowCountInput {
-    FullJoinRowCountInput {
-        left_row_count: rows.0,
-        right_row_count: rows.1,
+/// The estimate over a left side of columns 1 (NDV 10), 2 (2), 3 (3) and a
+/// right side of columns 11 (NDV 20), 12 (4), with 100 and 50 rows.
+fn estimate(is_cartesian: bool, equal: [&[i64]; 2], null_aware: [&[i64]; 2], threshold: i32) -> f64 {
+    let left = StatsInfo::new(100.0, [(1, 10.0), (2, 2.0), (3, 3.0)]);
+    let right = StatsInfo::new(50.0, [(11, 20.0), (12, 4.0)])
+        .with_group_ndvs(vec![GroupNdv { columns: vec![11, 12], ndv: 25.0 }]);
+    let [left_keys, right_keys] = equal.map(keys);
+    let [left_na_keys, right_na_keys] = null_aware.map(keys);
+    estimate_full_join_row_count(
         is_cartesian,
-        left_join_keys: keys[0],
-        right_join_keys: keys[1],
-        left_non_equi_keys: keys[2],
-        right_non_equi_keys: keys[3],
-        join_reorder_threshold: threshold,
-    }
+        &left,
+        &right,
+        &left_keys,
+        &right_keys,
+        &left_na_keys,
+        &right_na_keys,
+        0.0,
+        threshold,
+    )
 }
 
 #[test]
-fn cartesian_product_bypasses_ndv() {
-    let got = estimate(input(
-        (12.0, 4.0),
-        true,
-        [
-            JoinKeyEstimate::new(100.0, 2, 2),
-            JoinKeyEstimate::new(10.0, 1, 2),
-            JoinKeyEstimate::empty(),
-            JoinKeyEstimate::empty(),
-        ],
-        5,
-    ));
-    assert_eq!(got, 48.0);
+fn a_cartesian_product_asks_no_ndv() {
+    assert_eq!(estimate(true, [&[1], &[11]], [&[], &[]], 5), 5000.0);
 }
 
 #[test]
-fn equi_keys_use_larger_ndv_and_threshold_disabled() {
-    let got = estimate(input(
-        (100.0, 50.0),
-        false,
-        [
-            JoinKeyEstimate::new(10.0, 1, 1),
-            JoinKeyEstimate::new(20.0, 1, 1),
-            JoinKeyEstimate::new(2.0, 1, 1),
-            JoinKeyEstimate::new(2.0, 1, 1),
-        ],
-        0,
-    ));
-    assert_eq!(got, 250.0);
+fn the_larger_ndv_of_the_equal_keys_divides_the_product() {
+    assert_eq!(estimate(false, [&[1], &[11]], [&[2], &[12]], 0), 250.0);
+    // One side's equal keys are enough to leave the null-aware ones out.
+    assert_eq!(estimate(false, [&[1], &[]], [&[2], &[11]], 0), 500.0);
 }
 
 #[test]
-fn either_equi_side_selects_equi_ndvs() {
-    let got = estimate(input(
-        (30.0, 20.0),
-        false,
-        [
-            JoinKeyEstimate::new(3.0, 1, 1),
-            JoinKeyEstimate::empty(),
-            JoinKeyEstimate::new(99.0, 1, 1),
-            JoinKeyEstimate::new(99.0, 1, 1),
-        ],
-        0,
-    ));
-    assert_eq!(got, 200.0);
+fn null_aware_keys_serve_when_there_are_no_equal_ones() {
+    assert_eq!(estimate(false, [&[], &[]], [&[2], &[12]], 0), 1250.0);
 }
 
 #[test]
-fn non_equi_keys_are_used_when_both_equi_sides_are_empty() {
-    let got = estimate(input(
-        (100.0, 50.0),
-        false,
-        [
-            JoinKeyEstimate::empty(),
-            JoinKeyEstimate::empty(),
-            JoinKeyEstimate::new(5.0, 1, 1),
-            JoinKeyEstimate::new(10.0, 2, 1),
-        ],
-        0,
-    ));
-    assert_eq!(got, 500.0);
-}
-
-#[test]
-fn threshold_applies_correlation_for_remaining_equi_keys() {
-    let got = estimate(input(
-        (100.0, 50.0),
-        false,
-        [
-            JoinKeyEstimate::new(10.0, 1, 3),
-            JoinKeyEstimate::new(20.0, 2, 2),
-            JoinKeyEstimate::empty(),
-            JoinKeyEstimate::empty(),
-        ],
-        1,
-    ));
-    // 100*50/20 * 0.9^(3-max(1,2)) = 225.
-    assert!((got - 225.0).abs() < f64::EPSILON);
-}
-
-#[test]
-fn threshold_preserves_source_negative_exponent_on_non_equi_fallback() {
-    let got = estimate(input(
-        (100.0, 50.0),
-        false,
-        [
-            JoinKeyEstimate::empty(),
-            JoinKeyEstimate::empty(),
-            JoinKeyEstimate::new(5.0, 1, 1),
-            JoinKeyEstimate::new(10.0, 2, 1),
-        ],
-        1,
-    ));
-    // The Go formula uses len(leftJoinKeys), which is zero here, even though
-    // the fallback key estimates matched columns.
-    assert!((got - (500.0 / 0.9)).abs() < 1e-10);
-}
-
-#[test]
-fn ndv_nan_is_not_silently_replaced() {
-    let got = estimate(input(
-        (10.0, 10.0),
-        false,
-        [
-            JoinKeyEstimate::new(f64::NAN, 1, 1),
-            JoinKeyEstimate::new(2.0, 1, 1),
-            JoinKeyEstimate::empty(),
-            JoinKeyEstimate::empty(),
-        ],
-        0,
-    ));
-    assert!(got.is_nan());
+fn a_reorder_threshold_correlates_the_remaining_keys() {
+    // The right side's group covers two of the three keys.
+    let got = estimate(false, [&[1, 2, 3], &[11, 12]], [&[], &[]], 1);
+    assert!((got - 5000.0 / 25.0 * 0.9).abs() < 1e-9);
+    // Go counts the equal keys, of which there are none here.
+    let got = estimate(false, [&[], &[]], [&[2], &[12]], 1);
+    assert!((got - 1250.0 / 0.9).abs() < 1e-9);
 }

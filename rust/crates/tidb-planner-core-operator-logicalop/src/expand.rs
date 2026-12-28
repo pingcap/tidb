@@ -135,40 +135,24 @@ impl LogicalExpand {
         predicates
     }
 
-    /// Go `LogicalExpand.PruneColumns(parentUsedCols)`'s LOCAL half
-    /// (`logical_expand.go:95`): the distinct group-by columns are APPENDED to
-    /// the parent's set before it reaches the child.
+    /// Go `LogicalExpand.PruneColumns(parentUsedCols)`, but for the walk into
+    /// the child, which takes the columns this returns: the parent's and the
+    /// distinct group-by columns, which the aggregate above reads and the
+    /// level projections name. This operator's schema and output names lose
+    /// every other column.
     ///
-    /// They must survive: the aggregate above reads them, and the level
-    /// projections below name them.
+    /// The level projections are generated after column pruning, so there is
+    /// nothing to rebuild.
     #[must_use]
-    pub fn prune_columns_local(&self, parent_used_cols: &[Column]) -> Vec<Column> {
-        let mut used = parent_used_cols.to_vec();
-        used.extend(self.distinct_group_by_col.iter().cloned());
-        used
-    }
-
-    /// The rest of `LogicalExpand.PruneColumns` (`logical_expand.go:99`): this
-    /// operator's OWN schema loses every column the widened set does not name.
-    ///
-    /// Go deletes from `p.Schema()` and `p.OutputNames()` in lockstep, walking
-    /// backwards so the indices stay valid. Returns the removed positions, in
-    /// descending order, so the driver can delete the matching output names —
-    /// the names live on [`tidb_planner_core_base::BasePlan`], not here.
-    ///
-    /// Note that the level projections are NOT rebuilt: Go's comment says they
-    /// are generated after column pruning, "so when do the rule_column_pruning
-    /// here, we just prune the schema is enough".
-    pub fn prune_schema(schema: &mut Schema, used_cols: &[Column]) -> Vec<usize> {
-        let used = schema_producer::get_used_list(used_cols, schema);
-        let mut pruned = Vec::new();
-        for i in (0..used.len()).rev() {
-            if !used[i] {
-                pruned.push(i);
-                schema.columns.remove(i);
-            }
+    pub fn prune_columns(&mut self, own_schema: &mut Schema, mut parent_used_cols: Vec<Column>) -> Vec<Column> {
+        parent_used_cols.extend(self.distinct_group_by_col.iter().cloned());
+        let used = schema_producer::get_used_list(&parent_used_cols, own_schema);
+        let pruned: Vec<usize> = (0..used.len()).rev().filter(|&i| !used[i]).collect();
+        for &i in &pruned {
+            own_schema.columns.remove(i);
         }
-        pruned
+        self.base.base.delete_output_names(&pruned);
+        parent_used_cols
     }
 
     /// Go `LogicalExpand.BuildKeyInfo(selfSchema, _)`

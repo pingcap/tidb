@@ -924,7 +924,7 @@ impl PhysicalSort {
     /// items and the partial-sort flag.
     #[must_use]
     pub fn memory_usage(&self) -> i64 {
-        memory::sort_memory_usage(self)
+        memory::sort_memory_usage(&self.base, &self.by_items)
     }
 }
 

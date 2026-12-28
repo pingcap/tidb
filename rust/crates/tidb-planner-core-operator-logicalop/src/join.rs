@@ -169,8 +169,7 @@ impl Default for LogicalJoin {
     }
 }
 
-/// Go `LogicalJoin.PredicatePushDown`'s four locals, as
-/// [`LogicalJoin::predicate_push_down_local`] hands them to the driver.
+/// What Go's `LogicalJoin.PredicatePushDown` holds when it calls its children.
 #[derive(Clone, Debug, Default)]
 pub struct JoinPredicatePushDown {
     /// Go's `ret`: what stays ABOVE the join.
@@ -179,9 +178,6 @@ pub struct JoinPredicatePushDown {
     pub left_cond: Vec<Expression>,
     /// Go's `rightCond`: what the RIGHT child is asked to push.
     pub right_cond: Vec<Expression>,
-    /// The condition list Go hands to `Conds2TableDual` at this point, when it
-    /// calls it at all. `None` means Go does not test for a dual here.
-    pub dual_conditions: Option<Vec<Expression>>,
 }
 
 /// Go `expression.ScalarFuncs2Exprs(funcs)`.
@@ -221,6 +217,9 @@ pub struct OnConditionSplit {
     pub right: Vec<Expression>,
     /// Go `otherCond`.
     pub other: Vec<Expression>,
+    /// What Go's `pushDownConstExpr` appends to the join's own conditions of
+    /// the null-supplying side while it classifies.
+    pub join: Vec<Expression>,
 }
 
 /// Go `planCanResolveUsedCol` (`logical_join.go:1232`): whether `plan` can
@@ -592,31 +591,6 @@ impl LogicalJoin {
         self.append_join_conds(split);
     }
 
-    /// Go `LogicalJoin.ExtractOnCondition(conditions, leftSchema, rightSchema,
-    /// deriveLeft, deriveRight)` (`logical_join.go:1448`).
-    ///
-    /// The classification, in the source's order:
-    /// 1. an `=` rewritten from `IN (subq)` goes to `other`, so the join stays
-    ///    "empty aware" — see the source comment and TiDB PR #9051;
-    /// 2. a `col op col` spanning the two children becomes an EQUAL condition
-    ///    when the operator is `=` or `<=>`, and derives a not-null filter on
-    ///    each side that `deriveLeft`/`deriveRight` asks for and that the
-    ///    predicate rejects nulls on;
-    /// 3. a condition with NO columns is routed by
-    ///    [`Self::push_down_const_expr`], unless it has mutable effects;
-    /// 4. a condition whose columns all come from one side goes to that side;
-    /// 5. anything else goes to `other`, optionally relaxed to a per-side
-    ///    superset through `DeriveRelaxedFiltersFromDNF`.
-    ///
-    /// # Narrowing
-    ///
-    /// Go rebuilds the equal condition with
-    /// `expression.NewFunctionInternal(ctx, name, TypeTiny, arg0, arg1)` so the
-    /// left argument is always the LEFT child's column. That rebuild is done
-    /// through `opts.builder`; if the builder refuses, the original condition
-    /// is classified into `other` rather than dropped.
-    #[must_use]
-    #[allow(clippy::too_many_lines)]
     /// Go `DeriveOtherConditions` (`logical_join.go:2164`): scan the join's
     /// OWN `OtherConditions` -- the ON-clause leftovers that build time
     /// classified with the derive flags off -- and derive per-child pushed
@@ -665,10 +639,49 @@ impl LogicalJoin {
         (left_cond, right_cond)
     }
 
-    /// Go `LogicalJoin.ExtractOnCondition`: splits `conditions` into equal,
-    /// left, right and other conditions over the two children's schemas.
+    /// Go `LogicalJoin.ExtractOnCondition(conditions, leftSchema, rightSchema,
+    /// deriveLeft, deriveRight)` (`logical_join.go:1448`).
+    ///
+    /// The classification, in the source's order:
+    /// 1. an `=` rewritten from `IN (subq)` goes to `other`, so the join stays
+    ///    "empty aware" — see the source comment and TiDB PR #9051;
+    /// 2. a `col op col` spanning the two children becomes an EQUAL condition
+    ///    when the operator is `=` or `<=>`, and derives a not-null filter on
+    ///    each side that `deriveLeft`/`deriveRight` asks for and that the
+    ///    predicate rejects nulls on;
+    /// 3. a condition with NO columns is routed by
+    ///    [`Self::push_down_const_expr`], unless it has mutable effects;
+    /// 4. a condition whose columns all come from one side goes to that side;
+    /// 5. anything else goes to `other`, optionally relaxed to a per-side
+    ///    superset through `DeriveRelaxedFiltersFromDNF`.
+    ///
+    /// # Narrowing
+    ///
+    /// Go rebuilds the equal condition with
+    /// `expression.NewFunctionInternal(ctx, name, TypeTiny, arg0, arg1)` so the
+    /// left argument is always the LEFT child's column. That rebuild is done
+    /// through `opts.builder`; if the builder refuses, the original condition
+    /// is classified into `other` rather than dropped.
     pub fn extract_on_condition(
         &mut self,
+        conditions: &[Expression],
+        left_schema: &Schema,
+        right_schema: &Schema,
+        derive_left: bool,
+        derive_right: bool,
+        opts: &SubstituteOptions<'_>,
+    ) -> OnConditionSplit {
+        let mut split = self.split_on_condition(conditions, left_schema, right_schema, derive_left, derive_right, opts);
+        match self.join_type {
+            LogicalJoinType::RightOuter => self.left_conditions.append(&mut split.join),
+            _ => self.right_conditions.append(&mut split.join),
+        }
+        split
+    }
+
+    /// [`Self::extract_on_condition`] without its effect on the join.
+    fn split_on_condition(
+        &self,
         conditions: &[Expression],
         left_schema: &Schema,
         right_schema: &Schema,
@@ -735,12 +748,7 @@ impl LogicalJoin {
                     split.other.push(expr.clone());
                     continue;
                 }
-                self.push_down_const_expr(
-                    expr,
-                    &mut split.left,
-                    &mut split.right,
-                    derive_left || derive_right,
-                );
+                self.push_down_const_expr(expr, &mut split, derive_left || derive_right);
                 continue;
             }
             if is_mutable_effects_expr(expr) {
@@ -771,54 +779,42 @@ impl LogicalJoin {
     }
 
     /// Go `LogicalJoin.pushDownConstExpr(expr, leftCond, rightCond,
-    /// filterCond)` (`logical_join.go:1555`).
+    /// filterCond)`.
     ///
-    /// A column-free condition from a FILTER (`filter_cond`) may go to the
+    /// A column-free condition from a filter (`filter_cond`) may go to the
     /// preserved side; one from the `ON` clause may only go to the side that
-    /// nulls can be manufactured for. The two writes into
-    /// `self.right_conditions` / `self.left_conditions` are Go's, and they are
-    /// what lets the condition keep travelling downward later.
-    pub fn push_down_const_expr(
-        &mut self,
-        expr: &Expression,
-        left_cond: &mut Vec<Expression>,
-        right_cond: &mut Vec<Expression>,
-        filter_cond: bool,
-    ) {
+    /// nulls can be manufactured for. A filter of an outer join is kept in the
+    /// join's own conditions as well, which lets it travel to the other child
+    /// later.
+    pub fn push_down_const_expr(&self, expr: &Expression, split: &mut OnConditionSplit, filter_cond: bool) {
         match self.join_type {
             LogicalJoinType::LeftOuter
             | LogicalJoinType::LeftOuterSemi
             | LogicalJoinType::AntiLeftOuterSemi => {
                 if filter_cond {
-                    left_cond.push(expr.clone());
-                    self.right_conditions.push(expr.clone());
+                    split.left.push(expr.clone());
+                    split.join.push(expr.clone());
                 } else {
-                    right_cond.push(expr.clone());
+                    split.right.push(expr.clone());
                 }
             }
             LogicalJoinType::RightOuter => {
                 if filter_cond {
-                    right_cond.push(expr.clone());
-                    self.left_conditions.push(expr.clone());
+                    split.right.push(expr.clone());
+                    split.join.push(expr.clone());
                 } else {
-                    left_cond.push(expr.clone());
+                    split.left.push(expr.clone());
                 }
             }
-            LogicalJoinType::Semi | LogicalJoinType::Inner => {
-                left_cond.push(expr.clone());
-                right_cond.push(expr.clone());
+            LogicalJoinType::FullOuter | LogicalJoinType::Semi | LogicalJoinType::Inner => {
+                split.left.push(expr.clone());
+                split.right.push(expr.clone());
             }
             LogicalJoinType::AntiSemi => {
                 if filter_cond {
-                    left_cond.push(expr.clone());
+                    split.left.push(expr.clone());
                 }
-                right_cond.push(expr.clone());
-            }
-            // Go master: "Keep constant predicates as join filters on both
-            // sides."
-            LogicalJoinType::FullOuter => {
-                left_cond.push(expr.clone());
-                right_cond.push(expr.clone());
+                split.right.push(expr.clone());
             }
         }
     }
@@ -879,211 +875,118 @@ impl LogicalJoin {
         }
     }
 
-    /// Go `LogicalJoin.PredicatePushDown(predicates)`'s LOCAL half
-    /// (`logical_join.go:171`): the whole per-join-type attribution, without
-    /// the recursion into the children.
+    /// Go `LogicalJoin.PredicatePushDown(predicates)` up to the calls into the
+    /// children: which conditions become `EqualConditions` and
+    /// `OtherConditions`, which travel to each child, and which stay above.
     ///
-    /// `simplify` is `ruleutil.ApplyPredicateSimplification` /
-    /// `ApplyPredicateSimplificationForJoin`, injected because it is a
-    /// function POINTER in Go too — `rule/util/misc.go:214`, filled in by
-    /// `rule/rule_init.go`'s `init()` to break a package cycle.
+    /// `own_schema` is Go's `p.Schema()`, which a table dual inherits;
+    /// `child_schemas` are the two children's.
     ///
-    /// # What is ported
+    /// # Errors
     ///
-    /// The per-`JoinType` attribution, which is the rule: which conditions
-    /// become `EqualConditions`/`OtherConditions`, which travel to the left
-    /// child, which to the right, and which stay above the join (`ret`). For
-    /// the inner/semi case that is Go's full body: every bucket plus the
-    /// incoming predicates are gathered into one `tempCond`, DNF filters are
-    /// extracted, the whole set is simplified, and the result is re-split with
-    /// `deriveLeft` and `deriveRight` both set — so an `IS NOT NULL` derived
-    /// from an equality on one side becomes a filter on the other. That
-    /// attribution is the part the `tidb-executor` driver's
-    /// `predicate_push_down` prototype carried, and it is folded in here.
-    ///
-    /// # Narrowings, by exact blocking Go symbol
-    ///
-    /// * `DeriveOtherConditions(p, leftSchema, rightSchema, deriveLeft,
-    ///   deriveRight)` (`logical_join.go:1247`), which manufactures the
-    ///   `IS NOT NULL` filters an OUTER join may push to its inner side.
-    /// * `p.updateEQCond()` (`logical_join.go:920`) and `p.SemiJoinRewrite()`,
-    ///   which run after the children have been pushed into.
-    ///
-    /// Every one of those only ever pushes MORE down or narrows a join type
-    /// further, so omitting them leaves conditions higher in the tree than Go
-    /// would — never lower.
-    #[must_use]
-    pub fn predicate_push_down_local(
+    /// The table dual that replaces the join when a condition is constant
+    /// false or NULL (`Conds2TableDual`).
+    pub(crate) fn predicate_push_down(
         &mut self,
+        ctx: &super::plan_context::RuleContext<'_>,
         predicates: Vec<Expression>,
-        left_schema: &Schema,
-        right_schema: &Schema,
+        own_schema: &Schema,
+        child_schemas: &[std::sync::Arc<Schema>],
         all_join_leaf: &[std::sync::Arc<Schema>],
-        opts: &SubstituteOptions<'_>,
-        simplify: impl Fn(
-            Vec<Expression>,
-            bool,
-            Option<&dyn Fn(&Expression) -> bool>,
-        ) -> Vec<Expression>,
-        propagate_outer: impl Fn(
-            Vec<Expression>,
-            Vec<Expression>,
-            &Schema,
-            &Schema,
-            bool,
-            Option<&dyn Fn(&Expression) -> bool>,
-        ) -> (Vec<Expression>, Vec<Expression>),
-        propagate: impl Fn(Vec<Expression>) -> Vec<Expression>,
-    ) -> JoinPredicatePushDown {
-        let classifier = self.clone();
-        // Go's leading `switch p.JoinType`: for everything but the semi/inner
-        // and outer-semi families, `OtherConditions` is simplified in place so
-        // an obvious logical constant cannot hide a join key.
-        match self.join_type {
-            LogicalJoinType::AntiLeftOuterSemi
-            | LogicalJoinType::LeftOuterSemi
-            | LogicalJoinType::AntiSemi
-            | LogicalJoinType::Semi
-            | LogicalJoinType::Inner => {}
-            LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter | LogicalJoinType::FullOuter => {
-                let other = std::mem::take(&mut self.other_conditions);
-                self.other_conditions = simplify(other, false, None);
-            }
+    ) -> Result<JoinPredicatePushDown, LogicalPlan> {
+        let opts = &SubstituteOptions::new(ctx.builder);
+        let (left_schema, right_schema) = (&*child_schemas[0], &*child_schemas[1]);
+        let query_block_offset = self.base.base.query_block_offset();
+        // Go `ruleutil.ApplyPredicateSimplificationForJoin`.
+        let simplify = |predicates, propagate_constant, valid: Option<&dyn Fn(&Expression) -> bool>| {
+            super::plan_context::apply_predicate_simplification_for_join(
+                ctx,
+                predicates,
+                left_schema,
+                right_schema,
+                propagate_constant,
+                valid,
+            )
+        };
+        let reject_dual = |conds: &[Expression]| {
+            super::plan_context::conds_to_table_dual(ctx, conds, Some(own_schema), query_block_offset)
+                .map_or(Ok(()), Err)
+        };
+        // Go `isVaildConstantPropagationExpression`: whether to derive, then
+        // whether the left and the right child take a pushed condition.
+        let valid = |join: &Self, expr: &Expression, derive, left, right| {
+            join.is_valid_constant_propagation_expression(
+                expr,
+                left_schema,
+                right_schema,
+                all_join_leaf,
+                derive,
+                left,
+                right,
+                opts,
+            )
+        };
+        // Everything but the semi, inner and outer-semi families simplifies
+        // `OtherConditions` in place, so an obvious logical constant cannot
+        // hide a join key.
+        if matches!(
+            self.join_type,
+            LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter | LogicalJoinType::FullOuter
+        ) {
+            let other = std::mem::take(&mut self.other_conditions);
+            self.other_conditions = super::plan_context::apply_predicate_simplification(ctx, other, false, None);
         }
-
-        // Go runs `simplifyOuterJoin` before attributing any condition, so a
-        // WHERE predicate that null-rejects the inner side converts the join
-        // and is then attributed by the INNER arm below.
         Self::simplify_outer_join(self, &predicates, left_schema, right_schema, opts.builder);
         let mut result = JoinPredicatePushDown::default();
         match self.join_type {
             LogicalJoinType::LeftOuter
             | LogicalJoinType::LeftOuterSemi
             | LogicalJoinType::AntiLeftOuterSemi => {
-                let null_sensitive = self.join_type != LogicalJoinType::LeftOuter;
-                let valid = |expr: &Expression| {
-                    classifier.is_valid_constant_propagation_expression(
-                        expr,
-                        left_schema,
-                        right_schema,
-                        all_join_leaf,
-                        false,
-                        false,
-                        false,
-                        true,
-                        opts,
-                    )
-                };
-                let (join_conditions, predicates) = propagate_outer(
-                    self.take_all_conditions(),
-                    predicates,
-                    left_schema,
-                    right_schema,
-                    null_sensitive,
-                    Some(&valid),
-                );
-                self.attach_on_conds(&join_conditions, left_schema, right_schema, opts);
+                let predicates =
+                    self.outer_join_prop_const(ctx, predicates, left_schema, right_schema, opts, |join, expr| {
+                        valid(join, expr, false, false, true)
+                    });
                 let predicates = simplify(predicates, false, None);
-                if !predicates.is_empty() {
-                    result.dual_conditions = Some(predicates.clone());
-                }
+                reject_dual(&predicates)?;
                 let predicates = extract_filters_from_dn_fs(predicates);
-                // Only the LEFT where-condition may be derived: a filter on the
-                // null-supplying side would change which rows are preserved.
-                let split = self.extract_on_condition(
-                    &predicates,
-                    left_schema,
-                    right_schema,
-                    true,
-                    false,
-                    opts,
-                );
-                // Go `DeriveOtherConditions(p, left, right, false, true)`:
-                // the ON clause's own non-equality conditions still yield the
-                // null-supplying side's relaxed and not-null filters.
+                // Only the left where-condition is derived, because the right
+                // one cannot be pushed down.
+                let split = self.extract_on_condition(&predicates, left_schema, right_schema, true, false, opts);
                 let (_, derived_right) =
                     self.derive_other_conditions(left_schema, right_schema, false, true, opts);
-                let mut right_cond = std::mem::take(&mut self.right_conditions);
-                right_cond.extend(derived_right);
                 result.left_cond = split.left;
-                result.right_cond = right_cond;
+                result.right_cond = std::mem::take(&mut self.right_conditions);
+                result.right_cond.extend(derived_right);
                 result.ret = scalar_funcs_to_exprs(&split.equal);
                 result.ret.extend(split.other);
                 result.ret.extend(split.right);
             }
             LogicalJoinType::RightOuter => {
-                let valid = |expr: &Expression| {
-                    classifier.is_valid_constant_propagation_expression(
-                        expr,
-                        left_schema,
-                        right_schema,
-                        all_join_leaf,
-                        false,
-                        false,
-                        true,
-                        false,
-                        opts,
-                    )
-                };
-                let predicates = simplify(predicates, true, Some(&valid));
-                let (join_conditions, predicates) = propagate_outer(
-                    self.take_all_conditions(),
-                    predicates,
-                    right_schema,
-                    left_schema,
-                    false,
-                    Some(&valid),
-                );
-                self.attach_on_conds(&join_conditions, left_schema, right_schema, opts);
-                if !predicates.is_empty() {
-                    result.dual_conditions = Some(predicates.clone());
-                }
+                let predicates = simplify(predicates, true, None);
+                let predicates =
+                    self.outer_join_prop_const(ctx, predicates, left_schema, right_schema, opts, |join, expr| {
+                        valid(join, expr, false, true, false)
+                    });
+                reject_dual(&predicates)?;
                 let predicates = extract_filters_from_dn_fs(predicates);
-                let split = self.extract_on_condition(
-                    &predicates,
-                    left_schema,
-                    right_schema,
-                    false,
-                    true,
-                    opts,
-                );
-                // Go `DeriveOtherConditions(p, left, right, true, false)`: the
-                // ON clause's own non-equality conditions still yield the
-                // null-supplying (left) side's relaxed and not-null filters.
+                let split = self.extract_on_condition(&predicates, left_schema, right_schema, false, true, opts);
                 let (derived_left, _) =
                     self.derive_other_conditions(left_schema, right_schema, true, false, opts);
-                let mut left_cond = std::mem::take(&mut self.left_conditions);
-                left_cond.extend(derived_left);
                 result.right_cond = split.right;
-                result.left_cond = left_cond;
+                result.left_cond = std::mem::take(&mut self.left_conditions);
+                result.left_cond.extend(derived_left);
                 result.ret = scalar_funcs_to_exprs(&split.equal);
                 result.ret.extend(split.other);
                 result.ret.extend(split.left);
             }
-            // Go master: "Both children are preserved sides for full outer
-            // join. Keep filters above the join and avoid turning one-side ON
-            // conditions into child selections."
+            // Both children are preserved sides: the filters stay above the
+            // join, and a one-side ON condition is no child selection.
             LogicalJoinType::FullOuter => {
-                let predicates = propagate(extract_filters_from_dn_fs(predicates));
-                if !predicates.is_empty() {
-                    result.dual_conditions = Some(predicates.clone());
-                }
+                let predicates = propagate_constant(ctx, extract_filters_from_dn_fs(predicates), None);
+                reject_dual(&predicates)?;
                 result.ret = predicates;
             }
             LogicalJoinType::Semi | LogicalJoinType::Inner => {
-                let valid = |expr: &Expression| {
-                    classifier.is_valid_constant_propagation_expression(
-                        expr,
-                        left_schema,
-                        right_schema,
-                        all_join_leaf,
-                        true,
-                        true,
-                        true,
-                        true,
-                        opts,
-                    )
-                };
                 let mut temp_cond = Vec::with_capacity(
                     self.left_conditions.len()
                         + self.right_conditions.len()
@@ -1096,18 +999,13 @@ impl LogicalJoin {
                 temp_cond.extend(scalar_funcs_to_exprs(&self.equal_conditions));
                 temp_cond.extend(self.other_conditions.iter().cloned());
                 temp_cond.extend(predicates);
-                let temp_cond = simplify(extract_filters_from_dn_fs(temp_cond), true, Some(&valid));
-                if !temp_cond.is_empty() {
-                    result.dual_conditions = Some(temp_cond.clone());
-                }
-                let split = self.extract_on_condition(
-                    &temp_cond,
-                    left_schema,
-                    right_schema,
+                let temp_cond = simplify(
+                    extract_filters_from_dn_fs(temp_cond),
                     true,
-                    true,
-                    opts,
+                    Some(&|expr| valid(self, expr, true, true, true)),
                 );
+                reject_dual(&temp_cond)?;
+                let split = self.extract_on_condition(&temp_cond, left_schema, right_schema, true, true, opts);
                 self.left_conditions = Vec::new();
                 self.right_conditions = Vec::new();
                 self.equal_conditions = split.equal;
@@ -1116,46 +1014,18 @@ impl LogicalJoin {
                 result.right_cond = split.right;
             }
             LogicalJoinType::AntiSemi => {
-                let valid = |expr: &Expression| {
-                    classifier.is_valid_constant_propagation_expression(
-                        expr,
-                        left_schema,
-                        right_schema,
-                        all_join_leaf,
-                        false,
-                        false,
-                        false,
-                        true,
-                        opts,
-                    )
-                };
-                let (join_conditions, predicates) = propagate_outer(
-                    self.take_all_conditions(),
-                    predicates,
-                    left_schema,
-                    right_schema,
-                    true,
-                    Some(&valid),
-                );
-                self.attach_on_conds(&join_conditions, left_schema, right_schema, opts);
-                let predicates = simplify(predicates, true, Some(&valid));
-                if !predicates.is_empty() {
-                    result.dual_conditions = Some(predicates.clone());
-                }
-                let split = self.extract_on_condition(
-                    &predicates,
-                    left_schema,
-                    right_schema,
-                    true,
-                    true,
-                    opts,
-                );
-                // Go: do NOT derive `is not null` for an anti join; see the
-                // three counterexamples at `logical_join.go:273`.
+                let predicates =
+                    self.outer_join_prop_const(ctx, predicates, left_schema, right_schema, opts, |join, expr| {
+                        valid(join, expr, false, false, true)
+                    });
+                let predicates = simplify(predicates, true, Some(&|expr| valid(self, expr, true, true, true)));
+                reject_dual(&predicates)?;
+                // `is not null` is not derived for an anti join: `t1.a not in
+                // (select b from t2)` implies neither side's.
+                let split = self.extract_on_condition(&predicates, left_schema, right_schema, true, true, opts);
                 result.left_cond = split.left;
-                let mut right_cond = std::mem::take(&mut self.right_conditions);
-                right_cond.extend(split.right);
-                result.right_cond = right_cond;
+                result.right_cond = std::mem::take(&mut self.right_conditions);
+                result.right_cond.extend(split.right);
             }
         }
         result.left_cond = remove_dup_exprs(result.left_cond);
@@ -1164,7 +1034,7 @@ impl LogicalJoin {
             tidb_planner_core_constraint::delete_true_exprs_by_schema(left_schema, result.left_cond);
         result.right_cond =
             tidb_planner_core_constraint::delete_true_exprs_by_schema(right_schema, result.right_cond);
-        result
+        Ok(result)
     }
 
     /// Go master `simplifyFullOuterJoin`: a predicate null-rejecting the
@@ -1202,22 +1072,58 @@ impl LogicalJoin {
         LogicalJoinType::FullOuter
     }
 
-    fn take_all_conditions(&mut self) -> Vec<Expression> {
-        let mut conditions = Vec::with_capacity(
+    /// Go `LogicalJoin.outerJoinPropConst(predicates, vaildExprFunc)`:
+    /// propagates the constants of the ON clause and of the filters together,
+    /// and classifies the ON clause again.
+    fn outer_join_prop_const(
+        &mut self,
+        ctx: &super::plan_context::RuleContext<'_>,
+        predicates: Vec<Expression>,
+        left_schema: &Schema,
+        right_schema: &Schema,
+        opts: &SubstituteOptions<'_>,
+        valid: impl Fn(&Self, &Expression) -> bool,
+    ) -> Vec<Expression> {
+        let mut join_conds = Vec::with_capacity(
             self.equal_conditions.len()
                 + self.left_conditions.len()
                 + self.right_conditions.len()
                 + self.other_conditions.len(),
         );
-        conditions.extend(scalar_funcs_to_exprs(&std::mem::take(
-            &mut self.equal_conditions,
-        )));
-        conditions.append(&mut self.left_conditions);
-        conditions.append(&mut self.right_conditions);
-        conditions.append(&mut self.other_conditions);
-        conditions
+        join_conds.extend(scalar_funcs_to_exprs(&std::mem::take(&mut self.equal_conditions)));
+        join_conds.append(&mut self.left_conditions);
+        join_conds.append(&mut self.right_conditions);
+        join_conds.append(&mut self.other_conditions);
+        let (outer_schema, inner_schema) = match self.join_type {
+            LogicalJoinType::RightOuter => (right_schema, left_schema),
+            _ => (left_schema, right_schema),
+        };
+        let null_sensitive = matches!(
+            self.join_type,
+            LogicalJoinType::AntiLeftOuterSemi | LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiSemi
+        );
+        let outcome = tidb_expr::constant_propagation::prop_const_for_outer_join(
+            ctx.builder,
+            ctx.use_plan_cache,
+            join_conds,
+            predicates,
+            outer_schema,
+            inner_schema,
+            ctx.always_keep_join_key,
+            null_sensitive,
+            Some(&|expr: &Expression| valid(self, expr)),
+        );
+        if let (Some(marker), Some(reason)) = (ctx.plan_cache_marker, outcome.skip_plan_cache_reason) {
+            marker.set_skip_plan_cache(reason);
+        }
+        self.attach_on_conds(&outcome.join_conditions, left_schema, right_schema, opts);
+        outcome.filter_conditions
     }
 
+    /// Go `LogicalJoin.isVaildConstantPropagationExpression`: whether a
+    /// condition that constant propagation created is worth keeping, which is
+    /// when a child can filter by it. `derive` is Go's `deriveLeft` and
+    /// `deriveRight`, which its callers set alike.
     #[allow(clippy::too_many_arguments)]
     fn is_valid_constant_propagation_expression(
         &self,
@@ -1225,21 +1131,13 @@ impl LogicalJoin {
         left_schema: &Schema,
         right_schema: &Schema,
         all_join_leaf: &[std::sync::Arc<Schema>],
-        derive_left: bool,
-        derive_right: bool,
+        derive: bool,
         can_left_push_down: bool,
         can_right_push_down: bool,
         opts: &SubstituteOptions<'_>,
     ) -> bool {
-        let mut classifier = self.clone();
-        let split = classifier.extract_on_condition(
-            std::slice::from_ref(condition),
-            left_schema,
-            right_schema,
-            derive_left,
-            derive_right,
-            opts,
-        );
+        let split =
+            self.split_on_condition(std::slice::from_ref(condition), left_schema, right_schema, derive, derive, opts);
         if !split.other.is_empty() {
             return false;
         }
@@ -1991,33 +1889,4 @@ fn outcome_conditions(
         marker.set_skip_plan_cache(reason);
     }
     outcome.conditions
-}
-
-/// Go `LogicalJoin.outerJoinPropConst`'s `expression.PropConstForOuterJoin`
-/// call, with its statement side effect.
-#[must_use]
-pub fn propagate_constant_for_outer_join(
-    ctx: &super::plan_context::RuleContext<'_>,
-    join_conditions: Vec<Expression>,
-    filter_conditions: Vec<Expression>,
-    outer_schema: &Schema,
-    inner_schema: &Schema,
-    null_sensitive: bool,
-    valid: Option<&dyn Fn(&Expression) -> bool>,
-) -> (Vec<Expression>, Vec<Expression>) {
-    let outcome = tidb_expr::constant_propagation::prop_const_for_outer_join(
-        ctx.builder,
-        ctx.use_plan_cache,
-        join_conditions,
-        filter_conditions,
-        outer_schema,
-        inner_schema,
-        ctx.always_keep_join_key,
-        null_sensitive,
-        valid,
-    );
-    if let (Some(marker), Some(reason)) = (ctx.plan_cache_marker, outcome.skip_plan_cache_reason) {
-        marker.set_skip_plan_cache(reason);
-    }
-    (outcome.join_conditions, outcome.filter_conditions)
 }

@@ -39,13 +39,11 @@ use tidb_expr::expr_util::predicates::is_mutable_effects_expr;
 use tidb_expr::expr_util::substitute::{SubstituteOptions, column_substitute};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_expr::simple_expr::{compose_cnf_condition, column_refs};
+use tidb_expr::simple_expr::column_refs;
 
-use tidb_planner_cardinality::join::{
-    FullJoinRowCountInput, estimate_full_join_row_count,
-};
 use tidb_planner_core_base::ColumnIdAllocator;
 use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_cardinality::join::estimate_full_join_row_count;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_property::stats_info::StatsInfo;
 
@@ -53,7 +51,7 @@ use super::fold::{Descend, OwnedRewrite, RewriteFailure, fold_owned};
 use super::plan_context::{RuleContext, add_selection, apply_predicate_simplification, conds_to_table_dual};
 use super::schema_producer;
 use super::{
-    BaseLogicalPlan, LogicalExpand, LogicalLimit, LogicalMaxOneRow, LogicalPlan, LogicalProjection,
+    BaseLogicalPlan, LogicalLimit, LogicalMaxOneRow, LogicalPlan, LogicalProjection,
     LogicalSort, LogicalTableDual, LogicalTopN, LogicalUnionAll, LogicalUnionScan,
 };
 
@@ -624,7 +622,6 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
         let schemas = child_schemas(node);
         let own_schema = effective_schema(node);
         let names = node.base().base.output_names_shared().cloned().unwrap_or_default();
-        let query_block_offset = node.base().base.query_block_offset();
         match node {
             // Go `LogicalSelection.PredicatePushDown` (`logical_selection.go:96`).
             LogicalPlan::Selection(op) => {
@@ -634,7 +631,11 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                     super::LogicalSelection::split_set_get_var_func(&op.conditions);
                 self.stash.push(PendingPredicates::Selection(cannot_push));
                 let mut down = can_push;
-                down.extend(predicates);
+                down.extend(tidb_planner_core_constraint::delete_true_exprs(
+                    self.ctx.use_plan_cache,
+                    self.ctx.eval_context,
+                    predicates,
+                ));
                 Descend::Children(crate::fold::Downs::from_iter([down]))
             }
             // Go `LogicalProjection.PredicatePushDown` (`logical_projection.go:82`).
@@ -655,112 +656,24 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                 self.stash.push(PendingPredicates::AttachBelow(cannot_push));
                 Descend::Children(crate::fold::Downs::from_iter([can_push]))
             }
-            // Go `LogicalJoin.PredicatePushDown` (`logical_join.go:171`).
-            LogicalPlan::Join(op) => {
-                let opts = SubstituteOptions::new(self.ctx.builder);
-                let all_join_leaf: Vec<_> =
-                    op.base.children().iter().flat_map(all_join_leaf_schemas).collect();
-                let left_schema = schemas.first().unwrap_or(&own_schema);
-                let right_schema = schemas.get(1).unwrap_or(&own_schema);
-                let split = op.predicate_push_down_local(
-                    predicates,
-                    left_schema,
-                    right_schema,
-                    &all_join_leaf,
-                    &opts,
-                    |conds, propagate_constant, valid| {
-                        super::plan_context::apply_predicate_simplification_for_join(
-                            self.ctx,
-                            conds,
-                            left_schema,
-                            right_schema,
-                            propagate_constant,
-                            valid,
-                        )
-                    },
-                    |join_conditions,
-                     filter_conditions,
-                     outer_schema,
-                     inner_schema,
-                     null_sensitive,
-                     valid| {
-                        super::join::propagate_constant_for_outer_join(
-                            self.ctx,
-                            join_conditions,
-                            filter_conditions,
-                            outer_schema,
-                            inner_schema,
-                            null_sensitive,
-                            valid,
-                        )
-                    },
-                    |conditions| super::join::propagate_constant(self.ctx, conditions, None),
-                );
-                if let Some(conds) = &split.dual_conditions {
-                    if let Some(dual) =
-                        conds_to_table_dual(self.ctx, conds, Some(&own_schema), query_block_offset)
-                    {
+            // `LogicalApply` embeds `LogicalJoin`, whose method it inherits.
+            LogicalPlan::Join(_) | LogicalPlan::Apply(_) => {
+                let all_join_leaf: Vec<_> = node.children().iter().flat_map(all_join_leaf_schemas).collect();
+                let join = match node {
+                    LogicalPlan::Join(op) => &mut **op,
+                    LogicalPlan::Apply(op) => &mut op.join,
+                    _ => unreachable!("the arm admits only the two joins"),
+                };
+                match join.predicate_push_down(self.ctx, predicates, &own_schema, &schemas, &all_join_leaf) {
+                    Ok(split) => {
+                        self.stash.push(PendingPredicates::AddSelection(split.ret));
+                        Descend::Children(crate::fold::Downs::from_iter([split.left_cond, split.right_cond]))
+                    }
+                    Err(dual) => {
                         *node = dual;
-                        return Descend::Stop(Vec::new());
+                        Descend::Stop(Vec::new())
                     }
                 }
-                self.stash.push(PendingPredicates::AddSelection(split.ret));
-                Descend::Children(crate::fold::Downs::from_iter([split.left_cond, split.right_cond]))
-            }
-            // Go method promotion: `LogicalApply` embeds `LogicalJoin`, so
-            // `LogicalJoin.PredicatePushDown` wins over the embedded
-            // `BaseLogicalPlan` method even though logical_apply.go does not
-            // spell out another override.
-            LogicalPlan::Apply(op) => {
-                let opts = SubstituteOptions::new(self.ctx.builder);
-                let all_join_leaf: Vec<_> =
-                    op.join.base.children().iter().flat_map(all_join_leaf_schemas).collect();
-                let left_schema = schemas.first().unwrap_or(&own_schema);
-                let right_schema = schemas.get(1).unwrap_or(&own_schema);
-                let split = op.join.predicate_push_down_local(
-                    predicates,
-                    left_schema,
-                    right_schema,
-                    &all_join_leaf,
-                    &opts,
-                    |conds, propagate_constant, valid| {
-                        super::plan_context::apply_predicate_simplification_for_join(
-                            self.ctx,
-                            conds,
-                            left_schema,
-                            right_schema,
-                            propagate_constant,
-                            valid,
-                        )
-                    },
-                    |join_conditions,
-                     filter_conditions,
-                     outer_schema,
-                     inner_schema,
-                     null_sensitive,
-                     valid| {
-                        super::join::propagate_constant_for_outer_join(
-                            self.ctx,
-                            join_conditions,
-                            filter_conditions,
-                            outer_schema,
-                            inner_schema,
-                            null_sensitive,
-                            valid,
-                        )
-                    },
-                    |conditions| super::join::propagate_constant(self.ctx, conditions, None),
-                );
-                if let Some(conds) = &split.dual_conditions {
-                    if let Some(dual) =
-                        conds_to_table_dual(self.ctx, conds, Some(&own_schema), query_block_offset)
-                    {
-                        *node = dual;
-                        return Descend::Stop(Vec::new());
-                    }
-                }
-                self.stash.push(PendingPredicates::AddSelection(split.ret));
-                Descend::Children(crate::fold::Downs::from_iter([split.left_cond, split.right_cond]))
             }
             // Go `LogicalAggregation.PredicatePushDown`
             // (`logical_aggregation.go:113`).
@@ -834,42 +747,13 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                 }
                 Descend::Children(downs)
             }
-            // Go `DataSource.PredicatePushDown` (`logical_datasource.go:185`).
-            //
-            // Go first simplifies the predicates, records ALL of them in
-            // `AllConds`, and checks `Conds2TableDual` over that list BEFORE
-            // splitting with
-            // `expression.PushDownExprs(pushDownCtx, predicates, kv.UnSpecified)`.
-            // The dual check has to come first: a constant-NULL comparison such
-            // as `gt(cast(col), NULL)` is pushable, so checking only the
-            // leftover would let it reach the scan instead of collapsing the
-            // source to an empty `TableDual`.
-            //
-            // Admission uses the published statement policy before ranges and
-            // statistics are derived for any datasource candidate.
-            LogicalPlan::DataSource(op) => {
-                let predicates = apply_predicate_simplification(self.ctx, predicates, true, None);
-                // Go adds the `tidb_shard()` prefix for shard indexes here.
-                let predicates = op.add_prefix_4_shard_indexes(
-                    self.ctx.eval_context,
-                    predicates,
-                    self.ctx.estimator_options.regard_null_as_point,
-                );
-                if let Some(dual) = conds_to_table_dual(
-                    self.ctx,
-                    &predicates,
-                    Some(&own_schema),
-                    query_block_offset,
-                ) {
+            LogicalPlan::DataSource(op) => Descend::Stop(match op.predicate_push_down(self.ctx, predicates, &own_schema) {
+                Ok(remained) => remained,
+                Err(dual) => {
                     *node = dual;
-                    return Descend::Stop(Vec::new());
+                    Vec::new()
                 }
-                Descend::Stop(op.predicate_push_down_local(
-                    predicates,
-                    &self.ctx.expr_pushdown_blacklist,
-                    self.ctx.in_explain_stmt.then_some(self.ctx.eval_context),
-                ))
-            }
+            }),
             // Go `LogicalTableDual.PredicatePushDown`
             // (`logical_table_dual.go:73`).
             LogicalPlan::TableDual(_) => {
@@ -886,63 +770,8 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
             LogicalPlan::Show(op) => {
                 Descend::Stop(op.predicate_push_down(&own_schema, &names, predicates))
             }
-            // Go `LogicalCTE.PredicatePushDown` (`logical_cte.go:96`). The
-            // predicates still remain above this reference, while a resolved
-            // CNF copy is accumulated on the shared class so its seed can be
-            // optimized once against the DNF of every consumer.
             LogicalPlan::CTE(op) => {
-                use super::cte::CtePredicatePushDown;
-
-                // A storage-only CTE is a `LogicalSequence` producer, and Go's
-                // `LogicalSequence.PredicatePushDown` pushes into the last
-                // child only: Go never runs this body for it, so it records
-                // nothing on the shared class (the consumers' predicates
-                // alone shape the seed's Selection).
-                if op.only_used_as_storage {
-                    return Descend::Stop(predicates);
-                }
-                let decision = op.predicate_push_down(&predicates);
-                let mut seed_predicates: Option<Vec<Expression>> = None;
-                if let Some(class) = &op.cte {
-                    let mut class = class.write().unwrap();
-                    let recorded = match decision {
-                        CtePredicatePushDown::Unsupported => None,
-                        CtePredicatePushDown::RecordAlwaysTrue => {
-                            Some(Expression::Constant(Constant::new_one()))
-                        }
-                        CtePredicatePushDown::Record(predicates) => compose_cnf_condition(
-                            predicates
-                                .into_iter()
-                                .map(|predicate| {
-                                    tidb_planner_core_rule_util::resolve_expr_and_replace(
-                                        &predicate,
-                                        &class.column_map,
-                                    )
-                                })
-                                .collect(),
-                        ),
-                    };
-                    if let Some(recorded) = recorded {
-                        // The seed's subtree receives the translated copy: GO
-                        // pushes the consumer predicates THROUGH the CTE
-                        // boundary into the seed (q1's seed-scan Selection
-                        // with not(isnull(sr_store_sk)) at the seed's own row
-                        // count), while the predicates also remain above this
-                        // reference (q1's consumer-level Selections).
-                        seed_predicates = Some(vec![recorded.clone()]);
-                        class.push_down_predicates.push(recorded);
-                    }
-                }
-                // Go returns `predicates` unchanged in EVERY branch of
-                // `LogicalCTE.PredicatePushDown`: the predicates remain above
-                // the reference, and the copy recorded on the shared class is
-                // consumed later by `LogicalCTE.DeriveStats`, which attaches
-                // the DNF-extracted Selection above the seed and re-optimises
-                // it (planner_bridge `optimize_cte_class`). Descending here
-                // is impossible anyway: a reference node has no children, so
-                // the fold would resize the child predicates away and drop
-                // both the copy and the parent's Selection.
-                let _ = seed_predicates;
+                op.predicate_push_down(&predicates);
                 Descend::Stop(predicates)
             }
             // Go's base body: everything goes to `children[0]`, nothing comes
@@ -1241,9 +1070,7 @@ impl PruneColumns<'_, '_> {
             }
             // Go `LogicalExpand.PruneColumns` (`logical_expand.go:95`).
             LogicalPlan::Expand(op) => {
-                let widened = op.prune_columns_local(&parent_used_cols);
-                LogicalExpand::prune_schema(std::sync::Arc::make_mut(own_schema), &widened);
-                
+                let widened = op.prune_columns(std::sync::Arc::make_mut(own_schema), parent_used_cols);
                 self.stash.push(PendingColumns::Nothing);
                 Descend::Children(crate::fold::Downs::from_iter([widened]))
             }
@@ -1280,18 +1107,8 @@ impl PruneColumns<'_, '_> {
             // Go `LogicalMemTable.PruneColumns` (`logical_mem_table.go:80`).
             LogicalPlan::MemTable(op) => {
                 let pruned = op.prune_columns(std::sync::Arc::make_mut(own_schema), &parent_used_cols);
-                
-                // Go deletes the output name with each pruned column, which
-                // keeps the names aligned for the extractor's `findColumn`.
-                if !pruned.is_empty() {
-                    let mut names = node.base().base.output_names().to_vec();
-                    for position in pruned {
-                        if position < names.len() {
-                            names.remove(position);
-                        }
-                    }
-                    node.base_mut().base.set_output_names(names);
-                }
+                // The extractor's `findColumn` reads the names by position.
+                op.base.base.delete_output_names(&pruned);
                 Descend::Stop(())
             }
             // Go `LogicalTableDual.PruneColumns` (`logical_table_dual.go:80`).
@@ -2111,10 +1928,6 @@ pub fn split_cnf(predicates: &[Expression]) -> Vec<Expression> {
 ///   the two scans that means fabricating an estimate, so they refuse until
 ///   the access-path/selectivity machinery lands. Refusing is the safe
 ///   direction.
-/// * `LogicalCTE` refuses by construction: Go derives a CTE's stats by
-///   running `utilfuncp.DoOptimize` over the seed and reading the OPTIMIZED
-///   seed's physical plan (`logical_cte.go`), which no stats-only walk can
-///   reproduce honestly.
 /// * `SessionVars.TiDBOptJoinReorderThreshold` and
 ///   `SessionVars.RiskGroupNDVSkewRatio` arrive as parameters;
 ///   `DefTiDBOptJoinReorderThreshold` is `0`, which is what
@@ -2196,14 +2009,6 @@ struct DeriveStatsFold<'a> {
     /// where `RecursiveDeriveStats` hands down `ExtractColGroups` and
     /// passes each child's reload flag up.
     memo: bool,
-}
-
-/// What one `ascend` arm decided.
-enum StatsOutcome {
-    /// The operator's own override ran (or refused).
-    Done(Result<(StatsInfo, bool), PlanError>),
-    /// Go inherits `BaseLogicalPlan.DeriveStats`; run the enum's base body.
-    Base,
 }
 
 /// A refusal naming the unported Go symbol. Deriving THROUGH an operator
@@ -2289,308 +2094,136 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
             (None, _) => std::sync::Arc::default(),
         };
 
-        let outcome = match &mut node {
+        let result = match &mut node {
             // -- Overrides that exist in this port -------------------------
-            LogicalPlan::DataSource(op) => StatsOutcome::Done(
-                self.data_source_stats.derive_stats_4_data_source(
-                    op,
-                    &self_schema,
-                    &self.env,
+            LogicalPlan::DataSource(op) => self.data_source_stats.derive_stats_4_data_source(
+                op,
+                &self_schema,
+                &self.env,
                 ),
-            ),
-            LogicalPlan::Selection(op) => StatsOutcome::Done(
-                op.derive_stats_with_scale_ndv_skew_ratio(&child_stats, &reloads, self.env.scale_ndv_skew_ratio)
-                    .ok_or_else(|| stats_arity("LogicalSelection.DeriveStats")),
-            ),
-            LogicalPlan::Projection(op) => StatsOutcome::Done(
-                op.derive_stats_with_group_ndv_skew_ratio(
-                    &child_stats,
-                    &self_schema,
-                    &reloads,
-                    self.env.group_ndv_skew_ratio,
+            LogicalPlan::Selection(op) => op.derive_stats_with_scale_ndv_skew_ratio(&child_stats, &reloads, self.env.scale_ndv_skew_ratio)
+                .ok_or_else(|| stats_arity("LogicalSelection.DeriveStats")),
+            LogicalPlan::Projection(op) => op.derive_stats_with_group_ndv_skew_ratio(
+                &child_stats,
+                &self_schema,
+                &reloads,
+                self.env.group_ndv_skew_ratio,
                 )
                 .ok_or_else(|| stats_arity("LogicalProjection.DeriveStats")),
-            ),
-            LogicalPlan::Join(op) => {
-                // Go `logical_join.go` DeriveStats: EqualCondOutCnt is
-                // computed from the children BEFORE the per-join-type
-                // branches, with `is_cartesian = (0 == len(p.EqualConditions))`
-                // and nil NA-key slices.
-                match (child_stats.first(), child_stats.get(1)) {
-                    (Some(left), Some(right)) => {
-                        let (left_keys, right_keys, _, _) = op.get_join_keys();
-                        let input = FullJoinRowCountInput {
-                            left_row_count: left.row_count(),
-                            right_row_count: right.row_count(),
-                            is_cartesian: op.equal_conditions.is_empty(),
-                            left_join_keys: tidb_planner_cardinality::join::join_key_estimate(
-                                &left_keys,
-                                left,
-                                self.env.group_ndv_skew_ratio,
-                            ),
-                            right_join_keys: tidb_planner_cardinality::join::join_key_estimate(
-                                &right_keys,
-                                right,
-                                self.env.group_ndv_skew_ratio,
-                            ),
-                            // Go passes `nil, nil` for the NA keys here.
-                            left_non_equi_keys: tidb_planner_cardinality::join::join_key_estimate(
-                                &[],
-                                left,
-                                self.env.group_ndv_skew_ratio,
-                            ),
-                            right_non_equi_keys: tidb_planner_cardinality::join::join_key_estimate(
-                                &[],
-                                right,
-                                self.env.group_ndv_skew_ratio,
-                            ),
-                            join_reorder_threshold: self.env.join_reorder_threshold,
-                        };
-                        let equal_cond_out_cnt = estimate_full_join_row_count(&input);
-                        StatsOutcome::Done(
-                            op.derive_stats(
-                                &child_stats,
-                                &self_schema,
-                                equal_cond_out_cnt,
-                                &reloads,
-                            )
-                            .ok_or_else(|| stats_arity("LogicalJoin.DeriveStats")),
-                        )
-                    }
-                    _ => StatsOutcome::Done(Err(stats_arity("LogicalJoin.DeriveStats"))),
+            // `EqualCondOutCnt` comes before the branches on the join type.
+            LogicalPlan::Join(op) => match child_stats.as_slice() {
+                [left, right] => {
+                    let (left_keys, right_keys, _, _) = op.get_join_keys();
+                    let equal_cond_out_cnt = estimate_full_join_row_count(
+                        op.equal_conditions.is_empty(),
+                        left,
+                        right,
+                        &left_keys,
+                        &right_keys,
+                        &[],
+                        &[],
+                        self.env.group_ndv_skew_ratio,
+                        self.env.join_reorder_threshold,
+                    );
+                    op.derive_stats(&child_stats, &self_schema, equal_cond_out_cnt, &reloads)
                 }
+                _ => None,
             }
-            LogicalPlan::Apply(op) => {
-                let outer_len = child_schemas
-                    .first()
-                    .map_or(0, |schema| schema.columns.len());
-                // Go `LogicalApply.DeriveStats` (c0e41374901): a keyed LATERAL
-                // estimates the full join; a keyless one is the product of the
-                // two sides (`derive_stats` with `None`), correlated or not.
-                let lateral_row_count = if op.needs_lateral_row_count_estimate() {
-                    match (child_stats.first(), child_stats.get(1)) {
-                        (Some(left), Some(right)) => {
-                            let (left_keys, right_keys, _, _) = op.join.get_join_keys();
-                            let input = FullJoinRowCountInput {
-                                left_row_count: left.row_count(),
-                                right_row_count: right.row_count(),
-                                // Go passes `false` for IsCartesian after
-                                // confirming that the left key slice is
-                                // non-empty, even when other equal-condition
-                                // shapes are present.
-                                is_cartesian: false,
-                                left_join_keys: tidb_planner_cardinality::join::join_key_estimate(
-                                    &left_keys,
-                                    left,
-                                    self.env.group_ndv_skew_ratio,
-                                ),
-                                right_join_keys: tidb_planner_cardinality::join::join_key_estimate(
-                                    &right_keys,
-                                    right,
-                                    self.env.group_ndv_skew_ratio,
-                                ),
-                                // Go passes nil NA keys for LogicalApply.
-                                left_non_equi_keys: tidb_planner_cardinality::join::join_key_estimate(
-                                    &[],
-                                    left,
-                                    self.env.group_ndv_skew_ratio,
-                                ),
-                                right_non_equi_keys: tidb_planner_cardinality::join::join_key_estimate(
-                                    &[],
-                                    right,
-                                    self.env.group_ndv_skew_ratio,
-                                ),
-                                join_reorder_threshold: self.env.join_reorder_threshold,
-                            };
-                            Some(estimate_full_join_row_count(&input))
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                let result = if op.needs_lateral_row_count_estimate() && lateral_row_count.is_none()
-                {
-                    Err(stats_arity("LogicalApply.DeriveStats"))
-                } else {
-                    op.derive_stats(
-                        &child_stats,
-                        &self_schema,
-                        outer_len,
-                        lateral_row_count,
-                        &reloads,
-                    )
-                    .ok_or_else(|| stats_arity("LogicalApply.DeriveStats"))
-                };
-                StatsOutcome::Done(result)
+            .ok_or_else(|| stats_arity("LogicalJoin.DeriveStats")),
+            // A keyed LATERAL estimates the full join; a keyless one is the
+            // product of the two sides, correlated or not.
+            LogicalPlan::Apply(op) => match child_stats.as_slice() {
+                [left, right] => {
+                    let lateral_row_count = op.needs_lateral_row_count_estimate().then(|| {
+                        let (left_keys, right_keys, _, _) = op.join.get_join_keys();
+                        estimate_full_join_row_count(
+                            false,
+                            left,
+                            right,
+                            &left_keys,
+                            &right_keys,
+                            &[],
+                            &[],
+                            self.env.group_ndv_skew_ratio,
+                            self.env.join_reorder_threshold,
+                        )
+                    });
+                    let outer_len = child_schemas[0].columns.len();
+                    op.derive_stats(&child_stats, &self_schema, outer_len, lateral_row_count, &reloads)
+                }
+                _ => None,
             }
-            LogicalPlan::Aggregation(op) => StatsOutcome::Done(
-                op.derive_stats_with_group_ndv_skew_ratio(
-                    &child_stats,
-                    &self_schema,
-                    &reloads,
-                    self.env.group_ndv_skew_ratio,
+            .ok_or_else(|| stats_arity("LogicalApply.DeriveStats")),
+            LogicalPlan::Aggregation(op) => op.derive_stats_with_group_ndv_skew_ratio(
+                &child_stats,
+                &self_schema,
+                &reloads,
+                self.env.group_ndv_skew_ratio,
                 )
                 .ok_or_else(|| stats_arity("LogicalAggregation.DeriveStats")),
-            ),
-            LogicalPlan::Limit(op) => StatsOutcome::Done(
-                op.derive_stats(&child_stats, &reloads)
-                    .ok_or_else(|| stats_arity("LogicalLimit.DeriveStats")),
-            ),
+            LogicalPlan::Limit(op) => op.derive_stats(&child_stats, &reloads)
+                .ok_or_else(|| stats_arity("LogicalLimit.DeriveStats")),
             LogicalPlan::UnionAll(op) => {
-                StatsOutcome::Done(Ok(op.derive_stats(&child_stats, &self_schema, &reloads)))
+                Ok(op.derive_stats(&child_stats, &self_schema, &reloads))
             }
             // Go `LogicalPartitionUnionAll` embeds `LogicalUnionAll` and
             // inherits its DeriveStats (`logical_partition_union_all.go`).
-            LogicalPlan::PartitionUnionAll(op) => StatsOutcome::Done(Ok(op
+            LogicalPlan::PartitionUnionAll(op) => Ok(op
                 .union_all
-                .derive_stats(&child_stats, &self_schema, &reloads))),
-            LogicalPlan::Window(op) => StatsOutcome::Done(
-                op.derive_stats(&child_stats, &self_schema, &reloads)
-                    .ok_or_else(|| stats_arity("LogicalWindow.DeriveStats")),
-            ),
+                .derive_stats(&child_stats, &self_schema, &reloads)),
+            LogicalPlan::Window(op) => op.derive_stats(&child_stats, &self_schema, &reloads)
+                .ok_or_else(|| stats_arity("LogicalWindow.DeriveStats")),
             LogicalPlan::MaxOneRow(op) => {
-                StatsOutcome::Done(Ok(op.derive_stats(&self_schema, &reloads)))
+                Ok(op.derive_stats(&self_schema, &reloads))
             }
-            LogicalPlan::Sequence(op) => StatsOutcome::Done(
-                op.derive_stats(&child_stats, &reloads)
-                    .ok_or_else(|| stats_arity("LogicalSequence.DeriveStats")),
-            ),
+            LogicalPlan::Sequence(op) => op.derive_stats(&child_stats, &reloads)
+                .ok_or_else(|| stats_arity("LogicalSequence.DeriveStats")),
             LogicalPlan::TableDual(op) => {
-                StatsOutcome::Done(Ok(op.derive_stats(&self_schema, &reloads)))
+                Ok(op.derive_stats(&self_schema, &reloads))
             }
             LogicalPlan::MemTable(op) => {
                 // Go builds `statistics.PseudoTable(p.TableInfo, ..)` and
                 // reads its `RealtimeCount`, which is `PseudoRowCount = 10000`
                 // (`statistics/table.go:42`) for every pseudo table.
                 const PSEUDO_ROW_COUNT: f64 = 10_000.0;
-                StatsOutcome::Done(Ok(op.derive_stats(
-                    &self_schema,
-                    &reloads,
-                    PSEUDO_ROW_COUNT,
-                )))
+                Ok(op.derive_stats(
+                &self_schema,
+                &reloads,
+                PSEUDO_ROW_COUNT,
+                ))
             }
             LogicalPlan::Show(op) => {
-                StatsOutcome::Done(Ok(op.derive_stats(&self_schema, &reloads)))
+                Ok(op.derive_stats(&self_schema, &reloads))
             }
             LogicalPlan::ShowDDLJobs(op) => {
-                StatsOutcome::Done(Ok(op.derive_stats(&self_schema, &reloads)))
+                Ok(op.derive_stats(&self_schema, &reloads))
             }
 
-            LogicalPlan::TopN(op) => StatsOutcome::Done(
-                op.derive_stats(&child_stats, &reloads)
-                    .ok_or_else(|| stats_arity("LogicalTopN.DeriveStats")),
-            ),
+            LogicalPlan::TopN(op) => op.derive_stats(&child_stats, &reloads)
+                .ok_or_else(|| stats_arity("LogicalTopN.DeriveStats")),
             LogicalPlan::CTETable(op) => {
-                StatsOutcome::Done(op.derive_stats(&reloads).ok_or_else(|| {
-                    // Go carries a nil SeedStat into a later nil-deref;
-                    // failing here is the loud spelling of the same absence.
-                    PlanError::internal(
-                        "LogicalCTETable.DeriveStats: SeedStat is nil — the owning \
-                         LogicalCTE has not derived (or its stats path is refused)",
-                    )
-                }))
+                op.derive_stats(&reloads).ok_or_else(|| {
+                // Go carries a nil SeedStat into a later nil-deref;
+                // failing here is the loud spelling of the same absence.
+                PlanError::internal(
+                    "LogicalCTETable.DeriveStats: SeedStat is nil — the owning \
+                     LogicalCTE has not derived (or its stats path is refused)",
+                )
+                })
             }
 
-            LogicalPlan::CTE(op) => {
-                let class = op
-                    .cte
-                    .clone()
-                    .ok_or_else(|| PlanError::internal("LogicalCTE.DeriveStats: CTEClass is nil"));
-                let reload = reloads.len() == 1 && reloads[0];
-                let rule_context = self.env.rule_context;
-                StatsOutcome::Done(class.and_then(|class| {
-                    // Go `logical_cte.go:172`: kept stats short-circuit
-                    // before the class is ever optimized.
-                    if !reload {
-                        if let Some(existing) = op.base.base.stats_info() {
-                            return Ok((existing.clone(), false));
-                        }
-                    }
-                    // Go: `if p.Cte.SeedPartPhysicalPlan == nil { ... DoOptimize }`
-                    // -- the class is optimized HERE, the first time any
-                    // reference's statistics are needed, with whatever
-                    // predicates the references have recorded by then.
-                    if class.read().unwrap().seed_part_physical_plan.is_none() {
-                        let optimizer = rule_context
-                            .and_then(|context| context.cte_optimizer.map(|o| (o, context)));
-                        if let Some((optimizer, context)) = optimizer {
-                            optimizer.optimize_cte(&class, op.seed_stat.as_ref(), context)?;
-                        }
-                    }
-                    let class = class.read().unwrap();
-                    let seed_plan = class.seed_part_physical_plan.as_deref().ok_or_else(|| {
-                        PlanError::internal("LogicalCTE.DeriveStats: seed physical plan is nil")
-                    })?;
-                    let seed_stats = seed_plan.stats_info().cloned().ok_or_else(|| {
-                        PlanError::internal("LogicalCTE.DeriveStats: seed stats are nil")
-                    })?;
-                    let seed_schema = class
-                        .seed_part_logical_plan
-                        .as_deref()
-                        .and_then(LogicalPlan::schema)
-                        .cloned()
-                        .ok_or_else(|| {
-                            PlanError::internal("LogicalCTE.DeriveStats: seed schema is nil")
-                        })?;
-                    // Go reads `RecursivePartLogicalPlan.StatsInfo()`: the
-                    // logical root, whose projection the physical plan may
-                    // have eliminated.
-                    let recursive = match (
-                        class.recursive_part_physical_plan.as_deref(),
-                        class.recursive_part_logical_plan.as_deref(),
-                    ) {
-                        (Some(_), Some(logical)) => Some((
-                            logical.stats_info().cloned().ok_or_else(|| {
-                                PlanError::internal(
-                                    "LogicalCTE.DeriveStats: recursive stats are nil",
-                                )
-                            })?,
-                            logical.schema().cloned().ok_or_else(|| {
-                                PlanError::internal(
-                                    "LogicalCTE.DeriveStats: recursive schema is nil",
-                                )
-                            })?,
-                        )),
-                        (None, None) => None,
-                        _ => {
-                            return Err(PlanError::internal(
-                                "LogicalCTE.DeriveStats: recursive logical/physical plans disagree",
-                            ));
-                        }
-                    };
-                    // Go `if p.OnlyUsedAsStorage { p.SetChildren(p.Cte.SeedPartLogicalPlan) }`:
-                    // a shared CTE's producer plans its seed as its child.
-                    let storage_child = if op.only_used_as_storage {
-                        class.seed_part_logical_plan.as_deref().cloned()
-                    } else {
-                        None
-                    };
-                    drop(class);
-                    if let Some(child) = storage_child {
-                        op.base.set_children(vec![child]);
-                    }
-                    Ok(op.derive_stats(
-                        &seed_stats,
-                        &seed_schema,
-                        recursive.as_ref().map(|(stats, schema)| (stats, schema)),
-                        &self_schema,
-                        None,
-                        &reloads,
-                    ))
-                }))
-            }
+            LogicalPlan::CTE(op) => op.derive_stats(&self_schema, &reloads, &self.env),
             // -- Go overrides NOT yet ported: refuse, never fall through ---
-            LogicalPlan::TableScan(_) => StatsOutcome::Done(unported_stats(
+            LogicalPlan::TableScan(_) => unported_stats(
                 "deriveStats4LogicalTableScan (core/stats.go): needs \
                  deriveStatsByFilter and ranger.BuildTableRange — the \
                  access-path/selectivity machinery",
-            )),
-            LogicalPlan::IndexScan(_) => StatsOutcome::Done(unported_stats(
+            ),
+            LogicalPlan::IndexScan(_) => unported_stats(
                 "deriveStats4LogicalIndexScan (core/stats.go): needs \
                  deriveStatsByFilter, ranger.FullRange and \
                  util.IndexInfo2Cols — the access-path/selectivity machinery",
-            )),
+            ),
             // -- Go inherits the base body ---------------------------------
             // `logical_expand.go:133` says so explicitly; the others have no
             // DeriveStats in their files.
@@ -2598,14 +2231,7 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
             | LogicalPlan::Lock(_)
             | LogicalPlan::UnionScan(_)
             | LogicalPlan::TiKVSingleGather(_)
-            | LogicalPlan::Expand(_) => StatsOutcome::Base,
-        };
-
-        let result = match outcome {
-            StatsOutcome::Done(result) => result,
-            StatsOutcome::Base => {
-                node.derive_stats(&child_stats, &self_schema, &child_schemas, &reloads)
-            }
+            | LogicalPlan::Expand(_) => node.derive_stats(&child_stats, &self_schema, &child_schemas, &reloads),
         };
         match result {
             Ok((stats, reload)) => (node, (stats, reload, self_schema)),
@@ -2626,26 +2252,23 @@ pub fn recursive_derive_stats(
     join_reorder_threshold: i32,
     data_source_stats: &dyn DataSourceStatsDeriver,
 ) -> (LogicalPlan, Result<(StatsInfo, bool), PlanError>) {
-    recursive_derive_stats_with_range_quota(
-        plan,
-        col_groups,
-        data_source_stats,
+    let env = DeriveStatsEnv {
+        expr_pushdown_blacklist: &Default::default(),
+        eval_context: &tidb_exprctx::NoColumns,
+        builder: &tidb_expr::expr_util::RealFunctionBuilder::new(&tidb_exprctx::NoColumns),
+        estimator_options: &Default::default(),
         join_reorder_threshold,
-        true,
-        tidb_vardef::defaults::DEF_TIDB_ENABLE_INDEX_MERGE,
-        false,
-        64 * 1024 * 1024,
-        tidb_planner_core_cost::SELECTION_FACTOR,
-        None,
-        &tidb_expr::expr_util::RealFunctionBuilder::new(&tidb_exprctx::NoColumns),
-        &tidb_exprctx::NoColumns,
-        &tidb_planner_cardinality::row_count_estimator::EstimatorOptions::default(),
-        tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO,
-        tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
-        &Default::default(),
-        None,
-        false,
-    )
+        group_ndv_skew_ratio: tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO,
+        scale_ndv_skew_ratio: tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
+        opt_prefix_index_single_scan: true,
+        index_merge_enabled: tidb_vardef::defaults::DEF_TIDB_ENABLE_INDEX_MERGE,
+        use_plan_cache: false,
+        range_max_size: 64 * 1024 * 1024,
+        selectivity_factor: tidb_planner_core_cost::SELECTION_FACTOR,
+        range_fallback_handler: None,
+        rule_context: None,
+    };
+    derive_stats_in(plan, col_groups, env, data_source_stats, false)
 }
 
 /// Derives stats using the session settings shared by logical optimization.
@@ -2674,69 +2297,33 @@ fn derive_stats_with_context(
     context: &RuleContext<'_>,
     memo: bool,
 ) -> (LogicalPlan, Result<(StatsInfo, bool), PlanError>) {
-    recursive_derive_stats_with_range_quota(
-        plan,
-        col_groups,
-        context.data_source_stats,
-        context.join_reorder_threshold,
-        context.opt_prefix_index_single_scan,
-        context.index_merge_enabled,
-        context.use_plan_cache,
-        context.range_max_size,
-        context.selectivity_factor,
-        context.range_fallback_handler,
-        context.builder,
-        context.eval_context,
-        &context.estimator_options,
-        context.group_ndv_skew_ratio,
-        context.scale_ndv_skew_ratio,
-        &context.expr_pushdown_blacklist,
-        Some(context),
-        memo,
-    )
+    let env = DeriveStatsEnv {
+        expr_pushdown_blacklist: &context.expr_pushdown_blacklist,
+        eval_context: context.eval_context,
+        builder: context.builder,
+        estimator_options: &context.estimator_options,
+        join_reorder_threshold: context.join_reorder_threshold,
+        group_ndv_skew_ratio: context.group_ndv_skew_ratio,
+        scale_ndv_skew_ratio: context.scale_ndv_skew_ratio,
+        opt_prefix_index_single_scan: context.opt_prefix_index_single_scan,
+        index_merge_enabled: context.index_merge_enabled,
+        use_plan_cache: context.use_plan_cache,
+        range_max_size: context.range_max_size,
+        selectivity_factor: context.selectivity_factor,
+        range_fallback_handler: context.range_fallback_handler,
+        rule_context: Some(context),
+    };
+    derive_stats_in(plan, col_groups, env, context.data_source_stats, memo)
 }
 
-fn recursive_derive_stats_with_range_quota(
+fn derive_stats_in(
     plan: LogicalPlan,
     col_groups: Vec<Vec<tidb_expr::column::Column>>,
+    env: DeriveStatsEnv<'_>,
     data_source_stats: &dyn DataSourceStatsDeriver,
-    join_reorder_threshold: i32,
-    opt_prefix_index_single_scan: bool,
-    index_merge_enabled: bool,
-    use_plan_cache: bool,
-    range_max_size: i64,
-    selectivity_factor: f64,
-    range_fallback_handler: Option<&tidb_context::RangeFallbackHandler>,
-    builder: &dyn tidb_expr::expr_util::FunctionBuilder,
-    eval_context: &dyn tidb_exprctx::Columns,
-    estimator_options: &tidb_planner_cardinality::row_count_estimator::EstimatorOptions,
-    group_ndv_skew_ratio: f64,
-    scale_ndv_skew_ratio: f64,
-    expr_pushdown_blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
-    rule_context: Option<&RuleContext<'_>>,
     memo: bool,
 ) -> (LogicalPlan, Result<(StatsInfo, bool), PlanError>) {
-    let mut fold = DeriveStatsFold {
-        env: DeriveStatsEnv {
-            expr_pushdown_blacklist,
-            builder,
-            eval_context,
-            estimator_options,
-            join_reorder_threshold,
-            group_ndv_skew_ratio,
-            scale_ndv_skew_ratio,
-            opt_prefix_index_single_scan,
-            index_merge_enabled,
-            use_plan_cache,
-            range_max_size,
-            selectivity_factor,
-            range_fallback_handler,
-            rule_context,
-            },
-        failure: RewriteFailure::default(),
-        data_source_stats,
-        memo,
-    };
+    let mut fold = DeriveStatsFold { env, failure: RewriteFailure::default(), data_source_stats, memo };
     let (plan, (stats, reload, _schema)) = fold_owned(&mut fold, plan, col_groups);
     match fold.failure.take() {
         Some(error) => (plan, Err(error)),
