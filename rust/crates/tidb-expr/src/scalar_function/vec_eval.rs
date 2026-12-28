@@ -131,7 +131,7 @@ pub(crate) fn eval_one(
                             &tidb_datatype::parse_enum_name(
                                 &elements,
                                 bytes.as_ref(),
-                                collation.clone(),
+                                collation,
                             )
                             .unwrap_or_else(|error| error.returned_value()),
                         );
@@ -140,7 +140,7 @@ pub(crate) fn eval_one(
                             &tidb_datatype::parse_set_name(
                                 &elements,
                                 bytes.as_ref(),
-                                collation.clone(),
+                                collation,
                             )
                             .unwrap_or_default(),
                         );

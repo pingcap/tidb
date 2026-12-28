@@ -51,12 +51,6 @@ pub enum Collator {
     DerivedBinary,
 }
 
-impl From<Collation> for Collator {
-    fn from(collation: Collation) -> Self {
-        Self::New(collation)
-    }
-}
-
 fn compare_binary_strings(left: &[u8], right: &[u8]) -> Ordering {
     if let (Some((left, left_tail)), Some((right, right_tail))) =
         (left.split_first_chunk::<8>(), right.split_first_chunk::<8>())
@@ -92,7 +86,7 @@ impl Collator {
             Self::New(
                 Collation::AsciiBin | Collation::Latin1Bin | Collation::Utf8Bin | Collation::Utf8Mb4Bin,
             ) => compare_binary_strings(trim_trailing_spaces(left), trim_trailing_spaces(right)),
-            Self::New(collation) => collation.compare(left, right),
+            Self::New(collation) => collation.new_compare(left, right),
         }
     }
 
@@ -122,7 +116,7 @@ impl Collator {
     /// Returns the source sort key.
     pub fn key(self, value: &[u8]) -> Vec<u8> {
         match self {
-            Self::New(collation) => collation.key(value),
+            Self::New(collation) => collation.new_key(value),
             Self::DerivedBinary => value.to_vec(),
         }
     }
@@ -130,7 +124,7 @@ impl Collator {
     /// Go's allocation-aware `ImmutableKey`; binary collators borrow input.
     pub fn immutable_key<'a>(self, value: &'a [u8]) -> Cow<'a, [u8]> {
         match self {
-            Self::New(collation) => collation.immutable_key(value),
+            Self::New(collation) => collation.new_immutable_key(value),
             Self::DerivedBinary => Cow::Borrowed(value),
         }
     }
@@ -138,7 +132,7 @@ impl Collator {
     /// Returns the key without PAD SPACE preprocessing.
     pub fn key_without_trim_right_space(self, value: &[u8]) -> Vec<u8> {
         match self {
-            Self::New(collation) => collation.key_without_trim_right_space(value),
+            Self::New(collation) => collation.new_key_without_trim_right_space(value),
             Self::DerivedBinary => value.to_vec(),
         }
     }
@@ -146,7 +140,7 @@ impl Collator {
     /// Returns the source upper bound for a key.
     pub fn max_key_len(self, value: &[u8]) -> usize {
         match self {
-            Self::New(collation) => collation.max_key_len(value),
+            Self::New(collation) => collation.new_max_key_len(value),
             Self::DerivedBinary => value.len(),
         }
     }
@@ -156,7 +150,7 @@ impl Collator {
         let pattern = pattern.as_ref();
         match self {
             Self::DerivedBinary => WildcardPattern::unicode(pattern, escape, PatternMatcher::Exact),
-            Self::New(collation) => collation.pattern(pattern, escape),
+            Self::New(collation) => collation.new_pattern(pattern, escape),
         }
     }
 
@@ -214,7 +208,6 @@ pub fn get_collator_with_mode(use_new_collation: bool, name: &str) -> Collator {
     }
     Collator::New(exact_new_collation(name).unwrap_or(Collation::Utf8Mb4Bin))
 }
-
 
 /// Returns the legacy binary collator.
 pub const fn get_binary_collator() -> Collator {
@@ -464,9 +457,11 @@ const GBK_CHINESE_CI: &[u8; 65_536 * 2] =
 const GB18030_CHINESE_CI: &[u8; 0x11_0000 * 4] =
     include_bytes!("collation_data/gb18030_chinese_ci_u32_le.bin");
 
-/// Go's per-collation collators (`binCollator`, `generalCICollator`, ...):
-/// what each `parser/charset` collation does with bytes -- compare them, key
-/// them and match wildcard patterns -- as `util/collate` supplies it.
+/// What a column's or an expression's collation does with bytes -- compare
+/// them, key them and match wildcard patterns. It is Go's
+/// `collate.GetCollator(name)` followed by the collator's method: every
+/// collation is a byte order while the cluster runs without new collations.
+/// A caller with a mode of its own uses [`Collator`].
 pub trait CollationCollator {
     /// Compiles this collation's wildcard matcher.
     fn pattern(self, pattern: impl AsRef<[u8]>, escape: u8) -> WildcardPattern;
@@ -487,9 +482,61 @@ pub trait CollationCollator {
     fn max_key_len(self, value: &[u8]) -> usize;
 }
 
+impl Collator {
+    /// Go `collate.GetCollator` of a collation that is resolved already.
+    #[inline]
+    #[must_use]
+    pub fn of(collation: Collation) -> Self {
+        if new_collation_enabled() {
+            Self::New(collation)
+        } else {
+            Self::DerivedBinary
+        }
+    }
+}
+
 impl CollationCollator for Collation {
-    /// Compiles this collation's wildcard matcher.
     fn pattern(self, pattern: impl AsRef<[u8]>, escape: u8) -> WildcardPattern {
+        Collator::of(self).pattern(pattern, escape)
+    }
+
+    #[inline]
+    fn compare(self, left: &[u8], right: &[u8]) -> Ordering {
+        Collator::of(self).compare(left, right)
+    }
+
+    fn key(self, value: &[u8]) -> Vec<u8> {
+        Collator::of(self).key(value)
+    }
+
+    #[inline]
+    fn immutable_key<'a>(self, value: &'a [u8]) -> Cow<'a, [u8]> {
+        Collator::of(self).immutable_key(value)
+    }
+
+    fn key_without_trim_right_space(self, value: &[u8]) -> Vec<u8> {
+        Collator::of(self).key_without_trim_right_space(value)
+    }
+
+    fn max_key_len(self, value: &[u8]) -> usize {
+        Collator::of(self).max_key_len(value)
+    }
+}
+
+/// Go's per-collation collators (`binCollator`, `generalCICollator`, ...),
+/// which `collate.SetNewCollationEnabled(true)` registers.
+trait NewCollator {
+    fn new_pattern(self, pattern: impl AsRef<[u8]>, escape: u8) -> WildcardPattern;
+    fn new_compare(self, left: &[u8], right: &[u8]) -> Ordering;
+    fn new_key(self, value: &[u8]) -> Vec<u8>;
+    fn new_immutable_key<'a>(self, value: &'a [u8]) -> Cow<'a, [u8]>;
+    fn new_key_without_trim_right_space(self, value: &[u8]) -> Vec<u8>;
+    fn new_max_key_len(self, value: &[u8]) -> usize;
+}
+
+impl NewCollator for Collation {
+    /// Compiles this collation's wildcard matcher.
+    fn new_pattern(self, pattern: impl AsRef<[u8]>, escape: u8) -> WildcardPattern {
         let pattern = pattern.as_ref();
         match self {
             Self::Binary | Self::Gb18030Bin => WildcardPattern::binary(pattern, escape),
@@ -523,7 +570,7 @@ impl CollationCollator for Collation {
     }
 
     /// Compares arbitrary Go-string bytes using TiDB's source semantics.
-    fn compare(self, left: &[u8], right: &[u8]) -> Ordering {
+    fn new_compare(self, left: &[u8], right: &[u8]) -> Ordering {
         match self {
             Self::Binary | Self::Utf8Mb40900Bin => left.cmp(right),
             Self::AsciiBin | Self::Latin1Bin | Self::Utf8Bin | Self::Utf8Mb4Bin => {
@@ -543,7 +590,7 @@ impl CollationCollator for Collation {
     }
 
     /// Returns TiDB's sort key for arbitrary Go-string bytes.
-    fn key(self, value: &[u8]) -> Vec<u8> {
+    fn new_key(self, value: &[u8]) -> Vec<u8> {
         match self {
             Self::Binary | Self::Utf8Mb40900Bin => value.to_vec(),
             Self::AsciiBin | Self::Latin1Bin | Self::Utf8Bin | Self::Utf8Mb4Bin => {
@@ -563,18 +610,18 @@ impl CollationCollator for Collation {
     }
 
     /// Go's allocation-aware `ImmutableKey`; binary collators borrow input.
-    fn immutable_key<'a>(self, value: &'a [u8]) -> Cow<'a, [u8]> {
+    fn new_immutable_key<'a>(self, value: &'a [u8]) -> Cow<'a, [u8]> {
         match self {
             Self::Binary | Self::Utf8Mb40900Bin => Cow::Borrowed(value),
             Self::AsciiBin | Self::Latin1Bin | Self::Utf8Bin | Self::Utf8Mb4Bin => {
                 Cow::Borrowed(trim_trailing_spaces(value))
             }
-            _ => Cow::Owned(self.key(value)),
+            _ => Cow::Owned(self.new_key(value)),
         }
     }
 
     /// Returns the source key without the collation's PAD SPACE preprocessing.
-    fn key_without_trim_right_space(self, value: &[u8]) -> Vec<u8> {
+    fn new_key_without_trim_right_space(self, value: &[u8]) -> Vec<u8> {
         match self {
             Self::Binary
             | Self::AsciiBin
@@ -596,7 +643,7 @@ impl CollationCollator for Collation {
     }
 
     /// Returns the exact upper bound exposed by the corresponding Go collator.
-    fn max_key_len(self, value: &[u8]) -> usize {
+    fn new_max_key_len(self, value: &[u8]) -> usize {
         match self {
             Self::Binary
             | Self::AsciiBin

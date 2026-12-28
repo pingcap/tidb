@@ -976,10 +976,10 @@ impl FieldType {
         self.is_string() && !self.is_binary_string()
     }
 
-    /// Mirrors `pkg/types/etc.go::NeedRestoredData` with the new-collation
-    /// switch enabled, as used by current TiDB storage paths.
+    /// Go `types.NeedRestoredData`: under the collation mode the cluster runs
+    /// in.
     pub fn need_restored_data(&self) -> bool {
-        self.need_restored_data_with_collation(true)
+        self.need_restored_data_with_collation(tidb_charset::charset::new_collation_enabled())
     }
 
     /// Mirrors `pkg/types/etc.go::NeedRestoredDataWithCollate` for the

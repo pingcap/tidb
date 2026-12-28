@@ -69,6 +69,10 @@ Rules for performance work:
 - `WHERE (a, a) IN ((1, 1))` finds no row when a unique index is on `(a, b)`:
   `newBatchPointGetPlan` takes the repeated column for both columns of the index. Rust
   leaves the statement to the ordinary planner.
+- On a cluster without new collations, `PREPARE s FROM 'SELECT id FROM t WHERE a LIKE ?'`
+  first executed with `'abc'` answers the row of `'abc'` for every later parameter:
+  `patternLikeOrIlikeToExpression` turns a pattern without wildcards into `=` with that
+  value, and the plan is cached. Rust does so only for a literal pattern.
 
 ## Not ported yet
 

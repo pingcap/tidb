@@ -1066,7 +1066,8 @@ impl<'a> Builder<'a> {
                             _ => unreachable!("the arm matched string kinds"),
                         };
                         ft.with_elems_visible(|elems| {
-                            tidb_datatype::parse_enum_name(elems, text.as_slice(), ft.collation())
+                            let collator = tidb_datatype::Collator::of(ft.collation());
+                            tidb_datatype::parse_enum_name(elems, text.as_slice(), collator)
                         })
                         .ok()
                         .map(|member| Datum::Enum(member, ft.collation()))

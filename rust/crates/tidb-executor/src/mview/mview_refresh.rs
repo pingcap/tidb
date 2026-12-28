@@ -40,6 +40,69 @@ use super::MvSession;
 
 /// Go master `mvRefreshAdvisoryLockTimeoutSec`.
 const MV_REFRESH_ADVISORY_LOCK_TIMEOUT_SEC: i64 = 1;
+/// Go `refreshImplementOptions`: the window of logs a FAST refresh merges.
+#[derive(Default)]
+pub struct RefreshImplementOptions {
+    last_successful_refresh_read_tso: u64,
+    target_refresh_read_tso: u64,
+    mlog_retained_lower_tso: u64,
+    registered_mlog_ids: Vec<i64>,
+}
+
+/// What the refresh session answers for once the data changes ran, read before
+/// the bookkeeping statements reset it.
+pub struct MvRefreshDataChanges {
+    stmt_result: MvRefreshStmtResult,
+    read_tso: u64,
+    confirmed_sources: Vec<tidb_model::MViewRefreshSource>,
+    refresh_rows: Option<i64>,
+}
+
+/// Go `mvRefreshStmtResult`: the data changes' result, which becomes the
+/// REFRESH statement's.
+pub struct MvRefreshStmtResult {
+    affected_rows: u64,
+    message: String,
+    warnings: Vec<tidb_context::SqlWarn>,
+}
+
+impl MvRefreshStmtResult {
+    /// Go `newMVRefreshStmtResultFromWriteCounts`.
+    fn from_write_counts(insert_rows: i64, update_rows: i64, delete_rows: i64) -> Self {
+        Self {
+            affected_rows: u64::try_from(insert_rows + update_rows + delete_rows).unwrap_or_default(),
+            message: format!("Rows inserted: {insert_rows}  Updated: {update_rows}  Deleted: {delete_rows}"),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Go `captureMVRefreshStmtResult` of an implement statement: "Keep
+    /// expression warnings across bookkeeping statements, without exposing
+    /// optimizer hints from the internally generated refresh plan."
+    fn capture<S: MvSession>(refresh: &S, affected_rows: u64) -> Self {
+        let warnings = refresh.statement_warnings().iter().filter(|warning| {
+            matches!(
+                tidb_errctx::err_group_for_code(isize::try_from(warning.code()).unwrap_or(0)),
+                Some(tidb_errctx::ErrGroup::Truncate | tidb_errctx::ErrGroup::DividedByZero)
+            )
+        });
+        Self {
+            affected_rows,
+            message: refresh.statement_message().to_owned(),
+            warnings: warnings.cloned().collect(),
+        }
+    }
+
+    /// Go `applyMVRefreshStmtResult`.
+    fn apply<S: MvSession>(self, session: &mut S) -> StmtOutput {
+        session.set_statement_message(self.message);
+        for warning in self.warnings {
+            session.append_sql_warning(warning);
+        }
+        StmtOutput::Affected(self.affected_rows)
+    }
+}
+
 /// Go master `refreshHistStatusRunning` / `Success` / `Failed`.
 const REFRESH_HIST_STATUS_RUNNING: &str = "running";
 const REFRESH_HIST_STATUS_SUCCESS: &str = "success";
@@ -1608,10 +1671,8 @@ pub trait MviewRefreshExec: MvSession {
                 return Err(plain("refresh materialized view fast: LAST_SUCCESS_READ_TSO is NULL"));
             }
             if fast && target_tso > 0 && target_tso == locked.last_success_read_tso {
-                // Go `newMVRefreshStmtResultFromWriteCounts(0, 0, 0)`: the
-                // window is empty.
-                self.set_statement_message("Rows inserted: 0  Updated: 0  Deleted: 0".to_owned());
-                return Ok(StmtOutput::Affected(0));
+                // The window is empty.
+                return Ok(MvRefreshStmtResult::from_write_counts(0, 0, 0).apply(self));
             }
             let mut hist = self.open_refresh_system_session()?;
             // Re-read the registration under the refresh-info row lock.
@@ -1709,115 +1770,33 @@ pub trait MviewRefreshExec: MvSession {
                     return Err(finalize_failure(&mut hist, refresh, &mut txn_finished, error));
                 }
             }
-            // Go master `executeRefreshMaterializedViewDataChanges`: the data
-            // changes run in materialized view maintenance.
-            let data_changes_start = Instant::now();
-            let original_maintenance = std::mem::replace(&mut refresh.vars_mut().in_mview_maintenance, true);
-            // Go master `executeRefreshMaterializedViewCompleteDeltaApply`:
-            // the internal `RefreshMaterializedViewImplementStmt` on the refresh
-            // session; its OK packet is the statement's.
             if fast && target_tso > 0 && target_tso < locked.last_success_read_tso {
                 let error = plain(format!(
                     "refresh materialized view fast as of timestamp: target tso {target_tso} is older than LAST_SUCCESS_READ_TSO {}",
                     locked.last_success_read_tso
                 ));
-                refresh.vars_mut().in_mview_maintenance = original_maintenance;
                 return Err(finalize_failure(&mut hist, refresh, &mut txn_finished, error));
             }
-            let implemented = matches!(mode, RefreshMaterializedViewMode::Fast | RefreshMaterializedViewMode::CompleteDeltaApply);
-            // Go master `executeRefreshMaterializedViewFast`.
-            let vars = refresh.vars_mut();
-            let original_scan_user_table = vars.internal_sql_scan_user_table;
-            vars.internal_sql_scan_user_table |= fast;
-            let delta_apply = implemented.then(|| {
-                let (step, window) = if fast {
-                    ("DATA_CHANGE_FAST_MERGE", (locked.last_success_read_tso, target_tso, mlog_retained_lower_tso, registered_logs.clone()))
-                } else {
-                    ("DATA_CHANGE_COMPLETE_DELTA_APPLY", (0, 0, 0, Vec::new()))
-                };
-                let implement = tidb_ast::Stmt::Admin(tidb_ast::NodeBox::new(tidb_ast::AdminStmt::RefreshMaterializedViewImplement(
-                    Box::new(tidb_ast::RefreshMaterializedViewImplementStmt {
-                        refresh_stmt: tidb_ast::RefreshMaterializedViewStmt {
-                            view_name: tidb_ast::name_path([schema, name]),
-                            with_async_mode: false,
-                            mode,
-                            observe_type: RefreshMaterializedViewObserveType::None,
-                            as_of: None,
-                        },
-                        last_successful_refresh_read_tso: window.0,
-                        target_refresh_read_tso: window.1,
-                        mlog_retained_lower_tso: window.2,
-                        registered_mlog_ids: window.3,
-                    }),
-                )));
-                // Go `ExecuteInternalStmt(kctx, implementStmt)`: a statement
-                // that was never parsed has no text.
-                let (affected_rows, _) = self.observe_mv_refresh_step(step, || {
-                    refresh.run_ordinary_write("", &implement)
-                        .map_err(|error| DriverError::Mysql(error))
-                })?;
-                self.emit_mv_refresh_step_plan_rows(step, refresh);
-                // Go `collectFastRefreshMLogScanRows`, from the statement's plan.
-                let refresh_rows = if fast { refresh.fast_refresh_mlog_scan_rows() } else { None };
-                // Go `captureMVRefreshStmtResult`, before the next statement
-                // resets the statement context.
-                let message = refresh.statement_message().to_owned();
-                // The expression warnings outlive the bookkeeping statements;
-                // the generated plan's optimizer hints are not the user's.
-                let warnings: Vec<tidb_context::SqlWarn> = refresh
-                    .statement_warnings()
-                    .iter()
-                    .filter(|warning| {
-                        matches!(
-                            tidb_errctx::err_group_for_code(isize::try_from(warning.code()).unwrap_or(0)),
-                            Some(tidb_errctx::ErrGroup::Truncate | tidb_errctx::ErrGroup::DividedByZero)
-                        )
-                    })
-                    .cloned()
-                    .collect();
-                // Go: COMPLETE DELTA APPLY's statement plan carries the read
-                // TSO and sources its executor builder confirmed
-                // (`RefreshReadTSO`, `RefreshSources`); FAST reads the
-                // for-update TS (`getRefreshReadTSOForSuccess`).
-                let (read_tso, sources) = match refresh.take_refresh_plan_input() {
-                    Some((read_tso, sources)) if !fast => (read_tso, sources),
-                    _ => (get_refresh_read_tso_for_success(refresh)?, Vec::new()),
-                };
-                Ok::<_, DriverError>((affected_rows, message, warnings, read_tso, refresh_rows, sources))
-            });
-            refresh.vars_mut().internal_sql_scan_user_table = original_scan_user_table;
-            // Go master `executeRefreshMaterializedViewCompleteInPlace`.
-            let mut in_place = || {
-                let view_args = [SqlArg::String(schema.as_bytes()), SqlArg::String(name.as_bytes())];
-                self.observe_mv_refresh_step("DATA_CHANGE_COMPLETE_DELETE", || sys_sql(refresh, "DELETE FROM %n.%n", &view_args))?;
-                // Go `StatementContext.AffectedRows()` of each statement.
-                let delete_rows = i64::try_from(refresh.affected_rows()).unwrap_or(i64::MAX);
-                self.emit_mv_refresh_step_plan_rows("DATA_CHANGE_COMPLETE_DELETE", refresh);
-                let prefix = tidb_sqlescape::escape_sql_text("INSERT INTO %n.%n ", &view_args)
-                    .map_err(|error| plain(error.to_string()))?;
-                self.observe_mv_refresh_step("DATA_CHANGE_COMPLETE_INSERT", || {
-                    sys_sql(refresh, &format!("{prefix}{}", mview.sql_content), &[])
-                })?;
-                let insert_rows = i64::try_from(refresh.affected_rows()).unwrap_or(i64::MAX);
-                self.emit_mv_refresh_step_plan_rows("DATA_CHANGE_COMPLETE_INSERT", refresh);
-                let read_tso = get_refresh_read_tso_for_success(refresh)?;
-                // Go `newMVRefreshStmtResultFromWriteCounts`.
-                Ok::<_, DriverError>((
-                    u64::try_from(insert_rows + delete_rows).unwrap_or_default(),
-                    format!("Rows inserted: {insert_rows}  Updated: 0  Deleted: {delete_rows}"),
-                    Vec::new(),
-                    read_tso,
-                    None,
-                    Vec::new(),
-                ))
+            let implement = if fast {
+                RefreshImplementOptions {
+                    last_successful_refresh_read_tso: locked.last_success_read_tso,
+                    target_refresh_read_tso: target_tso,
+                    mlog_retained_lower_tso,
+                    registered_mlog_ids: registered_logs.clone(),
+                }
+            } else {
+                RefreshImplementOptions::default()
             };
-            let data = match delta_apply {
-                Some(applied) => applied,
-                None => in_place(),
-            };
-            refresh.vars_mut().in_mview_maintenance = original_maintenance;
-            progress.execute_data_changes = data_changes_start.elapsed();
-            let (affected_rows, statement_message, warnings, actual_read_tso, refresh_rows, mut confirmed_sources) = match data {
+            let data = self.execute_refresh_materialized_view_data_changes(
+                refresh,
+                mode,
+                schema,
+                name,
+                &mview.sql_content,
+                implement,
+                &mut progress.execute_data_changes,
+            );
+            let MvRefreshDataChanges { stmt_result, read_tso: actual_read_tso, mut confirmed_sources, refresh_rows } = match data {
                 Ok(data) => data,
                 Err(error) => return Err(finalize_failure(&mut hist, refresh, &mut txn_finished, error)),
             };
@@ -1896,11 +1875,7 @@ pub trait MviewRefreshExec: MvSession {
                     ),
                 );
             }
-            // Go `applyMVRefreshStmtResult`.
-            self.set_statement_message(statement_message);
-            for warning in warnings {
-                self.append_sql_warning(warning);
-            }
+            let output = stmt_result.apply(self);
             // Go `finalizeSuccess`.
             if let Err(error) = self.observe_mv_refresh_step("FINALIZE_HIST", || {
                 finalize_refresh_hist_with_retry(
@@ -1930,7 +1905,7 @@ pub trait MviewRefreshExec: MvSession {
             }
             // Go `observeMVRefreshScheduleDuration`.
             observe_mv_refresh_schedule_duration(schedule_duration);
-            Ok(StmtOutput::Affected(affected_rows))
+            Ok(output)
         })();
         if !txn_finished {
             let _ = sys_sql(refresh, "ROLLBACK", &[]);
@@ -1939,6 +1914,154 @@ pub trait MviewRefreshExec: MvSession {
             progress.transaction_total = txn_start.elapsed();
         }
         result
+    }
+
+    /// Go `executeRefreshMaterializedViewDataChanges`: the data changes, which
+    /// run in materialized view maintenance, and what Go reads of the refresh
+    /// session right after them.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_refresh_materialized_view_data_changes(
+        &self,
+        refresh: &mut Self,
+        mode: RefreshMaterializedViewMode,
+        schema: &str,
+        name: &str,
+        sql_content: &str,
+        implement: RefreshImplementOptions,
+        taken: &mut Duration,
+    ) -> Result<MvRefreshDataChanges, DriverError> {
+        let original = std::mem::replace(&mut refresh.vars_mut().in_mview_maintenance, true);
+        let data = timed(taken, || match mode {
+            RefreshMaterializedViewMode::CompleteInPlace => {
+                self.execute_refresh_materialized_view_complete_in_place(refresh, schema, name, sql_content)
+            }
+            RefreshMaterializedViewMode::Fast => {
+                self.execute_refresh_materialized_view_fast(refresh, schema, name, implement)
+            }
+            RefreshMaterializedViewMode::CompleteDeltaApply => {
+                self.execute_refresh_materialized_view_complete_delta_apply(refresh, schema, name)
+            }
+            RefreshMaterializedViewMode::CompleteOutOfPlace => {
+                Err(plain("refresh materialized view: complete OUT OF PLACE should use dedicated execution path"))
+            }
+        });
+        refresh.vars_mut().in_mview_maintenance = original;
+        data
+    }
+
+    /// Go `executeRefreshMaterializedViewCompleteInPlace`: deletes the view's
+    /// rows and inserts its query's.
+    fn execute_refresh_materialized_view_complete_in_place(
+        &self,
+        refresh: &mut Self,
+        schema: &str,
+        name: &str,
+        sql_content: &str,
+    ) -> Result<MvRefreshDataChanges, DriverError> {
+        let view_args = [SqlArg::String(schema.as_bytes()), SqlArg::String(name.as_bytes())];
+        let mut write = |step, sql: &str, args: &[SqlArg<'_>]| {
+            self.observe_mv_refresh_step(step, || sys_sql(refresh, sql, args))?;
+            let rows = i64::try_from(refresh.affected_rows()).unwrap_or(i64::MAX);
+            self.emit_mv_refresh_step_plan_rows(step, refresh);
+            Ok::<_, DriverError>(rows)
+        };
+        let delete_rows = write("DATA_CHANGE_COMPLETE_DELETE", "DELETE FROM %n.%n", &view_args)?;
+        let prefix = tidb_sqlescape::escape_sql_text("INSERT INTO %n.%n ", &view_args)
+            .map_err(|error| plain(error.to_string()))?;
+        let insert_rows = write("DATA_CHANGE_COMPLETE_INSERT", &format!("{prefix}{sql_content}"), &[])?;
+        Ok(MvRefreshDataChanges {
+            stmt_result: MvRefreshStmtResult::from_write_counts(insert_rows, 0, delete_rows),
+            read_tso: get_refresh_read_tso_for_success(refresh)?,
+            confirmed_sources: Vec::new(),
+            refresh_rows: None,
+        })
+    }
+
+    /// Go `executeRefreshMaterializedViewFast`: merges the logs' window.
+    fn execute_refresh_materialized_view_fast(
+        &self,
+        refresh: &mut Self,
+        schema: &str,
+        name: &str,
+        implement: RefreshImplementOptions,
+    ) -> Result<MvRefreshDataChanges, DriverError> {
+        let original = std::mem::replace(&mut refresh.vars_mut().internal_sql_scan_user_table, true);
+        let merged = self.execute_refresh_materialized_view_implement(
+            refresh,
+            "DATA_CHANGE_FAST_MERGE",
+            RefreshMaterializedViewMode::Fast,
+            schema,
+            name,
+            implement,
+        );
+        refresh.vars_mut().internal_sql_scan_user_table = original;
+        let affected_rows = merged?;
+        Ok(MvRefreshDataChanges {
+            // From the statement's plan.
+            refresh_rows: refresh.fast_refresh_mlog_scan_rows(),
+            stmt_result: MvRefreshStmtResult::capture(refresh, affected_rows),
+            read_tso: get_refresh_read_tso_for_success(refresh)?,
+            confirmed_sources: Vec::new(),
+        })
+    }
+
+    /// Go `executeRefreshMaterializedViewCompleteDeltaApply`: the statement's
+    /// plan carries the read TSO and the sources its executor builder
+    /// confirmed (`RefreshReadTSO`, `RefreshSources`).
+    fn execute_refresh_materialized_view_complete_delta_apply(
+        &self,
+        refresh: &mut Self,
+        schema: &str,
+        name: &str,
+    ) -> Result<MvRefreshDataChanges, DriverError> {
+        let affected_rows = self.execute_refresh_materialized_view_implement(
+            refresh,
+            "DATA_CHANGE_COMPLETE_DELTA_APPLY",
+            RefreshMaterializedViewMode::CompleteDeltaApply,
+            schema,
+            name,
+            RefreshImplementOptions::default(),
+        )?;
+        let stmt_result = MvRefreshStmtResult::capture(refresh, affected_rows);
+        let (read_tso, confirmed_sources) = match refresh.take_refresh_plan_input() {
+            Some(input) => input,
+            None => (get_refresh_read_tso_for_success(refresh)?, Vec::new()),
+        };
+        Ok(MvRefreshDataChanges { stmt_result, read_tso, confirmed_sources, refresh_rows: None })
+    }
+
+    /// Go `executeRefreshMaterializedViewImplement`: the internal
+    /// `RefreshMaterializedViewImplementStmt` on the refresh session. A
+    /// statement that was never parsed has no text. Returns the rows it
+    /// changed.
+    fn execute_refresh_materialized_view_implement(
+        &self,
+        refresh: &mut Self,
+        step: &'static str,
+        mode: RefreshMaterializedViewMode,
+        schema: &str,
+        name: &str,
+        options: RefreshImplementOptions,
+    ) -> Result<u64, DriverError> {
+        let implement = tidb_ast::Stmt::Admin(tidb_ast::NodeBox::new(tidb_ast::AdminStmt::RefreshMaterializedViewImplement(
+            Box::new(tidb_ast::RefreshMaterializedViewImplementStmt {
+                refresh_stmt: RefreshMaterializedViewStmt {
+                    view_name: tidb_ast::name_path([schema, name]),
+                    with_async_mode: false,
+                    mode,
+                    observe_type: RefreshMaterializedViewObserveType::None,
+                    as_of: None,
+                },
+                last_successful_refresh_read_tso: options.last_successful_refresh_read_tso,
+                target_refresh_read_tso: options.target_refresh_read_tso,
+                mlog_retained_lower_tso: options.mlog_retained_lower_tso,
+                registered_mlog_ids: options.registered_mlog_ids,
+            }),
+        )));
+        let (affected_rows, _) = self
+            .observe_mv_refresh_step(step, || refresh.run_ordinary_write("", &implement).map_err(DriverError::Mysql))?;
+        self.emit_mv_refresh_step_plan_rows(step, refresh);
+        Ok(affected_rows)
     }
 
     /// Go master `executeRefreshMaterializedView`'s COMPLETE OUT OF PLACE

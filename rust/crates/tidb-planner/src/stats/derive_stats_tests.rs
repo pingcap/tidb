@@ -793,6 +793,8 @@ fn deriving_an_index_path_records_the_index_in_the_used_stats_ledger() {
     #[derive(Default)]
     struct Recorder(std::cell::RefCell<Vec<(i64, i64, bool, bool)>>);
     impl tidb_planner_core_operator_logicalop::plan_context::UsedStatsRecorder for Recorder {
+        fn record_used_info(&self, _physical_table_id: i64, _statistics: Option<&tidb_stats::Table>) {}
+
         fn record_used_item(
             &self,
             physical_table_id: i64,

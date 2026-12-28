@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{parse_enum, parse_enum_value, parse_set, parse_set_value, Collation, GoString};
+use crate::{parse_enum, parse_enum_value, parse_set, parse_set_value, Collation, Collator, GoString};
 use std::error::Error;
 
 /// Every row and assertion in `pkg/types/enum_test.go::TestEnum`: ten
@@ -23,7 +23,7 @@ fn test_enum() {
         &[(&["a", "b"], "a", 1), (&["a"], "b", 0), (&["a"], "1", 1)];
     for collation in [Collation::Utf8Mb4Bin, Collation::Utf8UnicodeCi] {
         for &(elements, name, expected) in parse_rows {
-            match parse_enum(elements, name, collation) {
+            match parse_enum(elements, name, Collator::New(collation)) {
                 Ok(value) => {
                     assert_ne!(expected, 0);
                     assert_eq!(value.to_string(), elements[expected - 1]);
@@ -49,7 +49,7 @@ fn test_enum() {
         (&["a"], "1", 1),
     ];
     for &(elements, name, expected) in ci_rows {
-        match parse_enum(elements, name, Collation::Utf8GeneralCi) {
+        match parse_enum(elements, name, Collator::New(Collation::Utf8GeneralCi)) {
             Ok(value) => {
                 assert_ne!(expected, 0);
                 assert_eq!(value.to_string(), elements[expected - 1]);
@@ -90,7 +90,7 @@ fn test_set() {
     ];
     for collation in [Collation::Utf8Mb4Bin, Collation::Utf8UnicodeCi] {
         for (name, expected_value, expected_name) in parse_rows {
-            let value = parse_set(&elements, name, collation).expect("original ParseSet success");
+            let value = parse_set(&elements, name, Collator::New(collation)).expect("original ParseSet success");
             assert_eq!(value.to_number(), expected_value as f64);
             assert_eq!(value.to_string(), expected_name);
             assert_eq!(value.copy(), value);
@@ -98,7 +98,7 @@ fn test_set() {
     }
 
     for (name, expected_value, expected_name) in [("A ", 1, "a"), ("a,B,a", 3, "a,b")] {
-        let value = parse_set(&elements, name, Collation::Utf8GeneralCi)
+        let value = parse_set(&elements, name, Collator::New(Collation::Utf8GeneralCi))
             .expect("original ParseSet_ci success");
         assert_eq!(value.to_number(), expected_value as f64);
         assert_eq!(value.to_string(), expected_name);
@@ -111,7 +111,7 @@ fn test_set() {
     }
 
     for name in ["a.e", "e.f"] {
-        assert!(parse_set(&elements, name, Collation::Utf8Mb4Bin).is_err());
+        assert!(parse_set(&elements, name, Collator::New(Collation::Utf8Mb4Bin)).is_err());
     }
     for number in [100, 16, 64] {
         assert!(parse_set_value(&elements, number).is_err());
@@ -120,7 +120,7 @@ fn test_set() {
 
 #[test]
 fn enum_and_set_preserve_exact_error_contexts_and_remaining_bits() {
-    let enum_item = parse_enum(&["a"], "bad", Collation::Utf8Mb4Bin).unwrap_err();
+    let enum_item = parse_enum(&["a"], "bad", Collator::New(Collation::Utf8Mb4Bin)).unwrap_err();
     assert_eq!(
         enum_item.context().as_utf8().unwrap(),
         "convert to MySQL enum failed: item bad is not in enum [a]"
@@ -140,7 +140,7 @@ fn enum_and_set_preserve_exact_error_contexts_and_remaining_bits() {
         "convert to MySQL enum failed: number 2 overflow enum boundary [1, 1]"
     );
 
-    let set_error = parse_set(&["a", "b"], "bad", Collation::Utf8Mb4Bin).unwrap_err();
+    let set_error = parse_set(&["a", "b"], "bad", Collator::New(Collation::Utf8Mb4Bin)).unwrap_err();
     assert_eq!(set_error.to_string(), "item bad is not in Set [a b]");
     let remaining = parse_set_value(&["a", "b", "c", "d"], 100).unwrap_err();
     assert_eq!(remaining.to_string(), "invalid number 96 for Set [a b c d]");
@@ -155,7 +155,7 @@ fn enum_set_preserve_raw_bytes_header_identity_and_explicit_copy() {
     let raw = GoString::from_bytes(vec![0xff]);
     let elements = [raw.clone(), GoString::from("tail")];
 
-    let enum_value = parse_enum(&elements, raw.as_bytes(), Collation::Binary).unwrap();
+    let enum_value = parse_enum(&elements, raw.as_bytes(), Collator::New(Collation::Binary)).unwrap();
     assert_eq!(enum_value.name_bytes(), [0xff]);
     assert!(enum_value.name().backing_ptr_eq(&raw));
     let enum_clone = enum_value.clone();
@@ -164,7 +164,7 @@ fn enum_set_preserve_raw_bytes_header_identity_and_explicit_copy() {
     assert!(!enum_copy.name().backing_ptr_eq(enum_value.name()));
     assert_eq!(enum_copy.name_bytes(), enum_value.name_bytes());
 
-    let enum_error = parse_enum(&elements, &[0xfe], Collation::Binary).unwrap_err();
+    let enum_error = parse_enum(&elements, &[0xfe], Collator::New(Collation::Binary)).unwrap_err();
     assert!(enum_error
         .message_bytes()
         .starts_with(b"convert to MySQL enum failed: item \xfe is not in enum [\xff tail]: "));

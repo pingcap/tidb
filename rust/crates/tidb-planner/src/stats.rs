@@ -209,6 +209,9 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                             .and_then(|context| context.derive_stats_sink)
                             .map(|sink| sink as _),
                     };
+                    if let Some(recorder) = derivation.used_stats_recorder {
+                        recorder.record_used_info(op.physical_table_id, op.statistic_table.as_deref());
+                    }
                     // Go `deriveStats4DataSource`: `fillIndexPath` for every
                     // index path before `deriveStatsByFilter`.
                     crate::access_path::ordinary::fill_index_paths(op, &derivation)?;

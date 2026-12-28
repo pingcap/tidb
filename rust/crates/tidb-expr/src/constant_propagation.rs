@@ -232,7 +232,9 @@ fn deal_with_possible_hybrid_type(
     }
     let member = column_type.with_elems_visible(|elements| match &value {
         Datum::Int(number) => tidb_datatype::parse_enum_value(elements, *number as u64).ok(),
-        Datum::String(name) => tidb_datatype::parse_enum_name(elements, name.bytes(), name.collation()).ok(),
+        Datum::String(name) => {
+            tidb_datatype::parse_enum_name(elements, name.bytes(), tidb_datatype::Collator::of(name.collation())).ok()
+        }
         _ => None,
     });
     match (member, value) {

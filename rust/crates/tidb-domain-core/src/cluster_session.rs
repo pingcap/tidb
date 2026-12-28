@@ -859,7 +859,7 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
     /// partitioned", so a Go cluster's partitioned tables were simply absent
     /// from this node's catalog. Go rebuilds the evaluable partition
     /// expression from `PartitionInfo.Expr` when it loads a table, and
-    /// `ddl::partition_spec_from_metadata` is that rebuild here.
+    /// `ddl::new_partition_expr` is that rebuild here.
     #[test]
     fn a_hash_partitioned_table_loads_with_its_routing_rebuilt() {
         let mut partition = tidb_model::partition::PartitionInfo {

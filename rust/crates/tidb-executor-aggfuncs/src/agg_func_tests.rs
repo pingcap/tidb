@@ -746,12 +746,12 @@ fn json(value: i64) -> Datum {
 
 fn gen_enum(name: &str) -> Datum {
     let collation = tidb_charset::Collation::DEFAULT;
-    Datum::Enum(tidb_datatype::parse_enum(&GEN_ELEMS, name, collation).expect("an element"), collation)
+    Datum::Enum(tidb_datatype::parse_enum(&GEN_ELEMS, name, tidb_datatype::Collator::of(collation)).expect("an element"), collation)
 }
 
 fn gen_set(name: &str) -> Datum {
     let collation = tidb_charset::Collation::DEFAULT;
-    Datum::Set(tidb_datatype::parse_set(&GEN_ELEMS, name, collation).expect("elements"), collation)
+    Datum::Set(tidb_datatype::parse_set(&GEN_ELEMS, name, tidb_datatype::Collator::of(collation)).expect("elements"), collation)
 }
 
 /// Go `TestMergePartialResult4MaxMin`.

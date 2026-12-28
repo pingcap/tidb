@@ -283,13 +283,32 @@ impl SchemaDiffs {
     }
 }
 
+/// New collations are off, as on a cluster that was bootstrapped with
+/// `new_collations_enabled_on_first_bootstrap = false`, until it is dropped.
+pub(super) struct OldCollations(bool);
+
+impl OldCollations {
+    pub(super) fn enter() -> Self {
+        let previous = Self(tidb_datatype::new_collation_enabled());
+        tidb_datatype::set_new_collation_enabled_for_test(false);
+        previous
+    }
+}
+
+impl Drop for OldCollations {
+    fn drop(&mut self) {
+        tidb_datatype::set_new_collation_enabled_for_test(self.0);
+    }
+}
+
 /// Replays the section `## name` of `recorded`, statements each followed by
 /// Go's `=> RS rows` (in any order), `=> ROWS rows` (in this order) or
 /// `=> ERR code message`; one without an answer line succeeds. A
 /// `=> NEXTGEN ` line gives the answer of Go's NextGen build where it is
 /// another one (`OK` for success). Timestamps in an error's text are not
 /// compared. The statement `tiflash replica T` gives table T an available
-/// TiFlash replica, on a store with a mock TiFlash node.
+/// TiFlash replica, on a store with a mock TiFlash node. A section that starts
+/// with the statement `old collations` runs with new collations off.
 pub(super) fn replay_go_answers(recorded: &str, name: &str) {
     const TIFLASH_REPLICA: &str = "tiflash replica ";
     let mut lines = recorded.lines().skip_while(|line| line.strip_prefix("## ") != Some(name)).skip(1).peekable();
@@ -299,6 +318,7 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
     } else {
         cop_backed_stack().0
     };
+    let _restore = lines.next_if_eq(&"old collations").map(|_| OldCollations::enter());
     let mut tk = session(&stack, 910);
     assert!(lines.peek().is_some(), "no section {name}");
     let mut differences = Vec::new();

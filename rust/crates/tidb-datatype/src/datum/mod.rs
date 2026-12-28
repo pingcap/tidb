@@ -1033,14 +1033,9 @@ pub fn sort_datums(datums: &mut [Datum]) -> Result<(), DatumValueError> {
         return Ok(());
     }
 
-    let use_new_collation = crate::new_collation_enabled();
     let mut last_error = None;
     go_sort_func_by(datums, |left, right| {
-        let collation = if use_new_collation {
-            right.collation().unwrap_or(Collation::Utf8Mb4Bin)
-        } else {
-            Collation::Binary
-        };
+        let collation = right.collation().unwrap_or(Collation::Utf8Mb4Bin);
         let (order, error) = match (left, right) {
             (Datum::Int(left), Datum::Int(right)) => (left.cmp(right), None),
             (Datum::String(left), Datum::String(right)) => {

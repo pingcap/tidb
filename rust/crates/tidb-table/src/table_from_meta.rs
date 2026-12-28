@@ -485,7 +485,7 @@ fn table_from_meta_impl(
         None => table.cols().iter_deref().collect(),
     };
     // A partitioned table is loadable when its partitioning is one this node
-    // can rebuild from METADATA. `partition_spec_from_metadata` reads Go's
+    // can rebuild from METADATA. `new_partition_expr` reads Go's
     // stored `PartitionInfo` -- the restored expression text, the columns,
     // and the definitions with their physical ids -- and returns the same
     // `PartitionExpr` a `CREATE TABLE` here would have built, so the read
@@ -980,7 +980,7 @@ pub fn partition_spec_for(
         .into_iter()
         .map(|column| column.original().to_owned())
         .collect();
-    crate::partition_metadata::partition_spec_from_metadata(
+    crate::partition_metadata::new_partition_expr(
         table_name,
         partition.partition_type,
         &partition.expr,

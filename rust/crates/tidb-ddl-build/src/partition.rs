@@ -2230,7 +2230,7 @@ mod tests {
 #[cfg(test)]
 mod load_permissiveness_tests {
     use super::*;
-    use tidb_table::partition_metadata::partition_spec_from_metadata;
+    use tidb_table::partition_metadata::new_partition_expr;
     use tidb_table::partition_routing::PartitionKind;
 
     /// Go's LOADER re-judges nothing. `newPartitionExpr`
@@ -2284,7 +2284,7 @@ mod load_permissiveness_tests {
         // claims it -- refusing here would make a table a Go cluster serves
         // unopenable.
         let (names, types) = int_column();
-        let spec = partition_spec_from_metadata(
+        let spec = new_partition_expr(
             "t",
             PartitionType::LIST,
             "`a`",
@@ -2312,7 +2312,7 @@ mod load_permissiveness_tests {
     fn a_range_table_whose_bounds_do_not_increase_loads() {
         // `checkPartitionByRange`'s 1493 is CREATE-only for the same reason.
         let (names, types) = int_column();
-        partition_spec_from_metadata(
+        new_partition_expr(
             "t",
             PartitionType::RANGE,
             "`a`",
@@ -2335,7 +2335,7 @@ mod load_permissiveness_tests {
         // (`:1453`). Refusing it made an ordinary table unreadable for the
         // length of the reorg.
         let (names, types) = int_column();
-        let spec = partition_spec_from_metadata(
+        let spec = new_partition_expr(
             "t",
             PartitionType::NONE,
             "",
