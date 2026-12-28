@@ -4120,11 +4120,16 @@ func (e *executor) renameColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Contex
 	}
 
 	modifyType := model.ModifyTypeRenameOnly
-	if e.serverStateSyncer != nil && e.serverStateSyncer.IsUpgradingState() {
-		// Older DDL owners do not recognize ModifyTypeRenameOnly and would route it
-		// to the reorg path; submit ModifyTypeNone while rolling upgrades can still
-		// run system-DB DDLs on an older owner.
-		modifyType = model.ModifyTypeNone
+	if bctx == nil && metadef.IsSystemRelatedDB(ident.Schema.L) && e.serverStateSyncer != nil {
+		// Older DDL owners route ModifyTypeRenameOnly to reorg. Read live state
+		// because the submitting non-owner's upgrade cache can be stale.
+		stateInfo, err := e.serverStateSyncer.GetGlobalState(e.ctx)
+		if err != nil {
+			return err
+		}
+		if stateInfo.State == serverstate.StateUpgrading {
+			modifyType = model.ModifyTypeNone
+		}
 	}
 	args := &model.ModifyColumnArgs{
 		Column:           newCol,

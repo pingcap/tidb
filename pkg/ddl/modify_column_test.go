@@ -2325,11 +2325,27 @@ func TestModifyColumnCheckQuotedIdentifiers(t *testing.T) {
 	})
 }
 
+type staleUpgradeSyncer struct {
+	serverstate.Syncer
+	reads  atomic.Int32
+	cached atomic.Bool
+}
+
+func (s *staleUpgradeSyncer) IsUpgradingState() bool { return s.cached.Load() }
+
+func (s *staleUpgradeSyncer) GetGlobalState(ctx context.Context) (*serverstate.StateInfo, error) {
+	s.reads.Add(1)
+	return s.Syncer.GetGlobalState(ctx)
+}
+
 func TestRenameColumnDuringUpgrade(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	syncer := dom.DDL().StateSyncer()
 	normal := serverstate.NewStateInfo(serverstate.StateNormalRunning)
+	submitter := &staleUpgradeSyncer{Syncer: syncer}
+	ddl.SetExecutorStateSyncerForTest(t, dom.DDL(), submitter)
+	tk.MustExec("create table test.t_rename_upgrade (a int)")
 	tk.MustExec("create table mysql.t_rename_upgrade (a int)")
 	t.Cleanup(func() {
 		err := syncer.UpdateGlobalState(context.Background(), normal)
@@ -2339,7 +2355,14 @@ func TestRenameColumnDuringUpgrade(t *testing.T) {
 
 	var submitted atomic.Pointer[model.ModifyColumnType]
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
-		if job.Type != model.ActionModifyColumn || job.TableName != "t_rename_upgrade" {
+		if job.TableName != "t_rename_upgrade" {
+			return
+		}
+		if job.Type == model.ActionMultiSchemaChange {
+			proxy := job.MultiSchemaInfo.SubJobs[0].ToProxyJob(job, 0)
+			job = &proxy
+		}
+		if job.Type != model.ActionModifyColumn {
 			return
 		}
 		args, err := model.GetModifyColumnArgs(job)
@@ -2351,17 +2374,35 @@ func TestRenameColumnDuringUpgrade(t *testing.T) {
 		submitted.CompareAndSwap(nil, &modifyType)
 	})
 
-	require.NoError(t, syncer.UpdateGlobalState(t.Context(), serverstate.NewStateInfo(serverstate.StateUpgrading)))
-	tk.MustExec("alter table mysql.t_rename_upgrade rename column a to b")
-	got := submitted.Swap(nil)
-	require.NotNil(t, got)
-	require.Equal(t, model.ModifyTypeNone, *got)
+	check := func(sql string, want model.ModifyColumnType, reads int32) {
+		t.Helper()
+		tk.MustExec(sql)
+		got := submitted.Swap(nil)
+		require.NotNil(t, got)
+		if *got != want {
+			t.Errorf("%s: got modify type %v, want %v", sql, *got, want)
+		}
+		if n := submitter.reads.Swap(0); n != reads {
+			t.Errorf("%s: got %d live state reads, want %d", sql, n, reads)
+		}
+	}
 
-	require.NoError(t, syncer.UpdateGlobalState(t.Context(), normal))
-	tk.MustExec("alter table mysql.t_rename_upgrade rename column b to a")
-	got = submitted.Load()
-	require.NotNil(t, got)
-	require.Equal(t, model.ModifyTypeRenameOnly, *got)
+	require.NoError(t, syncer.UpdateGlobalState(t.Context(), serverstate.NewStateInfo(serverstate.StateUpgrading)))
+	check("alter table mysql.t_rename_upgrade rename column a to b", model.ModifyTypeNone, 1)
+	submitter.cached.Store(true)
+	check("alter table mysql.t_rename_upgrade rename column b to c, add column d int", model.ModifyTypeRenameOnly, 0)
+
+	// Resume the user job only after jobsubmit has persisted it during the upgrade.
+	var resumed atomic.Bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() {
+		require.NoError(t, syncer.UpdateGlobalState(t.Context(), normal))
+		resumed.Store(true)
+	})
+	check("alter table test.t_rename_upgrade rename column a to b", model.ModifyTypeRenameOnly, 0)
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted")
+	require.True(t, resumed.Load())
+
+	check("alter table mysql.t_rename_upgrade rename column c to a", model.ModifyTypeRenameOnly, 1)
 }
 
 func TestRenameColumnRollbackFinishedArgs(t *testing.T) {
