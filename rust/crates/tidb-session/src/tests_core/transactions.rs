@@ -641,7 +641,7 @@ fn as_of_timestamp_reads_the_stores_history() {
     let sql = "SELECT count(*) FROM t AS OF TIMESTAMP @last_commit_ts";
     let statement = session.parse_statement(sql).unwrap();
     session.bind_committed_snapshot().unwrap();
-    let OpenedStatement::Rows(mut result) = session.open_record_set_parsed(statement, sql).unwrap()
+    let OpenedStatement::Rows(mut result) = session.open_record_set_parsed(statement, sql, None).unwrap()
     else {
         panic!("historical SELECT must retain its executor");
     };
@@ -665,7 +665,7 @@ fn as_of_timestamp_reads_the_stores_history() {
         {
             session.bind_committed_snapshot().unwrap();
             let StatementExecution::Rows(mut result) = session
-                .open_record_set_parsed(statement, sql)
+                .open_record_set_parsed(statement, sql, None)
                 .unwrap()
                 .attach(&mut session)
             else {
@@ -982,7 +982,7 @@ fn snapshot_provider_batch_result_close_preserves_outer_transaction_and_cursor_p
     let sql = "SELECT * FROM sp_close";
     let statement = session.parse_statement(sql).unwrap();
     session.bind_committed_snapshot().unwrap();
-    let OpenedStatement::Rows(mut result) = session.open_record_set_parsed(statement, sql).unwrap()
+    let OpenedStatement::Rows(mut result) = session.open_record_set_parsed(statement, sql, None).unwrap()
     else {
         panic!("query")
     };

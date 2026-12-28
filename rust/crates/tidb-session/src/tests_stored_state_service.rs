@@ -213,8 +213,8 @@ mod analyze {
     /// The planner's `Analyze` for `sql`.
     fn plan(session: &mut Session, sql: &str) -> tidb_planner::plan_builder::analyze::Analyze {
         let stmt = tidb_parser::parse(sql).unwrap();
-        match session.compile_statement(&stmt).unwrap() {
-            crate::identity::CompiledExecutor::Analyze(plan, _) => *plan,
+        match session.compile_statement(&stmt).unwrap().as_ref().and_then(|compiled| compiled.plan()) {
+            Some(tidb_planner::common_plans::Plan::Analyze(plan)) => (**plan).clone(),
             _ => panic!("{sql} plans an Analyze"),
         }
     }

@@ -519,10 +519,9 @@ pub struct Session {
     /// The system session an account statement's executor runs its
     /// `mysql.*` SQL on while the statement runs (Go `GetSysSession`).
     account_sql: Option<crate::user_table::AccountSql>,
-    /// The statement its node compiled ahead of the executor that runs it
-    /// ([`Session::compile_statement`]), which that executor's own compile
-    /// takes instead of building and checking the plan again.
-    precompiled: Option<crate::identity::PrecompiledStatement>,
+    /// The privilege requests the statement's `Compile` checked
+    /// ([`Session::compile_statement`]), until its observation begins.
+    compiled_privilege_requests: Vec<tidb_executor::table_privilege::TablePrivilegeRequest>,
     /// Go `preprocessor.inPrepare`: prepared DDL retains its prepared resolve context.
     in_prepare: bool,
     /// Go `Simple.IsFromRemote` / `SQLBindPlan.IsFromRemote`: the statement
@@ -1213,7 +1212,7 @@ impl Session {
             mem_db_footprint: Arc::default(),
             catalog,
             account_sql: None,
-            precompiled: None,
+            compiled_privilege_requests: Vec::new(),
             in_prepare: false,
             from_remote: false,
             domain_services: None,
@@ -2736,9 +2735,11 @@ impl Session {
         &mut self,
         stmt: Stmt,
         sql: &str,
+        compiled: Option<&mut crate::identity::CompiledStmt>,
     ) -> Result<StmtOutput, DriverError> {
         self.run_with_columns_using(sql, false, move |session| {
-            session.execute_statement_owned(stmt, sql)
+            session.begin_text_statement_boundary(&stmt);
+            session.execute_parsed_statement(sql, stmt, None, compiled.into())
         })
         .map(|(output, _)| output)
     }

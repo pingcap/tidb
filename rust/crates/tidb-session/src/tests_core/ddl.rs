@@ -2061,7 +2061,7 @@ fn table_cache_state_is_shared_metadata_and_guards_ddl() {
     {
         session.bind_committed_snapshot().unwrap();
         let StatementExecution::Rows(mut result) = session
-            .open_record_set_parsed(statement, sql)
+            .open_record_set_parsed(statement, sql, None)
             .unwrap()
             .attach(&mut session)
         else {

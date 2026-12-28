@@ -305,8 +305,7 @@ through `StatementVarSnapshot` (~130 fields), `StmtSessionVars`,
 (`dispatch.rs` and the cluster node's `run_statement`), three compile
 functions and about 20 entry points.
 Deferred: stable AST node ids. The marker scheme covers Go's pointer-keyed
-maps, and the one painful identity match (the precompiled walk found by deep
-AST equality) disappears with E3.
+maps.
 
 - [ ] E2 One StmtCtx per statement:
   - E2.0 Classify every `StmtContextData` and `Session` field as a Go
@@ -322,8 +321,10 @@ AST equality) disappears with E3.
   - Then typed sysvars behind one copy-on-write `Arc`, one family per slice,
     with a sysbench ladder before and after.
 - [ ] E3 One `ExecuteStmt`/`Compile`:
-  - A `CompiledStmt` (Go `ExecStmt`) carries the walked statement and the
-    preprocess answers; `precompiled`/`take_precompiled_preprocess` go.
+  - Go's one `ExecStmt` is still three types: `identity::CompiledStmt` (a
+    statement that is no query or DML, handed from the node's compile to its
+    executor), `CompiledDml` and `CompiledQuery` (kept for a pessimistic
+    retry). Join them.
   - One `execute_stmt` in `executeStmtImpl` order; the node's `run_statement`
     keeps connection-level work only.
   - Done: a text EXECUTE and `COM_STMT_EXECUTE` are one `PreparedExecution`

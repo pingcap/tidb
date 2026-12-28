@@ -200,7 +200,7 @@ impl tidb_executor::mview::MvSession for Session {
         sql: &str,
         stmt: &tidb_ast::Stmt,
     ) -> Result<(u64, u64), tidb_terror::MysqlError> {
-        self.node_conn().run_ordinary_write(sql, stmt)
+        self.node_conn().run_ordinary_write(sql, stmt, None)
     }
 
     fn refresh_latest_info_schema(&self) -> Arc<SessionExtendedInfoSchema> {

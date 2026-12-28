@@ -88,11 +88,11 @@ impl<'s> ClusterServerSession<'s> {
             let warnings_before = self.session.warnings().len();
             // Go's PREPARE preprocesses and builds the statement; its
             // privileges are EXECUTE's.
-            let executor = self
+            let compiled = self
                 .session
                 .compile_statement_for_prepare(prepared_ast.statement())
                 .map_err(MysqlError::from)?;
-            self.route_for(prepared_ast.statement(), &executor)?;
+            self.route_for(prepared_ast.statement(), compiled.as_ref())?;
             self.session.truncate_warnings(warnings_before);
             // Keep ordinary DML's parsed tree as well.  The MySQL binary
             // protocol prepares YCSB's INSERT/UPDATE/DELETE once and then
@@ -254,7 +254,7 @@ impl<'s> ClusterServerSession<'s> {
         self.session.set_binary_prepared_execution(false);
         match executed? {
             Executed::Done(outcome) => Ok(outcome),
-            Executed::Query(_) | Executed::Trace => {
+            Executed::Query(..) | Executed::Trace => {
                 Err(MysqlError::unknown("a prepared statement without a plan answered rows"))
             }
         }

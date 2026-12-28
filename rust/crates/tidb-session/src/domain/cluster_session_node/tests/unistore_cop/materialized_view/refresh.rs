@@ -1543,7 +1543,7 @@ fn must_exec_complete_delta_apply_implement_stmt(tk: &mut Session, schema: &str,
     let sql = implement.restore();
     let original = (tk.vars.in_mview_maintenance, tk.vars.restricted_sql);
     (tk.vars.in_mview_maintenance, tk.vars.restricted_sql) = (true, true);
-    let result = tk.node_conn().run_ordinary_write(&sql, &implement);
+    let result = tk.node_conn().run_ordinary_write(&sql, &implement, None);
     (tk.vars.in_mview_maintenance, tk.vars.restricted_sql) = original;
     result.unwrap_or_else(|error| panic!("{sql}: {error:?}"));
 }

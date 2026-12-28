@@ -25,7 +25,7 @@ pub(super) fn execute_refresh_operator(tk: &mut Session, stmt: tidb_ast::Refresh
     let sql = implement.restore();
     let original = (tk.vars.in_mview_maintenance, tk.vars.restricted_sql);
     (tk.vars.in_mview_maintenance, tk.vars.restricted_sql) = (true, true);
-    let result = tk.node_conn().run_ordinary_write(&sql, &implement);
+    let result = tk.node_conn().run_ordinary_write(&sql, &implement, None);
     (tk.vars.in_mview_maintenance, tk.vars.restricted_sql) = original;
     result.unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     let rows = tk.last_statement_analyzed_plan_rows().expect("the statement's analyzed plan");

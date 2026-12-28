@@ -195,10 +195,30 @@ pub(crate) fn query_has_lock(stmt: &Stmt) -> bool {
 /// A planner-owned SELECT tree offered to the ordinary statement executor.
 /// `used` records whether the schema still matched while the catalog was
 /// locked; a moved schema falls through to ordinary physical planning.
-struct RetainedSelectPlan<'a> {
+pub(crate) struct RetainedSelectPlan<'a> {
     physical: &'a mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     schema_version: u64,
     used: &'a mut bool,
+}
+
+/// The plan a statement brings to the statement funnel, which plans the
+/// others itself.
+#[derive(Default)]
+pub(crate) enum BroughtPlan<'a> {
+    #[default]
+    None,
+    /// A prepared SELECT's, from the plan cache.
+    Select(RetainedSelectPlan<'a>),
+    /// An INSERT's, UPDATE's or DELETE's, from the plan cache.
+    Dml(&'a mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>),
+    /// Any other statement's, from [`Session::compile_statement`].
+    Statement(&'a mut crate::identity::CompiledStmt),
+}
+
+impl<'a> From<Option<&'a mut crate::identity::CompiledStmt>> for BroughtPlan<'a> {
+    fn from(compiled: Option<&'a mut crate::identity::CompiledStmt>) -> Self {
+        compiled.map_or(Self::None, Self::Statement)
+    }
 }
 
 /// What one statement's compiles, with a binding's hints and without them,
@@ -1094,7 +1114,7 @@ impl Session {
     /// Parses and runs one statement (Go `session.ExecuteStmt` after `Parse`).
     pub fn execute_statement(&mut self, sql: &str) -> Result<StmtOutput, DriverError> {
         let stmt = self.parse_at_statement_boundary(sql)?;
-        self.execute_parsed_statement(sql, stmt, None)
+        self.execute_parsed_statement(sql, stmt, None, BroughtPlan::None)
     }
 
     /// [`Self::execute_statement`] over the statement a front end already
@@ -1106,7 +1126,7 @@ impl Session {
         sql: &str,
     ) -> Result<StmtOutput, DriverError> {
         self.begin_text_statement_boundary(&stmt);
-        self.execute_parsed_statement(sql, stmt, None)
+        self.execute_parsed_statement(sql, stmt, None, BroughtPlan::None)
     }
 
     /// Go `PlanCacheTracker.warnSkipPlanCache` for a prepared execution:
@@ -1146,8 +1166,7 @@ impl Session {
             sql,
             stmt,
             Some(privilege_requests),
-            None,
-            None,
+            BroughtPlan::None,
         )
     }
 
@@ -1281,12 +1300,11 @@ impl Session {
                     sql,
                     statement.clone(),
                     Some(privilege_requests),
-                    Some(RetainedSelectPlan {
+                    BroughtPlan::Select(RetainedSelectPlan {
                         physical,
                         schema_version: execution.schema_version(),
                         used: &mut used,
                     }),
-                    None,
                 )
             })
             .ok_or_else(|| {
@@ -1356,11 +1374,11 @@ impl Session {
                     }
                     None => statement.clone(),
                 };
-                let output = self.execute_parsed_statement_with_dml_plan(
+                let output = self.execute_parsed_statement(
                     sql,
                     compiled,
                     Some(privilege_requests),
-                    physical,
+                    BroughtPlan::Dml(physical),
                 );
                 // Staged for this execution only, taken or not.
                 self.statement_handles.staged_preprocess = None;
@@ -1784,7 +1802,7 @@ impl Session {
             .map(|(_, catalog)| catalog);
         let read = provider(ts, self.current_resource_group(), schema)?;
         self.statement_snapshot = Some((ts, read));
-        match self.execute_parsed_statement_inner("", statement, None, None, None, None) {
+        match self.execute_parsed_statement_inner("", statement, None, None, BroughtPlan::None) {
             Ok(PendingExecution::Query(mut query)) => {
                 query.transaction_end = QueryTransactionEnd::SnapshotRead;
                 Ok(PendingExecution::Query(query))
@@ -1809,7 +1827,7 @@ impl Session {
         let lasts = is_staleness && !self.is_autocommit();
         self.open_stale_transaction(ts, is_staleness, !self.is_autocommit())?;
         self.running_as_of = true;
-        let outcome = self.execute_parsed_statement_inner("", stripped, None, None, None, None);
+        let outcome = self.execute_parsed_statement_inner("", stripped, None, None, BroughtPlan::None);
         self.running_as_of = false;
         match outcome {
             Ok(PendingExecution::Query(mut query)) => {
@@ -1834,61 +1852,29 @@ impl Session {
     }
 
     #[inline(never)] // seldom run: kept out of its hot caller
-    fn execute_parsed_statement(
+    pub(crate) fn execute_parsed_statement(
         &mut self,
         sql: &str,
         stmt: Stmt,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
+        plan: BroughtPlan<'_>,
     ) -> Result<StmtOutput, DriverError> {
-        self.execute_parsed_statement_with_optional_physical_plan(sql, stmt, prepared, None, None)
-    }
-
-    fn execute_parsed_statement_with_dml_plan(
-        &mut self,
-        sql: &str,
-        stmt: Stmt,
-        prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
-        physical: &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
-    ) -> Result<StmtOutput, DriverError> {
-        self.execute_parsed_statement_with_optional_physical_plan(
-            sql,
-            stmt,
-            prepared,
-            None,
-            Some(physical),
-        )
-    }
-
-    fn execute_parsed_statement_with_optional_physical_plan(
-        &mut self,
-        sql: &str,
-        stmt: Stmt,
-        prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
-        select_plan: Option<RetainedSelectPlan<'_>>,
-        dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
-    ) -> Result<StmtOutput, DriverError> {
-        self.prepare_parsed_statement_with_optional_physical_plan(
-            sql,
-            stmt,
-            prepared,
-            select_plan,
-            dml_plan,
-        )?
-        .collect(self)
+        self.prepare_parsed_statement_with_optional_physical_plan(sql, stmt, prepared, plan)?.collect(self)
     }
 
     /// Opens a parsed statement for a front end that retains its own snapshot.
-    pub fn open_record_set_parsed(
+    pub(crate) fn open_record_set_parsed(
         &mut self,
         stmt: Stmt,
         sql: &str,
+        compiled: Option<&mut crate::identity::CompiledStmt>,
     ) -> Result<crate::OpenedStatement, DriverError> {
         self.begin_statement_execution(sql)?;
         self.begin_text_statement_boundary(&stmt);
         // Go `Compile`'s `CountStmtNode`, once the query is planned.
         let count = self.stmt_node_count(&stmt);
         let result =
-            self.prepare_parsed_statement_with_optional_physical_plan(sql, stmt, None, None, None);
+            self.prepare_parsed_statement_with_optional_physical_plan(sql, stmt, None, compiled.into());
         if let (Ok(_), Some(count)) = (&result, count) {
             count.record();
         }
@@ -1900,8 +1886,7 @@ impl Session {
         sql: &str,
         stmt: Stmt,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
-        select_plan: Option<RetainedSelectPlan<'_>>,
-        dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
+        plan: BroughtPlan<'_>,
     ) -> Result<PendingExecution, DriverError> {
         // Go charges `SessionExecuteCompileDuration` for every statement whose
         // compile succeeds (`session.go:2624`); a failed compile returns
@@ -1921,7 +1906,7 @@ impl Session {
         }
         self.statement_handles.preprocessed = false;
         let result =
-            self.prepare_parsed_statement_compile_phase(sql, stmt, prepared, select_plan, dml_plan);
+            self.prepare_parsed_statement_compile_phase(sql, stmt, prepared, plan);
         if result.is_err() && !self.statement_handles.preprocessed {
             self.set_compile_failed();
         }
@@ -1972,8 +1957,7 @@ impl Session {
         sql: &str,
         mut stmt: Stmt,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
-        select_plan: Option<RetainedSelectPlan<'_>>,
-        dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
+        mut plan: BroughtPlan<'_>,
     ) -> Result<PendingExecution, DriverError> {
         // A statement locks nothing until its preprocessing decides it does
         // (`record_mdl_related_tables`), unless a cached EXECUTE recorded its
@@ -2003,13 +1987,12 @@ impl Session {
         let region = (!CompileDepth::is_nested())
             .then(|| tidb_tracing::start_thread_region("planner.Preprocess"));
         // A statement the node compiled ([`Self::compile_statement`]) was
-        // walked there: its preprocessed statement and the walk's answers
-        // continue here, as Go's one `Compile` carries them to `Optimize`.
-        let staged = match self.statement_handles.staged_preprocess.take() {
-            Some(staged) => Some(staged),
-            None => self
-                .take_precompiled_preprocess(&stmt)
-                .map(|(walked, scan)| crate::StagedPreprocess::Replace(walked, scan)),
+        // walked there.
+        let staged = match &mut plan {
+            BroughtPlan::Statement(compiled) => {
+                compiled.preprocessed.take().map(|(walked, scan)| crate::StagedPreprocess::Replace(walked, scan))
+            }
+            _ => self.statement_handles.staged_preprocess.take(),
         };
         let mut scan = match staged {
             // The statement handed in is already the walked one.
@@ -2130,7 +2113,7 @@ impl Session {
         // The pessimistic lock step and its retry are the store session's
         // statement loop (Go `handlePessimisticDML`, `StatementLifecycle`).
         let execution =
-            self.execute_parsed_statement_inner(sql, stmt, Some(&scan.table_names), prepared, select_plan, dml_plan);
+            self.execute_parsed_statement_inner(sql, stmt, Some(&scan.table_names), prepared, plan);
         let execution = execution?;
         // Go runs a statement without a result set through
         // `handleNoDelayExecutor`, whose `TryNewCacheChunk` draws from the
@@ -2566,8 +2549,7 @@ impl Session {
         stmt: Stmt,
         table_names: Option<&[(tidb_ast::Name, tidb_ast::Name)]>,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
-        select_plan: Option<RetainedSelectPlan<'_>>,
-        dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
+        plan: BroughtPlan<'_>,
     ) -> Result<PendingExecution, DriverError> {
         // The paths are recorded as the statement starts; their schema checks
         // run once the statement set up its transaction context (a stale
@@ -2582,7 +2564,7 @@ impl Session {
             self.record_assert("assertTxnManagerInRunStmt");
             check_run_stmt = true;
         });
-        let execution = self.plan_and_execute_parsed_statement(sql, stmt, table_names, prepared, select_plan, dml_plan);
+        let execution = self.plan_and_execute_parsed_statement(sql, stmt, table_names, prepared, plan);
         if execution.is_ok() && (check_compile || check_run_stmt) {
             self.assert_txn_manager_info_schema(None);
         }
@@ -2654,6 +2636,7 @@ impl Session {
         &mut self,
         stmt: &Stmt,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
+        compiled: Option<&mut crate::identity::CompiledStmt>,
     ) -> Result<std::ops::ControlFlow<PendingExecution, bool>, DriverError> {
         use std::ops::ControlFlow;
         // `apply_schema_stmt` dispatches administrative statements early.
@@ -2669,7 +2652,7 @@ impl Session {
         // Go `Compile` for every statement that is not a query or DML: the
         // preprocessor, then `PlanBuilder.Build`'s visit infos, checked while
         // the statement is still side-effect free.
-        let compiled = self.compile_stmt(stmt, prepared).inspect_err(|_| self.set_compile_failed())?;
+        let compiled = self.compile_stmt(stmt, prepared, compiled).inspect_err(|_| self.set_compile_failed())?;
         // An IMPORT INTO has its plan; another statement here plans nothing, or
         // in its own executor.
         if compiled.is_some() && matches!(stmt, Stmt::Dml(_)) {
@@ -2761,8 +2744,7 @@ impl Session {
         stmt: Stmt,
         table_names: Option<&[(tidb_ast::Name, tidb_ast::Name)]>,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
-        select_plan: Option<RetainedSelectPlan<'_>>,
-        dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
+        mut plan: BroughtPlan<'_>,
     ) -> Result<PendingExecution, DriverError> {
         // Where the statement's warnings begin: what a pessimistic retry
         // truncates back to (Go `StatementContext.ResetForRetry`), the parser's
@@ -2791,7 +2773,7 @@ impl Session {
             if let tidb_ast::AdminStmt::Do(exprs) = &**admin {
                 let query = do_projection_query(exprs)?;
                 self.vars.stmt_type_is_do = true;
-                let result = self.execute_parsed_statement(sql, query, prepared);
+                let result = self.execute_parsed_statement(sql, query, prepared, BroughtPlan::None);
                 self.vars.stmt_type_is_do = false;
                 result?;
                 return Ok(PendingExecution::Complete(StmtOutput::Affected(0)));
@@ -2817,7 +2799,11 @@ impl Session {
             self.refuse_pinned_historical_read(&stmt)?;
             false
         } else {
-            match self.execute_control_statement(&stmt, prepared)? {
+            let compiled = match &mut plan {
+                BroughtPlan::Statement(compiled) => Some(&mut **compiled),
+                _ => None,
+            };
+            match self.execute_control_statement(&stmt, prepared, compiled)? {
                 std::ops::ControlFlow::Break(done) => return Ok(done),
                 std::ops::ControlFlow::Continue(privileges_checked) => privileges_checked,
             }
@@ -2838,6 +2824,11 @@ impl Session {
             self.bind_statement_hints_with_sql(&stmt)
         } else {
             None
+        };
+        let (select_plan, dml_plan) = match plan {
+            BroughtPlan::Select(plan) => (Some(plan), None),
+            BroughtPlan::Dml(plan) => (None, Some(plan)),
+            BroughtPlan::Statement(_) | BroughtPlan::None => (None, None),
         };
         let run = CompileInputs {
             sql,

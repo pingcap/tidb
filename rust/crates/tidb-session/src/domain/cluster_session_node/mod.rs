@@ -178,7 +178,8 @@ use tidb_executor::stats_exec::StatsExec as _;
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 
 use crate::domain::resultset_source::ResultSetSource;
-use crate::identity::CompiledExecutor;
+use crate::identity::CompiledStmt;
+use tidb_planner::common_plans::Plan;
 use tidb_privilege::PrivilegeRegistry;
 use crate::{GlobalSysvars, Session, StmtKind, StmtOutput};
 use tidb_ast::Stmt;
@@ -276,7 +277,7 @@ enum StatementRoute {
     /// `DDLExec.Next` over a LOCAL temporary table).
     SessionDdl,
     /// One `ANALYZE TABLE`, per table it named.
-    Analyze(Box<tidb_planner::plan_builder::analyze::Analyze>, Option<crate::identity::BuildContext>),
+    Analyze(Box<tidb_planner::plan_builder::analyze::Analyze>, Option<tidb_sessionctx::StmtContext>),
     /// One LOAD STATS statement awaiting its client-local file bytes.
     LoadStats,
     /// One foreground dump of this node's pending statistics deltas.
@@ -305,7 +306,7 @@ enum Executed {
     Done(WriteOutcome),
     /// A query compiled; its record set is the caller's to open, inside
     /// the `session.ExecuteStmt` region still held.
-    Query(tidb_tracing::ThreadRegionScope),
+    Query(tidb_tracing::ThreadRegionScope, Option<Box<CompiledStmt>>),
     /// An `ADMIN TRACE` compiled; the wrapped statement is the caller's to run.
     Trace,
 }
@@ -993,10 +994,11 @@ impl<'s> ClusterServerSession<'s> {
     /// Runs an ordinary write statement (INSERT, UPDATE, DELETE and the like)
     /// through the statement lifecycle and answers its affected-row count and
     /// last insert id.
-    pub fn run_ordinary_write(
+    pub(crate) fn run_ordinary_write(
         &mut self,
         sql: &str,
         stmt: &Stmt,
+        mut compiled: Option<&mut CompiledStmt>,
     ) -> Result<(u64, u64), MysqlError> {
         let owned = sql.to_owned();
         let resource_group = self.session.statement_resource_group(stmt).into_owned();
@@ -1034,7 +1036,7 @@ impl<'s> ClusterServerSession<'s> {
                 Some(crate::dispatch::ExecStmt::Dml(compiled)) => {
                     session.exec_compiled_dml_retry(compiled, &owned)
                 }
-                _ => session.exec_statement_parsed(stmt.clone(), &owned),
+                _ => session.exec_statement_parsed(stmt.clone(), &owned, compiled.as_deref_mut()),
             }
             .map_err(MysqlError::from)?
             {
@@ -1317,8 +1319,9 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         sql: &str,
         stmt: &Stmt,
+        compiled: Option<&mut CompiledStmt>,
     ) -> Result<WriteOutcome, MysqlError> {
-        let (affected_rows, last_insert_id) = self.run_ordinary_write(sql, stmt)?;
+        let (affected_rows, last_insert_id) = self.run_ordinary_write(sql, stmt, compiled)?;
         Ok(WriteOutcome {
             affected_rows,
             last_insert_id,
@@ -1345,7 +1348,7 @@ impl<'s> ClusterServerSession<'s> {
         execute: impl FnOnce(&mut Self) -> Result<WriteOutcome, MysqlError>,
     ) -> Result<WriteOutcome, MysqlError> {
         self.session.begin_routed_statement_observation(sql, stmt);
-        self.session.observe_precompiled_privilege_tables();
+        self.session.observe_compiled_privilege_tables();
         let result = execute(self);
         if result.is_ok() {
             // Go `handleNoDelayExecutor`'s `TryNewCacheChunk`.
@@ -1425,12 +1428,16 @@ impl<'s> ClusterServerSession<'s> {
     fn route_for(
         &mut self,
         stmt: &tidb_ast::Stmt,
-        executor: &CompiledExecutor,
+        compiled: Option<&CompiledStmt>,
     ) -> Result<StatementRoute, MysqlError> {
-        match executor {
+        let Some(plan) = compiled.and_then(CompiledStmt::plan) else {
+            return Ok(StatementRoute::Ordinary);
+        };
+        match plan {
             // Go `SimpleExec.Next` switches on the statement node.
-            CompiledExecutor::Simple(planned) => {
-                if let Stmt::Admin(admin) = planned.as_ref() {
+            Plan::Simple(simple) => {
+                let planned = &simple.statement;
+                if let Stmt::Admin(admin) = planned {
                     match admin.as_ref() {
                         tidb_ast::AdminStmt::RefreshStats(refresh) => {
                             return Ok(StatementRoute::RefreshStats(refresh.clone(), planned.restore()));
@@ -1454,9 +1461,13 @@ impl<'s> ClusterServerSession<'s> {
                 }
                 Ok(StatementRoute::Ordinary)
             }
-            CompiledExecutor::LoadStats => Ok(StatementRoute::LoadStats),
-            CompiledExecutor::Analyze(plan, build_ctx) => Ok(StatementRoute::Analyze(plan.clone(), build_ctx.clone())),
-            CompiledExecutor::StatsLock => {
+            Plan::LoadStats(_) => Ok(StatementRoute::LoadStats),
+            // A routed ANALYZE is not built again, so its planner warnings
+            // stay with the plan.
+            Plan::Analyze(plan) => {
+                Ok(StatementRoute::Analyze(plan.clone(), compiled.and_then(CompiledStmt::build_ctx).cloned()))
+            }
+            Plan::LockStats(_) | Plan::UnlockStats(_) => {
                 // Go's preprocessor resolves the named tables.
                 if let Stmt::Admin(admin) = stmt {
                     if let tidb_ast::AdminStmt::LockStats(lock) | tidb_ast::AdminStmt::UnlockStats(lock) = &**admin {
@@ -1482,7 +1493,7 @@ impl<'s> ClusterServerSession<'s> {
             // returns before `NewTxnInStmt`; every other DDL commits the open
             // transaction first and then meets the DDL executor's checks
             // ([`Self::run_ddl_exec`]).
-            CompiledExecutor::Ddl => match stmt {
+            Plan::Ddl(_) => match stmt {
                 Stmt::Ddl(ddl) => match self.session.ddl_exec_next(ddl) {
                     tidb_executor::ddl_exec::DdlExecNext::Job
                     | tidb_executor::ddl_exec::DdlExecNext::DropTableJob { .. } => {
@@ -1495,10 +1506,12 @@ impl<'s> ClusterServerSession<'s> {
             // Go `reloadClusterBindings`: "broadcast the reload bindings
             // command to the entire cluster, including the current node
             // itself."
-            CompiledExecutor::ReloadClusterBindings => {
+            Plan::SqlBind(bind)
+                if matches!(bind.op, tidb_planner::common_plans::SqlBindOp::ReloadClusterBindings) =>
+            {
                 Ok(StatementRoute::Broadcast("ADMIN RELOAD BINDINGS".to_owned()))
             }
-            CompiledExecutor::Other => Ok(StatementRoute::Ordinary),
+            _ => Ok(StatementRoute::Ordinary),
         }
     }
 
@@ -1513,6 +1526,7 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         sql: &str,
         stmt: &Stmt,
+        compiled: Option<&mut CompiledStmt>,
     ) -> Result<WriteOutcome, MysqlError> {
         if Session::simple_exec_new_txn_in_stmt(stmt) {
             // `GrantExec` checks its table first: a GRANT refused there does
@@ -1528,7 +1542,7 @@ impl<'s> ClusterServerSession<'s> {
         }
         self
             .session
-            .exec_statement_parsed(stmt.clone(), sql)
+            .exec_statement_parsed(stmt.clone(), sql, compiled)
             .map_err(MysqlError::from)?;
         // Go answers an account statement with an OK packet carrying no rows,
         // whether it changed anything or was an `IF [NOT] EXISTS` no-op.
@@ -1570,7 +1584,7 @@ impl<'s> ClusterServerSession<'s> {
                 self.observe_routed_write(sql, stmt, |node| node.run_session_ddl(sql, stmt))
             }
             StatementRoute::Analyze(plan, build_ctx) => {
-                self.observe_routed_write(sql, stmt, |node| node.run_analyze(&plan, build_ctx.as_ref().map(|ctx| &ctx.0)))
+                self.observe_routed_write(sql, stmt, |node| node.run_analyze(&plan, build_ctx.as_ref()))
             }
             // Go `LoadStatsExec` records the path and the connection reads the
             // file from the client; a session's own reader is that transfer.
@@ -1861,7 +1875,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         stmt: Stmt,
         sql: &str,
     ) -> Result<StmtOutput, tidb_driver_error::DriverError> {
-        self.session.exec_statement_parsed(stmt, sql)
+        self.session.exec_statement_parsed(stmt, sql, None)
     }
 
     fn statement_insert_id(&self) -> u64 {
@@ -2008,7 +2022,7 @@ impl<'s> ClusterServerSession<'s> {
         }
         match executed {
             Executed::Done(_) => Ok(None),
-            Executed::Query(_execute_stmt) => self.open_query(sql, stmt).map(Some),
+            Executed::Query(_execute_stmt, compiled) => self.open_query(sql, stmt, compiled).map(Some),
             Executed::Trace => self.execute_trace(sql, stmt).map(Some),
         }
     }
@@ -2074,7 +2088,7 @@ impl<'s> ClusterServerSession<'s> {
                 if let Some(target @ Stmt::Ddl(_)) = explain.statement().filter(|_| explain.analyze) {
                     let executed = self
                         .compile(sql, target)
-                        .and_then(|compiled| self.run_without_result(compiled, sql, target));
+                        .and_then(|(kind, mut compiled)| self.run_without_result(kind, sql, target, compiled.as_deref_mut()));
                     if let Err(error) = executed {
                         if record_failure {
                             self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
@@ -2136,7 +2150,7 @@ impl<'s> ClusterServerSession<'s> {
         }
         let compiled_here = match (&compiled, compile_started) {
             (
-                Ok(CompiledStatement::StoredState(_) | CompiledStatement::Simple | CompiledStatement::AccountSimple),
+                Ok((CompiledStatement::StoredState(_) | CompiledStatement::Simple | CompiledStatement::AccountSimple, _)),
                 Some(started),
             ) => {
                 self.session.observe_compile_duration(started.elapsed());
@@ -2146,19 +2160,19 @@ impl<'s> ClusterServerSession<'s> {
         };
         // Go `Compile`'s `CountStmtNode` once the plan is built; a query is
         // planned when it is opened, which counts it.
-        if matches!(&compiled, Ok(compiled) if !matches!(compiled, CompiledStatement::Query)) {
+        if matches!(&compiled, Ok((kind, _)) if !matches!(kind, CompiledStatement::Query)) {
             self.session.count_stmt_node(stmt);
         }
         let compiled = match compiled {
-            Ok(CompiledStatement::Query) => return Ok(Executed::Query(execute_stmt)),
+            Ok((CompiledStatement::Query, compiled)) => return Ok(Executed::Query(execute_stmt, compiled)),
             // Go `TraceExec` runs the statement it wraps and reports its spans.
-            Ok(CompiledStatement::Trace) => return Ok(Executed::Trace),
+            Ok((CompiledStatement::Trace, _)) => return Ok(Executed::Trace),
             compiled => compiled,
         };
-        let executed = compiled.and_then(|compiled| {
+        let executed = compiled.and_then(|(kind, mut compiled)| {
             self.session.set_statement_telemetry_info(stmt);
             self.session.statement_handles.compile_observed = compiled_here;
-            let outcome = self.run_without_result(compiled, sql, stmt);
+            let outcome = self.run_without_result(kind, sql, stmt, compiled.as_deref_mut());
             self.session.statement_handles.compile_observed = false;
             // Go `runStmt`: `updateTelemetryMetric` follows `Exec`, whatever
             // it returned.
@@ -2311,7 +2325,7 @@ impl<'s> ClusterServerSession<'s> {
             // The load is an ordinary write over the client's file.
             self.session.set_load_data_reader_builder(std::sync::Arc::downgrade(file));
             let outcome = self.observe_routed_statement(sql, stmt, true, |node| {
-                node.execute_ordinary_write_parsed(sql, stmt)
+                node.execute_ordinary_write_parsed(sql, stmt, None)
             });
             self.session.clear_local_infile();
             return outcome;
@@ -2410,7 +2424,7 @@ impl<'s> ClusterServerSession<'s> {
         })?;
         Ok(match self.run_statement(sql, &stmt, false)? {
             Executed::Done(outcome) => Some(outcome),
-            Executed::Query(_) | Executed::Trace => None,
+            Executed::Query(..) | Executed::Trace => None,
         })
     }
 
@@ -2510,8 +2524,6 @@ impl<'s> ClusterServerSession<'s> {
             self.session.start_statement_transaction_scope();
         }
         self.session.count_txn_statement(!continues);
-        // No plan the previous statement compiled outlives it.
-        self.session.clear_precompiled_statement();
         // A statement without a query result leaves no result field names.
         self.session.last_result_output_names = tidb_datatype::OutputNames::default();
         // Go resolves and plans against the current infoschema before it
@@ -2544,7 +2556,7 @@ impl<'s> ClusterServerSession<'s> {
     /// `ExecuteStmt`'s `validateStatementReadOnlyInStaleness`
     /// (`session.go:2485`), and starts with `checkSEMStmt`, as Go's
     /// `PlanBuilder.Build` does for every statement.
-    fn compile(&mut self, sql: &str, stmt: &Stmt) -> Result<CompiledStatement, MysqlError> {
+    fn compile(&mut self, sql: &str, stmt: &Stmt) -> Result<(CompiledStatement, Option<Box<CompiledStmt>>), MysqlError> {
         // Go `validateStatementInTxn` asks `vars.InTxn()`: a BEGIN, or an
         // autocommit-off transaction once it activated -- not one a
         // statement that read nothing left pending.
@@ -2562,7 +2574,11 @@ impl<'s> ClusterServerSession<'s> {
     }
 
     /// Go `Compiler.Compile` and the executor its plan builds.
-    fn compile_validated(&mut self, sql: &str, stmt: &Stmt) -> Result<CompiledStatement, MysqlError> {
+    fn compile_validated(
+        &mut self,
+        sql: &str,
+        stmt: &Stmt,
+    ) -> Result<(CompiledStatement, Option<Box<CompiledStmt>>), MysqlError> {
         self
             .session
             .validate_statement_read_only_mode(stmt)
@@ -2575,7 +2591,7 @@ impl<'s> ClusterServerSession<'s> {
         // Go `buildDDL` builds a CREATE VIEW body, whose non-correlated
         // subqueries `Build` evaluates (`EvalSubqueryFirstRow`), so that one
         // DDL compiles with a statement snapshot to read through.
-        let executor = if matches!(stmt, Stmt::Ddl(ddl) if matches!(**ddl, tidb_ast::DdlStmt::CreateView(_)))
+        let mut compiled = if matches!(stmt, Stmt::Ddl(ddl) if matches!(**ddl, tidb_ast::DdlStmt::CreateView(_)))
         {
             let resource_group = self.session.current_resource_group().to_owned();
             self.probe_statement(StatementReadShape::Unknown, &resource_group, |session| {
@@ -2587,26 +2603,31 @@ impl<'s> ClusterServerSession<'s> {
                 .compile_statement(stmt)
                 .map_err(MysqlError::from)?
         };
+        let kind = self.compiled_statement(stmt, compiled.as_mut())?;
+        Ok((kind, compiled.map(Box::new)))
+    }
+
+    /// How the node runs `stmt`, by the plan `Compile` built.
+    fn compiled_statement(&mut self, stmt: &Stmt, compiled: Option<&mut CompiledStmt>) -> Result<CompiledStatement, MysqlError> {
+        let simple = matches!(compiled.as_ref().and_then(|compiled| compiled.plan()), Some(Plan::Simple(_)));
         // An account statement's `SimpleExec` commits the user's transaction
         // after `Compile` ([`Self::run_account_executor`]).
-        if matches!(executor, CompiledExecutor::Simple(_)) && Session::is_account_statement(stmt) {
+        if simple && Session::is_account_statement(stmt) {
             return Ok(CompiledStatement::AccountSimple);
         }
         // The node's own executors answer whatever shape the plan has.
-        let route = self.route_for(stmt, &executor)?;
+        let route = self.route_for(stmt, compiled.as_deref())?;
         if !matches!(route, StatementRoute::Ordinary) {
             // Go's preprocessor writes `StmtCtx` as it walks (the noop
             // warnings, `IgnoreCalcFoundRows`); a stored-state statement
             // leaves the funnel whose compile phase would take that walk.
-            if let Some((_, mut scan)) = self.session.take_precompiled_preprocess(stmt) {
+            if let Some((_, mut scan)) = compiled.and_then(|compiled| compiled.preprocessed.take()) {
                 self.session.record_preprocess_effects(&mut scan);
             }
             return Ok(CompiledStatement::StoredState(route));
         }
         // The session's FLUSH commits it the same way (`SimpleExec.autoNewTxn`).
-        if matches!(executor, CompiledExecutor::Simple(_))
-            && Session::simple_exec_new_txn_in_stmt(stmt)
-        {
+        if simple && Session::simple_exec_new_txn_in_stmt(stmt) {
             return Ok(CompiledStatement::AccountSimple);
         }
         if matches!(stmt, Stmt::Session(node) if matches!(node.as_ref(), tidb_ast::SessionStmt::Set(_) | tidb_ast::SessionStmt::SetPassword(_)))
@@ -2614,11 +2635,7 @@ impl<'s> ClusterServerSession<'s> {
             return Ok(CompiledStatement::Set);
         }
         if self.session.statement_kind_parsed(stmt) == StmtKind::Write {
-            return Ok(if matches!(executor, CompiledExecutor::Simple(_)) {
-                CompiledStatement::Simple
-            } else {
-                CompiledStatement::Write
-            });
+            return Ok(if simple { CompiledStatement::Simple } else { CompiledStatement::Write });
         }
         if matches!(stmt, Stmt::Admin(admin) if matches!(admin.as_ref(), tidb_ast::AdminStmt::Trace(_)))
         {
@@ -2630,11 +2647,12 @@ impl<'s> ClusterServerSession<'s> {
     /// Go's `runStmt` for a compiled statement that answers no result set.
     fn run_without_result(
         &mut self,
-        compiled: CompiledStatement,
+        kind: CompiledStatement,
         sql: &str,
         stmt: &Stmt,
+        compiled: Option<&mut CompiledStmt>,
     ) -> Result<WriteOutcome, MysqlError> {
-        match compiled {
+        match kind {
             CompiledStatement::StoredState(route) => self.auto_commit_after_stmt(|node| {
                 Ok(node
                     .run_routed_statement(route, sql, stmt)?
@@ -2644,10 +2662,10 @@ impl<'s> ClusterServerSession<'s> {
             // lifecycle: a value's subquery reads the statement snapshot,
             // and a failure is recorded as the statement's error.
             CompiledStatement::AccountSimple => self.auto_commit_after_stmt(|node| {
-                node.observe_routed_write(sql, stmt, |node| node.run_account_executor(sql, stmt))
+                node.observe_routed_write(sql, stmt, |node| node.run_account_executor(sql, stmt, compiled))
             }),
             CompiledStatement::Set => self.observe_routed_write(sql, stmt, |node| {
-                let outcome = node.execute_ordinary_write_parsed(sql, stmt)?;
+                let outcome = node.execute_ordinary_write_parsed(sql, stmt, compiled)?;
                 // SET autocommit=1 may commit the open transaction.
                 node.commit_if_session_left_transaction()?;
                 Ok(outcome)
@@ -2655,7 +2673,7 @@ impl<'s> ClusterServerSession<'s> {
             // Go `session.ExecuteStmt`: compile and `runStmt`, the autocommit
             // commit included.
             CompiledStatement::Write | CompiledStatement::Simple => self.observe_routed_write(sql, stmt, |node| {
-                node.execute_ordinary_write_parsed(sql, stmt)
+                node.execute_ordinary_write_parsed(sql, stmt, compiled)
             }),
             CompiledStatement::Trace | CompiledStatement::Query => {
                 unreachable!("a result-set plan is opened, not run for an outcome")
@@ -2682,13 +2700,13 @@ impl<'s> ClusterServerSession<'s> {
             Executed::Done(outcome) => Ok(QueryResult::new(Box::new(
                 crate::domain::pipeline_session::affected_rows_source(outcome.affected_rows),
             ))),
-            Executed::Query(_execute_stmt) => self.open_query(sql, stmt),
+            Executed::Query(_execute_stmt, compiled) => self.open_query(sql, stmt, compiled),
             Executed::Trace => self.execute_trace(sql, stmt),
         }
     }
 
     /// Go's `runStmt` for a statement that answers a result set.
-    fn open_query(self, sql: &str, stmt: &Stmt) -> Result<QueryResult<'s>, MysqlError> {
+    fn open_query(self, sql: &str, stmt: &Stmt, mut compiled: Option<Box<CompiledStmt>>) -> Result<QueryResult<'s>, MysqlError> {
         if let Stmt::Dml(dml) = stmt {
             if let tidb_ast::DmlStmt::Batch(batch) = dml.as_ref() {
                 return self.run_non_transactional_dml(batch);
@@ -2714,7 +2732,7 @@ impl<'s> ClusterServerSession<'s> {
                 Some(crate::dispatch::ExecStmt::Query(compiled)) => {
                     session.open_compiled_query_retry(Box::new(compiled), sql)
                 }
-                _ => session.open_record_set_parsed(stmt.clone(), sql),
+                _ => session.open_record_set_parsed(stmt.clone(), sql, compiled.as_deref_mut()),
             }
             .map_err(MysqlError::from)
         })
@@ -3504,8 +3522,8 @@ impl tidb_executor::trace::TraceExecSession for ClusterServerSession<'_> {
         };
         match self.run_statement(sql, stmt, false).map_err(child_error)? {
             Executed::Done(outcome) => Ok(tidb_executor::trace::TraceChild::Done(outcome.affected_rows)),
-            Executed::Query(execute_stmt) => {
-                let opened = self.reborrow().open_query(sql, stmt);
+            Executed::Query(execute_stmt, compiled) => {
+                let opened = self.reborrow().open_query(sql, stmt, compiled);
                 drop(execute_stmt);
                 Ok(tidb_executor::trace::TraceChild::Rows(Box::new(TraceChildQuery(opened.map_err(child_error)?))))
             }
