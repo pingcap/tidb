@@ -776,6 +776,15 @@ func TestInternalUserAdminAPIMTLS(t *testing.T) {
 		var lockRowCount int
 		require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM mysql.tidb WHERE VARIABLE_NAME = 'tidb_status_api_user_admin_delete'").Scan(&lockRowCount))
 		require.Equal(t, 0, lockRowCount)
+
+		// Repeat DELETE while the SQL advisory lock is still held to confirm the internal lock was released.
+		req2, err := http.NewRequest(http.MethodDelete, ts.StatusURL("/internal/v1/users/advisory_lock_target"), nil)
+		require.NoError(t, err)
+		resp2, err := client.Do(req2)
+		require.NoError(t, err)
+		_, _ = io.Copy(io.Discard, resp2.Body)
+		require.NoError(t, resp2.Body.Close())
+		require.Equal(t, http.StatusNoContent, resp2.StatusCode)
 	})
 
 	t.Run("only default host is managed", func(t *testing.T) {

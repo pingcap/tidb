@@ -506,6 +506,8 @@ type roleIdentity struct {
 	host string
 }
 
+// acquireUserAdminDeleteLock holds an uncommitted pessimistic primary-key lock on
+// mysql.tidb to serialize status-API user deletions without sharing mysql.advisory_locks.
 func acquireUserAdminDeleteLock(ctx context.Context, lockSe sessionapi.Session, timeoutSeconds int64) (func(), error) {
 	release := func() {
 		rollbackCtx := kv.WithInternalSourceType(context.WithoutCancel(ctx), kv.InternalTxnOthers)
