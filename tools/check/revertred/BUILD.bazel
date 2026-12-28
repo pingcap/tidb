@@ -1,0 +1,22 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+
+go_library(
+    name = "revertred_lib",
+    srcs = ["main.go"],
+    importpath = "github.com/pingcap/tidb/tools/check/revertred",
+    visibility = ["//visibility:private"],
+)
+
+go_binary(
+    name = "revertred",
+    embed = [":revertred_lib"],
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "revertred_test",
+    timeout = "short",
+    srcs = ["main_test.go"],
+    embed = [":revertred_lib"],
+    flaky = True,
+)
