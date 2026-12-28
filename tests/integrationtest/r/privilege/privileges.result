@@ -319,6 +319,14 @@ GRANT ALTER on *.* to 'test_import_into'@'localhost';
 flush privileges;
 IMPORT INTO t FROM '/file.csv';
 Error 1227 (42000): Access denied; you need (at least one of) the FILE privilege(s) for this operation
+LOAD DATA INFILE 'gs://bucket/data.csv?credentials-file=creds.json' INTO TABLE t;
+Error 1227 (42000): Access denied; you need (at least one of) the FILE privilege(s) for this operation
+LOAD DATA INFILE 'gs://bucket/data.csv' INTO TABLE t WITH cloud_storage_uri='gs://sort?credentials-file=creds.json';
+Error 1227 (42000): Access denied; you need (at least one of) the FILE privilege(s) for this operation
+IMPORT INTO t FROM 'gcs://bucket/data.csv?credentials-file=creds.json';
+Error 1227 (42000): Access denied; you need (at least one of) the FILE privilege(s) for this operation
+IMPORT INTO t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='gs://sort?credentials-file=creds.json';
+Error 1227 (42000): Access denied; you need (at least one of) the FILE privilege(s) for this operation
 DROP USER 'test_import_into'@'localhost';
 CREATE USER 'test_import_into'@'localhost';
 GRANT FILE on *.* to 'test_import_into'@'localhost';

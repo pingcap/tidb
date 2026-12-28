@@ -112,6 +112,16 @@ func TestSecurityEnhancedMode(t *testing.T) {
 
 			// SEM v1 and the SEM v2 import_from_local rule restrict server-side files.
 			tk.MustMatchErrMsg("IMPORT INTO test.t FROM '/file.csv'", `(?i).*Feature 'IMPORT INTO .*from.*' is not supported when security enhanced mode is enabled`)
+			for _, sql := range []string{
+				"LOAD DATA INFILE 'gs://bucket/data.csv?credentials-file=private.json' INTO TABLE test.t",
+				"LOAD DATA INFILE 'gs://bucket/data.csv' INTO TABLE test.t WITH cloud_storage_uri='gs://sort?credentials-file=private.json'",
+				"IMPORT INTO test.t FROM 'gcs://bucket/data.csv?credentials-file=private.json'",
+				"IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='gs://sort?credentials-file=private.json'",
+			} {
+				err := tk.ExecToErr(sql)
+				require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
+				require.NotContains(t, err.Error(), "private.json")
+			}
 			require.ErrorIs(t, tk.ExecToErr("EXPLAIN EXPLORE REPLAYER 'replayer.zip'"), plannererrors.ErrNotSupportedWithSem)
 		})
 	}
@@ -130,6 +140,48 @@ func TestSecurityEnhancedMode(t *testing.T) {
 			t.Cleanup(semv2.Disable)
 			tk.MustContainErrMsg("EXPLAIN EXPLORE REPLAYER 'replayer.zip'", "RESTRICTED_VARIABLES_ADMIN")
 		})
+	}
+}
+
+func TestImportCredentialsFilePrivilege(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	admin := testkit.NewTestKit(t, store)
+	admin.MustExec("create table test.t (id int)")
+	admin.MustExec("create user 'loader'@'localhost'")
+	admin.MustExec("grant select, insert, update, delete, alter on test.t to 'loader'@'localhost'")
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "loader", Hostname: "localhost"}, nil, nil, nil))
+
+	// Compile only, so accepted statements never open a file or connect to storage.
+	compile := func(sql string) error {
+		node, err := parser.New().ParseOneStmt(sql, "", "")
+		require.NoError(t, err)
+		compiler := executor.Compiler{Ctx: tk.Session()}
+		_, err = compiler.Compile(context.Background(), node)
+		return err
+	}
+	const source = "gs://bucket/data.csv?credentials-file=private-credentials.json"
+	statements := []string{
+		"LOAD DATA INFILE '" + source + "' INTO TABLE test.t",
+		"LOAD DATA INFILE 'gs://bucket/data.csv' INTO TABLE test.t WITH cloud_storage_uri='" + source + "'",
+		"IMPORT INTO test.t FROM 'gcs://bucket/data.csv?%43redentials_File=private-credentials.json'",
+		"IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='" + source + "'",
+		"IMPORT INTO test.t FROM 'gs://bucket/data.csv?credentials-file=&CREDENTIALS_FILE=private-credentials.json'",
+	}
+	for _, sql := range statements {
+		err := compile(sql)
+		require.ErrorIs(t, err, plannererrors.ErrSpecificAccessDenied, sql)
+		require.ErrorContains(t, err, "FILE")
+		require.NotContains(t, err.Error(), "private-credentials.json")
+	}
+	require.NoError(t, compile("LOAD DATA LOCAL INFILE '"+source+"' INTO TABLE test.t"))
+	require.NoError(t, compile("LOAD DATA INFILE 'gs://bucket/data.csv' INTO TABLE test.t"))
+	require.NoError(t, compile("IMPORT INTO test.t FROM 'gs://bucket/data.csv?credentials-file=' WITH cloud_storage_uri='gcs://sort'"))
+	require.NoError(t, compile("IMPORT INTO test.t FROM 's3://bucket/data.csv?credentials-file=ignored'"))
+
+	admin.MustExec("grant file on *.* to 'loader'@'localhost'")
+	for _, sql := range statements {
+		require.NoError(t, compile(sql), sql)
 	}
 }
 

@@ -4985,18 +4985,24 @@ func (b *PlanBuilder) parseImportSource(path string) (*url.URL, error) {
 }
 
 func (b *PlanBuilder) buildLoadData(ctx context.Context, ld *ast.LoadDataStmt) (base.Plan, error) {
+	var (
+		source *url.URL
+		err    error
+	)
 	// LOCAL paths name client files and must not be interpreted as storage URLs.
 	if ld.FileLocRef == ast.FileLocServerOrRemote {
-		if _, err := b.parseImportSource(ld.Path); err != nil {
+		source, err = b.parseImportSource(ld.Path)
+		if err != nil {
 			return nil, err
 		}
 	}
+	needsFilePriv := objstore.ImportUsesCredentialsFile(source, ld.Options)
+	if semv1.IsEnabled() && needsFilePriv {
+		return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("LOAD DATA with credentials-file")
+	}
 
 	mockTablePlan := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
-	var (
-		err     error
-		options = make([]*LoadDataOpt, 0, len(ld.Options))
-	)
+	options := make([]*LoadDataOpt, 0, len(ld.Options))
 	for _, opt := range ld.Options {
 		loadDataOpt := LoadDataOpt{Name: opt.Name}
 		if opt.Value != nil {
@@ -5035,6 +5041,9 @@ func (b *PlanBuilder) buildLoadData(ctx context.Context, ld *ast.LoadDataStmt) (
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.InsertPriv, p.Table.Schema.L, p.Table.Name.L, "", insertErr)
 	if p.OnDuplicate == ast.OnDuplicateKeyHandlingReplace {
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv, p.Table.Schema.L, p.Table.Name.L, "", deleteErr)
+	}
+	if needsFilePriv {
+		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"))
 	}
 	tableInfo := p.Table.TableInfo
 	tableInPlan, ok := b.is.TableByID(ctx, tableInfo.ID)
@@ -5189,9 +5198,9 @@ func (v *importIntoCollAssignmentChecker) Leave(node ast.Node) bool {
 func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStmt) (base.Plan, error) {
 	mockTablePlan := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
 	var (
-		err              error
-		options          = make([]*LoadDataOpt, 0, len(ld.Options))
-		importFromServer bool
+		err           error
+		options       = make([]*LoadDataOpt, 0, len(ld.Options))
+		needsFilePriv bool
 	)
 
 	if ld.Select == nil {
@@ -5199,11 +5208,9 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 		if err != nil {
 			return nil, err
 		}
-		importFromServer = objstore.IsLocal(u)
-		if semv1.IsEnabled() {
-			if importFromServer {
-				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO from server disk")
-			}
+		needsFilePriv = objstore.IsLocal(u) || objstore.ImportUsesCredentialsFile(u, ld.Options)
+		if semv1.IsEnabled() && needsFilePriv {
+			return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO from server disk")
 		}
 		// A NextGen cluster might be shared by multiple tenants that use the
 		// same AWS role. The external ID restricts access to the intended tenant.
@@ -5296,7 +5303,7 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.InsertPriv, p.Table.Schema.L, p.Table.Name.L, "", insertErr)
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv, p.Table.Schema.L, p.Table.Name.L, "", deleteErr)
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.AlterPriv, p.Table.Schema.L, p.Table.Name.L, "", alterErr)
-	if importFromServer {
+	if needsFilePriv {
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"))
 	}
 	tableInfo := p.Table.TableInfo
@@ -7256,6 +7263,14 @@ func (b *PlanBuilder) checkSEMStmt(stmt ast.Node) error {
 		return nil
 	}
 
+	// Import statements may contain credentials in the source or sort URI.
+	switch stmtNode.(type) {
+	case *ast.ImportIntoStmt, *ast.LoadDataStmt:
+		if semv2.ImportFromLocalRule(stmtNode) {
+			return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs(stmtNode.SEMCommand() + " from server disk")
+		}
+		return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs(stmtNode.SEMCommand())
+	}
 	return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs(stmtNode.Text())
 }
 

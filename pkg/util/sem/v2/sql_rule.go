@@ -96,7 +96,7 @@ var SelectIntoFileRule SQLRule = func(stmt ast.StmtNode) bool {
 	return false
 }
 
-// ImportFromLocalRule matches statements that import data or a plan replayer archive from the server's local filesystem.
+// ImportFromLocalRule matches server-side data, credential files and plan replayer archives.
 var ImportFromLocalRule SQLRule = func(stmt ast.StmtNode) bool {
 	switch stmt := stmt.(type) {
 	case *ast.ExplainStmt:
@@ -110,10 +110,10 @@ var ImportFromLocalRule SQLRule = func(stmt ast.StmtNode) bool {
 		if err != nil {
 			return false
 		}
-		return objstore.IsLocal(u)
+		return objstore.IsLocal(u) || objstore.ImportUsesCredentialsFile(u, stmt.Options)
 	case *ast.LoadDataStmt:
 		if stmt.FileLocRef == ast.FileLocClient {
-			return false
+			return objstore.ImportUsesCredentialsFile(nil, stmt.Options)
 		}
 
 		u, err := url.Parse(stmt.Path)
@@ -121,7 +121,7 @@ var ImportFromLocalRule SQLRule = func(stmt ast.StmtNode) bool {
 			return false
 		}
 
-		return objstore.IsLocal(u)
+		return objstore.IsLocal(u) || objstore.ImportUsesCredentialsFile(u, stmt.Options)
 	}
 
 	return false
