@@ -2368,6 +2368,9 @@ func TestDefaultStringMatchSelectivityZeroImprovesLikeEstimation(t *testing.T) {
 		for _, collation := range []string{"utf8mb4_bin", "utf8mb4_general_ci"} {
 			t.Run(collation, func(t *testing.T) {
 				testNonExhaustiveLikeZeroMatches(t, collation)
+				t.Run("IndexAndInvalidStats", func(t *testing.T) {
+					testLikeFilterStatsValidation(t, collation)
+				})
 			})
 		}
 	})
@@ -2534,8 +2537,9 @@ func testNonExhaustiveLikeZeroMatches(t *testing.T, collation string) {
 		})
 	}
 
-	// A global histogram may retain a TopN value as a bound even though
-	// that value's rows belong to TopN. The two sets enumerate only a and z.
+	// A global histogram may retain a TopN key as a bound even though its
+	// rows belong to TopN. Under PAD SPACE, " " and "" have the same key.
+	// The two sets enumerate only the empty key and the key for z.
 	for _, isIndex := range []bool{false, true} {
 		t.Run(fmt.Sprintf("overlapping-bounds-index-%t", isIndex), func(t *testing.T) {
 			encode := func(value string) []byte {
@@ -2543,12 +2547,13 @@ func testNonExhaustiveLikeZeroMatches(t *testing.T, collation string) {
 				require.NoError(t, err)
 				return key
 			}
-			topN := &statistics.TopN{TopN: []statistics.TopNMeta{{Encoded: encode("a"), Count: 100}}}
+			require.Equal(t, encode(""), encode(" "))
+			topN := &statistics.TopN{TopN: []statistics.TopNMeta{{Encoded: encode(" "), Count: 100}}}
 			hist := statistics.NewHistogram(1, 3, 0, 0, tp, 1, 0)
 			overlapColl := statistics.NewHistColl(1, 200, 0, 1, 1)
 			if isIndex {
 				hist = statistics.NewHistogram(1, 3, 0, 0, types.NewFieldType(mysql.TypeBlob), 1, 0)
-				lo, hi := types.NewBytesDatum(encode("a")), types.NewBytesDatum(encode("z"))
+				lo, hi := types.NewBytesDatum(encode("")), types.NewBytesDatum(encode("z"))
 				hist.AppendBucket(&lo, &hi, 100, 20)
 				overlapColl.SetIdx(1, &statistics.Index{
 					Info:      &model.IndexInfo{ID: 1, Columns: []*model.IndexColumn{{Length: types.UnspecifiedLength}}},
@@ -2557,7 +2562,7 @@ func testNonExhaustiveLikeZeroMatches(t *testing.T, collation string) {
 				})
 				overlapColl.Idx2ColUniqueIDs[1] = []int64{1}
 			} else {
-				appendBucket(hist, "a", "z", 100, 20)
+				appendBucket(hist, "", "z", 100, 20)
 				overlapColl.SetCol(1, &statistics.Column{
 					Info: colStats.Info, Histogram: *hist, TopN: topN, StatsVer: statistics.Version2,
 					StatsLoadedStatus: statistics.NewStatsFullLoadStatus(),
@@ -2613,6 +2618,171 @@ func testNonExhaustiveLikeZeroMatches(t *testing.T, collation string) {
 	sel, err := cardinality.Selectivity(sctx, coll, []expression.Expression{filter}, nil)
 	require.NoError(t, err)
 	require.Equal(t, 0.0, sel*float64(coll.RealtimeCount))
+}
+
+func testLikeFilterStatsValidation(t *testing.T, collation string) {
+	sctx := mock.NewContext()
+	sctx.GetSessionVars().DefaultStrMatchSelectivity = 0
+	tp := types.NewFieldType(mysql.TypeVarchar)
+	tp.SetCharset("utf8mb4")
+	tp.SetCollate(collation)
+	col := &expression.Column{ID: 1, UniqueID: 1, RetType: tp}
+	colInfo := &model.ColumnInfo{ID: col.ID, Name: ast.NewCIStr("a"), FieldType: *tp}
+	filter, err := expression.NewFunction(sctx, ast.Like, types.NewFieldType(mysql.TypeLonglong), col,
+		&expression.Constant{Value: types.NewCollationStringDatum("%z", collation), RetType: tp},
+		&expression.Constant{Value: types.NewIntDatum('\\'), RetType: types.NewFieldType(mysql.TypeLonglong)})
+	require.NoError(t, err)
+	check := func(t *testing.T, coll *statistics.HistColl, wantOK bool, wantSel float64) {
+		var ok bool
+		var sel float64
+		var err error
+		require.NotPanics(t, func() { ok, sel, err = cardinality.GetSelectivityByFilter(sctx, coll, filter) })
+		require.NoError(t, err)
+		require.Equal(t, wantOK, ok)
+		require.InDelta(t, wantSel, sel, 1e-12)
+	}
+	encode := func(value string, suffix ...types.Datum) types.Datum {
+		values := append([]types.Datum{types.NewCollationStringDatum(value, collation)}, suffix...)
+		key, err := codec.EncodeKey(time.UTC, nil, values...)
+		require.NoError(t, err)
+		return types.NewBytesDatum(key)
+	}
+	indexInfo := &model.IndexInfo{ID: 1, Columns: []*model.IndexColumn{{Name: colInfo.Name, Length: types.UnspecifiedLength}}}
+	indexStats := func(lower, upper types.Datum, info *model.IndexInfo) (*statistics.HistColl, *statistics.Histogram) {
+		hist := statistics.NewHistogram(1, 91, 0, 0, types.NewFieldType(mysql.TypeBlob), 1, 0)
+		hist.AppendBucket(&lower, &upper, 100, 10)
+		coll := statistics.NewHistColl(1, 100, 0, 0, 1)
+		coll.SetIdx(1, &statistics.Index{Info: info, Histogram: *hist, StatsVer: statistics.Version2,
+			StatsLoadedStatus: statistics.NewStatsFullLoadStatus()})
+		coll.Idx2ColUniqueIDs[1] = []int64{col.UniqueID}
+		return coll, hist
+	}
+	for _, tc := range []struct {
+		name, lower, upper string
+		wantSample         float64
+		wantDefault        float64
+	}{
+		{"upper-match", "aa", "zz", 0.1, 0.1},
+		{"lower-match", "az", "xx", 0.9, 0.9},
+		{"zero-match", "aa", "xx", 0, 0.8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() { sctx.GetSessionVars().DefaultStrMatchSelectivity = 0 }()
+			coll, hist := indexStats(encode(tc.lower), encode(tc.upper), indexInfo)
+			hist.Bounds.SetSel([]int{0})
+			check(t, coll, true, tc.wantDefault)
+			for _, explicit := range []float64{0.3, 0.8} {
+				sctx.GetSessionVars().DefaultStrMatchSelectivity = explicit
+				check(t, coll, true, tc.wantSample)
+				sel, err := cardinality.Selectivity(sctx, coll, []expression.Expression{filter}, nil)
+				require.NoError(t, err)
+				require.InDelta(t, explicit, sel, 1e-12)
+			}
+			require.Equal(t, []int{0}, hist.Bounds.Sel())
+		})
+	}
+	colInfo2 := &model.ColumnInfo{ID: 2, Name: ast.NewCIStr("b"), Offset: 1, FieldType: *types.NewFieldType(mysql.TypeLonglong)}
+	col2 := &expression.Column{ID: colInfo2.ID, UniqueID: 2, RetType: &colInfo2.FieldType}
+	compositeInfo := &model.IndexInfo{ID: 1, Columns: []*model.IndexColumn{
+		{Name: colInfo.Name, Length: types.UnspecifiedLength},
+		{Name: colInfo2.Name, Offset: 1, Length: types.UnspecifiedLength},
+	}}
+	tableInfo := &model.TableInfo{Columns: []*model.ColumnInfo{colInfo, colInfo2}, Indices: []*model.IndexInfo{compositeInfo}}
+	for _, tc := range []struct {
+		name string
+		cols []*expression.Column
+		ids  []int64
+	}{
+		{"composite-partial-map", []*expression.Column{col}, []int64{1}},
+		{"composite-full-map", []*expression.Column{col, col2}, []int64{1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coll, _ := indexStats(encode("xx", types.NewIntDatum(1)), encode("xx", types.NewIntDatum(100)), compositeInfo)
+			mapped := coll.GenerateHistCollFromColumnInfo(tableInfo, tc.cols)
+			require.Equal(t, tc.ids, mapped.Idx2ColUniqueIDs[1])
+			check(t, mapped, false, 0)
+		})
+	}
+	t.Run("prefix-index", func(t *testing.T) {
+		coll, _ := indexStats(encode("a"), encode("x"), &model.IndexInfo{ID: 1, Columns: []*model.IndexColumn{{Length: 1}}})
+		check(t, coll, false, 0)
+	})
+	t.Run("missing-index-info", func(t *testing.T) {
+		coll, _ := indexStats(encode("aa"), encode("xx"), nil)
+		check(t, coll, false, 0)
+	})
+	t.Run("invalid-index-keys", func(t *testing.T) {
+		coll, _ := indexStats(encode("aa"), encode("xx", types.NewIntDatum(1)), indexInfo)
+		check(t, coll, false, 0)
+		key, err := codec.EncodeKey(time.UTC, nil, types.NewIntDatum(1))
+		require.NoError(t, err)
+		coll, _ = indexStats(encode("aa"), types.NewBytesDatum(key), indexInfo)
+		check(t, coll, false, 0)
+		coll, _ = indexStats(encode("aa"), encode("xx"), indexInfo)
+		invalidTopNKey := encode("xx", types.NewIntDatum(1))
+		coll.GetIdx(1).TopN = &statistics.TopN{TopN: []statistics.TopNMeta{{Encoded: invalidTopNKey.GetBytes(), Count: 10}}}
+		check(t, coll, false, 0)
+		coll, _ = indexStats(encode("aa"), types.NewBytesDatum([]byte{0xff}), indexInfo)
+		ok, sel, err := cardinality.GetSelectivityByFilter(sctx, coll, filter)
+		require.Error(t, err)
+		require.False(t, ok)
+		require.Zero(t, sel)
+	})
+	columnStats := func(hist *statistics.Histogram) *statistics.HistColl {
+		coll := statistics.NewHistColl(1, 100, 0, 1, 0)
+		coll.SetCol(col.UniqueID, &statistics.Column{Info: colInfo, Histogram: *hist, StatsVer: statistics.Version2,
+			StatsLoadedStatus: statistics.NewStatsFullLoadStatus()})
+		return coll
+	}
+	for _, tc := range []struct {
+		name           string
+		ndv, nullCount int64
+		repeats        []int64
+		wantOK         bool
+	}{
+		{"negative-total", 100, -200, []int64{1}, false},
+		{"zero-total", 100, -100, []int64{1}, false},
+		{"residual-exceeds-total", 100, -50, []int64{1}, false},
+		{"repeat-equals-count", 100, 0, []int64{100}, true},
+		{"repeat-exceeds-count", 100, 0, []int64{101}, false},
+		{"overflowing-repeats", 100, 0, []int64{math.MaxInt64, math.MaxInt64}, false},
+		{"negative-repeat", 100, 0, []int64{-1}, false},
+		{"negative-ndv", -1, 0, []int64{1}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hist := statistics.NewHistogram(1, tc.ndv, tc.nullCount, 0, tp, len(tc.repeats), 0)
+			for i, repeat := range tc.repeats {
+				lo := types.NewBytesDatum(collate.GetCollator(collation).Key(fmt.Sprintf("%da", i)))
+				hi := types.NewBytesDatum(collate.GetCollator(collation).Key(fmt.Sprintf("%dx", i)))
+				hist.AppendBucket(&lo, &hi, int64(100*(i+1)/len(tc.repeats)), repeat)
+			}
+			check(t, columnStats(hist), tc.wantOK, 0)
+		})
+	}
+	t.Run("repeat-sum-at-int64-limit", func(t *testing.T) {
+		hist := statistics.NewHistogram(1, 0, 0, 0, tp, 2, 0)
+		lo := types.NewBytesDatum(collate.GetCollator(collation).Key("aa"))
+		hi := types.NewBytesDatum(collate.GetCollator(collation).Key("xx"))
+		hist.AppendBucket(&lo, &hi, math.MaxInt64-1, math.MaxInt64-2)
+		hist.AppendBucket(&hi, &hi, math.MaxInt64, 3)
+		check(t, columnStats(hist), false, 0)
+		// With a valid sum, preserve the one residual row even at this scale.
+		hist.Buckets[1].Repeat = 1
+		ok, sel, err := cardinality.GetSelectivityByFilter(sctx, columnStats(hist), filter)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.InEpsilon(t, 1.0/float64(math.MaxInt64), sel, 1e-12)
+	})
+	for _, rows := range []int{0, 1} {
+		t.Run(fmt.Sprintf("incomplete-bounds-%d", rows), func(t *testing.T) {
+			hist := statistics.NewHistogram(1, 100, 0, 0, tp, 1, 0)
+			lo := types.NewBytesDatum(collate.GetCollator(collation).Key("aa"))
+			hi := types.NewBytesDatum(collate.GetCollator(collation).Key("xx"))
+			hist.AppendBucket(&lo, &hi, 100, 1)
+			hist.Bounds.TruncateTo(rows)
+			check(t, columnStats(hist), false, 0)
+		})
+	}
 }
 
 func TestStringMatchSelectivityDoesNotRestoreTransientHistogramBoundsSelection(t *testing.T) {

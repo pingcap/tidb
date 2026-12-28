@@ -1006,6 +1006,10 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 	topnTotalCnt = topn.TotalCount()
 	histTotalCnt = hist.NotNullCount()
 	totalCnt = float64(topnTotalCnt) + histTotalCnt + float64(nullCnt)
+	if totalCnt <= 0 || histTotalCnt < 0 || nullCnt < 0 {
+		return false, 0, nil
+	}
+	isStringIndex := isIndex && types.IsString(tp.GetType())
 
 	var topNSel, histSel, nullSel float64
 
@@ -1031,31 +1035,32 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 	// 3. Calculate the TopN part selectivity.
 	// This stage is considered as the core functionality of this method, errors in this stage would make this entire method fail.
 	var topNSelectedCnt uint64
-	if topn != nil && keyMatcher != nil {
+	if topn != nil {
 		for _, item := range topn.TopN {
-			_, val, err := codec.DecodeOne(item.Encoded)
+			remain, val, err := codec.DecodeOne(item.Encoded)
 			if err != nil {
 				return false, 0, err
 			}
-			if keyMatcher.match(val.GetBytes()) {
-				topNSelectedCnt += item.Count
+			if isStringIndex && (len(remain) != 0 || !types.IsStringKind(val.Kind())) {
+				return false, 0, nil
+			}
+			if keyMatcher != nil {
+				if keyMatcher.match(val.GetBytes()) {
+					topNSelectedCnt += item.Count
+				}
+			} else {
+				c.AppendDatum(0, &val)
 			}
 		}
-	} else if topn != nil {
-		for _, item := range topn.TopN {
-			_, val, err := codec.DecodeOne(item.Encoded)
+		if keyMatcher == nil {
+			selected, err = expression.VectorizedFilter(sctx.GetExprCtx().GetEvalCtx(), vecEnabled, []expression.Expression{filters}, chunk.NewIterator4Chunk(c), selected)
 			if err != nil {
 				return false, 0, err
 			}
-			c.AppendDatum(0, &val)
-		}
-		selected, err = expression.VectorizedFilter(sctx.GetExprCtx().GetEvalCtx(), vecEnabled, []expression.Expression{filters}, chunk.NewIterator4Chunk(c), selected)
-		if err != nil {
-			return false, 0, err
-		}
-		for i, isTrue := range selected {
-			if isTrue {
-				topNSelectedCnt += topn.TopN[i].Count
+			for i, isTrue := range selected {
+				if isTrue {
+					topNSelectedCnt += topn.TopN[i].Count
+				}
 			}
 		}
 	}
@@ -1064,8 +1069,11 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 	// 4. Calculate the Histogram part selectivity.
 	// The buckets upper bounds and the Bucket.Repeat are used like the TopN above.
 	// The buckets lower bounds are used as random samples and are regarded equally.
-	var bucketRepeatTotalCnt int64
+	var residualCount float64
 	if hist != nil && histTotalCnt > 0 {
+		if hist.Bounds == nil || hist.Bounds.NumCols() != 1 || hist.Bounds.Column(0).Rows() != 2*histBucketsLen {
+			return false, 0, nil
+		}
 		selected = selected[:0]
 		// hist.Bounds is a stats-cache chunk that can be shared by planner sessions.
 		// VectorizedFilter reads the input chunk's existing Sel as a caller mask
@@ -1075,39 +1083,58 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 		// sort-key match reads the same header: a Sel would hide bounds from it.
 		histBounds := hist.Bounds.Prune([]int{0})
 		histBounds.SetSel(nil)
-		if keyMatcher != nil {
-			for i := range histBounds.NumRows() {
-				key := histBounds.GetRow(i).GetBytes(0)
-				if isIndex {
-					// The bounds of an index histogram are encoded index keys, like the TopN values.
-					_, val, err := codec.DecodeOne(key)
-					if err != nil {
-						return false, 0, err
-					}
-					key = val.GetBytes()
-				}
-				selected = append(selected, keyMatcher.match(key))
+		if isStringIndex {
+			// Index bounds store encoded keys. Decode the single string value
+			// before evaluating either the sort-key matcher or the SQL filter.
+			encodedBounds := histBounds
+			if keyMatcher == nil {
+				histBounds = chunk.NewChunkWithCapacity([]*types.FieldType{tp}, encodedBounds.NumRows())
 			}
-		} else {
+			for i := range encodedBounds.NumRows() {
+				remain, val, err := codec.DecodeOne(encodedBounds.GetRow(i).GetBytes(0))
+				if err != nil {
+					return false, 0, err
+				}
+				if len(remain) != 0 || !types.IsStringKind(val.Kind()) {
+					return false, 0, nil
+				}
+				if keyMatcher != nil {
+					selected = append(selected, keyMatcher.match(val.GetBytes()))
+				} else {
+					histBounds.AppendDatum(0, &val)
+				}
+			}
+		} else if keyMatcher != nil {
+			for i := range histBounds.NumRows() {
+				selected = append(selected, keyMatcher.match(histBounds.GetRow(i).GetBytes(0)))
+			}
+		}
+		if keyMatcher == nil {
 			selected, err = expression.VectorizedFilter(sctx.GetExprCtx().GetEvalCtx(), vecEnabled, []expression.Expression{filters}, chunk.NewIterator4Chunk(histBounds), selected)
 			if err != nil {
 				return false, 0, err
 			}
 		}
-		var bucketRepeatSelectedCnt, lowerBoundMatchCnt int64
-		for i := range hist.Buckets {
-			bucketRepeatTotalCnt += hist.Buckets[i].Repeat
-			if len(selected) < 2*i {
-				// This should not happen, but we add this check for safety.
-				break
+		if len(selected) != 2*histBucketsLen {
+			return false, 0, nil
+		}
+		// Use the exact histogram count to check the sum before adding repeats.
+		// A malformed sum can overflow int64 and manufacture residual rows.
+		histCount := hist.Buckets[histBucketsLen-1].Count
+		var bucketRepeatTotalCnt, bucketRepeatSelectedCnt, lowerBoundMatchCnt int64
+		for i, bucket := range hist.Buckets {
+			if bucket.Repeat < 0 || bucket.Repeat > histCount-bucketRepeatTotalCnt {
+				return false, 0, nil
 			}
+			bucketRepeatTotalCnt += bucket.Repeat
 			if selected[2*i] {
 				lowerBoundMatchCnt++
 			}
 			if selected[2*i+1] {
-				bucketRepeatSelectedCnt += hist.Buckets[i].Repeat
+				bucketRepeatSelectedCnt += bucket.Repeat
 			}
 		}
+		residualCount = float64(histCount - bucketRepeatTotalCnt)
 		var lowerBoundsRatio, upperBoundsRatio, lowerBoundsSel, upperBoundsSel float64
 		upperBoundsRatio = min(float64(bucketRepeatTotalCnt)/histTotalCnt, 1)
 		lowerBoundsRatio = 1 - upperBoundsRatio
@@ -1120,10 +1147,10 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 	}
 
 	// A zero-hit sample of a non-prefix LIKE can miss values inside histogram
-	// buckets. Only the rows outside TopN, NULL and the bucket upper-bound
-	// repeats can match. Keep the pattern-based estimate within that mass.
-	residualCount := histTotalCnt - float64(bucketRepeatTotalCnt)
-	if residualCount > 0 && topNSelectedCnt == 0 && histSel == 0 && !slices.Contains(selected, true) {
+	// buckets. Within the statistics key model, exclude the TopN, NULL and
+	// bucket upper-bound repeat mass from the pattern-based estimate.
+	if histTotalCnt > 0 && residualCount > 0 && residualCount <= totalCnt &&
+		topNSelectedCnt == 0 && histSel == 0 && !slices.Contains(selected, true) {
 		if ok, sel, err := estimateZeroHitLike(sctx, filters, col, hist, topn, isIndex, residualCount/totalCnt); ok || err != nil {
 			return ok, sel, err
 		}
@@ -1155,7 +1182,7 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 // the estimate by the fraction of rows whose values are not accounted for.
 func estimateZeroHitLike(sctx planctx.PlanContext, filter expression.Expression, col *expression.Column,
 	hist *statistics.Histogram, topn *statistics.TopN, isIndex bool, residualSel float64) (bool, float64, error) {
-	if !sctx.GetSessionVars().EnableEvalTopNEstimationForStrMatch() || !types.IsString(col.RetType.GetType()) {
+	if !sctx.GetSessionVars().EnableEvalTopNEstimationForStrMatch() || !types.IsString(col.RetType.GetType()) || hist.NDV < 0 {
 		return false, 0, nil
 	}
 	like, ok := filter.(*expression.ScalarFunction)
@@ -1175,7 +1202,7 @@ func estimateZeroHitLike(sctx planctx.PlanContext, filter expression.Expression,
 		return false, 0, nil
 	}
 
-	// Stats v2 NDV includes TopN. Treat NDV <= observed distinct values as
+	// Stats v2 NDV includes TopN. Treat NDV <= observed distinct keys as
 	// exhaustive for estimation purposes; NDV is itself an estimate. A zero
 	// NDV with residual histogram rows does not establish exhaustiveness.
 	observedNDV := int64(topn.Num())
@@ -1379,6 +1406,7 @@ func findAvailableStatsForCol(sctx planctx.PlanContext, coll *statistics.HistCol
 		if len(cols) == 1 && cols[0] == uniqueID {
 			idxStats := coll.GetIdx(idxStatsIdx)
 			if !statistics.IndexStatsIsInvalid(sctx, idxStats, coll, idxStatsIdx) &&
+				idxStats.Info != nil && len(idxStats.Info.Columns) == 1 && idxStats.Info.Columns[0] != nil &&
 				idxStats.Info.Columns[0].Length == types.UnspecifiedLength &&
 				idxStats.IsFullLoad() {
 				return true, idxStatsIdx
