@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/session/syssession"
@@ -360,6 +361,47 @@ func IsSpecialGlobalIndex(idx *model.IndexInfo, tblInfo *model.TableInfo) bool {
 		colInfo := tblInfo.Columns[col.Offset]
 		isPrefixCol := col.Length != types.UnspecifiedLength
 		if colInfo.IsVirtualGenerated() || isPrefixCol {
+			return true
+		}
+	}
+	return false
+}
+
+// ColumnDependsOnGeometry reports whether col is a geometry column or a virtual generated
+// column computed from one; a stored generated column ends the chain.
+func ColumnDependsOnGeometry(col *model.ColumnInfo, tblInfo *model.TableInfo) bool {
+	if col.GetType() == mysql.TypeGeometry {
+		return true
+	}
+	if !col.IsVirtualGenerated() {
+		return false
+	}
+	return columnDependsOnGeometry(col, tblInfo, make(map[string]struct{}, len(tblInfo.Columns)))
+}
+
+func columnDependsOnGeometry(col *model.ColumnInfo, tblInfo *model.TableInfo, visited map[string]struct{}) bool {
+	if col.GetType() == mysql.TypeGeometry {
+		return true
+	}
+	if !col.IsVirtualGenerated() {
+		return false
+	}
+	for name := range col.Dependences {
+		if _, ok := visited[name]; ok {
+			continue
+		}
+		visited[name] = struct{}{}
+		if dep := tblInfo.FindPublicColumnByName(name); dep != nil && columnDependsOnGeometry(dep, tblInfo, visited) {
+			return true
+		}
+	}
+	return false
+}
+
+// IndexDependsOnGeometry reports whether one of idx's columns depends on a geometry column.
+func IndexDependsOnGeometry(idx *model.IndexInfo, tblInfo *model.TableInfo) bool {
+	for _, col := range idx.Columns {
+		if ColumnDependsOnGeometry(tblInfo.Columns[col.Offset], tblInfo) {
 			return true
 		}
 	}
