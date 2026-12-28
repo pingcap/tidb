@@ -6022,6 +6022,9 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 			terror.ErrorNotEqual(err, plannererrors.ErrSpecificAccessDenied) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrPrivilegeCheckFail) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrDBaccessDenied) &&
+			// Preserve ErrSubqueryMoreThan1Row so INSERT ... ON DUPLICATE KEY UPDATE
+			// can defer it until the duplicate-update branch is executed.
+			terror.ErrorNotEqual(err, exeerrors.ErrSubqueryMoreThan1Row) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrNotSupportedYet) {
 			err = plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
 		}
