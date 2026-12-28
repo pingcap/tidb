@@ -30,7 +30,7 @@ use tidb_protocol::PacketIoWriter;
 use tidb_protocol::PacketWriter;
 use crate::resultset::ResultSetOptions;
 
-use crate::mysql_connection::MysqlConnectionError;
+use crate::conn::MysqlConnectionError;
 use crate::mysql_tls::ClientStream;
 use crate::resultset_writer::ResultSetSink;
 use tidb_terror::MysqlError;
@@ -410,13 +410,6 @@ pub(crate) trait ConnectionPacketOutput {
     fn record_client_error(&self, _code: u16) {}
 
     fn record_client_warning(&self, _code: u16) {}
-
-    fn compressed_sequence(&self) -> Option<u8> {
-        None
-    }
-
-    fn set_compressed_sequence(&mut self, _sequence: u8) {}
-
 }
 
 impl ConnectionPacketOutput for ClientStream {
@@ -461,14 +454,6 @@ impl<W: Write + ClientErrorRecorder> ConnectionPacketOutput for PacketIoWriter<W
         let next_sequence = self.sequence();
         self.flush()?;
         Ok(next_sequence)
-    }
-
-    fn compressed_sequence(&self) -> Option<u8> {
-        PacketIoWriter::compressed_sequence(self)
-    }
-
-    fn set_compressed_sequence(&mut self, sequence: u8) {
-        PacketIoWriter::set_compressed_sequence(self, sequence);
     }
 }
 
@@ -543,7 +528,7 @@ impl<W: Write> ResultSetSink for TcpResultSetSink<'_, W> {
 #[cfg(test)]
 mod tests {
     use super::{write_error, ConnectionPacketOutput};
-    use crate::mysql_connection::MysqlConnectionError;
+    use crate::conn::MysqlConnectionError;
     use tidb_config::config_tree::config::{get_global_config, store_global_config};
     use tidb_config::config_tree::{Config, ErrorMessageExtension};
 

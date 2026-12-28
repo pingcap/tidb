@@ -1390,8 +1390,9 @@ fn malformed_handshake_response_uses_the_generic_protocol_error() {
     write_packet(&mut client, 1, &malformed);
     reader.set_sequence(2);
     let error = reader.read_packet().unwrap();
-    assert_mysql_error(&error, 1105, b"HY000");
-    assert!(error.ends_with(b"malform packet error"), "{error:?}");
+    // Go `writeError` leaves the SQL state out until the client's capabilities
+    // are accepted, which a malformed response never gets to.
+    assert_eq!(error, b"\xff\x51\x04malform packet error");
 
     drop(client);
     let report = worker.join().unwrap();
@@ -3181,7 +3182,7 @@ fn a_connections_end_is_logged_and_counted_as_in_go() {
             "a session that does not open",
             Some(unknown_database()),
             vec![
-                "[WARN] [\"failed to check the user authplugin\"] [conn=ID] [error=\"[schema:1049]Unknown database 'no_such_db'\"]".to_owned(),
+                "[WARN] [\"open new session or authentication failure\"] [conn=ID] [error=\"[schema:1049]Unknown database 'no_such_db'\"]".to_owned(),
                 "[WARN] [\"Server.onConn handshake\"] [conn=ID] [error=\"[schema:1049]Unknown database 'no_such_db'\"] [\"remote addr\"=ADDR]".to_owned(),
             ],
             [1, 0, 0, 0],

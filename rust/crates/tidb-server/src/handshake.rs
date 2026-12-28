@@ -319,17 +319,6 @@ pub fn parse_response_body_into(
     Ok(())
 }
 
-/// Intersects client capabilities with the server's advertised capabilities.
-///
-/// `CLIENT_PROTOCOL_41` is required by TiDB's connection path; authentication
-/// and TLS policy are intentionally not performed by this helper.
-pub fn negotiate_capabilities(client: u32, server: u32) -> Result<u32, HandshakeError> {
-    if client & CLIENT_PROTOCOL_41 == 0 {
-        return Err(HandshakeError::MissingCapability(CLIENT_PROTOCOL_41));
-    }
-    Ok(client & server)
-}
-
 #[derive(Debug)]
 pub(crate) struct DecodedConnAttrs {
     items: Vec<(Vec<u8>, Vec<u8>)>,
@@ -518,8 +507,6 @@ pub enum HandshakeError {
     InvalidSaltLength(usize),
     /// A NUL byte would terminate an initial-handshake string early.
     EmbeddedNul(&'static str),
-    /// The client omitted a capability required by TiDB's protocol path.
-    MissingCapability(u32),
     /// A packet or transition was attempted in the wrong connection phase.
     InvalidState(&'static str),
     /// Packet framing failed while encoding the initial handshake.
@@ -555,12 +542,6 @@ impl fmt::Display for HandshakeError {
                 )
             }
             Self::EmbeddedNul(field) => write!(formatter, "{field} contains an embedded NUL"),
-            Self::MissingCapability(capability) => {
-                write!(
-                    formatter,
-                    "client is missing required capability 0x{capability:08x}"
-                )
-            }
             Self::InvalidState(message) => formatter.write_str(message),
             Self::Packet(error) => error.fmt(formatter),
         }
@@ -575,7 +556,6 @@ impl std::error::Error for HandshakeError {
             | Self::ConnectionAttrsTooLarge
             | Self::InvalidSaltLength(_)
             | Self::EmbeddedNul(_)
-            | Self::MissingCapability(_)
             | Self::InvalidState(_) => None,
         }
     }

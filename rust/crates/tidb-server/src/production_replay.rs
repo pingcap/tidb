@@ -69,11 +69,11 @@ impl ReplaySession for UnistoreSession {
     }
 
     /// The connection loop's COM_QUERY order for one statement
-    /// (`mysql_connection.rs`): parse once, then transaction control, then a
+    /// (`conn.rs`): parse once, then transaction control, then a
     /// write answered by an OK packet, and only then a result-set query.
     fn run_with_columns(&mut self, sql: &str) -> Result<StmtOutput, DriverError> {
         self.output_names.clear();
-        // `mysql_connection` installs the session's query cancellation for
+        // `conn` installs the session's query cancellation for
         // the whole command, so a kill or `max_execution_time` interrupts it.
         let _query_cancellation = QuerySession::query_cancellation(&self.session)
             .map(|active| self.cancellation.install(active));
@@ -89,7 +89,7 @@ impl ReplaySession for UnistoreSession {
         // exactly those: the connection's own writer frames the result and it
         // is decoded as mysql-tester decodes it.
         // Go `clientConn.dispatch`'s `initResultEncoder`, once per command:
-        // the session's `@@character_set_results`, as `mysql_connection`
+        // the session's `@@character_set_results`, as `conn`
         // builds it.
         let result_encoder = tidb_format_textrow::result_encoder::ResultEncoder::new(
             QuerySession::result_charset(&self.session).as_ref(),
@@ -323,7 +323,7 @@ impl UnistoreConnections {
             cancellation,
         };
         // A handshake naming no schema leaves the connection with none
-        // selected, as `mysql_connection` applies it: `connect (c, h, u,,)`
+        // selected, as `conn` applies it: `connect (c, h, u,,)`
         // answers `SHOW TABLES` with 1046.
         if database.is_none() {
             session.session.deselect_database();

@@ -26,7 +26,7 @@ use tidb_memory::{
 };
 
 use crate::connection_writers::{write_eof_or_ok, write_packet_to, ConnectionPacketOutput};
-use crate::mysql_connection::MysqlConnectionError;
+use crate::conn::MysqlConnectionError;
 use crate::resultset_writer::RowDumper;
 use tidb_session::domain::resultset_source::ResultSetSource;
 use tidb_server_internal_column::ColumnInfo;

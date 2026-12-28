@@ -18,7 +18,7 @@ use std::io::Cursor;
 
 use tidb_protocol::PacketReader;
 use tidb_server::handshake::{
-    negotiate_capabilities, parse_response, parse_response_header, CLIENT_CONNECT_ATTRS,
+    parse_response, parse_response_header, CLIENT_CONNECT_ATTRS,
     CLIENT_CONNECT_WITH_DB, CLIENT_PLUGIN_AUTH, CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION, DEFAULT_COLLATION_ID, SERVER_STATUS_AUTOCOMMIT,
 };
 use tidb_server::handshake::{HandshakeError, InitialHandshake};
@@ -134,17 +134,8 @@ fn response_parser_preserves_source_header_body_and_attributes() {
 }
 
 #[test]
-fn response_header_rejects_short_packets_and_capability_negotiation_is_intersection() {
+fn response_header_rejects_short_packets() {
     assert!(parse_response_header(&[0]).is_err());
-    assert_eq!(
-        negotiate_capabilities(CLIENT_PROTOCOL_41 | CLIENT_PLUGIN_AUTH, CLIENT_PROTOCOL_41)
-            .expect("protocol 4.1 negotiation"),
-        CLIENT_PROTOCOL_41
-    );
-    assert!(matches!(
-        negotiate_capabilities(CLIENT_PLUGIN_AUTH, u32::MAX),
-        Err(HandshakeError::MissingCapability(CLIENT_PROTOCOL_41))
-    ));
 }
 
 #[test]

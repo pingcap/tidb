@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Go `pkg/server/internal/packetio/reader.go` (f611a281c40): the packet
-//! reads of a connection past its handshake.
+//! I/O of one connection.
 //!
 //! Go decodes on the reader goroutine that watches the client while a
 //! statement runs; here the handler decodes, and the statement's liveness
@@ -23,10 +23,12 @@ use std::io;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use tidb_protocol::{CompressionAlgorithm, PacketError, PacketIoReader};
+use tidb_protocol::{CompressionAlgorithm, PacketError, PacketIoReader, PacketIoWriter, PacketReader};
 use tikv_client::metrics::ShardedCounter;
 
 use crate::buffered_read_conn::{BufferedReadConn, ConnLiveness, SharedReadConn};
+use crate::conn::{ClientErrorRecordingOutput, MysqlConnectionError};
+use crate::connection_writers::write_payload;
 use crate::mysql_tls::ClientStream;
 
 /// Go `server_metrics.InPacketBytes`.
@@ -51,13 +53,13 @@ pub(crate) fn count_written(bytes: usize) {
 }
 
 /// Go `PacketIO`'s read half once `StartReadLoop` has run.
-pub(crate) struct PacketIo {
+pub(crate) struct PacketReadLoop {
     decoder: PacketIoReader<SharedReadConn>,
     conn: SharedReadConn,
     read_timeout: Option<Duration>,
 }
 
-impl PacketIo {
+impl PacketReadLoop {
     /// Go `packetio.New` over a `BufferedReadConn`, then `StartReadLoop`.
     pub(crate) fn start(stream: ClientStream, compression: CompressionAlgorithm) -> io::Result<Self> {
         let conn = SharedReadConn::new(BufferedReadConn::new(stream)?);
@@ -104,6 +106,112 @@ impl PacketIo {
     }
 }
 
+/// Go `packetio.PacketIO`: both directions of one connection and their one
+/// sequence. The writer's sequence is the connection's; a read takes it and
+/// gives it back.
+pub(crate) struct PacketIo {
+    reader: ReadHalf,
+    pub(crate) writer: PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
+    compression: CompressionAlgorithm,
+    max_allowed_packet: usize,
+}
+
+enum ReadHalf {
+    /// Unbuffered: a TLS upgrade must find its first bytes in the socket.
+    Handshake(PacketReader<ClientStream>),
+    Loop(PacketReadLoop),
+}
+
+impl PacketIo {
+    /// Go `packetio.New`, for a client at `host`.
+    pub(crate) fn new(stream: ClientStream, host: String, max_allowed_packet: usize) -> Result<Self, PacketError> {
+        let output = ClientErrorRecordingOutput::new(stream.clone(), String::new(), host);
+        Ok(Self {
+            reader: ReadHalf::Handshake(PacketReader::with_max_allowed_packet(stream, max_allowed_packet)),
+            writer: PacketIoWriter::new(output, CompressionAlgorithm::None)?,
+            compression: CompressionAlgorithm::None,
+            max_allowed_packet,
+        })
+    }
+
+    /// Go `SetCompressionAlgorithm`, before [`Self::start_read_loop`].
+    pub(crate) fn set_compression_algorithm(&mut self, compression: CompressionAlgorithm) -> Result<(), PacketError> {
+        self.writer = PacketIoWriter::new(self.writer.get_ref().clone(), compression)?;
+        self.compression = compression;
+        Ok(())
+    }
+
+    /// Go `StartReadLoop`: the buffered command stream, once TLS can no longer
+    /// consume raw bytes.
+    pub(crate) fn start_read_loop(&mut self) -> io::Result<()> {
+        let mut reader = PacketReadLoop::start(self.writer.get_ref().inner.clone(), self.compression)?;
+        reader.set_max_allowed_packet(self.max_allowed_packet);
+        self.reader = ReadHalf::Loop(reader);
+        Ok(())
+    }
+
+    /// Both halves of a connection past its handshake.
+    pub(crate) fn halves(
+        &mut self,
+    ) -> (&mut PacketReadLoop, &mut PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>) {
+        match &mut self.reader {
+            ReadHalf::Loop(reader) => (reader, &mut self.writer),
+            ReadHalf::Handshake(_) => unreachable!("the read loop starts before the first command"),
+        }
+    }
+
+    /// Go `ReadPacket`.
+    pub(crate) fn read_packet(&mut self) -> Result<Vec<u8>, PacketError> {
+        match &mut self.reader {
+            ReadHalf::Handshake(reader) => {
+                reader.set_sequence(self.writer.sequence());
+                let packet = count_read(reader.read_packet());
+                self.writer.set_sequence(reader.sequence());
+                packet
+            }
+            ReadHalf::Loop(reader) => {
+                if let Some(sequence) = self.writer.compressed_sequence() {
+                    reader.set_compressed_sequence(sequence);
+                }
+                reader.set_sequence(self.writer.sequence());
+                let packet = reader.read_packet();
+                if let Some(sequence) = reader.compressed_sequence() {
+                    self.writer.set_compressed_sequence(sequence);
+                }
+                self.writer.set_sequence(reader.sequence());
+                packet
+            }
+        }
+    }
+
+    /// Go `clientConn.writePacket` with its `flush`.
+    pub(crate) fn write_packet(&mut self, payload: &[u8]) -> Result<(), MysqlConnectionError> {
+        let sequence = self.writer.sequence();
+        write_payload(&mut self.writer, sequence, payload)
+    }
+}
+
+/// Go `clientConn` as the `conn.AuthConn` of `authenticateWithPlugin`.
+impl tidb_extension::AuthConn for PacketIo {
+    /// Go `AuthConn.WriteAuthMoreData`.
+    fn write_auth_more_data(&mut self, data: &[u8]) -> Result<(), String> {
+        let mut packet = vec![1];
+        packet.extend_from_slice(data);
+        self.write_packet(&packet)
+            .map_err(|_| "authentication packet write failed".to_owned())
+    }
+
+    /// Go `AuthConn.ReadPacket`.
+    fn read_packet(&mut self) -> Result<Vec<u8>, String> {
+        PacketIo::read_packet(self).map_err(|_| "authentication packet read failed".to_owned())
+    }
+
+    /// Go `AuthConn.Flush`: every written packet is already flushed.
+    fn flush(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -112,14 +220,14 @@ mod tests {
 
     use tidb_protocol::{CompressionAlgorithm, PacketError, PacketWriter};
 
-    use super::PacketIo;
+    use super::PacketReadLoop;
     use crate::mysql_tls::ClientStream;
 
-    fn connection() -> (PacketIo, TcpStream) {
+    fn connection() -> (PacketReadLoop, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
-        (PacketIo::start(ClientStream::plain(server), CompressionAlgorithm::None).unwrap(), client)
+        (PacketReadLoop::start(ClientStream::plain(server), CompressionAlgorithm::None).unwrap(), client)
     }
 
     fn send(client: &mut TcpStream, payload: &[u8]) {

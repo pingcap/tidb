@@ -539,3 +539,56 @@ fn a_short_statement_packet_is_malformed() {
     }
     quit(wire, worker);
 }
+
+/// Go `handshake` writes the login's OK by hand: the constant status, whatever
+/// the session's own is by then.
+#[test]
+fn the_logins_ok_is_constant() {
+    let plugin = [NATIVE.as_bytes(), &[0]].concat();
+    let registry = registry_from_user_rows(vec![account("low_priv", NATIVE, "")]);
+    let (mut wire, _factory, worker) = start_login(registry, CLIENT_PLUGIN_AUTH, &plugin);
+    assert_eq!(wire.read(2), [0, 0, 0, 2, 0, 0, 0]);
+    quit(wire, worker);
+}
+
+/// Go `ReadCommand`'s `ErrMalformPacket`: a packet without a command closes the
+/// connection, and the client is not told why.
+#[test]
+fn an_empty_command_closes_the_connection() {
+    let (mut wire, _factory, worker) = serve_low_priv(vec![account("low_priv", NATIVE, "")]);
+    write_packet(&mut wire.client, 0, &[]);
+    wire.reader.set_sequence(1);
+    assert!(matches!(wire.reader.read_packet(), Err(tidb_protocol::PacketError::EndOfStream)));
+    assert!(worker.join().unwrap().is_err());
+}
+
+/// Go `handleDispatchError` answers whatever `handleChangeUser` returns, a
+/// packet that broke its exchange too, and the old session goes on.
+#[test]
+fn a_broken_change_of_user_keeps_the_connection() {
+    let (mut wire, factory, worker) =
+        serve_low_priv(vec![account("low_priv", NATIVE, ""), account("sha2", "caching_sha2_password", "p")]);
+    write_packet(&mut wire.client, 0, &change_user_packet("sha2", b"x", Some("caching_sha2_password")));
+    assert_eq!(wire.read(1)[0], 0xfe, "the switch to the account's plugin");
+    // Go reads no further than the header of a packet out of order, so one
+    // without a body leaves both sides in step.
+    write_packet(&mut wire.client, 0, &[]);
+    let answer = b"\xff\x74\x1f#HY000invalid sequence, received 0 while expecting 2";
+    assert_eq!(wire.read(2), answer);
+    write_packet(&mut wire.client, 0, &[0x0e]); // COM_PING
+    assert_eq!(wire.read(1)[0], 0);
+    assert_eq!(factory.contexts.lock().unwrap().len(), 1, "the old session stays");
+    quit(wire, worker);
+}
+
+/// Go answers a client that ends its side during the authentication switch.
+#[test]
+fn a_login_cut_short_is_answered() {
+    let plugin = [NATIVE.as_bytes(), &[0]].concat();
+    let registry = registry_from_user_rows(vec![account("low_priv", "caching_sha2_password", "p")]);
+    let (mut wire, _factory, worker) = start_login(registry, CLIENT_PLUGIN_AUTH, &plugin);
+    assert_eq!(wire.read(2)[0], 0xfe, "the switch to the account's plugin");
+    wire.client.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(wire.read(3), b"\xff\x51\x04#HY000EOF");
+    assert!(worker.join().unwrap().is_err());
+}

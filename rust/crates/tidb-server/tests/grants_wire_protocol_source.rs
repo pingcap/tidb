@@ -251,9 +251,9 @@ fn skip_grant_table_still_rejects_insecure_transport_before_auth_switch() {
     );
     assert_eq!(reply[0], 0xff, "must reject before AuthSwitch: {reply:?}");
     assert_eq!(u16::from_le_bytes([reply[1], reply[2]]), 3159);
-    assert_eq!(&reply[4..9], b"HY000");
+    // Go accepts the client's capabilities after this check: no SQL state.
     assert_eq!(
-        String::from_utf8_lossy(&reply[9..]),
+        String::from_utf8_lossy(&reply[3..]),
         "Connections using insecure transport are prohibited while --require_secure_transport=ON."
     );
     assert_eq!(
@@ -1709,12 +1709,11 @@ fn test_client_errors() {
     let _ = acceptor.join();
 }
 
-/// Go `Server.checkConnectionCount`, which `openSession` runs while it reads
-/// the client's handshake response: a connection over `Instance.MaxConnections`
-/// (the registered clients, read live, so `SET GLOBAL max_connections`
-/// applies) is answered `1040 Too many connections` with the negotiated
-/// SQLSTATE after the initial handshake, and the error counts under the
-/// connecting user.
+/// Go `Server.checkConnectionCount`, which `openSession` runs before the
+/// greeting: a connection over `Instance.MaxConnections` (the registered
+/// clients, read live, so `SET GLOBAL max_connections` applies) is answered
+/// `1040 Too many connections` as the connection's first packet, without an SQL
+/// state, and the error counts for no user.
 #[test]
 fn max_connections_is_checked_when_the_session_opens() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -1752,13 +1751,10 @@ fn max_connections_is_checked_when_the_session_opens() {
     let mut first_reader = PacketReader::new(first.try_clone().unwrap());
     authenticate(&mut first, &mut first_reader, "root", b"rootpw");
 
-    let mut second = TcpStream::connect(address).unwrap();
+    let second = TcpStream::connect(address).unwrap();
     let mut second_reader = PacketReader::new(second.try_clone().unwrap());
-    let reply = try_authenticate(&mut second, &mut second_reader, "root", b"rootpw");
-    assert_eq!(reply[0], 0xff, "over the limit must be an ERR: {reply:?}");
-    assert_eq!(u16::from_le_bytes([reply[1], reply[2]]), 1040);
-    assert_eq!(&reply[3..9], b"#08004");
-    assert_eq!(String::from_utf8_lossy(&reply[9..]), "Too many connections");
+    second_reader.set_sequence(0);
+    assert_eq!(second_reader.read_packet().unwrap(), b"\xff\x10\x04Too many connections");
     // Go `userForErrorStats`: an error before the login counts for no user.
     let rows = run_query(
         &mut first,

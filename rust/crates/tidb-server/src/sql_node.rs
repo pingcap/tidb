@@ -31,7 +31,7 @@ use tidb_globalconn::Allocator;
 use crate::configured_user_store::ConfiguredUserStore;
 use crate::client_socket::ClientSocket;
 use tidb_session::domain::peer_address::PeerAddress;
-use crate::mysql_connection::{
+use crate::conn::{
     serve_mysql_connection_with_runtime, MysqlConnectionError, MysqlConnectionRuntime,
 };
 use crate::mysql_tls::{MysqlTlsManager, TlsRotation};
@@ -162,7 +162,7 @@ impl ShutdownHandle {
 /// Shared per-server connection accounting and command admission. Every socket
 /// for this server retains this authority, including dedicated worker threads.
 pub struct ConnectionTracker {
-    pub(crate) command_limiter: crate::mysql_connection::CommandLimiter,
+    pub(crate) command_limiter: crate::conn::CommandLimiter,
     /// Go `Server.userResource`.
     pub(crate) user_resource: crate::user_connections::UserResource,
     /// Go `Server.clients`.
@@ -263,7 +263,7 @@ impl ConnectionTracker {
         let connection_ids =
             connection_ids.unwrap_or_else(|| new_connection_id_allocator(config, identity.clone()));
         Self {
-            command_limiter: crate::mysql_connection::CommandLimiter::new(config.token_limit),
+            command_limiter: crate::conn::CommandLimiter::new(config.token_limit),
             user_resource: crate::user_connections::UserResource::default(),
             clients: ServerClients::default(),
             connection_ids,

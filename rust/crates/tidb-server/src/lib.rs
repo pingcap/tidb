@@ -14,7 +14,7 @@
 
 //! MySQL connection dispatch and SQL node lifecycle.
 //!
-//! [`mysql_connection`] decodes protocol commands and dispatches queries,
+//! [`conn`] decodes protocol commands and dispatches queries,
 //! transaction control and prepared statements through the shared session.
 //! [`SqlNode`] owns the listener and connection lifecycle. Authentication
 //! passes through [`ConfiguredUserStore`] and the shared privilege registry.
@@ -79,7 +79,7 @@ mod dxf_handler;
 mod keyspace_jobs;
 mod ddl_check_handler;
 pub mod main_flags;
-mod mysql_connection;
+mod conn;
 pub mod node_flags;
 mod mysql_tls;
 mod tls_conn;
@@ -126,14 +126,14 @@ pub use configured_user_store::{
     AuthenticatedIdentity, AuthenticationFailure, ConfiguredUserStore, ConfiguredUserStoreError,
 };
 pub use handshake::{
-    negotiate_capabilities, parse_response, parse_response_body, parse_response_body_into,
+    parse_response, parse_response_body, parse_response_body_into,
     parse_response_header, parse_response_header_into, HandshakeError, HandshakeResponseHeader,
     InitialHandshake,
 };
 pub use handshake_response::{HandshakeResponse41, WireString};
 pub use client_socket::ClientSocket;
 
-pub use mysql_connection::{
+pub use conn::{
     serve_mysql_connection, serve_mysql_connection_with_tls, ConnectionCommandCounts,
     ConnectionExit, ConnectionReport, MysqlConnectionError,
 };
