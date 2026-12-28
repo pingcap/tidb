@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	ks3aws "github.com/ks3sdklib/aws-sdk-go/aws"
 	"github.com/pingcap/kvproto/pkg/brpb"
+	"github.com/pingcap/tidb/pkg/objstore/ossstore/ecsmeta"
 	"github.com/pingcap/tidb/pkg/objstore/recording"
 	"github.com/pingcap/tidb/pkg/objstore/s3like"
 	"github.com/pingcap/tidb/pkg/objstore/s3store/mock"
@@ -48,35 +50,6 @@ func TestAliyunEndpointPrefersAWSCredentialChain(t *testing.T) {
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-key")
 	t.Setenv("AWS_SESSION_TOKEN", "aws-session-token")
 
-	metadataCalls := 0
-	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		metadataCalls++
-		var body string
-		switch req.URL.Path {
-		case "/latest/meta-data/ram/security-credentials/":
-			body = "test-role"
-		case "/latest/meta-data/ram/security-credentials/test-role":
-			body = `{"AccessKeyId":"ram-access-key","AccessKeySecret":"ram-secret-key","SecurityToken":"ram-session-token","Expiration":"2099-01-02T03:04:05Z","Code":"Success"}`
-		default:
-			return nil, fmt.Errorf("unexpected metadata request: %s", req.URL)
-		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Status:     "200 OK",
-			Header:     make(http.Header),
-			Body:       io.NopCloser(strings.NewReader(body)),
-			Request:    req,
-		}, nil
-	})
-	originalClientTransport := http.DefaultClient.Transport
-	originalDefaultTransport := http.DefaultTransport
-	http.DefaultClient.Transport = transport
-	http.DefaultTransport = transport
-	t.Cleanup(func() {
-		http.DefaultClient.Transport = originalClientTransport
-		http.DefaultTransport = originalDefaultTransport
-	})
-
 	backend := &backup.S3{
 		Bucket:   "bucket",
 		Endpoint: "https://oss-cn-hangzhou.aliyuncs.com",
@@ -88,12 +61,56 @@ func TestAliyunEndpointPrefersAWSCredentialChain(t *testing.T) {
 	require.Equal(t, "aws-access-key", backend.AccessKey)
 	require.Equal(t, "aws-secret-key", backend.SecretAccessKey)
 	require.Equal(t, "aws-session-token", backend.SessionToken)
-	require.Zero(t, metadataCalls)
+}
 
-	ramCred, err := newOssRAMCredentialsProvider().Retrieve(context.Background())
+func TestOssRAMCredentialsProvider(t *testing.T) {
+	var fetches atomic.Int32
+	fetch := func(context.Context) (ecsmeta.Credentials, error) {
+		n := fetches.Add(1)
+		expiry := time.Date(2099, time.January, 2, 3, 4, 5, 0, time.UTC)
+		if n == 1 {
+			expiry = time.Unix(1, 0)
+		}
+		return ecsmeta.Credentials{
+			AccessKeyID:     fmt.Sprintf("ram-key-%d", n),
+			AccessKeySecret: "ram-secret-key",
+			SecurityToken:   "ram-session-token",
+			Expiration:      expiry,
+		}, nil
+	}
+	var awsUnavailable atomic.Bool
+	cache := aws.NewCredentialsCache(&fallbackCredentialsProvider{
+		primary: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+			if !awsUnavailable.Load() {
+				return aws.Credentials{AccessKeyID: "aws-key", SecretAccessKey: "aws-secret"}, nil
+			}
+			return aws.Credentials{}, fmt.Errorf("no AWS credentials")
+		}),
+		fallback: &ossRAMCredentialsProvider{fetch: fetch},
+	})
+	primary, err := cache.Retrieve(t.Context())
 	require.NoError(t, err)
-	require.True(t, ramCred.CanExpire)
-	require.Equal(t, time.Date(2099, time.January, 2, 3, 4, 5, 0, time.UTC), ramCred.Expires)
+	require.Equal(t, "aws-key", primary.AccessKeyID)
+	require.Zero(t, fetches.Load())
+
+	awsUnavailable.Store(true)
+	cache.Invalidate()
+	first, err := cache.Retrieve(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "ram-key-1", first.AccessKeyID)
+	require.True(t, first.Expired())
+
+	refreshed, err := cache.Retrieve(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "ram-key-2", refreshed.AccessKeyID)
+	require.Equal(t, "ram-secret-key", refreshed.SecretAccessKey)
+	require.Equal(t, "ram-session-token", refreshed.SessionToken)
+	require.True(t, refreshed.CanExpire)
+	require.Equal(t, time.Date(2099, time.January, 2, 3, 4, 5, 0, time.UTC), refreshed.Expires)
+	cached, err := cache.Retrieve(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, refreshed, cached)
+	require.EqualValues(t, 2, fetches.Load())
 }
 
 func TestFallbackCredentialsProvider(t *testing.T) {
