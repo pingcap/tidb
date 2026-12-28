@@ -95,7 +95,7 @@ fn test_forbidden_ddl_with_non_reserved_persisted_ids() {
             Ok(())
         })
         .unwrap();
-    stack._reloader.waker().nudge();
+    stack.workers.reloader.waker().nudge();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while stack.factory.catalog.get_latest().schema_by_name("mysql").map(|db| db.read().id) != Some(mysql_id) {
         assert!(std::time::Instant::now() < deadline, "the renumbered schemas did not load");

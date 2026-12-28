@@ -239,7 +239,7 @@ pub(crate) fn run_cluster_session_node_with_spill(
         // The status callback retains the factory, whose final drop joins
         // the remaining internal workers.
         drop(status_server);
-        stack.stop_resource_groups();
+        drop(stack.resource_groups.take());
         for lease in stack.leases.drain(..) {
             drop(lease);
         }

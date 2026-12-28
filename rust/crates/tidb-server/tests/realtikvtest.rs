@@ -227,7 +227,7 @@ impl Drop for RealTiKV {
         for worker in self.stack.workers.drain(..) {
             drop(worker);
         }
-        self.stack.stop_resource_groups();
+        drop(self.stack.resource_groups.take());
         // Go `dom.Close()` (`ddl.Stop`): revoke the DDL owner's etcd lease
         // now, or the next test's node waits out its TTL before it can own
         // DDL.

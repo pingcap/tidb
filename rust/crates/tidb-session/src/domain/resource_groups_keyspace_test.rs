@@ -108,7 +108,7 @@ fn test_resource_groups_controller_keyspace() {
             .unwrap();
         let store = TikvStore::new(Arc::clone(&runtime), inner);
         let controller =
-            start_resource_groups_controller_over(&store, 1, Arc::new(PolicyProvider::default()))
+            init_resource_groups_controller(&store, 1, Arc::new(PolicyProvider::default()))
                 .unwrap();
         let version = controller.get_ru_version();
         stop_resource_groups_controller(&store, &controller);
@@ -158,7 +158,7 @@ fn runaway_settings_read_the_cached_group_in_place() {
             ))
             .unwrap();
     }
-    let controller = start_resource_groups_controller_over(&store, 1, provider).unwrap();
+    let controller = init_resource_groups_controller(&store, 1, provider).unwrap();
     let groups = RunawayResourceGroups { store: store.clone(), controller: Arc::clone(&controller) };
     let through_lookup =
         |name: &str| groups.get_resource_group(name).map(|group| group.map(|group| group.runaway_settings.clone()));

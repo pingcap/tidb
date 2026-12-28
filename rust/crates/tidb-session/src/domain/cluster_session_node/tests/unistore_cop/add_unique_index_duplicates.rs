@@ -76,7 +76,7 @@ fn dom_reload(stack: &UnistoreClusterStack, version: i64) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while stack.factory.catalog_snapshot().schema_meta_version() < version {
         assert!(std::time::Instant::now() < deadline, "the domain did not load version {version}");
-        stack._reloader.waker().nudge();
+        stack.workers.reloader.waker().nudge();
         tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
     }
 }

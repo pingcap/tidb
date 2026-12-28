@@ -769,7 +769,7 @@ fn test_masking_policy_modify_column_guard_charset_legacy_metadata() {
                 Ok(())
             })
             .unwrap();
-        stack._reloader.waker().nudge();
+        stack.workers.reloader.waker().nudge();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while stack.factory.catalog.get_latest().schema_meta_version() < version {
             assert!(std::time::Instant::now() < deadline, "the legacy table did not load");

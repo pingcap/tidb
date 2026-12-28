@@ -310,10 +310,10 @@ pub(super) fn displayed(rows: Vec<Vec<Datum>>) -> Vec<Vec<String>> {
 fn a_ddl_step_announces_its_version_to_the_reload_loop() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(131)).unwrap();
-    let before = stack._reloader.stats().nudged;
+    let before = stack.workers.reloader.stats().nudged;
     rows(&mut session, "create table test.announce_t (a int)");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while stack._reloader.stats().nudged == before {
+    while stack.workers.reloader.stats().nudged == before {
         assert!(std::time::Instant::now() < deadline, "no schema version was announced to the reload loop");
         tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
     }
@@ -6602,7 +6602,7 @@ fn test_rebuild_secure_transport() {
     }
     let _restore = Restore(tidb_tls::REQUIRE_SECURE_TRANSPORT.load(Ordering::SeqCst));
     let (mut stack, _users) = cop_backed_stack();
-    stack._sysvar_reloader.shutdown().unwrap();
+    stack.loops.sysvar_reloader.shutdown().unwrap();
     let mut session = stack.factory.open_session(session_context(1794)).unwrap();
     rows(
         &mut session,
@@ -6661,10 +6661,10 @@ fn the_sysvar_reload_reads_a_peers_row_through_the_domains_sessions_as_go() {
         &mut session,
         "REPLACE INTO mysql.global_variables VALUES ('tidb_mem_quota_query', '536870912')",
     );
-    let reloads = stack._sysvar_reloader.stats().reloads;
-    stack._sysvar_reloader.waker().nudge();
+    let reloads = stack.loops.sysvar_reloader.stats().reloads;
+    stack.loops.sysvar_reloader.waker().nudge();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while stack._sysvar_reloader.stats().reloads == reloads {
+    while stack.loops.sysvar_reloader.stats().reloads == reloads {
         assert!(std::time::Instant::now() < deadline, "the sysvar reload did not run");
         tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
@@ -7121,7 +7121,7 @@ fn a_writes_read_takes_the_distsql_scan_concurrency_like_go() {
 fn test_upgrade_sysvars() {
     let (mut stack, _users) = cop_backed_stack();
     // Only the explicit rebuild below may discover the committed row.
-    stack._sysvar_reloader.shutdown().unwrap();
+    stack.loops.sysvar_reloader.shutdown().unwrap();
     let mut session = stack.factory.open_session(session_context(1793)).unwrap();
     rows(
         &mut session,

@@ -28,24 +28,12 @@ use crate::domain::real_tikv_node::RunConfiguredNodeError;
 const RESOURCE_GROUP_MAX_WAIT_DURATION: Duration = Duration::from_secs(30);
 
 /// Go `Domain.initResourceGroupsController`: the node's resource-group
-/// controller over the store's PD client (`rmclient.NewResourceGroupController`
-/// with the server ID as its client ID and the opened store's codec keyspace
-/// ID), started and installed as client-rust's resource-control
-/// interceptor (`tikv.SetResourceControlInterceptor`).
-pub fn init_resource_groups_controller(
-    store: &tidb_kv::driver::tikv_store::TikvStore,
-    server_id: u64,
-) -> Result<
-    Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
-    RunConfiguredNodeError,
-> {
-    start_resource_groups_controller_over(store, server_id, store.store().pd_client())
-}
-
-/// [`init_resource_groups_controller`] over any store and resource-manager
-/// provider: Go takes the provider from `store.GetPDClient()`, which for
-/// unistore is its mock `pdClient`.
-pub fn start_resource_groups_controller_over<PdC: tikv_client::PdClient>(
+/// controller (`rmclient.NewResourceGroupController` with the server ID as
+/// its client ID and the opened store's codec keyspace ID), started and
+/// installed as client-rust's resource-control interceptor
+/// (`tikv.SetResourceControlInterceptor`). Go takes the provider from
+/// `store.GetPDClient()`, which for unistore is its mock `pdClient`.
+pub fn init_resource_groups_controller<PdC: tikv_client::PdClient>(
     store: &tidb_kv::driver::tikv_store::TikvStore<PdC>,
     server_id: u64,
     provider: Arc<dyn tikv_client::pd_resource_group::controller::ResourceGroupProvider>,

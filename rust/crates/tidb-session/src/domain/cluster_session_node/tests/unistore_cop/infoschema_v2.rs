@@ -122,7 +122,7 @@ fn schema_cache_size_switches_domain_loader_mode() {
             .node_conn()
             .execute_write(&format!("SET INSTANCE tidb_schema_cache_size = '{size}'"))
             .unwrap();
-        stack._reloader.waker().nudge();
+        stack.workers.reloader.waker().nudge();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while stack.factory.catalog.get_latest().is_v2() != v2 {
             assert!(

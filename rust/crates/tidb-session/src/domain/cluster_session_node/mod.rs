@@ -4020,23 +4020,6 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
     }
 }
 
-
-/// Spawns the TiFlash replica availability poller over the node's catalog
-/// watch and DDL executor; it reaches PD through the TiFlash replica manager
-/// the node installed over the store's PD HTTP client (Go
-/// `initTiFlashReplicaManager` over `is.pdHTTPCli`). A store without a PD
-/// HTTP client simply never flips availability; the read path answers
-/// accordingly.
-#[must_use]
-pub fn build_tiflash_replica_poll(
-    catalog: std::sync::Arc<tidb_infoschema_issyncer::catalog_watch::InfoCache>,
-    pd_http_client: Option<tikv_client::pd_http::Client>,
-    ddl: Arc<dyn tidb_ddl::tiflash_replica_manager::TiFlashReplicaControl>,
-) -> Option<tidb_ddl::tiflash_replica_manager::TiFlashReplicaPoller> {
-    pd_http_client?;
-    Some(tidb_ddl::tiflash_replica_manager::TiFlashReplicaManager::new(catalog, ddl).spawn())
-}
-
 #[cfg(test)]
 mod tests;
 
