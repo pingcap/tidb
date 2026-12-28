@@ -1326,13 +1326,18 @@ func (e *IndexLookUpExecutor) Close() error {
 		return nil
 	}
 
+	if e.helper != nil {
+		// A Next that is switching to the fallback replaces cancelFunc and finished, so they
+		// are read under the same lock.
+		e.helper.lifecycle.Lock()
+	}
 	if !e.workerStarted || e.finished == nil {
+		if e.helper != nil {
+			e.helper.lifecycle.Unlock()
+		}
 		return nil
 	}
-
 	if e.helper != nil {
-		// A Next that is switching to the fallback replaces cancelFunc and finished.
-		e.helper.lifecycle.Lock()
 		e.helper.closed = true
 	}
 	if e.cancelFunc != nil {
