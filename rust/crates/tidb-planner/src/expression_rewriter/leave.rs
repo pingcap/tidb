@@ -18,6 +18,7 @@
 //! which [`crate::init`] installs as `expression.BuildSimpleExpr`.
 
 
+use tidb_expr::expr_util::check_args_not_multi_column_row;
 use tidb_hack::collect::CollectResults;
 use tidb_expr::wrap_cast::{
     wrap_with_cast_as_decimal, wrap_with_cast_as_duration, wrap_with_cast_as_int,
@@ -945,20 +946,6 @@ fn compose_conditions(conditions: Vec<Expression>, func_name: &str, resolver: &i
             .expect("AND and OR take any two single values")
     })
     .expect("a row comparison has at least one pair")
-}
-
-/// Go `expression.CheckArgsNotMultiColumnRow` at a rewriter step: an
-/// operator that takes one value refuses a row (`ErrOperandColumns`, 1241).
-fn check_args_not_multi_column_row<'a>(
-    args: impl IntoIterator<Item = &'a Expression>,
-) -> Result<(), EvalError> {
-    if args
-        .into_iter()
-        .any(|arg| tidb_expr::expr_util::get_row_len(arg) != 1)
-    {
-        return Err(EvalError::OperandColumns(1));
-    }
-    Ok(())
 }
 
 /// Rewrites a parsed AST expression without a column scope.

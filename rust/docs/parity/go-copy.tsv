@@ -31,7 +31,6 @@ code	tidb-executor::add_function tidb-planner-core-operator-physicalop::with_hea
 code	tidb-executor::batch_point_get_executor tidb-executor::point_get_executor	134	Go has both: buildPointGet and buildBatchPointGet build two executors; what they share is PointRead
 code	tidb-executor::build_mem_index_lookup_reader tidb-executor::build_mem_index_merge_reader	119
 code	tidb-executor::build_mem_index_lookup_reader tidb-executor::build_mem_index_reader	152
-code	tidb-executor::extract_task_handles tidb-executor::extract_task_handles	102
 code	tidb-executor::fetch_node tidb-infoschema-perfschema::data_for_remote_profile	67
 code	tidb-executor::query_range tidb-tidbmanager::free	45
 code	tidb-executor::run_create_table_on_with tidb-infoschema-perfschema::run_create_system_table_in	56
@@ -55,8 +54,6 @@ code	tidb-planner-core-operator-physicalop::partition_table_scan_to_pb_for_flash
 code	tidb-planner::build_compare_materialized_view tidb-planner::build_ddl	177
 code	tidb-planner::build_complete_diff_handle_cols tidb-planner::build_mv_table_pk_handle_cols	103
 code	tidb-planner::get_full_analyze_columns_info tidb-stats-handle-autoanalyze-priorityqueue::current_index_names	50
-code	tidb-planner::index_join_normalized_info tidb-planner::physical_operator_own_info	210
-code	tidb-planner::inject_proj_below_sort tidb-planner::turn_nominal_sort_into_proj	262
 code	tidb-planner::map_min_max_to_count_expr_dependencies tidb-planner::map_sum_to_count_expr_dependencies	101
 code	tidb-planner::optimize_apply tidb-planner::pull_up_aggregation	228
 code	tidb-planner::optimize_apply tidb-planner::pull_up_projection	219
@@ -263,7 +260,6 @@ idle	tidb-planner-core-operator-logicalop::resolve_grouping_func_args_in_group_b
 idle	tidb-planner-core-operator-logicalop::try_substitute_expr_with_grouping_set_col	12
 idle	tidb-planner-core-operator-physicalop::get_est_row_count_for_display	6
 idle	tidb-planner-core-rule-util::is_col_from_inner_table	5
-idle	tidb-planner-property::explain_partition_by	17
 idle	tidb-planner-property::get_all_possible_child_task_types	11
 idle	tidb-planner-property::new_physical_property	15
 idle	tidb-planner::check_group	15
@@ -577,7 +573,6 @@ name	stats_meta_count_and_modify_count	2
 name	std_err_msg	2
 name	step_session	2
 name	symmetric_op	2
-name	table_ids	2
 name	table_size	2
 name	tidb_opt_int	2
 name	time_datum	3
@@ -605,7 +600,6 @@ name	with_retry	3
 name	with_rpc_interceptor	2
 name	worker_loop	2
 name	wrap_txn	2
-name	write_redact	2
 name	wrong_value	2
 name	zap_error	2
 name	zero_time	3
@@ -657,12 +651,14 @@ near	tidb-execdetails::merge_lock_keys_exec_details tidb-execdetails::merge_shar
 near	tidb-execdetails::record_cop_stats tidb-execdetails::record_one_cop_task	121
 near	tidb-executor-aggfuncs::mem_delta tidb-executor-aggfuncs::value_bytes	90
 near	tidb-executor-join::build_spill_bytes tidb-executor-join::probe_spill_bytes	55
+near	tidb-executor-join::done tidb-executor-join::next_chunk	52	one receives a chunk, the other sends it back
 near	tidb-executor-mviewdeltamergeagg::build_insert_row tidb-executor-mviewdeltamergeagg::build_update_rows	92
 near	tidb-executor-sortexec::close tidb-executor-sortexec::open	65
 near	tidb-executor-sortexec::run_cop_segment tidb-executor-sortexec::run_one_segment	160
 near	tidb-executor-windows::close tidb-executor-windows::open	56
 near	tidb-executor::begin_point_get_region tidb-executor::begin_run_stmt_region	50
 near	tidb-executor::build_dag_pb tidb-executor::build_idx_dag_pb	116	Go's RecoverIndexExec.buildDAGPB and CleanupIndexExec.buildIdxDAGPB: a table scan and an index scan, each filled in its own way
+near	tidb-executor::build_index_look_up_reader tidb-executor::build_index_reader	91	Go's buildIndexLookUpReader and buildIndexReader
 near	tidb-executor::check_rows tidb-executor::do_check	77
 near	tidb-executor::get_data_from_session_variables tidb-executor::set_data_for_variables_info	83
 near	tidb-executor::lock_refresh_info_row tidb-executor::read_refresh_info_snapshot	54
@@ -682,6 +678,7 @@ near	tidb-goruntime::drop tidb-goruntime::submit	63
 near	tidb-goruntime::leave_single_entered tidb-goruntime::reconcile_entered_slow	50
 near	tidb-goruntime::lock tidb-goruntime::lock_at	50
 near	tidb-hint::restore_2_join_hint tidb-hint::restore_table_argument	56
+near	tidb-infoschema-issyncer::apply_create_schema tidb-infoschema-issyncer::apply_recover_schema	46	Go's applyCreateSchema and applyRecoverSchema
 near	tidb-infoschema::schema_by_id tidb-infoschema::schema_by_name	64
 near	tidb-ingestor-ingestctrl::ingest tidb-ingestor-ingestctrl::multi_ingest	57	ImportSST's Ingest and MultiIngest are two gRPC methods with their own messages
 near	tidb-ingestor-simplesst::create_dup_writer tidb-ingestor-simplesst::create_storage_writer	85
@@ -729,6 +726,7 @@ near	tidb-planner-coretestsdk::mock_state_none_column_table tidb-planner-coretes
 near	tidb-planner-costusage::div_cost_ver2 tidb-planner-costusage::mul_cost_ver2	69
 near	tidb-planner-util::build_handle_from_index_row tidb-planner-util::build_partition_handle_from_index_row	74
 near	tidb-planner::check_view_for_found_rows tidb-planner::revalidate_sql_calc_found_rows	88
+near	tidb-planner::index_scan_operator_info tidb-planner::table_scan_operator_info	103	Go's PhysicalIndexScan.OperatorInfo and PhysicalTableScan.OperatorInfo
 near	tidb-protocol::write_logical_payload tidb-protocol::write_packet	80
 near	tidb-ranger::points_2_ranges tidb-ranger::points_2_table_ranges	121
 near	tidb-redact::azure_blob_storage_fields tidb-redact::gcs_fields	53
@@ -842,6 +840,7 @@ same	tidb-executor-join::on_match tidb-executor-join::on_miss_match	31
 same	tidb-executor-join::try_to_match_inners@joiner.rs tidb-executor-join::try_to_match_inners@joiner.rs	184
 same	tidb-executor::admits@mem_reader.rs tidb-executor::admits@mem_reader.rs	57
 same	tidb-executor::build_batch_point_get tidb-executor::build_point_get	45	Go has both; each is one call of build_point_reader
+same	tidb-executor::build_index_look_up_reader_for_index_join tidb-executor::build_index_reader_for_index_join	136	Go's two builders of dataReaderBuilder
 same	tidb-executor::compare_float64 tidb-expr::compare_real	30
 same	tidb-executor::get_mem_rows_iter@mem_reader.rs tidb-executor::get_mem_rows_iter@mem_reader.rs	73
 same	tidb-executor::new_chunk@record_set.rs tidb-executor::new_chunk@staticrecordset.rs	74
@@ -890,7 +889,6 @@ same	tidb-planner-core-operator-logicalop::prune_columns tidb-planner-core-opera
 same	tidb-planner-core-operator-physicalop::append_note tidb-planner-core-operator-physicalop::append_warning	40
 same	tidb-planner-property::from_raw@lib.rs tidb-planner-property::from_raw@task_type.rs	34
 same	tidb-planner-property::raw@lib.rs tidb-planner-property::raw@task_type.rs	34
-same	tidb-planner::correlated_decided_by_text tidb-planner::index_join_int_pk_range_info	42
 same	tidb-planner::delete_source_query tidb-planner::update_source_query	71
 same	tidb-planner::extract_agg_funcs_in_by_items tidb-planner::extract_agg_funcs_in_select_fields	73
 same	tidb-planner::extract_string_from_bool_slice tidb-planner::extract_string_from_uint64_slice	38
@@ -972,7 +970,6 @@ text	auto_random is incompatible with auto_increment	2
 text	auto_random is incompatible with default	2
 text	auto_random option must be defined on `bigint` column, but not on `	2
 text	binary literal exceeds uint64	2
-text	campaign stats owner failed	2
 text	can not set nil value	3
 text	can't drop reserved resource group	2
 text	can't use directory as log file name	2
@@ -1180,7 +1177,6 @@ type	tidb-executor-aggfuncs::MaxMinKind tidb-executor-aggfuncs::ValueKind	9
 type	tidb-executor-aggfuncs::MaxMinKind tidb-executor-mviewdeltamergeagg::MinMaxKind	8
 type	tidb-executor-aggfuncs::ValueKind tidb-executor-mviewdeltamergeagg::MinMaxKind	7
 type	tidb-executor-aggfuncs::ValueKind tidb-expr::CompareFunc	7
-type	tidb-executor-join::BuildContext tidb-executor-join::OwnedBuildContext	6
 type	tidb-executor-mviewdeltamergeagg::MergeWriterStats tidb-executor::DeltaApplyWriterStats	5
 type	tidb-executor-mviewdeltamergeagg::MergeWriterStats tidb-executor::DeltaMergeWriterStats	6
 type	tidb-executor-windows::WindowPlan tidb-planner-core-operator-logicalop::LogicalWindow	4
@@ -1222,6 +1218,7 @@ type	tidb-planner-cardinality::ColumnRange tidb-planner-cardinality::IndexRangeS
 type	tidb-planner-core-operator-logicalop::DataSourceIndexHint tidb-planner::IndexHint	7
 type	tidb-planner-core-operator-physicalop::DeleteTablePos tidb-planner::PendingTable	6
 type	tidb-planner-core-operator-physicalop::IndexJoinCompareOp tidb-planner::BoundOp	4
+type	tidb-planner-core-operator-physicalop::PointKeyKind tidb-planner::BatchKeys	4	one names the key kind, the other holds the keys seen of it
 type	tidb-planner-core-operator-physicalop::UpdateTablePos tidb-planner::PendingTable	6
 type	tidb-planner::Form tidb-planner::SubQueryCtx	4
 type	tidb-planner::PhysicalPlanCacheKey tidb-planner::PhysicalPlanCacheKeyRef	8
@@ -1371,15 +1368,16 @@ words	tidb-executor::is_isolation tidb-session::is_isolation	7
 words	tidb-executor::next@index_lookup.rs tidb-executor::next@range_group_merge.rs	8
 words	tidb-executor::read_domain_latest_index_schema tidb-session::read_domain_latest_index_schema	6
 words	tidb-executor::redact_mysql_error tidb-sessionctx::redact_masking_warning	12	one rule (redact_masking_diagnostic) applied to an error and to a warning, whose types differ
+words	tidb-executor::render_physical_plan tidb-planner::gen_brief_plan	21	Go's Explain.RenderResult and genBriefPlanWithSCtx
 words	tidb-executor::report_missing_row@batch_point_get.rs tidb-executor::report_missing_row@point_get.rs	23
-words	tidb-executor::select_result@index_merge_reader.rs tidb-executor::select_result@index_reader.rs	20
+words	tidb-executor::select_result@index_merge_reader.rs tidb-executor::select_result@index_reader.rs	19
 words	tidb-executor::set_data_for_hot_region_by_metrics tidb-server::from	10
 words	tidb-executor::set_data_for_tidb_hot_regions tidb-server::regions_hot	11
 words	tidb-executor::split_table_path tidb-infoschema::split_table_path	4
 words	tidb-executor::unix_nanos tidb-expr::unix_nanos	4
 words	tidb-executor::unix_nanos tidb-systimemon::unix_nanos	3
+words	tidb-executor::with_pruned_partitions@index_lookup.rs tidb-executor::with_pruned_partitions@index_reader.rs	15	Go writes the step in buildIndexReader and in buildIndexLookUpReader
 words	tidb-executor::zone_name tidb-timeutil::zone_name	4
-words	tidb-expr::check_args_not_multi_column_row tidb-planner::ensure_single_column	4
 words	tidb-expr::decimal_binary tidb-expr::float_binary	35
 words	tidb-expr::err_regexp tidb-expr::get_function	8
 words	tidb-expr::err_regexp_wrapping_error tidb-expr::get_function	8
@@ -1459,7 +1457,6 @@ words	tidb-parser::parse_case tidb-parser::parse_procedure_case	14
 words	tidb-parser::parse_charset_kw tidb-parser::parse_show_charset	8
 words	tidb-parser::parse_num_literal tidb-parser::parse_num_literal_or_marker	11
 words	tidb-parser::parse_num_literal tidb-parser::parse_signed_literal	10
-words	tidb-parser::parse_order_limit_maybe_lock tidb-parser::parse_slow_query_target	11
 words	tidb-pd-client::origin tikv-client-rs::pick_service_url	8
 words	tidb-plancodec::print_dynamic_partition_object tidb-planner-core-access::fmt	7
 words	tidb-planner-cardinality::detach_index_range tidb-planner::detach_index_range	10
@@ -1488,7 +1485,6 @@ words	tidb-planner::resolve_from_plan_name tidb-planner::source_name	20
 words	tidb-planner::rewrite_gby_exprs_with_plan tidb-planner::rewrite_on_condition	8
 words	tidb-planner::row_number_partition_is_unique tidb-planner::window_is_topn	22
 words	tidb-planner::view_invalid tidb-session::view_invalid	4
-words	tidb-planner::write_redact tidb-redact::write_redact	2
 words	tidb-privilege::export_attributes tidb-privilege::patch	14
 words	tidb-resourcemanager-scheduler::elapsed_nanos tidb-resourcemanager::elapsed_nanos	6
 words	tidb-schemaver::never_channel@etcd_syncer.rs tidb-schemaver::never_channel@mem_syncer.rs	4

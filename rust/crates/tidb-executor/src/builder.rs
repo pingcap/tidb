@@ -1666,7 +1666,8 @@ impl<'a> ExecutorBuilder<'a> {
         // tree-based request, sent as `batchCop` or `cop`. A union scan
         // reads the buffer through its own mem table reader.
         let executor =
-            crate::table_reader::TableReaderExecutor::build_table_reader(meta(ctx, plan, plan_schema(plan)?), ctx, catalog, reader)
+            crate::table_reader::TableReaderExecutor::build_no_range_table_reader(meta(ctx, plan, plan_schema(plan)?), ctx, catalog, reader)
+                .and_then(|ret| ret.with_pruned_partitions(ctx, catalog, reader.plan_part_info.as_deref()))
                 .map_err(DriverError::from)?;
         ctx.mark_physical_table_reader();
         if reader.store_type == tidb_kv::store_type::StoreType::TiFlash {
@@ -1839,7 +1840,8 @@ impl<'a> ExecutorBuilder<'a> {
         let scan = reader.index_plan.as_ref().and_then(embedded_index_scan);
         let scan = scan.ok_or_else(|| DriverError::unsupported("an index reader has no index scan"))?;
         let executor =
-            crate::index_reader::IndexReaderExecutor::build_index_reader(meta(ctx, plan, plan_schema(plan)?), ctx, catalog, reader)
+            crate::index_reader::IndexReaderExecutor::build_no_range_index_reader(meta(ctx, plan, plan_schema(plan)?), ctx, catalog, reader)
+                .and_then(|ret| ret.with_pruned_partitions(ctx, catalog, reader.plan_part_info.as_deref()))
                 .map_err(DriverError::from)?;
         self.build_index_usage_reporter(executor, scan.physical_table_id, Some(scan.index_id))
     }
@@ -1859,7 +1861,8 @@ impl<'a> ExecutorBuilder<'a> {
         });
         let scan = scan.ok_or_else(|| DriverError::unsupported("an index lookup has no index scan"))?;
         let executor =
-            crate::index_lookup::IndexLookUpExecutor::build_index_look_up_reader(meta(ctx, plan, plan_schema(plan)?), ctx, catalog, reader)
+            crate::index_lookup::IndexLookUpExecutor::build_no_range_index_look_up_reader(meta(ctx, plan, plan_schema(plan)?), ctx, catalog, reader)
+                .and_then(|ret| ret.with_pruned_partitions(ctx, catalog, reader.plan_part_info.as_deref()))
                 .map_err(DriverError::from)?;
         ctx.mark_physical_table_reader();
         tidb_metrics::executor::EXECUTOR_COUNTER_INDEX_LOOKUP_EXECUTOR.inc();
@@ -3976,7 +3979,7 @@ impl DataReaderBuilder {
             let kv_ranges = self.build_partitioned_table_reader_kv_ranges_for_index_join(table, &used, probes, common_handle)?;
             e.build_table_reader_base(kv_ranges, Vec::new())?;
         } else if common_handle {
-            e.build_table_reader_base(self.build_kv_ranges_for_index_join((table_id, -1), probes)?, Vec::new())?;
+            e.build_table_reader_base(self.task_kv_ranges((table_id, -1), probes)?, Vec::new())?;
         } else {
             let mut handles = probes
                 .keys
@@ -4007,7 +4010,7 @@ impl DataReaderBuilder {
         match self.index_join_partition_ranges(v.plan_part_info.as_deref(), probes)? {
             None => {
                 let ids = e.physical_table_id_and_index_id();
-                e.open_with_kv_ranges(self.build_kv_ranges_for_index_join(ids, probes)?)?;
+                e.open_with_kv_ranges(self.task_kv_ranges(ids, probes)?)?;
             }
             Some(None) => return Ok(Box::new(crate::table_dual::TableDualExec::new(meta, 0))),
             Some(Some(r)) => e.open_for_index_join(r)?,
@@ -4027,7 +4030,7 @@ impl DataReaderBuilder {
         match self.index_join_partition_ranges(v.plan_part_info.as_deref(), probes)? {
             None => {
                 let ids = e.physical_table_id_and_index_id();
-                e.open_with_kv_ranges(self.build_kv_ranges_for_index_join(ids, probes)?)?;
+                e.open_with_kv_ranges(self.task_kv_ranges(ids, probes)?)?;
             }
             Some(None) => return Ok(Box::new(crate::table_dual::TableDualExec::new(meta, 0))),
             Some(Some(r)) => e.open_for_index_join(r)?,
@@ -4040,8 +4043,8 @@ impl DataReaderBuilder {
         Ok(meta(&self.ctx, plan, schema))
     }
 
-    /// Go `buildKvRangesForIndexJoin` over the task's keys.
-    fn build_kv_ranges_for_index_join(
+    /// The key ranges of the task's keys.
+    fn task_kv_ranges(
         &self,
         (table_id, index_id): (i64, i64),
         probes: &tidb_executor_join::index_lookup::IndexJoinProbes,

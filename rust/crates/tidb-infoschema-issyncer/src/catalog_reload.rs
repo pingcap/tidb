@@ -560,8 +560,9 @@ fn apply_diff<S: MetaSnapshot>(
         ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER => {
             apply_mview_refresh_out_of_place_cutover(snapshot, catalog, diff)
         }
-        // Go's appliers for these follow the update with bundle bookkeeping
-        // only: their `AffectedOpts` name partitions, not tables to reload.
+        // Go `applyRecoverTable` and `applyReorganizePartition` follow the
+        // update with bundle bookkeeping only: their `AffectedOpts` name
+        // partitions, not tables to reload.
         ActionType::ACTION_RECOVER_TABLE
         | ActionType::ACTION_REORGANIZE_PARTITION
         | ActionType::ACTION_REMOVE_PARTITIONING

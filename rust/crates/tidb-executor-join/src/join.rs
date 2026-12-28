@@ -4439,7 +4439,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             if self.filter_is_left == build_is_left { &self.outer_filter } else { &[] };
         let build = if build_is_left { self.left.as_deref_mut() } else { self.right.as_deref_mut() }
             .ok_or_else(|| ExecError::internal("hash join has no build child"))?;
-        fetch_build_side_rows(build, &self.meta, &self.memory, &self.tracker, |chunk| {
+        let put = |chunk: Chunk| {
             // Go `UseOuterToBuild`: each build chunk's
             // `bitmap.NewConcurrentBitmap(chk.NumRows())`, its `BytesConsumed`
             // charged to the join's tracker before the put.
@@ -4466,7 +4466,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             // What turns a still-exceeding budget -- the action's FALLBACK,
             // the cancellation -- into the statement's error.
             self.memory.check().map_err(ExecError::from)
-        })
+        };
+        let chunk_cap = self.meta.init_cap().clamp(1, self.meta.max_chunk_size());
+        let mut rows = GrowingChunks { meta: &self.meta, chunk_cap, put };
+        crate::hash_join_base::fetch_build_side_rows(build, &self.memory, &self.tracker, &mut rows)
     }
 
     /// Go `wait4BuildSide` with the v2 `canSkipProbeIfHashTableIsEmpty` rule
@@ -5625,71 +5628,38 @@ fn key_error(error: KeyError) -> ExecError {
     }
 }
 
-/// Indexing one build chunk failed: either the key error above, or the spill
-/// file rejecting the write (Go returns the `RowContainer.Add` error to the
-/// build worker, which fails the statement).
-/// Go `buildWorkerBase.fetchBuildSideRows`: hands every chunk of the build
-/// side to `put`. A chunk is allocated at `nextChunkCap`, which starts at
-/// `InitChunkSize` and grows to the rows a full chunk returned.
-fn fetch_build_side_rows(
-    build_side_exec: &mut dyn Executor,
-    meta: &ExecutorMeta,
-    memory: &StatementMemory,
-    tracker: &Arc<Tracker>,
-    mut put: impl FnMut(Chunk) -> Result<(), ExecError>,
-) -> Result<(), ExecError> {
-    let mut injected = Ok(());
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue30289", |value| {
-        if value.bool() {
-            injected = Err(ExecError::internal("issue30289 build return error"));
-        }
-    });
-    injected?;
-    let mut stop = false;
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue42662_1", |value| {
-        if value.bool() {
-            if memory.session_tracker().session_id.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-                // consume 170MB memory, this sql should be tracked into MemoryTop1Tracker
-                let _ = tracker.consume(170 * 1024 * 1024);
-            }
-            stop = true;
-        }
-    });
-    if stop {
-        return Ok(());
+/// The v1 build side's rows: a chunk is allocated at Go's `nextChunkCap`,
+/// which starts at `InitChunkSize` and grows to the rows a full chunk
+/// returned.
+struct GrowingChunks<'a, F> {
+    meta: &'a ExecutorMeta,
+    chunk_cap: usize,
+    put: F,
+}
+
+impl<F: FnMut(Chunk) -> Result<(), ExecError>> crate::hash_join_base::BuildSideRows for GrowingChunks<'_, F> {
+    type Error = ExecError;
+
+    fn alloc(&mut self, build_side_exec: &dyn Executor) -> Result<Chunk, ExecError> {
+        Ok(self.meta.new_chunk_with_capacity(
+            build_side_exec.ret_field_types(),
+            self.chunk_cap,
+            self.meta.max_chunk_size(),
+        ))
     }
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
-        if value.bool() {
-            tidb_goruntime::proc::sleep(std::time::Duration::from_secs(2));
-        }
-    });
-    let max_chunk_size = meta.max_chunk_size();
-    let mut next_chunk_cap = meta.init_cap().max(1);
-    loop {
-        crate::issue59377_intest()?;
-        crate::trigger_intest(2)?;
-        let chunk_cap = next_chunk_cap.min(max_chunk_size);
-        let mut chunk = meta.new_chunk_with_capacity(build_side_exec.ret_field_types(), chunk_cap, max_chunk_size);
-        let mut fetched = build_side_exec.next(&mut chunk);
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
-            if value.bool() {
-                fetched = Err(ExecError::internal("issue51998 build return error"));
-            }
-        });
-        fetched?;
-        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/errorFetchBuildSideRowsMockOOMPanic");
-        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+
+    fn send(&mut self, chunk: Chunk) -> Result<(), ExecError> {
         let rows = chunk.num_rows();
-        if rows == 0 {
-            return Ok(());
+        if rows >= self.chunk_cap {
+            self.chunk_cap = (self.chunk_cap * 2).max(rows).min(self.meta.max_chunk_size());
         }
-        if rows >= chunk_cap && next_chunk_cap < max_chunk_size {
-            next_chunk_cap = (next_chunk_cap * 2).max(rows).min(max_chunk_size);
-        }
-        put(chunk)?;
+        (self.put)(chunk)
     }
 }
 
+/// Indexing one build chunk failed: either the key error above, or the spill
+/// file rejecting the write (Go returns the `RowContainer.Add` error to the
+/// build worker, which fails the statement).
 fn build_error(error: BuildError) -> ExecError {
     match error {
         BuildError::Key(error) => key_error(error),

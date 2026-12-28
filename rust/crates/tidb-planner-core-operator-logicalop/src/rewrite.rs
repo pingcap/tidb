@@ -2185,7 +2185,6 @@ pub trait DataSourceStatsDeriver {
         &self,
         source: &mut super::data_source::DataSource,
         self_schema: &Schema,
-        source_had_stats: bool,
         env: &DeriveStatsEnv<'_>,
     ) -> Result<(StatsInfo, bool), PlanError>;
 }
@@ -2293,14 +2292,12 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
             (None, _) => std::sync::Arc::default(),
         };
 
-        let source_had_stats = node.base().base.stats_info().is_some();
         let outcome = match &mut node {
             // -- Overrides that exist in this port -------------------------
             LogicalPlan::DataSource(op) => StatsOutcome::Done(
                 self.data_source_stats.derive_stats_4_data_source(
                     op,
                     &self_schema,
-                    source_had_stats,
                     &self.env,
                 ),
             ),

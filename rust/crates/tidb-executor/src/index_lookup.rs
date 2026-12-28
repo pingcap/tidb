@@ -341,40 +341,39 @@ pub struct IndexLookUpExecutor {
 }
 
 impl IndexLookUpExecutor {
-    /// Go `buildIndexLookUpReader` for a `kv.TiKV` lookup: a dynamically
-    /// pruned partitioned table reads its pruned partitions -- a
-    /// `TableDualExec` when none survive -- and a global index the table
-    /// itself, keeping its entries of those partitions (`partitionIDMap`).
+    /// Go's `buildIndexReader` and `buildIndexLookUpReader` after their
+    /// `buildNoRange…`: a dynamically pruned partitioned table reads its
+    /// pruned partitions, a `TableDualExec` when none survive; a global index
+    /// reads the table itself and keeps its entries of those partitions
+    /// (`partitionIDMap`).
     ///
     /// # Errors
-    /// A lookup without an index or table scan, a store without a client,
-    /// or a failed partition pruning.
-    pub fn build_index_look_up_reader(
-        meta: ExecutorMeta,
+    /// The partition pruning's.
+    pub(crate) fn with_pruned_partitions(
+        mut self,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
-        v: &PhysicalIndexLookUpReader,
+        plan_part_info: Option<&tidb_planner_core_operator_physicalop::PhysPlanPartInfo>,
     ) -> Result<Box<dyn Executor>, ExecError> {
-        let mut ret = Self::build_no_range_index_look_up_reader(meta, ctx, is, v)?;
-        let table_info = ret.shared.table_info.clone();
+        let table_info = self.shared.table_info.clone();
         let table_info = table_info.read();
         if ctx.static_partition_prune()
             || table_info.get_partition_info().is_none()
             // Go `is.IsPartitionTable()`: already pruned when translated to a
             // logical union.
-            || ret.shared.physical_table_id != table_info.id
+            || self.shared.physical_table_id != table_info.id
         {
-            return Ok(Box::new(ret));
+            return Ok(Box::new(self));
         }
-        let pids = crate::index_reader::get_partition_ids_after_pruning(is, &table_info, v.plan_part_info.as_deref(), ctx)?;
-        if ret.shared.global_index {
-            ret.partition_id_map = pids.into_iter().collect();
+        let pids = crate::index_reader::get_partition_ids_after_pruning(is, &table_info, plan_part_info, ctx)?;
+        if self.shared.global_index {
+            self.partition_id_map = pids.into_iter().collect();
         } else if pids.is_empty() {
-            return Ok(Box::new(crate::table_dual::TableDualExec::new(ret.meta, 0)));
+            return Ok(Box::new(crate::table_dual::TableDualExec::new(self.meta, 0)));
         } else {
-            ret.set_pruned_partitions(pids);
+            self.set_pruned_partitions(pids);
         }
-        Ok(Box::new(ret))
+        Ok(Box::new(self))
     }
 
     /// Go `e.prunedPartitions = partitions` with `e.partitionTableMode`.
@@ -387,7 +386,7 @@ impl IndexLookUpExecutor {
     /// prunes partitions.
     ///
     /// # Errors
-    /// As [`Self::build_index_look_up_reader`].
+    /// A reader without its scans, or a store without a client.
     pub(crate) fn build_no_range_index_look_up_reader(
         meta: ExecutorMeta,
         ctx: &crate::StmtContext,

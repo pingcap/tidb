@@ -29,6 +29,7 @@ use tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority;
 use tidb_domain_core::cluster_session::SkippedTable;
 use tidb_domain_core::node_config::NodeConfig;
 use tidb_session::domain::new_domain::{
+    engine_error,
     bootstrap_session_impl, new_domain, start_server_loops, DomainOptions, StartedDomain,
 };
 use tidb_session::domain::real_tikv_node::{node_accounts, RunConfiguredNodeError};
@@ -305,10 +306,6 @@ fn domain_options<'a>(
 struct NodeProcess<'a> {
     authority: &'a ProductionReadProcessAuthority,
     options: DomainOptions<'a, tikv_client::PdRpcClient>,
-}
-
-fn engine_error(error: impl std::fmt::Display) -> RunConfiguredNodeError {
-    RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string()))
 }
 
 /// Go `EnableSplitTableRegion` (config `split-table`): the bootstrap's tables

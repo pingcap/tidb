@@ -33,7 +33,8 @@ use crate::domain::cluster_session_node::{DomainLoginPolicy as _, RealClusterDdl
 use crate::domain::configured_user_store::ConfiguredUserStore;
 use crate::domain::real_tikv_node::RunConfiguredNodeError;
 
-fn engine_error(error: impl std::fmt::Display) -> RunConfiguredNodeError {
+/// `error` as the server's own start-up failure.
+pub fn engine_error(error: impl std::fmt::Display) -> RunConfiguredNodeError {
     RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string()))
 }
 
@@ -139,7 +140,7 @@ impl<S: StoreClient> Drop for ResourceGroups<S> {
 }
 
 impl<S: StoreClient> StartedDomain<S> {
-    /// Go `Domain.Close`: the loops, the domain (its DDL breaks its owner
+    /// Ends what the node started: the loops, the domain (its DDL breaks its owner
     /// campaign; the process's owner manager keeps its session), the
     /// resource-groups controller, then the leases.
     pub fn close(self) {

@@ -447,46 +447,42 @@ impl TableReaderExecutor {
         (SIZEOF_TABLE_READER_EXECUTOR + ranges + kv_ranges_cap * SIZEOF_KEY_RANGE + key_bytes + self.dag_size) as i64
     }
 
-    /// Go `buildTableReader` for a `kv.TiKV` reader or a `kv.TiFlash` one
-    /// `useMPPExecution` refuses: `buildNoRangeTableReader`, then the
-    /// reader's ranges and, for
-    /// a dynamically pruned partitioned table, its partitions -- a
-    /// `TableDualExec` when none survive.
+    /// Go `buildTableReader`'s partitions: a dynamically pruned partitioned
+    /// table reads its pruned partitions, a `TableDualExec` when none survive.
     ///
     /// # Errors
-    /// A reader without exactly one table scan, a store without a client,
-    /// or a failed partition pruning.
-    pub fn build_table_reader(
-        meta: ExecutorMeta,
+    /// The partition pruning's.
+    pub(crate) fn with_pruned_partitions(
+        self,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
-        v: &PhysicalTableReader,
+        plan_part_info: Option<&tidb_planner_core_operator_physicalop::PhysPlanPartInfo>,
     ) -> Result<Box<dyn Executor>, ExecError> {
-        let mut ret = Self::build_no_range_table_reader(meta, ctx, is, v)?.with_scan_grouped_ranges();
+        let mut reader = self.with_scan_grouped_ranges();
         if !ctx.static_partition_prune() {
-            let table = ret.scanned_table_info()?;
+            let table = reader.scanned_table_info()?;
             let table = table.read();
             // Go `ts.IsPartition()`: a statically pruned scan reads its partition.
-            if ret.physical_table_id == table.id && table.get_partition_info().is_some() {
+            if reader.physical_table_id == table.id && table.get_partition_info().is_some() {
                 let mut pids =
-                    crate::index_reader::get_partition_ids_after_pruning(is, &table, v.plan_part_info.as_deref(), ctx)?;
+                    crate::index_reader::get_partition_ids_after_pruning(is, &table, plan_part_info, ctx)?;
                 if pids.is_empty() {
-                    return Ok(Box::new(crate::table_dual::TableDualExec::new(ret.meta, 0)));
+                    return Ok(Box::new(crate::table_dual::TableDualExec::new(reader.meta, 0)));
                 }
                 // Sort the partition is necessary to make the final
                 // multiple partition key ranges ordered.
                 pids.sort_unstable();
-                ret.partitions = Some(pids);
+                reader.partitions = Some(pids);
             }
         }
-        Ok(Box::new(ret))
+        Ok(Box::new(reader))
     }
 
     /// Go `buildNoRangeTableReader`: the reader before its caller prunes
     /// partitions.
     ///
     /// # Errors
-    /// As [`Self::build_table_reader`].
+    /// A reader without its scans, or a store without a client.
     pub(crate) fn build_no_range_table_reader(
         meta: ExecutorMeta,
         ctx: &crate::StmtContext,

@@ -37,6 +37,8 @@ use tidb_goruntime::worker_pool::LanePool;
 use tidb_logutil::log_wait_group_panic;
 use tidb_variable::mem_quota::StatementMemory;
 
+use crate::hash_join_base::BuildSideRows;
+
 use super::spill::{HashJoinSpill, SPILL_CHUNK_SIZE};
 use super::{BuildWorkerV2, HashJoinV2Exec};
 use crate::hash_table_v2::SharedHashTableSlots;
@@ -275,19 +277,6 @@ impl BuildSideFetcher<'_> {
         Ok(())
     }
 
-    /// Go `checkAndSpillRowTableIfNeeded`.
-    fn check_and_spill_row_table_if_needed(&mut self) -> Result<(), FetchStop> {
-        self.memory.check().map_err(ExecError::from)?;
-        if self.spill.as_ref().is_some_and(|spill| spill.action.is_spill_needed()) {
-            // Wait for the stop of all workers.
-            self.wait()?;
-            if let Some(spill) = self.spill.as_deref_mut() {
-                spill_rows(self.states, spill, false)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Waits for the admitted chunks, then writes what the already spilled
     /// partitions still hold: Go `spillHelper.spillRemainingRows`.
     fn spill_remaining_rows(&mut self) -> Result<(), FetchStop> {
@@ -318,55 +307,12 @@ impl BuildSideFetcher<'_> {
         Ok(())
     }
 
-    /// Go `buildWorkerBase.fetchBuildSideRows`.
-    fn fetch_build_side_rows(&mut self, child: &mut dyn Executor, tracker: &Arc<tidb_memory::Tracker>) -> Result<(), FetchStop> {
-        let mut injected = Ok(());
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue30289", |value| {
-            if value.bool() {
-                injected = Err(ExecError::internal("issue30289 build return error"));
-            }
-        });
-        injected?;
-        let mut stop = false;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue42662_1", |value| {
-            if value.bool() {
-                if self.memory.session_tracker().session_id.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-                    // consume 170MB memory, this sql should be tracked into MemoryTop1Tracker
-                    let _ = tracker.consume(170 * 1024 * 1024);
-                }
-                stop = true;
-            }
-        });
-        if stop {
-            return Ok(());
-        }
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
-            if value.bool() {
-                tidb_goruntime::proc::sleep(Duration::from_secs(2));
-            }
-        });
+    /// Go `fetchBuildSideRows`, then its deferred spill of the remaining rows.
+    fn fetch_child(&mut self, child: &mut dyn Executor, tracker: &Arc<tidb_memory::Tracker>) -> Result<(), FetchStop> {
         for _ in 0..self.states.len() + 2 {
             self.spare.push(child.new_chunk());
         }
-        loop {
-            self.check_and_spill_row_table_if_needed()?;
-            crate::issue59377_intest()?;
-            crate::trigger_intest(2)?;
-            let mut chunk = self.take_spare()?;
-            let mut fetched = child.next(&mut chunk);
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
-                if value.bool() {
-                    fetched = Err(ExecError::internal("issue51998 build return error"));
-                }
-            });
-            fetched?;
-            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/errorFetchBuildSideRowsMockOOMPanic");
-            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
-            if chunk.num_rows() == 0 {
-                break;
-            }
-            self.admit(chunk)?;
-        }
+        crate::hash_join_base::fetch_build_side_rows(child, self.memory, tracker, self)?;
         self.spill_remaining_rows()
     }
 
@@ -383,6 +329,31 @@ impl BuildSideFetcher<'_> {
             self.admit(token)?;
         }
         self.spill_remaining_rows()
+    }
+}
+
+impl BuildSideRows for BuildSideFetcher<'_> {
+    type Error = FetchStop;
+
+    fn check_and_spill_row_table_if_needed(&mut self) -> Result<(), FetchStop> {
+        self.memory.check().map_err(ExecError::from)?;
+        if self.spill.as_ref().is_some_and(|spill| spill.action.is_spill_needed()) {
+            // Wait for the stop of all workers.
+            self.wait()?;
+            if let Some(spill) = self.spill.as_deref_mut() {
+                spill_rows(self.states, spill, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A chunk a worker has consumed.
+    fn alloc(&mut self, _build_side_exec: &dyn Executor) -> Result<Chunk, FetchStop> {
+        self.take_spare()
+    }
+
+    fn send(&mut self, chunk: Chunk) -> Result<(), FetchStop> {
+        self.admit(chunk)
     }
 }
 
@@ -567,7 +538,7 @@ impl HashJoinV2Exec {
         let mut workers_stopped = false;
         let mut result = recover_worker_panic(|| {
             let fetched = match child {
-                Some(child) => fetcher.fetch_build_side_rows(child, &self.hash_table_context.memory_tracker),
+                Some(child) => fetcher.fetch_child(child, &self.hash_table_context.memory_tracker),
                 None => fetcher.control_workers_for_restore(restored_chunk_num),
             };
             match fetched {

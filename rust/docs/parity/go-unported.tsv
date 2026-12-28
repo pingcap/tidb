@@ -23,7 +23,7 @@ func	pkg/dxf/importinto/taskinfo	3
 func	pkg/dxf/operator	1
 func	pkg/errctx	1
 func	pkg/errno	1
-func	pkg/executor	238
+func	pkg/executor	234
 func	pkg/executor/aggfuncs	59
 func	pkg/executor/aggregate	4
 func	pkg/executor/importer	8
@@ -32,7 +32,7 @@ func	pkg/executor/internal/exec	3
 func	pkg/executor/internal/mpp	1
 func	pkg/executor/internal/util	1
 func	pkg/executor/internal/vecgroupchecker	2
-func	pkg/executor/join	95
+func	pkg/executor/join	89
 func	pkg/executor/metrics	1
 func	pkg/executor/mviewdeltamergeagg	3
 func	pkg/executor/sortexec	16
@@ -86,14 +86,14 @@ func	pkg/planner	2
 func	pkg/planner/cardinality	9
 func	pkg/planner/cascades/memo	1
 func	pkg/planner/cascades/old	115
-func	pkg/planner/core	198
+func	pkg/planner/core	194
 func	pkg/planner/core/constraint	1
 func	pkg/planner/core/generator/hash64_equals	5
 func	pkg/planner/core/generator/plan_cache	3
 func	pkg/planner/core/generator/shallow_ref	3
 func	pkg/planner/core/joinorder	24
 func	pkg/planner/core/operator/logicalop	45
-func	pkg/planner/core/operator/physicalop	46
+func	pkg/planner/core/operator/physicalop	45
 func	pkg/planner/core/rule	67
 func	pkg/planner/extstore	1
 func	pkg/planner/funcdep	1

@@ -305,9 +305,6 @@ pkg/infoschema	tables.go	Warn	create microservice server info request error
 pkg/infoschema	tables.go	Warn	create pd server info request error
 pkg/infoschema	tables.go	Warn	request microservice server info error
 pkg/infoschema	tables.go	Warn	request pd server info error
-pkg/infoschema/issyncer	loader.go	Info	diff load InfoSchema get empty schema diff
-pkg/infoschema/issyncer	loader.go	Info	diff load InfoSchema success
-pkg/infoschema/issyncer	loader.go	Info	full load InfoSchema success
 pkg/infoschema/issyncer	loader.go	Info	infoschema v1/v2 switch
 pkg/infoschema/issyncer	loader.go	Warn	failed to get schema version
 pkg/infoschema/issyncer	syncer.go	Error	domain is closed, exit info schema sync loop
@@ -457,8 +454,6 @@ pkg/planner/core	plan_cache_utils.go	Error	database not found in info schema
 pkg/planner/core	plan_cache_utils.go	Error	table not found in info schema
 pkg/planner/core	plan_cacheable_checker.go	Warn	find table failed
 pkg/planner/core	planbuilder.go	Error	getting must-analyzed columns failed
-pkg/planner/core	planbuilder.go	Info	build physical index lookup reader, the index isn't public
-pkg/planner/core	planbuilder.go	Info	build physical index lookup reader, the index isn't public in forUpdateRead
 pkg/planner/core	planbuilder.go	Warn	Column not found in table while getting predicate columns
 pkg/planner/core	planbuilder.go	Warn	Unknown default column choice, analyze all columns
 pkg/planner/core	point_get_plan.go	Warn	get information schema failed

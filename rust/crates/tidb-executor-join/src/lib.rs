@@ -37,6 +37,7 @@ use tidb_jemalloc as _;
 
 pub mod merge_join_plan;
 pub mod hash_join;
+mod hash_join_base;
 pub mod index_lookup;
 pub mod join;
 pub mod base_join_probe;

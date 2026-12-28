@@ -261,7 +261,7 @@ fn inject_proj_below_agg(
 
     let block_offset = agg.base.base.query_block_offset();
     let child_prop = agg.base.child_req_prop(0).cloned().unwrap_or_default();
-    let child = only_child(&mut agg.base);
+    let child = take_child(&mut agg.base);
     let stats = child
         .stats_shared()
         .map(|stats| stats.scale_by_expect_cnt(child_prop.expected_cnt, ctx.skew_ratio));
@@ -341,7 +341,7 @@ fn turn_nominal_sort_into_proj(
     mut nominal: tidb_planner_core_operator_physicalop::NominalSort,
 ) -> PhysicalPlan {
     if nominal.only_column {
-        return only_child(&mut nominal.base);
+        return take_child(&mut nominal.base);
     }
     let block_offset = nominal.base.base.query_block_offset();
     let child_prop = nominal.base.child_req_prop(0).cloned().unwrap_or_default();
@@ -358,7 +358,7 @@ fn turn_nominal_sort_into_proj(
 }
 
 /// Go `p.Children()[0]`, taken out of the operator.
-fn only_child(base: &mut BasePhysicalPlan) -> PhysicalPlan {
+fn take_child(base: &mut BasePhysicalPlan) -> PhysicalPlan {
     base.take_children().into_iter().next().expect("the operator has one child")
 }
 
@@ -409,7 +409,7 @@ fn eval_order_by_items(
     sort: &mut BasePhysicalPlan,
     order_by_items: &mut [ByItems],
 ) -> PhysicalProjection {
-    let child_plan = only_child(sort);
+    let child_plan = take_child(sort);
     let mut schema = child_plan.schema().cloned().unwrap_or_default();
     let mut exprs = pass_through(&schema);
     for (index, col) in schema.columns.iter_mut().enumerate() {

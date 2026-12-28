@@ -6610,8 +6610,7 @@ fn compare_op_from_binary(op: tidb_ast::BinaryOp) -> Option<CompareOp> {
 /// a whole clause expression is one column, so a row (`(1, 2)`, or a scalar
 /// subquery selecting several columns) is `ErrOperandColumns` (1241).
 fn check_not_multi_column_row(expr: &Expression) -> Result<(), PlanError> {
-    tidb_expr::expr_util::check_args_not_multi_column_row(std::slice::from_ref(expr))
-        .map_err(|_| PlanError::from(EvalError::OperandColumns(1)))
+    tidb_expr::expr_util::check_args_not_multi_column_row([expr]).map_err(PlanError::from)
 }
 
 impl<S: TableSource> PlanBuilder<'_, S, tidb_sessionctx::StmtContext> {
