@@ -212,7 +212,7 @@ pub fn enforce_property_in(
         return Ok(task);
     }
     if prop.task_tp != TaskType::Mpp {
-        task = task.convert_to_root_task_in(allocator, evaluate)?;
+        task = task.convert_to_root_task_in(allocator, evaluate, mpp_warning_sink)?;
     }
     let sort_req_prop = PhysicalProperty {
         task_tp: TaskType::Root,

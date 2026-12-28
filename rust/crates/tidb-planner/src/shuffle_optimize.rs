@@ -44,25 +44,14 @@ impl Default for ShuffleOptions {
     }
 }
 
-/// Called after property enforcement, only for unordered non-MPP tasks.
-pub fn optimize_by_shuffle(
-    task: Task,
-    options: ShuffleOptions,
-    allocator: &PlanIdAllocator,
-) -> Result<Task, PlanError> {
-    optimize_by_shuffle_in(
-        task,
-        options,
-        allocator,
-        &tidb_ranger::points::evaluate_static,
-    )
-}
-
-pub(crate) fn optimize_by_shuffle_in(
+/// Go `optimizeByShuffle`: called after property enforcement, only for
+/// unordered non-MPP tasks.
+pub(crate) fn optimize_by_shuffle(
     task: Task,
     options: ShuffleOptions,
     allocator: &PlanIdAllocator,
     evaluate: &tidb_ranger::points::ExpressionEvaluator<'_>,
+    session: Option<&dyn tidb_planner_core_operator_physicalop::enforce::MppWarningSink>,
 ) -> Result<Task, PlanError> {
     let Some(plan) = task.plan() else {
         return Ok(task);
@@ -161,7 +150,7 @@ pub(crate) fn optimize_by_shuffle_in(
     }));
     Ok(attach_plan_2_task(
         shuffle,
-        task.into_root_task_in(allocator, evaluate)?,
+        task.into_root_task_in(allocator, evaluate, session)?,
     ))
 }
 
@@ -241,7 +230,13 @@ mod tests {
                 let mut root = RootTask::default();
                 root.set_plan(plan);
                 let task =
-                    optimize_by_shuffle(Task::Root(root), options, &PlanIdAllocator::default())
+                    optimize_by_shuffle(
+                        Task::Root(root),
+                        options,
+                        &PlanIdAllocator::default(),
+                        &tidb_ranger::points::evaluate_static,
+                        None,
+                    )
                         .unwrap();
                 // Go does not cap merge-join workers by key NDV.
                 let expected = if kind == "merge" && sorted {

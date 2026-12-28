@@ -39,6 +39,7 @@
 //! * `StatsInfo.StatsVersion` is carried by the property profile; preserving
 //!   it through every task transition belongs to this task package.
 
+use crate::physical_indexlookup_reader::build_index_look_up_task;
 use crate::PhysicalPlan;
 use tidb_planner_property::MppPartitionType;
 use crate::physical_table_reader::ReadReqType;
@@ -723,181 +724,6 @@ impl CopTask {
         root
     }
 
-    /// Go `BuildIndexLookUpTask` (`physical_indexlookup_reader.go:284`): the
-    /// double-read cop task becomes a root task holding a
-    /// `PhysicalIndexLookUpReader` whose schema and stats are the TABLE
-    /// side's (`Init`, `:205`). The `NeedExtraProj` projection restores
-    /// `OriginSchema`. Go skips that projection when the table side
-    /// already holds a pushed partial aggregate.
-    fn build_index_look_up_task(
-        mut self,
-        allocator: &tidb_planner_core_base::PlanIdAllocator,
-    ) -> Result<Task, PlanError> {
-        let mut index_plan = self
-            .index_plan
-            .take()
-            .ok_or_else(|| PlanError::internal("BuildIndexLookUpTask without an index half"))?;
-        let mut table_plan = self
-            .table_plan
-            .take()
-            .ok_or_else(|| PlanError::internal("BuildIndexLookUpTask without a table half"))?;
-        let agg_pushed_down = matches!(
-            &table_plan,
-            PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_)
-        );
-        let mut base = crate::BasePhysicalPlan::init(
-            allocator,
-            "IndexLookUp",
-            table_plan.query_block_offset(),
-            table_plan.stats_shared().cloned(),
-            Vec::new(),
-        );
-        base.base.set_schema_shared(table_plan.schema_shared().cloned());
-        let mut index_look_up_push_down = if self.index_lookup_push_down_by
-            == tidb_planner_util::path::IndexLookUpPushDownByType::None
-        {
-            false
-        } else if self.keep_order {
-            if self.index_lookup_push_down_by == tidb_planner_util::path::IndexLookUpPushDownByType::Hint {
-                self.warnings.append_warning(
-                    "hint INDEX_LOOKUP_PUSHDOWN is inapplicable, keep order is not supported.",
-                );
-            }
-            false
-        } else {
-            true
-        };
-        if index_look_up_push_down {
-            fn reset_plan_ids(
-                plan: &mut PhysicalPlan,
-                allocator: &tidb_planner_core_base::PlanIdAllocator,
-            ) {
-                plan.base_mut().base.set_id(allocator.alloc());
-                for child in plan.base_mut().children_mut() {
-                    reset_plan_ids(child, allocator);
-                }
-            }
-
-            fn attach_local_lookup(
-                mut table_subtree: PhysicalPlan,
-                index_subtree: PhysicalPlan,
-                index_handle_offsets: Vec<u32>,
-                allocator: &tidb_planner_core_base::PlanIdAllocator,
-                query_block_offset: i32,
-            ) -> Result<PhysicalPlan, PlanError> {
-                if matches!(table_subtree, PhysicalPlan::TableScan(_)) {
-                    let stats = table_subtree.stats_info().cloned();
-                    let schema = table_subtree.schema().cloned();
-                    let mut base = crate::BasePhysicalPlan::new(
-                        allocator,
-                        "LocalIndexLookUp",
-                        query_block_offset,
-                    );
-                    base.base.set_stats(stats);
-                    base.base.set_schema(schema);
-                    base.set_children(vec![index_subtree, table_subtree]);
-                    return Ok(PhysicalPlan::LocalIndexLookUp(
-                        crate::PlanBox::new(crate::PhysicalLocalIndexLookUp {
-                            base,
-                            index_handle_offsets,
-                        }),
-                    ));
-                }
-                if table_subtree.children().len() != 1 {
-                    return Err(PlanError::internal(
-                        "buildPushDownIndexLookUpPlan requires a unary table plan ending in TableScan",
-                    ));
-                }
-                let child = table_subtree
-                    .base_mut()
-                    .take_children()
-                    .pop()
-                    .expect("the unary table subtree has one child");
-                let replacement = attach_local_lookup(
-                    child,
-                    index_subtree,
-                    index_handle_offsets,
-                    allocator,
-                    query_block_offset,
-                )?;
-                table_subtree.set_children(vec![replacement]);
-                Ok(table_subtree)
-            }
-
-            fn zero_stats(plan: &mut PhysicalPlan) {
-                let stats = plan.stats_info().map(|stats| stats.scale(0.0, 1.0));
-                plan.base_mut().base.set_stats(stats);
-                for child in plan.base_mut().children_mut() {
-                    zero_stats(child);
-                }
-            }
-
-            let rewrite = (|| {
-                let mut cloned_table_plan = table_plan.deep_clone();
-                reset_plan_ids(&mut cloned_table_plan, allocator);
-                let index_handle_offsets = if self.common_handle_cols.is_empty() {
-                    let schema = index_plan.schema().ok_or_else(|| {
-                        PlanError::internal("buildPushDownIndexLookUpPlan requires an index schema")
-                    })?;
-                    let offset = schema
-                        .columns
-                        .iter()
-                        .rposition(|column| {
-                            column.id >= 0
-                                || column.id == tidb_planner_core_operator_logicalop::data_source::EXTRA_HANDLE_ID
-                        })
-                        .ok_or_else(|| {
-                            PlanError::internal("cannot find handle column in index schema")
-                        })?;
-                    vec![u32::try_from(offset).expect("a schema offset fits in u32")]
-                } else {
-                    Vec::new()
-                };
-                attach_local_lookup(
-                    cloned_table_plan,
-                    index_plan.deep_clone(),
-                    index_handle_offsets,
-                    allocator,
-                    table_plan.query_block_offset(),
-                )
-            })();
-            if let Ok(rewritten) = rewrite {
-                index_plan = rewritten;
-                zero_stats(&mut table_plan);
-                base.base.set_stats_shared(index_plan.stats_shared().cloned());
-            } else {
-                // Go treats this as an internal assertion/log entry and keeps
-                // the ordinary two-phase lookup plan user-visible.
-                index_look_up_push_down = false;
-            }
-        }
-        let reader = PhysicalPlan::IndexLookUpReader(crate::PlanBox::new(crate::PhysicalIndexLookUpReader {
-            base,
-            index_plan: Some(index_plan),
-            table_plan: Some(table_plan),
-            extra_handle_col: self.extra_handle_col,
-            common_handle_cols: self.common_handle_cols,
-            index_look_up_push_down,
-            keep_order: self.keep_order,
-            expected_cnt: self.expect_cnt,
-            paging: false,
-            pushed_limit: None,
-            plan_part_info: self.phys_plan_part_info.clone(),
-        }));
-        let reader = if self.need_extra_proj && !agg_pushed_down {
-            Self::project_origin_schema(reader, self.origin_schema.take(), allocator)?
-        } else {
-            reader
-        };
-        let mut root = RootTask::default();
-        root.set_plan(reader);
-        root.index_join_info = self.index_join_info.take();
-        if self.warnings.warning_count() > 0 {
-            root.warnings.copy_of(&self.warnings);
-        }
-        Ok(Task::Root(root))
-    }
-
     /// Go `CopTask.ConvertToRootTaskImpl` with the static evaluator.
     ///
     /// # Errors
@@ -907,13 +733,14 @@ impl CopTask {
         self,
         allocator: &tidb_planner_core_base::PlanIdAllocator,
     ) -> Result<Task, PlanError> {
-        self.convert_to_root_task_impl_in(allocator, &tidb_ranger::points::evaluate_static)
+        self.convert_to_root_task_impl_in(allocator, &tidb_ranger::points::evaluate_static, None)
     }
 
     fn convert_to_root_task_impl_in(
         mut self,
         allocator: &tidb_planner_core_base::PlanIdAllocator,
         evaluate: &tidb_ranger::points::ExpressionEvaluator<'_>,
+        session: Option<&dyn crate::enforce::MppWarningSink>,
     ) -> Result<Task, PlanError> {
         // Go calls `FinishIndexPlan` first, for every branch: a double read
         // converted right after a Limit attached to its open index half
@@ -934,7 +761,7 @@ impl CopTask {
                 self.origin_schema = origin;
             }
         }
-        self.convert_expanded_to_root_task(allocator, evaluate)
+        self.convert_expanded_to_root_task(allocator, evaluate, session)
     }
 
     /// Projects `plan`'s rows back to the columns the cop task started with.
@@ -953,6 +780,7 @@ impl CopTask {
         mut self,
         allocator: &tidb_planner_core_base::PlanIdAllocator,
         evaluate: &tidb_ranger::points::ExpressionEvaluator<'_>,
+        session: Option<&dyn crate::enforce::MppWarningSink>,
     ) -> Result<Task, PlanError> {
         let stats_context = self.stats_context.clone();
         if !self.idx_merge_part_plans.is_empty() {
@@ -1037,18 +865,14 @@ impl CopTask {
         }
         if self.index_plan.is_some() && self.table_plan.is_some() {
             let conds = std::mem::take(&mut self.root_task_conds);
-            return self
-                .build_index_look_up_task(allocator)
-                .map(|task| match task {
-                    Task::Root(root) => Task::Root(Self::handle_root_task_conds(
-                        conds,
-                        root,
-                        allocator,
-                        stats_context,
-                        evaluate,
-                    )),
-                    other => other,
-                });
+            let root = build_index_look_up_task(allocator, self, session)?;
+            return Ok(Task::Root(Self::handle_root_task_conds(
+                conds,
+                root,
+                allocator,
+                stats_context,
+                evaluate,
+            )));
         }
         if let Some(index_plan) = self.index_plan.take() {
             // Go's index branch (`task_base.go:563`): wrap the pushed-down
@@ -1352,8 +1176,9 @@ impl Task {
         &self,
         allocator: &tidb_planner_core_base::PlanIdAllocator,
         evaluate: &tidb_ranger::points::ExpressionEvaluator<'_>,
+        session: Option<&dyn crate::enforce::MppWarningSink>,
     ) -> Result<Task, PlanError> {
-        self.copy().into_root_task_in(allocator, evaluate)
+        self.copy().into_root_task_in(allocator, evaluate, session)
     }
 
     /// Owned conversion using the current statement evaluator.
@@ -1361,10 +1186,11 @@ impl Task {
         self,
         allocator: &tidb_planner_core_base::PlanIdAllocator,
         evaluate: &tidb_ranger::points::ExpressionEvaluator<'_>,
+        session: Option<&dyn crate::enforce::MppWarningSink>,
     ) -> Result<Task, PlanError> {
         match self {
             Task::Root(task) => Ok(Task::Root(task)),
-            Task::Cop(task) => task.convert_to_root_task_impl_in(allocator, evaluate),
+            Task::Cop(task) => task.convert_to_root_task_impl_in(allocator, evaluate, session),
             Task::Mpp(task) => task.into_root_task_in(allocator, evaluate),
         }
     }
@@ -1374,7 +1200,7 @@ impl Task {
         self,
         allocator: &tidb_planner_core_base::PlanIdAllocator,
     ) -> Result<Task, PlanError> {
-        self.into_root_task_in(allocator, &tidb_ranger::points::evaluate_static)
+        self.into_root_task_in(allocator, &tidb_ranger::points::evaluate_static, None)
     }
 
     /// Go `AppendWarning(err)`.

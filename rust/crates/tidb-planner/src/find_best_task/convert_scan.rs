@@ -179,7 +179,7 @@ pub(super) fn get_original_physical_index_scan(
 fn finish_cop_task(prop: &PhysicalProperty, cop: CopTask, ctx: &DispatchContext<'_>) -> Result<Task, PlanError> {
     let task = Task::Cop(Box::new(cop));
     if prop.task_tp == TaskType::Root {
-        return task.into_root_task_in(ctx.allocator, ctx.expression_evaluator);
+        return task.into_root_task_in(ctx.allocator, ctx.expression_evaluator, ctx.mpp_warning_sink);
     }
     Ok(task)
 }
@@ -374,7 +374,7 @@ pub(super) fn convert_to_table_scan(
         }
         // Such as when the build side of a HashJoin is a Projection TiFlash
         // cannot evaluate: the join runs in TiDB, the scan still on TiFlash.
-        return Task::Mpp(Box::new(mpp)).into_root_task_in(ctx.allocator, ctx.expression_evaluator);
+        return Task::Mpp(Box::new(mpp)).into_root_task_in(ctx.allocator, ctx.expression_evaluator, ctx.mpp_warning_sink);
     }
 
     let mut cop = CopTask {

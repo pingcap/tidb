@@ -740,11 +740,10 @@ mod tests {
     #[test]
     fn refine_neighbour_unifies_duplicated_output_positions() {
         // A child projection emitting [c0, c1, c0] (positions 0 and 2 are the
-        // same column) and a neighbour referencing c1's column at index 2:
-        // the rewrite must keep in-range indices intact.
+        // same column) and a neighbour reading position 0.
         let mut exprs = vec![col_expr(9)];
         if let Expression::Column(col) = &mut exprs[0] {
-            col.index = 2;
+            col.index = 0;
         }
         let child_proj_exprs = vec![
             {
@@ -764,10 +763,10 @@ mod tests {
             },
         ];
         refine_4_neighbour_proj(&mut exprs, &child_proj_exprs);
-        // Position 2 belongs to the same group as position 0.
+        // Go's `IntSet.Union(0, 2)` makes position 2 the root of both.
         let Expression::Column(col) = &exprs[0] else {
             panic!("expected a column");
         };
-        assert_eq!(col.index, 0);
+        assert_eq!(col.index, 2);
     }
 }

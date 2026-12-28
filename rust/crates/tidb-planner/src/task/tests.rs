@@ -1554,7 +1554,7 @@ mod task_tests {
         for task in [task, mpp] {
             let converted = task
                 .copy()
-                .into_root_task_in(&allocator, &evaluate)
+                .into_root_task_in(&allocator, &evaluate, None)
                 .unwrap();
             assert_eq!(
                 converted.plan().unwrap().stats_info().unwrap().row_count(),
@@ -1574,7 +1574,7 @@ mod task_tests {
             let attached =
                 attach2_task(&AttachContext::new(None, &allocator, &evaluate, &blacklist), parent, vec![task.copy()])
                     .unwrap();
-            let attached = attached.into_root_task_in(&allocator, &evaluate).unwrap();
+            let attached = attached.into_root_task_in(&allocator, &evaluate, None).unwrap();
             assert_eq!(filter_rows(attached.plan().unwrap()), Some(10.0));
 
             let property = tidb_planner_property::PhysicalProperty {
@@ -2622,6 +2622,7 @@ mod task_tests {
 
     #[test]
     fn lookup_pushdown_is_applied_only_without_keep_order() {
+        let session = tidb_sessionctx::StmtContext::default();
         let build = |keep_order| {
             Task::Cop(Box::new(CopTask {
                 index_plan: Some(dual_with_rows(1.0)),
@@ -2630,7 +2631,11 @@ mod task_tests {
                 keep_order,
                 ..CopTask::default()
             }))
-            .convert_to_root_task(&PlanIdAllocator::new())
+            .convert_to_root_task_in(
+                &PlanIdAllocator::new(),
+                &tidb_ranger::points::evaluate_static,
+                Some(&session),
+            )
             .expect("lookup task builds")
         };
 
@@ -2644,19 +2649,18 @@ mod task_tests {
         // the flag stays off.
         assert!(!reader.index_look_up_push_down);
 
+        assert_eq!(session.warning_count(), 0);
+
+        // Go tells the statement when it builds the reader, whether or not
+        // the search keeps it.
         let ordered = build(true);
-        let Task::Root(root) = &ordered else {
-            panic!("a root task");
-        };
         let Some(PhysicalPlan::IndexLookUpReader(reader)) = ordered.plan() else {
             panic!("an IndexLookUpReader");
         };
         assert!(!reader.index_look_up_push_down);
-        assert_eq!(root.warnings.warning_count(), 1);
-        assert_eq!(
-            root.warnings.warnings[0].message,
-            "hint INDEX_LOOKUP_PUSHDOWN is inapplicable, keep order is not supported."
-        );
+        assert_eq!(session.warning_count(), 1);
+        assert!(session
+            .has_warning("hint INDEX_LOOKUP_PUSHDOWN is inapplicable, keep order is not supported."));
     }
 
     #[test]

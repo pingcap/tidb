@@ -722,7 +722,7 @@ pub(super) fn get_best_index_join_inner_task_by_prop(
     }
     let task = Task::Cop(Box::new(inner_cop_task));
     if prop.task_tp == TaskType::Root {
-        return task.into_root_task_in(ctx.allocator, ctx.expression_evaluator);
+        return task.into_root_task_in(ctx.allocator, ctx.expression_evaluator, ctx.mpp_warning_sink);
     }
     Ok(task)
 }

@@ -2507,9 +2507,44 @@ fn iterate_child_plan_4_logical_sequence(
     Ok(Some(child_tasks))
 }
 
-/// Go `enumeratePhysicalPlans4Task` + helper (`find_best_task.go:112,156`):
-/// preserve preference slices, hint priority, and the normal cop preference
-/// for pushed TopN/Limit candidates while comparing peers by cost.
+/// Go `iteratePhysicalPlan4BaseLogical` over the operator's children, or
+/// `iteratePhysicalPlan4GroupExpression` over a memo expression's input
+/// groups. `None` skips this physical candidate.
+fn iterate_physical_plan_4_base_logical(
+    plan: &LogicalPlan,
+    pp: &PhysicalPlan,
+    child_len: usize,
+    ctx: &mut DispatchContext<'_>,
+    ge: Option<GroupExpressionRef<'_>>,
+) -> Result<Option<Vec<Task>>, PlanError> {
+    let mut child_tasks = Vec::with_capacity(child_len);
+    for j in 0..child_len {
+        let Some(child_prop) = pp.base().child_req_prop(j).cloned() else {
+            return Ok(None);
+        };
+        let Some(child_task) = find_child_task(plan, j, &child_prop, ctx, ge)? else {
+            return Ok(None);
+        };
+        // If the task type is not satisfied, we should skip this plan.
+        if !task_type_satisfied(&child_prop, &child_task) || child_task.invalid() {
+            return Ok(None);
+        }
+        child_tasks.push(child_task);
+    }
+    Ok(Some(child_tasks))
+}
+
+/// Keeps the cheaper of `cur` and `best` in `best`; the first task is kept
+/// unpriced.
+fn keep_better_task(ctx: &DispatchContext<'_>, cur: Task, best: &mut Task) -> Result<(), PlanError> {
+    if best.invalid() || compare_task_cost(ctx.coster, &cur, best)? {
+        *best = cur;
+    }
+    Ok(())
+}
+
+/// Go `enumeratePhysicalPlans4Task`: the best task over the candidate slices
+/// and whether a hint chose it.
 fn enumerate_physical_plans_4_task(
     plan: &LogicalPlan,
     physical_plans_slice: Vec<Vec<PhysicalPlan>>,
@@ -2518,181 +2553,117 @@ fn enumerate_physical_plans_4_task(
     ctx: &mut DispatchContext<'_>,
     ge: Option<GroupExpressionRef<'_>>,
 ) -> Result<(Task, bool), PlanError> {
-    if physical_plans_slice.is_empty() {
-        return Ok((Task::invalid_task(), false));
-    }
-    let mut outer_normal_task = Task::invalid_task();
-    let mut outer_hint_task = Task::invalid_task();
+    let mut normal_task = Task::invalid_task();
+    let mut hint_task = Task::invalid_task();
     for ops in physical_plans_slice {
-        let mut normal_iter_task = Task::invalid_task();
-        let mut normal_prefer_task = Task::invalid_task();
-        let mut hint_task = Task::invalid_task();
-        let mut state = EnumerateState::default();
-        let fd = (add_enforcer
-            && !ops.is_empty()
-            && matches!(plan, LogicalPlan::Join(_) | LogicalPlan::Aggregation(_)))
-        .then(|| ctx.extract_fd(plan));
-        for pp in ops {
-            let child_len = ge.map_or(plan.children().len(), |ge| ge.memo.ge(ge.ge).inputs_len());
-            let child_tasks = if matches!(plan, LogicalPlan::Sequence(_)) {
-                // Go `iterateChildPlan4LogicalSequence` /
-                // `iterateChildPlan4LogicalSequenceGE`.
-                match iterate_child_plan_4_logical_sequence(plan, &pp, prop, child_len, ctx, ge)? {
-                    Some(child_tasks) => child_tasks,
-                    None => continue,
-                }
-            } else {
-                // Go `iteratePhysicalPlan4BaseLogical` over the operator's
-                // children, or `iteratePhysicalPlan4GroupExpression` over a
-                // memo expression's input groups.
-                let mut child_tasks = Vec::with_capacity(child_len);
-                for i in 0..child_len {
-                    let Some(child_prop) = pp.base().child_req_prop(i) else {
-                        break;
-                    };
-                    let child_prop = child_prop.clone();
-                    let child_task = match ge {
-                        None => find_best_task(&plan.children()[i], &child_prop, ctx)?,
-                        Some(ge) => {
-                            let child_group = ge.memo.ge(ge.ge).inputs[i];
-                            match crate::cascades::impl_and_cost::implement_group_and_cost(
-                                ge.memo,
-                                child_group,
-                                &child_prop,
-                                f64::MAX,
-                                ctx,
-                            )? {
-                                Some(task) => task,
-                                None => break,
-                            }
-                        }
-                    };
-                    if child_task.invalid() || !task_type_satisfied(&child_prop, &child_task) {
-                        break;
-                    }
-                    child_tasks.push(child_task);
-                }
-                // "This check makes sure that there is no invalid child task."
-                if child_tasks.len() != child_len {
-                    continue;
-                }
-                child_tasks
-            };
-            let child_is_cop = matches!(child_tasks.first(), Some(Task::Cop(_)));
-            let child_is_root = matches!(child_tasks.first(), Some(Task::Root(_)));
-            let child_is_mpp = matches!(child_tasks.first(), Some(Task::Mpp(_)));
-            // Merge hints have already restricted the datasource candidates.
-            // Promoting only root readers here would discard a hinted merge's
-            // cop task before its parent can push LIMIT into the partials.
-            let hint_applicable =
-                logical_hint_applies(
-                    ctx,
-                    plan,
-                    &pp,
-                    child_is_cop,
-                    child_is_root,
-                    child_is_mpp,
-                    ctx.allow_distinct_agg_push_down,
-                );
-            let normally_preferred = normal_preference_applies(
-                plan,
-                &pp,
-                child_is_cop,
-                child_is_root,
-                child_is_mpp,
-                ctx.limit_push_down_threshold,
-                &mut state,
-            );
-            // The candidate itself becomes the task's operator (Go attaches
-            // `pp`); it is fresh from `exhaustPhysicalPlans`, so no other
-            // handle shares it, and it takes its children from the tasks.
-            let is_nominal_sort = matches!(pp, PhysicalPlan::NominalSort(_));
-            let mut pp = pp;
-            drop(pp.base_mut().take_children());
-            let mut cur_task = crate::task::attach2_task(&ctx.attach_context(), pp, child_tasks)?;
-            if cur_task.invalid() {
-                continue;
-            }
-            if !matches!(cur_task, Task::Root(_)) && prop.task_tp == TaskType::Root {
-                cur_task = cur_task.convert_to_root_task_in(ctx.allocator, ctx.expression_evaluator)?;
-            }
-            // Go `applySkipScanHint`.
-            let hint_applicable =
-                hint_applicable || cur_task.plan().is_some_and(super::skip_scan::has_hinted_skip_scan);
-            if add_enforcer {
-                cur_task = enforce_property_in(
-                    prop,
-                    cur_task,
-                    ctx.allocator,
-                    ctx.expression_evaluator,
-                    ctx.mpp_warning_sink,
-                    &crate::task::CoreTaskAttacher,
-                    fd.as_ref(),
-                )?;
-            }
-            // A column-only NominalSort returns its ordered child task directly.
-            // Rewriting that child here would invalidate the ORDER BY contract
-            // whose enforcement the nominal node has just discharged.
-            if !is_nominal_sort
-                && !matches!(cur_task, Task::Mpp(_))
-                && prop.is_sort_item_empty()
-            {
-                cur_task = crate::shuffle_optimize::optimize_by_shuffle_in(
-                    cur_task,
-                    ctx.shuffle_options,
-                    ctx.allocator,
-                    ctx.expression_evaluator,
-                )?;
-            }
-            if hint_applicable {
-                if hint_task.invalid() || compare_task_cost(ctx.coster, &cur_task, &hint_task)? {
-                    hint_task = cur_task;
-                }
-            } else if hint_task.invalid() && normally_preferred {
-                if normal_prefer_task.invalid()
-                    || compare_task_cost(ctx.coster, &cur_task, &normal_prefer_task)?
-                {
-                    normal_prefer_task = cur_task;
-                }
-            } else if hint_task.invalid() && normal_prefer_task.invalid() {
-                if normal_iter_task.invalid()
-                    || compare_task_cost(ctx.coster, &cur_task, &normal_iter_task)?
-                {
-                    normal_iter_task = cur_task;
-                }
-            }
+        if ops.is_empty() {
+            continue;
         }
-        let (mut slice_task, slice_is_hint) = if !hint_task.invalid() {
-            (hint_task, true)
-        } else if !normal_prefer_task.invalid() {
-            (normal_prefer_task, false)
-        } else {
-            (normal_iter_task, false)
-        };
-        // "It means there is no hint or hint is not applicable. So record
-        // hint warning if necessary."
-        if !slice_is_hint && !slice_task.invalid() {
-            if let Some(warning) = record_warnings(plan, prop, add_enforcer, ctx) {
-                slice_task.append_warning(warning);
-            }
-        }
-        if slice_is_hint {
-            if outer_hint_task.invalid()
-                || compare_task_cost(ctx.coster, &slice_task, &outer_hint_task)?
-            {
-                outer_hint_task = slice_task;
-            }
-        } else if outer_normal_task.invalid()
-            || compare_task_cost(ctx.coster, &slice_task, &outer_normal_task)?
-        {
-            outer_normal_task = slice_task;
-        }
+        let (cur_task, hint_can_work) =
+            enumerate_physical_plans_4_task_helper(plan, ops, prop, add_enforcer, ctx, ge)?;
+        let best = if hint_can_work { &mut hint_task } else { &mut normal_task };
+        keep_better_task(ctx, cur_task, best)?;
     }
-    if outer_hint_task.invalid() {
-        Ok((outer_normal_task, false))
+    if hint_task.invalid() {
+        Ok((normal_task, false))
     } else {
-        Ok((outer_hint_task, true))
+        Ok((hint_task, true))
     }
+}
+
+/// Go `enumeratePhysicalPlans4TaskHelper`: the best task of one slice. One
+/// that a hint asks for wins, then a preferred TopN or Limit, then the
+/// cheapest.
+fn enumerate_physical_plans_4_task_helper(
+    plan: &LogicalPlan,
+    physical_plans: Vec<PhysicalPlan>,
+    prop: &PhysicalProperty,
+    add_enforcer: bool,
+    ctx: &mut DispatchContext<'_>,
+    ge: Option<GroupExpressionRef<'_>>,
+) -> Result<(Task, bool), PlanError> {
+    let mut normal_iter_task = Task::invalid_task();
+    let mut normal_prefer_task = Task::invalid_task();
+    let mut hint_task = Task::invalid_task();
+    let mut state = EnumerateState::default();
+    let child_len = ge.map_or(plan.children().len(), |ge| ge.memo.ge(ge.ge).inputs_len());
+    let fd = (add_enforcer && matches!(plan, LogicalPlan::Join(_) | LogicalPlan::Aggregation(_)))
+        .then(|| ctx.extract_fd(plan));
+    for mut pp in physical_plans {
+        let child_tasks = if matches!(plan, LogicalPlan::Sequence(_)) {
+            iterate_child_plan_4_logical_sequence(plan, &pp, prop, child_len, ctx, ge)?
+        } else {
+            iterate_physical_plan_4_base_logical(plan, &pp, child_len, ctx, ge)?
+        };
+        let Some(child_tasks) = child_tasks else {
+            continue;
+        };
+        // Attaching moves the candidate and its child tasks into the task, so
+        // what they say of the hints is asked first.
+        let hinted = apply_logical_hint_var_eigen(ctx, plan, &pp, &child_tasks);
+        let is_nominal_sort = matches!(pp, PhysicalPlan::NominalSort(_));
+        let prefer = NormalPreference::of(plan, &pp, &child_tasks, ctx.limit_push_down_threshold);
+
+        // Combine the best child tasks with parent physical plan.
+        drop(pp.base_mut().take_children());
+        let mut cur_task = crate::task::attach2_task(&ctx.attach_context(), pp, child_tasks)?;
+        if cur_task.invalid() {
+            continue;
+        }
+        // An optimal task could not satisfy the property, so it should be
+        // converted here.
+        if !matches!(cur_task, Task::Root(_)) && prop.task_tp == TaskType::Root {
+            cur_task = cur_task.convert_to_root_task_in(ctx.allocator, ctx.expression_evaluator, ctx.mpp_warning_sink)?;
+        }
+        // The hint is checked before the property is enforced: after it the
+        // plan is a Sort or an Exchanger. The second half is Go
+        // `applySkipScanHint`.
+        let hint_applicable = hinted || cur_task.plan().is_some_and(super::skip_scan::has_hinted_skip_scan);
+        if add_enforcer {
+            cur_task = enforce_property_in(
+                prop,
+                cur_task,
+                ctx.allocator,
+                ctx.expression_evaluator,
+                ctx.mpp_warning_sink,
+                &crate::task::CoreTaskAttacher,
+                fd.as_ref(),
+            )?;
+        }
+        // Optimize by shuffle executor to running in parallel manner. A
+        // removed nominal sort still requires its child's order, even when
+        // its own parent has no ordering requirement.
+        if !is_nominal_sort && !matches!(cur_task, Task::Mpp(_)) && prop.is_sort_item_empty() {
+            cur_task = crate::shuffle_optimize::optimize_by_shuffle(
+                cur_task,
+                ctx.shuffle_options,
+                ctx.allocator,
+                ctx.expression_evaluator,
+                ctx.mpp_warning_sink,
+            )?;
+        }
+        if hint_applicable {
+            keep_better_task(ctx, cur_task, &mut hint_task)?;
+        } else if hint_task.invalid() {
+            if prefer.has_normal_prefer_task(&mut state) {
+                keep_better_task(ctx, cur_task, &mut normal_prefer_task)?;
+            } else if normal_prefer_task.invalid() {
+                keep_better_task(ctx, cur_task, &mut normal_iter_task)?;
+            }
+        }
+    }
+    if !hint_task.invalid() {
+        return Ok((hint_task, true));
+    }
+    let mut returned_task = if normal_prefer_task.invalid() { normal_iter_task } else { normal_prefer_task };
+    // "It means there is no hint or hint is not applicable. So record hint
+    // warning if necessary."
+    if !returned_task.invalid() {
+        if let Some(warning) = record_warnings(plan, prop, add_enforcer, ctx) {
+            returned_task.append_warning(warning);
+        }
+    }
+    Ok((returned_task, false))
 }
 
 /// Go `recordWarnings` (`exhaust_physical_plans.go:1332`): the warning an
@@ -2796,18 +2767,18 @@ fn task_type_satisfied(required: &PhysicalProperty, task: &Task) -> bool {
     }
 }
 
-fn logical_hint_applies(
+/// Go `applyLogicalHintVarEigen` but for `applySkipScanHint`, which reads the
+/// attached task.
+fn apply_logical_hint_var_eigen(
     ctx: &DispatchContext<'_>,
     plan: &LogicalPlan,
-    physical: &PhysicalPlan,
-    child_is_cop: bool,
-    child_is_root: bool,
-    child_is_mpp: bool,
-    allow_distinct_agg_push_down: bool,
+    pp: &PhysicalPlan,
+    child_tasks: &[Task],
 ) -> bool {
-    if logical_join_hint_applies(ctx, plan, physical) {
+    if apply_logical_join_hint(ctx, plan, pp) {
         return true;
     }
+    let child_is_cop = matches!(child_tasks.first(), Some(Task::Cop(_)));
     match plan {
         LogicalPlan::TopN(topn) => topn.prefer_limit_to_cop && child_is_cop,
         LogicalPlan::Limit(limit) => limit.prefer_limit_to_cop && child_is_cop,
@@ -2816,10 +2787,10 @@ fn logical_hint_applies(
         // DISTINCT aggregate prefers the candidate over a root or MPP child
         // task, "the same behavior as before like types := {RootTask} only".
         LogicalPlan::Aggregation(aggregation) if aggregation.has_distinct() => {
-            if allow_distinct_agg_push_down {
+            if ctx.allow_distinct_agg_push_down {
                 child_is_cop
             } else {
-                child_is_root || child_is_mpp
+                matches!(child_tasks.first(), Some(Task::Root(_) | Task::Mpp(_)))
             }
         }
         LogicalPlan::Aggregation(aggregation) => aggregation.prefer_agg_to_cop && child_is_cop,
@@ -2827,46 +2798,52 @@ fn logical_hint_applies(
     }
 }
 
-fn normal_preference_applies(
-    plan: &LogicalPlan,
-    physical: &PhysicalPlan,
+/// What Go `hasNormalPreferTask` reads of a candidate and its first child
+/// task.
+struct NormalPreference {
+    meet_threshold: bool,
+    is_topn: bool,
     child_is_cop: bool,
     child_is_root: bool,
-    child_is_mpp: bool,
-    limit_push_down_threshold: u64,
-    state: &mut EnumerateState,
-) -> bool {
-    let meets_threshold = match plan {
-        LogicalPlan::Limit(_) => true,
-        LogicalPlan::TopN(topn) => {
-            matches!(physical, PhysicalPlan::Limit(_))
-                || topn.count.saturating_add(topn.offset) <= limit_push_down_threshold
+}
+
+impl NormalPreference {
+    fn of(plan: &LogicalPlan, pp: &PhysicalPlan, child_tasks: &[Task], limit_push_down_threshold: u64) -> Self {
+        // Go `pushLimitOrTopNForcibly`.
+        let meet_threshold = match plan {
+            LogicalPlan::Limit(_) => true,
+            LogicalPlan::TopN(topn) => {
+                matches!(pp, PhysicalPlan::Limit(_))
+                    || topn.count.saturating_add(topn.offset) <= limit_push_down_threshold
+            }
+            _ => false,
+        };
+        Self {
+            meet_threshold,
+            is_topn: matches!(pp, PhysicalPlan::TopN(_)),
+            child_is_cop: matches!(child_tasks.first(), Some(Task::Cop(_))),
+            child_is_root: matches!(child_tasks.first(), Some(Task::Root(_))),
         }
-        _ => false,
-    };
-    if !meets_threshold {
-        return false;
     }
-    let cop_exists = if matches!(physical, PhysicalPlan::TopN(_)) {
-        &mut state.topn_cop_exists
-    } else {
-        &mut state.limit_cop_exists
-    };
-    if *cop_exists {
-        return child_is_cop || child_is_mpp;
+
+    /// Go `hasNormalPreferTask`: once a candidate over a cop task exists, one
+    /// over a root task is no longer preferred; cop and MPP ones always are.
+    fn has_normal_prefer_task(&self, state: &mut EnumerateState) -> bool {
+        if !self.meet_threshold {
+            return false;
+        }
+        let cop_exists =
+            if self.is_topn { &mut state.topn_cop_exists } else { &mut state.limit_cop_exists };
+        *cop_exists |= self.child_is_cop;
+        !(self.child_is_root && *cop_exists)
     }
-    if child_is_cop {
-        *cop_exists = true;
-        return true;
-    }
-    child_is_root || child_is_mpp
 }
 
 /// Go `applyLogicalJoinHint`: a hint becomes applicable only after the
 /// candidate and both child tasks have been built successfully.  A valid
 /// hinted task outranks ordinary candidates regardless of cost; multiple
 /// valid hinted tasks still compare by cost.
-fn logical_join_hint_applies(ctx: &DispatchContext<'_>, plan: &LogicalPlan, physical: &PhysicalPlan) -> bool {
+fn apply_logical_join_hint(ctx: &DispatchContext<'_>, plan: &LogicalPlan, physical: &PhysicalPlan) -> bool {
     use tidb_hint::join_hint_flags as hint;
     let LogicalPlan::Join(join) = plan else {
         return false;

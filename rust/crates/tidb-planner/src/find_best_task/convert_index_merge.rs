@@ -145,7 +145,7 @@ pub(super) fn convert_to_index_merge_scan(
     cop.index_plan_finished = is_root || !matches!(cop.table_plan.as_ref(), Some(PhysicalPlan::TableScan(_)));
     let task = Task::Cop(Box::new(cop));
     if is_root {
-        return task.into_root_task_in(ctx.allocator, ctx.expression_evaluator);
+        return task.into_root_task_in(ctx.allocator, ctx.expression_evaluator, ctx.mpp_warning_sink);
     }
     Ok(task)
 }

@@ -110,6 +110,7 @@ mod fix_a34;
 mod fix_a35;
 mod fix_a36;
 mod fix_a37;
+mod fix_a38;
 mod schema_diffs;
 mod ddl_reorg_errors;
 mod executor_logs;

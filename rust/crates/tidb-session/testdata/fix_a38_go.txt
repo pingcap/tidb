@@ -1,0 +1,31 @@
+## index_lookup_pushdown_of_an_ordered_read
+create table t(id int primary key, a int, b int, c int, d varchar(100), key ia(a), key ib(b), key iab(a,b))
+insert into t values(1,1,1,1,'x'),(2,2,2,2,'x'),(3,3,3,3,'x')
+explain format='brief' select /*+ index_lookup_pushdown(t, ia) */ * from t order by a limit 3
+=> ROWS IndexLookUp|3.00|root||limit embedded(offset:0, count:3);├─Limit(Build)|3.00|cop[tikv]||offset:0, count:3;│ └─IndexFullScan|3.00|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo;└─TableRowIDScan(Probe)|3.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+show warnings
+=> ROWS Warning|1815|hint INDEX_LOOKUP_PUSHDOWN is inapplicable, keep order is not supported.;Warning|1815|hint INDEX_LOOKUP_PUSHDOWN is inapplicable, keep order is not supported.
+explain format='brief' select /*+ index_lookup_pushdown(t, ia, ib) */ * from t where a=1 order by b
+=> ROWS Sort|10.00|root||test.t.b;└─IndexLookUp|10.00|root||;  ├─LocalIndexLookUp(Build)|10.00|cop[tikv]||index handle offsets:[1];  │ ├─IndexRangeScan(Build)|10.00|cop[tikv]|table:t, index:ia(a)|range:[1,1], keep order:false, stats:pseudo;  │ └─TableRowIDScan(Probe)|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─TableRowIDScan(Probe)|0.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+show warnings
+=> ROWS Warning|1815|hint INDEX_LOOKUP_PUSHDOWN is inapplicable, keep order is not supported.
+explain format='brief' select /*+ index_lookup_pushdown(t, ib) */ * from t where a=1 and c>2 order by b limit 2
+=> ROWS TopN|2.00|root||test.t.b, offset:0, count:2;└─IndexLookUp|2.00|root||;  ├─TopN(Build)|2.00|cop[tikv]||test.t.b, offset:0, count:2;  │ └─Selection|3.33|cop[tikv]||eq(test.t.a, 1), gt(test.t.c, 2);  │   └─LocalIndexLookUp|10000.00|cop[tikv]||index handle offsets:[1];  │     ├─IndexFullScan(Build)|10000.00|cop[tikv]|table:t, index:ib(b)|keep order:false, stats:pseudo;  │     └─TableRowIDScan(Probe)|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─TopN(Probe)|0.00|cop[tikv]||test.t.b, offset:0, count:2;    └─Selection|0.00|cop[tikv]||eq(test.t.a, 1), gt(test.t.c, 2);      └─TableRowIDScan|0.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+show warnings
+=> ROWS Warning|1815|hint INDEX_LOOKUP_PUSHDOWN is inapplicable, keep order is not supported.;Warning|1815|hint INDEX_LOOKUP_PUSHDOWN is inapplicable, keep order is not supported.
+explain format='brief' select /*+ index_lookup_pushdown(t, ib) */ * from t where a>1 and b>2 order by b
+=> ROWS Sort|1111.11|root||test.t.b;└─IndexLookUp|1111.11|root||;  ├─Selection(Build)|1111.11|cop[tikv]||gt(test.t.a, 1);  │ └─LocalIndexLookUp|3333.33|cop[tikv]||index handle offsets:[1];  │   ├─IndexRangeScan(Build)|3333.33|cop[tikv]|table:t, index:ib(b)|range:(2,+inf], keep order:false, stats:pseudo;  │   └─TableRowIDScan(Probe)|3333.33|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─Selection(Probe)|0.00|cop[tikv]||gt(test.t.a, 1);    └─TableRowIDScan|0.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+show warnings
+=> ROWS Warning|1815|hint INDEX_LOOKUP_PUSHDOWN is inapplicable, keep order is not supported.
+explain format='brief' select /*+ index_lookup_pushdown(t, ia) */ * from t where a=1
+=> ROWS IndexLookUp|10.00|root||;├─LocalIndexLookUp(Build)|10.00|cop[tikv]||index handle offsets:[1];│ ├─IndexRangeScan(Build)|10.00|cop[tikv]|table:t, index:ia(a)|range:[1,1], keep order:false, stats:pseudo;│ └─TableRowIDScan(Probe)|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo;└─TableRowIDScan(Probe)|0.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+show warnings
+=> ROWS 
+explain format='brief' select /*+ index_lookup_pushdown(t, ia) */ * from t where a=1 and c>2
+=> ROWS IndexLookUp|3.33|root||;├─Selection(Build)|3.33|cop[tikv]||gt(test.t.c, 2);│ └─LocalIndexLookUp|10.00|cop[tikv]||index handle offsets:[1];│   ├─IndexRangeScan(Build)|10.00|cop[tikv]|table:t, index:ia(a)|range:[1,1], keep order:false, stats:pseudo;│   └─TableRowIDScan(Probe)|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo;└─Selection(Probe)|0.00|cop[tikv]||gt(test.t.c, 2);  └─TableRowIDScan|0.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+show warnings
+=> ROWS 
+select /*+ index_lookup_pushdown(t, ia, ib) */ id, d from t where a>1 and b>2 order by b
+=> ROWS 3|x
+show warnings
+=> ROWS Warning|1815|hint INDEX_LOOKUP_PUSHDOWN is inapplicable, keep order is not supported.

@@ -59,6 +59,8 @@ pub mod physical_calc_found_rows;
 pub mod physical_common_plans;
 pub mod physical_hash_agg;
 pub mod physical_hash_join;
+pub mod physical_indexlookup;
+pub mod physical_indexlookup_reader;
 pub mod physical_merge_join;
 pub mod physical_stream_agg;
 pub mod physical_topn;
@@ -76,6 +78,8 @@ pub use exhaust_context::ExhaustContext;
 pub use part_info::PhysPlanPartInfo;
 pub use physical_hash_agg::PhysicalHashAgg;
 pub use physical_hash_join::{can_use_hash_join_v2, new_physical_hash_join, PhysicalHashJoin};
+pub use physical_indexlookup::PhysicalLocalIndexLookUp;
+pub use physical_indexlookup_reader::PhysicalIndexLookUpReader;
 pub use physical_merge_join::{calc_child_expected_cnt, get_merge_join, should_skip_hash_join, PhysicalMergeJoin};
 pub use physical_stream_agg::PhysicalStreamAgg;
 pub use physical_topn::{exhaust_physical_plans_4_logical_top_n, PhysicalTopN};
@@ -2940,76 +2944,6 @@ impl PhysicalIndexReader {
             .map(flatten_list_push_down_plan)
             .unwrap_or_default()
     }
-}
-
-/// Go `physicalop.PhysicalIndexLookUpReader`
-/// (`physical_indexlookup_reader.go:33`): the double read — the index side
-/// finds row ids, the table side reads the rows back — born by
-/// `BuildIndexLookUpTask` (`:284`).
-#[derive(Clone, Debug, Default)]
-pub struct PhysicalIndexLookUpReader {
-    /// The shared physical base.
-    pub base: BasePhysicalPlan,
-    /// Go `IndexPlan`.
-    pub index_plan: Option<PhysicalPlan>,
-    /// Go `TablePlan`.
-    pub table_plan: Option<PhysicalPlan>,
-    /// Go `ExtraHandleCol`: the table side's int handle a keep-order read
-    /// sorts its rows back into index order by.
-    pub extra_handle_col: Option<Column>,
-    /// Go `CommonHandleCols`.
-    pub common_handle_cols: Vec<Column>,
-    /// Go `IndexLookUpPushDown`, true after `tryPushDownLookUp` succeeds.
-    pub index_look_up_push_down: bool,
-    /// Go `KeepOrder`.
-    pub keep_order: bool,
-    /// Go `ExpectedCnt`, from the cop task's `ExpectCnt` — the paging
-    /// decision in the ver2 cost reads it.
-    pub expected_cnt: u64,
-    /// Go `Paging`, selected by the reader cost path when paging is enabled
-    /// and `ExpectedCnt` is at most `paging.Threshold`.
-    pub paging: bool,
-    /// Go `PushedLimit` (`physicalop.PushedDownLimit`), sunk by
-    /// `sinkIntoIndexLookUp` after conversion.
-    pub pushed_limit: Option<PushedDownLimit>,
-    /// Go `PlanPartInfo`.
-    pub plan_part_info: Option<std::sync::Arc<PhysPlanPartInfo>>,
-}
-
-impl PhysicalIndexLookUpReader {
-    /// Go `IndexPlans` and `IndexPlansUnNatureOrders`
-    /// (`FlattenTreePushDownPlan(p.IndexPlan)` in `Init`): the index side's
-    /// operators in post order -- Go's list holds the tree's own operators,
-    /// as this view does -- and the parent of each child whose parent is
-    /// not the next entry.
-    #[must_use]
-    pub fn index_plans(&self) -> (Vec<&PhysicalPlan>, std::collections::BTreeMap<usize, usize>) {
-        self.index_plan
-            .as_ref()
-            .map(flatten_tree_push_down_plan)
-            .unwrap_or_default()
-    }
-
-    /// Go `TablePlans` (`FlattenListPushDownPlan(p.TablePlan)` in `Init`):
-    /// the table side's operators, leaf first.
-    #[must_use]
-    pub fn table_plans(&self) -> Vec<&PhysicalPlan> {
-        self.table_plan
-            .as_ref()
-            .map(flatten_list_push_down_plan)
-            .unwrap_or_default()
-    }
-}
-
-/// Go `physicalop.PhysicalLocalIndexLookUp`: the TiKV-side junction between
-/// an index subtree and the cloned table scan used for the local lookup.
-#[derive(Clone, Debug, Default)]
-pub struct PhysicalLocalIndexLookUp {
-    /// The shared physical base. Its two children are the index subtree and
-    /// the cloned table scan, in that order.
-    pub base: BasePhysicalPlan,
-    /// Go `IndexHandleOffsets`, positions in the index subtree output schema.
-    pub index_handle_offsets: Vec<u32>,
 }
 
 /// Go `setMppOrBatchCopForTableScan`: every table scan below `cur_plan`

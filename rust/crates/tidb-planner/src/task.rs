@@ -106,7 +106,7 @@ impl<'a> AttachContext<'a> {
 
     /// Go `Task.ConvertToRootTask`.
     fn convert_to_root_task(&self, task: Task) -> Result<RootTask, PlanError> {
-        match task.into_root_task_in(self.allocator, self.evaluate)? {
+        match task.into_root_task_in(self.allocator, self.evaluate, self.session)? {
             Task::Root(root) => Ok(root),
             _ => Err(PlanError::internal("ConvertToRootTask answered a task that is not a root task")),
         }

@@ -913,7 +913,7 @@ pub fn build_and_optimize_logical_plan_round(
         parts.column_ids,
         &ctx.session_zone(),
     )?;
-    let (mut physical, mut cost) = crate::optimizer::physical_optimize(
+    let (mut physical, mut cost) = crate::optimizer::do_optimize_physical(
         &logical,
         parts.plan_ids,
         parts.column_ids,
@@ -937,7 +937,7 @@ pub fn build_and_optimize_logical_plan_round(
             parts.column_ids,
             &ctx.session_zone(),
         )?;
-        let (count_plan, count_cost) = crate::optimizer::physical_optimize(
+        let (count_plan, count_cost) = crate::optimizer::do_optimize_physical(
             &count_logic,
             parts.plan_ids,
             parts.column_ids,

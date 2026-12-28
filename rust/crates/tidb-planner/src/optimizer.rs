@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use tidb_planner_core_base::PlanCacheMarker;
 
 use crate::find_best_task::coster::{CostEnv, Ver2Coster};
-use crate::find_best_task::dispatch::{DispatchContext, find_best_task};
+use crate::find_best_task::dispatch::{DispatchContext, TaskCoster, find_best_task};
 use crate::rule::{logical_optimize, normalize_optimize};
 use tidb_fixcontrol::OptimizerFixControl;
 use tidb_planner_core_base::ColumnIdAllocator;
@@ -580,16 +580,16 @@ fn attach_dynamic_partition_access(
     Ok(())
 }
 
-/// Go `physicalOptimize` and `postOptimize`: the cheapest physical plan for
-/// the optimized logical plan with its cost (`getPlanCost` of the best task's
-/// plan), then the post-optimization rewrites.
+/// The physical half of Go `VolcanoOptimize` and `CascadesOptimize`: the
+/// cheapest physical plan of the optimized logical plan with its cost, then the
+/// post-optimization rewrites.
 /// `col_ref_from_update_plan` is Go's `StmtCtx.ColRefFromUpdatePlan` for an
 /// UPDATE's read plan (empty otherwise).
 ///
 /// # Errors
 ///
 /// No physical plan found, or a resolution error.
-pub fn physical_optimize<C: OptimizeContext>(
+pub fn do_optimize_physical<C: OptimizeContext>(
     logical: &LogicalPlan,
     plan_ids: &PlanIdAllocator,
     column_ids: &ColumnIdAllocator,
@@ -597,26 +597,115 @@ pub fn physical_optimize<C: OptimizeContext>(
     col_ref_from_update_plan: &BTreeSet<i64>,
     used_stats_recorder: &dyn UsedStatsRecorder,
 ) -> Result<(PhysicalPlan, f64), PlanError> {
-    // Go `doOptimize`, right before `physicalOptimize`.
-    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/core/ConsumeVolcanoOptimizePanic");
-    let begin_physical_opt = ctx.take_begin_physical_opt().unwrap_or_else(Instant::now);
-    let optimizer_cost_env = ctx.optimizer_cost_env();
-    let coster = Ver2Coster::from_env(optimizer_cost_env)
+    let (physical, cost) = if ctx.enable_cascades_planner() {
+        // Cascades keeps no optimizer clock.
+        physical_optimize(logical, plan_ids, column_ids, ctx, used_stats_recorder)?
+    } else {
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/core/ConsumeVolcanoOptimizePanic");
+        // Go `physicalOptimize` starts its clock before it derives the
+        // statistics, and stops it on every return.
+        let begin = ctx.take_begin_physical_opt().unwrap_or_else(Instant::now);
+        let found = physical_optimize(logical, plan_ids, column_ids, ctx, used_stats_recorder);
+        ctx.set_physical_opt(begin.elapsed());
+        found?
+    };
+    let mut physical = post_optimize(physical, plan_ids, column_ids, ctx, col_ref_from_update_plan)?;
+    physical
+        .base_mut()
+        .base
+        .set_output_names_shared(logical.output_names_shared().cloned());
+    Ok((physical, cost))
+}
+
+/// Go `physicalOptimize`, whose search is `findBestTask`, or the memo's under
+/// the Cascades planner (`impl.ImplementMemoAndCost`).
+fn physical_optimize<C: OptimizeContext>(
+    logical: &LogicalPlan,
+    plan_ids: &PlanIdAllocator,
+    column_ids: &ColumnIdAllocator,
+    ctx: &C,
+    used_stats_recorder: &dyn UsedStatsRecorder,
+) -> Result<(PhysicalPlan, f64), PlanError> {
+    let coster = Ver2Coster::from_env(ctx.optimizer_cost_env())
         .with_scan_penalty_vars(ctx.allow_prefer_range_scan(), ctx.get_index_force())
         .with_cost_trace(ctx.traces_plan_cost());
     let evaluate = tidb_ranger::points::StatementRangerEvaluator(ctx);
     let get_mpp_store_count = || ctx.get_mpp_store_count();
+    let mut dispatch = dispatch_context(
+        plan_ids,
+        column_ids,
+        ctx,
+        &coster,
+        &evaluate,
+        &get_mpp_store_count,
+        used_stats_recorder,
+    );
+    let task = if ctx.enable_cascades_planner() {
+        let mut cas = crate::cascades::Optimizer::new(logical, plan_ids)?;
+        cas.execute()?;
+        let root_group = cas
+            .get_memo()
+            .get_root_group()
+            .expect("an initialized memo has a root group");
+        crate::cascades::impl_and_cost::implement_memo_and_cost(cas.get_memo(), root_group, &mut dispatch)?
+    } else {
+        find_best_task(logical, &PhysicalProperty::default(), &mut dispatch)?
+    };
+    let mut physical = task.plan().cloned().ok_or_else(|| {
+        let session = &ctx.optimizer_cost_env().session;
+        let message = if session.disaggregated_tiflash && !session.mpp_allowed {
+            "Can't find a proper physical plan for this query: cop and batchCop are not allowed in \
+             disaggregated tiflash mode, you should turn on tidb_allow_mpp switch"
+        } else {
+            "Can't find a proper physical plan for this query"
+        };
+        PlanError::from(tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[message.into()]))
+    })?;
+    // Each operator keeps the cost it was first priced with (`PlanCostInit`),
+    // while `findBestTask` compared tasks or here, and EXPLAIN shows that cost
+    // even where `postOptimize` later puts an operator between a parent and
+    // its child.
+    let cost = coster
+        .plan_cost(&physical, tidb_planner_property::task_type::TaskType::Root, false)
+        .value();
+    // Collect the warnings from task. Every one is a planner `ErrInternal`
+    // (hint warnings), code 1815.
+    for warning in task.warnings().get_warnings() {
+        let note = matches!(warning.level, tidb_context::WarningLevel::Note);
+        ctx.append_task_warning(note, 1815, &warning.message);
+    }
+    // The search's memo and the task still share the chosen operators;
+    // release them so the binding below writes the plan in place (Go's
+    // pointers) instead of copying every shared operator.
+    drop(task);
+    drop(dispatch);
+    physical.resolve_indices()?;
+    Ok((physical, cost))
+}
+
+/// What the search reads of the statement's session, where Go reads
+/// `SessionVars` as it goes.
+fn dispatch_context<'a, C: OptimizeContext>(
+    plan_ids: &'a PlanIdAllocator,
+    column_ids: &'a ColumnIdAllocator,
+    ctx: &'a C,
+    coster: &'a dyn TaskCoster,
+    evaluate: &'a tidb_ranger::points::ExpressionEvaluator<'a>,
+    get_mpp_store_count: &'a dyn Fn() -> Result<usize, String>,
+    used_stats_recorder: &'a dyn UsedStatsRecorder,
+) -> DispatchContext<'a> {
+    let optimizer_cost_env = ctx.optimizer_cost_env();
     let mut dispatch = DispatchContext::new(
         plan_ids,
-        &coster,
+        coster,
         optimizer_cost_env.session.scale_ndv_skew_ratio,
     )
-    .with_mpp_store_count(&get_mpp_store_count)
+    .with_mpp_store_count(get_mpp_store_count)
     .with_used_stats_recorder(used_stats_recorder)
     .with_estimator_options(optimizer_cost_env.session.estimator_options.clone())
     .with_group_ndv_skew_ratio(optimizer_cost_env.session.group_ndv_skew_ratio)
     .with_correlation_options(optimizer_cost_env.session.correlation_options)
-    .with_expression_evaluator(&evaluate)
+    .with_expression_evaluator(evaluate)
     .with_mpp_allowed(optimizer_cost_env.session.mpp_allowed)
     .with_tiflash_switches(
         optimizer_cost_env.session.tiflash_cop_banned,
@@ -710,95 +799,37 @@ pub fn physical_optimize<C: OptimizeContext>(
     .with_column_ids(column_ids);
     dispatch.expr_pushdown_blacklist = ctx.expr_pushdown_blacklist().clone();
     dispatch.shuffle_options = optimizer_cost_env.session.shuffle_options;
-    let cascades = ctx.enable_cascades_planner();
-    let task = if cascades {
-        // Go `CascadesOptimize`: `cascades.NewOptimizer(logic)`, `Execute()`,
-        // then `impl.ImplementMemoAndCost(rootGroup)`, which keeps no
-        // optimizer clock.
-        let mut cas = crate::cascades::Optimizer::new(logical, plan_ids)?;
-        cas.execute()?;
-        let root_group = cas
-            .get_memo()
-            .get_root_group()
-            .expect("an initialized memo has a root group");
-        crate::cascades::impl_and_cost::implement_memo_and_cost(
-            cas.get_memo(),
-            root_group,
-            &mut dispatch,
-        )?
-    } else {
-        // Go `physicalOptimize` records `DurationOptimizer.PhysicalOpt` on
-        // every return, an error one included.
-        find_best_task(logical, &PhysicalProperty::default(), &mut dispatch)
-            .inspect_err(|_| ctx.set_physical_opt(begin_physical_opt.elapsed()))?
-    };
-    let mut physical =
-        task.plan().cloned().ok_or_else(|| {
-            let session = &ctx.optimizer_cost_env().session;
-            let message = if session.disaggregated_tiflash && !session.mpp_allowed {
-                "Can't find a proper physical plan for this query: cop and batchCop are not allowed in \
-                 disaggregated tiflash mode, you should turn on tidb_allow_mpp switch"
-            } else {
-                "Can't find a proper physical plan for this query"
-            };
-            PlanError::from(tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[message.into()]))
-        })?;
-    // Go physicalOptimize: "cost, err = getPlanCost(t.Plan(), ...)". Each
-    // operator keeps the cost it was first priced with (`PlanCostInit`), while
-    // `findBestTask` compared tasks or here, and EXPLAIN shows that cost even
-    // where `postOptimize` later puts an operator between a parent and its
-    // child.
-    let cost = coster
-        .plan_cost(
-            &physical,
-            tidb_planner_property::task_type::TaskType::Root,
-            false,
-        )
-        .value();
-    // Go physicalOptimize: "collect the warnings from task". Every task
-    // warning is a planner `ErrInternal` (hint warnings), code 1815.
-    for warning in task.warnings().get_warnings() {
-        let note = matches!(warning.level, tidb_context::WarningLevel::Note);
-        ctx.append_task_warning(note, 1815, &warning.message);
-    }
-    // The search's memo and the task still share the chosen operators;
-    // release them so the binding below writes the plan in place (Go's
-    // pointers) instead of copying every shared operator.
-    drop(task);
-    drop(dispatch);
-    // Go physicalOptimize binds positions before postOptimize removes aliases.
-    let resolved = physical.resolve_indices();
-    if !cascades {
-        ctx.set_physical_opt(begin_physical_opt.elapsed());
-    }
-    resolved?;
+    dispatch
+}
+
+/// Go `postOptimize`.
+fn post_optimize<C: OptimizeContext>(
+    physical: PhysicalPlan,
+    plan_ids: &PlanIdAllocator,
+    column_ids: &ColumnIdAllocator,
+    ctx: &C,
+    col_ref_from_update_plan: &BTreeSet<i64>,
+) -> Result<PhysicalPlan, PlanError> {
     let physical = crate::post_optimize::eliminate_physical_projection_for_update(
         physical,
         col_ref_from_update_plan,
     );
-    // Go postOptimize: eliminatePhysicalProjection -> InjectExtraProjection.
     // The projection re-injection restores the purposeful projections
     // (scalar aggregate arguments, scalar order-by items, expression
     // nominal sorts) that the elimination pass removed.
     let mut physical = crate::inject_extra_projection::inject_extra_projection(
         ctx, physical, plan_ids, column_ids,
     );
-    // Go postOptimize: mergeContinuousSelections.
     crate::post_optimize::merge_continuous_selections(&mut physical);
-    // Go postOptimize: eliminateUnionScanAndLock (the UnionScan half).
     let mut physical =
         crate::post_optimize::eliminate_union_scan_and_lock(physical, ctx.pessimistic_lock_eligible());
-    // Go postOptimize: avoidColumnEvaluatorForProjBelowUnion.
     crate::post_optimize::avoid_column_evaluator_for_proj_below_union(&mut physical);
     tidb_planner_core_operator_physicalop::shuffle::install_receivers(&mut physical, plan_ids)?;
     if ctx.enable_parallel_apply() {
         crate::post_optimize::enable_parallel_apply(ctx, &mut physical);
     }
-    // Go postOptimize: handleFineGrainedShuffle.
     crate::fine_grained_shuffle::handle_fine_grained_shuffle(ctx, &mut physical);
-    // Go postOptimize: countStarRewrite.
     crate::post_optimize::count_star_rewrite(&mut physical, column_ids);
-    // Go postOptimize: disableReuseChunkIfNeeded.
     if ctx.is_alloc_valid()
         && crate::chunk_reuse::should_disable_reuse_chunk(
             &physical,
@@ -808,13 +839,8 @@ pub fn physical_optimize<C: OptimizeContext>(
     {
         ctx.set_alloc(false);
     }
-    // Go postOptimize: generateRuntimeFilter.
     crate::runtime_filter_generator::generate_runtime_filter(ctx, &mut physical);
-    physical
-        .base_mut()
-        .base
-        .set_output_names_shared(logical.output_names_shared().cloned());
-    Ok((physical, cost))
+    Ok(physical)
 }
 
 use std::cell::RefCell;
@@ -1216,7 +1242,7 @@ pub fn physical_plan_for_logical_with_update_refs(
     ctx: &StmtContext,
     col_ref_from_update_plan: &std::collections::BTreeSet<i64>,
 ) -> Result<PhysicalPlan, tidb_planner_core_base::PlanError> {
-    crate::optimizer::physical_optimize(
+    do_optimize_physical(
         logical,
         plan_ids,
         column_ids,
