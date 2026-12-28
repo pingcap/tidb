@@ -63,6 +63,44 @@ json_overlaps(cast('[1]' as json), cast('[1.000000001]' as json)) as close_overl
 close_contains	close_overlaps	close_member
 0	0	0
 drop table json_numbers;
+drop table if exists json_signed, json_unsigned;
+create table json_signed (id int primary key, v bigint);
+create table json_unsigned (v bigint unsigned);
+insert into json_signed values (1, 9007199254740993), (2, 42);
+insert into json_unsigned values (9007199254740993), (42);
+explain format = 'plan_tree' select l.id, cast(l.v as json) in (select cast(r.v as json) from json_unsigned r) as member
+from json_signed l order by l.id;
+id	task	access object	operator info
+Sort	root		types__json_binary_functions.json_signed.id
+└─HashJoin	root		Null-aware left outer semi join, left side:Projection, equal:[eq(Column, Column)]
+  ├─Projection(Build)	root		cast(cast(types__json_binary_functions.json_unsigned.v, json BINARY), json BINARY)->Column
+  │ └─TableReader	root		data:TableFullScan
+  │   └─TableFullScan	cop[tikv]	table:r	keep order:false, stats:pseudo
+  └─Projection(Probe)	root		types__json_binary_functions.json_signed.id, cast(cast(types__json_binary_functions.json_signed.v, json BINARY), json BINARY)->Column
+    └─TableReader	root		data:TableFullScan
+      └─TableFullScan	cop[tikv]	table:l	keep order:false, stats:pseudo
+select l.id, cast(l.v as json) in (select cast(r.v as json) from json_unsigned r) as member
+from json_signed l order by l.id;
+id	member
+1	1
+2	1
+explain format = 'plan_tree' select l.id, cast(l.v as json) not in (select cast(r.v as json) from json_unsigned r) as not_member
+from json_signed l order by l.id;
+id	task	access object	operator info
+Sort	root		types__json_binary_functions.json_signed.id
+└─HashJoin	root		Null-aware anti left outer semi join, left side:Projection, equal:[eq(Column, Column)]
+  ├─Projection(Build)	root		cast(cast(types__json_binary_functions.json_unsigned.v, json BINARY), json BINARY)->Column
+  │ └─TableReader	root		data:TableFullScan
+  │   └─TableFullScan	cop[tikv]	table:r	keep order:false, stats:pseudo
+  └─Projection(Probe)	root		types__json_binary_functions.json_signed.id, cast(cast(types__json_binary_functions.json_signed.v, json BINARY), json BINARY)->Column
+    └─TableReader	root		data:TableFullScan
+      └─TableFullScan	cop[tikv]	table:l	keep order:false, stats:pseudo
+select l.id, cast(l.v as json) not in (select cast(r.v as json) from json_unsigned r) as not_member
+from json_signed l order by l.id;
+id	not_member
+1	0
+2	0
+drop table json_signed, json_unsigned;
 set @@tidb_max_chunk_size = 32;
 drop table if exists json_pairs, json_digits;
 create table json_digits (d int);

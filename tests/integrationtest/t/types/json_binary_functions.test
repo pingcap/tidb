@@ -38,6 +38,24 @@ select json_contains(cast('[1]' as json), cast('1.000000001' as json)) as close_
        1 member of (cast('[1.000000001]' as json)) as close_member;
 drop table json_numbers;
 
+# A signed and an unsigned JSON integer of the same value are one key for the
+# null-aware semi joins that evaluate a scalar IN or NOT IN subquery.
+# https://github.com/pingcap/tidb/issues/74437
+drop table if exists json_signed, json_unsigned;
+create table json_signed (id int primary key, v bigint);
+create table json_unsigned (v bigint unsigned);
+insert into json_signed values (1, 9007199254740993), (2, 42);
+insert into json_unsigned values (9007199254740993), (42);
+explain format = 'plan_tree' select l.id, cast(l.v as json) in (select cast(r.v as json) from json_unsigned r) as member
+from json_signed l order by l.id;
+select l.id, cast(l.v as json) in (select cast(r.v as json) from json_unsigned r) as member
+from json_signed l order by l.id;
+explain format = 'plan_tree' select l.id, cast(l.v as json) not in (select cast(r.v as json) from json_unsigned r) as not_member
+from json_signed l order by l.id;
+select l.id, cast(l.v as json) not in (select cast(r.v as json) from json_unsigned r) as not_member
+from json_signed l order by l.id;
+drop table json_signed, json_unsigned;
+
 # An integer and the equal DOUBLE form one group, also when a chunk boundary falls
 # between them. The leading row makes a boundary split a pair for every chunk size.
 set @@tidb_max_chunk_size = 32;
