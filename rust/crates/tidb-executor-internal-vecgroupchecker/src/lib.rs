@@ -29,9 +29,13 @@ use tidb_datatype::RuntimeCollator;
 use tidb_datatype::CollationCollator;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::column::RawCells;
-use tidb_datatype::{BinaryJSON, Datum, FieldTypeCode, MyDecimal, StringDatum, MYDECIMAL_STRUCT_SIZE};
+use tidb_datatype::{BinaryJSON, Datum, EvalType, MyDecimal, StringDatum, Time, MYDECIMAL_STRUCT_SIZE};
 use tidb_charset::Collation;
-use tidb_expr::{collation_derive::collation_of_node, expression::Expression};
+use tidb_expr::{
+    collation_derive::collation_of_node,
+    expression::{eval_expr, Expression},
+    scalar_function::eval_numeric_row,
+};
 use tidb_exprctx::Columns;
 use tidb_exprctx::EvalError;
 
@@ -136,64 +140,8 @@ impl VecGroupChecker {
         // and a reusable row mask instead of allocating a key Vec per row.
         self.same_group.resize(rows, true);
         self.same_group[0] = false;
-        for (item, collation) in self.group_by_items.iter().zip(&self.collations) {
-            let target = match item {
-                Expression::Constant(constant) => constant.get_type(ctx)?.eval_type(),
-                _ => item
-                    .static_type()
-                    .ok_or(EvalError::Unsupported(
-                        "group expression has no result type",
-                    ))?
-                    .eval_type(),
-            };
-            let item = if ctx.enable_vectorized_expression() {
-                vectorized_group_source(item, target)
-            } else {
-                item
-            };
-            if ctx.enable_vectorized_expression() {
-                let repeated = match item {
-                    Expression::Constant(constant) if constant.deferred_expr.is_none() => {
-                        Some(constant.eval_typed_as_on_row(ctx, chunk.get_row(0), target)?)
-                    }
-                    Expression::CorrelatedColumn(column) => Some(column.eval_typed(ctx, target)?),
-                    _ => None,
-                };
-                if let Some(value) = repeated {
-                    // genVecFromConstExpr evaluates once and repeats the
-                    // value. Still compare it with itself: NaN is unequal.
-                    if !same_group_value(&value, &value, *collation)? {
-                        self.same_group.fill(false);
-                    }
-                    continue;
-                }
-                if let Some(values) =
-                    tidb_expr::scalar_function::try_eval_numeric_batch(item, ctx, chunk)?
-                {
-                    for (row, pair) in values.windows(2).enumerate() {
-                        if self.same_group[row + 1]
-                            && !same_group_value(&pair[0], &pair[1], *collation)?
-                        {
-                            self.same_group[row + 1] = false;
-                        }
-                    }
-                    continue;
-                }
-            }
-            if resolve_fixed_column(item, chunk, &mut self.same_group)
-                || resolve_string_column(item, chunk, *collation, &mut self.same_group)
-                || resolve_json_column(item, chunk, &mut self.same_group)
-            {
-                continue;
-            }
-            let mut previous = eval_group_item(item, ctx, chunk.get_row(0), *collation)?;
-            for row in 1..rows {
-                let current = eval_group_item(item, ctx, chunk.get_row(row), *collation)?;
-                if self.same_group[row] && !same_group_value(&previous, &current, *collation)? {
-                    self.same_group[row] = false;
-                }
-                previous = current;
-            }
+        for (item, &collation) in self.group_by_items.iter().zip(&self.collations) {
+            eval_group_items_and_resolve_groups(item, ctx, chunk, collation, &mut self.same_group)?;
         }
         self.group_offsets.extend(
             self.same_group
@@ -217,11 +165,12 @@ impl VecGroupChecker {
             return Ok(self.record_boundary_keys());
         }
         let result = (|| {
-            for (item, collation) in self.group_by_items.iter().zip(&self.collations) {
+            for item in &self.group_by_items {
+                let eval_type = eval_type(item, ctx)?;
                 self.first_row_datums
-                    .push(eval_group_item(item, ctx, first, *collation)?);
+                    .push(eval_numeric_row(item, ctx, first, eval_type)?);
                 self.last_row_datums
-                    .push(eval_group_item(item, ctx, last, *collation)?);
+                    .push(eval_numeric_row(item, ctx, last, eval_type)?);
             }
             append_boundary_key(
                 ctx,
@@ -382,68 +331,87 @@ impl VecGroupChecker {
     }
 }
 
-/// Compare bare fixed-width columns in their evaluation domain without
-/// constructing a datum or borrowing the column buffer for every row.
-fn resolve_fixed_column(expr: &Expression, chunk: &Chunk, same_group: &mut [bool]) -> bool {
-    let Expression::Column(column) = expr else {
-        return false;
-    };
-    let Some(field) = column.get_static_type() else {
-        return false;
-    };
-    let Ok(index) = usize::try_from(column.index) else {
-        return false;
-    };
-    if index >= chunk.num_cols() {
-        return false;
+/// Go `item.GetType(ctx).EvalType()`: a prepared parameter's type follows its
+/// current value.
+fn eval_type(item: &Expression, ctx: &impl Columns) -> Result<EvalType, EvalError> {
+    match item {
+        Expression::Constant(constant) => Ok(constant.get_type(ctx)?.eval_type()),
+        _ => item
+            .static_type()
+            .map(tidb_datatype::FieldType::eval_type)
+            .ok_or(EvalError::Unsupported("group expression has no result type")),
     }
-    let cells = chunk.column(index);
-    let selection = chunk.sel();
-    match (field.code(), cells.type_size()) {
-        (
-            FieldTypeCode::Tiny
-            | FieldTypeCode::Short
-            | FieldTypeCode::Int24
-            | FieldTypeCode::Long
-            | FieldTypeCode::LongLong
-            | FieldTypeCode::Year
-            | FieldTypeCode::Duration,
-            8,
-        ) => compare_fixed_cells(
-            &cells.raw_cells(),
-            selection,
-            same_group,
-            |bytes: [u8; 8]| bytes,
-            PartialEq::eq,
-        ),
-        (FieldTypeCode::Float, 4) => compare_fixed_cells(
-            &cells.raw_cells(),
-            selection,
-            same_group,
-            f32::from_ne_bytes,
-            PartialEq::eq,
-        ),
-        (FieldTypeCode::Double, 8) => compare_fixed_cells(
-            &cells.raw_cells(),
-            selection,
-            same_group,
-            f64::from_ne_bytes,
-            PartialEq::eq,
-        ),
-        (FieldTypeCode::NewDecimal, size) if size == MYDECIMAL_STRUCT_SIZE as i64 => {
-            compare_fixed_cells(
-                &cells.raw_cells(),
-                selection,
-                same_group,
-                |bytes| {
-                    MyDecimal::from_raw_bytes(bytes).expect("chunk decimal cell holds a valid MyDecimal")
-                },
-                |left, right| left.compare(right).is_eq(),
-            );
-        }
-        _ => return false,
-    }
-    true
+}
+
+/// Go `evalGroupItemsAndResolveGroups`: evaluates one item over the whole
+/// chunk and clears `same_group` at each row whose value differs from the
+/// value before it.
+fn eval_group_items_and_resolve_groups(
+    item: &Expression,
+    ctx: &impl Columns,
+    chunk: &Chunk,
+    collation: Collation,
+    same_group: &mut [bool],
+) -> Result<(), EvalError> {
+    let eval_type = eval_type(item, ctx)?;
+    eval_expr(
+        ctx,
+        ctx.enable_vectorized_expression(),
+        item,
+        eval_type,
+        chunk,
+        |column, selection| {
+            let cells = column.raw_cells();
+            match eval_type {
+                EvalType::Int | EvalType::Duration => compare_fixed_cells(
+                    &cells,
+                    selection,
+                    same_group,
+                    |bytes: [u8; 8]| bytes,
+                    PartialEq::eq,
+                ),
+                EvalType::Real => compare_fixed_cells(
+                    &cells,
+                    selection,
+                    same_group,
+                    f64::from_ne_bytes,
+                    PartialEq::eq,
+                ),
+                EvalType::Decimal => compare_fixed_cells(
+                    &cells,
+                    selection,
+                    same_group,
+                    |bytes: [u8; MYDECIMAL_STRUCT_SIZE]| {
+                        MyDecimal::from_raw_bytes(bytes)
+                            .expect("chunk decimal cell holds a valid MyDecimal")
+                    },
+                    |left, right| left.compare(right).is_eq(),
+                ),
+                EvalType::Datetime | EvalType::Timestamp => compare_fixed_cells(
+                    &cells,
+                    selection,
+                    same_group,
+                    |bytes| {
+                        Time::from_go_raw(u64::from_ne_bytes(bytes))
+                            .expect("chunk time cell holds a valid Time")
+                    },
+                    |left, right| left.compare(*right).is_eq(),
+                ),
+                EvalType::Json => compare_json_cells(&cells, selection, same_group),
+                EvalType::VectorFloat32 => compare_cells(
+                    same_group,
+                    |row| {
+                        let row = selection.map_or(row, |rows| rows[row]);
+                        (!column.is_null(row)).then(|| column.get_vector_float32(row))
+                    },
+                    |left, right| left.compare(right).is_eq(),
+                ),
+                EvalType::String => {
+                    compare_string_cells(&cells, selection, collation, same_group);
+                }
+            }
+        },
+    )
 }
 
 fn compare_fixed_cells<const N: usize, T>(
@@ -458,6 +426,16 @@ fn compare_fixed_cells<const N: usize, T>(
         let physical = selection.map_or(row, |rows| rows[row]);
         (!view.is_null(physical)).then(|| decode(cells[physical]))
     };
+    compare_cells(same_group, value, equal);
+}
+
+/// Two adjacent rows share a group when both are NULL, or neither is and
+/// their values are equal.
+fn compare_cells<T>(
+    same_group: &mut [bool],
+    value: impl Fn(usize) -> Option<T>,
+    equal: impl Fn(&T, &T) -> bool,
+) {
     let mut previous = value(0);
     for (row, same) in same_group.iter_mut().enumerate().skip(1) {
         let current = value(row);
@@ -472,218 +450,51 @@ fn compare_fixed_cells<const N: usize, T>(
     }
 }
 
-/// Constant.VecEvalXxx delegates directly through deferred wrappers. Constant
-/// and correlated leaves generate a repeated value; a column copies its cells.
-/// Keep scalar-function wrappers intact until their vector evaluator is used.
-fn vectorized_group_source(item: &Expression, target: tidb_datatype::EvalType) -> &Expression {
-    let mut source = item;
-    while let Expression::Constant(constant) = source {
-        let Some(deferred) = constant.deferred_expr.as_deref() else {
-            return source;
-        };
-        source = deferred;
-    }
-    match source {
-        Expression::CorrelatedColumn(_) => source,
-        Expression::Column(column)
-            if column
-                .get_static_type()
-                .is_some_and(|field| field.eval_type() == target) =>
-        {
-            source
-        }
-        _ => item,
-    }
-}
-
-/// Ordinary string columns can borrow their cells for the whole pass. Keep
-/// one collation key per row, as Go's string loop does, without Datum clones.
-fn resolve_string_column(
-    expr: &Expression,
-    chunk: &Chunk,
+/// Go's string loop: one collation key per row, compared together with NULL.
+fn compare_string_cells(
+    view: &RawCells<'_>,
+    selection: Option<&[usize]>,
     collation: Collation,
     same_group: &mut [bool],
-) -> bool {
-    use tidb_datatype::FieldTypeCode;
-    let Expression::Column(column) = expr else {
-        return false;
+) {
+    let key = |row| {
+        let physical = selection.map_or(row, |rows| rows[row]);
+        (view.is_null(physical), collation.immutable_key(view.get(physical)))
     };
-    if !column.get_static_type().is_some_and(|field| {
-        matches!(
-            field.code(),
-            FieldTypeCode::String
-                | FieldTypeCode::Varchar
-                | FieldTypeCode::VarString
-                | FieldTypeCode::TinyBlob
-                | FieldTypeCode::MediumBlob
-                | FieldTypeCode::LongBlob
-                | FieldTypeCode::Blob
-        )
-    }) {
-        return false;
-    }
-    let Some(index) = usize::try_from(column.index)
-        .ok()
-        .filter(|index| *index < chunk.num_cols())
-    else {
-        return false;
-    };
-    let cells = chunk.column(index);
-    if cells.is_fixed() {
-        return false;
-    }
-    let view = cells.raw_cells();
-    let key = |physical| {
-        collation.immutable_key(view.get(physical))
-    };
-    let mut previous_row = chunk.get_row(0).idx();
-    let mut previous_key = key(previous_row);
+    let mut previous = key(0);
     for (row, same) in same_group.iter_mut().enumerate().skip(1) {
-        let physical = chunk.get_row(row).idx();
-        let current_key = key(physical);
-        if *same
-            && (view.is_null(previous_row) != view.is_null(physical) || previous_key != current_key)
-        {
-            *same = false;
-        }
-        previous_row = physical;
-        previous_key = current_key;
+        let current = key(row);
+        *same &= previous == current;
+        previous = current;
     }
-    true
 }
 
 /// Compares adjacent JSON cells without constructing owned JSON values.
-fn resolve_json_column(expr: &Expression, chunk: &Chunk, same_group: &mut [bool]) -> bool {
-    let Expression::Column(column) = expr else {
-        return false;
-    };
-    if !column
-        .get_static_type()
-        .is_some_and(|field| field.code() == FieldTypeCode::Json)
-    {
-        return false;
-    }
-    let Some(index) = usize::try_from(column.index)
-        .ok()
-        .filter(|&index| index < chunk.num_cols())
-    else {
-        return false;
-    };
-    let cells = chunk.column(index);
-    if cells.is_fixed() {
-        return false;
-    }
-    let view = cells.raw_cells();
+fn compare_json_cells(
+    view: &RawCells<'_>,
+    selection: Option<&[usize]>,
+    same_group: &mut [bool],
+) {
     let payload = view.variable_cells();
     let value = |row| {
+        let row = selection.map_or(row, |rows| rows[row]);
         (!view.is_null(row)).then(|| {
             let bytes = payload(row);
             assert!(!bytes.is_empty(), "a JSON cell always carries its type code");
-            bytes
+            (row, bytes)
         })
     };
-    let selection = chunk.sel();
-    let physical = |row| selection.map_or(row, |indices| indices[row]);
-    let mut previous_row = physical(0);
-    let mut previous = value(previous_row);
-    for (row, same) in same_group.iter_mut().enumerate().skip(1) {
-        let current_row = physical(row);
-        let current = value(current_row);
-        if *same {
-            *same = match (previous, current) {
-                (Some(left), Some(right)) => {
-                    left == right
-                        || BinaryJSON::compare_encoded_with_validation(
-                            left,
-                            right,
-                            || Some(view.checked_json_cell_layout(previous_row).is_canonical()),
-                            || Some(view.checked_json_cell_layout(current_row).is_canonical()),
-                        )
-                        .is_some_and(std::cmp::Ordering::is_eq)
-                }
-                (None, None) => true,
-                _ => false,
-            };
-        }
-        previous = current;
-        previous_row = current_row;
-    }
-    true
-}
-
-/// The Go checker calls EvalInt/EvalReal/EvalString, not the generic Eval.
-/// Hybrid values therefore enter the key's declared evaluation domain before
-/// either boundary encoding or adjacent comparison.
-fn eval_group_item(
-    item: &Expression,
-    ctx: &impl Columns,
-    row: tidb_chunk::row::Row<'_>,
-    collation: Collation,
-) -> Result<Datum, EvalError> {
-    if let Expression::Constant(constant) = item {
-        return constant.eval_typed_on_row(ctx, row);
-    }
-    if let Expression::CorrelatedColumn(column) = item {
-        let target = column
-            .get_static_type()
-            .ok_or(EvalError::Unsupported(
-                "correlated column has no result type",
-            ))?
-            .eval_type();
-        return column.eval_typed(ctx, target);
-    }
-    let value = item.eval(ctx, row)?;
-    Ok(
-        match (item.static_type().map(|field| field.eval_type()), value) {
-            (Some(tidb_datatype::EvalType::Int), Datum::UInt(value)) => Datum::Int(value as i64),
-            (
-                Some(tidb_datatype::EvalType::Int),
-                Datum::Bit(value) | Datum::BinaryLiteral(value),
-            ) => {
-                let warnings = tidb_expr::constant::ConversionWarnings(ctx);
-                let zone = ctx.time_zone();
-                let context = tidb_datatype::ConversionContext::new(
-                    ctx.type_flags(),
-                    tidb_datatype::ConversionLocation::from_time_zone(&zone),
-                    &warnings,
-                );
-                let (integer, error) = value.to_int_with_context(&context);
-                if let Some(error) = error {
-                    return Err(EvalError::Conversion(error));
-                }
-                Datum::Int(integer as i64)
-            }
-            (Some(tidb_datatype::EvalType::Real), Datum::Float32(value)) => Datum::Real(value),
-            (Some(tidb_datatype::EvalType::String), value @ (Datum::Enum(..) | Datum::Set(..))) => {
-                Datum::String(StringDatum::new(value.go_bytes(), collation))
-            }
-            (_, value) => value,
-        },
-    )
-}
-
-/// Go compares evaluated columns in their own domains. Avoid scalar SQL
-/// coercion (and its temporary datum clones) when only equality is needed.
-fn same_group_value(left: &Datum, right: &Datum, collation: Collation) -> Result<bool, EvalError> {
-    if let (Some(left), Some(right)) = (left.as_raw_bytes(), right.as_raw_bytes()) {
-        return Ok(collation.immutable_key(left) == collation.immutable_key(right));
-    }
-    Ok(match (left, right) {
-        (Datum::Null, Datum::Null) => true,
-        (Datum::Null, _) | (_, Datum::Null) => false,
-        (Datum::Int(left), Datum::Int(right)) => left == right,
-        (Datum::Real(left), Datum::Real(right)) => left == right,
-        (Datum::Decimal(left), Datum::Decimal(right)) => left.cmp(right).is_eq(),
-        (Datum::Time(left), Datum::Time(right)) => left.compare(*right).is_eq(),
-        (Datum::Duration(left), Datum::Duration(right)) => {
-            left.nanoseconds() == right.nanoseconds()
-        }
-        (Datum::Json(left), Datum::Json(right)) => {
-            tidb_datatype::compare_binary_json(left, right).is_eq()
-        }
-        (Datum::VectorFloat32(left), Datum::VectorFloat32(right)) => left.compare(right).is_eq(),
-        _ => tidb_expr::compare_datums_with_collation(left, right, collation)?.is_eq(),
-    })
+    let canonical = |row| Some(view.checked_json_cell_layout(row).is_canonical());
+    compare_cells(same_group, value, |&(left_row, left), &(right_row, right)| {
+        left == right
+            || BinaryJSON::compare_encoded_with_validation(
+                left,
+                right,
+                || canonical(left_row),
+                || canonical(right_row),
+            )
+            .is_some_and(std::cmp::Ordering::is_eq)
+    });
 }
 
 fn append_boundary_key(
@@ -932,7 +743,6 @@ use tidb_exprctx::NoColumns;
     #[test]
     fn integer_division_matches_go_values_diagnostics_and_warnings() {
         use tidb_datatype::FieldTypeFlags;
-        use tidb_expr::scalar_function::try_eval_numeric_batch;
         let max = "9".repeat(81);
         let cases = [
             (
@@ -1006,8 +816,13 @@ use tidb_exprctx::NoColumns;
                 chunk.append_datum(0, &value(a, lu));
                 chunk.append_datum(1, &value(b, ru));
                 let result = if vectorized {
-                    try_eval_numeric_batch(&expression, &ctx, &chunk)
-                        .map(|values| values.unwrap().remove(0))
+                    eval_expr(&ctx, true, &expression, EvalType::Int, &chunk, |column, _| {
+                        if lu || ru {
+                            Datum::UInt(column.get_uint64(0))
+                        } else {
+                            Datum::Int(column.get_int64(0))
+                        }
+                    })
                 } else {
                     expression.eval(&ctx, chunk.get_row(0))
                 };

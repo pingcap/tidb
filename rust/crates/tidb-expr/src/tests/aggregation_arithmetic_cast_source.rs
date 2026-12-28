@@ -2338,7 +2338,7 @@ fn json_numeric_batch_arithmetic_uses_json_source_not_serialized_document() {
 
 #[test]
 fn json_numeric_batch_scalar_and_vector_casts_share_warnings_and_nulls() {
-    use crate::scalar_function::try_eval_numeric_batch;
+    use crate::expression::vec_eval_rows;
     for (name, target, expected) in [
         ("signed", int_ft(), "4"),
         ("unsigned", uint_ft(), "4"),
@@ -2356,9 +2356,7 @@ fn json_numeric_batch_scalar_and_vector_casts_share_warnings_and_nulls() {
         for vectorized in [false, true] {
             let ctx = WarningCtx::default();
             let values = if vectorized {
-                try_eval_numeric_batch(&expression, &ctx, &input)
-                    .unwrap()
-                    .expect("typed cast batch")
+                vec_eval_rows(&expression, &ctx, &input).unwrap()
             } else {
                 (0..2)
                     .map(|i| expression.eval(&ctx, input.get_row(i)).unwrap())

@@ -1048,31 +1048,7 @@ mod tests {
             value: Err(EvalError::Unsupported("unbound prepared parameter")),
             reads: Cell::new(0),
         };
-        let unsupported = crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "abs",
-            long(),
-            vec![input_column(0)],
-        )
-        .unwrap();
-        let expression = crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "plus",
-            long(),
-            vec![parameter(long()), unsupported],
-        )
-        .unwrap();
         let mut input = Chunk::new_chunk_with_capacity(&[long()], 1);
-        input.append_int64(0, 1);
-        assert_eq!(
-            crate::scalar_function::try_eval_numeric_batch(&expression, &ctx, &input).unwrap(),
-            None
-        );
-        assert_eq!(
-            ctx.reads.get(),
-            0,
-            "declining a shape must not evaluate its earlier operand"
-        );
         let expression = crate::new_function::new_function_base(
             &crate::NoColumns,
             "plus",
@@ -1082,8 +1058,8 @@ mod tests {
         .unwrap();
         input.reset();
         assert_eq!(
-            crate::scalar_function::try_eval_numeric_batch(&expression, &ctx, &input).unwrap(),
-            Some(vec![])
+            crate::expression::vec_eval_rows(&expression, &ctx, &input).unwrap(),
+            Vec::<Datum>::new()
         );
         assert_eq!(
             ctx.reads.get(),
@@ -1131,13 +1107,8 @@ mod tests {
                     };
                     Datum::Decimal(Decimal::from_literal(value))
                 };
-                let batch = crate::scalar_function::try_eval_numeric_batch(
-                    &expression,
-                    &crate::NoColumns,
-                    &input,
-                )
-                .unwrap()
-                .unwrap();
+                let batch = crate::expression::vec_eval_rows(&expression, &crate::NoColumns, &input)
+                    .unwrap();
                 assert_eq!(
                     batch,
                     vec![Datum::Null, expected.clone()],
