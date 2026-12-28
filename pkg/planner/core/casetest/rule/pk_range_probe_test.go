@@ -181,6 +181,21 @@ func TestPKRangeProbeSessionVar(t *testing.T) {
 			require.False(t, listsVar("select a from t_big where b = 123"), value)
 			require.False(t, listsVar("select /*+ pk_filter(t_big), use_index(t_big, primary) */ count(*) from t_big where b = 123"), value)
 		}
+
+		// A partial index counts only when the statement implies its condition.
+		tk.MustExec("drop table if exists t_partial")
+		tk.MustExec("create table t_partial(a int primary key, b int, c int, key idx_b(b) where c is not null)")
+		tk.MustExec(`insert into t_partial with recursive s(a) as (select 1 union all select a+1 from s where a < 1000)
+			select a, a div 10, a from s`)
+		for range 3 {
+			tk.MustExec("insert into t_partial select a + (select max(a) from t_partial), b, c from t_partial")
+		}
+		tk.MustExec("analyze table t_partial")
+		for _, value := range []string{"OFF", "ON"} {
+			tk.MustExec("set tidb_opt_generate_pk_filter = " + value)
+			require.True(t, listsVar("select /*+ use_index(t_partial, primary) */ count(*) from t_partial where b = 4 and c is not null"), value)
+			require.False(t, listsVar("select /*+ use_index(t_partial, primary) */ count(*) from t_partial where b = 4"), value)
+		}
 		tk.MustExec("set tidb_opt_generate_pk_filter = OFF")
 	})
 }
@@ -376,4 +391,27 @@ func TestPKRangeProbeRCCheckTS(t *testing.T) {
 	tk2.MustExec("insert into t values (1000, 999)")
 	require.ErrorContains(t, tk.QueryToErr("execute stmt using @new"), "write conflict")
 	tk.MustExec("rollback")
+}
+
+// A weak consistency read doesn't wait for locks, and the probes would, so they are skipped.
+func TestPKRangeProbeWeakConsistency(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int primary key, b int, key idx_b(b))")
+	fillPKRangeProbeTable(tk, "t", 100)
+	// Only a statement of a client connection reads with weak consistency.
+	tk.Session().GetSessionVars().ConnectionID = 1
+	query := "select /*+ pk_filter(t, idx_b), use_index(t, primary) */ a from t where b = 4"
+	rows := testkit.Rows("40", "41", "42", "43", "44", "45", "46", "47", "48", "49")
+	for _, c := range []struct {
+		consistency string
+		scanRows    string
+	}{{"strict", "10"}, {"weak", "100"}, {"strict", "10"}} {
+		tk.MustExec("set tidb_read_consistency = '" + c.consistency + "'")
+		tk.MustQuery(query).Sort().Check(rows)
+		scanRows, info := analyzeScan(t, tk, query)
+		require.Equal(t, c.scanRows, scanRows, c.consistency)
+		require.Equal(t, c.consistency == "strict", strings.Contains(info, "pk_range_probe:{"), c.consistency)
+	}
 }

@@ -4559,10 +4559,13 @@ func (b *executorBuilder) buildTableReader(v *physicalop.PhysicalTableReader) ex
 	// it's skipped for a dirty table. It's also skipped for a read that
 	// reuses an earlier timestamp and relies on the scan to report newer
 	// commits (tidb_rc_read_check_ts): a bounded scan can't report the ones
-	// outside its bounds. This is checked here, not in the planner, so that
-	// it also holds for a cached plan.
+	// outside its bounds. A weak consistency read (tidb_read_consistency)
+	// is skipped as well: its scan doesn't wait for locks, and the prober
+	// would. These are checked here, not in the planner, so that they also
+	// hold for a cached plan.
+	stmtCtx := b.sctx.GetSessionVars().StmtCtx
 	if len(v.PKRangeProbes) > 0 && ts.Table.GetPartitionInfo() == nil && !b.sctx.GetPlanCtx().HasDirtyContent(ts.Table.ID) &&
-		!b.sctx.GetSessionVars().StmtCtx.RCCheckTS {
+		!stmtCtx.RCCheckTS && !stmtCtx.WeakConsistency {
 		snapshot, err := b.newPKRangeProbeSnapshot()
 		if err != nil {
 			b.err = err
