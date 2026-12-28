@@ -178,6 +178,10 @@ type Engine struct {
 	dupFile         string
 	dupWriter       storage.ExternalFileWriter
 	dupKVStore      *KeyValueStore
+	// keyspace is the physical key prefix used by TiKV API v2. Data files and
+	// duplicate records remain in logical key space, while ingest boundaries and
+	// keys sent to the local backend use this prefix.
+	keyspace []byte
 }
 
 var _ common.Engine = (*Engine)(nil)
@@ -203,7 +207,12 @@ func NewExternalEngine(
 	memCapacity int64,
 	onDup common.OnDuplicateKey,
 	filePrefix string,
+	keyspacePrefix ...[]byte,
 ) common.Engine {
+	var keyspace []byte
+	if len(keyspacePrefix) > 0 {
+		keyspace = keyspacePrefix[0]
+	}
 	memLimit := getEngineMemoryLimit(memCapacity)
 	logutil.BgLogger().Info("create external engine",
 		zap.String("memLimitForLoadRange", units.BytesSize(float64(memLimit))))
@@ -237,6 +246,7 @@ func NewExternalEngine(
 		memLimit:          memLimit,
 		onDup:             onDup,
 		filePrefix:        filePrefix,
+		keyspace:          slices.Clone(keyspace),
 	}
 }
 
@@ -434,16 +444,16 @@ func (e *Engine) loadRangeBatch(ctx context.Context, jobKeys [][]byte, outCh cha
 	e.memKVsAndBuffers.size = 0
 
 	ranges := make([]common.Range, 0, len(jobKeys)-1)
-	prev := slices.Clone(jobKeys[0])
+	prev := e.encodePhysicalKey(jobKeys[0])
 	for i := 1; i < len(jobKeys)-1; i++ {
-		cur := slices.Clone(jobKeys[i])
+		cur := e.encodePhysicalKey(jobKeys[i])
 		ranges = append(ranges, common.Range{
 			Start: prev,
 			End:   cur,
 		})
 		prev = cur
 	}
-	lastKey := slices.Clone(jobKeys[len(jobKeys)-1])
+	lastKey := e.encodePhysicalKey(jobKeys[len(jobKeys)-1])
 	ranges = append(ranges, common.Range{
 		Start: prev,
 		End:   lastKey,
@@ -607,9 +617,19 @@ func (e *Engine) closeDupWriterAsNeeded(ctx context.Context) error {
 }
 
 func (e *Engine) buildIngestData(kvs []KVPair, buf []*membuf.Buffer) *MemoryIngestData {
+	physicalKVs := kvs
+	if len(e.keyspace) > 0 {
+		physicalKVs = make([]KVPair, len(kvs))
+		for i, pair := range kvs {
+			physicalKVs[i] = KVPair{
+				Key:   e.encodePhysicalKey(pair.Key),
+				Value: pair.Value,
+			}
+		}
+	}
 	return &MemoryIngestData{
-		kvs:             kvs,
-		empty:           len(kvs) == 0,
+		kvs:             physicalKVs,
+		empty:           len(physicalKVs) == 0,
 		ts:              e.ts,
 		memBuf:          buf,
 		released:        atomic.NewBool(false),
@@ -697,16 +717,27 @@ func (e *Engine) GetOnDup() common.OnDuplicateKey {
 
 // GetKeyRange implements common.Engine.
 func (e *Engine) GetKeyRange() (startKey []byte, endKey []byte, err error) {
-	return e.startKey, e.endKey, nil
+	return e.encodePhysicalKey(e.startKey), e.encodePhysicalKey(e.endKey), nil
 }
 
 // GetRegionSplitKeys implements common.Engine.
 func (e *Engine) GetRegionSplitKeys() ([][]byte, error) {
 	splitKeys := make([][]byte, 0, len(e.splitKeys))
 	for _, k := range e.splitKeys {
-		splitKeys = append(splitKeys, slices.Clone(k))
+		splitKeys = append(splitKeys, e.encodePhysicalKey(k))
 	}
 	return splitKeys, nil
+}
+
+// encodePhysicalKey adds the API v2 keyspace prefix at the local ingest
+// boundary. Empty bounds stay empty because they represent an unbounded range.
+func (e *Engine) encodePhysicalKey(key []byte) []byte {
+	if len(key) == 0 || len(e.keyspace) == 0 {
+		return slices.Clone(key)
+	}
+	physical := make([]byte, 0, len(e.keyspace)+len(key))
+	physical = append(physical, e.keyspace...)
+	return append(physical, key...)
 }
 
 // Close implements common.Engine.

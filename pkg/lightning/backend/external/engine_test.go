@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/br/pkg/membuf"
+	"github.com/pingcap/tidb/br/pkg/storage"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
@@ -123,6 +124,115 @@ func TestMemoryIngestData(t *testing.T) {
 	testGetFirstAndLastKey(t, data, []byte("key25"), []byte("key26"), nil, nil)
 	testGetFirstAndLastKey(t, data, []byte("key0"), []byte("key1"), nil, nil)
 	testGetFirstAndLastKey(t, data, []byte("key6"), []byte("key9"), nil, nil)
+}
+
+func TestMemoryIngestDataEncodesKeyspacePerKey(t *testing.T) {
+	engine := &Engine{keyspace: []byte{'x', 0, 0, 1}}
+	logical := []KVPair{
+		{Key: []byte("t1"), Value: []byte("v1")},
+		{Key: []byte("t2"), Value: []byte("v2")},
+	}
+	data := engine.buildIngestData(logical, nil)
+
+	first, last, err := data.GetFirstAndLastKey(nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte{'x', 0, 0, 1, 't', '1'}, first)
+	require.Equal(t, []byte{'x', 0, 0, 1, 't', '2'}, last)
+
+	iter := data.NewIter(context.Background(), []byte{'x', 0, 0, 1, 't', '1'}, []byte{'x', 0, 0, 1, 't', '3'}, nil)
+	require.True(t, iter.First())
+	firstIterKey := slices.Clone(iter.Key())
+	require.True(t, iter.Next())
+	require.Equal(t, firstIterKey, []byte{'x', 0, 0, 1, 't', '1'})
+	require.Equal(t, []byte{'x', 0, 0, 1, 't', '2'}, iter.Key())
+	require.False(t, iter.Next())
+	require.NoError(t, iter.Close())
+
+	// The source keys remain logical because duplicate handling and cloud files
+	// use the unencoded representation.
+	require.Equal(t, []byte("t1"), logical[0].Key)
+	require.Equal(t, []byte("t2"), logical[1].Key)
+}
+
+func TestExternalEngineKeyspacePhysicalBounds(t *testing.T) {
+	engine := NewExternalEngine(
+		nil,
+		nil,
+		nil,
+		[]byte("t1"),
+		[]byte("t9"),
+		nil,
+		[][]byte{[]byte("t1"), []byte("t5"), []byte("t9")},
+		1,
+		1,
+		0,
+		0,
+		false,
+		1,
+		common.OnDuplicateKeyError,
+		"",
+		[]byte{'x', 0, 0, 1},
+	)
+	start, end, err := engine.GetKeyRange()
+	require.NoError(t, err)
+	require.Equal(t, []byte{'x', 0, 0, 1, 't', '1'}, start)
+	require.Equal(t, []byte{'x', 0, 0, 1, 't', '9'}, end)
+
+	splitKeys, err := engine.GetRegionSplitKeys()
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{
+		{'x', 0, 0, 1, 't', '1'},
+		{'x', 0, 0, 1, 't', '5'},
+		{'x', 0, 0, 1, 't', '9'},
+	}, splitKeys)
+}
+
+func TestExternalEngineLoadIngestDataUsesPhysicalRanges(t *testing.T) {
+	store := storage.NewMemStorage()
+	dataFiles, statFiles, err := MockExternalEngine(
+		store,
+		[][]byte{[]byte("t1"), []byte("t2")},
+		[][]byte{[]byte("v1"), []byte("v2")},
+	)
+	require.NoError(t, err)
+
+	engine := NewExternalEngine(
+		store,
+		dataFiles,
+		statFiles,
+		[]byte("t1"),
+		[]byte("t3"),
+		[][]byte{[]byte("t1"), []byte("t3")},
+		nil,
+		1,
+		1,
+		0,
+		0,
+		false,
+		1<<30,
+		common.OnDuplicateKeyError,
+		"",
+		[]byte{'x', 0, 0, 1},
+	)
+	defer func() { require.NoError(t, engine.Close()) }()
+
+	out := make(chan common.DataAndRanges, 1)
+	require.NoError(t, engine.LoadIngestData(context.Background(), out))
+	result := <-out
+	require.Equal(t, []common.Range{{
+		Start: []byte{'x', 0, 0, 1, 't', '1'},
+		End:   []byte{'x', 0, 0, 1, 't', '3'},
+	}}, result.SortedRanges)
+	first, last, err := result.Data.GetFirstAndLastKey(
+		[]byte{'x', 0, 0, 1, 't', '1'},
+		[]byte{'x', 0, 0, 1, 't', '3'},
+	)
+	require.NoError(t, err)
+	require.Equal(t, []byte{'x', 0, 0, 1, 't', '1'}, first)
+	require.Equal(t, []byte{'x', 0, 0, 1, 't', '2'}, last)
+
+	result.Data.IncRef()
+	result.Data.DecRef()
 }
 
 type dummyWorker struct{}

@@ -313,6 +313,10 @@ func (em *engineManager) closeEngine(
 			}
 			ts = oracle.ComposeTS(physical, logical)
 		}
+		var keyspace []byte
+		if codec := em.GetTiKVCodec(); codec != nil {
+			keyspace = codec.GetKeyspace()
+		}
 		externalEngine := external.NewExternalEngine(
 			store,
 			externalCfg.DataFiles,
@@ -329,6 +333,7 @@ func (em *engineManager) closeEngine(
 			externalCfg.MemCapacity,
 			externalCfg.OnDup,
 			externalCfg.FilePrefix,
+			keyspace,
 		)
 		em.externalEngine[engineUUID] = externalEngine
 		return nil

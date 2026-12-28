@@ -1768,6 +1768,7 @@ func TestSplitRangeAgain4BigRegionExternalEngine(t *testing.T) {
 		16*units.GiB,
 		common.OnDuplicateKeyIgnore,
 		"",
+		nil,
 	)
 
 	jobCh := make(chan *regionJob, 9)
