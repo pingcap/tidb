@@ -3406,6 +3406,7 @@ func (s *SessionVars) EncodeSessionStates(_ context.Context, sessionStates *sess
 	sessionStates.LastAffectedRows = s.StmtCtx.PrevAffectedRows
 	sessionStates.LastInsertID = s.StmtCtx.PrevLastInsertID
 	sessionStates.Warnings = s.StmtCtx.GetWarnings()
+	sessionStates.WarningsChecked = len(sessionStates.Warnings) != 0
 	return
 }
 
@@ -3444,7 +3445,11 @@ func (s *SessionVars) DecodeSessionStates(_ context.Context, sessionStates *sess
 	// Decode StatementContext.
 	s.StmtCtx.PrevAffectedRows = sessionStates.LastAffectedRows
 	s.StmtCtx.PrevLastInsertID = sessionStates.LastInsertID
-	s.StmtCtx.SetWarnings(sessionStates.Warnings)
+	warnings := sessionStates.Warnings
+	if !sessionStates.WarningsChecked {
+		warnings = stmtctx.RedactLegacySessionWarnings(warnings)
+	}
+	s.StmtCtx.SetWarnings(warnings)
 	return
 }
 

@@ -67,6 +67,28 @@ func TestSessionStatesQueryDiagnostic(t *testing.T) {
 	reader.Session().GetSessionVars().LastQueryInfo = info
 	showSessionStatesAndSet(t, reader, restored)
 	require.Equal(t, info, restored.Session().GetSessionVars().LastQueryInfo)
+
+	t.Run("legacy warnings", func(t *testing.T) {
+		const state = `{"warnings":[
+			{"level":"Warning","err":{"code":1406,"message":"Data Too Long, field len 5, data len 17","rfccode":"types:1406"}},
+			{"level":"Error","err":{"code":1406,"message":"Data too long for column 'c' at row 1","rfccode":"types:1406"}},
+			{"level":"Note","msg":"ordinary note"}
+		]}`
+		restored.MustExec("set session_states " + strconv.Quote(state))
+		restored.MustQuery("show warnings").Check(testkit.Rows(
+			"Warning 1406 Data Too Long, field len 5, data len ?",
+			"Error 1406 Data too long for column 'c' at row 1",
+			"Note 1105 ordinary note",
+		))
+	})
+
+	t.Run("current warnings", func(t *testing.T) {
+		reader.MustQuery("select cast('sample' as char(2))").Check(testkit.Rows("sa"))
+		want := testkit.Rows("Warning 1406 Data Too Long, field len 2, data len 6")
+		reader.MustQuery("show warnings").Check(want)
+		showSessionStatesAndSet(t, reader, restored)
+		restored.MustQuery("show warnings").Check(want)
+	})
 }
 
 func TestUserVars(t *testing.T) {

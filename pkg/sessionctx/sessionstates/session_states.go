@@ -91,4 +91,6 @@ type SessionStates struct {
 
 	// LastQueryInfoErrorChecked marks diagnostic text processed under the current masking rules.
 	LastQueryInfoErrorChecked bool `json:"query-info-error-checked,omitempty"`
+	// WarningsChecked marks warnings written by a server that redacts conversion lengths for masked reads.
+	WarningsChecked bool `json:"warnings-checked,omitempty"`
 }

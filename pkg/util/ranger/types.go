@@ -83,6 +83,9 @@ type Range struct {
 	Collators   []collate.Collator
 	LowExclude  bool
 	HighExclude bool
+	// Integer handle ranges encode unbounded ends as finite values. Keep their origin for diagnostics.
+	lowUnbounded  bool
+	highUnbounded bool
 }
 
 // Width returns the width of this range.
@@ -96,10 +99,12 @@ func (ran *Range) Clone() *Range {
 		return nil
 	}
 	newRange := &Range{
-		LowVal:      make([]types.Datum, 0, len(ran.LowVal)),
-		HighVal:     make([]types.Datum, 0, len(ran.HighVal)),
-		LowExclude:  ran.LowExclude,
-		HighExclude: ran.HighExclude,
+		LowVal:        make([]types.Datum, 0, len(ran.LowVal)),
+		HighVal:       make([]types.Datum, 0, len(ran.HighVal)),
+		LowExclude:    ran.LowExclude,
+		HighExclude:   ran.HighExclude,
+		lowUnbounded:  ran.lowUnbounded,
+		highUnbounded: ran.highUnbounded,
 	}
 	for i, length := 0, len(ran.LowVal); i < length; i++ {
 		newRange.LowVal = append(newRange.LowVal, ran.LowVal[i])
@@ -243,13 +248,21 @@ func (ran *Range) writeRedacted(buf *strings.Builder, redact string) {
 		r = ')'
 	}
 	buf.WriteByte(l)
-	writeRangeBound(buf, ran.LowVal, true, redact)
+	writeRangeBound(buf, ran.LowVal, true, ran.lowUnbounded, redact)
 	buf.WriteByte(',')
-	writeRangeBound(buf, ran.HighVal, false, redact)
+	writeRangeBound(buf, ran.HighVal, false, ran.highUnbounded, redact)
 	buf.WriteByte(r)
 }
 
-func writeRangeBound(buf *strings.Builder, bound []types.Datum, isLeftSide bool, redact string) {
+func writeRangeBound(buf *strings.Builder, bound []types.Datum, isLeftSide, unbounded bool, redact string) {
+	if unbounded && redact != errors.RedactLogDisable {
+		if isLeftSide {
+			buf.WriteString("-inf")
+		} else {
+			buf.WriteString("+inf")
+		}
+		return
+	}
 	for i, d := range bound {
 		if i > 0 {
 			buf.WriteByte(' ')
@@ -620,9 +633,11 @@ func (ran *Range) IntersectRange(tc types.Context, otherRange *Range) (*Range, e
 	if lowVsLow == -1 || (lowVsLow == 0 && otherRangeMoreGranual) {
 		result.LowVal = otherRange.LowVal
 		result.LowExclude = otherRange.LowExclude
+		result.lowUnbounded = otherRange.lowUnbounded && (lowVsLow != 0 || ran.lowUnbounded)
 	} else {
 		result.LowVal = ran.LowVal
 		result.LowExclude = ran.LowExclude
+		result.lowUnbounded = ran.lowUnbounded && (lowVsLow != 0 || otherRange.lowUnbounded)
 	}
 
 	highVsHigh, err := compareLexicographically(tc, ran.HighVal, otherRange.HighVal,
@@ -633,9 +648,11 @@ func (ran *Range) IntersectRange(tc types.Context, otherRange *Range) (*Range, e
 	if highVsHigh == 1 || (highVsHigh == 0 && otherRangeMoreGranual) {
 		result.HighVal = otherRange.HighVal
 		result.HighExclude = otherRange.HighExclude
+		result.highUnbounded = otherRange.highUnbounded && (highVsHigh != 0 || ran.highUnbounded)
 	} else {
 		result.HighVal = ran.HighVal
 		result.HighExclude = ran.HighExclude
+		result.highUnbounded = ran.highUnbounded && (highVsHigh != 0 || otherRange.highUnbounded)
 	}
 	return result, nil
 }
