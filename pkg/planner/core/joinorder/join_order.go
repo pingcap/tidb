@@ -332,6 +332,11 @@ func optimizeForJoinGroup(ctx base.PlanContext, group *joinGroup) (p base.Logica
 		joinOrderDP := newJoinOrderDP(ctx, group)
 		p, err = joinOrderDP.optimize()
 		if errors.ErrorEqual(err, errDPSearchTooLarge) {
+			// The search may have ended before its first kill check, and the
+			// greedy algorithm has none.
+			if err := ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
+				return nil, err
+			}
 			ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf(
 				"the DP join reorder search of %d tables is too large, the greedy algorithm is used instead", len(group.vertexes)))
 			p, err = newJoinOrderGreedy(ctx, group).optimize()

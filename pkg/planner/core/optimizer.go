@@ -1081,9 +1081,10 @@ func normalizeOptimize(ctx context.Context, flag uint64, logic base.LogicalPlan)
 }
 
 func logicalOptimize(ctx context.Context, flag uint64, logic base.LogicalPlan) (base.LogicalPlan, error) {
-	defer func(begin time.Time) {
-		logic.SCtx().GetSessionVars().DurationOptimizer.LogicalOpt = time.Since(begin)
-	}(time.Now())
+	// Take the context now: a rule that fails leaves logic nil.
+	defer func(begin time.Time, sctx base.PlanContext) {
+		sctx.GetSessionVars().DurationOptimizer.LogicalOpt = time.Since(begin)
+	}(time.Now(), logic.SCtx())
 
 	var err error
 	var againRuleList []base.LogicalOptRule
