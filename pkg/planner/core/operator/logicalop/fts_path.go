@@ -133,11 +133,6 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 	if selected == nil || !selected.matchedCondIndexes.Equals(ftsCondIndexes) {
 		return nil
 	}
-	// Check the original conjuncts. Generated matches for ordinary SQL filters
-	// must not turn a negative-only branch into a valid full-text query.
-	if !slices.ContainsFunc(ds.PushedDownConds, requiresPositiveFTSMatch) {
-		return plannererrors.ErrWrongUsage.FastGen("each matching branch must require a positive full-text match")
-	}
 	removableCondIndexes := selected.removableCondIndexes
 	rebuiltConds := selected.rebuiltConds
 	if len(selected.requiredRebuilt) != ftsCondIndexes.Len() || len(rebuiltConds) < ftsCondIndexes.Len() {
@@ -152,6 +147,9 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 		}
 	}
 	rebuiltExpr := expression.ComposeCNFCondition(ds.SCtx().GetExprCtx(), rebuiltConds...)
+	if !containsPositiveFTSMatch(rebuiltExpr) {
+		return plannererrors.ErrWrongUsage.FastGen("scored pure-negative FTS match expression is not supported")
+	}
 	if !expression.CanExprsPushDown(
 		util.GetPushDownCtx(ds.SCtx()),
 		[]expression.Expression{rebuiltExpr},
@@ -227,10 +225,9 @@ func hasPublicFTSIndex(table *model.TableInfo) bool {
 	return false
 }
 
-// requiresPositiveFTSMatch checks all paths without expanding the tree into
-// disjunctive normal form. An AND can anchor both sides with either child,
-// while each side of an OR can match independently. NOT only excludes rows.
-func requiresPositiveFTSMatch(expr expression.Expression) bool {
+// containsPositiveFTSMatch mirrors the scored-query validation in the columnar
+// engine. A match below NOT does not make that subtree positive.
+func containsPositiveFTSMatch(expr expression.Expression) bool {
 	scalar, ok := expr.(*expression.ScalarFunction)
 	if !ok {
 		return false
@@ -238,11 +235,14 @@ func requiresPositiveFTSMatch(expr expression.Expression) bool {
 	switch scalar.FuncName.L {
 	case ast.FTSMatchWord:
 		return true
-	case ast.LogicAnd, ast.IsTruthWithNull:
-		return slices.ContainsFunc(scalar.GetArgs(), requiresPositiveFTSMatch)
-	case ast.LogicOr:
-		args := scalar.GetArgs()
-		return requiresPositiveFTSMatch(args[0]) && requiresPositiveFTSMatch(args[1])
+	case ast.LogicAnd, ast.LogicOr, ast.IsTruthWithNull:
+		for _, child := range scalar.GetArgs() {
+			if containsPositiveFTSMatch(child) {
+				return true
+			}
+		}
+	case ast.UnaryNot:
+		return false
 	}
 	return false
 }

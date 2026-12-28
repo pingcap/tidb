@@ -431,7 +431,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		planColumnID := ds.SCtx().GetSessionVars().PlanColumnID.Load()
 
 		err := resolveFTS(ds)
-		require.ErrorContains(t, err, "must require a positive full-text match")
+		require.ErrorContains(t, err, "scored pure-negative FTS match expression is not supported")
 		requireExpressionSliceIdentity(t, []expression.Expression{predicate}, ds.AllConds)
 		requireExpressionSliceIdentity(t, []expression.Expression{predicate}, ds.PushedDownConds)
 		require.Equal(t, pathSnapshot, *path)
@@ -648,7 +648,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		)
 		compound := expression.NewFunctionInternal(
 			ds.SCtx().GetExprCtx(),
-			ast.LogicAnd,
+			ast.LogicOr,
 			types.NewFieldType(mysql.TypeTiny),
 			matchWord,
 			exactMatch,
@@ -664,7 +664,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Len(t, ds.FTSQueryInfo().MatchExpr, 1)
 
 		root := ds.FTSQueryInfo().MatchExpr[0]
-		require.Equal(t, tipb.ScalarFuncSig_LogicalAnd, root.Sig)
+		require.Equal(t, tipb.ScalarFuncSig_LogicalOr, root.Sig)
 		var rootMetadata struct {
 			Version uint `json:"version"`
 		}

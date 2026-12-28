@@ -194,6 +194,10 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			{a + " and (" + b + " or " + b + ")", "(A AND B)"},
 			{a + " and not (" + b + " and not " + c + ")", "(A AND NOT((B AND NOT(C))))"},
 			{"d = 'tenant' and " + both, "(filter(tenant IN test.t_multi.d) AND (A AND B))"},
+			{a + " or d = 'tenant'", "(A OR filter(tenant IN test.t_multi.d))"},
+			{a + " or not " + b, "(A OR NOT(B))"},
+			{"not " + a + " and d = 'tenant'", "(NOT(A) AND filter(tenant IN test.t_multi.d))"},
+			{"(" + a + " or not " + b + ") and (" + c + " or not " + d + ")", "((A OR NOT(B)) AND (C OR NOT(D)))"},
 		} {
 			t.Run(tc.predicate, func(t *testing.T) {
 				plan := strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery(
@@ -230,14 +234,7 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			tk.MustContainErrMsg("explain select "+a+" from t_multi where "+predicate, "must match the one in WHERE")
 			tk.MustContainErrMsg("explain select id from t_multi where "+predicate+" order by "+a+" desc limit 1", "must match the one in WHERE")
 		}
-		for _, predicate := range []string{
-			a + " or not " + b,
-			"(" + a + " or not " + b + ") and (" + c + " or not " + d + ")",
-			"not " + a + " and d = 'tenant'",
-			a + " or d = 'tenant'",
-		} {
-			tk.MustContainErrMsg("explain select id from t_multi where "+predicate, "positive")
-		}
+		tk.MustContainErrMsg("explain select fts_score() from t_multi where not "+a+" and not "+b, "pure-negative")
 		for _, sql := range []string{
 			"select fts_score() from t_multi",
 			"select id from t_multi order by fts_score() desc limit 1",
@@ -334,7 +331,7 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		errContains string
 	}{
 		{"select * from t1 where fts_match_word('hello', title) or id=1", "does not cover column"},
-		{"select * from t1 where not fts_match_word('hello', title)", "must require a positive full-text match"},
+		{"select * from t1 where not fts_match_word('hello', title)", "scored pure-negative FTS match expression is not supported"},
 		{"select * from t1 where fts_match_word('hello', title)=1", "matching current TiFlash full-text index path"},
 		{"select * from t1 where fts_match_word('hello', title) and fts_match_word('world', body)", "does not cover column"},
 		{"select count(*) from t1 group by fts_match_word('hello', title)", "GROUP BY"},
