@@ -2047,7 +2047,7 @@ func TestSetCloudStorageURICredentialsFilePrivilege(t *testing.T) {
 
 			switch mode {
 			case "v1":
-				admin.MustExec("grant RESTRICTED_VARIABLES_ADMIN on *.* to 'setter'@'localhost'")
+				admin.MustExec("grant RESTRICTED_VARIABLES_ADMIN, FILE on *.* to 'setter'@'localhost'")
 				semv1.Enable()
 				t.Cleanup(semv1.Disable)
 			case "v2":
@@ -2062,6 +2062,11 @@ func TestSetCloudStorageURICredentialsFilePrivilege(t *testing.T) {
 			err := tk.ExecToErr(withFile)
 			require.Error(t, err)
 			require.NotContains(t, err.Error(), "private-credentials.json")
+			if mode == "v1" {
+				require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
+				require.ErrorContains(t, err, "with credentials-file")
+				return
+			}
 			require.ErrorIs(t, err, plannererrors.ErrSpecificAccessDenied)
 			require.ErrorContains(t, err, "FILE")
 			require.ErrorIs(t, tk.ExecToErr(setURI+"concat('gs://sort?', 'credentials-file=creds.json')"), plannererrors.ErrSpecificAccessDenied)
