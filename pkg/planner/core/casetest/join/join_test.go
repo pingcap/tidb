@@ -199,9 +199,28 @@ func TestJoinWithNullEQ(t *testing.T) {
 
 		tk.MustQuery("select /*+ no_hash_join(n1, n2) */ n1.a, n2.b from n1 join n2 on n1.a <=> n2.a").Sort().Check(testkit.Rows("1 1", "<nil> 3"))
 		tk.MustQuery("show warnings").Check(testkit.Rows(
-			"Warning 1815 The NO_HASH_JOIN hint is ignored for a join that merge join cannot execute"))
+			"Warning 1815 The NO_HASH_JOIN hint does not apply to a join that merge join cannot execute"))
 		tk.MustQuery("select /*+ no_hash_join(n1, n2) */ n1.a from n1 join n2 on n1.a = n2.a").Check(testkit.Rows("1"))
 		tk.MustQuery("show warnings").Check(testkit.Rows())
+
+		// Only the hash join runs a full outer join, with any join key.
+		tk.MustExec("set tidb_enable_full_outer_join = on")
+		checkFull := func() {
+			tk.MustQuery("select n1.a, n2.a from n1 full outer join n2 on n1.a <=> n2.a").Sort().Check(
+				testkit.Rows("1 1", "2 <nil>", "<nil> 4", "<nil> <nil>"))
+			tk.MustQuery("select n1.a, n2.a from n1 full outer join n2 on n1.a = n2.a").Sort().Check(
+				testkit.Rows("1 1", "2 <nil>", "<nil> 4", "<nil> <nil>", "<nil> <nil>"))
+		}
+		checkFull()
+		tk.MustExec("set tidb_opt_enable_hash_join = off")
+		checkFull()
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+		tk.MustExec("set tidb_opt_enable_hash_join = on")
+		tk.MustQuery("select /*+ no_hash_join(n1, n2) */ n1.a, n2.a from n1 full outer join n2 on n1.a <=> n2.a").Sort().Check(
+			testkit.Rows("1 1", "2 <nil>", "<nil> 4", "<nil> <nil>"))
+		tk.MustQuery("show warnings").Check(testkit.Rows(
+			"Warning 1815 The NO_HASH_JOIN hint does not apply to a join that merge join cannot execute"))
+		tk.MustExec("set tidb_enable_full_outer_join = default")
 	})
 }
 
