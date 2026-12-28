@@ -2632,17 +2632,17 @@ fn test_materialized_view_refresh_complete_uses_definition_session_semantics() {
                 session.current_resource_group(),
                 session.active_resource_group()
             ));
-            let captured = session.encode_session_states().expect("the refresh session's states");
+            let captured = session.encode_states().expect("the refresh session's states");
             seen.push(captured.resource_group_name.clone());
             let mut worker = worker.lock().unwrap();
             let mut states = tidb_sessionstates::SessionStates {
-                status: worker.encode_session_states().unwrap().status,
+                status: worker.encode_states().unwrap().status,
                 ..Default::default()
             };
             for name in ["sql_mode", "time_zone", "div_precision_increment"] {
                 states.system_vars.insert(name.to_owned(), captured.system_vars.get(name).cloned().expect(name));
             }
-            worker.decode_session_states(&serde_json::to_string(&states).unwrap()).unwrap();
+            worker.execute_set_session_states(&serde_json::to_string(&states).unwrap()).unwrap();
             seen.push(answer(&mut worker, "select @@div_precision_increment, 1 / 7, cast(0 as unsigned) - 1"));
             seen.push(answer(&mut worker, "select unix_timestamp('2020-01-01 00:00:00')"));
         }

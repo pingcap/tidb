@@ -20,7 +20,7 @@ use crate::{DriverError, StmtOutput};
 /// Go `SimpleExec`.
 pub trait SimpleExec: crate::admin::AdminExec {
     /// Go `sessionctx.Context.DecodeStates`.
-    fn decode_session_states(&mut self, text: &str) -> Result<(), DriverError>;
+    fn execute_set_session_states(&mut self, text: &str) -> Result<(), DriverError>;
     /// Go `executeAlterInstance`: `util.LoadTLSCertificates` and the
     /// server's TLS config swap.
     fn reload_tls(&mut self, no_rollback_on_error: bool) -> Result<(), DriverError>;
@@ -115,7 +115,7 @@ pub trait SimpleExec: crate::admin::AdminExec {
                 }
                 tidb_ast::SessionStmt::SetSessionStates(set) => {
                     self.session_vars_mut().in_set_session_states_stmt = true;
-                    self.decode_session_states(&set.session_states)?;
+                    self.execute_set_session_states(&set.session_states)?;
                     Ok(Some(StmtOutput::Affected(0)))
                 }
                 tidb_ast::SessionStmt::SetResourceGroup(resource_group) => {

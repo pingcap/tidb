@@ -318,6 +318,7 @@ fn test_import_csv_interpretation() {
             Ok(ctrl) => {
                 let convertor =
                     CharsetConvertor::new(ctrl.plan.charset.as_deref().unwrap(), "�").unwrap();
+                use tidb_lightning_mydump::Parser as _;
                 let mut parser = CsvParser::from_bytes(
                     &ctrl.generate_csv_config(),
                     capture["source"].as_str().unwrap().as_bytes().to_vec(),
@@ -328,12 +329,15 @@ fn test_import_csv_interpretation() {
                 loop {
                     match parser.read_row() {
                         Err(error) => break error.to_string(),
-                        Ok(row) => rows.push(
-                            row.into_iter()
+                        Ok(()) => rows.push(
+                            parser
+                                .last_row()
+                                .row
+                                .iter()
                                 .map(|datum| match datum {
                                     tidb_datatype::Datum::Null => None,
-                                    tidb_datatype::Datum::Bytes(bytes) => {
-                                        Some(String::from_utf8(bytes).unwrap())
+                                    tidb_datatype::Datum::String(text) => {
+                                        Some(String::from_utf8(text.bytes().to_vec()).unwrap())
                                     }
                                     other => panic!("CSV field {other:?}"),
                                 })
@@ -543,7 +547,9 @@ fn parquet_times_are_read_in_the_plans_location() {
         };
         let first_row = |location: &str| {
             let plan = Plan { format: "parquet".to_owned(), location_id: location.to_owned(), ..Plan::default() };
-            let mut parser = new_load_data_parser(&ctx, &plan, &Default::default(), &store, &meta).unwrap();
+            // A Parquet parser opens the file itself.
+            let info = LoadDataReaderInfo { opener: Box::new(|_| unreachable!()), remote: Some(&meta) };
+            let mut parser = new_load_data_parser(&ctx, &plan, &Default::default(), Some(&store), info).unwrap();
             parser.read_row().unwrap();
             let tidb_datatype::Datum::Time(time) = &parser.last_row().row[0] else { panic!("a timestamp column") };
             time.to_string()

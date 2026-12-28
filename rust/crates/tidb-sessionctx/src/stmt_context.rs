@@ -4737,6 +4737,11 @@ impl StmtContext {
     #[must_use]
     pub fn with_statement_class(mut self, class: StatementClass) -> Self {
         self.statement_class = class;
+        if class == StatementClass::LoadData {
+            // Only the INSERT, UPDATE and DELETE arms take the level of the
+            // SQL mode; every other statement warns.
+            self.division_by_zero = ErrorLevel::Warn;
+        }
         self
     }
 

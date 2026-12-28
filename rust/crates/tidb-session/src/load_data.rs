@@ -24,8 +24,8 @@
 //! whose dispatch arm reads the file through it.
 
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
-use tidb_ast::{LoadDataOnDuplicate, LoadDataStmt, Stmt};
-use tidb_executor::load_data::{LoadDataExec, LoadDataReaderBuilder, LoadDataSource};
+use tidb_ast::{LoadDataStmt, Stmt};
+use tidb_executor::load_data::{LoadDataExec, LoadDataReaderBuilder, LoadDataWorker};
 
 use crate::{DriverError, StmtOutput};
 
@@ -35,7 +35,7 @@ impl LoadDataExec for crate::Session {
     fn prepare_load_data(
         &mut self,
         load: &LoadDataStmt,
-    ) -> Result<tidb_executor::load_data::PreparedLoadData, DriverError> {
+    ) -> Result<LoadDataWorker, DriverError> {
         // Go `Compile`'s preprocessor refuses a read-only target
         // (bf712cf67f6) before `buildLoadData` checks the input.
         let statement = Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::LoadData(Box::new(load.clone()))));
@@ -92,13 +92,13 @@ impl crate::Session {
         // load (the parse kept the previous statement's warnings in case it
         // refused).
         self.warnings.clear();
-        let prepared = self.prepare_load_data(load);
-        if let Err(error) = &prepared {
+        let worker = self.prepare_load_data(load);
+        if let Err(error) = &worker {
             self.local_infile_accepted = false;
             let reported = error.clone().to_mysql_error();
             self.record_parse_failure_coded(reported.code, reported.message, reported.identity);
         }
-        prepared.map(|_| ())
+        worker.map(drop)
     }
 
     /// Go `SetValue(LoadDataReaderBuilderKey, readerBuilder)`: what the
@@ -123,28 +123,16 @@ impl crate::Session {
         let builder = self.load_data_reader_builder.as_ref().and_then(std::sync::Weak::upgrade);
         // Go `handleLoadData` refuses a LOCAL load the connection did not
         // accept before anything else runs.
-        let not_allowed = || {
-            DriverError::from(
-                (&tidb_server_err::ERR_NOT_ALLOWED_COMMAND).gen_with_stack(
-                    "The used command is not allowed with this MySQL version".to_owned(),
-                ),
-            )
-        };
         if load.local && (!self.local_infile_accepted || builder.is_none()) {
-            return Err(not_allowed());
+            return Err(DriverError::from(tidb_server_err::ERR_NOT_ALLOWED_COMMAND.gen_with_stack(
+                "The used command is not allowed with this MySQL version".to_owned(),
+            )));
         }
-        let prepared = self.prepare_load_data(load)?;
+        let mut worker = self.prepare_load_data(load)?;
         self.end_compile();
-        // Go `LoadDataExec.Next`'s `loadRemote`.
-        let controller = if load.local {
-            None
-        } else {
-            Some(self.with_catalog_mut(|catalog| tidb_executor::load_data::load_remote(&prepared, catalog))?)
-        };
-        let env = self.load_data_env();
-        let restrictive = env.strict_sql_mode && load.on_duplicate != LoadDataOnDuplicate::Ignore;
+        // Go `setNonRestrictiveFlags`.
         let ctx = self
-            .statement_context_ignoring(true, !restrictive)
+            .statement_context_ignoring(true, !worker.restrictive())
             .with_statement_priority(tidb_executor::stmt_ctx_build::statement_priority(stmt))
             .with_statement_class(tidb_sessionctx::StatementClass::LoadData);
         // Go `LoadDataWorker.checkAndInsertOneBatch`: LOW_PRIORITY lowers both
@@ -152,25 +140,9 @@ impl crate::Session {
         if ctx.statement_priority() == tidb_ast::StatementPriority::Low {
             self.statement_kv_context.update(|context| context.txn_priority = Some(tidb_kv::Priority::Low));
         }
-        let current_db = self.vars.current_db.clone();
-        let result = self.with_staged_catalog(|catalog| {
-            let source = match (&controller, &builder) {
-                (Some(controller), _) => LoadDataSource::Remote(controller),
-                (None, Some(builder)) => LoadDataSource::Client(&**builder),
-                (None, None) => return Err(not_allowed()),
-            };
-            tidb_executor::load_data::run_load_data(
-                &prepared,
-                source,
-                catalog,
-                &current_db,
-                &ctx,
-                &env,
-            )
-        });
-        if let Some(controller) = &controller {
-            controller.close();
-        } else if let Err(error) = &result {
+        let result = self.with_staged_catalog(|catalog| worker.next(builder.as_deref(), catalog, &ctx));
+        worker.close();
+        if let (true, Err(error)) = (load.local, &result) {
             self.logger().error("load local data failed", &[tidb_logutil::zap_error(error.error_string())]);
         }
         self.drain_eval_warnings(&ctx);
@@ -178,7 +150,7 @@ impl crate::Session {
             .published_last_insert_id()
             .unwrap_or_else(|| ctx.given_insert_id());
         self.publish_statement_info(&ctx);
-        let (affected, _) = result?;
-        Ok(StmtOutput::Affected(affected))
+        result?;
+        Ok(StmtOutput::Affected(ctx.affected_rows()))
     }
 }

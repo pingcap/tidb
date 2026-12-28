@@ -8,7 +8,7 @@ use tidb_gocontext::Context;
 use tidb_objstore::storeapi::Storage;
 
 use crate::region::{allocate_engine_ids, split_large_csv, DataDivideConfig, TableRegion};
-use crate::{CsvConfig, CsvParser, FileInfo, MDTableMeta, SourceFileMeta, SourceType};
+use crate::{CsvConfig, CsvParser, Parser, FileInfo, MDTableMeta, SourceFileMeta, SourceType};
 
 /// Go `NewDataDivideConfig` with a zero `config.App` and Mydumper defaults.
 fn divide_config(store: Arc<dyn Storage>, columns: usize, csv: CsvConfig, max_region_size: i64) -> DataDivideConfig {
@@ -263,8 +263,8 @@ fn parsers_stream_across_blocks() {
     let config = CsvConfig { fields_terminated_by: b",".to_vec(), fields_enclosed_by: b"\"".to_vec(), ..CsvConfig::default() };
     let mut parser = CsvParser::new(&config, Box::new(std::io::Cursor::new(csv_data)), 7, false, None).unwrap();
     let mut rows = 0;
-    while let Ok(row) = parser.read_row() {
-        assert_eq!(row.len(), 3);
+    while parser.read_row().is_ok() {
+        assert_eq!(parser.last_row().row.len(), 3);
         rows += 1;
     }
     assert_eq!(rows, 500);

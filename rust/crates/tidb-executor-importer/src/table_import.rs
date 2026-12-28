@@ -913,7 +913,16 @@ impl LoadDataController {
     pub fn get_parser(&self, ctx: &Context, chunk: &Chunk) -> Result<Box<dyn Parser + Send>, String> {
         let store = self.data_store.clone().ok_or_else(|| "the import has no data store".to_owned())?;
         let file_meta = chunk.to_source_file_meta();
-        let mut parser = super::new_load_data_parser(ctx, &self.plan, &self.generate_csv_config(), &store, &file_meta)?;
+        let info = super::LoadDataReaderInfo {
+            opener: Box::new(|ctx| {
+                let cfg = tidb_objstore::compressedio::DecompressConfig { zstd_decode_concurrency: 1 };
+                tidb_lightning_mydump::open_reader(ctx, &file_meta, &store, cfg).map_err(super::plain_error)
+            }),
+            remote: Some(&file_meta),
+        };
+        let mut parser =
+            super::new_load_data_parser(ctx, &self.plan, &self.generate_csv_config(), Some(&store), info)
+                .map_err(|e| e.error_string())?;
         if chunk.offset == 0 {
             super::handle_skip_n_rows(parser.as_mut(), self.plan.ignore_lines).map_err(|e| e.to_string())?;
             parser.set_row_id(chunk.prev_row_id_max);

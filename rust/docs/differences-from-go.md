@@ -62,6 +62,10 @@ Rules for performance work:
   integer primary key fails with 1105 "runtime error: invalid memory address or nil pointer
   dereference": `checkIndexLookUpPushDownSupported` reads the index of a table path. Rust
   plans the table scan.
+- `LOAD DATA` with `_tidb_rowid` in its field list (`tidb_opt_write_row_id = 1`), `SET b = DEFAULT`
+  or `SET x = 1 IN (SELECT ...)` fails with 1105 "runtime error: invalid memory address or nil
+  pointer dereference". Rust loads the row IDs, and answers the two SET forms with an error of
+  their own.
 - `WHERE _tidb_rowid = '1'` (or `= 1.0`) finds no row: `tryPointGetPlan` reads the integer
   field of a constant that is no integer, which is 0. On a table with a clustered primary
   key `_tidb_rowid` is no column, but Go plans a point read of it, and `SELECT _tidb_rowid`

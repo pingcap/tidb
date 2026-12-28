@@ -432,7 +432,7 @@ impl<'a> InsertValues<'a> {
     }
 
     /// Go `InsertValues.getColDefaultValue`.
-    fn get_col_default_value(&mut self, offset: usize) -> Result<Datum, DriverError> {
+    pub(crate) fn get_col_default_value(&mut self, offset: usize) -> Result<Datum, DriverError> {
         if let Some(Some(value)) = self.col_default_vals.get(offset) {
             return Ok(value.clone());
         }

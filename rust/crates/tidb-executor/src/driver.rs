@@ -20,8 +20,7 @@
 //! [LIMIT ...]` over a single in-memory [`SessionExtendedInfoSchema`] table or the implicit dual
 //! row. It parses via `tidb-parser`, resolves `FROM` against the catalog,
 //! rewrites fields/predicates/by-items through
-//! [`tidb_expr::column_resolver::rewrite_expr_resolved`] (columns bound by the
-//! [`TableResolver`]), and wires `MemTableSource|TableDual ->
+//! [`tidb_expr::column_resolver::rewrite_expr_resolved`], and wires `MemTableSource|TableDual ->
 //! [Selection] -> [Sort] -> Projection -> [Limit]`.
 //!
 //! Storage-backed reads use [`TableScanExec`] and [`crate::remote_scan`];
@@ -35,7 +34,6 @@ use tidb_table::tables::TableHandle;
 use tidb_ast::{QueryStmt, Stmt};
 use tidb_datatype::{Datum, FieldType};
 use tidb_expr::expression::Expression;
-use tidb_expr::column_resolver::ColumnResolver;
 
 
 use tidb_planner::point_get_plan;
@@ -47,8 +45,6 @@ mod planner_mview_tests;
 mod casetest_mview_tests;
 #[cfg(test)]
 mod catalog_statistics_tests;
-mod table_resolver;
-pub(crate) use table_resolver::TableResolver;
 pub mod batch_dml;
 pub(crate) mod dml;
 #[cfg(any(test, feature = "test-util"))]

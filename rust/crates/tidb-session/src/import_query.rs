@@ -143,7 +143,7 @@ impl Session {
     /// Go `storeQueryStates`: the states of the submitting session for the
     /// worker.
     fn store_query_states(&self) -> Result<tidb_sessionstates::SessionStates, DriverError> {
-        let mut states = self.encode_session_states()?;
+        let mut states = self.encode_states()?;
         let timestamp = self.vars.get_system("timestamp").map_err(crate::variables::var_error)?;
         states.system_vars.insert("timestamp".to_owned(), timestamp);
         Ok(states)

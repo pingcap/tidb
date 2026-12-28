@@ -60,12 +60,61 @@ pub fn new_reader<'a, R: Read + Send + 'a>(
     r: R,
 ) -> Result<Option<Box<dyn Read + Send + 'a>>> {
     Ok(match compress_type {
-        // Go's gzip.Reader reads concatenated members.
-        CompressType::Gzip => Some(Box::new(flate2::read::MultiGzDecoder::new(r))),
-        CompressType::Snappy => Some(Box::new(snap::read::FrameDecoder::new(r))),
-        CompressType::Zstd => Some(Box::new(zstd::stream::read::Decoder::new(r).map_err(Error::from)?)),
+        CompressType::Gzip => Some(Box::new(new_gzip_reader(r)?)),
+        CompressType::Snappy => Some(Box::new(GoErrors { r: snap::read::FrameDecoder::new(r), text: snappy_error })),
+        CompressType::Zstd => {
+            let r = zstd::stream::read::Decoder::new(r).map_err(Error::from)?;
+            Some(Box::new(GoErrors { r, text: zstd_error }))
+        }
         CompressType::NoCompression => None,
     })
+}
+
+/// Go `gzip.NewReader`, which reads the header, so a file that is not gzip
+/// fails here. The reader goes on over concatenated members.
+fn new_gzip_reader<R: Read>(r: R) -> Result<impl Read> {
+    let mut r = io::BufReader::new(r);
+    if io::BufRead::fill_buf(&mut r)?.is_empty() {
+        return Err(Error::other("EOF"));
+    }
+    let mut r = flate2::bufread::MultiGzDecoder::new(r);
+    if r.header().is_none() {
+        if let Err(error) = r.read(&mut [0]) {
+            return Err(match error.kind() {
+                io::ErrorKind::UnexpectedEof => Error::other("unexpected EOF"),
+                io::ErrorKind::InvalidInput => Error::other("gzip: invalid header"),
+                _ => error.into(),
+            });
+        }
+    }
+    Ok(r)
+}
+
+/// A decompressor whose own errors read as those of Go's decompressor.
+struct GoErrors<R> {
+    r: R,
+    text: fn(&io::Error) -> Option<&'static str>,
+}
+
+impl<R: Read> Read for GoErrors<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.r.read(buf).map_err(|error| match (self.text)(&error) {
+            Some(text) => io::Error::other(text),
+            None => error,
+        })
+    }
+}
+
+fn snappy_error(error: &io::Error) -> Option<&'static str> {
+    Some(match error.get_ref()?.downcast_ref::<snap::Error>()? {
+        snap::Error::Checksum { .. } => "s2: corrupt input, crc mismatch",
+        snap::Error::UnsupportedChunkType { .. } => "s2: unsupported input",
+        _ => "s2: corrupt input",
+    })
+}
+
+fn zstd_error(error: &io::Error) -> Option<&'static str> {
+    (error.to_string() == "Unknown frame descriptor").then_some("invalid input: magic number mismatch")
 }
 
 /// Go `Writer`: a compressing writer that can flush and close.
