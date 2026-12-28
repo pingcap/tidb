@@ -5209,9 +5209,14 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 		if err != nil {
 			return nil, err
 		}
-		needsFilePriv = objstore.IsLocal(u) || importuri.UsesCredentialsFile(u, ld.Options)
+		isLocal := objstore.IsLocal(u)
+		needsFilePriv = isLocal || importuri.UsesCredentialsFile(u, ld.Options)
 		if semv1.IsEnabled() && needsFilePriv {
-			return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO from server disk")
+			feature := "IMPORT INTO with credentials-file"
+			if isLocal {
+				feature = "IMPORT INTO from server disk"
+			}
+			return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs(feature)
 		}
 		// A NextGen cluster might be shared by multiple tenants that use the
 		// same AWS role. The external ID restricts access to the intended tenant.

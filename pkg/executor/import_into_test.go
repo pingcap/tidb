@@ -145,7 +145,9 @@ func TestImportCredentialsFilePrivilege(t *testing.T) {
 	// Compile only, so accepted statements never open a file or connect to storage.
 	compile := func(sql string) error {
 		node, err := parser.New().ParseOneStmt(sql, "", "")
-		require.NoError(t, err)
+		if err != nil {
+			return err
+		}
 		compiler := executor.Compiler{Ctx: tk.Session()}
 		_, err = compiler.Compile(context.Background(), node)
 		return err
@@ -163,6 +165,12 @@ func TestImportCredentialsFilePrivilege(t *testing.T) {
 	require.NoError(t, compile("IMPORT INTO test.t FROM 'gs://bucket/data.csv?credentials-file=' WITH cloud_storage_uri='gcs://sort'"))
 	require.NoError(t, compile("IMPORT INTO test.t FROM 's3://bucket/data.csv?credentials-file=ignored'"))
 
+	grantFile := func(t *testing.T) {
+		t.Helper()
+		admin := testkit.NewTestKitWithSession(t, store, admin.Session())
+		admin.MustExec("grant file on *.* to 'loader'@'localhost'")
+		t.Cleanup(func() { admin.MustExec("revoke file on *.* from 'loader'@'localhost'") })
+	}
 	for _, mode := range []string{"disabled", "v2"} {
 		t.Run(mode, func(t *testing.T) {
 			if mode == "v2" {
@@ -179,20 +187,21 @@ func TestImportCredentialsFilePrivilege(t *testing.T) {
 				require.ErrorContains(t, err, "FILE")
 				require.NotContains(t, err.Error(), "private-credentials.json")
 			}
-			admin.MustExec("grant file on *.* to 'loader'@'localhost'")
-			t.Cleanup(func() { admin.MustExec("revoke file on *.* from 'loader'@'localhost'") })
+			grantFile(t)
 			for _, sql := range statements {
 				require.NoError(t, compile(sql), sql)
 			}
 		})
 	}
 	t.Run("v1", func(t *testing.T) {
-		admin.MustExec("grant file on *.* to 'loader'@'localhost'")
+		grantFile(t)
 		semv1.Enable()
 		t.Cleanup(semv1.Disable)
+		require.ErrorContains(t, compile("IMPORT INTO test.t FROM '/file.csv'"), "IMPORT INTO from server disk")
 		for _, sql := range statements {
 			err := compile(sql)
 			require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem, sql)
+			require.ErrorContains(t, err, "with credentials-file", sql)
 			require.NotContains(t, err.Error(), "private-credentials.json")
 		}
 	})
