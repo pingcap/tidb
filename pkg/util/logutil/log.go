@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/util/tracing"
 	"github.com/tikv/client-go/v2/tikv"
+	clienttrace "github.com/tikv/client-go/v2/trace"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"golang.org/x/net/http/httpproxy"
@@ -399,6 +400,9 @@ const TraceEventKey = "event"
 
 // Event records event in current tracing span.
 func Event(ctx context.Context, event string) {
+	if !clienttrace.MayHaveOpenTracingSpan() {
+		return
+	}
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
 		span.LogFields(tlog.String(TraceEventKey, event))
 	}
@@ -406,6 +410,9 @@ func Event(ctx context.Context, event string) {
 
 // Eventf records event in current tracing span with format support.
 func Eventf(ctx context.Context, format string, args ...any) {
+	if !clienttrace.MayHaveOpenTracingSpan() {
+		return
+	}
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
 		span.LogFields(tlog.String(TraceEventKey, fmt.Sprintf(format, args...)))
 	}
@@ -413,6 +420,9 @@ func Eventf(ctx context.Context, format string, args ...any) {
 
 // SetTag sets tag kv-pair in current tracing span
 func SetTag(ctx context.Context, key string, value any) {
+	if !clienttrace.MayHaveOpenTracingSpan() {
+		return
+	}
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
 		span.SetTag(key, value)
 	}

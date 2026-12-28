@@ -71,6 +71,9 @@ func noopSpan() opentracing.Span {
 
 // SpanFromContext returns the span obtained from the context or, if none is found, a new one started through tracer.
 func SpanFromContext(ctx context.Context) (sp opentracing.Span) {
+	if !clienttrace.MayHaveOpenTracingSpan() {
+		return noopSpan()
+	}
 	if sp = opentracing.SpanFromContext(ctx); sp == nil {
 		return noopSpan()
 	}
@@ -80,6 +83,9 @@ func SpanFromContext(ctx context.Context) (sp opentracing.Span) {
 // ChildSpanFromContxt return a non-nil span. If span can be got from ctx, then returned span is
 // a child of such span. Otherwise, returned span is a noop span.
 func ChildSpanFromContxt(ctx context.Context, opName string) (opentracing.Span, context.Context) {
+	if !clienttrace.MayHaveOpenTracingSpan() {
+		return noopSpan(), ctx
+	}
 	if sp := opentracing.SpanFromContext(ctx); sp != nil {
 		if _, ok := sp.Tracer().(opentracing.NoopTracer); !ok {
 			child := opentracing.StartSpan(opName, opentracing.ChildOf(sp.Context()))
@@ -138,8 +144,10 @@ func ExtractTraceID(ctx context.Context) []byte {
 func StartRegion(ctx context.Context, regionType string) Region {
 	r := trace.StartRegion(ctx, regionType)
 	var span1 opentracing.Span
-	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
-		span1 = span.Tracer().StartSpan(regionType, opentracing.ChildOf(span.Context()))
+	if clienttrace.MayHaveOpenTracingSpan() {
+		if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
+			span1 = span.Tracer().StartSpan(regionType, opentracing.ChildOf(span.Context()))
+		}
 	}
 	ret := Region{
 		Region: r,

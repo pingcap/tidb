@@ -43,6 +43,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/replayer"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
+	clienttrace "github.com/tikv/client-go/v2/trace"
 	"github.com/tikv/client-go/v2/util"
 	"go.uber.org/zap"
 	"sourcegraph.com/sourcegraph/appdash"
@@ -96,6 +97,8 @@ func (e *TraceExec) Next(ctx context.Context, req *chunk.Chunk) error {
 }
 
 func (e *TraceExec) nextTraceLog(ctx context.Context, se sqlexec.SQLExecutor, req *chunk.Chunk) error {
+	clienttrace.IncActiveOpenTracingSpans()
+	defer clienttrace.DecActiveOpenTracingSpans()
 	recorder := basictracer.NewInMemoryRecorder()
 	tracer := basictracer.New(recorder)
 	span := tracer.StartSpan("trace")
@@ -110,6 +113,8 @@ func (e *TraceExec) nextTraceLog(ctx context.Context, se sqlexec.SQLExecutor, re
 }
 
 func (e *TraceExec) nextRowJSON(ctx context.Context, se sqlexec.SQLExecutor, req *chunk.Chunk) error {
+	clienttrace.IncActiveOpenTracingSpans()
+	defer clienttrace.DecActiveOpenTracingSpans()
 	store := appdash.NewMemoryStore()
 	tracer := traceImpl.NewTracer(store)
 	span := tracer.StartSpan("trace")

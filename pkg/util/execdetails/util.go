@@ -26,20 +26,49 @@ import (
 	"github.com/tikv/client-go/v2/util"
 )
 
+type initializedExecDetailsCtx struct {
+	context.Context
+	execDetails util.ExecDetails
+	ruDetails   util.RUDetails
+	stmtDetails StmtExecDetails
+}
+
+func (c *initializedExecDetailsCtx) Value(key any) any {
+	switch key {
+	case StmtExecDetailKey:
+		return &c.stmtDetails
+	case util.ExecDetailsKey:
+		return &c.execDetails
+	case util.RUDetailsCtxKey:
+		return &c.ruDetails
+	}
+	return c.Context.Value(key)
+}
+
 // ContextWithInitializedExecDetails returns a context with initialized stmt execution, execution and resource usage details.
 func ContextWithInitializedExecDetails(ctx context.Context) context.Context {
-	stmtDetails := &StmtExecDetails{}
-	stmtDetails.ensureRUV2Metrics()
-	ctx = context.WithValue(ctx, util.ExecDetailsKey, &util.ExecDetails{})
-	ctx = context.WithValue(ctx, util.RUDetailsCtxKey, util.NewRUDetails())
-	ctx = context.WithValue(ctx, StmtExecDetailKey, stmtDetails)
-	return ctx
+	c := &initializedExecDetailsCtx{
+		Context: ctx,
+	}
+	c.stmtDetails.ensureRUV2Metrics()
+	return c
 }
 
 // ContextWithMissingExecDetailsInitialized initializes any missing statement execution, execution,
 // and resource usage details in the context while preserving existing objects.
 func ContextWithMissingExecDetailsInitialized(ctx context.Context) context.Context {
 	stmtDetails, _ := ctx.Value(StmtExecDetailKey).(*StmtExecDetails)
+	if stmtDetails == nil && ctx.Value(util.ExecDetailsKey) == nil && ctx.Value(util.RUDetailsCtxKey) == nil {
+		c := &initializedExecDetailsCtx{
+			Context: ctx,
+		}
+		if inheritedRUV2Metrics, _ := ctx.Value(RUV2MetricsCtxKey).(*RUV2Metrics); inheritedRUV2Metrics != nil {
+			c.stmtDetails.setRUV2Metrics(inheritedRUV2Metrics)
+		} else {
+			c.stmtDetails.ensureRUV2Metrics()
+		}
+		return c
+	}
 	if ctx.Value(util.ExecDetailsKey) == nil {
 		ctx = context.WithValue(ctx, util.ExecDetailsKey, &util.ExecDetails{})
 	}
@@ -66,7 +95,7 @@ func ContextWithMissingExecDetailsInitialized(ctx context.Context) context.Conte
 // ContextWithInheritedRUV2Details reuses statement-level RUDetails and RUv2 metrics
 // from source when ctx does not already carry them.
 func ContextWithInheritedRUV2Details(ctx, source context.Context) context.Context {
-	if source == nil {
+	if source == nil || ctx == source {
 		return ctx
 	}
 	if ctx.Value(util.RUDetailsCtxKey) == nil {
