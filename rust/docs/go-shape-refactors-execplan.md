@@ -339,7 +339,7 @@ AST equality) disappears with E3.
   - One `execute_stmt` in `executeStmtImpl` order; the node's `run_statement`
     keeps connection-level work only.
   - The four inlined `GetPlanFromPlanCache` step-3 sites become one call.
-- [ ] E4 One `planner.Optimize` entry. Today: `optimize_query`, `optimize_dml`, and one each for INSERT, SHOW, the other statements, IMPORT's query and ADMIN SHOW DDL JOBS, all over one `PlanState`.
+- [ ] E4 One `planner.Optimize` entry. Today: `optimize_query`, `optimize_dml`, `insert_plan` and `optimize_stmt` (SHOW, IMPORT's query, ADMIN SHOW DDL JOBS), all over one `PlanState`; joining them waits for the one `Compile` (E3).
 - [ ] E5 Statement `context.Context` (with R3): the StmtCtx owns a cancel
   context; `Executor::open/next` take it; port Go's `ctx.Err()` sites and
   cancel-mid-statement tests.

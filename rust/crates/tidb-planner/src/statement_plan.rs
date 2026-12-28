@@ -31,8 +31,11 @@ use crate::catalog_ctx::statement_catalog;
 use crate::optimize::{
     BuilderParts, DiscardedSubquery, PlanState, ScalarSubqueryPlan, driver_error_to_plan, subquery_output_width,
 };
+use crate::common_plans::Plan;
 use crate::plan_builder::PlanBuilder;
+use crate::plan_builder::visit_info::VisitInfo;
 use tidb_infoschema::table_source::TableSource as _;
+use tidb_planner_core_base::PlanError;
 use tidb_planner_core_rule::flags;
 
 /// The plan Go's PREPARE builds of a query (`GeneratePlanCacheStmtWithAST`'s
@@ -48,7 +51,7 @@ pub fn prepared_query_plan(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<LogicalPlan, tidb_planner_core_base::PlanError> {
+) -> Result<LogicalPlan, PlanError> {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, current_database, ctx);
     crate::optimize::build_logical_plan(&parts, query, None).map(|(plan, ..)| plan)
@@ -71,6 +74,39 @@ pub fn optimize_query_stmt(
     Ok((physical, state.into_scalar_subqueries()))
 }
 
+impl BuilderParts<'_> {
+    /// Go `planner.optimize`'s one round for a statement whose plan may be no
+    /// logical plan: `builder.Build`, then `DoOptimize` for a logical one; the
+    /// plan and its visit infos.
+    fn optimize_stmt(
+        &self,
+        build: impl FnOnce(&mut PlanBuilder<'_, tidb_infoschema::PlannerCatalog>) -> Result<Plan, PlanError>,
+    ) -> Result<(Plan, Vec<VisitInfo>), PlanError> {
+        let (plan, opt_flag, visits) = timed_build(self.ctx, || {
+            self.build(None, |builder| {
+                let plan = build(builder)?;
+                Ok((plan, builder.get_opt_flag(), std::mem::take(&mut builder.visit_info)))
+            })
+        })?;
+        let plan = match plan {
+            Plan::Logical(logical) => Plan::Physical(self.do_optimize(logical, opt_flag)?.1),
+            plan => plan,
+        };
+        Ok((plan, visits))
+    }
+
+    /// [`Self::optimize_stmt`] for a build that answers a logical plan.
+    fn optimize_logical(
+        &self,
+        build: impl FnOnce(&mut PlanBuilder<'_, tidb_infoschema::PlannerCatalog>) -> Result<LogicalPlan, PlanError>,
+    ) -> Result<PhysicalPlan, PlanError> {
+        let (Plan::Physical(physical), _) = self.optimize_stmt(|builder| build(builder).map(Plan::Logical))? else {
+            unreachable!("DoOptimize answers a physical plan");
+        };
+        Ok(physical)
+    }
+}
+
 /// Go `planner.Optimize` for a `ShowStmt`: `PlanBuilder.Build`'s
 /// `buildShow` over the preprocessed statement, then the logical and
 /// physical optimization every plan goes through.
@@ -82,22 +118,14 @@ pub fn physical_show_plan(
     ctx: &StmtContext,
 ) -> Result<
     (
-        crate::common_plans::Plan,
-        Vec<crate::plan_builder::visit_info::VisitInfo>,
+        Plan,
+        Vec<VisitInfo>,
     ),
-    tidb_planner_core_base::PlanError,
+    PlanError,
 > {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, current_database, ctx);
-    let (plan, opt_flag, visits) = parts.build(None, |builder| {
-        let plan = builder.build_show(show)?;
-        Ok((plan, builder.get_opt_flag(), builder.visit_info.clone()))
-    })?;
-    let crate::common_plans::Plan::Logical(plan) = plan else {
-        return Ok((plan, visits));
-    };
-    parts.do_optimize(plan, opt_flag).map(|(_, physical, _)| physical)
-        .map(|physical| (crate::common_plans::Plan::Physical(physical), visits))
+    parts.optimize_stmt(|builder| builder.build_show(show))
 }
 
 /// Go `buildLogicalPlan`'s `RewritePhaseInfo`: reset before `builder.Build`,
@@ -120,15 +148,15 @@ pub fn set_plan(
 ) -> Result<
     (
         crate::common_plans::Set,
-        Vec<crate::plan_builder::visit_info::VisitInfo>,
+        Vec<VisitInfo>,
     ),
-    tidb_planner_core_base::PlanError,
+    PlanError,
 > {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, current_database, ctx);
     timed_build(ctx, || {
         parts.build(None, |builder| {
-            let crate::common_plans::Plan::Set(plan) = builder.build_set(set)? else {
+            let Plan::Set(plan) = builder.build_set(set)? else {
                 unreachable!("buildSet answers a Set plan");
             };
             Ok((plan, builder.visit_info.clone()))
@@ -144,7 +172,7 @@ pub fn rewrite_ast_expr_with_plan_ctx(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<tidb_expr::expression::Expression, tidb_planner_core_base::PlanError> {
+) -> Result<tidb_expr::expression::Expression, PlanError> {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, current_database, ctx);
     parts.build(None, |builder| builder.rewrite_ast_expr_with_plan_ctx(expr))
@@ -161,10 +189,10 @@ pub fn statement_plan(
     session_ctx: &dyn crate::plan_builder::stmt_build::SessionPlanContext,
 ) -> Result<
     (
-        crate::common_plans::Plan,
-        Vec<crate::plan_builder::visit_info::VisitInfo>,
+        Plan,
+        Vec<VisitInfo>,
     ),
-    tidb_planner_core_base::PlanError,
+    PlanError,
 > {
     let state = PlanState::default();
     let parts = BuilderParts { session_ctx: Some(session_ctx), ..state.parts(hooks, catalog, current_database, ctx) };
@@ -174,13 +202,13 @@ pub fn statement_plan(
             Ok((plan, builder.visit_info.clone(), builder.get_opt_flag()))
         })
     })?;
-    if let crate::common_plans::Plan::ImportInto(import) = &mut plan {
+    if let Plan::ImportInto(import) = &mut plan {
         if let Some(select) = import.select_plan.take() {
-            let crate::common_plans::Plan::Logical(logical) = *select else {
+            let Plan::Logical(logical) = *select else {
                 unreachable!("buildImportInto supplies a logical SELECT");
             };
             let (_, physical, _) = parts.do_optimize(logical, opt_flag)?;
-            import.select_plan = Some(Box::new(crate::common_plans::Plan::Physical(physical)));
+            import.select_plan = Some(Box::new(Plan::Physical(physical)));
         }
     }
     Ok((plan, visits))
@@ -196,15 +224,11 @@ pub fn import_query_plan(
     current_database: &str,
     ctx: &StmtContext,
     session_ctx: &dyn crate::plan_builder::stmt_build::SessionPlanContext,
-) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, tidb_planner_core_base::PlanError>
+) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, PlanError>
 {
     let state = PlanState::default();
     let parts = BuilderParts { session_ctx: Some(session_ctx), ..state.parts(hooks, catalog, current_database, ctx) };
-    let (logical, opt_flag) = parts.build(None, |builder| {
-        let logical = builder.build_query_stmt(query, false)?;
-        Ok((logical, builder.get_opt_flag()))
-    })?;
-    parts.do_optimize(logical, opt_flag).map(|(_, physical, _)| physical)
+    parts.optimize_logical(|builder| builder.build_query_stmt(query, false))
 }
 
 /// Go `planner.Optimize` for `ADMIN SHOW DDL JOBS [n] [WHERE ...]`:
@@ -216,14 +240,10 @@ pub fn physical_admin_show_ddl_jobs_plan(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<PhysicalPlan, tidb_planner_core_base::PlanError> {
+) -> Result<PhysicalPlan, PlanError> {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, current_database, ctx);
-    let (plan, opt_flag) = parts.build(None, |builder| {
-        let plan = builder.build_admin_show_ddl_jobs(job_number, where_clause)?;
-        Ok((plan, builder.get_opt_flag()))
-    })?;
-    parts.do_optimize(plan, opt_flag).map(|(_, physical, _)| physical)
+    parts.optimize_logical(|builder| builder.build_admin_show_ddl_jobs(job_number, where_clause))
 }
 
 /// Go `buildDDL`'s `*ast.CreateViewStmt` arm over this catalog: the body is
@@ -237,7 +257,7 @@ pub fn build_create_view(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<Vec<tidb_datatype::FieldType>, tidb_planner_core_base::PlanError> {
+) -> Result<Vec<tidb_datatype::FieldType>, PlanError> {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, current_database, ctx);
     parts.build(None, |builder| {
@@ -259,7 +279,7 @@ pub fn view_column_types(
     columns: &[String],
     catalog: &SessionExtendedInfoSchema,
     ctx: &StmtContext,
-) -> Result<Vec<Option<tidb_datatype::FieldType>>, tidb_planner_core_base::PlanError> {
+) -> Result<Vec<Option<tidb_datatype::FieldType>>, PlanError> {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, database, ctx);
     // Go builds the view on a system session, whose warnings stay there.
@@ -274,7 +294,7 @@ pub fn view_column_types(
             .find_view(database, view_name)
             .cloned()
             .ok_or_else(|| {
-                tidb_planner_core_base::PlanError::from(
+                PlanError::from(
                     tidb_infoschema::err_table_not_exists(database, &view_name),
                 )
             })?;
@@ -306,7 +326,7 @@ pub fn rewrite_statement_value(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<tidb_expr::expression::Expression, tidb_planner_core_base::PlanError> {
+) -> Result<tidb_expr::expression::Expression, PlanError> {
     PlanState::default().parts(hooks, catalog, current_database, ctx).build(None, |builder| {
         let mock_table_plan = builder.mock_table_plan_of(database, table);
         builder.rewrite_over_mock_table_plan(value, mock_table_plan)
@@ -319,11 +339,11 @@ pub fn rewrite_statement_value(
 pub fn refusal_after_source(
     hooks: &dyn crate::optimize::PlanningHooks,
     source: &tidb_ast::SelectStmt,
-    refusal: tidb_planner_core_base::PlanError,
+    refusal: PlanError,
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> tidb_planner_core_base::PlanError {
+) -> PlanError {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, current_database, ctx);
     // Go builds the read without a select list; a sequence has no column for
@@ -369,7 +389,7 @@ pub fn query_visit_info(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<Vec<crate::plan_builder::visit_info::VisitInfo>, DriverError> {
+) -> Result<Vec<VisitInfo>, DriverError> {
     crate::privilege_check::check_select_into(query)?;
     // Planning raises warnings (a folded cast, a hint); this pass plans the
     // statement a second time, so its warnings must not reach the statement's.
@@ -386,7 +406,7 @@ fn query_visit_info_inner(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<Vec<crate::plan_builder::visit_info::VisitInfo>, DriverError> {
+) -> Result<Vec<VisitInfo>, DriverError> {
     let source = statement_catalog(catalog, current_database, ctx);
     let plan_ids = PlanIdAllocator::new();
     let column_ids = ColumnIdAllocator::new();
@@ -441,19 +461,17 @@ pub fn insert_plan(
 ) -> Result<
     (
         PhysicalPlan,
-        Vec<crate::plan_builder::visit_info::VisitInfo>,
+        Vec<VisitInfo>,
         Vec<std::sync::Arc<ScalarSubqueryPlan>>,
         Vec<(String, tidb_model::TableMode)>,
     ),
-    tidb_planner_core_base::PlanError,
+    PlanError,
 > {
     let state = PlanState::default();
     let parts = BuilderParts { use_plan_cache, ..state.parts(hooks, catalog, current_database, ctx) };
     // Go `buildLogicalPlan`: `builder.Build` of an INSERT optimizes its source
     // too.
-    ctx.phase_durations().reset_rewrite_phase_info();
-    let begin_rewrite = std::time::Instant::now();
-    let (built, visits) = parts.build(None, |builder| {
+    let (built, visits) = timed_build(ctx, || parts.build(None, |builder| {
         let built = builder.build_insert(
             insert,
             |builder, logical, opt_flag| {
@@ -500,8 +518,7 @@ pub fn insert_plan(
             built,
             (std::mem::take(&mut builder.visit_info), std::mem::take(&mut builder.table_mode_check_tables)),
         ))
-    })?;
-    ctx.phase_durations().set_duration_rewrite(begin_rewrite.elapsed());
+    }))?;
     let (visits, table_mode_check_tables) = visits;
     parts.keep_scalar_subqueries();
     Ok((built, visits, state.into_scalar_subqueries(), table_mode_check_tables))
@@ -516,7 +533,7 @@ pub fn cached_insert_expressions(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<crate::plan_builder::insert::InsertExpressions, tidb_planner_core_base::PlanError> {
+) -> Result<crate::plan_builder::insert::InsertExpressions, PlanError> {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, current_database, ctx);
     parts.build(None, |builder| {
@@ -539,7 +556,7 @@ pub fn insert_target(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<crate::plan_builder::insert_values::InsertTarget, tidb_planner_core_base::PlanError> {
+) -> Result<crate::plan_builder::insert_values::InsertTarget, PlanError> {
     let source = statement_catalog(catalog, current_database, ctx);
     crate::plan_builder::insert_values::resolve_insert_target(&source, ctx, insert)
 }

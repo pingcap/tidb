@@ -880,10 +880,8 @@ fn physical_dml_source_plan(
     // `buildDelete` run the read plan's `DoOptimize` themselves), so its
     // `DurationRewrite` covers the read plan's optimization too, and the
     // non-logical `Update`/`Delete` never starts `optimize`'s total clock.
-    ctx.phase_durations().reset_rewrite_phase_info();
-    let begin_rewrite = std::time::Instant::now();
     // Go `buildUpdate` / `buildDelete` run inside `PlanBuilder.Build`.
-    let built = {
+    let built = crate::statement_plan::timed_build(ctx, || {
         parts.build(None, |builder| {
             let source = builder.source;
             builder.delete_targets = delete_targets;
@@ -977,8 +975,6 @@ fn physical_dml_source_plan(
                     },
                 )?;
             }
-            ctx.phase_durations()
-                .set_duration_rewrite(begin_rewrite.elapsed());
             Ok(DmlSourcePlan {
                 plan: physical,
                 update_expressions,
@@ -989,7 +985,7 @@ fn physical_dml_source_plan(
                 table_mode_check_tables: std::mem::take(&mut builder.table_mode_check_tables),
             })
         })
-    }?;
+    })?;
     parts.keep_scalar_subqueries();
     Ok(built)
 }
@@ -997,21 +993,21 @@ fn physical_dml_source_plan(
 /// What the shared DML-source build produces for the `Update`/`Delete` root.
 struct DmlSourcePlan {
     /// The optimized physical read.
-    pub plan: PhysicalPlan,
+    plan: PhysicalPlan,
     /// The statement's visit infos (Go `builder.GetVisitInfo()`): the read's,
     /// then the write's.
-    pub visit_info: Vec<crate::plan_builder::visit_info::VisitInfo>,
+    visit_info: Vec<crate::plan_builder::visit_info::VisitInfo>,
     /// The UPDATE assignments' expressions, resolved against the read.
-    pub update_expressions: Vec<Option<tidb_expr::expression::Expression>>,
+    update_expressions: Vec<Option<tidb_expr::expression::Expression>>,
     /// The allocated root base.
-    pub root: tidb_planner_core_operator_physicalop::BasePhysicalPlan,
+    root: tidb_planner_core_operator_physicalop::BasePhysicalPlan,
     /// Where the written tables sit in a row of the read.
-    pub tbl_col_pos_infos: Vec<WrittenTable>,
+    tbl_col_pos_infos: Vec<WrittenTable>,
     /// An UPDATE's assignments.
-    pub update_assigns: Vec<tidb_planner_core_operator_physicalop::UpdateAssign>,
+    update_assigns: Vec<tidb_planner_core_operator_physicalop::UpdateAssign>,
     /// Go `builder.GetTableModeCheckTables()`: the tables the read's views
     /// expanded to.
-    pub table_mode_check_tables: Vec<(String, tidb_model::TableMode)>,
+    table_mode_check_tables: Vec<(String, tidb_model::TableMode)>,
 }
 
 /// Go `buildOrderedList` for the fast point UPDATE (`tryUpdatePointPlan`): the
