@@ -417,7 +417,6 @@ pub(super) fn on_recover_table(
                 start_ts,
             );
             cancel_on_recover_barrier_renew_err(recovered, active, &renewer)?;
-            drop(renewer);
             let mut table_info = table.read().clone();
             table_info.state = SchemaState::PUBLIC;
             table_info.update_ts = start_ts;
@@ -427,7 +426,8 @@ pub(super) fn on_recover_table(
                 tids = vec![table_info.id];
             }
             args.write().affected_physical_ids = tids;
-            let mut write = update_version_and_table_info(txn, active, &mut table_info, true)?;
+            let updated = update_version_and_table_info(txn, active, &mut table_info, true);
+            let mut write = cancel_on_recover_barrier_renew_err(updated, active, &renewer)?;
             {
                 let mut table = table.write();
                 table.state = SchemaState::PUBLIC;
@@ -604,17 +604,20 @@ pub(super) fn on_recover_schema(
                 );
                 cancel_on_recover_barrier_renew_err(recovered, active, &renewer)?;
             }
-            if let Err(error) = recover_schema_materialized_view_infos(txn, sessions, &recover_tables, snapshot_ts) {
+            let recovered = recover_schema_materialized_view_infos(txn, sessions, &recover_tables, snapshot_ts).map_err(|error| {
                 if error.equal(&tidb_dbterror::ERR_INVALID_DDL_JOB) {
-                    return Err(cancel_ddl_job(active, error));
+                    cancel_ddl_job(active, error)
+                } else {
+                    error
                 }
-                return Err(error);
-            }
+            });
+            cancel_on_recover_barrier_renew_err(recovered, active, &renewer)?;
             schema_info.write().state = SchemaState::PUBLIC;
             // Use to update the InfoSchema.
             let schema_id = schema_info.read().id;
             active.job.schema_id = schema_id;
-            let mut write = update_schema_version(txn, active, &[])?;
+            let updated = update_schema_version(txn, active, &[]);
+            let mut write = cancel_on_recover_barrier_renew_err(updated, active, &renewer)?;
             active.job.finish_db_job(
                 JobState::DONE,
                 SchemaState::PUBLIC,
