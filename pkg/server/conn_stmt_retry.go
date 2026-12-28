@@ -18,9 +18,11 @@ import (
 	"context"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
+	"github.com/pingcap/tidb/pkg/util/execdetails"
 )
 
 // stmtRetrySafety describes whether an attempt can be repeated without replaying
@@ -35,8 +37,11 @@ const (
 // runStmtWithRetry runs a statement and at most one transaction retry or TiFlash
 // fallback. The attempt owns protocol-specific warning handling: tiFlashErr is
 // non-nil only for fallback, and contains the original error to report as a warning.
-func (cc *clientConn) runStmtWithRetry(ctx context.Context, attempt func(tiFlashErr error) (stmtRetrySafety, error)) error {
-	safety, err := attempt(nil)
+func (cc *clientConn) runStmtWithRetry(ctx context.Context, attempt func(context.Context, error) (stmtRetrySafety, error)) error {
+	// Text statements start each attempt fresh. Binary prepared execution
+	// already supplies statement-wide execution details in ctx.
+	firstCtx := execdetails.ContextWithMissingExecDetailsInitialized(ctx)
+	safety, err := attempt(firstCtx, nil)
 	if err == nil {
 		return nil
 	}
@@ -51,13 +56,18 @@ func (cc *clientConn) runStmtWithRetry(ctx context.Context, attempt func(tiFlash
 	}
 
 	vars := cc.ctx.GetSessionVars()
+	retry := func(tiFlashErr error) error {
+		retryCtx := execdetails.ContextWithMissingExecDetailsInitialized(ctx)
+		retryCtx = executor.WithWriteRetryUsage(retryCtx, firstCtx, vars.StmtCtx.RunawayChecker)
+		_, err := attempt(retryCtx, tiFlashErr)
+		return err
+	}
 	if action == sessiontxn.StmtActionRetryReady {
 		retryInfo := vars.RetryInfo
 		wasRetrying := retryInfo.Retrying
 		retryInfo.Retrying = true
 		defer func() { retryInfo.Retrying = wasRetrying }()
-		_, err = attempt(nil)
-		return err
+		return retry(nil)
 	}
 
 	if _, allowed := vars.AllowFallbackToTiKV[kv.TiFlash]; !allowed || !errors.ErrorEqual(err, storeerr.ErrTiFlashServerTimeout) {
@@ -73,6 +83,5 @@ func (cc *clientConn) runStmtWithRetry(ctx context.Context, attempt func(tiFlash
 			delete(engines, kv.TiFlash)
 		}
 	}()
-	_, err = attempt(err)
-	return err
+	return retry(err)
 }

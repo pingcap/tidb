@@ -480,17 +480,25 @@ func (h *fkValueHelper) fetchFKValuesWithCheck(sc *stmtctx.StatementContext, row
 	if err != nil || h.hasNullValue(vals) {
 		return nil, err
 	}
+	existed, err := h.checkAndInsertFKValues(sc, vals)
+	if err != nil || existed {
+		return nil, err
+	}
+	return vals, nil
+}
+
+func (h *fkValueHelper) checkAndInsertFKValues(sc *stmtctx.StatementContext, vals []types.Datum) (bool, error) {
 	keyBuf, err := codec.EncodeKey(sc.TimeZone(), nil, vals...)
 	err = sc.HandleError(err)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	key := string(keyBuf)
 	if h.fkValuesSet.Exist(key) {
-		return nil, nil
+		return true, nil
 	}
 	h.fkValuesSet.Insert(key)
-	return vals, nil
+	return false, nil
 }
 
 func (h *fkValueHelper) fetchFKValues(row []types.Datum) ([]types.Datum, error) {
@@ -715,18 +723,45 @@ func (fkc *FKCascadeExec) onDeleteRow(sc *stmtctx.StatementContext, row []types.
 	return nil
 }
 
+func isSameFKValues(sc *stmtctx.StatementContext, oldVals, newVals []types.Datum) (bool, error) {
+	if len(oldVals) != len(newVals) {
+		return false, nil
+	}
+	for i := range oldVals {
+		// Use binary collator so byte-distinct values that compare equal under the
+		// column collation (e.g. 'a' -> 'A' under CI collation, or 'a' -> 'a ' under
+		// PAD SPACE collation) still trigger ON UPDATE SET NULL / CASCADE, matching MySQL.
+		cmp, err := oldVals[i].Compare(sc.TypeCtx(), &newVals[i], collate.GetBinaryCollator())
+		if err != nil {
+			return false, err
+		}
+		if cmp != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (fkc *FKCascadeExec) onUpdateRow(sc *stmtctx.StatementContext, oldRow, newRow []types.Datum) error {
-	oldVals, err := fkc.fetchFKValuesWithCheck(sc, oldRow)
-	if err != nil || len(oldVals) == 0 {
+	oldVals, err := fkc.fetchFKValues(oldRow)
+	if err != nil || len(oldVals) == 0 || fkc.hasNullValue(oldVals) {
+		return err
+	}
+	newVals, err := fkc.fetchFKValues(newRow)
+	if err != nil {
+		return err
+	}
+	isSame, err := isSameFKValues(sc, oldVals, newVals)
+	if err != nil || isSame {
+		return err
+	}
+	existed, err := fkc.checkAndInsertFKValues(sc, oldVals)
+	if err != nil || existed {
 		return err
 	}
 	if ast.ReferOptionType(fkc.fk.OnUpdate) == ast.ReferOptionSetNull {
 		fkc.fkValues = append(fkc.fkValues, oldVals)
 		return nil
-	}
-	newVals, err := fkc.fetchFKValues(newRow)
-	if err != nil {
-		return err
 	}
 	newValsKey, err := codec.EncodeKey(sc.TimeZone(), nil, newVals...)
 	err = sc.HandleError(err)

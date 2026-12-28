@@ -1067,7 +1067,7 @@ func (e *Explain) renderResultForExplore() error {
 		sqlOrDigest = e.ExecStmt.Text()
 	}
 	bindingHandle := domain.GetDomain(e.SCtx()).BindingHandle()
-	plans, err := bindingHandle.ExplorePlansForSQL(e.SCtx(), sqlOrDigest, e.Analyze)
+	plans, err := bindingHandle.ExplorePlansForSQL(e.SCtx(), sqlOrDigest, e.Analyze, e.checkExplorePrivileges)
 	if err != nil {
 		return err
 	}

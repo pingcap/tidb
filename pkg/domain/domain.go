@@ -941,7 +941,7 @@ func (do *Domain) Start(startMode ddl.StartMode) error {
 	sysFac := func() (pools.Resource, error) {
 		return do.sysExecutorFactory(do)
 	}
-	sysCtxPool := pools.NewResourcePool(sysFac, 512, 512, resourceIdleTimeout)
+	sysCtxPool := pools.NewResourcePool(sysFac, 1024, 1024, resourceIdleTimeout)
 
 	// start the ddl after the domain reload, avoiding some internal sql running before infoSchema construction.
 	err := do.ddl.Start(startMode, sysCtxPool)
