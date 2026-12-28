@@ -16,7 +16,9 @@ import (
 	parsertypes "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/stretchr/testify/require"
 )
 
 func answer(tk *testkit.TestKit, sql string) string {
@@ -129,6 +131,8 @@ func TestRecord(t *testing.T) {
 			}
 			store := testkit.CreateMockStore(t, opts...)
 			tk := testkit.NewTestKit(t, store)
+			// The user the Rust test sessions run as.
+			require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
 			tk.MustExec("use test")
 			fmt.Println("REC ## " + lines[0])
 			seen := &diffs{ids: map[int64]int{}}

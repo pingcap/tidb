@@ -938,8 +938,13 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     fn fetch_show_masking_policies(&mut self, database: &str, table_name: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
         let (table_id, stored_name) = {
             let catalog = self.lock_catalog()?;
-            let table = catalog.base_table_by_name(database, table_name)?;
-            (table.table_id(), table.name().to_owned())
+            let table = catalog.table_by_name(database, table_name)?;
+            // A view or a sequence has no policies.
+            let table_id = match table {
+                crate::TableEntry::Kv(table) => Some(table.table_id()),
+                _ => None,
+            };
+            (table_id, table.stored_name())
         };
         if let Some((_, user, host)) = self.privilege_context() {
             let privileges = tidb_mysql::InsertPriv.0
@@ -959,7 +964,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             .lock_catalog()?
             .all_masking_policies(&tidb_gocontext::Context::background())
             .map_err(DriverError::Mysql)?;
-        policies.retain(|policy| policy.table_id == table_id);
+        policies.retain(|policy| Some(policy.table_id) == table_id);
         policies.sort_by(|a, b| {
             a.column_name
                 .lowercase()

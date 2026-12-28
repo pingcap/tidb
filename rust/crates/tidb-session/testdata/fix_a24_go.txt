@@ -10,7 +10,7 @@ show create view ABCD.tt
 show create view ABCD.sq
 => ERR 1347 'AbcD.Sq' is not VIEW
 show create view ABCD.vv
-=> RS Vv|CREATE ALGORITHM=UNDEFINED DEFINER=``@`` SQL SECURITY DEFINER VIEW `Vv` (`a`, `bc`) AS SELECT `a` AS `a`,`bc` AS `bc` FROM `abcd`.`tt`|utf8mb4|utf8mb4_bin
+=> RS Vv|CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `Vv` (`a`, `bc`) AS SELECT `a` AS `a`,`bc` AS `bc` FROM `abcd`.`tt`|utf8mb4|utf8mb4_bin
 show create sequence ABCD.tt
 => ERR 1347 'ABCD.Tt' is not SEQUENCE
 show create sequence ABCD.vv
@@ -20,7 +20,7 @@ show create sequence ABCD.sq
 show create table ABCD.sq
 => RS Sq|CREATE SEQUENCE `Sq` start with 1 minvalue 1 maxvalue 9223372036854775806 increment by 1 cache 1000 nocycle ENGINE=InnoDB
 show create table ABCD.vv
-=> RS Vv|CREATE ALGORITHM=UNDEFINED DEFINER=``@`` SQL SECURITY DEFINER VIEW `Vv` (`a`, `bc`) AS SELECT `a` AS `a`,`bc` AS `bc` FROM `abcd`.`tt`|utf8mb4|utf8mb4_bin
+=> RS Vv|CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `Vv` (`a`, `bc`) AS SELECT `a` AS `a`,`bc` AS `bc` FROM `abcd`.`tt`|utf8mb4|utf8mb4_bin
 show create table ABCD.tt
 => RS Tt|CREATE TABLE `Tt` (\n  `a` int NOT NULL,\n  `Bc` varchar(20) DEFAULT NULL COMMENT 'x',\n  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */,\n  KEY `K1` (`Bc`(3)),\n  UNIQUE KEY `k2` ((`a` + 1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
 show create table ABCD.nn
@@ -92,7 +92,7 @@ show masking policies for abcd.tt
 show masking policies for abcd.vv
 => RS 
 show databases like 'ab%'
-=> RS 
+=> RS AbcD
 show procedure status
 => RS 
 show triggers
