@@ -4198,10 +4198,7 @@ func (w *worker) reorgPartitionDataAndIndex(
 			pid := pi.Definitions[0].ID
 			if _, err = findNextPartitionID(pid, pi.DroppingDefinitions); err == nil {
 				// Skip all dropped partitions
-				pid, err = findNextNonTouchedPartitionID(pid, pi)
-				if err != nil {
-					return errors.Trace(err)
-				}
+				pid = findNextNonTouchedPartitionID(pid, pi)
 			}
 			// if pid == 0 => All partitions will be dropped, nothing more to add to global indexes.
 			reorgInfo.PhysicalTableID = pid
@@ -4240,10 +4237,22 @@ func (w *worker) reorgPartitionDataAndIndex(
 			return errors.Trace(err)
 		}
 	}
-	if _, err = findNextNonTouchedPartitionID(reorgInfo.PhysicalTableID, pi); err == nil {
-		err = w.addTableIndex(jobCtx, t, reorgInfo)
-		if err != nil {
-			return errors.Trace(err)
+	if reorgInfo.PhysicalTableID != 0 {
+		// An owner restart rebuilds the element list from the table metadata.
+		// Keep only global indexes still in write reorganization before adding
+		// entries for untouched partitions.
+		reorgInfo.elements = reorgInfo.elements[:0]
+		for _, indexInfo := range t.Meta().Indices {
+			if indexInfo.Global && indexInfo.State == model.StateWriteReorganization {
+				reorgInfo.elements = append(reorgInfo.elements, &meta.Element{ID: indexInfo.ID, TypeKey: meta.IndexElementKey})
+			}
+		}
+		if len(reorgInfo.elements) > 0 {
+			reorgInfo.currElement = reorgInfo.elements[0]
+			err = w.addTableIndex(jobCtx, t, reorgInfo)
+			if err != nil {
+				return errors.Trace(err)
+			}
 		}
 		reorgInfo.PhysicalTableID = 0
 		err = reorgInfo.UpdateReorgMeta(reorgInfo.StartKey, w.sessPool)
