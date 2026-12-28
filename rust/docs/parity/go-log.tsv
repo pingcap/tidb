@@ -199,12 +199,9 @@ pkg/executor	index_merge_reader.go	Debug	worker finish without panic
 pkg/executor	infoschema_reader.go	Warn	marshal decoded key info to JSON failed
 pkg/executor	insert_common.go	Debug	time truncated error
 pkg/executor	insert_common.go	Debug	truncated/wrong value error
-pkg/executor	load_data.go	Error	LOAD DATA get charset failed
 pkg/executor	load_data.go	Error	close local reader failed
 pkg/executor	load_data.go	Error	commitWork panicked
-pkg/executor	load_data.go	Error	failed to get row
 pkg/executor	load_data.go	Error	process routine panicked
-pkg/executor	load_data.go	Info	load data query interrupted quit data processing
 pkg/executor	mv_refresh_observability.go	Warn	dry run refresh materialized view: failed to restore materialized view enablement
 pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to apply tidb_mv_maintain_isolation_read_engines to tidb_isolation_read_engines, fallback to current session value
 pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to apply tidb_mv_maintain_mem_quota to tidb_mem_quota_query, fallback to current session value
@@ -473,7 +470,6 @@ pkg/planner/core/joinorder	join_order.go	Debug	greedy join reorder picked multi-
 pkg/planner/core/joinorder	join_order.go	Warn	join reorder skipped because not all edges are used
 pkg/planner/core/operator/logicalop	logical_datasource.go	Error	cluster table has no metadata columns
 pkg/planner/core/operator/physicalop	physical_index_join.go	Warn	fail to NewFunctionBase
-pkg/planner/core/operator/physicalop	physical_indexlookup_reader.go	Warn	try to push down index lookup failed
 pkg/planner/core/operator/physicalop	physical_plan_misc.go	Debug	Assign RF to target node
 pkg/planner/core/operator/physicalop	physical_table_scan.go	Debug	calculate selectivity failed, use selection factor
 pkg/planner/core/operator/physicalop	task.go	Debug	calculate selectivity failed, use selection factor
@@ -523,18 +519,6 @@ pkg/plugin	plugin.go	Warn	duplicate load %s and ignored
 pkg/plugin	plugin.go	Warn	load plugin failure and ignored
 pkg/plugin	plugin.go	Warn	validate plugin fail and disable plugin
 pkg/privilege/privileges	cache.go	Error	one user global priv data is broken, forbidden login until data be fixed
-pkg/privilege/privileges	cache.go	Warn	load all called and user list is long, suggest enabling @@global.tidb_accelerate_user_creation_update
-pkg/privilege/privileges	cache.go	Warn	load mysql.columns_priv
-pkg/privilege/privileges	cache.go	Warn	load mysql.db fail
-pkg/privilege/privileges	cache.go	Warn	load mysql.role_edges
-pkg/privilege/privileges	cache.go	Warn	load mysql.roles
-pkg/privilege/privileges	cache.go	Warn	load mysql.tables_priv fail
-pkg/privilege/privileges	cache.go	Warn	load mysql.user fail
-pkg/privilege/privileges	cache.go	Warn	mysql.columns_priv missing
-pkg/privilege/privileges	cache.go	Warn	mysql.db maybe missing
-pkg/privilege/privileges	cache.go	Warn	mysql.default_roles missing
-pkg/privilege/privileges	cache.go	Warn	mysql.role_edges missing
-pkg/privilege/privileges	cache.go	Warn	mysql.tables_priv missing
 pkg/privilege/privileges	cache.go	Warn	unsupported privilege
 pkg/privilege/privileges	cache.go	Warn	update user list is long
 pkg/privilege/privileges	privileges.go	Error	ensure user data fail
