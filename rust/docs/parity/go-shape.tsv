@@ -56,6 +56,7 @@ long	tidb-planner-core-operator-logicalop::hash64	164
 long	tidb-planner-core-operator-logicalop::predicate_push_down_local	233
 long	tidb-planner-core-operator-physicalop::build_final_mode_aggregation_of	214
 long	tidb-planner-core-operator-physicalop::build_index_look_up_task	162
+long	tidb-planner-core-operator-physicalop::clone_shallow	447
 long	tidb-planner-core-operator-physicalop::convert_expanded_to_root_task	250
 long	tidb-planner-core-operator-physicalop::go_node_memory_usage	195
 long	tidb-planner::build_select_body	308
@@ -64,6 +65,7 @@ long	tidb-planner::extract_join_group	250
 long	tidb-planner::flatten_plan_children	163
 long	tidb-planner::lower_scalar_subqueries_below	326
 long	tidb-planner::optimize_apply	324
+long	tidb-planner::physical_dml_plan_and_scalar_subqueries_with_cache_mode	273
 long	tidb-planner::physical_optimize	195
 long	tidb-planner::resolve_indices_itself	308
 long	tidb-planner::rewrite_leaf_call	226
@@ -125,5 +127,3 @@ twice	runinnewtxn	4
 twice	scheduletaskloop	2
 twice	settelemetryinfo	2
 twice	updateservicegcsafepoint	2
-long	tidb-planner-core-operator-physicalop::clone_shallow	447
-long	tidb-planner::physical_dml_plan_and_scalar_subqueries_with_cache_mode	273

@@ -117,7 +117,9 @@ Steps:
      per SHOW; the columns of fixed results are in `tidb-planner/src/show_schema.rs`;
   e. (done) executor building: `ExecutorBuilder` in `tidb-executor/src/builder.rs` has
      one method per Go `executorBuilder` method, and each reader's own code is in Go's
-     file (`point_get.rs`, `mem_reader.rs`, `index_merge_reader.rs`, ...);
+     file (`point_get.rs`, `mem_reader.rs`, `index_merge_reader.rs`, ...). UPDATE and
+     DELETE are `update.rs` and `delete.rs`, the joins `merge_join.rs`,
+     `hash_join_v1.rs`, `hash_join_v2.rs` and the index joins' files;
   f. the rest by size.
   Not here: functions P3 removes or rewrites (`execute_general`,
   `plan_and_execute_parsed_statement`).
@@ -357,6 +359,9 @@ transaction runners and sysbench. Sharing changes pass the stress rule.
   (`SetSnapshotTS`), a race that passed its gate by timing.
 - Some Go tests are racy in Go too (`TestMemoryControlWithUpdate`: ristretto
   admits the first of several queued sets of one key).
+- An out-of-memory action runs under its tracker's action lock, which an
+  allocation under way takes next: it must never wait for that allocation. The
+  row container's own spill states did, and spilling statements could hang.
 - Two test failures seen once and not explained: `tests_explain::
   a_parallel_projection_swaps_in_its_last_output_like_go` (4.25 KB for 3.92), and
   `a_statements_requests_carry_its_label_as_their_source` (three requests without
