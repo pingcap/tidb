@@ -645,7 +645,6 @@ near	tidb-distsql::fill_chunk tidb-distsql::next_row	68
 near	tidb-domain-affinity::manager tidb-domain-affinity::set_pd_client_for_test	39
 near	tidb-domain-core::cleanup_corrupted_analyze_jobs_on_current_instance tidb-domain-core::cleanup_corrupted_analyze_jobs_on_dead_instances	182
 near	tidb-domain-core::drop tidb-domain-core::shutdown	50
-near	tidb-domain-core::get tidb-domain-core::get_ddl_info	69
 near	tidb-domain-crossks::close_entry tidb-domain-crossks::get	47
 near	tidb-domain-infosync::add_resource_group tidb-domain-infosync::modify_resource_group	35
 near	tidb-domain::generate_extract_stmt_file tidb-replayer::generate_plan_replayer_file_name	72
@@ -674,7 +673,6 @@ near	tidb-executor::check_rows tidb-executor::do_check	77
 near	tidb-executor::get_data_from_session_variables tidb-executor::set_data_for_variables_info	83
 near	tidb-executor::lock_refresh_info_row tidb-executor::read_refresh_info_snapshot	54
 near	tidb-executor::open tidb-executor::open_self	55
-near	tidb-executor::plan_columns tidb-executor::show_next_row_id_exec	54
 near	tidb-executor::remove_record tidb-executor::update_record	81
 near	tidb-expr::cast_arg_as_string_type tidb-expr::wrap_with_cast_as_string	88
 near	tidb-expr::cast_as_vector_float32 tidb-expr::vector	54
@@ -1379,7 +1377,6 @@ words	tidb-executor::handle_generation_truncate tidb-table::handle_raw_cast_erro
 words	tidb-executor::histogram_from_proto tidb-stats-handle-storage::histogram_from_json	12
 words	tidb-executor::is_isolation tidb-session::is_isolation	7
 words	tidb-executor::next@index_lookup.rs tidb-executor::next@range_group_merge.rs	8
-words	tidb-executor::placement_table_name tidb-executor::split_table_path	6
 words	tidb-executor::read_domain_latest_index_schema tidb-session::read_domain_latest_index_schema	6
 words	tidb-executor::redact_mysql_error tidb-sessionctx::redact_masking_warning	12	one rule (redact_masking_diagnostic) applied to an error and to a warning, whose types differ
 words	tidb-executor::report_missing_row@batch_point_get.rs tidb-executor::report_missing_row@point_get.rs	23

@@ -376,12 +376,14 @@ impl PreparedGeneral {
         }
     }
 
-    /// Retains the session's prepared definition and its cache lifecycle.
+    /// Retains the session's prepared definition and its cache lifecycle,
+    /// answering Go's `colNames2ResultFields(p.Schema(), p.OutputNames(),
+    /// vars.CurrentDB)`.
     #[must_use]
-    pub fn with_prepared_ast(
-        prepared_ast: crate::PreparedAst,
-        result_fields: Vec<ResultFieldMetadata>,
-    ) -> Self {
+    pub fn with_prepared_ast(prepared_ast: crate::PreparedAst, current_db: &str) -> Self {
+        let (columns, names) = prepared_ast.result_columns();
+        let names = tidb_datatype::OutputNames::from_metadata(names.clone());
+        let result_fields = super::pipeline_session::result_set_fields(columns, (&names, current_db));
         let (normalized, digest) = tidb_parser::normalize_digest(prepared_ast.sql());
         Self {
             source: Arc::new(tidb_sessionctx::StatementSource::new(prepared_ast.sql().into(), normalized.into(), digest)),
@@ -392,10 +394,10 @@ impl PreparedGeneral {
     }
 
     /// Retains the definition of a statement that has no plan to keep.
-    pub(super) fn with_routed_ast(prepared_ast: crate::PreparedAst) -> Self {
+    pub(super) fn with_routed_ast(prepared_ast: crate::PreparedAst, current_db: &str) -> Self {
         Self {
             definition: PreparedDefinition::Routed(prepared_ast.clone()),
-            ..Self::with_prepared_ast(prepared_ast, Vec::new())
+            ..Self::with_prepared_ast(prepared_ast, current_db)
         }
     }
 

@@ -155,7 +155,9 @@ pub trait PrepareExec: super::CompilerSession {
 
     /// Go `GeneratePlanCacheStmtWithAST`'s `destBuilder.Build` over the
     /// information schema PREPARE resolves against, for the protocol PREPARE
-    /// and `PREPARE ... FROM` alike.
+    /// and `PREPARE ... FROM` alike. Answers the plan's result columns with
+    /// its output names (Go `PrepareExec.Fields`), none for a statement that
+    /// answers no rows.
     fn check_prepare_plan(
         &mut self,
         statement: &Stmt,
@@ -163,7 +165,7 @@ pub trait PrepareExec: super::CompilerSession {
         param_count: usize,
         catalog: &tidb_infoschema::SessionExtendedInfoSchema,
         planner_context: &crate::StmtContext,
-    ) -> Result<(), DriverError> {
+    ) -> Result<crate::driver::PlannedResultColumns, DriverError> {
         // go's PrepareExec builds the plan AT PREPARE, so plan errors
         // surface here rather than at the first EXECUTE (oracle m21:
         // `PREPARE st2 FROM 'SELECT no_such_col'` answers 1054 with the
@@ -177,17 +179,18 @@ pub trait PrepareExec: super::CompilerSession {
             ctx = ctx.with_isolated_warnings().with_prepared_params(vec![Datum::Null; param_count].into());
         }
         let ctx = &ctx;
-        match validated_query {
-            Some(tidb_ast::Stmt::Query(query)) => {
-                self.retrieving_memory_tables(ctx, |session| {
-                    crate::prepared_query_columns(query, catalog, session.session_vars().current_db.as_str(), ctx)
-                })?;
-            }
-            Some(_) => return Ok(()),
-            None => self.build_prepared_statement(statement, ctx)?,
-        }
+        let columns = match validated_query {
+            Some(tidb_ast::Stmt::Query(query)) => self.retrieving_memory_tables(ctx, |session| {
+                crate::prepared_query_columns(query, catalog, session.session_vars().current_db.as_str(), ctx)
+            })?,
+            Some(_) => return Ok(Default::default()),
+            None => self.build_prepared_statement(statement, ctx)?.map_or_else(Default::default, |schema| {
+                let columns = tidb_planner::show_schema::result_columns(&schema);
+                (columns, schema.1.into_iter().map(|name| name.names).collect())
+            }),
+        };
         self.drain_eval_warnings(ctx);
-        Ok(())
+        Ok(columns)
     }
 
     /// The text a prepared name holds, if this session holds that name.

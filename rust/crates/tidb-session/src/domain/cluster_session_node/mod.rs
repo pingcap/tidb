@@ -1374,20 +1374,19 @@ impl<'s> ClusterServerSession<'s> {
     ) -> Result<QueryResult<'s>, MysqlError> {
         let trace = trace_of(stmt);
         // Go `Compile`'s errors, which `TiDBContext.ExecuteStmt` files.
-        if let Err(error) = tidb_executor::trace::check(trace, &*self.session) {
+        let schema = tidb_executor::trace::check(trace, &*self.session).map_err(|error| {
             let error = MysqlError::from(error);
             self.session.log_compile_failure(sql, &(&error).into());
             self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
-            return Err(error);
-        }
+            error
+        })?;
         tidb_executor::trace::refuse_trace_plan(trace).map_err(MysqlError::unknown)?;
         // Go writeChunks allocates the TraceExec record set's chunk before
         // Next calls executeChild. The materialized row builder must reserve
         // those columns before any of the child's executors can take them.
         self.session.reset_chunk_allocator();
         let _ = self.session.statement_context(false);
-        let columns = tidb_executor::trace::result_columns(&trace.format)
-            .map_err(MysqlError::unknown)?;
+        let columns = tidb_planner::show_schema::result_columns(&schema);
         let field_types: Vec<_> = columns.iter().map(|(_, field)| field.clone()).collect();
         let chunk = self.session.result_write_chunk_for(&field_types);
         let nested = std::mem::replace(&mut self.session.nested_chunk_alloc, true);
@@ -1400,16 +1399,17 @@ impl<'s> ClusterServerSession<'s> {
             tidb_executor::trace::trace_exec_next(&mut self.reborrow(), trace)
         }));
         self.session.forget_traced_statement();
-        self.session.finish_routed_statement_observation_with_error(matches!(&traced, Ok(Ok(_))), 0, None);
+        self.session.finish_routed_statement_observation_with_error(traced.is_ok(), 0, None);
         self.session.nested_chunk_alloc = nested;
         self.session.connection_writes_results = writes;
         // A child error becomes a trace event, not a failed client command.
         self.session.chunk_alloc_failed = alloc_failed;
-        let (columns, result_rows) = match traced {
-            Ok(rendered) => rendered.map_err(MysqlError::unknown)?,
+        let result_rows = match traced {
+            Ok(rows) => rows,
             Err(panic) => std::panic::resume_unwind(panic),
         };
-        let columns = crate::domain::pipeline_session::select_fields(&columns);
+        let names = tidb_datatype::OutputNames::shared(std::sync::Arc::new(schema.1));
+        let columns = crate::domain::pipeline_session::result_set_fields(&columns, (&names, ""));
         // Go `recordSet.Next` counts TRACE's own rows over those of the
         // statement it ran.
         tidb_executor::record_set::RecordSetSession::set_found_rows(&mut *self.session, result_rows.len() as u64);
@@ -1427,21 +1427,6 @@ impl<'s> ClusterServerSession<'s> {
         stmt: &tidb_ast::Stmt,
         executor: &CompiledExecutor,
     ) -> Result<StatementRoute, MysqlError> {
-        // The BDR role lives in the cluster's meta key; the session answers
-        // from the store this node installed. Without one, answering from
-        // the node's own catalog would report or set a role no other node
-        // sees.
-        if matches!(stmt, Stmt::Admin(admin) if matches!(
-            admin.as_ref(),
-            tidb_ast::AdminStmt::SetBdrRole(_)
-                | tidb_ast::AdminStmt::UnsetBdrRole
-                | tidb_ast::AdminStmt::ShowBdrRole
-        )) && !self.session.has_bdr_role_store()
-        {
-            return Err(MysqlError::unknown(
-                "ADMIN SET/UNSET/SHOW BDR ROLE needs this node's TiKV meta store",
-            ));
-        }
         match executor {
             // Go `SimpleExec.Next` switches on the statement node.
             CompiledExecutor::Simple(planned) => {
@@ -2274,7 +2259,6 @@ impl<'s> ClusterServerSession<'s> {
                     .prepare_ast_parsed(sql, parsed.clone())
                     .map_err(MysqlError::from)
             })?;
-        let parameter_count = prepared_ast.parameter_count();
         let kind = self.session.statement_kind_parsed(prepared_ast.statement());
         if kind == StmtKind::Write {
             // A prepared DDL is admitted here and executed at EXECUTE, so a
@@ -2301,39 +2285,11 @@ impl<'s> ClusterServerSession<'s> {
             // dedicated SQL route at EXECUTE and must not be run through the
             // ordinary statement driver.
             if !matches!(prepared_ast.statement(), tidb_ast::Stmt::Dml(_)) {
-                return Ok(PreparedGeneral::with_routed_ast(prepared_ast));
+                return Ok(PreparedGeneral::with_routed_ast(prepared_ast, &self.session.vars().current_db));
             }
-            return Ok(PreparedGeneral::with_prepared_ast(prepared_ast, Vec::new()));
+            return Ok(PreparedGeneral::with_prepared_ast(prepared_ast, &self.session.vars().current_db));
         }
-        // Go reports a query's result columns at PREPARE time from the
-        // prepared plan schema. It does not execute the query with every
-        // marker bound to NULL; doing so can make a large range scan during
-        // COM_STMT_PREPARE (and can pin a transaction under autocommit=0).
-        // The bound AST carries NULL markers solely for type inference. The
-        // plan-only path does not open or drain an executor.
-        let probe: Vec<tidb_datatype::Datum> =
-            std::iter::repeat_n(tidb_datatype::Datum::Null, parameter_count).collect();
-        let bound_probe = prepared_ast.bind(&probe).map_err(MysqlError::from)?;
-        let result_columns = match self.session.plan_bound_prepared_columns(bound_probe) {
-            Ok(fields) => fields,
-            // A variable error (Go's `variable` package) is the statement's
-            // own failure and is reported at prepare time.
-            Err(error)
-                if error.clone().to_mysql_error().identity.is_some_and(|identity| {
-                    identity.class() == tidb_terror::TerrorClass::Variable
-                }) =>
-            {
-                return Err(MysqlError::from(error))
-            }
-            // A query whose metadata cannot be resolved without real values
-            // reports none at prepare time, matching the existing wire
-            // fallback. Such shapes remain on the ordinary execute path.
-            Err(_) => Vec::new(),
-        };
-        Ok(PreparedGeneral::with_prepared_ast(
-            prepared_ast,
-            result_columns,
-        ))
+        Ok(PreparedGeneral::with_prepared_ast(prepared_ast, &self.session.vars().current_db))
     }
 
 
@@ -2851,7 +2807,7 @@ impl<'s> ClusterServerSession<'s> {
         rows: Vec<Vec<tidb_datatype::Datum>>,
     ) -> QueryResult<'s> {
         let source = MaterializedResultSetSource::new(
-            crate::domain::pipeline_session::select_fields(columns),
+            crate::domain::pipeline_session::result_set_fields(columns, self.session.last_result_output_names()),
             rows,
         );
         QueryResult::new(Box::new(source))

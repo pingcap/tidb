@@ -18,77 +18,95 @@
 
 use tidb_ast::{AdminStmt, ExplainTarget, SessionStmt, Stmt};
 use tidb_driver_error::DriverError;
+use tidb_planner::show_schema::PlanSchema;
 use tidb_sessionctx::StmtContext;
 
 use crate::Session;
 
 impl Session {
     /// Builds and discards `stmt`'s plan under `ctx`, whose parameters are
-    /// NULL, and checks its privileges (Go `checkPreparedPriv`). A statement
-    /// `PlanBuilder.Build`'s other arms plan was built when its privileges
-    /// were collected.
-    pub(crate) fn build_prepared_statement(&mut self, stmt: &Stmt, ctx: &StmtContext) -> Result<(), DriverError> {
+    /// NULL, and checks its privileges (Go `checkPreparedPriv`). Answers the
+    /// plan's schema and output names when the statement answers rows.
+    pub(crate) fn build_prepared_statement(
+        &mut self,
+        stmt: &Stmt,
+        ctx: &StmtContext,
+    ) -> Result<Option<PlanSchema>, DriverError> {
         tidb_executor::driver::validate_sequence_names(stmt, ctx)?;
         match stmt {
             Stmt::Session(session) => match &**session {
-                SessionStmt::Set(set) => self.plan_set(set, ctx).map(drop),
+                SessionStmt::Set(set) => {
+                    self.plan_set(set, ctx)?;
+                }
                 SessionStmt::Begin(_) => {
                     // The markers have no value yet: Go's `ParamMarkerExpr` holds NULL.
                     let markers = vec![tidb_datatype::Datum::Null; tidb_executor::parsed_parameter_count(stmt)];
                     let previous = self.prepared_params.replace(markers.into());
                     let evaluated = self.prepare_begin_as_of(stmt);
                     self.prepared_params = previous;
-                    evaluated
+                    evaluated?;
                 }
-                _ => Ok(()),
+                _ => {}
             },
             Stmt::Admin(admin) => match &**admin {
-                AdminStmt::Show(show) if tidb_executor::show::answers_no_columns(show.tp) => Ok(()),
-                AdminStmt::Show(show) => self.plan_show(show, ctx).map(drop),
+                AdminStmt::Show(show) if tidb_executor::show::answers_no_columns(show.tp) => {}
+                AdminStmt::Show(show) => return Ok(self.plan_show(show, ctx)?.output()),
                 AdminStmt::Do(exprs) => {
                     let projection = crate::dispatch::do_projection_query(exprs)?;
-                    self.build_prepared_target(&projection, ctx)
+                    self.build_prepared_target(&projection, ctx)?;
                 }
                 AdminStmt::AdminCheck(check) => {
                     let current_db = self.vars.current_db.clone();
                     self.with_planning_catalog(|catalog| {
                         tidb_executor::driver::plan_admin_check(check, catalog, &current_db, ctx)
-                    })
+                    })?;
                 }
-                AdminStmt::Explain(explain) => self.build_prepared_explain(explain, ctx),
-                AdminStmt::Trace(trace) if !trace.trace_plan => tidb_executor::trace::result_columns(&trace.format)
-                    .map(drop)
-                    .map_err(|message| DriverError::from(tidb_terror::MysqlError::unknown(message))),
-                AdminStmt::CreateBinding(create) => match &create.source {
-                    tidb_ast::CreateBindingSource::Statement { target } => match &target.hinted {
-                        Some(hinted) => {
+                AdminStmt::Explain(explain) => return self.build_prepared_explain(explain, ctx).map(Some),
+                AdminStmt::Trace(trace) => {
+                    return tidb_planner::show_schema::build_trace(trace)
+                        .map(Some)
+                        .map_err(|message| DriverError::from(tidb_terror::MysqlError::unknown(message)))
+                }
+                AdminStmt::CreateBinding(create) => {
+                    if let tidb_ast::CreateBindingSource::Statement { target } = &create.source {
+                        if let Some(hinted) = &target.hinted {
                             use tidb_executor::bind_exec::SqlBindExec as _;
-                            self.check_bind_grammar(&target.origin, hinted).map(drop)
+                            self.check_bind_grammar(&target.origin, hinted)?;
                         }
-                        None => Ok(()),
-                    },
-                    tidb_ast::CreateBindingSource::History { .. } => Ok(()),
-                },
-                _ => Ok(()),
+                    }
+                }
+                _ => return Ok(self.build_statement_plan(stmt)?.and_then(|(plan, _, _)| plan.output())),
             },
-            _ => Ok(()),
+            _ => {}
         }
+        Ok(None)
     }
 
     /// Go `buildExplain`: the target's plan, but for EXPLORE, which plans its
     /// target when it runs, and a plan digest, whose statement is looked up
     /// then.
-    fn build_prepared_explain(&mut self, explain: &tidb_ast::ExplainStmt, ctx: &StmtContext) -> Result<(), DriverError> {
-        let ExplainTarget::Statement(target) = &explain.target else {
-            return Ok(());
+    fn build_prepared_explain(
+        &mut self,
+        explain: &tidb_ast::ExplainStmt,
+        ctx: &StmtContext,
+    ) -> Result<PlanSchema, DriverError> {
+        let schema = |format| tidb_executor::explain::explain_schema(format, explain.analyze);
+        let target = match &explain.target {
+            ExplainTarget::Statement(target) => target,
+            ExplainTarget::PlanDigest(_) => return schema(tidb_executor::compiler::explain_format(explain)?),
+            _ => return Ok(tidb_planner::explain::explore_schema()),
         };
         if let Stmt::Admin(admin) = &**target {
             if let AdminStmt::Show(show) = &**admin {
-                return self.plan_show(show, ctx).map(drop);
+                return self
+                    .plan_show(show, ctx)?
+                    .output()
+                    .ok_or_else(|| DriverError::unsupported("a SHOW plan has no schema"));
             }
         }
-        tidb_executor::compiler::explain_format(explain)?;
-        self.build_prepared_target(target, ctx)
+        let format = tidb_executor::compiler::explain_format(explain)?;
+        self.build_prepared_target(target, ctx)?;
+        schema(format)
     }
 
     /// The plan of a query or a write inside a prepared statement, with each

@@ -22,6 +22,8 @@
 //! transaction is deterministic test infrastructure, not a second catalog
 //! implementation.
 
+use tidb_kv::storage::{StorageError, TableStorage};
+use tidb_kv::Key;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,6 +132,71 @@ pub trait MetaSnapshot: MetaTransaction + Send {
     /// adapter may use this to tag requests; the in-memory source probe has no
     /// transport and therefore implements it as a no-op.
     fn mark_internal_meta_request(&mut self);
+}
+
+/// A `kv.Transaction` a statement holds as its store, for [`Mutator`]: reads
+/// see its buffered writes, and writes join them.
+pub struct StoreTransaction<'a> {
+    store: &'a dyn TableStorage,
+}
+
+impl<'a> StoreTransaction<'a> {
+    /// The transaction `store` reads and writes through.
+    #[must_use]
+    pub fn new(store: &'a dyn TableStorage) -> Self {
+        Self { store }
+    }
+}
+
+impl MetaTransaction for StoreTransaction<'_> {
+    fn start_ts(&self) -> u64 {
+        self.store.start_ts()
+    }
+
+    /// The store's transaction took its priority and disk-full options when
+    /// it began.
+    fn configure_meta_mutator(&mut self) {}
+}
+
+impl RawTransaction for StoreTransaction<'_> {
+    type Error = MetaError;
+
+    fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        match self.store.get(&Key::from(key.to_vec())) {
+            Ok(value) => Ok(Some(value)),
+            Err(StorageError::NotFound) => Ok(None),
+            Err(error) => Err(MetaError::Storage(error.to_string())),
+        }
+    }
+
+    fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        self.store.set(Key::from(key), value).map_err(|error| MetaError::Storage(error.to_string()))
+    }
+
+    fn delete(&mut self, key: &[u8]) -> Result<()> {
+        self.store.delete(Key::from(key.to_vec())).map_err(|error| MetaError::Storage(error.to_string()))
+    }
+
+    fn scan_prefix(&mut self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let end = Vec::from(Key::from(prefix.to_vec()).prefix_next());
+        let mut pairs = Vec::new();
+        self.iterate_range(prefix, &end, &mut |key, value| {
+            pairs.push((key.to_vec(), value.to_vec()));
+            Ok(())
+        })?;
+        Ok(pairs)
+    }
+
+    fn iterate_range(&mut self, start: &[u8], end: &[u8], visit: &mut RawRangeVisitor<'_, MetaError>) -> Result<()> {
+        let failed = |error: StorageError| MetaError::Storage(error.to_string());
+        let (start, end) = (Key::from(start.to_vec()), Key::from(end.to_vec()));
+        let mut entries = self.store.iter(Some(&start), Some(&end)).map_err(failed)?;
+        while entries.valid() {
+            visit(entries.key().as_bytes(), entries.value())?;
+            entries.next().map_err(failed)?;
+        }
+        Ok(())
+    }
 }
 
 /// Go `kv.Storage.GetSnapshot` boundary used by `IterAllTables`.

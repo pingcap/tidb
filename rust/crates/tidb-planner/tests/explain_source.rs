@@ -45,7 +45,7 @@ fn explain_format_schema_and_context_leaf() {
             .expect("format owns a non-analyze schema");
         assert!(context.in_explain_stmt);
         assert_eq!(context.explain_format, written);
-        assert_eq!(schema.field_names.len(), field_count, "{written}");
+        assert_eq!(schema.1.len(), field_count, "{written}");
     }
 }
 

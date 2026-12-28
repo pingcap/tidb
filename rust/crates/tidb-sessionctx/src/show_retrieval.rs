@@ -32,11 +32,11 @@ pub struct ShowRetrieval {
 impl ShowRetrieval {
     /// Supplies the rows of the `PhysicalShow` numbered `plan_id`, one value
     /// per column of its schema.
-    pub fn supply(&self, plan_id: i32, rows: Vec<Vec<Datum>>) {
+    pub fn supply(&self, plan_id: i32, rows: Arc<Vec<Vec<Datum>>>) {
         self.rows
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(plan_id, Arc::new(rows));
+            .insert(plan_id, rows);
     }
 
     /// The rows supplied for the `PhysicalShow` numbered `plan_id`.

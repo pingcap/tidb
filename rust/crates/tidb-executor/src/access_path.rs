@@ -166,6 +166,8 @@ pub fn statement_read_shape(stmt: &tidb_ast::Stmt, shared_lock_promotion: bool) 
             tidb_ast::AdminStmt::Explain(explain) if explain.analyze => explain
                 .statement()
                 .map_or(StatementReadShape::Unknown, |inner| statement_read_shape(inner, shared_lock_promotion)),
+            // Go `executeAdminSetBDRRole` writes in `e.Ctx().Txn(true)`.
+            tidb_ast::AdminStmt::SetBdrRole(_) | tidb_ast::AdminStmt::UnsetBdrRole => StatementReadShape::Write,
             _ => StatementReadShape::Unknown,
         },
         _ => StatementReadShape::Unknown,
@@ -188,6 +190,8 @@ mod statement_read_shape_tests {
             "INSERT INTO t VALUES (1, 2)",
             "REPLACE INTO t VALUES (1, 2)",
             "EXPLAIN ANALYZE UPDATE t SET v = 1",
+            "ADMIN SET BDR ROLE PRIMARY",
+            "ADMIN UNSET BDR ROLE",
         ] {
             assert_eq!(shape(sql), StatementReadShape::Write, "{sql}");
         }

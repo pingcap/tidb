@@ -19,7 +19,7 @@ long	tidb-ddl::recover_table_by_job_or_name	164
 long	tidb-ddl::reorg_add_index	181
 long	tidb-ddl::run_local_reorg	234
 long	tidb-ddl::transit_one_job_step_and_wait_sync	155
-long	tidb-domain-core::new	154
+long	tidb-domain-core::new	153
 long	tidb-execdetails::fmt	183
 long	tidb-executor-join::build_table	178
 long	tidb-executor-join::drain_chunk_backed_probe	217
@@ -47,7 +47,6 @@ long	tidb-executor::run_multi_update	325
 long	tidb-executor::run_mview_complete_delta_apply	183
 long	tidb-executor::run_update_with_physical	174
 long	tidb-executor::session_statement_context_over	290
-long	tidb-executor::show_create_rows	159
 long	tidb-executor::tables_rows	195
 long	tidb-executor::write_slow_log	269
 long	tidb-expr::cast_to_time_value_in	203
@@ -109,9 +108,9 @@ long	tidb-server::new_cluster_domain	367
 long	tidb-server::route_response_with_context	189
 long	tidb-session::decode_states	151
 long	tidb-session::execute_general	393
-long	tidb-session::open_storage_session_over	275
+long	tidb-session::open_storage_session_over	272
 long	tidb-session::plan_with_executor	172
-long	tidb-session::unbootstrapped	244
+long	tidb-session::unbootstrapped	243
 long	tidb-session::unistore_cluster_session_stack_from_for_keyspace	366
 long	tidb-stmtsummary::add_fast	220
 long	tidb-stmtsummary::apply_record_field	213
@@ -128,7 +127,7 @@ long	tidb-variable::default	219
 merged	tidb-ddl-build::backfill_index_batch	4
 merged	tidb-ddl::alter_table_masking_policy	4
 merged	tidb-executor-join::build_table	4
-merged	tidb-executor::admin_next	7
+merged	tidb-executor::admin_next	6
 merged	tidb-executor::alter_user_stmt	4
 merged	tidb-executor::build_internal	4
 merged	tidb-executor::build_no_range_with_pruning	4
@@ -137,7 +136,6 @@ merged	tidb-executor::build_reader_node	4
 merged	tidb-executor::check_password_reuse_policy	9
 merged	tidb-executor::execute_ddl	4
 merged	tidb-executor::execute_table_task	4
-merged	tidb-executor::fetch_show	12
 merged	tidb-executor::refresh_complete_in_place_locked	8
 merged	tidb-executor::run_mview_complete_delta_apply	4
 merged	tidb-infoschema-issyncer::apply_schema_diff	12

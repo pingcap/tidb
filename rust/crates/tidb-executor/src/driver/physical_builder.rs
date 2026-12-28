@@ -8247,7 +8247,7 @@ fn schema_column_name(column: &Column, ordinal: usize) -> String {
         .map_or_else(|| format!("Column#{}", ordinal + 1), str::to_owned)
 }
 
-fn result_columns(
+fn select_result_columns(
     select: &tidb_ast::SelectStmt,
     schema: &Schema,
     output_names: &[tidb_datatype::FieldName],
@@ -8289,37 +8289,6 @@ fn result_columns(
         .collect()
 }
 
-/// Go's `Plan.OutputNames`: a node that produces no names of its own (a
-/// `Sort`, `TopN`, `Limit` or `Selection` above a set operation) answers its
-/// first child's, so the result columns keep what the query wrote.
-fn forwarded_output_names(plan: &PhysicalPlan) -> &[tidb_datatype::FieldName] {
-    let mut node = plan;
-    loop {
-        let names = node.base().base.output_names();
-        match node.children().first() {
-            Some(child) if names.is_empty() => node = child,
-            _ => return names,
-        }
-    }
-}
-
-/// [`forwarded_output_names`], shared with the plan rather than copied.
-fn forwarded_output_names_shared(plan: &PhysicalPlan) -> tidb_datatype::OutputNames {
-    let mut node = plan;
-    loop {
-        let base = &node.base().base;
-        match node.children().first() {
-            Some(child) if base.output_names().is_empty() => node = child,
-            _ => {
-                return base
-                    .output_names_shared()
-                    .map(|names| tidb_datatype::OutputNames::shared(names.clone()))
-                    .unwrap_or_default()
-            }
-        }
-    }
-}
-
 fn physical_result_columns(names: &[tidb_datatype::FieldName], schema: &Schema) -> super::record_set::ResultColumns {
     schema
         .columns
@@ -8358,7 +8327,7 @@ pub(super) fn planned_result_columns(
     output_names: &[tidb_datatype::FieldName],
 ) -> super::PlannedResultColumns {
     let columns = match query {
-        tidb_ast::QueryStmt::Select(select) => result_columns(select, schema, output_names),
+        tidb_ast::QueryStmt::Select(select) => select_result_columns(select, schema, output_names),
         tidb_ast::QueryStmt::SetOpr(_) => physical_result_columns(output_names, schema),
     };
     // The names `open_query` hands its record set (`recordSet.Fields()`).
@@ -8404,9 +8373,9 @@ pub(super) fn open_query(
     };
     let build_columns = || match query {
         tidb_ast::QueryStmt::Select(select) => {
-            result_columns(select, root.schema(), physical.base().base.output_names())
+            select_result_columns(select, root.schema(), physical.base().base.output_names())
         }
-        tidb_ast::QueryStmt::SetOpr(_) => physical_result_columns(forwarded_output_names(physical), root.schema()),
+        tidb_ast::QueryStmt::SetOpr(_) => physical_result_columns(physical.output_names(), root.schema()),
     };
     // A kept point get's plan answers with the same columns every time.
     let columns = match &keep {
@@ -8414,7 +8383,7 @@ pub(super) fn open_query(
         None => build_columns(),
     };
     // Go `recordSet.Fields()` reads the names captured before optimization.
-    let output_names = forwarded_output_names_shared(physical);
+    let output_names = physical.output_names_shared();
     let current_db = ctx.current_database_shared().cloned();
     crate::notify_before_executor_first_run(ctx)?;
     crate::adapter::check_select_for_update(physical, ctx)?;
@@ -8592,8 +8561,8 @@ pub(super) fn open_show(
     prepare_execution_plan(physical, catalog, ctx)?;
     crate::explain::publish_physical_process_info(ctx, physical, catalog)?;
     let root = build(physical, catalog, ctx)?;
-    let columns = physical_result_columns(forwarded_output_names(physical), root.schema());
-    let output_names = forwarded_output_names_shared(physical);
+    let columns = physical_result_columns(physical.output_names(), root.schema());
+    let output_names = physical.output_names_shared();
     let current_db = ctx.current_database_shared().cloned();
     crate::notify_before_executor_first_run(ctx)?;
     super::RecordSet::open(root, columns, ctx.statement_memory())

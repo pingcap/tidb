@@ -23,7 +23,7 @@ func	pkg/dxf/importinto/taskinfo	3
 func	pkg/dxf/operator	1
 func	pkg/errctx	1
 func	pkg/errno	1
-func	pkg/executor	256
+func	pkg/executor	252
 func	pkg/executor/aggfuncs	59
 func	pkg/executor/aggregate	4
 func	pkg/executor/importer	8
@@ -86,7 +86,7 @@ func	pkg/planner	2
 func	pkg/planner/cardinality	9
 func	pkg/planner/cascades/memo	1
 func	pkg/planner/cascades/old	115
-func	pkg/planner/core	219
+func	pkg/planner/core	214
 func	pkg/planner/core/constraint	1
 func	pkg/planner/core/generator/hash64_equals	5
 func	pkg/planner/core/generator/plan_cache	3

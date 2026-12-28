@@ -1891,7 +1891,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     /// nothing (captured: root's `SHOW GRANTS FOR 'u1'@'%'` omits the
     /// database line that u1's own `SHOW GRANTS` shows through its active
     /// role).
-    fn show_grants_rows(
+    fn fetch_show_grants(
         &mut self,
         show_user: Option<&tidb_ast::UserSpec>,
         show_roles: &[tidb_ast::RoleIdentity],

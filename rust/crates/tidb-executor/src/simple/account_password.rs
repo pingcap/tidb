@@ -661,7 +661,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
     /// DOES reflect the real `account_locked` flag (shared with `is_role`;
     /// a `CREATE ROLE` account therefore prints `ACCOUNT LOCK` here, matching
     /// Go).
-    fn show_create_user_rows(
+    fn fetch_show_create_user(
         &mut self,
         spec: &tidb_ast::UserSpec,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {

@@ -2029,9 +2029,6 @@ pub fn gen_brief_plan(
             root,
         );
         let mut explain_context = crate::explain::ExplainContext::default();
-        explain
-            .prepare_schema(&mut explain_context)
-            .map_err(|error| tidb_driver_error::DriverError::unsupported(error.to_string()))?;
         let rendered = explain
             .render_result(&mut explain_context)
             .map_err(|error| tidb_driver_error::DriverError::unsupported(error.to_string()))?;

@@ -16,7 +16,8 @@
 //! and `QUERY WATCH REMOVE` (`ExecDropQueryWatch`) over the domain's runaway
 //! manager.
 
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_datatype::Datum;
+use tidb_executor::sessionctx::SessionContext as _;
 use tidb_driver_error::DriverError;
 use tidb_executor::StmtOutput;
 use tidb_proto::resource_manager as rmpb;
@@ -46,10 +47,7 @@ impl Session {
         let mut record = self.from_query_watch_option_list(&stmt.options)?;
         validate_watch_record(&mut record, manager.resource_group_ctl.as_ref())?;
         let id = manager.add_runaway_watch(&record).map_err(unknown)?;
-        Ok(StmtOutput::Rows {
-            columns: vec![("WATCH_ID".to_owned(), FieldType::new(FieldTypeCode::LongLong))],
-            rows: vec![vec![Datum::UInt(id)]],
-        })
+        Ok(self.plan_rows(tidb_planner::show_schema::build_add_query_watch_schema(), vec![vec![Datum::UInt(id)]]))
     }
 
     /// Go `fromQueryWatchOptionList`.

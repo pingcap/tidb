@@ -397,15 +397,9 @@ pub trait MviewCompareExec: MvSession {
             }
             return Ok(StmtOutput::Affected(0));
         }
-        let (schema_columns, names) = tidb_planner::show_schema::build_compare_materialized_view_schema();
-        let columns = schema_columns
-            .columns
-            .iter()
-            .zip(names)
-            .map(|(column, name)| (name.names.column.original.to_string(), column.ret_type.as_deref().map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::String), tidb_datatype::FieldType::clone)))
-            .collect();
         let summary = format_compare_materialized_view_summary(last_success_read_tso, diff_rows, &self.vars().session_time_zone());
-        Ok(StmtOutput::Rows { columns, rows: vec![vec![Datum::String(tidb_datatype::StringDatum::new(summary, tidb_charset::Collation::Utf8Mb4Bin))]] })
+        let rows = vec![vec![Datum::String(tidb_datatype::StringDatum::new(summary, tidb_charset::Collation::Utf8Mb4Bin))]];
+        Ok(self.plan_rows(tidb_planner::show_schema::build_compare_materialized_view_schema(), rows))
     }
 
     /// Go master `precheckCompareMaterializedViewCurrentState`.

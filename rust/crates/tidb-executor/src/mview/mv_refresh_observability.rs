@@ -19,7 +19,7 @@
 
 use super::mview_refresh::MviewRefreshExec as _;
 use tidb_ast::{RefreshMaterializedViewMode, RefreshMaterializedViewStmt};
-use tidb_datatype::{Datum, FieldType};
+use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
 use crate::sessionctx::StmtOutput;
 use tidb_sqlescape::SqlArg;
@@ -252,24 +252,12 @@ fn format_mv_refresh_profile_plan_rows(rows: &[Vec<String>]) -> Vec<String> {
 }
 
 /// The `refresh steps` result of DRY RUN and WITH PROFILE.
-fn refresh_steps_output(rows: Vec<String>) -> StmtOutput {
-    let (schema_columns, names) = tidb_planner::show_schema::build_refresh_observe_schema();
-    let columns = schema_columns
-        .columns
-        .iter()
-        .zip(names)
-        .map(|(column, name)| {
-            (
-                name.names.column.original.to_string(),
-                column.ret_type.as_deref().map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::String), tidb_datatype::FieldType::clone),
-            )
-        })
-        .collect();
+fn refresh_steps_output<S: MvSession>(session: &mut S, rows: Vec<String>) -> StmtOutput {
     let rows = rows
         .into_iter()
         .map(|row| vec![Datum::String(tidb_datatype::StringDatum::new(row, tidb_charset::Collation::Utf8Mb4Bin))])
         .collect();
-    StmtOutput::Rows { columns, rows }
+    session.plan_rows(tidb_planner::show_schema::build_refresh_observe_schema(), rows)
 }
 
 
@@ -360,7 +348,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
                     .map(crate::StatementMemory::from_parts),
             );
         let physical = plan.get::<tidb_planner_core_operator_physicalop::PhysicalPlan>()?;
-        let (_, rows) = self
+        let rows = self
             .with_catalog_mut(|catalog| {
                 crate::explain_connection_plan(&physical, catalog, &ctx, tidb_sessionctx::explain_format::ExplainFormat::Row)
             })
@@ -394,7 +382,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
                 rows.extend(format_mv_refresh_profile_plan_rows(&runtime.plan_rows));
             }
         }
-        Ok(refresh_steps_output(rows))
+        Ok(refresh_steps_output(self, rows))
     }
 
     /// Go master `RefreshMaterializedViewDryRunExec.generateRows`.
@@ -452,7 +440,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
             };
             rows.extend(format_mv_refresh_dry_run_plan_rows(step_rows));
         }
-        Ok(refresh_steps_output(rows))
+        Ok(refresh_steps_output(self, rows))
     }
 
     /// Go master `prepareMVRefreshObserveInternalSession`: a system session
@@ -577,7 +565,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
         // is unset) and the id column's are stripped by the formatter, which
         // the row format with ids gives once formatted.
         let format = tidb_sessionctx::explain_format::ExplainFormat::Row;
-        let (_, rows) = sys.with_planning_catalog(|catalog| match &plan {
+        let rows = sys.with_planning_catalog(|catalog| match &plan {
             tidb_planner::common_plans::Plan::MViewCompleteDeltaApply(apply) => {
                 crate::explain_mview_complete_delta_apply(apply, catalog, &ctx, format)
             }

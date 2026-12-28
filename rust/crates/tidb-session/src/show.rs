@@ -177,13 +177,13 @@ impl tidb_executor::show::exec::ShowExec for Session {
         self.process.as_ref().map(|guard| guard.registry().clone())
     }
 
-    fn show_session_states_rows(&self) -> Result<Vec<Vec<Datum>>, DriverError> {
+    fn fetch_show_session_states(&self) -> Result<Vec<Vec<Datum>>, DriverError> {
         Session::fetch_show_session_states(self)
     }
 
     /// Go fetchClusterConfig checks CONFIG before discovery and reports per-node
     /// failures as warnings while retaining successful nodes.
-    fn cluster_config_table_rows(
+    fn fetch_cluster_config(
         &mut self,
         filters: &[tidb_planner::memtable_predicate_extractor::ClusterTableFilter],
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
@@ -353,13 +353,6 @@ impl tidb_executor::admin::AdminExec for Session {
         Session::execute_statement_owned(self, stmt, sql)
     }
 
-    /// Go `meta.Mutator`'s `BDRRole` key on the session's store.
-    fn bdr_role_store(&self) -> Result<std::sync::Arc<dyn BdrRoleStore>, DriverError> {
-        self.bdr_role_store.clone().ok_or_else(|| {
-            DriverError::unsupported("ADMIN SET/UNSET/SHOW BDR ROLE needs this node's TiKV meta store")
-        })
-    }
-
     fn flush_session_plan_cache(
         &mut self,
         scope: tidb_ast::AdminPlanCacheScope,
@@ -385,6 +378,12 @@ impl tidb_executor::admin::AdminExec for Session {
             .open_system_session()
             .map_err(tidb_driver_error::DriverError::from)?;
         Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(session)))
+    }
+
+    fn txn(&mut self) -> Result<std::sync::Arc<dyn tidb_kv::storage::TableStorage>, DriverError> {
+        self.begin_implicit_transaction()?;
+        self.transaction_store()
+            .ok_or_else(|| DriverError::unsupported("this session has no transaction"))
     }
 
     fn admin_check_count(&mut self, sql: &str, snapshot: u64) -> Result<i64, DriverError> {
@@ -434,7 +433,7 @@ impl tidb_executor::admin::AdminExec for Session {
 
     /// Go `Compile` + `runStmt` for a SHOW the planner builds: the statement
     /// the preprocess walk resolved (`resolveShowStmt`), planned (`buildShow` and the
-    /// optimizer), its `PhysicalShow`'s rows fetched ([`Self::fetch_show`],
+    /// optimizer), its `PhysicalShow`'s rows fetched ([`Self::fetch_all`],
     /// Go `ShowExec.fetchAll`), and the plan's selections, limit, projection
     /// and sort run over them. Planning and running read the statement's
     /// catalog (its snapshot and temporary tables); fetching holds none, so
@@ -552,13 +551,19 @@ impl Session {
         self.drain_eval_warnings(ctx);
         // A selection the optimizer folded to false leaves no `PhysicalShow`
         // to fetch for, as Go builds no `ShowExec` under a `TableDual`.
-        if let Some(leaf) = tidb_executor::driver::physical_show_of(&physical).cloned() {
-            let rows = self.fetch_show(&leaf)?;
-            ctx.show_retrieval().supply(leaf.base.base.id(), rows);
+        let leaf = tidb_executor::driver::physical_show_of(&physical).cloned();
+        let result = match &leaf {
+            Some(leaf) => {
+                let result = std::sync::Arc::new(self.fetch_all(leaf)?);
+                ctx.show_retrieval().supply(leaf.base.base.id(), std::sync::Arc::clone(&result));
+                Some(result)
+            }
+            None => None,
+        };
+        let mut output = tidb_executor::admin::AdminExec::run_physical_show(self, &mut physical, ctx)?;
+        if let (StmtOutput::Rows { columns, .. }, Some(result)) = (&mut output, &result) {
+            tidb_executor::show::exec::raise_varchar_flen(columns, result);
         }
-        let (columns, rows) = self.with_catalog_retrieving(ctx, |catalog| {
-            tidb_executor::driver::open_show_plan(&mut physical, catalog, ctx)?.collect()
-        })?;
-        Ok(StmtOutput::Rows { columns, rows })
+        Ok(output)
     }
 }

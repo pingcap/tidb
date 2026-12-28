@@ -28,6 +28,7 @@ use tidb_planner_core_operator_logicalop::ShowContents;
 use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 
+use crate::show::exec::wrong_object;
 use super::mview_refresh::{datum_i64, datum_u64, is_table_not_exists, plain, sys_sql};
 use super::MvSession;
 
@@ -42,12 +43,6 @@ const MATERIALIZED_VIEW_TABLE_PRIVS: [tidb_mysql::PrivilegeType; 5] = [
 
 fn string(value: &str) -> Datum {
     Datum::new_string_datum(value.to_owned())
-}
-
-fn wrong_object(schema: &str, name: &str, kind: &str) -> DriverError {
-    DriverError::Mysql(MysqlError::from_terror(
-        &tidb_exeerrors::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[schema.to_owned().into(), name.to_owned().into(), kind.to_owned().into()]),
-    ))
 }
 
 fn database_not_exists(schema: &str) -> DriverError {
@@ -244,9 +239,9 @@ pub trait MviewShowExec: MvSession {
                     string(&show_create_materialized_view_log(&base, &mlog, ansi_quotes)),
                 ]])
             }
-            ShowStmtType::MaterializedViewRemainLogs => self.show_materialized_view_remain_logs(&catalog, &schema, &name),
+            ShowStmtType::MaterializedViewRemainLogs => self.fetch_show_materialized_view_remain_logs(&catalog, &schema, &name),
             ShowStmtType::MaterializedViewLogWaitPurge => {
-                self.show_materialized_view_log_wait_purge(&catalog, &schema, &name)
+                self.fetch_show_materialized_view_log_wait_purge(&catalog, &schema, &name)
             }
             other => Err(DriverError::unsupported(format!("SHOW {other:?} is not a materialized view form"))),
         }
@@ -310,7 +305,7 @@ pub trait MviewShowExec: MvSession {
 
     /// Go master `fetchShowMaterializedViewRemainLogs`: for each of the
     /// view's logs, the rows logged after its last successful read.
-    fn show_materialized_view_remain_logs(
+    fn fetch_show_materialized_view_remain_logs(
         &self,
         catalog: &Catalog,
         schema: &str,
@@ -392,7 +387,7 @@ pub trait MviewShowExec: MvSession {
 
     /// Go master `fetchShowMaterializedViewLogWaitPurge`: the log's rows a
     /// purge now would delete.
-    fn show_materialized_view_log_wait_purge(
+    fn fetch_show_materialized_view_log_wait_purge(
         &self,
         catalog: &Catalog,
         schema: &str,

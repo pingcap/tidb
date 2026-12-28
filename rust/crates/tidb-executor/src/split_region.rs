@@ -30,34 +30,9 @@ use tidb_util_regionsplit::{
     build_handle_cols_for_split, get_split_idx_physical_start_and_other_idx_keys, get_split_index_keys,
     get_split_table_keys, SplitHandleCols,
 };
-use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone};
+use tidb_datatype::{Datum, SessionTimeZone};
 use tidb_hack::GoCaseCompare;
 use tidb_log::{Field, Value};
-
-/// Go `buildSplitRegionsSchema`: `TOTAL_SPLIT_REGION` and
-/// `SCATTER_FINISH_RATIO`, both built by `buildColumnWithName`, which marks a
-/// numeric column UNSIGNED and binary.
-#[must_use]
-pub fn build_split_regions_schema() -> Vec<(String, FieldType)> {
-    let column = |code: FieldTypeCode, flen: i64| {
-        let mut field_type = FieldType::new(code);
-        field_type.set_flen(flen);
-        field_type.add_flags(FieldTypeFlags::UNSIGNED);
-        field_type.set_charset_name("binary");
-        field_type.set_collation_name("binary");
-        field_type
-    };
-    vec![
-        (
-            "TOTAL_SPLIT_REGION".to_owned(),
-            column(FieldTypeCode::LongLong, 4),
-        ),
-        (
-            "SCATTER_FINISH_RATIO".to_owned(),
-            column(FieldTypeCode::Double, 8),
-        ),
-    ]
-}
 
 /// Go `checkScatterRegionFinishBackOff`: the backoff a region still gets
 /// once the split's time budget is spent.

@@ -160,8 +160,8 @@ pub fn select_fields(columns: &[(String, FieldType)]) -> Vec<ResultFieldMetadata
             table: Default::default(),
             org_table: Default::default(),
             name: name.as_str().into(),
-            org_name: name.as_str().into(),
-            empty_org_name: false,
+            org_name: Default::default(),
+            empty_org_name: true,
             field_type: result_field_type(field_type),
         })
         .collect()

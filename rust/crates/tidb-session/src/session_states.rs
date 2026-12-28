@@ -21,7 +21,7 @@ use tidb_executor::compiler::PrepareExec;
 use crate::Session;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
 use tidb_terror::MysqlError;
 use tidb_sessionstates::{PreparedStmtInfo, SessionStates};
@@ -468,15 +468,4 @@ pub fn parse_session_states(text: &str) -> Result<SessionStates, DriverError> {
         )));
     }
     tidb_sessionstates::decode_session_states(text).map_err(invalid_state)
-}
-
-fn columns() -> Vec<(String, FieldType)> {
-    ["Session_states", "Session_token"]
-        .into_iter()
-        .map(|name| (name.to_owned(), FieldType::new(FieldTypeCode::Json)))
-        .collect()
-}
-
-pub(crate) fn prepared_columns(statement: &tidb_ast::Stmt) -> Option<Vec<(String, FieldType)>> {
-    matches!(statement, tidb_ast::Stmt::Admin(admin) if matches!(&**admin, tidb_ast::AdminStmt::Show(show) if show.tp == tidb_ast::ShowStmtType::SessionStates)).then(columns)
 }

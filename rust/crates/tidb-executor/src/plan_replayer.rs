@@ -19,7 +19,7 @@
 //! file. The archive itself is `tidb_domain::plan_replayer`'s
 //! `DumpPlanReplayerInfo`, which the session runs as Go's `sctx`.
 
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_datatype::Datum;
 use tidb_domain::plan_replayer as replayer;
 use std::collections::BTreeSet;
 
@@ -86,14 +86,6 @@ fn is_plan_replayer_download_url(token: &str) -> bool {
         .is_ok_and(|url| (url.scheme == b"http" || url.scheme == b"https") && !url.host.is_empty())
 }
 
-/// Go `buildPlanReplayer`'s output schema.
-fn item_value_columns() -> Vec<(String, FieldType)> {
-    vec![
-        ("Item".to_owned(), FieldType::new(FieldTypeCode::Varchar)),
-        ("Value".to_owned(), FieldType::new(FieldTypeCode::Varchar)),
-    ]
-}
-
 /// Go `validPlanReplayerDigest`: 1 to 128 hexadecimal characters.
 fn valid_plan_replayer_digest(digest: &str) -> bool {
     (1..=128).contains(&digest.len()) && digest.bytes().all(|c| c.is_ascii_hexdigit())
@@ -148,7 +140,7 @@ pub trait PlanReplayerSession {
 }
 
 /// Go `PlanReplayerExec` and `PlanReplayerLoadExec` over a session.
-pub trait PlanReplayerExec: PlanReplayerSession {
+pub trait PlanReplayerExec: PlanReplayerSession + crate::sessionctx::SessionContext {
     /// Go `PlanReplayerExec.Next`.
     fn plan_replayer_stmt(
         &mut self,
@@ -233,9 +225,9 @@ pub trait PlanReplayerExec: PlanReplayerSession {
                     return Err(DriverError::Mysql(tidb_terror::MysqlError::unknown("plan replayer: sql is empty")));
                 };
                 let token = self.plan_replayer_dump(&mut dump_info, exec_stmts)?;
-                Ok(Some(StmtOutput::Rows {
-                    columns: item_value_columns(),
-                    rows: plan_replayer_dump_result(&token)
+                Ok(Some(self.plan_rows(
+                    tidb_planner::show_schema::plan_replayer_schema(),
+                    plan_replayer_dump_result(&token)
                         .into_iter()
                         .map(|row| {
                             row.map(|text| {
@@ -247,7 +239,7 @@ pub trait PlanReplayerExec: PlanReplayerSession {
                             .to_vec()
                         })
                         .collect(),
-                }))
+                )))
             }
         }
     }
@@ -395,7 +387,7 @@ pub trait PlanReplayerExec: PlanReplayerSession {
     }
 }
 
-impl<T: PlanReplayerSession + ?Sized> PlanReplayerExec for T {}
+impl<T: PlanReplayerSession + crate::sessionctx::SessionContext + ?Sized> PlanReplayerExec for T {}
 
 /// Go `domain.PlanReplayerSchemaMetaFile`.
 const PLAN_REPLAYER_SCHEMA_META_FILE: &str = "schema_meta.txt";

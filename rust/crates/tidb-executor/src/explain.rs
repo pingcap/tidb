@@ -21,7 +21,7 @@
 mod memory_debug;
 pub(crate) use memory_debug::MemoryDebugMode;
 use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_datatype::{Datum, FieldType};
 use tidb_planner::explain::{
     Explain as PlannerExplain, ExplainContext as PlannerExplainContext, ExplainOperator,
 };
@@ -29,7 +29,7 @@ use tidb_planner_core_operator_physicalop::PhysicalPlan;
 
 use tidb_planner::find_best_task::coster::Ver2Coster;
 
-use crate::driver::{run_delete_stmt_with_physical, run_insert_stmt_with_physical_and_visits, run_update_stmt_with_physical, DriverError, SelectMeta};
+use crate::driver::{run_delete_stmt_with_physical, run_insert_stmt_with_physical_and_visits, run_update_stmt_with_physical, DriverError};
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_sessionctx::explain_format::ExplainFormat;
 #[allow(unused_imports)]
@@ -419,7 +419,7 @@ fn process_plan_info_over(
             .with_executor_runtime_stats_source(None);
         info.plan_explain_rows = explain_connection_plan(physical, catalog, &ctx, ExplainFormat::Row)
             .ok()
-            .map(|(_, rows)| {
+            .map(|rows| {
                 std::sync::Arc::new(
                     rows.iter()
                         .map(|row| {
@@ -503,7 +503,7 @@ fn explain_ru_rows(
     physical: &PhysicalPlan,
     scalar_subqueries: &[std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryPlan>],
     writes: crate::statement_ru_plan_walk::StatementRuWriteSnapshot,
-) -> SelectMeta {
+) -> ExplainRows {
     let flat = tidb_planner::flat_plan::flatten_physical_plan(physical, true, scalar_subqueries);
     let source = statement_context.executor_runtime_stats_source();
     // Go: without a collector nothing is registered, and RenderResult falls
@@ -545,14 +545,7 @@ fn explain_ru_rows(
         &flat,
         ru_result.as_ref().map(Option::as_ref),
     );
-    let field_type = FieldType::new(FieldTypeCode::VarString);
-    (
-        tidb_planner::common_plans::EXPLAIN_RU_FIELD_NAMES
-            .iter()
-            .map(|name| ((*name).to_owned(), field_type.clone()))
-            .collect(),
-        rows.iter().map(|row| row.iter().map(|value| text(value)).collect()).collect(),
-    )
+    rows.iter().map(|row| row.iter().map(|value| text(value)).collect()).collect()
 }
 
 fn render_physical_plan(
@@ -564,9 +557,9 @@ fn render_physical_plan(
     analyze: bool,
     runtime: bool,
     scalar_subqueries: &[std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryPlan>],
-) -> Result<SelectMeta, DriverError> {
+) -> Result<ExplainRows, DriverError> {
     if matches!(format, ExplainFormat::Vars) {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     }
     if matches!(format, ExplainFormat::Dot) {
         return Ok(explain_dot_rows(physical));
@@ -600,17 +593,10 @@ fn render_physical_plan(
             false,
             scalar_subqueries,
         );
-        let field_type = FieldType::new(FieldTypeCode::VarString);
         return Ok(if matches!(format, ExplainFormat::TidbJson) {
-            (
-                vec![("TiDB_JSON".to_owned(), field_type)],
-                vec![vec![text(&explain_tidb_json(&roots, analyze, total_memory_consumed(statement_context, analyze)))]],
-            )
+            vec![vec![text(&explain_tidb_json(&roots, analyze, total_memory_consumed(statement_context, analyze)))]]
         } else {
-            (
-                vec![("binary plan".to_owned(), field_type)],
-                vec![vec![text(&explain_binary_plan(statement_context, physical, roots))]],
-            )
+            vec![vec![text(&explain_binary_plan(statement_context, physical, roots))]]
         });
     }
     if matches!(format, ExplainFormat::Hint) {
@@ -622,11 +608,7 @@ fn render_physical_plan(
             &statement_context.block_as_names(),
         );
         hints.extend(statement_context.explain_table_hints().iter().cloned());
-        let varchar = FieldType::new(FieldTypeCode::VarString);
-        return Ok((
-            vec![("hint".to_owned(), varchar)],
-            vec![vec![text(&tidb_hint::restore_optimizer_hints(&hints))]],
-        ));
+        return Ok(vec![vec![text(&tidb_hint::restore_optimizer_hints(&hints))]]);
     }
     let ignore_explain_id_suffix = matches!(format, ExplainFormat::Brief | ExplainFormat::PlanTree);
     if analyze && matches!(format, ExplainFormat::TrueCardCost) {
@@ -660,25 +642,13 @@ fn render_physical_plan(
     );
 
     let mut rows = Vec::new();
-    let mut columns = Vec::new();
     for root in roots {
         let mut explain = PlannerExplain::new(format, analyze, root);
         let mut explain_context = PlannerExplainContext::default();
-        let schema = explain
-            .prepare_schema(&mut explain_context)
-            .map_err(|error| DriverError::unsupported(error.to_string()))?;
         let rendered = explain
             .render_result(&mut explain_context)
             .map_err(|error| DriverError::unsupported(error.to_string()))?
             .to_vec();
-        if columns.is_empty() {
-            let field_type = FieldType::new(FieldTypeCode::VarString);
-            columns = schema
-                .field_names
-                .into_iter()
-                .map(|name| (name.to_owned(), field_type.clone()))
-                .collect();
-        }
         rows.extend(
             rendered
                 .iter()
@@ -689,7 +659,7 @@ fn render_physical_plan(
         // Go `row[7] = row[7] + "(Total: " + ... + ")"`, whatever column that is.
         row[7] = text(&format!("{}(Total: {total})", row[7].sql_string().unwrap_or_default()));
     }
-    Ok((columns, rows))
+    Ok(rows)
 }
 
 /// Go `Explain.RenderResult` under the memory debug mode: the most the
@@ -711,19 +681,15 @@ fn total_memory_consumed(ctx: &crate::StmtContext, analyze: bool) -> Option<Stri
 ///
 /// Go's `Update`, `Delete` and `Insert` are no `base.PhysicalPlan`, so their
 /// graph has no row.
-fn explain_dot_rows(physical: &PhysicalPlan) -> SelectMeta {
-    let field_type = FieldType::new(FieldTypeCode::VarString);
+fn explain_dot_rows(physical: &PhysicalPlan) -> ExplainRows {
     if matches!(physical, PhysicalPlan::Dml(_)) {
-        return (vec![("dot contents".to_owned(), field_type)], Vec::new());
+        return Vec::new();
     }
     let mut buffer = String::new();
     buffer.push_str(&format!("\ndigraph {} {{\n", physical.explain_id(false)));
     prepare_task_dot(physical, false, "root", &mut buffer);
     buffer.push_str("}\n");
-    (
-        vec![("dot contents".to_owned(), field_type)],
-        vec![vec![text(&buffer)]],
-    )
+    vec![vec![text(&buffer)]]
 }
 
 /// Go `Explain.prepareTaskDot`: a `cluster<N>` subgraph for the task, with one
@@ -790,7 +756,7 @@ fn render_built_plan(
     catalog: &SessionExtendedInfoSchema,
     format: ExplainFormat,
     scalar_subqueries: &[std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryPlan>],
-) -> Result<SelectMeta, DriverError> {
+) -> Result<ExplainRows, DriverError> {
     // Go `ExecStmt.Exec` over the `Explain` plan: its target's plan digest
     // is published (and runaway-checked) before the executor is built.
     publish_physical_process_info(ctx, physical, catalog)?;
@@ -805,7 +771,7 @@ fn render_physical_query(
     ctx: &crate::StmtContext,
     format: ExplainFormat,
     analyze: bool,
-) -> Result<SelectMeta, DriverError> {
+) -> Result<ExplainRows, DriverError> {
     tidb_planner::preprocess::validate_query_usage(query, ctx)?;
     let (mut physical, scalar_subqueries) =
         crate::driver::optimize_query_stmt_with_scalar_subqueries(query, catalog, current_db, ctx)?;
@@ -845,7 +811,7 @@ pub fn explain_mview_complete_delta_apply(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
-) -> Result<SelectMeta, DriverError> {
+) -> Result<ExplainRows, DriverError> {
     let mut physical = plan
         .root
         .clone()
@@ -862,7 +828,7 @@ pub fn explain_mview_delta_merge(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
-) -> Result<SelectMeta, DriverError> {
+) -> Result<ExplainRows, DriverError> {
     let mut physical = crate::driver::mview_delta_merge::planned(plan)?.root.clone();
     crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
     render_physical_plan(ctx, ctx, &physical, catalog, format, false, false, &[])
@@ -906,7 +872,7 @@ pub fn explain_import_into(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
-) -> Result<SelectMeta, DriverError> {
+) -> Result<ExplainRows, DriverError> {
     let select_plan = import.select_plan.as_deref().map(|select| match select {
         tidb_planner::common_plans::Plan::Physical(select) => select.deep_clone(),
         _ => unreachable!("the SELECT of an import is optimized"),
@@ -924,7 +890,7 @@ pub fn explain_physical_plan(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
-) -> Result<SelectMeta, DriverError> {
+) -> Result<ExplainRows, DriverError> {
     let mut physical = physical.deep_clone();
     crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
     render_built_plan(ctx, &physical, catalog, format, &[])
@@ -938,7 +904,7 @@ pub fn explain_connection_plan(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
-) -> Result<SelectMeta, DriverError> {
+) -> Result<ExplainRows, DriverError> {
     let mut physical = physical.deep_clone();
     crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
     // Go `Explain.RenderResult`: the analyze rows, from the target's
@@ -947,76 +913,46 @@ pub fn explain_connection_plan(
     render_physical_plan(ctx, ctx, &physical, catalog, format, runtime, runtime, &[])
 }
 
-/// Go `Explain.RenderResult` for a target whose brief binary plan it decodes
-/// (`shouldDecodeBriefBinaryPlan`): `prepareSchema`'s columns for the format
-/// and whether the target has a collector, and `DecodeBinaryPlan4Connection`'s
-/// rows.
-///
-/// Go `PhysicalExplain` schema's field types: one string per field name of
-/// the format.
 /// Go `Explain.RenderResult` over a DDL target (`EXPLAIN [ANALYZE] ALTER
 /// TABLE`): its plan flattens to no operator (`flattenSingle` skips the
 /// `_0` it has), so the row formats answer no row, while `hint`, `binary`
 /// and `tidb_json` append their one cell -- the statement's table hints, an
 /// empty binary plan, and `JSONToString(nil)`.
-///
-/// # Errors
-/// A format whose schema Go refuses.
-pub fn explain_ddl_plan(
-    statement_context: &crate::StmtContext,
-    format: ExplainFormat,
-    analyze: bool,
-) -> Result<SelectMeta, DriverError> {
-    let explain = PlannerExplain::new(format, analyze, ExplainOperator::new(String::new(), 0));
-    let schema = explain
-        .prepare_schema(&mut PlannerExplainContext::default())
-        .map_err(|error| DriverError::unsupported(error.to_string()))?;
-    let field_type = FieldType::new(FieldTypeCode::VarString);
-    let columns = schema.field_names.into_iter().map(|name| (name.to_owned(), field_type.clone())).collect();
-    let rows = match format {
+#[must_use]
+pub fn explain_ddl_plan(statement_context: &crate::StmtContext, format: ExplainFormat) -> ExplainRows {
+    match format {
         ExplainFormat::Hint => vec![vec![text(&tidb_hint::restore_optimizer_hints(statement_context.explain_table_hints()))]],
         ExplainFormat::Binary => vec![vec![text("")]],
         ExplainFormat::TidbJson => vec![vec![text("null\n")]],
         _ => Vec::new(),
-    };
-    Ok((columns, rows))
+    }
+}
+
+/// [`tidb_planner::explain::prepare_schema`] with the driver's error;
+/// `runtime` when the target is analyzed or has runtime statistics.
+///
+/// # Errors
+/// A format Go refuses.
+pub fn explain_schema(format: ExplainFormat, runtime: bool) -> Result<tidb_planner::show_schema::PlanSchema, DriverError> {
+    tidb_planner::explain::prepare_schema(format, runtime, false)
+        .map_err(|error| DriverError::unsupported(error.to_string()))
 }
 
 fn explain_field_types(format: ExplainFormat, analyze: bool) -> Result<Vec<FieldType>, DriverError> {
-    let explain = PlannerExplain::new(
-        format,
-        analyze,
-        ExplainOperator::new(String::new(), 0),
-    );
-    let schema = explain
-        .prepare_schema(&mut PlannerExplainContext::default())
-        .map_err(|error| DriverError::unsupported(error.to_string()))?;
-    Ok(vec![FieldType::new(FieldTypeCode::VarString); schema.field_names.len()])
+    let (schema, _) = explain_schema(format, analyze)?;
+    Ok(schema.columns.iter().map(|column| column.ret_type.as_deref().expect("a schema column has a type").clone()).collect())
 }
 
+/// Go `Explain.RenderResult` for a target whose brief binary plan it decodes
+/// (`shouldDecodeBriefBinaryPlan`): `DecodeBinaryPlan4Connection`'s rows.
+///
 /// # Errors
 /// A brief plan that does not decode.
 pub fn explain_connection_brief_plan(
     brief_binary_plan: &str,
     format: ExplainFormat,
-    runtime: bool,
-) -> Result<SelectMeta, DriverError> {
-    let mut explain = PlannerExplain::new(
-        format,
-        false,
-        ExplainOperator::new(String::new(), 0),
-    );
-    explain.runtime_stats = runtime;
-    let schema = explain
-        .prepare_schema(&mut PlannerExplainContext::default())
-        .map_err(|error| DriverError::unsupported(error.to_string()))?;
-    let field_type = FieldType::new(FieldTypeCode::VarString);
-    let columns = schema
-        .field_names
-        .into_iter()
-        .map(|name| (name.to_owned(), field_type.clone()))
-        .collect();
-    let rows = tidb_plancodec::decode_binary_plan_for_connection(
+) -> Result<ExplainRows, DriverError> {
+    Ok(tidb_plancodec::decode_binary_plan_for_connection(
         brief_binary_plan,
         format.as_str(),
         false,
@@ -1024,8 +960,7 @@ pub fn explain_connection_brief_plan(
     .map_err(|error| DriverError::unsupported(error.to_string()))?
     .iter()
     .map(|row| row.iter().map(|value| text(value)).collect())
-    .collect();
-    Ok((columns, rows))
+    .collect())
 }
 
 /// Go `buildExplain`: an analyzed statement renders from the statement's
@@ -1057,7 +992,7 @@ pub fn explain_analyze_physical_plan(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
-) -> Result<SelectMeta, DriverError> {
+) -> Result<ExplainRows, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
     let mut physical = physical.deep_clone();
@@ -1080,7 +1015,7 @@ pub fn explain_select_stmt(
     current_db: &str,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
-) -> Result<SelectMeta, DriverError> {
+) -> Result<ExplainRows, DriverError> {
     render_physical_query(
         &tidb_ast::QueryStmt::Select(Box::new(select.clone())),
         catalog,
@@ -1118,7 +1053,7 @@ pub fn explain_set_opr_stmt(
     current_db: &str,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
-) -> Result<SelectMeta, DriverError> {
+) -> Result<ExplainRows, DriverError> {
     render_physical_query(
         &tidb_ast::QueryStmt::SetOpr(Box::new(set_opr.clone())),
         catalog,
@@ -1141,7 +1076,7 @@ pub fn explain_analyze_select_stmt(
     current_db: &str,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
-) -> Result<SelectMeta, DriverError> {
+) -> Result<ExplainRows, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
     render_physical_query(
@@ -1161,7 +1096,7 @@ pub fn explain_analyze_set_opr_stmt(
     current_db: &str,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
-) -> Result<SelectMeta, DriverError> {
+) -> Result<ExplainRows, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
     render_physical_query(
@@ -1186,7 +1121,7 @@ pub fn explain_insert_stmt(
     current_db: &str,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
-) -> Result<SelectMeta, DriverError> {
+) -> Result<ExplainRows, DriverError> {
     // Go `buildInsert` resolves the target columns and checks a VALUES list's
     // width before it builds an INSERT ... SELECT's source.
     crate::driver::validate_insert_for_explain(insert, catalog, current_db, ctx, None)?;
@@ -1223,6 +1158,14 @@ pub struct AnalyzedWrite {
 }
 
 impl AnalyzedWrite {
+    /// Go `Explain.Schema` of the analyzed write.
+    ///
+    /// # Errors
+    /// A format Go refuses.
+    pub fn schema(&self) -> Result<tidb_planner::show_schema::PlanSchema, DriverError> {
+        explain_schema(self.format, true)
+    }
+
     /// The write's statement context, which rendering reports its warnings to.
     #[must_use]
     pub fn statement_context(&self) -> &crate::StmtContext {
@@ -1241,7 +1184,7 @@ impl AnalyzedWrite {
     ///
     /// # Errors
     /// A plan that does not render.
-    pub fn render(&self, commit_details: Option<&tidb_execdetails::exec_details::CommitDetails>) -> Result<SelectMeta, DriverError> {
+    pub fn render(&self, commit_details: Option<&tidb_execdetails::exec_details::CommitDetails>) -> Result<ExplainRows, DriverError> {
         register_ru_runtime_stats(&self.ctx, i64::from(self.physical.id()));
         if matches!(self.format, ExplainFormat::Ru) {
             // Go `snapshotStatementRUWrites(StmtCtx...CommitDetail)`: the
@@ -1330,7 +1273,7 @@ pub fn explain_update_stmt(
     current_db: &str,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
-) -> Result<SelectMeta, DriverError> {
+) -> Result<ExplainRows, DriverError> {
     if let Some((physical, scalar_subqueries)) = crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Update(update),
         catalog,
         current_db,
@@ -1361,7 +1304,7 @@ pub fn explain_delete_stmt(
     current_db: &str,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
-) -> Result<SelectMeta, DriverError> {
+) -> Result<ExplainRows, DriverError> {
     if let Some((physical, scalar_subqueries)) = crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Delete(delete),
         catalog,
         current_db,
@@ -1505,6 +1448,9 @@ pub fn explain_analyze_delete_stmt(
         scalar_subqueries,
     })
 }
+
+/// Go `Explain.Rows`, as the chunk rows `ExplainExec.Next` answers.
+pub type ExplainRows = Vec<Vec<Datum>>;
 
 fn text(value: &str) -> Datum {
     Datum::Bytes(value.as_bytes().to_vec())

@@ -971,7 +971,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         .map_err(|error| engine(MysqlError::unknown(format!("campaign stats owner failed: {error}"))))?;
     factory.attach_login_storage(&users);
     let stack_opener = opener.clone();
-    factory.install_bdr_role_store(
+    factory.install_meta_store(
         Arc::new(opener),
         IN_PROCESS_TIMEOUT,
         Arc::clone(&ddl_session_pool) as _,

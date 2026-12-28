@@ -395,7 +395,7 @@ pub fn cluster_session_stack(
     );
     // Go `Domain.Start` runs `requestUnitsWriterLoop` beside the other domain
     // loops (`pkg/domain/domain.go:830`) through the opened store's PD client.
-    factory.install_bdr_role_store(
+    factory.install_meta_store(
         Arc::new(authority.transaction_opener()),
         TRANSACTION_RPC_TIMEOUT,
         Arc::clone(&ddl_session_pool) as _,

@@ -447,9 +447,6 @@ impl DomainSessions for Domain {
         session.set_table_storage_stats_provider(Arc::new(ClusterTableStorageStatsProvider {
             domain: self.binding_session_factory.clone(),
         }));
-        if let Some(store) = self.bdr_role_store.get() {
-            session.set_bdr_role_store(Arc::clone(store));
-        }
         if let Some(owner) = self.ddl.owner_manager() {
             session.set_ddl_owner_manager(owner);
         }

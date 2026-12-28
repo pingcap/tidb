@@ -114,8 +114,10 @@ fn pd_http_cli(name: &str) -> Result<Arc<dyn PdHttpClient>, String> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
-        // PD client `errs.ErrClientGetLeader.FastGenByArgs(name)`.
-        .ok_or_else(|| format!("[PD:client:ErrClientGetLeader]get leader failed, {name}"))
+        // PD client `errs.ErrClientGetLeader.FastGenByArgs(name)`, as the
+        // client is told it: `terror.ToSQLError` takes the message without
+        // the error's class.
+        .ok_or_else(|| format!("get leader failed, {name}"))
 }
 
 /// Go `PlacementScheduleState`, ordered from the least to the most complete.

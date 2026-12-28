@@ -170,7 +170,11 @@ impl tidb_executor::compiler::CompilerSession for Session {
         tidb_planner::optimize::bind_sql_binding(self, stmt, |_| false)
     }
 
-    fn build_prepared_statement(&mut self, stmt: &Stmt, ctx: &tidb_sessionctx::StmtContext) -> Result<(), DriverError> {
+    fn build_prepared_statement(
+        &mut self,
+        stmt: &Stmt,
+        ctx: &tidb_sessionctx::StmtContext,
+    ) -> Result<Option<tidb_planner::show_schema::PlanSchema>, DriverError> {
         Session::build_prepared_statement(self, stmt, ctx)
     }
 

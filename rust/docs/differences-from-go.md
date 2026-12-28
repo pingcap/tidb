@@ -51,6 +51,10 @@ Rules for performance work:
   "treat as normal table" and leaves it as `PARTITION BY NONE ()` with the job's
   intermediate partition `pFullTable`, a definition no server parses. Rust refuses the
   statement with 1105.
+- A prepared-statement command with less than its four-byte statement ID, and an empty
+  COM_REFRESH, make the connection's goroutine panic ("slice bounds out of range",
+  "index out of range"), which answers 1105 with that text and closes the connection.
+  Rust answers 1105 "malform packet error" and keeps the connection.
 
 ## Not ported yet
 

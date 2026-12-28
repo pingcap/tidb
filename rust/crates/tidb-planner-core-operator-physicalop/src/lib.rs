@@ -4052,6 +4052,36 @@ impl tidb_planner_core_base::PhysicalPlanHandle for PhysicalPlan {
 }
 
 impl PhysicalPlan {
+    /// The node Go's `OutputNames` answers for: one that produces no names of
+    /// its own (a `Sort`, `TopN`, `Limit` or `Selection` above a set
+    /// operation) answers its first child's.
+    fn output_names_node(&self) -> &Self {
+        let mut node = self;
+        loop {
+            match node.children().first() {
+                Some(child) if node.base().base.output_names().is_empty() => node = child,
+                _ => return node,
+            }
+        }
+    }
+
+    /// Go `base.Plan.OutputNames`.
+    #[must_use]
+    pub fn output_names(&self) -> &[tidb_datatype::FieldName] {
+        self.output_names_node().base().base.output_names()
+    }
+
+    /// [`Self::output_names`], shared with the plan rather than copied.
+    #[must_use]
+    pub fn output_names_shared(&self) -> tidb_datatype::OutputNames {
+        self.output_names_node()
+            .base()
+            .base
+            .output_names_shared()
+            .map(|names| tidb_datatype::OutputNames::shared(names.clone()))
+            .unwrap_or_default()
+    }
+
     /// The `PhysicalIndexJoin` an `IndexJoin` node is, or an `IndexHashJoin`
     /// embeds (Go's `PhysicalIndexHashJoin` embeds `PhysicalIndexJoin`).
     #[must_use]

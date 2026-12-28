@@ -267,7 +267,6 @@ use tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider;
 /// it in a shared store rather than in its own catalog.
 use tidb_domain_core::domain::GlobalIdGenerator;
 
-use tidb_meta::BdrRoleStore;
 
 use tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider;
 use tidb_executor::stmt_ctx_build::ResultMaterializationAuthority;
@@ -875,9 +874,6 @@ pub struct Session {
         std::sync::Arc<dyn tidb_pdhelper::ApproximateTableCountProvider>,
     /// Pinned Go's fresh information-schema table-size reader.
     table_storage_stats: Option<std::sync::Arc<dyn TableStorageStatsProvider>>,
-    /// Where the BDR role lives when it is not this catalog's (a cluster
-    /// node's TiKV meta).
-    bdr_role_store: Option<std::sync::Arc<dyn BdrRoleStore>>,
     /// The session's store's meta global-id allocator, installed by the node
     /// that opened the session (Go's `sctx.GetStore()`).
     global_ids: Option<std::sync::Arc<dyn GlobalIdGenerator>>,
@@ -1351,7 +1347,6 @@ impl Session {
                 tidb_pdhelper::NoPdApproximateTableCounts::default(),
             ),
             table_storage_stats: None,
-            bdr_role_store: None,
             global_ids: None,
             regions: std::sync::Arc::new(tidb_kv::region_map::LocalRegionStore::default()),
             ddl_job_history_store: None,
@@ -2224,11 +2219,6 @@ impl Session {
         self.table_storage_stats = Some(provider);
     }
 
-    /// Installs the store that holds the cluster's BDR role.
-    pub fn set_bdr_role_store(&mut self, store: std::sync::Arc<dyn BdrRoleStore>) {
-        self.bdr_role_store = Some(store);
-    }
-
     /// Installs the session's store's regions.
     pub fn set_region_store(
         &mut self,
@@ -2269,12 +2259,6 @@ impl Session {
     /// Installs the node's DDL owner manager.
     pub fn set_ddl_owner_manager(&mut self, owner: std::sync::Arc<dyn tidb_owner::Manager>) {
         self.statement_handles.set_ddl_owner_manager(owner);
-    }
-
-    /// Whether the BDR role lives in an installed store.
-    #[must_use]
-    pub fn has_bdr_role_store(&self) -> bool {
-        self.bdr_role_store.is_some()
     }
 
 
@@ -2767,44 +2751,6 @@ impl Session {
             session.execute_statement_owned(stmt, sql)
         })
         .map(|(output, _)| output)
-    }
-
-    /// Plans a bound prepared query for its result metadata without opening
-    /// or draining a storage reader. Go's `PrepareExec` builds the
-    /// `PlanCacheStmt` and takes its schema from the plan; it does not execute
-    /// the query with NULL marker values merely to discover the columns.
-    /// Keeping this operation separate from statement execution
-    /// prevents a large range such as sysbench's `BETWEEN ? AND ?` from
-    /// scanning its table during `COM_STMT_PREPARE`.
-    pub fn plan_bound_prepared_columns(
-        &mut self,
-        mut statement: Stmt,
-    ) -> Result<Vec<tidb_executor::adapter::ResultFieldMetadata>, DriverError> {
-        if let Some(columns) = session_states::prepared_columns(&statement) {
-            return Ok(crate::domain::pipeline_session::select_fields(&columns));
-        }
-        let parameters = tidb_executor::bound_parameter_values(&statement)?;
-        // Go's expression rewriter validates and resolves variables during
-        // planning, including PREPARE's metadata-only path.
-        self.bind_variables(&mut statement)?;
-        let Stmt::Query(query) = statement else {
-            return Err(DriverError::unsupported(
-                "prepared metadata requires a query statement",
-            ));
-        };
-        let current_db = self.vars.current_db.clone();
-        let ctx = self
-            .statement_context(false)
-            .with_prepared_params(parameters.unwrap_or_default());
-        // Go `PrepareExec`: `e.Fields = colNames2ResultFields(p.Schema(),
-        // p.OutputNames(), vars.CurrentDB)`.
-        let (columns, names) = self.with_catalog_retrieving(&ctx, |catalog| {
-            tidb_executor::prepared_query_columns(&query, catalog, &current_db, &ctx)
-        })?;
-        Ok(crate::domain::pipeline_session::result_set_fields(
-            &columns,
-            (&tidb_datatype::OutputNames::from_metadata(names), &current_db),
-        ))
     }
 
     /// Runs an owned bound statement while reusing the prepared SQL text.
@@ -3956,6 +3902,11 @@ use tidb_variable::sysvar;
 
 
 impl tidb_executor::sessionctx::SessionContext for Session {
+    fn set_output_names(&mut self, names: tidb_datatype::OutputNames, current_db: &str) {
+        self.last_result_output_names = names;
+        current_db.clone_into(&mut self.last_result_current_db);
+    }
+
     fn session_vars(&self) -> &SessionVars {
         &self.vars
     }

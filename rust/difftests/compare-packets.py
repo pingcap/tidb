@@ -270,13 +270,22 @@ def _(c):
 def _(c):
     pre(c,TABLE); up=b'\3update cpt set b=b+1'
     for x in ['selec 1','select * from nosuch','insert into cpt values(9,9)',"prepare s from 'select 1'"]: go(c,up); prep(c,x); go(c,b'\x0e')
-    for x in ['update nosuch set a=1','insert into cpt values(1,1)','insert into cpt values(7,7),(1,1)','select * from nosuch','set @@nosuch=1','execute nosuch','begin','rollback','set @a=1','create table if not exists cpt(a int)','batch on nosuch limit 1 delete from cpt where a=1',"load data local infile '/x' into table nosuch",'selec 1']: go(c,up); go(c,b'\3'+x.encode()); go(c,b'\x0e')
+    for x in ['update nosuch set a=1','insert into cpt values(1,1)','insert into cpt values(7,7),(1,1)','select * from nosuch','set @@nosuch=1','execute nosuch','explain select 1','begin','rollback','set @a=1','create table if not exists cpt(a int)','batch on nosuch limit 1 delete from cpt where a=1',"load data local infile '/x' into table nosuch",'selec 1']: go(c,up); go(c,b'\3'+x.encode()); go(c,b'\x0e')
 @both('columns')
 def _(c):
     for x in ["cast(1 as signed),cast('1' as unsigned),convert(1,signed),-cast(1 as signed),cast(null as signed),cast(1 as signed)+1,sum(cast(1 as signed)),ifnull(cast(1 as signed),2),concat(cast(1 as signed))",
       "cast(1 as year),cast(1 as decimal(5,2)),cast('1' as char(3)),cast('1' as binary),cast('1' as datetime(3)),cast('1' as double),cast('{}' as json)",
       "@@autocommit,@@sql_mode,@@foreign_key_checks,@@tidb_distsql_scan_concurrency,@@auto_increment_increment,@@global.autocommit,@@autocommit+1,ifnull(@@sql_mode,'x'),-@@autocommit",
       "date'2020-01-01',timestamp'2020-01-01 01:02:03',timestamp'2020-01-01 01:02:03.4',time'01:02:03',time'01:02:03.45'"]: go(c,b'\3select '+x.encode())
+@both('fixed_schemas')
+def _(c):
+    pre(c,TABLE)
+    for x in ["explain select 1","explain format='brief' select 1","explain format='verbose' select 1","explain format='plan_tree' select 1","explain format='tidb_json' select 1","explain format='hint' select 1","explain format='dot' select 1","explain create table x(a int)","desc cpt",
+      "trace format='bad' select 1",
+      "show tables like 'cpt'","show full tables like 'cpt'","show databases like 'test'","show columns from cpt","show full columns from cpt","show columns from cpt where Field='b'","show index from cpt","show create table cpt","show create database test","show table status like 'nosuch'","show open tables","show warnings","show errors","show count(*) warnings","show charset","show charset where Charset='binary'","show collation where Charset='binary'","show engines","show engines where Engine='nosuch'","show privileges","show triggers","show events","show procedure status","show plugins","show profiles","show profile","show bindings","show binding_cache status where 1=0","show stats_meta where db_name='nosuch'","show stats_topn where db_name='nosuch'","show stats_locked","show placement labels","show import jobs","show import groups","show variables like 'autocommit'","show variables where 1=0","show table cpt next_row_id","show affinity","show masking policies for cpt",
+      "admin show ddl job queries 999999","admin show ddl job queries limit 1 offset 999999","admin show slow recent 0","admin show bdr role","admin cancel ddl jobs 999999","admin checksum table nosuch","admin check index cpt primary (1,2)","admin show cpt next_row_id",
+      "split table cpt between (0) and (1000) regions 1","recommend index show option","batch on a limit 1 dry run delete from cpt where a=1","batch on a limit 1 dry run query delete from cpt where a=1","batch on a limit 1 delete from cpt where a=1"]: go(c,b'\3'+x.encode())
+    for x in ["explain select 1","show columns from cpt","show session_states","admin show bdr role","admin show ddl","trace select 1","trace plan select 1","trace plan target='estimation' select 1","trace plan target='bad' select 1","select a from cpt"]: prep(c,x)
 def local_infile_ok(c):
     pre(c,TABLE); go(c,b'\3delete from cpt'); go(c,b"\3load data local infile '/x' into table cpt"); c.write(b'1\t2\n3\tq\n',c.seq); c.write(b'',c.seq+1); settle(c); go(c,b'\x0e'); go(c,b"\3load data local infile '/x' into table nosuch"); go(c,b'\x0e')
 @t

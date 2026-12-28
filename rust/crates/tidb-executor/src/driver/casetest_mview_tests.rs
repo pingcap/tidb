@@ -59,7 +59,7 @@ fn explain_fast_refresh(tables: &[&TableInfo], view: &str, options: BuildOptions
         panic!("the test reads no AS OF snapshot")
     };
     super::mview_delta_merge::optimize_mview_delta_merge(&mut plan, &is, "test", &ctx, MOCK_START_TS, &no_snapshot).unwrap();
-    let (_, rows) = crate::explain_mview_delta_merge(&plan, &is, &ctx, ExplainFormat::Brief).unwrap();
+    let rows = crate::explain_mview_delta_merge(&plan, &is, &ctx, ExplainFormat::Brief).unwrap();
     rows.iter().map(|row| row_cells(row)).collect()
 }
 
@@ -155,7 +155,7 @@ fn explain_complete_delta_apply(tables: &[&TableInfo], mv: &TableInfo) -> Vec<Ve
     let ctx = mview_test_context()
         .with_txn_store(Box::new(tidb_store_driver_txn::cluster_storage_test_util::empty_mock_store()));
     super::mview_delta_apply::optimize_mview_complete_delta_apply(&mut plan, &is, "test", &ctx).unwrap();
-    let (_, rows) = crate::explain_mview_complete_delta_apply(&plan, &is, &ctx, ExplainFormat::Brief).unwrap();
+    let rows = crate::explain_mview_complete_delta_apply(&plan, &is, &ctx, ExplainFormat::Brief).unwrap();
     rows.iter().map(|row| row_cells(row)).collect()
 }
 
@@ -762,7 +762,7 @@ fn explain_fast_refresh_at(
     };
     super::mview_delta_merge::optimize_mview_delta_merge(&mut plan, &is, "test", &ctx, retained_upper_tso, &no_snapshot)
         .unwrap();
-    let (_, rows) = crate::explain_mview_delta_merge(&plan, &is, &ctx, ExplainFormat::Brief).unwrap();
+    let rows = crate::explain_mview_delta_merge(&plan, &is, &ctx, ExplainFormat::Brief).unwrap();
     rows.iter().map(|row| row_cells(row)).collect()
 }
 

@@ -55,7 +55,6 @@ use tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider;
 use tidb_privilege::PrivilegeRegistry;
 use tidb_stats_handle_storage::table_size_stats::TableHistId;
 
-use crate::bdr_role_store;
 use crate::cluster_account_seam::ClusterAccountWriter;
 use crate::cluster_session::{
     cluster_session_catalog, cluster_session_catalog_with_templates, SkippedTable,
@@ -772,9 +771,6 @@ pub struct Domain {
     telemetry_worker: std::sync::OnceLock<telemetry::TelemetryWorker>,
     /// Go `Domain.store`, used for retryable metadata transactions.
     pub meta_store: std::sync::OnceLock<Arc<dyn tidb_meta::MetaStore>>,
-    /// The cluster's BDR role in TiKV meta, which every session's ADMIN
-    /// BDR ROLE statements read and write.
-    pub bdr_role_store: std::sync::OnceLock<Arc<dyn tidb_meta::BdrRoleStore>>,
     /// The DDL job history reader `ADMIN SHOW DDL JOBS` uses.
     pub ddl_job_history_store:
         std::sync::OnceLock<Arc<dyn tidb_ddl::ddl_history::DdlJobHistoryStore>>,
@@ -1172,7 +1168,6 @@ impl Domain {
             workload_learning_worker: std::sync::OnceLock::new(),
             telemetry_worker: std::sync::OnceLock::new(),
             meta_store: std::sync::OnceLock::new(),
-            bdr_role_store: std::sync::OnceLock::new(),
             ddl_job_history_store: std::sync::OnceLock::new(),
             auto_analyze_worker: std::sync::OnceLock::new(),
             plan_replayer: std::sync::OnceLock::new(),
@@ -1648,10 +1643,9 @@ impl Domain {
             .set(ru_stats_writer::RuStatsWriterWorker::start(self, deps));
     }
 
-    /// Installs the TiKV meta store that holds the cluster's BDR role, so
-    /// sessions opened from now on answer ADMIN SET / UNSET / SHOW BDR ROLE
-    /// from it.
-    pub fn install_bdr_role_store<S>(
+    /// Installs the transactions over TiKV meta, which the DDL job history is
+    /// read through too.
+    pub fn install_meta_store<S>(
         &self,
         opener: Arc<tidb_store_driver_txn::transaction::TikvStorage<S>>,
         timeout: Duration,
@@ -1659,12 +1653,6 @@ impl Domain {
     ) where
         S: tidb_store_driver_txn::transaction::StoreClient + 'static,
     {
-        let _ = self
-            .bdr_role_store
-            .set(Arc::new(bdr_role_store::ClusterBdrRoleStore::new(
-                Arc::clone(&opener),
-                timeout,
-            )));
         let _ = self.meta_store.set(Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(
             Arc::clone(&opener), timeout,
         )));

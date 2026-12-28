@@ -1,0 +1,117 @@
+## each_show_reads_what_go_reads
+create database AbcD
+create table abcd.Tt (a int primary key, Bc varchar(20) comment 'x', key K1 (bc(3)), unique key k2 ((a+1)))
+create view abcd.Vv as select a, bc from abcd.tt
+create sequence abcd.Sq
+create placement policy Pp followers=2
+create table abcd.Pt (a int) placement policy=pp partition by range (a) (partition P0 values less than (10), partition p1 values less than (20))
+show create view ABCD.tt
+=> ERR 1347 'AbcD.Tt' is not VIEW
+show create view ABCD.sq
+=> ERR 1347 'AbcD.Sq' is not VIEW
+show create view ABCD.vv
+=> RS Vv|CREATE ALGORITHM=UNDEFINED DEFINER=``@`` SQL SECURITY DEFINER VIEW `Vv` (`a`, `bc`) AS SELECT `a` AS `a`,`bc` AS `bc` FROM `abcd`.`tt`|utf8mb4|utf8mb4_bin
+show create sequence ABCD.tt
+=> ERR 1347 'ABCD.Tt' is not SEQUENCE
+show create sequence ABCD.vv
+=> ERR 1347 'ABCD.Vv' is not SEQUENCE
+show create sequence ABCD.sq
+=> RS Sq|CREATE SEQUENCE `Sq` start with 1 minvalue 1 maxvalue 9223372036854775806 increment by 1 cache 1000 nocycle ENGINE=InnoDB
+show create table ABCD.sq
+=> RS Sq|CREATE SEQUENCE `Sq` start with 1 minvalue 1 maxvalue 9223372036854775806 increment by 1 cache 1000 nocycle ENGINE=InnoDB
+show create table ABCD.vv
+=> RS Vv|CREATE ALGORITHM=UNDEFINED DEFINER=``@`` SQL SECURITY DEFINER VIEW `Vv` (`a`, `bc`) AS SELECT `a` AS `a`,`bc` AS `bc` FROM `abcd`.`tt`|utf8mb4|utf8mb4_bin
+show create table ABCD.tt
+=> RS Tt|CREATE TABLE `Tt` (\n  `a` int NOT NULL,\n  `Bc` varchar(20) DEFAULT NULL COMMENT 'x',\n  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */,\n  KEY `K1` (`Bc`(3)),\n  UNIQUE KEY `k2` ((`a` + 1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+show create table ABCD.nn
+=> ERR 1146 Table 'abcd.nn' doesn't exist
+show create view ABCD.nn
+=> ERR 1146 Table 'abcd.nn' doesn't exist
+show create sequence nodb.nn
+=> ERR 1146 Table 'nodb.nn' doesn't exist
+show create database ABCD
+=> RS AbcD|CREATE DATABASE `AbcD` /*!40100 DEFAULT CHARACTER SET utf8mb4 */
+show create database if not exists ABCD
+=> RS AbcD|CREATE DATABASE IF NOT EXISTS `AbcD` /*!40100 DEFAULT CHARACTER SET utf8mb4 */
+show create database nodb
+=> ERR 1049 Unknown database 'nodb'
+show create placement policy PP
+=> RS PP|CREATE PLACEMENT POLICY `Pp` FOLLOWERS=2
+show create placement policy nn
+=> ERR 8239 Unknown placement policy 'nn'
+show create resource group DEFAULT
+=> RS DEFAULT|CREATE RESOURCE GROUP `default` RU_PER_SEC=2147483647, PRIORITY=MEDIUM, BURSTABLE(UNLIMITED)
+show create resource group nn
+=> ERR 8249 Unknown resource group 'nn'
+show tables from ABCD
+=> RS Pt;Sq;Tt;Vv
+show full tables from abcd
+=> RS Pt|BASE TABLE;Sq|SEQUENCE;Tt|BASE TABLE;Vv|VIEW
+show full tables from abcd like 't%'
+=> RS Tt|BASE TABLE
+show tables from nodb
+=> ERR 1049 Unknown database 'nodb'
+show columns from ABCD.tt
+=> RS Bc|varchar(20)|YES|MUL|NULL|;a|int|NO|PRI|NULL|
+show full columns from abcd.TT like 'B%'
+=> RS Bc|varchar(20)|utf8mb4_bin|YES|MUL|NULL||select,insert,update,references|x
+show extended columns from abcd.tt
+=> RS Bc|varchar(20)|YES|MUL|NULL|;_V$_k2_0|bigint|NO|UNI|NULL|VIRTUAL GENERATED;a|int|NO|PRI|NULL|
+show columns from abcd.vv
+=> RS a|int|NO|PRI|NULL|;bc|varchar(20)|YES|MUL|NULL|
+show columns from abcd.sq
+=> RS 
+show columns from abcd.nn
+=> ERR 1146 Table 'abcd.nn' doesn't exist
+show index from ABCD.tt
+=> RS Tt|0|PRIMARY|1|a|A|0|NULL|NULL||BTREE|||YES|NULL|YES|NO;Tt|0|k2|1|NULL|A|0|NULL|NULL||BTREE|||YES|`a` + 1|NO|NO;Tt|1|K1|1|Bc|A|0|3|NULL|YES|BTREE|||YES|NULL|NO|NO
+show index from abcd.vv
+=> RS 
+show index from abcd.nn
+=> ERR 1146 Table 'abcd.nn' doesn't exist
+show table status from nodb
+=> ERR 1049 Unknown database 'nodb'
+show placement for database ABCD
+=> RS 
+show placement for database nodb
+=> ERR 1049 Unknown database 'nodb'
+show placement for table ABCD.pt
+=> RS TABLE AbcD.Pt|FOLLOWERS=2|PENDING
+show placement for table abcd.tt
+=> RS 
+show placement for table abcd.nn
+=> ERR 1146 Table 'abcd.nn' doesn't exist
+show placement for table abcd.pt partition P0
+=> RS TABLE AbcD.Pt PARTITION P0|FOLLOWERS=2|PENDING
+show placement for table abcd.pt partition nn
+=> ERR 1735 Unknown partition 'nn' in table 'Pt'
+show placement for table abcd.tt partition nn
+=> ERR 1735 Unknown partition 'nn' in table 'Tt'
+show masking policies for abcd.tt
+=> RS 
+show masking policies for abcd.vv
+=> RS 
+show databases like 'ab%'
+=> RS 
+show procedure status
+=> RS 
+show triggers
+=> RS 
+show events
+=> RS 
+show open tables
+=> RS 
+show plugins
+=> RS 
+show profiles
+=> RS 
+show stats_extended
+=> ERR 1105 Extended statistics feature has been removed
+show bindings
+=> RS 
+show warnings
+=> RS 
+show errors
+=> RS 
+show count(*) warnings
+=> RS 0

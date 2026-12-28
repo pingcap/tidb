@@ -122,12 +122,13 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
     /// Go `GeneratePlanCacheStmtWithAST`'s `destBuilder.Build` for a
     /// statement whose plan neither PREPARE's query build nor the build its
     /// privileges are collected from covers: SET, SHOW, DO, EXPLAIN, TRACE
-    /// and CREATE BINDING. The plan is discarded.
+    /// and CREATE BINDING. The plan is discarded; its schema and output
+    /// names answer PREPARE.
     ///
     /// # Errors
     ///
     /// The build's refusal, or a privilege the statement needs.
-    fn build_prepared_statement(&mut self, stmt: &tidb_ast::Stmt, ctx: &crate::StmtContext) -> Result<(), DriverError>;
+    fn build_prepared_statement(&mut self, stmt: &tidb_ast::Stmt, ctx: &crate::StmtContext) -> Result<Option<tidb_planner::show_schema::PlanSchema>, DriverError>;
     /// Allocates in the namespace shared by SQL PREPARE and COM_STMT_PREPARE.
     fn allocate_prepared_statement_id(&mut self) -> u32;
 /// Go `SessionVars.PreparedStmts`, read.

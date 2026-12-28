@@ -25,7 +25,7 @@
 use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::Mutex;
 
-use tidb_datatype::{from_go_time, Datum, FieldType, FieldTypeCode, Time, TimeType};
+use tidb_datatype::{from_go_time, Datum, Time, TimeType};
 use tidb_tracing::{RawSpan, ThreadSpanGuard, Tracer, TRACE_EVENT_KEY};
 
 /// One recorded span of the tree.
@@ -296,31 +296,6 @@ fn materialize_with_json(fields: &[(String, String)]) -> String {
     ))
 }
 
-fn varchar() -> FieldType {
-    FieldType::new(FieldTypeCode::VarString)
-}
-
-/// Go `PlanBuilder.buildTrace`: result columns are known before TraceExec.Next.
-/// Rendering and the connection's writer use this same schema.
-pub fn result_columns(format: &str) -> Result<Vec<(String, FieldType)>, String> {
-    let names: &[&str] = match format.to_lowercase().as_str() {
-        "" | "row" => &["operation", "startTS", "duration"],
-        "json" => &["operation"],
-        "log" => &["time", "event", "tags", "spanName"],
-        _ => return Err("trace format should be one of 'row', 'log' or 'json'".to_owned()),
-    };
-    Ok(names.iter().enumerate().map(|(index, name)| {
-        let field = if format.eq_ignore_ascii_case("log") && index == 0 {
-            let mut timestamp = FieldType::new(FieldTypeCode::Timestamp);
-            timestamp.set_decimal(6);
-            timestamp
-        } else {
-            varchar()
-        };
-        ((*name).to_owned(), field)
-    }).collect())
-}
-
 fn clock(started: std::time::SystemTime, offset: i64) -> chrono::DateTime<chrono::Local> {
     let moment =
         started + std::time::Duration::from_nanos(u64::try_from(offset.max(0)).unwrap_or(0));
@@ -336,7 +311,7 @@ fn go_duration(nanos: i64) -> String {
 pub fn row_format(
     root: &Span,
     started: std::time::SystemTime,
-) -> (Vec<(String, FieldType)>, Vec<Vec<Datum>>) {
+) -> Vec<Vec<Datum>> {
     fn walk(
         span: &Span,
         prefix: &str,
@@ -374,10 +349,7 @@ pub fn row_format(
     }
     let mut rows = Vec::new();
     walk(root, "", false, started, &mut rows);
-    (
-        result_columns("row").expect("row schema"),
-        rows,
-    )
+    rows
 }
 
 /// Go `generateLogResult` under the `ORDER BY time` its executor builder
@@ -391,7 +363,7 @@ pub fn row_format(
 pub fn generate_log_result(
     root: &Span,
     started: std::time::SystemTime,
-) -> (Vec<(String, FieldType)>, Vec<Vec<Datum>>) {
+) -> Vec<Vec<Datum>> {
     fn collect<'a>(span: &'a Span, spans: &mut Vec<&'a Span>) {
         spans.push(span);
         for child in &span.children {
@@ -442,8 +414,7 @@ pub fn generate_log_result(
         }
     }
     rows.sort_by_key(|(at, _)| *at);
-    let rows = rows.into_iter().map(|(_, row)| row).collect();
-    (result_columns("log").expect("log schema"), rows)
+    rows.into_iter().map(|(_, row)| row).collect()
 }
 
 /// Go `json.Marshal(traces)` over appdash's trace: one document split into
@@ -452,7 +423,7 @@ pub fn generate_log_result(
 pub fn json_format(
     root: &Span,
     started: std::time::SystemTime,
-) -> (Vec<(String, FieldType)>, Vec<Vec<Datum>>) {
+) -> Vec<Vec<Datum>> {
     fn rfc3339(started: std::time::SystemTime, offset: i64) -> String {
         tidb_go_time_layout::format_rfc3339_nano(&clock(started, offset))
     }
@@ -528,24 +499,7 @@ pub fn json_format(
         offset += 4096;
     }
     rows.push(vec![Datum::Bytes(bytes[offset..].to_vec())]);
-    (result_columns("json").expect("json schema"), rows)
-}
-
-/// The output of `TRACE` for `format` (`row` when empty).
-///
-/// # Errors
-/// Go's message for an unknown format.
-pub fn render(
-    format: &str,
-    root: &Span,
-    started: std::time::SystemTime,
-) -> Result<(Vec<(String, FieldType)>, Vec<Vec<Datum>>), String> {
-    match format.to_lowercase().as_str() {
-        "" | "row" => Ok(row_format(root, started)),
-        "json" => Ok(json_format(root, started)),
-        "log" => Ok(generate_log_result(root, started)),
-        _ => Err("trace format should be one of 'row', 'log' or 'json'".to_owned()),
-    }
+    rows
 }
 
 /// Go `Compile` of a TRACE: `Preprocess`, which walks the traced statement
@@ -557,24 +511,10 @@ pub fn render(
 pub fn check(
     trace: &tidb_ast::TraceStmt,
     ctx: &dyn tidb_planner::preprocess::PreprocessContext,
-) -> Result<(), crate::DriverError> {
+) -> Result<tidb_planner::show_schema::PlanSchema, crate::DriverError> {
     tidb_planner::preprocess::preprocess_traced(&trace.statement, ctx)
         .map_err(crate::driver::planner_error_to_driver)?;
-    check_options(trace).map_err(|message| crate::DriverError::Mysql(crate::MysqlError::unknown(message)))
-}
-
-/// Go `buildTrace`'s argument checks.
-fn check_options(trace: &tidb_ast::TraceStmt) -> Result<(), String> {
-    if trace.trace_plan {
-        return match trace.trace_plan_target.as_str() {
-            "" | "estimation" | "debug" => Ok(()),
-            _ => Err("trace plan target should only be 'estimation'".to_owned()),
-        };
-    }
-    match trace.format.as_str() {
-        "row" | "json" | "log" => Ok(()),
-        _ => Err("trace format should be one of 'row', 'log' or 'json'".to_owned()),
-    }
+    tidb_planner::show_schema::build_trace(trace).map_err(|message| crate::DriverError::Mysql(crate::MysqlError::unknown(message)))
 }
 
 /// Go `TraceExec.Next` of `TRACE PLAN`.
@@ -646,14 +586,10 @@ pub trait TraceExecSession {
 /// `trace` span (`executeChild`, then `drainRecordSet` of what it returned),
 /// a failure becoming the trace's event, and answers the spans in the
 /// statement's format.
-///
-/// # Errors
-///
-/// Go's option checks (`check_options`), or the format's.
 pub fn trace_exec_next(
     session: &mut impl TraceExecSession,
     trace: &tidb_ast::TraceStmt,
-) -> Result<(Vec<(String, FieldType)>, Vec<Vec<Datum>>), String> {
+) -> Vec<Vec<Datum>> {
     let inner = (*trace.statement).clone();
     let inner_sql = statement_text(&inner);
     let recorder = StatementTrace::start();
@@ -685,7 +621,11 @@ pub fn trace_exec_next(
     drop(entered);
     recorder.event(&format!("execute done, modify row: {affected}"));
     let (spans, started) = recorder.finish();
-    render(&trace.format, &spans, started)
+    match trace.format.as_str() {
+        "log" => generate_log_result(&spans, started),
+        "json" => json_format(&spans, started),
+        _ => row_format(&spans, started),
+    }
 }
 
 #[cfg(test)]
@@ -770,7 +710,7 @@ mod tests {
 
         // Go `generateLogResult` under `ORDER BY time`: a start row per span
         // and a row per event, the events after the spans they follow.
-        let (_, rows) = generate_log_result(&root, started);
+        let rows = generate_log_result(&root, started);
         let events = rows.iter().map(|row| text(&row[1])).collect::<Vec<_>>();
         assert_eq!(events.len(), 10 + 2);
         assert_eq!(events[0], "--- start span trace ----");
@@ -779,7 +719,7 @@ mod tests {
         assert!(rows.iter().all(|row| text(&row[2]).is_empty()));
 
         // The row form prints the tree in start order.
-        let (_, rows) = row_format(&root, started);
+        let rows = row_format(&root, started);
         let names = rows.iter().map(|row| text(&row[0])).collect::<Vec<_>>();
         assert_eq!(
             names,
@@ -801,7 +741,7 @@ mod tests {
         // finish: children waiting for their parent move under it in turn,
         // so `session.runStmt` precedes `executor.Compile` and
         // `planner.Optimize` precedes `planner.Preprocess`, as in Go's.
-        let (_, rows) = json_format(&root, started);
+        let rows = json_format(&root, started);
         let json = rows.iter().map(|row| text(&row[0])).collect::<String>();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         fn json_names(node: &serde_json::Value, out: &mut Vec<String>) {
@@ -860,14 +800,14 @@ mod tests {
             shape(&root),
             "trace{ distsql.Select{ regionRequest.SendReqCtx } }"
         );
-        let (_, rows) = generate_log_result(&root, started);
+        let rows = generate_log_result(&root, started);
         let event = rows
             .iter()
             .find(|row| text(&row[1]).starts_with("send Cop"))
             .unwrap();
         assert_eq!(text(&event[2]), "map[async:true]");
         assert_eq!(text(&event[3]), "regionRequest.SendReqCtx");
-        let (_, rows) = json_format(&root, started);
+        let rows = json_format(&root, started);
         let json = rows.iter().map(|row| text(&row[0])).collect::<String>();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         let send = &parsed[0]["Sub"][0]["Sub"][0];

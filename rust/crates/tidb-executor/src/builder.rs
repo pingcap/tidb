@@ -186,13 +186,8 @@ pub trait ExecutorBuild: BuildSession {
                 let store = self.region_store();
                 let job_id = crate::distribute::DistributeTableExec::open((**plan).clone(), store, logger)?
                     .next(&crate::show::exec::ShowExec::execution_context(self))?;
-                Ok(Some(StmtOutput::Rows {
-                    columns: vec![(
-                        "JOB_ID".to_owned(),
-                        tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                    )],
-                    rows: job_id.map(|id| vec![tidb_datatype::Datum::UInt(id)]).into_iter().collect(),
-                }))
+                let rows = job_id.map(|id| vec![tidb_datatype::Datum::UInt(id)]).into_iter().collect();
+                Ok(Some(self.plan_rows(tidb_planner::show_schema::build_distribute_table_schema(), rows)))
             }
             // Go `AlterDDLJobExec`: the job's row rewritten, no result set.
             Plan::AlterDdlJob(alter) => {
@@ -268,19 +263,5 @@ pub fn show_next_row_id_exec<S: BuildSession>(
     plan: &tidb_planner::common_plans::ShowNextRowID,
 ) -> Result<StmtOutput, DriverError> {
     let rows = crate::show::exec::ShowExec::show_next_row_id_rows(session, &plan.table_name)?;
-    let columns = plan
-        .names
-        .iter()
-        .zip(&plan.schema.columns)
-        .map(|(name, column)| {
-            (
-                name.names.column.original.to_string(),
-                column
-                    .ret_type
-                    .as_deref()
-                    .map_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Varchar), tidb_datatype::FieldType::clone),
-            )
-        })
-        .collect();
-    Ok(StmtOutput::Rows { columns, rows })
+    Ok(session.plan_rows((plan.schema.clone(), plan.names.clone()), rows))
 }

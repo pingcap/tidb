@@ -194,23 +194,6 @@ fn check_expr_with_provided_props(idx: usize, expr: &tidb_expr::expression::Expr
     function.args.iter().try_for_each(|arg| check_expr_with_provided_props(idx, arg))
 }
 
-/// The columns of a planned statement's result schema.
-fn plan_columns(
-    names: &[tidb_datatype::FieldName],
-    schema: &tidb_expr::schema::Schema,
-) -> Vec<(String, tidb_datatype::FieldType)> {
-    names
-        .iter()
-        .zip(&schema.columns)
-        .map(|(name, column)| {
-            (
-                name.names.column.original.to_string(),
-                column.ret_type.as_deref().map_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Varchar), tidb_datatype::FieldType::clone),
-            )
-        })
-        .collect()
-}
-
 /// The session reach Go's `ImportIntoExec` takes from its `sctx`.
 pub trait ImportIntoSession {
     /// Go `sctx.GetSessionVars().User`: the user and host.
@@ -254,7 +237,7 @@ pub trait ImportIntoSession {
 
 /// Go `ImportIntoExec`, `ImportIntoActionExec` and the import `ShowExec`
 /// fetches over a session.
-pub trait ImportIntoExec: ImportIntoSession {
+pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext {
     /// Go `User.String()`.
     fn import_user(&self) -> String {
         self.import_identity().map_or_else(String::new, |(user, host)| format!("{user}@{host}"))
@@ -499,7 +482,7 @@ pub trait ImportIntoExec: ImportIntoSession {
             importer_job::get_job(ctx, se.sql_executor().as_ref(), job_id, &user, false)
         })?;
         let row = fill_one_import_job_info(&info, None, &self.import_session_vars().session_time_zone());
-        Ok(StmtOutput::Rows { columns: plan_columns(&plan.names, &plan.schema), rows: vec![row] })
+        Ok(self.plan_rows((plan.schema.clone(), plan.names.clone()), vec![row]))
     }
 
     /// Go `ImportIntoExec.importFromSelect`: the SELECT's rows are encoded
@@ -790,7 +773,7 @@ pub trait ImportIntoExec: ImportIntoSession {
     }
 }
 
-impl<T: ImportIntoSession> ImportIntoExec for T {}
+impl<T: ImportIntoSession + crate::sessionctx::SessionContext> ImportIntoExec for T {}
 
 #[cfg(test)]
 mod tests {
