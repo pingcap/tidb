@@ -76,6 +76,7 @@ import (
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/session/txninfo"
+	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
@@ -1066,8 +1067,7 @@ func (s *Server) checkConnectionCount() error {
 
 // ShowProcessList implements the SessionManager interface.
 func (s *Server) ShowProcessList() map[uint64]*sessmgr.ProcessInfo {
-	rs := make(map[uint64]*sessmgr.ProcessInfo)
-	maps.Copy(rs, s.GetUserProcessList())
+	rs := s.GetUserProcessList()
 	if s.dom != nil {
 		maps.Copy(rs, s.dom.SysProcTracker().GetSysProcessList())
 	}
@@ -1076,11 +1076,20 @@ func (s *Server) ShowProcessList() map[uint64]*sessmgr.ProcessInfo {
 
 // GetUserProcessList returns all process info that are created by user.
 func (s *Server) GetUserProcessList() map[uint64]*sessmgr.ProcessInfo {
+	// The first ShowProcess after a statement may compress its plan. Take a
+	// snapshot of the sessions so that work doesn't block connection changes.
 	s.rwlock.RLock()
-	defer s.rwlock.RUnlock()
-	rs := make(map[uint64]*sessmgr.ProcessInfo)
+	sessions := make([]*TiDBContext, 0, len(s.clients))
 	for _, client := range s.clients {
-		if pi := client.ctx.ShowProcess(); pi != nil {
+		if ctx := client.getCtx(); ctx != nil {
+			sessions = append(sessions, ctx)
+		}
+	}
+	s.rwlock.RUnlock()
+
+	rs := make(map[uint64]*sessmgr.ProcessInfo, len(sessions))
+	for _, ctx := range sessions {
+		if pi := ctx.ShowProcess(); pi != nil {
 			rs[pi.ID] = pi
 		}
 	}
@@ -1164,6 +1173,23 @@ func (s *Server) GetProcessInfo(id uint64) (*sessmgr.ProcessInfo, bool) {
 	return conn.ctx.ShowProcess(), ok
 }
 
+// Metadata scans hold the connection registry lock. Avoid publishing a plan
+// for every session while connections are waiting to register or close.
+func (ctx *TiDBContext) processInfoIDAndStmtCtx() (uint64, *stmtctx.StatementContext, bool) {
+	if ctx == nil || ctx.Session == nil {
+		return 0, nil, false
+	}
+	if provider, ok := ctx.Session.(interface {
+		ProcessInfoIDAndStmtCtx() (uint64, *stmtctx.StatementContext, bool)
+	}); ok {
+		return provider.ProcessInfoIDAndStmtCtx()
+	}
+	if pi := ctx.ShowProcess(); pi != nil {
+		return pi.ID, pi.StmtCtx, true
+	}
+	return 0, nil, false
+}
+
 // GetConAttrs returns the connection attributes
 func (s *Server) GetConAttrs(user *auth.UserIdentity) map[uint64]map[string]string {
 	s.rwlock.RLock()
@@ -1178,8 +1204,8 @@ func (s *Server) GetConAttrs(user *auth.UserIdentity) map[uint64]map[string]stri
 				continue
 			}
 		}
-		if pi := client.ctx.ShowProcess(); pi != nil {
-			rs[pi.ID] = client.attrs
+		if id, _, ok := client.getCtx().processInfoIDAndStmtCtx(); ok {
+			rs[id] = client.attrs
 		}
 	}
 	return rs
@@ -1472,19 +1498,18 @@ func (s *Server) KillNonFlashbackClusterConn() {
 	s.rwlock.RLock()
 	connIDs := make([]uint64, 0, len(s.clients))
 	for _, client := range s.clients {
-		if client.ctx.Session != nil {
-			processInfo := client.ctx.Session.ShowProcess()
-			ddl, ok := processInfo.StmtCtx.GetPlan().(*core.DDL)
-			if !ok {
-				connIDs = append(connIDs, client.connectionID)
-				continue
-			}
-			_, ok = ddl.Statement.(*ast.FlashBackToTimestampStmt)
-			if !ok {
-				connIDs = append(connIDs, client.connectionID)
-				continue
+		ctx := client.getCtx()
+		if ctx == nil || ctx.Session == nil {
+			continue
+		}
+		if _, sc, _ := ctx.processInfoIDAndStmtCtx(); sc != nil {
+			if ddl, ok := sc.GetPlan().(*core.DDL); ok {
+				if _, flashback := ddl.Statement.(*ast.FlashBackToTimestampStmt); flashback {
+					continue
+				}
 			}
 		}
+		connIDs = append(connIDs, client.connectionID)
 	}
 	s.rwlock.RUnlock()
 	for _, id := range connIDs {
@@ -1498,9 +1523,9 @@ func (s *Server) GetStatusVars() map[uint64]map[string]string {
 	defer s.rwlock.RUnlock()
 	rs := make(map[uint64]map[string]string)
 	for _, client := range s.clients {
-		if pi := client.ctx.ShowProcess(); pi != nil {
-			if connState := client.getTLSState(); connState != nil {
-				rs[pi.ID] = map[string]string{
+		if connState := client.getTLSState(); connState != nil {
+			if id, _, ok := client.getCtx().processInfoIDAndStmtCtx(); ok {
+				rs[id] = map[string]string{
 					"Ssl_cipher":  tlsutil.CipherSuiteName(connState.CipherSuite),
 					"Ssl_version": tlsutil.VersionName(connState.Version),
 				}
