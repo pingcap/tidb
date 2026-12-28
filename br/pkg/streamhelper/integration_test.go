@@ -24,6 +24,8 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/kv"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
 )
@@ -94,29 +96,37 @@ func simpleTask(name string, tableCount int) streamhelper.TaskInfo {
 	return *task
 }
 
-func keyIs(t *testing.T, key, value []byte, cli *clientv3.Client) {
-	r, err := cli.Get(t.Context(), string(key))
+func readLocalRange(t *testing.T, etcd *embed.Etcd, key, end []byte) *etcdserverpb.RangeResponse {
+	t.Helper()
+	// Read from the same embedded member that applied the write, without a Raft read barrier.
+	resp, err := etcd.Server.Range(t.Context(), &etcdserverpb.RangeRequest{
+		Key:          key,
+		RangeEnd:     end,
+		Serializable: true,
+	})
 	require.NoError(t, err)
+	return resp
+}
+
+func keyIs(t *testing.T, key, value []byte, etcd *embed.Etcd) {
+	r := readLocalRange(t, etcd, key, nil)
 	require.Len(t, r.Kvs, 1)
 	require.Equal(t, key, r.Kvs[0].Key)
 	require.Equal(t, value, r.Kvs[0].Value)
 }
 
-func keyExists(t *testing.T, key []byte, cli *clientv3.Client) {
-	r, err := cli.Get(t.Context(), string(key))
-	require.NoError(t, err)
+func keyExists(t *testing.T, key []byte, etcd *embed.Etcd) {
+	r := readLocalRange(t, etcd, key, nil)
 	require.Len(t, r.Kvs, 1)
 }
 
-func keyNotExists(t *testing.T, key []byte, cli *clientv3.Client) {
-	r, err := cli.Get(t.Context(), string(key))
-	require.NoError(t, err)
+func keyNotExists(t *testing.T, key []byte, etcd *embed.Etcd) {
+	r := readLocalRange(t, etcd, key, nil)
 	require.Len(t, r.Kvs, 0)
 }
 
-func rangeMatches(t *testing.T, ranges streamhelper.Ranges, cli *clientv3.Client) {
-	r, err := cli.Get(t.Context(), string(ranges[0].StartKey), clientv3.WithRange(string(ranges[len(ranges)-1].EndKey)))
-	require.NoError(t, err)
+func rangeMatches(t *testing.T, ranges streamhelper.Ranges, etcd *embed.Etcd) {
+	r := readLocalRange(t, etcd, ranges[0].StartKey, ranges[len(ranges)-1].EndKey)
 	require.Len(t, r.Kvs, len(ranges))
 	for i, rng := range ranges {
 		require.Equalf(t, []byte(rng.StartKey), r.Kvs[i].Key, "range %d start key", i)
@@ -124,9 +134,8 @@ func rangeMatches(t *testing.T, ranges streamhelper.Ranges, cli *clientv3.Client
 	}
 }
 
-func rangeIsEmpty(t *testing.T, prefix []byte, cli *clientv3.Client) {
-	r, err := cli.Get(t.Context(), string(prefix), clientv3.WithPrefix())
-	require.NoError(t, err)
+func rangeIsEmpty(t *testing.T, prefix []byte, etcd *embed.Etcd) {
+	r := readLocalRange(t, etcd, prefix, kv.PrefixNextKey(prefix))
 	require.Len(t, r.Kvs, 0)
 }
 
@@ -134,7 +143,7 @@ func TestIntegration(t *testing.T) {
 	etcd, cli := runEtcd(t)
 	defer etcd.Server.Stop()
 	metaCli := streamhelper.MetaDataClient{Client: cli}
-	t.Run("TestBasic", func(t *testing.T) { testBasic(t, metaCli) })
+	t.Run("TestBasic", func(t *testing.T) { testBasic(t, metaCli, etcd) })
 	t.Run("TestS3EncryptionContext", func(t *testing.T) {
 		ctx := context.Background()
 		for _, input := range []struct {
@@ -223,41 +232,40 @@ func TestChecking(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func testBasic(t *testing.T, metaCli streamhelper.MetaDataClient) {
-	cli := metaCli.Client
+func testBasic(t *testing.T, metaCli streamhelper.MetaDataClient, etcd *embed.Etcd) {
 	ctx := context.Background()
 	taskName := "two_tables"
 	task := simpleTask(taskName, 2)
 	taskData, err := task.PBInfo.Marshal()
 	require.NoError(t, err)
 	require.NoError(t, metaCli.PutTask(ctx, task))
-	keyIs(t, []byte(streamhelper.TaskOf(taskName)), taskData, cli)
-	keyNotExists(t, []byte(streamhelper.Pause(taskName)), cli)
+	keyIs(t, []byte(streamhelper.TaskOf(taskName)), taskData, etcd)
+	keyNotExists(t, []byte(streamhelper.Pause(taskName)), etcd)
 	rangeMatches(t, []streamhelper.Range{
 		{StartKey: []byte(streamhelper.RangeKeyOf(taskName, tablecodec.EncodeTablePrefix(1))), EndKey: tablecodec.EncodeTablePrefix(2)},
 		{StartKey: []byte(streamhelper.RangeKeyOf(taskName, tablecodec.EncodeTablePrefix(3))), EndKey: tablecodec.EncodeTablePrefix(4)},
-	}, cli)
+	}, etcd)
 
 	remoteTask, err := metaCli.GetTask(ctx, taskName)
 	require.NoError(t, err)
 	require.NoError(t, remoteTask.Pause(ctx))
-	keyExists(t, []byte(streamhelper.Pause(taskName)), cli)
+	keyExists(t, []byte(streamhelper.Pause(taskName)), etcd)
 	require.NoError(t, metaCli.PauseTask(ctx, taskName))
-	keyExists(t, []byte(streamhelper.Pause(taskName)), cli)
+	keyExists(t, []byte(streamhelper.Pause(taskName)), etcd)
 	paused, err := remoteTask.IsPaused(ctx)
 	require.NoError(t, err)
 	require.True(t, paused)
 	require.NoError(t, metaCli.ResumeTask(ctx, taskName))
-	keyNotExists(t, []byte(streamhelper.Pause(taskName)), cli)
+	keyNotExists(t, []byte(streamhelper.Pause(taskName)), etcd)
 	require.NoError(t, metaCli.ResumeTask(ctx, taskName))
-	keyNotExists(t, []byte(streamhelper.Pause(taskName)), cli)
+	keyNotExists(t, []byte(streamhelper.Pause(taskName)), etcd)
 	paused, err = remoteTask.IsPaused(ctx)
 	require.NoError(t, err)
 	require.False(t, paused)
 
 	require.NoError(t, metaCli.DeleteTask(ctx, taskName))
-	keyNotExists(t, []byte(streamhelper.TaskOf(taskName)), cli)
-	rangeIsEmpty(t, []byte(streamhelper.RangesOf(taskName)), cli)
+	keyNotExists(t, []byte(streamhelper.TaskOf(taskName)), etcd)
+	rangeIsEmpty(t, []byte(streamhelper.RangesOf(taskName)), etcd)
 }
 
 func testGetStorageCheckpoint(t *testing.T, metaCli streamhelper.MetaDataClient) {
