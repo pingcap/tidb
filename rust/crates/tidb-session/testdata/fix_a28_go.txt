@@ -1,0 +1,26 @@
+## hypothetical_indexes_take_no_lookup_pushdown
+create table t(id int primary key clustered, a int, b int, c int, index ia(a), index ib(b))
+create index h1 type hypo on t(a, b)
+create index h2 type hypo on t(b, c)
+set tidb_index_lookup_pushdown_policy = 'force'
+explain format = 'brief' select * from t use index(ia) where a = 1
+=> RS IndexLookUp|10.00|root||;│ └─TableRowIDScan(Probe)|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo;│ ├─IndexRangeScan(Build)|10.00|cop[tikv]|table:t, index:ia(a)|range:[1,1], keep order:false, stats:pseudo;└─TableRowIDScan(Probe)|0.00|cop[tikv]|table:t|keep order:false, stats:pseudo;├─LocalIndexLookUp(Build)|10.00|cop[tikv]||index handle offsets:[1]
+explain format = 'brief' select * from t use index(h1) where a = 1 and b = 1
+=> RS IndexLookUp|1.25|root||;└─TableRowIDScan(Probe)|1.25|cop[tikv]|table:t|keep order:false, stats:pseudo;├─IndexRangeScan(Build)|1.25|cop[tikv]|table:t, index:h1(a, b)|range:[1 1,1 1], keep order:false, stats:pseudo
+explain format = 'brief' select * from t ignore index(h1) where b = 1 and c = 1
+=> RS IndexLookUp|1.25|root||;└─TableRowIDScan(Probe)|1.25|cop[tikv]|table:t|keep order:false, stats:pseudo;├─IndexRangeScan(Build)|1.25|cop[tikv]|table:t, index:h2(b, c)|range:[1 1,1 1], keep order:false, stats:pseudo
+explain format = 'brief' select * from t ignore index(h2, ib, ia) where a = 1 and b = 1
+=> RS IndexLookUp|1.25|root||;└─TableRowIDScan(Probe)|1.25|cop[tikv]|table:t|keep order:false, stats:pseudo;├─IndexRangeScan(Build)|1.25|cop[tikv]|table:t, index:h1(a, b)|range:[1 1,1 1], keep order:false, stats:pseudo
+set tidb_index_lookup_pushdown_policy = 'hint-only'
+explain format = 'brief' select /*+ index_lookup_pushdown(t, h1) */ * from t where a = 1 and b = 1
+=> RS IndexLookUp|1.25|root||;│ └─TableRowIDScan(Probe)|1.25|cop[tikv]|table:t|keep order:false, stats:pseudo;│ ├─IndexRangeScan(Build)|1.25|cop[tikv]|table:t, index:h1(a, b)|range:[1 1,1 1], keep order:false, stats:pseudo;└─TableRowIDScan(Probe)|0.00|cop[tikv]|table:t|keep order:false, stats:pseudo;├─LocalIndexLookUp(Build)|1.25|cop[tikv]||index handle offsets:[2]
+## a_refused_lookup_pushdown_of_the_primary_key_warns
+create table t(id int primary key clustered, a int, b int, index ia(a))
+explain format = 'brief' select /*+ index_lookup_pushdown(t, primary) no_index_lookup_pushdown(t) */ * from t where a = 1
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;TableReader|10.00|root||data:Selection;└─Selection|10.00|cop[tikv]||eq(test.t.a, 1)
+show warnings
+=> RS Warning|1815|hint INDEX_LOOKUP_PUSHDOWN cannot be inapplicable, NO_INDEX_LOOKUP_PUSHDOWN is specified
+explain format = 'brief' select /*+ index_lookup_pushdown(t, ia) no_index_lookup_pushdown(t) */ * from t where a = 1
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;TableReader|10.00|root||data:Selection;└─Selection|10.00|cop[tikv]||eq(test.t.a, 1)
+show warnings
+=> RS Warning|1815|hint INDEX_LOOKUP_PUSHDOWN cannot be inapplicable, NO_INDEX_LOOKUP_PUSHDOWN is specified

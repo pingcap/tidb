@@ -58,6 +58,10 @@ Rules for performance work:
 - `ALTER USER CURRENT_USER() ...` with an option or a plugin fails with 1396 for `''@''`:
   `executeAlterUser` fills in the account's name only for a bare password change. Rust
   alters the session's account.
+- `SELECT /*+ INDEX_LOOKUP_PUSHDOWN(t, primary) */ ...` on a table whose handle is its
+  integer primary key fails with 1105 "runtime error: invalid memory address or nil pointer
+  dereference": `checkIndexLookUpPushDownSupported` reads the index of a table path. Rust
+  plans the table scan.
 
 ## Not ported yet
 
