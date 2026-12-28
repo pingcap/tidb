@@ -154,6 +154,103 @@ func TestLoadDataInitParam(t *testing.T) {
 		exeerrors.ErrLoadDataWrongFormatConfig)
 }
 
+<<<<<<< HEAD
+=======
+func TestLoadDataMissingDefaults(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set time_zone='+00:00'")
+	tk.MustExec(`create table missing_defaults (
+		id int primary key, a int not null default 100, b varchar(20) not null default 'fallback',
+		d date not null default '2000-01-01', ts timestamp not null default '2000-01-01 01:02:03',
+		n int, nullable_default int default 7, expr_default varchar(36) default (uuid()),
+		generated_value int as (a+1), current_ts timestamp not null default current_timestamp)`)
+	ctx := tk.Session().(sessionctx.Context)
+	load := func(data, columns string) {
+		ctx.SetValue(executor.LoadDataReaderBuilderKey, executor.LoadDataReaderBuilder{
+			Build: func(string) (io.ReadCloser, error) { return mydump.NewStringReader(data), nil },
+			Wg:    &sync.WaitGroup{},
+		})
+		tk.MustExec("load data local infile '/tmp/missing_defaults.csv' into table missing_defaults " + columns)
+	}
+	load("1\n2\n", "")
+	tk.MustQuery("select id,a,b,d,ts,n,nullable_default,length(expr_default),generated_value from missing_defaults order by id").Check(testkit.Rows(
+		"1 100 fallback 2000-01-01 2000-01-01 01:02:03 <nil> 7 36 101",
+		"2 100 fallback 2000-01-01 2000-01-01 01:02:03 <nil> 7 36 101"))
+	tk.MustQuery("select count(distinct expr_default) from missing_defaults").Check(testkit.Rows("2"))
+	tk.MustQuery("select count(*) from missing_defaults where current_ts between current_timestamp - interval 1 minute and current_timestamp").Check(testkit.Rows("2"))
+	// A mapped missing field gets its own default, independently of physical column order.
+	tk.MustExec("set @missing=123")
+	load("3\n", "(id,@missing,b,a) set n=ifnull(@missing,9)")
+	tk.MustQuery("select a,b,n,generated_value from missing_defaults where id=3").Check(testkit.Rows("100 fallback 9 101"))
+	// Explicit NULL and empty input remain different from an absent field.
+	load("4\t\\N\t\n", "(id,nullable_default,b)")
+	tk.MustQuery("select nullable_default,b='' from missing_defaults where id=4").Check(testkit.Rows("<nil> 1"))
+	tk.MustExec("drop table missing_defaults")
+	tk.MustExec("create table missing_defaults (id int primary key, a int not null, b varchar(10) not null, d date not null, seq int auto_increment unique)")
+	load("1\n", "")
+	tk.MustQuery("select id,a,b='',d,seq from missing_defaults").Check(testkit.Rows("1 0 1 0000-00-00 1"))
+}
+
+func TestLoadDataBinaryCharset(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tests := []struct {
+		name, charset, binary, text, textHex string
+	}{
+		{"latin1_jpeg", "latin1", "\xff\xd8\xff\xe0", "\xe9", "C3A9"},
+		{"latin1_invalid", "latin1", "\xa9J\x8f\xe5\xcc\xb1", "\xe9", "C3A9"},
+		{"gbk_text", "gbk", "\xd6\xd0\xce\xc4", "\xd6\xd0\xce\xc4", "E4B8ADE69687"},
+		{"gbk_png", "gbk", "\x89PNG\x1a", "\xd6\xd0\xce\xc4", "E4B8ADE69687"},
+		{"gb18030", "gb18030", "\x81\x30\x81\x30", "\x81\x30\x81\x30", "C280"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			ctx := tk.Session().(sessionctx.Context)
+			tk.MustExec("drop database if exists load_binary_charset")
+			tk.MustExec("create database load_binary_charset character set " + tt.charset)
+			tk.MustExec("use load_binary_charset")
+			tk.MustExec(`create table t (id int primary key, img blob, sig varbinary(8),
+				fixed binary(8), bits bit(16), txt varchar(32) character set utf8mb4 collate utf8mb4_bin)`)
+			for _, charsetClause := range []string{"character set " + tt.charset, ""} {
+				for _, reordered := range []bool{false, true} {
+					data := fmt.Sprintf("1\t%s\t%s\t%s\t\xff\xfe\t%s\n", tt.binary, tt.binary, tt.binary, tt.text)
+					columns := ""
+					if reordered {
+						data = fmt.Sprintf("%s\t%s\t\xff\xfe\t%s\t%s\t1\n", tt.binary, tt.text, tt.binary, tt.binary)
+						columns = "(img,@text,bits,fixed,sig,id) set txt=@text"
+					}
+					ctx.SetValue(executor.LoadDataReaderBuilderKey, executor.LoadDataReaderBuilder{
+						Build: func(string) (io.ReadCloser, error) { return mydump.NewStringReader(data), nil },
+						Wg:    &sync.WaitGroup{},
+					})
+					tk.MustExec("load data local infile '/tmp/binary_charset.csv' into table t " + charsetClause + " " + columns)
+					message := tk.Session().LastMessage()
+					tk.MustQuery("select hex(img),hex(sig),hex(fixed),hex(bits),hex(txt) from t").Check(testkit.Rows(
+						fmt.Sprintf("%X %X %X FFFE %s", tt.binary, tt.binary, tt.binary+string(make([]byte, 8-len(tt.binary))), tt.textHex)))
+					require.Equal(t, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 0", message)
+					tk.MustExec("delete from t")
+				}
+			}
+			tk.MustExec("drop database load_binary_charset")
+		})
+	}
+	t.Run("generated_column", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec(`create table binary_generated (id int, g int as (id+1), img blob,
+			txt varchar(10) character set utf8mb4)`)
+		checkCases([]testCase{{
+			data:        []byte("1\tignored\t\x8f\t\xe9\n"),
+			expected:    []string{"1|2|8F|C3A9"},
+			expectedMsg: "Records: 1  Deleted: 0  Skipped: 0  Warnings: 0",
+		}}, "load data local infile '/tmp/binary_charset.csv' into table binary_generated character set latin1",
+			t, tk, tk.Session().(sessionctx.Context), "select id,g,hex(img),hex(txt) from binary_generated", "delete from binary_generated")
+	})
+}
+
+>>>>>>> 22427786d41 (executor, lightning: preserve binary bytes during CSV import (#75242))
 func TestLoadData(t *testing.T) {
 	trivialMsg := "Records: 1  Deleted: 0  Skipped: 0  Warnings: 0"
 	store := testkit.CreateMockStore(t)

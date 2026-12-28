@@ -63,6 +63,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/types"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/collate"
@@ -1851,6 +1852,7 @@ func newLoadDataParser(
 	sqlMode mysql.SQLMode,
 	charset *string,
 	csvConfig *config.CSVConfig,
+	fieldMappings []*FieldMapping,
 	dataStore storeapi.Storage,
 	dataFileInfo LoadDataReaderInfo,
 ) (parser mydump.Parser, err error) {
@@ -1908,6 +1910,15 @@ func newLoadDataParser(
 	if err != nil {
 		return nil, exeerrors.ErrLoadDataWrongFormatConfig.GenWithStack(err.Error())
 	}
+	if csvParser, ok := parser.(*mydump.CSVParser); ok {
+		binaryColumns := make([]bool, len(fieldMappings))
+		for i, mapping := range fieldMappings {
+			if col := mapping.Column; col != nil {
+				binaryColumns[i] = types.IsBinaryStr(&col.FieldType) || col.GetType() == mysql.TypeBit
+			}
+		}
+		csvParser.SetBinaryColumns(binaryColumns)
+	}
 	parser.SetLogger(litlog.Logger{Logger: logutil.Logger(ctx)})
 	return parser, nil
 }
@@ -1924,6 +1935,7 @@ func (e *LoadDataController) GetParser(
 		e.SQLMode,
 		e.Charset,
 		e.GenerateCSVConfig(),
+		e.FieldMappings,
 		e.dataStore,
 		dataFileInfo,
 	)
