@@ -183,6 +183,29 @@ func TestParseStreamRestoreFlagsPiTRAddIndexSQLStorage(t *testing.T) {
 	require.Equal(t, "local:///tmp/pitr-add-index", cfg.PiTRAddIndexSQLStorage)
 }
 
+func TestPiTRRejectsSkipTiFlashReplica(t *testing.T) {
+	const message = "--skip-tiflash-replica is not yet supported for PiTR"
+	for _, arg := range []string{"--skip-tiflash-replica", "--skip-tiflash-replica=false"} {
+		t.Run("flags/"+arg, func(t *testing.T) {
+			command := &cobra.Command{Use: "point"}
+			flags := command.Flags()
+			DefineCommonFlags(flags)
+			DefineRestoreFlags(flags)
+			DefineStreamRestoreFlags(command)
+			require.NoError(t, flags.Parse([]string{arg}))
+			var cfg RestoreConfig
+			require.NoError(t, cfg.ParseFromFlags(flags, false))
+			require.ErrorContains(t, cfg.ParseStreamRestoreFlags(flags), message)
+		})
+	}
+
+	t.Run("programmatic restore", func(t *testing.T) {
+		cfg := &RestoreConfig{SkipTiFlashReplica: true}
+		require.ErrorContains(t, RunRestore(t.Context(), nil, PointRestoreCmd, cfg), message)
+		require.ErrorContains(t, RunStreamRestore(t.Context(), nil, nil, cfg), message)
+	})
+}
+
 func TestFilterRestoreFilesSkipsMaterializedObjects(t *testing.T) {
 	dbInfo := &model.DBInfo{ID: 1, Name: ast.NewCIStr("test")}
 	baseTable := &metautil.Table{
@@ -588,6 +611,53 @@ func TestDefaultRestore(t *testing.T) {
 	def := DefaultRestoreConfig(commonConfig)
 	defaultConfig := expectedDefaultRestoreConfig()
 	require.Equal(t, defaultConfig, def)
+
+	t.Run("restore flags only", func(t *testing.T) {
+		flags := pflag.NewFlagSet("restore", pflag.ContinueOnError)
+		DefineRestoreFlags(flags)
+		require.NoError(t, flags.Parse([]string{"--skip-tiflash-replica"}))
+		var cfg RestoreConfig
+		require.NoError(t, cfg.ParseFromFlags(flags, true))
+		require.True(t, cfg.SkipTiFlashReplica)
+	})
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		skip bool
+	}{
+		{name: "default"},
+		{name: "keep TiFlash", args: []string{"--skip-tiflash-replica=false"}},
+		{name: "skip TiFlash replica", args: []string{"--skip-tiflash-replica"}, skip: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := pflag.NewFlagSet("restore", pflag.ContinueOnError)
+			DefineCommonFlags(flags)
+			DefineRestoreFlags(flags)
+			require.NoError(t, flags.Parse(tc.args))
+			var cfg RestoreConfig
+			require.NoError(t, cfg.ParseFromFlags(flags, false))
+			require.Equal(t, tc.skip, cfg.SkipTiFlashReplica)
+
+			db := &model.DBInfo{ID: 1, Name: ast.NewCIStr("test")}
+			table := &metautil.Table{DB: db, Info: &model.TableInfo{
+				ID: 2, Name: ast.NewCIStr("t"), TiFlashReplica: &model.TiFlashReplicaInfo{Count: 1},
+			}}
+			client := fakeRestoreFileClient{dbs: []*metautil.Database{{Info: db, Tables: []*metautil.Table{table}}}}
+			tables, _, err := filterRestoreFiles(client, &cfg, false)
+			require.NoError(t, err)
+			require.Contains(t, tables, int64(2))
+			require.Equal(t, tc.skip, tables[2].Info.TiFlashReplica == nil)
+
+			table.Info.Indices = []*model.IndexInfo{{VectorInfo: &model.VectorIndexInfo{}}}
+			_, _, err = filterRestoreFiles(client, &cfg, false)
+			if tc.skip {
+				require.ErrorContains(t, err, "columnar indexes require TiFlash replicas")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestParseAndValidateMasterKeyInfo(t *testing.T) {

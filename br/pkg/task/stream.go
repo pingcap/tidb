@@ -1380,6 +1380,9 @@ func RunStreamRestore(
 	g glue.Glue,
 	cfg *RestoreConfig,
 ) (err error) {
+	if cfg.SkipTiFlashReplica {
+		return errSkipTiFlashReplicaForPiTR()
+	}
 	ctx, cancelFn := context.WithCancel(c)
 	defer cancelFn()
 

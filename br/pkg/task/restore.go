@@ -116,6 +116,7 @@ const (
 	// flagCheckpointStorage use
 	flagCheckpointStorage = "checkpoint-storage"
 
+	flagSkipTiFlashReplica = "skip-tiflash-replica"
 	// FlagWaitTiFlashReady represents whether wait tiflash replica ready after table restored and checksumed.
 	FlagWaitTiFlashReady = "wait-tiflash-ready"
 
@@ -334,7 +335,8 @@ type RestoreConfig struct {
 	RestoreID                     uint64                          `json:"-" toml:"-"`
 	RestoreRegistry               *registry.Registry              `json:"-" toml:"-"`
 
-	WaitTiflashReady bool `json:"wait-tiflash-ready" toml:"wait-tiflash-ready"`
+	SkipTiFlashReplica bool `json:"skip-tiflash-replica" toml:"skip-tiflash-replica"`
+	WaitTiflashReady   bool `json:"wait-tiflash-ready" toml:"wait-tiflash-ready"`
 	// snapshotRestoreDataSize records the filtered snapshot files restored before PITR log restore.
 	snapshotRestoreDataSize uint64
 
@@ -386,6 +388,9 @@ type immutableRestoreConfig struct {
 	WithSysTable      bool
 	FastLoadSysTables bool
 	LoadStats         bool
+
+	// Preserve the hash of checkpoints created before this option was introduced.
+	SkipTiFlashReplica bool `json:",omitempty"`
 }
 
 func (cfg *RestoreConfig) Hash(cmdName string) ([]byte, error) {
@@ -410,6 +415,8 @@ func (cfg *RestoreConfig) Hash(cmdName string) ([]byte, error) {
 		WithSysTable:      cfg.WithSysTable,
 		FastLoadSysTables: cfg.FastLoadSysTables,
 		LoadStats:         cfg.LoadStats,
+
+		SkipTiFlashReplica: cfg.SkipTiFlashReplica,
 	}
 	data, err := json.Marshal(config)
 	if err != nil {
@@ -445,6 +452,8 @@ func DefineRestoreFlags(flags *pflag.FlagSet) {
 	flags.String(flagCheckpointStorage, "", "specify the external storage url where checkpoint data is saved, eg, s3://bucket/path/prefix")
 	flags.Uint64(FlagRestorePhase, 0, "specify the phase of the restore, 1 for full restore, 2 for log restore")
 
+	flags.Bool(flagSkipTiFlashReplica, false,
+		"Skip creating TiFlash replicas during KV snapshot restore (full, db, or table). Not yet supported for PiTR.")
 	flags.Bool(FlagWaitTiFlashReady, false, "whether wait tiflash replica ready if tiflash exists")
 	flags.Bool(flagAllowPITRFromIncremental, true, "whether make incremental restore compatible with later log restore"+
 		" default is true, the incremental restore will not perform rewrite on the incremental data"+
@@ -480,8 +489,15 @@ func DefineStreamRestoreFlags(command *cobra.Command) {
 	)
 }
 
-// ParseStreamRestoreFlags parses the `restore stream` flags from the flag set.
+func errSkipTiFlashReplicaForPiTR() error {
+	return errors.Annotatef(berrors.ErrInvalidArgument, "--%s is not yet supported for PiTR (restore point)", flagSkipTiFlashReplica)
+}
+
+// ParseStreamRestoreFlags parses the `restore point` flags from the flag set.
 func (cfg *RestoreConfig) ParseStreamRestoreFlags(flags *pflag.FlagSet) error {
+	if flags.Changed(flagSkipTiFlashReplica) {
+		return errSkipTiFlashReplicaForPiTR()
+	}
 	tsString, err := flags.GetString(FlagStreamStartTS)
 	if err != nil {
 		return errors.Trace(err)
@@ -635,6 +651,10 @@ func (cfg *RestoreConfig) ParseFromFlags(flags *pflag.FlagSet, skipCommonConfig 
 	cfg.CheckpointStorage, err = flags.GetString(flagCheckpointStorage)
 	if err != nil {
 		return errors.Annotatef(err, "failed to get flag %s", flagCheckpointStorage)
+	}
+	cfg.SkipTiFlashReplica, err = flags.GetBool(flagSkipTiFlashReplica)
+	if err != nil {
+		return errors.Annotatef(err, "failed to get flag %s", flagSkipTiFlashReplica)
 	}
 	cfg.WaitTiflashReady, err = flags.GetBool(FlagWaitTiFlashReady)
 	if err != nil {
@@ -1114,6 +1134,9 @@ func collectLogRestoreBlocklistIDs(manager *stream.TableMappingManager) ([]int64
 
 // RunRestore starts a restore task inside the current goroutine.
 func RunRestore(c context.Context, g glue.Glue, cmdName string, cfg *RestoreConfig) (restoreErr error) {
+	if IsStreamRestore(cmdName) && cfg.SkipTiFlashReplica {
+		return errSkipTiFlashReplicaForPiTR()
+	}
 	if err := cfg.EnsureOperationContext(restoreOperationCommandName(cmdName)); err != nil {
 		return errors.Trace(err)
 	}
@@ -1794,9 +1817,11 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 		loadStatsPhysical = false
 	}
 	tables = client.CleanTablesIfTemporarySystemTablesRenamed(loadStatsPhysical, loadSysTablePhysical, tables)
-	err = PreCheckTableTiFlashReplica(ctx, mgr.GetPDClient(), tables, cfg.tiflashRecorder, isNextGenRestore, readColumnarStorageEnabledForLog(mgr.GetDomain()))
-	if err != nil {
-		return errors.Trace(err)
+	if !cfg.SkipTiFlashReplica {
+		err = PreCheckTableTiFlashReplica(ctx, mgr.GetPDClient(), tables, cfg.tiflashRecorder, isNextGenRestore, readColumnarStorageEnabledForLog(mgr.GetDomain()))
+		if err != nil {
+			return errors.Trace(err)
+		}
 	}
 	if isPiTR && cfg.hasNameRouting() {
 		nameSources = buildPiTRRestoreNameSources(cfg.logTableHistoryManager, cfg.PiTRTableTracker, dbs, tables, cfg.tableMappingManager)
@@ -2102,7 +2127,7 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 		LoadStats:            cfg.LoadStats,
 		LoadStatsPhysical:    loadStatsPhysical,
 		LoadSysTablePhysical: loadSysTablePhysical,
-		WaitTiflashReady:     cfg.WaitTiflashReady,
+		WaitTiflashReady:     cfg.WaitTiflashReady && !cfg.SkipTiFlashReplica,
 
 		LogProgress:         cfg.LogProgress,
 		ChecksumConcurrency: cfg.ChecksumConcurrency,
@@ -2317,7 +2342,7 @@ func CheckStoreSpace(necessary uint64, store *http.StoreInfo) error {
 	return nil
 }
 
-func checkDiskSpace(ctx context.Context, mgr *conn.Mgr, tables []*metautil.Table, archiveSize uint64) error {
+func checkDiskSpace(ctx context.Context, mgr *conn.Mgr, tables []*metautil.Table, archiveSize uint64, skipTiFlashReplica bool) error {
 	maxReplica, err := getMaxReplica(ctx, mgr)
 	if err != nil {
 		return errors.Trace(err)
@@ -2359,6 +2384,9 @@ func checkDiskSpace(ctx context.Context, mgr *conn.Mgr, tables []*metautil.Table
 		}
 		for _, store := range stores.Stores {
 			if engine.IsTiFlashHTTPResp(&store.Store) {
+				if skipTiFlashReplica {
+					continue
+				}
 				if err := CheckStoreSpace(tiflashUsage, &store); err != nil {
 					return errors.Trace(err)
 				}
@@ -2452,6 +2480,15 @@ func filterRestoreFiles(
 			}
 			if table.Info.MaterializedViewBase != nil {
 				table.Info.MaterializedViewBase = nil
+			}
+			// Strip replicas before both disk estimation and target schema construction.
+			if cfg.SkipTiFlashReplica {
+				// CREATE TABLE would automatically add a replica for a columnar index.
+				if !cfg.NoSchema && slices.ContainsFunc(table.Info.Indices, (*model.IndexInfo).IsColumnarIndex) {
+					return nil, nil, errors.Annotatef(berrors.ErrInvalidArgument,
+						"cannot use --%s for table ID %d: columnar indexes require TiFlash replicas", flagSkipTiFlashReplica, table.Info.ID)
+				}
+				table.Info.TiFlashReplica = nil
 			}
 
 			// Add table to tableMap using table ID as key
@@ -3061,7 +3098,7 @@ func checkOptionalClusterRequirements(
 	isPitr bool,
 	nameSources *restoreNameSources) error {
 	if cfg.CheckRequirements && !checkpointEnabledAndExists {
-		if err := checkDiskSpace(ctx, mgr, sourceTables, archiveSize); err != nil {
+		if err := checkDiskSpace(ctx, mgr, sourceTables, archiveSize, cfg.SkipTiFlashReplica); err != nil {
 			return errors.Trace(err)
 		}
 	}
