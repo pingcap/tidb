@@ -34,6 +34,10 @@ Rules for performance work:
 - Log of a failed compile (`compile SQL failed`): Go writes the error before
   `RedactExecError`, so the log holds the value of a masked column that the
   client sees as `?`. Rust redacts the error first.
+- `SAVEPOINT` in a `START TRANSACTION READ ONLY AS OF TIMESTAMP` transaction:
+  Go activates the transaction a second time, which commits it, so later reads
+  see rows newer than the timestamp. Rust keeps the transaction and its
+  timestamp.
 - Statement summary: Go names no table for a fast batch point get (an `IN` list
   over the primary or a unique key), and has no row for `SHOW TABLE STATUS`.
 - `SELECT COUNT(DISTINCT s)` over TiFlash, with a string column `s` and

@@ -1,0 +1,99 @@
+## transaction_statements_are_recorded_in_the_transaction
+create table t (id int primary key, v int)
+begin
+savepoint s1
+insert into t values (1, 1)
+rollback to s1
+release savepoint s1
+select state, all_sql_digests, current_sql_digest is null from information_schema.tidb_trx
+=> RS Idle|["e6f07d43b5c21db0fbb9a31feac2dc599787763393dd5acbfad80e247eb02ad5","e35dbda2b2d03c0df9ae6991378c35f4b3eac675f0564bb5eb1ec93851cdbc65","04fa858fa491c62d194faec2ab427261cc7998b3f1ccf8f6844febca504cb5e9","9434a9bc42381971ab1d4922fcc968044a40018cfbb1612db3824dc90da4b33c","5be8f1a72c78c08163f71ef7798fcb5ce71c85cb2632531610ddac61a2655e92","0f84672a8063df2a15a6bd8996b8247846a88e24f1a86037d303f7288905a33d"]|1
+commit
+set autocommit = 0
+select * from t
+=> RS 
+savepoint s2
+begin
+insert into t values (2, 2)
+select all_sql_digests from information_schema.tidb_trx
+=> RS ["04fa858fa491c62d194faec2ab427261cc7998b3f1ccf8f6844febca504cb5e9","d3c1853b5fdc94e8568f9ad0447275b3a79caf615347368708ff77c79a28b8b6"]
+rollback
+set autocommit = 1
+set autocommit = 0
+begin
+select all_sql_digests from information_schema.tidb_trx
+=> RS ["e6f07d43b5c21db0fbb9a31feac2dc599787763393dd5acbfad80e247eb02ad5","d3c1853b5fdc94e8568f9ad0447275b3a79caf615347368708ff77c79a28b8b6"]
+begin
+select all_sql_digests from information_schema.tidb_trx
+=> RS ["d3c1853b5fdc94e8568f9ad0447275b3a79caf615347368708ff77c79a28b8b6"]
+create table t2 (id int primary key)
+select all_sql_digests from information_schema.tidb_trx
+=> RS 
+commit
+set autocommit = 1
+## the_row_count_after_a_transaction_statement
+create table t (id int primary key, v int)
+insert into t values (1, 1), (2, 2)
+begin
+select row_count()
+=> RS 0
+update t set v = v + 1
+select row_count()
+=> RS 2
+update t set v = v + 1
+savepoint s1
+select row_count()
+=> RS 0
+update t set v = v + 1
+commit
+select row_count(), found_rows(), last_insert_id()
+=> RS 0|1|0
+rollback to nowhere
+=> ERR 1305 SAVEPOINT nowhere does not exist
+show warnings
+=> RS Error|1305|SAVEPOINT nowhere does not exist
+select @@error_count, @@warning_count
+=> RS 1|1
+select row_count()
+=> RS -1
+## a_prepared_transaction_statement
+create table t (id int primary key, v int)
+prepare b from 'begin'
+show warnings
+=> RS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+prepare c from 'commit'
+prepare s from 'savepoint s1'
+prepare r from 'rollback to s1'
+execute b
+show warnings
+=> RS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+insert into t values (1, 1)
+execute s
+show warnings
+=> RS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+insert into t values (2, 2)
+execute r
+execute c
+show warnings
+=> RS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+select * from t
+=> RS 1|1
+select row_count()
+=> RS -1
+execute r
+=> ERR 1305 SAVEPOINT s1 does not exist
+show warnings
+=> RS Error|1305|SAVEPOINT s1 does not exist;Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+## a_transaction_statement_in_a_stale_read
+create table t (id int primary key, v int)
+insert into t values (1, 1)
+do sleep(0.1)
+set @ts = now(6)
+do sleep(0.1)
+start transaction read only as of timestamp @ts
+select * from t
+=> RS 1|1
+begin
+insert into t values (2, 2)
+commit
+select * from t
+=> RS 1|1;2|2

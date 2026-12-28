@@ -46,21 +46,14 @@ impl<'s> ClusterServerSession<'s> {
     pub fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
         // Go's PREPARE reports no warning its plan raises; EXECUTE does.
         let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
-        // Transaction control carries no markers and answers with no columns,
-        // so there is nothing to probe -- and probing it would RUN it, which
-        // for `ROLLBACK` means publishing the buffer this connection is about
-        // to discard. It is applied at EXECUTE, through
-        // [`Self::control_transaction`].
         // Go `PrepareStmt`'s `loadCommonGlobalVariablesIfNeeded`.
         self.session
             .load_common_global_variables_if_needed()
             .map_err(MysqlError::from)?;
         let parsed = self.session.parse_and_reset_context_to_prepare(sql).map_err(MysqlError::from)?;
         if classify_transaction_control_stmt(&parsed).is_some() {
-            if self.session.vars().enable_prepared_plan_cache() {
-                self.session.warn_skip_prepared_plan_cache(tidb_planner::plan_cacheable_checker::NOT_CACHEABLE_STATEMENT);
-            }
-            return Ok(PreparedGeneral::with_transaction_control(sql, parsed));
+            let prepared_ast = self.session.prepare_ast_parsed(sql, parsed).map_err(MysqlError::from)?;
+            return Ok(PreparedGeneral::with_routed_ast(prepared_ast, &self.session.vars().current_db));
         }
         // Go `PrepareExec` plans against the transaction's infoschema
         // (`GetTxnInfoSchema`): the latest schema outside a transaction, so a
@@ -235,20 +228,23 @@ impl<'s> ClusterServerSession<'s> {
         statement: &PreparedGeneral,
         values: &[tidb_param::PreparedValue],
     ) -> Result<WriteOutcome, MysqlError> {
+        let Some(prepared) = statement.routed_ast() else {
+            return Err(MysqlError::unknown("the statement was not prepared by this session"));
+        };
         let bound;
-        let (stmt, uncacheable_reason) = match (statement.transaction_control(), statement.routed_ast()) {
-            (Some(control), _) => (control, None),
-            (None, Some(prepared)) => {
-                let params = self.session.exec_binary_param(Some(prepared.statement()), values);
-                bound = params
-                    .and_then(|params| tidb_executor::bind_statement(prepared.statement().clone(), &params))
-                    .map_err(|error| self.record_statement_failure(error.into()))?;
-                (&bound, prepared.uncacheable_reason())
-            }
-            (None, None) => return Err(MysqlError::unknown("the statement was not prepared by this session")),
+        let params = self
+            .session
+            .exec_binary_param(Some(prepared.statement()), values)
+            .map_err(|error| self.record_statement_failure(error.into()))?;
+        let stmt = if params.is_empty() {
+            prepared.statement()
+        } else {
+            bound = tidb_executor::bind_statement(prepared.statement().clone(), &params)
+                .map_err(|error| self.record_statement_failure(error.into()))?;
+            &bound
         };
         self.session.set_binary_prepared_execution(true);
-        self.session.routed_uncacheable_reason = uncacheable_reason.map(str::to_owned);
+        self.session.routed_uncacheable_reason = prepared.uncacheable_reason().map(str::to_owned);
         let executed = self.run_statement(statement.sql(), stmt, true);
         self.session.routed_uncacheable_reason = None;
         self.session.set_binary_prepared_execution(false);
@@ -266,14 +262,7 @@ impl<'s> ClusterServerSession<'s> {
     #[cold]
     #[inline(never)]
     fn check_prepared_read_only(&self, statement: &PreparedGeneral) -> Result<(), MysqlError> {
-        let parsed;
-        let prepared = match statement.template().or_else(|| statement.transaction_control()) {
-            Some(retained) => Some(retained),
-            None => {
-                parsed = (*self.session).parse_statement(statement.sql()).ok();
-                parsed.as_ref()
-            }
-        };
+        let prepared = statement.template().or_else(|| statement.routed_ast().map(crate::PreparedAst::statement));
         self.session
             .validate_execute_read_only_in_staleness(prepared)
             .map_err(MysqlError::from)?;

@@ -246,7 +246,7 @@ pub trait PrepareExec: super::CompilerSession {
 
     /// The text and tree of the prepared statement a text-protocol `EXECUTE
     /// name` with no `USING` values names, when its executor is the node's: a
-    /// DDL or a statistics statement. Go's `ExecuteExec` runs the prepared
+    /// DDL, transaction control or a statistics statement. Go's `ExecuteExec` runs the prepared
     /// plan as the statement's body, so the node routes that body itself
     /// instead of letting the session run it.
     fn prepared_node_body(&self, stmt: &Stmt) -> Option<(String, Stmt)> {
@@ -262,6 +262,9 @@ pub trait PrepareExec: super::CompilerSession {
         let prepared = self.prepared_statements_ref().get(name)?;
         let node_runs_it = match prepared.ast.statement() {
             Stmt::Ddl(_) => true,
+            statement @ Stmt::Session(_) => {
+                tidb_planner::transaction_control::classify_transaction_control_stmt(statement).is_some()
+            }
             Stmt::Admin(admin) => match admin.as_ref() {
                 tidb_ast::AdminStmt::AnalyzeTable(_)
                 | tidb_ast::AdminStmt::AnalyzeIncremental(_)

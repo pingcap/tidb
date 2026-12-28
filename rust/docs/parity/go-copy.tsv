@@ -988,7 +988,6 @@ text	is a reserved name for default auth plugins	2
 text	is in flashback progress, FlashbackStartTS is	2
 text	is not prepared for the flashback	2
 text	is not supported in the next generation of TiDB	2
-text	is not supported yet	2
 text	is out of range, maximum is	2
 text	join left child has no schema	2
 text	join right child has no schema	2

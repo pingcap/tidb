@@ -78,12 +78,10 @@ Steps:
   d. autoid, statistics, import and task-framework helpers;
   e. messages and records declared twice; the missing log messages, one Go file at a
      time, with the product `eprintln!` lines that bypass the logger.
-  Found, open: Go's one `ddl/util.Watcher` is written in `tidb-schemaver` and in
-  `tidb-ddl-serverstate`, over two etcd interfaces.
   Merged so far: the etcd session and its keepalive (8 copies), autoid's
   `RunInNewTxn` loops, the statement count of a transaction, the plan decoding of
   the statement summary, panic texts, log-field constructors, request-source
-  options, the etcd watch error, partition definitions, region-split keys, strconv,
+  options, the etcd watch and its error, partition definitions, region-split keys, strconv,
   URL forms, hex, base64, the JSON null rules, the timer's JSON decoder.
   Done: every entry between crates is merged or has its reason.
 - [ ] P1b Before any split: port the newer Go commits and move the pin (H3), so

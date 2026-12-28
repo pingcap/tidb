@@ -25,6 +25,8 @@ use crate::domain::cluster_session_node::DomainSessions as _;
 use std::sync::Arc;
 
 use tidb_ast::Stmt;
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
+use tidb_planner::transaction_control::classify_transaction_control_stmt;
 
 use super::{ClusterServerSession, Domain};
 use crate::domain::resultset_source::ResultSetSource;
@@ -127,14 +129,15 @@ impl<'s> ClusterServerSession<'s> {
         Ok(())
     }
 
-    /// Go `clientConn.handleQuery`'s transaction-control step alone:
-    /// `Some(in_transaction)` for a `BEGIN`/`COMMIT`/`ROLLBACK`, applied to
-    /// this connection's transaction buffer, `None` for any other statement.
-    pub(crate) fn run_transaction_control(
-        &mut self,
-        sql: &str,
-    ) -> Result<Option<bool>, tidb_driver_error::DriverError> {
-        self.control_transaction(sql).map_err(crate::DriverError::from)
+    /// Runs a transaction statement, answering whether the session is in a
+    /// transaction after it.
+    pub(crate) fn control_transaction(&mut self, sql: &str) -> Result<Option<bool>, MysqlError> {
+        let stmt = (*self.session).parse_statement(sql).map_err(MysqlError::from)?;
+        if classify_transaction_control_stmt(&stmt).is_none() {
+            return Ok(None);
+        }
+        self.run_statement(sql, &stmt, true)?;
+        Ok(Some(self.session.in_transaction()))
     }
 
     /// Go `clientConn.handleQuery` for one statement, read back as the rows a

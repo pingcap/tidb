@@ -936,7 +936,7 @@ impl Session {
     /// anything else, so a caller can answer with an OK packet carrying the
     /// right status flag without re-parsing.
     pub fn control_transaction(&mut self, sql: &str) -> Result<Option<bool>, DriverError> {
-        self.node_conn().run_transaction_control(sql)
+        self.node_conn().control_transaction(sql).map_err(DriverError::from)
     }
 
     /// Go `sessiontxn.NewTxnInStmt`'s commit (`executor/ddl.go:151`,

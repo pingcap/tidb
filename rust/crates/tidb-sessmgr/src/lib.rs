@@ -281,6 +281,9 @@ struct ProcessEntry {
     oom_alarm_variables_info: OOMAlarmVariablesInfo,
     kill: Option<Arc<dyn ProcessKillTarget>>,
     transaction: Option<TransactionEntry>,
+    /// Whether Go's `LazyTxn.mu.TxnInfo` still records the running
+    /// statement: `changeToInvalid` forgets it with the transaction.
+    txn_info_holds_digest: bool,
     txn_state: TxnState,
     /// Go `TxnCtx`'s related tables recorded before the transaction is
     /// active: `PrepareTxnCtx` creates the context before the statement
@@ -483,6 +486,7 @@ impl ProcessEntry {
         self.publish_statement_with_digest(sql, digest, state);
         // Go `LazyTxn.onStmtStart`.
         let Some(digest) = &self.digest else { return };
+        self.txn_info_holds_digest = true;
         self.txn_state.update_state(TxnRunningState::Running, Instant::now());
         if let Some(transaction) = &mut self.transaction {
             transaction.current_sql_digest = Some(Arc::clone(digest));
@@ -556,14 +560,16 @@ impl ProcessEntry {
             return;
         }
         // Go `LazyTxn.changeToValid`: `resetTxnInfo(startTS, TxnIdle, ...)`,
-        // keeping the statement it recorded while pending.
+        // keeping the statement it recorded while pending. One that ended a
+        // transaction before it opened this was forgotten with that one.
+        let recorded = self.digest.as_ref().filter(|_| self.txn_info_holds_digest);
         self.transaction = Some(TransactionEntry {
             start_ts,
             created: Instant::now(),
-            current_sql_digest: self.digest.clone(),
+            current_sql_digest: recorded.cloned(),
             mem_buffer_keys: 0,
             mem_buffer_bytes: 0,
-            all_sql_digests: self.digest.iter().cloned().collect(),
+            all_sql_digests: recorded.into_iter().cloned().collect(),
             related_table_ids: std::mem::take(&mut self.pending_related_table_ids),
         });
         self.cur_txn_start_ts = start_ts;
@@ -583,6 +589,7 @@ impl ProcessEntry {
     fn finish_transaction(&mut self) {
         self.txn_state.clear();
         if let Some(transaction) = self.transaction.take() {
+            self.txn_info_holds_digest = false;
             self.transaction_history
                 .on_transaction_end(transaction.start_ts, transaction.all_sql_digests);
         }
@@ -839,6 +846,7 @@ impl ProcessRegistry {
             oom_alarm_variables_info: OOMAlarmVariablesInfo::default(),
             kill,
             transaction: None,
+            txn_info_holds_digest: false,
             txn_state: TxnState::default(),
             pending_related_table_ids: RelatedTableIds::default(),
             external_transaction_owner: false,
