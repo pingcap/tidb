@@ -484,3 +484,40 @@ func TestBenchDaily(t *testing.T) {
 		BenchmarkInfoschemaTables,
 	)
 }
+
+func TestUnionScanVirtualColumnIndexOrder(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table tu (id int primary key, a int, " +
+		"tag int default 0, g int as (a + 1) virtual, key idx_g (g))")
+	tk.MustExec("insert into tu (id, a) values (1, 5)")
+	tk.MustExec("begin")
+	tk.MustExec("insert into tu (id, a) values (2, 10)")
+	// The uncommitted row must be merged by the index order of g,
+	// not as a NULL sort key.
+	for _, tc := range []struct{ sql, want string }{
+		{"select id, a, g from tu order by g desc limit 1", "2 10 11"},
+		{"select id, a, g from tu order by g asc limit 1", "1 5 6"},
+	} {
+		tk.MustQuery(tc.sql).Check(testkit.Rows(tc.want))
+	}
+	tk.MustExec("commit")
+}
+
+func TestUnionScanVirtualColumnUpdateLimit(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table tu (id int primary key, a int, " +
+		"tag int default 0, g int as (a + 1) virtual, key idx_g (g))")
+	tk.MustExec("insert into tu (id, a) values (1, 5)")
+	tk.MustExec("begin")
+	tk.MustExec("insert into tu (id, a) values (2, 10)")
+	tk.MustExec("update tu set tag = 99 order by g desc limit 1")
+	tk.MustExec("commit")
+	tk.MustQuery("select id, a, g, tag from tu order by id").Check(testkit.Rows(
+		"1 5 6 0",
+		"2 10 11 99",
+	))
+}

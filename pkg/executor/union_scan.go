@@ -186,6 +186,57 @@ func (us *UnionScanExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	return nil
 }
 
+// fillVirtualColumns evaluates the virtual generated columns of the
+// given row in place.
+func (us *UnionScanExec) fillVirtualColumns(row []types.Datum) error {
+	mutableRow := chunk.MutRowFromTypes(exec.RetTypes(us))
+	mutableRow.SetDatums(row...)
+	for _, idx := range us.virtualColumnIndex {
+		datum, err := us.evalVirtualColumn(idx, mutableRow.ToRow())
+		if err != nil {
+			return err
+		}
+		mutableRow.SetDatum(idx, datum)
+		row[idx] = datum
+	}
+	return nil
+}
+
+// evalVirtualColumn evaluates one virtual generated column of the row.
+func (us *UnionScanExec) evalVirtualColumn(
+	idx int, row chunk.Row,
+) (types.Datum, error) {
+	colInfo := us.columns[idx]
+	evalCtx := us.Ctx().GetExprCtx().GetEvalCtx()
+	datum, err := us.Schema().Columns[idx].EvalVirtualColumn(evalCtx, row)
+	if err != nil {
+		return datum, err
+	}
+	// Because the expression might return different type from
+	// the generated column, we should wrap a CAST on the result.
+	castDatum, err := table.CastValue(us.Ctx(), datum, colInfo, false, true)
+	if err != nil {
+		return castDatum, err
+	}
+	return fixNullVirtualColumn(colInfo, castDatum), nil
+}
+
+// fixNullVirtualColumn replaces a NULL result with the zero value of the
+// column when the column doesn't allow NULL.
+func fixNullVirtualColumn(
+	colInfo *model.ColumnInfo, datum types.Datum,
+) types.Datum {
+	if datum.IsNull() && virtualColumnDisallowsNull(colInfo) {
+		return table.GetZeroValue(colInfo)
+	}
+	return datum
+}
+
+func virtualColumnDisallowsNull(colInfo *model.ColumnInfo) bool {
+	return mysql.HasNotNullFlag(colInfo.GetFlag()) ||
+		mysql.HasPreventNullInsertFlag(colInfo.GetFlag())
+}
+
 // Close implements the Executor Close interface.
 func (us *UnionScanExec) Close() error {
 	us.cursor4AddRows = nil
@@ -206,6 +257,14 @@ func (us *UnionScanExec) getOneRow(ctx context.Context) ([]types.Datum, error) {
 	addedRow, err := us.getAddedRow()
 	if err != nil {
 		return nil, err
+	}
+	// The rows read from the membuffer don't have the virtual generated columns
+	// evaluated yet. They must be filled in before comparing with the snapshot
+	// rows, otherwise the uncommitted rows are merged with a NULL sort key.
+	if addedRow != nil && len(us.virtualColumnIndex) > 0 {
+		if err := us.fillVirtualColumns(addedRow); err != nil {
+			return nil, err
+		}
 	}
 
 	var row []types.Datum
