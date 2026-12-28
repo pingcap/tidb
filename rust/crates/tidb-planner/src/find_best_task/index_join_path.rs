@@ -887,13 +887,14 @@ pub(super) fn get_best_index_join_path_result_by_prop<'a>(
         inner_pushed_conditions: &inner_ds.pushed_down_conds,
         inner_schema: inner_ds.base.base.schema()?,
     };
+    let memory = ctx.sctx.statement_memory();
     let env = IndexJoinRangeEnv {
-        range_max_size: ctx.range_max_size,
-        fallback_handler: ctx.range_fallback_handler,
-        mem_tracker: ctx.stmt_mem_tracker.as_ref(),
-        opt_prefix_index_single_scan: ctx.opt_prefix_index_single_scan,
+        range_max_size: ctx.sctx.range_max_size(),
+        fallback_handler: Some(ctx.sctx.range_fallback_handler()),
+        mem_tracker: Some(memory.stmt_tracker()),
+        opt_prefix_index_single_scan: ctx.sctx.opt_prefix_index_single_scan(),
         evaluate: ctx.expression_evaluator,
-        plan_cache_marker: ctx.plan_cache_marker.filter(|_| ctx.use_plan_cache),
+        plan_cache_marker: ctx.plan_cache_marker(),
     };
     let mut best: Option<IndexJoinPathResult<'a>> = None;
     for path in inner_ds.possible_paths()?.filter(|path| check_path_valid(path)) {
@@ -925,7 +926,7 @@ pub(super) fn get_best_index_join_path_result_by_prop<'a>(
     let mut best = best?;
     let (idx_cols, idx_col_lens) = split_idx_cols(best.path);
     best.range_info =
-        index_join_path_range_info(get_expr_ctx(ctx.mpp_warning_sink), &runtime.outer_join_keys, &idx_cols, &best.core);
+        index_join_path_range_info(get_expr_ctx(Some(ctx.sctx)), &runtime.outer_join_keys, &idx_cols, &best.core);
     best.max_one_row = best.path.index.as_ref().is_some_and(|index| {
         let index = index.read();
         // Go `len(FullIdxCols)`, which a table path keeps only as its
@@ -935,7 +936,7 @@ pub(super) fn get_best_index_join_path_result_by_prop<'a>(
     });
     best.rebuild =
         tidb_expr::expr_util::predicates::maybe_over_optimized_4_plan_cache(true, &best.core.chosen_access)
-            .then(|| index_join_path_rebuild(info, &idx_cols, &idx_col_lens, ctx.opt_prefix_index_single_scan));
+            .then(|| index_join_path_rebuild(info, &idx_cols, &idx_col_lens, ctx.sctx.opt_prefix_index_single_scan()));
     Some(best)
 }
 
@@ -956,7 +957,7 @@ fn eq_used_cols_ndv(ds: &DataSource, idx_cols: &[Column], core: &IndexJoinPathCo
         tidb_planner_cardinality::derive_stats::estimate_cols_ndv_with_matched_len_and_skew_ratio(
             &columns,
             stats,
-            ctx.group_ndv_skew_ratio,
+            ctx.session.group_ndv_skew_ratio,
         )
         .0
     })
@@ -1027,8 +1028,8 @@ fn index_join_path_compare(
             best_candidate,
             table_pseudo,
             f64::MAX,
-            ctx.index_join_skyline_threshold,
-            ctx.range_max_count,
+            ctx.sctx.optimizer_fix_control().get_int_with_default(tidb_fixcontrol::FIX_45132, 1000) as f64,
+            ctx.sctx.range_max_count(),
         );
         match comparison.ordering {
             1 => return true,
