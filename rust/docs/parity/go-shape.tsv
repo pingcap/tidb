@@ -72,7 +72,7 @@ long	tidb-session::decode_states	151
 long	tidb-session::execute_general	393
 long	tidb-session::open_storage_session_over	272
 long	tidb-session::plan_with_executor	172
-long	tidb-session::unbootstrapped	243
+long	tidb-session::create_session_with_opt	243
 long	tidb-stmtsummary::add_fast	220
 long	tidb-stmtsummary::apply_record_field	213
 long	tidb-stmtsummary::column_factory	332

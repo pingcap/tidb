@@ -1175,10 +1175,10 @@ struct SessionCommitWaitState {
 }
 
 impl Session {
-    /// Builds the Go `createSessionWithOpt` state over an already selected
-    /// infoschema. Cluster bootstrap is owned by the store/domain, not by each
-    /// session opened on it.
-    fn unbootstrapped(
+    /// Go `createSessionWithOpt`, over an already selected infoschema.
+    /// Cluster bootstrap is owned by the store/domain, not by each session
+    /// opened on it.
+    fn create_session_with_opt(
         catalog: SharedCatalog,
         node: Box<crate::domain::cluster_session_node::NodeConn>,
     ) -> Self {
@@ -2686,7 +2686,7 @@ impl Session {
         catalog: SharedCatalog,
         node: Box<crate::domain::cluster_session_node::NodeConn>,
     ) -> Self {
-        Session::unbootstrapped(catalog, node)
+        Session::create_session_with_opt(catalog, node)
     }
 
     /// Another connection to the store whose session `catalog` came from, as
