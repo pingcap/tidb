@@ -42,6 +42,8 @@ tidb-fixcontrol = { path = "../tidb-fixcontrol" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }

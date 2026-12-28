@@ -1,0 +1,66 @@
+## session_states_restore_a_binding_only_if_it_plans
+create table t(a int primary key, b int, key ib(b), key ic(b, a))
+set session_states '{"bindings": "[{\\"OriginalSQL\\": \\"select * from `test` . `t` where `b` = ?\\", \\"Db\\": \\"test\\", \\"BindSQL\\": \\"SELECT /*+ use_index(`t` `ib`)*/ * FROM `test`.`t` WHERE `b` = 1\\", \\"Status\\": \\"enabled\\", \\"CreateTime\\": 0, \\"UpdateTime\\": 0, \\"Source\\": \\"manual\\", \\"Charset\\": \\"utf8mb4\\", \\"Collation\\": \\"utf8mb4_bin\\", \\"SQLDigest\\": \\"d1\\", \\"PlanDigest\\": \\"\\"}]", "rs-group": "default", "current-db": "test"}'
+select * from t where b = 1
+=> RS 
+select @@last_plan_from_binding
+=> RS 1
+drop session binding for select * from t where b = 1
+set session_states '{"bindings": "[{\\"OriginalSQL\\": \\"select * from `test` . `t` where `b` = ?\\", \\"Db\\": \\"test\\", \\"BindSQL\\": \\"SELECT * FROM `test`.`gone` WHERE `b` = 1\\", \\"Status\\": \\"enabled\\", \\"CreateTime\\": 0, \\"UpdateTime\\": 0, \\"Source\\": \\"manual\\", \\"Charset\\": \\"utf8mb4\\", \\"Collation\\": \\"utf8mb4_bin\\", \\"SQLDigest\\": \\"d1\\", \\"PlanDigest\\": \\"\\"}]", "rs-group": "default", "current-db": "test"}'
+=> ERR 1146 Table 'test.gone' doesn't exist
+select * from t where b = 1
+=> RS 
+select @@last_plan_from_binding
+=> RS 0
+drop session binding for select * from t where b = 1
+set session_states '{"bindings": "[{\\"OriginalSQL\\": \\"select * from `test` . `t` where `b` = ?\\", \\"Db\\": \\"test\\", \\"BindSQL\\": \\"selec\\", \\"Status\\": \\"enabled\\", \\"CreateTime\\": 0, \\"UpdateTime\\": 0, \\"Source\\": \\"manual\\", \\"Charset\\": \\"utf8mb4\\", \\"Collation\\": \\"utf8mb4_bin\\", \\"SQLDigest\\": \\"d1\\", \\"PlanDigest\\": \\"\\"}]", "rs-group": "default", "current-db": "test"}'
+=> ERR 1105 line 1 column 5 near "selec" 
+select * from t where b = 1
+=> RS 
+select @@last_plan_from_binding
+=> RS 0
+drop session binding for select * from t where b = 1
+set session_states '{"bindings": "[{\\"OriginalSQL\\": \\"select * from `test` . `t` where `b` = ?\\", \\"Db\\": \\"test\\", \\"BindSQL\\": \\"SELECT /*+ use_index(`t` `gone`)*/ * FROM `test`.`t` WHERE `b` = 1\\", \\"Status\\": \\"enabled\\", \\"CreateTime\\": 0, \\"UpdateTime\\": 0, \\"Source\\": \\"manual\\", \\"Charset\\": \\"utf8mb4\\", \\"Collation\\": \\"utf8mb4_bin\\", \\"SQLDigest\\": \\"d1\\", \\"PlanDigest\\": \\"\\"}]", "rs-group": "default", "current-db": "test"}'
+select * from t where b = 1
+=> RS 
+select @@last_plan_from_binding
+=> RS 1
+drop session binding for select * from t where b = 1
+set session_states '{"bindings": "[{\\"OriginalSQL\\": \\"select * from `test` . `t` where `b` = ?\\", \\"Db\\": \\"test\\", \\"BindSQL\\": \\"SELECT /*+ gone() */ * FROM `test`.`t` WHERE `b` = 1\\", \\"Status\\": \\"enabled\\", \\"CreateTime\\": 0, \\"UpdateTime\\": 0, \\"Source\\": \\"manual\\", \\"Charset\\": \\"utf8mb4\\", \\"Collation\\": \\"utf8mb4_bin\\", \\"SQLDigest\\": \\"d1\\", \\"PlanDigest\\": \\"\\"}]", "rs-group": "default", "current-db": "test"}'
+=> ERR 1064 Optimizer hint syntax error at line 1 column 17 near ") */" 
+select * from t where b = 1
+=> RS 
+select @@last_plan_from_binding
+=> RS 0
+drop session binding for select * from t where b = 1
+set session_states '{"bindings": "[{\\"OriginalSQL\\": \\"select * from `test` . `t` where `b` = ?\\", \\"Db\\": \\"test\\", \\"BindSQL\\": \\"SELECT /*+ use_index(`t` `ib`)*/ * FROM `test`.`t` WHERE `b` = 1\\", \\"Status\\": \\"disabled\\", \\"CreateTime\\": 0, \\"UpdateTime\\": 0, \\"Source\\": \\"manual\\", \\"Charset\\": \\"utf8mb4\\", \\"Collation\\": \\"utf8mb4_bin\\", \\"SQLDigest\\": \\"d1\\", \\"PlanDigest\\": \\"\\"}]", "rs-group": "default", "current-db": "test"}'
+select * from t where b = 1
+=> RS 
+select @@last_plan_from_binding
+=> RS 0
+drop session binding for select * from t where b = 1
+set session_states '{"bindings": "[{\\"OriginalSQL\\": \\"select * from `test` . `t` where `b` = ?\\", \\"Db\\": \\"test\\", \\"BindSQL\\": \\"SELECT /*+ use_index(`t` `ib`)*/ * FROM `test`.`t` WHERE `b` = 1\\", \\"Status\\": \\"deleted\\", \\"CreateTime\\": 0, \\"UpdateTime\\": 0, \\"Source\\": \\"manual\\", \\"Charset\\": \\"utf8mb4\\", \\"Collation\\": \\"utf8mb4_bin\\", \\"SQLDigest\\": \\"d1\\", \\"PlanDigest\\": \\"\\"}]", "rs-group": "default", "current-db": "test"}'
+select * from t where b = 1
+=> RS 
+select @@last_plan_from_binding
+=> RS 0
+drop session binding for select * from t where b = 1
+set session_states '{"bindings": "[{\\"OriginalSQL\\": \\"select * from `test` . `t` where `b` = ?\\", \\"Db\\": \\"test\\", \\"Bindings\\": [{\\"OriginalSQL\\": \\"zz\\", \\"Db\\": \\"zz\\", \\"BindSQL\\": \\"SELECT /*+ use_index(`t` `ib`)*/ * FROM `test`.`t` WHERE `b` = 1\\", \\"Status\\": \\"enabled\\", \\"CreateTime\\": 0, \\"UpdateTime\\": 0, \\"Source\\": \\"manual\\", \\"Charset\\": \\"utf8mb4\\", \\"Collation\\": \\"utf8mb4_bin\\", \\"SQLDigest\\": \\"d1\\", \\"PlanDigest\\": \\"\\"}]}]", "rs-group": "default", "current-db": "test"}'
+select * from t where b = 1
+=> RS 
+select @@last_plan_from_binding
+=> RS 1
+drop session binding for select * from t where b = 1
+set session_states '{"bindings": "{", "rs-group": "default", "current-db": "test"}'
+=> ERR 1105 unexpected end of JSON input
+set session_states '{"bindings": "{}", "rs-group": "default", "current-db": "test"}'
+=> ERR 1105 json: cannot unmarshal object into Go value of type []map[string]interface {}
+set session_states '{"bindings": "null", "rs-group": "default", "current-db": "test"}'
+set session_states '{"bindings": "[]", "rs-group": "default", "current-db": "test"}'
+select current_resource_group()
+=> RS default
+set session_states '{"current-db": "test"}'
+select current_resource_group()
+=> RS 
+select a from t
+=> RS 

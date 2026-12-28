@@ -90,8 +90,8 @@ pub trait SqlBindExec:
             &dyn tidb_bindinfo::binding_operator::BindingOperatorSession,
         ) -> Result<u64, DriverError>,
     ) -> Result<u64, DriverError>;
-    /// Go `checkBindingValidation` over the hinted statement.
-    fn validate_binding_statement(&mut self, hinted: &Stmt) -> Result<(), DriverError>;
+    /// Go `checkBindingValidation`.
+    fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), DriverError>;
     /// The statement clock as a binding's `create_time` / `update_time`.
     fn binding_timestamp(&self) -> String;
     /// The rows of an internal read of `sql` under `ctx`.
@@ -100,9 +100,6 @@ pub trait SqlBindExec:
         sql: &str,
         ctx: &crate::StmtContext,
     ) -> Result<Vec<Vec<Datum>>, DriverError>;
-    /// Go `checkHintedSQL`: a hinted statement whose hints all are invalid
-    /// fails with the first warning about them.
-    fn check_hinted_sql(&self, sql: &str) -> Result<(), DriverError>;
     /// Go `character_set_connection` as the binding records it.
     fn binding_charset(&self) -> String;
     /// Go `collation_connection` as the binding records it.
@@ -230,55 +227,49 @@ pub trait SqlBindExec:
             binding::get_default_db(origin, &current_db)
         };
         let (original_sql, sql_digest) = self.check_bind_grammar(origin, hinted)?;
+        let (charset, collation) = (self.binding_charset(), self.binding_collation());
         // The hints as they were written: restoring the statement drops the
         // invalid ones.
-        self.check_hinted_sql(&String::from_utf8_lossy(hinted.text()))?;
-        // Go `checkBindingValidation` runs `EXPLAIN FORMAT='hint'` over the
-        // hinted SQL, so a binding naming a table or index that does not
-        // exist fails at CREATE time with that statement's own error (1146 /
-        // 1176, captured from real TiDB). Planning the hinted statement here
-        // raises the same errors from the same catalog. A `*` schema names
-        // no plannable table, and Go accepts the statement without the check
-        // (measured, switch on or off), so the wildcard form skips it. So does
-        // a statement with a `?`, which has no value to plan with.
-        if !wildcard && !tidb_bindinfo::binding_plan_generation::has_param(hinted) {
-            self.validate_binding_statement(hinted)?;
-        }
-
-        let bind_sql = binding::restore_with_default_db(hinted, &current_db);
-        // Go `prepareHints` parses the stored text once more.
-        self.check_hinted_sql(&bind_sql)?;
-        // Go's `Preprocess` ran `handleTableName` over the nested statements
-        // before this plan was built, so the names a binding is matched by
-        // (`Binding.TableNames`) carry the database current at CREATE -- the
-        // same names a statement PREPAREd under that database carries.
-        let mut pinned_origin = origin.clone();
-        tidb_planner::preprocess::pin_current_database(&mut pinned_origin, &current_db)?;
-        let now = self.binding_timestamp();
+        tidb_bindinfo::binding_plan_generation::check_hinted_sql(
+            &String::from_utf8_lossy(hinted.text()),
+            &charset,
+            &collation,
+            &current_db,
+        )?;
         let binding = Binding {
             original_sql,
-            bind_sql,
+            bind_sql: binding::restore_with_default_db(hinted, &current_db),
             db,
             status: STATUS_ENABLED,
-            charset: self.binding_charset(),
-            collation: self.binding_collation(),
+            charset,
+            collation,
             source: SOURCE_MANUAL,
             sql_digest,
-            plan_digest: String::new(),
-            usage: Default::default(),
-            create_time: now.clone(),
-            update_time: now,
-            no_db_digest: binding::no_db_digest(hinted),
-            table_names: binding::collect_table_names(&pinned_origin),
-            hints: binding::collect_hints(hinted),
+            ..Binding::default()
         };
-        if create.scope == BindingScope::Global {
+        self.create_sql_bind(create.scope, vec![binding])
+    }
+
+    /// Go `SQLBindExec.createSQLBind`: every binding is prepared before the
+    /// first one is stored.
+    fn create_sql_bind(&mut self, scope: BindingScope, mut bindings: Vec<Binding>) -> Result<StmtOutput, DriverError> {
+        for binding in &mut bindings {
+            tidb_bindinfo::binding_plan_generation::prepare_hints(binding, &mut |sql| {
+                self.check_binding_validation(sql)
+            })?;
+        }
+        if scope == BindingScope::Global {
             self.with_global_binding_storage(&mut |storage| {
-                tidb_bindinfo::binding_operator::create_binding(storage, std::slice::from_ref(&binding))?;
+                tidb_bindinfo::binding_operator::create_binding(storage, &bindings)?;
                 Ok(0)
             })?;
         } else {
-            self.session_bindings_mut().create(binding);
+            for mut binding in bindings {
+                binding.db = go_to_lower(&binding.db);
+                binding.create_time = self.binding_timestamp();
+                binding.update_time = binding.create_time.clone();
+                self.session_bindings_mut().create(binding);
+            }
         }
         Ok(StmtOutput::Affected(0))
     }
@@ -304,32 +295,7 @@ pub trait SqlBindExec:
                 bindings.push(binding);
             }
         }
-        // Go `bindingOperator.CreateBinding`'s `prepareHints`: every binding
-        // is validated before the first one is stored.
-        for binding in &bindings {
-            let hinted = tidb_parser::parse(&binding.bind_sql).map_err(|error| {
-                DriverError::from(tidb_util::misc::syntax_error(
-                    error.compatibility_message(&binding.bind_sql),
-                ))
-            })?;
-            let cross_db = binding::collect_table_names(&hinted)
-                .iter()
-                .any(|(schema, _)| schema == "*");
-            if !cross_db && !tidb_bindinfo::binding_plan_generation::has_param(&hinted) {
-                self.validate_binding_statement(&hinted)?;
-            }
-        }
-        if scope == BindingScope::Global {
-            self.with_global_binding_storage(&mut |storage| {
-                tidb_bindinfo::binding_operator::create_binding(storage, &bindings)?;
-                Ok(0)
-            })?;
-        } else {
-            for binding in bindings {
-                self.session_bindings_mut().create(binding);
-            }
-        }
-        Ok(StmtOutput::Affected(0))
+        self.create_sql_bind(scope, bindings)
     }
 
     /// Go `collectStrOrUserVarList`: each value is a literal or a user
@@ -471,13 +437,8 @@ pub trait SqlBindExec:
                 format!("{reason}. Plan Digest: {plan_digest}"),
             ));
         }
-        let bound = parse_one_stmt(&bind_sql, plan_digest)?;
-        let now = self.binding_timestamp();
         Ok(Some(Binding {
             original_sql,
-            no_db_digest: binding::no_db_digest(&bound),
-            table_names: binding::collect_table_names(&bound),
-            hints: binding::collect_hints(&bound),
             bind_sql,
             db,
             status: STATUS_ENABLED,
@@ -486,9 +447,7 @@ pub trait SqlBindExec:
             source: binding::SOURCE_HISTORY,
             sql_digest,
             plan_digest: plan_digest.to_owned(),
-            usage: Default::default(),
-            create_time: now.clone(),
-            update_time: now,
+            ..Binding::default()
         }))
     }
 

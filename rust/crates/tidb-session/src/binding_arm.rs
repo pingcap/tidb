@@ -174,12 +174,13 @@ impl Session {
         }
     }
 
-    /// Go `checkBindingValidation`: `EXPLAIN FORMAT='hint'` of the hinted
-    /// statement, planned without bindings. Go runs it as an internal
+    /// Go `checkBindingValidation`: `EXPLAIN FORMAT='hint'` of the bind SQL,
+    /// planned without bindings. Go runs it as an internal
     /// statement of its own, so its variables are bound and its warnings are
     /// dropped.
-    pub(crate) fn validate_binding_statement(&mut self, hinted: &Stmt) -> Result<(), DriverError> {
-        let mut hinted = hinted.clone();
+    pub(crate) fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), DriverError> {
+        let mut hinted = tidb_parser::parse(bind_sql)
+            .map_err(|error| DriverError::Mysql(tidb_terror::MysqlError::unknown(error.compatibility_message(bind_sql))))?;
         let warnings = self.warnings.len();
         let _fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
         let use_plan_baselines = self.vars.use_plan_baselines();
@@ -276,8 +277,9 @@ impl Session {
         })?;
         let mut loaded = binding::SessionBindings::default();
         for row in rows {
-            if let Some(binding) = tidb_bindinfo::binding_utils::new_binding_from_storage(&row) {
-                if binding.status != binding::STATUS_DELETED {
+            if let Some(mut binding) = tidb_bindinfo::binding_utils::new_binding_from_storage(&row) {
+                let prepared = tidb_bindinfo::binding_plan_generation::prepare_hints(&mut binding, &mut |_| Ok(()));
+                if prepared.is_ok() && binding.status != binding::STATUS_DELETED {
                     loaded.create(binding);
                 }
             }

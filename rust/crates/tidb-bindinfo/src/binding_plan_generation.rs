@@ -99,7 +99,7 @@ fn generate_plans_in(
                 plan_digest: gened_plan.plan_digest.clone(),
                 ..Binding::default()
             };
-            prepare_hints(sctx, &mut binding)?;
+            prepare_hints(&mut binding, &mut |sql| check_binding_validation(sctx, sql))?;
             plans.push(BindingPlanInfo {
                 binding,
                 plan: gened_plan.plan_text(),
@@ -110,17 +110,16 @@ fn generate_plans_in(
     Ok(())
 }
 
-/// Go `prepareHints` (`binding.go`) for a binding built in code or read from
-/// storage: its hints,
-/// tables and digests from its bind SQL, which must still plan.
+/// Go `prepareHints` (`binding.go`): the binding's hints, tables and digest
+/// from its bind SQL, which `check_binding_validation` plans.
 ///
 /// # Errors
 ///
-/// The bind SQL does not parse, or does not plan.
-pub fn prepare_hints<R>(sctx: &mut R, binding: &mut Binding) -> Result<(), DriverError>
-where
-    R: crate::binding_utils::InternalSqlRunner + ?Sized,
-{
+/// The bind SQL does not parse, does not plan, or has only invalid hints.
+pub fn prepare_hints(
+    binding: &mut Binding,
+    check_binding_validation: &mut dyn FnMut(&str) -> Result<(), DriverError>,
+) -> Result<(), DriverError> {
     if binding.status == crate::binding::STATUS_DELETED {
         return Ok(());
     }
@@ -133,10 +132,18 @@ where
         tidb_hint::parse_hints_set(&binding.bind_sql, &binding.charset, &binding.collation, db_name)
             .map_err(plain_error)?;
     if !is_cross_db && !has_param(&stmt) {
-        check_binding_validation(sctx, &binding.bind_sql)?;
+        check_binding_validation(&binding.bind_sql)?;
     }
-    // A totally invalid hint escalates its warning to an error.
-    if hints_set.restore().is_empty() {
+    binding.hints = valid_hints(hints_set, warns)?;
+    binding.no_db_digest = crate::binding::no_db_digest(&stmt);
+    binding.table_names = table_names;
+    Ok(())
+}
+
+/// `hints`, unless all of them were invalid: the first warning about them is
+/// an error then.
+fn valid_hints(hints: tidb_hint::HintsSet, warns: Vec<tidb_parser::HintDiagnostic>) -> Result<tidb_hint::HintsSet, DriverError> {
+    if hints.restore().is_empty() {
         if let Some(warn) = warns.into_iter().next() {
             return Err(match warn.terror {
                 Some(terror) => DriverError::from(terror.gen_with_stack(warn.body())),
@@ -144,15 +151,22 @@ where
             });
         }
     }
-    binding.hints = hints_set;
-    binding.no_db_digest = crate::binding::no_db_digest(&stmt);
-    binding.table_names = table_names;
-    Ok(())
+    Ok(hints)
+}
+
+/// Go `checkHintedSQL` (`planbuilder.go`): `sql`'s hints as they were written.
+///
+/// # Errors
+///
+/// `sql` does not parse, or has only invalid hints.
+pub fn check_hinted_sql(sql: &str, charset: &str, collation: &str, db: &str) -> Result<(), DriverError> {
+    let (hints, _, warns) = tidb_hint::parse_hints_set(sql, charset, collation, db).map_err(plain_error)?;
+    valid_hints(hints, warns).map(|_| ())
 }
 
 /// Go `checkBindingValidation` (`binding.go`): `EXPLAIN FORMAT='hint'` of the
 /// bind SQL, an internal statement planned without bindings.
-fn check_binding_validation<R>(sctx: &mut R, binding_sql: &str) -> Result<(), DriverError>
+pub(crate) fn check_binding_validation<R>(sctx: &mut R, binding_sql: &str) -> Result<(), DriverError>
 where
     R: crate::binding_utils::InternalSqlRunner + ?Sized,
 {

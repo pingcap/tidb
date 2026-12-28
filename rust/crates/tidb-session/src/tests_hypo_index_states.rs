@@ -25,10 +25,10 @@ fn hypothetical_expression_index_survives_session_state_migration() {
     let mut session = Session::new();
     session.run("create table t1 (id int)").unwrap();
     session.run("create index hypo_expr type hypo on t1 ((id + 1))").unwrap();
-    let state = serde_json::to_string(&session.encode_session_states().unwrap()).unwrap();
+    let state = serde_json::to_string(&session.encode_states().unwrap()).unwrap();
     assert!(state.contains("\"hidden_columns\""), "{state}");
     session.run("drop hypo index hypo_expr on t1").unwrap();
-    session.decode_session_states(&state).unwrap();
+    session.execute_set_session_states(&state).unwrap();
     let show = crate::tests_support::row_text(session.run("show create table t1"))[0][1].clone();
     assert!(show.contains("KEY `hypo_expr` ((`id` + 1)) /* HYPO INDEX */"), "{show}");
     let plan = format!(

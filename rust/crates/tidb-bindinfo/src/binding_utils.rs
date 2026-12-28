@@ -393,7 +393,10 @@ where
             if let Some(check) = check.as_mut().filter(|_| binding.status != crate::binding::STATUS_DELETED) {
                 check(&binding)?;
             }
-            if let Err(error) = crate::binding_plan_generation::prepare_hints(runner, &mut binding) {
+            let prepared = crate::binding_plan_generation::prepare_hints(&mut binding, &mut |sql| {
+                crate::binding_plan_generation::check_binding_validation(runner, sql)
+            });
+            if let Err(error) = prepared {
                 tidb_logutil::bg_logger().warn(
                     "failed to generate bind record from data row",
                     &[tidb_logutil::zap_error(error)],
@@ -406,12 +409,8 @@ where
     })
 }
 
-/// Go `newBindingFromStorage` (lines 294-314), plus the `prepareHints`
-/// derivation `readBindingsFromStorage` runs immediately after it.
-///
-/// `None` is Go's "failed to generate bind record from data row": a missing
-/// column, an unrepresentable status, or a `bind_sql` that no longer parses. A
-/// deleted binding keeps no hints, and its `bind_sql` is not parsed.
+/// Go `newBindingFromStorage` (lines 294-314); `prepare_hints` derives the
+/// rest. `None` is a missing column or an unrepresentable status.
 #[must_use]
 pub fn new_binding_from_storage(row: &[Datum]) -> Option<Binding> {
     let text = |index: usize| row.get(index).and_then(tidb_datatype::datum_text::sysvar_datum_text);
@@ -425,16 +424,6 @@ pub fn new_binding_from_storage(row: &[Datum]) -> Option<Binding> {
     };
     let original_sql = text(0)?;
     let bind_sql = text(1)?;
-    let (no_db_digest, table_names, hints) = if status == crate::binding::STATUS_DELETED {
-        Default::default()
-    } else {
-        let stmt = tidb_parser::parse(&bind_sql).ok()?;
-        (
-            crate::binding::no_db_digest(&stmt),
-            crate::binding::collect_table_names(&stmt),
-            crate::binding::collect_hints(&stmt),
-        )
-    };
     Some(Binding {
         original_sql,
         // Go lowercases the schema on the way out of storage as well as in.
@@ -447,11 +436,8 @@ pub fn new_binding_from_storage(row: &[Datum]) -> Option<Binding> {
         source: binding_source(text(8).unwrap_or_default().as_str()),
         sql_digest: text(9).unwrap_or_default(),
         plan_digest: text(10).unwrap_or_default(),
-        usage: Default::default(),
-        no_db_digest,
-        table_names,
-        hints,
         bind_sql,
+        ..Binding::default()
     })
 }
 
@@ -937,7 +923,6 @@ mod tests {
 
     /// New coverage: `newBindingFromStorage`'s three observable rules --
     /// `using` becomes `enabled`, the schema is lower-cased, and the derived
-    /// matcher inputs come from parsing `bind_sql`.
     #[test]
     fn new_binding_from_storage_normalizes_status_and_schema() {
         let row: Vec<Datum> = [
@@ -966,29 +951,10 @@ mod tests {
         assert_eq!(binding.source, "capture");
         assert_eq!(binding.sql_digest, "digest-1");
         assert_eq!(binding.create_time, "2026-01-01 00:00:00.000000");
-        assert_eq!(
-            binding.table_names,
-            vec![("test".to_owned(), "t".to_owned())]
-        );
-        assert_eq!(
-            binding.no_db_digest,
-            crate::binding::no_db_digest(&parse(&binding.bind_sql))
-        );
-
-        // A status this crate cannot represent drops the row, as does an
-        // unparsable bind_sql.
-        let mut broken = row.clone();
+        // A status this crate cannot represent drops the row.
+        let mut broken = row;
         broken[3] = Datum::new_string_datum("pending verify".to_owned());
         assert!(new_binding_from_storage(&broken).is_none());
-        let mut unparsable = row;
-        unparsable[1] = Datum::new_string_datum("NOT A STATEMENT".to_owned());
-        assert!(new_binding_from_storage(&unparsable).is_none());
-        // A deleted binding reaches the cache whatever its bind_sql.
-        unparsable[3] = Datum::new_string_datum("deleted".to_owned());
-        assert_eq!(
-            new_binding_from_storage(&unparsable).map(|binding| binding.status),
-            Some(crate::binding::STATUS_DELETED)
-        );
     }
 
     /// New coverage: `readBindingsFromStorage` builds Go's statement and skips

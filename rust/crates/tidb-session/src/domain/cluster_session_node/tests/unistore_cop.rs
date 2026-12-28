@@ -111,6 +111,11 @@ mod fix_a35;
 mod fix_a36;
 mod fix_a37;
 mod fix_a38;
+mod fix_a39;
+mod fix_a40;
+mod fix_a41;
+mod fix_a42;
+mod fix_a43;
 mod schema_diffs;
 mod ddl_reorg_errors;
 mod executor_logs;
@@ -222,6 +227,10 @@ pub(super) fn cop_backed_stack_with_config(
     f: impl FnOnce(&mut tidb_domain_core::node_config::NodeConfig),
 ) -> (UnistoreClusterStack, Arc<ConfiguredUserStore>) {
     update_config_for_nextgen();
+    // The statement summary's interval starts with the test: at a half hour of
+    // the wall clock the current interval's rows would leave it.
+    tidb_stmtsummary::statement_summary::STMT_SUMMARY_BY_DIGEST_MAP
+        .set_begin_time_for_cur_interval(tidb_goruntime::time::unix_now());
     crate::domain::mock_store::shorten_waits_for_test();
     let mut config = tidb_domain_core::node_config::NodeConfig::with_defaults(
         |config| {

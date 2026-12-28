@@ -188,8 +188,8 @@ impl tidb_executor::bind_exec::SqlBindExec for Session {
         writer.execute(operation)
     }
 
-    fn validate_binding_statement(&mut self, hinted: &tidb_ast::Stmt) -> Result<(), DriverError> {
-        Session::validate_binding_statement(self, hinted)
+    fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), DriverError> {
+        Session::check_binding_validation(self, bind_sql)
     }
 
     /// Go stores `types.NewTime(FromGoTime(now.In(tz)), TypeTimestamp, 3)`,
@@ -210,39 +210,6 @@ impl tidb_executor::bind_exec::SqlBindExec for Session {
         ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
         Session::set_value_rows(self, sql, ctx)
-    }
-
-    /// Go `checkHintedSQL` and the same check in `prepareHints`: a text whose
-    /// hints all vanish while the hint parser warned fails with that warning
-    /// (`hintsStr == "" && len(warns) > 0`). `WRITE_SLOW_LOG(@`q` )`, which a
-    /// stored hint restores as, is one: it parses as no hint.
-    fn check_hinted_sql(&self, bind_sql: &str) -> Result<(), DriverError> {
-        let reparsed = tidb_parser::parse_with_connection_and_warnings(
-            bind_sql,
-            &self.binding_charset(),
-            &self.binding_collation(),
-        )
-        .map_err(|error| {
-            DriverError::from(tidb_util::misc::syntax_error(
-                error.compatibility_message(bind_sql),
-            ))
-        })?;
-        let Some(warning) = reparsed.warnings.into_iter().next() else {
-            return Ok(());
-        };
-        if !binding::collect_hints(&reparsed.statement)
-            .restore()
-            .is_empty()
-        {
-            return Ok(());
-        }
-        let message = warning.body().to_owned();
-        Err(DriverError::from(
-            (warning
-                .terror
-                .unwrap_or(&tidb_parser::parser_errors::ERR_WARN_OPTIMIZER_HINT_UNSUPPORTED_HINT))
-            .gen_with_stack(message),
-        ))
     }
 
     fn binding_charset(&self) -> String {
@@ -492,8 +459,8 @@ impl tidb_executor::admin::AdminExec for Session {
 }
 
 impl tidb_executor::simple::exec::SimpleExec for Session {
-    fn decode_session_states(&mut self, text: &str) -> Result<(), DriverError> {
-        Session::decode_session_states(self, text)
+    fn execute_set_session_states(&mut self, text: &str) -> Result<(), DriverError> {
+        Session::execute_set_session_states(self, text)
     }
 
     fn reload_tls(&mut self, no_rollback_on_error: bool) -> Result<(), DriverError> {

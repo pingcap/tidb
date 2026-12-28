@@ -4609,6 +4609,8 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "rand",
+ "serde",
+ "serde_json",
  "tidb-ast",
  "tidb-breakpoint",
  "tidb-build-tags",
@@ -16496,6 +16498,7 @@ dependencies = [
  "tidb-systimemon",
  "tidb-table",
  "tidb-tablecodec",
+ "tidb-terror",
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-unistore",

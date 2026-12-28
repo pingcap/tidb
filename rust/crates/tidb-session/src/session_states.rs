@@ -19,7 +19,6 @@
 
 use tidb_executor::compiler::PrepareExec;
 use crate::Session;
-use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
@@ -137,7 +136,7 @@ impl Session {
 
     /// Go `session.EncodeStates`: exports the state owned by this SQL
     /// session and its connection handlers.
-    pub fn encode_session_states(&self) -> Result<SessionStates, DriverError> {
+    pub fn encode_states(&self) -> Result<SessionStates, DriverError> {
         let mut system_vars = BTreeMap::new();
         for definition in tidb_variable::sysvar::sys_vars() {
             if !definition.has_session_scope() || definition.is_read_only() {
@@ -179,8 +178,6 @@ impl Session {
             resource_group_name: self.vars.resource_group.clone(),
             ..SessionStates::default()
         };
-        system_vars.insert("rand_seed1", self.vars.rng.get_seed1().to_string());
-        system_vars.insert("rand_seed2", self.vars.rng.get_seed2().to_string());
         states.system_vars = system_vars
             .into_iter()
             .map(|(name, value)| (name.to_owned(), value))
@@ -230,16 +227,7 @@ impl Session {
                 },
             );
         }
-        let bindings = self.session_bindings.all_sorted();
-        if !bindings.is_empty() {
-            let bindings: Vec<_> = bindings.into_iter().map(|b| json!({
-                "OriginalSQL": b.original_sql, "Db": b.db, "BindSQL": b.bind_sql,
-                "Status": b.status, "CreateTime": binding_time_to_json(&b.create_time), "UpdateTime": binding_time_to_json(&b.update_time),
-                "Charset": b.charset, "Collation": b.collation, "Source": b.source,
-                "SQLDigest": b.sql_digest, "PlanDigest": b.plan_digest,
-            })).collect();
-            states.bindings = serde_json::to_string(&bindings).map_err(invalid_state)?;
-        }
+        states.bindings = self.session_bindings.encode_session_states().map_err(invalid_state)?;
         Ok(states)
     }
 
@@ -247,7 +235,7 @@ impl Session {
     /// a session token for the logged-in user.
     pub(crate) fn fetch_show_session_states(&self) -> Result<Vec<Vec<Datum>>, DriverError> {
         self.check_can_migrate_states()?;
-        let text = serde_json::to_string(&self.encode_session_states()?).map_err(invalid_state)?;
+        let text = serde_json::to_string(&self.encode_states()?).map_err(invalid_state)?;
         let state = tidb_datatype::BinaryJSON::parse(&text).map_err(invalid_state)?;
         // A session with no user has no token. A failure to sign is only
         // logged: a deployment may want session states (traffic replay)
@@ -272,146 +260,115 @@ impl Session {
         Ok(vec![vec![Datum::Json(state), token]])
     }
 
-    /// Restores portable SQL state. Connection handlers rebuild binary handles first.
-    pub fn decode_session_states(&mut self, text: &str) -> Result<(), DriverError> {
+    /// Go `SimpleExec.executeSetSessionStates`. Connection handlers rebuild
+    /// binary handles first.
+    ///
+    /// # Errors
+    ///
+    /// The text is not a session's states, or [`Self::decode_states`]'s.
+    pub fn execute_set_session_states(&mut self, text: &str) -> Result<(), DriverError> {
         self.decode_states(parse_session_states(text)?)
     }
 
     /// Go `session.DecodeStates`: restores the decoded states.
+    ///
+    /// # Errors
+    ///
+    /// A prepared statement or a binding cannot be restored, or the snapshot
+    /// has no schema.
     pub fn decode_states(&mut self, states: SessionStates) -> Result<(), DriverError> {
-        let old_id = self.vars.prepared_statement_id;
-        let old_db = self.vars.current_db.clone();
-        let prepare_result = (|| {
-            for (&id, statement) in &states.prepared_stmts {
-                if statement.name.is_empty() {
-                    continue;
-                }
-                self.vars.prepared_statement_id = id.wrapping_sub(1);
-                self.vars.current_db = statement.stmt_db.clone();
-                self.prepare_statement(
-                    &statement.name,
-                    &tidb_ast::PrepareSource::Sql(statement.stmt_text.clone()),
-                )?;
-            }
-            Ok::<_, DriverError>(())
-        })();
-        self.vars.prepared_statement_id = old_id;
-        self.vars.current_db = old_db;
-        prepare_result?;
-        if !states.bindings.is_empty() {
-            let records: Vec<Value> =
-                serde_json::from_str(&states.bindings).map_err(invalid_state)?;
-            for record in records {
-                let nested = record
-                    .get("Bindings")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_else(|| vec![record.clone()]);
-                for mut binding in nested {
-                    for key in ["OriginalSQL", "Db"] {
-                        if binding.get(key).is_none() {
-                            binding[key] = record
-                                .get(key)
-                                .cloned()
-                                .unwrap_or(Value::String(String::new()));
-                        }
-                    }
-                    for key in ["CreateTime", "UpdateTime"] {
-                        if let Some(time) = binding.get(key).filter(|time| time.is_number()) {
-                            binding[key] = Value::String(
-                                tidb_datatype::Time::from_go_json(&time.to_string())
-                                    .map_err(invalid_state)?
-                                    .to_string(),
-                            );
-                        }
-                    }
-                    let row: Vec<_> = [
-                        "OriginalSQL",
-                        "BindSQL",
-                        "Db",
-                        "Status",
-                        "CreateTime",
-                        "UpdateTime",
-                        "Charset",
-                        "Collation",
-                        "Source",
-                        "SQLDigest",
-                        "PlanDigest",
-                    ]
-                    .iter()
-                    .map(|key| {
-                        Datum::Bytes(
-                            binding
-                                .get(*key)
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .as_bytes()
-                                .to_vec(),
-                        )
-                    })
-                    .collect();
-                    let mut binding = tidb_bindinfo::binding_utils::new_binding_from_storage(&row)
-                        .ok_or_else(|| invalid_state("invalid session binding"))?;
-                    binding.sql_digest =
-                        tidb_parser::digest_normalized(&binding.original_sql).to_string();
-                    self.session_bindings.create(binding);
-                }
+        // Decode prepared statements and sql bindings.
+        self.decode_prepared_stmts(&states.prepared_stmts)?;
+        let mut bindings = std::mem::take(&mut self.session_bindings);
+        let decoded =
+            bindings.decode_session_states(&states.bindings, &mut |sql| self.check_binding_validation(sql));
+        self.session_bindings = bindings;
+        decoded?;
+
+        // Decode session variables. Some must be set before others, e.g.
+        // tidb_enable_noop_functions should be before noop variables.
+        let names: Vec<&String> = states.system_vars.keys().collect();
+        for name in tidb_variable::sysvar::order_by_dependency(&names) {
+            let value = &states.system_vars[&name];
+            // Experimental system variables may change scope, data types, or
+            // even be removed: their errors are ignored.
+            if let Err(error) = self.vars.set_system(&name, value.to_owned()) {
+                self.logger().warn(
+                    "set session variable during decoding session states error",
+                    &[
+                        tidb_log::Field::new("name", tidb_log::Value::Str(name.clone())),
+                        tidb_log::Field::new("value", tidb_log::Value::Str(value.to_owned())),
+                        tidb_logutil::zap_error(error.error_string()),
+                    ],
+                );
             }
         }
-        {
-            let names: Vec<&String> = states.system_vars.keys().collect();
-            // Some variables must be set before others, e.g.
-            // tidb_enable_noop_functions should be before noop variables.
-            for name in tidb_variable::sysvar::order_by_dependency(&names) {
-                let value = &states.system_vars[&name];
-                // Go logs and continues when versions differ in variable availability or validation.
-                if let Err(error) = self.vars.set_system(&name, value.to_owned()) {
-                    self.logger().warn(
-                        "set session variable during decoding session states error",
-                        &[
-                            tidb_log::Field::new("name", tidb_log::Value::Str(name.clone())),
-                            tidb_log::Field::new("value", tidb_log::Value::Str(value.to_owned())),
-                            tidb_logutil::zap_error(error.error_string()),
-                        ],
-                    );
-                }
-            }
-        }
+
         // SetSystemVar restores SnapshotTS without loading the corresponding
         // schema.
         if states.system_vars.contains_key(tidb_vardef::tidb_vars::TIDB_SNAPSHOT) {
             let ts = self.vars.snapshot_ts();
             self.load_snapshot_schema_after_set(ts, false)?;
         }
-        if !states.resource_group_name.is_empty() {
-            let group = &states.resource_group_name;
+
+        if states.resource_group_name != self.vars.resource_group {
+            // Go: `privilege.GetPrivilegeManager(s) == nil`.
+            let unchecked = self.privilege_bypassed || self.privileges.is_none() || self.vars.user.is_none();
             if !self.vars.resource_control_strict_mode()
-                || (self.privilege_bypassed
-                    || self.privileges.is_none()
-                    || self.vars.user.is_none())
+                || unchecked
                 || self.has_dynamic_privilege("RESOURCE_GROUP_ADMIN", false)
                 || self.has_dynamic_privilege("RESOURCE_GROUP_USER", false)
             {
-                self.vars.resource_group = group.to_owned();
+                self.vars.resource_group.clone_from(&states.resource_group_name);
             } else {
                 self.logger().warn(
                     "set session states error, no privilege to set resource group, skip changing resource group",
                     &[
                         tidb_log::Field::new("source_resource_group", tidb_log::Value::Str(self.vars.resource_group.clone())),
-                        tidb_log::Field::new("target_resource_group", tidb_log::Value::Str(group.to_owned())),
+                        tidb_log::Field::new("target_resource_group", tidb_log::Value::Str(states.resource_group_name.clone())),
                     ],
                 );
             }
         }
-        // Go `SessionVars.DecodeSessionStates`.
+
+        // Decoding session vars / prepared statements may override stmt ctx,
+        // such as warnings, so the stmt ctx is decoded at last.
+        self.decode_session_states(states);
+        Ok(())
+    }
+
+    /// Go `TiDBContext.DecodeSessionStates` for the statements of the text
+    /// protocol, which have a name.
+    fn decode_prepared_stmts(&mut self, prepared_stmts: &BTreeMap<u32, PreparedStmtInfo>) -> Result<(), DriverError> {
+        let saved_prepared_stmt_id = self.vars.prepared_statement_id;
+        let saved_current_db = self.vars.current_db.clone();
+        let prepared = prepared_stmts
+            .iter()
+            .filter(|(_, statement)| !statement.name.is_empty())
+            .try_for_each(|(&id, statement)| {
+                self.vars.prepared_statement_id = id.wrapping_sub(1);
+                self.vars.current_db.clone_from(&statement.stmt_db);
+                self.prepare_statement(&statement.name, &tidb_ast::PrepareSource::Sql(statement.stmt_text.clone()))
+                    .map(|_| ())
+            });
+        self.vars.prepared_statement_id = saved_prepared_stmt_id;
+        self.vars.current_db = saved_current_db;
+        prepared
+    }
+
+    /// Go `SessionVars.DecodeSessionStates`.
+    fn decode_session_states(&mut self, states: SessionStates) {
+        // Decode user-defined variables.
         for (name, value) in states.user_vars {
             self.user_vars.set_user_var_val(&name, value.0);
         }
         for (name, field_type) in states.user_var_types {
             self.user_vars.set_user_var_type(&name, field_type);
         }
-        self.vars.restore_autocommit_status(states.status);
+
+        // Decode other session contexts.
         self.vars.prepared_statement_id = states.prepared_stmt_id;
+        self.vars.restore_autocommit_status(states.status);
         self.vars.current_db = states.current_db;
         self.vars.last_txn_info.set(states.last_txn_info);
         if let Some(info) = states.last_query_info {
@@ -421,32 +378,21 @@ impl Session {
             self.vars.last_ddl_info = info;
         }
         self.vars.last_found_rows = states.last_found_rows;
-        *self
-            .sequence_last_values
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        *self.sequence_last_values.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             states.sequence_latest_values.into_iter().collect();
         self.vars.found_in_plan_cache = states.found_in_plan_cache;
         self.vars.found_in_binding = states.found_in_binding;
-        self.hypo_indexes = std::sync::Arc::new(
-            tidb_variable::hypo_index::HypoIndexes::from_session_state(states.hypo_indexes),
-        );
+        self.hypo_indexes =
+            std::sync::Arc::new(tidb_variable::hypo_index::HypoIndexes::from_session_state(states.hypo_indexes));
         self.hypo_tiflash_replicas = std::sync::Arc::new(
-            tidb_variable::hypo_index::HypoTiFlashReplicas::from_session_state(
-                states.hypo_tiflash_replicas,
-            ),
+            tidb_variable::hypo_index::HypoTiFlashReplicas::from_session_state(states.hypo_tiflash_replicas),
         );
+
+        // Decode StatementContext.
         self.vars.prev_row_count = states.last_affected_rows;
         self.vars.last_insert_id = states.last_insert_id;
         self.warnings = states.warnings;
-        Ok(())
     }
-}
-
-fn binding_time_to_json(text: &str) -> Value {
-    tidb_datatype::parse_datetime(text, &chrono::Utc, true, true)
-        .map(|parsed| Value::from(parsed.time.go_raw()))
-        .unwrap_or(Value::from(0u64))
 }
 
 /// Go `executeSetSessionStates`' decode of the statement's JSON into

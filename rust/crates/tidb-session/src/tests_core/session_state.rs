@@ -1282,13 +1282,13 @@ fn session_migration_restores_dependency_order_rng_warnings_and_bindings() {
         .unwrap();
     source.run("SELECT RAND()").unwrap();
     source.append_warning(WarningLevel::Warning, 1292, "retained warning".into());
-    let mut state = serde_json::to_value(source.encode_session_states().unwrap()).unwrap();
+    let mut state = serde_json::to_value(source.encode_states().unwrap()).unwrap();
     state["sys-vars"]["tidb_allow_mpp"] = serde_json::json!("ON");
     state["sys-vars"]["tidb_enforce_mpp"] = serde_json::json!("ON");
     state["sys-vars"]["future_removed_variable"] = serde_json::json!("1");
     let mut target = Session::with_catalog(source.catalog.clone());
     target.run("SET tidb_allow_mpp=OFF").unwrap();
-    target.decode_session_states(&state.to_string()).unwrap();
+    target.execute_set_session_states(&state.to_string()).unwrap();
     assert_eq!(target.vars().get_system("tidb_enforce_mpp").unwrap(), "ON");
     assert_eq!(source.vars.rng.get_seed1(), target.vars.rng.get_seed1());
     assert_eq!(source.vars.rng.get_seed2(), target.vars.rng.get_seed2());
@@ -1318,10 +1318,10 @@ fn session_migration_restores_depended_charsets_and_isolation() {
         for stmt in stmts {
             source.run(stmt).unwrap();
         }
-        let state = serde_json::to_value(source.encode_session_states().unwrap()).unwrap();
+        let state = serde_json::to_value(source.encode_states().unwrap()).unwrap();
         assert_eq!(state["sys-vars"][name], serde_json::json!(expected), "{name}");
         let mut target = Session::with_catalog(source.catalog.clone());
-        target.decode_session_states(&state.to_string()).unwrap();
+        target.execute_set_session_states(&state.to_string()).unwrap();
         assert_eq!(target.vars().get_system(name).unwrap(), expected, "{name}");
     }
 }
@@ -1335,12 +1335,12 @@ fn session_states_read_timestamps() {
     let mut src = Session::new();
     src.run("set time_zone='+08:00'").unwrap();
     src.run("set tx_read_ts='2024-03-10 02:30:00'").unwrap();
-    let state = serde_json::to_value(src.encode_session_states().unwrap()).unwrap().to_string();
+    let state = serde_json::to_value(src.encode_states().unwrap()).unwrap().to_string();
     let want_ts = src.vars().txn_read_ts();
     assert_ne!(want_ts, 0);
     let mut dst = Session::with_catalog(src.catalog.clone());
     dst.run("set time_zone='America/New_York'").unwrap();
-    dst.decode_session_states(&state).unwrap();
+    dst.execute_set_session_states(&state).unwrap();
     assert_eq!(dst.vars().txn_read_ts(), want_ts);
 
     let mut writer = Session::new();
@@ -1372,11 +1372,11 @@ fn session_states_read_timestamps() {
             }
         }
         writer.run("update test.migration_snapshot set a=2").unwrap();
-        let state = serde_json::to_value(src.encode_session_states().unwrap()).unwrap().to_string();
+        let state = serde_json::to_value(src.encode_states().unwrap()).unwrap().to_string();
         for _ in 0..20 {
             let mut dst = Session::with_catalog(writer.catalog.clone());
             dst.run("set time_zone='-07:00'").unwrap();
-            dst.decode_session_states(&state).unwrap();
+            dst.execute_set_session_states(&state).unwrap();
             assert_eq!(dst.vars().snapshot_ts(), src.vars().snapshot_ts(), "{name}");
             assert_eq!(dst.vars().txn_read_ts(), src.vars().txn_read_ts(), "{name}");
             assert_eq!(read(&mut dst), first_read, "{name}");
@@ -1440,9 +1440,9 @@ fn session_states_restore_the_snapshot_schema() {
 fn session_states_restore_what_go_encoded() {
     let go_states = r#"{"affected-rows": -1, "current-db": "test", "found-rows": 1, "prepared-stmt-id": 1, "rs-group": "default", "status": 2, "sys-vars": {"div_precision_increment": "7"}, "user-var-types": {"a": {"Array": false, "Charset": "binary", "Collate": "binary", "Decimal": 0, "Elems": null, "ElemsIsBinaryLit": null, "Flag": 129, "Flen": 1, "Tp": 8}, "b": {"Array": false, "Charset": "utf8mb4", "Collate": "utf8mb4_bin", "Decimal": -1, "Elems": null, "ElemsIsBinaryLit": null, "Flag": 1, "Flen": 1, "Tp": 253}}, "user-var-values": {"a": {"i": 1, "k": 1, "time": 0}, "b": {"b": "eA==", "collation": "utf8mb4_bin", "k": 5, "time": 0}}, "warnings": [{"err": {"class": 6, "code": 1365, "message": "Division by 0", "rfccode": "expression:1365"}, "level": "Warning"}]}"#;
     let mut target = Session::new();
-    target.decode_session_states(go_states).unwrap();
+    target.execute_set_session_states(go_states).unwrap();
     // The warning keeps Go's error: it encodes back as Go wrote it.
-    let encoded = serde_json::to_value(target.encode_session_states().unwrap()).unwrap();
+    let encoded = serde_json::to_value(target.encode_states().unwrap()).unwrap();
     assert_eq!(
         encoded["warnings"],
         serde_json::json!([{
@@ -1486,16 +1486,16 @@ fn session_migration_preserves_prepare_database_and_cleans_up_after_restore_erro
     source.run("INSERT INTO t VALUES (7)").unwrap();
     source.run("PREPARE saved FROM 'SELECT a FROM t'").unwrap();
     source.run("USE test").unwrap();
-    let state = serde_json::to_value(source.encode_session_states().unwrap()).unwrap();
+    let state = serde_json::to_value(source.encode_states().unwrap()).unwrap();
     let mut target = Session::with_catalog(source.catalog.clone());
-    target.decode_session_states(&state.to_string()).unwrap();
+    target.execute_set_session_states(&state.to_string()).unwrap();
     assert_eq!(target.current_database(), "test");
     assert_eq!(
         source.run("EXECUTE saved").unwrap(),
         target.run("EXECUTE saved").unwrap()
     );
     let before_id = target.vars.prepared_statement_id;
-    assert!(target.decode_session_states(r#"{"prepared-stmts":{"91":{"name":"bad","text":"SELECT missing_column","db":"migration_prepare"}}}"#).is_err());
+    assert!(target.execute_set_session_states(r#"{"prepared-stmts":{"91":{"name":"bad","text":"SELECT missing_column","db":"migration_prepare"}}}"#).is_err());
     assert_eq!(target.current_database(), "test");
     assert_eq!(target.vars.prepared_statement_id, before_id);
 }
@@ -1558,7 +1558,7 @@ fn session_migration_rejects_malformed_state_before_restoring_handlers() {
         serde_json::json!("1"),
     ] {
         let state = serde_json::json!({"prepared-stmt-id": invalid, "prepared-stmts":{"5":{"name":"must_not_exist","text":"SELECT 1"}}});
-        assert!(session.decode_session_states(&state.to_string()).is_err());
+        assert!(session.execute_set_session_states(&state.to_string()).is_err());
         assert!(session.prepared_statements.is_empty());
     }
 }
@@ -1609,7 +1609,7 @@ fn session_migration_batch_grant_executors_have_no_result_set() {
 fn session_states_carry_a_warnings_go_error() {
     let mut session = Session::new();
     session.run("create database if not exists test").unwrap();
-    let states = serde_json::to_value(session.encode_session_states().unwrap()).unwrap();
+    let states = serde_json::to_value(session.encode_states().unwrap()).unwrap();
     assert_eq!(
         states["warnings"],
         serde_json::json!([{
@@ -1631,7 +1631,7 @@ fn session_states_carry_a_warnings_go_error() {
 fn a_division_by_zero_warning_keeps_its_go_error() {
     let mut session = Session::new();
     session.run("select 1/0").unwrap();
-    let states = serde_json::to_value(session.encode_session_states().unwrap()).unwrap();
+    let states = serde_json::to_value(session.encode_states().unwrap()).unwrap();
     assert_eq!(
         states["warnings"],
         serde_json::json!([{
@@ -1650,7 +1650,7 @@ fn a_coprocessor_warning_is_a_tikv_class_error_like_go() {
     session.run("create table tw (a varchar(10))").unwrap();
     session.run("insert into tw values ('x')").unwrap();
     session.run("select * from tw where a = 1").unwrap();
-    let states = serde_json::to_value(session.encode_session_states().unwrap()).unwrap();
+    let states = serde_json::to_value(session.encode_states().unwrap()).unwrap();
     assert_eq!(
         states["warnings"],
         serde_json::json!([{
@@ -1682,7 +1682,7 @@ fn a_truncation_warning_keeps_the_class_of_its_go_error() {
     ] {
         let mut session = Session::new();
         session.run(sql).unwrap();
-        let states = serde_json::to_value(session.encode_session_states().unwrap()).unwrap();
+        let states = serde_json::to_value(session.encode_states().unwrap()).unwrap();
         assert_eq!(
             states["warnings"],
             serde_json::json!([{
