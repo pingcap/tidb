@@ -36,11 +36,13 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
+	"github.com/pingcap/tidb/pkg/lightning/metric"
 	md "github.com/pingcap/tidb/pkg/lightning/mydump"
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/objectio"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/promutil"
 	filter "github.com/pingcap/tidb/pkg/util/table-filter"
 	router "github.com/pingcap/tidb/pkg/util/table-router"
 	"github.com/stretchr/testify/assert"
@@ -1320,6 +1322,40 @@ func testSampleParquetDataSize(t *testing.T, count int) {
 func TestSampleParquetDataSize(t *testing.T) {
 	t.Run("count=1000", func(t *testing.T) { testSampleParquetDataSize(t, 1000) })
 	t.Run("count=0", func(t *testing.T) { testSampleParquetDataSize(t, 0) })
+}
+
+func TestLoadParquetFileWithoutData(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rows int
+	}{
+		{name: "no-rows", rows: 0},
+		{name: "only-nulls", rows: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestMydumpLoaderSuite(t)
+			s.touch(t, "db-schema-create.sql")
+			s.touch(t, "db.tbl-schema.sql")
+			columns := []testutils.ParquetColumn{{
+				Name:      "id",
+				Type:      parquet.Types.Int64,
+				Converted: schema.ConvertedTypes.None,
+				Gen: func(numRows int) (any, []int16) {
+					return []int64{}, make([]int16, numRows)
+				},
+			}}
+			require.NoError(t, testutils.WriteParquetFile(s.sourceDir, "db.tbl.parquet", columns, tc.rows))
+
+			ctx := metric.WithMetric(context.Background(), metric.NewMetrics(promutil.NewDefaultFactory()))
+			mdl, err := md.NewLoader(ctx, md.NewLoaderCfg(s.cfg))
+			require.NoError(t, err)
+
+			fileMeta := mdl.GetDatabases()[0].Tables[0].DataFiles[0].FileMeta
+			require.Positive(t, fileMeta.FileSize)
+			require.Equal(t, fileMeta.FileSize, fileMeta.RealSize)
+			require.Zero(t, fileMeta.Rows)
+		})
+	}
 }
 
 func TestSetupOptions(t *testing.T) {

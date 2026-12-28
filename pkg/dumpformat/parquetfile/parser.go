@@ -662,6 +662,23 @@ func ReadRowCount(
 	return reader.MetaData().NumRows, nil
 }
 
+// skipEmptyRowGroups returns the file metadata without the row groups that have
+// no rows, such as the ones pyarrow writes for empty batches. The parser would
+// take an empty row group for the end of the file, and opening one is not safe
+// because its column offsets may be unset.
+func skipEmptyRowGroups(fileMeta *metadata.FileMetaData) (*metadata.FileMetaData, error) {
+	nonEmpty := make([]int, 0, fileMeta.NumRowGroups())
+	for i, rowGroup := range fileMeta.RowGroups {
+		if rowGroup.NumRows != 0 {
+			nonEmpty = append(nonEmpty, i)
+		}
+	}
+	if len(nonEmpty) == fileMeta.NumRowGroups() {
+		return fileMeta, nil
+	}
+	return fileMeta.Subset(nonEmpty)
+}
+
 // NewParser creates a Parquet parser. A positive fileSize must be exact and may
 // enable whole-file preloading without calling openReader; pass 0 to disable it.
 func NewParser(
@@ -701,7 +718,10 @@ func NewParser(
 		return nil, errors.Trace(err)
 	}
 
-	fileMeta := reader.MetaData()
+	fileMeta, err := skipEmptyRowGroups(reader.MetaData())
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
 	fileSchema := fileMeta.Schema
 	if fileSchema.HasRepeatedFields() {
 		return nil, errors.New("nested or repeated Parquet fields are unsupported")
@@ -804,7 +824,7 @@ func SampleStatisticsFromParquet(
 	var rowSize int64
 
 	meta := parser.fileMeta
-	if meta.NumRowGroups() == 0 || meta.RowGroups[0].NumRows == 0 {
+	if meta.NumRowGroups() == 0 {
 		return 0, 0, nil
 	}
 
@@ -931,8 +951,8 @@ func (pp *Parser) preloadBufferBytes() (int64, error) {
 }
 
 // EstimateParquetReaderMemory estimates the peak memory usage for parsing a
-// single parquet file by reading through the first row group with a tracking
-// allocator. Returns the peak memory in bytes.
+// single parquet file by reading through the first non-empty row group with a
+// tracking allocator. Returns the peak memory in bytes.
 func EstimateParquetReaderMemory(
 	ctx context.Context,
 	store storeapi.Storage,

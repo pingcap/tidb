@@ -527,9 +527,13 @@ func (s *mdLoaderSetup) setup(ctx context.Context) error {
 		if info.FileMeta.Type == SourceTypeParquet && !s.setupCfg.SkipRealSizeEstimation {
 			v, _ := s.sampledParquetInfos.Load(info.TableName.String())
 			pinfo, _ := v.(parquetInfo)
-			info.FileMeta.RealSize = int64(float64(info.FileMeta.FileSize) * pinfo.compressionRatio)
-			// Postpone reading the row count to `MakeTableRegion` if necessary.
-			info.FileMeta.Rows = int64(float64(info.FileMeta.RealSize) / pinfo.rowSize)
+			// The row size is 0 if the sampled file has no rows or only NULLs. Then keep
+			// the file size as the real size and leave the row count unknown.
+			if pinfo.rowSize > 0 {
+				info.FileMeta.RealSize = int64(float64(info.FileMeta.FileSize) * pinfo.compressionRatio)
+				// Postpone reading the row count to `MakeTableRegion` if necessary.
+				info.FileMeta.Rows = int64(float64(info.FileMeta.RealSize) / pinfo.rowSize)
+			}
 
 			if m, ok := metric.FromContext(ctx); ok {
 				m.RowsCounter.WithLabelValues(metric.StateTotalRestore, info.TableName.String()).Add(float64(info.FileMeta.Rows))
