@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	goerrors "errors"
 	"fmt"
+	"strconv"
 
 	"github.com/docker/go-units"
 	"github.com/google/uuid"
@@ -463,6 +464,15 @@ func (e *ImportIntoExec) importFromSelect(ctx context.Context) error {
 		return err2
 	}
 	defer CloseSession(newSCtx)
+	// The internal checksum session must see the caller's already-widened
+	// timeout. SetSystemVar writes systems; assigning the memory field alone
+	// lets the first SQL replace it with a smaller GLOBAL value in
+	// loadCommonGlobalVariablesIfNeeded.
+	if t := explicitChecksumReadTimeout(e.userSctx.GetSessionVars()); t > 0 {
+		if err2 = newSCtx.GetSessionVars().SetSystemVar(vardef.TiKVClientReadTimeout, strconv.FormatUint(t, 10)); err2 != nil {
+			return err2
+		}
+	}
 	inheritMViewMaintenanceFlag(e.userSctx, newSCtx)
 	if privilege.CanWriteReadOnlySchema(e.userSctx, ast.NewCIStr(e.controller.Plan.DBName).L) {
 		defer privilege.WithInternalSchemaReadOnlyBypass(newSCtx, ast.NewCIStr(e.controller.Plan.DBName).L)()
@@ -474,6 +484,9 @@ func (e *ImportIntoExec) importFromSelect(ctx context.Context) error {
 	if err := e.controller.InitTiKVConfigs(ctx, newSCtx); err != nil {
 		return err
 	}
+	// After the first SQL on newSCtx, which loads GLOBAL variables. Tests call
+	// importer.PostProcess with this context, session, and plan.
+	failpoint.InjectCall("importFromSelectAfterSessionSetup", ctx, newSCtx, e.controller.Plan)
 	failpoint.Inject("mockImportFromSelectSetupErr", func() {
 		failpoint.Return(errors.New("mock import from select setup error"))
 	})

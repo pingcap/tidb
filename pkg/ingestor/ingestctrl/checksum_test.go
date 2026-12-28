@@ -191,11 +191,16 @@ func TestDoChecksumWithTikv(t *testing.T) {
 	for i := 0; i <= maxErrorRetryCount; i++ {
 		kvClient.maxErrCount = i
 		kvClient.curErrCount = 0
-		var checksumTS uint64
+		var (
+			checksumTS    uint64
+			readTimeoutMs uint64
+		)
 		kvClient.onSendReq = func(req *kv.Request) {
 			checksumTS = req.StartTs
+			readTimeoutMs = req.TiKVClientReadTimeout
 		}
 		checksumExec := &TiKVChecksumManager{manager: newGCTTLManager(pdClient, lightningServicePrefix), client: kvClient}
+		checksumExec.SetTiKVClientReadTimeout(266000)
 		_, err := checksumExec.Checksum(ctx, &importdef.TableInfo{DB: "test", Name: "t", Core: tableInfo})
 		// with max error retry < maxErrorRetryCount, the checksum can success
 		if i >= maxErrorRetryCount {
@@ -203,6 +208,7 @@ func TestDoChecksumWithTikv(t *testing.T) {
 			continue
 		}
 		require.NoError(t, err)
+		require.Equal(t, uint64(266000), readTimeoutMs)
 
 		// After checksum, the service safe point should match the checksum request TS.
 		ts := pdClient.currentSafePoint()
