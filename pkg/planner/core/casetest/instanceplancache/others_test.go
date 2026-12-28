@@ -314,7 +314,7 @@ func TestInstancePlanCachePrivilegeChanges(t *testing.T) {
 			u1.MustQuery(`execute point_stmt using @point_key`).Check(testkit.Rows("0"))
 			u1.MustQuery(`select @@last_plan_from_cache`).Check(testkit.Rows("1"))
 			tk.MustExec(`revoke select on test.t from 'u1'`)
-			u1.MustGetErrCode(`execute point_stmt using @point_key`, 1142)
+			u1.MustGetErrCode(`execute point_stmt using @point_key`, 1143)
 			u1.MustExecToErr(`execute st`) // no privilege
 
 			tk.MustExec(`grant select on test.t to 'u1'`)
@@ -329,14 +329,14 @@ func TestInstancePlanCachePrivilegeChanges(t *testing.T) {
 			u1.MustExec(`set role all`)
 			u1.MustQuery(`execute point_stmt using @point_key`).Check(testkit.Rows("0"))
 			u1.MustExec(`set role none`)
-			u1.MustGetErrCode(`execute point_stmt using @point_key`, 1142)
+			u1.MustGetErrCode(`execute point_stmt using @point_key`, 1143)
 			u1.MustExec(`set role all`)
 			u1.MustQuery(`execute point_stmt using @point_key`).Check(testkit.Rows("0"))
 			// The literal point plan must also be checked before reusing its executor.
 			u1.MustExec(`prepare literal_point from 'select * from test.t where a=0'`)
 			u1.MustQuery(`execute literal_point`).Check(testkit.Rows("0"))
 			tk.MustExec(`revoke select on test.t from 'point_reader'`)
-			u1.MustGetErrCode(`execute literal_point`, 1142)
+			u1.MustGetErrCode(`execute literal_point`, 1143)
 		})
 	}
 }

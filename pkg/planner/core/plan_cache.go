@@ -192,7 +192,15 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		// the same as when the statement is planned.
 		// NOTE: Building the plan here duplicates the build in generateNewPlan
 		// when the plan cache misses; see collectVisitInfos.
-		visitInfos, err := collectVisitInfos(ctx, sctx, is, nodeW)
+		visitCtx := ctx
+		stmtNode := stmtAst.Stmt
+		if explainStmt, ok := stmtNode.(*ast.ExplainStmt); ok {
+			stmtNode = explainStmt.Stmt
+		}
+		if deleteStmt, ok := stmtNode.(*ast.DeleteStmt); ok && deleteStmt.Tables != nil {
+			visitCtx = context.WithValue(ctx, preparedMultiDeleteDBKey{}, stmt.StmtDB)
+		}
+		visitInfos, err := collectVisitInfos(visitCtx, sctx, is, nodeW)
 		if err != nil {
 			return err
 		}
@@ -575,7 +583,7 @@ func collectVisitInfos(ctx context.Context, sctx sessionctx.Context, is infosche
 		defer hint.BindHint(stmtNode, originHints)
 	}
 	hintProcessor := hint.NewQBHintHandler(stmtCtx)
-	nodeW.Node.Accept(hintProcessor)
+	ast.Walk(nodeW.Node, hintProcessor)
 	builder, savedBlockNames := NewPlanBuilder(PlanBuilderOptNoExecution{}).Init(sctx.GetPlanCtx(), is, hintProcessor)
 	defer sctx.GetSessionVars().PlannerSelectBlockAsName.Store(&savedBlockNames)
 	if _, err := builder.Build(ctx, nodeW); err != nil {

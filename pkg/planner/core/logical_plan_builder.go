@@ -5355,7 +5355,10 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 
 	if b.buildingSelectFrom {
 		var authErr error
-		if sessionVars.User != nil {
+		if len(b.SavedViews) > 0 {
+			view := b.SavedViews[len(b.SavedViews)-1]
+			authErr = plannererrors.ErrViewInvalid.GenWithStackByArgs(view.Schema.O, view.Name.O)
+		} else if sessionVars.User != nil {
 			authErr = plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", sessionVars.User.AuthUsername, sessionVars.User.AuthHostname, tableInfo.Name.L)
 		}
 		b.anyColumnSelectVisitInfo = appendVisitInfo(b.anyColumnSelectVisitInfo, mysql.SelectPriv, dbName.L, tableInfo.Name.L, privilege.AnyColumn, authErr)

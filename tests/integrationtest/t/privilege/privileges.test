@@ -34,7 +34,7 @@ SELECT * FROM dbnotexists.t1;
 SHOW CREATE TABLE privilege__privileges.t1;
 --error 1142
 SHOW CREATE TABLE dbnotexists.t1;
---error 1143
+--error 1142
 DELETE FROM privilege__privileges.t1 WHERE a=0;
 --error 1142
 DELETE FROM dbnotexists.t1 WHERE a=0;

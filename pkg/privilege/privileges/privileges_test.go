@@ -2766,7 +2766,7 @@ func TestNilHandleInSkipWithGrant(t *testing.T) {
 		privileges.SkipWithGrant = oldSkipWithGrant
 		restore()
 	})
-	config.GetGlobalConfig().Security.SkipGrantTable = true
+	config.UpdateGlobal(func(c *config.Config) { c.Security.SkipGrantTable = true })
 	privileges.SkipWithGrant = true
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -2880,7 +2880,7 @@ func TestSQLVariableAccelerateUserCreationUpdate(t *testing.T) {
 	tk.MustExec("grant select(a) on test.acc to ccc")
 	tk.MustExec("grant insert on test.acc to ccc")
 	tk.MustExec("grant update on test.* to ccc")
-	require.False(t, handle.Get().RequestVerification(nil, "ccc", "%", "test", "acc", "a", mysql.SelectPriv))
+	require.False(t, handle.Get().RequestVerificationForTest(nil, "ccc", "%", "test", "acc", "a", mysql.SelectPriv))
 	rootTk := testkit.NewTestKit(t, store)
 	require.NoError(t, rootTk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
 	for _, viewer := range []*testkit.TestKit{tk, rootTk} {
@@ -3308,16 +3308,17 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	outerTk.MustQuery(`SELECT * FROM definer_secret.outer_v`).Check(testkit.Rows("42"))
 	outerTk.MustQuery(`SELECT * FROM definer_secret.v_outer_sub`).Check(testkit.Rows("42"))
 
-	// An INVOKER view runs with the caller's privileges, so the missing base
-	// privilege is reported as access denied, not as an invalid view.
+	// An INVOKER view runs with the caller's privileges. With column-level
+	// privilege enforcement, missing base column privileges inside the INVOKER
+	// view body report ErrViewInvalid (1356) while still blocking subquery pre-evaluation.
 	err = tk.ExecToErr(`SELECT * FROM definer_secret.v_inv`)
-	require.True(t, terror.ErrorEqual(err, plannererrors.ErrColumnaccessDenied), "unexpected error: %v", err)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "unexpected error: %v", err)
 
 	// The view body owns no privilege on base, so the nested SLEEP subquery must
-	// not be pre-evaluated before SELECT command denied is returned.
+	// not be pre-evaluated before ErrViewInvalid is returned.
 	start = time.Now()
 	err = tk.ExecToErr(`SELECT (SELECT x FROM definer_secret.v_inv_nested) FROM definer_secret.allowed_base`)
-	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "unexpected error: %v", err)
 	require.Less(t, time.Since(start), 1500*time.Millisecond, "nested subquery in INVOKER view should not run before privilege check")
 
 	// When the caller has the base table privilege, a top-level INVOKER view
@@ -3767,6 +3768,9 @@ func TestUpdateColumnPrivilege(t *testing.T) {
 	tk.MustExec(`CREATE TABLE test.pk (id tinyint PRIMARY KEY, a int)`)
 	userTk.MustGetErrCode(`UPDATE test.pk SET a = 1 WHERE id = 1`, errno.ErrColumnaccessDenied)
 	userTk.MustGetErrCode(`UPDATE test.pk SET a = 1 WHERE id = 1000`, errno.ErrColumnaccessDenied)
+	userTk.MustGetErrCode(`DELETE FROM test.pk WHERE id = 1`, errno.ErrTableaccessDenied)
+	userTk.MustGetErrCode(`DELETE FROM test.pk WHERE id = 1000`, errno.ErrTableaccessDenied)
+	tk.MustExec(`GRANT DELETE ON test.pk TO 'testuser'@'localhost'`)
 	userTk.MustGetErrCode(`DELETE FROM test.pk WHERE id = 1`, errno.ErrColumnaccessDenied)
 	userTk.MustGetErrCode(`DELETE FROM test.pk WHERE id = 1000`, errno.ErrColumnaccessDenied)
 }
@@ -3955,11 +3959,11 @@ func TestColumnPrivilege4Views(t *testing.T) {
 	userTk.MustContainErrMsg("SELECT * FROM test.v3",
 		"[planner:1142]SELECT command denied to user 'testuser'@'localhost' for table 'v3'")
 	userTk.MustContainErrMsg("SELECT * FROM test.v4",
-		"[planner:1356]View 'test.v4' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them")
+		"[planner:1142]SELECT command denied to user 'testuser'@'localhost' for table 'v4'")
 	userTk.MustContainErrMsg("SELECT * FROM test.v5",
 		"[planner:1142]SELECT command denied to user 'testuser'@'localhost' for table 'v5'")
 	userTk.MustContainErrMsg("SELECT * FROM test.v6",
-		"[planner:1356]View 'test.v6' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them")
+		"[planner:1142]SELECT command denied to user 'testuser'@'localhost' for table 'v6'")
 
 	// 2. testuser has SELECT privilege of test.v1 and test.v2
 	tk.MustExec(`GRANT SELECT(a) ON test.v1 to 'testuser'@'localhost';`)

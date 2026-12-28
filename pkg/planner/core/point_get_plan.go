@@ -684,12 +684,12 @@ func tryPointGetPlan(ctx base.PlanContext, selStmt *ast.SelectStmt, resolveCtx *
 			tblName.IndexHints,
 		) {
 		if isTableDual {
-			p := newPointGetPlan(ctx, dbName, schema, tbl, names)
+			p = newPointGetPlan(ctx, dbName, schema, tbl, names)
 			p.IsTableDual = true
 			return maybeApplyPointGetMasking(ctx, p, isSelect, schema, names, tbl)
 		}
 
-		p := newPointGetPlan(ctx, dbName, schema, tbl, names)
+		p = newPointGetPlan(ctx, dbName, schema, tbl, names)
 		p.Handle = kv.IntHandle(handlePair.value.GetInt64())
 		p.UnsignedHandle = mysql.HasUnsignedFlag(fieldType.GetFlag())
 		p.HandleFieldType = fieldType
@@ -701,7 +701,7 @@ func tryPointGetPlan(ctx base.PlanContext, selStmt *ast.SelectStmt, resolveCtx *
 		return nil
 	}
 
-	p := checkTblIndexForPointPlan(ctx, tnW, schema, tblAlias.L, selStmt.TableHints, names, pairs, isTableDual, check)
+	p = checkTblIndexForPointPlan(ctx, tnW, schema, tblAlias.L, selStmt.TableHints, names, pairs, isTableDual, check)
 	return maybeApplyPointGetMasking(ctx, p, isSelect, schema, names, tbl)
 }
 
