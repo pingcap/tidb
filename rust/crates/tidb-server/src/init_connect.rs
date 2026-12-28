@@ -64,8 +64,8 @@ fn run_init_connect<S: QuerySession>(engine: &mut S, logger: &tidb_log::Logger) 
         return Ok(());
     }
     logger.debug("init_connect starting", &[]);
-    for sql in engine.split_statements(&statements, true)? {
-        let stmt = engine.parse_statement(&sql)?;
+    for (sql, stmt) in engine.parse(&statements)? {
+        engine.begin_parsed_statement(&sql, &stmt)?;
         // The results are of no interest, but lazy ones run as they are read.
         if let Some(mut result) = engine.execute_stmt(&sql, &stmt)? {
             let source = result.source();

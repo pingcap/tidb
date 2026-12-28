@@ -242,19 +242,23 @@ impl QuerySession for Session {
         Session::connection_id(self)
     }
 
-    fn split_statements(
-        &mut self,
-        sql: &str,
-        client_multi_statements: bool,
-    ) -> Result<Vec<String>, MysqlError> {
-        Session::split_statements(self, sql, client_multi_statements).map_err(MysqlError::from)
+    fn parse<'a>(&mut self, sql: &'a str) -> Result<Vec<(Cow<'a, str>, Stmt)>, MysqlError> {
+        self.parse_command(sql).map_err(MysqlError::from)
+    }
+
+    fn check_multi_statement_mode(&mut self, client_multi_statements: bool) -> Result<(), MysqlError> {
+        Session::check_multi_statement_mode(self, client_multi_statements).map_err(MysqlError::from)
+    }
+
+    fn begin_parsed_statement(&mut self, sql: &str, stmt: &Stmt) -> Result<(), MysqlError> {
+        Session::begin_parsed_statement(self, sql, stmt).map_err(MysqlError::from)
     }
 
     fn in_multi_stmts(&self) -> bool {
         self.vars().in_multi_stmts
     }
 
-    fn prefetch_point_plan_keys(&mut self, statements: &[String], sql: &str) -> Result<(), MysqlError> {
+    fn prefetch_point_plan_keys(&mut self, statements: &[(Cow<'_, str>, Stmt)], sql: &str) -> Result<(), MysqlError> {
         self.node_conn().prefetch_point_plan_keys(statements, sql)
     }
 

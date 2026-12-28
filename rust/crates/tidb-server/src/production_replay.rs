@@ -58,32 +58,33 @@ struct UnistoreSession {
 }
 
 impl ReplaySession for UnistoreSession {
-    fn split_statements(
-        &mut self,
-        sql: &str,
-        client_multi_statements: bool,
-    ) -> Result<Vec<String>, DriverError> {
-        QuerySession::migration_session(&mut self.session)
-            .expect("a cluster session owns its SQL session")
-            .split_statements(sql, client_multi_statements)
-    }
-
-    /// The connection loop's COM_QUERY order for one statement
-    /// (`conn.rs`): parse once, then transaction control, then a
-    /// write answered by an OK packet, and only then a result-set query.
-    fn run_with_columns(&mut self, sql: &str) -> Result<StmtOutput, DriverError> {
-        self.output_names.clear();
+    /// The connection loop's COM_QUERY order (`conn.rs`): one parse, then
+    /// each statement, whose result set the client reads.
+    fn run_command(&mut self, sql: &str) -> Result<StmtOutput, DriverError> {
         // `conn` installs the session's query cancellation for
         // the whole command, so a kill or `max_execution_time` interrupts it.
         let _query_cancellation = QuerySession::query_cancellation(&self.session)
             .map(|active| self.cancellation.install(active));
-        let stmt = match QuerySession::parse_statement(&mut self.session, sql) {
-            Ok(stmt) => stmt,
-            Err(error) => {
-                QuerySession::record_parse_failure(&mut self.session, &error);
-                return Err(DriverError::from(error));
-            }
-        };
+        self.output_names.clear();
+        let statements = self.session.parse_command(sql)?;
+        if statements.len() > 1 {
+            self.session.check_multi_statement_mode(false)?;
+        }
+        let mut output = StmtOutput::Affected(0);
+        for (text, stmt) in &statements {
+            self.session.begin_parsed_statement(text, stmt)?;
+            output = self.run_statement(text, stmt)?;
+        }
+        Ok(output)
+    }
+
+    fn last_result_output_names(&self) -> Vec<tidb_datatype::FieldNameMetadata> {
+        self.output_names.clone()
+    }
+}
+
+impl UnistoreSession {
+    fn run_statement(&mut self, sql: &str, stmt: &tidb_ast::Stmt) -> Result<StmtOutput, DriverError> {
         // One `ExecuteStmt`, as the connection runs it. The rows a client
         // reads are the server's result-set packets, so the comparison reads
         // exactly those: the connection's own writer frames the result and it
@@ -94,7 +95,7 @@ impl ReplaySession for UnistoreSession {
         let result_encoder = tidb_format_textrow::result_encoder::ResultEncoder::new(
             QuerySession::result_charset(&self.session).as_ref(),
         );
-        let response = match QuerySession::execute_stmt(&mut self.session, sql, &stmt)
+        let response = match QuerySession::execute_stmt(&mut self.session, sql, stmt)
             .map_err(DriverError::from)?
         {
             Some(mut result) => {
@@ -136,10 +137,6 @@ impl ReplaySession for UnistoreSession {
             self.output_names = session.last_result_output_names().0.to_vec();
         }
         decode_text_result_set(&response)
-    }
-
-    fn last_result_output_names(&self) -> Vec<tidb_datatype::FieldNameMetadata> {
-        self.output_names.clone()
     }
 }
 
@@ -330,12 +327,12 @@ impl UnistoreConnections {
         }
         for setup in MYSQL_TESTER_CONNECTION_SETUP {
             session
-                .run_with_columns(setup)
+                .run_command(setup)
                 .map_err(|error| format!("connection setup `{setup}`: {error:?}"))?;
         }
         if let Some(database) = database {
             session
-                .run_with_columns(&format!("use `{database}`"))
+                .run_command(&format!("use `{database}`"))
                 .map_err(|error| format!("use `{database}`: {error:?}"))?;
         }
         Ok(session)
@@ -410,17 +407,17 @@ impl ReplayBackend for UnistoreConnections {
                 .map(str::trim)
                 .filter(|statement| !statement.is_empty())
             {
-                init.run_with_columns(statement)
+                init.run_command(statement)
                     .map_err(|error| format!("init.sql `{statement}`: {error:?}"))?;
             }
         }
         let database = topic_database(topic);
         let mut session = pool.open_root(None)?;
         session
-            .run_with_columns(&format!("create database if not exists `{database}`"))
+            .run_command(&format!("create database if not exists `{database}`"))
             .map_err(|error| format!("create topic database `{database}`: {error:?}"))?;
         session
-            .run_with_columns(&format!("use `{database}`"))
+            .run_command(&format!("use `{database}`"))
             .map_err(|error| format!("use topic database `{database}`: {error:?}"))?;
         pool.sessions.insert(DEFAULT_CONNECTION.to_owned(), session);
         Ok(pool)

@@ -37,17 +37,19 @@ use tidb_context::SqlWarn;
 /// through `StmtCtx.AppendWarning` / `AppendError` / `AppendNote`.
 use tidb_context::WarningLevel;
 
-/// Go `handleQuery`'s `parserWarns`: the parser's warnings of a
-/// multi-statement text, which its last statement's context gets
-/// (`handleStmt` appends them for `lastStmt` only).
+/// Go `handleQuery`'s `parserWarns`: the parser's warnings of a COM_QUERY
+/// text, which its last statement's context gets (`handleStmt` appends them
+/// for `lastStmt` only).
 #[derive(Debug, Default)]
 pub(crate) struct MultiStatements {
-    /// The 8130 warning of `tidb_multi_statement_mode` is owed.
-    pub(crate) mode_warning: bool,
     /// How many statements of the text are still to start.
     pub(crate) left: usize,
-    /// The parser warnings of the statements that have started.
+    /// The parser's warnings of the whole text, then 8130 when
+    /// `tidb_multi_statement_mode` warns.
     pub(crate) parse_warnings: Vec<SqlWarn>,
+    /// Go `SessionVars.DurationParse`: the one parse all the text's
+    /// statements report.
+    parse_duration: std::time::Duration,
 }
 
 /// Whether the statement reports the warning buffer, and so must be handed the
@@ -288,12 +290,102 @@ impl Session {
     /// [`Self::parse_at_statement_boundary`] for a statement that exists as a
     /// tree (Go `ExecuteStmt` of a built node); `sql` is its text.
     pub fn reset_context_of_parsed_stmt(&mut self, sql: &str, stmt: &Stmt) -> Result<(), DriverError> {
+        self.open_parsed_statement(sql, stmt, std::time::Duration::ZERO)
+    }
+
+    fn open_parsed_statement(&mut self, sql: &str, stmt: &Stmt, parse_duration: std::time::Duration) -> Result<(), DriverError> {
         let previous = self.open_statement_boundary()?;
-        self.record_observation_parse(sql, std::time::Duration::ZERO);
+        self.record_observation_parse(sql, parse_duration);
         self.observe_statement_node(stmt, false);
         self.reset_text_prepared_params(stmt);
         self.install_statement_warning_state(stmt, previous);
         Ok(())
+    }
+
+    /// Go `session.Parse` of one COM_QUERY text: its statements, each with
+    /// its own source text (Go `OriginalText`), parsed ONCE under the settings
+    /// the text arrived with. A text of whitespace, comments or bare
+    /// semicolons holds none. [`Self::begin_parsed_statement`] starts each.
+    ///
+    /// # Errors
+    ///
+    /// The text does not parse; the error is in the warning buffer (Go
+    /// `StmtCtx.AppendError`).
+    pub fn parse_command<'a>(&mut self, sql: &'a str) -> Result<Vec<(Cow<'a, str>, Stmt)>, DriverError> {
+        Self::check_sql_regexp_dump_trigger(sql);
+        // Go `handleQuery` clears `InMultiStmts` for every COM_QUERY and sets
+        // it for a text of several statements.
+        self.vars.in_multi_stmts = false;
+        self.finish_multi_statements();
+        // Go `Parse`: "Load the session variables to the context. This is
+        // necessary for the parser to get the current sql_mode."
+        self.load_common_global_variables_if_needed()?;
+        let config = self.vars.build_parser_config();
+        let parse_started = std::time::Instant::now();
+        let (statements, diagnostics) =
+            match tidb_parser::parse_multi_with_sql_mode_config_and_warnings(sql, self.scanner_sql_mode(), config) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    let error = tidb_executor::stmt_ctx_build::syntax_error(error, sql);
+                    self.log_parse_failure(sql, &error);
+                    self.open_statement_boundary()?;
+                    self.record_parse_failure(&error);
+                    return Err(error);
+                }
+            };
+        let parse_duration = parse_started.elapsed();
+        tidb_metrics::session::observe_parse_duration(parse_duration.as_secs_f64(), self.vars.restricted_sql);
+        // Go `sessVars.InMultiStmts = len(stmts) > 1`, before the capability
+        // check: a refused multi-statement text is one too.
+        self.vars.in_multi_stmts = statements.len() > 1;
+        let mut parse_warnings: Vec<SqlWarn> = diagnostics.into_iter().map(parser_warning).collect();
+        let left = statements.len();
+        let statements = statements
+            .into_iter()
+            .map(|mut stmt| {
+                let text = if left == 1 {
+                    Cow::Borrowed(sql)
+                } else {
+                    Cow::Owned(tidb_parser::carry_client_sql(stmt.original_text(), config.charset_client).into_owned())
+                };
+                parse_warnings.extend(decimal_literal_warnings(&text, &mut stmt).into_iter().map(decimal_warning));
+                (text, stmt)
+            })
+            .collect();
+        self.multi_statements = MultiStatements { left, parse_warnings, parse_duration };
+        Ok(statements)
+    }
+
+    /// Starts the next statement of [`Self::parse_command`]'s text (Go
+    /// `ExecuteStmt`'s `ResetContextOfStmt`; `handleStmt` appends the parser's
+    /// warnings to the last statement only).
+    ///
+    /// # Errors
+    ///
+    /// The global variables cannot be read.
+    pub fn begin_parsed_statement(&mut self, sql: &str, stmt: &Stmt) -> Result<(), DriverError> {
+        self.open_parsed_statement(sql, stmt, self.multi_statements.parse_duration)?;
+        self.multi_statements.left = self.multi_statements.left.saturating_sub(1);
+        let parsed = if self.multi_statements.left == 0 {
+            std::mem::take(&mut self.multi_statements.parse_warnings)
+        } else {
+            Vec::new()
+        };
+        self.append_parse_warnings(parsed);
+        Ok(())
+    }
+
+    /// Go's connection appends the parser's warnings after the statement
+    /// has run (`handleStmt`); they are recorded here and moved behind the
+    /// execution's own warnings when the statement completes.
+    fn append_parse_warnings(&mut self, parsed: impl IntoIterator<Item = SqlWarn>) {
+        let start = self.warnings.len();
+        for warning in parsed {
+            self.append_sql_warning(warning);
+        }
+        let parsed = self.warnings[start..].to_vec();
+        self.statement_parse_warnings.clone_from(&parsed);
+        self.parse_warnings = (!parsed.is_empty()).then_some((start, parsed));
     }
 
     /// Go `session.Parse` of one statement, after loading the common global
@@ -327,60 +419,11 @@ impl Session {
         // context reset: the `[parser:8061]`-prefixed hint refusals decode
         // into their class code with the remainder as the message (oracle:
         // `SELECT /*+ WRONG_HINT_SYNTAX(xyz) */ ...` warns 8061).
-        let parse_warnings_start = self.warnings.len();
-        for diagnostic in parse_warnings {
-            // A class-less diagnostic is Go's hint refusal (8061).
-            let proto = diagnostic
-                .terror
-                .unwrap_or(&tidb_parser::parser_errors::ERR_WARN_OPTIMIZER_HINT_PARSE_ERROR);
-            self.append_sql_warning(SqlWarn::of(
-                crate::WarningLevel::Warning,
-                proto,
-                diagnostic.body(),
-            ));
-        }
-        for message in decimal_literal_warnings(sql, &mut stmt) {
-            // Go lexer `toDecimal`: the parser's `types.ErrTruncatedWrongValue`.
-            self.append_sql_warning(SqlWarn::of(
-                crate::WarningLevel::Warning,
-                &tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE,
-                message,
-            ));
-        }
-        if self.multi_statements.left > 0 {
-            self.defer_multi_statement_parse_warnings(parse_warnings_start);
-        }
-        // Go's connection appends the parser's warnings after the statement
-        // has run (`handleStmt`); they are recorded here and moved behind the
-        // execution's own warnings when the statement completes.
-        let parsed = self.warnings[parse_warnings_start.min(self.warnings.len())..].to_vec();
-        self.statement_parse_warnings.clone_from(&parsed);
-        self.parse_warnings = (!parsed.is_empty()).then_some((parse_warnings_start, parsed));
+        let decimals = decimal_literal_warnings(sql, &mut stmt);
+        self.append_parse_warnings(
+            parse_warnings.into_iter().map(parser_warning).chain(decimals.into_iter().map(decimal_warning)),
+        );
         Ok(stmt)
-    }
-
-    /// Go `clientConn.handleQuery` parses a multi-statement text once, and
-    /// `handleStmt` appends its `parserWarns` -- the parser warnings of every
-    /// statement, then 8130 when `tidb_multi_statement_mode` warns -- to the
-    /// last statement only. The parser warnings of the statement that starts
-    /// here begin at `start`.
-    fn defer_multi_statement_parse_warnings(&mut self, start: usize) {
-        self.multi_statements.left -= 1;
-        let parsed = self.warnings.split_off(start.min(self.warnings.len()));
-        self.multi_statements.parse_warnings.extend(parsed);
-        if self.multi_statements.left > 0 {
-            return;
-        }
-        self.warnings.append(&mut self.multi_statements.parse_warnings);
-        if std::mem::take(&mut self.multi_statements.mode_warning) {
-            self.append_warning(
-                WarningLevel::Warning,
-                8130,
-                "client has multi-statement capability disabled. Run SET GLOBAL \
-                 tidb_multi_statement_mode='ON' after you understand the security risk"
-                    .to_owned(),
-            );
-        }
     }
 
     /// Go `clientConn.handleQuery` re-running a statement that failed before
@@ -765,6 +808,24 @@ impl Session {
         // cannot lose a count that was actually retained.
         u16::try_from(self.warnings.len()).unwrap_or(u16::MAX)
     }
+}
+
+/// Go `util.SyntaxWarn` of one parser warning.
+fn parser_warning(diagnostic: tidb_parser::HintDiagnostic) -> SqlWarn {
+    // A class-less diagnostic is Go's hint refusal (8061).
+    let proto = diagnostic
+        .terror
+        .unwrap_or(&tidb_parser::parser_errors::ERR_WARN_OPTIMIZER_HINT_PARSE_ERROR);
+    SqlWarn::of(WarningLevel::Warning, proto, diagnostic.body())
+}
+
+/// Go lexer `toDecimal`: the parser's `types.ErrTruncatedWrongValue`.
+fn decimal_warning(message: String) -> SqlWarn {
+    SqlWarn::of(
+        WarningLevel::Warning,
+        &tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE,
+        message,
+    )
 }
 
 /// Go lexer `toDecimal` (`lexer_helpers.go`): a decimal literal whose

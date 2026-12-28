@@ -861,14 +861,9 @@ fn a_multi_statement_query_hits_the_non_prepared_cache() {
     session.run("update t2 set a=2 where a<12").unwrap();
     assert_eq!(hit(&mut session), "1");
     for _ in 0..2 {
-        for statement in session
-            .split_statements(
-                "update t2 set a=1 where a<10; update t2 set a=2 where a<12;",
-                true,
-            )
-            .unwrap()
-        {
-            session.run(&statement).unwrap();
+        for (sql, stmt) in session.parse_command("update t2 set a=1 where a<10; update t2 set a=2 where a<12;").unwrap() {
+            session.begin_parsed_statement(&sql, &stmt).unwrap();
+            session.run_with_columns_parsed(stmt, &sql).unwrap();
         }
     }
     assert_eq!(hit(&mut session), "1");

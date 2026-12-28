@@ -220,21 +220,27 @@ pub trait QuerySession {
     /// chunks from its allocator (`writeChunks`' `rs.NewChunk(alloc)`).
     fn attach_client_conn_writer(&mut self) {}
 
-    /// Splits one COM_QUERY text into the statements the connection runs in
-    /// order — Go `handleQuery` parses the whole text and loops the result
-    /// (`conn.go:1861`). More than one statement is admitted by the client's
-    /// `CLIENT_MULTI_STATEMENTS` bit, else by the session's
-    /// `@@tidb_multi_statement_mode`. Sessions without a parser keep the
-    /// default: the text is one statement, exactly as before.
-    fn split_statements(
-        &mut self,
-        sql: &str,
-        _client_multi_statements: bool,
-    ) -> Result<Vec<String>, MysqlError> {
-        Ok(vec![sql.to_owned()])
+    /// Go `QueryCtx.Parse` of one COM_QUERY text: its statements, each with
+    /// its source text. A parse error is in the warning buffer. A session
+    /// without a parser of its own holds one statement in every text.
+    fn parse<'a>(&mut self, sql: &'a str) -> Result<Vec<(Cow<'a, str>, Stmt)>, MysqlError> {
+        Ok(vec![(Cow::Borrowed(sql), self.parse_statement(sql)?)])
     }
 
-    /// Go `SessionVars.InMultiStmts` after [`Self::split_statements`]: the
+    /// Go `handleQuery`'s check of a text of several statements: admitted by
+    /// the client's `CLIENT_MULTI_STATEMENTS` bit, else by the session's
+    /// `@@tidb_multi_statement_mode`.
+    fn check_multi_statement_mode(&mut self, _client_multi_statements: bool) -> Result<(), MysqlError> {
+        Ok(())
+    }
+
+    /// Starts the next statement of [`Self::parse`]'s text, before it
+    /// executes (Go `ExecuteStmt`'s `ResetContextOfStmt`).
+    fn begin_parsed_statement(&mut self, _sql: &str, _stmt: &Stmt) -> Result<(), MysqlError> {
+        Ok(())
+    }
+
+    /// Go `SessionVars.InMultiStmts` after [`Self::parse`]: the
     /// COM_QUERY text holds more than one statement.
     fn in_multi_stmts(&self) -> bool {
         false
@@ -242,7 +248,7 @@ pub trait QuerySession {
 
     /// Go `clientConn.prefetchPointPlanKeys` for a multi-statement query's
     /// statements, before the first runs.
-    fn prefetch_point_plan_keys(&mut self, _statements: &[String], _sql: &str) -> Result<(), MysqlError> {
+    fn prefetch_point_plan_keys(&mut self, _statements: &[(Cow<'_, str>, Stmt)], _sql: &str) -> Result<(), MysqlError> {
         Ok(())
     }
 

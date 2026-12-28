@@ -17,17 +17,19 @@
 //! the keys of its point UPDATE and DELETE statements in one batch before
 //! the statements run, which then read them from the snapshot's cache.
 
+use std::borrow::Cow;
+
 use super::*;
 
 impl ClusterServerSession<'_> {
-    /// Go `prefetchPointPlanKeys(ctx, stmts, sqls)` over the query's
-    /// statements, each its own source text.
+    /// Go `prefetchPointPlanKeys(ctx, stmts, sqls)` over the query's parsed
+    /// statements.
     ///
     /// # Errors
     ///
     /// A read of the prefetched keys failed, or the lock wait was
     /// interrupted; any other lock failure is only logged, as Go's.
-    pub fn prefetch_point_plan_keys(&mut self, statements: &[String], sqls: &str) -> Result<(), MysqlError> {
+    pub fn prefetch_point_plan_keys(&mut self, statements: &[(Cow<'_, str>, tidb_ast::Stmt)], sqls: &str) -> Result<(), MysqlError> {
         self.session.prefetched_point_plans.clear();
         let Some(transaction) = self.node.txn.explicit() else {
             return Ok(());
@@ -52,27 +54,24 @@ impl ClusterServerSession<'_> {
         let mut idx_keys = Vec::new();
         let mut row_keys = Vec::new();
         let mut point_plans: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>> = Vec::with_capacity(statements.len());
-        for sql in statements {
-            let Ok(stmt) = self.session.parse(sql) else {
-                return Ok(());
-            };
+        for (_, stmt) in statements {
             // A `use db` statement changes which schema the later ones
             // resolve against.
-            if matches!(&stmt, tidb_ast::Stmt::Session(session) if matches!(session.as_ref(), tidb_ast::SessionStmt::Use(_)))
+            if matches!(stmt, tidb_ast::Stmt::Session(session) if matches!(session.as_ref(), tidb_ast::SessionStmt::Use(_)))
             {
                 return Ok(());
             }
             // Go `TryFastPlan` (ff28966df4) refuses a table not in
             // `TableModeNormal`; its guard reads this mode.
-            let Ok(protected) = self.session.protected_table_mode(&stmt) else {
+            let Ok(protected) = self.session.protected_table_mode(stmt) else {
                 return Ok(());
             };
-            let ctx = self.session.statement_context_for_stmt(&stmt, true).with_protected_table_mode(protected);
+            let ctx = self.session.statement_context_for_stmt(stmt, true).with_protected_table_mode(protected);
             let current_db = self.session.vars.current_db.clone();
             let (point_plan, keys) = self
                 .session
                 .with_planning_catalog(|catalog| {
-                    tidb_executor::driver::prefetch_point_plan_keys(&stmt, catalog, &current_db, &ctx)
+                    tidb_executor::driver::prefetch_point_plan_keys(stmt, catalog, &current_db, &ctx)
                 })
                 .map_err(MysqlError::from)?;
             point_plans.push(std::sync::Arc::new(point_plan));

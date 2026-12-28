@@ -242,6 +242,16 @@ pub enum StmtResult {
     Done(bool),
 }
 
+impl From<StmtOutput> for StmtResult {
+    fn from(output: StmtOutput) -> Self {
+        match output {
+            StmtOutput::Rows { rows, .. } => Self::Rows(rows),
+            StmtOutput::Affected(count) => Self::Affected(count),
+            StmtOutput::Done(created) => Self::Done(created),
+        }
+    }
+}
+
 use tidb_executor::StmtOutput;
 use tidb_ddl::ddl_history::DdlJobHistoryStore;
 use tidb_kv::lock_waits::DataLockWaitsProvider;
@@ -2849,81 +2859,34 @@ impl Session {
         self.node_conn().run_parsed_statement_output(sql, stmt)
     }
 
-    /// Runs one SQL statement (Go `session.ExecuteStmt`): parses, dispatches by
-    /// statement kind, and executes over the session catalog.
-    /// Go `handleQuery`'s multi-statement admission (`conn.go:1861-1904`).
+    /// Go `handleQuery`'s check of a text holding more than one statement: the
+    /// client's `CLIENT_MULTI_STATEMENTS` admits it; without the capability
+    /// `@@tidb_multi_statement_mode` decides. `OFF` (the default) refuses with
+    /// 8130, `ON` admits, and `WARN` admits with 8130 as the last of the
+    /// parser's warnings.
     ///
-    /// The COM_QUERY text parses as a WHOLE, and a text holding more than one
-    /// statement is admitted by the client's `CLIENT_MULTI_STATEMENTS`
-    /// capability; without it, `@@tidb_multi_statement_mode` decides — `OFF`
-    /// (the default) refuses with server error 8130, `ON` admits, and any
-    /// other value is Go's `default:` arm, admitting with warning 8130. Each
-    /// admitted statement's own source text — the parser records it,
-    /// delimiter included — is returned for the caller to run in order.
+    /// # Errors
     ///
-    /// A parse failure is NOT reported here: the text is handed back whole,
-    /// so the ordinary single-statement path parses it again and its error
-    /// carries the session's full diagnostic shape.
-    pub fn split_statements(
-        &mut self,
-        sql: &str,
-        client_multi_statements: bool,
-    ) -> Result<Vec<String>, DriverError> {
+    /// The mode is `OFF`.
+    pub fn check_multi_statement_mode(&mut self, client_multi_statements: bool) -> Result<(), DriverError> {
         const DISABLED: &str = "client has multi-statement capability disabled. Run SET \
                                 GLOBAL tidb_multi_statement_mode='ON' after you understand \
                                 the security risk";
-        // Go `handleQuery` clears `InMultiStmts` for every COM_QUERY and sets
-        // it once a multi-statement text is admitted.
-        self.vars.in_multi_stmts = false;
-        self.finish_multi_statements();
-        // Go parses this text ONCE; the admission parse below is this tier's
-        // second pass over every COM_QUERY. A text that provably holds exactly
-        // one statement needs no admission answer from a parser -- the
-        // single-statement arm returns it whole either way (parse success AND
-        // parse failure both land on `vec![sql.to_owned()]`) -- so the scan
-        // below skips that second pass entirely, sql_mode read included.
-        if tidb_parser::is_sole_statement(sql) {
-            return Ok(vec![sql.to_owned()]);
+        if client_multi_statements {
+            return Ok(());
         }
-        let mode = self.scanner_sql_mode();
-        let Ok(statements) = tidb_parser::parse_multi_with_sql_mode_and_config(
-            sql,
-            mode,
-            self.vars.build_parser_config(),
-        ) else {
-            return Ok(vec![sql.to_owned()]);
-        };
-        // Go `conn.go:1874`: a text that parses to ZERO statements — all
-        // whitespace, comments, or bare semicolons — is answered with a plain
-        // OK packet, never a syntax error. The empty list is that answer.
-        if statements.is_empty() {
-            return Ok(Vec::new());
-        }
-        let client = self.vars.build_parser_config().charset_client;
-        if statements.len() == 1 {
-            return Ok(vec![sql.to_owned()]);
-        }
-        // Go `sessVars.InMultiStmts = len(stmts) > 1`, before the
-        // capability check: a refused multi-statement text is one too.
-        self.vars.in_multi_stmts = true;
-        if !client_multi_statements {
-            match self.vars().multi_statement_mode() {
-                0 => {
-                    return Err(DriverError::from((&tidb_server_err::ERR_MULTI_STATEMENT_DISABLED).gen_with_stack(DISABLED.to_owned())))
-                }
-                1 => {}
-                _ => self.multi_statements.mode_warning = true,
+        match self.vars.multi_statement_mode() {
+            0 => Err(DriverError::from(tidb_server_err::ERR_MULTI_STATEMENT_DISABLED.gen_with_stack(DISABLED.to_owned()))),
+            1 => Ok(()),
+            _ => {
+                self.multi_statements.parse_warnings.push(SqlWarn::of(
+                    WarningLevel::Warning,
+                    &tidb_server_err::ERR_MULTI_STATEMENT_DISABLED,
+                    DISABLED.to_owned(),
+                ));
+                Ok(())
             }
         }
-        self.multi_statements.left = statements.len();
-        // Each statement's exact source bytes (Go `OriginalText`), carried as
-        // the whole text was for the parse each one gets again.
-        Ok(statements
-            .iter()
-            .map(|statement| {
-                tidb_parser::carry_client_sql(statement.original_text(), client).into_owned()
-            })
-            .collect())
     }
 
     /// The end of a multi-statement COM_QUERY, complete or aborted: Go's
@@ -2961,11 +2924,7 @@ impl Session {
     pub fn run(&mut self, sql: &str) -> Result<StmtResult, DriverError> {
         #[cfg(any(test, feature = "testkit"))]
         testkit::commits_land_before_analyze(self, sql);
-        Ok(match self.run_with_columns(sql)? {
-            StmtOutput::Rows { rows, .. } => StmtResult::Rows(rows),
-            StmtOutput::Affected(count) => StmtResult::Affected(count),
-            StmtOutput::Done(created) => StmtResult::Done(created),
-        })
+        self.run_with_columns(sql).map(StmtResult::from)
     }
 
     /// Go `GetTxnWriteThroughputSLI`: returns the session's transaction-wide

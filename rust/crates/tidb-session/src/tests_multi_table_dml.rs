@@ -1184,130 +1184,100 @@ fn a_syntax_error_carries_gos_sentence_and_position() {
 /// the raw text into the single-statement parse (whose 1064 a live probe
 /// caught on `-- just a comment`).
 #[test]
-fn comment_only_text_splits_to_zero_statements() {
+fn comment_only_text_holds_no_statement() {
     let mut session = Session::new();
     for sql in ["-- just a comment", "  ", ";;", "/* block */", "# hash"] {
-        assert_eq!(
-            session.split_statements(sql, false).unwrap(),
-            Vec::<String>::new(),
-            "{sql:?}"
-        );
+        assert!(session.parse_command(sql).unwrap().is_empty(), "{sql:?}");
     }
     // A real statement wrapped in comments still runs.
-    assert_eq!(
-        session
-            .split_statements("/* lead */ SELECT 1 -- trail", false)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(session.parse_command("/* lead */ SELECT 1 -- trail").unwrap().len(), 1);
 }
 
-/// Go `handleQuery`'s multi-statement admission (`conn.go:1861-1904`) and
-/// the deferred parser warning (`conn.go:2262`).
+/// Go `handleQuery` parses `sql` once and runs its statements in order: the
+/// warning codes each leaves.
+fn handle_query(session: &mut Session, sql: &str) -> Vec<Vec<u16>> {
+    let statements = session.parse_command(sql).unwrap();
+    session.check_multi_statement_mode(false).unwrap();
+    statements
+        .into_iter()
+        .map(|(sql, stmt)| {
+            session.begin_parsed_statement(&sql, &stmt).unwrap();
+            session.run_with_columns_parsed(stmt, &sql).unwrap();
+            warnings_of(session).iter().map(|warning| warning.0).collect()
+        })
+        .collect()
+}
+
+/// Go `handleQuery`'s check of a text of several statements and the deferred
+/// parser warnings (`handleStmt`'s `lastStmt`).
 #[test]
 fn multi_statement_admission_follows_capability_then_sysvar() {
     let mut session = Session::new();
-
-    // One statement never consults the gate, capability or not.
-    assert_eq!(
-        session.split_statements("SELECT 1", false).unwrap(),
-        vec!["SELECT 1".to_owned()]
-    );
-
-    // The client capability admits without touching the sysvar.
-    let split = session
-        .split_statements("SELECT 1; SELECT 2", true)
-        .unwrap();
-    assert_eq!(split, vec!["SELECT 1;".to_owned(), "SELECT 2".to_owned()]);
+    let texts = |session: &mut Session, sql: &str| -> Vec<String> {
+        session.parse_command(sql).unwrap().into_iter().map(|(text, _)| text.into_owned()).collect()
+    };
+    assert_eq!(texts(&mut session, "SELECT 1"), ["SELECT 1"]);
+    assert_eq!(texts(&mut session, "SELECT 1; SELECT 2"), ["SELECT 1;", "SELECT 2"]);
 
     // Executable comments (`/*!...*/`, `/*T!...*/`) emit live statements, so
-    // a dumpling/mysqldump schema batch starting with one must be split into
-    // two statements rather than misclassified as a sole statement.
-    let split = session
-        .split_statements("/*!40101 SET NAMES binary*/; CREATE TABLE t (a INT);", true)
-        .unwrap();
+    // a dumpling/mysqldump schema batch starting with one holds two
+    // statements rather than a sole one.
+    let split = texts(&mut session, "/*!40101 SET NAMES binary*/; CREATE TABLE t (a INT);");
     assert_eq!(split.len(), 2);
     assert!(split[0].contains("SET NAMES binary"), "{split:?}");
     assert!(split[1].contains("CREATE TABLE t"), "{split:?}");
 
-    // Without it, the sysvar's default (OFF) refuses with Go's 8130.
-    let error = session
-        .split_statements("SELECT 1; SELECT 2", false)
-        .unwrap_err()
-        .to_mysql_error();
+    // The client capability admits without touching the sysvar, whose default
+    // (OFF) refuses with Go's 8130.
+    session.check_multi_statement_mode(true).unwrap();
+    let error = session.check_multi_statement_mode(false).unwrap_err().to_mysql_error();
     assert_eq!(error.code, 8130);
-    assert!(
-        error
-            .message
-            .starts_with("client has multi-statement capability disabled"),
-        "{}",
-        error.message
-    );
+    assert!(error.message.starts_with("client has multi-statement capability disabled"), "{}", error.message);
 
     // ON admits silently.
-    session
-        .run("SET SESSION tidb_multi_statement_mode='ON'")
-        .unwrap();
-    assert_eq!(
-        session
-            .split_statements("SELECT 1; SELECT 2", false)
-            .unwrap()
-            .len(),
-        2
-    );
+    session.run("SET SESSION tidb_multi_statement_mode='ON'").unwrap();
+    assert_eq!(handle_query(&mut session, "SELECT 1; SELECT 2"), [[0; 0], []]);
 
     // WARN admits and the warning belongs to the LAST statement (Go appends
     // parserWarns to the last StmtCtx, before its result is written).
-    session
-        .run("SET SESSION tidb_multi_statement_mode='WARN'")
-        .unwrap();
-    assert_eq!(
-        session
-            .split_statements("SELECT 1; SELECT 2", false)
-            .unwrap()
-            .len(),
-        2
-    );
-    session.run("SELECT 1").unwrap();
-    assert_eq!(session.warnings().len(), 0, "not the last statement");
-    session.run("SELECT 2").unwrap();
-    let warnings = warnings_of(&session);
-    assert_eq!(warnings.len(), 1);
-    assert_eq!(warnings[0].0, 8130);
-
+    session.run("SET SESSION tidb_multi_statement_mode='WARN'").unwrap();
+    assert_eq!(handle_query(&mut session, "SELECT 1; SELECT 2"), [vec![], vec![8130]]);
     // Nothing is left for the next statement.
     session.run("SELECT 3").unwrap();
     assert_eq!(session.warnings().len(), 0);
 
     // The parser warnings of an earlier statement move to the last one too,
     // before 8130.
-    session
-        .split_statements("SELECT /*+ nosuch(1) */ 1; SELECT 2", false)
-        .unwrap();
-    session.run("SELECT /*+ nosuch(1) */ 1").unwrap();
-    assert_eq!(session.warnings().len(), 0, "the hint's warning waits");
-    session.run("SELECT 2").unwrap();
-    let warnings = warnings_of(&session);
-    assert_eq!(warnings.iter().map(|warning| warning.0).collect::<Vec<_>>(), [8061, 8130]);
+    assert_eq!(handle_query(&mut session, "SELECT /*+ nosuch(1) */ 1; SELECT 2"), [vec![], vec![8061, 8130]]);
 
     // An aborted text drops them.
-    session
-        .split_statements("SELECT /*+ nosuch(1) */ 1; SELECT 2", false)
-        .unwrap();
-    session.run("SELECT /*+ nosuch(1) */ 1").unwrap();
+    let statements = session.parse_command("SELECT /*+ nosuch(1) */ 1; SELECT 2").unwrap();
+    session.begin_parsed_statement(&statements[0].0, &statements[0].1).unwrap();
     session.finish_multi_statements();
     session.run("SELECT 2").unwrap();
     assert_eq!(session.warnings().len(), 0);
 
-    // A text that does not parse is handed back WHOLE, so the ordinary
-    // path's own diagnostic reports it.
-    assert_eq!(
-        session
-            .split_statements("SELEC 1; SELECT 2", false)
-            .unwrap(),
-        vec!["SELEC 1; SELECT 2".to_owned()]
-    );
+    // A text that does not parse fails whole, its error in the warnings.
+    let error = session.parse_command("SELECT 1; SELEC 2").unwrap_err().to_mysql_error();
+    assert_eq!(error.code, 1064);
+    assert_eq!(warnings_of(&session)[0].0, 1064);
+}
+
+/// Go `handleQuery` parses the whole text before its first statement runs: a
+/// `sql_mode` one statement sets does not change how the later ones read.
+#[test]
+fn a_multi_statement_text_is_parsed_once_under_its_first_sql_mode() {
+    let mut session = Session::new();
+    session.run("SET SESSION tidb_multi_statement_mode='ON'").unwrap();
+    let statements = session.parse_command("SET sql_mode='ANSI_QUOTES'; SELECT \"a\"").unwrap();
+    let mut last = None;
+    for (sql, stmt) in statements {
+        session.begin_parsed_statement(&sql, &stmt).unwrap();
+        last = Some(session.run_with_columns_parsed(stmt, &sql));
+    }
+    assert_eq!(row_text(last.unwrap().map(crate::StmtResult::from)), [["a"]]);
+    // The next text is read under the new mode: `"a"` is a column.
+    assert_eq!(session.run("SELECT \"a\"").unwrap_err().to_mysql_error().code, 1054);
 }
 
 fn explain_ops(session: &mut Session, sql: &str) -> Vec<String> {

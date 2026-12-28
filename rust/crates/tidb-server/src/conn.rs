@@ -3103,8 +3103,12 @@ impl<S: QuerySession> CommandDispatchState<'_, S> {
                     // response but the LAST carries SERVER_MORE_RESULTS_EXISTS
                     // (`conn.go:2269`); an execution error aborts the remainder,
                     // as Go's loop returns on error.
-                    let statements = engine
-                        .split_statements(sql, capabilities & CLIENT_MULTI_STATEMENTS != 0);
+                    let statements = engine.parse(sql).and_then(|statements| {
+                        if statements.len() > 1 {
+                            engine.check_multi_statement_mode(capabilities & CLIENT_MULTI_STATEMENTS != 0)?;
+                        }
+                        Ok(statements)
+                    });
                     // Go `addQueryMetrics`: a multi-statement COM_QUERY (even
                     // one the capability check refuses) is one `MultiStmt`
                     // command.
@@ -3153,13 +3157,12 @@ impl<S: QuerySession> CommandDispatchState<'_, S> {
                         let prefetched = engine.prefetch_point_plan_keys(&statements, sql);
                         drop(connection_alive_guard);
                         if let Err(error) = prefetched {
-                            for statement in &statements {
-                                let node = engine.parse_statement(statement).ok();
+                            for (statement, node) in &statements {
                                 *pending_extension = None;
                                 engine.on_extension_stmt_end(
                                     false,
                                     statement,
-                                    node.as_ref(),
+                                    Some(node),
                                     None,
                                     Some(&error.error_string()),
                                 );
@@ -3176,11 +3179,11 @@ impl<S: QuerySession> CommandDispatchState<'_, S> {
                     // One COM_QUERY, one packet numbering: the chained results
                     // CONTINUE the sequence rather than restarting at 1.
                     let mut sequence: u8 = 1;
-                    'statements: for (statement_index, sql) in statements.iter().enumerate() {
+                    'statements: for (statement_index, (sql, stmt)) in statements.iter().enumerate() {
                         // Go `conn.go:1936`: the statement's prefetched point
                         // plan, so it is not built again.
                         engine.set_point_plan_value(Some(statement_index));
-                        let sql = sql.as_str();
+                        let sql: &str = sql;
                         let more_results = statement_index < last_index;
                         let stamp = |status: WireStatus| {
                             if more_results {
@@ -3189,41 +3192,23 @@ impl<S: QuerySession> CommandDispatchState<'_, S> {
                                 status
                             }
                         };
-                        // Go `handleQuery` parses the command ONCE and hands each
-                        // node to `handleStmt`; every door below takes that node
-                        // and none parses the text again.
-                        let stmt = match engine.parse_statement(sql) {
-                            Ok(stmt) => stmt,
-                            Err(error) => {
-                                // go session.go:1955-1968's parse-failure
-                                // half: fresh warning context + the error row
-                                // (see the session's own record_parse_failure).
-                                engine.record_parse_failure(&error);
-                                *pending_extension = None;
-                                engine.on_extension_stmt_end(
-                                    false,
-                                    sql,
-                                    None,
-                                    None,
-                                    Some(&error.error_string()),
-                                );
-                                write_query_error_at(output, sequence, &error, protocol_41)?;
-                                break;
-                            }
-                        };
+                        if let Err(error) = engine.begin_parsed_statement(sql, stmt) {
+                            write_query_error_at(output, sequence, &error, protocol_41)?;
+                            break;
+                        }
                         if statements.len() == 1 {
-                            command_metrics.query_sql_type = query_sql_type(engine, &stmt);
+                            command_metrics.query_sql_type = query_sql_type(engine, stmt);
                         }
                         if events.extensions.has_stmt_event_listeners() {
                             *pending_extension = Some((sql.to_owned(), Some(stmt.clone()), None));
                         }
-                        if let Err(error) = prepared.session_states_handler(engine, &stmt) {
+                        if let Err(error) = prepared.session_states_handler(engine, stmt) {
                             engine.record_parse_failure(&error);
                             *pending_extension = None;
                             engine.on_extension_stmt_end(
                                 true,
                                 sql,
-                                Some(&stmt),
+                                Some(stmt),
                                 None,
                                 Some(&error.error_string()),
                             );
@@ -3236,7 +3221,7 @@ impl<S: QuerySession> CommandDispatchState<'_, S> {
                         // Go `handleStmt`: the statement runs with the connection's
                         // liveness probe on its SQL killer, cleared when it ends.
                         let _connection_alive = engine
-                            .should_install_connection_alive(&stmt)
+                            .should_install_connection_alive(stmt)
                             .then(|| set_sql_killer_connection_alive(engine, &connection_alive))
                             .flatten();
                         // Go `handleStmt`: one `ExecuteStmt`. A result set is
@@ -3252,7 +3237,7 @@ impl<S: QuerySession> CommandDispatchState<'_, S> {
                         // client file stream even when it fails, so no
                         // attempt of it is repeated (`stmtRetryUnsafe`).
                         let execute_retry_safe = !matches!(
-                            &stmt,
+                            stmt,
                             Stmt::Dml(dml) if matches!(&**dml, DmlStmt::LoadData(load) if load.local)
                         );
                         let attempt_sequence = sequence;
@@ -3266,7 +3251,7 @@ impl<S: QuerySession> CommandDispatchState<'_, S> {
                                         .gen_with_stack_by_args(&[]),
                                 ))
                             } else {
-                                engine.execute_stmt(sql, &stmt)
+                                engine.execute_stmt(sql, stmt)
                             };
                             match executed {
                                 Ok(Some(result)) => result,
@@ -3307,7 +3292,7 @@ impl<S: QuerySession> CommandDispatchState<'_, S> {
                                             engine.on_extension_stmt_end(
                                                 true,
                                                 sql,
-                                                Some(&stmt),
+                                                Some(stmt),
                                                 None,
                                                 Some(&error.error_string()),
                                             );
@@ -3336,7 +3321,7 @@ impl<S: QuerySession> CommandDispatchState<'_, S> {
                                                 engine.on_extension_stmt_end(
                                                     true,
                                                     sql,
-                                                    Some(&stmt),
+                                                    Some(stmt),
                                                     None,
                                                     Some(&error.error_string()),
                                                 );
@@ -3363,7 +3348,7 @@ impl<S: QuerySession> CommandDispatchState<'_, S> {
                                                 engine.on_extension_stmt_end(
                                                     true,
                                                     sql,
-                                                    Some(&stmt),
+                                                    Some(stmt),
                                                     None,
                                                     Some(&error.error_string()),
                                                 );
@@ -3388,7 +3373,7 @@ impl<S: QuerySession> CommandDispatchState<'_, S> {
                                         engine.on_extension_stmt_end(
                                             true,
                                             sql,
-                                            Some(&stmt),
+                                            Some(stmt),
                                             None,
                                             None,
                                         );
@@ -3454,7 +3439,7 @@ impl<S: QuerySession> CommandDispatchState<'_, S> {
                                     engine.on_extension_stmt_end(
                                         true,
                                         sql,
-                                        Some(&stmt),
+                                        Some(stmt),
                                         None,
                                         Some(&error.message),
                                     );
@@ -3466,7 +3451,7 @@ impl<S: QuerySession> CommandDispatchState<'_, S> {
                         }
                         end_stmt_retry(engine, &mut was_retrying);
                         *pending_extension = None;
-                        engine.on_extension_stmt_end(true, sql, Some(&stmt), None, None);
+                        engine.on_extension_stmt_end(true, sql, Some(stmt), None, None);
                         record_client_warnings(&*output, &*engine);
                     }
                     engine.set_point_plan_value(None);

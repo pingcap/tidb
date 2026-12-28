@@ -36,25 +36,19 @@ use tidb_executor::StmtOutput;
 /// One connection of a replay backend: what the engine asks of whatever
 /// runs SQL.
 pub trait ReplaySession {
-    /// Splits one COM_QUERY text into its statements, as the server's query
-    /// handler does before running them.
-    ///
-    /// # Errors
-    ///
-    /// The refusal the server answers the whole text with.
-    fn split_statements(
-        &mut self,
-        sql: &str,
-        client_multi_statements: bool,
-    ) -> Result<Vec<String>, DriverError>;
-
-    /// Runs one statement: rows with their column names and types, an
-    /// affected count, or the error the client would read.
+    /// One recorded statement line as mysql-tester sends it: one COM_QUERY,
+    /// whose statements run in order (Go `handleQuery`), stopping at the first
+    /// error. A line such as `truncate t1;truncate t2;` is several statements,
+    /// admitted by the connection's `@@tidb_multi_statement_mode`
+    /// ([`crate::mysql_tester::MYSQL_TESTER_CONNECTION_SETUP`]). The answer is
+    /// the last statement's, the only one that reaches the recorder's result
+    /// block: rows with their column names and types, an affected count, or
+    /// the error the client would read.
     ///
     /// # Errors
     ///
     /// The statement's error, carrying the MySQL code and message.
-    fn run_with_columns(&mut self, sql: &str) -> Result<StmtOutput, DriverError>;
+    fn run_command(&mut self, sql: &str) -> Result<StmtOutput, DriverError>;
 
     /// The last result's column name metadata (Go `ExecStmt.OutputNames`),
     /// empty when the statement returned no result or its plan had none.
@@ -477,28 +471,13 @@ fn compare(
     }
 }
 
-/// One recorded statement line as mysql-tester sends it: one COM_QUERY,
-/// which the server splits and runs statement by statement (Go
-/// `handleQuery`, `conn.go:1861`), stopping at the first error. A line such
-/// as `truncate t1;truncate t2;` is several statements, admitted by the
-/// connection's `@@tidb_multi_statement_mode` ([`crate::mysql_tester::MYSQL_TESTER_CONNECTION_SETUP`]).
-/// Only the last statement's output reaches the recorder's result block.
-fn run_command(session: &mut dyn ReplaySession, sql: &str) -> Result<StmtOutput, DriverError> {
-    let statements = session.split_statements(sql, false)?;
-    let mut output = StmtOutput::Affected(0);
-    for statement in &statements {
-        output = session.run_with_columns(statement)?;
-    }
-    Ok(output)
-}
-
 /// This session's warnings as the recorder renders them, sorted.
 ///
 /// `SHOW WARNINGS` does not consume what it reports and the buffer is reset by
 /// the next statement anyway, so asking here is observationally neutral -- it
 /// is also exactly what mysqltest itself did to produce the recording.
 fn session_warnings(session: &mut dyn ReplaySession) -> Result<Vec<Vec<u8>>, String> {
-    let mut ours = match session.run_with_columns("SHOW WARNINGS") {
+    let mut ours = match session.run_command("SHOW WARNINGS") {
         // `SHOW WARNINGS` answers `Level`, `Code`, `Message` -- and its rows
         // go through the same client rendering every other result set does.
         Ok(StmtOutput::Rows { columns, rows }) => rows
@@ -682,7 +661,7 @@ fn produce(
         // happened here and the next four `select @@global.x` diverged on a
         // value this driver had suppressed rather than on anything the engine
         // does. Run it, discard the outcome, and count the skip.
-        drop(run_command(session, stmt_sql));
+        drop(session.run_command(stmt_sql));
         report.skip(SkipClass::RecorderRewroteOutput(reason));
         return Err(None);
     }
@@ -698,7 +677,7 @@ fn produce(
         // hint-deprecation warning a following `show warnings` reads. Run the
         // default-format spelling for the effects, discard the output.
         Some(PlanStatement::RunAndDiscard { sql, reason }) if !recorded_error => {
-            drop(run_command(session, sql));
+            drop(session.run_command(sql));
             report.skip(SkipClass::PlanFormatNotComparable(reason));
             return Err(None);
         }
@@ -714,7 +693,7 @@ fn produce(
         eprintln!("SQL> {sql}");
     }
     let started = std::time::Instant::now();
-    let outcome = run_command(session, sql);
+    let outcome = session.run_command(sql);
     let output_names = session.last_result_output_names();
     if traced {
         eprintln!("SQL< {}ms", started.elapsed().as_millis());

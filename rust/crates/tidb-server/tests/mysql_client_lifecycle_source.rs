@@ -8,6 +8,7 @@
 use crate::result_rows::{bigint, fill};
 use tidb_chunk::chunk::Chunk;
 use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs;
 use std::net::{TcpListener, TcpStream};
@@ -2778,12 +2779,20 @@ impl QuerySession for LastStatementSession {
         b"Records: 3  Duplicates: 0  Warnings: 0".to_vec()
     }
 
-    /// A text that parses to no statement splits into none (Go
-    /// `handleQuery`'s `len(stmts) == 0`).
-    fn split_statements(&mut self, sql: &str, _client_multi_statements: bool) -> Result<Vec<String>, MysqlError> {
-        let statements = tidb_parser::parse_multi(sql).map_err(|error| MysqlError::unknown(format!("{error:?}")))?;
-        Ok(if statements.is_empty() { Vec::new() } else { vec![sql.to_owned()] })
+    /// A text without a statement holds none (Go `handleQuery`'s
+    /// `len(stmts) == 0`).
+    fn parse<'a>(&mut self, sql: &'a str) -> Result<Vec<(Cow<'a, str>, tidb_ast::Stmt)>, MysqlError> {
+        parse_multi(sql)
     }
+}
+
+/// Go `session.Parse`: the statements of a text, each with its own text.
+fn parse_multi<'a>(sql: &str) -> Result<Vec<(Cow<'a, str>, tidb_ast::Stmt)>, MysqlError> {
+    let statements = tidb_parser::parse_multi(sql).map_err(|error| MysqlError::unknown(format!("{error:?}")))?;
+    Ok(statements
+        .into_iter()
+        .map(|stmt| (Cow::Owned(String::from_utf8_lossy(stmt.original_text()).into_owned()), stmt))
+        .collect())
 }
 
 struct LastStatementFactory;
@@ -2976,17 +2985,8 @@ impl QuerySession for MultiStatementStreamErrorSession {
             .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
     }
 
-    fn split_statements(
-        &mut self,
-        sql: &str,
-        _client_multi_statements: bool,
-    ) -> Result<Vec<String>, MysqlError> {
-        Ok(sql
-            .split(';')
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .map(str::to_owned)
-            .collect())
+    fn parse<'a>(&mut self, sql: &'a str) -> Result<Vec<(Cow<'a, str>, tidb_ast::Stmt)>, MysqlError> {
+        parse_multi(sql)
     }
 
     fn execute_stmt<'a>(

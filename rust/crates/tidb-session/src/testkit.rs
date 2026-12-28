@@ -145,26 +145,30 @@ impl TestKit {
 
     /// Go `tk.Exec(sql)`.
     pub fn exec(&mut self, sql: &str) -> Result<StmtResult, MysqlError> {
-        // Go `ExecWithContext`: every statement of the text runs in order;
-        // the first one's result set is the answer.
-        let statements = self
-            .session
-            .split_statements(sql, true)
-            .map_err(|error| error.to_mysql_error())?;
-        if statements.len() > 1 {
-            let mut first = None;
-            for statement in &statements {
-                let result = self.exec(statement)?;
-                first.get_or_insert(result);
-            }
-            return Ok(first.expect("at least one statement"));
+        let statements = self.session.parse_command(sql).map_err(|error| error.to_mysql_error())?;
+        self.exec_statements(statements)
+    }
+
+    /// Go `ExecWithContext`: every statement of the text runs in order; the
+    /// first one's result set is the answer.
+    fn exec_statements(&mut self, statements: Vec<(std::borrow::Cow<'_, str>, tidb_ast::Stmt)>) -> Result<StmtResult, MysqlError> {
+        let mut first = None;
+        for (sql, stmt) in statements {
+            commits_land_before_analyze(&self.session, &sql);
+            let result = self
+                .session
+                .begin_parsed_statement(&sql, &stmt)
+                .and_then(|()| self.session.run_with_columns_parsed(stmt, &sql))
+                .map(StmtResult::from)
+                .map_err(|error| error.to_mysql_error());
+            self.affected_rows = match &result {
+                Ok(StmtResult::Affected(rows)) => *rows,
+                _ => 0,
+            };
+            let result = result?;
+            first.get_or_insert(result);
         }
-        let result = self.session.run(sql).map_err(|error| error.to_mysql_error());
-        self.affected_rows = match &result {
-            Ok(StmtResult::Affected(rows)) => *rows,
-            _ => 0,
-        };
-        result
+        Ok(first.unwrap_or(StmtResult::Affected(0)))
     }
 
     /// Go `tk.Session().PrepareStmt(sql)`: `(stmtID, paramCount, fields,
@@ -300,15 +304,23 @@ impl TestKit {
 
     /// Go `tk.Exec(sql)` read as `(rs, err)`.
     pub fn exec_rs(&mut self, sql: &str) -> (TkResult, Option<MysqlError>) {
-        let multi = self.session.split_statements(sql, true).is_ok_and(|statements| statements.len() > 1);
-        if multi {
-            return match self.exec(sql) {
+        let mut statements = match self.session.parse_command(sql) {
+            Ok(statements) => statements,
+            Err(error) => return (TkResult::nil(), Some(error.to_mysql_error())),
+        };
+        if statements.len() != 1 {
+            return match self.exec_statements(statements) {
                 Ok(StmtResult::Rows(rows)) => (TkResult::new(sql, &rows), None),
                 Ok(_) => (TkResult::nil(), None),
                 Err(error) => (TkResult::nil(), Some(error)),
             };
         }
-        match self.session.run_with_fields(sql) {
+        let (_, stmt) = statements.pop().expect("one statement");
+        let run = self
+            .session
+            .begin_parsed_statement(sql, &stmt)
+            .and_then(|()| self.session.node_conn().run_parsed_statement_fields(sql, stmt));
+        match run {
             Ok((fields, tidb_executor::StmtOutput::Rows { rows, .. })) => {
                 let mut rs = TkResult::new(sql, &rows);
                 rs.fields = fields;

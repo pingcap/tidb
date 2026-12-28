@@ -63,15 +63,24 @@ fn point_reads(
     n
 }
 
-/// Go `handleQuery`: the query splits, the prefetch reads, then each
+/// Runs one statement of a parsed query.
+fn parsed_rows(session: &mut crate::Session, (sql, stmt): &(std::borrow::Cow<'_, str>, tidb_ast::Stmt)) -> Vec<Vec<tidb_datatype::Datum>> {
+    session.begin_parsed_statement(sql, stmt).unwrap();
+    match session.run_with_columns_parsed(stmt.clone(), sql).unwrap() {
+        tidb_executor::StmtOutput::Rows { rows, .. } => rows,
+        _ => Vec::new(),
+    }
+}
+
+/// Go `handleQuery`: the query parses, the prefetch reads, then each
 /// statement runs with its prefetched point plan (`PointPlanKey`), cleared
 /// when the query is done.
 fn handle_query(session: &mut crate::Session, query: &str) {
-    let statements = session.split_statements(query, true).unwrap();
+    let statements = session.parse_command(query).unwrap();
     session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap();
     for (index, statement) in statements.iter().enumerate() {
         session.set_point_plan_value(Some(index));
-        rows(session, statement);
+        parsed_rows(session, statement);
     }
     session.set_point_plan_value(None);
 }
@@ -125,8 +134,11 @@ fn a_prefetched_point_write_takes_its_prefetched_plan_like_go() {
 }
 
 fn text(session: &mut crate::Session, sql: &str) -> Vec<String> {
-    rows(session, sql)
-        .into_iter()
+    as_text(rows(session, sql))
+}
+
+fn as_text(rows: Vec<Vec<tidb_datatype::Datum>>) -> Vec<String> {
+    rows.into_iter()
         .map(|row| row.iter().map(crate::user_table::datum_text).collect::<Vec<_>>().join(" "))
         .collect()
 }
@@ -145,16 +157,16 @@ fn a_multi_statement_query_prefetches_its_point_writes_like_go() {
 
     let tables = test_tables(&mut session);
     // Outside a transaction Go prefetches nothing.
-    let statements = session.split_statements(query, true).unwrap();
+    let statements = session.parse_command(query).unwrap();
     assert_eq!(point_reads(&stack, &tables, || session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap()), 0);
 
     rows(&mut session, "begin optimistic");
     rows(&mut session, "update prefetch set c = c + 1 where a = 2 and b = 2");
     // A `use` statement anywhere in the query stops the prefetch.
     let with_use = format!("use test;{query}");
-    let used = session.split_statements(&with_use, true).unwrap();
+    let used = session.parse_command(&with_use).unwrap();
     assert_eq!(point_reads(&stack, &tables, || session.node_conn().prefetch_point_plan_keys(&used, &with_use).unwrap()), 0);
-    let statements = session.split_statements(query, true).unwrap();
+    let statements = session.parse_command(query).unwrap();
     // The prefetch reads the unique index keys, then the rows they name.
     let prefetched = point_reads(&stack, &tables, || session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap());
     assert!(prefetched > 0);
@@ -162,7 +174,7 @@ fn a_multi_statement_query_prefetches_its_point_writes_like_go() {
     assert_eq!(
         point_reads(&stack, &tables, || {
             for statement in &statements {
-                rows(&mut session, statement);
+                parsed_rows(&mut session, statement);
             }
         }),
         0
@@ -175,7 +187,7 @@ fn a_multi_statement_query_prefetches_its_point_writes_like_go() {
     assert!(
         point_reads(&stack, &tables, || {
             for statement in &statements {
-                rows(&mut session, statement);
+                parsed_rows(&mut session, statement);
             }
         }) > 0
     );
@@ -209,12 +221,12 @@ fn a_multi_statement_query_prefetches_batch_and_partitioned_deletes_like_go() {
     ] {
         rows(&mut session, "begin optimistic");
         rows(&mut session, &format!("delete from {table} where a = 1"));
-        let statements = session.split_statements(query, true).unwrap();
+        let statements = session.parse_command(query).unwrap();
         assert!(point_reads(&stack, &tables, || session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap()) > 0);
         assert_eq!(
             point_reads(&stack, &tables, || {
                 for statement in &statements {
-                    rows(&mut session, statement);
+                    parsed_rows(&mut session, statement);
                 }
             }),
             0,
@@ -228,12 +240,12 @@ fn a_multi_statement_query_prefetches_batch_and_partitioned_deletes_like_go() {
 /// Go `handleQuery` over one COM_QUERY, answering the last statement's
 /// rows as text.
 fn query_text(session: &mut crate::Session, query: &str) -> Vec<Vec<String>> {
-    let statements = session.split_statements(query, true).unwrap();
+    let statements = session.parse_command(query).unwrap();
     session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap();
     let mut answers = Vec::new();
     for (index, statement) in statements.iter().enumerate() {
         session.set_point_plan_value(Some(index));
-        answers.push(text(session, statement).join(","));
+        answers.push(as_text(parsed_rows(session, statement)).join(","));
     }
     session.set_point_plan_value(None);
     vec![answers]

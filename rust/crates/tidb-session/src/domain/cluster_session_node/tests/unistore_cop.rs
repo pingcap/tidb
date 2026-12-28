@@ -7314,22 +7314,23 @@ fn test_statement_duration_metrics() {
 
     // multi statement timing: one sample per statement, by its own type.
     let (insert_before, update_before) = (statement("Insert"), statement("Update"));
-    for sql in tk
-        .split_statements(
+    for (sql, stmt) in tk
+        .parse_command(
             "insert into statement_duration values (1, 0); update statement_duration set v = v + 1 where id = 1",
-            true,
         )
         .unwrap()
     {
-        rows(&mut tk, &sql);
+        tk.begin_parsed_statement(&sql, &stmt).unwrap();
+        tk.run_with_columns_parsed(stmt, &sql).unwrap();
     }
     assert!(tk.vars.in_multi_stmts);
     // A multi-statement text the capability check refuses is still one
     // (Go labels the refused command `MultiStmt`); a single one is not.
     rows(&mut tk, "set tidb_multi_statement_mode = OFF");
-    assert!(tk.split_statements("select 1; select 2", false).is_err());
+    tk.parse_command("select 1; select 2").unwrap();
+    assert!(tk.check_multi_statement_mode(false).is_err());
     assert!(tk.vars.in_multi_stmts);
-    tk.split_statements("select 1", false).unwrap();
+    tk.parse_command("select 1").unwrap();
     assert!(!tk.vars.in_multi_stmts);
     assert_eq!(statement("Insert"), insert_before + 1);
     assert_eq!(statement("Update"), update_before + 1);
