@@ -766,6 +766,11 @@ fn goroutines_parking_in_reads_hold_no_runtime_guard() {
 /// on a goroutine over the in-process store: the local yardstick for generic
 /// per-statement work (`STMT_LOOPS` iterations, default 20000; run it with
 /// the `bench` profile, which optimizes as a release build does).
+///
+/// `STMT_SESSIONS=N` (default 1) takes turns between N sessions, a statement
+/// each, as a server's workers do between connections: with a few hundred, a
+/// session's state has left the CPU's caches when its next statement comes,
+/// and the time includes loading it.
 #[test]
 #[ignore = "benchmark: prints microseconds per statement shape"]
 fn sysbench_statement_shapes_cost() {
@@ -808,7 +813,19 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
         ("random_points", &random_points),
         ("random_ranges", &random_ranges),
     ];
-    let prepared: Vec<_> = shapes.iter().map(|(_, sql)| session.prepare_stmt(sql).unwrap()).collect();
+    let connections: usize = std::env::var("STMT_SESSIONS").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let domain = crate::domain::mock_store::domain_of(&session).expect("a mock store session");
+    let mut sessions = vec![session];
+    for _ in 1..connections {
+        let mut session = domain.new_session().expect("another session");
+        session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "%", "root", "%"));
+        session.run("use test").unwrap();
+        sessions.push(session);
+    }
+    let prepared: Vec<Vec<_>> = sessions
+        .iter_mut()
+        .map(|session| shapes.iter().map(|(_, sql)| session.prepare_stmt(sql).unwrap()).collect())
+        .collect();
     let pad = || Str(vec![b'7'; 59]);
     let c = || Str(vec![b'3'; 119]);
     let params = |shape: usize, i: usize| -> Vec<tidb_param::PreparedValue> {
@@ -830,10 +847,12 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
     // `STMT_TEXT=1`: the statements as text, parsed and planned each time
     // (sysbench's `--db-ps-mode=disable`).
     let text = std::env::var("STMT_TEXT").is_ok();
-    let execute = |session: &mut Session, shape: usize, i: usize| {
+    let execute = |sessions: &mut [Session], shape: usize, i: usize| {
         let values = params(shape, i);
+        let connection = i % sessions.len();
+        let session = &mut sessions[connection];
         if !text {
-            drop(session.execute_prepared_stmt(&prepared[shape], &values).unwrap());
+            drop(session.execute_prepared_stmt(&prepared[connection][shape], &values).unwrap());
             return;
         }
         let mut sql = String::with_capacity(512);
@@ -850,10 +869,10 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
     };
     let mut report = String::new();
     for (shape, (name, _)) in shapes.iter().enumerate() {
-        let run = |session: &mut Session, i: usize| {
-            execute(session, shape, i);
+        let run = |sessions: &mut [Session], i: usize| {
+            execute(sessions, shape, i);
             if shape == 7 {
-                execute(session, 8, i);
+                execute(sessions, 8, i);
             }
         };
         if shape == 8 {
@@ -866,11 +885,16 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
         }
         let loops = if matches!(shape, 1..=4 | 9..) { loops / 10 } else { loops };
         for i in 0..loops / 10 {
-            run(&mut session, i);
+            run(&mut sessions, i);
         }
-        let cost = statement_cost(loops, |i| run(&mut session, i));
+        let cost = statement_cost(loops, |i| run(&mut sessions, i));
         let name = if shape == 7 { "delete+insert" } else { name };
         report.push_str(&format!("{cost}  {name}\n"));
+    }
+    // The statement context alone, which every statement above builds.
+    if only.as_ref().is_none_or(|only| only.split(',').any(|only| only == "context")) {
+        let cost = statement_cost(loops * 10, |i| drop(sessions[i % connections].statement_context(false)));
+        report.push_str(&format!("{cost}  statement context\n"));
     }
     // sysbench's write transaction: BEGIN, two updates, delete + insert, COMMIT.
     if only.as_ref().is_some_and(|only| !only.split(',').any(|only| only == "write")) {
@@ -878,9 +902,9 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
         return;
     }
     let cost = statement_cost(loops / 4, |i| {
-        session.run("begin").unwrap();
-        (5..=8).for_each(|shape| execute(&mut session, shape, i));
-        session.run("commit").unwrap();
+        sessions[i % connections].run("begin").unwrap();
+        (5..=8).for_each(|shape| execute(&mut sessions, shape, i));
+        sessions[i % connections].run("commit").unwrap();
     });
     report.push_str(&format!("{cost}  write transaction\n"));
     eprint!("{report}");
