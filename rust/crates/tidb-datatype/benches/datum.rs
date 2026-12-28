@@ -45,7 +45,7 @@ fn main() {
     let values = vec![
         Datum::new_int(1),
         Datum::new_real(1.23),
-        Datum::new_string("abcde"),
+        Datum::new_string_datum("abcde"),
         Datum::new_decimal(Decimal::from_signed_literal("1.2345")),
         Datum::new_time(timestamp),
     ];
@@ -65,23 +65,23 @@ fn main() {
         Datum::new_float32_from_f64(-3.111_111_1),
         Datum::new_real(4.123),
         Datum::new_decimal(Decimal::from_signed_literal("6.66666")),
-        Datum::new_string("dklsfjkaslnfwoiewlkfjaslkfjljs"),
-        Datum::new_bytes(b"xxxxxxxxxxxxxxxxxxxxxxx"),
+        Datum::new_string_datum("dklsfjkaslnfwoiewlkfjaslkfjljs"),
+        Datum::new_bytes_datum(b"xxxxxxxxxxxxxxxxxxxxxxx"),
         Datum::MinNotNull,
         Datum::MaxValue,
     ];
     measure("BenchmarkDatumsToString", || {
         black_box(datums_to_string(&printable_values, true, false).unwrap());
     });
-    let string = [Datum::new_string("1".repeat(512))];
+    let string = [Datum::new_string_datum("1".repeat(512))];
     measure("BenchmarkDatumsToStringStr", || {
         black_box(datums_to_string(&string, true, false).unwrap());
     });
-    let long_string = [Datum::new_string("1".repeat(10 * 1024))];
+    let long_string = [Datum::new_string_datum("1".repeat(10 * 1024))];
     measure("BenchmarkDatumsToStringLongStr", || {
         black_box(datums_to_string(&long_string, true, false).unwrap());
     });
-    let truncated = Datum::new_string("1".repeat(128));
+    let truncated = Datum::new_string_datum("1".repeat(128));
     let integer = Datum::new_int(2);
     measure("BenchmarkDatumTruncatedStringify", || {
         black_box(truncated.truncated_stringify().unwrap());

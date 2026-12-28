@@ -999,7 +999,7 @@ pub fn query_value(
     timezone: Option<&tidb_datatype::SessionTimeZone>,
 ) -> Result<u64, tidb_tablecodec::TableRowError> {
     query_value_with_encoder(cms, topn, value, |value| {
-        tidb_tablecodec::encode_table_value(timezone, value)
+        tidb_tablecodec::encode_value(timezone, value)
     })
 }
 

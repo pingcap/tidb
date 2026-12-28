@@ -30,7 +30,7 @@
 //!
 //! # What this owns, and what it does not
 //!
-//! Sampling is [`crate::row_sample_collector`]'s. Persistence -- the
+//! Sampling is [`crate::row_sampler`]'s. Persistence -- the
 //! per-bucket count *delta* `mysql.stats_buckets` stores, the blob a bound is
 //! converted to -- belongs to the writer, because it is a property of the
 //! table, not of the histogram. [`crate::histogram::Bucket::count`] below is

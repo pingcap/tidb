@@ -128,7 +128,7 @@ func	pkg/sessiontxn	1
 func	pkg/sessiontxn/internal	1
 func	pkg/sessiontxn/isolation	9
 func	pkg/sessiontxn/staleread	4
-func	pkg/statistics	19
+func	pkg/statistics	18
 func	pkg/statistics/asyncload	1
 func	pkg/statistics/handle	4
 func	pkg/statistics/handle/autoanalyze	2

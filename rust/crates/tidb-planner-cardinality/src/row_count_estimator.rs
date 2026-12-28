@@ -2402,7 +2402,7 @@ mod version_one_value_tests {
                 let mut topn = TopN::default();
                 for (value, count) in values.iter().zip([1, 2, 7, 13, 77]) {
                     cms.insert_bytes_by_count(
-                        &tidb_tablecodec::encode_table_value(Some(&options.time_zone), value).unwrap(),
+                        &tidb_tablecodec::encode_value(Some(&options.time_zone), value).unwrap(),
                         count,
                     );
                     topn.append(
@@ -2540,7 +2540,7 @@ mod version_one_value_tests {
         let mut cms = CmsSketch::new(5, 2048);
         for (value, count) in values.iter().zip([1, 2, 7, 13, 77]) {
             cms.insert_bytes_by_count(
-                &tidb_tablecodec::encode_table_value(None, value).unwrap(),
+                &tidb_tablecodec::encode_value(None, value).unwrap(),
                 count,
             );
         }
@@ -2612,7 +2612,7 @@ mod version_one_value_tests {
             );
             let mut topn = TopN::new(1);
             topn.append(
-                &tidb_tablecodec::encode_table_value(None, &values[2]).unwrap(),
+                &tidb_tablecodec::encode_value(None, &values[2]).unwrap(),
                 9,
             );
             column.top_n = Some(topn);

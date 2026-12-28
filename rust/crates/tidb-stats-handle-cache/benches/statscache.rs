@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Go `pkg/statistics/handle/cache/bench_test.go`.
+#![recursion_limit = "256"]
 
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
@@ -50,7 +51,7 @@ fn table(id: i64) -> Arc<tidb_stats::Table> {
 
 fn with_cache(enable_quota: bool, operation: impl FnOnce(&Arc<StatsCacheImpl>)) {
     let _restore = RestoreCacheConfig {
-        config: tidb_config::config_tree::config::get_global_config(),
+        config: tidb_config::config_tree::config::get_global_config().into(),
         quota: tidb_vardef::STATS_CACHE_MEM_QUOTA.swap(BENCHMARK_QUOTA, Ordering::SeqCst),
     };
     tidb_config::config_tree::config::update_global(|config| {

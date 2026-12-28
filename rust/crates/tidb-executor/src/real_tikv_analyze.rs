@@ -26,7 +26,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tidb_mysql::errors::SqlError;
-use tidb_stats::row_sample_collector::get_adjusted_sample_rate;
+use tidb_stats::row_sampler::get_adjusted_sample_rate;
 use tidb_stats_handle_globalstats::global_stats::GlobalStatsInfo;
 use tidb_store_driver_txn::transaction::StoreClient;
 use tidb_store_driver_txn::transaction::TikvStorage;

@@ -55,7 +55,7 @@ pub mod index_query;
 pub mod memory_usage;
 pub mod overlap_geometry;
 pub mod row_estimate;
-pub mod row_sample_collector;
+pub mod row_sampler;
 pub mod sample_bytes;
 pub mod scalar_enum;
 pub mod scalar_geometry;
@@ -114,9 +114,9 @@ pub use index_query::query_index_bytes;
 pub use memory_usage::{CacheItemMemoryUsage, ColumnMemUsage, IndexMemUsage};
 pub use overlap_geometry::{left_overlap_percent, right_overlap_percent};
 pub use row_estimate::{calculate_skew_ratio_counts, default_row_est, RowEstimate};
-pub use row_sample_collector::{
-    get_adjusted_sample_rate, RowSampleCollector, RowSampleCollectorProto, RowSampleProto,
-    SamplePolicy, SampledRow, ScannedRow, SlotStats, SlotValue, DEF_ROWS_FOR_SAMPLE_RATE,
+pub use row_sampler::{
+    get_adjusted_sample_rate, RowSampleBuilder, RowSampleCollector, RowSampleCollectorProto,
+    RowSampleProto, SamplePolicy, SampledRow, SlotStats, DEF_ROWS_FOR_SAMPLE_RATE,
 };
 pub use sample_bytes::{
     calc_total_size, sample_value_is_usable, MAX_SAMPLE_VALUE_LENGTH,

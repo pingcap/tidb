@@ -425,7 +425,7 @@ mod tests {
 
     #[test]
     fn cluster_virtual_samples_replace_null_placeholders_and_omit_column_histograms() {
-        use tidb_stats::row_sample_collector::{
+        use tidb_stats::row_sampler::{
             RowSampleCollector, RowSampleCollectorProto, RowSampleProto, SamplePolicy,
         };
         for all_null in [false, true] {
@@ -472,7 +472,7 @@ mod tests {
                     .collect(),
             };
             let mut collector = RowSampleCollector::from_proto(
-                &proto,
+                proto,
                 SamplePolicy::Bernoulli { sample_rate: 1.0 },
                 &tidb_memory::Tracker::new(tidb_memory::LABEL_FOR_ANALYZE_MEMORY, -1),
             );
@@ -563,12 +563,20 @@ mod tests {
         let mut row = vec![Datum::Int(2), Datum::Null, Datum::Null];
         virtuals.materialize(&mut row, &context).unwrap();
         assert_eq!(row, [Datum::Int(2), Datum::Int(4), Datum::Int(8)]);
-        let mut run =
-            crate::analyze::AnalyzeRun::start(&plan, &AnalyzeOptions::default(), None)
-                .unwrap();
-        run.push(&row).unwrap();
+        let types = [FieldTypeCode::LongLong; 3].map(FieldType::new);
+        let collector = tidb_stats::RowSampleBuilder {
+            rng: tidb_stats::row_sampler::GlobalRowSampleRng,
+            cols_field_type: &types,
+            time_zone: &context.session_zone(),
+            col_groups: &[],
+            policy: tidb_stats::SamplePolicy::Bernoulli { sample_rate: 1.0 },
+            max_fm_sketch_size: tidb_stats::MAX_SKETCH_SIZE,
+        }
+        .collect(|collect_row| Ok::<_, tidb_tablecodec::TableRowError>(collect_row(&row)?))
+        .unwrap();
+        let handle = |_: &mut Vec<Datum>| Ok(tidb_kv::IntHandle::new(1).into());
         assert_eq!(
-            run.finish()
+            crate::analyze::build_sampling_stats(&plan, &AnalyzeOptions::default(), None, collector, 1, None, handle)
                 .unwrap()
                 .columns
                 .iter()

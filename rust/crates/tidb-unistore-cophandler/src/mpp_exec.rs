@@ -113,6 +113,12 @@ impl From<CopExecError> for MppExecError {
     }
 }
 
+impl From<tidb_tablecodec::TableRowError> for MppExecError {
+    fn from(error: tidb_tablecodec::TableRowError) -> Self {
+        MppExecError::Other(error.to_string())
+    }
+}
+
 /// Go `execDetail` (`closure_exec.go`): what one executor reports in its
 /// execution summary. The MPP executors only ever count rows
 /// (`updateOnlyRows`), so the processed time and iterations stay zero.
@@ -307,7 +313,7 @@ fn scan_range(
 }
 
 /// A pair's non-lock store error, as `DBReader.Scan` returns it.
-fn pair_error(pair: &KvPair) -> Option<MppExecError> {
+pub(crate) fn pair_error(pair: &KvPair) -> Option<MppExecError> {
     pair.error.as_deref().map(|error| match error {
         tidb_unistore_kverrors::KvError::Locked(lock) => MppExecError::Locked(lock.clone()),
         conflict @ tidb_unistore_kverrors::KvError::Conflict { .. } => {
@@ -362,7 +368,7 @@ impl TableRowDecoder {
     /// Go `tablecodec.DecodeRowKey` + `ChunkDecoder.DecodeToChunk` (+ the
     /// physical table id): one row of the requested columns; `commit_ts` is
     /// the scanned version's (Go `DecodeToChunk(value, commitTS, ...)`).
-    fn decode_to_row(&self, key: &[u8], value: Vec<u8>, commit_ts: u64) -> Result<Row, MppExecError> {
+    pub(crate) fn decode_to_row(&self, key: &[u8], value: Vec<u8>, commit_ts: u64) -> Result<Row, MppExecError> {
         let other = |message: String| MppExecError::Other(message);
         // Go `tablecodec.DecodeRowKey`: an int handle answers directly, a
         // common handle carries the clustered primary key's datums.
@@ -404,7 +410,13 @@ impl TableRowDecoder {
             } else if let Some(datum) = stored.filter(|datum| !matches!(datum, Datum::Null)) {
                 row.push(datum.clone());
             } else if column.pk_handle() {
-                row.push(Datum::Int(handle));
+                // Go's chunk holds the handle's 64 bits; the column's type says
+                // how they read.
+                row.push(if self.column_types[&column.column_id()].is_unsigned() {
+                    Datum::UInt(handle as u64)
+                } else {
+                    Datum::Int(handle)
+                });
             } else if let Some(datum) = common_handle.as_ref().and_then(|datums| {
                 // Go `tryAppendHandleColumn` matches `PrimaryColumnIds`
                 // positionally against the handle's datums (encoded in key
@@ -492,7 +504,7 @@ fn merge_scan_detail_v2(dst: &mut ScanDetailV2, src: &ScanDetailV2) {
 }
 
 /// Go `recordScannedKV`.
-fn record_scanned_kv(detail: &mut ScanDetailV2, key_len: usize, value_len: usize) {
+pub(crate) fn record_scanned_kv(detail: &mut ScanDetailV2, key_len: usize, value_len: usize) {
     let kv_size = (key_len + value_len) as u64;
     detail.processed_versions += 1;
     detail.total_versions += 1;

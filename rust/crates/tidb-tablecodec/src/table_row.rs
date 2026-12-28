@@ -237,7 +237,7 @@ fn unflatten_datum_in_place<TZ: chrono::TimeZone>(
 }
 
 /// Encodes one flattened datum as an old codec value.
-pub fn encode_table_value(
+pub fn encode_value(
     timezone: Option<&SessionTimeZone>,
     datum: &Datum,
 ) -> Result<Vec<u8>, TableRowError> {

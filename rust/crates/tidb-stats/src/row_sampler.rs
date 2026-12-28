@@ -66,13 +66,14 @@
 //! caller's, exactly as it is `analyze_col_sampling.go`'s.
 
 use tidb_goruntime::go_heap;
-use std::borrow::Cow;
+use std::ops::Range;
 
-use tidb_datatype::Datum;
+use tidb_datatype::{CollationCollator, Datum, EvalType, FieldType, SessionTimeZone};
 use tidb_kv::Handle;
 use tidb_fastrand as fastrand;
+use tidb_murmur3::{sum64, Hasher128};
+use tidb_tablecodec::TableRowError;
 
-use tidb_murmur3::sum64;
 use crate::fmsketch::{FmSketch, MAX_SKETCH_SIZE};
 use crate::{fm_sketch_from_proto, fm_sketch_to_proto, FmSketchProto};
 
@@ -80,57 +81,134 @@ use crate::{fm_sketch_from_proto, fm_sketch_to_proto, FmSketchProto};
 /// to look at.
 pub const DEF_ROWS_FOR_SAMPLE_RATE: f64 = 110_000.0;
 
-/// One scanned row's contribution to one collector slot.
-#[derive(Clone, Copy)]
-pub struct SlotValue<'a> {
-    /// The `codec.EncodeValue` bytes the FM sketch hashes: one value's for a
-    /// column slot, the whole group's concatenation for a group slot.
-    pub encoded_value: &'a [u8],
-    /// What this row adds to the slot's `tot_col_size`. Go stores the payload
-    /// without its flag byte, so a caller passes `len(encoded) - 1` summed
-    /// over the non-NULL members of the slot.
-    pub size: i64,
-    /// Whether this slot's value is NULL for this row. A NULL is counted and
-    /// nothing else: no size, no sketch entry. Group slots are never NULL --
-    /// Go hashes a group's datums whatever they are, and does not maintain a
-    /// null count for one.
-    pub is_null: bool,
+/// One scanned row: Go `RowSampleBuilder.Collect`'s `newCols`, `datums` and
+/// `sizes`, as ranges of one reused buffer. `None` is NULL.
+#[derive(Default)]
+struct EncodedRow {
+    bytes: Vec<u8>,
+    /// Each column's `tablecodec.EncodeValue` bytes, which a sample keeps and
+    /// whose length is the column's size.
+    original: Vec<Option<Range<usize>>>,
+    /// What the FM sketch hashes: `codec.EncodeValue` of the bytes datum that
+    /// holds the encoded value, or a string's encoded collation key.
+    keyed: Vec<Option<Range<usize>>>,
 }
 
-/// A slot contribution whose encoded bytes have already been hashed.
-#[derive(Clone, Copy)]
-pub struct HashedSlotValue {
-    /// The first Murmur3 lane of the slot's compact-encoded values.
-    pub hash: u64,
-    /// The original payload size in bytes, as in [`SlotValue::size`].
-    pub size: i64,
-    /// Whether this slot contributes only to its null count.
-    pub is_null: bool,
-}
-
-impl SlotValue<'_> {
-    pub fn into_hashed(self) -> HashedSlotValue {
-        // Go's `FMSketch.InsertValue` takes the first lane of the Murmur3 sum.
-        HashedSlotValue {
-            hash: if self.is_null {
-                0
-            } else {
-                sum64(self.encoded_value)
-            },
-            size: self.size,
-            is_null: self.is_null,
+impl EncodedRow {
+    fn encode(
+        &mut self,
+        columns: &[Datum],
+        cols_field_type: &[FieldType],
+        time_zone: &SessionTimeZone,
+    ) -> Result<(), TableRowError> {
+        self.bytes.clear();
+        self.original.clear();
+        self.keyed.clear();
+        for (value, field_type) in columns.iter().zip(cols_field_type) {
+            if value.is_null() {
+                self.original.push(None);
+                self.keyed.push(None);
+                continue;
+            }
+            let original = self.append(value, time_zone)?;
+            let mut key = original.clone();
+            if field_type.eval_type() == EvalType::String {
+                let collation_key = field_type.collation().immutable_key(value.go_bytes());
+                key = self.append(&Datum::Bytes(collation_key.into_owned()), time_zone)?;
+            }
+            let start = self.bytes.len();
+            self.bytes.push(tidb_codec::COMPACT_BYTES_FLAG);
+            tidb_codec::encode_varint(&mut self.bytes, key.len() as i64);
+            self.bytes.extend_from_within(key);
+            self.original.push(Some(original));
+            self.keyed.push(Some(start..self.bytes.len()));
         }
+        Ok(())
+    }
+
+    fn append(&mut self, value: &Datum, time_zone: &SessionTimeZone) -> Result<Range<usize>, TableRowError> {
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(&tidb_tablecodec::encode_value(Some(time_zone), value)?);
+        Ok(start..self.bytes.len())
+    }
+
+    /// Go `sizes[i] - 1`: the encoded length without the flag byte.
+    fn size(&self, column: usize) -> i64 {
+        self.original[column].as_ref().map_or(0, |range| range.len() as i64 - 1)
+    }
+
+    fn keyed(&self, column: usize) -> &[u8] {
+        match &self.keyed[column] {
+            Some(range) => &self.bytes[range.clone()],
+            None => &[tidb_codec::NIL_FLAG],
+        }
+    }
+
+    /// The sample row, Go `newCols`.
+    fn to_columns(&self) -> Vec<Datum> {
+        self.original
+            .iter()
+            .map(|range| match range {
+                Some(range) => Datum::Bytes(self.bytes[range.clone()].to_vec()),
+                None => Datum::Null,
+            })
+            .collect()
     }
 }
 
-/// One scanned row, as the collector consumes it.
-pub struct ScannedRow<'a> {
-    /// The analyzed columns' values, in the caller's column order. Kept whole
-    /// when the row is sampled, because a column histogram and every index
-    /// histogram are built from the same sampled rows.
-    pub columns: &'a [Datum],
-    /// One entry per collector slot, in slot order.
-    pub slots: &'a [SlotValue<'a>],
+/// Go `RowSampleBuilder`: reads a record set into a [`RowSampleCollector`]
+/// with one slot per column and then one per column group.
+pub struct RowSampleBuilder<'a, R> {
+    pub rng: R,
+    /// Go `ColsFieldType`, and with it `Collators`.
+    pub cols_field_type: &'a [FieldType],
+    /// Go `Sc.TimeZone()`.
+    pub time_zone: &'a SessionTimeZone,
+    /// Go `ColGroups`: the column offsets of every group.
+    pub col_groups: &'a [&'a [i64]],
+    /// Go `MaxSampleSize` and `SampleRate`.
+    pub policy: SamplePolicy,
+    /// Go `MaxFMSketchSize`.
+    pub max_fm_sketch_size: usize,
+}
+
+impl<R: RowSampleRng> RowSampleBuilder<'_, R> {
+    /// Go `Collect`: maintains the null count, FM sketch and data size of each
+    /// column and column group, and samples the rows. `record_set` hands every
+    /// row's decoded values to the function it is given; Go's hands them over
+    /// encoded and decodes the strings again for their collation keys.
+    pub fn collect<E: From<TableRowError>>(
+        mut self,
+        record_set: impl FnOnce(&mut dyn FnMut(&[Datum]) -> Result<(), E>) -> Result<(), E>,
+    ) -> Result<RowSampleCollector, E> {
+        let col_len = self.cols_field_type.len();
+        let mut collector = RowSampleCollector::with_fm_sketch_size(
+            col_len + self.col_groups.len(),
+            self.policy,
+            self.max_fm_sketch_size,
+        );
+        let mut row = EncodedRow::default();
+        record_set(&mut |columns| {
+            row.encode(columns, self.cols_field_type, self.time_zone)?;
+            collector.count += 1;
+            collector.collect_columns(&row);
+            collector.collect_column_groups(&row, self.col_groups);
+            collector.sample_row(|| row.to_columns(), &mut self.rng);
+            Ok(())
+        })?;
+        for (i, group) in self.col_groups.iter().enumerate() {
+            // A single-column group's facts are its column's, copied once
+            // here instead of being maintained row by row.
+            let [column] = group else {
+                continue;
+            };
+            let (column, slot) = (*column as usize, col_len + i);
+            collector.sketches[slot] = collector.sketches[column].clone();
+            collector.null_counts[slot] = collector.null_counts[column];
+            collector.total_sizes[slot] = collector.total_sizes[column];
+        }
+        Ok(collector)
+    }
 }
 
 /// Which rows to keep, Go's `NewRowSampleCollector` choice.
@@ -169,7 +247,8 @@ pub trait RowSampleRng {
     }
 }
 
-struct GlobalRowSampleRng;
+/// The process's random stream, for a caller without its own.
+pub struct GlobalRowSampleRng;
 
 impl RowSampleRng for GlobalRowSampleRng {
     fn int63(&mut self) -> i64 {
@@ -282,6 +361,7 @@ pub struct RowSampleCollectorProto<B = Vec<u8>> {
 ///
 /// The caller drives the scan and hands over one row at a time; nothing here
 /// reads storage.
+#[derive(Clone)]
 pub struct RowSampleCollector {
     policy: SamplePolicy,
     /// Rows scanned, sampled or not.
@@ -344,84 +424,36 @@ impl RowSampleCollector {
             .collect()
     }
 
-    /// Offers one scanned row.
-    ///
-    /// The whole-table facts (`count`, `null_count`, the sizes and the FM
-    /// sketches) are recorded before the sampling decision. Go's TiKV-side
-    /// collector tracks no memory; the TiDB side consumes what it restores.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the row does not carry one value per slot: a short row
-    /// would silently stop counting the slots it omits, which is a wrong
-    /// answer rather than an error.
-    pub fn collect(&mut self, row: &ScannedRow<'_>) {
-        let mut rng = GlobalRowSampleRng;
-        self.collect_with_rng(row, &mut rng)
-    }
-
-    /// Offers one row using the caller-owned Go-compatible random stream.
-    pub fn collect_with_rng(
-        &mut self,
-        row: &ScannedRow<'_>,
-        rng: &mut impl RowSampleRng,
-    ) {
-        self.collect_row(row.slots, || row.columns.to_vec(), rng);
-    }
-
-    /// Offers an owned row with the caller's Go-compatible random stream.
-    pub fn collect_owned_with_rng(
-        &mut self,
-        columns: Vec<Datum>,
-        slots: &[SlotValue<'_>],
-        rng: &mut impl RowSampleRng,
-    ) {
-        self.collect_row(slots, || columns, rng);
-    }
-
-    fn collect_row(
-        &mut self,
-        slots: &[SlotValue<'_>],
-        into_columns: impl FnOnce() -> Vec<Datum>,
-        rng: &mut impl RowSampleRng,
-    ) {
-        let slots = slots.iter().copied().map(SlotValue::into_hashed);
-        self.collect_hashed_with_rng(slots, into_columns, rng);
-    }
-
-    /// Records prehashed slot contributions and builds the row only when retained.
-    pub fn collect_hashed(
-        &mut self,
-        slots: &[HashedSlotValue],
-        into_columns: impl FnOnce() -> Vec<Datum>,
-    ) {
-        self.collect_hashed_with_rng(slots.iter().copied(), into_columns, &mut GlobalRowSampleRng);
-    }
-
-    fn collect_hashed_with_rng(
-        &mut self,
-        slots: impl ExactSizeIterator<Item = HashedSlotValue>,
-        into_columns: impl FnOnce() -> Vec<Datum>,
-        rng: &mut impl RowSampleRng,
-    ) {
-        assert_eq!(
-            slots.len(),
-            self.null_counts.len(),
-            "a scanned row must carry one value per collector slot"
-        );
-        self.count = self.count.wrapping_add(1);
-        for (position, value) in slots.enumerate() {
-            if value.is_null {
-                self.null_counts[position] = self.null_counts[position].wrapping_add(1);
+    /// Go `collectColumns`.
+    fn collect_columns(&mut self, row: &EncodedRow) {
+        for column in 0..row.keyed.len() {
+            if row.keyed[column].is_none() {
+                self.null_counts[column] += 1;
                 continue;
             }
-            self.total_sizes[position] = self.total_sizes[position].wrapping_add(value.size);
-            self.sketches[position]
-                .as_mut()
-                .expect("RowSampleBuilder installs one FM sketch per slot")
-                .insert_hash(value.hash);
+            self.total_sizes[column] += row.size(column);
+            self.insert_hash(column, sum64(row.keyed(column)));
         }
-        self.sample_row(into_columns, rng);
+    }
+
+    /// Go `collectColumnGroups`: a multi-column group has no null count.
+    fn collect_column_groups(&mut self, row: &EncodedRow, col_groups: &[&[i64]]) {
+        for (i, group) in col_groups.iter().enumerate().filter(|(_, group)| group.len() != 1) {
+            let slot = row.keyed.len() + i;
+            let mut hash = Hasher128::default();
+            for column in group.iter().map(|column| *column as usize) {
+                hash.write(row.keyed(column));
+                self.total_sizes[slot] += row.size(column);
+            }
+            self.insert_hash(slot, hash.finish().h1);
+        }
+    }
+
+    fn insert_hash(&mut self, slot: usize, hash: u64) {
+        self.sketches[slot]
+            .as_mut()
+            .expect("RowSampleBuilder installs one FM sketch per slot")
+            .insert_hash(hash);
     }
 
     /// Go `MergeCollector` for both reservoir and Bernoulli collectors.
@@ -531,27 +563,9 @@ impl RowSampleCollector {
         self.sketches.clear();
     }
 
-    /// Go `baseCollector.ToProto` and `RowSamplesToProto`.
-    pub fn to_proto(&self) -> RowSampleCollectorProto {
-        RowSampleCollectorProto {
-            samples: self
-                .samples
-                .iter()
-                .map(|(weight, columns)| RowSampleProto {
-                    row: columns.iter().map(sample_column_bytes).collect(),
-                    weight: *weight,
-                })
-                .collect(),
-            null_counts: self.null_counts.clone(),
-            count: self.count,
-            fm_sketches: encode_sketches(&self.sketches),
-            total_sizes: self.total_sizes.clone(),
-            ndv_sample_count: None,
-        }
-    }
-
-    /// Serializes a finished collector, transferring its encoded sample bytes.
-    pub fn into_proto(self) -> RowSampleCollectorProto {
+    /// Go `baseCollector.ToProto` and `RowSamplesToProto`, moving the samples'
+    /// encoded bytes.
+    pub fn to_proto(self) -> RowSampleCollectorProto {
         RowSampleCollectorProto {
             samples: self
                 .samples
@@ -561,7 +575,8 @@ impl RowSampleCollector {
                         .into_iter()
                         .map(|column| match column {
                             Datum::Bytes(bytes) => bytes,
-                            other => sample_column_bytes(&other),
+                            Datum::Null => vec![tidb_codec::NIL_FLAG],
+                            other => unreachable!("a sample holds encoded values, not {other:?}"),
                         })
                         .collect(),
                     weight,
@@ -569,7 +584,8 @@ impl RowSampleCollector {
                 .collect(),
             null_counts: self.null_counts,
             count: self.count,
-            fm_sketches: encode_sketches(&self.sketches),
+            // `FMSketchToProto(nil)` returns a non-nil empty message.
+            fm_sketches: self.sketches.iter().map(|sketch| Some(fm_sketch_to_proto(sketch.as_ref()))).collect(),
             total_sizes: self.total_sizes,
             ndv_sample_count: None,
         }
@@ -579,21 +595,25 @@ impl RowSampleCollector {
     /// the sample items' mandatory memory is consumed into `mem_tracker`
     /// first (a fast failure when it alone exceeds the analyze quota), then
     /// each item's payload.
-    pub fn from_proto(
-        proto: &RowSampleCollectorProto,
+    pub fn from_proto<B: AsRef<[u8]> + Into<Vec<u8>>>(
+        proto: RowSampleCollectorProto<B>,
         policy: SamplePolicy,
         mem_tracker: &std::sync::Arc<tidb_memory::Tracker>,
     ) -> Self {
-        Self::restore_proto(Cow::Borrowed(proto), policy, mem_tracker)
-    }
-
-    /// Restores an owned protobuf collector, transferring its sample buffers.
-    pub fn from_owned_proto(
-        proto: RowSampleCollectorProto,
-        policy: SamplePolicy,
-        mem_tracker: &std::sync::Arc<tidb_memory::Tracker>,
-    ) -> Self {
-        Self::restore_proto(Cow::Owned(proto), policy, mem_tracker)
+        let (sketches, go_mem_size) = restore_proto_facts(&proto, mem_tracker);
+        Self {
+            policy,
+            count: proto.count,
+            null_counts: proto.null_counts,
+            total_sizes: proto.total_sizes,
+            sketches,
+            samples: proto
+                .samples
+                .into_iter()
+                .map(|sample| (sample.weight, sample_columns(sample.row)))
+                .collect(),
+            go_mem_size,
+        }
     }
 
     /// Whether every incoming sample must compete with the current minimum.
@@ -613,81 +633,27 @@ impl RowSampleCollector {
     where
         B: AsRef<[u8]> + Into<Vec<u8>>,
     {
-        let (sketches, source_size) = restore_proto_facts(&proto, mem_tracker);
         let original_size = self.go_mem_size;
-        let into_columns = |row: Vec<B>| {
-            row.into_iter()
-                .map(|value| Datum::Bytes(value.into()))
-                .collect()
-        };
-        let source_count = proto.samples.len() as i64;
-        let incoming = proto
-            .samples
-            .into_iter()
-            .map(|sample| (sample.weight, sample.row));
+        let source_size;
         if self.reservoir_is_full() {
-            let old_count = self.samples.len() as i64;
+            let (sketches, size) = restore_proto_facts(&proto, mem_tracker);
+            source_size = size;
+            let (old_count, source_count) = (self.samples.len() as i64, proto.samples.len() as i64);
             self.merge_base(
                 proto.count,
                 &sketches,
                 &proto.null_counts,
                 &proto.total_sizes,
             );
-            self.merge_reservoir_samples(incoming, into_columns);
+            let incoming = proto.samples.into_iter().map(|sample| (sample.weight, sample.row));
+            self.merge_reservoir_samples(incoming, sample_columns);
             self.merge_reservoir_memory(old_count, source_count, source_size);
         } else {
-            self.merge(Self {
-                policy: self.policy,
-                count: proto.count,
-                null_counts: proto.null_counts,
-                total_sizes: proto.total_sizes,
-                sketches,
-                samples: incoming.map(|(weight, row)| (weight, into_columns(row))).collect(),
-                go_mem_size: source_size,
-            });
+            let source = Self::from_proto(proto, self.policy, mem_tracker);
+            source_size = source.go_mem_size;
+            self.merge(source);
         }
         let _ = mem_tracker.consume(self.go_mem_size - original_size - source_size);
-    }
-
-    fn restore_proto(
-        proto: Cow<'_, RowSampleCollectorProto>,
-        policy: SamplePolicy,
-        mem_tracker: &std::sync::Arc<tidb_memory::Tracker>,
-    ) -> Self {
-        let (sketches, go_mem_size) = restore_proto_facts(&proto, mem_tracker);
-        let count = proto.count;
-        let (samples, null_counts, total_sizes) = match proto {
-            Cow::Borrowed(proto) => {
-                let samples = proto
-                    .samples
-                    .iter()
-                    .map(|sample| {
-                        (
-                            sample.weight,
-                            sample.row.iter().cloned().map(Datum::Bytes).collect(),
-                        )
-                    })
-                    .collect();
-                (samples, proto.null_counts.clone(), proto.total_sizes.clone())
-            }
-            Cow::Owned(proto) => {
-                let samples = proto
-                    .samples
-                    .into_iter()
-                    .map(|sample| (sample.weight, sample.row.into_iter().map(Datum::Bytes).collect()))
-                    .collect();
-                (samples, proto.null_counts, proto.total_sizes)
-            }
-        };
-        Self {
-            policy,
-            count,
-            null_counts,
-            total_sizes,
-            sketches,
-            samples,
-            go_mem_size,
-        }
     }
 
     /// Go `baseCollector.FMSketches`.
@@ -702,7 +668,8 @@ impl RowSampleCollector {
         self.go_mem_size
     }
 
-    fn sample_row(&mut self, into_columns: impl FnOnce() -> Vec<Datum>, rng: &mut impl RowSampleRng) {
+    /// Go `sampleRow`: `into_columns` builds the row only when it is kept.
+    pub fn sample_row(&mut self, into_columns: impl FnOnce() -> Vec<Datum>, rng: &mut impl RowSampleRng) {
         match self.policy {
             SamplePolicy::Bernoulli { sample_rate } => {
                 if rng.float64() > sample_rate {
@@ -738,16 +705,6 @@ impl RowSampleCollector {
     /// phase: build every sampled row's KV handle, sort by `Handle.Compare`,
     /// then assign `SampleItem.Ordinal = j`.
     ///
-    /// Handle construction can fail and belongs to the schema-aware caller;
-    /// keeping it as a supplied typed key avoids pretending scan/heap order is
-    /// handle order after distributed collectors merge.
-    pub fn into_parts<E>(
-        self,
-        mut build_handle: impl FnMut(&[Datum]) -> Result<Handle, E>,
-    ) -> Result<(i64, Vec<SlotStats>, Vec<SampledRow>), E> {
-        self.into_decoded_parts(|columns| build_handle(columns))
-    }
-
     /// Decodes merged wire samples and builds their handles before sorting.
     /// Counts, sketches and reservoir weights have already been merged; this
     /// phase must not feed the sampled rows through the sampler again.
@@ -808,23 +765,6 @@ fn lighter_sample<R>(a: &(i64, R), b: &(i64, R)) -> bool {
     a.0 < b.0
 }
 
-fn sample_column_bytes(column: &Datum) -> Vec<u8> {
-    match column {
-        Datum::Null => vec![tidb_codec::NIL_FLAG],
-        Datum::Json(value) => value.value().to_vec(),
-        Datum::VectorFloat32(value) => value.serialize(),
-        value => value.go_bytes().to_vec(),
-    }
-}
-
-fn encode_sketches(sketches: &[Option<FmSketch>]) -> Vec<Option<FmSketchProto>> {
-    sketches
-        .iter()
-        // `FMSketchToProto(nil)` returns a non-nil empty message.
-        .map(|sketch| Some(fm_sketch_to_proto(sketch.as_ref())))
-        .collect()
-}
-
 /// Go `FromProto`'s `initMemSize`: every empty sample item, its reference
 /// and its empty datums, sized from the first row's width.
 fn proto_mandatory_memory<B>(proto: &RowSampleCollectorProto<B>) -> i64 {
@@ -849,6 +789,10 @@ fn proto_row_payload<B: AsRef<[u8]>>(row: &[B]) -> i64 {
         (row.len() as i64).wrapping_mul(collation_bytes),
         |sum, column| sum.wrapping_add(column.as_ref().len() as i64),
     )
+}
+
+fn sample_columns<B: Into<Vec<u8>>>(row: Vec<B>) -> Vec<Datum> {
+    row.into_iter().map(|value| Datum::Bytes(value.into())).collect()
 }
 
 fn restore_proto_facts<B: AsRef<[u8]>>(

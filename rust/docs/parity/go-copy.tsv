@@ -297,7 +297,6 @@ idle	tidb-table::get_add_record_opt	8
 idle	tidb-table::get_add_record_opt_keep_record_id	8
 idle	tidb-table::get_create_idx_opt	6
 idle	tidb-table::with_backfill_source	4
-idle	tidb-tablecodec::cut_common_handle	15
 idle	tidb-tablecodec::decode_index_kv_ex	20
 idle	tidb-tablecodec::decode_temp_index_value	11
 idle	tidb-tablecodec::encode_handle_in_unique_index_value	11

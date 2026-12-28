@@ -31,6 +31,9 @@ Rules for performance work:
 - Slow log and statement summary: Go writes the raw text of an EXECUTE whose
   prepared statement holds a password (`CREATE USER ... IDENTIFIED BY`), or is a
   `SET`. Rust writes the masked text, as both do without PREPARE.
+- Log of a failed compile (`compile SQL failed`): Go writes the error before
+  `RedactExecError`, so the log holds the value of a masked column that the
+  client sees as `?`. Rust redacts the error first.
 - Statement summary: Go names no table for a fast batch point get (an `IN` list
   over the primary or a unique key), and has no row for `SHOW TABLE STATUS`.
 - `SELECT COUNT(DISTINCT s)` over TiFlash, with a string column `s` and

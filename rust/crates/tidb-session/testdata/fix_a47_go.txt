@@ -1,0 +1,35 @@
+## a_clustered_prefix_key_keeps_go_ndv
+create table p (a varchar(20), b int, primary key (a(2)) clustered)
+insert into p values ('aa1', 1), ('ab2', 2), ('ac3', 3)
+analyze table p
+select is_index, hist_id, distinct_count, null_count, tot_col_size from mysql.stats_histograms where table_id = (select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 'p') order by is_index, hist_id
+=> RS 0|1|3|0|12;0|2|3|0|3;1|1|0|0|12
+create table p2 (a varchar(20), b int, c int, primary key (a(2), b) clustered)
+insert into p2 values ('aa1', 1, 1), ('aa2', 2, 1), ('ac3', 3, 1)
+analyze table p2
+select is_index, hist_id, distinct_count, null_count, tot_col_size from mysql.stats_histograms where table_id = (select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 'p2') order by is_index, hist_id
+=> RS 0|1|3|0|12;0|2|3|0|3;0|3|1|0|3;1|1|0|0|15
+## an_unsigned_handle_is_read_as_unsigned
+create table u (id bigint unsigned primary key clustered, v int)
+insert into u values (1, 1), (9223372036854775808, 2), (18446744073709551615, 3)
+select id, v from u order by v
+=> RS 18446744073709551615|3;1|1;9223372036854775808|2
+select id from u where id + 0 > 5 order by id
+=> RS 18446744073709551615;9223372036854775808
+select v from u where id * 1.0 > 5 order by v
+=> RS 2;3
+select sum(id), max(id), min(id) from u
+=> RS 27670116110564327424|18446744073709551615|1
+select id % 10, count(*) from u group by id % 10 order by 1
+=> RS 1|1;5|1;8|1
+analyze table u
+select is_index, hist_id, distinct_count, null_count, tot_col_size from mysql.stats_histograms where table_id = (select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 'u') order by is_index, hist_id
+=> RS 0|1|3|0|21;0|2|3|0|3
+select hex(value), count from mysql.stats_top_n where table_id = (select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 'u') order by hist_id, value
+=> RS 038000000000000001|1;038000000000000002|1;038000000000000003|1
+## string_columns_are_counted_by_collation_key
+create table s (id int primary key, e enum('a','B','c'), st set('x','y'), c varchar(20) collate utf8mb4_general_ci, b varbinary(20), j json, ts timestamp, key ec (e, c), key c (c))
+insert into s values (1, 'a', 'x', 'Ab', 'Ab', '{"k": 1}', '2020-01-01 00:00:01'), (2, 'B', 'x,y', 'aB  ', 'aB', '[1]', '2020-01-01 00:00:02'), (3, null, null, null, null, null, null), (4, 'c', '', 'é', '', '1', '2020-01-01 00:00:01')
+analyze table s all columns
+select is_index, hist_id, distinct_count, null_count, tot_col_size from mysql.stats_histograms where table_id = (select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 's') order by is_index, hist_id
+=> RS 0|1|4|0|4;0|2|3|1|3;0|3|3|1|3;0|4|2|1|11;0|5|3|1|7;0|7|2|1|27;1|1|4|0|14;1|2|2|1|11

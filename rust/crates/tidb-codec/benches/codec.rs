@@ -133,7 +133,7 @@ fn main() {
 
     let row_values = vec![
         Datum::Int(1),
-        Datum::new_collation_string(b"abc", Collation::DEFAULT),
+        Datum::new_collation_string_datum(b"abc", Collation::DEFAULT),
         Datum::Real(1.1),
     ];
     let mut checksum_row = RowData {
