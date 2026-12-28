@@ -252,9 +252,12 @@ pub trait ColumnResolver {
     /// INSERT's ON DUPLICATE KEY UPDATE resolves `insertPlan.TableColNames`
     /// instead, which its resolver overrides this with. Outside that scope
     /// the function reads an empty `CurrInsertValues` and answers NULL.
-    fn resolve_values(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType)> {
-        let (index, field_type, _) = self.resolve(path)?;
-        Some((index, field_type))
+    ///
+    /// # Errors
+    ///
+    /// `FindFieldName`'s `ErrNonUniq`.
+    fn resolve_values(&self, path: &[tidb_ast::Name]) -> Result<Option<(usize, FieldType)>, EvalError> {
+        Ok(self.resolve(path).map(|(index, field_type, _)| (index, field_type)))
     }
 
     /// The session `time_zone` the rewrite runs under -- Go's
@@ -454,7 +457,7 @@ impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
     fn resolve_default_in_query(&self, path: &[tidb_ast::Name]) -> Option<Result<Expression, EvalError>> {
         (**self).resolve_default_in_query(path)
     }
-    fn resolve_values(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType)> {
+    fn resolve_values(&self, path: &[tidb_ast::Name]) -> Result<Option<(usize, FieldType)>, EvalError> {
         (**self).resolve_values(path)
     }
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone {

@@ -1,0 +1,43 @@
+## values_names_the_field_list_in_every_clause
+create table t(a int primary key, b int)
+create table u(a int, c int)
+insert into t values(1, 1)
+select values(a) from t
+=> RS NULL
+select values(nosuch) from t
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+select 1 from t where values(nosuch) = 1
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+select 1 from t where values(T.NoSuch) = 1
+=> ERR 1054 Unknown column 'T.NoSuch' in 'field list'
+select b from t order by values(nosuch)
+=> ERR 1054 Unknown column 'nosuch' in 'order clause'
+select b from t group by b having values(nosuch) = 1
+=> ERR 1054 Unknown column 'nosuch' in 'having clause'
+select 1 from t join u on values(nosuch) = 1
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+select values(a) from t, u
+=> ERR 1052 Column 'a' in field list is ambiguous
+select 1 from t, u where values(a) = 1
+=> ERR 1052 Column 'a' in field list is ambiguous
+select 1 from t, u where values(u.a) is null
+=> RS 
+select (select values(b) from u) from t
+=> ERR 1054 Unknown column 'b' in 'field list'
+update t set b = values(nosuch)
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+update t set b = values(a)
+insert into t values(1, 2) on duplicate key update b = values(nosuch)
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+insert into t values(1, 2) on duplicate key update b = values(NoSuch) + 1
+=> ERR 1054 Unknown column 'NoSuch' in 'field list'
+insert into t values(1, 3) on duplicate key update b = values(b) + 1
+insert into t select a, c from u on duplicate key update b = values(c)
+=> ERR 1054 Unknown column 'c' in 'field list'
+insert into t(a, b) values(3, values(a))
+insert into t(a, b) values(4, values(nosuch))
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+delete from t where values(nosuch) = 1
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+select * from t
+=> RS 1|4;3|NULL

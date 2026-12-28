@@ -2245,14 +2245,16 @@ fn func_call_to_expression(name: &str, args: &[Expr], resolver: &impl ColumnReso
             ));
         }
         if let [Expr::Column(path)] = args {
-            if let Some((offset, ret_tp)) = resolver.resolve_values(path) {
-                return tidb_expr::builtin_other::new_values_func(
-                    &tidb_expr::builtin::ResolverBuildContext(resolver),
-                    offset,
-                    ret_tp,
-                )
-                .map(Expression::from);
-            }
+            let Some((offset, ret_tp)) = resolver.resolve_values(path)? else {
+                // Go `OrigColName`, whatever clause is rewritten.
+                return Err(EvalError::UnknownColumnInClause(path.join("."), "field list"));
+            };
+            return tidb_expr::builtin_other::new_values_func(
+                &tidb_expr::builtin::ResolverBuildContext(resolver),
+                offset,
+                ret_tp,
+            )
+            .map(Expression::from);
         }
     }
     if lowered == "grouping" {

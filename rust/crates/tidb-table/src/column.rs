@@ -235,7 +235,7 @@ fn cast_raw_value(
     } else {
         field_type
     };
-    let mut cast = cast_column_value(
+    let cast = cast_column_value(
         value,
         conversion_type,
         column,
@@ -244,7 +244,24 @@ fn cast_raw_value(
         &RawCast { return_err },
         force_ignore_truncate,
         flags,
-    )?;
+    );
+    // Go returns before it reads `forceIgnoreTruncate` under `returnErr`, and
+    // with the error of `handleZeroDatetime`.
+    let drops_error = force_ignore_truncate
+        && !return_err
+        && !matches!(
+            field_type.code(),
+            tidb_datatype::FieldTypeCode::Date
+                | tidb_datatype::FieldTypeCode::Datetime
+                | tidb_datatype::FieldTypeCode::Timestamp
+        );
+    let mut cast = match cast {
+        // Go `forceIgnoreTruncate`: `err = nil` whatever the error is, and the
+        // value the conversion left is the column's.
+        Err(CastError::Column(_, value)) if drops_error => *value,
+        Err(CastError::Eval(_)) if drops_error => Datum::Null,
+        cast => cast?,
+    };
     if legacy_enum_set {
         match &mut cast {
             Datum::Enum(_, collation) | Datum::Set(_, collation) => {

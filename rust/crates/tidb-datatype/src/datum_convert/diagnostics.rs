@@ -98,6 +98,30 @@ mod tests {
         assert!(matches!(converted.value, Datum::Time(time) if time.is_zero()));
     }
 
+    /// Go `StrToInt`'s range error is `ErrOverflow.GenWithStackByArgs`, so
+    /// `tidb_redact_log` hides the value in it.
+    #[test]
+    fn an_integer_range_error_hides_its_value_under_redaction() {
+        use tidb_mysql::errors::{redaction_mode, set_redaction_mode, RedactionMode};
+        struct Restore(RedactionMode);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_redaction_mode(self.0);
+            }
+        }
+        let _restore = Restore(redaction_mode());
+        set_redaction_mode(RedactionMode::Enabled);
+        let converted = Datum::new_string_datum("99999999999999999999999")
+            .convert_to_in_context(
+                &FieldType::new(FieldTypeCode::Tiny),
+                &ConversionContext::strict(),
+                SessionTimeZone::utc_ref(),
+            )
+            .unwrap();
+        let error = converted.error.unwrap().to_sql_error();
+        assert_eq!((error.code, error.message.as_str()), (1690, "BIGINT value is out of range in '?'"));
+    }
+
     #[test]
     fn numeric_production_batch_decimal_source_errors_survive_fitting() {
         for (input, code, message) in [
@@ -1082,7 +1106,7 @@ impl<'a, 'w> Diagnostics<'a, 'w> {
             })) => {
                 // StrToInt's ParseInt failure replaces its prefix error.
                 self.replace_error(|| {
-                    ERR_OVERFLOW.generate(format!("BIGINT value is out of range in '{value}'",))
+                    ERR_OVERFLOW.generate(crate::types_errors::overflow_text("BIGINT", value))
                 });
             }
             Some(_) => self.unmapped = true,

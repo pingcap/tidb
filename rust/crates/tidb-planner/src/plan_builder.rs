@@ -1720,14 +1720,23 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         }
     }
 
-    fn resolve_values(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType)> {
-        if let Some((target_len, schema, names)) = self.values_scope {
-            let index = find_field_name(&names[..target_len.min(names.len())], path).ok()??;
-            let field_type = schema.columns.get(index)?.ret_type.clone()?;
-            return Some((index, field_type.into_inner()));
-        }
-        let (index, field_type, _) = self.resolve(path)?;
-        Some((index, field_type))
+    fn resolve_values(&self, path: &[tidb_ast::Name]) -> Result<Option<(usize, FieldType)>, EvalError> {
+        let column = match self.values_scope {
+            Some((target_len, schema, names)) => {
+                find_field_name(&names[..target_len.min(names.len())], path).map(|index| {
+                    let index = index?;
+                    let mut column = schema.columns.get(index)?.clone();
+                    column.index = index as i64;
+                    Some(column)
+                })
+            }
+            None => self.scope_column(path),
+        };
+        // Go: `v.Name`, the name without its qualifier.
+        let column = column.map_err(|AmbiguousName| {
+            EvalError::Conversion(ambiguous_column(path.last().map_or("", |name| name.as_str())))
+        })?;
+        Ok(column.and_then(|column| Some((column.index as usize, column.ret_type?.into_inner()))))
     }
 
     fn resolve_default_in_query(&self, path: &[tidb_ast::Name]) -> Option<Result<Expression, EvalError>> {
