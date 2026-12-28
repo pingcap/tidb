@@ -108,6 +108,15 @@ impl Merge {
 /// The kinds both the merge and the hash join test compare.
 const OUTER_KINDS: [JoinType; 3] = [JoinType::Inner, JoinType::LeftOuter, JoinType::RightOuter];
 
+/// Go `TestMergeJoinInDisk`'s failpoint: the join waits for the spill it
+/// starts, which may otherwise come after its end.
+fn wait_for_spill() -> tidb_failpoint::Guard {
+    tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill",
+        "return(true)",
+    )
+}
+
 /// What the statement wrote to spill files at most.
 fn spilled_bytes(memory: &StatementMemory) -> i64 {
     memory.stmt_disk_tracker().max_consumed()
@@ -328,6 +337,7 @@ fn an_outer_join_without_filters_reads_only_the_required_rows() {
 /// cancelling the statement or retaining every datum row in memory.
 #[test]
 fn a_large_duplicate_group_spills_and_matches_the_unspilled_result() {
+    let _spill = wait_for_spill();
     let roomy = StatementMemory::default();
     let expected = run(&mut large_duplicate_group_merge(roomy.clone()));
     assert_eq!(spilled_bytes(&roomy), 0);
@@ -343,6 +353,7 @@ fn a_large_duplicate_group_spills_and_matches_the_unspilled_result() {
 /// result chunks smaller than it, and ends in the child's own chunk.
 #[test]
 fn a_spilled_group_is_read_once_per_outer_row() {
+    let _spill = wait_for_spill();
     let left = (0..3).map(|value| vec![Datum::Int(1), Datum::Int(value)]).collect::<Vec<_>>();
     let right = (0..5000)
         .map(|value| vec![Datum::Int(1), Datum::Int(value)])
@@ -373,6 +384,7 @@ fn a_spilled_group_is_read_once_per_outer_row() {
 /// whole disk-backed group as one oversized output chunk.
 #[test]
 fn spilled_merge_cross_product_honors_required_rows() {
+    let _spill = wait_for_spill();
     let memory = StatementMemory::new(64 * 1024, OomAction::Cancel, 1);
     let mut join = large_duplicate_group_merge(memory.clone());
     join.open().unwrap();
@@ -400,6 +412,7 @@ fn spilled_merge_cross_product_honors_required_rows() {
 /// duplicate fanout.
 #[test]
 fn right_merge_spills_its_left_inner_group() {
+    let _spill = wait_for_spill();
     let left: Vec<Vec<Datum>> = (0..5000)
         .map(|value| vec![Datum::Int(1), Datum::Int(value)])
         .collect();

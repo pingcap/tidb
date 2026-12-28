@@ -571,6 +571,9 @@ fn dml_batch_late_previous_authority_drop_cannot_unbind_current_oom_action() {
 fn dml_batch_live_quota_cancels_all_physical_write_sources_without_changes() {
     let mut session = Session::new();
     cancel_on_oom(&mut session);
+    // Else the joins' build side starts a spill first, and the statement may
+    // end before that is done and the quota is looked at again.
+    session.run("SET GLOBAL tidb_enable_tmp_storage_on_oom = 0").unwrap();
     session
         .run("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)")
         .unwrap();
