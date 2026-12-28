@@ -17,15 +17,14 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::sync::LazyLock;
 
-use tidb_expr::infer_pushdown::ExprPushDownBlacklist;
 use tidb_hack::shared::Shared;
 use tidb_planner_cardinality::derive_stats::ScaleByExpectCnt;
 use tidb_planner_core_base::PlanIdAllocator;
 use tidb_planner_core_operator_logicalop::BaseLogicalPlan;
 use tidb_planner_property::stats_info::StatsInfo;
 use tidb_planner_property::PhysicalProperty;
+use tidb_sessionctx::StmtContext;
 
 use crate::enforce::MppWarningSink;
 
@@ -34,10 +33,8 @@ use crate::enforce::MppWarningSink;
 pub struct ExhaustContext<'a> {
     /// Go `SessionVars.PlanID`.
     pub allocator: &'a PlanIdAllocator,
-    /// The statement context's warnings; none without a session.
-    pub session: Option<&'a dyn MppWarningSink>,
-    /// Go `mysql.expr_pushdown_blacklist`.
-    pub blacklist: &'a ExprPushDownBlacklist,
+    /// Go `p.SCtx()`: the statement, its session variables and its warnings.
+    pub sctx: &'a StmtContext,
     /// The plans whose conflicting hints were reset (see
     /// [`ExhaustContext::reset_hints`]).
     pub hint_reset_plans: Option<&'a RefCell<BTreeSet<i32>>>,
@@ -47,50 +44,24 @@ pub struct ExhaustContext<'a> {
     pub mpp_allowed: bool,
     /// TiFlash is one of `SessionVars.GetIsolationReadEngines()`.
     pub tiflash_in_isolation_read: bool,
-    /// Go `SessionVars.AllowProjectionPushDown`.
-    pub allow_projection_push_down: bool,
-    /// Go `SessionVars.AllowDistinctAggPushDown`.
-    pub allow_distinct_agg_push_down: bool,
-    /// Go `SessionVars.EnableSkewDistinctAgg`.
-    pub enable_skew_distinct_agg: bool,
-    /// Go `SessionVars.IsPartialOrderedIndexForTopNEnabled()`.
-    pub partial_ordered_index_for_topn: bool,
-    /// Go `StmtCtx.DisableSkipScan`.
-    pub disable_skip_scan: bool,
-    /// Go `SQLMode.HasOnlyFullGroupBy()`.
-    pub only_full_group_by: bool,
     /// The switch behind [`ExhaustContext::get_enable_skip_scan`].
     pub enable_skip_scan: bool,
-    /// Go `SessionVars.OptOrderingIdxSelRatio`.
-    pub ordering_index_selectivity_ratio: f64,
-    /// Go `SessionVars.DisableHashJoin`.
-    pub disable_hash_join: bool,
     /// Go `SessionVars.HashJoinConcurrency()`.
     pub hash_join_concurrency: usize,
 }
 
 impl<'a> ExhaustContext<'a> {
-    /// A session with no MPP and nothing pushed down but what always is.
+    /// The enumeration of `sctx`'s statement in a session with no MPP.
     #[must_use]
-    pub fn new(allocator: &'a PlanIdAllocator) -> Self {
-        static NOTHING: LazyLock<ExprPushDownBlacklist> = LazyLock::new(ExprPushDownBlacklist::default);
+    pub const fn new(sctx: &'a StmtContext, allocator: &'a PlanIdAllocator) -> Self {
         Self {
             allocator,
-            session: None,
-            blacklist: &NOTHING,
+            sctx,
             hint_reset_plans: None,
             skew_ratio: 1.0,
             mpp_allowed: false,
             tiflash_in_isolation_read: true,
-            allow_projection_push_down: false,
-            allow_distinct_agg_push_down: false,
-            enable_skew_distinct_agg: false,
-            partial_ordered_index_for_topn: false,
-            disable_skip_scan: false,
-            only_full_group_by: true,
             enable_skip_scan: false,
-            ordering_index_selectivity_ratio: 0.0,
-            disable_hash_join: false,
             hash_join_concurrency: 5,
         }
     }
@@ -104,16 +75,12 @@ impl<'a> ExhaustContext<'a> {
 
     /// [`tidb_sessionctx::StmtContext::raise_warning_when_mpp_enforced`] of the session, if any.
     pub fn raise_warning_when_mpp_enforced(&self, message: &str) {
-        if let Some(session) = self.session {
-            session.raise_mpp_warning(format_args!("{message}"));
-        }
+        self.sctx.raise_warning_when_mpp_enforced(format_args!("{message}"));
     }
 
     /// Go `StmtCtx.SetHintWarning`.
     pub fn set_hint_warning(&self, message: &str) {
-        if let Some(session) = self.session {
-            session.set_hint_warning(message);
-        }
+        MppWarningSink::set_hint_warning(self.sctx, message);
     }
 
     /// Go's `PreferAggType = 0` / `PreferJoinType = 0` on the logical plan

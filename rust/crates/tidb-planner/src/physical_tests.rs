@@ -1243,16 +1243,16 @@ fn max_one_row_enumeration_needs_an_orderless_root_property() {
         ..PhysicalProperty::default()
     };
     assert!(
-        exhaust_physical_plans_4_logical_max_one_row(&logical, &ordered, &ExhaustContext::new(&allocator)).is_empty()
+        exhaust_physical_plans_4_logical_max_one_row(&logical, &ordered, &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator)).is_empty()
     );
 
     let mpp = PhysicalProperty {
         task_tp: TaskType::Mpp,
         ..PhysicalProperty::default()
     };
-    assert!(exhaust_physical_plans_4_logical_max_one_row(&logical, &mpp, &ExhaustContext::new(&allocator)).is_empty());
+    assert!(exhaust_physical_plans_4_logical_max_one_row(&logical, &mpp, &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator)).is_empty());
 
-    let plans = exhaust_physical_plans_4_logical_max_one_row(&logical, &PhysicalProperty::default(), &ExhaustContext::new(&allocator));
+    let plans = exhaust_physical_plans_4_logical_max_one_row(&logical, &PhysicalProperty::default(), &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator));
     assert_eq!(plans.len(), 1);
     let PhysicalPlan::MaxOneRow(mor) = &plans[0] else {
         panic!("a PhysicalMaxOneRow, got {:?}", plans[0]);
@@ -1278,7 +1278,7 @@ fn max_one_row_and_hash_agg_preserve_the_no_cop_requirement() {
     };
 
     let max = LogicalMaxOneRow::new(BaseLogicalPlan::new(&allocator, LogicalMaxOneRow::TYPE, 0));
-    let plans = exhaust_physical_plans_4_logical_max_one_row(&max, &required, &ExhaustContext::new(&allocator));
+    let plans = exhaust_physical_plans_4_logical_max_one_row(&max, &required, &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator));
     let PhysicalPlan::MaxOneRow(max) = &plans[0] else {
         panic!("a PhysicalMaxOneRow, got {:?}", plans[0]);
     };
@@ -1291,7 +1291,7 @@ fn max_one_row_and_hash_agg_preserve_the_no_cop_requirement() {
         Vec::new(),
         Vec::new(),
     );
-    let plans = get_hash_aggs(&aggregation, &required, 0, &ExhaustContext::new(&allocator));
+    let plans = get_hash_aggs(&aggregation, &required, 0, &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator));
     assert_eq!(plans.len(), 1, "NoCopPushDown admits only root HashAgg");
     let PhysicalPlan::HashAgg(hash) = &plans[0] else {
         panic!("a PhysicalHashAgg, got {:?}", plans[0]);
@@ -1330,12 +1330,14 @@ fn mpp_hash_agg_enumeration_matches_go_run_modes() {
     let aggregation =
         LogicalAggregation::new(base, vec![count], vec![Expression::Column(input.clone())]);
     let root = PhysicalProperty::default();
-    let plans = get_hash_aggs(&aggregation, &root, 0, &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&allocator) });
+    let plans = get_hash_aggs(&aggregation, &root, 0, &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator) });
     for (store, admits_mpp) in [("tikv", true), ("tiflash", false)] {
-        let blacklist = std::collections::HashMap::from([(
+        let blacklists = tidb_sessionctx::pushdown_blacklists::PushdownBlacklists::default();
+        blacklists.publish_expressions(std::collections::HashMap::from([(
             "count".into(), tidb_expr::infer_pushdown::blacklist_store_mask(store),
-        )]);
-        let candidates = get_hash_aggs(&aggregation, &root, 0, &ExhaustContext { mpp_allowed: true, blacklist: &blacklist, ..ExhaustContext::new(&allocator) });
+        )]));
+        let sctx = tidb_sessionctx::StmtContext::for_query().refresh_pushdown_blacklists(&blacklists);
+        let candidates = get_hash_aggs(&aggregation, &root, 0, &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&sctx, &allocator) });
         assert_eq!(candidates.iter().any(|candidate| matches!(candidate,
             PhysicalPlan::HashAgg(agg) if agg.mpp_run_mode != AggMppRunMode::NoMpp
         )), admits_mpp, "MPP enumeration must use the {store} blacklist mask");
@@ -1578,7 +1580,7 @@ fn a_selection_enumerates_one_root_candidate_with_scaled_stats() {
         can_add_enforcer: true,
         ..PhysicalProperty::default()
     };
-    let plans = exhaust_physical_plans_4_logical_selection(&selection, &prop, &ExhaustContext::new(&allocator));
+    let plans = exhaust_physical_plans_4_logical_selection(&selection, &prop, &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator));
     assert_eq!(plans.len(), 1);
     let PhysicalPlan::Selection(built) = &plans[0] else {
         panic!("a Selection, got {:?}", plans[0]);
@@ -1607,7 +1609,7 @@ fn selection_and_projection_emit_tiflash_candidates_when_mpp_is_allowed() {
         .set_stats(Some(StatsInfo::new(10.0, [])));
     selection_base.set_has_tiflash(true);
     let selection = LogicalSelection::new(selection_base, Vec::new());
-    let selection_plans = exhaust_physical_plans_4_logical_selection(&selection, &PhysicalProperty::default(), &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&allocator) });
+    let selection_plans = exhaust_physical_plans_4_logical_selection(&selection, &PhysicalProperty::default(), &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator) });
     assert_eq!(selection_plans.len(), 2);
     assert_eq!(
         selection_plans[1]
@@ -1624,7 +1626,7 @@ fn selection_and_projection_emit_tiflash_candidates_when_mpp_is_allowed() {
         .set_stats(Some(StatsInfo::new(10.0, [])));
     projection_base.set_has_tiflash(true);
     let projection = LogicalProjection::new(projection_base, Vec::new());
-    let projection_plans = exhaust_physical_plans_4_logical_projection(&projection, &PhysicalProperty::default(), &ExhaustContext { allow_projection_push_down: true, mpp_allowed: true, ..ExhaustContext::new(&allocator) });
+    let projection_plans = exhaust_physical_plans_4_logical_projection(&projection, &PhysicalProperty::default(), &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator) });
     assert_eq!(projection_plans.len(), 2);
     assert_eq!(
         projection_plans[1]
@@ -1655,12 +1657,14 @@ fn published_blacklist_prevents_remote_candidate_enumeration() {
     let projection = LogicalProjection::new(base, vec![expression]);
     let prop = PhysicalProperty::default();
     for (store, expected_mpp) in [("tikv", true), ("tiflash", false)] {
-        let blacklist = std::collections::HashMap::from([(
+        let blacklists = tidb_sessionctx::pushdown_blacklists::PushdownBlacklists::default();
+        blacklists.publish_expressions(std::collections::HashMap::from([(
             "gt".into(),
             tidb_expr::infer_pushdown::blacklist_store_mask(store),
-        )]);
-        let selections = exhaust_physical_plans_4_logical_selection(&selection, &prop, &ExhaustContext { mpp_allowed: true, blacklist: &blacklist, ..ExhaustContext::new(&allocator) });
-        let projections = exhaust_physical_plans_4_logical_projection(&projection, &prop, &ExhaustContext { allow_projection_push_down: true, mpp_allowed: true, blacklist: &blacklist, ..ExhaustContext::new(&allocator) });
+        )]));
+        let sctx = tidb_sessionctx::StmtContext::for_query().refresh_pushdown_blacklists(&blacklists);
+        let selections = exhaust_physical_plans_4_logical_selection(&selection, &prop, &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&sctx, &allocator) });
+        let projections = exhaust_physical_plans_4_logical_projection(&projection, &prop, &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&sctx, &allocator) });
         for candidates in [selections, projections] {
             assert_eq!(
                 candidates
@@ -1718,7 +1722,7 @@ fn a_projection_maps_the_order_or_refuses_and_drops_constant_items() {
     // A scalar-function item refuses the enumeration entirely.
     let prop = PhysicalProperty::new(TaskType::Root, &tidb_planner_property::columns_with_unique_ids(&[103]), false, f64::MAX, false);
     assert!(
-        exhaust_physical_plans_4_logical_projection(&projection, &prop, &ExhaustContext { allow_projection_push_down: true, ..ExhaustContext::new(&allocator) })
+        exhaust_physical_plans_4_logical_projection(&projection, &prop, &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator))
             .is_empty()
     );
 }
@@ -1792,7 +1796,7 @@ fn a_physical_sort_retains_scalar_by_items_like_go() {
     let sort = LogicalSort::new(base, vec![ByItems::new(expression.clone(), true)]);
 
     let plans =
-        exhaust_physical_plans_4_logical_sort(&sort, &PhysicalProperty::default(), &ExhaustContext::new(&allocator));
+        exhaust_physical_plans_4_logical_sort(&sort, &PhysicalProperty::default(), &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator));
     // Go `GetPropByOrderByItemsContainScalarFunc`: `col + 1` follows `col`'s
     // order, so beside the PhysicalSort there is a non-column NominalSort
     // asking the child for `col` descending; both keep the full ByItems.
@@ -1824,14 +1828,14 @@ fn a_limit_enumerates_the_three_task_types_in_order() {
     let limit = LogicalLimit::new(base, 5, 20);
 
     let sorted = PhysicalProperty::new(TaskType::Root, &tidb_planner_property::columns_with_unique_ids(&[1]), false, f64::MAX, false);
-    assert!(exhaust_physical_plans_4_logical_limit(&limit, &sorted, &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&allocator) }).is_empty());
+    assert!(exhaust_physical_plans_4_logical_limit(&limit, &sorted, &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator) }).is_empty());
 
     let required = PhysicalProperty {
         cte_producer_status: tidb_planner_property::CteProducerStatus::AllCteCanMpp,
         no_cop_push_down: true,
         ..PhysicalProperty::default()
     };
-    let plans = exhaust_physical_plans_4_logical_limit(&limit, &required, &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&allocator) });
+    let plans = exhaust_physical_plans_4_logical_limit(&limit, &required, &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator) });
     assert_eq!(plans.len(), 3);
     let expected = [
         TaskType::CopSingleRead,
@@ -1873,10 +1877,10 @@ fn a_lock_enumerates_one_candidate_and_explains_go_style() {
 
     let mut mpp = PhysicalProperty::default();
     mpp.task_tp = TaskType::Mpp;
-    assert!(exhaust_physical_plans_4_logical_lock(&lock, &mpp, &ExhaustContext::new(&allocator)).is_empty());
+    assert!(exhaust_physical_plans_4_logical_lock(&lock, &mpp, &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator)).is_empty());
 
     let plans =
-        exhaust_physical_plans_4_logical_lock(&lock, &PhysicalProperty::default(), &ExhaustContext::new(&allocator));
+        exhaust_physical_plans_4_logical_lock(&lock, &PhysicalProperty::default(), &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator));
     assert_eq!(plans.len(), 1);
     let PhysicalPlan::Lock(built) = &plans[0] else {
         panic!("a Lock, got {:?}", plans[0]);
@@ -1911,7 +1915,7 @@ fn a_union_all_fans_one_child_property_per_child() {
 
     let sorted = PhysicalProperty::new(TaskType::Root, &tidb_planner_property::columns_with_unique_ids(&[1]), false, f64::MAX, false);
     assert!(
-        exhaust_physical_plans_4_logical_union_all(&union, &sorted, &ExhaustContext::new(&allocator)).is_empty()
+        exhaust_physical_plans_4_logical_union_all(&union, &sorted, &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator)).is_empty()
     );
 
     let prop = PhysicalProperty {
@@ -1920,7 +1924,7 @@ fn a_union_all_fans_one_child_property_per_child() {
         no_cop_push_down: true,
         ..PhysicalProperty::default()
     };
-    let plans = exhaust_physical_plans_4_logical_union_all(&union, &prop, &ExhaustContext::new(&allocator));
+    let plans = exhaust_physical_plans_4_logical_union_all(&union, &prop, &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator));
     assert_eq!(plans.len(), 1);
     let PhysicalPlan::UnionAll(built) = &plans[0] else {
         panic!("a UnionAll, got {:?}", plans[0]);
@@ -1939,7 +1943,7 @@ fn a_union_all_fans_one_child_property_per_child() {
 
     let partition = LogicalPartitionUnionAll { union_all: union };
     let plans =
-        exhaust_physical_plans_4_logical_partition_union_all(&partition, &prop, &ExhaustContext::new(&allocator));
+        exhaust_physical_plans_4_logical_partition_union_all(&partition, &prop, &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator));
     assert_eq!(plans[0].base().base.tp(), "PartitionUnion", "re-stamped");
 }
 
@@ -1967,7 +1971,7 @@ fn a_sequence_plans_producers_at_root_and_stamps_some_cte_failed_mpp() {
     let prop = PhysicalProperty::new(TaskType::Root, &tidb_planner_property::columns_with_unique_ids(&[9]), false, 100.0, false);
     // MPP is allowed, but the required order keeps the all-MPP choice out
     // (`prop.IsSortItemEmpty()`).
-    let plans = exhaust_physical_plans_4_logical_sequence(&sequence, &prop, &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&allocator) });
+    let plans = exhaust_physical_plans_4_logical_sequence(&sequence, &prop, &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator) });
     assert_eq!(plans.len(), 1);
     let PhysicalPlan::Sequence(built) = &plans[0] else {
         panic!("a Sequence, got {:?}", plans[0]);
@@ -2310,8 +2314,8 @@ fn limit_candidates_wrap_uint64_row_bounds_like_go() {
         );
         let prop = PhysicalProperty::default();
         for plans in [
-            exhaust_physical_plans_4_logical_limit(&limit, &prop, &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&allocator) }),
-            exhaust_physical_plans_4_logical_top_n(&topn, &prop, &ExhaustContext::new(&allocator)).0.swap_remove(1),
+            exhaust_physical_plans_4_logical_limit(&limit, &prop, &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator) }),
+            exhaust_physical_plans_4_logical_top_n(&topn, &prop, &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator)).0.swap_remove(1),
         ] {
             assert_eq!(plans.len(), 3);
             for plan in plans {
@@ -2765,7 +2769,7 @@ fn test_physical_cte_class_sharing() {
     );
     drop(retained);
     let storage =
-        exhaust_physical_plans_4_logical_cte(&logical, &PhysicalProperty::default(), &ExhaustContext::new(&allocator))
+        exhaust_physical_plans_4_logical_cte(&logical, &PhysicalProperty::default(), &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator))
             .remove(0)
             .deep_clone();
     let PhysicalPlan::CTEStorage(storage) = storage else {

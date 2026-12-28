@@ -275,22 +275,13 @@ impl<'a> DispatchContext<'a> {
     /// What the enumeration of physical operators reads of the statement.
     pub(crate) fn exhaust_context(&self) -> ExhaustContext<'_> {
         ExhaustContext {
+            sctx: self.sctx,
             allocator: self.allocator,
-            session: Some(self.sctx),
-            blacklist: self.sctx.expr_pushdown_blacklist(),
             hint_reset_plans: Some(&self.hint_reset_plans),
             skew_ratio: self.session.scale_ndv_skew_ratio,
             mpp_allowed: self.session.mpp_allowed,
             tiflash_in_isolation_read: self.isolation_read.tiflash,
-            allow_projection_push_down: self.sctx.allow_projection_push_down(),
-            allow_distinct_agg_push_down: self.sctx.allow_distinct_agg_push_down(),
-            enable_skew_distinct_agg: self.sctx.enable_skew_distinct_agg(),
-            partial_ordered_index_for_topn: self.sctx.is_partial_ordered_index_for_top_n_enabled(),
-            disable_skip_scan: self.sctx.disable_skip_scan(),
-            only_full_group_by: self.sctx.only_full_group_by(),
             enable_skip_scan: self.session.enable_skip_scan,
-            ordering_index_selectivity_ratio: self.sctx.opt_ordering_idx_sel_ratio(),
-            disable_hash_join: !self.sctx.enable_hash_join(),
             hash_join_concurrency: self.session.hash_join_concurrency.max(1.0) as usize,
         }
     }

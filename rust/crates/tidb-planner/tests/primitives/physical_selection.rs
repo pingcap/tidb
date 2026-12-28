@@ -39,7 +39,7 @@ fn logical_selection_enumerates_the_wired_physical_operator() {
     };
 
     let candidates =
-        exhaust_physical_plans_4_logical_selection(&logical, &property, &ExhaustContext::new(&allocator));
+        exhaust_physical_plans_4_logical_selection(&logical, &property, &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator));
     let [PhysicalPlan::Selection(selection)] = candidates.as_slice() else {
         panic!("Go's Selection enumeration must return one wired Selection")
     };
@@ -58,7 +58,7 @@ fn physical_selection_carries_go_fine_grained_shuffle_metadata_directly() {
         BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0),
         Vec::new(),
     );
-    let mut candidates = exhaust_physical_plans_4_logical_selection(&logical, &PhysicalProperty::default(), &ExhaustContext::new(&allocator));
+    let mut candidates = exhaust_physical_plans_4_logical_selection(&logical, &PhysicalProperty::default(), &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator));
     let PhysicalPlan::Selection(selection) = &mut candidates[0] else {
         unreachable!()
     };
