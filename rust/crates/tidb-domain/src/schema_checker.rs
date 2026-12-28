@@ -35,23 +35,6 @@
 //!
 //! Narrowings, all named:
 //!
-//! - `// boundary:` Go `pkg/infoschema/validatorapi.Validator` — Go embeds
-//!   the whole interface into `SchemaChecker` so the struct *is* a
-//!   validator. Here only the one method this file calls is required, as
-//!   [`SchemaValidator`]. The `pkg/infoschema/isvalidator` implementation of
-//!   that interface is already ported, as
-//!   `tidb_infoschema_isvalidator::SchemaValidator`; it is deliberately not
-//!   depended on, because `tidb-exec` pulls in `tidb-planner` and
-//!   `tidb-executor`, and `pkg/domain` must stay below them. The `domain.go`
-//!   batch should collapse the two by writing a blanket impl of this trait
-//!   for `tidb_infoschema_isvalidator::Validator`.
-//! - `// boundary:` Go
-//!   `github.com/tikv/client-go/v2/txnkv/transaction.RelatedSchemaChange` —
-//!   re-declared locally as [`RelatedSchemaChange`] for the same reason;
-//!   field-for-field identical to
-//!   `tidb_infoschema_isvalidator::RelatedSchemaChange`.
-//! - `// boundary:` Go `pkg/infoschema/validatorapi.Result` — re-declared as
-//!   [`CheckResult`], same three variants.
 //! - `// boundary:` Go `github.com/tikv/client-go/v2/tikv.SchemaVer` — the
 //!   one-method interface `CheckBySchemaVer` takes. Reproduced as
 //!   [`SchemaVer`], with `intSchemaVer` as [`IntSchemaVer`].
@@ -71,35 +54,8 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tidb_errno::{errcode, errname};
+use tidb_infoschema_isvalidator::{RelatedSchemaChange, Result as CheckResult, Validator};
 use tidb_metrics::session::SCHEMA_LEASE_ERROR_COUNTER;
-
-/// Go `validatorapi.Result`: the verdict of one validator check.
-///
-/// boundary: Go `pkg/infoschema/validatorapi.Result`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CheckResult {
-    /// Go `ResultSucc`: the check passes.
-    #[default]
-    Succ,
-    /// Go `ResultFail`: the schema changed under the transaction.
-    Fail,
-    /// Go `ResultUnknown`: the validator cannot tell yet — retry.
-    Unknown,
-}
-
-/// The schema change the validator reports alongside a failed check.
-///
-/// boundary: Go
-/// `github.com/tikv/client-go/v2/txnkv/transaction.RelatedSchemaChange`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RelatedSchemaChange {
-    /// Go `PhyTblIDS`: physical table IDs the change touched.
-    pub phy_tbl_ids: Vec<i64>,
-    /// Go `ActionTypes`: the DDL action type per entry of `phy_tbl_ids`.
-    pub action_types: Vec<u64>,
-    /// Go `Amendable`. Carried for shape; this file never reads it.
-    pub amendable: bool,
-}
 
 /// Go `tikv.SchemaVer`: anything that can name a schema version.
 ///
@@ -117,26 +73,6 @@ impl SchemaVer for IntSchemaVer {
     fn schema_meta_version(&self) -> i64 {
         self.0
     }
-}
-
-/// The single validator method `schema_checker.go` calls.
-///
-/// boundary: Go `pkg/infoschema/validatorapi.Validator` — narrowed to
-/// `Check`, the only method this file uses. See the module doc for why the
-/// already-ported `tidb_infoschema_isvalidator::Validator` is not reused
-/// directly.
-pub trait SchemaValidator {
-    /// Go `Validator.Check`.
-    ///
-    /// `None` for `related_physical_table_ids` is Go's nil slice, which
-    /// means "compare versions only"; `Some(&[])` is Go's empty slice.
-    fn check(
-        &self,
-        txn_ts: u64,
-        schema_ver: i64,
-        related_physical_table_ids: Option<&[i64]>,
-        need_check_schema_by_delta: bool,
-    ) -> (Option<RelatedSchemaChange>, CheckResult);
 }
 
 /// The retry loop's sleep, injectable so the loop is testable.
@@ -265,40 +201,59 @@ pub fn set_schema_out_of_date_retry_times(times: i32) {
 /// validator; here the validator is a borrowed field, since the embedded
 /// interface's other methods are never called through the checker in
 /// production code.
-pub struct SchemaChecker<'a, V: SchemaValidator + ?Sized, S: RetrySleeper = ThreadSleeper> {
+pub struct SchemaChecker<'a, V: Validator + ?Sized, S: RetrySleeper = ThreadSleeper> {
     /// Go's embedded `validatorapi.Validator`.
     pub validator: &'a V,
     /// Go `schemaVer`.
     pub schema_ver: i64,
-    /// Go `relatedTableIDs`. `None` is Go's nil slice — see
-    /// [`SchemaValidator::check`].
-    pub related_table_ids: Option<Vec<i64>>,
+    /// Go `relatedTableIDs`: the non-temporary physical IDs the transaction
+    /// wrote or skipped MDL on, checked when MDL is off or toggled off before
+    /// the check. `None` is Go's nil slice — see [`Validator::check`].
+    pub related_table_ids: Option<&'a [i64]>,
+    /// Go `skippedMDLTableIDs`: those whose MDL lock was skipped, the only ones
+    /// checked while MDL is enabled. Empty is Go's `!hasSkippedMDLTableIDs`.
+    pub skipped_mdl_table_ids: &'a [i64],
     /// Go `needCheckSchemaByDelta`.
     pub need_check_schema_by_delta: bool,
     /// boundary: Go `time.Sleep`.
     pub sleeper: S,
 }
 
-impl<'a, V: SchemaValidator + ?Sized> SchemaChecker<'a, V, ThreadSleeper> {
+impl<'a, V: Validator + ?Sized> SchemaChecker<'a, V, ThreadSleeper> {
     /// Go `NewSchemaChecker`.
     #[must_use]
     pub fn new(
         validator: &'a V,
         schema_ver: i64,
-        related_table_ids: Option<Vec<i64>>,
+        related_table_ids: Option<&'a [i64]>,
         need_check_schema_by_delta: bool,
     ) -> Self {
         Self {
             validator,
             schema_ver,
             related_table_ids,
+            skipped_mdl_table_ids: &[],
             need_check_schema_by_delta,
             sleeper: ThreadSleeper,
         }
     }
+
+    /// Go `NewSchemaCheckerWithSkippedMDL`.
+    #[must_use]
+    pub fn new_with_skipped_mdl(
+        validator: &'a V,
+        schema_ver: i64,
+        related_table_ids: &'a [i64],
+        skipped_mdl_table_ids: &'a [i64],
+    ) -> Self {
+        Self {
+            skipped_mdl_table_ids,
+            ..Self::new(validator, schema_ver, Some(related_table_ids), !skipped_mdl_table_ids.is_empty())
+        }
+    }
 }
 
-impl<V: SchemaValidator + ?Sized, S: RetrySleeper> SchemaChecker<'_, V, S> {
+impl<V: Validator + ?Sized, S: RetrySleeper> SchemaChecker<'_, V, S> {
     /// Go `SchemaChecker.Check`: check at the checker's own schema version.
     ///
     /// # Errors
@@ -333,14 +288,25 @@ impl<V: SchemaValidator + ?Sized, S: RetrySleeper> SchemaChecker<'_, V, S> {
         let mut remaining = retry_times;
         while remaining > 0 {
             remaining -= 1;
+            let check_ids = if !self.skipped_mdl_table_ids.is_empty() && tidb_vardef::is_mdl_enabled(false) {
+                Some(self.skipped_mdl_table_ids)
+            } else {
+                self.related_table_ids
+            };
             let (related_change, check_result) = self.validator.check(
                 txn_ts,
                 start_schema_ver.schema_meta_version(),
-                self.related_table_ids.as_deref(),
+                check_ids,
                 self.need_check_schema_by_delta,
             );
             match check_result {
-                CheckResult::Succ => return Ok(None),
+                CheckResult::Succ => {
+                    tidb_failpoint::inject_call_ref::<dyn Fn(&[i64]) + Send + Sync>(
+                        "github.com/pingcap/tidb/pkg/domain/afterSchemaCheckSucc",
+                        |call| call(self.related_table_ids.unwrap_or_default()),
+                    );
+                    return Ok(None);
+                }
                 CheckResult::Fail => {
                     SCHEMA_LEASE_ERROR_COUNTER.with_label_values(&["changed"]).inc();
                     return Err((related_change, SchemaCheckError::InfoSchemaChanged))
@@ -413,7 +379,18 @@ mod tests {
         }
     }
 
-    impl SchemaValidator for ScriptedValidator {
+    impl Validator for ScriptedValidator {
+        fn update(&self, _: u64, _: i64, _: i64, _: Option<&RelatedSchemaChange>) {}
+        fn stop(&self) {}
+        fn restart(&self, _: i64) {}
+        fn reset(&self) {}
+        fn is_started(&self) -> bool {
+            true
+        }
+        fn is_lease_expired(&self, _: i64) -> bool {
+            false
+        }
+
         fn check(
             &self,
             txn_ts: u64,
@@ -451,12 +428,13 @@ mod tests {
         v: &'a ScriptedValidator,
         s: CountingSleeper,
         schema_ver: i64,
-        related: Option<Vec<i64>>,
+        related: Option<&'a [i64]>,
     ) -> SchemaChecker<'a, ScriptedValidator, CountingSleeper> {
         SchemaChecker {
             validator: v,
             schema_ver,
             related_table_ids: related,
+            skipped_mdl_table_ids: &[],
             need_check_schema_by_delta: true,
             sleeper: s,
         }
@@ -466,7 +444,7 @@ mod tests {
     fn succ_returns_no_change_on_first_try() {
         let _knobs = Knobs::lock();
         let v = ScriptedValidator::new(vec![(None, CheckResult::Succ)]);
-        let c = checker(&v, CountingSleeper::default(), 4, Some(vec![3]));
+        let c = checker(&v, CountingSleeper::default(), 4, Some(&[3]));
         assert_eq!(c.check(1234), Ok(None));
         assert!(c.sleeper.slept.borrow().is_empty());
         assert_eq!(
@@ -484,7 +462,7 @@ mod tests {
             amendable: false,
         };
         let v = ScriptedValidator::new(vec![(Some(change.clone()), CheckResult::Fail)]);
-        let c = checker(&v, CountingSleeper::default(), 1, Some(vec![2]));
+        let c = checker(&v, CountingSleeper::default(), 1, Some(&[2]));
         let changed = SCHEMA_LEASE_ERROR_COUNTER.with_label_values(&["changed"]);
         let before = changed.get();
         assert_eq!(
@@ -503,7 +481,7 @@ mod tests {
             (None, CheckResult::Unknown),
             (None, CheckResult::Succ),
         ]);
-        let c = checker(&v, CountingSleeper::default(), 4, Some(vec![3]));
+        let c = checker(&v, CountingSleeper::default(), 4, Some(&[3]));
         assert_eq!(c.check(1), Ok(None));
         assert_eq!(
             *c.sleeper.slept.borrow(),
@@ -561,9 +539,34 @@ mod tests {
         assert_eq!(c.validator.calls.borrow()[0].2, None);
         // An empty slice is distinct from nil, and stays distinct.
         let v2 = ScriptedValidator::new(vec![(None, CheckResult::Succ)]);
-        let c2 = checker(&v2, CountingSleeper::default(), 4, Some(vec![]));
+        let c2 = checker(&v2, CountingSleeper::default(), 4, Some(&[]));
         assert_eq!(c2.check(1), Ok(None));
         assert_eq!(c2.validator.calls.borrow()[0].2, Some(vec![]));
+    }
+
+    /// Go `TestSchemaCheckerSimple`'s "delta check IDs and MDL disable
+    /// fallback".
+    #[test]
+    fn delta_check_ids_and_mdl_disable_fallback() {
+        let _knobs = Knobs::lock();
+        let v = tidb_infoschema_isvalidator::SchemaValidator::new(Duration::from_secs(1));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let ts = u64::try_from(now.as_nanos()).unwrap();
+        let changed = |table| RelatedSchemaChange { phy_tbl_ids: vec![table], action_types: vec![1], amendable: false };
+        // The older delta keeps version 10 within the retained window.
+        v.update(ts, 0, 10, Some(&changed(99)));
+        v.update(ts, 10, 12, Some(&changed(20)));
+
+        let original = tidb_vardef::is_mdl_enabled(false);
+        tidb_vardef::set_enable_mdl(true);
+        let checker = SchemaChecker::new_with_skipped_mdl(&v, 10, &[10, 20], &[10]);
+        assert_eq!(checker.check(ts), Ok(None));
+        // MDL is always on in NextGen.
+        if !tidb_config_kerneltype::is_next_gen() {
+            tidb_vardef::set_enable_mdl(false);
+            assert_eq!(checker.check(ts).unwrap_err().1, SchemaCheckError::InfoSchemaChanged);
+        }
+        tidb_vardef::set_enable_mdl(original);
     }
 
     #[test]

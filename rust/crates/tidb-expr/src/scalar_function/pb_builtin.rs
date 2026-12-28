@@ -918,7 +918,8 @@ impl PbBuiltin {
         self.signature
     }
 
-    pub(crate) fn new(signature: ScalarFuncSig) -> Option<Self> {
+    /// Go `getSignatureByPB`.
+    pub(crate) fn get_signature_by_pb(signature: ScalarFuncSig) -> Option<Self> {
         use ScalarFuncSig::*;
         let kernel = match signature {
             PlusInt => Kernel::Binary(BinaryOp::Plus, EvalType::Int),
@@ -1445,7 +1446,7 @@ impl PbBuiltin {
     /// returned: the signature the class set, decodable or not.
     pub(crate) fn of_builtin_func(signature: ScalarFuncSig, kernel: Option<Kernel>) -> Self {
         let kernel = kernel
-            .or_else(|| Self::new(signature).map(|builtin| builtin.kernel))
+            .or_else(|| Self::get_signature_by_pb(signature).map(|builtin| builtin.kernel))
             .or_else(|| Self::class_only(signature))
             .unwrap_or(Kernel::Values(class_kernels::not_yet_ported));
         Self { signature, kernel }
@@ -2465,7 +2466,7 @@ mod tests {
             .map(|(sig, domains)| (*sig, &domains[..]))
             .chain(rounding.iter().map(|(sig, domains)| (*sig, &domains[..])));
         for (sig, arg_types) in rows {
-            let Some(Kernel::Values(_)) = PbBuiltin::new(sig).map(|builtin| builtin.kernel) else {
+            let Some(Kernel::Values(_)) = PbBuiltin::get_signature_by_pb(sig).map(|builtin| builtin.kernel) else {
                 continue;
             };
             swept.insert(sig);

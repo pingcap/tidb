@@ -23,17 +23,13 @@
 //! when the validator is stopped or its lease ran out, `ErrInfoSchemaExpired`
 //! (8027) after `SchemaOutOfDateRetryTimes` retries.
 //!
-//! The node's validator is `tidb-exec`'s port; the checker's retry loop is
-//! `tidb-domain`'s. This module is the adapter between the two and the
-//! `tidb-kv` trait the coordinator calls.
+//! The checker is `tidb_domain::schema_checker`; this module makes it of what
+//! the coordinator knows at commit, behind the `tidb-kv` trait it calls.
 
 use std::sync::Arc;
 
-use tidb_domain::schema_checker::{
-    CheckResult, RelatedSchemaChange as DomainRelatedSchemaChange, SchemaChecker,
-    SchemaValidator as DomainSchemaValidator,
-};
-use tidb_infoschema_isvalidator::{Result as ValidatorResult, SchemaValidator, Validator};
+use tidb_domain::schema_checker::SchemaChecker;
+use tidb_infoschema_isvalidator::SchemaValidator;
 use tidb_kv::transaction::{SchemaLeaseChecker, SchemaLeaseError};
 
 /// One transaction's checker: Go `domain.NewSchemaChecker(validator,
@@ -90,10 +86,11 @@ impl SchemaLeaseChecker for SessionSchemaLeaseChecker {
                 related.push(*id);
             }
         }
-        if mdl_enabled && !self.skipped_mdl_table_ids.is_empty() {
-            return self.check_at(check_ts, self.schema_ver, Some(self.skipped_mdl_table_ids.clone()), true);
-        }
-        self.check_at(check_ts, self.schema_ver, Some(related), !mdl_enabled)
+        checked(if self.skipped_mdl_table_ids.is_empty() {
+            SchemaChecker::new(&*self.validator, self.schema_ver, Some(&related), !mdl_enabled)
+        } else {
+            SchemaChecker::new_with_skipped_mdl(&*self.validator, self.schema_ver, &related, &self.skipped_mdl_table_ids)
+        }, check_ts)
     }
 
     fn forces_two_phase_commit(&self) -> bool {
@@ -101,61 +98,15 @@ impl SchemaLeaseChecker for SessionSchemaLeaseChecker {
     }
 
     fn check_schema_ver(&self, check_ts: u64, schema_ver: i64) -> Result<(), SchemaLeaseError> {
-        self.check_at(check_ts, schema_ver, None, true)
+        checked(SchemaChecker::new(&*self.validator, schema_ver, None, true), check_ts)
     }
 }
 
-impl SessionSchemaLeaseChecker {
-    /// Go `checker.Check(txnTS)` over `NewSchemaChecker(validator,
-    /// schemaVer, relatedTableIDs, needCheckSchemaByDelta)`.
-    fn check_at(
-        &self,
-        check_ts: u64,
-        schema_ver: i64,
-        related_physical_table_ids: Option<Vec<i64>>,
-        need_check_schema_by_delta: bool,
-    ) -> Result<(), SchemaLeaseError> {
-        let adapter = ValidatorAdapter(&self.validator);
-        let checker = SchemaChecker::new(&adapter, schema_ver, related_physical_table_ids, need_check_schema_by_delta);
-        match checker.check(check_ts) {
-            Ok(_) => Ok(()),
-            Err((_, error)) => Err(SchemaLeaseError {
-                error: error.to_terror(),
-            }),
-        }
-    }
-}
-
-/// `tidb-domain`'s validator trait over `tidb-exec`'s validator: the two
-/// answer shapes are the same fields under different names.
-struct ValidatorAdapter<'a>(&'a SchemaValidator);
-
-impl DomainSchemaValidator for ValidatorAdapter<'_> {
-    fn check(
-        &self,
-        txn_ts: u64,
-        schema_ver: i64,
-        related_physical_table_ids: Option<&[i64]>,
-        need_check_schema_by_delta: bool,
-    ) -> (Option<DomainRelatedSchemaChange>, CheckResult) {
-        let (change, result) = Validator::check(
-            self.0,
-            txn_ts,
-            schema_ver,
-            related_physical_table_ids,
-            need_check_schema_by_delta,
-        );
-        let change = change.map(|change| DomainRelatedSchemaChange {
-            phy_tbl_ids: change.phy_tbl_ids,
-            action_types: change.action_types,
-            amendable: change.amendable,
-        });
-        let result = match result {
-            ValidatorResult::Succ => CheckResult::Succ,
-            ValidatorResult::Fail => CheckResult::Fail,
-            ValidatorResult::Unknown => CheckResult::Unknown,
-        };
-        (change, result)
+/// Go `checker.Check(txnTS)`.
+fn checked(checker: SchemaChecker<'_, SchemaValidator>, check_ts: u64) -> Result<(), SchemaLeaseError> {
+    match checker.check(check_ts) {
+        Ok(_) => Ok(()),
+        Err((_, error)) => Err(SchemaLeaseError { error: error.to_terror() }),
     }
 }
 
@@ -166,7 +117,7 @@ mod tests {
     use tidb_domain::schema_checker::{
         set_schema_out_of_date_retry_interval, set_schema_out_of_date_retry_times,
     };
-    use tidb_infoschema_isvalidator::RelatedSchemaChange;
+    use tidb_infoschema_isvalidator::{RelatedSchemaChange, Validator};
 
     /// A PD timestamp whose physical part is `unix_millis`.
     fn ts_at(unix_millis: u64) -> u64 {

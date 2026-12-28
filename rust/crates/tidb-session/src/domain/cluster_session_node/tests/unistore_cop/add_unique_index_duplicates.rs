@@ -544,6 +544,102 @@ fn test_add_index_delete_only_reinsert_after_write_only_delete() {
     }
 }
 
+/// Go `TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete`'s
+/// "mdl-off-write-only-insert-on-empty-table": without the metadata lock, a
+/// one-phase commit that passed its schema check in write-only lands after the
+/// table was first seen empty, and the backfill still indexes its row.
+#[test]
+fn mdl_off_write_only_insert_on_empty_table() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // The metadata lock is always on in NextGen.
+        return;
+    }
+    const PAUSE: &str = "tikvclient/beforePrewrite";
+    const LONG: std::time::Duration = std::time::Duration::from_secs(10);
+    let _config = tikv_client::config::update_global(|config| {
+        config.tikv_client.async_commit.safe_window = std::time::Duration::from_secs(1);
+    });
+    let fixture = Fixture::new(9750);
+    run_all(&fixture.new, &["set @@tidb_enable_async_commit = 1", "set @@tidb_enable_1pc = 1"]).unwrap();
+    fixture.must_exec("set @@global.tidb_enable_metadata_lock = 0");
+    fixture.must_exec("create table t(a int primary key, b int)");
+    let table_id = {
+        let (_, table) = fixture.stack.factory.catalog.get_latest().table_info_by_name("test", "t").unwrap();
+        let id = table.read().id;
+        id
+    };
+
+    // Go `callbackErr`, `commitStarted`, `released` and `skipped`.
+    let state = Arc::new(Mutex::new((None::<String>, false, false, false)));
+    let fail = |state: &Mutex<(Option<String>, bool, bool, bool)>, error: Option<String>| {
+        let mut state = state.lock().unwrap();
+        state.0 = state.0.take().or(error);
+    };
+    let (checked_tx, checked) = tidb_goruntime::chan::bounded::<()>(1);
+    let (commit_tx, commit_done) = tidb_goruntime::chan::bounded::<Result<(), String>>(1);
+    let _skipped = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterCheckTableReorgCanSkip", {
+        let state = Arc::clone(&state);
+        move |_| state.lock().unwrap().3 = true
+    });
+    let _checked = {
+        let state = Arc::clone(&state);
+        let check: Arc<dyn Fn(&[i64]) + Send + Sync> = Arc::new(move |tables: &[i64]| {
+            if state.lock().unwrap().1 && tables.contains(&table_id) {
+                let _ = checked_tx.try_send(());
+            }
+        });
+        tidb_failpoint::enable_call_ref_for_test("github.com/pingcap/tidb/pkg/domain/afterSchemaCheckSucc", check)
+    };
+    let _race = {
+        let (stack, new, state) = (Arc::downgrade(&fixture.stack), Arc::clone(&fixture.new), Arc::clone(&state));
+        tidb_failpoint::enable_call_for_test(BEFORE_SYNC, move |arg| {
+            let (job, version) = arg.downcast_mut::<(Job, i64)>().expect("Go's (job, schemaVer)");
+            if job.schema_state != SchemaState::WRITE_ONLY || state.lock().unwrap().1 {
+                return;
+            }
+            if let Some(stack) = stack.upgrade() {
+                dom_reload(&stack, *version);
+            }
+            let begun = run_all(&new, &["begin", "insert into t values (1, 1)"])
+                .and_then(|()| tidb_failpoint::enable(PAUSE, "pause"));
+            if begun.is_err() {
+                return fail(&state, begun.err());
+            }
+            state.lock().unwrap().1 = true;
+            let (new, commit_tx) = (Arc::clone(&new), commit_tx.clone());
+            std::thread::spawn(move || {
+                let _ = commit_tx.send(run(&new, "commit"));
+            });
+            if checked.recv_timeout(LONG).is_err() {
+                fail(&state, Some("timed out waiting for WriteOnly commit schema check".to_owned()));
+            }
+        })
+    };
+    // The write-only commit ends only after the table was first found empty.
+    let _release = {
+        let state = Arc::clone(&state);
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeDelayForAsyncCommitInSkipCheck",
+            move |_| {
+                if std::mem::replace(&mut state.lock().unwrap().2, true) {
+                    return;
+                }
+                tidb_failpoint::disable(PAUSE);
+                let committed = commit_done
+                    .recv_timeout(LONG)
+                    .unwrap_or_else(|_| Err("timed out waiting for WriteOnly commit".to_owned()));
+                fail(&state, committed.err());
+            },
+        )
+    };
+    fixture.must_exec("alter table t add index idx(b)");
+    tidb_failpoint::disable(PAUSE);
+    assert_eq!(*state.lock().unwrap(), (None, true, true, false));
+    let mut tk = fixture.tk.lock().unwrap();
+    tk.must_query("select b from t use index (idx)").check(["1"]);
+    tk.must_exec("admin check table t");
+}
+
 /// Go `TestAddExpressionIndexRollback`: a backfill that meets an overflow
 /// rolls the expression index back, and writes in its delete-only step work.
 #[test]

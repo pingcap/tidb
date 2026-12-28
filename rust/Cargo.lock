@@ -6712,6 +6712,7 @@ dependencies = [
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-infoschema",
+ "tidb-infoschema-isvalidator",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
