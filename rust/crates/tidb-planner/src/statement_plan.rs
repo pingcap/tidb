@@ -832,7 +832,6 @@ fn query_visit_info_inner(
     ctx: &StmtContext,
 ) -> Result<Vec<crate::plan_builder::visit_info::VisitInfo>, DriverError> {
     let source = statement_catalog(catalog, current_database, ctx);
-    let session_zone = ctx.session_zone();
     let plan_ids = PlanIdAllocator::new();
     let column_ids = ColumnIdAllocator::new();
     // The plan is discarded, so an uncorrelated subquery is not RUN (the
@@ -862,12 +861,10 @@ fn query_visit_info_inner(
     let privilege_check = |visits: &[crate::plan_builder::visit_info::VisitInfo]| {
         crate::privilege_check::check_sub_query_privilege(ctx, visits)
     };
-    let mut builder = PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, session_zone.clone())
+    let mut builder = PlanBuilder::new(&source, ctx, &plan_ids, &column_ids)
         .with_subquery_evaluator(&evaluator)
         .with_sub_query_privilege_check(&privilege_check)
         .with_default_evaluator(&defaults);
-    // Go `PlanBuilder.Init(sctx, ...)`: the session variables the build reads.
-    builder.init_session_vars();
     builder.flags.disable_subquery_preprocessing = hooks.no_execution();
     let node = tidb_resolve::NodeW::new(query.clone());
     builder

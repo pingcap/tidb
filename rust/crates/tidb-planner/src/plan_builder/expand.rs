@@ -57,7 +57,6 @@ use tidb_datatype::{
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_exprctx::Columns;
 
 use tidb_infoschema::table_source::TableSource;
 use super::{snapshot_schema_and_names, BlockExpand, PlanBuilder};
@@ -112,7 +111,7 @@ fn grouping_id_type() -> FieldType {
     ret_type
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildExpand(p, gbyItems)` (`logical_plan_builder.go:144`).
     ///
     /// Builds TWO operators: a projection that materialises every distinct

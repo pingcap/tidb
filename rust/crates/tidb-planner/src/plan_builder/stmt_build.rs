@@ -164,7 +164,7 @@ const fn specific(privilege: &'static str) -> VisitAuthError {
     VisitAuthError::SpecificAccessDenied { privilege }
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// A table name as Go's preprocessor leaves it: `(schema.L, name.L,
     /// name.O)`, the schema defaulting to the current database.
     fn qualified(&self, path: &[tidb_ast::Name]) -> (String, String, String) {
@@ -1739,7 +1739,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
         let (charset, collation) = self.ctx.connection_charset_info();
         let (charset, collation) = (charset.to_owned(), collation.to_owned());
-        let config = self.parser_config;
+        let config = self.ctx.parser_config();
         let parse = |sql: &str| {
             tidb_parser::parse_with_config_and_connection(sql, config, &charset, &collation)
                 .map_err(|error| error.compatibility_message(sql))

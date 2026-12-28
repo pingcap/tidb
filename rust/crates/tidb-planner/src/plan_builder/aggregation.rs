@@ -111,7 +111,6 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::{CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{extract_columns, extract_cor_columns};
-use tidb_exprctx::Columns;
 
 use tidb_infoschema::table_source::TableSource;
 use super::marker::{self, MarkerKind, PlanMarker};
@@ -209,7 +208,7 @@ pub fn first_window_func(expr: &Expr) -> Option<String> {
 
 // ***** the aggregate extractors *****
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `AggregateFuncExtractor` as `extractAggFuncsInExprs` drives it
     /// (`logical_plan_builder.go:2982`): collect every aggregate call, and
     /// substitute a [`MarkerKind::Agg`] marker for it.
@@ -405,7 +404,7 @@ fn subquery_of(expr: &mut Expr) -> Option<&mut tidb_ast::NodeBox<tidb_ast::Query
     }
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `correlatedAggregateResolver.Enter` over one nested query: a
     /// set operation's every SELECT is entered.
     fn lift_correlated_aggregates_in_query(
@@ -662,7 +661,7 @@ fn belongs_to_the_current_block(
 
 // ***** GROUP BY resolution *****
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `resolveGbyExprs(p, gby, fields)`
     /// (`logical_plan_builder.go:4030`), over `gbyResolver.Enter`/`Leave`
     /// (`:3379`/`:3401`).
@@ -969,7 +968,7 @@ pub fn agg_marker_columns(agg_index_map: &[usize], schema: &Schema) -> Vec<Colum
         .collect()
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `rewriteWithPreprocess` over one aggregate operand (an argument or
     /// a `GROUP_CONCAT` ORDER BY item): it is rewritten like any other
     /// expression, so a scalar subquery nested inside it inserts an Apply
@@ -1036,7 +1035,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             | flags::PREDICATE_PUSH_DOWN
             | flags::ELIMINATE_AGG
             | flags::ELIMINATE_PROJECTION;
-        if self.enable_skew_distinct_agg {
+        if self.ctx.enable_skew_distinct_agg() {
             self.opt_flag |= flags::SKEW_DISTINCT_AGG;
         }
         // Go: "flag it if cte contain aggregation".

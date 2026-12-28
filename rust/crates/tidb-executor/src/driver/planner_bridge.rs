@@ -93,7 +93,7 @@ pub(crate) fn admin_check_table_plan(
     let source = tidb_planner::catalog_ctx::statement_catalog(catalog, current_db, ctx);
     let plan_ids = PlanIdAllocator::new();
     let column_ids = ColumnIdAllocator::new();
-    PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, ctx.session_zone())
+    PlanBuilder::new(&source, ctx, &plan_ids, &column_ids)
         .build_admin_check_table(db_name, table_name, index)
         .map_err(super::planner_error_to_driver)
 }
@@ -336,9 +336,7 @@ pub(crate) fn statistics_usage_before_and_after_logical_optimization(
     let prune_fallback = |table_id: i64, table_name: &str| {
         tidb_planner::optimize::dynamic_prune_fallback(catalog, ctx, table_id, table_name)
     };
-    let mut builder = PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, session_zone.clone());
-    // Go `PlanBuilder.Init(sctx, ...)`: the session variables the build reads.
-    builder.init_session_vars();
+    let mut builder = PlanBuilder::new(&source, ctx, &plan_ids, &column_ids);
     builder.set_partition_processor_enabled(ctx.static_partition_prune());
     builder.set_dynamic_prune_fallback(&prune_fallback);
     let node = tidb_resolve::NodeW::new(query.clone());

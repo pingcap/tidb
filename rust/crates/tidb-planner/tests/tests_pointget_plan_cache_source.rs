@@ -17,8 +17,7 @@
 use tidb_model::TableInfoHolder;
 use tidb_ast::{QueryStmt, Stmt};
 use tidb_datatype::FieldTypeCode;
-use tidb_exprctx::ZonedNoColumns;
-use tidb_datatype::SessionTimeZone;
+use tidb_sessionctx::StmtContext;
 use tidb_planner_core_base::ColumnIdAllocator;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_base::PlanIdAllocator;
@@ -117,15 +116,14 @@ fn collect_plan_ids(plan: &LogicalPlan, out: &mut Vec<i32>) {
 /// One call == one Go optimize pass: the caller decides whether the allocator
 /// is fresh (`optimize.go:904` reset) or shared with earlier passes.
 fn build_once(catalog: &PointGetCatalog) -> Vec<i32> {
-    let ctx = ZonedNoColumns(SessionTimeZone::utc());
+    let ctx = StmtContext::for_query();
     let plan_ids = PlanIdAllocator::new();
     let column_ids = ColumnIdAllocator::new();
     let mut builder = PlanBuilder::new(
         catalog,
         &ctx,
         &plan_ids,
-        &column_ids,
-        SessionTimeZone::utc(),
+        &column_ids
     );
     let select = parse_point_get_query(POINT_GET_QUERY);
     let (plan, _) = builder
@@ -164,7 +162,7 @@ fn point_get_id_fresh_statement_build_reallocates_ids_from_one() {
     // Contrast arm: WITHOUT the reset nothing restarts — a shared counter keeps
     // counting past the first pass. This is the exact failure mode the Go test
     // guards against; pass two would break if reset were dropped upstream.
-    let ctx = ZonedNoColumns(SessionTimeZone::utc());
+    let ctx = StmtContext::for_query();
     let shared_plan_ids = PlanIdAllocator::new();
     let column_ids = ColumnIdAllocator::new();
     let select = parse_point_get_query(POINT_GET_QUERY);
@@ -173,8 +171,7 @@ fn point_get_id_fresh_statement_build_reallocates_ids_from_one() {
             catalog,
             &ctx,
             &shared_plan_ids,
-            &column_ids,
-            SessionTimeZone::utc(),
+            &column_ids
         );
         builder
             .build_select(&select)

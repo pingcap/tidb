@@ -14,7 +14,6 @@
 
 use tidb_ast::InsertStmt;
 use tidb_expr::schema::Schema;
-use tidb_exprctx::Columns;
 use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
@@ -27,7 +26,7 @@ use super::insert_values::{InsertTarget, InsertValues};
 
 pub use tidb_planner_core_operator_physicalop::InsertExpressions;
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `PlanBuilder.buildInsert`. The callbacks supply `DoOptimize` and
     /// `Insert.BuildOnInsertFKTriggers` session services; neither builds the
     /// source AST. All expression and query building uses this receiver.

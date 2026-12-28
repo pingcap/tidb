@@ -15,8 +15,7 @@
 //! [`PlanBuilder::build_show`]'s plan shapes against Go's `buildShow`.
 
 use tidb_ast::Stmt;
-use tidb_datatype::SessionTimeZone;
-use tidb_exprctx::ZonedNoColumns;
+use tidb_sessionctx::StmtContext;
 
 use tidb_infoschema::table_source::TableSource;
 use tidb_infoschema::table_source::SourceTable;
@@ -45,7 +44,7 @@ impl TableSource for NoTables {
 
 struct Harness {
     catalog: NoTables,
-    ctx: ZonedNoColumns,
+    ctx: StmtContext,
     plan_ids: PlanIdAllocator,
     column_ids: ColumnIdAllocator,
 }
@@ -54,19 +53,18 @@ impl Harness {
     fn new() -> Self {
         Self {
             catalog: NoTables,
-            ctx: ZonedNoColumns(SessionTimeZone::utc()),
+            ctx: StmtContext::for_query(),
             plan_ids: PlanIdAllocator::default(),
             column_ids: ColumnIdAllocator::new(),
         }
     }
 
-    fn builder(&self) -> PlanBuilder<'_, NoTables, ZonedNoColumns> {
+    fn builder(&self) -> PlanBuilder<'_, NoTables> {
         PlanBuilder::new(
             &self.catalog,
             &self.ctx,
             &self.plan_ids,
             &self.column_ids,
-            SessionTimeZone::utc(),
         )
     }
 }

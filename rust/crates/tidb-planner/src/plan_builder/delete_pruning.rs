@@ -23,7 +23,6 @@
 use tidb_model::TableInfoHolder;
 
 use tidb_expr::schema::Schema;
-use tidb_exprctx::Columns;
 use tidb_hack::go_to_lower;
 
 use tidb_infoschema::table_source::{SourceTable, TableSource};
@@ -201,7 +200,7 @@ pub(super) fn tbl_col_pos_info(
     })
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `pruneAndBuildColPositionInfoForDelete`: every target keeps the
     /// handle's and its indexes' columns while the other sources are read
     /// whole. Returns the per-column keep decision over `schema` and where

@@ -35,9 +35,9 @@ use tidb_ast::{
     Expr, FrameBound as AstFrameBound, FrameKind, OrderItem, QueryStmt, Stmt, WindowDef,
     WindowFrame as AstWindowFrame, WindowSpec,
 };
-use tidb_datatype::{EvalType, FieldType, FieldTypeCode, SessionTimeZone, UNSPECIFIED_LENGTH};
+use tidb_datatype::{EvalType, FieldType, FieldTypeCode, UNSPECIFIED_LENGTH};
 use tidb_expr::column::Column;
-use tidb_exprctx::ZonedNoColumns;
+use tidb_sessionctx::StmtContext;
 
 use tidb_infoschema::table_source::TableSource;
 use tidb_infoschema::table_source::SourceTable;
@@ -140,7 +140,7 @@ fn catalog() -> TestCatalog {
 
 struct Harness {
     catalog: TestCatalog,
-    ctx: ZonedNoColumns,
+    ctx: StmtContext,
     plan_ids: PlanIdAllocator,
     column_ids: ColumnIdAllocator,
 }
@@ -149,19 +149,18 @@ impl Harness {
     fn new() -> Self {
         Self {
             catalog: catalog(),
-            ctx: ZonedNoColumns(SessionTimeZone::utc()),
+            ctx: StmtContext::for_query(),
             plan_ids: PlanIdAllocator::default(),
             column_ids: ColumnIdAllocator::new(),
         }
     }
 
-    fn builder(&self) -> PlanBuilder<'_, TestCatalog, ZonedNoColumns> {
+    fn builder(&self) -> PlanBuilder<'_, TestCatalog> {
         PlanBuilder::new(
             &self.catalog,
             &self.ctx,
             &self.plan_ids,
             &self.column_ids,
-            SessionTimeZone::utc(),
         )
     }
 }
@@ -532,9 +531,9 @@ fn test_row_number_takes_the_pipelined_default_frame() {
 #[test]
 fn test_a_non_frame_function_without_the_pipelined_variable_loses_its_frame() {
     // Rule 3 alone, with rule 4 switched off: RANK never keeps a frame.
-    let harness = Harness::new();
+    let mut harness = Harness::new();
+    harness.ctx = StmtContext::for_query().with_vars(|vars| vars.enable_pipelined_window_exec = false);
     let mut builder = harness.builder();
-    builder.enable_pipelined_window_exec = false;
     let query = parse_query(
         "SELECT RANK() OVER (ORDER BY b ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
     );

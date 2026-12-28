@@ -16,14 +16,13 @@
 //! `ErrTableaccessDenied` `authErr`).
 
 use tidb_ast::{DeleteKind, DeleteStmt, InsertStmt, UpdateStmt};
-use tidb_exprctx::Columns;
 
 use tidb_infoschema::table_source::TableSource;
 use super::visit_info::{VisitAuthError, VisitInfo};
 use super::PlanBuilder;
 use tidb_planner_core_base::PlanError;
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildInsert`'s first appends to `b.visitInfo`, before it builds
     /// any value or source: `InsertPriv` on the target (with the
     /// `ErrTableaccessDenied` authErr), then `DeletePriv` for `REPLACE` or

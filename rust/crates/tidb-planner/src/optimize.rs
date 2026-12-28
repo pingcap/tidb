@@ -455,12 +455,11 @@ impl BuilderParts<'_> {
         &self,
         building_view: Option<(&str, &str)>,
         build: impl FnOnce(
-            &mut PlanBuilder<'_, tidb_infoschema::PlannerCatalog, StmtContext>,
+            &mut PlanBuilder<'_, tidb_infoschema::PlannerCatalog>,
         ) -> Result<R, PlanError>,
     ) -> Result<R, PlanError> {
         let (catalog, current_database, ctx) = (self.catalog, self.current_database, self.ctx);
         let source = statement_catalog(catalog, current_database, ctx);
-        let session_zone = ctx.session_zone();
         let hooks = self.hooks;
         let evaluator = |inner: &LogicalPlan, kind: SubqueryKind, opt_flag: u64, evaluate: bool| {
             evaluate_subquery(self, inner, kind, opt_flag, evaluate)
@@ -478,7 +477,7 @@ impl BuilderParts<'_> {
             hooks.insert_default(ctx, database, table, column)
         };
         let mut builder =
-            PlanBuilder::new(&source, ctx, self.plan_ids, self.column_ids, session_zone)
+            PlanBuilder::new(&source, ctx, self.plan_ids, self.column_ids)
                 .with_subquery_evaluator(&evaluator)
                 .with_sub_query_privilege_check(&privilege_check)
                 .with_default_evaluator(&defaults)
@@ -487,8 +486,6 @@ impl BuilderParts<'_> {
         if let Some(session_ctx) = self.session_ctx {
             builder = builder.with_session_ctx(session_ctx);
         }
-        // Go `PlanBuilder.Init(sctx, ...)`: the session variables the build reads.
-        builder.init_session_vars();
         builder.flags.disable_subquery_preprocessing = hooks.no_execution();
         builder.set_partition_processor_enabled(
             ctx.static_partition_prune(),
@@ -797,7 +794,6 @@ pub fn build_logical_plan(
         // Go `PlanBuilder.Build`: SQL_CALC_FOUND_ROWS in views created before
         // native support was ignored; keep ignoring it there, otherwise a
         // view's count can replace the outer query's total.
-        builder.found_rows_stmt_ctx = Some(ctx.clone());
         let plan = match node.node {
             tidb_ast::QueryStmt::Select(select)
                 if builder.should_calc_found_rows(select) && builder.building_view_stack.is_empty() =>

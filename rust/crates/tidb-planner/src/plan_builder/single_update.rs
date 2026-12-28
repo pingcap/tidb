@@ -17,7 +17,6 @@
 use tidb_model::TableInfoHolder;
 use tidb_ast::{Expr, UpdateKind, UpdateStmt};
 use tidb_datatype::{FieldName, FieldNameMetadata, IdentifierMetadata};
-use tidb_exprctx::Columns;
 
 use tidb_infoschema::table_source::TableSource;
 use super::update_build::WRITE_ROW_ID_REFUSED;
@@ -39,7 +38,7 @@ pub struct SingleUpdateAssignment {
     pub value: Option<Expr>,
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Resolves every assignment of a single-table UPDATE, in `SET` order.
     pub fn resolve_single_update_assignments(
         &self,

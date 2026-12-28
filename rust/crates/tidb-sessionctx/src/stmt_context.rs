@@ -3329,6 +3329,14 @@ context_configuration! {
         keep_or_share(&mut self.vars, vars);
         self
     }
+
+    /// This context with `set` applied to its variable values.
+    #[must_use]
+    pub fn with_vars(mut self, set: impl FnOnce(&mut StmtVars)) -> Self {
+        set(Arc::make_mut(&mut self.vars));
+        self
+    }
+
     /// Captures the task's collation mode without changing process globals.
     #[must_use]
     pub fn with_new_collation_enabled(mut self, enabled: bool) -> Self {

@@ -22,7 +22,6 @@ use tidb_ast::{Expr, SelectStmt, TableRef, UpdateKind, UpdateStmt};
 use tidb_datatype::FieldName;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_exprctx::Columns;
 
 use tidb_infoschema::table_source::{SourceTable, TableSource};
 use super::delete_pruning::tbl_col_pos_info;
@@ -66,7 +65,7 @@ fn unknown_column(name: &str) -> PlanError {
     )
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildUpdate` up to `DoOptimize`: an UPDATE's read with its
     /// assignments. Returns the plan, one expression per assignment (`None`
     /// for a generated column's own `DEFAULT`) and the optimization flags;

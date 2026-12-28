@@ -1104,13 +1104,13 @@ fn resolve_names<T>(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-    resolve: impl FnOnce(&mut PlanBuilder<'_, tidb_infoschema::PlannerCatalog, StmtContext>) -> T,
+    resolve: impl FnOnce(&mut PlanBuilder<'_, tidb_infoschema::PlannerCatalog>) -> T,
 ) -> T {
     let source = statement_catalog(catalog, current_database, ctx);
     let plan_ids = PlanIdAllocator::new();
     let column_ids = ColumnIdAllocator::new();
     resolve(
-        &mut PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, ctx.session_zone())
+        &mut PlanBuilder::new(&source, ctx, &plan_ids, &column_ids)
             .for_name_resolution(),
     )
 }
@@ -1265,8 +1265,7 @@ pub fn physical_dml_source_plan_with_allocators(
                     source,
                     ctx,
                     &target_plan_ids,
-                    &target_column_ids,
-                    session_zone.clone(),
+                    &target_column_ids
                 )
                 .for_name_resolution();
                 match write {
@@ -1405,9 +1404,8 @@ pub fn point_update_ordered_list(
     let defaults = |database: &str, table: &str, column: &str| {
         hooks.field_default(ctx, database, table, column)
     };
-    let mut builder = PlanBuilder::new(&source, ctx, plan_ids, column_ids, ctx.session_zone())
+    let builder = PlanBuilder::new(&source, ctx, plan_ids, column_ids)
         .with_default_evaluator(&defaults);
-    builder.init_session_vars();
     let mut list = builder.build_point_ordered_list(table_ref, schema, assignments)?;
     for expression in list.iter_mut().flatten() {
         tidb_expr::simple_expr::resolve_indices_in_place(expression, schema).map_err(|_| {

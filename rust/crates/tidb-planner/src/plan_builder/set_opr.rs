@@ -83,7 +83,6 @@ use tidb_expr::expr_util::extract::is_col_op_col;
 use tidb_expr::expr_util::{FunctionBuilder, RealFunctionBuilder};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_exprctx::Columns;
 
 use tidb_mysql::consts::MaxIntWidth;
 use tidb_planner_core_base::LogicalJoinType;
@@ -202,7 +201,7 @@ fn schema_len(plan: &LogicalPlan) -> usize {
     plan.schema().map_or(0, |schema| schema.columns.len())
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `setUnionFlen(resultTp, cols)` (`logical_plan_builder.go:2035`):
     /// "Set the flen of the union column using the max flen in children."
     ///

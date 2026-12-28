@@ -30,7 +30,8 @@ use tidb_datatype::{
 };
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_exprctx::{Columns, EvalError, ZonedNoColumns};
+use tidb_exprctx::EvalError;
+use tidb_sessionctx::StmtContext;
 
 use tidb_infoschema::table_source::{SourceColumn, SourceTable, TableSource};
 use super::marker::{MarkerKind, PlanMarker};
@@ -155,61 +156,32 @@ fn catalog() -> TestCatalog {
 
 struct Harness {
     catalog: TestCatalog,
-    ctx: ZonedNoColumns,
+    ctx: StmtContext,
     plan_ids: PlanIdAllocator,
     column_ids: ColumnIdAllocator,
 }
 
-#[derive(Default)]
-struct WarningColumns(tidb_goruntime::sync::Mutex<Vec<(u16, String)>>);
-
-impl Columns for WarningColumns {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn append_warning(&self, code: u16, message: &str) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((code, message.to_owned()));
-    }
-}
-
-#[derive(Clone, Copy)]
-struct LikeEscapeColumns(u8);
-
-impl Columns for LikeEscapeColumns {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn time_zone(&self) -> SessionTimeZone {
-        SessionTimeZone::utc()
-    }
-
-    fn like_default_escape(&self) -> u8 {
-        self.0
-    }
+/// The code and text of each warning `ctx` holds, taken off it.
+fn take_warnings(ctx: &StmtContext) -> Vec<(u16, String)> {
+    ctx.take_warnings().iter().map(|warning| (warning.code(), warning.message().to_string())).collect()
 }
 
 impl Harness {
     fn new() -> Self {
         Self {
             catalog: catalog(),
-            ctx: ZonedNoColumns(SessionTimeZone::utc()),
+            ctx: StmtContext::for_query(),
             plan_ids: PlanIdAllocator::default(),
             column_ids: ColumnIdAllocator::new(),
         }
     }
 
-    fn builder(&self) -> PlanBuilder<'_, TestCatalog, ZonedNoColumns> {
+    fn builder(&self) -> PlanBuilder<'_, TestCatalog> {
         PlanBuilder::new(
             &self.catalog,
             &self.ctx,
             &self.plan_ids,
             &self.column_ids,
-            SessionTimeZone::utc(),
         )
     }
 }
@@ -356,15 +328,14 @@ fn test_expression_rewriter_is_callable_from_the_builder_unchanged() {
 #[test]
 fn test_like_rewrite_uses_the_statement_default_escape() {
     let catalog = catalog();
-    let context = LikeEscapeColumns(0);
+    let context = StmtContext::for_query().with_like_default_escape(0);
     let plan_ids = PlanIdAllocator::default();
     let column_ids = ColumnIdAllocator::new();
     let mut builder = PlanBuilder::new(
         &catalog,
         &context,
         &plan_ids,
-        &column_ids,
-        SessionTimeZone::utc(),
+        &column_ids
     );
     let select = parse_select_with_sql_mode(
         r"SELECT a FROM t WHERE b LIKE 'a\b'",
@@ -924,13 +895,12 @@ fn test_table_index_hints_filter_ordinary_planner_paths() {
 #[test]
 fn test_comment_index_hint_warnings_match_go() {
     let harness = Harness::new();
-    let warnings = WarningColumns::default();
+    let warnings = StmtContext::for_query();
     let mut builder = PlanBuilder::new(
         &harness.catalog,
         &warnings,
         &harness.plan_ids,
-        &harness.column_ids,
-        SessionTimeZone::utc(),
+        &harness.column_ids
     );
     builder
         .build_select(&parse_select(
@@ -938,28 +908,17 @@ fn test_comment_index_hint_warnings_match_go() {
         ))
         .expect("an unknown comment-style index is only a warning");
     assert_eq!(
-        *warnings
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        take_warnings(&warnings),
         vec![(1176, "Key 'missing' doesn't exist in table 't'".to_owned())]
     );
 
-    warnings
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
     builder
         .build_select(&parse_select(
             "SELECT /*+ ORDER_INDEX(missing, idx_b) */ a FROM t",
         ))
         .expect("an unmatched comment-style index hint is only a warning");
     assert_eq!(
-        *warnings
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        take_warnings(&warnings),
         vec![(
             1815,
             "(test.missing, idx_b) is inapplicable, check whether the table(test.missing) exists"
@@ -977,22 +936,14 @@ fn test_read_from_storage_is_resolved_from_plan_hints_like_go() {
         available: true,
         ..tidb_model::TiFlashReplicaInfo::default()
     }));
-    let warnings = WarningColumns::default();
-
     let build = |sql: &str, engines: &str| {
-        warnings
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        let warnings = StmtContext::for_query().with_isolation_read_engines(engines.to_owned());
         let mut builder = PlanBuilder::new(
             &harness.catalog,
             &warnings,
             &harness.plan_ids,
-            &harness.column_ids,
-            SessionTimeZone::utc(),
+            &harness.column_ids
         );
-        builder.set_isolation_read_engines(engines);
         let (plan, _) = builder
             .build_select(&parse_select(sql))
             .expect("the storage hint builds");
@@ -1004,11 +955,7 @@ fn test_read_from_storage_is_resolved_from_plan_hints_like_go() {
         });
         (
             source.expect("the SELECT contains a DataSource"),
-            warnings
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
+            take_warnings(&warnings),
         )
     };
 
@@ -1066,21 +1013,14 @@ fn test_index_hints_respect_tikv_isolation_like_go() {
         available: true,
         ..tidb_model::TiFlashReplicaInfo::default()
     }));
-    let warnings = WarningColumns::default();
+    let warnings = StmtContext::for_query().with_isolation_read_engines("tiflash".to_owned());
     let build = |sql: &str| {
-        warnings
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
         let mut builder = PlanBuilder::new(
             &harness.catalog,
             &warnings,
             &harness.plan_ids,
-            &harness.column_ids,
-            SessionTimeZone::utc(),
+            &harness.column_ids
         );
-        builder.set_isolation_read_engines("tiflash");
         builder.build_select(&parse_select(sql))
     };
 
@@ -1121,10 +1061,7 @@ fn test_index_hints_respect_tikv_isolation_like_go() {
         vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]
     );
     assert_eq!(
-        *warnings
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        take_warnings(&warnings),
         vec![(
             1105,
             "TiDB doesn't support index 'idx_b' in the isolation read engines(value: 'tiflash')"
@@ -1136,13 +1073,12 @@ fn test_index_hints_respect_tikv_isolation_like_go() {
 #[test]
 fn test_no_index_lookup_pushdown_matches_and_overrides_positive_hint() {
     let harness = Harness::new();
-    let warnings = WarningColumns::default();
+    let warnings = StmtContext::for_query();
     let mut builder = PlanBuilder::new(
         &harness.catalog,
         &warnings,
         &harness.plan_ids,
-        &harness.column_ids,
-        SessionTimeZone::utc(),
+        &harness.column_ids
     );
     let (plan, _) = builder
         .build_select(&parse_select(
@@ -1162,10 +1098,7 @@ fn test_no_index_lookup_pushdown_matches_and_overrides_positive_hint() {
         [path] if path.is_tikv_table_path()
     ));
     assert_eq!(
-        *warnings
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        take_warnings(&warnings),
         vec![(
             1815,
             "hint INDEX_LOOKUP_PUSHDOWN cannot be inapplicable, NO_INDEX_LOOKUP_PUSHDOWN is specified"
@@ -1187,13 +1120,12 @@ fn test_lookup_pushdown_rejects_go_unsupported_index_metadata() {
         let mut harness = Harness::new();
         harness.tables_mut()[0].table_indices()[0].write().global = global;
         harness.tables_mut()[0].table_indices()[0].write().mv_index = multi_valued;
-        let warnings = WarningColumns::default();
+        let warnings = StmtContext::for_query();
         let mut builder = PlanBuilder::new(
             &harness.catalog,
             &warnings,
             &harness.plan_ids,
-            &harness.column_ids,
-            SessionTimeZone::utc(),
+            &harness.column_ids
         );
         let (plan, _) = builder
             .build_select(&parse_select(
@@ -1212,10 +1144,7 @@ fn test_lookup_pushdown_rejects_go_unsupported_index_metadata() {
             [path] if path.is_tikv_table_path()
         ));
         assert_eq!(
-            *warnings
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            take_warnings(&warnings),
             vec![(
                 1815,
                 format!("hint INDEX_LOOKUP_PUSHDOWN is inapplicable, {reason}"),
@@ -1669,7 +1598,7 @@ fn plan_scope_resolver_refines_integer_string_with_live_warning_context() {
         column: IdentifierMetadata::new("a"),
     })];
     let markers = BTreeMap::new();
-    let warnings = WarningColumns::default();
+    let warnings = StmtContext::for_query();
     let resolver = PlanScopeResolver::new(&schema, &names, &markers, SessionTimeZone::utc())
         .with_warning_context(&warnings);
     let select = parse_select("SELECT a > '10ab'");
@@ -1682,7 +1611,7 @@ fn plan_scope_resolver_refines_integer_string_with_live_warning_context() {
         panic!("comparison should remain a scalar function")
     };
     assert!(matches!(function.args[1], Expression::Constant(_)));
-    assert_eq!(warnings.0.lock().unwrap().len(), 2);
+    assert_eq!(take_warnings(&warnings).len(), 2);
 }
 
 impl Harness {
@@ -1765,44 +1694,23 @@ fn use_index_merge_keeps_its_partition_scope() {
 
 // ***** isolation read engines, the empty-is-unset invariant *****
 
-/// Go's `tidb_isolation_read_engines` can never be EMPTY — the sysvar
+/// Go's `tidb_isolation_read_engines` can never be empty: the variable's
 /// validation rejects any value outside {tikv, tiflash, tidb} and the config
-/// default is the joined triple (`config.go:1304`). So an empty value handed
-/// to `set_isolation_read_engines` means "the caller had no session variable
-/// at all" (a bare `StmtContext::default()` in the driver tests), and the
-/// builder must KEEP its config default instead of blanking every access
-/// path with `'tidb_isolation_read_engines' = ''`.
+/// default is the joined triple. A context without a session variable (a bare
+/// one in a driver test) reads as that default instead of blanking every
+/// access path.
 #[test]
-fn empty_isolation_read_engines_keeps_the_config_default() {
-    let harness = Harness::new();
-    let mut builder = harness.builder();
+fn empty_isolation_read_engines_is_the_config_default() {
+    let mut harness = Harness::new();
+    harness.ctx = StmtContext::for_query().with_isolation_read_engines("tikv".to_owned());
+    let read = harness.builder().isolation_read;
+    assert_eq!(read.value, "tikv");
+    assert_eq!((read.tikv, read.tiflash, read.tidb), (true, false, false));
 
-    // A real value applies.
-    builder.set_isolation_read_engines("tikv");
-    assert_eq!(builder.isolation_read.value, "tikv");
-    assert!(builder.isolation_read.tikv);
-    assert!(!builder.isolation_read.tiflash);
-
-    // An empty value is "unset": nothing changes — the previous setting
-    // survives and no blank can blank every access path into
-    // "No access path ... 'tidb_isolation_read_engines' = ''".
-    builder.set_isolation_read_engines("");
-    assert_eq!(
-        builder.isolation_read.value, "tikv",
-        "empty must leave the last real setting untouched"
-    );
-    assert!(builder.isolation_read.tikv);
-    assert!(!builder.isolation_read.tiflash);
-
-    // From a fresh builder the empty value likewise keeps the config default
-    // triple, which is what the driver tests' bare StmtContext relies on.
-    let harness = Harness::new();
-    let mut fresh = harness.builder();
-    fresh.set_isolation_read_engines("");
-    assert_eq!(fresh.isolation_read.value, "tikv,tiflash,tidb");
-    assert!(fresh.isolation_read.tikv);
-    assert!(fresh.isolation_read.tiflash);
-    assert!(fresh.isolation_read.tidb);
+    harness.ctx = StmtContext::for_query().with_isolation_read_engines(String::new());
+    let read = harness.builder().isolation_read;
+    assert_eq!(read.value, "tikv,tiflash,tidb");
+    assert_eq!((read.tikv, read.tiflash, read.tidb), (true, true, true));
 }
 
 /// Go testkit `zzprobe/e05.TestImportIntoPlanFields`, compiled through
@@ -1849,10 +1757,10 @@ fn build_refresh_observe_plan(observe: &str) -> crate::common_plans::Plan {
     mv.physical_table_id = 300;
     mv.set_table_name("mv".to_owned());
     catalog.tables.push(mv);
-    let context = LikeEscapeColumns(0);
+    let context = StmtContext::for_query().with_like_default_escape(0);
     let plan_ids = PlanIdAllocator::default();
     let column_ids = ColumnIdAllocator::new();
-    let mut builder = PlanBuilder::new(&catalog, &context, &plan_ids, &column_ids, SessionTimeZone::utc());
+    let mut builder = PlanBuilder::new(&catalog, &context, &plan_ids, &column_ids);
     let stmt = tidb_parser::parse(&format!("REFRESH MATERIALIZED VIEW test.mv FAST {observe}")).expect("the refresh parses");
     builder.build_stmt(&stmt).expect("the refresh plan builds")
 }

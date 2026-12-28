@@ -116,7 +116,6 @@ use tidb_expr::expr_util::normal_form::into_cnf_items;
 use tidb_expr::expr_util::{FunctionBuilder, RealFunctionBuilder, SubstituteOptions};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::{merge_schema, Schema};
-use tidb_exprctx::Columns;
 
 use crate::expression_rewriter::{extract_cor_columns_by_schema_4_logical_plan, ClauseCode};
 use tidb_planner_core_base::LogicalJoinType;
@@ -511,12 +510,12 @@ pub struct ViewBuildGuard {
 impl ViewBuildGuard {
     /// Releases the guard against the builder that issued it, which is Go's
     /// `delete(b.buildingViewStack, viewFullName)`.
-    pub fn release<S: TableSource, C: Columns>(self, builder: &mut PlanBuilder<'_, S, C>) {
+    pub fn release<S: TableSource>(self, builder: &mut PlanBuilder<'_, S>) {
         builder.building_view_stack.remove(&self.key);
     }
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildTableRefs(ctx, from)` (`:420`).
     ///
     /// # Errors
@@ -528,7 +527,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         };
         // Go's preprocessor runs `checkNonUniqTableAlias` over each query
         // block's join tree before the block is built.
-        check_non_uniq_table_alias_in_join(join, self.oracle_mode)?;
+        check_non_uniq_table_alias_in_join(join, self.ctx.ddl_sql_mode() & tidb_mysql::consts::ModeOracle.0 != 0)?;
         // Go `buildTableRefs` enters `buildResultSetNode(ctx, from, false)`.
         self.is_cte = false;
         let saved_building_result_set_node = std::mem::replace(&mut self.building_result_set_node, true);
@@ -687,10 +686,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let not_supported = |what: &str| {
                 PlanError::from(tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(&[what.to_owned().into()]))
             };
-            if !self.enable_full_outer_join {
+            if !self.ctx.enable_full_outer_join() {
                 return Err(not_supported("FULL OUTER JOIN"));
             }
-            if self.enable_cascades_planner {
+            if self.ctx.enable_cascades_planner() {
                 return Err(not_supported("FULL OUTER JOIN with cascades planner"));
             }
             if join_node.natural || !join_node.using.is_empty() || join_node.on.is_none() || is_lateral {
@@ -1598,7 +1597,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         );
         // Under EXPLAIN every view after the statement's first needs SELECT
         // of the session's own account.
-        if view_depth != 0 && self.in_explain_stmt {
+        if view_depth != 0 && self.ctx.in_explain_stmt() {
             if let Some(verifier) = self.source.privilege_verifier() {
                 if !verifier.request_verification(
                     &db_lower,
@@ -1637,7 +1636,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         } else {
             self.visit_info.extend(body_visit_info);
         }
-        if self.in_explain_stmt {
+        if self.ctx.in_explain_stmt() {
             self.visit_info.push(super::visit_info::VisitInfo {
                 privilege: tidb_mysql::ShowViewPriv,
                 database: db_lower.into(),
@@ -1669,7 +1668,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let (charset, collation) = self.ctx.connection_charset_info();
         let statement = tidb_parser::parse_with_config_and_connection(
             &view.select_sql,
-            self.parser_config,
+            self.ctx.parser_config(),
             charset,
             collation,
         )
