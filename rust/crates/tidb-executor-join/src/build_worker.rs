@@ -12,63 +12,63 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go fetchAndBuildHashTableImpl: bounded input admission, disjoint worker
-//! partitions, then merged-table linking. The coordinator owns the build child;
-//! only owned chunks cross queues. Build workers finish before the table can
-//! be probed or released; ready linking tasks share the executor CPU pool.
-//! A spill request drains admitted chunks before the
-//! coordinator borrows every worker's tables for parallel partition writes.
+//! Go `HashJoinV2Exec.fetchAndBuildHashTable` and `BuildWorkerV2`: bounded
+//! input admission, disjoint worker partitions, then merged-table linking.
+//!
+//! The coordinator is the fetcher and owns the build child; only owned chunks
+//! cross queues. Go counts a chunk's use in `fetcherAndWorkerSyncer`; here the
+//! worker sends the chunk back, which both reuses it and tells the fetcher
+//! that it was consumed. A spill waits for every admitted chunk before the
+//! coordinator borrows the workers' tables.
 
-use tidb_goruntime::chan::bounded;
-use tidb_goruntime::select_biased;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use tidb_chunk::{chunk::Chunk, chunk_in_disk::DataInDiskByChunks};
 use tidb_codec::JoinKeyColumns;
 use tidb_datatype::FieldType;
-
-use super::spill::HashJoinSpill;
-use super::HashJoinV2Exec;
-use crate::base_join_probe::JoinFilter;
-use crate::hash_table_v2::SharedHashTableSlots;
-use crate::join_row_table::RowLayoutMeta;
-use crate::join_row_table::RowTableSegment;
-use crate::row_table_builder::{BuildContext, PartitionInfo, RowTableBuildError};
-use tidb_driver_error::panic_recovery::recover_worker_panic;
+use tidb_driver_error::panic_recovery::{recover_and_log, recover_worker_panic};
 use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::Executor;
-use tidb_variable::mem_quota::StatementMemory;
-use std::sync::Arc;
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
+use tidb_goruntime::select_biased;
 use tidb_goruntime::sync::Mutex;
+use tidb_goruntime::worker_pool::LanePool;
+use tidb_logutil::log_wait_group_panic;
+use tidb_variable::mem_quota::StatementMemory;
 
-/// The immutable part of a build call that a persistent worker can own.
-/// `BuildContext` remains the public borrowed fixture used by source tests;
-/// production build workers materialize a short-lived borrowed view from this
-/// owned state after they enter the lane.
-#[derive(Clone)]
-struct OwnedBuildContext {
-    meta: Arc<RowLayoutMeta>,
-    partition: PartitionInfo,
-    key_serializer: Arc<JoinKeyColumns>,
-    build_filter: Option<Arc<JoinFilter<'static>>>,
-    memory_tracker: Arc<tidb_memory::Tracker>,
-    sql_killer: Arc<tidb_sqlkiller::SqlKiller>,
-}
+use super::spill::{HashJoinSpill, SPILL_CHUNK_SIZE};
+use super::{BuildWorkerV2, HashJoinV2Exec};
+use crate::hash_table_v2::SharedHashTableSlots;
+use crate::join_row_table::{RowLayoutMeta, RowTable, RowTableSegment};
+use crate::row_table_builder::{BuildContext, BuildFilter, PartitionInfo, RowTableBuildError};
+use crate::stats::SharedHashJoinRuntimeStatsV2;
 
-impl OwnedBuildContext {
-    fn borrowed(&self) -> BuildContext<'_> {
-        let mut context = BuildContext::new(&self.meta, self.partition, &self.key_serializer);
-        context.build_filter = self.build_filter.as_deref();
-        context.memory_tracker = Some(&self.memory_tracker);
-        context.sql_killer = Some(&self.sql_killer);
-        context
-    }
-}
-
-enum BuildInput<'a> {
+/// Where a build round's rows come from: Go `HashJoinV2Exec.inRestore`.
+pub enum BuildInput<'a> {
+    /// The open build child, read through `Next`.
     Child(&'a mut dyn Executor),
+    /// Go `restoredBuildInDisk`: one spilled file for each worker.
     Restored {
-        files: Vec<&'a mut DataInDiskByChunks>,
-        fields: &'a [FieldType],
+        /// The files, closed once their worker has read them.
+        files: Vec<DataInDiskByChunks>,
+        /// The columns of a spilled build chunk.
+        fields: Vec<FieldType>,
     },
+}
+
+/// What one build worker writes. Its worker holds the lock for one chunk at a
+/// time; the fetcher takes it only while no chunk is admitted.
+type WorkerState = Arc<Mutex<(BuildWorkerV2, Vec<Option<RowTable>>)>>;
+
+/// Locks every worker's tables, which no worker uses while the fetcher spills.
+fn spill_rows(states: &[WorkerState], spill: &mut HashJoinSpill, remaining_only: bool) -> Result<(), ExecError> {
+    let mut locked: Vec<_> = states
+        .iter()
+        .map(|state| state.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        .collect();
+    let mut tables: Vec<_> = locked.iter_mut().map(|state| state.1.as_mut_slice()).collect();
+    spill.spill_rows(&mut tables, None, remaining_only)
 }
 
 fn build_error(error: RowTableBuildError) -> ExecError {
@@ -79,105 +79,339 @@ fn build_error(error: RowTableBuildError) -> ExecError {
     }
 }
 
-impl HashJoinV2Exec {
-    /// Consumes an already-open build child through native Next(chunk), then
-    /// waits for both build barriers. Does not open/close the child: Go's parent
-    /// executor owns those calls. The caller must provide spill orchestration
-    /// before selecting this pipeline for SQL with temporary storage enabled.
-    pub fn fetch_and_build_hash_table(
-        &mut self,
-        source: &mut dyn Executor,
-        context: &BuildContext<'_>,
-        memory: &StatementMemory,
-    ) -> Result<usize, ExecError> {
-        self.fetch_and_build_hash_table_impl(BuildInput::Child(source), context, memory, None, None)
+/// A build worker's goroutine: what Go's `BuildWorkerV2` reaches through
+/// `HashJoinCtx`, and the queues of `splitAndAppendToRowTable`.
+#[derive(Clone)]
+struct BuildWorkerRun {
+    meta: Arc<RowLayoutMeta>,
+    partition: PartitionInfo,
+    key_serializer: Arc<JoinKeyColumns>,
+    build_filter: Option<BuildFilter>,
+    memory_tracker: Arc<tidb_memory::Tracker>,
+    memory: StatementMemory,
+    stats: Option<SharedHashJoinRuntimeStatsV2>,
+    /// Go `srcChkCh`.
+    input: Receiver<Chunk>,
+    /// The consumed chunks on their way back.
+    consumed: Sender<Chunk>,
+    /// Go `errCh`.
+    errors: Sender<ExecError>,
+    /// Disconnected once the fetcher gave up.
+    close: Receiver<()>,
+    killed: Receiver<()>,
+}
+
+impl BuildWorkerRun {
+    fn build_context(&self) -> BuildContext<'_> {
+        let mut context = BuildContext::new(&self.meta, self.partition, &self.key_serializer);
+        context.build_filter = self.build_filter.as_ref();
+        context.memory_tracker = Some(&self.memory_tracker);
+        context.sql_killer = Some(self.memory.sql_killer());
+        context
     }
 
-    /// The spill-aware build uses the same workers and input pool. Its OOM
-    /// action only requests a fetcher barrier; IO runs after admitted chunks
-    /// have returned, before any row-table storage can be freed.
-    pub fn fetch_and_build_hash_table_with_spill(
-        &mut self,
-        source: &mut dyn Executor,
-        context: &BuildContext<'_>,
-        memory: &StatementMemory,
-        spill: &mut HashJoinSpill,
-    ) -> Result<usize, ExecError> {
-        self.fetch_and_build_hash_table_with_spill_and_filter(source, context, memory, spill, None)
+    /// The next admitted chunk, or `None` when the round is over.
+    fn next_chunk(&self) -> Result<Option<Chunk>, ExecError> {
+        let chunk = select_biased! {
+            recv(self.close) -> _ => None,
+            recv(self.killed) -> _ => None,
+            recv(self.input) -> chunk => chunk.ok(),
+        };
+        self.memory.check().map_err(ExecError::from)?;
+        Ok(chunk)
     }
 
-    /// Go starts the build goroutine with an owned expression context. The
-    /// filter is static for this build, so the registry lane can retain it
-    /// without extending a borrow from the coordinator stack.
-    pub fn fetch_and_build_hash_table_with_spill_and_filter(
-        &mut self,
-        source: &mut dyn Executor,
-        context: &BuildContext<'_>,
-        memory: &StatementMemory,
-        spill: &mut HashJoinSpill,
-        build_filter: Option<Arc<JoinFilter<'static>>>,
-    ) -> Result<usize, ExecError> {
-        spill.action.set_can_spill(true);
-        self.fetch_and_build_hash_table_impl(
-            BuildInput::Child(source),
-            context,
-            memory,
-            Some(spill),
-            build_filter,
-        )
+    /// Go `fetcherAndWorkerSyncer.Done()`; `false` when the round is over.
+    fn done(&self, mut chunk: Chunk) -> Result<bool, ExecError> {
+        self.memory.check().map_err(ExecError::from)?;
+        chunk.reset();
+        let sent = select_biased! {
+            recv(self.close) -> _ => false,
+            recv(self.killed) -> _ => false,
+            send(self.consumed, chunk) -> sent => sent.is_ok(),
+        };
+        self.memory.check().map_err(ExecError::from)?;
+        Ok(sent)
     }
 
-    /// Go `fetchAndBuildHashTable` over a restored partition: rebuilds the hash
-    /// table from the spilled build `files`.
-    pub fn fetch_and_build_restored_hash_table(
-        &mut self,
-        files: Vec<&mut DataInDiskByChunks>,
+    /// Go `splitPartitionAndAppendToRowTableForRestore`: every admission lets
+    /// the worker read one chunk of its own file.
+    fn split_partition_and_append_to_row_table_for_restore(
+        &self,
+        state: &WorkerState,
+        mut in_disk: DataInDiskByChunks,
         fields: &[FieldType],
-        context: &BuildContext<'_>,
-        memory: &StatementMemory,
-        spill: &mut HashJoinSpill,
-    ) -> Result<usize, ExecError> {
-        spill.action.set_can_spill(true);
-        self.fetch_and_build_hash_table_impl(
-            BuildInput::Restored { files, fields },
-            context,
-            memory,
-            Some(spill),
-            None,
-        )
+        cost: &mut Duration,
+    ) -> Result<(), ExecError> {
+        let mut context = self.build_context();
+        let mut restored_chk_buf = Chunk::new_chunk_with_capacity(fields, SPILL_CHUNK_SIZE);
+        for index in 0..in_disk.num_chunks() {
+            let Some(token) = self.next_chunk()? else { break };
+            in_disk
+                .fill_chunk(index, &mut restored_chk_buf)
+                .map_err(|error| ExecError::SpillFailed(error.to_string()))?;
+            crate::trigger_intest(3)?;
+            {
+                let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (worker, row_tables) = &mut *state;
+                let started = Instant::now();
+                worker
+                    .process_one_restored_chunk(&restored_chk_buf, &mut context, row_tables)
+                    .map_err(build_error)?;
+                *cost += started.elapsed();
+            }
+            if !self.done(token)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
-    fn fetch_and_build_hash_table_impl(
+    /// Go `splitPartitionAndAppendToRowTable`.
+    fn split_partition_and_append_to_row_table(
+        &self,
+        state: &WorkerState,
+        cost: &mut Duration,
+    ) -> Result<(), ExecError> {
+        let mut context = self.build_context();
+        while let Some(chunk) = self.next_chunk()? {
+            crate::trigger_intest(5)?;
+            {
+                let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (worker, row_tables) = &mut *state;
+                let started = Instant::now();
+                let processed = worker.process_one_chunk(&chunk, &mut context, row_tables);
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/splitPartitionPanic");
+                *cost += started.elapsed();
+                processed.map_err(build_error)?;
+            }
+            if !self.done(chunk)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The goroutine `splitAndAppendToRowTable` starts for one worker.
+    fn run(self, state: &WorkerState, restored: Option<(DataInDiskByChunks, Arc<[FieldType]>)>) -> Result<(), ExecError> {
+        let mut cost = Duration::ZERO;
+        let result = recover_and_log(log_wait_group_panic, || match restored {
+            Some((in_disk, fields)) => {
+                self.split_partition_and_append_to_row_table_for_restore(state, in_disk, &fields, &mut cost)
+            }
+            None => self.split_partition_and_append_to_row_table(state, &mut cost),
+        });
+        if let Some(stats) = &self.stats {
+            stats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .update_partition_data(cost);
+        }
+        if let Err(error) = &result {
+            let _ = self.errors.send(error.clone());
+        }
+        result
+    }
+}
+
+/// Why the fetcher stopped before its input ended.
+enum FetchStop {
+    /// The workers are gone; one of their results says why.
+    WorkersStopped,
+    Failed(ExecError),
+}
+
+impl From<ExecError> for FetchStop {
+    fn from(error: ExecError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// The producer side of a build round: Go `buildWorkerBase.fetchBuildSideRows`
+/// and `controlWorkersForRestore`.
+struct BuildSideFetcher<'a> {
+    memory: &'a StatementMemory,
+    spill: Option<&'a mut HashJoinSpill>,
+    states: &'a [WorkerState],
+    /// Go `srcChkCh`.
+    input: Sender<Chunk>,
+    consumed: Receiver<Chunk>,
+    errors: Receiver<ExecError>,
+    killed: Receiver<()>,
+    /// At most one chunk for each worker, a queued one and the fetcher's own.
+    spare: Vec<Chunk>,
+    /// The admitted chunks: Go `fetcherAndWorkerSyncer`'s count.
+    in_flight: usize,
+}
+
+impl BuildSideFetcher<'_> {
+    fn kill_error(&self) -> FetchStop {
+        match self.memory.check() {
+            Err(error) => FetchStop::Failed(error.into()),
+            Ok(()) => FetchStop::Failed(ExecError::internal("build killed without SQL signal")),
+        }
+    }
+
+    /// Waits until a worker has consumed one admitted chunk.
+    fn wait_one(&mut self) -> Result<(), FetchStop> {
+        let chunk = select_biased! {
+            recv(self.errors) -> error => match error {
+                Ok(error) => return Err(error.into()),
+                Err(_) => self.consumed.try_recv().ok(),
+            },
+            recv(self.killed) -> _ => return Err(self.kill_error()),
+            recv(self.consumed) -> chunk => chunk.ok(),
+        };
+        self.spare.push(chunk.ok_or(FetchStop::WorkersStopped)?);
+        self.in_flight -= 1;
+        Ok(())
+    }
+
+    /// Go `fetcherAndWorkerSyncer.Wait()`.
+    fn wait(&mut self) -> Result<(), FetchStop> {
+        while self.in_flight > 0 {
+            self.wait_one()?;
+        }
+        Ok(())
+    }
+
+    /// Go `checkAndSpillRowTableIfNeeded`.
+    fn check_and_spill_row_table_if_needed(&mut self) -> Result<(), FetchStop> {
+        self.memory.check().map_err(ExecError::from)?;
+        if self.spill.as_ref().is_some_and(|spill| spill.action.is_spill_needed()) {
+            // Wait for the stop of all workers.
+            self.wait()?;
+            if let Some(spill) = self.spill.as_deref_mut() {
+                spill_rows(self.states, spill, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits for the admitted chunks, then writes what the already spilled
+    /// partitions still hold: Go `spillHelper.spillRemainingRows`.
+    fn spill_remaining_rows(&mut self) -> Result<(), FetchStop> {
+        self.wait()?;
+        if let Some(spill) = self.spill.as_deref_mut() {
+            if spill.spilled_partitions().iter().any(|&spilled| spilled) {
+                spill_rows(self.states, spill, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn take_spare(&mut self) -> Result<Chunk, FetchStop> {
+        if self.spare.is_empty() {
+            self.wait_one()?;
+        }
+        Ok(self.spare.pop().expect("a consumed chunk was returned"))
+    }
+
+    /// Admits a chunk: Go `chkCh <- chk`.
+    fn admit(&mut self, chunk: Chunk) -> Result<(), FetchStop> {
+        select_biased! {
+            recv(self.errors) -> error => return Err(error.map_or(FetchStop::WorkersStopped, FetchStop::Failed)),
+            recv(self.killed) -> _ => return Err(self.kill_error()),
+            send(self.input, chunk) -> sent => sent.map_err(|_| FetchStop::WorkersStopped)?,
+        }
+        self.in_flight += 1;
+        Ok(())
+    }
+
+    /// Go `buildWorkerBase.fetchBuildSideRows`.
+    fn fetch_build_side_rows(&mut self, child: &mut dyn Executor, tracker: &Arc<tidb_memory::Tracker>) -> Result<(), FetchStop> {
+        let mut injected = Ok(());
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue30289", |value| {
+            if value.bool() {
+                injected = Err(ExecError::internal("issue30289 build return error"));
+            }
+        });
+        injected?;
+        let mut stop = false;
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue42662_1", |value| {
+            if value.bool() {
+                if self.memory.session_tracker().session_id.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                    // consume 170MB memory, this sql should be tracked into MemoryTop1Tracker
+                    let _ = tracker.consume(170 * 1024 * 1024);
+                }
+                stop = true;
+            }
+        });
+        if stop {
+            return Ok(());
+        }
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
+            if value.bool() {
+                tidb_goruntime::proc::sleep(Duration::from_secs(2));
+            }
+        });
+        for _ in 0..self.states.len() + 2 {
+            self.spare.push(child.new_chunk());
+        }
+        loop {
+            self.check_and_spill_row_table_if_needed()?;
+            crate::issue59377_intest()?;
+            crate::trigger_intest(2)?;
+            let mut chunk = self.take_spare()?;
+            let mut fetched = child.next(&mut chunk);
+            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
+                if value.bool() {
+                    fetched = Err(ExecError::internal("issue51998 build return error"));
+                }
+            });
+            fetched?;
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/errorFetchBuildSideRowsMockOOMPanic");
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+            if chunk.num_rows() == 0 {
+                break;
+            }
+            self.admit(chunk)?;
+        }
+        self.spill_remaining_rows()
+    }
+
+    /// Go `controlWorkersForRestore`: admits one read for every chunk of the
+    /// workers' files, between which a spill can stop them.
+    fn control_workers_for_restore(&mut self, chunk_num: usize) -> Result<(), FetchStop> {
+        for _ in 0..self.states.len() + 2 {
+            self.spare.push(Chunk::new_empty_chunk(&[]));
+        }
+        for _ in 0..chunk_num {
+            self.check_and_spill_row_table_if_needed()?;
+            crate::trigger_intest(2)?;
+            let token = self.take_spare()?;
+            self.admit(token)?;
+        }
+        self.spill_remaining_rows()
+    }
+}
+
+impl HashJoinV2Exec {
+    /// Go `fetchAndBuildHashTable`: consumes the round's input and waits for
+    /// both build stages. It neither opens nor closes the child, which the
+    /// parent executor owns. `spill` is `None` without temporary storage.
+    ///
+    /// # Errors
+    ///
+    /// The child, a build worker or a spill failed, or the statement was
+    /// killed; the build's memory is then released.
+    pub fn fetch_and_build_hash_table(
         &mut self,
         source: BuildInput<'_>,
         context: &BuildContext<'_>,
         memory: &StatementMemory,
         mut spill: Option<&mut HashJoinSpill>,
-        build_filter: Option<Arc<JoinFilter<'static>>>,
     ) -> Result<usize, ExecError> {
         self.release_build_memory();
         self.hash_table_context
             .memory_tracker
             .attach_to(self.memory_tracker.as_ref().unwrap_or(memory.stmt_tracker()));
-        self.begin_build(context.meta.null_map_length);
-        let build_started = std::time::Instant::now();
-        let result = recover_worker_panic(|| {
-            self.split_build_chunks(source, context, memory, spill.as_deref_mut(), build_filter)?;
-            memory.check().map_err(ExecError::from)?;
-            let count = if let Some(spill) = spill.as_deref_mut() {
-                self.hash_table_context
-                    .merge_row_tables_with_spill(self.ctx.partition_number, spill)?
-            } else {
-                self.hash_table_context
-                    .merge_row_tables_to_hash_table(self.ctx.partition_number)
-            };
-            memory.check().map_err(ExecError::from)?;
-            self.link_build_tasks(count, memory)?;
-            if let Some(stats) = &self.ctx.hash_state_stats {
-                stats.add_rows(self.hash_table_context.hash_state_rows());
-            }
-            Ok(count)
-        });
+        if let Some(spill) = spill.as_deref_mut() {
+            spill.action.set_can_spill(true);
+        }
+        let build_started = Instant::now();
+        let result =
+            recover_worker_panic(|| self.fetch_and_build_hash_table_impl(source, context, memory, spill.as_deref_mut()));
         // Go `fetchAndBuildHashTableImpl`'s deferred
         // `stats.fetchAndBuildHashTable += time.Since(start)`.
         if let Some(stats) = &self.ctx.stats {
@@ -193,6 +427,32 @@ impl HashJoinV2Exec {
             self.release_build_memory();
         }
         result
+    }
+
+    fn fetch_and_build_hash_table_impl(
+        &mut self,
+        source: BuildInput<'_>,
+        context: &BuildContext<'_>,
+        memory: &StatementMemory,
+        mut spill: Option<&mut HashJoinSpill>,
+    ) -> Result<usize, ExecError> {
+        self.begin_build(context.meta.null_map_length);
+        self.split_and_append_to_row_table(source, context, memory, spill.as_deref_mut())?;
+        memory.check().map_err(ExecError::from)?;
+        let total_segment_cnt = match spill {
+            Some(spill) => self
+                .hash_table_context
+                .merge_row_tables_with_spill(self.ctx.partition_number, spill)?,
+            None => self
+                .hash_table_context
+                .merge_row_tables_to_hash_table(self.ctx.partition_number),
+        };
+        memory.check().map_err(ExecError::from)?;
+        self.build_hash_table(total_segment_cnt, memory)?;
+        if let Some(stats) = &self.ctx.hash_state_stats {
+            stats.add_rows(self.hash_table_context.hash_state_rows());
+        }
+        Ok(total_segment_cnt)
     }
 
     /// Release all build buffers and their accounting together, after workers
@@ -211,571 +471,137 @@ impl HashJoinV2Exec {
         let _ = tracker.consume(-tracker.bytes_consumed());
     }
 
-    fn split_build_chunks(
+    /// Go `splitAndAppendToRowTable` over `fetchBuildSideRows`: the workers
+    /// own their state while they run and give it back at the end, whatever
+    /// the outcome.
+    fn split_and_append_to_row_table(
         &mut self,
         source: BuildInput<'_>,
         context: &BuildContext<'_>,
         memory: &StatementMemory,
-        mut spill: Option<&mut HashJoinSpill>,
-        build_filter: Option<Arc<JoinFilter<'static>>>,
+        spill: Option<&mut HashJoinSpill>,
     ) -> Result<(), ExecError> {
-        let concurrency = self.ctx.concurrency;
-        let (mut child, restored_files, fields) = match source {
-            BuildInput::Child(source) => (Some(source), Vec::new(), &[][..]),
+        let states: Vec<WorkerState> = std::mem::take(&mut self.build_workers)
+            .into_iter()
+            .zip(std::mem::take(&mut self.hash_table_context.row_tables))
+            .map(|state| Arc::new(Mutex::new(state)))
+            .collect();
+        let worker_wg = LanePool::new("hash-join-build", states.len());
+        let result = recover_worker_panic(|| self.run_build_workers(&worker_wg, &states, source, context, memory, spill));
+        worker_wg.wait();
+        for state in states {
+            let (worker, row_tables) = Arc::try_unwrap(state)
+                .unwrap_or_else(|_| panic!("build worker state retained after its goroutine ended"))
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.build_workers.push(worker);
+            self.hash_table_context.row_tables.push(row_tables);
+        }
+        result
+    }
+
+    fn run_build_workers(
+        &self,
+        worker_wg: &LanePool,
+        states: &[WorkerState],
+        source: BuildInput<'_>,
+        context: &BuildContext<'_>,
+        memory: &StatementMemory,
+        spill: Option<&mut HashJoinSpill>,
+    ) -> Result<(), ExecError> {
+        let concurrency = states.len();
+        let (input_tx, input_rx) = bounded(1);
+        let (consumed_tx, consumed_rx) = bounded(concurrency + 2);
+        let (error_tx, error_rx) = bounded(concurrency);
+        let (result_tx, result_rx) = bounded(concurrency);
+        let (close, close_rx) = bounded::<()>(0);
+        let killed = memory.sql_killer().get_kill_event_chan();
+        let run = BuildWorkerRun {
+            meta: Arc::new(context.meta.clone()),
+            partition: context.partition,
+            key_serializer: Arc::new(context.key_serializer.clone()),
+            build_filter: context.build_filter.cloned(),
+            memory_tracker: Arc::clone(&self.hash_table_context.memory_tracker),
+            memory: memory.clone(),
+            stats: self.ctx.stats.clone(),
+            input: input_rx,
+            consumed: consumed_tx,
+            errors: error_tx,
+            close: close_rx,
+            killed: killed.clone(),
+        };
+        let (child, files, fields) = match source {
+            BuildInput::Child(child) => (Some(child), Vec::new(), Vec::new()),
             BuildInput::Restored { files, fields } => {
                 assert_eq!(files.len(), concurrency);
                 (None, files, fields)
             }
         };
-        let restored = child.is_none();
-        let killed = memory.sql_killer().get_kill_event_chan();
-        // A child-backed build only needs the coordinator's borrowed source;
-        // move worker state into owned Arcs and run the blocking workers on
-        // a registry lane set. Restore mode keeps the scoped path below
-        // because its disk readers are borrowed from the restore stack and
-        // cannot cross a `'static` queue boundary.
-        if !restored && (context.build_filter.is_none() || build_filter.is_some()) {
-            let child = child.expect("child-backed build source");
-            let owned_context = OwnedBuildContext {
-                meta: Arc::new(context.meta.clone()),
-                partition: context.partition,
-                key_serializer: Arc::new(context.key_serializer.clone()),
-                build_filter,
-                memory_tracker: Arc::clone(&self.hash_table_context.memory_tracker),
-                sql_killer: Arc::clone(memory.sql_killer()),
-            };
-            let mut worker_states: Vec<_> = std::mem::take(&mut self.build_workers)
-                .into_iter()
-                .zip(std::mem::take(&mut self.hash_table_context.row_tables))
-                .map(|state| Arc::new(Mutex::new(state)))
-                .collect();
-            let lane_pool = tidb_goruntime::worker_pool::LanePool::new("hash-join-build", concurrency);
-            let result = recover_worker_panic(|| {
-                let (input_tx, input_rx) = bounded(1);
-                // At most N workers, one queued chunk and one fetcher-owned
-                // chunk, matching Go's bounded build admission.
-                let (resource_tx, resource_rx) = bounded(concurrency + 2);
-                let (error_tx, error_rx) = bounded(concurrency);
-                let (worker_result_tx, worker_result_rx) = bounded(concurrency);
-                let (close, close_rx) = bounded::<()>(0);
-                let mut close = Some(close);
-                for state in &worker_states {
-                    let (input, resources, errors, worker_results, close, killed) = (
-                        input_rx.clone(),
-                        resource_tx.clone(),
-                        error_tx.clone(),
-                        worker_result_tx.clone(),
-                        close_rx.clone(),
-                        killed.clone(),
-                    );
-                    let owned_context = owned_context.clone();
-                    let memory = memory.clone();
-                    let state = Arc::clone(state);
-                    let stats = self.ctx.stats.clone();
-                    lane_pool
-                        .submit(move || {
-                            // Go `splitPartitionAndAppendToRowTable`'s cost,
-                            // reported by `updatePartitionData` on exit.
-                            let mut cost = std::time::Duration::ZERO;
-                            let result = tidb_driver_error::panic_recovery::recover_and_log(tidb_logutil::log_wait_group_panic, || {
-                                let mut build_context = owned_context.borrowed();
-                                loop {
-                                    let mut chunk = select_biased! {
-                                        recv(close) -> _ => return Ok(()),
-                                        recv(killed) -> _ => { memory.check().map_err(ExecError::from)?; return Ok(()); },
-                                        recv(input) -> chunk => match chunk {
-                                            Ok(chunk) => chunk,
-                                            Err(_) => return Ok(()),
-                                        },
-                                    };
-                                    memory.check().map_err(ExecError::from)?;
-                                    {
-                                        let mut state = state
-                                            .lock()
-                                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                        let (worker, row_tables) = &mut *state;
-                                        crate::trigger_intest(5)?;
-                                        let started = std::time::Instant::now();
-                                        let processed = worker.process_one_chunk(
-                                            &chunk,
-                                            &mut build_context,
-                                            row_tables,
-                                        );
-                                        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/splitPartitionPanic");
-                                        processed.map_err(build_error)?;
-                                        cost += started.elapsed();
-                                    }
-                                    memory.check().map_err(ExecError::from)?;
-                                    chunk.reset();
-                                    select_biased! {
-                                        recv(close) -> _ => return Ok(()),
-                                        recv(killed) -> _ => { memory.check().map_err(ExecError::from)?; return Ok(()); },
-                                        send(resources, chunk) -> result => {
-                                            if result.is_err() { return Ok(()); }
-                                        },
-                                    }
-                                }
-                            });
-                            if let Some(stats) = &stats {
-                                stats
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .update_partition_data(cost);
-                            }
-                            if let Err(error) = &result {
-                                let _ = errors.send(error.clone());
-                            }
-                            let _ = worker_results.send(result);
-                        })
-                        .map_err(|_| ExecError::internal("hash-join build worker pool stopped"))?;
-                }
-                drop(input_rx);
-                drop(resource_tx);
-                drop(error_tx);
-                drop(worker_result_tx);
-                let mut spare = Vec::new();
-                let mut in_flight = 0;
-                let workers_stopped = std::cell::Cell::new(false);
-                let receive_resource = || -> Result<Option<Chunk>, ExecError> {
-                    select_biased! {
-                        recv(error_rx) -> error => match error {
-                            Ok(error) => Err(error),
-                            Err(_) => Ok(resource_rx.try_recv().ok()),
-                        },
-                        recv(killed) -> _ => {
-                            memory.check().map_err(ExecError::from)?;
-                            Err(ExecError::internal("build killed without SQL signal"))
-                        },
-                        recv(resource_rx) -> chunk => Ok(chunk.ok()),
-                    }
-                };
-                macro_rules! returned_chunk {
-                    () => {
-                        match receive_resource()? {
-                            Some(chunk) => chunk,
-                            None => {
-                                workers_stopped.set(true);
-                                return Ok(());
-                            }
-                        }
-                    };
-                }
-                let produced = recover_worker_panic(|| {
-                    // Go `fetchBuildSideRows`, before its loop.
-                    let mut injected = Ok(());
-                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue30289", |value| {
-                        if value.bool() {
-                            injected = Err(ExecError::internal("issue30289 build return error"));
-                        }
-                    });
-                    injected?;
-                    let mut stop = false;
-                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue42662_1", |value| {
-                        if value.bool() {
-                            if memory.session_tracker().session_id.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-                                // consume 170MB memory, this sql should be tracked into MemoryTop1Tracker
-                                let _ = owned_context.memory_tracker.consume(170 * 1024 * 1024);
-                            }
-                            stop = true;
-                        }
-                    });
-                    if stop {
-                        return Ok(());
-                    }
-                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
-                        if value.bool() {
-                            tidb_goruntime::proc::sleep(std::time::Duration::from_secs(2));
-                        }
-                    });
-                    for _ in 0..concurrency + 2 {
-                        spare.push(child.new_chunk());
-                    }
-                    loop {
-                        memory.check().map_err(ExecError::from)?;
-                        if let Some(spill) = spill.as_deref_mut() {
-                            if spill.action.is_spill_needed() {
-                                while in_flight > 0 {
-                                    spare.push(returned_chunk!());
-                                    in_flight -= 1;
-                                }
-                                let mut locked: Vec<_> = worker_states
-                                    .iter()
-                                    .map(|state| {
-                                        state
-                                            .lock()
-                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    })
-                                    .collect();
-                                let mut tables: Vec<_> = locked
-                                    .iter_mut()
-                                    .map(|state| state.1.as_mut_slice())
-                                    .collect();
-                                spill.spill_rows(&mut tables, None, false)?;
-                            }
-                        }
-                        crate::issue59377_intest()?;
-                        crate::trigger_intest(2)?;
-                        let mut chunk = match spare.pop() {
-                            Some(chunk) => chunk,
-                            None => {
-                                let chunk = returned_chunk!();
-                                in_flight -= 1;
-                                chunk
-                            }
-                        };
-                        let mut fetched = child.next(&mut chunk);
-                        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
-                            if value.bool() {
-                                fetched = Err(ExecError::internal("issue51998 build return error"));
-                            }
-                        });
-                        fetched?;
-                        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/errorFetchBuildSideRowsMockOOMPanic");
-                        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
-                        if chunk.num_rows() == 0 {
-                            break;
-                        }
-                        select_biased! {
-                            recv(error_rx) -> error => match error {
-                                Ok(error) => return Err(error),
-                                Err(_) => {
-                                    workers_stopped.set(true);
-                                    return Ok(());
-                                }
-                            },
-                            recv(killed) -> _ => { memory.check().map_err(ExecError::from)?; return Ok(()); },
-                            send(input_tx, chunk) -> sent => {
-                                if sent.is_err() { workers_stopped.set(true); return Ok(()); }
-                            },
-                        }
-                        in_flight += 1;
-                    }
-                    while in_flight > 0 {
-                        spare.push(returned_chunk!());
-                        in_flight -= 1;
-                    }
-                    if let Some(spill) = spill.as_deref_mut() {
-                        if spill.spilled_partitions().iter().any(|&spilled| spilled) {
-                            let mut locked: Vec<_> = worker_states
-                                .iter()
-                                .map(|state| {
-                                    state
-                                        .lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                })
-                                .collect();
-                            let mut tables: Vec<_> = locked
-                                .iter_mut()
-                                .map(|state| state.1.as_mut_slice())
-                                .collect();
-                            spill.spill_rows(&mut tables, None, true)?;
-                        }
-                    }
-                    Ok(())
-                });
-                drop(input_tx);
-                if produced.is_err() || workers_stopped.get() {
-                    drop(close.take());
-                }
-                let mut result = produced;
-                for _ in 0..concurrency {
-                    let completed = worker_result_rx.recv().map_err(|_| {
-                        ExecError::internal("build worker stopped without a result")
-                    })?;
-                    if result.is_ok() {
-                        result = completed;
-                    }
-                }
-                if result.is_ok() && workers_stopped.get() {
-                    result = memory.check().map_err(ExecError::from).and_then(|()| {
-                        Err(ExecError::internal(
-                            "build workers stopped without an error",
-                        ))
-                    });
-                }
-                drop(close);
-                result
-            });
-            // The lane remains open for another build/restore round, so use
-            // its explicit barrier before reclaiming the owned worker state.
-            lane_pool.wait();
-            for state in worker_states.drain(..) {
-                let (worker, row_tables) = Arc::try_unwrap(state)
-                    .expect("build worker state retained after lane barrier")
-                    .into_inner()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                self.build_workers.push(worker);
-                self.hash_table_context.row_tables.push(row_tables);
-            }
-            return result;
+        let restored_chunk_num = files.iter().map(DataInDiskByChunks::num_chunks).sum();
+        let fields: Arc<[FieldType]> = fields.into();
+        let mut files = files.into_iter();
+        for state in states {
+            let (run, state, results) = (run.clone(), Arc::clone(state), result_tx.clone());
+            let restored = files.next().map(|file| (file, Arc::clone(&fields)));
+            worker_wg
+                .submit(move || {
+                    let result = run.run(&state, restored);
+                    drop(state);
+                    let _ = results.send(result);
+                })
+                .map_err(|()| ExecError::internal("hash-join build worker pool stopped"))?;
         }
-        let mut remaining_chunks: usize = restored_files.iter().map(|file| file.num_chunks()).sum();
-        let mut restored_files = restored_files.into_iter();
-        let tracker = &self.hash_table_context.memory_tracker;
-        // A lock is held once per chunk by its own worker, never per row. The
-        // fetcher takes these only at the zero-in-flight spill barrier.
-        let states: Vec<_> = self
-            .build_workers
-            .iter_mut()
-            .zip(&mut self.hash_table_context.row_tables)
-            .map(tidb_goruntime::sync::Mutex::new)
-            .collect();
-        tidb_goruntime::thread::scope(|scope| {
-            let (input_tx, input_rx) = bounded(1);
-            // At most N workers, one queued chunk and one fetcher-owned chunk.
-            let (resource_tx, resource_rx) = bounded(concurrency + 2);
-            let (error_tx, error_rx) = bounded(concurrency);
-            let (close, close_rx) = bounded::<()>(0);
-            let mut close = Some(close);
-            let mut handles = Vec::with_capacity(concurrency);
-            for state in &states {
-                let mut disk = restored_files.next();
-                let (input, resources, errors, close, killed) = (
-                    input_rx.clone(),
-                    resource_tx.clone(),
-                    error_tx.clone(),
-                    close_rx.clone(),
-                    killed.clone(),
-                );
-                let stats = self.ctx.stats.clone();
-                handles.push(scope.spawn(move || {
-                    let mut cost = std::time::Duration::ZERO;
-                    let result = tidb_driver_error::panic_recovery::recover_and_log(tidb_logutil::log_wait_group_panic, || {
-                        let mut build_context = BuildContext::new(context.meta, context.partition, context.key_serializer);
-                        build_context.build_filter = context.build_filter;
-                        build_context.memory_tracker = Some(tracker);
-                        build_context.sql_killer = Some(memory.sql_killer());
-                        let mut restored_index = 0;
-                        let mut restored_chunk = disk.as_ref().map(|_| Chunk::new_chunk_with_capacity(fields, super::spill::SPILL_CHUNK_SIZE));
-                        loop {
-                            if disk.as_ref().is_some_and(|disk| restored_index == disk.num_chunks()) { return Ok(()); }
-                            let mut chunk = select_biased! {
-                                recv(close) -> _ => return Ok(()),
-                                recv(killed) -> _ => { memory.check().map_err(ExecError::from)?; return Ok(()); },
-                                recv(input) -> chunk => match chunk { Ok(chunk) => chunk, Err(_) => return Ok(()) },
-                            };
-                            memory.check().map_err(ExecError::from)?;
-                            let build_chunk = if let Some(disk) = disk.as_mut() {
-                                let restored_chunk = restored_chunk.as_mut().expect("worker restore buffer");
-                                disk.fill_chunk(restored_index, restored_chunk)
-                                    .map_err(|error| ExecError::SpillFailed(error.to_string()))?;
-                                restored_index += 1;
-                                &*restored_chunk
-                            } else { &chunk };
-                            {
-                                let mut state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                                let (worker, row_tables) = &mut *state;
-                                if restored {
-                                    crate::trigger_intest(3)?;
-                                    let started = std::time::Instant::now();
-                                    worker.process_one_restored_chunk(build_chunk, &mut build_context, row_tables).map_err(build_error)?;
-                                    cost += started.elapsed();
-                                } else {
-                                    crate::trigger_intest(5)?;
-                                    let started = std::time::Instant::now();
-                                    let processed = worker.process_one_chunk(build_chunk, &mut build_context, row_tables);
-                                    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/splitPartitionPanic");
-                                    processed.map_err(build_error)?;
-                                    cost += started.elapsed();
-                                }
-                            }
-                            memory.check().map_err(ExecError::from)?;
-                            chunk.reset();
-                            select_biased! {
-                                recv(close) -> _ => return Ok(()),
-                                recv(killed) -> _ => { memory.check().map_err(ExecError::from)?; return Ok(()); },
-                                send(resources, chunk) -> result => if result.is_err() { return Ok(()); },
-                            }
-                        }
-                    });
-                    if let Some(stats) = &stats {
-                        stats
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .update_partition_data(cost);
-                    }
-                    if let Err(error) = &result { let _ = errors.send(error.clone()); }
-                    result
-                }));
-            }
-            drop(input_rx);
-            drop(resource_tx);
-            drop(error_tx);
-            let mut spare = Vec::new();
-            let mut in_flight = 0;
-            let workers_stopped = std::cell::Cell::new(false);
-            let receive_resource = || -> Result<Option<tidb_chunk::chunk::Chunk>, ExecError> {
-                select_biased! {
-                    recv(error_rx) -> error => match error { Ok(error) => Err(error), Err(_) => Ok(resource_rx.try_recv().ok()) },
-                    recv(killed) -> _ => { memory.check().map_err(ExecError::from)?; Err(ExecError::internal("build killed without SQL signal")) },
-                    recv(resource_rx) -> chunk => Ok(chunk.ok()),
-                }
+        drop((run, result_tx));
+
+        let mut fetcher = BuildSideFetcher {
+            memory,
+            spill,
+            states,
+            input: input_tx,
+            consumed: consumed_rx,
+            errors: error_rx,
+            killed,
+            spare: Vec::with_capacity(concurrency + 2),
+            in_flight: 0,
+        };
+        let mut workers_stopped = false;
+        let mut result = recover_worker_panic(|| {
+            let fetched = match child {
+                Some(child) => fetcher.fetch_build_side_rows(child, &self.hash_table_context.memory_tracker),
+                None => fetcher.control_workers_for_restore(restored_chunk_num),
             };
-            macro_rules! returned_chunk {
-                () => {
-                    match receive_resource()? {
-                        Some(chunk) => chunk,
-                        None => {
-                            workers_stopped.set(true);
-                            return Ok(());
-                        }
-                    }
-                };
+            match fetched {
+                Ok(()) => Ok(()),
+                Err(FetchStop::WorkersStopped) => {
+                    workers_stopped = true;
+                    Ok(())
+                }
+                Err(FetchStop::Failed(error)) => Err(error),
             }
-            let produced = recover_worker_panic(|| {
-                if child.is_some() {
-                    // Go `fetchBuildSideRows`, before its loop.
-                    let mut injected = Ok(());
-                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue30289", |value| {
-                        if value.bool() {
-                            injected = Err(ExecError::internal("issue30289 build return error"));
-                        }
-                    });
-                    injected?;
-                    let mut stop = false;
-                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue42662_1", |value| {
-                        if value.bool() {
-                            if memory.session_tracker().session_id.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-                                // consume 170MB memory, this sql should be tracked into MemoryTop1Tracker
-                                let _ = tracker.consume(170 * 1024 * 1024);
-                            }
-                            stop = true;
-                        }
-                    });
-                    if stop {
-                        return Ok(());
-                    }
-                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
-                        if value.bool() {
-                            tidb_goruntime::proc::sleep(std::time::Duration::from_secs(2));
-                        }
-                    });
-                }
-                // Allocate only the bounded resource pool, never the whole input.
-                for _ in 0..concurrency + 2 {
-                    spare.push(match child.as_ref() {
-                        Some(child) => child.new_chunk(),
-                        // Go sends nil admission tokens during restore. Each
-                        // worker owns one actual disk-read buffer above.
-                        None => Chunk::new_empty_chunk(&[]),
-                    });
-                }
-                loop {
-                    memory.check().map_err(ExecError::from)?;
-                    if let Some(spill) = spill.as_deref_mut() {
-                        if spill.action.is_spill_needed() {
-                            while in_flight > 0 {
-                                spare.push(returned_chunk!());
-                                in_flight -= 1;
-                            }
-                            let mut locked: Vec<_> = states
-                                .iter()
-                                .map(|state| {
-                                    state
-                                        .lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                })
-                                .collect();
-                            let mut tables: Vec<_> = locked
-                                .iter_mut()
-                                .map(|state| state.1.as_mut_slice())
-                                .collect();
-                            spill.spill_rows(&mut tables, None, false)?;
-                        }
-                    }
-                    if child.is_some() {
-                        crate::issue59377_intest()?;
-                    }
-                    crate::trigger_intest(2)?;
-                    let mut chunk = match spare.pop() {
-                        Some(chunk) => chunk,
-                        None => {
-                            let chunk = returned_chunk!();
-                            in_flight -= 1;
-                            chunk
-                        }
-                    };
-                    if let Some(child) = child.as_mut() {
-                        let mut fetched = child.next(&mut chunk);
-                        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
-                            if value.bool() {
-                                fetched = Err(ExecError::internal("issue51998 build return error"));
-                            }
-                        });
-                        fetched?;
-                        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/errorFetchBuildSideRowsMockOOMPanic");
-                        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
-                        if chunk.num_rows() == 0 {
-                            break;
-                        }
-                    } else {
-                        if remaining_chunks == 0 {
-                            break;
-                        }
-                        remaining_chunks -= 1;
-                    }
-                    select_biased! {
-                        recv(error_rx) -> error => match error {
-                            Ok(error) => return Err(error),
-                            Err(_) => { workers_stopped.set(true); return Ok(()); }
-                        },
-                        recv(killed) -> _ => { memory.check().map_err(ExecError::from)?; return Ok(()); },
-                        send(input_tx, chunk) -> sent => if sent.is_err() { workers_stopped.set(true); return Ok(()); },
-                    }
-                    in_flight += 1;
-                }
-                // Go waits for admitted chunks before spilling the final rows
-                // of already-spilled partitions. Retain all other partitions.
-                while in_flight > 0 {
-                    spare.push(returned_chunk!());
-                    in_flight -= 1;
-                }
-                if let Some(spill) = spill.as_deref_mut() {
-                    if spill.spilled_partitions().iter().any(|&spilled| spilled) {
-                        let mut locked: Vec<_> = states
-                            .iter()
-                            .map(|state| {
-                                state
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            })
-                            .collect();
-                        let mut tables: Vec<_> = locked
-                            .iter_mut()
-                            .map(|state| state.1.as_mut_slice())
-                            .collect();
-                        spill.spill_rows(&mut tables, None, true)?;
-                    }
-                }
-                Ok(())
-            });
-            drop(input_tx);
-            if produced.is_err() || workers_stopped.get() {
-                drop(close.take());
-            }
-            let mut result = produced;
-            for handle in handles {
-                let completed = handle.join().expect("build worker catches its panics");
-                if result.is_ok() {
-                    result = completed;
-                }
-            }
-            // A disconnected input/resource queue can win selection as a
-            // worker publishes its failure. The worker result, not transport
-            // closure, owns the error. Join first, as Go waitJobDone does.
-            if result.is_ok() && workers_stopped.get() {
-                result = memory.check().map_err(ExecError::from).and_then(|()| {
-                    Err(ExecError::internal(
-                        "build workers stopped without an error",
-                    ))
-                });
-            }
+        });
+        if result.is_err() || workers_stopped {
             drop(close);
-            result
-        })
+        }
+        // Go `close(chkCh)`, then `waitJobDone`. A queue that a failing worker
+        // closed can win a selection before its error does: the workers'
+        // results, not the queues, own the outcome.
+        drop(fetcher);
+        for _ in 0..concurrency {
+            let completed = result_rx
+                .recv()
+                .map_err(|_| ExecError::internal("build worker stopped without a result"))?;
+            result = result.and(completed);
+        }
+        if result.is_ok() && workers_stopped {
+            memory.check().map_err(ExecError::from)?;
+            return Err(ExecError::internal("build workers stopped without an error"));
+        }
+        result
     }
 
-    fn link_build_tasks(
+    /// Go `createBuildTasks` and `buildHashTable`: links the merged segments
+    /// into the buckets on `Concurrency` goroutines.
+    fn build_hash_table(
         &mut self,
         segment_count: usize,
         memory: &StatementMemory,

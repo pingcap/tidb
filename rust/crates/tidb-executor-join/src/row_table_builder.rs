@@ -135,7 +135,7 @@ pub const fn generate_partition_index(hash_value: u64, partition_mask_offset: us
 }
 
 /// Go `HashJoinCtxV2.BuildFilter`, evaluated with VectorizedFilter.
-pub type BuildFilter<'a> = &'a crate::base_join_probe::JoinFilter<'a>;
+pub type BuildFilter = Arc<crate::base_join_probe::JoinFilter<'static>>;
 
 /// Everything outside the builder that one `processOneChunk` call reads.
 pub struct BuildContext<'a> {
@@ -146,7 +146,7 @@ pub struct BuildContext<'a> {
     /// Serializer for join keys.
     pub key_serializer: &'a JoinKeyColumns,
     /// Build expressions, evaluated chunk-wide; `None` keeps every row.
-    pub build_filter: Option<BuildFilter<'a>>,
+    pub build_filter: Option<&'a BuildFilter>,
     /// Running total of the source's hash-table memory tracker.
     pub consumed_memory: i64,
     /// Shared tracker and killer used by the native build stage.

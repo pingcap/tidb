@@ -27,6 +27,7 @@ use tidb_codec::{JoinKeyColumns, SerializeMode};
 use tidb_datatype::{FieldType, FieldTypeCode};
 
 use tidb_executor_join::base_join_probe::{is_key_matched, new_join_probe, BaseJoinProbe, ProbeContext};
+use tidb_executor_join::build_worker::BuildInput;
 use tidb_executor_join::probe_worker::{ProbeWorkerEvent, ProbeWorkerV2};
 use tidb_executor_join::{
     new_join_build_worker_v_2, AntiLeftOuterSemiJoinProbe, AntiSemiJoinProbe, BuildTask,
@@ -289,11 +290,11 @@ fn native_build_partition_spill_source() {
                 9,
             );
             spill.register();
-            let result = exec.fetch_and_build_hash_table_with_spill(
-                &mut source,
+            let result = exec.fetch_and_build_hash_table(
+                BuildInput::Child(&mut source),
                 &context,
                 &memory,
-                &mut spill,
+                Some(&mut spill),
             );
             if mode == 4 {
                 assert!(matches!(result, Err(ExecError::Killed(ref error)) if error.code == 1317));
@@ -424,9 +425,10 @@ fn native_build_partition_spill_source() {
                 let mut baseline = HashJoinV2Exec::new(exec.ctx.clone(), &[0], &[false]);
                 baseline
                     .fetch_and_build_hash_table(
-                        &mut BuildSource::new(chunks),
+                        BuildInput::Child(&mut BuildSource::new(chunks)),
                         &context,
                         &baseline_memory,
+                        None,
                     )
                     .unwrap();
                 let mut expected = collect(&baseline);
@@ -767,7 +769,7 @@ fn native_build_stage_consumes_child_chunks_and_links_all_rows_source() {
             let context = BuildContext::new(&layout, PartitionInfo::new(concurrency), &keys);
             let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
             let segments = exec
-                .fetch_and_build_hash_table(&mut source, &context, &memory)
+                .fetch_and_build_hash_table(BuildInput::Child(&mut source), &context, &memory, None)
                 .unwrap();
             assert!(segments > 0);
             assert_eq!(source.calls, 25);
@@ -801,11 +803,11 @@ fn native_build_stage_errors_join_workers_and_release_memory_source() {
     use tidb_sqlkiller::KillSignal;
     let layout = one_int_key_layout();
     let keys = key_columns(FieldTypeCode::LongLong);
-    struct FilterContext<'a> {
+    struct FilterContext {
         mode: usize,
-        memory: &'a StatementMemory,
+        memory: StatementMemory,
     }
-    impl tidb_exprctx::Columns for FilterContext<'_> {
+    impl tidb_exprctx::Columns for FilterContext {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<tidb_datatype::Datum> {
             None
         }
@@ -838,14 +840,14 @@ fn native_build_stage_errors_join_workers_and_release_memory_source() {
             FieldType::new(FieldTypeCode::LongLong),
         );
         parameter.param_marker = Some(tidb_expr::constant::ParamMarker { order: 0 });
-        let filter = tidb_executor_join::base_join_probe::JoinFilter::new(
+        let filter = std::sync::Arc::new(tidb_executor_join::base_join_probe::JoinFilter::new(
             FilterContext {
                 mode,
-                memory: &memory,
+                memory: memory.clone(),
             },
             vec![tidb_expr::expression::Expression::Constant(parameter)],
             true,
-        );
+        ));
         let mut context = BuildContext::new(&layout, PartitionInfo::new(4), &keys);
         if matches!(mode, 2 | 3 | 6) {
             context.build_filter = Some(&filter);
@@ -854,7 +856,7 @@ fn native_build_stage_errors_join_workers_and_release_memory_source() {
         ctx.has_build_filter = context.build_filter.is_some();
         let mut exec = HashJoinV2Exec::new(ctx, &[0], &[true]);
         let error = exec
-            .fetch_and_build_hash_table(&mut source, &context, &memory)
+            .fetch_and_build_hash_table(BuildInput::Child(&mut source), &context, &memory, None)
             .unwrap_err();
         match mode {
             0 | 6 => assert!(matches!(
@@ -2324,16 +2326,16 @@ fn check_semi_family(
     ctx.need_scan_row_table_after_probe_done = !right_build;
     let mut exec = HashJoinV2Exec::new(ctx, &[0], &[false; 2]);
     let keys = key_columns(FieldTypeCode::LongLong);
-    let filter = JoinFilter::new(
+    let filter = std::sync::Arc::new(JoinFilter::new(
         NoColumns,
         vec![function("gt", vec![column(0, false), constant(10000)])],
         vectorized,
-    );
+    ));
     let mut context = BuildContext::new(&layout, PartitionInfo::new(4), &keys);
     context.build_filter = build_filter.then_some(&filter);
     let mut source = BuildSource::new(vec![build_input.clone()]);
     let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
-    exec.fetch_and_build_hash_table(&mut source, &context, &memory)
+    exec.fetch_and_build_hash_table(BuildInput::Child(&mut source), &context, &memory, None)
         .unwrap();
     let predicate = match residual {
         0 => None,
@@ -2370,7 +2372,7 @@ fn check_semi_family(
                 vectorized,
             )
         });
-        let filter = (filtered && right_build).then_some(&filter);
+        let filter = (filtered && right_build).then_some(&*filter);
         match kind {
             JoinType::SemiJoin => Box::new(SemiJoinProbe::new(
                 ctx,
@@ -2907,7 +2909,7 @@ fn native_probe_stage_next_close_and_error_source() {
                 };
                 let mut build = BuildSource::new(build_chunks);
                 let context = BuildContext::new(&layout, PartitionInfo::new(concurrency), &keys);
-                exec.fetch_and_build_hash_table(&mut build, &context, &memory)
+                exec.fetch_and_build_hash_table(BuildInput::Child(&mut build), &context, &memory, None)
                     .unwrap();
                 let fixture = Arc::new((exec, layout));
                 let mut source = BuildSource::new(
@@ -3259,7 +3261,7 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
     ).unwrap();
     // Go createSimpleFilter: column 0 > 10000, on the preserved outer
     // side (left for inner). Rejected preserved rows must still be emitted.
-    let side_filter = tidb_executor_join::base_join_probe::JoinFilter::new(
+    let side_filter = std::sync::Arc::new(tidb_executor_join::base_join_probe::JoinFilter::new(
         NoColumns,
         vec![tidb_expr::new_function_base(
             &tidb_exprctx::NoColumns,
@@ -3274,7 +3276,7 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
             ],
         ).unwrap()],
         true,
-    );
+    ));
     let filter_right = join_type == JoinType::RightOuter;
     let mut expected = Vec::new();
     let mut right_matched = vec![false; right_values.len()];
@@ -3393,7 +3395,7 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
             build.build_filter = build_filtered.then_some(&side_filter);
             let mut source = BuildSource::new(vec![build_input.clone()]);
             let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
-            exec.fetch_and_build_hash_table(&mut source, &build, &memory)
+            exec.fetch_and_build_hash_table(BuildInput::Child(&mut source), &build, &memory, None)
                 .unwrap();
             let output_types: Vec<_> = l_used
                 .iter()
@@ -3440,7 +3442,7 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
                             &[true],
                             right_as_build,
                             keys.clone(),
-                            probe_filtered.then_some(&side_filter),
+                            probe_filtered.then_some(&*side_filter),
                             condition,
                         ))
                     } else {
@@ -3452,7 +3454,7 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
                             &[true],
                             right_as_build,
                             keys.clone(),
-                            probe_filtered.then_some(&side_filter),
+                            probe_filtered.then_some(&*side_filter),
                             condition,
                         ))
                     }

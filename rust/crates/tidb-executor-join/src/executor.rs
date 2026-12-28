@@ -19,14 +19,15 @@ use tidb_datatype::RuntimeCollator;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
-use tidb_chunk::{chunk::Chunk, column::get_fixed_len};
+use tidb_chunk::{chunk::Chunk, chunk_in_disk::DataInDiskByChunks, column::get_fixed_len};
 use tidb_codec::JoinKeyColumns;
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_expr::{expression::Expression, schema::Schema};
 use tidb_exprctx::Columns;
 
+use super::build_worker::BuildInput;
 use super::probe_stage::ProbeStage;
-use super::spill::{HashJoinSpill, PartitionFiles, SPILL_CHUNK_SIZE};
+use super::spill::{HashJoinSpill, SPILL_CHUNK_SIZE};
 use super::{
     AntiLeftOuterSemiJoinProbe, AntiSemiJoinProbe, HashJoinCtxV2, HashJoinV2Exec, InnerJoinProbe,
     JoinOtherCondition, LeftOuterSemiJoinProbe, OuterJoinProbe, ProbeV2, SemiJoinProbe,
@@ -85,7 +86,10 @@ struct Runtime {
     build_keys: JoinKeyColumns,
     probe_keys: JoinKeyColumns,
     joined_types: Vec<FieldType>,
-    restored: Vec<Mutex<PartitionFiles>>,
+    /// Go `restoredBuildInDisk`, which the round's build workers take.
+    restored_build_in_disk: Vec<DataInDiskByChunks>,
+    /// Go `restoredProbeInDisk`; empty before the first restore round.
+    restored_probe_in_disk: Vec<Mutex<DataInDiskByChunks>>,
     round: usize,
 }
 
@@ -207,7 +211,8 @@ impl<C> HashJoinV2Executor<C> {
                 .take()
                 .expect("V2 build state missing before Close");
             build_state.build.release_build_memory();
-            runtime.restored.clear();
+            runtime.restored_build_in_disk.clear();
+        runtime.restored_probe_in_disk.clear();
             build_state.spill.close();
             build_state.build.hash_table_context.memory_tracker.detach();
         }
@@ -354,7 +359,8 @@ impl<C> HashJoinV2Executor<C> {
         spill.register();
         self.runtime = Some(Arc::new(Runtime {
             build_state: Some(BuildState { build, spill }),
-            restored: Vec::new(),
+            restored_build_in_disk: Vec::new(),
+            restored_probe_in_disk: Vec::new(),
             round: 0,
             table_meta,
             layout,
@@ -385,7 +391,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
                 plan.vectorized,
             ))
         });
-        let first_probe = if runtime.restored.is_empty() {
+        let first_probe = if runtime.restored_probe_in_disk.is_empty() {
             let mut build_child = self.children[build_index]
                 .take()
                 .expect("build child missing before prepare");
@@ -419,19 +425,19 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
             coordinator
                 .submit(move || {
                     let build_result = tidb_driver_error::panic_recovery::recover_and_log(tidb_logutil::log_wait_group_panic, || {
-                        let build_context = BuildContext::new(
+                        let mut build_context = BuildContext::new(
                             &layout,
                             PartitionInfo::new(concurrency),
                             &build_keys,
                         );
+                        build_context.build_filter = build_filter.as_ref();
                         build_state
                             .build
-                            .fetch_and_build_hash_table_with_spill_and_filter(
-                                build_child.as_mut(),
+                            .fetch_and_build_hash_table(
+                                BuildInput::Child(build_child.as_mut()),
                                 &build_context,
                                 &build_memory,
-                                &mut build_state.spill,
-                                build_filter,
+                                Some(&mut build_state.spill),
                             )
                     });
                     let _ = build_result_tx.send((build_state, build_child, build_result));
@@ -473,18 +479,12 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
                 PartitionInfo::new(plan.concurrency),
                 &runtime.build_keys,
             );
-            build_context.build_filter = filter.as_ref().map(|filter| &**filter);
-            let files = runtime
-                .restored
-                .iter_mut()
-                .map(|lane| &mut lane.get_mut().unwrap().build)
-                .collect();
-            build_state.build.fetch_and_build_restored_hash_table(
-                files,
-                &fields,
+            build_context.build_filter = filter.as_ref();
+            build_state.build.fetch_and_build_hash_table(
+                BuildInput::Restored { files: std::mem::take(&mut runtime.restored_build_in_disk), fields },
                 &build_context,
                 &self.memory,
-                &mut build_state.spill,
+                Some(&mut build_state.spill),
             )?;
             None
         };
@@ -508,7 +508,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
                 .spilled_partitions()
                 .iter()
                 .any(|&part| part),
-            !runtime.restored.is_empty(),
+            !runtime.restored_probe_in_disk.is_empty(),
             first_probe,
             move |worker_id, worker, memory| {
                 let runtime = &*shared;
@@ -586,15 +586,15 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
                     JoinType::LeftOuterSemiJoin => probe!(LeftOuterSemiJoinProbe),
                     JoinType::AntiLeftOuterSemiJoin => probe!(AntiLeftOuterSemiJoinProbe),
                 };
-                if runtime.restored.is_empty() {
+                if runtime.restored_probe_in_disk.is_empty() {
                     worker.run(probe.as_mut(), memory);
                 } else {
-                    let mut lane = runtime.restored[worker_id].lock().unwrap();
+                    let mut in_disk = runtime.restored_probe_in_disk[worker_id].lock().unwrap();
                     let chunk = Chunk::new_chunk_with_capacity(
                         build_state.spill.probe_field_types(),
                         SPILL_CHUNK_SIZE,
                     );
-                    worker.run_restored(probe.as_mut(), memory, &mut lane.probe, chunk);
+                    worker.run_restored(probe.as_mut(), memory, &mut in_disk, chunk);
                 }
             },
         )?);
@@ -625,7 +625,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
             .as_mut()
             .expect("V2 build state missing before restore");
         build_state.build.release_build_memory();
-        runtime.restored.clear();
+        runtime.restored_build_in_disk.clear();
+        runtime.restored_probe_in_disk.clear();
         build_state
             .spill
             .prepare_for_restoring(runtime.round, build_state.build.ctx.max_spill_round)?;
@@ -639,7 +640,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .set_spill_round(partition.round);
         }
-        runtime.restored = partition.files.into_iter().map(Mutex::new).collect();
+        (runtime.restored_build_in_disk, runtime.restored_probe_in_disk) =
+            partition.files.into_iter().map(|files| (files.build, Mutex::new(files.probe))).unzip();
         Ok(true)
     }
 }
