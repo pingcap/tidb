@@ -3007,6 +3007,19 @@ where
         outcome
     }
 
+    /// client-go `SendReqCtx` with `rpcCtx == nil`: no replica to send to, so
+    /// the request is answered with the `EpochNotMatch` in `error`. Nothing
+    /// was sent, so splitting it again is always safe: its owner backs off
+    /// `BoRegionMiss` and does so against a refreshed cache. A one-region
+    /// sender hands the answer to its caller, who rebuilds the request.
+    fn no_route_outcome(backoff: &R, reason: String, error: Error) -> SendReqOutcome<<Self as Plan>::Result> {
+        if backoff.retries_terminal_region_errors() {
+            SendReqOutcome::Resplit { region_miss: Some((BO_REGION_MISS, reason, error)) }
+        } else {
+            SendReqOutcome::Done(Err(error))
+        }
+    }
+
     /// One pass of the `SendReqCtx` loop (client-go `sendReqState.next`):
     /// `Continue` sends again on the returned region, `Break` is the outcome.
     #[allow(clippy::too_many_arguments)]
@@ -3071,21 +3084,8 @@ where
                     epoch_not_match: Some(errorpb::EpochNotMatch::default()),
                     ..Default::default()
                 }));
-                // A one-region sender (client-go `SendReqCtx`) answers its
-                // caller with this response; the caller backs off and
-                // rebuilds its request.
-                if !backoff.retries_terminal_region_errors() {
-                    return ControlFlow::Break(SendReqOutcome::Done(Err(error)));
-                }
-                // Nothing was sent, so re-sharding is always safe; source
-                // callers back off `BoRegionMiss` and retry on this answer.
-                return ControlFlow::Break(SendReqOutcome::Resplit {
-                    region_miss: Some((
-                        BO_REGION_MISS,
-                        format!("region missing in cache: {region_ver_id:?}"),
-                        error,
-                    )),
-                });
+                let reason = format!("region missing in cache: {region_ver_id:?}");
+                return ControlFlow::Break(Self::no_route_outcome(backoff, reason, error));
             }
             Err(err) if is_selector_exhausted_error(&err) => {
                 if let Some((config, reason)) = plan.largest_pending_backoff() {
@@ -3096,32 +3096,10 @@ where
                         }
                     }
                 }
-                // A one-region sender (client-go `SendReqCtx`) answers its
-                // caller with `EpochNotMatch`: the caller backs off and
-                // rebuilds its request (a cop task without its configurable
-                // read timeout, say).
-                if !backoff.retries_terminal_region_errors() {
-                    return ControlFlow::Break(SendReqOutcome::Done(Err(Error::RegionError(Box::new(
-                        errorpb::Error {
-                            epoch_not_match: Some(errorpb::EpochNotMatch::default()),
-                            ..Default::default()
-                        },
-                    )))));
-                }
                 // Source `SendReqCtx` with `rpcCtx == nil` after the selector
-                // ran out of replicas: the request was not sent this round,
-                // so it is answered with `EpochNotMatch` and the owning caller
-                // backs off `BoRegionMiss` and re-splits against a refreshed
-                // cache, exactly like a region that left the cache. Returning
-                // it as a terminal error instead failed whole transactions
-                // (e.g. bulk prewrites) while Regions were splitting.
-                return ControlFlow::Break(SendReqOutcome::Resplit {
-                    region_miss: Some((
-                        BO_REGION_MISS,
-                        format!("replica selector exhausted: {region_ver_id:?}"),
-                        err,
-                    )),
-                });
+                // ran out of replicas: the request was not sent this round.
+                let reason = format!("replica selector exhausted: {region_ver_id:?}");
+                return ControlFlow::Break(Self::no_route_outcome(backoff, reason, err));
             }
             Err(err) => {
                 // The route opens the store's connection, which client-go
@@ -3237,7 +3215,7 @@ where
         if async_send && *sends == 1 {
             count_async_send_req(&res);
         }
-        if let Err(error) = &res {
+        if let Some(error) = res.as_ref().err().filter(|error| !is_selector_exhausted_error(error)) {
             count_rpc_error(
                 plan,
                 error,
@@ -3290,6 +3268,15 @@ where
                     e,
                 ))
                 .await;
+            }
+            // The attempt met a lock, resolved it and found no route to read
+            // again: the region was split or lost its replicas meanwhile.
+            // client-go's caller loop sees this answer of its next
+            // `SendReqCtx` as it sees one of the first.
+            Err(e) if is_selector_exhausted_error(&e) => {
+                let region = region_store.region_with_leader.ver_id();
+                let reason = format!("no route after a resolved lock: {region:?}");
+                return ControlFlow::Break(Self::no_route_outcome(backoff, reason, e));
             }
             Err(e) => {
                 return ControlFlow::Break(SendReqOutcome::Done(Err(e)));

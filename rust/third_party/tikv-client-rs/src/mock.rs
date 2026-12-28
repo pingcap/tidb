@@ -328,6 +328,13 @@ impl PdClient for MockPdClient {
         _request: crate::locate::RouteRequest<'_>,
     ) -> impl std::future::Future<Output = Result<RegionStore>> + Send {
         async move {
+            // As the replica selector: a region that left the cache has no
+            // route.
+            if self.regions.read().unwrap().as_ref().is_some_and(|regions| {
+                regions.iter().all(|cached| cached.ver_id() != region.ver_id())
+            }) {
+                return Err(crate::pd::no_candidate_error());
+            }
             if config.stale_read
                 || matches!(
                     config.read_type,

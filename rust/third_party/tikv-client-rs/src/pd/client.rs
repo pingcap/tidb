@@ -3232,7 +3232,7 @@ fn selector_exhausted_error() -> crate::Error {
 
 /// client-go `SendReqCtx` with no RPC context: the request is answered
 /// `EpochNotMatch` without being sent, and its caller splits it again.
-fn no_candidate_error() -> crate::Error {
+pub(crate) fn no_candidate_error() -> crate::Error {
     crate::Error::RegionError(Box::new(errorpb::Error {
         epoch_not_match: Some(errorpb::EpochNotMatch::default()),
         ..Default::default()

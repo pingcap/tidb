@@ -19873,6 +19873,72 @@ mod tests {
         assert!(stats.resolve_lock_duration() >= Duration::from_millis(2));
     }
 
+    /// client-go `KVSnapshot.get`: the read that follows a resolved lock is
+    /// one more `SendReqCtx`, and a region split meanwhile leaves it without
+    /// a route. The read backs off and locates its key again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_after_a_resolved_lock_follows_its_split_region() {
+        let region = |version| {
+            let mut region = MockPdClient::region1();
+            region.region.end_key = Vec::new();
+            region.region.region_epoch.as_mut().unwrap().version = version;
+            region
+        };
+        let versions_read = Arc::new(Mutex::new(Vec::new()));
+        let pd_client = Arc::new(std::sync::OnceLock::<Arc<MockPdClient>>::new());
+        let hook = {
+            let (versions_read, pd_client) = (Arc::clone(&versions_read), Arc::clone(&pd_client));
+            move |req: &dyn Any| {
+                if let Some(req) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                    let epoch = req.context.as_ref().unwrap().region_epoch.clone().unwrap();
+                    let mut versions_read = versions_read.lock().unwrap();
+                    versions_read.push(epoch.version);
+                    let locked = (versions_read.len() == 1).then(|| {
+                        Box::new(kvrpcpb::KeyError {
+                            locked: Some(kvrpcpb::LockInfo {
+                                key: b"read".to_vec(),
+                                primary_lock: b"read".to_vec(),
+                                lock_version: 1,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        })
+                    });
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        value: if locked.is_none() { b"value".to_vec() } else { Vec::new() },
+                        error: locked,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                    pd_client.get().unwrap().replace_regions(vec![region(2)]);
+                    return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                        commit_version: 2,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::ResolveLockRequest>() {
+                    return Ok(Box::<kvrpcpb::ResolveLockResponse>::default() as Box<dyn Any>);
+                }
+                panic!("unexpected request while resolving a transactional read lock");
+            }
+        };
+        let client = Arc::new(MockPdClient::with_client_and_regions(
+            MockKvClient::with_dispatch_hook(hook),
+            vec![region(1)],
+        ));
+        assert!(pd_client.set(Arc::clone(&client)).is_ok());
+        let mut txn = Transaction::new(
+            Timestamp::from_version(3),
+            client,
+            TransactionOptions::new_optimistic().read_only(),
+            Keyspace::Disable,
+        );
+
+        assert_eq!(txn.get("read".to_owned()).await.unwrap(), Some(b"value".to_vec()));
+        assert_eq!(*versions_read.lock().unwrap(), [1, 2]);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn transactional_read_uses_snapshot_retry_variables_for_txn_lock_fast() {
         let lock_version = Timestamp {
