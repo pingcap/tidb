@@ -322,6 +322,21 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			}
 			actionTypes = append(actionTypes, sub.Type)
 		}
+		// Only the complete batch reflects both removed and replacement indexes.
+		if hasMaterializedViewDependsOnBaseTable(tblInfo) {
+			effectiveTblInfo, err := metaMut.GetTable(job.SchemaID, job.TableID)
+			if err != nil {
+				return discardBatch(err)
+			}
+			if err := checkMViewMinMaxIndexes(jobCtx.infoCache.GetLatest(), w.sess.Session(),
+				ast.NewCIStr(job.SchemaName), tblInfo, effectiveTblInfo, job.MultiSchemaInfo, job); err != nil {
+				// Roll back staged changes from the restored pre-batch states.
+				jobCtx.stepOutcome = discardStepOutcome(err, func(restored, _ *model.Job) {
+					startMultiSchemaRollback(restored, toTError(err))
+				})
+				return 0, err
+			}
+		}
 		jobCtx.deferStorageClassTransitionStaging = false
 		if len(actionTypes) > 1 {
 			// Publish every related table updated under the shared schema version.
@@ -437,6 +452,10 @@ func handleRevertibleException(job *model.Job, subJob *model.SubJob, err *terror
 	if subJob.IsNormal() {
 		return
 	}
+	startMultiSchemaRollback(job, err)
+}
+
+func startMultiSchemaRollback(job *model.Job, err *terror.Error) {
 	job.State = model.JobStateRollingback
 	job.Error = err
 	// Flush the cancelling state and cancelled state to sub-jobs.
@@ -581,39 +600,38 @@ func checkNeedAnalyze(job *model.Job, tblInfo *model.TableInfo) bool {
 	return false
 }
 
+// Submission has typed JobArgs. The owner may only have persisted arguments.
+func multiSchemaIndexArgs[T model.JobArgs](sub *model.SubJob, ownerJob *model.Job, i int, decode func(*model.Job) (T, error)) (T, error) {
+	if args, ok := sub.JobArgs.(T); ok {
+		return args, nil
+	}
+	if ownerJob == nil {
+		var zero T
+		return zero, errors.Errorf("missing arguments for %s sub-job", sub.Type)
+	}
+	proxy := sub.ToProxyJob(ownerJob, i)
+	return decode(&proxy)
+}
+
 func checkMViewMinMaxIndexes(
 	is infoschema.InfoSchema,
 	sctx sessionctx.Context,
 	schemaName ast.CIStr,
 	baseTableInfo, effectiveBaseTableInfo *model.TableInfo,
 	info *model.MultiSchemaInfo,
+	ownerJob *model.Job,
 ) error {
-	if baseTableInfo.MaterializedViewBase == nil || len(baseTableInfo.MaterializedViewBase.MViewIDs) == 0 {
+	if !hasMaterializedViewDependsOnBaseTable(baseTableInfo) {
 		return nil
 	}
 
-	hasDestructiveIndexChange := false
-	for _, subJob := range info.SubJobs {
+	for i, subJob := range info.SubJobs {
 		switch subJob.Type {
 		case model.ActionDropIndex, model.ActionDropPrimaryKey:
-			hasDestructiveIndexChange = true
-		case model.ActionAlterIndexVisibility:
-			if subJob.JobArgs.(*model.AlterIndexVisibilityArgs).Invisible {
-				hasDestructiveIndexChange = true
+			args, err := multiSchemaIndexArgs(subJob, ownerJob, i, model.GetDropIndexArgs)
+			if err != nil {
+				return err
 			}
-		}
-		if hasDestructiveIndexChange {
-			break
-		}
-	}
-	if !hasDestructiveIndexChange {
-		return nil
-	}
-
-	for _, subJob := range info.SubJobs {
-		switch subJob.Type {
-		case model.ActionDropIndex, model.ActionDropPrimaryKey:
-			args := subJob.JobArgs.(*model.ModifyIndexArgs)
 			for _, idxArg := range args.IndexArgs {
 				if err := checkBaseTableDependentMViewMinMaxIndexConstraintsWithEffectiveTable(
 					context.Background(), is, sctx, schemaName, baseTableInfo, effectiveBaseTableInfo,
@@ -623,7 +641,10 @@ func checkMViewMinMaxIndexes(
 				}
 			}
 		case model.ActionAlterIndexVisibility:
-			args := subJob.JobArgs.(*model.AlterIndexVisibilityArgs)
+			args, err := multiSchemaIndexArgs(subJob, ownerJob, i, model.GetAlterIndexVisibilityArgs)
+			if err != nil {
+				return err
+			}
 			if !args.Invisible {
 				continue
 			}

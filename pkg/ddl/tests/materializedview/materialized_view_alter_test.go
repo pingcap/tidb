@@ -26,6 +26,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -247,13 +248,67 @@ func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexes(t *testing.
 }
 
 func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexesAgainstConcurrentDrop(t *testing.T) {
-	store := testkit.CreateMockStore(t)
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	for _, tc := range []struct {
+		name      string
+		index     string
+		change    string
+		remaining string
+		wantErr   bool
+	}{
+		{
+			name:      "single drop",
+			index:     "index idx_ab(a, b)",
+			change:    "drop index idx_ab",
+			remaining: "idx_ab",
+			wantErr:   true,
+		},
+		{
+			name:      "drop",
+			index:     "index idx_ab(a, b)",
+			change:    "drop index idx_ab, add column d int",
+			remaining: "idx_ab",
+			wantErr:   true,
+		},
+		{
+			name:      "invisible",
+			index:     "index idx_ab(a, b)",
+			change:    "alter index idx_ab invisible, add column d int",
+			remaining: "idx_ab",
+			wantErr:   true,
+		},
+		{
+			name:      "primary",
+			index:     "primary key(a, b, c) nonclustered",
+			change:    "drop primary key, add column d int",
+			remaining: "PRIMARY",
+			wantErr:   true,
+		},
+		{
+			name:      "replacement",
+			index:     "index idx_ab(a, b)",
+			change:    "add index idx_new(a, b, c), drop index idx_ab",
+			remaining: "idx_new",
+			wantErr:   false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testConcurrentMinMaxIndexChange(t, store, dom, tc.index, tc.change, tc.remaining, tc.wantErr)
+		})
+	}
+}
+
+func testConcurrentMinMaxIndexChange(t *testing.T, store kv.Storage, dom *domain.Domain, index, change, remaining string, wantErr bool) {
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
-	tk.MustExec("create table t_concurrent_drop_idx (a int not null, b int not null, c int not null, index idx_ab(a, b), index idx_ba(b, a))")
+	tk.MustExec("create table t_concurrent_drop_idx (a int not null, b int not null, c int not null, " + index + ", index idx_ba(b, a))")
+	defer tk.MustExec("drop table t_concurrent_drop_idx")
 	tk.MustExec("create materialized view log on t_concurrent_drop_idx (a, b, c)")
+	defer tk.MustExec("drop materialized view log on t_concurrent_drop_idx")
 	tk.MustExec("create materialized view mv_concurrent_drop_idx (a, b, minc, cnt) refresh fast next now() as select a, b, min(c), count(1) from t_concurrent_drop_idx group by a, b")
+	defer tk.MustExec("drop materialized view mv_concurrent_drop_idx")
 
+	// Hold the first drop until the second statement has validated against both indexes.
 	var pausedJobID atomic.Int64
 	pauseCh := make(chan struct{})
 	var resumeOnce sync.Once
@@ -262,6 +317,8 @@ func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexesAgainstConcu
 			close(pauseCh)
 		})
 	}
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	defer resume()
 	blockedCh := make(chan struct{}, 1)
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
@@ -286,12 +343,11 @@ func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexesAgainstConcu
 	var (
 		err1 error
 		err2 error
-		wg   sync.WaitGroup
 	)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		err1 = tk1.ExecToErr("drop index idx_ab on t_concurrent_drop_idx")
+		err1 = tk1.ExecToErr("drop index idx_ba on t_concurrent_drop_idx")
 	}()
 
 	select {
@@ -303,7 +359,7 @@ func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexesAgainstConcu
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		err2 = tk2.ExecToErr("drop index idx_ba on t_concurrent_drop_idx")
+		err2 = tk2.ExecToErr("alter table t_concurrent_drop_idx " + change)
 	}()
 
 	require.Eventually(t, func() bool {
@@ -314,8 +370,20 @@ func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexesAgainstConcu
 	wg.Wait()
 
 	require.NoError(t, err1)
-	require.ErrorContains(t, err2, "required by materialized view mv_concurrent_drop_idx")
-	require.ErrorContains(t, err2, "MIN/MAX fast refresh")
+	if !wantErr {
+		require.NoError(t, err2)
+	} else {
+		require.ErrorContains(t, err2, "required by materialized view mv_concurrent_drop_idx for MIN/MAX fast refresh")
+	}
+	table, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_concurrent_drop_idx"))
+	require.NoError(t, err)
+	tbl := table.Meta()
+	require.Len(t, tbl.Columns, 3)
+	require.Len(t, tbl.Indices, 1)
+	require.Equal(t, remaining, tbl.Indices[0].Name.O)
+	require.Equal(t, model.StatePublic, tbl.Indices[0].State)
+	require.False(t, tbl.Indices[0].Invisible)
+	tk.MustExec("admin check table t_concurrent_drop_idx")
 
 	tk.MustExec("insert into t_concurrent_drop_idx values (1, 2, 10), (1, 2, 5)")
 	tk.MustExec("refresh materialized view mv_concurrent_drop_idx fast")
