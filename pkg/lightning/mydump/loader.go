@@ -17,10 +17,11 @@ package mydump
 import (
 	"context"
 	"io"
+	"maps"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
-	"sync"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -305,9 +306,6 @@ type mdLoaderSetup struct {
 	tableIndexMap map[filter.Table]int
 	viewIndexMap  map[filter.Table]int
 	setupCfg      *MDLoaderSetupConfig
-
-	// store file info of parquet from parallel reading
-	sampledParquetInfos sync.Map
 }
 
 // NewLoader constructs a MyDumper loader that scanns the data source and constructs a set of metadatas.
@@ -509,6 +507,10 @@ func (s *mdLoaderSetup) setup(ctx context.Context) error {
 
 	// Parallel process all files
 	allInfos, err := ParallelProcess(ctx, allFiles, s.setupCfg.ScanFileConcurrency, s.constructFileInfo)
+	var parquetInfos map[filter.Table]parquetInfo
+	if err == nil && !s.setupCfg.SkipRealSizeEstimation {
+		parquetInfos, err = s.sampleParquetFiles(ctx, allInfos)
+	}
 	if err != nil {
 		if !s.setupCfg.ReturnPartialResultOnError {
 			return common.ErrStorageUnknown.Wrap(err).GenWithStack("list file failed")
@@ -525,8 +527,7 @@ func (s *mdLoaderSetup) setup(ctx context.Context) error {
 
 		// process file size for parquet files
 		if info.FileMeta.Type == SourceTypeParquet && !s.setupCfg.SkipRealSizeEstimation {
-			v, _ := s.sampledParquetInfos.Load(info.TableName.String())
-			pinfo, _ := v.(parquetInfo)
+			pinfo := parquetInfos[info.TableName]
 			// The row size is 0 if the sampled file has no rows or only NULLs. Then keep
 			// the file size as the real size and leave the row count unknown.
 			if pinfo.rowSize > 0 {
@@ -671,31 +672,50 @@ func (s *mdLoaderSetup) constructFileInfo(ctx context.Context, f RawFile) (*File
 		if !s.setupCfg.SkipRealSizeEstimation {
 			info.FileMeta.RealSize = EstimateRealSizeForFile(ctx, info.FileMeta, s.loader.GetStore())
 		}
-	case SourceTypeParquet:
-		if s.setupCfg.SkipRealSizeEstimation {
-			break
-		}
-		tableName := info.TableName.String()
-
-		// Only sample once for each table
-		_, loaded := s.sampledParquetInfos.LoadOrStore(tableName, parquetInfo{})
-		if !loaded {
-			rows, rowSize, err := parquetfile.SampleStatisticsFromParquet(ctx, info.FileMeta.Path, s.loader.GetStore())
-			if err != nil {
-				logger.Error("fail to sample parquet row size", zap.String("category", "loader"),
-					zap.String("schema", res.Schema), zap.String("table", res.Name),
-					zap.Stringer("type", res.Type), zap.Error(err))
-				return nil, errors.Trace(err)
-			}
-			compressionRatio := float64(info.FileMeta.FileSize) / (rowSize * float64(rows))
-			s.sampledParquetInfos.Store(tableName, parquetInfo{rowSize, compressionRatio})
-		}
 	}
 
 	logger.Debug("file route result", zap.String("schema", res.Schema),
 		zap.String("table", res.Name), zap.Stringer("type", res.Type))
 
 	return info, nil
+}
+
+// sampleParquetFiles samples one Parquet file for each table to estimate the real
+// size and row count of all its Parquet files. A file with no rows or only NULLs
+// has no row size to sample, so it picks the largest file, which is the most likely
+// to have data.
+func (s *mdLoaderSetup) sampleParquetFiles(ctx context.Context, infos []*FileInfo) (map[filter.Table]parquetInfo, error) {
+	largest := make(map[filter.Table]*FileInfo)
+	for _, info := range infos {
+		if info == nil || info.FileMeta.Type != SourceTypeParquet {
+			continue
+		}
+		if f, ok := largest[info.TableName]; !ok || info.FileMeta.FileSize > f.FileMeta.FileSize {
+			largest[info.TableName] = info
+		}
+	}
+
+	tables := slices.Collect(maps.Keys(largest))
+	samples, err := ParallelProcess(ctx, tables, s.setupCfg.ScanFileConcurrency, func(ctx context.Context, table filter.Table) (parquetInfo, error) {
+		file := largest[table].FileMeta
+		rows, rowSize, err := parquetfile.SampleStatisticsFromParquet(ctx, file.Path, s.loader.GetStore())
+		if err != nil {
+			logutil.Logger(ctx).Error("fail to sample parquet row size", zap.String("category", "loader"),
+				zap.String("path", file.Path), zap.String("schema", table.Schema), zap.String("table", table.Name),
+				zap.Stringer("type", file.Type), zap.Error(err))
+			return parquetInfo{}, errors.Trace(err)
+		}
+		return parquetInfo{rowSize, float64(file.FileSize) / (rowSize * float64(rows))}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	res := make(map[filter.Table]parquetInfo, len(tables))
+	for i, table := range tables {
+		res[table] = samples[i]
+	}
+	return res, nil
 }
 
 func (l *MDLoader) shouldSkip(table *filter.Table) bool {

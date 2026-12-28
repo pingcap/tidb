@@ -1344,7 +1344,8 @@ func TestLoadParquetFileWithoutData(t *testing.T) {
 					return []int64{}, make([]int16, numRows)
 				},
 			}}
-			require.NoError(t, testutils.WriteParquetFile(s.sourceDir, "db.tbl.parquet", columns, tc.rows))
+			require.NoError(t, testutils.WriteParquetFile(s.sourceDir, "db.tbl.1.parquet", columns, tc.rows))
+			require.NoError(t, testutils.WriteParquetFile(s.sourceDir, "db.tbl.3.parquet", columns, tc.rows))
 
 			ctx := metric.WithMetric(context.Background(), metric.NewMetrics(promutil.NewDefaultFactory()))
 			mdl, err := md.NewLoader(ctx, md.NewLoaderCfg(s.cfg))
@@ -1354,6 +1355,21 @@ func TestLoadParquetFileWithoutData(t *testing.T) {
 			require.Positive(t, fileMeta.FileSize)
 			require.Equal(t, fileMeta.FileSize, fileMeta.RealSize)
 			require.Zero(t, fileMeta.Rows)
+
+			// Another file of the table has data, so it must be sampled instead.
+			columns[0].Gen = func(numRows int) (any, []int16) {
+				defLevels := make([]int16, numRows)
+				for i := range defLevels {
+					defLevels[i] = 1
+				}
+				return make([]int64, numRows), defLevels
+			}
+			require.NoError(t, testutils.WriteParquetFile(s.sourceDir, "db.tbl.2.parquet", columns, 100))
+			mdl, err = md.NewLoader(ctx, md.NewLoaderCfg(s.cfg))
+			require.NoError(t, err)
+			dataFiles := mdl.GetDatabases()[0].Tables[0].DataFiles
+			require.Len(t, dataFiles, 3)
+			require.Positive(t, dataFiles[1].FileMeta.Rows)
 		})
 	}
 }
