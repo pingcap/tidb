@@ -710,9 +710,11 @@ func (e *PointGetExecutor) lockKeyBase(ctx context.Context,
 		if err != nil {
 			return nil, err
 		}
-		lockCtx.IterateValuesNotLocked(func(k, v []byte) {
-			seVars.TxnCtx.SetPessimisticLockCache(k, v)
-		})
+		if val, ok := lockCtx.Values[string(key)]; ok && !val.AlreadyLocked && (!lockOnlyIfExists || val.Exists) {
+			// Under RC, a non-existing key is not locked when LockOnlyIfExists is set.
+			// Caching the miss would hide rows committed by other transactions in later statements.
+			seVars.TxnCtx.SetPessimisticLockCache(key, val.Value)
+		}
 		if len(e.handleVal) > 0 {
 			seVars.TxnCtx.SetPessimisticLockCache(e.idxKey, e.handleVal)
 		}
