@@ -465,7 +465,7 @@ func (p *ossRAMCredentialsProvider) Retrieve(ctx context.Context) (aws.Credentia
 	if err != nil {
 		// SendCredentials is best-effort. Keep a diagnostic without logging
 		// the provider error, which may contain sensitive metadata.
-		log.Warn("failed to get aliyun ram credential")
+		log.Warn("failed to get aliyun ram credential", zap.String("reason", ecsmeta.FailureReason(err)))
 		return aws.Credentials{}, errors.Trace(err)
 	}
 	// The outer AWS CredentialsCache refreshes this provider based on Expires.

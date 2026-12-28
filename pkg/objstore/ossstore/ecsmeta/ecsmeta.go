@@ -19,7 +19,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	goerrors "errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -42,10 +45,16 @@ func NewClient() *Client {
 	return &Client{endpoint: "http://" + IP}
 }
 
+const requestTimeout = 10 * time.Second
+
 // Keep tokens and credentials on the instance even when HTTP_PROXY is set.
 var httpClient = &http.Client{
-	Transport:     &http.Transport{IdleConnTimeout: 30 * time.Second},
-	Timeout:       10 * time.Second,
+	Transport: &http.Transport{
+		// net/http can continue dialing after the request context is canceled.
+		DialContext:     (&net.Dialer{Timeout: requestTimeout}).DialContext,
+		IdleConnTimeout: 30 * time.Second,
+	},
+	Timeout:       requestTimeout,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
@@ -57,7 +66,7 @@ func (c *Client) RegionID(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", errors.Trace(err)
 	}
-	region, err := session.get(ctx, "region-id")
+	region, err := session.get(ctx, "region", "region-id")
 	return string(region), errors.Trace(err)
 }
 
@@ -76,11 +85,11 @@ func (c *Client) RAMRoleCredentials(ctx context.Context) (Credentials, error) {
 		return Credentials{}, errors.Trace(err)
 	}
 	const rolePath = "ram/security-credentials/"
-	role, err := session.get(ctx, rolePath)
+	role, err := session.get(ctx, "role name", rolePath)
 	if err != nil {
 		return Credentials{}, errors.Annotate(err, "failed to get ECS RAM role name")
 	}
-	body, err := session.get(ctx, rolePath+url.PathEscape(string(role)))
+	body, err := session.get(ctx, "credentials", rolePath+url.PathEscape(string(role)))
 	if err != nil {
 		return Credentials{}, errors.Annotate(err, "failed to get ECS RAM credentials")
 	}
@@ -92,7 +101,7 @@ func (c *Client) RAMRoleCredentials(ctx context.Context) (Credentials, error) {
 	}
 	if json.Unmarshal(body, &cred) != nil || !strings.EqualFold(cred.Code, "Success") ||
 		cred.AccessKeyID == "" || cred.AccessKeySecret == "" || cred.SecurityToken == "" || cred.Expiration.IsZero() {
-		return Credentials{}, errors.New("invalid ECS RAM credentials response")
+		return Credentials{}, errors.Trace(errInvalidCredentials)
 	}
 	return cred.Credentials, nil
 }
@@ -109,14 +118,14 @@ func (c *Client) newSession(ctx context.Context) (*session, error) {
 		return nil, errors.Trace(err)
 	}
 	req.Header.Set("X-aliyun-ecs-metadata-token-ttl-seconds", "120")
-	token, err := request(req)
+	token, err := request(req, "token")
 	if err != nil {
 		return nil, errors.Annotate(err, "failed to get ECS metadata token")
 	}
 	return &session{endpoint: c.endpoint, token: string(token)}, nil
 }
 
-func (s *session) get(ctx context.Context, path string) ([]byte, error) {
+func (s *session) get(ctx context.Context, operation, path string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.endpoint+"/latest/meta-data/"+path, nil)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -124,10 +133,39 @@ func (s *session) get(ctx context.Context, path string) ([]byte, error) {
 	if s.token != "" {
 		req.Header.Set("X-aliyun-ecs-metadata-token", s.token)
 	}
-	return request(req)
+	return request(req, operation)
 }
 
-func request(req *http.Request) ([]byte, error) {
+var errInvalidCredentials = goerrors.New("invalid ECS RAM credentials response")
+
+type statusError struct {
+	operation string
+	code      int
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("ECS metadata service returned HTTP %d", e.code)
+}
+
+// FailureReason returns a log-safe summary without URLs, response bodies or raw errors.
+func FailureReason(err error) string {
+	var status *statusError
+	var netErr net.Error
+	switch {
+	case goerrors.As(err, &status):
+		return fmt.Sprintf("%s: HTTP %d", status.operation, status.code)
+	case goerrors.As(err, &netErr) && netErr.Timeout():
+		return "timeout"
+	case goerrors.Is(err, context.Canceled):
+		return "canceled"
+	case goerrors.Is(err, errInvalidCredentials):
+		return errInvalidCredentials.Error()
+	default:
+		return "metadata request failed"
+	}
+}
+
+func request(req *http.Request, operation string) ([]byte, error) {
 	// Preserve the OSS SDK's three attempts on transport failures.
 	var resp *http.Response
 	var err error
@@ -155,7 +193,7 @@ func request(req *http.Request) ([]byte, error) {
 		}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, errors.Errorf("ECS metadata service returned HTTP %d", resp.StatusCode)
+		return nil, &statusError{operation: operation, code: resp.StatusCode}
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {

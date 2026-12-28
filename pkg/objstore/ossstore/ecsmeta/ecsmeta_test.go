@@ -26,6 +26,12 @@ import (
 )
 
 func TestRegionID(t *testing.T) {
+	t.Run("metadata transport", func(t *testing.T) {
+		transport := httpClient.Transport.(*http.Transport)
+		require.Nil(t, transport.Proxy)
+		require.NotNil(t, transport.DialContext, "the default zero dialer has no connection timeout")
+	})
+
 	const token = "test-metadata-token"
 	t.Run("IMDSv2 required", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -85,6 +91,9 @@ func TestRegionID(t *testing.T) {
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				require.NotContains(t, err.Error(), token)
+				if tc.status != http.StatusOK {
+					require.Equal(t, "token: "+tc.wantErr, FailureReason(err))
+				}
 				return
 			}
 			require.NoError(t, err)
@@ -131,6 +140,20 @@ func TestRAMRoleCredentials(t *testing.T) {
 		require.Equal(t, time.Date(2099, time.January, 2, 3, 4, 5, 0, time.UTC), cred.Expiration)
 	}
 
+	t.Run("missing role", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.Method == http.MethodPut {
+				fmt.Fprint(w, "test-token")
+				return
+			}
+			http.Error(w, "test-secret", http.StatusNotFound)
+		}))
+		defer server.Close()
+		_, err := (&Client{endpoint: server.URL}).RAMRoleCredentials(t.Context())
+		require.Error(t, err)
+		require.Equal(t, "role name: HTTP 404", FailureReason(err))
+	})
+
 	t.Run("invalid credentials are redacted", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			switch req.URL.Path {
@@ -147,5 +170,6 @@ func TestRAMRoleCredentials(t *testing.T) {
 		_, err := client.RAMRoleCredentials(t.Context())
 		require.ErrorContains(t, err, "invalid ECS RAM credentials")
 		require.NotContains(t, err.Error(), "test-secret")
+		require.Equal(t, "invalid ECS RAM credentials response", FailureReason(err))
 	})
 }

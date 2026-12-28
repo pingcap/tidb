@@ -71,16 +71,26 @@ func TestOssRAMCredentialsProvider(t *testing.T) {
 		core, logs := observer.New(zap.WarnLevel)
 		t.Cleanup(log.ReplaceGlobals(zap.New(core), &log.ZapProperties{}))
 
-		fetchErr := fmt.Errorf("metadata failure: test-secret")
-		provider := &ossRAMCredentialsProvider{fetch: func(context.Context) (ecsmeta.Credentials, error) {
-			return ecsmeta.Credentials{}, fetchErr
-		}}
-		_, err := provider.Retrieve(t.Context())
-		require.ErrorIs(t, err, fetchErr)
-		entries := logs.FilterLevelExact(zap.WarnLevel).All()
-		require.Len(t, entries, 1)
-		require.Equal(t, "failed to get aliyun ram credential", entries[0].Message)
-		require.NotContains(t, fmt.Sprint(entries[0].ContextMap()), "test-secret")
+		for _, tc := range []struct {
+			err    error
+			reason string
+		}{
+			{fmt.Errorf("test-secret: %w", context.DeadlineExceeded), "timeout"},
+			{fmt.Errorf("test-secret: %w", context.Canceled), "canceled"},
+			{fmt.Errorf("metadata failure: test-secret"), "metadata request failed"},
+		} {
+			provider := &ossRAMCredentialsProvider{fetch: func(context.Context) (ecsmeta.Credentials, error) {
+				return ecsmeta.Credentials{}, tc.err
+			}}
+			_, err := provider.Retrieve(t.Context())
+			require.ErrorIs(t, err, tc.err)
+			entries := logs.TakeAll()
+			require.Len(t, entries, 1)
+			require.Equal(t, zap.WarnLevel, entries[0].Level)
+			require.Equal(t, "failed to get aliyun ram credential", entries[0].Message)
+			require.Equal(t, tc.reason, entries[0].ContextMap()["reason"])
+			require.NotContains(t, fmt.Sprint(entries[0].ContextMap()), "test-secret")
+		}
 	})
 
 	var fetches atomic.Int32
