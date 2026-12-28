@@ -65,6 +65,19 @@ impl MockTenant {
         Ok(Self { _import_store: import_store, _managers: managers, _ext_storage: ext_storage, store })
     }
 
+    /// Give the test sole control of histogram loading after initial stats
+    /// publication. The positive lease still leaves histograms evicted.
+    ///
+    /// # Errors
+    ///
+    /// The store is already shared with a session or the loader failed to stop.
+    pub fn stop_async_stats_loader(&mut self) -> Result<(), String> {
+        let store = Arc::get_mut(&mut self.store).ok_or("stop the loader before opening sessions")?;
+        let loader = &mut store.stack.loops.async_stats_loader;
+        loader.initialization().wait(|| false);
+        loader.shutdown().map_err(|error| error.to_string())
+    }
+
     /// The scope this keyspace's statements enter.
     #[must_use]
     pub fn scope(&self) -> Arc<tidb_vardef::VardefSnapshot> {

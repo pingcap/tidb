@@ -1470,7 +1470,11 @@ fn asynchronous_demand_stays_with_the_domain_that_planned() {
     let a = MockTenant::open("ks_a", &system, None);
     let b = MockTenant::open("ks_b", &system, None);
     set_stats_lease_for_test(None);
-    let (a, b) = (a.unwrap(), b.unwrap());
+    let (mut a, mut b) = (a.unwrap(), b.unwrap());
+    // A's own periodic loader could consume the request while we drain B.
+    // Join both loaders before creating demand, then drive each pass below.
+    a.stop_async_stats_loader().unwrap();
+    b.stop_async_stats_loader().unwrap();
     let _node = SharedNode::start();
     let prepare = |store: &MockTenant| {
         let mut session = store.new_session().unwrap();
