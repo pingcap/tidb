@@ -710,9 +710,8 @@ func calculateStatementRUPlanChildFirst(
 		// The build and probe plans own their respective operator charges.
 		countOperators = false
 	case *physicalop.PhysicalIndexMergeReader:
-		// Before statement-level charges, IndexMerge subtree RU is:
-		// sum(child subtree RU) plus the weighted sum of partial and table
-		// scan bytes.
+		// IndexMerge adds the partial and table scan bytes to its children's
+		// work units before the statement RU formulas are applied.
 		// Each request uses TotalKeysSize, falling back to ProcessedKeysSize /
 		// ProcessedKeys * TotalKeys when total bytes are unavailable. Missing
 		// evidence contributes zero. Child RU covers pushed operators such as Selection.

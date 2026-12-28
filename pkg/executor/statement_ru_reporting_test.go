@@ -50,22 +50,25 @@ func useStatementRUFormula(t *testing.T, tidb, tikv, tiflash string) {
 func requireStatementRUReportConservation(t *testing.T, finalized statementRUFinalizedSnapshot) {
 	t.Helper()
 	require.NotNil(t, finalized.report)
-	var total ruv2.StmtUnits
-	var engineRU [statementRUEngineCount]float64
+	// Aggregate before evaluating the formulas, which may be nonlinear.
+	var byEngine [statementRUEngineCount]ruv2.StmtUnits
 	for engine, operators := range finalized.report.matrix() {
-		for _, units := range operators {
-			total = total.Add(units)
-			result, ok := ruv2.Calculate(units, currentStatementRUWeights())
-			require.True(t, ok)
-			engineRU[engine] += result.TotalRU
+		for _, work := range operators {
+			byEngine[engine] = byEngine[engine].Add(work)
 		}
 	}
-	engineRU[statementRUTiFlash] *= statementRUTiFlashMultiplier
-	require.Equal(t, finalized.units, total)
-	require.InDelta(t, finalized.engineRU.TiDB, engineRU[statementRUTiDB], 1e-9)
-	require.InDelta(t, finalized.engineRU.TiKV, engineRU[statementRUTiKV], 1e-9)
-	require.InDelta(t, finalized.engineRU.TiFlash, engineRU[statementRUTiFlash], 1e-9)
-	require.InDelta(t, finalized.result.TotalRU, finalized.engineRU.TiDB+finalized.engineRU.TiKV+finalized.engineRU.TiFlash, 1e-9)
+	units := StatementUnits{
+		TiDB:    byEngine[statementRUTiDB],
+		TiKV:    byEngine[statementRUTiKV],
+		TiFlash: byEngine[statementRUTiFlash],
+	}
+	require.Equal(t, finalized.units, units.TiDB.Add(units.TiKV).Add(units.TiFlash))
+	tidb, tikv, tiflash, total, err := StatementRUFormulaCalculator.Calculate(units)
+	require.NoError(t, err)
+	require.InDelta(t, finalized.engineRU.TiDB, tidb, 1e-9)
+	require.InDelta(t, finalized.engineRU.TiKV, tikv, 1e-9)
+	require.InDelta(t, finalized.engineRU.TiFlash, tiflash, 1e-9)
+	require.InDelta(t, finalized.result.TotalRU, total, 1e-9)
 }
 
 func TestStatementRUReportingModes(t *testing.T) {

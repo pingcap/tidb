@@ -1067,42 +1067,10 @@ tiflash_ru = "cpuwork * 10"
 		require.Equal(t, RUFormula{TotalRU: "0", TiDBRU: "cpuwork", TiKVRU: "0", TiFlashRU: "0"}, partial.RUV2.RUFormula)
 	})
 
-	t.Run("cross AZ weight is not configurable", func(t *testing.T) {
+	t.Run("removed statement RU weights", func(t *testing.T) {
 		conf := NewConfig()
-		_, err := toml.Decode("[ru-v2.stmt-weights]\nCrossAZNetByte = 2\ncross-az-net-byte = 2\n", conf)
-		require.NoError(t, err)
-		require.Zero(t, conf.RUV2.StmtWeights.CrossAZNetByte)
-		require.NoError(t, json.Unmarshal([]byte(`{"ru-v2":{"stmt-weights":{"CrossAZNetByte":2,"cross-az-net-byte":2}}}`), conf))
-		require.Zero(t, conf.RUV2.StmtWeights.CrossAZNetByte)
-		conf.RUV2.StmtWeights.CrossAZNetByte = 2
-		data, err := json.Marshal(conf.RUV2.StmtWeights)
-		require.NoError(t, err)
-		require.NotContains(t, string(data), "CrossAZ")
-		require.NotContains(t, string(data), "cross-az")
-		var encoded bytes.Buffer
-		require.NoError(t, toml.NewEncoder(&encoded).Encode(conf.RUV2.StmtWeights))
-		require.NotContains(t, encoded.String(), "CrossAZ")
-		require.NotContains(t, encoded.String(), "cross-az")
-	})
-
-	t.Run("RU v2 statement weights", func(t *testing.T) {
-		field, ok := reflect.TypeOf(RUV2Config{}).FieldByName("StmtWeights")
-		require.True(t, ok)
-		require.True(t, field.Anonymous)
-		require.Equal(t, reflect.TypeOf(ruv2.StmtWeights{}), field.Type)
-		require.Equal(t, "stmt-weights", field.Tag.Get("toml"))
-		require.Equal(t, "stmt-weights", field.Tag.Get("json"))
-
-		require.Equal(t, ruv2.DefaultWeights(), NewConfig().RUV2.StmtWeights)
-
-		want := ruv2.StmtWeights{
-			CPUWork: 2, ScanByte: 3, NetByte: 5, FrontendCompileByte: 7,
-			HashStateRow: 11, JoinOutputRow: 13, WriteStatement: 17,
-			OperatorNum: 19, WriteKey: 23, WriteByte: 29,
-		}
-		conf := NewConfig()
-		meta, err := toml.Decode(`
-[ru-v2.stmt-weights]
+		path := filepath.Join(t.TempDir(), "ru.toml")
+		require.NoError(t, os.WriteFile(path, []byte(`[ru-v2.stmt-weights]
 cpu-work = 2
 scan-byte = 3
 net-byte = 5
@@ -1113,32 +1081,23 @@ write-statement = 17
 operator-num = 19
 write-key = 23
 write-byte = 29
-`, conf)
+
+[ru-v2.ru_formula]
+tidb_ru = "cpu_work + 4 * expr_hash"
+`), 0600))
+		var invalid *ErrConfigValidationFailed
+		require.ErrorAs(t, conf.Load(path), &invalid)
+		require.True(t, isAllRemovedConfigItems(invalid.UndecodedItems))
+		require.ErrorContains(t, conf.RemovedVariableCheck(path), "ru-v2.stmt-weights")
+		require.Equal(t, "cpu_work + 4 * expr_hash", conf.RUV2.RUFormula.TiDBRU)
+		require.NoError(t, conf.Valid())
+
+		data, err := json.Marshal(conf.RUV2)
 		require.NoError(t, err)
-		require.Empty(t, meta.Undecoded())
-		require.Equal(t, want, conf.RUV2.StmtWeights)
-
-		conf = NewConfig()
-		require.NoError(t, json.Unmarshal([]byte(`{
-			"ru-v2": {
-				"stmt-weights": {
-					"cpu-work": 2,
-					"scan-byte": 3,
-					"net-byte": 5,
-					"frontend-compile-byte": 7,
-					"hash-state-row": 11,
-					"join-output-row": 13,
-					"write-statement": 17,
-					"operator-num": 19,
-					"write-key": 23,
-					"write-byte": 29
-				}
-			}
-		}`), conf))
-		require.Equal(t, want, conf.RUV2.StmtWeights)
-
-		conf.RUV2.StmtWeights.CPUWork = -1
-		require.EqualError(t, conf.Valid(), "ru-v2.stmt-weights.cpu-work must be finite and non-negative, got -1")
+		require.NotContains(t, string(data), "stmt-weights")
+		var encoded bytes.Buffer
+		require.NoError(t, toml.NewEncoder(&encoded).Encode(conf.RUV2))
+		require.NotContains(t, encoded.String(), "stmt-weights")
 	})
 
 	t.Run("RU report mode", func(t *testing.T) {
@@ -1159,8 +1118,7 @@ write-byte = 29
 	})
 	t.Run("DDL RU weights", func(t *testing.T) {
 		conf := NewConfig()
-		require.Equal(t, float64(1), conf.RUV2.DDLWeights.TxnKVBytes)
-		require.Equal(t, float64(1), conf.RUV2.DDLWeights.IngestKVBytes)
+		require.Equal(t, ruv2.DDLWeights{TxnKVBytes: 1, IngestKVBytes: 1}, conf.RUV2.DDLWeights)
 
 		path := filepath.Join(t.TempDir(), "ru.toml")
 		require.NoError(t, os.WriteFile(path, []byte(`[ru-v2.ddl-weights]
