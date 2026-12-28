@@ -70,6 +70,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/hack"
 	h "github.com/pingcap/tidb/pkg/util/hint"
@@ -5968,6 +5969,9 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 			terror.ErrorNotEqual(err, plannererrors.ErrSpecificAccessDenied) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrPrivilegeCheckFail) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrDBaccessDenied) &&
+			// Preserve ErrSubqueryMoreThan1Row so INSERT ... ON DUPLICATE KEY UPDATE
+			// can defer it until the duplicate-update branch is executed.
+			terror.ErrorNotEqual(err, exeerrors.ErrSubqueryMoreThan1Row) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrNotSupportedYet) {
 			err = plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
 		}
