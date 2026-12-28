@@ -48,7 +48,7 @@ pub trait SimpleExec: crate::admin::AdminExec {
                 }
                 // `SET PASSWORD` writes `mysql.user`, not a variable.
                 tidb_ast::SessionStmt::SetPassword(set_password) => {
-                    self.set_password_stmt(set_password)?;
+                    self.execute_set_pwd(set_password)?;
                     Ok(Some(StmtOutput::Affected(0)))
                 }
                 tidb_ast::SessionStmt::SetSessionStates(set) => {
@@ -103,10 +103,7 @@ pub trait SimpleExec: crate::admin::AdminExec {
                     Ok(Some(StmtOutput::Affected(0)))
                 }
                 tidb_ast::AdminStmt::AlterUser(alter) => {
-                    self.alter_user_stmt(alter)?;
-                    self.notify_update_privilege(
-                        alter.users.iter().map(|spec| spec.user.user.clone()).collect(),
-                    )?;
+                    self.execute_alter_user(alter)?;
                     Ok(Some(StmtOutput::Affected(0)))
                 }
                 tidb_ast::AdminStmt::RenameUser { pairs } => {

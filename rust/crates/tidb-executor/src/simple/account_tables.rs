@@ -22,6 +22,7 @@ use tidb_hack::GoToLower;
 use tidb_privilege::PrivilegeTypeExt;
 use tidb_hack::go_to_lower;
 
+use super::account::{PasswordOrLockOptionsInfo, NOT_SPECIFIED};
 use crate::DriverError;
 
 /// What an account executor reaches through its session: Go
@@ -194,6 +195,50 @@ fn skip_exact_username_lookup(policy: &tidb_keyspace::UsernamePolicy, name: &str
     policy.validate_username(name).is_err() && policy.validate_username_format(name)
 }
 
+/// Go `userInfo`: an account and the password it is given.
+pub struct UserInfo<'a> {
+    pub(crate) host: &'a str,
+    pub(crate) user: &'a str,
+    pub(crate) pl_options: &'a PasswordOrLockOptionsInfo,
+    /// The hash to store.
+    pub(crate) pwd: &'a str,
+    /// The password as written, empty when the statement gave a hash.
+    pub(crate) auth_string: &'a str,
+}
+
+/// Go `passwordReuseInfo`.
+pub struct PasswordReuseInfo {
+    password_history: i64,
+    password_reuse_interval: i64,
+}
+
+/// Go `getValidTime`: the boundary of the time a password stays forbidden,
+/// in the process's local time.
+fn get_valid_time(password_reuse: &PasswordReuseInfo) -> String {
+    let now = chrono::Utc::now().timestamp();
+    let before = (now - password_reuse.password_reuse_interval.saturating_mul(24 * 3600)).max(0);
+    chrono::TimeZone::timestamp_opt(&chrono::Local, before, 0)
+        .single()
+        .map(|time| time.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_default()
+}
+
+/// Go `checkPasswordsMatch`: true when no stored hash is of `old_pwd`.
+fn check_passwords_match(rows: &[Vec<Datum>], old_pwd: &str, auth_plugin: &str) -> Result<bool, DriverError> {
+    for row in rows.iter().filter(|row| !row[0].is_null()) {
+        let pwd = datum_text(&row[0]);
+        let auth_ok = tidb_parser::auth::check_hashing_password(pwd.as_bytes(), old_pwd, auth_plugin).map_err(|error| {
+            let error = error.to_string();
+            tidb_logutil::bg_logger().error("Failed to check caching_sha2_password", &[tidb_logutil::zap_error(&error)]);
+            DriverError::Mysql(crate::MysqlError::unknown(error))
+        })?;
+        if auth_ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The privilege-table writes, over [`AccountSession`].
 pub trait UserTableExec: AccountSession {
     /// Go `userExists`: the account's `mysql.user` row through restricted
@@ -297,8 +342,7 @@ pub trait UserTableExec: AccountSession {
         &mut self,
         user: &str,
         host: &str,
-        failed_login_attempts: Option<i64>,
-        password_lock_time: Option<i64>,
+        pl_options: &PasswordOrLockOptionsInfo,
     ) -> Result<AlterUserPasswordLocking, DriverError> {
         let rows = self.user_table_rows(&format!(
             "SELECT JSON_UNQUOTE(JSON_EXTRACT(user_attributes, '$.Password_locking.failed_login_attempts')), \
@@ -315,15 +359,15 @@ pub trait UserTableExec: AccountSession {
         };
         let mut info = AlterUserPasswordLocking::default();
         // Configuration priority is User Changes > User History
-        if let Some(value) = failed_login_attempts {
-            info.failed_login_attempts = value;
+        if pl_options.failed_login_attempts_change {
+            info.failed_login_attempts = pl_options.failed_login_attempts;
         } else if !row[0].is_null() {
             info.failed_login_attempts = parse(&row[0])?.clamp(0, i64::from(i16::MAX));
         } else {
             info.failed_login_attempts_not_found = true;
         }
-        if let Some(value) = password_lock_time {
-            info.password_lock_time = value;
+        if pl_options.password_lock_time_change {
+            info.password_lock_time = pl_options.password_lock_time;
         } else if !row[1].is_null() {
             info.password_lock_time = parse(&row[1])?.clamp(-1, i64::from(i16::MAX));
         } else {
@@ -362,19 +406,213 @@ pub trait UserTableExec: AccountSession {
         self.run_user_table_write(&format!("{set} WHERE Host={} and User={};", sql_str(host), sql_str(user)))
     }
 
+    /// A global variable that holds a number (Go keeps these two in
+    /// `vardef.PasswordHistory` and `vardef.PasswordReuseInterval`).
+    fn global_int(&self, name: &str) -> Result<i64, DriverError> {
+        self.session_vars()
+            .get_global(name)
+            .map_err(DriverError::from)?
+            .parse::<i64>()
+            .map_err(|error| DriverError::Exec(crate::ExecError::internal(format!("invalid {name}: {error}"))))
+    }
+
+    /// Go `getUserPasswordLimit`: the account's reuse rules, else the
+    /// globals, the statement's own clauses over both.
+    fn get_user_password_limit(
+        &mut self,
+        name: &str,
+        host: &str,
+        pl_options: &PasswordOrLockOptionsInfo,
+    ) -> Result<PasswordReuseInfo, DriverError> {
+        let mut res = PasswordReuseInfo { password_history: NOT_SPECIFIED, password_reuse_interval: NOT_SPECIFIED };
+        // Query the specified user password reuse rules.
+        for row in self.user_table_rows(&format!(
+            "SELECT Password_reuse_history,Password_reuse_time FROM mysql.user WHERE User={} AND Host={};",
+            sql_str(name),
+            sql_str(&host.to_lowercase())
+        ))? {
+            res.password_history = match &row[0] {
+                Datum::Null => self.global_int("password_history")?,
+                value => datum_text(value).parse().unwrap_or(0),
+            };
+            res.password_reuse_interval = match &row[1] {
+                Datum::Null => self.global_int("password_reuse_interval")?,
+                value => datum_text(value).parse().unwrap_or(0),
+            };
+        }
+        // If the user specifies a default, the global variable needs to be re-read.
+        if pl_options.password_history_change {
+            res.password_history = match pl_options.password_history {
+                NOT_SPECIFIED => self.global_int("password_history")?,
+                value => value,
+            };
+        }
+        if pl_options.password_reuse_interval_change {
+            res.password_reuse_interval = match pl_options.password_reuse_interval {
+                NOT_SPECIFIED => self.global_int("password_reuse_interval")?,
+                value => value,
+            };
+        }
+        Ok(res)
+    }
+
+    /// Go `getUserPasswordNum`.
+    fn get_user_password_num(&mut self, user_detail: &UserInfo<'_>) -> Result<i64, DriverError> {
+        let (user, host) = (user_detail.user, user_detail.host.to_lowercase());
+        let rows = self.user_table_rows(&format!(
+            "SELECT count(*) FROM mysql.password_history WHERE User={} AND Host={};",
+            sql_str(user),
+            sql_str(&host)
+        ))?;
+        if rows.len() != 1 {
+            return Err(DriverError::Exec(crate::ExecError::internal(format!(
+                "`{user}`@`{host}` is not unique, please confirm the mysql.password_history table structure"
+            ))));
+        }
+        Ok(datum_text(&rows[0][0]).parse().unwrap_or(0))
+    }
+
+    /// The `switch authPlugin` of Go's three history checks: a native
+    /// password has one hash, so `count_sql` counts it; a salted one is
+    /// checked against every stored hash `password_sql` reads.
+    fn check_history(&mut self, user_detail: &UserInfo<'_>, auth_plugin: &str, count_sql: &str, password_sql: &str) -> Result<bool, DriverError> {
+        match auth_plugin {
+            tidb_mysql::consts::AuthNativePassword | "" => {
+                let rows = self.user_table_rows(count_sql)?;
+                Ok(rows.first().and_then(|row| row.first()).is_none_or(|count| datum_text(count) == "0"))
+            }
+            tidb_mysql::consts::AuthCachingSha2Password | tidb_mysql::consts::AuthTiDBSM3Password => {
+                check_passwords_match(&self.user_table_rows(password_sql)?, user_detail.auth_string, auth_plugin)
+            }
+            _ => Err(DriverError::from(
+                tidb_exeerrors::ERR_PLUGIN_IS_NOT_LOADED.gen_with_stack_by_args(&[auth_plugin.to_owned().into()]),
+            )),
+        }
+    }
+
+    /// Go `fullRecordCheck`: no stored password at all may be used again.
+    fn full_record_check(&mut self, user_detail: &UserInfo<'_>, auth_plugin: &str) -> Result<bool, DriverError> {
+        let (user, host) = (sql_str(user_detail.user), sql_str(&user_detail.host.to_lowercase()));
+        let pwd = sql_str(user_detail.pwd);
+        self.check_history(
+            user_detail,
+            auth_plugin,
+            &format!("SELECT count(*) FROM mysql.password_history WHERE User= {user} AND Host= {host} AND Password = {pwd};"),
+            &format!("SELECT Password FROM mysql.password_history WHERE User= {user} AND Host= {host} ;"),
+        )
+    }
+
+    /// Go `checkPasswordHistoryRule`: exceeded the maximum number of saved
+    /// items, only check the ones within the limit.
+    fn check_password_history_rule(
+        &mut self,
+        user_detail: &UserInfo<'_>,
+        password_reuse: &PasswordReuseInfo,
+        auth_plugin: &str,
+    ) -> Result<bool, DriverError> {
+        let (user, host) = (sql_str(user_detail.user), sql_str(&user_detail.host.to_lowercase()));
+        let pwd = sql_str(user_detail.pwd);
+        let check_rows = format!(
+            "SELECT Password FROM mysql.password_history WHERE User={user} AND Host={host} ORDER BY Password_timestamp DESC LIMIT {}",
+            password_reuse.password_history
+        );
+        self.check_history(
+            user_detail,
+            auth_plugin,
+            &format!("SELECT count(*) FROM ({check_rows} ) as t where t.Password = {pwd} "),
+            &check_rows,
+        )
+    }
+
+    /// Go `checkPasswordTimeRule`.
+    fn check_password_time_rule(
+        &mut self,
+        user_detail: &UserInfo<'_>,
+        password_reuse: &PasswordReuseInfo,
+        auth_plugin: &str,
+    ) -> Result<bool, DriverError> {
+        let (user, host) = (sql_str(user_detail.user), sql_str(&user_detail.host.to_lowercase()));
+        let (pwd, before_date) = (sql_str(user_detail.pwd), sql_str(&get_valid_time(password_reuse)));
+        self.check_history(
+            user_detail,
+            auth_plugin,
+            &format!("SELECT count(*) FROM mysql.password_history WHERE User={user} AND Host={host} AND Password = {pwd} AND Password_timestamp >= {before_date};"),
+            &format!("SELECT Password FROM mysql.password_history WHERE User={user} AND Host={host} AND Password_timestamp >= {before_date};"),
+        )
+    }
+
+    /// Go `passwordVerification`: whether the password may be used, and the
+    /// maximum number of records that can be deleted.
+    fn password_verification(
+        &mut self,
+        user_detail: &UserInfo<'_>,
+        password_reuse: &PasswordReuseInfo,
+        auth_plugin: &str,
+    ) -> Result<(bool, i64), DriverError> {
+        let password_num = self.get_user_password_num(user_detail)?;
+        let can_delete_num = (password_num - password_reuse.password_history + 1).max(0);
+        if password_reuse.password_history <= 0 && password_reuse.password_reuse_interval <= 0 {
+            return Ok((true, can_delete_num));
+        }
+        // The maximum number of saves has not been exceeded.
+        // There are too many retention days, and it is impossible to time out in one's lifetime.
+        if password_num <= password_reuse.password_history || password_reuse.password_reuse_interval > i64::from(i32::MAX) {
+            return Ok((self.full_record_check(user_detail, auth_plugin)?, can_delete_num));
+        }
+        if password_reuse.password_history > 0
+            && !self.check_password_history_rule(user_detail, password_reuse, auth_plugin)?
+        {
+            return Ok((false, 0));
+        }
+        if password_reuse.password_reuse_interval > 0
+            && !self.check_password_time_rule(user_detail, password_reuse, auth_plugin)?
+        {
+            return Ok((false, 0));
+        }
+        Ok((true, can_delete_num))
+    }
+
+    /// Go `deleteHistoricalData`.
+    fn delete_historical_data(
+        &mut self,
+        user_detail: &UserInfo<'_>,
+        max_del_rows: i64,
+        password_reuse: &PasswordReuseInfo,
+    ) -> Result<(), DriverError> {
+        // never times out or no row need delete.
+        if password_reuse.password_reuse_interval > i64::from(i32::MAX) || max_del_rows == 0 {
+            return Ok(());
+        }
+        let timed_out = if password_reuse.password_reuse_interval == 0 {
+            // no prohibition time.
+            String::new()
+        } else {
+            // Deletion must satisfy 1. Exceed the prohibition time 2. Exceed the maximum number of saved records.
+            format!("AND Password_timestamp < {} ", sql_str(&get_valid_time(password_reuse)))
+        };
+        self.run_user_table_write(&format!(
+            "DELETE from mysql.password_history WHERE User= {} AND Host= {} {timed_out}order by Password_timestamp ASC LIMIT {max_del_rows}",
+            sql_str(user_detail.user),
+            sql_str(&user_detail.host.to_lowercase())
+        ))
+    }
+
+    /// Go `addHistoricalData`.
+    fn add_historical_data(&mut self, user_detail: &UserInfo<'_>, password_reuse: &PasswordReuseInfo) -> Result<(), DriverError> {
+        if password_reuse.password_history <= 0 && password_reuse.password_reuse_interval <= 0 {
+            return Ok(());
+        }
+        self.run_user_table_write(&format!(
+            "INSERT INTO mysql.password_history (Host, User, Password) VALUES ({}, {}, {}) ",
+            sql_str(&user_detail.host.to_lowercase()),
+            sql_str(user_detail.user),
+            sql_str(user_detail.pwd)
+        ))
+    }
+
     /// Go `checkPasswordReusePolicy`: refuses a password the account's reuse
     /// policy forbids (3638) and records it in `mysql.password_history`.
-    #[allow(clippy::too_many_arguments)]
-    fn check_password_reuse_policy(
-        &mut self,
-        user: &str,
-        host: &str,
-        pwd: &str,
-        auth_string: &str,
-        auth_plugin: &str,
-        history_option: Option<Option<i64>>,
-        reuse_option: Option<Option<i64>>,
-    ) -> Result<(), DriverError> {
+    fn check_password_reuse_policy(&mut self, user_detail: &UserInfo<'_>, auth_plugin: &str) -> Result<(), DriverError> {
         if auth_plugin.eq_ignore_ascii_case(tidb_mysql::consts::AuthTiDBAuthToken)
             || auth_plugin.eq_ignore_ascii_case(tidb_mysql::consts::AuthLDAPSASL)
             || auth_plugin.eq_ignore_ascii_case(tidb_mysql::consts::AuthLDAPSimple)
@@ -383,185 +621,23 @@ pub trait UserTableExec: AccountSession {
             // and the Password Reuse Policy does not take effect.
             return Ok(());
         }
-        // Go `checkPasswordReusePolicy`: extensions own their password policy.
+        // Skip password reuse checks for extension auth plugins
         if tidb_privilege::extension_auth_plugin(auth_plugin).is_some() {
             return Ok(());
         }
-        let global = |this: &Self, name: &str| -> Result<i64, DriverError> {
-            this.session_vars()
-                .get_global(name)
-                .map_err(DriverError::from)?
-                .parse::<i64>()
-                .map_err(|error| DriverError::Exec(crate::ExecError::internal(format!("invalid {name}: {error}"))))
-        };
-        let lower_host = host.to_lowercase();
-        // Go `getUserPasswordLimit`: the account's rules, else the globals,
-        // the statement's own clauses over both.
-        let mut password_history = -1_i64;
-        let mut password_reuse_interval = -1_i64;
-        for row in self.user_table_rows(&format!(
-            "SELECT Password_reuse_history,Password_reuse_time FROM mysql.user WHERE User={} AND Host={};",
-            sql_str(user),
-            sql_str(&lower_host)
-        ))? {
-            password_history = match &row[0] {
-                Datum::Null => global(self, "password_history")?,
-                value => datum_text(value).parse().unwrap_or(0),
-            };
-            password_reuse_interval = match &row[1] {
-                Datum::Null => global(self, "password_reuse_interval")?,
-                value => datum_text(value).parse().unwrap_or(0),
-            };
-        }
-        if let Some(value) = history_option {
-            // If the user specifies a default, the global variable needs to be re-read.
-            password_history = match value {
-                Some(value) => value,
-                None => global(self, "password_history")?,
-            };
-        }
-        if let Some(value) = reuse_option {
-            password_reuse_interval = match value {
-                Some(value) => value,
-                None => global(self, "password_reuse_interval")?,
-            };
-        }
-        // Go `passwordVerification`.
-        let count_rows = |this: &mut Self, sql: String| -> Result<i64, DriverError> {
-            let rows = this.user_table_rows(&sql)?;
-            Ok(rows.first().and_then(|row| row.first()).map_or(0, |value| datum_text(value).parse().unwrap_or(0)))
-        };
-        let password_num = {
-            let rows = self.user_table_rows(&format!(
-                "SELECT count(*) FROM mysql.password_history WHERE User={} AND Host={};",
-                sql_str(user),
-                sql_str(&lower_host)
-            ))?;
-            if rows.len() != 1 {
-                return Err(DriverError::Exec(crate::ExecError::internal(format!(
-                    "`{user}`@`{lower_host}` is not unique, please confirm the mysql.password_history table structure"
-                ))));
-            }
-            datum_text(&rows[0][0]).parse::<i64>().unwrap_or(0)
-        };
-        // the maximum number of records that can be deleted.
-        let can_delete_num = (password_num - password_history + 1).max(0);
-        // Go `getValidTime`: the boundary of password valid time, in the
-        // process's local time.
-        let valid_time = || {
-            let now = chrono::Utc::now().timestamp();
-            let before = (now - password_reuse_interval.saturating_mul(24 * 3600)).max(0);
-            chrono::TimeZone::timestamp_opt(&chrono::Local, before, 0)
-                .single()
-                .map(|time| time.format("%Y-%m-%d %H:%M:%S").to_string())
-                .unwrap_or_default()
-        };
-        let native = matches!(auth_plugin, "" | tidb_mysql::consts::AuthNativePassword);
-        let hashing = matches!(
-            auth_plugin,
-            tidb_mysql::consts::AuthCachingSha2Password | tidb_mysql::consts::AuthTiDBSM3Password
-        );
-        if !native && !hashing {
-            return Err(DriverError::from(
-                tidb_exeerrors::ERR_PLUGIN_IS_NOT_LOADED.gen_with_stack_by_args(&[auth_plugin.to_owned().into()]),
-            ));
-        }
-        // Go `checkPasswordsMatch`: whether no stored hash matches.
-        let passwords_match = |rows: &[Vec<Datum>]| -> Result<bool, DriverError> {
-            for row in rows.iter().filter(|row| !row[0].is_null()) {
-                let hash = datum_text(&row[0]);
-                let same = tidb_parser::auth::check_hashing_password(hash.as_bytes(), auth_string, auth_plugin).map_err(|error| {
-                    let error = error.to_string();
-                    tidb_logutil::bg_logger()
-                        .error("Failed to check caching_sha2_password", &[tidb_logutil::zap_error(&error)]);
-                    DriverError::Mysql(crate::MysqlError::unknown(error))
-                })?;
-                if same {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        };
-        let can_use = if password_history <= 0 && password_reuse_interval <= 0 {
-            true
-        } else if password_num <= password_history || password_reuse_interval > i64::from(i32::MAX) {
-            // Go `fullRecordCheck`.
-            if native {
-                count_rows(self, format!(
-                    "SELECT count(*) FROM mysql.password_history WHERE User= {} AND Host= {} AND Password = {};",
-                    sql_str(user), sql_str(&lower_host), sql_str(pwd)
-                ))? == 0
-            } else {
-                let rows = self.user_table_rows(&format!(
-                    "SELECT Password FROM mysql.password_history WHERE User= {} AND Host= {} ;",
-                    sql_str(user), sql_str(&lower_host)
-                ))?;
-                passwords_match(&rows)?
-            }
-        } else {
-            let mut can_use = true;
-            if password_history > 0 {
-                // Go `checkPasswordHistoryRule`.
-                can_use = if native {
-                    count_rows(self, format!(
-                        "SELECT count(*) FROM (SELECT Password FROM mysql.password_history WHERE User={} AND Host={} ORDER BY Password_timestamp DESC LIMIT {} ) as t where t.Password = {} ",
-                        sql_str(user), sql_str(&lower_host), password_history, sql_str(pwd)
-                    ))? == 0
-                } else {
-                    let rows = self.user_table_rows(&format!(
-                        "SELECT Password FROM mysql.password_history WHERE User={} AND Host={} ORDER BY Password_timestamp DESC LIMIT {}",
-                        sql_str(user), sql_str(&lower_host), password_history
-                    ))?;
-                    passwords_match(&rows)?
-                };
-            }
-            if can_use && password_reuse_interval > 0 {
-                // Go `checkPasswordTimeRule`.
-                let before = valid_time();
-                can_use = if native {
-                    count_rows(self, format!(
-                        "SELECT count(*) FROM mysql.password_history WHERE User={} AND Host={} AND Password = {} AND Password_timestamp >= {};",
-                        sql_str(user), sql_str(&lower_host), sql_str(pwd), sql_str(&before)
-                    ))? == 0
-                } else {
-                    let rows = self.user_table_rows(&format!(
-                        "SELECT Password FROM mysql.password_history WHERE User={} AND Host={} AND Password_timestamp >= {};",
-                        sql_str(user), sql_str(&lower_host), sql_str(&before)
-                    ))?;
-                    passwords_match(&rows)?
-                };
-            }
-            can_use
-        };
-        if !can_use {
+        // read password reuse info from mysql.user and global variables.
+        let passwd_reuse_info = self.get_user_password_limit(user_detail.user, user_detail.host, user_detail.pl_options)?;
+        // check whether password can be used.
+        let (res, max_del_num) = self.password_verification(user_detail, &passwd_reuse_info, auth_plugin)?;
+        if !res {
             return Err(DriverError::from(
                 tidb_exeerrors::ERR_EXISTS_IN_HISTORY_PASSWORD
-                    .gen_with_stack_by_args(&[user.to_owned().into(), host.to_owned().into()]),
+                    .gen_with_stack_by_args(&[user_detail.user.to_owned().into(), user_detail.host.to_owned().into()]),
             ));
         }
-        // Go `deleteHistoricalData`: never times out or no row need delete.
-        if password_reuse_interval <= i64::from(i32::MAX) && can_delete_num != 0 {
-            if password_reuse_interval == 0 {
-                self.run_user_table_write(&format!(
-                    "DELETE from mysql.password_history WHERE User= {} AND Host= {} order by Password_timestamp ASC LIMIT {can_delete_num}",
-                    sql_str(user), sql_str(&lower_host)
-                ))?;
-            } else {
-                let before = valid_time();
-                self.run_user_table_write(&format!(
-                    "DELETE from mysql.password_history WHERE User= {} AND Host= {} AND Password_timestamp < {} order by Password_timestamp ASC LIMIT {can_delete_num}",
-                    sql_str(user), sql_str(&lower_host), sql_str(&before)
-                ))?;
-            }
-        }
-        // Go `addHistoricalData`.
-        if password_history > 0 || password_reuse_interval > 0 {
-            self.run_user_table_write(&format!(
-                "INSERT INTO mysql.password_history (Host, User, Password) VALUES ({}, {}, {}) ",
-                sql_str(&lower_host), sql_str(user), sql_str(pwd)
-            ))?;
-        }
-        Ok(())
+        self.delete_historical_data(user_detail, max_del_num, &passwd_reuse_info)?;
+        // insert password history.
+        self.add_historical_data(user_detail, &passwd_reuse_info)
     }
 
     /// Deletes the account's `mysql.password_history` rows.

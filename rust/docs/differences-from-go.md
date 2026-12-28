@@ -55,6 +55,9 @@ Rules for performance work:
   COM_REFRESH, make the connection's goroutine panic ("slice bounds out of range",
   "index out of range"), which answers 1105 with that text and closes the connection.
   Rust answers 1105 "malform packet error" and keeps the connection.
+- `ALTER USER CURRENT_USER() ...` with an option or a plugin fails with 1396 for `''@''`:
+  `executeAlterUser` fills in the account's name only for a bare password change. Rust
+  alters the session's account.
 
 ## Not ported yet
 
