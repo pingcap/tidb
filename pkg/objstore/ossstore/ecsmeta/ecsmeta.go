@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package ecsmeta provides token-authenticated access to Alibaba Cloud ECS metadata.
+// Package ecsmeta accesses Alibaba Cloud ECS metadata using IMDSv2 tokens when available.
+// It falls back to tokenless IMDSv1 requests when the token endpoint is unsupported.
+// Set ALIBABA_CLOUD_IMDSV1_DISABLED=true to require token authentication.
 package ecsmeta
 
 import (
@@ -81,7 +83,8 @@ type Credentials struct {
 	Expiration      time.Time
 }
 
-// RAMRoleCredentials uses one metadata token for role discovery and credential retrieval.
+// RAMRoleCredentials shares one IMDSv2 token for role discovery and credential retrieval.
+// If the token endpoint is unsupported, it uses IMDSv1 when permitted.
 func (c *Client) RAMRoleCredentials(ctx context.Context) (Credentials, error) {
 	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
