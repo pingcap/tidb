@@ -1522,7 +1522,7 @@ fn exponent_prefix(s: &str) -> i32 {
 }
 
 /// `DOUBLE`/`FLOAT`'s own coercion: `Int`/`Decimal`/`Float` promote the
-/// same way `crate::ops::to_f64` already does for binary arithmetic; a
+/// same way `crate::coerce::to_f64_with_mysql_string` already does for binary arithmetic; a
 /// `Str` source reuses [`decimal_prefix`]'s own numeric-prefix scan
 /// (matching `DECIMAL`'s own string coercion, NOT `SIGNED`'s narrower
 /// digit-run-only one — confirmed via `goeval`: `CAST('3.5e1abc' AS

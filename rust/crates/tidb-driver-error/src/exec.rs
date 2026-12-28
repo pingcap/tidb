@@ -70,7 +70,6 @@ pub fn coprocessor_evaluation_error(error: EvalError) -> ExecError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_datatype::DatumKind;
     use tidb_exprctx::JsonError;
 use tidb_exprctx::SequenceEvalError;
 
@@ -79,15 +78,12 @@ use tidb_exprctx::SequenceEvalError;
     }
 
     /// CAPTURED from TiDB: `select 9223372036854775807 + 1` is 1690 / 22003,
-    /// `select 1e308 * 10` the DOUBLE spelling and a 65-digit product the
-    /// DECIMAL one. All three used to reach the client as the generic 1105
-    /// carrying the Rust text `Eval(IntOverflow)`.
+    /// `select 1e308 * 10` the DOUBLE spelling.
     #[test]
     fn an_overflow_reports_the_code_and_class_tidb_reports() {
         for (error, class) in [
             (EvalError::IntOverflow, "BIGINT"),
             (EvalError::FloatOverflow, "DOUBLE"),
-            (EvalError::DecimalOverflow, "DECIMAL"),
         ] {
             let mysql = rendered(ExecError::Eval(error));
             assert_eq!(mysql.code, 1690);
@@ -190,10 +186,6 @@ use tidb_exprctx::SequenceEvalError;
         for error in [
             ExecError::unsupported("a hash join over three inputs"),
             ExecError::Eval(EvalError::Unsupported("a window frame in RANGE units")),
-            ExecError::Eval(EvalError::UnsupportedOperandPair(
-                DatumKind::Float32,
-                DatumKind::Json,
-            )),
             ExecError::Eval(EvalError::Vector(
                 "vectors have different dimensions: 1 and 2".to_owned(),
             )),
@@ -211,14 +203,6 @@ use tidb_exprctx::SequenceEvalError;
         assert_eq!(
             rendered(ExecError::unsupported("a hash join over three inputs")).message,
             "a hash join over three inputs"
-        );
-        assert_eq!(
-            rendered(ExecError::Eval(EvalError::UnsupportedOperandPair(
-                DatumKind::Float32,
-                DatumKind::Json
-            )))
-            .message,
-            "a binary operation between a Float32 and a Json value is not supported yet"
         );
         assert_eq!(
             rendered(ExecError::Eval(EvalError::Vector(

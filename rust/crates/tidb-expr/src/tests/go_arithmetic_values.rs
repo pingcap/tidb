@@ -26,32 +26,6 @@ use tidb_datatype::{FieldType, FieldTypeCode as C, FieldTypeFlags};
 
 use crate::expression::Expression;
 
-/// Go `datumsToConstants` (`evaluator_test.go:79`) over `kindToFieldType`
-/// (`:33`): one constant per datum, typed by its kind.
-fn datums_to_constants(datums: &[Datum]) -> Vec<Expression> {
-    datums
-        .iter()
-        .map(|d| {
-            let ft = match d {
-                Datum::Null => FieldType::new(C::Null),
-                Datum::Int(_) => FieldType::new(C::LongLong),
-                Datum::UInt(_) => {
-                    FieldType::new(C::LongLong).with_added_flags(FieldTypeFlags::UNSIGNED)
-                }
-                Datum::Float32(_) | Datum::Real(_) => FieldType::new(C::Double),
-                Datum::String(_) | Datum::Bytes(_) => FieldType::new(C::VarString),
-                // Go's table continues past what the signed-numeric tables
-                // needed: DECIMAL, DURATION and SET map their own types.
-                Datum::Decimal(_) => FieldType::new(C::NewDecimal),
-                Datum::Duration(_) => FieldType::new(C::Duration),
-                Datum::Set(_, _) => FieldType::new(C::Set),
-                other => panic!("kindToFieldType has no test mapping for {other:?}"),
-            };
-            Expression::Constant(crate::constant::Constant::new(d.clone(), ft))
-        })
-        .collect()
-}
-
 /// One evaluation of `name(args)` over an empty row, Go's
 /// `getFunction` + `evalBuiltinFunc(sig, ctx, chunk.Row{})`. The return type
 /// comes from the crate's own arithmetic inference -- Go's `getFunction`

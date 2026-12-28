@@ -49,6 +49,7 @@ mod builtin_other_vec;
 mod pb_builtin;
 
 pub use pb_builtin::string_column;
+pub(crate) use builtin_op_vec::bit_operation;
 pub(crate) use pb_builtin::{borrow_string_argument, greatest_method, least_method, Kernel, PbBuiltin};
 
 use std::collections::BTreeSet;
@@ -305,7 +306,6 @@ pub(super) struct ScalarFunctionExtra {
     pub(super) grouping_metadata: Option<GroupingMetadata>,
     pub(super) cannot_convert_string_as_warning: bool,
     pub(super) json_sum_crc32_type: Option<FieldType>,
-    pub(super) gl_signature: Option<crate::builtin_ext::GlSignature>,
     pub(super) fts_modifier: tidb_ast::MatchModifier,
     pub(super) in_string_hash_set: Option<std::collections::HashSet<Vec<u8>>>,
     pub(super) in_string_non_const_args: Vec<usize>,
@@ -340,7 +340,6 @@ impl ScalarFunctionExtra {
             || self.grouping_metadata.is_some()
             || self.cannot_convert_string_as_warning
             || self.json_sum_crc32_type.is_some()
-            || self.gl_signature.is_some()
             || self.fts_modifier != Default::default()
             || self.in_string_hash_set.is_some()
             || !self.in_string_non_const_args.is_empty()
@@ -446,125 +445,6 @@ pub fn string_with_ctx(expression: &Expression, ctx: &dyn Columns) -> Option<Str
         &[],
         crate::explain::ExpressionTextStyle::StringWithCtx(crate::explain::RedactionMode::Disabled),
     )
-}
-
-/// Go WrapWithCastAsDecimal: retain declared precision/scale for non-integer
-/// sources; integer casts use the decimal width of the integer storage type.
-fn numeric_decimal_cast_type(field: &FieldType) -> FieldType {
-    let mut target = FieldType::new(tidb_datatype::FieldTypeCode::NewDecimal);
-    if field.eval_type() == EvalType::Int {
-        use tidb_datatype::FieldTypeCode::*;
-        target.set_flen(match field.code() {
-            Tiny => 3,
-            Short => 5,
-            Int24 => 8,
-            Long => 10,
-            LongLong => 20,
-            Year => 4,
-            _ => 20,
-        });
-        target.set_decimal(0);
-    } else {
-        target.set_flen(if field.flen() < 0 {
-            65
-        } else {
-            field.flen().min(65)
-        });
-        target.set_decimal_under_limit(field.decimal());
-    }
-    target
-}
-
-fn integer_division_overflow(
-    left: crate::coerce::Integer,
-    right: crate::coerce::Integer,
-) -> EvalError {
-    use crate::coerce::Integer;
-    let text = |value| match value {
-        Integer::Signed(value) => value.to_string(),
-        Integer::Unsigned(value) => value.to_string(),
-    };
-    EvalError::DataOutOfRange {
-        value: if matches!(left, Integer::Unsigned(_)) || matches!(right, Integer::Unsigned(_)) {
-            "BIGINT UNSIGNED"
-        } else {
-            "BIGINT"
-        },
-        expression: format!("({}, {})", text(left), text(right)),
-    }
-}
-
-/// Renders the operand list Go's `StringWithCtx(errors.RedactLogDisable)` uses
-/// in an arithmetic overflow. Resolved columns and nested arithmetic
-/// functions retain their source names and shape; unknown expression kinds
-/// keep the caller's safe fallback instead of inventing a display string.
-fn arithmetic_overflow_expression(
-    function: &ScalarFunction,
-    op: tidb_ast::BinaryOp,
-    ctx: &dyn Columns,
-) -> Option<String> {
-    let symbol = arithmetic_symbol(op)?;
-    let [left, right] = function.get_args() else {
-        return None;
-    };
-    Some(format!(
-        "({} {symbol} {})",
-        string_with_ctx(left, ctx)?,
-        string_with_ctx(right, ctx)?
-    ))
-}
-
-/// Go's 1690 text for one binary integer overflow: the result type's integer
-/// class (`BIGINT` / `BIGINT UNSIGNED`, from the function's declared result
-/// type) and the rendered operand list.
-fn arithmetic_overflow_error(
-    function: &ScalarFunction,
-    op: tidb_ast::BinaryOp,
-    ctx: &dyn Columns,
-) -> EvalError {
-    let Some(operands) = arithmetic_overflow_expression(function, op, ctx) else {
-        return EvalError::IntOverflow;
-    };
-    let class = match function.get_static_type() {
-        Some(field_type) if field_type.is_unsigned() => "BIGINT UNSIGNED",
-        _ => "BIGINT",
-    };
-    EvalError::DataOutOfRange {
-        value: class,
-        expression: operands,
-    }
-}
-
-/// Go's 1690 text for one binary REAL overflow. The real signatures use the
-/// same operand rendering as integer signatures, but always name `DOUBLE`.
-fn real_arithmetic_overflow_error(
-    function: &ScalarFunction,
-    op: tidb_ast::BinaryOp,
-    ctx: &dyn Columns,
-) -> EvalError {
-    let Some(operands) = arithmetic_overflow_expression(function, op, ctx) else {
-        return EvalError::FloatOverflow;
-    };
-    EvalError::DataOutOfRange {
-        value: "DOUBLE",
-        expression: operands,
-    }
-}
-
-/// Go's 1690 text for one binary DECIMAL overflow. The decimal signatures
-/// carry the same source-shaped operand expression and name their domain.
-fn decimal_arithmetic_overflow_error(
-    function: &ScalarFunction,
-    op: tidb_ast::BinaryOp,
-    ctx: &dyn Columns,
-) -> EvalError {
-    let Some(operands) = arithmetic_overflow_expression(function, op, ctx) else {
-        return EvalError::DecimalOverflow;
-    };
-    EvalError::DataOutOfRange {
-        value: "DECIMAL",
-        expression: operands,
-    }
 }
 
 /// Renders the argument expression used by Go's math overflow signatures.
@@ -1247,7 +1127,7 @@ impl ScalarFunction {
                     .as_deref()
                     .and_then(|ft| tidb_charset::Collation::from_name(ft.collation_name()))
             })
-            .unwrap_or(crate::ops::DERIVATION_FREE_COLLATION)
+            .unwrap_or(crate::collation_derive::DERIVATION_FREE_COLLATION)
     }
 
     /// Builds Go `builtinInStringSig.buildHashMapForConstArgs` for the strict
@@ -1452,109 +1332,6 @@ impl ScalarFunction {
         return Ok(Datum::Int(i64::from(matched)));
     }
 
-    /// The argument evaluation domain selected by Go's arithmetic builder.
-    /// DIV returns Int but consumes Decimal unless both arguments are Int.
-    fn numeric_operand_domain(&self) -> Option<EvalType> {
-        self.pb_builtin.numeric_domain()
-    }
-
-    fn eval_binary_values(
-        &self,
-        op: BinaryOp,
-        lhs: Datum,
-        rhs: Datum,
-        ctx: &dyn Columns,
-    ) -> Result<Datum, EvalError> {
-        let signed = [0, 1].map(|index| {
-            self.args[index]
-                .static_type()
-                .is_some_and(|field| !field.is_unsigned())
-        });
-        let (lhs, rhs) = crate::binary_literal::cast_signed_literal_operands(op, lhs, rhs, signed);
-        if op == BinaryOp::IntDiv {
-            if let (Datum::Decimal(left), Datum::Decimal(right)) = (&lhs, &rhs) {
-                let unsigned = self
-                    .args
-                    .iter()
-                    .any(|arg| arg.static_type().is_some_and(FieldType::is_unsigned));
-                return crate::ops::decimal_integer_division(left, right, unsigned, ctx).map_err(
-                    |error| {
-                        if !matches!(error, EvalError::IntOverflow) {
-                            return error;
-                        }
-                        match arithmetic_overflow_expression(self, op, ctx) {
-                            Some(expression) => EvalError::DataOutOfRange {
-                                value: if unsigned {
-                                    "BIGINT UNSIGNED"
-                                } else {
-                                    "BIGINT"
-                                },
-                                expression,
-                            },
-                            None => error,
-                        }
-                    },
-                );
-            }
-        }
-        let integer_pair =
-            if op == BinaryOp::IntDiv && self.numeric_operand_domain() == Some(EvalType::Int) {
-                let integer = |value: &Datum, signed| match value {
-                    Datum::Int(value) if signed => Some(crate::coerce::Integer::Signed(*value)),
-                    Datum::Int(value) => Some(crate::coerce::Integer::Unsigned(*value as u64)),
-                    Datum::UInt(value) => Some(crate::coerce::Integer::Unsigned(*value)),
-                    _ => None,
-                };
-                integer(&lhs, signed[0]).zip(integer(&rhs, signed[1]))
-            } else {
-                None
-            };
-        let result = crate::ops::eval_binary_full(
-            op,
-            lhs,
-            rhs,
-            ctx.div_precision_increment(),
-            self.derived_collation(),
-            crate::ops::Operands::of(&self.args[0], &self.args[1]),
-            ctx,
-        )
-        .map_err(|error| match error {
-            EvalError::IntOverflow => integer_pair.map_or_else(
-                || arithmetic_overflow_error(self, op, ctx),
-                |(left, right)| integer_division_overflow(left, right),
-            ),
-            EvalError::FloatOverflow => real_arithmetic_overflow_error(self, op, ctx),
-            EvalError::DecimalOverflow => decimal_arithmetic_overflow_error(self, op, ctx),
-            other => other,
-        })?;
-        Ok(self.round_quotient_to_result_scale(op, result))
-    }
-
-    /// Go `builtinArithmeticDivideDecimalSig`: a quotient storing fewer
-    /// fraction digits than the result type declares is rounded up to it,
-    /// which is how a scale `PropagateType` widened (a DECIMAL division under
-    /// a cast to DOUBLE) keeps every stored digit.
-    fn round_quotient_to_result_scale(&self, op: BinaryOp, result: Datum) -> Datum {
-        if op != BinaryOp::Div {
-            return result;
-        }
-        let Datum::Decimal(quotient) = &result else {
-            return result;
-        };
-        let Some(target) = self
-            .get_static_type()
-            .map(FieldType::decimal)
-            .filter(|&decimal| decimal != tidb_datatype::UNSPECIFIED_LENGTH)
-        else {
-            return result;
-        };
-        let (_, fraction) = quotient.precision_and_frac();
-        if i64::from(fraction) < target {
-            return Datum::Decimal(quotient.round_to_scale(target as i32));
-        }
-        result
-    }
-
     /// Go `regexpBaseFuncSig`'s positional family (`REGEXP_SUBSTR`,
     /// `REGEXP_INSTR`, `REGEXP_REPLACE`) over already-evaluated operands. The
     /// derived collation seeds the match type (`_ci` compiles case
@@ -1666,29 +1443,6 @@ impl ScalarFunction {
     /// Datum-level implementations. Each returns whatever its operand kinds
     /// produced; reconciling that with the declared result type is
     /// [`Self::eval`]'s job, done once for all of them.
-    /// Go `builtinGreatest*Sig` / `builtinLeast*Sig` over this row's
-    /// argument values, under the signature the arguments select.
-    fn extremum_of(
-        &self,
-        greatest: bool,
-        vals: &[Datum],
-        collation: tidb_charset::Collation,
-        ctx: &dyn Columns,
-    ) -> Result<Datum, EvalError> {
-        let want = if greatest {
-            std::cmp::Ordering::Greater
-        } else {
-            std::cmp::Ordering::Less
-        };
-        crate::builtin_ext::extremum_with_signature(
-            vals,
-            want,
-            self.extremum_signature(),
-            collation,
-            ctx,
-        )
-    }
-
     /// Go `SetFTSMysqlMatchAgainstModifier`: the planner's call right after
     /// it builds the internal `MATCH ... AGAINST` function.
     pub fn set_fts_mysql_match_against_modifier(
@@ -1712,16 +1466,6 @@ impl ScalarFunction {
         (self.pb_code() == tidb_proto::tipb::ScalarFuncSig::FtsMatchExpression)
             .then(|| self.extra.get().map_or_else(Default::default, |e| e.fts_modifier))
     }
-
-    /// The GREATEST/LEAST signature: the one chosen at construction, else
-    /// the one the arguments select.
-    pub(crate) fn extremum_signature(&self) -> Option<crate::builtin_ext::GlSignature> {
-        self.extra.get().and_then(|e| e.gl_signature)
-            .or_else(|| crate::builtin_ext::GlSignature::of_signature(self.pb_code()))
-            .or_else(|| crate::result_type::gl_signature(&self.args))
-    }
-
-
 }
 
 /// Go typed GETVAR evaluation reads the live value through its already selected
@@ -1825,24 +1569,6 @@ pub fn eval_numeric_row(
     })
 }
 
-/// Go `castAs{Int,Real,Decimal}FunctionClass.getFunction`: the eval type the
-/// cast signature reads its argument in. A hybrid type is read as `ETInt`,
-/// and a binary literal by the same-type signature (`CastIntAsInt`,
-/// `CastRealAsReal`, `CastDecimalAsDecimal`), whose `Constant.Eval*` reads
-/// the literal's unsigned value.
-fn numeric_argument_source(expression: &Expression, target: EvalType) -> Option<EvalType> {
-    let field = expression.static_type()?;
-    Some(if crate::builtin::is_binary_literal(expression) {
-        target
-    } else if field.is_hybrid() {
-        EvalType::Int
-    } else {
-        field.eval_type()
-    })
-}
-
-// Go's builder inserts numeric argument casts. Native arithmetic retains
-// those source FieldTypes, so apply the same conversion before the operator.
 /// Go `CanImplicitEvalInt` / `CanImplicitEvalReal` (`builtin_cast.go`):
 /// `DAYNAME()` is a string function MySQL also evaluates as a number --
 /// its weekday index, Monday 0 (`builtinDayNameSig.evalInt`/`evalReal`) --
@@ -1881,150 +1607,6 @@ pub(crate) fn can_implicit_eval_int(
         EvalType::Real => Some(Datum::Real(index as f64)),
         _ => None,
     }
-}
-
-pub(crate) fn cast_numeric_argument(
-    expression: &Expression,
-    value: Datum,
-    target: EvalType,
-    ctx: &dyn Columns,
-) -> Result<Datum, EvalError> {
-    cast_numeric_argument_in_mode(expression, value, target, ctx, false)
-}
-
-fn cast_numeric_argument_in_mode(
-    expression: &Expression,
-    value: Datum,
-    target: EvalType,
-    ctx: &dyn Columns,
-    vectorized: bool,
-) -> Result<Datum, EvalError> {
-    let field = expression
-        .static_type()
-        .expect("numeric argument has a type");
-    if value.is_null() || field.eval_type() == target {
-        return Ok(value);
-    }
-    if let Some(number) = can_implicit_eval_int(expression, &value, target) {
-        return Ok(number);
-    }
-    let value = match value {
-        Datum::Int(bits) if field.is_unsigned() => Datum::UInt(bits as u64),
-        Datum::Float32(value) => Datum::Real(f64::from(value as f32)),
-        value => value,
-    };
-    let code = match target {
-        EvalType::Int => tidb_datatype::FieldTypeCode::LongLong,
-        EvalType::Real => tidb_datatype::FieldTypeCode::Double,
-        EvalType::Decimal => tidb_datatype::FieldTypeCode::NewDecimal,
-        _ => return Err(EvalError::Unsupported("numeric argument cast domain")),
-    };
-    if field.eval_type() == EvalType::String && !field.is_hybrid() {
-        let bytes = match &value {
-            Datum::String(value) => value.bytes(),
-            Datum::Bytes(value) => value.as_slice(),
-            _ => return Err(EvalError::Unsupported("string arithmetic argument domain")),
-        };
-        return cast_string_numeric_argument(field, bytes, target, ctx, vectorized);
-    }
-    if matches!(value, Datum::Json(_)) {
-        // Go arithmetic wraps JSON operands with the same typed cast
-        // signatures as explicit CAST; do not parse the serialized document.
-        let target_field = if target == EvalType::Decimal {
-            numeric_decimal_cast_type(field)
-        } else {
-            FieldType::new(code)
-        };
-        return crate::cast::eval_numeric_cast_with_type(
-            value,
-            EvalType::Json,
-            None,
-            Some(field),
-            &target_field,
-            false,
-            ctx,
-        );
-    }
-    let value =
-        if target == EvalType::Decimal && matches!(value, Datum::Time(_) | Datum::Duration(_)) {
-            // Time/Duration.ToNumber precedes target precision fitting.
-            let warnings = crate::constant::ConversionWarnings(ctx);
-            let zone = ctx.time_zone();
-            let context = tidb_datatype::ConversionContext::new(
-                ctx.type_flags(),
-                tidb_datatype::ConversionLocation::from_time_zone(&zone),
-                &warnings,
-            );
-            let (decimal, error) = value.to_decimal_with_context(&context).map_err(|_| {
-                EvalError::Unsupported("numeric decimal argument conversion failed")
-            })?;
-            if let Some(error) = error {
-                return Err(EvalError::Conversion(error));
-            }
-            Datum::Decimal(decimal)
-        } else {
-            value
-        };
-    let value = if let (EvalType::Decimal, Datum::Real(real)) = (target, &value) {
-        // Every integral double in [-2^53, 2^53] has the same exact integer
-        // decimal as Go's shortest-float formatting followed by FromString.
-        // Negative zero keeps the source parser's sign behavior below.
-        if real.abs() <= 9_007_199_254_740_992.0
-            && real.fract() == 0.0
-            && (*real != 0.0 || !real.is_sign_negative())
-        {
-            let value = Datum::Decimal(tidb_datatype::Decimal::from_int(*real as i64));
-            let target = numeric_decimal_cast_type(field);
-            return if target.decimal() < 0 {
-                Ok(value)
-            } else {
-                convert_numeric_datum(value, &target, ctx)
-            };
-        }
-        let (decimal, error) = tidb_datatype::MyDecimal::from_float64(*real);
-        match error {
-            Some(tidb_datatype::DecimalError::Overflow) => {
-                if ctx.truncate_level() == tidb_exprctx::context::ErrorLevel::Error {
-                    return Err(EvalError::Conversion(tidb_datatype::types_errors::ERR_OVERFLOW.clone()));
-                }
-                crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", string_with_ctx(expression, ctx)
-                        .unwrap_or_else(|| tidb_datatype::format_float_g_shortest(*real))))?;
-            }
-            Some(tidb_datatype::DecimalError::Truncated) | None => {}
-            Some(_) => return Err(EvalError::Conversion(tidb_datatype::types_errors::ERR_BAD_NUMBER.clone())),
-        }
-        Datum::Decimal(tidb_datatype::Decimal::from_my_decimal(&decimal))
-    } else {
-        value
-    };
-    let target_field = if target == EvalType::Decimal {
-        numeric_decimal_cast_type(field)
-    } else {
-        FieldType::new(code)
-    };
-    // IntAsDecimal constructs the decimal before applying source metadata.
-    // ProduceDecWithSpecifiedTp is a no-op when scale is unspecified.
-    if target == EvalType::Decimal && target_field.decimal() < 0 {
-        return Ok(match value {
-            Datum::Int(value) => Datum::Decimal(tidb_datatype::Decimal::from_int(value)),
-            Datum::UInt(value) => Datum::Decimal(tidb_datatype::Decimal::from_uint(value)),
-            value => value,
-        });
-    }
-    convert_numeric_datum(value, &target_field, ctx)
-}
-
-fn cast_string_numeric_argument(
-    field: &FieldType,
-    bytes: &[u8],
-    target: EvalType,
-    ctx: &dyn Columns,
-    vectorized: bool,
-) -> Result<Datum, EvalError> {
-    if target == EvalType::Real {
-        return crate::ops::bytes_to_f64(bytes, ctx).map(Datum::Real);
-    }
-    cast_string_as_decimal(bytes, &numeric_decimal_cast_type(field), ctx, vectorized)
 }
 
 /// Go `builtinCastStringAsDecimalSig`: `evalDecimal`, or `vecEvalDecimal`
@@ -2125,24 +1707,6 @@ fn convert_numeric_datum(
         return Err(EvalError::Conversion(error));
     }
     Ok(converted.value)
-}
-
-fn eval_numeric_operand_row(
-    expression: &Expression,
-    ctx: &dyn Columns,
-    row: Row<'_>,
-    target: EvalType,
-) -> Result<Datum, EvalError> {
-    let source = numeric_argument_source(expression, target).expect("numeric argument has a type");
-    if crate::builtin::is_binary_literal(expression) {
-        return eval_numeric_row(expression, ctx, row, target);
-    }
-    cast_numeric_argument(
-        expression,
-        eval_numeric_row(expression, ctx, row, source)?,
-        target,
-        ctx,
-    )
 }
 
 fn cast_json_argument_value(function: &ScalarFunction, value: Datum) -> Result<Datum, EvalError> {
@@ -2527,43 +2091,6 @@ mod tests {
 
     fn real_ft() -> FieldType {
         FieldType::new(FieldTypeCode::Double)
-    }
-
-    #[test]
-    fn numeric_real_cast_fast_path_preserves_decimal_value_and_scale() {
-        for value in [
-            -9_007_199_254_740_994.0,
-            -9_007_199_254_740_992.0,
-            -1.0,
-            -0.0,
-            0.0,
-            1.0,
-            9_007_199_254_740_992.0,
-            9_007_199_254_740_994.0,
-            0.3,
-            0.39,
-            f64::MIN_POSITIVE,
-        ] {
-            let expression = Expression::Constant(Constant::new(Datum::Real(value), real_ft()));
-            let actual = cast_numeric_argument(
-                &expression,
-                Datum::Real(value),
-                EvalType::Decimal,
-                &crate::NoColumns,
-            )
-            .unwrap();
-            let Datum::Decimal(actual) = actual else {
-                panic!("expected decimal");
-            };
-            let (expected, error) = tidb_datatype::MyDecimal::from_float64(value);
-            assert!(error.is_none() || error == Some(tidb_datatype::DecimalError::Truncated));
-            let expected = tidb_datatype::Decimal::from_my_decimal(&expected);
-            assert_eq!(
-                (actual.storage_string(), actual.scale()),
-                (expected.storage_string(), expected.scale()),
-                "{value:?}"
-            );
-        }
     }
 
     #[test]

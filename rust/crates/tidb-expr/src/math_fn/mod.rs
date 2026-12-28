@@ -39,7 +39,7 @@ use std::cmp::Ordering;
 
 
 use crate::coerce::{coerce_str, coerce_str_bytes};
-use crate::ops::{to_f64, to_f64_with_mysql_string};
+use crate::coerce::to_f64_with_mysql_string;
 use crate::{Columns, Datum, EvalError, MysqlRng};
 
 
@@ -280,17 +280,7 @@ pub(crate) fn sign(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError
 pub(crate) fn numeric_arg(v: &Datum, ctx: &dyn Columns) -> Result<Option<f64>, EvalError> {
     match v {
         Datum::Null => Ok(None),
-        Datum::String(_) | Datum::Bytes(_) => Ok(Some(to_f64_with_mysql_string(v, ctx)?)),
-        Datum::Int(_) | Datum::UInt(_) | Datum::Decimal(_) | Datum::Real(_) => {
-            Ok(Some(to_f64(v.clone())))
-        }
-        Datum::MinNotNull | Datum::MaxValue => {
-            Err(EvalError::Unsupported("range sentinel numeric argument"))
-        }
-        other => other
-            .to_f64()
-            .map(|converted| Some(converted.value))
-            .map_err(|_| EvalError::Unsupported("numeric argument conversion")),
+        value => to_f64_with_mysql_string(value, ctx).map(Some),
     }
 }
 

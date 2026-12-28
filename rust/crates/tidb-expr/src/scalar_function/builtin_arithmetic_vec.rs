@@ -4,6 +4,9 @@
 //! before the arithmetic loop, retaining the operand buffer Go uses as result.
 
 use super::{Kernel, ScalarFunction, vec_eval};
+use crate::builtin_arithmetic::{
+    bigint, eval_arithmetic, minus_overflow_check, mod_int, overflow_error, unsigned_args,
+};
 use crate::{Columns, EvalError};
 use tidb_ast::BinaryOp;
 use tidb_chunk::{chunk::Chunk, column::Column};
@@ -44,14 +47,17 @@ pub(super) fn eval(
         let right = std::mem::take(result);
         result.resize_int64(input.num_rows(), false);
         for i in 0..input.num_rows() {
-            let left = vec_eval::value(buffer, i, domain, function.args[0].static_type());
-            let right = vec_eval::value(&right, i, domain, function.args[1].static_type());
+            if buffer.is_null(i) || right.is_null(i) {
+                result.set_null(i, true);
+                continue;
+            }
+            let left = vec_eval::value(buffer, i, domain, None);
+            let right = vec_eval::value(&right, i, domain, None);
             // Go `builtinArithmeticIntDivideDecimalSig.vecEvalInt` names the
             // operands' values (`num[i].String()`) in its overflow error,
             // where the row form names the argument expressions.
             let operands = format!("({} DIV {})", decimal_string(&left), decimal_string(&right));
-            let value = function
-                .eval_binary_values(op, left, right, ctx)
+            let value = eval_arithmetic(function, op, domain, ctx, &left, &right)
                 .map_err(|error| match error {
                     EvalError::DataOutOfRange { value, .. } => EvalError::DataOutOfRange {
                         value,
@@ -73,7 +79,7 @@ pub(super) fn eval(
                     (a as i64).checked_mul(b as i64).map(|value| value as u64)
                 })
             };
-            return overflow.map_err(|()| super::arithmetic_overflow_error(function, op, ctx));
+            return overflow.map_err(|()| overflow_error(function, bigint(unsigned), "*", ctx));
         }
         (_, BinaryOp::Plus | BinaryOp::Minus, EvalType::Int) => {
             return add_or_subtract_int(function, op, ctx, result, buffer);
@@ -104,26 +110,13 @@ pub(super) fn eval(
         } else {
             (&*result, buffer)
         };
-        let left = vec_eval::value(left, i, domain, function.args[0].static_type());
-        let right = vec_eval::value(right, i, domain, function.args[1].static_type());
         let value = match function.pb_builtin.kernel {
-            Kernel::IntegerMod { unsigned } => {
-                let operand = |v: Datum, unsigned: bool| -> Result<Datum, EvalError> {
-                    let i = crate::arg_eval_type::eval_int(&v)?.unwrap();
-                    Ok(if unsigned {
-                        Datum::UInt(i as u64)
-                    } else {
-                        Datum::Int(i)
-                    })
-                };
-                function.eval_binary_values(
-                    op,
-                    operand(left, unsigned[0])?,
-                    operand(right, unsigned[1])?,
-                    ctx,
-                )?
+            Kernel::IntegerMod { unsigned } => mod_int(ctx, unsigned, left.get_int64(i), right.get_int64(i))?,
+            _ => {
+                let left = vec_eval::value(left, i, domain, None);
+                let right = vec_eval::value(right, i, domain, None);
+                eval_arithmetic(function, op, domain, ctx, &left, &right)?
             }
-            _ => function.eval_binary_values(op, left, right, ctx)?,
         };
         vec_eval::put(result, i, domain, &value)?;
     }
@@ -169,12 +162,9 @@ fn add_or_subtract_int(
     left: &Column,
 ) -> Result<(), EvalError> {
     // The result buffer holds the right argument in both Go signatures.
-    let [left_unsigned, right_unsigned] = [0, 1].map(|i| {
-        function.args[i]
-            .static_type()
-            .is_some_and(|field| field.is_unsigned())
-    });
-    let force_signed = op == BinaryOp::Minus && ctx.no_unsigned_subtraction();
+    let [left_unsigned, right_unsigned] = unsigned_args(function);
+    let signed = (op == BinaryOp::Minus && ctx.no_unsigned_subtraction())
+        || (!left_unsigned && !right_unsigned);
     let status = match (op, left_unsigned, right_unsigned) {
         (BinaryOp::Plus, false, false) => checked_int_rows(result, left, false, |b, a| {
             (a as i64).checked_add(b as i64).map(|value| value as u64)
@@ -187,10 +177,10 @@ fn add_or_subtract_int(
             checked_int_rows(result, left, false, |b, a| b.checked_add_signed(a as i64))
         }
         (BinaryOp::Minus, _, _) => checked_int_rows(result, left, false, |b, a| {
-            (!crate::ops::minus_overflows(
+            (!minus_overflow_check(
                 left_unsigned,
                 right_unsigned,
-                force_signed,
+                signed,
                 a as i64,
                 b as i64,
             ))
@@ -198,21 +188,8 @@ fn add_or_subtract_int(
         }),
         _ => unreachable!(),
     };
-    status.map_err(|()| {
-        let error = super::arithmetic_overflow_error(function, op, ctx);
-        if let EvalError::DataOutOfRange { expression, .. } = error {
-            EvalError::DataOutOfRange {
-                value: if (left_unsigned || right_unsigned) && !force_signed {
-                    "BIGINT UNSIGNED"
-                } else {
-                    "BIGINT"
-                },
-                expression,
-            }
-        } else {
-            error
-        }
-    })
+    let symbol = if op == BinaryOp::Plus { "+" } else { "-" };
+    status.map_err(|()| overflow_error(function, bigint(!signed), symbol, ctx))
 }
 
 fn real_arithmetic(
@@ -248,7 +225,12 @@ fn real_arithmetic(
         }
         Ok(())
     });
-    status.map_err(|()| super::real_arithmetic_overflow_error(function, op, ctx))
+    let symbol = match op {
+        BinaryOp::Plus => "+",
+        BinaryOp::Minus => "-",
+        _ => "*",
+    };
+    status.map_err(|()| overflow_error(function, "DOUBLE", symbol, ctx))
 }
 
 /// Go `MyDecimal.String()` of a decimal operand.

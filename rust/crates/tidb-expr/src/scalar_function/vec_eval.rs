@@ -243,6 +243,19 @@ pub(crate) fn eval_into(
             "signature has no vectorized implementation",
         ));
     }
+    if target == EvalType::Int && expression.static_type().is_some_and(FieldType::is_hybrid) {
+        // Go `Column.VecEvalInt` appends a hybrid column's rows, so the result
+        // grows to more room than the rows need; a projection charges it.
+        result.resize_int64(0, false);
+        for row in 0..input.num_rows() {
+            let value = super::eval_numeric_row(expression, ctx, input.get_row(row), target)?;
+            match crate::arg_eval_type::eval_int(&value)? {
+                Some(value) => result.append_int64(value),
+                None => result.append_null(),
+            }
+        }
+        return Ok(());
+    }
     eval_rows(expression, target, ctx, input, result)
 }
 

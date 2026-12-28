@@ -35,6 +35,15 @@
 
 use std::borrow::Cow;
 
+/// The collation an evaluation with no expression-level derivation behind it
+/// runs under: `utf8mb4_bin`, this tier's connection collation.
+///
+/// This is the answer for a hand-assembled function node. Every path that
+/// goes through the rewriter -- which is every table-backed query -- carries a
+/// real derived collation instead.
+pub(crate) const DERIVATION_FREE_COLLATION: tidb_charset::Collation =
+    tidb_charset::Collation::Utf8Mb4Bin;
+
 use crate::expr_collation::{
     get_bin_collation, is_bin_collation, is_unicode_collation, Coercibility, CollationInfo,
     ExprCollation, Repertoire,

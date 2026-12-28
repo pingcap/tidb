@@ -250,7 +250,7 @@ pub(crate) fn regexp_like(text: &str, pattern: &str, match_type: &str) -> Result
 /// malformed patterns are surfaced as `Unsupported`, matching TiDB's source
 /// runtime errors rather than allowing the regex crate's empty-pattern default.
 pub(crate) fn regexp_match(text: &str, pattern: &str) -> Result<bool, EvalError> {
-    regexp_match_with_collation(text, pattern, crate::ops::DERIVATION_FREE_COLLATION)
+    regexp_match_with_collation(text, pattern, crate::collation_derive::DERIVATION_FREE_COLLATION)
 }
 
 /// [`regexp_match`] under the collation the expression derivation aggregated

@@ -148,21 +148,6 @@ pub enum EvalError {
         /// The expression/function printed inside quotes.
         expression: String,
     },
-    /// A binary operation reached the evaluator with an operand pair that no
-    /// domain dispatch claims.
-    ///
-    /// This is deliberately an error rather than a panic. The catch-all it
-    /// replaces asserted that the dispatches above it were exhaustive, and
-    /// that assertion was FALSE TWICE in production paths -- once for
-    /// `Float32` (a `FLOAT` column compared with an integer) and once for
-    /// `Json` (`MIN` over a json column, TiDB issue 31640). Each time a
-    /// single user query aborted the whole process, killing every other
-    /// connection. A statement-level error is a far cheaper way to learn the
-    /// same fact.
-    ///
-    /// Both kinds are carried because the identity of the unhandled kind is
-    /// the entire diagnostic value; a fixed string names neither.
-    UnsupportedOperandPair(tidb_datatype::DatumKind, tidb_datatype::DatumKind),
     /// Go `types.VectorFloat32` returns a value-domain error for an invalid
     /// vector operation (for example unequal dimensions or an elementwise
     /// overflow). The text is the source operation's diagnostic, which SQL
@@ -176,8 +161,6 @@ pub enum EvalError {
     IntOverflow,
     /// A floating-point arithmetic result overflowed to infinity.
     FloatOverflow,
-    /// A fixed-point decimal operation exceeded MyDecimal's source buffer.
-    DecimalOverflow,
     /// A `NEXTVAL`/`LASTVAL`/`SETVAL` failed at runtime. Both cases carry the
     /// sequence's qualified name because both of TiDB's messages print it.
     Sequence(SequenceEvalError),

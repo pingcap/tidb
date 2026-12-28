@@ -12,7 +12,7 @@
 // limitations under the License.
 
 //! The five operator rules Go keys on the ARGUMENT EXPRESSION rather than on
-//! the evaluated value -- see `ops::operand`.
+//! the evaluated value.
 //!
 //! Each test below is a pair: the row Go answers one way, and the neighbouring
 //! row that would answer IDENTICALLY if the rule were replaced by a blanket

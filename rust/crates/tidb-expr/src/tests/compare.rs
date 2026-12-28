@@ -15,8 +15,7 @@
 //! Focused tests for translated `pkg/expression/builtin_compare.go` behavior.
 
 use super::{chunk_e, e};
-use crate::{apply_binary, Datum, Decimal};
-use tidb_ast::BinaryOp;
+use crate::{Datum, Decimal};
 
 #[test]
 fn compare_source_vector_promotes_real_and_decimal() {
@@ -26,7 +25,7 @@ fn compare_source_vector_promotes_real_and_decimal() {
     // boolean datum, rather than exposing either operand's numeric value.
     let decimal = Datum::new_decimal(Decimal::from_literal("123.123"));
     assert_eq!(
-        apply_binary(BinaryOp::Lt, Datum::Real(1.1), decimal),
+        super::builtin("lt", &[Datum::Real(1.1), decimal]),
         Ok(Datum::Int(1))
     );
 }

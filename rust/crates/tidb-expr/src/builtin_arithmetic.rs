@@ -19,9 +19,9 @@
 //!
 //! Go's classes pick a signature (Int/Real/Decimal) from the operands'
 //! numeric-context types and derive the result `FieldType` (type code,
-//! flen/decimal, unsigned flag). The value evaluation itself is carried by the
-//! shared Datum operator semantics (`ops.rs`), which dispatch on the operand
-//! kinds exactly as the per-signature builtins do.
+//! flen/decimal, unsigned flag). [`eval_arithmetic`] and the functions below
+//! it are the signatures' `eval*` methods over arguments read in the
+//! signature's domain.
 //!
 //! `newReturnFieldTypeForBaseBuiltinFunc`'s boolean flag is irrelevant because
 //! none of these six functions is boolean.
@@ -31,12 +31,16 @@ use crate::builtin::{
 };
 use crate::expression::Expression;
 use crate::wrap_cast::type_of;
+use crate::scalar_function::{string_with_ctx, ScalarFunction};
 use crate::EvalError;
+use tidb_ast::BinaryOp;
+use tidb_chunk::row::Row;
+use tidb_exprctx::context::Columns;
 use tidb_mysql::consts::{MaxDecimalWidth, MaxRealWidth};
 use tidb_proto::tipb::ScalarFuncSig;
 use tidb_datatype::{
-    Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags, 
-    UNSPECIFIED_LENGTH,
+    Datum, Decimal, DecimalCodecWarning, DecimalIntegerWarning, EvalType, FieldType, FieldTypeCode,
+    FieldTypeFlags, UNSPECIFIED_LENGTH, VectorFloat32,
 };
 use tidb_vardef::defaults::DEF_DIV_PRECISION_INCREMENT;
 
@@ -426,7 +430,7 @@ impl FunctionClass for ArithmeticPlusFunctionClass {
                 EvalType::VectorFloat32,
                 &[EvalType::VectorFloat32, EvalType::VectorFloat32],
             )
-            .map(|bf| bf.evaluated_by(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::plus_vector_float32)));
+            .map(|bf| bf.evaluated_by(crate::scalar_function::Kernel::Row(plus_vector_float32)));
         }
         let (lhs_eval_tp, rhs_eval_tp) =
             (numeric_context_result_type(&args[0]), numeric_context_result_type(&args[1]));
@@ -489,7 +493,7 @@ impl FunctionClass for ArithmeticMinusFunctionClass {
                 EvalType::VectorFloat32,
                 &[EvalType::VectorFloat32, EvalType::VectorFloat32],
             )
-            .map(|bf| bf.evaluated_by(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::minus_vector_float32)));
+            .map(|bf| bf.evaluated_by(crate::scalar_function::Kernel::Row(minus_vector_float32)));
         }
         let (lhs_eval_tp, rhs_eval_tp) =
             (numeric_context_result_type(&args[0]), numeric_context_result_type(&args[1]));
@@ -554,7 +558,7 @@ impl FunctionClass for ArithmeticMultiplyFunctionClass {
                 EvalType::VectorFloat32,
                 &[EvalType::VectorFloat32, EvalType::VectorFloat32],
             )
-            .map(|bf| bf.evaluated_by(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::multiply_vector_float32)));
+            .map(|bf| bf.evaluated_by(crate::scalar_function::Kernel::Row(multiply_vector_float32)));
         }
         // The types of the arguments as given, before their casts.
         let (lhs_unsigned, rhs_unsigned) =
@@ -748,6 +752,457 @@ impl FunctionClass for ArithmeticModFunctionClass {
         };
         Ok(bf)
     }
+}
+
+/// Go `types.ErrOverflow` for `(lhs symbol rhs)`, the arguments as
+/// `StringWithCtx(ctx, errors.RedactLogDisable)` prints them.
+pub(crate) fn overflow_error(
+    function: &ScalarFunction,
+    value: &'static str,
+    symbol: &str,
+    ctx: &dyn Columns,
+) -> EvalError {
+    let [lhs, rhs] = [0, 1].map(|i| string_with_ctx(&function.get_args()[i], ctx).unwrap_or_default());
+    EvalError::DataOutOfRange {
+        value,
+        expression: format!("({lhs} {symbol} {rhs})"),
+    }
+}
+
+/// The unsigned flags of the two arguments' types.
+pub(crate) fn unsigned_args(function: &ScalarFunction) -> [bool; 2] {
+    [0, 1].map(|i| has_unsigned_flag(&function.get_args()[i]))
+}
+
+/// The name of the BIGINT type an integer signature overflows.
+pub(crate) const fn bigint(unsigned: bool) -> &'static str {
+    if unsigned {
+        "BIGINT UNSIGNED"
+    } else {
+        "BIGINT"
+    }
+}
+
+/// Go `builtinArithmetic*Sig.eval*` once both arguments are read: `op` over
+/// two values of `domain`, neither NULL. DIV and MOD over integers and the
+/// integer multiplication have signatures of their own.
+pub(crate) fn eval_arithmetic(
+    function: &ScalarFunction,
+    op: BinaryOp,
+    domain: EvalType,
+    ctx: &dyn Columns,
+    lhs: &Datum,
+    rhs: &Datum,
+) -> Result<Datum, EvalError> {
+    use crate::arg_eval_type::{eval_int, eval_real};
+    match domain {
+        EvalType::Int => {
+            let [a, b] = [eval_int(lhs)?, eval_int(rhs)?].map(Option::unwrap_or_default);
+            match op {
+                BinaryOp::Plus => plus_int(function, ctx, a, b),
+                BinaryOp::Minus => minus_int(function, ctx, a, b),
+                BinaryOp::IntDiv => int_divide_int(function, ctx, a, b),
+                _ => Ok(Datum::UInt(crate::scalar_function::bit_operation(op, a as u64, b as u64))),
+            }
+        }
+        EvalType::Real => {
+            let [a, b] = [eval_real(lhs, ctx)?, eval_real(rhs, ctx)?].map(Option::unwrap_or_default);
+            match op {
+                BinaryOp::Plus => plus_real(function, ctx, a, b),
+                BinaryOp::Minus => minus_real(function, ctx, a, b),
+                BinaryOp::Mul => multiply_real(function, ctx, a, b),
+                BinaryOp::Div => divide_real(function, ctx, a, b),
+                BinaryOp::Mod => mod_real(ctx, a, b),
+                _ => Err(EvalError::Unsupported("real arithmetic signature")),
+            }
+        }
+        EvalType::Decimal => {
+            let (Datum::Decimal(a), Datum::Decimal(b)) = (lhs, rhs) else {
+                return Err(EvalError::Unsupported("un-cast types.ETDecimal argument"));
+            };
+            match op {
+                BinaryOp::Plus => plus_decimal(function, ctx, a, b),
+                BinaryOp::Minus => minus_decimal(function, ctx, a, b),
+                BinaryOp::Mul => multiply_decimal(function, ctx, a, b),
+                BinaryOp::Div => divide_decimal(function, ctx, a, b),
+                BinaryOp::IntDiv => int_divide_decimal(function, ctx, a, b),
+                BinaryOp::Mod => mod_decimal(ctx, a, b),
+                _ => Err(EvalError::Unsupported("decimal arithmetic signature")),
+            }
+        }
+        _ => Err(EvalError::Unsupported("arithmetic signature domain")),
+    }
+}
+
+/// Go `builtinArithmeticPlusIntSig`.
+fn plus_int(function: &ScalarFunction, ctx: &dyn Columns, a: i64, b: i64) -> Result<Datum, EvalError> {
+    let unsigned = unsigned_args(function);
+    match unsigned {
+        [false, false] => a.checked_add(b).map(Datum::Int),
+        [true, true] => (a as u64).checked_add(b as u64).map(Datum::UInt),
+        [true, false] => (a as u64).checked_add_signed(b).map(Datum::UInt),
+        [false, true] => (b as u64).checked_add_signed(a).map(Datum::UInt),
+    }
+    .ok_or_else(|| overflow_error(function, bigint(unsigned != [false, false]), "+", ctx))
+}
+
+/// Go `builtinArithmeticMinusIntSig`.
+fn minus_int(function: &ScalarFunction, ctx: &dyn Columns, a: i64, b: i64) -> Result<Datum, EvalError> {
+    let [lhs_unsigned, rhs_unsigned] = unsigned_args(function);
+    let signed = ctx.no_unsigned_subtraction() || (!lhs_unsigned && !rhs_unsigned);
+    if minus_overflow_check(lhs_unsigned, rhs_unsigned, signed, a, b) {
+        return Err(overflow_error(function, bigint(!signed), "-", ctx));
+    }
+    let difference = a.wrapping_sub(b);
+    Ok(if signed {
+        Datum::Int(difference)
+    } else {
+        Datum::UInt(difference as u64)
+    })
+}
+
+/// Go `builtinArithmeticMinusIntSig.overflowCheck`.
+pub(crate) fn minus_overflow_check(
+    lhs_unsigned: bool,
+    rhs_unsigned: bool,
+    signed: bool,
+    a: i64,
+    b: i64,
+) -> bool {
+    let res = a.wrapping_sub(b);
+    let (ua, ub) = (a as u64, b as u64);
+    let mut res_unsigned = false;
+    if lhs_unsigned {
+        if rhs_unsigned {
+            if ua < ub {
+                if res >= 0 {
+                    return true;
+                }
+            } else {
+                res_unsigned = true;
+            }
+        } else if b >= 0 {
+            if ua > ub {
+                res_unsigned = true;
+            }
+        } else if ua > u64::MAX - b.unsigned_abs() {
+            // Go `testIfSumOverflowsUll(ua, uint64(-b))`.
+            return true;
+        } else {
+            res_unsigned = true;
+        }
+    } else if rhs_unsigned {
+        // Go `uint64(a - math.MinInt64) < ub`.
+        if (a.wrapping_sub(i64::MIN) as u64) < ub {
+            return true;
+        }
+    } else if a > 0 && b < 0 {
+        res_unsigned = true;
+    } else if a < 0 && b > 0 && res >= 0 {
+        return true;
+    }
+    (!signed && !res_unsigned && res < 0)
+        || (signed && res_unsigned && (res as u64) > i64::MAX as u64)
+}
+
+/// Go `builtinArithmeticMultiplyIntSig`, and
+/// `builtinArithmeticMultiplyIntUnsignedSig` when `unsigned`.
+pub(crate) fn multiply_int(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    unsigned: bool,
+    a: i64,
+    b: i64,
+) -> Result<Datum, EvalError> {
+    if unsigned {
+        (a as u64).checked_mul(b as u64).map(Datum::UInt)
+    } else {
+        a.checked_mul(b).map(Datum::Int)
+    }
+    .ok_or_else(|| overflow_error(function, bigint(unsigned), "*", ctx))
+}
+
+/// Go `builtinArithmeticIntDivideIntSig`. `types.DivInt64`, `DivUintWithInt`
+/// and `DivIntWithUint` name the two values in their overflow error.
+fn int_divide_int(function: &ScalarFunction, ctx: &dyn Columns, a: i64, b: i64) -> Result<Datum, EvalError> {
+    use tidb_datatype::{div_int64, div_int_with_uint, div_uint_with_int};
+    if b == 0 {
+        crate::expression_errors::handle_division_by_zero(ctx)?;
+        return Ok(Datum::Null);
+    }
+    let unsigned = unsigned_args(function);
+    match unsigned {
+        [true, true] => Ok(Datum::UInt(a as u64 / b as u64)),
+        [true, false] => div_uint_with_int(a as u64, b).map(Datum::UInt),
+        [false, true] => div_int_with_uint(a, b as u64).map(Datum::UInt),
+        [false, false] => div_int64(a, b).map(Datum::Int),
+    }
+    .map_err(|_| {
+        let text = |value: i64, unsigned| if unsigned { (value as u64).to_string() } else { value.to_string() };
+        EvalError::DataOutOfRange {
+            value: bigint(unsigned != [false, false]),
+            expression: format!("({}, {})", text(a, unsigned[0]), text(b, unsigned[1])),
+        }
+    })
+}
+
+/// Go `builtinArithmeticModIntUnsignedUnsignedSig`, `…UnsignedSignedSig`,
+/// `…SignedUnsignedSig` and `…SignedSignedSig`, by the signs of the arguments.
+/// The remainder has the dividend's sign.
+pub(crate) fn mod_int(ctx: &dyn Columns, unsigned: [bool; 2], a: i64, b: i64) -> Result<Datum, EvalError> {
+    if b == 0 {
+        crate::expression_errors::handle_division_by_zero(ctx)?;
+        return Ok(Datum::Null);
+    }
+    Ok(match unsigned {
+        [true, true] => Datum::UInt(a as u64 % b as u64),
+        [true, false] => Datum::UInt(a as u64 % b.unsigned_abs()),
+        [false, true] => {
+            let remainder = (a.unsigned_abs() % b as u64) as i64;
+            Datum::Int(if a < 0 { remainder.wrapping_neg() } else { remainder })
+        }
+        [false, false] => Datum::Int(a.wrapping_rem(b)),
+    })
+}
+
+/// Go `builtinArithmeticPlusRealSig`.
+fn plus_real(function: &ScalarFunction, ctx: &dyn Columns, a: f64, b: f64) -> Result<Datum, EvalError> {
+    let sum = a + b;
+    if !sum.is_finite() {
+        return Err(overflow_error(function, "DOUBLE", "+", ctx));
+    }
+    Ok(Datum::Real(sum))
+}
+
+/// Go `builtinArithmeticMinusRealSig`.
+fn minus_real(function: &ScalarFunction, ctx: &dyn Columns, a: f64, b: f64) -> Result<Datum, EvalError> {
+    let difference = a - b;
+    if !difference.is_finite() {
+        return Err(overflow_error(function, "DOUBLE", "-", ctx));
+    }
+    Ok(Datum::Real(difference))
+}
+
+/// Go `builtinArithmeticMultiplyRealSig`.
+fn multiply_real(function: &ScalarFunction, ctx: &dyn Columns, a: f64, b: f64) -> Result<Datum, EvalError> {
+    let product = a * b;
+    if product.is_infinite() {
+        return Err(overflow_error(function, "DOUBLE", "*", ctx));
+    }
+    Ok(Datum::Real(product))
+}
+
+/// Go `builtinArithmeticDivideRealSig`.
+fn divide_real(function: &ScalarFunction, ctx: &dyn Columns, a: f64, b: f64) -> Result<Datum, EvalError> {
+    if b == 0.0 {
+        crate::expression_errors::handle_division_by_zero(ctx)?;
+        return Ok(Datum::Null);
+    }
+    let quotient = a / b;
+    if quotient.is_infinite() {
+        return Err(overflow_error(function, "DOUBLE", "/", ctx));
+    }
+    Ok(Datum::Real(quotient))
+}
+
+/// Go `builtinArithmeticModRealSig`.
+fn mod_real(ctx: &dyn Columns, a: f64, b: f64) -> Result<Datum, EvalError> {
+    if b == 0.0 {
+        crate::expression_errors::handle_division_by_zero(ctx)?;
+        return Ok(Datum::Null);
+    }
+    Ok(Datum::Real(a % b))
+}
+
+/// The value of a decimal `+` or `-`, or its error.
+fn decimal_sum(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    symbol: &str,
+    (value, warning): (Decimal, Option<DecimalCodecWarning>),
+) -> Result<Datum, EvalError> {
+    match warning {
+        None => Ok(Datum::Decimal(value)),
+        Some(DecimalCodecWarning::Overflow) => Err(overflow_error(function, "DECIMAL", symbol, ctx)),
+        Some(DecimalCodecWarning::Truncated) => {
+            Err(crate::constant::constant_decimal_error(tidb_datatype::DecimalError::Truncated))
+        }
+    }
+}
+
+/// Go `builtinArithmeticPlusDecimalSig`.
+fn plus_decimal(function: &ScalarFunction, ctx: &dyn Columns, a: &Decimal, b: &Decimal) -> Result<Datum, EvalError> {
+    decimal_sum(function, ctx, "+", a.add_mysql(b))
+}
+
+/// Go `builtinArithmeticMinusDecimalSig`.
+fn minus_decimal(function: &ScalarFunction, ctx: &dyn Columns, a: &Decimal, b: &Decimal) -> Result<Datum, EvalError> {
+    decimal_sum(function, ctx, "-", a.sub_mysql(b))
+}
+
+/// Go `builtinArithmeticMultiplyDecimalSig`, which ignores `ErrTruncated`.
+fn multiply_decimal(function: &ScalarFunction, ctx: &dyn Columns, a: &Decimal, b: &Decimal) -> Result<Datum, EvalError> {
+    let (product, warning) = a.mul_mysql(b);
+    if warning == Some(DecimalCodecWarning::Overflow) {
+        return Err(overflow_error(function, "DECIMAL", "*", ctx));
+    }
+    Ok(Datum::Decimal(product))
+}
+
+/// Go `builtinArithmeticDivideDecimalSig`.
+fn divide_decimal(function: &ScalarFunction, ctx: &dyn Columns, a: &Decimal, b: &Decimal) -> Result<Datum, EvalError> {
+    if b.is_zero() {
+        crate::expression_errors::handle_division_by_zero(ctx)?;
+        return Ok(Datum::Null);
+    }
+    let overflow = || overflow_error(function, "DECIMAL", "/", ctx);
+    let scale = a.scale() + effective_div_precision_increment(ctx.div_precision_increment());
+    let (quotient, warning) = a.true_div_with_warning(b, scale).ok_or_else(overflow)?;
+    let (precision, fraction) = quotient.precision_and_frac();
+    match warning {
+        Some(DecimalCodecWarning::Truncated) => handle_decimal_truncate(ctx, &quotient)?,
+        // Go's nine-word buffer holds an integer part of 81 digits.
+        Some(DecimalCodecWarning::Overflow) => return Err(overflow()),
+        None if precision - fraction > 81 => return Err(overflow()),
+        None => {
+            let decimal = function.get_static_type().map_or(UNSPECIFIED_LENGTH, FieldType::decimal);
+            if i64::from(fraction) < decimal {
+                return Ok(Datum::Decimal(quotient.round_to_scale(decimal as i32)));
+            }
+        }
+    }
+    Ok(Datum::Decimal(quotient))
+}
+
+/// `HandleTruncate(errTruncatedWrongValue("DECIMAL", quotient))`.
+fn handle_decimal_truncate(ctx: &dyn Columns, quotient: &Decimal) -> Result<(), EvalError> {
+    ctx.handle_truncate_error(
+        crate::expression_errors::ERR_TRUNCATED_WRONG_VALUE
+            .generate(tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", quotient)),
+    )
+}
+
+/// Go `builtinArithmeticIntDivideDecimalSig`: `types.DecimalDiv`, whose
+/// warning precedes any integer error, then `ToUint` when either argument is
+/// unsigned, else `ToInt`.
+fn int_divide_decimal(function: &ScalarFunction, ctx: &dyn Columns, a: &Decimal, b: &Decimal) -> Result<Datum, EvalError> {
+    if b.is_zero() {
+        crate::expression_errors::handle_division_by_zero(ctx)?;
+        return Ok(Datum::Null);
+    }
+    let unsigned = unsigned_args(function) != [false, false];
+    let overflow = || overflow_error(function, bigint(unsigned), "DIV", ctx);
+    let increment = effective_div_precision_increment(ctx.div_precision_increment());
+    // With matching scales <= 3 and i128 coefficients, the quotient has at
+    // most 39 integer digits (five words). Go's division increment <= 30
+    // needs at most four fraction words here, so DecimalDiv cannot truncate
+    // or overflow its nine-word buffer. ToInt/ToUint therefore equal exact
+    // coefficient division truncated toward zero, including (-1, 0] -> 0.
+    if a.storage_scale() <= 3 && a.storage_scale() == b.storage_scale() && increment <= 30 {
+        if let (Some((left, _)), Some((right, _))) = (a.coefficient_i128(), b.coefficient_i128()) {
+            return left
+                .checked_div(right)
+                .and_then(|quotient| {
+                    if unsigned {
+                        u64::try_from(quotient).ok().map(Datum::UInt)
+                    } else {
+                        i64::try_from(quotient).ok().map(Datum::Int)
+                    }
+                })
+                .ok_or_else(overflow);
+        }
+    }
+    let (mut quotient, warning) = a
+        .div_mysql_with_warning(b, increment)
+        .expect("nonzero decimal divisor was checked");
+    if warning == Some(DecimalCodecWarning::Truncated) {
+        // MyDecimal.String cannot pad resultFrac beyond the remaining nine-word
+        // buffer after DecimalDiv truncated its fractional storage.
+        let (precision, fraction) = quotient.precision_and_frac();
+        let integer_words = (precision - fraction + 8) / 9;
+        quotient = quotient.truncate_to_scale(((9 - integer_words).max(0) * 9).min(quotient.scale() as i32));
+    }
+    if warning.is_some() {
+        handle_decimal_truncate(ctx, &quotient)?;
+    }
+    if unsigned {
+        match quotient.to_u64_trunc() {
+            // A quotient in (-1, 0] is 0 instead of the error.
+            (_, Some(DecimalIntegerWarning::Overflow))
+                if quotient.to_i64_trunc() == (0, Some(DecimalIntegerWarning::Truncated)) =>
+            {
+                Ok(Datum::UInt(0))
+            }
+            (_, Some(DecimalIntegerWarning::Overflow)) => Err(overflow()),
+            (value, _) => Ok(Datum::UInt(value)),
+        }
+    } else {
+        match quotient.to_i64_trunc() {
+            (_, Some(DecimalIntegerWarning::Overflow)) => Err(overflow()),
+            (value, _) => Ok(Datum::Int(value)),
+        }
+    }
+}
+
+/// Go `builtinArithmeticModDecimalSig`.
+fn mod_decimal(ctx: &dyn Columns, a: &Decimal, b: &Decimal) -> Result<Datum, EvalError> {
+    if let Some(remainder) = a.rem_mysql(b) {
+        return Ok(Datum::Decimal(remainder));
+    }
+    crate::expression_errors::handle_division_by_zero(ctx)?;
+    Ok(Datum::Null)
+}
+
+/// TiDB preserves a declared decimal division result scale when the session
+/// value is zero: `SET div_precision_increment = 0; SELECT 8 / 7` still
+/// renders `1.1429`, while values 1 through 30 use their exact increment.
+/// This comes from the source divide builtin's result-type construction plus
+/// its runtime `DecimalDiv` call (`builtin_arithmetic.go:745,810`), not from
+/// treating the stored TypeUnsigned value as anything other than zero.
+const fn effective_div_precision_increment(raw: u32) -> u32 {
+    if raw == 0 {
+        4
+    } else {
+        raw
+    }
+}
+
+/// Both vector arguments, or `None` when either is NULL.
+fn vector_args(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Option<[VectorFloat32; 2]>, EvalError> {
+    let [lhs, rhs] = function.get_args() else {
+        return Err(EvalError::Unsupported("vector arithmetic arity"));
+    };
+    match (lhs.eval_arg(ctx, row)?, rhs.eval_arg(ctx, row)?) {
+        (Datum::Null, _) | (_, Datum::Null) => Ok(None),
+        (Datum::VectorFloat32(a), Datum::VectorFloat32(b)) => Ok(Some([a, b])),
+        _ => Err(EvalError::Unsupported("un-cast types.ETVectorFloat32 argument")),
+    }
+}
+
+/// A vector signature's result.
+fn vector_result<E: std::fmt::Display>(result: Result<VectorFloat32, E>) -> Result<Datum, EvalError> {
+    result
+        .map(Datum::new_vector_float32)
+        .map_err(|error| EvalError::Vector(error.to_string()))
+}
+
+/// Go `builtinArithmeticPlusVectorFloat32Sig`.
+fn plus_vector_float32(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+    vector_args(function, ctx, row)?.map_or(Ok(Datum::Null), |[a, b]| vector_result(a.add(&b)))
+}
+
+/// Go `builtinArithmeticMinusVectorFloat32Sig`.
+fn minus_vector_float32(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+    vector_args(function, ctx, row)?.map_or(Ok(Datum::Null), |[a, b]| vector_result(a.sub(&b)))
+}
+
+/// Go `builtinArithmeticMultiplyVectorFloat32Sig`.
+fn multiply_vector_float32(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+    vector_args(function, ctx, row)?.map_or(Ok(Datum::Null), |[a, b]| vector_result(a.mul(&b)))
 }
 
 #[cfg(test)]

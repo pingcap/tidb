@@ -32,7 +32,6 @@ pub mod expression_errors;
 pub mod explain;
 pub mod wrap_cast;
 mod arg_eval_type;
-mod binary_literal;
 mod build;
 pub mod builtin;
 pub mod builtin_arithmetic;
@@ -110,7 +109,6 @@ pub use new_function::{
     new_function_try_fold, new_function_with_init, scalar_funcs_2_exprs, type_infer_for_null,
     ScalarFunctionCallBack,
 };
-mod ops;
 pub mod distsql_builtin;
 mod regexp;
 pub mod column_resolver;
@@ -147,10 +145,6 @@ use tidb_mathutil::MysqlRng;
 
 use tidb_ast::Expr;
 
-
-use ops::{
-    effective_div_precision_increment, eval_binary, eval_unary,
-};
 
 /// Evaluates a constant expression, or returns why it is out of scope.
 pub fn eval(expr: &Expr) -> Result<Datum, EvalError> {
@@ -358,72 +352,6 @@ pub fn eval_expression_once(
     let mut dual = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
     dual.set_num_virtual_rows(1);
     expression.eval_datum(ctx, dual.get_row(0))
-}
-
-/// Applies a binary operator to already-evaluated operands. Exposed so callers
-/// that intercept some sub-expressions (e.g. aggregates during grouping) can
-/// still reuse the operator semantics.
-pub fn apply_binary(op: tidb_ast::BinaryOp, l: Datum, r: Datum) -> Result<Datum, EvalError> {
-    eval_binary(op, l, r)
-}
-
-/// Applies TiDB's byte-preserving `CONCAT` coercion to already-evaluated
-/// values without round-tripping them through literal AST nodes.
-pub fn concat_values(values: &[Datum]) -> Result<Datum, EvalError> {
-    string_fn::concat(values)
-}
-
-/// Applies a unary operator to an already-evaluated operand.
-pub fn apply_unary(
-    op: tidb_ast::UnaryOp,
-    v: Datum,
-    ctx: &dyn tidb_exprctx::context::Columns,
-) -> Result<Datum, EvalError> {
-    eval_unary(op, v, ops::Operand::Literal, ctx)
-}
-
-/// `AVG`'s `SUM / COUNT`, exposed so `tidb-exec` can compute it without
-/// reimplementing decimal division: an `Int` sum promotes to decimal (scale
-/// 0, MySQL's implicit rule, same as every other decimal op); the result
-/// scale grows by MySQL's `div_precision_increment` past the sum's own scale,
-/// and is ROUNDED to that scale (ties away from zero) via true division — unlike `DIV`/`MOD`,
-/// which truncate exactly and need no such growth. A `Float` sum instead
-/// divides via plain native `f64` division — MySQL's `div_precision_increment`
-/// scale growth is a `DECIMAL`-specific rule that doesn't apply to `AVG`
-/// over a real `FLOAT`/`DOUBLE` column (confirmed via `gorun`: `AVG` there
-/// is exactly `sum / count`, not assumed to match the `Decimal` rule).
-/// `count` must be positive (an empty group is the caller's job to turn
-/// into `NULL` before calling this, same as `SUM`).
-pub fn avg_of(sum: Datum, count: i64) -> Result<Datum, EvalError> {
-    avg_of_with_div_precision(sum, count, 4)
-}
-
-/// The session-aware form of [`avg_of`]. `AVG` uses the same
-/// `div_precision_increment` as scalar `/`, so callers with a SQL session
-/// must pass its current value explicitly.
-pub fn avg_of_with_div_precision(
-    sum: Datum,
-    count: i64,
-    div_precision_increment: u32,
-) -> Result<Datum, EvalError> {
-    let d = match sum {
-        Datum::Real(f) => return Ok(Datum::Real(f / count as f64)),
-        Datum::Float32(f) => return Ok(Datum::Float32(f / count as f64)),
-        Datum::Decimal(d) => d,
-        Datum::Int(i) => Decimal::from_int(i),
-        Datum::UInt(i) => Decimal::from_uint(i),
-        Datum::String(_) | Datum::Bytes(_) | Datum::Null | Datum::MinNotNull | Datum::MaxValue => {
-            return Err(EvalError::Unsupported("AVG of non-numeric"));
-        }
-        other => {
-            other
-                .to_decimal()
-                .map_err(|_| EvalError::Unsupported("AVG of non-numeric"))?
-                .value
-        }
-    };
-    let target_scale = d.scale() + effective_div_precision_increment(div_precision_increment);
-    Ok(Datum::Decimal(d.div_round(count, target_scale)))
 }
 
 /// Fits a value into a `DECIMAL(precision, scale)` column for storage:

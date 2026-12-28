@@ -79,6 +79,9 @@ Rules for performance work:
 - When a version 2 hash join cannot read a spilled build partition back,
   `startProbeJoinWorkers` drops the error and the join ends without that partition's rows.
   Rust fails the statement.
+- `GREATEST(d, e)` with an impossible date in `d` (stored under `ALLOW_INVALID_DATES`) and
+  NULL in `e` fails with 1292: `vecEvalTime` converts the row's left-over value too. Rust
+  answers NULL, as Go does with `tidb_enable_vectorized_expression = 0`.
 
 ## Not ported yet
 

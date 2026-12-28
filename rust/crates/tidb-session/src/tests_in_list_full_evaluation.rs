@@ -31,10 +31,8 @@
 //! # Why the count is the semantics, not a diagnostics nit
 //!
 //! Short-circuiting an `IN` probe on the first match is only equivalent to
-//! evaluating the rest if evaluating the rest has no observable effect. In
-//! this tier the string-versus-number coercion lives INSIDE the element
-//! comparison (`tidb_expr::ops::eval_binary_full`), so a skipped comparison
-//! skips its coercion, and a coercion is observable twice over: it appends a
+//! evaluating the rest if evaluating the rest has no observable effect. A
+//! list item's cast is observable twice over: it appends a
 //! warning, and it can fail. A skipped failure is the serious one -- the
 //! statement returns rows where it should have raised.
 //!
@@ -83,20 +81,6 @@
 //! probe would interleave them. So the four are not the scalar `evalInt`
 //! being run twice; they are one vectorized call over a two-row batch with a
 //! two-element list, and the scalar path's `return 1` never entered into it.
-//!
-//! # What else the same shortcut swallowed
-//!
-//! The warning is where this became visible, not the extent of it. The
-//! comparison this tier skipped is `tidb_expr::ops::eval_binary_full`, which
-//! can also return `EvalError::UnsupportedOperandPair` (a `Raw` or
-//! `VectorFloat32` operand, `ops.rs`:273) and
-//! `EvalError::Unsupported` (a JSON operand under a non-comparison operator,
-//! :228; a string operand no numeric rule claims, :367) -- statement ERRORS,
-//! not warnings. A list item that raised one of those after an earlier item
-//! matched used to be skipped entirely, so a statement that must fail
-//! returned rows instead. Go returns that error from the vectorized loop
-//! (`if err := args[j].VecEvalReal(...); err != nil { return err }`) for the
-//! whole batch, matched rows included.
 
 use super::Session;
 use crate::tests_support::row_text;

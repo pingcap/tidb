@@ -23,6 +23,9 @@ use crate::builtin_ext::GlCmpStringMode;
 use crate::constant::Constant;
 use tidb_exprctx::context::{Columns, EvalError};
 use crate::expression::Expression;
+use crate::scalar_function::ScalarFunction;
+use std::cmp::Ordering;
+use tidb_ast::BinaryOp;
 use tidb_datatype::{CollationCollator as _, Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags};
 
 /// The result `FieldType` Go's `compareFunctionClass.getFunction` derives, for
@@ -104,7 +107,7 @@ fn compare_int_with_constant(
     ctx: &dyn Columns,
     int_datum: &Datum,
     original: &Datum,
-) -> Result<std::cmp::Ordering, ()> {
+) -> Result<Ordering, ()> {
     note_string_truncation(ctx, original)?;
     int_datum
         .compare(original, tidb_charset::Collation::Binary)
@@ -140,7 +143,7 @@ fn refine_compared_constant(
     if exceptional {
         return Some((integer, true));
     }
-    if compare_int_with_constant(ctx, &integer.value, &con.value).ok()? == std::cmp::Ordering::Equal
+    if compare_int_with_constant(ctx, &integer.value, &con.value).ok()? == Ordering::Equal
     {
         return Some((integer, false));
     }
@@ -2192,6 +2195,145 @@ impl crate::builtin::FunctionClass for CompareFunctionClass {
     }
 }
 
+/// Go `resOfLT`, `resOfLE`, `resOfGT`, `resOfGE`, `resOfEQ` and `resOfNE`.
+/// `<=>` is an equality: the comparers order two NULLs equal.
+#[inline]
+pub(crate) fn res_of(op: BinaryOp, order: Ordering) -> bool {
+    match op {
+        BinaryOp::Lt => order.is_lt(),
+        BinaryOp::Le => order.is_le(),
+        BinaryOp::Gt => order.is_gt(),
+        BinaryOp::Ge => order.is_ge(),
+        BinaryOp::Eq | BinaryOp::NullEq => order.is_eq(),
+        BinaryOp::Ne => order.is_ne(),
+        _ => unreachable!("{op:?} is not a comparison"),
+    }
+}
+
+/// Go `builtin{LT,LE,GT,GE,EQ,NE,NullEQ}*Sig.evalInt`: the arguments compared
+/// by the comparer of `domain`. A NULL argument makes every comparison but
+/// `<=>` NULL.
+pub(crate) fn eval_comparison(
+    function: &ScalarFunction,
+    op: BinaryOp,
+    domain: EvalType,
+    ctx: &dyn Columns,
+    row: tidb_chunk::row::Row<'_>,
+) -> Result<Datum, EvalError> {
+    let [lhs, rhs] = function.get_args() else {
+        return Err(EvalError::Unsupported("comparison arity"));
+    };
+    let compare = CompareFunc::of(domain, function.derived_collation());
+    let (order, is_null) = compare.compare(ctx, lhs, rhs, row, row)?;
+    if is_null && op != BinaryOp::NullEq {
+        return Ok(Datum::Null);
+    }
+    Ok(Datum::Int(i64::from(res_of(op, order))))
+}
+
+/// Go `builtinGreatest*Sig.eval*`, where `want` is `Greater`, and
+/// `builtinLeast*Sig.eval*`, where it is `Less`, over the values of arguments
+/// cast to the signature's domain: the first one that no later one beats. The
+/// `…CmpStringAsTimeSig`s compare each argument's text as a time and answer
+/// that text.
+pub(crate) fn extremum(
+    function: &ScalarFunction,
+    want: Ordering,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    use crate::arg_eval_type::{eval_int, eval_string};
+    use tidb_proto::tipb::ScalarFuncSig as Sig;
+    if values.iter().any(Datum::is_null) {
+        return Ok(Datum::Null);
+    }
+    let sig = function.pb_code();
+    let cmp_as_date = matches!(sig, Sig::GreatestCmpStringAsDate | Sig::LeastCmpStringAsDate);
+    let cmp_as_time =
+        cmp_as_date || matches!(sig, Sig::GreatestCmpStringAsTime | Sig::LeastCmpStringAsTime);
+    let domain = function.get_static_type().expect("extremum type").eval_type();
+    let collation = if cmp_as_time {
+        tidb_charset::Collation::Binary
+    } else {
+        function.derived_collation()
+    };
+    let read = |value: &Datum| -> Result<Datum, EvalError> {
+        match domain {
+            EvalType::Int => Ok(Datum::Int(eval_int(value)?.unwrap_or_default())),
+            EvalType::String => {
+                let mut text = eval_string(value)?.unwrap_or_default();
+                if cmp_as_time {
+                    text = crate::builtin_ext::time_conversion_for_gl(cmp_as_date, text, ctx)?;
+                }
+                Ok(Datum::new_string_datum(text))
+            }
+            _ => Ok(value.clone()),
+        }
+    };
+    let mut best = read(&values[0])?;
+    for value in &values[1..] {
+        let value = read(value)?;
+        if crate::compare_datums_with_collation(&value, &best, collation)? == want {
+            best = value;
+        }
+    }
+    if let Datum::Time(time) = best {
+        return match convert_extremum_time(sig, time, ctx) {
+            Ok(time) => Ok(Datum::Time(time)),
+            Err(message) => {
+                crate::cast::handle_invalid_time_error(
+                    ctx,
+                    tidb_errno::errcode::ErrTruncatedWrongValue,
+                    &message,
+                )?;
+                Ok(Datum::Null)
+            }
+        };
+    }
+    Ok(best)
+}
+
+/// Go `res.Convert(tc, getAccurateTimeTypeForGLRet(b.cmpAsDate))`: the answer
+/// of `builtin{Greatest,Least}TimeSig` as a DATE or a DATETIME, or the text of
+/// the error for a date that the statement's modes refuse.
+pub(crate) fn convert_extremum_time(
+    sig: tidb_proto::tipb::ScalarFuncSig,
+    time: tidb_datatype::Time,
+    ctx: &dyn Columns,
+) -> Result<tidb_datatype::Time, String> {
+    let kind = extremum_time_kind(sig);
+    let flags = ctx.type_flags();
+    time.convert_kind(
+        kind,
+        flags.ignore_zero_in_date_err(),
+        flags.ignore_invalid_date_err(),
+        &ctx.time_zone(),
+    )
+    .map(|(time, _)| time)
+    .map_err(|_| {
+        let core = time.core_time();
+        let (year, month, day) = (core.year(), core.month(), core.day());
+        // Go `checkDateType` pads the date it refuses for a zero month or day.
+        let zero_in_date = !flags.ignore_zero_in_date_err() && (month == 0 || day == 0);
+        let shown = if zero_in_date {
+            format!("{year:04}-{month:02}-{day:02}")
+        } else {
+            format!("{year}-{month}-{day}")
+        };
+        tidb_datatype::types_errors::wrong_value_text("datetime", shown)
+    })
+}
+
+/// Go `builtin{Greatest,Least}TimeSig.cmpAsDate`: the kind of the result.
+fn extremum_time_kind(sig: tidb_proto::tipb::ScalarFuncSig) -> tidb_datatype::TimeType {
+    use tidb_proto::tipb::ScalarFuncSig as Sig;
+    if matches!(sig, Sig::GreatestDate | Sig::LeastDate) {
+        tidb_datatype::TimeType::Date
+    } else {
+        tidb_datatype::TimeType::DateTime
+    }
+}
+
 /// Go `expression.CompareFunc`, by the comparer [`get_cmp_function`] picks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompareFunc {
@@ -2226,31 +2368,72 @@ impl CompareFunc {
         rhs_arg: &Expression,
         lhs_row: tidb_chunk::row::Row<'_>,
         rhs_row: tidb_chunk::row::Row<'_>,
-    ) -> Result<(std::cmp::Ordering, bool), EvalError> {
+    ) -> Result<(Ordering, bool), EvalError> {
         if let (Expression::Column(lhs), Expression::Column(rhs)) = (lhs_arg, rhs_arg) {
             if let Some(result) = self.compare_columns(lhs, rhs, lhs_row, rhs_row) {
                 return Ok(result);
             }
         }
-        let lhs = lhs_arg.eval(ctx, lhs_row)?;
-        let rhs = rhs_arg.eval(ctx, rhs_row)?;
+        let domain = self.eval_type();
+        let lhs = crate::scalar_function::eval_numeric_row(lhs_arg, ctx, lhs_row, domain)?;
+        let rhs = crate::scalar_function::eval_numeric_row(rhs_arg, ctx, rhs_row, domain)?;
         if lhs.is_null() || rhs.is_null() {
             return Ok((rhs.is_null().cmp(&lhs.is_null()), true));
         }
-        let order = match self {
-            Self::String(collation) => match (lhs.as_raw_bytes(), rhs.as_raw_bytes()) {
-                (Some(lhs), Some(rhs)) => collation.compare(lhs, rhs),
-                // Go `EvalString` reads a hybrid value as its name.
-                _ => {
-                    let bytes = |value: &Datum| {
-                        value.sql_bytes().map_err(|_| EvalError::Unsupported("a compared value has no string form"))
-                    };
-                    collation.compare(&bytes(&lhs)?, &bytes(&rhs)?)
-                }
-            },
-            _ => crate::compare_datums_with_collation(&lhs, &rhs, tidb_charset::Collation::Binary)?,
-        };
-        Ok((order, false))
+        Ok((self.compare_values(lhs_arg, rhs_arg, &lhs, &rhs)?, false))
+    }
+
+    /// The comparer of `domain`, a string one under `collation`.
+    pub(crate) fn of(domain: EvalType, collation: tidb_charset::Collation) -> Self {
+        match domain {
+            EvalType::Int => Self::Int,
+            EvalType::Real => Self::Real,
+            EvalType::Decimal => Self::Decimal,
+            EvalType::String => Self::String(collation),
+            EvalType::Duration => Self::Duration,
+            EvalType::Datetime | EvalType::Timestamp => Self::Time,
+            EvalType::Json => Self::Json,
+            EvalType::VectorFloat32 => Self::VectorFloat32,
+        }
+    }
+
+    /// The type the comparer reads its arguments in.
+    const fn eval_type(self) -> EvalType {
+        match self {
+            Self::Int => EvalType::Int,
+            Self::Real => EvalType::Real,
+            Self::Decimal => EvalType::Decimal,
+            Self::String(_) => EvalType::String,
+            Self::Duration => EvalType::Duration,
+            Self::Time => EvalType::Datetime,
+            Self::Json => EvalType::Json,
+            Self::VectorFloat32 => EvalType::VectorFloat32,
+        }
+    }
+
+    /// The order of the values of two arguments, read in the comparer's
+    /// domain, neither NULL.
+    pub(crate) fn compare_values(
+        self,
+        lhs_arg: &Expression,
+        rhs_arg: &Expression,
+        lhs: &Datum,
+        rhs: &Datum,
+    ) -> Result<Ordering, EvalError> {
+        use crate::arg_eval_type::{eval_int, eval_string_bytes};
+        match self {
+            Self::Int => Ok(tidb_datatype::int_ordering(
+                eval_int(lhs)?.unwrap_or_default(),
+                crate::wrap_cast::type_of(lhs_arg).is_unsigned(),
+                eval_int(rhs)?.unwrap_or_default(),
+                crate::wrap_cast::type_of(rhs_arg).is_unsigned(),
+            )),
+            Self::String(collation) => Ok(collation.compare(
+                eval_string_bytes(lhs)?.unwrap_or_default(),
+                eval_string_bytes(rhs)?.unwrap_or_default(),
+            )),
+            _ => crate::compare_datums_with_collation(lhs, rhs, tidb_charset::Collation::Binary),
+        }
     }
 
     /// Integer and string columns, compared in place.
@@ -2260,7 +2443,7 @@ impl CompareFunc {
         rhs: &crate::column::Column,
         lhs_row: tidb_chunk::row::Row<'_>,
         rhs_row: tidb_chunk::row::Row<'_>,
-    ) -> Option<(std::cmp::Ordering, bool)> {
+    ) -> Option<(Ordering, bool)> {
         let (lhs_type, rhs_type) = (lhs.ret_type.as_deref()?, rhs.ret_type.as_deref()?);
         let (lhs, rhs) = (usize::try_from(lhs.index).ok()?, usize::try_from(rhs.index).ok()?);
         let var_string = |code| {
@@ -2316,25 +2499,17 @@ pub fn get_cmp_function(lhs: &Expression, rhs: &Expression) -> CompareFunc {
         is_constant: matches!(expr, Expression::Constant(_)),
         is_column: matches!(expr, Expression::Column(_)),
     };
-    match get_accurate_cmp_type(operand(lhs, &lhs_type), operand(rhs, &rhs_type)) {
-        EvalType::Int => CompareFunc::Int,
-        EvalType::Real => CompareFunc::Real,
-        EvalType::Decimal => CompareFunc::Decimal,
-        EvalType::String => {
-            let fallback = lhs_type.collation();
-            let collation = crate::collation_derive::check_and_derive_collation_from_exprs(
-                "",
-                EvalType::Int,
-                &[lhs.clone(), rhs.clone()],
-            )
-            .ok()
-            .and_then(|derived| tidb_charset::Collation::from_name(&derived.collation))
-            .unwrap_or(fallback);
-            CompareFunc::String(collation)
-        }
-        EvalType::Duration => CompareFunc::Duration,
-        EvalType::Datetime | EvalType::Timestamp => CompareFunc::Time,
-        EvalType::Json => CompareFunc::Json,
-        EvalType::VectorFloat32 => CompareFunc::VectorFloat32,
+    let domain = get_accurate_cmp_type(operand(lhs, &lhs_type), operand(rhs, &rhs_type));
+    let mut collation = lhs_type.collation();
+    if domain == EvalType::String {
+        collation = crate::collation_derive::check_and_derive_collation_from_exprs(
+            "",
+            EvalType::Int,
+            &[lhs.clone(), rhs.clone()],
+        )
+        .ok()
+        .and_then(|derived| tidb_charset::Collation::from_name(&derived.collation))
+        .unwrap_or(collation);
     }
+    CompareFunc::of(domain, collation)
 }

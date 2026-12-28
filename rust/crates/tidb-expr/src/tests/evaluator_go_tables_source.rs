@@ -114,7 +114,7 @@ fn mod_source_rows() {
 /// `datumsToConstants(types.MakeDatums(arg)) + funcs[op].getFunction`
 /// drives: a one-argument op over an already-typed value.
 fn apply_unary_of(op: tidb_ast::UnaryOp, operand: Datum) -> Datum {
-    crate::apply_unary(op, operand.clone(), &NoColumns)
+    super::builtin(crate::scalar_function::unary_op_name(op), &[operand.clone()])
         .unwrap_or_else(|err| panic!("{op:?}({operand:?}) must evaluate: {err:?}"))
 }
 

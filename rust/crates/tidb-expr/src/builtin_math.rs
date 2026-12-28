@@ -219,7 +219,7 @@ fn calculate_decimal_4_round_and_truncate(
 /// `arg.(*Constant)` of a tree `NewFunction` has already folded, and
 /// `foldConstant` leaves a subtree whose evaluation fails unfolded; on this
 /// unfolded tree that is `folds_to_constant` plus a successful evaluation.
-fn folded_constant(ctx: &dyn BuildContext, arg: &Expression) -> Option<Datum> {
+pub(crate) fn folded_constant(ctx: &dyn BuildContext, arg: &Expression) -> Option<Datum> {
     if !crate::constant_fold::folds_to_constant(arg) {
         return None;
     }

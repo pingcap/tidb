@@ -30,7 +30,6 @@ use crate::expression::Expression;
 use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_mysql::consts::MaxLongBlobWidth;
 
-use crate::builtin_ext::{GlCmpStringMode, GlSignature};
 
 /// Go `types.SetBinChsClnFlag`: stamp binary charset, collation and flag.
 pub fn set_binary_charset(ft: &mut FieldType) {
@@ -564,57 +563,6 @@ pub(crate) fn string_cast_flen(ft: &FieldType) -> i64 {
         EvalType::Json => MaxLongBlobWidth,
         _ => UNSPECIFIED,
     }
-}
-
-/// Go `resolveType4Extremum` (`pkg/expression/builtin_compare.go:451`)
-/// followed by the `argTp` overrides both `greatestFunctionClass.getFunction`
-/// and `leastFunctionClass.getFunction` open with -- together, the whole of
-/// how those two pick ONE of their eight signatures:
-///
-/// ```go
-/// resFieldType, fieldTimeType, cmpStringMode := resolveType4Extremum(ctx.GetEvalCtx(), args)
-/// resTp := resFieldType.EvalType()
-/// argTp := resTp
-/// if cmpStringMode != GLCmpStringDirectly {
-///     argTp = types.ETString
-/// } else if resTp == types.ETJson {
-///     unsupportedJSONComparison(ctx, args); argTp = types.ETString; resTp = types.ETString
-/// }
-/// ```
-///
-/// The decisive line is `argTp := resTp`: the comparison domain is the
-/// AGGREGATE of the argument FieldTypes, never the runtime value that happens
-/// to arrive. That is the whole difference between `greatest(e, 2)` over an
-/// `enum('{}','[1]','x')` answering `{}` (an ETString signature, the integer
-/// stringified) and answering `2` (an integer comparison against the enum's
-/// ordinal). Go's own arms then collapse onto three implementations: ETString
-/// has the three [`GlCmpStringMode`] variants, ETDatetime/ETTimestamp is
-/// `builtinGreatestTimeSig` keyed on [`GlSignature::ret_date`], and every
-/// other arm -- ETInt, ETReal, ETDecimal, ETDuration, ETVectorFloat32 --
-/// compares the already-cast arguments and returns the winner unchanged.
-///
-/// `None` means an argument carries no static type here, which is this tier's
-/// "I cannot name Go's signature", never a claim that Go would refuse the
-/// call.
-pub fn gl_signature(args: &[Expression]) -> Option<GlSignature> {
-    if args.is_empty() || args.iter().any(|arg| arg.static_type().is_none()) {
-        return None;
-    }
-    let (aggregated, ret_date, cmp_string_mode) = crate::builtin_compare::resolve_type_4_extremum(args);
-    let arg_type = if cmp_string_mode == GlCmpStringMode::Directly {
-        match aggregated.eval_type() {
-            // `unsupportedJSONComparison` warns and then compares as text.
-            tidb_datatype::EvalType::Json => tidb_datatype::EvalType::String,
-            other => other,
-        }
-    } else {
-        tidb_datatype::EvalType::String
-    };
-    Some(GlSignature {
-        arg_type,
-        cmp_string_mode,
-        ret_date,
-    })
 }
 
 #[cfg(test)]

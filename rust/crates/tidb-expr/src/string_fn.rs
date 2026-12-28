@@ -21,7 +21,7 @@ use std::borrow::Cow;
 use memchr::memmem;
 use tidb_datatype::{CollationCollator, Collator};
 use crate::coerce::{borrow_str_bytes, coerce_str, coerce_str_bytes};
-use crate::ops::to_f64_with_mysql_string;
+use crate::coerce::to_f64_with_mysql_string;
 use crate::string_signature::StrUnits;
 use tidb_goruntime::go_utf8_text;
 use crate::{Datum, EvalError};
@@ -32,11 +32,6 @@ use tidb_charset::Collation;
 use tidb_charset::Encoding;
 use tidb_goruntime::{go_chars, go_hex, GoString};
 use tidb_charset::TransformOp;
-
-/// CONCAT: `NULL` if any argument is `NULL`, else the concatenation.
-pub(crate) fn concat(vals: &[Datum]) -> Result<Datum, EvalError> {
-    concat_with_context(vals, &tidb_exprctx::context::NoColumns)
-}
 
 /// Value-evaluated CONCAT with the statement packet limit applied.
 pub(crate) fn concat_with_context(
@@ -1160,7 +1155,7 @@ pub(crate) fn field_with_collation(
     // many candidates follow. Coercing it inside the loop repeated the
     // warning per candidate.
     let needle = match mode {
-        FieldComparisonMode::Real => Some(Datum::Real(to_f64_with_mysql_string(&vals[0], ctx)?)),
+        FieldComparisonMode::Real => Some(to_f64_with_mysql_string(&vals[0], ctx)?),
         FieldComparisonMode::String | FieldComparisonMode::Integer => None,
     };
     for (i, v) in vals[1..].iter().enumerate() {
@@ -1184,22 +1179,11 @@ pub(crate) fn field_with_collation(
                 };
                 collation.compare(&needle, &candidate) == std::cmp::Ordering::Equal
             }
-            FieldComparisonMode::Integer
-                if matches!(vals[0], Datum::Int(_) | Datum::UInt(_))
-                    && matches!(v, Datum::Int(_) | Datum::UInt(_)) =>
-            {
-                // Go EvalInt returns the same int64 carrier for both types.
-                vals[0].get_int64() == v.get_int64()
-            }
+            // Go `EvalInt` returns the same int64 carrier for both signs.
             FieldComparisonMode::Integer => {
-                crate::eval_binary(tidb_ast::BinaryOp::Eq, vals[0].clone(), v.clone())?
-                    == Datum::Int(1)
+                crate::arg_eval_type::eval_int(&vals[0])? == crate::arg_eval_type::eval_int(v)?
             }
-            FieldComparisonMode::Real => {
-                let needle = needle.clone().expect("coerced above for this mode");
-                let candidate = Datum::Real(to_f64_with_mysql_string(v, ctx)?);
-                crate::eval_binary(tidb_ast::BinaryOp::Eq, needle, candidate)? == Datum::Int(1)
-            }
+            FieldComparisonMode::Real => needle == Some(to_f64_with_mysql_string(v, ctx)?),
         };
         if equal {
             return Ok(Datum::Int(i as i64 + 1));
@@ -2076,7 +2060,7 @@ fn format_number_text(
         // and answered `2.00`.
         other => {
             let mut output = Vec::new();
-            append_format_real(crate::ops::to_f64_with_mysql_string(other, ctx)?, &mut output);
+            append_format_real(crate::coerce::to_f64_with_mysql_string(other, ctx)?, &mut output);
             Some(output)
         }
     })
@@ -2426,8 +2410,12 @@ mod bit_count_tests {
 
 #[cfg(test)]
 mod concat_source_tests {
-    use super::{concat, concat_ws};
-    use crate::{Datum, Decimal, EvalError};
+    use super::{concat_with_context, concat_ws};
+    use crate::{Datum, Decimal, EvalError, NoColumns};
+
+    fn concat(vals: &[Datum]) -> Result<Datum, EvalError> {
+        concat_with_context(vals, &NoColumns)
+    }
 
     fn string(value: &str) -> Datum {
         Datum::new_string_datum(value.to_string())

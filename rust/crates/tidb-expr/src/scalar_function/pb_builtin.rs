@@ -15,10 +15,12 @@
 //! Go `getSignatureByPB`: select an implementation from the wire enum.
 //! SQL function names are diagnostic metadata, never an overload selector here.
 
-use super::{builtin_time_vec, class_kernels, cast_json_argument_value, eval_numeric_operand_row, eval_numeric_row, ScalarFunction};
+use super::{builtin_time_vec, class_kernels, cast_json_argument_value, eval_numeric_row, ScalarFunction};
 use std::borrow::Cow;
 use std::ops::Range;
 use tidb_exprctx::context::{Columns, EvalError};
+use crate::builtin_arithmetic::{eval_arithmetic, mod_int, multiply_int};
+use crate::builtin_compare::{eval_comparison, CompareFunc};
 use crate::expression::{ConstLevel, Expression};
 use tidb_ast::BinaryOp;
 use tidb_charset::Collation;
@@ -317,12 +319,7 @@ fn truncate_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Column
 /// Go `builtinUnaryNotJSONSig`.
 fn unary_not_json_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
     let value = function.args[0].eval_arg(ctx, row)?;
-    crate::ops::eval_unary(
-        tidb_ast::UnaryOp::Not,
-        value,
-        crate::ops::Operand::Expr(&function.args[0]),
-        ctx,
-    )
+    Ok(crate::coerce::truthy_of(&value)?.map_or(Datum::Null, |truth| Datum::Int(i64::from(!truth))))
 }
 
 /// The value a temporal signature computed, in the function's return type:
@@ -446,12 +443,12 @@ fn convert_tz_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) ->
 /// Go `builtinGreatest*Sig`: the string signature compares under the
 /// function's collation.
 pub(crate) fn greatest_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    function.extremum_of(true, values, function.derived_collation(), ctx)
+    crate::builtin_compare::extremum(function, std::cmp::Ordering::Greater, values, ctx)
 }
 
 /// Go `builtinLeast*Sig`.
 pub(crate) fn least_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    function.extremum_of(false, values, function.derived_collation(), ctx)
+    crate::builtin_compare::extremum(function, std::cmp::Ordering::Less, values, ctx)
 }
 
 /// Go `builtinIntervalIntSig` / `builtinIntervalRealSig`.
@@ -1563,14 +1560,6 @@ impl PbBuiltin {
         matches!(self.kernel, Kernel::Cast { in_union: true, .. })
     }
 
-    pub(super) fn numeric_domain(self) -> Option<EvalType> {
-        match self.kernel {
-            Kernel::Binary(_, domain) => Some(domain),
-            Kernel::IntegerMod { .. } | Kernel::IntegerMultiply { .. } => Some(EvalType::Int),
-            _ => None,
-        }
-    }
-
     pub(crate) fn is_date_arithmetic(self) -> bool {
         matches!(self.kernel, Kernel::DateArithmetic { .. })
     }
@@ -2046,62 +2035,28 @@ impl PbBuiltin {
                 if args.len() != 2 {
                     return Err(EvalError::Unsupported("protobuf multiply arity"));
                 }
-                let left = eval_numeric_row(&args[0], ctx, row, EvalType::Int)?;
-                let Some(left) = crate::arg_eval_type::eval_int(&left)? else {
+                let Some(left) = crate::arg_eval_type::eval_int(&typed_argument(0, EvalType::Int)?)? else {
                     return Ok(Datum::Null);
                 };
-                let right = eval_numeric_row(&args[1], ctx, row, EvalType::Int)?;
-                let Some(right) = crate::arg_eval_type::eval_int(&right)? else {
+                let Some(right) = crate::arg_eval_type::eval_int(&typed_argument(1, EvalType::Int)?)? else {
                     return Ok(Datum::Null);
                 };
-                // These Go signatures bake signedness into the implementation.
-                let result = if unsigned {
-                    (left as u64).checked_mul(right as u64).map(Datum::UInt)
-                } else {
-                    left.checked_mul(right).map(Datum::Int)
-                };
-                result.ok_or_else(|| {
-                    match super::arithmetic_overflow_expression(function, BinaryOp::Mul, ctx) {
-                        Some(expression) => EvalError::DataOutOfRange {
-                            value: if unsigned {
-                                "BIGINT UNSIGNED"
-                            } else {
-                                "BIGINT"
-                            },
-                            expression,
-                        },
-                        None => EvalError::IntOverflow,
-                    }
-                })
+                multiply_int(function, ctx, unsigned, left, right)
             }
             Kernel::IntegerMod { unsigned } => {
-                // The four Go MOD signatures bake signedness into the builtin,
-                // rather than reselecting it from each row or the SQL name.
-                let operand = |index: usize| -> Result<Datum, EvalError> {
-                    let value = typed_argument(index, EvalType::Int)?;
-                    Ok(match crate::arg_eval_type::eval_int(&value)? {
-                        None => Datum::Null,
-                        Some(value) if unsigned[index] => Datum::UInt(value as u64),
-                        Some(value) => Datum::Int(value),
-                    })
-                };
-                let left = operand(0)?;
-                let right = operand(1)?;
-                crate::ops::eval_binary_full(
-                    BinaryOp::Mod,
-                    left,
-                    right,
-                    ctx.div_precision_increment(),
-                    function.derived_collation(),
-                    crate::ops::Operands::LITERALS,
-                    ctx,
-                )
+                // All four signatures read both arguments before the NULL check.
+                let left = crate::arg_eval_type::eval_int(&typed_argument(0, EvalType::Int)?)?;
+                let right = crate::arg_eval_type::eval_int(&typed_argument(1, EvalType::Int)?)?;
+                match (left, right) {
+                    (Some(left), Some(right)) => mod_int(ctx, unsigned, left, right),
+                    _ => Ok(Datum::Null),
+                }
             }
             Kernel::Binary(op, domain) => {
                 if args.len() != 2 {
                     return Err(EvalError::Unsupported("protobuf binary builtin arity"));
                 }
-                let left = eval_numeric_operand_row(&args[0], ctx, row, domain)?;
+                let left = eval_numeric_row(&args[0], ctx, row, domain)?;
                 // Go `builtinArithmeticPlusRealSig` and `builtinArithmeticModRealSig`
                 // read both operands before the NULL check; the other
                 // signatures return on a NULL left.
@@ -2110,24 +2065,14 @@ impl PbBuiltin {
                 if left.is_null() && !reads_both {
                     return Ok(Datum::Null);
                 }
-                let right = eval_numeric_operand_row(&args[1], ctx, row, domain)?;
-                function.eval_binary_values(op, left, right, ctx)
-            }
-            Kernel::Unary(op) => {
-                let [arg] = args.as_slice() else {
-                    return Err(EvalError::Unsupported("protobuf unary builtin arity"));
-                };
-                let value = signature_argument(arg.eval_arg(ctx, row)?);
-                crate::ops::eval_unary(op, value, crate::ops::Operand::Expr(arg), ctx)
-            }
-            Kernel::Compare(op, domain) => {
-                if args.len() != 2 {
-                    return Err(EvalError::Unsupported("protobuf comparison arity"));
-                }
-                let left = eval_numeric_row(&args[0], ctx, row, domain)?;
                 let right = eval_numeric_row(&args[1], ctx, row, domain)?;
-                function.eval_binary_values(op, left, right, ctx)
+                if left.is_null() || right.is_null() {
+                    return Ok(Datum::Null);
+                }
+                eval_arithmetic(function, op, domain, ctx, &left, &right)
             }
+            Kernel::Unary(op) => super::builtin_op_vec::unary_row(function, op, ctx, row),
+            Kernel::Compare(op, domain) => eval_comparison(function, op, domain, ctx, row),
             Kernel::In(domain) => {
                 let Some(first) = args.first() else {
                     return Err(EvalError::Unsupported("protobuf IN arity"));
@@ -2143,23 +2088,15 @@ impl PbBuiltin {
                     if cache.contains(&left, domain, collator, crate::wrap_cast::type_of(first).is_unsigned())? { return Ok(Datum::Int(1)); }
                     cache.non_const_args.iter().map(|index| &args[*index]).collect()
                 } else { args[1..].iter().collect() };
+                let compare = CompareFunc::of(domain, function.derived_collation());
                 for candidate in candidates {
                     let right = eval_numeric_row(candidate, ctx, row, domain)?;
                     if right.is_null() {
                         has_null = true;
                         continue;
                     }
-                    let equal = crate::ops::eval_binary_full(
-                        BinaryOp::Eq,
-                        left.clone(),
-                        right,
-                        ctx.div_precision_increment(),
-                        function.derived_collation(),
-                        crate::ops::Operands::of(first, candidate),
-                        ctx,
-                    )?;
-                    if equal == Datum::Int(1) {
-                        return Ok(equal);
+                    if compare.compare_values(first, candidate, &left, &right)?.is_eq() {
+                        return Ok(Datum::Int(1));
                     }
                 }
                 Ok(if has_null { Datum::Null } else { Datum::Int(0) })
