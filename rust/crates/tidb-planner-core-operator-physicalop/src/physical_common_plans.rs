@@ -19,7 +19,7 @@ use std::borrow::Cow;
 
 use tidb_datatype::Datum;
 use tidb_expr::column::Column;
-use tidb_planner_util::handle_cols::HandleCols;
+use tidb_planner_util::handle_cols::{new_int_handle_cols, HandleCols};
 use tidb_table::tables::TableCommon;
 
 /// Go `TblColPosInfo`: the position range of a written table's columns in a
@@ -54,18 +54,18 @@ impl TblColPosInfo {
             column.index = offset as i64;
             column
         };
-        let columns = if let Some(offset) = table.pk_handle_offset() {
-            vec![column(offset)]
+        let handle_cols = if let Some(offset) = table.pk_handle_offset() {
+            new_int_handle_cols(column(offset))
         } else if table.common_handle_offsets().is_empty() {
             let extra = tidb_model::ColumnInfo::new_extra_handle_col_info();
             let mut handle = Column::new(0, extra.field_type.clone());
             handle.id = extra.id;
             handle.index = end as i64;
-            vec![handle]
+            new_int_handle_cols(handle)
         } else {
-            table.common_handle_offsets().iter().map(|offset| column(*offset)).collect()
+            let columns: Vec<_> = table.common_handle_offsets().iter().map(|offset| column(*offset)).collect();
+            HandleCols::of_table(&table.meta(), columns.into())?
         };
-        let handle_cols = HandleCols::of_table(&table.meta(), columns)?;
         Some(Self { tbl_id: table.table_id(), start: 0, end, handle_cols, kept: None })
     }
 
@@ -97,13 +97,21 @@ impl TblColPosInfo {
 #[derive(Clone, Debug)]
 pub struct WrittenTable {
     /// The table's schema.
-    pub database: String,
+    pub database: tidb_ast::Name,
     /// The table's name.
-    pub table: String,
-    /// The name the statement calls it by: its alias, else its name.
-    pub visible: String,
+    pub table: tidb_ast::Name,
+    /// The alias the statement calls it by, when that is not its name.
+    pub alias: Option<tidb_ast::Name>,
     /// The partitions a `PARTITION (...)` clause on the reference names.
     pub partitions: Vec<String>,
     /// Go `TblColPosInfo`.
     pub col_pos: TblColPosInfo,
+}
+
+impl WrittenTable {
+    /// The name the statement calls it by: its alias, else its name.
+    #[must_use]
+    pub fn visible(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.table)
+    }
 }

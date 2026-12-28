@@ -683,13 +683,15 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
     }
     // A read that keeps the table's whole row: a point plan's, or a DELETE's
     // that declined the pruning.
-    if tbl_col_pos_infos.is_empty() {
+    let tbl_col_pos_infos = if tbl_col_pos_infos.is_empty() {
         let table_ref = write.and_then(|write| match write {
             MultiDmlRef::Update(update) => update.kind_table(),
             MultiDmlRef::Delete(delete) => delete.kind_table(),
         });
-        tbl_col_pos_infos.extend(table_ref.and_then(|table_ref| whole_row_of(table_ref, catalog, current_db)));
-    }
+        table_ref.and_then(|table_ref| whole_row_of(table_ref, catalog, current_db)).into_iter().collect()
+    } else {
+        std::sync::Arc::from(tbl_col_pos_infos)
+    };
     let mut plan = PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalDmlRoot {
         base,
         go_operator: operator.to_owned(),
@@ -698,7 +700,7 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
         full_update_inner: None,
         update_expressions,
         fk_triggers,
-        tbl_col_pos_infos: tbl_col_pos_infos.into(),
+        tbl_col_pos_infos,
         fast_update_list,
         update_assigns,
         insert_select: None,
@@ -722,9 +724,9 @@ fn whole_row_of(
         return None;
     };
     Some(WrittenTable {
-        database: database.to_owned(),
-        table: name.to_owned(),
-        visible: table_ref.alias.as_deref().unwrap_or(name).to_owned(),
+        database: database.into(),
+        table: name.into(),
+        alias: table_ref.alias.clone(),
         partitions: table_ref.partitions.clone(),
         col_pos: TblColPosInfo::of_table(table)?,
     })

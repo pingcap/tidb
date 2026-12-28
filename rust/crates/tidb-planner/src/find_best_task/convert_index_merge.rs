@@ -375,7 +375,7 @@ pub(super) fn index_merge_table_scan_handle_cols(
                 by_id(id)
             })
             .collect::<Option<Vec<_>>>()?;
-        return super::dispatch::common_handle_cols(ds, columns);
+        return super::dispatch::common_handle_cols(ds, columns.into());
     }
     if ds.is_cluster_table {
         return None;

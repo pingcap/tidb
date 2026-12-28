@@ -310,9 +310,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             name.is_some_and(|name| tidb_mysql::lowercase_equal(name, &visible.lower))
         });
         Ok(WrittenTable {
-            database: table.db_name.clone(),
-            table: table.table_name().to_string(),
-            visible: visible.original.to_string(),
+            database: table.db_name.as_str().into(),
+            table: table.table_name().into(),
+            alias: (visible.original != *table.table_name()).then(|| visible.original.as_str().into()),
             partitions: source_ref.map(|reference| reference.partitions.clone()).unwrap_or_default(),
             col_pos: tbl_col_pos_info(table, schema, run, used)
                 .ok_or_else(|| PlanError::internal("the read does not carry an updated table's row"))?,

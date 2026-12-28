@@ -436,16 +436,16 @@ impl HandleCols {
     #[must_use]
     pub fn of_table(
         tbl_info: &tidb_model::GoShared<tidb_model::TableInfo>,
-        columns: Vec<tidb_expr::column::Column>,
+        columns: std::borrow::Cow<'_, [tidb_expr::column::Column]>,
     ) -> Option<Self> {
         let idx_info = {
             let table = tbl_info.read();
             if !table.is_common_handle {
-                return columns.into_iter().next().map(new_int_handle_cols);
+                return columns.first().cloned().map(new_int_handle_cols);
             }
             table.indices.iter_deref().find(|index| index.read().primary)?
         };
-        Some(new_common_handles_cols_without_cols_align(tbl_info.clone(), idx_info, columns))
+        Some(new_common_handles_cols_without_cols_align(tbl_info.clone(), idx_info, columns.into_owned()))
     }
 
     /// Go `BuildHandle`: the handle of a row of the table read's schema.

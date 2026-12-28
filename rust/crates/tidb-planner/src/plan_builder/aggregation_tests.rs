@@ -1459,7 +1459,7 @@ fn multi_table_update_keeps_updated_aliases_and_what_set_reads() {
     assert_eq!(width, Some(4), "t1 whole, plus t2.c");
     assert_eq!(expressions, 1);
     assert_eq!(tables.len(), 1);
-    assert_eq!(tables[0].visible, "t1");
+    assert_eq!(tables[0].visible(), "t1");
     assert_eq!(layout(&tables[0]), (0..3, 0, None));
     assert_eq!(
         assigns,
@@ -1473,7 +1473,7 @@ fn multi_table_update_keeps_updated_aliases_and_what_set_reads() {
         build("UPDATE t AS t1, t AS t2 SET t2.b = 1, t1.c = 2").unwrap();
     assert_eq!(width, Some(6));
     assert_eq!(tables.len(), 2);
-    assert_eq!(tables[0].visible, "t1", "the read's order, not the SET order");
+    assert_eq!(tables[0].visible(), "t1", "the read's order, not the SET order");
     assert_eq!(layout(&tables[1]), (3..6, 3, None));
     assert_eq!(assigns[0].table, 1);
     assert_eq!(assigns[1].table, 0);

@@ -411,7 +411,7 @@ fn check_update_list(targets: &[UpdateTarget<'_>]) -> Result<(), DriverError> {
             None => updated.push((target.written, updates_key)),
             Some((other, other_updates_key)) if updates_key || *other_updates_key => {
                 return Err(DriverError::from(tidb_plannererrors::ERR_MULTI_UPDATE_KEY_CONFLICT.gen_with_stack_by_args(
-                    &[other.visible.as_str().into(), target.written.visible.as_str().into()],
+                    &[other.visible().into(), target.written.visible().into()],
                 )));
             }
             Some(_) => {}

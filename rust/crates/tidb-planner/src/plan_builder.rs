@@ -4236,7 +4236,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             table
                 .table_info
                 .as_ref()
-                .and_then(|info| HandleCols::of_table(info, handle_cols.clone()))
+                .and_then(|info| HandleCols::of_table(info, handle_cols.as_slice().into()))
                 .into_iter()
                 .collect(),
         );

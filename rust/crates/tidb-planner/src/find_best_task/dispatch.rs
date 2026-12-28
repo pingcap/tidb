@@ -1577,7 +1577,7 @@ pub(super) fn add_extra_phys_tbl_id_column(
 pub(super) fn data_source_handle_cols(
     ds: &tidb_planner_core_operator_logicalop::DataSource,
 ) -> Option<tidb_planner_util::handle_cols::HandleCols> {
-    common_handle_cols(ds, ds.handle_cols.clone())
+    common_handle_cols(ds, ds.handle_cols.as_slice().into())
 }
 
 /// [`HandleCols::of_table`] over the table `ds` reads.
@@ -1585,7 +1585,7 @@ pub(super) fn data_source_handle_cols(
 /// [`HandleCols::of_table`]: tidb_planner_util::handle_cols::HandleCols::of_table
 pub(crate) fn common_handle_cols(
     ds: &tidb_planner_core_operator_logicalop::DataSource,
-    columns: Vec<tidb_expr::column::Column>,
+    columns: std::borrow::Cow<'_, [tidb_expr::column::Column]>,
 ) -> Option<tidb_planner_util::handle_cols::HandleCols> {
     tidb_planner_util::handle_cols::HandleCols::of_table(ds.table_info.as_ref()?, columns)
 }

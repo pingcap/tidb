@@ -196,7 +196,7 @@ pub(super) fn tbl_col_pos_info(
         tbl_id: table.table_id(),
         start,
         end: start + kept.len(),
-        handle_cols: HandleCols::of_table(table.table_info.as_ref()?, handle)?,
+        handle_cols: HandleCols::of_table(table.table_info.as_ref()?, handle.into())?,
         kept: (kept.len() < table.columns.len()).then(|| kept.into_boxed_slice()),
     })
 }
@@ -246,9 +246,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .zip(runs)
             .map(|(target, (table, run))| {
                 Some(WrittenTable {
-                    database: table.db_name.clone(),
-                    table: table.table_name().to_string(),
-                    visible: target.visible.clone(),
+                    database: table.db_name.as_str().into(),
+                    table: table.table_name().into(),
+                    alias: (target.visible != *table.table_name()).then(|| target.visible.as_str().into()),
                     partitions: Vec::new(),
                     col_pos: tbl_col_pos_info(table, schema, &run, &keep)?,
                 })
