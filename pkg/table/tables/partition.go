@@ -141,10 +141,16 @@ func newPartitionedTable(tbl *TableCommon, tblInfo *model.TableInfo) (table.Part
 			if changesArePublic {
 				// Adding partitions are now public, so we should assert on them.
 				AddingDefinitionIndices = append(AddingDefinitionIndices, idx)
-				// Dropping partitions are no longer public, so we cannot assert on them.
-				// Using WriteOnly, since DeleteOnly/DeleteReorganization is not classified
-				// as Writable, see tables.IsIndexWritable().
-				clonedIdx.State = model.StateWriteOnly
+				// In StatePublic, no TiDB node reads the dropping partitions anymore. Only
+				// row records are double-written for CDC consumers until JobStateDone, so
+				// keep untouched local indexes in StateDeleteOnly to skip index inserts and
+				// avoid duplicate-key errors against nodes already on StateNone.
+				// StateDeleteReorganization still needs WriteOnly indexes for the old schema.
+				if pi.DDLState == model.StatePublic {
+					clonedIdx.State = model.StateDeleteOnly
+				} else {
+					clonedIdx.State = model.StateWriteOnly
+				}
 				DroppingDefinitionIndices = append(DroppingDefinitionIndices, clonedIdx)
 				continue
 			}
@@ -1777,12 +1783,12 @@ func partitionedTableAddRecord(ctx table.MutateContext, txn kv.Transaction, t *p
 	if err != nil {
 		return
 	}
-	if t.Meta().Partition.DDLState == model.StateDeleteOnly ||
-		(t.Meta().Partition.DDLState == model.StatePublic && t.Meta().Partition.DDLAction != model.ActionReorganizePartition) {
+	ddlState := t.Meta().Partition.DDLState
+	if ddlState == model.StateDeleteOnly {
 		return
 	}
 	if _, ok := t.reorganizePartitions[pid]; ok {
-		// Double write to the ongoing reorganized partition
+		// Double write to the ongoing reorganized partition.
 		pid, err = t.locateReorgPartition(ctx.GetExprCtx().GetEvalCtx(), r)
 		if err != nil {
 			return nil, errors.Trace(err)
@@ -1792,7 +1798,15 @@ func partitionedTableAddRecord(ctx table.MutateContext, txn kv.Transaction, t *p
 			// Preserve the _tidb_rowid also in the new partition!
 			r = append(r, types.NewIntDatum(recordID.IntValue()))
 		}
-		recordID, err = tbl.addRecord(ctx, txn, r, opt)
+		doubleWriteOpt := opt
+		if ddlState == model.StatePublic {
+			// Row KVs remain visible to CDC consumers until JobStateDone. Skip
+			// duplicate checks because dropping-partition indexes are DeleteOnly.
+			optCopy := *opt
+			optCopy.Apply(table.DupKeyCheckSkip)
+			doubleWriteOpt = &optCopy
+		}
+		_, err = tbl.addRecord(ctx, txn, r, doubleWriteOpt)
 		if err != nil {
 			return
 		}
@@ -1950,8 +1964,9 @@ func partitionedTableUpdateRecord(ctx table.MutateContext, txn kv.Transaction, t
 	sh := memBuffer.Staging()
 	defer memBuffer.Cleanup(sh)
 
-	deleteOnly := t.Meta().Partition.DDLState == model.StateDeleteOnly ||
-		(t.Meta().Partition.DDLState == model.StatePublic && t.Meta().Partition.DDLAction != model.ActionReorganizePartition)
+	ddlState := t.Meta().Partition.DDLState
+	deleteOnly := ddlState == model.StateDeleteOnly
+	publicDoubleWrite := ddlState == model.StatePublic
 	newRecordHandle := h
 	finishFunc := func(err error, _ kv.Handle) error {
 		if err != nil {
@@ -2035,7 +2050,11 @@ func partitionedTableUpdateRecord(ctx table.MutateContext, txn kv.Transaction, t
 			}
 		}
 		if newTo != 0 && !deleteOnly {
-			_, err = t.getPartition(newTo).addRecord(ctx, txn, newData, opt.GetAddRecordOpt())
+			addRecordOpt := opt.GetAddRecordOpt()
+			if publicDoubleWrite {
+				addRecordOpt.Apply(table.DupKeyCheckSkip)
+			}
+			_, err = t.getPartition(newTo).addRecord(ctx, txn, newData, addRecordOpt)
 			if err != nil {
 				return errors.Trace(err)
 			}
@@ -2139,6 +2158,9 @@ func partitionedTableUpdateRecord(ctx table.MutateContext, txn kv.Transaction, t
 		newData = append(newData, types.NewIntDatum(newRecordHandle.IntValue()))
 	}
 	addRecordOpt := opt.GetAddRecordOptKeepRecordID()
+	if publicDoubleWrite {
+		addRecordOpt.Apply(table.DupKeyCheckSkip)
+	}
 	_, err = t.getPartition(newTo).addRecord(ctx, txn, newData, addRecordOpt)
 	if err != nil {
 		return errors.Trace(err)

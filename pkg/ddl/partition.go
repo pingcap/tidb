@@ -3618,14 +3618,10 @@ func (w *worker) onReorganizePartition(jobCtx *jobContext, job *model.Job) (ver 
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 
 	case model.StatePublic:
-		// Drop the droppingDefinitions and finish the DDL
-		// This state is needed for the case where client A sees the schema
-		// with version of StateWriteReorg and would not see updates of
-		// client B that writes to the new partitions, previously
-		// addingDefinitions, since it would not double write to
-		// the droppingDefinitions during this time
-		// By adding StateDeleteReorg state, client B will write to both
-		// the new (previously addingDefinitions) AND droppingDefinitions
+		// Drop the droppingDefinitions and finish the DDL. StatePublic keeps
+		// row-KV double writes to dropping partitions for CDC consumers until
+		// JobStateDone commits and removes the old metadata. Replaced and old
+		// indexes remain delete-only during this final window.
 
 		// Register the droppingDefinitions ids for rangeDelete
 		// and the addingDefinitions for handling in the updateSchemaVersion

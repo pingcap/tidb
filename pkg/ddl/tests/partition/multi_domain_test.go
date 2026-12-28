@@ -925,12 +925,25 @@ func runMultiSchemaTestWithBackfillDML(t *testing.T, createSQL, alterSQL, backfi
 
 	verStart := domNonOwner.InfoSchema().SchemaMetaVersion()
 	hookChan := make(chan *model.Job)
+	doneHookChan := make(chan *model.Job)
 	// Notice that the job.SchemaState is not committed yet, so the table will still be in the previous state!
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/onJobRunAfter", func(job *model.Job) {
 		hookChan <- job
 		logutil.BgLogger().Info("XXXXXXXXXXX Hook now waiting", zap.String("job.State", job.State.String()), zap.String("job.SchemaState", job.SchemaState.String()))
 		<-hookChan
 		logutil.BgLogger().Info("XXXXXXXXXXX Hook released", zap.String("job.State", job.State.String()), zap.String("job.SchemaState", job.SchemaState.String()))
+	})
+	// Keep the mockstore delete-range emulator behind the final schema reload.
+	// This matches the real metadata-lock synchronization before old partitions are cleaned.
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", func(jobW *model.JobW) {
+		if jobW.Job.IsDone() && (jobW.Job.Type == model.ActionReorganizePartition ||
+			jobW.Job.Type == model.ActionAlterTablePartitioning ||
+			jobW.Job.Type == model.ActionRemovePartitioning) {
+			doneHookChan <- jobW.Job
+			logutil.BgLogger().Info("XXXXXXXXXXX Done hook now waiting", zap.String("job.State", jobW.Job.State.String()), zap.String("job.SchemaState", jobW.Job.SchemaState.String()))
+			<-doneHookChan
+			logutil.BgLogger().Info("XXXXXXXXXXX Done hook released", zap.String("job.State", jobW.Job.State.String()), zap.String("job.SchemaState", jobW.Job.SchemaState.String()))
+		}
 	})
 	alterChan := make(chan error)
 	go func() {
@@ -959,10 +972,13 @@ func runMultiSchemaTestWithBackfillDML(t *testing.T, createSQL, alterSQL, backfi
 	for {
 		// Waiting for the next State change to be done (i.e. blocking the state after)
 		releaseHook := true
+		finalDoneHook := false
 		var job *model.Job
 		for {
 			select {
 			case job = <-hookChan:
+			case job = <-doneHookChan:
+				finalDoneHook = true
 			case err := <-alterChan:
 				require.NoError(t, err)
 				releaseHook = false
@@ -991,6 +1007,12 @@ func runMultiSchemaTestWithBackfillDML(t *testing.T, createSQL, alterSQL, backfi
 		tkO.MustExec(fmt.Sprintf(`admin check table t /* state: %s */`, state.String()))
 		loopFn(tkO, tkNO)
 		domNonOwner.Reload()
+		if finalDoneHook {
+			logutil.BgLogger().Info("XXXXXXXXXXX final done state processed")
+			doneHookChan <- nil
+			require.NoError(t, <-alterChan)
+			break
+		}
 		if !releaseHook {
 			// Alter done!
 			logutil.BgLogger().Info("XXXXXXXXXXX alter done, breaking states loop")
@@ -1001,6 +1023,7 @@ func runMultiSchemaTestWithBackfillDML(t *testing.T, createSQL, alterSQL, backfi
 		hookChan <- nil
 	}
 	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/onJobRunAfter")
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep")
 	logutil.BgLogger().Info("XXXXXXXXXXX states loop done")
 	tkO.MustExec(`admin check table t`)
 	if !tbl.Meta().HasClusteredIndex() {
