@@ -25,6 +25,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/planner/extstore"
 	"github.com/pingcap/tidb/pkg/server/handler"
 	"github.com/pingcap/tidb/pkg/util"
@@ -123,7 +124,11 @@ func handleDownloadFile(dfHandler downloadFileHandler, w http.ResponseWriter, re
 		handler.WriteError(w, err)
 		return
 	}
-	client := util.InternalHTTPClient()
+	dfHandler.servePeerDownload(w, req, topos, util.InternalHTTPClient())
+}
+
+func (dfHandler downloadFileHandler) servePeerDownload(w http.ResponseWriter, req *http.Request, topos []*serverinfo.TopologyInfo, client *http.Client) {
+	name := mux.Vars(req)[handler.FileName]
 	forwardFailed := false
 	// transfer each remote tidb-server and try to find dump file
 	for _, topo := range topos {
@@ -168,7 +173,7 @@ func handleDownloadFile(dfHandler downloadFileHandler, w http.ResponseWriter, re
 	// we can't find dump file in any tidb-server, return 404 directly
 	logutil.BgLogger().Info("can't find dump file in any remote server", zap.String("filename", name))
 	w.WriteHeader(http.StatusNotFound)
-	_, err = fmt.Fprintf(w, "can't find dump file %s in any remote server", name)
+	_, err := fmt.Fprintf(w, "can't find dump file %s in any remote server", name)
 	if err != nil {
 		handler.WriteError(w, err)
 	}

@@ -37,7 +37,7 @@ const (
 	captureReplayerStatsSafePrefix = "capture_normal_replayer-v2_"
 )
 
-// IsCurrentPlanReplayerFile reports whether the bundle was generated with statistics filtering.
+// IsCurrentPlanReplayerFile recognizes the filename prefixes used by the current bundle generator.
 func IsCurrentPlanReplayerFile(name string) bool {
 	return strings.HasPrefix(name, planReplayerStatsSafePrefix) ||
 		strings.HasPrefix(name, captureReplayerStatsSafePrefix)

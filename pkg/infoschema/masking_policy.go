@@ -92,17 +92,66 @@ func (is *infoSchema) AllMaskingPolicies(ctx context.Context) ([]*model.MaskingP
 
 // EnabledMaskingPolicyTableIDs returns the logical table IDs with enabled masking policies.
 func EnabledMaskingPolicyTableIDs(ctx context.Context, is InfoSchema) (map[int64]struct{}, error) {
-	policies, err := is.AllMaskingPolicies(ctx)
-	if err != nil {
+	if ext, ok := is.(*SessionExtendedInfoSchema); ok {
+		maskedTables, err := EnabledMaskingPolicyTableIDs(ctx, ext.InfoSchema)
+		if err != nil {
+			return nil, err
+		}
+		for tableID, src := range ext.mdlPolicySchemas {
+			delete(maskedTables, src.oldID)
+			delete(maskedTables, tableID)
+		}
+		for tableID, src := range ext.mdlPolicySchemas {
+			enabled, err := HasEnabledMaskingPolicy(ctx, src.schema, tableID)
+			if err != nil {
+				return nil, err
+			}
+			if enabled {
+				maskedTables[tableID] = struct{}{}
+			}
+		}
+		return maskedTables, nil
+	}
+	base := is.base()
+	if err := base.loadMaskingPoliciesIfNeeded(ctx); err != nil {
 		return nil, err
 	}
+	base.maskingPolicyMutex.RLock()
+	defer base.maskingPolicyMutex.RUnlock()
+
 	maskedTables := make(map[int64]struct{})
-	for _, policy := range policies {
-		if policy.Status == model.MaskingPolicyStatusEnable {
-			maskedTables[policy.TableID] = struct{}{}
+	for tableID, policies := range base.maskingPolicyTableColumnMap {
+		if hasEnabledMaskingPolicy(policies) {
+			maskedTables[tableID] = struct{}{}
 		}
 	}
 	return maskedTables, nil
+}
+
+// HasEnabledMaskingPolicy reports whether the logical table has an enabled masking policy.
+func HasEnabledMaskingPolicy(ctx context.Context, is InfoSchema, tableID int64) (bool, error) {
+	if ext, ok := is.(*SessionExtendedInfoSchema); ok {
+		if src, ok := ext.mdlPolicySchemas[tableID]; ok {
+			return HasEnabledMaskingPolicy(ctx, src.schema, tableID)
+		}
+		return HasEnabledMaskingPolicy(ctx, ext.InfoSchema, tableID)
+	}
+	base := is.base()
+	if err := base.loadMaskingPoliciesIfNeeded(ctx); err != nil {
+		return false, err
+	}
+	base.maskingPolicyMutex.RLock()
+	defer base.maskingPolicyMutex.RUnlock()
+	return hasEnabledMaskingPolicy(base.maskingPolicyTableColumnMap[tableID]), nil
+}
+
+func hasEnabledMaskingPolicy(policies map[int64]*model.MaskingPolicyInfo) bool {
+	for _, policy := range policies {
+		if policy.Status == model.MaskingPolicyStatusEnable {
+			return true
+		}
+	}
+	return false
 }
 
 // sortMaskingPolicies sorts policies by name, then by ID.

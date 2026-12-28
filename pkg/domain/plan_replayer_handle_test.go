@@ -47,15 +47,26 @@ func TestPlanReplayerHandleCollectTask(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, prHandle.GetTasks(), 0)
 
-	// assert 1 unhandled task
+	// A legacy bundle no longer satisfies a capture task.
 	tk.MustExec("delete from mysql.plan_replayer_task")
 	tk.MustExec("delete from mysql.plan_replayer_status")
 	tk.MustExec("insert into mysql.plan_replayer_task (sql_digest, plan_digest) values ('123','123');")
 	tk.MustExec("insert into mysql.plan_replayer_task (sql_digest, plan_digest) values ('345','345');")
-	tk.MustExec("insert into mysql.plan_replayer_status(sql_digest, plan_digest, token, instance) values ('123','123','123','123')")
+	tk.MustExec("insert into mysql.plan_replayer_status(sql_digest, plan_digest, token, instance) values ('123','123','capture_normal_replayer_old_1.zip','123')")
 	err = prHandle.CollectPlanReplayerTask()
 	require.NoError(t, err)
-	require.Len(t, prHandle.GetTasks(), 1)
+	require.Len(t, prHandle.GetTasks(), 2)
+
+	// A current bundle satisfies the task, including when a legacy record is present.
+	token, err := replayer.GeneratePlanReplayerFileName(true, false)
+	require.NoError(t, err)
+	tk.MustExec("insert into mysql.plan_replayer_status(sql_digest, plan_digest, token, instance) values ('123','123',?,'123')", token)
+	for range 2 {
+		err = prHandle.CollectPlanReplayerTask()
+		require.NoError(t, err)
+		require.Equal(t, []replayer.PlanReplayerTaskKey{{SQLDigest: "345", PlanDigest: "345"}}, prHandle.GetTasks())
+		tk.MustExec("delete from mysql.plan_replayer_status where token = 'capture_normal_replayer_old_1.zip'")
+	}
 
 	// assert 2 unhandled task
 	tk.MustExec("delete from mysql.plan_replayer_task")
@@ -104,9 +115,12 @@ func TestPlanReplayerHandleDumpTask(t *testing.T) {
 	tk.MustQuery("select * from t;")
 	task := prHandle.DrainTask()
 	require.NotNil(t, task)
+	// An old node can finish a capture after the new node has queued the task.
+	tk.MustExec("insert into mysql.plan_replayer_status(sql_digest, plan_digest, token, instance) values (?,?, 'capture_normal_replayer_old_1.zip','123')", sqlDigest, planDigest)
 	worker := prHandle.GetWorker()
 	success := worker.HandleTask(task)
 	require.True(t, success)
+	require.NotEmpty(t, task.FileName)
 	require.Equal(t, prHandle.GetTaskStatus().GetRunningTaskStatusLen(), 0)
 	// assert memory task consumed
 	require.Len(t, prHandle.GetTasks(), 0)

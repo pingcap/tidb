@@ -575,6 +575,34 @@ func TestDiagnosticStatusAPIMTLS(t *testing.T) {
 				require.NoError(t, resp.Body.Close())
 				require.Equal(t, http.StatusOK, resp.StatusCode)
 
+				tk.MustExec("create table test.diagnostic_partitioned (id int primary key, a int, key idx(a)) partition by hash(id) partitions 2")
+				tk.MustExec("create masking policy p on test.diagnostic_partitioned(a) as 0 enable")
+				meta, err := ts.domain.InfoSchema().TableInfoByName(ast.NewCIStr("test"), ast.NewCIStr("diagnostic_partitioned"))
+				require.NoError(t, err)
+				partitionID := meta.Partition.Definitions[0].ID
+				recordKey := tablecodec.EncodeRecordKey(tablecodec.GenTableRecordPrefix(partitionID), kv.IntHandle(2))
+				for _, path := range []string{
+					"/stats/dump/test/diagnostic_partitioned",
+					"/mvcc/key/test/diagnostic_partitioned(p0)/2",
+					"/mvcc/key/test/diagnostic_partitioned(p0)/2?decode=true",
+					"/mvcc/index/test/diagnostic_partitioned(p0)/idx/2?a=1",
+					"/mvcc/hex/" + hex.EncodeToString(recordKey),
+					"/mvcc/txn/1/test/diagnostic_partitioned(p0)",
+					"/mvcc/hex/00",
+				} {
+					t.Run(path, func(t *testing.T) {
+						resp, err := client.Get(ts.StatusURL(path))
+						require.NoError(t, err)
+						require.NoError(t, resp.Body.Close())
+						require.Equal(t, http.StatusForbidden, resp.StatusCode)
+					})
+				}
+				tk.MustExec("alter table test.diagnostic_partitioned disable masking policy p")
+				resp, err = client.Get(ts.StatusURL("/stats/dump/test/diagnostic_partitioned"))
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+
 				resp, err = client.Post(ts.StatusURL("/internal/v1/users"), "application/json", bytes.NewBufferString("{}"))
 				require.NoError(t, err)
 				require.NoError(t, resp.Body.Close())
@@ -589,6 +617,7 @@ func TestDiagnosticStatusAPIMTLS(t *testing.T) {
 				"/mvcc/hex/00",
 				"/mvcc/index/test/diagnostic_stats/idx",
 				"/mvcc/index/test/diagnostic_stats/idx/1",
+				"/tables/1/8/0/20",
 				"/stats/dump/test/diagnostic_stats",
 				"/regions/1",
 				"/plan_replayer/dump/missing.zip",

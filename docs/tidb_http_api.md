@@ -28,7 +28,8 @@ listener entirely. Normal-mode HTTP API availability is unchanged.
 ## Diagnostic API authentication
 
 The MVCC routes under `/mvcc/`, Region details at `/regions/{regionID}`,
-statistics export at `/stats/dump/{db}/{table}`, Plan Replayer downloads at
+row decoding at `/tables/{colID}/{colTp}/{colFlag}/{colLen}`, statistics export
+at `/stats/dump/{db}/{table}`, Plan Replayer downloads at
 `/plan_replayer/dump/{filename}`, and `/extract_task/dump` require cluster mTLS.
 Configure `security.cluster-ssl-ca`, `security.cluster-ssl-cert`,
 `security.cluster-ssl-key`, and `security.cluster-verify-cn` on the status
@@ -36,9 +37,13 @@ listener. Use HTTPS with the cluster CA and an allowed client certificate.
 Requests that reach a protected route without a verified client certificate
 receive HTTP 403.
 
+MVCC lookups and direct statistics exports return HTTP 403 for tables with an
+enabled masking policy.
+
 Before enabling CN verification during an upgrade, configure and verify client
 certificates for all HTTP and gRPC clients of the status listener, including
-health checks, metrics collectors, and inter-node clients.
+health checks, metrics collectors, and inter-node clients. Keep status listener
+access restricted on nodes running older versions until the upgrade completes.
 
 ```shell
 curl --cacert ca.pem --cert client.pem --key client-key.pem \
@@ -52,7 +57,8 @@ Send a `GET` request to `/extract_task/dump?type=plan`. Use `begin` and
 format. Set `isHistoryView=false` to use the current statement summary.
 Set `isSkipStats=true` to omit all statistics. Set `isDump=true` to download
 the ZIP in the response. Otherwise, the response contains the generated file
-name. Generated ZIPs omit statistics for tables with an enabled masking policy.
+name. Generated ZIPs omit statistics for tables with a masking policy enabled
+when the archive is created.
 
 ```shell
 curl --cacert ca.pem --cert client.pem --key client-key.pem \
@@ -161,11 +167,13 @@ API handlers. Each endpoint determines which methods and parameters it accepts.
 5. Get the information of a specific region by ID
 
     ```shell
-    curl https://{TiDBIP}:10080/regions/{regionID}
+    curl --cacert ca.pem --cert client.pem --key client-key.pem \
+        https://{TiDBIP}:10080/regions/{regionID}
     ```
 
     ```shell
-    $curl https://127.0.0.1:10080/regions/4001
+    curl --cacert ca.pem --cert client.pem --key client-key.pem \
+        https://127.0.0.1:10080/regions/4001
     {
         "end_key": "dIAAAAAAAAEk",
         "frames": [
@@ -285,11 +293,13 @@ API handlers. Each endpoint determines which methods and parameters it accepts.
 11. Get MVCC Information of the key with a specified handle ID
 
      ```shell
-     curl https://{TiDBIP}:10080/mvcc/key/{db}/{table}/{handle}
+     curl --cacert ca.pem --cert client.pem --key client-key.pem \
+         https://{TiDBIP}:10080/mvcc/key/{db}/{table}/{handle}
      ```
 
      ```shell
-     $curl https://127.0.0.1:10080/mvcc/key/test/t/1
+     curl --cacert ca.pem --cert client.pem --key client-key.pem \
+         https://127.0.0.1:10080/mvcc/key/test/t/1
      {
          "key": "74800000000000006E5F728000000000000001",
          "region_id": 4,
@@ -310,11 +320,13 @@ API handlers. Each endpoint determines which methods and parameters it accepts.
      If the handle is clustered, specify the primary key column values in the query string
 
      ```shell
-     $curl "https://{TiDBIP}:10080/mvcc/key/{db}/{table}?${c1}={v1}&${c2}=${v2}"
+     curl --cacert ca.pem --cert client.pem --key client-key.pem \
+         "https://{TiDBIP}:10080/mvcc/key/{db}/{table}?${c1}={v1}&${c2}=${v2}"
      ```
 
      ```shell
-     $curl "https://127.0.0.1:10080/mvcc/key/test/t?a=aaa&b=2020-01-01"
+     curl --cacert ca.pem --cert client.pem --key client-key.pem \
+         "https://127.0.0.1:10080/mvcc/key/test/t?a=aaa&b=2020-01-01"
      {
          "key": "7480000000000000365F72016161610000000000FA0419A5420000000000",
          "region_id": 52,
@@ -361,7 +373,8 @@ API handlers. Each endpoint determines which methods and parameters it accepts.
      *Hint: On a partitioned table, use the `table(partition)` pattern as the table name, `t1(p1)` for example:*
 
      ```shell
-     $curl https://127.0.0.1:10080/mvcc/key/test/t1(p1)/1
+     curl --cacert ca.pem --cert client.pem --key client-key.pem \
+         'https://127.0.0.1:10080/mvcc/key/test/t1(p1)/1'
      ```
 
      *Hint: The method to convert the Hex format key returned by TiDB API into the format recognized by [tikv-ctl](https://docs.pingcap.com/tidb/stable/tikv-control).*
@@ -369,7 +382,8 @@ API handlers. Each endpoint determines which methods and parameters it accepts.
      Step 1: Get the hex format of the key you need. For example you could find the key by the following TiDB API.
 
       ```shell
-         $curl https://127.0.0.1:10080/mvcc/key/test/t1/1
+         curl --cacert ca.pem --cert client.pem --key client-key.pem \
+             https://127.0.0.1:10080/mvcc/key/test/t1/1
          {
          "key": "7480000000000008C65F728000000000000001",
          "region_id": 10,
@@ -437,11 +451,13 @@ API handlers. Each endpoint determines which methods and parameters it accepts.
 12. Get MVCC Information of the first key in the table with a specified start ts
 
      ```shell
-     curl https://{TiDBIP}:10080/mvcc/txn/{startTS}/{db}/{table}
+     curl --cacert ca.pem --cert client.pem --key client-key.pem \
+         https://{TiDBIP}:10080/mvcc/txn/{startTS}/{db}/{table}
      ```
 
      ```shell
-     $curl https://127.0.0.1:10080/mvcc/txn/405179368526053377/test/t1
+     curl --cacert ca.pem --cert client.pem --key client-key.pem \
+         https://127.0.0.1:10080/mvcc/txn/405179368526053377/test/t1
      {
          "info": {
              "writes": [
@@ -459,20 +475,23 @@ API handlers. Each endpoint determines which methods and parameters it accepts.
 13. Get MVCC Information by a hex value
 
      ```shell
-     curl https://{TiDBIP}:10080/mvcc/hex/{hexKey}
+     curl --cacert ca.pem --cert client.pem --key client-key.pem \
+         https://{TiDBIP}:10080/mvcc/hex/{hexKey}
      ```
 
 14. Get MVCC Information of a specified index key, argument example: column_name_1=column_value_1&column_name_2=column_value2...
 
      ```shell
-     curl "https://{TiDBIP}:10080/mvcc/index/{db}/{table}/{index}/{handle}?${c1}={v1}&${c2}=${v2}"
+     curl --cacert ca.pem --cert client.pem --key client-key.pem \
+         "https://{TiDBIP}:10080/mvcc/index/{db}/{table}/{index}/{handle}?${c1}={v1}&${c2}=${v2}"
      ```
 
      *Hint: For the index column which column type is timezone dependent, e.g. `timestamp`, convert its value to UTC
 timezone.*
 
      ```shell
-     $curl "https://127.0.0.1:10080/mvcc/index/test/t1/idx/1?a=A"
+     curl --cacert ca.pem --cert client.pem --key client-key.pem \
+         "https://127.0.0.1:10080/mvcc/index/test/t1/idx/1?a=A"
      {
          "info": {
              "writes": [
@@ -489,17 +508,20 @@ timezone.*
      *Hint: On a partitioned table, use the `table(partition)` pattern as the table name, `t1(p1)` for example:*
 
      ```shell
-     $curl "https://127.0.0.1:10080/mvcc/index/test/t1(p1)/idx/1?a=A"
+     curl --cacert ca.pem --cert client.pem --key client-key.pem \
+         "https://127.0.0.1:10080/mvcc/index/test/t1(p1)/idx/1?a=A"
      ```
 
     If the handle is clustered, also specify the primary key column values in the query string
 
     ```shell
-    $curl "https://{TiDBIP}:10080/mvcc/index/{db}/{table}/{index}?${c1}={v1}&${c2}=${v2}"
+    curl --cacert ca.pem --cert client.pem --key client-key.pem \
+        "https://{TiDBIP}:10080/mvcc/index/{db}/{table}/{index}?${c1}={v1}&${c2}=${v2}"
     ```
 
     ```shell
-    $curl "https://127.0.0.1:10080/mvcc/index/test/t/idx?a=1.1&b=111&c=1"
+    curl --cacert ca.pem --cert client.pem --key client-key.pem \
+        "https://127.0.0.1:10080/mvcc/index/test/t/idx?a=1.1&b=111&c=1"
     {
         "key": "74800000000000003B5F69800000000000000203800000000000000105BFF199999999999A013131310000000000FA",
         "region_id": 59,
@@ -625,12 +647,13 @@ timezone.*
      curl -X POST -d "ddl_slow_threshold=300" http://{TiDBIP}:10080/settings
      ```
 
-23. Get the column value by an encoded row and some information that can be obtained from a column of the table schema information. 
+23. Decode a column value from an encoded row supplied in the request.
 
-     Argument example: rowBin=base64_encoded_row_value
+     Method `GET` accepts the column ID, type, flags, and length in the path and the base64-encoded row in `rowBin`.
 
      ```shell
-     curl http://{TiDBIP}:10080/tables/{colID}/{colFlag}/{colLen}?rowBin={val}
+     curl --cacert ca.pem --cert client.pem --key client-key.pem \
+         --get --data-urlencode 'rowBin={val}' 'https://{TiDBIP}:10080/tables/{colID}/{colTp}/{colFlag}/{colLen}'
      ```
 
      *Hint: For the column which field type is timezone dependent, e.g. `timestamp`, convert its value to UTC timezone.*
@@ -684,18 +707,20 @@ timezone.*
 29. Get statistics data of specified table.
 
      ```shell
-     curl https://{TiDBIP}:10080/stats/dump/{db}/{table}
+     curl --cacert ca.pem --cert client.pem --key client-key.pem \
+         https://{TiDBIP}:10080/stats/dump/{db}/{table}
      ```
 
 30. Download a plan replayer file.
 
      ```shell
-     curl https://{TiDBIP}:10080/plan_replayer/dump/{filename} --output plan_replayer.zip
+     curl --cacert ca.pem --cert client.pem --key client-key.pem \
+         https://{TiDBIP}:10080/plan_replayer/dump/{filename} --output plan_replayer.zip
      ```
 
      Method: `GET`. `{filename}` is the file token that `PLAN REPLAYER DUMP` returns, or a `token` value in `mysql.plan_replayer_status`.
 
-     The response is a ZIP file. Bundles omit statistics for tables with an enabled masking policy.
+     The response is a ZIP file. Bundles omit statistics for tables with a masking policy enabled when the archive is created.
      For cross-node downloads, include each forwarding node's client certificate Common Name in the receiving nodes' `cluster-verify-cn` settings.
 
      The endpoint returns HTTP 404 if the bundle cannot be found, or HTTP 502 if a remote request fails and no node provides the file. If the endpoint returns HTTP 410, generate a new bundle and use its file token.

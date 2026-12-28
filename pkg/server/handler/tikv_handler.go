@@ -15,6 +15,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
@@ -232,21 +233,61 @@ func (t *TikvHandlerTool) Schema() (infoschema.InfoSchema, error) {
 	return dom.InfoSchema(), nil
 }
 
+// CheckMVCCKeyAccess resolves a record or index key to its logical table before checking the policy.
+func CheckMVCCKeyAccess(ctx context.Context, is infoschema.InfoSchema, key kv.Key) error {
+	tableID, _, _, err := tablecodec.DecodeKeyHead(key)
+	if err != nil {
+		return ErrDiagnosticTableAccessDenied
+	}
+	if _, ok := is.TableByID(ctx, tableID); ok {
+		return CheckDiagnosticTableAccess(ctx, is, tableID)
+	}
+	if logicalID, ok := is.TableIDByPartitionID(tableID); ok {
+		return CheckDiagnosticTableAccess(ctx, is, logicalID)
+	}
+	return ErrDiagnosticTableAccessDenied
+}
+
+// CheckMVCCLockAccess checks the keys referenced by a lock before it can be returned.
+func (t *TikvHandlerTool) CheckMVCCLockAccess(ctx context.Context, is infoschema.InfoSchema, lock *kvrpcpb.MvccLock) error {
+	if lock == nil {
+		return nil
+	}
+	prefix := t.Store.GetCodec().EncodeKey(nil)
+	if primary := lock.GetPrimary(); len(primary) > 0 {
+		if err := CheckMVCCKeyAccess(ctx, is, bytes.TrimPrefix(primary, prefix)); err != nil {
+			return err
+		}
+	}
+	for _, key := range lock.GetSecondaries() {
+		if err := CheckMVCCKeyAccess(ctx, is, bytes.TrimPrefix(key, prefix)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // HandleMvccGetByHex handles the request of getting mvcc by hex encoded key.
-func (t *TikvHandlerTool) HandleMvccGetByHex(params map[string]string) (*mvccKV, error) {
-	encodedKey, err := hex.DecodeString(params[HexKey])
+func (t *TikvHandlerTool) HandleMvccGetByHex(ctx context.Context, is infoschema.InfoSchema, hexKey string) (*mvccKV, error) {
+	encodedKey, err := hex.DecodeString(hexKey)
 	if err != nil {
 		return nil, errors.Trace(err)
+	}
+	if err := CheckMVCCKeyAccess(ctx, is, encodedKey); err != nil {
+		return nil, err
 	}
 	data, err := t.GetMvccByEncodedKey(encodedKey)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	if err := t.CheckMVCCLockAccess(ctx, is, data.GetInfo().GetLock()); err != nil {
+		return nil, err
+	}
 	regionID, err := t.GetRegionIDByKey(encodedKey)
 	if err != nil {
 		return nil, err
 	}
-	return &mvccKV{Key: strings.ToUpper(params[HexKey]), Value: data, RegionID: regionID}, nil
+	return &mvccKV{Key: strings.ToUpper(hexKey), Value: data, RegionID: regionID}, nil
 }
 
 // RegionMeta contains a region's peer detail
