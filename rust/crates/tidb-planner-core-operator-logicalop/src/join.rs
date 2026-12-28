@@ -54,6 +54,11 @@ use tidb_expr::simple_expr::{column_refs, extract_columns, extract_cor_columns};
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_util::join_hint_flags::REWRITE_SEMI_JOIN;
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
+use tidb_expr::scalar_funcs_2_exprs;
+use tidb_funcdep::{FdSet, OuterJoinOptions};
+use tidb_intset::FastIntSet;
+use tidb_planner_util::funcdep_misc::{extract_constant_cols, extract_equivalence_cols, extract_not_null_from_conds};
+use crate::functional_dependencies::{add_condition_facts, schema_columns, FdExtractionContext};
 use crate::schema_producer;
 use crate::aggregation::build_distinct_for_schema;
 use crate::selection::SELECTION_FACTOR;
@@ -1779,6 +1784,134 @@ fn expr_lists_equal(left: &[Expression], right: &[Expression]) -> bool {
 }
 
 impl LogicalJoin {
+    /// Go `LogicalJoin.ExtractFD` (`logical_join.go`).
+    pub(crate) fn extract_fd(&self, ctx: &mut FdExtractionContext<'_>) -> FdSet {
+        match self.join_type {
+            LogicalJoinType::Inner => self.extract_fd_for_inner_join(Vec::new(), ctx),
+            LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter => self.extract_fd_for_outer_join(Vec::new(), ctx),
+            LogicalJoinType::Semi => self.extract_fd_for_semi_join(Vec::new(), ctx),
+            _ => FdSet::new(),
+        }
+    }
+
+    /// Go `append(ScalarFuncs2Exprs(p.EqualConditions), p.OtherConditions...)`:
+    /// "some join eq conditions are stored in the OtherConditions."
+    fn equal_and_other_conditions(&self) -> Vec<Expression> {
+        let mut conditions = scalar_funcs_2_exprs(self.equal_conditions.clone());
+        conditions.extend_from_slice(&self.other_conditions);
+        conditions
+    }
+
+    /// Go `LogicalJoin.ExtractFDForSemiJoin`: "since semi join will keep the
+    /// part or all rows of the outer table, it's outer FD can be saved."
+    pub(crate) fn extract_fd_for_semi_join(
+        &self,
+        equiv_from_apply: Vec<[FastIntSet; 2]>,
+        ctx: &mut FdExtractionContext<'_>,
+    ) -> FdSet {
+        let children = self.base.children();
+        let mut fds = children[0].extract_fd_with_context(ctx);
+        children[1].extract_fd_with_context(ctx);
+        let not_null = extract_not_null_from_conds(&self.equal_and_other_conditions(), ctx.eval);
+        let constants = extract_constant_cols(&self.left_conditions, ctx.column_ids, &mut fds);
+        for [left, right] in equiv_from_apply {
+            fds.add_equivalence(left, right);
+        }
+        fds.make_not_null(not_null);
+        fds.add_constants(constants);
+        fds
+    }
+
+    /// Go `LogicalJoin.ExtractFDForInnerJoin`.
+    pub(crate) fn extract_fd_for_inner_join(
+        &self,
+        equiv_from_apply: Vec<[FastIntSet; 2]>,
+        ctx: &mut FdExtractionContext<'_>,
+    ) -> FdSet {
+        let children = self.base.children();
+        let right_fd = children[1].extract_fd_with_context(ctx);
+        let mut fds = children[0].extract_fd_with_context(ctx);
+        fds.make_cartesian_product(&right_fd);
+        add_condition_facts(ctx, &mut fds, &self.equal_and_other_conditions());
+        for [left, right] in equiv_from_apply {
+            fds.add_equivalence(left, right);
+        }
+        // "merge the not-null-cols/registered-map from both side together."
+        fds.not_null_cols.union_with(&right_fd.not_null_cols);
+        for (hash, id) in right_fd.hash_code_to_unique_id {
+            fds.hash_code_to_unique_id.entry(hash).or_insert(id);
+        }
+        fds.group_by_cols.union_with(&right_fd.group_by_cols);
+        fds.has_agg_built |= right_fd.has_agg_built;
+        fds
+    }
+
+    /// Go `LogicalJoin.ExtractFDForOuterJoin`.
+    pub(crate) fn extract_fd_for_outer_join(
+        &self,
+        equiv_from_apply: Vec<[FastIntSet; 2]>,
+        ctx: &mut FdExtractionContext<'_>,
+    ) -> FdSet {
+        let children = self.base.children();
+        let mut outer_fd = children[0].extract_fd_with_context(ctx);
+        let mut inner_fd = children[1].extract_fd_with_context(ctx);
+        let mut inner_conditions = &self.right_conditions;
+        let mut outer_conditions = &self.left_conditions;
+        let mut outer_cols = schema_columns(children[0].schema());
+        let mut inner_cols = schema_columns(children[1].schema());
+        if self.join_type == LogicalJoinType::RightOuter {
+            std::mem::swap(&mut outer_fd, &mut inner_fd);
+            std::mem::swap(&mut inner_conditions, &mut outer_conditions);
+            std::mem::swap(&mut outer_cols, &mut inner_cols);
+        }
+
+        let mut conditions = self.equal_and_other_conditions();
+        conditions.extend_from_slice(inner_conditions);
+        conditions.extend_from_slice(outer_conditions);
+        let not_null = extract_not_null_from_conds(&conditions, ctx.eval);
+        let mut filter_fd = FdSet::new();
+        let constants = extract_constant_cols(&conditions, ctx.column_ids, &mut filter_fd);
+        let mut equivalences = extract_equivalence_cols(&conditions, ctx.column_ids, &mut filter_fd);
+        filter_fd.add_constants(constants);
+        // "since project correlated col{t1.a} is equivalent to t1.a, we should
+        // maintain t1.a == col#9 [...] before the fds.MakeOuterJoin()."
+        equivalences.extend(equiv_from_apply);
+        let mut outer_equivalent = FastIntSet::default();
+        let mut across = 0_usize;
+        for [left, right] in equivalences {
+            if left.subset_of(&outer_cols) && right.subset_of(&inner_cols) {
+                outer_equivalent.union_with(&left);
+                across += 1;
+            } else if left.subset_of(&inner_cols) && right.subset_of(&outer_cols) {
+                outer_equivalent.union_with(&right);
+                across += 1;
+            }
+            filter_fd.add_equivalence(left, right);
+        }
+        filter_fd.make_not_null(not_null);
+
+        // "pre-perceive the filters for the convenience judgement of 3.3.1."
+        let mut options = OuterJoinOptions::default();
+        options.skip_rule_331 = across == 0 || {
+            let filtered = outer_conditions.iter().chain(self.other_conditions.iter()).flat_map(column_refs);
+            FastIntSet::new(filtered.map(|column| column.unique_id))
+                .intersects(&outer_cols.difference(&outer_equivalent))
+        };
+        options.only_inner_filter =
+            self.equal_conditions.is_empty() && outer_conditions.is_empty() && self.other_conditions.is_empty();
+        // "if one of the inner condition is constant false, the inner side are
+        // all null, left make constant all of that."
+        options.inner_is_false = options.only_inner_filter
+            && inner_conditions.iter().any(|condition| {
+                matches!(condition, Expression::Constant(constant)
+                    if constant.deferred_expr.is_none()
+                        && constant.param_marker.is_none()
+                        && constant.value.to_bool().is_ok_and(|value| value.value == 0))
+            });
+        outer_fd.make_outer_join(&inner_fd, &filter_fd, &outer_cols, &inner_cols, options);
+        outer_fd
+    }
+
     /// This operator's own fields with NO children; see
     /// [`crate::LogicalPlan::clone_shallow`].
     #[must_use]

@@ -26,8 +26,6 @@
 //!
 //! # Narrowings, by name
 //!
-//! * `ExtractFD` forwards to the schema producer's; `pkg/planner/funcdep` is
-//!   not transcreated (see [`crate::BaseLogicalPlan`]).
 //! * `GroupingMode tipb.GroupingMode`. `tidb-expr` models the same three modes
 //!   for the `GROUPING` function itself, but keeps them in a private module, so
 //!   [`GroupingMode`] here carries them again with the same wire discriminants.

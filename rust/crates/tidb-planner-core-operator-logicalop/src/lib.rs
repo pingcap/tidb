@@ -873,26 +873,9 @@ impl LogicalPlan {
             // Go `LogicalApply` embeds `LogicalJoin` and its `BuildKeyInfo`.
             Self::Apply(op) => op.join.build_key_info(self_schema, child_schema),
             Self::Aggregation(op) => op.build_key_info(self_schema, child_schema),
-            Self::DataSource(op) => {
-                let (index_keys, nullable_unique_keys) = op.index_keys(self_schema);
-                op.build_key_info(self_schema, index_keys);
-                self_schema.nullable_uk = nullable_unique_keys;
-            }
-            Self::TableScan(op) => {
-                let (index_keys, nullable_unique_keys) = op.source.as_ref().map_or_else(
-                    || (Vec::new(), Vec::new()),
-                    |source| source.index_keys(self_schema),
-                );
-                op.build_key_info(self_schema, index_keys);
-                self_schema.nullable_uk = nullable_unique_keys;
-            }
-            Self::IndexScan(op) => {
-                let (index_keys, nullable_unique_keys) = op.source.as_ref().map_or_else(
-                    || (Vec::new(), Vec::new()),
-                    |source| source.index_keys(self_schema),
-                );
-                op.build_key_info(self_schema, index_keys, nullable_unique_keys);
-            }
+            Self::DataSource(op) => op.build_key_info(self_schema),
+            Self::TableScan(op) => op.build_key_info(self_schema),
+            Self::IndexScan(op) => op.build_key_info(self_schema),
             Self::Limit(op) => op.build_key_info(self_schema, child_schema),
             Self::TopN(op) => op.build_key_info(self_schema, child_schema),
             Self::TiKVSingleGather(_) => {

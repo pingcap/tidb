@@ -50,9 +50,13 @@ use tidb_expr::expression::{CorrelatedColumn, Expression};
 use tidb_expr::column_resolver::ColumnResolver;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{
-    columns_of, extract_cor_columns, parse_simple_expr, BuildOptions,
+    column_refs, columns_of, extract_cor_columns, parse_simple_expr, BuildOptions,
 };
 
+use tidb_datatype::FieldTypeFlags;
+use tidb_funcdep::FdSet;
+use tidb_intset::FastIntSet;
+use crate::functional_dependencies::{add_condition_facts, FdExtractionContext};
 use crate::schema_producer;
 use crate::BaseLogicalPlan;
 use tidb_planner_core_base::PossiblePropertiesInfo;
@@ -236,11 +240,12 @@ pub struct DataSource {
     pub ast_index_hints: Vec<tidb_ast::IndexHint>,
     /// Go `IndexHints`: comment-style hints matched to this DataSource.
     pub index_hints: Vec<DataSourceIndexHint>,
-    /// Latest-schema public index IDs used by `ExtractFD` for a connected
-    /// `FOR UPDATE` read when the domain schema changed.
+    /// The latest schema's public index ids, for a connected `FOR UPDATE`
+    /// read when the domain schema changed: Go's `GetLatestIndexInfo` answer
+    /// in `BuildKeyInfo` and `ExtractFD`.
     pub fd_latest_public_index_ids: Option<std::collections::BTreeSet<i64>>,
-    /// Go `DataSource.ExtractFD` returns the PK-only set when its latest-index
-    /// lookup fails.
+    /// That lookup failed: `ExtractFD` answers the integer primary key alone
+    /// and `BuildKeyInfo` no key.
     pub fd_latest_index_lookup_failed: bool,
     /// Go `ds.Table.Type().IsClusterTable()`: the scan reads the TiDB store.
     pub is_cluster_table: bool,
@@ -327,39 +332,6 @@ impl tidb_model::TableInfoHolder for DataSource {
 }
 
 impl DataSource {
-    /// Go `ruleutil.CheckIndexCanBeKey` plus the public-index walk in
-    /// `DataSource.BuildKeyInfo`. The source column list is pruned in lockstep
-    /// with `self_schema`, so matching by column name also rejects a key whose
-    /// column no longer appears in this plan.
-    #[must_use]
-    pub fn index_keys(&self, self_schema: &Schema) -> (Vec<Vec<Column>>, Vec<Vec<Column>>) {
-        let mut strong = Vec::new();
-        let mut nullable = Vec::new();
-        for index in &self.table_indices() {
-            if !index.read().unique || !index.read().is_public() || index.read().has_condition() {
-                continue;
-            }
-            if self
-                .fd_latest_public_index_ids
-                .as_ref()
-                .is_some_and(|indexes| !indexes.contains(&index.read().id))
-            {
-                continue;
-            }
-            let (nullable_key, strong_key) = tidb_planner_core_rule_util::check_index_can_be_key(
-                index,
-                &self.columns,
-                self_schema,
-            );
-            if let Some(key) = strong_key {
-                strong.push(key);
-            } else if let Some(key) = nullable_key {
-                nullable.push(key);
-            }
-        }
-        (strong, nullable)
-    }
-
     /// Go `plancodec.TypeTableScan`, as `DataSource.Init` sets it.
     pub const TYPE: &'static str = "DataSource";
 
@@ -1347,25 +1319,44 @@ impl DataSource {
     }
 
     /// Go `DataSource.BuildKeyInfo(selfSchema, _)`
-    /// (`logical_datasource.go:278`): the table's own keys, taken from the
-    /// index definitions and the integer primary key.
-    ///
-    /// # Blocked
-    ///
-    /// The index walk is `ruleutil.CheckIndexCanBeKey(index, ds.Columns,
-    /// selfSchema)` over `ds.Table.Meta().Indices`, plus a
-    /// `domainmisc.GetLatestIndexInfo` re-read under READ COMMITTED. Neither
-    /// `table.Table` nor `pkg/domain` is transcreated. The dependency-closed
-    /// half — the `PKIsHandle` primary key — is ported whole, and the index
-    /// keys are the caller's to supply as `index_keys`.
-    pub fn build_key_info(&self, self_schema: &mut Schema, index_keys: Vec<Vec<Column>>) {
-        self_schema.pk_or_uk = index_keys;
+    /// (`logical_datasource.go:278`): the table's own keys, from its unique
+    /// indexes and the integer primary key.
+    pub fn build_key_info(&self, self_schema: &mut Schema) {
+        self_schema.pk_or_uk = Vec::new();
+        self_schema.nullable_uk = Vec::new();
+        // "we should check index valid while forUpdateRead"
+        if self.fd_latest_index_lookup_failed {
+            return;
+        }
+        for index in &self.table_indices() {
+            let usable = match &self.fd_latest_public_index_ids {
+                Some(latest) => latest.contains(&index.read().id),
+                None => index.read().is_public(),
+            };
+            if usable {
+                add_index_key(index, &self.columns, self_schema);
+            }
+        }
         if !self.pk_is_handle() {
             return;
         }
         if let Some(column) = self.get_pk_is_handle_col(self_schema).cloned() {
             self_schema.pk_or_uk.push(vec![column]);
         }
+    }
+}
+
+/// Adds the key Go `ruleutil.CheckIndexCanBeKey` finds in `index`.
+pub(crate) fn add_index_key(
+    index: &tidb_model::GoShared<tidb_model::IndexInfo>,
+    columns: &[DataSourceColumn],
+    self_schema: &mut Schema,
+) {
+    let (unique_key, new_key) = tidb_planner_core_rule_util::check_index_can_be_key(index, columns, self_schema);
+    if let Some(key) = new_key {
+        self_schema.pk_or_uk.push(key);
+    } else if let Some(key) = unique_key {
+        self_schema.nullable_uk.push(key);
     }
 }
 
@@ -1510,6 +1501,63 @@ fn add_expr_prefix4_dnf_cond(
 }
 
 impl DataSource {
+    /// Go `DataSource.ExtractFD` (`logical_datasource.go`). The columns are
+    /// Go's `TblCols`, which pruning leaves whole.
+    pub(crate) fn extract_fd(&self, ctx: &mut FdExtractionContext<'_>) -> FdSet {
+        let mut fds = FdSet::new();
+        let table_cols = &*self.table_columns;
+        let has_flag = |column: &Column, flag| {
+            column.get_static_type().is_some_and(|field_type| field_type.has_flag(flag))
+        };
+        let ids = |keep: &dyn Fn(&Column) -> bool| {
+            FastIntSet::new(table_cols.iter().filter(|column| keep(column)).map(|column| column.unique_id))
+        };
+        let all_cols = ids(&|_| true);
+        // "int pk doesn't store its index column in indexInfo."
+        if self.pk_is_handle() {
+            let key_cols = ids(&|column| has_flag(column, FieldTypeFlags::PRI_KEY));
+            fds.add_strict_functional_dependency(key_cols.clone(), all_cols.clone());
+            fds.make_not_null(key_cols);
+        }
+        // "we should check index valid while forUpdateRead"
+        if self.fd_latest_index_lookup_failed {
+            return fds;
+        }
+        // "other indices including common handle."
+        for index in &self.table_indices() {
+            let index = index.read();
+            let dropped = self.fd_latest_public_index_ids.as_ref().is_some_and(|latest| !latest.contains(&index.id));
+            if dropped || !index.is_public() || index.has_condition() || !(index.primary || index.unique) {
+                continue;
+            }
+            // "Note: even the prefix column can also be the FD."
+            let columns = || index.columns.iter_deref().map(|column| &table_cols[column.read().offset as usize]);
+            let key_cols = FastIntSet::new(columns().map(|column| column.unique_id));
+            if index.primary || columns().all(|column| has_flag(column, FieldTypeFlags::NOT_NULL)) {
+                fds.add_strict_functional_dependency(key_cols.clone(), all_cols.clone());
+                fds.make_not_null(key_cols);
+            } else {
+                // "2: null value can be multiple. for this kind of lax to be
+                // strict, we need to make the determinant not-null."
+                fds.add_lax_functional_dependency(key_cols, all_cols.clone());
+            }
+        }
+        // "handle the datasource conditions (maybe pushed down from upper
+        // layer OP)"
+        add_condition_facts(ctx, &mut fds, &self.all_conds);
+        // "the generated column is sequentially dependent on the forward
+        // column."
+        for column in table_cols {
+            if let Some(generated) = column.virtual_expr.as_deref() {
+                // "dig out just for 1 level."
+                let determinant = FastIntSet::new(column_refs(generated).iter().map(|base| base.unique_id));
+                fds.add_strict_functional_dependency(determinant, FastIntSet::new([column.unique_id]));
+            }
+        }
+        fds.make_not_null(ids(&|column| has_flag(column, FieldTypeFlags::NOT_NULL)));
+        fds
+    }
+
     /// This operator's own fields with NO children; see
     /// [`crate::LogicalPlan::clone_shallow`]. A `DataSource` is a
     /// leaf, so this differs from [`Clone`] only in dropping an empty vector.

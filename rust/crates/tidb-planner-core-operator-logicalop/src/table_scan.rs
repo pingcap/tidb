@@ -69,16 +69,9 @@ impl LogicalTableScan {
     }
 
     /// Go `LogicalTableScan.BuildKeyInfo(selfSchema, childSchema)`
-    /// (`logical_table_scan.go:66`): the SOURCE's, delegated whole.
-    ///
-    /// A table scan has the same keys as the table, so it borrows
-    /// [`DataSource::build_key_info`] rather than deriving anything; see that
-    /// body for why the index keys are the caller's to supply.
-    pub fn build_key_info(&self, self_schema: &mut Schema, index_keys: Vec<Vec<Column>>) {
-        match &self.source {
-            Some(source) => source.build_key_info(self_schema, index_keys),
-            None => self_schema.pk_or_uk = index_keys,
-        }
+    /// (`logical_table_scan.go:66`): the source's.
+    pub fn build_key_info(&self, self_schema: &mut Schema) {
+        self.source.as_ref().expect("a table scan has a source").build_key_info(self_schema);
     }
 
     /// Go `LogicalTableScan.PreparePossibleProperties(_, _)`

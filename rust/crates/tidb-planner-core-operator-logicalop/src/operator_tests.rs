@@ -1218,7 +1218,7 @@ fn data_source_build_key_info_adds_the_int_primary_key() {
             }),
     ].into();
     let mut output = schema(&[1, 2]);
-    source.build_key_info(&mut output, Vec::new());
+    source.build_key_info(&mut output);
     assert_eq!(output.pk_or_uk.len(), 1);
     assert_eq!(output.pk_or_uk[0][0].unique_id, 2);
     assert_eq!(source.get_pk_is_handle_col(&output).unwrap().unique_id, 2);
@@ -1247,7 +1247,7 @@ fn data_source_build_key_info_adds_the_int_primary_key() {
     // Without PKIsHandle there is no handle column and no derived key.
     source.set_pk_is_handle(false);
     let mut output = schema(&[1, 2]);
-    source.build_key_info(&mut output, Vec::new());
+    source.build_key_info(&mut output);
     assert!(output.pk_or_uk.is_empty());
     assert!(source.get_pk_is_handle_col(&output).is_none());
     assert_eq!(
@@ -1312,23 +1312,37 @@ fn data_source_unique_index_keys_keep_nullability_and_pruning_semantics() {
             .unwrap()
             .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     }
-    let (strong, nullable) = source.index_keys(&output);
-    assert_eq!(
-        strong[0]
-            .iter()
-            .map(|column| column.unique_id)
-            .collect::<Vec<_>>(),
-        vec![1, 2]
-    );
-    assert!(nullable.is_empty());
+    source.build_key_info(&mut output);
+    let ids = output.pk_or_uk[0].iter().map(|column| column.unique_id).collect::<Vec<_>>();
+    assert_eq!(ids, vec![1, 2]);
+    assert!(output.nullable_uk.is_empty());
 
     source.columns[1].write().and_flag(!u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
-    let (strong, nullable) = source.index_keys(&output);
-    assert!(strong.is_empty());
-    assert_eq!(nullable.len(), 1);
+    source.build_key_info(&mut output);
+    assert!(output.pk_or_uk.is_empty());
+    assert_eq!(output.nullable_uk.len(), 1);
 
-    let (strong, nullable) = source.index_keys(&schema(&[1]));
-    assert!(strong.is_empty() && nullable.is_empty());
+    let mut pruned = schema(&[1]);
+    source.build_key_info(&mut pruned);
+    assert!(pruned.pk_or_uk.is_empty() && pruned.nullable_uk.is_empty());
+
+    // A `FOR UPDATE` read under a changed schema goes by the latest index
+    // states alone, and a failed lookup finds no key, not even the handle.
+    source.columns[1].write().add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
+    let index = source.table_indices()[0].clone();
+    index.write().state = tidb_model::SchemaState::WRITE_REORGANIZATION;
+    source.build_key_info(&mut output);
+    assert!(output.pk_or_uk.is_empty());
+    source.fd_latest_public_index_ids = Some(std::iter::once(index.read().id).collect());
+    source.build_key_info(&mut output);
+    assert_eq!(output.pk_or_uk.len(), 1);
+    source.set_pk_is_handle(true);
+    source.columns[0].write().add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
+    source.build_key_info(&mut output);
+    assert_eq!(output.pk_or_uk.len(), 2);
+    source.fd_latest_index_lookup_failed = true;
+    source.build_key_info(&mut output);
+    assert!(output.pk_or_uk.is_empty());
 }
 
 /// Go `DataSource.HasTiFlash` (`logical_datasource.go:271`): an available
@@ -3316,8 +3330,13 @@ fn table_scan_delegates_keys_and_reports_every_explain_list() {
     ts.source = Some(Box::new({ let mut fixture = DataSource {
         ..DataSource::default()
     }; fixture.set_table_name("t".to_owned()); fixture }));
+    let source = ts.source.as_mut().unwrap();
+    source.set_pk_is_handle(true);
+    let handle = tidb_model::GoShared::new(tidb_model::ColumnInfo::default());
+    handle.write().add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
+    source.columns = vec![handle, tidb_model::GoShared::new(tidb_model::ColumnInfo::default())].into();
     let mut output = schema(&[1, 2]);
-    ts.build_key_info(&mut output, vec![vec![column(1)]]);
+    ts.build_key_info(&mut output);
     assert_eq!(output.pk_or_uk.len(), 1);
 
     let table_only = ts.explain_info();
@@ -3380,12 +3399,12 @@ fn index_scan_finds_the_handle_in_its_own_schema() {
     is.source.as_mut().unwrap().set_pk_is_handle(false);
     assert!(is.get_pk_is_handle_col(&schema(&[1, 2])).is_none());
 
-    // BuildKeyInfo appends it above the caller's index keys.
+    // BuildKeyInfo adds it to the keys of the index paths.
     is.source.as_mut().unwrap().set_pk_is_handle(true);
     let mut output = schema(&[1, 2]);
-    is.build_key_info(&mut output, vec![vec![column(2)]], vec![vec![column(2)]]);
-    assert_eq!(output.pk_or_uk.len(), 2);
-    assert_eq!(output.nullable_uk.len(), 1);
+    is.build_key_info(&mut output);
+    assert_eq!(output.pk_or_uk.len(), 1);
+    assert_eq!(output.pk_or_uk[0][0].unique_id, 1);
 }
 
 /// Go `matchIndicesProp` (`logical_index_scan.go:204`): a PREFIX index cannot

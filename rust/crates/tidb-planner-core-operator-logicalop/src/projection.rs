@@ -30,6 +30,12 @@ use tidb_expr::simple_expr::{
 };
 
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
+use tidb_expr::expr_util::check_non_deterministic;
+use tidb_funcdep::FdSet;
+use tidb_intset::FastIntSet;
+use crate::functional_dependencies::{
+    expression_determinants, is_null_rejected_by_schema, schema_columns, FdExtractionContext,
+};
 use crate::schema_producer;
 use crate::BaseLogicalPlan;
 use tidb_planner_property::stats_info::StatsInfo;
@@ -557,6 +563,73 @@ impl LogicalProjection {
 }
 
 impl LogicalProjection {
+    /// Go `LogicalProjection.ExtractFD` (`logical_projection.go`).
+    pub(crate) fn extract_fd(&self, ctx: &mut FdExtractionContext<'_>) -> FdSet {
+        let mut fds = self.base.extract_fd(ctx);
+        let Some(schema) = self.base.schema_or_child_schema() else {
+            return fds;
+        };
+        let mut output_cols = schema_columns(Some(schema));
+        let mut not_null = FastIntSet::default();
+        for (expression, output) in self.exprs.iter().zip(&schema.columns) {
+            match expression {
+                // "column projected as a new column again."
+                Expression::Column(input) if input.unique_id != output.unique_id => {
+                    fds.add_equivalence(FastIntSet::new([input.unique_id]), FastIntSet::new([output.unique_id]));
+                }
+                Expression::Constant(_) => {
+                    let hash = expression.clone().hash_code().to_vec();
+                    let id = fds.is_hash_code_registered(&hash).unwrap_or_else(|| {
+                        fds.register_unique_id(hash, output.unique_id);
+                        output.unique_id
+                    });
+                    fds.add_constants(FastIntSet::new([id]));
+                }
+                Expression::ScalarFunction(_) => {
+                    let hash = expression.clone().hash_code().to_vec();
+                    let registered = fds.is_hash_code_registered(&hash);
+                    // "If this function is not deterministic, we skip it
+                    // since it not a stable value."
+                    if check_non_deterministic(expression) {
+                        if registered.is_none() {
+                            fds.register_unique_id(hash, 0);
+                        }
+                        continue;
+                    }
+                    let id = registered.unwrap_or(output.unique_id);
+                    if registered.is_none() {
+                        fds.register_unique_id(hash, id);
+                    } else {
+                        fds.add_equivalence(FastIntSet::new([id]), FastIntSet::new([output.unique_id]));
+                    }
+                    let determinants = expression_determinants(expression);
+                    // "the dependent columns in scalar function should be
+                    // also considered as output columns as well."
+                    output_cols.union_with(&determinants);
+                    if is_null_rejected_by_schema(ctx, expression, Some(schema))
+                        || determinants.subset_of(&fds.not_null_cols)
+                    {
+                        not_null.insert(id);
+                    }
+                    fds.add_strict_functional_dependency(determinants, FastIntSet::new([id]));
+                }
+                _ => {}
+            }
+        }
+        fds.make_not_null(not_null);
+        // "select max(a) from t group by b, we should project both `a` & `b`
+        // to maintain the FD down here".
+        fds.project_cols(&output_cols.union(&fds.group_by_cols));
+        // Go `buildProjection` ends a checked query block's group.
+        if self.fd_group_check_complete && fds.has_agg_built {
+            if fds.group_by_cols.equals(&FastIntSet::new([0])) {
+                fds.max_one_row(schema_columns(Some(schema)));
+            }
+            fds.has_agg_built = false;
+        }
+        fds
+    }
+
     /// This operator's own fields with NO children; see
     /// [`crate::LogicalPlan::clone_shallow`].
     #[must_use]

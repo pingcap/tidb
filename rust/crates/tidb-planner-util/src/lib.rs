@@ -19,6 +19,7 @@
 use tidb_jemalloc as _;
 pub mod column_length;
 pub mod column;
+pub mod funcdep_misc;
 pub mod misc;
 pub mod null_misc;
 pub mod path;
