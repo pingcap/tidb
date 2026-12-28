@@ -1,0 +1,162 @@
+## lateral_over_a_using_join_nullifies_only_its_own_columns
+create table a(id int primary key, x int, k int)
+create table b(id int primary key, y int, k int)
+create table c(id int primary key, aid int, z int, k int)
+insert into a values (1,10,1),(2,20,2),(3,30,3)
+insert into b values (1,100,1),(2,200,2),(3,300,9)
+insert into c values (1,1,5,1),(2,1,6,1),(3,2,7,2)
+select * from a join b using(id) left join lateral (select count(*) n from c where c.aid=a.id) d on true
+=> RS 1|10|1|100|1|2;2|20|2|200|2|1;3|30|3|300|9|0
+select * from a join b using(id) left join lateral (select count(*) n from c where c.aid=b.id) d on true
+=> RS 1|10|1|100|1|2;2|20|2|200|2|1;3|30|3|300|9|0
+select * from a join b using(id) left join lateral (select count(*) n from c where c.aid=a.id having count(*)>1) d on true
+=> RS 1|10|1|100|1|2;2|20|2|200|2|NULL;3|30|3|300|9|NULL
+select * from a join b using(id) left join lateral (select count(*) n from c where c.aid=b.id having count(*)>1) d on true
+=> RS 1|10|1|100|1|2;2|20|2|200|2|NULL;3|30|3|300|9|NULL
+select * from a join b using(id) left join lateral (select count(*) n, sum(z) s from c where c.aid=a.id having n>1) d on true
+=> RS 1|10|1|100|1|2|11;2|20|2|200|2|NULL|NULL;3|30|3|300|9|NULL|NULL
+select * from a join b using(id) left join lateral (select count(*) n, sum(z) s from c where c.aid=b.id having n<1) d on true
+=> RS 1|10|1|100|1|NULL|NULL;2|20|2|200|2|NULL|NULL;3|30|3|300|9|0|NULL
+select * from a join b using(id) left join lateral (select sum(z+a.x) s from c where c.aid=a.id) d on true
+=> RS 1|10|1|100|1|31;2|20|2|200|2|27;3|30|3|300|9|NULL
+select * from a join b using(id) left join lateral (select sum(z) s from c where c.aid>b.id) d on true
+=> RS 1|10|1|100|1|7;2|20|2|200|2|NULL;3|30|3|300|9|NULL
+select * from a join b using(id) left join lateral (select max(z) s from c where c.aid=b.id and c.k=a.id) d on true
+=> RS 1|10|1|100|1|6;2|20|2|200|2|7;3|30|3|300|9|NULL
+select * from a join b using(id) left join lateral (select max(z) s from c where c.aid=b.id and c.k=a.k) d on true
+=> RS 1|10|1|100|1|6;2|20|2|200|2|7;3|30|3|300|9|NULL
+select * from a join b using(id) left join lateral (select z, z+1 w from c where c.aid=b.id) d on true
+=> RS 1|10|1|100|1|5|6;1|10|1|100|1|6|7;2|20|2|200|2|7|8;3|30|3|300|9|NULL|NULL
+select * from a join b using(id) left join lateral (select z, z+1 w from c where c.aid=b.id) d on d.z > b.id
+=> RS 1|10|1|100|1|5|6;1|10|1|100|1|6|7;2|20|2|200|2|7|8;3|30|3|300|9|NULL|NULL
+select * from a join b using(id) join lateral (select z, z+b.id w from c where c.aid=b.id) d on true
+=> RS 1|10|1|100|1|5|6;1|10|1|100|1|6|7;2|20|2|200|2|7|9
+select * from a join b using(id) join lateral (select z, z+b.id w from c where c.aid=b.id) d on d.w > a.id
+=> RS 1|10|1|100|1|5|6;1|10|1|100|1|6|7;2|20|2|200|2|7|9
+select * from a join b using(id, k) left join lateral (select count(*) n from c where c.aid=b.id and c.k=b.k having n>0) d on true
+=> RS 1|1|10|100|2;2|2|20|200|1
+select * from a natural join b left join lateral (select count(*) n from c where c.aid=b.id having n>1) d on true
+=> RS 1|1|10|100|2;2|2|20|200|NULL
+select * from a right join b using(id, k) left join lateral (select count(*) n from c where c.aid=a.id having n>0) d on true
+=> RS 1|1|100|10|2;2|2|200|20|1;3|9|300|NULL|NULL
+select * from a left join b using(id, k) left join lateral (select count(*) n from c where c.aid=b.id having n>0) d on true
+=> RS 1|1|10|100|2;2|2|20|200|1;3|3|30|NULL|NULL
+select a.x, d.n from a left join b using(id, k) left join lateral (select count(*) n from c where c.aid=b.id having n>0) d on true
+=> RS 10|2;20|1;30|NULL
+select d.n from a left join b using(id, k) left join lateral (select count(*) n from c where c.aid=b.id) d on true
+=> RS 0;1;2
+select d.n from a join b using(id) left join lateral (select count(*) n, bit_and(z) m from c where c.aid=a.id) d on true where d.m > 1
+=> RS 0;1;2
+select a.id, (select count(*) from c where c.aid=a.id having count(*)>1) from a
+=> RS 1|2;2|NULL;3|NULL
+select a.id, (select count(*) from c where c.aid=a.id) from a join b using(id)
+=> RS 1|2;2|1;3|0
+explain format='brief' select * from a join b using(id) left join lateral (select count(*) n from c where c.aid=a.id) d on true
+=> RS       └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:true, stats:pseudo;    │ └─TableFullScan|10000.00|cop[tikv]|table:b|keep order:true, stats:pseudo;    └─TableReader(Probe)|10000.00|root||data:TableFullScan;    ├─TableReader(Build)|10000.00|root||data:TableFullScan;  │       └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;  │     └─Selection|9990.00|cop[tikv]||not(isnull(test.c.aid));  │   └─HashAgg|7992.00|cop[tikv]||group by:test.c.aid, funcs:count(1)->Column#16;  │ └─TableReader|7992.00|root||data:HashAgg;  └─MergeJoin(Probe)|12500.00|root||inner join, left key:test.a.id, right key:test.b.id;  ├─HashAgg(Build)|7992.00|root||group by:test.c.aid, funcs:count(Column#16)->Column#14, funcs:firstrow(test.c.aid)->test.c.aid;Projection|12500.00|root||test.a.id, test.a.x, test.a.k, test.b.y, test.b.k, ifnull(Column#14, 0)->Column#14;└─HashJoin|12500.00|root||left outer join, left side:MergeJoin, equal:[eq(test.a.id, test.c.aid)]
+explain format='brief' select * from a join b using(id) left join lateral (select count(*) n from c where c.aid=b.id) d on true
+=> RS       └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:true, stats:pseudo;    │ └─TableFullScan|10000.00|cop[tikv]|table:b|keep order:true, stats:pseudo;    └─TableReader(Probe)|10000.00|root||data:TableFullScan;    ├─TableReader(Build)|10000.00|root||data:TableFullScan;  │       └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;  │     └─Selection|9990.00|cop[tikv]||not(isnull(test.c.aid));  │   └─HashAgg|7992.00|cop[tikv]||group by:test.c.aid, funcs:count(1)->Column#16;  │ └─TableReader|7992.00|root||data:HashAgg;  └─MergeJoin(Probe)|12500.00|root||inner join, left key:test.a.id, right key:test.b.id;  ├─HashAgg(Build)|7992.00|root||group by:test.c.aid, funcs:count(Column#16)->Column#14, funcs:firstrow(test.c.aid)->test.c.aid;Projection|12500.00|root||test.a.id, test.a.x, test.a.k, test.b.y, test.b.k, ifnull(Column#14, 0)->Column#14;└─HashJoin|12500.00|root||left outer join, left side:MergeJoin, equal:[eq(test.b.id, test.c.aid)]
+explain format='brief' select * from a join b using(id) left join lateral (select count(*) n from c where c.aid=b.id having count(*)>1) d on true
+=> RS       └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:true, stats:pseudo;    │ └─TableFullScan|10000.00|cop[tikv]|table:b|keep order:true, stats:pseudo;    └─TableReader(Probe)|10000.00|root||data:TableFullScan;    ├─TableReader(Build)|10000.00|root||data:TableFullScan;  │       └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;  │     └─Selection|9990.00|cop[tikv]||not(isnull(test.c.aid));  │   └─HashAgg|7992.00|cop[tikv]||group by:test.c.aid, funcs:count(1)->Column#17;  │ └─TableReader|7992.00|root||data:HashAgg;  └─MergeJoin(Probe)|12500.00|root||inner join, left key:test.a.id, right key:test.b.id;  ├─HashAgg(Build)|7992.00|root||group by:test.c.aid, funcs:count(Column#17)->Column#14, funcs:firstrow(test.c.aid)->test.c.aid;Projection|12500.00|root||test.a.id, test.a.x, test.a.k, test.b.y, test.b.k, if(and(gt(ifnull(Column#14, 0), 1), 1), ifnull(Column#14, 0), <nil>)->Column#15;└─HashJoin|12500.00|root||left outer join, left side:MergeJoin, equal:[eq(test.b.id, test.c.aid)]
+explain format='brief' select * from a join b using(id) left join lateral (select count(*) n from c where c.aid=a.id having count(*)>1) d on true
+=> RS       └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:true, stats:pseudo;    │ └─TableFullScan|10000.00|cop[tikv]|table:b|keep order:true, stats:pseudo;    └─TableReader(Probe)|10000.00|root||data:TableFullScan;    ├─TableReader(Build)|10000.00|root||data:TableFullScan;  │       └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;  │     └─Selection|9990.00|cop[tikv]||not(isnull(test.c.aid));  │   └─HashAgg|7992.00|cop[tikv]||group by:test.c.aid, funcs:count(1)->Column#17;  │ └─TableReader|7992.00|root||data:HashAgg;  └─MergeJoin(Probe)|12500.00|root||inner join, left key:test.a.id, right key:test.b.id;  ├─HashAgg(Build)|7992.00|root||group by:test.c.aid, funcs:count(Column#17)->Column#14, funcs:firstrow(test.c.aid)->test.c.aid;Projection|12500.00|root||test.a.id, test.a.x, test.a.k, test.b.y, test.b.k, if(and(gt(ifnull(Column#14, 0), 1), 1), ifnull(Column#14, 0), <nil>)->Column#15;└─HashJoin|12500.00|root||left outer join, left side:MergeJoin, equal:[eq(test.a.id, test.c.aid)]
+explain format='brief' select * from a join b using(id) left join lateral (select sum(z) s from c where c.aid>b.id) d on true
+=> RS           └─TableFullScan|125000000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;        └─Selection|100000000.00|cop[tikv]||gt(test.c.aid, test.b.id);      └─HashAgg|12500.00|cop[tikv]||funcs:sum(test.c.z)->Column#15;    └─TableReader|12500.00|root||data:HashAgg;  │   └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:true, stats:pseudo;  │ │ └─TableFullScan|10000.00|cop[tikv]|table:b|keep order:true, stats:pseudo;  │ └─TableReader(Probe)|10000.00|root||data:TableFullScan;  │ ├─TableReader(Build)|10000.00|root||data:TableFullScan;  └─HashAgg(Probe)|12500.00|root||funcs:sum(Column#15)->Column#14;  ├─MergeJoin(Build)|12500.00|root||inner join, left key:test.a.id, right key:test.b.id;Projection|12500.00|root||test.a.id, test.a.x, test.a.k, test.b.y, test.b.k, Column#14;└─Apply|12500.00|root||CARTESIAN left outer join, left side:MergeJoin
+explain format='brief' select * from a join b using(id) left join lateral (select sum(z) s from c where c.aid>a.id) d on true
+=> RS         └─TableFullScan|125000000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;      └─Selection|100000000.00|cop[tikv]||gt(test.c.aid, test.a.id);    └─HashAgg|12500.00|cop[tikv]||funcs:sum(test.c.z)->Column#15;  └─TableReader|12500.00|root||data:HashAgg;Apply|12500.00|root||CARTESIAN left outer join, left side:MergeJoin;│   └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:true, stats:pseudo;│ │ └─TableFullScan|10000.00|cop[tikv]|table:b|keep order:true, stats:pseudo;│ └─TableReader(Probe)|10000.00|root||data:TableFullScan;│ ├─TableReader(Build)|10000.00|root||data:TableFullScan;└─HashAgg(Probe)|12500.00|root||funcs:sum(Column#15)->Column#14;├─MergeJoin(Build)|12500.00|root||inner join, left key:test.a.id, right key:test.b.id
+explain format='brief' select * from a join b using(id) left join lateral (select sum(z) s from c where c.aid=a.id and c.k=b.id) d on true
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:true, stats:pseudo;  │ └─TableFullScan|10000.00|cop[tikv]|table:b|keep order:true, stats:pseudo;  └─TableReader(Probe)|10000.00|root||data:TableFullScan;  ├─TableReader(Build)|10000.00|root||data:TableFullScan;HashJoin|12500.00|root||left outer join, left side:MergeJoin, equal:[eq(test.a.id, test.c.aid) eq(test.b.id, test.c.k)];│       └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;│     └─Selection|9980.01|cop[tikv]||not(isnull(test.c.aid)), not(isnull(test.c.k));│   └─HashAgg|7984.01|cop[tikv]||group by:test.c.aid, test.c.k, funcs:sum(test.c.z)->Column#15;│ └─TableReader|7984.01|root||data:HashAgg;└─MergeJoin(Probe)|12500.00|root||inner join, left key:test.a.id, right key:test.b.id;├─HashAgg(Build)|7984.01|root||group by:test.c.aid, test.c.k, funcs:sum(Column#15)->Column#14, funcs:firstrow(test.c.aid)->test.c.aid, funcs:firstrow(test.c.k)->test.c.k
+explain format='brief' select * from a join b using(id) left join lateral (select max(z) s from c where c.aid=b.id and c.k=a.k) d on true
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:true, stats:pseudo;  │ └─TableFullScan|10000.00|cop[tikv]|table:b|keep order:true, stats:pseudo;  └─TableReader(Probe)|10000.00|root||data:TableFullScan;  ├─TableReader(Build)|10000.00|root||data:TableFullScan;HashJoin|12500.00|root||left outer join, left side:MergeJoin, equal:[eq(test.b.id, test.c.aid) eq(test.a.k, test.c.k)];│       └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;│     └─Selection|9980.01|cop[tikv]||not(isnull(test.c.aid)), not(isnull(test.c.k));│   └─HashAgg|7984.01|cop[tikv]||group by:test.c.aid, test.c.k, funcs:max(test.c.z)->Column#15;│ └─TableReader|7984.01|root||data:HashAgg;└─MergeJoin(Probe)|12500.00|root||inner join, left key:test.a.id, right key:test.b.id;├─HashAgg(Build)|7984.01|root||group by:test.c.aid, test.c.k, funcs:max(Column#15)->Column#14, funcs:firstrow(test.c.aid)->test.c.aid, funcs:firstrow(test.c.k)->test.c.k
+explain format='brief' select * from a join b using(id) left join lateral (select z, z+1 w from c where c.aid=b.id) d on true
+=> RS         └─TableFullScan|10000.00|cop[tikv]|table:b|keep order:false, stats:pseudo;      │   └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;      │ └─Selection|9990.00|cop[tikv]||not(isnull(test.c.aid));      └─TableReader(Probe)|10000.00|root||data:TableFullScan;      ├─TableReader(Build)|9990.00|root||data:Selection;    │ └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;    └─HashJoin(Probe)|12487.50|root||left outer join, left side:TableReader, equal:[eq(test.b.id, test.c.aid)];    ├─TableReader(Build)|10000.00|root||data:TableFullScan;  └─HashJoin|15609.38|root||inner join, equal:[eq(test.b.id, test.a.id)];Projection|15609.38|root||test.a.id, test.a.x, test.a.k, test.b.y, test.b.k, test.c.z, plus(test.c.z, 1)->Column#14;└─Projection|15609.38|root||test.a.id, test.a.x, test.a.k, test.b.y, test.b.k, test.c.z
+explain format='brief' select * from a join b using(id) join lateral (select z, z+b.id w from c where c.aid=b.id) d on d.w > a.id
+=> RS         └─TableFullScan|10000.00|cop[tikv]|table:b|keep order:false, stats:pseudo;      │   └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;      │ └─Selection|9990.00|cop[tikv]||not(isnull(test.c.aid));      └─TableReader(Probe)|10000.00|root||data:TableFullScan;      ├─TableReader(Build)|9990.00|root||data:Selection;    │ └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;    └─HashJoin(Probe)|12487.50|root||inner join, equal:[eq(test.c.aid, test.b.id)];    ├─TableReader(Build)|10000.00|root||data:TableFullScan;  └─HashJoin|15609.38|root||inner join, equal:[eq(test.b.id, test.a.id)], other cond:gt(plus(test.c.z, test.b.id), test.a.id);Projection|15609.38|root||test.a.id, test.a.x, test.a.k, test.b.y, test.b.k, test.c.z, plus(test.c.z, test.b.id)->Column#14;└─Projection|15609.38|root||test.a.id, test.a.x, test.a.k, test.b.id, test.b.y, test.b.k, test.c.z
+explain format='brief' select a.id, (select sum(z) from c where c.aid>a.id) from a
+=> RS         └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;      └─Selection|9990.00|cop[tikv]||not(isnull(test.c.aid));    │ └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;    └─TableReader(Probe)|9990.00|root||data:Selection;    ├─TableReader(Build)|10000.00|root||data:TableFullScan;  └─HashJoin|99900000.00|root||CARTESIAN left outer join, left side:TableReader, other cond:gt(test.c.aid, test.a.id);HashAgg|8000.00|root||group by:Column#16, funcs:firstrow(Column#16)->test.a.id, funcs:sum(Column#17)->Column#15;└─Projection|99900000.00|root||test.a.id->Column#16, cast(test.c.z, decimal(10,0) BINARY)->Column#17
+explain format='brief' select a.id, (select sum(z) from c where c.aid=a.id and c.k > a.k) from a
+=> RS         └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;      └─Selection|9980.01|cop[tikv]||not(isnull(test.c.aid)), not(isnull(test.c.k));    │ └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;    └─TableReader(Probe)|9980.01|root||data:Selection;    ├─TableReader(Build)|10000.00|root||data:TableFullScan;  └─HashJoin|12475.01|root||left outer join, left side:TableReader, equal:[eq(test.a.id, test.c.aid)], other cond:gt(test.c.k, test.a.k);HashAgg|8000.00|root||group by:Column#16, funcs:firstrow(Column#16)->test.a.id, funcs:sum(Column#17)->Column#15;└─Projection|12475.01|root||test.a.id->Column#16, cast(test.c.z, decimal(10,0) BINARY)->Column#17
+explain format='brief' select a.x, (select z from c where c.id=a.id) from a
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:true, stats:pseudo;MergeJoin|12500.00|root||left outer join, left side:TableReader, left key:test.a.id, right key:test.c.id;│ └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:true, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─TableReader(Build)|10000.00|root||data:TableFullScan
+explain format='brief' select a.x, (select z+1 from c where c.id=a.id) q from a having q > 3
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:true, stats:pseudo;  │   └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:true, stats:pseudo;  │ └─Selection|8000.00|cop[tikv]||gt(plus(test.c.z, 1), 3);  └─TableReader(Probe)|10000.00|root||data:TableFullScan;  ├─TableReader(Build)|8000.00|root||data:Selection;Projection|10000.00|root||test.a.x, plus(test.c.z, 1)->Column#15;└─MergeJoin|10000.00|root||inner join, left key:test.a.id, right key:test.c.id
+## equalities_over_a_lifted_projection
+create table a(id int primary key, x int, k int)
+create table b(id int primary key, y int, k int)
+create table c(id int primary key, aid int, z int, k int)
+insert into a values (1,6,1),(2,20,2),(3,30,3),(4,8,2)
+insert into b values (1,100,1),(2,200,2),(3,300,9)
+insert into c values (1,1,5,1),(2,1,6,1),(3,2,7,2),(4,4,7,1)
+select * from a left join lateral (select z+1 w from c where c.aid=a.id) d on a.x = d.w
+=> RS 1|6|1|6;2|20|2|NULL;3|30|3|NULL;4|8|2|8
+select * from a left join lateral (select z+a.k w from c where c.aid=a.id) d on a.x = d.w
+=> RS 1|6|1|6;2|20|2|NULL;3|30|3|NULL;4|8|2|NULL
+select * from a left join lateral (select a.k w, z from c where c.aid=a.id) d on a.x = d.w
+=> RS 1|6|1|NULL|NULL;2|20|2|NULL|NULL;3|30|3|NULL|NULL;4|8|2|NULL|NULL
+select * from a join lateral (select z+1 w from c where c.aid=a.id) d on a.x = d.w
+=> RS 1|6|1|6;4|8|2|8
+select * from a join lateral (select a.k+1 w, c.z from c where c.aid=a.id) d on a.x = d.w
+=> RS 
+select * from a join lateral (select 6 w, c.z from c where c.aid=a.id) d on a.x = d.w
+=> RS 1|6|1|6|5;1|6|1|6|6
+select * from a left join lateral (select 6 w, c.z from c where c.aid=a.id) d on a.x = d.w
+=> RS 1|6|1|6|5;1|6|1|6|6;2|20|2|NULL|NULL;3|30|3|NULL|NULL;4|8|2|NULL|NULL
+select * from a where a.x in (select z+1 from c where c.aid=a.id)
+=> RS 1|6|1;4|8|2
+select * from a where a.x not in (select z+1 from c where c.aid=a.id)
+=> RS 2|20|2;3|30|3
+select * from a where a.x in (select a.k+5 from c where c.aid=a.id)
+=> RS 1|6|1
+select * from a where a.x in (select 6 from c where c.aid=a.id)
+=> RS 1|6|1
+select a.id, a.x in (select z+1 from c where c.aid=a.id) from a
+=> RS 1|1;2|0;3|0;4|1
+select a.id, a.x not in (select z+1 from c where c.aid=a.id) from a
+=> RS 1|0;2|1;3|1;4|0
+select a.id, a.x in (select a.k+5 from c where c.aid=a.id) from a
+=> RS 1|1;2|0;3|0;4|0
+select * from a where a.x = (select z+1 from c where c.id=a.id)
+=> RS 1|6|1;4|8|2
+select * from a where a.x = any (select z+a.k from c where c.aid=a.id)
+=> RS 1|6|1
+select a.id, (select sum(z) from c where c.aid=a.id) s from a
+=> RS 1|11;2|7;3|NULL;4|7
+select a.id, (select sum(z+a.x) from c where c.aid=a.id) s from a
+=> RS 1|23;2|27;3|NULL;4|15
+select a.id, (select sum(z) from c where c.aid=a.id and c.k>a.k) s from a
+=> RS 1|NULL;2|NULL;3|NULL;4|NULL
+select a.id, (select count(*) from c where c.aid=a.id and c.k>=a.k) s from a
+=> RS 1|2;2|1;3|0;4|0
+select a.id, (select count(z) from c where c.aid>a.id) s from a
+=> RS 1|2;2|1;3|1;4|0
+explain format='brief' select * from a left join lateral (select z+1 w from c where c.aid=a.id) d on a.x = d.w
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;  │     └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;  │   └─Selection|9990.00|cop[tikv]||not(isnull(test.c.aid));  │ └─TableReader|9990.00|root||data:Selection;  └─TableReader(Probe)|10000.00|root||data:TableFullScan;  ├─Projection(Build)|9990.00|root||test.c.aid, test.c.z, plus(test.c.z, 1)->Column#12;Projection|12487.50|root||test.a.id, test.a.x, test.a.k, plus(test.c.z, 1)->Column#10;└─HashJoin|12487.50|root||left outer join, left side:TableReader, equal:[eq(test.a.id, test.c.aid) eq(test.a.x, Column#12)]
+explain format='brief' select * from a left join lateral (select z+a.k w from c where c.aid=a.id) d on a.x = d.w
+=> RS       └─TableFullScan|100000000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;    └─Selection|80000.00|cop[tikv]||eq(test.c.aid, test.a.id), not(isnull(plus(test.c.z, test.a.k)));  └─TableReader|80000.00|root||data:Selection;Apply|10000.00|root||left outer join, left side:TableReader, equal:[eq(test.a.x, Column#10)];│ └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;└─Projection(Probe)|80000.00|root||plus(test.c.z, test.a.k)->Column#10;├─TableReader(Build)|10000.00|root||data:TableFullScan
+explain format='brief' select * from a left join lateral (select a.k w, z from c where c.aid=a.id) d on a.x = d.w
+=> RS       └─TableFullScan|100000000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;    └─Selection|80000.00|cop[tikv]||eq(test.c.aid, test.a.id), not(isnull(test.a.k));  └─TableReader|80000.00|root||data:Selection;Apply|10000.00|root||left outer join, left side:TableReader, equal:[eq(test.a.x, Column#10)];│ └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;└─Projection(Probe)|80000.00|root||test.a.k->Column#10, test.c.z;├─TableReader(Build)|10000.00|root||data:TableFullScan
+explain format='brief' select * from a join lateral (select z+1 w from c where c.aid=a.id) d on a.x = d.w
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;  │     └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;  │   └─Selection|9990.00|cop[tikv]||not(isnull(test.c.aid));  │ └─TableReader|9990.00|root||data:Selection;  └─TableReader(Probe)|10000.00|root||data:TableFullScan;  ├─Projection(Build)|9990.00|root||test.c.aid, test.c.z, plus(test.c.z, 1)->Column#12;Projection|12487.50|root||test.a.id, test.a.x, test.a.k, plus(test.c.z, 1)->Column#10;└─HashJoin|12487.50|root||inner join, equal:[eq(test.a.id, test.c.aid) eq(test.a.x, Column#12)]
+explain format='brief' select * from a join lateral (select a.k+1 w, c.z from c where c.aid=a.id) d on a.x = d.w
+=> RS       └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;    └─Selection|9990.00|cop[tikv]||not(isnull(test.c.aid));  │   └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;  │ └─Selection|8000.00|cop[tikv]||eq(test.a.x, plus(test.a.k, 1));  └─TableReader(Probe)|9990.00|root||data:Selection;  ├─TableReader(Build)|8000.00|root||data:Selection;Projection|10000.00|root||test.a.id, test.a.x, test.a.k, plus(test.a.k, 1)->Column#10, test.c.z;└─HashJoin|10000.00|root||inner join, equal:[eq(test.a.id, test.c.aid)]
+explain format='brief' select * from a join lateral (select 6 w, c.z from c where c.aid=a.id) d on a.x = d.w
+=> RS       └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;    └─Selection|9990.00|cop[tikv]||not(isnull(test.c.aid));  │   └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;  │ └─Selection|10.00|cop[tikv]||eq(test.a.x, 6);  └─TableReader(Probe)|9990.00|root||data:Selection;  ├─TableReader(Build)|10.00|root||data:Selection;Projection|12.50|root||test.a.id, test.a.x, test.a.k, 6->Column#10, test.c.z;└─HashJoin|12.50|root||inner join, equal:[eq(test.a.id, test.c.aid)]
+explain format='brief' select * from a where a.x in (select z+1 from c where c.aid=a.id)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;HashJoin|8000.00|root||semi join, left side:TableReader, equal:[eq(test.a.id, test.c.aid) eq(test.a.x, Column#12)];│     └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;│   └─Selection|9990.00|cop[tikv]||not(isnull(test.c.aid));│ └─TableReader|9990.00|root||data:Selection;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─Projection(Build)|9990.00|root||test.c.aid, plus(test.c.z, 1)->Column#12
+explain format='brief' select * from a where a.x not in (select z+1 from c where c.aid=a.id)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;HashJoin|8000.00|root||anti semi join, left side:TableReader, equal:[eq(test.a.id, test.c.aid)], other cond:eq(test.a.x, plus(test.c.z, 1));│ └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─TableReader(Build)|10000.00|root||data:TableFullScan
+explain format='brief' select * from a where a.x in (select a.k+5 from c where c.aid=a.id)
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;  └─Selection|9990.00|cop[tikv]||not(isnull(test.c.aid));HashJoin|6400.00|root||semi join, left side:TableReader, equal:[eq(test.a.id, test.c.aid)];│   └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;│ └─Selection|8000.00|cop[tikv]||eq(test.a.x, plus(test.a.k, 5));└─TableReader(Probe)|9990.00|root||data:Selection;├─TableReader(Build)|8000.00|root||data:Selection
+explain format='brief' select * from a where a.x in (select 6 from c where c.aid=a.id)
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;  └─Selection|9990.00|cop[tikv]||not(isnull(test.c.aid));HashJoin|8.00|root||semi join, left side:TableReader, equal:[eq(test.a.id, test.c.aid)];│   └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;│ └─Selection|10.00|cop[tikv]||eq(test.a.x, 6);└─TableReader(Probe)|9990.00|root||data:Selection;├─TableReader(Build)|10.00|root||data:Selection
+explain format='brief' select a.id, a.x in (select z+1 from c where c.aid=a.id) from a
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;HashJoin|10000.00|root||left outer semi join, left side:TableReader, equal:[eq(test.a.id, test.c.aid)], other cond:eq(test.a.x, plus(test.c.z, 1));│ └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─TableReader(Build)|10000.00|root||data:TableFullScan
+explain format='brief' select a.id, (select sum(z+a.x) from c where c.aid=a.id) s from a
+=> RS           └─TableFullScan|100000000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;        └─Selection|100000.00|cop[tikv]||eq(test.c.aid, test.a.id);      └─TableReader|100000.00|root||data:Selection;    └─Projection|100000.00|root||cast(plus(test.c.z, test.a.x), decimal(20,0) BINARY)->Column#16;  │ └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;  └─StreamAgg(Probe)|10000.00|root||funcs:sum(Column#16)->Column#15;  ├─TableReader(Build)|10000.00|root||data:TableFullScan;Projection|10000.00|root||test.a.id, Column#15;└─Apply|10000.00|root||CARTESIAN left outer join, left side:TableReader
+explain format='brief' select a.id, (select count(z) from c where c.aid>a.id) s from a
+=> RS       └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;    └─Selection|9990.00|cop[tikv]||not(isnull(test.c.aid));  │ └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;  └─TableReader(Probe)|9990.00|root||data:Selection;  ├─TableReader(Build)|10000.00|root||data:TableFullScan;HashAgg|8000.00|root||group by:test.a.id, funcs:firstrow(test.a.id)->test.a.id, funcs:count(test.c.z)->Column#15;└─HashJoin|99900000.00|root||CARTESIAN left outer join, left side:TableReader, other cond:gt(test.c.aid, test.a.id)
+explain format='brief' select a.id, (select count(*) from c where c.aid=a.id and c.k>=a.k) s from a
+=> RS           └─TableFullScan|100000000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;        └─Selection|80000.00|cop[tikv]||eq(test.c.aid, test.a.id), ge(test.c.k, test.a.k);      └─StreamAgg|10000.00|cop[tikv]||funcs:count(1)->Column#17;    └─TableReader|10000.00|root||data:StreamAgg;  │ └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;  └─StreamAgg(Probe)|10000.00|root||funcs:count(Column#17)->Column#15;  ├─TableReader(Build)|10000.00|root||data:TableFullScan;Projection|10000.00|root||test.a.id, Column#15;└─Apply|10000.00|root||CARTESIAN left outer join, left side:TableReader
+explain format='brief' select a.x, (select z from c where c.id=a.id) q from a having q > 3
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:true, stats:pseudo;MergeJoin|4166.67|root||inner join, left key:test.a.id, right key:test.c.id;│   └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:true, stats:pseudo;│ └─Selection|3333.33|cop[tikv]||gt(test.c.z, 3);└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─TableReader(Build)|3333.33|root||data:Selection
+explain format='brief' select a.x, q.y from a, lateral (select b.y+c.z y from b, c where b.id=a.id and c.aid=b.id) q where q.y > 3
+=> RS         └─TableFullScan|10000.00|cop[tikv]|table:b|keep order:false, stats:pseudo;      │   └─TableFullScan|10000.00|cop[tikv]|table:c|keep order:false, stats:pseudo;      │ └─Selection|9990.00|cop[tikv]||not(isnull(test.c.aid));      └─TableReader(Probe)|10000.00|root||data:TableFullScan;      ├─TableReader(Build)|9990.00|root||data:Selection;    │ └─TableFullScan|10000.00|cop[tikv]|table:a|keep order:false, stats:pseudo;    └─HashJoin(Probe)|12487.50|root||inner join, equal:[eq(test.c.aid, test.b.id)], other cond:gt(plus(test.b.y, test.c.z), 3);    ├─TableReader(Build)|10000.00|root||data:TableFullScan;  └─HashJoin|15609.38|root||inner join, equal:[eq(test.b.id, test.a.id)];Projection|15609.38|root||test.a.x, plus(test.b.y, test.c.z)->Column#14;└─Projection|15609.38|root||test.a.x, test.b.y, test.c.z

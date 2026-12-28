@@ -46,7 +46,7 @@ use tidb_expr::expr_util::normal_form::{
 };
 use tidb_expr::expr_util::predicates::{is_immutable_func, is_mutable_effects_expr};
 use tidb_expr::expr_util::push_not::push_down_not;
-use tidb_expr::expr_util::substitute::{build_not_null_expr, SubstituteOptions};
+use tidb_expr::expr_util::substitute::{build_not_null_expr, column_substitute_all, SubstituteOptions};
 use tidb_expr::expression::{is_null_rejected, CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{column_refs, extract_columns, extract_cor_columns};
@@ -489,6 +489,83 @@ impl LogicalJoin {
         prepend(&mut self.left_conditions, split.left);
         prepend(&mut self.right_conditions, split.right);
         prepend(&mut self.other_conditions, split.other);
+    }
+
+    /// Go `LogicalJoin.Decorrelate(schema)`: the correlated columns `schema`
+    /// answers become its columns in every condition but the NAEQ ones.
+    pub fn decorrelate(&mut self, schema: &Schema) {
+        for condition in self
+            .left_conditions
+            .iter_mut()
+            .chain(&mut self.right_conditions)
+            .chain(&mut self.other_conditions)
+        {
+            *condition = condition.decorrelate(Some(schema));
+        }
+        for condition in &mut self.equal_conditions {
+            if let Expression::ScalarFunction(function) =
+                Expression::ScalarFunction(condition.clone()).decorrelate(Some(schema))
+            {
+                *condition = function;
+            }
+        }
+    }
+
+    /// Go `LogicalJoin.ColumnSubstituteAll(schema, exprs)`: every condition but
+    /// the NAEQ ones reads `exprs` in place of `schema`'s columns, or, where one
+    /// cannot, none changes and the answer is `true` (Go's `hasFail`). An
+    /// equality that no longer compares two columns, or that one child answers
+    /// alone, leaves the equal conditions.
+    ///
+    /// `schema` is the right child's, whose operator is about to be lifted out;
+    /// `left_schema` is the left child's.
+    pub fn column_substitute_all(
+        &mut self,
+        schema: &Schema,
+        exprs: &[Expression],
+        left_schema: &Schema,
+        opts: &SubstituteOptions<'_>,
+    ) -> bool {
+        let substitute = |condition: &Expression| {
+            let (has_fail, replaced) = column_substitute_all(condition, schema, exprs, opts);
+            (!has_fail).then_some(replaced)
+        };
+        let all = |conditions: &[Expression]| conditions.iter().map(&substitute).collect::<Option<Vec<_>>>();
+        let equal = |condition: &tidb_expr::expression::SharedScalarFunction| {
+            match substitute(&Expression::ScalarFunction(condition.clone()))? {
+                Expression::ScalarFunction(function) => Some(function),
+                _ => None,
+            }
+        };
+        let (Some(left), Some(right), Some(other), Some(equals)) = (
+            all(&self.left_conditions),
+            all(&self.right_conditions),
+            all(&self.other_conditions),
+            self.equal_conditions.iter().map(equal).collect::<Option<Vec<_>>>(),
+        ) else {
+            return true;
+        };
+        self.left_conditions = left;
+        self.right_conditions = right;
+        self.other_conditions = other;
+        self.equal_conditions.clear();
+        // Go walks the equal conditions from the last to the first, so those that
+        // move are appended in that order.
+        for condition in equals.into_iter().rev() {
+            let is_col_op_col = is_col_op_col(&condition).is_some();
+            let expression = Expression::ScalarFunction(condition.clone());
+            if expr_from_schema(&expression, left_schema) {
+                self.left_conditions.push(expression);
+            } else if expr_from_schema(&expression, schema) {
+                self.right_conditions.push(expression);
+            } else if !is_col_op_col {
+                self.other_conditions.push(expression);
+            } else {
+                self.equal_conditions.push(condition);
+            }
+        }
+        self.equal_conditions.reverse();
+        false
     }
 
     /// Go `LogicalJoin.AttachOnConds(onConds)` (`logical_join.go:1142`):
