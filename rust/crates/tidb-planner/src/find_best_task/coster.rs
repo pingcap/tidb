@@ -219,6 +219,13 @@ impl Ver2Coster {
         }
     }
 
+    /// The cost model of the statement `ctx` belongs to.
+    #[must_use]
+    pub fn of_statement(ctx: &tidb_sessionctx::StmtContext) -> Self {
+        Self::from_env(crate::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx))
+            .with_scan_penalty_vars(ctx.allow_prefer_range_scan(), ctx.get_index_force())
+    }
+
     /// The statement's `tidb_opt_prefer_range_scan` and `StmtCtx.IndexForce`,
     /// which Go's `getTableScanPenalty` reads at cost time.
     #[must_use]

@@ -697,13 +697,13 @@ fn the_start_brief_plan_has_no_runtime_stats_whenever_it_is_read() {
     let catalog = tidb_infoschema_perfschema::mock_catalog();
     let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
     let ctx = crate::StmtContext::default().with_executor_runtime_stats_source(Some(coll.clone()));
-    let start = tidb_planner::flat_plan::brief_binary_plan(&ctx, &plan, &catalog, &[], true);
+    let start = tidb_planner::flat_plan::get_brief_binary_plan(&ctx, &plan, &catalog, &[], true);
     let info = crate::explain::process_plan_info_with_brief(&ctx, &plan, &catalog, true);
     // An executor runs before the process list reads the plan.
     coll.get_basic_runtime_stats(7, true)
         .unwrap()
         .record(Duration::from_millis(3), 1);
-    let with_stats = tidb_planner::flat_plan::brief_binary_plan(&ctx, &plan, &catalog, &[], false);
+    let with_stats = tidb_planner::flat_plan::get_brief_binary_plan(&ctx, &plan, &catalog, &[], false);
     assert_ne!(start, with_stats, "the recorded statistics change an encoding made now");
     assert_eq!(&*info.brief_binary_plan.get(), start.as_str());
 }

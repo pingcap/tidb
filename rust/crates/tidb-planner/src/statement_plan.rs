@@ -36,7 +36,6 @@ use crate::optimize::{
 };
 use crate::optimizer::{optimize_built_logical, physical_plan_for_logical};
 use crate::plan_builder::PlanBuilder;
-use crate::stmt_ctx::PlannerStmtCtx as _;
 use tidb_infoschema::table_source::TableSource as _;
 use tidb_planner_core_rule::flags;
 
@@ -1052,9 +1051,7 @@ pub fn query_plan_cost(
         )));
     }
     hooks.prepare_plan(&mut physical, ctx)?;
-    let coster = crate::find_best_task::coster::Ver2Coster::from_env(ctx.optimizer_cost_env())
-        .with_scan_penalty_vars(ctx.allow_prefer_range_scan(), ctx.get_index_force())
-        .with_explain_cache();
+    let coster = crate::find_best_task::coster::Ver2Coster::of_statement(ctx).with_explain_cache();
     Ok(coster
         .plan_cost(
             &physical,

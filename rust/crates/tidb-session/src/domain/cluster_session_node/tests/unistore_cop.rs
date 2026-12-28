@@ -103,6 +103,7 @@ mod fix_a27;
 mod fix_a28;
 mod fix_a29;
 mod fix_a30;
+mod fix_a31;
 mod schema_diffs;
 mod ddl_reorg_errors;
 mod executor_logs;

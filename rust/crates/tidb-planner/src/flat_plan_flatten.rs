@@ -170,6 +170,9 @@ pub struct FlatPhysicalPlan<'a> {
     pub scalar_sub_queries: Vec<FlatPlanTree<'a>>,
     /// Go `buildSideFirst`.
     build_side_first: bool,
+    /// Whether the executors of the plan are built: Go's
+    /// `PhysicalShuffleReceiverStub` is linked into the plan then.
+    executors_built: bool,
     /// Go `ctesToFlatten`.
     ctes_to_flatten: Vec<&'a PhysicalPlan>,
 }
@@ -219,8 +222,29 @@ pub fn flatten_physical_plan<'a>(
     build_side_first: bool,
     scalar_subqueries: &'a [std::sync::Arc<ScalarSubqueryPlan>],
 ) -> FlatPhysicalPlan<'a> {
+    flatten(plan, build_side_first, scalar_subqueries, true)
+}
+
+/// [`flatten_physical_plan`] of the plan as it is before its executors are
+/// built.
+#[must_use]
+pub fn flatten_physical_plan_before_execution<'a>(
+    plan: &'a PhysicalPlan,
+    build_side_first: bool,
+    scalar_subqueries: &'a [std::sync::Arc<ScalarSubqueryPlan>],
+) -> FlatPhysicalPlan<'a> {
+    flatten(plan, build_side_first, scalar_subqueries, false)
+}
+
+fn flatten<'a>(
+    plan: &'a PhysicalPlan,
+    build_side_first: bool,
+    scalar_subqueries: &'a [std::sync::Arc<ScalarSubqueryPlan>],
+    executors_built: bool,
+) -> FlatPhysicalPlan<'a> {
     let mut res = FlatPhysicalPlan {
         build_side_first,
+        executors_built,
         ..FlatPhysicalPlan::default()
     };
     let init = OperatorCtx::init();
@@ -287,6 +311,9 @@ impl<'a> FlatPhysicalPlan<'a> {
     /// Go `flattenRecursively`: appends `origin`'s subtree to `target` and
     /// answers the operator's index.
     fn flatten_recursively(&mut self, origin: FlatOrigin<'a>, info: OperatorCtx, target: &mut FlatPlanTree<'a>) -> usize {
+        if let (false, FlatOrigin::Plan(PhysicalPlan::ShuffleReceiver(receiver))) = (self.executors_built, origin) {
+            return self.flatten_recursively(FlatOrigin::Plan(&receiver.data_source), info, target);
+        }
         target.push(Self::flatten_single(origin, &info));
         let idx = target.len() - 1;
         let mut child_idxs = Vec::new();

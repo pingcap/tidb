@@ -6058,6 +6058,39 @@ fn binary_prepared_execution_keeps_plan_detail_out_of_the_process_list() {
     assert!(!info.brief_binary_plan.is_empty());
 }
 
+/// Go `GetBriefBinaryPlan` encodes each operator's cost, and a CTE's number
+/// is part of its brief name too. The rows are Go master's.
+#[test]
+fn the_plan_of_a_connection_keeps_costs_and_cte_numbers() {
+    let registry = process::ProcessRegistry::default();
+    let mut session = Session::new();
+    let guard = registry.register(45, "root".to_owned(), "localhost".to_owned(), "test".to_owned(), None);
+    session.attach_process(45, guard);
+    session
+        .run("with recursive c as (select 1 n union all select n+1 from c where n<5) select * from c")
+        .unwrap();
+    let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 45).unwrap();
+    let rows = |format| {
+        tidb_plancodec::decode_binary_plan_for_connection(info.brief_binary_plan.get().to_string(), format, false)
+            .unwrap()
+    };
+    let costs: Vec<_> = rows("verbose").into_iter().map(|row| [row[0].clone(), row[1].clone(), row[2].clone()]).collect();
+    assert_eq!(
+        costs,
+        [
+            ["CTEFullScan_17", "1.80", "0.90"],
+            ["CTE_0", "1.80", "0.90"],
+            ["├─Projection_11(Seed Part)", "1.00", "0.10"],
+            ["│ └─TableDual_12", "1.00", "0.00"],
+            ["└─Projection_13(Recursive Part)", "0.80", "57.88"],
+            ["  └─Selection_14", "0.80", "49.90"],
+            ["    └─CTETable_15", "1.00", "0.00"],
+        ]
+    );
+    let brief: Vec<_> = rows("brief").into_iter().map(|row| row[0].clone()).collect();
+    assert_eq!(brief[..2], ["CTEFullScan", "CTE_0"]);
+}
+
 /// Go's connection goes to sleep after `FinishExecuteStmt` registered the
 /// commit statistics on the write's root, so the brief binary plan the sleep
 /// re-encodes carries `commit_txn` (see `unistore_cop.rs`

@@ -19,7 +19,6 @@
 //! plain `EXPLAIN` only renders it and never executes the target statement.
 
 mod memory_debug;
-use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 use crate::builder::ExecutorBuilder;
 use crate::adapter::exec_stmt::record_tiflash_contained;
 use crate::mem_table_retrieval::{prepare_execution_plan, prepare_execution_plan_node};
@@ -37,7 +36,7 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_sessionctx::explain_format::ExplainFormat;
 #[allow(unused_imports)]
 use tidb_planner::flat_plan::*;
-pub use tidb_planner::flat_plan::{brief_binary_plan, normalize_flat_plan};
+pub use tidb_planner::flat_plan::{get_brief_binary_plan, normalize_flat_plan};
 
 
 
@@ -139,56 +138,26 @@ fn plan_encodings(
     scalar_subqueries: &[std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryPlan>],
 ) -> (String, String) {
     // Go flattens the plan once, before its executors are built.
-    let mut full = physical_explain_roots(
-        None,
-        statement_context,
-        statement_context,
-        false,
-        physical,
-        catalog,
-        statement_context.executor_runtime_stats_source().is_some(),
-        false,
-        scalar_subqueries,
-    );
-    tidb_planner::flat_plan::drop_shuffle_receivers(&mut full);
-    tidb_planner::flat_plan::ctes_into_plan_order(physical, &mut full);
-    mock_plan_row_count(physical, &mut full);
+    let flat = flatten_physical_plan_before_execution(physical, false, scalar_subqueries);
+    let coster = Ver2Coster::of_statement(statement_context).with_explain_cache();
+    let mut plan = ExplainRenderer::new(statement_context, statement_context, catalog)
+        .with_costs(Some(&coster))
+        .with_runtime(statement_context.executor_runtime_stats_source().is_some())
+        .render(&flat);
+    mock_plan_row_count(physical, &mut plan.main);
     let mut encoded = String::new();
-    for root in &full {
-        encode_observed_operator(root, 0, &mut encoded);
+    for root in std::iter::once(&plan.main).chain(&plan.ctes).chain(&plan.scalar_sub_queries) {
+        encode_flat_plan_tree(root, 0, &mut encoded);
     }
-    let encoded_plan = if encoded.is_empty() {
-        String::new()
-    } else {
-        tidb_plancodec::compress(encoded.as_bytes())
-    };
-    let coster = Ver2Coster::from_env(statement_context.optimizer_cost_env())
-        .with_scan_penalty_vars(
-            statement_context.allow_prefer_range_scan(),
-            statement_context.get_index_force(),
-        )
-        .with_explain_cache();
-    let mut costed = physical_explain_roots(
-        Some(&coster),
-        statement_context,
-        statement_context,
-        false,
-        physical,
-        catalog,
-        false,
-        false,
-        scalar_subqueries,
-    );
-    tidb_planner::flat_plan::drop_shuffle_receivers(&mut costed);
-    mock_plan_row_count(physical, &mut costed);
-    (encoded_plan, explain_binary_plan(statement_context, physical, costed))
+    let encoded_plan = tidb_plancodec::compress(encoded.as_bytes());
+    (encoded_plan, binary_plan_str_from_flat_plan(statement_context, plan, false))
 }
 
 /// Go `EncodeFlatPlan`'s `mockPlanRowCount`: every operator of the main
 /// plan's select part (`FlatPlanTree.GetSelectPlan`: below a DML root, up to
 /// its foreign-key checks and cascades) gets the failpoint's row count. Go
 /// sets it on the plans themselves, so the binary plan carries it too.
-fn mock_plan_row_count(physical: &PhysicalPlan, roots: &mut [ExplainOperator]) {
+fn mock_plan_row_count(physical: &PhysicalPlan, main: &mut ExplainOperator) {
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/mockPlanRowCount", |value| {
         fn set(operator: &mut ExplainOperator, rows: f64) {
             operator.estimated_rows = Some(rows);
@@ -197,9 +166,6 @@ fn mock_plan_row_count(physical: &PhysicalPlan, roots: &mut [ExplainOperator]) {
             }
         }
         let rows = value.int() as f64;
-        let Some(main) = roots.first_mut() else {
-            return;
-        };
         match physical {
             PhysicalPlan::Dml(_) => {
                 for child in main
@@ -307,10 +273,10 @@ impl tidb_stmtctx::PlanRenderer for StatementPlanRenderer {
     fn brief(&self, with_runtime_stats: bool) -> std::sync::Arc<str> {
         let render = || {
             if with_runtime_stats {
-                return brief_binary_plan(&self.ctx, &self.plan, &self.catalog, &self.scalar_subqueries, false).into();
+                return get_brief_binary_plan(&self.ctx, &self.plan, &self.catalog, &self.scalar_subqueries, false).into();
             }
             let ctx = self.ctx.clone().with_executor_runtime_stats_source(None);
-            brief_binary_plan(&ctx, &self.plan, &self.catalog, &self.scalar_subqueries, true).into()
+            get_brief_binary_plan(&ctx, &self.plan, &self.catalog, &self.scalar_subqueries, true).into()
         };
         std::sync::Arc::clone(self.brief[usize::from(with_runtime_stats)].get_or_init(render))
     }
@@ -507,7 +473,7 @@ fn explain_ru_rows(
     scalar_subqueries: &[std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryPlan>],
     writes: crate::statement_ru_plan_walk::StatementRuWriteSnapshot,
 ) -> ExplainRows {
-    let flat = tidb_planner::flat_plan::flatten_physical_plan(physical, true, scalar_subqueries);
+    let flat = flatten_physical_plan(physical, true, scalar_subqueries);
     let source = statement_context.executor_runtime_stats_source();
     // Go: without a collector nothing is registered, and RenderResult falls
     // back to the legacy rendering.
@@ -575,32 +541,18 @@ fn render_physical_plan(
             crate::statement_ru_plan_walk::StatementRuWriteSnapshot::default(),
         ));
     }
-    if matches!(format, ExplainFormat::TidbJson | ExplainFormat::Binary) {
+    let renderer = ExplainRenderer::new(eval_ctx, statement_context, catalog).with_runtime(runtime);
+    if matches!(format, ExplainFormat::TidbJson) {
+        let plan = renderer.render(&flatten_physical_plan(physical, true, scalar_subqueries));
+        let roots: Vec<_> = plan.into_roots().collect();
+        return Ok(vec![vec![text(&explain_tidb_json(&roots, analyze, total_memory_consumed(statement_context, analyze)))]]);
+    }
+    if matches!(format, ExplainFormat::Binary) {
         // Go's binary operator carries `getPlanCost` (cost model ver2).
-        let coster = matches!(format, ExplainFormat::Binary).then(|| {
-            Ver2Coster::from_env(statement_context.optimizer_cost_env())
-                .with_scan_penalty_vars(
-                    statement_context.allow_prefer_range_scan(),
-                    statement_context.get_index_force(),
-                )
-                .with_explain_cache()
-        });
-        let roots = physical_explain_roots(
-            coster.as_ref(),
-            eval_ctx,
-            statement_context,
-            false,
-            physical,
-            catalog,
-            runtime,
-            false,
-            scalar_subqueries,
-        );
-        return Ok(if matches!(format, ExplainFormat::TidbJson) {
-            vec![vec![text(&explain_tidb_json(&roots, analyze, total_memory_consumed(statement_context, analyze)))]]
-        } else {
-            vec![vec![text(&explain_binary_plan(statement_context, physical, roots))]]
-        });
+        let coster = Ver2Coster::of_statement(statement_context).with_explain_cache();
+        let plan =
+            renderer.with_costs(Some(&coster)).render(&flatten_physical_plan(physical, false, scalar_subqueries));
+        return Ok(vec![vec![text(&binary_plan_str_from_flat_plan(statement_context, plan, false))]]);
     }
     if matches!(format, ExplainFormat::Hint) {
         // Go `ExplainFormatHint`: the hints that reproduce the plan, then the
@@ -622,30 +574,18 @@ fn render_physical_plan(
         ExplainFormat::Verbose | ExplainFormat::CostTrace | ExplainFormat::TrueCardCost
     ))
     .then(|| {
-        Ver2Coster::from_env(statement_context.optimizer_cost_env())
-            .with_scan_penalty_vars(
-                statement_context.allow_prefer_range_scan(),
-                statement_context.get_index_force(),
-            )
+        Ver2Coster::of_statement(statement_context)
             // Go encodes the plan (`binaryOpFromFlatOp`'s `getPlanCost`)
             // before it renders, which traces what planning did not price.
             .with_cost_trace(matches!(format, ExplainFormat::CostTrace))
             .with_explain_cache()
     });
-    let roots = physical_explain_roots(
-        coster.as_ref(),
-        eval_ctx,
-        statement_context,
-        false,
-        physical,
-        catalog,
-        runtime,
-        ignore_explain_id_suffix,
-        scalar_subqueries,
-    );
+    let plan = (renderer.with_costs(coster.as_ref()))
+        .with_ignore_explain_id_suffix(ignore_explain_id_suffix)
+        .render(&flatten_physical_plan(physical, true, scalar_subqueries));
 
     let mut rows = Vec::new();
-    for root in roots {
+    for root in plan.into_roots() {
         let mut explain = PlannerExplain::new(format, analyze, root);
         let mut explain_context = PlannerExplainContext::default();
         let rendered = explain

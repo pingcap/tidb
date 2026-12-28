@@ -150,10 +150,12 @@ pub struct ExplainOperator {
     /// An identifier that overrides `operator_id` in every format, Go's
     /// `CTEDefinition.ExplainID` (`CTE_<IDForStorage>`, never suffix-stripped).
     pub fixed_id: Option<String>,
-    /// Whether `children` were swapped to put the build side first. Go's
-    /// `FlattenPhysicalPlan(plan, buildSideFirst)` does that for the row and
-    /// `tidb_json` formats but not for `binary`, which keeps plan order.
-    pub build_side_swapped: bool,
+    /// Go `FlatOperator.NeedReverseDriverSide`: the children are in plan
+    /// order, probe side first.
+    pub need_reverse_driver_side: bool,
+    /// The operator information without identifier suffixes, which Go's
+    /// brief binary plan keeps beside the full one.
+    pub brief_operator_info: String,
 }
 
 impl ExplainOperator {
@@ -176,7 +178,8 @@ impl ExplainOperator {
             operator_info: String::new(),
             children: Vec::new(),
             fixed_id: None,
-            build_side_swapped: false,
+            need_reverse_driver_side: false,
+            brief_operator_info: String::new(),
         }
     }
 
@@ -246,15 +249,16 @@ impl ExplainOperator {
     /// form drops the `_N` suffix.
     #[must_use]
     pub fn explain_id(&self, brief: bool) -> String {
-        if let Some(id) = &self.fixed_id {
-            return format!("{id}{}", self.label);
+        format!("{}{}", self.name(brief), self.label)
+    }
+
+    /// Go `ExplainID().String()`.
+    pub(crate) fn name(&self, brief: bool) -> String {
+        match &self.fixed_id {
+            Some(id) => id.clone(),
+            None if brief => self.operator.clone(),
+            None => format!("{}_{}", self.operator, self.id),
         }
-        let id = if brief {
-            self.operator.clone()
-        } else {
-            format!("{}_{}", self.operator, self.id)
-        };
-        format!("{id}{}", self.label)
     }
 }
 

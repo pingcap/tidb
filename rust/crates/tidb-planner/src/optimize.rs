@@ -2003,20 +2003,10 @@ pub fn gen_brief_plan(
     // Go `ExplainFlatPlanInRowFormat(FlattenPhysicalPlan(p, false), brief)`
     // with `IgnoreExplainIDSuffix`: the brief rows in plan order, not build
     // side first.
-    let mut roots = crate::flat_plan::physical_explain_roots(
-        None,
-        ctx,
-        ctx,
-        false,
-        &physical,
-        catalog,
-        false,
-        true,
-        &scalar_subqueries,
-    );
-    crate::flat_plan::ctes_into_plan_order(&physical, &mut roots);
+    let flat = crate::flat_plan::flatten_physical_plan(&physical, false, &scalar_subqueries);
+    let plan = crate::flat_plan::ExplainRenderer::new(ctx, ctx, catalog).with_ignore_explain_id_suffix(true).render(&flat);
     let mut plan_text: Vec<Vec<String>> = Vec::new();
-    for root in roots.into_iter().map(crate::flat_plan::into_plan_order) {
+    for root in plan.into_roots() {
         let mut explain = crate::explain::Explain::new(
             tidb_sessionctx::explain_format::ExplainFormat::Brief,
             false,
