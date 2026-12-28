@@ -412,12 +412,14 @@ func ResetMockAutoRandIDRetryCount(failTimes int64) {
 	atomic.StoreInt64(&mockAutoRandIDRetryCount, failTimes)
 }
 
+func noopMemFootprintHook(uint64) {}
+
 // Commit overrides the Transaction interface.
 func (txn *LazyTxn) Commit(ctx context.Context) error {
 	defer txn.reset()
 	// Commit and its deferred cleanup may release MemDB memory after the session
 	// tracker has been killed. Match Rollback's protection for that terminal phase.
-	txn.SetMemoryFootprintChangeHook(func(uint64) {})
+	txn.SetMemoryFootprintChangeHook(noopMemFootprintHook)
 
 	txn.mu.Lock()
 	txn.updateState(txninfo.TxnCommitting)
@@ -468,7 +470,7 @@ func (txn *LazyTxn) Rollback() error {
 	// mockSlowRollback is used to mock a rollback which takes a long time
 	failpoint.Inject("mockSlowRollback", func(_ failpoint.Value) {})
 	// When rolling back a txn, swap with a dummy hook to avoid operations on an invalid memory tracker.
-	txn.SetMemoryFootprintChangeHook(func(uint64) {})
+	txn.SetMemoryFootprintChangeHook(noopMemFootprintHook)
 	return txn.Transaction.Rollback()
 }
 
@@ -742,7 +744,7 @@ func (tf *txnFuture) wait() (kv.Transaction, error) {
 // Put this function here is to avoid cycle import.
 func (s *session) HasDirtyContent(tid int64) bool {
 	// There should not be dirty content in a txn with pipelined memdb, and it also doesn't support Iter function.
-	if s.txn.Transaction == nil || s.txn.Transaction.IsPipelined() {
+	if s.txn.Transaction == nil || s.txn.Transaction.IsPipelined() || s.txn.GetMemBuffer().Len() == 0 {
 		return false
 	}
 	seekKey := tablecodec.EncodeTablePrefix(tid)

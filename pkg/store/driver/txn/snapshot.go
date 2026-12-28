@@ -87,6 +87,15 @@ func (s *tikvSnapshot) IterReverse(k kv.Key, lowerBound kv.Key) (kv.Iterator, er
 	return &tikvScanner{scanner.(*txnsnapshot.Scanner)}, err
 }
 
+// SetSessionOptions applies common session-derived options in one typed call without interface boxing.
+func (s *tikvSnapshot) SetSessionOptions(readReplicaScope string, taskID uint64, readTimeoutMS uint64, resourceGroupName, explicitReqSourceType string) {
+	s.KVSnapshot.SetReadReplicaScope(readReplicaScope)
+	s.KVSnapshot.SetTaskID(taskID)
+	s.KVSnapshot.SetKVReadTimeout(time.Duration(readTimeoutMS * uint64(time.Millisecond)))
+	s.KVSnapshot.SetResourceGroupName(resourceGroupName)
+	s.KVSnapshot.SetExplicitRequestSourceType(explicitReqSourceType)
+}
+
 func (s *tikvSnapshot) SetOption(opt int, val any) {
 	switch opt {
 	case kv.IsolationLevel:

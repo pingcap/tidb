@@ -33,14 +33,16 @@ type TableNameW struct {
 type NodeW struct {
 	Node       ast.Node
 	resolveCtx *Context
+	inlineCtx  Context
 }
 
 // NewNodeW creates a NodeW.
 func NewNodeW(node ast.Node) *NodeW {
-	return &NodeW{
-		Node:       node,
-		resolveCtx: NewContext(),
+	n := &NodeW{
+		Node: node,
 	}
+	n.resolveCtx = &n.inlineCtx
+	return n
 }
 
 // NewNodeWWithCtx creates a NodeW with the given Context.
@@ -71,13 +73,14 @@ type Context struct {
 
 // NewContext creates a Context.
 func NewContext() *Context {
-	return &Context{
-		tableNames: make(map[*ast.TableName]*TableNameW),
-	}
+	return &Context{}
 }
 
 // AddTableName adds the AST table name and its corresponding TableNameW to the Context.
 func (c *Context) AddTableName(tableNameW *TableNameW) {
+	if c.tableNames == nil {
+		c.tableNames = make(map[*ast.TableName]*TableNameW)
+	}
 	c.tableNames[tableNameW.TableName] = tableNameW
 }
 

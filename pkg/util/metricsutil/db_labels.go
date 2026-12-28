@@ -21,10 +21,12 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 )
 
+var emptyDBNames = []string{""}
+
 // GetDBNames returns the database labels for SQL metrics, honoring RecordDBLabel.
 func GetDBNames(vars *variable.SessionVars) []string {
 	if vars == nil || !config.GetGlobalConfig().Status.RecordDBLabel {
-		return []string{""}
+		return emptyDBNames
 	}
 	dbNames := make(map[string]struct{})
 	if vars.StmtCtx != nil {
