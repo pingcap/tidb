@@ -10,7 +10,7 @@
 //! under `time.Local` = Asia/Shanghai.
 
 use super::kv_encode::TableKVEncoder;
-use super::{ASTArgs, LoadDataController, Plan};
+use super::{ASTArgs, LoadDataController};
 use tidb_datatype::Datum;
 use tidb_lightning_backend_encode::{EncodingConfig, SessionOptions};
 use tidb_lightning_backend_kv::PanickingAllocators;
@@ -24,7 +24,7 @@ fn build_table(line: usize) -> (tidb_table::tables::TableCommon, Vec<(Vec<u8>, V
         tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).unwrap();
     let tidb_ast::Stmt::Dml(dml) = tidb_parser::parse("import into a from '/x.csv'").unwrap() else { unreachable!() };
     let tidb_ast::DmlStmt::ImportInto(stmt) = dml.as_ref() else { unreachable!() };
-    let ctrl = LoadDataController::new(Plan::new_import_plan(stmt, 1, "").unwrap(), table.clone(), ASTArgs::default()).unwrap();
+    let ctrl = LoadDataController::new(crate::import::tests::import_plan(stmt, 1, "").unwrap(), table.clone(), ASTArgs::default()).unwrap();
     let cfg = EncodingConfig {
         session_options: SessionOptions {
             sql_mode: tidb_mysql::ModeStrictAllTables.0,

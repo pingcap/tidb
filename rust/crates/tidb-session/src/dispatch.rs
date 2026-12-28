@@ -3346,27 +3346,6 @@ impl Session {
                 DmlStmt::Insert(insert) => self.exec_cached_insert(insert, &stmt, dml_plan),
                 DmlStmt::Update(update) => self.exec_cached_update(update, &stmt, dml_plan),
                 DmlStmt::Delete(delete) => self.exec_cached_delete(delete, &stmt, dml_plan),
-                DmlStmt::ImportInto(import) => {
-                    // Go `PlanBuilder.buildImportInto` checks assignments
-                    // before `ImportIntoExec.Next` builds the import plan.
-                    tidb_planner::import_into::check_import_into_input_vars(import).map_err(
-                        |error| {
-                            DriverError::Mysql(tidb_terror::MysqlError::unknown(
-                                error.message(),
-                            ))
-                        },
-                    )?;
-                    self.check_table_mode(&stmt)?;
-                    // Physical ingest and the import task owner are still
-                    // absent; successful validation must not write rows.
-                    tidb_executor_importer::import_into_options::validate_import_into_options(
-                        import,
-                        &self.cloud_storage_allowed_endpoints().unwrap_or_default(),
-                    )
-                        .and_then(|()| {
-                            Err(DriverError::unsupported("IMPORT INTO is not supported yet"))
-                        })
-                }
                 DmlStmt::Call(_) => {
                     // go's unsupported-statement wall names the AST node:
                     // `executor/executor.go`'s `Unsupported type

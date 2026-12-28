@@ -155,7 +155,7 @@ fn table(name: &str) -> (tidb_model::TableInfo, TableCommon) {
 fn encoder(meta: &tidb_model::TableInfo, table: &TableCommon) -> TableKVEncoder {
     let tidb_ast::Stmt::Dml(dml) = tidb_parser::parse("import into t from '/x.csv'").unwrap() else { unreachable!() };
     let tidb_ast::DmlStmt::ImportInto(stmt) = dml.as_ref() else { unreachable!() };
-    let plan = Plan::new_import_plan(stmt, 1, "").unwrap();
+    let plan = Plan::new_import_plan_from_input(stmt, "test", 1, meta.clone(), &Default::default(), 1, "").unwrap();
     let ctrl = LoadDataController::new(plan, table.clone(), ASTArgs::default()).unwrap();
     let cfg = EncodingConfig {
         session_options: Default::default(),

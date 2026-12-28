@@ -15,7 +15,7 @@
 
 use super::chunk_process::{Chunk, ChunkProcessor, DeliverTo, QueryChunk};
 use super::kv_encode::TableKVEncoder;
-use super::{ASTArgs, LoadDataController, Plan};
+use super::{ASTArgs, LoadDataController};
 use serde_json::Value;
 use std::sync::Arc;
 use tidb_gocontext::Context;
@@ -104,7 +104,7 @@ fn go_capture_encoder(rec: &Value) -> (LoadDataController, TableKVEncoder) {
     let meta = tidb_meta::value::parse_table_info(rec["table_info"].to_string().as_bytes(), 0).unwrap();
     let table = tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).unwrap();
     let stmt = import(rec["import"].as_str().unwrap());
-    let mut plan = Plan::new_import_plan(&stmt, 6, "").unwrap();
+    let mut plan = crate::import::tests::import_plan(&stmt, 6, "").unwrap();
     let sql_mode = tidb_mysql::get_sql_mode(rec["sql_mode"].as_str().unwrap()).unwrap().0;
     plan.sql_mode = sql_mode;
     let args = ASTArgs {
@@ -311,7 +311,7 @@ fn import_selected_rows_writes_the_rows_kvs() {
     let meta = tidb_meta::value::parse_table_info(rec["table_info"].to_string().as_bytes(), 0).unwrap();
     let table = tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).unwrap();
     let stmt = import("import into t from select * from s");
-    let mut plan = Plan::new_import_plan(&stmt, 2, "").unwrap();
+    let mut plan = crate::import::tests::import_plan(&stmt, 2, "").unwrap();
     plan.sql_mode = tidb_mysql::get_sql_mode(rec["sql_mode"].as_str().unwrap()).unwrap().0;
     plan.table_info = Some(meta.clone());
     let args = ASTArgs { columns_and_user_vars: Vec::new(), column_assignments: Vec::new() };
@@ -353,7 +353,7 @@ fn mock_import_from_select_err_fails_before_the_data_engine_import() {
     let meta = tidb_meta::value::parse_table_info(rec["table_info"].to_string().as_bytes(), 0).unwrap();
     let table = tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).unwrap();
     let stmt = import("import into t from select * from s");
-    let mut plan = Plan::new_import_plan(&stmt, 2, "").unwrap();
+    let mut plan = crate::import::tests::import_plan(&stmt, 2, "").unwrap();
     plan.sql_mode = tidb_mysql::get_sql_mode(rec["sql_mode"].as_str().unwrap()).unwrap().0;
     plan.table_info = Some(meta.clone());
     let args = ASTArgs { columns_and_user_vars: Vec::new(), column_assignments: Vec::new() };
@@ -404,7 +404,7 @@ fn a_global_sort_importer_limits_writes_and_has_no_sort_dir() {
     };
     let new_importer = |cloud_storage_uri: &str| {
         let table = tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).unwrap();
-        let mut plan = Plan::new_import_plan(&import("import into t from '/x.csv'"), 2, "").unwrap();
+        let mut plan = crate::import::tests::import_plan(&import("import into t from '/x.csv'"), 2, "").unwrap();
         plan.cloud_storage_uri = cloud_storage_uri.to_owned();
         plan.max_write_speed = 10 << 20;
         plan.table_info = Some(meta.clone());
@@ -437,7 +437,7 @@ fn test_start_disk_quota_check() {
     let rec: Value = serde_json::from_str(line).unwrap();
     let meta = tidb_meta::value::parse_table_info(rec["table_info"].to_string().as_bytes(), 0).unwrap();
     let table = tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).unwrap();
-    let mut plan = Plan::new_import_plan(&import("import into t from select * from s"), 2, "").unwrap();
+    let mut plan = crate::import::tests::import_plan(&import("import into t from select * from s"), 2, "").unwrap();
     plan.table_info = Some(meta);
     let ctrl = LoadDataController::new(plan, table, ASTArgs::default()).unwrap();
     let ctx = Context::background();
@@ -464,7 +464,7 @@ fn a_full_disk_keeps_its_class_through_the_import() {
     let rec: Value = serde_json::from_str(line).unwrap();
     let meta = tidb_meta::value::parse_table_info(rec["table_info"].to_string().as_bytes(), 0).unwrap();
     let table = tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).unwrap();
-    let mut plan = Plan::new_import_plan(&import("import into t from select * from s"), 2, "").unwrap();
+    let mut plan = crate::import::tests::import_plan(&import("import into t from select * from s"), 2, "").unwrap();
     plan.table_info = Some(meta.clone());
     let args = ASTArgs { columns_and_user_vars: Vec::new(), column_assignments: Vec::new() };
     let ctrl = LoadDataController::new(plan, table, args).unwrap();

@@ -8193,7 +8193,6 @@ dependencies = [
  "sha2",
  "signal-hook",
  "smallvec",
- "snap",
  "tempfile",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -8412,7 +8411,6 @@ dependencies = [
  "tonic",
  "tracing",
  "uuid",
- "zstd",
 ]
 
 [[package]]

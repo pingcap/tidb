@@ -157,35 +157,6 @@ impl Plan {
         self.charset = Some("utf8mb4".to_owned());
     }
 
-    /// Go `newDefaultLineFieldsInfo` and `NewImportPlan`'s interpretation defaults.
-    pub fn new_import_plan(
-        stmt: &ImportIntoStmt,
-        target_node_cpu_cnt: usize,
-        cloud_storage_uri: &str,
-    ) -> Result<Self, DriverError> {
-        let (path, format, data_source_type) = match &stmt.source {
-            ImportSource::File { path, format } => (
-                path.clone(),
-                format.as_deref().unwrap_or("auto").to_ascii_lowercase(),
-                "file",
-            ),
-            ImportSource::Select(_) => (String::new(), "auto".to_owned(), "query"),
-        };
-        let mut plan = Self {
-            path,
-            format,
-            data_source_type: data_source_type.to_owned(),
-            in_import_into: true,
-            fields_terminated_by: ",".to_owned(),
-            fields_enclosed_by: "\"".to_owned(),
-            fields_escaped_by: "\\".to_owned(),
-            field_null_def: vec!["\\N".to_owned()],
-            ..Self::default()
-        };
-        plan.init_options(stmt, target_node_cpu_cnt, cloud_storage_uri, "")?;
-        Ok(plan)
-    }
-
     /// Go `LoadDataController.checkFieldParams`, which reads the plan only.
     pub fn check_field_params(&self) -> Result<(), DriverError> {
         let p = self;
@@ -218,66 +189,6 @@ impl Plan {
                 "FIELDS ENCLOSED BY and TERMINATED BY must not be prefix of each other",
             ));
         }
-        Ok(())
-    }
-
-    /// Go `Plan.initOptions`: retain each validated value for the controller.
-    pub fn init_options(
-        &mut self,
-        stmt: &ImportIntoStmt,
-        target_node_cpu_cnt: usize,
-        cloud_storage_uri: &str,
-        allowed_endpoints: &str,
-    ) -> Result<(), DriverError> {
-        self.init_default_options(target_node_cpu_cnt, cloud_storage_uri);
-        import_into_options::validate_import_into_options_with_cloud_storage(
-            stmt,
-            cloud_storage_uri,
-            allowed_endpoints,
-        )?;
-        self.specified_option_names.clear();
-        for opt in &stmt.options {
-            self.specified_option_names.insert(opt.name.clone());
-            let text = || import_into_options::as_string(opt);
-            let integer = || import_into_options::as_int(opt);
-            let bytes = || {
-                text().map(|text| {
-                    import_into_options::ram_in_bytes(&text).expect("validated byte size")
-                })
-            };
-            match opt.name.as_str() {
-                "character_set" => self.charset = Some(text()?),
-                "fields_terminated_by" => self.fields_terminated_by = text()?,
-                "fields_enclosed_by" => self.fields_enclosed_by = text()?,
-                "fields_escaped_by" => self.fields_escaped_by = text()?,
-                "fields_defined_null_by" => self.field_null_def = vec![text()?],
-                "lines_terminated_by" => self.lines_terminated_by = text()?,
-                "skip_rows" => self.ignore_lines = integer()? as u64,
-                "split_file" => self.split_file = true,
-                "disk_quota" => self.disk_quota = bytes()?,
-                "thread" => self.thread_cnt = integer()? as usize,
-                "max_write_speed" => self.max_write_speed = bytes()?,
-                "checksum_table" => {
-                    self.checksum = match text()?.to_ascii_lowercase().as_str() {
-                        "off" | "false" => PostOpLevel::Off,
-                        "optional" => PostOpLevel::Optional,
-                        _ => PostOpLevel::Required,
-                    }
-                }
-                "on_duplicate_key" => self.on_dup_key = text()?.to_ascii_lowercase(),
-                "group_key" => self.group_key = text()?,
-                "record_errors" => self.max_recorded_errors = integer()?,
-                "detached" => self.detached = true,
-                "disable_tikv_import_mode" => self.disable_tikv_import_mode = true,
-                "cloud_storage_uri" => self.cloud_storage_uri = text()?,
-                "__max_engine_size" => self.max_engine_size = bytes()?,
-                "disable_precheck" => self.disable_precheck = true,
-                "__force_merge_step" => self.force_merge_step = true,
-                "__manual_recovery" => self.manual_recovery = true,
-                _ => unreachable!("validated option"),
-            }
-        }
-        self.adjust_options(target_node_cpu_cnt);
         Ok(())
     }
 
@@ -372,7 +283,7 @@ pub fn parse_file_type(path: &str) -> &'static str {
 
 #[cfg(test)]
 #[path = "tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 /// Go `ASTArgs`: the column mapping syntax retained for the import workers.
 #[derive(Clone, Debug, Default)]
@@ -764,7 +675,7 @@ pub struct ImportSessionInfo {
 }
 
 /// Go `variable.TidbOptInt`.
-fn tidb_opt_int(value: &str, default: i64) -> i64 {
+pub(crate) fn tidb_opt_int(value: &str, default: i64) -> i64 {
     value.parse().unwrap_or(default)
 }
 
@@ -820,17 +731,7 @@ impl Plan {
             ..Self::default()
         };
         plan.set_use_new_collate(session.new_collation);
-        plan.init_options(stmt, target_node_cpu_cnt, cloud_storage_uri, &session.cloud_storage_allowed_endpoints)?;
-        if !tidb_config_kerneltype::is_next_gen() {
-            if let Some(value) = &session.max_dist_task_nodes {
-                let n = tidb_opt_int(value, 0);
-                plan.max_node_cnt = if n == -1 {
-                    session.max_node_count_by_stores
-                } else {
-                    usize::try_from(n).unwrap_or(0)
-                };
-            }
-        }
+        plan.init_options(&stmt.options, target_node_cpu_cnt, cloud_storage_uri, session)?;
         plan.init_parameters(stmt);
         Ok(plan)
     }
