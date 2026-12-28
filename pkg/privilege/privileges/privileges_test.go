@@ -2254,9 +2254,9 @@ func TestGrantEvent(t *testing.T) {
 }
 
 func TestSkipGrantTable(t *testing.T) {
-	save := config.GetGlobalConfig()
+	// Register before the mock store so its config cleanup runs first.
+	t.Cleanup(config.RestoreFunc())
 	config.UpdateGlobal(func(c *config.Config) { c.Security.SkipGrantTable = true })
-	defer config.StoreGlobalConfig(save)
 
 	store := createStoreAndPrepareDB(t)
 
@@ -2534,12 +2534,11 @@ func TestVerificationInfoWithSessionTokenPlugin(t *testing.T) {
 }
 
 func TestNilHandleInSkipWithGrant(t *testing.T) {
-	config.GetGlobalConfig().Security.SkipGrantTable = true
+	t.Cleanup(config.RestoreFunc())
+	savedSkipWithGrant := privileges.SkipWithGrant
+	t.Cleanup(func() { privileges.SkipWithGrant = savedSkipWithGrant })
+	config.UpdateGlobal(func(c *config.Config) { c.Security.SkipGrantTable = true })
 	privileges.SkipWithGrant = true
-	defer func() {
-		config.GetGlobalConfig().Security.SkipGrantTable = false
-		privileges.SkipWithGrant = false
-	}()
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	// check ConnectionVerification

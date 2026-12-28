@@ -320,8 +320,8 @@ func TestShowColumnsForDifferentHost(t *testing.T) {
 	tk.MustExec(`CREATE TABLE test.t(c1 int, c2 int);`)
 	tk.MustExec(`GRANT SELECT(c1) ON test.t TO u@'%'`)
 	tk.MustExec(`GRANT SELECT(c2) ON test.t TO u@'127.0.0.1'`)
-	tk.MustQuery(`SHOW GRANTS FOR u@'%'`).Check(testkit.Rows("GRANT USAGE ON *.* TO 'u'@'%'", "GRANT SELECT(`c1`) ON `test`.`t` TO 'u'@'%'"))
-	tk.MustQuery(`SHOW GRANTS FOR u@'127.0.0.1'`).Check(testkit.Rows("GRANT USAGE ON *.* TO 'u'@'127.0.0.1'", "GRANT SELECT(`c2`) ON `test`.`t` TO 'u'@'127.0.0.1'"))
+	tk.MustQuery(`SHOW GRANTS FOR u@'%'`).Check(testkit.Rows("GRANT USAGE ON *.* TO `u`@`%`", "GRANT SELECT(`c1`) ON `test`.`t` TO `u`@`%`"))
+	tk.MustQuery(`SHOW GRANTS FOR u@'127.0.0.1'`).Check(testkit.Rows("GRANT USAGE ON *.* TO `u`@`127.0.0.1`", "GRANT SELECT(`c2`) ON `test`.`t` TO `u`@`127.0.0.1`"))
 
 	// Column grants of a role are not inherited by a role with the same name
 	// and another host.
@@ -329,9 +329,9 @@ func TestShowColumnsForDifferentHost(t *testing.T) {
 	tk.MustExec(`GRANT SELECT(c1) ON test.t TO r@'%'`)
 	tk.MustExec(`GRANT r@'127.0.0.1' TO u@'127.0.0.1'`)
 	tk.MustQuery(`SHOW GRANTS FOR u@'127.0.0.1' USING r@'127.0.0.1'`).Check(testkit.Rows(
-		"GRANT USAGE ON *.* TO 'u'@'127.0.0.1'",
-		"GRANT SELECT(`c2`) ON `test`.`t` TO 'u'@'127.0.0.1'",
-		"GRANT 'r'@'127.0.0.1' TO 'u'@'127.0.0.1'"))
+		"GRANT USAGE ON *.* TO `u`@`127.0.0.1`",
+		"GRANT SELECT(`c2`) ON `test`.`t` TO `u`@`127.0.0.1`",
+		"GRANT `r`@`127.0.0.1` TO `u`@`127.0.0.1`"))
 
 	// Neither do column grants of another account make a database visible.
 	tk.MustExec(`CREATE DATABASE colpriv_hidden`)

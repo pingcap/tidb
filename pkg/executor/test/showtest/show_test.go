@@ -865,9 +865,9 @@ func TestShowEscape(t *testing.T) {
 			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
 	))
 	tk.MustQuery("show grants for u").Check(testkit.Rows(
-		"GRANT USAGE ON *.* TO 'u'@'%'",
-		"GRANT SELECT ON `test`.`t``abl\"e` TO 'u'@'%'",
-		"GRANT UPDATE(`c``olum\"n`) ON `test`.`t``abl\"e` TO 'u'@'%'",
+		"GRANT USAGE ON *.* TO `u`@`%`",
+		"GRANT SELECT ON `test`.`t``abl\"e` TO `u`@`%`",
+		"GRANT UPDATE(`c``olum\"n`) ON `test`.`t``abl\"e` TO `u`@`%`",
 	))
 
 	// ANSI_QUOTES will change the SHOW output
@@ -881,9 +881,9 @@ func TestShowEscape(t *testing.T) {
 			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
 	))
 	tk.MustQuery("show grants for u").Check(testkit.Rows(
-		"GRANT USAGE ON *.* TO 'u'@'%'",
-		"GRANT SELECT ON \"test\".\"t`abl\"\"e\" TO 'u'@'%'",
-		"GRANT UPDATE(\"c`olum\"\"n\") ON \"test\".\"t`abl\"\"e\" TO 'u'@'%'",
+		"GRANT USAGE ON *.* TO \"u\"@\"%\"",
+		"GRANT SELECT ON \"test\".\"t`abl\"\"e\" TO \"u\"@\"%\"",
+		"GRANT UPDATE(\"c`olum\"\"n\") ON \"test\".\"t`abl\"\"e\" TO \"u\"@\"%\"",
 	))
 
 	tk.MustExec("rename table \"t`abl\"\"e\" to t")
@@ -1181,8 +1181,8 @@ func TestShowGrantsWithRoles(t *testing.T) {
 	usertk := testkit.NewTestKit(t, store)
 	require.NoError(t, usertk.Session().Auth(&auth.UserIdentity{Username: "u", Hostname: "%"}, nil, nil, nil))
 	usertk.MustQuery("show grants").Check(testkit.Rows(
-		"GRANT USAGE ON *.* TO 'u'@'%'",
-		"GRANT SELECT(`c1`, `c2`) ON `test`.`t` TO 'u'@'%'",
-		"GRANT 'r1'@'%', 'r2'@'%' TO 'u'@'%'",
+		"GRANT USAGE ON *.* TO `u`@`%`",
+		"GRANT SELECT(`c1`, `c2`) ON `test`.`t` TO `u`@`%`",
+		"GRANT `r1`@`%`, `r2`@`%` TO `u`@`%`",
 	))
 }

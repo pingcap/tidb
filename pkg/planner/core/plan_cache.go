@@ -431,7 +431,7 @@ func collectVisitInfos(ctx context.Context, sctx sessionctx.Context, is infosche
 		defer hint.BindHint(stmtNode, originHints)
 	}
 	hintProcessor := hint.NewQBHintHandler(stmtCtx)
-	nodeW.Node.Accept(hintProcessor)
+	ast.Walk(nodeW.Node, hintProcessor)
 	builder, savedBlockNames := NewPlanBuilder(PlanBuilderOptNoExecution{}).Init(sctx.GetPlanCtx(), is, hintProcessor)
 	defer sctx.GetSessionVars().PlannerSelectBlockAsName.Store(&savedBlockNames)
 	if _, err := builder.Build(ctx, nodeW); err != nil {

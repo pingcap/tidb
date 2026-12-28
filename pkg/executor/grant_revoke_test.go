@@ -56,7 +56,7 @@ var states = []*state{
 		mysqlColumnsPrivResult:     nil,
 		infoTablePrivilegesResult:  []string{"SELECT"},
 		infoColumnPrivilegesResult: nil,
-		showGrantsResult:           []string{"GRANT SELECT ON `test`.`t` TO 'u'@'%'"},
+		showGrantsResult:           []string{"GRANT SELECT ON `test`.`t` TO `u`@`%`"},
 	},
 	{description: "UPDATE", // 3
 		initSQLs:                   []string{"GRANT UPDATE ON t TO u"},
@@ -64,7 +64,7 @@ var states = []*state{
 		mysqlColumnsPrivResult:     nil,
 		infoTablePrivilegesResult:  []string{"UPDATE"},
 		infoColumnPrivilegesResult: nil,
-		showGrantsResult:           []string{"GRANT UPDATE ON `test`.`t` TO 'u'@'%'"},
+		showGrantsResult:           []string{"GRANT UPDATE ON `test`.`t` TO `u`@`%`"},
 	},
 	{description: "SELECT,UPDATE", // 4
 		initSQLs:                   []string{"GRANT SELECT,UPDATE ON t TO u"},
@@ -72,7 +72,7 @@ var states = []*state{
 		mysqlColumnsPrivResult:     nil,
 		infoTablePrivilegesResult:  []string{"SELECT", "UPDATE"},
 		infoColumnPrivilegesResult: nil,
-		showGrantsResult:           []string{"GRANT SELECT,UPDATE ON `test`.`t` TO 'u'@'%'"},
+		showGrantsResult:           []string{"GRANT SELECT,UPDATE ON `test`.`t` TO `u`@`%`"},
 	},
 	{description: "SELECT(c1)", // 5
 		initSQLs:                   []string{"GRANT SELECT(c1) ON t TO u"},
@@ -80,7 +80,7 @@ var states = []*state{
 		mysqlColumnsPrivResult:     []string{"c1|Select"},
 		infoTablePrivilegesResult:  nil,
 		infoColumnPrivilegesResult: []string{"SELECT"},
-		showGrantsResult:           []string{"GRANT SELECT(`c1`) ON `test`.`t` TO 'u'@'%'"},
+		showGrantsResult:           []string{"GRANT SELECT(`c1`) ON `test`.`t` TO `u`@`%`"},
 	},
 	{description: "SELECT,SELECT(c1)", // 6
 		initSQLs:                   []string{"GRANT SELECT,SELECT(c1) ON t TO u"},
@@ -89,8 +89,8 @@ var states = []*state{
 		infoTablePrivilegesResult:  []string{"SELECT"},
 		infoColumnPrivilegesResult: []string{"SELECT"},
 		showGrantsResult: []string{
-			"GRANT SELECT ON `test`.`t` TO 'u'@'%'",
-			"GRANT SELECT(`c1`) ON `test`.`t` TO 'u'@'%'",
+			"GRANT SELECT ON `test`.`t` TO `u`@`%`",
+			"GRANT SELECT(`c1`) ON `test`.`t` TO `u`@`%`",
 		},
 	},
 	{description: "UPDATE,SELECT(c1)", // 7
@@ -100,8 +100,8 @@ var states = []*state{
 		infoTablePrivilegesResult:  []string{"UPDATE"},
 		infoColumnPrivilegesResult: []string{"SELECT"},
 		showGrantsResult: []string{
-			"GRANT UPDATE ON `test`.`t` TO 'u'@'%'",
-			"GRANT SELECT(`c1`) ON `test`.`t` TO 'u'@'%'",
+			"GRANT UPDATE ON `test`.`t` TO `u`@`%`",
+			"GRANT SELECT(`c1`) ON `test`.`t` TO `u`@`%`",
 		},
 	},
 	{description: "SELECT,UPDATE,SELECT(c1)", // 8
@@ -111,8 +111,8 @@ var states = []*state{
 		infoTablePrivilegesResult:  []string{"SELECT", "UPDATE"},
 		infoColumnPrivilegesResult: []string{"SELECT"},
 		showGrantsResult: []string{
-			"GRANT SELECT,UPDATE ON `test`.`t` TO 'u'@'%'",
-			"GRANT SELECT(`c1`) ON `test`.`t` TO 'u'@'%'",
+			"GRANT SELECT,UPDATE ON `test`.`t` TO `u`@`%`",
+			"GRANT SELECT(`c1`) ON `test`.`t` TO `u`@`%`",
 		},
 	},
 	{description: "SELECT(c2)", // 9
@@ -121,7 +121,7 @@ var states = []*state{
 		mysqlColumnsPrivResult:     []string{"c2|Select"},
 		infoTablePrivilegesResult:  nil,
 		infoColumnPrivilegesResult: []string{"SELECT"},
-		showGrantsResult:           []string{"GRANT SELECT(`c2`) ON `test`.`t` TO 'u'@'%'"},
+		showGrantsResult:           []string{"GRANT SELECT(`c2`) ON `test`.`t` TO `u`@`%`"},
 	},
 	{description: "SELECT,SELECT(c2)", // 10
 		initSQLs:                   []string{"GRANT SELECT,SELECT(c2) ON t TO u"},
@@ -130,8 +130,8 @@ var states = []*state{
 		infoTablePrivilegesResult:  []string{"SELECT"},
 		infoColumnPrivilegesResult: []string{"SELECT"},
 		showGrantsResult: []string{
-			"GRANT SELECT ON `test`.`t` TO 'u'@'%'",
-			"GRANT SELECT(`c2`) ON `test`.`t` TO 'u'@'%'",
+			"GRANT SELECT ON `test`.`t` TO `u`@`%`",
+			"GRANT SELECT(`c2`) ON `test`.`t` TO `u`@`%`",
 		},
 	},
 	{description: "UPDATE,SELECT(c2)", // 11
@@ -141,8 +141,8 @@ var states = []*state{
 		infoTablePrivilegesResult:  []string{"UPDATE"},
 		infoColumnPrivilegesResult: []string{"SELECT"},
 		showGrantsResult: []string{
-			"GRANT UPDATE ON `test`.`t` TO 'u'@'%'",
-			"GRANT SELECT(`c2`) ON `test`.`t` TO 'u'@'%'",
+			"GRANT UPDATE ON `test`.`t` TO `u`@`%`",
+			"GRANT SELECT(`c2`) ON `test`.`t` TO `u`@`%`",
 		},
 	},
 	{description: "SELECT,UPDATE,SELECT(c2)", // 12
@@ -152,8 +152,8 @@ var states = []*state{
 		infoTablePrivilegesResult:  []string{"SELECT", "UPDATE"},
 		infoColumnPrivilegesResult: []string{"SELECT"},
 		showGrantsResult: []string{
-			"GRANT SELECT,UPDATE ON `test`.`t` TO 'u'@'%'",
-			"GRANT SELECT(`c2`) ON `test`.`t` TO 'u'@'%'",
+			"GRANT SELECT,UPDATE ON `test`.`t` TO `u`@`%`",
+			"GRANT SELECT(`c2`) ON `test`.`t` TO `u`@`%`",
 		},
 	},
 	{description: "SELECT(c1,c2)", // 13
@@ -162,7 +162,7 @@ var states = []*state{
 		mysqlColumnsPrivResult:     []string{"c1|Select", "c2|Select"},
 		infoTablePrivilegesResult:  nil,
 		infoColumnPrivilegesResult: []string{"SELECT", "SELECT"},
-		showGrantsResult:           []string{"GRANT SELECT(`c1`, `c2`) ON `test`.`t` TO 'u'@'%'"},
+		showGrantsResult:           []string{"GRANT SELECT(`c1`, `c2`) ON `test`.`t` TO `u`@`%`"},
 	},
 	{description: "SELECT,SELECT(c1,c2)", // 14
 		initSQLs:                   []string{"GRANT SELECT,SELECT(c1,c2) ON t TO u"},
@@ -171,8 +171,8 @@ var states = []*state{
 		infoTablePrivilegesResult:  []string{"SELECT"},
 		infoColumnPrivilegesResult: []string{"SELECT", "SELECT"},
 		showGrantsResult: []string{
-			"GRANT SELECT ON `test`.`t` TO 'u'@'%'",
-			"GRANT SELECT(`c1`, `c2`) ON `test`.`t` TO 'u'@'%'",
+			"GRANT SELECT ON `test`.`t` TO `u`@`%`",
+			"GRANT SELECT(`c1`, `c2`) ON `test`.`t` TO `u`@`%`",
 		},
 	},
 	{description: "UPDATE,SELECT(c1,c2)", // 15
@@ -182,8 +182,8 @@ var states = []*state{
 		infoTablePrivilegesResult:  []string{"UPDATE"},
 		infoColumnPrivilegesResult: []string{"SELECT", "SELECT"},
 		showGrantsResult: []string{
-			"GRANT UPDATE ON `test`.`t` TO 'u'@'%'",
-			"GRANT SELECT(`c1`, `c2`) ON `test`.`t` TO 'u'@'%'",
+			"GRANT UPDATE ON `test`.`t` TO `u`@`%`",
+			"GRANT SELECT(`c1`, `c2`) ON `test`.`t` TO `u`@`%`",
 		},
 	},
 	{description: "SELECT,UPDATE,SELECT(c1,c2)", // 16
@@ -193,8 +193,8 @@ var states = []*state{
 		infoTablePrivilegesResult:  []string{"SELECT", "UPDATE"},
 		infoColumnPrivilegesResult: []string{"SELECT", "SELECT"},
 		showGrantsResult: []string{
-			"GRANT SELECT,UPDATE ON `test`.`t` TO 'u'@'%'",
-			"GRANT SELECT(`c1`, `c2`) ON `test`.`t` TO 'u'@'%'",
+			"GRANT SELECT,UPDATE ON `test`.`t` TO `u`@`%`",
+			"GRANT SELECT(`c1`, `c2`) ON `test`.`t` TO `u`@`%`",
 		},
 	},
 }
