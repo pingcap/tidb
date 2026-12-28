@@ -27,11 +27,14 @@ or its type. Every test is run from time to time for that reason.
 
 import argparse
 import array
+import bisect
+import array
 import collections
 import concurrent.futures
 import glob
 import hashlib
 import heapq
+import io
 import json
 import os
 import re
@@ -39,6 +42,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import zlib
@@ -252,6 +256,34 @@ def mark_kernel(path):
     db.close()
 
 
+def index_words(path):
+    """Stores the source files of the map's commit and, for each word, the
+    lines that hold it, numbered through all files. A selection asks for
+    thousands of names, and each `git grep` reads every file again."""
+    db = sqlite3.connect(path)
+    commit, = db.execute("select commit_id from meta").fetchone()
+    tar = subprocess.run(["git", "archive", "--format=tar", commit, *SOURCES], cwd=ROOT, capture_output=True, check=True).stdout
+    files, words, first = [], collections.defaultdict(lambda: array.array("I")), 0
+    with tarfile.open(fileobj=io.BytesIO(tar)) as members:
+        for member in members:
+            if not member.isfile() or not member.name.endswith(".rs"):
+                continue
+            text = members.extractfile(member).read().decode(errors="replace")
+            lines = text.splitlines()
+            files.append((first, member.name, zlib.compress(text.encode(), 1)))
+            for number, line in enumerate(lines, first + 1):
+                for word in set(re.findall(r"\w+", line)):
+                    words[word].append(number)
+            first += len(lines)
+    db.execute("create table file(first integer primary key, path text, text blob)")
+    db.executemany("insert into file values (?, ?, ?)", files)
+    db.execute("create index file_path on file(path)")
+    db.execute("create table word(word text primary key, lines blob) without rowid")
+    db.executemany("insert into word values (?, ?)", ((w, zlib.compress(words[w].tobytes(), 1)) for w in sorted(words)))
+    db.commit()
+    db.close()
+
+
 # --- select ---------------------------------------------------------------
 
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
@@ -269,13 +301,16 @@ class Selection:
         self.db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         if not self.db.execute("select 1 from sqlite_master where name = 'kernel'").fetchone():
             mark_kernel(path)
+        if not self.db.execute("select 1 from sqlite_master where name = 'word'").fetchone():
+            index_words(path)
         self.commit, = self.db.execute("select commit_id from meta").fetchone()
         self.tests = [t for _, *t in self.db.execute("select * from test order by id")]
         self.hit = 0
         self.both = 0  # hit through a kernel-dependent function
         self.everything = None
         self.crates, self.why = set(), []
-        self.spans, self.text, self.counts = {}, {}, {}
+        self.spans, self.text = {}, {}
+        self.files = self.db.execute("select first, path from file order by first").fetchall()
         self.names, self.seen, self.done = [], set(), set()
 
     def spans_of(self, path):
@@ -306,7 +341,8 @@ class Selection:
                 full = os.path.join(ROOT, path)
                 text = open(full, errors="replace").read() if os.path.exists(full) else ""
             else:
-                text = git("show", f"{commit}:./{path}", ok=(0, 128))
+                known = commit == self.commit and self.db.execute("select text from file where path = ?", (path,)).fetchone()
+                text = zlib.decompress(known[0]).decode() if known else git("show", f"{commit}:./{path}", ok=(0, 128))
             self.text[(commit, path)] = text.splitlines()
         return self.text[(commit, path)]
 
@@ -355,25 +391,31 @@ class Selection:
             self.names.append((name, only))
 
     def resolve(self):
-        """Follows the collected names, one search for all of a level."""
+        """Follows the collected names to where they are mentioned."""
         while self.names and self.everything is None:
             level, self.names = collections.defaultdict(set), []
             for name, only in self.seen - self.done:
                 level[name].add(only)
             self.done |= self.seen
-            # Not `-w -F`: git takes seconds to minutes for that on a long list.
-            words = rf"\b(?:{'|'.join(sorted(level))})\b"
-            found = git("grep", "-I", "-n", "-P", words, self.commit, "--", *(p.rstrip("/") for p in SOURCES), ok=(0, 1))
-            mentions = collections.Counter()
-            for line in found.splitlines():
-                _, path, number, text = line.split(":", 3)
-                if not path.endswith(".rs") or SILENT.match(text) or text.lstrip().startswith("use "):
-                    continue
-                for name in {w for w in re.findall(r"\w+", text) if w in level}:
-                    if any(only is None or path.startswith(only) for only in level[name]):
-                        mentions[name] += 1
-                        self.mention(path, int(number), text)
-            self.why += [f"{name}: {mentions[name]} mentions" for name in sorted(level)]
+            for name in sorted(level):
+                mentions = 0
+                for path, number in self.places(name):
+                    if not any(only is None or path.startswith(only) for only in level[name]):
+                        continue
+                    text = self.lines(self.commit, path)[number - 1]
+                    if not SILENT.match(text) and not text.lstrip().startswith("use "):
+                        mentions += 1
+                        self.mention(path, number, text)
+                self.why.append(f"{name}: {mentions} mentions")
+
+    def places(self, name):
+        """[(path, line)] of a name at the map's commit."""
+        found = self.db.execute("select lines from word where word = ?", (name,)).fetchone()
+        places = []
+        for number in array.array("I", zlib.decompress(found[0])) if found else ():
+            first, path = self.files[bisect.bisect_left(self.files, (number,)) - 1]
+            places.append((path, number - first))
+        return places
 
     def mention(self, path, number, text):
         if self.hit_line(path, number):
@@ -440,7 +482,7 @@ class Selection:
             return  # the new module's own lines say what changed
         if kind == "fn" and self.is_test(lines, index):
             return  # a new test is unknown to the map and runs
-        if kind == "fn" and self.count(name) > COMMON:
+        if kind == "fn" and len(self.places(name)) > COMMON:
             name = owner or name
         self.follow(name, None if public else self.crate(path))
 
@@ -456,12 +498,6 @@ class Selection:
     @staticmethod
     def is_test(lines, index):
         return any("#[test]" in line for line in lines[max(0, index - 6):index + 1])
-
-    def count(self, name):
-        if name not in self.counts:
-            found = git("grep", "-I", "-c", "-P", rf"\b{name}\b", self.commit, "--", "crates", ok=(0, 1))
-            self.counts[name] = sum(int(line.rsplit(":", 1)[1]) for line in found.splitlines())
-        return self.counts[name]
 
     def follow_file(self, path):
         for _, _, tests, kernel in self.spans_of(path):
