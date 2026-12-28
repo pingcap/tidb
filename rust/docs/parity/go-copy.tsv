@@ -53,9 +53,6 @@ code	tidb-model::go_json_merge tidb-model::go_json_merge	179
 code	tidb-mvservice::handle_purge_task_result_inner tidb-mvservice::handle_refresh_task_result_inner	163
 code	tidb-planner-cardinality::column_mask_and_ranges tidb-planner::estimate_int_table_path	41
 code	tidb-planner-core-joinorder::make_inner_join tidb-planner::correlate	41
-code	tidb-planner-core-operator-physicalop::adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio tidb-planner-core-operator-physicalop::adjust_three_stage_single_distinct	247
-code	tidb-planner-core-operator-physicalop::adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio tidb-planner::heavy_topn_split	43
-code	tidb-planner-core-operator-physicalop::append_extra_handle_col tidb-planner::convert_mpp_join_partition_keys_if_need	49
 code	tidb-planner-core-operator-physicalop::partition_table_scan_to_pb_for_flash tidb-planner-core-operator-physicalop::to_pb	127
 code	tidb-planner::build_compare_materialized_view tidb-planner::build_ddl	177
 code	tidb-planner::build_complete_diff_handle_cols tidb-planner::build_mv_table_pk_handle_cols	103
@@ -736,6 +733,7 @@ near	tidb-parser::parse_substring_func tidb-parser::parse_translate	94
 near	tidb-parser::parse_with_config_and_connection tidb-parser::parse_with_sql_mode_config_and_connection	62
 near	tidb-parser::reduce_in_list_with_single_literal tidb-parser::reduce_in_row_list_with_single_literal	80
 near	tidb-planner-core-joinorder::has_remaining_edges tidb-planner-core-joinorder::has_remaining_edges_in_subset	55
+near	tidb-planner-core-operator-logicalop::append_expr tidb-planner::append_expr	68	Go writes both: LogicalProjection.AppendExpr substitutes the child's columns, task.go's appendExpr adds a cast to a physical projection
 near	tidb-planner-core-operator-physicalop::find_best_task_4_logical_show tidb-planner-core-operator-physicalop::find_best_task_4_logical_show_ddl_jobs	77
 near	tidb-planner-core-operator-physicalop::to_pb tidb-planner-core-operator-physicalop::to_pb_v2	74
 near	tidb-planner-core-rule::range_columns_max_cmp tidb-planner-core-rule::range_columns_min_cmp	84
@@ -1491,7 +1489,6 @@ words	tidb-planner-core-operator-physicalop::cop_avg_row_size tidb-planner::chil
 words	tidb-planner-core-operator-physicalop::go_name tidb-planner::compare_op	7
 words	tidb-planner-core-operator-physicalop::join_type tidb-planner::join_type	8
 words	tidb-planner-core-operator-physicalop::point_avg_row_size tidb-planner::scan_row_size	18
-words	tidb-planner-core-operator-physicalop::scale_three_stage_multi_distinct_stats tidb-planner::set_skip_scan_rows	19
 words	tidb-planner-property::hash64 tidb-planner::compute_hash_u64	4
 words	tidb-planner::append_hint_warnings tidb-tblctx::append_error_warning	7
 words	tidb-planner::explain_info_for_encode tidb-planner::render_operator	21

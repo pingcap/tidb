@@ -193,6 +193,15 @@ impl MppPartitionColumn {
         }
     }
 
+    /// Go's `&MPPPartitionColumn{Col: col, CollateID:
+    /// GetCollateIDByNameForPartition(col.GetType().GetCollate())}`.
+    #[must_use]
+    pub fn from_column(col: tidb_expr::column::Column) -> Self {
+        let collate_id =
+            col.get_static_type().map_or(-1, |tp| get_collate_id_by_name_for_partition(tp.collation_name()));
+        Self { col, collate_id }
+    }
+
     /// Go `IsProjectedUnchanged` (90606ad7e57): the projection outputs this
     /// key under the same column ID and reads its value directly from the
     /// input.

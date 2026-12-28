@@ -159,6 +159,7 @@ mod subqueries;
 mod table_mode;
 mod table_round_trip;
 mod table_tables;
+mod tiflash_attach;
 mod tiflash_partition;
 mod trace_events;
 mod transaction_tests;

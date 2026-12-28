@@ -1377,8 +1377,7 @@ fn mpp_hash_agg_enumeration_matches_go_run_modes() {
             "count".into(), tidb_expr::infer_pushdown::blacklist_store_mask(store),
         )]);
         let candidates = tidb_planner_core_operator_physicalop::get_hash_aggs_with_mpp_options(
-            &aggregation, &root, &allocator, 1.0, true, false, true, false,
-            tidb_vardef::defaults::DEF_TIFLASH_PRE_AGG_MODE, &blacklist, true, None,
+            &aggregation, &root, &allocator, 1.0, true, false, &blacklist, true, None,
         );
         assert_eq!(candidates.iter().any(|candidate| matches!(candidate,
             PhysicalPlan::HashAgg(agg) if agg.mpp_run_mode != AggMppRunMode::NoMpp
@@ -2428,7 +2427,7 @@ fn a_cte_scan_explains_as_cte_full_scan_like_go_master() {
         BaseLogicalPlan::new(&allocator, LogicalCTE::TYPE, 0),
         Arc::new(RwLock::new(class)),
     );
-    let task = find_best_task_4_logical_cte(&lp, &PhysicalProperty::default(), &allocator, &tidb_ranger::points::evaluate_static, None, &crate::task_attach::CoreTaskAttacher, true)
+    let task = find_best_task_4_logical_cte(&lp, &PhysicalProperty::default(), &allocator, &tidb_ranger::points::evaluate_static, None, &crate::task::CoreTaskAttacher, true)
         .expect("a root CTE build");
     let Some(PhysicalPlan::CTE(built)) = task.plan() else {
         panic!("a PhysicalCTE, got {:?}", task.plan());
@@ -2788,7 +2787,7 @@ fn test_physical_cte_class_sharing() {
         &allocator,
         &tidb_ranger::points::evaluate_static,
         None,
-        &crate::task_attach::CoreTaskAttacher,
+        &crate::task::CoreTaskAttacher,
         true,
     )
     .unwrap();
@@ -2849,7 +2848,7 @@ fn test_physical_cte_class_sharing() {
         &allocator,
         &tidb_ranger::points::evaluate_static,
         None,
-        &crate::task_attach::CoreTaskAttacher,
+        &crate::task::CoreTaskAttacher,
         true,
     ).unwrap();
     let recursive = recursive_task.plan().unwrap();

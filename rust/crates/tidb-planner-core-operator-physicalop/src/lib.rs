@@ -1342,7 +1342,7 @@ fn may_tie_distinct_values(function: &tidb_expr::scalar_function::ScalarFunction
 ///
 /// `ExplainInfo`'s partition-by rendering and `ToPB` follow the enum's
 /// standing narrowings; `attach2Task4PhysicalLimit`'s root arm lives in
-/// core's `attach2Task` (`task_attach`).
+/// core's `attach2Task` (`task`).
 #[derive(Clone, Debug, Default)]
 pub struct PhysicalLimit {
     /// The shared physical base.
@@ -1771,9 +1771,7 @@ impl PhysicalTableScan {
             return (handle_col.clone(), false);
         }
         let handle_col = new_handle_col();
-        let mut schema = self.base.base.schema().cloned().unwrap_or_default();
-        schema.columns.push(handle_col.clone());
-        self.base.base.set_schema(Some(schema));
+        self.base.base.append_schema_column(handle_col.clone());
         self.columns
             .push(tidb_model::GoShared::new(tidb_model::ColumnInfo::new_extra_handle_col_info()));
         (handle_col, true)
@@ -1960,7 +1958,7 @@ pub fn find_best_task_4_logical_table_dual(
 /// file): the physical operator of maxOneRow — assert at most one child row.
 /// The struct is exactly its base; the file's other bodies land as
 /// [`exhaust_physical_plans_4_logical_max_one_row`] and the default
-/// `Attach2Task` arm in core's `attach2Task` (`task_attach`). `Clone` and
+/// `Attach2Task` arm in core's `attach2Task` (`task`). `Clone` and
 /// `MemoryUsage` follow the enum's standing narrowings (the copy impl and
 /// no memory accounting).
 #[derive(Clone, Debug, Default)]
@@ -2562,7 +2560,7 @@ pub fn exhaust_physical_plans_4_logical_partition_union_all(
 /// CTE producer, the last is the main query, and the sequence's schema is
 /// the LAST child's. `ExplainInfo` is the fixed string `Sequence Node`;
 /// `Attach2Task` lives in core/task.go and refuses by name in
-/// core's `attach2Task` (`task_attach`).
+/// core's `attach2Task` (`task`).
 #[derive(Clone, Debug, Default)]
 pub struct PhysicalSequence {
     /// The shared physical base.
@@ -2693,7 +2691,7 @@ pub fn exhaust_physical_plans_4_logical_cte(
 /// override: an `Apply` variant simply is not a join variant, which is the
 /// same fact stated structurally. `GetCost`/ver1/ver2 delegate to
 /// core-cost bodies (`utilfuncp`) and follow the enum's cost narrowings;
-/// `Attach2Task4PhysicalApply` lives in core's `attach2Task` (`task_attach`). Go's
+/// `Attach2Task4PhysicalApply` lives in core's `attach2Task` (`task`). Go's
 /// `ExtractCorrelatedCols` override is reproduced by [`PhysicalPlan`]: it is
 /// the hash join's extraction minus columns supplied by the outer child.
 #[derive(Clone, Debug, Default)]
@@ -4139,7 +4137,7 @@ pub fn get_phys_limits(
 /// Go `physicalop.PhysicalTopN` (`physical_topn.go:37`), the planning
 /// slice: expression-borne `ByItems`, the K-heap partition order, the
 /// offset/count pair, and partial-order prefix-index metadata.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PhysicalTopN {
     /// The shared physical base.
     pub base: BasePhysicalPlan,
@@ -4156,29 +4154,6 @@ pub struct PhysicalTopN {
     pub prefix_col: Option<i64>,
     /// Go `PrefixLen`, in bytes.
     pub prefix_len: usize,
-    /// Go `SessionVars.AllowProjectionPushDown`, captured when the
-    /// candidate is enumerated so Attach2Task can apply the TiKV heavy
-    /// function projection gate at the same boundary as Go.
-    pub allow_projection_push_down: bool,
-    /// Go fix-control 56318, captured with the candidate. Heavy-function
-    /// TopN reuse is enabled by default and can be disabled per statement.
-    pub heavy_function_optimize: bool,
-}
-
-impl Default for PhysicalTopN {
-    fn default() -> Self {
-        Self {
-            base: BasePhysicalPlan::default(),
-            by_items: Vec::new(),
-            partition_by: Vec::new(),
-            offset: 0,
-            count: 0,
-            prefix_col: None,
-            prefix_len: 0,
-            allow_projection_push_down: true,
-            heavy_function_optimize: true,
-        }
-    }
 }
 
 /// Go `getPhysTopN` (`physical_topn.go:272`), the core loop: one TopN
@@ -4193,8 +4168,6 @@ pub fn get_phys_top_n(
     prop: &PhysicalProperty,
     allocator: &PlanIdAllocator,
     mpp_allowed: bool,
-    allow_projection_push_down: bool,
-    heavy_function_optimize: bool,
     partial_ordered_index_for_topn: bool,
 ) -> Vec<PhysicalPlan> {
     let mut all_task_types = vec![
@@ -4262,8 +4235,6 @@ pub fn get_phys_top_n(
                 count: topn.count,
                 prefix_col: None,
                 prefix_len: 0,
-                allow_projection_push_down,
-                heavy_function_optimize,
             })));
         }
     }
@@ -4291,8 +4262,6 @@ pub fn get_phys_top_n(
             count: topn.count,
             prefix_col: None,
             prefix_len: 0,
-            allow_projection_push_down,
-            heavy_function_optimize,
         })));
         if tp == TaskType::CopMultiRead {
             if let Some(advisory_sort_items) = &advisory_sort_items {
@@ -4314,8 +4283,6 @@ pub fn get_phys_top_n(
                     count: topn.count,
                     prefix_col: None,
                     prefix_len: 0,
-                    allow_projection_push_down,
-                    heavy_function_optimize,
                 })));
             }
         }
@@ -4353,8 +4320,6 @@ pub fn get_phys_top_n(
                     count: topn.count,
                     prefix_col: None,
                     prefix_len: 0,
-                    allow_projection_push_down,
-                    heavy_function_optimize,
                 })));
             }
         }
@@ -4404,7 +4369,7 @@ pub enum AggMppRunMode {
 
 /// Go `physicalop.PhysicalHashAgg` (`physical_hash_agg.go:33`), the
 /// aggregate descriptors, grouping expressions, and MPP run contract.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PhysicalHashAgg {
     /// The shared physical base.
     pub base: BasePhysicalPlan,
@@ -4416,30 +4381,9 @@ pub struct PhysicalHashAgg {
     pub mpp_run_mode: AggMppRunMode,
     /// Go `BasePhysicalAgg.MppPartitionCols`.
     pub mpp_partition_cols: Vec<tidb_planner_property::MppPartitionColumn>,
-    /// Go `SessionVars.Enable3StageDistinctAgg`, captured on the MPP
-    /// candidate before attachment mutates its aggregate descriptors.
-    pub enable_3_stage_distinct_agg: bool,
-    /// Go `SessionVars.Enable3StageMultiDistinctAgg`.
-    pub enable_3_stage_multi_distinct_agg: bool,
-    /// Go `PhysicalHashAgg.TiflashPreAggMode`.
+    /// Go `PhysicalHashAgg.TiflashPreAggMode`, set when the aggregate is
+    /// attached: only a partial aggregate below an exchange has one.
     pub tiflash_pre_agg_mode: String,
-}
-
-impl Default for PhysicalHashAgg {
-    fn default() -> Self {
-        Self {
-            base: BasePhysicalPlan::default(),
-            agg_funcs: Default::default(),
-            group_by_items: Default::default(),
-            mpp_run_mode: AggMppRunMode::default(),
-            mpp_partition_cols: Vec::new(),
-            enable_3_stage_distinct_agg: true,
-            enable_3_stage_multi_distinct_agg: false,
-            // Go leaves the per-plan field empty until MPP attachment assigns
-            // the session's pre-aggregation mode to the partial stage.
-            tiflash_pre_agg_mode: String::new(),
-        }
-    }
 }
 
 /// Go `admitIndexJoinPropForAgg` (`base_physical_plan.go`, master
@@ -4511,9 +4455,6 @@ pub fn get_hash_aggs_with_mpp(
         skew_ratio,
         mpp_allowed,
         enable_skew_distinct_agg,
-        true,
-        false,
-        tidb_vardef::defaults::DEF_TIFLASH_PRE_AGG_MODE,
         &Default::default(),
         true,
         None,
@@ -4530,9 +4471,6 @@ pub fn get_hash_aggs_with_mpp_options(
     skew_ratio: f64,
     mpp_allowed: bool,
     enable_skew_distinct_agg: bool,
-    enable_3_stage_distinct_agg: bool,
-    enable_3_stage_multi_distinct_agg: bool,
-    tiflash_pre_agg_mode: &str,
     blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
     tiflash_in_isolation_read: bool,
     session: Option<&dyn enforce::MppWarningSink>,
@@ -4626,9 +4564,6 @@ pub fn get_hash_aggs_with_mpp_options(
             allocator,
             skew_ratio,
             enable_skew_distinct_agg,
-            enable_3_stage_distinct_agg,
-            enable_3_stage_multi_distinct_agg,
-            tiflash_pre_agg_mode,
         ));
     }
     hash_aggs
@@ -4651,9 +4586,6 @@ fn get_mpp_hash_aggs(
     allocator: &PlanIdAllocator,
     skew_ratio: f64,
     enable_skew_distinct_agg: bool,
-    enable_3_stage_distinct_agg: bool,
-    enable_3_stage_multi_distinct_agg: bool,
-    tiflash_pre_agg_mode: &str,
 ) -> Vec<PhysicalPlan> {
     let has_final_agg = agg
         .agg_funcs
@@ -4684,9 +4616,7 @@ fn get_mpp_hash_aggs(
             group_by_items: agg.group_by_items.clone(),
             mpp_run_mode: mode,
             mpp_partition_cols: partition_cols,
-            enable_3_stage_distinct_agg,
-            enable_3_stage_multi_distinct_agg,
-            tiflash_pre_agg_mode: tiflash_pre_agg_mode.to_owned(),
+            tiflash_pre_agg_mode: String::new(),
         }))
     };
 
@@ -5271,15 +5201,7 @@ fn try_to_get_mpp_windows(
         let mut partition_cols: Vec<tidb_planner_property::MppPartitionColumn> = window
             .partition_by
             .iter()
-            .map(|item| tidb_planner_property::MppPartitionColumn {
-                col: item.col.clone(),
-                collate_id: item
-                    .col
-                    .get_static_type()
-                    .map_or(-1, |field_type| {
-                        tidb_planner_property::get_collate_id_by_name_for_partition(field_type.collation_name())
-                    }),
-            })
+            .map(|item| tidb_planner_property::MppPartitionColumn::from_column(item.col.clone()))
             .collect();
         // Match the parent's required partition.
         if prop.mpp_partition_tp == MppPartitionType::Hash {
@@ -5898,7 +5820,7 @@ impl PhysicalPlan {
     }
 
     // Go `Attach2Task(...Task) Task` (`<2nd>`) lives at
-    // core's `attach2Task` (`task_attach`), beside the task representation it
+    // core's `attach2Task` (`task`), beside the task representation it
     // composes onto.
 
     // Go `ToPB(ctx, storeType)` (`<3rd>`) lives in `to_pb.rs`.
@@ -6590,8 +6512,6 @@ impl PhysicalPlan {
                 count: op.count,
                 prefix_col: op.prefix_col,
                 prefix_len: op.prefix_len,
-                allow_projection_push_down: op.allow_projection_push_down,
-                heavy_function_optimize: op.heavy_function_optimize,
             })),
             Self::HashAgg(op) => Self::HashAgg(own(|| PhysicalHashAgg {
                 base: base_of(&op.base),
@@ -6599,8 +6519,6 @@ impl PhysicalPlan {
                 group_by_items: op.group_by_items.clone(),
                 mpp_run_mode: op.mpp_run_mode,
                 mpp_partition_cols: op.mpp_partition_cols.clone(),
-                enable_3_stage_distinct_agg: op.enable_3_stage_distinct_agg,
-                enable_3_stage_multi_distinct_agg: op.enable_3_stage_multi_distinct_agg,
                 tiflash_pre_agg_mode: op.tiflash_pre_agg_mode.clone(),
             })),
             Self::StreamAgg(op) => Self::StreamAgg(own(|| PhysicalStreamAgg {

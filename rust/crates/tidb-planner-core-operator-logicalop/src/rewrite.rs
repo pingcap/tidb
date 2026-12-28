@@ -242,9 +242,7 @@ pub fn append_expr(
         .collation
         .set_repertoire(tidb_expr::collation_derive::repertoire_of(&expression));
     projection.exprs.push(expression);
-    let mut schema = schema;
-    schema.columns.push(column.clone());
-    projection.base.base.set_schema(Some(schema));
+    projection.base.base.append_schema_column(column.clone());
     Ok(column)
 }
 

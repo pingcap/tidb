@@ -30,6 +30,10 @@ Rules for performance work:
   as `Storage_from_kv: false` when its plan is reused. Rust logs what happened.
 - Statement summary: Go names no table for a fast batch point get (an `IN` list
   over the primary or a unique key), and has no row for `SHOW TABLE STATUS`.
+- `SELECT COUNT(DISTINCT s)` over TiFlash, with a string column `s` and
+  `tidb_hash_exchange_with_new_collation = OFF`, panics: `attach2TaskForMpp`
+  attaches the aggregate to the invalid task of the refused hash exchange. Rust
+  drops that candidate and plans the statement another way.
 - `DROP DATABASE IF EXISTS` fails with 1008 and an empty name when another job
   drops the database first: `DropSchema` looks for `ErrDatabaseNotExists`, the
   owner answers `ErrDatabaseDropExists`. Rust accepts both.

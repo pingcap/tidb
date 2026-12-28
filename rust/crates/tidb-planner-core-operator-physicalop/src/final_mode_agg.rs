@@ -29,23 +29,17 @@
 //! the two halves and consumed by [`remove_unnecessary_first_row`] exactly
 //! where Go consumes the pointer map.
 
-use std::collections::{HashMap, HashSet};
-
-use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
+use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_expression_aggregation::{
     names, need_count, need_value, AggFuncDesc, AggFunctionMode, ByItems,
 };
 use tidb_expr::column::Column;
 use tidb_expr::grouping_sets::{GroupingExprs, GroupingSet, GroupingSets};
-use tidb_expr::constant::Constant;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 
-use tidb_planner_property::stats_info::GroupNdv;
 use tidb_planner_core_base::ColumnIdAllocator;
-use tidb_planner_property::stats_info::StatsInfo;
-use tidb_planner_cardinality::derive_stats::StatsInfoScale;
 
 /// Go `AggInfo` (`base_physical_agg.go:592`): the descriptor triple either
 /// half of a split carries.
@@ -75,39 +69,26 @@ pub struct FinalModeSplit {
     pub first_row_func_map: FirstRowFuncMap,
 }
 
-/// The three physical aggregation stages Go builds for a scalar single
-/// `COUNT(DISTINCT column)` aggregate. The partial stage keeps the distinct
-/// key in its group-by, the middle stage evaluates the local distinct/count
-/// merge, and the final stage gathers the middle results into one worker.
-#[derive(Debug)]
-pub struct ThreeStageAggSplit {
-    /// The source-side partial aggregate.
-    pub partial: crate::PhysicalPlan,
-    /// The hash-partitioned middle aggregate.
-    pub middle: crate::PhysicalPlan,
-    /// The single-partition final aggregate.
-    pub final_agg: crate::PhysicalPlan,
-    /// The columns used by the partial-to-middle hash exchange.
-    pub partition_cols: Vec<tidb_planner_property::MppPartitionColumn>,
-}
-
-/// The physical pieces Go's multi-distinct scalar MPP rewrite inserts around
-/// the ordinary partial/final split: Expand plus the conditional projection
-/// below the partial aggregate, followed by middle and final aggregates.
-#[derive(Debug)]
-pub struct MultiDistinctThreeStageAggSplit {
-    /// Replicates each input row once per distinct argument set.
-    pub expand: crate::PhysicalPlan,
-    /// Selects each ordinary aggregate's target grouping set.
-    pub partial_projection: crate::PhysicalPlan,
-    /// The source-side partial aggregate.
-    pub partial: crate::PhysicalPlan,
-    /// The hash-partitioned middle aggregate.
-    pub middle: crate::PhysicalPlan,
-    /// The single-partition final aggregate.
-    pub final_agg: crate::PhysicalPlan,
-    /// The columns used by the partial-to-middle hash exchange.
-    pub partition_cols: Vec<tidb_planner_property::MppPartitionColumn>,
+/// Go `BasePhysicalAgg.Scale3StageForDistinctAgg`: whether the scalar
+/// aggregate can run in three stages, with the grouping sets that several
+/// distinct aggregates need.
+pub fn scale_3_stage_for_distinct_agg(
+    agg: &mut crate::PhysicalHashAgg,
+    enable_3_stage_distinct_agg: bool,
+    enable_3_stage_multi_distinct_agg: bool,
+    append_warning: &mut dyn FnMut(&str),
+) -> (bool, Option<GroupingSets>) {
+    if can_use_3_stage_4_single_distinct_agg(&agg.agg_funcs, &agg.group_by_items, enable_3_stage_distinct_agg) {
+        return (true, None);
+    }
+    let grouping_sets = can_use_3_stage_4_multi_distinct_agg(
+        &mut agg.agg_funcs,
+        &agg.group_by_items,
+        enable_3_stage_distinct_agg,
+        enable_3_stage_multi_distinct_agg,
+        append_warning,
+    );
+    (grouping_sets.is_some(), grouping_sets)
 }
 
 /// Go `BasePhysicalAgg.canUse3Stage4SingleDistinctAgg` (`base_physical_agg.go:403`).
@@ -117,7 +98,7 @@ pub struct MultiDistinctThreeStageAggSplit {
 /// column arguments of the distinct COUNT only. Unsupported shapes stay on Go's ordinary scalar
 /// two-stage path.
 #[must_use]
-pub fn can_use_3_stage_4_single_distinct_agg(
+fn can_use_3_stage_4_single_distinct_agg(
     agg_funcs: &[AggFuncDesc],
     group_by_items: &[Expression],
     enable_3_stage_distinct_agg: bool,
@@ -154,7 +135,7 @@ pub fn can_use_3_stage_4_single_distinct_agg(
 /// a scalar aggregate's `count(distinct ...)`s when the 3-stage multi-distinct
 /// rewrite applies, each aggregate's one-based `GroupingID` set to the set it
 /// reads (cleared again when the rewrite does not apply).
-pub fn can_use_3_stage_4_multi_distinct_agg(
+fn can_use_3_stage_4_multi_distinct_agg(
     agg_funcs: &mut [AggFuncDesc],
     group_by_items: &[Expression],
     enable_3_stage_distinct_agg: bool,
@@ -229,490 +210,6 @@ fn can_use_3_stage_4_multi_distinct_agg_inner(
     None
 }
 
-
-/// Go `adjust3StagePhaseAgg`'s single-distinct branch (`task.go:1840`).
-///
-/// `new_partial_aggregate_mpp` has already produced the source partial and
-/// the ordinary final descriptor. This function clones that final descriptor
-/// into the middle phase, changes the distinct COUNT to a SUM in the final
-/// phase, and remaps ordinary aggregate arguments through the middle schema.
-pub fn adjust_three_stage_single_distinct(
-    partial: crate::PhysicalPlan,
-    final_agg: crate::PhysicalPlan,
-    column_ids: &ColumnIdAllocator,
-    plan_ids: &tidb_planner_core_base::PlanIdAllocator,
-) -> Result<Option<ThreeStageAggSplit>, tidb_planner_core_base::PlanError> {
-    use crate::{PhysicalHashAgg, PhysicalPlan};
-
-    let PhysicalPlan::HashAgg(mut final_hash) = final_agg else {
-        return Ok(None);
-    };
-    let PhysicalPlan::HashAgg(partial_hash) = &partial else {
-        return Ok(None);
-    };
-    let Some(distinct_pos) = final_hash
-        .agg_funcs
-        .iter()
-        .position(|function| function.has_distinct)
-    else {
-        return Ok(None);
-    };
-    if final_hash
-        .agg_funcs
-        .iter()
-        .filter(|function| function.has_distinct)
-        .count()
-        != 1
-    {
-        return Ok(None);
-    }
-
-    let mut partition_cols = Vec::with_capacity(partial_hash.group_by_items.len());
-    for item in &partial_hash.group_by_items {
-        let Expression::Column(column) = item else {
-            return Ok(None);
-        };
-        let collate_id = column
-            .get_static_type()
-            .map(|field_type| {
-                tidb_planner_property::get_collate_id_by_name_for_partition(field_type.collation_name())
-            })
-            .unwrap_or(-1);
-        partition_cols.push(tidb_planner_property::MppPartitionColumn {
-            col: column.clone(),
-            collate_id,
-        });
-    }
-    if partition_cols.is_empty() {
-        return Ok(None);
-    }
-
-    // The source Clone allocates a fresh plan identity for the middle phase;
-    // its child is attached later by `attach_plan_2_task`.
-    let mut middle_hash = PhysicalHashAgg {
-        base: final_hash.base.clone(),
-        agg_funcs: final_hash.agg_funcs.clone(),
-        group_by_items: final_hash.group_by_items.clone(),
-        mpp_run_mode: final_hash.mpp_run_mode,
-        mpp_partition_cols: final_hash.mpp_partition_cols.clone(),
-        enable_3_stage_distinct_agg: final_hash.enable_3_stage_distinct_agg,
-        enable_3_stage_multi_distinct_agg: final_hash.enable_3_stage_multi_distinct_agg,
-        tiflash_pre_agg_mode: final_hash.tiflash_pre_agg_mode.clone(),
-    };
-    middle_hash.base.base.set_id(plan_ids.alloc());
-    middle_hash.base.set_children_req_props(vec![Some(
-        tidb_planner_property::PhysicalProperty::default(),
-    )]);
-
-    let mut middle_schema = Schema::default();
-    let mut ordinary_arg_map = std::collections::HashMap::new();
-    for (index, function) in middle_hash.agg_funcs.iter_mut().enumerate() {
-        let output = Column::new(column_ids.alloc(), function.base.ret_type.clone());
-        if index != distinct_pos {
-            let Some(Expression::Column(argument)) = function.base.args.first() else {
-                return Ok(None);
-            };
-            ordinary_arg_map.insert(argument.unique_id, output.clone());
-            function.mode = AggFunctionMode::Partial2;
-        } else {
-            function.mode = AggFunctionMode::Partial1;
-        }
-        middle_schema.columns.push(output);
-    }
-    middle_hash
-        .base
-        .base
-        .set_schema(Some(middle_schema.clone()));
-
-    for (index, function) in final_hash.agg_funcs.iter_mut().enumerate() {
-        if index == distinct_pos {
-            // Go's middle distinct result is merged by SUM at the final
-            // single-partition stage.
-            function.base.name = names::SUM.into();
-            function.has_distinct = false;
-            function.base.args = vec![Expression::Column(middle_schema.columns[index].clone())].into();
-        } else {
-            let mut remapped = Vec::with_capacity(function.base.args.len());
-            for argument in &function.base.args {
-                let Expression::Column(column) = argument else {
-                    return Ok(None);
-                };
-                let Some(mapped) = ordinary_arg_map.get(&column.unique_id) else {
-                    return Ok(None);
-                };
-                remapped.push(Expression::Column(mapped.clone()));
-            }
-            function.base.args = remapped.into();
-        }
-        function.mode = AggFunctionMode::Final;
-    }
-    final_hash.base.set_children_req_props(vec![Some(
-        tidb_planner_property::PhysicalProperty::default(),
-    )]);
-
-    Ok(Some(ThreeStageAggSplit {
-        partial,
-        middle: PhysicalPlan::HashAgg(crate::PlanBox::new(middle_hash)),
-        final_agg: PhysicalPlan::HashAgg(final_hash),
-        partition_cols,
-    }))
-}
-
-/// Go `adjust3StagePhaseAgg`'s grouping-set branch
-/// (`task.go:1905-2030`). It materializes the grouping-set expansion and the
-/// conditional projection below the partial aggregate, then rewrites the
-/// middle and final descriptors over the same output-column contract.
-pub fn adjust_three_stage_multi_distinct(
-    partial: crate::PhysicalPlan,
-    final_agg: crate::PhysicalPlan,
-    child: &crate::PhysicalPlan,
-    grouping_sets: &GroupingSets,
-    column_ids: &ColumnIdAllocator,
-    plan_ids: &tidb_planner_core_base::PlanIdAllocator,
-) -> Result<Option<MultiDistinctThreeStageAggSplit>, tidb_planner_core_base::PlanError> {
-    adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio(
-        partial,
-        final_agg,
-        child,
-        grouping_sets,
-        column_ids,
-        plan_ids,
-        tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO,
-    )
-}
-
-/// Builds the three-stage MPP rewrite using the statement's group-NDV ratio.
-pub fn adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio(
-    partial: crate::PhysicalPlan,
-    final_agg: crate::PhysicalPlan,
-    child: &crate::PhysicalPlan,
-    grouping_sets: &GroupingSets,
-    column_ids: &ColumnIdAllocator,
-    plan_ids: &tidb_planner_core_base::PlanIdAllocator,
-    group_ndv_skew_ratio: f64,
-) -> Result<Option<MultiDistinctThreeStageAggSplit>, tidb_planner_core_base::PlanError> {
-    use crate::expand::PhysicalExpand;
-    use crate::{BasePhysicalPlan, PhysicalHashAgg, PhysicalPlan, PhysicalProjection};
-    use tidb_expr::expr_util::{FunctionBuilder, RealFunctionBuilder};
-
-    let PhysicalPlan::HashAgg(mut final_hash) = final_agg else {
-        return Ok(None);
-    };
-    let PhysicalPlan::HashAgg(mut partial_hash) = partial else {
-        return Ok(None);
-    };
-    let child_schema = child.schema().cloned().unwrap_or_default();
-
-    // generate a new column as groupingID to identify which this row is targeting for.
-    let mut gid_type = FieldType::new(FieldTypeCode::LongLong);
-    gid_type.set_flag(gid_type.flags() | FieldTypeFlags::UNSIGNED | FieldTypeFlags::NOT_NULL);
-    let mut grouping_id_col = Column::new(column_ids.alloc(), gid_type.clone());
-    grouping_id_col.index = child_schema.columns.len() as i64;
-
-    // append the physical expand op with groupingID column.
-    let mut expand_schema_columns = child_schema.columns.clone();
-    expand_schema_columns.push(grouping_id_col.clone());
-    let expand_schema = Schema::new(expand_schema_columns.clone());
-    let mut expand_base = BasePhysicalPlan::new(
-        plan_ids,
-        "Expand",
-        child.query_block_offset(),
-    );
-    // Go adjust3StagePhaseAgg clones via Scale(1), then changes only rows:
-    // replicated grouping-set rows do not introduce new distinct values.
-    let expanded_stats = child.stats_info().map(|stats| {
-        let mut expanded = stats.scale(1.0, 1.0);
-        expanded.set_row_count(stats.row_count() * grouping_sets.len() as f64);
-        expanded
-    });
-    expand_base.base.set_stats(expanded_stats.clone());
-    expand_base.base.set_schema(Some(expand_schema.clone()));
-    let expand = PhysicalPlan::Expand(crate::PlanBox::new(PhysicalExpand {
-        base: expand_base,
-        grouping_id_col: Some(grouping_id_col.clone()),
-        grouping_sets: grouping_sets.clone(),
-        ..PhysicalExpand::default()
-    }));
-    // Go clones the final aggregate into the middle one with a new base plan
-    // (its plan id) before it builds `proj4Partial`.
-    let middle_id = plan_ids.alloc();
-
-    partial_hash
-        .group_by_items
-        .push(Expression::Column(grouping_id_col.clone()));
-    if let Some(schema) = partial_hash.base.base.schema().cloned() {
-        let mut schema = schema;
-        schema.columns.push(grouping_id_col.clone());
-        partial_hash.base.base.set_schema(Some(schema));
-    }
-    scale_three_stage_multi_distinct_stats(
-        &mut partial_hash,
-        grouping_sets,
-        &grouping_id_col,
-        expanded_stats.as_ref(),
-        group_ndv_skew_ratio,
-    );
-
-    let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
-    let builder = RealFunctionBuilder::new(&eval_ctx);
-    let mut projection_exprs = expand_schema
-        .columns
-        .iter()
-        .cloned()
-        .map(Expression::Column)
-        .collect::<Vec<_>>();
-    let mut projection_columns = expand_schema.columns.clone();
-    for function in &mut partial_hash.agg_funcs {
-        if function.has_distinct {
-            continue;
-        }
-        let Some(argument) = function.base.args.first().cloned() else {
-            return Ok(None);
-        };
-        let Some(grouping_id) = (function.grouping_id > 0).then_some(function.grouping_id) else {
-            return Ok(None);
-        };
-        let argument_type = argument.static_type().cloned();
-        let mut null = Constant::new_null();
-        null.ret_type = argument.static_type().cloned().map(tidb_datatype::SharedFieldType::new);
-        let condition = builder
-            .new_function(
-                "eq",
-                None,
-                vec![
-                    Expression::Column(grouping_id_col.clone()),
-                    Expression::Constant(Constant::new(
-                        tidb_datatype::Datum::UInt(grouping_id as u64),
-                        gid_type.clone(),
-                    )),
-                ],
-            )
-            .map_err(|error| tidb_planner_core_base::PlanError::internal(error.to_string()))?;
-        let case_when = builder
-            .new_function(
-                "case",
-                argument.static_type().cloned(),
-                vec![condition, argument, Expression::Constant(null)],
-            )
-            .map_err(|error| tidb_planner_core_base::PlanError::internal(error.to_string()))?;
-        // Go `caseWhenProjCol.RetType = fun.Args[0].GetType(ectx)`.
-        let mut case_column = Column::new(
-            column_ids.alloc(),
-            argument_type.unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong)),
-        );
-        case_column.index = projection_exprs.len() as i64;
-        projection_exprs.push(case_when);
-        projection_columns.push(case_column.clone());
-        function.base.args[0] = Expression::Column(case_column);
-    }
-    let mut projection_base = BasePhysicalPlan::new(
-        plan_ids,
-        "Projection",
-        child.query_block_offset(),
-    );
-    projection_base.base.set_stats(expanded_stats);
-    projection_base
-        .base
-        .set_schema(Some(Schema::new(projection_columns)));
-    let partial_projection = PhysicalPlan::Projection(crate::PlanBox::new(PhysicalProjection {
-        base: projection_base,
-        exprs: projection_exprs,
-        ..Default::default()
-    }));
-
-    let mut middle_hash = PhysicalHashAgg {
-        base: final_hash.base.clone(),
-        agg_funcs: final_hash.agg_funcs.clone(),
-        group_by_items: final_hash.group_by_items.clone(),
-        mpp_run_mode: final_hash.mpp_run_mode,
-        mpp_partition_cols: final_hash.mpp_partition_cols.clone(),
-        enable_3_stage_distinct_agg: final_hash.enable_3_stage_distinct_agg,
-        enable_3_stage_multi_distinct_agg: final_hash.enable_3_stage_multi_distinct_agg,
-        tiflash_pre_agg_mode: final_hash.tiflash_pre_agg_mode.clone(),
-    };
-    middle_hash.base.base.set_id(middle_id);
-    middle_hash.base.set_children_req_props(vec![Some(
-        tidb_planner_property::PhysicalProperty::default(),
-    )]);
-
-    let mut middle_schema = Schema::default();
-    let mut ordinary_arg_map = HashMap::new();
-    for function in &mut middle_hash.agg_funcs {
-        let output = Column::new(column_ids.alloc(), function.base.ret_type.clone());
-        if function.has_distinct {
-            function.mode = AggFunctionMode::Partial1;
-        } else {
-            let Some(Expression::Column(argument)) = function.base.args.first() else {
-                return Ok(None);
-            };
-            ordinary_arg_map.insert(argument.unique_id, output.clone());
-            function.mode = AggFunctionMode::Partial2;
-        }
-        middle_schema.columns.push(output);
-    }
-    middle_hash
-        .base
-        .base
-        .set_schema(Some(middle_schema.clone()));
-
-    for (index, function) in final_hash.agg_funcs.iter_mut().enumerate() {
-        if function.has_distinct {
-            function.base.name = names::SUM.into();
-            function.has_distinct = false;
-            function.base.args = vec![Expression::Column(middle_schema.columns[index].clone())].into();
-        } else {
-            let mut remapped = Vec::with_capacity(function.base.args.len());
-            for argument in &function.base.args {
-                let Expression::Column(column) = argument else {
-                    return Ok(None);
-                };
-                let Some(mapped) = ordinary_arg_map.get(&column.unique_id) else {
-                    return Ok(None);
-                };
-                remapped.push(Expression::Column(mapped.clone()));
-            }
-            function.base.args = remapped.into();
-        }
-        function.mode = AggFunctionMode::Final;
-        function.grouping_id = 0;
-    }
-    final_hash.base.set_children_req_props(vec![Some(
-        tidb_planner_property::PhysicalProperty::default(),
-    )]);
-
-    let partition_cols = partial_hash
-        .group_by_items
-        .iter()
-        .filter_map(|item| match item {
-            Expression::Column(column) => Some(tidb_planner_property::MppPartitionColumn {
-                collate_id: column
-                    .get_static_type()
-                    .map(|field_type| {
-                        tidb_planner_property::get_collate_id_by_name_for_partition(
-                            field_type.collation_name(),
-                        )
-                    })
-                    .unwrap_or(-1),
-                col: column.clone(),
-            }),
-            _ => None,
-        })
-        .collect();
-    Ok(Some(MultiDistinctThreeStageAggSplit {
-        expand,
-        partial_projection,
-        partial: PhysicalPlan::HashAgg(partial_hash),
-        middle: PhysicalPlan::HashAgg(crate::PlanBox::new(middle_hash)),
-        final_agg: PhysicalPlan::HashAgg(final_hash),
-        partition_cols,
-    }))
-}
-
-/// Mirrors Go `scaleStats4GroupingSets`: the Expand rows are replicated, but
-/// the partial aggregate's output cardinality is the sum of the NDV for each
-/// grouping layout. Existing composite NDVs are adjusted for the grouping
-/// columns that become NULL in each layout and all other profile metadata is
-/// retained.
-fn scale_three_stage_multi_distinct_stats(
-    partial: &mut crate::PhysicalHashAgg,
-    grouping_sets: &GroupingSets,
-    grouping_id_col: &Column,
-    child_stats: Option<&StatsInfo>,
-    group_ndv_skew_ratio: f64,
-) {
-    let Some(child_stats) = child_stats else {
-        return;
-    };
-    // Go `groupingSet.ExtractCols`, in order.
-    let grouping_sets: Vec<Vec<Column>> = grouping_sets
-        .iter()
-        .map(|grouping_set| {
-            let mut cols = Vec::new();
-            grouping_set.extract_cols(&mut cols);
-            cols
-        })
-        .collect();
-    let grouping_ids: HashSet<_> = grouping_sets
-        .iter()
-        .flat_map(|set| set.iter().map(|column| column.unique_id))
-        .collect();
-    let mut normal_group_ids = Vec::new();
-    for item in &partial.group_by_items {
-        for column in tidb_expr::simple_expr::column_refs(item) {
-            if column.unique_id != grouping_id_col.unique_id
-                && !grouping_ids.contains(&column.unique_id)
-            {
-                normal_group_ids.push(column.unique_id);
-            }
-        }
-    }
-
-    let sum_ndv = grouping_sets
-        .iter()
-        .map(|set| {
-            let mut ids: Vec<_> = set.iter().map(|column| column.unique_id).collect();
-            ids.extend(normal_group_ids.iter().copied());
-            tidb_planner_cardinality::derive_stats::
-                estimate_cols_ndv_with_matched_len_and_skew_ratio(
-                    &ids,
-                    child_stats,
-                    group_ndv_skew_ratio,
-                )
-                .0
-        })
-        .sum::<f64>();
-    let col_ndvs: Vec<(i64, f64)> = partial
-        .base
-        .base
-        .stats_info()
-        .map(|stats| stats.col_ndvs().keys().map(|id| (*id, sum_ndv)).collect())
-        .unwrap_or_default();
-
-    let group_ndvs = partial
-        .base
-        .base
-        .stats_info()
-        .map(|stats| {
-            stats
-                .group_ndvs()
-                .iter()
-                .map(|group| {
-                    let mut ndv = group.ndv;
-                    let mut intersection_ids = Vec::new();
-                    for (index, column_id) in group.columns.iter().enumerate() {
-                        if grouping_ids.contains(column_id) {
-                            let before_len = intersection_ids.len();
-                            intersection_ids.extend_from_slice(&group.columns[index..]);
-                            let (increment, _) = tidb_planner_cardinality::derive_stats::
-                                estimate_cols_ndv_with_matched_len_and_skew_ratio(
-                                    &intersection_ids,
-                                    child_stats,
-                                    group_ndv_skew_ratio,
-                                );
-                            ndv += increment;
-                            intersection_ids.truncate(before_len);
-                        }
-                        intersection_ids.push(*column_id);
-                    }
-                    GroupNdv {
-                        columns: group.columns.clone(),
-                        ndv,
-                    }
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let Some(old_stats) = partial.base.base.stats_info() else {
-        return;
-    };
-    let mut new_stats = StatsInfo::new(sum_ndv, col_ndvs)
-        .with_stats_version(old_stats.stats_version())
-        .with_group_ndvs(group_ndvs);
-    if let Some(hist_coll) = old_stats.hist_coll().cloned() {
-        new_stats = new_stats.with_hist_coll(hist_coll);
-    }
-    partial.base.base.set_stats(Some(new_stats));
-}
 
 /// Go `BasePhysicalAgg.ConvertAvgForMPP` (`base_physical_agg.go:209`).
 ///
@@ -1477,111 +974,6 @@ pub fn check_can_push_down_to_mpp(
     check_agg_can_push_cop(agg_funcs, group_by_items, tidb_kv::store_type::StoreType::TiFlash, blacklist, report)
 }
 
-/// Go `BasePhysicalAgg.NewPartialAggregate` (`base_physical_agg.go:279`) for
-/// a TiKV cop task: `(None, plan)` is Go's `(nil, p.Self)` — the aggregate
-/// stays whole — and `(Some(partial), final)` is the split, the partial
-/// keeping the original plan's id and stats (Go mutates `p` into it) and the
-/// final sharing those stats above it and receiving a fresh physical-plan ID.
-///
-/// The `copTaskType == kv.TiDB` firstrow-appending arm is not reachable: the
-/// only caller hands TiKV cop tasks. Go's expression context is consulted
-/// ONLY for argument types during `TypeInfer` on this path, which is why a
-/// column-free context is exact here.
-pub fn new_partial_aggregate(
-    ctx: &impl Columns,
-    alloc: &ColumnIdAllocator,
-    plan: crate::PhysicalPlan,
-    plan_ids: &tidb_planner_core_base::PlanIdAllocator,
-    blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
-    report: &dyn Fn(String),
-) -> Result<
-    (
-        Option<crate::PhysicalPlan>,
-        crate::PhysicalPlan,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
-    new_partial_aggregate_with_mode(ctx, alloc, plan, plan_ids, false, blacklist, report)
-}
-
-/// Go `BasePhysicalAgg.NewPartialAggregate(kv.TiFlash, true)` for an MPP
-/// fragment.  The MPP split keeps DISTINCT forms that TiFlash supports and
-/// changes a final COUNT merge into SUM through
-/// [`build_final_mode_aggregation`].
-pub fn new_partial_aggregate_mpp(
-    ctx: &impl Columns,
-    alloc: &ColumnIdAllocator,
-    plan: crate::PhysicalPlan,
-    plan_ids: &tidb_planner_core_base::PlanIdAllocator,
-    blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
-    report: &dyn Fn(String),
-) -> Result<
-    (
-        Option<crate::PhysicalPlan>,
-        crate::PhysicalPlan,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
-    new_partial_aggregate_for_store(ctx, alloc, plan, plan_ids, tidb_kv::store_type::StoreType::TiFlash, true, blacklist, report)
-}
-
-/// Go `BasePhysicalAgg.NewPartialAggregate(kv.TiDB, false)` for a cop task
-/// served by TiDB (a cluster table's scan).
-pub fn new_partial_aggregate_tidb(
-    ctx: &impl Columns,
-    alloc: &ColumnIdAllocator,
-    plan: crate::PhysicalPlan,
-    plan_ids: &tidb_planner_core_base::PlanIdAllocator,
-    blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
-    report: &dyn Fn(String),
-) -> Result<
-    (
-        Option<crate::PhysicalPlan>,
-        crate::PhysicalPlan,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
-    new_partial_aggregate_for_store(ctx, alloc, plan, plan_ids, tidb_kv::store_type::StoreType::TiDb, false, blacklist, report)
-}
-
-/// Go `NewPartialAggregate(kv.TiFlash, false)` for the MPP-TiDB mode: the
-/// partial runs in TiFlash, but its final descriptor remains a normal COUNT
-/// merge because TiDB, rather than TiFlash, owns that final stage.
-pub fn new_partial_aggregate_mpp_tidb(
-    ctx: &impl Columns,
-    alloc: &ColumnIdAllocator,
-    plan: crate::PhysicalPlan,
-    plan_ids: &tidb_planner_core_base::PlanIdAllocator,
-    blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
-    report: &dyn Fn(String),
-) -> Result<
-    (
-        Option<crate::PhysicalPlan>,
-        crate::PhysicalPlan,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
-    new_partial_aggregate_for_store(ctx, alloc, plan, plan_ids, tidb_kv::store_type::StoreType::TiFlash, false, blacklist, report)
-}
-
-fn new_partial_aggregate_with_mode(
-    ctx: &impl Columns,
-    alloc: &ColumnIdAllocator,
-    plan: crate::PhysicalPlan,
-    plan_ids: &tidb_planner_core_base::PlanIdAllocator,
-    is_mpp: bool,
-    blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
-    report: &dyn Fn(String),
-) -> Result<
-    (
-        Option<crate::PhysicalPlan>,
-        crate::PhysicalPlan,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
-    new_partial_aggregate_for_store(ctx, alloc, plan, plan_ids, tidb_kv::store_type::StoreType::TiKv, is_mpp, blacklist, report)
-}
-
 /// Go `containsMaxMinCountAgg` (`base_physical_agg.go:525`).
 pub fn contains_max_min_count_agg(agg_funcs: &[AggFuncDesc]) -> bool {
     agg_funcs
@@ -1589,7 +981,14 @@ pub fn contains_max_min_count_agg(agg_funcs: &[AggFuncDesc]) -> bool {
         .any(|agg_func| tidb_expression_aggregation::is_max_min_count(agg_func.name()))
 }
 
-fn new_partial_aggregate_for_store(
+/// Go `BasePhysicalAgg.NewPartialAggregate`: `(None, plan)` is Go's `(nil,
+/// p.Self)`, the aggregate that stays whole, and `(Some(partial), final)` the
+/// split: the partial keeps the plan's ID and statistics (Go turns `p` into
+/// it), and the final shares the statistics and gets a new ID.
+///
+/// `store` is Go's `copTaskType`; `is_mpp` says that the final aggregate runs
+/// in TiFlash too.
+pub fn new_partial_aggregate(
     ctx: &impl Columns,
     alloc: &ColumnIdAllocator,
     plan: crate::PhysicalPlan,
@@ -1714,6 +1113,8 @@ fn new_partial_aggregate_for_store(
 }
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use tidb_exprctx::ZonedNoColumns;
     use tidb_datatype::SessionTimeZone;
@@ -1897,7 +1298,7 @@ mod tests {
                 ..Default::default()
             }));
             let (partial, _) =
-                new_partial_aggregate_mpp(&ctx(), &column_ids, plan, &plan_ids, &Default::default(), &|_| {})
+                new_partial_aggregate(&ctx(), &column_ids, plan, &plan_ids, tidb_kv::store_type::StoreType::TiFlash, true, &Default::default(), &|_| {})
                     .expect("split");
             assert_eq!(partial.is_some(), splits, "{name}");
         }

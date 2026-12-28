@@ -149,7 +149,7 @@ pub mod calc_found_rows;
 pub mod transaction_control;
 pub mod show_predicate_extractor;
 pub mod show_schema;
-pub mod task_attach;
+pub mod task;
 
 /// Typed Rust counterpart of Go `planner/util.SliceRecursiveFlattenIter`.
 ///

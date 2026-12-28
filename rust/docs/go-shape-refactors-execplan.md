@@ -108,8 +108,8 @@ Steps:
      sub-jobs, and its steps are Go's functions in Go's files, over one
      `update_schema_version`. CREATE TABLE is built by `create_table.rs`, partitions
      are built and checked by `partition.rs`, in Go's order;
-  c. plan search: `attach2_task_in` (835), `exhaust_physical_plans` (773),
-     `price_uncached` (699);
+  c. plan search: attaching to tasks is done (`tidb-planner/src/task.rs`, Go's
+     `task.go`); `exhaust_physical_plans` (773), `price_uncached` (699);
   d. the connection and SHOW: `serve_connection_inner` (563), `fetch_show`;
   e. executor building: `build_with_state` (478); then the rest by size.
   Not here: functions P3 removes or rewrites (`copy_statement_vars`,

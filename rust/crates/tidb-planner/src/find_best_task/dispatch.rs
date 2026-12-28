@@ -497,6 +497,23 @@ impl<'a> DispatchContext<'a> {
         }
     }
 
+    /// What the attachments of physical operators read of the statement.
+    pub(crate) fn attach_context(&self) -> crate::task::AttachContext<'_> {
+        crate::task::AttachContext {
+            column_ids: self.column_ids,
+            allocator: self.allocator,
+            evaluate: self.expression_evaluator,
+            blacklist: &self.expr_pushdown_blacklist,
+            session: self.mpp_warning_sink.map(|session| session as _),
+            group_ndv_skew_ratio: self.group_ndv_skew_ratio,
+            enable_3_stage_distinct_agg: self.enable_3_stage_distinct_agg,
+            enable_3_stage_multi_distinct_agg: self.enable_3_stage_multi_distinct_agg,
+            tiflash_pre_agg_mode: &self.tiflash_pre_agg_mode,
+            allow_projection_push_down: self.allow_projection_push_down,
+            heavy_function_optimize: self.heavy_function_optimize,
+        }
+    }
+
     /// Records the statistics items the physical phase's estimates read.
     #[must_use]
     pub fn with_used_stats_recorder(
@@ -1077,8 +1094,6 @@ fn exhaust_physical_plans(
                 prop,
                 ctx.allocator,
                 ctx.mpp_allowed,
-                ctx.allow_projection_push_down,
-                ctx.heavy_function_optimize,
                 ctx.partial_ordered_index_for_topn,
             );
             if !topns.is_empty() {
@@ -1138,9 +1153,6 @@ fn exhaust_physical_plans(
                 ctx.skew_ratio,
                 ctx.mpp_allowed,
                 ctx.enable_skew_distinct_agg,
-                ctx.enable_3_stage_distinct_agg,
-                ctx.enable_3_stage_multi_distinct_agg,
-                &ctx.tiflash_pre_agg_mode,
                 &ctx.expr_pushdown_blacklist,
                 ctx.tiflash_in_isolation_read,
                 ctx.mpp_warning_sink,
@@ -2191,7 +2203,7 @@ fn find_best_task_uncached(
                 ctx.allocator,
                 ctx.expression_evaluator,
                 ctx.mpp_warning_sink,
-                &crate::task_attach::CoreTaskAttacher,
+                &crate::task::CoreTaskAttacher,
                 self_satisfies_task_type,
             );
         }
@@ -2358,7 +2370,7 @@ fn find_best_task_4_logical_mem_table(
             ctx.allocator,
             ctx.expression_evaluator,
             ctx.mpp_warning_sink,
-            &crate::task_attach::CoreTaskAttacher,
+            &crate::task::CoreTaskAttacher,
             None,
         );
     }
@@ -2748,7 +2760,7 @@ fn find_best_task_4_logical_data_source(
         ctx.allocator,
         ctx.expression_evaluator,
         ctx.mpp_warning_sink,
-        &crate::task_attach::CoreTaskAttacher,
+        &crate::task::CoreTaskAttacher,
         None,
     )?;
     // Go `validateTableSamplePlan`: a sampled read answers in no order, and
@@ -3558,39 +3570,9 @@ fn enumerate_physical_plans_4_task(
             // `pp`); it is fresh from `exhaustPhysicalPlans`, so no other
             // handle shares it, and it takes its children from the tasks.
             let is_nominal_sort = matches!(pp, PhysicalPlan::NominalSort(_));
-            let decorrelated_index_join =
-                matches!(&pp, PhysicalPlan::IndexJoin(join) if join.from_decorrelated_apply);
             let mut pp = pp;
             drop(pp.base_mut().take_children());
-            let mut cur_task = match crate::task_attach::attach2_task_in(
-                pp,
-                child_tasks,
-                ctx.column_ids,
-                ctx.allocator,
-                ctx.group_ndv_skew_ratio,
-                ctx.expression_evaluator,
-                &ctx.expr_pushdown_blacklist,
-                ctx.mpp_warning_sink,
-            ) {
-                Ok(task) => {
-                    // Go `indexJoinAttach2Task`.
-                    if decorrelated_index_join {
-                        if let Some(signals) = ctx
-                            .mpp_warning_sink
-                            .and_then(|sink| sink.get_expr_ctx().alternative_logical_plan_signals())
-                        {
-                            signals
-                                .same_order_index_join
-                                .store(true, std::sync::atomic::Ordering::Release);
-                        }
-                    }
-                    task
-                }
-                // An unported attach body refuses; Go has no such arm, so a
-                // refusal must SURFACE rather than silently skip a
-                // candidate Go would have priced.
-                Err(error) => return Err(error),
-            };
+            let mut cur_task = crate::task::attach2_task(&ctx.attach_context(), pp, child_tasks)?;
             if cur_task.invalid() {
                 continue;
             }
@@ -3607,7 +3589,7 @@ fn enumerate_physical_plans_4_task(
                     ctx.allocator,
                     ctx.expression_evaluator,
                     ctx.mpp_warning_sink,
-                    &crate::task_attach::CoreTaskAttacher,
+                    &crate::task::CoreTaskAttacher,
                     fd.as_ref(),
                 )?;
             }

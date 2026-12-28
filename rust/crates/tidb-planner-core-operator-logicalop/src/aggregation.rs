@@ -196,17 +196,9 @@ impl LogicalAggregation {
         self.group_by_items
             .iter()
             .filter_map(|item| match item {
-                Expression::Column(column) => Some(tidb_planner_property::MppPartitionColumn {
-                    col: column.clone(),
-                    collate_id: column
-                        .get_static_type()
-                        .map(|field_type| {
-                            tidb_planner_property::get_collate_id_by_name_for_partition(
-                                field_type.collation_name(),
-                            )
-                        })
-                        .unwrap_or(-1),
-                }),
+                Expression::Column(column) => {
+                    Some(tidb_planner_property::MppPartitionColumn::from_column(column.clone()))
+                }
                 _ => None,
             })
             .collect()

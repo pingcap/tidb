@@ -356,6 +356,12 @@ impl BasePlan {
         self.schema = schema.map(Arc::new);
     }
 
+    /// Go `p.Schema().Append(col)`.
+    pub fn append_schema_column(&mut self, column: Column) {
+        self.ret_types = std::sync::OnceLock::new();
+        Arc::make_mut(self.schema.get_or_insert_with(Default::default)).columns.push(column);
+    }
+
     /// Takes the operator's schema handle out, so a caller holding the only
     /// reference can change it in place without a copy; it must put it back.
     pub fn take_schema_shared(&mut self) -> Option<Arc<Schema>> {
