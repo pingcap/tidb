@@ -4702,20 +4702,20 @@ impl MdlNameIds {
 /// form and digest, replaced round-robin.
 #[derive(Default)]
 pub(crate) struct RecentDigests {
-    entries: [Option<(Box<str>, Arc<str>, tidb_parser::Digest)>; 4],
+    entries: [Option<(Arc<str>, Arc<str>, tidb_parser::Digest)>; 4],
     next: usize,
 }
 
 impl RecentDigests {
     /// `text`'s normalized form and digest, computed once while it stays
     /// among the recent texts.
-    pub(crate) fn digest(&mut self, text: &str) -> (Arc<str>, tidb_parser::Digest) {
-        if let Some((_, normalized, digest)) = self.entries.iter().flatten().find(|(kept, _, _)| &**kept == text) {
+    pub(crate) fn digest(&mut self, text: &Arc<str>) -> (Arc<str>, tidb_parser::Digest) {
+        if let Some((_, normalized, digest)) = self.entries.iter().flatten().find(|(kept, _, _)| kept == text) {
             return (Arc::clone(normalized), digest.clone());
         }
         let (normalized, digest) = normalize_statement_digest(text);
         let normalized: Arc<str> = normalized.into();
-        self.entries[self.next] = Some((text.into(), Arc::clone(&normalized), digest.clone()));
+        self.entries[self.next] = Some((Arc::clone(text), Arc::clone(&normalized), digest.clone()));
         self.next = (self.next + 1) % self.entries.len();
         (normalized, digest)
     }
