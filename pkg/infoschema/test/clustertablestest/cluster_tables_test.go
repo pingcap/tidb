@@ -1329,6 +1329,11 @@ func TestCreateBindingFromHistory(t *testing.T) {
 			sqls: []string{"select %s id from t1 where a = 1 except select id from t2 where a = 2"},
 			hint: "/*+ ignore_index(t1, a) */",
 		},
+		// The hint is in the second SELECT: the binding must carry it to that query block.
+		{
+			sqls: []string{"select a from t1 where a = 1 union all select %s a from t2 where a = 2"},
+			hint: "/*+ ignore_index(t2, a) */",
+		},
 		{
 			sqls: []string{"(select %s a from t1 where a = 1) intersect (select a from t2 where a = 2) order by a limit 3"},
 			hint: "/*+ ignore_index(t1, a) */",
@@ -1353,6 +1358,10 @@ func TestCreateBindingFromHistory(t *testing.T) {
 				tk.MustExec(fmt.Sprintf(sql, ""))
 				tk.MustQuery("select @@last_plan_from_binding").Check(testkit.Rows("1"))
 			}
+			// Under the binding the statement keeps the plan the binding was created from.
+			tk.MustQuery("select distinct plan_digest from information_schema.statements_summary " +
+				"where query_sample_text like '%t1%' and query_sample_text not like '%statements_summary%' and query_sample_text not like 'create%'").
+				Check(testkit.Rows(planDigest[0][0].(string)))
 		}
 		showRes := tk.MustQuery("show bindings").Rows()
 		require.Equal(t, len(showRes), 1)
