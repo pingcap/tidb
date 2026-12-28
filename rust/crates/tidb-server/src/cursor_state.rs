@@ -209,15 +209,17 @@ impl CursorState {
             memory,
             ..
         } = authority;
-        let mut rows =
+        let rows =
             RowContainer::new(&field_types, max_chunk_size.max(1), memory.spill_storage());
         rows.mem_tracker().set_label(LABEL_FOR_CURSOR_FETCH);
         rows.mem_tracker().attach_to(memory.session_tracker());
         rows.disk_tracker().set_label(LABEL_FOR_CURSOR_FETCH);
         rows.disk_tracker().attach_to(memory.session_disk_tracker());
 
+        let waits_for_test = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/testCursorFetchSpill")
+            .is_some_and(|val| val.bool());
         let registered_action = if memory.tmp_storage_on_oom() {
-            let spill: ArcAction = rows.action_spill();
+            let spill: ArcAction = if waits_for_test { rows.action_spill_for_test() } else { rows.action_spill() };
             let wrapped: ArcAction = Arc::new(ActionWithPriority::new(
                 spill,
                 DEF_CURSOR_FETCH_SPILL_PRIORITY,
@@ -245,6 +247,9 @@ impl CursorState {
         };
 
         let materialized = cursor.materialize_source(result);
+        if waits_for_test {
+            cursor.rows.action_spill().wait_for_test();
+        }
         let closed = result
             .source()
             .close()
@@ -443,6 +448,7 @@ mod tests {
 
     #[test]
     fn quota_spills_cursor_rows_and_drop_releases_every_resource() {
+        let _spill = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/testCursorFetchSpill", "return(true)");
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "tidb_cursor_state_{}_{}",

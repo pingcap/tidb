@@ -4965,6 +4965,7 @@ dependencies = [
  "tidb-jemalloc",
  "tidb-kv",
  "tidb-layered-io",
+ "tidb-log",
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",
@@ -4987,7 +4988,6 @@ dependencies = [
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-zeropool",
- "tracing",
 ]
 
 [[package]]

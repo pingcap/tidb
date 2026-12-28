@@ -435,7 +435,7 @@ impl CteProducer {
                     .as_ref()
                     .ok_or_else(|| ExecError::internal("recursive CTE output storage is absent"))?;
                 (0..num_chunks)
-                    .map(|index| Ok(output.alias_chunk(index)?.copy_construct()))
+                    .map(|index| Ok(output.get_chunk(index)?.copy_construct()))
                     .collect::<Result<Vec<_>, ExecError>>()?
             };
             // The result and the next iteration's input hold the same
@@ -457,7 +457,7 @@ impl CteProducer {
                 .as_ref()
                 .ok_or_else(|| ExecError::internal("recursive CTE output storage is absent"))?;
             for index in 0..num_chunks {
-                let chunk = output.alias_chunk(index)?;
+                let chunk = output.get_chunk(index)?;
                 self.result.lock().unwrap().add_chunk(chunk)?;
             }
             self.iter_in.lock().unwrap().reopen()?;
@@ -559,6 +559,13 @@ impl CteProducer {
         let result = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
             self.compute_seed().and_then(|()| self.compute_recursive())
         });
+        if tidb_cteutil::test_cte_storage_spill() {
+            self.result.lock().unwrap().wait_for_test();
+            self.iter_in.lock().unwrap().wait_for_test();
+            if let Some(iter_out) = &self.iter_out {
+                iter_out.wait_for_test();
+            }
+        }
         match result {
             Ok(()) => {
                 self.result.lock().unwrap().set_done();

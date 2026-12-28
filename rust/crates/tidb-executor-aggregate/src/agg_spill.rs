@@ -176,6 +176,7 @@ impl ActionOnExceed for AggSpillDiskAction {
                 "memory exceeds quota, set aggregate mode to spill-mode"
             );
             self.in_spill_mode.store(true, SeqCst);
+            tidb_memory::QUERY_FORCE_DISK.fetch_add(1, SeqCst);
             return;
         }
         if let Some(fallback) = self.get_fallback() {

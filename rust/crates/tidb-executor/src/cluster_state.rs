@@ -531,7 +531,7 @@ impl ViewerState {
                     needs("KEY_INFO"),
                 )?
             }
-            "MEMORY_USAGE" => crate::memtable_reader::memory_usage_table_rows(),
+            "MEMORY_USAGE" => crate::memtable_reader::memory_usage_table_rows(ctx),
             "MEMORY_USAGE_OPS_HISTORY" => {
                 tidb_servermemorylimit::GLOBAL_MEMORY_OPS_HISTORY_MANAGER.get_rows()
             }

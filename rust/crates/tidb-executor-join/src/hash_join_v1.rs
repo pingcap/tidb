@@ -371,10 +371,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV1Exec<C> {
         row_container.row_container().disk_tracker().attach_to(&self.disk_tracker);
         row_container.row_container().disk_tracker().set_label(LABEL_FOR_BUILD_SIDE_RESULT);
         if memory.tmp_storage_on_oom() {
-            // Go `ActionSpillForTest` differs by a wait group for the
-            // asynchronous spill; this spill is synchronous.
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testRowContainerSpill", |_| {});
-            let action: ArcAction = row_container.row_container().shallow_copy().action_spill();
+            let rows = row_container.row_container();
+            let action: ArcAction = if test_row_container_spill() { rows.action_spill_for_test() } else { rows.action_spill() };
             memory.session_tracker().fallback_old_and_set_new_action(action);
         }
     }
@@ -382,7 +380,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV1Exec<C> {
     /// Go `Close` when `Prepared`: ends the goroutines and takes back what
     /// they were lent.
     fn close_run(&mut self, run: HashJoinV1Run) {
-        let HashJoinV1Run { run, build_side, mut row_container, row_container_tracker, joiners } = run;
+        let HashJoinV1Run { run, build_side, row_container, row_container_tracker, joiners } = run;
         run.close(&mut self.children);
         let mut joiners: Vec<_> = joiners.try_iter().collect();
         joiners.sort_unstable_by_key(|(worker_id, _)| *worker_id);
@@ -568,6 +566,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> BuildWorkerV1<C> {
             &mut row_container,
             &mut outer_matched_status,
         );
+        if test_row_container_spill() {
+            row_container.row_container().action_spill().wait_for_test();
+        }
         // On an error the fetcher still running is told to stop.
         drop(done_tx);
         drop(build_side_result_ch);
@@ -585,6 +586,12 @@ impl<C: Columns + Clone + Send + Sync + 'static> BuildWorkerV1<C> {
         }
         built
     }
+}
+
+/// Go's failpoint `testRowContainerSpill`: whether the build waits for the
+/// spill it started.
+fn test_row_container_spill() -> bool {
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/testRowContainerSpill").is_some_and(|val| val.bool())
 }
 
 /// Go `BuildHashTableForList`: files the build side's chunks, noting the rows

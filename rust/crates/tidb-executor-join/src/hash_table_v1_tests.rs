@@ -54,12 +54,13 @@ fn check_hash_row_container(spill: bool, hash_row: usize) -> i64 {
     let memory = StatementMemory::default();
     let mut rows = HashRowContainer::new(h_ctx(), &types, num_rows as usize, memory.spill_storage());
     if spill {
-        rows.row_container().shallow_copy().action_spill().action(rows.mem_tracker());
+        rows.row_container().action_spill_for_test().action(rows.mem_tracker());
     }
     rows.put_chunk_selected(chk0.alias(), None, &[]).unwrap();
     rows.put_chunk_selected(chk1, None, &[]).unwrap();
     assert_eq!(rows.hash_state_rows(), 20);
     assert_eq!(rows.len(), 20);
+    rows.row_container().action_spill().wait_for_test();
     assert_eq!(rows.row_container().already_spilled(), spill);
     assert_eq!(rows.row_container().mem_tracker().bytes_consumed() == 0, spill);
     assert_eq!(rows.row_container().disk_tracker().bytes_consumed() > 0, spill);

@@ -29,7 +29,7 @@ use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::list::RowPtr;
 use tidb_chunk::row::Row;
-use tidb_chunk::row_container::{RowContainer, RowContainerChunk};
+use tidb_chunk::row_container::RowContainer;
 use tidb_datatype::FieldType;
 use tidb_memory::{ArcAction, Tracker, LABEL_FOR_CTE_STORAGE};
 
@@ -39,6 +39,13 @@ use tidb_variable::mem_quota::StatementMemory;
 /// Go `setupCTEStorageTracker`'s parents: the CTE producer's memory and disk
 /// trackers, labelled with the plan that builds it.
 pub type CteStorageParents = (Arc<Tracker>, Arc<Tracker>);
+
+/// Go's failpoint `testCTEStorageSpill`: whether a CTE's producer waits for
+/// the spills it started.
+#[must_use]
+pub fn test_cte_storage_spill() -> bool {
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testCTEStorageSpill").is_some_and(|val| val.bool())
+}
 
 /// One open row-container and the accounting authority that owns it.
 struct CteData {
@@ -67,14 +74,14 @@ impl CteData {
                 true,
             ),
         };
-        let mut rows = RowContainer::new(&field_types, chunk_size, memory.spill_storage());
+        let rows = RowContainer::new(&field_types, chunk_size, memory.spill_storage());
         rows.mem_tracker().set_label(LABEL_FOR_CTE_STORAGE);
         rows.mem_tracker().attach_to(&mem_parent);
         rows.disk_tracker().set_label(LABEL_FOR_CTE_STORAGE);
         rows.disk_tracker().attach_to(&disk_parent);
 
         let registered_action = if memory.tmp_storage_on_oom() {
-            let action: ArcAction = rows.action_spill();
+            let action: ArcAction = if test_cte_storage_spill() { rows.action_spill_for_test() } else { rows.action_spill() };
             memory
                 .session_tracker()
                 .fallback_old_and_set_new_action(Arc::clone(&action));
@@ -260,20 +267,19 @@ impl CteStorage {
         Ok(())
     }
 
-    /// Returns one stored chunk, reading it back from disk after a spill.
-    pub fn get_chunk(&self, index: usize) -> Result<RowContainerChunk<'_>, ExecError> {
+    /// Go `GetChunk`.
+    pub fn get_chunk(&self, index: usize) -> Result<Chunk, ExecError> {
         self.data()?
             .rows
             .get_chunk(index)
             .map_err(|error| ExecError::SpillFailed(error.to_string()))
     }
 
-    /// Go `GetChunk`'s same `*Chunk` ([`RowContainer::alias_chunk`]).
-    pub fn alias_chunk(&self, index: usize) -> Result<Chunk, ExecError> {
-        self.data()?
-            .rows
-            .alias_chunk(index)
-            .map_err(|error| ExecError::SpillFailed(error.to_string()))
+    /// Go `WaitForTest` of the storage's spill action.
+    pub fn wait_for_test(&self) {
+        if let Some(data) = &self.data {
+            data.rows.action_spill().wait_for_test();
+        }
     }
 
     /// Go `GetRow`: hands the row at a place to `f`, read into `chk_buf`

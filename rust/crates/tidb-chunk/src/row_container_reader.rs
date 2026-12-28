@@ -77,7 +77,7 @@ impl RowContainerReader {
                 self.ended = true;
                 return;
             }
-            let chunk = self.rc.get_chunk_snapshot(self.chk_idx).and_then(|chunk| {
+            let chunk = self.rc.get_chunk(self.chk_idx).and_then(|chunk| {
                 // Go `rowContainerReader.startWorker`.
                 if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/chunk/get-chunk-error")
                     .is_some_and(|value| value.bool())
@@ -156,7 +156,6 @@ impl RowContainerReader {
 mod tests {
     use super::*;
     use crate::row_container::RowContainer;
-    use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
     use std::time::Duration;
     use tidb_datatype::{FieldType, FieldTypeCode as C};
@@ -166,7 +165,7 @@ use tidb_goruntime::chan as mpsc;
     /// varying length and distinguishable.
     fn insert_bytes_rows(chk_count: usize, row_per_chk: usize) -> (RowContainer, Vec<Vec<u8>>) {
         let fields = vec![FieldType::new(C::Varchar).with_flen(4096)];
-        let mut rc = RowContainer::new(&fields, chk_count, crate::test_temp_storage::storage());
+        let rc = RowContainer::new(&fields, chk_count, crate::test_temp_storage::storage());
         let mut all_rows = Vec::new();
         for c in 0..chk_count {
             let mut chk = Chunk::new_chunk_with_capacity(&fields, row_per_chk);
@@ -185,7 +184,7 @@ use tidb_goruntime::chan as mpsc;
     /// comes back in order.
     #[test]
     fn the_reader_walks_a_spilled_container() {
-        let (mut rc, all_rows) = insert_bytes_rows(16, 16);
+        let (rc, all_rows) = insert_bytes_rows(16, 16);
         rc.spill_to_disk();
         assert_eq!(rc.spill_error(), None);
 
@@ -207,7 +206,7 @@ use tidb_goruntime::chan as mpsc;
     /// fetch ends the walk with the error, and no row is current.
     #[test]
     fn a_failed_chunk_fetch_ends_the_reader_with_its_error() {
-        let (mut rc, _) = insert_bytes_rows(4, 4);
+        let (rc, _) = insert_bytes_rows(4, 4);
         rc.spill_to_disk();
         let _get_chunk_error = tidb_failpoint::enable_for_test(
             "github.com/pingcap/tidb/pkg/util/chunk/get-chunk-error",
@@ -237,7 +236,7 @@ use tidb_goruntime::chan as mpsc;
     #[test]
     fn the_reader_snapshots_its_chunk_extent_at_construction() {
         let fields = vec![FieldType::new(C::LongLong)];
-        let mut rc = RowContainer::new(&fields, 2, crate::test_temp_storage::storage());
+        let rc = RowContainer::new(&fields, 2, crate::test_temp_storage::storage());
         let mut first = Chunk::new_chunk_with_capacity(&fields, 1);
         first.append_int64(0, 11);
         rc.add(first).expect("first chunk");
@@ -259,7 +258,7 @@ use tidb_goruntime::chan as mpsc;
     /// and stops the reader.
     #[test]
     fn closing_the_reader_part_way_through_stops_it() {
-        let (mut rc, all_rows) = insert_bytes_rows(16, 16);
+        let (rc, all_rows) = insert_bytes_rows(16, 16);
         rc.spill_to_disk();
 
         let mut reader = RowContainerReader::new(&rc);
@@ -278,7 +277,7 @@ use tidb_goruntime::chan as mpsc;
     /// is loaded and the remaining values still appear exactly once in order.
     #[test]
     fn the_reader_crosses_a_mid_read_spill() {
-        let (mut rc, all_rows) = insert_bytes_rows(16, 16);
+        let (rc, all_rows) = insert_bytes_rows(16, 16);
         let mut reader = RowContainerReader::new(&rc);
         for (i, want) in all_rows.iter().take(8 * 16).enumerate() {
             let row = reader
@@ -335,7 +334,7 @@ use tidb_goruntime::chan as mpsc;
             loaded_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             all_rows[0]
         );
-        let mut spilling = rc.shallow_copy();
+        let spilling = rc.shallow_copy();
         spilling.spill_to_disk();
         assert!(rc.already_spilled());
         continue_tx.send(()).expect("resume reader");
@@ -346,7 +345,7 @@ use tidb_goruntime::chan as mpsc;
 
     #[test]
     fn an_initial_chunk_error_is_latched_until_close() {
-        let (mut rc, _) = insert_bytes_rows(2, 2);
+        let (rc, _) = insert_bytes_rows(2, 2);
         rc.spill_to_disk();
         rc.set_spill_error_for_test("reader get-chunk failure");
 
@@ -363,10 +362,9 @@ use tidb_goruntime::chan as mpsc;
 
     #[test]
     fn a_mid_stream_chunk_error_preserves_preceding_rows_and_then_latches() {
-        let (mut rc, all_rows) = insert_bytes_rows(2, 2);
+        let (rc, all_rows) = insert_bytes_rows(2, 2);
         let mut reader = RowContainerReader::new(&rc);
-        rc.set_pre_spill(Arc::new(|| Err("reader mid-stream failure".to_owned())));
-        rc.spill_to_disk();
+        rc.spill_to_disk_after(Err(DiskError::Message("reader mid-stream failure")));
 
         for want in all_rows.iter().take(2) {
             assert_eq!(

@@ -62,7 +62,7 @@ pub use pool::{
     Budget, OutOfCapacityActionArgs, PoolActions, PoolCallbackCtx, PoolError, ResourcePool,
     ResourcePoolState, DEF_MAX_LIMIT, DEF_MAX_UNUSED_BLOCKS, DEF_POOL_ALLOC_ALIGN_SIZE,
 };
-pub use process::host_memory_total;
+pub use process::{host_memory_total, QUERY_FORCE_DISK};
 pub use process::{
     allocator_live_heap_sample, apply_process_memory_setting, force_read_mem_stats,
     get_mem_total_ignore_err, handle_global_mem_arbitrator_runtime, install_process_arbitrator, mem_total, mem_used,

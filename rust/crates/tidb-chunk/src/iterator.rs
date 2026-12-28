@@ -992,7 +992,7 @@ mod tests {
     #[test]
     fn selected_row_container_and_trailing_chunk_compose_before_and_after_spill() {
         let fields = long_long_fields();
-        let mut container = RowContainer::new(&fields, 4, crate::test_temp_storage::storage());
+        let container = RowContainer::new(&fields, 4, crate::test_temp_storage::storage());
         for base in (0..60i64).step_by(4) {
             let mut chunk = Chunk::new_chunk_with_capacity(&fields, 4);
             for value in base..base + 4 {
@@ -1035,7 +1035,7 @@ mod tests {
     #[test]
     fn a_row_container_error_is_latched_before_the_following_source() {
         let fields = long_long_fields();
-        let mut container = RowContainer::new(&fields, 4, crate::test_temp_storage::storage());
+        let container = RowContainer::new(&fields, 4, crate::test_temp_storage::storage());
         let mut stored = Chunk::new_chunk_with_capacity(&fields, 4);
         stored.append_int64(0, 1);
         container.add(stored).unwrap();

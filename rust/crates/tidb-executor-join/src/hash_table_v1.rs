@@ -425,7 +425,7 @@ impl HashRowContainer {
     /// The spill file cannot be read.
     pub fn get_chunk(&self, chk_idx: usize) -> Result<Chunk, ExecError> {
         self.row_container
-            .alias_chunk(chk_idx)
+            .get_chunk(chk_idx)
             .map_err(|error| ExecError::SpillFailed(error.to_string()))
     }
 

@@ -112,6 +112,7 @@ fn test_add_and_get_chunk() {
 
 #[test]
 fn test_spill_to_disk() {
+    let _spill = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/testCTEStorageSpill", "return(true)");
     let scratch = ScratchDir::new("spill");
     let spill = Arc::new(
         SpillStorage::open(SpillStorageSpec {
@@ -130,11 +131,13 @@ fn test_spill_to_disk() {
     storage.open_and_ref().unwrap();
 
     storage.add_chunk(input.alias()).unwrap();
+    storage.wait_for_test();
     assert!(!storage.already_spilled());
     assert!(storage.mem_bytes() > 0);
     assert_eq!(storage.disk_bytes(), 0);
 
     storage.add_chunk(input.alias()).unwrap();
+    storage.wait_for_test();
     assert!(storage.already_spilled());
     assert_eq!(storage.mem_bytes(), 0);
     assert!(storage.disk_bytes() > 0);

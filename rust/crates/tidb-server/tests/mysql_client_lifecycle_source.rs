@@ -1010,6 +1010,7 @@ impl QuerySessionFactory for CursorReaderFailureFactory {
 
 #[test]
 fn cursor_reader_error_is_reported_by_fetch_and_closes_cursor() {
+    let _spill = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/testCursorFetchSpill", "return(true)");
     let spill_path =
         std::env::temp_dir().join(format!("tidb_cursor_reader_failure_{}", std::process::id()));
     let _ = fs::remove_dir_all(&spill_path);

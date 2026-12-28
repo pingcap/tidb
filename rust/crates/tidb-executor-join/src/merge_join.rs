@@ -155,20 +155,17 @@ impl MergeJoinTable {
         if self.is_inner {
             // Go sizes the container by the child chunk's capacity, which
             // would have the reads after a group's first chunk return 32 rows.
-            let mut rows =
+            let rows =
                 RowContainer::new(child.ret_field_types(), child.max_chunk_size(), memory.spill_storage());
             rows.mem_tracker().attach_to(mem_tracker);
             rows.mem_tracker().set_label(LABEL_FOR_INNER_TABLE);
             rows.disk_tracker().attach_to(disk_tracker);
             rows.disk_tracker().set_label(LABEL_FOR_INNER_TABLE);
             if memory.tmp_storage_on_oom() {
-                // Go takes `ActionSpillForTest` here, which differs by a wait
-                // group for the asynchronous spill; this spill is synchronous.
-                tidb_failpoint::inject(
-                    "github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill",
-                    |_| {},
-                );
-                let action: ArcAction = rows.action_spill();
+                let for_test =
+                    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill")
+                        .is_some_and(|val| val.bool());
+                let action: ArcAction = if for_test { rows.action_spill_for_test() } else { rows.action_spill() };
                 memory.session_tracker().fallback_old_and_set_new_action(Arc::clone(&action));
                 self.spill_action = Some(action);
             }
@@ -192,11 +189,12 @@ impl MergeJoinTable {
         self.inited = false;
         self.mem_tracker.consume(-self.child_chunk.memory_usage())?;
         self.mem_tracker.detach();
-        if let Some(mut rows) = self.row_container.take() {
-            tidb_failpoint::inject(
-                "github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill",
-                |_| {},
-            );
+        if let Some(rows) = self.row_container.take() {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill")
+                .is_some_and(|val| val.bool())
+            {
+                rows.action_spill().wait_for_test();
+            }
             rows.close();
         }
         if let Some(action) = self.spill_action.take() {

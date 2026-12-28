@@ -560,7 +560,7 @@ impl MemTableRetriever for InstanceStateRetriever {
             return Ok(self.viewer.set_data_for_trx_summary(None));
         }
         if table.go_lower_eq("MEMORY_USAGE") {
-            return Ok(memory_usage_table_rows());
+            return Ok(memory_usage_table_rows(ctx));
         }
         if table.go_lower_eq("MEMORY_USAGE_OPS_HISTORY") {
             return Ok(tidb_servermemorylimit::GLOBAL_MEMORY_OPS_HISTORY_MANAGER.get_rows());
@@ -635,7 +635,7 @@ pub fn exec_restricted_sql_with_options(
 
 
 /// The rows of `MEMORY_USAGE`: the process's memory limit and usage.
-pub fn memory_usage_table_rows() -> Vec<Vec<tidb_datatype::Datum>> {
+pub fn memory_usage_table_rows(ctx: &crate::StmtContext) -> Vec<Vec<tidb_datatype::Datum>> {
     use std::sync::atomic::Ordering;
 
     use tidb_datatype::{from_go_time, CoreTime, Datum, Time, TimeType};
@@ -679,8 +679,8 @@ pub fn memory_usage_table_rows() -> Vec<Vec<tidb_datatype::Datum>> {
         Datum::new_int(tidb_servermemorylimit::SESSION_KILL_TOTAL.load(Ordering::SeqCst)),
         zero_datetime,
         Datum::new_int(0),
-        Datum::new_int(0),
-        Datum::new_int(0),
+        Datum::new_int(ctx.statement_memory().spill_storage().global_tracker().bytes_consumed()),
+        Datum::new_int(tidb_memory::QUERY_FORCE_DISK.load(Ordering::SeqCst)),
     ]]
 }
 
