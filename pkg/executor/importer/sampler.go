@@ -245,6 +245,7 @@ func (s *kvSizeSampler) getParser(
 		s.cfg.SQLMode,
 		s.cfg.Charset,
 		s.generateCSVConfig(),
+		s.fieldMappings,
 		s.dataStore,
 		info,
 	)
