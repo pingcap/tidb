@@ -79,6 +79,8 @@ func TestUTF8CollatorCompare(t *testing.T) {
 		{"가", "㉡", []int{1, 1, 1, 1, -1, 1, 0, 0}},
 		{"갟", "감1", []int{1, 1, 1, 1, 1, 1, -1, -1}},
 		{"\U000FFFFE", "\U000FFFFF", []int{-1, -1, 0, 0, -1, -1, 0, 0}},
+		{"", "㍿", []int{-1, -1, -1, -1, -1, -1, -1, -1}},
+		{"㍿", "", []int{1, 1, 1, 1, 1, 1, 1, 1}},
 	}
 	testCompareTable(t, collations, tests)
 }
