@@ -61,7 +61,7 @@ pub(crate) struct DmlExec {
     /// runtime stats are collected (`collectRuntimeStatsEnabled`).
     insert: Option<RefCell<crate::insert_common::InsertRuntimeStat>>,
     /// Go `UpdateExec.stats`, likewise.
-    update: Option<crate::driver::dml::UpdateRuntimeStats>,
+    update: Option<crate::update::UpdateRuntimeStats>,
     /// Go `writeStats` (`InsertValues` / `UpdateExec` / `DeleteExec`):
     /// the processed DML work of this `Open`, when runtime stats are
     /// collected.
@@ -157,13 +157,13 @@ impl DmlExec {
         let mut dml = Self::new(plan, ctx);
         // Go `collectRuntimeStatsEnabled`: the statement collects runtime stats.
         if dml.runtime_stats.is_some() {
-            dml.update = Some(crate::driver::dml::UpdateRuntimeStats::default());
+            dml.update = Some(crate::update::UpdateRuntimeStats::default());
         }
         dml
     }
 
     /// The `updateRuntimeStats` this executor's runtime stats carry.
-    pub(crate) fn update_stats(&self) -> Option<&crate::driver::dml::UpdateRuntimeStats> {
+    pub(crate) fn update_stats(&self) -> Option<&crate::update::UpdateRuntimeStats> {
         self.update.as_ref()
     }
 
@@ -230,7 +230,7 @@ impl DmlExec {
             );
         }
         if let Some(update) = self.update.take() {
-            source.register_stats(self.plan_id, Box::new(crate::driver::dml::RegisteredUpdateRuntimeStats(update)));
+            source.register_stats(self.plan_id, Box::new(crate::update::RegisteredUpdateRuntimeStats(update)));
         }
         // Go `Close`'s first deferred registration, `writeStats`, runs last.
         if let Some(write) = &self.write {

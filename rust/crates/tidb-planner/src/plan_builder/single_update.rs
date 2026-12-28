@@ -9,8 +9,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `buildUpdateLists`'s resolution of a single-table UPDATE's `SET`
-//! columns: each is found among the table's names (an alias REPLACES the table
+//! Go `buildOrderedList`'s resolution of a point UPDATE's `SET` columns: each is found among the table's names (an alias REPLACES the table
 //! name as the only qualifier), `_tidb_rowid` is writable only under
 //! `tidb_opt_write_row_id`, and a generated column accepts only `DEFAULT`
 //! (`IsDefaultExprSameColumn`), which leaves it to its expression.
@@ -29,8 +28,8 @@ use tidb_planner_core_base::PlanError;
 #[derive(Clone, Debug)]
 pub struct SingleUpdateAssignment {
     /// The target column's offset in the table's stored row (its place in
-    /// `TableInfo.Columns`), or the stored width for `_tidb_rowid` -- the
-    /// convention of the multi-table [`UpdateAssign::column`].
+    /// `TableInfo.Columns`), or the stored width for `_tidb_rowid`, as
+    /// [`UpdateAssign::column`].
     ///
     /// [`UpdateAssign::column`]: tidb_planner_core_operator_physicalop::UpdateAssign::column
     pub column: usize,
@@ -41,19 +40,6 @@ pub struct SingleUpdateAssignment {
 }
 
 impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
-    /// The `ColumnInfo.ID` of a single-table UPDATE's target column at
-    /// `offset` in the table's stored row.
-    pub(crate) fn single_update_target_column_id(&self, update: &UpdateStmt, offset: usize) -> Option<i64> {
-        let UpdateKind::Single(table_ref) = &update.kind else {
-            return None;
-        };
-        let (database, written) = self.update_table_path(table_ref).ok()?;
-        let table = self.source.find_table(&database, &written)?;
-        let info = table.table_info.as_ref()?;
-        let info = info.read();
-        info.columns.iter_deref().nth(offset).map(|column| column.read().id)
-    }
-
     /// Resolves every assignment of a single-table UPDATE, in `SET` order.
     pub fn resolve_single_update_assignments(
         &self,

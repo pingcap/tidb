@@ -1901,7 +1901,7 @@ pub fn cached_dml_physical_plan(
         ctx,
         true,
         std::slice::from_ref(&fk_spec),
-        crate::dml_optimize::DmlKeep::Auto,
+        None,
         crate::optimize::BuildVisits::Cached,
         None,
     )?;

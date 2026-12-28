@@ -1137,6 +1137,21 @@ fn aggregation_build_initializes_declared_index_keys_before_statistics() {
     assert!(seen);
 }
 
+fn delete_target(visible: &str) -> super::delete_pruning::DeleteTarget {
+    super::delete_pruning::DeleteTarget {
+        database: "test".to_owned(),
+        table: "t".to_owned(),
+        visible: visible.to_owned(),
+    }
+}
+
+/// Where a written table's columns and the first column of its handle sit in
+/// a row of the read, and the table's columns there when not all of them.
+fn layout(written: &tidb_planner_core_operator_physicalop::physical_common_plans::WrittenTable) -> (std::ops::Range<usize>, i64, Option<&[usize]>) {
+    let col_pos = &written.col_pos;
+    (col_pos.start..col_pos.end, col_pos.handle_cols.get_col(0).index, col_pos.kept.as_deref())
+}
+
 #[test]
 fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
     // Go `pruneAndBuildColPositionInfoForDelete`: removing a record needs the
@@ -1144,29 +1159,27 @@ fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
     // `t(a BIGINT PRIMARY KEY, b BIGINT, c BIGINT, KEY idx_b (b))`.
     let build_delete = |harness: &Harness, sql: &str, has_fk: bool| {
         let mut builder = harness.builder();
-        builder.delete_prune_has_fk = Some(has_fk);
+        let visible = if sql.contains(" AS x") { "x" } else { "t" };
+        builder.delete_targets = Some(super::delete_pruning::DeleteTargets { targets: vec![delete_target(visible)], has_fk });
         builder.allocate_delete_root = true;
         let select = parse_select(sql);
         let (plan, _) = builder
             .build_dml_source(&select, false)
             .unwrap_or_else(|error| panic!("{sql} should build: {}", error.message()));
         let width = plan.schema().map(|schema| schema.columns.len());
-        (
-            builder
-                .delete_col_pos
-                .map(|position| (position.kept, position.extra_handle)),
-            width,
-        )
+        let col_pos = &builder.tbl_col_pos_infos[0].col_pos;
+        assert_eq!(col_pos.start, 0);
+        (col_pos.kept.as_deref().map(|kept| (kept.to_vec(), col_pos.handle_cols.get_col(0).index)), width)
     };
     let harness = Harness::new();
     assert_eq!(
         build_delete(&harness, "SELECT * FROM t WHERE b = 1", false),
-        (Some((vec![0, 1], false)), Some(2))
+        (Some((vec![0, 1], 0)), Some(2))
     );
     // The alias is the name the kept columns are matched under.
     assert_eq!(
         build_delete(&harness, "SELECT * FROM t AS x WHERE b = 1", false),
-        (Some((vec![0, 1], false)), Some(2))
+        (Some((vec![0, 1], 0)), Some(2))
     );
     // A foreign key referencing the table declines the pruning.
     assert_eq!(
@@ -1205,7 +1218,7 @@ fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
         .and_flag(!u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
     assert_eq!(
         build_delete(&heap, "SELECT * FROM t", false),
-        (Some((vec![1], true)), Some(2))
+        (Some((vec![1], 1)), Some(2))
     );
 }
 
@@ -1213,19 +1226,14 @@ fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
 fn multi_table_delete_lays_out_each_target_in_the_pruned_read() {
     // Go `pruneAndBuildColPositionInfoForDelete` + `TblColPosInfos`: every
     // target keeps the handle's and the indexes' columns while the other
-    // sources are read whole, and each target's `DeleteTablePos` says where
+    // sources are read whole, and each target's `TblColPosInfo` says where
     // its columns and handle sit in a row of the pruned read.
-    use super::delete_pruning::{DeleteMultiInput, DeleteTarget};
-    use tidb_planner_core_operator_physicalop::DeleteHandle;
-    let target = |visible: &str| DeleteTarget {
-        database: "test".to_owned(),
-        table: "t".to_owned(),
-        visible: visible.to_owned(),
-    };
+    use super::delete_pruning::{DeleteTarget, DeleteTargets};
+    let target = delete_target;
     let build = |targets: Vec<DeleteTarget>, has_fk: bool| {
         let harness = Harness::new();
         let mut builder = harness.builder();
-        builder.delete_multi = Some(DeleteMultiInput { targets, has_fk });
+        builder.delete_targets = Some(DeleteTargets { targets, has_fk });
         builder.allocate_delete_root = true;
         let select = parse_select("SELECT * FROM t AS t1, t AS t2");
         let (plan, _) = builder
@@ -1233,7 +1241,7 @@ fn multi_table_delete_lays_out_each_target_in_the_pruned_read() {
             .unwrap_or_else(|error| panic!("should build: {}", error.message()));
         (
             plan.schema().map(|schema| schema.columns.len()),
-            builder.delete_tables,
+            builder.tbl_col_pos_infos,
         )
     };
     // One target: t1 loses `c`, t2 is read whole.
@@ -1241,19 +1249,15 @@ fn multi_table_delete_lays_out_each_target_in_the_pruned_read() {
     assert_eq!(width, Some(5));
     assert_eq!(tables.len(), 1);
     assert_eq!(tables[0].table, "t");
-    assert_eq!(tables[0].stored_width, 3);
-    assert_eq!(tables[0].columns, vec![(0, 0), (1, 1)]);
-    assert_eq!(tables[0].handle, DeleteHandle::Int(0));
+    assert_eq!(layout(&tables[0]), (0..2, 0, Some(&[0, 1][..])));
     // Both targets are pruned and the second starts after the first.
     let (width, tables) = build(vec![target("t1"), target("t2")], false);
     assert_eq!(width, Some(4));
-    assert_eq!(tables[1].columns, vec![(2, 0), (3, 1)]);
-    assert_eq!(tables[1].handle, DeleteHandle::Int(2));
+    assert_eq!(layout(&tables[1]), (2..4, 2, Some(&[0, 1][..])));
     // A foreign key anywhere declines every pruning.
     let (width, tables) = build(vec![target("t1"), target("t2")], true);
     assert_eq!(width, Some(6));
-    assert_eq!(tables[1].columns, vec![(3, 0), (4, 1), (5, 2)]);
-    assert_eq!(tables[1].handle, DeleteHandle::Int(3));
+    assert_eq!(layout(&tables[1]), (3..6, 3, None));
 }
 
 #[test]
@@ -1271,10 +1275,10 @@ fn update_lowers_every_assignment_over_the_read_not_only_those_with_subqueries()
     };
     let mut builder = harness.builder();
     let select = parse_select("SELECT * FROM t WHERE a = 1");
-    let (plan, expressions, assignments, _) = builder
+    let (plan, expressions, _) = builder
         .build_update_dml_source(&select, &update, false, false)
         .unwrap_or_else(|error| panic!("should build: {}", error.message()));
-    assert_eq!(assignments.iter().map(|item| item.column).collect::<Vec<_>>(), vec![2, 1]);
+    assert_eq!(builder.update_assigns.iter().map(|item| item.column).collect::<Vec<_>>(), vec![2, 1]);
     assert_eq!(expressions.len(), 2);
     let plain = expressions[0].as_ref().expect("a plain assignment is lowered");
     let columns = tidb_expr::simple_expr::extract_columns(plain);
@@ -1419,7 +1423,7 @@ fn multi_table_update_keeps_updated_aliases_and_what_set_reads() {
     // Go `buildUpdate`: the read keeps every column of an updated alias and
     // only the columns the SET expressions read from the others;
     // `buildUpdateTblColPosInfos` says where each updated table's row sits.
-    use tidb_planner_core_operator_physicalop::{DeleteHandle, UpdateAssign};
+    use tidb_planner_core_operator_physicalop::UpdateAssign;
     let harness = Harness::new();
     let build = |sql: &str| {
         let statement = tidb_parser::parse(sql).expect("the UPDATE parses");
@@ -1442,11 +1446,11 @@ fn multi_table_update_keeps_updated_aliases_and_what_set_reads() {
         );
         let mut builder = harness.builder();
         let (plan, expressions, _) =
-            builder.build_multi_update_dml_source(&select, update, false)?;
+            builder.build_update_dml_source(&select, update, false, false)?;
         Ok::<_, tidb_planner_core_base::PlanError>((
             plan.schema().map(|schema| schema.columns.len()),
             expressions.len(),
-            builder.update_tables,
+            builder.tbl_col_pos_infos,
             builder.update_assigns,
         ))
     };
@@ -1456,8 +1460,7 @@ fn multi_table_update_keeps_updated_aliases_and_what_set_reads() {
     assert_eq!(expressions, 1);
     assert_eq!(tables.len(), 1);
     assert_eq!(tables[0].visible, "t1");
-    assert_eq!(tables[0].columns, vec![(0, 0), (1, 1), (2, 2)]);
-    assert_eq!(tables[0].handle, DeleteHandle::Int(0));
+    assert_eq!(layout(&tables[0]), (0..3, 0, None));
     assert_eq!(
         assigns,
         vec![UpdateAssign {
@@ -1471,7 +1474,7 @@ fn multi_table_update_keeps_updated_aliases_and_what_set_reads() {
     assert_eq!(width, Some(6));
     assert_eq!(tables.len(), 2);
     assert_eq!(tables[0].visible, "t1", "the read's order, not the SET order");
-    assert_eq!(tables[1].columns, vec![(3, 0), (4, 1), (5, 2)]);
+    assert_eq!(layout(&tables[1]), (3..6, 3, None));
     assert_eq!(assigns[0].table, 1);
     assert_eq!(assigns[1].table, 0);
     let error = build("UPDATE t AS t1, t AS t2 SET t1.nope = 1").err().unwrap();

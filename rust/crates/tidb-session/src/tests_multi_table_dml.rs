@@ -4,8 +4,7 @@
 //! The original cases were captured from `mockstore`-backed
 //! `session.Execute`, reading the affected-row count off
 //! `StmtCtx.AffectedRows()` and the error code off the returned
-//! `*errors.Error`. `tidb_executor::driver::multi_dml`'s module doc states
-//! the rules. Source-linked regressions below also cover current Go branches.
+//! `*errors.Error`. Source-linked regressions below also cover current Go branches.
 
 use crate::tests_support::{row_text, warnings_of};
 use crate::{Session, StmtResult};

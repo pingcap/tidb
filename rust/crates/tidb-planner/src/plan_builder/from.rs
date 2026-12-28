@@ -1431,7 +1431,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let mut column = Column::new(self.column_ids.alloc(), source_column.read().field_type.clone());
             column.id = source_column.read().id;
             if table.pk_is_handle() && source_column.read().field_type.has_flag(FieldTypeFlags::PRI_KEY) {
-                handle_cols = self.plan_handle_cols(table, std::slice::from_ref(&column), true);
+                handle_cols = Some(tidb_planner_util::handle_cols::new_int_handle_cols(column.clone()));
             }
             schema_columns.push(column);
         }

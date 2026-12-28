@@ -9,22 +9,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `buildUpdate` for a multi-table UPDATE
-//! (`logical_plan_builder.go:6067`): the read, every `SET` expression
-//! rewritten over it (`buildUpdateLists`), the projection that prunes the
-//! columns of read-only sources, and the layout of each updated table in a
-//! row of the pruned read (`buildUpdateTblColPosInfos`).
+//! Go `buildUpdate` (`logical_plan_builder.go:6067`), of one table or a join:
+//! the read, every `SET` expression rewritten over it (`buildUpdateLists`),
+//! the projection that prunes the columns of read-only sources, and the
+//! layout of each updated table in a row of the pruned read
+//! (`buildUpdateTblColPosInfos`).
 
 use tidb_model::TableInfoHolder;
 use std::collections::{BTreeMap, BTreeSet};
 
-use tidb_ast::{Expr, SelectStmt, UpdateKind, UpdateStmt};
+use tidb_ast::{Expr, SelectStmt, TableRef, UpdateKind, UpdateStmt};
 use tidb_datatype::FieldName;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 
-use tidb_infoschema::table_source::TableSource;
+use tidb_infoschema::table_source::{SourceTable, TableSource};
+use super::delete_pruning::tbl_col_pos_info;
 use super::marker::MarkerKind;
 use super::update_targets::{assignment_column, collect_tables, path_column, UpdateTarget};
 use super::{
@@ -32,7 +33,8 @@ use super::{
     EXTRA_COMMIT_TS_ID,
 };
 use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalProjection};
-use tidb_planner_core_operator_physicalop::{DeleteHandle, UpdateAssign, UpdateTablePos};
+use tidb_planner_core_operator_physicalop::physical_common_plans::WrittenTable;
+use tidb_planner_core_operator_physicalop::UpdateAssign;
 use tidb_planner_core_base::PlanError;
 
 /// Go's message for writing `_tidb_rowid` without `tidb_opt_write_row_id`,
@@ -42,192 +44,91 @@ pub const WRITE_ROW_ID_REFUSED: &str =
 
 /// One `SET` assignment whose column was found in the read.
 struct ResolvedAssignment {
-    /// The assignment's position in the `SET` list.
-    index: usize,
     /// The column's position in the read.
     position: usize,
     /// The base table the column belongs to.
     target: UpdateTarget,
+    /// The column's offset in its table, one past the last for `_tidb_rowid`.
+    column: usize,
     /// A generated column assigned its own `DEFAULT`: no expression.
     own_default: bool,
 }
 
+/// The name an alias's columns carry in the read: Go keys the updated aliases
+/// by `TblName.L`; a schema tells two unaliased tables of one name apart.
+fn updated_alias(name: &FieldName) -> (&tidb_ast::Name, &tidb_ast::Name) {
+    (&name.names.table.lower, &name.names.database.lower)
+}
+
+fn unknown_column(name: &str) -> PlanError {
+    PlanError::from(
+        tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[name.into(), "field list".into()]),
+    )
+}
+
 impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
-    /// Builds a multi-table UPDATE's read with its assignments. Returns the
-    /// plan, one expression per assignment (`None` for a generated column's
-    /// own `DEFAULT`) and the optimization flags; the updated tables'
-    /// layouts and the assignments' targets are left in
-    /// [`Self::update_tables`] and [`Self::update_assigns`].
-    pub fn build_multi_update_dml_source(
+    /// Go `buildUpdate` up to `DoOptimize`: an UPDATE's read with its
+    /// assignments. Returns the plan, one expression per assignment (`None`
+    /// for a generated column's own `DEFAULT`) and the optimization flags;
+    /// the updated tables' layouts and the assignments' targets are left in
+    /// [`Self::tbl_col_pos_infos`] and [`Self::update_assigns`].
+    pub fn build_update_dml_source(
         &mut self,
         select: &SelectStmt,
         update: &UpdateStmt,
         allow_write_row_id: bool,
+        wrap_lock: bool,
     ) -> Result<(LogicalPlan, Vec<Option<Expression>>, u64), PlanError> {
-        let UpdateKind::Multi { from, .. } = &update.kind else {
-            return Err(PlanError::internal(
-                "a multi-table UPDATE build needs a join source",
-            ));
-        };
         let mut from_tables = Vec::new();
-        collect_tables(&from.left, &mut from_tables);
-        if let Some(right) = &from.right {
-            collect_tables(right, &mut from_tables);
+        match &update.kind {
+            UpdateKind::Single(table) => from_tables.push(table),
+            UpdateKind::Multi { from, .. } => {
+                collect_tables(&from.left, &mut from_tables);
+                if let Some(right) = &from.right {
+                    collect_tables(right, &mut from_tables);
+                }
+            }
         }
         self.with_dml_hints(select, |builder| {
             builder.with_dml_ctes(select, |builder| {
                 builder.update_commit_ts_refs = super::update_commit_ts_refs(update);
-                let (mut plan, _) = builder.build_dml_source_in_block(select, false)?;
+                let (plan, _) = builder.build_dml_source_in_block(select, wrap_lock)?;
                 builder.cur_clause = ClauseCode::FieldList;
                 let (frozen_schema, frozen_names) = snapshot_schema_and_names(&plan);
+                let resolved =
+                    builder.resolve_update_list(update, &from_tables, &frozen_schema, &frozen_names)?;
+                let (mut plan, expressions) =
+                    builder.build_update_lists(plan, update, &resolved, allow_write_row_id, &frozen_schema, &frozen_names)?;
 
-                // `buildUpdateLists`, first loop: every SET column is found
-                // in the read and belongs to an updatable table.
-                let mut resolved = Vec::with_capacity(update.assignments.len());
-                for (index, assignment) in update.assignments.iter().enumerate() {
-                    let column = assignment_column(assignment)?;
-                    let position = tidb_expr::find_field_name(&frozen_names, &column)
-                        .map_err(|_| {
-                            PlanError::from(
-                                tidb_plannererrors::ERR_AMBIGUOUS
-                                    .gen_with_stack_by_args(&[
-                                        column.display_name().as_str().into(),
-                                        "field list".into(),
-                                    ]),
-                            )
-                        })?
-                        .ok_or_else(|| {
-                            PlanError::from(
-                                tidb_plannererrors::ERR_UNKNOWN_COLUMN
-                                    .gen_with_stack_by_args(&[
-                                        column.column.original.as_str().into(),
-                                        "field list".into(),
-                                    ]),
-                            )
-                        })?;
-                    let target = builder.updatable_table_of(
-                        update,
-                        &from_tables,
-                        &frozen_names[position].names,
-                    )?;
-                    resolved.push(ResolvedAssignment {
-                        index,
-                        position,
-                        target,
-                        own_default: false,
-                    });
-                }
-
-                // The second loop: a generated column accepts only DEFAULT,
-                // or DEFAULT of the same column.
-                for assigned in &mut resolved {
-                    let table = builder
-                        .source
-                        .find_table(&assigned.target.database, &assigned.target.table)
-                        .ok_or_else(|| {
-                            PlanError::from(
-                                tidb_infoschema::err_table_not_exists(&assigned.target.database, &assigned.target.table),
-                            )
-                        })?;
-                    let id = frozen_schema.columns[assigned.position].id;
-                    let Some(offset) = table.columns.iter().position(|column| column.read().id == id)
-                    else {
-                        continue;
-                    };
-                    if !table.columns[offset].read().is_generated() {
-                        continue;
-                    }
-                    let same = match &update.assignments[assigned.index].value {
-                        Expr::Default(None) => true,
-                        Expr::Default(Some(path)) => {
-                            let default_column = path_column(path)?;
-                            tidb_expr::find_field_name(&frozen_names, &default_column)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|found| found == assigned.position)
-                        }
-                        _ => false,
-                    };
-                    if !same {
-                        return Err(PlanError::from(
-                            tidb_plannererrors::ERR_BAD_GENERATED_COLUMN
-                                .gen_with_stack_by_args(&[
-                                    (table.columns[offset].read().name.original().to_owned()).into(),
-                                    table.table_name().as_str().into(),
-                                ]),
-                        ));
-                    }
-                    assigned.own_default = true;
-                }
-
-                // The third loop: rewrite each value over the read.
-                let mut expressions = Vec::with_capacity(update.assignments.len());
-                for assigned in &resolved {
-                    let assignment = &update.assignments[assigned.index];
-                    let extra = frozen_schema.columns[assigned.position].id
-                        == tidb_model::column::EXTRA_HANDLE_ID;
-                    if extra && !allow_write_row_id {
-                        return Err(PlanError::internal(WRITE_ROW_ID_REFUSED));
-                    }
-                    if assigned.own_default {
-                        // Go rewrites the DEFAULT, which reads the column's
-                        // default value (1364 without one), before it drops
-                        // the generated column's assignment.
-                        builder.eval_default_expr(&assignment.col, &frozen_names)?;
-                        expressions.push(None);
-                        continue;
-                    }
-                    // A bare DEFAULT is the assigned column's own default.
-                    let value = match &assignment.value {
-                        Expr::Default(None) => Expr::Default(Some(assignment.col.clone().into())),
-                        value => value.clone(),
-                    };
-                    let mut scratch = Self::clause_scratch(&value);
-                    // Go `buildUpdateLists`' `enterMaskedValueContext`: an
-                    // assignment stores its value.
-                    builder.mask_scalar_subquery_value += 1;
-                    let lowered = builder.lower_scalar_subqueries(plan, &mut scratch, &BTreeMap::new());
-                    builder.mask_scalar_subquery_value -= 1;
-                    let (next_plan, _) = lowered?;
-                    plan = next_plan;
-                    let (schema, names) = snapshot_schema_and_names(&plan);
-                    let mut markers = BTreeMap::new();
-                    markers.insert(MarkerKind::Column, schema.columns.clone());
-                    let rewritten = builder.rewrite_scalar(&scratch, &schema, &names, &markers)?;
-                    builder.check_masking_state_writes(&plan, None)?;
-                    check_not_multi_column_row(&rewritten)?;
-                    // Go `checkMaskingPolicyRestrictOnAssignment`: "Assigning
-                    // a column to itself writes nothing new."
-                    let target = frozen_schema.columns[assigned.position].unique_id;
-                    builder.check_masking_policy_restrict_on_assignment(
-                        &plan,
-                        &|col| col.unique_id == target,
-                        &rewritten,
-                    )?;
-                    expressions.push(Some(rewritten));
-                }
                 // The updated aliases, in the order the read lists them.
-                let alias_of = |position: usize| {
-                    (
-                        frozen_names[position].names.table.lower.clone(),
-                        frozen_names[position].names.database.lower.clone(),
-                    )
-                };
-                let mut aliases: Vec<((tidb_ast::Name, tidb_ast::Name), &ResolvedAssignment)> = Vec::new();
+                let mut aliases: Vec<&ResolvedAssignment> = Vec::new();
                 for assigned in &resolved {
-                    let alias = alias_of(assigned.position);
-                    if !aliases.iter().any(|(existing, _)| *existing == alias) {
-                        aliases.push((alias, assigned));
+                    let alias = updated_alias(&frozen_names[assigned.position]);
+                    if !aliases.iter().any(|existing| updated_alias(&frozen_names[existing.position]) == alias) {
+                        aliases.push(assigned);
                     }
                 }
-                aliases.sort_by_key(|(alias, _)| {
-                    (0..frozen_names.len())
-                        .find(|candidate| alias_of(*candidate) == *alias)
-                        .unwrap_or(usize::MAX)
-                });
+                let run_of = |alias: &ResolvedAssignment| {
+                    let alias = updated_alias(&frozen_names[alias.position]);
+                    frozen_names
+                        .iter()
+                        .enumerate()
+                        .filter_map(move |(position, name)| (updated_alias(name) == alias).then_some(position))
+                };
+                aliases.sort_by_key(|alias| run_of(alias).next());
+                let index_of = |assigned: &ResolvedAssignment| {
+                    aliases
+                        .iter()
+                        .position(|alias| {
+                            updated_alias(&frozen_names[alias.position]) == updated_alias(&frozen_names[assigned.position])
+                        })
+                        .expect("every assignment's alias is listed")
+                };
 
                 // Go keeps what an updated alias carries and what the SET
-                // expressions read; every other column leaves the read.
+                // expressions read; every other column leaves the read. "The
+                // commit timestamp is outside the writable row, but
+                // assignments may read it."
                 let referenced: BTreeSet<i64> = expressions
                     .iter()
                     .flatten()
@@ -235,164 +136,198 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     .map(|column| column.unique_id)
                     .collect();
                 let (schema, names) = snapshot_schema_and_names(&plan);
-                let kept: Vec<usize> = (0..schema.columns.len())
-                    .filter(|position| {
-                        (*position < frozen_names.len()
-                            && aliases
-                                .iter()
-                                .any(|(alias, _)| *alias == alias_of(*position)))
-                            || referenced.contains(&schema.columns[*position].unique_id)
+                let mut used: Vec<bool> =
+                    schema.columns.iter().map(|column| referenced.contains(&column.unique_id)).collect();
+                for position in aliases.iter().flat_map(|alias| run_of(alias)) {
+                    used[position] |= schema.columns[position].id != EXTRA_COMMIT_TS_ID;
+                }
+                if used.contains(&false) {
+                    plan = builder.prune_update_read(plan, &used, &names);
+                }
+                builder.tbl_col_pos_infos = aliases
+                    .iter()
+                    .map(|alias| {
+                        let run: Vec<usize> = run_of(alias).collect();
+                        builder.build_update_tbl_col_pos_info(&alias.target, &from_tables, &frozen_schema, &frozen_names, &run, &used)
                     })
+                    .collect::<Result<_, _>>()?;
+                builder.update_assigns = resolved
+                    .iter()
+                    .enumerate()
+                    .map(|(expr, assigned)| UpdateAssign { table: index_of(assigned), column: assigned.column, expr })
                     .collect();
-                if kept.len() < schema.columns.len() {
-                    plan = builder.prune_update_read(plan, &kept, &names);
-                }
-                let new_position = |old: usize| kept.iter().position(|position| *position == old);
-
-                // `buildUpdateTblColPosInfos`: where each updated table's
-                // columns and handle sit in a row of the pruned read.
-                let mut tables = Vec::new();
-                for (alias, first) in &aliases {
-                    let target = &first.target;
-                    let table = builder
-                        .source
-                        .find_table(&target.database, &target.table)
-                        .ok_or_else(|| PlanError::internal("an updated table vanished"))?;
-                    // Go: a memory table has no handle and so no position
-                    // info. A read without any handle is refused here, any
-                    // other by the privilege check, which admits no write
-                    // to such a table.
-                    if table.is_memory_table {
-                        let any_handle = from_tables.iter().any(|reference| {
-                            builder.update_table_path(reference).ok().is_none_or(|(database, name)| {
-                                builder.source.find_table(&database, &name).is_none_or(|table| !table.is_memory_table)
-                            })
-                        });
-                        let privilege = if any_handle { "Update" } else { "UPDATE" };
-                        return Err(tidb_plannererrors::ERR_PRIVILEGE_CHECK_FAIL
-                            .gen_with_stack_by_args(&[privilege.into()])
-                            .into());
-                    }
-                    let run: Vec<usize> = (0..frozen_names.len())
-                        .filter(|position| alias_of(*position) == *alias)
-                        .collect();
-                    let mut columns = Vec::new();
-                    let mut extra = None;
-                    let mut by_offset = vec![None; table.columns.len()];
-                    for position in &run {
-                        let id = schema.columns[*position].id;
-                        if id == tidb_model::column::EXTRA_HANDLE_ID {
-                            extra = new_position(*position);
-                            continue;
-                        }
-                        if id == EXTRA_COMMIT_TS_ID
-                            || id == tidb_model::column::EXTRA_PHYS_TBL_ID
-                        {
-                            continue;
-                        }
-                        let Some(offset) = table.columns.iter().position(|column| column.read().id == id)
-                        else {
-                            return Err(PlanError::internal(
-                                "an updated column is not in its table",
-                            ));
-                        };
-                        let Some(row_position) = new_position(*position) else {
-                            return Err(PlanError::internal("an updated column was pruned"));
-                        };
-                        by_offset[offset] = Some(row_position);
-                        columns.push((row_position, offset));
-                    }
-                    let handle = if table.pk_is_handle() {
-                        DeleteHandle::Int(
-                            table
-                                .handle_col_offsets()
-                                .first()
-                                .and_then(|offset| by_offset[*offset])
-                                .ok_or_else(|| {
-                                    PlanError::internal("an updated handle was pruned")
-                                })?,
-                        )
-                    } else if table.is_common_handle() {
-                        DeleteHandle::Common(
-                            table
-                                .common_handle_col_offsets()
-                                .iter()
-                                .map(|offset| by_offset[*offset])
-                                .collect::<Option<Vec<_>>>()
-                                .ok_or_else(|| {
-                                    PlanError::internal("an updated common handle was pruned")
-                                })?,
-                        )
-                    } else {
-                        DeleteHandle::Extra(extra.ok_or_else(|| {
-                            PlanError::internal("an updated heap table has no row id")
-                        })?)
-                    };
-                    let source_ref = from_tables.iter().find(|candidate| {
-                        let visible = candidate
-                            .alias
-                            .as_deref()
-                            .or_else(|| candidate.name.last().map(|part| part.as_str()))
-                            .unwrap_or_default();
-                        tidb_mysql::lowercase_equal(visible, &alias.0)
-                    });
-                    tables.push(UpdateTablePos {
-                        table_id: table.table_id(),
-                        database: table.db_name.clone(),
-                        table: table.table_name().to_string(),
-                        visible: frozen_names[run[0]].names.table.original.to_string(),
-                        stored_width: table.columns.len(),
-                        columns,
-                        handle,
-                        partitions: source_ref
-                            .map(|reference| reference.partitions.clone())
-                            .unwrap_or_default(),
-                    });
-                }
-                let mut assigns = Vec::with_capacity(resolved.len());
-                for assigned in &resolved {
-                    let alias = alias_of(assigned.position);
-                    let table_index = aliases
-                        .iter()
-                        .position(|(candidate, _)| *candidate == alias)
-                        .ok_or_else(|| PlanError::internal("an assigned alias has no layout"))?;
-                    let table = builder
-                        .source
-                        .find_table(&assigned.target.database, &assigned.target.table)
-                        .ok_or_else(|| PlanError::internal("an updated table vanished"))?;
-                    let id = frozen_schema.columns[assigned.position].id;
-                    let column = if id == tidb_model::column::EXTRA_HANDLE_ID {
-                        table.columns.len()
-                    } else {
-                        table
-                            .columns
-                            .iter()
-                            .position(|candidate| candidate.read().id == id)
-                            .ok_or_else(|| {
-                                PlanError::internal("an assigned column is not in its table")
-                            })?
-                    };
-                    assigns.push(UpdateAssign {
-                        table: table_index,
-                        column,
-                        expr: assigned.index,
-                    });
-                }
-                builder.update_assigns = assigns;
-                builder.update_tables = tables;
                 Ok((plan, expressions, builder.get_opt_flag()))
             })
         })
     }
 
+    /// `buildUpdateLists`' first two loops: every `SET` column is found in
+    /// the read and belongs to an updatable table; a generated column accepts
+    /// only DEFAULT, or DEFAULT of the same column.
+    fn resolve_update_list(
+        &self,
+        update: &UpdateStmt,
+        from_tables: &[&TableRef],
+        schema: &Schema,
+        names: &[FieldName],
+    ) -> Result<Vec<ResolvedAssignment>, PlanError> {
+        let mut resolved = Vec::with_capacity(update.assignments.len());
+        for assignment in &update.assignments {
+            let column = assignment_column(assignment)?;
+            let position = tidb_expr::find_field_name(names, &column)
+                .map_err(|_| {
+                    PlanError::from(
+                        tidb_plannererrors::ERR_AMBIGUOUS
+                            .gen_with_stack_by_args(&[column.display_name().as_str().into(), "field list".into()]),
+                    )
+                })?
+                .ok_or_else(|| unknown_column(&column.column.original))?;
+            let target = self.updatable_table_of(update, from_tables, &names[position].names)?;
+            resolved.push(ResolvedAssignment { position, target, column: 0, own_default: false });
+        }
+        for (assigned, assignment) in resolved.iter_mut().zip(&update.assignments) {
+            let table = self.update_target_table(&assigned.target)?;
+            let id = schema.columns[assigned.position].id;
+            let Some(offset) = table.columns.iter().position(|column| column.read().id == id) else {
+                assigned.column = table.columns.len();
+                continue;
+            };
+            assigned.column = offset;
+            let column = table.columns[offset].read();
+            if !column.is_generated() {
+                continue;
+            }
+            if column.hidden {
+                return Err(unknown_column(column.name.original()));
+            }
+            assigned.own_default = match &assignment.value {
+                Expr::Default(None) => true,
+                Expr::Default(Some(path)) => {
+                    let default_column = path_column(path)?;
+                    tidb_expr::find_field_name(names, &default_column).ok().flatten() == Some(assigned.position)
+                }
+                _ => false,
+            };
+            if !assigned.own_default {
+                return Err(PlanError::from(tidb_plannererrors::ERR_BAD_GENERATED_COLUMN.gen_with_stack_by_args(&[
+                    column.name.original().to_owned().into(),
+                    table.table_name().as_str().into(),
+                ])));
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// `buildUpdateLists`' last loop: every value rewritten over the read,
+    /// carrying each `Apply` a subquery inserts into the plan. The executor
+    /// computes the generated columns itself, so no assignment is added for
+    /// them.
+    fn build_update_lists(
+        &mut self,
+        mut plan: LogicalPlan,
+        update: &UpdateStmt,
+        resolved: &[ResolvedAssignment],
+        allow_write_row_id: bool,
+        schema: &Schema,
+        names: &[FieldName],
+    ) -> Result<(LogicalPlan, Vec<Option<Expression>>), PlanError> {
+        let mut expressions = Vec::with_capacity(resolved.len());
+        for (assigned, assignment) in resolved.iter().zip(&update.assignments) {
+            let target = &schema.columns[assigned.position];
+            if target.id == tidb_model::column::EXTRA_HANDLE_ID && !allow_write_row_id {
+                return Err(PlanError::internal(WRITE_ROW_ID_REFUSED));
+            }
+            if assigned.own_default {
+                // Go rewrites the DEFAULT, which reads the column's default
+                // value (1364 without one).
+                self.eval_default_expr(&assignment.col, names)?;
+                expressions.push(None);
+                continue;
+            }
+            // A bare DEFAULT is the assigned column's own default.
+            let value = match &assignment.value {
+                Expr::Default(None) => Expr::Default(Some(assignment.col.clone().into())),
+                value => value.clone(),
+            };
+            let mut scratch = Self::clause_scratch(&value);
+            // Go `buildUpdateLists`' `enterMaskedValueContext`: an
+            // assignment stores its value.
+            self.mask_scalar_subquery_value += 1;
+            let lowered = self.lower_scalar_subqueries(plan, &mut scratch, &BTreeMap::new());
+            self.mask_scalar_subquery_value -= 1;
+            (plan, _) = lowered?;
+            let (schema, names) = snapshot_schema_and_names(&plan);
+            let mut markers = BTreeMap::new();
+            markers.insert(MarkerKind::Column, schema.columns.clone());
+            let rewritten = self.rewrite_scalar(&scratch, &schema, &names, &markers)?;
+            self.check_masking_state_writes(&plan, None)?;
+            check_not_multi_column_row(&rewritten)?;
+            // Go `checkMaskingPolicyRestrictOnAssignment`: "Assigning a
+            // column to itself writes nothing new."
+            self.check_masking_policy_restrict_on_assignment(
+                &plan,
+                &|col| col.unique_id == target.unique_id,
+                &rewritten,
+            )?;
+            expressions.push(Some(rewritten));
+        }
+        Ok((plan, expressions))
+    }
+
+    fn update_target_table(&self, target: &UpdateTarget) -> Result<&SourceTable, PlanError> {
+        self.source
+            .find_table(&target.database, &target.table)
+            .ok_or_else(|| PlanError::from(tidb_infoschema::err_table_not_exists(&target.database, &target.table)))
+    }
+
+    /// Go `buildUpdateTblColPosInfos` for the alias whose columns sit at
+    /// `run` in the read, of which the columns in `used` are kept.
+    fn build_update_tbl_col_pos_info(
+        &self,
+        target: &UpdateTarget,
+        from_tables: &[&TableRef],
+        schema: &Schema,
+        names: &[FieldName],
+        run: &[usize],
+        used: &[bool],
+    ) -> Result<WrittenTable, PlanError> {
+        let table = self.update_target_table(target)?;
+        // Go: a memory table has no handle and so no position info. A read
+        // without any handle is refused here, any other by the privilege
+        // check, which admits no write to such a table.
+        if table.is_memory_table {
+            let any_handle = from_tables.iter().any(|reference| {
+                self.update_table_path(reference).ok().is_none_or(|(database, name)| {
+                    self.source.find_table(&database, &name).is_none_or(|table| !table.is_memory_table)
+                })
+            });
+            let privilege = if any_handle { "Update" } else { "UPDATE" };
+            return Err(tidb_plannererrors::ERR_PRIVILEGE_CHECK_FAIL.gen_with_stack_by_args(&[privilege.into()]).into());
+        }
+        let visible = &names[run[0]].names.table;
+        let source_ref = from_tables.iter().find(|candidate| {
+            let name = candidate.alias.as_deref().or_else(|| candidate.name.last().map(|part| part.as_str()));
+            name.is_some_and(|name| tidb_mysql::lowercase_equal(name, &visible.lower))
+        });
+        Ok(WrittenTable {
+            database: table.db_name.clone(),
+            table: table.table_name().to_string(),
+            visible: visible.original.to_string(),
+            partitions: source_ref.map(|reference| reference.partitions.clone()).unwrap_or_default(),
+            col_pos: tbl_col_pos_info(table, schema, run, used)
+                .ok_or_else(|| PlanError::internal("the read does not carry an updated table's row"))?,
+        })
+    }
+
     /// Go `buildUpdate`'s read-only-column pruning: a root projection keeps
-    /// the columns at `kept`; any other root gets a projection of its own.
+    /// the columns in `used`; any other root gets a projection of its own.
     fn prune_update_read(
         &mut self,
         plan: LogicalPlan,
-        kept: &[usize],
+        used: &[bool],
         names: &[FieldName],
     ) -> LogicalPlan {
+        let kept: Vec<usize> = (0..used.len()).filter(|position| used[*position]).collect();
         let schema = plan.schema().cloned().unwrap_or_default();
         let output_columns: Vec<_> = kept
             .iter()

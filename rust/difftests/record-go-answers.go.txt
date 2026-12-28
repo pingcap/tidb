@@ -159,6 +159,10 @@ func TestRecord(t *testing.T) {
 					fmt.Println("REC " + seen.next(t, store))
 					continue
 				}
+				if sql == "last message" {
+					fmt.Println("REC => ROWS " + tk.Session().LastMessage())
+					continue
+				}
 				if table, ok := strings.CutPrefix(sql, tiflashReplica); ok {
 					testkit.SetTiFlashReplica(t, domain.GetDomain(tk.Session()), "test", table)
 					continue

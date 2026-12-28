@@ -869,11 +869,6 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub in_delete_stmt: bool,
     /// Go `StmtCtx.InInsertStmt`: the statement is an INSERT or REPLACE.
     pub in_insert_stmt: bool,
-    /// The columns a DML read keeps, as `(table or alias, column)` pairs in
-    /// lower case (Go `pruneAndBuildColPositionInfoForDelete` for DELETE; the
-    /// `used` set of `buildUpdate` for a multi-table UPDATE): everything
-    /// else leaves the read. `None` keeps every column.
-    pub dml_keep: Option<BTreeSet<(tidb_ast::Name, tidb_ast::Name)>>,
     /// The table qualifiers (lower-case, `""` for an unqualified one) under
     /// which an UPDATE's SET expressions read `_tidb_commit_ts`: Go
     /// `buildUpdate` keeps such a commit timestamp (`colRef.Has`), every
@@ -890,20 +885,13 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// the `Delete` root is initialized and before the pruning projection
     /// and `DoOptimize`: called once that root drew its plan id.
     pub on_delete_root: Option<&'a dyn Fn()>,
-    /// Asks a single-table DELETE's build to prune its read as Go's
-    /// `pruneAndBuildColPositionInfoForDelete` does; the value is whether any
-    /// foreign key trigger exists (Go `hasFK`), which declines the pruning.
-    pub delete_prune_has_fk: Option<bool>,
-    /// The position information that pruning produced, for the `Delete` root.
-    pub delete_col_pos: Option<tidb_planner_core_operator_physicalop::DeleteColPos>,
-    /// Asks a multi-table DELETE's build to prune its read and to lay out its
-    /// targets' rows (`pruneAndBuildColPositionInfoForDelete`).
-    pub delete_multi: Option<delete_pruning::DeleteMultiInput>,
-    /// The layouts [`Self::delete_multi`] produced, for the `Delete` root.
-    pub delete_tables: Vec<tidb_planner_core_operator_physicalop::DeleteTablePos>,
-    /// The layouts of a multi-table UPDATE's updated aliases.
-    pub update_tables: Vec<tidb_planner_core_operator_physicalop::UpdateTablePos>,
-    /// A multi-table UPDATE's assignments.
+    /// Asks a DELETE's build to prune its read to what removing its targets'
+    /// rows needs (`pruneAndBuildColPositionInfoForDelete`).
+    pub delete_targets: Option<delete_pruning::DeleteTargets>,
+    /// Go `Update.TblColPosInfos` / `Delete.TblColPosInfos`: where the tables
+    /// the write names sit in a row of its read.
+    pub tbl_col_pos_infos: Vec<tidb_planner_core_operator_physicalop::physical_common_plans::WrittenTable>,
+    /// An UPDATE's assignments.
     pub update_assigns: Vec<tidb_planner_core_operator_physicalop::UpdateAssign>,
 
     /// Go `SessionVars`, narrowed exactly as the rewriter narrows it.
@@ -2049,16 +2037,12 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             in_update_or_delete_stmt: false,
             in_delete_stmt: false,
             in_insert_stmt: false,
-            dml_keep: None,
             update_commit_ts_refs: BTreeSet::new(),
             allocate_delete_root: false,
             dml_root: None,
             on_delete_root: None,
-            delete_prune_has_fk: None,
-            delete_col_pos: None,
-            delete_multi: None,
-            delete_tables: Vec::new(),
-            update_tables: Vec::new(),
+            delete_targets: None,
+            tbl_col_pos_infos: Vec::new(),
             update_assigns: Vec::new(),
             flags: RewriterSessionFlags::default(),
             hints: RewriterHints::default(),
@@ -4249,7 +4233,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut handle_map = HandleColMap::new();
         handle_map.insert(
             table.table_id(),
-            self.plan_handle_cols(table, &handle_cols, handle_is_int).into_iter().collect(),
+            table
+                .table_info
+                .as_ref()
+                .and_then(|info| HandleCols::of_table(info, handle_cols.clone()))
+                .into_iter()
+                .collect(),
         );
         self.handle_helper.push_map(handle_map);
 
@@ -4284,7 +4273,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `isPointGetConvertableSchema`.
         let dml_reads_non_public_columns = self.in_update_or_delete_stmt
             && if self.in_delete_stmt {
-                delete_pruning::delete_read_keeps_non_public_column(table, self.delete_prune_has_fk.unwrap_or(false))
+                delete_pruning::delete_read_keeps_non_public_column(table, self.delete_targets.as_ref().is_some_and(|input| input.has_fk))
             } else {
                 table
                     .table
@@ -4692,25 +4681,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             engines.push("2:{}");
         }
         format!("map[{}]", engines.join(" "))
-    }
-
-    /// Go `buildDataSource`'s `handleCols`: `NewIntHandleCols` over the
-    /// integer handle's column, or `NewCommonHandleCols(tableInfo,
-    /// primaryIdx, ...)` over the clustered key's columns; none for a table
-    /// without one (a cluster table).
-    fn plan_handle_cols(
-        &self,
-        table: &tidb_infoschema::table_source::SourceTable,
-        handle_cols: &[Column],
-        handle_is_int: bool,
-    ) -> Option<HandleCols> {
-        use tidb_planner_util::handle_cols::{CommonHandleCols, IntHandleCols};
-        if handle_is_int {
-            return handle_cols.first().map(|col| HandleCols::Int(IntHandleCols { col: col.clone() }));
-        }
-        let tbl_info = table.table_info.clone()?;
-        let idx_info = tidb_table::tables::scan_from_infos::find_primary_index(&tbl_info.read())?;
-        Some(HandleCols::Common(CommonHandleCols { tbl_info, idx_info, columns: handle_cols.to_vec() }))
     }
 
     /// Go `buildResultSetNode(ctx, node, isCTE)`
@@ -5854,21 +5824,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // keep the handle's and the indexes' columns
         // (`pruneAndBuildColPositionInfoForDelete`), a multi-table UPDATE
         // keeps the updated aliases and what its SET expressions read.
-        if let Some(has_fk) = self.delete_prune_has_fk.take() {
-            if let Some((position, pairs)) = self.single_table_delete_pruning(select, has_fk) {
-                self.delete_col_pos = Some(position);
-                self.dml_keep = Some(pairs);
-            }
-        }
-        let (keep_mask, drafts) = match self
-            .delete_multi
+        let keep_mask = self
+            .delete_targets
             .take()
             .and_then(|input| self.prune_and_build_col_position_info_for_delete(&input, &source_schema, &source_names))
-        {
-            Some((mask, drafts)) => (Some(mask), drafts),
-            None => (None, Vec::new()),
-        };
-        let keep = self.dml_keep.take();
+            .map(|(keep, written)| {
+                self.tbl_col_pos_infos = written;
+                keep
+            });
         let kept = source_schema
             .columns
             .iter()
@@ -5880,21 +5843,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             || self.update_commit_ts_refs.contains(name.names.table.lower.as_str())
                     }))
                     && keep_mask.as_ref().is_none_or(|mask| mask[*position])
-                    && keep.as_ref().is_none_or(|keep| {
-                        source_names.get(*position).is_some_and(|name| {
-                            keep.contains(&(
-                                name.names.table.lower.clone(),
-                                name.names.column.lower.clone(),
-                            ))
-                        })
-                    })
             })
             .collect::<Vec<_>>();
-        let kept_positions: Vec<usize> = kept.iter().map(|(position, _)| *position).collect();
-        self.delete_tables = drafts
-            .into_iter()
-            .filter_map(|draft| draft.finish(&kept_positions))
-            .collect();
         let expressions = kept
             .iter()
             .map(|(_, column)| Expression::Column((*column).clone()))
@@ -5919,68 +5869,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .set_schema(Some(Schema::new(output_columns)));
         projection.base.base.set_output_names(output_names);
         Ok((LogicalPlan::Projection(Box::new(projection)), self.get_opt_flag()))
-    }
-
-    /// Go `buildUpdateLists`: rewrite every SET expression against the
-    /// frozen UPDATE input, carrying every inserted Apply into the source
-    /// plan. An entry the caller leaves `None` (a generated column's own
-    /// DEFAULT) has no expression.
-    pub fn build_update_dml_source(
-        &mut self,
-        select: &SelectStmt,
-        update: &tidb_ast::UpdateStmt,
-        allow_write_row_id: bool,
-        wrap_lock: bool,
-    ) -> Result<
-        (
-            LogicalPlan,
-            Vec<Option<Expression>>,
-            Vec<single_update::SingleUpdateAssignment>,
-            u64,
-        ),
-        PlanError,
-    > {
-        self.with_dml_hints(select, |builder| {
-            builder.with_dml_ctes(select, |builder| {
-                // Go `buildUpdate`: the read first, then `buildUpdateLists`
-                // over it.
-                builder.update_commit_ts_refs = update_commit_ts_refs(update);
-                let (mut plan, _) = builder.build_dml_source_in_block(select, wrap_lock)?;
-                builder.cur_clause = ClauseCode::FieldList;
-                let assignments = builder.resolve_single_update_assignments(update, allow_write_row_id)?;
-                let mut expressions = Vec::with_capacity(assignments.len());
-                for assignment in &assignments {
-                    let Some(value) = assignment.value.as_ref() else {
-                        expressions.push(None);
-                        continue;
-                    };
-                    let mut scratch = Self::clause_scratch(value);
-                    // Go `buildUpdateLists`' `enterMaskedValueContext`: an
-                    // assignment stores its value.
-                    builder.mask_scalar_subquery_value += 1;
-                    let lowered = builder.lower_scalar_subqueries(plan, &mut scratch, &BTreeMap::new());
-                    builder.mask_scalar_subquery_value -= 1;
-                    let (next_plan, _) = lowered?;
-                    plan = next_plan;
-                    let (schema, names) = snapshot_schema_and_names(&plan);
-                    let mut markers = BTreeMap::new();
-                    markers.insert(MarkerKind::Column, schema.columns.clone());
-                    let rewritten = builder.rewrite_scalar(&scratch, &schema, &names, &markers)?;
-                    builder.check_masking_state_writes(&plan, None)?;
-                    check_not_multi_column_row(&rewritten)?;
-                    // The single target table is read once: its column id
-                    // names the target's plan column.
-                    let target_column_id = builder.single_update_target_column_id(update, assignment.column);
-                    builder.check_masking_policy_restrict_on_assignment(
-                        &plan,
-                        &|col| Some(col.id) == target_column_id,
-                        &rewritten,
-                    )?;
-                    expressions.push(Some(rewritten));
-                }
-                Ok((plan, expressions, assignments, builder.get_opt_flag()))
-            })
-        })
     }
 
     /// Go `PlannerSelectBlockAsName`: the alias each select block of the

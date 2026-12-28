@@ -156,9 +156,11 @@ use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 mod tests_generated_column_ddl;
 use tidb_distsql::split_ranges_across_int64_boundary;
 pub mod import_into;
+pub(crate) mod delete;
 pub(crate) mod insert;
 pub(crate) mod insert_common;
 pub(crate) mod replace;
+pub(crate) mod update;
 pub mod mview;
 pub mod index_merge_reader;
 #[cfg(test)]

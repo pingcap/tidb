@@ -433,22 +433,11 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
         ..PhysicalIndexMergeReader::default()
     }));
     let template = PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalDmlRoot {
-        fk_triggers: Vec::new(),
-        delete_col_pos: None,
-        delete_tables: Vec::new(),
-        fast_update_list: false,
-        update_tables: Vec::new(),
-        update_assigns: Vec::new(),
-        insert_select: None,
-        insert_expressions: None,
         base: BasePhysicalPlan::with_id(14, "Update", 0),
         go_operator: "Update".to_owned(),
-        explain_info: None,
         select_plan: Some(index_merge),
-        full_update_inner: None,
-        update_expressions: Vec::new(),
         plan_id: 14,
-        exec_memo: Default::default(),
+        ..Default::default()
     }));
 
     let rebuilt = template

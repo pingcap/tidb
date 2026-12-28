@@ -1577,27 +1577,17 @@ pub(super) fn add_extra_phys_tbl_id_column(
 pub(super) fn data_source_handle_cols(
     ds: &tidb_planner_core_operator_logicalop::DataSource,
 ) -> Option<tidb_planner_util::handle_cols::HandleCols> {
-    let first = ds.handle_cols.first()?;
-    if ds.handle_is_int {
-        return Some(tidb_planner_util::handle_cols::HandleCols::Int(tidb_planner_util::handle_cols::IntHandleCols {
-            col: first.clone(),
-        }));
-    }
     common_handle_cols(ds, ds.handle_cols.clone())
 }
 
-/// Go `util.NewCommonHandleCols` over the table's primary index.
+/// [`HandleCols::of_table`] over the table `ds` reads.
+///
+/// [`HandleCols::of_table`]: tidb_planner_util::handle_cols::HandleCols::of_table
 pub(crate) fn common_handle_cols(
     ds: &tidb_planner_core_operator_logicalop::DataSource,
     columns: Vec<tidb_expr::column::Column>,
 ) -> Option<tidb_planner_util::handle_cols::HandleCols> {
-    let tbl_info = ds.table_info.clone()?;
-    let idx_info = tbl_info.read().indices.iter_deref().find(|index| index.read().primary)?;
-    Some(tidb_planner_util::handle_cols::HandleCols::Common(tidb_planner_util::handle_cols::CommonHandleCols {
-        tbl_info,
-        idx_info,
-        columns,
-    }))
+    tidb_planner_util::handle_cols::HandleCols::of_table(ds.table_info.as_ref()?, columns)
 }
 
 /// Go `hasV0NewCollationStringHandle`.

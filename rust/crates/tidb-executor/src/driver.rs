@@ -32,7 +32,6 @@ use tidb_planner_core_base::PlanTree;
 use tidb_executor_internal_exec::Executor;
 use tidb_driver_error::ExecError;
 use tidb_table::tables::TableHandle;
-use std::sync::Arc;
 use tidb_ast::{QueryStmt, Stmt};
 use tidb_datatype::{Datum, FieldType};
 use tidb_expr::expression::Expression;
@@ -55,14 +54,13 @@ pub(crate) mod dml;
 #[cfg(any(test, feature = "test-util"))]
 pub use crate::insert_common::insert_target_layout_builds;
 #[cfg(any(test, feature = "test-util"))]
-pub use dml::update_table_meta_builds;
+pub use crate::update::update_table_meta_builds;
 pub(crate) use tidb_planner::from_scope as from;
-mod multi_dml;
 pub(crate) mod mview_cast;
 pub mod mview_complete_delta_apply;
 pub mod mview_delta_merge;
 pub(crate) mod mview_delta_merge_agg_builder;
-pub(crate) use multi_dml::{multi_dml_explain_plan, MultiDmlRef};
+pub(crate) use tidb_planner::dml_optimize::{multi_dml_explain_plan, MultiDmlRef};
 
 pub use dml::dml_visit_info;
 /// Go `PlanBuilder.Build` for a query whose plan is discarded: the visit

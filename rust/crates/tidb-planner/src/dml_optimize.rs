@@ -33,10 +33,12 @@ use crate::optimize::{
     BuildVisits, BuilderParts, QueryBuild, ScalarSubqueryPlan, ScalarSubqueryRegistry,
 };
 use crate::plan_builder::PlanBuilder;
+use crate::plan_builder::delete_pruning::{DeleteTarget, DeleteTargets};
 use crate::point_get_plan::{PointPlanKind, handed_point_plan};
 use tidb_infoschema::TableEntry;
 use tidb_planner_core_base::PlanIdAllocator;
 use tidb_planner_core_operator_physicalop::FkTriggerNode;
+use tidb_planner_core_operator_physicalop::physical_common_plans::{TblColPosInfo, WrittenTable};
 use tidb_planner_core_operator_physicalop::fk_plan::{FkPlanError, ForeignKeyCatalog, parent_action, parent_change, touches};
 
 pub use tidb_planner_core_operator_physicalop::fk_plan::FkPlanSpec;
@@ -183,7 +185,7 @@ pub fn optimize_for_foreign_key_cascade(
                 ctx,
                 false,
                 &[fk_spec_for_delete(delete, &current_db)?],
-                DmlKeep::Auto,
+                None,
                 // Go's `buildFKCascadePlan` checks no privileges.
                 BuildVisits::Discard,
                 Some(plan_ids),
@@ -202,7 +204,7 @@ pub fn optimize_for_foreign_key_cascade(
                 ctx,
                 false,
                 &[build_tbl_2_update_columns(update, &current_db)?],
-                DmlKeep::Auto,
+                None,
                 BuildVisits::Discard,
                 Some(plan_ids),
             )
@@ -240,7 +242,7 @@ pub fn physical_dml_plan(
         ctx,
         false,
         std::slice::from_ref(fk_spec),
-        DmlKeep::Auto,
+        None,
         BuildVisits::Check,
         None,
     )
@@ -275,7 +277,7 @@ pub fn physical_dml_plan_and_scalar_subqueries(
         ctx,
         false,
         std::slice::from_ref(fk_spec),
-        DmlKeep::Auto,
+        None,
         BuildVisits::Check,
         None,
     )
@@ -293,7 +295,7 @@ pub fn physical_multi_dml_plan(
     current_db: &str,
     ctx: &StmtContext,
     fk_specs: &[FkPlanSpec],
-    keep: DmlKeep,
+    delete_targets: Option<DeleteTargets>,
     visits: BuildVisits<'_>,
 ) -> Result<
     (
@@ -314,7 +316,7 @@ pub fn physical_multi_dml_plan(
         ctx,
         use_plan_cache,
         fk_specs,
-        keep,
+        delete_targets,
         visits,
         None,
     )
@@ -352,7 +354,7 @@ pub fn physical_dml_plan_with_cache_mode(
     ctx: &StmtContext,
     use_plan_cache: bool,
     fk_specs: &[FkPlanSpec],
-    keep: DmlKeep,
+    delete_targets: Option<DeleteTargets>,
     visits: BuildVisits<'_>,
     cascade_plan_ids: Option<&tidb_planner_core_base::PlanIdAllocator>,
 ) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
@@ -366,7 +368,7 @@ pub fn physical_dml_plan_with_cache_mode(
         ctx,
         use_plan_cache,
         fk_specs,
-        keep,
+        delete_targets,
         visits,
         cascade_plan_ids,
     )
@@ -386,7 +388,7 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
     ctx: &StmtContext,
     use_plan_cache: bool,
     fk_specs: &[FkPlanSpec],
-    keep: DmlKeep,
+    delete_targets: Option<DeleteTargets>,
     visits: BuildVisits<'_>,
     cascade_plan_ids: Option<&tidb_planner_core_base::PlanIdAllocator>,
 ) -> Result<
@@ -424,12 +426,8 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
 
     let column_ids = tidb_planner_core_base::ColumnIdAllocator::new();
     let mut update_expressions = Vec::new();
-    let mut delete_col_pos = None;
-    let mut delete_tables = Vec::new();
-    let mut update_tables = Vec::new();
+    let mut tbl_col_pos_infos = Vec::new();
     let mut update_assigns = Vec::new();
-    let single_update =
-        update.filter(|update| matches!(update.kind, tidb_ast::UpdateKind::Single(_)));
     let mut fast_update_list = false;
     let build_fk_triggers = || -> Result<Vec<FkTriggerNode>, DriverError> {
         let mut fk_triggers = Vec::new();
@@ -607,23 +605,18 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
             } else {
                 optimize_warmup();
                 // Go `buildDelete` prunes the read to what removing a record
-                // needs (the planner's `pruneAndBuildColPositionInfoForDelete`);
-                // a point plan above keeps every column. Foreign keys other
-                // tables reference to this one decline the pruning.
-                let (delete_prune_has_fk, delete_multi) = match keep {
-                    DmlKeep::Auto => (
-                        operator
-                            .eq_ignore_ascii_case("Delete")
-                            .then(|| delete_has_fk(select, catalog, current_db, ctx)),
-                        None,
-                    ),
-                    DmlKeep::MultiDelete(input) => (None, Some(input)),
-                };
+                // needs (`pruneAndBuildColPositionInfoForDelete`); a point
+                // plan above keeps every column.
+                let delete_targets = delete_targets.or_else(|| {
+                    operator
+                        .eq_ignore_ascii_case("Delete")
+                        .then(|| single_delete_target(select, catalog, current_db, ctx))
+                        .flatten()
+                });
                 let built = physical_dml_source_plan_with_allocators(
                     hooks,
                     select,
-                    single_update,
-                    multi_update,
+                    update,
                     catalog,
                     current_db,
                     ctx,
@@ -631,8 +624,7 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                     &plan_ids,
                     &column_ids,
                     operator,
-                    delete_prune_has_fk,
-                    delete_multi,
+                    delete_targets,
                     Some(&build_delete_fk_triggers),
                     write.filter(|_| collecting),
                 )
@@ -641,15 +633,8 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                 statement_visits.extend(built.visit_info);
                 statement_table_modes = built.table_mode_check_tables;
                 update_expressions = built.update_expressions;
-                delete_col_pos = built.delete_col_pos;
-                delete_tables = built.delete_tables;
-                update_tables = built.update_tables;
-                if multi_update.is_some() {
-                    update_assigns = built.update_assigns;
-                }
-                if let Some(assignments) = &built.single_assignments {
-                    update_assigns = single_update_assigns(assignments);
-                }
+                tbl_col_pos_infos = built.tbl_col_pos_infos;
+                update_assigns = built.update_assigns;
                 root_base = Some(built.root);
                 Some(built.plan)
             }
@@ -696,6 +681,15 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
         BuildVisits::Collect(collected) => collected.extend(statement_visits),
         BuildVisits::Check | BuildVisits::Cached | BuildVisits::Discard => {}
     }
+    // A read that keeps the table's whole row: a point plan's, or a DELETE's
+    // that declined the pruning.
+    if tbl_col_pos_infos.is_empty() {
+        let table_ref = write.and_then(|write| match write {
+            MultiDmlRef::Update(update) => update.kind_table(),
+            MultiDmlRef::Delete(delete) => delete.kind_table(),
+        });
+        tbl_col_pos_infos.extend(table_ref.and_then(|table_ref| whole_row_of(table_ref, catalog, current_db)));
+    }
     let mut plan = PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalDmlRoot {
         base,
         go_operator: operator.to_owned(),
@@ -704,10 +698,8 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
         full_update_inner: None,
         update_expressions,
         fk_triggers,
-        delete_col_pos,
-        delete_tables,
+        tbl_col_pos_infos: tbl_col_pos_infos.into(),
         fast_update_list,
-        update_tables,
         update_assigns,
         insert_select: None,
         insert_expressions: None,
@@ -716,6 +708,26 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
     }));
     hooks.prepare_plan(&mut plan, ctx)?;
     Ok((plan, scalar_subqueries))
+}
+
+/// The one table a single-table write names, read whole; `None` where the
+/// name is no stored table.
+fn whole_row_of(
+    table_ref: &tidb_ast::TableRef,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+) -> Option<WrittenTable> {
+    let (database, name) = single_table_name(table_ref, current_db).ok()?;
+    let Some(TableEntry::Kv(table)) = catalog.get_in(database, name) else {
+        return None;
+    };
+    Some(WrittenTable {
+        database: database.to_owned(),
+        table: name.to_owned(),
+        visible: table_ref.alias.as_deref().unwrap_or(name).to_owned(),
+        partitions: table_ref.partitions.clone(),
+        col_pos: TblColPosInfo::of_table(table)?,
+    })
 }
 
 /// Go `buildTbl2UpdateColumns` narrowed to the SET column names.
@@ -841,15 +853,13 @@ pub fn update_assignments_for_plan(
         .map_err(crate::optimize::planner_error_to_driver)
 }
 
-/// The Update root's assignments of a single-table UPDATE: each SET item with
-/// a value, by its place in the list.
+/// The Update root's assignments of a point UPDATE.
 pub fn single_update_assigns(
     assignments: &[crate::plan_builder::single_update::SingleUpdateAssignment],
 ) -> Vec<tidb_planner_core_operator_physicalop::UpdateAssign> {
     assignments
         .iter()
         .enumerate()
-        .filter(|(_, assignment)| assignment.value.is_some())
         .map(
             |(index, assignment)| tidb_planner_core_operator_physicalop::UpdateAssign {
                 table: 0,
@@ -860,31 +870,34 @@ pub fn single_update_assigns(
         .collect()
 }
 
-/// How a DML read decides the columns it keeps (see [`DeletePruning`]).
-pub enum DmlKeep {
-    /// A single-table statement: the planner prunes a DELETE's read.
-    Auto,
-    /// A multi-table DELETE: the planner prunes each target's read and lays
-    /// out its rows.
-    MultiDelete(crate::plan_builder::delete_pruning::DeleteMultiInput),
-}
-
-/// Whether a foreign key another table declares references the table a
-/// single-table DELETE targets: Go's `len(del.FKCascades) > 0 ||
-/// len(del.FKChecks) > 0`, which declines the read's column pruning.
-pub fn delete_has_fk(
+/// A single-table DELETE's target; `None` for any other read.
+fn single_delete_target(
     select: &tidb_ast::SelectStmt,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &StmtContext,
-) -> bool {
-    let Some(table_ref) = crate::point_get_plan::sole_table_ref(&select.from) else {
-        return false;
+) -> Option<DeleteTargets> {
+    let table_ref = crate::point_get_plan::sole_table_ref(&select.from)?;
+    let (database, table) = single_table_name(table_ref, current_db).ok()?;
+    let target = DeleteTarget {
+        database: database.to_owned(),
+        table: table.to_owned(),
+        visible: table_ref.alias.as_deref().unwrap_or(table).go_to_lower(),
     };
-    let Ok((database, name)) = single_table_name(table_ref, current_db) else {
-        return false;
-    };
-    ctx.foreign_key_checks() && !referring(catalog, &database, &name).is_empty()
+    Some(delete_targets_with_fk(vec![target], catalog, ctx))
+}
+
+/// `targets` with Go's `hasFK` (`len(del.FKCascades) > 0 || len(del.FKChecks)
+/// > 0`): whether a foreign key another table declares references any of
+/// them.
+fn delete_targets_with_fk(
+    targets: Vec<DeleteTarget>,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &StmtContext,
+) -> DeleteTargets {
+    let has_fk = ctx.foreign_key_checks()
+        && targets.iter().any(|target| !referring(catalog, &target.database, &target.table).is_empty());
+    DeleteTargets { targets, has_fk }
 }
 
 /// The read a single-table DELETE plans (`buildDelete`'s source).
@@ -966,7 +979,7 @@ pub fn multi_dml_physical_plan(
             }
         }
     };
-    let mut delete_multi = None;
+    let mut multi_delete_targets = None;
     let (operator, select) = match dml {
         MultiDmlRef::Update(update) => {
             let tidb_ast::UpdateKind::Multi { from, .. } = &update.kind else {
@@ -1014,41 +1027,17 @@ pub fn multi_dml_physical_plan(
                     hooks, &select, refusal, catalog, current_db, ctx,
                 ))
             })?;
-            for target in targets {
-                add_target(target.database, target.table, None);
+            for target in &targets {
+                add_target(target.database.clone(), target.table.clone(), None);
             }
-            delete_multi = Some(delete_multi_input(delete, catalog, current_db, ctx)?);
+            multi_delete_targets = Some(delete_targets_with_fk(targets, catalog, ctx));
             ("Delete", select)
         }
     };
     let specs: Vec<_> = specs.into_values().collect();
-    let keep = match delete_multi {
-        Some(input) => DmlKeep::MultiDelete(input),
-        None => DmlKeep::Auto,
-    };
     physical_multi_dml_plan(
-        hooks, operator, &select, dml, catalog, current_db, ctx, &specs, keep, visits,
+        hooks, operator, &select, dml, catalog, current_db, ctx, &specs, multi_delete_targets, visits,
     )
-}
-
-/// What the planner needs to prune a multi-table DELETE's read and lay out
-/// its targets' rows (Go `pruneAndBuildColPositionInfoForDelete`): the
-/// resolved target tables, and whether a foreign key references any of them,
-/// which declines the pruning for every table.
-pub fn delete_multi_input(
-    delete: &tidb_ast::DeleteStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &StmtContext,
-) -> Result<crate::plan_builder::delete_pruning::DeleteMultiInput, DriverError> {
-    use crate::plan_builder::delete_pruning::DeleteMultiInput;
-    let targets = delete_targets(delete, catalog, current_db, ctx)
-        .map_err(crate::optimize::planner_error_to_driver)?;
-    let has_fk = ctx.foreign_key_checks()
-        && targets
-            .iter()
-            .any(|target| !referring(catalog, &target.database, &target.table).is_empty());
-    Ok(DeleteMultiInput { targets, has_fk })
 }
 
 /// The EXPLAIN plan of a multi-table `UPDATE`/`DELETE`: Go's `Update`/
@@ -1206,8 +1195,7 @@ pub fn single_update_assignments(
 pub fn physical_dml_source_plan_with_allocators(
     hooks: &dyn crate::optimize::PlanningHooks,
     select: &tidb_ast::SelectStmt,
-    single_update: Option<&tidb_ast::UpdateStmt>,
-    multi_update: Option<&tidb_ast::UpdateStmt>,
+    update: Option<&tidb_ast::UpdateStmt>,
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
@@ -1215,8 +1203,7 @@ pub fn physical_dml_source_plan_with_allocators(
     plan_ids: &PlanIdAllocator,
     column_ids: &ColumnIdAllocator,
     operator: &str,
-    delete_prune_has_fk: Option<bool>,
-    delete_multi: Option<crate::plan_builder::delete_pruning::DeleteMultiInput>,
+    delete_targets: Option<DeleteTargets>,
     on_delete_root: Option<&dyn Fn()>,
     write: Option<MultiDmlRef<'_>>,
 ) -> Result<DmlSourcePlan, tidb_planner_core_base::PlanError> {
@@ -1244,8 +1231,7 @@ pub fn physical_dml_source_plan_with_allocators(
         parts.build(None, |builder| {
             let source = builder.source;
             let session_zone = ctx.session_zone();
-            builder.delete_prune_has_fk = delete_prune_has_fk;
-            builder.delete_multi = delete_multi;
+            builder.delete_targets = delete_targets;
             builder.allocate_delete_root = operator.eq_ignore_ascii_case("Delete");
             builder.in_delete_stmt = builder.allocate_delete_root;
             // Go `buildUpdate`/`buildDelete` lock the read only for a single-table
@@ -1255,25 +1241,11 @@ pub fn physical_dml_source_plan_with_allocators(
                 from.right.is_none() && matches!(from.left, tidb_ast::JoinNode::Table(_))
             });
             let wrap_lock = ctx.pessimistic_transaction() && single_source;
-            let mut single_assignments = None;
-            let (plan, mut update_expressions, mut plan_flags) = match (single_update, multi_update)
-            {
-                (Some(update), _) => {
-                    let (plan, expressions, assignments, flags) = builder.build_update_dml_source(
-                        select,
-                        update,
-                        ctx.allow_write_row_id(),
-                        wrap_lock,
-                    )?;
-                    single_assignments = Some(assignments);
-                    (plan, expressions, flags)
+            let (plan, mut update_expressions, mut plan_flags) = match update {
+                Some(update) => {
+                    builder.build_update_dml_source(select, update, ctx.allow_write_row_id(), wrap_lock)?
                 }
-                (None, Some(update)) => builder.build_multi_update_dml_source(
-                    select,
-                    update,
-                    ctx.allow_write_row_id(),
-                )?,
-                (None, None) => {
+                None => {
                     let (plan, build_flags) = builder.build_dml_source(select, wrap_lock)?;
                     (plan, Vec::new(), build_flags)
                 }
@@ -1373,11 +1345,8 @@ pub fn physical_dml_source_plan_with_allocators(
             Ok(DmlSourcePlan {
                 plan: physical,
                 update_expressions,
-                single_assignments,
                 root,
-                delete_col_pos: builder.delete_col_pos.take(),
-                delete_tables: std::mem::take(&mut builder.delete_tables),
-                update_tables: std::mem::take(&mut builder.update_tables),
+                tbl_col_pos_infos: std::mem::take(&mut builder.tbl_col_pos_infos),
                 update_assigns: std::mem::take(&mut builder.update_assigns),
                 visit_info,
                 scalar_subqueries: Vec::new(),
@@ -1404,17 +1373,10 @@ pub struct DmlSourcePlan {
     pub update_expressions: Vec<Option<tidb_expr::expression::Expression>>,
     /// The allocated root base.
     pub root: tidb_planner_core_operator_physicalop::BasePhysicalPlan,
-    /// A pruned single-table DELETE's layout.
-    pub delete_col_pos: Option<tidb_planner_core_operator_physicalop::DeleteColPos>,
-    /// A multi-table DELETE's layouts.
-    pub delete_tables: Vec<tidb_planner_core_operator_physicalop::DeleteTablePos>,
-    /// A multi-table UPDATE's layouts.
-    pub update_tables: Vec<tidb_planner_core_operator_physicalop::UpdateTablePos>,
-    /// A multi-table UPDATE's assignments.
+    /// Where the written tables sit in a row of the read.
+    pub tbl_col_pos_infos: Vec<WrittenTable>,
+    /// An UPDATE's assignments.
     pub update_assigns: Vec<tidb_planner_core_operator_physicalop::UpdateAssign>,
-    /// A single-table UPDATE's SET items, resolved over the read (Go
-    /// `buildUpdateLists`).
-    pub single_assignments: Option<Vec<crate::plan_builder::single_update::SingleUpdateAssignment>>,
     /// The scalar subqueries the read evaluated while it was built (Go
     /// `SessionVars.MapScalarSubQ`), which EXPLAIN renders after the plan.
     pub scalar_subqueries: Vec<std::sync::Arc<ScalarSubqueryPlan>>,

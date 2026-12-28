@@ -398,24 +398,28 @@ impl CommonHandleCols {
     }
 
     /// Go `buildHandleByDatumsBuffer`: `TruncateIndexValues` over the primary
-    /// key, `codec.EncodeKey`, `kv.NewCommonHandle`.
-    fn build_handle_by_datums_buffer(
+    /// key, `codec.EncodeKey`, `kv.NewCommonHandle`. Only a key column with a
+    /// prefix length is copied.
+    fn build_handle_by_datums_buffer<'a>(
         &self,
         zone: &tidb_datatype::SessionTimeZone,
-        mut datum_buf: Vec<tidb_datatype::Datum>,
+        datum_buf: impl Clone + Iterator<Item = &'a tidb_datatype::Datum>,
     ) -> Result<tidb_kv::Handle, HandleColsError> {
-        let tbl_info = self.tbl_info.read();
+        let encoder = tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled());
+        let mut handle_bytes = Vec::new();
         let idx_info = self.idx_info.read();
-        let table_columns: Vec<_> = tbl_info.columns.iter_deref().collect();
-        for (datum, ic) in datum_buf.iter_mut().zip(idx_info.columns.iter_deref()) {
-            let ic = ic.read();
-            tidb_tablecodec::cut_datum_by_prefix_len(
-                datum,
-                ic.length,
-                &table_columns[ic.offset as usize].read().field_type,
-            );
+        if idx_info.columns.iter_deref().all(|ic| ic.read().length == tidb_datatype::UNSPECIFIED_LENGTH) {
+            encoder.append_key_refs_in_timezone(zone, &mut handle_bytes, datum_buf)?;
+        } else {
+            let tbl_info = self.tbl_info.read();
+            let mut truncated: Vec<_> = datum_buf.cloned().collect();
+            for (datum, ic) in truncated.iter_mut().zip(idx_info.columns.iter_deref()) {
+                let ic = ic.read();
+                let column = tbl_info.columns.get(ic.offset as usize).expect("a key column");
+                tidb_tablecodec::cut_datum_by_prefix_len(datum, ic.length, &column.read().field_type);
+            }
+            encoder.append_key_refs_in_timezone(zone, &mut handle_bytes, truncated.iter())?;
         }
-        let handle_bytes = tidb_codec::encode_key_in_timezone(zone, &datum_buf)?;
         Ok(tidb_kv::Handle::Common(tidb_kv::CommonHandle::new(handle_bytes)?))
     }
 
@@ -425,6 +429,25 @@ impl CommonHandleCols {
 }
 
 impl HandleCols {
+    /// The handle columns of a table: Go `NewIntHandleCols` over the one
+    /// column of `columns`, or `NewCommonHandlesColsWithoutColsAlign` over all
+    /// of them under the clustered table's primary key. `None` when the table
+    /// or `columns` has none.
+    #[must_use]
+    pub fn of_table(
+        tbl_info: &tidb_model::GoShared<tidb_model::TableInfo>,
+        columns: Vec<tidb_expr::column::Column>,
+    ) -> Option<Self> {
+        let idx_info = {
+            let table = tbl_info.read();
+            if !table.is_common_handle {
+                return columns.into_iter().next().map(new_int_handle_cols);
+            }
+            table.indices.iter_deref().find(|index| index.read().primary)?
+        };
+        Some(new_common_handles_cols_without_cols_align(tbl_info.clone(), idx_info, columns))
+    }
+
     /// Go `BuildHandle`: the handle of a row of the table read's schema.
     ///
     /// # Errors
@@ -442,8 +465,8 @@ impl HandleCols {
                     .iter()
                     .enumerate()
                     .map(|(i, col)| row.get_datum(col.index as usize, &cb.ret_type(i)))
-                    .collect();
-                cb.build_handle_by_datums_buffer(zone, datum_buf)
+                    .collect::<Vec<_>>();
+                cb.build_handle_by_datums_buffer(zone, datum_buf.iter())
             }
         }
     }
@@ -457,13 +480,23 @@ impl HandleCols {
         zone: &tidb_datatype::SessionTimeZone,
         row: tidb_chunk::row::Row<'_>,
     ) -> Result<tidb_kv::Handle, HandleColsError> {
+        self.build_handle_ending_at(zone, row, row.len())
+    }
+
+    /// The handle in the columns of `row` before `end`.
+    fn build_handle_ending_at(
+        &self,
+        zone: &tidb_datatype::SessionTimeZone,
+        row: tidb_chunk::row::Row<'_>,
+        end: usize,
+    ) -> Result<tidb_kv::Handle, HandleColsError> {
         match self {
-            Self::Int(_) => Ok(int_handle(row.get_int64(row.len() - 1))),
+            Self::Int(_) => Ok(int_handle(row.get_int64(end - 1))),
             Self::Common(cb) => {
-                let n = cb.columns.len();
-                let datum_buf =
-                    (0..n).map(|i| row.get_datum(row.len() - n + i, &cb.ret_type(i))).collect();
-                cb.build_handle_by_datums_buffer(zone, datum_buf)
+                let start = end - cb.columns.len();
+                let datum_buf: Vec<_> =
+                    (0..cb.columns.len()).map(|i| row.get_datum(start + i, &cb.ret_type(i))).collect();
+                cb.build_handle_by_datums_buffer(zone, datum_buf.iter())
             }
         }
     }
@@ -478,15 +511,7 @@ impl HandleCols {
         zone: &tidb_datatype::SessionTimeZone,
         row: tidb_chunk::row::Row<'_>,
     ) -> Result<tidb_kv::Handle, HandleColsError> {
-        let handle = match self {
-            Self::Int(_) => int_handle(row.get_int64(row.len() - 2)),
-            Self::Common(cb) => {
-                let n = cb.columns.len();
-                let datum_buf =
-                    (0..n).map(|i| row.get_datum(row.len() - 1 - n + i, &cb.ret_type(i))).collect();
-                cb.build_handle_by_datums_buffer(zone, datum_buf)?
-            }
-        };
+        let handle = self.build_handle_ending_at(zone, row, row.len() - 1)?;
         Ok(tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(
             row.get_int64(row.len() - 1),
             Some(handle),
@@ -505,8 +530,7 @@ impl HandleCols {
         match self {
             Self::Int(ib) => Ok(int_handle(row[ib.col.index as usize].get_int64())),
             Self::Common(cb) => {
-                let datum_buf = cb.columns.iter().map(|col| row[col.index as usize].clone()).collect();
-                cb.build_handle_by_datums_buffer(zone, datum_buf)
+                cb.build_handle_by_datums_buffer(zone, cb.columns.iter().map(|col| &row[col.index as usize]))
             }
         }
     }

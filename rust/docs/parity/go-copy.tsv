@@ -720,7 +720,6 @@ near	tidb-planner-core-operator-physicalop::to_pb tidb-planner-core-operator-phy
 near	tidb-planner-core-rule::range_columns_max_cmp tidb-planner-core-rule::range_columns_min_cmp	84
 near	tidb-planner-coretestsdk::mock_state_none_column_table tidb-planner-coretestsdk::mock_unsigned_table	104
 near	tidb-planner-costusage::div_cost_ver2 tidb-planner-costusage::mul_cost_ver2	69
-near	tidb-planner-util::build_handle_from_index_row tidb-planner-util::build_partition_handle_from_index_row	74
 near	tidb-planner::index_scan_operator_info tidb-planner::table_scan_operator_info	103	Go's PhysicalIndexScan.OperatorInfo and PhysicalTableScan.OperatorInfo
 near	tidb-protocol::write_logical_payload tidb-protocol::write_packet	80
 near	tidb-ranger::points_2_ranges tidb-ranger::points_2_table_ranges	121
@@ -1211,10 +1210,8 @@ type	tidb-placement::LabelConstraint tikv-client-rs::LabelConstraint	3
 type	tidb-placement::Rule tikv-client-rs::RuleJson	10
 type	tidb-planner-cardinality::ColumnRange tidb-planner-cardinality::IndexRangeShape	4
 type	tidb-planner-core-operator-logicalop::DataSourceIndexHint tidb-planner::IndexHint	7
-type	tidb-planner-core-operator-physicalop::DeleteTablePos tidb-planner::PendingTable	6
 type	tidb-planner-core-operator-physicalop::IndexJoinCompareOp tidb-planner::BoundOp	4
 type	tidb-planner-core-operator-physicalop::PointKeyKind tidb-planner::BatchKeys	4	one names the key kind, the other holds the keys seen of it
-type	tidb-planner-core-operator-physicalop::UpdateTablePos tidb-planner::PendingTable	6
 type	tidb-planner::Form tidb-planner::SubQueryCtx	4
 type	tidb-planner::PhysicalPlanCacheKey tidb-planner::PhysicalPlanCacheKeyRef	8
 type	tidb-ranger::EqAndIn tidb-ranger::EqAndInExtraction	6
@@ -1353,7 +1350,7 @@ words	tidb-executor-join::run_tasks@index_lookup_hash_join.rs tidb-executor-join
 words	tidb-executor-join::scan_row_table@lib.rs tidb-executor-join::scan_row_table@semi_probe.rs	19
 words	tidb-executor-sortexec::close@lib.rs tidb-executor-sortexec::close@topn.rs	13
 words	tidb-executor-windows::append_frame_results tidb-executor-windows::produce	15
-words	tidb-executor::build_dml_visit_info tidb-planner::cached_dml_physical_plan	16
+words	tidb-executor::build_dml_visit_info tidb-planner::cached_dml_physical_plan	15
 words	tidb-executor::datum_i64 tidb-mvservice::datum_i64	6
 words	tidb-executor::decode_index_cmsketch tidb-stats-handle-storage::cmsketch_from_json	14
 words	tidb-executor::default tidb-stats::default	5

@@ -306,7 +306,8 @@ impl Drop for OldCollations {
 /// `=> ERR code message`; one without an answer line succeeds. A
 /// `=> NEXTGEN ` line gives the answer of Go's NextGen build where it is
 /// another one (`OK` for success). Timestamps in an error's text are not
-/// compared. The statement `tiflash replica T` gives table T an available
+/// compared. The statement `last message` gives the OK packet's text of the
+/// statement before it. The statement `tiflash replica T` gives table T an available
 /// TiFlash replica, on a store with a mock TiFlash node. A section that starts
 /// with the statement `old collations` runs with new collations off.
 pub(super) fn replay_go_answers(recorded: &str, name: &str) {
@@ -341,6 +342,8 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
         let expected = expected.as_deref();
         let got = if sql == "schema diffs" {
             diffs.next(&mut tk)
+        } else if sql == "last message" {
+            tk.statement_message().to_owned()
         } else {
             mask_timestamps(&answer(&mut tk, sql))
         };

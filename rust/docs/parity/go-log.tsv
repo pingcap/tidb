@@ -190,7 +190,6 @@ pkg/executor	batch_checker.go	Warn	get key string failed
 pkg/executor	check_table_index.go	Error	close record set failed
 pkg/executor	compiler.go	Error	compile SQL panic
 pkg/executor	coprocessor.go	Debug	handle coprocessor stream request
-pkg/executor	delete.go	Error	schema columns and fields mismatch
 pkg/executor	import_into.go	Error	close importer failed
 pkg/executor	import_into.go	Error	flush stats failed
 pkg/executor	import_into.go	Info	get job importer

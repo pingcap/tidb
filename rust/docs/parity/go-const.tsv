@@ -18,7 +18,7 @@ copied	RUNNING	crates/tidb-ttl/src/cache/task.rs crates/tidb-ttl/src/cache/ttlst
 copied	SECONDS_PER_DAY	crates/tidb-go-zoneinfo/src/lib.rs crates/tidb-privilege/src/password_lock.rs
 copied	SHARD_COUNT	crates/tidb-resourcemanager-poolmanager/src/lib.rs crates/tidb-resourcemanager-util/src/lib.rs
 copied	SHIFT	crates/tidb-expr/src/math_fn/go_exp_log.rs crates/tidb-expr/src/math_fn/go_trig.rs
-copied	SOURCE_ALIGN	crates/tidb-executor-aggfuncs/src/func_json_objectagg.rs crates/tidb-executor/src/driver/multi_dml.rs crates/tidb-goruntime/src/go_string.rs crates/tidb-hack/src/map.rs crates/tidb-kv/src/handle.rs crates/tidb-set/src/lib.rs
+copied	SOURCE_ALIGN	crates/tidb-executor-aggfuncs/src/func_json_objectagg.rs crates/tidb-executor/src/delete.rs crates/tidb-goruntime/src/go_string.rs crates/tidb-hack/src/map.rs crates/tidb-kv/src/handle.rs crates/tidb-set/src/lib.rs
 copied	SOURCE_SIZE	crates/tidb-executor-aggfuncs/src/func_json_objectagg.rs crates/tidb-goruntime/src/go_string.rs crates/tidb-hack/src/map.rs crates/tidb-kv/src/handle.rs
 copied	STACK	crates/tidb-goruntime/src/goroutine/join_progress.rs crates/tidb-server/src/sql_node/terminal_progress.rs
 copied	TYPE	crates/tidb-metrics/src/server.rs crates/tidb-server/src/extractor_handler.rs

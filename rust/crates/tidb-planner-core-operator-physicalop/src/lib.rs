@@ -56,6 +56,7 @@ pub mod fk_plan;
 pub mod base_physical_agg;
 pub mod exhaust_context;
 pub mod physical_calc_found_rows;
+pub mod physical_common_plans;
 pub mod physical_hash_agg;
 pub mod physical_hash_join;
 pub mod physical_merge_join;
@@ -3393,90 +3394,12 @@ impl PhysicalIndexMergeReader {
     }
 }
 
-/// Go `physicalop.TblColPosInfo` for a single-table DELETE whose read was
-/// pruned (`pruneAndBuildColPositionInfoForDelete`): which stored columns the
-/// read carries, in table order, and whether the hidden `_tidb_rowid` handle
-/// follows them (a table whose handle is neither an integer primary key nor a
-/// common handle).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeleteColPos {
-    /// The stored-column offsets the read keeps, in table order.
-    pub kept: Vec<usize>,
-    /// Whether `_tidb_rowid` follows the kept columns.
-    pub extra_handle: bool,
-}
-
-impl DeleteColPos {
-    /// The width of a pruned read's row.
-    #[must_use]
-    pub fn width(&self) -> usize {
-        self.kept.len() + usize::from(self.extra_handle)
-    }
-}
-
-/// How `DeleteExec` finds a deleted table's handle in a row of the read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DeleteHandle {
-    /// An integer handle (a primary key that is the handle, or `_tidb_rowid`):
-    /// the position of its column in the row.
-    Int(usize),
-    /// A clustered common handle: the positions of its columns, in handle
-    /// order.
-    Common(Vec<usize>),
-    /// The hidden `_tidb_rowid` of a table with neither of the above.
-    Extra(usize),
-}
-
-/// Go `physicalop.TblColPosInfo` of one table a multi-table DELETE removes
-/// rows from: where its stored columns and its handle sit in a row of the
-/// (pruned) read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeleteTablePos {
-    /// Go `TblID`.
-    pub table_id: i64,
-    /// The base table's schema.
-    pub database: String,
-    /// The base table's stored name.
-    pub table: String,
-    /// The number of stored columns the table has.
-    pub stored_width: usize,
-    /// `(row position, table column offset)` of each stored column the read
-    /// carries; a column the pruning removed is absent.
-    pub columns: Vec<(usize, usize)>,
-    /// Go `HandleCols`, resolved to row positions.
-    pub handle: DeleteHandle,
-}
-
-/// Go `physicalop.TblColPosInfo` of one table a multi-table UPDATE writes:
-/// where its columns and handle sit in a row of the (pruned) read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UpdateTablePos {
-    /// Go `TblID`.
-    pub table_id: i64,
-    /// The base table's schema.
-    pub database: String,
-    /// The base table's stored name.
-    pub table: String,
-    /// The name the statement qualifies the source with (the alias, else the
-    /// table name), as written.
-    pub visible: String,
-    /// The number of stored columns the table has.
-    pub stored_width: usize,
-    /// `(row position, table column offset)` of every stored column; an
-    /// updated alias keeps its whole row in the read.
-    pub columns: Vec<(usize, usize)>,
-    /// Go `HandleCols`, resolved to row positions.
-    pub handle: DeleteHandle,
-    /// The partitions a `PARTITION (...)` clause on the reference names.
-    pub partitions: Vec<String>,
-}
-
-/// One assignment of a multi-table UPDATE (Go `expression.Assignment`): the
-/// updated table, its column offset (`stored_width` for `_tidb_rowid`), and
+/// One assignment of an UPDATE (Go `expression.Assignment`): the updated
+/// table, its column offset (one past the last column for `_tidb_rowid`), and
 /// the index of the value in [`PhysicalDmlRoot::update_expressions`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UpdateAssign {
-    /// Index into [`PhysicalDmlRoot::update_tables`].
+    /// Index into [`PhysicalDmlRoot::tbl_col_pos_infos`].
     pub table: usize,
     /// The table column's offset.
     pub column: usize,
@@ -3527,26 +3450,21 @@ pub struct PhysicalDmlRoot {
     /// Go master `MViewDeltaMerge.FullUpdateInnerSource`: the MIN / MAX
     /// fallback's lookup child, EXPLAIN's second child after the source.
     pub full_update_inner: Option<PhysicalPlan>,
-    /// Go `Update.OrderedList` expressions whose scalar subqueries inserted
-    /// Apply operators into `select_plan`. Non-subquery SET expressions are
-    /// evaluated by the ordinary Update executor and remain `None` here.
+    /// The values of Go `Update.OrderedList`, by their place in the SET list;
+    /// a generated column's own DEFAULT has none.
     pub update_expressions: Vec<Option<Expression>>,
     /// Go FK checks and cascades selected by the DML builder, in EXPLAIN
     /// order. Execution consumes the same resolved policies.
     pub fk_triggers: Vec<FkTriggerNode>,
-    /// Go `Delete.TblColPosInfos` of a pruned single-table DELETE.
-    pub delete_col_pos: Option<DeleteColPos>,
-    /// Go `Delete.TblColPosInfos` of a multi-table DELETE, one per table
-    /// named in the statement's target list.
-    pub delete_tables: Vec<DeleteTablePos>,
+    /// Go `Update.TblColPosInfos` / `Delete.TblColPosInfos`: one per updated
+    /// alias in the read's order, or per table a DELETE names. Empty where
+    /// the statement's target is no table it can write.
+    pub tbl_col_pos_infos: std::sync::Arc<[physical_common_plans::WrittenTable]>,
     /// Go `tryUpdatePointPlan`: `update_expressions` is the fast point plan's
     /// ordered list, already cast to the target columns by
     /// `buildOrderedList`.
     pub fast_update_list: bool,
-    /// Go `Update.TblColPosInfos` of a multi-table UPDATE, one per updated
-    /// alias in the read's order.
-    pub update_tables: Vec<UpdateTablePos>,
-    /// A multi-table UPDATE's assignments (Go `Update.OrderedList`).
+    /// Go `Update.OrderedList`.
     pub update_assigns: Vec<UpdateAssign>,
     /// What the planner decided about an `INSERT ... SELECT`'s source: the
     /// names of its outputs and how many of them fill the insert.
@@ -4982,10 +4900,8 @@ impl PhysicalPlan {
                 full_update_inner: op.full_update_inner.clone(),
                 update_expressions: op.update_expressions.clone(),
                 fk_triggers: op.fk_triggers.clone(),
-                delete_col_pos: op.delete_col_pos.clone(),
-                delete_tables: op.delete_tables.clone(),
+                tbl_col_pos_infos: op.tbl_col_pos_infos.clone(),
                 fast_update_list: op.fast_update_list,
-                update_tables: op.update_tables.clone(),
                 update_assigns: op.update_assigns.clone(),
                 insert_select: op.insert_select.clone(),
                 insert_expressions: op.insert_expressions.clone(),
