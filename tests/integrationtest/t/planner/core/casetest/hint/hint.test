@@ -260,3 +260,21 @@ select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from 
 # The order is still used where a plan can use it, without a warning.
 explain format = 'brief' select /*+ order_index(p iba) */ p.b from probe p order by p.b limit 2;
 --disable_warnings
+
+# The same fallback for a partitioned table, UPDATE, DELETE and a prepared statement.
+--enable_warnings
+explain format = 'brief' select /*+ order_index(thh, a) */ * from thh where a < 10 limit 1;
+explain format = 'brief' update /*+ order_index(p iba) */ probe p set p.a = p.a + 1 where p.b < 10;
+explain format = 'brief' delete /*+ order_index(p iba) */ from probe p where p.b < 10;
+prepare st from 'select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2';
+execute st;
+execute st;
+# The next statement of the session keeps the order again, without a warning.
+explain format = 'brief' select /*+ order_index(p iba) */ p.b from probe p order by p.b limit 2;
+--disable_warnings
+
+# A binding whose ORDER_INDEX hint cannot be honoured can be created and is used.
+create session binding for select p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2 using select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+select p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+select @@last_plan_from_binding;
+drop session binding for select p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;

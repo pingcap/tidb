@@ -1824,3 +1824,53 @@ Limit	2.00	root		offset:0, count:2
 └─IndexReader	2.00	root		index:Limit
   └─Limit	2.00	cop[tikv]		offset:0, count:2
     └─IndexFullScan	2.00	cop[tikv]	table:p, index:iba(b, a)	keep order:true, stats:pseudo
+explain format = 'brief' select /*+ order_index(thh, a) */ * from thh where a < 10 limit 1;
+id	estRows	task	access object	operator info
+IndexLookUp	1.00	root	partition:all	limit embedded(offset:0, count:1)
+├─Limit(Build)	1.00	cop[tikv]		offset:0, count:1
+│ └─IndexRangeScan	1.00	cop[tikv]	table:thh, index:a(a)	range:[-inf,10), keep order:false, stats:pseudo
+└─TableRowIDScan(Probe)	1.00	cop[tikv]	table:thh	keep order:false, stats:pseudo
+Level	Code	Message
+Warning	1105	The ORDER_INDEX hint is applied as USE_INDEX because no plan can use the order of the index
+explain format = 'brief' update /*+ order_index(p iba) */ probe p set p.a = p.a + 1 where p.b < 10;
+id	estRows	task	access object	operator info
+Update	N/A	root		N/A
+└─IndexReader	3323.33	root		index:IndexRangeScan
+  └─IndexRangeScan	3323.33	cop[tikv]	table:p, index:iba(b, a)	range:[-inf,10), keep order:false, stats:pseudo
+Level	Code	Message
+Warning	1105	The ORDER_INDEX hint is applied as USE_INDEX because no plan can use the order of the index
+explain format = 'brief' delete /*+ order_index(p iba) */ from probe p where p.b < 10;
+id	estRows	task	access object	operator info
+Delete	N/A	root		N/A
+└─IndexReader	3323.33	root		index:IndexRangeScan
+  └─IndexRangeScan	3323.33	cop[tikv]	table:p, index:iba(b, a)	range:[-inf,10), keep order:false, stats:pseudo
+Level	Code	Message
+Warning	1105	The ORDER_INDEX hint is applied as USE_INDEX because no plan can use the order of the index
+prepare st from 'select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2';
+Level	Code	Message
+Warning	1815	(planner__core__casetest__hint__hint.p, iba) is inapplicable, check whether the table(planner__core__casetest__hint__hint.p) exists
+execute st;
+b
+10
+20
+Level	Code	Message
+Warning	1105	The ORDER_INDEX hint is applied as USE_INDEX because no plan can use the order of the index
+execute st;
+b
+10
+20
+explain format = 'brief' select /*+ order_index(p iba) */ p.b from probe p order by p.b limit 2;
+id	estRows	task	access object	operator info
+Limit	2.00	root		offset:0, count:2
+└─IndexReader	2.00	root		index:Limit
+  └─Limit	2.00	cop[tikv]		offset:0, count:2
+    └─IndexFullScan	2.00	cop[tikv]	table:p, index:iba(b, a)	keep order:true, stats:pseudo
+create session binding for select p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2 using select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+select p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+b
+10
+20
+select @@last_plan_from_binding;
+@@last_plan_from_binding
+1
+drop session binding for select p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
