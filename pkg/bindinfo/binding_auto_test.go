@@ -460,6 +460,31 @@ func TestExplainExploreIgnoresUntunableVars(t *testing.T) {
 	require.NotEmpty(t, tk.MustQuery("explain explore "+sql).Rows())
 }
 
+func TestExplainFormatVarsAdaptiveLimitScan(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table t1 (a int, b int, c int, key(a), key(b))`)
+	tk.MustExec(`create table t2 (a int, b int, c int, key(a), key(b))`)
+	tk.MustExec("set tidb_enable_adaptive_limit_scan = on")
+
+	name := "variable:" + vardef.TiDBEnableAdaptiveLimitScan
+	explainVars := func(sql string) map[string][]any {
+		return runExplainVars(tk, "explain format='vars' "+sql)
+	}
+	// The variable is read when the executors are built, so it is recorded from the plan: a
+	// Limit over an ordered IndexLookUp, or over an IndexJoin that keeps its outer order.
+	got := explainVars("select /*+ use_index(t1, a) */ * from t1 where c > 1 order by a limit 10")
+	require.Equal(t, []any{"ON", "OFF"}, got[name])
+	got = explainVars("select /*+ inl_join(t2) use_index(t1, a) */ * from t1 join t2 on t1.b = t2.b order by t1.a limit 10")
+	require.Equal(t, []any{"ON", "OFF"}, got[name])
+
+	// Not for a statement without such a Limit.
+	require.NotContains(t, explainVars("select /*+ use_index(t1, a) */ * from t1 where c > 1 order by a"), name)
+	require.NotContains(t, explainVars("select * from t1 order by c limit 10"), name)
+	require.NotContains(t, explainVars("select /*+ hash_join(t1, t2) */ * from t1 join t2 on t1.b = t2.b limit 10"), name)
+}
+
 func TestExplainFormatVars(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

@@ -484,7 +484,46 @@ func postOptimize(ctx context.Context, sctx base.PlanContext, plan base.Physical
 	countStarRewrite(plan)
 	disableReuseChunkIfNeeded(sctx, plan)
 	generateRuntimeFilter(sctx, plan)
+	recordAdaptiveLimitScanRelevance(sctx, plan)
 	return plan
+}
+
+// recordAdaptiveLimitScanRelevance records tidb_enable_adaptive_limit_scan as relevant to the
+// statement when the plan has a Limit that the executor may run with adaptive admission. The
+// variable is read when the executors are built, which is after the relevant variables of an
+// explained statement are collected, so the plan shape is checked here instead: a Limit over
+// an ordered IndexLookUp, or over an IndexJoin that keeps the order of its outer side, with
+// only projections in between. The executor has further conditions that are not repeated
+// here, so the variable can be listed for a statement that it does not change.
+func recordAdaptiveLimitScanRelevance(sctx base.PlanContext, plan base.PhysicalPlan) {
+	if !sctx.GetSessionVars().RecordRelevantOptVarsAndFixes {
+		return
+	}
+	if limit, ok := plan.(*physicalop.PhysicalLimit); ok {
+		child := limit.Children()[0]
+		for {
+			proj, ok := child.(*physicalop.PhysicalProjection)
+			if !ok {
+				break
+			}
+			child = proj.Children()[0]
+		}
+		switch x := child.(type) {
+		case *physicalop.PhysicalIndexLookUpReader:
+			if x.KeepOrder {
+				sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBEnableAdaptiveLimitScan)
+				return
+			}
+		case *physicalop.PhysicalIndexJoin:
+			if x.GetChildReqProps(1 - x.InnerChildIdx).NeedKeepOrder() {
+				sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBEnableAdaptiveLimitScan)
+				return
+			}
+		}
+	}
+	for _, child := range plan.Children() {
+		recordAdaptiveLimitScanRelevance(sctx, child)
+	}
 }
 
 func generateRuntimeFilter(sctx base.PlanContext, plan base.PhysicalPlan) {
