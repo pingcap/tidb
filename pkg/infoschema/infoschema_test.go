@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 
@@ -521,6 +522,44 @@ func TestStorageClassTransitionsVisibility(t *testing.T) {
 					require.Equal(t, enabled, found)
 					_, err = is.TableByName(ctx, metadef.InformationSchemaName, ast.NewCIStr("TABLES"))
 					require.NoError(t, err)
+				})
+			}
+		})
+	}
+}
+
+func TestSTSpatialReferenceSystemsVisibility(t *testing.T) {
+	// The table exists only with types.GeometryEnabled, which is off in production builds.
+	enabled := types.GeometryEnabled
+	t.Cleanup(func() { types.GeometryEnabled = enabled })
+	re := internal.CreateAutoIDRequirement(t)
+	t.Cleanup(func() { require.NoError(t, re.Store().Close()) })
+	ctx := context.Background()
+	tableName := ast.NewCIStr(infoschema.TableSTSpatialReferenceSystems)
+
+	for _, useV2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v2=%t", useV2), func(t *testing.T) {
+			var tableID int64
+			for step, on := range []bool{true, false, true} {
+				t.Run(fmt.Sprintf("%d/enabled=%t", step, on), func(t *testing.T) {
+					types.GeometryEnabled = on
+					builder := infoschema.NewBuilder(re, vardef.SchemaCacheSize.Load(), nil, infoschema.NewData(), useV2)
+					require.NoError(t, builder.InitWithDBInfos(nil, nil, nil, nil, 0))
+					is := builder.Build(math.MaxUint64)
+
+					tbl, err := is.TableByName(ctx, metadef.InformationSchemaName, tableName)
+					if on {
+						require.NoError(t, err)
+						tableID = tbl.Meta().ID
+					} else {
+						require.True(t, infoschema.ErrTableNotExists.Equal(err))
+					}
+					require.NotZero(t, tableID)
+					_, exists := is.TableByID(ctx, tableID)
+					require.Equal(t, on, exists)
+					tables, err := is.SchemaTableInfos(ctx, metadef.InformationSchemaName)
+					require.NoError(t, err)
+					require.Equal(t, on, slices.ContainsFunc(tables, func(tbl *model.TableInfo) bool { return tbl.Name == tableName }))
 				})
 			}
 		})

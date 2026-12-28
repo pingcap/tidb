@@ -16,7 +16,10 @@ package importer_test
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/executor/importer"
@@ -167,4 +170,99 @@ func TestKVEncoderCastEnumErrorMessage(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "[Import:ErrCastValue]Value conversion failed for column 'c1'. Expected type: enum('a','b'), received value: \"c\". Reason:")
 	require.Contains(t, err.Error(), "Data truncated")
+}
+
+func TestKVEncoderGeometry(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(id int primary key, g geometry, p point srid 4326)")
+
+	do, err := session.GetDomain(store)
+	require.NoError(t, err)
+	tbl, err := do.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, err)
+	astArgs, err := importer.ASTArgsFromStmt("IMPORT INTO t (id, g, @1) SET p = unhex(@1) FROM '/file.csv'")
+	require.NoError(t, err)
+	cols := tbl.VisibleCols()
+	encodeCfg := &encode.EncodingConfig{
+		Table:  tbl,
+		Logger: log.L(),
+		SessionOptions: encode.SessionOptions{
+			SQLMode:   mysql.ModeStrictAllTables,
+			Timestamp: 1234567890,
+		},
+	}
+	encoder, err := importer.NewTableKVEncoder(encodeCfg, &importer.LoadDataController{
+		ASTArgs:       astArgs,
+		Plan:          &importer.Plan{},
+		Table:         tbl,
+		InsertColumns: cols,
+		FieldMappings: []*importer.FieldMapping{{Column: cols[0]}, {Column: cols[1]}, {UserVar: &ast.VariableExpr{Name: "1"}}},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, encoder.Close()) })
+
+	// POINT(1 2) at SRID 0 and at 4326 as bare values, as a file holds them, a field and a
+	// SET clause value, and the stored values they become.
+	point0 := []byte("\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40")
+	stored0 := append([]byte{1}, point0...)
+	stored4326 := []byte("\x01\xe6\x10\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\xf0\x3f")
+	pairs, err := encoder.Encode([]types.Datum{
+		types.NewIntDatum(1),
+		types.NewBytesDatum(point0),
+		types.NewStringDatum("E610000001010000000000000000000040000000000000F03F"),
+	}, 1)
+	require.NoError(t, err)
+	decode := func(pairs *lightningkv.Pairs) (g, p types.Datum) {
+		var row map[int64]types.Datum
+		for _, pair := range pairs.Pairs {
+			if tablecodec.IsRecordKey(pair.Key) {
+				row, err = tablecodec.DecodeRowToDatumMap(pair.Val, map[int64]*types.FieldType{
+					cols[1].ID: &cols[1].FieldType,
+					cols[2].ID: &cols[2].FieldType,
+				}, time.UTC)
+				require.NoError(t, err)
+			}
+		}
+		return row[cols[1].ID], row[cols[2].ID]
+	}
+	checkStored := func(pairs *lightningkv.Pairs) {
+		g, p := decode(pairs)
+		require.Equal(t, stored0, g.GetBytes())
+		require.Equal(t, stored4326, p.GetBytes())
+	}
+	checkStored(pairs)
+	// POINT Z (1 2 3), which MySQL cannot hold, as a dump of such a table has it.
+	pointZ := []byte("\x00\x00\x00\x00\x01\x01\x00\x00\x80\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x08\x40")
+	pairs, err = encoder.Encode([]types.Datum{types.NewIntDatum(1), types.NewBytesDatum(pointZ), types.NewDatum(nil)}, 1)
+	require.NoError(t, err)
+	g, _ := decode(pairs)
+	require.Equal(t, append([]byte{1}, pointZ...), g.GetBytes())
+
+	// Duplicate resolution encodes rows decoded from the table, which hold stored values.
+	dupEncoder, err := importer.NewTableKVEncoderForDupResolve(encodeCfg, &importer.LoadDataController{
+		ASTArgs: &importer.ASTArgs{},
+		Plan:    &importer.Plan{},
+		Table:   tbl,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, dupEncoder.Close()) })
+	pairs, err = dupEncoder.Encode([]types.Datum{types.NewIntDatum(1), types.NewBytesDatum(stored0), types.NewBytesDatum(stored4326)}, 1)
+	require.NoError(t, err)
+	checkStored(pairs)
+
+	// A field that is no geometry, or one of another SRID than the column's, fails.
+	_, err = encoder.Encode([]types.Datum{types.NewIntDatum(2), types.NewBytesDatum([]byte{0, 1}), types.NewDatum(nil)}, 2)
+	require.ErrorContains(t, err, "Value conversion failed for column 'g'")
+	require.ErrorContains(t, err, "[types:1416]")
+	_, err = encoder.Encode([]types.Datum{types.NewIntDatum(2), types.NewDatum(nil), types.NewStringDatum(fmt.Sprintf("%X", point0))}, 2)
+	require.ErrorContains(t, err, "Value conversion failed for column 'p'")
+	require.ErrorContains(t, err, "[types:3643]")
+	// The stored format is no bare value.
+	_, err = encoder.Encode([]types.Datum{types.NewIntDatum(2), types.NewBytesDatum(stored0), types.NewDatum(nil)}, 2)
+	require.ErrorContains(t, err, "[types:1416]")
+	// A linestring of one point, as MySQL 9.7.2 rejects it.
+	_, err = encoder.Encode([]types.Datum{types.NewIntDatum(2), types.NewBytesDatum([]byte("\x00\x00\x00\x00\x01\x02\x00\x00\x00\x01\x00\x00\x00" + strings.Repeat("\x00", 16))), types.NewDatum(nil)}, 2)
+	require.ErrorContains(t, err, "[types:1416]")
 }

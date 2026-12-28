@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/geocodec"
 	"github.com/pingcap/tidb/pkg/util/hack"
 )
 
@@ -78,6 +79,12 @@ func FormatValueText(row chunk.Row, idx int, col ColumnInfo, enc *ResultEncoder)
 		mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeBlob:
 		enc.UpdateDataEncoding(col.Charset)
 		return enc.EncodeData(row.GetBytes(idx)), nil
+	case mysql.TypeGeometry:
+		bare, err := geocodec.StoredToBare(row.GetBytes(idx))
+		if err != nil {
+			return nil, types.ErrCantCreateGeometryObject.GenWithStackByArgs()
+		}
+		return bare, nil
 	case mysql.TypeDate, mysql.TypeDatetime, mysql.TypeTimestamp:
 		return hack.Slice(row.GetTime(idx).String()), nil
 	case mysql.TypeDuration:

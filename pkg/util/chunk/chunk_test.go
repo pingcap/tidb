@@ -23,6 +23,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
@@ -398,7 +399,10 @@ func newAllTypes() []*types.FieldType {
 }
 
 func TestCompare(t *testing.T) {
-	allTypes := newAllTypes()
+	geomTp := types.NewFieldType(mysql.TypeGeometry)
+	geomTp.SetCharset(charset.CharsetBin)
+	geomTp.SetCollate(charset.CollationBin)
+	allTypes := append(newAllTypes(), geomTp)
 	chunk := NewChunkWithCapacity(allTypes, 32)
 	for i := range allTypes {
 		chunk.AppendNull(i)
@@ -416,7 +420,7 @@ func TestCompare(t *testing.T) {
 		case mysql.TypeDouble:
 			chunk.AppendFloat64(i, 0)
 		case mysql.TypeString, mysql.TypeVarString, mysql.TypeVarchar,
-			mysql.TypeBlob, mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob:
+			mysql.TypeBlob, mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeGeometry:
 			chunk.AppendString(i, "0")
 		case mysql.TypeDate, mysql.TypeDatetime, mysql.TypeTimestamp:
 			chunk.AppendTime(i, types.TimeFromDays(2000*365))
@@ -449,7 +453,7 @@ func TestCompare(t *testing.T) {
 		case mysql.TypeDouble:
 			chunk.AppendFloat64(i, 1)
 		case mysql.TypeString, mysql.TypeVarString, mysql.TypeVarchar,
-			mysql.TypeBlob, mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob:
+			mysql.TypeBlob, mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeGeometry:
 			chunk.AppendString(i, "1")
 		case mysql.TypeDate, mysql.TypeDatetime, mysql.TypeTimestamp:
 			chunk.AppendTime(i, types.TimeFromDays(2001*365))

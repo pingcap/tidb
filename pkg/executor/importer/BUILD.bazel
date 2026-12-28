@@ -81,6 +81,7 @@ go_library(
         "//pkg/util/dbterror/exeerrors",
         "//pkg/util/dbterror/plannererrors",
         "//pkg/util/filter",
+        "//pkg/util/geocodec",
         "//pkg/util/intest",
         "//pkg/util/logutil",
         "//pkg/util/naming",

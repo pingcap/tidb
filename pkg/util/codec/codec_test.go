@@ -1051,6 +1051,8 @@ func datumsForTest() ([]types.Datum, []*types.FieldType) {
 		{types.BinaryLiteral{100}, _tp4},
 		{types.CreateBinaryJSON("abc"), types.NewFieldType(mysql.TypeJSON)},
 		{int64(1), types.NewFieldType(mysql.TypeYear)},
+		// POINT(1 2) at SRID 0 in the stored format.
+		{[]byte("\x01\x01\x01\x00\x00\x20\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40"), types.NewFieldType(mysql.TypeGeometry)},
 	}
 
 	datums := make([]types.Datum, 0, len(table)+2)

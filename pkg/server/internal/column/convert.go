@@ -95,5 +95,9 @@ func ConvertColumnInfo(fld *resolve.ResultField) (ci *Info) {
 	if ci.Type == mysql.TypeVarchar {
 		ci.Type = mysql.TypeVarString
 	}
+	// MySQL 9.7.2 sends a geometry column with the BLOB flag, an expression without it.
+	if ci.Type == mysql.TypeGeometry && !fld.EmptyOrgName {
+		ci.Flag |= uint16(mysql.BlobFlag)
+	}
 	return
 }

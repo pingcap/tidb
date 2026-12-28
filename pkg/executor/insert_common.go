@@ -108,6 +108,8 @@ type InsertValues struct {
 	memTracker     *memory.Tracker
 
 	rowLen int
+	// valueTypes are getRow's value types; a value without one, as from a file, is bare.
+	valueTypes []*types.FieldType
 
 	stats *InsertRuntimeStat
 
@@ -385,6 +387,11 @@ func (e *InsertValues) handleErr(col *table.Column, val *types.Datum, rowIdx int
 	if autoid.IsRPCRetryLimitError(err) {
 		return err
 	}
+	// Never warnings: geometry has no zero value.
+	if table.IsGeometryValueError(err) ||
+		(col != nil && col.GetType() == mysql.TypeGeometry && table.ErrNoDefaultValue.Equal(err)) {
+		return err
+	}
 
 	// Convert the error with full messages.
 	var c *model.ColumnInfo
@@ -443,6 +450,9 @@ func (e *InsertValues) evalRow(ctx context.Context, list []expression.Expression
 		if err != nil {
 			return nil, err
 		}
+		if val, err = table.CastExprValueIfGeometry(evalCtx, val, expr, e.insertColumns[i].ToInfo()); err != nil {
+			return nil, err
+		}
 		val1, err := table.CastValue(sctx, val, e.insertColumns[i].ToInfo(), false, false)
 		if err = e.handleErr(e.insertColumns[i], &val, rowIdx, err); err != nil {
 			return nil, err
@@ -485,6 +495,9 @@ func (e *InsertValues) fastEvalRow(ctx context.Context, list []expression.Expres
 		if err = e.handleErr(e.insertColumns[i], &val, rowIdx, err); err != nil {
 			return nil, err
 		}
+		if val, err = table.CastExprValueIfGeometry(evalCtx, val, con, e.insertColumns[i].ToInfo()); err != nil {
+			return nil, err
+		}
 		val1, err := table.CastValue(sctx, val, e.insertColumns[i].ToInfo(), false, false)
 		if err = e.handleErr(e.insertColumns[i], &val, rowIdx, err); err != nil {
 			return nil, err
@@ -525,6 +538,10 @@ func (e *InsertValues) setValueForRefColumn(row []types.Datum, hasValue []bool) 
 		} else if table.ErrNoDefaultValue.Equal(err) {
 			row[i] = table.GetZeroValue(c.ToInfo())
 			hasValue[c.Offset] = false
+		} else if table.IsGeometryValueError(err) {
+			// fillRow raises it, only for a row that uses the default.
+			row[i] = types.Datum{}
+			hasValue[c.Offset] = false
 		} else if e.handleErr(c, &d, 0, err) != nil {
 			return err
 		}
@@ -537,6 +554,7 @@ func insertRowsFromSelect(ctx context.Context, base insertCommon) error {
 	e := base.insertCommon()
 	selectExec := e.Children(0)
 	fields := exec.RetTypes(selectExec)
+	e.valueTypes = fields
 	chk := exec.TryNewCacheChunk(selectExec)
 	iter := chunk.NewIterator4Chunk(chk)
 	rows := make([][]types.Datum, 0, chk.Capacity())
@@ -644,7 +662,15 @@ func (e *InsertValues) getRow(ctx context.Context, vals []types.Datum) ([]types.
 
 	for i := range e.rowLen {
 		col := e.insertColumns[i].ToInfo()
-		casted, err := table.CastValue(e.Ctx(), vals[i], col, false, false)
+		var srcType *types.FieldType
+		if i < len(e.valueTypes) {
+			srcType = e.valueTypes[i]
+		}
+		val, err := table.CastValueIfGeometry(vals[i], srcType, col)
+		if err != nil {
+			return nil, err
+		}
+		casted, err := table.CastValue(e.Ctx(), val, col, false, false)
 		if newErr := e.handleErr(e.insertColumns[i], &vals[i], int(e.rowCount), err); newErr != nil {
 			if inLoadData {
 				return nil, newErr

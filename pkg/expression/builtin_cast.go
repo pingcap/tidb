@@ -499,7 +499,7 @@ func adjustRetFtForCastString(retFt, argFt *types.FieldType) {
 				retFt.SetFlen(castBlobFlen)
 			case mysql.TypeMediumBlob:
 				retFt.SetFlen(castMediumBlobFlen)
-			case mysql.TypeLongBlob:
+			case mysql.TypeLongBlob, mysql.TypeGeometry:
 				retFt.SetFlen(maxLongBlobSize)
 			default:
 				intest.Assert(false, "unknown type %d for String", argFt.GetType())
@@ -2605,19 +2605,31 @@ func BuildCastCollationFunction(ctx BuildContext, expr Expression, ec *ExprColla
 
 // BuildCastFunction builds a CAST ScalarFunction from the Expression.
 func BuildCastFunction(ctx BuildContext, expr Expression, tp *types.FieldType) (res Expression) {
-	res, err := BuildCastFunctionWithCheck(ctx, expr, tp, false, false)
+	res, err := buildCastFunction(ctx, expr, tp, false, false)
 	terror.Log(err)
 	return
 }
 
 // BuildCastFunctionWithCheck builds a CAST ScalarFunction from the Expression and return error if any.
 func BuildCastFunctionWithCheck(ctx BuildContext, expr Expression, tp *types.FieldType, inUnion bool, isExplicitCharset bool) (res Expression, err error) {
+	if tp.EvalType() == types.ETJson && IsGeometry(ctx.GetEvalCtx(), expr) {
+		return nil, errGeometryAsJSON("CAST of a geometry to JSON")
+	}
+	return buildCastFunction(ctx, expr, tp, inUnion, isExplicitCharset)
+}
+
+func buildCastFunction(ctx BuildContext, expr Expression, tp *types.FieldType, inUnion bool, isExplicitCharset bool) (res Expression, err error) {
 	argType := expr.GetType(ctx.GetEvalCtx())
 	// If source argument's nullable, then target type should be nullable
 	if !mysql.HasNotNullFlag(argType.GetFlag()) {
 		tp.DelFlag(mysql.NotNullFlag)
 	}
 	expr = TryPushCastIntoControlFunctionForHybridType(ctx, expr, tp)
+	if argType.GetType() == mysql.TypeGeometry && tp.GetType() != mysql.TypeGeometry {
+		if expr, err = BuildGeometryToBareFunction(ctx, expr); err != nil {
+			return nil, err
+		}
+	}
 	var fc functionClass
 	switch tp.EvalType() {
 	case types.ETInt:

@@ -307,6 +307,10 @@ func InferType4ControlFuncs(ctx BuildContext, funcName string, args ...Expressio
 		// fix flen for datetime
 		types.TryToFixFlenOfDatetime(resultFieldType)
 	}
+	// A geometry is a binary string, which IsBinaryStr above does not see.
+	if resultFieldType.GetType() == mysql.TypeGeometry {
+		types.SetBinChsClnFlag(resultFieldType)
+	}
 	return resultFieldType, nil
 }
 

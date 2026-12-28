@@ -31,10 +31,12 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/metric"
 	"github.com/pingcap/tidb/pkg/lightning/mydump"
 	verify "github.com/pingcap/tidb/pkg/lightning/verification"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/geocodec"
 	"github.com/pingcap/tidb/pkg/util/syncutil"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
@@ -138,6 +140,18 @@ func (r *queryChunkEncodeReader) readRow(ctx context.Context, row []types.Datum)
 		}
 	}
 	row = chkRow.GetDatumRowWithBuffer(r.currChk.Fields, row)
+	// A query value typed GEOMETRY goes to the encoder bare, as a field of a file.
+	for i, ft := range r.currChk.Fields {
+		if ft.GetType() != mysql.TypeGeometry || row[i].IsNull() {
+			continue
+		}
+		var bare []byte
+		if bare, err = geocodec.StoredToBare(row[i].GetBytes()); err != nil {
+			err = types.ErrCantCreateGeometryObject.GenWithStackByArgs()
+			return
+		}
+		row[i].SetBytes(bare)
+	}
 	r.cursor++
 	data = rowToEncode{
 		row:       row,
