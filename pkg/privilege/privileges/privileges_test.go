@@ -1366,12 +1366,24 @@ func TestAdminCommand(t *testing.T) {
 	// Do not run it with the privilege, because it waits 40 seconds for TiDB nodes that do not exist.
 	require.ErrorIs(t, tk.ExecToErr("ADMIN RELOAD CLUSTER BINDINGS"), plannererrors.ErrSpecificAccessDenied)
 
+	pluginStmts := []string{
+		"ADMIN PLUGINS ENABLE audit",
+		"ADMIN PLUGINS DISABLE audit",
+	}
+	for _, sql := range pluginStmts {
+		require.ErrorIs(t, tk.ExecToErr(sql), plannererrors.ErrPrivilegeCheckFail, sql)
+	}
+
 	// It clears only the plan cache of the own session.
 	tk.MustExec("ADMIN FLUSH SESSION PLAN_CACHE")
 
 	root := testkit.NewTestKit(t, store)
 	require.NoError(t, root.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
 	root.MustExec("ADMIN SHOW DDL JOBS")
+	for _, sql := range pluginStmts {
+		// The test loads no plugin, so this error shows that the privilege check passed.
+		require.ErrorContains(t, root.ExecToErr(sql), "plugin 'audit' not found", sql)
+	}
 	for _, priv := range []string{"RELOAD", "SUPER"} {
 		root.MustExec("GRANT " + priv + " ON *.* TO 'test_admin'@'localhost'")
 		for _, sql := range reloadStmts {
