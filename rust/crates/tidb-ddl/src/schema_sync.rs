@@ -47,8 +47,8 @@ use tidb_infoschema_issyncer::mdl_info_load::{refresh_mdl_check_table_info, MdlJ
 use tidb_infoschema_isvalidator::{SchemaValidator, Validator as _};
 use tidb_pd_client::EtcdClient;
 use tidb_schemaver::etcd_syncer::new_etcd_syncer;
-use tidb_goruntime::chan::RecvTimeoutError;
-use tidb_schemaver::{Context as SchemaVersionContext, Recv, Syncer as SchemaVersionSyncer, WatchResponse};
+use tidb_goruntime::chan::{RecvTimeoutError, TryRecvError};
+use tidb_schemaver::{Context as SchemaVersionContext, Syncer as SchemaVersionSyncer, WatchResponse};
 
 /// The tables live local work still reads at older schema versions.
 ///
@@ -687,10 +687,7 @@ fn run_ack_loop(
         // no longer waits for it and may already have published versions it
         // never acknowledged. Until the node re-registers and reloads, no
         // transaction may commit.
-        if matches!(
-            syncer.done().recv_timeout(Duration::ZERO),
-            Recv::Item(()) | Recv::Closed
-        ) {
+        if syncer.done().try_recv() != Err(TryRecvError::Empty) {
             if !recover_schema_syncer(
                 syncer,
                 syncer_context,

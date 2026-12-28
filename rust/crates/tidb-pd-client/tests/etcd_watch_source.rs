@@ -15,6 +15,7 @@
 
 use std::time::Duration;
 
+use tidb_gocontext::Context;
 use tidb_pd_client::{EtcdClient, WatchOptions};
 use tidb_proto::etcdserverpb::watch_server::{Watch, WatchServer};
 use tidb_proto::etcdserverpb::{WatchRequest, WatchResponse};
@@ -60,13 +61,14 @@ fn a_watch_that_requires_a_leader_ends_without_one() {
     );
     let client = EtcdClient::connect([endpoint], Duration::from_secs(5)).unwrap();
 
+    let ctx = Context::background();
     let options = WatchOptions { require_leader: true, ..WatchOptions::default() };
-    let watch_ch = client.watch(|| false, "/k", options);
+    let watch_ch = client.watch(&ctx, "/k", options);
     let response = watch_ch.recv_timeout(Duration::from_secs(10)).expect("the watch's end");
     assert_eq!(response.err().as_deref(), Some("etcdserver: no leader"));
     assert!(watch_ch.recv().is_err(), "the channel is closed");
 
-    let watch_ch = client.watch(|| false, "/k", WatchOptions::default());
+    let watch_ch = client.watch(&ctx, "/k", WatchOptions::default());
     assert_eq!(
         watch_ch.recv_timeout(Duration::from_millis(300)),
         Err(tidb_goruntime::chan::RecvTimeoutError::Timeout)

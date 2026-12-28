@@ -13,18 +13,15 @@
 // limitations under the License.
 
 //! Go `pkg/ttl/client/notification.go`.
-//!
-//! Go hands out etcd's `clientv3.WatchChan`; its only reader, the job
-//! manager's loop, takes a receive as "something changed" and a closed
-//! channel as "watch again", so each watch response is one `()` here.
 
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
 
-use tidb_goruntime::chan::Receiver;
 use tidb_log::{Field, Value};
-use tidb_pd_client::{EtcdClient, KEY_OP_DEFAULT_TIMEOUT, KEY_OP_RETRY_INTERVAL};
+use tidb_pd_client::{
+    EtcdClient, WatchChan, WatchOptions, WatchResponse, KEY_OP_DEFAULT_TIMEOUT, KEY_OP_RETRY_INTERVAL,
+};
 
 use crate::command::{EtcdCommandClient, MockClient};
 use crate::context::Context;
@@ -36,9 +33,9 @@ pub const TTL_NOTIFICATION_PREFIX: &str = "/tidb/ttl/notification/";
 pub trait NotificationClient: Send + Sync {
     /// Go `Notify`.
     fn notify(&self, ctx: &Context, typ: &str, data: &str) -> Result<(), String>;
-    /// Go `WatchNotification`: one value per notification; the channel
-    /// closes when `ctx` ends.
-    fn watch_notification(&self, ctx: &Context, typ: &str) -> Receiver<()>;
+    /// Go `WatchNotification`: opens a channel, in which we could receive
+    /// all notifications.
+    fn watch_notification(&self, ctx: &Context, typ: &str) -> WatchChan;
 }
 
 /// Go `NewNotificationClient`.
@@ -78,32 +75,8 @@ impl NotificationClient for EtcdCommandClient {
         Err(last)
     }
 
-    fn watch_notification(&self, ctx: &Context, typ: &str) -> Receiver<()> {
-        let (ch_tx, ch_rx) = tidb_goruntime::chan::unbounded();
-        let (ctx, cancel) = Context::with_cancel(ctx);
-        let done = ctx.done();
-        let watcher = self.etcd_cli.watch_key_responses(
-            format!("{TTL_NOTIFICATION_PREFIX}{typ}"),
-            0,
-            move || ctx.err().is_some(),
-            move |_| {
-                let _ = ch_tx.send(());
-            },
-        );
-        match watcher {
-            Ok(watcher) => {
-                tidb_goruntime::go::Builder::new()
-                    .name("ttl-notify-watch".to_owned())
-                    .spawn(move || {
-                        let _ = done.recv();
-                        drop(watcher);
-                        drop(cancel);
-                    })
-                    .expect("ttl notification watch thread spawns");
-            }
-            Err(_) => cancel.cancel(),
-        }
-        ch_rx
+    fn watch_notification(&self, ctx: &Context, typ: &str) -> WatchChan {
+        self.etcd_cli.watch(ctx, &format!("{TTL_NOTIFICATION_PREFIX}{typ}"), WatchOptions::default())
     }
 }
 
@@ -123,7 +96,7 @@ impl NotificationClient for MockClient {
             if let Some(error) = ctx.err() {
                 return Err(error.to_string());
             }
-            if let Err(tidb_goruntime::chan::TrySendError::Full(_)) = ch.try_send(()) {
+            if let Err(tidb_goruntime::chan::TrySendError::Full(_)) = ch.try_send(WatchResponse::default()) {
                 unsent = watchers[index..].to_vec();
                 break;
             }
@@ -136,7 +109,7 @@ impl NotificationClient for MockClient {
                     for ch in unsent {
                         tidb_goruntime::select! {
                             recv(ctx.done()) -> _ => return,
-                            send(ch, ()) -> _ => {}
+                            send(ch, WatchResponse::default()) -> _ => {}
                         }
                     }
                 })
@@ -145,7 +118,7 @@ impl NotificationClient for MockClient {
         Ok(())
     }
 
-    fn watch_notification(&self, _ctx: &Context, typ: &str) -> Receiver<()> {
+    fn watch_notification(&self, _ctx: &Context, typ: &str) -> WatchChan {
         let mut state = self.lock();
         let (ch_tx, ch_rx) = tidb_goruntime::chan::bounded(8);
         state
@@ -153,7 +126,7 @@ impl NotificationClient for MockClient {
             .entry(typ.to_owned())
             .or_default()
             .push(ch_tx);
-        ch_rx
+        ch_rx.into()
     }
 }
 

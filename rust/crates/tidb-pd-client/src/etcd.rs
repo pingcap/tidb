@@ -43,6 +43,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_goruntime::proc::{block_on, JoinHandle, WorkerSleep};
+use tidb_gocontext::Context;
 use tidb_proto::etcdserverpb::{
     range_request::{SortOrder, SortTarget},
     response_op::Response as TxnResponseOp,
@@ -516,20 +517,16 @@ impl EtcdClient {
         self.watch_namespaced_responses(prefix.into(), options, is_cancelled, on_response)
     }
 
-    /// clientv3 `Watcher.Watch(ctx, key, opts...)`; `is_cancelled` is `ctx`'s
-    /// end. The watch ends with the last handle of its channel. A client that
-    /// cannot start it answers a closed channel.
-    pub fn watch(
-        &self,
-        is_cancelled: impl Fn() -> bool + Send + 'static,
-        key: &str,
-        options: WatchOptions,
-    ) -> WatchChan {
+    /// clientv3 `Watcher.Watch(ctx, key, opts...)`. A client that cannot
+    /// start the watch answers a closed channel.
+    pub fn watch(&self, ctx: &Context, key: &str, options: WatchOptions) -> WatchChan {
         let (sender, responses) = mpsc::unbounded();
+        let ctx = ctx.clone();
+        let is_cancelled = move || ctx.err().is_some();
         let watcher = self.watch_namespaced_responses(key.into(), options, is_cancelled, move |response| {
             let _ = sender.send(response.clone());
         });
-        WatchChan(Arc::new(OpenWatch { responses: Mutex::new(responses), _watcher: watcher.ok() }))
+        WatchChan { responses, _watcher: watcher.ok().map(Arc::new) }
     }
 
     /// Go `watcherPrefix.Watch`: prefix requests and unprefix event keys.
@@ -1395,42 +1392,25 @@ pub struct WatchOptions {
     pub require_leader: bool,
 }
 
-/// clientv3 `WatchChan`. Handles share one channel, as Go's do; it is closed
-/// once the watch has ended.
+/// clientv3 `WatchChan`: a receive channel, closed once the watch has ended.
+/// The last handle ends the watch.
 #[derive(Clone, Debug)]
-pub struct WatchChan(Arc<OpenWatch>);
-
-#[derive(Debug)]
-struct OpenWatch {
-    responses: Mutex<mpsc::Receiver<WatchResponse>>,
-    /// Ends the watch with the channel's last handle.
-    _watcher: Option<EtcdWatcher>,
+pub struct WatchChan {
+    responses: mpsc::Receiver<WatchResponse>,
+    _watcher: Option<Arc<EtcdWatcher>>,
 }
 
 impl From<mpsc::Receiver<WatchResponse>> for WatchChan {
     fn from(responses: mpsc::Receiver<WatchResponse>) -> Self {
-        Self(Arc::new(OpenWatch { responses: Mutex::new(responses), _watcher: None }))
+        Self { responses, _watcher: None }
     }
 }
 
-impl WatchChan {
-    fn responses(&self) -> tidb_goruntime::sync::MutexGuard<'_, mpsc::Receiver<WatchResponse>> {
-        self.0.responses.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
+impl std::ops::Deref for WatchChan {
+    type Target = mpsc::Receiver<WatchResponse>;
 
-    /// `<-ch`.
-    pub fn recv(&self) -> Result<WatchResponse, mpsc::RecvError> {
-        self.responses().recv()
-    }
-
-    /// `<-ch` beside a timer.
-    pub fn recv_timeout(&self, timeout: Duration) -> Result<WatchResponse, mpsc::RecvTimeoutError> {
-        self.responses().recv_timeout(timeout)
-    }
-
-    /// `<-ch` beside `default`.
-    pub fn try_recv(&self) -> Result<WatchResponse, mpsc::TryRecvError> {
-        self.responses().try_recv()
+    fn deref(&self) -> &Self::Target {
+        &self.responses
     }
 }
 

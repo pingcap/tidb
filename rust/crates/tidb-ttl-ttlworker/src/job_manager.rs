@@ -582,7 +582,7 @@ impl JobManagerState {
                 // Task Manager Loop
                 recv(schedule_task_ticker) -> _ => self.task_manager.reschedule_tasks(se, &now),
                 recv(scan_task_notification_watcher) -> notification => match notification {
-                    Ok(()) => self.task_manager.reschedule_tasks(se, &now),
+                    Ok(_) => self.task_manager.reschedule_tasks(se, &now),
                     Err(_) => {
                         if self.ctx.err().is_some() {
                             return Ok(());

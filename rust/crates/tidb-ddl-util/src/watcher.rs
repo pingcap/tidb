@@ -30,8 +30,7 @@ pub trait EtcdWatch: Send + Sync {
 
 impl EtcdWatch for EtcdClient {
     fn watch(&self, ctx: &Context, key: &str, options: WatchOptions) -> WatchChan {
-        let ctx = ctx.clone();
-        EtcdClient::watch(self, move || ctx.err().is_some(), key, options)
+        EtcdClient::watch(self, ctx, key, options)
     }
 }
 

@@ -70,7 +70,7 @@ use tidb_util::etcd::{
 };
 
 use crate::{
-    mdl_enabled, AllServerInfo, Context, DoneCh, SharedRecv, SyncSummary, Syncer,
+    mdl_enabled, AllServerInfo, Context, DoneCh, SyncSummary, Syncer,
     WatchChan, CHECK_VERS_INTERVAL, DDL_ALL_SCHEMA_VERSIONS, DDL_ALL_SCHEMA_VERSIONS_BY_JOB,
     DDL_GLOBAL_SCHEMA_VERSION, DDL_PROMPT, INITIAL_VERSION, KEY_OP_DEFAULT_RETRY_CNT,
     KEY_OP_DEFAULT_TIMEOUT, PUT_KEY_RETRY_UNLIMITED,
@@ -272,12 +272,6 @@ impl NodeVersions {
     }
 }
 
-fn never_channel<T>() -> SharedRecv<T> {
-    let (sender, receiver) = mpsc::unbounded::<T>();
-    std::mem::forget(sender);
-    SharedRecv::new(receiver)
-}
-
 /// Go `etcdSyncer`, ported whole.
 pub struct EtcdSyncer {
     etcd: Arc<dyn EtcdWatchOps>,
@@ -418,7 +412,10 @@ impl EtcdSyncer {
         let server_infos = self.get_servers_for_is_sync(check_assumed_server)?;
         let (updated_map_mdl, sync_summary) = calculate_updated_map(&server_infos);
 
-        let (notify_tx, notify_rx) = mpsc::unbounded::<()>();
+        // Kept here too: a match function another wait replaces must not look
+        // like a match.
+        let (notify_ch, notify_rx) = mpsc::unbounded::<()>();
+        let notify_tx = notify_ch.clone();
         let unmatched: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let expected = updated_map_mdl.clone();
         let unmatched_for_fn = Arc::clone(&unmatched);
@@ -444,48 +441,32 @@ impl EtcdSyncer {
             true
         });
         let item = self.job_schema_ver_match_or_set(job_id, match_fn);
-        let notify_rx = SharedRecv::new(notify_rx);
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        loop {
-            if let Some(error) = ctx.err() {
+        let time_out = mpsc::after(Duration::from_secs(1));
+        tidb_goruntime::select! {
+            recv(notify_rx) -> _ => return Ok(Some(sync_summary)),
+            recv(ctx.done()) -> _ => {
                 item.clear_match_fn();
-                return Err(error.to_string());
+                return Err(ctx.err().map_or_else(String::new, |error| error.to_string()));
             }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                // Match Go's timeout path: the background mirror owns
-                // all range reads and watch events; this wait only
-                // drops its predicate and retries after logging.
-                item.clear_match_fn();
-                let info = unmatched
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone();
-                let job_fields = [
-                    Field::new("ddl job id", Value::I64(job_id)),
-                    Field::new("ver", Value::I64(latest_ver)),
-                ];
-                match info {
-                    Some(info) => {
-                        let mut fields = vec![Field::new("info", Value::Str(info))];
-                        fields.extend(job_fields);
-                        ddl_logger().info(
-                            "syncer check all versions, someone is not synced",
-                            &fields,
-                        )
-                    }
-                    None => ddl_logger().info(
-                        "syncer check all versions, all nodes are not synced",
-                        &job_fields,
-                    ),
-                }
-                return Ok(None);
-            }
-            match notify_rx.recv_timeout(remaining.min(Duration::from_millis(2))) {
-                crate::Recv::Item(()) => return Ok(Some(sync_summary)),
-                crate::Recv::Closed | crate::Recv::Timeout => {}
-            }
+            recv(time_out) -> _ => item.clear_match_fn(),
         }
+        let info = unmatched
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let job_fields = [
+            Field::new("ddl job id", Value::I64(job_id)),
+            Field::new("ver", Value::I64(latest_ver)),
+        ];
+        match info {
+            Some(info) => {
+                let mut fields = vec![Field::new("info", Value::Str(info))];
+                fields.extend(job_fields);
+                ddl_logger().info("syncer check all versions, someone is not synced", &fields)
+            }
+            None => ddl_logger().info("syncer check all versions, all nodes are not synced", &job_fields),
+        }
+        Ok(None)
     }
 
     /// Go `jobSchemaVerMatchOrSet`: get-or-create the job's entry, then run
@@ -538,8 +519,8 @@ impl Syncer for EtcdSyncer {
             }
         });
         match self.load_session() {
-            Some(session) => DoneCh::new(session.done()),
-            None => never_channel(),
+            Some(session) => session.done(),
+            None => mpsc::never(),
         }
     }
 
@@ -700,12 +681,14 @@ impl EtcdSyncer {
 
         let options = WatchOptions { start_revision: revision + 1, with_prefix: true, require_leader: true };
         let watch_ch = self.etcd.watch(ctx, &self.job_node_ver_prefix, options);
-        while ctx.err().is_none() {
-            let mut wresp = match watch_ch.recv_timeout(Duration::from_millis(50)) {
-                Ok(wresp) => wresp,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                // The context was canceled, else a response with an error came first.
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        loop {
+            let mut wresp = tidb_goruntime::select! {
+                recv(ctx.done()) -> _ => return,
+                recv(watch_ch) -> wresp => match wresp {
+                    Ok(wresp) => wresp,
+                    // The context was canceled, else a response with an error came first.
+                    Err(_) => return,
+                },
             };
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/schemaver/mockCompaction").is_some() {
                 wresp.compact_revision = 123;
@@ -1213,7 +1196,7 @@ mod tests {
         assert!(
             matches!(
                 done.recv_timeout(Duration::from_millis(300)),
-                crate::Recv::Timeout
+                Err(mpsc::RecvTimeoutError::Timeout)
             ),
             "a transient keepalive failure must not close the session"
         );
@@ -1229,7 +1212,7 @@ mod tests {
         assert!(
             matches!(
                 done2.recv_timeout(Duration::from_secs(5)),
-                crate::Recv::Closed
+                Err(mpsc::RecvTimeoutError::Disconnected)
             ),
             "context end must close the session"
         );

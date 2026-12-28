@@ -18,13 +18,14 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
+use tidb_goruntime::chan::{bounded, never};
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use crate::mdl_enabled;
 
 use crate::{
-    AllServerInfo, Context, DoneCh, SharedRecv, SyncSummary, Syncer, WatchChan, WatchResponse,
+    AllServerInfo, Context, DoneCh, SyncSummary, Syncer, WatchChan, WatchResponse,
 };
 
 /// Go `checkVersionsInterval`.
@@ -67,19 +68,6 @@ impl MemSyncer {
     }
 }
 
-fn fresh_channel<T>() -> (tidb_goruntime::chan::Sender<T>, SharedRecv<T>) {
-    let (sender, receiver) = tidb_goruntime::chan::bounded::<T>(1);
-    (sender, SharedRecv::new(receiver))
-}
-
-fn never_channel<T>() -> SharedRecv<T> {
-    let (sender, receiver) = tidb_goruntime::chan::unbounded::<T>();
-    // Go's nil receive channel blocks forever. Keeping this sender alive for
-    // the process lifetime is the native equivalent.
-    std::mem::forget(sender);
-    SharedRecv::new(receiver)
-}
-
 impl Syncer for MemSyncer {
     /// Go `Init`.
     fn init(&self, _ctx: &Context) -> Result<(), String> {
@@ -87,7 +75,7 @@ impl Syncer for MemSyncer {
             .mdl_schema_versions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = HashMap::new();
-        let (sender, receiver) = tidb_goruntime::chan::bounded(1);
+        let (sender, receiver) = bounded(1);
         *self
             .global_ver
             .lock()
@@ -95,7 +83,7 @@ impl Syncer for MemSyncer {
         *self
             .mock_session
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fresh_channel::<()>());
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(bounded(1));
         Ok(())
     }
 
@@ -149,7 +137,7 @@ impl Syncer for MemSyncer {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .map(|(_, receiver)| receiver.clone())
-            .unwrap_or_else(never_channel)
+            .unwrap_or_else(never)
     }
 
     /// Go `Restart`.
@@ -157,7 +145,7 @@ impl Syncer for MemSyncer {
         *self
             .mock_session
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fresh_channel::<()>());
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(bounded(1));
         Ok(())
     }
 

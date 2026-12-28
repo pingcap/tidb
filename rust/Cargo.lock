@@ -11866,6 +11866,7 @@ dependencies = [
  "rustls",
  "tidb-config-kerneltype",
  "tidb-dev-unify",
+ "tidb-gocontext",
  "tidb-goruntime",
  "tidb-grpc-transport",
  "tidb-intest",

@@ -1449,7 +1449,6 @@ words	tidb-planner::row_number_partition_is_unique tidb-planner::window_is_topn	
 words	tidb-planner::view_invalid tidb-session::view_invalid	4
 words	tidb-privilege::export_attributes tidb-privilege::patch	14
 words	tidb-resourcemanager-scheduler::elapsed_nanos tidb-resourcemanager::elapsed_nanos	6
-words	tidb-schemaver::never_channel@etcd_syncer.rs tidb-schemaver::never_channel@mem_syncer.rs	4
 words	tidb-server::poll_readable tidb-server::thread_io	17
 words	tidb-session::binding_now_timestamp tidb-session::binding_timestamp	10
 words	tidb-session::enter_if_autocommit_off tidb-session::enter_implicit_provider	8
