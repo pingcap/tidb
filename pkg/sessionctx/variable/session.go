@@ -516,10 +516,12 @@ func (tc *TransactionContext) GetCurrentSavepoint() TxnCtxNeedToRestore {
 func (tc *TransactionContext) RestoreBySavepoint(savepoint TxnCtxNeedToRestore) {
 	if tc.RowVersions != nil {
 		tc.RowVersions.Restore(savepoint.rowVersionPos)
+		// A second rollback to this savepoint must discard later cached values
+		// together with their row versions.
+		savepoint.pessimisticLockCache = maps.Clone(savepoint.pessimisticLockCache)
 	}
 	tc.TableDeltaMap = savepoint.TableDeltaMap
-	// ROLLBACK TO keeps the savepoint. Later locks must not change its cached values.
-	tc.pessimisticLockCache = maps.Clone(savepoint.pessimisticLockCache)
+	tc.pessimisticLockCache = savepoint.pessimisticLockCache
 	tc.CachedTables = savepoint.CachedTables
 	tc.InsertTTLRowsCount = savepoint.InsertTTLRowsCount
 }
