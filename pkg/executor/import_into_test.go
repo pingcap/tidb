@@ -155,7 +155,6 @@ func TestImportCredentialsFilePrivilege(t *testing.T) {
 	const source = "gs://bucket/data.csv?credentials-file=private-credentials.json"
 	statements := []string{
 		"LOAD DATA INFILE '" + source + "' INTO TABLE test.t",
-		"LOAD DATA INFILE 'gs://bucket/data.csv' INTO TABLE test.t WITH cloud_storage_uri='" + source + "'",
 		"IMPORT INTO test.t FROM 'gcs://bucket/data.csv?%43redentials_File=private-credentials.json'",
 		"IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='" + source + "'",
 		"IMPORT INTO test.t FROM 'gs://bucket/data.csv?credentials-file=&CREDENTIALS_FILE=private-credentials.json'",
@@ -164,6 +163,13 @@ func TestImportCredentialsFilePrivilege(t *testing.T) {
 	require.NoError(t, compile("LOAD DATA INFILE 'gs://bucket/data.csv' INTO TABLE test.t"))
 	require.NoError(t, compile("IMPORT INTO test.t FROM 'gs://bucket/data.csv?credentials-file=' WITH cloud_storage_uri='gcs://sort'"))
 	require.NoError(t, compile("IMPORT INTO test.t FROM 's3://bucket/data.csv?credentials-file=ignored'"))
+
+	checkUnusedLoadDataOption := func(t *testing.T) {
+		t.Helper()
+		const option = " INTO TABLE test.t WITH cloud_storage_uri='" + source + "'"
+		require.NoError(t, compile("LOAD DATA INFILE 'gs://bucket/data.csv'"+option))
+		require.NoError(t, compile("LOAD DATA LOCAL INFILE 'data.csv'"+option))
+	}
 
 	grantFile := func(t *testing.T) {
 		t.Helper()
@@ -181,6 +187,7 @@ func TestImportCredentialsFilePrivilege(t *testing.T) {
 				}))
 				t.Cleanup(semv2.Disable)
 			}
+			checkUnusedLoadDataOption(t)
 			for _, sql := range statements {
 				err := compile(sql)
 				require.ErrorIs(t, err, plannererrors.ErrSpecificAccessDenied, sql)
@@ -197,6 +204,7 @@ func TestImportCredentialsFilePrivilege(t *testing.T) {
 		grantFile(t)
 		semv1.Enable()
 		t.Cleanup(semv1.Disable)
+		checkUnusedLoadDataOption(t)
 		require.ErrorContains(t, compile("IMPORT INTO test.t FROM '/file.csv'"), "IMPORT INTO from server disk")
 		for _, sql := range statements {
 			err := compile(sql)

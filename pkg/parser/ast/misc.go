@@ -1323,7 +1323,7 @@ func (n *VariableAssignment) Restore(ctx *format.RestoreCtx) error {
 		// API keys must not be exposed through statement restoration used by
 		// processlist, statement logging, and audit paths.
 		ctx.WriteString("******")
-	} else if n.Name == TiDBCloudStorageURI {
+	} else if strings.EqualFold(n.Name, TiDBCloudStorageURI) {
 		switch value := n.Value.(type) {
 		case ValueExpr:
 			ctx.WritePlain(RedactURL(value.GetString()))

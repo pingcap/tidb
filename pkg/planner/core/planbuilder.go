@@ -4997,7 +4997,8 @@ func (b *PlanBuilder) buildLoadData(ctx context.Context, ld *ast.LoadDataStmt) (
 			return nil, err
 		}
 	}
-	needsFilePriv := importuri.UsesCredentialsFile(source, ld.Options)
+	// LOAD DATA ignores cloud_storage_uri. Only the source can open a credential file.
+	needsFilePriv := source != nil && objstore.UsesCredentialsFile(source)
 	if semv1.IsEnabled() && needsFilePriv {
 		return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("LOAD DATA with credentials-file")
 	}

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package importuri provides shared URI checks for LOAD DATA and IMPORT INTO.
+// Package importuri checks storage URIs used by IMPORT INTO.
 package importuri
 
 import (
@@ -22,10 +22,10 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 )
 
-// UsesCredentialsFile checks the source and explicit cloud_storage_uri,
-// excluding the administrator-configured default. A nil source denotes a client file.
+// UsesCredentialsFile checks the IMPORT INTO source and explicit cloud_storage_uri,
+// excluding the administrator-configured default.
 func UsesCredentialsFile(source *url.URL, options []*ast.LoadDataOpt) bool {
-	if source != nil && objstore.UsesCredentialsFile(source) {
+	if objstore.UsesCredentialsFile(source) {
 		return true
 	}
 	// Options are literals. Leave malformed values to normal option validation.

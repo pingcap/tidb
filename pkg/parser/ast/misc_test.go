@@ -588,13 +588,16 @@ func TestRedactTrafficStmt(t *testing.T) {
 
 func TestSetCloudStorageURISecureText(t *testing.T) {
 	p := parser.New()
-	for _, tc := range []struct{ value, want string }{
-		{"concat('s3://bucket?secret-access-key=', 'secret')", "'******'"},
-		{"DEFAULT", "DEFAULT"},
-	} {
-		node, err := p.ParseOneStmt("SET GLOBAL tidb_cloud_storage_uri = "+tc.value, "", "")
-		require.NoError(t, err)
-		require.Equal(t, "SET @@GLOBAL.`tidb_cloud_storage_uri`="+tc.want, node.(*ast.SetStmt).SecureText())
+	for _, name := range []string{"tidb_cloud_storage_uri", "TiDB_Cloud_Storage_URI"} {
+		for _, tc := range []struct{ value, want string }{
+			{"'gs://bucket?credentials-file=example.json'", "gs://bucket?credentials-file=xxxxxx"},
+			{"concat('s3://bucket?secret-access-key=', 'secret')", "'******'"},
+			{"DEFAULT", "DEFAULT"},
+		} {
+			node, err := p.ParseOneStmt("SET GLOBAL "+name+" = "+tc.value, "", "")
+			require.NoError(t, err)
+			require.Equal(t, "SET @@GLOBAL.`"+name+"`="+tc.want, node.(*ast.SetStmt).SecureText())
+		}
 	}
 }
 
