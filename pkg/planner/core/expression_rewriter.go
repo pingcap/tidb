@@ -2349,11 +2349,11 @@ func (er *expressionRewriter) Leave(originInNode ast.Node) bool {
 		*ast.SubqueryExpr, *ast.ExistsSubqueryExpr, *ast.CompareSubqueryExpr, *ast.ValuesExpr, *ast.WindowFuncExpr, *ast.TableNameExpr:
 	case *ast.FTSQueryFieldExpr:
 		if er.ctxStackLen() == 0 {
-			er.err = plannererrors.ErrWrongUsage.FastGen("invalid FTS_MATCH_WORD field")
+			er.err = plannererrors.ErrWrongUsage.FastGen("invalid full-text match field")
 			break
 		}
 		if _, ok := er.ctxStack[er.ctxStackLen()-1].(*expression.Column); !ok {
-			er.err = plannererrors.ErrWrongUsage.FastGen("FTS_MATCH_WORD fields must be columns")
+			er.err = plannererrors.ErrWrongUsage.FastGen("full-text match fields must be columns")
 		}
 	case *driver.ValueExpr:
 		// set right not null flag for constant value
@@ -3750,6 +3750,16 @@ func (er *expressionRewriter) betweenToExpression(not bool, tp *types.FieldType)
 // Otherwise it should return false to indicate (the caller) that original behavior needs to be performed.
 func (er *expressionRewriter) rewriteFuncCall(v *ast.FuncCallExpr) bool {
 	switch v.FnName.L {
+	case ast.FTSScore:
+		if er.err = expression.VerifyArgsWrapper(v.FnName.L, len(v.Args)); er.err != nil {
+			return true
+		}
+		var score *expression.Column
+		score, er.err = er.planCtx.resolveFTSScore()
+		if er.err == nil {
+			er.ctxStackAppend(score, types.EmptyName)
+		}
+		return true
 	// when column is not null, ifnull on such column can be optimized to a cast.
 	case ast.Ifnull:
 		if len(v.Args) != 2 {
@@ -3929,8 +3939,8 @@ func (er *expressionRewriter) funcCallToExpression(v *ast.FuncCallExpr) {
 		}
 	}
 
-	if v.FnName.L == ast.FTSMatchWord {
-		parserArg, err := ftsMatchWordParserArg(v)
+	if expression.IsFTSMatchFunction(v.FnName.L) {
+		parserArg, err := ftsMatchParserArg(v)
 		if err != nil {
 			er.err = err
 			return
@@ -3962,7 +3972,7 @@ func (er *expressionRewriter) funcCallToExpression(v *ast.FuncCallExpr) {
 
 // Keep WITH PARSER selectors in the expression arguments so rebuilding the
 // function from its arguments preserves the SQL meaning.
-func ftsMatchWordParserArg(call *ast.FuncCallExpr) (*expression.Constant, error) {
+func ftsMatchParserArg(call *ast.FuncCallExpr) (*expression.Constant, error) {
 	if len(call.Args) < 2 {
 		return nil, expression.ErrIncorrectParameterCount.GenWithStackByArgs(call.FnName.O)
 	}
@@ -3974,10 +3984,27 @@ func ftsMatchWordParserArg(call *ast.FuncCallExpr) (*expression.Constant, error)
 		case *ast.ColumnNameExpr:
 			// A field without WITH PARSER is an ordinary column reference.
 		default:
-			return nil, plannererrors.ErrWrongUsage.FastGen("FTS_MATCH_WORD fields must be columns")
+			return nil, plannererrors.ErrWrongUsage.FastGen("%s fields must be columns", strings.ToUpper(call.FnName.L))
 		}
 	}
-	return expression.NewFTSParserArg(names)
+	if call.FnName.L == ast.FTSMatchPhrase {
+		var slop uint32
+		if opts := call.FTSOptions; opts != nil && opts.Slop != nil {
+			slop = *opts.Slop
+		}
+		return expression.NewFTSMatchPhraseArg(names, slop)
+	}
+	var options expression.FTSWordOptions
+	if opts := call.FTSOptions; opts != nil {
+		options.Operator = opts.Operator
+		if opts.Distance != nil {
+			options.Distance = *opts.Distance
+		}
+		if opts.LastAsPrefix != nil {
+			options.LastAsPrefix = *opts.LastAsPrefix
+		}
+	}
+	return expression.NewFTSMatchWordArg(names, options)
 }
 
 // Now TableName in expression only used by sequence function like nextval(seq).

@@ -16,6 +16,7 @@ go_test(
         "//pkg/config/kerneltype",
         "//pkg/domain",
         "//pkg/domain/infosync",
+        "//pkg/expression",
         "//pkg/meta/model",
         "//pkg/planner/core",
         "//pkg/planner/core/base",

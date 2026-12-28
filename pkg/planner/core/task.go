@@ -54,6 +54,7 @@ var HeavyFunctionNameMap = map[string]struct{}{
 	"vec_dims":                   {},
 	"vec_l2_norm":                {},
 	"fts_match_word":             {},
+	"fts_match_phrase":           {},
 }
 
 func attachPlan2Task(p base.PhysicalPlan, t base.Task) base.Task {

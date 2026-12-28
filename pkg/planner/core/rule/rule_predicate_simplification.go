@@ -194,8 +194,27 @@ func applyPredicateSimplificationForJoin(sctx base.PlanContext, predicates []exp
 
 func applyPredicateSimplification(sctx base.PlanContext, predicates []expression.Expression, propagateConstant bool,
 	vaildConstantPropagationExpressionFunc expression.VaildConstantPropagationExpressionFuncType) []expression.Expression {
-	return applyPredicateSimplificationHelper(sctx, predicates, nil, nil,
+	// Boolean equivalence does not imply equal full-text scores. Deduplication
+	// loses repeated terms and pushing NOT down can turn an excluded term into
+	// a scoring term. Simplify only the independent SQL filters.
+	var matches []expression.Expression
+	if len(predicates) > 0 && sctx.GetSessionVars().StmtCtx.FTSFunctionIsUsed {
+		var filters []expression.Expression
+		for _, pred := range predicates {
+			if expression.ContainsFullTextSearchFn(pred) {
+				matches = append(matches, pred)
+			} else {
+				filters = append(filters, pred)
+			}
+		}
+		predicates = filters
+	}
+	simplified := applyPredicateSimplificationHelper(sctx, predicates, nil, nil,
 		false, propagateConstant, vaildConstantPropagationExpressionFunc)
+	if len(matches) == 0 || len(simplified) == 1 && logicalConstant(sctx, simplified[0]) == falsePredicate {
+		return simplified
+	}
+	return append(matches, simplified...)
 }
 
 func applyPredicateSimplificationHelper(sctx base.PlanContext, predicates []expression.Expression,

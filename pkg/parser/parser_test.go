@@ -3878,6 +3878,7 @@ func TestDDL(t *testing.T) {
 		{"CREATE FULLTEXT INDEX idx ON t (a)", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`)"},
 		{"CREATE FULLTEXT INDEX IF NOT EXISTS idx ON t (a)", true, "CREATE FULLTEXT INDEX IF NOT EXISTS `idx` ON `t` (`a`)"},
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ident", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER `ident`"},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER JaPaNeSe", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER JAPANESE"},
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ngram", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER NGRAM"},
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER `ngram`", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER NGRAM"},
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ngram (MIN_GRAM = 2, MAX_GRAM = 3)", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER NGRAM(MIN_GRAM = 2, MAX_GRAM = 3)"},
@@ -3891,6 +3892,7 @@ func TestDDL(t *testing.T) {
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER exact(MIN_GRAM = 3)", false, ""},
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER path_hierarchy(MAX_GRAM = 3)", false, ""},
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER multilingual(DELIMITER = '/')", false, ""},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER japanese(MIN_GRAM = 2)", false, ""},
 		{"CREATE FULLTEXT INDEX idx ON t (a, b, c) WITH PARSER ngram(MIN_GRAM = 2, MAX_GRAM = 4)", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`, `b`, `c`) WITH PARSER NGRAM(MIN_GRAM = 2, MAX_GRAM = 4)"},
 		{"CREATE FULLTEXT INDEX idx ON t (a WITH (standard), b WITH (exact), c WITH (path_hierarchy))", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a` WITH (STANDARD), `b` WITH (EXACT), `c` WITH (PATH_HIERARCHY))"},
 		{"CREATE FULLTEXT INDEX idx ON t (a WITH (`standard`, `ngram`(MIN_GRAM = 2)))", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a` WITH (STANDARD, NGRAM(MIN_GRAM = 2)))"},
@@ -3902,6 +3904,7 @@ func TestDDL(t *testing.T) {
 		{"ALTER TABLE t ADD FULLTEXT INDEX (a WITH (standard, multilingual), b WITH (ngram(MIN_GRAM = 3), exact), c WITH (path_hierarchy(DELIMITER = '/')))", true, "ALTER TABLE `t` ADD FULLTEXT(`a` WITH (STANDARD, MULTILINGUAL), `b` WITH (NGRAM(MIN_GRAM = 3), EXACT), `c` WITH (PATH_HIERARCHY(DELIMITER = '/')))"},
 		{"CREATE FULLTEXT INDEX idx ON t (a WITH (ngram(MIN_GRAM = 2, MIN_GRAM = 3)))", false, ""},
 		{"CREATE FULLTEXT INDEX idx ON t (a WITH (exact(MIN_GRAM = 3)))", false, ""},
+		{"CREATE FULLTEXT INDEX idx ON t (a WITH (japanese(DELIMITER = '/')))", false, ""},
 		{"CREATE FULLTEXT INDEX idx ON t (a WITH (path_hierarchy(MAX_GRAM = 3)))", false, ""},
 		{"CREATE FULLTEXT INDEX idx ON t (a WITH (ngram(DELIMITER = '/')))", false, ""},
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ngram (`MIN_GRAM` = 2)", false, ""},
@@ -7793,6 +7796,8 @@ func TestFulltextSearch(t *testing.T) {
 	p := parser.New()
 	for _, sql := range []string{
 		"CREATE TABLE fts_match_word(a INT)",
+		"CREATE TABLE fts_match_phrase(a INT)",
+		"CALL fts_match_phrase()",
 		"CREATE PROCEDURE fts_match_word() SELECT 1",
 		"CALL fts_match_word()",
 		"CREATE ROLE fts_match_word",
@@ -7832,6 +7837,31 @@ func TestFulltextSearch(t *testing.T) {
 			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'hello', `col1` WITH PARSER EXACT, `col2` WITH PARSER PATH_HIERARCHY, `col3` WITH PARSER MULTILINGUAL) FROM `t`",
 		},
 		{
+			src:     "SELECT fts_match_word('東京', col1 WITH PARSER japanese) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'東京', `col1` WITH PARSER JAPANESE) FROM `t`",
+		},
+		{
+			src:     "SELECT fts_match_phrase('fast recovery', a, b WITH PARSER STANDARD, SLOP => 0) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_PHRASE(_UTF8MB4'fast recovery', `a`, `b` WITH PARSER STANDARD, SLOP => 0) FROM `t`",
+		},
+		{
+			src:     "SELECT fts_match_phrase('東京', slop WITH PARSER JAPANESE, slop => 4294967295) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_PHRASE(_UTF8MB4'東京', `slop` WITH PARSER JAPANESE, SLOP => 4294967295) FROM `t`",
+		},
+		{
+			src:     "SELECT fts_match_word('revov', title, body WITH PARSER EXACT, LAST_AS_PREFIX => true, operator => 'and', distance => 1) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'revov', `title`, `body` WITH PARSER EXACT, OPERATOR => 'AND', DISTANCE => 1, LAST_AS_PREFIX => TRUE) FROM `t`",
+		},
+		{
+			src:     "SELECT fts_match_word('x', operator, distance, last_as_prefix, distance=>0, last_as_prefix=>FALSE) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'x', `operator`, `distance`, `last_as_prefix`, DISTANCE => 0, LAST_AS_PREFIX => FALSE) FROM `t`",
+		},
+		{
 			src: "SELECT fts_match_word('hello', col1@'STANDARD_V1') FROM t",
 			ok:  false,
 		},
@@ -7840,6 +7870,26 @@ func TestFulltextSearch(t *testing.T) {
 			ok:  false,
 		},
 	}, false, false)
+
+	for _, args := range []string{
+		"c, slop => 1", "distance => 1", "c, distance => 1, d", "c, distance => 1, DISTANCE => 2",
+		"c, operator => 'xor'", "c, operator => true", "c, distance => -1", "c, distance => 3",
+		"c, distance => '1'", "c, distance => true", "c, distance => 1.5", "c, distance => ?",
+		"c, last_as_prefix => 1", "c, last_as_prefix => 'TRUE'", "c, unknown => 'OR'",
+	} {
+		_, err := p.ParseOneStmt("select fts_match_word('x', "+args+") from t", "", "")
+		require.Error(t, err, args)
+	}
+
+	for _, args := range []string{
+		"slop => 1", "a, slop => -1", "a, slop => 1.5", "a, slop => 4294967296",
+		"a, slop => TRUE", "a, slop => '1'", "a, slop => ?", "a, slop => a",
+		"a, distance => 1", "a, operator => 'OR'", "a, slop => 1, SLOP => 2",
+		"a, last_as_prefix => TRUE", "a, last_as_prefix => FALSE", "a, slop => 1, b",
+	} {
+		_, err := p.ParseOneStmt("SELECT fts_match_phrase('a b', "+args+") FROM t", "", "")
+		require.Error(t, err, args)
+	}
 
 	stmt, err := p.ParseOneStmt("SELECT fts_match_word('hello', col1, (col2), t.col3 WITH PARSER NGRAM) FROM t", "", "")
 	require.NoError(t, err)

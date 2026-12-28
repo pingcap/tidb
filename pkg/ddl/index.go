@@ -376,7 +376,7 @@ func checkFullTextParserColumnType(col *model.ColumnInfo, parserType ast.FullTex
 		return dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(fmt.Sprintf(
 			"fulltext parser %s can only be used on a string-like column, but column %s has type %s",
 			parserType.SQLName(), col.Name, fieldType.String()))
-	case ast.FullTextParserTypeNgramV1, ast.FullTextParserTypePathHierarchyV1:
+	case ast.FullTextParserTypeJapaneseV1, ast.FullTextParserTypeNgramV1, ast.FullTextParserTypePathHierarchyV1:
 		if isFullTextTextColumnType(fieldType) {
 			return nil
 		}
@@ -780,7 +780,8 @@ func buildFullTextIndexFieldOption(parserSpec *ast.FullTextParserSpec) (ast.Full
 			return ast.FullTextIndexFieldOption{}, err
 		}
 		fieldOption.PathHierarchy = pathHierarchy
-	case ast.FullTextParserTypeStandardV1, ast.FullTextParserTypeMultilingualV1, ast.FullTextParserTypeExactV1:
+	case ast.FullTextParserTypeStandardV1, ast.FullTextParserTypeMultilingualV1,
+		ast.FullTextParserTypeJapaneseV1, ast.FullTextParserTypeExactV1:
 		// These parsers accept no parameters; ValidateParams rejected any above.
 	default:
 		return ast.FullTextIndexFieldOption{}, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index must specify a valid parser")

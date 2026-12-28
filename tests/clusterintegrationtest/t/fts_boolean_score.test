@@ -1,0 +1,31 @@
+drop table if exists fts_boolean_score;
+create table fts_boolean_score(
+    id int primary key, tenant_id int, title text, body text,
+    fulltext key ft(title with (standard), body with (standard))
+);
+insert into fts_boolean_score values
+    (1, 17, 'alpha', 'bravo charlie'),
+    (2, 17, 'alpha', 'charlie'),
+    (3, 17, 'delta', 'charlie'),
+    (4, 18, 'alpha alpha alpha', 'bravo bravo');
+--wait_tiflash_replica_ready
+
+# Row 2 matches A and C only. A contributes to A AND (B OR C), but not to (A AND B) OR C.
+select l.id, round(l.score - r.score, 5) > 0 as extra_score
+from (select id, fts_score() as score from fts_boolean_score
+      where fts_match_word('alpha', title) and (fts_match_word('bravo', body) or fts_match_word('charlie', body))) l
+join (select id, fts_score() as score from fts_boolean_score
+      where (fts_match_word('alpha', title) and fts_match_word('bravo', body)) or fts_match_word('charlie', body)) r
+on l.id = r.id order by l.id;
+
+# The higher-scoring row from tenant 18 must not displace the match from tenant 17.
+select id from fts_boolean_score where tenant_id = 17
+and fts_match_word('alpha', title) and fts_match_word('bravo', body)
+order by fts_score() desc limit 1;
+
+select id, abs(s - single_score) < 0.00001 as same_score
+from (select id, fts_score() as s from fts_boolean_score
+      where fts_match_word('alpha', title) and not fts_match_word('bravo', body)) n
+join (select id, fts_match_word('alpha', title) as single_score from fts_boolean_score
+      where fts_match_word('alpha', title)) a using (id) order by id;
+drop table fts_boolean_score;

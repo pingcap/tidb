@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/pingcap/tidb/pkg/kv"
@@ -41,7 +40,7 @@ const (
 // FTSInfo is an easy to use struct for interpreting a FullTextSearch expression.
 type FTSInfo struct {
 	// Query and Column retain the convenient single-column view used by
-	// FTS_MATCH_WORD callers.
+	// full-text match callers.
 	Query    string
 	Column   *Column
 	FuncName string
@@ -49,10 +48,40 @@ type FTSInfo struct {
 	Clause   *QueryClause
 }
 
-// NewFTSParserArg encodes per-field WITH PARSER selectors as the last argument
-// of FTS_MATCH_WORD. Empty slots select the index default. An empty string
-// represents all defaults, regardless of the number of fields.
+// FTSWordOptions applies to each field of a match independently. An empty
+// operator selects the analyzer default (AND for NGRAM, OR otherwise).
+type FTSWordOptions struct {
+	Operator     string `json:"operator,omitempty"`
+	Distance     int64  `json:"distance,omitempty"`
+	LastAsPrefix bool   `json:"last_as_prefix,omitempty"`
+}
+
+// ftsMatchOptions is the canonical internal encoding of literal options.
+// The function name distinguishes WORD from PHRASE, including at defaults.
+type ftsMatchOptions struct {
+	FTSWordOptions
+	Slop uint32 `json:"slop,omitempty"`
+}
+
+// NewFTSParserArg builds a match argument using default options.
 func NewFTSParserArg(names []string) (*Constant, error) {
+	return newFTSMatchArg(names, ftsMatchOptions{})
+}
+
+// NewFTSMatchWordArg binds the analyzer of each field and the WORD options.
+func NewFTSMatchWordArg(names []string, options FTSWordOptions) (*Constant, error) {
+	return newFTSMatchArg(names, ftsMatchOptions{FTSWordOptions: options})
+}
+
+// NewFTSMatchPhraseArg binds the analyzer of each field and the allowed slop.
+func NewFTSMatchPhraseArg(names []string, slop uint32) (*Constant, error) {
+	return newFTSMatchArg(names, ftsMatchOptions{Slop: slop})
+}
+
+// Keep selectors and options in a single canonical constant so cloning,
+// hashing and column substitution preserve the match semantics.
+// Default options retain the original comma-separated selector encoding.
+func newFTSMatchArg(names []string, options ftsMatchOptions) (*Constant, error) {
 	var canonical []string
 	for i, name := range names {
 		if name == "" {
@@ -67,25 +96,46 @@ func NewFTSParserArg(names []string) (*Constant, error) {
 		}
 		canonical[i] = string(parser)
 	}
-	arg := NewStrConst(strings.Join(canonical, ","))
+	encoded := strings.Join(canonical, ",")
+	if options != (ftsMatchOptions{}) {
+		data, err := json.Marshal(options)
+		if err != nil {
+			return nil, err
+		}
+		encoded += "|" + string(data)
+	}
+	arg := NewStrConst(encoded)
 	arg.SetRepertoire(ASCII)
 	return arg, nil
 }
 
-// ftsParserNames returns nil for all defaults. Only canonical encodings may
-// enter the expression tree, so equivalent selectors have identical hashes.
-func ftsParserNames(expr Expression, fieldCount int) ([]string, bool) {
+func decodeFTSMatchArg(name string, expr Expression, fieldCount int) ([]string, ftsMatchOptions, bool) {
+	var options ftsMatchOptions
 	arg, ok := expr.(*Constant)
 	if !ok || arg.DeferredExpr != nil || arg.ParamMarker != nil || arg.Value.Kind() != types.KindString {
-		return nil, false
+		return nil, options, false
 	}
-	encoded := arg.Value.GetString()
+	encoded, data, hasOptions := strings.Cut(arg.Value.GetString(), "|")
+	if hasOptions {
+		if json.Unmarshal([]byte(data), &options) != nil || options == (ftsMatchOptions{}) ||
+			(name == ast.FTSMatchWord && options.Slop != 0) ||
+			(name == ast.FTSMatchPhrase && options.FTSWordOptions != (FTSWordOptions{})) ||
+			options.Distance < 0 || options.Distance > 2 ||
+			(options.Operator != "" && options.Operator != "AND" && options.Operator != "OR") {
+			return nil, options, false
+		}
+		// Reject unknown, duplicate or reordered keys in internal arguments.
+		canonical, err := json.Marshal(options)
+		if err != nil || string(canonical) != data {
+			return nil, options, false
+		}
+	}
 	if encoded == "" {
-		return nil, true
+		return nil, options, true
 	}
 	names := strings.Split(encoded, ",")
 	if len(names) != fieldCount {
-		return nil, false
+		return nil, options, false
 	}
 	explicit := false
 	for _, name := range names {
@@ -94,11 +144,11 @@ func ftsParserNames(expr Expression, fieldCount int) ([]string, bool) {
 		}
 		parser := ast.GetFullTextParserTypeByName(name)
 		if parser == ast.FullTextParserTypeInvalid || string(parser) != name {
-			return nil, false
+			return nil, options, false
 		}
 		explicit = true
 	}
-	return names, explicit
+	return names, options, explicit
 }
 
 func normalizeFTSScoreMode(mode string) string {
@@ -112,19 +162,32 @@ func normalizeFTSScoreMode(mode string) string {
 	}
 }
 
-// ContainsFullTextSearchFn recursively checks whether the expression tree contains a
-// possible FullTextSearch function.
-func ContainsFullTextSearchFn(expr Expression) bool {
-	switch x := expr.(type) {
-	case *ScalarFunction:
-		if x.FuncName.L == ast.FTSMatchWord {
-			return true
+// IsFTSMatchFunction identifies explicit full-text index predicates.
+func IsFTSMatchFunction(name string) bool {
+	return name == ast.FTSMatchWord || name == ast.FTSMatchPhrase
+}
+
+// FullTextSearchFuncName returns the first full-text match function in the
+// expressions, or an empty string if there is none.
+func FullTextSearchFuncName(exprs ...Expression) string {
+	for _, expr := range exprs {
+		x, ok := expr.(*ScalarFunction)
+		if !ok {
+			continue
 		}
-		if slices.ContainsFunc(x.GetArgs(), ContainsFullTextSearchFn) {
-			return true
+		if IsFTSMatchFunction(x.FuncName.L) {
+			return x.FuncName.L
+		}
+		if name := FullTextSearchFuncName(x.GetArgs()...); name != "" {
+			return name
 		}
 	}
-	return false
+	return ""
+}
+
+// ContainsFullTextSearchFn reports whether expr contains a full-text match.
+func ContainsFullTextSearchFn(expr Expression) bool {
+	return FullTextSearchFuncName(expr) != ""
 }
 
 // InterpretFullTextSearchExpr try to interpret a FullText search expression.
@@ -135,7 +198,7 @@ func InterpretFullTextSearchExpr(expr Expression) *FTSInfo {
 		return nil
 	}
 
-	if x.FuncName.L != ast.FTSMatchWord {
+	if !IsFTSMatchFunction(x.FuncName.L) {
 		return nil
 	}
 
@@ -151,7 +214,7 @@ func InterpretFullTextSearchExpr(expr Expression) *FTSInfo {
 	}
 	queryText := query.Value.GetString()
 	fieldCount := len(args) - 2
-	names, ok := ftsParserNames(args[len(args)-1], fieldCount)
+	names, options, ok := decodeFTSMatchArg(x.FuncName.L, args[len(args)-1], fieldCount)
 	if !ok {
 		return nil
 	}
@@ -179,10 +242,12 @@ func InterpretFullTextSearchExpr(expr Expression) *FTSInfo {
 		FuncName: x.FuncName.L,
 		Columns:  columns,
 		Clause: &QueryClause{
-			Version:   FTSQueryClauseVersion,
-			ScoreMode: FtsScoreModeInherit,
-			Query:     queryText,
-			Fields:    fields,
+			Version:     FTSQueryClauseVersion,
+			ScoreMode:   FtsScoreModeInherit,
+			Query:       queryText,
+			Fields:      fields,
+			WordOptions: options.FTSWordOptions,
+			Slop:        options.Slop,
 		},
 	}
 }
@@ -204,7 +269,9 @@ type QueryClause struct {
 	// compatible with the target column type.
 	Query any `json:"query"`
 	// The query fields.
-	Fields []QueryField `json:"fields"`
+	Fields      []QueryField   `json:"fields"`
+	WordOptions FTSWordOptions `json:"word_options,omitzero"`
+	Slop        uint32         `json:"slop,omitempty"`
 }
 
 func fullTextParserNameEqual(left, right string) bool {
@@ -216,7 +283,7 @@ func fullTextParserNameEqual(left, right string) bool {
 }
 
 // FTSQueryExpressionToPB converts an FTS query tree to TiPB. Every nested
-// FTS_MATCH_WORD node stores its resolved QueryClause as JSON in its Val field.
+// match node stores its resolved QueryClause as JSON in its Val field.
 func FTSQueryExpressionToPB(
 	ctx EvalContext,
 	client kv.Client,
@@ -286,10 +353,10 @@ func attachFTSQueryClauses(
 			scalar.FuncName.L, len(args), len(pbExpr.Children),
 		)
 	}
-	if scalar.FuncName.L == ast.FTSMatchWord {
+	if IsFTSMatchFunction(scalar.FuncName.L) {
 		clause := clauses[scalar]
 		if clause == nil {
-			return fmt.Errorf("missing index binding for FTS_MATCH_WORD query expression")
+			return fmt.Errorf("missing index binding for %s query expression", scalar.FuncName.L)
 		}
 		encoded, err := json.Marshal(clause)
 		if err != nil {
@@ -325,9 +392,8 @@ func DecodeFTSQueryClause(expr tipb.Expr) (QueryClause, error) {
 
 // FTSQueryPBMatchesScoringExpr reports whether candidate is the sole scoring
 // expression in root. Logical-AND nodes are traversed recursively so nested
-// CNF branches can contain the scoring expression. Non-matching sibling
-// branches are marked as filters, and the result is true only for exactly one
-// match.
+// CNF branches can contain the scoring expression. Only generated SQL filters
+// may be its siblings. An explicit second match requires FTS_SCORE().
 func FTSQueryPBMatchesScoringExpr(root *tipb.Expr, candidate tipb.Expr) bool {
 	matchCount, ok := matchFTSQueryPBAndMarkFilters(root, &candidate)
 	return ok && matchCount == 1
@@ -349,7 +415,7 @@ func matchFTSQueryPBAndMarkFilters(root, candidate *tipb.Expr) (int, bool) {
 		if !ok {
 			return 0, false
 		}
-		if childCount == 0 && !setFTSQueryPBScoreMode(child, FtsScoreModeFilter) {
+		if childCount == 0 && !markFTSQueryPBFilter(child) {
 			return 0, false
 		}
 		count += childCount
@@ -357,21 +423,34 @@ func matchFTSQueryPBAndMarkFilters(root, candidate *tipb.Expr) (int, bool) {
 	return count, true
 }
 
-func setFTSQueryPBScoreMode(expr *tipb.Expr, scoreMode string) bool {
+func isFTSMatchSig(sig tipb.ScalarFuncSig) bool {
+	return sig == tipb.ScalarFuncSig_FTSMatchWord || sig == tipb.ScalarFuncSig_FTSMatchPhrase
+}
+
+// Check the leaves even below OR and NOT. A prohibited match is still an
+// explicit part of a compound query, although it contributes no score.
+func ftsQueryPBFilterOnly(expr *tipb.Expr) bool {
 	if expr == nil {
 		return false
 	}
-	if expr.Sig == tipb.ScalarFuncSig_FTSMatchWord {
+	if isFTSMatchSig(expr.Sig) {
 		clause, err := DecodeFTSQueryClause(*expr)
-		if err != nil {
+		return err == nil && clause.ScoreMode == FtsScoreModeFilter
+	}
+	for _, child := range expr.Children {
+		if !ftsQueryPBFilterOnly(child) {
 			return false
 		}
-		clause.ScoreMode = normalizeFTSScoreMode(scoreMode)
-		encoded, err := json.Marshal(&clause)
-		if err != nil {
-			return false
-		}
-		expr.Val = encoded
+	}
+	return true
+}
+
+func markFTSQueryPBFilter(expr *tipb.Expr) bool {
+	// AND children have already been checked recursively by the matcher.
+	if expr.Sig != tipb.ScalarFuncSig_LogicalAnd && !ftsQueryPBFilterOnly(expr) {
+		return false
+	}
+	if isFTSMatchSig(expr.Sig) {
 		return true
 	}
 	encoded, err := json.Marshal(struct {
@@ -379,7 +458,7 @@ func setFTSQueryPBScoreMode(expr *tipb.Expr, scoreMode string) bool {
 		ScoreMode string `json:"score_mode"`
 	}{
 		Version:   FTSQueryClauseVersion,
-		ScoreMode: normalizeFTSScoreMode(scoreMode),
+		ScoreMode: FtsScoreModeFilter,
 	})
 	if err != nil {
 		return false
@@ -392,7 +471,7 @@ func ftsQueryPBEqual(left, right *tipb.Expr) bool {
 	if left == nil || right == nil || left.Sig != right.Sig {
 		return false
 	}
-	if left.Sig == tipb.ScalarFuncSig_FTSMatchWord {
+	if isFTSMatchSig(left.Sig) {
 		leftClause, leftErr := DecodeFTSQueryClause(*left)
 		rightClause, rightErr := DecodeFTSQueryClause(*right)
 		return leftErr == nil && rightErr == nil && ftsQueryClauseEqual(leftClause, rightClause)
@@ -409,7 +488,7 @@ func ftsQueryPBEqual(left, right *tipb.Expr) bool {
 }
 
 func ftsQueryClauseEqual(left, right QueryClause) bool {
-	if left.Version != right.Version ||
+	if left.Version != right.Version || left.WordOptions != right.WordOptions || left.Slop != right.Slop ||
 		normalizeFTSScoreMode(left.ScoreMode) != normalizeFTSScoreMode(right.ScoreMode) ||
 		len(left.Fields) != len(right.Fields) {
 		return false

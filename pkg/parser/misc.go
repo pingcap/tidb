@@ -124,6 +124,7 @@ func init() {
 	initTokenString("&^", andnot)
 	initTokenString(":=", assignmentEq)
 	initTokenString("<=>", nulleq)
+	initTokenString("=>", namedArgArrow)
 	initTokenString(">=", ge)
 	initTokenString("<=", le)
 	initTokenString("!=", neq)
@@ -1014,6 +1015,7 @@ var btFuncTokenMap = map[string]int{
 	"DATE_SUB":              builtinDateSub,
 	"EXTRACT":               builtinExtract,
 	"FTS_MATCH_WORD":        builtinFTSMatchWord,
+	"FTS_MATCH_PHRASE":      builtinFTSMatchPhrase,
 	"GROUP_CONCAT":          builtinGroupConcat,
 	"MAX":                   builtinMax,
 	"MAX_COUNT":             builtinMaxCount,

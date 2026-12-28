@@ -116,6 +116,7 @@ var IllegalFunctions4GeneratedColumns = map[string]struct{}{
 	ast.Curtime:              {},
 	ast.Database:             {},
 	ast.FoundRows:            {},
+	ast.FTSScore:             {},
 	ast.GetLock:              {},
 	ast.GetVar:               {},
 	ast.IsFreeLock:           {},
@@ -235,8 +236,9 @@ var AllowedPartition4UnaryOpMap = map[opcode.Op]struct{}{
 // inequalFunctions stores functions which cannot be propagated from column equal condition.
 var inequalFunctions = map[string]struct{}{
 	// Equal column values can have different full-text analyzers and index coverage.
-	ast.FTSMatchWord: {},
-	ast.IsNull:       {},
+	ast.FTSMatchWord:   {},
+	ast.FTSMatchPhrase: {},
+	ast.IsNull:         {},
 }
 
 // mutableEffectsFunctions stores functions which are mutable or have side effects, specifically,
