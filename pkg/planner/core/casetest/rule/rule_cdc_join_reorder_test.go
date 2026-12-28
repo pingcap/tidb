@@ -503,6 +503,9 @@ func TestDPJoinReorderSearchSize(tt *testing.T) {
 		require.ErrorIs(t, planKilled(chain), exeerrors.ErrQueryInterrupted)
 		tk.MustExec("set @@tidb_opt_cartesian_join_order_threshold = 100")
 		require.ErrorIs(t, planKilled("select count(*) from "+strings.Join(names[:10], ", ")), exeerrors.ErrQueryInterrupted)
+		// 9 tables: 18660 pairs and 9330 candidate joins, fewer than a kill check
+		// by pairs and than the limit on candidate joins.
+		require.ErrorIs(t, planKilled("select count(*) from "+strings.Join(names[:9], ", ")), exeerrors.ErrQueryInterrupted)
 		tk.MustExec("set @@tidb_opt_cartesian_join_order_threshold = default")
 
 		// A small star still gets the full search.

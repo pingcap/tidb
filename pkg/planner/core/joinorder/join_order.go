@@ -362,6 +362,10 @@ func optimizeForJoinGroup(ctx base.PlanContext, group *joinGroup) (p base.Logica
 // pairs of subsets, which is a few times per millisecond.
 const dpKillCheckMask = 1<<16 - 1
 
+// dpKillCheckBuiltMask makes the DP search look for a kill signal once every 256
+// candidate joins it builds, about every 3 milliseconds.
+const dpKillCheckBuiltMask = 1<<8 - 1
+
 // dpMaxCandidateJoins is the number of candidate joins the DP search may build
 // for one join group. Each one costs about 10 microseconds, and a star join of
 // 18 tables has about 300 thousand of them, so beyond this the group is ordered
@@ -498,6 +502,13 @@ func (j *joinOrderDP) optimizeWithDetector(detector *ConflictDetector, nodes []*
 			}
 			if built++; built > dpMaxCandidateJoins {
 				return nil, false, errDPSearchTooLarge
+			}
+			// A dense join group builds a join for most of the pairs it visits, and
+			// each one costs far more than a visit, so check for a kill here too.
+			if built&dpKillCheckBuiltMask == 0 {
+				if err := j.ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
+					return nil, false, err
+				}
 			}
 			if checkResult.NoEQEdge() {
 				newNode.cumCost, err = applyCartesianFactor(newNode.cumCost, cartesianFactor)
