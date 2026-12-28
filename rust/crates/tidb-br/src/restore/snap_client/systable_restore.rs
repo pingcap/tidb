@@ -26,6 +26,7 @@ use tidb_datatype::FieldTypeFlags;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_model::{ColumnInfo, TableInfo};
+use tidb_mysql::consts::{SysDB, SystemDB, WorkloadSchema};
 use tidb_table_filter::Filter;
 
 use super::client::SnapClient;
@@ -35,7 +36,7 @@ use crate::metautil;
 use crate::restore::misc::get_table_schema;
 use crate::utils::misc::{
     enclose_db_and_table, enclose_name, get_sys_db_cistr_name, is_type_compatible,
-    strip_temp_db_prefix, temporary_db_name, SYSTEM_DB, SYS_DB, WORKLOAD_SCHEMA,
+    strip_temp_db_prefix, temporary_db_name, 
 };
 
 /// Go `sysUserTableName`.
@@ -174,7 +175,7 @@ struct CollatePair {
 
 /// Go `collateCompatibilityTables["mysql"]`.
 fn collate_compatibility_table(db: &str, table: &str) -> Option<CollatePair> {
-    if db != SYSTEM_DB {
+    if db != SystemDB {
         return None;
     }
     match table {
@@ -200,27 +201,24 @@ fn collate_compatibility_table(db: &str, table: &str) -> Option<CollatePair> {
 /// Go `isUnrecoverableTable`; the whole `workload_schema` is
 /// unrecoverable (Go `unRecoverableSchema`).
 fn is_unrecoverable_table(schema: &str, table: &str) -> bool {
-    match schema {
-        WORKLOAD_SCHEMA => true,
-        SYSTEM_DB => UNRECOVERABLE_MYSQL_TABLES.contains(&table),
-        SYS_DB => UNRECOVERABLE_SYS_TABLES.contains(&table),
-        _ => false,
-    }
+    schema == WorkloadSchema
+        || schema == SystemDB && UNRECOVERABLE_MYSQL_TABLES.contains(&table)
+        || schema == SysDB && UNRECOVERABLE_SYS_TABLES.contains(&table)
 }
 
 /// Go `isStatsTable`.
 fn is_stats_table(schema: &str, table: &str) -> bool {
-    schema == SYSTEM_DB && STATS_TABLES.contains(&table)
+    schema == SystemDB && STATS_TABLES.contains(&table)
 }
 
 /// Go `isRenameableSysTable`.
 pub(crate) fn is_renameable_sys_table(schema: &str, table: &str) -> bool {
-    schema == SYSTEM_DB && RENAMEABLE_SYS_TABLES.contains(&table)
+    schema == SystemDB && RENAMEABLE_SYS_TABLES.contains(&table)
 }
 
 /// Go `isPlanReplayerTables`.
 fn is_plan_replayer_tables(schema: &str, table: &str) -> bool {
-    schema == SYSTEM_DB && PLAN_REPLAYER_TABLES.contains(&table)
+    schema == SystemDB && PLAN_REPLAYER_TABLES.contains(&table)
 }
 
 /// Go `GetDBNameIfStatsTemporaryTable`.
@@ -394,7 +392,7 @@ fn can_load_system_table_with_missing_backup_column(
     column_name: &str,
     backup_columns: &HashMap<String, ColumnInfo>,
 ) -> bool {
-    if db_name != SYSTEM_DB {
+    if db_name != SystemDB {
         return false;
     }
     get_compatible_missing_backup_system_table_column(table_name, column_name).is_some_and(|cfg| {
@@ -412,7 +410,7 @@ fn can_skip_unrecognized_missing_backup_system_table_column(
     table_name: &str,
     column_name: &str,
 ) -> bool {
-    db_name == SYSTEM_DB
+    db_name == SystemDB
         && table_name == SYS_USER_TABLE_NAME
         && get_compatible_missing_backup_system_table_column(table_name, column_name).is_none()
 }
@@ -437,7 +435,7 @@ impl SnapClient {
         f: &dyn Filter,
         load_sys_table_physical: bool,
     ) -> Result<()> {
-        for sys_db in [SYSTEM_DB, SYS_DB, WORKLOAD_SCHEMA] {
+        for sys_db in [SystemDB, SysDB, WorkloadSchema] {
             self.restore_system_schema(ctx, f, sys_db, load_sys_table_physical)?;
         }
         Ok(())
@@ -546,7 +544,7 @@ impl SnapClient {
         db: &str,
         tables: &[String],
     ) -> Result<()> {
-        if db != SYSTEM_DB {
+        if db != SystemDB {
             return Ok(());
         }
         let mut err = None;
@@ -626,7 +624,7 @@ impl SnapClient {
         {
             return Ok(());
         }
-        if db_name == SYSTEM_DB && table_name == SYS_USER_TABLE_NAME {
+        if db_name == SystemDB && table_name == SYS_USER_TABLE_NAME {
             remove_user_resource_group(ctx, db.temporary_name.lowercase(), &exec_sql)?;
         }
         if let Some(downstream) = db.existing_tables.get(table_name) {
@@ -844,7 +842,7 @@ fn is_upgraded_nullable_system_table_column(
     backup_col: &ColumnInfo,
     cluster_col: &ColumnInfo,
 ) -> bool {
-    db == SYSTEM_DB
+    db == SystemDB
         && table == SYS_USER_TABLE_NAME
         && UPGRADED_NULLABLE_USER_COLUMNS.contains(&column)
         && backup_col.field_type.flags() & FieldTypeFlags::NOT_NULL == 0

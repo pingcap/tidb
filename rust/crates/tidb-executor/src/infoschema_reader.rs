@@ -26,12 +26,25 @@
 //! virtual table does not imply that its live provider is implemented; remaining
 //! provider gaps are tracked in the structural parity register.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+use tidb_ast::CiString;
 use tidb_datatype::{
     Datum, FieldType, FieldTypeCode, strict_integer_display_width, UNSPECIFIED_LENGTH,
 };
+use tidb_hack::{GoCaseCompare, GoToLower};
+use tidb_model::{ColumnInfo, GoShared, SchemaState, TableInfo};
+use tidb_planner::memtable_infoschema_extractor::{InfoSchemaBaseExtractor, SchemaAndTable};
+use tidb_planner::memtable_predicate_extractor::MemTableExtractor;
 use tidb_privilege::PrivilegeTypeExt;
 use tidb_stats_handle::catalog_statistics::CatalogStatistics;
-use crate::{DriverError, SessionExtendedInfoSchema, TableCommon, TableEntry};
+use tidb_stats_handle::stmt_ctx::StatsStmtCtx;
+use tidb_stats_handle::table_size_stats::CatalogTableStatistics;
+use tidb_stats_handle_storage::table_size_stats::{
+    estimate_data_length, get_data_and_index_length, TableRowStatsSnapshot, TableSizeSource, TableStorageStatsProvider,
+};
+use crate::{DriverError, SessionExtendedInfoSchema, TableEntry};
 
 use tidb_infoschema::infoschema_meta::INFORMATION_SCHEMA;
 
@@ -195,116 +208,91 @@ impl SchemaVisibility {
     }
 }
 
-/// Every `(schema, table)` pair the asking session may see, in catalog order.
+/// Go `ListSchemasAndTables` with each reader's
+/// `RequestVerification(schema, table, "", mask)`: the tables `ex` selects
+/// that the asking session may see.
 ///
-/// This is the ONE place Go's per-retriever
-/// `RequestVerification(schema, table, "", mask)` lands: every retriever that
-/// walks tables walks this instead of the catalog, so a new one cannot be
-/// written that forgets the check.
-fn visible_tables(
+/// Every reader of the catalog's tables lists them here, so a new one cannot
+/// be written that forgets the check.
+fn list_visible_tables(
     catalog: &SessionExtendedInfoSchema,
     visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
     mask: PrivMask,
-) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
-    for schema in catalog.database_names() {
-        let Some(tables) = catalog.table_names(&schema) else {
-            continue;
-        };
-        for table_name in tables {
-            if visibility.allows(&schema, &table_name, mask) {
-                pairs.push((schema.clone(), table_name));
-            }
-        }
-    }
-    // go's `infoschema.AllSchemas` iteration is alphabetical per schema and
-    // the schemas sort case-insensitively (`d10` precedes
-    // `INFORMATION_SCHEMA`), so every I_S table listing follows that order
-    // rather than the catalog's own insertion order.
-    pairs.sort_by(|(left_schema, left_table), (right_schema, right_table)| {
-        let schema_order = left_schema.go_to_lower().cmp(&right_schema.go_to_lower());
-        schema_order.then_with(|| left_table.go_to_lower().cmp(&right_table.go_to_lower()))
-    });
-    pairs
+) -> Result<Vec<SchemaAndTable>, DriverError> {
+    let mut listed = ex.list_schemas_and_tables(catalog).map_err(|error| error.to_mysql_error())?;
+    listed.retain(|(schema, table)| visibility.allows(schema.lowercase(), table.read().name.lowercase(), mask));
+    Ok(listed)
 }
 
-/// Go `memtableRetriever.setDataFromIndexUsage`: one row for every index of
-/// every table visible to the current account, joined with the Domain's
-/// node-global usage counters. Integer primary-key handles use synthetic
-/// index ID zero because Go does not keep them in `TableInfo.Indices`.
+/// The readers' `nameToCol`: the columns of `table` by lower-case name.
+fn name_to_col(table: &TableInfo) -> HashMap<String, GoShared<ColumnInfo>> {
+    table.columns.iter_deref().map(|column| (column.read().name.lowercase().to_owned(), column.clone())).collect()
+}
+
+/// An index key part's name and expression cells: an expression part is a
+/// hidden column, `NULL` beside its expression.
+fn key_part_cells(column: &ColumnInfo) -> (Datum, Datum) {
+    if column.hidden {
+        (text("NULL"), text(&column.generated_expr_string))
+    } else {
+        (text(column.name.original()), Datum::Null)
+    }
+}
+
+/// `SUB_PART`: the length of a prefix key part.
+fn sub_part(length: i64) -> Datum {
+    if length == UNSPECIFIED_LENGTH {
+        Datum::Null
+    } else {
+        Datum::Int(length)
+    }
+}
+
+/// Go `memtableRetriever.setDataFromIndexUsage`: one row for every index the
+/// predicates select of every table visible to the current account, joined
+/// with the Domain's node-global usage counters. Integer primary-key handles
+/// use synthetic index ID zero because Go does not keep them in
+/// `TableInfo.Indices`.
+///
+/// # Errors
+/// The store's, reading the tables' metadata.
 pub fn set_data_from_index_usage(
     catalog: &SessionExtendedInfoSchema,
     visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
     collector: &tidb_stats_handle_usage_indexusage::Collector,
-) -> Vec<Vec<Datum>> {
-    use chrono::{DateTime, Local};
-    use tidb_datatype::{from_go_time, Time, TimeType};
-
-    fn usage_row(
-        schema: &str,
-        table: &str,
-        index: &str,
-        usage: tidb_stats_handle_usage_indexusage::Sample,
-    ) -> Vec<Datum> {
-        let last_access = if usage.last_used_at
-            == tidb_stats_handle_usage_indexusage::Sample::default().last_used_at
-        {
-            Datum::Null
-        } else {
-            let local: DateTime<Local> = usage.last_used_at.with_timezone(&Local);
-            let core = from_go_time(local);
-            Datum::new_time(
-                Time::new(core, TimeType::Timestamp, 0)
-                    .expect("fsp 0 is valid for TIDB_INDEX_USAGE timestamps"),
-            )
-        };
-        let mut row = vec![
-            text(schema),
-            text(table),
-            text(index),
-            Datum::Int(usage.query_total as i64),
-            Datum::Int(usage.kv_req_total as i64),
-            Datum::Int(usage.row_access_total as i64),
-        ];
-        row.extend(
-            usage
-                .percentage_access
-                .into_iter()
-                .map(|value| Datum::Int(value as i64)),
-        );
-        row.push(last_access);
-        row
-    }
-
+) -> Result<Vec<Vec<Datum>>, DriverError> {
+    let never_used = tidb_stats_handle_usage_indexusage::Sample::default().last_used_at;
     let mut rows = Vec::new();
-    for (schema, table_name) in visible_tables(catalog, visibility, ANY_PRIV) {
-        let Some(TableEntry::Kv(table)) = catalog.table_in(&schema, &table_name) else {
-            continue;
-        };
-        if table.pk_handle_offset().is_some() {
-            rows.push(usage_row(
-                &schema,
-                &table.name(),
-                "PRIMARY",
-                collector.get_index_usage(table.table_id(), 0),
-            ));
-        }
-        for index in table.indexes() {
-            let index_info = index.read();
+    for (schema, table) in list_visible_tables(catalog, visibility, ex, ANY_PRIV)? {
+        let table = table.read();
+        for (name, id) in ex.list_indexes(&table) {
+            let usage = collector.get_index_usage(table.id, id);
             // Go prints the lower-case name, but `PRIMARY` for the primary key.
-            let index_name = match index_info.name.lowercase() {
-                "primary" => "PRIMARY",
-                name => name,
-            };
-            rows.push(usage_row(
-                &schema,
-                &table.name(),
-                index_name,
-                collector.get_index_usage(table.table_id(), index.read().id),
-            ));
+            let name = if name == "primary" { "PRIMARY" } else { &name };
+            let mut row = vec![
+                text(schema.original()),
+                text(table.name.original()),
+                text(name),
+                Datum::Int(usage.query_total as i64),
+                Datum::Int(usage.kv_req_total as i64),
+                Datum::Int(usage.row_access_total as i64),
+            ];
+            row.extend(usage.percentage_access.into_iter().map(|value| Datum::Int(value as i64)));
+            row.push(if usage.last_used_at == never_used {
+                Datum::Null
+            } else {
+                let core = tidb_datatype::from_go_time(usage.last_used_at.with_timezone(&chrono::Local));
+                Datum::new_time(
+                    tidb_datatype::Time::new(core, tidb_datatype::TimeType::Timestamp, 0)
+                        .expect("fsp 0 is valid for TIDB_INDEX_USAGE timestamps"),
+                )
+            });
+            rows.push(row);
         }
     }
-    rows
+    Ok(rows)
 }
 
 /// The tables [`table_rows`] answers, which a scan retrieves itself.
@@ -350,59 +338,90 @@ pub fn serves_table(name: &str) -> bool {
     SERVED_TABLES.iter().any(|table| name.go_lower_eq(table))
 }
 
-/// The rows of one `information_schema` table, computed from `catalog` and
-/// filtered by what `visibility` may see; `None` for a table this module
-/// does not answer.
+/// Go `e.extractor.(*plannercore.InfoSchema…Extractor)`: the scan's
+/// extractor, or the one of `table` that names nothing for a reader without a
+/// plan.
 ///
 /// # Errors
-/// `TIFLASH_REPLICA`'s, when the stores cannot be read.
+/// `table` lists no schema objects.
+pub(crate) fn info_schema_extractor<'a>(
+    extractor: Option<&'a MemTableExtractor>,
+    table: &str,
+) -> Result<Cow<'a, InfoSchemaBaseExtractor>, DriverError> {
+    if let Some(MemTableExtractor::InfoSchema(ex)) = extractor {
+        return Ok(Cow::Borrowed(ex));
+    }
+    match MemTableExtractor::for_table(INFORMATION_SCHEMA, table) {
+        Some(MemTableExtractor::InfoSchema(ex)) => Ok(Cow::Owned(*ex)),
+        _ => Err(DriverError::unsupported(format!("wrong extractor type of {table}"))),
+    }
+}
+
+/// The rows of the `information_schema` table `read` scans, computed from
+/// `catalog` and filtered by what `visibility` may see; `None` for a table
+/// this module does not answer.
+///
+/// # Errors
+/// The store's, reading the tables' metadata, and `TIFLASH_REPLICA`'s, when
+/// the stores cannot be read.
 pub fn table_rows(
-    name: &str,
+    read: &crate::mem_table_retrieval::MemTableRead,
     catalog: &SessionExtendedInfoSchema,
     visibility: &SchemaVisibility,
+    table_storage_stats: Option<&dyn TableStorageStatsProvider>,
     ctx: &crate::StmtContext,
-) -> Result<Option<Vec<Vec<Datum>>>, crate::DriverError> {
+) -> Result<Option<Vec<Vec<Datum>>>, DriverError> {
+    let name = read.table_name.as_str();
+    if matches!(&read.extractor, Some(MemTableExtractor::InfoSchema(ex)) if ex.skip_request) {
+        return Ok(Some(Vec::new()));
+    }
+    let ex = || info_schema_extractor(read.extractor.as_ref(), name);
+    let sizes = TableSizeReader {
+        stats_handle: ctx.stats_handle(),
+        provider: table_storage_stats,
+        need_col_length: read.table_size_stats_need_col_length(),
+    };
     if name.go_lower_eq("SCHEMATA") {
-        return Ok(Some(schemata_rows(catalog, visibility)));
+        return Ok(Some(set_data_from_schemata(catalog, visibility, &*ex()?)));
     }
     if name.go_lower_eq("SCHEMATA_EXTENSIONS") {
-        return Ok(Some(schemata_extensions_rows(catalog, visibility)));
+        return Ok(Some(set_data_from_schemata_extensions(catalog, visibility, &*ex()?)));
     }
     if name.go_lower_eq("TABLES") {
-        return Ok(Some(tables_rows(catalog, visibility, ctx)));
+        return set_data_from_tables(catalog, visibility, &*ex()?, &read.columns, &sizes, ctx).map(Some);
     }
     if name.go_lower_eq("PARTITIONS") {
-        return Ok(Some(partitions_rows(catalog, visibility)));
+        return set_data_from_partitions(catalog, visibility, &*ex()?, &sizes).map(Some);
     }
     if name.go_lower_eq("VIEWS") {
-        return Ok(Some(views_rows(catalog, visibility)));
+        return set_data_from_views(catalog, visibility, &*ex()?).map(Some);
     }
     if name.go_lower_eq("COLUMNS") {
-        return Ok(Some(columns_rows(catalog, visibility, ctx)));
+        return set_data_for_columns(catalog, visibility, &*ex()?, ctx).map(Some);
     }
     if name.go_lower_eq("KEY_COLUMN_USAGE") {
-        return Ok(Some(key_column_usage_rows(catalog, visibility)));
+        return set_data_from_key_column_usage(catalog, visibility, &*ex()?).map(Some);
     }
     if name.go_lower_eq("STATISTICS") {
-        return Ok(Some(statistics_rows(catalog, visibility)));
+        return set_data_for_statistics(catalog, visibility, &*ex()?).map(Some);
     }
     if name.go_lower_eq("TABLE_CONSTRAINTS") {
-        return Ok(Some(table_constraints_rows(catalog, visibility)));
+        return set_data_from_table_constraints(catalog, visibility, &*ex()?).map(Some);
     }
     if name.go_lower_eq("CHECK_CONSTRAINTS") {
-        return Ok(Some(check_constraints_rows(catalog, visibility, false)));
+        return set_data_from_check_constraints(catalog, visibility, &*ex()?, false).map(Some);
     }
     if name.go_lower_eq("TIDB_CHECK_CONSTRAINTS") {
-        return Ok(Some(check_constraints_rows(catalog, visibility, true)));
+        return set_data_from_check_constraints(catalog, visibility, &*ex()?, true).map(Some);
     }
     if name.go_lower_eq("KEYWORDS") {
         return Ok(Some(keywords_rows()));
     }
     if name.go_lower_eq("TIFLASH_REPLICA") {
-        return tiflash_replica_rows(catalog, visibility).map(Some);
+        return data_for_table_tiflash_replica(catalog, visibility).map(Some);
     }
     if name.go_lower_eq("REFERENTIAL_CONSTRAINTS") {
-        return Ok(Some(referential_constraints_rows(catalog, visibility)));
+        return set_data_from_refer_const(catalog, visibility, &*ex()?).map(Some);
     }
     if name.go_lower_eq("CHARACTER_SETS") {
         return Ok(Some(character_sets_rows()));
@@ -420,7 +439,7 @@ pub fn table_rows(
         return Ok(Some(events_rows()));
     }
     if name.go_lower_eq("TIDB_INDEXES") {
-        return Ok(Some(tidb_indexes_rows(catalog, visibility)));
+        return set_data_from_indexes(catalog, visibility, &*ex()?).map(Some);
     }
     if name.go_lower_eq("METRICS_TABLES") {
         return Ok(Some(metrics_tables_rows()));
@@ -432,7 +451,7 @@ pub fn table_rows(
         return Ok(Some(plugins_rows()));
     }
     if name.go_lower_eq("SEQUENCES") {
-        return Ok(Some(sequences_rows(catalog, visibility)));
+        return set_data_from_sequences(catalog, visibility, &*ex()?).map(Some);
     }
     if name.go_lower_eq("RESOURCE_GROUPS") {
         return Ok(Some(resource_groups_rows(catalog)));
@@ -449,13 +468,13 @@ pub fn table_rows(
         ));
     }
     if name.go_lower_eq("TIDB_MVIEWS") {
-        return Ok(Some(tidb_mviews_rows(catalog, visibility, &ctx.session_zone())));
+        return set_data_from_tidb_mviews(catalog, visibility, &*ex()?, &ctx.session_zone()).map(Some);
     }
     if name.go_lower_eq("TIDB_MLOGS") {
-        return Ok(Some(tidb_mlogs_rows(catalog, visibility)));
+        return set_data_from_tidb_mlogs(catalog, visibility, &*ex()?).map(Some);
     }
     if name.go_lower_eq("TIDB_TABLE_MVIEW_DEPENDENCIES") {
-        return Ok(Some(tidb_table_mview_dependencies_rows(catalog, visibility)));
+        return set_data_from_tidb_table_mview_dependencies(catalog, visibility, &*ex()?).map(Some);
     }
     if name.go_lower_eq("SCHEMA_PRIVILEGES")
         || name.go_lower_eq("TABLE_PRIVILEGES")
@@ -467,7 +486,6 @@ pub fn table_rows(
     }
     Ok(None)
 }
-
 /// Go `memtableRetriever.dataForTableTiFlashReplica`: one row per table with
 /// a TiFlash replica. PROGRESS is read from the stores through the progress
 /// cache; once a read exceeds `cse.columnar-collect-timeout`, this table and
@@ -475,43 +493,36 @@ pub fn table_rows(
 ///
 /// # Errors
 /// The stores of a schema with TiFlash replicas cannot be read from PD.
-pub(crate) fn tiflash_replica_rows(
+pub(crate) fn data_for_table_tiflash_replica(
     catalog: &SessionExtendedInfoSchema,
     visibility: &SchemaVisibility,
-) -> Result<Vec<Vec<Datum>>, crate::DriverError> {
+) -> Result<Vec<Vec<Datum>>, DriverError> {
     use tidb_domain_infosync::tiflash_manager;
     let log_table = |table_id: i64| tidb_log::Field::new("tableID", tidb_log::Value::I64(table_id));
+    let listed = catalog.list_tables_with_special_attribute(|table| table.tiflash_replica.is_some());
     let mut rows = Vec::new();
-    let mut stores = None;
+    if listed.iter().all(|(_, tables)| tables.is_empty()) {
+        return Ok(rows);
+    }
+    let (tiflash_stores, mut tikv_stores) = tiflash_manager::get_tiflash_progress_stores().map_err(DriverError::unsupported)?;
+    if !tidb_config::config_tree::config::get_global_config().cse.is_columnar_store_enabled() {
+        tikv_stores = Vec::new();
+    }
+    let (tiflash_stores, tikv_stores) = (std::sync::Arc::new(tiflash_stores), std::sync::Arc::new(tikv_stores));
     let mut circuit_breaker_triggered = false;
-    for (schema, table_name) in visible_tables(catalog, &SchemaVisibility::unrestricted(), ANY_PRIV) {
-        let Some(TableEntry::Kv(table)) = catalog.table_in(&schema, &table_name) else {
-            continue;
-        };
-        let Some(replica) = table.tiflash_replica() else {
-            continue;
-        };
-        let (tiflash_stores, tikv_stores) = match &stores {
-            Some(stores) => stores,
-            None => {
-                let (tiflash_stores, mut tikv_stores) =
-                    tiflash_manager::get_tiflash_progress_stores().map_err(crate::DriverError::unsupported)?;
-                if !tidb_config::config_tree::config::get_global_config().cse.is_columnar_store_enabled() {
-                    tikv_stores = Vec::new();
-                }
-                &*stores.insert((std::sync::Arc::new(tiflash_stores), std::sync::Arc::new(tikv_stores)))
-            }
-        };
-        if !visibility.allows(&schema, &table_name, ANY_PRIV) {
+    for (schema, table) in listed.iter().flat_map(|(schema, tables)| tables.iter().map(move |table| (schema, table))) {
+        let table = table.read();
+        if !visibility.allows(schema.lowercase(), table.name.lowercase(), ANY_PRIV) {
             continue;
         }
+        let Some(replica) = &table.tiflash_replica else { continue };
+        let replica = replica.read();
         // The physical tables: the partitions, or the table itself.
         let partitions = table
-            .read_meta()
             .get_partition_info()
             .map(|pi| pi.read().definitions.map_visible(|definition| definition.id))
             .filter(|ids| !ids.is_empty());
-        let physical_ids = partitions.unwrap_or_else(|| vec![table.table_id()]);
+        let physical_ids = partitions.unwrap_or_else(|| vec![table.id]);
         let mut progress = 0.0;
         for physical_id in &physical_ids {
             if circuit_breaker_triggered {
@@ -520,8 +531,8 @@ pub(crate) fn tiflash_replica_rows(
             match tiflash_manager::must_get_tiflash_progress_with_circuit_breaker(
                 *physical_id,
                 replica.count,
-                tiflash_stores,
-                tikv_stores,
+                &tiflash_stores,
+                &tikv_stores,
             ) {
                 Ok((physical_progress, triggered)) => {
                     progress += physical_progress;
@@ -530,7 +541,7 @@ pub(crate) fn tiflash_replica_rows(
                 Err(error) => tidb_logutil::bg_logger().error(
                     "dataForTableTiFlashReplica error",
                     &[
-                        log_table(table.table_id()),
+                        log_table(table.id),
                         tidb_log::Field::new("partitionID", tidb_log::Value::I64(*physical_id)),
                         tidb_log::Field::new("error", tidb_log::Value::Str(error)),
                     ],
@@ -540,102 +551,93 @@ pub(crate) fn tiflash_replica_rows(
         if circuit_breaker_triggered {
             tidb_logutil::bg_logger().info(
                 "dataForTableTiFlashReplica circuit breaker triggered",
-                &[log_table(table.table_id())],
+                &[log_table(table.id)],
             );
             progress = f64::from(replica.available);
         } else {
             progress /= physical_ids.len() as f64;
         }
-        let progress = tidb_datatype::truncate(progress, 2);
         rows.push(vec![
-            text(&schema),
-            text(&table_name),
-            Datum::Int(table.table_id()),
+            text(schema.original()),
+            text(table.name.original()),
+            Datum::Int(table.id),
             Datum::Int(replica.count as i64),
-            text(
-                &replica
-                    .location_labels
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ),
+            text(&replica.location_labels.iter().cloned().collect::<Vec<_>>().join(",")),
             Datum::Int(i64::from(replica.available)),
-            Datum::Real(progress),
+            Datum::Real(tidb_datatype::truncate(progress, 2)),
         ]);
     }
     Ok(rows)
 }
 
-/// One row per column of every `PRIMARY KEY` or `UNIQUE` index.
+/// Go `memtableRetriever.setDataFromKeyColumnUsage`.
+fn set_data_from_key_column_usage(
+    catalog: &SessionExtendedInfoSchema,
+    visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
+) -> Result<Vec<Vec<Datum>>, DriverError> {
+    let mut rows = Vec::new();
+    for (schema, table) in list_visible_tables(catalog, visibility, ex, ANY_PRIV)? {
+        if ex.has_constraint_schema(schema.lowercase()) {
+            key_column_usage_in_table(schema.original(), &table.read(), ex, &mut rows);
+        }
+    }
+    Ok(rows)
+}
+
 /// Go `keyColumnUsageInTable`: the integer handle (`POSITION_IN_UNIQUE_
 /// CONSTRAINT` 1), then every PRIMARY or UNIQUE index's visible key parts
 /// (`NULL` position, the primary named `PRIMARY`), then each foreign key's
 /// columns with their referenced column.
-fn key_column_usage_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility) -> Vec<Vec<Datum>> {
-    let mut rows = Vec::new();
-    for (schema, table_name) in visible_tables(catalog, visibility, ANY_PRIV) {
-        let Some(TableEntry::Kv(table)) = catalog.table_in(&schema, &table_name) else {
+fn key_column_usage_in_table(schema: &str, table: &TableInfo, ex: &InfoSchemaBaseExtractor, rows: &mut Vec<Vec<Datum>>) {
+    let table_name = table.name.original();
+    if table.pk_is_handle && ex.has_primary_key() {
+        if let Some(column) = table.get_pk_col_info() {
+            rows.push(key_column_usage_row(schema, table_name, "PRIMARY", column.read().name.original(), 1, Datum::Int(1), None));
+        }
+    }
+    let columns = name_to_col(table);
+    for index in table.indices.iter_deref() {
+        let index = index.read();
+        let (name, filter_name) = if index.primary {
+            ("PRIMARY", "primary")
+        } else if index.unique {
+            (index.name.original(), index.name.lowercase())
+        } else {
             continue;
         };
-        if let Some(offset) = table.pk_handle_offset() {
-            rows.push(key_column_usage_row(
-                &schema,
-                &table_name,
-                "PRIMARY",
-                &table.columns()[offset].read().name.original(),
-                1,
-                Datum::Int(1),
-                None,
-            ));
+        if !ex.has_constraint(filter_name) {
+            continue;
         }
-        for index in table.indexes() {
-            let constraint_name = if index.read().primary {
-                "PRIMARY".to_owned()
-            } else if index.read().unique {
-                index.read().name.original().to_owned()
-            } else {
-                continue;
-            };
-            for (position, offset) in index.column_offsets.iter().enumerate() {
-                if table.is_hidden(*offset) {
-                    continue;
-                }
-                rows.push(key_column_usage_row(
-                    &schema,
-                    &table_name,
-                    &constraint_name,
-                    table.columns()[*offset].read().name.original(),
-                    (position + 1) as i64,
-                    Datum::Null,
-                    None,
-                ));
-            }
-        }
-for foreign_key in table.read_meta().foreign_keys.iter_deref() {
-    let foreign_key = foreign_key.read();
-            if foreign_key.state != tidb_model::SchemaState::PUBLIC {
-                continue;
-            }
-            let ref_cols = foreign_key.ref_cols.snapshot();
-            for (position, column_name) in foreign_key.cols.snapshot().iter().enumerate() {
-                rows.push(key_column_usage_row(
-                    &schema,
-                    &table_name,
-                    foreign_key.name.original(),
-                    column_name.original(),
-                    (position + 1) as i64,
-                    Datum::Int(1),
-                    Some((
-                        foreign_key.ref_schema.original(),
-                        foreign_key.ref_table.original(),
-                        ref_cols.get(position).map_or("", |name| name.original()),
-                    )),
-                ));
+        for (key, position) in index.columns.iter_deref().zip(1..) {
+            let column = columns[key.read().name.lowercase()].read();
+            if !column.hidden {
+                rows.push(key_column_usage_row(schema, table_name, name, column.name.original(), position, Datum::Null, None));
             }
         }
     }
-    rows
+    for foreign_key in table.foreign_keys.iter_deref() {
+        let foreign_key = foreign_key.read();
+        if !ex.has_constraint(foreign_key.name.lowercase()) {
+            continue;
+        }
+        let ref_cols = foreign_key.ref_cols.snapshot();
+        for (offset, column) in foreign_key.cols.snapshot().iter().enumerate() {
+            rows.push(key_column_usage_row(
+                schema,
+                table_name,
+                foreign_key.name.original(),
+                columns[column.lowercase()].read().name.original(),
+                offset as i64 + 1,
+                Datum::Int(1),
+                Some((
+                    foreign_key.ref_schema.original(),
+                    foreign_key.ref_table.original(),
+                    ref_cols.get(offset).map_or("", |name| name.original()),
+                )),
+            ));
+        }
+    }
 }
 
 /// One `KEY_COLUMN_USAGE` row; `reference` is a foreign key's referenced
@@ -669,72 +671,70 @@ fn key_column_usage_row(
     ]
 }
 
+/// Go `memtableRetriever.setDataForStatistics`.
+fn set_data_for_statistics(
+    catalog: &SessionExtendedInfoSchema,
+    visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
+) -> Result<Vec<Vec<Datum>>, DriverError> {
+    let mut rows = Vec::new();
+    for (schema, table) in list_visible_tables(catalog, visibility, ex, ANY_PRIV)? {
+        set_data_for_statistics_in_table(schema.original(), &table.read(), ex, &mut rows);
+    }
+    Ok(rows)
+}
+
 /// Go `setDataForStatisticsInTable`: the integer handle as `PRIMARY`, then
-/// one row per key part of every index. An expression key part reads
+/// one row per key part of every public index. An expression key part reads
 /// `COLUMN_NAME` `NULL` beside its expression, and a prefix part reports its
 /// length in `SUB_PART`.
-fn statistics_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility) -> Vec<Vec<Datum>> {
-    let mut rows = Vec::new();
-    for (schema, table_name) in visible_tables(catalog, visibility, ANY_PRIV) {
-        let Some(TableEntry::Kv(table)) = catalog.table_in(&schema, &table_name) else {
-            continue;
-        };
-        if let Some(offset) = table.pk_handle_offset() {
+fn set_data_for_statistics_in_table(schema: &str, table: &TableInfo, ex: &InfoSchemaBaseExtractor, rows: &mut Vec<Vec<Datum>>) {
+    let table_name = table.name.original();
+    if table.pk_is_handle && ex.has_primary_key() {
+        if let Some(column) = table.get_pk_col_info() {
             rows.push(statistics_row(
-                &schema,
-                &table_name,
-                StatisticsIndex {
-                    name: "PRIMARY",
-                    unique: true,
-                    comment: "",
-                    visible: true,
-                },
+                schema,
+                table_name,
+                StatisticsIndex { name: "PRIMARY", unique: true, comment: "", visible: true },
                 StatisticsKeyPart {
                     sequence: 1,
-                    column_name: &table.columns()[offset].read().name.original(),
+                    column_name: text(column.read().name.original()),
                     sub_part: Datum::Null,
                     nullable: false,
                     expression: Datum::Null,
                 },
             ));
         }
-        for index in table.indexes() {
-            for (position, offset) in index.column_offsets.iter().enumerate() {
-                let column = &table.columns()[*offset];
-                let nullable =
-                    column.read().field_type.flags() & tidb_datatype::FieldTypeFlags::NOT_NULL == 0;
-                let (column_name, expression) = match &column.generated {
-                    Some(generated) if table.is_hidden(*offset) => {
-                        ("NULL".to_owned(), text(&generated.expr_text))
-                    }
-                    _ => (column.read().name.original().to_owned(), Datum::Null),
-                };
-                let prefix = index.prefix_length(position);
-                rows.push(statistics_row(
-                    &schema,
-                    &table_name,
-                    StatisticsIndex {
-                        name: index.read().name.original(),
-                        unique: index.read().unique,
-                        comment: &index.read().comment,
-                        visible: (!index.read().invisible),
-                    },
-                    StatisticsKeyPart {
-                        sequence: position + 1,
-                        column_name: &column_name,
-                        sub_part: if prefix == UNSPECIFIED_LENGTH {
-                            Datum::Null
-                        } else {
-                            Datum::Int(prefix)
-                        },
-                        nullable,
-                        expression,
-                    },
-                ));
-            }
+    }
+    let columns = name_to_col(table);
+    for index in table.indices.iter_deref() {
+        let index = index.read();
+        if index.state != SchemaState::PUBLIC || !ex.has_index(index.name.lowercase()) {
+            continue;
+        }
+        for (key, sequence) in index.columns.iter_deref().zip(1..) {
+            let key = key.read();
+            let column = columns[key.name.lowercase()].read();
+            let (column_name, expression) = key_part_cells(&column);
+            rows.push(statistics_row(
+                schema,
+                table_name,
+                StatisticsIndex {
+                    name: index.name.original(),
+                    unique: index.unique,
+                    comment: &index.comment,
+                    visible: !index.invisible,
+                },
+                StatisticsKeyPart {
+                    sequence,
+                    column_name,
+                    sub_part: sub_part(key.length),
+                    nullable: !column.field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL),
+                    expression,
+                },
+            ));
         }
     }
-    rows
 }
 
 struct StatisticsIndex<'a> {
@@ -744,9 +744,9 @@ struct StatisticsIndex<'a> {
     visible: bool,
 }
 
-struct StatisticsKeyPart<'a> {
-    sequence: usize,
-    column_name: &'a str,
+struct StatisticsKeyPart {
+    sequence: i64,
+    column_name: Datum,
     sub_part: Datum,
     nullable: bool,
     expression: Datum,
@@ -757,7 +757,7 @@ fn statistics_row(
     schema: &str,
     table_name: &str,
     index: StatisticsIndex<'_>,
-    part: StatisticsKeyPart<'_>,
+    part: StatisticsKeyPart,
 ) -> Vec<Datum> {
     vec![
         text(CATALOG),
@@ -768,8 +768,8 @@ fn statistics_row(
         text(if index.unique { "0" } else { "1" }),
         text(schema),
         text(index.name),
-        Datum::Int(part.sequence as i64),
-        text(part.column_name),
+        Datum::Int(part.sequence),
+        part.column_name,
         text("A"),
         // Go reports no cardinality estimate here.
         Datum::Int(0),
@@ -784,86 +784,82 @@ fn statistics_row(
     ]
 }
 
-/// Go `setDataFromTableConstraints`.
-fn table_constraints_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility) -> Vec<Vec<Datum>> {
-    let mut rows = Vec::new();
-    for (schema, table_name) in visible_tables(catalog, visibility, PrivMask::Table) {
-        let Some(TableEntry::Kv(table)) = catalog.table_in(&schema, &table_name) else {
-            continue;
-        };
-        if table.pk_handle_offset().is_some() {
-            rows.push(table_constraint_row(
-                &schema,
-                &table_name,
-                "PRIMARY",
-                "PRIMARY KEY",
-            ));
-        }
-        for index in table.indexes() {
-            if !index.read().unique {
-                continue;
-            }
-            let constraint_type = if index.read().primary {
-                "PRIMARY KEY"
-            } else {
-                "UNIQUE"
-            };
-            rows.push(table_constraint_row(
-                &schema,
-                &table_name,
-                index.read().name.original(),
-                constraint_type,
-            ));
-        }
-for foreign_key in table.read_meta().foreign_keys.iter_deref() {
-    let foreign_key = foreign_key.read();
-            if foreign_key.state != tidb_model::SchemaState::PUBLIC {
-                continue;
-            }
-            rows.push(table_constraint_row(
-                &schema,
-                &table_name,
-                foreign_key.name.original(),
-                "FOREIGN KEY",
-            ));
-        }
-        for constraint in table.constraints() {
-            // CHECK_CONSTRAINTS reports only public constraints.
-            if constraint.state != tidb_model::SchemaState::PUBLIC {
-                continue;
-            }
-            rows.push(table_constraint_row(
-                &schema,
-                &table_name,
-                constraint.name.original(),
-                "CHECK",
-            ));
-        }
-    }
-    rows
-}
-
-fn referential_constraints_rows(
+/// Go `memtableRetriever.setDataFromTableConstraints`.
+fn set_data_from_table_constraints(
     catalog: &SessionExtendedInfoSchema,
     visibility: &SchemaVisibility,
-) -> Vec<Vec<Datum>> {
+    ex: &InfoSchemaBaseExtractor,
+) -> Result<Vec<Vec<Datum>>, DriverError> {
     let mut rows = Vec::new();
-    for (schema, table_name) in visible_tables(catalog, visibility, ANY_PRIV) {
-        let Some(TableEntry::Kv(table)) = catalog.table_in(&schema, &table_name) else {
+    for (schema, table) in list_visible_tables(catalog, visibility, ex, PrivMask::Table)? {
+        if !ex.has_constraint_schema(schema.lowercase()) {
             continue;
+        }
+        let table = table.read();
+        let mut push = |name: &str, constraint_type: &str| {
+            rows.push(vec![
+                text(CATALOG),
+                text(schema.original()),
+                text(name),
+                text(schema.original()),
+                text(table.name.original()),
+                text(constraint_type),
+            ]);
         };
-for foreign_key in table.read_meta().foreign_keys.iter_deref() {
-    let foreign_key = foreign_key.read();
-            if foreign_key.state != tidb_model::SchemaState::PUBLIC {
+        if table.pk_is_handle && ex.has_primary_key() {
+            push("PRIMARY", "PRIMARY KEY");
+        }
+        for index in table.indices.iter_deref() {
+            let index = index.read();
+            if index.primary {
+                if ex.has_primary_key() {
+                    push("PRIMARY", "PRIMARY KEY");
+                }
+            } else if index.unique && ex.has_constraint(index.name.lowercase()) {
+                push(index.name.original(), "UNIQUE");
+            }
+        }
+        for foreign_key in table.foreign_keys.iter_deref() {
+            let foreign_key = foreign_key.read();
+            if ex.has_constraint(foreign_key.name.lowercase()) {
+                push(foreign_key.name.original(), "FOREIGN KEY");
+            }
+        }
+        for constraint in table.constraints.iter_deref() {
+            let constraint = constraint.read();
+            // CHECK_CONSTRAINTS reports only public constraints.
+            if constraint.state == SchemaState::PUBLIC && ex.has_constraint(constraint.name.lowercase()) {
+                push(constraint.name.original(), "CHECK");
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// Go `memtableRetriever.setDataFromReferConst`.
+fn set_data_from_refer_const(
+    catalog: &SessionExtendedInfoSchema,
+    visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
+) -> Result<Vec<Vec<Datum>>, DriverError> {
+    let mut rows = Vec::new();
+    for (schema, table) in list_visible_tables(catalog, visibility, ex, ANY_PRIV)? {
+        let table = table.read();
+        if !table.is_base_table() {
+            continue;
+        }
+        for foreign_key in table.foreign_keys.iter_deref() {
+            let foreign_key = foreign_key.read();
+            if !ex.has_constraint(foreign_key.name.lowercase()) {
                 continue;
             }
             let ref_schema = match foreign_key.ref_schema.original() {
-                "" => schema.as_str(),
+                "" => schema.original(),
                 ref_schema => ref_schema,
             };
             rows.push(vec![
                 text(CATALOG),
-                text(&schema),
+                text(schema.original()),
                 text(foreign_key.name.original()),
                 text(CATALOG),
                 text(ref_schema),
@@ -871,12 +867,12 @@ for foreign_key in table.read_meta().foreign_keys.iter_deref() {
                 text("NONE"),
                 text(referential_rule(foreign_key.on_update)),
                 text(referential_rule(foreign_key.on_delete)),
-                text(&table_name),
+                text(table.name.original()),
                 text(foreign_key.ref_table.original()),
             ]);
         }
     }
-    rows
+    Ok(rows)
 }
 
 /// Go `setDataFromReferConst`'s update/delete rule: `NO ACTION` unless the
@@ -889,39 +885,38 @@ fn referential_rule(action: i64) -> &'static str {
     }
 }
 
-/// One `TABLE_CONSTRAINTS` row.
-/// Go `setDataFromCheckConstraints` / `setDataFromTiDBCheckConstraints`
-/// (`infoschema_reader.go:937`/`:982`): each PUBLIC check constraint of a
-/// table the session holds any table privilege on, its clause parenthesized; the TiDB form
-/// adds the table's name and id.
-fn check_constraints_rows(
+/// Go `setDataFromCheckConstraints` and `setDataFromTiDBCheckConstraints`:
+/// each PUBLIC check constraint of a table the session holds any table
+/// privilege on, its clause parenthesized; the TiDB form adds the table's
+/// name and ID.
+fn set_data_from_check_constraints(
     catalog: &SessionExtendedInfoSchema,
     visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
     tidb_form: bool,
-) -> Vec<Vec<Datum>> {
+) -> Result<Vec<Vec<Datum>>, DriverError> {
     let mut rows = Vec::new();
-    for (schema, table_name) in visible_tables(catalog, visibility, PrivMask::Table) {
-        let Some(TableEntry::Kv(table)) = catalog.table_in(&schema, &table_name) else {
-            continue;
-        };
-        for constraint in table.constraints() {
-            if constraint.state != tidb_model::SchemaState::PUBLIC {
+    for (schema, table) in list_visible_tables(catalog, visibility, ex, PrivMask::Table)? {
+        let table = table.read();
+        for constraint in table.constraints.iter_deref() {
+            let constraint = constraint.read();
+            if constraint.state != SchemaState::PUBLIC || !ex.has_constraint(constraint.name.lowercase()) {
                 continue;
             }
             let mut row = vec![
                 text(CATALOG),
-                text(&schema),
+                text(schema.original()),
                 text(constraint.name.original()),
                 text(&format!("({})", constraint.expr_string)),
             ];
             if tidb_form {
-                row.push(text(&table_name));
-                row.push(Datum::Int(table.table_id()));
+                row.push(text(table.name.original()));
+                row.push(Datum::Int(table.id));
             }
             rows.push(row);
         }
     }
-    rows
+    Ok(rows)
 }
 
 /// Go `setDataFromKeywords` (`infoschema_reader.go:4055`): `parser.Keywords`
@@ -933,376 +928,215 @@ fn keywords_rows() -> Vec<Vec<Datum>> {
         .collect()
 }
 
-fn table_constraint_row(
-    schema: &str,
-    table_name: &str,
-    constraint_name: &str,
-    constraint_type: &str,
-) -> Vec<Datum> {
-    vec![
-        text(CATALOG),
-        text(schema),
-        text(constraint_name),
-        text(schema),
-        text(table_name),
-        text(constraint_type),
-    ]
-}
-
-/// Every schema, including the virtual one.
+/// The schemas `ex` lists that `SCHEMATA` and `SCHEMATA_EXTENSIONS` show.
 ///
-/// The filter here is Go's `setDataFromSchemata`
-/// (`infoschema_reader.go` around line 439):
-/// `RequestVerification(schema, "", "", AllPrivMask)` -- a GLOBAL or
-/// `mysql.db` privilege, NOT the wider `DBIsVisible` that `SHOW DATABASES`
+/// Go asks for `RequestVerification(schema, "", "", AllPrivMask)` -- a GLOBAL
+/// or `mysql.db` privilege, NOT the wider `DBIsVisible` that `SHOW DATABASES`
 /// uses. The two answers really do differ and the difference is measured: an
 /// account holding only `GRANT SELECT(a) ON d1.t` (or only
 /// `GRANT SELECT ON d1.t`) sees `d1` in `SHOW DATABASES` and does NOT see it
 /// here.
-fn schemata_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility) -> Vec<Vec<Datum>> {
-    // go seeds metrics_schema/performance_schema/sys at bootstrap; the
-    // catalog here doesn't carry them as objects, so synthesize their rows
-    // (the utf8mb4/utf8mb4_bin defaults go's bootstrap settles).
-    let synthesized: Vec<Vec<Datum>> = [
-        ("METRICS_SCHEMA", "utf8mb4"),
-        ("PERFORMANCE_SCHEMA", "utf8mb4"),
-        ("sys", "utf8mb4"),
-    ]
-    .iter()
-    .filter(|(display, _)| visibility.allows(display, "", ANY_PRIV))
-    .map(|(display, charset)| {
-        vec![
-            text(CATALOG),
-            text(display),
-            text(charset),
-            text("utf8mb4_bin"),
-            Datum::Null,
-            Datum::Null,
-        ]
-    })
-    .collect();
-    catalog
-        .database_names()
-        .into_iter()
-        .filter(|name| visibility.allows(name, "", ANY_PRIV))
-        .filter(|name| {
-            !matches!(
-                name.go_to_lower().as_str(),
-                "metrics_schema" | "performance_schema" | "sys"
-            )
-        })
-        .map(|name| {
-            // Go reads `DBInfo.Charset`/`Collate`, which `CREATE DATABASE`
-            // settles and `ALTER DATABASE ... CHARACTER SET` moves; reporting
-            // the server default here made that ALTER invisible.
-            let charset = catalog
-                .database_definition(&name)
-                .map_or_else(crate::TableCharset::default, |(_, charset)| charset);
+fn list_visible_schemas(
+    catalog: &SessionExtendedInfoSchema,
+    visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
+) -> Vec<GoShared<tidb_model::db::DBInfo>> {
+    ex.list_schemas(catalog)
+        .iter()
+        .filter(|schema| visibility.allows(schema.lowercase(), "", ANY_PRIV))
+        .filter_map(|schema| catalog.schema_by_name(schema.lowercase()))
+        .collect()
+}
+
+/// `value`, or `default` when nothing is stored.
+fn or_default<'a>(value: &'a str, default: &'a str) -> &'a str {
+    if value.is_empty() {
+        default
+    } else {
+        value
+    }
+}
+
+/// Go `memtableRetriever.setDataFromSchemata`.
+fn set_data_from_schemata(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility, ex: &InfoSchemaBaseExtractor) -> Vec<Vec<Datum>> {
+    list_visible_schemas(catalog, visibility, ex)
+        .iter()
+        .map(|schema| {
+            let schema = schema.read();
             vec![
                 text(CATALOG),
-                text(&name),
-                text(charset.charset.name()),
-                text(charset.collation.name()),
-                // Go reports SQL_PATH as NULL, and the placement policy's
-                // name when the schema has one.
+                text(schema.name.original()),
+                text(or_default(&schema.charset, CHARSET)),
+                text(or_default(&schema.collate, COLLATION)),
                 Datum::Null,
-                catalog
-                    .database_placement_policy(&name)
-                    .map_or(Datum::Null, |reference| text(reference.name.original())),
+                schema.placement_policy_ref.as_ref().map_or(Datum::Null, |policy| text(policy.read().name.original())),
             ]
         })
-        .chain(synthesized)
         .collect()
 }
 
 /// Go `setDataFromSchemataExtensions` (bf712cf67f6): each visible schema's
 /// options, `READ ONLY=1` for a read-only one.
-fn schemata_extensions_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility) -> Vec<Vec<Datum>> {
-    const READ_ONLY: &str = "READ ONLY=1";
-    let synthesized = ["METRICS_SCHEMA", "PERFORMANCE_SCHEMA", "sys"]
-        .into_iter()
-        .filter(|display| visibility.allows(display, "", ANY_PRIV))
-        .map(|display| vec![text(CATALOG), text(display), text("")]);
-    let mut rows: Vec<(String, Vec<Datum>)> = catalog
-        .database_names()
-        .into_iter()
-        .filter(|name| visibility.allows(name, "", ANY_PRIV))
-        .filter(|name| !matches!(name.go_to_lower().as_str(), "metrics_schema" | "performance_schema" | "sys"))
-        .map(|name| {
-            let read_only = catalog.schema_by_name(&name).is_some_and(|database| database.read().read_only);
-            (name.go_to_lower(), vec![text(CATALOG), text(&name), text(if read_only { READ_ONLY } else { "" })])
-        })
-        .chain(synthesized.map(|row| {
-            let key = match &row[1] {
-                Datum::Bytes(name) => String::from_utf8_lossy(name).go_to_lower(),
-                _ => String::new(),
-            };
-            (key, row)
-        }))
-        .collect();
-    // Go `InfoSchemaSchemataExtractor.ListSchemas`: schemas in name order.
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
-    rows.into_iter().map(|(_, row)| row).collect()
-}
-
-/// One row per table, in schema then table order.
-/// Go `setDataFromPartitions` (`executor/infoschema_reader.go`).
-///
-/// EVERY visible table produces at least one row. An unpartitioned one gets a
-/// single row whose partition columns are all NULL -- not zero rows -- so a
-/// client joining against this table still sees it. Reporting nothing for
-/// unpartitioned tables would make them look absent rather than unpartitioned.
-fn partitions_rows(
+fn set_data_from_schemata_extensions(
     catalog: &SessionExtendedInfoSchema,
     visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
 ) -> Vec<Vec<Datum>> {
-    // Go `types.FromGoTime(table.GetUpdateTime())`: CREATE_TIME is in the
-    // server's zone here, not in the session's as in TABLES.
+    const READ_ONLY: &str = "READ ONLY=1";
+    list_visible_schemas(catalog, visibility, ex)
+        .iter()
+        .map(|schema| {
+            let schema = schema.read();
+            vec![text(CATALOG), text(schema.name.original()), text(if schema.read_only { READ_ONLY } else { "" })]
+        })
+        .collect()
+}
+
+/// Go `memtableRetriever.setDataFromPartitions`.
+///
+/// EVERY listed table produces at least one row. An unpartitioned one gets a
+/// single row whose partition columns are all NULL -- not zero rows -- so a
+/// client joining against this table still sees it; only a predicate on the
+/// partition's name or ID leaves it out.
+///
+/// CREATE_TIME is in the server's zone here, not in the session's as in
+/// TABLES.
+fn set_data_from_partitions(
+    catalog: &SessionExtendedInfoSchema,
+    visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
+    sizes: &TableSizeReader<'_>,
+) -> Result<Vec<Vec<Datum>>, DriverError> {
     let zone = &tidb_datatype::SessionTimeZone::Local;
+    let listed = ex.list_schemas_and_tables(catalog).map_err(|error| error.to_mysql_error())?;
+    let stats_sizes = sizes.build_table_size_stats(catalog, &listed);
     let mut rows = Vec::new();
-    // One row of an object with no partitions: every partition cell NULL, the
-    // storage cells at the counts given, CREATE_TIME the creating TSO.
-    let unpartitioned_row = |schema: &str,
-                             table_name: &str,
-                             stats: (u64, u64, u64, u64),
-                             update_ts: u64,
-                             affinity: Datum| {
-        let (row_count, average_row_length, data_length, index_length) = stats;
-        vec![
-            Datum::Bytes(b"def".to_vec()),
-            Datum::Bytes(schema.as_bytes().to_vec()),
-            Datum::Bytes(table_name.as_bytes().to_vec()),
-            Datum::Null,
-            Datum::Null,
-            Datum::Null,
-            Datum::Null,
-            Datum::Null,
-            Datum::Null,
-            Datum::Null,
-            Datum::Null,
-            Datum::Null,
-            Datum::UInt(row_count),
-            Datum::UInt(average_row_length),
-            Datum::UInt(data_length),
-            Datum::Null,
-            Datum::UInt(index_length),
-            Datum::Null,
-            update_time_datum(update_ts, zone),
-            Datum::Null,
-            Datum::Null,
-            Datum::Null,
-            Datum::Null,
-            Datum::Null,
-            Datum::Null,
-            Datum::Null,
-            Datum::Null,
-            affinity,
-            Datum::Null,
-        ]
-    };
-    for (schema, table_name) in visible_tables(catalog, visibility, PrivMask::Select) {
-        // Go's partition reader lists views and sequences like any
-        // unpartitioned table: every partition cell NULL, zero storage
-        // statistics, the creating TSO as CREATE_TIME.
-        match catalog.table_in(&schema, &table_name) {
-            Some(TableEntry::View(view)) => {
-                rows.push(unpartitioned_row(
-                    &schema,
-                    &table_name,
-                    (0, 0, 0, 0),
-                    view.read().update_ts,
-                    Datum::Null,
-                ));
-                continue;
-            }
-            Some(TableEntry::Sequence(sequence)) => {
-                rows.push(unpartitioned_row(
-                    &schema,
-                    &table_name,
-                    (0, 0, 0, 0),
-                    sequence.update_ts,
-                    Datum::Null,
-                ));
-                continue;
-            }
-            _ => {}
+    for (schema, table) in &listed {
+        let table = table.read();
+        if !visibility.allows(schema.lowercase(), table.name.lowercase(), PrivMask::Select) {
+            continue;
         }
-        let Some(TableEntry::Kv(table)) = catalog.table_in(&schema, &table_name) else {
-            continue;
-        };
-        let catalog_value = || Datum::Bytes(b"def".to_vec());
-        // Go reports the table's AFFINITY level on every row it emits.
-        let affinity = || {
-            table.affinity().map_or(Datum::Null, |affinity| {
-                Datum::Bytes(affinity.level.clone().into_bytes())
-            })
-        };
-        let Some(partition) = table.partition() else {
-            rows.push(unpartitioned_row(
-                &schema,
-                &table_name,
-                table.storage_statistics(),
-                table.update_ts(),
-                affinity(),
-            ));
-            continue;
-        };
-        // Go names the COLUMNS forms differently from the expression forms and
-        // prints the column list in place of the expression
-        // (`infoschema_reader.go`): `RANGE COLUMNS`, `LIST COLUMNS`, `KEY`.
-        let pi = table
-            .meta()
-            .read()
-            .get_partition_info()
-            .expect("a partitioned table carries its PartitionInfo");
-        let pi = pi.read();
-        let columns = pi.columns.snapshot();
-        let expression = if columns.is_empty() {
-            pi.expr.clone()
-        } else {
-            columns
-                .iter()
-                .map(|column| format!("`{}`", column.original()))
-                .collect::<Vec<_>>()
-                .join(",")
-        };
-        let method = match &partition.kind {
-            crate::PartitionKind::RangeColumns { .. } => "RANGE COLUMNS".to_owned(),
-            crate::PartitionKind::ListColumns { .. } => "LIST COLUMNS".to_owned(),
-            crate::PartitionKind::Key => "KEY".to_owned(),
-            other => other.sql().to_owned(),
-        };
-        for (ordinal, definition) in pi.definitions.snapshot().iter().enumerate() {
-            let (row_count, average_row_length, data_length, index_length) =
-                table.partition_storage_statistics(definition.id);
-            // Go's `PARTITION_DESCRIPTION`: the RANGE bounds joined by commas,
-            // or the LIST tuples with multi-column ones parenthesised.
-            let description = match &partition.kind {
-                crate::PartitionKind::Range { .. }
-                | crate::PartitionKind::RangeColumns { .. } => {
-                    definition.less_than.snapshot().join(",")
-                }
-                crate::PartitionKind::List { .. }
-                | crate::PartitionKind::ListColumns { .. } => definition
-                    .in_values
-                    .snapshot()
-                    .into_iter()
-                    .map(|tuple| tuple.snapshot())
-                    .map(|tuple| {
-                        if tuple.len() == 1 {
-                            tuple[0].clone()
-                        } else {
-                            format!("({})", tuple.join(","))
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(","),
-                _ => String::new(),
-            };
-            // Go keeps both as strings, so a HASH/KEY description and an
-            // absent comment read back as '' rather than NULL.
-            let description = Datum::Bytes(description.into_bytes());
-            let policy = definition
-                .placement_policy_ref
-                .as_ref()
-                .map_or(Datum::Null, |reference| {
-                    Datum::Bytes(reference.read().name.original().as_bytes().to_vec())
-                });
-            let comment = Datum::Bytes(definition.comment.clone().into_bytes());
-            rows.push(vec![
-                catalog_value(),
-                Datum::Bytes(schema.clone().into_bytes()),
-                Datum::Bytes(table_name.clone().into_bytes()),
-                Datum::Bytes(definition.name.original().as_bytes().to_vec()),
+        let affinity = table.affinity.as_ref().map_or(Datum::Null, |affinity| text(&affinity.read().level));
+        let create_time = update_time_datum(table.update_ts, zone);
+        // One row of the physical table `id`; the cells of `partition`:
+        // name, ordinal, method, expression, description, comment, policy
+        // and storage class.
+        let row = |id: i64, partition: Option<[Datum; 8]>| {
+            let row_count = stats_sizes.table_rows(id);
+            let (data_length, index_length) = get_data_and_index_length(&*stats_sizes, &table, id, row_count);
+            // Go: `uint64(0)` of a partition, NULL for an unpartitioned table.
+            let zero = if partition.is_some() { Datum::UInt(0) } else { Datum::Null };
+            let partition_id = if partition.is_some() { Datum::Int(id) } else { Datum::Null };
+            let [name, ordinal, method, expression, description, comment, policy, storage_class] =
+                partition.unwrap_or([const { Datum::Null }; 8]);
+            vec![
+                text(CATALOG),
+                text(schema.original()),
+                text(table.name.original()),
+                name,
                 Datum::Null,
-                // Go's ordinal is ONE-based.
-                Datum::Int(ordinal as i64 + 1),
+                ordinal,
                 Datum::Null,
-                Datum::Bytes(method.clone().into_bytes()),
+                method,
                 Datum::Null,
-                Datum::Bytes(expression.clone().into_bytes()),
+                expression,
                 Datum::Null,
                 description,
                 Datum::UInt(row_count),
-                Datum::UInt(average_row_length),
+                Datum::UInt(data_length.checked_div(row_count).unwrap_or(0)),
                 Datum::UInt(data_length),
-                // Go: `uint64(0)` for MAX_DATA_LENGTH and DATA_FREE of a
-                // partition definition (NULL for an unpartitioned table).
-                Datum::UInt(0),
+                zero.clone(),
                 Datum::UInt(index_length),
-                Datum::UInt(0),
-                update_time_datum(table.update_ts(), zone),
+                zero,
+                create_time.clone(),
                 Datum::Null,
                 Datum::Null,
                 Datum::Null,
                 comment,
                 Datum::Null,
                 Datum::Null,
-                Datum::Int(definition.id),
+                partition_id,
                 policy,
-                affinity(),
-                Datum::Bytes(definition.storage_class_string().into_bytes()),
-            ]);
+                affinity.clone(),
+                storage_class,
+            ]
+        };
+        let Some(partition) = table.get_partition_info() else {
+            if !ex.has_partition_pred() && !ex.has_partition_id_pred() {
+                rows.push(row(table.id, None));
+            }
+            continue;
+        };
+        let partition = partition.read();
+        let (method, expression) = partition_method_and_expr(&partition)?;
+        for (definition, ordinal) in partition.definitions.snapshot().iter().zip(1..) {
+            if !ex.has_partition(definition.name.lowercase()) || !ex.has_partition_id(definition.id) {
+                continue;
+            }
+            rows.push(row(
+                definition.id,
+                Some([
+                    text(definition.name.original()),
+                    Datum::Int(ordinal),
+                    text(method),
+                    text(&expression),
+                    text(&partition_description(&partition, definition)),
+                    text(&definition.comment),
+                    definition.placement_policy_ref.as_ref().map_or(Datum::Null, |policy| text(policy.read().name.original())),
+                    text(&definition.storage_class_string()),
+                ]),
+            ));
         }
     }
-    rows
+    Ok(rows)
 }
 
-/// Go `autoid.InformationSchemaDBID`.
-const INFORMATION_SCHEMA_DB_ID: i64 = (1 << 62) | 1;
-
-use tidb_infoschema::infoschema_meta::INFORMATION_SCHEMA_TABLE_IDS;
-use tidb_hack::{GoCaseCompare, GoToLower};
-
-/// The `information_schema.tables` rows for the schema's OWN tables: Go
-/// `infoschema_reader.go`'s `setDataFromOneTable` with `metadef.IsMemDB`
-/// true, so `TABLE_TYPE` is `SYSTEM VIEW`, the storage numbers are zero, and
-/// `TIDB_TABLE_ID` comes from `tableIDMap`. Emitted for EVERY table Go
-/// registers, served here or not -- the id and the name are the table's
-/// METADATA, from Go's own source; only QUERYING an unserved one refuses.
-fn information_schema_tables_rows(
-    visibility: &SchemaVisibility,
-    zone: &tidb_datatype::SessionTimeZone,
-) -> Vec<Vec<Datum>> {
-    INFORMATION_SCHEMA_TABLE_IDS
-        .iter()
-        .filter(|(_, name)| visibility.allows(INFORMATION_SCHEMA, name, ANY_PRIV))
-        .map(|(offset, name)| {
-            let mut row = vec![
-                text(CATALOG),
-                text(INFORMATION_SCHEMA),
-                text(name),
-                text("SYSTEM VIEW"),
-                text("InnoDB"),
-                Datum::Int(10),
-                text("Compact"),
-            ];
-            // TABLE_ROWS through DATA_FREE: zero, as Go's `EstimateDataLength`
-            // answers for a memory table. AUTO_INCREMENT is NULL (no
-            // auto-increment column), and CREATE_TIME is `GetUpdateTime()` of
-            // a table that never recorded a TSO: the epoch in the session
-            // zone. UPDATE_TIME and CHECK_TIME are NULL.
-            row.extend(std::iter::repeat_n(Datum::Int(0), 6));
-            row.push(Datum::Null);
-            row.push(update_time_datum(0, zone));
-            row.extend(std::iter::repeat_n(Datum::Null, 2));
-            row.push(text("utf8mb4_bin"));
-            row.push(Datum::Null);
-            row.push(text(""));
-            row.push(text(""));
-            row.push(Datum::Int(INFORMATION_SCHEMA_DB_ID + offset));
-            row.push(Datum::Null);
-            row.push(text("NONCLUSTERED"));
-            row.push(Datum::Null);
-            row.push(text("Normal"));
-            row.push(Datum::Null);
-            row.push(text(""));
-            row
-        })
-        .collect()
+/// `PARTITION_METHOD` and `PARTITION_EXPRESSION`: Go names the COLUMNS forms
+/// differently from the expression forms and prints the column list in place
+/// of the expression.
+fn partition_method_and_expr(partition: &tidb_model::partition::PartitionInfo) -> Result<(&'static str, String), DriverError> {
+    use tidb_ast::PartitionType;
+    let columns = partition.columns.snapshot();
+    if columns.is_empty() {
+        return Ok((partition.partition_type.sql(), partition.expr.clone()));
+    }
+    let method = match partition.partition_type {
+        PartitionType::RANGE => "RANGE COLUMNS",
+        PartitionType::LIST => "LIST COLUMNS",
+        PartitionType::KEY => "KEY",
+        other => {
+            return Err(DriverError::unsupported(format!(
+                "Inconsistent partition type, have type {}, but with COLUMNS > 0 ({})",
+                other.sql(),
+                columns.len()
+            )))
+        }
+    };
+    Ok((method, columns.iter().map(|column| format!("`{}`", column.original())).collect::<Vec<_>>().join(",")))
 }
 
-// Generated from the go oracle: `SHOW TABLES` + TIDB_TABLE_ID per system schema.
+/// `PARTITION_DESCRIPTION`: the RANGE bounds joined by commas, or the LIST
+/// tuples with multi-column ones parenthesised; empty for HASH and KEY.
+fn partition_description(partition: &tidb_model::partition::PartitionInfo, definition: &tidb_model::partition::PartitionDefinition) -> String {
+    match partition.partition_type {
+        tidb_ast::PartitionType::RANGE => definition.less_than.snapshot().join(","),
+        tidb_ast::PartitionType::LIST => definition
+            .in_values
+            .snapshot()
+            .into_iter()
+            .map(|tuple| {
+                let tuple = tuple.snapshot();
+                if tuple.len() == 1 {
+                    tuple[0].clone()
+                } else {
+                    format!("({})", tuple.join(","))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => String::new(),
+    }
+}
 
 /// Go `memtableRetriever.setDataForAttributes`: each label rule naming a
 /// table or partition that still exists, and whose table the session may
@@ -1521,21 +1355,6 @@ fn table_or_partition_not_exist(
     }
 }
 
-/// `sys`' own tables with the id Go's bootstrap draws for them: the view is
-/// the 112th id under the classic kernel (53 tables, `mysql.tidb_mdl_view`
-/// before it) and the third under the next-gen one (`bootstrapSchemas` draws
-/// none, the views are its first two objects). Go's own counters, not a
-/// reading of the store: a node over a store the other kernel bootstrapped
-/// still says its own kernel's id here.
-pub fn sys_tables() -> [(&'static str, i64); 1] {
-    let id = if tidb_config_kerneltype::is_next_gen() {
-        3
-    } else {
-        112
-    };
-    [("schema_unused_indexes", id)]
-}
-
 /// A `DATETIME` for a table's `UpdateTS` TSO in the session zone (Go
 /// `types.FromGoTime(table.GetUpdateTime().In(loc))`), NULL for a table whose
 /// creating tier recorded no TSO.
@@ -1554,596 +1373,315 @@ pub(crate) fn datetime_datum<Zone: chrono::TimeZone>(moment: chrono::DateTime<Zo
         .map_or(Datum::Null, Datum::Time)
 }
 
-/// Go `fetchShowTableStatus`'s restricted SQL over `information_schema.tables`:
-/// `SELECT table_name, engine, version, row_format, table_rows,
-/// avg_row_length, data_length, max_data_length, index_length, data_free,
-/// auto_increment, create_time, update_time, check_time, table_collation,
-/// IFNULL(checksum,''), create_options, table_comment ... WHERE
-/// lower(table_schema)=? ORDER BY table_name`, over `catalog`'s TABLES rows.
-pub fn show_table_status_rows(
-    catalog: &SessionExtendedInfoSchema,
-    visibility: &SchemaVisibility,
-    ctx: &crate::StmtContext,
-    database: &str,
-) -> Vec<Vec<Datum>> {
-    const TABLE_SCHEMA: usize = 1;
-    const TABLE_NAME: usize = 2;
-    const CHECKSUM: usize = 18;
-    let schema = database.go_to_lower();
-    let mut rows = tables_rows(catalog, visibility, ctx)
-        .into_iter()
-        .filter(|row| {
-            tidb_datatype::datum_text::sysvar_datum_text(&row[TABLE_SCHEMA]).is_some_and(|name| name.go_to_lower() == schema)
-        })
-        .map(|row| {
-            let mut status = Vec::with_capacity(18);
-            status.push(row[TABLE_NAME].clone());
-            status.extend(row[4..CHECKSUM].iter().cloned());
-            status.push(match &row[CHECKSUM] {
-                Datum::Null => Datum::Bytes(Vec::new()),
-                checksum => checksum.clone(),
-            });
-            status.extend(row[CHECKSUM + 1..=CHECKSUM + 2].iter().cloned());
-            status
-        })
-        .collect::<Vec<_>>();
-    // `table_name` is utf8mb4_bin: the ORDER BY compares bytes.
-    rows.sort_by(|left, right| match (&left[0], &right[0]) {
-        (Datum::Bytes(left), Datum::Bytes(right)) => left.cmp(right),
-        _ => std::cmp::Ordering::Equal,
-    });
-    rows
+/// What `TABLES` and `PARTITIONS` read their size columns with.
+pub struct TableSizeReader<'a> {
+    /// The statement's statistics, the in-process store's own.
+    pub stats_handle: &'a tidb_stats_handle::StatsHandle,
+    /// A node's reads of `mysql.stats_meta` and `mysql.stats_histograms`.
+    pub provider: Option<&'a dyn TableStorageStatsProvider>,
+    /// Go `needColLength`: whether the column sizes are asked for, or only
+    /// `TABLE_ROWS`; `None` when no size column is.
+    pub need_col_length: Option<bool>,
 }
 
-fn tables_rows(
+impl<'a> TableSizeReader<'a> {
+    /// Go `memtableRetriever.buildTableSizeStats` of the listed tables. A
+    /// read failure only affects the size columns, which read zero.
+    fn build_table_size_stats(&self, catalog: &'a SessionExtendedInfoSchema, listed: &[SchemaAndTable]) -> Box<dyn TableSizeSource + 'a> {
+        let Some(need_col_length) = self.need_col_length else {
+            return Box::<TableRowStatsSnapshot>::default();
+        };
+        let Some(provider) = self.provider else {
+            // The in-process store is its own statistics handle.
+            return Box::new(CatalogTableStatistics(catalog, self.stats_handle));
+        };
+        // A partitioned table's own ID too: its global indexes count there.
+        let ids: Vec<i64> = listed.iter().flat_map(|(_, table)| table.read().physical_table_ids()).collect();
+        Box::new(provider.load_table_row_stats(&ids, need_col_length).unwrap_or_else(|error| {
+            tidb_logutil::bg_logger().warn("cannot read stats for tables", &[tidb_logutil::zap_error(error)]);
+            TableRowStatsSnapshot::default()
+        }))
+    }
+}
+
+/// How many columns `TABLES` has.
+const TABLES_COLUMNS: usize = 28;
+
+/// Go `onlySchemaOrTableColumns`.
+fn only_schema_or_table_columns(columns: &[String]) -> bool {
+    columns.len() <= 3
+        && columns.iter().all(|column| matches!(column.go_to_lower().as_str(), "table_schema" | "table_name" | "table_catalog"))
+}
+
+/// Go `memtableRetriever.setDataFromTables`.
+fn set_data_from_tables(
     catalog: &SessionExtendedInfoSchema,
     visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
+    columns: &[String],
+    sizes: &TableSizeReader<'_>,
     ctx: &crate::StmtContext,
-) -> Vec<Vec<Datum>> {
-    let zone = &ctx.session_zone();
-    // go's TABLES output lists the USER schemas first (the ci-alphabetical
-    // order), then information_schema's own tables, then the
-    // metrics/performance/sys views -- the oracle's first row is `d10.e1`,
-    // not an information_schema row.
+) -> Result<Vec<Vec<Datum>>, DriverError> {
     let mut rows = Vec::new();
-    for (schema, table_name) in visible_tables(catalog, visibility, ANY_PRIV) {
-        // information_schema's own tables are listed once, as the SYSTEM
-        // VIEW rows below; their catalog entries are not base tables.
-        if schema.go_lower_eq(INFORMATION_SCHEMA) {
-            continue;
-        }
-        // go seeds metrics_schema/performance_schema/sys with SYSTEM VIEW
-        // rows (InnoDB/Compact, every storage cell zero, ids from its
-        // bootstrap block) -- the seeded placeholder tables render the same
-        // shape instead of BASE TABLE rows.
-        if matches!(
-            schema.go_to_lower().as_str(),
-            "metrics_schema" | "performance_schema" | "sys"
-        ) {
-            // The metric tables are listed once, from the generated block
-            // below, in the order the oracle shows them.
-            if schema.go_lower_eq("metrics_schema") {
-                continue;
+    // The names alone are in the version-2 infoschema's index: no table is
+    // loaded. It does not hold the session's temporary tables.
+    if let Some(v2) = catalog.v2().filter(|_| only_schema_or_table_columns(columns) && ex.only_schema_or_table_col_predicates()) {
+        v2.iterate_all_table_items(|item| {
+            let (schema, table) = (item.db_name.lowercase(), item.table_name.lowercase());
+            if ex.has_table_name(table) && ex.has_table_schema(schema) && visibility.allows(schema, table, ANY_PRIV) {
+                let mut row = vec![text(CATALOG), text(item.db_name.original()), text(item.table_name.original())];
+                row.resize(TABLES_COLUMNS, Datum::Null);
+                rows.push(row);
             }
-            let table = match catalog.table_in(&schema, &table_name) {
-                Some(TableEntry::Kv(table)) => table,
-                _ => continue,
-            };
-            rows.push(vec![
-                text(CATALOG),
-                text(&schema),
-                text(&table_name),
-                text("SYSTEM VIEW"),
-                text("InnoDB"),
-                Datum::Int(10),
-                text("Compact"),
-                Datum::Int(0),
-                Datum::Int(0),
-                Datum::Int(0),
-                Datum::Int(0),
-                Datum::Int(0),
-                Datum::Int(0),
-                Datum::Null,
-                unix_time_datum(0),
-                Datum::Null,
-                Datum::Null,
-                text("utf8mb4_bin"),
-                Datum::Null,
-                text(""),
-                text(""),
-                Datum::Int(table.table_id()),
-                Datum::Null,
-                text("NONCLUSTERED"),
-                Datum::Null,
-                text("Normal"),
-                Datum::Null,
-                text(""),
-            ]);
-            continue;
-        }
-        // Go `getAutoIncrementID` asks whether the v2 cache holds the table
-        // before anything loads it (this row's own load would).
-        let cached_in_v2 = catalog.v2().is_none_or(|v2| {
-            v2.table_item_by_name(&schema, &table_name)
-                .is_some_and(|item| v2.table_is_cached(item.table_id))
+            true
         });
-        let table = match catalog.table_in(&schema, &table_name) {
-            Some(TableEntry::Kv(table)) => table,
-            Some(TableEntry::View(view)) => {
-                rows.push(view_tables_row(&schema, &table_name, &view.read(), zone));
-                continue;
-            }
-            Some(TableEntry::Sequence(sequence)) => {
-                rows.push(sequence_tables_row(&schema, sequence, zone));
-                continue;
-            }
-            _ => continue,
-        };
-        let (row_count, average_row_length, data_length, index_length) = table.storage_statistics();
-        rows.push(vec![
-            text(CATALOG),
-            text(&schema),
-            text(&table_name),
-            text("BASE TABLE"),
-            text("InnoDB"),
-            Datum::Int(10),
-            text("Compact"),
-            Datum::UInt(row_count),
-            Datum::UInt(average_row_length),
-            Datum::UInt(data_length),
-            Datum::Int(0),
-            Datum::UInt(index_length),
-            Datum::Int(0),
-            // Go `getAutoIncrementID`: the allocator's `Base() + 1`, 0 while
-            // it has drawn nothing; NULL without an auto-increment column.
-            // Under infoschema v2 a table the cache does not hold reports 0:
-            // "Loading table info from kv storage invalidates the cached
-            // auto_increment id."
-            table
-                .allocated_auto_increment(Some(ctx as &dyn tidb_tblctx::MutateContext))
-                .map(|value| {
-                    if cached_in_v2 {
-                        value
-                    } else {
-                        0
-                    }
-                })
-                .map_or(Datum::Null, Datum::Int),
-            // Go `table.GetUpdateTime().In(loc)`: the creating job's TSO in
-            // the session's zone; NULL where the creating tier recorded none.
-            update_time_datum(table.update_ts(), zone),
-            Datum::Null,
-            Datum::Null,
-            // Go reads `TableInfo.Collate`, which the table was created with;
-            // the server default here made a latin1 table report utf8mb4_bin.
-            text(table.charset().collation.name()),
-            Datum::Null,
-            text(table_create_options(table)),
-            text(&table.comment()),
-            Datum::Int(table.table_id()),
-            sharding_info(&schema, table),
-            text(&pk_type(table)),
-            table
-                .placement_policy()
-                .map_or(Datum::Null, |policy| text(policy.name.original())),
-            text("Normal"),
-            table
-                .affinity()
-                .map_or(Datum::Null, |affinity| text(&affinity.level)),
-            text(&table.storage_class_string()),
-        ]);
+        return Ok(rows);
     }
-    // go lists information_schema's own tables after the user schemas.
-    rows.extend(information_schema_tables_rows(visibility, zone));
-    // go seeds metrics_schema and sys with their own SYSTEM VIEW / VIEW rows
-    // (the oracle cells: the epoch CREATE_TIME for the metrics tables; the
-    // view's own creation time for sys; the TIDB_TABLE_ID blocks the
-    // bootstrap assigned per schema). performance_schema's tables are
-    // catalog entries and render through the loop above.
-    let sys_tables = sys_tables();
-    for (schema_upper, tables, created, is_view) in [
-        (
-            "METRICS_SCHEMA",
-            tidb_infoschema::metricsschema::table_ids(),
-            "1970-01-01 08:00:00",
-            false,
-        ),
-        ("sys", &sys_tables[..], "2026-09-24 18:05:56", true),
-    ] {
-        let created = if schema_upper == "METRICS_SCHEMA" {
-            // These tables never recorded a TSO: the epoch, in the session
-            // zone, exactly as the memory tables above.
-            update_time_datum(0, zone)
-        } else {
-            tidb_datatype::parse_time(
-                created,
-                tidb_datatype::TimeType::DateTime,
-                0,
-                false,
-                true,
-                false,
-                tidb_datatype::SessionTimeZone::utc_ref(),
-            )
-            .map(|parsed| tidb_datatype::Datum::Time(parsed.time))
-            .unwrap_or(tidb_datatype::Datum::Null)
-        };
-        for (table_name, table_id) in tables {
-            if !visibility.allows(schema_upper, table_name, ANY_PRIV) {
-                continue;
-            }
-            let mut row = vec![
-                text(CATALOG),
-                text(schema_upper),
-                text(table_name),
-                if is_view {
-                    text("VIEW")
-                } else {
-                    text("SYSTEM VIEW")
-                },
-                if is_view { Datum::Null } else { text("InnoDB") },
-                if is_view { Datum::Null } else { Datum::Int(10) },
-                if is_view {
-                    Datum::Null
-                } else {
-                    text("Compact")
-                },
-            ];
-            if is_view {
-                // TABLE_ROWS through AUTO_INCREMENT, then CREATE_TIME, then
-                // UPDATE_TIME through CREATE_OPTIONS, then TABLE_COMMENT.
-                row.extend(std::iter::repeat_n(Datum::Null, 7));
-                row.push(created.clone());
-                row.extend(std::iter::repeat_n(Datum::Null, 5));
-                row.push(text("VIEW"));
-            } else {
-                row.extend(std::iter::repeat_n(Datum::Int(0), 6));
-                row.push(Datum::Null);
-                row.push(created.clone());
-                row.extend(std::iter::repeat_n(Datum::Null, 2));
-                row.push(text("utf8mb4_bin"));
-                row.push(Datum::Null);
-                row.push(text(""));
-                // A metric table's comment is its definition's (`tableInfo.Comment`).
-                let comment = tidb_infoschema::metric_table_def::get_metric_table_def(table_name)
-                    .filter(|_| schema_upper == "METRICS_SCHEMA")
-                    .map_or("", |def| def.comment);
-                row.push(text(comment));
-            }
-            row.push(Datum::Int(*table_id));
-            row.push(Datum::Null);
-            row.push(text("NONCLUSTERED"));
-            row.push(Datum::Null);
-            if is_view {
-                row.push(Datum::Null);
-                row.push(Datum::Null);
-                row.push(Datum::Null);
-            } else {
-                row.push(text("Normal"));
-                row.push(Datum::Null);
-                row.push(text(""));
-            }
-            rows.push(row);
+    let listed = ex.list_schemas_and_tables(catalog).map_err(|error| error.to_mysql_error())?;
+    let stats_sizes = sizes.build_table_size_stats(catalog, &listed);
+    for (schema, table) in &listed {
+        let table = table.read();
+        if visibility.allows(schema.lowercase(), table.name.lowercase(), ANY_PRIV) {
+            rows.push(set_data_from_one_table(catalog, schema, &table, &*stats_sizes, ctx));
         }
     }
-    rows
+    Ok(rows)
 }
 
-/// The `information_schema.tables` row of a view: everything a base table
-/// reports about its storage is NULL, `TABLE_TYPE` and `TABLE_COMMENT` both
-/// say `VIEW`, and `TIDB_PK_TYPE` still reports `NONCLUSTERED`.
+/// Go `memtableRetriever.setDataFromOneTable`.
 ///
-/// DIVERGENCE (documented): `TIDB_TABLE_ID` is NULL here because this tier
-/// allocates no id for a view; Go reports the view's own table id.
-/// `CREATE_TIME` is NULL for the same reason it is NULL for a base table --
-/// nothing records one.
-fn view_tables_row(
-    schema: &str,
-    table_name: &str,
-    view: &tidb_model::TableInfo,
-    zone: &tidb_datatype::SessionTimeZone,
+/// A view has no storage: every cell about it is NULL, `TABLE_TYPE` and
+/// `TABLE_COMMENT` both say `VIEW`, and `TIDB_PK_TYPE` still reports
+/// `NONCLUSTERED`.
+fn set_data_from_one_table(
+    catalog: &SessionExtendedInfoSchema,
+    schema: &CiString,
+    table: &TableInfo,
+    stats_sizes: &dyn TableSizeSource,
+    ctx: &crate::StmtContext,
 ) -> Vec<Datum> {
-    let mut row = vec![text(CATALOG), text(schema), text(table_name), text("VIEW")];
-    // ENGINE through CREATE_OPTIONS: sixteen columns a view has no value for.
-    row.extend(std::iter::repeat_n(Datum::Null, 16));
-    // CREATE_TIME is the creating job's TSO.
-    row[14] = update_time_datum(view.update_ts, zone);
-    // TABLE_COMMENT, TIDB_TABLE_ID, TIDB_ROW_ID_SHARDING_INFO, TIDB_PK_TYPE.
-    row.push(text("VIEW"));
-    row.push(if view.id == 0 {
-        Datum::Null
+    // Go `table.GetUpdateTime().In(loc)`: the last DDL's TSO in the session's
+    // zone, the epoch for a table that never recorded one.
+    let create_time = update_time_datum(table.update_ts, &ctx.session_zone());
+    let mut row = vec![text(CATALOG), text(schema.original()), text(table.name.original())];
+    if table.is_view() {
+        row.push(text("VIEW"));
+        row.resize(TABLES_COLUMNS, Datum::Null);
+        row[14] = create_time;
+        row[20] = text("VIEW");
+        row[21] = Datum::Int(table.id);
+        row[23] = text("NONCLUSTERED");
+        return row;
+    }
+    let table_type = if table.is_sequence() {
+        "SEQUENCE"
+    } else if tidb_metadef::is_mem_db(schema.lowercase()) {
+        "SYSTEM VIEW"
     } else {
-        Datum::Int(view.id)
-    });
-    row.push(Datum::Null);
-    row.push(text("NONCLUSTERED"));
-    // The four trailing TiDB placement/mode columns.
-    row.extend(std::iter::repeat_n(Datum::Null, 4));
+        "BASE TABLE"
+    };
+    let create_options = if table.get_partition_info().is_some() {
+        "partitioned"
+    } else if table.table_cache_status_type == tidb_model::table::TableCacheStatusType::ENABLE {
+        "cached=on"
+    } else {
+        ""
+    };
+    let (row_count, average_row_length, data_length, index_length) = estimate_data_length(stats_sizes, table);
+    row.extend([
+        text(table_type),
+        text("InnoDB"),
+        Datum::UInt(10),
+        text("Compact"),
+        Datum::UInt(row_count),
+        Datum::UInt(average_row_length),
+        Datum::UInt(data_length),
+        Datum::UInt(0),
+        Datum::UInt(index_length),
+        Datum::UInt(0),
+        // NULL without an auto-increment column (Go `HasAutoIncrementColumn`).
+        table.get_auto_increment_col_info().map_or(Datum::Null, |_| Datum::Int(get_auto_increment_id(catalog, table, ctx))),
+        create_time,
+        Datum::Null,
+        Datum::Null,
+        text(or_default(&table.collate, COLLATION)),
+        Datum::Null,
+        text(create_options),
+        text(&table.comment),
+        Datum::Int(table.id),
+        get_sharding_info(schema.lowercase(), table),
+        text(if table.has_clustered_index() { "CLUSTERED" } else { "NONCLUSTERED" }),
+        table.placement_policy_ref.as_ref().map_or(Datum::Null, |policy| text(policy.read().name.original())),
+        text(&table.mode.to_string()),
+        table.affinity.as_ref().map_or(Datum::Null, |affinity| text(&affinity.read().level)),
+        text(&table.storage_class_string()),
+    ]);
     row
 }
 
-/// Go `setDataFromOneTable` for a sequence: Go stores it as a table with no
-/// columns and no collation (`CreateSequence` calls `BuildTableInfo` with
-/// neither), so `EstimateDataLength` reports one row and no data, and the
-/// collation falls back to the server default.
-fn sequence_tables_row(
-    schema: &str,
-    sequence: &tidb_table::sequence::SequenceDef,
-    zone: &tidb_datatype::SessionTimeZone,
-) -> Vec<Datum> {
-    vec![
-        text(CATALOG),
-        text(schema),
-        text(&sequence.name),
-        text("SEQUENCE"),
-        text("InnoDB"),
-        Datum::Int(10),
-        text("Compact"),
-        Datum::UInt(1),
-        Datum::UInt(0),
-        Datum::UInt(0),
-        Datum::Int(0),
-        Datum::UInt(0),
-        Datum::Int(0),
-        Datum::Null,
-        update_time_datum(sequence.update_ts, zone),
-        Datum::Null,
-        Datum::Null,
-        text(tidb_mysql::DefaultCollationName),
-        Datum::Null,
-        text(""),
-        text(""),
-        Datum::Int(sequence.id),
-        text("NOT_SHARDED"),
-        text("NONCLUSTERED"),
-        Datum::Null,
-        text("Normal"),
-        Datum::Null,
-        text(""),
-    ]
-}
-
-/// One row per view, in schema then view order.
-///
-/// `CHECK_OPTION` is the view's stored mode, `CASCADED` unless `WITH LOCAL
-/// CHECK OPTION` was written -- Go records one on every view, written or not
-/// (captured).
-///
-/// DIVERGENCE (documented): `IS_UPDATABLE` is always `NO`, which is what Go
-/// reports for every view this tier can create -- no view here is updatable.
-fn non_empty_or<'a>(value: &'a str, default: &'a str) -> &'a str {
-    if value.is_empty() {
-        default
-    } else {
-        value
+/// Go `getAutoIncrementID`: the allocator's `Base() + 1`, 0 while it has
+/// drawn nothing. Under infoschema v2 a table the cache does not hold
+/// reports 0: "Loading table info from kv storage invalidates the cached
+/// auto_increment id."
+fn get_auto_increment_id(catalog: &SessionExtendedInfoSchema, table: &TableInfo, ctx: &crate::StmtContext) -> i64 {
+    if catalog.v2().is_some_and(|v2| !v2.table_is_cached(table.id)) {
+        return 0;
     }
+    catalog
+        .table_by_id(table.id)
+        .and_then(|(_, table)| table.allocated_auto_increment(Some(ctx as &dyn tidb_tblctx::MutateContext)))
+        .unwrap_or(0)
 }
 
-fn views_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility) -> Vec<Vec<Datum>> {
+/// Go `memtableRetriever.setDataFromViews`.
+fn set_data_from_views(
+    catalog: &SessionExtendedInfoSchema,
+    visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
+) -> Result<Vec<Vec<Datum>>, DriverError> {
     let mut rows = Vec::new();
-    for (schema, table_name) in visible_tables(catalog, visibility, ANY_PRIV) {
-        let Some(TableEntry::View(view)) = catalog.table_in(&schema, &table_name) else {
-            continue;
-        };
-        let table = view.read();
-        let view = table.view.as_ref().expect("a view entry holds a view").read();
+    for (schema, table) in list_visible_tables(catalog, visibility, ex, ANY_PRIV)? {
+        let table = table.read();
+        let Some(view) = &table.view else { continue };
+        let view = view.read();
         rows.push(vec![
             text(CATALOG),
-            text(&schema),
-            text(&table_name),
+            text(schema.original()),
+            text(table.name.original()),
             text(&view.select_stmt),
             text(view.check_option.sql()),
             text("NO"),
             text(&view.definer.as_deref().map(ToString::to_string).unwrap_or_default()),
             text(view.security.sql()),
-            // Go reads the view's own charset and collation (the session's
-            // connection ones at CREATE VIEW), falling back to the defaults.
-            text(non_empty_or(&table.charset, CHARSET)),
-            text(non_empty_or(&table.collate, COLLATION)),
+            // The session's connection charset and collation at CREATE VIEW.
+            text(or_default(&table.charset, CHARSET)),
+            text(or_default(&table.collate, COLLATION)),
         ]);
     }
-    rows
+    Ok(rows)
 }
 
-/// Go `GetShardingInfo` (`pkg/infoschema/tables.go`): the AUTO_RANDOM branch
-/// prints the shard bit count (with a RANGE BITS suffix only when the range
-/// bits are non-default), then SHARD_BITS, then the two NOT_SHARDED forms.
-/// NULL for a table of a system schema.
-fn sharding_info(schema: &str, table: &TableCommon) -> Datum {
-    if tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
+/// Go `infoschema.GetShardingInfo`: the AUTO_RANDOM branch prints the shard
+/// bit count (with a RANGE BITS suffix only when the range bits are
+/// non-default), then SHARD_BITS, then the two NOT_SHARDED forms. NULL for a
+/// view and for a table of a system schema.
+fn get_sharding_info(schema: &str, table: &TableInfo) -> Datum {
+    if table.is_view() || tidb_metadef::is_mem_or_sys_db(schema) {
         return Datum::Null;
     }
-    let info = if let Some(spec) = table.auto_random() {
-        let mut info = format!("PK_AUTO_RANDOM_BITS={}", spec.shard_bits);
-        if spec.range_bits != 0 && spec.range_bits != 64 {
-            info = format!("{info}, RANGE BITS={}", spec.range_bits);
+    text(&if table.contains_auto_random_bits() {
+        match table.auto_random_range_bits {
+            0 | 64 => format!("PK_AUTO_RANDOM_BITS={}", table.auto_random_bits),
+            range_bits => format!("PK_AUTO_RANDOM_BITS={}, RANGE BITS={range_bits}", table.auto_random_bits),
         }
-        info
-    } else if table.shard_row_id_bits() > 0 {
-        format!("SHARD_BITS={}", table.shard_row_id_bits())
-    } else if table.pk_handle_offset().is_some() {
+    } else if table.shard_row_id_bits > 0 {
+        format!("SHARD_BITS={}", table.shard_row_id_bits)
+    } else if table.pk_is_handle {
         "NOT_SHARDED(PK_IS_HANDLE)".to_owned()
     } else {
         "NOT_SHARDED".to_owned()
-    };
-    text(&info)
+    })
 }
 
-/// Go `TIDB_PK_TYPE`: how the primary key is stored.
-fn pk_type(table: &TableCommon) -> String {
-    if table.pk_handle_offset().is_some() || !table.common_handle_offsets().is_empty() {
-        "CLUSTERED".to_owned()
-    } else {
-        "NONCLUSTERED".to_owned()
-    }
-}
-
-/// Go `information_schema.tables.CREATE_OPTIONS`: partitioning takes
-/// precedence, otherwise an enabled table cache is reported as `cached=on`.
-fn table_create_options(table: &TableCommon) -> &'static str {
-    if table.partition().is_some() {
-        "partitioned"
-    } else if table.is_cached() {
-        "cached=on"
-    } else {
-        ""
-    }
-}
-
-/// One row per column of every table.
+/// Go `hugeMemTableRetriever.setDataForColumns`: one row per column of every
+/// listed table.
 ///
 /// The only retriever that does NOT filter with `AllPrivMask`: Go's
-/// `setDataForColumnsWithOneTable` (`infoschema_reader.go` around line 1095)
-/// walks `mysql.AllColumnPrivs` and admits the table when ANY of
-/// `SELECT`/`INSERT`/`UPDATE`/`REFERENCES` is held, so a table reachable only
-/// through, say, a `DROP` grant lists no columns.
-fn columns_rows(
+/// `setDataForColumnsWithOneTable` walks `mysql.AllColumnPrivs` and admits
+/// the table when ANY of `SELECT`/`INSERT`/`UPDATE`/`REFERENCES` is held, so
+/// a table reachable only through, say, a `DROP` grant lists no columns.
+fn set_data_for_columns(
     catalog: &SessionExtendedInfoSchema,
     visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
     ctx: &crate::StmtContext,
-) -> Vec<Vec<Datum>> {
+) -> Result<Vec<Vec<Datum>>, DriverError> {
     let mut rows = Vec::new();
-    for (schema, table_name) in visible_tables(catalog, visibility, PrivMask::Column) {
-        let privileges = visibility.column_privileges(&schema, &table_name);
-        match catalog.table_in(&schema, &table_name) {
-            Some(TableEntry::Kv(table)) => {
-                // Hidden columns are absent here, and ORDINAL_POSITION
-                // counts only the visible ones (Go `ListColumns`' `ord`).
-                // Captured: a table with an expression index and columns
-                // `a`, `z` reports exactly a|1, z|2.
-                for (ordinal, (offset, column)) in table.visible_columns().into_iter().enumerate() {
-                    rows.push(column_row(
-                        &schema,
-                        &table_name,
-                        table,
-                        ordinal + 1,
-                        offset,
-                        column,
-                        &privileges,
-                        ctx,
-                    ));
-                }
+    for schema in ex.list_schemas(catalog) {
+        for (schema, table) in ex.list_tables(&schema, catalog).map_err(|error| error.to_mysql_error())? {
+            let table = table.read();
+            if visibility.allows(schema.lowercase(), table.name.lowercase(), PrivMask::Column) {
+                data_for_columns_in_table(catalog, visibility, ex, &schema, &table, ctx, &mut rows);
             }
-            // A view's columns are its body's, resolved now rather than
-            // at CREATE (Go fills them the same way here as DESCRIBE
-            // does). A body that no longer resolves drops out of this
-            // table entirely, which is what Go answers (captured: a view
-            // over a dropped column reports no COLUMNS rows at all).
-            Some(TableEntry::View(view)) => {
-                let Ok(columns) = crate::view_column_list(&view.read(), &schema, catalog, ctx)
-                else {
-                    continue;
-                };
-                for (offset, (name, field_type)) in columns.iter().enumerate() {
-                    rows.push(view_column_row(
-                        &schema,
-                        &table_name,
-                        name,
-                        field_type,
-                        offset,
-                        &privileges,
-                    ));
-                }
-            }
-            _ => continue,
         }
     }
-    rows
+    Ok(rows)
 }
 
-/// One `COLUMNS` row: `ordinal` is its `ORDINAL_POSITION`, `offset` its
-/// place in the stored row.
-fn column_row(
-    schema: &str,
-    table_name: &str,
-    table: &TableCommon,
-    ordinal: usize,
-    offset: usize,
-    column: &tidb_table::column::Column,
-    privileges: &str,
+/// Go `hugeMemTableRetriever.dataForColumnsInTable`. A view's column types
+/// are its body's, resolved now rather than at CREATE; every other cell of
+/// its columns is the stored column's, which has none. A body that no longer
+/// resolves lists no column and leaves a warning.
+fn data_for_columns_in_table(
+    catalog: &SessionExtendedInfoSchema,
+    visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
+    schema: &CiString,
+    table: &TableInfo,
     ctx: &crate::StmtContext,
-) -> Vec<Datum> {
-    let field_type = &column.read().field_type;
-    let not_null = field_type.flags() & 1 != 0;
-    let TypeCells {
-        char_max,
-        char_octet,
-        numeric_precision,
-        numeric_scale,
-        datetime_precision,
-        charset_name,
-        collation_name,
-    } = type_cells(field_type);
+    rows: &mut Vec<Vec<Datum>>,
+) {
+    let view_types = if table.is_view() {
+        match crate::view::planned_view_column_types(table, schema.original(), catalog, ctx) {
+            Ok(types) => types,
+            Err(error) => {
+                ctx.append_mysql_error(tidb_context::WarningLevel::Warning, &error.to_mysql_error());
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let privileges = visibility.column_privileges(schema.lowercase(), table.name.lowercase());
+    for (column, ordinal) in ex.list_columns(table) {
+        let column = column.read();
+        if column.state != SchemaState::PUBLIC {
+            continue;
+        }
+        let field_type = view_types.get(column.offset as usize).and_then(Option::as_ref).unwrap_or(&column.field_type);
+        let cells = type_cells(field_type);
+        let desc = crate::show::columns::new_col_desc(&column);
+        rows.push(vec![
+            text(CATALOG),
+            text(schema.original()),
+            text(table.name.original()),
+            text(column.name.original()),
+            Datum::Int(ordinal),
+            desc.default_value.map_or(Datum::Null, |stored| column_default(table.name.original(), &column, stored, ctx)),
+            text(desc.null),
+            text(&data_type_of(field_type)),
+            cells.char_max,
+            cells.char_octet,
+            cells.numeric_precision,
+            cells.numeric_scale,
+            cells.datetime_precision,
+            desc.charset,
+            desc.collation,
+            text(&field_type.info_schema_str(strict_integer_display_width())),
+            text(desc.key),
+            text(&desc.extra),
+            text(&privileges),
+            text(&column.comment),
+            text(&column.generated_expr_string),
+            Datum::Null,
+        ]);
+    }
+}
 
-    vec![
-        text(CATALOG),
-        text(schema),
-        text(table_name),
-        text(column.read().name.original()),
-        Datum::Int(ordinal as i64),
-        match &column.default_value {
-            // Go `NewColDesc`: `NoDefaultValueFlag` reports no default.
-            _ if field_type.has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE) => {
-                Datum::Null
-            }
-            Some(tidb_table::column_default::ColumnDefault::Value(Datum::Null)) | None => {
-                Datum::Null
-            }
-            // Go `infoschema_reader.go` fills COLUMN_DEFAULT from
-            // `ColDesc.DefaultValue`, the same string `SHOW COLUMNS` reports,
-            // so a computed default reports its stored text unparenthesised.
-            Some(tidb_table::column_default::ColumnDefault::Value(value)) => {
-                // Go's INFORMATION_SCHEMA retriever deliberately keeps the
-                // stored metadata text when GetColDefaultValue cannot
-                // materialize it; SHOW propagates the same conversion error.
-                let visible = crate::show::columns::literal_column_default_text(
-                    value,
-                    column,
-                    ctx.query_default_conversion_flags(),
-                    &ctx.session_zone(),
-                )
-                .ok()
-                .flatten()
-                .or_else(|| crate::show::columns::column_default_text(value, field_type))
-                .unwrap_or_default();
-                text(&visible)
-            }
-            Some(computed) => match computed.column_desc_text(field_type) {
-                Some(stored) => text(&stored),
-                None => Datum::Null,
-            },
-        },
-        text(if not_null { "NO" } else { "YES" }),
-        text(&data_type_of(field_type)),
-        char_max,
-        char_octet,
-        numeric_precision,
-        numeric_scale,
-        datetime_precision,
-        charset_name,
-        collation_name,
-        text(&field_type.info_schema_str(strict_integer_display_width())),
-        text(crate::show::columns::column_key_flag(field_type)),
-        text(&crate::show::columns::column_extra(
-            field_type,
-            table.auto_increment_offset() == Some(offset),
-            column.generated.as_ref().map(|generated| generated.stored),
-            column
-                .default_value
-                .as_ref()
-                .is_some_and(tidb_table::column_default::ColumnDefault::is_default_generated),
-        )),
-        text(privileges),
-        // Go `COLUMN_COMMENT`, from `ColumnInfo.Comment`.
-        text(&column.read().comment),
-        // Go `GENERATION_EXPRESSION`, `ColumnInfo.GeneratedExprString`.
-        text(
-            column
-                .generated
-                .as_ref()
-                .map_or("", |generated| generated.expr_text.as_str()),
-        ),
-        Datum::Null,
-    ]
+/// `COLUMN_DEFAULT` of a column whose description holds `stored`. A
+/// TIMESTAMP default that has no value keeps its stored text, where SHOW
+/// COLUMNS fails.
+fn column_default(table_name: &str, column: &ColumnInfo, stored: Vec<u8>, ctx: &crate::StmtContext) -> Datum {
+    let zone = ctx.session_zone();
+    let converted =
+        crate::show::columns::timestamp_default_text(table_name, column, &stored, ctx.query_default_conversion_flags(), &zone);
+    if let Ok(Some(converted)) = converted {
+        return text(&converted);
+    }
+    if column.field_type.code() == FieldTypeCode::Bit && !column.default_is_expr {
+        return text(&tidb_datatype::BinaryLiteral::from(stored).to_bit_literal_string(true));
+    }
+    Datum::Bytes(stored)
 }
 
 /// The `COLUMNS` cells a column's type alone decides.
@@ -2153,8 +1691,6 @@ struct TypeCells {
     numeric_precision: Datum,
     numeric_scale: Datum,
     datetime_precision: Datum,
-    charset_name: Datum,
-    collation_name: Datum,
 }
 
 /// Go `dataForColumnsInTable`'s type cells: SET reports the summed element
@@ -2162,8 +1698,6 @@ struct TypeCells {
 /// type its length, a fractionable type its precision, a numeric type its
 /// precision and scale, and the NULL type zero lengths. The octet length is
 /// `calcCharOctLength`, the charset's bytes per character times the length.
-/// A column without a charset reports no charset or collation
-/// (`table.NewColDesc`).
 fn type_cells(field_type: &FieldType) -> TypeCells {
     let code = field_type.code();
     let (default_flen, default_decimal) = code.get_default_field_length_and_decimal();
@@ -2177,22 +1711,12 @@ fn type_cells(field_type: &FieldType) -> TypeCells {
     } else {
         field_type.decimal()
     };
-    let (charset_name, collation_name) = if field_type.has_charset() {
-        (
-            text(field_type.charset_name()),
-            text(field_type.collation_name()),
-        )
-    } else {
-        (Datum::Null, Datum::Null)
-    };
     let mut cells = TypeCells {
         char_max: Datum::Null,
         char_octet: Datum::Null,
         numeric_precision: Datum::Null,
         numeric_scale: Datum::Null,
         datetime_precision: Datum::Null,
-        charset_name,
-        collation_name,
     };
     let character_lengths = |length: i64| {
         (
@@ -2239,56 +1763,6 @@ fn type_cells(field_type: &FieldType) -> TypeCells {
         _ => {}
     }
     cells
-}
-
-/// One `COLUMNS` row for a view's column.
-///
-/// A view has no storage metadata, so the key, default, extra and comment
-/// cells are all the empty answers Go gives (captured: `COLUMN_KEY` and
-/// `EXTRA` empty, `COLUMN_DEFAULT` NULL, `IS_NULLABLE` YES, and the same
-/// `PRIVILEGES` string a base table's column carries).
-fn view_column_row(
-    schema: &str,
-    table_name: &str,
-    name: &str,
-    field_type: &FieldType,
-    offset: usize,
-    privileges: &str,
-) -> Vec<Datum> {
-    let TypeCells {
-        char_max,
-        char_octet,
-        numeric_precision,
-        numeric_scale,
-        datetime_precision,
-        ..
-    } = type_cells(field_type);
-    vec![
-        text(CATALOG),
-        text(schema),
-        text(table_name),
-        text(name),
-        Datum::Int((offset + 1) as i64),
-        Datum::Null,
-        text("YES"),
-        text(&data_type_of(field_type)),
-        char_max,
-        char_octet,
-        numeric_precision,
-        numeric_scale,
-        datetime_precision,
-        // Go `NewColDesc(table.ToColumn(col))` reads the view's STORED
-        // column, which carries no charset or collation.
-        Datum::Null,
-        Datum::Null,
-        text(&field_type.info_schema_str(strict_integer_display_width())),
-        text(""),
-        text(""),
-        text(privileges),
-        text(""),
-        text(""),
-        Datum::Null,
-    ]
 }
 
 /// Go `DATA_TYPE`: the bare type name, `types.TypeToStr` of the column's code
@@ -2393,96 +1867,71 @@ fn events_rows() -> Vec<Vec<Datum>> {
     Vec::new()
 }
 
-fn tidb_indexes_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility) -> Vec<Vec<Datum>> {
-    // go `setDataFromIndexes`: `ListSchemasAndTables` walks schemas in
-    // ci-alphabetical order (`ListSchemas` sorts `AllSchemaNames`), and the
-    // tables of each schema in the meta KV's KEY BYTE ORDER —
-    // `meta.ListTables` scans the raw `t<id>` rows, so `t1063` sorts before
-    // `t428` and id length matters, not magnitude. Each visible table then
-    // contributes one row per key part, with go's own column spellings (the
-    // expression parts carry COLUMN_NAME 'NULL' beside the expression text;
-    // the clustered table's primary reads CLUSTERED 'YES').
-    let mut entries: Vec<(String, String, Vec<Datum>)> = Vec::new();
-    for (schema, table_name) in visible_tables(catalog, visibility, ANY_PRIV) {
-        let Some(TableEntry::Kv(table)) = catalog.table_in(&schema, &table_name) else {
-            continue;
-        };
-        let meta_key = format!("t{}", table.table_id());
-        if let Some(offset) = table.pk_handle_offset() {
-            entries.push((
-                schema.go_to_lower(),
-                meta_key.clone(),
-                vec![
-                    text(&schema),
-                    text(&table_name),
-                    Datum::Int(0),
-                    text("PRIMARY"),
-                    Datum::Int(1),
-                    text(&table.columns()[offset].read().name.original()),
-                    Datum::Null,
-                    text(""),
-                    Datum::Null,
-                    Datum::Int(0),
-                    text("YES"),
-                    text("YES"),
-                    Datum::Int(0),
-                    Datum::Null,
-                ],
-            ));
-        }
-        for index in table.indexes() {
-            // Go `setDataFromIndex`: a common handle's primary key is the
-            // clustered index; `ConditionExprString` is a partial index's
-            // predicate.
-            let clustered = if index.clustered_primary { "YES" } else { "NO" };
-            let predicate = table
-                .partial_index_condition_string(index.read().id)
-                .map_or(Datum::Null, |condition| text(&condition));
-            for (position, offset) in index.column_offsets.iter().enumerate() {
-                let column = &table.columns()[*offset];
-                let prefix = index.prefix_length(position);
-                // An expression key part is a hidden column: Go reports
-                // COLUMN_NAME 'NULL' beside its expression text.
-                let generated_expr = column
-                    .generated
-                    .as_ref()
-                    .filter(|_| table.is_hidden(*offset))
-                    .map(|generated| generated.expr_text.clone());
-                entries.push((
-                    schema.go_to_lower(),
-                    meta_key.clone(),
-                    vec![
-                        text(&schema),
-                        text(&table_name),
-                        Datum::Int(i64::from(!index.read().unique)),
-                        text(index.read().name.original()),
-                        Datum::Int(position as i64 + 1),
-                        match &generated_expr {
-                            Some(_) => text("NULL"),
-                            None => text(column.read().name.original()),
-                        },
-                        if prefix == UNSPECIFIED_LENGTH {
-                            Datum::Null
-                        } else {
-                            Datum::Int(prefix)
-                        },
-                        text(&index.read().comment),
-                        match &generated_expr {
-                            Some(expr) => text(expr),
-                            None => Datum::Null,
-                        },
-                        Datum::Int(index.read().id),
-                        text(if !index.read().invisible { "YES" } else { "NO" }),
-                        text(clustered),
-                        Datum::Int(i64::from(index.read().global)),
-                        predicate.clone(),
-                    ],
-                ));
-            }
+/// Go `memtableRetriever.setDataFromIndexes`.
+fn set_data_from_indexes(
+    catalog: &SessionExtendedInfoSchema,
+    visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
+) -> Result<Vec<Vec<Datum>>, DriverError> {
+    let mut rows = Vec::new();
+    for (schema, table) in list_visible_tables(catalog, visibility, ex, ANY_PRIV)? {
+        set_data_from_index(schema.original(), &table.read(), &mut rows);
+    }
+    Ok(rows)
+}
+
+/// Go `memtableRetriever.setDataFromIndex`: a common handle's primary key is
+/// the clustered index, and `PREDICATE` a partial index's condition.
+fn set_data_from_index(schema: &str, table: &TableInfo, rows: &mut Vec<Vec<Datum>>) {
+    let table_name = table.name.original();
+    if table.pk_is_handle {
+        if let Some(column) = table.get_pk_col_info() {
+            rows.push(vec![
+                text(schema),
+                text(table_name),
+                Datum::Int(0),
+                text("PRIMARY"),
+                Datum::Int(1),
+                text(column.read().name.original()),
+                Datum::Null,
+                text(""),
+                Datum::Null,
+                Datum::Int(0),
+                text("YES"),
+                text("YES"),
+                Datum::Int(0),
+                Datum::Null,
+            ]);
         }
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    entries.into_iter().map(|(_, _, row)| row).collect()
+    let columns: Vec<_> = table.columns.iter_deref().collect();
+    for index in table.indices.iter_deref() {
+        let index = index.read();
+        if index.state != SchemaState::PUBLIC {
+            continue;
+        }
+        let clustered = table.is_common_handle && index.primary;
+        for (key, sequence) in index.columns.iter_deref().zip(1..) {
+            let key = key.read();
+            let (column_name, expression) = key_part_cells(&columns[key.offset as usize].read());
+            rows.push(vec![
+                text(schema),
+                text(table_name),
+                Datum::Int(i64::from(!index.unique)),
+                text(index.name.original()),
+                Datum::Int(sequence),
+                column_name,
+                sub_part(key.length),
+                text(&index.comment),
+                expression,
+                Datum::Int(index.id),
+                text(if index.invisible { "NO" } else { "YES" }),
+                text(if clustered { "YES" } else { "NO" }),
+                Datum::Int(i64::from(index.global)),
+                if index.condition_expr_string.is_empty() { Datum::Null } else { text(&index.condition_expr_string) },
+            ]);
+        }
+    }
 }
 
 /// Go `memtableRetriever.setDataForMetricTables`: one row per metric table,
@@ -2510,28 +1959,33 @@ fn plugins_rows() -> Vec<Vec<Datum>> {
     Vec::new()
 }
 
-/// Go setDataFromSequences reads the schema definition, never allocator state.
-fn sequences_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility) -> Vec<Vec<Datum>> {
-    visible_tables(catalog, visibility, ANY_PRIV)
-        .into_iter()
-        .filter_map(|(schema, name)| {
-            let sequence = catalog.sequence_in(&schema, &name)?;
-            let info = sequence.allocator.info();
-            Some(vec![
-                text(CATALOG),
-                text(&schema),
-                text(&sequence.name),
-                Datum::Int(i64::from(info.cache)),
-                Datum::Int(info.cache_value),
-                Datum::Int(i64::from(info.cycle)),
-                Datum::Int(info.increment),
-                Datum::Int(info.max_value),
-                Datum::Int(info.min_value),
-                Datum::Int(info.start),
-                text(&sequence.comment),
-            ])
-        })
-        .collect()
+/// Go `memtableRetriever.setDataFromSequences`: the sequences' definitions,
+/// never the allocators' state.
+fn set_data_from_sequences(
+    catalog: &SessionExtendedInfoSchema,
+    visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
+) -> Result<Vec<Vec<Datum>>, DriverError> {
+    let mut rows = Vec::new();
+    for (schema, table) in list_visible_tables(catalog, visibility, ex, ANY_PRIV)? {
+        let table = table.read();
+        let Some(sequence) = &table.sequence else { continue };
+        let sequence = sequence.read();
+        rows.push(vec![
+            text(CATALOG),
+            text(schema.original()),
+            text(table.name.original()),
+            Datum::Int(i64::from(sequence.cache)),
+            Datum::Int(sequence.cache_value),
+            Datum::Int(i64::from(sequence.cycle)),
+            Datum::Int(sequence.increment),
+            Datum::Int(sequence.max_value),
+            Datum::Int(sequence.min_value),
+            Datum::Int(sequence.start),
+            text(&sequence.comment),
+        ]);
+    }
+    Ok(rows)
 }
 
 /// Go `tiflashTargetTableName`: the TiFlash system table each table reads.
@@ -2618,7 +2072,7 @@ pub(crate) fn tiflash_system_table_rows(
     client: Option<&dyn tidb_kv::tiflash_client::TiFlashClient>,
     catalog: &SessionExtendedInfoSchema,
 ) -> Result<Vec<Vec<Datum>>, crate::DriverError> {
-    const MAX_COUNT: usize = 1024;
+    use crate::mem_table::MAX_COUNT;
     if extractor.skip_request {
         return Ok(Vec::new());
     }
@@ -3104,42 +2558,29 @@ mod tiflash_system_table_tests {
     }
 }
 
-/// Every table of `catalog`, with its schema's name, in Go's
-/// `ListSchemasAndTables` order.
-fn all_table_infos(catalog: &SessionExtendedInfoSchema) -> Vec<(String, tidb_model::TableInfo)> {
-    visible_tables(catalog, &SchemaVisibility::unrestricted(), ANY_PRIV)
-        .into_iter()
-        .filter_map(|(schema, table)| {
-            catalog.table_info_by_name(&schema, &table).map(|(_, info)| (schema, info.read().clone()))
-        })
-        .collect()
+/// Go `is.TableByID` with `infoschema.SchemaByTable`: a table under its
+/// schema's name.
+fn table_and_schema_by_id(catalog: &SessionExtendedInfoSchema, table_id: i64) -> Option<SchemaAndTable> {
+    let table = catalog.table_info_by_id(table_id)?;
+    let schema = catalog.schema_by_table(&table.read())?.read().name.clone();
+    Some((schema, table))
 }
 
-/// A table's `(schema name, info)` by ID (Go `is.TableByID` and
-/// `infoschema.SchemaByTable`).
-fn table_info_and_schema_by_id(catalog: &SessionExtendedInfoSchema, table_id: i64) -> Option<(String, tidb_model::TableInfo)> {
-    let info = catalog.table_info_by_id(table_id)?.read().clone();
-    let schema = catalog.schema_name_by_table_id(table_id)?;
-    Some((schema, info))
-}
-
-/// Go master `memtableRetriever.setDataFromTiDBMViews`.
-fn tidb_mviews_rows(
+/// Go `memtableRetriever.setDataFromTiDBMViews`.
+fn set_data_from_tidb_mviews(
     catalog: &SessionExtendedInfoSchema,
     visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
     zone: &tidb_datatype::SessionTimeZone,
-) -> Vec<Vec<Datum>> {
+) -> Result<Vec<Vec<Datum>>, DriverError> {
     let mut rows = Vec::new();
-    for (schema, table) in all_table_infos(catalog) {
-        let Some(mview) = table.materialized_view.as_ref().map(|info| info.read().clone()) else {
-            continue;
-        };
-        if !visibility.allows(&schema, table.name.original(), ANY_PRIV) {
-            continue;
-        }
+    for (schema, table) in list_visible_tables(catalog, visibility, ex, ANY_PRIV)? {
+        let table = table.read();
+        let Some(mview) = &table.materialized_view else { continue };
+        let mview = mview.read();
         rows.push(vec![
             text(CATALOG),
-            text(&schema),
+            text(schema.original()),
             Datum::Int(table.id),
             text(table.name.original()),
             text(&mview.sql_content),
@@ -3150,25 +2591,66 @@ fn tidb_mviews_rows(
             text(&mview.refresh_next),
         ]);
     }
-    rows
+    Ok(rows)
 }
 
-/// Go master `memtableRetriever.setDataFromTiDBMLogs`: a log is shown to a
-/// session that may SELECT it or its base table.
-fn tidb_mlogs_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility) -> Vec<Vec<Datum>> {
+/// Go `mlogBaseTableInfo`: the base table of a log, its name empty when the
+/// table is gone.
+struct MLogBaseTableInfo {
+    schema: String,
+    id: i64,
+    name: String,
+}
+
+/// Go `newMLogBaseTableInfoFromBaseTable`.
+fn new_mlog_base_table_info_from_base_table((schema, table): &SchemaAndTable) -> MLogBaseTableInfo {
+    let table = table.read();
+    MLogBaseTableInfo {
+        schema: schema.original().to_owned(),
+        id: table.id,
+        name: table.name.original().to_owned(),
+    }
+}
+
+/// Go `getMLogBaseTableInfo`.
+fn get_mlog_base_table_info(catalog: &SessionExtendedInfoSchema, (schema, table): &SchemaAndTable) -> MLogBaseTableInfo {
+    let id = table.read().materialized_view_log.as_ref().map_or(0, |info| info.read().base_table_id);
+    if let Some(base) = (id != 0).then(|| table_and_schema_by_id(catalog, id)).flatten() {
+        return new_mlog_base_table_info_from_base_table(&base);
+    }
+    MLogBaseTableInfo { schema: schema.original().to_owned(), id, name: String::new() }
+}
+
+/// Go `memtableRetriever.setDataFromTiDBMLogs`: a log is shown to a session
+/// that may SELECT it or its base table.
+fn set_data_from_tidb_mlogs(
+    catalog: &SessionExtendedInfoSchema,
+    visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
+) -> Result<Vec<Vec<Datum>>, DriverError> {
+    let filter_base = ex.has_base_table_predicates();
+    let listed: Vec<(SchemaAndTable, MLogBaseTableInfo)> = if filter_base && !ex.has_mlog_predicates() {
+        let listed = ex.list_schemas_and_tables_by_base(catalog).map_err(|error| error.to_mysql_error())?;
+        listed.into_iter().map(|(mlog, base)| (mlog, new_mlog_base_table_info_from_base_table(&base))).collect()
+    } else {
+        let listed = ex.list_schemas_and_tables(catalog).map_err(|error| error.to_mysql_error())?;
+        listed
+            .into_iter()
+            .map(|mlog| {
+                let base = get_mlog_base_table_info(catalog, &mlog);
+                (mlog, base)
+            })
+            // Go `filterMLogCandidatesByBasePredicates`.
+            .filter(|(_, base)| !filter_base || !ex.filter_base_table(&base.schema, &base.name, base.id))
+            .collect()
+    };
     let mut rows = Vec::new();
-    for (schema, table) in all_table_infos(catalog) {
-        let Some(mlog) = table.materialized_view_log.as_ref().map(|info| info.read().clone()) else {
-            continue;
-        };
-        // Go `getMLogBaseTableInfo`.
-        let base_id = mlog.base_table_id;
-        let (base_schema, base_name) = match (base_id != 0).then(|| table_info_and_schema_by_id(catalog, base_id)).flatten() {
-            Some((base_schema, base)) => (base_schema, base.name.original().to_owned()),
-            None => (schema.clone(), String::new()),
-        };
-        let need_output = visibility.allows(&schema, table.name.original(), PrivMask::Select)
-            || (!base_name.is_empty() && visibility.allows(&base_schema, &base_name, PrivMask::Select));
+    for ((schema, table), base) in listed {
+        let table = table.read();
+        let Some(mlog) = &table.materialized_view_log else { continue };
+        let mlog = mlog.read();
+        let need_output = visibility.allows(schema.lowercase(), table.name.lowercase(), PrivMask::Select)
+            || (!base.name.is_empty() && visibility.allows(&base.schema.go_to_lower(), &base.name.go_to_lower(), PrivMask::Select));
         if !need_output {
             continue;
         }
@@ -3182,86 +2664,98 @@ fn tidb_mlogs_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisib
         };
         rows.push(vec![
             text(CATALOG),
-            text(&schema),
+            text(schema.original()),
             Datum::Int(table.id),
             text(table.name.original()),
             text(&columns.join(",")),
             text(CATALOG),
-            text(&base_schema),
-            Datum::Int(base_id),
-            text(&base_name),
+            text(&base.schema),
+            Datum::Int(base.id),
+            text(&base.name),
             purge(&mlog.purge_method),
             purge(&mlog.purge_start_with),
             purge(&mlog.purge_next),
         ]);
     }
-    rows
+    Ok(rows)
 }
 
-/// Go master `memtableRetriever.setDataFromTiDBTableMViewDependencies`: one
-/// row per base table, its log and each dependent view, shown to a session
-/// that may SELECT the base table, its log or the view.
-fn tidb_table_mview_dependencies_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility) -> Vec<Vec<Datum>> {
+/// Go `getBaseTableMLogInfo`: the name of the log `mlog_id`.
+fn get_base_table_mlog_name(catalog: &SessionExtendedInfoSchema, mlog_id: i64) -> Option<String> {
+    let mlog = catalog.table_info_by_id(mlog_id).filter(|_| mlog_id != 0)?;
+    let mlog = mlog.read();
+    mlog.materialized_view_log.as_ref().map(|_| mlog.name.original().to_owned())
+}
+
+/// Go `getBaseTableMViewDependencies`: the materialized views over a base
+/// table, in name order.
+fn get_base_table_mview_dependencies(
+    catalog: &SessionExtendedInfoSchema,
+    base: &tidb_model::table::MaterializedViewBaseInfo,
+) -> Vec<SchemaAndTable> {
+    let mut seen = std::collections::HashSet::new();
+    let mut deps: Vec<SchemaAndTable> = base
+        .mview_ids
+        .iter()
+        .filter(|id| seen.insert(**id))
+        .filter_map(|id| table_and_schema_by_id(catalog, *id))
+        .filter(|(_, mview)| mview.read().materialized_view.is_some())
+        .collect();
+    deps.sort_by_cached_key(|(schema, mview)| {
+        let mview = mview.read();
+        (schema.lowercase().to_owned(), mview.name.lowercase().to_owned(), mview.id)
+    });
+    deps
+}
+
+/// Go `memtableRetriever.setDataFromTiDBTableMViewDependencies`: one row per
+/// base table, its log and each dependent view, shown to a session that may
+/// SELECT the base table, its log or the view.
+fn set_data_from_tidb_table_mview_dependencies(
+    catalog: &SessionExtendedInfoSchema,
+    visibility: &SchemaVisibility,
+    ex: &InfoSchemaBaseExtractor,
+) -> Result<Vec<Vec<Datum>>, DriverError> {
+    let (by_mlog, by_mview) = (ex.has_mlog_predicates(), ex.has_mview_predicates());
+    let listed = match (ex.has_table_predicates(), by_mlog, by_mview) {
+        (false, true, _) => ex.list_schemas_and_tables_by_mlog(catalog),
+        (false, false, true) => ex.list_schemas_and_tables_by_mview(catalog),
+        _ => ex.list_schemas_and_tables(catalog),
+    };
     let mut rows = Vec::new();
-    for (schema, table) in all_table_infos(catalog) {
-        let Some(base) = table.materialized_view_base.as_ref().map(|info| info.read().clone()) else {
-            continue;
-        };
-        // Go `getBaseTableMLogInfo`.
-        if base.mlog_id == 0 {
+    for (schema, table) in listed.map_err(|error| error.to_mysql_error())? {
+        let table = table.read();
+        let Some(base) = &table.materialized_view_base else { continue };
+        let base = base.read();
+        let Some(mlog_name) = get_base_table_mlog_name(catalog, base.mlog_id) else { continue };
+        if by_mlog && ex.filter_mview_dependency_by_mlog_predicates(&mlog_name, base.mlog_id) {
             continue;
         }
-        let Some(mlog_name) = catalog
-            .table_info_by_id(base.mlog_id)
-            .filter(|mlog| mlog.read().materialized_view_log.is_some())
-            .map(|mlog| mlog.read().name.original().to_owned())
-        else {
-            continue;
-        };
-        let need_output = visibility.allows(&schema, table.name.original(), PrivMask::Select)
-            || visibility.allows(&schema, &mlog_name.go_to_lower(), PrivMask::Select);
-        // Go `getBaseTableMViewDependencies`.
-        let mut seen = std::collections::HashSet::new();
-        let mut deps: Vec<(String, i64, String)> = Vec::new();
-        for mview_id in base.mview_ids.iter().copied() {
-            if seen.contains(&mview_id) {
+        let need_output = visibility.allows(schema.lowercase(), table.name.lowercase(), PrivMask::Select)
+            || visibility.allows(schema.lowercase(), &mlog_name.go_to_lower(), PrivMask::Select);
+        for (mview_schema, mview) in get_base_table_mview_dependencies(catalog, &base) {
+            let mview = mview.read();
+            if !need_output && !visibility.allows(mview_schema.lowercase(), mview.name.lowercase(), PrivMask::Select) {
                 continue;
             }
-            let Some((mview_schema, mview)) = table_info_and_schema_by_id(catalog, mview_id) else {
-                continue;
-            };
-            if mview.materialized_view.is_none() {
-                continue;
-            }
-            seen.insert(mview_id);
-            deps.push((mview_schema, mview.id, mview.name.original().to_owned()));
-        }
-        deps.sort_by(|(left_schema, left_id, left_name), (right_schema, right_id, right_name)| {
-            left_schema
-                .go_to_lower()
-                .cmp(&right_schema.go_to_lower())
-                .then_with(|| left_name.go_to_lower().cmp(&right_name.go_to_lower()))
-                .then_with(|| left_id.cmp(right_id))
-        });
-        for (mview_schema, mview_id, mview_name) in deps {
-            if !(need_output || visibility.allows(&mview_schema, &mview_name.go_to_lower(), PrivMask::Select)) {
+            if by_mview && ex.filter_mview_dependency_by_mview_predicates(mview_schema.original(), mview.name.original(), mview.id) {
                 continue;
             }
             rows.push(vec![
                 text(CATALOG),
-                text(&schema),
+                text(schema.original()),
                 Datum::Int(table.id),
                 text(table.name.original()),
                 Datum::Int(base.mlog_id),
                 text(&mlog_name),
                 text(CATALOG),
-                text(&mview_schema),
-                Datum::Int(mview_id),
-                text(&mview_name),
+                text(mview_schema.original()),
+                Datum::Int(mview.id),
+                text(mview.name.original()),
             ]);
         }
     }
-    rows
+    Ok(rows)
 }
 
 /// Go `dataForAnalyzeStatusHelper` over the recorded jobs.

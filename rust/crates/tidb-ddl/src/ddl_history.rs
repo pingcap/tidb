@@ -14,6 +14,12 @@
 
 //! Go `ddl_history.go`: the cluster's running and historical DDL jobs.
 
+use tidb_ddl_build::plan_error::DdlPlanError;
+use tidb_ddl_jobsubmit::wrap_key_2_string;
+use tidb_kv::transaction::BufferMutation;
+use tidb_meta::key;
+use tidb_model::Job;
+
 /// The cluster's DDL jobs, Go's `mysql.tidb_ddl_job` and meta
 /// `DDLJobHistory`, where a front end keeps them in a shared store rather
 /// than in its own catalog.
@@ -127,6 +133,9 @@ pub struct DdlInfo {
 /// Go `DefNumGetDDLHistoryJobs`.
 pub const DEF_NUM_GET_DDL_HISTORY_JOBS: i32 = 2048;
 
+/// Go `DefNumHistoryJobs`: the default number of history jobs.
+pub const DEF_NUM_HISTORY_JOBS: usize = 10;
+
 /// Go `ScanHistoryDDLJobs`: without a start, the last `limit` (default
 /// [`DEF_NUM_GET_DDL_HISTORY_JOBS`]) history jobs; with one, a limit is
 /// required and the jobs run down from `start_job_id`.
@@ -191,6 +200,108 @@ pub fn compact_cancelled_job_args_for_history(job: &mut tidb_model::Job) -> bool
         }
     }
     true
+}
+
+fn is_entry_too_large(error: &tidb_terror::MysqlError) -> bool {
+    error.code == tidb_errno::errcode::ErrEntryTooLarge
+}
+
+/// Go `ddl.AddHistoryDDLJob` on the step's session: `addHistoryDDLJob2Table`'s
+/// `insert ignore` (whose failure Go only logs), then the meta
+/// `DDLJobHistory` entry. A cancelled job too large for either is retried
+/// once with compacted arguments.
+pub(crate) fn add_history_ddl_job(
+    session: &crate::job_txn::StepSession,
+    start_ts: u64,
+    job: &mut Job,
+    update_raw_args: bool,
+    writes: &mut Vec<BufferMutation>,
+) -> Result<(), DdlPlanError> {
+    let encoded = job.encode(update_raw_args).map_err(|error| DdlPlanError::Encode(error.to_string()))?;
+    let table_err = add_history_ddl_job_2_table(session, start_ts, job, &encoded).err();
+    if let Some(error) = &table_err {
+        if job.is_cancelled() && is_entry_too_large(error) && compact_cancelled_job_args_for_history(job) {
+            return add_history_ddl_job_once(session, start_ts, job, writes);
+        }
+        log_history_table_failure(error);
+    }
+    // We always add the history DDL job to the job list at this moment.
+    let meta_err = add_meta_history_ddl_job(job, encoded, writes);
+    if let Err(error) = &meta_err {
+        if job.is_cancelled()
+            && error.equal(&tidb_kv::kv_errors::ERR_ENTRY_TOO_LARGE)
+            && compact_cancelled_job_args_for_history(job)
+        {
+            if table_err.is_some() {
+                return add_history_ddl_job_once(session, start_ts, job, writes);
+            }
+            let encoded = job.encode(true).map_err(|error| DdlPlanError::Encode(error.to_string()))?;
+            return add_meta_history_ddl_job(job, encoded, writes);
+        }
+    }
+    meta_err
+}
+
+/// Go `addHistoryDDLJobOnce`, with `updateRawArgs`.
+fn add_history_ddl_job_once(
+    session: &crate::job_txn::StepSession,
+    start_ts: u64,
+    job: &mut Job,
+    writes: &mut Vec<BufferMutation>,
+) -> Result<(), DdlPlanError> {
+    let encoded = job.encode(true).map_err(|error| DdlPlanError::Encode(error.to_string()))?;
+    if let Err(error) = add_history_ddl_job_2_table(session, start_ts, job, &encoded) {
+        log_history_table_failure(&error);
+    }
+    add_meta_history_ddl_job(job, encoded, writes)
+}
+
+fn log_history_table_failure(error: &tidb_terror::MysqlError) {
+    tidb_ddl_logutil::ddl_logger().info(
+        "failed to add DDL job to history table",
+        &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+    );
+}
+
+/// Go `addHistoryDDLJob2Table`.
+fn add_history_ddl_job_2_table(
+    session: &crate::job_txn::StepSession,
+    start_ts: u64,
+    job: &Job,
+    encoded: &[u8],
+) -> Result<(), tidb_terror::MysqlError> {
+    let quote = |text: &str| tidb_go_strconv::quote_bytes(text.as_bytes());
+    let sql = format!(
+        "insert ignore into mysql.tidb_ddl_history(job_id, job_meta, db_name, table_name, schema_ids, table_ids, create_time) values ({}, {}, {}, {}, {}, {}, {})",
+        job.id,
+        wrap_key_2_string(encoded),
+        quote(&job.schema_name.to_string()),
+        quote(&job.table_name.to_string()),
+        quote(&job.schema_id.to_string()),
+        quote(&job.table_id.to_string()),
+        // Go `model.TSConvert2Time(job.StartTS).String()`.
+        quote(&tidb_go_time_layout::go_unix_milli_string(
+            tidb_model::GoTime::from_tso(job.start_ts).unix_milli(),
+        )),
+    );
+    session.execute(start_ts, &sql, "insert_history", &[]).map(|_| ())
+}
+
+/// Go `Mutator.AddHistoryDDLJob`: the meta `DDLJobHistory` entry, refused
+/// like the memory buffer's `Set` when the entry is larger than
+/// `txn-entry-size-limit` (the write itself is buffered until the step
+/// commits).
+fn add_meta_history_ddl_job(job: &Job, encoded: Vec<u8>, writes: &mut Vec<BufferMutation>) -> Result<(), DdlPlanError> {
+    let key = key::ddl_job_history_kv_key(job.id);
+    let size = (key.len() + encoded.len()) as u64;
+    let limit = tidb_kv::txn_entry_size_limit();
+    if size > limit {
+        return Err(DdlPlanError::Source(
+            tidb_kv::kv_errors::ERR_ENTRY_TOO_LARGE.gen_with_stack_by_args(&[(limit as i64).into(), (size as i64).into()]),
+        ));
+    }
+    writes.push(BufferMutation::set(key, encoded)?);
+    Ok(())
 }
 
 #[cfg(test)]

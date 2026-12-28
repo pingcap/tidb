@@ -19,20 +19,10 @@
 use tidb_datatype::FieldTypeCode;
 use tidb_charset::Collation;
 use tidb_datatype::{FieldNameMetadata, IdentifierMetadata};
+use tidb_mysql::consts::MaxAliasIdentifierLen;
 
-/// The source's MySQL `NotFixedDec` marker.
-pub const NOT_FIXED_DEC: u8 = 31;
 
-/// MySQL's unsigned flag (`mysql.UnsignedFlag`).
-pub const UNSIGNED_FLAG: u16 = 1 << 5;
 
-/// MySQL's not-null flag (`mysql.NotNullFlag`).
-///
-/// The seed catalog currently stores nullable-by-default column declarations,
-/// but planner-owned fields may already carry this flag. Outer-join metadata
-/// must clear it on the null-extended side instead of retaining an impossible
-/// NOT NULL wire declaration.
-pub const NOT_NULL_FLAG: u16 = 1;
 
 /// Source metadata required by `ConvertColumnInfo`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,8 +85,6 @@ pub struct AdaptedResultField {
     pub field_type: ResultFieldTypeMetadata,
 }
 
-/// MySQL's maximum alias identifier length (`mysql.MaxAliasIdentifierLen`).
-pub const MAX_ALIAS_IDENTIFIER_LEN: usize = 256;
 
 impl AdaptedResultField {
     /// Projects the adapter output into the metadata view consumed by the
@@ -202,7 +190,7 @@ fn truncate_alias(identifier: &IdentifierMetadata) -> IdentifierMetadata {
 }
 
 fn truncate_alias_part(value: &str) -> String {
-    tidb_hack::raw_bytes::byte_prefix(value, MAX_ALIAS_IDENTIFIER_LEN).0.into_owned()
+    tidb_hack::raw_bytes::byte_prefix(value, MaxAliasIdentifierLen).0.into_owned()
 }
 
 #[cfg(test)]

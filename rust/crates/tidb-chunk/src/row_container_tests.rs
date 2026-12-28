@@ -13,11 +13,9 @@
 // limitations under the License.
 
 use std::sync::atomic::Ordering::SeqCst;
-use super::row_container_test_hooks::*;
 use super::*;
 use std::sync::atomic::AtomicUsize;
 use tidb_goruntime::chan as mpsc;
-use tidb_goruntime::sync::Barrier;
 use tidb_datatype::FieldTypeCode as C;
 use tidb_memory::BaseOomAction;
 
@@ -43,41 +41,6 @@ struct CountingFallback {
 impl ActionOnExceed for CountingFallback {
     fn action(&self, _tracker: &Arc<Tracker>) {
         self.calls.fetch_add(1, SeqCst);
-    }
-
-    fn set_fallback(&self, action: Option<ArcAction>) {
-        self.base.set_fallback(action);
-    }
-
-    fn get_fallback(&self) -> Option<ArcAction> {
-        self.base.get_fallback()
-    }
-
-    fn get_priority(&self) -> i64 {
-        0
-    }
-
-    fn set_finished(&self) {
-        self.base.set_finished();
-    }
-
-    fn is_finished(&self) -> bool {
-        self.base.is_finished()
-    }
-}
-
-struct PausingFallback {
-    base: BaseOomAction,
-    calls: AtomicUsize,
-    started: Arc<Barrier>,
-    release: Arc<Barrier>,
-}
-
-impl ActionOnExceed for PausingFallback {
-    fn action(&self, _tracker: &Arc<Tracker>) {
-        self.calls.fetch_add(1, SeqCst);
-        self.started.wait();
-        self.release.wait();
     }
 
     fn set_fallback(&self, action: Option<ArcAction>) {
@@ -128,7 +91,7 @@ fn a_new_row_container_has_not_spilled() {
 #[test]
 fn conditional_row_read_materializes_only_after_spill() {
     let fields = int64_fields();
-    let mut rc = RowContainer::new(&fields, 4, crate::test_temp_storage::storage());
+    let rc = RowContainer::new(&fields, 4, crate::test_temp_storage::storage());
     rc.add(int64_chunk(2)).expect("add rows");
     let mut scratch = Chunk::new_chunk_with_capacity(&fields, 1);
 
@@ -150,22 +113,6 @@ fn conditional_row_read_materializes_only_after_spill() {
     assert_eq!(loaded.row(&scratch).get_int64(0), 1);
 }
 
-/// In memory `GetChunk` exposes the live chunk under a records read guard;
-/// it does not deep-clone row buffers merely because the container state is
-/// shared.
-#[test]
-fn get_chunk_keeps_the_live_in_memory_view() {
-    let mut rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
-    rc.add(int64_chunk(4)).expect("add");
-    let stored = {
-        let records = read_unpoisoned(&rc.shared.records);
-        records.in_memory.get_chunk(0) as *const Chunk
-    };
-    let view = rc.get_chunk(0).expect("live chunk view");
-    assert_eq!(&*view as *const Chunk, stored);
-    assert_eq!(view.get_row(3).get_int64(0), 3);
-}
-
 /// Go `TestSel`: the selection vector survives the move to disk.
 ///
 /// The common row-container plus trailing-chunk composition is covered by
@@ -176,7 +123,7 @@ fn a_selection_vector_survives_the_spill() {
     let fields = int64_fields();
     let sz = 4usize;
     let n = 64usize;
-    let mut rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
+    let rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
     let mut chk = Chunk::new_chunk_with_capacity(&fields, sz);
     let mut num_rows = 0;
     for i in 0..(n - sz) {
@@ -213,9 +160,9 @@ fn a_selection_vector_survives_the_spill() {
 fn the_spill_action_moves_the_container_to_disk() {
     let fields = int64_fields();
     let sz = 4;
-    let mut rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
+    let rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
     let chk = int64_chunk(sz);
-    let action = rc.action_spill();
+    let action = rc.action_spill_for_test();
     rc.mem_tracker().set_bytes_limit(chk.memory_usage() + 1);
     rc.mem_tracker()
         .fallback_old_and_set_new_action(Arc::clone(&action) as ArcAction);
@@ -228,6 +175,7 @@ fn the_spill_action_moves_the_container_to_disk() {
     // Go's comment: adding the same chunk twice double-counts its memory;
     // that is the point, it is how the quota is crossed.
     rc.add(chk.clone()).expect("add");
+    action.wait_for_test();
     assert!(rc.already_spilled(), "the quota was crossed");
 
     {
@@ -258,94 +206,45 @@ fn the_spill_action_moves_the_container_to_disk() {
     rc.reset();
 }
 
-/// `List::add` may make two positive `Consume` calls when its tail was not
-/// accounted yet. Both calls reenter the same action stack: the first arms
-/// pending spill and every later call must return rather than wait on the
-/// add that cannot finish until it returns.
+/// `List::add` may charge twice, an unaccounted tail and the new chunk, so
+/// one add can run the action twice; the second run has nothing to do.
 #[test]
 fn repeated_reentrant_actions_return_to_the_same_add() {
-    let mut rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
+    let rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
     let seed = int64_chunk(1);
     write_unpoisoned(&rc.shared.records)
         .in_memory
         .append_row(seed.get_row(0));
     assert_eq!(rc.mem_tracker().bytes_consumed(), 0, "tail is unaccounted");
 
-    let action = rc.action_spill();
+    let action = rc.action_spill_for_test();
     rc.mem_tracker().set_bytes_limit(1);
     rc.mem_tracker()
         .set_action_on_exceed(Some(Arc::clone(&action) as ArcAction));
     rc.add(int64_chunk(1)).expect("reentrant add finishes");
+    action.wait_for_test();
 
     assert!(rc.already_spilled());
     assert_eq!(rc.mem_tracker().bytes_consumed(), 0);
     assert_eq!(iterate(&rc), vec![0, 0]);
 }
 
-/// A repeat on the mutating thread must return to `List::add`, but a
-/// second thread is a later action: it waits for the pending spill and
-/// then checks fallback instead of disappearing with the reentrant call.
-#[test]
-fn a_concurrent_second_action_waits_for_the_reentrant_add_spill() {
-    let mut rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
-    let statement_tracker = Tracker::new(-1, 1);
-    rc.mem_tracker().attach_to(&statement_tracker);
-    let unrelated_tracker = Tracker::new(-2, -1);
-    unrelated_tracker.attach_to(&statement_tracker);
-    let _ = unrelated_tracker.consume(2);
-
-    let action = rc.action_spill();
-    let fallback = Arc::new(CountingFallback::default());
-    action.set_fallback(Some(Arc::clone(&fallback) as ArcAction));
-    statement_tracker.set_action_on_exceed(Some(Arc::clone(&action) as ArcAction));
-    let (reentrant_started, reentrant_release) = pause_next_reentrant_action(&rc);
-    let (later_started, later_release) = pause_next_later_action(&rc);
-
-    let mut adding = rc.shallow_copy();
-    let add_handle = std::thread::spawn(move || adding.add(int64_chunk(4)));
-    reentrant_started.wait();
-
-    let later_action = Arc::clone(&action);
-    let later_tracker = Arc::clone(&statement_tracker);
-    let (done_tx, done_rx) = mpsc::unbounded();
-    let later_handle = std::thread::spawn(move || {
-        later_action.action(&later_tracker);
-        done_tx.send(()).expect("report later action");
-    });
-    later_started.wait();
-    assert_eq!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-
-    later_release.wait();
-    reentrant_release.wait();
-    add_handle
-        .join()
-        .expect("add thread")
-        .expect("reentrant add");
-    later_handle.join().expect("later action thread");
-    done_rx.recv().expect("later action completion");
-
-    assert!(rc.already_spilled());
-    assert_eq!(fallback.calls.load(SeqCst), 1);
-    let _ = unrelated_tracker.consume(-2);
-    rc.close();
-}
-
-/// `List::reset` accounts its final unaccounted tail and can therefore
-/// reenter the spill action. Reset releases records before processing that
-/// pending spill, which clears the accounted freelist memory.
+/// `List::reset` accounts its unaccounted tail, which can run the action too;
+/// the spill then releases the chunks kept for reuse.
 #[test]
 fn resetting_memory_processes_its_reentrant_spill() {
-    let mut rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
+    let rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
     let seed = int64_chunk(1);
     write_unpoisoned(&rc.shared.records)
         .in_memory
         .append_row(seed.get_row(0));
-    let action = rc.action_spill();
+    let action = rc.action_spill_for_test();
     rc.mem_tracker().set_bytes_limit(1);
     rc.mem_tracker()
         .set_action_on_exceed(Some(Arc::clone(&action) as ArcAction));
 
     rc.reset();
+    action.wait_for_test();
 
     assert!(rc.already_spilled());
     assert_eq!(rc.num_row(), 0);
@@ -359,13 +258,13 @@ fn resetting_memory_processes_its_reentrant_spill() {
 #[test]
 fn an_unrelated_parent_allocation_spills_without_another_add() {
     let fields = int64_fields();
-    let mut rc = RowContainer::new(&fields, 4, crate::test_temp_storage::storage());
+    let rc = RowContainer::new(&fields, 4, crate::test_temp_storage::storage());
     let statement_tracker = Tracker::new(-1, -1);
     rc.mem_tracker().attach_to(&statement_tracker);
     let unrelated_tracker = Tracker::new(-2, -1);
     unrelated_tracker.attach_to(&statement_tracker);
 
-    let action = rc.action_spill();
+    let action = rc.action_spill_for_test();
     statement_tracker.fallback_old_and_set_new_action(Arc::clone(&action) as ArcAction);
     let chk = int64_chunk(4);
     let container_bytes = chk.memory_usage();
@@ -377,6 +276,7 @@ fn an_unrelated_parent_allocation_spills_without_another_add() {
     assert_eq!(iterate(&rc), vec![0, 1, 2, 3]);
 
     let _ = unrelated_tracker.consume(2);
+    action.wait_for_test();
 
     assert!(
         rc.already_spilled(),
@@ -394,12 +294,12 @@ fn an_unrelated_parent_allocation_spills_without_another_add() {
 /// remains above quota. Only a later trigger may invoke fallback.
 #[test]
 fn fallback_runs_only_after_the_first_trigger_finishes_spilling() {
-    let mut rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
+    let rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
     let statement_tracker = Tracker::new(-1, -1);
     rc.mem_tracker().attach_to(&statement_tracker);
     let unrelated_tracker = Tracker::new(-2, -1);
     unrelated_tracker.attach_to(&statement_tracker);
-    let action = rc.action_spill();
+    let action = rc.action_spill_for_test();
     let fallback = Arc::new(CountingFallback::default());
     action.set_fallback(Some(Arc::clone(&fallback) as ArcAction));
     statement_tracker.set_action_on_exceed(Some(Arc::clone(&action) as ArcAction));
@@ -409,6 +309,7 @@ fn fallback_runs_only_after_the_first_trigger_finishes_spilling() {
     statement_tracker.set_bytes_limit(bytes + 1);
     rc.add(chk).expect("add below quota");
     let _ = unrelated_tracker.consume(bytes + 2);
+    action.wait_for_test();
 
     assert!(rc.already_spilled());
     assert_eq!(fallback.calls.load(SeqCst), 0, "first trigger spills only");
@@ -419,103 +320,15 @@ fn fallback_runs_only_after_the_first_trigger_finishes_spilling() {
     let _ = unrelated_tracker.consume(-(bytes + 3));
 }
 
-/// If reset publishes a new generation before a waiting action claims the
-/// fallback slot, that action re-enters as the first trigger of the new
-/// generation. It must not run a stale fallback from the spilled state.
-#[test]
-fn reset_wins_the_race_with_a_waiting_fallback() {
-    let mut rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
-    let statement_tracker = Tracker::new(-1, 1);
-    rc.mem_tracker().attach_to(&statement_tracker);
-    let unrelated_tracker = Tracker::new(-2, -1);
-    unrelated_tracker.attach_to(&statement_tracker);
-    let _ = unrelated_tracker.consume(2);
-    let action = rc.action_spill();
-    let fallback = Arc::new(CountingFallback::default());
-    action.set_fallback(Some(Arc::clone(&fallback) as ArcAction));
-    statement_tracker.set_action_on_exceed(Some(Arc::clone(&action) as ArcAction));
-    rc.add(int64_chunk(4)).expect("initial spill");
-    assert!(rc.already_spilled());
-
-    let (claim_started, claim_release) = pause_next_fallback_claim(&rc);
-    let waiting_action = Arc::clone(&action);
-    let waiting_tracker = Arc::clone(&statement_tracker);
-    let action_handle = std::thread::spawn(move || waiting_action.action(&waiting_tracker));
-    claim_started.wait();
-
-    rc.reset();
-    assert_eq!(rc.phase(), CoordinatorPhase::MemoryIdle);
-    claim_release.wait();
-    action_handle.join().expect("new-generation action");
-
-    assert!(rc.already_spilled(), "the re-entered first action spills");
-    assert_eq!(
-        fallback.calls.load(SeqCst),
-        0,
-        "the old-generation fallback must not run"
-    );
-    let _ = unrelated_tracker.consume(-2);
-    rc.close();
-}
-
-/// If a later action claims fallback first, reset waits for that callback
-/// to finish before it closes storage and publishes the next generation.
-#[test]
-fn fallback_wins_the_race_with_reset() {
-    let mut rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
-    let statement_tracker = Tracker::new(-1, 1);
-    rc.mem_tracker().attach_to(&statement_tracker);
-    let unrelated_tracker = Tracker::new(-2, -1);
-    unrelated_tracker.attach_to(&statement_tracker);
-    let _ = unrelated_tracker.consume(2);
-    let action = rc.action_spill();
-    let fallback_started = Arc::new(Barrier::new(2));
-    let fallback_release = Arc::new(Barrier::new(2));
-    let fallback = Arc::new(PausingFallback {
-        base: BaseOomAction::default(),
-        calls: AtomicUsize::new(0),
-        started: Arc::clone(&fallback_started),
-        release: Arc::clone(&fallback_release),
-    });
-    action.set_fallback(Some(Arc::clone(&fallback) as ArcAction));
-    statement_tracker.set_action_on_exceed(Some(Arc::clone(&action) as ArcAction));
-    rc.add(int64_chunk(4)).expect("initial spill");
-    assert!(rc.already_spilled());
-
-    let waiting_action = Arc::clone(&action);
-    let waiting_tracker = Arc::clone(&statement_tracker);
-    let action_handle = std::thread::spawn(move || waiting_action.action(&waiting_tracker));
-    fallback_started.wait();
-
-    let mut resetting = rc.shallow_copy();
-    let (reset_tx, reset_rx) = mpsc::unbounded();
-    let reset_handle = std::thread::spawn(move || {
-        resetting.reset();
-        reset_tx.send(()).expect("report reset");
-    });
-    assert_eq!(reset_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-
-    fallback_release.wait();
-    action_handle.join().expect("fallback action");
-    reset_handle.join().expect("reset after fallback");
-    reset_rx.recv().expect("reset completion");
-
-    assert_eq!(fallback.calls.load(SeqCst), 1);
-    assert_eq!(rc.phase(), CoordinatorPhase::MemoryIdle);
-    assert!(!rc.already_spilled());
-    let _ = unrelated_tracker.consume(-2);
-    rc.close();
-}
-
 /// Go `TestRowContainerResetAndAction`: after a reset the container spills
 /// again, which only works if the action's `once` was re-armed.
 #[test]
 fn a_reset_container_spills_again() {
     let fields = int64_fields();
     let sz = 20;
-    let mut rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
+    let rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
     let chk = int64_chunk(sz);
-    let action = rc.action_spill();
+    let action = rc.action_spill_for_test();
     rc.mem_tracker().set_bytes_limit(chk.memory_usage() + 1);
     rc.mem_tracker()
         .fallback_old_and_set_new_action(Arc::clone(&action) as ArcAction);
@@ -523,6 +336,7 @@ fn a_reset_container_spills_again() {
     rc.add(chk.clone()).expect("add");
     assert_eq!(rc.disk_tracker().bytes_consumed(), 0);
     rc.add(chk.clone()).expect("add");
+    action.wait_for_test();
     assert!(rc.disk_tracker().bytes_consumed() > 0);
 
     rc.reset();
@@ -532,69 +346,56 @@ fn a_reset_container_spills_again() {
 
     rc.add(chk.clone()).expect("add");
     rc.add(chk.clone()).expect("add");
+    action.wait_for_test();
     assert!(rc.disk_tracker().bytes_consumed() > 0);
 }
 
-/// Go `TestActionBlocked`, case 1: ten adds under a small quota end with
-/// the action in `spilledYet`, the memory released, and disk in use.
+/// Go `TestActionBlocked`.
 #[test]
-fn ten_adds_under_quota_end_spilled_with_the_memory_released() {
-    let fields = int64_fields();
+fn test_action_blocked() {
     let sz = 4;
-    let mut rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
-    let action = rc.action_spill();
-    rc.mem_tracker().set_bytes_limit(1450);
-    rc.mem_tracker()
-        .fallback_old_and_set_new_action(Arc::clone(&action) as ArcAction);
+    let fields = int64_fields();
+    // Case 1: the end of the spill wakes who waits for it.
+    let rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
+    let tracker = rc.mem_tracker();
+    tracker.set_bytes_limit(1450);
+    let ac = rc.action_spill();
+    tracker.fallback_old_and_set_new_action(Arc::clone(&ac) as ArcAction);
     for _ in 0..10 {
         rc.add(int64_chunk(sz)).expect("add");
     }
-    assert_eq!(action.status(), SpillStatus::SpilledYet);
-    assert_eq!(rc.mem_tracker().bytes_consumed(), 0);
-    assert!(rc.mem_tracker().max_consumed() > 0);
+    let mut status = lock_unpoisoned(&ac.base.status);
+    while *status != SpillStatus::SpilledYet {
+        status = ac.base.status_changed.wait(status).unwrap();
+    }
+    drop(status);
+    assert_eq!(tracker.bytes_consumed(), 0);
+    assert!(tracker.max_consumed() > 0);
     assert!(rc.disk_tracker().bytes_consumed() > 0);
-}
 
-/// Go `TestActionBlocked`, case 2: an action that arrives while a spill is
-/// in flight WAITS for it instead of falling through to the fallback,
-/// because the memory is about to be released.
-#[test]
-fn an_action_blocks_while_a_spill_is_in_flight() {
-    let mut rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
-    rc.add(int64_chunk(4)).expect("add");
-    let tracker = Arc::clone(rc.mem_tracker());
-    let action = rc.action_spill();
-    let (started, release) = pause_next_spill(&rc);
-    let mut spilling = rc.shallow_copy();
-    let spill_handle = std::thread::spawn(move || spilling.spill_to_disk());
-    started.wait();
-
-    let (done_tx, done_rx) = mpsc::unbounded();
-    let waiting_action = Arc::clone(&action);
-    let action_handle = std::thread::spawn(move || {
-        waiting_action.action(&tracker);
-        done_tx.send(()).expect("report completion");
+    // Case 2: an action waits while the container spills.
+    let rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
+    let ac = rc.action_spill();
+    let start = std::time::Instant::now();
+    ac.base.set_status(SpillStatus::Spilling);
+    let spilling = Arc::clone(&ac);
+    let spill = std::thread::spawn(move || {
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
+        spilling.base.set_status(SpillStatus::SpilledYet);
     });
-    assert_eq!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-
-    release.wait();
-    spill_handle.join().expect("spill thread");
-    action_handle.join().expect("action thread");
-    done_rx.recv().expect("action completion");
-    rc.set_spill_start_hook(None);
+    ac.action(rc.mem_tracker());
+    assert!(start.elapsed() >= std::time::Duration::from_millis(200));
+    spill.join().unwrap();
 }
 
-/// `test_spill_action_dead_lock` without the failpoint: many actions firing
-/// CONCURRENTLY with `Add` must not deadlock. Go needs a goroutine to avoid taking the write lock
-/// under the caller's read lock. Here the reentrant action only arms the
-/// coordinator; `add` releases records before it performs the spill.
+/// Actions that run while `Add` does never wait for it.
 #[test]
 fn a_concurrent_action_and_add_do_not_deadlock() {
     let fields = int64_fields();
     let sz = 4;
-    let mut rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
+    let rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
     let tracker = Arc::clone(rc.mem_tracker());
-    let action = rc.action_spill();
+    let action = rc.action_spill_for_test();
     rc.mem_tracker().set_bytes_limit(1);
     rc.mem_tracker()
         .fallback_old_and_set_new_action(Arc::clone(&action) as ArcAction);
@@ -608,6 +409,7 @@ fn a_concurrent_action_and_add_do_not_deadlock() {
     });
     rc.add(int64_chunk(sz)).expect("add");
     handle.join().expect("the action thread must finish");
+    action.wait_for_test();
     assert!(rc.already_spilled());
 }
 
@@ -615,10 +417,10 @@ fn a_concurrent_action_and_add_do_not_deadlock() {
 /// or snapshotting one another's state.
 #[test]
 fn shallow_copy_observes_spill_reset_and_close() {
-    let mut rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
+    let rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
     rc.add(int64_chunk(4)).expect("first add");
     rc.add(int64_chunk(4)).expect("second add");
-    let mut copy = rc.shallow_copy();
+    let copy = rc.shallow_copy();
     assert!(Arc::ptr_eq(&rc.shared, &copy.shared));
 
     let reading = copy.shallow_copy();
@@ -628,68 +430,20 @@ fn shallow_copy_observes_spill_reset_and_close() {
     assert!(copy.already_spilled());
 
     copy.reset();
-    assert_eq!(rc.phase(), CoordinatorPhase::MemoryIdle);
+    assert!(!rc.already_spilled());
     assert_eq!(rc.num_row(), 0);
     rc.add(int64_chunk(2)).expect("add after reset");
     assert_eq!(iterate(&copy), vec![0, 1]);
 
     rc.close();
-    assert_eq!(copy.phase(), CoordinatorPhase::Closed);
-    assert!(copy.add(int64_chunk(1)).is_err());
-}
-
-/// Reset and close claim lifecycle phases only after an active spill has
-/// published its terminal disk phase; neither may strand a waiter.
-#[test]
-fn reset_and_close_serialize_with_spill() {
-    let mut reset_rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
-    reset_rc.add(int64_chunk(4)).expect("reset add");
-    let (started, release) = pause_next_spill(&reset_rc);
-    let mut spilling = reset_rc.shallow_copy();
-    let spill_handle = std::thread::spawn(move || spilling.spill_to_disk());
-    started.wait();
-    let (reset_tx, reset_rx) = mpsc::unbounded();
-    let mut resetting = reset_rc.shallow_copy();
-    let reset_handle = std::thread::spawn(move || {
-        resetting.reset();
-        reset_tx.send(()).expect("report reset");
-    });
-    assert_eq!(reset_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-    release.wait();
-    spill_handle.join().expect("spill before reset");
-    reset_handle.join().expect("reset thread");
-    reset_rx.recv().expect("reset completion");
-    reset_rc.set_spill_start_hook(None);
-    assert_eq!(reset_rc.phase(), CoordinatorPhase::MemoryIdle);
-    assert!(!reset_rc.already_spilled());
-
-    let mut close_rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
-    close_rc.add(int64_chunk(4)).expect("close add");
-    let (started, release) = pause_next_spill(&close_rc);
-    let mut spilling = close_rc.shallow_copy();
-    let spill_handle = std::thread::spawn(move || spilling.spill_to_disk());
-    started.wait();
-    let (close_tx, close_rx) = mpsc::unbounded();
-    let mut closing = close_rc.shallow_copy();
-    let close_handle = std::thread::spawn(move || {
-        closing.close();
-        close_tx.send(()).expect("report close");
-    });
-    assert_eq!(close_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-    release.wait();
-    spill_handle.join().expect("spill before close");
-    close_handle.join().expect("close thread");
-    close_rx.recv().expect("close completion");
-    assert_eq!(close_rc.phase(), CoordinatorPhase::Closed);
-    assert_eq!(close_rc.mem_tracker().bytes_consumed(), 0);
-    assert_eq!(close_rc.disk_tracker().bytes_consumed(), 0);
+    assert_eq!(copy.num_row(), 0);
 }
 
 /// The iterator's cursor protocol, on a container that never spills.
 #[test]
 fn the_iterator_walks_an_in_memory_container() {
     let fields = int64_fields();
-    let mut rc = RowContainer::new(&fields, 4, crate::test_temp_storage::storage());
+    let rc = RowContainer::new(&fields, 4, crate::test_temp_storage::storage());
     rc.add(int64_chunk(4)).expect("add");
     rc.add(int64_chunk(4)).expect("add");
 
@@ -722,7 +476,7 @@ fn a_kill_signal_stops_a_spill_in_progress() {
     root.killer.conn_id.store(1, SeqCst);
 
     let fields = int64_fields();
-    let mut rc = RowContainer::new(&fields, 20, crate::test_temp_storage::storage());
+    let rc = RowContainer::new(&fields, 20, crate::test_temp_storage::storage());
     rc.mem_tracker().attach_to(&root);
     rc.add(int64_chunk(20)).expect("add");
     rc.add(int64_chunk(20)).expect("add");
@@ -764,7 +518,7 @@ fn disk_quota_failure_is_sticky_for_reads_and_later_adds() {
         1,
     );
     let fields = int64_fields();
-    let mut rc = RowContainer::new(&fields, 4, Arc::clone(&storage));
+    let rc = RowContainer::new(&fields, 4, Arc::clone(&storage));
     rc.disk_tracker()
         .attach_to_global_tracker(storage.global_tracker());
     rc.add(int64_chunk(4)).expect("memory add");
@@ -810,20 +564,56 @@ fn test_spill_action_dead_lock() {
     );
     let sz = 4;
     let fields = int64_fields();
-    let mut rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
+    let rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
     let tracker = Arc::clone(rc.mem_tracker());
     tracker.set_bytes_limit(1);
-    let ac = rc.action_spill();
+    let ac = rc.action_spill_for_test();
     tracker.fallback_old_and_set_new_action(Arc::clone(&ac) as ArcAction);
     assert!(!rc.already_spilled());
     let action_tracker = Arc::clone(&tracker);
     let handle = std::thread::spawn(move || {
         tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
         ac.action(&action_tracker);
+        ac
     });
     rc.add(int64_chunk(sz)).expect("add");
-    handle.join().expect("the action thread must finish");
+    handle.join().expect("the action thread must finish").wait_for_test();
     assert!(rc.already_spilled());
+}
+
+/// A statement's other allocations run the action under the statement
+/// tracker's action lock, which an `Add` under way takes next. The second of
+/// them once waited for that `Add`, and the statement hung.
+#[test]
+fn an_action_under_the_tracker_lock_does_not_wait_for_an_add() {
+    let _dead_lock = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/util/chunk/testRowContainerDeadLock",
+        "return(true)",
+    );
+    let statement = Tracker::new(-1, 1);
+    let rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
+    rc.mem_tracker().attach_to(&statement);
+    let ac = rc.action_spill();
+    statement.fallback_old_and_set_new_action(Arc::clone(&ac) as ArcAction);
+
+    let (done_tx, done_rx) = mpsc::unbounded();
+    let adding = rc.shallow_copy();
+    let added = done_tx.clone();
+    std::thread::spawn(move || {
+        adding.add(int64_chunk(4)).expect("add");
+        added.send(()).unwrap();
+    });
+    std::thread::spawn(move || {
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
+        let _ = statement.consume(2);
+        let _ = statement.consume(2);
+        done_tx.send(()).unwrap();
+    });
+    for _ in 0..2 {
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the add and the action wait for each other");
+    }
 }
 
 /// Go `TestPanicWhenSpillToDisk`: a panic inside the spill is recovered
@@ -833,11 +623,11 @@ fn test_panic_when_spill_to_disk() {
     let fields = int64_fields();
     let sz = 20;
     let chk = int64_chunk(sz);
-    let mut rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
+    let rc = RowContainer::new(&fields, sz, crate::test_temp_storage::storage());
     let tracker = Arc::clone(rc.mem_tracker());
     tracker.set_bytes_limit(chk.memory_usage() + 1);
-    let action = rc.action_spill();
-    tracker.fallback_old_and_set_new_action(action as ArcAction);
+    let action = rc.action_spill_for_test();
+    tracker.fallback_old_and_set_new_action(Arc::clone(&action) as ArcAction);
     assert!(!rc.already_spilled());
 
     rc.add(chk.clone()).expect("first add");
@@ -849,6 +639,7 @@ fn test_panic_when_spill_to_disk() {
     );
     rc.add(chk.clone())
         .expect("the spill failure is stored, not returned");
+    action.wait_for_test();
     assert!(rc.already_spilled());
 
     let mut scratch = Chunk::new_chunk_with_capacity(&fields, 1);

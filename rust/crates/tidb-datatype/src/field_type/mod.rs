@@ -22,7 +22,7 @@ mod value;
 pub use aggregate::{agg_field_type, aggregate_eval_type, merge_field_type, set_type_flag};
 pub use tidb_parser_types::field_type::*;
 pub use value::{
-    default_field_type_for_value, infer_param_type_from_datum, parser_default_field_type_for_value,
+    default_field_type_for_value, infer_param_type_from_datum,
     FieldTypeValue,
 };
 
@@ -52,7 +52,7 @@ pub fn try_to_fix_flen_of_datetime(result_tp: &mut FieldType) {
     if result_tp.code() == FieldTypeCode::Datetime {
         let decimal = result_tp.decimal();
         let fraction = if decimal > 0 { decimal + 1 } else { 0 };
-        result_tp.set_flen(tidb_mysql::consts::MaxDatetimeWidthNoFsp as i64 + fraction);
+        result_tp.set_flen(tidb_mysql::consts::MaxDatetimeWidthNoFsp + fraction);
     }
 }
 

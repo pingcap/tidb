@@ -127,17 +127,6 @@ pub trait InfoSchema: Send + Sync {
     }
 }
 
-/// Go `statstypes.MetaUpdate`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MetaUpdate {
-    /// Go `PhysicalID`.
-    pub physical_id: i64,
-    /// Go `Count`.
-    pub count: i64,
-    /// Go `ModifyCount`.
-    pub modify_count: i64,
-}
-
 /// Go `GetTiFlashProgressStores`'s `(tiFlashStores, tikvStores)`.
 pub type TiFlashProgressStores = (
     Vec<tikv_client::pd_http::StoreInfo>,
@@ -225,7 +214,7 @@ pub trait Domain: Send + Sync {
     ///
     /// # Errors
     /// The write error.
-    fn save_meta_to_storage(&self, _updates: &[MetaUpdate]) -> Result<()> {
+    fn save_meta_to_storage(&self, _updates: &[tidb_stats_handle_types::MetaUpdate]) -> Result<()> {
         Err(crate::errors::errorf(
             "SaveMetaToStorage is not supported by this domain",
         ))

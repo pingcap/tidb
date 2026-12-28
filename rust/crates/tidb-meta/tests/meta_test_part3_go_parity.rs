@@ -202,9 +202,11 @@ fn create_sys_database_by_id_if_not_exists_is_idempotent() {
 /// `GetDXFScheduleTuneFactors` returns nil; after storing
 /// `TTLTuneFactors{TTL: time.Hour, TuneFactors{AmplifyFactor: 1.5}}` the same
 /// value is returned.
-#[cfg(feature = "nextgen")]
 #[test]
 fn set_get_dxf_schedule_tune_factors_round_trips() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let keyspace = ""; // Go store.GetKeyspace() is empty on unistore mocks.
     let factors = tidb_dxf::schstatus::TtlTuneFactors {
         ttl_info: tidb_dxf::schstatus::TtlInfo {

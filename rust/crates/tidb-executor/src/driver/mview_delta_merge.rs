@@ -259,16 +259,19 @@ pub fn plan_mview_delta_merge(
     });
     // Go optimizes the merge source and the lookup template under one
     // session: both draw from its plan-id and column-id counters.
-    let (plan_ids, column_ids) =
-        (tidb_planner_core_base::PlanIdAllocator::new(), tidb_planner_core_base::ColumnIdAllocator::new());
-    let source = super::planner_bridge::physical_select_plan_with_allocators(&crate::driver::planner_bridge::driver_hooks(catalog), &build.merge_source_select,
-        catalog,
-        current_db,
-        &plan_ctx,
-        &plan_ids,
-        &column_ids,
-    )
-    .map_err(super::planner_error_to_driver)?;
+    let state = tidb_planner::optimize::PlanState::default();
+    let optimize = |select: &tidb_ast::SelectStmt, catalog: &SessionExtendedInfoSchema, ctx: &crate::StmtContext| {
+        let hooks = super::planner_bridge::driver_hooks(catalog);
+        let query = tidb_ast::QueryStmt::Select(Box::new(select.clone()));
+        tidb_planner::optimize::optimize_query(
+            &state.parts(&hooks, catalog, current_db, ctx),
+            &query,
+            super::planner_bridge::BuildVisits::Discard,
+        )
+        .map(|(_, physical)| physical)
+        .map_err(super::planner_error_to_driver)
+    };
+    let source = optimize(&build.merge_source_select, catalog, &plan_ctx)?;
     let width = source.schema().map_or(0, |schema| schema.columns.len());
     if width != build.source_column_count {
         return Err(plain(format!(
@@ -304,14 +307,7 @@ pub fn plan_mview_delta_merge(
             let mut select = template.clone();
             tidb_planner::mview::set_full_update_lookup_index_hint(&mut select, &indexes).map_err(plain)?;
             let lookup_ctx = plan_ctx.clone().with_inl_join_inner_multi_pattern(true);
-            let lookup_plan = super::planner_bridge::physical_select_plan_with_allocators(&crate::driver::planner_bridge::driver_hooks(catalog), &select,
-                lookup_catalog,
-                current_db,
-                &lookup_ctx,
-                &plan_ids,
-                &column_ids,
-            )
-            .map_err(super::planner_error_to_driver)?;
+            let lookup_plan = optimize(&select, lookup_catalog, &lookup_ctx)?;
             let width = lookup_plan.schema().map_or(0, |schema| schema.columns.len());
             if width != build.full_update_lookup_column_count {
                 return Err(plain(format!(
@@ -327,7 +323,7 @@ pub fn plan_mview_delta_merge(
     };
     Ok((
         PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalDmlRoot {
-            base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(&plan_ids, "MViewDeltaMerge", 0),
+            base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(&state.plan_ids, "MViewDeltaMerge", 0),
             go_operator: "MViewDeltaMerge".to_owned(),
             explain_info: Some(explain_info(build, full_update.is_some())),
             select_plan: Some(source),
@@ -460,17 +456,17 @@ pub fn run_mview_delta_merge(
     // at the target, over the target's schema.
     let full_update_reader = full_update
         .map(|lookup| match &lookup.snapshot {
-            Some(snapshot) => super::physical_builder::full_update_reader_builder(
+            Some(snapshot) => crate::builder::full_update_reader_builder(
                 &lookup.inner,
                 &lookup.join,
                 &snapshot.info_schema,
                 &snapshot_reader(snapshot.ts)?,
             ),
-            None => super::physical_builder::full_update_reader_builder(&lookup.inner, &lookup.join, catalog, ctx),
+            None => crate::builder::full_update_reader_builder(&lookup.inner, &lookup.join, catalog, ctx),
         })
         .transpose()?;
     crate::explain::publish_physical_process_info(ctx, &root, catalog)?;
-    let dml = super::physical_builder::DmlExec::new(&root, ctx);
+    let dml = crate::adapter::exec_stmt::DmlExec::new(&root, ctx);
     let root_id = i64::from(root.id());
     if mlog_empty {
         // Go `Open` with `MLogEmpty`: nothing to merge.
@@ -484,7 +480,7 @@ pub fn run_mview_delta_merge(
         unreachable!("an MViewDeltaMerge plan is a DML root")
     };
     let physical = root_plan.select_plan.as_mut().expect("the merge source");
-    let source = super::physical_builder::build_dml_source(physical, catalog, ctx)?;
+    let source = crate::adapter::exec_stmt::build_dml_source(physical, catalog, ctx)?;
     let source_types = source.ret_field_types().to_vec();
     // Go `buildMViewDeltaMerge`.
     let mut agg_mappings = super::mview_delta_merge_agg_builder::build_mview_delta_merge_agg_mappings(build, &source_types)?;

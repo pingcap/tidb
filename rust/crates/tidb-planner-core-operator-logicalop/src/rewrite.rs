@@ -242,9 +242,7 @@ pub fn append_expr(
         .collation
         .set_repertoire(tidb_expr::collation_derive::repertoire_of(&expression));
     projection.exprs.push(expression);
-    let mut schema = schema;
-    schema.columns.push(column.clone());
-    projection.base.base.set_schema(Some(schema));
+    projection.base.base.append_schema_column(column.clone());
     Ok(column)
 }
 
@@ -1706,9 +1704,7 @@ impl PushDownTopN<'_> {
         } else {
             (topn.count + topn.offset, 0)
         };
-        let mut pushed = topn.clone();
-        pushed.count = count;
-        pushed.offset = offset;
+        let pushed = topn.new_for_child(count, offset, self.allocator);
         self.stash
             .push(if inner_unique && topn.by_items.is_empty() {
                 PendingTopN::Nothing
@@ -1784,10 +1780,9 @@ impl OwnedRewrite for PushDownTopN<'_> {
                 Some(topn) => {
                     let per_child = (0..child_count)
                         .map(|_| {
-                            Some(Box::new(LogicalUnionAll::push_down_topn_for_child(
-                                &topn,
-                                self.allocator,
-                            )))
+                            // Each branch must supply enough rows for the
+                            // union's own offset to be applied once, above.
+                            Some(Box::new(topn.new_for_child(topn.count + topn.offset, 0, self.allocator)))
                         })
                         .collect();
                     self.stash.push(PendingTopN::Reattach(topn));
@@ -1921,7 +1916,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                     .into_iter()
                     .zip(substituted_items)
                     .filter_map(|(mut item, substituted)| {
-                        if matches!(substituted, Expression::Constant(_)) {
+                        if matches!(substituted, Expression::Constant(_) | Expression::CorrelatedColumn(_)) {
                             return None;
                         }
                         item.expr = substituted;
@@ -2190,7 +2185,6 @@ pub trait DataSourceStatsDeriver {
         &self,
         source: &mut super::data_source::DataSource,
         self_schema: &Schema,
-        source_had_stats: bool,
         env: &DeriveStatsEnv<'_>,
     ) -> Result<(StatsInfo, bool), PlanError>;
 }
@@ -2298,14 +2292,12 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
             (None, _) => std::sync::Arc::default(),
         };
 
-        let source_had_stats = node.base().base.stats_info().is_some();
         let outcome = match &mut node {
             // -- Overrides that exist in this port -------------------------
             LogicalPlan::DataSource(op) => StatsOutcome::Done(
                 self.data_source_stats.derive_stats_4_data_source(
                     op,
                     &self_schema,
-                    source_had_stats,
                     &self.env,
                 ),
             ),

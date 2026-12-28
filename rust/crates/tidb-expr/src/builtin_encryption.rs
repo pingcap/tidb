@@ -20,15 +20,13 @@ use crate::builtin::{
 };
 use crate::builtin_miscellaneous::{function_class, set_connection_charset};
 use crate::expression::Expression;
-use crate::wrap_cast::{set_bin_chs_cln_flag, type_of, MAX_BLOB_WIDTH};
+use crate::wrap_cast::{set_bin_chs_cln_flag, type_of};
 use crate::EvalError;
 use tidb_datatype::EvalType;
+use tidb_encrypt::AES_BLOCK_SIZE;
+use tidb_mysql::consts::{MaxBlobWidth, PWDHashLen};
 use tidb_proto::tipb::ScalarFuncSig;
 
-/// Go `aes.BlockSize`.
-const AES_BLOCK_SIZE: i64 = 16;
-/// Go `mysql.PWDHashLen`.
-const PWD_HASH_LEN: i64 = 40;
 
 /// Go `aesDecryptFunctionClass.getFunction` and `aesEncryptFunctionClass
 /// .getFunction`: every argument is a string, the result is binary, and
@@ -95,7 +93,7 @@ impl FunctionClass for AesEncryptFunctionClass {
             ctx,
             "aes_encrypt",
             args,
-            |flen| AES_BLOCK_SIZE * (flen / AES_BLOCK_SIZE + 1),
+            |flen| AES_BLOCK_SIZE as i64 * (flen / AES_BLOCK_SIZE as i64 + 1),
             ScalarFuncSig::AesEncrypt,
             ScalarFuncSig::AesEncryptIv,
         )
@@ -123,7 +121,7 @@ function_class!(
 function_class!(
     /// Go `passwordFunctionClass`.
     PasswordFunctionClass, String, [String], Password, |bf, _ctx| {
-        bf.tp.set_flen(PWD_HASH_LEN + 1);
+        bf.tp.set_flen((PWDHashLen as i64) + 1);
     }
 );
 
@@ -172,7 +170,7 @@ function_class!(
     CompressFunctionClass, String, [String], Compress, |bf, _ctx| {
         let src_len = type_of(&bf.args[0]).flen();
         let compress_bound =
-            (src_len + (src_len >> 12) + (src_len >> 14) + (src_len >> 25) + 13).min(MAX_BLOB_WIDTH);
+            (src_len + (src_len >> 12) + (src_len >> 14) + (src_len >> 25) + 13).min(MaxBlobWidth);
         bf.tp.set_flen(compress_bound);
         set_bin_chs_cln_flag(&mut bf.tp);
     }
@@ -181,7 +179,7 @@ function_class!(
 function_class!(
     /// Go `uncompressFunctionClass`.
     UncompressFunctionClass, String, [String], Uncompress, |bf, _ctx| {
-        bf.tp.set_flen(MAX_BLOB_WIDTH);
+        bf.tp.set_flen(MaxBlobWidth);
         set_bin_chs_cln_flag(&mut bf.tp);
     }
 );

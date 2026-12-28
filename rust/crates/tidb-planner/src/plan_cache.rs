@@ -718,16 +718,14 @@ pub fn cached_physical_query_plan(
         None => {
             // Go `generateNewPlan` -> `Optimize`'s warm-up (`optimize.go:361`).
             ctx.advise_txn_warmup();
-            crate::statement_plan::planner_physical_query(
-                hooks,
-                query,
-                catalog,
-                current_database,
-                ctx,
-                true,
-            )
-            .map_err(crate::optimize::planner_error_to_driver)?
-            .1
+            let state = crate::optimize::PlanState::default();
+            let parts = crate::optimize::BuilderParts {
+                use_plan_cache: true,
+                ..state.parts(hooks, catalog, current_database, ctx)
+            };
+            crate::optimize::optimize_query(&parts, query, crate::optimize::BuildVisits::Check)
+                .map_err(crate::optimize::planner_error_to_driver)?
+                .1
         }
     };
     if ctx.skip_plan_cache() {
@@ -1845,66 +1843,18 @@ pub fn cached_dml_physical_plan(
         let cacheable = keeps_plan(&root, ctx, cacheability);
         return Ok(Some((root, cacheable)));
     }
-    let (operator, source, write) = match dml.as_ref() {
-        tidb_ast::DmlStmt::Update(update) => (
-            "Update",
-            crate::dml_optimize::update_source_query(update),
-            crate::dml_optimize::MultiDmlRef::Update(update.as_ref()),
-        ),
-        tidb_ast::DmlStmt::Delete(delete) => (
-            "Delete",
-            crate::dml_optimize::delete_source_query(delete),
-            crate::dml_optimize::MultiDmlRef::Delete(delete.as_ref()),
-        ),
+    let write = match dml.as_ref() {
+        tidb_ast::DmlStmt::Update(update) => crate::dml_optimize::MultiDmlRef::Update(update.as_ref()),
+        tidb_ast::DmlStmt::Delete(delete) => crate::dml_optimize::MultiDmlRef::Delete(delete.as_ref()),
         _ => return Ok(None),
-    };
-    let Some(source) = source else {
-        // A multi-table UPDATE or DELETE: Go caches its plan as it does a
-        // single table's.
-        ctx.start_prepared_range_tracking();
-        let (root, _) = crate::dml_optimize::multi_dml_physical_plan(
-            hooks,
-            write,
-            catalog,
-            current_database,
-            ctx,
-            crate::optimize::BuildVisits::Cached,
-        )?;
-        if ctx.skip_plan_cache() {
-            return Ok(Some((root, false)));
-        }
-        let cacheable = keeps_plan(&root, ctx, cacheability);
-        return Ok(Some((root, cacheable)));
-    };
-    let source = Some(source);
-    let write = Some(write);
-    let fk_spec = match dml.as_ref() {
-        tidb_ast::DmlStmt::Update(update) => {
-            crate::dml_optimize::build_tbl_2_update_columns(update, current_database)
-        }
-        tidb_ast::DmlStmt::Delete(delete) => {
-            crate::dml_optimize::fk_spec_for_delete(delete, current_database)
-        }
-        _ => return Ok(None),
-    };
-    let Ok(fk_spec) = fk_spec else {
-        return Ok(None);
     };
     ctx.start_prepared_range_tracking();
-    let root = crate::dml_optimize::physical_dml_plan_with_cache_mode(
-        hooks,
-        operator,
-        source.as_ref(),
-        write,
-        catalog,
-        current_database,
-        ctx,
-        true,
-        std::slice::from_ref(&fk_spec),
-        crate::dml_optimize::DmlKeep::Auto,
-        crate::optimize::BuildVisits::Cached,
-        None,
-    )?;
+    let state = crate::optimize::PlanState::default();
+    let parts = crate::optimize::BuilderParts {
+        use_plan_cache: true,
+        ..state.parts(hooks, catalog, current_database, ctx)
+    };
+    let root = crate::dml_optimize::optimize_dml(&parts, write, crate::optimize::BuildVisits::Check)?;
     if ctx.skip_plan_cache() {
         return Ok(Some((root, false)));
     }

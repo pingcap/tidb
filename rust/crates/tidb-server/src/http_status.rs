@@ -562,7 +562,6 @@ pub(crate) fn ddl_hook_answer(path: &str, request: &str) -> Option<Result<String
 /// Go's `enableTestAPI`-failpoint `TestHandler` at `/test/{mod}/{op}`:
 /// module `gc`'s `resolvelock?safepoint={uint64}` resolves every lock
 /// before the safe point, one GC at a time.
-#[cfg(feature = "failpoints")]
 fn test_handler_answer(path: &str, request: &str, routes: &StatusRoutes) -> Option<Result<String, String>> {
     // Go `TestHandler.gcIsRunning`.
     static GC_IS_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -601,28 +600,16 @@ fn test_handler_answer(path: &str, request: &str, routes: &StatusRoutes) -> Opti
     Some(answer)
 }
 
-#[cfg(not(feature = "failpoints"))]
-fn test_handler_answer(_path: &str, _request: &str, _routes: &StatusRoutes) -> Option<Result<String, String>> {
-    None
-}
-
 /// Go's `enableTestAPI`-failpoint `DeleteKeyHandler` routes.
-#[cfg(feature = "failpoints")]
 fn delete_key_answer(path: &str, request: &str, routes: &StatusRoutes) -> Option<Result<String, String>> {
     let (schema, transactions) = routes.schema.as_ref().zip(routes.transactions.as_ref())?;
     crate::mvcc_routes::delete_key_response(path, request, schema.as_ref(), transactions)
-}
-
-#[cfg(not(feature = "failpoints"))]
-fn delete_key_answer(_path: &str, _request: &str, _routes: &StatusRoutes) -> Option<Result<String, String>> {
-    None
 }
 
 /// Go's `enableTestAPI`-failpoint route `/fail/{name}` over
 /// `failpoint.HttpHandler`: PUT enables the named failpoint with the body's
 /// terms, GET reads one (or, at `/fail/`, every enabled one) and DELETE
 /// disables it.
-#[cfg(feature = "failpoints")]
 fn failpoint_response(path: &str, request: &str) -> Option<axum::response::Response> {
     let route = &*url_path(path);
     if !route.starts_with("/fail/") || tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/enableTestAPI").is_none() {
@@ -1403,7 +1390,6 @@ fn route_response_with_context(
     {
         return response;
     }
-    #[cfg(feature = "failpoints")]
     if let Some(response) = failpoint_response(path, request) {
         return response;
     }
@@ -1539,8 +1525,8 @@ fn route_response_with_context(
             crate::mvcc_routes::mvcc_response(path, store.as_ref(), schema.as_ref())
         })
         .or_else(|| delete_key_answer(path, request, routes))
-        .or_else(|| ddl_hook_answer(path, request))
         .or_else(|| test_handler_answer(path, request, routes))
+        .or_else(|| ddl_hook_answer(path, request))
     {
         match answer {
             Ok(body) => (200, "application/json", write_data(&body)),
@@ -1611,7 +1597,6 @@ mod tests {
     /// Go `failpoint.HttpHandler` behind `enableTestAPI`: PUT enables a
     /// failpoint, GET reads it and the enabled list, DELETE disables it;
     /// without `enableTestAPI` the route does not exist.
-    #[cfg(feature = "failpoints")]
     #[test]
     fn failpoint_routes_follow_the_test_api() {
         let call = |method: &str, path: &str, body: &str| {
@@ -2140,7 +2125,7 @@ fn flash_replica_summary_response(path: &str, request: &str, routes: &StatusRout
         // domain only (multi-keyspace design §6.9).
         serde_json::Value::from(tidb_keyspace::get_keyspace_name_by_settings()),
         // The store codec's keyspace: `NulSpaceID` on a classic store.
-        tidb_kv::driver::tikv_store::NULL_KEYSPACE_ID,
+        tikv_client::request::NULL_KEYSPACE_ID,
         if on { "ON" } else { "OFF" },
         serde_json::Value::from(config.cse.columnar_store_type.clone()),
         table_count == 0,
@@ -3138,7 +3123,6 @@ mod schema_route_tests {
     /// Go `TestHandler` behind `enableTestAPI`: `/test/gc/resolvelock`
     /// resolves locks before the form's safe point, one GC at a time, and
     /// refuses another module or operation.
-    #[cfg(feature = "failpoints")]
     #[test]
     fn test_handler_resolves_locks_like_go() {
         let resolved = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
@@ -3158,9 +3142,10 @@ mod schema_route_tests {
         let routes = routes.lock().unwrap().clone();
         let text = |(code, _, body): (u16, String, Vec<u8>)| (code, String::from_utf8(body).unwrap());
 
-        for path in ["/test/gc/resolvelock?safepoint=5", "/test/ddl/hook"] {
-            assert_eq!(text(routed(path, &routes)).0, 404, "{path}: no test API without enableTestAPI");
-        }
+        assert_eq!(text(routed("/test/gc/resolvelock?safepoint=5", &routes)).0, 404, "no test API without enableTestAPI");
+        // Go routes `/test/ddl/hook` always, but `/test/{mod}/{op}` first
+        // once the test API is on.
+        assert_eq!(text(routed("/test/ddl/hook", &routes)), (400, "This api only support POST method".to_owned()));
         tidb_failpoint::enable("github.com/pingcap/tidb/pkg/server/enableTestAPI", "return").unwrap();
         assert_eq!(text(routed("/test/gc/resolvelock?safepoint=5", &routes)), (200, String::new()));
         assert_eq!(text(routed("/test/GC/ResolveLock?safepoint=6", &routes)), (200, String::new()));
@@ -3168,7 +3153,7 @@ mod schema_route_tests {
         assert_eq!(text(routed("/test/gc/resolvelock?safepoint=x", &routes)), (400, "parse safePoint(x) failed".to_owned()));
         assert_eq!(text(routed("/test/gc/resolvelock", &routes)), (400, "parse safePoint() failed".to_owned()));
         assert_eq!(text(routed("/test/gc/other", &routes)), (400, "operation(other) not supported".to_owned()));
-        assert_eq!(text(routed("/test/ddl/hook", &routes)), (400, "This api only support POST method".to_owned()));
+        assert_eq!(text(routed("/test/ddl/hook", &routes)), (400, "module(ddl) not supported".to_owned()));
         assert_eq!(text(routed("/test/ddl/other", &routes)), (400, "module(ddl) not supported".to_owned()));
         assert_eq!(
             text(routed("/test/gc/resolvelock?safepoint=7", &routes)),

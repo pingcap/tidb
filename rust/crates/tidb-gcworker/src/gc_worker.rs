@@ -32,6 +32,7 @@ use tikv_client::request::Keyspace;
 
 use crate::seams::{GcError, GcKvClient, GcPdClient, GcResult, GcRuleClient, GcSession, GcSessionFactory, GcStore, GcV2Manager};
 use tidb_ddl::ddl_delete_range::DelRangeTask;
+use tikv_client::request::{MAX_KEYSPACE_ID, NULL_KEYSPACE_ID};
 
 pub(crate) const BOOLEAN_TRUE: &str = "true";
 pub(crate) const BOOLEAN_FALSE: &str = "false";
@@ -116,10 +117,6 @@ pub const REQUESTS_PER_THREAD: usize = 100_000;
 
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
 
-/// Go `constants.MaxKeyspaceID`.
-const MAX_KEYSPACE_ID: u32 = 0x00ff_ffff;
-/// Go `constants.NullKeyspaceID`.
-pub const NULL_KEYSPACE_ID: u32 = u32::MAX;
 
 /// Go `gcVariableComments`.
 pub(crate) fn gc_variable_comments(key: &str) -> &'static str {

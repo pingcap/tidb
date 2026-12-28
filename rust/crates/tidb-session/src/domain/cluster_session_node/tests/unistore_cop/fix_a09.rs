@@ -260,6 +260,11 @@ fn an_integer_display_width_warns_where_go_does() {
     assert_eq!(warnings(&mut tk), 0);
     exec_all(&mut tk, &["create table wide (a int(11), b tinyint(1), c tinyint(4))"]);
     assert_eq!(warnings(&mut tk), 2);
+    // ALTER TABLE does not warn.
+    for alter in ["add column e int(11)", "modify column a bigint(20)", "change column b b2 tinyint(4)"] {
+        exec_all(&mut tk, &[&format!("alter table wide {alter}")]);
+        assert_eq!(warnings(&mut tk), 0, "{alter}");
+    }
     exec_all(&mut tk, &["create materialized view log on mt (a,b)"]);
     assert_eq!(warnings(&mut tk), 3);
     exec_all(&mut tk, &["create materialized view mv1 (a, c) as select a, count(*) from mt group by a"]);

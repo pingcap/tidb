@@ -52,7 +52,6 @@ impl std::fmt::Debug for LockStateObserver {
 pub struct SelectedLockKeys {
     state: Arc<Mutex<SelectedLocks>>,
     default_wait: LockWaitTime,
-    shared_lock_promotion: bool,
     /// Go `IsPessimisticReadConsistency`: a read-committed transaction's
     /// locking point reads read first and lock only the rows they found.
     read_committed: bool,
@@ -89,17 +88,16 @@ pub struct TakenLocks {
 
 impl Default for SelectedLockKeys {
     fn default() -> Self {
-        Self::new(LockWaitTime::default(), false)
+        Self::new(LockWaitTime::default())
     }
 }
 
 impl SelectedLockKeys {
     /// Captures the session policy shared by this attempt's locking operators.
-    pub fn new(default_wait: LockWaitTime, shared_lock_promotion: bool) -> Self {
+    pub fn new(default_wait: LockWaitTime) -> Self {
         Self {
             state: Arc::default(),
             default_wait,
-            shared_lock_promotion,
             read_committed: false,
             lock_state: None,
             lock_in_execution: false,
@@ -142,11 +140,6 @@ impl SelectedLockKeys {
     /// Go `IsPessimisticReadConsistency` for this attempt's transaction.
     pub fn read_committed(&self) -> bool {
         self.read_committed
-    }
-
-    /// Whether FOR SHARE is promoted to a real lock instead of Go's no-op.
-    pub fn shared_lock_promotion(&self) -> bool {
-        self.shared_lock_promotion
     }
 
     /// This statement's SET-able innodb_lock_wait_timeout.

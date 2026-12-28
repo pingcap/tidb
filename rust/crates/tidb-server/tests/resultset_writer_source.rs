@@ -24,15 +24,13 @@ use tidb_datatype::{
     MysqlSet, Time, TimeType, VectorFloat32,
 };
 use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
-use tidb_format_textrow::{
-    TYPE_DATETIME, TYPE_DOUBLE, TYPE_DURATION, TYPE_FLOAT, TYPE_GEOMETRY, TYPE_LONG, TYPE_LONGLONG,
-    TYPE_NEW_DECIMAL, TYPE_YEAR, UNSIGNED_FLAG,
+use tidb_mysql::types::{
+    TypeBit, TypeDatetime, TypeDouble, TypeDuration, TypeEnum, TypeFloat, TypeGeometry, TypeJSON,
+    TypeLong, TypeLonglong, TypeNewDecimal, TypeSet, TypeTiDBVectorFloat32, TypeVarString, TypeYear,
+    UnsignedFlag,
 };
 use tidb_server::resultset::ResultSetOptions;
 use tidb_server::resultset_writer::{write_result_set, ResultSetSink, ResultSetWriteError};
-use tidb_server_internal_column::{
-    TYPE_BIT, TYPE_ENUM, TYPE_JSON, TYPE_SET, TYPE_TIDB_VECTOR_FLOAT32, TYPE_VAR_STRING,
-};
 use tidb_server_internal_dump::append_length_encoded_bytes;
 use tidb_session::domain::resultset_source::{ResultSetSource, StatementStatus};
 use tidb_terror::MysqlError;
@@ -82,7 +80,7 @@ impl Source {
 
     /// One LONG column.
     fn long(batches: impl IntoIterator<Item = Result<Vec<Vec<Datum>>, MysqlError>>) -> Self {
-        Self::new(vec![typed_column(TYPE_LONG, 0)], batches)
+        Self::new(vec![typed_column(TypeLong, 0)], batches)
     }
 }
 
@@ -301,7 +299,7 @@ fn a_failed_write_ends_the_result() {
 fn an_unsupported_column_type_fails_at_its_first_row() {
     for binary in [false, true] {
         let mut source = Source::new(
-            vec![typed_column(TYPE_GEOMETRY, 0)],
+            vec![typed_column(TypeGeometry, 0)],
             [Ok(vec![vec![Datum::new_bytes_datum(b"point".to_vec())]])],
         );
         let mut sink = Sink::default();
@@ -317,7 +315,7 @@ fn an_unsupported_column_type_fails_at_its_first_row() {
 #[test]
 fn null_and_the_empty_string_differ_in_a_text_row() {
     let mut source = Source::new(
-        vec![typed_column(TYPE_VAR_STRING, 0)],
+        vec![typed_column(TypeVarString, 0)],
         [Ok(vec![
             vec![Datum::Null],
             vec![Datum::new_bytes_datum(Vec::new())],
@@ -338,9 +336,9 @@ fn text_rows_use_column_type_and_precision_metadata() {
     .unwrap();
     let mut source = Source::new(
         vec![
-            typed_column(TYPE_DOUBLE, 2),
-            typed_column(TYPE_YEAR, 0),
-            typed_column(TYPE_DURATION, 0),
+            typed_column(TypeDouble, 2),
+            typed_column(TypeYear, 0),
+            typed_column(TypeDuration, 0),
         ],
         [Ok(vec![vec![
             Datum::new_real(2.2),
@@ -355,20 +353,20 @@ fn text_rows_use_column_type_and_precision_metadata() {
 
 #[test]
 fn a_text_row_holds_a_value_of_every_type() {
-    let mut unsigned = typed_column(TYPE_LONGLONG, 0);
-    unsigned.field_type.flags = UNSIGNED_FLAG;
+    let mut unsigned = typed_column(TypeLonglong, 0);
+    unsigned.field_type.flags = UnsignedFlag as u16;
     let columns = vec![
-        typed_column(TYPE_LONG, 0),
+        typed_column(TypeLong, 0),
         unsigned,
-        typed_column(TYPE_FLOAT, 2),
-        typed_column(TYPE_NEW_DECIMAL, 0),
-        typed_column(TYPE_VAR_STRING, 0),
-        typed_column(TYPE_BIT, 0),
-        typed_column(TYPE_DATETIME, 0),
-        typed_column(TYPE_ENUM, 0),
-        typed_column(TYPE_SET, 0),
-        typed_column(TYPE_JSON, 0),
-        typed_column(TYPE_TIDB_VECTOR_FLOAT32, 0),
+        typed_column(TypeFloat, 2),
+        typed_column(TypeNewDecimal, 0),
+        typed_column(TypeVarString, 0),
+        typed_column(TypeBit, 0),
+        typed_column(TypeDatetime, 0),
+        typed_column(TypeEnum, 0),
+        typed_column(TypeSet, 0),
+        typed_column(TypeJSON, 0),
+        typed_column(TypeTiDBVectorFloat32, 0),
     ];
     let row = vec![
         Datum::new_int(-10),
@@ -416,7 +414,7 @@ fn a_text_row_holds_a_value_of_every_type() {
 #[test]
 fn every_packet_is_encoded_in_one_buffer() {
     for binary in [false, true] {
-        let columns = vec![typed_column(TYPE_LONG, 0); 8];
+        let columns = vec![typed_column(TypeLong, 0); 8];
         let row: Vec<Datum> = (0..8).map(|index| Datum::Int(100 + index)).collect();
         let mut source = Source::new(
             columns,

@@ -21,9 +21,8 @@
 //! plus one small per-join-type probe (`innerJoinProbe`,
 //! `outerJoinProbe`, `semiJoinProbe`, `antiSemiJoinProbe`,
 //! `leftOuterSemiJoinProbe`) that decides which matches become rows. The base
-//! owns the shared state; the per-join-type probe wrappers live in
-//! [`crate`] and reuse it rather than duplicating the lookup
-//! machinery. [`new_join_probe`] still validates and constructs only the base,
+//! owns the shared state; the per-join-type probes live in Go's files
+//! (`inner_join_probe.rs`, `outer_join_probe.rs`, `base_semi_join.rs`). [`new_join_probe`] still validates and constructs only the base,
 //! exactly as Go's factory does before dispatching to those wrappers.
 //!
 //! ## What is reused rather than restated
@@ -68,7 +67,9 @@ use crate::joiner::JoinType;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_util::{copy_selected_rows, copy_selected_rows_with_row_id_func};
 use tidb_chunk::column::Column;
+use tidb_chunk::chunk::INITIAL_CAPACITY;
 use tidb_codec::{JoinKeyColumns, SerializedJoinKeys};
+use tidb_sqlkiller::SqlKiller;
 
 use crate::hash_table_v2::{BuildRowLocation, HashTableV2, RowIter};
 use crate::join_row_table::{
@@ -82,9 +83,69 @@ use crate::tagged_ptr::TagPtrHelper;
 /// one pass over the row layout.
 pub const BATCH_BUILD_ROW_SIZE: usize = 32;
 
-/// Go `chunk.InitialCapacity`, the capacity every per-worker scratch buffer
-/// starts at.
-pub const INITIAL_CAPACITY: usize = 32;
+/// Go `ProbeV2`: normal/restored chunk preparation, probing, spill flush,
+/// and the post-probe scan. Implementations retain worker-local scratch.
+pub trait ProbeV2 {
+    /// Go `SetChunkForProbe`.
+    ///
+    /// # Errors
+    ///
+    /// When the previous chunk is unfinished, or a filter/serializer fails.
+    fn set_chunk_for_probe(&mut self, chunk: Chunk) -> Result<(), ProbeError>;
+
+    /// Restore saved hashes, serialized keys and probe columns without reevaluation.
+    fn set_restored_chunk_for_probe(&mut self, chunk: Chunk) -> Result<(), ProbeError>;
+
+    /// Flush each worker's partial partition chunks before completing the probe stage.
+    fn spill_remaining_probe_chunks(&mut self) -> Result<(), ProbeError>;
+
+    /// Go `IsCurrentChunkProbeDone`.
+    fn is_current_chunk_probe_done(&self) -> bool;
+
+    /// Returns the consumed input for reuse after probing completes.
+    fn take_probe_chunk(&mut self) -> Option<Chunk>;
+
+    /// Go `Probe`: append as many output rows as fit into `joined_chk`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the other-condition evaluation failure Go returns in
+    /// `joinResult.err`.
+    fn probe(&mut self, joined_chk: &mut Chunk, killer: &SqlKiller) -> Result<(), ProbeError>;
+
+    /// Go `NeedScanRowTable`.
+    fn need_scan_row_table(&self) -> bool;
+
+    /// Go `InitForScanRowTable`.
+    fn init_for_scan_row_table(&mut self);
+
+    /// Go `IsScanRowTableDone`.
+    fn is_scan_row_table_done(&self) -> bool;
+
+    /// Go `ScanRowTable`: append unmatched build rows.
+    ///
+    /// # Errors
+    ///
+    /// Propagates what Go puts in `joinResult.err`.
+    fn scan_row_table(
+        &mut self,
+        joined_chk: &mut Chunk,
+        killer: &SqlKiller,
+    ) -> Result<(), ProbeError>;
+
+    /// Go `ResetProbe`.
+    fn reset_probe(&mut self);
+
+    /// Go `ResetProbeCollision`.
+    fn reset_probe_collision(&mut self);
+
+    /// Go `GetProbeCollision`.
+    fn get_probe_collision(&self) -> u64;
+
+    /// The candidate pairs probed since the last call (Go's
+    /// `joinRowCounter`, drained by the worker after each probe call).
+    fn take_joined_rows(&mut self) -> i64;
+}
 
 /// Go `offsetAndLength`: a run of `length` output rows all copied from the
 /// same physical probe row `offset`.
@@ -153,6 +214,34 @@ impl std::fmt::Display for ProbeError {
 }
 
 impl std::error::Error for ProbeError {}
+
+/// Go `checkSQLKiller`: the statement's kill signal, which `failpoint`
+/// replaces by an interruption.
+pub(crate) fn check_sql_killer(killer: &SqlKiller, failpoint: &str) -> Result<(), tidb_mysql::errors::SqlError> {
+    let mut killed = killer.handle_signal().map_or(Ok(()), |error| Err(error.to_sql_error()));
+    tidb_failpoint::inject(failpoint, |value| {
+        if value.bool() {
+            killed = Err(tidb_exeerrors::ERR_QUERY_INTERRUPTED.to_sql_error());
+        }
+    });
+    killed
+}
+
+/// The kill check of the probes' loops.
+pub(crate) fn check_probe_killed(killer: &SqlKiller) -> Result<(), ProbeError> {
+    check_sql_killer(killer, "github.com/pingcap/tidb/pkg/executor/join/killedDuringProbe").map_err(ProbeError::Killed)
+}
+
+impl From<ProbeError> for tidb_driver_error::ExecError {
+    fn from(error: ProbeError) -> Self {
+        match error {
+            ProbeError::Killed(error) => Self::Killed(error),
+            ProbeError::Expression(error) => Self::Eval(error),
+            ProbeError::Spill(error) => Self::SpillFailed(error),
+            other => Self::internal(other.to_string()),
+        }
+    }
+}
 
 /// The error of serializing a probe chunk's join keys.
 fn key_error(error: tidb_codec::CodecError) -> ProbeError {
@@ -286,6 +375,64 @@ impl<'a> JoinFilter<'a> {
     }
 }
 
+/// Go's partial joined chunk and vectorized residual evaluator.
+/// The scratch schema keeps original left columns followed by right columns.
+pub struct JoinOtherCondition<'a> {
+    pub(crate) chunk: Chunk,
+    pub(crate) evaluate: Box<
+        dyn Fn(&Chunk, Vec<bool>, Vec<bool>, bool) -> Result<(Vec<bool>, Vec<bool>), ProbeError>
+            + 'a,
+    >,
+}
+
+impl<'a> JoinOtherCondition<'a> {
+    /// Binds the statement expression context once per probe worker.
+    pub fn new<C: tidb_exprctx::Columns + 'a>(
+        context: C,
+        predicates: Vec<tidb_expr::expression::Expression>,
+        joined_types: &[tidb_datatype::FieldType],
+        max_chunk_size: usize,
+        vectorized: bool,
+    ) -> Self {
+        let mut chunk = Chunk::new(
+            joined_types,
+            tidb_chunk::chunk::INITIAL_CAPACITY,
+            max_chunk_size,
+        );
+        chunk.set_in_complete_chunk(true);
+        Self {
+            chunk,
+            evaluate: Box::new(move |chunk, selected, nulls, consider_null| {
+                if consider_null {
+                    tidb_expr::evaluator::vec_eval_bool(
+                        &context,
+                        vectorized,
+                        &predicates,
+                        chunk,
+                        selected,
+                        nulls,
+                    )
+                } else {
+                    tidb_expr::evaluator::vectorized_filter_consider_null(
+                        &context,
+                        vectorized,
+                        &predicates,
+                        chunk,
+                        selected,
+                        nulls,
+                    )
+                }
+                .map_err(ProbeError::Expression)
+            }),
+        }
+    }
+
+    /// Retained scratch-column storage for the owning worker's memory tracker.
+    pub fn memory_usage(&self) -> i64 {
+        self.chunk.memory_usage()
+    }
+}
+
 /// Go `HashJoinCtxV2.ProbeFilter`, evaluated with VectorizedFilter.
 pub type ProbeFilter<'a> = &'a JoinFilter<'a>;
 
@@ -295,7 +442,7 @@ pub type ProbeFilter<'a> = &'a JoinFilter<'a>;
 /// is the narrowed boundary, carrying one field per Go access site.
 pub struct ProbeContext<'a> {
     /// Immutable routing and worker-private disk lanes for this build round.
-    pub spill: Option<&'a crate::spill::HashJoinSpill>,
+    pub spill: Option<&'a crate::hash_join_spill_helper::HashJoinSpill>,
     /// Go `hashTableContext.hashTable`.
     pub hash_table: &'a HashTableV2,
     /// Go `hashTableMeta`, row-layout half.
@@ -595,7 +742,7 @@ impl BaseJoinProbe {
                     .map(|_| {
                         Chunk::new_chunk_with_capacity(
                             spill.probe_field_types(),
-                            crate::spill::SPILL_CHUNK_SIZE,
+                            crate::hash_join_spill_helper::SPILL_CHUNK_SIZE,
                         )
                     })
                     .collect();
@@ -1092,6 +1239,45 @@ impl BaseJoinProbe {
             current_column_index_in_row,
             for_other_condition,
         );
+    }
+
+    /// The scan both the outer and the semi joins do after the probe: appends
+    /// this worker's build rows whose used flag is `used`, until `output` is
+    /// full, and answers how many.
+    pub(crate) fn scan_build_rows(
+        &mut self,
+        ctx: &ProbeContext<'_>,
+        rows: Option<&mut RowIter<'_>>,
+        used: bool,
+        output: &mut Chunk,
+        killer: &SqlKiller,
+    ) -> Result<usize, ProbeError> {
+        let rows = rows.expect("scan row table before init");
+        self.prepare_for_probe(ctx, output);
+        let remain_cap = output.required_rows() - output.num_rows();
+        let mut inserted_rows = 0;
+        while inserted_rows < remain_cap && !rows.is_end() {
+            let location = rows.current_row_location();
+            if ctx.hash_table.is_build_row_matched_at_location(location) == used {
+                self.append_build_row_to_cached_build_rows_v1_with_location(
+                    ctx,
+                    ctx.hash_table,
+                    0,
+                    0,
+                    Some(location),
+                    output,
+                    0,
+                    false,
+                );
+                inserted_rows += 1;
+            }
+            rows.next();
+        }
+        check_probe_killed(killer)?;
+        if self.next_cached_build_row_index() > 0 {
+            self.batch_construct_build_rows(ctx, ctx.hash_table, output, 0, false);
+        }
+        Ok(inserted_rows)
     }
 
     /// Location-aware form of Go `appendBuildRowToCachedBuildRowsV1`.
@@ -1699,7 +1885,7 @@ fn build_column_destinations(
 /// Builds the shared base and applies every validation Go's factory performs.
 /// The per-join-type wrappers Go returns (`innerJoinProbe`,
 /// `newOuterJoinProbe`, `newSemiJoinProbe`, `newAntiSemiJoinProbe`,
-/// `newLeftOuterSemiJoinProbe`) live in [`crate`]. This helper
+/// `newLeftOuterSemiJoinProbe`) live beside those probes. This helper
 /// keeps the factory's validation and base-state construction separate from
 /// those wrappers, matching the source's dispatch boundary.
 ///
@@ -1741,6 +1927,7 @@ pub fn new_join_probe(
             assert!(right_as_build_side, "unsupported join type");
         }
         JoinType::Inner | JoinType::LeftOuter | JoinType::RightOuter => {}
+        JoinType::FullOuter => panic!("unsupported join type"),
     }
 
     let has_nullable_key = probe_key_nullable.iter().take(key_index.len()).any(|n| *n);

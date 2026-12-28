@@ -51,9 +51,6 @@ pub fn new_etcd_cli(
     Ok(Some(client))
 }
 
-/// Go `DefaultMaxRetries`: the max retry count.
-const DEFAULT_MAX_RETRIES: usize = 30;
-
 /// Go `InitStorage`: opens the store of the keyspace `keyspace_name`, empty
 /// for a cluster without keyspaces.
 ///
@@ -86,7 +83,7 @@ pub fn init_storage_with_context(
         path.push_str(keyspace_name);
         config = config.with_keyspace(keyspace_name);
     }
-    new_store_with_retry(ctx, &path, DEFAULT_MAX_RETRIES, || {
+    new_store_with_retry(ctx, &path, tidb_util::misc::DEFAULT_MAX_RETRIES, || {
         TikvStore::connect(pd_endpoints.to_vec(), config.clone())
     })
 }

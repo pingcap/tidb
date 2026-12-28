@@ -35,9 +35,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sha1::{Digest, Sha1};
+use tidb_mysql::consts::{
+    ClientConnectWithDB, ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41, ClientSSL,
+    ClientSecureConnection,
+};
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
-use tidb_server::command::COM_QUIT;
+use tidb_mysql::consts::ComQuit;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{serve_mysql_connection_with_tls, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, MysqlServerTls, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
 use tidb_terror::MysqlError;
@@ -45,12 +49,6 @@ use tidb_privilege::encode_password;
 use tidb_privilege::loaded::LoadedUser;
 use tidb_domain::global_sysvars::GlobalSysvars;
 
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
-const CLIENT_SSL: u32 = 1 << 11;
-const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
 const NATIVE: &str = "mysql_native_password";
 
 /// A fixture session; `SELECT SLEEP(n)` stands for a statement that polls
@@ -77,6 +75,9 @@ impl QuerySession for Session {
         sql: &str,
         _stmt: &tidb_ast::Stmt,
     ) -> Result<Option<QueryResult<'a>>, MysqlError> {
+        if sql.starts_with("use ") {
+            return Err(MysqlError::new(1049, *b"42000", "Unknown database"));
+        }
         let seconds: u64 = sql
             .to_ascii_uppercase()
             .strip_prefix("SELECT SLEEP(")
@@ -161,12 +162,12 @@ fn handshake_salt(initial: &[u8]) -> [u8; 20] {
 }
 
 fn base_capabilities(with_ssl: bool) -> u32 {
-    let base = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_DEPRECATE_EOF;
+    let base = ClientProtocol41
+        | ClientSecureConnection
+        | ClientPluginAuth
+        | ClientDeprecateEOF;
     if with_ssl {
-        base | CLIENT_SSL
+        base | ClientSSL
     } else {
         base
     }
@@ -177,7 +178,7 @@ fn handshake_response(user: &str, auth: &[u8], with_ssl: bool) -> Vec<u8> {
     let (user, database) = user.split_once('/').map_or((user, None), |(user, database)| (user, Some(database)));
     let mut capabilities = base_capabilities(with_ssl);
     if database.is_some() {
-        capabilities |= CLIENT_CONNECT_WITH_DB;
+        capabilities |= ClientConnectWithDB;
     }
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
@@ -275,7 +276,7 @@ fn login_over_tls(address: SocketAddr, cert_path: &Path, user: &str, password: &
         let mut stream = rustls::Stream::new(&mut connection, &mut socket);
         let mut framed = Vec::new();
         let mut writer = PacketWriter::with_sequence(&mut framed, 0);
-        writer.write_packet(&[COM_QUIT]).unwrap();
+        writer.write_packet(&[ComQuit]).unwrap();
         writer.flush().unwrap();
         let _ = stream.write_all(&framed);
         let _ = stream.flush();
@@ -339,7 +340,7 @@ fn statements_over_tls_are_answered_while_the_reader_waits() {
     for _ in 0..8 {
         let mut framed = Vec::new();
         let mut writer = PacketWriter::with_sequence(&mut framed, 0);
-        let mut query = vec![tidb_server::command::COM_QUERY];
+        let mut query = vec![tidb_mysql::consts::ComQuery];
         query.extend_from_slice(b"SELECT SLEEP(0)");
         writer.write_packet(&query).unwrap();
         writer.flush().unwrap();
@@ -354,7 +355,7 @@ fn statements_over_tls_are_answered_while_the_reader_waits() {
     }
     let mut framed = Vec::new();
     let mut writer = PacketWriter::with_sequence(&mut framed, 0);
-    writer.write_packet(&[COM_QUIT]).unwrap();
+    writer.write_packet(&[ComQuit]).unwrap();
     writer.flush().unwrap();
     stream.write_all(&framed).unwrap();
     stream.flush().unwrap();
@@ -376,7 +377,7 @@ fn a_tls_client_that_closes_mid_statement_interrupts_it() {
     let mut framed = Vec::new();
     {
         let mut writer = PacketWriter::with_sequence(&mut framed, 0);
-        let mut query = vec![tidb_server::command::COM_QUERY];
+        let mut query = vec![tidb_mysql::consts::ComQuery];
         query.extend_from_slice(b"SELECT SLEEP(5)");
         writer.write_packet(&query).unwrap();
         writer.flush().unwrap();
@@ -423,7 +424,7 @@ fn open_plaintext_session(address: SocketAddr, user: &str, password: &[u8]) -> (
 fn query_packet(sql: &[u8]) -> Vec<u8> {
     let mut framed = Vec::new();
     let mut writer = PacketWriter::with_sequence(&mut framed, 0);
-    let mut query = vec![tidb_server::command::COM_QUERY];
+    let mut query = vec![tidb_mysql::consts::ComQuery];
     query.extend_from_slice(sql);
     writer.write_packet(&query).unwrap();
     writer.flush().unwrap();

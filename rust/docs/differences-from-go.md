@@ -30,6 +30,55 @@ Rules for performance work:
   as `Storage_from_kv: false` when its plan is reused. Rust logs what happened.
 - Statement summary: Go names no table for a fast batch point get (an `IN` list
   over the primary or a unique key), and has no row for `SHOW TABLE STATUS`.
+- `SELECT COUNT(DISTINCT s)` over TiFlash, with a string column `s` and
+  `tidb_hash_exchange_with_new_collation = OFF`, panics: `attach2TaskForMpp`
+  attaches the aggregate to the invalid task of the refused hash exchange. Rust
+  drops that candidate and plans the statement another way.
+- `DROP DATABASE IF EXISTS` fails with 1008 and an empty name when another job
+  drops the database first: `DropSchema` looks for `ErrDatabaseNotExists`, the
+  owner answers `ErrDatabaseDropExists`. Rust accepts both.
+- `ALTER TABLE t RENAME INDEX d TO j, MODIFY COLUMN a CHAR(10)` never ends when
+  the index is on `a` and its name is part of `_Idx$_`, or is spelled in another
+  case than the stored one: `renameIndexes` replaces the first match in the whole
+  name of the index that MODIFY COLUMN builds. Rust replaces the index's part.
+- A CREATE VIEW whose name another job takes first fails with "Table '%s' already
+  exists": `onCreateView` returns `ErrTableExists` without its argument. Rust names
+  the view.
+- `ALTER TABLE t ADD FOREIGN KEY ((a + 1)) REFERENCES ...` fails with 1105 "runtime
+  error: invalid memory address or nil pointer dereference": `CreateForeignKey` reads
+  the column of a key part that has none. Rust answers 1072, as Go does in CREATE TABLE.
+- `ALTER TABLE t PARTITION BY SYSTEM_TIME ...` on a table without partitions warns
+  "treat as normal table" and leaves it as `PARTITION BY NONE ()` with the job's
+  intermediate partition `pFullTable`, a definition no server parses. Rust refuses the
+  statement with 1105.
+- A prepared-statement command with less than its four-byte statement ID, and an empty
+  COM_REFRESH, make the connection's goroutine panic ("slice bounds out of range",
+  "index out of range"), which answers 1105 with that text and closes the connection.
+  Rust answers 1105 "malform packet error" and keeps the connection.
+- `ALTER USER CURRENT_USER() ...` with an option or a plugin fails with 1396 for `''@''`:
+  `executeAlterUser` fills in the account's name only for a bare password change. Rust
+  alters the session's account.
+- `SELECT /*+ INDEX_LOOKUP_PUSHDOWN(t, primary) */ ...` on a table whose handle is its
+  integer primary key fails with 1105 "runtime error: invalid memory address or nil pointer
+  dereference": `checkIndexLookUpPushDownSupported` reads the index of a table path. Rust
+  plans the table scan.
+- `WHERE _tidb_rowid = '1'` (or `= 1.0`) finds no row: `tryPointGetPlan` reads the integer
+  field of a constant that is no integer, which is 0. On a table with a clustered primary
+  key `_tidb_rowid` is no column, but Go plans a point read of it, and `SELECT _tidb_rowid`
+  answers a value from the key's bytes. Rust finds the row, and answers 1054.
+- `WHERE (a, a) IN ((1, 1))` finds no row when a unique index is on `(a, b)`:
+  `newBatchPointGetPlan` takes the repeated column for both columns of the index. Rust
+  leaves the statement to the ordinary planner.
+- On a cluster without new collations, `PREPARE s FROM 'SELECT id FROM t WHERE a LIKE ?'`
+  first executed with `'abc'` answers the row of `'abc'` for every later parameter:
+  `patternLikeOrIlikeToExpression` turns a pattern without wildcards into `=` with that
+  value, and the plan is cached. Rust does so only for a literal pattern.
+- With `tidb_redact_log = ON` or `MARKER` a plan still shows the literal arguments of a
+  window function, as in `lead(test.t.a, 1, secret)`: `FormatWindowFuncDescs` renders them
+  with redaction off. Rust redacts them as it does every other literal.
+- When a version 2 hash join cannot read a spilled build partition back,
+  `startProbeJoinWorkers` drops the error and the join ends without that partition's rows.
+  Rust fails the statement.
 
 ## Not ported yet
 

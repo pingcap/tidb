@@ -23,7 +23,7 @@ use crate::builtin_ext::GlCmpStringMode;
 use crate::constant::Constant;
 use tidb_exprctx::context::{Columns, EvalError};
 use crate::expression::Expression;
-use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags};
+use tidb_datatype::{CollationCollator as _, Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags};
 
 /// The result `FieldType` Go's `compareFunctionClass.getFunction` derives, for
 /// the comparison scalar-function `name` (`eq`/`nulleq`/`ne`/`lt`/`le`/`gt`/
@@ -770,10 +770,8 @@ fn adjust_year_in_place(side: &mut Expression) {
     let Expression::Constant(constant) = side else {
         return;
     };
-    let value = match &constant.value {
-        Datum::Int(value) => *value,
-        Datum::UInt(value) => *value as i64,
-        _ => return,
+    let Some(value) = constant.value.int_bits() else {
+        return;
     };
     if let Ok(adjusted) = tidb_datatype::adjust_year(value, false) {
         constant.value = Datum::Int(adjusted);
@@ -2213,6 +2211,95 @@ pub enum CompareFunc {
     Json,
     /// Go `CompareVectorFloat32`.
     VectorFloat32,
+}
+
+impl CompareFunc {
+    /// Go's call of a `CompareFunc`: the order of the two arguments' values,
+    /// NULL first, and whether one of them is NULL.
+    ///
+    /// # Errors
+    /// An argument's evaluation error.
+    pub fn compare(
+        self,
+        ctx: &dyn Columns,
+        lhs_arg: &Expression,
+        rhs_arg: &Expression,
+        lhs_row: tidb_chunk::row::Row<'_>,
+        rhs_row: tidb_chunk::row::Row<'_>,
+    ) -> Result<(std::cmp::Ordering, bool), EvalError> {
+        if let (Expression::Column(lhs), Expression::Column(rhs)) = (lhs_arg, rhs_arg) {
+            if let Some(result) = self.compare_columns(lhs, rhs, lhs_row, rhs_row) {
+                return Ok(result);
+            }
+        }
+        let lhs = lhs_arg.eval(ctx, lhs_row)?;
+        let rhs = rhs_arg.eval(ctx, rhs_row)?;
+        if lhs.is_null() || rhs.is_null() {
+            return Ok((rhs.is_null().cmp(&lhs.is_null()), true));
+        }
+        let order = match self {
+            Self::String(collation) => match (lhs.as_raw_bytes(), rhs.as_raw_bytes()) {
+                (Some(lhs), Some(rhs)) => collation.compare(lhs, rhs),
+                // Go `EvalString` reads a hybrid value as its name.
+                _ => {
+                    let bytes = |value: &Datum| {
+                        value.sql_bytes().map_err(|_| EvalError::Unsupported("a compared value has no string form"))
+                    };
+                    collation.compare(&bytes(&lhs)?, &bytes(&rhs)?)
+                }
+            },
+            _ => crate::compare_datums_with_collation(&lhs, &rhs, tidb_charset::Collation::Binary)?,
+        };
+        Ok((order, false))
+    }
+
+    /// Integer and string columns, compared in place.
+    fn compare_columns(
+        self,
+        lhs: &crate::column::Column,
+        rhs: &crate::column::Column,
+        lhs_row: tidb_chunk::row::Row<'_>,
+        rhs_row: tidb_chunk::row::Row<'_>,
+    ) -> Option<(std::cmp::Ordering, bool)> {
+        let (lhs_type, rhs_type) = (lhs.ret_type.as_deref()?, rhs.ret_type.as_deref()?);
+        let (lhs, rhs) = (usize::try_from(lhs.index).ok()?, usize::try_from(rhs.index).ok()?);
+        let var_string = |code| {
+            matches!(
+                code,
+                FieldTypeCode::Varchar
+                    | FieldTypeCode::VarString
+                    | FieldTypeCode::String
+                    | FieldTypeCode::TinyBlob
+                    | FieldTypeCode::Blob
+                    | FieldTypeCode::MediumBlob
+                    | FieldTypeCode::LongBlob
+            )
+        };
+        let in_place = match self {
+            Self::Int => lhs_type.code().is_integer_type() && rhs_type.code().is_integer_type(),
+            Self::String(_) => var_string(lhs_type.code()) && var_string(rhs_type.code()),
+            _ => false,
+        };
+        if !in_place {
+            return None;
+        }
+        let (lhs_null, rhs_null) = (lhs_row.is_null(lhs), rhs_row.is_null(rhs));
+        if lhs_null || rhs_null {
+            return Some((rhs_null.cmp(&lhs_null), true));
+        }
+        let order = match self {
+            Self::String(collation) => {
+                collation.compare(&lhs_row.get_bytes(lhs), &rhs_row.get_bytes(rhs))
+            }
+            _ => tidb_datatype::int_ordering(
+                lhs_row.get_int64(lhs),
+                lhs_type.is_unsigned(),
+                rhs_row.get_int64(rhs),
+                rhs_type.is_unsigned(),
+            ),
+        };
+        Some((order, false))
+    }
 }
 
 /// Go `GetCmpFunction`: the comparer of `lhs` and `rhs` by

@@ -741,6 +741,10 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             }
         }
 
+        if should_skip_slow_log_for_internal_mv_maintenance(&observation.label) {
+            return;
+        }
+
         if !tidb_variable::slow_log::slow_log_rate_limiter_allow() {
             let max_per_sec = tidb_variable::slow_log::slow_log_max_per_sec();
             slow_log_sample_logger().info(
@@ -1412,6 +1416,13 @@ pub(crate) fn plan_storage_flags(plan: &tidb_planner_core_operator_physicalop::P
         stack.extend(node.children());
     }
     (tikv, tiflash)
+}
+
+/// Go `shouldSkipSlowLogForInternalMVMaintenance`: `tidb_mlog_log_slow_purge`
+/// off keeps PURGE MATERIALIZED VIEW LOG out of the slow log.
+fn should_skip_slow_log_for_internal_mv_maintenance(stmt_type: &str) -> bool {
+    stmt_type == "PurgeMaterializedViewLog"
+        && !tidb_vardef::M_LOG_LOG_SLOW_PURGE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Go `executor.sampleLoggerFactory`: one entry per minute, category

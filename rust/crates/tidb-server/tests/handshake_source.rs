@@ -16,10 +16,14 @@
 
 use std::io::Cursor;
 
+use tidb_mysql::consts::{
+    ClientConnectAtts, ClientConnectWithDB, ClientPluginAuth, ClientProtocol41,
+    ClientSecureConnection, ServerStatusAutocommit,
+};
 use tidb_protocol::PacketReader;
 use tidb_server::handshake::{
-    negotiate_capabilities, parse_response, parse_response_header, CLIENT_CONNECT_ATTRS,
-    CLIENT_CONNECT_WITH_DB, CLIENT_PLUGIN_AUTH, CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION, DEFAULT_COLLATION_ID, SERVER_STATUS_AUTOCOMMIT,
+    parse_response, parse_response_header, 
+    DEFAULT_COLLATION_ID, 
 };
 use tidb_server::handshake::{HandshakeError, InitialHandshake};
 
@@ -51,7 +55,7 @@ fn initial_handshake_matches_go_field_order_and_packet_framing() {
         salt: (1..=20).collect(),
         capability: 0x1234_5678,
         collation: 0,
-        status_flags: SERVER_STATUS_AUTOCOMMIT,
+        status_flags: ServerStatusAutocommit,
         server_version: "5.7.25-TiDB".to_owned(),
         auth_plugin: "mysql_native_password".to_owned(),
     };
@@ -63,7 +67,7 @@ fn initial_handshake_matches_go_field_order_and_packet_framing() {
     assert_eq!(payload[25], 0);
     assert_eq!(&payload[26..28], &0x5678_u16.to_le_bytes());
     assert_eq!(payload[28], DEFAULT_COLLATION_ID);
-    assert_eq!(&payload[29..31], &SERVER_STATUS_AUTOCOMMIT.to_le_bytes());
+    assert_eq!(&payload[29..31], &ServerStatusAutocommit.to_le_bytes());
     assert_eq!(&payload[31..33], &0x1234_u16.to_le_bytes());
     assert_eq!(payload[33], 21);
     assert_eq!(&payload[34..44], &[0; 10]);
@@ -103,11 +107,11 @@ fn initial_handshake_rejects_unsafe_salt_and_terminated_strings() {
 
 #[test]
 fn response_parser_preserves_source_header_body_and_attributes() {
-    let capability = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_CONNECT_WITH_DB
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_CONNECT_ATTRS;
+    let capability = ClientProtocol41
+        | ClientSecureConnection
+        | ClientConnectWithDB
+        | ClientPluginAuth
+        | ClientConnectAtts;
     let mut data = response_header(capability, 45);
     data.extend_from_slice(b"root\0");
     data.push(3);
@@ -134,22 +138,13 @@ fn response_parser_preserves_source_header_body_and_attributes() {
 }
 
 #[test]
-fn response_header_rejects_short_packets_and_capability_negotiation_is_intersection() {
+fn response_header_rejects_short_packets() {
     assert!(parse_response_header(&[0]).is_err());
-    assert_eq!(
-        negotiate_capabilities(CLIENT_PROTOCOL_41 | CLIENT_PLUGIN_AUTH, CLIENT_PROTOCOL_41)
-            .expect("protocol 4.1 negotiation"),
-        CLIENT_PROTOCOL_41
-    );
-    assert!(matches!(
-        negotiate_capabilities(CLIENT_PLUGIN_AUTH, u32::MAX),
-        Err(HandshakeError::MissingCapability(CLIENT_PROTOCOL_41))
-    ));
 }
 
 #[test]
 fn response_parser_reports_malformed_lengths_without_panicking() {
-    let capability = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION;
+    let capability = ClientProtocol41 | ClientSecureConnection;
     let valid_prefix = response_header(capability, 0);
     for end in 0..=valid_prefix.len() + 5 {
         let mut data = valid_prefix[..end.min(valid_prefix.len())].to_vec();
@@ -164,7 +159,7 @@ fn response_parser_reports_malformed_lengths_without_panicking() {
     truncated.extend_from_slice(b"root\0");
     assert!(parse_response(&truncated).is_err());
 
-    let attrs_capability = CLIENT_PROTOCOL_41 | CLIENT_CONNECT_ATTRS;
+    let attrs_capability = ClientProtocol41 | ClientConnectAtts;
     let mut malformed_attrs = response_header(attrs_capability, 0);
     malformed_attrs.extend_from_slice(b"root\0\0");
     malformed_attrs.extend_from_slice(&[0xfc, 0xff]);

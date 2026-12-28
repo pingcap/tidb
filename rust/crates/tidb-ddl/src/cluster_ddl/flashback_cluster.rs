@@ -17,6 +17,7 @@
 
 use super::add_index::action_step;
 use super::recover_table::{gc_error, WorkerGcContext};
+use super::table::job_args;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
@@ -702,23 +703,6 @@ fn get_flashback_key_ranges(
     Ok(key_ranges)
 }
 
-/// Go `updateSchemaVersion`'s flashback form, with `SetSchemaDiffForFlashbackCluster`.
-fn flashback_schema_version_step(
-    txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    mutations: Vec<BufferMutation>,
-) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let diff = SchemaDiff {
-        action_type: active.job.type_,
-        schema_id: active.job.schema_id,
-        table_id: -1,
-        // The final flashback step writes its diff before moving to public.
-        regenerate_schema_map: active.job.schema_state == SchemaState::WRITE_REORGANIZATION,
-        ..SchemaDiff::default()
-    };
-    schema_version_write(txn, active, diff, mutations).map(action_step)
-}
-
 /// Go `onFlashbackCluster`.
 ///
 /// 1. before lock flashbackClusterJobID, check the PD schedule, GC and the
@@ -742,16 +726,7 @@ pub(super) fn on_flashback_cluster(
         ));
     }
 
-    let args = match tidb_model::get_flashback_cluster_args(&mut active.job) {
-        Ok(Some(args)) => args,
-        Ok(None) => {
-            return Err(cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("FLASHBACK CLUSTER job has nil args".to_owned()),
-            ))
-        }
-        Err(error) => return Err(cancel_ddl_job(active, DdlPlanError::Encode(error.to_string()))),
-    };
+    let args = job_args(active, tidb_model::get_flashback_cluster_args)?;
     let pool = sessions.sess_pool.as_ref();
 
     match active.job.schema_state {
@@ -858,7 +833,7 @@ pub(super) fn on_flashback_cluster(
                 }
                 fill_args(&mut active.job, &args)?;
                 active.job.schema_state = SchemaState::WRITE_ONLY;
-                flashback_schema_version_step(txn, active, Vec::new())
+                update_schema_version(txn, active, &[]).map(action_step)
             })();
             step.map_err(|error| keep_close_record(txn, closed, error))
         }
@@ -866,9 +841,9 @@ pub(super) fn on_flashback_cluster(
         SchemaState::WRITE_ONLY => {
             // TODO: Support flashback in unistore.
             if in_flashback_test {
-                let step = flashback_schema_version_step(txn, active, Vec::new())?;
+                let write = update_schema_version(txn, active, &[])?;
                 active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
-                return Ok(step);
+                return Ok(action_step(write));
             }
             let (flashback_ts, start_ts, key_ranges) = flashback_rpc_args(&args.read());
             // Split region by keyRanges, make sure no unrelated key ranges be locked.
@@ -895,13 +870,12 @@ pub(super) fn on_flashback_cluster(
         }
         // Stage 4, get key ranges and send flashback RPC.
         SchemaState::WRITE_REORGANIZATION => {
-            let mutations = Vec::new();
             // TODO: Support flashback in unistore.
             if in_flashback_test {
-                append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::flashback_cluster())])?;
+                async_notify_event(txn, SchemaChangeEvent::flashback_cluster(), &active.job, NO_SUB_JOB)?;
                 active.job.state = JobState::DONE;
                 active.job.schema_state = SchemaState::PUBLIC;
-                return Ok(action_step(job_only_write(active.job.id, mutations)));
+                return Ok(action_step(job_only_write(active.job.id, Vec::new())));
             }
             let (flashback_ts, start_ts, key_ranges) = flashback_rpc_args(&args.read());
             let (commit_ts, locked_regions) = {
@@ -926,11 +900,11 @@ pub(super) fn on_flashback_cluster(
                     )
                     .map_err(flashback_failed)?;
             }
-            append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::flashback_cluster())])?;
-            let step = flashback_schema_version_step(txn, active, mutations)?;
+            async_notify_event(txn, SchemaChangeEvent::flashback_cluster(), &active.job, NO_SUB_JOB)?;
+            let write = update_schema_version(txn, active, &[])?;
             active.job.state = JobState::DONE;
             active.job.schema_state = SchemaState::PUBLIC;
-            Ok(step)
+            Ok(action_step(write))
         }
         _ => Ok(action_step(job_only_write(active.job.id, Vec::new()))),
     }

@@ -534,7 +534,7 @@ impl Executor for ApplyExec {
             } else {
                 let inner = Arc::new((self.run_inner)(&values)?);
                 if let (Some(key), Some(cache)) = (cache_key, self.cache.as_ref()) {
-                    cache.set(key, Arc::clone(&inner), datum_bytes(inner.as_ref()))?;
+                    cache.set(key, Arc::clone(&inner), inner_value_bytes(inner.as_ref()))?;
                     self.memory.check().map_err(ExecError::from)?;
                 }
                 inner
@@ -542,7 +542,7 @@ impl Executor for ApplyExec {
             // Go's apply tracker sees the inner result for the row it is
             // holding; a scalar apply holds one value at a time, so this is
             // the whole of what it can accumulate.
-            let inner_memory = datum_bytes(inner.as_ref());
+            let inner_memory = inner_value_bytes(inner.as_ref());
             self.tracker.consume(inner_memory)?;
             if let Err(error) = self.memory.check().map_err(ExecError::from) {
                 self.tracker.consume(-inner_memory)?;
@@ -583,16 +583,16 @@ impl Executor for ApplyExec {
     }
 }
 
+/// One inner value's retained size.
+fn inner_value_bytes(value: &Datum) -> i64 {
+    size_of::<Vec<Datum>>() as i64 + value.mem_usage()
+}
+
 /// One inner relation's retained size, for the statement memory tracker.
 fn inner_relation_bytes(rows: &[Vec<Datum>]) -> i64 {
     rows.iter()
-        .map(|row| tidb_chunk::row::ROW_SIZE + row.iter().map(datum_bytes).sum::<i64>())
+        .map(|row| tidb_chunk::row::ROW_SIZE + row.iter().map(inner_value_bytes).sum::<i64>())
         .sum()
-}
-
-/// One value's retained size, the same measure the join's drain charges.
-fn datum_bytes(value: &Datum) -> i64 {
-    tidb_executor_join::join::row_bytes(std::slice::from_ref(value))
 }
 
 #[cfg(test)]

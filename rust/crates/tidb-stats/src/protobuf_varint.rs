@@ -26,12 +26,8 @@ pub(crate) enum WireError {
     InvalidWireType(u8),
 }
 
-pub(crate) fn encode_varint(mut value: u64, output: &mut Vec<u8>) {
-    while value >= 0x80 {
-        output.push((value as u8) | 0x80);
-        value >>= 7;
-    }
-    output.push(value as u8);
+pub(crate) fn encode_varint(value: u64, output: &mut Vec<u8>) {
+    tidb_codec::encode_uvarint(output, value);
 }
 
 pub(crate) fn read_varint(input: &[u8], cursor: &mut usize) -> Result<u64, WireError> {

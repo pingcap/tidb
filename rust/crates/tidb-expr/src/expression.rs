@@ -34,7 +34,8 @@ pub use crate::constant::{Constant, ParamMarker};
 pub use crate::scalar_function::ScalarFunction;
 pub use crate::scalar_subquery::{ScalarSubQueryExpr, ScalarSubqueryEval};
 pub use crate::schema::{KeyInfo, Schema};
-use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode, MAX_DECIMAL_WIDTH};
+use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
+use tidb_mysql::consts::{MaxDecimalWidth, MaxRealWidth, NotFixedDec};
 
 // Type tags written as the first byte of an expression `HashCode`
 // (`pkg/expression/expression.go`).
@@ -44,10 +45,6 @@ pub(crate) const SCALAR_FUNCTION_FLAG: u8 = 3;
 pub(crate) const PARAMETER_FLAG: u8 = 4;
 pub(crate) const SCALAR_SUB_Q_FLAG: u8 = 5;
 
-/// Go `mysql.NotFixedDec` (`pkg/parser/mysql/type.go`).
-const NOT_FIXED_DEC: i64 = 31;
-/// Go `mysql.MaxRealWidth` (`pkg/parser/mysql/type.go`).
-const MAX_REAL_WIDTH: i64 = 23;
 
 /// Go `ConstLevel` (a `uint`): how constant an expression is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -628,11 +625,11 @@ pub(crate) fn propagate_type(expr: &mut Expression, eval_type: EvalType) {
     };
     let old_flen = source.flen();
     let old_decimal = source.decimal();
-    let mut new_decimal = NOT_FIXED_DEC;
-    let mut new_flen = if old_decimal != NOT_FIXED_DEC {
+    let mut new_decimal = NotFixedDec;
+    let mut new_flen = if old_decimal != NotFixedDec {
         15 + 2 + new_decimal
     } else {
-        MAX_REAL_WIDTH
+        MaxRealWidth
     };
     // For float(M,D), double(M,D), or decimal(M,D), M must be >= D.
     if new_flen < new_decimal {
@@ -640,15 +637,15 @@ pub(crate) fn propagate_type(expr: &mut Expression, eval_type: EvalType) {
     }
     if old_flen != new_flen || old_decimal != new_decimal {
         if source.code() == FieldTypeCode::NewDecimal {
-            if new_decimal > tidb_datatype::MAX_DECIMAL_SCALE {
-                new_decimal = tidb_datatype::MAX_DECIMAL_SCALE;
+            if new_decimal > tidb_mysql::consts::MaxDecimalScale {
+                new_decimal = tidb_mysql::consts::MaxDecimalScale;
             }
             // The input data must not overflow under the new type. Extend the
             // fractional part only as far as the DECIMAL precision limit
             // allows while preserving the original integer width.
             if old_flen - old_decimal > new_flen - new_decimal {
                 if new_decimal > old_decimal {
-                    let increment = (new_decimal - old_decimal).min(MAX_DECIMAL_WIDTH - old_flen);
+                    let increment = (new_decimal - old_decimal).min(MaxDecimalWidth - old_flen);
                     new_flen = old_flen + increment;
                     new_decimal = old_decimal + increment;
                 } else {

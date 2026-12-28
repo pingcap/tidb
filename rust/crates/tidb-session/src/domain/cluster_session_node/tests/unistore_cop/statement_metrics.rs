@@ -117,3 +117,41 @@ fn the_slow_log_describes_each_statement_as_go_does() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
+
+/// Go `shouldSkipSlowLogForInternalMVMaintenance`, and the end of Go's
+/// `TestSlowQueryMisc`: `tidb_mlog_log_slow_purge` decides whether a PURGE
+/// MATERIALIZED VIEW LOG reaches the slow log, and is off by default.
+#[test]
+fn a_materialized_view_log_purge_is_logged_when_asked_to() {
+    use crate::tests_slow_log::{install_loggers, log_dir, read};
+    const PURGE: &str = "purge materialized view log on t_slow_purge";
+    let dir = log_dir("mlog-purge");
+    let (slow, _) = install_loggers(&dir);
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(2162)).unwrap();
+    for sql in [
+        "use test",
+        "set tidb_mview_enable = on",
+        "create table t_slow_purge (id int primary key, v int)",
+        "create materialized view log on t_slow_purge (id, v) purge next date_add(now(), interval 1 hour)",
+        "set tidb_slow_log_threshold = 0",
+    ] {
+        rows(&mut session, sql);
+    }
+    let logged = |session: &mut _, id: i32| {
+        rows(session, &format!("insert into t_slow_purge values ({id}, 10)"));
+        let read_to = read(&slow).len();
+        rows(session, PURGE);
+        rows(session, "select 1");
+        let log = read(&slow);
+        let count = |text: &str| log[read_to..].matches(text).count();
+        assert_eq!(count("\nselect 1;"), 1, "the statement after the purge is logged");
+        count(&format!("\n{PURGE};"))
+    };
+    assert_eq!(logged(&mut session, 1), 0);
+    rows(&mut session, "set global tidb_mlog_log_slow_purge = on");
+    assert_eq!(logged(&mut session, 2), 1);
+    rows(&mut session, "set global tidb_mlog_log_slow_purge = off");
+    assert_eq!(logged(&mut session, 3), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

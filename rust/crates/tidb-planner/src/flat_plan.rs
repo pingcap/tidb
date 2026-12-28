@@ -18,650 +18,26 @@
 //! binary and JSON plan encodings (`encode.go`, `binary_plan.go`).
 
 use crate::explain::{ExplainOperator, ExplainTask};
+use crate::explain_info::OperatorExplainer;
 use crate::find_best_task::coster::Ver2Coster;
 use prost::Message;
 use tidb_hack::GoToLower;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_ast::Name;
 use tidb_planner_core_access::{AccessObject, IndexAccess, OtherAccessObject, ScanAccessObject};
-use tidb_planner_core_operator_physicalop::{PhysicalPlan, RedactMode};
-use tidb_proto::tipb::{ExplainData, ExplainOperator as PbExplainOperator, OperatorLabel};
+use tidb_planner_core_operator_physicalop::PhysicalPlan;
+use tidb_kv::store_type::StoreType;
+use tidb_planner_property::stats_info::StatsInfo;
+use tidb_planner_property::task_type::TaskType;
+use tidb_proto::tipb::{self, ExplainData, ExplainOperator as PbExplainOperator, OperatorLabel};
 use tidb_sessionctx::StmtContext;
 
 // Go `FlatPhysicalPlan` / `FlattenPhysicalPlan`, part of `flat_plan.go`.
 #[path = "flat_plan_flatten.rs"]
 mod flatten;
 pub use flatten::{
-    flatten_analyze_plan, flatten_physical_plan, FlatOperator, FlatOperatorLabel, FlatOrigin, FlatPhysicalPlan, FlatPlanTree,
+    flatten_analyze_plan, flatten_physical_plan, flatten_physical_plan_before_execution, FlatOperator, FlatOperatorLabel, FlatOrigin, FlatPhysicalPlan, FlatPlanTree,
 };
-
-fn expression_text(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    expression: &tidb_expr::expression::Expression,
-) -> String {
-    tidb_expr::explain::physical_expression_text_with_columns(
-        eval_ctx,
-        expression,
-        &[],
-        tidb_expr::explain::ExpressionTextStyle::Explain,
-    )
-    .unwrap_or_default()
-}
-
-/// Go `Expression.StringWithCtx(ctx, EnableRedactLog)`: the renderer
-/// `ExplainExpressionList` uses for a Projection's own expressions, where a
-/// nested string constant prints bare instead of quoted.
-fn expression_string_text(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    expression: &tidb_expr::expression::Expression,
-) -> String {
-    tidb_expr::explain::physical_expression_text_with_columns(
-        eval_ctx,
-        expression,
-        &[],
-        tidb_expr::explain::ExpressionTextStyle::StringWithCtx(redact_mode(eval_ctx)),
-    )
-    .unwrap_or_default()
-}
-
-/// Go `SessionVars.EnableRedactLog` as the operators pass it to
-/// `StringWithCtx`.
-fn redact_mode(eval_ctx: &dyn tidb_exprctx::Columns) -> tidb_expr::explain::RedactionMode {
-    tidb_expr::explain::redaction_mode(&eval_ctx.tidb_redact_log_ref())
-}
-
-/// Go appends `stats:pseudo` only when a scan's `StatsInfo.StatsVersion` is
-/// `statistics.PseudoVersion` (and no statement-specific `UsedStatsInfo`
-/// replaces it).
-fn scan_uses_pseudo_statistics(
-    base: &tidb_planner_core_operator_physicalop::BasePhysicalPlan,
-) -> bool {
-    base.base
-        .stats_info()
-        .is_none_or(|stats| stats.stats_version() == tidb_stats::PSEUDO_VERSION)
-}
-
-/// Go scan `ExplainInfoInternal`: the scan's own `UsedStatsInfo` (the
-/// statement entry it was planned with), falling back to the plan's pseudo
-/// version only when it holds none.
-fn used_stats_suffix_for_scan(
-    used_stats: Option<&tidb_stmtctx::used_stats::SharedUsedStatsInfo>,
-    physical_table_id: i64,
-    base: &tidb_planner_core_operator_physicalop::BasePhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-) -> Option<String> {
-    if let Some(used_stats) = used_stats {
-        // Go `FindColumnNameByID` / `FindIndexNameByID`: the lower-cased
-        // name of each statistic it prints, looked up by id.
-        let table = catalog.physical_kv_table_by_id(physical_table_id);
-        let column_name = |id: i64| {
-            table.as_ref()?.columns().iter().find_map(|column| {
-                let column = column.read();
-                (column.id == id).then(|| std::borrow::Cow::Owned(column.name.lowercase().to_owned()))
-            })
-        };
-        let index_name = |id: i64| {
-            table.as_ref()?.indexes().iter().find_map(|index| {
-                let index = index.read();
-                (index.id == id).then(|| std::borrow::Cow::Owned(index.name.lowercase().to_owned()))
-            })
-        };
-        // Go prints the used-stats text alone once a record exists -- nothing
-        // when every statistic it used is fully loaded -- and falls back to
-        // the plan's pseudo version only without one.
-        let formatted = used_stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .format_for_explain_with(&column_name, &index_name);
-        return (!formatted.is_empty()).then_some(formatted);
-    }
-    scan_uses_pseudo_statistics(base).then(|| "stats:pseudo".to_owned())
-}
-
-fn expressions_text(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    expressions: &[tidb_expr::expression::Expression],
-) -> String {
-    use tidb_expr::explain::{ExpressionTextStyle, append_physical_expression_text};
-
-    let mut output = String::new();
-    for (index, expression) in expressions.iter().enumerate() {
-        if index != 0 {
-            output.push_str(", ");
-        }
-        let _ = append_physical_expression_text(
-            eval_ctx,
-            expression,
-            ExpressionTextStyle::Explain,
-            &mut output,
-        );
-    }
-    output
-}
-
-/// Go `expression.ExplainExpressionList` (`explain.go:188`), the Projection's
-/// operator text: every expression is rendered with its OUTPUT column as
-/// `expr->Column#N`, EXCEPT a direct column whose own text already equals the
-/// output column's.
-fn projection_text(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    expressions: &[tidb_expr::expression::Expression],
-    schema: Option<&tidb_expr::schema::Schema>,
-) -> String {
-    use tidb_expr::explain::{
-        ExpressionTextStyle, append_physical_column_text, append_physical_expression_text,
-    };
-    use tidb_expr::expression::Expression;
-
-    let mut result = String::with_capacity(16 * expressions.len());
-    for (index, expression) in expressions.iter().enumerate() {
-        if index != 0 {
-            result.push_str(", ");
-        }
-        let start = result.len();
-        let _ = append_physical_expression_text(
-            eval_ctx,
-            expression,
-            ExpressionTextStyle::StringWithCtx(redact_mode(eval_ctx)),
-            &mut result,
-        );
-        let Some(output) = schema.and_then(|schema| schema.columns.get(index)) else {
-            continue;
-        };
-        let expression_end = result.len();
-        result.push_str("->");
-        let output_start = result.len();
-        let _ = append_physical_column_text(eval_ctx, output, &mut result);
-        // A direct column with the same identity is displayed once.
-        if matches!(expression, Expression::Column(_) | Expression::CorrelatedColumn(_))
-            && result[start..expression_end] == result[output_start..]
-        {
-            result.truncate(expression_end);
-        }
-    }
-    result
-}
-
-fn by_items_text(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    items: &[tidb_expression_aggregation::ByItems],
-) -> String {
-    items
-        .iter()
-        .map(|item| {
-            let expression = expression_text(eval_ctx, &item.expr);
-            if item.desc {
-                format!("{expression}:desc")
-            } else {
-                expression
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Go `PhysicalTopN.ExplainInfo` (`physical_topn.go:134`): the partition
-/// columns, `order by` only after a partition, the by-items, then the
-/// partial-order prefix column a prefix index supplies.
-fn topn_info(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    topn: &tidb_planner_core_operator_physicalop::PhysicalTopN,
-) -> String {
-    let column_text = |column: &tidb_expr::column::Column| {
-        expression_text(
-            eval_ctx,
-            &tidb_expr::expression::Expression::Column(column.clone()),
-        )
-    };
-    let mut text = String::new();
-    if !topn.partition_by.is_empty() {
-        text.push_str("partition by ");
-        text.push_str(
-            &topn
-                .partition_by
-                .iter()
-                .map(|item| column_text(&item.col))
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-        text.push(' ');
-    }
-    if !topn.by_items.is_empty() {
-        if !topn.partition_by.is_empty() {
-            text.push_str("order by ");
-        }
-        text.push_str(&by_items_text(eval_ctx, &topn.by_items));
-    }
-    let prefix_name = || {
-        topn.prefix_col.map(|prefix_col| {
-            topn.base
-                .base
-                .schema()
-                .and_then(|schema| {
-                    schema
-                        .columns
-                        .iter()
-                        .find(|column| column.unique_id == prefix_col)
-                })
-                .map_or_else(|| "?".to_owned(), column_text)
-        })
-    };
-    // Go switches on `EnableRedactLog`; another value prints nothing.
-    match eval_ctx.tidb_redact_log().as_str() {
-        "OFF" => {
-            text.push_str(&format!(", offset:{}, count:{}", topn.offset, topn.count));
-            if let Some(name) = prefix_name() {
-                text.push_str(&format!(
-                    ", prefix_col:{name}, prefix_len:{}",
-                    topn.prefix_len
-                ));
-            }
-        }
-        "MARKER" => {
-            text.push_str(&format!(
-                ", offset:‹{}›, count:‹{}›",
-                topn.offset, topn.count
-            ));
-            if let Some(name) = prefix_name() {
-                text.push_str(&format!(
-                    ", prefix_col:‹{name}›, prefix_len:‹{}›",
-                    topn.prefix_len
-                ));
-            }
-        }
-        "ON" => {
-            text.push_str(", offset:?, count:?");
-            if topn.prefix_col.is_some() {
-                text.push_str(", prefix_col:?, prefix_len:?");
-            }
-        }
-        _ => {}
-    }
-    text
-}
-
-/// Go `Plan.TP()` (normalized) / `Plan.ExplainID().String()` (row) for a
-/// physical child. The base plan's own `tp` is the logical operator name
-/// ("Join"), so the child's PHYSICAL name has to come from
-/// [`physical_operator_name`].
-fn plan_explain_id(plan: &PhysicalPlan, ignore_suffix: bool) -> String {
-    // Go `PhysicalCTEStorage.ExplainID` overrides the generic id.
-    if let PhysicalPlan::CTEStorage(storage) = plan {
-        return storage.explain_id();
-    }
-    let name = physical_operator_name(plan);
-    if ignore_suffix {
-        name.to_owned()
-    } else {
-        format!("{}_{}", name, plan.base().base.id())
-    }
-}
-
-/// Go `expression.SortedExplainExpressionList`: render each condition, SORT
-/// the rendered strings, and join with `", "`. `PhysicalHashJoin`'s and
-/// `PhysicalMergeJoin`'s `right cond`/`other cond` both use it, and so does
-/// MergeJoin's `left cond`.
-fn sorted_expressions_text(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    expressions: &[tidb_expr::expression::Expression],
-) -> String {
-    let mut rendered = expressions
-        .iter()
-        .map(|expression| expression_text(eval_ctx, expression))
-        .collect::<Vec<_>>();
-    rendered.sort();
-    rendered.join(", ")
-}
-
-/// Go `PhysicalHashJoin`/`PhysicalMergeJoin`'s operator text.
-///
-/// `explainJoinLeftSide` (`physical_index_join.go:135`) appends
-/// `, left side:<child>` for every join that is NOT an inner join, using the
-/// child's plan TYPE under a normalized (brief) explain and its explain id
-/// otherwise. A merge join lists its keys as `left key:`/`right key:`; a hash
-/// join renders its equal conditions, and only the HASH join brackets
-/// `left cond`.
-fn join_info(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    join_type: tidb_planner_core_base::LogicalJoinType,
-    left_child: Option<&PhysicalPlan>,
-    ignore_explain_id_suffix: bool,
-    merge: bool,
-    left_keys: &[tidb_expr::column::Column],
-    right_keys: &[tidb_expr::column::Column],
-    is_null_eq: &[bool],
-    equal_conditions: &[tidb_expr::expression::SharedScalarFunction],
-    na_equal_conditions: &[tidb_expr::expression::SharedScalarFunction],
-    left_conditions: &[tidb_expr::expression::Expression],
-    right_conditions: &[tidb_expr::expression::Expression],
-    other_conditions: &[tidb_expr::expression::Expression],
-) -> String {
-    let mut parts = vec![join_type.string().to_owned()];
-    if join_type != tidb_planner_core_base::LogicalJoinType::Inner {
-        if let Some(child) = left_child {
-            parts.push(format!(
-                "left side:{}",
-                plan_explain_id(child, ignore_explain_id_suffix)
-            ));
-        }
-    }
-    if merge {
-        if !left_keys.is_empty() {
-            parts.push(format!("left key:{}", columns_text(eval_ctx, left_keys)));
-        }
-        if !right_keys.is_empty() {
-            parts.push(format!("right key:{}", columns_text(eval_ctx, right_keys)));
-        }
-    } else if !equal_conditions.is_empty() {
-        // Go `PhysicalHashJoin.explainInfo` (`physical_hash_join.go:243-256`):
-        // `equal:[...]` renders `EqualConditions` -- the ORIGINAL eq scalar
-        // functions whose argument order is the SQL text order -- not the
-        // child-aligned `left_keys`/`right_keys`, so a reordered join keeps
-        // the direction the query wrote.
-        let equal = equal_conditions
-            .iter()
-            .map(|condition| {
-                expression_string_text(
-                    eval_ctx,
-                    &tidb_expr::expression::Expression::ScalarFunction(condition.clone()),
-                )
-            })
-            .collect::<Vec<_>>();
-        parts.push(format!("equal:[{}]", equal.join(" ")));
-    } else if !na_equal_conditions.is_empty() {
-        // Go `PhysicalHashJoin.explainInfo` (`physical_hash_join.go:257-271`):
-        // a NAAJ's `NAEqualConditions` render like `EqualConditions` --
-        // `equal:[...]`, each condition printed as its own scalar function
-        // -- but the two are mutually exclusive (`updateEQCond` only
-        // produces `NAEQConditions` when `EqualConditions` is empty), so
-        // this never doubles up with the `left_keys`/`right_keys` branch
-        // below.
-        let equal = na_equal_conditions
-            .iter()
-            .map(|condition| {
-                expression_string_text(
-                    eval_ctx,
-                    &tidb_expr::expression::Expression::ScalarFunction(condition.clone()),
-                )
-            })
-            .collect::<Vec<_>>();
-        parts.push(format!("equal:[{}]", equal.join(" ")));
-    } else {
-        let equal = left_keys
-            .iter()
-            .zip(right_keys)
-            .enumerate()
-            .map(|(index, (left, right))| {
-                // Go renders each `EqualCondition`'s OWN function name; a
-                // set-operator semi join keys on `<=>` (`nulleq`).
-                let operator = if is_null_eq.get(index).copied().unwrap_or(false) {
-                    "nulleq"
-                } else {
-                    "eq"
-                };
-                format!(
-                    "{operator}({}, {})",
-                    expression_text(
-                        eval_ctx,
-                        &tidb_expr::expression::Expression::Column(left.clone())
-                    ),
-                    expression_text(
-                        eval_ctx,
-                        &tidb_expr::expression::Expression::Column(right.clone())
-                    )
-                )
-            })
-            .collect::<Vec<_>>();
-        if !equal.is_empty() {
-            parts.push(format!("equal:[{}]", equal.join(" ")));
-        }
-    }
-    if !left_conditions.is_empty() {
-        if merge {
-            parts.push(format!(
-                "left cond:{}",
-                sorted_expressions_text(eval_ctx, left_conditions)
-            ));
-        } else {
-            // Go's `PhysicalHashJoin` non-normalized `left cond` is the ONLY
-            // bracketed condition list; it keeps the original order and
-            // prints each condition with `StringWithCtx`.
-            let rendered = left_conditions
-                .iter()
-                .map(|expression| expression_string_text(eval_ctx, expression))
-                .collect::<Vec<_>>()
-                .join(" ");
-            parts.push(format!("left cond:[{rendered}]"));
-        }
-    }
-    if !right_conditions.is_empty() {
-        parts.push(format!(
-            "right cond:{}",
-            sorted_expressions_text(eval_ctx, right_conditions)
-        ));
-    }
-    if !other_conditions.is_empty() {
-        parts.push(format!(
-            "other cond:{}",
-            sorted_expressions_text(eval_ctx, other_conditions)
-        ));
-    }
-    parts.join(", ")
-}
-
-fn aggregate_info(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    functions: &[tidb_expression_aggregation::AggFuncDesc],
-    group_by: &[tidb_expr::expression::Expression],
-    schema: Option<&tidb_expr::schema::Schema>,
-) -> String {
-    // Go `BasePhysicalAgg.explainInfo` (`base_physical_agg.go:888-916`)
-    // writes the two sections into ONE builder: the group-by branch itself
-    // ends with ", ", and each funcs entry is followed by ", " except the
-    // last. A cop-level dedup whose `RemoveUnnecessaryFirstRow` removed its
-    // only funcs therefore prints `group by:test.t2.a, ` WITH the trailing
-    // separator -- joining separate parts here would trim it.
-    let mut text = String::new();
-    if !group_by.is_empty() {
-        // The GROUP BY items render with
-        // `expression.SortedExplainExpressionList`, which SORTS the rendered
-        // strings; the aggregate list below keeps its own order.
-        text.push_str("group by:");
-        text.push_str(&sorted_expressions_text(eval_ctx, group_by));
-        text.push_str(", ");
-    }
-    for (index, function) in functions.iter().enumerate() {
-        if index > 0 {
-            text.push_str(", ");
-        }
-        let output = schema
-            .and_then(|schema| schema.columns.get(index))
-            .map(|column| {
-                expression_text(
-                    eval_ctx,
-                    &tidb_expr::expression::Expression::Column(column.clone()),
-                )
-            })
-            .unwrap_or_else(|| format!("Column#{index}"));
-        text.push_str(&format!(
-            "funcs:{}->{output}",
-            tidb_expression_aggregation::explain_agg_func(eval_ctx, function, false)
-        ));
-    }
-    text
-}
-
-/// Go `PhysicalWindow.ExplainInfo` (`physical_window.go:167`) and
-/// `FormatWindowFuncDescs` (`:218`): the window functions' own renderings
-/// (each consuming its trailing schema column) followed by
-/// `over(partition by ... order by ... <frame>)`.
-fn window_info(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    window: &tidb_planner_core_operator_physicalop::PhysicalWindow,
-) -> String {
-    use tidb_expr::expression::Expression;
-    let schema = window.base.base.schema();
-    let result_start = schema
-        .map(|schema| {
-            schema
-                .columns
-                .len()
-                .saturating_sub(window.window_func_descs.len())
-        })
-        .unwrap_or(0);
-    let functions = window
-        .window_func_descs
-        .iter()
-        .enumerate()
-        .map(|(index, descriptor)| {
-            let output = schema
-                .and_then(|schema| schema.columns.get(result_start + index))
-                .map(|column| expression_text(eval_ctx, &Expression::Column(column.clone())))
-                .unwrap_or_else(|| format!("Column#{}", result_start + index));
-            format!(
-                "{}({})->{output}",
-                descriptor.base.name,
-                expressions_text(eval_ctx, &descriptor.base.args)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut parts = Vec::new();
-    if !window.partition_by.is_empty() {
-        parts.push(format!(
-            "partition by {}",
-            window
-                .partition_by
-                .iter()
-                .map(|item| expression_text(eval_ctx, &Expression::Column(item.col.clone())))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    if !window.order_by.is_empty() {
-        parts.push(format!(
-            "order by {}",
-            window
-                .order_by
-                .iter()
-                .map(|item| {
-                    let text = expression_text(eval_ctx, &Expression::Column(item.col.clone()));
-                    if item.desc {
-                        format!("{text} desc")
-                    } else {
-                        text
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    if let Some(frame) = &window.frame {
-        let kind = match frame.frame_type {
-            tidb_planner_core_operator_logicalop::window::FrameType::Rows => "rows",
-            tidb_planner_core_operator_logicalop::window::FrameType::Ranges => "range",
-            tidb_planner_core_operator_logicalop::window::FrameType::Groups => "groups",
-        };
-        parts.push(format!(
-            "{kind} between {} and {}",
-            frame_bound_text(eval_ctx, frame.start.as_ref()),
-            frame_bound_text(eval_ctx, frame.end.as_ref())
-        ));
-    }
-    format!("{functions} over({})", parts.join(" "))
-}
-
-/// Go `PhysicalWindow.formatFrameBound`: a RANGE bound prints the operand of
-/// its calc function (`interval "2:30" "MINUTE_SECOND"` for date arithmetic,
-/// the offset constant for plus/minus), a ROWS bound its row count.
-fn frame_bound_text(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    bound: Option<&tidb_planner_core_operator_logicalop::window::FrameBound>,
-) -> String {
-    use tidb_expr::expression::Expression;
-    use tidb_planner_core_operator_logicalop::window::BoundType;
-    let Some(bound) = bound else {
-        return String::new();
-    };
-    if bound.bound_type == BoundType::CurrentRow {
-        return "current row".to_owned();
-    }
-    let direction = if bound.bound_type == BoundType::Preceding {
-        "preceding"
-    } else {
-        "following"
-    };
-    let operand = if bound.unbounded {
-        "unbounded".to_owned()
-    } else if let Some(calc) = bound.calc_funcs.first() {
-        match calc {
-            Expression::ScalarFunction(function) => {
-                let args = function.get_args();
-                match function.func_name.lowercase() {
-                    // Go `FrameBound.String`: `interval <value> <unit>`, the
-                    // unit being the function's third argument.
-                    "date_add" | "date_sub" => format!(
-                        "interval {} {}",
-                        args.get(1)
-                            .map(|arg| expression_text(eval_ctx, arg))
-                            .unwrap_or_default(),
-                        args.get(2)
-                            .map(|arg| expression_text(eval_ctx, arg))
-                            .unwrap_or_default(),
-                    ),
-                    "plus" | "minus" => args
-                        .get(1)
-                        .map(|arg| expression_text(eval_ctx, arg))
-                        .unwrap_or_default(),
-                    _ => String::new(),
-                }
-            }
-            _ => String::new(),
-        }
-    } else {
-        // Go switches on `EnableRedactLog`; another value prints nothing.
-        match eval_ctx.tidb_redact_log().as_str() {
-            "OFF" => bound.num.to_string(),
-            "MARKER" => format!("‹{}›", bound.num),
-            "ON" => "?".to_owned(),
-            _ => String::new(),
-        }
-    };
-    format!("{operand} {direction}")
-}
-
-/// Go's scans: each range through `Range.Redact(EnableRedactLog)`.
-fn scan_ranges_text(ranges: &tidb_ranger::types::Ranges, redact: &str) -> String {
-    ranges
-        .iter()
-        .map(|range| range.redact(redact))
-        // Go's EXPLAIN separates multiple intervals with ", " —
-        // `range:[-inf,5), (5,+inf]`.
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Go `PhysicalTableScan/PhysicalIndexScan.OperatorInfo`'s order clause:
-/// `keep order:<bool>` followed by `, desc` only when the scan walks
-/// backwards (`physical_table_scan.go:512`, `physical_index_scan.go:296`).
-fn scan_keep_order_text(keep_order: bool, desc: bool, skip_scan: bool, skip_scan_prefix_column_count: usize) -> String {
-    let mut text = String::new();
-    push_scan_keep_order(&mut text, keep_order, desc, skip_scan, skip_scan_prefix_column_count);
-    text
-}
-
-/// Appends [`scan_keep_order_text`].
-fn push_scan_keep_order(text: &mut String, keep_order: bool, desc: bool, skip_scan: bool, skip_scan_prefix_column_count: usize) {
-    text.push_str("keep order:");
-    text.push_str(if keep_order { "true" } else { "false" });
-    if desc {
-        text.push_str(", desc");
-    }
-    // Go 5d9691285f3: `, skip scan:true, prefix column count:<n>`.
-    if skip_scan {
-        text.push_str(&format!(", skip scan:true, prefix column count:{skip_scan_prefix_column_count}"));
-    }
-}
 
 fn table_name(catalog: &SessionExtendedInfoSchema, table_id: i64, alias: Option<&str>) -> String {
     alias.map_or_else(
@@ -837,96 +213,7 @@ fn point_access(
     }
 }
 
-fn columns_text(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    columns: &[tidb_expr::column::Column],
-) -> String {
-    columns
-        .iter()
-        .map(|column| {
-            expression_text(
-                eval_ctx,
-                &tidb_expr::expression::Expression::Column(column.clone()),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Go `PhysicalTableScan/PhysicalIndexScan.haveCorCol`: the access
-/// conditions, when one of them reads a correlated column -- the scan's
-/// ranges are rebuilt per outer row, so it is a range scan "decided by"
-/// them.
-fn correlated_access_conditions(
-    plan: &PhysicalPlan,
-) -> Option<&[tidb_expr::expression::Expression]> {
-    let conditions = match plan {
-        PhysicalPlan::TableScan(scan) => Some(scan.access_condition.as_slice()),
-        PhysicalPlan::IndexScan(scan) => Some(scan.access_condition.as_slice()),
-        _ => None,
-    }?;
-    conditions
-        .iter()
-        .any(|condition| !tidb_expr::simple_expr::extract_cor_columns(condition).is_empty())
-        .then_some(conditions)
-}
-
-/// Go's `range: decided by [...]` over correlated access conditions, each
-/// rendered with `StringWithCtx` and separated by a space.
-fn correlated_decided_by_text(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    conditions: &[tidb_expr::expression::Expression],
-) -> String {
-    format!(
-        "range: decided by [{}]",
-        conditions
-            .iter()
-            .map(|condition| expression_string_text(eval_ctx, condition))
-            .collect::<Vec<_>>()
-            .join(" ")
-    )
-}
-
-fn physical_operator_name(plan: &PhysicalPlan) -> &str {
-    match plan {
-        // Go `PhysicalTableScan.TP`: a cluster table's scan is a memory
-        // table scan whatever its ranges.
-        PhysicalPlan::TableScan(scan)
-            if scan.store_type == tidb_kv::store_type::StoreType::TiDb =>
-        {
-            "MemTableScan"
-        }
-        PhysicalPlan::TableScan(scan) => {
-            if !scan.range_info.is_empty() || correlated_access_conditions(plan).is_some() {
-                "TableRangeScan"
-            } else {
-                scan.scan_kind().map_or_else(
-                    || "TableScan",
-                    |kind| kind.plan_type(),
-                )
-            }
-        }
-        PhysicalPlan::IndexScan(scan) => {
-            // Go `PhysicalIndexScan.TP`.
-            if scan.is_full_scan() {
-                "IndexFullScan"
-            } else {
-                "IndexRangeScan"
-            }
-        }
-        PhysicalPlan::PointGet(_) => "Point_Get",
-        PhysicalPlan::BatchPointGet(_) => "Batch_Point_Get",
-        // Join physical operators share the logical `Join` base type, but
-        // Go's plancodec names each executor family distinctly.
-        PhysicalPlan::HashJoin(_) => "HashJoin",
-        PhysicalPlan::MergeJoin(_) => "MergeJoin",
-        PhysicalPlan::IndexJoin(_) => "IndexJoin",
-        PhysicalPlan::IndexHashJoin(_) => "IndexHashJoin",
-        _ => plan.tp(),
-    }
-}
-
-fn physical_access(
+pub(crate) fn physical_access(
     plan: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     hypo_indexes: Option<&tidb_variable::hypo_index::HypoIndexes>,
@@ -1065,1385 +352,276 @@ fn dynamic_partition_access(plan: &PhysicalPlan) -> Option<AccessObject> {
         .or_else(|| plan.children().iter().find_map(dynamic_partition_access))
 }
 
-/// Go `redact.WriteRedact`: `MARKER` wraps the value in `‹›`, `ON` prints
-/// `?`, anything else prints it.
-fn write_redact(value: &str, redact: &str) -> String {
-    match redact {
-        "MARKER" => format!("‹{value}›"),
-        "ON" => "?".to_owned(),
-        _ => value.to_owned(),
-    }
+/// Go `propagateProbeParents`: the INNER child of an index join (or apply)
+/// carries that join as a probe parent, so its display row count is
+/// multiplied by the join's OUTER row count; the outer child does not.
+/// Answers the inner child and those rows.
+fn propagate_probe_parents(plan: &PhysicalPlan) -> Option<(&PhysicalPlan, f64)> {
+    let inner = match plan {
+        PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_) => plan.inner_child_idx()?,
+        PhysicalPlan::Apply(apply) => apply.hash_join.inner_child_idx,
+        _ => return None,
+    };
+    let outer = plan.children().get(1 - inner).and_then(|outer| outer.stats_info());
+    Some((plan.children().get(inner)?, outer.map_or(1.0, StatsInfo::row_count)))
 }
 
-fn point_handle_text(range: &tidb_ranger::types::Range) -> String {
-    range
-        .low_val
-        .first()
-        .and_then(|value| value.sql_string().ok())
-        .unwrap_or_default()
-}
-
-/// The session facts a memory-table extractor's `ExplainInfo` reads.
-struct MemTableExplainSession<'a> {
+/// What the operators of a [`FlatPhysicalPlan`] are rendered with; Go reads
+/// it off the session each plan holds.
+#[derive(Clone, Copy)]
+pub struct ExplainRenderer<'a> {
+    costs: Option<&'a Ver2Coster>,
     eval_ctx: &'a dyn tidb_exprctx::Columns,
-}
-
-impl MemTableExplainSession<'_> {
-    fn sysvar_int(&self, name: &str, default: i64) -> i64 {
-        self.eval_ctx
-            .sysvar(None, name)
-            .and_then(|value| value.sql_string().ok())
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(default)
-    }
-}
-
-impl crate::memtable_predicate_extractor::MemTableExplainEnv for MemTableExplainSession<'_> {
-    fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-        self.eval_ctx.time_zone()
-    }
-
-    fn slow_query_file(&self) -> String {
-        // Go's `SessionVars.SlowQueryFile` starts as the configured
-        // `log.slow-query-file`, `tidb-slow.log` by default.
-        self.eval_ctx
-            .sysvar(None, tidb_vardef::tidb_vars::TIDB_SLOW_QUERY_FILE)
-            .and_then(|value| value.sql_string().ok())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "tidb-slow.log".to_owned())
-    }
-
-    fn metric_schema_step(&self) -> i64 {
-        self.sysvar_int(
-            tidb_vardef::tidb_vars::TIDB_METRIC_SCHEMA_STEP,
-            tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_STEP,
-        )
-    }
-
-    fn metric_schema_range_duration(&self) -> i64 {
-        self.sysvar_int(
-            tidb_vardef::tidb_vars::TIDB_METRIC_SCHEMA_RANGE_DURATION,
-            tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_RANGE_DURATION,
-        )
-    }
-}
-
-/// Go `PhysicalTableScan.explainColumnarIndexes` without its leading `", "`.
-fn explain_columnar_indexes(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    scan: &tidb_planner_core_operator_physicalop::PhysicalTableScan,
-    normalized: bool,
-) -> Option<String> {
-    use tidb_proto::tipb;
-    let redact_mode = eval_ctx.tidb_redact_log();
-    let fts_indexes = scan
-        .used_columnar_indexes
-        .iter()
-        .filter_map(|idx| match &idx.query_info.index {
-            Some(tipb::columnar_index_info::Index::FtsQueryInfo(fts_query_info)) => {
-                Some(fts_query_info)
-            }
-            _ => None,
-        })
-        .map(|fts_query_info| {
-            // Go `explainFullTextIndex`.
-            let mut buffer = String::with_capacity(128);
-            if let Some(top_k) = fts_query_info.top_k.filter(|top_k| *top_k < u32::MAX) {
-                buffer.push_str("top");
-                if normalized {
-                    buffer.push('K');
-                } else {
-                    buffer.push_str(&top_k.to_string());
-                }
-                buffer.push(' ');
-            }
-            if normalized {
-                buffer.push('?');
-            } else {
-                tidb_redact::write_redact(&mut buffer, fts_query_info.query_text(), &redact_mode);
-            }
-            if let Some(column_name) = fts_query_info.column_names.first() {
-                buffer.push_str(" IN ");
-                buffer.push_str(column_name);
-            }
-            if let Some(score) = scan
-                .base
-                .base
-                .schema()
-                .and_then(|schema| schema.columns.last())
-                .filter(|col| {
-                    fts_query_info.query_type() == tipb::FtsQueryType::WithScore
-                        && col.id == tidb_model::column::VIRTUAL_COL_FTS_SCORE_ID
-                })
-            {
-                buffer.push_str("->");
-                buffer.push_str(&expression_text(
-                    eval_ctx,
-                    &tidb_expr::expression::Expression::Column(score.clone()),
-                ));
-            }
-            buffer
-        })
-        .collect::<Vec<_>>();
-    // Go `explainANNIndex`.
-    let ann_indexes = scan
-        .used_columnar_indexes
-        .iter()
-        .filter_map(|idx| match &idx.query_info.index {
-            Some(tipb::columnar_index_info::Index::AnnQueryInfo(ann)) => Some(ann),
-            _ => None,
-        })
-        .map(|ann| {
-            let mut buffer = String::with_capacity(256);
-            buffer.push_str(ann.distance_metric().as_str_name());
-            buffer.push('(');
-            buffer.push_str(ann.column_name());
-            buffer.push_str("..");
-            if normalized {
-                buffer.push_str("[?]");
-            } else {
-                match tidb_datatype::deserialize_vector_float32(ann.ref_vec_f32()) {
-                    Ok((vector, _)) => buffer.push_str(&vector.truncated_string()),
-                    Err(_) => buffer.push_str("[?]"),
-                }
-            }
-            buffer.push_str(", limit:");
-            if normalized {
-                buffer.push('?');
-            } else {
-                buffer.push_str(&ann.top_k().to_string());
-            }
-            buffer.push(')');
-            if ann.enable_distance_proj() {
-                if let Some(column) = scan
-                    .base
-                    .base
-                    .schema()
-                    .and_then(|schema| schema.columns.last())
-                {
-                    buffer.push_str("->");
-                    buffer.push_str(&expression_text(
-                        eval_ctx,
-                        &tidb_expr::expression::Expression::Column(column.clone()),
-                    ));
-                }
-            }
-            buffer
-        })
-        .collect::<Vec<_>>();
-    let inverted_indexes = scan
-        .used_columnar_indexes
-        .iter()
-        .filter(|idx| idx.query_info.index_type() == tipb::ColumnarIndexType::TypeInverted)
-        .map(|idx| idx.index_info.read().name.lowercase().to_owned())
-        .collect::<Vec<_>>();
-    let mut parts = Vec::new();
-    if !ann_indexes.is_empty() {
-        parts.push(format!("annIndex:{}", ann_indexes.join(", ")));
-    }
-    if !inverted_indexes.is_empty() {
-        parts.push(format!("invertedindex:{}", inverted_indexes.join(", ")));
-    }
-    if !fts_indexes.is_empty() {
-        parts.push(format!("ftsIndex:{}", fts_indexes.join(", ")));
-    }
-    (!parts.is_empty()).then(|| parts.join(", "))
-}
-
-fn physical_operator_info(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    statement_context: &StmtContext,
-    plan: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-    ignore_explain_id_suffix: bool,
-) -> String {
-    let mut info = physical_operator_own_info(
-        eval_ctx,
-        statement_context,
-        plan,
-        catalog,
-        ignore_explain_id_suffix,
-    );
-    // Go's ExplainInfo of these operators ends with the fine-grained shuffle
-    // stream count (`handleFineGrainedShuffle`) when one is set; the
-    // exchange sender and receiver render their own.
-    let stream_count = plan.base().tiflash_fine_grained_shuffle_stream_count;
-    if stream_count > 0
-        && matches!(
-            plan,
-            PhysicalPlan::Selection(_)
-                | PhysicalPlan::Projection(_)
-                | PhysicalPlan::Sort(_)
-                | PhysicalPlan::Window(_)
-                | PhysicalPlan::HashAgg(_)
-                | PhysicalPlan::StreamAgg(_)
-                | PhysicalPlan::HashJoin(_)
-        )
-    {
-        info.push_str(&format!(", stream_count: {stream_count}"));
-    }
-    if let PhysicalPlan::HashJoin(join) = plan {
-        info.push_str(&runtime_filters_text(eval_ctx, &join.runtime_filter_list, true));
-    }
-    info
-}
-
-/// Go's `, runtime filter:` part of a hash join's or a table scan's
-/// `ExplainInfo`; empty without filters.
-fn runtime_filters_text(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    filters: &[tidb_planner_core_operator_physicalop::runtime_filter::RuntimeFilter],
-    is_build_node: bool,
-) -> String {
-    if filters.is_empty() {
-        return String::new();
-    }
-    let filters: Vec<_> = filters
-        .iter()
-        .map(|filter| {
-            filter.explain_info(is_build_node, |column| {
-                expression_text(eval_ctx, &tidb_expr::expression::Expression::Column(column.clone()))
-            })
-        })
-        .collect();
-    format!(", runtime filter:{}", filters.join(", "))
-}
-
-fn physical_operator_own_info(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    statement_context: &StmtContext,
-    plan: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-    ignore_explain_id_suffix: bool,
-) -> String {
-    match plan {
-        PhysicalPlan::Selection(selection) => {
-            // Go `PhysicalSelection.ExplainInfo` renders through
-            // `expression.SortedExplainExpressionList`: the conditions are
-            // sorted by their rendered text, so the operator text is stable
-            // regardless of the CNF extraction order.
-            sorted_expressions_text(eval_ctx, &selection.conditions)
-        }
-        // Go `PhysicalUnionScan.ExplainInfo`: the sorted conditions.
-        PhysicalPlan::UnionScan(union_scan) => {
-            sorted_expressions_text(eval_ctx, &union_scan.conditions)
-        }
-        PhysicalPlan::Projection(projection) => {
-            projection_text(eval_ctx, &projection.exprs, projection.base.base.schema())
-        }
-        PhysicalPlan::HashJoin(join) => {
-            let prefix = if join.left_join_keys.is_empty() && join.equal_conditions.is_empty() {
-                if join.na_equal_conditions.is_empty() {
-                    "CARTESIAN "
-                } else {
-                    "Null-aware "
-                }
-            } else {
-                ""
-            };
-            let info = join_info(
-                eval_ctx,
-                join.join_type,
-                join.base.children().first(),
-                ignore_explain_id_suffix,
-                false,
-                &join.left_join_keys,
-                &join.right_join_keys,
-                &join.is_null_eq,
-                &join.equal_conditions,
-                &join.na_equal_conditions,
-                &join.left_conditions,
-                &join.right_conditions,
-                &join.other_conditions,
-            );
-            format!("{prefix}{info}")
-        }
-        PhysicalPlan::MergeJoin(join) => join_info(
-            eval_ctx,
-            join.join_type,
-            join.base.children().first(),
-            ignore_explain_id_suffix,
-            true,
-            &join.left_join_keys,
-            &join.right_join_keys,
-            &join.is_null_eq,
-            &[],
-            &[],
-            &join.left_conditions,
-            &join.right_conditions,
-            &join.other_conditions,
-        ),
-        index_join_node @ (PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)) => { let Some(join) = index_join_node.index_join() else { unreachable!("an index join arm") };
-            let mut parts = vec![join.join_type.string().to_owned()];
-            // Go `PhysicalIndexJoin.ExplainInfoInternal`
-            // (`physical_index_join.go:159-165`): the `inner:` field comes
-            // BEFORE `explainJoinLeftSide`'s `left side:` field. Go's
-            // `ExplainID()` always reflects the child's own concrete
-            // physical type because Go stores that type's own constant at
-            // construction (`plancodec.TypeHashJoin`, etc). This tier's
-            // `HashJoin`/`MergeJoin`/`IndexJoin` share one generic base type
-            // string ("Join", see `physical_operator_name`'s own comment on
-            // why it re-derives the name from the enum variant instead of
-            // trusting it), so naming this cross-reference the same way
-            // `plan_explain_id` (which DOES re-derive it) already names
-            // `left side:` below keeps the two fields consistent instead of
-            // one trusting the shared, generic stored name.
-            if let Some(inner) = join.base.children().get(join.inner_child_idx) {
-                parts.push(format!(
-                    "inner:{}",
-                    plan_explain_id(inner, ignore_explain_id_suffix)
-                ));
-            }
-            if join.join_type != tidb_planner_core_base::LogicalJoinType::Inner {
-                if let Some(left) = join.base.children().first() {
-                    parts.push(format!(
-                        "left side:{}",
-                        plan_explain_id(left, ignore_explain_id_suffix)
-                    ));
-                }
-            }
-            if !join.outer_join_keys.is_empty() {
-                parts.push(format!(
-                    "outer key:{}",
-                    columns_text(eval_ctx, &join.outer_join_keys)
-                ));
-            }
-            if !join.inner_join_keys.is_empty() {
-                parts.push(format!(
-                    "inner key:{}",
-                    columns_text(eval_ctx, &join.inner_join_keys)
-                ));
-            }
-            if !join.outer_hash_keys.is_empty() {
-                let mut equal = join
-                    .outer_hash_keys
-                    .iter()
-                    .zip(&join.inner_hash_keys)
-                    .enumerate()
-                    .map(|(index, (outer, inner))| {
-                        let operator = if join.is_null_eq.get(index).copied().unwrap_or(false) {
-                            "nulleq"
-                        } else {
-                            "eq"
-                        };
-                        format!(
-                            "{operator}({}, {})",
-                            expression_text(
-                                eval_ctx,
-                                &tidb_expr::expression::Expression::Column(outer.clone())
-                            ),
-                            expression_text(
-                                eval_ctx,
-                                &tidb_expr::expression::Expression::Column(inner.clone())
-                            ),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                // Go `sortedExplainExpressionList`: sorted, `", "`-joined.
-                equal.sort();
-                parts.push(format!("equal cond:{}", equal.join(", ")));
-            }
-            if !join.left_conditions.is_empty() {
-                parts.push(format!(
-                    "left cond:{}",
-                    sorted_expressions_text(eval_ctx, &join.left_conditions)
-                ));
-            }
-            if !join.right_conditions.is_empty() {
-                parts.push(format!(
-                    "right cond:{}",
-                    sorted_expressions_text(eval_ctx, &join.right_conditions)
-                ));
-            }
-            if !join.other_conditions.is_empty() {
-                parts.push(format!(
-                    "other cond:{}",
-                    sorted_expressions_text(eval_ctx, &join.other_conditions)
-                ));
-            }
-            parts.join(", ")
-        }
-        PhysicalPlan::Apply(apply) => {
-            // Go `BasePhysicalJoin` renders through the shared join explain:
-            // a cartesian apply (no equal or null-aware conditions) prefixes
-            // `CARTESIAN ` (physical_hash_join.go:231).
-            let prefix = if apply.hash_join.equal_conditions.is_empty() {
-                if apply.hash_join.na_equal_conditions.is_empty() {
-                    "CARTESIAN "
-                } else {
-                    "Null-aware "
-                }
-            } else {
-                ""
-            };
-            let info = join_info(
-                eval_ctx,
-                apply.hash_join.join_type,
-                apply.hash_join.base.children().first(),
-                ignore_explain_id_suffix,
-                false,
-                &apply.hash_join.left_join_keys,
-                &apply.hash_join.right_join_keys,
-                &apply.hash_join.is_null_eq,
-                &apply.hash_join.equal_conditions,
-                &apply.hash_join.na_equal_conditions,
-                &apply.hash_join.left_conditions,
-                &apply.hash_join.right_conditions,
-                &apply.hash_join.other_conditions,
-            );
-            format!("{prefix}{info}")
-        }
-        PhysicalPlan::Sort(sort) => by_items_text(eval_ctx, &sort.by_items),
-        PhysicalPlan::Limit(limit) => limit.explain_info(match eval_ctx.tidb_redact_log().as_str() {
-            "OFF" => RedactMode::Disable,
-            "MARKER" => RedactMode::Marker,
-            "ON" => RedactMode::Enable,
-            _ => RedactMode::Other,
-        }),
-        // Go `PhysicalTableScan.OperatorInfo`: nothing for a cluster table.
-        PhysicalPlan::TableScan(scan)
-            if scan.store_type == tidb_kv::store_type::StoreType::TiDb =>
-        {
-            String::new()
-        }
-        PhysicalPlan::TableScan(scan) => {
-            let mut parts = Vec::new();
-            // Go `PhysicalTableScan.ExplainInfo`: "range: decided by" its
-            // `RangeInfo`.
-            if !scan.range_info.is_empty() {
-                parts.push(format!("range: decided by {}", scan.range_info));
-            } else if let Some(conditions) = correlated_access_conditions(plan) {
-                parts.push(correlated_decided_by_text(eval_ctx, conditions));
-            } else if scan
-                .scan_kind()
-                .is_some_and(|kind| kind.plan_type() == "TableRangeScan")
-                && !scan.ranges.is_empty()
-            {
-                parts.push(format!("range:{}", scan_ranges_text(&scan.ranges, &eval_ctx.tidb_redact_log())));
-            }
-            // Go prints the pushed down filter under `EnableLateMaterialization`
-            // for a filtered TiFlash scan; only such a plan carries one.
-            if scan.store_type == tidb_kv::store_type::StoreType::TiFlash
-                && !scan.late_materialization_filter_condition.is_empty()
-            {
-                parts.push(format!(
-                    "pushed down filter:{}",
-                    sorted_expressions_text(eval_ctx, &scan.late_materialization_filter_condition)
-                ));
-            }
-            parts.push(scan_keep_order_text(scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count));
-            if let Some(stats) = used_stats_suffix_for_scan(
-                scan.used_stats_info.as_ref(),
-                scan.physical_table_id,
-                &scan.base,
-                catalog,
-            ) {
-                parts.push(stats);
-            }
-            // Go: a TiFlash scan of a partitioned table under MPP or a batch
-            // request with dynamic pruning is a `PartitionTableScan`.
-            if scan.store_type == tidb_kv::store_type::StoreType::TiFlash
-                && scan.table.as_ref().is_some_and(|table| table.read().get_partition_info().is_some())
-                && scan.is_mpp_or_batch_cop
-                && !statement_context.static_partition_prune()
-            {
-                parts.push("PartitionTableScan:true".to_owned());
-            }
-            let mut text = parts.join(", ");
-            text.push_str(&runtime_filters_text(eval_ctx, &scan.runtime_filter_list, false));
-            if let Some(indexes) = explain_columnar_indexes(eval_ctx, scan, false) {
-                text.push_str(", ");
-                text.push_str(&indexes);
-            }
-            text
-        }
-        PhysicalPlan::TableDual(dual) => dual.explain_info(),
-        PhysicalPlan::TableSample(_) => String::new(),
-        PhysicalPlan::MemTable(scan) => crate::memtable_predicate_extractor::extractor_of(scan).map_or_else(String::new, |e| {
-            e.explain_info(scan.table.read().name.original(), &MemTableExplainSession { eval_ctx })
-        }),
-        PhysicalPlan::CTE(cte) => cte.operator_info(),
-        PhysicalPlan::CTEStorage(_) => {
-            tidb_planner_core_operator_physicalop::PhysicalCTEStorage::explain_info().to_owned()
-        }
-        PhysicalPlan::CTETable(table) => table.explain_info(),
-        // Go's CTE sink and source inherit the base `ExplainInfo`: empty.
-        PhysicalPlan::CTESink(_) | PhysicalPlan::CTESource(_) => String::new(),
-        PhysicalPlan::Lock(lock) => lock.explain_info(),
-        PhysicalPlan::Sequence(_) => {
-            tidb_planner_core_operator_physicalop::PhysicalSequence::explain_info().to_owned()
-        }
-        // Go `PhysicalCalcFoundRows` inherits the base `ExplainInfo`: empty.
-        PhysicalPlan::CalcFoundRows(_) => String::new(),
-        // Go `PhysicalTableReader.ExplainInfo`: the table plan's ExplainID,
-        // which names a scan with runtime or correlated ranges
-        // `TableRangeScan` exactly as the scan's own row does.
-        PhysicalPlan::TableReader(reader) => match reader.table_plan.as_ref() {
-            Some(scan @ PhysicalPlan::TableScan(_))
-                if reader.read_req_type != tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType::Mpp =>
-            {
-                let name = physical_operator_name(scan);
-                if ignore_explain_id_suffix {
-                    format!("data:{name}")
-                } else {
-                    format!("data:{name}_{}", scan.base().base.id())
-                }
-            }
-            _ => reader.explain_info(ignore_explain_id_suffix, statement_context.mpp_version()),
-        },
-        PhysicalPlan::IndexScan(scan) => {
-            let mut parts = Vec::new();
-            // Go `PhysicalIndexScan.ExplainInfo`: "range: decided by" its
-            // `RangeInfo`.
-            if !scan.range_info.is_empty() {
-                parts.push(format!("range: decided by {}", scan.range_info));
-            } else if let Some(conditions) = correlated_access_conditions(plan) {
-                parts.push(correlated_decided_by_text(eval_ctx, conditions));
-            } else if !scan.ranges.is_empty() && !scan.is_full_scan() {
-                parts.push(format!("range:{}", scan_ranges_text(&scan.ranges, &eval_ctx.tidb_redact_log())));
-            }
-            parts.push(scan_keep_order_text(scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count));
-            if let Some(stats) = used_stats_suffix_for_scan(
-                scan.used_stats_info.as_ref(),
-                scan.physical_table_id,
-                &scan.base,
-                catalog,
-            ) {
-                parts.push(stats);
-            }
-            parts.join(", ")
-        }
-        // Go `PhysicalIndexReader.ExplainInfo`: the index plan's ExplainID,
-        // which names an index-join probe `IndexRangeScan` from its runtime
-        // RangeInfo exactly as the scan's own row does.
-        PhysicalPlan::IndexReader(reader) => format!(
-            "index:{}",
-            reader
-                .index_plan
-                .as_ref()
-                .map_or_else(String::new, |plan| match plan {
-                    PhysicalPlan::IndexScan(_) => {
-                        let name = physical_operator_name(plan);
-                        if ignore_explain_id_suffix {
-                            name.to_owned()
-                        } else {
-                            format!("{name}_{}", plan.base().base.id())
-                        }
-                    }
-                    _ => plan.explain_id(ignore_explain_id_suffix),
-                })
-        ),
-        PhysicalPlan::IndexLookUpReader(reader) => reader.pushed_limit.map_or_else(
-            String::new,
-            // Go `PhysicalIndexLookUpReader.ExplainInfo`
-            // (`physical_indexlookup_reader.go:189`): the children are implied
-            // by the relation symbol, so the reader prints only its embedded
-            // index-side limit.
-            |limit| {
-                format!(
-                    "limit embedded(offset:{}, count:{})",
-                    limit.offset, limit.count
-                )
-            },
-        ),
-        PhysicalPlan::LocalIndexLookUp(lookup) => {
-            format!("index handle offsets:{:?}", lookup.index_handle_offsets)
-        }
-        PhysicalPlan::ExchangeSender(sender) => sender.explain_info(eval_ctx, ignore_explain_id_suffix),
-        PhysicalPlan::ExchangeReceiver(receiver) => receiver.explain_info(),
-        PhysicalPlan::PointGet(point) => {
-            let common_handle = catalog
-                .physical_kv_table_by_id(point.table_id)
-                .is_some_and(|table| !table.common_handle_offsets().is_empty());
-            let mut info = if point.index_id.is_some() || common_handle {
-                String::new()
-            } else {
-                point.ranges.first().map_or_else(String::new, |range| {
-                    format!("handle:{}", write_redact(&point_handle_text(range), &eval_ctx.tidb_redact_log()))
-                })
-            };
-            // Go `PointGetPlan.ExplainInfo` renders `lock` for the
-            // UPDATE/DELETE read: `OperatorInfo` appends it whenever
-            // `p.Lock` is set — which is the case for the harness's
-            // transactional (autocommit-off) sessions (W4/W6).
-            if point.lock {
-                if info.is_empty() {
-                    info = "lock".to_owned();
-                } else {
-                    info.push_str(", lock");
-                }
-            }
-            info
-        }
-        PhysicalPlan::BatchPointGet(batch) => {
-            let common_handle = catalog
-                .physical_kv_table_by_id(batch.table_id)
-                .is_some_and(|table| !table.common_handle_offsets().is_empty());
-            let prefix = if batch.index_id.is_none() && !common_handle {
-                let redact = eval_ctx.tidb_redact_log();
-                let handle_text = |range: &tidb_ranger::types::Range| {
-                    // Go prints `IntHandle.String()`, the signed number, also
-                    // for an unsigned key.
-                    write_redact(&point_handle_text(range), &redact)
-                };
-                let handles = batch
-                    .ranges
-                    .iter()
-                    .map(handle_text)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                format!("handle:[{handles}]")
-            } else {
-                String::new()
-            };
-            let mut order = format!("keep order:{}, desc:{}", batch.keep_order, batch.desc);
-            if batch.lock {
-                order.push_str(", lock");
-            }
-            if prefix.is_empty() {
-                order
-            } else {
-                format!("{prefix}, {order}")
-            }
-        }
-        PhysicalPlan::IndexMergeReader(reader) => {
-            // Go `PhysicalIndexMergeReader.ExplainInfo`: the merge type, then
-            // the embedded limit when one was pushed. KeepOrder is NOT
-            // printed on this operator.
-            let mut text = format!(
-                "type: {}",
-                if reader.is_intersection_type {
-                    "intersection"
-                } else {
-                    "union"
-                }
-            );
-            if let Some(limit) = reader.pushed_limit.as_ref() {
-                text.push_str(
-                    format!(
-                        ", limit embedded(offset:{}, count:{})",
-                        limit.offset, limit.count
-                    )
-                    .as_str(),
-                );
-            }
-            text
-        }
-        PhysicalPlan::Dml(root) => root.explain_info.clone().unwrap_or_else(|| "N/A".to_owned()),
-        PhysicalPlan::TopN(topn) => topn_info(eval_ctx, topn),
-        PhysicalPlan::HashAgg(aggregation) => aggregate_info(
-            eval_ctx,
-            &aggregation.agg_funcs,
-            &aggregation.group_by_items,
-            aggregation.base.base.schema(),
-        ),
-        PhysicalPlan::StreamAgg(aggregation) => aggregate_info(
-            eval_ctx,
-            &aggregation.agg_funcs,
-            &aggregation.group_by_items,
-            aggregation.base.base.schema(),
-        ),
-        PhysicalPlan::Shuffle(shuffle) => shuffle
-            .explain_info(ignore_explain_id_suffix)
-            .unwrap_or_else(|error| format!("{error:?}")),
-        PhysicalPlan::Window(window) => window_info(eval_ctx, window),
-        // Go `PhysicalExpand.explainInfoV2`: each level is an
-        // `ExplainExpressionList` over the Expand's schema, and the schema
-        // columns are joined without a space. Without level projections Go
-        // prints the grouping sets (`ExplainInfo`).
-        PhysicalPlan::Expand(expand) if expand.level_exprs.is_empty() => {
-            let mut text = format!("group set num:{}", expand.grouping_sets.len());
-            if let Some(grouping_id_col) = &expand.grouping_id_col {
-                text.push_str(", groupingID:");
-                text.push_str(&expression_string_text(
-                    eval_ctx,
-                    &tidb_expr::expression::Expression::Column(grouping_id_col.clone()),
-                ));
-                text.push_str(", ");
-            }
-            text.push_str(&expand.grouping_sets.string_with_ctx(eval_ctx, redact_mode(eval_ctx)));
-            text
-        }
-        PhysicalPlan::Expand(expand) => format!(
-            "level-projection:{}; schema: [{}]",
-            expand
-                .level_exprs
-                .iter()
-                .map(|level| format!("[{}]", projection_text(eval_ctx, level, plan.schema())))
-                .collect::<Vec<_>>()
-                .join(","),
-            plan.schema()
-                .map(|schema| {
-                    schema
-                        .columns
-                        .iter()
-                        .map(|column| {
-                            expression_text(
-                                eval_ctx,
-                                &tidb_expr::expression::Expression::Column(column.clone()),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .unwrap_or_default()
-        ),
-        PhysicalPlan::MaxOneRow(_)
-        | PhysicalPlan::ShuffleReceiver(_)
-        | PhysicalPlan::NominalSort(_)
-        | PhysicalPlan::Show(_)
-        | PhysicalPlan::ShowDDLJobs(_)
-        | PhysicalPlan::UnionAll(_) => String::new(),
-    }
-}
-
-/// Go `getRuntimeInfoStr`'s `rootStats.GetActRows()`: the rows the plan's
-/// root executors returned, from the statement's `RuntimeStatsColl`.
-fn runtime_rows(
-    statement_context: &StmtContext,
-    plan: &PhysicalPlan,
-    runtime: bool,
-) -> Option<u64> {
-    if !runtime {
-        return None;
-    }
-    // `actRows` is "0" for a plan whose executors recorded nothing.
-    let rows = statement_context
-        .executor_runtime_stats_source()
-        .and_then(|source| source.plan_act_rows(i64::from(plan.id())))
-        .unwrap_or_default();
-    Some(u64::try_from(rows).unwrap_or_default())
-}
-
-fn physical_explain_operator(
-    costs: Option<&Ver2Coster>,
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    statement_context: &StmtContext,
-    brief_binary: bool,
-    plan: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-    task: ExplainTask,
-    label: &'static str,
+    statement_context: &'a StmtContext,
+    catalog: &'a SessionExtendedInfoSchema,
     runtime: bool,
     ignore_explain_id_suffix: bool,
-    // Go `GetEstimatedProbeCntFromProbeParents`: the product of the outer
-    // child's row count for every index-join (or apply) parent this operator
-    // sits inside. `EXPLAIN` displays `StatsInfo.RowCount * probeCount`.
-    probe_count: f64,
-) -> ExplainOperator {
-    // Price parents before children so scans retain their reader/task context,
-    // matching Go's cached GetPlanCostVer2 during top-down EXPLAIN rendering.
-    let priced = costs
-        .filter(|_| !matches!(plan, PhysicalPlan::Dml(_)))
-        .map(|coster| coster.plan_cost(plan, tidb_planner_property::task_type::TaskType::Root, false));
-    let mut children = match plan {
-        PhysicalPlan::ShuffleReceiver(receiver) => vec![physical_explain_operator(
-            costs,
+    brief_binary_plan: bool,
+}
+
+/// The rendered trees of a [`FlatPhysicalPlan`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExplainPlan {
+    /// The main tree.
+    pub main: ExplainOperator,
+    /// The CTE definitions.
+    pub ctes: Vec<ExplainOperator>,
+    /// The scalar subqueries evaluated while the plan was built.
+    pub scalar_sub_queries: Vec<ExplainOperator>,
+}
+
+impl ExplainPlan {
+    /// Every tree, in the order Go's formats print them.
+    pub fn into_roots(self) -> impl Iterator<Item = ExplainOperator> {
+        std::iter::once(self.main).chain(self.ctes).chain(self.scalar_sub_queries)
+    }
+}
+
+impl<'a> ExplainRenderer<'a> {
+    /// A renderer without costs, runtime information or brief fields.
+    #[must_use]
+    pub fn new(
+        eval_ctx: &'a dyn tidb_exprctx::Columns,
+        statement_context: &'a StmtContext,
+        catalog: &'a SessionExtendedInfoSchema,
+    ) -> Self {
+        Self {
+            costs: None,
             eval_ctx,
             statement_context,
-            brief_binary,
-            &receiver.data_source,
             catalog,
-            ExplainTask::Root,
-            "",
-            runtime,
-            ignore_explain_id_suffix,
-            probe_count,
-        )],
-        PhysicalPlan::TableReader(reader) => reader
-            .table_plan
-            .as_ref()
-            .map(|child| {
-                // Go `explainChildOperator`: `ReadReqType.Name()[StoreType.Name()]`
-                // -- `mpp[tiflash]` for an MPP reader (a TiFlash store over an
-                // ExchangeSender, `adjustReadReqType`), `batchCop[tiflash]`
-                // for a TiFlash batch request, `cop[...]` otherwise.
-                let task = ExplainTask::Cop {
-                    request: reader.read_req_type.name(),
-                    store: match reader.store_type {
-                        tidb_kv::store_type::StoreType::TiFlash => "tiflash",
-                        tidb_kv::store_type::StoreType::TiDb => "tidb",
-                        tidb_kv::store_type::StoreType::TiKv
-                        | tidb_kv::store_type::StoreType::Unspecified => "tikv",
-                    },
-                };
-                vec![physical_explain_operator(
-                    costs,
-                    eval_ctx,
-                    statement_context,
-                    brief_binary,
-                    child,
-                    catalog,
-                    task,
-                    "",
-                    runtime,
-                    ignore_explain_id_suffix,
-                    probe_count,
-                )]
+            runtime: false,
+            ignore_explain_id_suffix: false,
+            brief_binary_plan: false,
+        }
+    }
+
+    /// Prices each operator with `costs`.
+    #[must_use]
+    pub const fn with_costs(mut self, costs: Option<&'a Ver2Coster>) -> Self {
+        self.costs = costs;
+        self
+    }
+
+    /// Reports what the statement's executors and trackers recorded.
+    #[must_use]
+    pub const fn with_runtime(mut self, runtime: bool) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    /// Go `StatementContext.IgnoreExplainIDSuffix`.
+    #[must_use]
+    pub const fn with_ignore_explain_id_suffix(mut self, ignore: bool) -> Self {
+        self.ignore_explain_id_suffix = ignore;
+        self
+    }
+
+    /// Renders every tree of `flat`.
+    #[must_use]
+    pub fn render(&self, flat: &FlatPhysicalPlan<'_>) -> ExplainPlan {
+        let trees = |trees: &[FlatPlanTree<'_>]| trees.iter().map(|tree| self.tree(tree, 0, 1.0)).collect();
+        ExplainPlan {
+            main: self.tree(&flat.main, 0, 1.0),
+            ctes: trees(&flat.ctes),
+            scalar_sub_queries: trees(&flat.scalar_sub_queries),
+        }
+    }
+
+    /// The operator at `index` with its children. `probe_count` is Go's
+    /// `GetEstimatedProbeCntFromProbeParents`: the product of the outer
+    /// child's row count for every index join (or apply) it is an inner
+    /// child of. `EXPLAIN` displays `StatsInfo.RowCount * probeCount`.
+    fn tree(&self, tree: &FlatPlanTree<'_>, index: usize, probe_count: f64) -> ExplainOperator {
+        let flat = &tree[index];
+        // Parents are priced before children, so scans retain their
+        // reader/task context, matching Go's cached GetPlanCostVer2.
+        let mut operator = self.operator(flat, probe_count);
+        let probe = flat.origin.plan().and_then(propagate_probe_parents);
+        operator.children = (flat.children_idx.iter())
+            .map(|&child| match probe {
+                Some((inner, outer_rows)) if tree[child].origin.is_plan(inner) => {
+                    self.tree(tree, child, probe_count * outer_rows)
+                }
+                _ => self.tree(tree, child, probe_count),
             })
-            .unwrap_or_default(),
-        PhysicalPlan::IndexReader(reader) => reader
-            .index_plan
-            .as_ref()
-            .map(|child| {
-                vec![physical_explain_operator(
-                    costs,
-                    eval_ctx,
-                    statement_context,
-                    brief_binary,
-                    child,
-                    catalog,
-                    ExplainTask::Cop {
-                        request: "cop",
-                        store: "tikv",
-                    },
-                    "",
-                    runtime,
-                    ignore_explain_id_suffix,
-                    probe_count,
-                )]
-            })
-            .unwrap_or_default(),
-        PhysicalPlan::IndexLookUpReader(reader) => [
-            reader.index_plan.as_ref().map(|child| (child, "(Build)")),
-            reader.table_plan.as_ref().map(|child| (child, "(Probe)")),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|(child, label)| {
-            physical_explain_operator(
-                costs,
-                eval_ctx,
-                statement_context,
-                brief_binary,
-                child,
-                catalog,
-                ExplainTask::Cop {
-                    request: "cop",
-                    store: "tikv",
+            .collect();
+        operator
+    }
+
+    /// What Go's `prepareOperatorInfo` and `binaryOpFromFlatOp` read of one
+    /// operator.
+    fn operator(&self, flat: &FlatOperator<'_>, probe_count: f64) -> ExplainOperator {
+        let mut operator = match flat.origin {
+            FlatOrigin::Plan(plan) => self.physical_plan(plan, flat.is_inl_probe_child, probe_count),
+            FlatOrigin::CteDefinition(plan) => self.cte_definition(plan, flat.origin.id()),
+            FlatOrigin::ScalarSubquery(subquery) => {
+                // Go `ScalarSubqueryEvalCtx.ExplainInfo`: the output column
+                // ids the folded constants carry.
+                let output: Vec<_> = subquery.output_col_ids.iter().map(|id| format!("ScalarQueryCol#{id}")).collect();
+                ExplainOperator::new("ScalarSubQuery", subquery.plan_id)
+                    .with_operator_info(format!("Output: {}", output.join(", ")))
+            }
+            FlatOrigin::FkTrigger(trigger) => ExplainOperator::new(trigger.operator, trigger.id)
+                .with_estimated_rows(0.0)
+                .with_access_object(AccessObject::Other(OtherAccessObject(trigger.access.clone())))
+                .with_operator_info(trigger.info.clone()),
+            FlatOrigin::Analyze(analyze) => ExplainOperator::new(tidb_plancodec::TYPE_ANALYZE, analyze.id),
+        };
+        operator.label = flat.label.as_str();
+        operator.need_reverse_driver_side = flat.need_reverse_driver_side;
+        if !flat.is_root {
+            // Go `getExplainIDAndTaskTp`: `ReadReqType.Name()[StoreType.Name()]`
+            // -- `mpp[tiflash]` for an MPP reader (a TiFlash store over an
+            // ExchangeSender, `adjustReadReqType`), `batchCop[tiflash]` for a
+            // TiFlash batch request, `cop[...]` otherwise.
+            operator.task = ExplainTask::Cop {
+                request: flat.req_type.name(),
+                store: match flat.store_type {
+                    StoreType::TiFlash => "tiflash",
+                    StoreType::TiDb => "tidb",
+                    StoreType::TiKv | StoreType::Unspecified => "tikv",
                 },
-                label,
-                runtime,
+            };
+        }
+        self.get_runtime_info_str(flat, &mut operator);
+        operator
+    }
+
+    fn physical_plan(&self, plan: &PhysicalPlan, is_inl_probe_child: bool, probe_count: f64) -> ExplainOperator {
+        let info = |ignore_explain_id_suffix| {
+            OperatorExplainer {
+                eval_ctx: self.eval_ctx,
+                statement_context: self.statement_context,
+                catalog: self.catalog,
                 ignore_explain_id_suffix,
-                probe_count,
+            }
+            .explain_info(plan)
+        };
+        let mut operator = ExplainOperator::new(plan.tp_as_child(is_inl_probe_child), plan.id())
+            .with_operator_info(info(self.ignore_explain_id_suffix));
+        if !matches!(plan, PhysicalPlan::Dml(_)) {
+            operator.set_cost(self.costs.map(|coster| coster.plan_cost(plan, TaskType::Root, false)));
+        }
+        // Go `PhysicalCTEStorage.ExplainID`: `CTE_<IDForStorage>`, suffix or not.
+        if let PhysicalPlan::CTEStorage(storage) = plan {
+            operator = operator.with_fixed_id(storage.explain_id());
+        }
+        // Go `binaryOpTreeFromFlatOps`'s second phase renders again only the
+        // operators whose information holds other operators' identifiers.
+        if self.brief_binary_plan
+            && matches!(
+                plan,
+                PhysicalPlan::TableReader(_)
+                    | PhysicalPlan::IndexReader(_)
+                    | PhysicalPlan::HashJoin(_)
+                    | PhysicalPlan::IndexJoin(_)
+                    | PhysicalPlan::IndexHashJoin(_)
+                    | PhysicalPlan::MergeJoin(_)
             )
-        })
-        .collect(),
-        PhysicalPlan::IndexMergeReader(reader) => reader
-            .partial_plans_raw
-            .iter()
-            .map(|child| (child, "(Build)"))
-            .chain(reader.table_plan.as_ref().map(|child| (child, "(Probe)")))
-            .map(|(child, label)| {
-                physical_explain_operator(
-                    costs,
-                    eval_ctx,
-                    statement_context,
-                    brief_binary,
-                    child,
-                    catalog,
-                    ExplainTask::Cop {
-                        request: "cop",
-                        store: "tikv",
-                    },
-                    label,
-                    runtime,
-                    ignore_explain_id_suffix,
-                    probe_count,
-                )
-            })
-            .collect(),
-        PhysicalPlan::Dml(root) => {
-            let mut children = root
-                .select_plan
-                .as_ref()
-                .map(|child| {
-                    vec![physical_explain_operator(
-                        costs,
-                        eval_ctx,
-                        statement_context,
-                        brief_binary,
-                        child,
-                        catalog,
-                        ExplainTask::Root,
-                        "",
-                        runtime,
-                        ignore_explain_id_suffix,
-                        probe_count,
-                    )]
-                })
-                .unwrap_or_default();
-            // Go master `MViewDeltaMerge.Children()`: the full-update lookup
-            // child follows the merge source.
-            if let Some(inner) = root.full_update_inner.as_ref() {
-                children.push(physical_explain_operator(
-                    costs,
-                    eval_ctx,
-                    statement_context,
-                    brief_binary,
-                    inner,
-                    catalog,
-                    ExplainTask::Root,
-                    "",
-                    runtime,
-                    ignore_explain_id_suffix,
-                    probe_count,
-                ));
-            }
-            // Go `flat_plan.go`: the FK checks and cascades flatten as the
-            // DML root's remaining children, after the select source, and a
-            // cascade's `CascadePlans` as its own children.
-            for trigger in &root.fk_triggers {
-                // Go `getRuntimeInfoStr`: a trigger's root stats hold only the
-                // group stats it registered (`FKCheckRuntimeStats` /
-                // `FKCascadeRuntimeStats`), whose actRows is 0.
-                let (actual_rows, execution_info) = match runtime {
-                    true => (
-                        Some(0),
-                        Some(
-                            statement_context
-                                .executor_runtime_stats_source()
-                                .and_then(|source| {
-                                    source.root_group_runtime_info(i64::from(trigger.id))
-                                })
-                                .unwrap_or_default(),
-                        ),
-                    ),
-                    false => (None, None),
-                };
-                let cascade_plans = trigger
-                    .cascade_plans
-                    .iter()
-                    .map(|plan| {
-                        physical_explain_operator(
-                            costs,
-                            eval_ctx,
-                            statement_context,
-                            brief_binary,
-                            plan,
-                            catalog,
-                            ExplainTask::Root,
-                            "",
-                            runtime,
-                            ignore_explain_id_suffix,
-                            probe_count,
-                        )
-                    })
-                    .collect();
-                children.push(ExplainOperator {
-                    operator: trigger.operator.to_owned(),
-                    id: trigger.id,
-                    label: "",
-                    estimated_rows: Some(0.0),
-                    estimated_cost: None,
-                    cost_formula: None,
-                    actual_rows,
-                    execution_info,
-                    memory_info: None,
-                    disk_info: None,
-                    task: ExplainTask::Root,
-                    access_object: Some(AccessObject::Other(OtherAccessObject(
-                        trigger.access.clone(),
-                    ))),
-                    operator_info: trigger.info.clone(),
-                    children: cascade_plans,
-                    fixed_id: None,
-                    build_side_swapped: false,
-                });
-            }
-            children
+        {
+            operator.brief_operator_info = info(true);
         }
-        _ => plan
-            .children()
-            .iter()
-            .enumerate()
-            .map(|(index, child)| {
-                // Go `propagateProbeParents`: the INNER child of an index
-                // join (or apply) carries that join as a probe parent, so its
-                // display row count is multiplied by the join's OUTER row
-                // count. The outer child does not.
-                let inner_child_idx = match plan {
-                    PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_) => {
-                        plan.inner_child_idx()
-                    }
-                    PhysicalPlan::Apply(apply) => Some(apply.hash_join.inner_child_idx),
-                    _ => None,
-                };
-                let child_probe_count = match inner_child_idx {
-                    Some(inner) if index == inner => {
-                        let outer_rows = plan
-                            .children()
-                            .get(1 - inner)
-                            .and_then(|outer| outer.stats_info())
-                            .map_or(1.0, tidb_planner_property::stats_info::StatsInfo::row_count);
-                        probe_count * outer_rows
-                    }
-                    _ => probe_count,
-                };
-                physical_explain_operator(
-                    costs,
-                    eval_ctx,
-                    statement_context,
-                    brief_binary,
-                    child,
-                    catalog,
-                    task.clone(),
-                    "",
-                    runtime,
-                    ignore_explain_id_suffix,
-                    child_probe_count,
-                )
-            })
-            .collect(),
-    };
-
-    let labels = build_child_index(plan);
-    let mut build_side_swapped = false;
-    if let Some(build) = labels.filter(|_| children.len() == 2) {
-        children[build].label = "(Build)";
-        children[1 - build].label = "(Probe)";
-        if build == 1 {
-            children.swap(0, 1);
-            build_side_swapped = true;
-        }
-    }
-
-    let name = physical_operator_name(plan);
-    let info = if brief_binary && !has_brief_operator_info(&name) {
-        String::new()
-    } else {
-        physical_operator_info(
-            eval_ctx,
-            statement_context,
-            plan,
-            catalog,
-            ignore_explain_id_suffix,
-        )
-    };
-    let mut operator = ExplainOperator::new(name, plan.id())
-        .with_task(task)
-        .with_operator_info(info)
-        .with_children(children);
-    // Go `PhysicalCTEStorage.ExplainID`: `CTE_<IDForStorage>`, suffix or not.
-    if let PhysicalPlan::CTEStorage(storage) = plan {
-        operator = operator.with_fixed_id(storage.explain_id());
-    }
-    // The brief binary pass contributes only names and six operators' info
-    // (Go `binaryOpTreeFromFlatOps`' second phase); the access object comes
-    // from the full pass.
-    if !brief_binary {
-        if let Some(access_object) = physical_access(plan, catalog, statement_context.hypo_indexes()) {
-            operator = operator.with_access_object(access_object);
-        }
-    }
-    operator.set_cost(priced);
-    operator.label = label;
-    operator.build_side_swapped = build_side_swapped;
-    if let Some(rows) = plan
-        .stats_info()
-        .map(tidb_planner_property::stats_info::StatsInfo::row_count)
-    {
+        operator.access_object = physical_access(plan, self.catalog, self.statement_context.hypo_indexes());
         // The executor builds a receiver after Go propagated the probe
         // parents, so it has none.
         let probe_count = if matches!(plan, PhysicalPlan::ShuffleReceiver(_)) { 1.0 } else { probe_count };
-        operator = operator.with_estimated_rows(rows * probe_count);
+        operator.estimated_rows = plan.stats_info().map(|stats| stats.row_count() * probe_count);
+        operator
     }
-    if let Some(rows) = runtime_rows(statement_context, plan, runtime) {
-        operator = operator.with_actual_rows(rows);
-    }
-    // Go `getRuntimeInfo`: `StmtCtx.MemTracker.SearchTrackerWithoutLock(p.ID())`
-    // and the same on the disk tracker, formatted by `FormatBytes`, for a
-    // pushed operator too (an index merge's partial table reader).
-    if runtime {
-        let memory = statement_context.explain_statement_memory();
-        let label = i64::from(plan.id());
-        operator.memory_info = memory
-            .stmt_tracker()
-            .search_tracker_without_lock(label)
-            .map(|tracker| tidb_memory::format_bytes(tracker.max_consumed()));
-        operator.disk_info = memory
-            .stmt_disk_tracker()
-            .search_tracker_without_lock(label)
-            .map(|tracker| tidb_memory::format_bytes(tracker.max_consumed()));
-    }
-    // Go `getRuntimeInfoStr`: a pushed operator reports what the cop tasks
-    // returned in their execution summaries. A local fallback for a cop plan
-    // is not a TiKV timing measurement, so it reports nothing.
-    if !matches!(operator.task, ExplainTask::Root) {
-        if let Some(cop) = statement_context
-            .executor_runtime_stats_source()
-            .and_then(|source| source.cop_runtime_info(i64::from(plan.id())))
-        {
-            // `rootStats.String() + ", " + copStats.String()`.
-            let groups = statement_context
-                .executor_runtime_stats_source()
-                .and_then(|source| source.root_runtime_info(i64::from(plan.id())));
-            let info = match groups {
-                Some(groups) if !cop.info.is_empty() => format!("{groups}, {}", cop.info),
-                Some(groups) => groups,
-                None => cop.info,
-            };
-            operator = operator
-                .with_actual_rows(u64::try_from(cop.act_rows).unwrap_or_default())
-                .with_execution_info(info);
-        }
-    }
-    // Go `getRuntimeInfoStr`'s `rootStats.String()` for a root operator.
-    if runtime && matches!(operator.task, ExplainTask::Root) {
-        if let Some(info) = statement_context
-            .executor_runtime_stats_source()
-            .and_then(|source| source.root_runtime_info(i64::from(plan.id())))
-        {
-            operator = operator.with_execution_info(info);
-        }
-    }
-    operator
-}
 
-/// Go `explainPlanInRowFormatCTE`: the CTE definitions, in the order the
-/// plan's CTE readers are met while it is rendered (`e.ctes`), each once,
-/// followed by any CTE its own seed or recursive part reads.
-fn cte_definitions(
-    costs: Option<&Ver2Coster>,
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    statement_context: &StmtContext,
-    brief_binary: bool,
-    plan: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-    runtime: bool,
-    seen: &mut std::collections::BTreeSet<i32>,
-    out: &mut Vec<ExplainOperator>,
-    ignore_explain_id_suffix: bool,
-) {
-    let mut ctes = Vec::new();
-    collect_ctes(plan, &mut ctes);
-    let mut next = 0;
-    while let Some(&plan) = ctes.get(next) {
-        next += 1;
+    /// Go `CTEDefinition`, which is the first reader met (`CTEDefinition(*p)`):
+    /// it has that plan's rows and cost and reports its runtime.
+    fn cte_definition(&self, plan: &PhysicalPlan, id_for_storage: i32) -> ExplainOperator {
         let PhysicalPlan::CTE(cte) = plan else {
-            continue;
+            unreachable!("a CTE definition is flattened from its reader");
         };
-        let id_for_storage = cte.cte.read().unwrap().id_for_storage;
-        if !seen.insert(id_for_storage) {
-            continue;
-        }
-        let mut children = vec![physical_explain_operator(
-            costs,
-            eval_ctx,
-            statement_context,
-            brief_binary,
-            &cte.seed_plan,
-            catalog,
-            ExplainTask::Root,
-            "(Seed Part)",
-            runtime,
-            ignore_explain_id_suffix,
-            1.0,
-        )];
-        collect_ctes(&cte.seed_plan, &mut ctes);
-        if let Some(recursive) = cte.recur_plan.as_ref() {
-            children.push(physical_explain_operator(
-                costs,
-                eval_ctx,
-                statement_context,
-                brief_binary,
-                recursive,
-                catalog,
-                ExplainTask::Root,
-                "(Recursive Part)",
-                runtime,
-                ignore_explain_id_suffix,
-                1.0,
-            ));
-            collect_ctes(recursive, &mut ctes);
-        }
         // Go `CTEDefinition.ExplainInfo`: the kind, then the limit as
         // `EnableRedactLog` says.
-        let mut definition_info = if cte.recur_plan.is_some() {
-            "Recursive CTE".to_owned()
-        } else {
-            "Non-Recursive CTE".to_owned()
-        };
-        {
-            let class = cte
-                .cte
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if class.has_limit {
-                let (offset, count) = (class.limit_beg, class.limit_end - class.limit_beg);
-                match eval_ctx.tidb_redact_log().as_str() {
-                    "MARKER" => definition_info
-                        .push_str(&format!(", limit(offset:‹{offset}›, count:‹{count}›)")),
-                    "OFF" => definition_info
-                        .push_str(&format!(", limit(offset:{offset}, count:{count})")),
-                    "ON" => definition_info.push_str(", limit(offset:?, count:?)"),
-                    _ => {}
-                }
+        let mut definition_info =
+            if cte.recur_plan.is_some() { "Recursive CTE" } else { "Non-Recursive CTE" }.to_owned();
+        let class = cte.cte.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if class.has_limit {
+            let (offset, count) = (class.limit_beg, class.limit_end - class.limit_beg);
+            match self.eval_ctx.tidb_redact_log().as_str() {
+                "MARKER" => definition_info
+                    .push_str(&format!(", limit(offset:‹{offset}›, count:‹{count}›)")),
+                "OFF" => definition_info
+                    .push_str(&format!(", limit(offset:{offset}, count:{count})")),
+                "ON" => definition_info.push_str(", limit(offset:?, count:?)"),
+                _ => {}
             }
         }
         let mut definition = ExplainOperator::new("CTE", id_for_storage)
-            .with_fixed_id(format!("CTE_{}", id_for_storage))
-            .with_operator_info(definition_info)
-            .with_children(children);
-        definition.estimated_rows = plan
-            .stats_info()
-            .map(tidb_planner_property::stats_info::StatsInfo::row_count);
-        definition.set_cost(
-            costs.map(|coster| coster.plan_cost(plan, tidb_planner_property::task_type::TaskType::Root, false)),
-        );
-        // Go renders the definition from the first reader met
-        // (`CTEDefinition(*p)`), so it reports that plan's runtime: its
-        // rows, execution info, memory and disk.
-        if runtime {
-            let scan = physical_explain_operator(
-                costs,
-                eval_ctx,
-                statement_context,
-                brief_binary,
-                plan,
-                catalog,
-                ExplainTask::Root,
-                "",
-                runtime,
-                ignore_explain_id_suffix,
-                1.0,
-            );
-            definition.actual_rows = scan.actual_rows;
-            definition.execution_info = scan.execution_info;
-            definition.memory_info = scan.memory_info;
-            definition.disk_info = scan.disk_info;
-        }
-        out.push(definition);
+            .with_fixed_id(format!("CTE_{id_for_storage}"))
+            .with_operator_info(definition_info);
+        definition.estimated_rows = plan.stats_info().map(StatsInfo::row_count);
+        definition.set_cost(self.costs.map(|coster| coster.plan_cost(plan, TaskType::Root, false)));
+        definition
     }
-}
 
-/// The CTE readers of `plan` that run in TiDB, in the order Go's row-format
-/// explain renders them: a join's build side before its probe side, a
-/// reader's index plan before its table plan. A CTE's own parts are not
-/// entered, and a reader inside a coprocessor or MPP plan has its storage in
-/// that plan (Go `flattenRecursively` records a `PhysicalCTE` only when
-/// `info.isRoot`).
-fn collect_ctes<'a>(plan: &'a PhysicalPlan, out: &mut Vec<&'a PhysicalPlan>) {
-    collect_ctes_in(plan, true, out);
-}
-
-fn collect_ctes_in<'a>(plan: &'a PhysicalPlan, is_root: bool, out: &mut Vec<&'a PhysicalPlan>) {
-    if is_root && matches!(plan, PhysicalPlan::CTE(_)) {
-        out.push(plan);
-    }
-    let mut children: Vec<&PhysicalPlan> = plan.children().iter().collect();
-    if children.len() == 2 && build_child_index(plan) == Some(1) {
-        children.swap(0, 1);
-    }
-    for child in children {
-        collect_ctes_in(child, is_root, out);
-    }
-    match plan {
-        PhysicalPlan::ShuffleReceiver(receiver) => {
-            collect_ctes_in(&receiver.data_source, is_root, out)
+    /// Go `getRuntimeInfoStr` over `getRuntimeInfo`: the rows, execution
+    /// info, memory and disk. A pushed operator reports what the cop tasks
+    /// returned in their execution summaries; a local fallback for a cop plan
+    /// is not a TiKV timing measurement, so it reports none.
+    fn get_runtime_info_str(&self, flat: &FlatOperator<'_>, operator: &mut ExplainOperator) {
+        let plan_id = match flat.origin {
+            FlatOrigin::CteDefinition(plan) => i64::from(plan.id()),
+            origin => i64::from(origin.id()),
+        };
+        let stats = self.statement_context.executor_runtime_stats_source();
+        if self.runtime {
+            // `actRows` is "0" for a plan whose executors recorded nothing.
+            let rows = stats.and_then(|source| source.plan_act_rows(plan_id)).unwrap_or_default();
+            operator.actual_rows = Some(u64::try_from(rows).unwrap_or_default());
+            let memory = self.statement_context.explain_statement_memory();
+            let max_consumed = |tracker: std::sync::Arc<tidb_memory::Tracker>| {
+                tidb_memory::format_bytes(tracker.max_consumed())
+            };
+            operator.memory_info = memory.stmt_tracker().search_tracker_without_lock(plan_id).map(max_consumed);
+            operator.disk_info = memory.stmt_disk_tracker().search_tracker_without_lock(plan_id).map(max_consumed);
         }
-        PhysicalPlan::TableReader(reader) => {
-            if let Some(child) = reader.table_plan.as_ref() {
-                collect_ctes_in(child, false, out);
+        let root_stats = || {
+            stats.and_then(|source| match flat.origin {
+                // A trigger's root stats hold only the group stats it
+                // registered (`FKCheckRuntimeStats` / `FKCascadeRuntimeStats`).
+                FlatOrigin::FkTrigger(_) => source.root_group_runtime_info(plan_id),
+                _ => source.root_runtime_info(plan_id),
+            })
+        };
+        if flat.is_root {
+            if self.runtime {
+                operator.execution_info = root_stats();
             }
+        } else if let Some(cop) = stats.and_then(|source| source.cop_runtime_info(plan_id)) {
+            operator.actual_rows = Some(u64::try_from(cop.act_rows).unwrap_or_default());
+            operator.execution_info = Some(match root_stats() {
+                Some(root) if !cop.info.is_empty() => format!("{root}, {}", cop.info),
+                Some(root) => root,
+                None => cop.info,
+            });
         }
-        PhysicalPlan::IndexReader(reader) => {
-            if let Some(child) = reader.index_plan.as_ref() {
-                collect_ctes_in(child, false, out);
-            }
-        }
-        PhysicalPlan::IndexLookUpReader(reader) => {
-            if let Some(child) = reader.index_plan.as_ref() {
-                collect_ctes_in(child, false, out);
-            }
-            if let Some(child) = reader.table_plan.as_ref() {
-                collect_ctes_in(child, false, out);
-            }
-        }
-        PhysicalPlan::Dml(root) => {
-            if let Some(child) = root.select_plan.as_ref() {
-                collect_ctes_in(child, true, out);
-            }
-        }
-        _ => {}
     }
-}
-
-/// Which child of a two-child operator renders as `(Build)` (Go
-/// `flat_plan.go` / `explainPlanInRowFormat`).
-fn build_child_index(plan: &PhysicalPlan) -> Option<usize> {
-    match plan {
-        PhysicalPlan::HashJoin(join) => Some(if join.use_outer_to_build {
-            1usize.saturating_sub(join.inner_child_idx)
-        } else {
-            join.inner_child_idx
-        }),
-        PhysicalPlan::Apply(apply) => Some(1usize.saturating_sub(apply.hash_join.inner_child_idx)),
-        index_join_node @ (PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)) => { let Some(join) = index_join_node.index_join() else { unreachable!("an index join arm") }; Some(1usize.saturating_sub(join.inner_child_idx)) },
-        PhysicalPlan::MergeJoin(join) => Some(
-            if join.join_type == tidb_planner_core_base::LogicalJoinType::RightOuter {
-                0
-            } else {
-                1
-            },
-        ),
-        // Go `flat_plan.go`: the index subtree builds, the cloned table scan
-        // probes.
-        PhysicalPlan::LocalIndexLookUp(_) => Some(0),
-        _ => None,
-    }
-}
-
-/// See the Go function this renders for.
-pub fn physical_explain_roots(
-    costs: Option<&Ver2Coster>,
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    statement_context: &StmtContext,
-    brief_binary: bool,
-    physical: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-    runtime: bool,
-    ignore_explain_id_suffix: bool,
-    scalar_subqueries: &[std::sync::Arc<crate::optimize::ScalarSubqueryPlan>],
-) -> Vec<ExplainOperator> {
-    let mut roots = vec![physical_explain_operator(
-        costs,
-        eval_ctx,
-        statement_context,
-        brief_binary,
-        physical,
-        catalog,
-        ExplainTask::Root,
-        "",
-        runtime,
-        ignore_explain_id_suffix,
-        1.0,
-    )];
-    cte_definitions(
-        costs,
-        eval_ctx,
-        statement_context,
-        brief_binary,
-        physical,
-        catalog,
-        runtime,
-        &mut std::collections::BTreeSet::new(),
-        &mut roots,
-        ignore_explain_id_suffix,
-    );
-    for subquery in scalar_subqueries {
-        roots.push(scalar_subquery_root(
-            costs,
-            eval_ctx,
-            statement_context,
-            brief_binary,
-            subquery,
-            catalog,
-            runtime,
-            ignore_explain_id_suffix,
-        ));
-    }
-    roots
 }
 
 /// Go `Explain.RenderResult` for `true_card_cost`: prices the plan again by
@@ -2464,8 +642,7 @@ pub fn price_by_true_cardinality(statement_context: &StmtContext, physical: &Phy
             | tidb_planner_costusage::COST_FLAG_USE_TRUE_CARDINALITY
             | tidb_planner_costusage::COST_FLAG_TRACE,
     );
-    let cost = Ver2Coster::from_env(crate::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(statement_context))
-        .with_scan_penalty_vars(statement_context.allow_prefer_range_scan(), statement_context.get_index_force())
+    let cost = Ver2Coster::of_statement(statement_context)
         .with_cost_option(option)
         .with_actual_rows(physical, &**stats)
         .plan_cost(physical, tidb_planner_property::task_type::TaskType::Root, false);
@@ -2488,111 +665,50 @@ pub fn price_by_true_cardinality(statement_context: &StmtContext, physical: &Phy
     warn(&format!("factor weights: {}", json(weights.collect())));
 }
 
-/// Go `FlatPhysicalPlan.flattenScalarSubQRecursively` (`flat_plan.go:553`):
-/// the registered `ScalarSubqueryEvalCtx` is its own EXPLAIN root, whose
-/// `ExplainInfo` lists the output column ids the folded constants carry and
-/// whose single child is the optimized subquery plan.
-fn scalar_subquery_root(
-    costs: Option<&Ver2Coster>,
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    statement_context: &StmtContext,
-    brief_binary: bool,
-    subquery: &crate::optimize::ScalarSubqueryPlan,
-    catalog: &SessionExtendedInfoSchema,
-    runtime: bool,
-    ignore_explain_id_suffix: bool,
-) -> ExplainOperator {
-    let output = subquery
-        .output_col_ids
-        .iter()
-        .map(|id| format!("ScalarQueryCol#{id}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut operator = ExplainOperator::new("ScalarSubQuery", subquery.plan_id)
-        .with_operator_info(format!("Output: {output}"));
-    // Go `getRuntimeInfoStr` under a `RuntimeStatsColl`: "0" rows for a plan
-    // whose executors recorded none.
-    if runtime {
-        let rows = statement_context
-            .executor_runtime_stats_source()
-            .and_then(|source| source.plan_act_rows(i64::from(subquery.plan_id)))
-            .unwrap_or_default();
-        operator = operator.with_actual_rows(u64::try_from(rows).unwrap_or_default());
-    }
-    operator.with_children(vec![physical_explain_operator(
-        costs,
-        eval_ctx,
-        statement_context,
-        brief_binary,
-        &subquery.physical,
-        catalog,
-        ExplainTask::Root,
-        "",
-        runtime,
-        ignore_explain_id_suffix,
-        1.0,
-    )])
-}
-
-// Go binaryOpTreeFromFlatOps rerenders only operators with ID-sensitive
-// brief metadata. Rerendering a Selection would evaluate its constants twice.
-fn has_brief_operator_info(operator: &str) -> bool {
-    matches!(
-        operator,
-        "TableReader" | "IndexReader" | "HashJoin" | "IndexJoin" | "IndexHashJoin" | "MergeJoin"
-    )
-}
-
-fn binary_operator(
-    ctx: &StmtContext,
-    full: ExplainOperator,
-    brief: ExplainOperator,
-) -> PbExplainOperator {
-    let labels = match full.label {
+/// Go `binaryOpTreeFromFlatOps` over `binaryOpFromFlatOp`.
+fn binary_op_tree_from_flat_ops(ctx: &StmtContext, operator: ExplainOperator, brief_binary_plan: bool) -> PbExplainOperator {
+    let (task_type, store_type) = match operator.task {
+        ExplainTask::Root => (tipb::TaskType::Root, tipb::StoreType::Tidb),
+        ExplainTask::Cop { request, store } => (
+            match request {
+                "mpp" => tipb::TaskType::Mpp,
+                "batchCop" => tipb::TaskType::BatchCop,
+                _ => tipb::TaskType::Cop,
+            },
+            match store {
+                "tiflash" => tipb::StoreType::Tiflash,
+                "tidb" => tipb::StoreType::Tidb,
+                _ => tipb::StoreType::Tikv,
+            },
+        ),
+    };
+    let labels = match operator.label {
         "(Build)" => vec![OperatorLabel::BuildSide as i32],
         "(Probe)" => vec![OperatorLabel::ProbeSide as i32],
         "(Seed Part)" => vec![OperatorLabel::SeedPart as i32],
         "(Recursive Part)" => vec![OperatorLabel::RecursivePart as i32],
         _ => Vec::new(),
     };
-    let task = full.task.to_string();
-    let (task_type, store_type) = if task == "root" {
-        (
-            tidb_proto::tipb::TaskType::Root as i32,
-            tidb_proto::tipb::StoreType::Tidb as i32,
-        )
-    } else {
-        (
-            tidb_proto::tipb::TaskType::Cop as i32,
-            tidb_proto::tipb::StoreType::Tikv as i32,
-        )
-    };
-    let children = full
-        .children
-        .into_iter()
-        .zip(brief.children)
-        .map(|(full, brief)| binary_operator(ctx, full, brief))
-        .collect();
-    let brief_operator_info = has_brief_operator_info(&full.operator)
-        .then_some(brief.operator_info)
-        .unwrap_or_default();
-    let mut operator = PbExplainOperator {
-        name: format!("{}_{}", full.operator, full.id),
-        children,
+    let mut encoded = PbExplainOperator {
+        name: operator.name(false),
         labels,
-        est_rows: full.estimated_rows.unwrap_or_default(),
-        task_type,
-        store_type,
-        operator_info: full.operator_info,
-        brief_name: brief.operator,
-        brief_operator_info,
+        cost: operator.estimated_cost.unwrap_or_default(),
+        est_rows: operator.estimated_rows.unwrap_or_default(),
+        task_type: task_type as i32,
+        store_type: store_type as i32,
+        brief_name: if brief_binary_plan { operator.name(true) } else { String::new() },
+        brief_operator_info: operator.brief_operator_info,
+        operator_info: operator.operator_info,
         ..Default::default()
     };
-    if let Some(access) = full.access_object {
-        access.set_into_pb(&mut operator);
+    if let Some(access) = operator.access_object {
+        access.set_into_pb(&mut encoded);
     }
-    fill_binary_runtime_info(ctx, i64::from(full.id), &mut operator);
-    operator
+    fill_binary_runtime_info(ctx, i64::from(operator.id), &mut encoded);
+    encoded.children = (operator.children.into_iter())
+        .map(|child| binary_op_tree_from_flat_ops(ctx, child, brief_binary_plan))
+        .collect();
+    encoded
 }
 
 /// Go `binaryOpFromFlatOp`'s runtime info: `getRuntimeInfo`'s root and cop
@@ -2635,52 +751,39 @@ fn with_runtime_stats(ctx: &StmtContext, operator: &ExplainOperator) -> bool {
         .any(|child| with_runtime_stats(ctx, child))
 }
 
-/// Go `GetBriefBinaryPlan`: encodes the retained ordinary physical tree with
-/// build-side-first traversal and brief operator metadata. `before_execution`
-/// asks for the plan as it is before its executors are built
-/// ([`drop_shuffle_receivers`]).
+/// Go `GetBriefBinaryPlan`: the plan, build side first, with its brief
+/// names. `before_execution` asks for the plan as it is before its executors
+/// are built.
 #[must_use]
-pub fn brief_binary_plan(
+pub fn get_brief_binary_plan(
     statement_context: &StmtContext,
     physical: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     scalar_subqueries: &[std::sync::Arc<crate::optimize::ScalarSubqueryPlan>],
     before_execution: bool,
 ) -> String {
-    let roots = |brief| {
-        let mut roots = physical_explain_roots(
-            None,
-            statement_context,
-            statement_context,
-            brief,
-            physical,
-            catalog,
-            false,
-            brief,
-            scalar_subqueries,
-        );
-        if before_execution {
-            drop_shuffle_receivers(&mut roots);
-        }
-        roots
+    let flatten = if before_execution { flatten_physical_plan_before_execution } else { flatten_physical_plan };
+    let flat = flatten(physical, true, scalar_subqueries);
+    let coster = Ver2Coster::of_statement(statement_context).with_explain_cache();
+    let renderer = ExplainRenderer {
+        brief_binary_plan: true,
+        ..ExplainRenderer::new(statement_context, statement_context, catalog).with_costs(Some(&coster))
     };
-    let (mut full, mut brief) = (roots(false), roots(true));
-    if full.is_empty() || brief.is_empty() {
-        return String::new();
-    }
-    let with_runtime_stats = with_runtime_stats(statement_context, &full[0]);
-    let main = binary_operator(statement_context, full.remove(0), brief.remove(0));
-    let mut ctes: Vec<_> = full
-        .into_iter()
-        .zip(brief)
-        .map(|(full, brief)| binary_operator(statement_context, full, brief))
-        .collect();
-    let subqueries = ctes.split_off(ctes.len().saturating_sub(scalar_subqueries.len()));
+    binary_plan_str_from_flat_plan(statement_context, renderer.render(&flat), true)
+}
+
+/// Go `BinaryPlanStrFromFlatPlan`: each operator with its ver2 cost and the
+/// runtime stats the statement's `RuntimeStatsColl` holds for it (a plain
+/// EXPLAIN's executors are built and register empty basic records, Go
+/// `buildExplain`).
+#[must_use]
+pub fn binary_plan_str_from_flat_plan(ctx: &StmtContext, plan: ExplainPlan, brief_binary_plan: bool) -> String {
+    let encode = |operator| binary_op_tree_from_flat_ops(ctx, operator, brief_binary_plan);
     let data = ExplainData {
-        main: Some(main),
-        ctes,
-        subqueries,
-        with_runtime_stats,
+        with_runtime_stats: with_runtime_stats(ctx, &plan.main),
+        main: Some(encode(plan.main)),
+        ctes: plan.ctes.into_iter().map(encode).collect(),
+        subqueries: plan.scalar_sub_queries.into_iter().map(encode).collect(),
         ..Default::default()
     };
     tidb_plancodec::compress(&data.encode_to_vec())
@@ -2891,7 +994,7 @@ pub fn collect_stats_info(
 // in this format, a reader's partitions do not; the binary format keeps both in
 // its typed field.
 /// See the Go function this renders for.
-pub fn encode_observed_operator(operator: &ExplainOperator, depth: isize, output: &mut String) {
+pub fn encode_flat_plan_tree(operator: &ExplainOperator, depth: isize, output: &mut String) {
     let task = match &operator.task {
         ExplainTask::Root => tidb_plancodec::encode_task_type(true, 0),
         ExplainTask::Cop { store, .. } => tidb_plancodec::encode_task_type(
@@ -2945,8 +1048,14 @@ pub fn encode_observed_operator(operator: &ExplainOperator, depth: isize, output
         &disk_info,
         output,
     );
-    for child in &operator.children {
-        encode_observed_operator(child, depth + 1, output);
+    let mut encode = |child| encode_flat_plan_tree(child, depth + 1, output);
+    match operator.children.as_slice() {
+        // The build side goes before the probe side.
+        [probe, build] if operator.need_reverse_driver_side => {
+            encode(build);
+            encode(probe);
+        }
+        children => children.iter().for_each(encode),
     }
 }
 
@@ -2961,381 +1070,6 @@ fn reader_store_code(store: tidb_kv::store_type::StoreType) -> u8 {
     }
 }
 
-/// Go `Expression.ExplainNormalizedInfo` over a column.
-fn normalized_column_text(column: &tidb_expr::column::Column) -> String {
-    tidb_expr::expr_util::explain_normalized_info(&tidb_expr::expression::Expression::Column(
-        column.clone(),
-    ))
-}
-
-/// Go `PhysicalSelection`/`PhysicalProjection.ExplainNormalizedInfo`: the
-/// expressions sorted by their normalized text, with IN lists collapsed while
-/// `tidb_ignore_inlist_plan_digest` is on.
-fn normalized_expression_list(
-    statement_context: &StmtContext,
-    expressions: &[tidb_expr::expression::Expression],
-) -> String {
-    if statement_context.ignore_inlist_plan_digest() {
-        tidb_expr::expr_util::sorted_explain_expression_list_ignore_inlist(expressions)
-    } else {
-        tidb_expr::expr_util::sorted_explain_normalized_expression_list(expressions)
-    }
-}
-
-/// Go `explainJoinLeftSide` with `normalized`: the left child by plan TYPE.
-fn normalized_left_side(
-    join_type: tidb_planner_core_base::LogicalJoinType,
-    left_child: Option<&PhysicalPlan>,
-) -> Option<String> {
-    if join_type == tidb_planner_core_base::LogicalJoinType::Inner {
-        return None;
-    }
-    left_child.map(|child| format!("left side:{}", plan_explain_id(child, true)))
-}
-
-/// Go `PhysicalHashJoin.explainInfo(true)` (`physical_hash_join.go:221`).
-fn hash_join_normalized_info(
-    statement_context: &StmtContext,
-    join: &tidb_planner_core_operator_physicalop::PhysicalHashJoin,
-) -> String {
-    let _ = statement_context;
-    let mut text = String::new();
-    if join.equal_conditions.is_empty() {
-        text.push_str(if join.na_equal_conditions.is_empty() {
-            "CARTESIAN "
-        } else {
-            "Null-aware "
-        });
-    }
-    text.push_str(join.join_type.string());
-    if let Some(side) = normalized_left_side(join.join_type, join.base.children().first()) {
-        text.push_str(", ");
-        text.push_str(&side);
-    }
-    if !join.equal_conditions.is_empty() {
-        text.push_str(", equal:");
-        text.push_str(
-            &tidb_expr::expr_util::sorted_explain_normalized_scalar_func_list(
-                &join.equal_conditions,
-            ),
-        );
-    }
-    if !join.na_equal_conditions.is_empty() {
-        text.push_str(", equal:");
-        text.push_str(
-            &tidb_expr::expr_util::sorted_explain_normalized_scalar_func_list(
-                &join.na_equal_conditions,
-            ),
-        );
-    }
-    for (label, conditions) in [
-        ("left cond", &join.left_conditions),
-        ("right cond", &join.right_conditions),
-        ("other cond", &join.other_conditions),
-    ] {
-        if !conditions.is_empty() {
-            text.push_str(&format!(
-                ", {label}:{}",
-                tidb_expr::expr_util::sorted_explain_normalized_expression_list(conditions)
-            ));
-        }
-    }
-    text
-}
-
-/// Go `PhysicalMergeJoin.explainInfo(true)` (`physical_merge_join.go:292`).
-fn merge_join_normalized_info(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    join: &tidb_planner_core_operator_physicalop::PhysicalMergeJoin,
-) -> String {
-    let mut text = join.join_type.string().to_owned();
-    if let Some(side) = normalized_left_side(join.join_type, join.base.children().first()) {
-        text.push_str(", ");
-        text.push_str(&side);
-    }
-    if !join.left_join_keys.is_empty() {
-        text.push_str(&format!(
-            ", left key:{}",
-            columns_text(eval_ctx, &join.left_join_keys)
-        ));
-    }
-    if !join.right_join_keys.is_empty() {
-        text.push_str(&format!(
-            ", right key:{}",
-            columns_text(eval_ctx, &join.right_join_keys)
-        ));
-    }
-    for (label, conditions) in [
-        ("left cond", &join.left_conditions),
-        ("right cond", &join.right_conditions),
-        ("other cond", &join.other_conditions),
-    ] {
-        if !conditions.is_empty() {
-            text.push_str(&format!(
-                ", {label}:{}",
-                tidb_expr::expr_util::sorted_explain_normalized_expression_list(conditions)
-            ));
-        }
-    }
-    text
-}
-
-/// Go `PhysicalIndexJoin.ExplainInfoInternal(true, isIndexMergeJoin)`
-/// (`physical_index_join.go:147`).
-fn index_join_normalized_info(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    join: &tidb_planner_core_operator_physicalop::PhysicalIndexJoin,
-) -> String {
-    let mut parts = vec![join.join_type.string().to_owned()];
-    if let Some(inner) = join.base.children().get(join.inner_child_idx) {
-        parts.push(format!("inner:{}", plan_explain_id(inner, true)));
-    }
-    if let Some(side) = normalized_left_side(join.join_type, join.base.children().first()) {
-        parts.push(side);
-    }
-    if !join.outer_join_keys.is_empty() {
-        parts.push(format!(
-            "outer key:{}",
-            columns_text(eval_ctx, &join.outer_join_keys)
-        ));
-    }
-    if !join.inner_join_keys.is_empty() {
-        parts.push(format!(
-            "inner key:{}",
-            columns_text(eval_ctx, &join.inner_join_keys)
-        ));
-    }
-    if !join.outer_hash_keys.is_empty() {
-        let mut equal = join
-            .outer_hash_keys
-            .iter()
-            .zip(&join.inner_hash_keys)
-            .enumerate()
-            .map(|(index, (outer, inner))| {
-                let operator = if join.is_null_eq.get(index).copied().unwrap_or(false) {
-                    "nulleq"
-                } else {
-                    "eq"
-                };
-                format!(
-                    "{operator}({}, {})",
-                    normalized_column_text(outer),
-                    normalized_column_text(inner)
-                )
-            })
-            .collect::<Vec<_>>();
-        equal.sort();
-        parts.push(format!("equal cond:{}", equal.join(", ")));
-    }
-    for (label, conditions) in [
-        ("left cond", &join.left_conditions),
-        ("right cond", &join.right_conditions),
-        ("other cond", &join.other_conditions),
-    ] {
-        if !conditions.is_empty() {
-            parts.push(format!(
-                "{label}:{}",
-                tidb_expr::expr_util::sorted_explain_normalized_expression_list(conditions)
-            ));
-        }
-    }
-    parts.join(", ")
-}
-
-/// Go `BasePhysicalAgg.explainInfo(true)` (`base_physical_agg.go:869`).
-fn aggregate_normalized_info(
-    functions: &[tidb_expression_aggregation::AggFuncDesc],
-    group_by: &[tidb_expr::expression::Expression],
-    schema: Option<&tidb_expr::schema::Schema>,
-    text: &mut String,
-) {
-    if !group_by.is_empty() {
-        text.push_str("group by:");
-        text.push_str(&tidb_expr::expr_util::sorted_explain_normalized_expression_list(group_by));
-        text.push_str(", ");
-    }
-    for (index, function) in functions.iter().enumerate() {
-        let output = schema
-            .and_then(|schema| schema.columns.get(index))
-            .map_or_else(String::new, normalized_column_text);
-        text.push_str("funcs:");
-        text.push_str(&tidb_expression_aggregation::explain_agg_func(
-            &tidb_exprctx::NoColumns,
-            function,
-            true,
-        ));
-        text.push_str("->");
-        text.push_str(&output);
-        if index + 1 < functions.len() {
-            text.push_str(", ");
-        }
-    }
-}
-
-/// Go `PhysicalTopN.ExplainNormalizedInfo` (`physical_topn.go:173`).
-fn topn_normalized_info(topn: &tidb_planner_core_operator_physicalop::PhysicalTopN) -> String {
-    let mut text = String::new();
-    if !topn.partition_by.is_empty() {
-        text.push_str("partition by ");
-        text.push_str(
-            &topn
-                .partition_by
-                .iter()
-                .map(|item| tidb_expr::expr_util::column_explain_info_normalized(&item.col))
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-        text.push(' ');
-    }
-    if !topn.by_items.is_empty() {
-        if !topn.partition_by.is_empty() {
-            text.push_str("order by ");
-        }
-        text.push_str(
-            &topn
-                .by_items
-                .iter()
-                .map(|item| {
-                    let expression = tidb_expr::expr_util::explain_normalized_info(&item.expr);
-                    if item.desc {
-                        format!("{expression}:desc")
-                    } else {
-                        expression
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-    }
-    text
-}
-
-/// Go `PhysicalPlan.ExplainNormalizedInfo()`: fifteen operators render a
-/// normalized body (constants as `?`, no ranges or statistics, children by
-/// plan type); every other operator inherits the empty base implementation.
-fn append_normalized_info(
-    eval_ctx: &dyn tidb_exprctx::Columns,
-    statement_context: &StmtContext,
-    plan: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-    text: &mut String,
-) {
-    let append_access = |text: &mut String| {
-        if let Some(mut object) = physical_access(plan, catalog, statement_context.hypo_indexes()) {
-            // Go names a point read's partition from `PartitionIdx(s)`,
-            // which execution sets: a digest never has it.
-            if let (PhysicalPlan::PointGet(_) | PhysicalPlan::BatchPointGet(_), AccessObject::Scan(scan)) = (plan, &mut object) {
-                scan.partitions.clear();
-            }
-            object.append_normalized(text);
-        }
-    };
-    // Go `Table/IndexScan.OperatorInfo(true)`'s range section: nothing for a
-    // runtime-decided range, the normalized access conditions for a
-    // correlated one, and `range:[?,?]` for any static range list.
-    let append_scan_ranges = |text: &mut String, decided_by_join: bool, has_ranges: bool| {
-        if decided_by_join {
-            return;
-        }
-        if let Some(conditions) = correlated_access_conditions(plan) {
-            text.push_str("range: decided by ");
-            text.push_str(&tidb_expr::expr_util::sorted_explain_normalized_expression_list(conditions));
-            text.push_str(", ");
-        } else if has_ranges {
-            text.push_str("range:[?,?], ");
-        }
-    };
-    match plan {
-        PhysicalPlan::Selection(selection) => {
-            text.push_str(&normalized_expression_list(statement_context, &selection.conditions));
-        }
-        PhysicalPlan::Projection(projection) => {
-            text.push_str(&normalized_expression_list(statement_context, &projection.exprs));
-        }
-        PhysicalPlan::TopN(topn) => text.push_str(&topn_normalized_info(topn)),
-        PhysicalPlan::HashAgg(aggregation) => aggregate_normalized_info(
-            &aggregation.agg_funcs,
-            &aggregation.group_by_items,
-            aggregation.base.base.schema(),
-            text,
-        ),
-        PhysicalPlan::StreamAgg(aggregation) => aggregate_normalized_info(
-            &aggregation.agg_funcs,
-            &aggregation.group_by_items,
-            aggregation.base.base.schema(),
-            text,
-        ),
-        PhysicalPlan::HashJoin(join) => {
-            text.push_str(&hash_join_normalized_info(statement_context, join));
-            text.push_str(&runtime_filters_text(eval_ctx, &join.runtime_filter_list, true));
-        }
-        // `PhysicalApply` embeds `PhysicalHashJoin`, so it inherits the method.
-        PhysicalPlan::Apply(apply) => {
-            text.push_str(&hash_join_normalized_info(statement_context, &apply.hash_join));
-        }
-        PhysicalPlan::MergeJoin(join) => text.push_str(&merge_join_normalized_info(eval_ctx, join)),
-        index_join_node @ (PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)) => { let Some(join) = index_join_node.index_join() else { unreachable!("an index join arm") }; text.push_str(&index_join_normalized_info(eval_ctx, join)); }
-        PhysicalPlan::IndexReader(reader) => {
-            text.push_str("index:");
-            text.push_str(reader.index_plan.as_ref().map_or("", physical_operator_name));
-        }
-        PhysicalPlan::TableScan(scan) => {
-            append_access(text);
-            text.push_str(", ");
-            append_scan_ranges(text, !scan.range_info.is_empty(), !scan.ranges.is_empty());
-            if scan.store_type == tidb_kv::store_type::StoreType::TiFlash
-                && !scan.late_materialization_filter_condition.is_empty()
-            {
-                text.push_str("pushed down filter:");
-                text.push_str(&tidb_expr::expr_util::sorted_explain_normalized_expression_list(
-                    &scan.late_materialization_filter_condition,
-                ));
-                text.push_str(", ");
-            }
-            push_scan_keep_order(text, scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count);
-            text.push_str(&runtime_filters_text(eval_ctx, &scan.runtime_filter_list, false));
-            if let Some(indexes) = explain_columnar_indexes(eval_ctx, scan, true) {
-                text.push_str(", ");
-                text.push_str(&indexes);
-            }
-        }
-        PhysicalPlan::IndexScan(scan) => {
-            append_access(text);
-            text.push_str(", ");
-            append_scan_ranges(text, !scan.range_info.is_empty(), !scan.ranges.is_empty());
-            push_scan_keep_order(text, scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count);
-        }
-        PhysicalPlan::PointGet(point) => {
-            let common_handle = catalog
-                .physical_kv_table_by_id(point.table_id)
-                .is_some_and(|table| !table.common_handle_offsets().is_empty());
-            let handle = point.index_id.is_none() && !common_handle && !point.ranges.is_empty();
-            append_access(text);
-            if handle {
-                text.push_str(", handle:?");
-            }
-            if point.lock {
-                text.push_str(", lock");
-            }
-        }
-        PhysicalPlan::BatchPointGet(batch) => {
-            let common_handle = catalog
-                .physical_kv_table_by_id(batch.table_id)
-                .is_some_and(|table| !table.common_handle_offsets().is_empty());
-            append_access(text);
-            if batch.index_id.is_none() && !common_handle {
-                text.push_str(", handle:?");
-            }
-            text.push_str(if batch.keep_order { ", keep order:true" } else { ", keep order:false" });
-            text.push_str(if batch.desc { ", desc:true" } else { ", desc:false" });
-            if batch.lock {
-                text.push_str(", lock");
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Go `NormalizeFlatPlan` over `FlattenPhysicalPlan(plan, false)`: one line per
 /// operator of the SELECT part of the plan, in natural child order, then the
 /// sha256 of the text. A DML contributes its select plan only; a plan without
@@ -3347,8 +1081,7 @@ pub fn normalize_flat_plan(
     catalog: &SessionExtendedInfoSchema,
 ) -> (std::sync::Arc<str>, std::sync::Arc<str>) {
     struct Walk<'a> {
-        statement_context: &'a StmtContext,
-        catalog: &'a SessionExtendedInfoSchema,
+        explainer: OperatorExplainer<'a>,
         output: String,
     }
     impl Walk<'_> {
@@ -3367,24 +1100,11 @@ pub fn normalize_flat_plan(
                 self.node(&receiver.data_source, true, 2, depth, in_probe);
                 return;
             }
-            let mut name = physical_operator_name(plan);
-            // Go `PhysicalTableScan.TP(isChildOfIndexLookUp)`.
-            if in_probe && matches!(plan, PhysicalPlan::TableScan(_)) && name.starts_with("Table") {
-                name = "TableRowIDScan";
-            }
             tidb_plancodec::normalize_plan_node(
                 depth,
-                name,
+                plan.tp_as_child(in_probe),
                 &tidb_plancodec::encode_task_type_for_normalize(is_root, store),
-                |text| {
-                    append_normalized_info(
-                        self.statement_context,
-                        self.statement_context,
-                        plan,
-                        self.catalog,
-                        text,
-                    );
-                },
+                |text| self.explainer.explain_normalized_info(plan, text),
                 &mut self.output,
             );
             let next = depth + 1;
@@ -3444,8 +1164,12 @@ pub fn normalize_flat_plan(
         return (std::sync::Arc::from(""), std::sync::Arc::from(""));
     };
     let mut walk = Walk {
-        statement_context,
-        catalog,
+        explainer: OperatorExplainer {
+            eval_ctx: statement_context,
+            statement_context,
+            catalog,
+            ignore_explain_id_suffix: true,
+        },
         output: String::with_capacity(256),
     };
     walk.node(select_plan, true, 2, 0, false);
@@ -3551,85 +1275,6 @@ pub fn explain_tidb_json(roots: &[ExplainOperator], analyze: bool, total_memory_
     text
 }
 
-/// The roots of an executed statement's own plan, whose flat form Go keeps
-/// from before the executors were built (`getFlatPlan`): the planner's
-/// `PhysicalShuffleReceiverStub` has neither a type nor an id yet, so
-/// `flattenSingle` drops it and its data source takes its place.
-pub fn drop_shuffle_receivers(roots: &mut [ExplainOperator]) {
-    for operator in roots {
-        for child in &mut operator.children {
-            if child.operator == "ShuffleReceiver" {
-                if let Some(source) = child.children.pop() {
-                    *child = source;
-                }
-            }
-        }
-        drop_shuffle_receivers(&mut operator.children);
-    }
-}
-
-/// Reorders the CTE definitions among `roots`, which
-/// [`physical_explain_roots`] lists build side first, as Go's
-/// `FlattenPhysicalPlan(plan, false)` meets them, and answers how many roots
-/// come before the scalar subqueries.
-pub fn ctes_into_plan_order(physical: &PhysicalPlan, roots: &mut [ExplainOperator]) -> usize {
-    let flat = flatten_physical_plan(physical, false, &[]);
-    let order: Vec<i32> = flat.ctes.iter().filter_map(|cte| Some(cte.first()?.origin.id())).collect();
-    if let Some(ctes) = roots.get_mut(1..=order.len()) {
-        ctes.sort_by_key(|cte| order.iter().position(|id| *id == cte.id));
-    }
-    order.len() + 1
-}
-
-/// Undoes the build-side-first swap, giving Go's `FlattenPhysicalPlan(plan,
-/// false)` child order, which the binary format encodes.
-pub fn into_plan_order(mut operator: ExplainOperator) -> ExplainOperator {
-    if operator.build_side_swapped && operator.children.len() == 2 {
-        operator.children.swap(0, 1);
-    }
-    operator.children = operator.children.into_iter().map(into_plan_order).collect();
-    operator
-}
-
-/// Go `BinaryPlanStrFromFlatPlan(flat, false)`: the main tree, its CTEs and
-/// scalar subqueries in plan order, each operator with its ver2 cost and no brief fields, and
-/// the runtime stats the statement's `RuntimeStatsColl` holds for it (a plain
-/// EXPLAIN's executors are built and register empty basic records, Go
-/// `buildExplain`).
-pub fn explain_binary_plan(ctx: &StmtContext, physical: &PhysicalPlan, mut roots: Vec<ExplainOperator>) -> String {
-    let subqueries = ctes_into_plan_order(physical, &mut roots);
-    let subqueries = roots.split_off(subqueries.min(roots.len()));
-    let mut roots = roots.into_iter().map(into_plan_order);
-    let Some(main) = roots.next() else {
-        return String::new();
-    };
-    let with_runtime_stats = with_runtime_stats(ctx, &main);
-    let encode = |operator: ExplainOperator| {
-        let mut encoded = binary_operator(ctx, operator.clone(), operator.clone());
-        fill_binary_operator(&mut encoded, &operator);
-        encoded
-    };
-    let data = ExplainData {
-        main: Some(encode(main)),
-        ctes: roots.map(encode).collect(),
-        subqueries: subqueries.into_iter().map(into_plan_order).map(encode).collect(),
-        with_runtime_stats,
-        ..Default::default()
-    };
-    tidb_plancodec::compress(&data.encode_to_vec())
-}
-
-/// Go `binaryOpFromFlatOp(..., briefBinaryPlan = false)`: the cost, and no
-/// brief fields.
-fn fill_binary_operator(encoded: &mut PbExplainOperator, operator: &ExplainOperator) {
-    encoded.brief_name = String::new();
-    encoded.brief_operator_info = String::new();
-    encoded.cost = operator.estimated_cost.unwrap_or_default();
-    for (child, operator) in encoded.children.iter_mut().zip(&operator.children) {
-        fill_binary_operator(child, operator);
-    }
-}
-
 /// Go `ExplainInfoForEncode`: the fields in Go's declaration order, with its
 /// `omitempty` tags (`estRows` and `taskType` are always present).
 #[derive(serde::Serialize)]
@@ -3660,45 +1305,6 @@ struct ExplainInfoForEncode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_datatype::{FieldType, FieldTypeCode};
-
-    /// Go `PhysicalTableScan.ExplainInfo`: the scan prints its own
-    /// `UsedStatsInfo` -- the statement entry it was planned with, which a
-    /// cached plan keeps by pointer -- and only without one falls back to
-    /// its `StatsVersion`.
-    #[test]
-    fn a_scan_prints_the_used_statistics_it_was_planned_with() {
-        let catalog = tidb_infoschema_perfschema::mock_catalog();
-        let entry: tidb_stmtctx::used_stats::SharedUsedStatsInfo = std::sync::Arc::new(
-            tidb_goruntime::sync::Mutex::new(tidb_stmtctx::used_stats::UsedStatsInfoForTable {
-                name: "t".to_owned(),
-                version: 1,
-                ..Default::default()
-            }),
-        );
-        let base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::default();
-        // Fully loaded statistics print nothing.
-        assert_eq!(
-            used_stats_suffix_for_scan(Some(&entry), 9, &base, &catalog),
-            None
-        );
-        // A status recorded after the scan was planned is the scan's too.
-        entry
-            .lock()
-            .unwrap()
-            .column_stats_load_status
-            .insert(2, "allEvicted");
-        assert_eq!(
-            used_stats_suffix_for_scan(Some(&entry), 9, &base, &catalog).as_deref(),
-            Some("stats:partial[ID 2:allEvicted]")
-        );
-        // Without an entry, the scan's statistics version decides.
-        assert_eq!(
-            used_stats_suffix_for_scan(None, 9, &base, &catalog).as_deref(),
-            Some("stats:pseudo")
-        );
-    }
-
     #[test]
     fn dynamic_partitions_belong_to_readers_not_scans() {
         use tidb_planner_core_operator_physicalop::*;
@@ -3767,226 +1373,24 @@ mod tests {
     #[test]
     fn physical_join_names_match_go_plancodec_types() {
         assert_eq!(
-            physical_operator_name(&PhysicalPlan::HashJoin(Default::default())),
+            PhysicalPlan::HashJoin(Default::default()).tp(),
             "HashJoin"
         );
         assert_eq!(
-            physical_operator_name(&PhysicalPlan::MergeJoin(Default::default())),
+            PhysicalPlan::MergeJoin(Default::default()).tp(),
             "MergeJoin"
         );
 
         assert_eq!(
-            physical_operator_name(&PhysicalPlan::IndexJoin(Default::default())),
+            PhysicalPlan::IndexJoin(Default::default()).tp(),
             "IndexJoin"
         );
         assert_eq!(
-            physical_operator_name(&PhysicalPlan::IndexHashJoin(Default::default())),
+            PhysicalPlan::IndexHashJoin(Default::default()).tp(),
             "IndexHashJoin"
         );
     }
 
-    /// Task 65's secondary note: an `IndexJoin`'s `inner:` field named its
-    /// child `Join` where Go names it `HashJoin`. Root cause: every join
-    /// strategy `exhaust_physical_plans` considers for one `LogicalJoin`
-    /// (Hash/Merge/Index) is built from one shared `BasePhysicalPlan` whose
-    /// stored type string comes from the LOGICAL join's own type ("Join") --
-    /// exactly why `physical_operator_name` above exists, to re-derive each
-    /// variant's real name instead of trusting that shared, generic string.
-    /// `left side:` (`join_info`, above) already calls `plan_explain_id`,
-    /// which does that re-derivation; `inner:` called `.explain_id()`
-    /// directly instead, trusting the stored (generic) name.
-    #[test]
-    fn index_join_inner_field_names_its_child_like_go_regardless_of_the_childs_stored_base_type() {
-        use tidb_planner_core_base::BasePlan;
-        use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalIndexJoin};
-
-        let mut inner_base = BasePhysicalPlan::default();
-        inner_base.base = BasePlan::with_id(7, "Join", 0);
-        let inner =
-            PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalHashJoin {
-                base: inner_base,
-                store_tp: Default::default(),
-                mpp_shuffle_join: false,
-                ..Default::default()
-            }));
-
-        let mut index_base = BasePhysicalPlan::default();
-        index_base.base = BasePlan::with_id(9, "IndexJoin", 0);
-        index_base.set_children(vec![PhysicalPlan::TableReader(Default::default()), inner]);
-        let index_join = PhysicalPlan::IndexJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexJoin {
-            base: index_base,
-            inner_child_idx: 1,
-            join_type: tidb_planner_core_base::LogicalJoinType::Inner,
-            ..Default::default()
-        }));
-
-        let info = physical_operator_info(
-            &StmtContext::default(),
-            &StmtContext::default(),
-            &index_join,
-            &tidb_infoschema_perfschema::mock_catalog(),
-            false,
-        );
-        assert!(
-            info.contains("inner:HashJoin_7"),
-            "the inner: field must name the child by its real physical type, \
-             matching Go's ExplainID (always its own plancodec constant), not \
-             the shared generic base string this tier's Hash/Merge/Index \
-             candidates share:\n{info}"
-        );
-        assert!(
-            !info.contains("inner:Join_7"),
-            "must not regress to the mislabelled 'Join' name:\n{info}"
-        );
-    }
-
-    #[test]
-    fn physical_index_join_explain_uses_null_safe_equal_condition() {
-        let column =
-            |id| tidb_expr::column::Column::new(id, FieldType::new(FieldTypeCode::LongLong));
-        let mut index = tidb_planner_core_operator_physicalop::PhysicalIndexJoin::default();
-        index.outer_hash_keys = vec![column(1), column(2)];
-        index.inner_hash_keys = vec![column(3), column(4)];
-        index.is_null_eq = vec![true, false];
-        let info = physical_operator_info(
-            &StmtContext::default(),
-            &StmtContext::default(),
-            &PhysicalPlan::IndexJoin(tidb_planner_core_operator_physicalop::PlanBox::new(index)),
-            &tidb_infoschema_perfschema::mock_catalog(),
-            false,
-        );
-        assert!(info.contains("equal cond:eq(Column#2, Column#4), nulleq(Column#1, Column#3)"));
-    }
-
-    #[test]
-    fn merge_join_lists_keys_and_unbracketed_conditions_like_go() {
-        let column =
-            |id| tidb_expr::column::Column::new(id, FieldType::new(FieldTypeCode::LongLong));
-        let condition = |name: &str, left: i64, right: i64| {
-            tidb_expr::expression::Expression::ScalarFunction(
-                tidb_expr::new_function_base(
-                    &tidb_exprctx::NoColumns,
-                    name,
-                    FieldType::new(FieldTypeCode::LongLong),
-                    vec![
-                        tidb_expr::expression::Expression::Column(column(left)),
-                        tidb_expr::expression::Expression::Column(column(right)),
-                    ],
-                )
-                .unwrap()
-                .into_scalar_function()
-                .unwrap().into(),
-            )
-        };
-        let mut merge = tidb_planner_core_operator_physicalop::PhysicalMergeJoin::default();
-        merge.join_type = tidb_planner_core_base::LogicalJoinType::Inner;
-        merge.left_join_keys = vec![column(1), column(2)];
-        merge.right_join_keys = vec![column(3), column(4)];
-        // Go sorts the rendered conditions; `eq` precedes `gt` here.
-        merge.other_conditions = vec![condition("gt", 1, 5), condition("eq", 2, 6)];
-        let info = physical_operator_info(
-            &StmtContext::default(),
-            &StmtContext::default(),
-            &PhysicalPlan::MergeJoin(tidb_planner_core_operator_physicalop::PlanBox::new(merge)),
-            &tidb_infoschema_perfschema::mock_catalog(),
-            true,
-        );
-        assert!(
-            info.starts_with(
-                "inner join, left key:Column#1, Column#2, right key:Column#3, Column#4, other cond:eq(Column#2, Column#6), gt(Column#1, Column#5)"
-            ),
-            "{info}"
-        );
-    }
-
-    #[test]
-    fn a_non_inner_join_explains_its_left_side_like_go() {
-        let column =
-            |id| tidb_expr::column::Column::new(id, FieldType::new(FieldTypeCode::LongLong));
-        let child = || {
-            PhysicalPlan::HashJoin(
-                tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalHashJoin::default()),
-            )
-        };
-
-        let mut outer = tidb_planner_core_operator_physicalop::PhysicalHashJoin::default();
-        outer.join_type = tidb_planner_core_base::LogicalJoinType::LeftOuterSemi;
-        outer.left_join_keys = vec![column(1)];
-        outer.right_join_keys = vec![column(2)];
-        outer.base.set_children(vec![child()]);
-        let info = physical_operator_info(
-            &StmtContext::default(),
-            &StmtContext::default(),
-            &PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(outer)),
-            &tidb_infoschema_perfschema::mock_catalog(),
-            true,
-        );
-        assert!(
-            info.starts_with(
-                "left outer semi join, left side:HashJoin, equal:[eq(Column#1, Column#2)]"
-            ),
-            "{info}"
-        );
-
-        // Go's `explainJoinLeftSide` writes nothing for an INNER join.
-        let mut inner = tidb_planner_core_operator_physicalop::PhysicalHashJoin::default();
-        inner.join_type = tidb_planner_core_base::LogicalJoinType::Inner;
-        inner.left_join_keys = vec![column(1)];
-        inner.right_join_keys = vec![column(2)];
-        inner.base.set_children(vec![child()]);
-        let info = physical_operator_info(
-            &StmtContext::default(),
-            &StmtContext::default(),
-            &PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(inner)),
-            &tidb_infoschema_perfschema::mock_catalog(),
-            true,
-        );
-        assert!(
-            info.starts_with("inner join, equal:[eq(Column#1, Column#2)]"),
-            "{info}"
-        );
-    }
-
-    #[test]
-    fn hash_join_without_equality_explains_as_cartesian() {
-        let mut join = tidb_planner_core_operator_physicalop::PhysicalHashJoin::default();
-        join.join_type = tidb_planner_core_base::LogicalJoinType::Inner;
-        assert_eq!(
-            physical_operator_info(
-                &StmtContext::default(),
-                &StmtContext::default(),
-                &PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(join)),
-                &tidb_infoschema_perfschema::mock_catalog(),
-                true,
-            ),
-            "CARTESIAN inner join"
-        );
-    }
-
-    #[test]
-    fn a_null_safe_join_key_explains_as_nulleq() {
-        let column =
-            |id| tidb_expr::column::Column::new(id, FieldType::new(FieldTypeCode::LongLong));
-        let mut join = tidb_planner_core_operator_physicalop::PhysicalHashJoin::default();
-        join.join_type = tidb_planner_core_base::LogicalJoinType::Semi;
-        join.left_join_keys = vec![column(1), column(2)];
-        join.right_join_keys = vec![column(3), column(4)];
-        join.is_null_eq = vec![true, false];
-        join.base.set_children(vec![PhysicalPlan::HashJoin(
-            tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalHashJoin::default()),
-        )]);
-        let info = physical_operator_info(
-            &StmtContext::default(),
-            &StmtContext::default(),
-            &PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(join)),
-            &tidb_infoschema_perfschema::mock_catalog(),
-            true,
-        );
-        assert!(
-            info.starts_with("semi join, left side:HashJoin, equal:[nulleq(Column#1, Column#3) eq(Column#2, Column#4)]"),
-            "{info}"
-        );
-    }
     #[test]
     fn brief_binary_plan_renders_bound_selection_parameters() {
         let ctx = StmtContext::for_query()
@@ -3996,44 +1400,15 @@ mod tests {
             tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
         );
         parameter.param_marker = Some(tidb_expr::constant::ParamMarker { order: 0 });
-        let plan =
-            PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
-                conditions: vec![tidb_expr::expression::Expression::Constant(parameter)].into(),
-                ..Default::default()
-            }));
+        let mut selection = tidb_planner_core_operator_physicalop::PhysicalSelection {
+            conditions: vec![tidb_expr::expression::Expression::Constant(parameter)].into(),
+            ..Default::default()
+        };
+        selection.base.set_children(vec![PhysicalPlan::TableDual(Default::default())]);
+        let plan = PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(selection));
         assert!(
-            !super::brief_binary_plan(&ctx, &plan, &tidb_infoschema_perfschema::mock_catalog(), &[], true)
+            !super::get_brief_binary_plan(&ctx, &plan, &tidb_infoschema_perfschema::mock_catalog(), &[], true)
                 .is_empty()
         );
-    }
-}
-
-#[cfg(test)]
-mod expression_list_tests {
-    use super::*;
-
-    #[test]
-    fn explain_expression_lists_preserve_output_columns_and_undecodable_text() {
-        use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-        use tidb_expr::{column::Column, constant::Constant, expression::Expression, schema::Schema};
-        use tidb_exprctx::NoColumns;
-
-        let column = |name: &str| {
-            let mut column = Column::default();
-            column.orig_name = name.into();
-            column
-        };
-        let value = Expression::Constant(Constant::new(
-            Datum::new_bytes_datum([0xff]),
-            FieldType::new(FieldTypeCode::VarString),
-        ));
-        let expressions = [
-            Expression::Column(column("a")),
-            value,
-            Expression::Column(column("a")),
-        ];
-        let schema = Schema::new(vec![column("a"), column("b"), column("c")]);
-        assert_eq!(projection_text(&NoColumns, &expressions, Some(&schema)), "a, \u{fffd}->b, a->c");
-        assert_eq!(expressions_text(&NoColumns, &expressions), "a, \"\u{fffd}\", a");
     }
 }

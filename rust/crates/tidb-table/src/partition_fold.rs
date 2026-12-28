@@ -85,23 +85,23 @@ pub fn eval_column_value(
 ) -> Result<Datum, MysqlError> {
     let rewritten =
         tidb_expr::column_resolver::rewrite_expr_resolved(expr, &partition_value_resolver(ctx))
-            .map_err(|error| match error {
-                tidb_exprctx::EvalError::UnknownColumnInClause(column, clause) => {
-                    MysqlError::from_terror(&tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                        tidb_hack::go_to_lower(column).into(),
-                        clause.to_owned().into(),
-                    ]))
-                }
-                error => error.to_mysql_error(),
-            })?;
+            .map_err(|error| error.to_mysql_error())?;
+    eval_without_row(&rewritten, ctx)
+}
+
+/// `expr` evaluated on Go's empty `chunk.Row{}`.
+pub fn eval_without_row(
+    expr: &tidb_expr::expression::Expression,
+    ctx: &tidb_metabuild::Context,
+) -> Result<Datum, MysqlError> {
     let mut dual = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
     dual.set_num_virtual_rows(1);
-    rewritten
-        .eval(ctx.get_expr_ctx().get_eval_ctx(), dual.get_row(0))
+    expr.eval(ctx.get_expr_ctx().get_eval_ctx(), dual.get_row(0))
         .map_err(|error| error.to_mysql_error())
 }
 
-fn convert_column_value(
+/// `value` as `field_type` holds it whole, else 1654.
+pub fn convert_column_value(
     value: Datum,
     field_type: &FieldType,
     ctx: &tidb_metabuild::Context,
@@ -147,30 +147,19 @@ fn column_value_kind_allowed(kind: DatumKind, code: FieldTypeCode) -> bool {
     }
 }
 
-/// Folds scalar LIST definitions (Go `buildListPartitionDefinitions` with no
-/// columns), beside the 1495 of a value two partitions define. Go raises that
-/// one from `checkListPartitionValue`, after its partition-level checks.
-///
-/// `definition_tail` runs after each definition's values: Go checks one
-/// definition's name before it reads the next one's values.
+/// The scalar LIST values a stored table routes by. Go's loader fills a map,
+/// so the last definition that names a value owns it; the 1495 of a repeated
+/// value is the DDL's.
 pub fn build_list_values(
     definitions: &[PartitionDefinition],
     unsigned: bool,
     ctx: &tidb_metabuild::Context,
-    definition_tail: &mut dyn FnMut(usize) -> Result<(), MysqlError>,
-) -> Result<(PartitionKind, Option<MysqlError>), MysqlError> {
-    let multiple_definition = || {
-        MysqlError::from_terror(
-            &tidb_dbterror::ERR_MULTIPLE_DEF_CONST_IN_LIST_PART.gen_with_stack_by_args(&[]),
-        )
-    };
+) -> Result<PartitionKind, MysqlError> {
     let mut values: Vec<(i64, usize)> = Vec::new();
-    // Where `values` holds each value: Go's loader fills a map, so the last
-    // definition that names a value owns it.
+    // Where `values` holds each value.
     let mut offsets = std::collections::HashMap::new();
     let mut null_partition = None;
     let mut default_partition = None;
-    let mut duplicate = None;
     for (ordinal, definition) in definitions.iter().enumerate() {
         definition
             .clause
@@ -181,19 +170,18 @@ pub fn build_list_values(
             _ => &[PartitionValue::Default],
         };
         for item in items {
-            let previous = match item {
-                PartitionValue::Default => default_partition.replace(ordinal),
+            match item {
+                PartitionValue::Default => default_partition = Some(ordinal),
                 PartitionValue::Expr(expr) => {
                     match partition_value_int(expr, &definition.name, unsigned, ctx)? {
-                        None => null_partition.replace(ordinal),
+                        None => null_partition = Some(ordinal),
                         Some(value) => match offsets.entry(value) {
                             std::collections::hash_map::Entry::Vacant(entry) => {
                                 entry.insert(values.len());
                                 values.push((value, ordinal));
-                                None
                             }
                             std::collections::hash_map::Entry::Occupied(entry) => {
-                                Some(std::mem::replace(&mut values[*entry.get()].1, ordinal))
+                                values[*entry.get()].1 = ordinal;
                             }
                         },
                     }
@@ -204,15 +192,10 @@ pub fn build_list_values(
                             .gen_with_stack_by_args(&[definition.name.clone().into()]),
                     ))
                 }
-            };
-            if previous.is_some() {
-                duplicate.get_or_insert_with(multiple_definition);
             }
         }
-        definition_tail(ordinal)?;
     }
-    let kind = PartitionKind::List { values, null_partition, default_partition, unsigned };
-    Ok((kind, duplicate))
+    Ok(PartitionKind::List { values, null_partition, default_partition, unsigned })
 }
 
 /// Go `checkPartitionValuesIsInt` for one bound or `VALUES IN` value: `None`
@@ -247,22 +230,3 @@ pub fn partition_value_int(
     }
 }
 
-/// Go `isPartExprUnsigned` (`ddl/partition.go:4875`): whether the partition
-/// expression's own result type carries `mysql.UnsignedFlag`.
-///
-/// Go builds the expression and reads the flag off it -- nothing more -- and
-/// on a build FAILURE it logs and answers `false`. It never refuses the
-/// table over this question.
-///
-/// The previous port answered only for a bare column and refused any
-/// arithmetic over an unsigned one rather than guess MySQL's promotion
-/// rules. But the promotion rules are already ported:
-/// `builtin_arithmetic::infer_arithmetic_type_with_context` sets
-/// `UNSIGNED` when either operand carries it, with Go's own
-/// `NO_UNSIGNED_SUBTRACTION` exception. So the built expression ALREADY
-/// knows the answer, and asking it is both exact and unable to refuse --
-/// which matters most on the LOAD path, where the refusal made a table a Go
-/// cluster serves unreadable here.
-pub fn is_part_expr_unsigned(built: &tidb_expr::expression::Expression) -> bool {
-    built.static_type().is_some_and(FieldType::is_unsigned)
-}

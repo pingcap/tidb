@@ -16,6 +16,7 @@
 //! Go `pkg/executor/aggfuncs/func_json_arrayagg.go`: `JSON_ARRAYAGG`, which
 //! keeps every row's value -- a NULL as JSON `null`.
 
+use crate::func_percentile::DEF_SLICE_SIZE;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
 use tidb_datatype::{BinaryJSONValue, Datum};
@@ -27,8 +28,6 @@ use crate::spill_serialize_helper::SerializeHelper;
 
 /// Go `DefPartialResult4JsonArrayagg`.
 pub const DEF_PARTIAL_RESULT_4_JSON_ARRAYAGG: i64 = 24;
-/// Go `DefSliceSize`.
-pub const DEF_SLICE_SIZE: i64 = 24;
 
 /// Go `partialResult4JsonArrayagg`.
 #[derive(Clone, Debug, Default)]

@@ -25,51 +25,10 @@
 //! walked are the statement's own schema.
 
 use tidb_model::{SchemaState, TableInfo};
-use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_datatype::{UNSPECIFIED_LENGTH, VAR_STORAGE_LEN};
 
 /// `(rows, average row length, data length, index length)`.
 pub type StorageEstimate = (u64, u64, u64, u64);
-
-/// One table's estimates: the logical table, then each partition.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TableStorageEstimate {
-    /// The logical table ID.
-    pub table_id: i64,
-    /// Go `EstimateDataLength` for the table.
-    pub table: StorageEstimate,
-    /// The per-partition values Go's `PARTITIONS` reader computes.
-    pub partitions: Vec<(i64, StorageEstimate)>,
-}
-
-/// The estimates of every stored table in `catalog` -- the statement's own
-/// schema -- from a node's size cache. Go's `TABLES` and `PARTITIONS`
-/// readers walk the statement's InfoSchema and ask
-/// `cache.TableRowStatsCache` for each physical ID.
-#[must_use]
-pub fn table_storage_estimates_from_row_stats(
-    catalog: &SessionExtendedInfoSchema,
-    row_stats: &TableRowStatsSnapshot,
-) -> Vec<TableStorageEstimate> {
-    estimates_from(catalog, row_stats)
-}
-
-/// Every physical table ID in `catalog`: each stored table and each of its
-/// partitions, the IDs Go's readers refresh the size cache for
-/// (`updateStatsCacheIfNeed`).
-#[must_use]
-pub fn physical_table_ids(catalog: &SessionExtendedInfoSchema) -> Vec<i64> {
-    let mut ids = Vec::new();
-    for database in catalog.database_names() {
-        for name in catalog.table_names(&database).unwrap_or_default() {
-            let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.table_in(&database, &name) else {
-                continue;
-            };
-            ids.extend(table.read_meta().physical_table_ids());
-        }
-    }
-    ids
-}
 
 /// Go `cache.TableRowStatsCache`'s two maps as one refresh left them:
 /// `stats_meta.count` per physical ID and `tot_col_size` per (physical ID,
@@ -80,41 +39,6 @@ pub struct TableRowStatsSnapshot {
     pub table_rows: std::collections::HashMap<i64, u64>,
     /// Go `colLength`.
     pub column_lengths: std::collections::HashMap<(i64, i64), u64>,
-}
-
-/// The estimates of every stored table in `catalog` from `source`.
-#[must_use]
-pub fn estimates_from(catalog: &SessionExtendedInfoSchema, source: &dyn TableSizeSource) -> Vec<TableStorageEstimate> {
-    let mut estimates = Vec::new();
-    for database in catalog.database_names() {
-        for name in catalog.table_names(&database).unwrap_or_default() {
-            let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.table_in(&database, &name) else {
-                continue;
-            };
-            let info = table.read_meta();
-            let partitions = info
-                .get_partition_info()
-                .map(|pi| {
-                    pi.read()
-                        .definitions
-                        .map_visible(|definition| definition.id)
-                        .into_iter()
-                        .map(|id| {
-                            let rows = source.table_rows(id);
-                            let (data, index) = data_and_index_length(source, &info, id, rows);
-                            (id, (rows, average(data, rows), data, index))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            estimates.push(TableStorageEstimate {
-                table_id: table.table_id(),
-                table: estimate_data_length(source, &info),
-                partitions,
-            });
-        }
-    }
-    estimates
 }
 
 fn average(data_length: u64, rows: u64) -> u64 {
@@ -153,7 +77,7 @@ impl TableSizeSource for TableRowStatsSnapshot {
 #[must_use]
 pub fn estimate_data_length(source: &dyn TableSizeSource, table: &TableInfo) -> StorageEstimate {
     let mut rows = source.table_rows(table.id);
-    let (mut data, mut index) = data_and_index_length(source, table, table.id, rows);
+    let (mut data, mut index) = get_data_and_index_length(source, table, table.id, rows);
     if let Some(pi) = table.get_partition_info() {
         rows = 0;
         data = 0;
@@ -161,7 +85,7 @@ pub fn estimate_data_length(source: &dyn TableSizeSource, table: &TableInfo) -> 
             let partition_rows = source.table_rows(id);
             rows = rows.wrapping_add(partition_rows);
             let (partition_data, partition_index) =
-                data_and_index_length(source, table, id, partition_rows);
+                get_data_and_index_length(source, table, id, partition_rows);
             data = data.wrapping_add(partition_data);
             index = index.wrapping_add(partition_index);
         }
@@ -178,7 +102,7 @@ pub fn estimate_data_length(source: &dyn TableSizeSource, table: &TableInfo) -> 
 /// storage width per row, a variable-width one its histogram's total size; an
 /// index part costs its column's length, or its prefix per row. Global indexes
 /// count at the table level, local ones per partition.
-fn data_and_index_length(
+pub fn get_data_and_index_length(
     source: &dyn TableSizeSource,
     table: &TableInfo,
     physical_id: i64,

@@ -36,26 +36,7 @@ use crate::MysqlRng;
 use crate::StmtOutput;
 
 use tidb_hack::GoToLower;
-
-/// A statement's privilege checks ([`StmtCtxSession::statement_privilege_checks`]).
-/// `None` is a session that enforces no privileges (Go's nil manager).
-#[derive(Clone)]
-pub struct StatementPrivilegeChecks {
-    /// Go `privilege.HasExplicitReplicaWriterAdmin` /
-    /// `CanWriteReadOnlySchema` for this session (bf712cf67f6).
-    pub schema_read_only_write: Option<tidb_sessionctx::SchemaReadOnlyWriteCheck>,
-    /// Go `PrivilegeChecker.RequestDynamicVerification` for checks Go makes
-    /// while building and evaluating an extension function.
-    pub dynamic: Option<tidb_sessionctx::DynamicPrivilegeCheck>,
-    /// Go `privilege.Manager.RequestVerificationWithUser` for the planner's
-    /// view expansion: whether an account -- matched against the stored ones
-    /// by host pattern, with its default roles -- holds a privilege.
-    pub view_definer: Option<tidb_sessionctx::ViewDefinerPrivilegeCheck>,
-    /// Go `privilege.Manager.RequestVerification(activeRoles, ...)` for the
-    /// planner: whether this session's account, with its active roles, holds
-    /// a privilege.
-    pub session: Option<crate::SessionPrivilegeCheck>,
-}
+use tidb_vardef::{defaults, tidb_vars as names};
 
 /// The statement context's SESSION-VARIABLE half: what Go's
 /// `ResetContextOfStmt` and the planner read off `SessionVars`' typed fields
@@ -80,94 +61,39 @@ pub struct StatementVarSnapshot {
     /// [`tidb_sessionctx::StmtSessionScope`]), built by the first statement
     /// that needs it.
     session_scope: std::sync::OnceLock<Arc<tidb_sessionctx::StmtSessionScope>>,
-    allow_write_row_id: bool,
-    sysdate_is_now: bool,
     timestamp: Option<f64>,
     sql_mode: tidb_mysql::SqlMode,
     string_type_flags: tidb_datatype::ConversionFlags,
-    shard_allocate_step: u64,
-    windowing_use_high_precision: bool,
-    enable_pipelined_window_exec: bool,
-    join_reorder_threshold: i32,
-    selectivity_factor: f64,
-    enable_pseudo_for_outdated_stats: bool,
-    stats_load_sync_wait_ms: u64,
-    stats_load_pseudo_timeout: bool,
-    opt_index_prune_threshold: i32,
-    range_max_size: i64,
-    range_max_count: i64,
-    opt_prefix_index_single_scan: bool,
-    optimizer_use_invisible_indexes: bool,
-    always_keep_join_key: bool,
-    allow_agg_push_down: bool,
-    enable_3_stage_distinct_agg: bool,
-    enable_3_stage_multi_distinct_agg: bool,
-    tiflash_pre_agg_mode: String,
-    enable_unsafe_substitute: bool,
-    enable_force_inline_cte: bool,
-    enable_mpp_shared_cte_execution: bool,
-    enable_semi_join_rewrite: bool,
-    enable_alternative_logical_plans: bool,
-    explain_non_evaled_sub_query: bool,
     allow_in_subq_to_join_and_agg: bool,
-    enable_no_decorrelate_in_select: bool,
-    enable_skew_distinct_agg: bool,
     max_execution_time_ms: u64,
-    constraint_check_in_place: bool,
-    cartesian_join_order_threshold: f64,
-    index_join_max_scan_rows_ratio: f64,
-    allow_projection_push_down: bool,
-    allow_distinct_agg_push_down: bool,
-    enable_cascades_planner: bool,
-    enable_full_outer_join: bool,
-    enable_inl_join_inner_multi_pattern: bool,
-    enable_hash_join: bool,
-    limit_push_down_threshold: u64,
     index_lookup_push_down_session: tidb_sessionctx::IndexLookupPushDownSession,
     index_merge: bool,
-    skip_missing_partition_stats: bool,
-    noop_funcs_mode: tidb_variable::set_hooks::NoopFuncsMode,
-    select_limit: u64,
     /// Go `SessionVars.PrimaryKeyRequired` (`@@sql_require_primary_key`).
     primary_key_required: bool,
-    remove_orderby_in_subquery: bool,
     replica_read: crate::ReplicaReadType,
     isolation_read_engines: std::sync::Arc<str>,
     init_chunk_size: usize,
     max_chunk_size: usize,
-    max_allowed_packet: u64,
-    group_concat_max_len: u64,
-    /// Go `SessionVars.MetricSchemaStep` and `MetricSchemaRangeDuration`.
-    metric_schema: (i64, i64),
-    /// Go `SessionVars.MemoryDebugModeMinHeapInUse` and `MemoryDebugModeAlarmRatio`.
-    memory_debug_mode: (i64, i64),
-    enable_parallel_apply: bool,
-    /// Go `SessionVars.EnableChunkRPC` (`tidb_enable_chunk_rpc`).
-    enable_chunk_rpc: bool,
-    /// Go `SessionVars.TiFlashFineGrainedShuffleBatchSize`,
-    /// `EnableParallelHashaggSpill`, `TrackAggregateMemoryUsage`,
-    /// `SlowQueryFile`, and other session-scope variables cached per generation.
-    extra: StatementExtraVars,
-    /// Go `SessionVars.AllowDeriveTopN` (`tidb_opt_derive_topn`).
-    allow_derive_topn: bool,
+    tiflash_compute_dispatch_policy: std::sync::Arc<str>,
+    tiflash_conf_vars: tidb_distsql::TiFlashConfVars,
+    row_format_v2: bool,
+    clustered_index_def_mode: tidb_vardef::modes::ClusteredIndexDefMode,
+    enable_strict_not_null_check: bool,
+    enable_reusechunk: bool,
+    dml_batch_size: i64,
+    batch_commit: bool,
+    batch_delete: bool,
     hashagg_partial_concurrency: usize,
     hashagg_final_concurrency: usize,
-    ddl_cdc_write_source: u64,
-    ddl_reorg_priority: i64,
-    /// The alias DDL jobs record for the
-    /// session (`tidb_ddl_session_alias`).
-    pub ddl_session_alias: String,
     arbitrator_wait_averse: Option<bool>,
     arbitrator_reserved: i64,
     /// The process-list metadata Go reads off typed `SessionVars` fields
-    /// at every statement start (`EnableRedactLog`, `AnalyzeVersion`,
-    /// `EnabledRateLimitAction`); parsed once per variable-table generation
+    /// at every statement start (`EnableRedactLog`, `AnalyzeVersion`);
+    /// parsed once per variable-table generation
     /// like every other field here.
     pub redact_sql: tidb_parser::RedactMode,
     /// Go `SessionVars.AnalyzeVersion` (`tidb_analyze_version`).
     pub analyze_version: i64,
-    /// Go `SessionVars.EnableRateLimitAction` (`tidb_enable_rate_limit_action`).
-    pub rate_limit_action: bool,
     /// Go `SessionVars.LockWaitTimeout` (`innodb_lock_wait_timeout`, in
     /// seconds), which every pessimistic lock request reads.
     pub lock_wait_timeout_secs: u64,
@@ -190,45 +116,15 @@ impl StatementVarSnapshot {
     /// parsed for this variable-table generation.
     #[must_use]
     pub fn batch_dml_vars(&self) -> (bool, bool, i64) {
-        (self.extra.batch_commit, self.extra.batch_delete, self.extra.dml_batch_size)
+        (self.batch_commit, self.batch_delete, self.dml_batch_size)
     }
-}
-
-struct StatementExtraVars {
-    executor_session_vars: (u64, bool, bool, std::sync::Arc<str>),
-    tiflash_compute_dispatch_policy: std::sync::Arc<str>,
-    tiflash_conf_vars: tidb_distsql::TiFlashConfVars,
-    allow_tiflash_fallback: bool,
-    enable_vectorized_expression: bool,
-    tiflash_fast_scan: bool,
-    hash_exchange_with_new_collation: bool,
-    enable_adaptive_limit_scan: bool,
-    dist_sql_scan_concurrency: u64,
-    store_batch_size: u64,
-    enable_mutation_checker: bool,
-    foreign_key_checks: bool,
-    allow_remove_auto_inc: bool,
-    row_format_v2: bool,
-    lock_unchanged_keys: bool,
-    placement_mode_ignore: bool,
-    clustered_index_def_mode: tidb_vardef::modes::ClusteredIndexDefMode,
-    auto_increment_step: (u64, u64),
-    mpp_version: tidb_kv::MppVersion,
-    mpp_exchange_compression_mode: tidb_vardef::modes::ExchangeCompressionMode,
-    tiflash_fine_grained_shuffle_session: tidb_sessionctx::TiFlashFineGrainedShuffleSession,
-    runtime_filter_types: Vec<tidb_variable::session_vars::RuntimeFilterType>,
-    enable_strict_not_null_check: bool,
-    enable_reusechunk: bool,
-    dml_batch_size: i64,
-    batch_commit: bool,
-    batch_delete: bool,
 }
 
 fn row_encoding_config_from(
     vars: &tidb_variable::SessionVars,
     snapshot: &StatementVarSnapshot,
 ) -> tidb_tblctx::RowEncodingConfig {
-    let row_format_v2 = snapshot.extra.row_format_v2;
+    let row_format_v2 = snapshot.row_format_v2;
     tidb_tblctx::RowEncodingConfig {
         is_row_level_checksum_enabled: vars.enable_row_level_checksum
             && row_format_v2
@@ -351,15 +247,181 @@ fn runtime_filter_types_live(
         .map_or_else(|| vec![RuntimeFilterType::In], |types| to_runtime_filter_type(&types).unwrap_or_default())
 }
 
-fn static_sys_var_on(
-    vars: &tidb_variable::SessionVars,
-    idx: &tidb_variable::sysvar::StaticSysVarIndex,
-    default: bool,
-) -> bool {
-    vars.system_value_at(idx.get())
-        .map_or(default, |value| value == "1" || value.eq_ignore_ascii_case("ON"))
+/// Whether a session variable is on; `default` where the registry does not
+/// know the name.
+fn sysvar_on(vars: &tidb_variable::SessionVars, name: &str, default: bool) -> bool {
+    vars.system_value(name)
+        .map_or(default, |value| tidb_vardef::option_values::tidb_opt_on(&value))
 }
 
+/// A session variable's number; `default` where its text is not one.
+fn sysvar_number<T: std::str::FromStr>(vars: &tidb_variable::SessionVars, name: &str, default: T) -> T {
+    vars.system_value(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
+}
+
+/// A session variable's text.
+fn sysvar_text(vars: &tidb_variable::SessionVars, name: &str, default: &str) -> Arc<str> {
+    vars.system_value(name).map_or_else(|_| default.into(), |value| (&*value).into())
+}
+
+/// The settings a statement context reads off the session's variables
+/// ([`tidb_sessionctx::StmtVars`]), which the statements until the next `SET`
+/// share.
+fn session_stmt_vars(vars: &tidb_variable::SessionVars) -> tidb_sessionctx::StmtVars {
+    let auto_increment = |name| Some(sysvar_number(vars, name, 1)).filter(|value| (1..=65535).contains(value)).unwrap_or(1);
+    let like_escapes_nothing =
+        vars.sql_mode().has_no_backslash_escapes_mode() && vars.enable_no_backslash_escapes_in_like();
+    tidb_sessionctx::StmtVars {
+        parser_config: vars.build_parser_switches(),
+        executor_chunk_sizes: tidb_sessionctx::ExecutorChunkSizes { init: vars.init_chunk_size(), max: vars.max_chunk_size() },
+        // The optimizer.
+        enable_cascades_planner: vars.enable_cascades_planner(),
+        optimizer_fix_control: vars.optimizer_fix_control().clone(),
+        cte_max_recursion_depth: u64::try_from(vars.cte_max_recursion_depth()).unwrap_or(0),
+        enable_force_inline_cte: vars.enable_force_inline_cte(),
+        join_reorder_threshold: vars.tidb_opt_join_reorder_threshold(),
+        cartesian_join_order_threshold: vars.cartesian_join_order_threshold(),
+        advanced_join_reorder: vars.enable_advanced_join_reorder(),
+        join_reorder_through_proj: vars.tidb_opt_join_reorder_through_proj(),
+        join_reorder_through_sel: vars.tidb_opt_join_reorder_through_sel(),
+        outer_join_reorder: vars.enable_outer_join_reorder(),
+        enable_full_outer_join: vars.enable_full_outer_join(),
+        enable_inl_join_inner_multi_pattern: vars.enable_inl_join_inner_multi_pattern(),
+        enable_hash_join: vars.enable_hash_join(),
+        enable_null_aware_anti_join: vars.optimizer_enable_naaj(),
+        advanced_join_hint: vars.enable_advanced_join_hint(),
+        enable_semi_join_rewrite: vars.enable_semi_join_rewrite(),
+        always_keep_join_key: vars.always_keep_join_key(),
+        allow_agg_push_down: vars.allow_agg_push_down(),
+        allow_distinct_agg_push_down: vars.allow_distinct_agg_push_down(),
+        enable_3_stage_distinct_agg: vars.enable_3_stage_distinct_agg(),
+        enable_3_stage_multi_distinct_agg: vars.enable_3_stage_multi_distinct_agg(),
+        enable_skew_distinct_agg: vars.enable_skew_distinct_agg(),
+        tiflash_pre_agg_mode: vars.tiflash_pre_agg_mode().to_owned().into(),
+        allow_projection_push_down: vars.allow_projection_push_down(),
+        limit_push_down_threshold: vars.limit_push_down_threshold(),
+        allow_derive_topn: vars.allow_derive_topn(),
+        partial_ordered_index_for_topn: vars.opt_partial_ordered_index_for_topn().eq_ignore_ascii_case("COST"),
+        ordering_index_selectivity_ratio: vars.opt_ordering_idx_sel_ratio(),
+        ordering_index_selectivity_threshold: vars.opt_ordering_idx_sel_thresh(),
+        index_join_max_scan_rows_ratio: vars.index_join_max_scan_rows_ratio(),
+        opt_index_prune_threshold: vars.opt_index_prune_threshold(),
+        opt_prefix_index_single_scan: vars.opt_prefix_index_single_scan(),
+        optimizer_use_invisible_indexes: vars.optimizer_use_invisible_indexes(),
+        prefer_range_scan: vars.allow_prefer_range_scan(),
+        range_max_size: vars.range_max_size(),
+        range_max_count: vars.range_max_count(),
+        enable_adaptive_limit_scan: sysvar_on(
+            vars,
+            names::TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN,
+            defaults::DEF_TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN,
+        ),
+        enable_stable_result_mode: vars.enable_stable_result_mode(),
+        enable_unsafe_substitute: vars.enable_unsafe_substitute(),
+        enable_alternative_logical_plans: vars.enable_alternative_logical_plans(),
+        explain_non_evaled_sub_query: vars.explain_non_evaled_sub_query(),
+        enable_no_decorrelate_in_select: vars.enable_no_decorrelate_in_select(),
+        remove_orderby_in_subquery: vars.remove_orderby_in_subquery(),
+        new_only_full_group_by_check: vars.optimizer_enable_new_only_full_group_by_check(),
+        static_partition_prune: !vars.is_dynamic_partition_prune_enabled(),
+        select_limit: vars.select_limit(),
+        noop_funcs_mode: vars.noop_funcs_mode(false),
+        plan_replayer_capture_enabled: vars.enable_plan_replayer_capture() || vars.enable_plan_replayed_continues_capture(),
+        // Its statistics.
+        stats_load_sync_wait_ms: vars.stats_load_sync_wait(),
+        enable_pseudo_for_outdated_stats: vars.enable_pseudo_for_outdated_stats(),
+        skip_missing_partition_stats: vars.skip_missing_partition_stats(),
+        selectivity_factor: vars.selectivity_factor(),
+        default_string_match_selectivity: vars.default_str_match_selectivity(),
+        // Expressions.
+        enable_vectorized_expression: sysvar_on(vars, names::TIDB_ENABLE_VECTORIZED_EXPRESSION, false),
+        enable_tikv_short_circuit_expression: sysvar_on(vars, names::TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION, false),
+        default_week_format: sysvar_number(vars, "default_week_format", 0),
+        div_precision_increment: vars.div_precision_increment(),
+        sysdate_is_now: vars.sysdate_is_now(),
+        like_default_escape: if like_escapes_nothing { 0 } else { b'\\' },
+        block_encryption_mode: vars.system_value("block_encryption_mode")
+                .ok()
+                .and_then(|value| crate::BlockEncryptionMode::parse(&value))
+                .unwrap_or_default(),
+        max_allowed_packet: vars.max_allowed_packet(),
+        group_concat_max_len: vars.group_concat_max_len(),
+        // Executors.
+        apply_cache_capacity: vars.mem_quota_apply_cache(),
+        enable_parallel_apply: vars.enable_parallel_apply(),
+        windowing_use_high_precision: vars.windowing_use_high_precision(),
+        enable_pipelined_window_exec: vars.enable_pipelined_window_exec(),
+        tmp_table_max_size: vars.tmp_table_size(),
+        metric_schema_step: vars.metric_schema_step(),
+        metric_schema_range_duration: vars.metric_schema_range_duration(),
+        memory_debug_mode: vars.memory_debug_mode(),
+        tiflash_fine_grained_shuffle_batch_size: sysvar_number(
+                vars,
+                names::TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE,
+                defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64,
+            ),
+        enable_parallel_hashagg_spill: sysvar_on(
+                vars,
+                names::TIDB_ENABLE_PARALLEL_HASHAGG_SPILL,
+                defaults::DEF_TIDB_ENABLE_PARALLEL_HASHAGG_SPILL,
+            ),
+        track_aggregate_memory_usage: sysvar_on(
+                vars,
+                names::TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
+                defaults::DEF_TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
+            ),
+        slow_query_file: sysvar_text(vars, names::TIDB_SLOW_QUERY_FILE, ""),
+        // Reads.
+        coprocessor_read_policy: tidb_distsql::remote_scan::CoprocessorReadPolicy {
+            closest_read_threshold: vars.replica_closest_read_threshold(),
+            busy_threshold_ns: vars.load_based_replica_read_threshold(),
+            read_timeout_ms: vars.tikv_client_read_timeout(),
+        },
+        dist_sql_scan_concurrency: sysvar_number(
+            vars,
+            names::TIDB_DIST_SQL_SCAN_CONCURRENCY,
+            defaults::DEF_DIST_SQL_SCAN_CONCURRENCY as u64,
+        ),
+        enabled_rate_limit_action: vars.enabled_rate_limit_action(),
+        store_batch_size: sysvar_number(vars, names::TIDB_STORE_BATCH_SIZE, defaults::DEF_TIDB_STORE_BATCH_SIZE as u64),
+        enable_chunk_rpc: sysvar_on(vars, names::TIDB_ENABLE_CHUNK_RPC, true),
+        // TiFlash.
+        allow_tiflash_fallback: vars.system_value("tidb_allow_fallback_to_tikv").is_ok_and(|engines| {
+            engines.split(',').any(|engine| engine.trim().eq_ignore_ascii_case("tiflash"))
+        }),
+        mpp_exchange_compression_mode: mpp_exchange_compression_mode_live(vars),
+        mpp_version: choose_mpp_version_live(vars),
+        tiflash_fast_scan: sysvar_on(vars, names::TIFLASH_FAST_SCAN, false),
+        hash_exchange_with_new_collation: sysvar_on(
+            vars,
+            names::TIDB_HASH_EXCHANGE_WITH_NEW_COLLATION,
+            defaults::DEF_TIDB_HASH_EXCHANGE_WITH_NEW_COLLATION,
+        ),
+        tiflash_fine_grained_shuffle: tiflash_fine_grained_shuffle_session_live(vars),
+        runtime_filter_types: runtime_filter_types_live(vars),
+        enable_mpp_shared_cte_execution: vars.enable_mpp_shared_cte_execution(),
+        // Writes.
+        allow_write_row_id: vars.allow_write_row_id(),
+        auto_increment_in_generated: vars.enable_auto_increment_in_generated(),
+        allow_auto_random_explicit_insert: vars.allow_auto_rand_explicit_insert(),
+        shard_allocate_step: vars.shard_allocate_step().max(1),
+        auto_increment_step: (auto_increment("auto_increment_increment"), auto_increment("auto_increment_offset")),
+        foreign_key_checks: vars.foreign_key_checks(),
+        lock_unchanged_keys: sysvar_on(vars, names::TIDB_LOCK_UNCHANGED_KEYS, defaults::DEF_TIDB_LOCK_UNCHANGED_KEYS),
+        constraint_check_in_place: vars.constraint_check_in_place(),
+        enable_mutation_checker: sysvar_on(
+            vars,
+            names::TIDB_ENABLE_MUTATION_CHECKER,
+            defaults::DEF_TIDB_ENABLE_MUTATION_CHECKER,
+        ),
+        // DDL.
+        allow_remove_auto_inc: sysvar_on(vars, "tidb_allow_remove_auto_inc", false),
+        placement_mode_ignore: vars.system_value(names::TIDB_PLACEMENT_MODE).is_ok_and(|mode| mode.eq_ignore_ascii_case("IGNORE")),
+        ddl_cdc_write_source: vars.cdc_write_source(),
+        ddl_reorg_priority: i64::from(vars.ddl_reorg_priority()),
+        ddl_session_alias: vars.session_alias().to_owned(),
+    }
+}
 
 /// Go `ResetContextOfStmt`'s `sc.Priority`: the statement's own priority,
 /// unless the instance forces one (`vardef.ForcePriority`).
@@ -401,16 +463,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         self.selected_lock_keys_ref()
             .as_ref()
             .map_or_else(Vec::new, tidb_sessionctx::select_lock::SelectedLockKeys::take)
-    }
-
-    /// Drains physical locking operators without discarding their wait modes.
-    fn take_selected_lock_requests(
-        &self,
-    ) -> Vec<(tidb_kv::transaction::LockWaitTime, Vec<Vec<u8>>)> {
-        self.selected_lock_keys_ref().as_ref().map_or_else(
-            Vec::new,
-            tidb_sessionctx::select_lock::SelectedLockKeys::take_requests,
-        )
     }
 
     /// Drains the current attempt's published keys, the unchanged matched
@@ -1090,12 +1142,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         ))
     }
 
-    /// `tidb_cdc_write_source`, which Go copies into each DDL job
-    /// (`job.CDCWriteSource`): a DDL replicated by TiCDC skips BDR admission.
-    fn ddl_cdc_write_source(&self) -> u64 {
-        self.session_vars().cdc_write_source()
-    }
-
     /// The statement context for a statement (`is_dml` for DML).
     fn statement_context(&self, is_dml: bool) -> crate::StmtContext {
         self.statement_context_ignoring(is_dml, false)
@@ -1198,517 +1244,75 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// for `generation`.
     #[inline(never)] // seldom run: kept out of its hot caller
     fn copy_statement_vars(&self, generation: u64) -> Arc<StatementVarSnapshot> {
-        let sql_mode = self.session_vars().sql_mode();
-        let executor_concurrency = self.session_vars().executor_concurrency();
+        let vars = self.session_vars();
         // Go `SessionVars.HashAggPartialConcurrency` / `HashAggFinalConcurrency`:
         // an unset (non-positive) value falls back to `tidb_executor_concurrency`.
         let resolved_concurrency = |concurrency: i64| {
             Some(concurrency)
                 .filter(|value| *value > 0)
                 .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or(executor_concurrency)
+                .unwrap_or(vars.executor_concurrency())
         };
-        let index_lookup_push_down_policy = match self.session_vars().index_lookup_push_down_policy() {
-            "force" => tidb_sessionctx::IndexLookUpPushDownPolicy::Force,
-            "affinity-force" => tidb_sessionctx::IndexLookUpPushDownPolicy::AffinityForce,
-            _ => tidb_sessionctx::IndexLookUpPushDownPolicy::HintOnly,
-        };
-        let read_staleness = self.session_vars().read_staleness() != 0;
-        let index_lookup_push_down_session =
-            tidb_sessionctx::IndexLookupPushDownSession {
-                repeatable_read: self.is_isolation("REPEATABLE-READ"),
-                // The statement's `GetReplicaRead` replaces this per statement.
-                leader_read: self.session_vars().replica_read() == crate::ReplicaReadType::Leader,
-                staleness: read_staleness,
-                historical_read: self.session_vars().snapshot_ts() != 0,
-                max_keys_read: self.session_vars().max_keys_read(true),
-                policy: index_lookup_push_down_policy,
-            };
-        let stable_result_mode = self.session_vars().enable_stable_result_mode();
-        // Go `vardef.IgnoreInlistPlanDigest`: a GLOBAL-only switch.
-        let ignore_inlist_plan_digest = self
-                .session_vars()
-                .system_value(tidb_vardef::tidb_vars::TIDB_IGNORE_INLIST_PLAN_DIGEST)
-                .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1");
-        let enable_tikv_short_circuit_expression = self
-                .session_vars()
-                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION)
-                .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1");
-        let allow_auto_random_explicit_insert = self.session_vars().allow_auto_rand_explicit_insert();
-        let like_default_escape = if sql_mode.has_no_backslash_escapes_mode()
-                && self.session_vars().enable_no_backslash_escapes_in_like()
-            {
-                0
-            } else {
-                b'\\'
-            };
-        let week_format = self
-                .session_vars()
-                .system_value("default_week_format")
-                .ok()
-                .and_then(|value| value.parse::<i64>().ok())
-                .unwrap_or(0);
-        let div_scale = self.session_vars().div_precision_increment();
-        let cte_depth = self.session_vars().cte_max_recursion_depth();
-        let default_string_match_selectivity = self.session_vars().default_str_match_selectivity();
-        let plan_replayer_capture_enabled = self.session_vars().enable_plan_replayer_capture()
-                || self.session_vars().enable_plan_replayed_continues_capture();
-        let prefer_range_scan = self.session_vars().allow_prefer_range_scan();
-        let partial_ordered_index_for_topn = self.session_vars()
-                .opt_partial_ordered_index_for_topn()
-                .eq_ignore_ascii_case("COST");
-        let advanced_join_hint = self.session_vars().enable_advanced_join_hint();
-        let advanced_join_reorder = self.session_vars().enable_advanced_join_reorder();
-        let ordering_index_selectivity_ratio = self.session_vars().opt_ordering_idx_sel_ratio();
-        let ordering_index_selectivity_threshold = self.session_vars().opt_ordering_idx_sel_thresh();
-        let enable_null_aware_anti_join = self.session_vars().optimizer_enable_naaj();
-        let join_reorder_through_proj = self.session_vars().tidb_opt_join_reorder_through_proj();
-        let join_reorder_through_sel = self.session_vars().tidb_opt_join_reorder_through_sel();
-        let outer_join_reorder = self.session_vars().enable_outer_join_reorder();
-        let static_partition_prune = !self.session_vars().is_dynamic_partition_prune_enabled();
-        let new_only_full_group_by_check = self.session_vars().optimizer_enable_new_only_full_group_by_check();
-        let auto_increment_in_generated = self.session_vars().enable_auto_increment_in_generated();
-        let tmp_table_max_size = self.session_vars().tmp_table_size();
-        let coprocessor_read_policy = tidb_distsql::remote_scan::CoprocessorReadPolicy {
-                closest_read_threshold: self.session_vars().replica_closest_read_threshold(),
-                busy_threshold_ns: self.session_vars().load_based_replica_read_threshold(),
-                read_timeout_ms: self.session_vars().tikv_client_read_timeout(),
-            };
-        let apply_cache_capacity = self.session_vars().mem_quota_apply_cache();
-        let block_encryption_mode = self
-                .session_vars()
-                .system_value("block_encryption_mode")
-                .ok()
-                .and_then(|value| crate::BlockEncryptionMode::parse(&value))
-                .unwrap_or_default();
-        let mut snapshot = StatementVarSnapshot {
+        let snapshot = Arc::new(StatementVarSnapshot {
             session_scope: std::sync::OnceLock::new(),
-            stmt_vars: Arc::default(),
+            stmt_vars: Arc::new(session_stmt_vars(vars)),
             generation,
-
             string_type_flags: tidb_datatype::ConversionFlags::default()
-                .with_skip_ascii_check(self.session_vars().skip_ascii_check())
-                .with_skip_utf8_check(self.session_vars().skip_utf8_check()),
-            time_zone: self.session_vars().session_time_zone(),
-            connection_charset: (self
-                .session_vars()
-                .get_system("character_set_connection")
-                .unwrap_or_else(|_| "utf8mb4".to_owned())).into(),
-            connection_collation: (self
-                .session_vars()
-                .get_system("collation_connection")
-                .unwrap_or_else(|_| "utf8mb4_bin".to_owned())).into(),
-            default_collation_for_utf8mb4: self.session_vars().default_collation_for_utf8mb4().to_owned().into(),
-            allow_write_row_id: self.session_vars().allow_write_row_id(),
-            sysdate_is_now: self.session_vars().sysdate_is_now(),
+                .with_skip_ascii_check(vars.skip_ascii_check())
+                .with_skip_utf8_check(vars.skip_utf8_check()),
+            time_zone: vars.session_time_zone(),
+            connection_charset: sysvar_text(vars, "character_set_connection", "utf8mb4"),
+            connection_collation: sysvar_text(vars, "collation_connection", "utf8mb4_bin"),
+            default_collation_for_utf8mb4: vars.default_collation_for_utf8mb4().into(),
             // Only an explicit override: this snapshot outlives the statement,
             // and the hook's live answer would pin `NOW()` to its first read.
-            timestamp: self.session_vars().timestamp_override(),
-            shard_allocate_step: self.session_vars().shard_allocate_step(),
-            windowing_use_high_precision: self.session_vars().windowing_use_high_precision(),
-            enable_pipelined_window_exec: self.session_vars().enable_pipelined_window_exec(),
-            join_reorder_threshold: self.session_vars().tidb_opt_join_reorder_threshold(),
-            selectivity_factor: self.session_vars().selectivity_factor(),
-            enable_pseudo_for_outdated_stats: self.session_vars().enable_pseudo_for_outdated_stats(),
-            stats_load_sync_wait_ms: self.session_vars().stats_load_sync_wait(),
-            stats_load_pseudo_timeout: self
-                .session_vars()
-                .system_value(tidb_vardef::tidb_vars::TIDB_STATS_LOAD_PSEUDO_TIMEOUT)
-                .map_or(true, |value| {
-                    !value.eq_ignore_ascii_case("OFF") && value != "0"
-                }),
-            opt_index_prune_threshold: self.session_vars().opt_index_prune_threshold(),
-            range_max_size: self.session_vars().range_max_size(),
-            range_max_count: self.session_vars().range_max_count(),
-            opt_prefix_index_single_scan: self.session_vars().opt_prefix_index_single_scan(),
-            optimizer_use_invisible_indexes: self.session_vars().optimizer_use_invisible_indexes(),
-            always_keep_join_key: self.session_vars().always_keep_join_key(),
-            allow_agg_push_down: self.session_vars().allow_agg_push_down(),
-            enable_3_stage_distinct_agg: self.session_vars().enable_3_stage_distinct_agg(),
-            enable_3_stage_multi_distinct_agg: self.session_vars().enable_3_stage_multi_distinct_agg(),
-            tiflash_pre_agg_mode: self.session_vars().tiflash_pre_agg_mode().to_owned(),
-            enable_unsafe_substitute: self.session_vars().enable_unsafe_substitute(),
-            enable_force_inline_cte: self.session_vars().enable_force_inline_cte(),
-            enable_mpp_shared_cte_execution: self.session_vars().enable_mpp_shared_cte_execution(),
-            enable_semi_join_rewrite: self.session_vars().enable_semi_join_rewrite(),
-            enable_alternative_logical_plans: self.session_vars().enable_alternative_logical_plans(),
-            explain_non_evaled_sub_query: self.session_vars().explain_non_evaled_sub_query(),
-            allow_in_subq_to_join_and_agg: self.session_vars().set_allow_in_subq_to_join_and_agg(),
-            enable_no_decorrelate_in_select: self.session_vars().enable_no_decorrelate_in_select(),
-            enable_skew_distinct_agg: self.session_vars().enable_skew_distinct_agg(),
-            max_execution_time_ms: self.session_vars().max_execution_time(),
-            constraint_check_in_place: self.session_vars().constraint_check_in_place(),
-            cartesian_join_order_threshold: self.session_vars().cartesian_join_order_threshold(),
-            index_join_max_scan_rows_ratio: self.session_vars().index_join_max_scan_rows_ratio(),
-            allow_projection_push_down: self.session_vars().allow_projection_push_down(),
-            allow_distinct_agg_push_down: self.session_vars().allow_distinct_agg_push_down(),
-            enable_cascades_planner: self.session_vars().enable_cascades_planner(),
-            enable_full_outer_join: self.session_vars().enable_full_outer_join(),
-            enable_inl_join_inner_multi_pattern: self.session_vars().enable_inl_join_inner_multi_pattern(),
-            enable_hash_join: self.session_vars().enable_hash_join(),
-            limit_push_down_threshold: self.session_vars().limit_push_down_threshold(),
-            index_lookup_push_down_session,
-            index_merge: self.session_vars().enable_index_merge(),
-            select_limit: self.session_vars().select_limit(),
-            skip_missing_partition_stats: self.session_vars().skip_missing_partition_stats(),
-            noop_funcs_mode: self.session_vars().noop_funcs_mode(false),
-            primary_key_required: self.session_vars().primary_key_required(),
-            remove_orderby_in_subquery: self.session_vars().remove_orderby_in_subquery(),
-            redact_sql: match self
-                .session_vars()
-                .enable_redact_log()
-            {
+            timestamp: vars.timestamp_override(),
+            allow_in_subq_to_join_and_agg: vars.set_allow_in_subq_to_join_and_agg(),
+            max_execution_time_ms: vars.max_execution_time(),
+            index_lookup_push_down_session: tidb_sessionctx::IndexLookupPushDownSession {
+                repeatable_read: self.is_isolation("REPEATABLE-READ"),
+                // The statement's `GetReplicaRead` replaces this per statement.
+                leader_read: vars.replica_read() == crate::ReplicaReadType::Leader,
+                staleness: vars.read_staleness() != 0,
+                historical_read: vars.snapshot_ts() != 0,
+                max_keys_read: vars.max_keys_read(true),
+                policy: match vars.index_lookup_push_down_policy() {
+                    "force" => tidb_sessionctx::IndexLookUpPushDownPolicy::Force,
+                    "affinity-force" => tidb_sessionctx::IndexLookUpPushDownPolicy::AffinityForce,
+                    _ => tidb_sessionctx::IndexLookUpPushDownPolicy::HintOnly,
+                },
+            },
+            index_merge: vars.enable_index_merge(),
+            primary_key_required: vars.primary_key_required(),
+            redact_sql: match vars.enable_redact_log() {
                 "ON" => tidb_parser::RedactMode::Enabled,
                 "MARKER" => tidb_parser::RedactMode::Marker,
                 _ => tidb_parser::RedactMode::Disabled,
             },
-            analyze_version: self.session_vars().analyze_version(),
-            rate_limit_action: self.session_vars().enabled_rate_limit_action(),
-            lock_wait_timeout_secs: self.session_vars().lock_wait_timeout() / 1000,
-            replica_read: self.session_vars().replica_read(),
-            isolation_read_engines: self.session_vars().isolation_read_engines().to_owned().into(),
-            init_chunk_size: self.session_vars().init_chunk_size(),
-            max_chunk_size: self.session_vars().max_chunk_size(),
-            max_allowed_packet: self.session_vars().max_allowed_packet(),
-            group_concat_max_len: self
-                .session_vars()
-                .group_concat_max_len(),
-            metric_schema: (self.session_vars().metric_schema_step(), self.session_vars().metric_schema_range_duration()),
-            memory_debug_mode: self.session_vars().memory_debug_mode(),
-            enable_parallel_apply: self.session_vars().enable_parallel_apply(),
-            enable_chunk_rpc: self
-                .session_vars()
-                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_CHUNK_RPC)
-                .ok()
-                .is_none_or(|value| value.eq_ignore_ascii_case("on") || value == "1"),
-            allow_derive_topn: self.session_vars().allow_derive_topn(),
-            hashagg_partial_concurrency: resolved_concurrency(self.session_vars().hash_agg_partial_concurrency()),
-            hashagg_final_concurrency: resolved_concurrency(self.session_vars().hash_agg_final_concurrency()),
-            ddl_cdc_write_source: self.ddl_cdc_write_source(),
-            ddl_reorg_priority: i64::from(self.session_vars().ddl_reorg_priority()),
-            ddl_session_alias: self
-                .session_vars()
-                .session_alias().to_owned(),
-            arbitrator_wait_averse: self.session_vars().mem_arbitrator_wait_averse(),
-            arbitrator_reserved: self.session_vars().mem_arbitrator_query_reserved(),
-            extra: StatementExtraVars {
-                executor_session_vars: {
-                    let system = |name: &str| self.session_vars().system_value(name).ok();
-                    let enabled = |name: &str, default: bool| {
-                        system(name).map_or(default, |value| value.eq_ignore_ascii_case("on") || value == "1")
-                    };
-                    (
-                        system(tidb_vardef::tidb_vars::TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE)
-                            .and_then(|value| value.parse().ok())
-                            .unwrap_or(tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64),
-                        enabled(
-                            tidb_vardef::tidb_vars::TIDB_ENABLE_PARALLEL_HASHAGG_SPILL,
-                            tidb_vardef::defaults::DEF_TIDB_ENABLE_PARALLEL_HASHAGG_SPILL,
-                        ),
-                        enabled(
-                            tidb_vardef::tidb_vars::TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
-                            tidb_vardef::defaults::DEF_TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
-                        ),
-                        std::sync::Arc::from(system(tidb_vardef::tidb_vars::TIDB_SLOW_QUERY_FILE).unwrap_or_default().as_ref()),
-                    )
-                },
-            tiflash_conf_vars: tiflash_conf_vars_live(self.session_vars()),
-            tiflash_compute_dispatch_policy: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new("tiflash_compute_dispatch_policy");
-                (self.session_vars()
-                    .system_value_at(IDX.get())
-                    .map(std::borrow::Cow::into_owned)
-                    .unwrap_or_else(|_| "consistent_hash".into())).into()
-            },
-            allow_tiflash_fallback: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new("tidb_allow_fallback_to_tikv");
-                self.session_vars()
-                    .system_value_at(IDX.get())
-                    .is_ok_and(|value| {
-                        value
-                            .split(',')
-                            .any(|engine| engine.trim().eq_ignore_ascii_case("tiflash"))
-                    })
-            },
-            enable_vectorized_expression: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new(
-                        tidb_vardef::tidb_vars::TIDB_ENABLE_VECTORIZED_EXPRESSION,
-                    );
-                static_sys_var_on(self.session_vars(), &IDX, false)
-            },
-            tiflash_fast_scan: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new(
-                        tidb_vardef::tidb_vars::TIFLASH_FAST_SCAN,
-                    );
-                static_sys_var_on(self.session_vars(), &IDX, false)
-            },
-            hash_exchange_with_new_collation: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new(
-                        tidb_vardef::tidb_vars::TIDB_HASH_EXCHANGE_WITH_NEW_COLLATION,
-                    );
-                self.session_vars()
-                    .system_value_at(IDX.get())
-                    .map_or(
-                        tidb_vardef::defaults::DEF_TIDB_HASH_EXCHANGE_WITH_NEW_COLLATION,
-                        |value| tidb_vardef::option_values::tidb_opt_on(&value),
-                    )
-            },
-            enable_adaptive_limit_scan: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new(
-                        tidb_vardef::tidb_vars::TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN,
-                    );
-                self.session_vars()
-                    .system_value_at(IDX.get())
-                    .map_or(
-                        tidb_vardef::defaults::DEF_TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN,
-                        |value| tidb_vardef::option_values::tidb_opt_on(&value),
-                    )
-            },
-            dist_sql_scan_concurrency: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new(
-                        tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY,
-                    );
-                self.session_vars()
-                    .system_value_at(IDX.get())
-                    .ok()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(tidb_vardef::defaults::DEF_DIST_SQL_SCAN_CONCURRENCY as u64)
-            },
-            store_batch_size: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new(
-                        tidb_vardef::tidb_vars::TIDB_STORE_BATCH_SIZE,
-                    );
-                self.session_vars()
-                    .system_value_at(IDX.get())
-                    .ok()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(tidb_vardef::defaults::DEF_TIDB_STORE_BATCH_SIZE as u64)
-            },
-            enable_mutation_checker: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new(
-                        tidb_vardef::tidb_vars::TIDB_ENABLE_MUTATION_CHECKER,
-                    );
-                self.session_vars()
-                    .system_value_at(IDX.get())
-                    .map_or(
-                        tidb_vardef::defaults::DEF_TIDB_ENABLE_MUTATION_CHECKER,
-                        |value| tidb_vardef::option_values::tidb_opt_on(&value),
-                    )
-            },
-            foreign_key_checks: self.session_vars().foreign_key_checks(),
-            allow_remove_auto_inc: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new("tidb_allow_remove_auto_inc");
-                matches!(
-                    self.session_vars().system_value_at(IDX.get()).as_deref(),
-                    Ok("ON") | Ok("on") | Ok("1")
-                )
-            },
-            row_format_v2: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new(
-                        tidb_vardef::tidb_vars::TIDB_ROW_FORMAT_VERSION,
-                    );
-                self.session_vars()
-                    .system_value_at(IDX.get())
-                    .ok()
-                    .and_then(|value| value.parse::<i64>().ok())
-                    .is_none_or(|version| version != 1)
-            },
-            lock_unchanged_keys: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new(
-                        tidb_vardef::tidb_vars::TIDB_LOCK_UNCHANGED_KEYS,
-                    );
-                self.session_vars()
-                    .system_value_at(IDX.get())
-                    .map_or(
-                        tidb_vardef::defaults::DEF_TIDB_LOCK_UNCHANGED_KEYS,
-                        |value| tidb_vardef::option_values::tidb_opt_on(&value),
-                    )
-            },
-            placement_mode_ignore: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new(
-                        tidb_vardef::tidb_vars::TIDB_PLACEMENT_MODE,
-                    );
-                self.session_vars()
-                    .system_value_at(IDX.get())
-                    .is_ok_and(|mode| mode.eq_ignore_ascii_case("IGNORE"))
-            },
-            clustered_index_def_mode: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new("tidb_enable_clustered_index");
-                match self.session_vars().system_value_at(IDX.get()) {
-                    Ok(value) => tidb_vardef::modes::tidb_opt_enable_clustered(&value),
-                    Err(_) => tidb_vardef::modes::ClusteredIndexDefMode(
-                        tidb_vardef::defaults::DEF_TIDB_ENABLE_CLUSTERED_INDEX,
-                    ),
-                }
-            },
-            auto_increment_step: {
-                static INC_IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new("auto_increment_increment");
-                static OFF_IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new("auto_increment_offset");
-                let read = |idx: &tidb_variable::sysvar::StaticSysVarIndex| {
-                    self.session_vars()
-                        .system_value_at(idx.get())
-                        .ok()
-                        .and_then(|value| value.parse::<u64>().ok())
-                        .filter(|value| (1..=65535).contains(value))
-                        .unwrap_or(1)
-                };
-                (read(&INC_IDX), read(&OFF_IDX))
-            },
-            mpp_version: choose_mpp_version_live(self.session_vars()),
-            mpp_exchange_compression_mode: mpp_exchange_compression_mode_live(self.session_vars()),
-            tiflash_fine_grained_shuffle_session: tiflash_fine_grained_shuffle_session_live(self.session_vars()),
-            runtime_filter_types: runtime_filter_types_live(self.session_vars()),
-            enable_strict_not_null_check: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new(
-                        tidb_vardef::tidb_vars::TIDB_ENABLE_STRICT_NOT_NULL_CHECK,
-                    );
-                !matches!(
-                    self.session_vars().system_value_at(IDX.get()).as_deref(),
-                    Ok("OFF" | "off" | "0")
-                )
-            },
-            enable_reusechunk: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new(
-                        tidb_vardef::tidb_vars::TIDB_ENABLE_REUSECHUNK,
-                    );
-                static_sys_var_on(self.session_vars(), &IDX, false)
-            },
-            dml_batch_size: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new("tidb_dml_batch_size");
-                self.session_vars()
-                    .system_value_at(IDX.get())
-                    .ok()
-                    .and_then(|value| value.parse::<i64>().ok())
-                    .unwrap_or(0)
-            },
-            batch_commit: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new("tidb_batch_commit");
-                static_sys_var_on(self.session_vars(), &IDX, false)
-            },
-            batch_delete: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new("tidb_batch_delete");
-                static_sys_var_on(self.session_vars(), &IDX, false)
-            },
-            },
-            sql_mode,
-        };
-        // The context's share of the variables ([`tidb_sessionctx::StmtVars`]):
-        // the settings a statement's context took one by one, parsed here
-        // once, so every statement until the next `SET` points at one copy.
-        let mut vars = tidb_sessionctx::StmtVars::statement_defaults();
-        let _ = vars
-                .with_parser_config(self.session_vars().build_parser_switches())
-                .with_executor_chunk_sizes(snapshot.init_chunk_size, snapshot.max_chunk_size)
-                .with_cte_max_recursion_depth(cte_depth)
-                .with_join_reorder_threshold(snapshot.join_reorder_threshold)
-                .with_advanced_join_reorder(advanced_join_reorder)
-                .with_allow_agg_push_down(snapshot.allow_agg_push_down)
-                .with_enable_3_stage_distinct_agg(snapshot.enable_3_stage_distinct_agg)
-                .with_enable_3_stage_multi_distinct_agg(snapshot.enable_3_stage_multi_distinct_agg)
-                .with_tiflash_pre_agg_mode(snapshot.tiflash_pre_agg_mode.as_str())
-                .with_partial_ordered_index_for_topn(partial_ordered_index_for_topn)
-                .with_ordering_index_selectivity_ratio(ordering_index_selectivity_ratio)
-                .with_index_join_max_scan_rows_ratio(snapshot.index_join_max_scan_rows_ratio)
-                .with_ordering_index_selectivity_threshold(ordering_index_selectivity_threshold)
-                .with_projection_push_down(snapshot.allow_projection_push_down)
-                .with_distinct_agg_push_down(snapshot.allow_distinct_agg_push_down)
-                .with_cascades_planner(snapshot.enable_cascades_planner)
-                .with_full_outer_join(snapshot.enable_full_outer_join)
-                .with_inl_join_inner_multi_pattern(snapshot.enable_inl_join_inner_multi_pattern)
-                .with_enable_hash_join(snapshot.enable_hash_join)
-                .with_enable_null_aware_anti_join(enable_null_aware_anti_join)
-                .with_limit_push_down_threshold(snapshot.limit_push_down_threshold)
-                .with_optimizer_fix_control(self.session_vars().optimizer_fix_control().clone())
-                .with_enable_vectorized_expression(snapshot.extra.enable_vectorized_expression)
-                .with_join_reorder_through_proj(join_reorder_through_proj)
-                .with_join_reorder_through_sel(join_reorder_through_sel)
-                .with_outer_join_reorder(outer_join_reorder)
-                .with_enable_stable_result_mode(stable_result_mode)
-                .with_ignore_inlist_plan_digest(ignore_inlist_plan_digest)
-                .with_enable_tikv_short_circuit_expression(enable_tikv_short_circuit_expression)
-                .with_allow_write_row_id(snapshot.allow_write_row_id)
-                .with_static_partition_prune(static_partition_prune)
-                .with_skip_missing_partition_stats(snapshot.skip_missing_partition_stats)
-                .with_noop_funcs_mode(snapshot.noop_funcs_mode)
-                .with_new_only_full_group_by_check(new_only_full_group_by_check)
-                .with_auto_increment_in_generated(auto_increment_in_generated)
-                .with_tmp_table_max_size(tmp_table_max_size)
-                .with_remove_orderby_in_subquery(snapshot.remove_orderby_in_subquery)
-                .with_auto_random_policy(allow_auto_random_explicit_insert, snapshot.shard_allocate_step)
-                .with_week_and_division_scale(week_format, div_scale)
-                .with_windowing_use_high_precision(snapshot.windowing_use_high_precision)
-                .with_pipelined_window_exec(snapshot.enable_pipelined_window_exec)
-                .with_max_allowed_packet(snapshot.max_allowed_packet)
-                .with_group_concat_max_len(snapshot.group_concat_max_len)
-                .with_metric_schema(snapshot.metric_schema)
-                .with_memory_debug_mode(snapshot.memory_debug_mode)
-                .with_apply_cache_capacity(apply_cache_capacity)
-                .with_parallel_apply(snapshot.enable_parallel_apply)
-                .with_enable_chunk_rpc(snapshot.enable_chunk_rpc)
-                .with_executor_session_vars(snapshot.extra.executor_session_vars.0, snapshot.extra.executor_session_vars.1, snapshot.extra.executor_session_vars.2, snapshot.extra.executor_session_vars.3.clone())
-                .with_block_encryption_mode(block_encryption_mode)
-                .with_like_default_escape(like_default_escape)
-                .with_default_string_match_selectivity(default_string_match_selectivity)
-                .with_selectivity_factor(snapshot.selectivity_factor)
-                .with_pseudo_for_outdated_stats(snapshot.enable_pseudo_for_outdated_stats)
-                .with_plan_replayer_capture(plan_replayer_capture_enabled)
-                .with_opt_index_prune_threshold(snapshot.opt_index_prune_threshold)
-                .with_range_max_size(snapshot.range_max_size)
-                .with_range_max_count(snapshot.range_max_count)
-                .with_opt_prefix_index_single_scan(snapshot.opt_prefix_index_single_scan)
-                .with_prefer_range_scan(prefer_range_scan)
-                .with_optimizer_use_invisible_indexes(snapshot.optimizer_use_invisible_indexes)
-                .with_always_keep_join_key(snapshot.always_keep_join_key)
-                .with_enable_unsafe_substitute(snapshot.enable_unsafe_substitute)
-                .with_enable_force_inline_cte(snapshot.enable_force_inline_cte)
-                .with_advanced_join_hint(advanced_join_hint)
-                .with_enable_semi_join_rewrite(snapshot.enable_semi_join_rewrite)
-                .with_enable_alternative_logical_plans(snapshot.enable_alternative_logical_plans)
-                .with_explain_non_evaled_sub_query(snapshot.explain_non_evaled_sub_query)
-                .with_enable_no_decorrelate_in_select(snapshot.enable_no_decorrelate_in_select)
-                .with_enable_skew_distinct_agg(snapshot.enable_skew_distinct_agg)
-                .with_mpp_exchange_compression_mode(snapshot.extra.mpp_exchange_compression_mode)
-                .with_mpp_version(snapshot.extra.mpp_version)
-                .with_tiflash_fast_scan(snapshot.extra.tiflash_fast_scan)
-                .with_hash_exchange_with_new_collation(snapshot.extra.hash_exchange_with_new_collation)
-                .with_enable_adaptive_limit_scan(snapshot.extra.enable_adaptive_limit_scan)
-                .with_sysdate_is_now(snapshot.sysdate_is_now)
-                .with_coprocessor_read_policy(coprocessor_read_policy.clone())
-                .with_enabled_rate_limit_action(snapshot.rate_limit_action)
-                .with_dist_sql_scan_concurrency(snapshot.extra.dist_sql_scan_concurrency)
-                .with_store_batch_size(snapshot.extra.store_batch_size)
-                .with_auto_increment_step(snapshot.extra.auto_increment_step.0, snapshot.extra.auto_increment_step.1)
-                .with_foreign_key_checks(snapshot.extra.foreign_key_checks)
-                .with_lock_unchanged_keys(snapshot.extra.lock_unchanged_keys)
-                .with_constraint_check_in_place(snapshot.constraint_check_in_place)
-                .with_enable_mutation_checker(snapshot.extra.enable_mutation_checker)
-                .with_allow_remove_auto_inc(snapshot.extra.allow_remove_auto_inc)
-                .with_placement_mode_ignore(snapshot.extra.placement_mode_ignore)
-                .with_enable_mpp_shared_cte_execution(snapshot.enable_mpp_shared_cte_execution)
-                .with_allow_derive_topn(snapshot.allow_derive_topn);
-        snapshot.stmt_vars = Arc::new(vars);
-        let snapshot = Arc::new(snapshot);
+            analyze_version: vars.analyze_version(),
+            lock_wait_timeout_secs: vars.lock_wait_timeout() / 1000,
+            replica_read: vars.replica_read(),
+            isolation_read_engines: vars.isolation_read_engines().into(),
+            init_chunk_size: vars.init_chunk_size(),
+            max_chunk_size: vars.max_chunk_size(),
+            hashagg_partial_concurrency: resolved_concurrency(vars.hash_agg_partial_concurrency()),
+            hashagg_final_concurrency: resolved_concurrency(vars.hash_agg_final_concurrency()),
+            arbitrator_wait_averse: vars.mem_arbitrator_wait_averse(),
+            arbitrator_reserved: vars.mem_arbitrator_query_reserved(),
+            tiflash_conf_vars: tiflash_conf_vars_live(vars),
+            tiflash_compute_dispatch_policy: sysvar_text(vars, "tiflash_compute_dispatch_policy", "consistent_hash"),
+            row_format_v2: sysvar_number(vars, names::TIDB_ROW_FORMAT_VERSION, 2) != 1,
+            clustered_index_def_mode: vars.system_value("tidb_enable_clustered_index").map_or(
+                tidb_vardef::modes::ClusteredIndexDefMode(defaults::DEF_TIDB_ENABLE_CLUSTERED_INDEX),
+                |value| tidb_vardef::modes::tidb_opt_enable_clustered(&value),
+            ),
+            enable_strict_not_null_check: sysvar_on(vars, names::TIDB_ENABLE_STRICT_NOT_NULL_CHECK, true),
+            enable_reusechunk: sysvar_on(vars, names::TIDB_ENABLE_REUSECHUNK, false),
+            dml_batch_size: sysvar_number(vars, "tidb_dml_batch_size", 0),
+            batch_commit: sysvar_on(vars, "tidb_batch_commit", false),
+            batch_delete: sysvar_on(vars, "tidb_batch_delete", false),
+            sql_mode: vars.sql_mode(),
+        });
         *self.statement_var_cache_ref().borrow_mut() = Some(Arc::clone(&snapshot));
         snapshot
     }
@@ -1728,7 +1332,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// evaluate a source query and write its results directly, so they take
     /// INSERT ... SELECT semantics, pushdown flags included.
     fn reset_refresh_implement_stmt_ctx(&self) -> crate::StmtContext {
-        let enable_strict_not_null_check = self.read_statement_vars(|vars| vars.extra.enable_strict_not_null_check);
+        let enable_strict_not_null_check = self.read_statement_vars(|vars| vars.enable_strict_not_null_check);
         self.statement_context_ignoring(true, false)
             .with_statement_class(tidb_sessionctx::StatementClass::Insert)
             .with_single_insert_bad_null_policy(false, enable_strict_not_null_check)
@@ -1745,7 +1349,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         insert: &tidb_ast::InsertStmt,
         stmt: &tidb_ast::Stmt,
     ) -> crate::StmtContext {
-        let enable_strict_not_null_check = self.read_statement_vars(|vars| vars.extra.enable_strict_not_null_check);
+        let enable_strict_not_null_check = self.read_statement_vars(|vars| vars.enable_strict_not_null_check);
         self.statement_context_ignoring(true, insert.ignore)
             .with_statement_priority(statement_priority(stmt))
             .with_statement_class(tidb_sessionctx::StatementClass::Insert)
@@ -1798,7 +1402,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // statement (`SetAlloc` in `conn.handleQuery`): `chunkPool =
         // NewReuseHookAllocator(NewSyncAllocator(alloc), ...)` when
         // `tidb_enable_reuse_chunk` is on, else nil; the planner may clear it.
-        let reuse_chunk = self.read_statement_vars(|vars| vars.extra.enable_reusechunk);
+        let reuse_chunk = self.read_statement_vars(|vars| vars.enable_reusechunk);
         // An internal statement (`InRestrictedSQL`) runs in Go in a session
         // of its own that no connection installs an allocator into.
         let allocator = (!self.session_vars().restricted_sql)
@@ -1830,7 +1434,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     fn dml_timeout_exempt(&self) -> tidb_sessionctx::DmlTimeoutExempt {
         let vars = self.session_vars();
         let (dml_batch_size, batch_commit, batch_delete) = self.read_statement_vars(|snapshot| {
-            (snapshot.extra.dml_batch_size, snapshot.extra.batch_commit, snapshot.extra.batch_delete)
+            (snapshot.dml_batch_size, snapshot.batch_commit, snapshot.batch_delete)
         });
         let batch_dml = vars.vardef().enable_batch_dml().load(std::sync::atomic::Ordering::Relaxed)
             && dml_batch_size > 0
@@ -1969,15 +1573,14 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         });
         self.statement_result_authority_ref()
             .replace(Some(result_authority));
-        let privilege_checks = self.statement_privilege_checks();
         // The session scope: this generation's handle while the statement's
         // resource group and engines are the ones it was built with (one
         // reference count, not one per value), else a new one.
         let resource_group = self.active_resource_group();
         let fresh_scope = |isolation_read_engines: Arc<str>| {
             Arc::new(tidb_sessionctx::StmtSessionScope {
-                tiflash_compute_dispatch_policy: Arc::clone(&snapshot.extra.tiflash_compute_dispatch_policy),
-                tiflash_conf_vars: snapshot.extra.tiflash_conf_vars,
+                tiflash_compute_dispatch_policy: Arc::clone(&snapshot.tiflash_compute_dispatch_policy),
+                tiflash_conf_vars: snapshot.tiflash_conf_vars,
                 resource_group_name: match resource_group {
                     "default" => tidb_sessionctx::default_resource_group_name(),
                     name => name.into(),
@@ -2028,7 +1631,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             shared: Arc::clone(self.stmt_ctx_shared()),
             mpp_query_info: Arc::clone(self.mpp_query_info_ref()),
             mpp_server_id: (self.server_id_getter_ref())(),
-            allow_tiflash_fallback: snapshot.extra.allow_tiflash_fallback,
             handles: self.statement_session_handles(),
             kv_exec_counter: self.statement_kv_exec_counter(),
             runaway: Arc::clone(self.statement_runaway_ref()),
@@ -2042,11 +1644,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             txn_store: self.txn_store(),
             sequences: Some(self.sequence_snapshot()),
             scope,
-            select_limit: snapshot.select_limit,
-            dynamic_privilege: privilege_checks.dynamic,
-            schema_read_only_write: privilege_checks.schema_read_only_write,
-            view_definer_privilege: privilege_checks.view_definer,
-            session_privilege: privilege_checks.session,
+            privilege_checks: self.statement_privilege_checks(),
             mdl_related_table: self.mdl_related_table_recorder(),
             statement_handles: Some(tidb_sessionctx::StatementHandles {
                 process_plan_info: Some(Arc::clone(self.process_plan_info_ref())),
@@ -2107,7 +1705,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_resource_group_runtime_state(resource_controller)
                     .with_ru_version_provider(self.ru_version_provider())
                     .with_internal_sql_scan_user_table(vars.internal_sql_scan_user_table)
-                    .with_cartesian_join_order_threshold(snapshot.cartesian_join_order_threshold)
                     .with_request_source(session_request_source(vars))
                     .with_kv_exec_counter(self.statement_kv_exec_counter())
                     .with_keys_read(crate::KeysReadBudget::new(
@@ -2153,16 +1750,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_straight_join_order(self.stmt_hints_ref().straight_join_order)
                     .with_index_lookup_push_down_session(index_lookup_push_down_session)
                     .with_allow_in_subq_to_join_and_agg(allow_in_subq_to_join_and_agg)
-                    .with_tiflash_fine_grained_shuffle(
-                        snapshot.extra.tiflash_fine_grained_shuffle_session,
-                        self.tiflash_cluster_info(),
-                    )
-                    .with_runtime_filter_types(snapshot.extra.runtime_filter_types.clone())
-                    .with_stats_load_policy(
-                        snapshot.stats_load_sync_wait_ms,
-                        snapshot.stats_load_pseudo_timeout,
-                        max_execution_time_ms,
-                    )
+                    .with_tiflash_cluster_info(self.tiflash_cluster_info())
+                    .with_max_execution_time_ms(max_execution_time_ms)
                     // The statement's reads.
                     .with_replica_read(replica_read)
                     .with_read_consistency(read_replica_scope, is_staleness)
@@ -2187,11 +1776,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_select_for_update_refusal(crate::adapter::select_for_update_refusal(self))
                     // Its DDL.
                     .with_enable_mview(vars.enable_mview())
-                    .with_ddl_job_context(
-                        snapshot.ddl_cdc_write_source,
-                        snapshot.ddl_reorg_priority,
-                        snapshot.ddl_session_alias.clone(),
-                    )
                     // What it records.
                     .with_column_stats_usage(self.column_stats_usage_updater())
                     .with_index_usage_collector_of(
@@ -2218,7 +1802,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
 
     /// Go `SessionVars.ForeignKeyChecks`, the session's typed field.
     fn foreign_key_checks(&self) -> bool {
-        self.read_statement_vars(|vars| vars.extra.foreign_key_checks)
+        self.read_statement_vars(|vars| vars.stmt_vars.foreign_key_checks)
     }
 
     /// Go `SessionVars.AllowRemoveAutoInc`, read off
@@ -2226,7 +1810,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// `foreign_key_checks` the safe fallback for an unreadable value is OFF:
     /// dropping AUTO_INCREMENT is the destructive direction.
     fn allow_remove_auto_inc(&self) -> bool {
-        self.read_statement_vars(|snapshot| snapshot.extra.allow_remove_auto_inc)
+        self.read_statement_vars(|snapshot| snapshot.stmt_vars.allow_remove_auto_inc)
     }
 
     /// Go `vardef.EnableCheckConstraint`, which is a process-wide atomic that
@@ -2249,24 +1833,24 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
 
     /// Go `SessionVars.LockUnchangedKeys` (`tidb_lock_unchanged_keys`).
     fn lock_unchanged_keys(&self) -> bool {
-        self.read_statement_vars(|snapshot| snapshot.extra.lock_unchanged_keys)
+        self.read_statement_vars(|snapshot| snapshot.stmt_vars.lock_unchanged_keys)
     }
 
     /// Whether `tidb_placement_mode` is `IGNORE`.
     fn placement_mode_ignore(&self) -> bool {
-        self.read_statement_vars(|snapshot| snapshot.extra.placement_mode_ignore)
+        self.read_statement_vars(|snapshot| snapshot.stmt_vars.placement_mode_ignore)
     }
 
     /// Go `SessionVars.EnableClusteredIndex`, fed to `BuildTableInfo` through
     /// `metabuild.WithClusteredIndexDefMode` (`pkg/ddl/metabuild.go`).
     fn clustered_index_mode(&self) -> tidb_vardef::modes::ClusteredIndexDefMode {
-        self.read_statement_vars(|snapshot| snapshot.extra.clustered_index_def_mode)
+        self.read_statement_vars(|snapshot| snapshot.clustered_index_def_mode)
     }
 
     /// Go `SessionVars.AutoIncrementIncrement` / `AutoIncrementOffset`, which
     /// put an allocated id on the `offset + k * increment` progression.
     fn auto_increment_step(&self) -> (u64, u64) {
-        self.read_statement_vars(|snapshot| snapshot.extra.auto_increment_step)
+        self.read_statement_vars(|snapshot| snapshot.stmt_vars.auto_increment_step)
     }
 
     /// Go `ResetContextOfStmt`'s `Prev*` promotion, run at the statement
@@ -2575,49 +2159,27 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn statement_snapshot_ts(&self) -> Option<u64>;
     /// Go `SessionVars` / `StmtCtx` state `advisory_locks`, read.
     fn advisory_locks_ref(&self) -> &tidb_sessionctx::advisory_lock_state::AdvisoryLockSession;
-    /// Go `SessionVars` / `StmtCtx` state `advisory_locks`, mutably.
-    fn advisory_locks_mut(&mut self) -> &mut tidb_sessionctx::advisory_lock_state::AdvisoryLockSession;
     /// Go `SessionVars` / `StmtCtx` state `binary_prepared_execution`, read.
     fn binary_prepared_execution_ref(&self) -> &bool;
-    /// Go `SessionVars` / `StmtCtx` state `binary_prepared_execution`, mutably.
-    fn binary_prepared_execution_mut(&mut self) -> &mut bool;
     /// The running statement is a text `EXECUTE` (Go's process plan is the
     /// `Execute` plan).
     fn in_execute_ref(&self) -> &bool;
     /// Go `SessionVars` / `StmtCtx` state `cost_env_cache`, read.
     fn cost_env_cache_ref(&self) -> &std::cell::RefCell<Option<(u64, Arc<tidb_planner::find_best_task::coster::CostEnv>)>>;
-    /// Go `SessionVars` / `StmtCtx` state `cost_env_cache`, mutably.
-    fn cost_env_cache_mut(&mut self) -> &mut std::cell::RefCell<Option<(u64, Arc<tidb_planner::find_best_task::coster::CostEnv>)>>;
     /// Go `SessionVars` / `StmtCtx` state `current_sql_digest_key`, read.
     fn current_sql_digest_key_ref(&self) -> &String;
-    /// Go `SessionVars` / `StmtCtx` state `current_sql_digest_key`, mutably.
-    fn current_sql_digest_key_mut(&mut self) -> &mut String;
     /// Go `SessionVars` / `StmtCtx` state `executor_first_run_breakpoint`, read.
     fn executor_first_run_breakpoint_ref(&self) -> &Arc<std::sync::atomic::AtomicBool>;
     /// Go `StmtCtx.RunawayChecker` of the running statement.
     fn statement_runaway_ref(&self) -> &Arc<tidb_sessionctx::StatementRunaway>;
-    /// Go `SessionVars` / `StmtCtx` state `executor_first_run_breakpoint`, mutably.
-    fn executor_first_run_breakpoint_mut(&mut self) -> &mut Arc<std::sync::atomic::AtomicBool>;
     /// Go `SessionVars` / `StmtCtx` state `hypo_tiflash_replicas`, read.
     fn hypo_tiflash_replicas_ref(&self) -> &Arc<tidb_variable::hypo_index::HypoTiFlashReplicas>;
-    /// Go `SessionVars` / `StmtCtx` state `hypo_tiflash_replicas`, mutably.
-    fn hypo_tiflash_replicas_mut(&mut self) -> &mut Arc<tidb_variable::hypo_index::HypoTiFlashReplicas>;
     /// Go `SessionVars` / `StmtCtx` state `local_temporary_tables`, read.
     fn local_temporary_tables_ref(&self) -> &Vec<(String, String, crate::TableCommon)>;
-    /// Go `SessionVars` / `StmtCtx` state `local_temporary_tables`, mutably.
-    fn local_temporary_tables_mut(&mut self) -> &mut Vec<(String, String, crate::TableCommon)>;
     /// Go `SessionVars` / `StmtCtx` state `mpp_query_info`, read.
     fn mpp_query_info_ref(&self) -> &Arc<crate::MppQueryInfo>;
-    /// Go `SessionVars` / `StmtCtx` state `mpp_query_info`, mutably.
-    fn mpp_query_info_mut(&mut self) -> &mut Arc<crate::MppQueryInfo>;
     /// Go `SessionVars` / `StmtCtx` state `phase_durations`, read.
     fn phase_durations_ref(&self) -> &tidb_variable::phase_durations::SessionPhaseDurations;
-    /// Go `SessionVars` / `StmtCtx` state `phase_durations`, mutably.
-    fn phase_durations_mut(&mut self) -> &mut tidb_variable::phase_durations::SessionPhaseDurations;
-    /// Go `SessionVars` / `StmtCtx` state `planned_apply`, read.
-    fn planned_apply_ref(&self) -> &Arc<std::sync::atomic::AtomicBool>;
-    /// Go `SessionVars` / `StmtCtx` state `planned_apply`, mutably.
-    fn planned_apply_mut(&mut self) -> &mut Arc<std::sync::atomic::AtomicBool>;
     /// The current statement's [`tidb_sessionctx::StmtCtxShared`] (Go's
     /// `vars.StmtCtx`), which `ResetContextOfStmt` replaces.
     fn stmt_ctx_shared(&self) -> &Arc<tidb_sessionctx::StmtCtxShared>;
@@ -2625,16 +2187,10 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn telemetry_info_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::telemetry_info::TelemetryInfo>>;
     /// Go `SessionVars` / `StmtCtx` state `prepared_params`, read.
     fn prepared_params_ref(&self) -> &Option<Arc<[Datum]>>;
-    /// Go `SessionVars` / `StmtCtx` state `prepared_params`, mutably.
-    fn prepared_params_mut(&mut self) -> &mut Option<Arc<[Datum]>>;
     /// Go `SessionVars` / `StmtCtx` state `process_plan_info`, read.
     fn process_plan_info_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<crate::ProcessPlanInfo>>;
-    /// Go `SessionVars` / `StmtCtx` state `process_plan_info`, mutably.
-    fn process_plan_info_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<crate::ProcessPlanInfo>>;
     /// Go `SessionVars` / `StmtCtx` state `published_last_insert_id`, read.
     fn published_last_insert_id_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<Option<u64>>>;
-    /// Go `SessionVars` / `StmtCtx` state `published_last_insert_id`, mutably.
-    fn published_last_insert_id_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<Option<u64>>>;
     /// Go `PlanCtxExtended.readonlyUserVars`, read.
     fn readonly_user_vars_ref(&self) -> &Arc<std::collections::HashSet<String>>;
     /// Go `SessionVars` / `StmtCtx` state `rand`, read.
@@ -2642,42 +2198,26 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `session.BuiltinFunctionUsageInc`, as the statement's plan context
     /// calls it.
     fn builtin_function_usage_inc_fn(&self) -> Arc<dyn Fn(&'static str) + Send + Sync>;
-    /// Go `SessionVars` / `StmtCtx` state `rand`, mutably.
-    fn rand_mut(&mut self) -> &mut Arc<MysqlRng>;
     /// Go `SessionVars` / `StmtCtx` state `retry_info`, read.
     fn retry_info_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<crate::RetryInfo>>;
-    /// Go `SessionVars` / `StmtCtx` state `retry_info`, mutably.
-    fn retry_info_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<crate::RetryInfo>>;
     /// Go `SessionVars` / `StmtCtx` state `row_id_shards`, read.
     fn row_id_shards_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<crate::RowIdShardGenerator>>;
-    /// Go `SessionVars` / `StmtCtx` state `row_id_shards`, mutably.
-    fn row_id_shards_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<crate::RowIdShardGenerator>>;
     /// Go `SessionVars` / `StmtCtx` state `selected_lock_keys`, read.
     fn selected_lock_keys_ref(&self) -> &Option<tidb_sessionctx::select_lock::SelectedLockKeys>;
     /// Go `SessionVars` / `StmtCtx` state `selected_lock_keys`, mutably.
     fn selected_lock_keys_mut(&mut self) -> &mut Option<tidb_sessionctx::select_lock::SelectedLockKeys>;
     /// Go `SessionVars` / `StmtCtx` state `sequence_last_values`, read.
     fn sequence_last_values_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<HashMap<i64, i64>>>;
-    /// Go `SessionVars` / `StmtCtx` state `sequence_last_values`, mutably.
-    fn sequence_last_values_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<HashMap<i64, i64>>>;
     /// Go `SessionVars` / `StmtCtx` state `server_id_getter`, read.
     fn server_id_getter_ref(&self) -> &Arc<dyn Fn() -> u64 + Send + Sync>;
-    /// Go `SessionVars` / `StmtCtx` state `server_id_getter`, mutably.
-    fn server_id_getter_mut(&mut self) -> &mut Arc<dyn Fn() -> u64 + Send + Sync>;
     /// Go `SessionVars` / `StmtCtx` state `session_index_usage_collector`, read.
     fn session_index_usage_collector_ref(&self) -> &Option<Arc<Mutex<tidb_stats_handle_usage_indexusage::SessionIndexUsageCollector>>>;
-    /// Go `SessionVars` / `StmtCtx` state `session_index_usage_collector`, mutably.
-    fn session_index_usage_collector_mut(&mut self) -> &mut Option<Arc<Mutex<tidb_stats_handle_usage_indexusage::SessionIndexUsageCollector>>>;
     /// Go `SessionVars` / `StmtCtx` state `session_memory`, read.
     fn session_memory_ref(&self) -> &crate::SessionMemory;
-    /// Go `SessionVars` / `StmtCtx` state `session_memory`, mutably.
-    fn session_memory_mut(&mut self) -> &mut crate::SessionMemory;
     /// Go `SessionVars` / `StmtCtx` state `sql_cpu_usages`, read.
     fn sql_cpu_usages_ref(&self) -> &Arc<tidb_ppcpuusage::SqlCpuUsages>;
     /// Go `StmtCtx.PlanCacheTracker`'s unqualified reason, the statement's.
     fn plan_cache_unqualified_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<String>>;
-    /// Go `SessionVars` / `StmtCtx` state `sql_cpu_usages`, mutably.
-    fn sql_cpu_usages_mut(&mut self) -> &mut Arc<tidb_ppcpuusage::SqlCpuUsages>;
     /// Go `SessionVars` / `StmtCtx` state `staged_writes`, read.
     fn staged_writes_ref(&self) -> &std::sync::Arc<tidb_kv::staged_writes::StagedWrites>;
     /// Go `TxnCtx.TemporaryTables`, read.
@@ -2688,28 +2228,16 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn txn_store(&self) -> Option<Arc<dyn tidb_kv::storage::TableStorage>>;
     /// Go `SessionVars.TemporaryTableData`, read.
     fn temporary_table_data_ref(&self) -> Option<&tidb_variable::temporary_table_data::SessionData>;
-    /// Go `SessionVars` / `StmtCtx` state `staged_writes`, mutably.
-    fn staged_writes_mut(&mut self) -> &mut std::sync::Arc<tidb_kv::staged_writes::StagedWrites>;
     /// Go `SessionVars` / `StmtCtx` state `statement_affected_rows`, read.
     fn statement_affected_rows_ref(&self) -> &u64;
-    /// Go `SessionVars` / `StmtCtx` state `statement_affected_rows`, mutably.
-    fn statement_affected_rows_mut(&mut self) -> &mut u64;
     /// Go `SessionVars` / `StmtCtx` state `statement_in_select`, read.
     fn statement_in_select_ref(&self) -> &bool;
-    /// Go `SessionVars` / `StmtCtx` state `statement_in_select`, mutably.
-    fn statement_in_select_mut(&mut self) -> &mut bool;
     /// Go `SessionVars` / `StmtCtx` state `statement_keys_read`, read.
     fn statement_keys_read_ref(&self) -> &Arc<std::sync::atomic::AtomicU64>;
-    /// Go `SessionVars` / `StmtCtx` state `statement_keys_read`, mutably.
-    fn statement_keys_read_mut(&mut self) -> &mut Arc<std::sync::atomic::AtomicU64>;
     /// Go `SessionVars` / `StmtCtx` state `statement_kind`, read.
     fn statement_kind_ref(&self) -> &StatementKind;
-    /// Go `SessionVars` / `StmtCtx` state `statement_kind`, mutably.
-    fn statement_kind_mut(&mut self) -> &mut StatementKind;
     /// Go `SessionVars` / `StmtCtx` state `statement_result_authority`, read.
     fn statement_result_authority_ref(&self) -> &std::cell::RefCell<Option<ResultMaterializationAuthority>>;
-    /// Go `SessionVars` / `StmtCtx` state `statement_result_authority`, mutably.
-    fn statement_result_authority_mut(&mut self) -> &mut std::cell::RefCell<Option<ResultMaterializationAuthority>>;
     /// Go `ProcessInfo.StmtCtx`: publishes a new statement's memory tracker
     /// to the process list.
     fn publish_statement_context(&self, _tracker: &Arc<tidb_memory::Tracker>) {}
@@ -2718,8 +2246,6 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn sequence_snapshot_cache_ref(&self) -> &std::cell::RefCell<Option<Arc<tidb_infoschema::SequenceSnapshot>>>;
     /// Go `SessionVars` / `StmtCtx` state `statement_var_cache`, read.
     fn statement_var_cache_ref(&self) -> &std::cell::RefCell<Option<std::sync::Arc<StatementVarSnapshot>>>;
-    /// Go `SessionVars` / `StmtCtx` state `statement_var_cache`, mutably.
-    fn statement_var_cache_mut(&mut self) -> &mut std::cell::RefCell<Option<std::sync::Arc<StatementVarSnapshot>>>;
     /// Go `SessionVars.CurrentDB`, `None` while no database is selected,
     /// shared by every statement until a `USE` changes it.
     fn current_db_shared(&self) -> Option<Arc<str>>;
@@ -2732,8 +2258,6 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn stmt_hints_mut(&mut self) -> &mut tidb_hint::StmtHints;
     /// Go `SessionVars` / `StmtCtx` state `txn_writes`, read.
     fn txn_writes_ref(&self) -> &std::sync::Arc<tidb_variable::table_delta::TxnWrites>;
-    /// Go `SessionVars` / `StmtCtx` state `txn_writes`, mutably.
-    fn txn_writes_mut(&mut self) -> &mut std::sync::Arc<tidb_variable::table_delta::TxnWrites>;
     /// Whether a transaction is open (Go `SessionVars.InTxn`, the wire's
     /// `SERVER_STATUS_IN_TRANS`).
     fn in_transaction(&self) -> bool;
@@ -2811,12 +2335,6 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
         mpp_exchange_compression_mode_live(self.session_vars())
     }
 
-    /// Go `SessionVars`' inputs to `handleFineGrainedShuffle` and the
-    /// session half of `CanTiFlashUseHashJoinV2`.
-    fn tiflash_fine_grained_shuffle_session(&self) -> tidb_sessionctx::TiFlashFineGrainedShuffleSession {
-        tiflash_fine_grained_shuffle_session_live(self.session_vars())
-    }
-
     /// Go `SessionVars.GetReplicaRead` for a statement whose
     /// `StmtCtx.IsReadOnly` is `read_only`.
     fn effective_replica_read(&self, mode: crate::ReplicaReadType, read_only: bool) -> crate::ReplicaReadType;
@@ -2852,8 +2370,8 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
         None
     }
     /// The statement's privilege checks, built over one reading of the
-    /// session's account ([`StatementPrivilegeChecks`]).
-    fn statement_privilege_checks(&self) -> StatementPrivilegeChecks;
+    /// session's account ([`tidb_sessionctx::StatementPrivilegeChecks`]).
+    fn statement_privilege_checks(&self) -> Arc<tidb_sessionctx::StatementPrivilegeChecks>;
     /// Go SessionVars.ConstraintCheckInPlacePessimistic, read live per statement.
     fn pessimistic_constraint_check_in_place(&self) -> bool;
     /// The node's followed cluster schema version, or 0 for a tier with no
@@ -2939,7 +2457,6 @@ pub fn build_statement_session_handles<S: StmtCtxSession>(session: &S) -> tidb_s
         last_insert_id: Arc::clone(session.published_last_insert_id_ref()),
         retry_info: Arc::clone(session.retry_info_ref()),
         row_id_shards: Arc::clone(session.row_id_shards_ref()),
-        planned_apply: Arc::clone(session.planned_apply_ref()),
         phase_durations: session.phase_durations_ref().clone(),
         kv_vars: session.kv_vars(),
         sql_cpu_usages: Some(Arc::clone(session.sql_cpu_usages_ref())),

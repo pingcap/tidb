@@ -18,94 +18,22 @@
 use tidb_terror::MysqlError;
 use tidb_hack::GoToLower;
 
-/// The object kind relevant to Go's DROP TABLE / DROP VIEW admission.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum DropObjectKind {
-    /// A base table.
-    Table,
-    /// A view.
-    View,
-    /// Any other object (a sequence).
-    Other,
-}
-
-/// Classic Go `dropTableObject` admission, after resolving an existing object.
-/// A non-table target of DROP TABLE is collected as missing; a wrong VIEW
-/// target is an immediate error. Protected objects precede either distinction.
-pub fn check_drop_object(
-    schema: &str,
-    name: &str,
-    expected: DropObjectKind,
-    actual: DropObjectKind,
-    cached: bool,
-) -> Result<bool, MysqlError> {
-    let schema_key = schema.go_to_lower();
-    let name_key = name.go_to_lower();
-    // Go `isUndroppableTable`.
-    if crate::ddl_executor::is_system_table_in_next_gen(&schema_key, &name_key)
-        || schema_key == "workload_schema"
-        || (schema_key == "mysql"
-            && matches!(
-                name_key.as_str(),
-                "tidb" | "gc_delete_range" | "gc_delete_range_done"
-            ))
+/// Go `isUndroppableTable` and `dropTableObject`'s refusal of such a table.
+///
+/// # Errors
+///
+/// `ErrForbiddenDDL` for a system table TiDB cannot run without.
+pub fn check_undroppable_table(schema: &str, table: &str) -> Result<(), tidb_terror::TerrorError> {
+    let (schema, table) = (schema.go_to_lower(), table.go_to_lower());
+    if crate::ddl_executor::is_system_table_in_next_gen(&schema, &table)
+        || schema == "workload_schema"
+        || (schema == "mysql" && matches!(table.as_str(), "tidb" | "gc_delete_range" | "gc_delete_range_done"))
     {
-        return Err(MysqlError::from_terror(
-            &tidb_dbterror::ERR_FORBIDDEN_DDL.gen_with_stack_by_args(&[format!(
-                "Drop tidb system table '{}.{}'",
-                schema_key, name_key
-            )
-            .into()]),
-        ));
+        return Err(tidb_dbterror::ERR_FORBIDDEN_DDL
+            .fast_gen_by_args(&[format!("Drop tidb system table '{schema}.{table}'").into()]));
     }
-    match expected {
-        DropObjectKind::View if actual != DropObjectKind::View => {
-            Err(tidb_terror::MysqlError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
-                    schema.into(),
-                    name.into(),
-                    "VIEW".into(),
-                ]),
-            ))
-        }
-        DropObjectKind::Table if actual != DropObjectKind::Table => Ok(false),
-        DropObjectKind::Table if cached => Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_OPT_ON_CACHE_TABLE
-                .gen_with_stack_by_args(&["Drop Table".into()]),
-        )),
-        _ => Ok(true),
-    }
+    Ok(())
 }
-
-/// A target error interrupts immediately; absent names are reported only after
-/// all independently completed targets. Keep each caller's typed error intact.
-pub enum DropObjectsError<E> {
-    /// A target's error.
-    Target(E),
-    /// The names that did not exist.
-    Missing(Vec<String>),
-}
-
-/// Go `dropTableObject`'s ordered completion and deferred missing-name policy.
-/// The callback must publish one target before returning true.
-pub fn drop_objects<E>(
-    names: &[(String, String)],
-    if_exists: bool,
-    mut drop_one: impl FnMut(&str, &str) -> Result<bool, E>,
-) -> Result<Vec<String>, DropObjectsError<E>> {
-    let mut missing = Vec::new();
-    for (schema, name) in names {
-        if !drop_one(schema, name).map_err(DropObjectsError::Target)? {
-            missing.push(format!("{schema}.{name}"));
-        }
-    }
-    if !if_exists && !missing.is_empty() {
-        return Err(DropObjectsError::Missing(missing));
-    }
-    Ok(missing)
-}
-
-/// Shared FK preflight over the original persistent target set.
 
 /// Facts selected from the original catalog and the ordered rename overlay.
 /// The source view flag comes from the original name, as Go ExtractTblInfos does.
@@ -200,29 +128,4 @@ pub fn split_drop_table_targets(
         }
     }
     (persistent, local)
-}
-
-/// Go CreateTableWithInfo's shared view-name admission, including its worker
-/// recheck against the publication snapshot. `existing` describes the durable
-/// object only; true means a view and false means another object kind.
-pub fn check_view_target(
-    database: &str,
-    name: &str,
-    or_replace: bool,
-    existing: Option<bool>,
-) -> Result<(), MysqlError> {
-    match existing {
-        Some(_) if !or_replace => Err(tidb_terror::MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS
-                .gen_with_stack_by_args(&[(&format!("{database}.{name}")).into()]),
-        )),
-        Some(false) => Err(tidb_terror::MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
-                database.into(),
-                name.into(),
-                "VIEW".into(),
-            ]),
-        )),
-        _ => Ok(()),
-    }
 }

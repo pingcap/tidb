@@ -20,6 +20,17 @@
 
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
+
+/// The flags a server process needs under the kernel these tests run as: a
+/// NextGen server does not start without a keyspace.
+fn kernel_args() -> &'static [&'static str] {
+    if tidb_config_kerneltype::is_next_gen() {
+        &["--keyspace-name", "SYSTEM"]
+    } else {
+        &[]
+    }
+}
+
 mod auth_exchange_source;
 mod auth_plugin_registry_source;
 mod auth_socket_login_source;

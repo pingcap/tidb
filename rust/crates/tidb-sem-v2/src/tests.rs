@@ -26,8 +26,10 @@
 
 use std::collections::HashMap;
 use tidb_goruntime::sync::{Mutex, MutexGuard};
+use tidb_vardef::sysvar::SUPER_READ_ONLY;
 
 use super::*;
+use tidb_vardef::tidb_vars::ON;
 
 fn lock_global_state() -> MutexGuard<'static, ()> {
     tidb_sem::SEM_TEST_LOCK
@@ -35,8 +37,6 @@ fn lock_global_state() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Go `vardef.SuperReadOnly`.
-const SUPER_READ_ONLY: &str = "super_read_only";
 /// Go `vardef.TiDBMemQuotaQuery`.
 const TIDB_MEM_QUOTA_QUERY: &str = "tidb_mem_quota_query";
 

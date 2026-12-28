@@ -24,10 +24,11 @@ use tidb_session::domain::real_tikv_node::{emit_connections_startup_failure, Run
 use tidb_terror::MysqlError;
 
 use crate::http_status::{GcResolveLocks, StatusRoutes, StatusServer};
-use crate::sql_node::{ConcurrentSqlNode, ConnectionTracker};
+use crate::sql_node::{ConcurrentSqlNode, ConnectionTracker, SqlNodeError};
 
 /// A booted node, ready to serve.
 pub(crate) struct SessionNode<'a> {
+    pub registry: Option<&'a Arc<crate::keyspace_registry::KeyspaceRegistry>>,
     pub config: &'a NodeConfig,
     pub factory: &'a Arc<Domain>,
     pub users: &'a Arc<ConfiguredUserStore>,
@@ -36,7 +37,9 @@ pub(crate) struct SessionNode<'a> {
     pub schema_version: i64,
     /// The boot catalog's refusals, rendered for the ready event.
     pub skipped_tables: &'a str,
-    pub stats_receipt: &'a tidb_stats_handle_syncload::stats_watch::StatsReceipt,
+    pub stats: &'a tidb_stats_handle_syncload::stats_watch::SharedStats,
+    /// Go `StatsHandle().InitStatsDone`.
+    pub init_stats_done: tidb_stats_handle_syncload::stats_watch::AsyncStatsLoaderInit,
     /// Go registers the region routes and the AutoID service only for a TiKV
     /// store.
     pub regions: Option<Arc<dyn tidb_kv::region_map::RegionStore>>,
@@ -55,14 +58,30 @@ pub(crate) fn serve(node: SessionNode<'_>) -> (Result<(), RunConfiguredNodeError
 
 fn run(node: SessionNode<'_>, status_server: &mut Option<StatusServer>) -> Result<(), RunConfiguredNodeError> {
     let SessionNode {
-        config, factory, users, store, schema_version, skipped_tables, stats_receipt, regions, auto_id, gc_resolve_locks,
+        registry, config, factory, users, store, schema_version, skipped_tables, stats, init_stats_done, regions, auto_id, gc_resolve_locks,
     } = node;
-    let listener = ConcurrentSqlNode::bind(config, Arc::clone(factory), Arc::clone(users))
-        .map_err(|error| {
-            emit_connections_startup_failure(&error);
-            RunConfiguredNodeError::Node(Box::new(error))
-        })?
+    let startup_failure = |error: SqlNodeError| {
+        emit_connections_startup_failure(&error);
+        RunConfiguredNodeError::Node(Box::new(error))
+    };
+    // Go `createServer(storage, dom)`.
+    let mut listener = ConcurrentSqlNode::new(config, Arc::clone(factory), Arc::clone(users))
+        .map_err(startup_failure)?
         .with_auto_id_service(auto_id.clone());
+    if let Some(registry) = registry {
+        let tls = listener.tls_manager();
+        registry.set_tls(tls.clone(), tls.variables());
+        listener = listener.with_router(Arc::clone(registry) as Arc<dyn crate::keyspace_registry::ConnectionRouter<_>>);
+    }
+    listener.prepare_for_activation().map_err(startup_failure)?;
+    // Go `signal.SetupSignalHandler`, before `Server.Run`.
+    let shutdown = listener.shutdown_handle();
+    let on_signal = init_stats_done.clone();
+    crate::shutdown_signal::install(move || {
+        shutdown.shutdown();
+        on_signal.wake();
+    })
+    .map_err(RunConfiguredNodeError::Signal)?;
     crate::node_status::setup_top_profiling(factory);
     let routes = StatusRoutes {
         regions,
@@ -74,6 +93,14 @@ fn run(node: SessionNode<'_>, status_server: &mut Option<StatusServer>) -> Resul
     // `startStatusHTTP` error and `main` exits through `terror.MustNil`.
     *status_server = start_status_server(config, listener.tracker(), routes)
         .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string())))?;
+    // Go `Server.Run`: clients connect once the statistics are loaded, while
+    // the status port already answers. A shutdown ends the wait.
+    if tidb_config::config_tree::config::get_global_config().performance.force_init_stats {
+        let shutdown = listener.shutdown_handle();
+        init_stats_done.wait(|| shutdown.is_shutdown_requested());
+    }
+    listener.init_tidb_listener().map_err(startup_failure)?;
+    let stats_receipt = stats.receipt();
     // Go `Server.Run`: the warning-only advertised status endpoint check,
     // cancelled when the run ends.
     let local_id = factory
@@ -88,8 +115,6 @@ fn run(node: SessionNode<'_>, status_server: &mut Option<StatusServer>) -> Resul
         security: &config.cluster_security,
     });
     let address = listener.local_addr().map_err(|error| RunConfiguredNodeError::Node(Box::new(error)))?;
-    let shutdown = listener.shutdown_handle();
-    crate::shutdown_signal::install(move || shutdown.shutdown()).map_err(RunConfiguredNodeError::Signal)?;
     // Not log content (Go's counterpart is the "server is running MySQL
     // protocol" entry logged at bind): rust/scripts wait for this JSON
     // readiness line on stderr and read its fields.

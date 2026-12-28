@@ -168,6 +168,19 @@ impl<'a> Iterator4Chunk<'a> {
     pub fn reset_chunk(&mut self, chk: &'a Chunk) {
         self.chk = chk;
     }
+
+    /// How many rows precede `Current`; [`ChunkIterator::len`] at the end.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        self.cursor.saturating_sub(1)
+    }
+
+    /// Makes the row [`Self::position`] counted `Current`: an owner that keeps
+    /// Go's iterator between calls keeps its position instead.
+    pub fn seek(&mut self, position: usize) {
+        self.num_rows = self.chk.num_rows();
+        self.cursor = position + 1;
+    }
 }
 
 impl<'a> ChunkIterator<'a> for Iterator4Chunk<'a> {
@@ -305,33 +318,40 @@ impl<'a> ChunkIterator<'a> for Iterator4List<'a> {
     }
 }
 
-/// Go `iterator4RowPtr`: walks an arbitrary order of rows in a [`List`].
+/// Go `iterator4RowPtr`: walks an arbitrary order of rows in a list's
+/// chunks.
 #[derive(Debug)]
 pub struct Iterator4RowPtr<'a> {
-    li: &'a List,
+    chunks: &'a [Chunk],
     ptrs: Vec<RowPtr>,
     cursor: usize,
 }
 
 impl<'a> Iterator4RowPtr<'a> {
     /// Go `NewIterator4RowPtr`.
-    pub fn new(li: &'a List, ptrs: Vec<RowPtr>) -> Self {
+    pub fn new(chunks: &'a [Chunk], ptrs: Vec<RowPtr>) -> Self {
         Iterator4RowPtr {
-            li,
+            chunks,
             ptrs,
             cursor: 0,
         }
     }
 
     /// An iterator kept across calls by its rows and cursor, which a caller
-    /// that cannot hold the borrow of `li` stores between them.
-    pub fn resume(li: &'a List, ptrs: Vec<RowPtr>, cursor: usize) -> Self {
-        Iterator4RowPtr { li, ptrs, cursor }
+    /// that cannot hold the borrow of `chunks` stores between them.
+    pub fn resume(chunks: &'a [Chunk], ptrs: Vec<RowPtr>, cursor: usize) -> Self {
+        Iterator4RowPtr { chunks, ptrs, cursor }
     }
 
     /// The rows and cursor to [`Self::resume`] from.
     pub fn into_parts(self) -> (Vec<RowPtr>, usize) {
         (self.ptrs, self.cursor)
+    }
+
+    /// Go `li.GetRow(ptrs[index])`.
+    fn row(&self, index: usize) -> Row<'a> {
+        let ptr = self.ptrs[index];
+        self.chunks[ptr.chk_idx as usize].get_row(ptr.row_idx as usize)
     }
 }
 
@@ -341,7 +361,7 @@ impl<'a> ChunkIterator<'a> for Iterator4RowPtr<'a> {
             return self.end();
         }
         self.cursor = 1;
-        Some(self.li.get_row(self.ptrs[0]))
+        Some(self.row(0))
     }
 
     fn next_row(&mut self) -> Option<Row<'a>> {
@@ -350,7 +370,7 @@ impl<'a> ChunkIterator<'a> for Iterator4RowPtr<'a> {
             self.cursor = len + 1;
             return self.end();
         }
-        let row = self.li.get_row(self.ptrs[self.cursor]);
+        let row = self.row(self.cursor);
         self.cursor += 1;
         Some(row)
     }
@@ -359,7 +379,7 @@ impl<'a> ChunkIterator<'a> for Iterator4RowPtr<'a> {
         if self.cursor == 0 || self.cursor > self.len() {
             return self.end();
         }
-        Some(self.li.get_row(self.ptrs[self.cursor - 1]))
+        Some(self.row(self.cursor - 1))
     }
 
     fn reach_end(&mut self) {
@@ -475,6 +495,8 @@ pub enum LendingIterator<'a> {
     RowPtr(Iterator4RowPtr<'a>),
     /// Go `iterator4RowContainer`.
     RowContainer(Iterator4RowContainer<'a>),
+    /// Go `multiIterator`.
+    Multi(LendingMultiIterator<'a>),
 }
 
 impl<'a> LendingIterator<'a> {
@@ -498,8 +520,8 @@ impl<'a> LendingIterator<'a> {
 
     /// Wraps a row-pointer iterator.
     #[must_use]
-    pub fn row_ptrs(list: &'a List, ptrs: Vec<RowPtr>) -> Self {
-        Self::RowPtr(Iterator4RowPtr::new(list, ptrs))
+    pub fn row_ptrs(chunks: &'a [Chunk], ptrs: Vec<RowPtr>) -> Self {
+        Self::RowPtr(Iterator4RowPtr::new(chunks, ptrs))
     }
 
     /// Wraps a row-container iterator, whether the container is in memory or
@@ -517,6 +539,7 @@ impl<'a> LendingIterator<'a> {
             Self::List(iterator) => iterator.begin(),
             Self::RowPtr(iterator) => iterator.begin(),
             Self::RowContainer(iterator) => iterator.begin(),
+            Self::Multi(iterator) => iterator.begin(),
         }
     }
 
@@ -528,6 +551,7 @@ impl<'a> LendingIterator<'a> {
             Self::List(iterator) => iterator.next_row(),
             Self::RowPtr(iterator) => iterator.next_row(),
             Self::RowContainer(iterator) => iterator.next_row(),
+            Self::Multi(iterator) => iterator.next_row(),
         }
     }
 
@@ -540,6 +564,7 @@ impl<'a> LendingIterator<'a> {
             Self::List(iterator) => iterator.current(),
             Self::RowPtr(iterator) => iterator.current(),
             Self::RowContainer(iterator) => iterator.current(),
+            Self::Multi(iterator) => iterator.current(),
         }
     }
 
@@ -551,6 +576,33 @@ impl<'a> LendingIterator<'a> {
             Self::List(iterator) => iterator.reach_end(),
             Self::RowPtr(iterator) => iterator.reach_end(),
             Self::RowContainer(iterator) => iterator.reach_end(),
+            Self::Multi(iterator) => iterator.reach_end(),
+        }
+    }
+
+    /// How many rows precede `Current`; [`Self::len`] at the end. Only the
+    /// iterators an executor keeps a position of have one.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        match self {
+            Self::Chunk(iterator) => iterator.position(),
+            Self::RowContainer(iterator) => iterator.position(),
+            Self::Multi(iterator) => iterator.position(),
+            Self::Slice(_) | Self::List(_) | Self::RowPtr(_) => {
+                unreachable!("no executor keeps the position of this iterator")
+            }
+        }
+    }
+
+    /// Makes the row [`Self::position`] counted `Current`.
+    pub fn seek(&mut self, position: usize) {
+        match self {
+            Self::Chunk(iterator) => iterator.seek(position),
+            Self::RowContainer(iterator) => iterator.seek(position),
+            Self::Multi(iterator) => iterator.seek(position),
+            Self::Slice(_) | Self::List(_) | Self::RowPtr(_) => {
+                unreachable!("no executor keeps the position of this iterator")
+            }
         }
     }
 
@@ -563,6 +615,7 @@ impl<'a> LendingIterator<'a> {
             Self::List(iterator) => iterator.len(),
             Self::RowPtr(iterator) => iterator.len(),
             Self::RowContainer(iterator) => iterator.len(),
+            Self::Multi(iterator) => iterator.len(),
         }
     }
 
@@ -572,11 +625,12 @@ impl<'a> LendingIterator<'a> {
         self.len() == 0
     }
 
-    /// Go `Error`. Only the row-container variant can fail.
+    /// Go `Error`. Only a row container can fail.
     #[must_use]
     pub fn error(&self) -> Option<&str> {
         match self {
             Self::RowContainer(iterator) => iterator.error(),
+            Self::Multi(iterator) => iterator.error(),
             Self::Slice(_) | Self::Chunk(_) | Self::List(_) | Self::RowPtr(_) => None,
         }
     }
@@ -624,6 +678,31 @@ impl<'a> LendingMultiIterator<'a> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.length == 0
+    }
+
+    /// How many rows precede `Current`; [`Self::len`] at the end.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        let before: usize = self.iters[..self.cur_ptr].iter().map(LendingIterator::len).sum();
+        match self.iters.get(self.cur_ptr) {
+            Some(current) => before + current.len() - self.remaining_in_current - 1,
+            None => before,
+        }
+    }
+
+    /// Makes the row [`Self::position`] counted `Current`, reading no other.
+    pub fn seek(&mut self, mut position: usize) {
+        for (index, iterator) in self.iters.iter_mut().enumerate() {
+            let length = iterator.len();
+            if position < length {
+                self.cur_ptr = index;
+                self.remaining_in_current = length - position - 1;
+                iterator.seek(position);
+                return;
+            }
+            position -= length;
+        }
+        self.reach_end();
     }
 
     /// Go `Begin`.
@@ -856,7 +935,7 @@ mod tests {
             assert_eq!(it.begin(), Some(li.get_row(ptrs[0])));
         }
         {
-            let mut it = Iterator4RowPtr::new(&li, ptrs.clone());
+            let mut it = Iterator4RowPtr::new(li.chunks(), ptrs.clone());
             check_equal(&mut it, &expected);
             it.begin();
             for ptr in ptrs.iter().take(5) {
@@ -870,7 +949,7 @@ mod tests {
         {
             // The same ten rows through a list with a DIFFERENT chunk layout
             // (init 8 / max 16 rather than 1 / 2), so the pointers differ.
-            let mut it = Iterator4RowPtr::new(&li2, ptrs2.clone());
+            let mut it = Iterator4RowPtr::new(li2.chunks(), ptrs2.clone());
             check_equal(&mut it, &expected);
             it.begin();
             for ptr in ptrs2.iter().take(5) {
@@ -890,7 +969,7 @@ mod tests {
         let empty_list = List::new(&[], 32, 1024);
         let mut it = Iterator4List::new(&empty_list);
         assert_eq!(it.begin(), it.end());
-        let mut it = Iterator4RowPtr::new(&li, Vec::new());
+        let mut it = Iterator4RowPtr::new(li.chunks(), Vec::new());
         assert_eq!(it.begin(), it.end());
     }
 
@@ -913,7 +992,7 @@ mod tests {
     #[test]
     fn selected_row_container_and_trailing_chunk_compose_before_and_after_spill() {
         let fields = long_long_fields();
-        let mut container = RowContainer::new(&fields, 4, crate::test_temp_storage::storage());
+        let container = RowContainer::new(&fields, 4, crate::test_temp_storage::storage());
         for base in (0..60i64).step_by(4) {
             let mut chunk = Chunk::new_chunk_with_capacity(&fields, 4);
             for value in base..base + 4 {
@@ -956,7 +1035,7 @@ mod tests {
     #[test]
     fn a_row_container_error_is_latched_before_the_following_source() {
         let fields = long_long_fields();
-        let mut container = RowContainer::new(&fields, 4, crate::test_temp_storage::storage());
+        let container = RowContainer::new(&fields, 4, crate::test_temp_storage::storage());
         let mut stored = Chunk::new_chunk_with_capacity(&fields, 4);
         stored.append_int64(0, 1);
         container.add(stored).unwrap();

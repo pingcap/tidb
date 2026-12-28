@@ -419,44 +419,53 @@ impl TableReaderExecutor {
         (SIZEOF_TABLE_READER_EXECUTOR + ranges + kv_ranges_cap * SIZEOF_KEY_RANGE + key_bytes + self.dag_size) as i64
     }
 
-    /// Go `buildTableReader` for a `kv.TiKV` reader or a `kv.TiFlash` one
-    /// `useMPPExecution` refuses: `buildNoRangeTableReader`, then the
-    /// reader's ranges and, for
-    /// a dynamically pruned partitioned table, its partitions -- a
-    /// `TableDualExec` when none survive.
+    /// Go `buildTableReader`'s partitions: a dynamically pruned partitioned
+    /// table reads its pruned partitions, a `TableDualExec` when none survive.
     ///
     /// # Errors
-    /// A reader without exactly one table scan, a store without a client,
-    /// or a failed partition pruning.
-    pub fn build(
-        meta: ExecutorMeta,
+    /// The partition pruning's.
+    pub(crate) fn with_pruned_partitions(
+        self,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
-        v: &PhysicalTableReader,
+        plan_part_info: Option<&tidb_planner_core_operator_physicalop::PhysPlanPartInfo>,
     ) -> Result<Box<dyn Executor>, ExecError> {
-        let dual = meta.clone();
-        let Some(reader) = Self::build_no_range(meta, ctx, is, v)? else {
-            return Ok(Box::new(crate::table_dual::TableDualExec::new(dual, 0)));
-        };
-        Ok(Box::new(reader.with_scan_grouped_ranges()))
+        let mut reader = self.with_scan_grouped_ranges();
+        if !ctx.static_partition_prune() {
+            let table = reader.scanned_table_info()?;
+            let table = table.read();
+            // Go `ts.IsPartition()`: a statically pruned scan reads its partition.
+            if reader.physical_table_id == table.id && table.get_partition_info().is_some() {
+                let mut pids =
+                    crate::index_reader::get_partition_ids_after_pruning(is, &table, plan_part_info, ctx)?;
+                if pids.is_empty() {
+                    return Ok(Box::new(crate::table_dual::TableDualExec::new(reader.meta, 0)));
+                }
+                // Sort the partition is necessary to make the final
+                // multiple partition key ranges ordered.
+                pids.sort_unstable();
+                reader.partitions = Some(pids);
+            }
+        }
+        Ok(Box::new(reader))
     }
 
-    /// Go `buildNoRangeTableReader` and `buildTableReader`'s partition
-    /// pruning: the reader, or `None` when no partition survives.
+    /// Go `buildNoRangeTableReader`: the reader before its caller prunes
+    /// partitions.
     ///
     /// # Errors
-    /// As [`Self::build`].
-    pub(crate) fn build_no_range(
+    /// A reader without its scans, or a store without a client.
+    pub(crate) fn build_no_range_table_reader(
         meta: ExecutorMeta,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
         v: &PhysicalTableReader,
-    ) -> Result<Option<Self>, ExecError> {
+    ) -> Result<Self, ExecError> {
         let table_plan = v
             .table_plan
             .as_ref()
             .ok_or_else(|| ExecError::Internal("the table reader has no plan".into()))?;
-        let mut reader = Self::over_plan_with_memo(
+        Self::over_plan_with_memo(
             meta,
             ctx,
             is,
@@ -465,44 +474,7 @@ impl TableReaderExecutor {
             v.read_req_type == ReadReqType::BatchCop,
             None,
             ReaderPlanMemo::of(v),
-        )?;
-        // The scan's table: its ID and partition info, read in place (its
-        // metadata is not copied, nor locked while partitions are pruned).
-        let (table_id, partition_info) = {
-            let table = reader.scanned_table_info()?;
-            let table = table.read();
-            (table.id, table.get_partition_info())
-        };
-        // Go `ts.IsPartition()`: a statically pruned scan reads its partition.
-        let is_partition = reader.physical_table_id != table_id;
-        if !ctx.static_partition_prune() && !is_partition {
-            if let Some(pi) = partition_info {
-                let info = v.plan_part_info.as_ref().ok_or_else(|| {
-                    ExecError::Internal("a partitioned table reader has no partition info".into())
-                })?;
-                let partition_names: Vec<String> =
-                    info.partition_names.iter().map(|name| name.original.to_string()).collect();
-                let idx_arr = crate::driver::planner_bridge::partition_pruning(
-                    is,
-                    table_id,
-                    &info.pruning_conds,
-                    &partition_names,
-                    &info.columns,
-                    ctx,
-                )
-                .map_err(|error| ExecError::Internal(error.to_string().into()))?;
-                if idx_arr.is_empty() {
-                    return Ok(None);
-                }
-                let definitions = pi.read().definitions.snapshot();
-                // Sort the partition is necessary to make the final
-                // multiple partition key ranges ordered.
-                let mut pids: Vec<i64> = idx_arr.iter().map(|&idx| definitions[idx].id).collect();
-                pids.sort_unstable();
-                reader.partitions = Some(pids);
-            }
-        }
-        Ok(Some(reader))
+        )
     }
 
     /// The scan's table metadata (shared, not copied).
@@ -595,7 +567,7 @@ impl TableReaderExecutor {
             physical_table_id: ts.physical_table_id,
             is_common_handle,
             ranges: ts.ranges.clone(),
-            range_rebuild: crate::driver::physical_builder::correlated_table_range_rebuilder(ts, ctx),
+            range_rebuild: crate::builder::correlated_table_range_rebuilder(ts, ctx),
             partitions: None,
             keep_order: ts.keep_order,
             desc: ts.desc,
@@ -1007,17 +979,11 @@ fn update_executor_table_id(dag: &mut tipb::DagRequest, pids: &[i64]) -> Result<
         .map_err(|error| ExecError::Internal(error.into()))
 }
 
-/// Go `e.plans[0].ID()`, whose cop counts the reader's index usage report
-/// reads.
-impl tidb_executor_internal_exec::table_access::TableAccess for TableReaderExecutor {
+impl Executor for TableReaderExecutor {
+    /// Go `e.plans[0].ID()`, whose cop counts the reader's index usage report
+    /// reads.
     fn index_usage_plan_id(&self) -> Option<i64> {
         self.plan_ids.first().map(|&plan_id| plan_id as i64)
-    }
-}
-
-impl Executor for TableReaderExecutor {
-    fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
-        Some(self)
     }
 
     /// Go `TableReaderExecutor.Detach`: its context becomes static; it has no child.

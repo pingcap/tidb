@@ -220,21 +220,32 @@ pub trait QuerySession {
     /// chunks from its allocator (`writeChunks`' `rs.NewChunk(alloc)`).
     fn attach_client_conn_writer(&mut self) {}
 
-    /// Splits one COM_QUERY text into the statements the connection runs in
-    /// order — Go `handleQuery` parses the whole text and loops the result
-    /// (`conn.go:1861`). More than one statement is admitted by the client's
-    /// `CLIENT_MULTI_STATEMENTS` bit, else by the session's
-    /// `@@tidb_multi_statement_mode`. Sessions without a parser keep the
-    /// default: the text is one statement, exactly as before.
-    fn split_statements(
-        &mut self,
-        sql: &str,
-        _client_multi_statements: bool,
-    ) -> Result<Vec<String>, MysqlError> {
-        Ok(vec![sql.to_owned()])
+    /// Go `QueryCtx.Parse` of one COM_QUERY text: its statements, each with
+    /// its source text. A parse error is in the warning buffer. A session
+    /// without a parser of its own holds one statement in every text.
+    fn parse<'a>(&mut self, sql: &'a str) -> Result<Vec<(Cow<'a, str>, Stmt)>, MysqlError> {
+        Ok(vec![(Cow::Borrowed(sql), self.parse_statement(sql)?)])
     }
 
-    /// Go `SessionVars.InMultiStmts` after [`Self::split_statements`]: the
+    /// Go `handleQuery`'s check of a text of several statements: admitted by
+    /// the client's `CLIENT_MULTI_STATEMENTS` bit, else by the session's
+    /// `@@tidb_multi_statement_mode`.
+    fn check_multi_statement_mode(&mut self, _client_multi_statements: bool) -> Result<(), MysqlError> {
+        Ok(())
+    }
+
+    /// Starts the next statement of [`Self::parse`]'s text, before it
+    /// executes (Go `ExecuteStmt`'s `ResetContextOfStmt`).
+    fn begin_parsed_statement(&mut self, _sql: &str, _stmt: &Stmt) -> Result<(), MysqlError> {
+        Ok(())
+    }
+
+    /// Go `StmtCtx.TaskID`: another one once a statement has begun.
+    fn stmt_ctx_task_id(&self) -> u64 {
+        0
+    }
+
+    /// Go `SessionVars.InMultiStmts` after [`Self::parse`]: the
     /// COM_QUERY text holds more than one statement.
     fn in_multi_stmts(&self) -> bool {
         false
@@ -242,7 +253,7 @@ pub trait QuerySession {
 
     /// Go `clientConn.prefetchPointPlanKeys` for a multi-statement query's
     /// statements, before the first runs.
-    fn prefetch_point_plan_keys(&mut self, _statements: &[String], _sql: &str) -> Result<(), MysqlError> {
+    fn prefetch_point_plan_keys(&mut self, _statements: &[(Cow<'_, str>, Stmt)], _sql: &str) -> Result<(), MysqlError> {
         Ok(())
     }
 
@@ -438,20 +449,6 @@ pub trait QuerySession {
     /// before they reach expression or storage semantics.
     fn input_charset(&self) -> Cow<'_, str> {
         Cow::Borrowed("utf8mb4")
-    }
-
-    /// Selects this session's current schema (Go `clientConn.useDB`).
-    ///
-    /// The handshake's initial database and `COM_INIT_DB` are the same
-    /// operation in Go, and they are the same operation here. Sessions that
-    /// have no schema concept fail closed rather than accept a name they will
-    /// then ignore: a connection that reports success and silently resolves
-    /// nothing is worse than one that refuses.
-    fn select_database(&mut self, name: &str) -> Result<(), MysqlError> {
-        Err(tidb_terror::MysqlError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[name.into()]),
-            ))
     }
 
     /// Selects NO schema, the state Go leaves a connection in whose handshake

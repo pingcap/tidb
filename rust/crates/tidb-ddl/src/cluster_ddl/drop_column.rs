@@ -18,62 +18,49 @@
 //! indexes that go with it to the delete range. A rolling-back ADD COLUMN
 //! runs the same steps from delete-only.
 
-use super::add_index::{action_step, partition_ids, update_version_and_table_info, AddIndexSubmission};
+use super::add_index::{action_step, partition_ids};
+use super::table::{job_args, update_version_and_table_info, update_version_and_table_info_with_check};
+use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
+use crate::executor::ExecutorStore;
+use tidb_model::Ident;
 
-/// Go `executor.DropColumn` with the prepared column/index definition.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn drop_column_by_name<S: MetaSnapshot>(
-    _snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    if_exists: &bool,
-    column: &String,
-    allow_remove_auto_inc: &bool,
-    job_context: &dyn DdlSessionContext,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let (schema_id, stored) = locate_table(&catalog, schema, table)?;
-    tidb_failpoint::inject_call_ref::<crate::cluster_ddl::AfterGetSchemaAndTableByIdent>(
-        "github.com/pingcap/tidb/pkg/ddl/afterGetSchemaAndTableByIdent",
-        |f| f(job_context),
-    );
-    let stored = stored.read();
-    if !check_is_droppable_column(
-        &catalog,
-        schema,
-        &stored,
-        column,
-        *if_exists,
-        *allow_remove_auto_inc,
-    )? {
-        // Go `checkIsDroppableColumn`: IF EXISTS appends the 1091 note.
-        return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-            detail: format!("column `{column}` does not exist on `{schema}`.`{table}`"),
-            warnings: vec![crate::real_tikv_ddl::ddl_note(
-                tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY.gen_with_stack_by_args(&[column.into()]),
-            )],
-        }));
-    }
-    check_visible_column_cnt(&stored, 0, 1)?;
-    let mut job = table_job(job_context, ActionType::ACTION_DROP_COLUMN, schema_id, schema, &stored);
-    job.schema_state = SchemaState::PUBLIC;
-    let args = GoShared::new(tidb_model::TableColumnArgs {
-        col: Some(GoShared::new(tidb_model::ColumnInfo {
-            name: CiString::new(column.clone()),
-            ..tidb_model::ColumnInfo::default()
-        })),
-        ignore_existence_err: *if_exists,
-        ..tidb_model::TableColumnArgs::default()
-    });
-    Ok(Some(AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.DropColumn`.
+    pub(super) fn drop_column(&mut self, ident: &Ident, if_exists: bool, column: &str) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        tidb_failpoint::inject_call_ref::<AfterGetSchemaAndTableByIdent>(
+            "github.com/pingcap/tidb/pkg/ddl/afterGetSchemaAndTableByIdent",
+            |f| f(self.context),
+        );
+        let mut job = {
+            let stored = table.read();
+            if !check_is_droppable_column(
+                &*self.info_schema()?,
+                ident.schema.original(),
+                &stored,
+                column,
+                if_exists,
+                self.context,
+            )? {
+                return Ok(());
+            }
+            check_visible_column_cnt(&stored, 0, 1)?;
+            self.table_job(ActionType::ACTION_DROP_COLUMN, &schema, &stored)
+        };
+        job.schema_state = SchemaState::PUBLIC;
+        self.do_ddl_job2(
             job,
-            args: JobArgsValue::TableColumn(Some(args)),
-            id_allocated: true,
-        }),
-        Vec::new(),
-    )))
+            JobArgsValue::TableColumn(Some(GoShared::new(tidb_model::TableColumnArgs {
+                col: Some(GoShared::new(tidb_model::ColumnInfo {
+                    name: CiString::new(column),
+                    ..tidb_model::ColumnInfo::default()
+                })),
+                ignore_existence_err: if_exists,
+                ..tidb_model::TableColumnArgs::default()
+            }))),
+        )
+    }
 }
 
 /// What Go `checkDropColumn` found.
@@ -122,15 +109,8 @@ fn check_drop_column_in_owner(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<Result<DropColumnTarget, (bool, DdlPlanError)>, DdlPlanError> {
-    let stored = checked_job_table(txn, active, true)?.read().clone();
-    let args = tidb_model::get_table_column_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("DROP COLUMN job has nil args".to_owned()),
-            )
-        })?;
+    let stored = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
+    let args = job_args(active, tidb_model::get_table_column_args)?;
     let (name, if_exists) = {
         let args = args.read();
         (args.col_name(), args.ignore_existence_err)
@@ -194,7 +174,6 @@ pub(super) fn on_drop_column(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let DropColumnTarget {
         mut info,
@@ -218,14 +197,12 @@ pub(super) fn on_drop_column(
         }
         Err((false, error)) => return Err(error),
     };
-    let database_id = active.job.schema_id;
     let original_state = column.read().state;
     // Go: a multi-schema sub-job stops at its revertible point first.
     if !active.job.is_rollingback() && active.job.is_revertible_sub_job() {
         active.job.mark_non_revertible();
         active.job.schema_state = original_state;
-        check_table_info_or_cancel(active, &mut info)?;
-        let write = update_version_and_table_info(txn, active, database_id, &mut info, false, start_ts)?;
+        let write = update_version_and_table_info_with_check(txn, active, &mut info, &mut [], false)?;
         return Ok(action_step(write));
     }
     let move_to_back = |info: &mut TableInfo| {
@@ -279,23 +256,13 @@ pub(super) fn on_drop_column(
             return Err(DdlPlanError::from(
                 tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[
                     FormatArg::from("table"),
-                    FormatArg::new(
-                        info.state.to_string(),
-                        info.state.0.to_string(),
-                        "model.SchemaState",
-                    ),
+                    schema_state_arg(info.state),
                 ]),
             ))
         }
     }
     let new_state = column.read().state;
-    let write = update_version_and_table_info(txn,
-        active,
-        database_id,
-        &mut info,
-        original_state != new_state,
-        start_ts,
-    )?;
+    let write = update_version_and_table_info(txn, active, &mut info, original_state != new_state)?;
     if finished && !active.job.is_rollingback() {
         // Go `onDropColumn`'s `dropMaskingPoliciesOnColumn`.
         super::masking_policy::drop_masking_policies_on_column(txn, info.id, column.read().id)?;
@@ -345,7 +312,7 @@ pub(super) fn rollingback_drop_column(
                 return Err(DdlPlanError::from(
                     tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                         FormatArg::from("index"),
-                        FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                        schema_state_arg(state),
                     ]),
                 ))
             }

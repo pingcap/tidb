@@ -99,9 +99,6 @@ pub struct SourceTable {
     pub physical_table_id: i64,
     /// Go `PartitionDefIdx`.
     pub partition_def_idx: Option<usize>,
-    /// Go `PartitionExpr.Expr` is a single column reference. Batch point-get
-    /// eligibility on partitioned tables uses this same fast-plan condition.
-    pub partition_expression_is_column: bool,
     /// Go `TableInfo.Columns`, in offset order: the table's own column
     /// list, shared (Go `tbl.Cols()` hands out the table's pointers), so a
     /// planner image rebuilt per schema version copies no column.
@@ -154,21 +151,6 @@ impl SourceTable {
                 }));
             }
         });
-    }
-
-    /// Go `TryFastPlan`'s global-index guard: the partition info has
-    /// `AddingDefinitions`, `NewPartitionIDs` or `DroppingDefinitions`.
-    #[must_use]
-    pub fn partition_is_reorganizing(&self) -> bool {
-        self.table_info
-            .as_ref()
-            .and_then(|info| info.read().get_partition_info())
-            .is_some_and(|partition| {
-                let partition = partition.read();
-                !partition.adding_definitions.is_empty()
-                    || !partition.new_partition_ids.is_empty()
-                    || !partition.dropping_definitions.is_empty()
-            })
     }
 
     /// Go `buildDataSource`'s handle columns, as offsets: the `PKIsHandle`

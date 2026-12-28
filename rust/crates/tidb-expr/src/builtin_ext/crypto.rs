@@ -36,6 +36,7 @@ use flate2::{Decompress, FlushDecompress, Status};
 use md5::{Digest as Md5Digest, Md5};
 use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512};
+use tidb_encrypt::AES_BLOCK_SIZE;
 use tidb_goruntime::go_hex;
 
 use crate::{BlockEncryptionMode, Columns, Datum, EvalError};
@@ -288,7 +289,6 @@ pub(crate) fn uncompressed_length_bytes(payload: &[u8], ctx: &dyn Columns) -> i6
     0
 }
 
-const AES_BLOCK_SIZE: usize = 16;
 
 /// Go `builtinAesEncryptSig.evalString` / `builtinAesDecryptSig.evalString`:
 /// a mode without an IV never evaluates a third argument and warns that it

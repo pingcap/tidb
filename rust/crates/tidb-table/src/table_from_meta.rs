@@ -31,8 +31,6 @@ use tidb_model::{GoAnyView, GoShared, SchemaState, TableInfo};
 use tidb_expr::EvalErrorSql;
 use tidb_terror::MysqlError;
 
-/// Go `mysql.PriKeyFlag`: what marks the column `PKIsHandle` points at.
-const PRI_KEY_FLAG: u32 = 1 << 1;
 
 /// Where a loaded table's auto-increment counter comes from.
 ///
@@ -368,7 +366,7 @@ fn load_plain_columns(table: &TableInfo) -> Option<PlainColumns> {
         }
         if pk_handle.is_none()
             && table.pk_is_handle
-            && column.field_type.flags() & PRI_KEY_FLAG != 0
+            && column.field_type.flags() & FieldTypeFlags::PRI_KEY != 0
         {
             pk_handle = Some((offset, column.id));
         }
@@ -435,6 +433,193 @@ pub fn table_from_owned_meta(
     table_from_meta_impl(&info, auto, Some(&table))
 }
 
+/// What an expression over `columns` binds its names to.
+fn names_and_types(columns: &[GoShared<tidb_model::ColumnInfo>]) -> (Vec<String>, Vec<tidb_datatype::FieldType>) {
+    columns
+        .iter()
+        .map(|column| {
+            let column = column.read();
+            (column.name.original().to_owned(), column.field_type.clone())
+        })
+        .unzip()
+}
+
+/// Go `TableFromMeta`'s loop over `TableInfo.Columns`: every column in its
+/// order, one a DDL is adding, dropping or changing included.
+///
+/// # Errors
+///
+/// A column in `StateNone`, or one whose default or generation expression does
+/// not build.
+fn load_columns(table: &TableInfo, columns: &[GoShared<tidb_model::ColumnInfo>]) -> Result<TableCommon, MysqlError> {
+    // A generated column, public or not, resolves names in the whole table.
+    let generated_schema = table.columns.iter_deref().any(|column| column.read().is_generated()).then(|| names_and_types(columns));
+    let mut kv_columns = Vec::with_capacity(table.columns.len());
+    for (i, shared) in table.columns.iter_deref().enumerate() {
+        let column = shared.read();
+        if column.state == SchemaState::NONE {
+            return Err(MysqlError::from_terror(
+                &crate::table_errors::ERR_COLUMN_STATE_CANT_NONE
+                    .gen_with_stack_by_args(&[column.name.original().into()]),
+            ));
+        }
+        if column.offset != i as i64 {
+            tidb_logutil::bg_logger().error(
+                "wrong table schema",
+                &[
+                    tidb_log::Field::string("table", table.name.original()),
+                    tidb_log::Field::string("column", column.name.original()),
+                    tidb_log::Field::new("index", tidb_log::Value::I64(i as i64)),
+                    tidb_log::Field::new("offset", tidb_log::Value::I64(column.offset)),
+                    tidb_log::Field::new("columnNumber", tidb_log::Value::I64(table.columns.len() as i64)),
+                ],
+            );
+        }
+        kv_columns.push(load_column(table, &shared, &column, columns, generated_schema.as_ref())?);
+    }
+    let mut loaded = TableCommon::loaded(table.clone(), kv_columns);
+    loaded.set_all_columns_public(!loaded.has_nonpublic_columns());
+    // A public column a MODIFY COLUMN is checking carries its changing type.
+    let changing: Vec<_> = loaded
+        .columns()
+        .iter()
+        .enumerate()
+        .filter_map(|(offset, column)| {
+            column.read().changing_field_type.as_ref().map(|changing| (offset, changing.read().clone()))
+        })
+        .collect();
+    for (offset, changing) in changing {
+        loaded.set_changing_field_type(offset, changing);
+    }
+    Ok(loaded)
+}
+
+/// One stored column as the table's, sharing the `ColumnInfo` pointer
+/// `TableInfo.Columns` holds, as Go's `table.Column` embeds it, with its
+/// default and generation expression built.
+fn load_column(
+    table: &TableInfo,
+    shared: &GoShared<tidb_model::ColumnInfo>,
+    column: &tidb_model::ColumnInfo,
+    columns: &[GoShared<tidb_model::ColumnInfo>],
+    generated_schema: Option<&(Vec<String>, Vec<tidb_datatype::FieldType>)>,
+) -> Result<crate::column::Column, MysqlError> {
+    let name = column.name.original();
+    let default_value = column_default_from_meta(table.name.original(), column)?;
+    let origin_default_value = column.get_origin_default_value();
+    let origin_default = (!origin_default_value.is_nil()).then(|| {
+        crate::origin_default::origin_default(column, table.name.original())
+            .unwrap_or_else(|_| crate::origin_default::stored_default(&origin_default_value))
+    });
+    let generated = match generated_schema.filter(|_| column.is_generated()) {
+        None => None,
+        Some((names, types)) => {
+            let expression = tidb_model::generated_expr::parse_expression(&column.generated_expr_string)
+                .map_err(|error| format!("its generated column {name} cannot be parsed: {}", error.message))?;
+            let mut generated = crate::generated_column::build_generated_expr(
+                &expression,
+                column.generated_stored,
+                names,
+                types,
+                tidb_datatype::SessionTimeZone::utc_ref(),
+                // Go resolves names alone here: a default that fails does so
+                // in the statement that reads the column.
+                &|offset, zone| {
+                    Ok(default_value_from_meta(table.name.original(), &columns[offset].read(), zone)
+                        .unwrap_or(tidb_datatype::Datum::Null))
+                },
+            )
+            .map_err(|error| generated_column_error(table.name.original(), name, error))?;
+            // SHOW and information_schema print `GeneratedExprString` itself.
+            generated.expr_text.clone_from(&column.generated_expr_string);
+            Some(generated)
+        }
+    };
+    Ok(crate::column::Column { info: shared.clone(), generated, default_value, origin_default })
+}
+
+/// The AUTO_RANDOM column's layout and its counter.
+fn install_auto_random(kv_table: &mut TableCommon, table: &TableInfo, auto: &AutoIdSource<'_>) {
+    if !table.contains_auto_random_bits() {
+        return;
+    }
+    let offset = if table.pk_is_handle {
+        kv_table.pk_handle_offset().expect("an AUTO_RANDOM PKIsHandle table has a handle column")
+    } else {
+        *kv_table.common_handle_offsets().first().expect("an AUTO_RANDOM common handle has a first column")
+    };
+    kv_table.set_auto_random(crate::tables::AutoRandomSpec {
+        offset,
+        shard_bits: table.auto_random_bits,
+        range_bits: if table.auto_random_range_bits == 0 { 64 } else { table.auto_random_range_bits },
+        unsigned: table.is_auto_random_bit_col_unsigned(),
+    });
+    kv_table.set_auto_random_id(auto.random_allocator_for(table));
+}
+
+/// Go `initTableIndices`: every index of the `TableInfo`, one a DDL is adding
+/// or dropping included, which DML maintains by its state though no reader
+/// sees it.
+///
+/// A clustered PRIMARY KEY is the record handle. Go keeps it in the list and
+/// its write path skips it; here it is flagged, so that the planner still
+/// reads its statistics.
+///
+/// # Errors
+///
+/// An index in `StateNone`, one over a column the table does not have, or a
+/// partial index whose condition does not build.
+fn init_table_indices(kv_table: &mut TableCommon, table: &TableInfo) -> Result<(), MysqlError> {
+    for shared in table.indices.iter_deref() {
+        let index = shared.read();
+        if index.state == SchemaState::NONE {
+            return Err(MysqlError::from_terror(
+                &crate::table_errors::ERR_INDEX_STATE_CANT_NONE
+                    .gen_with_stack_by_args(&[index.name.original().into()]),
+            ));
+        }
+        // Go `IndexColumn.UseChangingType`: the parts cast to their column's
+        // changing type.
+        kv_table.set_changing_index_parts(
+            index.id,
+            index
+                .columns
+                .iter_deref()
+                .enumerate()
+                .filter(|(_, part)| part.read().use_changing_type)
+                .map(|(position, _)| position)
+                .collect(),
+        );
+        let clustered_primary = table.has_clustered_index() && index.primary;
+        let public = index.state == SchemaState::PUBLIC;
+        if clustered_primary && !public {
+            continue;
+        }
+        let new_index = kv_index(&shared, kv_table.deletable_columns())?;
+        if public {
+            kv_table.add_index(new_index, clustered_primary);
+        } else {
+            kv_table.add_nonpublic_index(new_index);
+        }
+        // Go `initPartialCondition`.
+        if index.has_condition() {
+            let condition = index.condition_expr().map_err(|error| {
+                format!("its partial index {} has an unparsable condition: {}", index.name, error.message)
+            })?;
+            kv_table
+                .add_partial_index_condition(
+                    index.id,
+                    index.name.original(),
+                    &condition,
+                    tidb_datatype::SessionTimeZone::utc_ref(),
+                    b'\\',
+                )
+                .map_err(crate::tables::KvTableError::into_mysql_error)?;
+        }
+    }
+    Ok(())
+}
+
 fn table_from_meta_impl(
     table: &TableInfo,
     auto: &AutoIdSource<'_>,
@@ -487,7 +672,7 @@ fn table_from_meta_impl(
         None => table.cols().iter_deref().collect(),
     };
     // A partitioned table is loadable when its partitioning is one this node
-    // can rebuild from METADATA. `partition_spec_from_metadata` reads Go's
+    // can rebuild from METADATA. `new_partition_expr` reads Go's
     // stored `PartitionInfo` -- the restored expression text, the columns,
     // and the definitions with their physical ids -- and returns the same
     // `PartitionExpr` a `CREATE TABLE` here would have built, so the read
@@ -508,149 +693,10 @@ fn table_from_meta_impl(
         }
         _ => None,
     };
-    // Go TableFromMeta rebuilds generated expressions against the complete
-    // stored schema. The wide loader does not use the bounded reader's
-    // admission rules, so it must retain this metadata itself.
-    //
-    // Go builds every generated column of `tblInfo.Columns`, public or not,
-    // so the schema is needed when ANY stored column is generated: a version
-    // an `ADD COLUMN ... AS (...)` or a generated column's `DROP COLUMN`
-    // publishes mid-job holds a non-public generated column (built by the
-    // non-public loop below) while no public column is generated.
-    let generated_schema = (plain_columns.is_none()
-        && table
-            .columns
-            .iter_deref()
-            .any(|column| column.read().is_generated()))
-        .then(|| {
-            let names: Vec<String> = columns
-                .iter()
-                .map(|column| column.read().name.original().to_owned())
-                .collect();
-            let types: Vec<_> = columns
-                .iter()
-                .map(|column| column.read().field_type.clone())
-                .collect();
-            (names, types)
-        });
-    // The row layout is keyed by column id, so a column's *offset* is only a
-    // position in the tuple the driver builds; both must come from the same
-    // public-column list, which is why the offsets below are indexes into it.
-    //
-    // A DEFAULT is stored on the cluster's `ColumnInfo` as a Go `any`, and the
-    // driver's INSERT path reads it off `crate::column::Column` instead -- one fact in two
-    // places. Dropping the second copy is NOT the safe side of that: a
-    // nullable column whose DEFAULT this loader forgets stores NULL where
-    // TiDB stores the default, silently, with no error to see. So the value
-    // is materialised HERE, in the one call that builds the `crate::column::Column`, by
-    // the same `system_row_write` rule the system-row writer uses; a default
-    // that cannot be carried across verbatim (an expression, or
-    // `CURRENT_TIMESTAMP`, whose instant is per-INSERT and not per-load)
-    // refuses the whole table by name.
-    // One `crate::column::Column` per stored column, public or not (the write path
-    // carries the non-public ones).
-    // Each column shares the `ColumnInfo` pointer `TableInfo.Columns` holds,
-    // as Go's `table.Column` embeds it.
-    let build_column = |shared: &tidb_model::GoShared<tidb_model::ColumnInfo>,
-                        column: &tidb_model::ColumnInfo|
-     -> Result<crate::column::Column, MysqlError> {
-        let name = column.name.original();
-        let default_value = column_default_from_meta(table.name.original(), column)?;
-        let origin_default_value = column.get_origin_default_value();
-        let origin_default = if origin_default_value.is_nil() {
-            None
-        } else {
-            Some(
-                crate::origin_default::origin_default(column, table.name.original())
-                    .unwrap_or_else(|_| crate::origin_default::stored_default(&origin_default_value)),
-            )
-        };
-        let generated = if column.is_generated() {
-            let expression =
-                tidb_model::generated_expr::parse_expression(&column.generated_expr_string)
-                    .map_err(|error| {
-                        format!(
-                            "its generated column {name} cannot be parsed: {}",
-                            error.message
-                        )
-                    })?;
-            let (names, types) = generated_schema
-                .as_ref()
-                .expect("generated schema collected");
-            let mut generated = crate::generated_column::build_generated_expr(
-                &expression,
-                column.generated_stored,
-                names,
-                types,
-                tidb_datatype::SessionTimeZone::utc_ref(),
-                // Go resolves names alone here: a default that fails does so
-                // in the statement that reads the column.
-                &|offset, zone| {
-                    Ok(default_value_from_meta(table.name.original(), &columns[offset].read(), zone)
-                        .unwrap_or(tidb_datatype::Datum::Null))
-                },
-            )
-            .map_err(|error| generated_column_error(table.name.original(), name, error))?;
-            // SHOW and information_schema print `GeneratedExprString` itself.
-            generated.expr_text.clone_from(&column.generated_expr_string);
-            Some(generated)
-        } else {
-            None
-        };
-        Ok(crate::column::Column {
-            info: shared.clone(),
-            generated,
-            default_value,
-            origin_default,
-        })
-    };
-    // Go `TableFromMeta` keeps every column of `TableInfo.Columns` in its
-    // order, one a DDL is adding, dropping or changing included; a column in
-    // `StateNone` refuses the table.
     let plain_auto_increment = plain_columns.as_ref().map(|plain| plain.auto_increment_offset);
-    let mut kv_table = if let Some(plain) = plain_columns {
-        TableCommon::loaded_public_columns(table.clone(), plain.columns, plain.pk_handle_offset)
-    } else {
-        let mut kv_columns = Vec::with_capacity(table.columns.len());
-        for (i, shared) in table.columns.iter_deref().enumerate() {
-            let column = shared.read();
-            if column.state == SchemaState::NONE {
-                return Err(MysqlError::from_terror(
-                    &crate::table_errors::ERR_COLUMN_STATE_CANT_NONE
-                        .gen_with_stack_by_args(&[column.name.original().into()]),
-                ));
-            }
-            if column.offset != i as i64 {
-                tracing::error!(
-                    table = table.name.original(),
-                    column = column.name.original(),
-                    index = i,
-                    offset = column.offset,
-                    column_number = table.columns.len(),
-                    "wrong table schema"
-                );
-            }
-            kv_columns.push(build_column(&shared, &column)?);
-        }
-        let mut loaded = TableCommon::loaded(table.clone(), kv_columns);
-        loaded.set_all_columns_public(!loaded.has_nonpublic_columns());
-        // A public column a MODIFY COLUMN is checking carries its changing type.
-        let changing: Vec<_> = loaded
-            .columns()
-            .iter()
-            .enumerate()
-            .filter_map(|(offset, column)| {
-                column
-                    .read()
-                    .changing_field_type
-                    .as_ref()
-                    .map(|changing| (offset, changing.read().clone()))
-            })
-            .collect();
-        for (offset, changing) in changing {
-            loaded.set_changing_field_type(offset, changing);
-        }
-        loaded
+    let mut kv_table = match plain_columns {
+        Some(plain) => TableCommon::loaded_public_columns(table.clone(), plain.columns, plain.pk_handle_offset),
+        None => load_columns(table, &columns)?,
     };
     kv_table.set_name(table.name.original());
     // Go `LoadCheckConstraint` -> [`remove_invalid_check_constraints_info`],
@@ -685,7 +731,7 @@ fn table_from_meta_impl(
     if table.pk_is_handle && plain_auto_increment.is_none() {
         columns
             .iter()
-            .position(|column| column.read().field_type.flags() & PRI_KEY_FLAG != 0)
+            .position(|column| column.read().field_type.flags() & FieldTypeFlags::PRI_KEY != 0)
             .ok_or_else(|| {
                 "it is marked PKIsHandle but has no public primary key column".to_owned()
             })?;
@@ -714,134 +760,8 @@ fn table_from_meta_impl(
                 (partition.new_table_id, created)
             }),
     );
-    if table.contains_auto_random_bits() {
-        let offset = if table.pk_is_handle {
-            kv_table
-                .pk_handle_offset()
-                .expect("an AUTO_RANDOM PKIsHandle table has a handle column")
-        } else {
-            *kv_table
-                .common_handle_offsets()
-                .first()
-                .expect("an AUTO_RANDOM common handle has a first column")
-        };
-        kv_table.set_auto_random(crate::tables::AutoRandomSpec {
-            offset,
-            shard_bits: table.auto_random_bits,
-            range_bits: if table.auto_random_range_bits == 0 {
-                64
-            } else {
-                table.auto_random_range_bits
-            },
-            unsigned: table.is_auto_random_bit_col_unsigned(),
-        });
-        kv_table.set_auto_random_id(auto.random_allocator_for(table));
-    }
-    for shared in table.indices.iter_deref() {
-        let index = shared.read();
-        // Go `IndexColumn.UseChangingType`: the parts cast to their column's
-        // changing type.
-        kv_table.set_changing_index_parts(
-            index.id,
-            index
-                .columns
-                .iter_deref()
-                .enumerate()
-                .filter(|(_, part)| part.read().use_changing_type)
-                .map(|(position, _)| position)
-                .collect(),
-        );
-        // Go `TableFromMeta` keeps every index that is not `StateNone`
-        // (`tables.go`): one a DDL is still adding or dropping is maintained
-        // by DML according to its state, though no reader sees it. Skipping
-        // it left a Go owner's ADD INDEX without this node's writes.
-        if index.state == SchemaState::NONE {
-            continue;
-        }
-        if index.state != SchemaState::PUBLIC {
-            let clustered_primary = (table.pk_is_handle || table.is_common_handle) && index.primary;
-            if clustered_primary {
-                continue;
-            }
-            // A key part may address a column a DDL is adding or changing.
-            let Ok(nonpublic) = kv_index(&shared, kv_table.deletable_columns()) else {
-                continue;
-            };
-            kv_table.add_nonpublic_index(nonpublic);
-            if index.has_condition() {
-                let condition = index.condition_expr().map_err(|error| {
-                    format!(
-                        "its partial index {} has an unparsable condition: {}",
-                        index.name, error.message
-                    )
-                })?;
-                kv_table
-                    .add_partial_index_condition(
-                        index.id,
-                        index.name.original(),
-                        &condition,
-                        tidb_datatype::SessionTimeZone::utc_ref(),
-                        b'\\',
-                    )
-                    .map_err(crate::tables::KvTableError::into_mysql_error)?;
-            }
-            continue;
-        }
-        // A clustered PRIMARY is the record handle, not a secondary `_i`
-        // entry.  Go keeps the IndexInfo in its catalog so SHOW/metadata and
-        // the planner can see the key, but its write path never maintains a
-        // second index for it.  The entry is therefore loaded FLAGGED: the
-        // write path skips a `clustered_primary` index (writing one beside the
-        // clustered record corrupted tables shared with a Go TiDB node),
-        // while multi-column join NDV estimation still reads its stats.
-        let clustered_primary = (table.pk_is_handle || table.is_common_handle) && index.primary;
-        kv_table.add_index(kv_index(&shared, kv_table.deletable_columns())?, clustered_primary);
-        // Go `IndexInfo.ConditionExprString`: a partial index's predicate,
-        // built as `TableFromMeta` builds it, in the default context.
-        if index.has_condition() {
-            let condition = index.condition_expr().map_err(|error| {
-                format!(
-                    "its partial index {} has an unparsable condition: {}",
-                    index.name, error.message
-                )
-            })?;
-            kv_table
-                .add_partial_index_condition(
-                    index.id,
-                    index.name.original(),
-                    &condition,
-                    tidb_datatype::SessionTimeZone::utc_ref(),
-                    b'\\',
-                )
-                .map_err(crate::tables::KvTableError::into_mysql_error)?;
-        }
-        // Go `model.IndexInfo.MVIndex`: DDL set the flag when exactly one key
-        // part is an ARRAY-typed hidden column, and that column's
-        // `Dependences` names the source it indexes
-        // (`buildHiddenColumnInfoWithCheck`, `pkg/ddl/create_table.go`). The
-        // pair is what lets a reader rewrite `(v MEMBER OF (source))` onto
-        // this index's stored element keys; anything else about the shape is
-        // recorded as absent rather than guessed.
-        let array_part = index.columns.iter_deref().find_map(|part| {
-            let part = part.read();
-            let name = part.name.lowercase().to_owned();
-            let position = columns
-                .iter()
-                .position(|column| column.read().name.lowercase() == name.as_str())?;
-            let column = columns[position].read();
-            let dependences = column.field_type.is_array().then(|| {
-                let mut names = column.dependences.snapshot();
-                names.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
-                names
-            })?;
-            Some(dependences)
-        });
-        if let Some(dependences) = array_part {
-            if dependences.len() == 1 {
-                kv_table.set_mv_key_part_source(index.id, dependences[0].to_utf8_lossy_go());
-            }
-        }
-    }
+    install_auto_random(&mut kv_table, table, auto);
+    init_table_indices(&mut kv_table, table)?;
     if let Some(spec) = partition_spec {
         kv_table.set_partition(spec);
     }
@@ -850,7 +770,7 @@ fn table_from_meta_impl(
     }
     // Go `TableFromMeta`: a non-partitioned table whose cache status is not
     // DISABLE is a `cachedTable`.
-    if table.partition.is_none()
+    if table.get_partition_info().is_none()
         && table.table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE
     {
         kv_table.new_cached_table(std::sync::Arc::new(crate::tables::cache::CachedTable::new(table.id)));
@@ -967,14 +887,7 @@ pub fn partition_spec_for(
     table_columns: &[GoShared<tidb_model::column::ColumnInfo>],
     partition: &tidb_model::partition::PartitionInfo,
 ) -> Result<crate::partition_routing::PartitionExpr, tidb_terror::MysqlError> {
-    let names: Vec<String> = table_columns
-        .iter()
-        .map(|column| column.read().name.original().to_owned())
-        .collect();
-    let types: Vec<tidb_datatype::FieldType> = table_columns
-        .iter()
-        .map(|column| column.read().field_type.clone())
-        .collect();
+    let (names, types) = names_and_types(table_columns);
     let definitions = partition.definitions.snapshot();
     let columns: Vec<String> = partition
         .columns
@@ -982,7 +895,7 @@ pub fn partition_spec_for(
         .into_iter()
         .map(|column| column.original().to_owned())
         .collect();
-    crate::partition_metadata::partition_spec_from_metadata(
+    crate::partition_metadata::new_partition_expr(
         table_name,
         partition.partition_type,
         &partition.expr,
@@ -1287,7 +1200,7 @@ mod tests {
     fn cloning_a_loaded_table_preserves_unused_allocator_identity() {
         let mut column = ColumnInfo::new(1, "id", FieldType::new(FieldTypeCode::LongLong));
         column.state = SchemaState::PUBLIC;
-        column.field_type.add_flags(PRI_KEY_FLAG);
+        column.field_type.add_flags(FieldTypeFlags::PRI_KEY);
         let meta = GoShared::new(TableInfo {
             id: 7,
             columns: vec![column].into(),
@@ -1303,6 +1216,55 @@ mod tests {
         assert_eq!(table.auto_random_id().alloc(1, 1).unwrap(), 2);
     }
 
+    /// `t(c0 bigint)` with one index over the column.
+    fn one_index_table(state: SchemaState) -> TableInfo {
+        let mut column = ColumnInfo::new(1, "c0", FieldType::new(FieldTypeCode::LongLong));
+        column.state = SchemaState::PUBLIC;
+        let index = tidb_model::IndexInfo {
+            id: 1,
+            name: tidb_ast::CiString::new("idx"),
+            columns: vec![tidb_model::IndexColumn {
+                name: tidb_ast::CiString::new("c0"),
+                offset: 0,
+                length: -1,
+                ..Default::default()
+            }]
+            .into(),
+            state,
+            ..Default::default()
+        };
+        TableInfo {
+            id: 7,
+            columns: vec![column].into(),
+            indices: vec![index].into(),
+            state: SchemaState::PUBLIC,
+            ..TableInfo::default()
+        }
+    }
+
+    /// Go `initTableIndices`: an index in `StateNone` refuses the table, one a
+    /// DDL is adding is kept apart from those a reader sees.
+    #[test]
+    fn an_index_in_state_none_refuses_the_table() {
+        let error = table_from_meta(&one_index_table(SchemaState::NONE), &AutoIdSource::Unavailable).unwrap_err();
+        assert_eq!(error.message, "index idx can't be in none state");
+        let table = table_from_meta(&one_index_table(SchemaState::WRITE_ONLY), &AutoIdSource::Unavailable).unwrap();
+        assert!(table.indexes().is_empty());
+        let table = table_from_meta(&one_index_table(SchemaState::PUBLIC), &AutoIdSource::Unavailable).unwrap();
+        assert_eq!(table.indexes().len(), 1);
+    }
+
+    /// Go asks `GetPartitionInfo`, which is nil for a partitioning that is not
+    /// enabled: such a table is a cached table like any other.
+    #[test]
+    fn a_table_whose_partitioning_is_off_can_be_cached() {
+        let mut meta = one_index_table(SchemaState::PUBLIC);
+        meta.table_cache_status_type = tidb_model::TableCacheStatusType::ENABLE;
+        meta.partition = Some(GoShared::new(tidb_model::partition::PartitionInfo::default()));
+        let table = table_from_meta(&meta, &AutoIdSource::Unavailable).unwrap();
+        assert!(table.cached_table().is_some());
+    }
+
     #[test]
     fn loaded_public_columns_keep_offsets_and_stored_handles() {
         for width in [3, 257] {
@@ -1316,7 +1278,7 @@ mod tests {
                     column.offset = offset as i64;
                     column.state = SchemaState::PUBLIC;
                     if offset == 1 {
-                        column.field_type.add_flags(PRI_KEY_FLAG | FieldTypeFlags::AUTO_INCREMENT);
+                        column.field_type.add_flags(FieldTypeFlags::PRI_KEY | FieldTypeFlags::AUTO_INCREMENT);
                     }
                     column
                 })
@@ -1363,7 +1325,7 @@ mod tests {
     fn owned_metadata_keeps_intermediate_column_layout_and_names() {
         let mut id = ColumnInfo::new(1, "id", FieldType::new(FieldTypeCode::LongLong));
         id.state = SchemaState::PUBLIC;
-        id.field_type.add_flags(PRI_KEY_FLAG);
+        id.field_type.add_flags(FieldTypeFlags::PRI_KEY);
         let mut adding = ColumnInfo::new(2, "adding", FieldType::new(FieldTypeCode::LongLong));
         adding.state = SchemaState::WRITE_ONLY;
         adding.offset = 1;

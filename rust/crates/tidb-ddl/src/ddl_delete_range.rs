@@ -27,6 +27,7 @@ use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_ddl_logutil::ddl_logger;
 use tidb_log::{Field, Value};
 use tidb_logutil::zap_error;
+use tidb_tablecodec::table_key::TEMP_INDEX_PREFIX;
 
 /// Go `batchInsertDeleteRangeSize` (`defaultBatchInsertDeleteRangeSize`,
 /// aa35ae3bb3d): drop schema records its tables in batches of this many.
@@ -41,8 +42,6 @@ const INSERT_DELETE_RANGE_SQL_PREFIX: &str = "INSERT IGNORE INTO mysql.gc_delete
 /// Go `insertDeleteRangeSQLValue`.
 const INSERT_DELETE_RANGE_SQL_VALUE: &str = "(%?, %?, %?, %?, %?)";
 
-/// Go `tablecodec.TempIndexPrefix`.
-const TEMP_INDEX_PREFIX: i64 = 0x7fff_0000_0000_0000;
 
 /// Go `util.DelRangeTask`: one range of keys a job left behind.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -686,19 +685,14 @@ fn load_delete_ranges_from_table(
         LOAD_DELETE_RANGE_SQL,
         &[SqlArg::from(table), SqlArg::Unsigned(safe_point)],
     )?;
-    let int = |datum: &Datum| match datum {
-        Datum::Int(value) => *value,
-        Datum::UInt(value) => *value as i64,
-        _ => 0,
-    };
     let key = |datum: &Datum| {
         tidb_goruntime::go_hex::decode_string(datum.go_bytes()).map_err(tidb_terror::MysqlError::unknown)
     };
     rows.iter()
         .map(|row| {
             Ok(DelRangeTask {
-                job_id: int(&row[0]),
-                element_id: int(&row[1]),
+                job_id: row[0].get_int64(),
+                element_id: row[1].get_int64(),
                 start_key: key(&row[2])?,
                 end_key: key(&row[3])?,
             })

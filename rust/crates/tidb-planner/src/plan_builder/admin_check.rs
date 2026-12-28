@@ -52,7 +52,57 @@ pub struct CheckTable {
     pub check_index: bool,
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+/// Go `tryGetPkHandleCol`.
+fn try_get_pk_handle_col(
+    tbl_info: &TableInfo,
+    all_col_schema: &Schema,
+) -> Option<(GoShared<tidb_model::ColumnInfo>, Column)> {
+    if !tbl_info.pk_is_handle {
+        return None;
+    }
+    let mut columns = tbl_info.columns.iter_deref().zip(&all_col_schema.columns);
+    columns
+        .find(|(info, _)| info.read().field_type.has_flag(FieldTypeFlags::PRI_KEY))
+        .map(|(info, column)| (info, column.clone()))
+}
+
+/// Go `tryGetCommonHandleCols`: the clustered primary key's column infos and
+/// columns.
+#[allow(clippy::type_complexity)]
+fn try_get_common_handle_cols(
+    tbl_info: &TableInfo,
+    all_col_schema: &Schema,
+) -> Result<Option<(Vec<GoShared<tidb_model::ColumnInfo>>, Vec<Column>)>, PlanError> {
+    if !tbl_info.is_common_handle {
+        return Ok(None);
+    }
+    let pk = tidb_table::tables::scan_from_infos::find_primary_index(tbl_info)
+        .ok_or_else(|| PlanError::internal("a clustered table has a primary key"))?;
+    let infos: Vec<_> = tbl_info.columns.iter_deref().collect();
+    let cols = tidb_planner_util::column::index_info_2_full_cols(&infos, &all_col_schema.columns, &pk.read());
+    let cols = cols.into_iter().flatten().map(|(column, _)| column).collect();
+    let infos = get_index_column_infos(tbl_info, &pk.read());
+    Ok(Some((infos, cols)))
+}
+
+/// Go `getIndexColumnInfos`.
+fn get_index_column_infos(tbl_info: &TableInfo, idx: &IndexInfo) -> Vec<GoShared<tidb_model::ColumnInfo>> {
+    idx.columns
+        .iter_deref()
+        .filter_map(|ic| tbl_info.columns.get(usize::try_from(ic.read().offset).ok()?))
+        .collect()
+}
+
+/// Go `getIndexColsSchema`.
+fn get_index_cols_schema(tbl_info: &TableInfo, idx: &IndexInfo, all_col_schema: &Schema) -> Schema {
+    let column_of = |name: &str| {
+        let at = tbl_info.columns.iter_deref().position(|c| c.read().name.lowercase() == name)?;
+        all_col_schema.columns.get(at).cloned()
+    };
+    Schema::new(idx.columns.iter_deref().filter_map(|ic| column_of(ic.read().name.lowercase())).collect())
+}
+
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildAdminCheckTable`.
     ///
     /// # Errors
@@ -121,7 +171,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let tbl_info = table_info.read().clone();
         let mut index_infos = Vec::with_capacity(tbl_info.indices.len());
         let mut index_look_up_readers = Vec::with_capacity(tbl_info.indices.len());
-        let mut check = (self.is_for_update_read || !self.index_lookup_push_down_session.repeatable_read)
+        let mut check = (self.is_for_update_read || !self.ctx.index_lookup_push_down_session().repeatable_read)
             && self.ctx.connection_id().is_some_and(|id| id > 0);
         let mut latest_indexes: Option<BTreeMap<i64, GoShared<IndexInfo>>> = None;
         for idx in indices {
@@ -130,7 +180,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // Skip checking clustered index.
                 continue;
             }
+            let log_fields = || {
+                vec![
+                    tidb_log::Field::string("index", idx_info.name.original()),
+                    tidb_log::Field::string("state", &idx_info.state.to_string()),
+                    tidb_log::Field::string("table", tbl_info.name.original()),
+                ]
+            };
             if idx_info.state != SchemaState::PUBLIC {
+                tidb_logutil::bg_logger()
+                    .info("build physical index lookup reader, the index isn't public", &log_fields());
                 continue;
             }
             if check && latest_indexes.is_none() {
@@ -144,11 +203,15 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 check = still_check;
             }
             if check {
-                let public = latest_indexes
+                let for_update_state = latest_indexes
                     .as_ref()
                     .and_then(|latest| latest.get(&idx_info.id))
-                    .is_some_and(|latest| latest.read().state == SchemaState::PUBLIC);
-                if !public {
+                    .map_or(SchemaState::NONE, |latest| latest.read().state);
+                if for_update_state != SchemaState::PUBLIC {
+                    let mut fields = log_fields();
+                    fields.insert(2, tidb_log::Field::string("forUpdateRead state", &for_update_state.to_string()));
+                    tidb_logutil::bg_logger()
+                        .info("build physical index lookup reader, the index isn't public in forUpdateRead", &fields);
                     continue;
                 }
             }
@@ -185,63 +248,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         idx: &GoShared<IndexInfo>,
     ) -> Result<PhysicalPlan, PlanError> {
         let full_expr_cols = self.admin_check_table_schema(db_name, table, tbl_info)?;
-        // Go `tryGetPkExtraColumn`.
-        let extra = (!tbl_info.is_common_handle && !tbl_info.pk_is_handle).then(|| {
-            let info = tidb_model::ColumnInfo::new_extra_handle_col_info();
-            let mut column = Column::new(self.column_ids.alloc(), FieldType::new(FieldTypeCode::LongLong));
-            column.id = tidb_model::column::EXTRA_HANDLE_ID;
-            (GoShared::new(info), column)
-        });
-        // Go `tryGetPkHandleCol`.
-        let pk_handle = if tbl_info.pk_is_handle {
-            tbl_info.columns.iter_deref().enumerate().find_map(|(i, c)| {
-                c.read()
-                    .field_type
-                    .has_flag(FieldTypeFlags::PRI_KEY)
-                    .then(|| (c.clone(), full_expr_cols.columns.get(i).cloned()))
-            })
-        } else {
-            None
-        };
-        // Go `tryGetCommonHandleCols`.
-        let common = if tbl_info.is_common_handle {
-            let pk = tidb_table::tables::scan_from_infos::find_primary_index(tbl_info)
-                .ok_or_else(|| PlanError::internal("a clustered table has a primary key"))?;
-            let cols =
-                tidb_planner_util::column::index_info_2_full_cols(&tbl_info.columns.iter_deref().collect::<Vec<_>>(), &full_expr_cols.columns, &pk.read());
-            let common_cols: Vec<Column> = cols.into_iter().flatten().map(|(column, _)| column).collect();
-            let infos: Vec<GoShared<tidb_model::ColumnInfo>> = pk
-                .read()
-                .columns
-                .iter_deref()
-                .filter_map(|ic| tbl_info.columns.get(usize::try_from(ic.read().offset).ok()?))
-                .collect();
-            Some((infos, common_cols))
-        } else {
-            None
-        };
+        let extra = self.try_get_pk_extra_column(tbl_info);
+        let pk_handle = try_get_pk_handle_col(tbl_info, &full_expr_cols);
+        let common = try_get_common_handle_cols(tbl_info, &full_expr_cols)?;
         let idx_info = idx.read().clone();
-        // Go `getIndexColumnInfos`.
-        let idx_col_infos: Vec<GoShared<tidb_model::ColumnInfo>> = idx_info
-            .columns
-            .iter_deref()
-            .filter_map(|ic| tbl_info.columns.get(usize::try_from(ic.read().offset).ok()?))
-            .collect();
-        // Go `getIndexColsSchema`.
-        let idx_col_schema = Schema::new(
-            idx_info
-                .columns
-                .iter_deref()
-                .filter_map(|ic| {
-                    let name = ic.read().name.lowercase().to_owned();
-                    tbl_info
-                        .columns
-                        .iter_deref()
-                        .position(|c| c.read().name.lowercase() == name)
-                        .and_then(|i| full_expr_cols.columns.get(i).cloned())
-                })
-                .collect(),
-        );
+        let idx_col_infos = get_index_column_infos(tbl_info, &idx_info);
+        let idx_col_schema = get_index_cols_schema(tbl_info, &idx_info, &full_expr_cols);
         let (idx_cols, idx_col_lens) =
             tidb_planner_util::column::index_info_2_prefix_cols(&idx_col_infos, &idx_col_schema.columns, &idx_info).into_iter().unzip();
         let pseudo_hist_coll = std::sync::Arc::new(tidb_stats::table::pseudo_hist_coll(physical_id, false));
@@ -310,9 +322,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             handle_idx = vec![ts_columns.len() - 1];
         } else if let Some((info, column)) = &pk_handle {
             ts_columns.push(info.clone());
-            if let Some(column) = column {
-                ts_schema.push(column.clone());
-            }
+            ts_schema.push(column.clone());
             handle_idx = vec![ts_columns.len() - 1];
         } else if let Some((infos, cols)) = &common {
             for (pk_offset, info) in infos.iter().enumerate() {
@@ -358,6 +368,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .ok_or_else(|| PlanError::internal("the admin-check lookup has no plan"))?;
         plan.resolve_indices()?;
         Ok(plan)
+    }
+
+    /// Go `tryGetPkExtraColumn`: `_tidb_rowid` of a table without a
+    /// clustered primary key.
+    fn try_get_pk_extra_column(&self, tbl_info: &TableInfo) -> Option<(GoShared<tidb_model::ColumnInfo>, Column)> {
+        (!tbl_info.is_common_handle && !tbl_info.pk_is_handle).then(|| {
+            let info = tidb_model::ColumnInfo::new_extra_handle_col_info();
+            let mut column = Column::new(self.column_ids.alloc(), FieldType::new(FieldTypeCode::LongLong));
+            column.id = tidb_model::column::EXTRA_HANDLE_ID;
+            (GoShared::new(info), column)
+        })
     }
 
     /// Go `ColumnInfos2ColumnsNoExpr`: a column and its name per public

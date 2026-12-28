@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_datatype::{Datum, FieldType};
 use tidb_hack::GoToLower;
 use tidb_planner_indexadvisor::{
     advisor_error, AdvisorSession, Column, Index, Optimizer, Result, ALL_OPTIONS,
@@ -29,22 +29,6 @@ use tidb_variable::hypo_index::HypoIndexes;
 
 use crate::DriverError;
 use crate::StmtOutput;
-
-fn varchar(flen: i64) -> FieldType {
-    let mut field_type = FieldType::new(FieldTypeCode::Varchar);
-    field_type.set_flen(flen);
-    field_type.set_charset_name("utf8mb4");
-    field_type.set_collation_name("utf8mb4_bin");
-    field_type
-}
-
-fn blob() -> FieldType {
-    let mut field_type = FieldType::new(FieldTypeCode::Blob);
-    field_type.set_flen(-1);
-    field_type.set_charset_name("utf8mb4");
-    field_type.set_collation_name("utf8mb4_bin");
-    field_type
-}
 
 fn text(value: impl Into<String>) -> Datum {
     Datum::Bytes(value.into().into_bytes())
@@ -82,16 +66,6 @@ pub trait RecommendIndexExec: crate::bind_exec::SqlBindExec {
                     Stmt::ReturnResult { sql, options } => (Some(sql.as_str()), options, false),
                     _ => unreachable!("matched above"),
                 };
-                let columns = vec![
-                    ("database".to_owned(), varchar(64)),
-                    ("table".to_owned(), varchar(64)),
-                    ("index_name".to_owned(), varchar(64)),
-                    ("index_columns".to_owned(), varchar(256)),
-                    ("est_index_size".to_owned(), varchar(256)),
-                    ("reason".to_owned(), varchar(256)),
-                    ("top_impacted_query".to_owned(), blob()),
-                    ("create_index_statement".to_owned(), blob()),
-                ];
                 let mut sqls = Vec::new();
                 if let Some(text) = sql.filter(|text| !text.is_empty()) {
                     for piece in text.split(';') {
@@ -131,7 +105,7 @@ pub trait RecommendIndexExec: crate::bind_exec::SqlBindExec {
                         ]
                     })
                     .collect();
-                Ok(StmtOutput::Rows { columns, rows })
+                Ok(self.plan_rows(tidb_planner::show_schema::recommend_index_run_schema(), rows))
             }
             Stmt::Set(options) => {
                 if options.is_empty() {
@@ -147,11 +121,6 @@ pub trait RecommendIndexExec: crate::bind_exec::SqlBindExec {
                 Ok(StmtOutput::Done(false))
             }
             Stmt::ShowOption => {
-                let columns = vec![
-                    ("option".to_owned(), varchar(64)),
-                    ("value".to_owned(), varchar(64)),
-                    ("description".to_owned(), varchar(256)),
-                ];
                 let values = tidb_planner_indexadvisor::get_options(&mut SessionOptimizer::<Self> {
                     session: self,
                 })?;
@@ -167,7 +136,7 @@ pub trait RecommendIndexExec: crate::bind_exec::SqlBindExec {
                         })
                     })
                     .collect();
-                Ok(StmtOutput::Rows { columns, rows })
+                Ok(self.plan_rows(tidb_planner::show_schema::recommend_index_show_schema(), rows))
             }
             Stmt::Apply(_) => Err(advisor_error("unsupported action apply")),
             Stmt::Ignore(_) => Err(advisor_error("unsupported action ignore")),

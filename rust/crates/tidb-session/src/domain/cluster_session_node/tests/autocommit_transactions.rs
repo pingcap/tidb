@@ -101,7 +101,7 @@ use super::node_fixture::*;
 use crate::domain::resultset_source::ResultSetSource;
 use std::sync::atomic::Ordering;
 use tidb_datatype::Datum;
-use tidb_store_driver_error::pessimistic_lock_error::{ERR_REGION_UNAVAILABLE, ERR_WRITE_CONFLICT};
+use tidb_errno::errcode::{ErrRegionUnavailable, ErrWriteConflict};
 
 /// The replay budget these tests run under: the default `@@tidb_retry_limit`
 /// (`DefTiDBRetryLimit = 10`), which `autocommit_retry_budget` reads.
@@ -224,7 +224,7 @@ fn a_transaction_under_autocommit_off_that_lost_the_race_fails_at_commit() {
         .node_conn()
         .control_transaction("COMMIT")
         .expect_err("a prewrite at the transaction's timestamp must lose to a newer commit");
-    assert_eq!(error.code, ERR_WRITE_CONFLICT, "{}", error.message);
+    assert_eq!(error.code, ErrWriteConflict, "{}", error.message);
 
     // The winner's row stands.
     set(&mut loser, "SET autocommit = 1");
@@ -506,9 +506,9 @@ fn an_autocommit_update_that_loses_the_race_is_retried_at_a_new_read() {
 #[test]
 fn txn_retryable_error_matrix_matches_the_reachable_go_allowlist() {
     let (mut session, _) = open_session();
-    let conflict = MysqlError::new(ERR_WRITE_CONFLICT, *b"HY000", "Write conflict");
+    let conflict = MysqlError::new(ErrWriteConflict, *b"HY000", "Write conflict");
     let unavailable =
-        MysqlError::new(ERR_REGION_UNAVAILABLE, *b"HY000", "Region is unavailable");
+        MysqlError::new(ErrRegionUnavailable, *b"HY000", "Region is unavailable");
 
     assert!(session
         .node_conn()
@@ -578,7 +578,7 @@ fn a_region_unavailable_commit_is_reported_without_replaying_the_statement() {
         .execute_write("UPDATE t SET v = v + 5 WHERE id = 1")
         .expect_err("9005 must reach the client instead of being replayed");
 
-    assert_eq!(error.code, ERR_REGION_UNAVAILABLE, "{}", error.message);
+    assert_eq!(error.code, ErrRegionUnavailable, "{}", error.message);
     assert_eq!(
         cluster.opened.load(Ordering::Acquire),
         opened_before + 1,
@@ -669,7 +669,7 @@ fn a_race_that_never_clears_exhausts_the_budget_and_reports_the_conflict() {
     cluster.race_every_read.store(false, Ordering::Release);
 
     assert_eq!(
-        error.code, ERR_WRITE_CONFLICT,
+        error.code, ErrWriteConflict,
         "the exhausted retry reports the conflict itself: {}",
         error.message
     );
@@ -750,7 +750,7 @@ fn a_non_point_predicate_is_covered_by_the_same_timestamp() {
         .execute_write("UPDATE t SET v = v + 5 WHERE v > 0")
         .expect_err("the ranged shape must not publish over a race it cannot outlast either");
     cluster.race_every_read.store(false, Ordering::Release);
-    assert_eq!(error.code, ERR_WRITE_CONFLICT, "{}", error.message);
+    assert_eq!(error.code, ErrWriteConflict, "{}", error.message);
 }
 
 /// An in-place duplicate check reads at the statement timestamp. Go defaults

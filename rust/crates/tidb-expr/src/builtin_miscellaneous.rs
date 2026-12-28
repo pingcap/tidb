@@ -22,14 +22,10 @@ use crate::expression::Expression;
 use crate::wrap_cast::{set_bin_chs_cln_flag, type_of};
 use crate::EvalError;
 use tidb_datatype::{EvalType, FieldTypeFlags};
+use tidb_datatype::UNSPECIFIED_LENGTH;
+use tidb_mysql::charset::{DefaultCharset, DefaultCollationName};
 use tidb_proto::tipb::ScalarFuncSig;
 
-/// Go `types.UnspecifiedLength`.
-const UNSPECIFIED_LENGTH: i64 = -1;
-/// Go `mysql.DefaultCharset`.
-const DEFAULT_CHARSET: &str = "utf8mb4";
-/// Go `mysql.DefaultCollationName`.
-const DEFAULT_COLLATION_NAME: &str = "utf8mb4_bin";
 
 /// A Go function class whose `getFunction` is `newBaseBuiltinFuncWithTp`
 /// over fixed evaluation types, an optional adjustment of the result type
@@ -143,8 +139,8 @@ fn value_typed_function(
             string
         }
         EvalType::Datetime | EvalType::Timestamp => {
-            bf.tp.set_charset_name(DEFAULT_CHARSET);
-            bf.tp.set_collation_name(DEFAULT_COLLATION_NAME);
+            bf.tp.set_charset_name(DefaultCharset);
+            bf.tp.set_collation_name(DefaultCollationName);
             bf.tp.set_raw_flags(0);
             time
         }

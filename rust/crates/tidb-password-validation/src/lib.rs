@@ -20,14 +20,12 @@ use tidb_jemalloc as _;
 
 use tidb_goruntime::{GoChars, GoString, go_chars};
 use tidb_vardef::option_values::tidb_opt_on;
+use tidb_vardef::sysvar::{
+    VALIDATE_PASSWORD_CHECK_USER_NAME, VALIDATE_PASSWORD_DICTIONARY, VALIDATE_PASSWORD_LENGTH,
+    VALIDATE_PASSWORD_MIXED_CASE_COUNT, VALIDATE_PASSWORD_NUMBER_COUNT, VALIDATE_PASSWORD_POLICY,
+    VALIDATE_PASSWORD_SPECIAL_CHAR_COUNT,
+};
 
-const VALIDATE_PASSWORD_POLICY: &str = "validate_password.policy";
-const VALIDATE_PASSWORD_CHECK_USER_NAME: &str = "validate_password.check_user_name";
-const VALIDATE_PASSWORD_LENGTH: &str = "validate_password.length";
-const VALIDATE_PASSWORD_MIXED_CASE_COUNT: &str = "validate_password.mixed_case_count";
-const VALIDATE_PASSWORD_NUMBER_COUNT: &str = "validate_password.number_count";
-const VALIDATE_PASSWORD_SPECIAL_CHAR_COUNT: &str = "validate_password.special_char_count";
-const VALIDATE_PASSWORD_DICTIONARY: &str = "validate_password.dictionary";
 
 const MAX_PWD_VALIDATION_LENGTH: usize = 100;
 const MIN_PWD_VALIDATION_LENGTH: usize = 4;

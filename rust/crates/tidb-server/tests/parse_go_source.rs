@@ -15,11 +15,12 @@
 #![allow(missing_docs)]
 
 use std::sync::atomic::Ordering;
+use tidb_mysql::consts::{
+    ClientConnectAtts, ClientConnectWithDB, ClientPluginAuth, ClientPluginAuthLenencClientData,
+    ClientProtocol41, ClientSecureConnection, ClientZstdCompressionAlgorithm,
+};
 use tidb_server::handshake::{
     parse_response, parse_response_body_into, parse_response_header_into,
-    CLIENT_CONNECT_ATTRS, CLIENT_CONNECT_WITH_DB, CLIENT_PLUGIN_AUTH,
-    CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA, CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION,
-    CLIENT_ZSTD_COMPRESSION_ALGORITHM,
 };
 use tidb_server::{HandshakeResponse41, WireString};
 use tidb_domain::global_sysvars::GlobalSysvars;
@@ -64,7 +65,7 @@ fn lenenc(value: usize) -> Vec<u8> {
 }
 
 fn response_with_attrs(attrs: &[u8]) -> Vec<u8> {
-    let mut packet = header(CLIENT_PROTOCOL_41 | CLIENT_CONNECT_ATTRS);
+    let mut packet = header(ClientProtocol41 | ClientConnectAtts);
     packet.extend_from_slice(b"root\0\0");
     packet.extend_from_slice(&lenenc(attrs.len()));
     packet.extend_from_slice(attrs);
@@ -161,7 +162,7 @@ fn malformed_attribute_rows_are_ignored_after_the_frame_is_valid() {
 /// but parsing must not replace `0xff` with UTF-8 U+FFFD.
 #[test]
 fn handshake_identity_preserves_non_utf8_wire_bytes() {
-    let mut packet = header(CLIENT_PROTOCOL_41);
+    let mut packet = header(ClientProtocol41);
     packet.extend_from_slice(&[0xff, 0, 0]);
     let response = parse_response(&packet).expect("Go accepts byte strings");
     assert_eq!(response.user.as_bytes(), &[0xff]);
@@ -172,7 +173,7 @@ fn handshake_identity_preserves_non_utf8_wire_bytes() {
 /// bytes rather than turning the otherwise complete response into an error.
 #[test]
 fn unterminated_final_auth_plugin_is_ignored() {
-    let mut packet = header(CLIENT_PROTOCOL_41 | CLIENT_PLUGIN_AUTH);
+    let mut packet = header(ClientProtocol41 | ClientPluginAuth);
     packet.extend_from_slice(b"root\0\0caching_sha2_password");
     let response = parse_response(&packet).expect("Go returns nil error");
     assert!(response.auth_plugin.is_empty());
@@ -191,7 +192,7 @@ fn header_and_body_mutation_order_matches_go_on_failure() {
     assert_eq!(response.capability, 7);
     assert_eq!(response.collation, 9);
 
-    let capability = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION;
+    let capability = ClientProtocol41 | ClientSecureConnection;
     let complete_header = header(capability);
     assert_eq!(
         parse_response_header_into(&mut response, &complete_header).expect("complete header"),
@@ -237,7 +238,7 @@ fn header_boundary_reads_exactly_the_source_fields() {
 fn null_auth_and_single_byte_no_auth_marker_preserve_go_semantics() {
     connect_attrs_size(4096);
     let mut response = HandshakeResponse41 {
-        capability: CLIENT_PROTOCOL_41 | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA,
+        capability: ClientProtocol41 | ClientPluginAuthLenencClientData,
         auth: vec![7, 8],
         ..HandshakeResponse41::default()
     };
@@ -256,7 +257,7 @@ fn null_auth_and_single_byte_no_auth_marker_preserve_go_semantics() {
         .expect("Go advances two bytes without reading the absent filler");
     assert_eq!(response.auth, [7, 8]);
 
-    let capability = response.capability | CLIENT_PLUGIN_AUTH;
+    let capability = response.capability | ClientPluginAuth;
     response.capability = capability;
     let mut marker_with_filler = header(capability);
     marker_with_filler.extend_from_slice(b"root\0");
@@ -333,13 +334,13 @@ fn every_auth_encoding_width_and_mode_matches_go() {
         (vec![0xfe, 3, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3], vec![1, 2, 3]),
     ];
     for (encoded, expected) in lenenc_cases {
-        let mut packet = header(CLIENT_PROTOCOL_41 | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA);
+        let mut packet = header(ClientProtocol41 | ClientPluginAuthLenencClientData);
         packet.extend_from_slice(b"root\0");
         packet.extend_from_slice(&encoded);
         assert_eq!(parse_response(&packet).expect("lenenc auth").auth, expected);
     }
 
-    let mut ff_packet = header(CLIENT_PROTOCOL_41 | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA);
+    let mut ff_packet = header(ClientProtocol41 | ClientPluginAuthLenencClientData);
     ff_packet.extend_from_slice(b"root\0");
     ff_packet.push(0xff);
     ff_packet.extend(0_u8..=254);
@@ -351,20 +352,20 @@ fn every_auth_encoding_width_and_mode_matches_go() {
         255
     );
 
-    let mut secure = header(CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION);
+    let mut secure = header(ClientProtocol41 | ClientSecureConnection);
     secure.extend_from_slice(b"root\0\x03abc");
     assert_eq!(parse_response(&secure).expect("secure auth").auth, b"abc");
 
-    let mut legacy = header(CLIENT_PROTOCOL_41);
+    let mut legacy = header(ClientProtocol41);
     legacy.extend_from_slice(b"root\0abc\0");
     assert_eq!(parse_response(&legacy).expect("legacy auth").auth, b"abc");
 
-    let mut malformed_legacy = header(CLIENT_PROTOCOL_41);
+    let mut malformed_legacy = header(ClientProtocol41);
     malformed_legacy.extend_from_slice(b"root\0abc");
     assert!(parse_response(&malformed_legacy).is_err());
 
     for malformed in [&[0xfc, 3][..], &[0xfd, 3, 0][..], &[0xfe, 3, 0, 0, 0][..]] {
-        let mut packet = header(CLIENT_PROTOCOL_41 | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA);
+        let mut packet = header(ClientProtocol41 | ClientPluginAuthLenencClientData);
         packet.extend_from_slice(b"root\0");
         packet.extend_from_slice(malformed);
         assert!(parse_response(&packet).is_err());
@@ -373,10 +374,10 @@ fn every_auth_encoding_width_and_mode_matches_go() {
 
 #[test]
 fn optional_database_plugin_and_zstd_fields_follow_source_order() {
-    let capability = CLIENT_PROTOCOL_41
-        | CLIENT_CONNECT_WITH_DB
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_ZSTD_COMPRESSION_ALGORITHM;
+    let capability = ClientProtocol41
+        | ClientConnectWithDB
+        | ClientPluginAuth
+        | ClientZstdCompressionAlgorithm;
     let mut packet = header(capability);
     packet.extend_from_slice(b"root\0\0db\0plugin\0");
     packet.push(22);
@@ -385,23 +386,23 @@ fn optional_database_plugin_and_zstd_fields_follow_source_order() {
     assert_eq!(response.auth_plugin.as_bytes(), b"plugin");
     assert_eq!(response.zstd_level, 22);
 
-    let mut absent_db = header(CLIENT_PROTOCOL_41 | CLIENT_CONNECT_WITH_DB);
+    let mut absent_db = header(ClientProtocol41 | ClientConnectWithDB);
     absent_db.extend_from_slice(b"root\0\0");
     assert!(parse_response(&absent_db)
         .expect("absent optional db")
         .db_name
         .is_empty());
 
-    let mut malformed_db = header(CLIENT_PROTOCOL_41 | CLIENT_CONNECT_WITH_DB);
+    let mut malformed_db = header(ClientProtocol41 | ClientConnectWithDB);
     malformed_db.extend_from_slice(b"root\0\0unterminated");
     assert!(parse_response(&malformed_db).is_err());
 
-    let mut missing_zstd = header(CLIENT_PROTOCOL_41 | CLIENT_ZSTD_COMPRESSION_ALGORITHM);
+    let mut missing_zstd = header(ClientProtocol41 | ClientZstdCompressionAlgorithm);
     missing_zstd.extend_from_slice(b"root\0\0");
     assert!(parse_response(&missing_zstd).is_err());
 
     let mut attrs_short_circuit =
-        header(CLIENT_PROTOCOL_41 | CLIENT_CONNECT_ATTRS | CLIENT_ZSTD_COMPRESSION_ALGORITHM);
+        header(ClientProtocol41 | ClientConnectAtts | ClientZstdCompressionAlgorithm);
     attrs_short_circuit.extend_from_slice(b"root\0\0");
     assert!(parse_response(&attrs_short_circuit).is_ok());
 }
@@ -409,7 +410,7 @@ fn optional_database_plugin_and_zstd_fields_follow_source_order() {
 #[test]
 fn null_attribute_frame_preserves_existing_map_and_outer_errors_remain_errors() {
     connect_attrs_size(4096);
-    let capability = CLIENT_PROTOCOL_41 | CLIENT_CONNECT_ATTRS;
+    let capability = ClientProtocol41 | ClientConnectAtts;
     let mut response = HandshakeResponse41 {
         capability,
         attrs: std::collections::HashMap::from([("old".into(), "value".into())]),

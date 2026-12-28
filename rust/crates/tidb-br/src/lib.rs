@@ -78,6 +78,8 @@
 //! - `br/pkg/errors`' normalized sentinels become
 //!   [`restore_utils::RestoreErrorKind`] and [`rtree::RtreeError`].
 
+#![recursion_limit = "256"]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;

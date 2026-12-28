@@ -32,9 +32,6 @@ mod hypo_index;
 mod indexes;
 #[cfg(test)]
 mod tests_modify_column_type;
-#[cfg(test)]
-mod tests_table_partition;
-
 pub use hypo_index::set_advisor_hypo_index;
 pub use indexes::{index_backfill_error};
 
@@ -119,12 +116,14 @@ pub fn create_table_in_catalog(
             )
             .map_err(refused)?
         }
-        None => tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+        None => tidb_ddl_build::create_table::build_table_info_with_stmt(
+            &mb_ctx,
             create,
+            None,
             &database,
             charset.charset.name(),
             charset.collation.name(),
-            &mb_ctx,
+            None,
             ctx.enable_check_constraint(),
         )
         .map_err(refused)?,
@@ -135,7 +134,8 @@ pub fn create_table_in_catalog(
         &mb_ctx,
         &info,
         &database,
-        &create.columns,
+        create,
+        false,
     )
     .map_err(refused)?;
     tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))

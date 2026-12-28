@@ -26,6 +26,9 @@
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+use tidb_mysql::consts::SystemDB;
+use tidb_vardef::defaults::DEF_HOSTNAME;
+use tidb_vardef::tidb_vars::{OFF, ON};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -69,12 +72,8 @@ const TIDB_AUDIT_REDACT_LOG: &str = "tidb_audit_redact_log";
 // The two process-wide registry entries Go Enable/Disable mutate.
 const HOSTNAME_SYS_VAR: &str = "hostname";
 const ENHANCED_SECURITY_SYS_VAR: &str = "tidb_enable_enhanced_security";
-const DEF_HOSTNAME: &str = "localhost";
-const ON: &str = "ON";
-const OFF: &str = "OFF";
 
 // Database names (mysql.SystemDB and metadef's CIStr `.L` lower forms).
-const SYSTEM_DB: &str = "mysql";
 const INFORMATION_SCHEMA_L: &str = "information_schema";
 const PERFORMANCE_SCHEMA_L: &str = "performance_schema";
 const METRIC_SCHEMA_L: &str = "metrics_schema";
@@ -222,7 +221,7 @@ pub fn is_invisible_schema(db_name: &str) -> bool {
 /// Go `IsInvisibleTable`: whether the lower-cased schema/table is hidden.
 pub fn is_invisible_table(db_lower_name: &str, tbl_lower_name: &str) -> bool {
     match db_lower_name {
-        SYSTEM_DB => matches!(
+        _ if db_lower_name == SystemDB => matches!(
             tbl_lower_name,
             EXPR_PUSHDOWN_BLACKLIST
                 | GC_DELETE_RANGE
@@ -345,7 +344,7 @@ mod tests {
         ];
 
         for tbl in mysql_tbls {
-            assert!(is_invisible_table(SYSTEM_DB, tbl), "mysql.{tbl}");
+            assert!(is_invisible_table(SystemDB, tbl), "mysql.{tbl}");
         }
         for tbl in info_schema_tbls {
             assert!(is_invisible_table(INFORMATION_SCHEMA_L, tbl), "is.{tbl}");

@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::borrow::{Borrow, Cow};
 use std::fmt;
 
+use crate::table_key::ID_LEN;
 use tidb_datatype::{
     is_bin_collation, Datum, FieldType, FieldTypeCode, SessionTimeZone, StringDatum, UNSPECIFIED_LENGTH,
 };
@@ -39,7 +40,6 @@ use tidb_rowcodec::{
     RowPackageError, ROW_CODEC_VERSION,
 };
 
-const ID_LEN: usize = 8;
 const PREFIX_LEN: usize = 1 + ID_LEN + 2;
 const INDEX_VALUES_OFFSET: usize = PREFIX_LEN + ID_LEN;
 const COMMON_HANDLE_HEADER_LEN: usize = 3;

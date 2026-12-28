@@ -21,9 +21,7 @@ use tidb_jemalloc as _;
 
 pub mod adaptive_limit_controller;
 pub mod fast_bytes_map;
-pub mod table_access;
 pub mod index_usage_reporter;
-pub mod predicate_pushdown;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -78,16 +76,11 @@ pub trait Executor: Send {
         Chunk::new(self.ret_field_types(), self.init_cap(), self.max_chunk_size())
     }
 
-    /// This operator as a negotiable base-table source, when it is one.
-    ///
-    /// The default `None` is the fail-closed shape the whole negotiation is
-    /// built on: an operator is offered no pushed filter, no row cap and no
-    /// column prune unless it opts in by returning itself, so it cannot
-    /// inherit a promise it never made. See [`crate::table_access`] for the
-    /// contract an implementor takes on -- in particular the staged-row
-    /// promise, which is written down exactly once, there.
-    fn table_access(&mut self) -> Option<&mut dyn crate::table_access::TableAccess> {
-        self.transparent_child()?.table_access()
+    /// Go `e.plans[0].ID()` of a coprocessor reader: the scan plan whose cop
+    /// tasks and rows its index usage report reads from the statement's
+    /// `RuntimeStatsColl`. `None` for any other operator.
+    fn index_usage_plan_id(&self) -> Option<i64> {
+        self.transparent_child_ref()?.index_usage_plan_id()
     }
 
     /// Go `UnionScanExec.open`'s `reader.(type)` switch: this operator as

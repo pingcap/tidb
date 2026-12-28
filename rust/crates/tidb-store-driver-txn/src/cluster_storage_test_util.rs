@@ -268,7 +268,7 @@ impl tidb_kv::Client for UnistoreCoprocessor {
         let response = tidb_unistore_cophandler::handle_cop_request(
             &OneRegionStore(&store),
             &tidb_proto::coprocessor::Request {
-                tp: tidb_unistore_cophandler::REQ_TYPE_DAG,
+                tp: tidb_kv::REQ_TYPE_DAG,
                 data: metadata.data.clone().unwrap_or_default(),
                 ranges,
                 start_ts: 3,

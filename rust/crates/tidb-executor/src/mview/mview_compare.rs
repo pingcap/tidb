@@ -397,15 +397,9 @@ pub trait MviewCompareExec: MvSession {
             }
             return Ok(StmtOutput::Affected(0));
         }
-        let (schema_columns, names) = tidb_planner::show_schema::build_compare_materialized_view_schema();
-        let columns = schema_columns
-            .columns
-            .iter()
-            .zip(names)
-            .map(|(column, name)| (name.names.column.original.to_string(), column.ret_type.as_deref().map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::String), tidb_datatype::FieldType::clone)))
-            .collect();
         let summary = format_compare_materialized_view_summary(last_success_read_tso, diff_rows, &self.vars().session_time_zone());
-        Ok(StmtOutput::Rows { columns, rows: vec![vec![Datum::String(tidb_datatype::StringDatum::new(summary, tidb_charset::Collation::Utf8Mb4Bin))]] })
+        let rows = vec![vec![Datum::String(tidb_datatype::StringDatum::new(summary, tidb_charset::Collation::Utf8Mb4Bin))]];
+        Ok(self.plan_rows(tidb_planner::show_schema::build_compare_materialized_view_schema(), rows))
     }
 
     /// Go master `precheckCompareMaterializedViewCurrentState`.
@@ -591,7 +585,7 @@ pub trait MviewCompareExec: MvSession {
             let current = pair.current.unwrap_or(&null_row);
             let recomputed = pair.recomputed.unwrap_or(&null_row);
             let payload_changed = payload.iter().any(|&offset| {
-                crate::driver::mview_delta_apply::values_differ(&current[offset], &recomputed[offset])
+                values_differ(&current[offset], &recomputed[offset])
             });
             let Some(diff_type) = classify_compare_materialized_view_row_diff(
                 matches!(current.get(marker), None | Some(Datum::Null)),
@@ -665,3 +659,18 @@ pub trait MviewCompareExec: MvSession {
 }
 
 impl<T: MvSession> MviewCompareExec for T {}
+
+/// Go master `MarkTouchedRowsByColumn` for one row: whether the current and
+/// recomputed values differ -- NULL-aware, strings compared by bytes (the
+/// binary collator), numbers by value, decimals by `Compare`.
+fn values_differ(old: &Datum, new: &Datum) -> bool {
+    match (old, new) {
+        (Datum::Null, Datum::Null) => false,
+        (Datum::Null, _) | (_, Datum::Null) => true,
+        (Datum::Decimal(old), Datum::Decimal(new)) => old.cmp(new) != std::cmp::Ordering::Equal,
+        (Datum::String(old), Datum::String(new)) => old.bytes() != new.bytes(),
+        (Datum::Bytes(old), Datum::Bytes(new)) => old != new,
+        (Datum::Int(old), Datum::UInt(new)) | (Datum::UInt(new), Datum::Int(old)) => *old as u64 != *new,
+        (old, new) => old != new,
+    }
+}

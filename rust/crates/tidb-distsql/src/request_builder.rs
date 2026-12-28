@@ -20,6 +20,8 @@
 //! payloads remain caller-owned bytes and TiKV routing/RPC remains explicitly
 //! outside this crate.
 
+use tidb_kv::GLOBAL_REPLICA_SCOPE;
+use tidb_placement::DC_LABEL_KEY;
 use tidb_ranger::points::{full_int_range, full_not_null_range, full_range};
 use tidb_ranger::types::Range;
 use std::sync::Arc;
@@ -35,10 +37,6 @@ use tidb_kv::KeyRange;
 use tidb_kv::PartitionedKeyRanges;
 use tidb_kv::Priority;
 
-/// Go's `kv.GlobalReplicaScope` / client-go `oracle.GlobalTxnScope` value.
-pub const GLOBAL_REPLICA_SCOPE: &str = "global";
-/// Go placement's data-center label key used for closest reads.
-pub const DC_LABEL_KEY: &str = "zone";
 
 /// Index metadata required by [`build_table_ranges`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -681,12 +679,12 @@ pub fn table_ranges_to_kv_ranges(
             let low = range
                 .low_val
                 .first()
-                .and_then(int_bits)
+                .and_then(Datum::int_bits)
                 .ok_or(KvRequestBuildError::RangeEncoding)?;
             let high = range
                 .high_val
                 .first()
-                .and_then(int_bits)
+                .and_then(Datum::int_bits)
                 .ok_or(KvRequestBuildError::RangeEncoding)?;
             Ok(encode_handle_key(
                 table_id,
@@ -987,14 +985,6 @@ fn append_ranges(
         );
     }
     Ok(output)
-}
-
-fn int_bits(value: &Datum) -> Option<i64> {
-    match value {
-        Datum::Int(value) => Some(*value),
-        Datum::UInt(value) => Some(*value as i64),
-        _ => None,
-    }
 }
 
 /// Go `SplitRangesAcrossInt64Boundary`

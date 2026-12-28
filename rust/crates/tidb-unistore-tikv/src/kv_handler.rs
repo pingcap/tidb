@@ -1253,7 +1253,7 @@ impl KvHandler {
                 return Err(reg_err.message);
             }
             let cop = coprocessor::Request {
-                tp: tidb_unistore_cophandler::REQ_TYPE_DAG,
+                tp: tidb_kv::REQ_TYPE_DAG,
                 data: req.data.clone(),
                 start_ts: req.start_ts,
                 ranges: ri.ranges.clone(),
@@ -1317,7 +1317,7 @@ impl KvHandler {
             None => ReadContext::default(),
         };
         let cop_req = coprocessor::Request {
-            tp: tidb_unistore_cophandler::REQ_TYPE_DAG,
+            tp: tidb_kv::REQ_TYPE_DAG,
             data: req.encoded_plan.clone().into(),
             start_ts: req.meta.as_ref().map_or(0, |meta| meta.start_ts),
             ranges: regions.iter().flat_map(|region| region.ranges.iter().cloned()).collect(),
@@ -2194,7 +2194,7 @@ mod tests {
         let left = ctx_for(&handler, b"a").unwrap();
         let resp = handler.coprocessor(&coprocessor::Request {
             context: Some(left.clone()),
-            tp: tidb_unistore_cophandler::REQ_TYPE_CHECKSUM,
+            tp: tidb_kv::REQ_TYPE_CHECKSUM,
             tasks: vec![
                 coprocessor::StoreBatchTask {
                     region_id: left.region_id,
@@ -2230,7 +2230,7 @@ mod tests {
 
         let stale_resp = handler.coprocessor(&coprocessor::Request {
             context: Some(stale),
-            tp: tidb_unistore_cophandler::REQ_TYPE_CHECKSUM,
+            tp: tidb_kv::REQ_TYPE_CHECKSUM,
             ..coprocessor::Request::default()
         });
         assert!(stale_resp.region_error.unwrap().epoch_not_match.is_some());

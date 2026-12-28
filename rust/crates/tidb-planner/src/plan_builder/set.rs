@@ -23,7 +23,6 @@ use tidb_expr::constant::Constant;
 use tidb_expr::expression::Expression;
 use tidb_hack::go_to_lower;
 
-use tidb_exprctx::Columns;
 
 use tidb_infoschema::table_source::TableSource;
 use super::visit_info::VisitAuthError;
@@ -32,7 +31,7 @@ use crate::common_plans::{Plan, Set, VarAssignment};
 use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalTableDual};
 use tidb_planner_core_base::PlanError;
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildSet`.
     ///
     /// # Errors

@@ -312,7 +312,7 @@ use tidb_tablecodec::{cut_datum_by_prefix_len, reach_prefix_len};
 /// turns inclusive, else `col > 'xx'` over a length-2 prefix would scan
 /// `(xx, +inf)` and miss `'xxx'`.
 pub fn cut_prefix_for_points(points: &mut [Point], length: i64, tp: &FieldType) {
-    if length == super::checker::UNSPECIFIED_LENGTH {
+    if length == tidb_datatype::UNSPECIFIED_LENGTH {
         return;
     }
     for p in points {
@@ -1066,7 +1066,8 @@ impl<'a> Builder<'a> {
                             _ => unreachable!("the arm matched string kinds"),
                         };
                         ft.with_elems_visible(|elems| {
-                            tidb_datatype::parse_enum_name(elems, text.as_slice(), ft.collation())
+                            let collator = tidb_datatype::Collator::of(ft.collation());
+                            tidb_datatype::parse_enum_name(elems, text.as_slice(), collator)
                         })
                         .ok()
                         .map(|member| Datum::Enum(member, ft.collation()))
@@ -1366,7 +1367,7 @@ impl<'a> Builder<'a> {
                 // inversion wrong ('ab' between 'a' and 'b' would be
                 // missed): cut and convert HERE, after inverting.
                 let (mut range_points, has_null) =
-                    self.build_from_in(scalar, new_tp, super::checker::UNSPECIFIED_LENGTH, false);
+                    self.build_from_in(scalar, new_tp, tidb_datatype::UNSPECIFIED_LENGTH, false);
                 if has_null {
                     return Points::new();
                 }
@@ -1638,7 +1639,7 @@ pub fn convert_point_in_place(
                 {
                     // "We should cover Enum upper overflow, and convert to
                     // the biggest value."
-                    if go_datum_int64_field(&p.value) > 0 {
+                    if p.value.get_int64() > 0 {
                         let upper = new_tp.with_elems_visible(|elems| {
                             elems.last().map(|last| {
                                 tidb_datatype::MysqlEnum::new(last.clone(), elems.len() as u64)
@@ -1716,21 +1717,6 @@ pub fn convert_point_in_place(
         p.excl = true;
     }
     Ok(())
-}
-
-/// Go `Datum.GetInt64()` -- the raw `i` field -- for the kinds a point
-/// converted to an ENUM can hold: the value of an integer, the bits of a
-/// float, the ordinal of an enum or set; zero for the kinds that keep `i`
-/// unused (strings, decimals).
-fn go_datum_int64_field(value: &Datum) -> i64 {
-    match value {
-        Datum::Int(value) => *value,
-        Datum::UInt(value) => *value as i64,
-        Datum::Real(value) | Datum::Float32(value) => value.to_bits() as i64,
-        Datum::Enum(value, _) => value.value() as i64,
-        Datum::Set(value, _) => value.value() as i64,
-        _ => 0,
-    }
 }
 
 /// Go `convertPointsToSortKeyInPlace` (`points.go:110`).
@@ -2046,7 +2032,7 @@ mod tests {
         builder.build(
             expr,
             &FieldType::new(FieldTypeCode::LongLong),
-            super::super::checker::UNSPECIFIED_LENGTH,
+            tidb_datatype::UNSPECIFIED_LENGTH,
             false,
         )
     }
@@ -2203,7 +2189,7 @@ mod tests {
             builder.build(
                 &expression,
                 &unsigned_decimal,
-                super::super::checker::UNSPECIFIED_LENGTH,
+                tidb_datatype::UNSPECIFIED_LENGTH,
                 false,
             )
         };
@@ -2339,7 +2325,7 @@ mod tests {
         let points = builder.build(
             &Expression::ScalarFunction(like.into()),
             &str_ft,
-            super::super::checker::UNSPECIFIED_LENGTH,
+            tidb_datatype::UNSPECIFIED_LENGTH,
             true,
         );
         assert!(builder.err.is_none(), "{:?}", builder.err);
@@ -2376,7 +2362,7 @@ mod tests {
         let points = builder.build(
             &like,
             &str_ft,
-            super::super::checker::UNSPECIFIED_LENGTH,
+            tidb_datatype::UNSPECIFIED_LENGTH,
             true,
         );
         assert!(builder.err.is_none(), "{:?}", builder.err);

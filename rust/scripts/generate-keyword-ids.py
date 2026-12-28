@@ -38,10 +38,17 @@ def static_list(path: Path, name: str) -> list[str]:
 
 
 def keyword_hash(word: str) -> int:
-    value = 0x811C9DC5
-    for byte in word.encode():
-        value = ((value ^ (byte | 0x20)) * 0x01000193) & 0xFFFFFFFF
-    return value & (KEYWORD_SLOTS - 1)
+    folded = bytes(byte | 0x20 for byte in word.encode())
+    size = len(folded)
+    if size >= 8:
+        head, tail = folded[:8], folded[-8:]
+    elif size >= 4:
+        head, tail = folded[:4], folded[-4:]
+    else:
+        head, tail = bytes([folded[0], folded[size // 2], folded[-1]]), b""
+    mixed = int.from_bytes(head, "little") * 0x9E3779B97F4A7C15
+    mixed ^= (int.from_bytes(tail, "little") + size) * 0xC2B2AE3D27D4EB4F
+    return (mixed & 0xFFFFFFFFFFFFFFFF) >> (64 - KEYWORD_SLOTS.bit_length() + 1)
 
 
 def main() -> None:
@@ -60,10 +67,12 @@ def main() -> None:
                 index[name] = len(entries)
                 entries.append([name, cls])
     slots = [0] * KEYWORD_SLOTS
+    probes = 0
     for position, (upper, _) in enumerate(entries):
         slot = keyword_hash(upper)
         while slots[slot]:
             slot = (slot + 1) & (KEYWORD_SLOTS - 1)
+            probes += 1
         slots[slot] = position + 1
 
     def entry(upper: str, cls: int) -> str:
@@ -94,7 +103,7 @@ def main() -> None:
         out.append(f"    pub const {ident}: KeywordId = KeywordId({len(entries) + 1 + offset});")
     out.append("}")
     OUTPUT.write_text("\n".join(out) + "\n")
-    print(f"wrote {OUTPUT} ({len(entries)} keywords)")
+    print(f"wrote {OUTPUT} ({len(entries)} keywords, {probes} extra probes)")
 
 
 if __name__ == "__main__":

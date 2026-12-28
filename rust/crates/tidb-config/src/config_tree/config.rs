@@ -903,17 +903,17 @@ impl Config {
             ));
         }
         match self.log.timeout_action.to_lowercase().as_str() {
-            "" | crate::config_tree::LOG_TIMEOUT_ACTION_PANIC => {
-                self.log.timeout_action = crate::config_tree::LOG_TIMEOUT_ACTION_PANIC.to_owned();
+            "" | tidb_log::config::LOG_TIMEOUT_ACTION_PANIC => {
+                self.log.timeout_action = tidb_log::config::LOG_TIMEOUT_ACTION_PANIC.to_owned();
             }
-            crate::config_tree::LOG_TIMEOUT_ACTION_DISCARD => {
-                self.log.timeout_action = crate::config_tree::LOG_TIMEOUT_ACTION_DISCARD.to_owned();
+            tidb_log::config::LOG_TIMEOUT_ACTION_DISCARD => {
+                self.log.timeout_action = tidb_log::config::LOG_TIMEOUT_ACTION_DISCARD.to_owned();
             }
             _ => {
                 return Err(format!(
                     "log.timeout-action should be one of [{}, {}]",
-                    crate::config_tree::LOG_TIMEOUT_ACTION_PANIC,
-                    crate::config_tree::LOG_TIMEOUT_ACTION_DISCARD
+                    tidb_log::config::LOG_TIMEOUT_ACTION_PANIC,
+                    tidb_log::config::LOG_TIMEOUT_ACTION_DISCARD
                 ))
             }
         }
@@ -1516,9 +1516,11 @@ metric-label = "keyspace_meta_label_a"
 
     // Go TestKeyspaceActivateModeConfig (the source test runs under the
     // `nextgen` build tag).
-    #[cfg(feature = "nextgen")]
     #[test]
     fn test_keyspace_activate_mode_config() {
+        if !tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
         let mut config = new_config();
         config.deploy_mode = Mode::Starter;
         config.keyspace_activate_mode = true;
@@ -1854,8 +1856,7 @@ metric-label = "keyspace_meta_label_a"
 
         assert_eq!(get_max_allowed_packet(), DEF_MAX_ALLOWED_PACKET);
 
-        #[cfg(feature = "nextgen")]
-        {
+        if tidb_config_kerneltype::is_next_gen() {
             let original_mode = tidb_config_deploymode::get();
             tidb_config_deploymode::set(Mode::Starter).unwrap();
             update_global(|config| config.max_allowed_packet = 1024);

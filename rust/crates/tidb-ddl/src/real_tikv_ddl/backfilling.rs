@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use tidb_goruntime::chan::bounded;
 use tidb_kv::region_map::RegionStore;
+use tidb_util::misc::{run_with_retry, DEFAULT_MAX_RETRIES, RETRY_INTERVAL};
 
 use tidb_ddl_build::plan_error::DdlPlanError;
 
@@ -39,10 +40,6 @@ use super::{ClusterDdlError, MysqlError};
 pub(super) const BACKFILL_TASK_CHAN_SIZE: usize = 128;
 /// Go `maxBackfillWorkerSize`.
 const MAX_BACKFILL_WORKER_SIZE: usize = 16;
-/// Go `util.DefaultMaxRetries`.
-const DEFAULT_MAX_RETRIES: usize = 30;
-/// Go `util.RetryInterval`.
-const RETRY_INTERVAL: Duration = Duration::from_millis(500);
 /// Go `UpdateDDLJobReorgCfgInterval`.
 const UPDATE_DDL_JOB_REORG_CFG_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -273,10 +270,8 @@ pub(super) fn load_table_ranges(
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/loadTableRangesNoRetry").is_some() {
         max_retry_times = 1;
     }
-    // Go `util.RunWithRetry`: an invalid split is retried after
-    // `RetryInterval * i`; a PD error is returned at once.
-    let mut i = 1;
-    let ranges = loop {
+    let mut ranges = Vec::new();
+    run_with_retry(max_retry_times, RETRY_INTERVAL, || {
         info(
             "load table ranges from PD",
             vec![pid.clone(), hex_field("start key", start_key), hex_field("end key", end_key)],
@@ -286,30 +281,26 @@ pub(super) fn load_table_ranges(
         {
             let msg = value.string();
             if !msg.is_empty() {
-                return Err(ClusterDdlError::backfill_message(msg));
+                return (false, Err(ClusterDdlError::backfill_message(msg)));
             }
         }
-        let mut ranges = region_store
-            .batch_load_regions_with_key_range(start_key, end_key, limit)
-            .map_err(ClusterDdlError::backfill_message)?;
+        ranges = match region_store.batch_load_regions_with_key_range(start_key, end_key, limit) {
+            Ok(ranges) => ranges,
+            Err(error) => return (false, Err(ClusterDdlError::backfill_message(error))),
+        };
         let mut mock_err = false;
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeLoadRangeFromPD", &mut mock_err);
         if mock_err {
-            return Err(ClusterDdlError::Backfill(DdlPlanError::from(
-                tidb_kv::kv_errors::ERR_TXN_RETRYABLE.gen_with_stack_by_args(&[]),
-            )));
+            return (
+                false,
+                Err(ClusterDdlError::Backfill(DdlPlanError::from(
+                    tidb_kv::kv_errors::ERR_TXN_RETRYABLE.gen_with_stack_by_args(&[]),
+                ))),
+            );
         }
-        match validate_and_fill_ranges(&mut ranges, start_key, end_key) {
-            Ok(()) => break ranges,
-            Err(error) => {
-                if i >= max_retry_times {
-                    return Err(error);
-                }
-                tidb_goruntime::proc::sleep(RETRY_INTERVAL * i as u32);
-                i += 1;
-            }
-        }
-    };
+        // An invalid split is retried.
+        (true, validate_and_fill_ranges(&mut ranges, start_key, end_key))
+    })?;
     info(
         "load table ranges from PD done",
         vec![

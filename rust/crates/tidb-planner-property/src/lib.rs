@@ -193,6 +193,15 @@ impl MppPartitionColumn {
         }
     }
 
+    /// Go's `&MPPPartitionColumn{Col: col, CollateID:
+    /// GetCollateIDByNameForPartition(col.GetType().GetCollate())}`.
+    #[must_use]
+    pub fn from_column(col: tidb_expr::column::Column) -> Self {
+        let collate_id =
+            col.get_static_type().map_or(-1, |tp| get_collate_id_by_name_for_partition(tp.collation_name()));
+        Self { col, collate_id }
+    }
+
     /// Go `IsProjectedUnchanged` (90606ad7e57): the projection outputs this
     /// key under the same column ID and reads its value directly from the
     /// input.
@@ -603,25 +612,6 @@ fn column_string(column: &tidb_expr::column::Column) -> String {
     } else {
         column.orig_name.to_string()
     }
-}
-
-/// Go `ExplainPartitionBy` with the source normalized-column behavior.
-pub fn explain_partition_by(partition_by: &[SortItem], normalized: bool) -> String {
-    if partition_by.is_empty() {
-        return String::new();
-    }
-    let columns = partition_by
-        .iter()
-        .map(|item| {
-            if normalized {
-                tidb_expr::expr_util::column_explain_info_normalized(&item.col)
-            } else {
-                column_string(&item.col)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("partition by {columns}")
 }
 
 /// Go `ExplainColumnList`.

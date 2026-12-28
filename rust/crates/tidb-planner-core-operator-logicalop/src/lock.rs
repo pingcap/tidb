@@ -118,6 +118,23 @@ pub struct SelectLockInfo {
     pub tables: Vec<Vec<String>>,
 }
 
+impl From<&tidb_ast::SelectLock> for SelectLockInfo {
+    fn from(lock: &tidb_ast::SelectLock) -> Self {
+        use tidb_ast::{LockKind, LockWait};
+        let (lock_type, wait_sec) = match (lock.kind, lock.wait) {
+            (LockKind::Update, LockWait::Default) => (SelectLockType::ForUpdate, 0),
+            (LockKind::Update, LockWait::NoWait) => (SelectLockType::ForUpdateNoWait, 0),
+            (LockKind::Update, LockWait::Wait(seconds)) => (SelectLockType::ForUpdateWaitN, seconds),
+            (LockKind::Update, LockWait::SkipLocked) => (SelectLockType::ForUpdateSkipLocked, 0),
+            (LockKind::Share, LockWait::Default) => (SelectLockType::ForShare, 0),
+            (LockKind::Share, LockWait::NoWait) => (SelectLockType::ForShareNoWait, 0),
+            (LockKind::Share, LockWait::Wait(seconds)) => (SelectLockType::ForShareWaitN, seconds),
+            (LockKind::Share, LockWait::SkipLocked) => (SelectLockType::ForShareSkipLocked, 0),
+        };
+        Self { lock_type, wait_sec, tables: lock.of.iter().map(|path| path.to_strings()).collect() }
+    }
+}
+
 /// Go `logicalop.LogicalLock` (`logical_lock.go:27`).
 #[derive(Clone, Debug, Default)]
 pub struct LogicalLock {

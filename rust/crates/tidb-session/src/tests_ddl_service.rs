@@ -30,15 +30,6 @@ impl DdlService for Fake {
         self.0.clone().map_err(|(code, message)| DriverError::Mysql(tidb_terror::MysqlError::sql_error(code, message)))
     }
 
-    /// No table this test drops is cached.
-    fn check_cached_table_ddl(
-        &self,
-        _stmt: &tidb_ast::Stmt,
-        _current_db: &str,
-    ) -> Result<(), DriverError> {
-        Ok(())
-    }
-
     /// A cluster without TiFlash stores.
     fn tiflash_store_count(&self) -> Result<u64, String> {
         Ok(0)

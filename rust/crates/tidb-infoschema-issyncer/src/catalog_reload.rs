@@ -36,6 +36,7 @@
 
 use std::fmt;
 
+use tidb_log::{Field, Value};
 use tidb_model::action_type::ActionType;
 use tidb_model::schema_diff::SchemaDiff;
 use tidb_model::schema_state::SchemaState;
@@ -265,12 +266,33 @@ fn reload_catalog<S: MetaSnapshot>(snapshot: &mut S, current: &SessionExtendedIn
         }
     } else {
         let start = std::time::Instant::now();
-        match apply_diff_range(snapshot, current, loaded, needed, row_ids, cross_ks, is_legacy_next_gen)? {
+        match try_load_schema_diffs(snapshot, current, loaded, needed, row_ids, cross_ks, is_legacy_next_gen) {
             Ok(applied) => {
-                tidb_metrics::domain::LOAD_SCHEMA_DURATION_LOAD_DIFF.observe(start.elapsed().as_secs_f64());
+                let elapsed = start.elapsed();
+                tidb_metrics::domain::LOAD_SCHEMA_DURATION_LOAD_DIFF.observe(elapsed.as_secs_f64());
+                if let ReloadedCatalog::Diffs { catalog, changes, .. } = &applied {
+                    tidb_logutil::bg_logger().info(
+                        "diff load InfoSchema success",
+                        &[
+                            Field::new("isV2", Value::Bool(catalog.is_v2())),
+                            Field::new("currVer", Value::I64(loaded)),
+                            Field::new("neededVer", Value::I64(needed)),
+                            Field::new("gotVer", Value::I64(catalog.schema_meta_version())),
+                            Field::new("elapsed time", Value::Duration(elapsed.as_nanos() as i64)),
+                            Field::string("phyTblIDs", format!("{:?}", changes.phy_tbl_ids)),
+                            Field::string("actionTypes", format!("{:?}", changes.action_types)),
+                        ],
+                    );
+                }
                 return Ok(applied);
             }
-            Err(reason) => reason,
+            Err(reason) => {
+                // Go: "We can fall back to full load, don't need to return
+                // the error."
+                tidb_logutil::bg_logger()
+                    .error("failed to load schema diff", &[Field::string("error", reason.to_string())]);
+                reason
+            }
         }
     };
 
@@ -283,6 +305,7 @@ fn reload_catalog<S: MetaSnapshot>(snapshot: &mut S, current: &SessionExtendedIn
     if let Some(row_ids) = row_ids {
         row_ids.rebuild_all_allocators();
     }
+    let start = std::time::Instant::now();
     let mut catalog = if cross_ks {
         crate::cross_ks::load_info_schema(snapshot)?
     } else {
@@ -292,15 +315,24 @@ fn reload_catalog<S: MetaSnapshot>(snapshot: &mut S, current: &SessionExtendedIn
     // this snapshot, so the full load's own version reading is stepped back
     // the same way rather than trusting the raw counter.
     catalog.set_schema_meta_version(needed);
+    tidb_logutil::bg_logger().info(
+        "full load InfoSchema success",
+        &[
+            Field::new("isV2", Value::Bool(catalog.is_v2())),
+            Field::new("currentSchemaVersion", Value::I64(loaded)),
+            Field::new("neededSchemaVersion", Value::I64(needed)),
+            Field::new("elapsed time", Value::Duration(start.elapsed().as_nanos() as i64)),
+        ],
+    );
     Ok(ReloadedCatalog::Full { catalog, reason })
 }
 
-/// Replays `loaded+1 ..= needed`, or names the first diff that blocked it.
+/// Go `Loader.tryLoadSchemaDiffs`: replays `loaded+1 ..= needed`, or names
+/// what blocked it.
 ///
 /// The catalog is only cloned once, and a refusal discards the partially
 /// advanced copy: the caller never sees a half-applied catalog.
-#[allow(clippy::type_complexity)]
-fn apply_diff_range<S: MetaSnapshot>(
+fn try_load_schema_diffs<S: MetaSnapshot>(
     snapshot: &mut S,
     current: &SessionExtendedInfoSchema,
     loaded: i64,
@@ -308,7 +340,7 @@ fn apply_diff_range<S: MetaSnapshot>(
     row_ids: Option<&dyn tidb_table::table_from_meta::TableAutoIds>,
     cross_ks: bool,
     is_legacy_next_gen: bool,
-) -> Result<Result<ReloadedCatalog, FullReloadReason>, ClusterCatalogError> {
+) -> Result<ReloadedCatalog, FullReloadReason> {
     // Go `InitWithOldInfoSchema`: the diffs apply to a copy over the
     // current version's `DBInfo` pointers.
     let mut diffs = Vec::new();
@@ -317,7 +349,7 @@ fn apply_diff_range<S: MetaSnapshot>(
     for version in loaded + 1..=needed {
         let diff = read_schema_diff(snapshot, version)?;
         if let Some(diff) = &diff {
-            if diff.regenerate_schema_map { return Ok(Err(FullReloadReason::RegenerateSchemaMap { version })); }
+            if diff.regenerate_schema_map { return Err(FullReloadReason::RegenerateSchemaMap { version }); }
             table_ids.extend([diff.table_id, diff.old_table_id]);
             for affected in diff.affected_options.iter_handles().flatten() {
                 let affected = affected.read();
@@ -336,7 +368,7 @@ fn apply_diff_range<S: MetaSnapshot>(
             _ => None,
         };
         if mocked.is_some() && first == mocked {
-            return Ok(Err(FullReloadReason::DiffLoadFailed { detail: "mock error".to_owned() }));
+            return Err(FullReloadReason::DiffLoadFailed { detail: "mock error".to_owned() });
         }
     }
     let mut catalog = if cross_ks {
@@ -356,6 +388,10 @@ fn apply_diff_range<S: MetaSnapshot>(
         let Some(diff) = diff else {
             // Go skips an empty diff: the version-bumping transaction committed
             // and the DDL's did not, so the version carries no change at all.
+            tidb_logutil::bg_logger().info(
+                "diff load InfoSchema get empty schema diff",
+                &[Field::new("version", Value::I64(version))],
+            );
             catalog.set_schema_meta_version(version);
             catalog.record_empty_schema_version(version);
             continue;
@@ -365,12 +401,9 @@ fn apply_diff_range<S: MetaSnapshot>(
             continue;
         }
         if diff.regenerate_schema_map {
-            return Ok(Err(FullReloadReason::RegenerateSchemaMap { version }));
+            return Err(FullReloadReason::RegenerateSchemaMap { version });
         }
-        let ids = match apply_schema_diff(snapshot, &mut catalog, &diff)? {
-            Ok(ids) => ids,
-            Err(reason) => return Ok(Err(reason)),
-        };
+        let ids = apply_diff(snapshot, &mut catalog, &diff)?;
         if let Some(row_ids) = row_ids {
             rebuild_changed_allocators(row_ids, &diff, &ids);
         }
@@ -389,12 +422,12 @@ fn apply_diff_range<S: MetaSnapshot>(
     }
     let mut version = catalog.schema_meta_version();
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/infoschema/issyncer/afterLoadSchemaDiffs", &mut version);
-    Ok(Ok(ReloadedCatalog::Diffs {
+    Ok(ReloadedCatalog::Diffs {
         previous_version: loaded,
         catalog,
         applied,
         changes,
-    }))
+    })
 }
 
 /// Go `canSkipSchemaCheckerDDL`: a TiFlash replica change never invalidates
@@ -440,323 +473,279 @@ fn rebuild_changed_allocators(row_ids: &dyn tidb_table::table_from_meta::TableAu
     }
 }
 
-/// One applied diff: the physical table IDs it touched (Go `ApplyDiff`'s
-/// `[]int64`), or why it could not be applied incrementally.
-type AppliedDiff = Result<Result<Vec<i64>, FullReloadReason>, ClusterCatalogError>;
+/// The physical table IDs a diff touched (Go `ApplyDiff`'s `[]int64`), or why
+/// the loader must take the full load instead.
+type AppliedDiff = Result<Vec<i64>, FullReloadReason>;
 
-/// Applies one diff, or names why it cannot be applied incrementally.
-///
-/// Go `Builder.ApplyDiff` (`builder.go:70-115`), case for case. Its
-/// `default:` is a real default here too (`applyDefaultAction`), so every
-/// action kind Go applies through the one-table-in-place path is applied the
-/// same way. A refusal is not a failure -- it is the caller's signal to take
-/// the full load, which is always correct -- and it happens exactly where
-/// Go's own applier returns an error the loader would then turn into a full
-/// load: a database, table or policy the diff names that is not there.
+/// Go `LoadWithTS` over any `tryLoadSchemaDiffs` error: "We can fall back to
+/// full load, don't need to return the error."
+impl From<ClusterCatalogError> for FullReloadReason {
+    fn from(error: ClusterCatalogError) -> Self {
+        Self::DiffLoadFailed { detail: error.to_string() }
+    }
+}
+
+/// Go `Builder.ApplyDiff`, case for case: applies one diff, or names why it
+/// cannot be applied incrementally.
 ///
 /// What this catalog does not keep, Go's appliers for it touch nothing else:
-/// masking policies (their own map),
 /// placement bundles, auto-ID allocators, `sortedTablesBuckets` and the
-/// temporary-table set (in-memory caches). A full load reads none of those
-/// either, so applying their diffs as no-ops is the same catalog a full load
-/// would produce, not a guess.
+/// temporary-table set. A full load reads none of those either.
 ///
-/// The IDs answered are Go's, case for case: the tables (and partitions,
-/// `appendAffectedIDs`) the diff dropped or (re)created, which the schema
-/// validator records against the version so a transaction planned before it
-/// can be refused at commit.
-fn apply_schema_diff<S: MetaSnapshot>(
+/// The IDs answered are the tables (and partitions) the diff dropped or
+/// (re)created, which the schema validator records against the version so a
+/// transaction planned before it can be refused at commit.
+fn apply_diff<S: MetaSnapshot>(
     snapshot: &mut S,
     catalog: &mut SessionExtendedInfoSchema,
     diff: &SchemaDiff,
 ) -> AppliedDiff {
-    let version = diff.version;
     match diff.action_type {
-        // Go `applyCreateSchema` (`builder.go:698-712`): the database read
-        // from the store, with no tables yet.
-        ActionType::ACTION_CREATE_SCHEMA => {
-            let Some(info) = read_database(snapshot, diff.schema_id)? else {
-                return Ok(Err(missing(
-                    version,
-                    format!("database {}", diff.schema_id),
-                )));
-            };
-            catalog.drop_schema_by_id(info.id);
-            catalog.create_schema_tables_for_db(GoShared::new(info));
-            Ok(Ok(Vec::new()))
-        }
-        // Go `applyDropSchema` (`builder.go:747-771`): absent is a no-op;
-        // every table of the database is answered as dropped.
-        ActionType::ACTION_DROP_SCHEMA => {
-            let mut ids = Vec::new();
-            if let Some(database) = catalog.drop_schema_by_id(diff.schema_id) {
-                for table in database.read().deprecated_tables.iter_deref() {
-                    affected_ids(&table.read(), &mut ids);
-                }
-            }
-            Ok(Ok(ids))
-        }
-        // Go `ApplyDiff`: `refreshMaskingPoliciesForTableIDs` first.
+        ActionType::ACTION_CREATE_SCHEMA => apply_create_schema(snapshot, catalog, diff),
+        ActionType::ACTION_DROP_SCHEMA => Ok(apply_drop_schema(catalog, diff)),
         ActionType::ACTION_RECOVER_SCHEMA => {
+            // Go `refreshMaskingPoliciesForTableIDs`.
             catalog.reset_masking_policy_cache();
-            recover_schema(snapshot, catalog, diff)
+            apply_recover_schema(snapshot, catalog, diff)
         }
-        ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE => modify_schema(
-            snapshot,
-            catalog,
-            version,
-            diff.schema_id,
-            |loaded, fresh| {
+        ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE => {
+            // Go `applyModifySchemaCharsetAndCollate`.
+            modify_schema(snapshot, catalog, diff, |loaded, fresh| {
                 loaded.charset = fresh.charset;
                 loaded.collate = fresh.collate;
-            },
-        ),
-        ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT => modify_schema(
-            snapshot,
-            catalog,
-            version,
-            diff.schema_id,
-            |loaded, fresh| {
+            })
+        }
+        ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT => {
+            // Go `applyModifySchemaDefaultPlacement`.
+            modify_schema(snapshot, catalog, diff, |loaded, fresh| {
                 loaded.placement_policy_ref = fresh.placement_policy_ref;
-            },
-        ),
-        // Go `applyModifySchemaReadOnly` (bf712cf67f6): the database read
-        // back from meta lends the cached one its flag.
-        ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY => modify_schema(
-            snapshot,
-            catalog,
-            version,
-            diff.schema_id,
-            |loaded, fresh| {
-                loaded.read_only = fresh.read_only;
-            },
-        ),
-        // Go `applyCreateOrAlterResourceGroup` (`builder_misc.go:74-86`):
-        // the group the diff names, read back from meta, replaces the one of
-        // that name.
+            })
+        }
+        ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY => {
+            // Go `applyModifySchemaReadOnly`.
+            modify_schema(snapshot, catalog, diff, |loaded, fresh| loaded.read_only = fresh.read_only)
+        }
+        ActionType::ACTION_CREATE_PLACEMENT_POLICY | ActionType::ACTION_ALTER_PLACEMENT_POLICY => {
+            apply_create_policy(snapshot, catalog, diff)
+        }
+        ActionType::ACTION_DROP_PLACEMENT_POLICY => {
+            catalog.delete_policy_by_id(diff.schema_id);
+            Ok(Vec::new())
+        }
         ActionType::ACTION_CREATE_RESOURCE_GROUP | ActionType::ACTION_ALTER_RESOURCE_GROUP => {
             let group = with_meta_reader(snapshot, |meta| meta.resource_group(diff.schema_id))?;
             catalog.set_resource_group((*group).clone());
-            Ok(Ok(Vec::new()))
+            Ok(Vec::new())
         }
-        // Go `applyDropResourceGroup` (`:88-95`): the group with the diff's
-        // ID leaves the map.
         ActionType::ACTION_DROP_RESOURCE_GROUP => {
             catalog.delete_resource_group_by_id(diff.schema_id);
-            Ok(Ok(Vec::new()))
+            Ok(Vec::new())
         }
-        // Go `applyCreatePolicy` / `applyAlterPolicy` (`builder_misc.go:25-60`):
-        // the policy the diff names, read back from meta, replaces the one
-        // with that id.
-        ActionType::ACTION_CREATE_PLACEMENT_POLICY | ActionType::ACTION_ALTER_PLACEMENT_POLICY => {
-            let policy = with_meta_reader(snapshot, |meta| match meta.policy(diff.schema_id) {
-                Ok(policy) => Ok(Some(policy)),
-                Err(tidb_meta::MetaError::PolicyIdNotExists(_)) => Ok(None),
-                Err(error) => Err(error),
-            })?;
-            let Some(policy) = policy else {
-                return Ok(Err(missing(version, format!("policy {}", diff.schema_id))));
-            };
-            catalog.delete_policy_by_id(policy.id);
-            catalog.set_policy(policy);
-            Ok(Ok(Vec::new()))
-        }
-        // Go `applyDropPolicy` (`:62-72`): the policy with the diff's id
-        // leaves the map.
-        ActionType::ACTION_DROP_PLACEMENT_POLICY => {
-            catalog.delete_policy_by_id(diff.schema_id);
-            Ok(Ok(Vec::new()))
-        }
-        // Go `applyMaskingPolicyChange` (`builder.go:412-415`) touches only
-        // the masking-policy map, reset by the diff builder.
         ActionType::ACTION_CREATE_MASKING_POLICY
         | ActionType::ACTION_ALTER_MASKING_POLICY
         | ActionType::ACTION_DROP_MASKING_POLICY => {
             catalog.reset_masking_policy_cache();
-            Ok(Ok(Vec::new()))
+            Ok(Vec::new())
         }
-        // Go `applyTruncateTableOrPartition`, `applyDropTableOrPartition`,
-        // `applyRecoverTable` and `applyReorganizePartition`
-        // (`builder.go:260-320`, `:397-410`): one `applyTableUpdate`, then
-        // bundle bookkeeping only. `AffectedOpts` name partitions there, for
-        // the bundles -- they are not tables to reload; a truncated
-        // partition's old ID is still answered as changed
-        // (`builder.go:275-281`).
-        ActionType::ACTION_TRUNCATE_TABLE_PARTITION
-        | ActionType::ACTION_TRUNCATE_TABLE
-        | ActionType::ACTION_DROP_TABLE
+        ActionType::ACTION_TRUNCATE_TABLE_PARTITION | ActionType::ACTION_TRUNCATE_TABLE => {
+            apply_truncate_table_or_partition(snapshot, catalog, diff)
+        }
+        ActionType::ACTION_DROP_TABLE
         | ActionType::ACTION_DROP_TABLE_PARTITION
         | ActionType::ACTION_DROP_MATERIALIZED_VIEW
         | ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG
-        | ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW
-        | ActionType::ACTION_RECOVER_TABLE
+        | ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW => {
+            apply_drop_table_or_partition(snapshot, catalog, diff)
+        }
+        ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER => {
+            apply_mview_refresh_out_of_place_cutover(snapshot, catalog, diff)
+        }
+        // Go `applyRecoverTable` and `applyReorganizePartition` follow the
+        // update with bundle bookkeeping only: their `AffectedOpts` name
+        // partitions, not tables to reload.
+        ActionType::ACTION_RECOVER_TABLE
         | ActionType::ACTION_REORGANIZE_PARTITION
         | ActionType::ACTION_REMOVE_PARTITIONING
-        | ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
-            let mut ids = match apply_table_update(snapshot, catalog, diff)? {
-                Ok(ids) => ids,
-                Err(reason) => return Ok(Err(reason)),
-            };
-            if diff.action_type == ActionType::ACTION_TRUNCATE_TABLE_PARTITION {
-                for affected in diff.affected_options.iter_handles() {
-                    let affected =
-                        affected.expect("nil affected option in truncate-partition schema diff");
-                    ids.push(affected.read().old_table_id);
-                }
-            }
-            // Go master: a materialized view drop rewrote its related tables
-            // in the same transaction, so each affected option with a schema
-            // is reloaded (as a `ModifyTableComment` diff) rather than taken
-            // for a bundle ID.
-            if matches!(
-                diff.action_type,
-                ActionType::ACTION_DROP_MATERIALIZED_VIEW
-                    | ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG
-                    | ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW
-            ) {
-                for affected in diff.affected_options.iter_handles() {
-                    let affected = affected.expect("nil affected option in schema diff");
-                    let affected = affected.read();
-                    if affected.schema_id == 0 && affected.old_schema_id == 0 {
-                        continue;
-                    }
-                    let reload = SchemaDiff {
-                        version: diff.version,
-                        action_type: ActionType::ACTION_MODIFY_TABLE_COMMENT,
-                        schema_id: affected.schema_id,
-                        table_id: affected.table_id,
-                        old_schema_id: affected.old_schema_id,
-                        old_table_id: affected.old_table_id,
-                        ..SchemaDiff::default()
-                    };
-                    match apply_table_update(snapshot, catalog, &reload)? {
-                        Ok(more) => ids.extend(more),
-                        Err(reason) => return Ok(Err(reason)),
-                    }
-                }
-            }
-            Ok(Ok(ids))
-        }
-        // Go `applyCreateTables` (`builder.go:117-119`): every created table
-        // is an `AffectedOption`, each replayed as its own `CreateTable`.
-        ActionType::ACTION_CREATE_TABLES => apply_affected_opts(
-            snapshot,
-            catalog,
-            diff,
-            ActionType::ACTION_CREATE_TABLE,
-            "nil affected option in create-tables schema diff",
-        ),
+        | ActionType::ACTION_ALTER_TABLE_PARTITIONING => apply_table_update(snapshot, catalog, diff),
+        ActionType::ACTION_CREATE_TABLES => apply_create_tables(snapshot, catalog, diff),
         ActionType::ACTION_EXCHANGE_TABLE_PARTITION => {
-            exchange_table_partition(snapshot, catalog, diff)
+            apply_exchange_table_partition(snapshot, catalog, diff)
         }
-        // Go returns `[]int64{-1}` and changes nothing: a flashback whose
-        // diff demands the whole map be rebuilt carries `RegenerateSchemaMap`
-        // and never reaches here. `-1` is the "every table" ID the validator
-        // matches against any transaction.
-        ActionType::ACTION_FLASHBACK_CLUSTER => Ok(Ok(vec![-1])),
-        ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER => {
-            mview_refresh_out_of_place_cutover(snapshot, catalog, diff)
-        }
-        ActionType::ACTION_REFRESH_META => refresh_meta(snapshot, catalog, diff),
-        // Go `applyDefaultAction` (`builder.go:471-478`): the diff's own
-        // table, then every `AffectedOption` replayed with the same action.
-        _ => {
-            let mut ids = match apply_table_update(snapshot, catalog, diff)? {
-                Ok(ids) => ids,
-                Err(reason) => return Ok(Err(reason)),
-            };
-            match apply_affected_opts(
-                snapshot,
-                catalog,
-                diff,
-                diff.action_type,
-                "nil affected option in schema diff",
-            )? {
-                Ok(more) => ids.extend(more),
-                Err(reason) => return Ok(Err(reason)),
-            }
-            Ok(Ok(ids))
-        }
+        // A flashback whose diff demands the whole map be rebuilt carries
+        // `RegenerateSchemaMap` and never reaches here. `-1` is the "every
+        // table" ID the validator matches against any transaction.
+        ActionType::ACTION_FLASHBACK_CLUSTER => Ok(vec![-1]),
+        ActionType::ACTION_REFRESH_META => apply_refresh_meta(snapshot, catalog, diff),
+        _ => apply_default_action(snapshot, catalog, diff),
     }
 }
 
-/// Go master `applyMViewRefreshOutOfPlaceCutover`: the old materialized
-/// view is dropped, and the shadow table, which already exists under its own
-/// name, is dropped and recreated with the metadata the cutover wrote.
-fn mview_refresh_out_of_place_cutover<S: MetaSnapshot>(
+/// Go `applyCreateSchema`: the database read from the store, with no tables
+/// yet.
+fn apply_create_schema<S: MetaSnapshot>(
     snapshot: &mut S,
     catalog: &mut SessionExtendedInfoSchema,
     diff: &SchemaDiff,
 ) -> AppliedDiff {
-    let version = diff.version;
+    let info = read_database(snapshot, diff.schema_id)?
+        .ok_or_else(|| missing(diff.version, format!("database {}", diff.schema_id)))?;
+    catalog.drop_schema_by_id(info.id);
+    catalog.create_schema_tables_for_db(GoShared::new(info));
+    Ok(Vec::new())
+}
+
+/// Go `applyDropSchema`: absent is a no-op; every table of the database is
+/// answered as dropped.
+fn apply_drop_schema(catalog: &mut SessionExtendedInfoSchema, diff: &SchemaDiff) -> Vec<i64> {
+    let mut ids = Vec::new();
+    if let Some(database) = catalog.drop_schema_by_id(diff.schema_id) {
+        for table in database.read().deprecated_tables.iter_deref() {
+            append_affected_ids(&mut ids, &table.read());
+        }
+    }
+    ids
+}
+
+/// Go `applyCreatePolicy` and `applyAlterPolicy`, which differ in their
+/// bundles only: the policy the diff names replaces the one with that ID.
+fn apply_create_policy<S: MetaSnapshot>(
+    snapshot: &mut S,
+    catalog: &mut SessionExtendedInfoSchema,
+    diff: &SchemaDiff,
+) -> AppliedDiff {
+    let policy = with_meta_reader(snapshot, |meta| match meta.policy(diff.schema_id) {
+        Ok(policy) => Ok(Some(policy)),
+        Err(tidb_meta::MetaError::PolicyIdNotExists(_)) => Ok(None),
+        Err(error) => Err(error),
+    })?
+    .ok_or_else(|| missing(diff.version, format!("policy {}", diff.schema_id)))?;
+    catalog.delete_policy_by_id(policy.id);
+    catalog.set_policy(policy);
+    Ok(Vec::new())
+}
+
+/// Go `applyTruncateTableOrPartition`: a truncated partition's old ID is
+/// answered as changed, so DML on the table's other partitions goes on.
+fn apply_truncate_table_or_partition<S: MetaSnapshot>(
+    snapshot: &mut S,
+    catalog: &mut SessionExtendedInfoSchema,
+    diff: &SchemaDiff,
+) -> AppliedDiff {
+    let mut ids = apply_table_update(snapshot, catalog, diff)?;
+    if diff.action_type == ActionType::ACTION_TRUNCATE_TABLE_PARTITION {
+        for affected in diff.affected_options.iter_handles() {
+            let affected = affected.expect("nil affected option in truncate-partition schema diff");
+            ids.push(affected.read().old_table_id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Go `applyDropTableOrPartition`: a materialized view drop rewrote its
+/// related tables in the same transaction, so each affected option with a
+/// schema is reloaded (as a `ModifyTableComment` diff).
+fn apply_drop_table_or_partition<S: MetaSnapshot>(
+    snapshot: &mut S,
+    catalog: &mut SessionExtendedInfoSchema,
+    diff: &SchemaDiff,
+) -> AppliedDiff {
+    let mut ids = apply_table_update(snapshot, catalog, diff)?;
+    if matches!(diff.action_type, ActionType::ACTION_DROP_TABLE | ActionType::ACTION_DROP_TABLE_PARTITION) {
+        return Ok(ids);
+    }
+    for affected in diff.affected_options.iter_handles() {
+        let affected = affected.expect("nil affected option in schema diff");
+        let reload = affected_diff(diff, ActionType::ACTION_MODIFY_TABLE_COMMENT, &affected.read());
+        if reload.schema_id != 0 || reload.old_schema_id != 0 {
+            ids.extend(apply_table_update(snapshot, catalog, &reload)?);
+        }
+    }
+    Ok(ids)
+}
+
+/// Go `applyCreateTables`: every created table is an `AffectedOption`, each
+/// replayed as its own `CreateTable`.
+fn apply_create_tables<S: MetaSnapshot>(
+    snapshot: &mut S,
+    catalog: &mut SessionExtendedInfoSchema,
+    diff: &SchemaDiff,
+) -> AppliedDiff {
+    apply_affected_opts(snapshot, catalog, Vec::new(), diff, ActionType::ACTION_CREATE_TABLE)
+}
+
+/// Go `applyDefaultAction`: the diff's own table, then every
+/// `AffectedOption` replayed with the same action.
+fn apply_default_action<S: MetaSnapshot>(
+    snapshot: &mut S,
+    catalog: &mut SessionExtendedInfoSchema,
+    diff: &SchemaDiff,
+) -> AppliedDiff {
+    let ids = apply_table_update(snapshot, catalog, diff)?;
+    apply_affected_opts(snapshot, catalog, ids, diff, diff.action_type)
+}
+
+/// Go `applyMViewRefreshOutOfPlaceCutover`: the old materialized view is
+/// dropped, and the shadow table, which already exists under its own name, is
+/// dropped and recreated with the metadata the cutover wrote.
+fn apply_mview_refresh_out_of_place_cutover<S: MetaSnapshot>(
+    snapshot: &mut S,
+    catalog: &mut SessionExtendedInfoSchema,
+    diff: &SchemaDiff,
+) -> AppliedDiff {
     if catalog.schema_by_id(diff.schema_id).is_none() {
-        return Ok(Err(missing(version, format!("unknown database {}", diff.schema_id))));
+        return Err(missing(diff.version, format!("unknown database {}", diff.schema_id)));
     }
     let (old_table_id, new_table_id) = (diff.old_table_id, diff.table_id);
-    let mut ids = Vec::new();
-    for dropped in [Some(old_table_id), (new_table_id != old_table_id).then_some(new_table_id)].into_iter().flatten() {
-        if table_id_is_valid(dropped) {
-            match drop_table(catalog, version, diff.schema_id, dropped)? {
-                Ok(more) => ids.extend(more),
-                Err(reason) => return Ok(Err(reason)),
-            }
-        }
+    let mut ids = apply_drop_table(catalog, diff, diff.schema_id, old_table_id)?;
+    if new_table_id != old_table_id {
+        ids.extend(apply_drop_table(catalog, diff, diff.schema_id, new_table_id)?);
     }
     if table_id_is_valid(new_table_id) {
-        match create_table(snapshot, catalog, version, diff.schema_id, new_table_id, diff.action_type)? {
-            Ok(created) => ids.extend(created),
-            Err(reason) => return Ok(Err(reason)),
-        }
+        ids.extend(apply_create_table(snapshot, catalog, diff, new_table_id)?);
     }
-    match apply_affected_opts(snapshot, catalog, diff, diff.action_type, "nil affected option in schema diff")? {
-        Ok(more) => ids.extend(more),
-        Err(reason) => return Ok(Err(reason)),
-    }
-    Ok(Ok(ids))
+    apply_affected_opts(snapshot, catalog, ids, diff, diff.action_type)
 }
 
-/// Go `appendAffectedIDs` (`builder.go:688-696`): the table's ID and, for a
-/// partitioned table, every partition's.
-fn affected_ids(table: &tidb_model::table_info::TableInfo, into: &mut Vec<i64>) {
-    into.push(table.id);
+/// Go `appendAffectedIDs`: the table's ID and, for a partitioned table, every
+/// partition's.
+fn append_affected_ids(affected: &mut Vec<i64>, table: &tidb_model::table_info::TableInfo) {
+    affected.push(table.id);
     if let Some(partition) = table.get_partition_info() {
         let definitions = partition.read().definitions.snapshot();
-        into.extend(definitions.iter().map(|definition| definition.id));
+        affected.extend(definitions.iter().map(|definition| definition.id));
     }
 }
 
-/// Go `Builder.applyAffectedOpts` (`builder.go:450-469`): each option is
-/// replayed as its own diff of type `action` through the whole dispatch. Go
+/// The diff of type `action` one `AffectedOption` of `diff` stands for.
+fn affected_diff(diff: &SchemaDiff, action: ActionType, affected: &tidb_model::AffectedOption) -> SchemaDiff {
+    SchemaDiff {
+        version: diff.version,
+        action_type: action,
+        schema_id: affected.schema_id,
+        table_id: affected.table_id,
+        old_schema_id: affected.old_schema_id,
+        old_table_id: affected.old_table_id,
+        ..SchemaDiff::default()
+    }
+}
+
+/// Go `Builder.applyAffectedOpts`: each option is replayed as its own diff of
+/// type `action` through the whole dispatch, its IDs following `ids`. Go
 /// dereferences each `*AffectedOption`, so a stored null element is corrupt
 /// metadata and panics rather than being silently skipped.
 fn apply_affected_opts<S: MetaSnapshot>(
     snapshot: &mut S,
     catalog: &mut SessionExtendedInfoSchema,
+    mut ids: Vec<i64>,
     diff: &SchemaDiff,
     action: ActionType,
-    nil_message: &'static str,
 ) -> AppliedDiff {
-    let mut ids = Vec::new();
     for affected in diff.affected_options.iter_handles() {
-        let affected = affected.expect(nil_message);
-        let affected_diff = {
-            let affected = affected.read();
-            SchemaDiff {
-                version: diff.version,
-                action_type: action,
-                schema_id: affected.schema_id,
-                table_id: affected.table_id,
-                old_schema_id: affected.old_schema_id,
-                old_table_id: affected.old_table_id,
-                ..SchemaDiff::default()
-            }
-        };
-        match apply_schema_diff(snapshot, catalog, &affected_diff)? {
-            Ok(more) => ids.extend(more),
-            Err(reason) => return Ok(Err(reason)),
-        }
+        let affected = affected.expect("nil affected option in schema diff");
+        let affected_diff = affected_diff(diff, action, &affected.read());
+        ids.extend(apply_diff(snapshot, catalog, &affected_diff)?);
     }
-    Ok(Ok(ids))
+    Ok(ids)
 }
 
 /// Go `tableIDIsValid`.
@@ -766,7 +755,7 @@ const fn table_id_is_valid(table_id: i64) -> bool {
 
 /// Go `Builder.getTableIDs` (`builder.go:480-528`): which table ID a diff
 /// drops and which it (re)creates. `0` on either side means "none".
-fn table_ids<S: MetaSnapshot>(
+fn get_table_ids<S: MetaSnapshot>(
     snapshot: &mut S,
     diff: &SchemaDiff,
 ) -> Result<(i64, i64), ClusterCatalogError> {
@@ -807,137 +796,93 @@ fn table_ids<S: MetaSnapshot>(
     })
 }
 
-/// Go `Builder.applyTableUpdate` (`builder.go:590-620`) with
-/// `dropTableForUpdate` (`:546-579`) inlined: the diff's database must be
-/// loaded; the old table, if any, is dropped -- from the OLD database when a
-/// rename crossed databases, since Go's one `dbInfo` is resolved from the new
-/// `SchemaID` throughout -- and the new one, if any, is read from the store
-/// and added. V1 resets its masking-policy cache here; V2 does not.
-/// The catalog rebuilds table maps when a database changes.
-///
-/// The IDs answered are Go's `tblIDs`: the dropped table's (`applyDropTable`,
-/// only when it was loaded and is not the created one) then the created
-/// table's (`applyCreateTable`, except for a truncated partition).
+/// Go `Builder.applyTableUpdate`: the diff's database must be loaded; the old
+/// table, if any, is dropped and the new one, if any, is read from the store
+/// and added. The IDs answered are the dropped table's then the created
+/// table's, except for a truncated partition.
 fn apply_table_update<S: MetaSnapshot>(
     snapshot: &mut S,
     catalog: &mut SessionExtendedInfoSchema,
     diff: &SchemaDiff,
 ) -> AppliedDiff {
-    let version = diff.version;
     if catalog.schema_by_id(diff.schema_id).is_none() {
-        return Ok(Err(missing(
-            version,
-            format!("unknown database {}", diff.schema_id),
-        )));
+        return Err(missing(diff.version, format!("unknown database {}", diff.schema_id)));
     }
-    let (old_table_id, new_table_id) = table_ids(snapshot, diff)?;
-    let mut ids = Vec::new();
-    if table_id_is_valid(old_table_id) {
-        let is_rename = matches!(
-            diff.action_type,
-            ActionType::ACTION_RENAME_TABLE | ActionType::ACTION_RENAME_TABLES
-        );
-        let drop_from = if is_rename && diff.old_schema_id != diff.schema_id {
-            diff.old_schema_id
-        } else {
-            diff.schema_id
-        };
-        match drop_table(catalog, version, drop_from, old_table_id)? {
-            // Go `dropTableForUpdate`: "Update tblIDs only when oldTableID !=
-            // newTableID because applyCreateTable() also updates tblIDs."
-            Ok(dropped) if old_table_id != new_table_id => ids.extend(dropped),
-            Ok(_) => {}
-            Err(reason) => return Ok(Err(reason)),
-        }
-    }
+    let (old_table_id, new_table_id) = get_table_ids(snapshot, diff)?;
+    let mut ids = drop_table_for_update(catalog, new_table_id, old_table_id, diff)?;
     if table_id_is_valid(new_table_id) {
-        match create_table(
-            snapshot,
-            catalog,
-            version,
-            diff.schema_id,
-            new_table_id,
-            diff.action_type,
-        )? {
-            Ok(created) => {
-                if diff.action_type != ActionType::ACTION_TRUNCATE_TABLE_PARTITION {
-                    ids.extend(created);
-                }
-            }
-            Err(reason) => return Ok(Err(reason)),
+        let created = apply_create_table(snapshot, catalog, diff, new_table_id)?;
+        if diff.action_type != ActionType::ACTION_TRUNCATE_TABLE_PARTITION {
+            ids.extend(created);
         }
     }
-    // Go `applyTableUpdate` and `applyTableUpdateV2`.
     if tidb_infoschema::masking_policy::need_refresh_masking_policies_for_table_diff(diff) {
         catalog.reset_masking_policy_cache();
     }
-    Ok(Ok(ids))
+    Ok(ids)
 }
 
-/// Go `Builder.applyRecoverSchema` (`builder.go:774-788`): the database must
-/// not be loaded yet, and comes back with its tables. `RECOVER SCHEMA`'s own
-/// diff always sets `ReadTableFromMeta` (`schema_version.go:280`), which has
-/// Go list the database's tables from the store instead of trusting the
-/// diff's `AffectedOpts`; the listing here is the same one the full load
-/// uses, at this snapshot. Every table that comes back is answered as
-/// created, as Go's `applyCreateTables` over the listing answers.
-fn recover_schema<S: MetaSnapshot>(
+/// Go `dropTableForUpdate`: the old table leaves the OLD database when a
+/// rename crossed databases. "Update tblIDs only when oldTableID != newTableID
+/// because applyCreateTable() also updates tblIDs."
+fn drop_table_for_update(
+    catalog: &mut SessionExtendedInfoSchema,
+    new_table_id: i64,
+    old_table_id: i64,
+    diff: &SchemaDiff,
+) -> AppliedDiff {
+    let is_rename = matches!(diff.action_type, ActionType::ACTION_RENAME_TABLE | ActionType::ACTION_RENAME_TABLES);
+    let drop_from = if is_rename { diff.old_schema_id } else { diff.schema_id };
+    let dropped = apply_drop_table(catalog, diff, drop_from, old_table_id)?;
+    Ok(if old_table_id == new_table_id { Vec::new() } else { dropped })
+}
+
+/// Go `Builder.applyRecoverSchema`: the database must not be loaded yet, and
+/// comes back with its tables. A diff with `ReadTableFromMeta` has them
+/// listed from the store instead of its `AffectedOpts`; every table that
+/// comes back is answered as created.
+fn apply_recover_schema<S: MetaSnapshot>(
     snapshot: &mut S,
     catalog: &mut SessionExtendedInfoSchema,
     diff: &SchemaDiff,
 ) -> AppliedDiff {
     let version = diff.version;
-    if catalog.schema_by_id(diff.schema_id).is_some()
-    {
-        return Ok(Err(FullReloadReason::ConflictingObject {
-            version,
-            detail: format!("database {} which is already loaded", diff.schema_id),
-        }));
+    if catalog.schema_by_id(diff.schema_id).is_some() {
+        let detail = format!("database {} which is already loaded", diff.schema_id);
+        return Err(FullReloadReason::ConflictingObject { version, detail });
     }
-    let Some(info) = read_database(snapshot, diff.schema_id)? else {
-        return Ok(Err(missing(
-            version,
-            format!("database {}", diff.schema_id),
-        )));
-    };
-    if diff.read_table_from_meta {
-        let mut info = info;
-        let tables = list_tables(snapshot, info.id)?;
-        let mut ids = Vec::new();
-        for table in &tables {
-            affected_ids(table, &mut ids);
-        }
-        info.deprecated_tables = tables.into();
+    let mut info = read_database(snapshot, diff.schema_id)?
+        .ok_or_else(|| missing(version, format!("database {}", diff.schema_id)))?;
+    if !diff.read_table_from_meta {
         catalog.create_schema_tables_for_db(GoShared::new(info));
-        return Ok(Ok(ids));
+        return apply_create_tables(snapshot, catalog, diff);
     }
+    let tables = list_tables(snapshot, info.id)?;
+    let mut ids = Vec::new();
+    for table in &tables {
+        append_affected_ids(&mut ids, table);
+    }
+    info.deprecated_tables = tables.into();
     catalog.create_schema_tables_for_db(GoShared::new(info));
-    apply_affected_opts(
-        snapshot,
-        catalog,
-        diff,
-        ActionType::ACTION_CREATE_TABLE,
-        "nil affected option in recover-schema schema diff",
-    )
+    Ok(ids)
 }
 
-/// Go `applyModifySchemaCharsetAndCollate` / `applyModifySchemaDefaultPlacement`
-/// (`builder.go:714-745`): re-read the `DBInfo` and copy the changed fields
-/// onto the loaded one. No table is answered as changed.
+/// The body Go's `applyModifySchema…` functions share: the database read back
+/// from the store lends the loaded one its changed fields. No table is
+/// answered as changed.
 fn modify_schema<S: MetaSnapshot>(
     snapshot: &mut S,
     catalog: &mut SessionExtendedInfoSchema,
-    version: i64,
-    db_id: i64,
+    diff: &SchemaDiff,
     apply: impl FnOnce(&mut tidb_model::db::DBInfo, tidb_model::db::DBInfo),
 ) -> AppliedDiff {
-    let Some(fresh) = read_database(snapshot, db_id)? else {
-        return Ok(Err(missing(version, format!("database {db_id}"))));
-    };
+    let db_id = diff.schema_id;
+    let fresh = read_database(snapshot, db_id)?
+        .ok_or_else(|| missing(diff.version, format!("database {db_id}")))?;
     if !catalog.edit_schema_by_id(db_id, |database| apply(database, fresh)) {
-        return Ok(Err(missing(version, format!("unknown database {db_id}"))));
+        return Err(missing(diff.version, format!("unknown database {db_id}")));
     }
-    Ok(Ok(Vec::new()))
+    Ok(Vec::new())
 }
 
 /// Go `applyExchangeTablePartition` (`builder.go:322-395`): the non-partitioned
@@ -948,7 +893,7 @@ fn modify_schema<S: MetaSnapshot>(
 /// write every node performs, the DDL-running Go nodes included, and this
 /// catalog keeps no allocator state for it to feed. A full load would not
 /// make it either.
-fn exchange_table_partition<S: MetaSnapshot>(
+fn apply_exchange_table_partition<S: MetaSnapshot>(
     snapshot: &mut S,
     catalog: &mut SessionExtendedInfoSchema,
     diff: &SchemaDiff,
@@ -967,16 +912,10 @@ fn exchange_table_partition<S: MetaSnapshot>(
     // Not yet public: the diff names one table in place, and the partitioned
     // table only if the first option carries its database.
     if diff.old_table_id == diff.table_id && diff.old_schema_id == diff.schema_id {
-        let nt_ids = match apply_table_update(snapshot, catalog, diff)? {
-            Ok(ids) => ids,
-            Err(reason) => return Ok(Err(reason)),
+        let nt_ids = apply_table_update(snapshot, catalog, diff)?;
+        let Some((_, pt_id, pt_schema_id)) = first_affected(diff).filter(|affected| affected.2 != 0) else {
+            return Ok(nt_ids);
         };
-        let Some((_, pt_id, pt_schema_id)) = first_affected(diff) else {
-            return Ok(Ok(nt_ids));
-        };
-        if pt_schema_id == 0 {
-            return Ok(Ok(nt_ids));
-        }
         let pt_diff = SchemaDiff {
             action_type: diff.action_type,
             version: diff.version,
@@ -986,13 +925,9 @@ fn exchange_table_partition<S: MetaSnapshot>(
             old_schema_id: pt_schema_id,
             ..SchemaDiff::default()
         };
-        return Ok(match apply_table_update(snapshot, catalog, &pt_diff)? {
-            Ok(mut pt_ids) => {
-                pt_ids.extend(nt_ids);
-                Ok(pt_ids)
-            }
-            Err(reason) => Err(reason),
-        });
+        let mut pt_ids = apply_table_update(snapshot, catalog, &pt_diff)?;
+        pt_ids.extend(nt_ids);
+        return Ok(pt_ids);
     }
     let nt_schema_id = diff.old_schema_id;
     let nt_id = diff.old_table_id;
@@ -1019,22 +954,15 @@ fn exchange_table_partition<S: MetaSnapshot>(
         current.old_table_id = nt_id;
         current.old_schema_id = nt_schema_id;
     }
-    let nt_ids = match apply_table_update(snapshot, catalog, &current)? {
-        Ok(ids) => ids,
-        Err(reason) => return Ok(Err(reason)),
-    };
+    let nt_ids = apply_table_update(snapshot, catalog, &current)?;
     // Then the partitioned table, re-read whole.
     current.table_id = pt_id;
     current.schema_id = pt_schema_id;
     current.old_table_id = pt_id;
     current.old_schema_id = pt_schema_id;
-    Ok(match apply_table_update(snapshot, catalog, &current)? {
-        Ok(mut pt_ids) => {
-            pt_ids.extend(nt_ids);
-            Ok(pt_ids)
-        }
-        Err(reason) => Err(reason),
-    })
+    let mut pt_ids = apply_table_update(snapshot, catalog, &current)?;
+    pt_ids.extend(nt_ids);
+    Ok(pt_ids)
 }
 
 /// Go `equalPlacementPolicy` (`builder.go:122-130`).
@@ -1055,7 +983,7 @@ fn equal_placement_policy(
 /// Go `applyRefreshMeta` (`builder.go:137-258`), BR's PITR path: each diff
 /// names one database or one table, and the store decides whether it is
 /// dropped, created or updated. A database operation answers no table.
-fn refresh_meta<S: MetaSnapshot>(
+fn apply_refresh_meta<S: MetaSnapshot>(
     snapshot: &mut S,
     catalog: &mut SessionExtendedInfoSchema,
     diff: &SchemaDiff,
@@ -1065,7 +993,7 @@ fn refresh_meta<S: MetaSnapshot>(
         let Some(fresh) = read_database(snapshot, schema_id)? else {
             // Gone from the store: drop it (absent is a no-op, as in Go).
             catalog.drop_schema_by_id(schema_id);
-            return Ok(Ok(Vec::new()));
+            return Ok(Vec::new());
         };
         let present = catalog.schema_by_id(schema_id).is_some();
         if present {
@@ -1088,12 +1016,12 @@ fn refresh_meta<S: MetaSnapshot>(
         } else {
             catalog.create_schema_tables_for_db(GoShared::new(fresh));
         }
-        return Ok(Ok(Vec::new()));
+        return Ok(Vec::new());
     }
     // A table under a database this catalog does not have: the database is
     // gone, so its tables are too.
     if catalog.schema_by_id(schema_id).is_none() {
-        return Ok(Ok(Vec::new()));
+        return Ok(Vec::new());
     }
     let stored = read_table(snapshot, schema_id, table_id)?.is_some();
     let synthetic = SchemaDiff {
@@ -1144,25 +1072,21 @@ fn read_table<S: MetaSnapshot>(
 /// Go `applyCreateTable`'s catalog effect: the table read from the store
 /// replaces any loaded copy with the same ID in that database. Answers the
 /// created table's affected IDs.
-fn create_table<S: MetaSnapshot>(
+fn apply_create_table<S: MetaSnapshot>(
     snapshot: &mut S,
     catalog: &mut SessionExtendedInfoSchema,
-    version: i64,
-    db_id: i64,
+    diff: &SchemaDiff,
     table_id: i64,
-    tp: ActionType,
 ) -> AppliedDiff {
-    let Some(db_info) = catalog.schema_by_id(db_id) else {
-        return Ok(Err(missing(version, format!("unknown database {db_id}"))));
-    };
-    let Some(mut table) = read_table(snapshot, db_id, table_id)? else {
-        return Ok(Err(missing(
-            version,
-            format!("table {table_id} in database {db_id}, which the snapshot does not store"),
-        )));
-    };
-    if repair_fetch_create_table(&db_info, &table, tp) {
-        return Ok(Ok(Vec::new()));
+    let (version, db_id) = (diff.version, diff.schema_id);
+    let db_info = catalog
+        .schema_by_id(db_id)
+        .ok_or_else(|| missing(version, format!("unknown database {db_id}")))?;
+    let mut table = read_table(snapshot, db_id, table_id)?.ok_or_else(|| {
+        missing(version, format!("table {table_id} in database {db_id}, which the snapshot does not store"))
+    })?;
+    if repair_fetch_create_table(&db_info, &table, diff.action_type) {
+        return Ok(Vec::new());
     }
     normalize_diff_loaded_table_info(&mut table);
     if table.indices.iter_deref().all(|index| index.read().state == tidb_model::SchemaState::PUBLIC) {
@@ -1179,7 +1103,7 @@ fn create_table<S: MetaSnapshot>(
         }
     }
     let mut ids = Vec::new();
-    affected_ids(&table, &mut ids);
+    append_affected_ids(&mut ids, &table);
     catalog.edit_schema_by_id(db_id, |database| {
         let mut tables = database
             .deprecated_tables
@@ -1189,7 +1113,7 @@ fn create_table<S: MetaSnapshot>(
         tables.push(Some(GoShared::new(table)));
         database.deprecated_tables = GoSharedPointerSlice::from_handles(tables);
     });
-    Ok(Ok(ids))
+    Ok(ids)
 }
 
 /// Go `Loader.LoadWithTS`'s full load. Its `fetchSchemasWithTables` hands a
@@ -1241,16 +1165,19 @@ fn repair_fetch_create_table(
 }
 
 
-/// Go `applyDropTable`'s catalog effect; an absent table is a no-op that
-/// answers nothing (`builder.go:969-971`), an absent database is Go's
+/// Go `applyDropTable`'s catalog effect; an invalid ID or an absent table is a
+/// no-op that answers nothing, an absent database is Go's
 /// `ErrDatabaseNotExists`.
-fn drop_table(
+fn apply_drop_table(
     catalog: &mut SessionExtendedInfoSchema,
-    version: i64,
+    diff: &SchemaDiff,
     db_id: i64,
     table_id: i64,
 ) -> AppliedDiff {
     let mut ids = Vec::new();
+    if !table_id_is_valid(table_id) {
+        return Ok(ids);
+    }
     let found = catalog.edit_schema_by_id(db_id, |database| {
         let mut tables = database.deprecated_tables.iter_handles().collect::<Vec<_>>();
         if let Some(index) = tables
@@ -1258,12 +1185,12 @@ fn drop_table(
             .position(|existing| existing.as_ref().is_some_and(|existing| existing.read().id == table_id))
         {
             let dropped = tables.remove(index).expect("matched a non-nil pointer");
-            affected_ids(&dropped.read(), &mut ids);
+            append_affected_ids(&mut ids, &dropped.read());
             database.deprecated_tables = GoSharedPointerSlice::from_handles(tables);
         }
     });
     if !found {
-        return Ok(Err(missing(version, format!("unknown database {db_id}"))));
+        return Err(missing(diff.version, format!("unknown database {db_id}")));
     }
-    Ok(Ok(ids))
+    Ok(ids)
 }

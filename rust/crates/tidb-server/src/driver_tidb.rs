@@ -179,7 +179,7 @@ impl QuerySession for Session {
     }
 
     fn last_insert_id(&self) -> u64 {
-        self.statement_last_insert_id()
+        self.statement_insert_id()
     }
 
     fn take_local_infile_request(&mut self) -> Option<String> {
@@ -246,19 +246,23 @@ impl QuerySession for Session {
         Session::connection_id(self)
     }
 
-    fn split_statements(
-        &mut self,
-        sql: &str,
-        client_multi_statements: bool,
-    ) -> Result<Vec<String>, MysqlError> {
-        Session::split_statements(self, sql, client_multi_statements).map_err(MysqlError::from)
+    fn parse<'a>(&mut self, sql: &'a str) -> Result<Vec<(Cow<'a, str>, Stmt)>, MysqlError> {
+        self.parse_command(sql).map_err(MysqlError::from)
+    }
+
+    fn check_multi_statement_mode(&mut self, client_multi_statements: bool) -> Result<(), MysqlError> {
+        Session::check_multi_statement_mode(self, client_multi_statements).map_err(MysqlError::from)
+    }
+
+    fn begin_parsed_statement(&mut self, sql: &str, stmt: &Stmt) -> Result<(), MysqlError> {
+        Session::begin_parsed_statement(self, sql, stmt).map_err(MysqlError::from)
     }
 
     fn in_multi_stmts(&self) -> bool {
         self.vars().in_multi_stmts
     }
 
-    fn prefetch_point_plan_keys(&mut self, statements: &[String], sql: &str) -> Result<(), MysqlError> {
+    fn prefetch_point_plan_keys(&mut self, statements: &[(Cow<'_, str>, Stmt)], sql: &str) -> Result<(), MysqlError> {
         self.node_conn().prefetch_point_plan_keys(statements, sql)
     }
 
@@ -346,24 +350,8 @@ impl QuerySession for Session {
     fn refuse_local_infile(&mut self, error: MysqlError) -> MysqlError {
         self.node_conn().refuse_local_infile(error)
     }
-    /// Go `clientConn.useDB`: the first statement of ``use `name` ``, run as
-    /// any other statement.
-    fn select_database(&mut self, name: &str) -> Result<(), MysqlError> {
-        let sql = format!("use `{name}`");
-        Session::finish_multi_statements(self);
-        let first = match self.parse_statements(&sql) {
-            Ok(statements) => match statements.into_iter().next() {
-                Some(first) => String::from_utf8_lossy(first.original_text()).into_owned(),
-                None => sql,
-            },
-            Err(error) => {
-                let error = MysqlError::from(error);
-                QuerySession::record_parse_failure(self, &error);
-                return Err(error);
-            }
-        };
-        let stmt = QuerySession::parse_statement(self, &first)?;
-        QuerySession::execute_stmt(self, &first, &stmt).map(drop)
+    fn stmt_ctx_task_id(&self) -> u64 {
+        Self::stmt_ctx_task_id(self)
     }
     fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
         let prepared = self.node_conn().prepare_general(sql)?;

@@ -194,9 +194,9 @@ pub trait ColumnResolver {
     }
 
     /// The name Go's `toColumn` quotes for a column that resolved to nothing:
-    /// `v.String()`, the reference as written.
+    /// `v.String()`, the lower-case reference.
     fn unknown_column_name(&self, path: &[tidb_ast::Name]) -> String {
-        path.join(".")
+        tidb_ast::ColumnName::from_path(path).to_string()
     }
 
     /// Go `toColumn`'s answer for a column no scope resolves: by default

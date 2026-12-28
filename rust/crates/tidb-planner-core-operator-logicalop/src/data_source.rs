@@ -58,8 +58,7 @@ use crate::BaseLogicalPlan;
 use tidb_planner_core_base::PossiblePropertiesInfo;
 use tidb_planner_property::stats_info::StatsInfo;
 
-/// Go `model.ExtraHandleID`: the id of the implicit `_tidb_rowid` column.
-pub const EXTRA_HANDLE_ID: i64 = -1;
+pub use tidb_model::column::EXTRA_HANDLE_ID;
 
 /// Go `DataSource.Columns`' element: the table's shared `*model.ColumnInfo`.
 pub type DataSourceColumn = tidb_model::GoShared<tidb_model::ColumnInfo>;
@@ -317,25 +316,6 @@ pub struct DataSource {
 }
 
 
-/// The inputs `getTableScanPenalty` reads off the scan and the session.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct TableScanPenaltyInput {
-    /// Whether the scan carries `RangeInfo` (an index-join probe range).
-    pub has_range_info: bool,
-    /// Whether the table's histogram collection is pseudo.
-    pub pseudo_stats: bool,
-    /// `GetAnalyzeRowCount()` truncated to an integer, as Go does.
-    pub analyze_row_count: i64,
-    /// The table's modify count.
-    pub modify_count: i64,
-    /// Whether partition pruning conditions exist (a partition-level scan).
-    pub has_partition_scan: bool,
-    /// Go `getPlanCostVer24PhysicalTableScan`'s `unsignedIntHandle` (an
-    /// unsigned integer primary key is the handle), which
-    /// `ranger.HasFullRange` reads: such a table's full range starts at 0.
-    pub unsigned_int_handle: bool,
-}
-
 impl tidb_model::TableInfoHolder for DataSource {
     fn table_info_handle(&self) -> Option<&tidb_model::GoShared<tidb_model::TableInfo>> {
         self.table_info.as_ref()
@@ -493,28 +473,6 @@ impl DataSource {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .has_analyzed(id, is_index)
             })
-    }
-
-    /// What `getTableScanPenalty` reads off a scan of this source: Go's
-    /// `TblColHists` (from `StatisticTable`; None is the pseudo table) and the
-    /// `unsignedIntHandle` of `Table.PKIsHandle`. The scan's own `RangeInfo`
-    /// and `PlanPartInfo` facts are filled where the scan is built.
-    #[must_use]
-    pub fn table_scan_penalty_input(&self) -> TableScanPenaltyInput {
-        let hist = self.statistic_table.as_ref().map(|table| &table.hist_coll);
-        TableScanPenaltyInput {
-            has_range_info: false,
-            pseudo_stats: hist.is_none_or(|hist| hist.pseudo),
-            analyze_row_count: hist.map_or(-1, |hist| hist.analyze_row_count() as i64),
-            modify_count: hist.map_or(0, |hist| hist.modify_count),
-            has_partition_scan: false,
-            unsigned_int_handle: self.handle_is_int
-                && self
-                    .handle_cols
-                    .first()
-                    .and_then(|column| column.ret_type.as_deref())
-                    .is_some_and(tidb_datatype::FieldType::is_unsigned),
-        }
     }
 
     /// The TiKV table path (Go `IsTiKVTablePath`).

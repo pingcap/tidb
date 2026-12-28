@@ -80,17 +80,14 @@ fn optimize_for_test_in(
     is: &SessionExtendedInfoSchema,
     sel: &SelectStmt,
 ) -> (PhysicalPlan, Vec<tidb_datatype::FieldName>) {
-    let (plan_ids, column_ids) =
-        (tidb_planner_core_base::PlanIdAllocator::new(), tidb_planner_core_base::ColumnIdAllocator::new());
+    let state = tidb_planner::optimize::PlanState::default();
+    let hooks = super::planner_bridge::driver_hooks(is);
     let query = QueryStmt::Select(Box::new(sel.clone()));
-    let (logical, physical) = super::planner_bridge::planner_optimized_query_with_allocators_for_test(
-        &query,
-        is,
+    let (logical, physical) = tidb_planner::optimize::optimize_query(
         // Go `coretestsdk.MockContext`'s `CurrentDB`.
-        "test",
-        ctx,
-        &plan_ids,
-        &column_ids,
+        &state.parts(&hooks, is, "test", ctx),
+        &query,
+        super::planner_bridge::BuildVisits::Discard,
     )
     .unwrap_or_else(|error| panic!("optimize: {error:?}"));
     (physical, logical.output_names().to_vec())

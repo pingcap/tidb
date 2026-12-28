@@ -341,11 +341,11 @@ impl TableRowDecoder {
         primary_column_ids: &[i64],
         time_zone: SessionTimeZone,
     ) -> Self {
-        const EXTRA_PHYSICAL_TABLE_ID: i64 = -3;
+        use tidb_model::column::EXTRA_PHYS_TBL_ID;
         let mut column_types = BTreeMap::new();
         let mut phys_tbl_id_col_idx = None;
         for (offset, column) in columns.iter().enumerate() {
-            if column.column_id() == EXTRA_PHYSICAL_TABLE_ID {
+            if column.column_id() == EXTRA_PHYS_TBL_ID {
                 phys_tbl_id_col_idx = Some(offset);
             }
             column_types.insert(column.column_id(), crate::field_type_from_pb_column(column));
@@ -1786,16 +1786,6 @@ impl<'a> MppExec<'a> for ProjExec<'a> {
     }
 }
 
-/// Go `hash/fnv.New64` (FNV-1) over `bytes`.
-fn fnv64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &byte in bytes {
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        hash ^= u64::from(byte);
-    }
-    hash
-}
-
 /// Go `exchSenderExec`: sends its child's rows through a tunnel to each
 /// target task (all of them to each, or each row to one by its hash).
 pub(crate) struct ExchSenderExec<'a> {
@@ -1845,14 +1835,18 @@ impl ExchSenderExec<'_> {
                 for row in chk {
                     // use hash values to get unique uint64 to mod.
                     // collect all the hash key datum.
-                    let hashed = match tidb_codec::hash_row(&row, &self.hash_key_types, &self.hash_key_offsets) {
-                        Ok(hashed) => hashed,
-                        Err(err) => {
-                            self.send_err(err.to_string());
-                            return;
-                        }
-                    };
-                    let hash_key = fnv64(&hashed) % self.tunnels.len() as u64;
+                    let mut hash_vals = tidb_codec::Fnv64::default();
+                    let hashed = tidb_chunk::mutrow::MutRow::mut_row_from_datums(&row);
+                    if let Err(err) = tidb_codec::hash_chunk_row(
+                        &mut hash_vals,
+                        hashed.to_row(),
+                        &self.hash_key_types,
+                        &self.hash_key_offsets,
+                    ) {
+                        self.send_err(err.to_string());
+                        return;
+                    }
+                    let hash_key = hash_vals.sum64() % self.tunnels.len() as u64;
                     target_chunks[hash_key as usize].push(row);
                 }
                 for (i, tunnel) in self.tunnels.iter().enumerate() {

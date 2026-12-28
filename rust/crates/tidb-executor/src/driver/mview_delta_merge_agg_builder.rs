@@ -336,7 +336,7 @@ impl<'a> SessionTargetTable<'a> {
     fn kv(&mut self) -> Result<&mut tidb_table::tables::TableCommon, ExecError> {
         match self.catalog.get_rows_mut_in(self.database, self.name) {
             Some(TableEntry::Kv(kv)) => Ok(Arc::make_mut(kv)),
-            _ => Err(ExecError::internal("table storage changed during FAST refresh")),
+            _ => Err(ExecError::internal("table storage changed during a materialized view refresh")),
         }
     }
 }

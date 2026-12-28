@@ -23,17 +23,16 @@
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
+use tidb_mysql::consts::{
+    ClientDeprecateEOF, ClientPluginAuth, ClientPluginAuthLenencClientData, ClientProtocol41,
+    ClientSecureConnection,
+};
 use tidb_protocol::{PacketReader, PacketWriter, DEFAULT_MAX_ALLOWED_PACKET};
 use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
 use tidb_terror::MysqlError;
 use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
 
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA: u32 = 1 << 21;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 const SESSION_TOKEN: &str = "tidb_session_token";
 const NATIVE: &str = "mysql_native_password";
 
@@ -110,11 +109,11 @@ fn serve(
 /// A `HandshakeResponse41` whose auth data is length-encoded, as a token is
 /// longer than the one-byte length allows.
 fn handshake_response(user: &str, plugin: &str, auth: &[u8]) -> Vec<u8> {
-    let capabilities = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
-        | CLIENT_DEPRECATE_EOF;
+    let capabilities = ClientProtocol41
+        | ClientSecureConnection
+        | ClientPluginAuth
+        | ClientPluginAuthLenencClientData
+        | ClientDeprecateEOF;
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
     response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());

@@ -282,7 +282,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
                 let result=session.with_session_context(|context| -> tidb_syssession::Result<i64> {
                     let sql=format!("select min(job_id) from mysql.tidb_ddl_job where job_id >= {previous}");
                     let rows=tidb_domain_core::sys_session::exec_sql(context,"ddl",&sql,&[]).map_err(tidb_syssession::SysSessionError::new)?;
-                    Ok(rows.first().and_then(|row|row.first()).map_or(0,|value|match value {tidb_datatype::Datum::Int(value)=>*value,tidb_datatype::Datum::UInt(value)=>*value as i64,_=>0}))
+                    Ok(rows.first().and_then(|row|row.first()).map_or(0,tidb_datatype::Datum::get_int64))
                 });
                 min_job_pool.put(&session);
                 result.map_err(|error|error.to_string())

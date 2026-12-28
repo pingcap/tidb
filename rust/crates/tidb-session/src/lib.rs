@@ -242,6 +242,16 @@ pub enum StmtResult {
     Done(bool),
 }
 
+impl From<StmtOutput> for StmtResult {
+    fn from(output: StmtOutput) -> Self {
+        match output {
+            StmtOutput::Rows { rows, .. } => Self::Rows(rows),
+            StmtOutput::Affected(count) => Self::Affected(count),
+            StmtOutput::Done(created) => Self::Done(created),
+        }
+    }
+}
+
 use tidb_executor::StmtOutput;
 use tidb_ddl::ddl_history::DdlJobHistoryStore;
 use tidb_kv::lock_waits::DataLockWaitsProvider;
@@ -257,7 +267,6 @@ use tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider;
 /// it in a shared store rather than in its own catalog.
 use tidb_domain_core::domain::GlobalIdGenerator;
 
-use tidb_meta::BdrRoleStore;
 
 use tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider;
 use tidb_executor::stmt_ctx_build::ResultMaterializationAuthority;
@@ -865,9 +874,6 @@ pub struct Session {
         std::sync::Arc<dyn tidb_pdhelper::ApproximateTableCountProvider>,
     /// Pinned Go's fresh information-schema table-size reader.
     table_storage_stats: Option<std::sync::Arc<dyn TableStorageStatsProvider>>,
-    /// Where the BDR role lives when it is not this catalog's (a cluster
-    /// node's TiKV meta).
-    bdr_role_store: Option<std::sync::Arc<dyn BdrRoleStore>>,
     /// The session's store's meta global-id allocator, installed by the node
     /// that opened the session (Go's `sctx.GetStore()`).
     global_ids: Option<std::sync::Arc<dyn GlobalIdGenerator>>,
@@ -1077,10 +1083,6 @@ pub struct Session {
     /// The client half of the protocol's local-file transfer, which
     /// `LOAD STATS` reads its dump through (see [`load_stats_arm`]).
     client_local_file_reader: Option<load_stats_arm::ClientLocalFileReader>,
-    /// The channel `StmtContext::report_planned_apply` writes: whether the
-    /// statement now running planned an Apply. Read by the prepared plan
-    /// cache (Go's `PhysicalApply` refusal) and cleared per statement.
-    planned_apply: Arc<std::sync::atomic::AtomicBool>,
     /// The [`tidb_sessionctx::StmtCtxShared`] of the statement now running
     /// (Go `vars.StmtCtx`'s mutable part).
     pub(crate) stmt_ctx_shared: Arc<tidb_sessionctx::StmtCtxShared>,
@@ -1133,14 +1135,14 @@ pub struct Session {
     binary_prepared_execution: bool,
     /// The running statement is a text `EXECUTE`.
     in_execute: bool,
-    /// Go `PlanCacheStmt.SnapshotTSEvaluator` of the prepared statement the
-    /// running EXECUTE runs, which its preprocess hands the stale read
-    /// processor (`resolveExecuteStmt`).
     /// The statement an EXECUTE runs was preprocessed at PREPARE under this
     /// schema version ([`PreprocessContext::preprocessed_at_prepare`]).
     ///
     /// [`PreprocessContext::preprocessed_at_prepare`]: tidb_planner::preprocess::PreprocessContext::preprocessed_at_prepare
     executing_preprocessed: bool,
+    /// Go `PlanCacheStmt.SnapshotTSEvaluator` of the prepared statement the
+    /// running EXECUTE runs, which its preprocess hands the stale read
+    /// processor (`resolveExecuteStmt`).
     executing_snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
     /// Go `currentPlan` is nil for the running statement: a binary-protocol
     /// EXECUTE, whose process info keeps the last valid plan.
@@ -1344,7 +1346,6 @@ impl Session {
                 tidb_pdhelper::NoPdApproximateTableCounts::default(),
             ),
             table_storage_stats: None,
-            bdr_role_store: None,
             global_ids: None,
             regions: std::sync::Arc::new(tidb_kv::region_map::LocalRegionStore::default()),
             ddl_job_history_store: None,
@@ -1400,7 +1401,6 @@ impl Session {
             global_binding_writer: None,
             pushdown_blacklists: blacklist::PushdownBlacklists::default(),
             client_local_file_reader: None,
-            planned_apply: Arc::default(),
             stmt_ctx_shared: Arc::default(),
             statement_commit_details: Arc::default(),
             txn_fair_locking: (false, false),
@@ -2221,11 +2221,6 @@ impl Session {
         self.table_storage_stats = Some(provider);
     }
 
-    /// Installs the store that holds the cluster's BDR role.
-    pub fn set_bdr_role_store(&mut self, store: std::sync::Arc<dyn BdrRoleStore>) {
-        self.bdr_role_store = Some(store);
-    }
-
     /// Installs the session's store's regions.
     pub fn set_region_store(
         &mut self,
@@ -2266,12 +2261,6 @@ impl Session {
     /// Installs the node's DDL owner manager.
     pub fn set_ddl_owner_manager(&mut self, owner: std::sync::Arc<dyn tidb_owner::Manager>) {
         self.statement_handles.set_ddl_owner_manager(owner);
-    }
-
-    /// Whether the BDR role lives in an installed store.
-    #[must_use]
-    pub fn has_bdr_role_store(&self) -> bool {
-        self.bdr_role_store.is_some()
     }
 
 
@@ -2552,8 +2541,9 @@ impl Session {
         &self.retry_info
     }
 
-    /// The id the last statement allocated, which the OK packet reports and
-    /// which is 0 when the statement allocated nothing.
+    /// Go `session.LastInsertID`: the id the last statement allocated, which
+    /// the OK packet reports and which is 0 when the statement allocated
+    /// nothing. `LAST_INSERT_ID()` is [`Session::last_insert_id`].
     #[must_use]
     pub fn statement_insert_id(&self) -> u64 {
         self.vars.statement_insert_id
@@ -2565,23 +2555,21 @@ impl Session {
         &self.statement_message
     }
 
-    /// The affected rows a result-set statement's terminal OK packet reports
-    /// (Go `cc.ctx.AffectedRows()` in `writeEOF`).
+    /// Go `session.AffectedRows`.
     #[must_use]
-    pub fn statement_affected_rows(&self) -> u64 {
+    pub fn affected_rows(&self) -> u64 {
         self.statement_affected_rows
     }
 
-    /// Clears the statement info for command paths that do not enter the
-    /// normal executor lifecycle (for example `SET` and routed DDL).
+    /// What a statement that ran outside the ordinary executors affected.
+    pub(crate) fn set_statement_outcome(&mut self, outcome: tidb_executor::ddl_exec::WriteOutcome) {
+        self.statement_affected_rows = outcome.affected_rows;
+        self.vars.statement_insert_id = outcome.last_insert_id;
+    }
+
     /// Go `StatementContext.SetMessage`: the OK packet's info for this statement.
     pub(crate) fn set_statement_message(&mut self, message: String) {
         self.statement_message = message;
-    }
-
-    /// Clears the statement's info message (Go `StmtCtx.SetMessage("")`).
-    pub fn clear_statement_message(&mut self) {
-        self.statement_message.clear();
     }
 
     /// Install the domain notification owner; it survives scratch globals used by SET.
@@ -2770,44 +2758,6 @@ impl Session {
         .map(|(output, _)| output)
     }
 
-    /// Plans a bound prepared query for its result metadata without opening
-    /// or draining a storage reader. Go's `PrepareExec` builds the
-    /// `PlanCacheStmt` and takes its schema from the plan; it does not execute
-    /// the query with NULL marker values merely to discover the columns.
-    /// Keeping this operation separate from statement execution
-    /// prevents a large range such as sysbench's `BETWEEN ? AND ?` from
-    /// scanning its table during `COM_STMT_PREPARE`.
-    pub fn plan_bound_prepared_columns(
-        &mut self,
-        mut statement: Stmt,
-    ) -> Result<Vec<tidb_executor::adapter::ResultFieldMetadata>, DriverError> {
-        if let Some(columns) = session_states::prepared_columns(&statement) {
-            return Ok(crate::domain::pipeline_session::select_fields(&columns));
-        }
-        let parameters = tidb_executor::bound_parameter_values(&statement)?;
-        // Go's expression rewriter validates and resolves variables during
-        // planning, including PREPARE's metadata-only path.
-        self.bind_variables(&mut statement)?;
-        let Stmt::Query(query) = statement else {
-            return Err(DriverError::unsupported(
-                "prepared metadata requires a query statement",
-            ));
-        };
-        let current_db = self.vars.current_db.clone();
-        let ctx = self
-            .statement_context(false)
-            .with_prepared_params(parameters.unwrap_or_default());
-        // Go `PrepareExec`: `e.Fields = colNames2ResultFields(p.Schema(),
-        // p.OutputNames(), vars.CurrentDB)`.
-        let (columns, names) = self.with_catalog_retrieving(&ctx, |catalog| {
-            tidb_executor::prepared_query_columns(&query, catalog, &current_db, &ctx)
-        })?;
-        Ok(crate::domain::pipeline_session::result_set_fields(
-            &columns,
-            (&tidb_datatype::OutputNames::from_metadata(names), &current_db),
-        ))
-    }
-
     /// Runs an owned bound statement while reusing the prepared SQL text.
     /// Binary-protocol callers already have both values, so restoring the AST
     /// merely to obtain text would add work to every execute.
@@ -2859,81 +2809,34 @@ impl Session {
         self.node_conn().run_parsed_statement_output(sql, stmt)
     }
 
-    /// Runs one SQL statement (Go `session.ExecuteStmt`): parses, dispatches by
-    /// statement kind, and executes over the session catalog.
-    /// Go `handleQuery`'s multi-statement admission (`conn.go:1861-1904`).
+    /// Go `handleQuery`'s check of a text holding more than one statement: the
+    /// client's `CLIENT_MULTI_STATEMENTS` admits it; without the capability
+    /// `@@tidb_multi_statement_mode` decides. `OFF` (the default) refuses with
+    /// 8130, `ON` admits, and `WARN` admits with 8130 as the last of the
+    /// parser's warnings.
     ///
-    /// The COM_QUERY text parses as a WHOLE, and a text holding more than one
-    /// statement is admitted by the client's `CLIENT_MULTI_STATEMENTS`
-    /// capability; without it, `@@tidb_multi_statement_mode` decides — `OFF`
-    /// (the default) refuses with server error 8130, `ON` admits, and any
-    /// other value is Go's `default:` arm, admitting with warning 8130. Each
-    /// admitted statement's own source text — the parser records it,
-    /// delimiter included — is returned for the caller to run in order.
+    /// # Errors
     ///
-    /// A parse failure is NOT reported here: the text is handed back whole,
-    /// so the ordinary single-statement path parses it again and its error
-    /// carries the session's full diagnostic shape.
-    pub fn split_statements(
-        &mut self,
-        sql: &str,
-        client_multi_statements: bool,
-    ) -> Result<Vec<String>, DriverError> {
+    /// The mode is `OFF`.
+    pub fn check_multi_statement_mode(&mut self, client_multi_statements: bool) -> Result<(), DriverError> {
         const DISABLED: &str = "client has multi-statement capability disabled. Run SET \
                                 GLOBAL tidb_multi_statement_mode='ON' after you understand \
                                 the security risk";
-        // Go `handleQuery` clears `InMultiStmts` for every COM_QUERY and sets
-        // it once a multi-statement text is admitted.
-        self.vars.in_multi_stmts = false;
-        self.finish_multi_statements();
-        // Go parses this text ONCE; the admission parse below is this tier's
-        // second pass over every COM_QUERY. A text that provably holds exactly
-        // one statement needs no admission answer from a parser -- the
-        // single-statement arm returns it whole either way (parse success AND
-        // parse failure both land on `vec![sql.to_owned()]`) -- so the scan
-        // below skips that second pass entirely, sql_mode read included.
-        if tidb_parser::is_sole_statement(sql) {
-            return Ok(vec![sql.to_owned()]);
+        if client_multi_statements {
+            return Ok(());
         }
-        let mode = self.scanner_sql_mode();
-        let Ok(statements) = tidb_parser::parse_multi_with_sql_mode_and_config(
-            sql,
-            mode,
-            self.vars.build_parser_config(),
-        ) else {
-            return Ok(vec![sql.to_owned()]);
-        };
-        // Go `conn.go:1874`: a text that parses to ZERO statements — all
-        // whitespace, comments, or bare semicolons — is answered with a plain
-        // OK packet, never a syntax error. The empty list is that answer.
-        if statements.is_empty() {
-            return Ok(Vec::new());
-        }
-        let client = self.vars.build_parser_config().charset_client;
-        if statements.len() == 1 {
-            return Ok(vec![sql.to_owned()]);
-        }
-        // Go `sessVars.InMultiStmts = len(stmts) > 1`, before the
-        // capability check: a refused multi-statement text is one too.
-        self.vars.in_multi_stmts = true;
-        if !client_multi_statements {
-            match self.vars().multi_statement_mode() {
-                0 => {
-                    return Err(DriverError::from((&tidb_server_err::servererr_errors::ERR_MULTI_STATEMENT_DISABLED).gen_with_stack(DISABLED.to_owned())))
-                }
-                1 => {}
-                _ => self.multi_statements.mode_warning = true,
+        match self.vars.multi_statement_mode() {
+            0 => Err(DriverError::from(tidb_server_err::ERR_MULTI_STATEMENT_DISABLED.gen_with_stack(DISABLED.to_owned()))),
+            1 => Ok(()),
+            _ => {
+                self.multi_statements.parse_warnings.push(SqlWarn::of(
+                    WarningLevel::Warning,
+                    &tidb_server_err::ERR_MULTI_STATEMENT_DISABLED,
+                    DISABLED.to_owned(),
+                ));
+                Ok(())
             }
         }
-        self.multi_statements.left = statements.len();
-        // Each statement's exact source bytes (Go `OriginalText`), carried as
-        // the whole text was for the parse each one gets again.
-        Ok(statements
-            .iter()
-            .map(|statement| {
-                tidb_parser::carry_client_sql(statement.original_text(), client).into_owned()
-            })
-            .collect())
     }
 
     /// The end of a multi-statement COM_QUERY, complete or aborted: Go's
@@ -2971,11 +2874,7 @@ impl Session {
     pub fn run(&mut self, sql: &str) -> Result<StmtResult, DriverError> {
         #[cfg(any(test, feature = "testkit"))]
         testkit::commits_land_before_analyze(self, sql);
-        Ok(match self.run_with_columns(sql)? {
-            StmtOutput::Rows { rows, .. } => StmtResult::Rows(rows),
-            StmtOutput::Affected(count) => StmtResult::Affected(count),
-            StmtOutput::Done(created) => StmtResult::Done(created),
-        })
+        self.run_with_columns(sql).map(StmtResult::from)
     }
 
     /// Go `GetTxnWriteThroughputSLI`: returns the session's transaction-wide
@@ -3049,15 +2948,6 @@ impl Session {
         values: &[tidb_param::PreparedValue],
     ) -> Result<StmtOutput, DriverError> {
         self.node_conn().execute_prepared_output(statement, values)
-    }
-
-    /// [`Session::run_with_columns`] with the result set's fields (Go
-    /// `rs.Fields()`: `colNames2ResultFields` over the plan's output names).
-    pub fn run_with_fields(
-        &mut self,
-        sql: &str,
-    ) -> Result<(Vec<tidb_executor::adapter::ResultFieldMetadata>, StmtOutput), DriverError> {
-        self.node_conn().run_statement_fields(sql)
     }
 
     /// Like [`Session::run`], but a query result also carries its column
@@ -3388,9 +3278,12 @@ impl Session {
         }
         self.reset_for_retry();
         if std::mem::take(&mut self.retrying_statement) {
+            self.statement_message.clear();
+            self.statement_affected_rows = 0;
             return Ok(());
         }
         self.mdl_tables_recorded_by_plan_cache = false;
+        self.vars.stmt_ctx_task_id += 1;
         // The new `StmtCtx` below starts with no warnings: any the stash
         // still holds belong to an earlier statement, maybe another session's.
         drop(tidb_context::fold_warnings::take_fold_warnings());
@@ -3432,6 +3325,12 @@ impl Session {
             self.use_chunk_alloc.swap(false, std::sync::atomic::Ordering::Relaxed);
         self.reset_chunk_allocator();
         Ok(())
+    }
+
+    /// Go `StmtCtx.TaskID`: another one once a statement has begun.
+    #[must_use]
+    pub const fn stmt_ctx_task_id(&self) -> u64 {
+        self.vars.stmt_ctx_task_id
     }
 
     /// Go `ResetContextOfStmt` promotes `FoundInPlanCache` and
@@ -3512,8 +3411,6 @@ impl Session {
         self.hints_from_cached_plan = false;
         self.statement_kind = StatementKind::Other;
         self.vars.in_set_session_states_stmt = false;
-        self.statement_message.clear();
-        self.statement_affected_rows = 0;
         *self
             .published_last_insert_id
             .write() = None;
@@ -3557,11 +3454,11 @@ impl Session {
                 self.server_status_2_str_static(),
                 u64::try_from(self.current_tso().value()).unwrap_or_default(),
                 &self.active_resource_group,
-                &snapshot.ddl_session_alias,
+                &snapshot.stmt_vars.ddl_session_alias,
                 snapshot.redact_sql,
                 tidb_sessmgr::processinfo::OOMAlarmVariablesInfo {
                     session_analyze_version: snapshot.analyze_version,
-                    session_enabled_rate_limit_action: snapshot.rate_limit_action,
+                    session_enabled_rate_limit_action: snapshot.stmt_vars.enabled_rate_limit_action,
                     session_mem_quota_query: self.vars.mem_quota_query,
                 },
             );
@@ -3640,23 +3537,6 @@ impl Session {
         result
     }
 
-    /// Go `session.go:1955-1968`'s parse-failure half, for front ends that
-    /// parse through the `&self` [`StmtCtx::parse_statement`] door and
-    /// surface the error without entering the statement lifecycle: the
-    /// statement boundary opens a FRESH warning context (the previous
-    /// statement's entries go — captured: after a failing `mid()` the next
-    /// failed parse reports ONLY its own 1064) and the syntax error is
-    /// appended into it, so `SHOW WARNINGS` after a failed parse reports the
-    /// error row.
-    /// go `ResetContextOfStmt` opens every statement with a fresh warning
-    /// context: the previous statement's entries go unless this statement
-    /// reports them itself. Front-end doors that bypass the session's own
-    /// statement boundary (transaction control, global-variable sets) must
-    /// still open that fresh context or a parse-failure row lingers.
-    pub fn drop_previous_statement_warnings(&mut self) {
-        self.warnings.clear();
-    }
-
     /// Records a statement that failed to parse, as Go's `session.Parse` error
     /// path does (last query info, metrics).
     pub fn record_parse_failure(&mut self, error: &DriverError) {
@@ -3701,13 +3581,6 @@ impl Session {
         self.warnings.last().is_some_and(|row| {
             row.warning_level() == WarningLevel::Error && row.code() == code && row.message() == message
         })
-    }
-
-    /// Clears the statement warning buffer (go `ResetContextOfStmt`'s
-    /// per-statement fresh start for write-door statements that bypass the
-    /// session's own statement boundary).
-    pub fn clear_statement_warnings(&mut self) {
-        self.warnings.clear();
     }
 
     /// Go `session.doCommit`'s cached-table step: the write locks of the
@@ -4001,6 +3874,11 @@ use tidb_variable::sysvar;
 
 
 impl tidb_executor::sessionctx::SessionContext for Session {
+    fn set_output_names(&mut self, names: tidb_datatype::OutputNames, current_db: &str) {
+        self.last_result_output_names = names;
+        current_db.clone_into(&mut self.last_result_current_db);
+    }
+
     fn session_vars(&self) -> &SessionVars {
         &self.vars
     }
@@ -4677,7 +4555,7 @@ pub(crate) struct StatementHandles {
     /// The statement contexts' shared session handles, with the identities
     /// of the session handles they were built from.
     pub(crate) session_handles:
-        std::cell::RefCell<Option<([usize; 29], std::sync::Arc<tidb_sessionctx::StmtSessionHandles>)>>,
+        std::cell::RefCell<Option<([usize; 28], std::sync::Arc<tidb_sessionctx::StmtSessionHandles>)>>,
     /// The statement chunk pool composed over the session's `chunk_alloc` (Go
     /// `SetAlloc`'s), kept across statements with its hook re-armed, keyed by
     /// the allocator it wraps.
@@ -4810,20 +4688,20 @@ impl MdlNameIds {
 /// form and digest, replaced round-robin.
 #[derive(Default)]
 pub(crate) struct RecentDigests {
-    entries: [Option<(Box<str>, Arc<str>, tidb_parser::Digest)>; 4],
+    entries: [Option<(Arc<str>, Arc<str>, tidb_parser::Digest)>; 4],
     next: usize,
 }
 
 impl RecentDigests {
     /// `text`'s normalized form and digest, computed once while it stays
     /// among the recent texts.
-    pub(crate) fn digest(&mut self, text: &str) -> (Arc<str>, tidb_parser::Digest) {
-        if let Some((_, normalized, digest)) = self.entries.iter().flatten().find(|(kept, _, _)| &**kept == text) {
+    pub(crate) fn digest(&mut self, text: &Arc<str>) -> (Arc<str>, tidb_parser::Digest) {
+        if let Some((_, normalized, digest)) = self.entries.iter().flatten().find(|(kept, _, _)| kept == text) {
             return (Arc::clone(normalized), digest.clone());
         }
         let (normalized, digest) = normalize_statement_digest(text);
         let normalized: Arc<str> = normalized.into();
-        self.entries[self.next] = Some((text.into(), Arc::clone(&normalized), digest.clone()));
+        self.entries[self.next] = Some((Arc::clone(text), Arc::clone(&normalized), digest.clone()));
         self.next = (self.next + 1) % self.entries.len();
         (normalized, digest)
     }

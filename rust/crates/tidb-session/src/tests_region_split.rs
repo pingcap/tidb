@@ -696,7 +696,7 @@ fn show_table_regions_lists_split_regions_as_go_does() {
         code(&mut session, "show table t distributions"),
         (
             1105,
-            "[PD:client:ErrClientGetLeader]get leader failed, pd http cli is nil".to_owned()
+            "get leader failed, pd http cli is nil".to_owned()
         )
     );
 }

@@ -19,9 +19,12 @@
 //! `DELETE /internal/v1/users/{username}`, each audited through the
 //! extensions' statement events with its password redacted.
 
+#![allow(non_upper_case_globals)] // Go's names of the MySQL constants
+
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use tidb_domain_core::domain::Domain;
+use tidb_errno::errcode::{ErrCannotUser, ErrNotValidPassword};
 use tidb_session::domain::cluster_session_node::DomainSessions;
 use tidb_session::domain::resultset_source::ResultSetSource;
 use tidb_sqlescape::SqlArg;
@@ -39,9 +42,6 @@ const AUDIT_DROP_USER_ACTION: &str = "STATUS API DROP USER";
 const AUDIT_GRANT_ROLE_ACTION: &str = "STATUS API GRANT ROLE";
 const USER_ADMIN_LOCK_TIMEOUT_IN_SECONDS: i64 = 1;
 
-/// Go `ErrNotValidPassword` and `exeerrors.ErrCannotUser`.
-const ERR_NOT_VALID_PASSWORD: u16 = 1819;
-const ERR_CANNOT_USER: u16 = 1396;
 
 /// Go `StatusConnContext` / `requestTLSState` / `req.RemoteAddr`: what the
 /// status listener knows of the request's connection.
@@ -379,8 +379,8 @@ fn create_user(
         ],
     ) {
         let code = match error.code {
-            ERR_NOT_VALID_PASSWORD => StatusCode::BAD_REQUEST,
-            ERR_CANNOT_USER => StatusCode::CONFLICT,
+            ErrNotValidPassword => StatusCode::BAD_REQUEST,
+            ErrCannotUser => StatusCode::CONFLICT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         return fail(&audit_stmt, code, error.error_string());

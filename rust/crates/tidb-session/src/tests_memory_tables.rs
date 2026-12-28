@@ -156,6 +156,21 @@ fn a_missing_memory_table_is_reported_as_the_planner_resolves_it() {
     );
 }
 
+/// A scan of the whole of `db`.`table`.
+fn read(db: &str, table: &str) -> tidb_executor::mem_table_retrieval::MemTableRead {
+    tidb_executor::mem_table_retrieval::MemTableRead {
+        plan_id: 1,
+        db_name: db.to_owned(),
+        table_name: table.to_owned(),
+        columns: Vec::new(),
+        column_ids: Vec::new(),
+        extractor: None,
+        query_time_range: Default::default(),
+        is_cluster_scan: false,
+        cop_destination: None,
+    }
+}
+
 /// The tables a scan retrieves itself are exactly the ones `table_rows`
 /// answers, and no table the session's families answer is among them (their
 /// arms would be shadowed).
@@ -166,7 +181,7 @@ fn the_tables_a_scan_retrieves_itself_are_the_ones_table_rows_answers() {
     let visibility = tidb_executor::infoschema_reader::SchemaVisibility::unrestricted();
     for table in tidb_executor::infoschema_reader::SERVED_TABLES {
         assert!(
-            tidb_executor::infoschema_reader::table_rows(table, &catalog, &visibility, &ctx)
+            tidb_executor::infoschema_reader::table_rows(&read("information_schema", table), &catalog, &visibility, None, &ctx)
                 .unwrap()
                 .is_some(),
             "{table}"
@@ -186,7 +201,7 @@ fn the_tables_a_scan_retrieves_itself_are_the_ones_table_rows_answers() {
             "{table}"
         );
         assert!(
-            tidb_executor::infoschema_reader::table_rows(table, &catalog, &visibility, &ctx)
+            tidb_executor::infoschema_reader::table_rows(&read("information_schema", table), &catalog, &visibility, None, &ctx)
                 .unwrap()
                 .is_none(),
             "{table}"
@@ -199,19 +214,8 @@ fn the_tables_a_scan_retrieves_itself_are_the_ones_table_rows_answers() {
 /// does for a table it has no case for.
 #[test]
 fn a_scan_has_at_most_one_retriever() {
-    use tidb_executor::mem_table_retrieval::{MemTableRead, MemTableRetriever};
+    use tidb_executor::mem_table_retrieval::MemTableRetriever;
     let session = Session::new();
-    let read = |db: &str, table: &str| MemTableRead {
-        plan_id: 1,
-        db_name: db.to_owned(),
-        table_name: table.to_owned(),
-        columns: Vec::new(),
-        column_ids: Vec::new(),
-        extractor: None,
-        query_time_range: Default::default(),
-        is_cluster_scan: false,
-        cop_destination: None,
-    };
     let retrievers: Vec<Box<dyn MemTableRetriever>> = vec![
         Box::new(
             tidb_executor::memtable_retrievers::InformationSchemaRetriever::new(
@@ -384,14 +388,16 @@ fn multi_table_writes_join_memory_tables() {
 
 /// Go `setDataFromIndexUsage` lists every table of every schema the user may
 /// see, the memory schemas' included, with each table's `TableInfo` indexes
-/// (Go master as root).
+/// (Go master as root). Neither server gives the tables of a memory schema an
+/// order.
 #[test]
 fn index_usage_lists_the_memory_schemas_indexes_like_go() {
     let mut session = Session::new();
     assert_eq!(
         crate::tests_support::row_text(session.run(
             "select table_schema, table_name, index_name from information_schema.tidb_index_usage \
-             where table_schema in ('INFORMATION_SCHEMA','PERFORMANCE_SCHEMA','METRICS_SCHEMA')"
+             where table_schema in ('INFORMATION_SCHEMA','PERFORMANCE_SCHEMA','METRICS_SCHEMA') \
+             order by table_schema, table_name"
         )),
         vec![
             vec!["INFORMATION_SCHEMA", "CLUSTER_SLOW_QUERY", "PRIMARY"],

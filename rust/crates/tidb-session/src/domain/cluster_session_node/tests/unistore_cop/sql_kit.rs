@@ -178,7 +178,7 @@ pub(super) fn field_names(tk: &mut Session, sql: &str) -> Vec<String> {
 /// (columns joined by `|`, rows by `;`), or `ERR code message`. It runs as a
 /// connection's does, so SHOW WARNINGS then has the error's row.
 pub(super) fn answer(tk: &mut Session, sql: &str) -> String {
-    let failed = |code: u16, message: String| format!("ERR {code} {message}");
+    let failed = |code: u16, message: String| format!("ERR {code} {message}").replace('\n', "\\n");
     crate::testkit::commits_land_before_analyze(tk, sql);
     let stmt = match tk.parse_at_statement_boundary(sql) {
         Ok(stmt) => stmt,
@@ -224,20 +224,115 @@ fn mask_timestamps(text: &str) -> String {
     masked
 }
 
+/// The recorder's `schema diffs`: what `updateSchemaVersion` stored since the
+/// last call, each object id as the order it was first seen in.
+struct SchemaDiffs {
+    version: i64,
+    ids: Vec<i64>,
+}
+
+impl SchemaDiffs {
+    fn id(&mut self, id: i64) -> String {
+        if id <= 0 {
+            return id.to_string();
+        }
+        let seen = self.ids.iter().position(|seen| *seen == id).unwrap_or_else(|| {
+            self.ids.push(id);
+            self.ids.len() - 1
+        });
+        format!("#{}", seen + 1)
+    }
+
+    fn next(&mut self, tk: &mut Session) -> String {
+        let domain = tk.domain_services().unwrap().domain.upgrade().unwrap();
+        let ts = domain.transactions.fresh_timestamp().unwrap();
+        let mut meta = domain.get_snapshot_meta(ts).unwrap();
+        let from = self.version + 1;
+        let stored = tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| {
+            let versions = from..=reader.schema_version()?;
+            versions.map(|version| reader.schema_diff(version)).collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap();
+        self.version += stored.len() as i64;
+        let mut out = Vec::new();
+        for diff in stored {
+            let Some(diff) = diff else {
+                out.push("none".to_owned());
+                continue;
+            };
+            let mut text = format!("{} {}/{}", diff.action_type.0, self.id(diff.schema_id), self.id(diff.table_id));
+            text += &format!(" from {}/{}", self.id(diff.old_schema_id), self.id(diff.old_table_id));
+            if !diff.sub_action_types.is_empty() {
+                let types: Vec<String> = diff.sub_action_types.iter().map(|action| action.0.to_string()).collect();
+                text += &format!(" sub [{}]", types.join(" "));
+            }
+            if diff.regenerate_schema_map {
+                text += " regenerate";
+            }
+            if diff.read_table_from_meta {
+                text += " from-meta";
+            }
+            for option in diff.affected_options.iter_deref() {
+                let option = option.read();
+                text += &format!(" + {}/{}", self.id(option.schema_id), self.id(option.table_id));
+                text += &format!(" from {}/{}", self.id(option.old_schema_id), self.id(option.old_table_id));
+            }
+            out.push(text);
+        }
+        out.join(";")
+    }
+}
+
+/// New collations are off, as on a cluster that was bootstrapped with
+/// `new_collations_enabled_on_first_bootstrap = false`, until it is dropped.
+pub(super) struct OldCollations(bool);
+
+impl OldCollations {
+    pub(super) fn enter() -> Self {
+        let previous = Self(tidb_datatype::new_collation_enabled());
+        tidb_datatype::set_new_collation_enabled_for_test(false);
+        previous
+    }
+}
+
+impl Drop for OldCollations {
+    fn drop(&mut self) {
+        tidb_datatype::set_new_collation_enabled_for_test(self.0);
+    }
+}
+
 /// Replays the section `## name` of `recorded`, statements each followed by
 /// Go's `=> RS rows` (in any order), `=> ROWS rows` (in this order) or
 /// `=> ERR code message`; one without an answer line succeeds. A
 /// `=> NEXTGEN ` line gives the answer of Go's NextGen build where it is
 /// another one (`OK` for success). Timestamps in an error's text are not
-/// compared.
+/// compared. The statement `last message` gives the OK packet's text of the
+/// statement before it. The statement `tiflash replica T` gives table T an available
+/// TiFlash replica, on a store with a mock TiFlash node. A section that starts
+/// with the statement `old collations` runs with new collations off.
 pub(super) fn replay_go_answers(recorded: &str, name: &str) {
-    let (stack, _users) = cop_backed_stack();
-    let mut tk = session(&stack, 910);
+    const TIFLASH_REPLICA: &str = "tiflash replica ";
     let mut lines = recorded.lines().skip_while(|line| line.strip_prefix("## ") != Some(name)).skip(1).peekable();
+    let mut section = lines.clone().take_while(|line| !line.starts_with("## "));
+    let stack = if section.any(|line| line.starts_with(TIFLASH_REPLICA)) {
+        super::tiflash_partition::tiflash_stack(1)
+    } else {
+        cop_backed_stack().0
+    };
+    let _restore = lines.next_if_eq(&"old collations").map(|_| OldCollations::enter());
+    let mut tk = session(&stack, 910);
     assert!(lines.peek().is_some(), "no section {name}");
     let mut differences = Vec::new();
     let mut previous = "";
+    let mut diffs = SchemaDiffs { version: 0, ids: Vec::new() };
+    diffs.next(&mut tk);
+    diffs.ids.clear();
     while let Some(sql) = lines.next_if(|line| !line.starts_with("## ")) {
+        if let Some(table) = sql.strip_prefix(TIFLASH_REPLICA) {
+            rows(&mut tk, &format!("alter table {table} set tiflash replica 1"));
+            super::mpp_execution::replica_available(&stack, &mut tk, table);
+            continue;
+        }
         let mut expected = lines.next_if(|line| line.starts_with("=> ") && !line.starts_with("=> NEXTGEN ")).map(str::to_owned);
         if let Some(next_gen) = lines.next_if(|line| line.starts_with("=> NEXTGEN ")) {
             if tidb_config_kerneltype::is_next_gen() {
@@ -245,7 +340,13 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
             }
         }
         let expected = expected.as_deref();
-        let got = mask_timestamps(&answer(&mut tk, sql));
+        let got = if sql == "schema diffs" {
+            diffs.next(&mut tk)
+        } else if sql == "last message" {
+            tk.statement_message().to_owned()
+        } else {
+            mask_timestamps(&answer(&mut tk, sql))
+        };
         let same = match expected {
             Some(expected) if expected.starts_with("=> RS ") => {
                 // The recorder sorts the rows.

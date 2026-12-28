@@ -633,13 +633,15 @@ fn a_prefetched_point_plan_of_a_protected_table_is_refused_like_go() {
     set_table_mode(&stack, "t_pk_protected", TableMode::IMPORT);
     rows(&mut session, "begin pessimistic");
     let query = "select v from t_pk_protected where id = 1; update t_pk_protected set v = 2 where id = 1";
-    let statements = session.split_statements(query, true).unwrap();
+    let statements = session.parse_command(query).unwrap();
     session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap();
-    for (index, statement) in statements.iter().enumerate() {
+    for (index, (statement, stmt)) in statements.into_iter().enumerate() {
         session.set_point_plan_value(Some(index));
+        session.begin_parsed_statement(&statement, &stmt).unwrap();
+        let error = session.run_with_columns_parsed(stmt, &statement).unwrap_err().to_mysql_error();
         assert_eq!(
-            refusal(&mut session, statement).as_deref(),
-            Some("8258|Table t_pk_protected is in mode Import"),
+            format!("{}|{}", error.code, error.message),
+            "8258|Table t_pk_protected is in mode Import",
             "{statement}"
         );
     }

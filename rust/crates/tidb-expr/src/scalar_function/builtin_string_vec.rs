@@ -12,7 +12,7 @@ use tidb_chunk::{
     chunk::Chunk,
     column::{ByteRow, Column, RawCells},
 };
-use tidb_datatype::{CollationCollator, Datum, EvalType, FieldType};
+use tidb_datatype::{Datum, EvalType, FieldType};
 use tidb_goruntime::go_hex;
 use tidb_proto::tipb::ScalarFuncSig;
 
@@ -890,14 +890,17 @@ fn field_string(
     result: &mut Column,
 ) -> Result<(), EvalError> {
     use tidb_charset::Collation::*;
-    let collation = function.derived_collation();
-    match collation {
-        Binary | Utf8Mb40900Bin => field_string_with(function, ctx, input, result, field_bytes_eq),
-        AsciiBin | Latin1Bin | Utf8Bin | Utf8Mb4Bin => {
+    use tidb_datatype::Collator::{DerivedBinary, New};
+    let collator = tidb_datatype::Collator::of(function.derived_collation());
+    match collator {
+        DerivedBinary | New(Binary | Utf8Mb40900Bin) => {
+            field_string_with(function, ctx, input, result, field_bytes_eq)
+        }
+        New(AsciiBin | Latin1Bin | Utf8Bin | Utf8Mb4Bin) => {
             field_string_with(function, ctx, input, result, pad_space_eq)
         }
-        _ => field_string_with(function, ctx, input, result, |a, b| {
-            collation.compare(a, b).is_eq()
+        New(_) => field_string_with(function, ctx, input, result, |a, b| {
+            collator.compare(a, b).is_eq()
         }),
     }
 }
@@ -2049,7 +2052,7 @@ fn pad<const UTF8: bool>(
         .flen();
     let unit = if UTF8 { 4 } else { 1 };
     let limit = if UTF8 {
-        flen.div_euclid(unit).min(crate::wrap_cast::MAX_BLOB_WIDTH)
+        flen.div_euclid(unit).min(tidb_mysql::consts::MaxBlobWidth)
     } else {
         flen
     };

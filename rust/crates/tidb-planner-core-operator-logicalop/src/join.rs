@@ -355,6 +355,18 @@ pub fn can_deduplicate_join_key(eq: &tidb_expr::scalar_function::ScalarFunction,
     true
 }
 
+/// Go `LogicalJoin.GetNAJoinKeys()`: the left and right column of each
+/// null-aware condition. Go copies them into the physical join's
+/// `LeftNAJoinKeys`/`RightNAJoinKeys`; here both joins read their conditions.
+#[must_use]
+pub fn get_na_join_keys(na_eq_conditions: &[tidb_expr::expression::SharedScalarFunction]) -> (Vec<Column>, Vec<Column>) {
+    na_eq_conditions
+        .iter()
+        .filter_map(|condition| is_col_op_col(condition))
+        .map(|(left, right)| (left.clone(), right.clone()))
+        .unzip()
+}
+
 impl LogicalJoin {
     /// Go `plancodec.TypeJoin`.
     pub const TYPE: &'static str = "Join";
@@ -452,20 +464,6 @@ impl LogicalJoin {
             has_null_eq = has_null_eq || null_eq;
         }
         (left_keys, right_keys, is_null_eq, has_null_eq)
-    }
-
-    /// Go `LogicalJoin.GetNAJoinKeys()` (`logical_join.go:1023`).
-    #[must_use]
-    pub fn get_na_join_keys(&self) -> (Vec<Column>, Vec<Column>) {
-        let mut left_keys = Vec::with_capacity(self.na_eq_conditions.len());
-        let mut right_keys = Vec::with_capacity(self.na_eq_conditions.len());
-        for function in &self.na_eq_conditions {
-            if let Some((left, right)) = is_col_op_col(function) {
-                left_keys.push(left.clone());
-                right_keys.push(right.clone());
-            }
-        }
-        (left_keys, right_keys)
     }
 
     /// Go `LogicalJoin.ExtractJoinKeys(childIdx)` (`logical_join.go:1203`):

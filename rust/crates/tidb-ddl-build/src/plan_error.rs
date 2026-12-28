@@ -232,6 +232,12 @@ impl std::error::Error for DdlPlanError {
     }
 }
 
+impl From<tidb_terror::MysqlError> for DdlPlanError {
+    fn from(error: tidb_terror::MysqlError) -> Self {
+        Self::from_mysql_error(error)
+    }
+}
+
 impl From<TerrorError> for DdlPlanError {
     fn from(error: TerrorError) -> Self {
         Self::Source(error)

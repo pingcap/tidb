@@ -1,12 +1,12 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
-//! This branch's inherent `EmbeddedResourceGroups` methods, kept out of
-//! upstream's `unistore_node.rs` (`rust/docs/multi-keyspace/CONTRIBUTING.md`, 5.1).
+//! This branch's inherent `ResourceGroups` methods, kept out of
+//! upstream's `new_domain.rs` (`rust/docs/multi-keyspace/CONTRIBUTING.md`, 5.1).
 
 use std::sync::Arc;
 
-use super::EmbeddedResourceGroups;
+use super::ResourceGroups;
 
-impl EmbeddedResourceGroups {
+impl<S: super::StoreClient> ResourceGroups<S> {
     /// Go `dom.ResourceGroupsController()`: the store's controller.
     #[must_use]
     pub fn controller(

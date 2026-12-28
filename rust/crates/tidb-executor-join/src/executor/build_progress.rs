@@ -101,7 +101,7 @@ fn build_progress_on_probe_error() {
             other_condition: vec![],
             vectorized: true,
         };
-        let mut join = HashJoinV2Executor::new(
+        let mut join = HashJoinV2Exec::new(
             meta(3),
             plan,
             Box::new(Child {

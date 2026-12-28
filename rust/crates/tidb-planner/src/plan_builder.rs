@@ -177,7 +177,7 @@ pub mod delete_pruning;
 pub mod dml_source;
 mod dml_targets;
 pub mod update_targets;
-mod update_build;
+pub mod update_build;
 mod dml_visits;
 pub mod insert;
 pub mod insert_on_duplicate;
@@ -231,6 +231,7 @@ use crate::expression_rewriter::leave::rewrite_expr_resolved;
 use tidb_expr::column_resolver::ColumnResolver;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
+use tidb_sessionctx::StmtContext;
 use tidb_exprctx::EvalError;
 
 use tidb_planner_core_base::ColumnIdAllocator;
@@ -257,14 +258,7 @@ use handle_col_helper::{HandleColHelper, HandleColMap, HandleCols};
 use marker::{MarkerKind, PlanMarker};
 use only_full_group_by::inner_from_parentheses_and_unary_plus;
 
-/// Go `model.ExtraPhysTblID` (`meta/model/table.go:43`).
-pub const EXTRA_PHYS_TBL_ID: i64 = -3;
-/// Go `model.ExtraCommitTSID` (`meta/model/table.go:52`).
-pub const EXTRA_COMMIT_TS_ID: i64 = -5;
-/// Go `model.ExtraHandleName` (`meta/model/table.go:92`).
-pub const EXTRA_HANDLE_NAME: &str = "_tidb_rowid";
-/// Go `model.ExtraCommitTSName` (`meta/model/table.go:98`).
-pub const EXTRA_COMMIT_TS_NAME: &str = "_tidb_commit_ts";
+pub use tidb_model::column::{EXTRA_COMMIT_TS_ID, EXTRA_COMMIT_TS_NAME, EXTRA_HANDLE_NAME, EXTRA_PHYS_TBL_ID};
 
 impl From<RewriteError> for PlanError {
     #[cold]
@@ -423,8 +417,7 @@ pub struct ProjectionField {
     /// bind the spec's reference during resolution. Go resolves spec columns
     /// in place (the `havingWindowAndOrderbyExprResolver` column arm maps them
     /// without appending a field), so its window-stage projection never emits
-    /// such a row; `build_projection_consider_window` skips them for the same
-    /// result.
+    /// such a row; `build_projection` skips them for the same result.
     pub window_spec_column: bool,
 }
 
@@ -646,18 +639,16 @@ pub type SubQueryPrivilegeCheck<'a> =
 pub type DefaultEvaluator<'a> = &'a dyn Fn(&str, &str, &str) -> Result<Expression, EvalError>;
 
 /// Go `PlanBuilder`: builds a statement's logical plan.
-pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
+pub struct PlanBuilder<'a, S: TableSource> {
     /// Go `b.is infoschema.InfoSchema`, through the seam.
     pub source: &'a S,
-    /// Go `b.ctx.GetExprCtx()`: the expression build context.
-    pub ctx: &'a C,
+    /// Go `b.ctx`: the statement's context, whose session variables the build
+    /// reads.
+    pub ctx: &'a StmtContext,
     /// Go `PlanID`.
     pub plan_ids: &'a PlanIdAllocator,
     /// Go `PlanColumnID`.
     pub column_ids: &'a ColumnIdAllocator,
-    /// Go `ctx.GetSessionVars().Location()`, which every expression rewrite
-    /// runs under.
-    pub time_zone: SessionTimeZone,
     /// Go `resolveCtx`, shared by preprocessing and every recursive build.
     pub resolve_ctx: tidb_model::GoShared<tidb_resolve::Context>,
 
@@ -676,8 +667,6 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// table has no global statistics -- having already cleared the
     /// statement's `UseDynamicPruneMode` and warned.
     dynamic_prune_fallback: Option<&'a dyn Fn(i64, &str) -> bool>,
-    /// Go `SessionVars.EnableAdvancedJoinHint` (`tidb_opt_advanced_join_hint`).
-    pub advanced_join_hint: bool,
     /// Go `SessionVars.PlannerSelectBlockAsName`: each derived table's alias
     /// by its query block, which join-hint aliases read.
     pub(crate) select_block_as_names:
@@ -724,13 +713,6 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// `getWindowName` (`logical_plan_builder.go:6716`) reports errors under
     /// it; [`WindowDef`](tidb_ast::WindowDef) alone carries no name.
     pub window_specs: BTreeMap<String, window::NamedWindowSpec>,
-    /// Go `b.ctx.GetSessionVars().EnablePipelinedWindowExec`
-    /// (`handleDefaultFrame`, `:7276`). Go's variable defaults to ON.
-    pub enable_pipelined_window_exec: bool,
-    /// Go master `b.ctx.GetSessionVars().EnableFullOuterJoin`.
-    pub enable_full_outer_join: bool,
-    /// Go `b.ctx.GetSessionVars().GetEnableCascadesPlanner()`.
-    pub enable_cascades_planner: bool,
     /// Go `inStraightJoin`.
     pub in_straight_join: bool,
     /// Go `handleHelper`.
@@ -852,10 +834,6 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// preprocessing, so their expressions are checked when expanded to keep
     /// the two plans from reading different rows.
     pub building_found_rows: bool,
-    /// The statement context Go's found-rows build reads through `b.ctx`
-    /// (`StmtCtx.IgnoreCalcFoundRows`, `NoopFuncsMode`, warnings); `None`
-    /// for a build that is no statement's, which never counts.
-    pub found_rows_stmt_ctx: Option<tidb_sessionctx::StmtContext>,
     /// Go `b.visitInfo`: the privileges the plan being built needs.
     pub visit_info: Vec<visit_info::VisitInfo>,
 
@@ -876,11 +854,6 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub in_delete_stmt: bool,
     /// Go `StmtCtx.InInsertStmt`: the statement is an INSERT or REPLACE.
     pub in_insert_stmt: bool,
-    /// The columns a DML read keeps, as `(table or alias, column)` pairs in
-    /// lower case (Go `pruneAndBuildColPositionInfoForDelete` for DELETE; the
-    /// `used` set of `buildUpdate` for a multi-table UPDATE): everything
-    /// else leaves the read. `None` keeps every column.
-    pub dml_keep: Option<BTreeSet<(tidb_ast::Name, tidb_ast::Name)>>,
     /// The table qualifiers (lower-case, `""` for an unqualified one) under
     /// which an UPDATE's SET expressions read `_tidb_commit_ts`: Go
     /// `buildUpdate` keeps such a commit timestamp (`colRef.Has`), every
@@ -897,20 +870,13 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// the `Delete` root is initialized and before the pruning projection
     /// and `DoOptimize`: called once that root drew its plan id.
     pub on_delete_root: Option<&'a dyn Fn()>,
-    /// Asks a single-table DELETE's build to prune its read as Go's
-    /// `pruneAndBuildColPositionInfoForDelete` does; the value is whether any
-    /// foreign key trigger exists (Go `hasFK`), which declines the pruning.
-    pub delete_prune_has_fk: Option<bool>,
-    /// The position information that pruning produced, for the `Delete` root.
-    pub delete_col_pos: Option<tidb_planner_core_operator_physicalop::DeleteColPos>,
-    /// Asks a multi-table DELETE's build to prune its read and to lay out its
-    /// targets' rows (`pruneAndBuildColPositionInfoForDelete`).
-    pub delete_multi: Option<delete_pruning::DeleteMultiInput>,
-    /// The layouts [`Self::delete_multi`] produced, for the `Delete` root.
-    pub delete_tables: Vec<tidb_planner_core_operator_physicalop::DeleteTablePos>,
-    /// The layouts of a multi-table UPDATE's updated aliases.
-    pub update_tables: Vec<tidb_planner_core_operator_physicalop::UpdateTablePos>,
-    /// A multi-table UPDATE's assignments.
+    /// Asks a DELETE's build to prune its read to what removing its targets'
+    /// rows needs (`pruneAndBuildColPositionInfoForDelete`).
+    pub delete_targets: Option<delete_pruning::DeleteTargets>,
+    /// Go `Update.TblColPosInfos` / `Delete.TblColPosInfos`: where the tables
+    /// the write names sit in a row of its read.
+    pub tbl_col_pos_infos: Vec<tidb_planner_core_operator_physicalop::physical_common_plans::WrittenTable>,
+    /// An UPDATE's assignments.
     pub update_assigns: Vec<tidb_planner_core_operator_physicalop::UpdateAssign>,
 
     /// Go `SessionVars`, narrowed exactly as the rewriter narrows it.
@@ -929,29 +895,9 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// Go `PlanHints.NoIndexLookUpPushDown` for the current query block.
     no_index_lookup_push_down_hints: Vec<NoIndexLookupPushDownHint>,
 
-    /// Go `b.ctx.GetSessionVars().SQLMode.HasOnlyFullGroupBy()`, which gates
-    /// [`only_full_group_by`]'s whole rule and `buildSortWithCheck`.
-    ///
-    /// Not a [`RewriterSessionFlags`] field: that struct is the EXPRESSION
-    /// rewriter's narrowing of `SessionVars` and nothing in it reads the SQL
-    /// mode. Go likewise reads the mode off `SQLMode`, not off the rewriter.
-    pub only_full_group_by: bool,
-    /// Go `SessionVars.EnableUnsafeSubstitute`, read by `collectGenerateColumn`
-    /// when `buildProjection` expands the generated columns.
-    pub enable_unsafe_substitute: bool,
-    /// Whether the session `sql_mode` carries `ORACLE`, under which Go's
-    /// preprocessor skips `checkNonUniqTableAlias`.
-    pub oracle_mode: bool,
     /// Go `ignoreTruncateErrForViewPredicateFolding`: set while a view body
     /// is built, so folding its constant predicates ignores truncation.
     pub(crate) ignore_truncate_err_for_view_predicate_folding: bool,
-    /// Go `SessionVars.OptimizerEnableNewOnlyFullGroupByCheck` (default OFF).
-    /// It also gates statement-scoped projection expression-ID registration.
-    pub new_only_full_group_by_check: bool,
-    /// Go `SessionVars.RemoveOrderbyInSubquery` (`@@tidb_remove_orderby_in_subquery`,
-    /// default ON): a derived table's `ORDER BY` is dropped unless the query is
-    /// top level or carries a `LIMIT`.
-    pub remove_orderby_in_subquery: bool,
     /// Go `capFlag & canExpandAST`: building a `CREATE VIEW` body, which
     /// skips the storage-engine check and expands the body's AST (see
     /// [`create_view`]).
@@ -968,44 +914,17 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// The aggregate each `MarkerKind::CorrelatedAgg` slot replaced in a
     /// subquery's AST, by slot.
     pub(crate) replaced_correlated_aggs: BTreeMap<usize, Expr>,
-    /// Go `SessionVars.StmtCtx.InExplainStmt`: an EXPLAIN builds the
-    /// statement, so each expanded view needs SHOW VIEW
-    /// (`BuildDataSourceFromView`).
-    pub in_explain_stmt: bool,
-    /// Go `SessionVars.StmtCtx.InExplainAnalyzeStmt`.
-    pub in_explain_analyze_stmt: bool,
-    /// Go `SessionVars.ExplainNonEvaledSubQuery`
-    /// (`tidb_opt_enable_non_eval_scalar_subquery`).
-    pub explain_non_evaled_sub_query: bool,
     /// Go `SessionVars.StmtCtx.ViewDepth`: how many views this statement has
     /// expanded so far, nested or not; never decremented.
     pub view_depth: usize,
-    /// Go `SessionVars.BuildParserConfig()`, which `BuildDataSourceFromView`
-    /// sets on the parser of a stored view body.
-    pub parser_config: tidb_parser::ParserConfig,
     /// Go `SessionVars.GetIsolationReadEngines()`.
     pub isolation_read: crate::access_path::IsolationRead,
-    /// Session/transaction facts used by Go's index-lookup-pushdown gates.
-    pub index_lookup_push_down_session: tidb_sessionctx::IndexLookupPushDownSession,
-    /// Go `b.ctx.GetSessionVars().EnableSkewDistinctAgg`
-    /// (`buildAggregation`, `:271`).
-    pub enable_skew_distinct_agg: bool,
-    /// Go `b.ctx.GetSessionVars().EnableForceInlineCTE()` (`buildWith`,
-    /// `:8013`), which sets every CTE's `forceInlineByHintOrVar`.
-    pub enable_force_inline_cte: bool,
-    /// Go never ran `preprocess` (the Index Advisor): no CTE has consumers
-    /// counted, so none is inlined by default.
-    pub skip_cte_consumer_counts: bool,
     /// Go `buildInsert`'s one `TableInfo2SchemaAndNames` of the target, which
     /// `mockTablePlan`, `Insert.tableSchema` and `Schema4OnDuplicate` share.
     pub(crate) insert_target_schema: std::cell::OnceCell<(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)>,
     /// Go `buildInsert`'s `mockTablePlan`: `build_insert` draws it, the VALUES
     /// lists are rewritten over it.
     pub(crate) mock_table_plan: Option<LogicalPlan>,
-    /// Go `b.ctx.GetSessionVars().EnableMPPSharedCTEExecution`
-    /// (`tryToBuildSequence`, `:4625`). Go's variable defaults to OFF, so a
-    /// `LogicalSequence` is not built unless a caller asks for one.
-    pub enable_mpp_shared_cte_execution: bool,
 }
 
 /// Go `projNameIndexThreshold`: the number of select fields and input
@@ -1781,6 +1700,23 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         self.clause_message
     }
 
+    /// Go `toColumn`: a hidden column is quoted by its name alone, as written
+    /// (`v.Name`); any other by `v.String()`.
+    fn unknown_column_name(&self, path: &[tidb_ast::Name]) -> String {
+        let written = tidb_ast::ColumnName::from_path(path);
+        let hidden = self.names.iter().any(|name| {
+            name.hidden
+                && name.names.column.lower == written.name.lowercase()
+                && (written.table.lowercase().is_empty() || name.names.table.lower == written.table.lowercase())
+                && (written.schema.lowercase().is_empty() || name.names.database.lower == written.schema.lowercase())
+        });
+        if hidden {
+            written.name.original().to_owned()
+        } else {
+            written.to_string()
+        }
+    }
+
     /// Go `toColumn`: over a UNION ALL a qualified name names a table of one
     /// of its SELECTs (1250); otherwise `ErrUnknownColumn`, a global ORDER
     /// clause reported as the ORDER clause.
@@ -1952,29 +1888,26 @@ impl ColumnResolver for PlanScopeResolver<'_> {
     }
 }
 
-impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
+impl<'a, S: TableSource> PlanBuilder<'a, S> {
     /// Go `NewPlanBuilder().Init(sctx, is, processor)` (`planbuilder.go:520`),
     /// over this crate's seams.
     #[must_use]
     pub fn new(
         source: &'a S,
-        ctx: &'a C,
+        ctx: &'a StmtContext,
         plan_ids: &'a PlanIdAllocator,
         column_ids: &'a ColumnIdAllocator,
-        time_zone: SessionTimeZone,
     ) -> Self {
         Self {
             source,
             ctx,
             plan_ids,
             column_ids,
-            time_zone,
             resolve_ctx: tidb_model::GoShared::new(tidb_resolve::Context::new()),
             opt_flag: 0,
             rewriter_opt_flags: std::cell::Cell::new(0),
             partition_processor_enabled: true,
             dynamic_prune_fallback: None,
-            advanced_join_hint: tidb_vardef::defaults::DEF_TIDB_OPT_ADVANCED_JOIN_HINT,
             select_block_as_names: std::sync::Arc::default(),
             allow_build_cast_array: std::cell::Cell::new(false),
             is_sampling: false,
@@ -1992,9 +1925,6 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             outer_block_expand: Vec::new(),
             current_block_expand: None,
             window_specs: BTreeMap::new(),
-            enable_pipelined_window_exec: true,
-            enable_full_outer_join: false,
-            enable_cascades_planner: false,
             in_straight_join: false,
             handle_helper: HandleColHelper::new(),
             subquery_evaluator: None,
@@ -2030,7 +1960,6 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             table_mode_check_tables: Vec::new(),
             found_rows_plan: None,
             building_found_rows: false,
-            found_rows_stmt_ctx: None,
             visit_info: Vec::new(),
             sub_query_ctx: SubQueryCtx::NotHandlingSubquery,
             sub_query_hint_flags: 0,
@@ -2039,51 +1968,39 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             in_update_or_delete_stmt: false,
             in_delete_stmt: false,
             in_insert_stmt: false,
-            dml_keep: None,
             update_commit_ts_refs: BTreeSet::new(),
             allocate_delete_root: false,
             dml_root: None,
             on_delete_root: None,
-            delete_prune_has_fk: None,
-            delete_col_pos: None,
-            delete_multi: None,
-            delete_tables: Vec::new(),
-            update_tables: Vec::new(),
+            delete_targets: None,
+            tbl_col_pos_infos: Vec::new(),
             update_assigns: Vec::new(),
-            flags: RewriterSessionFlags::default(),
+            flags: RewriterSessionFlags {
+                allow_in_subq_to_join_and_agg: ctx.allow_in_subq_to_join_and_agg(),
+                enable_correlate_subquery: ctx.enable_correlate_subquery(),
+                enable_no_decorrelate_in_select: ctx.enable_no_decorrelate_in_select(),
+                enable_semi_join_rewrite: ctx.enable_semi_join_rewrite(),
+                disable_subquery_preprocessing: false,
+            },
             hints: RewriterHints::default(),
             join_hints: std::sync::Arc::new(tidb_planner_util::misc::JoinHints::default()),
             plan_hints: None,
             index_merge_hints: Vec::new(),
             index_hints: Vec::new(),
             no_index_lookup_push_down_hints: Vec::new(),
-            // Go's default `sql_mode` carries `ONLY_FULL_GROUP_BY`.
-            only_full_group_by: true,
-            enable_unsafe_substitute: false,
-            oracle_mode: false,
             ignore_truncate_err_for_view_predicate_folding: false,
-            new_only_full_group_by_check: false,
-            // Go `DefTiDBRemoveOrderbyInSubquery = true`.
-            remove_orderby_in_subquery: true,
-            // Go `DefTiDBOptimizerUseInvisibleIndexes = false`.
             can_expand_ast: false,
             is_create_view: false,
             renaming_view_name: None,
             expanded_selects: BTreeMap::new(),
             replaced_correlated_aggs: BTreeMap::new(),
-            in_explain_stmt: false,
-            in_explain_analyze_stmt: false,
-            explain_non_evaled_sub_query: false,
             view_depth: 0,
-            parser_config: tidb_parser::ParserConfig::default(),
-            isolation_read: crate::access_path::IsolationRead::default(),
-            index_lookup_push_down_session: Default::default(),
-            enable_skew_distinct_agg: false,
-            enable_force_inline_cte: false,
-            skip_cte_consumer_counts: false,
+            isolation_read: crate::access_path::IsolationRead::new(
+                ctx.isolation_read_engines(),
+                ctx.tiflash_engine_removed_due_to_strict_sql_mode(),
+            ),
             insert_target_schema: std::cell::OnceCell::new(),
             mock_table_plan: None,
-            enable_mpp_shared_cte_execution: false,
         }
     }
 
@@ -2092,26 +2009,6 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     #[must_use]
     pub fn select_offset(&self) -> i32 {
         self.qb_offset.last().copied().unwrap_or(-1)
-    }
-
-    /// Installs Go `SessionVars.IsolationReadEngines` for access-path and
-    /// `READ_FROM_STORAGE` resolution.
-    ///
-    /// Go's `tidb_isolation_read_engines` can never be EMPTY: the sysvar
-    /// validation rejects any value outside {tikv, tiflash, tidb}
-    /// (`sysvar.go:370-386`) and the config default is the joined triple
-    /// (`config.go:1304`). An empty string here therefore means the caller had
-    /// no session variable to read at all (a bare `StmtContext::default()`),
-    /// not a real setting — keep the builder's config default instead of
-    /// blanking every access path.
-    pub fn set_isolation_read_engines(&mut self, engines: &str) {
-        if engines.is_empty() {
-            return;
-        }
-        self.isolation_read = crate::access_path::IsolationRead::new(
-            engines,
-            self.isolation_read.tiflash_engine_removed_due_to_strict_sql_mode,
-        );
     }
 
     /// Installs Go's `EvalSubqueryFirstRow` function variable, which the
@@ -2157,15 +2054,6 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     ) -> Self {
         self.mpp_warning_sink = Some(sink);
         self
-    }
-
-    /// Go `Optimize`'s removal of TiFlash from the isolation read engines
-    /// for a statement that is not read-only under a strict `sql_mode`.
-    pub fn set_tiflash_engine_removed_due_to_strict_sql_mode(&mut self, removed: bool) {
-        self.isolation_read.tiflash_engine_removed_due_to_strict_sql_mode = removed;
-        if removed {
-            self.isolation_read.tiflash = false;
-        }
     }
 
     fn raise_mpp_warning(&self, message: std::fmt::Arguments<'_>) {
@@ -2319,9 +2207,9 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     }
 
     /// Files the warnings `handler` collected with the statement.
-    fn append_hint_warnings(ctx: &C, handler: &mut tidb_hint::QBHintHandler) {
+    fn append_hint_warnings(ctx: &StmtContext, handler: &mut tidb_hint::QBHintHandler) {
         for warning in handler.take_warnings() {
-            ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
+            Columns::append_sql_warn(ctx, tidb_context::SqlWarn::from_error(
                 tidb_context::WarningLevel::Warning,
                 warning.code,
                 warning.message.clone(),
@@ -2380,7 +2268,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 self.sub_query_ctx == SubQueryCtx::NotHandlingSubquery,
             );
         for warning in hint_warnings {
-            self.ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
+            Columns::append_sql_warn(self.ctx, tidb_context::SqlWarn::from_error(
             tidb_context::WarningLevel::Warning,
             warning.code,
             warning.message.clone(),
@@ -2388,7 +2276,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         ));
         }
         if parsed_plan_hints.disable_skip_scan {
-            self.ctx.set_disable_skip_scan();
+            Columns::set_disable_skip_scan(self.ctx);
         }
         self.sub_query_hint_flags |= subquery_hint_flags;
         // Go resolves conflicting aggregation hints only when the aggregate
@@ -2399,7 +2287,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             std::sync::Arc::clone(&current_plan_hints),
             select_offset,
             self.source.current_database(),
-            self.advanced_join_hint,
+            self.ctx.enable_advanced_join_hint(),
             std::sync::Arc::clone(&self.select_block_as_names),
         ));
         let current_index_merge_hints =
@@ -2474,7 +2362,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     /// [`crate::expression_rewriter`], which is what makes that module
     /// callable from here UNCHANGED.
     #[must_use]
-    pub fn rewriter_env(&self) -> RewriterEnv<'_, C> {
+    pub fn rewriter_env(&self) -> RewriterEnv<'_, StmtContext> {
         RewriterEnv {
             ctx: self.ctx,
             plan_ids: self.plan_ids,
@@ -2505,7 +2393,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     /// A plan-aware [`ExpressionRewriter`] positioned at this builder's
     /// scopes. The subquery handlers hang off the returned value.
     #[must_use]
-    pub fn expression_rewriter(&self) -> ExpressionRewriter<'_, C> {
+    pub fn expression_rewriter(&self) -> ExpressionRewriter<'_, StmtContext> {
         let mut rewriter = ExpressionRewriter::new(self.rewriter_env());
         rewriter.plan_ctx = self.rewriter_plan_ctx();
         rewriter
@@ -2635,7 +2523,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             markers,
             &self.outer_schemas,
             &self.outer_names,
-            self.time_zone.clone(),
+            self.ctx.session_zone(),
         )
         .with_connection_charset_info(self.ctx.connection_charset_info())
         .with_marker_constants(&self.subquery_constants)
@@ -2754,9 +2642,9 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 return Err(PlanError::internal("uncorrelated subquery has no schema"));
             }
         };
-        let non_evaled = self.in_explain_stmt
-            && !self.in_explain_analyze_stmt
-            && self.explain_non_evaled_sub_query;
+        let non_evaled = self.ctx.in_explain_stmt()
+            && !self.ctx.in_explain_analyze_stmt()
+            && self.ctx.explain_non_evaled_sub_query();
         let evaluated = evaluator(inner, kind, self.get_opt_flag(), !non_evaled)?;
         if non_evaled {
             return self.non_evaled_subquery(&schema, kind, negated, evaluated);
@@ -2929,8 +2817,8 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         if !window::has_subquery(expr) {
             return Ok((plan, false));
         }
-        struct Lowerer<'builder, 'plan, S: TableSource, C: Columns> {
-            builder: &'builder mut PlanBuilder<'plan, S, C>,
+        struct Lowerer<'builder, 'plan, S: TableSource> {
+            builder: &'builder mut PlanBuilder<'plan, S>,
             plan: Option<LogicalPlan>,
             error: Option<PlanError>,
             changed: bool,
@@ -2942,7 +2830,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             markers: &'builder BTreeMap<MarkerKind, Vec<Column>>,
         }
 
-        impl<S: TableSource, C: Columns> tidb_ast::Visitor for Lowerer<'_, '_, S, C> {
+        impl<S: TableSource> tidb_ast::Visitor for Lowerer<'_, '_, S> {
             fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
                 if self.error.is_some() {
                     return true;
@@ -3569,7 +3457,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
 
 // ***** the SELECT spine *****
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildTableDual()` (`logical_plan_builder.go:4658`).
     pub fn build_table_dual(&mut self) -> LogicalPlan {
         self.handle_helper.push_empty();
@@ -4239,7 +4127,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut handle_map = HandleColMap::new();
         handle_map.insert(
             table.table_id(),
-            self.plan_handle_cols(table, &handle_cols, handle_is_int).into_iter().collect(),
+            table
+                .table_info
+                .as_ref()
+                .and_then(|info| HandleCols::of_table(info, handle_cols.as_slice().into()))
+                .into_iter()
+                .collect(),
         );
         self.handle_helper.push_map(handle_map);
 
@@ -4274,7 +4167,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `isPointGetConvertableSchema`.
         let dml_reads_non_public_columns = self.in_update_or_delete_stmt
             && if self.in_delete_stmt {
-                delete_pruning::delete_read_keeps_non_public_column(table, self.delete_prune_has_fk.unwrap_or(false))
+                delete_pruning::delete_read_keeps_non_public_column(table, self.delete_targets.as_ref().is_some_and(|input| input.has_fk))
             } else {
                 table
                     .table
@@ -4330,12 +4223,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             self.ctx.optimizer_use_invisible_indexes(),
             self.source.latest_index_schema(),
             self.ctx.connection_id(),
-            self.index_lookup_push_down_session.repeatable_read,
+            self.ctx.index_lookup_push_down_session().repeatable_read,
             self.is_for_update_read,
             &hypo_indexes,
             hypo_tiflash_replica,
         )?;
-        let check_fd_latest_indexes = (!self.index_lookup_push_down_session.repeatable_read
+        let check_fd_latest_indexes = (!self.ctx.index_lookup_push_down_session().repeatable_read
             || self.is_for_update_read)
             && self.ctx.connection_id().is_some_and(|id| id > 0);
         if check_fd_latest_indexes {
@@ -4365,7 +4258,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             &data_source.index_hints,
             table.is_partitioned() && self.partition_processor_enabled,
             data_source.force_no_index_lookup_push_down,
-            self.index_lookup_push_down_session,
+            self.ctx.index_lookup_push_down_session(),
             self.isolation_read.tikv,
             &self.isolation_read.value,
             &mut |code, message| ctx.append_warning(code, &message),
@@ -4423,7 +4316,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             && (is_for_update_read_in_explicit_txn
                 || !paths.iter().any(|path| path.is_tiflash_path()))
         {
-            if let Some(signals) = self.ctx.alternative_logical_plan_signals() {
+            if let Some(signals) = Columns::alternative_logical_plan_signals(self.ctx) {
                 signals.missing_tiflash_path.store(true, std::sync::atomic::Ordering::Release);
             }
         }
@@ -4433,7 +4326,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         self.set_tiflash_lm_filter_columns(&mut data_source);
         self.set_preferred_store_type(&mut data_source);
         if data_source.prefer_store_type != 0 {
-            if let Some(signals) = self.ctx.alternative_logical_plan_signals() {
+            if let Some(signals) = Columns::alternative_logical_plan_signals(self.ctx) {
                 signals.has_store_type_hint.store(true, std::sync::atomic::Ordering::Release);
             }
         }
@@ -4682,25 +4575,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             engines.push("2:{}");
         }
         format!("map[{}]", engines.join(" "))
-    }
-
-    /// Go `buildDataSource`'s `handleCols`: `NewIntHandleCols` over the
-    /// integer handle's column, or `NewCommonHandleCols(tableInfo,
-    /// primaryIdx, ...)` over the clustered key's columns; none for a table
-    /// without one (a cluster table).
-    fn plan_handle_cols(
-        &self,
-        table: &tidb_infoschema::table_source::SourceTable,
-        handle_cols: &[Column],
-        handle_is_int: bool,
-    ) -> Option<HandleCols> {
-        use tidb_planner_util::handle_cols::{CommonHandleCols, IntHandleCols};
-        if handle_is_int {
-            return handle_cols.first().map(|col| HandleCols::Int(IntHandleCols { col: col.clone() }));
-        }
-        let tbl_info = table.table_info.clone()?;
-        let idx_info = tidb_table::tables::scan_from_infos::find_primary_index(&tbl_info.read())?;
-        Some(HandleCols::Common(CommonHandleCols { tbl_info, idx_info, columns: handle_cols.to_vec() }))
     }
 
     /// Go `buildResultSetNode(ctx, node, isCTE)`
@@ -5136,42 +5010,33 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         Ok(expanded)
     }
 
-    /// Go `buildProjection(ctx, p, fields, mapper, windowMapper, ...)`
-    /// (`logical_plan_builder.go:1767`), returning the projection and the
-    /// expressions Go's second result carries.
+    /// Go `buildProjection(ctx, p, fields, mapper, windowMapper,
+    /// considerWindow, expandGenerateColumn)` (`logical_plan_builder.go:1767`),
+    /// returning the projection and the expressions Go's second result
+    /// carries. Go's third result `oldLen` is the caller's here, because it is
+    /// the caller ([`Self::resolve_order_by`]) that appends the hidden fields
+    /// past it.
     ///
-    /// Go's `considerWindow` form is [`Self::build_projection_consider_window`]
-    /// and its `expandGenerateColumn` form is the main SELECT's call of
-    /// [`Self::build_projection_with_order_by`]. Go's third result `oldLen` is
-    /// the caller's here, because it is the caller ([`Self::resolve_order_by`])
-    /// that appends the hidden fields past it.
-    ///
-    /// # Errors
-    ///
-    /// The expression build error for any field.
-    pub fn build_projection(
-        &mut self,
-        plan: LogicalPlan,
-        fields: &[ProjectionField],
-        markers: &BTreeMap<MarkerKind, Vec<Column>>,
-    ) -> Result<(LogicalPlan, Vec<Expression>), PlanError> {
-        self.build_projection_with_order_by(plan, fields, markers, None, false)
-    }
-
-    /// [`Self::build_projection`] with the `[from, to)` slice of fields
+    /// `order_by_range` is the `[from, to)` slice of fields
     /// [`Self::resolve_order_by`] appended. Go resolves those with its
     /// dedicated `orderByResolver` (`curClause = orderByClause`), so an
     /// unknown name there is reported `in 'order clause'` rather than
     /// `in 'field list'`.
     ///
-    /// `expand_generate_column` is Go's flag of that name, set when the
-    /// SELECT has an ORDER BY.
-    fn build_projection_with_order_by(
+    /// `consider_window`: `buildSelect` builds the projection a second time
+    /// once the window operators exist. `expand_generate_column` is set when
+    /// the SELECT has an ORDER BY.
+    ///
+    /// # Errors
+    ///
+    /// The expression build error for any field.
+    fn build_projection(
         &mut self,
         plan: LogicalPlan,
         fields: &[ProjectionField],
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
         order_by_range: Option<(usize, usize)>,
+        consider_window: bool,
         expand_generate_column: bool,
     ) -> Result<(LogicalPlan, Vec<Expression>), PlanError> {
         // Go: index the names the field rewriters resolve against once,
@@ -5181,8 +5046,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let index = (fields.len() >= PROJ_NAME_INDEX_THRESHOLD && input_names.len() >= PROJ_NAME_INDEX_THRESHOLD)
             .then(|| tidb_expr::FieldNameIndex::new(input_names));
         let old_proj_name_index = std::mem::replace(&mut self.proj_name_index, index);
-        let result =
-            self.build_projection_fields(plan, fields, markers, order_by_range, expand_generate_column);
+        let result = self.build_projection_fields(
+            plan,
+            fields,
+            markers,
+            order_by_range,
+            consider_window,
+            expand_generate_column,
+        );
         self.proj_name_index = old_proj_name_index;
         result
     }
@@ -5194,6 +5065,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         fields: &[ProjectionField],
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
         order_by_range: Option<(usize, usize)>,
+        consider_window: bool,
         expand_generate_column: bool,
     ) -> Result<(LogicalPlan, Vec<Expression>), PlanError> {
         self.opt_flag |= flags::ELIMINATE_PROJECTION;
@@ -5211,14 +5083,36 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 Some((from, to)) if (from..to).contains(&field_index) => ClauseCode::OrderBy,
                 _ => self.select_list_clause,
             };
+            // `:1786` "When `considerWindow` is true, all the non-window fields
+            // have been built, so we just use the schema columns": the child's
+            // column at the same index. Go tests `ast.HasWindowFlag`; the
+            // window stage has replaced each call with a marker.
+            if consider_window {
+                // Go never appends a field for a window SPEC's column.
+                if field.window_spec_column {
+                    continue;
+                }
+                if !window::expr_carries_window_marker(&field.expr) {
+                    let mut column = plan
+                        .schema()
+                        .and_then(|schema| schema.columns.get(field_index).cloned())
+                        .ok_or_else(|| {
+                            PlanError::internal("the window stage's child lost a select-list column")
+                        })?;
+                    column.index = field_index as i64;
+                    exprs.push(Expression::Column(column.clone()));
+                    projection_columns.push(column);
+                    projection_names.push(plan.output_names().get(field_index).cloned().unwrap_or_default());
+                    continue;
+                }
+            }
             let mut scratch = Self::clause_scratch(&field.expr);
             // `:1786` "when we build the projection for select fields, we need
             // to skip the window function ... we add fake placeholders for
             // window functions. These fake placeholders will be erased in
             // column pruning." This is Go's `!considerWindow &&
-            // isWindowFuncField` arm; the real column arrives in
-            // [`Self::build_projection_consider_window`].
-            let built = if aggregation::has_window_flag(&scratch) {
+            // isWindowFuncField` arm; the window stage builds the real column.
+            let built = if !consider_window && aggregation::has_window_flag(&scratch) {
                 Expression::Constant(Constant::new_zero())
             } else {
                 // Go `rewriteWithPreprocess` returns both the rewritten
@@ -5300,7 +5194,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             crate::rule::rule_generate_column_substitute::collect_generate_column(
                 &plan,
                 &mut candidates,
-                self.enable_unsafe_substitute,
+                self.ctx.enable_unsafe_substitute(),
             );
             let (child_schema, child_names) = snapshot_schema_and_names(&plan);
             for (expr, column) in candidates {
@@ -5321,7 +5215,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
         }
         let mut projection = LogicalProjection::new(projection_base, exprs.clone());
-        projection.fd_expression_ids_registered = self.new_only_full_group_by_check;
+        projection.fd_expression_ids_registered = self.ctx.new_only_full_group_by_check();
         projection.base.set_children(vec![plan]);
         projection
             .base
@@ -5330,8 +5224,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         projection.base.base.set_output_names(projection_names);
         // "delay the only-full-group-by-check in create view statement to
         // later query."
-        if !self.is_create_view && self.new_only_full_group_by_check && self.only_full_group_by {
-            projection_group_check::check(self.ctx, &mut projection, fields, order_by_range)?;
+        if !self.is_create_view && self.ctx.new_only_full_group_by_check() && self.ctx.only_full_group_by() {
+            projection_group_check::check(self.ctx, self.column_ids, &mut projection, fields, order_by_range)?;
         }
         Ok((LogicalPlan::Projection(Box::new(projection)), exprs))
     }
@@ -5363,123 +5257,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             column.correlated_col_unique_id = correlated.column.unique_id;
         }
         column
-    }
-
-    /// Go `buildProjection(..., considerWindow = true)`
-    /// (`logical_plan_builder.go:1767`, the `:1791` arm): the projection
-    /// `buildSelect` builds a SECOND time, once the window operators exist.
-    ///
-    /// Go's rule, quoted at `:1786`: "When `considerWindow` is true, all the
-    /// non-window fields have been built, so we just use the schema columns."
-    /// A field that carries no window call therefore becomes the child's
-    /// column at the SAME index — never a re-rewrite, which would fail because
-    /// the first projection already renamed it. Only a field carrying a
-    /// [`marker::MarkerKind::Window`] marker is rewritten, and that marker
-    /// resolves to the `LogicalWindow`'s own output column.
-    ///
-    /// # Errors
-    ///
-    /// The expression build error for any window-carrying field.
-    fn build_projection_consider_window(
-        &mut self,
-        plan: LogicalPlan,
-        fields: &[ProjectionField],
-        markers: &BTreeMap<MarkerKind, Vec<Column>>,
-    ) -> Result<(LogicalPlan, Vec<Expression>), PlanError> {
-        self.opt_flag |= flags::ELIMINATE_PROJECTION;
-        self.cur_clause = ClauseCode::FieldList;
-        let (schema, names) = snapshot_schema_and_names(&plan);
-        let projection_base = self.base(LogicalProjection::TYPE);
-        let mut plan = plan;
-
-        let mut exprs = Vec::with_capacity(fields.len());
-        let mut projection_columns = Vec::with_capacity(fields.len());
-        let mut projection_names = Vec::with_capacity(fields.len());
-        for (index, field) in fields.iter().enumerate() {
-            // A window SPEC (partition/order) column duplicate exists only to
-            // bind the spec's reference; the window reads it from its own
-            // child. Go master never appends such a field, so its
-            // window-stage projection does not emit one either.
-            if field.window_spec_column {
-                continue;
-            }
-            // Go `ast.HasWindowFlag(field.Expr)`: the field CONTAINS a window
-            // call, at any depth. After [`window::extract_window_funcs`] the
-            // call is a marker, so the test is over markers.
-            if !window::expr_carries_window_marker(&field.expr) {
-                let Some(column) = schema.columns.get(index) else {
-                    return Err(PlanError::internal(
-                        "the window stage's child lost a select-list column",
-                    ));
-                };
-                let mut column = column.clone();
-                column.index = index as i64;
-                exprs.push(Expression::Column(column.clone()));
-                projection_columns.push(column);
-                projection_names.push(names.get(index).cloned().unwrap_or_default());
-                continue;
-            }
-            let mut scratch = Self::clause_scratch(&field.expr);
-            let plan_len = plan.schema().map_or(0, Schema::len);
-            let (mut next_plan, lowered) = self.lower_scalar_subqueries(plan, &mut scratch, markers)?;
-            hide_rewrite_columns(&mut next_plan, plan_len);
-            plan = next_plan;
-            let lowered_markers;
-            let markers = if lowered {
-                let mut with_columns = markers.clone();
-                with_columns.insert(
-                    MarkerKind::Column,
-                    plan.schema().map(|schema| schema.columns.clone()).unwrap_or_default(),
-                );
-                lowered_markers = with_columns;
-                &lowered_markers
-            } else {
-                markers
-            };
-            // Go `rewriteWithPreprocess`'s `preserveMaskingDependencies`.
-            let preserve = self.masking_enabled(&[&plan])?;
-            if preserve && self.masking_sources.is_none() {
-                self.masking_sources = Some(tidb_expr::substitute_source::SubstituteSources::default());
-            }
-            let skip_not_null = tidb_expr::constant_fold::skip_not_null_folding_scope(preserve);
-            let saved_preserve = self.preserve_masking_dependencies.replace(preserve);
-            let built = self.rewrite_scalar_with_plan(&scratch, &plan, markers);
-            self.preserve_masking_dependencies.set(saved_preserve);
-            drop(skip_not_null);
-            let built = built?;
-            let built = self.replace_grouping_func(built);
-            let name = Self::projection_field_name(field, &plan, &built);
-            // Go `buildProjectionField` (`logical_plan_builder.go:1591`): a
-            // rewritten Column -- here the window operator's own output --
-            // is the projection column itself and draws no id.
-            let mut output = if let Expression::Column(column) = &built {
-                column.clone()
-            } else {
-                self.fresh_projection_column(&built)
-            };
-            output.index = projection_columns.len() as i64;
-            projection_columns.push(output);
-            projection_names.push(name);
-            exprs.push(built);
-        }
-
-        self.implicit_project_grouping_set_cols(
-            &mut projection_columns,
-            &mut projection_names,
-            &mut exprs,
-        );
-        let mut projection = LogicalProjection::new(projection_base, exprs.clone());
-        projection.fd_expression_ids_registered = self.new_only_full_group_by_check;
-        projection.base.set_children(vec![plan]);
-        projection
-            .base
-            .base
-            .set_schema(Some(Schema::new(projection_columns)));
-        projection.base.base.set_output_names(projection_names);
-        if !self.is_create_view && self.new_only_full_group_by_check && self.only_full_group_by {
-            projection_group_check::check(self.ctx, &mut projection, fields, None)?;
-        }
-        Ok((LogicalPlan::Projection(Box::new(projection)), exprs))
     }
 
     /// The trailing projection of Go `buildSelect` and `buildSetOpr`: "if
@@ -5844,21 +5621,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // keep the handle's and the indexes' columns
         // (`pruneAndBuildColPositionInfoForDelete`), a multi-table UPDATE
         // keeps the updated aliases and what its SET expressions read.
-        if let Some(has_fk) = self.delete_prune_has_fk.take() {
-            if let Some((position, pairs)) = self.single_table_delete_pruning(select, has_fk) {
-                self.delete_col_pos = Some(position);
-                self.dml_keep = Some(pairs);
-            }
-        }
-        let (keep_mask, drafts) = match self
-            .delete_multi
+        let keep_mask = self
+            .delete_targets
             .take()
             .and_then(|input| self.prune_and_build_col_position_info_for_delete(&input, &source_schema, &source_names))
-        {
-            Some((mask, drafts)) => (Some(mask), drafts),
-            None => (None, Vec::new()),
-        };
-        let keep = self.dml_keep.take();
+            .map(|(keep, written)| {
+                self.tbl_col_pos_infos = written;
+                keep
+            });
         let kept = source_schema
             .columns
             .iter()
@@ -5870,21 +5640,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             || self.update_commit_ts_refs.contains(name.names.table.lower.as_str())
                     }))
                     && keep_mask.as_ref().is_none_or(|mask| mask[*position])
-                    && keep.as_ref().is_none_or(|keep| {
-                        source_names.get(*position).is_some_and(|name| {
-                            keep.contains(&(
-                                name.names.table.lower.clone(),
-                                name.names.column.lower.clone(),
-                            ))
-                        })
-                    })
             })
             .collect::<Vec<_>>();
-        let kept_positions: Vec<usize> = kept.iter().map(|(position, _)| *position).collect();
-        self.delete_tables = drafts
-            .into_iter()
-            .filter_map(|draft| draft.finish(&kept_positions))
-            .collect();
         let expressions = kept
             .iter()
             .map(|(_, column)| Expression::Column((*column).clone()))
@@ -5909,68 +5666,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .set_schema(Some(Schema::new(output_columns)));
         projection.base.base.set_output_names(output_names);
         Ok((LogicalPlan::Projection(Box::new(projection)), self.get_opt_flag()))
-    }
-
-    /// Go `buildUpdateLists`: rewrite every SET expression against the
-    /// frozen UPDATE input, carrying every inserted Apply into the source
-    /// plan. An entry the caller leaves `None` (a generated column's own
-    /// DEFAULT) has no expression.
-    pub fn build_update_dml_source(
-        &mut self,
-        select: &SelectStmt,
-        update: &tidb_ast::UpdateStmt,
-        allow_write_row_id: bool,
-        wrap_lock: bool,
-    ) -> Result<
-        (
-            LogicalPlan,
-            Vec<Option<Expression>>,
-            Vec<single_update::SingleUpdateAssignment>,
-            u64,
-        ),
-        PlanError,
-    > {
-        self.with_dml_hints(select, |builder| {
-            builder.with_dml_ctes(select, |builder| {
-                // Go `buildUpdate`: the read first, then `buildUpdateLists`
-                // over it.
-                builder.update_commit_ts_refs = update_commit_ts_refs(update);
-                let (mut plan, _) = builder.build_dml_source_in_block(select, wrap_lock)?;
-                builder.cur_clause = ClauseCode::FieldList;
-                let assignments = builder.resolve_single_update_assignments(update, allow_write_row_id)?;
-                let mut expressions = Vec::with_capacity(assignments.len());
-                for assignment in &assignments {
-                    let Some(value) = assignment.value.as_ref() else {
-                        expressions.push(None);
-                        continue;
-                    };
-                    let mut scratch = Self::clause_scratch(value);
-                    // Go `buildUpdateLists`' `enterMaskedValueContext`: an
-                    // assignment stores its value.
-                    builder.mask_scalar_subquery_value += 1;
-                    let lowered = builder.lower_scalar_subqueries(plan, &mut scratch, &BTreeMap::new());
-                    builder.mask_scalar_subquery_value -= 1;
-                    let (next_plan, _) = lowered?;
-                    plan = next_plan;
-                    let (schema, names) = snapshot_schema_and_names(&plan);
-                    let mut markers = BTreeMap::new();
-                    markers.insert(MarkerKind::Column, schema.columns.clone());
-                    let rewritten = builder.rewrite_scalar(&scratch, &schema, &names, &markers)?;
-                    builder.check_masking_state_writes(&plan, None)?;
-                    check_not_multi_column_row(&rewritten)?;
-                    // The single target table is read once: its column id
-                    // names the target's plan column.
-                    let target_column_id = builder.single_update_target_column_id(update, assignment.column);
-                    builder.check_masking_policy_restrict_on_assignment(
-                        &plan,
-                        &|col| Some(col.id) == target_column_id,
-                        &rewritten,
-                    )?;
-                    expressions.push(Some(rewritten));
-                }
-                Ok((plan, expressions, assignments, builder.get_opt_flag()))
-            })
-        })
     }
 
     /// Go `PlannerSelectBlockAsName`: the alias each select block of the
@@ -6253,28 +5948,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
 
         if let Some(lock) = &select.lock {
-            use tidb_planner_core_operator_logicalop::SelectLockType;
-            use tidb_ast::{LockKind, LockWait};
-            let lock_type = match (lock.kind, lock.wait) {
-                (LockKind::Update, LockWait::Default) => SelectLockType::ForUpdate,
-                (LockKind::Update, LockWait::NoWait) => SelectLockType::ForUpdateNoWait,
-                (LockKind::Update, LockWait::Wait(_)) => SelectLockType::ForUpdateWaitN,
-                // Go `IsSupportedSelectLockType` lists neither SKIP LOCKED
-                // type: the statement takes no lock.
-                (LockKind::Update, LockWait::SkipLocked) => SelectLockType::ForUpdateSkipLocked,
-                (LockKind::Share, LockWait::Default) => SelectLockType::ForShare,
-                (LockKind::Share, LockWait::NoWait) => SelectLockType::ForShareNoWait,
-                (LockKind::Share, LockWait::Wait(_)) => SelectLockType::ForShareWaitN,
-                (LockKind::Share, LockWait::SkipLocked) => SelectLockType::ForShareSkipLocked,
-            };
-            let wait_sec = match lock.wait {
-                LockWait::Wait(seconds) => seconds,
-                _ => 0,
-            };
-            plan = self.build_select_lock(
-                plan,
-                tidb_planner_core_operator_logicalop::lock::SelectLockInfo { lock_type, wait_sec, tables: lock.of.iter().map(|path| path.to_strings()).collect() },
-            )?;
+            plan = self.build_select_lock(plan, lock.into())?;
             if lock.of.is_empty() {
                 if let Some(from) = &select.from {
                     self.append_lock_visits_for_from(from);
@@ -6460,11 +6134,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
 
         // `:4523` the projection.
-        let (projected, mut projection_exprs) = self.build_projection_with_order_by(
+        let (projected, mut projection_exprs) = self.build_projection(
             plan,
             &fields,
             &markers,
             Some((order_by_from, order_by_to)),
+            false,
             !select.order_by.is_empty(),
         )?;
         plan = projected;
@@ -6519,7 +6194,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // projection."
             if has_window_func_field {
                 (plan, projection_exprs) =
-                    self.build_projection_consider_window(plan, &fields, &markers)?;
+                    self.build_projection(plan, &fields, &markers, None, true, false)?;
                 let projection_columns = plan
                     .schema()
                     .map(|schema| schema.columns.clone())
@@ -6543,7 +6218,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // HashAgg instead of exploiting a meaningless input order.
             let keep_order_by = self.qb_offset.len() == 1
                 || select.limit.is_some()
-                || !self.remove_orderby_in_subquery;
+                || !self.ctx.remove_orderby_in_subquery();
             if keep_order_by {
                 let items: Vec<tidb_ast::OrderItem> = order_by
                     .into_iter()
@@ -6553,7 +6228,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         desc: original.desc,
                     })
                     .collect();
-                let distinct = (select.distinct && self.only_full_group_by).then_some(
+                let distinct = (select.distinct && self.ctx.only_full_group_by()).then_some(
                     aggregation::DistinctFields {
                         exprs: projection_exprs.get(..old_len).unwrap_or(&projection_exprs),
                         written: &order_items,
@@ -6621,50 +6296,13 @@ fn compare_op_from_binary(op: tidb_ast::BinaryOp) -> Option<CompareOp> {
 /// a whole clause expression is one column, so a row (`(1, 2)`, or a scalar
 /// subquery selecting several columns) is `ErrOperandColumns` (1241).
 fn check_not_multi_column_row(expr: &Expression) -> Result<(), PlanError> {
-    tidb_expr::expr_util::check_args_not_multi_column_row(std::slice::from_ref(expr))
-        .map_err(|_| PlanError::from(EvalError::OperandColumns(1)))
+    tidb_expr::expr_util::check_args_not_multi_column_row([expr]).map_err(PlanError::from)
 }
 
-impl<S: TableSource> PlanBuilder<'_, S, tidb_sessionctx::StmtContext> {
-    /// Go `PlanBuilder.Init(sctx, is, processor)`'s reads of the session: the
-    /// variables and statement state the build consults
-    /// (`EnablePipelinedWindowExec`, `EnableFullOuterJoin`, the
-    /// `ONLY_FULL_GROUP_BY` checks, the CTE switches, `IsolationReadEngines`,
-    /// the subquery rewrite switches, `InExplainStmt`, ...).
-    pub fn init_session_vars(&mut self) {
-        self.enable_pipelined_window_exec = self.ctx.enable_pipelined_window_exec();
-        self.enable_full_outer_join = self.ctx.enable_full_outer_join();
-        self.enable_cascades_planner = self.ctx.enable_cascades_planner();
-        self.new_only_full_group_by_check = self.ctx.new_only_full_group_by_check();
-        self.only_full_group_by = self.ctx.only_full_group_by();
-        self.enable_unsafe_substitute = self.ctx.enable_unsafe_substitute();
-        self.enable_force_inline_cte = self.ctx.enable_force_inline_cte();
-        self.enable_mpp_shared_cte_execution = self.ctx.enable_mpp_shared_cte_execution();
-        self.skip_cte_consumer_counts = self.ctx.skip_cte_consumer_counts();
-        self.oracle_mode = self.ctx.ddl_sql_mode() & tidb_mysql::consts::ModeOracle.0 != 0;
-        self.remove_orderby_in_subquery = self.ctx.remove_orderby_in_subquery();
-        self.set_isolation_read_engines(self.ctx.isolation_read_engines());
-        self.set_tiflash_engine_removed_due_to_strict_sql_mode(
-            self.ctx.tiflash_engine_removed_due_to_strict_sql_mode(),
-        );
-        self.advanced_join_hint = self.ctx.enable_advanced_join_hint();
-        self.in_explain_stmt = self.ctx.in_explain_stmt();
-        self.in_explain_analyze_stmt = self.ctx.in_explain_analyze_stmt();
-        self.explain_non_evaled_sub_query = self.ctx.explain_non_evaled_sub_query();
-        self.parser_config = self.ctx.parser_config();
-        self.flags.allow_in_subq_to_join_and_agg = self.ctx.allow_in_subq_to_join_and_agg();
-        self.flags.enable_semi_join_rewrite = self.ctx.enable_semi_join_rewrite();
-        self.flags.enable_correlate_subquery = self.ctx.enable_correlate_subquery();
-        self.flags.enable_no_decorrelate_in_select = self.ctx.enable_no_decorrelate_in_select();
-        self.enable_skew_distinct_agg = self.ctx.enable_skew_distinct_agg();
-        self.index_lookup_push_down_session = self.ctx.index_lookup_push_down_session();
-    }
-
-    /// See [`Self::resolve_names_only`]. The names resolve under the
-    /// session's settings, as in the build this stands beside.
+impl<S: TableSource> PlanBuilder<'_, S> {
+    /// See [`Self::resolve_names_only`].
     #[must_use]
     pub fn for_name_resolution(mut self) -> Self {
-        self.init_session_vars();
         self.resolve_names_only = true;
         self
     }

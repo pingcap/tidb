@@ -39,6 +39,7 @@ tidb-expr = { path = "../tidb-expr" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-kv = { path = "../tidb-kv" }
+tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
 tikv-client.workspace = true

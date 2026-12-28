@@ -59,7 +59,7 @@ fn last_plan_from_cache(session: &mut Session) -> String {
 }
 
 /// A session of `user`@`host`, whose password is `pw`.
-fn login_at(
+pub(super) fn login_at(
     stack: &UnistoreClusterStack,
     users: &ConfiguredUserStore,
     user: &str,

@@ -216,9 +216,6 @@ fn pruning_every_partition_away_is_a_table_dual() {
 /// over `create table t(id int) PARTITION BY HASH(id) partitions 5`: the bare
 /// form and `partition(p0,p1)` are `TableRangeScan`, `partition(p0)` and
 /// `partition(p1)` are `Point_Get table:t, partition:pN  handle:1`.
-///
-/// MUTATION: drop the `single_named_partition` disjunct in `try_point_get`
-/// and both single-partition forms fall back to a range scan.
 #[test]
 fn a_row_id_point_get_needs_exactly_one_named_partition() {
     let mut session = Session::new();

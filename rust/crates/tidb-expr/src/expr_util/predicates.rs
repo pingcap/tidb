@@ -105,18 +105,17 @@ pub fn get_row_len(e: &Expression) -> usize {
     }
 }
 
-/// Go `CheckArgsNotMultiColumnRow` (`util.go:1339`): rejects an argument that
-/// is a multi-column row where a scalar is required.
+/// Go `CheckArgsNotMultiColumnRow`: rejects an argument that is a multi-column
+/// row where a scalar is required.
 ///
 /// # Errors
 ///
-/// Returns the offending argument's index, which is what a caller needs to
-/// build Go's `ErrOperandColumns` message.
-pub fn check_args_not_multi_column_row(args: &[Expression]) -> Result<(), usize> {
-    for (index, arg) in args.iter().enumerate() {
-        if get_row_len(arg) != 1 {
-            return Err(index);
-        }
+/// `ErrOperandColumns` (1241).
+pub fn check_args_not_multi_column_row<'a>(
+    args: impl IntoIterator<Item = &'a Expression>,
+) -> Result<(), EvalError> {
+    if args.into_iter().any(|arg| get_row_len(arg) != 1) {
+        return Err(EvalError::OperandColumns(1));
     }
     Ok(())
 }

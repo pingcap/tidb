@@ -326,8 +326,8 @@ impl Column {
     }
 }
 
-const FNV_OFFSET_64: u64 = 14_695_981_039_346_656_037;
-const FNV_PRIME_64: u64 = 1_099_511_628_211;
+pub(crate) const FNV_OFFSET_64: u64 = 14_695_981_039_346_656_037;
+pub(crate) const FNV_PRIME_64: u64 = 1_099_511_628_211;
 
 pub(crate) struct Fnv64(u64);
 

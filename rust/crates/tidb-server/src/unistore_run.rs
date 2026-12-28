@@ -52,60 +52,16 @@ pub fn run_unistore_cluster_session(
         factory,
         schema_version,
         stats,
-        _reloader: reloader,
-        _sysvar_reloader: sysvar_reloader,
-        _privilege_reloader: privilege_reloader,
-        _stats_reloader: stats_reloader,
-        _binding_reloader: binding_reloader,
-        _schema_sync_ack: schema_sync_ack,
-        _async_stats_loader,
-        _stats_maintenance: stats_maintenance,
+        loops,
+        workers,
         rpc: _rpc,
         opener,
-        // Go `initResourceGroupsController`: the controller lives as long as
-        // the server, stopped by its guard when this function returns.
-        _resource_groups,
-        mock_tiflash_stores: _,
-        set_tiflash_poll: _,
-        clean_dead_table_lock: _,
-        mock_region_manager: _,
-        dist_task_loop: _,
-        // Go `PollTiFlashRoutine`: lives as long as the server (last here,
-        // so it stops first).
-        _tiflash_replica_poll,
+        // The controller and the registrations live as long as the server.
+        resource_groups: _resource_groups,
+        leases: _leases,
+        ..
     } = stack;
-    // Go `Domain.Start` runs `requestUnitsWriterLoop` for every store.
-    factory.start_ru_stats_writer(
-        Arc::new(opener.clone()),
-        crate::cluster_stack::TRANSACTION_RPC_TIMEOUT,
-    );
-    factory.start_stats_usage_workers(config.stats_lease);
-    factory.start_auto_analyze_worker(config.stats_lease);
-    factory.start_analyze_jobs_cleanup_worker(config.stats_lease);
-    // Go `BootstrapSession`: the expression push-down and optimizer rule
-    // blacklists load before telemetry starts.
-    tidb_session::domain::cluster_session_node::load_pushdown_blacklists(&factory)
-        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
-    // Go `BootstrapSession`: there is no way to turn telemetry on with the
-    // global variable when the configuration disables it.
-    if tidb_config::config_tree::config::get_global_config().enable_telemetry {
-        factory.telemetry_loop();
-    }
-    // Go `BootstrapSession`: the plan replayer handle and the dump-file GC
-    // loop.
-    tidb_session::domain::cluster_session_node::start_plan_replayer_handle(&factory);
-    // Go `BootstrapSession`: `doBootstrapSQLFile`.
-    tidb_session::domain::cluster_session_node::bootstrap_sql_file(&factory);
-    tidb_session::domain::cluster_session_node::setup_extract_handle(&factory);
-    // Go `BootstrapSession`: after the statistics loops.
-    factory.setup_workload_based_learning_worker();
-    // Go `BootstrapSession`: `dom.StartTTLJobManager()` after the stats
-    // collector is attached.
-    let ttl_job_manager = factory.start_ttl_job_manager();
-    // Go master `BootstrapSession`'s `dom.StartMVService()` (outside tests).
-    let mv_service = factory
-        .start_mv_service()
-        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
+    let server_loops = tidb_session::domain::new_domain::start_server_loops(&factory, config.stats_lease)?;
     // Go `BootstrapSession` ends with `dom.InitDistTaskLoop()`; its loop
     // stops with the domain (Go `Domain.Close`), when this guard drops.
     let _dist_task_loop = factory
@@ -119,10 +75,12 @@ pub fn run_unistore_cluster_session(
         config: &config,
         factory: &factory,
         users: &users,
+        registry: None,
         store: "unistore",
         schema_version,
         skipped_tables: "",
-        stats_receipt: &stats.receipt(),
+        stats: &stats,
+        init_stats_done: loops.async_stats_loader.initialization(),
         regions: None,
         auto_id: None,
         gc_resolve_locks: Arc::new(move |safe_point| {
@@ -132,16 +90,9 @@ pub fn run_unistore_cluster_session(
     });
     // Go `StopRepository`, before the domain closes.
     workload_repository.stop();
-    // Go `Domain.Close` stops the TTL job manager first.
-    drop(ttl_job_manager);
-    drop(mv_service);
-    drop(stats_maintenance);
-    drop(reloader);
-    drop(sysvar_reloader);
-    drop(privilege_reloader);
-    drop(stats_reloader);
-    drop(binding_reloader);
-    drop(schema_sync_ack);
+    drop(server_loops);
+    drop(loops);
+    drop(workers);
     // Go `closeDomainAndStorage`'s `dom.Close()`.
     factory.close();
     result

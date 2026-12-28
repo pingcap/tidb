@@ -578,6 +578,8 @@ pub fn recovered_or_quit(metrics_label: &'static str, func_info: &'static str, f
     }
 }
 
+/// Go `DefaultMaxRetries`: the max retry count.
+pub const DEFAULT_MAX_RETRIES: usize = 30;
 /// Go `RetryInterval`: the retry interval in milliseconds.
 pub const RETRY_INTERVAL: u64 = 500;
 

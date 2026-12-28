@@ -11,6 +11,14 @@ and once as NextGen. OUT.txt gets every statement with its answer below it:
     => ERR 1146 text    an error
     => NEXTGEN ...      NextGen's answer, where it differs
 
+The statement `schema diffs` lists what `updateSchemaVersion` stored since the
+last one, each schema and table id as the order it was first seen in. The
+statement `last message` gives the OK packet's text of the statement before it
+("Rows matched: 1  Changed: 1  Warnings: 0"). The
+statement `tiflash replica T` gives table T of `test` an available TiFlash
+replica; its section runs on a store with one mock TiFlash node. A section that
+starts with the statement `old collations` runs with new collations off.
+
 Append OUT.txt to a file of `crates/tidb-session/testdata/` and name its sections
 in that file's `go_answers!`; leave no empty line between two sections, it would
 run as a statement. The recorder, `record-go-answers.go.txt`, reaches the Go tree

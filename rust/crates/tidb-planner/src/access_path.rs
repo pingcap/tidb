@@ -31,6 +31,26 @@ pub(crate) mod ordinary;
 /// `isolation-read.engines` when the session names none.
 const DEFAULT_ENGINES: &str = "tikv,tiflash,tidb";
 
+/// The plan error of building an access path's ranges.
+fn range_error(error: tidb_ranger::points::PointBuilderError) -> tidb_planner_core_base::PlanError {
+    use tidb_ranger::points::PointBuilderError;
+    let internal = |detail: String| {
+        tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[detail.into()]).into()
+    };
+    match error {
+        PointBuilderError::Eval(error) => error.into(),
+        PointBuilderError::Value(error) => internal(error.to_string()),
+        PointBuilderError::Unsupported(message) => {
+            tidb_plannererrors::ERR_UNSUPPORTED_TYPE.gen_with_stack(message).into()
+        }
+        // Go returns `ConvertTo`'s typed error as it is.
+        PointBuilderError::Terror(error) => error.into(),
+        // Go's `errInvalidTimestampRange` never leaves the ranger: it becomes
+        // a range fallback there.
+        error @ PointBuilderError::InvalidTimestampRange => internal(error.to_string()),
+    }
+}
+
 /// Which of TiKV, TiFlash and TiDB `value` names, in that order.
 fn engines(value: &str) -> [bool; 3] {
     let mut named = [false; 3];
@@ -597,7 +617,7 @@ impl tidb_planner_core_operator_logicalop::plan_context::AccessPathResolver for 
 /// Go `getPathByIndexName`: the position of the path `name` names -- the
 /// TiKV table path for PRIMARY of a clustered table, an exact index name, or
 /// the only index whose name `name` prefixes.
-fn path_by_index_name(paths: &[tidb_planner_util::path::SharedAccessPath], name: &str, has_clustered_index: bool) -> Option<usize> {
+fn get_path_by_index_name(paths: &[tidb_planner_util::path::SharedAccessPath], name: &str, has_clustered_index: bool) -> Option<usize> {
     let mut prefix_path = None;
     let mut prefix_matches = 0;
     for (position, path) in paths.iter().enumerate() {
@@ -620,6 +640,74 @@ fn path_by_index_name(paths: &[tidb_planner_util::path::SharedAccessPath], name:
     }
     // Return only unique prefix matches.
     if prefix_matches == 1 { prefix_path } else { None }
+}
+
+/// Go `getTablePath`: the first table path.
+fn get_table_path(paths: &[tidb_planner_util::path::SharedAccessPath]) -> Option<usize> {
+    paths.iter().position(|path| path.is_table_path())
+}
+
+/// Go `isTiKVIndexByName`: "when the PKIsHandle of table is true, the primary
+/// key is not in the indices list."
+fn is_tikv_index_by_name(
+    name: &str,
+    index: Option<&tidb_model::GoShared<tidb_model::IndexInfo>>,
+    table: &tidb_infoschema::table_source::SourceTable,
+) -> bool {
+    tidb_mysql::lowercase_equal(name, "primary") && table.pk_is_handle()
+        || index.is_some_and(|index| !index.read().is_columnar_index())
+}
+
+/// Go `checkIndexLookUpPushDownSupported`: `Err` carries the reason.
+fn check_index_look_up_push_down_supported(
+    table: &tidb_infoschema::table_source::SourceTable,
+    index: &tidb_model::GoShared<tidb_model::IndexInfo>,
+    session: IndexLookupPushDownSession,
+) -> Result<(), &'static str> {
+    let index = index.read();
+    Err(if table.is_common_handle() && table.common_handle_version() < 1 {
+        "common handle table with old encoding version is not supported"
+    } else if index.global {
+        "the global index in partition table is not supported"
+    } else if table.is_temporary() {
+        "temporary table is not supported"
+    } else if table.is_cached() {
+        "cached table is not supported"
+    } else if index.mv_index {
+        "multi-valued index is not supported"
+    } else if !session.repeatable_read {
+        "transaction isolation level is not REPEATABLE-READ"
+    } else if !session.leader_read {
+        "only leader read is supported"
+    } else if session.staleness {
+        "stale read is not supported"
+    } else if session.historical_read {
+        "historical read is not supported"
+    } else if session.max_keys_read > 0 {
+        "tidb_max_keys_read is set"
+    } else {
+        return Ok(());
+    })
+}
+
+/// Go `checkAutoForceIndexLookUpPushDown`, asked of the table's own row
+/// indexes: neither a columnar nor a hypothetical one has the pushdown.
+fn check_auto_force_index_look_up_push_down(
+    table: &tidb_infoschema::table_source::SourceTable,
+    index: &tidb_model::GoShared<tidb_model::IndexInfo>,
+    session: IndexLookupPushDownSession,
+) -> bool {
+    match session.policy {
+        IndexLookUpPushDownPolicy::Force => {}
+        IndexLookUpPushDownPolicy::AffinityForce if table.has_affinity() => {}
+        _ => return false,
+    }
+    let is_own_row_index = !index.read().is_columnar_index()
+        && table.table_indices().iter().any(|own| {
+            let (own, index) = (own.read(), index.read());
+            own.id == index.id && own.name.lowercase() == index.name.lowercase()
+        });
+    is_own_row_index && check_index_look_up_push_down_supported(table, index, session).is_ok()
 }
 
 /// Applies Go `getPossibleAccessPaths`' table-syntax and already-matched
@@ -668,40 +756,9 @@ pub fn apply_table_index_hints(
         .map(|index| index.read().name.lowercase().to_owned())
         .collect();
 
-    let unsupported_reason = |metadata: &tidb_model::GoShared<tidb_model::IndexInfo>| {
-        if table.is_common_handle() && table.common_handle_version() < 1 {
-            Some("common handle table with old encoding version is not supported")
-        } else if metadata.read().global {
-            Some("the global index in partition table is not supported")
-        } else if table.is_temporary() {
-            Some("temporary table is not supported")
-        } else if table.is_cached() {
-            Some("cached table is not supported")
-        } else if metadata.read().mv_index {
-            Some("multi-valued index is not supported")
-        } else if !session.repeatable_read {
-            Some("transaction isolation level is not REPEATABLE-READ")
-        } else if !session.leader_read {
-            Some("only leader read is supported")
-        } else if session.staleness {
-            Some("stale read is not supported")
-        } else if session.historical_read {
-            Some("historical read is not supported")
-        } else if session.max_keys_read > 0 {
-            Some("tidb_max_keys_read is set")
-        } else {
-            None
-        }
-    };
-    if !force_no_index_lookup_push_down
-        && matches!(
-            session.policy,
-            IndexLookUpPushDownPolicy::Force | IndexLookUpPushDownPolicy::AffinityForce
-        )
-        && (session.policy != IndexLookUpPushDownPolicy::AffinityForce || table.has_affinity())
-    {
+    if !force_no_index_lookup_push_down {
         for path in &mut public_paths {
-            if path.index_info().is_some_and(|metadata| unsupported_reason(metadata).is_none()) {
+            if path.index_info().is_some_and(|index| check_auto_force_index_look_up_push_down(table, index, session)) {
                 path.index_lookup_push_down_by = IndexLookUpPushDownByType::SysVar;
             }
         }
@@ -742,8 +799,7 @@ pub fn apply_table_index_hints(
             continue;
         }
         if indexes.is_empty() && kind != IndexHintKind::Ignore {
-            // Go `getTablePath`: the first table path.
-            if let Some(position) = public_paths.iter().position(|path| path.is_table_path()) {
+            if let Some(position) = get_table_path(&public_paths) {
                 has_use_or_force = true;
                 public_paths[position].forced = true;
                 available.push(position);
@@ -753,9 +809,8 @@ pub fn apply_table_index_hints(
             if inverted_indexes.contains(&tidb_hack::go_to_lower(name)) {
                 continue;
             }
-            // Go `getPathByIndexName`.
-            let path = path_by_index_name(&public_paths, name, table.pk_is_handle() || table.is_common_handle());
-            let Some(position) = path else {
+            let has_clustered_index = table.pk_is_handle() || table.is_common_handle();
+            let Some(position) = get_path_by_index_name(&public_paths, name, has_clustered_index) else {
                 if comment_style {
                     // Go appends `ErrKeyDoesNotExist` as a warning for a
                     // comment-style hint.
@@ -769,19 +824,12 @@ pub fn apply_table_index_hints(
             };
             let path = &mut public_paths[position];
             if kind == IndexHintKind::Ignore {
-                // Go `removeIgnoredPaths` matches the resolved paths' `Index`.
                 if let Some(index) = &path.index {
-                    ignored.insert(index.read().id);
+                    ignored.insert(index.read().name.lowercase().to_owned());
                 }
                 continue;
             }
-            // Go `isTiKVIndexByName`.
-            let is_tikv_index = tidb_mysql::lowercase_equal(name, "primary") && table.pk_is_handle()
-                || path
-                    .index
-                    .as_ref()
-                    .is_some_and(|index| !index.read().is_columnar_index());
-            if is_tikv_index && !tikv_in_isolation_read {
+            if is_tikv_index_by_name(name, path.index.as_ref(), table) && !tikv_in_isolation_read {
                 let message = format!(
                     "TiDB doesn't support index '{name}' in the isolation read engines(value: '{isolation_read_engines_value}')"
                 );
@@ -799,17 +847,18 @@ pub fn apply_table_index_hints(
             if force_no_keep_order {
                 path.force_no_keep_order = true;
             }
-            if let Some(metadata) = path.index.clone() {
-                let metadata = &metadata;
-                if push_down_lookup {
-                    if force_no_index_lookup_push_down {
-                        warnings(
-                            1815,
-                            "hint INDEX_LOOKUP_PUSHDOWN cannot be inapplicable, NO_INDEX_LOOKUP_PUSHDOWN is specified".to_owned(),
-                        );
-                        continue;
-                    }
-                    if let Some(reason) = unsupported_reason(metadata) {
+            if push_down_lookup {
+                if force_no_index_lookup_push_down {
+                    warnings(
+                        1815,
+                        "hint INDEX_LOOKUP_PUSHDOWN cannot be inapplicable, NO_INDEX_LOOKUP_PUSHDOWN is specified".to_owned(),
+                    );
+                    continue;
+                }
+                // Go dereferences the nil `Index` of a clustered PRIMARY; the
+                // table path has no lookup to push down.
+                if let Some(index) = &path.index {
+                    if let Err(reason) = check_index_look_up_push_down_supported(table, index, session) {
                         warnings(1815, format!("hint INDEX_LOOKUP_PUSHDOWN is inapplicable, {reason}"));
                         continue;
                     }
@@ -828,7 +877,7 @@ pub fn apply_table_index_hints(
         let path = &public_paths[position];
         path.is_tikv_table_path()
             || path.is_tiflash_simple_table_path()
-            || !path.index.as_ref().is_some_and(|index| ignored.contains(&index.read().id))
+            || !path.index.as_ref().is_some_and(|index| ignored.contains(index.read().name.lowercase()))
     });
     if remove_global_indexes {
         // Go `removeGlobalIndexPaths`.

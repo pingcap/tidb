@@ -18,6 +18,7 @@
 //! which [`crate::init`] installs as `expression.BuildSimpleExpr`.
 
 
+use tidb_expr::expr_util::check_args_not_multi_column_row;
 use tidb_hack::collect::CollectResults;
 use tidb_expr::wrap_cast::{
     wrap_with_cast_as_decimal, wrap_with_cast_as_duration, wrap_with_cast_as_int,
@@ -96,6 +97,19 @@ fn constant_string(text: &str) -> Expression {
     field_type.set_flen(text.len() as i64);
     let datum = Datum::new_collation_string_datum(text.as_bytes().to_vec(), field_type.collation());
     Expression::Constant(Constant::new(datum, field_type))
+}
+
+/// A string of the given charset and collation, of the type Go
+/// `types.DefaultTypeForValue` gives it: NotNull, as every non-nil value.
+fn string_constant(bytes: Vec<u8>, charset: &str, collation: &str) -> Constant {
+    let mut field_type = FieldType::new(FieldTypeCode::VarString);
+    field_type.set_flen(bytes.len() as i64);
+    field_type.set_charset_name(charset);
+    field_type.set_collation_name(collation);
+    field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    field_type.set_decimal(-1);
+    let datum = Datum::new_collation_string_datum(bytes, field_type.collation());
+    Constant::new(datum, field_type)
 }
 
 fn constant(datum: Datum, code: FieldTypeCode) -> Expression {
@@ -335,7 +349,7 @@ fn in_to_expression(
         let left = &args[0];
         let mut equalities = Vec::with_capacity(args.len() - 1);
         for right in &args[1..] {
-            equalities.push(construct_binary_op_function(left, right, BinaryOp::Eq, resolver)?);
+            equalities.push(compare(left, right, BinaryOp::Eq, resolver)?);
         }
         let call = compose_conditions(equalities, "or", resolver);
         return if not {
@@ -366,7 +380,7 @@ fn between_to_expression(
     resolver: &impl ColumnResolver,
 ) -> Result<Expression, EvalError> {
     // Go `betweenToExpression`.
-    ensure_single_column(&[&value, &low, &high])?;
+    check_args_not_multi_column_row([&value, &low, &high])?;
     let cmp_type = resolve_type4_between([&value, &low, &high]);
     let operands = wrap_between_arguments(
         &tidb_expr::builtin::ResolverBuildContext(resolver),
@@ -507,7 +521,10 @@ fn apply_explicit_collation(
             }
         })
         .unwrap_or_default();
-    if !tidb_expr::collation_derive::collation_matches_charset(collation, &arg_charset) {
+    // Go checks the pair only with new collations.
+    if tidb_datatype::new_collation_enabled()
+        && !tidb_expr::collation_derive::collation_matches_charset(collation, &arg_charset)
+    {
         return Err(EvalError::CollationCharsetMismatch {
             collation: name,
             charset: arg_charset,
@@ -878,26 +895,27 @@ fn wrap_between_arguments(
 /// single values is `op`'s function; rows of one arity compare element by
 /// element. Equality and NULL-safe equality are a CNF, inequality a DNF, and
 /// an ordering the lexicographic DNF whose prefix elements compare strictly.
-fn construct_binary_op_function(
+/// `new_function` builds one comparison, `compose` joins some by AND or OR.
+pub(super) fn construct_binary_op_function<E: From<EvalError>>(
     l: &Expression,
     r: &Expression,
     op: BinaryOp,
-    resolver: &impl ColumnResolver,
-) -> Result<Expression, EvalError> {
+    new_function: &impl Fn(BinaryOp, Expression, Expression) -> Result<Expression, E>,
+    compose: &impl Fn(Vec<Expression>, &str) -> Expression,
+) -> Result<Expression, E> {
     let (l_len, r_len) = (tidb_expr::expr_util::get_row_len(l), tidb_expr::expr_util::get_row_len(r));
     if l_len == 1 && r_len == 1 {
-        return binary_expression(op, l.clone(), r.clone(), resolver);
+        return new_function(op, l.clone(), r.clone());
     } else if r_len != l_len {
-        return Err(EvalError::OperandColumns(l_len));
+        return Err(EvalError::OperandColumns(l_len).into());
     }
-    let pair = |op: BinaryOp, i: usize| -> Result<Expression, EvalError> {
+    let pair = |op: BinaryOp, i: usize| -> Result<Expression, E> {
         let arg = |row| tidb_expr::expr_util::get_func_arg(row, i).expect("a row has its length's arguments");
-        construct_binary_op_function(arg(l), arg(r), op, resolver)
+        construct_binary_op_function(arg(l), arg(r), op, new_function, compose)
     };
     if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::NullEq) {
-        let funcs = (0..l_len).map(|i| pair(op, i)).collect_results()?;
-        let join = if op == BinaryOp::Ne { "or" } else { "and" };
-        return Ok(compose_conditions(funcs, join, resolver));
+        let funcs = (0..l_len).map(|i| pair(op, i)).collect::<Result<_, _>>()?;
+        return Ok(compose(funcs, if op == BinaryOp::Ne { "or" } else { "and" }));
     }
     let mut result_dnf_list = Vec::with_capacity(l_len);
     for i in 0..l_len {
@@ -905,19 +923,26 @@ fn construct_binary_op_function(
         for j in 0..i {
             expr_list.push(pair(BinaryOp::Eq, j)?);
         }
-        let degenerated_op = if i + 1 < l_len {
-            match op {
-                BinaryOp::Ge => BinaryOp::Gt,
-                BinaryOp::Le => BinaryOp::Lt,
-                _ => op,
-            }
-        } else {
-            op
+        let degenerated_op = match op {
+            BinaryOp::Ge if i + 1 < l_len => BinaryOp::Gt,
+            BinaryOp::Le if i + 1 < l_len => BinaryOp::Lt,
+            _ => op,
         };
         expr_list.push(pair(degenerated_op, i)?);
-        result_dnf_list.push(compose_conditions(expr_list, "and", resolver));
+        result_dnf_list.push(compose(expr_list, "and"));
     }
-    Ok(compose_conditions(result_dnf_list, "or", resolver))
+    Ok(compose(result_dnf_list, "or"))
+}
+
+/// [`construct_binary_op_function`] over a rewriter step's own context.
+fn compare(l: &Expression, r: &Expression, op: BinaryOp, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+    construct_binary_op_function(
+        l,
+        r,
+        op,
+        &|op, left, right| binary_expression(op, left, right, resolver),
+        &|conditions, name| compose_conditions(conditions, name, resolver),
+    )
 }
 
 /// Go `ComposeCNFCondition` / `ComposeDNFCondition` over the rewriter's
@@ -929,18 +954,6 @@ fn compose_conditions(conditions: Vec<Expression>, func_name: &str, resolver: &i
             .expect("AND and OR take any two single values")
     })
     .expect("a row comparison has at least one pair")
-}
-
-/// Go `expression.CheckArgsNotMultiColumnRow` at a rewriter step: an
-/// operator that takes one value refuses a row (`ErrOperandColumns`, 1241).
-fn ensure_single_column(args: &[&Expression]) -> Result<(), EvalError> {
-    if args
-        .iter()
-        .any(|arg| tidb_expr::expr_util::get_row_len(arg) != 1)
-    {
-        return Err(EvalError::OperandColumns(1));
-    }
-    Ok(())
 }
 
 /// Rewrites a parsed AST expression without a column scope.
@@ -1172,9 +1185,9 @@ pub(crate) fn rewrite_leaf(expr: &Expr, resolver: &impl ColumnResolver) -> Resul
                     | BinaryOp::Gt
                     | BinaryOp::Ge
             ) {
-                return construct_binary_op_function(&left, &right, *op, resolver);
+                return compare(&left, &right, *op, resolver);
             } else {
-                ensure_single_column(&[&left, &right])?;
+                check_args_not_multi_column_row([&left, &right])?;
             }
             // Result types come from the transcreated function classes:
             // builtin_arithmetic (plus/minus/mul/div/intdiv/mod),
@@ -1299,7 +1312,7 @@ fn rewrite_leaf_literal(
             let mut field_type = value.field_type.clone();
             if value.datum.is_null() {
                 field_type.del_flag(tidb_datatype::FieldTypeFlags::NOT_NULL);
-            } else {
+            } else if !value.system_variable {
                 field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
             }
             let datum = match &value.datum {
@@ -1319,15 +1332,7 @@ fn rewrite_leaf_literal(
             // travels in the text as its `raw_bytes` escape.
             let bytes = tidb_hack::raw_bytes::str_to_bytes(text).into_owned();
             let (charset, collation) = resolver.parser_charset_info();
-            let mut field_type = FieldType::new(FieldTypeCode::VarString);
-            field_type.set_flen(bytes.len() as i64);
-            field_type.set_charset_name(charset);
-            field_type.set_collation_name(collation);
-            // Go `DefaultTypeForValue` adds NotNull for every non-nil value.
-            field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
-            field_type.set_decimal(-1);
-            let datum = Datum::new_collation_string_datum(bytes, field_type.collation());
-            Ok(Expression::Constant(Constant::new(datum, field_type)))
+            Ok(Expression::Constant(string_constant(bytes, charset, collation)))
         }
         // Go's parser folds a decimal literal into a `*MyDecimal` value whose
         // type `DefaultTypeForValue` derives from the printed literal.
@@ -1558,179 +1563,198 @@ fn rewrite_leaf_literal(
     }
 }
 
-/// [`rewrite_leaf`]'s arms for the COMPOUND predicates, in a function of their own.
+/// [`rewrite_leaf`]'s arms for the operators that have more than a call's
+/// arguments: each rewrites its operands, as Go's walk leaves them on
+/// `ctxStack`, and hands them to the function Go's `Leave` names.
 ///
-/// The split is about STACK, not structure. A debug build gives one frame a
-/// slot for every arm's locals at once, so a single 33-arm match over `Expr`
-/// carried a 174 KB frame -- and `rewrite_leaf` recurses once per level of a
-/// nested predicate, which made eight levels of `AND`/`OR` overflow a 2 MB
-/// stack while planning. Each group pays only its own arms now, and the
-/// dispatcher that recurses pays almost nothing.
+/// Kept apart from the recursion's other arms for its STACK: a debug build
+/// gives one frame a slot for every arm's locals, and `rewrite_leaf` recurses
+/// once per level of a nested predicate.
 #[inline(never)]
 fn rewrite_leaf_compound(
     expr: &Expr,
     resolver: &impl ColumnResolver,
 ) -> Result<Expression, EvalError> {
+    let operand = |expr: &Expr| rewrite_expr_resolved(expr, resolver);
     match expr {
-        // Go's `in` builtin takes the tested value as args[0] and the list as
-        // the remaining arguments; `NOT IN` wraps it in a unary NOT, which
-        // keeps NULL as NULL exactly as MySQL requires.
         Expr::In { expr, list, not } => {
             let mut args = Vec::with_capacity(list.len() + 1);
-            args.push(rewrite_expr_resolved(expr, resolver)?);
+            args.push(operand(expr)?);
             for item in list {
-                args.push(rewrite_expr_resolved(item, resolver)?);
+                args.push(operand(item)?);
             }
             let not = *not;
             with_masking_rebuild(args, resolver, move |args, resolver| in_to_expression(args, not, &resolver))
         }
-        // Go `expressionRewriter.betweenToExpression`: `x BETWEEN l AND h`
-        // is `x >= l AND x <= h`, and the negated form is `NOT` over it.
-        Expr::Between {
-            expr,
-            low,
-            high,
-            not,
-        } => {
-            let value = rewrite_expr_resolved(expr, resolver)?;
-            let low = rewrite_expr_resolved(low, resolver)?;
-            let high = rewrite_expr_resolved(high, resolver)?;
+        Expr::Between { expr, low, high, not } => {
+            let args = vec![operand(expr)?, operand(low)?, operand(high)?];
             let not = *not;
-            with_masking_rebuild(vec![value, low, high], resolver, move |args, resolver| {
+            with_masking_rebuild(args, resolver, move |args, resolver| {
                 let [value, low, high]: [Expression; 3] =
                     args.try_into().map_err(|_| EvalError::IncorrectArguments("between".to_owned()))?;
                 between_to_expression(value, low, high, not, &resolver)
             })
         }
-        // Go `patternLikeOrIlikeToExpression`: `like(expr, pattern, escape)`,
-        // whose third argument is the escape byte as an integer.
-        Expr::Like {
-            expr,
-            pattern,
-            not,
-            ilike,
-            escape,
-        } => {
-            let expr = rewrite_expr_resolved(expr, resolver)?;
-            let pattern = rewrite_expr_resolved(pattern, resolver)?;
-            ensure_single_column(&[&expr, &pattern])?;
-            // Go supplies the session-selected implicit escape when none
-            // was written. Explicit `ESCAPE` always wins.
-            let escape = i64::from(escape.unwrap_or_else(|| resolver.like_default_escape()));
-            // Go `types.DefaultTypeForValue(int(escape), ...)`.
-            let escape = Expression::Constant(Constant::new(
-                Datum::Int(escape),
-                int_literal_type(escape.to_string().len(), false),
-            ));
-            let name = if *ilike { "ilike" } else { "like" };
-            not_to_expression(*not, name, vec![expr, pattern, escape], resolver)
+        Expr::Like { expr, pattern, not, ilike, escape } => {
+            let args = [operand(expr)?, operand(pattern)?];
+            pattern_like_or_ilike_to_expression(args, *not, *ilike, *escape, resolver)
         }
-        // Go builds `regexp(expr, pattern)`; `NOT REGEXP`/`NOT RLIKE` wraps
-        // it in a unary NOT, the same shape `Expr::Like` above builds.
         Expr::Regexp { expr, pattern, not } => {
-            let args = vec![
-                rewrite_expr_resolved(expr, resolver)?,
-                rewrite_expr_resolved(pattern, resolver)?,
-            ];
-            // Go `regexpToScalarFunc`.
-            ensure_single_column(&[&args[0], &args[1]])?;
-            not_to_expression(*not, "regexp", args, resolver)
+            regexp_to_scalar_func(vec![operand(expr)?, operand(pattern)?], *not, resolver)
         }
-        // Go `caseWhenFunctionClass`: the arguments are the flattened
-        // `cond, result, cond, result, ..., else` list, and the simple form
-        // (`CASE value WHEN ...`) becomes an equality per branch.
-        Expr::Case {
-            value,
-            when_clauses,
-            else_clause,
-        } => {
-            let child_resolver = FoldModeResolver::new(resolver, ConstantFoldMode::Try);
-            let compare_value = match value {
-                Some(value) => Some(rewrite_expr_resolved(value, &child_resolver)?),
-                None => None,
-            };
+        Expr::Case { value, when_clauses, else_clause } => {
+            // Only the operands are in the scope that tries to fold.
+            let try_fold = &FoldModeResolver::new(resolver, ConstantFoldMode::Try);
+            let operand = |expr: &Expr| rewrite_expr_resolved(expr, try_fold);
+            let value = value.as_deref().map(operand).transpose()?;
             let mut args = Vec::with_capacity(when_clauses.len() * 2 + 1);
-            // Go `caseToExpression` checks the WHEN, THEN and ELSE operands
-            // (not the CASE value) before building any comparison.
-            let mut raw = Vec::with_capacity(when_clauses.len() * 2 + 1);
             for (condition, result) in when_clauses {
-                raw.push(rewrite_expr_resolved(condition, &child_resolver)?);
-                raw.push(rewrite_expr_resolved(result, &child_resolver)?);
+                args.push(operand(condition)?);
+                args.push(operand(result)?);
             }
             if let Some(else_clause) = else_clause {
-                raw.push(rewrite_expr_resolved(else_clause, &child_resolver)?);
+                args.push(operand(else_clause)?);
             }
-            ensure_single_column(&raw.iter().collect::<Vec<_>>())?;
-            let mut raw = raw.into_iter();
-            for _ in when_clauses {
-                let condition = raw.next().expect("a WHEN operand per clause");
-                let condition = match &compare_value {
-                    // Go `caseToExpression` builds each WHEN with
-                    // `constructBinaryOpFunction(value, when, EQ)`: the
-                    // ordinary comparison, with its argument coercion (a
-                    // JSON operand against a string, for one).
-                    Some(value) => {
-                        binary_expression(BinaryOp::Eq, value.clone(), condition, &child_resolver)?
-                    }
-                    None => condition,
-                };
-                args.push(condition);
-                args.push(raw.next().expect("a THEN operand per clause"));
-            }
-            args.extend(raw);
-            // Go `caseToExpression`: `er.newFunction(ast.Case, &v.Type, args...)`.
-            class_function(&tidb_expr::builtin_control::CaseWhenFunctionClass, "case", args, resolver)
+            case_to_expression(value, args, resolver)
         }
         // Go's parser represents `candidate MEMBER OF (document)` as a
-        // two-argument JSON_MEMBER_OF call; only the restore syntax is infix.
+        // two-argument call; only the restore syntax is infix.
         Expr::MemberOf { expr, array } => {
-            let args = vec![
-                rewrite_expr_resolved(expr, resolver)?,
-                rewrite_expr_resolved(array, resolver)?,
-            ];
-            // Each argument is one column, as in every other call.
-            ensure_single_column(&args.iter().collect::<Vec<_>>())?;
-            // Go's function name is `ast.JSONMemberOf` = "json_memberof",
-            // which EXPLAIN prints and TiKV push-down recognises.
-            class_function(
-                &tidb_expr::builtin_json::JsonMemberOfFunctionClass,
-                "json_memberof",
-                args,
-                resolver,
-            )
+            let args = vec![operand(expr)?, operand(array)?];
+            check_args_not_multi_column_row(&args)?;
+            // Go `ast.JSONMemberOf`, which EXPLAIN prints and TiKV push-down
+            // recognises.
+            new_function("json_memberof", args, resolver)
         }
-        // Go rewrites `x IS <target>` into the isnull/istrue/isfalse builtin,
-        // wrapping `IS NOT` in a unary NOT. These return 0/1 and never NULL,
-        // so the wrapping NOT is exact.
         Expr::Is { expr, target, not } => {
-            let arg = rewrite_expr_resolved(expr, resolver)?;
-            // Go `isNullToExpression` / `isTrueToScalarFunc`.
-            ensure_single_column(&[&arg])?;
-            let name = match target {
-                // `IS UNKNOWN` is `IS NULL` (Go maps both to isnull).
-                IsTarget::Null | IsTarget::Unknown => "isnull",
-                IsTarget::True => "istrue",
-                IsTarget::False => "isfalse",
-            };
-            not_to_expression(*not, name, vec![arg], resolver)
-        }
-        Expr::Unary(op, inner) => {
-            let arg = rewrite_expr_resolved(inner, resolver)?;
-            // Go `unaryOpToExpression`: `case opcode.Plus: return` -- the
-            // expression `(+ a)` IS `a`, so no function is built at all. That
-            // is also the only reason `+ a` needs no return-type rule: there
-            // is nothing whose type could disagree with `a`'s.
-            if matches!(op, UnaryOp::Plus) {
-                return Ok(arg);
+            let arg = operand(expr)?;
+            match target {
+                // `IS UNKNOWN` is `IS NULL`.
+                IsTarget::Null | IsTarget::Unknown => is_null_to_expression(arg, *not, resolver),
+                IsTarget::True => is_true_to_scalar_func(arg, true, *not, resolver),
+                IsTarget::False => is_true_to_scalar_func(arg, false, *not, resolver),
             }
-            // Go `unaryOpToExpression`.
-            ensure_single_column(&[&arg])?;
-            let name = unary_op_name(*op);
-            let class = tidb_expr::builtin::funcs(name).expect("builtin_op.go registers the unary operators");
-            class_function(class, name, vec![arg], resolver)
         }
+        Expr::Unary(op, inner) => unary_op_to_expression(*op, operand(inner)?, resolver),
         _ => unreachable!("dispatched by rewrite_leaf"),
     }
+}
+
+/// Go `patternLikeOrIlikeToExpression`: `like(expr, pattern, escape)`, whose
+/// third argument is the escape byte as an integer.
+fn pattern_like_or_ilike_to_expression(
+    args: [Expression; 2],
+    not: bool,
+    ilike: bool,
+    escape: Option<u8>,
+    resolver: &impl ColumnResolver,
+) -> Result<Expression, EvalError> {
+    check_args_not_multi_column_row(&args)?;
+    // The session's implicit escape, unless one was written.
+    let escape = escape.unwrap_or_else(|| resolver.like_default_escape());
+    let [expr, pattern] = args;
+    // "Treat predicate 'like' or 'ilike' the same way as predicate '=' when
+    // it is an exact match and new collation is not enabled."
+    if let Some(exact) = exact_match_pattern(&expr, &pattern, escape)? {
+        let (charset, collation) = resolver.connection_charset_info();
+        let exact = Expression::Constant(string_constant(exact, charset, collation));
+        let op = if not { BinaryOp::Ne } else { BinaryOp::Eq };
+        return compare(&expr, &exact, op, resolver);
+    }
+    let escape = Expression::Constant(Constant::new(
+        Datum::Int(i64::from(escape)),
+        int_literal_type(escape.to_string().len(), false),
+    ));
+    let name = if ilike { "ilike" } else { "like" };
+    not_to_expression(not, name, vec![expr, pattern, escape], resolver)
+}
+
+/// The string a LIKE pattern without wildcards stands for, over a string
+/// operand while new collations are off.
+///
+/// Go also takes the value of a prepared statement's parameter, and its cached
+/// plan then answers for that first value whatever the next execution binds. A
+/// value that another execution can change stays a pattern here.
+fn exact_match_pattern(
+    expr: &Expression,
+    pattern: &Expression,
+    escape: u8,
+) -> Result<Option<Vec<u8>>, EvalError> {
+    if tidb_datatype::new_collation_enabled() {
+        return Ok(None);
+    }
+    let Expression::Constant(pattern) = pattern else { return Ok(None) };
+    let Some(value) = pattern.literal_value().filter(|value| !value.is_null()) else { return Ok(None) };
+    if !expr.static_type().is_some_and(|field_type| field_type.eval_type().is_string_kind()) {
+        return Ok(None);
+    }
+    let text = value.sql_bytes().map_err(|_| EvalError::Unsupported("a LIKE pattern without a string form"))?;
+    let (weights, types) = tidb_stringutil::compile_pattern(&text, escape);
+    Ok(tidb_stringutil::is_exact_match(&types)
+        .then(|| weights.into_iter().collect::<String>().into_bytes()))
+}
+
+/// Go `regexpToScalarFunc`.
+fn regexp_to_scalar_func(
+    args: Vec<Expression>,
+    not: bool,
+    resolver: &impl ColumnResolver,
+) -> Result<Expression, EvalError> {
+    check_args_not_multi_column_row(&args)?;
+    not_to_expression(not, "regexp", args, resolver)
+}
+
+/// Go `caseToExpression` over `cond, result, cond, result, ..., else`: the
+/// simple form (`CASE value WHEN ...`) becomes an equality per branch.
+fn case_to_expression(
+    value: Option<Expression>,
+    mut args: Vec<Expression>,
+    resolver: &impl ColumnResolver,
+) -> Result<Expression, EvalError> {
+    // The operands, not the CASE value.
+    check_args_not_multi_column_row(&args)?;
+    if let Some(value) = value {
+        for branch in args.chunks_exact_mut(2) {
+            let when = std::mem::replace(&mut branch[0], Expression::Constant(Constant::new_null()));
+            branch[0] = binary_expression(BinaryOp::Eq, value.clone(), when, resolver)?;
+        }
+    }
+    new_function("case", args, resolver)
+}
+
+/// Go `isNullToExpression`.
+fn is_null_to_expression(
+    arg: Expression,
+    not: bool,
+    resolver: &impl ColumnResolver,
+) -> Result<Expression, EvalError> {
+    check_args_not_multi_column_row(std::slice::from_ref(&arg))?;
+    not_to_expression(not, "isnull", vec![arg], resolver)
+}
+
+/// Go `isTrueToScalarFunc`: `IS TRUE` (`ast.IsTruthWithoutNull`) and
+/// `IS FALSE` (`ast.IsFalsity`) answer 0 or 1, never NULL.
+fn is_true_to_scalar_func(
+    arg: Expression,
+    is_true: bool,
+    not: bool,
+    resolver: &impl ColumnResolver,
+) -> Result<Expression, EvalError> {
+    check_args_not_multi_column_row(std::slice::from_ref(&arg))?;
+    not_to_expression(not, if is_true { "istrue" } else { "isfalse" }, vec![arg], resolver)
+}
+
+/// Go `unaryOpToExpression`: "expression (+ a) is equal to a".
+fn unary_op_to_expression(
+    op: UnaryOp,
+    arg: Expression,
+    resolver: &impl ColumnResolver,
+) -> Result<Expression, EvalError> {
+    if matches!(op, UnaryOp::Plus) {
+        return Ok(arg);
+    }
+    check_args_not_multi_column_row(std::slice::from_ref(&arg))?;
+    new_function(unary_op_name(op), vec![arg], resolver)
 }
 
 /// Go `setExprRetType`: overwrites the result type of a node (the caller
@@ -1801,7 +1825,7 @@ fn finish_function_call(
     resolver: &impl ColumnResolver,
 ) -> Result<Expression, EvalError> {
     // Go `funcCallToExpression`: every argument is one column.
-    ensure_single_column(&rewritten.iter().collect::<Vec<_>>())?;
+    check_args_not_multi_column_row(&rewritten)?;
     let lowered = lowered.to_owned();
     // Go's rewriter turns `NULLIF(a, b)` into `IF(a = b, NULL, a)` before any
     // function class sees it (`expression_rewriter.go`'s `ast.Nullif` arm):
@@ -1884,7 +1908,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             let value = rewrite_expr_resolved(value, resolver)?;
             let class = tidb_expr::builtin::funcs("extract").expect("builtin_time.go registers EXTRACT");
             // Go `funcCallToExpression`: every argument is one column.
-            ensure_single_column(&[&value])?;
+            check_args_not_multi_column_row([&value])?;
             class_function(class, "extract", vec![unit, value], resolver)
         }
         // The first GET_FORMAT argument is grammar, not an expression. Go's
@@ -1903,7 +1927,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             let class =
                 tidb_expr::builtin::funcs("get_format").expect("builtin_time.go registers GET_FORMAT");
             // Go `funcCallToExpression`: every argument is one column.
-            ensure_single_column(&args.iter().collect::<Vec<_>>())?;
+            check_args_not_multi_column_row(&args)?;
             class_function(class, "get_format", args, resolver)
         }
         // Go parses POSITION with its own `substr IN str` grammar into an
@@ -1943,7 +1967,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             let class = tidb_expr::builtin::funcs("timestampadd")
                 .expect("builtin_time.go registers TIMESTAMPADD");
             // Go `funcCallToExpression`: every argument is one column.
-            ensure_single_column(&args.iter().collect::<Vec<_>>())?;
+            check_args_not_multi_column_row(&args)?;
             class_function(class, "timestampadd", args, resolver)
         }
         Expr::TimestampDiff { unit, expr1, expr2, .. } => {
@@ -1955,7 +1979,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             let class = tidb_expr::builtin::funcs("timestampdiff")
                 .expect("builtin_time.go registers TIMESTAMPDIFF");
             // Go `funcCallToExpression`: every argument is one column.
-            ensure_single_column(&args.iter().collect::<Vec<_>>())?;
+            check_args_not_multi_column_row(&args)?;
             class_function(class, "timestampdiff", args, resolver)
         }
         // An ordinary builtin call: its function class builds the node.
@@ -2032,7 +2056,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             let target_tp = target_tp.with_array(cast.array);
             let arg = rewrite_expr_resolved(&cast.expr, resolver)?;
             // Go `Leave(*ast.FuncCastExpr)`.
-            ensure_single_column(&[&arg])?;
+            check_args_not_multi_column_row([&arg])?;
             // The parser's `ExplicitCharSet`: a `CHARACTER SET` clause, which
             // the `BINARY` suffix is not.
             let explicit_charset = matches!(
@@ -2058,7 +2082,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             ];
             let class = tidb_expr::builtin::funcs("convert").expect("convert is registered");
             // Go `funcCallToExpression`: every argument is one column.
-            ensure_single_column(&args.iter().collect::<Vec<_>>())?;
+            check_args_not_multi_column_row(&args)?;
             // Go names the function `convert`, which a masking projection
             // needs to build it again.
             class_function(class, "convert", args, resolver)
@@ -2082,7 +2106,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             let class =
                 tidb_expr::builtin::funcs("weight_string").expect("weight_string is registered");
             // Go `funcCallToExpression`: every argument is one column.
-            ensure_single_column(&args.iter().collect::<Vec<_>>())?;
+            check_args_not_multi_column_row(&args)?;
             class_function(class, "weight_string", args, resolver)
         }
         // Go's parser builds `trim(str)`, `trim(str, remstr)` or
@@ -2278,7 +2302,7 @@ fn func_call_to_expression_with_plan_ctx(args: &[Expr], resolver: &impl ColumnRe
         .map(|arg| rewrite_expr_resolved(arg, resolver))
         .collect_results()?;
     // Go `funcCallToExpression`: every argument is one column.
-    ensure_single_column(&args.iter().collect::<Vec<_>>())?;
+    check_args_not_multi_column_row(&args)?;
     if !resolver.has_plan_ctx() {
         return Err(EvalError::Unsupported(
             "planCtx is required when rewriting node: '*ast.FuncCallExpr', \
@@ -2346,7 +2370,7 @@ fn sequence_call(
     }
     record_masking_state_writes(lowered, &rewritten, resolver);
     let class = tidb_expr::builtin::funcs(lowered).expect("sequence function class");
-    ensure_single_column(&rewritten.iter().collect::<Vec<_>>())?;
+    check_args_not_multi_column_row(&rewritten)?;
     class_function(class, lowered, rewritten, resolver)
 }
 
@@ -2405,7 +2429,7 @@ fn date_add_call(
     ];
     let class = tidb_expr::builtin::funcs(lowered)
         .expect("builtin_time.go registers the DATE_ADD family");
-    ensure_single_column(&args.iter().collect::<Vec<_>>())?;
+    check_args_not_multi_column_row(&args)?;
     class_function(class, lowered, args, resolver)
 }
 

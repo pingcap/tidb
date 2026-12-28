@@ -45,9 +45,9 @@ use crate::mvcc_store::INTERNAL_KEY_PREFIX;
 /// the root crate's `cluster::bootstrap_with_single_store`.
 pub const STORE_ID: u64 = 1;
 /// The bootstrap region.
-pub const BOOTSTRAP_REGION_ID: u64 = 2;
+pub const BOOTSTRAP_REGION_ID: u64 = tidb_kv::region_map::BOOTSTRAP_REGION_ID;
 /// The bootstrap region's peer.
-pub const BOOTSTRAP_PEER_ID: u64 = 3;
+pub const BOOTSTRAP_PEER_ID: u64 = tidb_kv::region_map::BOOTSTRAP_PEER_ID;
 
 /// Go `latches` (`region.go`): the key-hash latches every region of a
 /// manager shares (`rm.latches`). A request holds the latches of the keys it

@@ -38,7 +38,6 @@ use std::borrow::Cow;
 
 use tidb_ast::{ColumnDef, ColumnOption, TableOption};
 use tidb_datatype::FieldTypeCode;
-use tidb_charset::CollationInfo;
 use tidb_terror::MysqlError;
 
 /// Go `charset.GetCharsetInfo` as a DDL statement reaches it: a name Go's
@@ -66,27 +65,12 @@ fn collation_names(name: &str) -> Result<CharsetCollation<'static>, MysqlError> 
     if let Some(tag) = tidb_charset::charset::builtin_collation_by_name(name) {
         return Ok((Cow::Borrowed(tag.charset().name()), Cow::Borrowed(tag.name())));
     }
-    let row = get_collation_by_name(name)?;
+    let row = tidb_datatype::get_collation_by_name(name).map_err(|error| MysqlError::from_terror(&error))?;
     Ok((Cow::Owned(row.charset_name), Cow::Owned(row.name)))
 }
 
 fn into_owned((charset, collation): CharsetCollation<'_>) -> (String, String) {
     (charset.into_owned(), collation.into_owned())
-}
-
-/// Go `collate.GetCollationByName`: an unknown name is `ErrUnknownCollation`
-/// (1273), and with the new collation framework enabled a collation without
-/// its own implementation is `ErrUnsupportedCollation` (1273).
-pub fn get_collation_by_name(name: &str) -> Result<CollationInfo, MysqlError> {
-    tidb_datatype::get_supported_collation_by_name(name).map_err(|error| match error {
-        tidb_datatype::CollationError::UnsupportedCollation(name) => MysqlError::from_terror(
-            &tidb_datatype::collate_errors::ERR_UNSUPPORTED_COLLATION
-                .gen_with_stack_by_args(&[name.into()]),
-        ),
-        tidb_datatype::CollationError::Registry(_) => MysqlError::from_terror(
-            &tidb_dbterror::ERR_UNKNOWN_COLLATION.gen_with_stack_by_args(&[name.into()]),
-        ),
-    })
 }
 
 /// Go `getDefaultCollationForUTF8MB4`: `@@default_collation_for_utf8mb4` for

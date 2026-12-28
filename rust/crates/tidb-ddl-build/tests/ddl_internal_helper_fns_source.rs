@@ -126,7 +126,7 @@ fn merge_continuous_key_ranges_drops_excluded_and_coalesces_rest() {
 #[test]
 fn drop_partition_checks_stored_definitions_when_partitioning_is_disabled() {
     use tidb_ast::{CiString, PartitionType};
-    use tidb_ddl_build::partition_ddl::check_drop_table_partition;
+    use tidb_ddl_build::partition::check_drop_table_partition;
     use tidb_model::{go_runtime::GoShared, TableInfo};
 
     let table = TableInfo {
@@ -155,12 +155,33 @@ fn drop_partition_checks_stored_definitions_when_partitioning_is_disabled() {
 
 #[test]
 fn inherited_placement_keeps_the_schema_policy_reference() {
-    use tidb_ddl_build::table_info_build::inherit_database_placement;
-    use tidb_model::{GoShared, PolicyRefInfo, TableInfo};
+    use tidb_model::{GoShared, PolicyRefInfo};
 
     let policy = GoShared::new(PolicyRefInfo::default());
-    let mut table = TableInfo::default();
-    inherit_database_placement(&mut table, Some(&policy));
+    let build = |sql: &str| {
+        let tidb_ast::Stmt::Ddl(ddl) = tidb_parser::parse(sql).unwrap() else { panic!("{sql}") };
+        let tidb_ast::DdlStmt::CreateTable(create) = &*ddl else { panic!("{sql}") };
+        tidb_ddl_build::create_table::build_table_info_with_stmt(
+            &tidb_metabuild::Context::default(),
+            create,
+            None,
+            "test",
+            "utf8mb4",
+            "utf8mb4_bin",
+            Some(&policy),
+            false,
+        )
+        .unwrap()
+    };
+    // Go `BuildTableInfoWithStmt`: a written policy, `default` too, takes no
+    // default, and a temporary table inherits none.
+    let written = build("create table t(a int) placement policy = p1");
+    assert_eq!(written.placement_policy_ref.as_ref().unwrap().read().name.original(), "p1");
+    let default = build("create table t(a int) placement policy = default");
+    assert_eq!(default.placement_policy_ref.as_ref().unwrap().read().name.lowercase(), "default");
+    assert!(build("create global temporary table t(a int) on commit delete rows").placement_policy_ref.is_none());
+
+    let table = build("create table t(a int)");
     let inherited = table.placement_policy_ref.as_ref().unwrap();
     assert!(inherited.ptr_eq(&policy));
     policy.write().id = 42;

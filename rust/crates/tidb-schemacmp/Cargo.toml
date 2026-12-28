@@ -28,6 +28,7 @@ tidb-mysql = { path = "../tidb-mysql" }
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-ddl-build = { path = "../tidb-ddl-build" }
+tidb-metabuild = { path = "../tidb-metabuild" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 regex.workspace = true
 tidb-parser = { path = "../tidb-parser" }

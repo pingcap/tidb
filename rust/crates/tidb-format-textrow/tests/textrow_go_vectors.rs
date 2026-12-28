@@ -29,6 +29,8 @@
 //! `default: return nil, ErrInvalidType` arm, and this crate must refuse
 //! exactly the same shapes rather than inventing a rendering for them.
 
+#![allow(non_upper_case_globals)] // Go's names of the MySQL constants
+
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
@@ -38,7 +40,8 @@ use tidb_datatype::{
     MysqlEnum, MysqlSet, Time, TimeType,
 };
 use tidb_format_textrow::result_encoder::ResultEncoder;
-use tidb_format_textrow::{format_value_text, TextColumn, TYPE_DATE, TYPE_TIMESTAMP};
+use tidb_format_textrow::{format_value_text, TextColumn};
+use tidb_mysql::types::{TypeDate, TypeTimestamp};
 
 const FIXTURE: &str =
     include_str!("../../../difftests/transaction-tests/fixtures/textrow_vectors.tsv");
@@ -70,8 +73,8 @@ fn time_of(text: &str, type_code: u8, fsp: u8) -> Time {
         next(),
     );
     let kind = match type_code {
-        TYPE_DATE => TimeType::Date,
-        TYPE_TIMESTAMP => TimeType::Timestamp,
+        TypeDate => TimeType::Date,
+        TypeTimestamp => TimeType::Timestamp,
         _ => TimeType::DateTime,
     };
     Time::new(core, kind, i64::from(fsp)).expect("time")

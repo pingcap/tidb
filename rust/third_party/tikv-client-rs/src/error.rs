@@ -1016,6 +1016,28 @@ mod tests {
         }
     }
 
+    /// client-go's pessimistic lock returns `keyErr.Deadlock` before
+    /// `ExtractKeyErr` redacts: `information_schema.deadlocks` shows the keys.
+    #[test]
+    #[serial]
+    fn a_deadlock_keeps_its_keys_with_redaction_enabled() {
+        let _disable = DisableRedaction;
+        crate::redact::set_redact_log_enabled(true);
+        let deadlock = kvrpcpb::Deadlock {
+            lock_key: b"k1".to_vec(),
+            deadlock_key: b"k2".to_vec(),
+            ..Default::default()
+        };
+        let error = crate::Error::from(kvrpcpb::KeyError {
+            deadlock: Some(deadlock.clone()),
+            ..Default::default()
+        });
+        assert!(
+            matches!(&error, crate::Error::Deadlock(error) if error.deadlock == deadlock && !error.is_retryable),
+            "{error:?}"
+        );
+    }
+
     fn source_debug_info() -> kvrpcpb::DebugInfo {
         kvrpcpb::DebugInfo {
             mvcc_info: vec![kvrpcpb::MvccDebugInfo {

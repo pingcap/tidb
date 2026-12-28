@@ -26,6 +26,8 @@ use std::cmp::Ordering;
 use std::sync::atomic::{AtomicI32, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
+use crate::agg_func::{DEF_MY_DECIMAL_SIZE, DEF_TIME_SIZE};
+use tidb_datatype::EMPTY_DATUM_SIZE;
 use tidb_charset::Collation;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
@@ -56,12 +58,6 @@ pub const DEF_BYTES_BUFFER_SIZE: i64 = 40;
 /// Go `DefTopNRowsSize`.
 pub const DEF_TOP_N_ROWS_SIZE: i64 = 136;
 
-/// Go `types.EmptyDatumSize`.
-const EMPTY_DATUM_SIZE: i64 = 72;
-/// Go `DefMyDecimalSize`.
-const DEF_MY_DECIMAL_SIZE: i64 = 40;
-/// Go `DefTimeSize`.
-const DEF_TIME_SIZE: i64 = 8;
 
 /// Go `GetDatumMemSize`: the `Datum` struct, its collation name, its `b`
 /// bytes, and what its `x` interface holds beyond the interface itself (a

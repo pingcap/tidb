@@ -823,31 +823,13 @@ impl Columns for JoinCtx {
     }
 }
 
-fn eq_on(lhs: usize, rhs: usize, left_width: usize) -> Expression {
-    eq_on_typed(lhs, rhs, left_width, FieldTypeCode::LongLong)
-}
-
-fn eq_on_typed(lhs: usize, rhs: usize, left_width: usize, code: FieldTypeCode) -> Expression {
-    let long = FieldType::new(FieldTypeCode::LongLong);
-    let key_type = FieldType::new(code);
-    let column = |index: usize| {
-        let mut column = Column::new(index as i64 + 1, key_type.clone());
-        column.index = index as i64;
-        Expression::Column(column)
-    };
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "eq",
-        long.clone(),
-        vec![column(lhs), column(left_width + rhs)],
-    ).unwrap()
-}
-
 /// Go `BenchmarkHashJoinExec` (rows 100000, keyIdx [0,1]): build `rows`
-/// distinct keys, probe each once. One key column takes the exact-integer
-/// table; two take the serialised-key table every composite join uses.
+/// distinct keys, probe each once, on the version 1 join.
 fn bench_hash_join_probe() {
-    use tidb_executor_join::join::{JoinExec, JoinKind};
+    use tidb_executor_join::hash_join_v1::{HashJoinCtxV1, HashJoinKeys, HashJoinV1Build, HashJoinV1Exec, ProbeJoiners};
+    use tidb_executor_join::joiner::{new_joiner, JoinType, JoinerChunkSizes};
+    // Go's default `tidb_hash_join_concurrency`.
+    const CONCURRENCY: usize = 5;
     let rows: usize = std::env::var("BENCH_ROWS")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -860,19 +842,11 @@ fn bench_hash_join_probe() {
     // (TPC-H q09: each partsupp row matches ~7 lineitem rows). The build side
     // is the left child (an inner join's default), the probe side has one row
     // per key, so every shape emits `rows` output rows.
-    for (label, conditions, fanout) in [
-        ("join_probe_int_key", vec![eq_on(0, 0, 5)], 1),
-        (
-            "join_probe_bytes_key",
-            vec![eq_on_typed(2, 2, 5, FieldTypeCode::Varchar)],
-            1,
-        ),
-        (
-            "join_probe_composite_key",
-            vec![eq_on(0, 0, 5), eq_on(1, 1, 5)],
-            1,
-        ),
-        ("join_probe_int_fanout8", vec![eq_on(0, 0, 5)], 8),
+    for (label, keys_on, fanout) in [
+        ("join_probe_int_key", vec![0], 1),
+        ("join_probe_bytes_key", vec![2], 1),
+        ("join_probe_composite_key", vec![0, 1], 1),
+        ("join_probe_int_fanout8", vec![0], 8),
     ] {
         let only = std::env::var("BENCH_ONLY").unwrap_or_default();
         if !only.is_empty()
@@ -887,15 +861,53 @@ fn bench_hash_join_probe() {
             black_box(drain(&mut Sequence::new(keys, keys as i64)));
         };
         let join = |probe_rows: usize| {
-            JoinExec::new(
-                ExecutorMeta::new(schema_of(&out_types), 1, CHUNK, CHUNK),
-                JoinKind::Inner,
-                conditions.clone(),
-                Box::new(Sequence::new(rows, keys as i64)),
-                Box::new(Sequence::new(probe_rows, keys as i64)),
-                JoinCtx,
-                StatementMemory::new(1 << 30, OomAction::Cancel, 1).with_tmp_storage_on_oom(false),
-            )
+            let side_keys = || HashJoinKeys {
+                types: keys_on.iter().map(|&key| types[key].clone()).collect(),
+                key_col_idx: keys_on.clone(),
+                na_key_col_idx: Vec::new(),
+            };
+            let joiner = || {
+                new_joiner(
+                    JoinCtx,
+                    JoinType::Inner,
+                    true,
+                    &vec![Datum::Null; types.len()],
+                    Vec::new(),
+                    &types,
+                    &types,
+                    None,
+                    false,
+                    JoinerChunkSizes { vectorized: true, init_chunk_size: CHUNK, max_chunk_size: CHUNK },
+                )
+            };
+            HashJoinV1Exec::new(HashJoinV1Build {
+                meta: ExecutorMeta::new(schema_of(&out_types), 1, CHUNK, CHUNK),
+                children: [
+                    Box::new(Sequence::new(rows, keys as i64)),
+                    Box::new(Sequence::new(probe_rows, keys as i64)),
+                ],
+                build_child_idx: 0,
+                build_keys: side_keys(),
+                probe_keys: side_keys(),
+                hash_join_ctx: HashJoinCtxV1 {
+                    ctx: JoinCtx,
+                    memory: StatementMemory::new(1 << 30, OomAction::Cancel, 1).with_tmp_storage_on_oom(false),
+                    vectorized: true,
+                    concurrency: CONCURRENCY,
+                    join_type: JoinType::Inner,
+                    is_null_eq: vec![false; keys_on.len()],
+                    is_null_aware: false,
+                    use_outer_to_build: false,
+                    is_outer_join: false,
+                    outer_filter: Vec::new(),
+                    full_outer_join_build_filter: Vec::new(),
+                    full_outer_join_probe_filter: Vec::new(),
+                },
+                joiners: (0..CONCURRENCY)
+                    .map(|_| ProbeJoiners { joiner: joiner(), full_join_build_joiner: None })
+                    .collect(),
+                runtime_stats: None,
+            })
         };
         let mut build_only = || {
             let mut join = join(0);
@@ -967,10 +979,10 @@ fn report_join(
 }
 
 /// The same three shapes through the server's default join, hash join v2
-/// (`tidb_hash_join_version = optimized`): `HashJoinV2Executor` with one
+/// (`tidb_hash_join_version = optimized`): `HashJoinV2Exec` with one
 /// worker, the probe side left and the build side right.
 fn bench_hash_join_v2_probe() {
-    use tidb_executor_join::executor::{HashJoinV2Executor, HashJoinV2Plan};
+    use tidb_executor_join::hash_join_v2::{HashJoinV2Exec, HashJoinV2Plan};
     use tidb_executor_join::joiner::JoinType;
     let rows: usize = std::env::var("BENCH_ROWS")
         .ok()
@@ -994,7 +1006,7 @@ fn bench_hash_join_v2_probe() {
             black_box(drain(&mut Sequence::new(keys, keys as i64)));
         };
         let join = |probe_rows: usize| {
-            HashJoinV2Executor::new(
+            HashJoinV2Exec::new(
                 ExecutorMeta::new(schema_of(&out_types), 1, CHUNK, CHUNK),
                 HashJoinV2Plan {
                     concurrency: 1,

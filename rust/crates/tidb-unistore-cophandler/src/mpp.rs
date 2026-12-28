@@ -220,8 +220,7 @@ impl<'a> MppExecBuilder<'a> {
     /// Go `buildIdxScan`: the index columns, the handle columns behind them
     /// (decoded by `DecodeIndexKV`), and an optional physical table id.
     fn build_idx_scan(&mut self, pb: &tipb::IndexScan) -> Result<IndexScanExec<'a>, String> {
-        const EXTRA_HANDLE_ID: i64 = -1;
-        const EXTRA_PHYSICAL_TABLE_ID: i64 = -3;
+        use tidb_model::column::{EXTRA_HANDLE_ID, EXTRA_PHYS_TBL_ID};
         let ranges = extract_kv_ranges(&self.key_ranges, pb.desc())?;
         let mut field_types = pb
             .columns
@@ -245,7 +244,7 @@ impl<'a> MppExecBuilder<'a> {
         let has_phys_tbl_id = pb
             .columns
             .last()
-            .is_some_and(|column| column.column_id() == EXTRA_PHYSICAL_TABLE_ID);
+            .is_some_and(|column| column.column_id() == EXTRA_PHYS_TBL_ID);
         let mut num_idx_cols = pb.columns.len() - usize::from(has_phys_tbl_id);
         let hdl_status = if !pb.primary_column_ids.is_empty() {
             num_idx_cols = num_idx_cols.saturating_sub(pb.primary_column_ids.len());
@@ -536,8 +535,8 @@ impl<'a> MppExecBuilder<'a> {
         };
         let mut com_key_tp = tidb_datatype::agg_field_type(&[probe_key_tp, build_key_tp]);
         if com_key_tp.code() == tidb_datatype::FieldTypeCode::NewDecimal {
-            com_key_tp.set_flen(tidb_mysql::MaxDecimalWidth as i64);
-            com_key_tp.set_decimal(tidb_mysql::MaxDecimalScale as i64);
+            com_key_tp.set_flen(tidb_mysql::MaxDecimalWidth);
+            com_key_tp.set_decimal(tidb_mysql::MaxDecimalScale);
         }
         // because the field type is immutable, so this kind of appending is safe.
         let field_types = left_types.into_iter().chain(right_types).collect();

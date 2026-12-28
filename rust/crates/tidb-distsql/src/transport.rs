@@ -99,14 +99,14 @@ mod tests {
 
     use super::*;
     use tidb_kv::TransportBinding;
-    use crate::{CancelHandle, KvRequestBuilder, RequestType, GLOBAL_REPLICA_SCOPE};
+    use crate::{CancelHandle, KvRequestBuilder, RequestType};
 
     #[test]
     fn transport_request_starts_unbound_and_rejects_send() {
         let mut builder = KvRequestBuilder::new();
         builder.set_request_type(RequestType::Dag);
         let metadata = builder.build().expect("request metadata");
-        assert_eq!(metadata.read_replica_scope, GLOBAL_REPLICA_SCOPE);
+        assert_eq!(metadata.read_replica_scope, tidb_kv::GLOBAL_REPLICA_SCOPE);
 
         let request = TransportRequest::new(metadata, Arc::new(CancelHandle::default()));
         assert!(!request.is_bound());

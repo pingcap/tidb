@@ -17,81 +17,63 @@
 //! `onTruncateTable` swaps the table under the new identity in one step,
 //! leaving the old rows to the delete range.
 
-use super::add_index::AddIndexSubmission;
+use super::executor_alter::{Executor, ExecutorResult};
+use super::table::job_args;
 use super::*;
+use crate::executor::ExecutorStore;
+use tidb_model::Ident;
 
-/// Go `executor.TruncateTable`: typed arguments through `doDDLJob2`.
-#[allow(clippy::too_many_arguments)]
-pub fn truncate_table_by_name<S: MetaSnapshot>(
-    snapshot: &mut S,
-    schema: &str,
-    table: &str,
-    job_context: &dyn DdlSessionContext,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let (db_id, stored) = locate_table(&catalog, schema, table)?;
-    let stored = stored.read();
-    // A view or a sequence has no rows to truncate and reads as missing.
-    if stored.view.is_some() || stored.is_sequence() {
-        let database = catalog.schema_by_name(schema).expect("located above");
-        return Err(DdlPlanError::from(
-            tidb_infoschema::err_table_not_exists(database.read().name.original(), stored.name.original()),
-        ));
-    }
-    // Go master `checkTableMaterializedViewConstraints`.
-    super::materialized_view::check_table_materialized_view_constraints(&stored, "TRUNCATE TABLE")
-        .map_err(DdlPlanError::from_mysql_error)?;
-    tidb_failpoint::inject_call(
-        "github.com/pingcap/tidb/pkg/ddl/afterCheckTruncateTableMaterializedViewConstraints",
-        &mut stored.id.clone(),
-    );
-    if tidb_ddl_build::ddl_executor::is_system_table_in_next_gen(
-        &schema.go_to_lower(),
-        stored.name.lowercase(),
-    ) {
-        return Err(DdlPlanError::from(
-            tidb_dbterror::ERR_FORBIDDEN_DDL.fast_gen_by_args(&[format!(
-                "Truncate system table '{}.{}'",
-                schema.go_to_lower(),
-                stored.name.lowercase()
-            )
-            .into()]),
-        ));
-    }
-    // Go `TruncateTable` checks under the session's `foreign_key_checks`
-    // alone; only the owner's re-check follows `tidb_enable_foreign_key`.
-    let fk_check = job_context.foreign_key_checks();
-    if let Some(referred) = crate::foreign_key_build::check_table_has_foreign_key_referred(
-        &catalog,
-        schema,
-        table,
-        &[(schema.to_owned(), table.to_owned())],
-        fk_check,
-    ) {
-        return Err(truncate_referenced(&referred));
-    }
-    let old_partition_ids = add_index::partition_ids(&stored);
-    let mut job = table_job(job_context, ActionType::ACTION_TRUNCATE_TABLE, db_id, schema, &stored);
-    job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([(
-        tidb_vardef::tidb_vars::TIDB_SCATTER_REGION.to_owned(),
-        job_context.ddl_reorg_vars().scatter_region.clone().into(),
-    )])));
-    let args = GoShared::new(tidb_model::TruncateTableArgs {
-        fk_check: GoField::new(fk_check),
-        old_partition_ids: GoField::new(GoSharedSlice::from_vec(old_partition_ids)),
-        ..tidb_model::TruncateTableArgs::default()
-    });
-    let mut specs = [tidb_ddl_jobsubmit::JobSpec {
-        job,
-        args: JobArgsValue::TruncateTable(Some(args)),
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.TruncateTable`.
+    pub(crate) fn truncate_table(&mut self, ident: &Ident) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        // Go `TruncateTable` checks under the session's `foreign_key_checks`
+        // alone; only the owner's re-check follows `tidb_enable_foreign_key`.
+        let fk_check = self.context.foreign_key_checks();
+        let (job, old_partition_ids) = {
+            let stored = table.read();
+            // A view or a sequence has no rows to truncate and reads as missing.
+            if stored.view.is_some() || stored.is_sequence() {
+                return Err(tidb_infoschema::err_table_not_exists(
+                    schema.read().name.original(),
+                    stored.name.original(),
+                )
+                .into());
+            }
+            super::materialized_view::check_table_materialized_view_constraints(&stored, "TRUNCATE TABLE")?;
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/afterCheckTruncateTableMaterializedViewConstraints",
+                &mut stored.id.clone(),
+            );
+            check_not_cached(&stored, "Truncate Table")?;
+            let (system_schema, system_table) = (ident.schema.lowercase(), stored.name.lowercase());
+            tidb_ddl_build::ddl_executor::check_system_table_in_next_gen(system_schema, system_table, || {
+                format!("Truncate system table '{system_schema}.{system_table}'")
+            })?;
+            let (schema_name, table_name) = (ident.schema.original(), ident.name.original());
+            if let Some(referred) = crate::foreign_key_build::check_table_has_foreign_key_referred(
+                &*self.info_schema()?,
+                schema_name,
+                table_name,
+                &[(schema_name.to_owned(), table_name.to_owned())],
+                fk_check,
+            ) {
+                return Err(truncate_referenced(&referred).into());
+            }
+            let mut job = self.table_job(ActionType::ACTION_TRUNCATE_TABLE, &schema, &stored);
+            add_scatter_region(&mut job, self.context);
+            (job, add_index::partition_ids(&stored))
+        };
         // `assignGIDsForJobs` draws the new table and partition ids.
-        id_allocated: false,
-    }];
-    tidb_ddl_jobsubmit::prepare_submit_batch(snapshot, &mut specs, start_ts, upgrading)?;
-    let [spec] = specs;
-    Ok(Some(AddIndexSubmission::Job(Box::new(spec), Vec::new())))
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::TruncateTable(Some(GoShared::new(tidb_model::TruncateTableArgs {
+                fk_check: GoField::new(fk_check),
+                old_partition_ids: GoField::new(GoSharedSlice::from_vec(old_partition_ids)),
+                ..tidb_model::TruncateTableArgs::default()
+            }))),
+        )
+    }
 }
 
 /// Go `ErrTruncateIllegalForeignKey` with the child named.
@@ -113,15 +95,9 @@ pub(super) fn on_truncate_table(
     catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = tidb_model::get_truncate_table_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("TRUNCATE TABLE has nil args".to_owned()),
-            )
-        })?;
-    let mut info = checked_job_table(txn, active, false)?.read().clone();
+    let args = job_args(active, tidb_model::get_truncate_table_args)?;
+    txn.set_job_args(&args);
+    let mut info = check_table_exist_and_cancel_non_exist_job(txn, active.job.schema_id, active)?;
     let schema = active.job.schema_name.to_string();
     if info.view.is_some() || info.is_sequence() {
         return Err(cancel_ddl_job(
@@ -212,17 +188,17 @@ pub(super) fn on_truncate_table(
         // old ones and can no longer be accessed.
         new_partition_ids = truncate_table_by_reassign_partition_ids(txn, &info, new_partition_ids)?;
     }
-    // Go `OldPartIDsWithPolicy` / `NewPartIDsWithPolicy`: the schema diff's
-    // placement affects for the partitions with a placement policy.
-    let (mut old_part_ids_with_policy, mut new_part_ids_with_policy) = (Vec::new(), Vec::new());
     if let Some(partition) = info.get_partition_info() {
         let definitions = partition.read().definitions.snapshot();
-        for (old_id, definition) in old_partition_ids.iter().zip(&definitions) {
-            if definition.placement_policy_ref.is_some() {
-                old_part_ids_with_policy.push(*old_id);
-                new_part_ids_with_policy.push(definition.id);
-            }
-        }
+        let (old_ids, new_ids) = old_partition_ids
+            .iter()
+            .zip(&definitions)
+            .filter(|(_, definition)| definition.placement_policy_ref.is_some())
+            .map(|(old_id, definition)| (*old_id, definition.id))
+            .unzip();
+        let args = args.write();
+        args.old_part_ids_with_policy.set(GoSharedSlice::from_vec(old_ids));
+        args.new_part_ids_with_policy.set(GoSharedSlice::from_vec(new_ids));
     }
     // Go `getOldLabelRules` and `updateLabelRules`: the rules named for the
     // table and its partitions re-range over the new ids.
@@ -326,34 +302,17 @@ pub(super) fn on_truncate_table(
         crate::ddl_affinity::create_replacement_affinity_groups_in_pd(txn.keyspace(), &info, &inherit_policy_from, &[])
             .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
     }
-    let (schema_version, diff) = update_schema_version(
-        &txn.meta(),
-        active,
-        SchemaDiff {
-            action_type: ActionType::ACTION_TRUNCATE_TABLE,
-            schema_id: database_id,
-            table_id: new_table_id,
-            old_table_id,
-            // Go `SetSchemaDiffForTruncateTable`: the affects update the
-            // placement rule cache.
-            affected_options: if old_part_ids_with_policy.is_empty() {
-                Default::default()
-            } else {
-                super::partition::build_placement_affects(&old_part_ids_with_policy, &new_part_ids_with_policy).into()
-            },
-            ..SchemaDiff::default()
-        },
+    let mut write = update_schema_version(txn, active, &[])?;
+    async_notify_event(
+        txn,
+        SchemaChangeEvent::truncate_table(info.clone_like_go(), stored.clone_like_go()),
+        &active.job,
+        NO_SUB_JOB,
     )?;
-    if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
-        append_schema_change_mutations(txn, active.job.id, &[(
-                -1,
-                SchemaChangeEvent::truncate_table(info.clone_like_go(), stored.clone_like_go()),
-            )])?;
-    }
     active.job.finish_table_job(
         JobState::DONE,
         SchemaState::PUBLIC,
-        schema_version,
+        write.schema_version,
         Some(GoShared::new(info.clone())),
     );
     // See `truncate_table_by_reassign_partition_ids` for why they might
@@ -366,7 +325,6 @@ pub(super) fn on_truncate_table(
             .set(GoSharedSlice::from_vec(new_partition_ids));
     }
     active.job.fill_finished_args(Some(args));
-    let mut write = versioned_write(active.job.id, Vec::new(), schema_version, diff);
     write.created_id = Some(new_table_id);
     write.placement_bundles = placement_bundles;
     write.label_rules = label_rules.steps;

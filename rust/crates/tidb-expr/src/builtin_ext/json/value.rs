@@ -41,11 +41,7 @@ fn boolean_flagged_int(value: &Datum, field_type: Option<&FieldType>) -> Option<
     if !field_type.is_some_and(|ft| ft.has_flag(FieldTypeFlags::IS_BOOLEAN)) {
         return None;
     }
-    match value {
-        Datum::Int(int) => Some(*int),
-        Datum::UInt(int) => Some(*int as i64),
-        _ => None,
-    }
+    value.int_bits()
 }
 
 /// Whether `value` is a genuine BINARY-charset payload given its source
@@ -230,24 +226,7 @@ pub(crate) fn cast_as_json_typed(
     value: &Datum,
     field_type: Option<&FieldType>,
 ) -> Result<Datum, EvalError> {
-    if value.is_null() {
-        return Ok(Datum::Null);
-    }
-    if let Some(field_type) = field_type {
-        if is_binary_datum(value, Some(field_type)) {
-            let binary = value
-                .to_mysql_json_with_source_type(field_type)
-                .map_err(|_| EvalError::Unsupported("datum JSON conversion"))?;
-            return Ok(Datum::Json(binary));
-        }
-    }
-    // `CAST(<boolean expr> AS JSON)` is `builtinCastIntAsJSONSig.evalJSON`'s
-    // boolean arm: a value from a `booleanFunctions` name becomes JSON
-    // `true`/`false`, exactly as it does as a `JSON_ARRAY`/`JSON_OBJECT` element.
-    if let Some(int) = boolean_flagged_int(value, field_type) {
-        return binary_json_datum(Json::Bool(int != 0));
-    }
-    cast_as_json(value)
+    json_of_typed_source(value, field_type).unwrap_or_else(|| cast_as_json(value))
 }
 
 /// The same cast after Go `DisableParseJSONFlag4Expr` clears the target
@@ -258,24 +237,27 @@ pub(crate) fn cast_as_json_value_typed(
     value: &Datum,
     field_type: Option<&FieldType>,
 ) -> Result<Datum, EvalError> {
+    json_of_typed_source(value, field_type)
+        .or_else(|| typed_cast_json(value))
+        .unwrap_or_else(|| binary_json_datum(json_argument(value, field_type)?))
+}
+
+/// The casts to JSON the source type decides, whether a string is parsed or
+/// not: NULL, a BINARY-charset value, and a boolean expression
+/// (`builtinCastIntAsJSONSig.evalJSON`'s boolean arm).
+fn json_of_typed_source(value: &Datum, field_type: Option<&FieldType>) -> Option<Result<Datum, EvalError>> {
     if value.is_null() {
-        return Ok(Datum::Null);
+        return Some(Ok(Datum::Null));
     }
-    if let Some(field_type) = field_type {
-        if is_binary_datum(value, Some(field_type)) {
-            return value
+    if let Some(field_type) = field_type.filter(|_| is_binary_datum(value, field_type)) {
+        return Some(
+            value
                 .to_mysql_json_with_source_type(field_type)
                 .map(Datum::Json)
-                .map_err(|_| EvalError::Unsupported("datum JSON conversion"));
-        }
+                .map_err(|_| EvalError::Unsupported("datum JSON conversion")),
+        );
     }
-    if let Some(int) = boolean_flagged_int(value, field_type) {
-        return binary_json_datum(Json::Bool(int != 0));
-    }
-    if let Some(typed) = typed_cast_json(value) {
-        return typed;
-    }
-    binary_json_datum(json_argument(value, field_type)?)
+    boolean_flagged_int(value, field_type).map(|int| binary_json_datum(Json::Bool(int != 0)))
 }
 
 /// The SQL-value to JSON-value coercion of a JSON function's VALUE argument:

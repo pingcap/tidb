@@ -28,7 +28,8 @@ use tidb_model::table::{
 use tidb_model::{ColumnInfo, GoShared, TableInfo};
 use tidb_terror::MysqlError;
 
-use crate::table_info_build::{build_table_info_with_field_types, DdlAdmissionError, Refusal};
+use crate::create_table::build_table_info_with_stmt;
+use crate::table_info_build::{DdlAdmissionError, Refusal};
 
 /// Go `blobMaxLength`.
 const BLOB_MAX_LENGTH: i64 = 65535;
@@ -458,16 +459,16 @@ pub fn build_materialized_view_log_table_info(
         splits: Vec::new(),
         ctas: None,
     };
-    let mut info = build_table_info_with_field_types(
+    let mut info = build_table_info_with_stmt(
+        context,
         &create,
-        &field_types,
+        Some(&field_types),
         schema_name,
         schema_charset,
         schema_collate,
-        context,
+        placement_policy_ref,
         enable_check_constraint,
     )?;
-    crate::table_info_build::inherit_database_placement(&mut info, placement_policy_ref);
 
     let log_accumulation_alert_rows = build_mlog_accumulation_alert_rows(stmt.accumulation_alert.as_ref())
         .map_err(DdlAdmissionError::from_mysql_error)?;

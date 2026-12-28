@@ -22,6 +22,7 @@ use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 use tidb_tablecodec::table_key::decode_key_head;
 use tidb_proto::{backup::File, kvrpcpb};
+use tikv_client::request::decode_api_key;
 
 /// Go `rtree.KeyRange`: an origin key range.
 ///
@@ -287,23 +288,6 @@ pub(crate) fn merge_sorted_ranges<'a>(
     result
 }
 
-/// Go `tikv.DecodeKey(key, kvrpcpb.APIVersion_V2)`, narrowed to the split it
-/// performs: an API-V2 key is a four-byte `mode + 3-byte keyspace id` prefix
-/// followed by the inner key. `None` is Go's error return, which
-/// [`needs_merge`] treats as "not a V2 (keyspaced) key".
-fn decode_keyspace_key(key: &[u8]) -> Option<&[u8]> {
-    const KEYSPACE_PREFIX_LEN: usize = 4;
-    const TXN_MODE_PREFIX: u8 = b'x';
-    const RAW_MODE_PREFIX: u8 = b'r';
-    if key.len() < KEYSPACE_PREFIX_LEN {
-        return None;
-    }
-    if key[0] != TXN_MODE_PREFIX && key[0] != RAW_MODE_PREFIX {
-        return None;
-    }
-    Some(&key[KEYSPACE_PREFIX_LEN..])
-}
-
 /// Go `NeedsMerge`: whether two adjacent ranges may be fused.
 pub fn needs_merge(
     left: &RangeStats,
@@ -341,9 +325,10 @@ fn ranges_can_merge(
     }
 
     // Trim the keyspace prefix when the key carries one.
-    let parse_inner_key = |key: &[u8]| {
-        let inner = decode_keyspace_key(key).unwrap_or(key);
-        decode_key_head(inner)
+    let parse_inner_key = |key: &[u8]| match decode_api_key(key, kvrpcpb::ApiVersion::V2) {
+        Ok((_, inner_key)) => decode_key_head(&inner_key),
+        // Not a V2 (keyspaced) key.
+        Err(_) => decode_key_head(key),
     };
 
     matches!(

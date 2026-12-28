@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Go pkg/sessionctx/variable for the TiDB Rust rewrite."
 
 [dependencies]
+tidb-size = { path = "../tidb-size" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-keyspace = { path = "../tidb-keyspace" }
 foldhash.workspace = true

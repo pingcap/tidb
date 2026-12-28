@@ -32,15 +32,12 @@ use tidb_goruntime::GoString;
 use tidb_password_validation::{
     validate_password, GlobalVarAccessor, PasswordUser, PwdError,
 };
+use tidb_vardef::sysvar::{
+    VALIDATE_PASSWORD_CHECK_USER_NAME, VALIDATE_PASSWORD_DICTIONARY, VALIDATE_PASSWORD_ENABLE,
+    VALIDATE_PASSWORD_LENGTH, VALIDATE_PASSWORD_MIXED_CASE_COUNT, VALIDATE_PASSWORD_NUMBER_COUNT,
+    VALIDATE_PASSWORD_POLICY, VALIDATE_PASSWORD_SPECIAL_CHAR_COUNT,
+};
 
-const VALIDATE_PASSWORD_ENABLE: &str = "validate_password.enable";
-const VALIDATE_PASSWORD_POLICY: &str = "validate_password.policy";
-const VALIDATE_PASSWORD_CHECK_USER_NAME: &str = "validate_password.check_user_name";
-const VALIDATE_PASSWORD_LENGTH: &str = "validate_password.length";
-const VALIDATE_PASSWORD_MIXED_CASE_COUNT: &str = "validate_password.mixed_case_count";
-const VALIDATE_PASSWORD_NUMBER_COUNT: &str = "validate_password.number_count";
-const VALIDATE_PASSWORD_SPECIAL_CHAR_COUNT: &str = "validate_password.special_char_count";
-const VALIDATE_PASSWORD_DICTIONARY: &str = "validate_password.dictionary";
 
 /// The `validate_password.*` globals Go's suite sets through
 /// `SET GLOBAL`, keyed exactly as the accessor reads them.

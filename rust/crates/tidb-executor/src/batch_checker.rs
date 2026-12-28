@@ -134,7 +134,7 @@ fn get_keys_need_check_one_row<'t>(
     // Go `PartitionedTable.GetPartitionByRow`.
     let routed = match selected {
         Some(selected) => table.validate_insert_partitions(row, selected, ctx),
-        None => table.record_physical_id(row, ctx),
+        None => table.locate_partition(row, ctx),
     };
     let physical_id = match routed {
         Ok(id) => id,

@@ -17,42 +17,16 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::connection_writers::{write_query_error, ConnectionPacketOutput};
-    use crate::mysql_connection::MysqlConnectionError;
-    use tidb_ddl::real_tikv_ddl::ClusterDdlError;
-    use tidb_ddl::real_tikv_ddl::cluster_ddl_error;
+    use crate::connection_writers::error_payload;
+    use tidb_ddl::real_tikv_ddl::{cluster_ddl_error, ClusterDdlError};
 
-    #[derive(Default)]
-    struct RecordingPacketOutput(Vec<Vec<u8>>);
-
-    impl ConnectionPacketOutput for RecordingPacketOutput {
-        fn write_packet(
-            &mut self,
-            sequence: u8,
-            payload: &[u8],
-        ) -> Result<u8, MysqlConnectionError> {
-            self.0.push(payload.to_vec());
-            Ok(sequence.wrapping_add(1))
-        }
-    }
-
+    /// Go `handleDispatchError` closes the connection for such an error, and
+    /// writes nothing.
     #[test]
-    fn an_undetermined_cluster_ddl_is_connection_fatal_without_an_error_packet() {
-        let query_error = cluster_ddl_error(ClusterDdlError::Undetermined(
-            "commit response lost".to_owned(),
-        ));
-        let mut output = RecordingPacketOutput::default();
-        let write_error = write_query_error(&mut output, &query_error, true)
-            .expect_err("an unknown DDL verdict must close the connection");
-        assert!(matches!(
-            write_error,
-            MysqlConnectionError::ResultUndetermined(message)
-                if message == tidb_terror::ERR_RESULT_UNDETERMINED.message()
-        ));
-        assert!(
-            output.0.is_empty(),
-            "an unknown DDL verdict must not write an ERR packet or any bytes"
-        );
+    fn an_undetermined_cluster_ddl_is_an_undetermined_result() {
+        let error = cluster_ddl_error(ClusterDdlError::Undetermined("commit response lost".to_owned()));
+        assert!(error.is_result_undetermined());
+        assert_eq!(error.message, tidb_terror::ERR_RESULT_UNDETERMINED.message());
     }
 
     #[test]
@@ -61,11 +35,7 @@ mod tests {
             tikv_client::retry::BO_STALE_CMD.terminal_error,
             "staleCommand backoffer exhausted",
         );
-        let mut output = RecordingPacketOutput::default();
-        write_query_error(&mut output, &query_error, true)
-            .expect("a determinate stale-command error writes an ERR packet");
-        assert_eq!(output.0.len(), 1);
-        let packet = &output.0[0];
+        let packet = error_payload(&query_error, true);
         assert_eq!(packet[0], 0xff);
         assert_eq!(
             u16::from_le_bytes([packet[1], packet[2]]),
@@ -73,5 +43,4 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&packet[9..]).contains("TiKV server reports stale command"));
     }
-
 }

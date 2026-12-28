@@ -19,10 +19,14 @@
 //! file. The archive itself is `tidb_domain::plan_replayer`'s
 //! `DumpPlanReplayerInfo`, which the session runs as Go's `sctx`.
 
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_datatype::Datum;
 use tidb_domain::plan_replayer as replayer;
 use std::collections::BTreeSet;
 
+use tidb_domain::plan_replayer::dump_file::{
+    PLAN_REPLAYER_GLOBAL_BINDING_FILE, PLAN_REPLAYER_SCHEMA_META_FILE, PLAN_REPLAYER_SESSION_BINDING_FILE,
+    PLAN_REPLAYER_TIFLASH_REPLICAS_FILE, PLAN_REPLAYER_VARIABLES_FILE,
+};
 use tidb_driver_error::DriverError;
 use tidb_terror::MysqlError;
 
@@ -86,14 +90,6 @@ fn is_plan_replayer_download_url(token: &str) -> bool {
         .is_ok_and(|url| (url.scheme == b"http" || url.scheme == b"https") && !url.host.is_empty())
 }
 
-/// Go `buildPlanReplayer`'s output schema.
-fn item_value_columns() -> Vec<(String, FieldType)> {
-    vec![
-        ("Item".to_owned(), FieldType::new(FieldTypeCode::Varchar)),
-        ("Value".to_owned(), FieldType::new(FieldTypeCode::Varchar)),
-    ]
-}
-
 /// Go `validPlanReplayerDigest`: 1 to 128 hexadecimal characters.
 fn valid_plan_replayer_digest(digest: &str) -> bool {
     (1..=128).contains(&digest.len()) && digest.bytes().all(|c| c.is_ascii_hexdigit())
@@ -148,7 +144,7 @@ pub trait PlanReplayerSession {
 }
 
 /// Go `PlanReplayerExec` and `PlanReplayerLoadExec` over a session.
-pub trait PlanReplayerExec: PlanReplayerSession {
+pub trait PlanReplayerExec: PlanReplayerSession + crate::sessionctx::SessionContext {
     /// Go `PlanReplayerExec.Next`.
     fn plan_replayer_stmt(
         &mut self,
@@ -233,9 +229,9 @@ pub trait PlanReplayerExec: PlanReplayerSession {
                     return Err(DriverError::Mysql(tidb_terror::MysqlError::unknown("plan replayer: sql is empty")));
                 };
                 let token = self.plan_replayer_dump(&mut dump_info, exec_stmts)?;
-                Ok(Some(StmtOutput::Rows {
-                    columns: item_value_columns(),
-                    rows: plan_replayer_dump_result(&token)
+                Ok(Some(self.plan_rows(
+                    tidb_planner::show_schema::plan_replayer_schema(),
+                    plan_replayer_dump_result(&token)
                         .into_iter()
                         .map(|row| {
                             row.map(|text| {
@@ -247,7 +243,7 @@ pub trait PlanReplayerExec: PlanReplayerSession {
                             .to_vec()
                         })
                         .collect(),
-                }))
+                )))
             }
         }
     }
@@ -395,18 +391,8 @@ pub trait PlanReplayerExec: PlanReplayerSession {
     }
 }
 
-impl<T: PlanReplayerSession + ?Sized> PlanReplayerExec for T {}
+impl<T: PlanReplayerSession + crate::sessionctx::SessionContext + ?Sized> PlanReplayerExec for T {}
 
-/// Go `domain.PlanReplayerSchemaMetaFile`.
-const PLAN_REPLAYER_SCHEMA_META_FILE: &str = "schema_meta.txt";
-/// Go `domain.PlanReplayerTiFlashReplicasFile`.
-const PLAN_REPLAYER_TIFLASH_REPLICAS_FILE: &str = "table_tiflash_replica.txt";
-/// Go `domain.PlanReplayerVariablesFile`.
-const PLAN_REPLAYER_VARIABLES_FILE: &str = "variables.toml";
-/// Go `domain.PlanReplayerSessionBindingFile`.
-const PLAN_REPLAYER_SESSION_BINDING_FILE: &str = "session_bindings.sql";
-/// Go `domain.PlanReplayerGlobalBindingFile`.
-const PLAN_REPLAYER_GLOBAL_BINDING_FILE: &str = "global_bindings.sql";
 
 fn unknown(message: impl Into<String>) -> MysqlError {
     MysqlError::unknown(message)
@@ -531,12 +517,12 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
     /// guaranteed; answers the dump's databases.
     fn create_table(&mut self, z: &[(String, Vec<u8>)]) -> Result<BTreeSet<String>, MysqlError> {
         let read = |vars: &tidb_variable::vars::SessionVars, name: &str| vars.get_system(name).unwrap_or_default();
-        let origin_foreign_key_checks = read(self.load_session_vars(), tidb_vardef::FOREIGN_KEY_CHECKS);
+        let origin_foreign_key_checks = read(self.load_session_vars(), tidb_vardef::sysvar::FOREIGN_KEY_CHECKS);
         let origin_placement_mode = read(self.load_session_vars(), tidb_vardef::tidb_vars::TIDB_PLACEMENT_MODE);
         let set = |vars: &mut tidb_variable::vars::SessionVars, name: &str, value: String| {
             let _ = vars.set_system(name, value);
         };
-        set(self.load_session_vars_mut(), tidb_vardef::FOREIGN_KEY_CHECKS, "OFF".to_owned());
+        set(self.load_session_vars_mut(), tidb_vardef::sysvar::FOREIGN_KEY_CHECKS, "OFF".to_owned());
         set(self.load_session_vars_mut(), tidb_vardef::tidb_vars::TIDB_PLACEMENT_MODE, "IGNORE".to_owned());
         let outcome = (|| {
             let mut database_sets = BTreeSet::new();
@@ -561,7 +547,7 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
             }
             Ok(database_sets)
         })();
-        set(self.load_session_vars_mut(), tidb_vardef::FOREIGN_KEY_CHECKS, origin_foreign_key_checks);
+        set(self.load_session_vars_mut(), tidb_vardef::sysvar::FOREIGN_KEY_CHECKS, origin_foreign_key_checks);
         set(self.load_session_vars_mut(), tidb_vardef::tidb_vars::TIDB_PLACEMENT_MODE, origin_placement_mode);
         outcome
     }

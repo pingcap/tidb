@@ -159,7 +159,7 @@ pub(crate) fn eval_builtin_func_over(
     cols: &dyn Columns,
 ) -> Option<Result<Datum, EvalError>> {
     let (registered_name, _) = crate::builtin_registry::function_class(name)?;
-    crate::builtin_registry::verify_args_by_count(name, args.len()).ok()?;
+    crate::builtin_registry::verify_args_wrapper(name, args.len()).ok()?;
     let class = crate::builtin::funcs(name)?;
     let f = match class.get_function(&crate::builtin::ColumnsBuildContext(cols), args) {
         Ok(f) => f,

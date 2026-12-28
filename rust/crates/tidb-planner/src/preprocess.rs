@@ -22,6 +22,12 @@ use std::any::Any;
 use tidb_ast::{Visitable, Visitor};
 use tidb_hack::go_to_lower;
 
+use tidb_mysql::consts::{
+    MaxBitDisplayWidth, MaxDecimalScale, MaxDecimalWidth, MaxDoublePrecisionLength,
+    MaxFieldCharLength, MaxFieldVarCharLength, MaxFloatingTypeScale, MaxFloatingTypeWidth,
+    MaxKeyParts, MaxTypeSetMembers,
+};
+use tidb_parser::auth::{HOST_NAME_MAX_LENGTH, USER_NAME_MAX_LENGTH};
 use tidb_planner_core_base::PlanError;
 
 /// Query-local CTE visibility shared by physical-table admission and PREPARE
@@ -90,6 +96,9 @@ pub trait PreprocessContext {
     /// Go `SessionVars.SQLMode.HasStrictMode()`, which decides whether an
     /// over-long VARCHAR is an error (`hasAutoConvertWarning`).
     fn strict_sql_mode(&self) -> bool;
+    /// Go `SessionVars.SQLMode & mysql.ModeOracle`: a derived table needs no
+    /// alias.
+    fn oracle_sql_mode(&self) -> bool;
     /// Whether `path` names one of the session's local temporary tables
     /// (Go `checkCreateTableGrammar`'s LIKE source).
     fn is_local_temporary_table(&self, path: &[tidb_ast::Name]) -> bool;
@@ -125,6 +134,13 @@ pub trait PreprocessContext {
     ///
     /// The lookup's refusal.
     fn table_by_name(&self, path: &[tidb_ast::Name], verb: &'static str) -> Result<(), PlanError>;
+    /// Go `handleTableName` under `inSequenceFunction`:
+    /// [`Self::table_by_name`], and 1347 for another kind of object.
+    ///
+    /// # Errors
+    ///
+    /// The lookup's refusal.
+    fn sequence_by_name(&self, path: &[tidb_ast::Name], verb: &'static str) -> Result<(), PlanError>;
     /// Go `checkCreateTableGrammar`'s `TableByName` of a LIKE source: its
     /// `TableInfo` (`None` for a view or sequence, which
     /// `CreateTableWithLike` refuses later).
@@ -231,6 +247,8 @@ pub struct PreprocessorReturn {
     /// `SQL_CALC_FOUND_ROWS` has no native count plan and
     /// `tidb_enable_noop_functions` accepted it as a noop.
     pub ignore_calc_found_rows: bool,
+    /// Go `StmtCtx.ForShareLockEnabledByNoop`.
+    pub for_share_lock_enabled_by_noop: bool,
     /// Whether the statement holds a parameter marker.
     pub has_param_marker: bool,
 }
@@ -367,7 +385,7 @@ pub fn table_names_by_verb(stmt: &Stmt) -> Vec<(tidb_ast::NamePath, &'static str
         },
         _ => "SELECT",
     };
-    collect_table_names(inner, verb, true)
+    collect_table_names(inner, verb, true, None)
 }
 
 /// Go `generateNewPlan`'s `preparedMultiDeleteDBKey` and
@@ -444,10 +462,12 @@ fn preprocess_with(
     let mut preprocessor = Preprocessor {
         ctx,
         found_rows: Default::default(),
+        oracle_mode: ctx.oracle_sql_mode(),
         in_prepare,
         stmt_tp: StmtType::Invalid,
         vars_mutable: std::collections::HashSet::new(),
         result: PreprocessorReturn::default(),
+        query_usage: None,
         err: None,
     };
     // A query or a write is only read, where it is.
@@ -458,6 +478,16 @@ fn preprocess_with(
         // By address, so once the nodes are where the walk finds them.
         preprocessor.found_rows = crate::calc_found_rows::FoundRowsPlacement::new(stmt);
         stmt.accept_ref(&mut preprocessor);
+    }
+    if let Some(usage) = preprocessor.query_usage {
+        // Go resolves each table as its walk meets it, so one that does not
+        // resolve ahead of the misused query is the error.
+        if !preprocessor.result.has_as_of {
+            collect_table_names(stmt, "SELECT", true, Some(preprocessor.oracle_mode))
+                .iter()
+                .try_for_each(|(path, verb)| ctx.table_by_name(path, verb))?;
+        }
+        return Err(usage.into());
     }
     match preprocessor.err {
         Some(err) => Err(err),
@@ -471,12 +501,16 @@ struct Preprocessor<'a> {
     /// Go `foundRowsPreprocessor`'s placement, walked with the preprocessor
     /// (`preprocessSQLCalcFoundRows`).
     found_rows: crate::calc_found_rows::FoundRowsPlacement,
+    /// [`PreprocessContext::oracle_sql_mode`].
+    oracle_mode: bool,
     /// Go `preprocessor.flag & inPrepare`.
     in_prepare: bool,
     stmt_tp: StmtType,
     /// Go `varsMutable`.
     vars_mutable: std::collections::HashSet<String>,
     result: PreprocessorReturn,
+    /// The [`query_usage_error`] that stopped the walk.
+    query_usage: Option<tidb_terror::TerrorError>,
     err: Option<PlanError>,
 }
 
@@ -516,13 +550,17 @@ impl Preprocessor<'_> {
                     AlterTableAction::Partition(tidb_ast::AlterPartitionAction::Exchange { table, .. }) => {
                         self.ctx.table_by_name(table, "ALTER")
                     }
-                    _ => Ok(()),
+                    // `skipMaskingPolicyExpr`: a policy may not call one, which
+                    // the policy's own check says.
+                    AlterTableAction::MaskingPolicy(_) => Ok(()),
+                    _ => self.sequence_names(action, "ALTER"),
                 })
             }
             // `stmtType()`: CREATE INDEX is TypeCreate; DROP INDEX and
             // TRUNCATE fall to its default, "SELECT".
             DdlStmt::CreateIndex(create) if !prepare_skips => {
-                self.ctx.table_by_name(&create.table, "CREATE")
+                self.ctx.table_by_name(&create.table, "CREATE")?;
+                self.sequence_names(create.as_ref(), "CREATE")
             }
             DdlStmt::DropIndex(drop) => self.ctx.table_by_name(&drop.table, "SELECT"),
             DdlStmt::TruncateTable(path) => self.ctx.table_by_name(path, "SELECT"),
@@ -540,6 +578,19 @@ impl Preprocessor<'_> {
         }
     }
 
+    /// Go `handleTableName` under `inSequenceFunction`, over the sequences
+    /// that a part of a DDL statement names.
+    fn sequence_names(&self, node: &impl tidb_ast::Visitable, verb: &'static str) -> Result<(), PlanError> {
+        let mut refused = None;
+        tidb_ast::any_expr(node, |expr| {
+            if let Some(path) = expr.sequence_name() {
+                refused = self.ctx.sequence_by_name(path, verb).err();
+            }
+            refused.is_some()
+        });
+        refused.map_or(Ok(()), Err)
+    }
+
     /// Go `checkSelectNoopFuncs` (and `checkGroupBy`'s ASC/DESC) over one
     /// SELECT: a clause TiDB parses but only implements as a no-op is an
     /// error under `tidb_enable_noop_functions = OFF` and a warning under
@@ -548,7 +599,7 @@ impl Preprocessor<'_> {
         use tidb_variable::set_hooks::NoopFuncsMode;
         // Go rewrites a shared lock to the FOR UPDATE path before the check
         // when shared-lock promotion is on.
-        let shared_lock = share_lock(&select.lock) && !self.ctx.shared_lock_promotion();
+        let shared_lock = select.lock.as_ref().is_some_and(tidb_ast::SelectLock::is_share_lock) && !self.ctx.shared_lock_promotion();
         let ordered_group = select.group_by.iter().any(|item| item.desc.is_some());
         let clauses = [
             shared_lock.then_some("LOCK IN SHARE MODE"),
@@ -557,8 +608,12 @@ impl Preprocessor<'_> {
         if clauses == [None, None] {
             return;
         }
+        if self.ctx.preprocessed_at_prepare() {
+            return;
+        }
         let mode = self.ctx.noop_funcs_mode();
-        if mode == NoopFuncsMode::On || self.ctx.preprocessed_at_prepare() {
+        self.result.for_share_lock_enabled_by_noop |= shared_lock && mode != NoopFuncsMode::Off;
+        if mode == NoopFuncsMode::On {
             return;
         }
         for clause in clauses.into_iter().flatten() {
@@ -723,8 +778,10 @@ impl tidb_ast::VisitorRef for Preprocessor<'_> {
             self.enter_insert(insert);
         } else if let Some(table_ref) = node.downcast_ref::<tidb_ast::TableRef>() {
             self.enter_table_ref(table_ref);
+        } else {
+            self.query_usage = query_usage_error(node, self.oracle_mode);
         }
-        self.err.is_some()
+        self.err.is_some() || self.query_usage.is_some()
     }
 
     #[inline(always)]
@@ -737,7 +794,7 @@ impl tidb_ast::VisitorRef for Preprocessor<'_> {
         }
         // Go `Leave`'s `p.checkSchemaReadOnlyInStmt(in)` (bf712cf67f6).
         self.check_schema_read_only_in_stmt(node);
-        self.err.is_none()
+        self.err.is_none() && self.query_usage.is_none()
     }
 }
 
@@ -1254,10 +1311,12 @@ pub fn schema_read_only_checker(stmt: &tidb_ast::Stmt, ctx: &dyn PreprocessConte
     let mut checker = Checker(Preprocessor {
         ctx,
         found_rows: crate::calc_found_rows::FoundRowsPlacement::new(stmt),
+        oracle_mode: ctx.oracle_sql_mode(),
         in_prepare: false,
         stmt_tp: StmtType::Invalid,
         vars_mutable: std::collections::HashSet::new(),
         result: PreprocessorReturn::default(),
+        query_usage: None,
         err: None,
     });
     stmt.accept_ref(&mut checker);
@@ -1358,10 +1417,7 @@ fn update_assignment_targets_table(info: &tidb_model::TableInfo, column: &str) -
     if column == "_tidb_rowid" {
         return !info.pk_is_handle && !info.is_common_handle;
     }
-    info.columns.iter_deref().any(|candidate| {
-        let candidate = candidate.read();
-        candidate.state == tidb_model::SchemaState::PUBLIC && candidate.name.lowercase() == column
-    })
+    info.find_public_column_by_name(column).is_some()
 }
 
 /// The name a statement table is visible under: its alias, else its name.
@@ -1730,24 +1786,33 @@ fn in_create_or_drop_table(stmt: &Stmt) -> bool {
 /// not exist ([`in_create_or_drop_table`]).
 #[must_use]
 pub fn resolve_ctx_table_names(stmt: &Stmt) -> Vec<tidb_ast::NamePath> {
-    collect_table_names(stmt, "SELECT", false).into_iter().map(|(path, _)| path).collect()
+    collect_table_names(stmt, "SELECT", false, None).into_iter().map(|(path, _)| path).collect()
 }
 
 /// The walk of [`resolve_ctx_table_names`] and [`table_names_by_verb`]:
-/// `verb` stands until a nested statement replaces it.
+/// `verb` stands until a nested statement replaces it. With
+/// `until_misused_query` (its value is the ORACLE mode), the walk ends at the
+/// first [`query_usage_error`].
 fn collect_table_names(
     stmt: &Stmt,
     verb: &'static str,
     sequences: bool,
+    until_misused_query: Option<bool>,
 ) -> Vec<(tidb_ast::NamePath, &'static str)> {
     struct Names {
         scope: CteScope,
         verb: &'static str,
         sequences: bool,
+        until_misused_query: Option<bool>,
+        ended: bool,
         names: Vec<(tidb_ast::NamePath, &'static str)>,
     }
     impl Visitor for Names {
         fn enter(&mut self, node: &mut dyn Any) -> bool {
+            if self.until_misused_query.is_some_and(|oracle| query_usage_error(node, oracle).is_some()) {
+                self.ended = true;
+                return true;
+            }
             self.scope.enter(node);
             if node.is::<tidb_ast::SelectStmt>() {
                 self.verb = "SELECT";
@@ -1774,11 +1839,21 @@ fn collect_table_names(
         }
 
         fn leave(&mut self, node: &mut dyn Any) -> bool {
+            if self.ended {
+                return false;
+            }
             self.scope.leave(node);
             true
         }
     }
-    let mut collector = Names { scope: CteScope::default(), verb, sequences, names: Vec::new() };
+    let mut collector = Names {
+        scope: CteScope::default(),
+        verb,
+        sequences,
+        until_misused_query,
+        ended: false,
+        names: Vec::new(),
+    };
     if !in_create_or_drop_table(stmt) {
         stmt.clone().accept(&mut collector);
     }
@@ -1856,30 +1931,6 @@ use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
 use tidb_terror::MysqlError;
 
-/// `mysql.MaxKeyParts`.
-const MAX_KEY_PARTS: usize = 16;
-/// `mysql.MaxFieldCharLength`.
-const MAX_FIELD_CHAR_LENGTH: i64 = 255;
-/// `mysql.MaxFieldVarCharLength`.
-const MAX_FIELD_VARCHAR_LENGTH: i64 = 65535;
-/// `mysql.MaxDoublePrecisionLength`.
-const MAX_DOUBLE_PRECISION_LENGTH: i64 = 53;
-/// `mysql.MaxFloatingTypeScale`.
-const MAX_FLOATING_TYPE_SCALE: i64 = 30;
-/// `mysql.MaxFloatingTypeWidth`.
-const MAX_FLOATING_TYPE_WIDTH: i64 = 255;
-/// `mysql.MaxDecimalScale`.
-const MAX_DECIMAL_SCALE: i64 = 30;
-/// `mysql.MaxDecimalWidth`.
-const MAX_DECIMAL_WIDTH: i64 = 65;
-/// `mysql.MaxBitDisplayWidth`.
-const MAX_BIT_DISPLAY_WIDTH: i64 = 64;
-/// `mysql.MaxTypeSetMembers`.
-const MAX_TYPE_SET_MEMBERS: usize = 64;
-/// `auth.UserNameMaxLength`.
-const USER_NAME_MAX_LENGTH: usize = 32;
-/// `auth.HostNameMaxLength`.
-const HOST_NAME_MAX_LENGTH: usize = 255;
 
 /// Go's preprocessor grammar checks over one DDL statement. `strict` is the
 /// session's strict SQL mode, which decides whether an over-long VARCHAR is
@@ -2336,10 +2387,10 @@ fn check_index_info(name: &str, parts: &[IndexPart]) -> Result<(), MysqlError> {
             &tidb_dbterror::ERR_WRONG_NAME_FOR_INDEX.gen_with_stack_by_args(&[name.into()]),
         ));
     }
-    if parts.len() > MAX_KEY_PARTS {
+    if parts.len() > MaxKeyParts {
         return Err(MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_TOO_MANY_KEY_PARTS
-                .gen_with_stack_by_args(&[MAX_KEY_PARTS.into()]),
+                .gen_with_stack_by_args(&[MaxKeyParts.into()]),
         ));
     }
     for part in parts {
@@ -2453,9 +2504,9 @@ impl ColumnCheckError {
             ),
             Self::TooBigFieldLength => {
                 let maximum = if is_varchar(column) {
-                    MAX_FIELD_VARCHAR_LENGTH
+                    MaxFieldVarCharLength
                 } else {
-                    MAX_FIELD_CHAR_LENGTH
+                    MaxFieldCharLength
                 };
                 coded(
                     &tidb_datatype::types_errors::ERR_TOO_BIG_FIELD_LENGTH,
@@ -2493,7 +2544,7 @@ impl ColumnCheckError {
             Self::TooBigPrecision { precision } => coded(
                 &tidb_datatype::types_errors::ERR_TOO_BIG_PRECISION,
                 format!(
-                    "Too-big precision {precision} specified for '{name}'. Maximum is {MAX_DECIMAL_WIDTH}."
+                    "Too-big precision {precision} specified for '{name}'. Maximum is {MaxDecimalWidth}."
                 ),
             ),
             Self::InvalidFieldSize => coded(
@@ -2545,7 +2596,7 @@ fn check_column(column: &ColumnDef) -> Result<(), ColumnCheckError> {
     }
     match code {
         FieldTypeCode::String => {
-            if flen.is_some_and(|flen| flen > MAX_FIELD_CHAR_LENGTH) {
+            if flen.is_some_and(|flen| flen > MaxFieldCharLength) {
                 return Err(ColumnCheckError::TooBigFieldLength);
             }
         }
@@ -2560,26 +2611,26 @@ fn check_column(column: &ColumnDef) -> Result<(), ColumnCheckError> {
                     .charset
                     .as_deref()
                     .is_some_and(|charset| charset.eq_ignore_ascii_case("binary"));
-            if binary && flen.is_some_and(|flen| flen > MAX_FIELD_VARCHAR_LENGTH) {
+            if binary && flen.is_some_and(|flen| flen > MaxFieldVarCharLength) {
                 return Err(ColumnCheckError::TooBigFieldLength);
             }
         }
         FieldTypeCode::Float | FieldTypeCode::Double => match (flen, numeric(1)) {
             (Some(flen), None) => {
-                if code == FieldTypeCode::Float && flen > MAX_DOUBLE_PRECISION_LENGTH {
+                if code == FieldTypeCode::Float && flen > MaxDoublePrecisionLength {
                     return Err(ColumnCheckError::WrongFieldSpec);
                 }
             }
             (Some(flen), Some(decimal)) => {
-                if decimal > MAX_FLOATING_TYPE_SCALE {
+                if decimal > MaxFloatingTypeScale {
                     return Err(ColumnCheckError::TooBigScale {
                         scale: decimal,
-                        maximum: MAX_FLOATING_TYPE_SCALE,
+                        maximum: MaxFloatingTypeScale,
                     });
                 }
-                if flen > MAX_FLOATING_TYPE_WIDTH || flen == 0 {
+                if flen > MaxFloatingTypeWidth || flen == 0 {
                     return Err(ColumnCheckError::TooBigDisplayWidth {
-                        maximum: MAX_FLOATING_TYPE_WIDTH,
+                        maximum: MaxFloatingTypeWidth,
                     });
                 }
                 if flen < decimal {
@@ -2589,7 +2640,7 @@ fn check_column(column: &ColumnDef) -> Result<(), ColumnCheckError> {
             _ => {}
         },
         FieldTypeCode::Set => {
-            if args.len() > MAX_TYPE_SET_MEMBERS {
+            if args.len() > MaxTypeSetMembers {
                 return Err(ColumnCheckError::TooBigSet);
             }
             for argument in args {
@@ -2602,13 +2653,13 @@ fn check_column(column: &ColumnDef) -> Result<(), ColumnCheckError> {
         }
         FieldTypeCode::NewDecimal => {
             let decimal = numeric(1);
-            if let Some(decimal) = decimal.filter(|decimal| *decimal > MAX_DECIMAL_SCALE) {
+            if let Some(decimal) = decimal.filter(|decimal| *decimal > MaxDecimalScale) {
                 return Err(ColumnCheckError::TooBigScale {
                     scale: decimal,
-                    maximum: MAX_DECIMAL_SCALE,
+                    maximum: MaxDecimalScale,
                 });
             }
-            if let Some(flen) = flen.filter(|flen| *flen > MAX_DECIMAL_WIDTH) {
+            if let Some(flen) = flen.filter(|flen| *flen > MaxDecimalWidth) {
                 return Err(ColumnCheckError::TooBigPrecision { precision: flen });
             }
             if let (Some(flen), Some(decimal)) = (flen, decimal) {
@@ -2622,9 +2673,9 @@ fn check_column(column: &ColumnDef) -> Result<(), ColumnCheckError> {
                 if flen <= 0 {
                     return Err(ColumnCheckError::InvalidFieldSize);
                 }
-                if flen > MAX_BIT_DISPLAY_WIDTH {
+                if flen > MaxBitDisplayWidth {
                     return Err(ColumnCheckError::TooBigDisplayWidth {
-                        maximum: MAX_BIT_DISPLAY_WIDTH,
+                        maximum: MaxBitDisplayWidth,
                     });
                 }
             }
@@ -2794,19 +2845,6 @@ fn function_not_exists(schema: &str, name: &str) -> PlanError {
     )))
 }
 
-/// Whether a locking clause is a gated shared one: Go checks `FOR SHARE` and
-/// `FOR SHARE NOWAIT` only. `FOR UPDATE` is a real lock and never gated.
-fn share_lock(lock: &Option<tidb_ast::SelectLock>) -> bool {
-    matches!(
-        lock,
-        Some(tidb_ast::SelectLock {
-            kind: tidb_ast::LockKind::Share,
-            wait: tidb_ast::LockWait::Default | tidb_ast::LockWait::NoWait,
-            ..
-        })
-    )
-}
-
 #[cfg(test)]
 mod ddl_grammar_tests {
     use super::*;
@@ -2859,6 +2897,9 @@ mod preprocessor_tests {
         fn strict_sql_mode(&self) -> bool {
             true
         }
+        fn oracle_sql_mode(&self) -> bool {
+            false
+        }
         fn is_local_temporary_table(&self, _path: &[tidb_ast::Name]) -> bool {
             false
         }
@@ -2878,6 +2919,9 @@ mod preprocessor_tests {
             false
         }
         fn table_by_name(&self, _path: &[tidb_ast::Name], _verb: &'static str) -> Result<(), PlanError> {
+            Ok(())
+        }
+        fn sequence_by_name(&self, _path: &[tidb_ast::Name], _verb: &'static str) -> Result<(), PlanError> {
             Ok(())
         }
         fn like_source_info(
@@ -3002,87 +3046,59 @@ mod preprocessor_tests {
 /// `select 1 from (select a from t0 limit 1 union all select a from t0 limit 1) tmp`,
 /// which Go rejects with 1221.
 pub fn validate_query_usage(
-    query: &tidb_ast::QueryStmt,
+    query: &impl tidb_ast::Visitable,
     ctx: &tidb_sessionctx::StmtContext,
 ) -> Result<(), tidb_driver_error::DriverError> {
-    struct SetOprUsage {
-        error: Option<tidb_driver_error::DriverError>,
+    struct QueryUsage {
+        error: Option<tidb_terror::TerrorError>,
         oracle_mode: bool,
     }
 
-    impl tidb_ast::VisitorRef for SetOprUsage {
-        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-            if self.error.is_some() {
-                return true;
-            }
-            if let Some(tidb_ast::JoinNode::Derived { alias, .. }) =
-                node.downcast_ref::<tidb_ast::JoinNode>()
-            {
-                if !self.oracle_mode && alias.as_ref().is_none_or(|alias| alias.is_empty()) {
-                    self.error = Some(tidb_driver_error::DriverError::from(
-                        tidb_dbterror::ERR_DERIVED_MUST_HAVE_ALIAS.gen_with_stack_by_args(&[]),
-                    ));
-                    return true;
-                }
-            }
-            if let Some(set_opr) = node.downcast_ref::<tidb_ast::SetOprStmt>() {
-                if let Err(error) = check_set_opr_select_list(set_opr) {
-                    self.error = Some(error);
-                    return true;
-                }
-            }
-            false
+    impl tidb_ast::VisitorRef for QueryUsage {
+        fn enter(&mut self, node: &dyn Any) -> bool {
+            self.error = query_usage_error(node, self.oracle_mode);
+            self.error.is_some()
         }
 
-        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
+        fn leave(&mut self, _node: &dyn Any) -> bool {
             self.error.is_none()
         }
     }
 
-    let mut visitor = SetOprUsage {
+    let mut visitor = QueryUsage {
         error: None,
         oracle_mode: ctx.ddl_sql_mode() & tidb_mysql::ModeOracle.0 != 0,
     };
     tidb_ast::Visitable::accept_ref(query, &mut visitor);
-    match visitor.error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    visitor.error.map_or(Ok(()), |error| Err(error.into()))
 }
 
-/// Go `preprocessor.checkSetOprSelectList`: every nested set-operation list is
-/// checked, and every plain term except that list's last one must put its own
-/// `ORDER BY`/`LIMIT` inside parentheses. `INTO` is incompatible with UNION
-/// even when that term is parenthesized.
-pub fn check_set_opr_select_list(
-    stmt: &tidb_ast::SetOprStmt,
-) -> Result<(), tidb_driver_error::DriverError> {
-    for (index, term) in stmt.terms.iter().enumerate() {
+/// Go `preprocessor.Enter`'s `*ast.TableSource` and `*ast.SetOprSelectList`
+/// arms: a derived table without its alias, or a set operation whose terms
+/// carry what only the whole may.
+#[inline(always)]
+fn query_usage_error(node: &dyn Any, oracle_mode: bool) -> Option<tidb_terror::TerrorError> {
+    if let Some(tidb_ast::JoinNode::Derived { alias, .. }) = node.downcast_ref::<tidb_ast::JoinNode>() {
+        return (!oracle_mode && alias.as_ref().is_none_or(|alias| alias.is_empty()))
+            .then(|| tidb_dbterror::ERR_DERIVED_MUST_HAVE_ALIAS.gen_with_stack_by_args(&[]));
+    }
+    check_set_opr_select_list(node.downcast_ref::<tidb_ast::SetOprStmt>()?).err()
+}
+
+/// Go `preprocessor.checkSetOprSelectList`: every term but the last must put
+/// its own `ORDER BY`/`LIMIT` inside parentheses. `INTO` is incompatible with
+/// UNION even when that term is parenthesized. A set operation that is the
+/// last term is checked when the walk reaches it.
+fn check_set_opr_select_list(stmt: &tidb_ast::SetOprStmt) -> Result<(), tidb_terror::TerrorError> {
+    let wrong_usage =
+        |clause: &str| Err(tidb_plannererrors::ERR_WRONG_USAGE.gen_with_stack_by_args(&["UNION".into(), clause.into()]));
+    for term in stmt.terms.split_last().map_or(&[][..], |(_, terms)| terms) {
         match &term.body {
             tidb_ast::SetOprTermBody::Nested(nested) => check_set_opr_select_list(nested)?,
-            tidb_ast::SetOprTermBody::Select(select) if index + 1 < stmt.terms.len() => {
-                if select.into_outfile.is_some() {
-                    return Err(tidb_driver_error::DriverError::from(
-                        tidb_plannererrors::ERR_WRONG_USAGE
-                            .gen_with_stack_by_args(&["UNION".into(), ("INTO").into()]),
-                    ));
-                }
-                if term.in_braces {
-                    continue;
-                }
-                if select.limit.is_some() {
-                    return Err(tidb_driver_error::DriverError::from(
-                        tidb_plannererrors::ERR_WRONG_USAGE
-                            .gen_with_stack_by_args(&["UNION".into(), ("LIMIT").into()]),
-                    ));
-                }
-                if !select.order_by.is_empty() {
-                    return Err(tidb_driver_error::DriverError::from(
-                        tidb_plannererrors::ERR_WRONG_USAGE
-                            .gen_with_stack_by_args(&["UNION".into(), ("ORDER BY").into()]),
-                    ));
-                }
-            }
+            tidb_ast::SetOprTermBody::Select(select) if select.into_outfile.is_some() => return wrong_usage("INTO"),
+            tidb_ast::SetOprTermBody::Select(_) if term.in_braces => {}
+            tidb_ast::SetOprTermBody::Select(select) if select.limit.is_some() => return wrong_usage("LIMIT"),
+            tidb_ast::SetOprTermBody::Select(select) if !select.order_by.is_empty() => return wrong_usage("ORDER BY"),
             tidb_ast::SetOprTermBody::Select(_) => {}
         }
     }

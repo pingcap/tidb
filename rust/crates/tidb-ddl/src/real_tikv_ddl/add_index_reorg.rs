@@ -26,9 +26,10 @@ use tidb_kv::transaction::BufferMutation;
 use super::*;
 use tidb_infoschema::cluster_catalog::PagedMetaSnapshot;
 use crate::cluster_ddl::add_index::{
-    AddIndexReorg, ReorgHandle, ReorgOutcome, ReorgResult, ReorgStageRequest, COLUMN_ELEMENT_KEY,
-    INDEX_ELEMENT_KEY, TEMP_INDEX_PREFIX,
+    AddIndexReorg, ReorgHandle, ReorgOutcome, ReorgResult, ReorgStageRequest,
 };
+use tidb_meta::element::{COLUMN_ELEMENT_KEY, INDEX_ELEMENT_KEY};
+use tidb_tablecodec::table_key::TEMP_INDEX_PREFIX;
 use super::backfilling::{hex_field, write_physical_table_record, BackfillExecutor, BatchStep, TableRecordOutcome};
 
 #[path = "backfilling_ingest.rs"]
@@ -272,9 +273,8 @@ pub(super) struct NewTxnOptions {
     pub(super) start_ts: Option<u64>,
     /// Go `kv.TxnSource`.
     pub(super) txn_source: u64,
-    /// Whether a commit write conflict retries the whole transaction;
-    /// otherwise it is the caller's (`ClusterDdlError::ConcurrentSchemaChange`,
-    /// Go `kv.IsTxnRetryableError`).
+    /// Whether a retryable error (Go `kv.IsTxnRetryableError`) runs the whole
+    /// transaction again; otherwise it is the caller's.
     pub(super) retryable: bool,
     /// Go `kv.Priority` and `SetDiskFullOpt`.
     pub(super) level: tidb_kv::TxnWriteLevel,
@@ -304,7 +304,8 @@ impl NewTxnOptions {
     }
 }
 
-/// Go `kv.RunInNewTxn(ctx, store, retryable, f)`.
+/// [`tidb_kv::run_in_new_txn`] over the owner's store: `work` reads through the
+/// attempt's snapshot, stages into its buffer and names extra mutations.
 pub(super) fn run_in_new_txn<S, T>(
     opener: &Arc<TikvStorage<S>>,
     txn: &NewTxnOptions,
@@ -318,75 +319,105 @@ pub(super) fn run_in_new_txn<S, T>(
 where
     S: StoreClient,
 {
-    let registry = tidb_kv::GLOBAL_INNER_TXN_START_TS.of(opener.keyspace_id());
-    let mut attempts = tidb_kv::InnerTxnAttempts::new(&registry);
-    let mut attempt: u32 = 0;
-    loop {
-        let mut options = tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions::from(
-            tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-        )
-        .with_request_source(txn.source.clone())
-        .with_write_level(txn.level);
+    let context = tidb_kv::RunInNewTxnContext { request_source: Some(txn.source.clone()) };
+    let mut answer = None;
+    tidb_kv::run_in_new_txn(&context, &mut ReorgTxnStorage { opener, options: txn }, txn.retryable, |attempt| {
+        let slot = Arc::new(SwappableSnapshot::new());
+        slot.bind(attempt.snapshot()?);
+        let mut meta = SnapshotMetaSnapshot::new(attempt.snapshot()?);
+        let (value, mutations) = work(&mut meta, slot, &attempt.buffer, attempt.start_ts)?;
+        attempt.mutations = mutations;
+        answer = Some(value);
+        Ok(())
+    })?;
+    Ok(answer.expect("a committed attempt has its answer"))
+}
+
+/// Go's `kv.Storage` of a reorganization's transactions.
+struct ReorgTxnStorage<'a, S: StoreClient> {
+    opener: &'a Arc<TikvStorage<S>>,
+    options: &'a NewTxnOptions,
+}
+
+/// One attempt of [`run_in_new_txn`].
+struct ReorgTxn<S: StoreClient> {
+    /// `None` once the attempt ended.
+    transaction: Option<SessionTransaction<S>>,
+    start_ts: u64,
+    buffer: MutationBuffer,
+    mutations: Vec<BufferMutation>,
+}
+
+impl<S: StoreClient> ReorgTxn<S> {
+    fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, ClusterDdlError> {
+        let transaction = self.transaction.as_ref().expect("the attempt is running");
+        transaction.snapshot().map_err(ClusterDdlError::backfill_storage)
+    }
+}
+
+impl<S: StoreClient> tidb_kv::NewTxnStorage for ReorgTxnStorage<'_, S> {
+    type Transaction = ReorgTxn<S>;
+    type Error = ClusterDdlError;
+
+    fn keyspace_id(&self) -> u32 {
+        self.opener.keyspace_id()
+    }
+
+    fn begin(&mut self) -> Result<ReorgTxn<S>, ClusterDdlError> {
+        use tidb_store_driver_txn::session_commit_protocol::{bootstrap_commit_protocol, SessionTransactionOptions};
+        let mut options = SessionTransactionOptions::from(bootstrap_commit_protocol())
+            .with_request_source(self.options.source.clone())
+            .with_write_level(self.options.level);
         // Go `updateTxnEntrySizeLimitIfNeeded`: the GLOBAL limit, not the
         // session's, bounds a backfill transaction's entries.
-        let options_entry_limit = tidb_vardef::TXN_ENTRY_SIZE_LIMIT.load(std::sync::atomic::Ordering::SeqCst);
-        options.entry_size_limit = options_entry_limit;
-        let mut transaction = match txn.start_ts {
-            Some(start_ts) => SessionTransaction::begin_at(Arc::clone(opener), start_ts, options)?,
-            None => SessionTransaction::begin(Arc::clone(opener), options)?,
+        options.entry_size_limit = tidb_vardef::TXN_ENTRY_SIZE_LIMIT.load(Ordering::SeqCst);
+        let mut transaction = match self.options.start_ts {
+            Some(start_ts) => SessionTransaction::begin_at(Arc::clone(self.opener), start_ts, options)?,
+            None => SessionTransaction::begin(Arc::clone(self.opener), options)?,
         };
-        transaction.set_txn_source(txn.txn_source);
-        let start_ts = transaction.start_ts();
-        attempts.began(start_ts);
-        // The batch writes into the transaction's MemDB, which took Go
-        // `updateTxnEntrySizeLimitIfNeeded`'s limit from the options above.
+        transaction.set_txn_source(self.options.txn_source);
         let buffer = MutationBuffer::new();
         transaction.bind_mutation_buffer(&buffer);
-        let staged = (|| {
-            let slot = Arc::new(SwappableSnapshot::new());
-            slot
-                .bind(
-                    transaction
-                        .snapshot()
-                        .map_err(|error| ClusterDdlError::backfill_storage(error))?,
-                );
-            let handle: Arc<dyn ClusterSnapshot> = slot;
-            let mut meta = SnapshotMetaSnapshot::new(
-                transaction
-                    .snapshot()
-                    .map_err(|error| ClusterDdlError::backfill_storage(error))?,
-            );
-            work(&mut meta, handle, &buffer, start_ts)
-        })();
-        let (value, mutations) = match staged {
-            Ok(staged) => staged,
-            Err(error) => {
-                let _ = transaction.rollback();
-                return Err(error);
-            }
-        };
-        if buffer.is_empty() && mutations.is_empty() {
-            transaction
-                .rollback()
-                .map_err(ClusterDdlError::NotCommitted)?;
-            return Ok(value);
+        Ok(ReorgTxn {
+            start_ts: transaction.start_ts(),
+            transaction: Some(transaction),
+            buffer,
+            mutations: Vec::new(),
+        })
+    }
+}
+
+impl<S: StoreClient> tidb_kv::TxnResourceGroup for ReorgTxn<S> {
+    fn set_resource_group_name(&mut self, _name: &str) {}
+}
+
+impl<S: StoreClient> tidb_kv::NewTxnTransaction for ReorgTxn<S> {
+    type Error = ClusterDdlError;
+
+    fn start_ts(&self) -> u64 {
+        self.start_ts
+    }
+
+    /// The request source, the only option `RunInNewTxn` sets, is among those
+    /// the transaction began with.
+    fn set_option(&mut self, _option: tidb_kv::OptionKey, _value: tidb_kv::TxnOptionValue) {}
+
+    fn rollback(&mut self) -> Result<(), ClusterDdlError> {
+        match self.transaction.take() {
+            Some(transaction) => transaction.rollback().map_err(ClusterDdlError::NotCommitted),
+            None => Ok(()),
         }
-        match transaction.commit_with(&buffer, mutations) {
-            Ok(_) => return Ok(value),
-            Err(error) => {
-                let cause = classify_session_ddl_commit_error(0, error);
-                if txn.retryable
-                    && matches!(cause, ClusterDdlError::ConcurrentSchemaChange { .. })
-                    && attempt + 1 < tidb_kv::MAX_RETRY_COUNT
-                {
-                    attempts.retried(start_ts, &cause);
-                    tidb_kv::back_off(attempt);
-                    attempt += 1;
-                    continue;
-                }
-                return Err(cause);
-            }
+    }
+
+    fn commit(&mut self) -> Result<(), ClusterDdlError> {
+        if self.buffer.is_empty() && self.mutations.is_empty() {
+            return self.rollback();
         }
+        let transaction = self.transaction.take().expect("the attempt is running");
+        transaction
+            .commit_with(&self.buffer, std::mem::take(&mut self.mutations))
+            .map(|_| ())
+            .map_err(|error| classify_session_ddl_commit_error(0, error))
     }
 }
 
@@ -500,7 +531,15 @@ where
     let mut initialized = None;
     // Go `getReorgInfo` / `getReorgInfoFromPartitions`: `delayForAsyncCommit`
     // before the reorganization's version, which is this transaction's
-    // start timestamp.
+    // start timestamp. The empty table of `checkIfTableReorgWorkCanSkip` is
+    // looked for at that version too, so Go's second probe after its own
+    // delay has nothing to add.
+    if !reorg.merging && is_index_reorg(reorg) && !tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/beforeDelayForAsyncCommitInSkipCheck",
+            &mut (),
+        );
+    }
     crate::delay_for_async_commit();
     let result = run_in_new_txn(opener, &NewTxnOptions::of_job(reorg, opener.keyspace_id()), |meta, snapshot, buffer, start_ts| {
         let handle = if reorg.merging {
@@ -1626,14 +1665,14 @@ where
         };
         // Go `handleBackfillTask` (455bee4611b): an index backfill's rows are
         // the ones it scanned, so a partial index whose predicate excludes
-        // rows still reports them; a partition reorganization builds one
-        // element at a time.
+        // rows still reports them: one record per index, except that a
+        // partition reorganization builds one element at a time.
         let row_count = if !index_backfill {
             batch.added
         } else if reorg.partition_phase.is_some() {
-            batch.scanned * reorg.index_ids.len() as u64
-        } else {
             batch.scanned
+        } else {
+            batch.scanned / reorg.index_ids.len() as u64
         };
         let mut mutations = Vec::with_capacity(batch.locks.len());
         for key in &batch.locks {
@@ -1774,6 +1813,46 @@ fn update_reorg_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `RunInNewTxn`: an error of the work is retried when it is a
+    /// retryable transaction error, as one of the commit is, and any other is
+    /// the caller's.
+    #[test]
+    fn a_reorg_transaction_is_retried_as_go_run_in_new_txn() {
+        const MOCK_COMMIT_ERROR: &str = "github.com/pingcap/tidb/pkg/kv/mockCommitErrorInNewTxn";
+        let (_pd, opener) = crate::embedded_store::in_process_write_stack().unwrap();
+        let opener = Arc::new(opener);
+        let run = |retryable: bool, fail: &dyn Fn(u32) -> Result<(), ClusterDdlError>| {
+            let options = NewTxnOptions { retryable, ..NewTxnOptions::new(crate::job_ctx::internal_ddl_source()) };
+            let mut attempts = 0;
+            let answer = run_in_new_txn(&opener, &options, |_, _, buffer, _| {
+                attempts += 1;
+                fail(attempts)?;
+                buffer.set(tidb_kv::Key::from_bytes(b"t_reorg".to_vec()), b"v".to_vec()).unwrap();
+                Ok((attempts, Vec::new()))
+            });
+            (answer.map_err(|error| error.to_string()), attempts)
+        };
+        let conflict = |attempt: u32| match attempt {
+            1 => Err(ClusterDdlError::Backfill(DdlPlanError::Source(tidb_kv::kv_errors::ERR_WRITE_CONFLICT.clone()))),
+            _ => Ok(()),
+        };
+        assert_eq!(run(true, &conflict), (Ok(2), 2));
+        let (answer, attempts) = run(false, &conflict);
+        assert!(answer.is_err());
+        assert_eq!(attempts, 1);
+        let (answer, attempts) = run(true, &|_| Err(ClusterDdlError::backfill_message("not a transaction's")));
+        assert!(answer.unwrap_err().contains("not a transaction's"));
+        assert_eq!(attempts, 1);
+
+        let retry_once = tidb_failpoint::enable_for_test(MOCK_COMMIT_ERROR, r#"return("retry_once")"#);
+        assert_eq!(run(true, &|_| Ok(())), (Ok(2), 2));
+        drop(retry_once);
+        let _no_retry = tidb_failpoint::enable_for_test(MOCK_COMMIT_ERROR, r#"return("no_retry")"#);
+        let (answer, attempts) = run(true, &|_| Ok(()));
+        assert!(answer.unwrap_err().contains("mock commit error"));
+        assert_eq!(attempts, 1);
+    }
 
     /// Go `runOneJobStep`'s checker cancels the step's context for a job
     /// that is cancelling, cancelled, pausing or paused, keeps polling a

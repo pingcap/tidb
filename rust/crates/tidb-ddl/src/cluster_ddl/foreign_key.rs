@@ -20,114 +20,77 @@
 //! and publishes it; rows that break it roll the job back through
 //! `dropForeignKey`.
 
-use super::add_index::{
-    action_step, update_version_and_table_info, AddIndexReorg, AddIndexSubmission, ReorgOutcome,
-    ReorgStageRequest,
-};
+use super::add_index::{action_step, AddIndexReorg, ReorgOutcome, ReorgStageRequest};
+use super::table::{finish_table_job, job_args, update_version_and_table_info};
+use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
+use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
+use crate::executor::ExecutorStore;
+use tidb_model::Ident;
 
-/// Go `AlterTable`: an anonymous key is named `fk_{MaxForeignKeyID+n}`, `n`
-/// counting the anonymous keys of the statement from one.
-pub(super) fn foreign_key_name(
-    definition: &tidb_ast::ForeignKeyConstraintDefinition,
-    stored: &TableInfo,
-    anonymous_before: i64,
-) -> String {
-    match definition.name.as_deref() {
-        Some(name) if !name.is_empty() => name.to_owned(),
-        _ => format!("fk_{}", stored.max_foreign_key_id + anonymous_before + 1),
-    }
-}
-
-/// The jobs of Go `executor.CreateForeignKey`: the `createIndex` job when no
-/// index covers the key's columns, then the key's own.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_add_foreign_key_jobs<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &str,
-    table: &str,
-    name: &str,
-    definition: &tidb_ast::ForeignKeyConstraintDefinition,
-    context: &DdlStatementContext,
-    job_context: &dyn DdlSessionContext,
-    reorg_store: crate::reorg_util::ReorgStore<'_>,
-) -> Result<Vec<tidb_ddl_jobsubmit::JobSpec>, DdlPlanError> {
-    let (schema_id, stored) = locate_table(catalog, schema, table)?;
-    let stored = stored.read();
-    let created = create_foreign_key(catalog, schema, &stored, name, definition, context)?;
-    let mut specs = Vec::new();
-    if created.needs_index {
-        // Go `createIndex(ctx, ti, IndexKeyTypeNone, fkInfo.Name, ...)`, one
-        // key part per key column without a prefix.
-        let statement = tidb_ast::CreateIndexStmt {
-            kind: tidb_ast::IndexKind::Ordinary,
-            if_not_exists: false,
-            name: created.fk.name.original().to_owned(),
-            table: tidb_ast::name_path([schema, table]),
-            parts: created
-                .fk
-                .cols
-                .snapshot()
-                .iter()
-                .map(|column| tidb_ast::IndexPart::Column {
-                    qualifier: Default::default(),
-                    name: column.original().to_owned(),
-                    prefix_len: None,
-                    desc: false,
-                    parsers: Vec::new(),
-                })
-                .collect(),
-            options: Default::default(),
-            online: Default::default(),
-        };
-        match crate::cluster_ddl::create_index_job(
-            snapshot,
-            catalog,
-            &statement,
-            schema,
-            false,
-            &context.0,
-            reorg_store,
-        )? {
-            Some(AddIndexSubmission::Job(spec, _)) => specs.push(*spec),
-            _ => {
-                return Err(DdlPlanError::from(
-                    tidb_dbterror::ERR_DUP_KEY_NAME.gen_with_stack_by_args(&[(created
-                        .fk
-                        .name
-                        .original()
-                        .to_owned())
-                    .into()]),
-                ))
-            }
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.CreateForeignKey`: the `createIndex` job when no index
+    /// covers the key's columns, which makes even a single specification a
+    /// multi-schema change, then the key's own.
+    pub(super) fn create_foreign_key(
+        &mut self,
+        ident: &Ident,
+        definition: &tidb_ast::ForeignKeyConstraintDefinition,
+    ) -> ExecutorResult {
+        let catalog = self.info_schema()?;
+        let (schema, stored) = self.get_schema_and_table_by_ident(ident)?;
+        let (schema_name, table_name) = (ident.schema.original(), ident.name.original());
+        let created = create_foreign_key(
+            &catalog,
+            schema_name,
+            &stored.read(),
+            definition.name.as_deref().unwrap_or_default(),
+            definition,
+            self.context,
+        )?;
+        let fk = created.fk;
+        if created.needs_index {
+            self.multi_schema_info.get_or_insert_with(Vec::new);
+            // Go `createIndex(ctx, ti, IndexKeyTypeNone, fkInfo.Name, ...)`, one
+            // key part per key column without a prefix.
+            self.create_index(&tidb_ast::CreateIndexStmt {
+                kind: tidb_ast::IndexKind::Ordinary,
+                if_not_exists: false,
+                name: fk.name.original().to_owned(),
+                table: tidb_ast::name_path([schema_name, table_name]),
+                parts: fk
+                    .cols
+                    .snapshot()
+                    .iter()
+                    .map(|column| tidb_ast::IndexPart::column(column.original()))
+                    .collect(),
+                options: Default::default(),
+                online: Default::default(),
+            })?;
         }
+        let mut job = self.table_job(ActionType::ACTION_ADD_FOREIGN_KEY, &schema, &stored.read());
+        job.involving_schema_info = GoSharedSlice::from_vec(vec![
+            tidb_model::InvolvingSchemaInfo {
+                database: job.schema_name.clone(),
+                table: job.table_name.clone(),
+                ..tidb_model::InvolvingSchemaInfo::default()
+            },
+            tidb_model::InvolvingSchemaInfo {
+                database: fk.ref_schema.lowercase().to_owned().into(),
+                table: fk.ref_table.lowercase().to_owned().into(),
+                mode: tidb_model::InvolvingSchemaInfoMode::SHARED,
+                ..tidb_model::InvolvingSchemaInfo::default()
+            },
+        ]);
+        let fk_check = self.context.foreign_key_checks();
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::AddForeignKey(Some(GoShared::new(tidb_model::AddForeignKeyArgs {
+                fk_info: Some(GoShared::new(fk)),
+                fk_check,
+            }))),
+        )
     }
-    let fk = created.fk;
-    let mut job = table_job(job_context, ActionType::ACTION_ADD_FOREIGN_KEY, schema_id, schema, &stored);
-    job.involving_schema_info = GoSharedSlice::from_vec(vec![
-        tidb_model::InvolvingSchemaInfo {
-            database: schema.go_to_lower().into(),
-            table: stored.name.lowercase().to_owned().into(),
-            ..tidb_model::InvolvingSchemaInfo::default()
-        },
-        tidb_model::InvolvingSchemaInfo {
-            database: fk.ref_schema.lowercase().to_owned().into(),
-            table: fk.ref_table.lowercase().to_owned().into(),
-            mode: tidb_model::InvolvingSchemaInfoMode::SHARED,
-            ..tidb_model::InvolvingSchemaInfo::default()
-        },
-    ]);
-    let args = tidb_model::AddForeignKeyArgs {
-        fk_info: Some(GoShared::new(fk)),
-        fk_check: context.0.foreign_key_checks(),
-    };
-    specs.push(tidb_ddl_jobsubmit::JobSpec {
-        job,
-        args: JobArgsValue::AddForeignKey(Some(GoShared::new(args))),
-        id_allocated: true,
-    });
-    Ok(specs)
 }
 
 /// Go `checkAddForeignKeyValidInOwner`.
@@ -184,19 +147,10 @@ pub(super) fn on_create_foreign_key(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
     outcome: Option<&ReorgOutcome>,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let database_id = active.job.schema_id;
-    let mut info = checked_job_table(txn, active, true)?.read().clone();
-    let args = tidb_model::get_add_foreign_key_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("ADD FOREIGN KEY job has nil args".to_owned()),
-            )
-        })?;
+    let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
+    let args = job_args(active, tidb_model::get_add_foreign_key_args)?;
     let (fk, fk_check) = {
         let args = args.read();
         let fk = args
@@ -206,8 +160,8 @@ pub(super) fn on_create_foreign_key(
         (fk, args.fk_check)
     };
     if active.job.is_rollingback() {
-        let name = fk.read().name.original().to_owned();
-        return drop_foreign_key_step(txn, active, info, &name, start_ts);
+        let name = fk.read().name.clone();
+        return drop_foreign_key(txn, active, info, &name);
     }
     let schema = active.job.schema_name.to_string();
     let last = |info: &TableInfo| info.foreign_keys.len().checked_sub(1);
@@ -225,7 +179,7 @@ pub(super) fn on_create_foreign_key(
                 fk.id = info.max_foreign_key_id;
             }
             info.foreign_keys.push_go(fk.read().clone_like_go());
-            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut info, true)?;
             active.job.schema_state = SchemaState::WRITE_ONLY;
             Ok(action_step(write))
         }
@@ -254,7 +208,7 @@ pub(super) fn on_create_foreign_key(
                 info.foreign_keys.get(last).expect("in range").write().state =
                     SchemaState::WRITE_REORGANIZATION;
             }
-            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut info, true)?;
             active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
             Ok(action_step(write))
         }
@@ -262,20 +216,14 @@ pub(super) fn on_create_foreign_key(
             if let Some(last) = last(&info) {
                 info.foreign_keys.get(last).expect("in range").write().state = SchemaState::PUBLIC;
             }
-            let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+            let write = update_version_and_table_info(txn, active, &mut info, true)?;
             active.job.schema_state = SchemaState::PUBLIC;
-            active.job.finish_table_job(
-                JobState::DONE,
-                SchemaState::PUBLIC,
-                write.schema_version,
-                Some(GoShared::new(info.clone())),
-            );
-            Ok(action_step(write))
+            Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
         }
         state => Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("foreign key"),
-                FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                schema_state_arg(state),
             ]),
         )),
     }
@@ -377,41 +325,209 @@ fn check_request(
     }
 }
 
-/// Go `dropForeignKey` for an ADD FOREIGN KEY rolling back.
-fn drop_foreign_key_step(
+/// Go `onDropForeignKey`.
+pub(super) fn on_drop_foreign_key(
+    txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
+    let args = job_args(active, tidb_model::get_drop_foreign_key_args)?;
+    let fk_name = args.read().foreign_key_name.get();
+    drop_foreign_key(txn, active, info, &fk_name)
+}
+
+/// Go `dropForeignKey`, for DROP FOREIGN KEY and an ADD FOREIGN KEY rolling
+/// back.
+fn drop_foreign_key(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     mut info: TableInfo,
-    name: &str,
-    start_ts: u64,
+    fk_name: &CiString,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    if let Err(error) = drop_foreign_key(&mut info, name) {
-        return Err(cancel_ddl_job(active, error));
+    let kept = info
+        .foreign_keys
+        .iter_deref()
+        .filter(|fk| fk.read().name.lowercase() != fk_name.lowercase())
+        .map(|fk| fk.read().clone())
+        .collect::<Vec<_>>();
+    if kept.len() == info.foreign_keys.len() {
+        let error = &tidb_infoschema::infoschema_errors::ERR_FOREIGN_KEY_NOT_EXISTS;
+        return Err(cancel_ddl_job(active, error.gen_with_stack_by_args(&[fk_name.original().into()])));
     }
-    let database_id = active.job.schema_id;
-    let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
-    let state = if active.job.is_rollingback() {
-        JobState::ROLLBACK_DONE
-    } else {
-        JobState::DONE
-    };
-    active.job.finish_table_job(
-        state,
-        SchemaState::NONE,
-        write.schema_version,
-        Some(GoShared::new(info.clone())),
-    );
-    active.job.schema_state = SchemaState::NONE;
-    Ok(action_step(write))
+    info.foreign_keys = kept.into();
+    let write = update_version_and_table_info(txn, active, &mut info, true)?;
+    let state = if active.job.is_rollingback() { JobState::ROLLBACK_DONE } else { JobState::DONE };
+    Ok(finish_table_job(active, state, SchemaState::NONE, write, info))
 }
 
-/// Go `rollingbackAddForeignKey`: `cancelOnlyNotHandledJob` at `StateNone`.
-pub(super) fn rollingback_add_foreign_key(
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    if active.job.schema_state == SchemaState::NONE {
-        return Err(cancelled_ddl_job(active));
+/// Go `ErrForeignKeyCannotDropParent` (3730): `table` (as the statement or
+/// the schema names it) is cited by `referred`.
+pub(super) fn err_foreign_key_cannot_drop_parent(
+    table: &str,
+    referred: &tidb_model::table::ReferredFKInfo,
+) -> DdlPlanError {
+    coded_refusal(
+        &tidb_dbterror::ERR_FOREIGN_KEY_CANNOT_DROP_PARENT,
+        format!(
+            "Cannot drop table '{table}' referenced by a foreign key constraint '{}' on table '{}'.",
+            referred.child_fk_name.original(),
+            referred.child_table.original()
+        ),
+    )
+}
+
+/// Go `checkDatabaseHasForeignKeyReferred`: no table of `schema_name` is cited
+/// by a key from outside it. Off when `fk_check` is.
+pub(super) fn check_database_has_foreign_key_referred(
+    catalog: &SessionExtendedInfoSchema,
+    schema_name: &str,
+    fk_check: bool,
+) -> Result<(), DdlPlanError> {
+    if !fk_check {
+        return Ok(());
     }
-    active.job.state = JobState::RUNNING;
-    Ok(job_control_step(&active.job))
+    // Go `is.SchemaSimpleTableInfos`: names only, no table loads under V2.
+    let tables: Vec<(String, String)> = catalog
+        .schema_simple_table_infos(schema_name)
+        .into_iter()
+        .map(|table| (schema_name.to_owned(), table.table_name.original().to_owned()))
+        .collect();
+    for (_, table_name) in &tables {
+        if let Some(referred) = crate::foreign_key_build::check_table_has_foreign_key_referred(
+            catalog,
+            schema_name,
+            table_name,
+            &tables,
+            true,
+        ) {
+            return Err(err_foreign_key_cannot_drop_parent(table_name, &referred));
+        }
+    }
+    Ok(())
+}
+
+/// Go `checkDatabaseHasForeignKeyReferredInOwner`.
+pub(super) fn check_database_has_foreign_key_referred_in_owner(
+    catalog: &SessionExtendedInfoSchema,
+    active: &mut ActiveDdlJob,
+) -> Result<(), DdlPlanError> {
+    if !tidb_vardef::snapshot::current().enable_foreign_key().load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let args = job_args(active, tidb_model::get_drop_schema_args)?;
+    let fk_check = args.read().fk_check.get();
+    check_database_has_foreign_key_referred(catalog, &active.job.schema_name.to_string(), fk_check)
+        .map_err(|error| cancel_ddl_job(active, error))
+}
+
+/// Go `checkDropTableHasForeignKeyReferredInOwner`.
+pub(super) fn check_drop_table_has_foreign_key_referred_in_owner(
+    catalog: &SessionExtendedInfoSchema,
+    active: &mut ActiveDdlJob,
+    args: &tidb_model::DropTableArgs,
+) -> Result<(), DdlPlanError> {
+    if !tidb_vardef::snapshot::current().enable_foreign_key().load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    // DROP TABLE jobs commit independently. Only a self-reference is safe to
+    // ignore; another table named in the statement may survive a later job.
+    let (schema, table) = (active.job.schema_name.to_string(), active.job.table_name.to_string());
+    let ignored = [(schema.clone(), table.clone())];
+    let referred = crate::foreign_key_build::check_table_has_foreign_key_referred(
+        catalog,
+        &schema,
+        &table,
+        &ignored,
+        args.fk_check,
+    );
+    let Some(referred) = referred else {
+        return Ok(());
+    };
+    let message = format!(
+        "`{}`.`{}` CONSTRAINT `{}`",
+        referred.child_schema.original(),
+        referred.child_table.original(),
+        referred.child_fk_name.original()
+    );
+    let error = tidb_dbterror::ERR_TRUNCATE_ILLEGAL_FOREIGN_KEY.gen_with_stack_by_args(&[message.into()]);
+    Err(cancel_ddl_job(active, error))
+}
+
+/// Go `CreateForeignKey` (`executor.go`) for one ADD FOREIGN KEY, as its
+/// submitter checks it against the original table.
+struct CreatedForeignKey {
+    fk: tidb_model::table::FKInfo,
+    /// No index covers the key's columns, so `CreateForeignKey` queues a
+    /// `createIndex` named after the key ahead of the key's own job.
+    needs_index: bool,
+}
+
+/// The checks of Go `CreateForeignKey`: `name` is already settled, as `AlterTable` names
+/// an anonymous key `fk_{MaxForeignKeyID+n}` before any spec runs.
+fn create_foreign_key(
+    catalog: &SessionExtendedInfoSchema,
+    schema: &str,
+    stored: &TableInfo,
+    name: &str,
+    definition: &tidb_ast::ForeignKeyConstraintDefinition,
+    context: &dyn DdlSessionContext,
+) -> Result<CreatedForeignKey, DdlPlanError> {
+    let admission = DdlPlanError::Admission;
+    // A temporary table takes no foreign key.
+    if stored.temp_table_type != tidb_model::TempTableType::NONE {
+        return Err(coded_refusal(
+            &tidb_infoschema::infoschema_errors::ERR_CANNOT_ADD_FOREIGN,
+            "Cannot add foreign key constraint",
+        ));
+    }
+    // Go `checkFKDupName`.
+    if stored
+        .foreign_keys
+        .iter_deref()
+        .any(|fk| fk.read().name.lowercase() == name.go_to_lower())
+    {
+        return Err(coded_refusal(
+            &tidb_dbterror::ERR_FK_DUP_NAME,
+            format!("Duplicate foreign key constraint name '{name}'"),
+        ));
+    }
+    let ref_schema = match definition.reference.table.as_deref() {
+        Some([ref_schema, _]) => ref_schema.to_string(),
+        _ => schema.to_owned(),
+    };
+    let fk = tidb_ddl_build::foreign_key::build_fk_info(
+        name,
+        &definition.parts,
+        &definition.reference,
+        &ref_schema,
+        &stored.columns,
+    )
+    .map_err(admission)?;
+    // Go `checkAddForeignKeyValid`.
+    crate::foreign_key_build::check_table_foreign_key_valid(
+        catalog,
+        schema,
+        stored,
+        &fk,
+        context.foreign_key_checks(),
+        false,
+    )
+    .map_err(admission)?;
+    let needs_index = tidb_model::index::find_index_by_columns_for_foreign_key(
+        stored,
+        &stored.indices,
+        &fk.cols.snapshot(),
+    )
+    .is_none();
+    // Go `createIndex`'s duplicate-name check for the key's index.
+    if needs_index && find_index(stored, fk.name.original()).is_some() {
+        return Err(DdlPlanError::from(
+            tidb_dbterror::ERR_DUP_KEY_NAME.gen_with_stack_by_args(&[(fk
+                .name
+                .original()
+                .to_owned())
+            .into()]),
+        ));
+    }
+    Ok(CreatedForeignKey { fk, needs_index })
 }

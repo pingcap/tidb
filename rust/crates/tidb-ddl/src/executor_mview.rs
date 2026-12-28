@@ -15,6 +15,7 @@
 //! Go master `pkg/ddl/materialized_view.go`'s executor half: the jobs the
 //! materialized view statements submit.
 
+use tidb_ddl_build::ddl_executor::general_unsupported_ddl;
 use tidb_ast::CreateMaterializedViewLogStmt;
 use tidb_ddl_build::session_context::DdlSessionContext;
 use tidb_goruntime::go_runtime::GoSharedSlice;
@@ -118,10 +119,7 @@ pub(crate) fn create_materialized_view_log_job(
             ..tidb_model::InvolvingSchemaInfo::default()
         },
     ]);
-    job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([(
-        tidb_vardef::tidb_vars::TIDB_SCATTER_REGION.to_owned(),
-        context.ddl_reorg_vars().scatter_region.clone().into(),
-    )])));
+    crate::cluster_ddl::add_scatter_region(&mut job, context);
     let args = tidb_model::CreateMaterializedViewLogArgs { table_info: Some(GoShared::new(mlog)) };
     Ok((
         crate::JobWrapper {
@@ -580,7 +578,7 @@ pub(crate) fn check_base_table_dependent_mview_min_max_index_constraints_with_ef
         return Ok(());
     }
     let Some(mlog) = table_by_id(base_info.mlog_id).filter(|mlog| mlog.materialized_view_log.is_some()) else {
-        return Err(general_unsupported_by_args(format!("{op} on base table with invalid materialized view log metadata")));
+        return Err(general_unsupported_ddl(format!("{op} on base table with invalid materialized view log metadata")));
     };
     let mlog_columns: Vec<String> = mlog
         .materialized_view_log
@@ -593,13 +591,13 @@ pub(crate) fn check_base_table_dependent_mview_min_max_index_constraints_with_ef
         .collect();
     for &mview_id in base_info.mview_ids.iter() {
         let Some(mview) = table_by_id(mview_id).filter(|mview| mview.materialized_view.is_some()) else {
-            return Err(general_unsupported_by_args(format!(
+            return Err(general_unsupported_ddl(format!(
                 "{op} on base table with invalid dependent materialized view metadata"
             )));
         };
         let sql = mview.materialized_view.as_ref().expect("checked above").read().sql_content.clone();
         let Ok(analysis) = analyze_stored_materialized_view_query(context, schema_name, base, &mlog_columns, &sql) else {
-            return Err(general_unsupported_by_args(format!(
+            return Err(general_unsupported_ddl(format!(
                 "{op} on base table with invalid dependent materialized view {} metadata",
                 mview.name.original()
             )));
@@ -615,18 +613,12 @@ pub(crate) fn check_base_table_dependent_mview_min_max_index_constraints_with_ef
         ) {
             continue;
         }
-        return Err(general_unsupported_by_args(format!(
+        return Err(general_unsupported_ddl(format!(
             "{op} on base table index {index_name_for_err} required by materialized view {} for MIN/MAX fast refresh",
             mview.name.original()
         )));
     }
     Ok(())
-}
-
-/// Go `dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(message)`:
-/// `Unsupported <message>`.
-fn general_unsupported_by_args(message: String) -> MysqlError {
-    MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[message.into()]))
 }
 
 /// Go master `mviewCurrentTimeChecker` (b271b8f858a): whether an expression
@@ -1287,7 +1279,7 @@ pub(crate) fn create_materialized_view_job(
         .analysis
         .group_by_infos
         .iter()
-        .map(|info| tidb_ast::IndexPart::Column { qualifier: Default::default(), name: stmt.cols[info.select_idx].clone(), prefix_len: None, desc: false, parsers: Vec::new() })
+        .map(|info| tidb_ast::IndexPart::column(stmt.cols[info.select_idx].clone()))
         .collect();
     let key = tidb_ast::IndexConstraintDefinition {
         kind: if all_not_null { tidb_ast::IndexConstraintKind::PrimaryKey } else { tidb_ast::IndexConstraintKind::Unique },
@@ -1310,17 +1302,17 @@ pub(crate) fn create_materialized_view_job(
         splits: Vec::new(),
         ctas: None,
     };
-    let mut info = tidb_ddl_build::table_info_build::build_table_info_with_field_types(
+    let mut info = tidb_ddl_build::create_table::build_table_info_with_stmt(
+        &context.metabuild_context(),
         &create,
-        &field_types,
+        Some(&field_types),
         plan.schema.name.original(),
         &plan.schema.charset,
         &plan.schema.collate,
-        &context.metabuild_context(),
+        plan.schema.placement_policy_ref.as_ref(),
         context.enable_check_constraint(),
     )
     .map_err(|error| error.to_mysql_error())?;
-    tidb_ddl_build::table_info_build::inherit_database_placement(&mut info, plan.schema.placement_policy_ref.as_ref());
     info.comment = plan.comment.clone();
     let build_ctx = context.metabuild_context();
     let expr_ctx = tidb_expr::column_resolver::ContextResolver(build_ctx.get_expr_ctx().get_eval_ctx());
@@ -1362,25 +1354,21 @@ pub(crate) fn create_materialized_view_job(
         involving(plan.mlog.name.lowercase()),
     ]);
     // Go `initMaterializedViewReorgMetaFromVariables`.
-    let reorg = tidb_model::DDLReorgMeta::new(
-        sql_mode as u64,
-        tidb_model::TimeZoneLocation::new(vars.time_zone_name.clone(), vars.time_zone_offset),
-        vars.resource_group_name.clone(),
-    );
+    let reorg = crate::reorg_util::new_ddl_reorg_meta(context);
     reorg.set_concurrency(vars.worker_count);
     reorg.set_batch_size(vars.batch_size);
     reorg.set_max_write_speed(vars.max_write_speed);
     job.reorg_meta = Some(GoShared::new(reorg));
-    let mut session_vars = std::collections::BTreeMap::new();
-    session_vars.insert(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION.to_owned(), vars.scatter_region.clone().into());
+    crate::cluster_ddl::add_scatter_region(&mut job, context);
     for (name, value) in vars.mview_execution.job_system_vars() {
-        session_vars.insert(name.to_owned(), value.into());
+        job.add_system_var(name, value);
     }
     if context.can_write_read_only_schema(&schema_l) {
-        session_vars
-            .insert(crate::cluster_ddl::materialized_view::MVIEW_BUILD_READ_ONLY_SCHEMA_KEY.to_owned(), schema_l.clone().into());
+        job.add_system_var(
+            crate::cluster_ddl::materialized_view::MVIEW_BUILD_READ_ONLY_SCHEMA_KEY,
+            schema_l.clone(),
+        );
     }
-    job.session_vars = Some(GoShared::new(session_vars));
     let args = tidb_model::CreateMaterializedViewArgs {
         table_info: Some(GoShared::new(info)),
         mlog_table_ids: vec![plan.mlog.id],
@@ -1417,7 +1405,7 @@ fn query_output_types_on(
     context: &dyn DdlSessionContext,
 ) -> Result<Vec<tidb_datatype::FieldType>, MysqlError> {
     let exec_context = tidb_sqlexec::BackgroundContext;
-    let source = tidb_ddl_session::INTERNAL_TXN_DDL;
+    let source = tidb_kv::INTERNAL_TXN_DDL;
     let run = |sql: &str, args: &[tidb_sqlescape::SqlArg<'_>]| {
         session.execute_internal(&exec_context, source, sql, args).map_err(|error| tidb_terror::MysqlError::of_cause(error.as_ref()))
     };
@@ -1755,10 +1743,7 @@ pub(crate) fn create_materialized_view_shadow_table_job(
     job.schema_name = schema_l.clone().into();
     job.table_name = shadow.name.lowercase().to_owned().into();
     job.involving_schema_info = GoSharedSlice::from_vec(involving_schemas);
-    job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([(
-        tidb_vardef::tidb_vars::TIDB_SCATTER_REGION.to_owned(),
-        context.ddl_reorg_vars().scatter_region.clone().into(),
-    )])));
+    crate::cluster_ddl::add_scatter_region(&mut job, context);
     let args = tidb_model::CreateTableArgs {
         table_info: tidb_model::GoField::new(Some(GoShared::new(shadow))),
         fk_check: tidb_model::GoField::new(context.foreign_key_checks()),

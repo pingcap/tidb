@@ -23,7 +23,7 @@
 //! and collation derivation. This module ports the FIRST of those three
 //! for every entry of the Go map literal except `embed_text` --
 //! [`FUNCTION_CLASSES`] carries 315 of its 316 with each class's `baseFunctionClass{name, minArgs,
-//! maxArgs}` arity pair, so [`verify_args_by_count`] is a faithful
+//! maxArgs}` arity pair, so [`verify_args_wrapper`] is a faithful
 //! `VerifyArgsWrapper`.
 //!
 //! Type inference and collation derivation are NOT here: they live in the
@@ -416,7 +416,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 /// Returns [`crate::EvalError::WrongParameterCount`], Go's
 /// `ErrIncorrectParameterCount` (`ErrWrongParamcountToNativeFct`, 1582), when
 /// the count falls outside the class's `[minArgs, maxArgs]` range.
-pub fn verify_args_by_count(name: &str, count: usize) -> Result<(), crate::EvalError> {
+pub fn verify_args_wrapper(name: &str, count: usize) -> Result<(), crate::EvalError> {
     let Some((key, arity)) = builtin_class(name) else {
         return Ok(());
     };
@@ -441,10 +441,10 @@ pub fn verify_args_by_count(name: &str, count: usize) -> Result<(), crate::EvalE
 ///
 /// # Errors
 ///
-/// As [`verify_args_by_count`].
+/// As [`verify_args_wrapper`].
 pub fn verify_written_args(name: &str, args: &[tidb_ast::Expr]) -> Result<(), crate::EvalError> {
     let intervals = args.iter().filter(|arg| matches!(arg, tidb_ast::Expr::Interval { .. })).count();
-    verify_args_by_count(name, args.len() + intervals)
+    verify_args_wrapper(name, args.len() + intervals)
 }
 
 /// Names registered in Go's `pkg/expression/builtin.go::funcs`.

@@ -1065,8 +1065,8 @@ fn date_diff_source_vectors() {
         (("1010-11-30", "2210-11-01"), -438_262),
     ] {
         assert_eq!(
-            calendar::date_diff(&[string_datum(left), string_datum(right)]).unwrap(),
-            Datum::Int(want),
+            call("datediff", &[string_datum(left), string_datum(right)], &crate::NoColumns),
+            Some(i64::from(want).to_string()),
             "DATEDIFF({left:?}, {right:?})"
         );
     }
@@ -1078,14 +1078,14 @@ fn date_diff_source_vectors() {
         ("2007-10-31 23:59:59", "99999999-01-00"),
     ] {
         assert_eq!(
-            calendar::date_diff(&[string_datum(left), string_datum(right)]).unwrap(),
-            Datum::Null,
+            call("datediff", &[string_datum(left), string_datum(right)], &crate::NoColumns),
+            None,
             "DATEDIFF({left:?}, {right:?})"
         );
     }
     assert_eq!(
-        calendar::date_diff(&[Datum::Null, string_datum("2004-01-01")]).unwrap(),
-        Datum::Null
+        call("datediff", &[Datum::Null, string_datum("2004-01-01")], &crate::NoColumns),
+            None
     );
 }
 
@@ -1102,13 +1102,12 @@ fn timestamp_diff_source_vectors() {
         (("MINUTE", "2003-02-01", "2003-05-01 12:05:55"), 128_885),
     ] {
         assert_eq!(
-            calendar::timestamp_diff(&[
+            call("timestampdiff", &[
                 string_datum(unit),
                 string_datum(left),
                 string_datum(right),
-            ])
-            .unwrap(),
-            Datum::Int(want),
+            ], &crate::NoColumns),
+            Some(i64::from(want).to_string()),
             "TIMESTAMPDIFF({unit:?}, {left:?}, {right:?})"
         );
     }
@@ -1117,20 +1116,18 @@ fn timestamp_diff_source_vectors() {
         ("MONTH", "2003-02-01", "2003-05-00"),
     ] {
         assert_eq!(
-            calendar::timestamp_diff(&[
+            call("timestampdiff", &[
                 string_datum(unit),
                 string_datum(left),
                 string_datum(right),
-            ])
-            .unwrap(),
-            Datum::Null,
+            ], &crate::NoColumns),
+            None,
             "TIMESTAMPDIFF({unit:?}, {left:?}, {right:?})"
         );
     }
     assert_eq!(
-        calendar::timestamp_diff(&[string_datum("DAY"), Datum::Null, string_datum("2017-01-01"),])
-            .unwrap(),
-        Datum::Null
+        call("timestampdiff", &[string_datum("DAY"), Datum::Null, string_datum("2017-01-01"),], &crate::NoColumns),
+            None
     );
 }
 

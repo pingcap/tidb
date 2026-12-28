@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_datatype::Datum;
+use tidb_errno::errcode::{ErrLockAcquireFailAndNoWaitSet, ErrNoSuchTable};
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
@@ -47,10 +48,6 @@ const MV_HISTORY_ORPHANED_STATUS: &str = "orphaned";
 const MV_REFRESH_HISTORY_ORPHANED_REASON: &str = "task heartbeat expired before refresh history finalize";
 const MV_LOG_PURGE_HISTORY_ORPHANED_REASON: &str = "task heartbeat expired before purge history finalize";
 
-/// MySQL `ER_LOCK_NOWAIT` (Go `storeerr.ErrLockAcquireFailAndNoWaitSet`).
-const ER_LOCK_NOWAIT: u16 = 3572;
-/// MySQL `ER_NO_SUCH_TABLE` (Go `infoschema.ErrTableNotExists`).
-const ER_NO_SUCH_TABLE: u16 = 1146;
 
 /// Go `sessionctx.Context` as `service_helper.go` uses a pooled system
 /// session: restricted SQL on the session itself
@@ -205,16 +202,6 @@ fn datum_u64(datum: &Datum) -> Option<u64> {
         Datum::Null => None,
         _ => None,
     }
-}
-
-/// Go `oracle.ExtractPhysical`.
-const fn extract_physical(ts: u64) -> i64 {
-    (ts >> 18) as i64
-}
-
-/// Go `oracle.ComposeTS(physical, 0)`.
-const fn compose_ts(physical: i64) -> u64 {
-    (physical as u64) << 18
 }
 
 /// Go `latestServerInfosByInstance`: one server per `IP:Port`, the latest
@@ -691,7 +678,7 @@ pub(crate) fn try_backoff_mv_task_manual_cancel(
         let outcome = (|| -> Result<(bool, GoTime, bool), MvsError> {
             let rows = match sctx.exec_restricted_sql(lock_sql, &[SqlArg::Signed(object_id)]) {
                 Ok(rows) => rows,
-                Err(MvsError::Sql { code: ER_LOCK_NOWAIT, .. }) => return Ok((false, GoTime::zero(), false)),
+                Err(MvsError::Sql { code, .. }) if code == ErrLockAcquireFailAndNoWaitSet => return Ok((false, GoTime::zero(), false)),
                 Err(err) => return Err(err),
             };
             let Some(row) = rows.first() else {
@@ -1109,7 +1096,7 @@ impl MVTaskHandler for ServiceHelper {
                         &[SqlArg::String(schema), SqlArg::String(name), SqlArg::String(schema), SqlArg::String(name)],
                     ) {
                         Ok(rows) => rows,
-                        Err(MvsError::Sql { code: ER_NO_SUCH_TABLE, .. }) => continue,
+                        Err(MvsError::Sql { code, .. }) if code == ErrNoSuchTable => continue,
                         Err(err) => return Err(err),
                     };
                     if count_rows.len() != 1 {
@@ -1248,7 +1235,7 @@ WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL";
                 let mut state = MViewTaskState { next_refresh: mvs_unix(next, 0), ..MViewTaskState::default() };
                 if let Some(tso) = row.get(2).and_then(datum_u64).filter(|tso| *tso > 0) {
                     state.last_success_read_tso = tso;
-                    state.last_success_time = mvs_unix_milli(extract_physical(tso));
+                    state.last_success_time = mvs_unix_milli(tikv_client::oracle::extract_physical(tso));
                 }
                 if let Some(Datum::String(level)) = row.get(3) {
                     state.persisted_alert_level = String::from_utf8_lossy(level.bytes()).into_owned();
@@ -1295,10 +1282,13 @@ WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL";
             if retention <= 0 {
                 return current_tso;
             }
-            compose_ts((extract_physical(current_tso) - retention / 1_000_000).max(0))
+            tikv_client::oracle::compose_ts(
+                (tikv_client::oracle::extract_physical(current_tso) - retention / 1_000_000).max(0),
+                0,
+            )
         };
         let heartbeat_cutoff = {
-            let physical = (extract_physical(current_tso) - MV_HISTORY_HEARTBEAT_TIMEOUT / 1_000_000).max(0);
+            let physical = (tikv_client::oracle::extract_physical(current_tso) - MV_HISTORY_HEARTBEAT_TIMEOUT / 1_000_000).max(0);
             // Go `oracle.GetTimeFromTS`: the local wall clock of the physical part.
             mvs_unix_milli(physical)
         };

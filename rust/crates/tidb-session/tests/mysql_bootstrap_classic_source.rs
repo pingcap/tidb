@@ -34,8 +34,7 @@ use tidb_datatype::{Time, TimeType};
 use tidb_infoschema::cluster_catalog::{
     load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot,
 };
-use tidb_ddl::cluster_ddl::add_index::AddIndexSubmission;
-use tidb_ddl::cluster_ddl::{plan_persisted_ddl_job_step, PersistedDdlJobPlan};
+use tidb_ddl::cluster_ddl::{transit_one_job_step, PersistedDdlJobPlan};
 use tidb_session::mysql_bootstrap::{
     plan_mysql_bootstrap_with_layout, BootstrapEnvironment, BootstrapLayout, BootstrapWrite,
 };
@@ -303,29 +302,11 @@ fn the_first_user_table_is_128(bootstrapped: &(MetaStore, BootstrapWrite)) {
     let sql = "create table test.t1(a int primary key, b varchar(10))";
     let context = tidb_sessionctx::StmtContext::default().with_ddl_query(sql);
     let parsed = tidb_parser::parse(sql).unwrap();
-    // Go `executor.CreateTable`: the table built from the statement, then
-    // its job.
     let tidb_ast::Stmt::Ddl(ddl) = &parsed else { panic!("CREATE TABLE") };
     let tidb_ast::DdlStmt::CreateTable(create) = &**ddl else { panic!("CREATE TABLE") };
-    let build =
-        tidb_ddl::cluster_ddl::CreateTableBuild::new(create, "test", &ddl_context(&context))
-            .unwrap();
-    let submission = tidb_ddl::cluster_ddl::create_table::create_table_job(
-        &mut store,
-        "test",
-        "t1",
-        false,
-        &build,
-        &context,
-        // A store without TiFlash.
-        &|| Ok(0),
-        467_996_279_696_262_000,
-        false,
-    )
-    .unwrap();
-    let Some(AddIndexSubmission::Job(mut spec, _)) = submission else {
-        panic!("CREATE TABLE queues a job");
-    };
+    let executor = tidb_ddl::executor::JobCapture::new(&mut store, 467_996_279_696_262_000);
+    tidb_ddl::executor::create_table(&executor, create, "test", &context).unwrap();
+    let mut spec = executor.into_job().expect("CREATE TABLE queues a job");
     let row_ids = std::sync::Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default());
     // Go `GenGIDAndInsertJobsWithRetry`: the IDs, then `insertDDLJobs2Table`
     // on the submitting session.
@@ -345,11 +326,10 @@ fn the_first_user_table_is_128(bootstrapped: &(MetaStore, BootstrapWrite)) {
             &mut store, row_ids.clone(),
         ).unwrap();
         let state = sessions.schema_state(129, true).unwrap();
-        let plan = plan_persisted_ddl_job_step(
+        let plan = transit_one_job_step(
             &mut store,
-            129,
             467_996_279_696_262_000 + tick,
-            state,
+            &state,
             &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT,
         )
         .unwrap();
@@ -421,11 +401,6 @@ fn a_second_classic_bootstrap_is_refused(bootstrapped: &(MetaStore, BootstrapWri
         matches!(error, BootstrapError::AlreadyPresent { .. }),
         "{error}"
     );
-}
-
-/// The shared session handle the DDL lowering keeps (Go's `sessionctx`).
-fn ddl_context(context: &tidb_sessionctx::StmtContext) -> tidb_ddl::cluster_ddl::DdlContext {
-    std::sync::Arc::new(context.clone())
 }
 
 /// The bootstrap's DDL history, read with SQL (Go `GetAllHistoryDDLJobs`).

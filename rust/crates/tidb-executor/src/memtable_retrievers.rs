@@ -23,7 +23,6 @@
 //! store's PD HTTP client (Go `helper.Storage.GetPDHTTPClient()`); a store
 //! without PD answers Go's no-PD errors.
 
-use crate::StatsStmtCtx as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use tidb_datatype::Datum;
@@ -1266,50 +1265,6 @@ mod tests {
     }
 }
 
-/// The scratch catalog with each table's storage statistics attached, which
-/// `TABLE_STORAGE_STATS` reads.
-pub fn table_storage_statistics_catalog_of(
-    mut scratch: crate::SessionExtendedInfoSchema,
-    stats_handle: &tidb_stats_handle::StatsHandle,
-    table_storage_stats: Option<&dyn tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider>,
-    need_col_length: bool,
-) -> Result<crate::SessionExtendedInfoSchema, DriverError> {
-    let estimates = match table_storage_stats {
-        Some(provider) => {
-            let physical_ids = tidb_stats_handle_storage::table_size_stats::physical_table_ids(&scratch);
-            match provider.load_table_row_stats(&physical_ids, need_col_length) {
-                Ok(row_stats) => {
-                    tidb_stats_handle_storage::table_size_stats::table_storage_estimates_from_row_stats(
-                        &scratch, &row_stats,
-                    )
-                }
-                // Go `buildTableSizeStats`: a statistics read failure only
-                // affects the size columns, which read zero.
-                Err(error) => {
-                    tidb_logutil::bg_logger().warn(
-                        "cannot read stats for tables",
-                        &[tidb_logutil::zap_error(error)],
-                    );
-                    scratch.clear_table_storage_statistics();
-                    return Ok(scratch);
-                }
-            }
-        }
-        // The in-process store is its own statistics handle: Go's
-        // `TableRowStatsCache` reads `stats_meta` and the column
-        // histograms, which here are the catalog's table statistics.
-        None => tidb_stats_handle::table_size_stats::table_storage_estimates(&scratch, stats_handle),
-    };
-    for estimate in estimates {
-        scratch.set_table_storage_statistics(
-            estimate.table_id,
-            estimate.table,
-            &estimate.partitions,
-        );
-    }
-    Ok(scratch)
-}
-
 /// Go's `memtableRetriever` for the `information_schema` tables whose rows
 /// are a function of the statement's schema and the session's identity: the
 /// executor builds them when the scan is first read, over the catalog the
@@ -1350,21 +1305,7 @@ impl crate::mem_table_retrieval::MemTableRetriever for InformationSchemaRetrieve
         catalog: &SessionExtendedInfoSchema,
         ctx: &crate::StmtContext,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
-        // Go `buildTableSizeStats`: the size columns of TABLES and
-        // PARTITIONS are read per statement, only when requested.
-        let sized;
-        let catalog = if let Some(need_col_length) = read.table_size_stats_need_col_length() {
-            sized = table_storage_statistics_catalog_of(
-                catalog.clone(),
-                ctx.stats_handle(),
-                self.table_storage_stats.as_deref(),
-                need_col_length,
-            )?;
-            &sized
-        } else {
-            catalog
-        };
-        Ok(crate::infoschema_reader::table_rows(&read.table_name, catalog, &self.visibility, ctx)?
+        Ok(crate::infoschema_reader::table_rows(read, catalog, &self.visibility, self.table_storage_stats.as_deref(), ctx)?
             .unwrap_or_default())
     }
 }

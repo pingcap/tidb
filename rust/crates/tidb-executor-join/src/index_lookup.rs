@@ -14,9 +14,7 @@
 
 //! The index-lookup joins' inner side as Go's join package reaches it: the
 //! `IndexJoinExecutorBuilder` interface the executor's data-reader builder
-//! implements (`BuildExecutorForIndexJoin`), here the lookup reader a join
-//! seeds with each outer batch's probes ([`IndexJoinLookup`]) and the
-//! template a lane thread opens a task from ([`IndexJoinLookupFork`]).
+//! implements (`BuildExecutorForIndexJoin`), and one task's lookup contents.
 
 use std::sync::Arc;
 
@@ -67,9 +65,6 @@ pub struct LookupProbeBound {
 /// Go `IndexLookUpJoin`'s `innerCtx.readerBuilder` (`*dataReaderBuilder`):
 /// the inner side, built anew for each task's lookup contents.
 pub trait IndexJoinReaderBuilder: Send + Sync {
-    /// Go `innerCtx.rowTypes`.
-    fn ret_field_types(&self) -> &[tidb_datatype::FieldType];
-
     /// Go `BuildExecutorForIndexJoin`: the inner executor over one task's
     /// lookup contents, already opened; the inner worker reads it to the end
     /// and closes it.

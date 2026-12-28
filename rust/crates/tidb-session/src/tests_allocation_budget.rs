@@ -61,48 +61,48 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select c1 from t where id = 3", &[])],
         cost: [
-            cost(161, 17950, 112, 45352, "Get 1"),
-            cost(167, 18082, 116, 43168, "Get 1"),
+            cost(152, 17519, 115, 45408, "Get 1"),
+            cost(157, 17571, 119, 45408, "Get 1"),
         ],
     },
     // A wide row.
     Shape {
         steps: &[("select * from w where id = 1", &[])],
         cost: [
-            cost(665, 124214, 112, 45352, "Get 1"),
-            cost(671, 124359, 116, 43168, "Get 1"),
+            cost(657, 123783, 115, 45408, "Get 1"),
+            cost(662, 123848, 119, 45408, "Get 1"),
         ],
     },
     // An index lookup.
     Shape {
         steps: &[("select c1 from t where c2 = 3", &[])],
         cost: [
-            cost(584, 109919, 311, 55232, "Cop 2, TSO 1"),
-            cost(605, 110469, 327, 53232, "Cop 2, TSO 1"),
+            cost(573, 109555, 294, 45160, "Cop 2, TSO 1"),
+            cost(592, 110097, 310, 45160, "Cop 2, TSO 1"),
         ],
     },
     // An index range count.
     Shape {
         steps: &[("select count(*) from t where c2 between 1 and 4", &[])],
         cost: [
-            cost(1031, 209642, 354, 110144, "Cop 1, TSO 1"),
-            cost(1075, 211594, 366, 105856, "Cop 1, TSO 1"),
+            cost(1022, 209234, 337, 111072, "Cop 1, TSO 1"),
+            cost(1062, 211004, 349, 111072, "Cop 1, TSO 1"),
         ],
     },
     // A write as text.
     Shape {
         steps: &[("insert into t values (100, 1, 1, 1, 1, 1) on duplicate key update c1 = c1 + 1", &[])],
         cost: [
-            cost(511, 75845, 253, 68152, "BatchGet 1, Prewrite 1, TSO 1"),
-            cost(650, 87762, 301, 66800, "BatchGet 1, PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(499, 73553, 244, 71248, "BatchGet 1, Prewrite 1, TSO 1"),
+            cost(630, 84815, 293, 71248, "BatchGet 1, PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     // `oltp_point_select`.
     Shape {
         steps: &[("select c1 from t where id = ?", &[3])],
         cost: [
-            cost(97, 9844, 118, 44552, "Get 1"),
-            cost(102, 9909, 122, 42240, "Get 1"),
+            cost(97, 9924, 121, 44656, "Get 1"),
+            cost(102, 9989, 125, 44656, "Get 1"),
         ],
     },
     // `oltp_read_only`'s ranges. A cached range is rebuilt in place (Go
@@ -111,37 +111,37 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select c1 from t where id between ? and ?", &[3, 12])],
         cost: [
-            cost(529, 119268, 195, 107360, "Cop 1, TSO 1"),
-            cost(552, 120758, 205, 103008, "Cop 1, TSO 1"),
+            cost(530, 119610, 177, 108304, "Cop 1, TSO 1"),
+            cost(550, 120846, 187, 108304, "Cop 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("select sum(c2) from t where id between ? and ?", &[3, 12])],
         cost: [
-            cost(464, 115631, 213, 109344, "Cop 1, TSO 1"),
-            cost(495, 117203, 225, 104944, "Cop 1, TSO 1"),
+            cost(464, 115949, 195, 110384, "Cop 1, TSO 1"),
+            cost(492, 117275, 207, 110384, "Cop 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("select c1 from t where id between ? and ? order by c1", &[3, 12])],
         cost: [
-            cost(553, 130027, 221, 115008, "Cop 1, TSO 1"),
-            cost(585, 131676, 233, 110736, "Cop 1, TSO 1"),
+            cost(554, 130065, 203, 115936, "Cop 1, TSO 1"),
+            cost(583, 131460, 215, 115936, "Cop 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("select distinct c1 from t where id between ? and ? order by c1", &[3, 12])],
         cost: [
-            cost(596, 138443, 289, 117200, "Cop 1, TSO 1"),
-            cost(630, 140204, 303, 112912, "Cop 1, TSO 1"),
+            cost(598, 138674, 271, 118288, "Cop 1, TSO 1"),
+            cost(627, 140068, 285, 118288, "Cop 1, TSO 1"),
         ],
     },
     // `select_random_points`: a lookup through the index.
     Shape {
         steps: &[("select id, c1, c2, c3 from t use index(k2) where c2 in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", &[1, 2, 3, 4, 5, 6, 0, 1, 2, 3])],
         cost: [
-            cost(222, 50553, 189, 41328, "Cop 2, TSO 1"),
-            cost(234, 51094, 203, 39088, "Cop 2, TSO 1"),
+            cost(220, 50549, 171, 35648, "Cop 2, TSO 1"),
+            cost(231, 51002, 185, 35648, "Cop 2, TSO 1"),
         ],
     },
     // `select_random_ranges`: a count over index ranges.
@@ -149,24 +149,24 @@ const SHAPES: &[Shape] = &[
         steps: &[("select count(c2) from t where c2 between ? and ? or c2 between ? and ? or c2 between ? and ? \
              or c2 between ? and ? or c2 between ? and ?", &[0, 1, 10, 11, 20, 21, 30, 31, 40, 41])],
         cost: [
-            cost(613, 138968, 250, 113040, "Cop 1, TSO 1"),
-            cost(652, 140922, 264, 108592, "Cop 1, TSO 1"),
+            cost(615, 139534, 232, 114032, "Cop 1, TSO 1"),
+            cost(649, 141098, 246, 114032, "Cop 1, TSO 1"),
         ],
     },
     // `oltp_update_non_index`.
     Shape {
         steps: &[("update t set c1 = c1 + 1 where id = ?", &[4])],
         cost: [
-            cost(241, 34843, 244, 57496, "Get 1, Prewrite 1, TSO 1"),
-            cost(358, 45339, 286, 54768, "PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(245, 35580, 247, 60176, "Get 1, Prewrite 1, TSO 1"),
+            cost(357, 45657, 289, 59536, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     // `oltp_update_index`.
     Shape {
         steps: &[("update t set c2 = c2 + 1 where id = ?", &[5])],
         cost: [
-            cost(302, 38175, 254, 57496, "Get 1, Prewrite 1, TSO 1"),
-            cost(428, 49233, 296, 54768, "PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(305, 38958, 257, 60176, "Get 1, Prewrite 1, TSO 1"),
+            cost(426, 49550, 299, 59536, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     // `oltp_insert`. A cached INSERT reuses its plan's value expressions (Go
@@ -174,8 +174,8 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("insert into t values (?, ?, ?, ?, ?, ?)", &[NEXT, NEXT, 1, NEXT, NEXT, NEXT])],
         cost: [
-            cost(234, 32782, 220, 56472, "Prewrite 1, TSO 1"),
-            cost(362, 44350, 262, 54768, "PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(229, 30931, 221, 56928, "Prewrite 1, TSO 1"),
+            cost(352, 42022, 264, 56928, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     // `oltp_write_only`.
@@ -189,8 +189,8 @@ const SHAPES: &[Shape] = &[
             ("commit", &[]),
         ],
         cost: [
-            cost(966, 101344, 925, 57064, "PessimisticLock 3, Prewrite 1, TSO 2"),
-            cost(1021, 100876, 937, 54720, "PessimisticLock 3, Prewrite 1, TSO 2"),
+            cost(975, 100995, 927, 59536, "PessimisticLock 3, Prewrite 1, TSO 2"),
+            cost(1009, 99099, 939, 59536, "PessimisticLock 3, Prewrite 1, TSO 2"),
         ],
     },
     // `oltp_read_write` with `--db-ps-mode=disable`: its ranges and writes
@@ -199,29 +199,29 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select sum(c2) from t where id between 3 and 12", &[])],
         cost: [
-            cost(985, 223236, 375, 110144, "Cop 1, TSO 1"),
-            cost(1019, 224911, 387, 105872, "Cop 1, TSO 1"),
+            cost(979, 223057, 358, 111136, "Cop 1, TSO 1"),
+            cost(1007, 224382, 370, 111136, "Cop 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("select distinct c1 from t where id between 3 and 12 order by c1", &[])],
         cost: [
-            cost(1059, 229769, 413, 118000, "Cop 1, TSO 1"),
-            cost(1096, 231625, 427, 113840, "Cop 1, TSO 1"),
+            cost(1053, 229855, 396, 119040, "Cop 1, TSO 1"),
+            cost(1082, 231248, 410, 119040, "Cop 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("update t set c2 = c2 + 1 where id = 5", &[])],
         cost: [
-            cost(453, 63668, 250, 59128, "Get 1, Prewrite 1, TSO 1"),
-            cost(582, 74879, 300, 55728, "PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(444, 62443, 254, 61232, "Get 1, Prewrite 1, TSO 1"),
+            cost(566, 73031, 304, 60592, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("delete from t where id = 9", &[]), ("insert into t values (9, 9, 2, 9, 9, 9)", &[])],
         cost: [
-            cost(665, 96202, 445, 58712, "Get 1, Prewrite 2, TSO 2"),
-            cost(918, 118685, 541, 55728, "PessimisticLock 2, Prewrite 2, TSO 2"),
+            cost(667, 94847, 452, 60624, "Get 1, Prewrite 2, TSO 2"),
+            cost(908, 116202, 549, 59984, "PessimisticLock 2, Prewrite 2, TSO 2"),
         ],
     },
     // `bulk_insert`'s many rows in one statement. Rolled back: a delete after
@@ -233,8 +233,8 @@ const SHAPES: &[Shape] = &[
             ("rollback", &[]),
         ],
         cost: [
-            cost(586, 81599, 439, 35360, "TSO 1"),
-            cost(586, 81599, 439, 35360, "TSO 1"),
+            cost(580, 79035, 427, 34656, "TSO 1"),
+            cost(582, 79391, 437, 34656, "TSO 1"),
         ],
     },
 ];
@@ -766,6 +766,11 @@ fn goroutines_parking_in_reads_hold_no_runtime_guard() {
 /// on a goroutine over the in-process store: the local yardstick for generic
 /// per-statement work (`STMT_LOOPS` iterations, default 20000; run it with
 /// the `bench` profile, which optimizes as a release build does).
+///
+/// `STMT_SESSIONS=N` (default 1) takes turns between N sessions, a statement
+/// each, as a server's workers do between connections: with a few hundred, a
+/// session's state has left the CPU's caches when its next statement comes,
+/// and the time includes loading it.
 #[test]
 #[ignore = "benchmark: prints microseconds per statement shape"]
 fn sysbench_statement_shapes_cost() {
@@ -808,7 +813,19 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
         ("random_points", &random_points),
         ("random_ranges", &random_ranges),
     ];
-    let prepared: Vec<_> = shapes.iter().map(|(_, sql)| session.prepare_stmt(sql).unwrap()).collect();
+    let connections: usize = std::env::var("STMT_SESSIONS").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let domain = crate::domain::mock_store::domain_of(&session).expect("a mock store session");
+    let mut sessions = vec![session];
+    for _ in 1..connections {
+        let mut session = domain.new_session().expect("another session");
+        session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "%", "root", "%"));
+        session.run("use test").unwrap();
+        sessions.push(session);
+    }
+    let prepared: Vec<Vec<_>> = sessions
+        .iter_mut()
+        .map(|session| shapes.iter().map(|(_, sql)| session.prepare_stmt(sql).unwrap()).collect())
+        .collect();
     let pad = || Str(vec![b'7'; 59]);
     let c = || Str(vec![b'3'; 119]);
     let params = |shape: usize, i: usize| -> Vec<tidb_param::PreparedValue> {
@@ -830,10 +847,12 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
     // `STMT_TEXT=1`: the statements as text, parsed and planned each time
     // (sysbench's `--db-ps-mode=disable`).
     let text = std::env::var("STMT_TEXT").is_ok();
-    let execute = |session: &mut Session, shape: usize, i: usize| {
+    let execute = |sessions: &mut [Session], shape: usize, i: usize| {
         let values = params(shape, i);
+        let connection = i % sessions.len();
+        let session = &mut sessions[connection];
         if !text {
-            drop(session.execute_prepared_stmt(&prepared[shape], &values).unwrap());
+            drop(session.execute_prepared_stmt(&prepared[connection][shape], &values).unwrap());
             return;
         }
         let mut sql = String::with_capacity(512);
@@ -850,10 +869,10 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
     };
     let mut report = String::new();
     for (shape, (name, _)) in shapes.iter().enumerate() {
-        let run = |session: &mut Session, i: usize| {
-            execute(session, shape, i);
+        let run = |sessions: &mut [Session], i: usize| {
+            execute(sessions, shape, i);
             if shape == 7 {
-                execute(session, 8, i);
+                execute(sessions, 8, i);
             }
         };
         if shape == 8 {
@@ -866,11 +885,16 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
         }
         let loops = if matches!(shape, 1..=4 | 9..) { loops / 10 } else { loops };
         for i in 0..loops / 10 {
-            run(&mut session, i);
+            run(&mut sessions, i);
         }
-        let cost = statement_cost(loops, |i| run(&mut session, i));
+        let cost = statement_cost(loops, |i| run(&mut sessions, i));
         let name = if shape == 7 { "delete+insert" } else { name };
         report.push_str(&format!("{cost}  {name}\n"));
+    }
+    // The statement context alone, which every statement above builds.
+    if only.as_ref().is_none_or(|only| only.split(',').any(|only| only == "context")) {
+        let cost = statement_cost(loops * 10, |i| drop(sessions[i % connections].statement_context(false)));
+        report.push_str(&format!("{cost}  statement context\n"));
     }
     // sysbench's write transaction: BEGIN, two updates, delete + insert, COMMIT.
     if only.as_ref().is_some_and(|only| !only.split(',').any(|only| only == "write")) {
@@ -878,9 +902,9 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
         return;
     }
     let cost = statement_cost(loops / 4, |i| {
-        session.run("begin").unwrap();
-        (5..=8).for_each(|shape| execute(&mut session, shape, i));
-        session.run("commit").unwrap();
+        sessions[i % connections].run("begin").unwrap();
+        (5..=8).for_each(|shape| execute(&mut sessions, shape, i));
+        sessions[i % connections].run("commit").unwrap();
     });
     report.push_str(&format!("{cost}  write transaction\n"));
     eprint!("{report}");

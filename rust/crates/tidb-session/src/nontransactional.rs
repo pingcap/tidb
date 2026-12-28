@@ -32,10 +32,9 @@ use tidb_executor::exec_stmt_observation::ExecStmtObservation as _;
 use tidb_log::{Field, Value};
 use tidb_hack::GoCaseCompare;
 
-use crate::{Session, StmtOutput};
+use tidb_model::column::EXTRA_HANDLE_NAME;
 
-/// Go `model.ExtraHandleName`.
-const EXTRA_HANDLE_NAME: &str = "_tidb_rowid";
+use crate::{Session, StmtOutput};
 
 /// The flags Go restores both the condition of the shard SELECT and every
 /// split statement with.
@@ -1329,6 +1328,7 @@ fn value_expr(datum: &Datum, field_type: &FieldType) -> Option<Expr> {
         value: tidb_ast::ParamValue::new(tidb_expr::ValueExprDatum {
             datum: datum.clone(),
             field_type: field_type.clone(),
+            system_variable: false,
         }),
         restored: value_literal(datum, field_type)?.restore_with_flags(restore_flags()),
     }))

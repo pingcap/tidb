@@ -1897,10 +1897,10 @@ fn a_metric_table_queries_the_prometheus_pd_names_like_go() {
         r#"{"status":"error","errorType":"bad_data","error":"parse error"}"#.to_owned(),
     ]);
     let (pd, pd_server) = serve(vec![format!(r#"{{"pd-server":{{"metric-storage":"http://{prometheus}"}}}}"#)]);
-    init_prometheus_addr(Some(Arc::new(Etcd(pd))), &Default::default());
-
     let mut session = Session::new();
+    // The session's domain installs its own store's etcd client, none here.
     session.run("set @@time_zone='+00:00'").unwrap();
+    init_prometheus_addr(Some(Arc::new(Etcd(pd))), &Default::default());
     session.run("set @@tidb_metric_query_step=30").unwrap();
     let sql = "select instance, job, value, time is not null from metrics_schema.up \
                where time >= '2019-12-23 12:00:00' and time <= '2019-12-23 12:30:00' and job = 'tidb'";

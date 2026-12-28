@@ -23,7 +23,7 @@ use std::time::Instant;
 
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_charset::Collation;
-use tidb_planner_rule::pruned_ids_from_ranger;
+use tidb_planner_core_rule::rule_partition_processor::pruners::pruned_ids_from_ranger;
 use tidb_model::partition::{PartitionDefinition, PartitionInfo};
 use tidb_table::partition_routing::{PartitionKind, PartitionExpr, RangeColumnBound};
 use tidb_expr::{column::Column, expression::Expression};

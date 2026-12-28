@@ -369,9 +369,6 @@ pub struct NodeConn {
     buffer: MutationBuffer,
     /// This connection's id, the registry's key.
     connection_id: u64,
-    /// Go `QueryCtx.AffectedRows` / `LastInsertID` of the last statement
-    /// Go `QueryCtx.ExecuteStmt` answered without a result set.
-    ok_packet: WriteOutcome,
     /// Go `LoadDataVarKey` / `LoadStatsVarKey`: the statement a LOCAL load
     /// parked until the connection brings the client's file.
     parked_local_infile: Option<ParkedLocalInfile>,
@@ -1395,20 +1392,19 @@ impl<'s> ClusterServerSession<'s> {
     ) -> Result<QueryResult<'s>, MysqlError> {
         let trace = trace_of(stmt);
         // Go `Compile`'s errors, which `TiDBContext.ExecuteStmt` files.
-        if let Err(error) = tidb_executor::trace::check(trace, &*self.session) {
+        let schema = tidb_executor::trace::check(trace, &*self.session).map_err(|error| {
             let error = MysqlError::from(error);
             self.session.log_compile_failure(sql, &(&error).into());
             self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
-            return Err(error);
-        }
+            error
+        })?;
         tidb_executor::trace::refuse_trace_plan(trace).map_err(MysqlError::unknown)?;
         // Go writeChunks allocates the TraceExec record set's chunk before
         // Next calls executeChild. The materialized row builder must reserve
         // those columns before any of the child's executors can take them.
         self.session.reset_chunk_allocator();
         let _ = self.session.statement_context(false);
-        let columns = tidb_executor::trace::result_columns(&trace.format)
-            .map_err(MysqlError::unknown)?;
+        let columns = tidb_planner::show_schema::result_columns(&schema);
         let field_types: Vec<_> = columns.iter().map(|(_, field)| field.clone()).collect();
         let chunk = self.session.result_write_chunk_for(&field_types);
         let nested = std::mem::replace(&mut self.session.nested_chunk_alloc, true);
@@ -1421,16 +1417,17 @@ impl<'s> ClusterServerSession<'s> {
             tidb_executor::trace::trace_exec_next(&mut self.reborrow(), trace)
         }));
         self.session.forget_traced_statement();
-        self.session.finish_routed_statement_observation_with_error(matches!(&traced, Ok(Ok(_))), 0, None);
+        self.session.finish_routed_statement_observation_with_error(traced.is_ok(), 0, None);
         self.session.nested_chunk_alloc = nested;
         self.session.connection_writes_results = writes;
         // A child error becomes a trace event, not a failed client command.
         self.session.chunk_alloc_failed = alloc_failed;
-        let (columns, result_rows) = match traced {
-            Ok(rendered) => rendered.map_err(MysqlError::unknown)?,
+        let result_rows = match traced {
+            Ok(rows) => rows,
             Err(panic) => std::panic::resume_unwind(panic),
         };
-        let columns = crate::domain::pipeline_session::select_fields(&columns);
+        let names = tidb_datatype::OutputNames::shared(std::sync::Arc::new(schema.1));
+        let columns = crate::domain::pipeline_session::result_set_fields(&columns, (&names, ""));
         // Go `recordSet.Next` counts TRACE's own rows over those of the
         // statement it ran.
         tidb_executor::record_set::RecordSetSession::set_found_rows(&mut *self.session, result_rows.len() as u64);
@@ -1448,21 +1445,6 @@ impl<'s> ClusterServerSession<'s> {
         stmt: &tidb_ast::Stmt,
         executor: &CompiledExecutor,
     ) -> Result<StatementRoute, MysqlError> {
-        // The BDR role lives in the cluster's meta key; the session answers
-        // from the store this node installed. Without one, answering from
-        // the node's own catalog would report or set a role no other node
-        // sees.
-        if matches!(stmt, Stmt::Admin(admin) if matches!(
-            admin.as_ref(),
-            tidb_ast::AdminStmt::SetBdrRole(_)
-                | tidb_ast::AdminStmt::UnsetBdrRole
-                | tidb_ast::AdminStmt::ShowBdrRole
-        )) && !self.session.has_bdr_role_store()
-        {
-            return Err(MysqlError::unknown(
-                "ADMIN SET/UNSET/SHOW BDR ROLE needs this node's TiKV meta store",
-            ));
-        }
         match executor {
             // Go `SimpleExec.Next` switches on the statement node.
             CompiledExecutor::Simple(planned) => {
@@ -1701,51 +1683,11 @@ impl<'s> ClusterServerSession<'s> {
     fn runs_in_own_transaction(&self) -> bool {
         self.node.txn.explicit().is_none() && !self.session.in_transaction() && self.session.is_autocommit()
     }
-
-    /// Go `preSplitAndScatterTable` after CREATE TABLE, on a node whose
-    /// `split-table` is on (Go `EnableSplitTableRegion`).
-    fn pre_split_created_tables(&mut self, created: &[i64]) {
-        if created.is_empty() {
-            return;
-        }
-        let regions = self.session.region_store();
-        let scatter_scope = self
-            .session
-            .vars()
-            .scatter_region().to_owned();
-        let session_zone = self.session.vars().session_time_zone();
-        let timeout = self.session.vars().split_region_timeout();
-        let loaded = self.node.catalog.get_latest();
-        for id in created {
-            let found = loaded.table_info_by_id(*id);
-            if let Some(table) = found {
-                tidb_ddl::pre_split::pre_split_and_scatter_table(
-                    &regions,
-                    &table.read(),
-                    &scatter_scope,
-                    &session_zone,
-                    timeout,
-                );
-            }
-        }
-    }
-
 }
 
 /// Go `session.Session`'s reads of the last statement a server connection
 /// ran, which the driver's `QueryCtx` answers the wire with.
 impl Session {
-    /// Go `session.AffectedRows`: the OK packet's count.
-    pub fn affected_rows(&self) -> u64 {
-        self.node().ok_packet.affected_rows
-    }
-
-    /// Go `session.LastInsertID`: the OK packet's id, not `LAST_INSERT_ID()`
-    /// ([`Session::last_insert_id`]).
-    pub fn statement_last_insert_id(&self) -> u64 {
-        self.node().ok_packet.last_insert_id
-    }
-
     /// Go `ctx.Value(LoadDataVarKey)` / `ctx.Value(LoadStatsVarKey)`: the
     /// client-local path the last statement parked.
     pub fn local_infile_request(&self) -> Option<String> {
@@ -1760,11 +1702,7 @@ impl Session {
 /// steps the node takes for it.
 impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
     fn clear_ddl_job_in_queue(&mut self) {
-        self.session
-            .process_plan_info
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_ddl_job_in_queue = false;
+        tidb_stmtctx::ProcessPlanInfo::set_ddl_job_in_queue(&self.session.process_plan_info, false);
     }
 
     /// Go `DDLExec.toErr` over `DDLExec.Next`'s error path.
@@ -1807,7 +1745,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         table: &str,
         count: u64,
         labels: &[String],
-    ) -> Result<Option<i64>, tidb_driver_error::DriverError> {
+    ) -> Result<(), tidb_driver_error::DriverError> {
         let service = Arc::clone(&self.domain_services().ddl);
         tidb_executor::ddl_exec::DdlExecSession::run_set_tiflash_replica(&mut *self.session, 
             sql,
@@ -1828,7 +1766,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         name: &str,
         or_replace: bool,
         info: &tidb_model::TableInfo,
-    ) -> Result<Option<i64>, tidb_driver_error::DriverError> {
+    ) -> Result<(), tidb_driver_error::DriverError> {
         let service = Arc::clone(&self.domain_services().ddl);
         tidb_executor::ddl_exec::DdlExecSession::run_create_view(&mut *self.session, 
             sql,
@@ -1846,7 +1784,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         sql: &str,
         parsed: &Stmt,
         job: tidb_ddl::JobWrapper,
-    ) -> Result<Option<i64>, tidb_driver_error::DriverError> {
+    ) -> Result<(), tidb_driver_error::DriverError> {
         let service = Arc::clone(&self.domain_services().ddl);
         tidb_executor::ddl_exec::DdlExecSession::run_ddl_job_wrapper(&mut *self.session, sql, parsed, job, service.as_ref())
     }
@@ -2054,17 +1992,13 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         &mut self,
         sql: &str,
         parsed: &Stmt,
-    ) -> Result<Option<i64>, tidb_driver_error::DriverError> {
+    ) -> Result<(), tidb_driver_error::DriverError> {
         let service = Arc::clone(&self.domain_services().ddl);
         tidb_executor::ddl_exec::DdlExecSession::run_executor_statement(&mut *self.session, sql, parsed, service.as_ref())
     }
 
     fn tiflash_store_count(&self) -> Result<u64, String> {
         self.domain_services().ddl.tiflash_store_count()
-    }
-
-    fn pre_split_created_tables(&mut self, created: &[i64]) {
-        ClusterServerSession::pre_split_created_tables(self, created);
     }
 }
 
@@ -2117,9 +2051,6 @@ impl<'s> ClusterServerSession<'s> {
         if self.node.domain.is_none() && matches!(stmt, Stmt::Ddl(_)) {
             return Err(MysqlError::unknown("DDL is not supported in cross keyspace session"));
         }
-        // Go builds a fresh statement context per statement: the previous
-        // statement's counts and any file exchange it left unfinished end here.
-        self.node.ok_packet = WriteOutcome::default();
         self.node.txn.events_mut().begin_stmt();
         // Go `PrepareTxnCtx`'s `decideTxnMode`, before the statement plans.
         self.session.decide_autocommit_statement_txn_mode(stmt);
@@ -2262,7 +2193,7 @@ impl<'s> ClusterServerSession<'s> {
         match executed {
             Ok(outcome) => {
                 self.session.count_executed_statement();
-                self.node.ok_packet = outcome;
+                self.session.set_statement_outcome(outcome);
                 Ok(Executed::Done(outcome))
             }
             Err(error) => {
@@ -2293,7 +2224,8 @@ impl<'s> ClusterServerSession<'s> {
         let parked = self.node.parked_local_infile.take().ok_or_else(|| {
             MysqlError::unknown("statement did not request a client-local file")
         })?;
-        self.node.ok_packet = self.execute_local_infile_parsed(&parked.sql, &parked.stmt, &parked.path, &file)?;
+        let outcome = self.execute_local_infile_parsed(&parked.sql, &parked.stmt, &parked.path, &file)?;
+        self.session.set_statement_outcome(outcome);
         Ok(())
     }
 
@@ -2349,7 +2281,6 @@ impl<'s> ClusterServerSession<'s> {
                     .prepare_ast_parsed(sql, parsed.clone())
                     .map_err(MysqlError::from)
             })?;
-        let parameter_count = prepared_ast.parameter_count();
         let kind = self.session.statement_kind_parsed(prepared_ast.statement());
         if kind == StmtKind::Write {
             // A prepared DDL is admitted here and executed at EXECUTE, so a
@@ -2376,39 +2307,11 @@ impl<'s> ClusterServerSession<'s> {
             // dedicated SQL route at EXECUTE and must not be run through the
             // ordinary statement driver.
             if !matches!(prepared_ast.statement(), tidb_ast::Stmt::Dml(_)) {
-                return Ok(PreparedGeneral::with_routed_ast(prepared_ast));
+                return Ok(PreparedGeneral::with_routed_ast(prepared_ast, &self.session.vars().current_db));
             }
-            return Ok(PreparedGeneral::with_prepared_ast(prepared_ast, Vec::new()));
+            return Ok(PreparedGeneral::with_prepared_ast(prepared_ast, &self.session.vars().current_db));
         }
-        // Go reports a query's result columns at PREPARE time from the
-        // prepared plan schema. It does not execute the query with every
-        // marker bound to NULL; doing so can make a large range scan during
-        // COM_STMT_PREPARE (and can pin a transaction under autocommit=0).
-        // The bound AST carries NULL markers solely for type inference. The
-        // plan-only path does not open or drain an executor.
-        let probe: Vec<tidb_datatype::Datum> =
-            std::iter::repeat_n(tidb_datatype::Datum::Null, parameter_count).collect();
-        let bound_probe = prepared_ast.bind(&probe).map_err(MysqlError::from)?;
-        let result_columns = match self.session.plan_bound_prepared_columns(bound_probe) {
-            Ok(fields) => fields,
-            // A variable error (Go's `variable` package) is the statement's
-            // own failure and is reported at prepare time.
-            Err(error)
-                if error.clone().to_mysql_error().identity.is_some_and(|identity| {
-                    identity.class() == tidb_terror::TerrorClass::Variable
-                }) =>
-            {
-                return Err(MysqlError::from(error))
-            }
-            // A query whose metadata cannot be resolved without real values
-            // reports none at prepare time, matching the existing wire
-            // fallback. Such shapes remain on the ordinary execute path.
-            Err(_) => Vec::new(),
-        };
-        Ok(PreparedGeneral::with_prepared_ast(
-            prepared_ast,
-            result_columns,
-        ))
+        Ok(PreparedGeneral::with_prepared_ast(prepared_ast, &self.session.vars().current_db))
     }
 
 
@@ -2419,9 +2322,6 @@ impl<'s> ClusterServerSession<'s> {
         statement: &PreparedGeneral,
         values: &[tidb_param::PreparedValue],
     ) -> Result<GeneralExecuteOutcome<'s>, MysqlError> {
-        // Go builds a fresh statement context per statement, so the previous
-        // statement's counts (`session.AffectedRows`) end here.
-        self.node.ok_packet = WriteOutcome::default();
         self.node.txn.events_mut().begin_stmt();
         self.session.restore_statement_variables();
         self.session.reset_plan_cache_tracker();
@@ -2485,7 +2385,7 @@ impl<'s> ClusterServerSession<'s> {
                 self.session.routed_uncacheable_reason = None;
                 self.session.set_binary_prepared_execution(false);
                 if let Some(outcome) = result? {
-                    self.node.ok_packet = outcome;
+                    self.session.set_statement_outcome(outcome);
                     return Ok(GeneralExecuteOutcome::Write(outcome));
                 }
             }
@@ -2663,17 +2563,15 @@ impl<'s> ClusterServerSession<'s> {
             // The shape is structural: the unbound template has the bound
             // statement's.
             match prepared_ast.filter(|_| checked_unbound) {
-                Some(prepared) => prepared.lock_clauses().query_shape(self.session.vars().shared_lock_promotion()),
-                None => bound_template.as_ref().map_or(StatementReadShape::Unknown, |bound| {
-                    self.session.statement_read_shape_bound(bound)
-                }),
+                Some(prepared) => tidb_executor::access_path::query_shape(prepared.has_lock_clause()),
+                None => bound_template.as_ref().map_or(StatementReadShape::Unknown, tidb_executor::access_path::statement_read_shape),
             }
         } else if direct_dml {
             StatementReadShape::Write
         } else {
             bound_template.as_ref().map_or_else(
                 || self.session.statement_read_shape(&sql, &params),
-                |bound| self.session.statement_read_shape_bound(bound),
+                tidb_executor::access_path::statement_read_shape,
             )
         };
         if effective.is_some_and(|stmt| matches!(stmt, Stmt::Query(_))) {
@@ -2890,7 +2788,7 @@ impl<'s> ClusterServerSession<'s> {
             affected_rows,
             last_insert_id: self.session.statement_insert_id(),
         };
-        self.node.ok_packet = outcome;
+        self.session.set_statement_outcome(outcome);
         Ok(GeneralExecuteOutcome::Write(outcome))
     }
 
@@ -2929,7 +2827,7 @@ impl<'s> ClusterServerSession<'s> {
         rows: Vec<Vec<tidb_datatype::Datum>>,
     ) -> QueryResult<'s> {
         let source = MaterializedResultSetSource::new(
-            crate::domain::pipeline_session::select_fields(columns),
+            crate::domain::pipeline_session::result_set_fields(columns, self.session.last_result_output_names()),
             rows,
         );
         QueryResult::new(Box::new(source))
@@ -3011,7 +2909,6 @@ impl<'s> ClusterServerSession<'s> {
         path: &str,
         file: &std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
     ) -> Result<WriteOutcome, MysqlError> {
-        self.session.clear_statement_message();
         if matches!(stmt, Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::LoadData(_)))
         {
             // The load is an ordinary write over the client's file.
@@ -3089,8 +2986,8 @@ impl<'s> ClusterServerSession<'s> {
             let compile_started = tidb_goruntime::time::Instant::now();
             compile_simple_statement(sql);
             self.session.observe_compile_duration(compile_started.elapsed());
+            self.session.begin_routed_statement_warnings();
             self.session.begin_routed_statement_observation(sql, stmt);
-            self.session.clear_statement_message();
         }
         let result = self
             .control_transaction_parsed_inner(sql, stmt)
@@ -3225,7 +3122,6 @@ impl<'s> ClusterServerSession<'s> {
             self.session.start_statement_transaction_scope();
         }
         self.session.count_txn_statement(self.node.txn.explicit().is_none());
-        self.session.clear_statement_message();
         // No plan the previous statement compiled outlives it.
         self.session.clear_precompiled_statement();
         // A statement without a query result leaves no result field names.
@@ -3984,8 +3880,6 @@ impl crate::stored_state_service::PendingSysvarChange for ClusterPendingSysvarCh
 
 struct ClusterDdlService {
     ddl: Arc<dyn ClusterDdl>,
-    /// The node's latest schema (Go the DDL's `infoCache.GetLatest()`).
-    catalog: Arc<InfoCache>,
     /// The domain whose system sessions the job commands run on.
     domain: Weak<Domain>,
 }
@@ -4143,40 +4037,9 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
             .collect())
     }
 
-    fn check_cached_table_ddl(
-        &self,
-        stmt: &Stmt,
-        current_db: &str,
-    ) -> Result<(), tidb_driver_error::DriverError> {
-        tidb_ddl::cluster_ddl::cached_table::check_cached_table_ddl(
-            &self.catalog.get_latest(),
-            current_db,
-            stmt,
-        )
-        .map_err(tidb_driver_error::DriverError::Mysql)
-    }
-
     fn tiflash_store_count(&self) -> Result<u64, String> {
         self.ddl.tiflash_store_count().map_err(|error| error.message)
     }
-}
-
-
-/// Spawns the TiFlash replica availability poller over the node's catalog
-/// watch and DDL executor; it reaches PD through the TiFlash replica manager
-/// the node installed over the store's PD HTTP client (Go
-/// `initTiFlashReplicaManager` over `is.pdHTTPCli`). A store without a PD
-/// HTTP client simply never flips availability; the read path answers
-/// accordingly.
-#[must_use]
-pub fn build_tiflash_replica_poll(
-    catalog: std::sync::Arc<tidb_infoschema_issyncer::catalog_watch::InfoCache>,
-    pd_http_client: Option<tikv_client::pd_http::Client>,
-    ddl: Arc<dyn tidb_ddl::tiflash_replica_manager::TiFlashReplicaControl>,
-    scope: tidb_ddl::tiflash_replica_manager::KeyspaceScope,
-) -> Option<tidb_ddl::tiflash_replica_manager::TiFlashReplicaPoller> {
-    pd_http_client?;
-    Some(tidb_ddl::tiflash_replica_manager::TiFlashReplicaManager::new(catalog, ddl).in_keyspace(scope).spawn())
 }
 
 #[cfg(test)]

@@ -39,6 +39,32 @@
         );
     }
 
+    /// Go `buildPhysicalIndexLookUpReaders`: under `READ-COMMITTED`,
+    /// `ADMIN CHECK` reads only the indexes public in the latest schema. The
+    /// latest image here is the one before the table, so it has none.
+    #[test]
+    fn admin_check_skips_an_index_the_latest_schema_dropped_under_read_committed() {
+        let mut catalog = tidb_infoschema_perfschema::mock_catalog();
+        let latest = Arc::clone(catalog.clone().latest_index_schema());
+        crate::run_create_table_on("CREATE TABLE t(a INT PRIMARY KEY, b INT, KEY ib(b))", &mut catalog).unwrap();
+        let checked = |connection_id, repeatable_read| {
+            let ctx = crate::StmtContext::for_query()
+                .with_connection_id(Some(connection_id))
+                .with_latest_info_schema(tidb_sessionctx::LatestInfoSchema::new(Arc::clone(&latest)))
+                .with_index_lookup_push_down_session(tidb_sessionctx::IndexLookupPushDownSession {
+                    repeatable_read,
+                    ..tidb_sessionctx::IndexLookupPushDownSession::default()
+                });
+            super::planner_bridge::admin_check_table_plan(&catalog, DEFAULT_DATABASE, &ctx, DEFAULT_DATABASE, "t", None)
+                .unwrap()
+                .index_infos
+                .len()
+        };
+        assert_eq!(checked(1, true), 1, "a repeatable read checks the indexes of its own schema");
+        assert_eq!(checked(1, false), 0, "a read-committed one checks the latest schema's");
+        assert_eq!(checked(0, false), 1, "an internal session never looks at the latest schema");
+    }
+
     /// The planner's schema view is Go's immutable per-version `InfoSchema`:
     /// one value shared by every statement and every clone that plans the
     /// same image, and rebuilt by any mutation -- including a schema change

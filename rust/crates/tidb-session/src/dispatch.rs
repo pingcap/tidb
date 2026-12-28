@@ -98,7 +98,7 @@ pub(crate) fn do_projection_query(exprs: &[tidb_ast::Expr]) -> Result<Stmt, Driv
 /// or set-operation wrapper, so those statements must populate the MDL map
 /// even under autocommit.
 pub(crate) fn query_has_lock(stmt: &Stmt) -> bool {
-    tidb_executor::access_path::LockClauses::of(stmt).any()
+    tidb_executor::access_path::has_lock_clause(stmt)
 }
 
 /// A planner-owned SELECT tree offered to the ordinary statement executor.
@@ -1351,9 +1351,6 @@ impl Session {
         sql: &str,
         privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
     ) -> Result<StmtOutput, DriverError> {
-        // go's stats meta bumps the target table's row count on every INSERT
-        // (`stats_meta.count`), which `I_S.TABLES`' TABLE_ROWS reads back.
-        let mut stats_update: Option<(String, String, i64)> = None;
         let parameters = execution.parameters();
         let output = execution
             .with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, digest, preprocessed, .. }| {
@@ -1395,36 +1392,13 @@ impl Session {
                 if let Some((entry, tree)) = kept {
                     entry.put_back(tree);
                 }
-                let output = output?;
-                if let (StmtOutput::Affected(count), tidb_ast::Stmt::Dml(dml)) =
-                    (&output, statement)
-                {
-                    if let tidb_ast::DmlStmt::Insert(insert) = dml.as_ref() {
-                        let name = insert.table.last().cloned();
-                        let database = insert
-                            .table
-                            .len()
-                            .ge(&2)
-                            .then(|| insert.table[0].to_string())
-                            .unwrap_or_else(|| self.vars.current_db.clone());
-                        if let Some(name) = name {
-                            stats_update = Some((database, name.to_string(), *count as i64));
-                        }
-                    }
-                }
-                Ok::<_, DriverError>(output)
+                output
             })
             .ok_or_else(|| {
                 DriverError::unsupported(
                     "cached DML plan generation changed before executor construction",
                 )
             })??;
-        if let Some((database, name, delta)) = stats_update {
-            let _ = self.with_catalog_mut(|catalog| {
-                catalog.adjust_table_row_count(&database, &name, delta);
-                Ok::<_, DriverError>(())
-            });
-        }
         self.vars.found_in_plan_cache = execution.cache_hit();
         Ok(output)
     }
@@ -1451,6 +1425,7 @@ impl Session {
                         table_names: tidb_planner::preprocess::TableNames::Shared(std::sync::Arc::clone(&kept.table_names)),
                         has_as_of: kept.has_as_of,
                         ignore_calc_found_rows: kept.ignore_calc_found_rows,
+                        for_share_lock_enabled_by_noop: kept.for_share_lock_enabled_by_noop,
                         ..Default::default()
                     };
                     return Some((tree.clone(), scan, Some((kept, (tree, params)))));
@@ -1477,6 +1452,7 @@ impl Session {
                     table_names: scan.table_names.share(),
                     has_as_of: scan.has_as_of,
                     ignore_calc_found_rows: scan.ignore_calc_found_rows,
+                    for_share_lock_enabled_by_noop: scan.for_share_lock_enabled_by_noop,
                     spare: std::sync::Mutex::new(None),
                 });
                 slot.set(std::sync::Arc::clone(&entry));
@@ -3170,9 +3146,6 @@ impl Session {
         self.try_add_extra_limit(&mut stmt);
         // Only an allocating INSERT sets it; every other statement reports 0.
         self.vars.statement_insert_id = 0;
-        // The Apply channel describes THIS statement's plan.
-        self.planned_apply
-            .store(false, std::sync::atomic::Ordering::Relaxed);
         // Go's statement context starts without `ReadFromTableCache` and
         // without `WaitLockLeaseTime`.
         self.stmt_ctx_shared.set_read_from_table_cache(false);
@@ -3248,7 +3221,8 @@ impl Session {
             && non_prepared.is_none()
             && matches!(&stmt, Stmt::Query(query) if matches!(query.as_ref(),
                 tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_none()))
-            && self.statement_read_shape_bound(&stmt) == tidb_executor::access_path::StatementReadShape::LockingRead
+            && query_has_lock(&stmt)
+            && !self.stmt_ctx_shared.for_share_lock_enabled_by_noop()
         {
             let (compiled, ctx) = self.compile_locking_query(stmt, binding, warnings_start)?;
             return self
@@ -3853,6 +3827,7 @@ struct CachedDmlPreprocess {
     table_names: std::sync::Arc<[(tidb_ast::Name, tidb_ast::Name)]>,
     has_as_of: bool,
     ignore_calc_found_rows: bool,
+    for_share_lock_enabled_by_noop: bool,
     /// The bound tree of the last execution, which the next one binds again
     /// (Go `PlanCacheStmt.PreparedAst` and its `Params`). An execution keeps
     /// it out of here while it runs, so no other execution binds it then.

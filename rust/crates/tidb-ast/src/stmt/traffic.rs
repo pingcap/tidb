@@ -227,7 +227,9 @@ impl RefreshStatsStmt {
     }
 }
 
-pub(crate) fn dedup_stats_objects(objects: &mut Vec<StatsObject>) {
+/// Go `dedupStatsObjects`: a global object covers everything, a database its
+/// tables, and repeats go.
+pub fn dedup_stats_objects(objects: &mut Vec<StatsObject>) {
     let mut databases = HashSet::new();
     let mut tables = HashSet::new();
     let mut result = Vec::with_capacity(objects.len());

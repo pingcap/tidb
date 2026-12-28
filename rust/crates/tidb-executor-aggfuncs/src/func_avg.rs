@@ -17,9 +17,10 @@
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
-use tidb_datatype::{Datum, Decimal, MyDecimal, MAX_DECIMAL_SCALE, MYDECIMAL_STRUCT_SIZE};
+use tidb_datatype::{Datum, Decimal, MyDecimal, MYDECIMAL_STRUCT_SIZE};
 use tidb_driver_error::ExecError;
 use tidb_goruntime::GoString;
+use tidb_mysql::consts::MaxDecimalScale;
 use tidb_set::{Float64SetWithMemoryUsage, StringToDecimalMapWithMemoryUsage};
 
 use crate::agg_func::{
@@ -93,7 +94,7 @@ fn append_decimal_average(base: &BaseAggFunc, sctx: &AggFuncUpdateContext, sum: 
     }
     let mut frac = base.ret_tp.decimal();
     if frac == -1 {
-        frac = MAX_DECIMAL_SCALE as i64;
+        frac = MaxDecimalScale;
     }
     let final_result = final_result.round_with_error(frac as i32, true).map_err(crate::aggfuncs::decimal_error)?;
     chk.append_datum(base.ordinal, &Datum::Decimal(final_result));

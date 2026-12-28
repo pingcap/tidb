@@ -18,19 +18,16 @@
 use tidb_jemalloc as _;
 
 use tidb_format_textrow::result_encoder::ResultEncoder;
+use tidb_mysql::consts::MaxLongBlobWidth;
+use tidb_mysql::types::{
+    BinaryFlag, EnumFlag, SetFlag, TypeLongBlob, TypeNewDate, TypeTiDBVectorFloat32,
+};
 use tidb_server_internal_column::dump_column;
 use tidb_server_internal_column::dump_column_with_default;
 use tidb_server_internal_column::ColumnDefault;
 use tidb_server_internal_column::ColumnInfo;
 use tidb_server_internal_column::BINARY_DEFAULT_COLLATION_ID;
-use tidb_server_internal_column::BINARY_FLAG;
 use tidb_server_internal_column::DEFAULT_COLLATION_ID;
-use tidb_server_internal_column::ENUM_FLAG;
-use tidb_server_internal_column::MAX_LONG_BLOB_WIDTH;
-use tidb_server_internal_column::SET_FLAG;
-use tidb_server_internal_column::TYPE_LONG_BLOB;
-use tidb_server_internal_column::TYPE_NEW_DATE;
-use tidb_server_internal_column::TYPE_TIDB_VECTOR_FLOAT32;
 
 fn source_column() -> ColumnInfo {
     ColumnInfo {
@@ -43,7 +40,7 @@ fn source_column() -> ColumnInfo {
         charset: BINARY_DEFAULT_COLLATION_ID,
         flag: 0,
         decimal: 3,
-        type_code: TYPE_NEW_DATE,
+        type_code: TypeNewDate,
         default_value: None,
     }
 }
@@ -145,10 +142,10 @@ fn metadata_name_limit_is_the_exact_source_byte_prefix() {
 #[test]
 fn vector_float32_metadata_projection_matches_source() {
     let mut column = source_column();
-    column.type_code = TYPE_TIDB_VECTOR_FLOAT32;
+    column.type_code = TypeTiDBVectorFloat32;
     column.charset = BINARY_DEFAULT_COLLATION_ID;
     column.column_length = 19;
-    column.flag = BINARY_FLAG | ENUM_FLAG | SET_FLAG;
+    column.flag = (BinaryFlag as u16) | (EnumFlag as u16) | (SetFlag as u16);
     column.decimal = 9;
 
     let mut packet = Vec::new();
@@ -163,14 +160,14 @@ fn vector_float32_metadata_projection_matches_source() {
     offset += 2;
     assert_eq!(
         u32::from_le_bytes(packet[offset..offset + 4].try_into().unwrap()),
-        MAX_LONG_BLOB_WIDTH
+        (MaxLongBlobWidth as u32)
     );
     offset += 4;
-    assert_eq!(packet[offset], TYPE_LONG_BLOB);
+    assert_eq!(packet[offset], TypeLongBlob);
     offset += 1;
     assert_eq!(
         u16::from_le_bytes(packet[offset..offset + 2].try_into().unwrap()),
-        ENUM_FLAG | SET_FLAG
+        (EnumFlag as u16) | (SetFlag as u16)
     );
     offset += 2;
     assert_eq!(packet[offset], column.decimal);

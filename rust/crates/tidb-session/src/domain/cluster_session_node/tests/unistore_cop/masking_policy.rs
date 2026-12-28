@@ -176,14 +176,14 @@ fn masking_policy_statements_check_and_store_like_go() {
         refused(&mut session, "create masking policy pt on tt(c) as c"),
         "1146|Table 'test.tt' doesn't exist"
     );
-    // Go `checkMaskingPolicyOnModifyColumn`.
+    // Go `GetModifiableColumnJob` answers before `checkMaskingPolicyOnModifyColumn`.
     for sql in [
         "alter table t modify column c json",
         "alter table t change column c c2 json",
     ] {
         assert_eq!(
             refused(&mut session, sql),
-            "8200|Unsupported masking policy on unsupported column type",
+            "8200|Unsupported modify column: masked column type/length/precision/charset/collation change is forbidden",
             "{sql}"
         );
     }
@@ -769,7 +769,7 @@ fn test_masking_policy_modify_column_guard_charset_legacy_metadata() {
                 Ok(())
             })
             .unwrap();
-        stack._reloader.waker().nudge();
+        stack.workers.reloader.waker().nudge();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while stack.factory.catalog.get_latest().schema_meta_version() < version {
             assert!(std::time::Instant::now() < deadline, "the legacy table did not load");

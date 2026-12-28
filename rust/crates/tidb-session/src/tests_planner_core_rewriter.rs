@@ -32,13 +32,7 @@ fn prepared_metadata_validates_variable_scope_without_execution() {
         assert_eq!(error.to_mysql_error().code, code, "{sql}");
     }
     let prepared = session.prepare_ast("SELECT @@autocommit").unwrap();
-    assert_eq!(
-        session
-            .plan_bound_prepared_columns(prepared.bind(&[]).unwrap())
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(prepared.result_columns().0.len(), 1);
 }
 
 /// Source: `pkg/planner/core/tests/rewriter.TestVariableRewritter`.

@@ -26,6 +26,7 @@ use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 
 use super::add_index::action_step;
+use super::table::job_args;
 use super::*;
 
 /// The job of Go `executor.createMaskingPolicyWithInfo`.
@@ -763,14 +764,7 @@ pub fn masking_policy_from_sys_table_row(row: &[Datum]) -> Result<MaskingPolicyI
 fn masking_policy_args(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<tidb_model::MaskingPolicyArgs, DdlPlanError> {
-    let args = tidb_model::get_masking_policy_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("masking policy job has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_masking_policy_args)?;
     let args = args.read().clone();
     Ok(args)
 }
@@ -795,13 +789,7 @@ fn finish_masking_policy_job(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     finished_state: SchemaState,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let diff = SchemaDiff {
-        action_type: active.job.type_,
-        schema_id: active.job.schema_id,
-        table_id: active.job.table_id,
-        ..SchemaDiff::default()
-    };
-    let write = schema_version_write(txn, active, diff, Vec::new())?;
+    let write = update_schema_version(txn, active, &[])?;
     active
         .job
         .finish_db_job(JobState::DONE, finished_state, write.schema_version, None);
@@ -893,7 +881,7 @@ pub(super) fn on_create_masking_policy(
         state => Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("masking policy"),
-                FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                schema_state_arg(state),
             ]),
         )),
     }

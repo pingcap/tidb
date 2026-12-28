@@ -21,32 +21,21 @@ use crate::column_resolver::ColumnResolver;
 use crate::wrap_cast::{
     type_of, wrap_with_cast_as_decimal, wrap_with_cast_as_duration, wrap_with_cast_as_int,
     wrap_with_cast_as_json, wrap_with_cast_as_real, wrap_with_cast_as_string,
-    wrap_with_cast_as_time, wrap_with_cast_as_vector_float32, MAX_BLOB_WIDTH,
+    wrap_with_cast_as_time, wrap_with_cast_as_vector_float32, 
 };
 use crate::{Columns, EvalError};
 use tidb_chunk::row::Row;
 use tidb_datatype::{
     Datum, EvalType, FieldType, FieldTypeBuilder, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH,
 };
+use tidb_datatype::MAX_FSP;
+use tidb_mysql::consts::{
+    MaxBlobWidth, MaxDateWidth, MaxDatetimeWidthNoFsp, MaxDatetimeWidthWithFsp,
+    MaxDurationWidthNoFsp, MaxDurationWidthWithFsp, MaxIntWidth, MaxRealWidth,
+};
 use tidb_proto::tipb::ScalarFuncSig;
 use tidb_terror::TerrorError;
 
-/// Go `mysql.MaxIntWidth`.
-const MAX_INT_WIDTH: i64 = 20;
-/// Go `mysql.MaxRealWidth`.
-const MAX_REAL_WIDTH: i64 = 23;
-/// Go `mysql.MaxDatetimeWidthWithFsp`: `YYYY-MM-DD HH:MM:SS.ffffff`.
-const MAX_DATETIME_WIDTH_WITH_FSP: i64 = 26;
-/// Go `mysql.MaxDurationWidthWithFsp`: `-838:59:59.000000`.
-const MAX_DURATION_WIDTH_WITH_FSP: i64 = 17;
-/// Go `types.MaxFsp`.
-const MAX_FSP: i64 = 6;
-/// Go `mysql.MaxDateWidth`.
-const MAX_DATE_WIDTH: i64 = 10;
-/// Go `mysql.MaxDatetimeWidthNoFsp`.
-const MAX_DATETIME_WIDTH_NO_FSP: i64 = 19;
-/// Go `mysql.MaxDurationWidthNoFsp`.
-const MAX_DURATION_WIDTH_NO_FSP: i64 = 10;
 
 /// What Go's `getFunction` reads from its `BuildContext`.
 pub trait BuildContext {
@@ -161,7 +150,7 @@ impl<R: ColumnResolver> BuildContext for ResolverBuildContext<'_, R> {
 /// Go `functionClass`.
 pub trait FunctionClass: Sync {
     /// Go `getFunction`: the builtin function over `args`. The argument
-    /// count is verified by the caller (`verify_args_by_count`, Go
+    /// count is verified by the caller (`verify_args_wrapper`, Go
     /// `verifyArgs`).
     fn get_function(
         &self,
@@ -610,7 +599,7 @@ impl BaseBuiltinFunc {
         const MEDIUM_BLOB_BOUNDARY: i64 = 65536;
         let mut tp = self.tp.clone();
         if tp.eval_type() == EvalType::String {
-            if tp.flen() >= MAX_BLOB_WIDTH {
+            if tp.flen() >= MaxBlobWidth {
                 tp.set_code(FieldTypeCode::LongBlob);
             } else if tp.flen() >= MEDIUM_BLOB_BOUNDARY {
                 tp.set_code(FieldTypeCode::MediumBlob);
@@ -627,7 +616,7 @@ impl BaseBuiltinFunc {
     /// Go `setDecimalAndFlenForDatetime`.
     pub(crate) fn set_decimal_and_flen_for_datetime(&mut self, fsp: i64) {
         self.tp.set_decimal_under_limit(fsp);
-        self.tp.set_flen_under_limit(MAX_DATETIME_WIDTH_NO_FSP + fsp);
+        self.tp.set_flen_under_limit(MaxDatetimeWidthNoFsp + fsp);
         if fsp > 0 {
             // Add the length for `.`.
             self.tp.set_flen_under_limit(self.tp.flen() + 1);
@@ -637,14 +626,14 @@ impl BaseBuiltinFunc {
     /// Go `setDecimalAndFlenForDate`.
     pub(crate) fn set_decimal_and_flen_for_date(&mut self) {
         self.tp.set_decimal(0);
-        self.tp.set_flen(MAX_DATE_WIDTH);
+        self.tp.set_flen(MaxDateWidth);
         self.tp.set_code(FieldTypeCode::Date);
     }
 
     /// Go `setDecimalAndFlenForTime`.
     pub(crate) fn set_decimal_and_flen_for_time(&mut self, fsp: i64) {
         self.tp.set_decimal_under_limit(fsp);
-        self.tp.set_flen_under_limit(MAX_DURATION_WIDTH_NO_FSP + fsp);
+        self.tp.set_flen_under_limit(MaxDurationWidthNoFsp + fsp);
         if fsp > 0 {
             // Add the length for `.`.
             self.tp.set_flen_under_limit(self.tp.flen() + 1);
@@ -719,10 +708,10 @@ pub(crate) fn new_return_field_type_for_base_builtin_func(
     };
     let mut field_type = match ret_type {
         EvalType::Int => binary(FieldTypeCode::LongLong)
-            .flen_set(MAX_INT_WIDTH)
+            .flen_set(MaxIntWidth)
             .build(),
         EvalType::Real => binary(FieldTypeCode::Double)
-            .flen_set(MAX_REAL_WIDTH)
+            .flen_set(MaxRealWidth)
             .decimal_set(UNSPECIFIED_LENGTH)
             .build(),
         EvalType::Decimal => binary(FieldTypeCode::NewDecimal).flen_set(11).build(),
@@ -734,19 +723,19 @@ pub(crate) fn new_return_field_type_for_base_builtin_func(
             .collation_set(&ec.collation)
             .build(),
         EvalType::Datetime => binary(FieldTypeCode::Datetime)
-            .flen_set(MAX_DATETIME_WIDTH_WITH_FSP)
+            .flen_set(MaxDatetimeWidthWithFsp)
             .decimal_set(MAX_FSP)
             .build(),
         EvalType::Timestamp => binary(FieldTypeCode::Timestamp)
-            .flen_set(MAX_DATETIME_WIDTH_WITH_FSP)
+            .flen_set(MaxDatetimeWidthWithFsp)
             .decimal_set(MAX_FSP)
             .build(),
         EvalType::Duration => binary(FieldTypeCode::Duration)
-            .flen_set(MAX_DURATION_WIDTH_WITH_FSP)
+            .flen_set(MaxDurationWidthWithFsp)
             .decimal_set(MAX_FSP)
             .build(),
         EvalType::Json => binary(FieldTypeCode::Json)
-            .flen_set(MAX_BLOB_WIDTH)
+            .flen_set(MaxBlobWidth)
             .charset_set("utf8mb4")
             .collation_set("utf8mb4_bin")
             .build(),

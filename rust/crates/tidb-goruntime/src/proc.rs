@@ -2468,24 +2468,29 @@ fn home_worker() -> Arc<Shared> {
     })
 }
 
+/// Starts a transport task that `schedule` hands to a worker on each wake.
+fn spawn_transport(
+    future: impl Future<Output = ()> + Send + 'static,
+    schedule: impl Fn(async_task::Runnable) + Send + Sync + 'static,
+) {
+    let (runnable, task) = async_task::Builder::new().propagate_panic(true).spawn(move |()| future, schedule);
+    task.detach();
+    runnable.schedule();
+}
+
 /// Prefer the creating worker on every wake so related transport tasks
 /// run beside their caller. Unlike a goroutine, a Send future can still
 /// move when its worker is busy, including after its first poll.
 pub fn spawn_io(future: impl Future<Output = ()> + Send + 'static) {
     let home = home_worker();
-    let (runnable, task) = async_task::Builder::new().propagate_panic(true).spawn(
-        move |()| future,
-        move |runnable| {
+    spawn_transport(future, move |runnable| {
             home.io.push(runnable);
             // SAFETY: this worker's scheduler, read on its own thread.
             match unsafe { local_sched().as_ref() } {
                 Some(sched) if Arc::ptr_eq(&sched.shared, &home) => sched.transport_readied(),
                 _ => home.wake_worker(),
             }
-        },
-    );
-    task.detach();
-    runnable.schedule();
+    });
 }
 
 /// A transport task that serves every worker (the PD client's dispatcher,
@@ -2497,9 +2502,7 @@ pub fn spawn_io(future: impl Future<Output = ()> + Send + 'static) {
 /// A wake from a thread that is no worker goes to the creating worker.
 pub fn spawn_io_shared(future: impl Future<Output = ()> + Send + 'static) {
     let home = home_worker();
-    let (runnable, task) = async_task::Builder::new().propagate_panic(true).spawn(
-        move |()| future,
-        move |runnable| {
+    spawn_transport(future, move |runnable| {
             // SAFETY: this worker's scheduler, read on its own thread.
             match unsafe { local_sched().as_ref() } {
                 Some(sched) => {
@@ -2511,10 +2514,7 @@ pub fn spawn_io_shared(future: impl Future<Output = ()> + Send + 'static) {
                     home.wake_worker();
                 }
             }
-        },
-    );
-    task.detach();
-    runnable.schedule();
+    });
 }
 
 impl Workers {
@@ -4647,15 +4647,20 @@ mod tests {
     }
 
     /// A goroutine's short wait ends near its deadline: the worker does not
-    /// park past a pending timer of its own.
+    /// park past a pending timer of its own. A worker that did would be late
+    /// every time; one that the system runs late now and then is not, so the
+    /// shortest of the waits decides.
     #[test]
     fn a_worker_timer_fires_near_its_deadline() {
         let waited = spawn(STACK, || {
-            let started = std::time::Instant::now();
-            for _ in 0..200 {
-                block_on(sleep_on_worker(Duration::from_micros(100)));
-            }
-            started.elapsed() / 200
+            (0..200)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    block_on(sleep_on_worker(Duration::from_micros(100)));
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
         })
         .unwrap()
         .join()

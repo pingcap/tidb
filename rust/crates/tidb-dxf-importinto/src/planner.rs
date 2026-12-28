@@ -13,6 +13,7 @@ use tidb_dxf_planner::{LinkSpec, OutputSpec, PhysicalPlan, PipelineSpec, PlanCtx
 use tidb_executor_importer::chunk_process::Chunk;
 use tidb_executor_importer::job::StepSummary;
 use tidb_executor_importer::{ASTArgs, LoadDataController, Plan};
+use tidb_lightning_mydump::region::DEFAULT_BATCH_SIZE;
 
 use crate::proto::{
     self, Checksum, CollectConflictsStepMeta, ConflictResolutionStepMeta, ImportStepMeta, KVGroupConflictInfos,
@@ -389,8 +390,6 @@ fn read_prepared_chunk_map(
     Ok(meta.chunk_map.unwrap_or_default())
 }
 
-/// Go `config.DefaultBatchSize`: 100 GiB.
-const DEFAULT_BATCH_SIZE: i64 = 100 << 30;
 
 /// Go `skipMergeSort`: a group whose files overlap little enough is
 /// ingested without a merge sort.

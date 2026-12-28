@@ -67,7 +67,7 @@ pub fn cast_point_update_assignment(
     )?)
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// The ordered list of a fast point UPDATE of `table_ref`: for each
     /// assignment, `value` (None: no expression, a generated column's own
     /// DEFAULT) rewritten over `schema` (the point plan's output, the table's

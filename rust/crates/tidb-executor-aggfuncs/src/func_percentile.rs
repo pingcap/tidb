@@ -80,7 +80,7 @@ impl PercentileSpill for MySqlDuration {
 }
 
 /// Go `DefSliceSize`.
-const DEF_SLICE_SIZE: i64 = 24;
+pub const DEF_SLICE_SIZE: i64 = 24;
 
 /// Go `percentile`: the index of the value at rank
 /// `k = min(ceil(N * percent / 100), N)`, which `selection.Select` moves

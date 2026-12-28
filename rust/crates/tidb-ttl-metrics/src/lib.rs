@@ -57,9 +57,9 @@ pub const PHASE_WAIT_TOKEN: &str = "wait_token";
 pub const PHASE_OTHER: &str = "other";
 
 /// Go `metrics.LblOK`.
-const LBL_OK: &str = "ok";
+const LBL_OK: &str = tidb_metrics::server::labels::OK;
 /// Go `metrics.LblError`.
-const LBL_ERROR: &str = "error";
+const LBL_ERROR: &str = tidb_metrics::server::labels::ERROR;
 
 fn labels<'a>(pairs: &[(&'a str, &'a str)]) -> HashMap<&'a str, &'a str> {
     pairs.iter().copied().collect()

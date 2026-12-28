@@ -212,7 +212,7 @@ impl SessionVars for TtlClusterSessionContext {
     /// Go `StatementContext.AffectedRows()` of the session's last statement.
     fn affected_rows(&self) -> u64 {
         self.state
-            .with_session(|session| Ok(session.node.ok_packet.affected_rows))
+            .with_session(|session| Ok(session.session.affected_rows()))
             .unwrap_or_default()
     }
 

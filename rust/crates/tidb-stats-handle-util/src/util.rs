@@ -32,6 +32,7 @@ use tidb_sqlexec_mock::MockRestrictedSqlExecutor;
 use tidb_syssession::{Pool as SessionPool, SessionContext};
 use tidb_sqlescape::SqlArg;
 use tidb_vardef::tidb_vars;
+use tidb_vardef::sysvar::{INNODB_LOCK_WAIT_TIMEOUT, TIME_ZONE};
 use tikv_client::trace::TraceContext;
 use tikv_client::util::with_internal_source_type;
 
@@ -49,8 +50,6 @@ pub const STATS_META_HISTORY_SOURCE_EXTENDED_STATS: &str = "extended stats";
 /// Go `FlagWrapTxn`.
 pub const FLAG_WRAP_TXN: i32 = 0;
 
-const INNODB_LOCK_WAIT_TIMEOUT: &str = "innodb_lock_wait_timeout";
-const TIME_ZONE: &str = "time_zone";
 const INTERNAL_STATS_FOREGROUND_PRIORITY: &str = "StatsForegroundPriority";
 
 /// Go `UseCurrentSessionOpt`.
@@ -423,7 +422,6 @@ pub fn exec_rows_with_ctx<C: StatsSessionContext + ?Sized>(
     sql: &str,
     arguments: &[SqlArg<'_>],
 ) -> Result<(Vec<Vec<Datum>>, Vec<ResultFieldRef>), SqlExecError> {
-    #[cfg(feature = "failpoints")]
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/util/ExecRowsTimeout").is_some() {
         return Err(error("inject timeout error"));
     }
@@ -505,7 +503,6 @@ mod tests {
     use tidb_datatype::{Datum, UNSPECIFIED_LENGTH};
     use tidb_model::{ColumnInfo, GoSharedPointerSlice, IndexColumn, IndexInfo, TableInfo};
     use tidb_resolve::ResultFieldRef;
-    #[cfg(feature = "intest")]
     use tidb_sqlexec::{exec_option, BackgroundContext};
     use tidb_sqlexec::{
         ExecutionContext, OptionFuncAlias, RecordSet, RestrictedSqlExecutor, SqlExecutor,
@@ -982,7 +979,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "intest")]
     fn restricted_mock_path_uses_stats_context_and_current_session_option() {
         let context = MockContext::new();
         let mock = Arc::new(MockRestrictedSqlExecutor::new());
@@ -1309,7 +1305,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "failpoints")]
     fn exec_rows_timeout_failpoint_returns_source_error() {
         tidb_failpoint::enable("github.com/pingcap/tidb/pkg/statistics/handle/util/ExecRowsTimeout", "return").unwrap();
         let returned = exec_rows(&MockContext::new(), "select 1", &[]).unwrap_err();

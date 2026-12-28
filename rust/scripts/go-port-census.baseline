@@ -1,16 +1,16 @@
 {
  "1": 26,
- "2": 77,
+ "2": 63,
  "3": 33,
- "4": 457,
+ "4": 453,
  "5": 5,
  "6": 8,
  "6.builder_field_copies": 0,
  "6.record_set_types": 7,
- "6.session_fields": 200,
+ "6.session_fields": 198,
  "6.statement_context_builders": 5,
- "6.statement_var_snapshot_fields": 80,
- "6.stmt_context_fields": 150,
- "6.stmt_context_with_setters": 210,
- "6.stmt_ctx_session_methods": 136
+ "6.statement_var_snapshot_fields": 35,
+ "6.stmt_context_fields": 137,
+ "6.stmt_context_with_setters": 156,
+ "6.stmt_ctx_session_methods": 105
 }

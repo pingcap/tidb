@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use tidb_datatype::CollationCollator;
 use crate::bytes::{encode_bytes, peek_bytes_len};
 use crate::decimal::{decode_decimal, encode_decimal, peek_decimal_len};
 use crate::float::{decode_float, encode_float};
@@ -211,7 +210,7 @@ impl Encoder {
 
     fn string_key(self, value: &StringDatum) -> Cow<'_, [u8]> {
         if self.use_new_collation {
-            value.collation().immutable_key(value.bytes())
+            tidb_datatype::Collator::New(value.collation()).immutable_key(value.bytes())
         } else {
             Cow::Borrowed(value.bytes())
         }

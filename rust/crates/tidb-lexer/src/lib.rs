@@ -1268,15 +1268,26 @@ struct KeywordEntry {
     classes: u8,
 }
 
-/// FNV-1a over the word with ASCII letters folded to lower case; the final
-/// case-insensitive compare decides, so folding non-letters too is harmless.
+/// Mixes a word's length and its first and last eight bytes, four when it is
+/// shorter, or its first, middle and last below that, with ASCII letters folded
+/// to lower case. The final case-insensitive compare decides, so folding
+/// non-letters and skipping the middle of a long word are harmless.
 /// `rust/scripts/generate-keyword-ids.py` builds the index with the same hash.
 fn keyword_hash(bytes: &[u8]) -> usize {
-    let mut hash: u32 = 0x811c_9dc5;
-    for &byte in bytes {
-        hash = (hash ^ u32::from(byte | 0x20)).wrapping_mul(0x0100_0193);
-    }
-    hash as usize & (keyword_ids::KEYWORD_SLOTS.len() - 1)
+    let size = bytes.len();
+    let (head, tail) = if let (Some(head), Some(tail)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
+        const FOLD: u64 = u64::from_ne_bytes([0x20; 8]);
+        (u64::from_le_bytes(*head) | FOLD, u64::from_le_bytes(*tail) | FOLD)
+    } else if let (Some(head), Some(tail)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+        const FOLD: u32 = u32::from_ne_bytes([0x20; 4]);
+        (u64::from(u32::from_le_bytes(*head) | FOLD), u64::from(u32::from_le_bytes(*tail) | FOLD))
+    } else {
+        let [first, middle, last] = [0, size / 2, size - 1].map(|at| u64::from(bytes[at] | 0x20));
+        (first | middle << 8 | last << 16, 0)
+    };
+    let mixed = head.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ tail.wrapping_add(size as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+    (mixed >> (u64::BITS - keyword_ids::KEYWORD_SLOTS.len().ilog2())) as usize
 }
 
 /// The keyword `word` spells (case-insensitively), or [`KeywordId::NONE`].

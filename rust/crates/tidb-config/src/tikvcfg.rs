@@ -50,7 +50,7 @@ pub const BATCH_POLICY_CUSTOM: &str = "custom";
 pub const DEF_BATCH_POLICY: &str = BATCH_POLICY_STANDARD;
 
 /// The global txn scope (Go `oracle.GlobalTxnScope`).
-pub const GLOBAL_TXN_SCOPE: &str = "global";
+pub const GLOBAL_TXN_SCOPE: &str = tikv_client::oracle::GLOBAL_TXN_SCOPE;
 
 /// Security section (Go `tikvcfg.Security`).
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

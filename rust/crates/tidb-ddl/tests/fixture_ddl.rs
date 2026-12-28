@@ -7,8 +7,8 @@
 
 use tidb_goruntime::sync::Mutex;
 
-use tidb_ddl::cluster_ddl::add_index::AddIndexSubmission;
 use tidb_ddl::cluster_ddl::{DdlContext, DdlWrite};
+use tidb_ddl::executor::StatementMeta;
 use tidb_ddl::real_tikv_ddl::ClusterDdlReport;
 use tidb_ddl::{ClusterDdl, ExecutorStore};
 use tidb_ddl_build::plan_error::DdlPlanError;
@@ -93,6 +93,10 @@ pub(crate) struct FixtureDdl<'a> {
     tiflash_stores: u64,
     upgrading: bool,
     submit: Submit,
+    /// What every submitted job fails with.
+    job_error: Option<MysqlError>,
+    /// The submitted jobs' actions, in order.
+    submitted: Mutex<Vec<tidb_model::ActionType>>,
     outcome: Mutex<Option<Outcome>>,
 }
 
@@ -104,6 +108,8 @@ impl<'a> FixtureDdl<'a> {
             tiflash_stores: 0,
             upgrading: false,
             submit: Submit::Run,
+            job_error: None,
+            submitted: Mutex::new(Vec::new()),
             outcome: Mutex::new(None),
         }
     }
@@ -126,10 +132,34 @@ impl<'a> FixtureDdl<'a> {
         self
     }
 
+    /// Fail every submitted job with `error`, as a job another one overtook.
+    pub(crate) fn failing_jobs(mut self, error: MysqlError) -> Self {
+        self.job_error = Some(error);
+        self
+    }
+
+    /// The actions of the jobs submitted so far, in order.
+    pub(crate) fn submitted(&self) -> Vec<tidb_model::ActionType> {
+        self.submitted.lock().unwrap().clone()
+    }
+
     /// Runs `ddl` through `ClusterDdl::execute_ddl`.
     pub(crate) fn plan(&self, ddl: &Ddl) -> Result<DdlPlan, DdlPlanError> {
+        let earlier = ddl.context.take_warnings();
         let report = self.execute_ddl(&ddl.stmt, &ddl.current_db, &ddl.context);
-        self.answer(report)
+        let raised = ddl.context.take_warnings();
+        let mut plan = self.answer(report);
+        // The statement's warnings are those its context collected, then
+        // those the report still carries.
+        if let Ok(DdlPlan::AlreadySatisfied { warnings, .. }) = &mut plan {
+            warnings.splice(0..0, raised.iter().cloned());
+        } else if let Ok(DdlPlan::Write(write)) = &mut plan {
+            write.warnings.splice(0..0, raised.iter().cloned());
+        }
+        for warning in earlier.into_iter().chain(raised) {
+            ddl.context.append_sql_warn(warning);
+        }
+        plan
     }
 
     /// The executor's answer, with the job's writes or refusal.
@@ -148,7 +178,8 @@ impl<'a> FixtureDdl<'a> {
             (Ok(ClusterDdlReport::AlreadySatisfied { detail, warnings }), _) => {
                 Ok(DdlPlan::AlreadySatisfied { detail, warnings })
             }
-            (Ok(ClusterDdlReport::Applied { .. }), Some(Outcome::Ran(write))) => {
+            (Ok(ClusterDdlReport::Applied { warnings, .. }), Some(Outcome::Ran(mut write))) => {
+                write.warnings.extend(warnings);
                 Ok(DdlPlan::Write(Box::new(write)))
             }
             (Ok(ClusterDdlReport::Applied { .. }), _) => {
@@ -177,41 +208,38 @@ impl<'a> FixtureDdl<'a> {
 impl ExecutorStore for FixtureDdl<'_> {
     type Snapshot = MetaStore;
 
-    fn with_meta(
+    fn open_meta(&self) -> Result<StatementMeta<MetaStore>, MysqlError> {
+        Ok(StatementMeta {
+            snapshot: (**self.store.lock().unwrap()).clone(),
+            start_ts: self.start_ts,
+            upgrading: self.upgrading,
+            transaction: None,
+        })
+    }
+
+    fn refuse(&self, error: DdlPlanError) -> MysqlError {
+        let answer = MysqlError::from_sql_error(error.to_sql_error());
+        *self.outcome.lock().unwrap() = Some(Outcome::Refused(error));
+        answer
+    }
+
+    fn submit_job(
         &self,
         _context: &dyn DdlSessionContext,
-        build: impl FnOnce(
-            &mut MetaStore,
-            u64,
-            bool,
-        ) -> Result<Option<AddIndexSubmission>, DdlPlanError>,
+        mut spec: JobSpec,
     ) -> Result<ClusterDdlReport, MysqlError> {
-        let mut store = self.store.lock().unwrap();
-        let refuse = |error: DdlPlanError| {
-            let answer = tidb_terror::MysqlError::from_sql_error(
-                error.to_sql_error(),
-            );
-            *self.outcome.lock().unwrap() = Some(Outcome::Refused(error));
-            Err(answer)
-        };
-        let submission = match build(&mut **store, self.start_ts, self.upgrading) {
-            Ok(submission) => submission,
-            Err(error) => return refuse(error),
-        };
-        let (mut spec, warnings) = match submission {
-            None => return Err(MysqlError::unknown("DDL executor built no job")),
-            Some(AddIndexSubmission::AlreadySatisfied { detail, warnings }) => {
-                return Ok(ClusterDdlReport::AlreadySatisfied { detail, warnings });
-            }
-            Some(AddIndexSubmission::Job(spec, warnings)) => (*spec, warnings),
-        };
+        self.submitted.lock().unwrap().push(spec.job.type_);
+        if let Some(error) = &self.job_error {
+            return Err(error.clone());
+        }
         if self.submit == Submit::Capture {
             *self.outcome.lock().unwrap() = Some(Outcome::Captured(Box::new(spec)));
             return Ok(ClusterDdlReport::AlreadySatisfied {
                 detail: "captured".into(),
-                warnings,
+                warnings: Vec::new(),
             });
         }
+        let mut store = self.store.lock().unwrap();
         // Go `GenGIDAndInsertJobsWithRetry`: the IDs, then
         // `insertDDLJobs2Table` on the submitting session.
         let row_ids = store.row_ids.clone();
@@ -223,40 +251,33 @@ impl ExecutorStore for FixtureDdl<'_> {
             sessions.append_mutations(&mut mutations)?;
             Ok::<_, DdlPlanError>(mutations)
         })();
-        let mutations = match submitted {
-            Ok(mutations) => mutations,
-            Err(error) => return refuse(error),
-        };
-        let mut write = tidb_ddl::cluster_ddl::job_only_write(spec.job.id, mutations);
+        let mutations = submitted.map_err(|error| self.refuse(error))?;
+        let write = tidb_ddl::cluster_ddl::job_only_write(spec.job.id, mutations);
         apply(&mut **store, &write);
-        write.warnings = warnings.clone();
-        match run_inserted_job(&mut **store, spec.job.id, self.start_ts, write) {
-            Ok(write) => {
-                let report = ClusterDdlReport::Applied {
-                    schema_version: write.schema_version,
-                    created_id: write.created_id,
-                    warnings,
-                    seq_num: 0,
-                };
-                // A statement of several jobs (a DROP list) answers all their
-                // writes, in order.
-                let mut outcome = self.outcome.lock().unwrap();
-                let write = match outcome.take() {
-                    Some(Outcome::Ran(mut earlier)) => {
-                        earlier.created_id = earlier.created_id.or(write.created_id);
-                        earlier.schema_version = write.schema_version;
-                        earlier.diff = write.diff;
-                        earlier.mutations.extend(write.mutations);
-                        earlier.warnings.extend(write.warnings);
-                        earlier
-                    }
-                    _ => write,
-                };
-                *outcome = Some(Outcome::Ran(write));
-                Ok(report)
+        let write = run_inserted_job(&mut **store, spec.job.id, self.start_ts, write)
+            .map_err(|error| self.refuse(error))?;
+        let report = ClusterDdlReport::Applied {
+            schema_version: write.schema_version,
+            created_id: write.created_id,
+            warnings: Vec::new(),
+            seq_num: 0,
+        };
+        // A statement of several jobs (a DROP list, an ALTER TABLE's options)
+        // answers all their writes, in order.
+        let mut outcome = self.outcome.lock().unwrap();
+        let write = match outcome.take() {
+            Some(Outcome::Ran(mut earlier)) => {
+                earlier.created_id = earlier.created_id.or(write.created_id);
+                earlier.schema_version = write.schema_version;
+                earlier.diff = write.diff;
+                earlier.mutations.extend(write.mutations);
+                earlier.warnings.extend(write.warnings);
+                earlier
             }
-            Err(error) => refuse(error),
-        }
+            _ => write,
+        };
+        *outcome = Some(Outcome::Ran(write));
+        Ok(report)
     }
 
     fn latest_schema(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
@@ -301,7 +322,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         statement: &tidb_ast::AlterTableStmt,
         current_db: &str,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::alter_table(self, statement, current_db, context)
     }
@@ -311,7 +332,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         _name: &str,
         _new_name: &str,
         _current_db: &str,
-        _context: &tidb_ddl::cluster_ddl::DdlContext,
+        _context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         Err(MysqlError::unknown("the fixture DDL has no recover_schema"))
     }
@@ -323,7 +344,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         _new_name: &str,
         _flashback: bool,
         _current_db: &str,
-        _context: &tidb_ddl::cluster_ddl::DdlContext,
+        _context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         Err(MysqlError::unknown("the fixture DDL has no recover_table"))
     }
@@ -332,7 +353,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         statement: &tidb_ast::DropIndexStmt,
         current_db: &str,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::drop_index(self, statement, current_db, context)
     }
@@ -341,7 +362,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         statement: &tidb_ast::CreateIndexStmt,
         current_db: &str,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::create_index(self, statement, current_db, context)
     }
@@ -354,7 +375,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         labels: &[String],
         reset_available: bool,
         hypo: bool,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::alter_table_set_tiflash_replica(
             self,
@@ -372,7 +393,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         name: &str,
         options: &[tidb_ast::DatabaseOption],
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::alter_schema(self, name, options, context)
     }
@@ -380,7 +401,7 @@ impl ClusterDdl for FixtureDdl<'_> {
     fn drop_placement_policy(
         &self,
         statement: &tidb_ast::DropPlacementPolicyStmt,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::drop_placement_policy(self, statement, context)
     }
@@ -388,7 +409,7 @@ impl ClusterDdl for FixtureDdl<'_> {
     fn alter_placement_policy(
         &self,
         statement: &tidb_ast::AlterPlacementPolicyStmt,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::alter_placement_policy(self, statement, context)
     }
@@ -396,7 +417,7 @@ impl ClusterDdl for FixtureDdl<'_> {
     fn create_placement_policy(
         &self,
         statement: &tidb_ast::CreatePlacementPolicyStmt,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::create_placement_policy(self, statement, context)
     }
@@ -468,7 +489,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         _: &tidb_ast::AlterMaterializedViewStmt,
         _: &str,
-        _: &tidb_ddl::cluster_ddl::DdlContext,
+        _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests alter no materialized view")
     }
@@ -477,7 +498,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         _: &tidb_ast::DropMaterializedViewStmt,
         _: &str,
-        _: &tidb_ddl::cluster_ddl::DdlContext,
+        _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests drop no materialized view")
     }
@@ -486,7 +507,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         _: &tidb_ast::CreateMaterializedViewStmt,
         _: &str,
-        _: &tidb_ddl::cluster_ddl::DdlContext,
+        _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests create no materialized view")
     }
@@ -495,7 +516,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         _: &tidb_ast::AlterMaterializedViewLogStmt,
         _: &str,
-        _: &tidb_ddl::cluster_ddl::DdlContext,
+        _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         unreachable!("these tests alter no materialized view log")
     }
@@ -504,7 +525,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         statement: &tidb_ast::DropMaterializedViewLogStmt,
         current_db: &str,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::drop_materialized_view_log(self, statement, current_db, context)
     }
@@ -515,7 +536,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         current_db: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
-        tidb_ddl::executor::submit_create_materialized_view_log(self, stmt, current_db, context).map(|(report, ..)| report)
+        tidb_ddl::executor::create_materialized_view_log(self, stmt, current_db, context)
     }
 
     fn create_view(
@@ -580,7 +601,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         statement: &tidb_ast::DropTableStmt,
         current_db: &str,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::drop_table(self, statement, current_db, context)
     }
@@ -589,7 +610,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         statement: &tidb_ast::DropSequenceStmt,
         current_db: &str,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::drop_sequence(self, statement, current_db, context)
     }
@@ -598,7 +619,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         statement: &tidb_ast::RenameTableStmt,
         current_db: &str,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::rename_table(self, statement, current_db, context)
     }
@@ -608,7 +629,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         names: &[tidb_ast::NamePath],
         if_exists: bool,
         current_db: &str,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::drop_view(self, names, if_exists, current_db, context)
     }
@@ -617,7 +638,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         name: &str,
         if_exists: bool,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::drop_schema(self, name, if_exists, context)
     }
@@ -626,7 +647,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         statement: &tidb_ast::CreateTableStmt,
         current_db: &str,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::create_table(self, statement, current_db, context)
     }
@@ -635,7 +656,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         statement: &tidb_ast::CreateSequenceStmt,
         current_db: &str,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::create_sequence(self, statement, current_db, context)
     }
@@ -644,7 +665,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         statement: &tidb_ast::AlterSequenceStmt,
         current_db: &str,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::alter_sequence(self, statement, current_db, context)
     }
@@ -653,7 +674,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         _statement: &tidb_ast::RepairTableStmt,
         _current_db: &str,
-        _context: &tidb_ddl::cluster_ddl::DdlContext,
+        _context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         Err(MysqlError::unknown("the fixture DDL has no repair_table"))
     }
@@ -662,7 +683,7 @@ impl ClusterDdl for FixtureDdl<'_> {
         &self,
         statement: &[tidb_ast::Name],
         current_db: &str,
-        context: &tidb_ddl::cluster_ddl::DdlContext,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         tidb_ddl::executor::truncate_table(self, statement, current_db, context)
     }

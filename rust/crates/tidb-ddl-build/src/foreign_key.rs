@@ -15,32 +15,20 @@
 //! Go `pkg/ddl/foreign_key.go`'s builder: a statement's FOREIGN KEY
 //! definitions as `FKInfo`s.
 
-#[allow(unused_imports)]
 use crate::table_info_build::DdlAdmissionError;
-#[allow(unused_imports)]
-use tidb_ast::{CiString, CreateTableStmt, IndexPart, ReferOptionType, TableConstraint};
-#[allow(unused_imports)]
+use tidb_ast::{CiString, IndexPart, ReferOptionType};
 use tidb_datatype::FieldTypeFlags;
-#[allow(unused_imports)]
 use tidb_terror::MysqlError;
 
-#[allow(unused_imports)]
 use tidb_hack::GoToLower;
-#[allow(unused_imports)]
-use tidb_model::column::find_column_info;
-#[allow(unused_imports)]
+use tidb_model::column::{find_column_info, ColumnInfo};
 use tidb_model::index::{
-    find_index_by_columns_for_foreign_key, is_index_prefix_covered_for_foreign_key, IndexColumn,
-    IndexInfo,
+    find_index_by_columns_for_foreign_key, ColumnarIndexType,
 };
-#[allow(unused_imports)]
 use tidb_model::schema_state::SchemaState;
-#[allow(unused_imports)]
-use tidb_model::table::{FKInfo, ReferredFKInfo, FK_VERSION1};
-#[allow(unused_imports)]
+use tidb_model::table::{FKInfo, FK_VERSION1};
 use tidb_model::table_info::TableInfo;
-#[allow(unused_imports)]
-use tidb_model::TempTableType;
+use tidb_model::{GoSharedPointerSlice, TempTableType};
 
 /// A DDL admission result.
 pub type Refusal<T> = Result<T, DdlAdmissionError>;
@@ -77,13 +65,13 @@ pub fn cannot_add() -> DdlAdmissionError {
     )
 }
 
-/// Go `buildFKInfo` (`executor.go:5897`) over the table's finished columns.
+/// Go `buildFKInfo` over the table's columns.
 pub fn build_fk_info(
     fk_name: &str,
     keys: &[IndexPart],
     refer: &tidb_ast::ReferenceDef,
     ref_schema: &str,
-    table: &TableInfo,
+    table_cols: &GoSharedPointerSlice<ColumnInfo>,
 ) -> Refusal<FKInfo> {
     let ref_parts = refer.parts.as_deref().unwrap_or(&[]);
     if keys.len() != ref_parts.len() {
@@ -111,7 +99,7 @@ pub fn build_fk_info(
     let on_update = refer.on_update.unwrap_or_default();
     // Go: columns a STORED generated column depends on.
     let mut base_cols = std::collections::HashSet::new();
-    for column in table.columns.iter_deref() {
+    for column in table_cols.iter_deref() {
         let column = column.read();
         if column.is_generated() && column.generated_stored {
             for name in column.dependences.snapshot() {
@@ -130,7 +118,7 @@ pub fn build_fk_info(
             ));
         }
         let name = part_column(key)?;
-        let Some(column) = find_column_info(&table.columns, &name) else {
+        let Some(column) = find_column_info(table_cols, &name) else {
             return Err(refusal(tidb_terror::MysqlError::from_terror(
                 &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS
                     .gen_with_stack_by_args(&[name.to_string().into()]),
@@ -206,58 +194,13 @@ pub fn build_fk_info(
     })
 }
 
-/// Go `buildTableInfo`'s `ConstraintForeignKey` arm (`create_table.go:1452`)
-/// and `addIndexForForeignKey` (`create_table.go:1740`). `schema` is the
-/// child's schema, which Go's preprocessor fills into an unqualified
-/// `REFERENCES` (`preprocess.go:2097`).
-pub fn build_fk_infos(
-    create: &CreateTableStmt,
-    schema: &str,
-    table: &mut TableInfo,
-    ctx: &tidb_metabuild::Context,
-) -> Refusal<()> {
-    let mut foreign_key_id = table.max_foreign_key_id;
-    for constraint in &create.table_constraints {
-        let TableConstraint::ForeignKey(definition) = constraint else {
-            continue;
-        };
-        foreign_key_id += 1;
-        let fk_name = match definition.name.as_deref() {
-            Some("") => {
-                return Err(coded(
-                    &tidb_dbterror::ERR_WRONG_NAME_FOR_INDEX,
-                    "Incorrect index name ''",
-                ))
-            }
-            Some(name) => name.to_owned(),
-            None => format!("fk_{foreign_key_id}"),
-        };
-        let lower = fk_name.go_to_lower();
-        if tidb_model::find_fk_info_by_name(&table.foreign_keys, &lower).is_some() {
-            return Err(cannot_add());
-        }
-        let ref_schema = match definition.reference.table.as_deref() {
-            Some([schema, _]) => schema.to_string(),
-            _ => schema.to_owned(),
-        };
-        let fk = build_fk_info(&fk_name, &definition.parts, &definition.reference, &ref_schema, table)?;
-        table.foreign_keys.push_go(fk);
-    }
-    add_index_for_foreign_key(ctx, table)
-}
-
 /// Go `addIndexForForeignKey` (`create_table.go:1740`).
-#[inline]
-pub fn add_index_for_foreign_key(ctx: &tidb_metabuild::Context, table: &mut TableInfo) -> Refusal<()> {
+pub(crate) fn add_index_for_foreign_key(ctx: &tidb_metabuild::Context, table: &mut TableInfo) -> Refusal<()> {
+    use std::ops::ControlFlow;
+
     if table.foreign_keys.is_empty() {
         return Ok(());
     }
-    add_missing_foreign_key_indexes(ctx, table)
-}
-
-fn add_missing_foreign_key_indexes(ctx: &tidb_metabuild::Context, table: &mut TableInfo) -> Refusal<()> {
-    use std::ops::ControlFlow;
-
     let handle = if table.pk_is_handle {
         table.get_pk_col_info()
             .map(|column| column.read().name.clone())
@@ -293,31 +236,22 @@ fn add_missing_foreign_key_indexes(ctx: &tidb_metabuild::Context, table: &mut Ta
                 format!("duplicate key name {}", name.original()),
             ));
         }
-        let keys = cols
-            .iter()
-            .map(|name| crate::index::IndexPartSpecification {
-                column: name.original(),
-                length: tidb_datatype::UNSPECIFIED_LENGTH,
-            })
-            .collect::<Vec<_>>();
-        // Go `BuildIndexInfo`, whose `buildIndexColumns` checks each column
-        // as an index key.
-        let (columns, _) = crate::index::build_index_columns(
+        let keys: Vec<_> = cols.iter().map(|name| IndexPart::column(name.original())).collect();
+        let mut idx_info = crate::index::build_index_info(
             Some(ctx),
-            &table.columns.iter_deref().map(|column| column.read().clone_like_go()).collect::<Vec<_>>(),
+            table,
+            &name,
+            false,
+            false,
+            ColumnarIndexType::NA,
             &keys,
-            tidb_model::index::ColumnarIndexType::NA,
-        )
-        .map_err(refusal)?;
+            None,
+            None,
+            SchemaState::PUBLIC,
+        )?;
         table.max_index_id += 1;
-        table.indices.push_go(IndexInfo {
-            id: table.max_index_id,
-            name,
-            columns: columns.into(),
-            state: SchemaState::PUBLIC,
-            tp: tidb_ast::IndexType::BTREE,
-            ..IndexInfo::default()
-        });
+        idx_info.id = table.max_index_id;
+        table.indices.push_go(idx_info);
     }
     Ok(())
 }
@@ -412,7 +346,6 @@ pub fn check_table_foreign_key(refer: &TableInfo, table: &TableInfo, fk: &FKInfo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_model::GoSharedPointerSlice;
 
     #[test]
     fn no_foreign_keys_skips_primary_key_lookup() {

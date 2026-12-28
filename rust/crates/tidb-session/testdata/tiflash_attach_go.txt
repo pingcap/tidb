@@ -1,0 +1,254 @@
+# Go plans over a TiFlash replica (master e237fcccf7, a testkit probe): S sets a
+# variable, Q is a statement, P a row of its EXPLAIN without the access object,
+# W a warning, A a HashAgg of the plan from the top, by ID and
+# TiflashPreAggMode. E: Go panics on the statement.
+T create table t (a int, b int, c int)
+S tidb_allow_mpp=1
+S tidb_enforce_mpp=1
+S tidb_isolation_read_engines='tiflash'
+S tiflash_hashagg_preaggregation_mode='auto'
+S tidb_opt_enable_three_stage_multi_distinct_agg=1
+Q select count(distinct a), count(b) from t
+P TableReader_37 | 1.00 | root | MppVersion: 3, data:ExchangeSender_36
+P └─ExchangeSender_36 | 1.00 | mpp[tiflash] | ExchangeType: PassThrough
+P   └─Projection_30 | 1.00 | mpp[tiflash] | Column#6, Column#7
+P     └─HashAgg_31 | 1.00 | mpp[tiflash] | funcs:sum(Column#12)->Column#6, funcs:sum(Column#13)->Column#7
+P       └─ExchangeReceiver_35 | 1.00 | mpp[tiflash] | 
+P         └─ExchangeSender_34 | 1.00 | mpp[tiflash] | ExchangeType: PassThrough, Compression: FAST
+P           └─HashAgg_31 | 1.00 | mpp[tiflash] | funcs:count(distinct test.t.a)->Column#12, funcs:sum(Column#11)->Column#13
+P             └─ExchangeReceiver_33 | 1.00 | mpp[tiflash] | 
+P               └─ExchangeSender_32 | 1.00 | mpp[tiflash] | ExchangeType: HashPartition, Compression: FAST, Hash Cols: [name: test.t.a, collate: binary]
+P                 └─HashAgg_29 | 1.00 | mpp[tiflash] | group by:test.t.a, funcs:count(test.t.b)->Column#11
+P                   └─TableFullScan_16 | 10000.00 | mpp[tiflash] | keep order:false, stats:pseudo
+A 31
+A 31
+A 29 auto
+Q select count(distinct a), count(distinct b), count(c) from t
+P TableReader_43 | 1.00 | root | MppVersion: 3, data:ExchangeSender_42
+P └─ExchangeSender_42 | 1.00 | mpp[tiflash] | ExchangeType: PassThrough
+P   └─Projection_33 | 1.00 | mpp[tiflash] | Column#6, Column#7, Column#8
+P     └─HashAgg_34 | 1.00 | mpp[tiflash] | funcs:sum(Column#18)->Column#6, funcs:sum(Column#19)->Column#7, funcs:sum(Column#20)->Column#8
+P       └─ExchangeReceiver_41 | 1.00 | mpp[tiflash] | 
+P         └─ExchangeSender_40 | 1.00 | mpp[tiflash] | ExchangeType: PassThrough, Compression: FAST
+P           └─HashAgg_36 | 1.00 | mpp[tiflash] | funcs:count(distinct test.t.a)->Column#18, funcs:count(distinct test.t.b)->Column#19, funcs:sum(Column#15)->Column#20
+P             └─ExchangeReceiver_39 | 16000.00 | mpp[tiflash] | 
+P               └─ExchangeSender_38 | 16000.00 | mpp[tiflash] | ExchangeType: HashPartition, Compression: FAST, Hash Cols: [name: test.t.a, collate: binary], [name: test.t.b, collate: binary], [name: Column#16, collate: binary]
+P                 └─HashAgg_32 | 16000.00 | mpp[tiflash] | group by:Column#16, test.t.a, test.t.b, funcs:count(Column#17)->Column#15
+P                   └─Projection_37 | 20000.00 | mpp[tiflash] | test.t.a, test.t.b, test.t.c, Column#16, case(eq(Column#16, 1), test.t.c, <nil>)->Column#17
+P                     └─Expand_35 | 20000.00 | mpp[tiflash] | group set num:2, groupingID:Column#16, [{<test.t.a>},{<test.t.b>}]
+P                       └─TableFullScan_16 | 10000.00 | mpp[tiflash] | keep order:false, stats:pseudo
+A 34
+A 36
+A 32 auto
+Q select count(a) from t
+P HashAgg_17 | 1.00 | root | funcs:count(Column#7)->Column#6
+P └─TableReader_19 | 1.00 | root | MppVersion: 3, data:ExchangeSender_18
+P   └─ExchangeSender_18 | 1.00 | mpp[tiflash] | ExchangeType: PassThrough
+P     └─HashAgg_9 | 1.00 | mpp[tiflash] | funcs:count(test.t.a)->Column#7
+P       └─TableFullScan_16 | 10000.00 | mpp[tiflash] | keep order:false, stats:pseudo
+A 17
+A 9
+Q select a, count(b) from t group by a
+P TableReader_40 | 8000.00 | root | MppVersion: 3, data:ExchangeSender_39
+P └─ExchangeSender_39 | 8000.00 | mpp[tiflash] | ExchangeType: PassThrough
+P   └─Projection_5 | 8000.00 | mpp[tiflash] | test.t.a, Column#6
+P     └─Projection_35 | 8000.00 | mpp[tiflash] | Column#6, test.t.a
+P       └─HashAgg_36 | 8000.00 | mpp[tiflash] | group by:test.t.a, funcs:sum(Column#11)->Column#6, funcs:firstrow(test.t.a)->test.t.a
+P         └─ExchangeReceiver_38 | 8000.00 | mpp[tiflash] | 
+P           └─ExchangeSender_37 | 8000.00 | mpp[tiflash] | ExchangeType: HashPartition, Compression: FAST, Hash Cols: [name: test.t.a, collate: binary]
+P             └─HashAgg_33 | 8000.00 | mpp[tiflash] | group by:test.t.a, funcs:count(test.t.b)->Column#11
+P               └─TableFullScan_22 | 10000.00 | mpp[tiflash] | keep order:false, stats:pseudo
+A 36
+A 33 auto
+Q select /*+ mpp_1phase_agg() */ a, count(b) from t group by a
+P TableReader_26 | 8000.00 | root | MppVersion: 3, data:ExchangeSender_25
+P └─ExchangeSender_25 | 8000.00 | mpp[tiflash] | ExchangeType: PassThrough
+P   └─Projection_5 | 8000.00 | mpp[tiflash] | test.t.a, Column#6
+P     └─Projection_24 | 8000.00 | mpp[tiflash] | Column#6, test.t.a
+P       └─HashAgg_22 | 8000.00 | mpp[tiflash] | group by:test.t.a, funcs:count(test.t.b)->Column#6, funcs:firstrow(test.t.a)->test.t.a
+P         └─ExchangeReceiver_18 | 10000.00 | mpp[tiflash] | 
+P           └─ExchangeSender_17 | 10000.00 | mpp[tiflash] | ExchangeType: HashPartition, Compression: FAST, Hash Cols: [name: test.t.a, collate: binary]
+P             └─TableFullScan_16 | 10000.00 | mpp[tiflash] | keep order:false, stats:pseudo
+A 22
+Q select /*+ mpp_2phase_agg() */ a, count(b) from t group by a
+P TableReader_30 | 8000.00 | root | MppVersion: 3, data:ExchangeSender_29
+P └─ExchangeSender_29 | 8000.00 | mpp[tiflash] | ExchangeType: PassThrough
+P   └─Projection_5 | 8000.00 | mpp[tiflash] | test.t.a, Column#6
+P     └─Projection_25 | 8000.00 | mpp[tiflash] | Column#6, test.t.a
+P       └─HashAgg_26 | 8000.00 | mpp[tiflash] | group by:test.t.a, funcs:sum(Column#9)->Column#6, funcs:firstrow(test.t.a)->test.t.a
+P         └─ExchangeReceiver_28 | 8000.00 | mpp[tiflash] | 
+P           └─ExchangeSender_27 | 8000.00 | mpp[tiflash] | ExchangeType: HashPartition, Compression: FAST, Hash Cols: [name: test.t.a, collate: binary]
+P             └─HashAgg_24 | 8000.00 | mpp[tiflash] | group by:test.t.a, funcs:count(test.t.b)->Column#9
+P               └─TableFullScan_16 | 10000.00 | mpp[tiflash] | keep order:false, stats:pseudo
+A 26
+A 24 auto
+Q select a, count(b), count(distinct c) from t group by a
+P TableReader_40 | 8000.00 | root | MppVersion: 3, data:ExchangeSender_39
+P └─ExchangeSender_39 | 8000.00 | mpp[tiflash] | ExchangeType: PassThrough
+P   └─Projection_5 | 8000.00 | mpp[tiflash] | test.t.a, Column#6, Column#7
+P     └─Projection_35 | 8000.00 | mpp[tiflash] | Column#6, Column#7, test.t.a
+P       └─HashAgg_36 | 8000.00 | mpp[tiflash] | group by:test.t.a, funcs:sum(Column#12)->Column#6, funcs:count(distinct test.t.c)->Column#7, funcs:firstrow(test.t.a)->test.t.a
+P         └─ExchangeReceiver_38 | 8000.00 | mpp[tiflash] | 
+P           └─ExchangeSender_37 | 8000.00 | mpp[tiflash] | ExchangeType: HashPartition, Compression: FAST, Hash Cols: [name: test.t.a, collate: binary]
+P             └─HashAgg_33 | 8000.00 | mpp[tiflash] | group by:test.t.a, test.t.c, funcs:count(test.t.b)->Column#12
+P               └─TableFullScan_22 | 10000.00 | mpp[tiflash] | keep order:false, stats:pseudo
+A 36
+A 33 auto
+Q select /*+ mpp_2phase_agg() */ count(b) from (select a, count(b) b from t group by a) x
+P HashAgg_10 | 1.00 | root | funcs:count(Column#6)->Column#7
+P └─TableReader_36 | 8000.00 | root | MppVersion: 3, data:ExchangeSender_35
+P   └─ExchangeSender_35 | 8000.00 | mpp[tiflash] | ExchangeType: PassThrough
+P     └─Projection_31 | 8000.00 | mpp[tiflash] | Column#6
+P       └─HashAgg_32 | 8000.00 | mpp[tiflash] | group by:test.t.a, funcs:sum(Column#8)->Column#6
+P         └─ExchangeReceiver_34 | 8000.00 | mpp[tiflash] | 
+P           └─ExchangeSender_33 | 8000.00 | mpp[tiflash] | ExchangeType: HashPartition, Compression: FAST, Hash Cols: [name: test.t.a, collate: binary]
+P             └─HashAgg_18 | 8000.00 | mpp[tiflash] | group by:test.t.a, funcs:count(test.t.b)->Column#8
+P               └─TableFullScan_30 | 10000.00 | mpp[tiflash] | keep order:false, stats:pseudo
+A 10
+A 32
+A 18 auto
+Q select max_count(a) from t
+P TableReader_31 | 1.00 | root | MppVersion: 3, data:ExchangeSender_30
+P └─ExchangeSender_30 | 1.00 | mpp[tiflash] | ExchangeType: PassThrough
+P   └─Projection_29 | 1.00 | mpp[tiflash] | Column#6
+P     └─HashAgg_26 | 1.00 | mpp[tiflash] | funcs:max_count(test.t.a)->Column#6
+P       └─ExchangeReceiver_28 | 10000.00 | mpp[tiflash] | 
+P         └─ExchangeSender_27 | 10000.00 | mpp[tiflash] | ExchangeType: PassThrough, Compression: FAST
+P           └─TableFullScan_16 | 10000.00 | mpp[tiflash] | keep order:false, stats:pseudo
+A 26
+T create table t (a int, b int, c int, s varchar(20), v vector(3))
+S tidb_allow_mpp=1
+S tidb_enforce_mpp=1
+S tidb_isolation_read_engines='tiflash'
+S tiflash_hashagg_preaggregation_mode='auto'
+S tidb_opt_enable_three_stage_multi_distinct_agg=1
+Q select a from t order by vec_l2_distance(v, '[1,2,3]') limit 3
+P TopN_12 | 3.00 | root | Column#9, offset:0, count:3
+P └─TableReader_22 | 3.00 | root | MppVersion: 3, data:ExchangeSender_21
+P   └─ExchangeSender_21 | 3.00 | mpp[tiflash] | ExchangeType: PassThrough
+P     └─TopN_20 | 3.00 | mpp[tiflash] | Column#9, offset:0, count:3
+P       └─Projection_19 | 3.00 | mpp[tiflash] | test.t.a, vec_l2_distance(test.t.v, [1,2,3])->Column#9
+P         └─TableFullScan_18 | 10000.00 | mpp[tiflash] | keep order:false, stats:pseudo
+Q select a from (select a, row_number() over (partition by b order by c) rn from t) x where rn <= 2
+P TableReader_32 | 8000.00 | root | MppVersion: 3, data:ExchangeSender_31
+P └─ExchangeSender_31 | 8000.00 | mpp[tiflash] | ExchangeType: PassThrough
+P   └─Projection_10 | 8000.00 | mpp[tiflash] | test.t.a, stream_count: 8
+P     └─Selection_30 | 8000.00 | mpp[tiflash] | le(Column#9, 2), stream_count: 8
+P       └─Window_27 | 10000.00 | mpp[tiflash] | row_number()->Column#9 over(partition by test.t.b order by test.t.c rows between current row and current row), stream_count: 8
+P         └─Sort_19 | 10000.00 | mpp[tiflash] | test.t.b, test.t.c, stream_count: 8
+P           └─ExchangeReceiver_18 | 10000.00 | mpp[tiflash] | stream_count: 8
+P             └─ExchangeSender_17 | 10000.00 | mpp[tiflash] | ExchangeType: HashPartition, Compression: FAST, Hash Cols: [name: test.t.b, collate: binary], stream_count: 8
+P               └─TableFullScan_16 | 10000.00 | mpp[tiflash] | keep order:false, stats:pseudo
+Q select count(distinct a, b), count(distinct a), sum(c) from t
+P TableReader_33 | 1.00 | root | MppVersion: 3, data:ExchangeSender_32
+P └─ExchangeSender_32 | 1.00 | mpp[tiflash] | ExchangeType: PassThrough
+P   └─Projection_28 | 1.00 | mpp[tiflash] | Column#8, Column#9, Column#10
+P     └─HashAgg_29 | 1.00 | mpp[tiflash] | funcs:count(distinct test.t.a, test.t.b)->Column#8, funcs:count(distinct test.t.a)->Column#9, funcs:sum(Column#12)->Column#10
+P       └─ExchangeReceiver_31 | 1.00 | mpp[tiflash] | 
+P         └─ExchangeSender_30 | 1.00 | mpp[tiflash] | ExchangeType: PassThrough, Compression: FAST
+P           └─HashAgg_27 | 1.00 | mpp[tiflash] | group by:Column#14, Column#15, funcs:sum(Column#13)->Column#12
+P             └─Projection_34 | 10000.00 | mpp[tiflash] | cast(test.t.c, decimal(10,0) BINARY)->Column#13, test.t.a->Column#14, test.t.b->Column#15
+P               └─TableFullScan_16 | 10000.00 | mpp[tiflash] | keep order:false, stats:pseudo
+W Warning 1105 Some grouping sets should be merged
+W Warning 1105 Some grouping sets should be merged
+Q select count(distinct a), count(distinct b), sum(a+c) from (select a, b, c from t limit 5) x
+P StreamAgg_15 | 1.00 | root | funcs:count(distinct Column#11)->Column#8, funcs:count(distinct Column#12)->Column#9, funcs:sum(Column#13)->Column#10
+P └─Projection_36 | 5.00 | root | test.t.a->Column#11, test.t.b->Column#12, cast(plus(test.t.a, test.t.c), decimal(20,0) BINARY)->Column#13
+P   └─Limit_30 | 5.00 | root | offset:0, count:5
+P     └─TableReader_23 | 5.00 | root | MppVersion: 3, data:ExchangeSender_22
+P       └─ExchangeSender_22 | 5.00 | mpp[tiflash] | ExchangeType: PassThrough
+P         └─TableFullScan_21 | 5.00 | mpp[tiflash] | keep order:false, stats:pseudo
+Q select count(distinct a), count(distinct b), sum(a+c) from (select /*+ mpp_1phase_agg() */ count(*) a, count(b) b, sum(c) c from t) x
+P StreamAgg_13 | 1.00 | root | funcs:count(distinct Column#16)->Column#11, funcs:count(distinct Column#17)->Column#12, funcs:sum(Column#18)->Column#13
+P └─Projection_31 | 1.00 | root | Column#8->Column#16, Column#9->Column#17, plus(cast(Column#8, decimal(20,0) BINARY), Column#10)->Column#18
+P   └─HashAgg_16 | 1.00 | root | funcs:count(1)->Column#8, funcs:count(Column#14)->Column#9, funcs:sum(Column#15)->Column#10
+P     └─Projection_30 | 10000.00 | root | test.t.b->Column#14, cast(test.t.c, decimal(10,0) BINARY)->Column#15
+P       └─TableReader_23 | 10000.00 | root | MppVersion: 3, data:ExchangeSender_22
+P         └─ExchangeSender_22 | 10000.00 | mpp[tiflash] | ExchangeType: PassThrough
+P           └─TableFullScan_21 | 10000.00 | mpp[tiflash] | keep order:false, stats:pseudo
+S tidb_opt_derive_topn=1
+Q select a from (select a, row_number() over (partition by b order by c) rn from t) x where rn <= 2
+P TableReader_32 | 8000.00 | root | MppVersion: 3, data:ExchangeSender_31
+P └─ExchangeSender_31 | 8000.00 | mpp[tiflash] | ExchangeType: PassThrough
+P   └─Projection_10 | 8000.00 | mpp[tiflash] | test.t.a, stream_count: 8
+P     └─Selection_30 | 8000.00 | mpp[tiflash] | le(Column#9, 2), stream_count: 8
+P       └─Window_27 | 10000.00 | mpp[tiflash] | row_number()->Column#9 over(partition by test.t.b order by test.t.c rows between current row and current row), stream_count: 8
+P         └─Sort_19 | 10000.00 | mpp[tiflash] | test.t.b, test.t.c, stream_count: 8
+P           └─ExchangeReceiver_18 | 10000.00 | mpp[tiflash] | stream_count: 8
+P             └─ExchangeSender_17 | 10000.00 | mpp[tiflash] | ExchangeType: HashPartition, Compression: FAST, Hash Cols: [name: test.t.b, collate: binary], stream_count: 8
+P               └─TableFullScan_16 | 10000.00 | mpp[tiflash] | keep order:false, stats:pseudo
+Q select a from (select a, row_number() over (order by c) rn from t) x where rn <= 2
+P TableReader_31 | 8000.00 | root | MppVersion: 3, data:ExchangeSender_30
+P └─ExchangeSender_30 | 8000.00 | mpp[tiflash] | ExchangeType: PassThrough
+P   └─Projection_10 | 8000.00 | mpp[tiflash] | test.t.a
+P     └─Selection_29 | 8000.00 | mpp[tiflash] | le(Column#9, 2)
+P       └─Window_26 | 10000.00 | mpp[tiflash] | row_number()->Column#9 over(order by test.t.c rows between current row and current row)
+P         └─Sort_19 | 10000.00 | mpp[tiflash] | test.t.c
+P           └─ExchangeReceiver_18 | 10000.00 | mpp[tiflash] | 
+P             └─ExchangeSender_17 | 10000.00 | mpp[tiflash] | ExchangeType: PassThrough, Compression: FAST
+P               └─TableFullScan_16 | 10000.00 | mpp[tiflash] | keep order:false, stats:pseudo
+S tidb_hash_exchange_with_new_collation=0
+Q select count(distinct s) from t
+E
+Q select s, count(b) from t group by s
+P Projection_4 | 8000.00 | root | test.t.s, Column#8
+P └─HashAgg_20 | 8000.00 | root | group by:test.t.s, funcs:count(Column#11)->Column#8, funcs:firstrow(test.t.s)->test.t.s
+P   └─TableReader_22 | 8000.00 | root | MppVersion: 3, data:ExchangeSender_21
+P     └─ExchangeSender_21 | 8000.00 | mpp[tiflash] | ExchangeType: PassThrough
+P       └─HashAgg_11 | 8000.00 | mpp[tiflash] | group by:test.t.s, funcs:count(test.t.b)->Column#11
+P         └─TableFullScan_17 | 10000.00 | mpp[tiflash] | keep order:false, stats:pseudo
+W Warning 1105 MPP mode may be blocked because when `new_collation_enabled` is true, HashJoin or HashAgg with string key is not supported now.
+W Warning 1105 MPP mode may be blocked because when `new_collation_enabled` is true, HashJoin or HashAgg with string key is not supported now.
+W Warning 1105 MPP mode may be blocked because when `new_collation_enabled` is true, HashJoin or HashAgg with string key is not supported now.
+Q select count(distinct s), count(distinct a), count(b) from t
+E
+S tidb_allow_tiflash_cop=1
+S tidb_enforce_mpp=0
+S tidb_allow_mpp=0
+Q select a+1 from t
+P Projection_3 | 10000.00 | root | plus(test.t.a, 1)->Column#8
+P └─TableReader_5 | 10000.00 | root | data:TableFullScan_4
+P   └─TableFullScan_4 | 10000.00 | cop[tiflash] | keep order:false, stats:pseudo
+Q select /*+ stream_agg() */ a, count(b) from t group by a
+P Projection_4 | 8000.00 | root | test.t.a, Column#8
+P └─StreamAgg_10 | 8000.00 | root | group by:test.t.a, funcs:count(test.t.b)->Column#8, funcs:firstrow(test.t.a)->test.t.a
+P   └─Sort_16 | 10000.00 | root | test.t.a
+P     └─TableReader_15 | 10000.00 | root | data:TableFullScan_14
+P       └─TableFullScan_14 | 10000.00 | cop[tiflash] | keep order:false, stats:pseudo
+Q select /*+ stream_agg() */ count(b) from t
+P StreamAgg_14 | 1.00 | root | funcs:count(Column#9)->Column#8
+P └─TableReader_15 | 1.00 | root | data:StreamAgg_8
+P   └─StreamAgg_8 | 1.00 | batchCop[tiflash] | funcs:count(test.t.b)->Column#9
+P     └─TableFullScan_13 | 10000.00 | batchCop[tiflash] | keep order:false, stats:pseudo
+Q select /*+ hash_agg() */ a, count(b) from t group by a
+P Projection_4 | 8000.00 | root | test.t.a, Column#8
+P └─HashAgg_9 | 8000.00 | root | group by:test.t.a, funcs:count(Column#9)->Column#8, funcs:firstrow(test.t.a)->test.t.a
+P   └─TableReader_10 | 8000.00 | root | data:HashAgg_5
+P     └─HashAgg_5 | 8000.00 | batchCop[tiflash] | group by:test.t.a, funcs:count(test.t.b)->Column#9
+P       └─TableFullScan_8 | 10000.00 | batchCop[tiflash] | keep order:false, stats:pseudo
+Q select max_count(a) from t
+P HashAgg_5 | 1.00 | root | funcs:max_count(test.t.a)->Column#8
+P └─TableReader_11 | 10000.00 | root | data:TableFullScan_10
+P   └─TableFullScan_10 | 10000.00 | cop[tiflash] | keep order:false, stats:pseudo
+Q select a from t order by a+b limit 3
+P Projection_18 | 3.00 | root | test.t.a
+P └─TopN_8 | 3.00 | root | Column#10, offset:0, count:3
+P   └─Projection_19 | 3.00 | root | test.t.a, test.t.b, plus(test.t.a, test.t.b)->Column#10
+P     └─TableReader_13 | 3.00 | root | data:Projection_16
+P       └─Projection_16 | 3.00 | batchCop[tiflash] | test.t.a, test.t.b
+P         └─TopN_12 | 3.00 | batchCop[tiflash] | Column#9, offset:0, count:3
+P           └─Projection_17 | 10000.00 | batchCop[tiflash] | test.t.a, test.t.b, plus(test.t.a, test.t.b)->Column#9
+P             └─TableFullScan_11 | 10000.00 | batchCop[tiflash] | keep order:false, stats:pseudo
+Q select a from t limit 3
+P Limit_7 | 3.00 | root | offset:0, count:3
+P └─TableReader_12 | 3.00 | root | data:Limit_11
+P   └─Limit_11 | 3.00 | cop[tiflash] | offset:0, count:3
+P     └─TableFullScan_10 | 3.00 | cop[tiflash] | keep order:false, stats:pseudo
+Q select /*+ hash_join(x) */ x.a from t x join t y on x.a=y.a
+P HashJoin_9 | 12487.50 | root | inner join, equal:[eq(test.t.a, test.t.a)]
+P ├─TableReader_16(Build) | 9990.00 | root | data:Selection_15
+P │ └─Selection_15 | 9990.00 | cop[tiflash] | not(isnull(test.t.a))
+P │   └─TableFullScan_14 | 10000.00 | cop[tiflash] | keep order:false, stats:pseudo
+P └─TableReader_13(Probe) | 9990.00 | root | data:Selection_12
+P   └─Selection_12 | 9990.00 | cop[tiflash] | not(isnull(test.t.a))
+P     └─TableFullScan_11 | 10000.00 | cop[tiflash] | keep order:false, stats:pseudo

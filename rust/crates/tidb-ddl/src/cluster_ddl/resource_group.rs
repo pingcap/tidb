@@ -19,6 +19,7 @@
 //! and tell the resource manager in the same step.
 
 use super::add_index::action_step;
+use super::table::job_args;
 use super::*;
 
 /// Go `executor.AddResourceGroup`: the job before `doDDLJob2`.
@@ -97,14 +98,7 @@ fn resource_group_job(
 fn group_args(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<tidb_model::ResourceGroupInfo, DdlPlanError> {
-    let args = tidb_model::get_resource_group_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("resource group job has nil args".to_owned()),
-            )
-        })?;
+    let args = job_args(active, tidb_model::get_resource_group_args)?;
     let info = args.read().resource_group_info.get();
     info.map(|info| info.read().clone()).ok_or_else(|| {
         cancel_ddl_job(
@@ -202,11 +196,7 @@ pub(super) fn on_drop_resource_group(
         return Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("resource_group"),
-                FormatArg::new(
-                    group.state.to_string(),
-                    group.state.0.to_string(),
-                    "model.SchemaState",
-                ),
+                schema_state_arg(group.state),
             ]),
         ));
     }
@@ -228,4 +218,36 @@ impl ResourceGroupUpdate {
             Self::Delete(_) => None,
         }
     }
+}
+
+/// Go `resourcegroup.NewGroupFromOptions(groupInfo.Name.L, settings)`: the
+/// group as the resource manager takes it, refusing invalid settings.
+fn resource_group_proto(
+    group: &tidb_model::ResourceGroupInfo,
+) -> Result<tidb_proto::resource_manager::ResourceGroup, DdlPlanError> {
+    tidb_ddl_resourcegroup::new_group_from_options(
+        group.name.lowercase(),
+        group.settings.as_deref(),
+    )
+    .map_err(|error| {
+        DdlPlanError::Admission(DdlAdmissionError::plain(
+            error.to_string(),
+        ))
+    })
+}
+
+/// Go `checkResourceGroupExist`: the stored group of the job's ID.
+fn stored_resource_group(
+    catalog: &SessionExtendedInfoSchema,
+    group_id: i64,
+) -> Result<&tidb_model::ResourceGroupInfo, DdlPlanError> {
+    catalog
+        .resource_groups()
+        .find(|group| group.id == group_id)
+        .ok_or_else(|| {
+            coded_refusal(
+                &tidb_infoschema::infoschema_errors::ERR_RESOURCE_GROUP_NOT_EXISTS,
+                format!("Unknown resource group '(Group ID {group_id})'"),
+            )
+        })
 }

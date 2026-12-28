@@ -21,14 +21,16 @@
 
 use super::names;
 use tidb_expr::wrap_cast::{
-    self, set_bin_chs_cln_flag, type_of, MAX_BLOB_WIDTH, MAX_FIELD_CHAR_LENGTH, MAX_REAL_WIDTH,
-    NOT_FIXED_DEC,
+    self, set_bin_chs_cln_flag, type_of, 
 };
 use tidb_exprctx::context::{Columns, EvalError};
 use tidb_expr::expression::{ConstLevel, Expression};
 use tidb_datatype::{
-    Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags, MAX_DECIMAL_SCALE,
-    MAX_DECIMAL_WIDTH, UNSPECIFIED_LENGTH,
+    Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags, 
+    UNSPECIFIED_LENGTH,
+};
+use tidb_mysql::consts::{
+    MaxBlobWidth, MaxDecimalScale, MaxDecimalWidth, MaxFieldCharLength, MaxRealWidth, NotFixedDec,
 };
 
 /// The errors Go's `baseFuncDesc`/`AggFuncDesc` methods return through
@@ -324,10 +326,10 @@ impl BaseFuncDesc {
             FieldTypeCode::Double | FieldTypeCode::Float => FieldType::new(FieldTypeCode::Double),
             FieldTypeCode::NewDecimal => {
                 let mut ret = FieldType::new(FieldTypeCode::NewDecimal);
-                ret.set_flen(MAX_DECIMAL_WIDTH);
+                ret.set_flen(MaxDecimalWidth);
                 ret.set_decimal(arg.decimal());
-                if ret.decimal() < 0 || ret.decimal() > MAX_DECIMAL_SCALE {
-                    ret.set_decimal(MAX_DECIMAL_SCALE);
+                if ret.decimal() < 0 || ret.decimal() > MaxDecimalScale {
+                    ret.set_decimal(MaxDecimalScale);
                 }
                 ret
             }
@@ -359,7 +361,7 @@ impl BaseFuncDesc {
                 ret.set_flen_under_limit(arg.flen() + 21);
                 ret.set_decimal(0);
                 if arg.flen() < 0 {
-                    ret.set_flen(MAX_DECIMAL_WIDTH);
+                    ret.set_flen(MaxDecimalWidth);
                 }
                 ret
             }
@@ -370,13 +372,13 @@ impl BaseFuncDesc {
             }
             FieldTypeCode::Double | FieldTypeCode::Float => {
                 let mut ret = FieldType::new(FieldTypeCode::Double);
-                ret.set_flen(MAX_REAL_WIDTH);
+                ret.set_flen(MaxRealWidth);
                 ret.set_decimal(arg.decimal());
                 ret
             }
             _ => {
                 let mut ret = FieldType::new(FieldTypeCode::Double);
-                ret.set_flen(MAX_REAL_WIDTH);
+                ret.set_flen(MaxRealWidth);
                 ret.set_decimal(UNSPECIFIED_LENGTH);
                 ret
             }
@@ -419,7 +421,7 @@ impl BaseFuncDesc {
             self.type_infer_4_sum()?;
         } else if avg_ret_type.code() == FieldTypeCode::NewDecimal {
             self.ret_type
-                .set_flen(MAX_DECIMAL_WIDTH.min(self.ret_type.flen() + 22));
+                .set_flen(MaxDecimalWidth.min(self.ret_type.flen() + 22));
         }
         Ok(())
     }
@@ -453,7 +455,7 @@ impl BaseFuncDesc {
             }
             FieldTypeCode::Double | FieldTypeCode::Float => {
                 let mut ret = FieldType::new(FieldTypeCode::Double);
-                ret.set_flen(MAX_REAL_WIDTH);
+                ret.set_flen(MaxRealWidth);
                 ret.set_decimal(arg.decimal());
                 ret
             }
@@ -462,13 +464,13 @@ impl BaseFuncDesc {
             | FieldTypeCode::Datetime
             | FieldTypeCode::Timestamp => {
                 let mut ret = FieldType::new(FieldTypeCode::Double);
-                ret.set_flen(MAX_REAL_WIDTH);
+                ret.set_flen(MaxRealWidth);
                 ret.set_decimal(4);
                 ret
             }
             _ => {
                 let mut ret = FieldType::new(FieldTypeCode::Double);
-                ret.set_flen(MAX_REAL_WIDTH);
+                ret.set_flen(MaxRealWidth);
                 ret.set_decimal(UNSPECIFIED_LENGTH);
                 ret
             }
@@ -507,7 +509,7 @@ impl BaseFuncDesc {
         }
         ret.set_charset_name(ec.charset);
         ret.set_collation_name(ec.collation);
-        ret.set_flen(MAX_BLOB_WIDTH);
+        ret.set_flen(MaxBlobWidth);
         ret.set_decimal(0);
         self.ret_type = ret;
 
@@ -539,7 +541,7 @@ impl BaseFuncDesc {
             && arg.code() == FieldTypeCode::Float
         {
             let mut tp = FieldType::new(FieldTypeCode::Double);
-            tp.set_flen(MAX_REAL_WIDTH);
+            tp.set_flen(MaxRealWidth);
             tp.set_decimal(UNSPECIFIED_LENGTH);
             set_bin_chs_cln_flag(&mut tp);
             let old = std::mem::replace(
@@ -566,7 +568,7 @@ impl BaseFuncDesc {
         ) {
             self.ret_type = tidb_datatype::FieldTypeBuilder::new()
                 .with_code(FieldTypeCode::String)
-                .flen_set(MAX_FIELD_CHAR_LENGTH)
+                .flen_set(MaxFieldCharLength)
                 .build();
         }
         Ok(())
@@ -625,8 +627,8 @@ impl BaseFuncDesc {
     /// Go `typeInfer4CumeDist` (`base_func.go:394`).
     fn type_infer_4_cume_dist(&mut self) {
         let mut ret = FieldType::new(FieldTypeCode::Double);
-        ret.set_flen(MAX_REAL_WIDTH);
-        ret.set_decimal(NOT_FIXED_DEC);
+        ret.set_flen(MaxRealWidth);
+        ret.set_decimal(NotFixedDec);
         self.ret_type = ret;
     }
 
@@ -653,8 +655,8 @@ impl BaseFuncDesc {
             clippy::cast_possible_truncation,
             reason = "reproducing the source's SetFlag(MaxRealWidth) verbatim"
         )]
-        ret.set_flag(MAX_REAL_WIDTH as u32);
-        ret.set_decimal(NOT_FIXED_DEC);
+        ret.set_flag(MaxRealWidth as u32);
+        ret.set_decimal(NotFixedDec);
         self.ret_type = ret;
     }
 
@@ -680,7 +682,7 @@ impl BaseFuncDesc {
     /// always returns DOUBLE.
     fn type_infer_4_pop_or_samp(&mut self) {
         let mut ret = FieldType::new(FieldTypeCode::Double);
-        ret.set_flen(MAX_REAL_WIDTH);
+        ret.set_flen(MaxRealWidth);
         ret.set_decimal(UNSPECIFIED_LENGTH);
         self.ret_type = ret;
     }

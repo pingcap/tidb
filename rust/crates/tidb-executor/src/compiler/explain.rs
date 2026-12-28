@@ -149,7 +149,7 @@ pub trait ExplainCompile: super::CompilerSession {
             self.stmt_ctx_shared().set_reading_rows();
             *compiled = true;
             let plans = self.explore_plans_for_sql(&sql_or_digest, explain.analyze)?;
-            return Ok(Some(explore_output(&plans)));
+            return Ok(Some(self.plan_rows(tidb_planner::explain::explore_schema(), render_result_for_explore(&plans))));
         }
         let format = explain_format(explain)?;
         // Go `buildExplain`: `explain [analyze] '<plan digest>'` explains the
@@ -307,13 +307,14 @@ pub trait ExplainCompile: super::CompilerSession {
         // the statement itself does -- an inapplicable optimizer hint is 1815
         // under `EXPLAIN` too -- and they stay when it fails afterwards.
         self.drain_eval_warnings(&ctx);
-        let (columns, rows) = explained?;
+        let rows = explained?;
         if explain.analyze {
             // The analyzed write ran its executor's `Close` (Go `setMessage`)
             // and `AddAffectedRows`; the result set's OK packet reports both.
             self.set_statement_result(ctx.message(), ctx.affected_rows());
         }
-        Ok(Some(StmtOutput::Rows { columns, rows }))
+        let schema = crate::explain::explain_schema(format, explain.analyze)?;
+        Ok(Some(self.plan_rows(schema, rows)))
     }
 
     /// The rows of an EXPLAIN ANALYZE: its target, or its cached plan
@@ -325,7 +326,7 @@ pub trait ExplainCompile: super::CompilerSession {
         planned: Option<&std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
         current_db: &str,
         format: crate::ExplainFormat,
-    ) -> Result<crate::SelectMeta, DriverError> {
+    ) -> Result<crate::explain::ExplainRows, DriverError> {
         Ok(match target {
             Stmt::Query(_) if planned.is_some() => self.with_catalog_retrieving(ctx, |catalog| {
                 crate::explain_analyze_physical_plan(planned.expect("matched"), catalog, ctx, format)
@@ -401,11 +402,11 @@ pub trait ExplainCompile: super::CompilerSession {
                 // an autocommit `IsExplainAnalyzeDML` statement, before its
                 // record set renders: the RU stats and the rows wait.
                 self.defer_explain_analyze_render(analyzed);
-                (Vec::new(), Vec::new())
+                Vec::new()
             }
             // Go's `DDLExec` ran in `handleNoDelay` before the EXPLAIN
             // renders (the server node runs the target first).
-            Stmt::Ddl(_) => crate::explain::explain_ddl_plan(ctx, format, true)?,
+            Stmt::Ddl(_) => crate::explain::explain_ddl_plan(ctx, format),
             other => {
                 return Err(DriverError::unsupported(format!(
                     "EXPLAIN ANALYZE of {} is not supported yet",
@@ -425,7 +426,7 @@ pub trait ExplainCompile: super::CompilerSession {
         planned: Option<&std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
         current_db: &str,
         format: crate::ExplainFormat,
-    ) -> Result<crate::SelectMeta, DriverError> {
+    ) -> Result<crate::explain::ExplainRows, DriverError> {
         if explain.analyze {
             return self.explain_analyze_target(target, ctx, planned, current_db, format);
         }
@@ -446,7 +447,7 @@ pub trait ExplainCompile: super::CompilerSession {
                     crate::explain_set_opr_stmt(set_opr, catalog, current_db, ctx, format)
                 }
             };
-        let (columns, rows) = match target {
+        let rows = match target {
             Stmt::Query(query) => {
                 self.with_catalog_retrieving(ctx, |catalog| explain_query(query, catalog))?
             }
@@ -477,7 +478,7 @@ pub trait ExplainCompile: super::CompilerSession {
                     )));
                 }
             },
-            Stmt::Ddl(_) => crate::explain::explain_ddl_plan(ctx, format, false)?,
+            Stmt::Ddl(_) => crate::explain::explain_ddl_plan(ctx, format),
             other => {
                 return Err(DriverError::unsupported(format!(
                     "EXPLAIN of {} is not supported yet",
@@ -487,7 +488,7 @@ pub trait ExplainCompile: super::CompilerSession {
         };
         match relevant.map(|scope| scope.recorded()) {
             Some(relevant) => self.render_result_for_vars(&relevant),
-            None => Ok((columns, rows)),
+            None => Ok(rows),
         }
     }
 
@@ -497,7 +498,7 @@ pub trait ExplainCompile: super::CompilerSession {
     fn render_result_for_vars(
         &self,
         relevant: &tidb_variable::relevant_opt::RelevantOpts,
-    ) -> Result<(Vec<(String, tidb_datatype::FieldType)>, Vec<Vec<tidb_datatype::Datum>>), DriverError> {
+    ) -> Result<crate::explain::ExplainRows, DriverError> {
         let vars = self.session_vars();
         let mut rows = Vec::with_capacity(relevant.vars.len() + relevant.fixes.len());
         for name in &relevant.vars {
@@ -509,11 +510,7 @@ pub trait ExplainCompile: super::CompilerSession {
             let value = vars.optimizer_fix_control().get_str(*fix).unwrap_or(&default).to_owned();
             rows.push(["fix_control".to_owned(), fix.to_string(), value, default]);
         }
-        let field_type = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString);
-        Ok((
-            ["type", "name", "value", "default"].map(|name| (name.to_owned(), field_type.clone())).into(),
-            rows.into_iter().map(|row| row.map(tidb_datatype::Datum::new_string_datum).into()).collect(),
-        ))
+        Ok(rows.into_iter().map(|row| row.map(tidb_datatype::Datum::new_string_datum).into()).collect())
     }
 
     /// Go `getPlanFromNonPreparedPlanCache` for an EXPLAIN: the parameterized
@@ -610,30 +607,11 @@ pub fn stmt_kind_name(stmt: &tidb_ast::Stmt) -> String {
     }
 }
 
-/// Go `Explain.prepareSchema`'s EXPLORE columns and `renderResultForExplore`'s
-/// rows.
-fn explore_output(plans: &[tidb_bindinfo::binding_auto::BindingPlanInfo]) -> StmtOutput {
-    const COLUMNS: [&str; 14] = [
-        "statement",
-        "binding_hint",
-        "plan",
-        "plan_digest",
-        "avg_latency",
-        "exec_times",
-        "avg_scan_rows",
-        "avg_returned_rows",
-        "latency_per_returned_row",
-        "scan_rows_per_returned_row",
-        "recommend",
-        "reason",
-        "explain_analyze",
-        "binding",
-    ];
-    let field_type = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString);
-    let columns = COLUMNS.iter().map(|name| ((*name).to_owned(), field_type.clone())).collect();
+/// Go `Explain.renderResultForExplore`'s rows.
+fn render_result_for_explore(plans: &[tidb_bindinfo::binding_auto::BindingPlanInfo]) -> crate::explain::ExplainRows {
     // Go `strconv.FormatFloat(f, 'f', -1, 64)`.
     let float = |value: f64| value.to_string();
-    let rows = plans
+    plans
         .iter()
         .map(|p| {
             [
@@ -656,6 +634,5 @@ fn explore_output(plans: &[tidb_bindinfo::binding_auto::BindingPlanInfo]) -> Stm
             .map(|text| tidb_datatype::Datum::Bytes(text.into_bytes()))
             .collect()
         })
-        .collect();
-    StmtOutput::Rows { columns, rows }
+        .collect()
 }

@@ -103,20 +103,51 @@ Steps:
   left is merged at the end of the step. In this order:
   a. (done) INSERT, REPLACE and LOAD DATA: `insert_common.rs`, `insert.rs`,
      `replace.rs`, `batch_checker.rs`;
-  b. ALTER TABLE: `build_alter_table_spec` (873),
-     `plan_persisted_alter_table_job_step` (795), `on_reorganize_partition` (524);
-  c. plan search: `attach2_task_in` (835), `exhaust_physical_plans` (773),
-     `price_uncached` (699);
-  d. the connection and SHOW: `serve_connection_inner` (563), `fetch_show`;
-  e. executor building: `build_with_state` (478); then the rest by size.
-  Not here: functions P3 removes or rewrites (`copy_statement_vars`,
-  `execute_general`, `plan_and_execute_parsed_statement`).
+  b. (done) DDL: the submitter is `Executor` with one method per Go executor method.
+     The owner's worker is `job_worker.rs`, with one `run_one_job_step` for jobs and
+     sub-jobs, and its steps are Go's functions in Go's files, over one
+     `update_schema_version`. CREATE TABLE is built by `create_table.rs`, partitions
+     are built and checked by `partition.rs`, in Go's order;
+  c. (done) plan search: attaching to tasks is `tidb-planner/src/task.rs`, enumerating
+     candidates `find_best_task/exhaust_physical_plans.rs` and the operators' files in
+     `tidb-planner-core-operator-physicalop`, the cost model `plan_cost_ver1.rs` and
+     `plan_cost_ver2.rs` over the state in `find_best_task/coster.rs`;
+  d. (done) the connection is `clientConn` in `conn.rs`, `conn_stmt.rs` and
+     `conn_stmt_retry.rs`; `show/exec.rs` is `ShowExec.fetchAll` over one function
+     per SHOW; the columns of fixed results are in `tidb-planner/src/show_schema.rs`;
+  e. (done) executor building: `ExecutorBuilder` in `tidb-executor/src/builder.rs` has
+     one method per Go `executorBuilder` method, and each reader's own code is in Go's
+     file (`point_get.rs`, `mem_reader.rs`, `index_merge_reader.rs`, ...). UPDATE and
+     DELETE are `update.rs` and `delete.rs`, the joins `merge_join.rs`,
+     `hash_join_v1.rs`, `hash_join_v2.rs` and the index joins' files;
+  f. the rest by size.
+  Not here: functions P3 removes or rewrites (`execute_general`,
+  `plan_and_execute_parsed_statement`).
   Done: no merged function; no function over twice Go's length without a reason.
 - [ ] P3 Statement state (E2-E5): one `StmtCtx` per statement, session variables
   read instead of copied, one `ExecuteStmt` and one `Compile`.
+  Two halves that touch different files: the statement context and the session
+  variables (E2, E4), and the one `ExecuteStmt`/`Compile` (E3, E5).
+  Order of the first half:
+  a. what a statement writes into its context although only a `SET`, a `USE` or
+     a login changes it moves to one shared value the context points at. This is
+     the part a statement pays for: of the 158 us per read_write_text
+     transaction that `statement_context_of` takes (7.4 us per statement,
+     g142a), about 48 us are these writes and the context's reset. Trackers and
+     runtime statistics, about 50 us, are reset per statement in Go too;
+  b. `StmtVars` and `StatementVarSnapshot` become one struct of typed values
+     behind that pointer, filled by the variables' `SetSession` hooks as Go's
+     `SessionVars` fields are, one family per commit. `session_stmt_vars` fills
+     `StmtVars` in one struct literal and `StatementVarSnapshot` keeps only what
+     the context does not hold; both run only after a `SET`, so this is for
+     maintenance, not speed;
+  c. (done) `PlanBuilder` reads the statement context.
 - [ ] P4 Transactions and cancellation (R2b-5, R2e, R3, B2.3): `LazyTxn` over
   `tikvTxn`, one `kv.Transaction`, one `context.Context`, client-go's `KVStore`
   in the coprocessor and transaction code. Client changes go upstream together.
+  A locking point read is wrapped in `SelectLockExec` over a widened schema
+  (`point_get.rs`, `with_select_lock`); Go's `PointGetExecutor` locks its own key, also
+  in an optimistic transaction, where it flags it.
 - With P3 and P4: the remaining assert sites (R5-47) and testkit (E6, R4). In every
   step: the failpoints of the Go functions it touches (R5). F7 belongs to P0.
 - [ ] P5 Read everything P1-P4 changed against Go once more, until a pass finds
@@ -224,8 +255,7 @@ of this plan.
 - [ ] F7 Random tables and queries against Go: plans, rows, warnings.
   `difftests/compare-plans.py` does it with two running servers; wiring it into
   the pre-gate is open.
-- [ ] G5 Files: `tidb-sessionctx/src/stmt_context.rs`,
-  `tidb-executor/src/driver/physical_builder.rs`, then `tidb-session`: one Rust
+- [ ] G5 Files: `tidb-sessionctx/src/stmt_context.rs`, then `tidb-session`: one Rust
   file per Go file.
 - [ ] G7 ADD INDEX reads its rows as Go does. Go's `tableScanWorker` sends a
   coprocessor table scan (`buildTableScan`, `buildDAGPB`) with the index condition
@@ -282,7 +312,7 @@ Root cause: Rust inverts Go's crate direction (`tidb-sessionctx` depends on
 copy-on-write `Arc` (~298 fields, 216 `with_*` setters; Go has 142 fields), so
 per-statement state lives in session-owned cells. Session variables are copied
 through `StatementVarSnapshot` (~130 fields), `StmtSessionVars`,
-`StmtCtxSession` (136 methods) and `PlanBuilder` fields. Go's `ExecuteStmt` →
+`StmtCtxSession` (105 methods). Go's `ExecuteStmt` →
 `ResetContextOfStmt` → `Compile` → `runStmt` runs as two orchestrators
 (`dispatch.rs` and the cluster node's `run_statement`), three compile
 functions and about 20 entry points.
@@ -296,8 +326,7 @@ AST equality) disappears with E3.
     property, a session handle, `TxnCtx`, or `session`.
   - `StmtCtxShared` (Go `stmtCtxMu` plus the atomics) is fresh at the
     `ResetContextOfStmt` boundary (`begin_statement_execution`). Move the
-    remaining cells into it, one per slice: `planned_apply`,
-    plan-cache-unqualified, related table ids, affected rows, statement kind,
+    remaining cells into it, one per slice: plan-cache-unqualified, related table ids, affected rows, statement kind,
     `in_set_session_states_stmt` (a Go StmtCtx field; set by SimpleExec, read
     at other statements' boundaries, so it waits for E3). Each slice deletes
     the session field, the session-state field, the accessor and the manual
@@ -310,8 +339,7 @@ AST equality) disappears with E3.
   - One `execute_stmt` in `executeStmtImpl` order; the node's `run_statement`
     keeps connection-level work only.
   - The four inlined `GetPlanFromPlanCache` step-3 sites become one call.
-- [ ] E4 `PlanBuilder` reads its statement context instead of copied fields;
-  one `planner.Optimize` entry (about 14 today).
+- [ ] E4 One `planner.Optimize` entry. Today: `optimize_query`, `optimize_dml`, and one each for INSERT, SHOW, the other statements, IMPORT's query and ADMIN SHOW DDL JOBS, all over one `PlanState`.
 - [ ] E5 Statement `context.Context` (with R3): the StmtCtx owns a cancel
   context; `Executor::open/next` take it; port Go's `ctx.Err()` sites and
   cancel-mid-statement tests.
@@ -329,6 +357,9 @@ transaction runners and sysbench. Sharing changes pass the stress rule.
   (`SetSnapshotTS`), a race that passed its gate by timing.
 - Some Go tests are racy in Go too (`TestMemoryControlWithUpdate`: ristretto
   admits the first of several queued sets of one key).
+- An out-of-memory action runs under its tracker's action lock, which an
+  allocation under way takes next: it must never wait for that allocation. The
+  row container's own spill states did, and spilling statements could hang.
 - Two test failures seen once and not explained: `tests_explain::
   a_parallel_projection_swaps_in_its_last_output_like_go` (4.25 KB for 3.92), and
   `a_statements_requests_carry_its_label_as_their_source` (three requests without

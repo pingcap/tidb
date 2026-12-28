@@ -8,13 +8,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
-use std::time::Duration;
 
 use tidb_gocontext::Context;
 use tidb_goruntime::worker_pool::LanePool;
 use tidb_lightning_membuf::{Limiter, Reservation};
 use tidb_objstore::objectio::Reader as ObjReader;
 use tidb_objstore::storeapi::{ReaderOption, Storage};
+
+use tidb_util::misc::{run_with_retry, DEFAULT_MAX_RETRIES, RETRY_INTERVAL};
 
 use crate::{Error, Result, UNEXPECTED_EOF};
 
@@ -34,11 +35,7 @@ pub(crate) fn concurrent_reader_buffer_size_per_conc() -> usize {
 pub(crate) const CONCURRENT_READER_TOTAL_CONCURRENCY: i64 = 256;
 
 /// Go `size.GB`.
-const GB: usize = 1 << 30;
-
-/// Go `util.DefaultMaxRetries` and `util.RetryInterval` (ms).
-const DEFAULT_MAX_RETRIES: u64 = 30;
-const RETRY_INTERVAL_MS: u64 = 500;
+const GB: usize = tidb_size::GB as usize;
 
 fn io_err(e: &std::io::Error) -> Error {
     Error::Storage(tidb_objstore::Error::other(e.to_string()))
@@ -422,17 +419,7 @@ impl ByteReader {
             self.cur_offset = 0;
             return Ok(());
         }
-        // Go `util.RunWithRetry(util.DefaultMaxRetries, util.RetryInterval, ...)`.
-        let mut last = Ok(());
-        for i in 1..=DEFAULT_MAX_RETRIES {
-            let (retryable, result) = self.read_from_storage_reader();
-            if result.is_ok() || !retryable {
-                return result;
-            }
-            last = result;
-            tidb_goruntime::proc::sleep(Duration::from_millis(RETRY_INTERVAL_MS * i));
-        }
-        last
+        run_with_retry(DEFAULT_MAX_RETRIES, RETRY_INTERVAL, || self.read_from_storage_reader())
     }
 
     /// Go `readFromStorageReader`: `io.ReadFull` into the small buffer.
@@ -444,6 +431,16 @@ impl ByteReader {
                 Ok(0) => break,
                 Ok(m) => n += m,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    if n == 0 {
+                        tidb_log::warn(
+                            "encounter (0, ErrUnexpectedEOF) during during read, retry it",
+                            &[],
+                        );
+                        return (true, Err(Error::UnexpectedEof(UNEXPECTED_EOF.to_owned())));
+                    }
+                    break;
+                }
                 Err(e) => {
                     tidb_log::warn(
                         "other error during read",
@@ -504,5 +501,49 @@ impl ByteReader {
             self.close_concurrent_reader();
         }
         Ok(self.storage_reader.close()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom};
+
+    /// A stream that is cut before its first byte once, and again after its
+    /// last one.
+    struct CutReader {
+        reads: usize,
+    }
+
+    impl Read for CutReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            if self.reads == 2 {
+                buf[..4].copy_from_slice(b"data");
+                return Ok(4);
+            }
+            Err(IoError::from(ErrorKind::UnexpectedEof))
+        }
+    }
+
+    impl Seek for CutReader {
+        fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    impl ObjReader for CutReader {
+        fn get_file_size(&self) -> std::result::Result<i64, tidb_objstore::Error> {
+            Ok(4)
+        }
+    }
+
+    /// Go `readFromStorageReader`: a stream cut before any byte is read again
+    /// by `util.RunWithRetry`, one cut after some bytes holds the last batch.
+    #[test]
+    fn a_stream_cut_before_its_first_byte_is_read_again() {
+        let mut reader =
+            ByteReader::new(&Context::background(), Box::new(CutReader { reads: 0 }), 16).expect("the second read succeeds");
+        assert_eq!(reader.read_n_bytes(4).expect("the last batch"), b"data");
     }
 }

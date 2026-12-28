@@ -34,12 +34,13 @@ fn contains_any_value(expr: &Expression) -> bool {
 
 pub(super) fn check(
     ctx: &dyn tidb_exprctx::Columns,
+    column_ids: &tidb_planner_core_base::ColumnIdAllocator,
     projection: &mut LogicalProjection,
     fields: &[ProjectionField],
     order_by_range: Option<(usize, usize)>,
 ) -> Result<(), PlanError> {
     let plan = LogicalPlan::Projection(Box::new(projection.clone()));
-    let fds = plan.extract_fd(ctx);
+    let fds = plan.extract_fd(ctx, column_ids);
     if !fds.has_agg_built {
         return Ok(());
     }

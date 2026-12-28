@@ -49,10 +49,8 @@ pub(super) fn eval(
             return None;
         };
         match constant.literal_value()? {
-            Datum::Int(value) => Some(*value),
-            Datum::UInt(value) => Some(*value as i64),
             Datum::Null => Some(0),
-            _ => None,
+            value => value.int_bits(),
         }
     });
     let buf2 = if literal_mode.is_none() {

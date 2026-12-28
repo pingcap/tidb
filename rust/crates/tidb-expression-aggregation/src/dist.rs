@@ -359,12 +359,12 @@ impl DistAggregator {
 }
 
 fn partial_count(value: &Datum) -> Result<i64, DistAggregateError> {
-    match value {
-        Datum::Null => Ok(0),
-        Datum::Int(value) => Ok(*value),
-        Datum::UInt(value) => Ok(*value as i64),
-        _ => Err(EvalError::Unsupported("partial aggregate count requires an integer").into()),
+    if value.is_null() {
+        return Ok(0);
     }
+    value
+        .int_bits()
+        .ok_or_else(|| EvalError::Unsupported("partial aggregate count requires an integer").into())
 }
 
 fn convert(

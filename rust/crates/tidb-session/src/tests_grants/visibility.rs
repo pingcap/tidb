@@ -244,7 +244,7 @@ fn schemata_asks_a_narrower_question_than_show_databases() {
             &mut u1,
             "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA"
         ),
-        vec!["INFORMATION_SCHEMA".to_owned(), "d1".to_owned()],
+        vec!["d1".to_owned(), "INFORMATION_SCHEMA".to_owned()],
     );
 }
 
@@ -362,7 +362,8 @@ fn create_temporary_tables_shows_the_schema_and_no_table() {
             &mut u6,
             "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA IN ('d1', 'd2')",
         ),
-        vec!["t1".to_owned(), "t2".to_owned()],
+        // Go lists bare names from its name index, last first.
+        vec!["t2".to_owned(), "t1".to_owned()],
     );
 }
 

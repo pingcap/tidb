@@ -40,9 +40,6 @@ use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry};
 use tidb_model::{GoShared, SchemaState};
 use tidb_model::TableInfo;
 
-/// Go `mysql.PriKeyFlag`: what marks the column `PKIsHandle` points at.
-#[cfg(test)]
-const PRI_KEY_FLAG: u32 = 1 << 1;
 
 // Go `tables.TableFromMeta` and the auto-id seam moved beside the DDL
 // planner; the server keeps reaching them by their old paths.
@@ -320,7 +317,7 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
 
     use std::collections::BTreeMap;
     use tidb_ast::CiString;
-    use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+    use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
     use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
     use tidb_store_driver_txn::cluster_storage::MutationBuffer;
     use tidb_kv::storage::StorageError;
@@ -361,7 +358,7 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
     fn column(id: i64, offset: i64, name: &str, primary: bool) -> ColumnInfo {
         let mut field_type = FieldType::new(FieldTypeCode::LongLong);
         if primary {
-            field_type.add_flags(PRI_KEY_FLAG);
+            field_type.add_flags(FieldTypeFlags::PRI_KEY);
         }
         let mut column = ColumnInfo::new(id, name, field_type);
         column.offset = offset;
@@ -559,7 +556,7 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
         ]
         .into();
         let mut a = ColumnInfo::new(1, "a", FieldType::new(FieldTypeCode::Varchar));
-        a.field_type.add_flags(PRI_KEY_FLAG);
+        a.field_type.add_flags(FieldTypeFlags::PRI_KEY);
         let table = TableInfo {
             id: 304,
             name: CiString::new("prefixed"),
@@ -862,7 +859,7 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
     /// partitioned", so a Go cluster's partitioned tables were simply absent
     /// from this node's catalog. Go rebuilds the evaluable partition
     /// expression from `PartitionInfo.Expr` when it loads a table, and
-    /// `ddl::partition_spec_from_metadata` is that rebuild here.
+    /// `ddl::new_partition_expr` is that rebuild here.
     #[test]
     fn a_hash_partitioned_table_loads_with_its_routing_rebuilt() {
         let mut partition = tidb_model::partition::PartitionInfo {

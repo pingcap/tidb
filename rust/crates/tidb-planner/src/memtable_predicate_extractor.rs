@@ -2233,7 +2233,8 @@ impl MemTableExtractor {
                     && uint_keeps(&e.region_ids, value("region_id"))
                     && uint_keeps(&e.store_ids, value("store_id"))
             }
-            Self::InfoSchema(e) => e.keeps_row(columns, row),
+            // Its readers list only what it names.
+            Self::InfoSchema(e) => !e.skip_request,
             Self::TiKVRegionStatus(e) => {
                 e.tables_id.is_empty()
                     || value("table_id")

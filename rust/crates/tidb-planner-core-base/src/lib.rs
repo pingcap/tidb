@@ -356,6 +356,12 @@ impl BasePlan {
         self.schema = schema.map(Arc::new);
     }
 
+    /// Go `p.Schema().Append(col)`.
+    pub fn append_schema_column(&mut self, column: Column) {
+        self.ret_types = std::sync::OnceLock::new();
+        Arc::make_mut(self.schema.get_or_insert_with(Default::default)).columns.push(column);
+    }
+
     /// Takes the operator's schema handle out, so a caller holding the only
     /// reference can change it in place without a copy; it must put it back.
     pub fn take_schema_shared(&mut self) -> Option<Arc<Schema>> {
@@ -424,11 +430,17 @@ impl BasePlan {
         PLAN_SIZE + self.tp.len() as i64
     }
 
+    /// Go's `Init` of a plan that embeds this finished one: a new type and a
+    /// new id.
+    pub fn init_as(&mut self, allocator: &PlanIdAllocator, tp: impl Into<tidb_ast::Name>) {
+        self.tp = tp.into();
+        self.id = allocator.alloc();
+    }
+
     /// Go `Plan.ReAlloc4Cascades(tp)`: new type, new id, dropped stats; the
     /// context and query block stay.
     pub fn realloc_for_cascades(&mut self, allocator: &PlanIdAllocator, tp: impl Into<tidb_ast::Name>) {
-        self.tp = tp.into();
-        self.id = allocator.alloc();
+        self.init_as(allocator, tp);
         self.stats = None;
     }
 }
@@ -564,6 +576,21 @@ pub enum LogicalJoinType {
 }
 
 impl LogicalJoinType {
+    /// Go `IsOuterJoin`.
+    #[must_use]
+    pub const fn is_outer_join(self) -> bool {
+        matches!(
+            self,
+            Self::LeftOuter | Self::RightOuter | Self::FullOuter | Self::LeftOuterSemi | Self::AntiLeftOuterSemi
+        )
+    }
+
+    /// Go `IsSemiJoin`: a semi or anti-semi join, the left outer ones included.
+    #[must_use]
+    pub const fn is_semi_join(self) -> bool {
+        matches!(self, Self::Semi | Self::AntiSemi | Self::LeftOuterSemi | Self::AntiLeftOuterSemi)
+    }
+
     /// Go `JoinType.String()` (`base/plan_base.go:353`).
     #[must_use]
     pub const fn string(self) -> &'static str {
@@ -771,7 +798,7 @@ impl From<EvalError> for PlanError {
         match error {
             EvalError::UnknownColumnInClause(column, clause) => Self::from(
                 tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                    tidb_hack::go_to_lower(column).into(),
+                    column.into(),
                     clause.into(),
                 ]),
             ),

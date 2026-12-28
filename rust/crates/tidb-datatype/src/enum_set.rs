@@ -122,17 +122,16 @@ impl Error for EnumParseError {
 }
 
 /// Parses an ENUM as a collation-aware name first, then as Go's base-0 u64.
-pub fn parse_enum<E, N, C>(
+pub fn parse_enum<E, N>(
     elements: &[E],
     name: &N,
-    collation: C,
+    collator: Collator,
 ) -> Result<MysqlEnum, EnumParseError>
 where
     E: GoStringSource,
     N: GoStringSource + ?Sized,
-    C: Into<Collator> + Copy,
 {
-    if let Ok(value) = parse_enum_name(elements, name, collation) {
+    if let Ok(value) = parse_enum_name(elements, name, collator) {
         return Ok(value);
     }
     if let Some(number) = parse_go_uint64_base_zero(name.as_go_bytes()) {
@@ -142,17 +141,15 @@ where
 }
 
 /// Parses an ENUM name and returns the first collation-equal declaration.
-pub fn parse_enum_name<E, N, C>(
+pub fn parse_enum_name<E, N>(
     elements: &[E],
     name: &N,
-    collation: C,
+    collator: Collator,
 ) -> Result<MysqlEnum, EnumParseError>
 where
     E: GoStringSource,
     N: GoStringSource + ?Sized,
-    C: Into<Collator>,
 {
-    let collator = collation.into();
     elements
         .iter()
         .enumerate()
@@ -284,13 +281,12 @@ impl fmt::Display for SetParseError {
 impl Error for SetParseError {}
 
 /// Parses a SET as names first, then as Go's base-0 u64.
-pub fn parse_set<E, N, C>(elements: &[E], name: &N, collation: C) -> Result<MysqlSet, SetParseError>
+pub fn parse_set<E, N>(elements: &[E], name: &N, collator: Collator) -> Result<MysqlSet, SetParseError>
 where
     E: GoStringSource,
     N: GoStringSource + ?Sized,
-    C: Into<Collator> + Copy,
 {
-    if let Ok(value) = parse_set_name(elements, name, collation) {
+    if let Ok(value) = parse_set_name(elements, name, collator) {
         return Ok(value);
     }
     if let Some(number) = parse_go_uint64_base_zero(name.as_go_bytes()) {
@@ -300,21 +296,19 @@ where
 }
 
 /// Parses, deduplicates, and canonicalizes SET names by collation key.
-pub fn parse_set_name<E, N, C>(
+pub fn parse_set_name<E, N>(
     elements: &[E],
     name: &N,
-    collation: C,
+    collator: Collator,
 ) -> Result<MysqlSet, SetParseError>
 where
     E: GoStringSource,
     N: GoStringSource + ?Sized,
-    C: Into<Collator>,
 {
     if name.as_go_bytes().is_empty() {
         return Ok(MysqlSet::default());
     }
 
-    let collator = collation.into();
     let mut marked: HashSet<Vec<u8>> = name
         .as_go_bytes()
         .split(|byte| *byte == b',')

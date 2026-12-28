@@ -82,53 +82,6 @@ impl SessionExtendedInfoSchema {
         })
     }
 
-
-    /// Replaces the statement-time `information_schema` storage estimates
-    /// without moving either catalog epoch. Go keeps these values in the
-    /// statement-local `TableSizeStats`; the catalog overlay is only a Rust
-    /// executor transport detail.
-    pub fn set_table_storage_statistics(
-        &mut self,
-        table_id: i64,
-        table_statistics: (u64, u64, u64, u64),
-        partition_statistics: &[(i64, (u64, u64, u64, u64))],
-    ) {
-        if let Some(item) = self.v2().and_then(|v2| v2.table_item_by_id(table_id)) {
-            let _ = self.get_rows_mut_in(item.db_name.original(), item.table_name.original());
-        }
-        for database in Arc::make_mut(&mut self.schema_mut().databases).values_mut() {
-            for entry in Arc::make_mut(database).tables.values_mut() {
-                let TableEntry::Kv(table) = Arc::make_mut(entry) else {
-                    continue;
-                };
-                if table.table_id() != table_id {
-                    continue;
-                }
-                let table = Arc::make_mut(table);
-                table.set_storage_statistics(table_statistics);
-                for (physical_id, statistics) in partition_statistics {
-                    table.set_partition_storage_statistics(*physical_id, *statistics);
-                }
-                return;
-            }
-        }
-    }
-
-    /// Clears statement-derived information-schema storage estimates from a
-    /// scratch catalog after a seam provider refused the read. Go's reader
-    /// never fails a query over a stats refresh error; the zeroed statement is
-    /// the seam fallback for providers that surface their own errors.
-    pub fn clear_table_storage_statistics(&mut self) {
-        for database in Arc::make_mut(&mut self.schema_mut().databases).values_mut() {
-            for entry in Arc::make_mut(database).tables.values_mut() {
-                let TableEntry::Kv(table) = Arc::make_mut(entry) else {
-                    continue;
-                };
-                Arc::make_mut(table).clear_storage_statistics();
-            }
-        }
-    }
-
     /// Go `GetTblInfoForUsedStatsByPhysicalID`'s name: the table's name, then
     /// ` <partition>` for a partition id or ` global` for a partitioned
     /// table's own id, and `tableID <id>` when no table owns the id.

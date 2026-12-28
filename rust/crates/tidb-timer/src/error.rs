@@ -77,5 +77,11 @@ impl From<tidb_syssession::SysSessionError> for TimerError {
     }
 }
 
+impl From<tidb_gocontext::CtxError> for TimerError {
+    fn from(error: tidb_gocontext::CtxError) -> Self {
+        Self::Message(error.to_string())
+    }
+}
+
 /// The package's `Result` alias.
 pub type Result<T> = std::result::Result<T, TimerError>;

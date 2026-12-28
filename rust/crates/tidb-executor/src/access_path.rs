@@ -16,7 +16,6 @@
 //! columns a handle read answers, ranges rebuilt for an Apply's outer row, and
 //! an index lookup's batch size and probe parts.
 
-use tidb_datatype::Datum;
 use tidb_driver_error::ExecError;
 
 use tidb_ranger::types::Range;
@@ -92,58 +91,35 @@ pub enum StatementReadShape {
     Write,
 }
 
-/// The locking clauses anywhere in a statement: its own, a set operation's
-/// terms', a CTE's or a subquery's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LockClauses {
-    /// A `FOR UPDATE`.
-    pub for_update: bool,
-    /// A `FOR SHARE` / `LOCK IN SHARE MODE`.
-    pub for_share: bool,
+/// Whether a locking clause stands anywhere in a statement: its own, a set
+/// operation's terms', a CTE's or a subquery's.
+#[must_use]
+pub fn has_lock_clause(stmt: &tidb_ast::Stmt) -> bool {
+    struct Finder(bool);
+    impl tidb_ast::VisitorRef for Finder {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
+            self.0 = self.0 || node.is::<tidb_ast::SelectLock>();
+            self.0
+        }
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
+            true
+        }
+    }
+    let mut finder = Finder(false);
+    tidb_ast::Visitable::accept_ref(stmt, &mut finder);
+    finder.0
 }
 
-impl tidb_ast::VisitorRef for LockClauses {
-    fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-        if let Some(lock) = node.downcast_ref::<tidb_ast::SelectLock>() {
-            match lock.kind {
-                tidb_ast::LockKind::Update => self.for_update = true,
-                tidb_ast::LockKind::Share => self.for_share = true,
-            }
-        }
-        false
-    }
-
-    fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
-        true
-    }
-}
-
-impl LockClauses {
-    /// The clauses `stmt` has.
-    #[must_use]
-    pub fn of(stmt: &tidb_ast::Stmt) -> Self {
-        let mut found = Self::default();
-        tidb_ast::Visitable::accept_ref(stmt, &mut found);
-        found
-    }
-
-    /// Whether the statement has any.
-    #[must_use]
-    pub const fn any(self) -> bool {
-        self.for_update || self.for_share
-    }
-
-    /// The shape of a query with these clauses: Go
-    /// `ExecStmt.isSelectForUpdate` is `b.hasLock`, set by a `buildSelectLock`
-    /// anywhere in the tree. A `FOR SHARE` locks under
-    /// `tidb_enable_shared_lock_promotion`.
-    #[must_use]
-    pub const fn query_shape(self, shared_lock_promotion: bool) -> StatementReadShape {
-        if self.for_update || (self.for_share && shared_lock_promotion) {
-            StatementReadShape::LockingRead
-        } else {
-            StatementReadShape::Unknown
-        }
+/// The shape of a query with or without a locking clause. Go
+/// `buildSelectLock` reads what is below it at the for-update timestamp
+/// whatever the clause: also a `FOR SHARE` accepted as a noop and a SKIP
+/// LOCKED, which lock nothing.
+#[must_use]
+pub const fn query_shape(has_lock_clause: bool) -> StatementReadShape {
+    if has_lock_clause {
+        StatementReadShape::LockingRead
+    } else {
+        StatementReadShape::Unknown
     }
 }
 
@@ -151,7 +127,7 @@ impl LockClauses {
 /// the statement it runs (Go `handleNoDelay` runs
 /// `getAnalyzeExecToExecutedNoDelay`'s executor as the statement's own).
 #[must_use]
-pub fn statement_read_shape(stmt: &tidb_ast::Stmt, shared_lock_promotion: bool) -> StatementReadShape {
+pub fn statement_read_shape(stmt: &tidb_ast::Stmt) -> StatementReadShape {
     match stmt {
         tidb_ast::Stmt::Dml(dml)
             if matches!(
@@ -161,11 +137,13 @@ pub fn statement_read_shape(stmt: &tidb_ast::Stmt, shared_lock_promotion: bool) 
         {
             StatementReadShape::Write
         }
-        tidb_ast::Stmt::Query(_) => LockClauses::of(stmt).query_shape(shared_lock_promotion),
+        tidb_ast::Stmt::Query(_) => query_shape(has_lock_clause(stmt)),
         tidb_ast::Stmt::Admin(admin) => match admin.as_ref() {
             tidb_ast::AdminStmt::Explain(explain) if explain.analyze => explain
                 .statement()
-                .map_or(StatementReadShape::Unknown, |inner| statement_read_shape(inner, shared_lock_promotion)),
+                .map_or(StatementReadShape::Unknown, statement_read_shape),
+            // Go `executeAdminSetBDRRole` writes in `e.Ctx().Txn(true)`.
+            tidb_ast::AdminStmt::SetBdrRole(_) | tidb_ast::AdminStmt::UnsetBdrRole => StatementReadShape::Write,
             _ => StatementReadShape::Unknown,
         },
         _ => StatementReadShape::Unknown,
@@ -177,7 +155,7 @@ mod statement_read_shape_tests {
     use super::*;
 
     fn shape(sql: &str) -> StatementReadShape {
-        statement_read_shape(&tidb_parser::parse(sql).unwrap(), false)
+        statement_read_shape(&tidb_parser::parse(sql).unwrap())
     }
 
     #[test]
@@ -188,17 +166,21 @@ mod statement_read_shape_tests {
             "INSERT INTO t VALUES (1, 2)",
             "REPLACE INTO t VALUES (1, 2)",
             "EXPLAIN ANALYZE UPDATE t SET v = 1",
+            "ADMIN SET BDR ROLE PRIMARY",
+            "ADMIN UNSET BDR ROLE",
         ] {
             assert_eq!(shape(sql), StatementReadShape::Write, "{sql}");
         }
         assert_eq!(shape("EXPLAIN UPDATE t SET v = 1"), StatementReadShape::Unknown);
     }
 
-    /// Go `b.hasLock`: a locking clause anywhere in the query.
+    /// Go `buildSelectLock`: a locking clause anywhere in the query.
     #[test]
     fn a_lock_clause_anywhere_makes_a_locking_read() {
         for sql in [
             "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM t FOR SHARE",
+            "SELECT * FROM t FOR SHARE SKIP LOCKED",
             "SELECT * FROM t WHERE a IN (SELECT a FROM s FOR UPDATE)",
             "SELECT (SELECT a FROM s LIMIT 1 FOR UPDATE)",
             "SELECT * FROM (SELECT * FROM t FOR UPDATE) x",
@@ -208,11 +190,9 @@ mod statement_read_shape_tests {
         ] {
             assert_eq!(shape(sql), StatementReadShape::LockingRead, "{sql}");
         }
-        for sql in ["SELECT * FROM t", "SELECT * FROM t FOR SHARE", "EXPLAIN SELECT * FROM t FOR UPDATE"] {
+        for sql in ["SELECT * FROM t", "EXPLAIN SELECT * FROM t FOR UPDATE"] {
             assert_eq!(shape(sql), StatementReadShape::Unknown, "{sql}");
         }
-        let share = tidb_parser::parse("SELECT * FROM (SELECT * FROM t FOR SHARE) x").unwrap();
-        assert_eq!(statement_read_shape(&share, true), StatementReadShape::LockingRead);
     }
 }
 
@@ -278,18 +258,4 @@ pub(crate) fn calculate_lookup_batch_size_with_cap(
         }
     }
     batch_size
-}
-
-/// One object-key component of an index-join probe.
-///
-/// Go's ranger can combine `eq(inner_col, outer_col)` with constant access
-/// conditions on earlier key columns. `Dynamic` indexes the join-key tuple
-/// supplied by `JoinExec`; `Constant` is copied into every probe.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum LookupProbePart {
-    Dynamic(usize),
-    Constant(Datum),
-    // Values at this column in each ranger template. Alternative columns
-    // share the same ordinal, preserving correlated static range tuples.
-    Alternatives(Vec<Datum>),
 }

@@ -18,11 +18,11 @@
 //! except in MV maintenance.
 
 use super::*;
+use tidb_errno::errcode::ErrLockAcquireFailAndNoWaitSet;
 
 /// `ErrNonUpdatableTable`, `ErrUnknownTable`, `ErrLockAcquireFailAndNoWaitSet`.
 const ERR_NON_UPDATABLE_TABLE: u16 = 1288;
 const ERR_UNKNOWN_TABLE: u16 = 1109;
-const ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET: u16 = 3572;
 
 fn next_conn_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(4600);
@@ -188,7 +188,7 @@ fn test_m_view_select_lock() {
                 must_exec_all(&mut probe, &["begin pessimistic"]);
                 assert_eq!(vec!["1", "2"], sorted(&mut probe, &format!("select a from {table} for update nowait")), "{name}");
                 must_exec_all(&mut probe, &["rollback", "begin pessimistic"]);
-                must_get_err_code(&mut probe, "select * from t_lock for update nowait", ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET);
+                must_get_err_code(&mut probe, "select * from t_lock for update nowait", ErrLockAcquireFailAndNoWaitSet);
                 must_exec_all(&mut probe, &["rollback"]);
             };
             let mut reader = new_reader();
@@ -258,7 +258,7 @@ fn test_m_view_select_lock() {
                     must_exec_all(&mut probe, &["begin pessimistic"]);
                     let sql = format!("select * from {table} for update nowait");
                     if locks[table_index] {
-                        must_get_err_code(&mut probe, &sql, ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET);
+                        must_get_err_code(&mut probe, &sql, ErrLockAcquireFailAndNoWaitSet);
                     } else {
                         assert_eq!(vec!["1", "2"], sorted(&mut probe, &sql), "{case}");
                     }

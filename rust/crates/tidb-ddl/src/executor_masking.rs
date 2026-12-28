@@ -11,7 +11,7 @@ use crate::cluster_ddl::masking_policy::{
 };
 use crate::OnExist;
 use tidb_ast::{
-    AlterMaskingPolicyAction, AlterTableAction, AlterTableStmt, CiString, CreateMaskingPolicyStmt,
+    AlterMaskingPolicyAction, AlterTableStmt, CiString, CreateMaskingPolicyStmt,
     Expr, MaskingPolicyRestrictOps, MaskingPolicyState,
 };
 use tidb_ddl_build::session_context::DdlSessionContext;
@@ -421,190 +421,174 @@ impl MaskingExec<'_> {
         self.create_masking_policy_with_info(&table, policy, on_exist, context)
     }
 
-    /// Go's `ALTER TABLE ... MASKING POLICY` executor functions.
+    /// Go `executor.AlterTable`'s arms for the masking-policy specs.
     fn alter_table_masking_policy(
         &self,
         alter: &AlterTableStmt,
         action: &AlterMaskingPolicyAction,
         context: &dyn DdlSessionContext,
     ) -> Result<Option<crate::JobWrapper>, MysqlError> {
-        let dynamic_priv = match action {
-            AlterMaskingPolicyAction::Add { .. } => "CREATE MASKING POLICY",
-            AlterMaskingPolicyAction::Drop(_) => "DROP MASKING POLICY",
-            AlterMaskingPolicyAction::Enable(_)
-            | AlterMaskingPolicyAction::Disable(_)
-            | AlterMaskingPolicyAction::ModifyExpression { .. }
-            | AlterMaskingPolicyAction::ModifyRestrict { .. } => "ALTER MASKING POLICY",
-        };
+        match action {
+            AlterMaskingPolicyAction::Add { name, column, expr, restrict_ops, state } => {
+                self.add_masking_policy(alter, name, column, expr, *restrict_ops, *state, context)
+            }
+            AlterMaskingPolicyAction::Enable(name) => {
+                self.alter_table_masking_policy_state(alter, name, true, context).map(Some)
+            }
+            AlterMaskingPolicyAction::Disable(name) => {
+                self.alter_table_masking_policy_state(alter, name, false, context).map(Some)
+            }
+            AlterMaskingPolicyAction::Drop(name) => self.drop_masking_policy(alter, name, context).map(Some),
+            AlterMaskingPolicyAction::ModifyExpression { name, expr } => {
+                self.modify_masking_policy_expression(alter, name, expr, context).map(Some)
+            }
+            AlterMaskingPolicyAction::ModifyRestrict { name, restrict_ops } => {
+                self.modify_masking_policy_restrict_on(alter, name, *restrict_ops, context).map(Some)
+            }
+        }
+    }
+
+    /// Go `executor.AddMaskingPolicy`.
+    #[allow(clippy::too_many_arguments)]
+    fn add_masking_policy(
+        &self,
+        alter: &AlterTableStmt,
+        name: &str,
+        column: &str,
+        expr: &Expr,
+        restrict_ops: MaskingPolicyRestrictOps,
+        state: MaskingPolicyState,
+        context: &dyn DdlSessionContext,
+    ) -> Result<Option<crate::JobWrapper>, MysqlError> {
+        require_masking_policy_dynamic_privilege(self.context, "CREATE MASKING POLICY")?;
+        let (schema, table) = self.masking_policy_schema_and_table(&alter.name)?;
+        let policy = self.build_masking_policy_info(&schema, &table, name, column, expr, restrict_ops, state)?;
+        self.create_masking_policy_with_info(&table, policy, OnExist::Error, context)
+    }
+
+    /// The start Go's ALTER and DROP masking-policy functions share: the
+    /// privilege, the table and its policy `name`.
+    fn masking_policy_to_change(
+        &self,
+        alter: &AlterTableStmt,
+        name: &str,
+        dynamic_priv: &str,
+    ) -> Result<(CiString, TableInfo, MaskingPolicyInfo), MysqlError> {
         require_masking_policy_dynamic_privilege(self.context, dynamic_priv)?;
         let (schema, table) = self.masking_policy_schema_and_table(&alter.name)?;
-        let name = match action {
-            AlterMaskingPolicyAction::Add {
-                name,
-                column,
-                expr,
-                restrict_ops,
-                state,
-            } => {
-                // Go `AddMaskingPolicy`.
-                let policy = self.build_masking_policy_info(
-                    &schema,
-                    &table,
-                    name,
-                    column,
-                    expr,
-                    *restrict_ops,
-                    *state,
-                )?;
-                return self.create_masking_policy_with_info(
-                    &table,
-                    policy,
-                    OnExist::Error,
-                    context,
-                );
-            }
-            AlterMaskingPolicyAction::Enable(name)
-            | AlterMaskingPolicyAction::Disable(name)
-            | AlterMaskingPolicyAction::Drop(name)
-            | AlterMaskingPolicyAction::ModifyExpression { name, .. }
-            | AlterMaskingPolicyAction::ModifyRestrict { name, .. } => name,
-        };
-        let Some(policy) = self.get_masking_policy_by_name_for_ddl(table.id, &table, name)? else {
-            return Err(masking_policy_not_exists(name));
-        };
-        let mut new_policy = policy.clone();
-        let mut schema_name = policy.db_name.lowercase().to_owned();
-        let alter_action = match action {
-            AlterMaskingPolicyAction::Add { .. } => unreachable!("returned above"),
-            // Go `DropMaskingPolicy`.
-            AlterMaskingPolicyAction::Drop(_) => {
-                let job = crate::cluster_ddl::masking_policy::drop_masking_policy(&new_policy, context);
-                tidb_failpoint::inject_call(
-                    "github.com/pingcap/tidb/pkg/ddl/beforeSubmitMaskingPolicyDrop",
-                    &mut (),
-                );
-                return Ok(Some(job));
-            }
-            // Go `AlterTableMaskingPolicyState`.
-            AlterMaskingPolicyAction::Enable(_) => {
-                new_policy.status = MaskingPolicyStatus::ENABLE;
-                tidb_model::MaskingPolicyAlterAction::ENABLE
-            }
-            AlterMaskingPolicyAction::Disable(_) => {
-                new_policy.status = MaskingPolicyStatus::DISABLE;
-                tidb_model::MaskingPolicyAlterAction::DISABLE
-            }
-            // Go `ModifyMaskingPolicyExpression`.
-            AlterMaskingPolicyAction::ModifyExpression { expr, .. } => {
-                let Some(column) = table
-                    .columns
-                    .iter_deref()
-                    .map(|column| column.read().clone_like_go())
-                    .find(|column| column.id == policy.column_id)
-                else {
-                    return Err(MysqlError::from_terror(
-                        &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
-                            .gen_with_stack_by_args(&[
-                                policy.column_name.original().into(),
-                                table.name.original().into(),
-                            ]),
-                    ));
-                };
-                self.validate_masking_policy_expression(&table, &column, expr)?;
-                new_policy.expression = expr.restore();
-                new_policy.masking_type = masking_policy_type_from_expr(expr);
-                schema_name = schema.lowercase().to_owned();
-                tidb_model::MaskingPolicyAlterAction::EXPRESSION
-            }
-            // Go `ModifyMaskingPolicyRestrictOn`.
-            AlterMaskingPolicyAction::ModifyRestrict { restrict_ops, .. } => {
-                new_policy.restrict_ops = *restrict_ops;
-                tidb_model::MaskingPolicyAlterAction::RESTRICT_ON
-            }
-        };
+        let policy = self
+            .get_masking_policy_by_name_for_ddl(table.id, &table, name)?
+            .ok_or_else(|| masking_policy_not_exists(name))?;
+        Ok((schema, table, policy))
+    }
+
+    /// The end Go's three ALTER functions share: `UpdatedAt`, the job and
+    /// the failpoint before it is submitted, which carries the spec type as
+    /// Go's `ast.AlterTableType` constant name.
+    fn alter_masking_policy_with_info(
+        mut new_policy: MaskingPolicyInfo,
+        alter_action: tidb_model::MaskingPolicyAlterAction,
+        schema_name: &str,
+        mut spec_tp: &'static str,
+        context: &dyn DdlSessionContext,
+    ) -> crate::JobWrapper {
         // Go `time.Now()`: the executor's alter keeps the local zone.
         new_policy.updated_at = chrono::Local::now().fixed_offset();
         let job = crate::cluster_ddl::masking_policy::alter_masking_policy_with_info(
             &new_policy,
-            policy.id,
+            new_policy.id,
             alter_action,
-            &schema_name,
+            schema_name,
             context,
         );
-        // Go `failpoint.InjectCall("beforeSubmitMaskingPolicyAlter", spec.Tp)`:
-        // the spec type as Go's `ast.AlterTableType` constant name.
-        let mut spec_tp: &'static str = match action {
-            AlterMaskingPolicyAction::Enable(_) => "AlterTableEnableMaskingPolicy",
-            AlterMaskingPolicyAction::Disable(_) => "AlterTableDisableMaskingPolicy",
-            AlterMaskingPolicyAction::ModifyExpression { .. } => {
-                "AlterTableModifyMaskingPolicyExpression"
-            }
-            _ => "AlterTableModifyMaskingPolicyRestrictOn",
-        };
-        tidb_failpoint::inject_call(
-            "github.com/pingcap/tidb/pkg/ddl/beforeSubmitMaskingPolicyAlter",
-            &mut spec_tp,
-        );
-        Ok(Some(job))
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeSubmitMaskingPolicyAlter", &mut spec_tp);
+        job
     }
 
-    /// Go `checkMaskingPolicyOnModifyColumn`, which `ModifyColumn` and
-    /// `ChangeColumn` run once the job is built: a column that carries a
-    /// policy keeps a type the policy can mask.
-    ///
-    /// # Errors
-    ///
-    /// `ErrGeneralUnsupportedDDL` for a type no policy masks.
-    fn check_masking_policy_on_modify_column(
+    /// Go `executor.AlterTableMaskingPolicyState`.
+    fn alter_table_masking_policy_state(
         &self,
         alter: &AlterTableStmt,
-    ) -> Result<(), MysqlError> {
-        for action in &alter.actions {
-            let (original, column) = match action {
-                AlterTableAction::ModifyColumn { column, .. } => (column.name.as_str(), column),
-                AlterTableAction::ChangeColumn {
-                    old_name, column, ..
-                } => match old_name.last() {
-                    Some(old_name) => (old_name.as_str(), column),
-                    None => continue,
-                },
-                _ => continue,
-            };
-            let Ok(code) = tidb_ddl_build::column_field_type::column_type_code(&column.ty) else {
-                continue;
-            };
-            // Go: a table or column that is not found is a later check's.
-            let Ok((_, table)) = self.masking_policy_schema_and_table(&alter.name) else {
-                continue;
-            };
-            let original = original.go_to_lower();
-            let Some(column_id) = table.columns.iter_deref().find_map(|column| {
-                let column = column.read();
-                (column.state == SchemaState::PUBLIC
-                    && !column.hidden
-                    && column.name.lowercase() == original)
-                    .then_some(column.id)
-            }) else {
-                continue;
-            };
-            if !is_masking_policy_supported_type(code)
-                && self
-                    .catalog
-                    .masking_policy_by_table_column(
-                        &tidb_gocontext::Context::background(),
-                        table.id,
-                        column_id,
-                    )?
-                    .is_some()
-            {
-                return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
-                        "masking policy on unsupported column type".into(),
+        name: &str,
+        enabled: bool,
+        context: &dyn DdlSessionContext,
+    ) -> Result<crate::JobWrapper, MysqlError> {
+        let (_, _, mut policy) = self.masking_policy_to_change(alter, name, "ALTER MASKING POLICY")?;
+        let (status, alter_action, spec_tp) = if enabled {
+            (MaskingPolicyStatus::ENABLE, tidb_model::MaskingPolicyAlterAction::ENABLE, "AlterTableEnableMaskingPolicy")
+        } else {
+            (MaskingPolicyStatus::DISABLE, tidb_model::MaskingPolicyAlterAction::DISABLE, "AlterTableDisableMaskingPolicy")
+        };
+        policy.status = status;
+        let schema_name = policy.db_name.lowercase().to_owned();
+        Ok(Self::alter_masking_policy_with_info(policy, alter_action, &schema_name, spec_tp, context))
+    }
+
+    /// Go `executor.DropMaskingPolicy`.
+    fn drop_masking_policy(
+        &self,
+        alter: &AlterTableStmt,
+        name: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<crate::JobWrapper, MysqlError> {
+        let (_, _, policy) = self.masking_policy_to_change(alter, name, "DROP MASKING POLICY")?;
+        let job = crate::cluster_ddl::masking_policy::drop_masking_policy(&policy, context);
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeSubmitMaskingPolicyDrop", &mut ());
+        Ok(job)
+    }
+
+    /// Go `executor.ModifyMaskingPolicyExpression`.
+    fn modify_masking_policy_expression(
+        &self,
+        alter: &AlterTableStmt,
+        name: &str,
+        expr: &Expr,
+        context: &dyn DdlSessionContext,
+    ) -> Result<crate::JobWrapper, MysqlError> {
+        let (schema, table, mut policy) = self.masking_policy_to_change(alter, name, "ALTER MASKING POLICY")?;
+        let column = table
+            .columns
+            .iter_deref()
+            .map(|column| column.read().clone_like_go())
+            .find(|column| column.id == policy.column_id)
+            .ok_or_else(|| {
+                MysqlError::from_terror(
+                    &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS.gen_with_stack_by_args(&[
+                        policy.column_name.original().into(),
+                        table.name.original().into(),
                     ]),
-                ));
-            }
-        }
-        Ok(())
+                )
+            })?;
+        self.validate_masking_policy_expression(&table, &column, expr)?;
+        policy.expression = expr.restore();
+        policy.masking_type = masking_policy_type_from_expr(expr);
+        Ok(Self::alter_masking_policy_with_info(
+            policy,
+            tidb_model::MaskingPolicyAlterAction::EXPRESSION,
+            schema.lowercase(),
+            "AlterTableModifyMaskingPolicyExpression",
+            context,
+        ))
+    }
+
+    /// Go `executor.ModifyMaskingPolicyRestrictOn`.
+    fn modify_masking_policy_restrict_on(
+        &self,
+        alter: &AlterTableStmt,
+        name: &str,
+        restrict_ops: MaskingPolicyRestrictOps,
+        context: &dyn DdlSessionContext,
+    ) -> Result<crate::JobWrapper, MysqlError> {
+        let (_, _, mut policy) = self.masking_policy_to_change(alter, name, "ALTER MASKING POLICY")?;
+        policy.restrict_ops = restrict_ops;
+        let schema_name = policy.db_name.lowercase().to_owned();
+        Ok(Self::alter_masking_policy_with_info(
+            policy,
+            tidb_model::MaskingPolicyAlterAction::RESTRICT_ON,
+            &schema_name,
+            "AlterTableModifyMaskingPolicyRestrictOn",
+            context,
+        ))
     }
 }
 
@@ -644,19 +628,41 @@ pub(crate) fn alter_table_masking_policy_job(
     .alter_table_masking_policy(alter, action, context)
 }
 
-/// Go `checkMaskingPolicyOnModifyColumn` for an `ALTER TABLE`'s
-/// `MODIFY COLUMN` / `CHANGE COLUMN` specs.
+/// Go `checkMaskingPolicyOnModifyColumn`: `ident`'s column `original` keeps a
+/// type its masking policy supports.
 pub(crate) fn check_masking_policy_on_modify_column(
     catalog: &SessionExtendedInfoSchema,
-    alter: &AlterTableStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
+    ident: &tidb_model::Ident,
+    original: &str,
+    column: &tidb_ast::ColumnDef,
 ) -> Result<(), MysqlError> {
-    MaskingExec {
-        catalog,
-        pool: None,
-        current_db,
-        context,
+    let Ok(code) = tidb_ddl_build::column_field_type::column_type_code(&column.ty) else {
+        return Ok(());
+    };
+    if is_masking_policy_supported_type(code) {
+        return Ok(());
     }
-    .check_masking_policy_on_modify_column(alter)
+    // Go: a table or column that is not found is a later check's.
+    let Some((_, table)) = catalog.table_info_by_name(ident.schema.original(), ident.name.original()) else {
+        return Ok(());
+    };
+    let table = table.read();
+    let original = original.go_to_lower();
+    let Some(column_id) = table.columns.iter_deref().find_map(|column| {
+        let column = column.read();
+        (column.state == SchemaState::PUBLIC && !column.hidden && column.name.lowercase() == original)
+            .then_some(column.id)
+    }) else {
+        return Ok(());
+    };
+    let masked = catalog
+        .masking_policy_by_table_column(&tidb_gocontext::Context::background(), table.id, column_id)?
+        .is_some();
+    if masked {
+        return Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
+                .gen_with_stack_by_args(&["masking policy on unsupported column type".into()]),
+        ));
+    }
+    Ok(())
 }

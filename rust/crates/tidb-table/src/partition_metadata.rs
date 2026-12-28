@@ -182,7 +182,7 @@ pub fn stored_definitions_as_ast(
 /// 1735 for an empty definition list, and a parse or fold error when the
 /// stored expression or a stored bound no longer resolves against the
 /// table's current columns.
-pub fn partition_spec_from_metadata(
+pub fn new_partition_expr(
     table_name: &str,
     kind: PartitionType,
     expr_text: &str,
@@ -191,162 +191,21 @@ pub fn partition_spec_from_metadata(
     names: &[String],
     types: &[FieldType],
 ) -> Result<PartitionExpr, MysqlError> {
-    // Go builds its own; the caller's context is deliberately not used here.
-    let ctx = &partition_metadata_context();
-    // Go `newPartitionedTable` (`tables/partition.go:114`): an empty
-    // definition list is refused before the expression is touched -- and with
-    // `ErrUnknownPartition` (1735), not the 1504 a CREATE would give for
-    // `PARTITIONS 0`. The two paths raise different errors for the same
-    // shape because they are different code.
+    // With `ErrUnknownPartition` (1735), not the 1504 a CREATE gives for
+    // `PARTITIONS 0`.
     if definitions.is_empty() {
-        return Err(tidb_terror::MysqlError::from_terror(
-            &crate::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[]),
-        ));
+        return Err(MysqlError::from_terror(&crate::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[])));
     }
-    // The COLUMNS forms name their inputs directly. The builders take the
-    // parser's qualified paths, whose last component is the column name.
-    let column_paths = columns
-        .iter()
-        .map(|name| vec![name.clone()])
-        .collect::<Vec<_>>();
-    // The COLUMNS forms route off the stored column list rather than a built
-    // expression, so the expression slot holds the same placeholder the DDL
-    // path puts there.
-    let placeholder = || {
-        tidb_expr::expression::Expression::Constant(tidb_expr::expression::Constant::new(
-            tidb_datatype::Datum::Null,
-            FieldType::new(FieldTypeCode::LongLong),
-        ))
-    };
-    let ast_definitions = || stored_definitions_as_ast(definitions);
+    // Go builds its own context; the caller's is deliberately not used here.
+    let ctx = partition_metadata_context();
+    let stored = StoredPartitioning { table_name, expr_text, columns, definitions, names, types, ctx: &ctx };
     match kind {
-        // Go `generateKeyPartitionExpr`: KEY builds no expression at all. The
-        // stored column list IS the routing input, hashed by the same
-        // `key_partition_index` the DDL-built spec routes through, so the
-        // rebuild only has to resolve those names back to the table.
-        PartitionType::KEY => {
-            for column in columns {
-                if !names.iter().any(|candidate| candidate.go_lower_eq(column)) {
-                    return Err(tidb_terror::MysqlError::from_terror(
-                        &tidb_dbterror::ERR_FIELD_NOT_FOUND_PART
-                            .gen_with_stack_by_args(&[]),
-                    ));
-                }
-            }
-            Ok(PartitionExpr {
-                kind: PartitionKind::Key,
-                expr: placeholder(),
-                dependencies: columns.to_vec(),
-            })
-        }
-        // Go `generateRangePartitionExpr` / `generateListPartitionExpr` with
-        // `partCols` non-empty: the bounds are folded through the named
-        // columns' own types.
-        PartitionType::RANGE if !columns.is_empty() => {
-            let (dependencies, field_types, less_than) =
-                load_range_columns_bounds(&column_paths, &ast_definitions()?, names, types, ctx)?;
-            Ok(PartitionExpr {
-                kind: PartitionKind::RangeColumns {
-                    less_than,
-                    field_types,
-                },
-                expr: placeholder(),
-                dependencies,
-            })
-        }
-        PartitionType::LIST if !columns.is_empty() => {
-            let (dependencies, kind) =
-                load_list_columns_values(&column_paths, &ast_definitions()?, names, types, ctx)?;
-            Ok(PartitionExpr {
-                kind,
-                expr: placeholder(),
-                dependencies,
-            })
-        }
-        // The expression forms: Go parses the stored `PartitionInfo.Expr` and
-        // builds it against the table's own columns
-        // (`generateHashPartitionExpr` and the `len(partCols) < 1` arms).
-        PartitionType::HASH | PartitionType::RANGE | PartitionType::LIST => {
-            let expr =
-                tidb_model::generated_expr::parse_expression(expr_text).map_err(|error| {
-                    tidb_terror::MysqlError::from_terror(&tidb_util::misc::syntax_error(
-                        error.message,
-                    ))
-                })?;
-            // Go keeps the stored `PartitionInfo.Expr` text as it is; restoring
-            // the parsed form again would bracket it a second time.
-            let resolver = crate::generated_column::TableColumnResolver::with_like_default_escape(
-                names,
-                types,
-                ctx.get_expr_ctx().get_eval_ctx().time_zone(),
-                ctx.get_expr_ctx().get_eval_ctx().like_default_escape(),
-            )
-            .with_qualifier(table_name.to_owned());
-            let built = rewrite_partition_expr(&expr, &resolver)?;
-            let dependencies = resolver.dependency_names();
-            let kind = match kind {
-                PartitionType::RANGE => {
-                    // Go's loader reads each bound with `strconv`
-                    // (`dataForRangePruning`). Only a bound it cannot parse
-                    // that way falls back to folding the stored text as an
-                    // expression, which is where Go reaches
-                    // `fixOldVersionPartitionInfo`.
-                    let stored: Option<Vec<RangeBound>> = definitions
-                        .iter()
-                        .map(|definition| {
-                            definition
-                                .less_than
-                                .snapshot()
-                                .first()
-                                .and_then(|text| range_bound_from_stored_text(text))
-                        })
-                        .collect();
-                    // The routing flag stays the EXPRESSION's own signedness.
-                    // Go carries a second, text-derived `Unsigned` on
-                    // `ForRangePruning`, but that one only steers pruning --
-                    // Go routes a row through the built `UpperBounds`
-                    // comparisons, which use the expression's real type.
-                    let unsigned =
-                        crate::partition_fold::is_part_expr_unsigned(&built);
-                    let less_than = match stored {
-                        Some(less_than) => less_than,
-                        None => load_range_bounds(&ast_definitions()?, ctx)?,
-                    };
-                    PartitionKind::Range {
-                        less_than,
-                        unsigned,
-                    }
-                }
-                // Go's LOADER (`generateListPartitionExpr`) never dedups: it
-                // fills a map, so a repeated value simply ends up owned by
-                // the LAST definition that claims it. `checkListPartitionValue`
-                // -- the 1495 -- belongs to CREATE only. Refusing here meant
-                // this node could not open a table a Go cluster serves.
-                PartitionType::LIST => {
-                    crate::partition_fold::build_list_values(
-                        &ast_definitions()?,
-                        crate::partition_fold::is_part_expr_unsigned(&built),
-                        ctx,
-                        // Go's loader runs no per-definition name or comment
-                        // check.
-                        &mut |_| Ok(()),
-                    )?
-                    .0
-                }
-                _ => PartitionKind::Hash,
-            };
-            Ok(PartitionExpr {
-                kind,
-                expr: built,
-                dependencies,
-            })
-        }
-        // Go `newPartitionExpr` returns `nil, nil` for NONE
-        // (`tables/partition.go:313`) and every row routes to index 0
-        // (`:1453`). This is the shape a table wears WHILE
-        // `ALTER TABLE ... PARTITION BY` reorganises it, so refusing it made
-        // an ordinary table unreadable for the length of the reorg -- a Go
-        // cluster serves it throughout.
+        PartitionType::RANGE => generate_range_partition_expr(&stored),
+        PartitionType::HASH => generate_hash_partition_expr(&stored),
+        PartitionType::KEY => generate_key_partition_expr(&stored),
+        PartitionType::LIST => generate_list_partition_expr(&stored),
+        // Go returns nil and every row routes to partition 0. A table has this
+        // shape while `ALTER TABLE ... PARTITION BY` reorganises it.
         PartitionType::NONE => Ok(PartitionExpr {
             kind: PartitionKind::None,
             expr: placeholder(),
@@ -354,13 +213,138 @@ pub fn partition_spec_from_metadata(
         }),
         other => {
             let name = other.sql();
-            Err(tidb_terror::MysqlError::unknown(format!(
-                "loading a PARTITION BY {name} table is not supported by this node"
-            )))
+            Err(MysqlError::unknown(format!("loading a PARTITION BY {name} table is not supported by this node")))
         }
     }
 }
 
+/// What a table stores of its partitioning, with the columns it is built over.
+struct StoredPartitioning<'a> {
+    table_name: &'a str,
+    expr_text: &'a str,
+    columns: &'a [String],
+    definitions: &'a [tidb_model::partition::PartitionDefinition],
+    names: &'a [String],
+    types: &'a [FieldType],
+    ctx: &'a tidb_metabuild::Context,
+}
+
+impl StoredPartitioning<'_> {
+    /// The expression slot of the forms that route off the stored column list.
+    fn expression(&self) -> Result<(tidb_expr::expression::Expression, Vec<String>), MysqlError> {
+        extract_partition_expr_columns(self.table_name, self.expr_text, self.names, self.types, self.ctx)
+    }
+
+    /// The column list as the parser's qualified paths, whose last component
+    /// is the column name.
+    fn column_paths(&self) -> Vec<Vec<String>> {
+        self.columns.iter().map(|name| vec![name.clone()]).collect()
+    }
+}
+
+/// The expression of a form that has none.
+fn placeholder() -> tidb_expr::expression::Expression {
+    tidb_expr::expression::Expression::Constant(tidb_expr::expression::Constant::new(
+        tidb_datatype::Datum::Null,
+        FieldType::new(FieldTypeCode::LongLong),
+    ))
+}
+
+/// Go `generateHashPartitionExpr`.
+fn generate_hash_partition_expr(stored: &StoredPartitioning<'_>) -> Result<PartitionExpr, MysqlError> {
+    let (expr, dependencies) = stored.expression()?;
+    Ok(PartitionExpr { kind: PartitionKind::Hash, expr, dependencies })
+}
+
+/// Go `generateKeyPartitionExpr`: the stored column list is the routing
+/// input, so only its names are resolved.
+fn generate_key_partition_expr(stored: &StoredPartitioning<'_>) -> Result<PartitionExpr, MysqlError> {
+    if stored.columns.is_empty() {
+        // `KEY ()` on a table without a primary key.
+        stored.expression()?;
+    }
+    for column in stored.columns {
+        if !stored.names.iter().any(|candidate| candidate.go_lower_eq(column)) {
+            return Err(MysqlError::from_terror(&tidb_dbterror::ERR_FIELD_NOT_FOUND_PART.gen_with_stack_by_args(&[])));
+        }
+    }
+    Ok(PartitionExpr { kind: PartitionKind::Key, expr: placeholder(), dependencies: stored.columns.to_vec() })
+}
+
+/// Go `generateRangePartitionExpr`.
+fn generate_range_partition_expr(stored: &StoredPartitioning<'_>) -> Result<PartitionExpr, MysqlError> {
+    if !stored.columns.is_empty() {
+        let (dependencies, field_types, less_than) = load_range_columns_bounds(
+            &stored.column_paths(),
+            &stored_definitions_as_ast(stored.definitions)?,
+            stored.names,
+            stored.types,
+            stored.ctx,
+        )?;
+        let kind = PartitionKind::RangeColumns { less_than, field_types };
+        return Ok(PartitionExpr { kind, expr: placeholder(), dependencies });
+    }
+    let (expr, dependencies) = stored.expression()?;
+    // Go reads each bound with `strconv` (`dataForRangePruning`). Only one it
+    // cannot parse that way is folded as an expression, which is where Go
+    // reaches `fixOldVersionPartitionInfo`.
+    let bounds = stored.definitions.iter().map(|definition| {
+        definition.less_than.snapshot().first().and_then(|text| range_bound_from_stored_text(text))
+    });
+    let less_than = match bounds.collect::<Option<Vec<RangeBound>>>() {
+        Some(less_than) => less_than,
+        None => load_range_bounds(&stored_definitions_as_ast(stored.definitions)?, stored.ctx)?,
+    };
+    // The EXPRESSION's own signedness: Go's second, text-derived `Unsigned`
+    // only steers pruning, and a row is routed by the expression's real type.
+    let unsigned = expr.static_type().is_some_and(FieldType::is_unsigned);
+    Ok(PartitionExpr { kind: PartitionKind::Range { less_than, unsigned }, expr, dependencies })
+}
+
+/// Go `generateListPartitionExpr`. It never judges a repeated value: that one
+/// ends up owned by the last definition that claims it, and the 1495 belongs
+/// to CREATE only.
+fn generate_list_partition_expr(stored: &StoredPartitioning<'_>) -> Result<PartitionExpr, MysqlError> {
+    let definitions = || stored_definitions_as_ast(stored.definitions);
+    if !stored.columns.is_empty() {
+        let (dependencies, kind) =
+            load_list_columns_values(&stored.column_paths(), &definitions()?, stored.names, stored.types, stored.ctx)?;
+        return Ok(PartitionExpr { kind, expr: placeholder(), dependencies });
+    }
+    let (expr, dependencies) = stored.expression()?;
+    let unsigned = expr.static_type().is_some_and(FieldType::is_unsigned);
+    let kind = crate::partition_fold::build_list_values(&definitions()?, unsigned, stored.ctx)?;
+    Ok(PartitionExpr { kind, expr, dependencies })
+}
+
+/// Go `extractPartitionExprColumns` without partition columns: the stored
+/// expression built against the table's columns, and the columns it reads.
+fn extract_partition_expr_columns(
+    table_name: &str,
+    expr_text: &str,
+    names: &[String],
+    types: &[FieldType],
+    ctx: &tidb_metabuild::Context,
+) -> Result<(tidb_expr::expression::Expression, Vec<String>), MysqlError> {
+    if expr_text.is_empty() {
+        return Err(MysqlError::unknown("expression should not be an empty string"));
+    }
+    let expr = tidb_model::generated_expr::parse_expression(expr_text)
+        .map_err(|error| MysqlError::from_terror(&tidb_util::misc::syntax_error(error.message)))?;
+    // The stored text stays as it is; restoring the parsed form again would
+    // bracket it a second time.
+    let eval = ctx.get_expr_ctx();
+    let eval = eval.get_eval_ctx();
+    let resolver = crate::generated_column::TableColumnResolver::with_like_default_escape(
+        names,
+        types,
+        eval.time_zone(),
+        eval.like_default_escape(),
+    )
+    .with_qualifier(table_name.to_owned());
+    let built = rewrite_partition_expr(&expr, &resolver)?;
+    Ok((built, resolver.dependency_names()))
+}
 
 /// The build of a partitioning expression against the table's columns, which
 /// `resolver` holds: parsed and built, never judged (the whitelist and the

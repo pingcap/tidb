@@ -413,20 +413,20 @@ fn skip_periodic_stats_refresh_keeps_only_the_initial_load() {
     rows(&mut session, "INSERT INTO test.refreshed VALUES (1), (2)");
     rows(&mut session, "ANALYZE TABLE test.refreshed");
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while stack._stats_reloader.stats().passes == 0 {
+    while stack.loops.stats_reloader.stats().passes == 0 {
         assert!(std::time::Instant::now() < deadline, "the initial stats load did not run");
         tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
-    let reloads = stack._stats_reloader.stats().reloads;
-    let passes = stack._stats_reloader.stats().passes;
+    let reloads = stack.loops.stats_reloader.stats().reloads;
+    let passes = stack.loops.stats_reloader.stats().passes;
     rows(&mut session, "INSERT INTO test.refreshed VALUES (3)");
     rows(&mut session, "FLUSH STATS_DELTA *.*");
     // Without the failpoint the next tick reads the new stats_meta version.
-    while stack._stats_reloader.stats().passes < passes + 2 {
+    while stack.loops.stats_reloader.stats().passes < passes + 2 {
         assert!(std::time::Instant::now() < deadline, "the periodic tick did not run");
         tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
-    assert_eq!(stack._stats_reloader.stats().reloads, reloads);
+    assert_eq!(stack.loops.stats_reloader.stats().reloads, reloads);
 }
 
 #[test]
@@ -694,7 +694,7 @@ fn analyze_samples_the_go_handle_ranges() {
         let Some(request) = request.as_any().downcast_ref::<coprocessor::Request>() else {
             return;
         };
-        if request.tp == tidb_unistore_cophandler::REQ_TYPE_ANALYZE {
+        if request.tp == tidb_kv::REQ_TYPE_ANALYZE {
             recorded.lock().unwrap().extend(
                 request
                     .ranges
@@ -1409,7 +1409,7 @@ fn stats_maintenance_is_absent_for_zero_and_negative_leases() {
         tidb_domain_core::node_config::StatsLease::Disabled,
     ] {
         let (stack, _users) = cop_backed_stack_with_stats_lease(Some(lease));
-        assert!(stack._stats_maintenance.is_none());
+        assert!(stack.loops.stats_maintenance.is_none());
     }
 }
 

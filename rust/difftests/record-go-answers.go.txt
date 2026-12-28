@@ -9,19 +9,27 @@ import (
 	"testing"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	parsertypes "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/session"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/util/collate"
+	"github.com/stretchr/testify/require"
 )
 
 func answer(tk *testkit.TestKit, sql string) string {
 	fail := func(err error) string {
 		if te, ok := errors.Cause(err).(*terror.Error); ok {
 			e := terror.ToSQLError(te)
-			return fmt.Sprintf("=> ERR %d %s", e.Code, e.Message)
+			return strings.ReplaceAll(fmt.Sprintf("=> ERR %d %s", e.Code, e.Message), "\n", "\\n")
 		}
-		return "=> ERR 1105 " + err.Error()
+		return strings.ReplaceAll("=> ERR 1105 "+err.Error(), "\n", "\\n")
 	}
 	rs, err := tk.Exec(sql)
 	if err != nil {
@@ -51,6 +59,66 @@ func answer(tk *testkit.TestKit, sql string) string {
 	return kind + strings.ReplaceAll(strings.Join(out, ";"), "\n", "\\n")
 }
 
+// diffs prints the schema diffs stored since the last call, each object id as
+// the order it was first seen in, for the statement `schema diffs`.
+type diffs struct {
+	version int64
+	ids     map[int64]int
+}
+
+func (d *diffs) id(id int64) string {
+	if id <= 0 {
+		return fmt.Sprint(id)
+	}
+	if _, ok := d.ids[id]; !ok {
+		d.ids[id] = len(d.ids) + 1
+	}
+	return fmt.Sprintf("#%d", d.ids[id])
+}
+
+func (d *diffs) next(t *testing.T, store kv.Storage) string {
+	reader := meta.NewReader(store.GetSnapshot(kv.MaxVersion))
+	version, err := reader.GetSchemaVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := []string{}
+	for d.version < version {
+		d.version++
+		diff, err := reader.GetSchemaDiff(d.version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff == nil {
+			out = append(out, "none")
+			continue
+		}
+		s := fmt.Sprintf("%d %s/%s from %s/%s", diff.Type, d.id(diff.SchemaID), d.id(diff.TableID), d.id(diff.OldSchemaID), d.id(diff.OldTableID))
+		if len(diff.SubActionTypes) > 0 {
+			s += fmt.Sprintf(" sub %d", diff.SubActionTypes)
+		}
+		if diff.RegenerateSchemaMap {
+			s += " regenerate"
+		}
+		if diff.ReadTableFromMeta {
+			s += " from-meta"
+		}
+		for _, a := range diff.AffectedOpts {
+			s += fmt.Sprintf(" + %s/%s from %s/%s", d.id(a.SchemaID), d.id(a.TableID), d.id(a.OldSchemaID), d.id(a.OldTableID))
+		}
+		out = append(out, s)
+	}
+	return "=> ROWS " + strings.Join(out, ";")
+}
+
+// tiflashReplica starts the statement that gives a table an available TiFlash
+// replica; a section with one runs on a store with a mock TiFlash node.
+const tiflashReplica = "tiflash replica "
+
+// oldCollations, a section's first statement, runs it on a store bootstrapped
+// with new_collations_enabled_on_first_bootstrap = false.
+const oldCollations = "old collations"
+
 func TestRecord(t *testing.T) {
 	// A real server sets this from deprecate-integer-display-length (default true) in setGlobalVars.
 	if os.Getenv("LOOSE_WIDTH") == "" {
@@ -63,12 +131,42 @@ func TestRecord(t *testing.T) {
 	for _, sec := range strings.Split("\n"+strings.TrimSpace(string(b)), "\n## ")[1:] {
 		lines := strings.Split(sec, "\n")
 		t.Run(lines[0], func(t *testing.T) {
-			store := testkit.CreateMockStore(t)
+			opts := []mockstore.MockTiKVStoreOption{}
+			if strings.Contains(sec, "\n"+tiflashReplica) {
+				opts = append(opts, mockstore.WithMockTiFlash(1))
+			}
+			if lines[1] == oldCollations {
+				defer collate.SetNewCollationEnabledForTest(collate.NewCollationEnabled())
+				defer config.RestoreFunc()()
+				config.UpdateGlobal(func(conf *config.Config) { conf.NewCollationsEnabledOnFirstBootstrap = false })
+			}
+			store := testkit.CreateMockStore(t, opts...)
 			tk := testkit.NewTestKit(t, store)
+			// The user the Rust test sessions run as.
+			require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
 			tk.MustExec("use test")
 			fmt.Println("REC ## " + lines[0])
+			seen := &diffs{ids: map[int64]int{}}
+			seen.next(t, store)
+			seen.ids = map[int64]int{}
 			for _, sql := range lines[1:] {
 				fmt.Println("REC " + sql)
+				if sql == oldCollations {
+					require.False(t, collate.NewCollationEnabled())
+					continue
+				}
+				if sql == "schema diffs" {
+					fmt.Println("REC " + seen.next(t, store))
+					continue
+				}
+				if sql == "last message" {
+					fmt.Println("REC => ROWS " + tk.Session().LastMessage())
+					continue
+				}
+				if table, ok := strings.CutPrefix(sql, tiflashReplica); ok {
+					testkit.SetTiFlashReplica(t, domain.GetDomain(tk.Session()), "test", table)
+					continue
+				}
 				if a := answer(tk, sql); a != "" {
 					fmt.Println("REC " + a)
 				}

@@ -17,6 +17,7 @@ tidb-go-strconv = { path = "../tidb-go-strconv" }
 smallvec = { workspace = true }
 md-5 = { workspace = true }
 tidb-failpoint = { path = "../tidb-failpoint" }
+tidb-vardef = { path = "../tidb-vardef" }
 tikv-client.workspace = true
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-kv = { path = "../tidb-kv" }

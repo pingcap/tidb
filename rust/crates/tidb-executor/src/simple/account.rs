@@ -142,142 +142,114 @@ pub struct TableScopePrivs {
     columns: Vec<(String, u64)>,
 }
 
-/// Go's `passwordOrLockOptionsInfo` after `loadOptions`: the account-state
-/// changes ONE `CREATE`/`ALTER USER` statement's `PASSWORD ...` /
-/// `ACCOUNT ...` / `FAILED_LOGIN_ATTEMPTS` / `PASSWORD_LOCK_TIME` clauses
-/// add up to. Every field is `None` when the statement wrote no clause of
-/// that kind, which is the distinction `ALTER USER` needs: an unwritten
-/// option keeps the account's current value rather than resetting it.
-#[derive(Default)]
-pub struct PasswordOrLockOptions {
-    /// `ACCOUNT LOCK` / `ACCOUNT UNLOCK`.
-    pub(crate) locked: Option<bool>,
-    /// `FAILED_LOGIN_ATTEMPTS n`, clamped as Go clamps it.
-    pub(crate) failed_login_attempts: Option<i64>,
-    /// `PASSWORD_LOCK_TIME n | UNBOUNDED`; `UNBOUNDED` is `-1`.
-    pub(crate) password_lock_time_days: Option<i64>,
-    /// `PASSWORD EXPIRE [DEFAULT | NEVER | INTERVAL n DAY]`.
-    pub(crate) expire: Option<tidb_privilege::PasswordExpireSetting>,
-    /// Outer None means omitted; inner None means DEFAULT.
-    pub(crate) history: Option<Option<i64>>,
-    pub(crate) reuse_days: Option<Option<i64>>,
-}
-
-/// Go clamps `FAILED_LOGIN_ATTEMPTS` and `PASSWORD_LOCK_TIME` to
-/// `math.MaxInt16` rather than rejecting a larger count.
-const MAX_PASSWORD_LOCK_COUNT: i64 = i16::MAX as i64;
-
-/// Go rejects `PASSWORD EXPIRE INTERVAL n DAY` outside `1 ..= MaxUint16`
-/// with `ErrWrongValue2("DAY", n)`.
-const MAX_PASSWORD_EXPIRE_INTERVAL_DAYS: i64 = u16::MAX as i64;
-
-impl PasswordOrLockOptions {
-    /// Go's `passwordOrLockOptionsInfo.loadOptions`.
-    ///
-    /// Go reads the expiry clauses BACKWARD (stopping at the first one it
-    /// finds) and every other clause forward, overwriting as it goes -- two
-    /// directions, one rule: the LAST clause of each kind wins. A single
-    /// forward pass that overwrites therefore reproduces both, with no
-    /// direction to special-case (captured:
-    /// `FAILED_LOGIN_ATTEMPTS 1 PASSWORD_LOCK_TIME unbounded
-    /// FAILED_LOGIN_ATTEMPTS 5 PASSWORD_LOCK_TIME 5` stores 5 and 5).
-    pub(crate) fn load(
-        options: &[tidb_ast::CreateUserPasswordOption],
-    ) -> Result<Self, DriverError> {
-        use tidb_ast::AlterUserPasswordExpire as Expire;
-        use tidb_ast::CreateUserPasswordOption as Option_;
-        let mut loaded = Self::default();
-        for option in options {
-            match option {
-                Option_::AccountLock => loaded.locked = Some(true),
-                Option_::AccountUnlock => loaded.locked = Some(false),
-                Option_::FailedLoginAttempts(count) => {
-                    loaded.failed_login_attempts = Some((*count).min(MAX_PASSWORD_LOCK_COUNT));
-                }
-                Option_::PasswordLockTime(days) => {
-                    loaded.password_lock_time_days = Some((*days).min(MAX_PASSWORD_LOCK_COUNT));
-                }
-                Option_::PasswordLockTimeUnbounded => loaded.password_lock_time_days = Some(-1),
-                Option_::Expire(Expire::Expire) => {
-                    loaded.expire = Some(tidb_privilege::PasswordExpireSetting::Now);
-                }
-                Option_::Expire(Expire::Default) => {
-                    loaded.expire = Some(tidb_privilege::PasswordExpireSetting::Default);
-                }
-                Option_::Expire(Expire::Never) => {
-                    loaded.expire = Some(tidb_privilege::PasswordExpireSetting::Never);
-                }
-                Option_::Expire(Expire::Interval(days)) => {
-                    if *days <= 0 || *days > MAX_PASSWORD_EXPIRE_INTERVAL_DAYS {
-                        return Err(DriverError::from(
-                            tidb_datatype::types_errors::ERR_WRONG_VALUE2
-                                .gen_with_stack_by_args(&[
-                                    "DAY".into(),
-                                    (*days).to_string().into(),
-                                ]),
-                        ));
-                    }
-                    loaded.expire = Some(tidb_privilege::PasswordExpireSetting::Interval(*days));
-                }
-                Option_::History(count) => {
-                    loaded.history = Some(Some((*count).min(u16::MAX as i64)))
-                }
-                Option_::HistoryDefault => loaded.history = Some(None),
-                Option_::ReuseInterval(days) => {
-                    loaded.reuse_days = Some(Some((*days).min(u16::MAX as i64)))
-                }
-                Option_::ReuseDefault => loaded.reuse_days = Some(None),
-                // This grammar exposes only DEFAULT, which is the source default.
-                Option_::RequireCurrentDefault => {}
-            }
-        }
-        Ok(loaded)
-    }
-
-}
-
 /// Go `notSpecified`.
-const NOT_SPECIFIED: i64 = -1;
+pub(super) const NOT_SPECIFIED: i64 = -1;
 
-/// Go `passwordOrLockOptionsInfo` after `loadOptions`, with CREATE USER's
-/// starting values.
+/// Go `passwordOrLockOptionsInfo`: the account-state changes one statement's
+/// `PASSWORD ...`, `ACCOUNT ...`, `FAILED_LOGIN_ATTEMPTS` and
+/// `PASSWORD_LOCK_TIME` clauses add up to. The default is a statement that
+/// wrote none, which is where `ALTER USER` and `SET PASSWORD` start.
 #[allow(missing_docs)]
 pub struct PasswordOrLockOptionsInfo {
+    /// `"Y"`, `"N"`, or empty when not written.
     pub(crate) lock_account: &'static str,
+    /// `"Y"`, `"N"`, or empty when not written.
     pub(crate) password_expired: &'static str,
-    pub(crate) password_lifetime: Option<i64>,
+    /// `None` when not written; `Some(None)` is NULL, the global default.
+    pub(crate) password_lifetime: Option<Option<i64>>,
     pub(crate) password_history: i64,
     pub(crate) password_history_change: bool,
     pub(crate) password_reuse_interval: i64,
     pub(crate) password_reuse_interval_change: bool,
     pub(crate) failed_login_attempts: i64,
     pub(crate) failed_login_attempts_change: bool,
+    /// `-1` is `UNBOUNDED`.
     pub(crate) password_lock_time: i64,
     pub(crate) password_lock_time_change: bool,
 }
 
-impl PasswordOrLockOptions {
-    /// Go `executeCreateUser`'s `plOptions` after `loadOptions`.
-    pub(crate) fn create_user_info(&self) -> PasswordOrLockOptionsInfo {
-        let (password_expired, password_lifetime) = match self.expire {
-            Some(tidb_privilege::PasswordExpireSetting::Now) => ("Y", None),
-            Some(tidb_privilege::PasswordExpireSetting::Never) => ("N", Some(0)),
-            Some(tidb_privilege::PasswordExpireSetting::Interval(days)) => ("N", Some(days)),
-            Some(tidb_privilege::PasswordExpireSetting::Default) | None => ("N", None),
-        };
-        PasswordOrLockOptionsInfo {
-            lock_account: if self.locked == Some(true) { "Y" } else { "N" },
-            password_expired,
-            password_lifetime,
-            password_history: self.history.flatten().unwrap_or(NOT_SPECIFIED),
-            password_history_change: self.history.is_some(),
-            password_reuse_interval: self.reuse_days.flatten().unwrap_or(NOT_SPECIFIED),
-            password_reuse_interval_change: self.reuse_days.is_some(),
-            failed_login_attempts: self.failed_login_attempts.unwrap_or(0),
-            failed_login_attempts_change: self.failed_login_attempts.is_some(),
-            password_lock_time: self.password_lock_time_days.unwrap_or(0),
-            password_lock_time_change: self.password_lock_time_days.is_some(),
+impl Default for PasswordOrLockOptionsInfo {
+    fn default() -> Self {
+        Self {
+            lock_account: "",
+            password_expired: "",
+            password_lifetime: None,
+            password_history: NOT_SPECIFIED,
+            password_history_change: false,
+            password_reuse_interval: NOT_SPECIFIED,
+            password_reuse_interval_change: false,
+            failed_login_attempts: 0,
+            failed_login_attempts_change: false,
+            password_lock_time: 0,
+            password_lock_time_change: false,
         }
+    }
+}
+
+impl PasswordOrLockOptionsInfo {
+    /// Go `loadOptions`.
+    pub(super) fn load_options(&mut self, options: &[tidb_ast::CreateUserPasswordOption]) -> Result<(), DriverError> {
+        use tidb_ast::AlterUserPasswordExpire as Expire;
+        use tidb_ast::CreateUserPasswordOption as Option_;
+        // If "PASSWORD EXPIRE ..." appears many times,
+        // only the last declaration takes effect.
+        let last = options.iter().rev().find_map(|option| match option {
+            Option_::Expire(expire) => Some(expire),
+            _ => None,
+        });
+        match last {
+            None => {}
+            Some(Expire::Expire) => self.password_expired = "Y",
+            Some(Expire::Default) => self.password_lifetime = Some(None),
+            Some(Expire::Never) => self.password_lifetime = Some(Some(0)),
+            Some(Expire::Interval(days)) => {
+                if !(1..=i64::from(u16::MAX)).contains(days) {
+                    return Err(DriverError::from(
+                        tidb_datatype::types_errors::ERR_WRONG_VALUE2
+                            .gen_with_stack_by_args(&["DAY".into(), days.to_string().into()]),
+                    ));
+                }
+                self.password_lifetime = Some(Some(*days));
+            }
+        }
+        // only the last declaration takes effect.
+        for option in options {
+            match option {
+                Option_::AccountLock => self.lock_account = "Y",
+                Option_::AccountUnlock => self.lock_account = "N",
+                Option_::FailedLoginAttempts(count) => {
+                    self.failed_login_attempts = (*count).min(i64::from(i16::MAX));
+                    self.failed_login_attempts_change = true;
+                }
+                Option_::PasswordLockTime(days) => {
+                    self.password_lock_time = (*days).min(i64::from(i16::MAX));
+                    self.password_lock_time_change = true;
+                }
+                Option_::PasswordLockTimeUnbounded => {
+                    self.password_lock_time = -1;
+                    self.password_lock_time_change = true;
+                }
+                Option_::History(count) => {
+                    self.password_history = (*count).min(i64::from(u16::MAX));
+                    self.password_history_change = true;
+                }
+                Option_::HistoryDefault => {
+                    self.password_history = NOT_SPECIFIED;
+                    self.password_history_change = true;
+                }
+                Option_::ReuseInterval(days) => {
+                    self.password_reuse_interval = (*days).min(i64::from(u16::MAX));
+                    self.password_reuse_interval_change = true;
+                }
+                Option_::ReuseDefault => {
+                    self.password_reuse_interval = NOT_SPECIFIED;
+                    self.password_reuse_interval_change = true;
+                }
+                // This grammar exposes only DEFAULT, which is the source default.
+                Option_::Expire(_) | Option_::RequireCurrentDefault => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -492,75 +464,41 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             .map_err(password_validation_error)
     }
 
-    /// `CREATE USER [IF NOT EXISTS] <account> [IDENTIFIED BY '<password>']`.
-    /// Go `simple.go`'s `executeCreateUser`, minus resource limits and
-    /// account annotations, which this tier has no storage for and therefore
-    /// refuses rather than silently drops.
-    ///
-    /// `IDENTIFIED BY` stores the account's
-    /// `mysql.user.authentication_string` (see
-    /// [`tidb_privilege::encode_password`]), which is the same row the wire front
-    /// end verifies a login against -- so an account created here can
-    /// immediately log in with that password.
-    /// Go's `executeCreateUser` gate (`executor/simple.go` around line 1051):
-    /// `INSERT` on `mysql.user`, else the global `CREATE USER` privilege.
-    ///
-    /// The role form accepts `CreateRolePriv` as well (`simple.go` line
-    /// 1060), and it is a real `mysql.user` column (`Create_role_priv`), so
-    /// it is a privilege here like any other. Measured: an account holding
-    /// only `GRANT CREATE ROLE ON *.*` creates a ROLE and is refused
-    /// `CREATE USER` with `CREATE User`.
-    ///
-    /// The privilege text is Go's own argument VERBATIM, capitalization
-    /// quirk included: `CREATE USER` reports `CREATE User`.
+    /// Go `executeCreateUser`'s gate: `INSERT` on `mysql.user`, else the
+    /// global `CREATE USER` privilege, or `CREATE ROLE` for a role. The texts
+    /// are Go's own, `CREATE User` included.
     fn require_create_user_privilege(&self, is_role: bool) -> Result<(), DriverError> {
-        if self.has_scoped_privilege(
-            tidb_mysql::consts::SystemDB,
-            tidb_mysql::consts::UserTable,
-            tidb_mysql::InsertPriv,
-        ) || self.has_scoped_privilege("", "", tidb_mysql::CreateUserPriv)
-            || (is_role && self.has_scoped_privilege("", "", tidb_mysql::CreateRolePriv))
-        {
-            return Ok(());
-        }
-        Err(DriverError::from(
-            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&[
-                (if is_role {
-                    "CREATE ROLE or CREATE USER"
-                } else {
-                    "CREATE User"
-                }
-                .to_owned())
-                .into(),
-            ]),
-        ))
+        let role = is_role.then_some((tidb_mysql::CreateRolePriv, "CREATE ROLE or CREATE USER"));
+        self.require_user_table_privilege(tidb_mysql::InsertPriv, role, "CREATE User")
     }
 
-    /// Go's `executeDropUser` gate (`executor/simple.go` around line 2519):
-    /// `DELETE` on `mysql.user`, else the global `CREATE USER` privilege, and
-    /// for the role form `DROP ROLE` as well (measured: an account holding
-    /// only `GRANT DROP ROLE ON *.*` drops a role and is refused
-    /// `DROP USER`).
+    /// Go `executeDropUser`'s gate: `DELETE` on `mysql.user`, else the global
+    /// `CREATE USER` privilege, or `DROP ROLE` for a role.
     fn require_drop_user_privilege(&self, is_role: bool) -> Result<(), DriverError> {
+        let role = is_role.then_some((tidb_mysql::DropRolePriv, "DROP ROLE or CREATE USER"));
+        self.require_user_table_privilege(tidb_mysql::DeletePriv, role, "CREATE USER")
+    }
+
+    /// The privilege on `mysql.user` itself, `CREATE USER`, or a role's own.
+    fn require_user_table_privilege(
+        &self,
+        on_user_table: tidb_mysql::PrivilegeType,
+        role: Option<(tidb_mysql::PrivilegeType, &'static str)>,
+        user_text: &'static str,
+    ) -> Result<(), DriverError> {
         if self.has_scoped_privilege(
             tidb_mysql::consts::SystemDB,
             tidb_mysql::consts::UserTable,
-            tidb_mysql::DeletePriv,
+            on_user_table,
         ) || self.has_scoped_privilege("", "", tidb_mysql::CreateUserPriv)
-            || (is_role && self.has_scoped_privilege("", "", tidb_mysql::DropRolePriv))
+            || role.is_some_and(|(privilege, _)| self.has_scoped_privilege("", "", privilege))
         {
             return Ok(());
         }
+        let denied = role.map_or(user_text, |(_, text)| text);
         Err(DriverError::from(
-            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&[
-                (if is_role {
-                    "DROP ROLE or CREATE USER"
-                } else {
-                    "CREATE USER"
-                }
-                .to_owned())
-                .into(),
-            ]),
+            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
+                .gen_with_stack_by_args(&[denied.to_owned().into()]),
         ))
     }
 
@@ -630,9 +568,9 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         comment_or_attribute: &Option<tidb_ast::CreateUserCommentOrAttribute>,
         resource_group: &Option<String>,
     ) -> Result<(), DriverError> {
-        let specs: Vec<(&str, &str, Option<&tidb_ast::CreateUserAuth>, bool)> = users
+        let specs: Vec<(&str, &str, Option<&tidb_ast::CreateUserAuth>, Option<tidb_ast::AlterUserDualPassword>)> = users
             .iter()
-            .map(|spec| (spec.user.user.as_str(), spec.user.host.as_str(), spec.auth.as_ref(), spec.dual_password.is_some()))
+            .map(|spec| (spec.user.user.as_str(), spec.user.host.as_str(), spec.auth.as_ref(), spec.dual_password))
             .collect();
         self.execute_create_user(
             false,
@@ -654,9 +592,9 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         roles: &[tidb_ast::RoleIdentity],
     ) -> Result<(), DriverError> {
         let identities: Vec<(String, String)> = roles.iter().map(role_identity).collect();
-        let specs: Vec<(&str, &str, Option<&tidb_ast::CreateUserAuth>, bool)> = identities
+        let specs: Vec<(&str, &str, Option<&tidb_ast::CreateUserAuth>, Option<tidb_ast::AlterUserDualPassword>)> = identities
             .iter()
-            .map(|(user, host)| (user.as_str(), host.as_str(), None, false))
+            .map(|(user, host)| (user.as_str(), host.as_str(), None, None))
             .collect();
         self.execute_create_user(true, if_not_exists, &specs, &[], &[], &[], &None, &None)
     }
@@ -669,7 +607,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         &mut self,
         is_create_role: bool,
         if_not_exists: bool,
-        specs: &[(&str, &str, Option<&tidb_ast::CreateUserAuth>, bool)],
+        specs: &[(&str, &str, Option<&tidb_ast::CreateUserAuth>, Option<tidb_ast::AlterUserDualPassword>)],
         tls_options: &[tidb_ast::AlterUserTlsOption],
         resource_options: &[tidb_ast::AlterUserResourceOption],
         password_options: &[tidb_ast::CreateUserPasswordOption],
@@ -689,13 +627,27 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             .unwrap_or_default();
         // Go `loadResourceOptions`.
         let max_user_connections = max_user_connections_option(resource_options).unwrap_or(0);
-        let mut pl_options = PasswordOrLockOptions::load(password_options)?.create_user_info();
+        let mut pl_options = PasswordOrLockOptionsInfo {
+            lock_account: "N",
+            password_expired: "N",
+            password_lifetime: Some(None),
+            ..PasswordOrLockOptionsInfo::default()
+        };
+        pl_options.load_options(password_options)?;
         // MySQL rejects RETAIN CURRENT PASSWORD / DISCARD OLD PASSWORD in
         // CREATE USER; a new user always starts with a single primary password.
-        if specs.iter().any(|(_, _, _, dual)| *dual) {
-            return Err(DriverError::unsupported(
-                "RETAIN CURRENT PASSWORD / DISCARD OLD PASSWORD clause is not supported in CREATE USER statement",
-            ));
+        for (_, _, _, option) in specs {
+            let (retain_current_password, discard_old_password) = super::account_password::dual_password_option(*option);
+            if retain_current_password {
+                return Err(DriverError::unsupported(
+                    "RETAIN CURRENT PASSWORD clause is not supported in CREATE USER statement",
+                ));
+            }
+            if discard_old_password {
+                return Err(DriverError::unsupported(
+                    "DISCARD OLD PASSWORD clause is not supported in CREATE USER statement",
+                ));
+            }
         }
         let password_locking = create_user_failed_login_json(&pl_options);
         if is_create_role {
@@ -816,7 +768,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 sql_str(pl_options.lock_account),
                 sql_str(record_token_issuer),
                 sql_str(pl_options.password_expired),
-                null_or(pl_options.password_lifetime),
+                null_or(pl_options.password_lifetime.flatten()),
                 max_user_connections,
                 null_or(reuse_time),
                 null_or(history),
@@ -865,24 +817,17 @@ pub trait AccountExec: super::account_tables::UserTableExec {
 
     /// Go `whetherSavePasswordHistory`.
     fn whether_save_password_history(&self, pl_options: &PasswordOrLockOptionsInfo) -> Result<bool, DriverError> {
-        let global = |name: &str| -> Result<i64, DriverError> {
-            self.session_vars()
-                .get_global(name)
-                .map_err(DriverError::from)?
-                .parse::<i64>()
-                .map_err(|error| DriverError::Exec(crate::ExecError::internal(format!("invalid {name}: {error}"))))
-        };
         // If the user specifies a default, read the global variable.
         let passwd_save_num = if pl_options.password_history_change && pl_options.password_history != NOT_SPECIFIED {
             pl_options.password_history
         } else {
-            global("password_history")?
+            self.global_int("password_history")?
         };
         let passwd_save_time =
             if pl_options.password_reuse_interval_change && pl_options.password_reuse_interval != NOT_SPECIFIED {
                 pl_options.password_reuse_interval
             } else {
-                global("password_reuse_interval")?
+                self.global_int("password_reuse_interval")?
             };
         Ok(passwd_save_time > 0 || passwd_save_num > 0)
     }
@@ -895,7 +840,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     ///
     /// Nothing rejects a self-grant or a cycle: `GRANT r1 TO r1` reports OK
     /// (captured).
-    fn grant_role_stmt(
+    fn execute_grant_role(
         &mut self,
         grant: &tidb_ast::GrantRoleStmt,
     ) -> Result<(), DriverError> {
@@ -909,17 +854,27 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         let grantees = self.resolve_role_grantees(&grant.users, "GRANT ROLE")?;
         for grantee in &grantees {
             for role in &roles {
-                self.mirror_role_edge((&role.0, &role.1), (&grantee.0, &grantee.1), true)?;
+                if !self.user_table_present() {
+                    continue;
+                }
+                self.run_role_write(&format!(
+                    "INSERT IGNORE INTO mysql.role_edges (FROM_HOST, FROM_USER, TO_HOST, TO_USER) VALUES ({},{},{},{})",
+                    sql_str(&role.1),
+                    sql_str(&role.0),
+                    sql_str(&grantee.1),
+                    sql_str(&grantee.0),
+                ))
+                .map_err(|_| cannot_user("GRANT ROLE", format!("{}@{}", grantee.0, grantee.1)))?;
             }
         }
-        Ok(())
+        self.notify_update_privilege(grant.users.iter().map(|user| user.user.clone()).collect())
     }
 
     /// `REVOKE <role> [, ...] FROM <account> [, ...]`. Unlike `GRANT`, a
     /// missing ROLE here reports `ErrCannotUser`/1396 -- backtick-quoted, as
     /// `auth.RoleIdentity.String` prints it -- rather than 3523. Revoking a
     /// role the account never held is a silent no-op (captured).
-    fn revoke_role_stmt(
+    fn execute_revoke_role(
         &mut self,
         revoke: &tidb_ast::RevokeRoleStmt,
     ) -> Result<(), DriverError> {
@@ -929,7 +884,19 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         let grantees = self.resolve_role_grantees(&revoke.users, "REVOKE ROLE")?;
         for grantee in &grantees {
             for role in &roles {
-                self.mirror_role_edge((&role.0, &role.1), (&grantee.0, &grantee.1), false)?;
+                if !self.user_table_present() {
+                    continue;
+                }
+                let (role_user, role_host) = (sql_str(&role.0), sql_str(&role.1));
+                let (user, host) = (sql_str(&grantee.0), sql_str(&grantee.1));
+                self.run_user_table_write(&format!(
+                    "DELETE IGNORE FROM mysql.role_edges WHERE FROM_HOST={role_host} and FROM_USER={role_user} \
+                     and TO_HOST={host} and TO_USER={user}"
+                ))?;
+                self.run_user_table_write(&format!(
+                    "DELETE IGNORE FROM mysql.default_roles WHERE DEFAULT_ROLE_HOST={role_host} and \
+                     DEFAULT_ROLE_USER={role_user} and HOST={host} and USER={user}"
+                ))?;
             }
         }
         // Go drops a revoked role from the CURRENT session's active set in
@@ -941,7 +908,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 Arc::make_mut(&mut self.session_vars_mut().active_roles).retain(|role| !roles.contains(role));
             }
         }
-        Ok(())
+        self.notify_update_privilege(revoke.users.iter().map(|user| user.user.clone()).collect())
     }
 
     /// `SET DEFAULT ROLE <selection> TO <account> [, ...]`: replaces each
@@ -951,7 +918,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     /// `ALL` means every role granted to THAT account, resolved per account.
     /// A named role that the account does not hold reports 3530, the same
     /// gate `SET ROLE` uses.
-    fn set_default_role_stmt(
+    fn execute_set_default_role(
         &mut self,
         set_default: &tidb_ast::SetDefaultRoleStmt,
     ) -> Result<(), DriverError> {
@@ -1051,7 +1018,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             };
             self.mirror_default_roles(&account.0, &account.1, roles)?;
         }
-        Ok(())
+        self.notify_update_privilege(set_default.users.iter().map(|user| user.user.clone()).collect())
     }
 
     /// `accounts`, each of which must have a `mysql.user` row as of now (Go
@@ -1170,7 +1137,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     /// (captured: after the rename the new account holds all three scoped
     /// grant lines and the old one reports `ErrNonexistingGrant`), and
     /// reports `ErrCannotUser` for a missing source or an occupied target.
-    fn rename_user_stmt(
+    fn execute_rename_user(
         &mut self,
         pairs: &[tidb_ast::RenameUserPair],
     ) -> Result<(), DriverError> {
@@ -1209,7 +1176,9 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 return Err(failed(&format!("{what} error")));
             }
         }
-        Ok(())
+        self.notify_update_privilege(
+            pairs.iter().flat_map(|pair| [pair.old_user.user.clone(), pair.new_user.user.clone()]).collect(),
+        )
     }
 
     /// Resolves one written account identity, expanding the `CURRENT_USER`
@@ -1243,7 +1212,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     /// NOTHING else: Go does not check that the account is really a role, so
     /// `DROP ROLE` on a plain user and `DROP USER` on a role both succeed
     /// (captured). One row, one delete.
-    fn drop_user_stmt(
+    fn execute_drop_user(
         &mut self,
         is_role: bool,
         if_exists: bool,
@@ -1300,7 +1269,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 .iter()
                 .any(|spec| &spec.user == role && &spec.host == host)
         });
-        Ok(())
+        self.notify_update_privilege(users.iter().map(|user| user.user.clone()).collect())
     }
 
     /// Go's `grant.go` GLOBAL/DATABASE/TABLE privileges and shared REQUIRE
@@ -1456,7 +1425,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 )?;
             }
         }
-        Ok(())
+        self.notify_update_privilege(grant.users.iter().map(|spec| spec.user.user.clone()).collect())
     }
 
     /// `users` with `CURRENT_USER` replaced by the session's own account (Go
@@ -1570,7 +1539,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             check_dynamic_privilege_usage(revoke)?;
             self.revoke_one_user(revoke, &spec.user.user, &spec.user.host)?;
         }
-        Ok(())
+        self.notify_update_privilege(revoke.users.iter().map(|spec| spec.user.user.clone()).collect())
     }
 
     /// Go `RevokeExec.revokeOneUser`.
@@ -1925,7 +1894,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     /// nothing (captured: root's `SHOW GRANTS FOR 'u1'@'%'` omits the
     /// database line that u1's own `SHOW GRANTS` shows through its active
     /// role).
-    fn show_grants_rows(
+    fn fetch_show_grants(
         &mut self,
         show_user: Option<&tidb_ast::UserSpec>,
         show_roles: &[tidb_ast::RoleIdentity],

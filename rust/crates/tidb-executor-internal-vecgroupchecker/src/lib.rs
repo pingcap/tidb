@@ -250,7 +250,6 @@ impl VecGroupChecker {
         };
         self.first_group_key.clear();
         self.last_group_key.clear();
-        let new_collation = tidb_datatype::new_collation_enabled();
         columns
             .iter()
             .zip(&self.collations)
@@ -262,7 +261,6 @@ impl VecGroupChecker {
                     &mut self.first_group_key,
                     &mut self.last_group_key,
                     collation,
-                    new_collation,
                 )
             })
     }
@@ -536,12 +534,7 @@ fn resolve_string_column(
     }
     let view = cells.raw_cells();
     let key = |physical| {
-        let bytes = view.get(physical);
-        if tidb_datatype::new_collation_enabled() {
-            collation.immutable_key(bytes)
-        } else {
-            std::borrow::Cow::Borrowed(bytes)
-        }
+        collation.immutable_key(view.get(physical))
     };
     let mut previous_row = chunk.get_row(0).idx();
     let mut previous_key = key(previous_row);
@@ -673,11 +666,7 @@ fn eval_group_item(
 /// coercion (and its temporary datum clones) when only equality is needed.
 fn same_group_value(left: &Datum, right: &Datum, collation: Collation) -> Result<bool, EvalError> {
     if let (Some(left), Some(right)) = (left.as_raw_bytes(), right.as_raw_bytes()) {
-        return Ok(if tidb_datatype::new_collation_enabled() {
-            collation.immutable_key(left) == collation.immutable_key(right)
-        } else {
-            left == right
-        });
+        return Ok(collation.immutable_key(left) == collation.immutable_key(right));
     }
     Ok(match (left, right) {
         (Datum::Null, Datum::Null) => true,

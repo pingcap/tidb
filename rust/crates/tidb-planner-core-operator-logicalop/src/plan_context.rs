@@ -300,6 +300,12 @@ pub trait HintWarningSink {
 /// Go `recordUsedItemStatsStatus` (`cardinality/trace.go`): the statement's
 /// ledger of the column and index statistics an estimate read.
 pub trait UsedStatsRecorder {
+    /// Go `initStats`' `RecordUsedInfo`: a source over `physical_table_id`
+    /// starts deriving its statistics from `statistics` (`None` for a fresh
+    /// `PseudoTable`). What an earlier source over the same table recorded is
+    /// gone.
+    fn record_used_info(&self, physical_table_id: i64, statistics: Option<&tidb_stats::Table>);
+
     /// Records the statistics item (`item_id`, a column or index id) the
     /// estimate of `physical_table_id` just read from `statistics`, the
     /// source's `StatisticTable` (`None` for a fresh `PseudoTable`).

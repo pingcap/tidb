@@ -32,15 +32,12 @@ use tidb_planner_core_base::PlanTree;
 use tidb_executor_internal_exec::Executor;
 use tidb_driver_error::ExecError;
 use tidb_table::tables::TableHandle;
-use std::sync::Arc;
 use tidb_ast::{QueryStmt, Stmt};
 use tidb_datatype::{Datum, FieldType};
 use tidb_expr::expression::Expression;
 use tidb_expr::column_resolver::ColumnResolver;
 
-use tidb_planner::plan_builder::field_name::default_field_display_name;
 
-pub mod access;
 use tidb_planner::point_get_plan;
 #[cfg(test)]
 mod catalog_planner_view_tests;
@@ -53,18 +50,17 @@ mod catalog_statistics_tests;
 mod table_resolver;
 pub(crate) use table_resolver::TableResolver;
 pub mod batch_dml;
-mod dml;
+pub(crate) mod dml;
 #[cfg(any(test, feature = "test-util"))]
 pub use crate::insert_common::insert_target_layout_builds;
 #[cfg(any(test, feature = "test-util"))]
-pub use dml::update_table_meta_builds;
+pub use crate::update::update_table_meta_builds;
 pub(crate) use tidb_planner::from_scope as from;
-mod multi_dml;
 pub(crate) mod mview_cast;
-pub mod mview_delta_apply;
+pub mod mview_complete_delta_apply;
 pub mod mview_delta_merge;
 pub(crate) mod mview_delta_merge_agg_builder;
-pub(crate) use multi_dml::{multi_dml_explain_plan, MultiDmlRef};
+pub(crate) use tidb_planner::dml_optimize::MultiDmlRef;
 
 pub use dml::dml_visit_info;
 /// Go `PlanBuilder.Build` for a query whose plan is discarded: the visit
@@ -86,7 +82,6 @@ pub fn query_visit_info(
 }
 mod record_set;
 pub use record_set::{RecordSet, ResultColumns};
-pub(crate) mod physical_builder;
 pub use tidb_planner::plan_cache;
 pub(crate) mod planner_bridge;
 pub(crate) mod set_opr;
@@ -96,9 +91,7 @@ pub(crate) mod write_cast;
 
 // Re-exported flat, so every caller inside this module keeps naming these as
 // `driver::…` exactly as before the split.
-pub(crate) use access::*;
 use tidb_infoschema::*;
-pub(crate) use tidb_planner::catalog_ctx::PlannerCatalogContext;
 pub use dml::*;
 pub(crate) use from::*;
 pub use tidb_planner::plan_cache::*;
@@ -179,20 +172,6 @@ pub(crate) fn build_create_view(
         .map_err(planner_error_to_driver)
 }
 
-/// Go `tryFillViewColumnType`: the static type of each of the view's
-/// `columns`, from `BuildDataSourceFromView` over `database`.`view_name`; see
-/// [`planner_bridge::try_fill_view_column_type`].
-pub(crate) fn try_fill_view_column_type(
-    database: &str,
-    view_name: &str,
-    columns: &[String],
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-) -> Result<Vec<Option<FieldType>>, DriverError> {
-    planner_bridge::try_fill_view_column_type(&crate::driver::planner_bridge::driver_hooks(catalog), database, view_name, columns, catalog, ctx)
-        .map_err(planner_error_to_driver)
-}
-
 /// Go's expression builder resolves the name argument of every sequence
 /// builtin before it constructs a physical executor. Keep that ordering for
 /// Rust's row/chunk evaluators: a later invalid projection item must not allow
@@ -205,37 +184,14 @@ pub fn validate_sequence_names(
     node: &impl tidb_ast::Visitable,
     ctx: &crate::StmtContext,
 ) -> Result<(), DriverError> {
-    struct SequenceNameValidator<'a> {
-        ctx: &'a crate::StmtContext,
-        error: Option<DriverError>,
-    }
-
-    impl tidb_ast::VisitorRef for SequenceNameValidator<'_> {
-        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-            let Some(expr) = node.downcast_ref::<tidb_ast::Expr>().filter(|expr| expr.is_sequence_function()) else {
-                return self.error.is_some();
-            };
-            let (tidb_ast::Expr::Func { args, .. } | tidb_ast::Expr::GenericFuncCall { args, .. }) = expr else {
-                return self.error.is_some();
-            };
-            let Some(tidb_ast::Expr::TableName(path)) = args.first() else {
-                return self.error.is_some();
-            };
-            if let Err(error) = self.ctx.validate_sequence_path(path) {
-                self.error = Some(DriverError::Exec(crate::ExecError::Eval(error)));
-                return true;
-            }
-            false
+    let mut refused = None;
+    tidb_ast::any_expr(node, |expr| {
+        if let Some(path) = expr.sequence_name() {
+            refused = ctx.validate_sequence_path(path).err();
         }
-
-        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
-            self.error.is_none()
-        }
-    }
-
-    let mut validator = SequenceNameValidator { ctx, error: None };
-    node.accept_ref(&mut validator);
-    validator.error.map_or(Ok(()), Err)
+        refused.is_some()
+    });
+    refused.map_or(Ok(()), |error| Err(DriverError::Exec(crate::ExecError::Eval(error))))
 }
 
 /// Runs a `QueryStmt` of either shape against the catalog: the same dispatch
@@ -371,6 +327,28 @@ pub(crate) fn optimize_query_stmt_with_scalar_subqueries(
     planner_bridge::optimize_query_stmt(&crate::driver::planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx)
 }
 
+/// Go `planner.Optimize` for an UPDATE or DELETE: `TryFastPlan`, else the
+/// statement's one build and optimization; its plan and the scalar subqueries
+/// the build evaluated.
+pub(crate) fn optimize_dml_stmt(
+    write: MultiDmlRef<'_>,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+) -> Result<
+    (
+        tidb_planner_core_operator_physicalop::PhysicalPlan,
+        Vec<std::sync::Arc<planner_bridge::ScalarSubqueryPlan>>,
+    ),
+    DriverError,
+> {
+    let state = tidb_planner::optimize::PlanState::default();
+    let hooks = planner_bridge::driver_hooks(catalog);
+    let parts = state.parts(&hooks, catalog, current_db, ctx);
+    let physical = tidb_planner::dml_optimize::optimize_dml(&parts, write, planner_bridge::BuildVisits::Check)?;
+    Ok((physical, state.into_scalar_subqueries()))
+}
+
 pub(super) fn run_physical_set_opr_stmt(
     set_opr: &tidb_ast::SetOprStmt,
     catalog: &SessionExtendedInfoSchema,
@@ -442,22 +420,23 @@ pub fn open_query_meta_stmt_with_physical(
     match physical {
         Some(physical) => {
             validate_sequence_names(query, ctx)?;
-            physical_builder::open_query(query, physical, catalog, ctx)
+            crate::adapter::exec_stmt::open_query(query, physical, catalog, ctx)
         }
         None => {
+            tidb_planner::preprocess::validate_query_usage(query, ctx)?;
             let mut physical = std::sync::Arc::new(compile_query_plan(query, catalog, current_db, ctx)?);
-            physical_builder::open_query(query, &mut physical, catalog, ctx)
+            crate::adapter::exec_stmt::open_query(query, &mut physical, catalog, ctx)
         }
     }
 }
 
-/// Go `Compiler.Compile` for a query: the preprocessor's checks
-/// (`validate_query_usage`, the sequence names) and `planner.Optimize`,
-/// answering the final plan [`open_compiled_query`] executes.
+/// Go `Compiler.Compile` for a preprocessed query: its sequence names are
+/// resolved, then `planner.Optimize` answers the final plan
+/// [`open_compiled_query`] executes.
 ///
 /// # Errors
 ///
-/// The checks' and the optimizer's errors.
+/// A sequence's and the optimizer's errors.
 pub fn compile_query_plan(
     query: &QueryStmt,
     catalog: &SessionExtendedInfoSchema,
@@ -465,7 +444,6 @@ pub fn compile_query_plan(
     ctx: &crate::StmtContext,
 ) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
     validate_sequence_names(query, ctx)?;
-    tidb_planner::preprocess::validate_query_usage(query, ctx)?;
     let optimize = start_optimize_region();
     let physical = optimize_query_stmt(query, catalog, current_db, ctx)?;
     optimize.end();
@@ -484,7 +462,7 @@ pub fn open_compiled_query(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<RecordSet, DriverError> {
-    physical_builder::open_query(query, physical, catalog, ctx)
+    crate::adapter::exec_stmt::open_query(query, physical, catalog, ctx)
 }
 
 /// Opens a prepared query whose sequence expressions were checked when the
@@ -498,7 +476,7 @@ pub fn open_query_meta_stmt_with_physical_without_sequence_validation(
     ctx: &crate::StmtContext,
 ) -> Result<RecordSet, DriverError> {
     match physical {
-        Some(physical) => physical_builder::open_query(query, physical, catalog, ctx),
+        Some(physical) => crate::adapter::exec_stmt::open_query(query, physical, catalog, ctx),
         None => open_query_meta_stmt_with_physical(query, None, catalog, current_db, ctx),
     }
 }
@@ -603,7 +581,7 @@ pub fn optimize_refresh_implement(
             mview_delta_merge::optimize_mview_delta_merge(merge, catalog, current_db, ctx, retained_upper_tso, &snapshot)
         }
         tidb_planner::common_plans::Plan::MViewCompleteDeltaApply(apply) => {
-            mview_delta_apply::optimize_mview_complete_delta_apply(apply, catalog, current_db, ctx)
+            mview_complete_delta_apply::optimize_mview_complete_delta_apply(apply, catalog, current_db, ctx)
         }
         _ => Ok(()),
     }
@@ -724,7 +702,7 @@ pub fn open_show_plan(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<RecordSet, DriverError> {
-    physical_builder::open_show(physical, catalog, ctx)
+    crate::adapter::exec_stmt::open_show(physical, catalog, ctx)
 }
 
 /// Plans one parsed query, also handing back the optimized child of every
@@ -744,20 +722,14 @@ pub fn plan_query_meta_stmt_with_subqueries(
     DriverError,
 > {
     validate_sequence_names(query, ctx)?;
-    planner_bridge::physical_query_plan_with_scalar_subqueries(&crate::driver::planner_bridge::driver_hooks(catalog), query,
-        catalog,
-        current_db,
-        ctx,
-        planner_bridge::BuildVisits::Discard,
-    )
-    .map(|(physical, registered)| {
-        let subqueries = registered
-            .into_iter()
-            .map(|subquery| subquery.physical.clone())
-            .collect();
-        (physical, subqueries)
-    })
-    .map_err(planner_error_to_driver)
+    let state = tidb_planner::optimize::PlanState::default();
+    let hooks = planner_bridge::driver_hooks(catalog);
+    let parts = state.parts(&hooks, catalog, current_db, ctx);
+    let (_, physical) = tidb_planner::optimize::optimize_query(&parts, query, planner_bridge::BuildVisits::Discard)
+        .map_err(planner_error_to_driver)?;
+    let subqueries =
+        state.into_scalar_subqueries().into_iter().map(|subquery| subquery.physical.clone()).collect();
+    Ok((physical, subqueries))
 }
 
 /// Go `PrepareExec`: builds a query's plan, which refuses what does not
@@ -776,7 +748,7 @@ pub fn prepared_query_columns(
     let schema = plan
         .schema()
         .ok_or_else(|| DriverError::unsupported("a query plan has no schema"))?;
-    let columns = physical_builder::planned_result_columns(query, schema, plan.output_names());
+    let columns = crate::adapter::exec_stmt::planned_result_columns(query, schema, plan.output_names());
     plan.dismantle();
     Ok(columns)
 }
@@ -794,21 +766,21 @@ pub type PlannedResultColumns = (Vec<(String, FieldType)>, Vec<tidb_datatype::Fi
 ///
 /// With `dml`, the reading is that write executor's: its `Open` and `Close`
 /// open and close the source, and the caller times the read as (part of)
-/// its `Next` ([`physical_builder::DmlExec::next`]). `charge_chunks` is Go
+/// its `Next` ([`crate::adapter::exec_stmt::DmlExec::next`]). `charge_chunks` is Go
 /// `DeleteExec.deleteMultiTablesByChunk`'s read: the child chunk is charged
 /// to `dml`'s tracker while it is read. (Go takes a new chunk per call,
 /// `exec.TryNewCacheChunk`, because its rows alias the chunk; these own
 /// their values.)
-fn visit_executor_row_chunks(
+pub(crate) fn visit_executor_row_chunks(
     mut exec: Box<dyn Executor>,
     types: &[FieldType],
     memory: &crate::StatementMemory,
-    dml: Option<&physical_builder::DmlExec>,
+    dml: Option<&crate::adapter::exec_stmt::DmlExec>,
     charge_chunks: bool,
     mut visit: impl FnMut(Vec<Datum>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     let tracker = dml.filter(|_| charge_chunks).map(|dml| &dml.mem_tracker);
-    let timed = |phase: fn(&physical_builder::DmlExec, &mut dyn FnMut() -> Result<(), DriverError>) -> Result<(), DriverError>,
+    let timed = |phase: fn(&crate::adapter::exec_stmt::DmlExec, &mut dyn FnMut() -> Result<(), DriverError>) -> Result<(), DriverError>,
                  run: &mut dyn FnMut() -> Result<(), DriverError>| match dml {
         Some(dml) => phase(dml, run),
         None => run(),
@@ -863,11 +835,11 @@ pub(crate) fn log_no_delay_close(close: Result<(), DriverError>) {
 /// time on the executor's `memTracker`. Go renews that chunk after each one
 /// (`chunk.Renew`) because its datum rows alias the chunk; these rows own
 /// their values, so the chunk is reused.
-fn visit_executor_rows_writing<C: ?Sized>(
+pub(crate) fn visit_executor_rows_writing<C: ?Sized>(
     mut exec: Box<dyn Executor>,
     ctx: &crate::StmtContext,
     memory: &crate::StatementMemory,
-    dml: &physical_builder::DmlExec,
+    dml: &crate::adapter::exec_stmt::DmlExec,
     state: &mut C,
     mut visit: impl FnMut(&mut C, Vec<Datum>, tidb_chunk::row::Row<'_>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
@@ -916,7 +888,7 @@ pub(crate) struct DmlSourceCursor<'a> {
     chunk: tidb_chunk::chunk::Chunk,
     types: Vec<FieldType>,
     memory: crate::StatementMemory,
-    dml: Option<&'a physical_builder::DmlExec>,
+    dml: Option<&'a crate::adapter::exec_stmt::DmlExec>,
     closed: bool,
 }
 
@@ -928,7 +900,7 @@ impl<'a> DmlSourceCursor<'a> {
     pub(crate) fn open(
         exec: Box<dyn Executor>,
         memory: crate::StatementMemory,
-        dml: Option<&'a physical_builder::DmlExec>,
+        dml: Option<&'a crate::adapter::exec_stmt::DmlExec>,
         alloc_pool: Option<std::sync::Arc<dyn tidb_chunk::alloc::Allocator>>,
     ) -> Result<Self, DriverError> {
         let types = exec.ret_field_types().to_vec();
@@ -954,11 +926,22 @@ impl<'a> DmlSourceCursor<'a> {
         Ok(cursor)
     }
 
+    /// Go `exec.Next(ctx, child, chk)`: whether the source had another chunk,
+    /// now in [`Self::chunk`].
+    pub(crate) fn next(&mut self) -> Result<bool, DriverError> {
+        next_executor(self.exec.as_mut(), &mut self.chunk, &self.memory)?;
+        Ok(self.chunk.num_rows() != 0)
+    }
+
+    /// The chunk the last [`Self::next`] read.
+    pub(crate) fn chunk(&self) -> &tidb_chunk::chunk::Chunk {
+        &self.chunk
+    }
+
     /// The next chunk's rows and the chunk's `MemoryUsage`, or `None` once
     /// the source is drained.
     pub(crate) fn next_chunk(&mut self) -> Result<Option<(Vec<Vec<Datum>>, i64)>, DriverError> {
-        next_executor(self.exec.as_mut(), &mut self.chunk, &self.memory)?;
-        if self.chunk.num_rows() == 0 {
+        if !self.next()? {
             return Ok(None);
         }
         let rows = (0..self.chunk.num_rows())
@@ -1010,7 +993,7 @@ impl ImportSelectSource {
         catalog: &SessionExtendedInfoSchema,
         ctx: &crate::StmtContext,
     ) -> Result<Self, DriverError> {
-        let exec = physical_builder::build_dml_source(physical, catalog, ctx)?;
+        let exec = crate::adapter::exec_stmt::build_dml_source(physical, catalog, ctx)?;
         let cursor = DmlSourceCursor::open(exec, ctx.statement_memory(), None, ctx.chunk_allocator())?;
         Ok(Self { cursor })
     }
@@ -1056,7 +1039,7 @@ fn estimate_dml_child_chunk_init_cap(fields: &[FieldType], max_chunk_size: usize
     max_chunk_size.min(max_init_cap).min(by_width).max(1)
 }
 
-fn next_executor(
+pub(crate) fn next_executor(
     exec: &mut dyn Executor,
     req: &mut tidb_chunk::chunk::Chunk,
     memory: &crate::StatementMemory,

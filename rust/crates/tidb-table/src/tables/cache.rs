@@ -79,11 +79,7 @@ impl TableCommon {
     /// Go `TableInfo.IsLocked`: a lock some session still holds.
     #[must_use]
     pub fn is_locked(&self) -> bool {
-        self.meta
-            .read()
-            .lock
-            .as_ref()
-            .is_some_and(|lock| !lock.read().sessions.is_empty())
+        self.meta.read().is_locked()
     }
 
 

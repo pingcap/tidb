@@ -11,6 +11,7 @@ description = "Go br/pkg/streamhelper/spans, br/pkg/rtree, br/pkg/restore/utils 
 workspace = true
 
 [dependencies]
+tidb-stats-handle-types = { path = "../tidb-stats-handle-types" }
 tidb-util = { path = "../tidb-util" }
 tidb-util-engine = { path = "../tidb-util-engine" }
 tidb-go-http = { path = "../tidb-go-http" }
@@ -54,6 +55,7 @@ tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tidb-lightning-common = { path = "../tidb-lightning-common" }
 tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-mysql = { path = "../tidb-mysql" }
+tidb-vardef = { path = "../tidb-vardef" }
 tidb-versioninfo = { path = "../tidb-versioninfo" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-errno = { path = "../tidb-errno" }

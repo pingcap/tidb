@@ -16,6 +16,7 @@
 //! Fields not reached by the SQL builder and CLI flag parsing remain unported.
 
 use tidb_proto::backup::CipherInfo;
+use tidb_vardef::defaults::DEF_CHECKSUM_TABLE_CONCURRENCY;
 
 /// Go `task.TLSConfig`.
 #[derive(Default)]
@@ -87,8 +88,6 @@ const DEFAULT_GRPC_KEEPALIVE_TIME: std::time::Duration = std::time::Duration::fr
 const DEFAULT_GRPC_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// Go `defaultMetadataDownloadBatchSize`.
 const DEFAULT_METADATA_DOWNLOAD_BATCH_SIZE: u32 = 128;
-/// Go `vardef.DefChecksumTableConcurrency`.
-const DEF_CHECKSUM_TABLE_CONCURRENCY: usize = 4;
 
 impl Config {
     /// Go `Config.adjust`: the defaults of values left zero (BRIE does not
@@ -101,7 +100,7 @@ impl Config {
             self.grpc_keepalive_timeout = DEFAULT_GRPC_KEEPALIVE_TIMEOUT;
         }
         if self.checksum_concurrency == 0 {
-            self.checksum_concurrency = DEF_CHECKSUM_TABLE_CONCURRENCY;
+            self.checksum_concurrency = DEF_CHECKSUM_TABLE_CONCURRENCY as usize;
         }
         if self.metadata_download_batch_size == 0 {
             self.metadata_download_batch_size = DEFAULT_METADATA_DOWNLOAD_BATCH_SIZE;

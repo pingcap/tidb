@@ -19,8 +19,8 @@
 //! remain external planner boundaries.
 
 
-/// Source sentinel for an unspecified (full) column length.
-pub const UNSPECIFIED_LENGTH: i64 = -1;
+
+use tidb_datatype::UNSPECIFIED_LENGTH;
 
 /// Maps a stable column identity to its index-prefix length: entries sorted
 /// by column, inline for the few columns an index covers.

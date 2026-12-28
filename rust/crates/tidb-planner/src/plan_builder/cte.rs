@@ -380,7 +380,7 @@ const fn is_union_operator(op: SetOp) -> bool {
     matches!(op, SetOp::Union { .. })
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `PlanBuilder.Build` for a query node: install the node's shared
     /// resolve context before recursively building its query blocks.
     pub fn build_query_node<N: std::borrow::Borrow<QueryStmt>>(
@@ -460,7 +460,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // body of a view: that body is parsed and built when the view is read
         // (`BuildDataSourceFromView`), so every CTE in it keeps consumerCount 0
         // and is never inlined by default (issue #56582).
-        let in_view_body = !self.building_view_stack.is_empty() || self.skip_cte_consumer_counts;
+        let in_view_body = !self.building_view_stack.is_empty() || self.ctx.skip_cte_consumer_counts();
         for (consumer_count, cte) in consumer_counts.iter().copied().zip(&with.ctes) {
             let consumer_count = if in_view_body { 0 } else { consumer_count };
             let index = self.outer_ctes.len();
@@ -474,7 +474,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 is_building: true,
                 storage_id: self.alloc_id_for_cte_storage,
                 seed_stat: Arc::new(RwLock::new(StatsInfo::new(0.0, []))),
-                force_inline_by_hint_or_var: self.enable_force_inline_cte,
+                force_inline_by_hint_or_var: self.ctx.enable_force_inline_cte(),
                 consumer_count,
                 ..super::OuterCte::default()
             });
@@ -1247,7 +1247,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// looking at the rest.
     #[must_use]
     pub fn try_to_build_sequence(&mut self, ctes: &[usize], plan: LogicalPlan) -> LogicalPlan {
-        if !self.enable_mpp_shared_cte_execution {
+        if !self.ctx.enable_mpp_shared_cte_execution() {
             return plan;
         }
         let mut kept: Vec<usize> = ctes.to_vec();

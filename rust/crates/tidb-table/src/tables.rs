@@ -49,6 +49,7 @@ pub mod nonpublic_columns;
 pub mod partition_reorg;
 mod raw_row;
 pub use partition_reorg::{PartitionDoubleWrite, PartitionIndexMode};
+use tidb_datatype::FieldTypeFlags;
 use tidb_hack::GoCaseCompare;
 pub mod row_decoder;
 pub mod scan_from_infos;
@@ -81,7 +82,6 @@ use row_decoder::fill_handle_columns;
 pub use row_decoder::{ChunkDecoder, fill_row_checksum};
 use std::{borrow::Cow, collections::HashSet, sync::{Arc, LazyLock, OnceLock}};
 use smallvec::SmallVec;
-pub use table_meta::NOT_NULL_FLAG;
 use tidb_tablecodec::table_key::{encode_row_key_with_handle, get_table_handle_key_range};
 use tidb_datatype::{new_collation_enabled, Datum, FieldType, SessionTimeZone};
 use tidb_expr::expression::Expression;
@@ -523,14 +523,6 @@ pub struct TableCommon {
     meta: tidb_model::GoShared<tidb_model::TableInfo>,
     /// The table id (Go `TableInfo.ID`), the record-key prefix.
     pub(crate) table_id: i64,
-    /// `(row count, average row length, data length, index length)` from Go
-    /// `TableSizeStats.EstimateDataLength` for this catalog image.
-    storage_statistics: (u64, u64, u64, u64),
-    /// Per-physical-partition values used by Go
-    /// `information_schema.PARTITIONS`. The logical table's aggregate stays
-    /// in `storage_statistics`; these entries retain each partition's own
-    /// row count and lengths.
-    partition_storage_statistics: std::collections::BTreeMap<i64, (u64, u64, u64, u64)>,
     /// Go `TableCommon.Columns`: every column of `TableInfo.Columns` in
     /// metadata order, the ones a DDL is adding, dropping or changing
     /// included. A column's place here is its Go `ColumnInfo.Offset`: the
@@ -649,7 +641,7 @@ pub struct TableCommon {
     /// live under [`TableCommon::table_id`].
     ///
     /// This is the ONLY branch partitioning adds to the write path: every
-    /// record key goes through [`TableCommon::record_physical_id`], which reads
+    /// record key goes through [`TableCommon::locate_partition`], which reads
     /// this field once and then has no cases left. See
     /// [`crate::partition_routing`].
     pub(crate) partition: Option<Box<crate::partition_routing::PartitionExpr>>,
@@ -1199,8 +1191,6 @@ impl TableCommon {
         TableCommon {
             meta,
             table_id,
-            storage_statistics: (0, 0, 0, 0),
-            partition_storage_statistics: std::collections::BTreeMap::new(),
             public_columns,
             columns,
             hidden_offsets: Vec::new(),
@@ -1232,43 +1222,6 @@ impl TableCommon {
             read_partitions: None,
             cached: None,
         }
-    }
-
-    /// Publishes Go's four `information_schema.tables` statistics values.
-    pub fn set_storage_statistics(&mut self, statistics: (u64, u64, u64, u64)) {
-        self.storage_statistics = statistics;
-    }
-
-    /// Go `TableSizeStats.EstimateDataLength` for this catalog image.
-    #[must_use]
-    pub const fn storage_statistics(&self) -> (u64, u64, u64, u64) {
-        self.storage_statistics
-    }
-
-    /// Publishes one physical partition's Go row/length estimates.
-    pub fn set_partition_storage_statistics(
-        &mut self,
-        physical_id: i64,
-        statistics: (u64, u64, u64, u64),
-    ) {
-        self.partition_storage_statistics
-            .insert(physical_id, statistics);
-    }
-
-    /// Go `TableSizeStats.GetTableRows` plus
-    /// `GetDataAndIndexLength` for one physical partition.
-    #[must_use]
-    pub fn partition_storage_statistics(&self, physical_id: i64) -> (u64, u64, u64, u64) {
-        self.partition_storage_statistics
-            .get(&physical_id)
-            .copied()
-            .unwrap_or_default()
-    }
-
-    /// Clears statement-derived information-schema size values.
-    pub fn clear_storage_statistics(&mut self) {
-        self.storage_statistics = (0, 0, 0, 0);
-        self.partition_storage_statistics.clear();
     }
 
     /// Rebinds a freshly loaded table to a collation mode its outer plan
@@ -1372,13 +1325,13 @@ impl TableCommon {
         Ok(counts)
     }
 
-    /// The physical table id `row`'s record key is written under: the
-    /// partition it routes into, or the table itself.
+    /// Go `locatePartition`: the physical table id `row`'s record key is
+    /// written under, the table's own when it is not partitioned.
     ///
     /// This is the whole of "an unpartitioned table is a table with one
     /// partition whose id is its own" -- every write site calls this instead
     /// of reading `table_id`, so none of them carries a partitioning branch.
-    pub fn record_physical_id(
+    pub fn locate_partition(
         &self,
         row: &[Datum],
         ctx: &dyn tidb_exprctx::Columns,
@@ -1445,7 +1398,7 @@ impl TableCommon {
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<Vec<u8>, KvTableError> {
         Ok(encode_row_key_with_handle(
-            self.record_physical_id(row, ctx)?,
+            self.locate_partition(row, ctx)?,
             &handle.record_handle(),
         ))
     }
@@ -1455,7 +1408,7 @@ impl TableCommon {
     /// Reads may narrow their physical key ranges, but an INSERT must still
     /// route the completed row normally and then reject it when that route is
     /// outside the statement's named set.  Keeping this beside
-    /// [`Self::record_physical_id`] gives VALUES and INSERT...SELECT the same
+    /// [`Self::locate_partition`] gives VALUES and INSERT...SELECT the same
     /// generated-column-aware decision.
     pub fn validate_insert_partitions(
         &self,
@@ -1463,7 +1416,7 @@ impl TableCommon {
         selected: &[i64],
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<i64, KvTableError> {
-        let physical_id = self.record_physical_id(row, ctx)?;
+        let physical_id = self.locate_partition(row, ctx)?;
         if selected.contains(&physical_id) {
             Ok(physical_id)
         } else {
@@ -2057,20 +2010,6 @@ impl TableCommon {
             Some((new_table_id, indexes)) if indexes.contains(&index_id) => *new_table_id,
             _ => self.table_id,
         }
-    }
-
-    /// The physical table `row` routes into (Go `locatePartition`), the
-    /// table itself when it is not partitioned.
-    ///
-    /// # Errors
-    ///
-    /// A row no partition accepts.
-    pub fn locate_partition(
-        &self,
-        row: &[Datum],
-        ctx: &dyn tidb_exprctx::Columns,
-    ) -> Result<i64, KvTableError> {
-        self.record_physical_id(row, ctx)
     }
 
     /// Go `TableInfo.Affinity`.
@@ -3310,7 +3249,7 @@ impl TableCommon {
     /// generation dependencies, which is what the cluster loader reads from
     /// `IndexInfo.MVIndex` and the hidden column's `Dependences`; a local
     /// index and a loaded one then look the same to the planner.
-    pub fn record_mv_key_part_source(&mut self, index: &Index) {
+    fn record_mv_key_part_source(&mut self, index: &Index) {
         let Some(generated) = index
             .column_offsets
             .iter()
@@ -3521,13 +3460,6 @@ impl TableCommon {
     #[must_use]
     pub fn mv_key_part_source(&self, index_id: i64) -> Option<&str> {
         self.mv_key_part_sources.get(&index_id).map(String::as_str)
-    }
-
-    /// Records the source column of a multi-valued index's ARRAY key part.
-    /// Loaders and DDL call this once per multi-valued index they admit;
-    /// recording nothing leaves the index unplannable, never misplannable.
-    pub fn set_mv_key_part_source(&mut self, index_id: i64, source: String) {
-        self.mv_key_part_sources.insert(index_id, source);
     }
 
     /// The indexes the planner may use: the visible ones.
@@ -3857,7 +3789,7 @@ impl TableCommon {
         //
         // Go `partitionedTableAddRecord` finds the row's partition first, whose
         // own `addRecord` checks the constraints.
-        let physical_id = self.record_physical_id(row, ctx)?;
+        let physical_id = self.locate_partition(row, ctx)?;
         self.check_row_constraint_with_datum(row, ctx)?;
         self.check_data_for_modify_column(row, stats_ctx)?;
         // Go `AddRecord` writes `WritableCols`: past the public columns, the
@@ -4129,7 +4061,7 @@ impl TableCommon {
         // The shared update owner has already completed generated values.
         // Go `partitionedTableUpdateRecord` finds the new row's partition
         // before that partition's own update checks the constraints.
-        let new_physical_id = self.record_physical_id(row, ctx)?;
+        let new_physical_id = self.locate_partition(row, ctx)?;
         self.check_row_constraint_with_datum(row, ctx)?;
         self.check_data_for_modify_column(row, Some(ctx))?;
         // Go reads `WritableCols` for an UPDATE: the old and new rows carry
@@ -4143,7 +4075,7 @@ impl TableCommon {
             };
             match old {
                 Some(old) => {
-                    let physical_id = self.record_physical_id(&old, ctx)?;
+                    let physical_id = self.locate_partition(&old, ctx)?;
                     self.update_write_rows(store, physical_id, handle, &old, row, ctx)?
                 }
                 None => None,
@@ -4218,7 +4150,7 @@ impl TableCommon {
         // The retained input row identifies its physical partition even when
         // another partition contains the same hidden row handle.
         let stored_in = match old_row {
-            Some(old) => Some(self.record_physical_id(old, ctx)?),
+            Some(old) => Some(self.locate_partition(old, ctx)?),
             None => self
                 .stored_record_key(store, handle)?
                 .map(|key| tidb_tablecodec::table_key::decode_table_id(key.as_bytes())),
@@ -4527,7 +4459,7 @@ impl TableCommon {
         sh: tidb_kv::storage::StagingHandle,
     ) -> Result<(), KvTableError> {
         let zone = ctx.session_zone();
-        let physical_id = self.record_physical_id(old_row, ctx)?;
+        let physical_id = self.locate_partition(old_row, ctx)?;
         let key = Key::from_bytes(encode_row_key_with_handle(
             physical_id,
             &handle.record_handle(),
@@ -4666,7 +4598,7 @@ pub fn null_timestamp_substitute(
     ctx: &dyn tidb_tblctx::MutateContext,
 ) -> Option<Datum> {
     if field_type.code() != tidb_datatype::FieldTypeCode::Timestamp
-        || field_type.flags() & NOT_NULL_FLAG == 0
+        || field_type.flags() & FieldTypeFlags::NOT_NULL == 0
     {
         return None;
     }

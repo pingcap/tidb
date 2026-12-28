@@ -32,7 +32,7 @@ pub use aes::{
     aes_decrypt_with_cbc, aes_decrypt_with_cfb, aes_decrypt_with_ctr, aes_decrypt_with_ecb,
     aes_decrypt_with_ofb, aes_encrypt_with_cbc, aes_encrypt_with_cfb, aes_encrypt_with_ctr,
     aes_encrypt_with_ecb, aes_encrypt_with_ofb, derive_key_mysql, pkcs7_pad, pkcs7_unpad,
-    EncryptError,
+    EncryptError, AES_BLOCK_SIZE,
 };
 pub use aes_layer::{CtrCipher, Reader, Writer};
 pub use crypt::{sql_decode, sql_encode};

@@ -24,8 +24,6 @@ use std::fmt;
 use tidb_datatype::{Datum, FieldType};
 use tidb_infoschema::cluster_catalog::ClusterCatalogError;
 
-/// Go `mysql.SystemDB`: the schema every table in this module lives in.
-pub const SYSTEM_DB: &str = "mysql";
 
 /// Why a `mysql.*` row could not be read.
 #[derive(Clone, Debug, Eq, PartialEq)]

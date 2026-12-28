@@ -17,6 +17,7 @@
 //! provided methods over the session primitives Go's executor reads through
 //! `sctx` and its domain.
 
+use tidb_planner_core_operator_logicalop::ShowContents;
 use tidb_stats_handle::catalog_statistics::CatalogStatistics;
 use tidb_datatype::Datum;
 use tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider;
@@ -26,6 +27,21 @@ use tidb_hack::go_to_lower;
 
 use super::placement::*;
 use crate::DriverError;
+
+/// Go `ShowExec.Next`: a VARCHAR column is as wide as the longest value SHOW
+/// fetched, those a WHERE drops afterwards included.
+pub fn raise_varchar_flen(columns: &mut [(String, tidb_datatype::FieldType)], result: &[Vec<Datum>]) {
+    for (index, (_, field_type)) in columns.iter_mut().enumerate() {
+        if !field_type.code().is_type_varchar() {
+            continue;
+        }
+        let longest = result.iter().filter_map(|row| row[index].as_raw_bytes()).map(<[u8]>::len).max().unwrap_or(0);
+        let longest = i64::try_from(longest).unwrap_or(i64::MAX);
+        if field_type.flen() < longest {
+            field_type.set_flen(longest);
+        }
+    }
+}
 
 /// Go `ShowExec`.
 pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
@@ -59,9 +75,6 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     fn require_visible_database(&self, database: &str) -> Result<(), DriverError>;
     /// Go `ErrNoDB` for an unqualified name with no current database.
     fn require_current_database(&self) -> Result<&str, DriverError>;
-    /// Go `infoschema`'s `TableSizeStats` image: the statement's catalog
-    /// with the table-size cache folded in.
-    fn table_storage_statistics_catalog(&mut self) -> Result<crate::SessionExtendedInfoSchema, DriverError>;
     /// The `ctx` Go hands `ShowExec.Next`: the running command's.
     fn execution_context(&self) -> tidb_gocontext::Context;
     /// Go `ExecRestrictedSQL` with `options` on the session's restricted
@@ -77,16 +90,28 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         sql: &str,
         args: &[tidb_sqlescape::SqlArg],
     ) -> Result<Vec<Vec<Datum>>, DriverError>;
-    /// Go `fetchShowTableStatus`: query TABLES on the issuer, using its
-    /// transaction timestamp unless tidb_snapshot overrides it.
+    /// Go `ShowExec.fetchShowTableStatus`: the 1044 gate SHOW TABLES applies,
+    /// the unknown schema, then a query over `information_schema.tables` on
+    /// the issuer, using its transaction timestamp unless tidb_snapshot
+    /// overrides it; each table the extractor admits by its lowercased name.
     ///
     /// # Errors
     ///
     /// The query's failure.
-    fn show_table_status_rows(&mut self, database: &str) -> Result<Vec<Vec<Datum>>, DriverError>
+    fn fetch_show_table_status(
+        &mut self,
+        database: &str,
+        extractor: crate::show::Extractor<'_>,
+    ) -> Result<Vec<Vec<Datum>>, DriverError>
     where
         Self: crate::sessionctx::SessionContext,
     {
+        self.require_visible_database(database)?;
+        if !self.with_catalog_mut(|catalog| Ok(catalog.schema_exists(database)))? {
+            return Err(DriverError::from(
+                tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[database.into()]),
+            ));
+        }
         let vars = self.session_vars();
         let snapshot = if vars.snapshot_ts() != 0 {
             vars.snapshot_ts()
@@ -101,10 +126,15 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             tidb_sqlexec::exec_option_with_snapshot(snapshot),
             std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session) as tidb_sqlexec::OptionFuncAlias,
         ];
-        self.exec_restricted_sql_with_options(&context, &options,
+        let mut rows = self.exec_restricted_sql_with_options(&context, &options,
             "SELECT table_name, engine, version, row_format, table_rows, avg_row_length, data_length, max_data_length, index_length, data_free, auto_increment, create_time, update_time, check_time, table_collation, IFNULL(checksum,''), create_options, table_comment FROM information_schema.tables WHERE lower(table_schema)=%? ORDER BY table_name",
-            &[tidb_sqlescape::SqlArg::from(tidb_hack::go_to_lower(database).as_str())],
-        )
+            &[tidb_sqlescape::SqlArg::from(go_to_lower(database).as_str())],
+        )?;
+        rows.retain(|row| {
+            let name = go_to_lower(tidb_datatype::datum_text::sysvar_datum_text(&row[0]).unwrap_or_default());
+            crate::show::extractor_admits(extractor, &name, &name)
+        });
+        Ok(rows)
     }
     /// Go `statstypes.ColumnStatsUsage` storage reader.
     fn column_stats_usage_provider(&self) -> Option<std::sync::Arc<dyn ColumnStatsUsageProvider>>;
@@ -120,7 +150,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// # Errors
     ///
     /// A provider's failure.
-    fn show_status_rows(&self, global: bool) -> Result<Vec<Vec<Datum>>, DriverError>
+    fn fetch_show_status(&self, global: bool) -> Result<Vec<Vec<Datum>>, DriverError>
     where
         Self: crate::sessionctx::SessionContext,
     {
@@ -141,7 +171,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// Go `ShowExec.fetchShowWarnings(errOnly)`: one `Level | Code | Message`
     /// row per reported warning (errors only for SHOW ERRORS), or, for SHOW
     /// COUNT(*), the one count.
-    fn warning_rows(&self, count_only: bool, errors_only: bool) -> Vec<Vec<Datum>> {
+    fn fetch_show_warnings(&self, count_only: bool, errors_only: bool) -> Vec<Vec<Datum>> {
         let reported = self
             .statement_warnings()
             .iter()
@@ -168,9 +198,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// Go `SessionManager`: this server's process registry.
     fn process_registry(&self) -> Option<tidb_sessmgr::ProcessRegistry>;
     /// Go `fetchShowSessionStates` over `EncodeStates`.
-    fn show_session_states_rows(&self) -> Result<Vec<Vec<Datum>>, DriverError>;
+    fn fetch_show_session_states(&self) -> Result<Vec<Vec<Datum>>, DriverError>;
     /// Go `fetchShowClusterConfigs`.
-    fn cluster_config_table_rows(
+    fn fetch_cluster_config(
         &mut self,
         filters: &[tidb_planner::memtable_predicate_extractor::ClusterTableFilter],
     ) -> Result<Vec<Vec<Datum>>, DriverError>;
@@ -187,7 +217,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// group. The rows follow `ListTablesWithSpecialAttribute` over infoschema
     /// v2: schema name, then table id, both descending, each table the
     /// extractor admits by its lowercased name.
-    fn show_affinity_rows(
+    fn fetch_show_affinity(
         &mut self,
         extractor: crate::show::Extractor<'_>,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
@@ -335,198 +365,148 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         Ok(rows)
     }
 
-    /// Go `ShowExec.fetchShowCreate{Database,ResourceGroup,PlacementPolicy,
-    /// Table,Sequence,View}`: the one row a SHOW CREATE answers.
-    fn show_create_rows(
-        &mut self,
-        contents: &tidb_planner_core_operator_logicalop::ShowContents,
-    ) -> Result<Vec<Vec<Datum>>, DriverError> {
-        if contents.tp == tidb_ast::ShowStmtType::CreateDatabase {
-            let database = &contents.db_name;
-            self.require_visible_database(database)?;
-            let (reported, charset, placement, read_only) = self.with_catalog_mut(|catalog| {
-                let (reported, charset) =
-                    catalog.database_definition(database).ok_or_else(|| {
-                        DriverError::from(
-                            tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                                .gen_with_stack_by_args(&[(database.clone()).into()]),
-                        )
-                    })?;
-                let placement = catalog
-                    .database_placement_policy(database)
-                    .map(|reference| reference.name.original().to_owned());
-                let read_only = catalog.schema_by_name(database).is_some_and(|info| info.read().read_only);
-                Ok((reported, charset, placement, read_only))
-            })?;
-            return Ok(crate::show::create_database::rows(
-                reported,
-                charset,
-                placement.as_deref(),
-                read_only,
-                contents.if_not_exists,
-                self.session_vars().sql_mode().has_ansi_quotes_mode(),
-            ));
-        }
-        // Go `fetchShowCreateResourceGroup`: the group by name
-        // (`ErrResourceGroupNotExists` when absent), reported under
-        // the name as written beside `CREATE RESOURCE GROUP`
-        // followed by its settings.
-        if contents.tp == tidb_ast::ShowStmtType::CreateResourceGroup {
-            let group_name = &contents.resource_group_name;
-            let text = self.with_catalog_mut(|catalog| {
-                let group = catalog.resource_group(group_name).ok_or_else(|| {
-                    DriverError::Mysql(tidb_terror::MysqlError::from_terror(
-                        &tidb_infoschema::infoschema_errors::ERR_RESOURCE_GROUP_NOT_EXISTS
-                            .gen_with_stack_by_args(&[group_name.into()]),
-                    ))
+    /// Go `ShowExec.fetchShowCreateDatabase`.
+    fn fetch_show_create_database(&mut self, contents: &ShowContents) -> Result<Vec<Vec<Datum>>, DriverError> {
+        let database = &contents.db_name;
+        self.require_visible_database(database)?;
+        let (reported, charset, placement, read_only) = self.with_catalog_mut(|catalog| {
+            let (reported, charset) =
+                catalog.database_definition(database).ok_or_else(|| {
+                    DriverError::from(
+                        tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
+                            .gen_with_stack_by_args(&[(database.clone()).into()]),
+                    )
                 })?;
-                let settings = group
-                    .settings
-                    .as_ref()
-                    .map(|settings| settings.to_string())
-                    .unwrap_or_default();
-                Ok(format!(
-                    "CREATE RESOURCE GROUP `{}` {settings}",
-                    group.name.original()
+            let placement = catalog
+                .database_placement_policy(database)
+                .map(|reference| reference.name.original().to_owned());
+            let read_only = catalog.schema_by_name(database).is_some_and(|info| info.read().read_only);
+            Ok((reported, charset, placement, read_only))
+        })?;
+        Ok(crate::show::create_database::rows(
+            reported,
+            charset,
+            placement.as_deref(),
+            read_only,
+            contents.if_not_exists,
+            self.session_vars().sql_mode().has_ansi_quotes_mode(),
+        ))
+    }
+
+    /// Go `ShowExec.fetchShowCreateResourceGroup`: the group by name, reported
+    /// under the name as written beside `CREATE RESOURCE GROUP` followed by
+    /// its settings.
+    fn fetch_show_create_resource_group(&mut self, contents: &ShowContents) -> Result<Vec<Vec<Datum>>, DriverError> {
+        let group_name = &contents.resource_group_name;
+        let text = self.with_catalog_mut(|catalog| {
+            let group = catalog.resource_group(group_name).ok_or_else(|| {
+                DriverError::Mysql(tidb_terror::MysqlError::from_terror(
+                    &tidb_infoschema::infoschema_errors::ERR_RESOURCE_GROUP_NOT_EXISTS
+                        .gen_with_stack_by_args(&[group_name.into()]),
                 ))
             })?;
-            return Ok(vec![vec![
-                Datum::Bytes(group_name.clone().into_bytes()),
-                Datum::Bytes(text.into_bytes()),
-            ]]);
-        }
-        // Go `fetchShowCreatePlacementPolicy` (`executor/show.go:1774`)
-        // looks the policy up and reports `ErrPlacementPolicyNotExists`
-        // (8239) for a name that is not there. The row is the written name
-        // beside
-        // `ConstructResultOfShowCreatePlacementPolicy` (`:1742`).
-        if contents.tp == tidb_ast::ShowStmtType::CreatePlacementPolicy {
-            let policy_name = &contents.db_name;
-            let (reported, clause) = self.with_catalog_mut(|catalog| {
-                catalog
-                    .policy(policy_name)
-                    .map(|policy| {
-                        let settings = policy
-                            .placement_settings
-                            .as_ref()
-                            .map(|settings| settings.read().to_clause())
-                            .unwrap_or_default();
-                        (policy.name.original().to_owned(), settings)
-                    })
-                    .ok_or_else(|| {
-                        DriverError::from(
-                            tidb_infoschema::infoschema_errors::ERR_PLACEMENT_POLICY_NOT_EXISTS
-                                .gen_with_stack_by_args(&[policy_name.clone().into()]),
-                        )
-                    })
-            })?;
-            return Ok(crate::show::create_placement_policy::rows(policy_name, &reported, &clause));
-        }
-        // `SHOW CREATE SEQUENCE` and `SHOW CREATE TABLE` take the
-        // SAME path: Go's `buildShow` picks the column names from
-        // whether the session-visible object IS a sequence, not from
-        // the keyword written, and `fetchShowCreateTable` prints a
-        // sequence's own DDL (`constructResultOfShowCreateTable`'s
-        // `IsSequence` arm). `SHOW CREATE SEQUENCE` reads the
-        // persistent object, which a local temporary table of the
-        // same name does not shadow, and refuses anything that is not
-        // a sequence (`fetchShowCreateSequence`'s ErrWrongObject).
-        let want_view = match contents.tp {
-            tidb_ast::ShowStmtType::CreateTable | tidb_ast::ShowStmtType::CreateSequence => {
-                false
-            }
-            tidb_ast::ShowStmtType::CreateView => true,
-            other => {
-                return Err(DriverError::unsupported(format!(
-                    "SHOW {other:?} has no SHOW CREATE row"
-                )))
-            }
-        };
-        let want_sequence = contents.tp == tidb_ast::ShowStmtType::CreateSequence;
-        let (database, table_name) =
-            (contents.db_name.clone(), contents.table_name.clone().unwrap_or_default());
-        let ctx = self.statement_context(false);
-        // A view answers either spelling with the same row, which
-        // is Go's own behaviour; only `SHOW CREATE VIEW` on a base
-        // table is refused.
-        let sql_mode = self.session_vars().sql_mode();
-        let ansi_quotes = sql_mode.has_ansi_quotes_mode();
-        // Go `preprocess.go` detaches the LOCAL temporary tables for
-        // `SHOW CREATE VIEW` as for `SHOW CREATE SEQUENCE`: a
-        // temporary table of the same name does not shadow either.
-        let include_local = !want_sequence && !want_view;
-        let shown = self.with_catalog_scope(include_local, |catalog| {
-            let entry = catalog.table_by_name(&tidb_hack::go_to_lower(&database), &table_name)?;
-            // Go prints the object's stored name (`TableInfo.Name.O`), not the
-            // name as written.
-            let wrong_object = match entry {
-                crate::TableEntry::View(_) => want_sequence.then_some("SEQUENCE"),
-                crate::TableEntry::Sequence(_) => want_view.then_some("VIEW"),
-                crate::TableEntry::Kv(_) if want_view => Some("VIEW"),
-                crate::TableEntry::Kv(_) => want_sequence.then_some("SEQUENCE"),
-            };
-            if let Some(wanted) = wrong_object {
-                return Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_WRONG_OBJECT
-                        .gen_with_stack_by_args(&[(&database).into(), entry.stored_name().into(), wanted.into()]),
-                ));
-            }
-            match entry {
-                crate::TableEntry::View(view) => Ok((
-                    crate::show::create::construct_result_of_show_create_view(&view.read(), ansi_quotes),
-                    view.read().name.original().to_owned(),
-                    Some((view.read().charset.clone(), view.read().collate.clone())),
-                )),
-                crate::TableEntry::Sequence(sequence) => Ok((
-                    crate::show_create_sequence(sequence, sql_mode),
-                    sequence.name.clone(),
-                    None,
-                )),
-                crate::TableEntry::Kv(table) => {
-                    let stored = match table.name() {
-                        name if name.is_empty() => table_name.clone(),
-                        name => name,
-                    };
-                    // Go `ConstructResultOfShowCreateTable`: the policies
-                    // of a non-temporary table.
-                    let masking_policies = if table.temp_table_type() == tidb_model::TempTableType::NONE {
-                        catalog
-                            .all_masking_policies(&tidb_gocontext::Context::background())
-                            .map_err(DriverError::Mysql)?
-                    } else {
-                        Vec::new()
-                    };
-                    Ok((
-                        crate::show::create::construct_result_of_show_create_table(
-                            &database,
-                            &stored,
-                            table,
-                            &ctx,
-                            true,
-                            &masking_policies,
-                        )?,
-                        stored,
-                        None,
-                    ))
-                }
-            }
-        });
-        let (text, reported, view_charset) = shown?;
-        // Go's view form carries the session's character set and
-        // collation; `buildShowSchema` names the columns from the
-        // object, not the keyword written.
-        if let Some((character_set_client, collation_connection)) = view_charset {
-            return Ok(vec![vec![
-                Datum::Bytes(reported.into_bytes()),
-                Datum::Bytes(text.into_bytes()),
-                Datum::Bytes(character_set_client.into_bytes()),
-                Datum::Bytes(collation_connection.into_bytes()),
-            ]]);
-        }
+            let settings = group
+                .settings
+                .as_ref()
+                .map(|settings| settings.to_string())
+                .unwrap_or_default();
+            Ok(format!(
+                "CREATE RESOURCE GROUP `{}` {settings}",
+                group.name.original()
+            ))
+        })?;
         Ok(vec![vec![
-            Datum::Bytes(reported.into_bytes()),
+            Datum::Bytes(group_name.clone().into_bytes()),
             Datum::Bytes(text.into_bytes()),
         ]])
+    }
+
+    /// Go `ShowExec.fetchShowCreatePlacementPolicy`: the written name beside
+    /// `ConstructResultOfShowCreatePlacementPolicy`.
+    fn fetch_show_create_placement_policy(&mut self, contents: &ShowContents) -> Result<Vec<Vec<Datum>>, DriverError> {
+        let policy_name = &contents.db_name;
+        let (reported, clause) = self.with_catalog_mut(|catalog| {
+            catalog
+                .policy(policy_name)
+                .map(|policy| {
+                    let settings = policy
+                        .placement_settings
+                        .as_ref()
+                        .map(|settings| settings.read().to_clause())
+                        .unwrap_or_default();
+                    (policy.name.original().to_owned(), settings)
+                })
+                .ok_or_else(|| {
+                    DriverError::from(
+                        tidb_infoschema::infoschema_errors::ERR_PLACEMENT_POLICY_NOT_EXISTS
+                            .gen_with_stack_by_args(&[policy_name.clone().into()]),
+                    )
+                })
+        })?;
+        Ok(crate::show::create_placement_policy::rows(policy_name, &reported, &clause))
+    }
+
+    /// Go `ShowExec.fetchShowCreateTable` over the object the name resolves
+    /// to for the session, a view's or a sequence's own definition included.
+    fn fetch_show_create_table(&mut self, contents: &ShowContents) -> Result<Vec<Vec<Datum>>, DriverError> {
+        let (database, table_name) = (&contents.db_name, contents.table_name.as_deref().unwrap_or_default());
+        let ctx = self.statement_context(false);
+        let sql_mode = self.session_vars().sql_mode();
+        self.with_catalog_scope(true, |catalog| {
+            let table = match catalog.table_by_name(&go_to_lower(database), table_name)? {
+                crate::TableEntry::View(view) => return Ok(vec![create_view_row(&view.read(), sql_mode)]),
+                crate::TableEntry::Sequence(sequence) => return Ok(vec![create_sequence_row(sequence, sql_mode)]),
+                crate::TableEntry::Kv(table) => table,
+            };
+            let stored = match table.name() {
+                name if name.is_empty() => table_name.to_owned(),
+                name => name,
+            };
+            // Go `ConstructResultOfShowCreateTable`: the policies of a
+            // non-temporary table.
+            let masking_policies = if table.temp_table_type() == tidb_model::TempTableType::NONE {
+                catalog
+                    .all_masking_policies(&tidb_gocontext::Context::background())
+                    .map_err(DriverError::Mysql)?
+            } else {
+                Vec::new()
+            };
+            let text = crate::show::create::construct_result_of_show_create_table(
+                database,
+                &stored,
+                table,
+                &ctx,
+                true,
+                &masking_policies,
+            )?;
+            Ok(vec![vec![Datum::Bytes(stored.into_bytes()), Datum::Bytes(text.into_bytes())]])
+        })
+    }
+
+    /// Go `ShowExec.fetchShowCreateSequence`. The preprocessor detaches the
+    /// LOCAL temporary tables, so one of the same name does not shadow it.
+    fn fetch_show_create_sequence(&mut self, contents: &ShowContents) -> Result<Vec<Vec<Datum>>, DriverError> {
+        let table_name = contents.table_name.as_deref().unwrap_or_default();
+        let sql_mode = self.session_vars().sql_mode();
+        self.with_catalog_scope(false, |catalog| match catalog.table_by_name(&go_to_lower(&contents.db_name), table_name)? {
+            crate::TableEntry::Sequence(sequence) => Ok(vec![create_sequence_row(sequence, sql_mode)]),
+            entry => Err(wrong_object(&contents.db_name, &entry.stored_name(), "SEQUENCE")),
+        })
+    }
+
+    /// Go `ShowExec.fetchShowCreateView`, over the persistent tables too.
+    fn fetch_show_create_view(&mut self, contents: &ShowContents) -> Result<Vec<Vec<Datum>>, DriverError> {
+        let table_name = contents.table_name.as_deref().unwrap_or_default();
+        let sql_mode = self.session_vars().sql_mode();
+        self.with_catalog_scope(false, |catalog| match catalog.table_by_name(&go_to_lower(&contents.db_name), table_name)? {
+            crate::TableEntry::View(view) => Ok(vec![create_view_row(&view.read(), sql_mode)]),
+            // Go names the schema as stored here, as written for a sequence.
+            entry => {
+                let schema = catalog.schema_by_name(&contents.db_name);
+                let stored = schema.map_or_else(|| contents.db_name.clone(), |info| info.read().name.original().to_owned());
+                Err(wrong_object(&stored, &entry.stored_name(), "VIEW"))
+            }
+        })
     }
 
     /// Go `ShowNextRowIDExec.Next`: one row per allocator of the table, read
@@ -584,7 +564,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// REMAIN_LOGS / WAIT_PURGE), which read the logs on a system session.
     fn fetch_show_materialized_view(
         &mut self,
-        contents: &tidb_planner_core_operator_logicalop::ShowContents,
+        contents: &ShowContents,
         _extractor: crate::show::Extractor<'_>,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
         Err(DriverError::unsupported(format!("SHOW {:?} on this tier", contents.tp)))
@@ -597,257 +577,181 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
 
     /// Go `ShowExec.fetchAll`: the rows of one planned SHOW, by its type.
     /// Only the kinds [`is_planned_show`] lists reach it.
-    fn fetch_show(
-        &mut self,
-        leaf: &tidb_planner_core_operator_physicalop::PhysicalShow,
-    ) -> Result<Vec<Vec<Datum>>, DriverError> {
-        let stats_handle = self.stats_handle();
+    fn fetch_all(&mut self, leaf: &tidb_planner_core_operator_physicalop::PhysicalShow) -> Result<Vec<Vec<Datum>>, DriverError> {
         use tidb_ast::ShowStmtType as T;
         let contents = &leaf.contents;
         let extractor = base_extractor(leaf);
-                let strings = |names: Vec<String>| -> Vec<Vec<Datum>> {
-            names.into_iter().map(|name| vec![Datum::new_string_datum(name)]).collect()
-        };
-        Ok(match contents.tp {
-            T::Charset => crate::show::fetch_show_charset(self),
-            T::Collation => crate::show::fetch_show_collation(self, extractor),
+        match contents.tp {
+            T::Charset => Ok(crate::show::fetch_show_charset(self)),
+            T::Collation => Ok(crate::show::fetch_show_collation(self, extractor)),
+            T::Columns => self.fetch_show_columns(contents, extractor),
+            T::Config => self.fetch_cluster_config(&[Default::default()]),
+            T::CreateTable => self.fetch_show_create_table(contents),
+            T::CreateSequence => self.fetch_show_create_sequence(contents),
+            T::CreateUser => {
+                let spec = contents
+                    .user
+                    .as_ref()
+                    .ok_or_else(|| DriverError::unsupported("SHOW CREATE USER without a user"))?;
+                self.fetch_show_create_user(spec)
+            }
+            T::CreateView => self.fetch_show_create_view(contents),
+            T::CreateDatabase => self.fetch_show_create_database(contents),
+            T::CreatePlacementPolicy => self.fetch_show_create_placement_policy(contents),
+            T::CreateResourceGroup => self.fetch_show_create_resource_group(contents),
+            T::MaskingPolicies => self.fetch_show_masking_policies(
+                &contents.db_name,
+                contents.table_name.as_deref().unwrap_or_default(),
+            ),
             T::Databases => {
                 // Go `infoschema.AllSchemaNames(e.is)`: the statement's
                 // infoschema, a `tidb_snapshot` one included.
                 let catalog = self.with_catalog_mut(|catalog| Ok(catalog.clone()))?;
-                strings(crate::show::fetch_show_databases(self, &catalog, extractor))
+                Ok(crate::show::fetch_show_databases(self, &catalog, extractor))
             }
-            T::Engines => crate::show::fetch_show_engines(),
-            // Go `fetchShowProcedureStatus`, `fetchShowTriggers` and the
-            // `ShowEvents` / `ShowProfiles` / `ShowFunctionStatus` arms
-            // answer nothing; `fetchShowOpenTables` answers the empty set;
-            // `fetchShowPlugins` lists an empty `plugin.GetAll()`.
+            T::Engines => Ok(crate::show::fetch_show_engines()),
+            T::Grants => self.fetch_show_grants(contents.user.as_ref(), &contents.roles),
+            T::Index => self.fetch_show_index(&contents.db_name, contents.table_name.as_deref().unwrap_or_default()),
+            T::Status => self.fetch_show_status(contents.global_scope),
             T::MaterializedViews
             | T::MaterializedViewLogs
             | T::MaterializedViewRemainLogs
             | T::MaterializedViewLogWaitPurge
             | T::CreateMaterializedView
-            | T::CreateMaterializedViewLog => self.fetch_show_materialized_view(contents, extractor)?,
-            T::ImportJobs => self.fetch_show_import_jobs(contents.import_job_id)?,
-            T::ImportGroups => self.fetch_show_import_groups(&contents.import_group_key)?,
+            | T::CreateMaterializedViewLog => self.fetch_show_materialized_view(contents, extractor),
+            T::Tables => {
+                // Go `fetchShowTables` reads `e.is`, the statement's
+                // infoschema (a `tidb_snapshot` one included), and lists no
+                // LOCAL temporary table.
+                let catalog = self.with_catalog_scope(false, |catalog| Ok(catalog.clone()))?;
+                crate::show::fetch_show_tables(self, &catalog, &contents.db_name, contents.full, extractor)
+            }
+            T::TableStatus => self.fetch_show_table_status(&contents.db_name, extractor),
+            T::Variables => Ok(crate::show::fetch_show_variables(self, contents.global_scope, extractor)),
+            T::Warnings => Ok(self.fetch_show_warnings(contents.count_warnings_or_errors, false)),
+            T::Errors => Ok(self.fetch_show_warnings(contents.count_warnings_or_errors, true)),
+            T::ProcessList => Ok(self.fetch_show_process_list(contents.full)),
+            // Go `fetchShowProcedureStatus`, `fetchShowTriggers` and the
+            // `ShowEvents` / `ShowProfiles` / `ShowFunctionStatus` arms
+            // answer nothing; `fetchShowOpenTables` answers the empty set;
+            // `fetchShowPlugins` lists an empty `plugin.GetAll()`.
             T::ProcedureStatus
             | T::FunctionStatus
             | T::Triggers
             | T::Events
             | T::Profiles
             | T::OpenTables
-            | T::Plugins => Vec::new(),
-            T::Backups => {
-                crate::brie::require_brie_privilege(self, tidb_ast::BrieKind::Backup)?;
-                crate::brie::keyspace::StatementBrie::current()?.queue.fetch_show_brie(tidb_ast::BrieKind::Backup)
-            },
-            T::Restores => {
-                crate::brie::require_brie_privilege(self, tidb_ast::BrieKind::Restore)?;
-                crate::brie::keyspace::StatementBrie::current()?.queue.fetch_show_brie(tidb_ast::BrieKind::Restore)
-            },
-            T::Tables => {
-                // Go `fetchShowTables` reads `e.is`, the statement's
-                // infoschema (a `tidb_snapshot` one included), and lists no
-                // LOCAL temporary table.
-                let catalog = self.with_catalog_scope(false, |catalog| Ok(catalog.clone()))?;
-                crate::show::fetch_show_tables(
-                    self,
-                    &catalog,
-                    &contents.db_name,
-                    contents.full,
-                    extractor,
-                )?
-                .into_iter()
-                .map(|(name, table_type)| {
-                    let mut row = vec![Datum::new_string_datum(name)];
-                    row.extend(table_type.map(Datum::new_string_datum));
-                    row
-                })
-                .collect()
-            }
-            T::Variables => {
-                crate::show::fetch_show_variables(self, contents.global_scope, extractor)
-            }
+            | T::Plugins => Ok(Vec::new()),
+            T::StatsExtended => Err(DriverError::unsupported("Extended statistics feature has been removed")),
+            T::StatsMeta => crate::show_stats::fetch_show_stats_meta(self, leaf.extractor.as_deref()),
+            T::StatsHistograms => crate::show_stats::fetch_show_stats_histogram(self),
+            T::StatsBuckets => crate::show_stats::fetch_show_stats_buckets(self),
+            T::StatsTopN => crate::show_stats::fetch_show_stats_top_n(self),
+            T::StatsHealthy => crate::show_stats::fetch_show_stats_healthy(self, leaf.extractor.as_deref()),
+            T::StatsLocked => crate::show_stats::fetch_show_stats_locked(self),
+            T::HistogramsInFlight => crate::show_stats::fetch_show_histograms_in_flight(self),
+            T::ColumnStatsUsage => crate::show_stats::fetch_show_column_stats_usage(self),
             // Go `executorBuilder.buildShow`: "show master status need start
             // ts", then `fetchShowMasterStatus`.
-            T::MasterStatus | T::BinlogStatus => {
-                super::master_status_rows(self.activated_txn_start_ts())
-            }
-            T::Privileges => super::show_privileges_rows(),
-            T::Status => self.show_status_rows(contents.global_scope)?,
-            T::CreateTable
-            | T::CreateView
-            | T::CreateSequence
-            | T::CreateDatabase
-            | T::CreatePlacementPolicy
-            | T::CreateResourceGroup => self.show_create_rows(contents)?,
-            T::Grants => self.show_grants_rows(contents.user.as_ref(), &contents.roles)?,
-            // Pinned Go `ShowExec.fetchAll` keeps the grammar entry but
-            // rejects execution because extended statistics was removed.
-            T::StatsExtended => {
-                return Err(DriverError::unsupported(
-                    "Extended statistics feature has been removed",
-                ))
-            }
-            T::StatsMeta => crate::show_stats::fetch_show_stats_meta(self, leaf.extractor.as_deref())?,
-            T::StatsHealthy => crate::show_stats::fetch_show_stats_healthy(self, leaf.extractor.as_deref())?,
-            T::ColumnStatsUsage => crate::show_stats::fetch_show_column_stats_usage(self)?,
-            T::HistogramsInFlight => crate::show_stats::fetch_show_histograms_in_flight(self)?,
-            T::AnalyzeStatus => self.fetch_show_analyze_status()?,
-            // Go `fetchShowBind` (LIKE is a case-sensitive selection on
-            // `Original_sql`: Go gives BINDINGS no extractor).
-            T::Bindings => self.show_bindings_rows(contents.global_scope)?,
-            T::BindingCacheStatus => self.binding_cache_status_rows()?,
-            // Go `ShowExec.fetchShowProcessList`: one row per live connection
-            // of this server, read from the session manager.
-            T::ProcessList => self.process_list_rows(contents.full),
-            T::SessionStates => self.show_session_states_rows()?,
-            // Go `fetchShowClusterConfigs`; Go gives CONFIG no extractor, so
-            // LIKE is the plan's selection on `Type`.
-            T::Config => self.cluster_config_table_rows(&[Default::default()])?,
-            T::Affinity => self.show_affinity_rows(extractor)?,
-            // Go `fetchShowPlacement` and its FOR DATABASE / TABLE /
-            // PARTITION and LABELS forms (`executor/show_placement.go`); Go
-            // gives them no extractor, so LIKE is the plan's selection.
-            T::Placement
-            | T::PlacementLabels
-            | T::PlacementForDatabase
-            | T::PlacementForTable
-            | T::PlacementForPartition => self.placement_rows(contents)?,
-            // Go `fetchShowTableRegions`.
+            T::MasterStatus | T::BinlogStatus => Ok(super::fetch_show_master_status(self.activated_txn_start_ts())),
+            T::Privileges => Ok(super::fetch_show_privileges()),
+            // LIKE is a case-sensitive selection on `Original_sql`: Go gives
+            // BINDINGS no extractor.
+            T::Bindings => self.fetch_show_bind(contents.global_scope),
+            T::BindingCacheStatus => self.fetch_show_binding_cache_status(),
+            T::AnalyzeStatus => self.fetch_show_analyze_status(),
             T::Regions => {
-                let table_name = contents.table_name.clone().unwrap_or_default();
                 let store = self.region_store();
                 self.with_catalog_mut(|catalog| {
-                    crate::show_regions::show_table_regions(
+                    crate::show_regions::fetch_show_table_regions(
                         catalog,
                         store.as_ref(),
                         &contents.db_name,
-                        &table_name,
+                        contents.table_name.as_deref().unwrap_or_default(),
                         &contents.table_partitions,
                         (!contents.index_name.is_empty()).then_some(contents.index_name.as_str()),
                     )
-                })?
+                })
             }
-            // Go `fetchShowDistributions`, which needs PD's HTTP client: the
-            // table and partitions are checked, then PD's error answers.
             T::Distributions => {
-                let table_name = contents.table_name.clone().unwrap_or_default();
                 let keyspace = self.region_store().keyspace();
                 self.with_catalog_mut(|catalog| {
-                    crate::show_regions::show_table_distributions(
+                    crate::show_regions::fetch_show_distributions(
                         catalog,
                         &keyspace,
                         &contents.db_name,
-                        &table_name,
+                        contents.table_name.as_deref().unwrap_or_default(),
                         &contents.table_partitions,
                     )
-                })?
+                })
             }
-            // Go `fetchShowDistributionJobs`.
+            // Go `fetchShowBuiltins`.
+            T::Builtins => {
+                Ok(crate::get_builtin_list().into_iter().map(|name| vec![Datum::new_string_datum(name)]).collect())
+            }
+            T::Backups => {
+                let kind = tidb_ast::BrieKind::Backup;
+                crate::brie::require_brie_privilege(self, kind)?;
+                Ok(crate::brie::keyspace::StatementBrie::current()?.queue.fetch_show_brie(kind))
+            }
+            T::Restores => {
+                let kind = tidb_ast::BrieKind::Restore;
+                crate::brie::require_brie_privilege(self, kind)?;
+                Ok(crate::brie::keyspace::StatementBrie::current()?.queue.fetch_show_brie(kind))
+            }
+            // Go gives the placement forms no extractor, so LIKE is the
+            // plan's selection. The labels' restricted SQL fails with the
+            // store-status retriever's plain error.
+            T::PlacementLabels => crate::memtable_retrievers::fetch_show_placement_labels(self.region_store().as_ref())
+                .map_err(|message| DriverError::Mysql(crate::MysqlError::unknown(message))),
+            T::Placement => self.fetch_show_placement(),
+            T::PlacementForDatabase => self.fetch_show_placement_for_db(&contents.db_name),
+            T::PlacementForTable => self.fetch_show_placement_for_table(contents),
+            T::PlacementForPartition => self.fetch_show_placement_for_partition(contents),
+            T::SessionStates => self.fetch_show_session_states(),
+            T::ImportJobs => self.fetch_show_import_jobs(contents.import_job_id),
+            T::ImportGroups => self.fetch_show_import_groups(&contents.import_group_key),
             T::DistributionJobs => crate::distribute::fetch_show_distribution_jobs(
                 contents.distribution_job_id,
                 &*self.region_store(),
                 &self.session_vars().logger(),
-            )?,
-            T::StatsTopN => crate::show_stats::fetch_show_stats_top_n(self)?,
-            T::StatsBuckets => crate::show_stats::fetch_show_stats_buckets(self)?,
-            T::StatsHistograms => crate::show_stats::fetch_show_stats_histogram(self)?,
-            T::StatsLocked => crate::show_stats::fetch_show_stats_locked(self)?,
-            T::CreateUser => {
-                let spec = contents
-                    .user
+            ),
+            T::Affinity => self.fetch_show_affinity(extractor),
+            other => Err(DriverError::unsupported(format!("SHOW {other:?} is not planned"))),
+        }
+    }
+
+    /// Go `ShowExec.fetchShowIndex`: one row per index COLUMN, the clustered
+    /// primary key first, then the table's own indexes in definition order.
+    ///
+    /// Cardinality is each column's NDV from the table's stats and Sub_part
+    /// the declared prefix length; Packed is NULL and Comment empty, as Go
+    /// writes them; Expression is NULL when no expression key part exists;
+    /// Global is the stored `IndexInfo.Global` flag.
+    fn fetch_show_index(&mut self, database: &str, table_name: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
+        self.require_any_table_privilege(database, table_name, tidb_privilege::all_priv_mask())?;
+        let stats_handle = self.stats_handle();
+        self.with_catalog_mut(|catalog| {
+            let entry = catalog.table_by_name(&go_to_lower(database), table_name)?;
+            let table = match entry {
+                crate::TableEntry::Kv(table) => table,
+                // A view's `TableInfo` carries no indexes (Go answers
+                // the header and no rows).
+                crate::TableEntry::View(_)
+                | crate::TableEntry::Sequence(_) => return Ok(Vec::new()),
+            };
+            // Go `GetPhysicalTableStats(tb.Meta().ID, ...)`.
+            let statistics = catalog.table_statistics_in(&stats_handle, table.table_id());
+            Ok(crate::show::index::show_index_rows(&table.name(), table, |column_id| {
+                statistics
                     .as_ref()
-                    .ok_or_else(|| DriverError::unsupported("SHOW CREATE USER without a user"))?;
-                self.show_create_user_rows(spec)?
-            }
-            // Go `fetchShowIndex`: one row per index COLUMN, ordered
-            // with the clustered primary key first, then the table's own
-            // indexes in definition order.
-            //
-            // Cardinality is each column's NDV from the table's stats and
-            // Sub_part the declared prefix length; Packed is NULL and
-            // Comment empty, as Go writes them; Expression is NULL when no
-            // expression key part exists; Global is the stored
-            // `IndexInfo.Global` flag.
-            T::MaskingPolicies => self.show_masking_policies_rows(
-                &contents.db_name,
-                contents.table_name.as_deref().unwrap_or_default(),
-            )?,
-            T::Index => {
-                let database = contents.db_name.clone();
-                let table_name = contents.table_name.clone().unwrap_or_default();
-                self.require_any_table_privilege(&database, &table_name, tidb_privilege::all_priv_mask())?;
-                self.with_catalog_mut(|catalog| {
-                    let entry = catalog.table_by_name(&tidb_hack::go_to_lower(&database), &table_name)?;
-                    let table = match entry {
-                        crate::TableEntry::Kv(table) => table,
-                        // A view's `TableInfo` carries no indexes (Go answers
-                        // the header and no rows).
-                        crate::TableEntry::View(_)
-                        | crate::TableEntry::Sequence(_) => return Ok(Vec::new()),
-                    };
-                    // Go `GetPhysicalTableStats(tb.Meta().ID, ...)`.
-                    let statistics = catalog.table_statistics_in(&stats_handle, table.table_id());
-                    Ok(crate::show::index::show_index_rows(&table.name(), table, |column_id| {
-                        statistics
-                            .as_ref()
-                            .and_then(|statistics| statistics.hist_coll.get_column(column_id))
-                            .map_or(0, |column| {
-                                column
-                                    .histogram
-                                    .ndv
-                            })
-                    }))
-                })?
-            }
-            // Go `fetchShowColumns`.
-            T::Columns => {
-                let table = [
-                    contents.db_name.clone(),
-                    contents.table_name.clone().unwrap_or_default(),
-                ];
-                self.show_column_rows(
-                    &contents.db_name,
-                    &table,
-                    extractor,
-                    contents.full,
-                    contents.extended,
-                )?
-            }
-            // Go `fetchShowTableStatus`: the 1044 gate SHOW TABLES applies,
-            // the unknown schema, then its restricted SQL over
-            // `information_schema.tables` for the schema, ordered by table
-            // name (so every size and count is the TABLES reader's), each
-            // table the extractor admits by its lowercased name.
-            T::TableStatus => {
-                let database = contents.db_name.clone();
-                self.require_visible_database(&database)?;
-                let catalog = self.table_storage_statistics_catalog()?;
-                if catalog.table_names(&database).is_none() {
-                    return Err(DriverError::from(
-                        tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                            .gen_with_stack_by_args(&[database.into()]),
-                    ));
-                }
-                self.show_table_status_rows(&database)?
-                    .into_iter()
-                    .filter(|row| {
-                        let name = go_to_lower(tidb_datatype::datum_text::sysvar_datum_text(&row[0]).unwrap_or_default());
-                        crate::show::extractor_admits(extractor, &name, &name)
+                    .and_then(|statistics| statistics.hist_coll.get_column(column_id))
+                    .map_or(0, |column| {
+                        column
+                            .histogram
+                            .ndv
                     })
-                    .collect()
-            }
-            T::Warnings | T::Errors => {
-                self.warning_rows(contents.count_warnings_or_errors, contents.tp == T::Errors)
-            }
-            // Go `fetchShowBuiltins` over `expression.GetBuiltinList`.
-            T::Builtins => strings(crate::get_builtin_list()),
-            other => {
-                return Err(DriverError::unsupported(format!(
-                    "SHOW {other:?} is not planned"
-                )))
-            }
+            }))
         })
     }
 
@@ -884,40 +788,30 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// Go `ShowExec.fetchShowColumns`: one row per column of the table (its
     /// hidden ones too with `extended`), the `FULL` shape with `full`, each
     /// column the extractor admits by its lowercased name.
-    fn show_column_rows(
+    fn fetch_show_columns(
         &mut self,
-        database: &str,
-        table_path: &[String],
+        contents: &ShowContents,
         extractor: crate::show::Extractor<'_>,
-        full: bool,
-        extended: bool,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
+        let (database, table_name) = (&contents.db_name, contents.table_name.as_deref().unwrap_or_default());
+        let (full, extended) = (contents.full, contents.extended);
         let admits = |name: &str| {
             let lower = go_to_lower(name);
             crate::show::extractor_admits(extractor, &lower, &lower)
         };
-        // A `db.tbl` path names its own schema, as everywhere else.
-        let (database, table_name) = match table_path {
-            [name] => (database.to_owned(), name.clone()),
-            [db, name] => (db.clone(), name.clone()),
-            _ => return Err(DriverError::unsupported("empty table name")),
-        };
-        self.require_any_table_privilege(&database, &table_name, tidb_privilege::all_column_privs_mask())?;
+        self.require_any_table_privilege(database, table_name, tidb_privilege::all_column_privs_mask())?;
         let ctx = self.statement_context(false);
         let rows = self.with_catalog_mut(|catalog| {
-            let entry = catalog.table_by_name(&tidb_hack::go_to_lower(&database), &table_name)?;
+            let entry = catalog.table_by_name(&go_to_lower(database), table_name)?;
+            let row = |column: &tidb_model::ColumnInfo| crate::show::columns::show_columns_row(table_name, column, full, &ctx);
             if let crate::TableEntry::View(view) = entry {
                 // Go re-plans the body here (`tryFillViewColumnType`), so the
                 // types reported are the ones the base tables have now, and a
                 // body that no longer resolves fails the statement with its
                 // own error rather than with ErrViewInvalid.
                 let view = view.clone();
-                let columns = crate::view_column_list(&view.read(), &database, catalog, &ctx)?;
-                return Ok(columns
-                    .iter()
-                    .filter(|(candidate, _)| admits(candidate))
-                    .map(|(name, field_type)| crate::show::columns::view_column_description(name, field_type, full))
-                    .collect::<Vec<_>>());
+                let columns = crate::try_fill_view_column_type(&view.read(), database, catalog, &ctx)?;
+                return columns.iter().filter(|column| admits(column.name.original())).map(row).collect::<Result<Vec<_>, _>>();
             }
             let table = match entry {
                 crate::TableEntry::Kv(table) => table,
@@ -927,15 +821,12 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             };
             // `EXTENDED` adds the hidden columns MySQL keeps internally
             // (`tb.Cols()` rather than `tb.VisibleCols()`).
-            let listed = if extended {
-                table.columns().iter().enumerate().collect()
-            } else {
-                table.visible_columns()
-            };
-            listed
-                .into_iter()
-                .filter(|(_, candidate)| admits(candidate.read().name.original()))
-                .map(|(offset, candidate)| crate::show::columns::new_col_desc(candidate, offset, table, full, &ctx))
+            table
+                .columns()
+                .iter()
+                .map(|column| column.read())
+                .filter(|column| (extended || !column.hidden) && admits(column.name.original()))
+                .map(|column| row(&column))
                 .collect::<Result<Vec<_>, _>>()
         })?;
         Ok(rows)
@@ -962,113 +853,98 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         })
     }
 
-    /// The unfiltered rows of one SHOW PLACEMENT form.
-    /// Go `fetchShowPlacement` and its FOR DATABASE / TABLE / PARTITION and
-    /// LABELS forms (`executor/show_placement.go`).
-    fn placement_rows(
-        &mut self,
-        show: &tidb_planner_core_operator_logicalop::ShowContents,
-    ) -> Result<Vec<Vec<Datum>>, DriverError> {
-        match show.tp {
-            tidb_ast::ShowStmtType::Placement => self.all_placement_rows(),
-            tidb_ast::ShowStmtType::PlacementForDatabase => {
-                let database = &show.db_name;
-                self.require_visible_database(database)?;
-                self.with_catalog_mut(|catalog| {
-                    let Some(name) = catalog
-                        .database_names()
-                        .into_iter()
-                        .find(|name| name.go_lower_eq(database))
-                    else {
-                        return Err(DriverError::from(
-                            tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                                .gen_with_stack_by_args(&[(database.clone()).into()]),
-                        ));
-                    };
-                    Ok(database_rows(catalog, &mut ScheduleStates::new(), &name)?.into_iter().collect())
-                })
-            }
-            tidb_ast::ShowStmtType::PlacementForTable => {
-                let path = [show.db_name.clone(), show.table_name.clone().unwrap_or_default()];
-                let path = path.as_slice();
-                let (database, table_name) = self.placement_table_name(path)?;
-                self.with_catalog_mut(|catalog| {
-                    let (database, entry_name, entry) =
-                        placement_table(catalog, &database, &table_name)?;
-                    table_rows(catalog, &mut ScheduleStates::new(), &database, entry, &entry_name)
-                        .map(|(own, _)| own.into_iter().collect())
-                })
-            }
-            tidb_ast::ShowStmtType::PlacementForPartition => {
-                let table = [show.db_name.clone(), show.table_name.clone().unwrap_or_default()];
-                let table = table.as_slice();
-                let partition = &show.partition;
-                let (database, table_name) = self.placement_table_name(table)?;
-                self.with_catalog_mut(|catalog| {
-                    let (database, entry_name, entry) =
-                        placement_table(catalog, &database, &table_name)?;
-                    let unknown = || {
-                        DriverError::from(
-                            tidb_table::table_errors::ERR_UNKNOWN_PARTITION
-                                .gen_with_stack_by_args(&[
-                                    partition.clone().into(),
-                                    entry_name.clone().into(),
-                                ]),
-                        )
-                    };
-                    let crate::TableEntry::Kv(table) = entry else {
-                        return Err(unknown());
-                    };
-                    let Some(pi) = table.read_meta().get_partition_info() else {
-                        return Err(unknown());
-                    };
-                    let definitions = pi.read().definitions.snapshot();
-                    let Some(definition) = definitions
-                        .iter()
-                        .find(|definition| definition.name.original().go_lower_eq(partition))
-                    else {
-                        return Err(unknown());
-                    };
-                    let table_placement = crate::show_regions::get_policy_placement(catalog, table.placement_policy().as_ref())?;
-                    let policy = definition
-                        .placement_policy_ref
-                        .as_ref()
-                        .map(|reference| reference.read().clone());
-                    let placement = crate::show_regions::get_policy_placement(catalog, policy.as_ref())?
-                        .or(table_placement);
-                    let Some(placement) = placement else {
-                        return Ok(Vec::new());
-                    };
-                    Ok(vec![row(
-                        format!(
-                            "TABLE {database}.{entry_name} PARTITION {}",
-                            definition.name
-                        ),
-                        &placement,
-                        fetch_schedule_state(&mut ScheduleStates::new(), definition.id)?,
-                    )])
-                })
-            }
-            // Go `fetchShowPlacementLabels`, whose restricted SQL fails with
-            // the store-status retriever's plain error.
-            tidb_ast::ShowStmtType::PlacementLabels => {
-                let store = self.region_store();
-                crate::memtable_retrievers::fetch_show_placement_labels(store.as_ref()).map_err(
-                    |message| DriverError::Mysql(crate::MysqlError::unknown(message)),
+    /// Go `ShowExec.fetchShowPlacementForDB`.
+    fn fetch_show_placement_for_db(&mut self, database: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
+        self.require_visible_database(database)?;
+        self.with_catalog_mut(|catalog| {
+            let Some(name) = catalog
+                .database_names()
+                .into_iter()
+                .find(|name| name.go_lower_eq(database))
+            else {
+                return Err(DriverError::from(
+                    tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
+                        .gen_with_stack_by_args(&[database.into()]),
+                ));
+            };
+            Ok(database_rows(catalog, &mut ScheduleStates::new(), &name)?.into_iter().collect())
+        })
+    }
+
+    /// Go `ShowExec.fetchShowPlacementForTable`.
+    fn fetch_show_placement_for_table(&mut self, contents: &ShowContents) -> Result<Vec<Vec<Datum>>, DriverError> {
+        let (database, table_name) = (&contents.db_name, contents.table_name.as_deref().unwrap_or_default());
+        self.with_catalog_mut(|catalog| {
+            let (database, entry_name, entry) =
+                placement_table(catalog, database, table_name)?;
+            table_rows(catalog, &mut ScheduleStates::new(), &database, entry, &entry_name)
+                .map(|(own, _)| own.into_iter().collect())
+        })
+    }
+
+    /// Go `ShowExec.fetchShowPlacementForPartition`.
+    fn fetch_show_placement_for_partition(&mut self, contents: &ShowContents) -> Result<Vec<Vec<Datum>>, DriverError> {
+        let (database, table_name) = (&contents.db_name, contents.table_name.as_deref().unwrap_or_default());
+        let partition = &contents.partition;
+        self.with_catalog_mut(|catalog| {
+            let (database, entry_name, entry) =
+                placement_table(catalog, database, table_name)?;
+            let unknown = || {
+                DriverError::from(
+                    tidb_table::table_errors::ERR_UNKNOWN_PARTITION
+                        .gen_with_stack_by_args(&[
+                            partition.clone().into(),
+                            entry_name.clone().into(),
+                        ]),
                 )
-            }
-            tp => unreachable!("placement_rows called for {tp:?}"),
-        }
+            };
+            let crate::TableEntry::Kv(table) = entry else {
+                return Err(unknown());
+            };
+            let Some(pi) = table.read_meta().get_partition_info() else {
+                return Err(unknown());
+            };
+            let definitions = pi.read().definitions.snapshot();
+            let Some(definition) = definitions
+                .iter()
+                .find(|definition| definition.name.original().go_lower_eq(partition))
+            else {
+                return Err(unknown());
+            };
+            let table_placement = crate::show_regions::get_policy_placement(catalog, table.placement_policy().as_ref())?;
+            let policy = definition
+                .placement_policy_ref
+                .as_ref()
+                .map(|reference| reference.read().clone());
+            let placement = crate::show_regions::get_policy_placement(catalog, policy.as_ref())?
+                .or(table_placement);
+            let Some(placement) = placement else {
+                return Ok(Vec::new());
+            };
+            Ok(vec![row(
+                format!(
+                    "TABLE {database}.{entry_name} PARTITION {}",
+                    definition.name
+                ),
+                &placement,
+                fetch_schedule_state(&mut ScheduleStates::new(), definition.id)?,
+            )])
+        })
     }
 
     /// Go `ShowExec.fetchShowMaskingPolicies`: the table's policies by
     /// column, then by name, to a user with any of INSERT, SELECT, UPDATE
     /// or REFERENCES on it.
-    fn show_masking_policies_rows(&mut self, database: &str, table_name: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
+    fn fetch_show_masking_policies(&mut self, database: &str, table_name: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
         let (table_id, stored_name) = {
             let catalog = self.lock_catalog()?;
-            let table = catalog.base_table_by_name(database, table_name)?;
-            (table.table_id(), table.name().to_owned())
+            let table = catalog.table_by_name(database, table_name)?;
+            // A view or a sequence has no policies.
+            let table_id = match table {
+                crate::TableEntry::Kv(table) => Some(table.table_id()),
+                _ => None,
+            };
+            (table_id, table.stored_name())
         };
         if let Some((_, user, host)) = self.privilege_context() {
             let privileges = tidb_mysql::InsertPriv.0
@@ -1088,7 +964,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             .lock_catalog()?
             .all_masking_policies(&tidb_gocontext::Context::background())
             .map_err(DriverError::Mysql)?;
-        policies.retain(|policy| policy.table_id == table_id);
+        policies.retain(|policy| Some(policy.table_id) == table_id);
         policies.sort_by(|a, b| {
             a.column_name
                 .lowercase()
@@ -1110,18 +986,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             .collect())
     }
 
-    /// The `(schema, table)` a placement SHOW names, the schema defaulting
-    /// to the current database.
-    fn placement_table_name(&self, path: &[String]) -> Result<(String, String), DriverError> {
-        match path {
-            [table] => Ok((self.require_current_database()?.to_owned(), table.clone())),
-            [database, table] => Ok((database.clone(), table.clone())),
-            _ => Err(DriverError::unsupported("empty table name")),
-        }
-    }
-
     /// Go `fetchShowPlacement`: policies, then databases, then tables.
-    fn all_placement_rows(&mut self) -> Result<Vec<Vec<Datum>>, DriverError> {
+    fn fetch_show_placement(&mut self) -> Result<Vec<Vec<Datum>>, DriverError> {
         struct TableSet {
             database: String,
             name: String,
@@ -1204,21 +1070,11 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         Ok(rows)
     }
 
-    /// The rows of `SHOW [FULL] PROCESSLIST`.
-    ///
-    /// With a server front end this is the whole live connection list. A
-    /// session with NO front end (in-process tests, the embedded driver) has
-    /// no peers to report, so it lists exactly one row: itself, with the
-    /// values it honestly knows -- its own connection id (0 when the front
-    /// end never assigned one), no client host, its current schema, and the
-    /// statement it is running, which is this SHOW.
-    ///
-    /// Filtered by the `PROCESS` privilege the same way Go's
-    /// `setDataForProcessList` / `fetchShowProcessList` both filter: a
-    /// session without it sees only its own connections.
-    /// Go `ShowExec.fetchShowProcessList`: one row per connection the
-    /// session may see (`FULL` keeps the statement text whole).
-    fn process_list_rows(&self, full: bool) -> Vec<Vec<Datum>> {
+    /// Go `ShowExec.fetchShowProcessList`: one row per connection the session
+    /// may see (`FULL` keeps the statement text whole); without the `PROCESS`
+    /// privilege that is its own user's. A session with no server lists itself
+    /// alone.
+    fn fetch_show_process_list(&self, full: bool) -> Vec<Vec<Datum>> {
         let rows = self.viewer_state().visible_process_rows(full);
         let nullable_text = |value: String| {
             if value.is_empty() {
@@ -1257,7 +1113,6 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             .collect()
     }
 
-    /// Go `fetchShowBind`, session scope.
     /// Go `ShowExec.fetchShowBindingCacheStatus`: the cache count is the
     /// enabled/`using` bindings the handle holds, the table count is
     /// `count(*)` over the same statuses, and the usage is the sum of
@@ -1267,7 +1122,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// construction; on real TiDB they differ only while the cache lags a
     /// peer's write. Captured: a fresh store answers
     /// `0|0|0 Bytes|64 MB`, one binding `1|1|156 Bytes|64 MB`.
-    fn binding_cache_status_rows(&mut self) -> Result<Vec<Vec<Datum>>, DriverError> {
+    fn fetch_show_binding_cache_status(&mut self) -> Result<Vec<Vec<Datum>>, DriverError> {
         use tidb_bindinfo::binding::STATUS_USING;
         let loaded = self.load_global_bindings()?;
         let all = loaded.all_sorted();
@@ -1302,7 +1157,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
 
     /// Go `ShowExec.fetchShowBind`: the GLOBAL or SESSION bindings, one row
     /// each, their times as the `TIMESTAMP(6)` values `mysql.bind_info` keeps.
-    fn show_bindings_rows(&mut self, global_scope: bool) -> Result<Vec<Vec<Datum>>, DriverError> {
+    fn fetch_show_bind(&mut self, global_scope: bool) -> Result<Vec<Vec<Datum>>, DriverError> {
         // Each time keeps its own precision: `mysql.bind_info`'s
         // `TIMESTAMP(6)` for a global binding, Go `CreateSessionBinding`'s
         // fsp 3 for a session one.
@@ -1348,6 +1203,30 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             .collect();
         Ok(rows)
     }
+}
+
+fn create_view_row(view: &tidb_model::TableInfo, sql_mode: tidb_mysql::SqlMode) -> Vec<Datum> {
+    let text = crate::show::create::construct_result_of_show_create_view(view, sql_mode.has_ansi_quotes_mode());
+    vec![
+        Datum::new_string_datum(view.name.original()),
+        Datum::new_string_datum(text),
+        Datum::new_string_datum(view.charset.as_str()),
+        Datum::new_string_datum(view.collate.as_str()),
+    ]
+}
+
+fn create_sequence_row(sequence: &tidb_table::sequence::SequenceDef, sql_mode: tidb_mysql::SqlMode) -> Vec<Datum> {
+    vec![
+        Datum::new_string_datum(sequence.name.as_str()),
+        Datum::new_string_datum(crate::show_create_sequence(sequence, sql_mode)),
+    ]
+}
+
+/// The error for an object that is not of the kind asked for.
+pub(crate) fn wrong_object(schema: &str, name: &str, wanted: &str) -> DriverError {
+    DriverError::from(
+        tidb_exeerrors::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[schema.into(), name.into(), wanted.into()]),
+    )
 }
 
 /// The `ShowBaseExtractor` `buildShow` installed on a planned SHOW.

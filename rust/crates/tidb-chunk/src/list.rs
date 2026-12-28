@@ -154,6 +154,12 @@ impl List {
         self.chunks[chk_id].num_rows()
     }
 
+    /// The list's chunks, which a [`RowPtr`] into the list addresses.
+    #[must_use]
+    pub fn chunks(&self) -> &[Chunk] {
+        &self.chunks
+    }
+
     /// Go `GetChunk`.
     #[must_use]
     pub fn get_chunk(&self, chk_idx: usize) -> &Chunk {

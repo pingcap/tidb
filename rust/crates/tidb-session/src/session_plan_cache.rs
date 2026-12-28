@@ -97,7 +97,7 @@ impl Session {
         );
     }
 
-    pub(crate) fn flush_session_plan_cache(
+    pub(crate) fn execute_admin_flush_plan_cache(
         &mut self,
         scope: AdminPlanCacheScope,
     ) -> Result<(), DriverError> {

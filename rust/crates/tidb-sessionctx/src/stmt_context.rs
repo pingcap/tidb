@@ -19,7 +19,7 @@ use tidb_stmtctx::ProcessPlanInfo;
 use tidb_kv::keys_read::KeysReadBudget;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use tidb_goruntime::sync::Mutex;
 
@@ -929,21 +929,6 @@ struct StmtCells {
     mem_table_retrieval: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     /// The rows the session fetched for this statement's `PhysicalShow`s.
     show_retrieval: crate::show_retrieval::ShowRetrieval,
-    /// Warnings raised while a coprocessor-equivalent evaluation ran
-    /// ([`StmtContext::enter_cop_eval`]).
-    ///
-    /// Go's pushed-down predicates evaluate inside TiKV, whose response
-    /// reports each DISTINCT warning once (`EvalWarnings::append_warning`
-    /// keeps the first of every equal `(code, message)` pair), and
-    /// `SelectResult` appends those to the session per response. This tier's
-    /// equivalent boundary is a scan source applying its accepted filter, so
-    /// the same reporting contract lives here: while the cop depth is open,
-    /// warnings accumulate deduplicated in this buffer instead of the row
-    /// buffer, and [`StmtContext::take_warnings`] appends them once.
-    cop_batch_warnings: SharedList<SqlWarn>,
-    /// How many coprocessor-equivalent evaluations are open on this thread.
-    /// An atomic so parallel agg workers sharing the context stay `Sync`.
-    cop_eval_depth: AtomicU32,
     /// Go `StatementContext.indexForce` (`stmtctx.go:1010`): a USE/FORCE
     /// INDEX hint matched a path somewhere in the statement, so
     /// `getTableScanPenalty` surcharges EVERY risky full table scan, hinted
@@ -1046,8 +1031,6 @@ impl StmtCells {
             scalar_subqueries: Default::default(),
             mem_table_retrieval: Default::default(),
             show_retrieval: Default::default(),
-            cop_batch_warnings: Default::default(),
-            cop_eval_depth: AtomicU32::new(0),
             index_force: Default::default(),
             entered_optimistic_txn: Default::default(),
             rand_seeded: Default::default(),
@@ -1089,8 +1072,6 @@ impl StmtCells {
             let _ = lock.take();
         });
         reset_in(&mut self.show_retrieval, |s| s.clear());
-        self.cop_batch_warnings.clear();
-        reset_in(&mut self.cop_eval_depth, |d| *d.get_mut() = 0);
         self.index_force.store(false, std::sync::atomic::Ordering::Relaxed);
         *self.entered_optimistic_txn.get_mut() = false;
         reset_in(&mut self.rand_seeded, |m| {
@@ -1313,6 +1294,9 @@ impl StatementRunaway {
 pub struct StmtCtxShared {
     /// Go `StmtCtx.IgnoreCalcFoundRows`.
     ignore_calc_found_rows: AtomicBool,
+    /// Go `StmtCtx.ForShareLockEnabledByNoop`: the statement's `FOR SHARE`
+    /// was accepted as a noop, so the statement locks nothing.
+    for_share_lock_enabled_by_noop: AtomicBool,
     /// Go `StmtCtx.DisableSkipScan`: a `NO_SKIP_SCAN()` hint keeps the
     /// statement's stream aggregates from asking for a skip scan.
     disable_skip_scan: AtomicBool,
@@ -1391,6 +1375,17 @@ impl StmtCtxShared {
     /// Go `StmtCtx.IgnoreCalcFoundRows = value`.
     pub fn set_ignore_calc_found_rows(&self, value: bool) {
         self.ignore_calc_found_rows.store(value, Ordering::Release);
+    }
+
+    /// Go `StmtCtx.ForShareLockEnabledByNoop`.
+    #[must_use]
+    pub fn for_share_lock_enabled_by_noop(&self) -> bool {
+        self.for_share_lock_enabled_by_noop.load(Ordering::Acquire)
+    }
+
+    /// Go `StmtCtx.ForShareLockEnabledByNoop = true`.
+    pub fn set_for_share_lock_enabled_by_noop(&self) {
+        self.for_share_lock_enabled_by_noop.store(true, Ordering::Release);
     }
 
     /// Go `StmtCtx.DisableSkipScan`.
@@ -1479,6 +1474,7 @@ impl StmtCtxShared {
     pub fn reset_in_place(&mut self) {
         let Self {
             ignore_calc_found_rows,
+            for_share_lock_enabled_by_noop,
             disable_skip_scan,
             found_rows,
             read_from_table_cache,
@@ -1500,6 +1496,7 @@ impl StmtCtxShared {
         *redact_diagnostics.get_mut() = false;
         txn_redact_diagnostics.take();
         *ignore_calc_found_rows.get_mut() = false;
+        *for_share_lock_enabled_by_noop.get_mut() = false;
         *disable_skip_scan.get_mut() = false;
         *found_rows.get_mut() = 0;
         *read_from_table_cache.get_mut() = false;
@@ -1533,8 +1530,6 @@ pub struct StmtContextSessionState {
     pub kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
     /// Current domain/server-info identity used when building MPP executors.
     pub mpp_server_id: u64,
-    /// Whether TiFlash errors may fall back to TiKV, disabling MPP recovery.
-    pub allow_tiflash_fallback: bool,
     /// Go `StmtCtx.RunawayChecker`, derived once the statement is planned.
     pub runaway: Arc<StatementRunaway>,
     /// The current transaction's (or, in autocommit, current statement's)
@@ -1549,23 +1544,8 @@ pub struct StmtContextSessionState {
     pub txn_store: Option<Arc<dyn tidb_kv::storage::TableStorage>>,
     /// Current catalog sequence snapshot; `None` reaches no sequence.
     pub sequences: Option<Arc<dyn SequenceSchema>>,
-    /// Go `SessionVars.SelectLimit`, used to suppress the fast point-plan path.
-    pub select_limit: u64,
-    /// The session's dynamic-privilege answer (Go's `PrivilegeChecker`
-    /// property); `None` is an unrestricted session.
-    pub dynamic_privilege: Option<DynamicPrivilegeCheck>,
-    /// Go `privilege.HasExplicitReplicaWriterAdmin` (`None` asked) and
-    /// `privilege.CanWriteReadOnlySchema` (`Some(database)`) for this
-    /// session (bf712cf67f6); `None` answers false to both.
-    pub schema_read_only_write: Option<SchemaReadOnlyWriteCheck>,
-    /// Go `RequestVerificationWithUser`, which the planner asks for a
-    /// `SQL SECURITY DEFINER` view's definer; `None` is a session that
-    /// enforces no privileges.
-    pub view_definer_privilege: Option<ViewDefinerPrivilegeCheck>,
-    /// Go `RequestVerification(activeRoles, ...)`, which the planner asks for
-    /// the session's own account while it expands a view under EXPLAIN;
-    /// `None` is a session that enforces no privileges.
-    pub session_privilege: Option<SessionPrivilegeCheck>,
+    /// The session's privilege answers.
+    pub privilege_checks: Arc<StatementPrivilegeChecks>,
     /// Go `SessionVars.GetRelatedTableForMDL()` as the planner fills it for
     /// this statement (`tryLockMDLAndUpdateSchemaIfNecessary`); `None` when the
     /// statement locks nothing (no metadata-lock gate, or Go's autocommit
@@ -1653,18 +1633,13 @@ impl Default for StmtContextSessionState {
             handles: Arc::default(),
             kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle::default(),
             mpp_server_id: 0,
-            allow_tiflash_fallback: false,
             runaway: Arc::default(),
             staged_writes: Arc::default(),
             txn_temporary_tables: Arc::default(),
             txn_cached_tables: Arc::default(),
             txn_store: None,
             sequences: None,
-            select_limit: u64::MAX,
-            dynamic_privilege: None,
-            schema_read_only_write: None,
-            view_definer_privilege: None,
-            session_privilege: None,
+            privilege_checks: StatementPrivilegeChecks::none(),
             mdl_related_table: None,
             statement_handles: None,
             locked_tables: None,
@@ -1742,12 +1717,6 @@ pub struct StmtSessionHandles {
     pub retry_info: Arc<tidb_hack::go_plain::GoPlain<RetryInfo>>,
     /// Go `TxnCtx.shardRand`'s shard generator for `SHARD_ROW_ID_BITS` row IDs.
     pub row_id_shards: Arc<tidb_hack::go_plain::GoPlain<RowIdShardGenerator>>,
-    /// Whether planning this statement built an Apply -- Go
-    /// `isPhysicalPlanCacheable`'s `*physicalop.PhysicalApply` arm, which
-    /// refuses to cache any plan containing one. A channel because the
-    /// prepared-statement layer that reads it is outside the driver that
-    /// knows.
-    pub planned_apply: Arc<std::sync::atomic::AtomicBool>,
     /// Go `SessionVars.RewritePhaseInfo` / `DurationOptimizer`: the
     /// session's planning-phase clocks, which this statement's planner sets.
     pub phase_durations: tidb_variable::phase_durations::SessionPhaseDurations,
@@ -1804,7 +1773,6 @@ impl Default for StmtSessionHandles {
             last_insert_id: Arc::default(),
             retry_info: Arc::default(),
             row_id_shards: Arc::default(),
-            planned_apply: Arc::default(),
             phase_durations: Default::default(),
             kv_vars: Default::default(),
             sql_cpu_usages: None,
@@ -1825,8 +1793,41 @@ impl Default for StmtSessionHandles {
 /// an extension function asks it while building and evaluating.
 pub type DynamicPrivilegeCheck = Arc<dyn Fn(&str, bool) -> bool + Send + Sync>;
 
-/// See [`StmtContextSessionState::schema_read_only_write`].
+/// See [`StatementPrivilegeChecks::schema_read_only_write`].
 pub type SchemaReadOnlyWriteCheck = Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
+
+/// What Go's planner and expressions ask the session's privilege manager.
+/// The session builds it once per account, role set and registry; its
+/// statements share it. `None` is a session that enforces no privileges
+/// (Go's nil manager).
+#[derive(Clone, Default)]
+pub struct StatementPrivilegeChecks {
+    /// Go `privilege.HasExplicitReplicaWriterAdmin` (`None` asked) and
+    /// `privilege.CanWriteReadOnlySchema` (`Some(database)`) for this
+    /// session (bf712cf67f6); `None` answers false to both.
+    pub schema_read_only_write: Option<SchemaReadOnlyWriteCheck>,
+    /// Go `PrivilegeChecker.RequestDynamicVerification` for checks Go makes
+    /// while building and evaluating an extension function.
+    pub dynamic: Option<DynamicPrivilegeCheck>,
+    /// Go `RequestVerificationWithUser`, which the planner asks for a
+    /// `SQL SECURITY DEFINER` view's definer -- matched against the stored
+    /// accounts by host pattern, with its default roles.
+    pub view_definer: Option<ViewDefinerPrivilegeCheck>,
+    /// Go `RequestVerification(activeRoles, ...)`, which the planner asks for
+    /// the session's own account while it expands a view under EXPLAIN.
+    pub session: Option<SessionPrivilegeCheck>,
+}
+
+impl StatementPrivilegeChecks {
+    /// No checks, one handle per thread.
+    #[must_use]
+    pub fn none() -> Arc<Self> {
+        thread_local! {
+            static NONE: Arc<StatementPrivilegeChecks> = Arc::default();
+        }
+        NONE.try_with(Arc::clone).unwrap_or_default()
+    }
+}
 
 /// See [`StmtSessionHandles::schema_read_only_activation`].
 pub type SchemaReadOnlyActivation =
@@ -2094,12 +2095,13 @@ impl tidb_sessionexpr::PropSessionContext for StmtContext {
     }
 
     fn get_privilege_manager(&self) -> Option<Arc<dyn tidb_sessionexpr::PrivilegeManager>> {
-        if self.session_privilege.is_none() && self.dynamic_privilege.is_none() {
+        let checks = &self.privilege_checks;
+        if checks.session.is_none() && checks.dynamic.is_none() {
             return None;
         }
         Some(Arc::new(SessionPrivilegeChecker {
-            session: self.session_privilege.clone(),
-            dynamic: self.dynamic_privilege.clone(),
+            session: checks.session.clone(),
+            dynamic: checks.dynamic.clone(),
         }))
     }
 
@@ -2295,275 +2297,291 @@ impl SessionTableLocks {
 #[doc(hidden)]
 #[derive(Clone, Default)]
 pub struct StmtVars {
-    sysdate_is_now: bool,
-    coprocessor_read_policy: tidb_distsql::remote_scan::CoprocessorReadPolicy,
+    pub sysdate_is_now: bool,
+    pub coprocessor_read_policy: tidb_distsql::remote_scan::CoprocessorReadPolicy,
     /// Go `SessionVars.DistSQLScanConcurrency()`: the session's
     /// `tidb_distsql_scan_concurrency`, which `SetFromSessionVars` copies to
     /// every coprocessor request as its concurrency and upper bound.
-    dist_sql_scan_concurrency: u64,
+    pub dist_sql_scan_concurrency: u64,
     /// Go `SessionVars.EnabledRateLimitAction` (`tidb_enable_rate_limit_action`),
     /// which `distsql.Select` passes the coprocessor client.
-    enabled_rate_limit_action: bool,
+    pub enabled_rate_limit_action: bool,
     /// Go `SessionVars.StoreBatchSize`: the session's `tidb_store_batch_size`,
     /// which `SetFromSessionVars` copies to every coprocessor request.
-    store_batch_size: u64,
-    allow_auto_random_explicit_insert: bool,
-    shard_allocate_step: u64,
-    auto_increment_in_generated: bool,
+    pub store_batch_size: u64,
+    pub allow_auto_random_explicit_insert: bool,
+    pub shard_allocate_step: u64,
+    pub auto_increment_in_generated: bool,
     /// Go `SessionVars.TMPTableSize` (`@@tidb_tmp_table_max_size`).
-    tmp_table_max_size: i64,
+    pub tmp_table_max_size: i64,
     /// Go `SessionVars.OptimizerEnableNewOnlyFullGroupByCheck`
     /// (`@@tidb_enable_new_only_full_group_by_check`, default OFF): the
     /// functional-dependency `ONLY_FULL_GROUP_BY` checker, gating the checks
     /// Go runs only under it.
-    new_only_full_group_by_check: bool,
+    pub new_only_full_group_by_check: bool,
     /// Go `SessionVars.RemoveOrderbyInSubquery`
     /// (`@@tidb_remove_orderby_in_subquery`, default ON): a derived table's
     /// `ORDER BY` is dropped unless the query is top level or has a `LIMIT`.
-    remove_orderby_in_subquery: bool,
+    pub remove_orderby_in_subquery: bool,
     /// Go `SessionVars`'s `default_week_format` and `div_precision_increment`,
     /// which `EvalContext::GetDefaultWeekFormatMode` and
     /// `GetDivPrecisionIncrement` hand to `WEEK()` and to the `/` operator's
     /// result scale. The defaults here are the registry's own (`0` and `4`),
     /// so a context with no session behind it behaves like a stock one.
-    default_week_format: i64,
-    div_precision_increment: u32,
-    windowing_use_high_precision: bool,
-    enable_pipelined_window_exec: bool,
+    pub default_week_format: i64,
+    pub div_precision_increment: u32,
+    pub windowing_use_high_precision: bool,
+    pub enable_pipelined_window_exec: bool,
     /// Go `SessionVars.HashExchangeWithNewCollation`
     /// (`@@tidb_hash_exchange_with_new_collation`).
-    hash_exchange_with_new_collation: bool,
+    pub hash_exchange_with_new_collation: bool,
     /// The compression an enforced MPP exchange takes (Go
     /// `ChooseMppExchangeCompressionMode` under `ChooseMppVersion() >= V1`).
-    mpp_exchange_compression_mode: tidb_vardef::modes::ExchangeCompressionMode,
+    pub mpp_exchange_compression_mode: tidb_vardef::modes::ExchangeCompressionMode,
     /// Go `SessionVars.ChooseMppVersion()`: `mpp_version`, the newest when
     /// unspecified.
-    mpp_version: tidb_kv::MppVersion,
+    pub mpp_version: tidb_kv::MppVersion,
     /// Go `SessionVars.TiFlashFastScan` (`tiflash_fastscan`).
-    tiflash_fast_scan: bool,
+    pub tiflash_fast_scan: bool,
     /// Go `SessionVars.EnableAdaptiveLimitScan` (`@@tidb_enable_adaptive_limit_scan`).
-    enable_adaptive_limit_scan: bool,
+    pub enable_adaptive_limit_scan: bool,
     /// Go `SessionVars.CTEMaxRecursionDepth` (`@@cte_max_recursion_depth`,
     /// default `1000`): how many rounds a `WITH RECURSIVE` fixpoint may run
     /// before `ErrCTEMaxRecursionDepth`. Go's variable is signed and a
     /// non-positive value simply means "no round may run", which is what
     /// clamping to `0` here expresses.
-    cte_max_recursion_depth: u64,
+    pub cte_max_recursion_depth: u64,
     /// Go `SessionVars.TiDBOptJoinReorderThreshold`
     /// (`@@tidb_opt_join_reorder_threshold`, default `0`): the largest join
     /// group the DP join-reorder solver is allowed to enumerate. At the
     /// default no group qualifies for DP, so a stock session uses greedy
     /// reorder in the shared logical planner.
-    join_reorder_threshold: i32,
+    pub join_reorder_threshold: i32,
     /// Go `SessionVars.AllowAggPushDown`
     /// (`@@tidb_opt_agg_push_down`, default `OFF`): gates the
     /// aggregation-push-down rule's join and union arms.
-    allow_agg_push_down: bool,
+    pub allow_agg_push_down: bool,
     /// Go `SessionVars.Enable3StageDistinctAgg`.
-    enable_3_stage_distinct_agg: bool,
+    pub enable_3_stage_distinct_agg: bool,
     /// Go `SessionVars.Enable3StageMultiDistinctAgg`.
-    enable_3_stage_multi_distinct_agg: bool,
+    pub enable_3_stage_multi_distinct_agg: bool,
     /// Go `SessionVars.TiFlashPreAggMode`.
-    tiflash_pre_agg_mode: std::borrow::Cow<'static, str>,
+    pub tiflash_pre_agg_mode: std::borrow::Cow<'static, str>,
     /// Go `SessionVars.IsPartialOrderedIndexForTopNEnabled`, resolved from
     /// `tidb_opt_partial_ordered_index_for_topn = COST` at statement start.
-    partial_ordered_index_for_topn: bool,
+    pub partial_ordered_index_for_topn: bool,
     /// Go `SessionVars.TiDBOptEnableAdvancedJoinReorder`
     /// (`@@tidb_opt_enable_advanced_join_reorder`, default `ON`): whether
     /// join reorder uses the advanced framework. Its greedy solver compares
     /// the two cheapest starting leaves; the legacy framework uses only one.
-    advanced_join_reorder: bool,
+    pub advanced_join_reorder: bool,
     /// Go `SessionVars.EnableAdvancedJoinHint`.
-    advanced_join_hint: bool,
+    pub advanced_join_hint: bool,
     /// Go `SessionVars.OptOrderingIdxSelRatio`
     /// (`@@tidb_opt_ordering_index_selectivity_ratio`, default `0.01`): the
     /// fraction of an order-preserving access range expected to be scanned
     /// before the first LIMIT row is found.
-    ordering_index_selectivity_ratio: f64,
+    pub ordering_index_selectivity_ratio: f64,
     /// Go `SessionVars.IndexJoinMaxScanRowsRatio`
     /// (`@@tidb_opt_index_join_max_scan_rows_ratio`, default 0: off).
-    index_join_max_scan_rows_ratio: f64,
+    pub index_join_max_scan_rows_ratio: f64,
     /// Go `SessionVars.OptOrderingIdxSelThresh`: when a datasource has any
     /// sufficiently selective access path, index scans keep their original
     /// row estimate instead of applying `ExpectedCnt`.
-    ordering_index_selectivity_threshold: f64,
+    pub ordering_index_selectivity_threshold: f64,
     /// Go `SessionVars.AllowProjectionPushDown`
     /// (`@@tidb_opt_projection_push_down`, default `ON`).
-    allow_projection_push_down: bool,
+    pub allow_projection_push_down: bool,
     /// Go `SessionVars.AllowDistinctAggPushDown`
     /// (`@@tidb_opt_distinct_agg_push_down`, default `OFF`).
-    allow_distinct_agg_push_down: bool,
+    pub allow_distinct_agg_push_down: bool,
     /// Go `SessionVars.EnableCascadesPlanner`
     /// (`@@tidb_enable_cascades_planner`, default `OFF`).
-    enable_cascades_planner: bool,
+    pub enable_cascades_planner: bool,
     /// Go master `SessionVars.EnableFullOuterJoin`
     /// (`@@tidb_enable_full_outer_join`, default `OFF`).
-    enable_full_outer_join: bool,
+    pub enable_full_outer_join: bool,
     /// Go `SessionVars.EnableINLJoinInnerMultiPattern`
     /// (`@@tidb_enable_inl_join_inner_multi_pattern`, default `ON`).
-    enable_inl_join_inner_multi_pattern: bool,
+    pub enable_inl_join_inner_multi_pattern: bool,
     /// Go `!SessionVars.DisableHashJoin` (`@@tidb_opt_enable_hash_join`,
     /// default `ON`).
-    enable_hash_join: bool,
+    pub enable_hash_join: bool,
     /// Go `SessionVars.OptimizerEnableNAAJ`
     /// (`@@tidb_enable_null_aware_anti_join`, default `ON`).
-    enable_null_aware_anti_join: bool,
+    pub enable_null_aware_anti_join: bool,
     /// Go `SessionVars.LimitPushDownThreshold`
     /// (`@@tidb_opt_limit_push_down_threshold`, default `5000`).
-    limit_push_down_threshold: u64,
+    pub limit_push_down_threshold: u64,
     /// The statement snapshot of Go `SessionVars.OptimizerFixControl`.
     ///
     /// Keeping the parsed map on the context makes planner decisions consume
     /// the same value that the session writer validated, including a
     /// statement-local `SET_VAR(tidb_opt_fix_control=...)` overlay.
-    optimizer_fix_control: tidb_fixcontrol::OptimizerFixControl,
+    pub optimizer_fix_control: tidb_fixcontrol::OptimizerFixControl,
     /// Go `SessionVars.TiDBOptJoinReorderThroughProj`
     /// (`@@tidb_opt_join_reorder_through_proj`, default `OFF`): whether
     /// `extractJoinGroup` may look THROUGH a `Projection` sitting on a join
     /// and take that join's own leaves into the group.
-    join_reorder_through_proj: bool,
+    pub join_reorder_through_proj: bool,
     /// Go `SessionVars.TiDBOptJoinReorderThroughSel`
     /// (`@@tidb_opt_join_reorder_through_sel`, default `OFF`): whether
     /// `extractJoinGroupImpl` may look THROUGH a `Selection` sitting on a
     /// join.
-    join_reorder_through_sel: bool,
+    pub join_reorder_through_sel: bool,
     /// Go `SessionVars.EnableOuterJoinReorder`
     /// (`@@tidb_enable_outer_join_reorder`, default `ON`): whether an outer
     /// join carrying equal conditions may join the reorder group at all.
-    outer_join_reorder: bool,
+    pub outer_join_reorder: bool,
     /// Go `SessionVars.AllowWriteRowID` (`tidb_opt_write_row_id`): whether an
     /// `INSERT`/`REPLACE`/`UPDATE` may name `_tidb_rowid` and write it.
-    allow_write_row_id: bool,
+    pub allow_write_row_id: bool,
     /// Go `SessionVars.PartitionPruneMode == Static`: see
     /// [`StmtContext::static_partition_prune`].
-    static_partition_prune: bool,
+    pub static_partition_prune: bool,
     /// Go `SessionVars.SkipMissingPartitionStats`
     /// (`tidb_skip_missing_partition_stats`).
-    skip_missing_partition_stats: bool,
+    pub skip_missing_partition_stats: bool,
     /// Go `SessionVars.NoopFuncsMode` (`tidb_enable_noop_functions`).
-    noop_funcs_mode: tidb_variable::set_hooks::NoopFuncsMode,
-    executor_chunk_sizes: ExecutorChunkSizes,
+    pub noop_funcs_mode: tidb_variable::set_hooks::NoopFuncsMode,
+    pub executor_chunk_sizes: ExecutorChunkSizes,
     /// Go `SessionVars.EnableVectorizedExpression`, captured for executor workers.
-    enable_vectorized_expression: bool,
+    pub enable_vectorized_expression: bool,
     /// The implicit escape byte `LIKE` receives when the syntax omitted an
     /// `ESCAPE` clause. Go derives this from both `sql_mode` and
     /// `tidb_enable_no_backslash_escapes_in_like` while building expressions.
-    like_default_escape: u8,
+    pub like_default_escape: u8,
     /// Raw `tidb_default_string_match_selectivity`. Zero enables Go's
     /// TopN-assisted string-match estimation; any non-zero value disables it
     /// and becomes the fallback estimate.
-    default_string_match_selectivity: f64,
+    pub default_string_match_selectivity: f64,
     /// Go `SessionVars.SelectivityFactor`, the fallback estimate for
     /// predicates that have no usable statistics.
-    selectivity_factor: f64,
+    pub selectivity_factor: f64,
     /// Go `SessionVars.EnablePseudoForOutdatedStats`: whether this statement
     /// may replace stale analyzed distributions with pseudo statistics.
-    enable_pseudo_for_outdated_stats: bool,
+    pub enable_pseudo_for_outdated_stats: bool,
     /// Go `SessionVars.OptIndexPruneThreshold`.
-    opt_index_prune_threshold: i32,
-    range_max_size: i64,
+    pub opt_index_prune_threshold: i32,
+    pub range_max_size: i64,
     /// Go `SessionVars.RangeMaxCount` (master #70768).
-    range_max_count: i64,
+    pub range_max_count: i64,
     /// Go `RangerContext.OptPrefixIndexSingleScan`.
-    opt_prefix_index_single_scan: bool,
+    pub opt_prefix_index_single_scan: bool,
     /// Go `SessionVars.preferRangeScan` (`tidb_opt_prefer_range_scan`).
-    prefer_range_scan: bool,
+    pub prefer_range_scan: bool,
     /// Go `SessionVars.OptimizerUseInvisibleIndexes`
     /// (`tidb_opt_use_invisible_indexes`).
-    optimizer_use_invisible_indexes: bool,
+    pub optimizer_use_invisible_indexes: bool,
     /// Go `SessionVars.AlwaysKeepJoinKey`.
-    always_keep_join_key: bool,
+    pub always_keep_join_key: bool,
     /// Go `SessionVars.EnableUnsafeSubstitute`.
-    enable_unsafe_substitute: bool,
+    pub enable_unsafe_substitute: bool,
     /// Go `SessionVars.EnableForceInlineCTE` (`tidb_opt_force_inline_cte`).
-    enable_force_inline_cte: bool,
+    pub enable_force_inline_cte: bool,
     /// Go `SessionVars.EnableSemiJoinRewrite`.
-    enable_semi_join_rewrite: bool,
-    enable_alternative_logical_plans: bool,
+    pub enable_semi_join_rewrite: bool,
+    pub enable_alternative_logical_plans: bool,
     /// Go `SessionVars.ExplainNonEvaledSubQuery`
     /// (`tidb_opt_enable_non_eval_scalar_subquery`).
-    explain_non_evaled_sub_query: bool,
+    pub explain_non_evaled_sub_query: bool,
     /// Go `SessionVars.EnableNoDecorrelateInSelect`.
-    enable_no_decorrelate_in_select: bool,
+    pub enable_no_decorrelate_in_select: bool,
     /// Go `SessionVars.EnableSkewDistinctAgg`.
-    enable_skew_distinct_agg: bool,
+    pub enable_skew_distinct_agg: bool,
     /// Go `SessionVars.IsPlanReplayerCaptureEnabled()`.
-    plan_replayer_capture_enabled: bool,
+    pub plan_replayer_capture_enabled: bool,
     /// The validated statement snapshot of `@@block_encryption_mode`.
-    block_encryption_mode: tidb_exprctx::BlockEncryptionMode,
+    pub block_encryption_mode: tidb_exprctx::BlockEncryptionMode,
     /// `@@max_allowed_packet`, which the result-sizing string builtins read.
-    max_allowed_packet: u64,
+    pub max_allowed_packet: u64,
     /// `@@group_concat_max_len`, the BYTE budget `GROUP_CONCAT` truncates its
     /// joined buffer to (Go `baseGroupConcat4String.maxLen`).
-    group_concat_max_len: u64,
+    pub group_concat_max_len: u64,
     /// Go `SessionVars.MetricSchemaStep` and `MetricSchemaRangeDuration`
     /// (`@@tidb_metric_query_step`, `@@tidb_metric_query_range_duration`),
     /// which a `metrics_schema` scan's PromQL and its retriever read.
-    metric_schema_step: i64,
-    metric_schema_range_duration: i64,
+    pub metric_schema_step: i64,
+    pub metric_schema_range_duration: i64,
     /// Go `SessionVars.MemoryDebugModeMinHeapInUse` and
     /// `MemoryDebugModeAlarmRatio`, which an `EXPLAIN ANALYZE` reads.
-    memory_debug_mode: (i64, i64),
+    pub memory_debug_mode: (i64, i64),
     /// `@@tidb_mem_quota_apply_cache`, captured once for this statement so
     /// every Apply operator uses the same session-visible cache budget.
-    apply_cache_capacity: i64,
-    enable_parallel_apply: bool,
-    allow_derive_topn: bool,
+    pub apply_cache_capacity: i64,
+    pub enable_parallel_apply: bool,
+    pub allow_derive_topn: bool,
     /// Go `SessionVars.EnableChunkRPC` (`tidb_enable_chunk_rpc`).
-    enable_chunk_rpc: bool,
+    pub enable_chunk_rpc: bool,
     /// Go `SessionVars.TiFlashFineGrainedShuffleBatchSize`.
-    tiflash_fine_grained_shuffle_batch_size: u64,
+    pub tiflash_fine_grained_shuffle_batch_size: u64,
     /// Go `SessionVars.EnableParallelHashaggSpill`.
-    enable_parallel_hashagg_spill: bool,
+    pub enable_parallel_hashagg_spill: bool,
     /// Go `SessionVars.TrackAggregateMemoryUsage`.
-    track_aggregate_memory_usage: bool,
+    pub track_aggregate_memory_usage: bool,
     /// Go `SessionVars.SlowQueryFile` (`tidb_slow_query_file`).
-    slow_query_file: Arc<str>,
+    pub slow_query_file: Arc<str>,
     /// Go `SessionVars.EnableStableResultMode`
     /// (`tidb_enable_ordered_result_mode`); see
     /// [`StmtContext::stable_result_mode`].
-    enable_stable_result_mode: bool,
-    /// `tidb_ignore_inlist_plan_digest`: selections and projections collapse
-    /// their IN lists in the normalized plan text (Go
-    /// `vardef.IgnoreInlistPlanDigest`).
-    ignore_inlist_plan_digest: bool,
+    pub enable_stable_result_mode: bool,
     /// Go master `EnableTiKVShortCircuitExpression` (bb80c86a127): the
     /// session's `tidb_enable_tikv_short_circuit_expression` at
     /// `ResetContextOfStmt`, pushed down as
     /// `FlagEnableTiKVShortCircuitExpression`.
-    enable_tikv_short_circuit_expression: bool,
+    pub enable_tikv_short_circuit_expression: bool,
     /// Go `table.getIncrementAndOffset`'s inputs: `@@auto_increment_increment`
     /// and `@@auto_increment_offset`, which put the allocated ids on an
     /// arithmetic progression. See [`StmtContext::auto_increment_step`].
-    auto_increment_step: (u64, u64),
+    pub auto_increment_step: (u64, u64),
     /// Go `SessionVars.ForeignKeyChecks` (`@@foreign_key_checks`, ON by
     /// default): whether referential integrity is enforced at all. A context
     /// with no session behind it enforces, as a stock session does.
-    foreign_key_checks: bool,
+    pub foreign_key_checks: bool,
     /// Go `SessionVars.LockUnchangedKeys` (`@@tidb_lock_unchanged_keys`):
     /// an unchanged row's unique keys are locked too.
-    lock_unchanged_keys: bool,
+    pub lock_unchanged_keys: bool,
     /// Go `SessionVars.ConstraintCheckInPlace` (`@@tidb_constraint_check_in_place`).
     /// `optimizeDupKeyCheckForNormalInsert` (`pkg/executor/insert.go:331-337`)
     /// combines this with the transaction mode to select lazy checking.
-    constraint_check_in_place: bool,
+    pub constraint_check_in_place: bool,
     /// Go `SessionVars.EnableMutationChecker` (`@@tidb_enable_mutation_checker`).
-    enable_mutation_checker: bool,
+    pub enable_mutation_checker: bool,
     /// Go `SessionVars.AllowRemoveAutoInc` (`@@tidb_allow_remove_auto_inc`,
     /// OFF by default), read by `ALTER TABLE ... MODIFY COLUMN`.
-    allow_remove_auto_inc: bool,
+    pub allow_remove_auto_inc: bool,
     /// Go `SessionVars.PlacementMode == PlacementModeIgnore`
     /// (`@@tidb_placement_mode = 'IGNORE'`): placement options and placement
     /// DDL are dropped with a note.
-    placement_mode_ignore: bool,
+    pub placement_mode_ignore: bool,
     /// Go `SessionVars.EnableMPPSharedCTEExecution`
     /// (`tidb_opt_enable_mpp_shared_cte_execution`).
-    enable_mpp_shared_cte_execution: bool,
+    pub enable_mpp_shared_cte_execution: bool,
+    /// The session inputs of Go's `handleFineGrainedShuffle`.
+    pub tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession,
+    /// Go `SessionVars.runtimeFilterTypes`, empty while
+    /// `runtimeFilterMode` is `OFF`.
+    pub runtime_filter_types: Vec<tidb_variable::session_vars::RuntimeFilterType>,
+    /// Go `SessionVars.CartesianJoinOrderThreshold`.
+    pub cartesian_join_order_threshold: f64,
+    /// Go `SessionVars.CDCWriteSource`, persisted in every user DDL job.
+    pub ddl_cdc_write_source: u64,
+    /// Go `SessionVars.DDLReorgPriority`, used by ADD CHECK validation reads.
+    pub ddl_reorg_priority: i64,
+    /// Go `TraceInfo.SessionAlias`, captured when the DDL job is submitted.
+    pub ddl_session_alias: String,
+    /// Go `SessionVars.StatsLoadSyncWait`, in milliseconds.
+    pub stats_load_sync_wait_ms: u64,
+    /// Go `SessionVars.SelectLimit`; `u64::MAX` is the unlimited sentinel. It
+    /// suppresses the fast point-plan path.
+    pub select_limit: u64,
+    /// Whether TiFlash errors may fall back to TiKV, disabling MPP recovery.
+    pub allow_tiflash_fallback: bool,
     /// The scanner's client and connection encodings (Go `GetParseParams`)
     /// for a re-parse of the CLIENT's statement text, which arrives in the
     /// client's character set. The default (utf8mb4) is right for text this
     /// tier wrote itself, which Go parses without the client's settings.
-    parser_config: tidb_parser::ParserConfig,
+    pub parser_config: tidb_parser::ParserConfig,
 }
 
 /// A session value a statement context holds while it is live: a default
@@ -2598,7 +2616,6 @@ pub struct StmtContextData {
     /// [`StmtContextSessionState::mpp_query_info`]; released in the pool.
     mpp_query_info: LentToStatement<tidb_kv::mpp_query::MppQueryInfo>,
     mpp_server_id: u64,
-    allow_tiflash_fallback: bool,
     /// Go `StatementContext.CtxID`, unique for each newly created statement.
     context_id: u64,
     /// Go's `StaticWarnHandler` entries: a LEVEL, a code and a message.
@@ -2704,26 +2721,8 @@ pub struct StmtContextData {
     tiflash_replica_read: tidb_tiflash::ReplicaRead,
     /// Go `StmtCtx.TiFlashEngineRemovedDueToStrictSQLMode`.
     tiflash_engine_removed_due_to_strict_sql_mode: bool,
-    /// Go `SessionVars.SelectLimit`; `u64::MAX` is the unlimited sentinel.
-    select_limit: u64,
-    /// The session's dynamic-privilege answer (Go's `PrivilegeChecker`
-    /// property); `None` is an unrestricted session.
-    dynamic_privilege: Option<DynamicPrivilegeCheck>,
-    /// Go `privilege.HasExplicitReplicaWriterAdmin` (`None` asked) and
-    /// `privilege.CanWriteReadOnlySchema` (`Some(database)`) for this
-    /// session (bf712cf67f6); `None` answers false to both.
-    schema_read_only_write: Option<SchemaReadOnlyWriteCheck>,
-    /// Go `sequenceOperator.checkReadOnly`'s refusal (bf712cf67f6): the
-    /// latest schema's read-only flag for a sequence's database, unless the
-    /// session may write it.
-    /// Go `RequestVerificationWithUser`, which the planner asks for a
-    /// `SQL SECURITY DEFINER` view's definer; `None` is a session that
-    /// enforces no privileges.
-    view_definer_privilege: Option<ViewDefinerPrivilegeCheck>,
-    /// Go `RequestVerification(activeRoles, ...)`, which the planner asks for
-    /// the session's own account while it expands a view under EXPLAIN;
-    /// `None` is a session that enforces no privileges.
-    session_privilege: Option<SessionPrivilegeCheck>,
+    /// The session's privilege answers, shared by its statements.
+    privilege_checks: Arc<StatementPrivilegeChecks>,
     /// Go `privilege.GetPrivilegeManager(sctx)` as `planner.optimize`'s
     /// `CheckPrivilege` reaches it after `PlanBuilder.Build`: the executor's
     /// `table_privilege::PlanPrivilegeCheck`, behind `Any` because its
@@ -2828,11 +2827,6 @@ pub struct StmtContextData {
     /// The Go pessimistic transaction-context provider that takes this
     /// statement's `AdviseOptimizeWithPlan`, if any.
     txn_plan_advisor: Option<Arc<dyn TxnPlanAdvisor>>,
-    /// The session inputs of Go's `handleFineGrainedShuffle`.
-    tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession,
-    /// Go `SessionVars.runtimeFilterTypes`, empty while
-    /// `runtimeFilterMode` is `OFF`.
-    runtime_filter_types: Vec<tidb_variable::session_vars::RuntimeFilterType>,
     /// The TiFlash servers Go's `handleFineGrainedShuffle` sizes streams
     /// from; `None` where the statement has no cluster to ask.
     tiflash_cluster_info: Option<Arc<dyn TiFlashClusterInfo>>,
@@ -2882,8 +2876,6 @@ pub struct StmtContextData {
     /// Go `metabuild.WithPreSplitRegions`: the session's
     /// `@@tidb_pre_split_regions`.
     pre_split_regions: u64,
-    /// Go `SessionVars.CartesianJoinOrderThreshold`.
-    cartesian_join_order_threshold: f64,
     /// Go master `SessionVars.InMViewMaintenance` and `InRestrictedSQL`, as
     /// the materialized view guards read them.
     in_mview_maintenance: bool,
@@ -2983,20 +2975,10 @@ pub struct StmtContextData {
     ddl_sql_mode: i64,
     /// Original DDL text persisted in Go `model.Job.Query` before submission.
     ddl_query: String,
-    /// Go `SessionVars.CDCWriteSource`, persisted in every user DDL job.
-    ddl_cdc_write_source: u64,
     /// Go `SessionVars.EnableRowLevelChecksum`, captured for DDL admission.
     ddl_enable_row_level_checksum: bool,
-    /// Go `SessionVars.DDLReorgPriority`, used by ADD CHECK validation reads.
-    ddl_reorg_priority: i64,
-    /// Go `TraceInfo.SessionAlias`, captured when the DDL job is submitted.
-    ddl_session_alias: String,
     /// `None` reads as the defaults: only a DDL statement captures them.
     ddl_reorg_vars: Option<Box<DdlReorgVars>>,
-    /// Go `SessionVars.StatsLoadSyncWait`, in milliseconds.
-    stats_load_sync_wait_ms: u64,
-    /// Go `vardef.StatsLoadPseudoTimeout`.
-    stats_load_pseudo_timeout: bool,
     /// The statement skipped Go's preprocessor, so no CTE counted a consumer
     /// (the Index Advisor optimizes parsed statements directly).
     skip_cte_consumer_counts: bool,
@@ -3366,6 +3348,14 @@ context_configuration! {
         keep_or_share(&mut self.vars, vars);
         self
     }
+
+    /// This context with `set` applied to its variable values.
+    #[must_use]
+    pub fn with_vars(mut self, set: impl FnOnce(&mut StmtVars)) -> Self {
+        set(Arc::make_mut(&mut self.vars));
+        self
+    }
+
     /// Captures the task's collation mode without changing process globals.
     #[must_use]
     pub fn with_new_collation_enabled(mut self, enabled: bool) -> Self {
@@ -3399,20 +3389,6 @@ context_configuration! {
     }
 
 
-    /// Captures the remaining session fields Go persists with a DDL job.
-    #[must_use]
-    pub fn with_ddl_job_context(
-        mut self,
-        cdc_write_source: u64,
-        reorg_priority: i64,
-        session_alias: impl Into<String>,
-    ) -> Self {
-        self.ddl_cdc_write_source = cdc_write_source;
-        self.ddl_reorg_priority = reorg_priority;
-        self.ddl_session_alias = session_alias.into();
-        self
-    }
-
     /// Attaches `NO_UNSIGNED_SUBTRACTION` for expression build and runtime.
     #[must_use]
     pub fn with_no_unsigned_subtraction(mut self, enabled: bool) -> Self {
@@ -3420,16 +3396,9 @@ context_configuration! {
         self
     }
 
-    /// Attaches Go's synchronous statistics-load policy.
+    /// Sets the statement's `GetMaxExecutionTime()`, in milliseconds.
     #[must_use]
-    pub fn with_stats_load_policy(
-        mut self,
-        wait_ms: u64,
-        pseudo_timeout: bool,
-        max_execution_time_ms: u64,
-    ) -> Self {
-        self.stats_load_sync_wait_ms = wait_ms;
-        self.stats_load_pseudo_timeout = pseudo_timeout;
+    pub fn with_max_execution_time_ms(mut self, max_execution_time_ms: u64) -> Self {
         self.max_execution_time_ms = max_execution_time_ms;
         self
     }
@@ -3568,13 +3537,6 @@ context_configuration! {
 
     /// Go ParallelApply's independently cancellable child request context.
     pub fn with_coprocessor_worker_scope(mut self) -> Self { self.memory = StatementMemorySlot(Some(self.memory.get().clone().with_coprocessor_worker_scope())); self }
-
-    /// Sets `@@tidb_opt_cartesian_join_order_threshold` for this statement.
-    #[must_use]
-    pub fn with_cartesian_join_order_threshold(mut self, threshold: f64) -> Self {
-        self.cartesian_join_order_threshold = threshold;
-        self
-    }
 
     /// Sets the session's `InternalSQLScanUserTable` for this statement.
     #[must_use]
@@ -3877,24 +3839,9 @@ context_configuration! {
         self
     }
 
-    /// Sets the runtime filter types, empty for the `OFF` mode.
+    /// Sets the TiFlash servers Go's `handleFineGrainedShuffle` asks.
     #[must_use]
-    pub fn with_runtime_filter_types(
-        mut self,
-        runtime_filter_types: Vec<tidb_variable::session_vars::RuntimeFilterType>,
-    ) -> Self {
-        self.runtime_filter_types = runtime_filter_types;
-        self
-    }
-
-    /// Sets the session inputs of Go's `handleFineGrainedShuffle`.
-    #[must_use]
-    pub fn with_tiflash_fine_grained_shuffle(
-        mut self,
-        session: TiFlashFineGrainedShuffleSession,
-        cluster: Option<&Arc<dyn TiFlashClusterInfo>>,
-    ) -> Self {
-        self.tiflash_fine_grained_shuffle = session;
+    pub fn with_tiflash_cluster_info(mut self, cluster: Option<&Arc<dyn TiFlashClusterInfo>>) -> Self {
         keep_or_set(&mut self.tiflash_cluster_info, cluster);
         self
     }
@@ -4182,10 +4129,31 @@ context_configuration! {
 }
 
 stmt_vars_configuration! {
-    /// Declares `@@auto_increment_increment` and `@@auto_increment_offset`.
+    /// Captures the remaining session fields Go persists with a DDL job.
     #[must_use]
-    pub fn with_auto_increment_step(mut self, increment: u64, offset: u64) -> Self {
-        self.auto_increment_step = (increment, offset);
+    pub fn with_ddl_job_context(
+        mut self,
+        cdc_write_source: u64,
+        reorg_priority: i64,
+        session_alias: impl Into<String>,
+    ) -> Self {
+        self.ddl_cdc_write_source = cdc_write_source;
+        self.ddl_reorg_priority = reorg_priority;
+        self.ddl_session_alias = session_alias.into();
+        self
+    }
+
+    /// Sets the session inputs of Go's `handleFineGrainedShuffle`.
+    #[must_use]
+    pub fn with_tiflash_fine_grained_shuffle(mut self, session: TiFlashFineGrainedShuffleSession) -> Self {
+        self.tiflash_fine_grained_shuffle = session;
+        self
+    }
+
+    /// Sets `@@tidb_stats_load_sync_wait` for this statement.
+    #[must_use]
+    pub fn with_stats_load_sync_wait_ms(mut self, wait_ms: u64) -> Self {
+        self.stats_load_sync_wait_ms = wait_ms;
         self
     }
 
@@ -4193,48 +4161,6 @@ stmt_vars_configuration! {
     #[must_use]
     pub fn with_foreign_key_checks(mut self, foreign_key_checks: bool) -> Self {
         self.foreign_key_checks = foreign_key_checks;
-        self
-    }
-
-    /// Sets `@@tidb_lock_unchanged_keys` for this statement.
-    #[must_use]
-    pub fn with_lock_unchanged_keys(mut self, lock: bool) -> Self {
-        self.lock_unchanged_keys = lock;
-        self
-    }
-
-    /// Sets `@@tidb_constraint_check_in_place` for this statement.
-    #[must_use]
-    pub fn with_constraint_check_in_place(mut self, enabled: bool) -> Self {
-        self.constraint_check_in_place = enabled;
-        self
-    }
-
-    /// Sets `@@tidb_enable_mutation_checker` for this statement.
-    #[must_use]
-    pub fn with_enable_mutation_checker(mut self, enabled: bool) -> Self {
-        self.enable_mutation_checker = enabled;
-        self
-    }
-
-    /// Sets `@@tidb_allow_remove_auto_inc` for this statement.
-    #[must_use]
-    pub fn with_allow_remove_auto_inc(mut self, allow_remove_auto_inc: bool) -> Self {
-        self.allow_remove_auto_inc = allow_remove_auto_inc;
-        self
-    }
-
-    /// Sets `@@tidb_placement_mode = 'IGNORE'` for this statement.
-    #[must_use]
-    pub fn with_placement_mode_ignore(mut self, ignore: bool) -> Self {
-        self.placement_mode_ignore = ignore;
-        self
-    }
-
-    /// Sets `@@tidb_opt_enable_mpp_shared_cte_execution` for this statement.
-    #[must_use]
-    pub fn with_enable_mpp_shared_cte_execution(mut self, enable: bool) -> Self {
-        self.enable_mpp_shared_cte_execution = enable;
         self
     }
 
@@ -4260,31 +4186,10 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Attaches the session's raw string-match selectivity setting.
-    #[must_use]
-    pub fn with_default_string_match_selectivity(mut self, value: f64) -> Self {
-        self.default_string_match_selectivity = value;
-        self
-    }
-
     /// Attaches the session's general predicate selectivity factor.
     #[must_use]
     pub fn with_selectivity_factor(mut self, value: f64) -> Self {
         self.selectivity_factor = value;
-        self
-    }
-
-    /// Sets `@@tidb_enable_pseudo_for_outdated_stats` for this statement.
-    #[must_use]
-    pub fn with_pseudo_for_outdated_stats(mut self, enabled: bool) -> Self {
-        self.enable_pseudo_for_outdated_stats = enabled;
-        self
-    }
-
-    /// Sets the range-building memory quota; zero means unlimited.
-    #[must_use]
-    pub fn with_range_max_size(mut self, bytes: i64) -> Self {
-        self.range_max_size = bytes;
         self
     }
 
@@ -4310,48 +4215,6 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Sets `@@tidb_opt_prefer_range_scan` for this statement.
-    #[must_use]
-    pub fn with_prefer_range_scan(mut self, enabled: bool) -> Self {
-        self.prefer_range_scan = enabled;
-        self
-    }
-
-    /// Sets `@@tidb_opt_use_invisible_indexes` for this statement.
-    #[must_use]
-    pub fn with_optimizer_use_invisible_indexes(mut self, enabled: bool) -> Self {
-        self.optimizer_use_invisible_indexes = enabled;
-        self
-    }
-
-    /// Sets `@@tidb_opt_always_keep_join_key` for this statement.
-    #[must_use]
-    pub fn with_always_keep_join_key(mut self, always_keep: bool) -> Self {
-        self.always_keep_join_key = always_keep;
-        self
-    }
-
-    /// Sets `@@tidb_enable_unsafe_substitute` for this statement.
-    #[must_use]
-    pub fn with_enable_unsafe_substitute(mut self, enable: bool) -> Self {
-        self.enable_unsafe_substitute = enable;
-        self
-    }
-
-    /// Sets `@@tidb_opt_force_inline_cte` for this statement.
-    #[must_use]
-    pub fn with_enable_force_inline_cte(mut self, enable: bool) -> Self {
-        self.enable_force_inline_cte = enable;
-        self
-    }
-
-    /// Sets `@@tidb_opt_advanced_join_hint` for this statement.
-    #[must_use]
-    pub fn with_advanced_join_hint(mut self, enabled: bool) -> Self {
-        self.advanced_join_hint = enabled;
-        self
-    }
-
     /// Sets `@@tidb_opt_enable_semi_join_rewrite` for this statement.
     #[must_use]
     pub fn with_enable_semi_join_rewrite(mut self, enable: bool) -> Self {
@@ -4366,31 +4229,10 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Sets `@@tidb_opt_enable_non_eval_scalar_subquery` for this statement.
-    #[must_use]
-    pub fn with_explain_non_evaled_sub_query(mut self, enable: bool) -> Self {
-        self.explain_non_evaled_sub_query = enable;
-        self
-    }
-
-    /// Sets `@@tidb_opt_enable_no_decorrelate_in_select` for this statement.
-    #[must_use]
-    pub fn with_enable_no_decorrelate_in_select(mut self, enable: bool) -> Self {
-        self.enable_no_decorrelate_in_select = enable;
-        self
-    }
-
     /// Sets `@@tidb_opt_skew_distinct_agg` for this statement.
     #[must_use]
     pub fn with_enable_skew_distinct_agg(mut self, enable: bool) -> Self {
         self.enable_skew_distinct_agg = enable;
-        self
-    }
-
-    /// Attaches the AES mode selected by this session for the statement.
-    #[must_use]
-    pub fn with_block_encryption_mode(mut self, mode: tidb_exprctx::BlockEncryptionMode) -> Self {
-        self.block_encryption_mode = mode;
         self
     }
 
@@ -4414,29 +4256,6 @@ stmt_vars_configuration! {
         self.max_allowed_packet = max_allowed_packet;
         self
     }
-
-    /// The statement's snapshot of `group_concat_max_len`.
-    #[must_use]
-    pub fn with_group_concat_max_len(mut self, group_concat_max_len: u64) -> Self {
-        self.group_concat_max_len = group_concat_max_len;
-        self
-    }
-
-    /// The statement's snapshot of `tidb_metric_query_step` and
-    /// `tidb_metric_query_range_duration`.
-    #[must_use]
-    pub fn with_metric_schema(mut self, step_and_range: (i64, i64)) -> Self {
-        (self.metric_schema_step, self.metric_schema_range_duration) = step_and_range;
-        self
-    }
-
-    /// The statement's snapshot of `tidb_memory_debug_mode_min_heap_inuse`
-    /// and `tidb_memory_debug_mode_alarm_ratio`.
-    #[must_use]
-    pub fn with_memory_debug_mode(mut self, memory_debug_mode: (i64, i64)) -> Self {
-        self.memory_debug_mode = memory_debug_mode;
-        self
-    }
     /// Go EnableParallelApply, captured at statement start.
     pub fn with_parallel_apply(mut self, enabled: bool) -> Self { self.enable_parallel_apply = enabled; self }
     /// Go `SessionVars.EnableChunkRPC`, captured at statement start.
@@ -4445,27 +4264,6 @@ stmt_vars_configuration! {
         self.enable_chunk_rpc = enabled;
         self
     }
-    /// The session variables an executor reads through [`Columns::sysvar`],
-    /// captured at statement start: Go `SessionVars.
-    /// TiFlashFineGrainedShuffleBatchSize`, `EnableParallelHashaggSpill`,
-    /// `TrackAggregateMemoryUsage` and `SlowQueryFile`.
-    #[must_use]
-    pub fn with_executor_session_vars(
-        mut self,
-        tiflash_fine_grained_shuffle_batch_size: u64,
-        enable_parallel_hashagg_spill: bool,
-        track_aggregate_memory_usage: bool,
-        slow_query_file: Arc<str>,
-    ) -> Self {
-        self.tiflash_fine_grained_shuffle_batch_size = tiflash_fine_grained_shuffle_batch_size;
-        self.enable_parallel_hashagg_spill = enable_parallel_hashagg_spill;
-        self.track_aggregate_memory_usage = track_aggregate_memory_usage;
-        self.slow_query_file = slow_query_file;
-        self
-    }
-    /// Sets the statement's snapshot of Go `SessionVars.AllowDeriveTopN`, captured at statement start.
-    #[must_use]
-    pub fn with_allow_derive_topn(mut self, enabled: bool) -> Self { self.allow_derive_topn = enabled; self }
 
     /// Sets the statement snapshot of `@@tidb_mem_quota_apply_cache`.
     #[must_use]
@@ -4486,32 +4284,10 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Sets Go's floating-point window SUM/AVG precision policy.
-    #[must_use]
-    pub fn with_windowing_use_high_precision(mut self, enabled: bool) -> Self {
-        self.windowing_use_high_precision = enabled;
-        self
-    }
-
     /// Sets Go's normal versus pipelined window execution choice.
     #[must_use]
     pub fn with_pipelined_window_exec(mut self, enabled: bool) -> Self {
         self.enable_pipelined_window_exec = enabled;
-        self
-    }
-
-    /// Sets `@@cte_max_recursion_depth`; a non-positive session value clamps
-    /// to `0`, which refuses the very first recursive round.
-    #[must_use]
-    pub fn with_cte_max_recursion_depth(mut self, depth: i64) -> Self {
-        self.cte_max_recursion_depth = u64::try_from(depth).unwrap_or(0);
-        self
-    }
-
-    /// Sets `@@tidb_opt_join_reorder_threshold` for this statement.
-    #[must_use]
-    pub fn with_join_reorder_threshold(mut self, threshold: i32) -> Self {
-        self.join_reorder_threshold = threshold;
         self
     }
 
@@ -4571,20 +4347,6 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Sets `@@tidb_opt_enable_hash_join` for this statement.
-    #[must_use]
-    pub fn with_enable_hash_join(mut self, enable: bool) -> Self {
-        self.enable_hash_join = enable;
-        self
-    }
-
-    /// Sets `@@tidb_enable_null_aware_anti_join` for this statement.
-    #[must_use]
-    pub fn with_enable_null_aware_anti_join(mut self, enable: bool) -> Self {
-        self.enable_null_aware_anti_join = enable;
-        self
-    }
-
     /// Sets `@@tidb_opt_limit_push_down_threshold` for this statement.
     #[must_use]
     pub fn with_limit_push_down_threshold(mut self, threshold: u64) -> Self {
@@ -4600,13 +4362,6 @@ stmt_vars_configuration! {
         control: tidb_fixcontrol::OptimizerFixControl,
     ) -> Self {
         self.optimizer_fix_control = control;
-        self
-    }
-
-    /// Sets `@@tidb_opt_agg_push_down` for this statement.
-    #[must_use]
-    pub fn with_allow_agg_push_down(mut self, enabled: bool) -> Self {
-        self.allow_agg_push_down = enabled;
         self
     }
 
@@ -4640,63 +4395,6 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Sets `@@tidb_opt_enable_advanced_join_reorder` for this statement.
-    #[must_use]
-    pub fn with_advanced_join_reorder(mut self, enabled: bool) -> Self {
-        self.advanced_join_reorder = enabled;
-        self
-    }
-
-    /// Sets `@@tidb_opt_join_reorder_through_proj` for this statement.
-    #[must_use]
-    pub fn with_join_reorder_through_proj(mut self, through: bool) -> Self {
-        self.join_reorder_through_proj = through;
-        self
-    }
-
-    /// Sets `@@tidb_opt_join_reorder_through_sel` for this statement.
-    #[must_use]
-    pub fn with_join_reorder_through_sel(mut self, through: bool) -> Self {
-        self.join_reorder_through_sel = through;
-        self
-    }
-
-    /// Sets `@@tidb_enable_outer_join_reorder` for this statement.
-    #[must_use]
-    pub fn with_outer_join_reorder(mut self, enabled: bool) -> Self {
-        self.outer_join_reorder = enabled;
-        self
-    }
-
-    /// Sets `@@tidb_opt_write_row_id` for this statement.
-    #[must_use]
-    pub fn with_allow_write_row_id(mut self, allowed: bool) -> Self {
-        self.allow_write_row_id = allowed;
-        self
-    }
-
-    /// Records `tidb_enable_ordered_result_mode`.
-    #[must_use]
-    pub fn with_enable_stable_result_mode(mut self, enabled: bool) -> Self {
-        self.enable_stable_result_mode = enabled;
-        self
-    }
-
-    /// Records `tidb_ignore_inlist_plan_digest`.
-    #[must_use]
-    pub fn with_ignore_inlist_plan_digest(mut self, enabled: bool) -> Self {
-        self.ignore_inlist_plan_digest = enabled;
-        self
-    }
-
-    /// Go master `ResetContextOfStmt`'s
-    /// `sc.EnableTiKVShortCircuitExpression = vars.EnableTiKVShortCircuitExpression`.
-    #[must_use]
-    pub fn with_enable_tikv_short_circuit_expression(mut self, enabled: bool) -> Self {
-        self.enable_tikv_short_circuit_expression = enabled;
-        self
-    }
-
     /// Sets `@@tidb_partition_prune_mode` for this statement, as the one bit
     /// the planner reads off it.
     #[must_use]
@@ -4705,124 +4403,10 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Sets the statement's snapshot of `tidb_enable_noop_functions`.
-    #[must_use]
-    pub fn with_noop_funcs_mode(mut self, mode: tidb_variable::set_hooks::NoopFuncsMode) -> Self {
-        self.noop_funcs_mode = mode;
-        self
-    }
-
-    /// Sets Go `SessionVars.SkipMissingPartitionStats`.
-    #[must_use]
-    pub fn with_skip_missing_partition_stats(mut self, skip: bool) -> Self {
-        self.skip_missing_partition_stats = skip;
-        self
-    }
-
-    /// Sets Go EnableAutoIncrementInGenerated for DDL validation.
-    #[must_use]
-    pub fn with_auto_increment_in_generated(mut self, enabled: bool) -> Self {
-        self.auto_increment_in_generated = enabled;
-        self
-    }
-
-    /// Sets `@@tidb_tmp_table_max_size`, the bytes a temporary table may hold.
-    #[must_use]
-    pub fn with_tmp_table_max_size(mut self, bytes: i64) -> Self {
-        self.tmp_table_max_size = bytes;
-        self
-    }
-
-    /// Sets `@@tidb_enable_new_only_full_group_by_check` for this statement.
-    #[must_use]
-    pub fn with_new_only_full_group_by_check(mut self, enabled: bool) -> Self {
-        self.new_only_full_group_by_check = enabled;
-        self
-    }
-
-    /// Sets `@@tidb_remove_orderby_in_subquery` for this statement.
-    #[must_use]
-    pub fn with_remove_orderby_in_subquery(mut self, remove: bool) -> Self {
-        self.remove_orderby_in_subquery = remove;
-        self
-    }
-
-    /// Sets Go `ChooseMppVersion()` for this statement.
-    #[must_use]
-    pub fn with_mpp_version(mut self, version: tidb_kv::MppVersion) -> Self {
-        self.mpp_version = version;
-        self
-    }
-
-    /// Sets Go `SessionVars.TiFlashFastScan` for this statement.
-    #[must_use]
-    pub fn with_tiflash_fast_scan(mut self, enabled: bool) -> Self {
-        self.tiflash_fast_scan = enabled;
-        self
-    }
-
-    /// Sets the compression an enforced MPP exchange takes.
-    #[must_use]
-    pub fn with_mpp_exchange_compression_mode(mut self, mode: tidb_vardef::modes::ExchangeCompressionMode) -> Self {
-        self.mpp_exchange_compression_mode = mode;
-        self
-    }
-
-    /// Sets `@@tidb_hash_exchange_with_new_collation` for this statement.
-    #[must_use]
-    pub fn with_hash_exchange_with_new_collation(mut self, allowed: bool) -> Self {
-        self.hash_exchange_with_new_collation = allowed;
-        self
-    }
-
-    /// Sets `@@tidb_enable_adaptive_limit_scan` for this statement.
-    #[must_use]
-    pub fn with_enable_adaptive_limit_scan(mut self, enabled: bool) -> Self {
-        self.enable_adaptive_limit_scan = enabled;
-        self
-    }
-
-    /// Selects the statement clock for `SYSDATE`, matching
-    /// `@@tidb_sysdate_is_now`.
-    #[must_use]
-    pub fn with_sysdate_is_now(mut self, enabled: bool) -> Self {
-        self.sysdate_is_now = enabled;
-        self
-    }
-
-    /// Retain the session's coprocessor read policy for this statement.
-    #[must_use]
-    pub fn with_coprocessor_read_policy(mut self, policy: tidb_distsql::remote_scan::CoprocessorReadPolicy) -> Self {
-        self.coprocessor_read_policy = policy;
-        self
-    }
-
-    /// Sets Go `SessionVars.StoreBatchSize` for this statement.
-    #[must_use]
-    pub fn with_store_batch_size(mut self, store_batch_size: u64) -> Self {
-        self.store_batch_size = store_batch_size;
-        self
-    }
-
-    /// Sets Go `SessionVars.EnabledRateLimitAction` for this statement.
-    #[must_use]
-    pub fn with_enabled_rate_limit_action(mut self, enabled: bool) -> Self {
-        self.enabled_rate_limit_action = enabled;
-        self
-    }
-
     /// Sets Go `SessionVars.DistSQLScanConcurrency()` for this statement.
     #[must_use]
     pub fn with_dist_sql_scan_concurrency(mut self, concurrency: u64) -> Self {
         self.dist_sql_scan_concurrency = concurrency;
-        self
-    }
-
-    /// Declares the two session policies used by AUTO_RANDOM insertion.
-    #[must_use]
-    pub fn with_auto_random_policy(mut self, explicit_allowed: bool, shard_step: u64) -> Self {
-        self.allow_auto_random_explicit_insert = explicit_allowed;
-        self.shard_allocate_step = shard_step.max(1);
         self
     }
 
@@ -4854,10 +4438,13 @@ impl Default for ExecutorConcurrency {
     }
 }
 
+/// The row counts an executor's first and largest chunks hold.
 #[derive(Clone, Copy)]
-struct ExecutorChunkSizes {
-    init: usize,
-    max: usize,
+pub struct ExecutorChunkSizes {
+    /// `tidb_init_chunk_size`.
+    pub init: usize,
+    /// `tidb_max_chunk_size`.
+    pub max: usize,
 }
 
 impl Default for ExecutorChunkSizes {
@@ -4969,7 +4556,6 @@ statement_context_fields! {
             shared: LentToStatement(Some(session.shared)),
             mpp_query_info: LentToStatement(Some(session.mpp_query_info)),
             mpp_server_id: session.mpp_server_id,
-            allow_tiflash_fallback: session.allow_tiflash_fallback,
             client_error_count: 0,
             client_warning_count: 0,
             context_id: next_statement_context_id(),
@@ -5008,11 +4594,7 @@ statement_context_fields! {
                 tidb_vardef::defaults::DEF_TIFLASH_REPLICA_READ,
             ),
             tiflash_engine_removed_due_to_strict_sql_mode: false,
-            select_limit: session.select_limit,
-            dynamic_privilege: session.dynamic_privilege,
-            schema_read_only_write: session.schema_read_only_write,
-            view_definer_privilege: session.view_definer_privilege,
-            session_privilege: session.session_privilege,
+            privilege_checks: session.privilege_checks,
             plan_privilege_check: None,
             mdl_related_table: session.mdl_related_table,
             locked_tables: session.locked_tables,
@@ -5034,8 +4616,6 @@ statement_context_fields! {
             enable_mview: false,
             rc_check_ts: false,
             txn_plan_advisor: None,
-            tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession::default(),
-            runtime_filter_types: Vec::new(),
             weak_consistency: false,
             row_encoding_config: tidb_tblctx::RowEncodingConfig::default(),
             pessimistic_lazy_dup_check: false,
@@ -5051,8 +4631,6 @@ statement_context_fields! {
             ),
             shard_row_id_bits: 0,
             pre_split_regions: 0,
-            cartesian_join_order_threshold:
-                tidb_vardef::defaults::DEF_OPT_CARTESIAN_JOIN_ORDER_THRESHOLD,
             in_mview_maintenance: false,
             in_restricted_sql: false,
             internal_sql_scan_user_table: false,
@@ -5077,14 +4655,8 @@ statement_context_fields! {
             memory: StatementMemorySlot(Some(memory)),
             ddl_sql_mode: session.ddl_sql_mode,
             ddl_query: String::new(),
-            ddl_cdc_write_source: 0,
             ddl_enable_row_level_checksum: false,
-            // Go initializes `DDLReorgPriority` to `kv.PriorityLow`.
-            ddl_reorg_priority: 1,
-            ddl_session_alias: String::new(),
             ddl_reorg_vars: None,
-            stats_load_sync_wait_ms: tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_SYNC_WAIT as u64,
-            stats_load_pseudo_timeout: tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_PSEUDO_TIMEOUT,
             skip_cte_consumer_counts: false,
             enable_correlate_subquery: false,
             allow_in_subq_to_join_and_agg: true,
@@ -5120,7 +4692,7 @@ impl StmtContext {
     /// The statement fallback policy that disables TiFlash gather recovery.
     #[must_use]
     pub fn allow_tiflash_fallback(&self) -> bool {
-        self.allow_tiflash_fallback
+        self.vars.allow_tiflash_fallback
     }
 
     /// The session compute placement policy captured for this statement.
@@ -5294,10 +4866,11 @@ impl StmtContext {
         self.select_for_update_refusal
     }
 
-    /// Go `vardef.IgnoreInlistPlanDigest`.
+    /// Go `vardef.IgnoreInlistPlanDigest`, read when the plan is normalized:
+    /// another session's `SET GLOBAL` counts at once.
     #[must_use]
     pub fn ignore_inlist_plan_digest(&self) -> bool {
-        self.vars.ignore_inlist_plan_digest
+        tidb_vardef::IGNORE_INLIST_PLAN_DIGEST.load(Ordering::Relaxed)
     }
 
     /// Go `checkStableResultMode`: the variable is on and the statement is
@@ -5788,13 +5361,13 @@ impl StmtContext {
     /// CDC write-source identifier captured for a persisted DDL job.
     #[must_use]
     pub fn ddl_cdc_write_source(&self) -> u64 {
-        self.ddl_cdc_write_source
+        self.vars.ddl_cdc_write_source
     }
 
     /// Reorganization priority captured for ADD CHECK.
     #[must_use]
     pub fn ddl_reorg_priority(&self) -> i64 {
-        self.ddl_reorg_priority
+        self.vars.ddl_reorg_priority
     }
 
     /// Connection identifier captured in Go `TraceInfo`.
@@ -5812,13 +5385,13 @@ impl StmtContext {
             return logger;
         };
         let logger = tidb_logutil::with_conn_id(&logger, connection_id);
-        tidb_logutil::with_session_alias(&logger, &self.ddl_session_alias)
+        tidb_logutil::with_session_alias(&logger, &self.vars.ddl_session_alias)
     }
 
     /// Session alias captured in Go `TraceInfo`.
     #[must_use]
     pub fn ddl_session_alias(&self) -> &str {
-        &self.ddl_session_alias
+        &self.vars.ddl_session_alias
     }
 
     /// Whether executor filters use Go's vectorized expression path.
@@ -5902,13 +5475,14 @@ impl StmtContext {
     /// The statement's snapshot of Go `SessionVars.StatsLoadSyncWait`, in milliseconds.
     #[must_use]
     pub fn stats_load_sync_wait_ms(&self) -> u64 {
-        self.stats_load_sync_wait_ms
+        self.vars.stats_load_sync_wait_ms
     }
 
-    /// Go `vardef.StatsLoadPseudoTimeout`.
+    /// Go `vardef.StatsLoadPseudoTimeout`, read when the wait fails: another
+    /// session's `SET GLOBAL` counts at once.
     #[must_use]
     pub fn stats_load_pseudo_timeout(&self) -> bool {
-        self.stats_load_pseudo_timeout
+        tidb_vardef::STATS_LOAD_PSEUDO_TIMEOUT.load(Ordering::Relaxed)
     }
 
     /// The statement's snapshot of Go `SessionVars.OptIndexPruneThreshold`.
@@ -6005,11 +5579,11 @@ impl StmtContext {
     #[must_use]
     pub fn stats_load_wait_ms(&self) -> u64 {
         if self.max_execution_time_ms > 0
-            && self.max_execution_time_ms < self.stats_load_sync_wait_ms
+            && self.max_execution_time_ms < self.vars.stats_load_sync_wait_ms
         {
             self.max_execution_time_ms
         } else {
-            self.stats_load_sync_wait_ms
+            self.vars.stats_load_sync_wait_ms
         }
     }
 
@@ -6475,7 +6049,8 @@ impl StmtContext {
     /// `privilege.CanWriteReadOnlySchema(database)` (bf712cf67f6).
     #[must_use]
     pub fn can_write_read_only_schema(&self, database: Option<&str>) -> bool {
-        self.schema_read_only_write
+        self.privilege_checks
+            .schema_read_only_write
             .as_ref()
             .is_some_and(|check| check(database))
     }
@@ -6497,18 +6072,18 @@ impl StmtContext {
 
     /// The privilege check a view's definer runs its body under.
     pub fn view_definer_privilege(&self) -> Option<&ViewDefinerPrivilegeCheck> {
-        self.view_definer_privilege.as_ref()
+        self.privilege_checks.view_definer.as_ref()
     }
 
     /// The privilege answer the planner asks for the session's own account.
     pub fn session_privilege(&self) -> Option<&SessionPrivilegeCheck> {
-        self.session_privilege.as_ref()
+        self.privilege_checks.session.as_ref()
     }
 
-    /// Go `RequestDynamicVerification` for this session (see the field);
+    /// Go `RequestDynamicVerification` for this session;
     /// `None` without a privilege manager.
     pub fn dynamic_privilege(&self) -> Option<&DynamicPrivilegeCheck> {
-        self.dynamic_privilege.as_ref()
+        self.privilege_checks.dynamic.as_ref()
     }
 
     /// The statement's plan privilege check (see the field).
@@ -6892,7 +6467,7 @@ impl StmtContext {
     /// The session's `@@tidb_opt_cartesian_join_order_threshold`.
     #[must_use]
     pub fn cartesian_join_order_threshold(&self) -> f64 {
-        self.cartesian_join_order_threshold
+        self.vars.cartesian_join_order_threshold
     }
 
     /// Go `SessionVars.InternalSQLScanUserTable`.
@@ -7136,9 +6711,7 @@ impl StmtContext {
     /// shows the min-start-TS reporter.
     pub fn set_ddl_job_in_queue(&self, in_queue: bool) {
         if let Some(sink) = self.process_plan_info() {
-            sink.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_ddl_job_in_queue = in_queue;
+            ProcessPlanInfo::set_ddl_job_in_queue(sink, in_queue);
         }
     }
 
@@ -7436,7 +7009,7 @@ impl StmtContext {
     /// The statement's snapshot of Go `SessionVars.SelectLimit`; `u64::MAX` means no session-level cap.
     #[must_use]
     pub fn select_limit(&self) -> u64 {
-        self.select_limit
+        self.vars.select_limit
     }
 
     /// Go `sctx.Value(plannercore.PointPlanKey)`; see
@@ -7575,13 +7148,13 @@ impl StmtContext {
     /// `IsRuntimeFilterEnabled()` is false.
     #[must_use]
     pub fn runtime_filter_types(&self) -> &[tidb_variable::session_vars::RuntimeFilterType] {
-        &self.runtime_filter_types
+        &self.vars.runtime_filter_types
     }
 
     /// The session inputs of Go's `handleFineGrainedShuffle`.
     #[must_use]
     pub fn tiflash_fine_grained_shuffle(&self) -> TiFlashFineGrainedShuffleSession {
-        self.tiflash_fine_grained_shuffle
+        self.vars.tiflash_fine_grained_shuffle
     }
 
     /// The TiFlash cluster Go's `handleFineGrainedShuffle` asks.
@@ -7615,6 +7188,18 @@ impl StmtContext {
     #[must_use]
     pub fn is_prepared_execution(&self) -> bool {
         self.prepared_execution
+    }
+
+    /// Go `SessionVars.PessimisticLockEligible`: whether the statement's
+    /// locking reads lock. They do inside a transaction, and in an autocommit
+    /// write whose transaction is pessimistic, unless a `FOR SHARE` of the
+    /// statement was accepted as a noop.
+    #[must_use]
+    pub fn pessimistic_lock_eligible(&self) -> bool {
+        !self.0.shared().for_share_lock_enabled_by_noop()
+            && (self.pessimistic_transaction()
+                || self.optimistic_transaction()
+                || self.selected_lock_keys.is_some())
     }
 
     /// Go `TxnCtx.IsPessimistic` of the statement's current transaction.
@@ -8914,15 +8499,6 @@ impl StmtContext {
         // column.
         let redact = self.redact_diagnostics();
         let evaluated = |warning: SqlWarn| if redact { redact_masking_warning(warning, true) } else { warning };
-        // The coprocessor-equivalent batch next: these are the warnings a
-        // pushed filter raised inside a source, reported TiKV-style (one entry
-        // per DISTINCT message; see the field's doc).
-        for warning in self.cells.cop_batch_warnings.take() {
-            if warnings.len() >= MAX_WARNING_COUNT {
-                break;
-            }
-            warnings.push(evaluated(warning));
-        }
         for warning in self.cop_warnings.take() {
             if warnings.len() >= MAX_WARNING_COUNT {
                 break;
@@ -8948,20 +8524,6 @@ impl StmtContext {
             }));
         }
         warnings
-    }
-
-    /// Opens one coprocessor-equivalent evaluation: while open, warnings the
-    /// evaluation raises accumulate deduplicated in the cop batch instead of
-    /// the row warning buffer.
-    ///
-    /// The guard is not `Send`: a scan applies its filter on one thread, and
-    /// nesting across sources shares the same statement's batch, which is
-    /// exactly how TiKV's per-response reporting composes with several scans
-    /// in one statement -- each distinct message still appears once.
-    #[must_use]
-    pub fn enter_cop_eval(&self) -> CopEvalGuard<'_> {
-        self.cells.cop_eval_depth.fetch_add(1, Ordering::Relaxed);
-        CopEvalGuard { context: self }
     }
 
     /// Go `StatementContext.AppendNote`: the level an `IF EXISTS` / `IF NOT EXISTS`
@@ -9003,21 +8565,6 @@ impl StmtContext {
         // Go `StaticWarnHandler`'s redactor, which `SetRedactTxnDiagnostics`
         // installs: `redactMaskingWarning`.
         let warning = if self.redact_diagnostics() { redact_masking_warning(warning, false) } else { warning };
-        if self.cells.cop_eval_depth.load(Ordering::Relaxed) > 0 {
-            // TiKV's EvalWarnings keeps the FIRST of every equal (code,
-            // message) pair and drops the rest, so a cast that fails once per
-            // row of a whole scan reports once.
-            self.cells.cop_batch_warnings.with(|batch| {
-                if batch.len() < MAX_WARNING_COUNT
-                    && !batch.iter().any(|seen| {
-                        seen.code() == warning.code() && seen.message() == warning.message()
-                    })
-                {
-                    batch.push(warning);
-                }
-            });
-            return;
-        }
         // Go keeps ONE warning buffer in order of occurrence, and a constant
         // fold raises its warnings while planning -- before anything the
         // executor raises. The fold stash is thread-local and joins this list
@@ -9051,19 +8598,6 @@ pub struct PendingStatisticsLoad {
     pub timeout: std::time::Duration,
     /// When the load was requested.
     pub started: std::time::Instant,
-}
-
-/// The open [`StmtContext::enter_cop_eval`] scope. Closing it returns warning
-/// routing to the statement buffer.
-#[must_use]
-pub struct CopEvalGuard<'a> {
-    context: &'a StmtContext,
-}
-
-impl Drop for CopEvalGuard<'_> {
-    fn drop(&mut self) {
-        self.context.cells.cop_eval_depth.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 use tidb_tblctx::resolve_statement_clock;
@@ -9960,6 +9494,7 @@ mod tests {
     fn stmt_ctx_shared_reset_in_place_clears_statement_ru_root_eof() {
         let mut shared = StmtCtxShared::default();
         shared.set_ignore_calc_found_rows(true);
+        shared.set_for_share_lock_enabled_by_noop();
         shared.set_found_rows(123);
         shared.set_read_from_table_cache(true);
         shared.set_short_point_get(true);
@@ -9969,6 +9504,7 @@ mod tests {
 
         shared.reset_in_place();
         assert!(!shared.ignore_calc_found_rows());
+        assert!(!shared.for_share_lock_enabled_by_noop());
         assert_eq!(shared.found_rows(), None);
         assert!(!shared.read_from_table_cache());
         assert!(!shared.short_point_get());
@@ -9979,10 +9515,10 @@ mod tests {
 
     #[test]
     fn stats_load_wait_is_capped_and_failure_state_is_shared_by_clones() {
-        let ctx = StmtContext::for_query().with_stats_load_policy(100, true, 7);
+        let ctx = StmtContext::for_query().with_stats_load_sync_wait_ms(100).with_max_execution_time_ms(7);
         let clone = ctx.clone().configure(|config| {
             let _ = config
-                .with_stats_load_policy(100, true, 11)
+                .with_max_execution_time_ms(11)
                 .with_executor_chunk_sizes(8, 64);
         });
         assert_eq!(ctx.stats_load_wait_ms(), 7);
@@ -10464,6 +10000,7 @@ mod tests {
         let mut shared = Arc::new(StmtCtxShared::default());
         let ptr = Arc::as_ptr(&shared);
         shared.set_ignore_calc_found_rows(true);
+        shared.set_for_share_lock_enabled_by_noop();
         shared.set_found_rows(42);
         shared.set_read_from_table_cache(true);
         shared.set_short_point_get(true);
@@ -10472,6 +10009,7 @@ mod tests {
         Arc::get_mut(&mut shared).unwrap().reset_in_place();
         assert_eq!(Arc::as_ptr(&shared), ptr);
         assert!(!shared.ignore_calc_found_rows());
+        assert!(!shared.for_share_lock_enabled_by_noop());
         assert_eq!(shared.found_rows(), None);
         assert!(!shared.read_from_table_cache());
         assert!(!shared.short_point_get());
@@ -10596,15 +10134,6 @@ pub fn default_resource_group_name() -> Arc<str> {
     DEFAULT.try_with(Arc::clone).unwrap_or_else(|_| Arc::from("default"))
 }
 
-impl StmtVars {
-    /// The values a fresh statement context starts with, which the session
-    /// overwrites with its own (`StatementVarSnapshot`).
-    #[must_use]
-    pub fn statement_defaults() -> Self {
-        StmtVars::clone(&statement_default_vars())
-    }
-}
-
 /// The variable values a context built outside a session starts with
 /// (the session installs its own; see [`StmtVars`]), shared.
 fn statement_default_vars() -> Arc<StmtVars> {
@@ -10626,6 +10155,17 @@ fn build_statement_default_vars() -> Arc<StmtVars> {
             allow_remove_auto_inc: false,
             placement_mode_ignore: false,
             enable_mpp_shared_cte_execution: false,
+            tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession::default(),
+            runtime_filter_types: Vec::new(),
+            cartesian_join_order_threshold:
+                tidb_vardef::defaults::DEF_OPT_CARTESIAN_JOIN_ORDER_THRESHOLD,
+            ddl_cdc_write_source: 0,
+            // Go initializes `DDLReorgPriority` to `kv.PriorityLow`.
+            ddl_reorg_priority: 1,
+            ddl_session_alias: String::new(),
+            stats_load_sync_wait_ms: tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_SYNC_WAIT as u64,
+            select_limit: u64::MAX,
+            allow_tiflash_fallback: false,
             sysdate_is_now: false,
             coprocessor_read_policy: Default::default(),
             dist_sql_scan_concurrency: DEFAULT_DIST_SQL_SCAN_CONCURRENCY,
@@ -10726,7 +10266,6 @@ fn build_statement_default_vars() -> Arc<StmtVars> {
             track_aggregate_memory_usage: tidb_vardef::defaults::DEF_TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
             slow_query_file: empty_arc_str(),
             enable_stable_result_mode: false,
-            ignore_inlist_plan_digest: tidb_vardef::defaults::DEF_TIDB_IGNORE_INLIST_PLAN_DIGEST,
             enable_tikv_short_circuit_expression: tidb_vardef::defaults::DEF_TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION,
                         parser_config: tidb_parser::ParserConfig::default(),
 })

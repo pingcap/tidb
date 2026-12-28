@@ -17,21 +17,20 @@ use std::time::{Duration, Instant};
 
 use sha1::{Digest, Sha1};
 use tidb_datatype::FieldTypeCode;
+use tidb_mysql::consts::{
+    ClientConnectAtts, ClientDeprecateEOF, ClientLocalFiles, ClientPluginAuth, ClientProtocol41,
+    ClientSecureConnection,
+};
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
-use tidb_server::command::COM_PING;
-use tidb_server::command::COM_QUERY;
-use tidb_server::command::COM_QUIT;
+use tidb_mysql::consts::ComPing;
+use tidb_mysql::consts::ComQuery;
+use tidb_mysql::consts::ComQuit;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{ActiveQueryCancellation, ConcurrentSqlNode, ConfiguredUserStore, ConnectionCancellation, NodeConfig, QueryCancellationLease, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
 use tidb_terror::MysqlError;
 use tidb_globalconn::{parse_conn_id, Gcid};
 
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 
 struct Session;
 
@@ -153,11 +152,11 @@ fn authenticate_ping_quit(address: std::net::SocketAddr) -> u32 {
     let mut reader = PacketReader::new(client.try_clone().unwrap());
     reader.set_sequence(0);
     let (connection_id, salt) = handshake_fields(&reader.read_packet().unwrap());
-    let capabilities = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_CONNECT_ATTRS
-        | CLIENT_DEPRECATE_EOF;
+    let capabilities = ClientProtocol41
+        | ClientSecureConnection
+        | ClientPluginAuth
+        | ClientConnectAtts
+        | ClientDeprecateEOF;
     let auth = native_response(b"secret", &salt);
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
@@ -172,10 +171,10 @@ fn authenticate_ping_quit(address: std::net::SocketAddr) -> u32 {
     write_packet(&mut client, 1, &response);
     reader.set_sequence(2);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
-    write_packet(&mut client, 0, &[COM_PING]);
+    write_packet(&mut client, 0, &[ComPing]);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     connection_id
 }
 
@@ -187,11 +186,12 @@ fn authenticate(address: std::net::SocketAddr) -> (TcpStream, PacketReader<TcpSt
     let mut reader = PacketReader::new(client.try_clone().unwrap());
     reader.set_sequence(0);
     let (_, salt) = handshake_fields(&reader.read_packet().unwrap());
-    let capabilities = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_CONNECT_ATTRS
-        | CLIENT_DEPRECATE_EOF;
+    let capabilities = ClientProtocol41
+        | ClientSecureConnection
+        | ClientPluginAuth
+        | ClientConnectAtts
+        | ClientLocalFiles
+        | ClientDeprecateEOF;
     let auth = native_response(b"secret", &salt);
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
@@ -336,7 +336,7 @@ fn command_token_streaming_case(max_connections: usize) {
     write_packet(
         &mut first,
         0,
-        &[&[COM_QUERY][..], b"select blocked"].concat(),
+        &[&[ComQuery][..], b"select blocked"].concat(),
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while !state.entered.load(Ordering::Acquire) {
@@ -357,7 +357,7 @@ fn command_token_streaming_case(max_connections: usize) {
     other_client
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    write_packet(&mut other_client, 0, &[COM_PING]);
+    write_packet(&mut other_client, 0, &[ComPing]);
     other_reader.set_sequence(1);
     let independent_response = other_reader.read_packet();
 
@@ -366,7 +366,7 @@ fn command_token_streaming_case(max_connections: usize) {
     second
         .set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
-    write_packet(&mut second, 0, &[COM_PING]);
+    write_packet(&mut second, 0, &[ComPing]);
     reader.set_sequence(1);
     let early = reader.read_packet();
 
@@ -375,7 +375,7 @@ fn command_token_streaming_case(max_connections: usize) {
     state.wake.notify_all();
     drop(first_reader);
     drop(first);
-    write_packet(&mut other_client, 0, &[COM_QUIT]);
+    write_packet(&mut other_client, 0, &[ComQuit]);
     drop(other_reader);
     drop(other_client);
     other_shutdown.shutdown();
@@ -387,7 +387,7 @@ fn command_token_streaming_case(max_connections: usize) {
         Ok(packet) => packet.clone(),
         Err(_) => reader.read_packet().unwrap(),
     };
-    write_packet(&mut second, 0, &[COM_QUIT]);
+    write_packet(&mut second, 0, &[ComQuit]);
     drop(reader);
     drop(second);
     shutdown.shutdown();
@@ -448,10 +448,10 @@ fn command_token_releases_on_error_no_response_quit_protocol_failure_and_panic()
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     for command in [
-        [&[COM_QUERY][..], b"error"].concat(),
-        [&[tidb_server::command::COM_STMT_PREPARE][..], b"select ?"].concat(),
+        [&[ComQuery][..], b"error"].concat(),
+        [&[tidb_mysql::consts::ComStmtPrepare][..], b"select ?"].concat(),
         // Unknown prepared handle: dispatch returns a protocol ERR.
-        vec![tidb_server::command::COM_STMT_EXECUTE, 123, 0, 0, 0, 0, 1, 0, 0, 0],
+        vec![tidb_mysql::consts::ComStmtExecute, 123, 0, 0, 0, 0, 1, 0, 0, 0],
         vec![0xfe],
     ] {
         write_packet(&mut first, 0, &command);
@@ -462,12 +462,12 @@ fn command_token_releases_on_error_no_response_quit_protocol_failure_and_panic()
     write_packet(
         &mut first,
         0,
-        &[tidb_server::command::COM_STMT_CLOSE, 123, 0, 0, 0],
+        &[tidb_mysql::consts::ComStmtClose, 123, 0, 0, 0],
     );
-    write_packet(&mut first, 0, &[COM_PING]);
+    write_packet(&mut first, 0, &[ComPing]);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
-    write_packet(&mut first, 0, &[COM_QUIT]);
+    write_packet(&mut first, 0, &[ComQuit]);
     drop(reader);
     drop(first);
 
@@ -476,15 +476,15 @@ fn command_token_releases_on_error_no_response_quit_protocol_failure_and_panic()
     {
         let (mut client, mut reader) = authenticate(address);
         client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        write_packet(&mut client, 0, &[tidb_server::command::COM_SET_OPTION]);
+        write_packet(&mut client, 0, &[tidb_mysql::consts::ComSetOption]);
         reader.set_sequence(1);
         assert_eq!(reader.read_packet().unwrap()[0], 0xff);
-        write_packet(&mut client, 0, &[COM_PING]);
+        write_packet(&mut client, 0, &[ComPing]);
         reader.set_sequence(1);
         assert_eq!(reader.read_packet().unwrap()[0], 0);
-        write_packet(&mut client, 0, &[COM_QUIT]);
+        write_packet(&mut client, 0, &[ComQuit]);
     }
-    for command in [[&[COM_QUERY][..], b"panic"].concat()] {
+    for command in [[&[ComQuery][..], b"panic"].concat()] {
         let (mut client, mut reader) = authenticate(address);
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -507,10 +507,10 @@ fn command_token_releases_on_error_no_response_quit_protocol_failure_and_panic()
     }
     let (mut last, mut reader) = authenticate(address);
     last.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    write_packet(&mut last, 0, &[COM_PING]);
+    write_packet(&mut last, 0, &[ComPing]);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
-    write_packet(&mut last, 0, &[COM_QUIT]);
+    write_packet(&mut last, 0, &[ComQuit]);
     server.join().unwrap().unwrap();
     assert_eq!(tracker.active(), 0);
     assert_eq!(tracker.completed(), 4);
@@ -652,14 +652,14 @@ fn forced_shutdown_cancels_an_inflight_com_query_before_joining_worker() {
     let server = std::thread::spawn(move || node.run().unwrap());
 
     let (mut client, _reader) = authenticate(address);
-    let mut query = vec![COM_QUERY];
+    let mut query = vec![ComQuery];
     query.extend_from_slice(b"SELECT id FROM campaign21.rows");
     write_packet(&mut client, 0, &query);
     let deadline = Instant::now() + Duration::from_secs(2);
     while !state.entered.load(Ordering::Acquire) {
         assert!(
             Instant::now() < deadline,
-            "COM_QUERY did not enter result pulling"
+            "ComQuery did not enter result pulling"
         );
         tidb_goruntime::proc::sleep(Duration::from_millis(1));
     }
@@ -671,7 +671,7 @@ fn forced_shutdown_cancels_an_inflight_com_query_before_joining_worker() {
     waiting
         .set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
-    write_packet(&mut waiting, 0, &[COM_PING]);
+    write_packet(&mut waiting, 0, &[ComPing]);
     waiting_reader.set_sequence(1);
     let early = waiting_reader.read_packet();
     shutdown.shutdown();
@@ -698,13 +698,13 @@ fn command_dispatch_exports_success_and_error_counters() {
     let shutdown = node.shutdown_handle();
     let server = std::thread::spawn(move || node.run().unwrap());
     let (mut client, mut reader) = authenticate(address);
-    write_packet(&mut client, 0, &[COM_PING]);
+    write_packet(&mut client, 0, &[ComPing]);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
     write_packet(&mut client, 0, &[127]);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0xff);
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     let deadline = Instant::now() + Duration::from_secs(3);
     while tracker.completed() == 0 {
         assert!(Instant::now() < deadline);
@@ -803,16 +803,16 @@ fn query_metrics_use_post_dispatch_group_and_exclude_text_ddl() {
         ("CREATE TABLE t(id INT)", 0),
         ("SELECT 1", 0xff),
     ] {
-        let mut payload = vec![COM_QUERY];
+        let mut payload = vec![ComQuery];
         payload.extend_from_slice(sql.as_bytes());
         write_packet(&mut client, 0, &payload);
         reader.set_sequence(1);
         assert_eq!(reader.read_packet().unwrap()[0], expected);
     }
-    write_packet(&mut client, 0, &[COM_PING]);
+    write_packet(&mut client, 0, &[ComPing]);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     let deadline = Instant::now() + Duration::from_secs(3);
     while tracker.completed() == 0 {
         assert!(Instant::now() < deadline);
@@ -868,7 +868,7 @@ fn prepared_execute_exports_cached_statement_label() {
     write_packet(&mut client, 0, &execute);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     let deadline = Instant::now() + Duration::from_secs(3);
     while tracker.completed() == 0 {
         assert!(Instant::now() < deadline);
@@ -932,11 +932,11 @@ fn a_client_logs_in_over_the_unix_socket_like_go() {
     let mut reader = PacketReader::new(client.try_clone().unwrap());
     reader.set_sequence(0);
     let (_, salt) = handshake_fields(&reader.read_packet().unwrap());
-    let capabilities = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_CONNECT_ATTRS
-        | CLIENT_DEPRECATE_EOF;
+    let capabilities = ClientProtocol41
+        | ClientSecureConnection
+        | ClientPluginAuth
+        | ClientConnectAtts
+        | ClientDeprecateEOF;
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
     response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
@@ -955,10 +955,10 @@ fn a_client_logs_in_over_the_unix_socket_like_go() {
     send(&mut client, 1, &response);
     reader.set_sequence(2);
     assert_eq!(reader.read_packet().unwrap()[0], 0, "auth OK over the socket");
-    send(&mut client, 0, &[COM_PING]);
+    send(&mut client, 0, &[ComPing]);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
-    send(&mut client, 0, &[COM_QUIT]);
+    send(&mut client, 0, &[ComQuit]);
     // The live-socket check dialed the socket too (Go's `net.Dial`), so the
     // client is the second connection served.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1114,10 +1114,10 @@ fn a_statement_its_transaction_retries_is_re_run_once_before_the_client_sees_it(
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    write_packet(&mut client, 0, &[&[COM_QUERY][..], b"SELECT 1"].concat());
+    write_packet(&mut client, 0, &[&[ComQuery][..], b"SELECT 1"].concat());
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0, "the re-run's OK");
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     drop(reader);
     drop(client);
     shutdown.shutdown();
@@ -1202,7 +1202,7 @@ impl QuerySession for ClassifySession {
     }
 }
 
-/// Runs `sql` over COM_QUERY against a [`ClassifyFactory`] session; returns
+/// Runs `sql` over ComQuery against a [`ClassifyFactory`] session; returns
 /// the answer packet and the session's log.
 fn run_classified(sql: &str, retrying: bool, classify_error: bool) -> (Vec<u8>, Vec<String>) {
     let log = Arc::new(RetryLog::default());
@@ -1217,10 +1217,10 @@ fn run_classified(sql: &str, retrying: bool, classify_error: bool) -> (Vec<u8>, 
     let server = std::thread::spawn(move || node.serve_connections(1));
     let (mut client, mut reader) = authenticate(address);
     client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    write_packet(&mut client, 0, &[&[COM_QUERY][..], sql.as_bytes()].concat());
+    write_packet(&mut client, 0, &[&[ComQuery][..], sql.as_bytes()].concat());
     reader.set_sequence(1);
     let answer = reader.read_packet().unwrap();
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     drop(reader);
     drop(client);
     shutdown.shutdown();
@@ -1378,11 +1378,11 @@ fn a_tiflash_timeout_falls_back_to_tikv_once() {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     for _ in 0..2 {
-        write_packet(&mut client, 0, &[&[COM_QUERY][..], b"SELECT 1"].concat());
+        write_packet(&mut client, 0, &[&[ComQuery][..], b"SELECT 1"].concat());
         reader.set_sequence(1);
         assert_eq!(reader.read_packet().unwrap()[0], 0, "the TiKV re-run's OK");
     }
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
     drop(reader);
     drop(client);
     shutdown.shutdown();
@@ -1421,7 +1421,7 @@ fn a_binary_execute_retries_and_falls_back_once_like_go() {
         write_packet(
             &mut client,
             0,
-            &[&[tidb_server::command::COM_STMT_PREPARE][..], b"SELECT 1"].concat(),
+            &[&[tidb_mysql::consts::ComStmtPrepare][..], b"SELECT 1"].concat(),
         );
         reader.set_sequence(1);
         let prepared = reader.read_packet().unwrap();
@@ -1429,7 +1429,7 @@ fn a_binary_execute_retries_and_falls_back_once_like_go() {
         let statement_id = &prepared[1..5];
         for _ in 0..2 {
             let execute = [
-                &[tidb_server::command::COM_STMT_EXECUTE][..],
+                &[tidb_mysql::consts::ComStmtExecute][..],
                 statement_id,
                 &[0, 1, 0, 0, 0],
             ]
@@ -1438,7 +1438,7 @@ fn a_binary_execute_retries_and_falls_back_once_like_go() {
             reader.set_sequence(1);
             assert_eq!(reader.read_packet().unwrap()[0], 0, "the re-run's OK");
         }
-        write_packet(&mut client, 0, &[COM_QUIT]);
+        write_packet(&mut client, 0, &[ComQuit]);
         drop(reader);
         drop(client);
         shutdown.shutdown();

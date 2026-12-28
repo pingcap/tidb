@@ -18,85 +18,78 @@
 //! moving it to its position and publishing it. Cancelled, it rolls back
 //! through `onDropColumn` (`rollingbackAddColumn`).
 
-use super::add_index::{action_step, update_version_and_table_info, AddIndexSubmission};
+use super::add_index::action_step;
+use super::table::{finish_table_job, job_args, update_version_and_table_info};
+use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
+use crate::executor::ExecutorStore;
+use tidb_model::Ident;
 
-/// Go `executor.AddColumn` with the prepared column/index definition.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn add_column_with_info<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    if_not_exists: &bool,
-    column: &Box<tidb_ast::ColumnDef>,
-    built_type: Option<&tidb_datatype::FieldType>,
-    position: &tidb_ast::ColumnPosition,
-    context: &DdlStatementContext,
-    job_context: &dyn DdlSessionContext,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let (schema_id, stored) = locate_table(&catalog, schema, table)?;
-    tidb_failpoint::inject_call_ref::<crate::cluster_ddl::AfterGetSchemaAndTableByIdent>(
-        "github.com/pingcap/tidb/pkg/ddl/afterGetSchemaAndTableByIdent",
-        |f| f(job_context),
-    );
-    let stored = stored.read();
-    let (mut added, _) = match build_add_column(
-        &stored,
-        schema,
-        table,
-        column,
-        built_type,
-        position,
-        *if_not_exists,
-        &context.0,
-    )? {
-        Ok(built) => built,
-        Err(detail) => {
-            // Go `checkAndCreateNewColumn`: IF NOT EXISTS appends the 1060
-            // note.
-            return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                detail,
-                warnings: vec![crate::real_tikv_ddl::ddl_note(
-                    tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
-                        .gen_with_stack_by_args(&[column.name.clone().into()]),
-                )],
-            }));
-        }
-    };
-    let bdr_role = snapshot.get(&key::bdr_role_kv_key())?.unwrap_or_default();
-    crate::cluster_bdr::admit_add_column(&bdr_role, schema, &column.options)?;
-    // Go `columnDefToCol(ctx, len(t.Cols()), ...)`: the owner allocates the
-    // id and moves the column.
-    added.id = 0;
-    added.offset = stored
-        .columns
-        .iter_deref()
-        .filter(|column| column.read().state == SchemaState::PUBLIC)
-        .count() as i64;
-    added.state = SchemaState::NONE;
-    let mut job = table_job(job_context, ActionType::ACTION_ADD_COLUMN, schema_id, schema, &stored);
-    let involving =
-        super::materialized_view::materialized_view_log_involving_schema_info(catalog, &schema.go_to_lower(), &stored);
-    if !involving.is_empty() {
-        job.involving_schema_info = GoSharedSlice::from_vec(involving);
-    }
-    let args = GoShared::new(tidb_model::TableColumnArgs {
-        col: Some(GoShared::new(added)),
-        pos: Some(GoShared::new(tidb_ast::JobColumnPosition::from_statement(
-            position,
-        ))),
-        ignore_existence_err: *if_not_exists,
-        ..tidb_model::TableColumnArgs::default()
-    });
-    Ok(Some(AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.AddColumn`; `built_type` is the type of a column that is
+    /// not written as SQL.
+    pub(super) fn add_column(
+        &mut self,
+        ident: &Ident,
+        if_not_exists: bool,
+        column: &tidb_ast::ColumnDef,
+        built_type: Option<&FieldType>,
+        position: &tidb_ast::ColumnPosition,
+    ) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        tidb_failpoint::inject_call_ref::<AfterGetSchemaAndTableByIdent>(
+            "github.com/pingcap/tidb/pkg/ddl/afterGetSchemaAndTableByIdent",
+            |f| f(self.context),
+        );
+        let (job, added) = {
+            let stored = table.read();
+            check_add_column_too_many_columns(public_column_count(&stored) + 1)?;
+            let Some(mut added) = check_and_create_new_column(
+                &stored,
+                ident,
+                column,
+                built_type,
+                position,
+                if_not_exists,
+                self.context,
+            )?
+            else {
+                return Ok(());
+            };
+            // Go `CheckAfterPositionExists`.
+            super::column::locate_offset_to_move(stored.columns.len(), position, &stored)?;
+            let bdr_role = self
+                .snapshot()?
+                .get(&key::bdr_role_kv_key())
+                .map_err(DdlPlanError::from)?
+                .unwrap_or_default();
+            crate::cluster_bdr::admit_add_column(&bdr_role, ident.schema.original(), &column.options)?;
+            // Go `columnDefToCol(ctx, len(t.Cols()), ...)`: the owner allocates
+            // the id and moves the column.
+            added.id = 0;
+            added.offset = public_column_count(&stored) as i64;
+            added.state = SchemaState::NONE;
+            let mut job = self.table_job(ActionType::ACTION_ADD_COLUMN, &schema, &stored);
+            let involving = super::materialized_view::materialized_view_log_involving_schema_info(
+                &*self.info_schema()?,
+                ident.schema.lowercase(),
+                &stored,
+            );
+            if !involving.is_empty() {
+                job.involving_schema_info = GoSharedSlice::from_vec(involving);
+            }
+            (job, added)
+        };
+        self.do_ddl_job2(
             job,
-            args: JobArgsValue::TableColumn(Some(args)),
-            id_allocated: true,
-        }),
-        Vec::new(),
-    )))
+            JobArgsValue::TableColumn(Some(GoShared::new(tidb_model::TableColumnArgs {
+                col: Some(GoShared::new(added)),
+                pos: Some(GoShared::new(tidb_ast::JobColumnPosition::from_statement(position))),
+                ignore_existence_err: if_not_exists,
+                ..tidb_model::TableColumnArgs::default()
+            }))),
+        )
+    }
 }
 
 /// What Go `checkAddColumn` found: the table, the column already appended
@@ -124,15 +117,8 @@ fn check_add_column(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<Result<AddColumnTarget, (bool, DdlPlanError)>, DdlPlanError> {
-    let info = checked_job_table(txn, active, true)?.read().clone();
-    let args = tidb_model::get_table_column_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("ADD COLUMN job has nil args".to_owned()),
-            )
-        })?;
+    let info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
+    let args = job_args(active, tidb_model::get_table_column_args)?;
     let (name, if_not_exists, position) = {
         let args = args.read();
         (
@@ -169,7 +155,7 @@ fn check_add_column(
 }
 
 /// Go `checkUnsupportedCharsetForTiFlash`.
-fn check_unsupported_charset_for_tiflash(
+pub(super) fn check_unsupported_charset_for_tiflash(
     info: &TableInfo,
     column: &tidb_model::ColumnInfo,
 ) -> Result<(), DdlPlanError> {
@@ -250,7 +236,7 @@ fn acquire_mlog_base_mv_refresh_lock(
         return Ok(());
     };
     let base_id = log.read().base_table_id;
-    let base = super::materialized_view::get_table_info(txn, base_id, active.job.schema_id)?;
+    let base = get_table_info(txn, base_id, active.job.schema_id)?;
     if base.materialized_view.is_none() {
         return Ok(());
     }
@@ -299,11 +285,10 @@ pub(super) fn on_add_column(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
     worker: &DdlStepWorker,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     if active.job.is_rollingback() {
-        return drop_column::on_drop_column(txn, catalog, active, start_ts);
+        return drop_column::on_drop_column(txn, catalog, active);
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/errorBeforeDecodeArgs").is_some_and(|val| val.bool()) {
         return Err(DdlPlanError::plain_refusal("occur an error before decode args"));
@@ -376,7 +361,6 @@ pub(super) fn on_add_column(
             added
         }
     };
-    let database_id = active.job.schema_id;
     let original_state = column.read().state;
     let next = match original_state {
         SchemaState::NONE => SchemaState::DELETE_ONLY,
@@ -387,7 +371,7 @@ pub(super) fn on_add_column(
             return Err(DdlPlanError::from(
                 tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                     FormatArg::from("column"),
-                    FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                    schema_state_arg(state),
                 ]),
             ))
         }
@@ -407,7 +391,7 @@ pub(super) fn on_add_column(
     if matches!(next, SchemaState::DELETE_ONLY | SchemaState::PUBLIC) {
         check_table_info_or_cancel(active, &mut info)?;
     }
-    let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, &mut info, true)?;
     if next != SchemaState::PUBLIC {
         active.job.schema_state = next;
         if next == SchemaState::WRITE_REORGANIZATION {
@@ -415,22 +399,16 @@ pub(super) fn on_add_column(
         }
         return Ok(action_step(write));
     }
-    if !tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string().go_to_lower()) {
-        append_schema_change_mutations(txn, active.job.id, &[(
-                notifier_sub_job_id(&active.job),
-                SchemaChangeEvent::add_columns(
-                    info.clone_like_go(),
-                    vec![column.read().clone_like_go()],
-                ),
-            )])?;
-    }
-    active.job.finish_table_job(
-        JobState::DONE,
-        SchemaState::PUBLIC,
-        write.schema_version,
-        Some(GoShared::new(info.clone())),
-    );
-    Ok(action_step(write))
+    async_notify_event(
+        txn,
+        SchemaChangeEvent::add_columns(
+            info.clone_like_go(),
+            vec![column.read().clone_like_go()],
+        ),
+        &active.job,
+        NO_SUB_JOB,
+    )?;
+    Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
 }
 
 /// Go `rollingbackAddColumn`: before the column exists the job is
@@ -438,7 +416,6 @@ pub(super) fn on_add_column(
 pub(super) fn rollingback_add_column(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let AddColumnTarget { mut info, column, .. } =
         check_add_column(txn, active)?.map_err(|(_, error)| error)?;
@@ -459,14 +436,7 @@ pub(super) fn rollingback_add_column(
             ..tidb_model::TableColumnArgs::default()
         },
     );
-    let database_id = active.job.schema_id;
-    let write = update_version_and_table_info(txn,
-        active,
-        database_id,
-        &mut info,
-        original_state != SchemaState::DELETE_ONLY,
-        start_ts,
-    )?;
+    let write = update_version_and_table_info(txn, active, &mut info, original_state != SchemaState::DELETE_ONLY)?;
     active.job.state = JobState::ROLLINGBACK;
     Ok(PersistedDdlActionStep {
         write,
@@ -477,4 +447,85 @@ pub(super) fn rollingback_add_column(
         )),
         reorg: None,
     })
+}
+
+/// Go `checkAndCreateNewColumn`. `None` when
+/// the column exists and `if_not_exists` notes so.
+#[allow(clippy::too_many_arguments)]
+fn check_and_create_new_column(
+    info: &TableInfo,
+    ident: &tidb_model::Ident,
+    column: &tidb_ast::ColumnDef,
+    built_type: Option<&tidb_datatype::FieldType>,
+    position: &tidb_ast::ColumnPosition,
+    if_not_exists: bool,
+    context: &dyn DdlSessionContext,
+) -> Result<Option<tidb_model::ColumnInfo>, DdlPlanError> {
+    let schema = ident.schema.original();
+    check_unsupported_column_constraint(column, schema, ident.name.original())?;
+    // Go `table.FindCol`: `strings.EqualFold(col.Name.O, name)`, so `s`
+    // finds an existing `ſ` here although CREATE TABLE keys by `.L`.
+    if info.columns.iter_deref().any(|candidate| {
+        let candidate = candidate.read();
+        candidate.state == SchemaState::PUBLIC
+            && tidb_hack::GoCaseCompare::go_equal_fold(candidate.name.original(), &column.name)
+    }) {
+        let error = tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
+            .gen_with_stack_by_args(&[column.name.clone().into()]);
+        if if_not_exists {
+            context.append_sql_warn(crate::real_tikv_ddl::ddl_note(error));
+            return Ok(None);
+        }
+        return Err(error.into());
+    }
+    tidb_ddl_build::table_info_build::check_new_column_attributes(info, column, built_type)?;
+    tidb_ddl_build::check_too_long_identifier(&column.name)?;
+    let added = tidb_ddl_build::table_info_build::create_new_column(
+        &context.metabuild_context(),
+        schema,
+        info,
+        column,
+        built_type,
+        position,
+        context.enable_check_constraint(),
+    )?;
+    add_column::check_unsupported_charset_for_tiflash(info, &added)?;
+    Ok(Some(added))
+}
+
+/// Go `checkUnsupportedColumnConstraint`: the column options ADD COLUMN
+/// refuses, checked before the column's name.
+fn check_unsupported_column_constraint(
+    column: &tidb_ast::ColumnDef,
+    schema: &str,
+    table: &str,
+) -> Result<(), DdlPlanError> {
+    for option in &column.options {
+        let constraint = match option {
+            tidb_ast::ColumnOption::AutoIncrement => "AUTO_INCREMENT",
+            tidb_ast::ColumnOption::InlineKey(key) => match key.kind {
+                tidb_ast::InlineKeyKind::Primary { .. } => "PRIMARY KEY",
+                tidb_ast::InlineKeyKind::Unique => "UNIQUE KEY",
+            },
+            tidb_ast::ColumnOption::AutoRandom(_) => {
+                // `ErrInvalidAutoRandom.GenWithStackByArgs(AutoRandomAlterAddColumn)`.
+                return Err(coded_refusal(
+                    &tidb_dbterror::ERR_INVALID_AUTO_RANDOM,
+                    format!(
+                        "Invalid auto random: unsupported add column '{}' constraint AUTO_RANDOM when altering '{schema}.{table}'",
+                        column.name
+                    ),
+                ));
+            }
+            _ => continue,
+        };
+        return Err(coded_refusal(
+            &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMN,
+            format!(
+                "unsupported add column '{}' constraint {constraint} when altering '{schema}.{table}'",
+                column.name
+            ),
+        ));
+    }
+    Ok(())
 }

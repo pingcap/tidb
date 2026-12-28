@@ -13,6 +13,10 @@ use super::{parse_soft_limit_text, parse_work_mode_text, MemArbitrator, MemStats
 /// Process-wide `tidb_server_memory_limit` value.
 pub static SERVER_MEMORY_LIMIT: AtomicU64 = AtomicU64::new(0);
 
+/// Go `memory.QueryForceDisk`: how many times a statement went to disk because
+/// it exceeded its memory quota.
+pub static QUERY_FORCE_DISK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
 /// Go `memory.ServerMemoryLimitOriginText`: the normalized text the last
 /// `tidb_server_memory_limit` `SetGlobal` stored, which its `GetGlobal` reads.
 static SERVER_MEMORY_LIMIT_ORIGIN_TEXT: tidb_goruntime::sync::RwLock<String> = tidb_goruntime::sync::RwLock::new(String::new());

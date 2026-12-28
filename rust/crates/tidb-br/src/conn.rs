@@ -144,7 +144,7 @@ pub fn get_all_tikv_stores_with_retry(
 /// PD's error.
 pub fn get_current_ts_from_pd(ctx: &Context, pd_client: &dyn PdClient) -> Result<u64> {
     let (p, l) = pd_client.get_ts(ctx)?;
-    Ok(crate::pdclient::compose_ts(p, l))
+    Ok(tikv_client::oracle::compose_ts(p, l))
 }
 
 /// Go `util.GetCurrentTsFromPDWithRetry`.

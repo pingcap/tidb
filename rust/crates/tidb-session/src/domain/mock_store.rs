@@ -173,6 +173,12 @@ impl MockStoreDomain {
         Self::boot(testkit_config()?, users, 0)
     }
 
+    /// Go `StatsHandle().InitStatsDone`.
+    #[cfg(test)]
+    pub(crate) fn init_stats_done(&self) -> tidb_stats_handle_syncload::stats_watch::AsyncStatsLoaderInit {
+        self.stack.loops.async_stats_loader.initialization()
+    }
+
     /// The session factory of this domain's node: Go's server, which opens
     /// each connection's session on the store.
     #[must_use]
@@ -192,6 +198,9 @@ impl MockStoreDomain {
         // A node's accounts are its store's `mysql.user`: the fixture's are
         // made the store's own, as Go's tests run `CREATE USER`.
         super::cluster_session_node::provision_accounts(&stack.factory, &accounts)?;
+        // Go `Server.Run` serves once the statistics are loaded; a statement
+        // run earlier has its ANALYZE replaced by that load.
+        stack.loops.async_stats_loader.initialization().wait(|| false);
         // Go `BootstrapSession`'s last step, which testkit's `CreateMockStore`
         // runs too.
         stack.dist_task_loop = Some(stack.factory.init_dist_task_loop()?);

@@ -24,6 +24,7 @@ use crate::expression::Expression;
 use crate::wrap_cast::type_of;
 use crate::EvalError;
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
+use tidb_mysql::consts::MaxDatetimeWidthNoFsp;
 use tidb_proto::tipb::ScalarFuncSig;
 
 /// Go `inFunctionClass`.
@@ -401,7 +402,7 @@ impl FunctionClass for GetVarFunctionClass {
             EvalType::Decimal => bf.tp.set_flen_under_limit(self.tp.flen()),
             EvalType::Datetime => {
                 if self.tp.code() == FieldTypeCode::Datetime {
-                    let mut fsp = self.tp.flen() - MAX_DATETIME_WIDTH_NO_FSP;
+                    let mut fsp = self.tp.flen() - MaxDatetimeWidthNoFsp;
                     if fsp > 0 {
                         fsp -= 1;
                     }
@@ -422,8 +423,6 @@ impl FunctionClass for GetVarFunctionClass {
     }
 }
 
-/// Go `mysql.MaxDatetimeWidthNoFsp`.
-const MAX_DATETIME_WIDTH_NO_FSP: i64 = 19;
 
 /// Go `BuildGetVarFunction`.
 pub fn build_get_var_function(

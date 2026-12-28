@@ -67,8 +67,8 @@ fn test_show_via_sql() {
         for (row, table) in rows.iter().zip(tables) {
             assert_eq!(row[0], Datum::new_string_datum("tpcc"));
             assert_eq!(row[1], Datum::new_string_datum(table));
-            assert_eq!(row[2], Datum::Int(0));
-            assert_eq!(row[3], Datum::Int(0));
+            assert_eq!(row[2], Datum::UInt(0));
+            assert_eq!(row[3], Datum::UInt(0));
             assert_eq!(row[4], Datum::Null);
             let Datum::Time(end) = row[5] else {
                 panic!("datetime result")

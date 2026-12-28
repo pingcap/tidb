@@ -16,13 +16,12 @@
 //! this connection's session, its nested statements and its statistics.
 
 use tidb_context::WarningLevel;
+use tidb_errno::errcode::ErrUnknown;
 use tidb_executor::sessionctx::SessionContext as _;
 use tidb_terror::MysqlError;
 
 use super::{ClusterServerSession};
 
-/// Go `errors.New` / `errors.NewNoStackErrorf` through `AppendWarning`.
-const ER_UNKNOWN_ERROR: u16 = 1105;
 
 impl tidb_executor::plan_replayer::PlanReplayerLoadSession for ClusterServerSession<'_> {
     fn load_session_vars(&self) -> &tidb_variable::SessionVars {
@@ -34,7 +33,7 @@ impl tidb_executor::plan_replayer::PlanReplayerLoadSession for ClusterServerSess
     }
 
     fn append_load_warning(&mut self, message: String) {
-        self.session.append_warning(WarningLevel::Warning, ER_UNKNOWN_ERROR, message);
+        self.session.append_warning(WarningLevel::Warning, ErrUnknown, message);
     }
 
     fn set_load_global_sys_var(&mut self, name: &str, value: String) -> Result<(), MysqlError> {

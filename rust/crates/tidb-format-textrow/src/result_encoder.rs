@@ -24,27 +24,27 @@ use tidb_charset::{Charset, Encoding, TransformOp};
 /// These are collation IDs rather than character-set IDs because the Go
 /// `ResultEncoder` receives `dumpCharset`/`UpdateDataEncoding` values from
 /// column metadata and resolves them through `GetCharsetInfoByID`.
-pub const UTF8MB4_DEFAULT_COLLATION_ID: u16 = 46;
+pub const UTF8MB4_DEFAULT_COLLATION_ID: u16 = tidb_mysql::charset::UTF8MB4DefaultCollationID as u16;
 /// The `utf8mb4_general_ci` collation ID.
 pub const UTF8MB4_GENERAL_CI_COLLATION_ID: u16 = 45;
 /// The `utf8mb4_unicode_ci` collation ID.
 pub const UTF8MB4_UNICODE_CI_COLLATION_ID: u16 = 224;
 /// The default collation ID for `latin1`.
-pub const LATIN1_DEFAULT_COLLATION_ID: u16 = 47;
+pub const LATIN1_DEFAULT_COLLATION_ID: u16 = tidb_mysql::charset::Latin1DefaultCollationID as u16;
 /// The default collation ID for `ascii`.
-pub const ASCII_DEFAULT_COLLATION_ID: u16 = 65;
+pub const ASCII_DEFAULT_COLLATION_ID: u16 = tidb_mysql::charset::ASCIIDefaultCollationID as u16;
 /// The default collation ID for `utf8`/`utf8mb3`.
-pub const UTF8_DEFAULT_COLLATION_ID: u16 = 83;
+pub const UTF8_DEFAULT_COLLATION_ID: u16 = tidb_mysql::charset::UTF8DefaultCollationID as u16;
 /// The `utf8_general_ci` collation ID.
 pub const UTF8_GENERAL_CI_COLLATION_ID: u16 = 33;
 /// The `utf8_unicode_ci` collation ID.
 pub const UTF8_UNICODE_CI_COLLATION_ID: u16 = 192;
 /// The default collation ID for `binary`.
-pub const BINARY_DEFAULT_COLLATION_ID: u16 = 63;
+pub const BINARY_DEFAULT_COLLATION_ID: u16 = tidb_mysql::charset::BinaryDefaultCollationID as u16;
 /// The default `gbk_bin` collation ID.
 pub const GBK_DEFAULT_COLLATION_ID: u16 = 28;
 /// MySQL's GB18030 default collation ID.
-pub const GB18030_DEFAULT_COLLATION_ID: u16 = 248;
+pub const GB18030_DEFAULT_COLLATION_ID: u16 = tidb_mysql::charset::GB18030DefaultCollationID as u16;
 
 /// Character sets that can be emitted by the result protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

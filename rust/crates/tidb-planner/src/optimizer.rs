@@ -190,9 +190,8 @@ pub trait OptimizeContext:
     fn enable_parallel_apply(&self) -> bool;
     /// Go `SessionVars.ExecutorConcurrency`.
     fn executor_concurrency(&self) -> usize;
-    /// Go `SessionVars.TxnCtx.IsPessimistic || ...`: whether a transaction
-    /// is active (the UnionScan elimination reads it).
-    fn in_transaction(&self) -> bool;
+    /// Go `SessionVars.PessimisticLockEligible`.
+    fn pessimistic_lock_eligible(&self) -> bool;
     /// Go `SessionVars.IsAllocValid()`.
     fn is_alloc_valid(&self) -> bool;
     /// Go `SessionVars.SetAlloc(nil)` / `ClearAlloc`.
@@ -788,7 +787,7 @@ pub fn physical_optimize<C: OptimizeContext>(
     crate::post_optimize::merge_continuous_selections(&mut physical);
     // Go postOptimize: eliminateUnionScanAndLock (the UnionScan half).
     let mut physical =
-        crate::post_optimize::eliminate_union_scan_and_lock(physical, ctx.in_transaction());
+        crate::post_optimize::eliminate_union_scan_and_lock(physical, ctx.pessimistic_lock_eligible());
     // Go postOptimize: avoidColumnEvaluatorForProjBelowUnion.
     crate::post_optimize::avoid_column_evaluator_for_proj_below_union(&mut physical);
     tidb_planner_core_operator_physicalop::shuffle::install_receivers(&mut physical, plan_ids)?;
@@ -841,8 +840,8 @@ struct InitStats<'a> {
     /// before that point.
     demanded: Option<&'a hashbrown::HashMap<tidb_model::TableItemID, bool>>,
     context: &'a StmtContext,
-    /// Whether this walk records the statement's used statistics (Go
-    /// `initStats`' `RecordUsedInfo` and `recordUsedItemStatsStatus`). Go
+    /// Whether this walk stands for Go's `initStats` of the sources, which
+    /// counts its pseudo estimations. Go
     /// initializes a source when its statistics are derived, after the
     /// partition processor; the walk this port runs before the logical rules
     /// would record a statically pruned table's logical id, so it does not.
@@ -1032,20 +1031,8 @@ impl InitStats<'_> {
         );
         let statistics = statistic_table.as_deref();
         let row_count = crate::stats::stats_table::realtime_row_count(statistics);
-        // Go `initStats`: the statement's `UsedStatsInfo` entry for this
-        // source's physical table, `PseudoVersion` (0) for a pseudo table.
         if self.record_used_stats {
             crate::stats::stats_table::count_pseudo_estimation(statistics);
-            self.context.record_used_stats_info(
-                source.physical_table_id,
-                self.catalog
-                    .get_tbl_info_for_used_stats_by_physical_id(source.physical_table_id),
-                statistics
-                    .filter(|statistics| !statistics.hist_coll.pseudo)
-                    .map_or(0, |statistics| statistics.version),
-                row_count as i64,
-                statistics.map_or(0, |statistics| statistics.hist_coll.modify_count),
-            );
         }
         // Retain Go's loaded subset, including empty and TopN-only payloads.
         // The cache's explicit status excludes evicted metadata from NDV
@@ -1169,6 +1156,10 @@ impl StatementUsedStats<'_> {
 impl tidb_planner_core_operator_logicalop::plan_context::UsedStatsRecorder
     for StatementUsedStats<'_>
 {
+    fn record_used_info(&self, physical_table_id: i64, statistics: Option<&tidb_stats::Table>) {
+        crate::stats::stats_table::record_used_info(self.context, self.catalog, physical_table_id, statistics);
+    }
+
     fn record_used_item(
         &self,
         physical_table_id: i64,
@@ -1469,6 +1460,13 @@ pub fn optimize_built_logical(
     impl tidb_planner_core_operator_logicalop::plan_context::UsedStatsRecorder
         for PlannerStatisticsLoad<'_>
     {
+        fn record_used_info(&self, physical_table_id: i64, statistics: Option<&tidb_stats::Table>) {
+            if self.records_used_items.get() {
+                StatementUsedStats { catalog: self.catalog, context: self.context }
+                    .record_used_info(physical_table_id, statistics);
+            }
+        }
+
         fn record_used_item(
             &self,
             physical_table_id: i64,

@@ -208,7 +208,7 @@ mod tests {
             "tidb_enable_enhanced_security".to_owned(),
             SysVar {
                 scope: SysVarScope::None,
-                value: tidb_sem_v2::OFF.to_owned(),
+                value: tidb_vardef::tidb_vars::OFF.to_owned(),
             },
         );
         tidb_sem_v2::set_sys_var_registry(Some(Arc::new(Registry(Mutex::new(variables)))));

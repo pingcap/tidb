@@ -140,7 +140,7 @@ fn checkpoint_backup_runner() {
 fn lock_data(p: i64, l: i64) -> Vec<u8> {
     format!(
         "{{\"lock-id\":{},\"expire-at\":{}}}",
-        crate::pdclient::compose_ts(p, l),
+        tikv_client::oracle::compose_ts(p, l),
         p + 10
     )
     .into_bytes()

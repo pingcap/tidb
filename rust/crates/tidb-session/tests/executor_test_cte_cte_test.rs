@@ -67,6 +67,40 @@ fn test_cte_iteration_mem_tracker() {
     tk.must_exec("set global tidb_mem_oom_action = default;");
 }
 
+/// Go `TestSpillToDisk`: a recursive UNION DISTINCT whose storages go to disk
+/// gives every row once. Go draws the rows from `rand.Intn(100)`; any values
+/// in that range serve. The spills show in `MEMORY_USAGE` too, whose
+/// `QUERY_FORCE_DISK` was always 0.
+#[test]
+fn test_spill_to_disk() {
+    let mut tk = TestKit::new();
+    tk.must_exec("SET GLOBAL tidb_enable_tmp_storage_on_oom = 1");
+    tk.must_exec("use test;");
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/testCTEStorageSpill", "return(true)");
+
+    let row_num = 1000;
+    let vals: Vec<i32> = (0..row_num).map(|i| (i * 37) % 100).collect();
+    let list: Vec<String> = vals.iter().map(|v| format!("({v})")).collect();
+    tk.must_exec("create table t1(c1 int);");
+    tk.must_exec(&format!("insert into t1 values{}", list.join(", ")));
+    let force_disk = "select query_force_disk from information_schema.memory_usage";
+    let before: i64 = tk.must_query(force_disk).rows()[0][0].parse().unwrap();
+    tk.must_exec("set tidb_mem_quota_query = 40000;");
+    tk.must_exec("set cte_max_recursion_depth = 500000;");
+    let rows = tk.must_query(&format!(
+        "with recursive cte1 as (select c1 from t1 union select c1 + 1 c1 from cte1 where c1 < {row_num}) select c1 from cte1 order by c1;"
+    ));
+    let (mem, disk) = tk.session().stmt_ctx_trackers().expect("the statement's trackers");
+    assert!(mem.max_consumed() > 0);
+    assert!(disk.max_consumed() > 0);
+    let want: Vec<String> = (0..=row_num).map(|i| i.to_string()).collect();
+    rows.check(want);
+
+    tk.must_exec("set tidb_mem_quota_query = 1073741824;");
+    let after: i64 = tk.must_query(force_disk).rows()[0][0].parse().unwrap();
+    assert!(after > before, "{before} -> {after}");
+}
+
 /// Go `TestCTEIssue49096`: a panic in a CTE reader's Close
 /// (`mock_cte_exec_panic_avoid_deadlock`, holding the producer) neither
 /// deadlocks the statement's other reader of that CTE nor fails the INSERT

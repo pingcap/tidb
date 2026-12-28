@@ -12,24 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/planner/core/planbuilder.go`'s SHOW output schemas:
-//! `buildShowSchema`, `convert2OutputSchemasAndNames`, `buildColumnWithName`
-//! and the fixed schemas `buildShowSchema` delegates to.
+//! Go `pkg/planner/core/planbuilder.go`'s fixed output schemas: the
+//! `build...Schema` and `build...Fields` of the statements that answer rows
+//! of their own, over `buildColumnWithName` and
+//! `convert2OutputSchemasAndNames`.
 
-use tidb_ast::{Expr, ShowStmt, ShowStmtType};
+use tidb_ast::{BrieKind, Expr, ShowStmt, ShowStmtType};
 use tidb_charset::Collation;
 use tidb_datatype::{FieldNameMetadata, IdentifierMetadata};
 use tidb_datatype::{FieldName, FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
-
-/// Go `metadef.InformationSchemaName`, the `DBName` of every
-/// `buildColumnWithName` field.
-const INFORMATION_SCHEMA: &str = "INFORMATION_SCHEMA";
+use tidb_mysql::consts::MaxBlobWidth;
 
 /// Go `mysql.MaxDatabaseNameLength`, `MaxTableNameLength` and
 /// `MaxColumnNameLength`.
 const MAX_NAME_LENGTH: i64 = 64;
+
+
+/// A plan's `Schema()` and `OutputNames()`, one name per column.
+pub type PlanSchema = (Schema, Vec<FieldName>);
+
+/// The displayed name and type of each column of a plan's result.
+pub fn result_columns((schema, names): &PlanSchema) -> Vec<(String, FieldType)> {
+    names
+        .iter()
+        .zip(&schema.columns)
+        .map(|(name, column)| {
+            let field_type = column.ret_type.as_deref().expect("a schema column has a type");
+            (name.names.column.original.to_string(), field_type.clone())
+        })
+        .collect()
+}
 
 /// Go `columnsWithNames`: columns and their names, appended in step.
 #[derive(Default)]
@@ -46,20 +60,15 @@ impl ColumnsWithNames {
     }
 
     /// Go `col2Schema()` with its `names`.
-    fn into_schema(self) -> (Schema, Vec<FieldName>) {
+    fn into_schema(self) -> PlanSchema {
         (Schema::new(self.cols), self.names)
     }
 }
 
 /// Go `types.DefaultCharsetForType`.
-fn default_collation_for_type(tp: FieldTypeCode) -> Collation {
+fn default_charset_for_type(tp: FieldTypeCode) -> Collation {
     match tp {
-        FieldTypeCode::VarString
-        | FieldTypeCode::String
-        | FieldTypeCode::Varchar
-        | FieldTypeCode::Enum
-        | FieldTypeCode::Set
-        | FieldTypeCode::Json => Collation::Utf8Mb4Bin,
+        FieldTypeCode::VarString | FieldTypeCode::String | FieldTypeCode::Varchar => Collation::Utf8Mb4Bin,
         _ => Collation::Binary,
     }
 }
@@ -76,7 +85,7 @@ fn build_column_with_name(
     let (collation, flags) = if matches!(tp, FieldTypeCode::Varchar | FieldTypeCode::Blob) {
         (Collation::Utf8Mb4Bin, 0)
     } else {
-        (default_collation_for_type(tp), FieldTypeFlags::UNSIGNED)
+        (default_charset_for_type(tp), FieldTypeFlags::UNSIGNED)
     };
     let mut field_type = FieldType::new(tp);
     field_type.set_collation(collation);
@@ -84,7 +93,7 @@ fn build_column_with_name(
     field_type.set_decimal(0);
     field_type.set_flag(flags);
     let name = FieldName::new(FieldNameMetadata {
-        database: IdentifierMetadata::new(INFORMATION_SCHEMA),
+        database: IdentifierMetadata::new(tidb_infoschema::infoschema_meta::INFORMATION_SCHEMA),
         table: IdentifierMetadata::new(table_name),
         column: IdentifierMetadata::new(name),
         ..FieldNameMetadata::default()
@@ -92,7 +101,7 @@ fn build_column_with_name(
     (Column::new(0, field_type), name)
 }
 
-fn fixed_schema(table_name: &str, columns: &[(&str, FieldTypeCode, i64)]) -> (Schema, Vec<FieldName>) {
+fn fixed_schema(table_name: &str, columns: &[(&str, FieldTypeCode, i64)]) -> PlanSchema {
     let mut schema = ColumnsWithNames::default();
     for &(name, tp, size) in columns {
         schema.append(build_column_with_name(table_name, name, tp, size));
@@ -101,7 +110,7 @@ fn fixed_schema(table_name: &str, columns: &[(&str, FieldTypeCode, i64)]) -> (Sc
 }
 
 /// Go `buildShowProcedureSchema`.
-fn build_show_procedure_schema() -> (Schema, Vec<FieldName>) {
+fn build_show_procedure_schema() -> PlanSchema {
     use FieldTypeCode::{Blob, Datetime, Varchar};
     fixed_schema(
         "ROUTINES",
@@ -122,7 +131,7 @@ fn build_show_procedure_schema() -> (Schema, Vec<FieldName>) {
 }
 
 /// Go `buildShowTriggerSchema`.
-fn build_show_trigger_schema() -> (Schema, Vec<FieldName>) {
+fn build_show_trigger_schema() -> PlanSchema {
     use FieldTypeCode::{Blob, Datetime, Varchar};
     fixed_schema(
         "TRIGGERS",
@@ -143,7 +152,7 @@ fn build_show_trigger_schema() -> (Schema, Vec<FieldName>) {
 }
 
 /// Go `buildShowEventsSchema`.
-fn build_show_events_schema() -> (Schema, Vec<FieldName>) {
+fn build_show_events_schema() -> PlanSchema {
     use FieldTypeCode::{Datetime, Int24, Varchar};
     fixed_schema(
         "EVENTS",
@@ -168,7 +177,7 @@ fn build_show_events_schema() -> (Schema, Vec<FieldName>) {
 }
 
 /// Go `buildShowWarningsSchema`.
-fn build_show_warnings_schema() -> (Schema, Vec<FieldName>) {
+fn build_show_warnings_schema() -> PlanSchema {
     use FieldTypeCode::{Long, Varchar};
     fixed_schema(
         "WARNINGS",
@@ -179,18 +188,18 @@ fn build_show_warnings_schema() -> (Schema, Vec<FieldName>) {
 /// Go `buildTableRegionsSchema`.
 /// Go master `buildCompareMaterializedView`'s schema when the result is not
 /// written to an OUTPUT table: one `compare result` string.
-pub fn build_compare_materialized_view_schema() -> (Schema, Vec<FieldName>) {
-    fixed_schema("", &[("compare result", FieldTypeCode::String, tidb_mysql::consts::MaxBlobWidth as i64)])
+pub fn build_compare_materialized_view_schema() -> PlanSchema {
+    fixed_schema("", &[("compare result", FieldTypeCode::String, MaxBlobWidth)])
 }
 
 /// Go master `refreshObserveSchema`: REFRESH ... DRY RUN / WITH PROFILE's
 /// one `refresh steps` string.
-pub fn build_refresh_observe_schema() -> (Schema, Vec<FieldName>) {
-    fixed_schema("", &[("refresh steps", FieldTypeCode::String, tidb_mysql::consts::MaxBlobWidth as i64)])
+pub fn build_refresh_observe_schema() -> PlanSchema {
+    fixed_schema("", &[("refresh steps", FieldTypeCode::String, MaxBlobWidth)])
 }
 
 /// Go `buildShowTrafficJobsSchema`.
-pub fn build_show_traffic_jobs_schema() -> (Schema, Vec<FieldName>) {
+pub fn build_show_traffic_jobs_schema() -> PlanSchema {
     use FieldTypeCode::{Datetime, Varchar};
     fixed_schema(
         "",
@@ -207,8 +216,233 @@ pub fn build_show_traffic_jobs_schema() -> (Schema, Vec<FieldName>) {
     )
 }
 
+/// Go `buildShowDDLFields`.
+pub fn build_show_ddl_fields() -> PlanSchema {
+    use FieldTypeCode::{LongLong, Varchar};
+    fixed_schema(
+        "",
+        &[
+            ("SCHEMA_VER", LongLong, 4),
+            ("OWNER_ID", Varchar, 64),
+            ("OWNER_ADDRESS", Varchar, 32),
+            ("RUNNING_JOBS", Varchar, 256),
+            ("SELF_ID", Varchar, 64),
+            ("QUERY", Varchar, 256),
+        ],
+    )
+}
+
+/// Go `buildRecoverIndexFields`.
+pub fn build_recover_index_fields() -> PlanSchema {
+    fixed_schema("", &[("ADDED_COUNT", FieldTypeCode::LongLong, 4), ("SCAN_COUNT", FieldTypeCode::LongLong, 4)])
+}
+
+/// Go `buildCleanupIndexFields`.
+pub fn build_cleanup_index_fields() -> PlanSchema {
+    fixed_schema("", &[("REMOVED_COUNT", FieldTypeCode::LongLong, 4)])
+}
+
+/// Go `buildSplitRegionsSchema`.
+pub fn build_split_regions_schema() -> PlanSchema {
+    fixed_schema("", &[("TOTAL_SPLIT_REGION", FieldTypeCode::LongLong, 4), ("SCATTER_FINISH_RATIO", FieldTypeCode::Double, 8)])
+}
+
+/// Go `buildDistributeTableSchema`.
+pub fn build_distribute_table_schema() -> PlanSchema {
+    fixed_schema("", &[("JOB_ID", FieldTypeCode::LongLong, 4)])
+}
+
+/// Go `buildShowDDLJobQueriesFields`.
+pub fn build_show_ddl_job_queries_fields() -> PlanSchema {
+    fixed_schema("", &[("QUERY", FieldTypeCode::Varchar, 256)])
+}
+
+/// Go `buildShowDDLJobQueriesWithRangeFields`.
+pub fn build_show_ddl_job_queries_with_range_fields() -> PlanSchema {
+    fixed_schema("", &[("JOB_ID", FieldTypeCode::Varchar, 64), ("QUERY", FieldTypeCode::Varchar, 256)])
+}
+
+/// Go `buildShowSlowSchema`.
+pub fn build_show_slow_schema() -> PlanSchema {
+    use FieldTypeCode::{Double, Duration, LongLong, Timestamp, Tiny, Varchar};
+    let size = |tp: FieldTypeCode| tp.get_default_field_length_and_decimal().0;
+    fixed_schema(
+        "",
+        &[
+            ("SQL", Varchar, 4096),
+            ("START", Timestamp, size(Timestamp)),
+            ("DURATION", Duration, size(Duration)),
+            ("DETAILS", Varchar, 256),
+            ("SUCC", Tiny, size(Tiny)),
+            ("CONN_ID", LongLong, size(LongLong)),
+            ("TRANSACTION_TS", LongLong, size(LongLong)),
+            ("USER", Varchar, 32),
+            ("DB", Varchar, 64),
+            ("TABLE_IDS", Varchar, 256),
+            ("INDEX_IDS", Varchar, 256),
+            ("INTERNAL", Tiny, size(Tiny)),
+            ("DIGEST", Varchar, 64),
+            ("SESSION_ALIAS", Varchar, 64),
+            ("IA_REMOTE_READ_SEGMENT_COUNT", LongLong, size(LongLong)),
+            ("IA_REMOTE_READ_SEGMENT_SIZE", LongLong, size(LongLong)),
+            ("IA_REMOTE_READ_SEGMENT_WAIT_TIME", Double, tidb_mysql::consts::MaxRealWidth),
+        ],
+    )
+}
+
+/// Go `buildCommandOnDDLJobsFields`, which `buildCancelDDLJobsFields`,
+/// `buildPauseDDLJobsFields` and `buildResumeDDLJobsFields` answer.
+pub fn build_command_on_ddl_jobs_fields() -> PlanSchema {
+    fixed_schema("", &[("JOB_ID", FieldTypeCode::Varchar, 64), ("RESULT", FieldTypeCode::Varchar, 128)])
+}
+
+/// Go `buildAdminShowBDRRoleFields`.
+pub fn build_admin_show_bdr_role_fields() -> PlanSchema {
+    fixed_schema("", &[("BDR_ROLE", FieldTypeCode::String, 1)])
+}
+
+/// Go `buildShowBackupMetaSchema`.
+fn build_show_backup_meta_schema() -> PlanSchema {
+    use FieldTypeCode::{Datetime, LongLong, Varchar};
+    fixed_schema(
+        "",
+        &[
+            ("Database", Varchar, 255),
+            ("Table", Varchar, 255),
+            ("Total_kvs", LongLong, LongLong.get_default_field_length_and_decimal().0),
+            ("Total_bytes", LongLong, LongLong.get_default_field_length_and_decimal().0),
+            ("Time_range_start", Datetime, Datetime.get_default_field_length_and_decimal().0),
+            ("Time_range_end", Datetime, Datetime.get_default_field_length_and_decimal().0),
+        ],
+    )
+}
+
+/// Go `buildShowBackupQuerySchema`.
+fn build_show_backup_query_schema() -> PlanSchema {
+    fixed_schema("", &[("Query", FieldTypeCode::Varchar, 4096)])
+}
+
+/// Go `buildBackupRestoreSchema`.
+fn build_backup_restore_schema(kind: BrieKind) -> PlanSchema {
+    use FieldTypeCode::{Datetime, LongLong, Varchar};
+    let size = |tp: FieldTypeCode| tp.get_default_field_length_and_decimal().0;
+    let mut columns = vec![
+        ("Destination", Varchar, 255),
+        ("Size", LongLong, size(LongLong)),
+        ("BackupTS", LongLong, size(LongLong)),
+    ];
+    if kind == BrieKind::Restore {
+        columns.push(("Cluster TS", LongLong, size(LongLong)));
+    }
+    columns.push(("Queue Time", Datetime, size(Datetime)));
+    columns.push(("Execution Time", Datetime, size(Datetime)));
+    fixed_schema("", &columns)
+}
+
+/// Go `buildBRIESchema`.
+pub fn build_brie_schema(kind: BrieKind) -> PlanSchema {
+    match kind {
+        BrieKind::ShowBackupMetadata => build_show_backup_meta_schema(),
+        BrieKind::ShowQuery => build_show_backup_query_schema(),
+        BrieKind::Backup | BrieKind::Restore => build_backup_restore_schema(kind),
+        _ => fixed_schema("", &[]),
+    }
+}
+
+/// Go `buildCalibrateResourceSchema`.
+pub fn build_calibrate_resource_schema() -> PlanSchema {
+    let tp = FieldTypeCode::LongLong;
+    fixed_schema("", &[("QUOTA", tp, tp.get_default_field_length_and_decimal().0)])
+}
+
+/// Go `buildAddQueryWatchSchema`.
+pub fn build_add_query_watch_schema() -> PlanSchema {
+    let tp = FieldTypeCode::LongLong;
+    fixed_schema("", &[("WATCH_ID", tp, tp.get_default_field_length_and_decimal().0)])
+}
+
+/// Go `buildChecksumTableSchema`.
+pub fn build_checksum_table_schema() -> PlanSchema {
+    use FieldTypeCode::{LongLong, Varchar};
+    fixed_schema(
+        "",
+        &[
+            ("Db_name", Varchar, 128),
+            ("Table_name", Varchar, 128),
+            ("Checksum_crc64_xor", LongLong, 22),
+            ("Total_kvs", LongLong, 22),
+            ("Total_bytes", LongLong, 22),
+        ],
+    )
+}
+
+/// The schema Go `buildPlanReplayer` gives every PLAN REPLAYER.
+pub fn plan_replayer_schema() -> PlanSchema {
+    fixed_schema("", &[("Item", FieldTypeCode::Varchar, 32), ("Value", FieldTypeCode::Varchar, MaxBlobWidth)])
+}
+
+/// The schema Go `buildRecommendIndex` gives RECOMMEND INDEX RUN.
+pub fn recommend_index_run_schema() -> PlanSchema {
+    use FieldTypeCode::{Blob, Varchar};
+    fixed_schema(
+        "",
+        &[
+            ("database", Varchar, 64),
+            ("table", Varchar, 64),
+            ("index_name", Varchar, 64),
+            ("index_columns", Varchar, 256),
+            ("est_index_size", Varchar, 256),
+            ("reason", Varchar, 256),
+            ("top_impacted_query", Blob, -1),
+            ("create_index_statement", Blob, -1),
+        ],
+    )
+}
+
+/// The schema Go `buildRecommendIndex` gives RECOMMEND INDEX SHOW.
+pub fn recommend_index_show_schema() -> PlanSchema {
+    use FieldTypeCode::Varchar;
+    fixed_schema("", &[("option", Varchar, 64), ("value", Varchar, 64), ("description", Varchar, 256)])
+}
+
+/// Go `PlanBuilder.buildTrace`: the schema of a TRACE, by its format or its
+/// optimizer trace target.
+///
+/// # Errors
+/// Go's message for an unknown format or target.
+pub fn build_trace(trace: &tidb_ast::TraceStmt) -> Result<PlanSchema, String> {
+    use FieldTypeCode::{String, Timestamp, Varchar};
+    if trace.trace_plan {
+        let column = match trace.trace_plan_target.as_str() {
+            "" => ("Dump_link", Varchar, 128),
+            "estimation" => ("CE_trace", Varchar, MaxBlobWidth),
+            "debug" => ("Debug_trace", Varchar, MaxBlobWidth),
+            _ => return Err("trace plan target should only be 'estimation'".to_owned()),
+        };
+        return Ok(fixed_schema("", &[column]));
+    }
+    let columns: &[(&str, FieldTypeCode, i64)] = match trace.format.as_str() {
+        "row" => &[("operation", String, MaxBlobWidth), ("startTS", String, MaxBlobWidth), ("duration", String, MaxBlobWidth)],
+        "json" => &[("operation", String, MaxBlobWidth)],
+        "log" => &[
+            ("time", Timestamp, MaxBlobWidth),
+            ("event", String, MaxBlobWidth),
+            ("tags", String, MaxBlobWidth),
+            ("spanName", String, MaxBlobWidth),
+        ],
+        _ => return Err("trace format should be one of 'row', 'log' or 'json'".to_owned()),
+    };
+    Ok(fixed_schema("", columns))
+}
+
+/// The schema Go `Explain.prepareSchema` builds over a format's field names.
+pub(crate) fn explain_fields(field_names: &[&str]) -> PlanSchema {
+    let columns: Vec<_> = field_names.iter().map(|name| (*name, FieldTypeCode::String, MaxBlobWidth)).collect();
+    fixed_schema("", &columns)
+}
+
 /// Go `buildTableRegionsSchema`.
-pub fn build_table_regions_schema() -> (Schema, Vec<FieldName>) {
+pub fn build_table_regions_schema() -> PlanSchema {
     use FieldTypeCode::{LongLong, Tiny, Varchar};
     fixed_schema(
         "",
@@ -231,7 +465,7 @@ pub fn build_table_regions_schema() -> (Schema, Vec<FieldName>) {
 }
 
 /// Go `buildTableDistributionSchema`.
-fn build_table_distribution_schema() -> (Schema, Vec<FieldName>) {
+fn build_table_distribution_schema() -> PlanSchema {
     use FieldTypeCode::{LongLong, Varchar};
     fixed_schema(
         "",
@@ -255,7 +489,7 @@ fn build_table_distribution_schema() -> (Schema, Vec<FieldName>) {
 }
 
 /// Go `buildShowNextRowID`.
-pub fn build_show_next_row_id() -> (Schema, Vec<FieldName>) {
+pub fn build_show_next_row_id() -> PlanSchema {
     use FieldTypeCode::{LongLong, Varchar};
     fixed_schema(
         "",
@@ -270,7 +504,7 @@ pub fn build_show_next_row_id() -> (Schema, Vec<FieldName>) {
 }
 
 /// Go `buildShowDDLJobsFields`.
-pub fn build_show_ddl_jobs_fields() -> (Schema, Vec<FieldName>) {
+pub fn build_show_ddl_jobs_fields() -> PlanSchema {
     use FieldTypeCode::{Datetime, LongLong, Varchar};
     fixed_schema(
         "",
@@ -387,7 +621,7 @@ pub fn convert2_output_schemas_and_names(
     names: &[&str],
     ftypes: &[FieldTypeCode],
     flags: &[u32],
-) -> (Schema, Vec<FieldName>) {
+) -> PlanSchema {
     let mut cols = Vec::with_capacity(names.len());
     let mut output_names = Vec::with_capacity(names.len());
     for (index, name) in names.iter().enumerate() {
@@ -403,7 +637,7 @@ pub fn convert2_output_schemas_and_names(
         let (flen, decimal) = tp.get_default_field_length_and_decimal();
         field_type.set_flen(flen);
         field_type.set_decimal(decimal);
-        field_type.set_collation(default_collation_for_type(tp));
+        field_type.set_collation(default_charset_for_type(tp));
         if let Some(flag) = flags.get(index) {
             field_type.set_flag(*flag);
         }
@@ -412,19 +646,19 @@ pub fn convert2_output_schemas_and_names(
     (Schema::new(cols), output_names)
 }
 
-fn typed_schema(columns: &[(&str, FieldTypeCode)]) -> (Schema, Vec<FieldName>) {
+fn typed_schema(columns: &[(&str, FieldTypeCode)]) -> PlanSchema {
     let (names, ftypes): (Vec<&str>, Vec<FieldTypeCode>) = columns.iter().copied().unzip();
     convert2_output_schemas_and_names(&names, &ftypes, &[])
 }
 
 /// Go `buildImportInto`: the file import's job result schema.
-pub fn build_import_into_schema() -> (Schema, Vec<FieldName>) {
+pub fn build_import_into_schema() -> PlanSchema {
     typed_schema(IMPORT_INTO_SCHEMA)
 }
 
 /// Go `buildShowSchema(s, isView, isSequence)`.
 #[must_use]
-pub fn build_show_schema(s: &ShowStmt, is_view: bool, is_sequence: bool) -> (Schema, Vec<FieldName>) {
+pub fn build_show_schema(s: &ShowStmt, is_view: bool, is_sequence: bool) -> PlanSchema {
     use FieldTypeCode::{
         Datetime, Double, Json, Long, LongLong, String as Str, Tiny, Varchar,
     };
@@ -855,5 +1089,18 @@ mod tests {
         });
         crate::preprocess::resolve_show_stmt(&mut grants, "", Some(("u1", "%"))).unwrap();
         assert_eq!(column_names(&build_show_schema(&grants, false, false).1), ["Grants for u1@%"]);
+    }
+
+    /// Go `buildBackupRestoreSchema`: the BACKUP and RESTORE result columns.
+    #[test]
+    fn backup_and_restore_columns() {
+        let names = |kind| result_columns(&build_brie_schema(kind)).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        assert_eq!(names(BrieKind::Backup), ["Destination", "Size", "BackupTS", "Queue Time", "Execution Time"]);
+        assert_eq!(names(BrieKind::Restore), ["Destination", "Size", "BackupTS", "Cluster TS", "Queue Time", "Execution Time"]);
+        let columns = result_columns(&build_brie_schema(BrieKind::Backup));
+        assert_eq!(columns[0].1.flen(), 255);
+        assert!(!columns[0].1.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED));
+        assert!(columns[1].1.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED));
+        assert_eq!(columns[4].1.flen(), 19);
     }
 }

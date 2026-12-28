@@ -335,7 +335,7 @@ fn scheduling(
 ///
 /// `table_path` is the statement's name, `[table]` or `[database, table]`,
 /// resolved against `current_database` as Go's planner does.
-pub fn show_table_regions(
+pub fn fetch_show_table_regions(
     catalog: &SessionExtendedInfoSchema,
     store: &dyn RegionStore,
     database: &str,
@@ -422,7 +422,7 @@ pub fn show_table_regions(
 /// `SHOW TABLE <table> [PARTITION (...)] DISTRIBUTIONS`: Go asks PD's HTTP API
 /// (`infosync.GetRegionDistributionByKeyRange`), which a store without PD does
 /// not have. The statement still validates the table and partitions first.
-pub fn show_table_distributions(
+pub fn fetch_show_distributions(
     catalog: &SessionExtendedInfoSchema,
     keyspace: &tikv_client::request::Keyspace,
     database: &str,

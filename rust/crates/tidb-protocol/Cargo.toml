@@ -14,6 +14,7 @@ test = false
 
 [dependencies]
 flate2.workspace = true
+tidb-mysql = { path = "../tidb-mysql" }
 zlib-rs = "0.6"
 zstd.workspace = true
 

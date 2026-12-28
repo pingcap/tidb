@@ -46,6 +46,8 @@
 //! capture does not expose, `InternalSessionVariable`, is retained by
 //! [`SysVarDef::is_internal_session_variable`].
 
+use tidb_vardef::tidb_vars::{FULL_DAY_TIME_FORMAT, LOCAL_DAY_TIME_FORMAT};
+
 /// Go `vardef.ScopeNone`: a read-only server property.
 pub const SCOPE_NONE: u8 = 0;
 
@@ -1324,8 +1326,6 @@ pub fn check_time_system_var(
 ) -> Result<String, ValidationError> {
     // `vardef.LocalDayTimeFormat` / `vardef.FullDayTimeFormat`, chosen by
     // length as Go does; the parse error IS the SET error (1105).
-    const LOCAL_DAY_TIME_FORMAT: &str = "15:04";
-    const FULL_DAY_TIME_FORMAT: &str = "15:04 -0700";
     let layout = if value.len() <= LOCAL_DAY_TIME_FORMAT.len() {
         LOCAL_DAY_TIME_FORMAT
     } else {
@@ -1621,17 +1621,6 @@ impl SysVarDef {
     }
 }
 
-/// The wire flags Go `GetNativeValType` returns alongside the datum. Go
-/// spells them as `mysql.UnsignedFlag | mysql.BinaryFlag` numeric masks; the
-/// two facts are carried by name here.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct NativeValFlags {
-    /// Go `mysql.UnsignedFlag`.
-    pub unsigned: bool,
-    /// Go `mysql.BinaryFlag`.
-    pub binary: bool,
-}
-
 impl SysVarDef {
     /// Go `SysVar.GetNativeValType`: the datum domain a `@@var` read reports,
     /// decided by the registry's `Type`, never the variable's name.
@@ -1647,17 +1636,14 @@ impl SysVarDef {
     ) -> (
         tidb_datatype::Datum,
         tidb_datatype::FieldTypeCode,
-        NativeValFlags,
+        u32,
     ) {
-        use tidb_datatype::{Datum, FieldTypeCode};
+        use tidb_datatype::{Datum, FieldTypeCode, FieldTypeFlags};
         match self.var_type {
             TypeFlag::Unsigned => (
                 Datum::UInt(val.parse::<u64>().unwrap_or(0)),
                 FieldTypeCode::LongLong,
-                NativeValFlags {
-                    unsigned: true,
-                    binary: true,
-                },
+                FieldTypeFlags::UNSIGNED | FieldTypeFlags::BINARY,
             ),
             TypeFlag::Bool => {
                 // Go `TiDBOptOn`: "ON" case-folded, or exactly "1".
@@ -1665,16 +1651,13 @@ impl SysVarDef {
                 (
                     Datum::Int(i64::from(on)),
                     FieldTypeCode::LongLong,
-                    NativeValFlags {
-                        unsigned: false,
-                        binary: true,
-                    },
+                    FieldTypeFlags::BINARY,
                 )
             }
             _ => (
                 Datum::new_string_datum(val.as_bytes().to_vec()),
                 FieldTypeCode::VarString,
-                NativeValFlags::default(),
+                0,
             ),
         }
     }
@@ -1764,29 +1747,6 @@ pub fn order_by_dependency<S: AsRef<str>>(names: &[S]) -> Vec<String> {
 }
 
 
-/// Go `collate.GetCollationByName` (`pkg/util/collate/collate.go`), which
-/// `checkCollation` and `checkDefaultCollationForUTF8MB4` (`varsutil.go`)
-/// resolve through: a name outside the parser registry is
-/// `ErrUnknownCollation`, and a registered collation the new collation
-/// framework does not implement is `ErrUnsupportedCollation`. Both are 1273.
-pub fn supported_collation(
-    value: &str,
-    original: &str,
-) -> Result<tidb_charset::CollationInfo, SqlError> {
-    tidb_datatype::get_supported_collation_by_name(value).map_err(|error| match error {
-        tidb_datatype::CollationError::UnsupportedCollation(_) => SqlError::new_f(
-            tidb_mysql::errors::errcode::ErrUnknownCollation,
-            "Unsupported collation when new collation is enabled: '%-.64s'",
-            &[],
-            &[FormatArg::from(original)],
-        ),
-        tidb_datatype::CollationError::Registry(_) => SqlError::new(
-            tidb_mysql::errors::errcode::ErrUnknownCollation,
-            &[FormatArg::from(original)],
-        ),
-    })
-}
-
 /// Go workloadrepo's `tidb_workload_repository_dest` validation, which Go's
 /// workload repository registers with this package: `''` or `table`.
 pub fn validate_workload_repository_dest(value: &str) -> Result<String, SqlError> {
@@ -1822,13 +1782,7 @@ mod variable_core_tests {
         let (val, code, flags) = boolean.get_native_val_type("ON");
         assert_eq!(val, Datum::Int(1));
         assert_eq!(code, FieldTypeCode::LongLong);
-        assert_eq!(
-            flags,
-            NativeValFlags {
-                unsigned: false,
-                binary: true
-            }
-        );
+        assert_eq!(flags, tidb_datatype::FieldTypeFlags::BINARY);
         assert_eq!(boolean.get_native_val_type("OFF").0, Datum::Int(0));
         assert_eq!(boolean.get_native_val_type("bogus").0, Datum::Int(0));
         assert_eq!(boolean.get_native_val_type("1").0, Datum::Int(1));
@@ -1837,13 +1791,7 @@ mod variable_core_tests {
         let (val, code, flags) = unsigned.get_native_val_type("1234");
         assert_eq!(val, Datum::UInt(1234));
         assert_eq!(code, FieldTypeCode::LongLong);
-        assert_eq!(
-            flags,
-            NativeValFlags {
-                unsigned: true,
-                binary: true
-            }
-        );
+        assert_eq!(flags, tidb_datatype::FieldTypeFlags::UNSIGNED | tidb_datatype::FieldTypeFlags::BINARY);
         // Unparsable converts to zero.
         assert_eq!(unsigned.get_native_val_type("bogus").0, Datum::UInt(0));
 
@@ -1851,7 +1799,7 @@ mod variable_core_tests {
         let (val, code, flags) = string.get_native_val_type("1234");
         assert_eq!(val, Datum::new_string_datum(b"1234".to_vec()));
         assert_eq!(code, FieldTypeCode::VarString);
-        assert_eq!(flags, NativeValFlags::default());
+        assert_eq!(flags, 0);
     }
 
     // Go `TestSkipSysvarCache`.

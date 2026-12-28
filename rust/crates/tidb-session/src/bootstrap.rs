@@ -506,7 +506,7 @@ pub(crate) fn init_global_variable_if_not_exists(
 /// Go `writeOOMAction`.
 pub(crate) fn write_oom_action(s: &mut dyn UpgradeSession) -> UpgradeResult {
     let comment = "oom-action is `log` by default in v3.0.x, `cancel` by default in v4.0.11+";
-    let log = tidb_vardef::global_sysvar_initial::OOM_ACTION_LOG;
+    let log = tidb_vardef::tidb_vars::OOM_ACTION_LOG;
     must_execute(
         s,
         "INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, %?) ON DUPLICATE KEY UPDATE VARIABLE_VALUE= %?",

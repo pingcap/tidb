@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 tidb-chunk = { path = "../tidb-chunk" }
+tidb-mysql = { path = "../tidb-mysql" }
 tidb-server-err = { path = "../tidb-server-err" }
 tidb-server-internal-dump = { path = "../tidb-server-internal-dump" }
 tidb-terror = { path = "../tidb-terror" }

@@ -100,7 +100,6 @@ pub(crate) fn create_cross_ks_session_over(
         }),
         buffer,
         connection_id,
-        ok_packet: WriteOutcome::default(),
         parked_local_infile: None,
         new_txn_in_stmt: None,
         store: None,

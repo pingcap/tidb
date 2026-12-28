@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use tidb_goruntime::sync::{Mutex, RwLock};
 
+use tidb_mysql::consts::{ComQuery, ComSleep, ServerStatusInTrans};
 use tidb_standby::{
     IdleServer, LoadKeyspaceController, Request, Response, StandbyServer, StandbyShutdownServer,
 };
@@ -151,11 +152,6 @@ pub(crate) fn set_server_standby_controller(controller: Option<Arc<dyn StandbyCo
     *slot = controller;
 }
 
-/// Go `mysql.ComSleep` / `mysql.ComQuery`.
-const COM_SLEEP: u8 = 0;
-const COM_QUERY: u8 = 3;
-/// Go `mysql.ServerStatusInTrans`.
-const SERVER_STATUS_IN_TRANS: u16 = 0x0001;
 
 /// The node as the standby controller's shutdown and idle paths read it (Go
 /// `*server.Server` behind `StandbyShutdownServer` and `OnServerCreated`).
@@ -202,9 +198,9 @@ impl IdleServer for NodeStandbyServer {
                 .show_process_list()
                 .iter()
                 .map(|process| {
-                    let command = if process.info.is_empty() { COM_SLEEP } else { COM_QUERY };
+                    let command = if process.info.is_empty() { ComSleep } else { ComQuery };
                     let state = if process.state.contains("in transaction") {
-                        SERVER_STATUS_IN_TRANS
+                        ServerStatusInTrans
                     } else {
                         0
                     };
@@ -691,9 +687,11 @@ mod tests {
     /// config file) passes the kernel check: the parsed configuration is
     /// installed before the check reads it. Before this ordering, the check
     /// saw the default empty keyspace and the node exited at startup.
-    #[cfg(feature = "nextgen")]
     #[test]
     fn nextgen_kernel_check_reads_the_parsed_keyspace() {
+        if !tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
         // It installs the process-wide config and reads it back: another
         // test's config must not land in between.
         if crate::isolate_process_globals() {
@@ -705,9 +703,11 @@ mod tests {
     }
 
     /// Go: a nextgen node with neither a keyspace nor standby mode is refused.
-    #[cfg(feature = "nextgen")]
     #[test]
     fn nextgen_kernel_check_requires_a_keyspace() {
+        if !tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
         if crate::isolate_process_globals() {
             return;
         }

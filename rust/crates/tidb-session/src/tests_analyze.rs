@@ -2060,6 +2060,34 @@ fn static_pruning_loads_the_partitions_statistics() {
     }
 }
 
+/// Go `InitStatsLite` replaces the whole cache with what it read, columns and
+/// indexes unloaded; Go `Server.Run` opens its listener only after that
+/// (`<-dom.StatsHandle().InitStatsDone`), so no client's ANALYZE is lost to it.
+#[test]
+fn the_startup_statistics_load_does_not_replace_an_analyze() {
+    let _slow = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/statistics/handle/beforeInitStatsLite",
+        "sleep(1000)",
+    );
+    crate::domain::mock_store::set_stats_lease_for_test(Some(std::time::Duration::from_secs(3)));
+    let mut session = Session::new();
+    crate::domain::mock_store::set_stats_lease_for_test(None);
+    for sql in [
+        "create table early (a int, key ia (a))",
+        "insert into early values (1), (2)",
+        "flush stats_delta *.*",
+        "analyze table early all columns",
+    ] {
+        session.run(sql).unwrap();
+    }
+    crate::domain::mock_store::domain_of(&session).unwrap().init_stats_done().wait(|| false);
+    let status: Vec<String> = row_text(session.run("show stats_histograms where table_name = 'early'"))
+        .into_iter()
+        .map(|row| format!("{} {}", row[3], row[10]))
+        .collect();
+    assert_eq!(status, ["a allEvicted", "ia allEvicted"]);
+}
+
 /// Go `storage.LoadNeededHistograms`: a column is loaded as it was asked for
 /// and an index always whole; an item the schema lost is skipped, a failed
 /// read is the pass's error, and every item leaves the queue.

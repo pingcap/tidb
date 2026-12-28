@@ -11,10 +11,12 @@ description = "TiDB pkg/infoschema/perfschema: the performance_schema tables (Ru
 workspace = true
 
 [dependencies]
+tidb-metadef = { path = "../tidb-metadef" }
 tidb-go-http = { path = "../tidb-go-http" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-ddl-build = { path = "../tidb-ddl-build" }
+tidb-metabuild = { path = "../tidb-metabuild" }
 tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }

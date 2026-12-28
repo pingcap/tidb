@@ -366,7 +366,7 @@ fn initial() -> tidb_goruntime::sync::MutexGuard<'static, InitialCounters> {
 
 /// Go `GetGlobalSystemVar(...) == On`, false on an error.
 fn global_on(ctx: &dyn Session, name: &str) -> bool {
-    ctx.get_global_sys_var(name).is_ok_and(|value| value == tidb_vardef::global_sysvar_initial::ON)
+    ctx.get_global_sys_var(name).is_ok_and(|value| value == tidb_vardef::tidb_vars::ON)
 }
 
 /// Go `getTxnUsageInfo`.

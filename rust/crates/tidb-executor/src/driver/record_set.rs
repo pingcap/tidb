@@ -49,13 +49,13 @@ pub struct RecordSet {
     /// Go `PsStmt.PointGet.Executor`'s slot when the executor may be kept
     /// for the cached plan's next execution: a tree that closed cleanly
     /// after reads without error returns there when the record set drops.
-    point_get_memo: Option<std::sync::Arc<super::physical_builder::PointGetMemo>>,
+    point_get_memo: Option<std::sync::Arc<crate::point_get::PointGetMemo>>,
     /// Go `ExecStmt.phaseOpenDurations[0]` and `phaseNextDurations[0]`.
     phase_durations: (std::time::Duration, std::time::Duration),
 }
 
 impl RecordSet {
-    pub(super) fn open(
+    pub(crate) fn open(
         mut executor: Box<dyn Executor>,
         columns: ResultColumns,
         memory: StatementMemory,
@@ -100,7 +100,7 @@ impl RecordSet {
 
     /// The slot a cleanly closed point-get tree returns to.
     #[must_use]
-    pub(super) fn with_point_get_memo(mut self, memo: Option<std::sync::Arc<super::physical_builder::PointGetMemo>>) -> Self {
+    pub(crate) fn with_point_get_memo(mut self, memo: Option<std::sync::Arc<crate::point_get::PointGetMemo>>) -> Self {
         self.point_get_memo = memo;
         self
     }
@@ -132,7 +132,7 @@ impl RecordSet {
     /// Attaches the plan's output names and the current database, from
     /// which `colNames2ResultFields` derives Go `recordSet.Fields()`.
     #[must_use]
-    pub(super) fn with_output_names(
+    pub(crate) fn with_output_names(
         mut self,
         output_names: tidb_datatype::OutputNames,
         current_db: Option<std::sync::Arc<str>>,

@@ -17,7 +17,7 @@
 //!
 //! Go-source join matrices and native build/probe transport fixtures. Component
 //! tests cover the source's task geometry, row layout and bucket chains; the
-//! inner/outer matrices use the expression evaluator and worker queues. Native
+//! inner/outer matrices use the expression evaluator. Native
 //! child-executor fixtures exercise build admission, cancellation and cleanup.
 //! This is not full SQL/spill coverage of the upstream join package.
 
@@ -26,13 +26,16 @@ use tidb_codec::{JoinKeyColumns, SerializeMode};
 
 use tidb_datatype::{FieldType, FieldTypeCode};
 
-use tidb_executor_join::base_join_probe::{is_key_matched, new_join_probe, BaseJoinProbe, ProbeContext};
-use tidb_executor_join::probe_worker::{ProbeWorkerEvent, ProbeWorkerV2};
-use tidb_executor_join::{
-    new_join_build_worker_v_2, AntiLeftOuterSemiJoinProbe, AntiSemiJoinProbe, BuildTask,
-    HashJoinCtxV2, HashJoinV2Exec, HashTableContext, InnerJoinProbe, LeftOuterSemiJoinProbe,
-    OuterJoinProbe, ProbeV2, SemiJoinProbe, LABEL_FOR_HASH_TABLE_IN_HASH_JOIN_V2,
+use tidb_executor_join::base_join_probe::{is_key_matched, new_join_probe, BaseJoinProbe, ProbeContext, ProbeV2};
+use tidb_executor_join::base_semi_join::{
+    AntiLeftOuterSemiJoinProbe, AntiSemiJoinProbe, LeftOuterSemiJoinProbe, SemiJoinProbe,
 };
+use tidb_executor_join::hash_join_v2::{
+    new_join_build_worker_v_2, BuildInput, BuildTask, HashJoinCtxV2, HashJoinV2Build, HashTableContext,
+    LABEL_FOR_HASH_TABLE_IN_HASH_JOIN_V2,
+};
+use tidb_executor_join::inner_join_probe::InnerJoinProbe;
+use tidb_executor_join::outer_join_probe::OuterJoinProbe;
 use tidb_executor_join::hash_table_v2::{get_hash_table_length_by_row_len, get_hash_table_memory_usage};
 use tidb_executor_join::join_row_table::{RowLayoutMeta, RowTableSegment};
 use tidb_executor_join::join_table_meta::{ColumnType, JoinTableMeta, KeyMode};
@@ -215,7 +218,7 @@ impl Executor for BuildSource {
 #[test]
 fn native_build_partition_spill_source() {
     use std::sync::Arc;
-    use tidb_executor_join::spill::HashJoinSpill;
+    use tidb_executor_join::hash_join_spill_helper::HashJoinSpill;
     use tidb_memory::ActionOnExceed;
     use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
     for concurrency in [1, 2, 4, 5] {
@@ -244,7 +247,7 @@ fn native_build_partition_spill_source() {
                 .with_spill_storage(storage.clone())
                 .with_tmp_storage_on_oom(mode != 5);
             let ctx = HashJoinCtxV2::new(concurrency, JoinType::RightOuter, true);
-            let mut exec = HashJoinV2Exec::new(ctx, &[0], &[false]);
+            let mut exec = HashJoinV2Build::new(ctx, &[0], &[false]);
             exec.ctx.need_scan_row_table_after_probe_done = true;
             let meta = JoinTableMeta::new(
                 &[0],
@@ -289,11 +292,11 @@ fn native_build_partition_spill_source() {
                 9,
             );
             spill.register();
-            let result = exec.fetch_and_build_hash_table_with_spill(
-                &mut source,
+            let result = exec.fetch_and_build_hash_table(
+                BuildInput::Child(&mut source),
                 &context,
                 &memory,
-                &mut spill,
+                Some(&mut spill),
             );
             if mode == 4 {
                 assert!(matches!(result, Err(ExecError::Killed(ref error)) if error.code == 1317));
@@ -324,7 +327,7 @@ fn native_build_partition_spill_source() {
                 assert_eq!(spill.probe_spill_bytes(), 0);
                 assert_eq!(source.allocations.get(), concurrency + 2);
                 let mut actual = Vec::new();
-                let collect = |exec: &HashJoinV2Exec| {
+                let collect = |exec: &HashJoinV2Build| {
                     let mut rows = Vec::new();
                     for table in exec.hash_table_context.hash_table.tables.iter().flatten() {
                         for segment in &table.row_data.segments {
@@ -396,7 +399,7 @@ fn native_build_partition_spill_source() {
                             let chunk = files.build.get_chunk(index).unwrap();
                             assert!(
                                 chunk.num_rows()
-                                    <= tidb_executor_join::spill::SPILL_CHUNK_SIZE
+                                    <= tidb_executor_join::hash_join_spill_helper::SPILL_CHUNK_SIZE
                             );
                             for row in 0..chunk.num_rows() {
                                 let row = chunk.get_row(row);
@@ -421,12 +424,13 @@ fn native_build_partition_spill_source() {
                 assert_eq!(valid_rows, expected_spilled_valid);
                 assert_eq!(probe_rows, spilled_ids.len() * concurrency);
                 let baseline_memory = StatementMemory::new(-1, OomAction::Cancel, 1);
-                let mut baseline = HashJoinV2Exec::new(exec.ctx.clone(), &[0], &[false]);
+                let mut baseline = HashJoinV2Build::new(exec.ctx.clone(), &[0], &[false]);
                 baseline
                     .fetch_and_build_hash_table(
-                        &mut BuildSource::new(chunks),
+                        BuildInput::Child(&mut BuildSource::new(chunks)),
                         &context,
                         &baseline_memory,
+                        None,
                     )
                     .unwrap();
                 let mut expected = collect(&baseline);
@@ -455,7 +459,7 @@ fn native_build_partition_spill_source() {
 #[test]
 fn native_hash_join_recursive_restore_source() {
     use std::sync::Arc;
-    use tidb_executor_join::executor::{HashJoinV2Executor, HashJoinV2Plan};
+    use tidb_executor_join::hash_join_v2::{HashJoinV2Exec, HashJoinV2Plan};
     use tidb_expr::{
         column::Column,
         expression::{Constant, Expression},
@@ -530,7 +534,7 @@ fn native_hash_join_recursive_restore_source() {
                         4
                     };
                     let make = |memory: StatementMemory| {
-                        HashJoinV2Executor::new(
+                        HashJoinV2Exec::new(
                             ExecutorMeta::new(
                                 Schema::new(
                                     (0..width)
@@ -598,7 +602,7 @@ fn native_hash_join_recursive_restore_source() {
                             memory,
                         )
                     };
-                    let collect = |exec: &mut HashJoinV2Executor<NoColumns>| -> Result<Vec<Vec<Option<i64>>>, ExecError> {
+                    let collect = |exec: &mut HashJoinV2Exec<NoColumns>| -> Result<Vec<Vec<Option<i64>>>, ExecError> {
                     exec.open()?;
                     let mut output = exec.new_chunk();
                     let mut rows = Vec::new();
@@ -667,15 +671,79 @@ fn native_hash_join_recursive_restore_source() {
     }
 }
 
+/// A join of 8,192 equal keys that must spill, read and closed.
+fn run_a_spilling_join(
+    name: &str,
+    stats: &std::sync::Arc<tidb_execdetails::runtime_stats::RuntimeStatsColl>,
+) -> Result<usize, ExecError> {
+    use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
+    let path = std::env::temp_dir().join(format!("tidb-v2-{name}-{}", std::process::id()));
+    let spec = SpillStorageSpec { path: path.clone(), quota_bytes: -1, encryption: SpillEncryptionMethod::Plaintext };
+    let memory = StatementMemory::new(192 * 1024, OomAction::Cancel, 1)
+        .with_spill_storage(std::sync::Arc::new(SpillStorage::open(spec).unwrap()))
+        .with_tmp_storage_on_oom(true);
+    let source = || {
+        let chunk = |batch: i64| probe_chunk(&(batch * 128..(batch + 1) * 128).collect::<Vec<_>>());
+        BuildSource::new((0..64).map(chunk).collect())
+    };
+    let mut exec = one_int_join(2, JoinType::Inner, vec![], source(), source(), &memory)
+        .with_runtime_stats(Some(stats.clone()), true);
+    exec.open().unwrap();
+    let rows = drain(&mut exec, usize::MAX);
+    exec.close().unwrap();
+    drop(exec);
+    assert_eq!(memory.stmt_tracker().bytes_consumed(), 0);
+    std::fs::remove_dir(&path).unwrap();
+    rows.map(|rows| rows.len())
+}
+
+/// Go `checkSQLKiller` while rows are written to disk, and while they are
+/// built again.
+#[test]
+fn a_kill_stops_a_join_that_spills_or_restores() {
+    for site in ["killedDuringBuildSpill", "killedDuringRestoreBuild"] {
+        let stats = std::sync::Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+        let _fp = tidb_failpoint::enable_for_test(
+            &format!("github.com/pingcap/tidb/pkg/executor/join/{site}"),
+            "return(true)",
+        );
+        let result = run_a_spilling_join(site, &stats);
+        assert!(matches!(result, Err(ExecError::Killed(ref error)) if error.code == 1317), "{site}: {result:?}");
+    }
+}
+
+/// Go `collectSpillStats`: a join that spilled tells each round's partitions
+/// and bytes when it closes.
+#[test]
+fn a_spilled_join_registers_what_each_round_spilled() {
+    let stats = std::sync::Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+    assert_eq!(run_a_spilling_join("spill-stats", &stats).unwrap(), 64 * 128);
+    let info = stats.root_group_runtime_info(9).unwrap();
+    let spill = &info[info.find("spill:{round:").expect("the join spilled")..];
+    let list = |name: &str| -> Vec<String> {
+        let start = spill.find(&format!("{name}:[")).expect(name) + name.len() + 2;
+        spill[start..].split_once(']').unwrap().0.split(' ').filter(|v| !v.is_empty()).map(str::to_owned).collect()
+    };
+    let partitions = list("spilled_partition_num_per_round");
+    assert!(partitions[0].ends_with("/2") && !partitions[0].starts_with('0'), "{info}");
+    for bytes in [
+        "total_spill_GiB_per_round",
+        "build_spill_row_table_GiB_per_round",
+        "build_spill_hash_table_per_round",
+    ] {
+        assert_eq!(list(bytes).len(), partitions.len(), "{info}");
+    }
+}
+
 /// Go testInnerJoinSpillCase3: row tables fit, but projected bucket arrays
 /// cross the quota. Selection must precede bucket allocation and preserve
 /// empty bucket tables for the spilled partitions.
 #[test]
 fn native_hash_bucket_allocation_spill_source() {
-    use tidb_executor_join::spill::HashJoinSpill;
+    use tidb_executor_join::hash_join_spill_helper::HashJoinSpill;
     use tidb_memory::ActionOnExceed;
     let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
-    let mut exec = HashJoinV2Exec::new(HashJoinCtxV2::new(4, JoinType::Inner, true), &[0], &[true]);
+    let mut exec = HashJoinV2Build::new(HashJoinCtxV2::new(4, JoinType::Inner, true), &[0], &[true]);
     let tracker = exec.hash_table_context.memory_tracker.clone();
     tracker.attach_to(memory.stmt_tracker());
     let mut spill = HashJoinSpill::new(
@@ -763,11 +831,11 @@ fn native_build_stage_consumes_child_chunks_and_links_all_rows_source() {
             }
             let mut source = BuildSource::new(chunks);
             let ctx = HashJoinCtxV2::new(concurrency, JoinType::Inner, true);
-            let mut exec = HashJoinV2Exec::new(ctx, &[0], &[true]);
+            let mut exec = HashJoinV2Build::new(ctx, &[0], &[true]);
             let context = BuildContext::new(&layout, PartitionInfo::new(concurrency), &keys);
             let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
             let segments = exec
-                .fetch_and_build_hash_table(&mut source, &context, &memory)
+                .fetch_and_build_hash_table(BuildInput::Child(&mut source), &context, &memory, None)
                 .unwrap();
             assert!(segments > 0);
             assert_eq!(source.calls, 25);
@@ -801,11 +869,11 @@ fn native_build_stage_errors_join_workers_and_release_memory_source() {
     use tidb_sqlkiller::KillSignal;
     let layout = one_int_key_layout();
     let keys = key_columns(FieldTypeCode::LongLong);
-    struct FilterContext<'a> {
+    struct FilterContext {
         mode: usize,
-        memory: &'a StatementMemory,
+        memory: StatementMemory,
     }
-    impl tidb_exprctx::Columns for FilterContext<'_> {
+    impl tidb_exprctx::Columns for FilterContext {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<tidb_datatype::Datum> {
             None
         }
@@ -838,23 +906,23 @@ fn native_build_stage_errors_join_workers_and_release_memory_source() {
             FieldType::new(FieldTypeCode::LongLong),
         );
         parameter.param_marker = Some(tidb_expr::constant::ParamMarker { order: 0 });
-        let filter = tidb_executor_join::base_join_probe::JoinFilter::new(
+        let filter = std::sync::Arc::new(tidb_executor_join::base_join_probe::JoinFilter::new(
             FilterContext {
                 mode,
-                memory: &memory,
+                memory: memory.clone(),
             },
             vec![tidb_expr::expression::Expression::Constant(parameter)],
             true,
-        );
+        ));
         let mut context = BuildContext::new(&layout, PartitionInfo::new(4), &keys);
         if matches!(mode, 2 | 3 | 6) {
             context.build_filter = Some(&filter);
         }
         let mut ctx = HashJoinCtxV2::new(4, JoinType::Inner, true);
         ctx.has_build_filter = context.build_filter.is_some();
-        let mut exec = HashJoinV2Exec::new(ctx, &[0], &[true]);
+        let mut exec = HashJoinV2Build::new(ctx, &[0], &[true]);
         let error = exec
-            .fetch_and_build_hash_table(&mut source, &context, &memory)
+            .fetch_and_build_hash_table(BuildInput::Child(&mut source), &context, &memory, None)
             .unwrap_err();
         match mode {
             0 | 6 => assert!(matches!(
@@ -892,117 +960,53 @@ fn native_build_stage_errors_join_workers_and_release_memory_source() {
     }
 }
 
-// Go runJoinWorker / scanRowTableAfterProbeDone, through the native bounded
-// transport. Only assertions clone completed results; production recycles them.
+/// Go `runJoinWorker`'s loop over the worker's chunks: every chunk of joined
+/// rows, the full ones and the rest.
 fn run_join_worker(
     probe: &mut dyn ProbeV2,
     chunks: Vec<Chunk>,
     new_result_chunk: &dyn Fn() -> Chunk,
 ) -> Result<Vec<Chunk>, ExecError> {
-    run_worker_stage(probe, chunks, new_result_chunk(), false)
+    let killer = tidb_sqlkiller::SqlKiller::default();
+    let (mut results, mut joined) = (Vec::new(), new_result_chunk());
+    for chunk in chunks {
+        let capacity = |chunk: &Chunk| -> Vec<usize> {
+            (0..chunk.num_cols()).map(|col| chunk.column(col).get_data_cap()).collect()
+        };
+        let given = capacity(&chunk);
+        probe.set_chunk_for_probe(chunk)?;
+        while !probe.is_current_chunk_probe_done() {
+            probe.probe(&mut joined, &killer)?;
+            assert!(joined.num_rows() <= joined.required_rows());
+            if joined.is_full() {
+                results.push(std::mem::replace(&mut joined, new_result_chunk()));
+            }
+        }
+        let chunk = probe.take_probe_chunk().expect("the probed chunk is reused");
+        assert_eq!(capacity(&chunk), given);
+    }
+    probe.spill_remaining_probe_chunks()?;
+    results.extend((joined.num_rows() > 0).then_some(joined));
+    Ok(results)
 }
 
-/// Go `(*ProbeWorkerV2).scanRowTableAfterProbeDone`.
-///
-/// Go runs this on `Concurrency` workers after every probe worker has
-/// finished, each scanning the slice of the row table
-/// `commonInitForScanRowTable` gave it. That barrier is what makes the
-/// used flags final, and it is preserved here by the call order.
-///
-/// # Errors
-///
-/// Propagates what Go stores in `joinResult.err`.
+/// Go `scanRowTableAfterProbeDone`'s loop.
 fn scan_row_table_after_probe_done(
     probe: &mut dyn ProbeV2,
     new_result_chunk: &dyn Fn() -> Chunk,
 ) -> Result<Vec<Chunk>, ExecError> {
-    run_worker_stage(probe, Vec::new(), new_result_chunk(), true)
-}
-
-fn run_worker_stage(
-    probe: &mut dyn ProbeV2,
-    chunks: Vec<Chunk>,
-    output: Chunk,
-    scan: bool,
-) -> Result<Vec<Chunk>, ExecError> {
-    let (events_tx, events) = tidb_goruntime::chan::bounded(2);
-    let (close, close_rx) = tidb_goruntime::chan::bounded(0);
-    let (scan_ready, scan_rx) = tidb_goruntime::chan::bounded(0);
-    let (worker, ports) = ProbeWorkerV2::new(0, output, events_tx, close_rx, scan_rx);
-    let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
-    tidb_goruntime::thread::scope(|scope| {
-        let consumer = scope.spawn(move || {
-            let mut results = Vec::new();
-            let mut inputs = chunks.into_iter();
-            let mut input_tx = Some(ports.input);
-            let mut scan_ready = Some(scan_ready);
-            let mut pending_capacity = Vec::new();
-            let submit = |chunk: Chunk,
-                          pending: &mut Vec<usize>,
-                          sender: &tidb_goruntime::chan::Sender<Chunk>| {
-                *pending = (0..chunk.num_cols())
-                    .map(|i| chunk.column(i).get_data_cap())
-                    .collect();
-                sender.send(chunk).unwrap();
-            };
-            if let Some(chunk) = inputs.next() {
-                submit(chunk, &mut pending_capacity, input_tx.as_ref().unwrap());
-            } else {
-                input_tx.take();
-            }
-            loop {
-                // A timeout unwinds this consumer, dropping Close and releasing
-                // the worker even if a transport regression blocks a queue.
-                match events
-                    .recv_timeout(std::time::Duration::from_secs(10))
-                    .expect("worker progress")
-                {
-                    ProbeWorkerEvent::Input { chunk, .. } => {
-                        assert_eq!(chunk.num_rows(), 0);
-                        assert_eq!(
-                            (0..chunk.num_cols())
-                                .map(|i| chunk.column(i).get_data_cap())
-                                .collect::<Vec<_>>(),
-                            pending_capacity
-                        );
-                        if let Some(chunk) = inputs.next() {
-                            submit(chunk, &mut pending_capacity, input_tx.as_ref().unwrap());
-                        } else {
-                            input_tx.take();
-                        }
-                    }
-                    ProbeWorkerEvent::Output { mut chunk, .. } => {
-                        assert!(chunk.num_rows() <= chunk.required_rows());
-                        results.push(chunk.clone());
-                        chunk.reset();
-                        // The last partial result may outlive the worker.
-                        let _ = ports.recycle.send(chunk);
-                    }
-                    ProbeWorkerEvent::ProbeDone { scan_required, .. } => {
-                        if scan && scan_required {
-                            drop(scan_ready.take());
-                        } else {
-                            drop(close);
-                            return Ok(results);
-                        }
-                    }
-                    ProbeWorkerEvent::Done { .. } => {
-                        drop(close);
-                        return Ok(results);
-                    }
-                    ProbeWorkerEvent::FetcherDone | ProbeWorkerEvent::FetcherError { .. } => {
-                        panic!("a directly driven worker has no fetcher")
-                    }
-                    ProbeWorkerEvent::Error { error, .. } => {
-                        drop(close);
-                        return Err(error);
-                    }
-                }
-            }
-        });
-        worker.run(probe, &memory);
-        consumer.join().unwrap()
-    })
+    let killer = tidb_sqlkiller::SqlKiller::default();
+    let (mut results, mut joined) = (Vec::new(), new_result_chunk());
+    probe.init_for_scan_row_table();
+    while !probe.is_scan_row_table_done() {
+        probe.scan_row_table(&mut joined, &killer)?;
+        assert!(joined.num_rows() <= joined.required_rows());
+        if joined.is_full() {
+            results.push(std::mem::replace(&mut joined, new_result_chunk()));
+        }
+    }
+    results.extend((joined.num_rows() > 0).then_some(joined));
+    Ok(results)
 }
 
 /// A row layout with one inlined fixed-width integer key and no null map,
@@ -1019,19 +1023,6 @@ fn one_int_key_layout() -> RowLayoutMeta {
         fake_key_byte: vec![0_u8; 8],
         key_mode: KeyMode::OneInt64,
     }
-}
-
-fn preserved_int_key_layout() -> RowLayoutMeta {
-    let meta = JoinTableMeta::new(
-        &[0],
-        &[ColumnType::Int],
-        &[ColumnType::Int],
-        &[ColumnType::Int],
-        None,
-        Some(&[0]),
-        true,
-    );
-    RowLayoutMeta::from_join_table_meta(&meta, vec![Some(8)])
 }
 
 fn build_chunk(keys: &[i64]) -> Chunk {
@@ -1079,9 +1070,9 @@ fn built_exec(
     join_type: JoinType,
     layout: &RowLayoutMeta,
     chunks_per_worker: &[Vec<Chunk>],
-) -> (HashJoinV2Exec, usize) {
+) -> (HashJoinV2Build, usize) {
     let ctx = HashJoinCtxV2::new(concurrency, join_type, true);
-    let mut exec = HashJoinV2Exec::new(ctx, &[0], &[true]);
+    let mut exec = HashJoinV2Build::new(ctx, &[0], &[true]);
     let partition = PartitionInfo::new(exec.ctx.partition_number);
     let serializer = key_columns(FieldTypeCode::LongLong);
     let mut build_context = BuildContext::new(layout, partition, &serializer);
@@ -1104,7 +1095,7 @@ fn built_exec(
 /// way a per-join-type probe finds them: bucket head from
 /// `SetChunkForProbe`, then [`BaseJoinProbe::get_next_row_address`] down the
 /// chain with [`is_key_matched`] at each link.
-fn matches_for(exec: &HashJoinV2Exec, layout: &RowLayoutMeta, keys: &[i64]) -> Vec<Vec<i64>> {
+fn matches_for(exec: &HashJoinV2Build, layout: &RowLayoutMeta, keys: &[i64]) -> Vec<Vec<i64>> {
     let hash_table = &exec.hash_table_context.hash_table;
     let ctx = ProbeContext {
         spill: None,
@@ -1704,243 +1695,86 @@ fn right_build_semi_and_anti_probes_emit_each_preserved_row_once() {
     assert_eq!(anti_outer_rows, vec![(10, 0), (20, 0), (40, 1)]);
 }
 
-// Go waitJoinWorkers must finish every prober before scanRowTableAfterProbeDone.
-// One fast worker has no input; a deliberately later worker matches all build
-// rows. Premature scanning would emit false NULL-extended right-side rows.
-#[test]
-fn outer_join_worker_scan_waits_for_all_probers_source() {
-    use tidb_goruntime::chan::{bounded, RecvTimeoutError};
-    use std::time::Duration;
-    let layout = preserved_int_key_layout();
-    let (exec, _) = built_exec(
-        2,
-        JoinType::RightOuter,
-        &layout,
-        &[vec![build_chunk(&[1, 2])], vec![build_chunk(&[3, 4])]],
-    );
-    let fields = vec![FieldType::new(FieldTypeCode::LongLong); 2];
-    let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
-    tidb_goruntime::thread::scope(|scope| {
-        let (events_tx, events) = bounded(3);
-        let (close, close_rx) = bounded(0);
-        let (scan_ready, scan_rx) = bounded(0);
-        let mut scan_ready = Some(scan_ready);
-        let mut inputs = Vec::new();
-        let mut resources = Vec::new();
-        for worker_id in 0..2 {
-            let (worker, ports) = ProbeWorkerV2::new(
-                worker_id,
-                Chunk::new(&fields, 2, 2),
-                events_tx.clone(),
-                close_rx.clone(),
-                scan_rx.clone(),
-            );
-            inputs.push(Some(ports.input));
-            resources.push(ports.recycle);
-            let (exec, layout, memory) = (&exec, &layout, &memory);
-            scope.spawn(move || {
-                let ctx = ProbeContext {
-                    spill: None,
-                    hash_table: &exec.hash_table_context.hash_table,
-                    meta: layout,
-                    column_count_needed_for_other_condition: 0,
-                    total_column_number: 1,
-                    tag_helper: exec.hash_table_context.tag_helper,
-                    partition_number: exec.ctx.partition_number,
-                    partition_mask_offset: exec.ctx.partition_mask_offset,
-                    has_other_condition: false,
-                    right_as_build_side: true,
-                    l_used: vec![0],
-                    r_used: vec![0],
-                    l_used_in_other_condition: vec![],
-                    r_used_in_other_condition: vec![],
-                    concurrency: 2,
-                    max_chunk_size: 2,
-                };
-                let mut probe = OuterJoinProbe::new(
-                    ctx,
-                    worker_id,
-                    JoinType::RightOuter,
-                    vec![0],
-                    &[false],
-                    true,
-                    key_columns(FieldTypeCode::LongLong),
-                    None,
-                    None,
-                );
-                worker.run(&mut probe, memory);
-            });
-        }
-        drop(events_tx);
-        drop(inputs[0].take());
-        let mut probe_done = [false; 2];
-        let mut done = [false; 2];
-        let mut rows = Vec::new();
-        while done.iter().any(|done| !done) {
-            match events
-                .recv_timeout(Duration::from_secs(10))
-                .expect("worker progress")
-            {
-                ProbeWorkerEvent::ProbeDone {
-                    worker_id,
-                    scan_required,
-                } => {
-                    assert!(scan_required);
-                    probe_done[worker_id] = true;
-                    if worker_id == 0 {
-                        assert!(
-                            matches!(
-                                events.recv_timeout(Duration::from_millis(30)),
-                                Err(RecvTimeoutError::Timeout)
-                            ),
-                            "scan preceded the probe barrier"
-                        );
-                        inputs[1]
-                            .as_ref()
-                            .unwrap()
-                            .send(probe_chunk(&[1, 2, 3, 4]))
-                            .unwrap();
-                        drop(inputs[1].take());
-                    }
-                    if probe_done.iter().all(|done| *done) {
-                        drop(scan_ready.take());
-                    }
-                }
-                ProbeWorkerEvent::Output {
-                    worker_id,
-                    mut chunk,
-                } => {
-                    for row in 0..chunk.num_rows() {
-                        let row = chunk.get_row(row);
-                        assert!(!row.is_null(0), "a later worker matched this preserved row");
-                        rows.push((row.get_int64(0), row.get_int64(1)));
-                    }
-                    chunk.reset();
-                    let _ = resources[worker_id].send(chunk);
-                }
-                ProbeWorkerEvent::Input { chunk, .. } => assert_eq!(chunk.num_rows(), 0),
-                ProbeWorkerEvent::Done { worker_id, .. } => {
-                    assert!(probe_done.iter().all(|done| *done));
-                    done[worker_id] = true;
-                }
-                ProbeWorkerEvent::FetcherDone | ProbeWorkerEvent::FetcherError { .. } => {
-                    panic!("a directly driven worker has no fetcher")
-                }
-                ProbeWorkerEvent::Error { error, .. } => panic!("{error:?}"),
-            }
-        }
-        drop(close);
-        rows.sort_unstable();
-        assert_eq!(rows, vec![(1, 1), (2, 2), (3, 3), (4, 4)]);
-    });
+/// A join of two one-column integer children, `concurrency` workers and
+/// chunks of three rows.
+fn one_int_join(
+    concurrency: usize,
+    join_type: JoinType,
+    probe_filter: Vec<tidb_expr::expression::Expression>,
+    left: BuildSource,
+    right: BuildSource,
+    memory: &StatementMemory,
+) -> tidb_executor_join::hash_join_v2::HashJoinV2Exec<tidb_exprctx::NoColumns> {
+    use tidb_executor_join::hash_join_v2::{HashJoinV2Exec, HashJoinV2Plan};
+    let int = FieldType::new(FieldTypeCode::LongLong);
+    let columns = (0..2).map(|index| tidb_expr::column::Column::new(index, int.clone())).collect();
+    HashJoinV2Exec::new(
+        ExecutorMeta::new(tidb_expr::schema::Schema::new(columns), 9, 3, 3),
+        HashJoinV2Plan {
+            concurrency,
+            join_type,
+            right_as_build_side: true,
+            build_key_indices: vec![0],
+            probe_key_indices: vec![0],
+            build_key_types: vec![int.clone()],
+            probe_key_types: vec![int],
+            l_used: vec![0],
+            r_used: vec![0],
+            l_used_in_other_condition: vec![],
+            r_used_in_other_condition: vec![],
+            build_filter: vec![],
+            probe_filter,
+            other_condition: vec![],
+            vectorized: true,
+        },
+        Box::new(left),
+        Box::new(right),
+        tidb_exprctx::NoColumns,
+        memory.clone(),
+    )
 }
 
-// Go's Close / handleProbeWorkerPanic / SQLKiller paths and
-// TestHashJoinRandomFail's slow-worker coverage, at deterministic queue phases.
-#[test]
-fn join_worker_close_and_kill_release_queue_waits_source() {
-    use tidb_goruntime::chan::bounded;
-    use std::time::Duration;
-    use tidb_sqlkiller::KillSignal;
-    let layout = preserved_int_key_layout();
-    let (exec, _) = built_exec(
-        1,
-        JoinType::RightOuter,
-        &layout,
-        &[vec![build_chunk(&[1, 1, 1])]],
-    );
-    let fields = vec![FieldType::new(FieldTypeCode::LongLong); 2];
-    // Input wait, output-resource wait, full event queue, and scan barrier.
-    for phase in 0..4 {
-        for kill in [false, true] {
-            let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
-            tidb_goruntime::thread::scope(|scope| {
-                let (events_tx, events) = bounded(if phase == 2 { 0 } else { 2 });
-                let (close, close_rx) = bounded(0);
-                let mut close = Some(close);
-                let (_scan_ready, scan_rx) = bounded(0);
-                let (finished_tx, finished) = bounded(1);
-                let (worker, ports) =
-                    ProbeWorkerV2::new(0, Chunk::new(&fields, 1, 1), events_tx, close_rx, scan_rx);
-                let (exec, layout, memory) = (&exec, &layout, &memory);
-                scope.spawn(move || {
-                    let ctx = ProbeContext {
-                        spill: None,
-                        hash_table: &exec.hash_table_context.hash_table,
-                        meta: layout,
-                        column_count_needed_for_other_condition: 0,
-                        total_column_number: 1,
-                        tag_helper: exec.hash_table_context.tag_helper,
-                        partition_number: exec.ctx.partition_number,
-                        partition_mask_offset: exec.ctx.partition_mask_offset,
-                        has_other_condition: false,
-                        right_as_build_side: true,
-                        l_used: vec![0],
-                        r_used: vec![0],
-                        l_used_in_other_condition: vec![],
-                        r_used_in_other_condition: vec![],
-                        concurrency: 1,
-                        max_chunk_size: 1,
-                    };
-                    let mut probe = OuterJoinProbe::new(
-                        ctx,
-                        0,
-                        JoinType::RightOuter,
-                        vec![0],
-                        &[false],
-                        true,
-                        key_columns(FieldTypeCode::LongLong),
-                        None,
-                        None,
-                    );
-                    worker.run(&mut probe, memory);
-                    finished_tx.send(()).unwrap();
-                });
-                let mut input = Some(ports.input);
-                if phase == 1 || phase == 2 {
-                    input.as_ref().unwrap().send(probe_chunk(&[1])).unwrap();
-                }
-                if phase == 1 {
-                    assert!(matches!(
-                        events.recv_timeout(Duration::from_secs(10)).unwrap(),
-                        ProbeWorkerEvent::Output { .. }
-                    ));
-                    // Deliberately do not return the output allocation.
-                }
-                if phase == 3 {
-                    drop(input.take());
-                    assert!(matches!(
-                        events.recv_timeout(Duration::from_secs(10)).unwrap(),
-                        ProbeWorkerEvent::ProbeDone {
-                            scan_required: true,
-                            ..
-                        }
-                    ));
-                }
-                if kill {
-                    memory
-                        .sql_killer()
-                        .send_kill_signal(KillSignal::QueryInterrupted);
-                    loop {
-                        match events.recv_timeout(Duration::from_secs(10)).unwrap() {
-                            ProbeWorkerEvent::Error { error, .. } => {
-                                assert!(matches!(error, ExecError::Killed(_)));
-                                break;
-                            }
-                            ProbeWorkerEvent::Output { .. } => {}
-                            _ => panic!("worker advanced past a blocked stage"),
-                        }
-                    }
-                } else {
-                    drop(close.take());
-                }
-                finished
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("worker exits after close/kill");
-                drop(close);
-            });
+/// Reads `exec`, up to `limit` chunks.
+fn drain(exec: &mut dyn Executor, limit: usize) -> Result<Vec<Vec<Option<i64>>>, ExecError> {
+    let mut output = exec.new_chunk();
+    output.set_required_rows(2, 3);
+    let mut rows = Vec::new();
+    for _ in 0..limit {
+        exec.next(&mut output)?;
+        if output.num_rows() == 0 {
+            break;
         }
+        rows.extend((0..output.num_rows()).map(|row| {
+            let row = output.get_row(row);
+            (0..output.num_cols()).map(|col| (!row.is_null(col)).then(|| row.get_int64(col))).collect::<Vec<_>>()
+        }));
     }
+    Ok(rows)
+}
+
+/// Go `waitJoinWorkers`: no worker scans the row table while another one is
+/// still probing, or it returns rows that are matched later.
+#[test]
+fn the_row_table_is_scanned_after_every_worker_has_probed() {
+    let _slow = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/processOneProbeChunkPanic",
+        "sleep(50)",
+    );
+    let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
+    let mut exec = one_int_join(
+        4,
+        JoinType::RightOuter,
+        vec![],
+        BuildSource::new(vec![probe_chunk(&[1, 2, 3, 4])]),
+        BuildSource::new(vec![build_chunk(&[1, 2, 3, 4, 5])]),
+        &memory,
+    );
+    exec.open().unwrap();
+    let mut rows = drain(&mut exec, usize::MAX).unwrap();
+    exec.close().unwrap();
+    rows.sort_unstable();
+    let matched = (1..=4).map(|key| vec![Some(key), Some(key)]);
+    assert_eq!(rows, std::iter::once(vec![None, Some(5)]).chain(matched).collect::<Vec<_>>());
 }
 
 #[test]
@@ -1955,7 +1789,7 @@ fn left_build_anti_semi_scans_unmatched_nullable_build_rows() {
         ctx.need_scan_row_table_after_probe_done = true;
         ctx
     };
-    let mut exec = HashJoinV2Exec::new(ctx, &[0], &[false]);
+    let mut exec = HashJoinV2Build::new(ctx, &[0], &[false]);
     let partition = PartitionInfo::new(exec.ctx.partition_number);
     let serializer = key_columns(FieldTypeCode::Null);
     let mut build_context = BuildContext::new(&layout, partition, &serializer);
@@ -2233,7 +2067,7 @@ fn check_semi_family(
 ) {
     use tidb_datatype::Datum;
     use tidb_executor_join::base_join_probe::JoinFilter;
-    use tidb_executor_join::JoinOtherCondition;
+    use tidb_executor_join::base_join_probe::JoinOtherCondition;
     use tidb_expr::{
         column::Column,
         expression::{Constant, Expression},
@@ -2322,18 +2156,18 @@ fn check_semi_family(
     ctx.has_other_condition = residual != 0;
     ctx.has_build_filter = build_filter;
     ctx.need_scan_row_table_after_probe_done = !right_build;
-    let mut exec = HashJoinV2Exec::new(ctx, &[0], &[false; 2]);
+    let mut exec = HashJoinV2Build::new(ctx, &[0], &[false; 2]);
     let keys = key_columns(FieldTypeCode::LongLong);
-    let filter = JoinFilter::new(
+    let filter = std::sync::Arc::new(JoinFilter::new(
         NoColumns,
         vec![function("gt", vec![column(0, false), constant(10000)])],
         vectorized,
-    );
+    ));
     let mut context = BuildContext::new(&layout, PartitionInfo::new(4), &keys);
     context.build_filter = build_filter.then_some(&filter);
     let mut source = BuildSource::new(vec![build_input.clone()]);
     let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
-    exec.fetch_and_build_hash_table(&mut source, &context, &memory)
+    exec.fetch_and_build_hash_table(BuildInput::Child(&mut source), &context, &memory, None)
         .unwrap();
     let predicate = match residual {
         0 => None,
@@ -2370,7 +2204,7 @@ fn check_semi_family(
                 vectorized,
             )
         });
-        let filter = (filtered && right_build).then_some(&filter);
+        let filter = (filtered && right_build).then_some(&*filter);
         match kind {
             JoinType::SemiJoin => Box::new(SemiJoinProbe::new(
                 ctx,
@@ -2525,12 +2359,12 @@ fn assert_probe_canceled(probe: &mut dyn ProbeV2, input: Chunk, new_output: &dyn
     }
 }
 
-/// Go HashJoinV2Exec.Next/Close, probe fetcher, and waitJoinWorkers: native
+/// Go HashJoinV2Build.Next/Close, probe fetcher, and waitJoinWorkers: native
 /// child batches, result swaps, global scan barrier, typed failures, and Close.
 #[test]
 fn native_hash_join_executor_lifecycle_source() {
     use tidb_datatype::Datum;
-    use tidb_executor_join::executor::{HashJoinV2Executor, HashJoinV2Plan};
+    use tidb_executor_join::hash_join_v2::{HashJoinV2Exec, HashJoinV2Plan};
     use tidb_expr::{
         column::Column,
         expression::{Constant, Expression},
@@ -2691,7 +2525,7 @@ fn native_hash_join_executor_lifecycle_source() {
                         }
                         plan.vectorized = false;
                     }
-                    let mut exec: Box<dyn Executor> = Box::new(HashJoinV2Executor::new(
+                    let mut exec: Box<dyn Executor> = Box::new(HashJoinV2Exec::new(
                         meta,
                         plan,
                         source(
@@ -2868,49 +2702,51 @@ fn native_hash_join_executor_lifecycle_source() {
     }
 }
 
-/// Go probe fetcher and worker barrier, independently of the owning facade.
+/// Go `fetchBuildSideRows` stops at `finished`: once the statement has the
+/// probe side's error, the build side is not read on.
 #[test]
-fn native_probe_stage_next_close_and_error_source() {
+fn the_build_side_is_read_no_further_after_the_probe_side_failed() {
     use std::sync::Arc;
-    use std::time::Duration;
-    use tidb_executor_join::probe_stage::ProbeStage;
-    use tidb_sqlkiller::KillSignal;
+    let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
+    let mut left = BuildSource::new(vec![]);
+    left.fail_at = Some(1);
+    let mut right = BuildSource::new((0..64).map(|key| build_chunk(&[key])).collect());
+    // The probe side fails once the build side is being read, and that read
+    // ends once the statement has the error.
+    let (reading, build_read) = tidb_goruntime::chan::bounded(1);
+    let (go_on, failed) = tidb_goruntime::chan::bounded(1);
+    let (probe_read, _probe_read) = tidb_goruntime::chan::bounded(1);
+    left.first_fetch = Some((probe_read, build_read));
+    right.first_fetch = Some((reading, failed));
+    let build_side = Arc::new(tidb_goruntime::sync::Mutex::new(ProbeSourceObservations::default()));
+    right.observations = Some(Arc::clone(&build_side));
+    let mut exec = one_int_join(1, JoinType::Inner, vec![], left, right, &memory);
+    exec.open().unwrap();
+    let result = drain(&mut exec, usize::MAX);
+    assert!(
+        matches!(result, Err(ExecError::Eval(tidb_exprctx::EvalError::ParamIndexExceedParamCounts))),
+        "{result:?}"
+    );
+    go_on.send(()).unwrap();
+    exec.close().unwrap();
+    assert_eq!(build_side.lock().unwrap().calls, 1);
+}
+
+/// Go `fetchProbeSideChunks` and `runJoinWorker` over a probe side of many
+/// chunks: how often it is read, and what its errors, a panic, a kill and an
+/// early `Close` do.
+#[test]
+fn the_probe_side_is_fetched_until_its_end_an_error_or_close() {
+    use std::sync::Arc;
+    use tidb_expr::expression::{Constant, Expression};
+    use tidb_goruntime::sync::Mutex;
+    let int = FieldType::new(FieldTypeCode::LongLong);
     for concurrency in [1, 4, 5] {
         for kind in [JoinType::Inner, JoinType::LeftOuter, JoinType::RightOuter] {
-            for mode in 0..9 {
+            for mode in ["all", "error", "panic", "kill", "close", "drop", "empty build", "filter error"] {
+                let context = format!("{kind:?} concurrency={concurrency} {mode}");
                 let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
-                let (stop, stopped) = tidb_goruntime::chan::unbounded();
-                let deadline_memory = memory.clone();
-                let watchdog = std::thread::spawn(move || {
-                    if matches!(
-                        stopped.recv_timeout(Duration::from_secs(10)),
-                        Err(tidb_goruntime::chan::RecvTimeoutError::Timeout)
-                    ) {
-                        deadline_memory
-                            .sql_killer()
-                            .send_kill_signal(KillSignal::QueryInterrupted);
-                    }
-                });
-                let layout = if kind == JoinType::RightOuter {
-                    preserved_int_key_layout()
-                } else {
-                    one_int_key_layout()
-                };
-                let keys = key_columns(FieldTypeCode::LongLong);
-                let mut ctx = HashJoinCtxV2::new(concurrency, kind, true);
-                ctx.need_scan_row_table_after_probe_done = kind == JoinType::RightOuter;
-                let mut exec = HashJoinV2Exec::new(ctx, &[0], &[true]);
-                let build_chunks = if mode == 7 {
-                    vec![]
-                } else {
-                    vec![probe_chunk(&[1, 2, 3, 4, 5])]
-                };
-                let mut build = BuildSource::new(build_chunks);
-                let context = BuildContext::new(&layout, PartitionInfo::new(concurrency), &keys);
-                exec.fetch_and_build_hash_table(&mut build, &context, &memory)
-                    .unwrap();
-                let fixture = Arc::new((exec, layout));
-                let mut source = BuildSource::new(
+                let mut left = BuildSource::new(
                     (0..13)
                         .map(|batch| {
                             let mut chunk = probe_chunk(&[2, 2, 4, 9]);
@@ -2921,234 +2757,101 @@ fn native_probe_stage_next_close_and_error_source() {
                         })
                         .collect(),
                 );
-                source.fail_at = (mode == 1).then_some(3);
-                source.panic_at = (mode == 2).then_some(3);
-                let output_meta = ExecutorMeta::new(
-                    tidb_expr::schema::Schema::new(
-                        (0..2)
-                            .map(|index| {
-                                tidb_expr::column::Column::new(
-                                    index,
-                                    FieldType::new(FieldTypeCode::LongLong),
-                                )
-                            })
-                            .collect(),
-                    ),
-                    9,
-                    3,
-                    3,
-                );
-                let lane_fixture = Arc::clone(&fixture);
-                let observations =
-                    Arc::new(tidb_goruntime::sync::Mutex::new(ProbeSourceObservations::default()));
-                source.observations = Some(Arc::clone(&observations));
-                let mut source = Some(Box::new(source) as Box<dyn Executor>);
-                let mut stage = ProbeStage::new(
-                    &mut source,
-                    &output_meta,
-                    &fixture.0,
-                    memory.clone(),
-                    move |worker_id, worker, memory| {
-                        assert!(!(mode == 3 && worker_id == 0), "probe factory panic");
-                        let (exec, layout) = &*lane_fixture;
-                        let ctx = ProbeContext {
-                            spill: None,
-                            hash_table: &exec.hash_table_context.hash_table,
-                            meta: layout,
-                            column_count_needed_for_other_condition: 0,
-                            total_column_number: 1,
-                            tag_helper: exec.hash_table_context.tag_helper,
-                            partition_number: exec.ctx.partition_number,
-                            partition_mask_offset: exec.ctx.partition_mask_offset,
-                            has_other_condition: false,
-                            right_as_build_side: true,
-                            l_used: vec![0],
-                            r_used: vec![0],
-                            l_used_in_other_condition: vec![],
-                            r_used_in_other_condition: vec![],
-                            concurrency,
-                            max_chunk_size: 3,
-                        };
-                        let filter = tidb_executor_join::base_join_probe::JoinFilter::new(
-                            tidb_exprctx::NoColumns,
-                            vec![tidb_expr::expression::Expression::ScalarFunction(
-                                tidb_expr::new_function_base(
-                                    &tidb_exprctx::NoColumns,
-                                    "getparam",
-                                    FieldType::new(FieldTypeCode::LongLong),
-                                    vec![tidb_expr::expression::Expression::Constant(
-                                        tidb_expr::constant::Constant::new(
-                                            tidb_datatype::Datum::Int(-1),
-                                            FieldType::new(FieldTypeCode::LongLong),
-                                        ),
-                                    )],
-                                ).unwrap().into_scalar_function().unwrap().into(),
-                            )],
-                            true,
-                        );
-                        let filter = (mode == 8).then_some(&filter);
-                        let mut probe: Box<dyn ProbeV2> = if kind == JoinType::Inner {
-                            Box::new(InnerJoinProbe::new(
-                                ctx,
-                                worker_id,
-                                vec![0],
-                                &[false],
-                                true,
-                                key_columns(FieldTypeCode::LongLong),
-                                filter,
-                                None,
-                            ))
-                        } else {
-                            Box::new(OuterJoinProbe::new(
-                                ctx,
-                                worker_id,
-                                kind,
-                                vec![0],
-                                &[false],
-                                true,
-                                key_columns(FieldTypeCode::LongLong),
-                                filter,
-                                None,
-                            ))
-                        };
-                        worker.run(probe.as_mut(), memory);
-                    },
-                )
-                .unwrap();
-                assert_eq!(
-                    observations.lock().unwrap().allocations,
-                    if mode == 7 && kind != JoinType::LeftOuter {
-                        0
-                    } else {
-                        concurrency
-                    }
-                );
-                if mode == 4 {
-                    memory
-                        .sql_killer()
-                        .send_kill_signal(KillSignal::QueryInterrupted);
-                }
-                let mut output = output_meta.new_chunk();
-                output.set_required_rows(2, 3);
-                let mut rows = Vec::new();
-                let result = if mode == 6 {
-                    Ok(())
+                left.fail_at = (mode == "error").then_some(3);
+                left.panic_at = (mode == "panic").then_some(3);
+                let observations = Arc::new(Mutex::new(ProbeSourceObservations::default()));
+                left.observations = Some(Arc::clone(&observations));
+                let right = BuildSource::new(if mode == "empty build" {
+                    vec![]
                 } else {
-                    loop {
-                        if let Err(error) = stage.next(&mut output) {
-                            break Err(error);
-                        }
-                        if output.num_rows() == 0 {
-                            break Ok(());
-                        }
-                        rows.extend((0..output.num_rows()).map(|row| {
-                            let row = output.get_row(row);
-                            (0..2)
-                                .map(|col| (!row.is_null(col)).then(|| row.get_int64(col)))
-                                .collect::<Vec<_>>()
-                        }));
-                        if mode == 5 {
-                            break Ok(());
-                        }
-                    }
+                    vec![build_chunk(&[1, 2, 3, 4, 5])]
+                });
+                let failing = || {
+                    let minus_one = Constant::new(tidb_datatype::Datum::Int(-1), int.clone());
+                    let args = vec![Expression::Constant(minus_one)];
+                    tidb_expr::new_function_base(&tidb_exprctx::NoColumns, "getparam", int.clone(), args).unwrap()
                 };
-                // Join the fetcher before reading shared observations. Mode 6
-                // still exercises Drop without an explicit Close.
-                let mut stage = Some(stage);
-                if mode == 6 {
-                    drop(stage.take());
-                } else {
-                    stage.as_mut().unwrap().close().unwrap();
+                let filter = if mode == "filter error" { vec![failing()] } else { vec![] };
+                let mut exec = one_int_join(concurrency, kind, filter, left, right, &memory);
+                exec.open().unwrap();
+                assert_eq!(observations.lock().unwrap().calls, 0, "{context}: Open reads nothing");
+                if mode == "kill" {
+                    memory.sql_killer().send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
                 }
-                let source = observations.lock().unwrap();
+                let result = drain(
+                    &mut exec,
+                    match mode {
+                        "drop" => 0,
+                        "close" => 1,
+                        _ => usize::MAX,
+                    },
+                );
+                if mode != "drop" {
+                    exec.close().unwrap();
+                    exec.close().unwrap();
+                }
+                drop(exec);
+                assert_eq!(memory.stmt_tracker().bytes_consumed(), 0, "{context}");
+                let probe_side = observations.lock().unwrap();
                 match mode {
-                    0 => {
-                        result.unwrap();
+                    "all" => {
                         let mut expected = Vec::new();
                         for batch in 0..13 {
                             expected.extend([vec![Some(2), Some(2)], vec![Some(4), Some(4)]]);
                             if batch % 2 == 0 {
                                 expected.push(vec![Some(2), Some(2)]);
-                            }
-                            if kind == JoinType::LeftOuter && batch % 2 == 0 {
-                                expected.push(vec![Some(9), None]);
+                                expected.extend((kind == JoinType::LeftOuter).then(|| vec![Some(9), None]));
                             }
                         }
                         if kind == JoinType::RightOuter {
-                            expected.extend([
-                                vec![None, Some(1)],
-                                vec![None, Some(3)],
-                                vec![None, Some(5)],
-                            ]);
+                            expected.extend([1, 3, 5].map(|key| vec![None, Some(key)]));
                         }
+                        let mut rows = result.unwrap();
                         rows.sort();
                         expected.sort();
-                        assert_eq!(rows, expected);
-                        assert_eq!(source.calls, 14);
-                        assert!(stage.as_ref().unwrap().is_finished());
+                        assert_eq!(rows, expected, "{context}");
+                        assert_eq!(probe_side.calls, 14, "{context}");
+                        assert_eq!(probe_side.allocations, concurrency, "{context}: one chunk for each worker");
                         if kind == JoinType::LeftOuter {
-                            assert!(source.requested_rows.iter().all(|&rows| rows == 2));
+                            assert!(probe_side.requested_rows.iter().all(|&rows| rows == 2), "{context}");
                         }
                     }
-                    1 | 8 => assert!(matches!(
-                        result,
-                        Err(ExecError::Eval(
-                            tidb_exprctx::EvalError::ParamIndexExceedParamCounts
-                        ))
-                    )),
-                    2 | 3 => assert!(
+                    "error" | "filter error" => assert!(
+                        matches!(result, Err(ExecError::Eval(tidb_exprctx::EvalError::ParamIndexExceedParamCounts))),
+                        "{context}: {result:?}"
+                    ),
+                    "panic" => assert!(
                         matches!(result, Err(ExecError::Internal(ref message)) if message.contains("panic")),
-                        "mode={mode} concurrency={concurrency} kind={kind:?}: {result:?}"
+                        "{context}: {result:?}"
                     ),
-                    4 => assert!(
-                        matches!(result, Err(ExecError::Killed(ref error)) if error.code == 1317)
+                    "kill" => assert!(
+                        matches!(result, Err(ExecError::Killed(ref error)) if error.code == 1317),
+                        "{context}: {result:?}"
                     ),
-                    5 => {
+                    "close" => {
                         result.unwrap();
-                        assert!(source.calls < 14);
+                        assert!(probe_side.calls < 14, "{context}");
                     }
-                    6 => assert_eq!(source.calls, 0),
-                    7 => {
-                        result.unwrap();
+                    "drop" => assert_eq!(probe_side.calls, 0, "{context}"),
+                    "empty build" => {
+                        let rows = result.unwrap();
                         if kind == JoinType::LeftOuter {
-                            let mut expected = Vec::new();
-                            for batch in 0..13 {
-                                for key in if batch % 2 == 0 {
-                                    vec![2, 2, 4, 9]
-                                } else {
-                                    vec![4, 2]
-                                } {
-                                    expected.push(vec![Some(key), None]);
-                                }
-                            }
-                            rows.sort();
-                            expected.sort();
-                            assert_eq!(rows, expected);
-                            assert_eq!(source.calls, 14);
+                            assert_eq!(rows.len(), 7 * 4 + 6 * 2, "{context}");
+                            assert!(rows.iter().all(|row| row[1].is_none()), "{context}");
+                            assert_eq!(probe_side.calls, 14, "{context}");
                         } else {
-                            assert_eq!(source.calls, 0);
-                            assert!(rows.is_empty());
+                            // The first fetch does not wait for the build side.
+                            assert!(rows.is_empty(), "{context}");
+                            assert_eq!(probe_side.calls, 1, "{context}");
                         }
                     }
                     _ => unreachable!(),
                 }
-                if mode != 6 {
-                    stage.as_mut().unwrap().close().unwrap();
-                    stage.as_mut().unwrap().close().unwrap();
-                    assert!(stage.as_ref().unwrap().is_finished());
-                }
-                drop(stage);
-                let (mut exec, _) = Arc::try_unwrap(fixture)
-                    .ok()
-                    .expect("Close joined every worker and dropped the factory");
-                exec.release_build_memory();
-                assert_eq!(memory.bytes_consumed(), 0);
-                let _ = stop.send(());
-                watchdog.join().unwrap();
             }
         }
     }
 }
+
 fn key_columns(code: FieldTypeCode) -> JoinKeyColumns {
     JoinKeyColumns {
         indices: vec![0],
@@ -3180,7 +2883,7 @@ fn outer_join_probe_both_build_sides_source() {
 
 fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: bool) {
     use tidb_datatype::Datum;
-    use tidb_executor_join::JoinOtherCondition;
+    use tidb_executor_join::base_join_probe::JoinOtherCondition;
     use tidb_expr::{
         column::Column,
         expression::Expression,
@@ -3259,7 +2962,7 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
     ).unwrap();
     // Go createSimpleFilter: column 0 > 10000, on the preserved outer
     // side (left for inner). Rejected preserved rows must still be emitted.
-    let side_filter = tidb_executor_join::base_join_probe::JoinFilter::new(
+    let side_filter = std::sync::Arc::new(tidb_executor_join::base_join_probe::JoinFilter::new(
         NoColumns,
         vec![tidb_expr::new_function_base(
             &tidb_exprctx::NoColumns,
@@ -3274,7 +2977,7 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
             ],
         ).unwrap()],
         true,
-    );
+    ));
     let filter_right = join_type == JoinType::RightOuter;
     let mut expected = Vec::new();
     let mut right_matched = vec![false; right_values.len()];
@@ -3383,7 +3086,7 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
             ctx.has_build_filter = build_filtered;
             ctx.has_other_condition = residual;
             ctx.need_scan_row_table_after_probe_done = outer_side_build;
-            let mut exec = HashJoinV2Exec::new(ctx, &[0], &vec![false; build_types.len()]);
+            let mut exec = HashJoinV2Build::new(ctx, &[0], &vec![false; build_types.len()]);
             let keys = key_columns(FieldTypeCode::LongLong);
             let mut build = BuildContext::new(
                 &layout,
@@ -3393,7 +3096,7 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
             build.build_filter = build_filtered.then_some(&side_filter);
             let mut source = BuildSource::new(vec![build_input.clone()]);
             let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
-            exec.fetch_and_build_hash_table(&mut source, &build, &memory)
+            exec.fetch_and_build_hash_table(BuildInput::Child(&mut source), &build, &memory, None)
                 .unwrap();
             let output_types: Vec<_> = l_used
                 .iter()
@@ -3440,7 +3143,7 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
                             &[true],
                             right_as_build,
                             keys.clone(),
-                            probe_filtered.then_some(&side_filter),
+                            probe_filtered.then_some(&*side_filter),
                             condition,
                         ))
                     } else {
@@ -3452,7 +3155,7 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
                             &[true],
                             right_as_build,
                             keys.clone(),
-                            probe_filtered.then_some(&side_filter),
+                            probe_filtered.then_some(&*side_filter),
                             condition,
                         ))
                     }
@@ -3783,7 +3486,7 @@ use tidb_charset::Collation;
             for right_as_build in [false, true] {
                 let ctx = HashJoinCtxV2::new(4, JoinType::Inner, right_as_build);
                 let nullable_keys = vec![nullable; indices.len()];
-                let mut exec = HashJoinV2Exec::new(ctx, indices, &vec![!nullable; fields.len()]);
+                let mut exec = HashJoinV2Build::new(ctx, indices, &vec![!nullable; fields.len()]);
                 let mut build = BuildContext::new(
                     &layout,
                     PartitionInfo::new(exec.ctx.partition_number),
@@ -3841,7 +3544,7 @@ use tidb_charset::Collation;
                 );
                 // The owning executor derives row layout and serializer modes
                 // from native field types instead of the fixture categories.
-                use tidb_executor_join::executor::{HashJoinV2Executor, HashJoinV2Plan};
+                use tidb_executor_join::hash_join_v2::{HashJoinV2Exec, HashJoinV2Plan};
                 let source = || {
                     let mut source = BuildSource::new(vec![input.clone()]);
                     source.meta = ExecutorMeta::new(
@@ -3888,7 +3591,7 @@ use tidb_charset::Collation;
                     2,
                 );
                 let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
-                let mut native = HashJoinV2Executor::new(
+                let mut native = HashJoinV2Exec::new(
                     output_meta,
                     plan,
                     source(),

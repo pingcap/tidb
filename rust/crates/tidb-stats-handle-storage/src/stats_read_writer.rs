@@ -32,7 +32,8 @@ use tidb_terror::MysqlError;
 
 use crate::cluster_stats_load::ClusterStatsItem;
 use crate::gc;
-use crate::save::{self, AnalyzeResults, MetaUpdate};
+use crate::save::{self, AnalyzeResults};
+use tidb_stats_handle_types::MetaUpdate;
 use crate::update;
 
 /// Go `statsHandler.SPool()` with `util.CallWithSCtx`: `f` runs on one of
@@ -135,16 +136,13 @@ fn update_stats_meta_ver_and_last_hist_update_ver(
     })
 }
 
-/// Go `cache.LeaseOffset`.
-const LEASE_OFFSET: u32 = 5;
-
 /// Go `IsStatsMetaWriteTooSlow`: whether a `stats_meta` write that took
 /// `elapsed` can be missed by the stats cache Update of other TiDB nodes,
 /// which looks back only `LeaseOffset * lease` from its newest version. A
 /// disabled lease (unit tests set it below zero) never is.
 #[must_use]
 pub fn is_stats_meta_write_too_slow(lease: Duration, elapsed: Duration) -> bool {
-    lease > Duration::ZERO && elapsed >= lease.saturating_mul(LEASE_OFFSET)
+    lease > Duration::ZERO && elapsed >= lease.saturating_mul(tidb_stats_handle_util::LEASE_OFFSET)
 }
 
 /// Go `statsReadWriter.handleSlowStatsSaving`: a slow save re-versions the

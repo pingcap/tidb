@@ -1471,7 +1471,7 @@ fn explain_analyze_of_a_write_reports_its_message_and_affected_rows() {
         session.statement_message(),
         "Rows matched: 3  Changed: 3  Warnings: 0"
     );
-    assert_eq!(session.statement_affected_rows(), 3);
+    assert_eq!(session.affected_rows(), 3);
     assert_eq!(row_count(&mut session), [["3"]]);
 
     session
@@ -1481,7 +1481,7 @@ fn explain_analyze_of_a_write_reports_its_message_and_affected_rows() {
         session.statement_message(),
         "Rows matched: 2  Changed: 0  Warnings: 0"
     );
-    assert_eq!(session.statement_affected_rows(), 0);
+    assert_eq!(session.affected_rows(), 0);
 
     session
         .run("EXPLAIN ANALYZE UPDATE IGNORE ea SET v='abc' WHERE id=3")
@@ -1490,17 +1490,17 @@ fn explain_analyze_of_a_write_reports_its_message_and_affected_rows() {
         session.statement_message(),
         "Rows matched: 1  Changed: 1  Warnings: 1"
     );
-    assert_eq!(session.statement_affected_rows(), 1);
+    assert_eq!(session.affected_rows(), 1);
 
     session
         .run("EXPLAIN ANALYZE DELETE FROM ea WHERE id=3")
         .unwrap();
     assert_eq!(session.statement_message(), "");
-    assert_eq!(session.statement_affected_rows(), 1);
+    assert_eq!(session.affected_rows(), 1);
     assert_eq!(row_count(&mut session), [["1"]]);
 
     session.run("EXPLAIN ANALYZE SELECT * FROM ea").unwrap();
-    assert_eq!(session.statement_affected_rows(), 0);
+    assert_eq!(session.affected_rows(), 0);
     assert_eq!(row_count(&mut session), [["-1"]]);
 }
 

@@ -18,14 +18,12 @@
 //! multi-distinct aggregate's carries only `GroupingSets` and the grouping-id
 //! column (the V1 form).
 
-use super::{BasePhysicalPlan, PhysicalPlan};
+use super::{BasePhysicalPlan, ExhaustContext, PhysicalPlan};
 use tidb_planner_core_operator_logicalop::LogicalExpand;
 use tidb_planner_property::{MppPartitionType, PhysicalProperty, TaskType};
-use tidb_planner_core_base::PlanIdAllocator;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::grouping_sets::GroupingSets;
-use tidb_planner_cardinality::derive_stats::ScaleByExpectCnt;
 
 /// Go `PhysicalExpand`.
 #[derive(Clone, Debug, Default)]
@@ -42,72 +40,63 @@ pub struct PhysicalExpand {
     pub extra_grouping_col_names: Vec<String>,
 }
 
-/// Go ExhaustPhysicalPlans4LogicalExpand, including child task alternatives.
-pub fn exhaust(
+/// Go `ExhaustPhysicalPlans4LogicalExpand`. No candidate under a required
+/// order: a sort enforcer may still be added (`false`).
+#[must_use]
+pub fn exhaust_physical_plans_4_logical_expand(
     expand: &LogicalExpand,
     prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
-    mpp_allowed: bool,
-) -> Vec<PhysicalPlan> {
-    if !prop.sort_items.is_empty()
-        || !matches!(prop.task_tp, TaskType::Root | TaskType::Mpp)
-        || (prop.task_tp == TaskType::Mpp && prop.mpp_partition_tp != MppPartitionType::Any)
-    {
-        return vec![];
+    ctx: &ExhaustContext<'_>,
+) -> (Vec<PhysicalPlan>, bool) {
+    // under the mpp task type, if the sort item is not empty, refuse it, cause expanded data doesn't support any sort items.
+    if !prop.is_sort_item_empty() {
+        return (Vec::new(), false);
     }
-    let mut plans = Vec::new();
-    if mpp_allowed {
-        plans.push(candidate(
-            expand,
-            prop,
-            allocator,
-            skew_ratio,
-            TaskType::Mpp,
-        ));
+    // RootTaskType means expand should be run at TiDB node, MPPTaskType at TiFlash node.
+    if !matches!(prop.task_tp, TaskType::Root | TaskType::Mpp) {
+        return (Vec::new(), true);
+    }
+    // Request an unconstrained child partition. Attach2MPPTask checks which actual keys survive Expand.
+    if prop.task_tp == TaskType::Mpp && prop.mpp_partition_tp != MppPartitionType::Any {
+        return (Vec::new(), true);
+    }
+    let mut physical_expands = Vec::with_capacity(5);
+    // for property.RootTaskType and property.MppTaskType with no partition option, we can give an MPP Expand.
+    // we just remove whether subtree can be pushed to tiFlash check, and left child handle itself.
+    if ctx.mpp_allowed {
+        physical_expands.push(new_physical_expand(expand, prop, TaskType::Mpp, ctx));
+        // when the MppTaskType is required, we can return the physical plan directly.
         if prop.task_tp == TaskType::Mpp {
-            return plans;
+            return (physical_expands, true);
         }
     }
-    for task in [
-        TaskType::CopSingleRead,
-        TaskType::CopMultiRead,
-        TaskType::Mpp,
-        TaskType::Root,
-    ] {
-        plans.push(candidate(expand, prop, allocator, skew_ratio, task));
+    // for property.RootTaskType, we can give a TiDB Expand.
+    for task_tp in [TaskType::CopSingleRead, TaskType::CopMultiRead, TaskType::Mpp, TaskType::Root] {
+        physical_expands.push(new_physical_expand(expand, prop, task_tp, ctx));
     }
-    plans
+    (physical_expands, true)
 }
 
-fn candidate(
+/// Go `PhysicalExpand{…}.Init(…)` over a logical Expand, with its schema.
+fn new_physical_expand(
     expand: &LogicalExpand,
     prop: &PhysicalProperty,
-    allocator: &PlanIdAllocator,
-    skew_ratio: f64,
-    task: TaskType,
+    task_tp: TaskType,
+    ctx: &ExhaustContext<'_>,
 ) -> PhysicalPlan {
-    let mut base =
-        BasePhysicalPlan::new(allocator, "Expand", expand.base.base.query_block_offset());
-    base.base.set_schema_shared(expand.base.base.schema_shared().cloned());
-    base.base.set_stats_shared(
-        expand
-            .base
-            .base
-            .stats_shared()
-            .map(|s| s.scale_by_expect_cnt(prop.expected_cnt, skew_ratio)),
+    let mut base = BasePhysicalPlan::init(
+        ctx.allocator,
+        "Expand",
+        expand.base.base.query_block_offset(),
+        ctx.scale_by_expect_cnt(&expand.base, prop),
+        vec![Some(PhysicalProperty { task_tp, ..prop.clone_essential_fields() })],
     );
-    let mut child_prop = prop.clone_essential_fields();
-    child_prop.task_tp = task;
-    base.set_children_req_props(vec![Some(child_prop)]);
+    base.base.set_schema_shared(expand.base.base.schema_shared().cloned());
     PhysicalPlan::Expand(crate::PlanBox::new(PhysicalExpand {
         base,
         grouping_id_col: None,
         grouping_sets: expand.rollup_grouping_sets.clone(),
-        level_exprs: expand
-            .level_exprs
-            .clone()
-            .expect("ResolveExpand generates grouping levels"),
+        level_exprs: expand.level_exprs.clone().expect("ResolveExpand generates grouping levels"),
         extra_grouping_col_names: expand.extra_grouping_col_names.clone(),
     }))
 }
@@ -115,6 +104,7 @@ fn candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tidb_planner_core_base::PlanIdAllocator;
     use tidb_planner_core_operator_logicalop::BaseLogicalPlan;
 
     #[test]
@@ -123,7 +113,11 @@ mod tests {
         expand.level_exprs = Some(vec![vec![]]);
         let allocator = PlanIdAllocator::default();
         let mut prop = PhysicalProperty::default();
-        let plans = exhaust(&expand, &prop, &allocator, 1.0, false);
+        let exhaust = |prop: &PhysicalProperty, mpp_allowed| {
+            let ctx = ExhaustContext { mpp_allowed, ..ExhaustContext::new(&allocator) };
+            exhaust_physical_plans_4_logical_expand(&expand, prop, &ctx).0
+        };
+        let plans = exhaust(&prop, false);
         let tasks: Vec<_> = plans
             .iter()
             .map(|plan| plan.base().child_req_prop(0).unwrap().task_tp)
@@ -137,12 +131,12 @@ mod tests {
                 TaskType::Root
             ]
         );
-        assert_eq!(exhaust(&expand, &prop, &allocator, 1.0, true).len(), 5);
+        assert_eq!(exhaust(&prop, true).len(), 5);
         prop.task_tp = TaskType::Mpp;
-        assert_eq!(exhaust(&expand, &prop, &allocator, 1.0, true).len(), 1);
+        assert_eq!(exhaust(&prop, true).len(), 1);
         prop.mpp_partition_tp = MppPartitionType::Hash;
-        assert!(exhaust(&expand, &prop, &allocator, 1.0, true).is_empty());
+        assert!(exhaust(&prop, true).is_empty());
         prop.task_tp = TaskType::CopSingleRead;
-        assert!(exhaust(&expand, &prop, &allocator, 1.0, true).is_empty());
+        assert!(exhaust(&prop, true).is_empty());
     }
 }

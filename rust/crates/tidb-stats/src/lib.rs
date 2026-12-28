@@ -119,7 +119,7 @@ pub use row_sample_collector::{
     SamplePolicy, SampledRow, ScannedRow, SlotStats, SlotValue, DEF_ROWS_FOR_SAMPLE_RATE,
 };
 pub use sample_bytes::{
-    calc_total_size, sample_value_is_usable, MAX_FIELD_VARCHAR_LENGTH, MAX_SAMPLE_VALUE_LENGTH,
+    calc_total_size, sample_value_is_usable, MAX_SAMPLE_VALUE_LENGTH,
 };
 pub use scalar_enum::{enum_range_values, MAX_NUM_STEP};
 pub use scalar_geometry::{

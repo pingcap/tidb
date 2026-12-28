@@ -33,9 +33,9 @@
 
 use crate::types::prefix_next;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_datatype::UNSPECIFIED_LENGTH;
 use tidb_expr::expression::Expression;
 
-use super::checker::UNSPECIFIED_LENGTH;
 use super::points::{
     convert_point_in_place, get_full_range, ExpressionEvaluator, Point, Builder,
     PointBuilderError,

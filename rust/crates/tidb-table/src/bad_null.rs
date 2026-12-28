@@ -60,19 +60,16 @@
 
 use tidb_datatype::{BinaryJSON, BinaryJSONValue, BinaryLiteral, CoreTime, Datum, Decimal, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum, MysqlSet, StringDatum, Time, TimeType, VectorFloat32};
 use tidb_charset::Charset;
+use tidb_datatype::FieldTypeFlags;
 
 use crate::column::ColumnError;
 
-/// Go `mysql.NotNullFlag`.
-pub const NOT_NULL_FLAG: u32 = 1;
 
 /// Go `CheckNotNull`'s `HasNotNullFlag || HasPreventNullInsertFlag`: a column
 /// a DDL is turning NOT NULL already refuses a NULL.
-fn refuses_null(field_type: &FieldType) -> bool {
-    field_type.flags() & (NOT_NULL_FLAG | tidb_datatype::FieldTypeFlags::PREVENT_NULL_INSERT) != 0
+pub fn refuses_null(field_type: &FieldType) -> bool {
+    field_type.flags() & (FieldTypeFlags::NOT_NULL | tidb_datatype::FieldTypeFlags::PREVENT_NULL_INSERT) != 0
 }
-/// Go `mysql.UnsignedFlag`.
-pub const UNSIGNED_FLAG: u32 = 32;
 
 /// Whether a NOT NULL violation fails the statement or is downgraded to a
 /// warning plus the type's zero value -- Go's `errctx.Level` for
@@ -176,7 +173,7 @@ pub fn handle_bad_null_in_load_data(
 /// as Go's `switch` falls through to its zero `types.Datum`, which is also
 /// NULL -- so the fallback is Go's own, not a gap papered over.
 pub fn get_zero_value(field_type: &FieldType) -> Datum {
-    let unsigned = field_type.flags() & UNSIGNED_FLAG != 0;
+    let unsigned = field_type.flags() & FieldTypeFlags::UNSIGNED != 0;
     let collation = field_type.collation();
     match field_type.code() {
         FieldTypeCode::Tiny
@@ -257,7 +254,7 @@ mod tests {
     #[test]
     fn a_null_vector_is_an_error_at_every_level() {
         let mut field_type = FieldType::new(FieldTypeCode::VectorFloat32);
-        field_type.add_flags(NOT_NULL_FLAG);
+        field_type.add_flags(FieldTypeFlags::NOT_NULL);
         let ctx = tidb_tblctx::StaticMutateContext::new();
         let refused = |error: Result<bool, ColumnError>| {
             let Err(ColumnError::Mysql(error)) = error else {

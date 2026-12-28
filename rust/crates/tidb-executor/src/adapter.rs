@@ -18,6 +18,7 @@
 //! this policy before publishing to `tidb-stmtsummary`. Detailed statement
 //! measurements and slow-log rule evaluation remain separate obligations.
 
+pub(crate) mod exec_stmt;
 use tidb_planner_core_base::PlanTree;
 mod result_fields;
 pub use result_fields::*;

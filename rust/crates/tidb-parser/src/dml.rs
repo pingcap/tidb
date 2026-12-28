@@ -662,13 +662,7 @@ impl<'sql> Parser<'sql> {
     fn parse_dml_order_limit(
         &mut self,
     ) -> PResult<(Vec<tidb_ast::OrderItem>, Option<tidb_ast::Limit>)> {
-        let order_by = if self.is_kw(kw::ORDER) {
-            self.advance();
-            self.expect_kw(kw::BY)?;
-            self.parse_order_list()?
-        } else {
-            Vec::new()
-        };
+        let order_by = self.parse_order_by_clause()?;
         let limit = if self.is_kw(kw::LIMIT) {
             self.advance();
             Some(self.parse_dml_limit()?)

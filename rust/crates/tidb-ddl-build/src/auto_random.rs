@@ -12,131 +12,48 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use tidb_table::tables::{AutoRandomError, AutoRandomSpec};
+use tidb_table::tables::AutoRandomError;
 use tidb_autoid::AutoIdError;
 use tidb_terror::MysqlError;
 
-use tidb_datatype::{FieldType, FieldTypeCode};
-
-/// Validates Go's `setTableAutoRandomBits` contract and returns the persisted
-/// layout. `handle_offsets` is empty when the table has no clustered primary
-/// key and otherwise names the clustered key columns in key order.
-pub fn validate(
-    create: &tidb_ast::CreateTableStmt,
-    fields: &[FieldType],
-    handle_offsets: &[usize],
-) -> Result<Option<AutoRandomSpec>, MysqlError> {
-    let mut found = None;
-    for (offset, definition) in create.columns.iter().enumerate() {
-        let Some(option) = definition.options.iter().find_map(|option| match option {
-            tidb_ast::ColumnOption::AutoRandom(option) => Some(option),
-            _ => None,
-        }) else {
-            continue;
-        };
-        if fields[offset].code() != FieldTypeCode::LongLong {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
-                    (format!(
-                "auto_random option must be defined on `bigint` column, but not on `{}` column",
-                tidb_datatype::type_str(fields[offset].code())
-            ))
-                    .to_string()
-                    .into(),
-                ]),
-            ));
-        }
-        if handle_offsets.first().copied() != Some(offset) {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
-                    (if handle_offsets.is_empty() {
-                        "auto_random is only supported on the tables with clustered primary key"
-                            .to_owned()
-                    } else {
-                        format!(
-                            "column '{}' must be the first column in primary key",
-                            definition.name
-                        )
-                    })
-                    .to_string()
-                    .into(),
-                ]),
-            ));
-        }
-        if definition
-            .options
-            .iter()
-            .any(|option| matches!(option, tidb_ast::ColumnOption::AutoIncrement))
-        {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
-                    ("auto_random is incompatible with auto_increment".to_owned())
-                        .to_string()
-                        .into(),
-                ]),
-            ));
-        }
-        if definition
-            .options
-            .iter()
-            .any(|option| matches!(option, tidb_ast::ColumnOption::Default(_)))
-        {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
-                    ("auto_random is incompatible with default".to_owned())
-                        .to_string()
-                        .into(),
-                ]),
-            ));
-        }
-
-        let shard_bits = option.shard_bits.unwrap_or(5);
-        if shard_bits == 0 {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
-                    ("the value of auto_random should be positive".to_owned())
-                        .to_string()
-                        .into(),
-                ]),
-            ));
-        }
-        if shard_bits > 15 {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
-                    (format!(
-                "max allowed auto_random shard bits is 15, but got {shard_bits} on column `{}`",
-                definition.name
-            ))
-                    .to_string()
-                    .into(),
-                ]),
-            ));
-        }
-        let range_bits = option.range_bits.unwrap_or(64);
-        if !(32..=64).contains(&range_bits) {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
-                    (format!(
-                        "auto_random range bits must be between 32 and 64, but got {range_bits}"
-                    ))
-                    .to_string()
-                    .into(),
-                ]),
-            ));
-        }
-        let unsigned = fields[offset].is_unsigned();
-        if range_bits - shard_bits - u64::from(!unsigned) < 27 {
-            return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[("auto_random ID space is too small, please decrease the shard bits or increase the range bits"
-                    .to_owned()).to_string().into()])));
-        }
-        found = Some(AutoRandomSpec {
-            offset,
-            shard_bits,
-            range_bits,
-            unsigned,
-        });
+/// Go `extractAutoRandomBitsFromColDef` with `AutoRandomShardBitsNormalize`
+/// and `AutoRandomRangeBitsNormalize`: (0, 0) without AUTO_RANDOM.
+pub fn extract_auto_random_bits_from_col_def(
+    column: &tidb_ast::ColumnDef,
+) -> Result<(u64, u64), MysqlError> {
+    let Some(option) = column.options.iter().find_map(|option| match option {
+        tidb_ast::ColumnOption::AutoRandom(option) => Some(option),
+        _ => None,
+    }) else {
+        return Ok((0, 0));
+    };
+    let shard_bits = option.shard_bits.unwrap_or(5);
+    if shard_bits == 0 {
+        return Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
+                "the value of auto_random should be positive".into(),
+            ]),
+        ));
     }
-    Ok(found)
+    if shard_bits > 15 {
+        return Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[(format!(
+                "max allowed auto_random shard bits is 15, but got {shard_bits} on column `{}`",
+                column.name
+            ))
+            .into()]),
+        ));
+    }
+    let range_bits = option.range_bits.unwrap_or(64);
+    if !(32..=64).contains(&range_bits) {
+        return Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[(format!(
+                "auto_random range bits must be between 32 and 64, but got {range_bits}"
+            ))
+            .into()]),
+        ));
+    }
+    Ok((shard_bits, range_bits))
 }
 
 /// Maps the allocator-layer AUTO_RANDOM failure to TiDB's client error.

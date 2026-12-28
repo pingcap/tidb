@@ -995,8 +995,8 @@ impl<S: StoreClient> StepExecutor for MergeSortStepExecutor<S> {
 }
 
 /// Go `config.SplitRegionSize` and `SplitRegionKeys`.
-const SPLIT_REGION_SIZE: u64 = 96 << 20;
-const SPLIT_REGION_KEYS: usize = 960_000;
+const SPLIT_REGION_SIZE: u64 = tidb_ingestor_ingestctrl::region_job::SPLIT_REGION_SIZE;
+const SPLIT_REGION_KEYS: usize = tidb_ingestor_ingestctrl::region_job::SPLIT_REGION_KEYS as usize;
 
 /// Go `cloudImportExecutor`.
 struct CloudImportStepExecutor<S: StoreClient> {

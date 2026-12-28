@@ -406,7 +406,7 @@ impl CopIndexUsageExec {
             return;
         }
         self.reported = true;
-        let Some(plan_id) = self.child.table_access().and_then(|access| access.index_usage_plan_id()) else {
+        let Some(plan_id) = self.child.index_usage_plan_id() else {
             return;
         };
         let reporter = IndexUsageReporter::new(self.collector.as_ref(), self.runtime_stats.as_ref());
@@ -509,12 +509,6 @@ mod tests {
             self.meta.new_chunk()
         }
 
-        fn table_access(&mut self) -> Option<&mut dyn crate::table_access::TableAccess> {
-            Some(self)
-        }
-    }
-
-    impl crate::table_access::TableAccess for CountedScanExecutor {
         fn index_usage_plan_id(&self) -> Option<i64> {
             Some(5)
         }

@@ -75,7 +75,7 @@ use tidb_chunk::chunk::Chunk;
 use tidb_chunk::column::RawCells;
 use tidb_chunk::compare::ColumnCompareFunc;
 use tidb_chunk::ColumnRead;
-use tidb_chunk::list::ROW_PTR_SIZE;
+use tidb_chunk::list::{RowPtr, ROW_PTR_SIZE};
 use tidb_chunk::row::Row;
 use tidb_datatype::{FieldType, FieldTypeCode};
 
@@ -83,9 +83,6 @@ use tidb_driver_error::ExecError;
 use crate::{compare_rows, compile_compare_funcs};
 use tidb_expression_aggregation::ByItems;
 use tidb_expr::expression::Expression;
-
-/// Go `chunk.RowPtr`: `(chunk index, row index)` into the heap's row store.
-pub type RowPtr = (usize, usize);
 
 /// Go compiles column indices and comparators when the executor is opened.
 struct SortColumn {
@@ -284,10 +281,16 @@ fn compare_bound_rows(keys: &[BoundSortColumn<'_>], left: RowPtr, right: RowPtr)
     for key in keys {
         let cmp = match key {
             BoundSortColumn::Integer(values) => {
-                values[left.0][left.1].cmp(&values[right.0][right.1])
+                values[left.chk_idx as usize][left.row_idx as usize]
+                    .cmp(&values[right.chk_idx as usize][right.row_idx as usize])
             }
             BoundSortColumn::Borrowed { key, columns } => {
-                let cmp = (key.compare)(&columns[left.0], left.1, &columns[right.0], right.1);
+                let cmp = (key.compare)(
+                    &columns[left.chk_idx as usize],
+                    left.row_idx as usize,
+                    &columns[right.chk_idx as usize],
+                    right.row_idx as usize,
+                );
                 if key.desc { cmp.reverse() } else { cmp }
             }
         };
@@ -402,7 +405,7 @@ impl TopNChunkHeap {
     pub fn init_ptrs(&mut self) {
         self.row_ptr_bytes += (ROW_PTR_SIZE * self.stored_len()) as i64;
         self.row_ptrs = (0..self.row_chunks.len())
-            .flat_map(|c| (0..self.row_chunks[c].num_rows()).map(move |r| (c, r)))
+            .flat_map(|c| (0..self.row_chunks[c].num_rows()).map(move |r| RowPtr::new(c as u32, r as u32)))
             .collect();
         self.is_row_ptrs_init = true;
     }
@@ -442,7 +445,7 @@ impl TopNChunkHeap {
         let chk_idx = self.row_chunks.len() - 1;
         let row_idx = self.row_chunks[chk_idx].num_rows();
         self.row_chunks[chk_idx].append_row(row);
-        (chk_idx, row_idx)
+        RowPtr::new(chk_idx as u32, row_idx as u32)
     }
 
     /// Go `chunk.List.Len`: how many rows the store holds, retained or not.
@@ -479,8 +482,7 @@ impl TopNChunkHeap {
     /// The row a retained pointer names.
     #[must_use]
     pub fn row_at(&self, i: usize) -> Row<'_> {
-        let (c, r) = self.row_ptrs[i];
-        self.row_chunks[c].get_row(r)
+        self.stored_row(self.row_ptrs[i])
     }
 
     /// Go `idx`: the emit cursor.
@@ -495,7 +497,7 @@ impl TopNChunkHeap {
     }
 
     fn stored_row(&self, ptr: RowPtr) -> Row<'_> {
-        self.row_chunks[ptr.0].get_row(ptr.1)
+        self.row_chunks[ptr.chk_idx as usize].get_row(ptr.row_idx as usize)
     }
 
     /// Go `compareRow`: the by-item order of two rows, from their cells.
@@ -771,8 +773,8 @@ impl TopNChunkHeap {
         self.appendable_tail = false;
         let old_ptrs = std::mem::take(&mut self.row_ptrs);
         let mut new_ptrs = Vec::with_capacity(old_ptrs.len());
-        for &(c, r) in &old_ptrs {
-            let ptr = self.append_row(old_chunks[c].get_row(r));
+        for old in &old_ptrs {
+            let ptr = self.append_row(old_chunks[old.chk_idx as usize].get_row(old.row_idx as usize));
             new_ptrs.push(ptr);
         }
         self.row_ptr_bytes += (ROW_PTR_SIZE as i64) * (new_ptrs.len() as i64 - old_ptrs.len() as i64);
@@ -895,7 +897,7 @@ use tidb_goruntime::GoString;
         incoming.append_int64(1, 1);
         let ptr = heap.append_row(incoming.get_row(0));
         // Go chunk.List's consumedIdx marks an Add chunk as closed to appends.
-        assert_eq!(ptr, (1, 0));
+        assert_eq!(ptr, RowPtr::new(1, 0));
         assert_eq!(heap.stored_len(), 3);
         heap.init_ptrs();
         heap.sort_row_ptrs_ascending(0).unwrap();

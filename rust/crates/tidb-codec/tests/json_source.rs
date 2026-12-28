@@ -15,12 +15,13 @@
 //! Source-derived checks for `types.PeekBytesAsJSON` and `codec.DecodeOne`.
 
 use tidb_codec::{
-    decode_json, decode_value, peek_json_len, CodecError, RawJsonTemporalKind,
-    JSON_TYPE_CODE_ARRAY, JSON_TYPE_CODE_DATE, JSON_TYPE_CODE_DATETIME, JSON_TYPE_CODE_DURATION,
-    JSON_TYPE_CODE_OBJECT, JSON_TYPE_CODE_OPAQUE, JSON_TYPE_CODE_STRING, JSON_TYPE_CODE_TIMESTAMP,
-    VALUE_JSON_FLAG,
+    decode_json, decode_value, peek_json_len, CodecError, RawJsonTemporalKind, VALUE_JSON_FLAG,
 };
 use tidb_datatype::PackedTime;
+use tidb_datatype::{
+    JSON_TYPE_CODE_ARRAY, JSON_TYPE_CODE_DATE, JSON_TYPE_CODE_DATETIME, JSON_TYPE_CODE_DURATION,
+    JSON_TYPE_CODE_OBJECT, JSON_TYPE_CODE_OPAQUE, JSON_TYPE_CODE_STRING, JSON_TYPE_CODE_TIMESTAMP,
+};
 
 #[test]
 fn json_value_boundary_preserves_primitive_and_remainder() {

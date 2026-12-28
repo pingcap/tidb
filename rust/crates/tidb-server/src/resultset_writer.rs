@@ -236,7 +236,7 @@ impl RowDumper {
         let bigints = columns.len() >= 16
             && columns
                 .iter()
-                .all(|column| column.type_code == tidb_format_textrow::TYPE_LONGLONG);
+                .all(|column| column.type_code == tidb_mysql::types::TypeLonglong);
         Self {
             columns,
             encoder,
@@ -283,7 +283,7 @@ impl WriteTimer {
 
 /// Go `cc.alloc.AllocWithLen(4, 1024)`: the packet buffer a connection's
 /// thread keeps between results, unless a wide row grew it.
-fn with_payload_buffer<R>(write: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+pub(crate) fn with_payload_buffer<R>(write: impl FnOnce(&mut Vec<u8>) -> R) -> R {
     const KEPT_CAPACITY: usize = 64 * 1024;
     thread_local! {
         static PAYLOAD: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
@@ -302,8 +302,8 @@ fn with_payload_buffer<R>(write: impl FnOnce(&mut Vec<u8>) -> R) -> R {
 /// live session bits and counters over the command-owned flags (more results,
 /// cursor) the options already carry.
 fn apply_statement_status(status: &StatementStatus<'_>, options: &mut ResultSetOptions) {
-    const SESSION_BITS: u16 = tidb_variable::wire_status::SERVER_STATUS_IN_TRANS
-        | tidb_variable::wire_status::SERVER_STATUS_AUTOCOMMIT
+    const SESSION_BITS: u16 = tidb_mysql::consts::ServerStatusInTrans
+        | tidb_mysql::consts::ServerStatusAutocommit
         | tidb_variable::wire_status::SERVER_STATUS_NO_BACKSLASH_ESCAPED;
     options.status_flags = (options.status_flags & !SESSION_BITS) | status.status.bits();
     options.warnings = status.warnings;

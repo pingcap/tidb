@@ -51,9 +51,6 @@ pub enum SerializeMode {
     KeepVarColumnLength,
 }
 
-/// Per-row bytes and NULL markers produced by [`hash_column`].
-pub type HashColumnOutput = (Vec<Option<Vec<u8>>>, Vec<bool>);
-
 /// Source `valueSizeOfSignedInt`, including the datum tag.
 pub(crate) const fn value_size_of_signed_int(mut value: i64) -> usize {
     if value < 0 {
@@ -186,7 +183,8 @@ pub fn set_raw_values(mut input: &[u8], count: usize) -> Result<Vec<Datum>, Code
     Ok(values)
 }
 
-/// Source `EncodeHashChunkRowIdx` over a Rust row.
+/// The flag and bytes [`crate::encode_hash_chunk_row_idx`] encodes a cell that
+/// holds `value` by.
 pub fn encode_hash_datum(
     value: &Datum,
     field_type: &FieldType,
@@ -199,25 +197,13 @@ pub fn encode_hash_datum(
     Ok((flag, bytes))
 }
 
-/// Appends one value's flag and bytes as Go `encodeHashChunkRow` does.
-pub fn append_hash_datum(
-    value: &Datum,
-    field_type: &FieldType,
-    output: &mut Vec<u8>,
-) -> Result<(), CodecError> {
-    let (flag, payload) = hash_datum_payload(value, field_type)?;
-    output.push(flag);
-    output.extend_from_slice(payload.as_bytes());
-    Ok(())
-}
-
-enum HashPayload<'a> {
+pub(crate) enum HashPayload<'a> {
     Word([u8; 8]),
     Bytes(Cow<'a, [u8]>),
 }
 
 impl HashPayload<'_> {
-    fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         match self {
             Self::Word(word) => word,
             Self::Bytes(bytes) => bytes,
@@ -225,7 +211,7 @@ impl HashPayload<'_> {
     }
 }
 
-fn hash_datum_payload<'a>(
+pub(crate) fn hash_datum_payload<'a>(
     value: &'a Datum,
     field_type: &FieldType,
 ) -> Result<(u8, HashPayload<'a>), CodecError> {
@@ -378,71 +364,6 @@ fn hash_datum_payload<'a>(
     Ok(result)
 }
 
-/// Source `HashChunkRow`.
-pub fn hash_row(
-    row: &[Datum],
-    field_types: &[FieldType],
-    column_indices: &[usize],
-) -> Result<Vec<u8>, CodecError> {
-    if field_types.len() != column_indices.len() {
-        return Err(CodecError::InvalidEncoding("hash column count mismatch"));
-    }
-    let mut output = Vec::new();
-    for (field_type, &index) in field_types.iter().zip(column_indices) {
-        let value = row
-            .get(index)
-            .ok_or(CodecError::InvalidEncoding("hash column index"))?;
-        let (flag, payload) = hash_datum_payload(value, field_type)?;
-        match payload {
-            HashPayload::Word(word) => {
-                let mut tagged = [flag; 9];
-                tagged[1..].copy_from_slice(&word);
-                output.extend_from_slice(&tagged);
-            }
-            HashPayload::Bytes(bytes) => {
-                output.reserve(1 + bytes.len());
-                output.push(flag);
-                output.extend_from_slice(&bytes);
-            }
-        }
-    }
-    Ok(output)
-}
-
-/// Source `EqualChunkRow`.
-pub fn equal_chunk_row(
-    left: &[Datum],
-    left_types: &[FieldType],
-    left_indices: &[usize],
-    right: &[Datum],
-    right_types: &[FieldType],
-    right_indices: &[usize],
-) -> Result<bool, CodecError> {
-    if left_indices.len() != right_indices.len()
-        || left_types.len() != left_indices.len()
-        || right_types.len() != right_indices.len()
-    {
-        return Err(CodecError::InvalidEncoding("hash column count mismatch"));
-    }
-    for index in 0..left_indices.len() {
-        let (left_flag, left_payload) = hash_datum_payload(
-            left.get(left_indices[index])
-                .ok_or(CodecError::InvalidEncoding("hash column index"))?,
-            &left_types[index],
-        )?;
-        let (right_flag, right_payload) = hash_datum_payload(
-            right
-                .get(right_indices[index])
-                .ok_or(CodecError::InvalidEncoding("hash column index"))?,
-            &right_types[index],
-        )?;
-        if left_flag != right_flag || left_payload.as_bytes() != right_payload.as_bytes() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// Source `HashGroupKey` over one logical column.
 pub fn hash_group_key(
     values: &[Datum],
@@ -560,42 +481,6 @@ pub fn append_hash_group_key_in_timezone<TZ: TimeZone + 'static>(
         }
     }
     Ok(())
-}
-
-/// Source `HashChunkColumns` / `HashChunkSelected`, returning the bytes each
-/// selected row writes to its hasher and the corresponding NULL markers.
-pub fn hash_column(
-    rows: &[Vec<Datum>],
-    field_type: &FieldType,
-    column_index: usize,
-    selection: Option<&[bool]>,
-    ignore_null: bool,
-) -> Result<HashColumnOutput, CodecError> {
-    if selection.is_some_and(|selection| selection.len() != rows.len()) {
-        return Err(CodecError::InvalidEncoding("selection length mismatch"));
-    }
-    let mut encoded = Vec::with_capacity(rows.len());
-    let mut is_null = vec![false; rows.len()];
-    for (row_index, row) in rows.iter().enumerate() {
-        if selection.is_some_and(|selection| !selection[row_index]) {
-            encoded.push(None);
-            continue;
-        }
-        let value = row
-            .get(column_index)
-            .ok_or(CodecError::InvalidEncoding("hash column index"))?;
-        // A column of type NULL is NULL in every row here, whatever it holds.
-        let value = if field_type.code() == FieldTypeCode::Null { &Datum::Null } else { value };
-        if value.is_null() {
-            is_null[row_index] = !ignore_null;
-        }
-        let (flag, bytes) = encode_hash_datum(value, field_type)?;
-        let mut output = Vec::with_capacity(1 + bytes.len());
-        output.push(flag);
-        output.extend_from_slice(&bytes);
-        encoded.push(Some(output));
-    }
-    Ok((encoded, is_null))
 }
 
 /// Source `SerializeKeys`, implemented row-first over the Rust datum model.

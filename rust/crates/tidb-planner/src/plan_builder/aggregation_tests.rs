@@ -25,7 +25,7 @@ use tidb_ast::{Expr, SelectStmt, Stmt};
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_exprctx::ZonedNoColumns;
+use tidb_sessionctx::StmtContext;
 use tidb_intset::FastIntSet;
 
 use tidb_infoschema::table_source::SourceTable;
@@ -129,7 +129,7 @@ fn catalog() -> TestCatalog {
 
 struct Harness {
     catalog: TestCatalog,
-    ctx: ZonedNoColumns,
+    ctx: StmtContext,
     plan_ids: PlanIdAllocator,
     column_ids: ColumnIdAllocator,
 }
@@ -138,19 +138,18 @@ impl Harness {
     fn new() -> Self {
         Self {
             catalog: catalog(),
-            ctx: ZonedNoColumns(SessionTimeZone::utc()),
+            ctx: StmtContext::for_query(),
             plan_ids: PlanIdAllocator::default(),
             column_ids: ColumnIdAllocator::new(),
         }
     }
 
-    fn builder(&self) -> PlanBuilder<'_, TestCatalog, ZonedNoColumns> {
+    fn builder(&self) -> PlanBuilder<'_, TestCatalog> {
         PlanBuilder::new(
             &self.catalog,
             &self.ctx,
             &self.plan_ids,
             &self.column_ids,
-            SessionTimeZone::utc(),
         )
     }
 }
@@ -188,9 +187,9 @@ fn build_err(sql: &str) -> String {
 #[test]
 fn extract_fd_source_projection_and_aggregation_cases() {
     let build_with_fd_expression_ids = |sql: &str| {
-        let harness = Harness::new();
+        let mut harness = Harness::new();
+        harness.ctx = StmtContext::for_query().with_vars(|vars| vars.new_only_full_group_by_check = true);
         let mut builder = harness.builder();
-        builder.new_only_full_group_by_check = true;
         builder
             .build_select(&parse_select(sql))
             .unwrap_or_else(|error| panic!("{sql} should build: {}", error.message()))
@@ -199,7 +198,7 @@ fn extract_fd_source_projection_and_aggregation_cases() {
 
     let projection = build_with_fd_expression_ids("SELECT a, c, b + 1 FROM t");
     let projection_schema = projection.schema().expect("projection schema");
-    let projection_fd = projection.extract_fd(&tidb_exprctx::NoColumns);
+    let projection_fd = projection.extract_fd(&tidb_exprctx::NoColumns, &tidb_planner_core_base::ColumnIdAllocator::new());
     assert!(projection_fd.in_closure(
         &FastIntSet::new([1]),
         &FastIntSet::new(
@@ -216,7 +215,7 @@ fn extract_fd_source_projection_and_aggregation_cases() {
 
     let grouped = build_with_fd_expression_ids("SELECT b + 1, SUM(a) FROM t GROUP BY b");
     let grouped_schema = grouped.schema().expect("grouped projection schema");
-    let grouped_fd = grouped.extract_fd(&tidb_exprctx::NoColumns);
+    let grouped_fd = grouped.extract_fd(&tidb_exprctx::NoColumns, &tidb_planner_core_base::ColumnIdAllocator::new());
     assert!(grouped_fd.in_closure(
         &FastIntSet::new([2]),
         &FastIntSet::new(grouped_schema.columns.iter().map(|column| column.unique_id),),
@@ -229,7 +228,7 @@ fn extract_fd_source_projection_and_aggregation_cases() {
     let (filtered, _) = builder
         .build_select(&parse_select("SELECT a, c FROM t WHERE b = 1"))
         .expect("nullable unique key query builds");
-    let filtered_fd = filtered.extract_fd(&tidb_exprctx::NoColumns);
+    let filtered_fd = filtered.extract_fd(&tidb_exprctx::NoColumns, &tidb_planner_core_base::ColumnIdAllocator::new());
     assert!(filtered_fd.in_closure(&FastIntSet::new([2]), &FastIntSet::new([1, 3])));
 }
 
@@ -396,9 +395,9 @@ fn test_having_resolves_an_alias_to_the_fields_expression_inside_an_aggregate() 
     // Go's `:2896` arm: `having sum(x) < 0` over `select a+1 as x` builds
     // `sum(a+1)`, which is only possible before the projection exists.
     // ONLY_FULL_GROUP_BY refuses the nonaggregated `a`, so it is off here.
-    let harness = Harness::new();
+    let mut harness = Harness::new();
+    harness.ctx = StmtContext::for_query().with_only_full_group_by(false);
     let mut builder = harness.builder();
-    builder.only_full_group_by = false;
     let plan = builder
         .build_select(&parse_select("SELECT a+1 AS x FROM t HAVING sum(x) < 100"))
         .unwrap_or_else(|error| panic!("should build: {}", error.message()))
@@ -432,7 +431,7 @@ fn test_the_agg_marker_round_trips_through_build_aggregation() {
     let (schema, names) = super::snapshot_schema_and_names(&plan);
 
     let mut fields =
-        PlanBuilder::<TestCatalog, ZonedNoColumns>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
     let aggs = builder.extract_agg_funcs_in_select_fields(&mut fields);
     assert_eq!(aggs.len(), 2, "both calls are extracted separately");
     // Rule 2: the marker occupies the WHOLE field expression.
@@ -485,7 +484,7 @@ fn test_a_having_column_reference_becomes_a_column_marker() {
         .expect("FROM");
     let (schema, names) = super::snapshot_schema_and_names(&plan);
     let mut fields =
-        PlanBuilder::<TestCatalog, ZonedNoColumns>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
 
     let mut having = select.having.clone().expect("a HAVING clause");
     let gby_exprs = builder
@@ -522,7 +521,7 @@ fn test_a_having_group_by_column_resolves_through_the_source_plan() {
         .expect("FROM");
     let (schema, names) = super::snapshot_schema_and_names(&plan);
     let mut fields =
-        PlanBuilder::<TestCatalog, ZonedNoColumns>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
     let old_len = fields.len();
 
     let mut having = select.having.clone().expect("a HAVING clause");
@@ -566,7 +565,7 @@ fn test_a_correlated_aggregate_is_lifted_into_the_outer_select_list() {
         .expect("FROM");
     let (schema, names) = super::snapshot_schema_and_names(&plan);
     let mut fields =
-        PlanBuilder::<TestCatalog, ZonedNoColumns>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
     let before = fields.len();
 
     let lifted = builder
@@ -607,7 +606,7 @@ fn test_an_aggregate_over_the_subquerys_own_columns_is_not_lifted() {
         .expect("FROM");
     let (schema, names) = super::snapshot_schema_and_names(&plan);
     let mut fields =
-        PlanBuilder::<TestCatalog, ZonedNoColumns>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
     let lifted = builder
         .resolve_correlated_aggregates(&mut fields, None, &mut Vec::new(), &names, &schema)
         .expect("correlated aggregates resolve");
@@ -831,9 +830,9 @@ fn group_by_error_names_auxiliary_order_by_column() {
         ("SELECT b FROM t GROUP BY b ORDER BY c", "test.t.c"),
         ("SELECT b FROM t AS x GROUP BY b ORDER BY x.c", "test.x.c"),
     ] {
-        let harness = Harness::new();
+        let mut harness = Harness::new();
+        harness.ctx = StmtContext::for_query().with_vars(|vars| vars.new_only_full_group_by_check = true);
         let mut builder = harness.builder();
-        builder.new_only_full_group_by_check = true;
         let Err(error) = builder.build_select(&parse_select(sql)) else {
             panic!("{sql} should have been refused");
         };
@@ -933,9 +932,9 @@ fn test_a_wildcard_is_checked_column_by_column_without_the_extra_handle() {
 fn test_clearing_the_sql_mode_restores_the_permissive_behaviour() {
     // The whole rule is gated on `SQLMode.HasOnlyFullGroupBy()`, which is what
     // clearing the mode turns off.
-    let harness = Harness::new();
+    let mut harness = Harness::new();
+    harness.ctx = StmtContext::for_query().with_only_full_group_by(false);
     let mut builder = harness.builder();
-    builder.only_full_group_by = false;
     let select = parse_select("SELECT b, c FROM t GROUP BY b");
     builder
         .build_select(&select)
@@ -1020,7 +1019,7 @@ fn test_add_alias_name_gives_every_field_an_explicit_alias() {
     // under `AsViewSchema` a repeated anonymous name is renamed.
     let mut select = parse_select("SELECT t.b, 1, 1, (b), b+1 AS x FROM t");
     select.as_view_schema = true;
-    let mut fields = PlanBuilder::<TestCatalog, ZonedNoColumns>::expand_fields(
+    let mut fields = PlanBuilder::<TestCatalog>::expand_fields(
         &select.fields,
         &Schema::new(Vec::new()),
         &[],
@@ -1097,7 +1096,7 @@ fn test_an_aggregate_order_by_term_is_appended_as_a_hidden_field() {
         .expect("FROM");
     let (schema, names) = super::snapshot_schema_and_names(&plan);
     let mut fields =
-        PlanBuilder::<TestCatalog, ZonedNoColumns>::expand_fields(&select.fields, &schema, &names);
+        PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
     assert_eq!(fields.len(), 2, "two select fields before ORDER BY");
     builder.resolve_order_by(&plan, &select.order_by, &mut fields).expect("ORDER BY resolves");
     assert_eq!(
@@ -1137,6 +1136,21 @@ fn aggregation_build_initializes_declared_index_keys_before_statistics() {
     assert!(seen);
 }
 
+fn delete_target(visible: &str) -> super::delete_pruning::DeleteTarget {
+    super::delete_pruning::DeleteTarget {
+        database: "test".to_owned(),
+        table: "t".to_owned(),
+        visible: visible.to_owned(),
+    }
+}
+
+/// Where a written table's columns and the first column of its handle sit in
+/// a row of the read, and the table's columns there when not all of them.
+fn layout(written: &tidb_planner_core_operator_physicalop::physical_common_plans::WrittenTable) -> (std::ops::Range<usize>, i64, Option<&[usize]>) {
+    let col_pos = &written.col_pos;
+    (col_pos.start..col_pos.end, col_pos.handle_cols.get_col(0).index, col_pos.kept.as_deref())
+}
+
 #[test]
 fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
     // Go `pruneAndBuildColPositionInfoForDelete`: removing a record needs the
@@ -1144,29 +1158,27 @@ fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
     // `t(a BIGINT PRIMARY KEY, b BIGINT, c BIGINT, KEY idx_b (b))`.
     let build_delete = |harness: &Harness, sql: &str, has_fk: bool| {
         let mut builder = harness.builder();
-        builder.delete_prune_has_fk = Some(has_fk);
+        let visible = if sql.contains(" AS x") { "x" } else { "t" };
+        builder.delete_targets = Some(super::delete_pruning::DeleteTargets { targets: vec![delete_target(visible)], has_fk });
         builder.allocate_delete_root = true;
         let select = parse_select(sql);
         let (plan, _) = builder
             .build_dml_source(&select, false)
             .unwrap_or_else(|error| panic!("{sql} should build: {}", error.message()));
         let width = plan.schema().map(|schema| schema.columns.len());
-        (
-            builder
-                .delete_col_pos
-                .map(|position| (position.kept, position.extra_handle)),
-            width,
-        )
+        let col_pos = &builder.tbl_col_pos_infos[0].col_pos;
+        assert_eq!(col_pos.start, 0);
+        (col_pos.kept.as_deref().map(|kept| (kept.to_vec(), col_pos.handle_cols.get_col(0).index)), width)
     };
     let harness = Harness::new();
     assert_eq!(
         build_delete(&harness, "SELECT * FROM t WHERE b = 1", false),
-        (Some((vec![0, 1], false)), Some(2))
+        (Some((vec![0, 1], 0)), Some(2))
     );
     // The alias is the name the kept columns are matched under.
     assert_eq!(
         build_delete(&harness, "SELECT * FROM t AS x WHERE b = 1", false),
-        (Some((vec![0, 1], false)), Some(2))
+        (Some((vec![0, 1], 0)), Some(2))
     );
     // A foreign key referencing the table declines the pruning.
     assert_eq!(
@@ -1205,7 +1217,7 @@ fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
         .and_flag(!u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
     assert_eq!(
         build_delete(&heap, "SELECT * FROM t", false),
-        (Some((vec![1], true)), Some(2))
+        (Some((vec![1], 1)), Some(2))
     );
 }
 
@@ -1213,19 +1225,14 @@ fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
 fn multi_table_delete_lays_out_each_target_in_the_pruned_read() {
     // Go `pruneAndBuildColPositionInfoForDelete` + `TblColPosInfos`: every
     // target keeps the handle's and the indexes' columns while the other
-    // sources are read whole, and each target's `DeleteTablePos` says where
+    // sources are read whole, and each target's `TblColPosInfo` says where
     // its columns and handle sit in a row of the pruned read.
-    use super::delete_pruning::{DeleteMultiInput, DeleteTarget};
-    use tidb_planner_core_operator_physicalop::DeleteHandle;
-    let target = |visible: &str| DeleteTarget {
-        database: "test".to_owned(),
-        table: "t".to_owned(),
-        visible: visible.to_owned(),
-    };
+    use super::delete_pruning::{DeleteTarget, DeleteTargets};
+    let target = delete_target;
     let build = |targets: Vec<DeleteTarget>, has_fk: bool| {
         let harness = Harness::new();
         let mut builder = harness.builder();
-        builder.delete_multi = Some(DeleteMultiInput { targets, has_fk });
+        builder.delete_targets = Some(DeleteTargets { targets, has_fk });
         builder.allocate_delete_root = true;
         let select = parse_select("SELECT * FROM t AS t1, t AS t2");
         let (plan, _) = builder
@@ -1233,7 +1240,7 @@ fn multi_table_delete_lays_out_each_target_in_the_pruned_read() {
             .unwrap_or_else(|error| panic!("should build: {}", error.message()));
         (
             plan.schema().map(|schema| schema.columns.len()),
-            builder.delete_tables,
+            builder.tbl_col_pos_infos,
         )
     };
     // One target: t1 loses `c`, t2 is read whole.
@@ -1241,19 +1248,15 @@ fn multi_table_delete_lays_out_each_target_in_the_pruned_read() {
     assert_eq!(width, Some(5));
     assert_eq!(tables.len(), 1);
     assert_eq!(tables[0].table, "t");
-    assert_eq!(tables[0].stored_width, 3);
-    assert_eq!(tables[0].columns, vec![(0, 0), (1, 1)]);
-    assert_eq!(tables[0].handle, DeleteHandle::Int(0));
+    assert_eq!(layout(&tables[0]), (0..2, 0, Some(&[0, 1][..])));
     // Both targets are pruned and the second starts after the first.
     let (width, tables) = build(vec![target("t1"), target("t2")], false);
     assert_eq!(width, Some(4));
-    assert_eq!(tables[1].columns, vec![(2, 0), (3, 1)]);
-    assert_eq!(tables[1].handle, DeleteHandle::Int(2));
+    assert_eq!(layout(&tables[1]), (2..4, 2, Some(&[0, 1][..])));
     // A foreign key anywhere declines every pruning.
     let (width, tables) = build(vec![target("t1"), target("t2")], true);
     assert_eq!(width, Some(6));
-    assert_eq!(tables[1].columns, vec![(3, 0), (4, 1), (5, 2)]);
-    assert_eq!(tables[1].handle, DeleteHandle::Int(3));
+    assert_eq!(layout(&tables[1]), (3..6, 3, None));
 }
 
 #[test]
@@ -1271,10 +1274,10 @@ fn update_lowers_every_assignment_over_the_read_not_only_those_with_subqueries()
     };
     let mut builder = harness.builder();
     let select = parse_select("SELECT * FROM t WHERE a = 1");
-    let (plan, expressions, assignments, _) = builder
+    let (plan, expressions, _) = builder
         .build_update_dml_source(&select, &update, false, false)
         .unwrap_or_else(|error| panic!("should build: {}", error.message()));
-    assert_eq!(assignments.iter().map(|item| item.column).collect::<Vec<_>>(), vec![2, 1]);
+    assert_eq!(builder.update_assigns.iter().map(|item| item.column).collect::<Vec<_>>(), vec![2, 1]);
     assert_eq!(expressions.len(), 2);
     let plain = expressions[0].as_ref().expect("a plain assignment is lowered");
     let columns = tidb_expr::simple_expr::extract_columns(plain);
@@ -1419,7 +1422,7 @@ fn multi_table_update_keeps_updated_aliases_and_what_set_reads() {
     // Go `buildUpdate`: the read keeps every column of an updated alias and
     // only the columns the SET expressions read from the others;
     // `buildUpdateTblColPosInfos` says where each updated table's row sits.
-    use tidb_planner_core_operator_physicalop::{DeleteHandle, UpdateAssign};
+    use tidb_planner_core_operator_physicalop::UpdateAssign;
     let harness = Harness::new();
     let build = |sql: &str| {
         let statement = tidb_parser::parse(sql).expect("the UPDATE parses");
@@ -1442,11 +1445,11 @@ fn multi_table_update_keeps_updated_aliases_and_what_set_reads() {
         );
         let mut builder = harness.builder();
         let (plan, expressions, _) =
-            builder.build_multi_update_dml_source(&select, update, false)?;
+            builder.build_update_dml_source(&select, update, false, false)?;
         Ok::<_, tidb_planner_core_base::PlanError>((
             plan.schema().map(|schema| schema.columns.len()),
             expressions.len(),
-            builder.update_tables,
+            builder.tbl_col_pos_infos,
             builder.update_assigns,
         ))
     };
@@ -1455,9 +1458,8 @@ fn multi_table_update_keeps_updated_aliases_and_what_set_reads() {
     assert_eq!(width, Some(4), "t1 whole, plus t2.c");
     assert_eq!(expressions, 1);
     assert_eq!(tables.len(), 1);
-    assert_eq!(tables[0].visible, "t1");
-    assert_eq!(tables[0].columns, vec![(0, 0), (1, 1), (2, 2)]);
-    assert_eq!(tables[0].handle, DeleteHandle::Int(0));
+    assert_eq!(tables[0].visible(), "t1");
+    assert_eq!(layout(&tables[0]), (0..3, 0, None));
     assert_eq!(
         assigns,
         vec![UpdateAssign {
@@ -1470,8 +1472,8 @@ fn multi_table_update_keeps_updated_aliases_and_what_set_reads() {
         build("UPDATE t AS t1, t AS t2 SET t2.b = 1, t1.c = 2").unwrap();
     assert_eq!(width, Some(6));
     assert_eq!(tables.len(), 2);
-    assert_eq!(tables[0].visible, "t1", "the read's order, not the SET order");
-    assert_eq!(tables[1].columns, vec![(3, 0), (4, 1), (5, 2)]);
+    assert_eq!(tables[0].visible(), "t1", "the read's order, not the SET order");
+    assert_eq!(layout(&tables[1]), (3..6, 3, None));
     assert_eq!(assigns[0].table, 1);
     assert_eq!(assigns[1].table, 0);
     let error = build("UPDATE t AS t1, t AS t2 SET t1.nope = 1").err().unwrap();
@@ -1816,6 +1818,7 @@ fn test_get_insert_col_expr_deep_copies_value_expr_field_type() {
     insert.rows[0][0] = tidb_expr::ValueExprDatum {
         datum: Datum::Int(1),
         field_type,
+        system_variable: false,
     }.into_expr();
     let mut builder = harness.builder();
     let PhysicalPlan::Dml(mut plan) = builder.build_insert(

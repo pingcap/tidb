@@ -417,36 +417,11 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
         self.meta.new_chunk()
     }
 
-    /// Negotiate through this filter, not through its unfiltered child.
-    fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
-        Some(self)
-    }
-
     /// Go `UnionScanExec.open`: "If the push-downed condition contains
     /// virtual column, we may build a selection upon reader" -- the reader
     /// is the selection's child.
     fn union_scan_reader(&mut self) -> Option<&mut dyn std::any::Any> {
         self.child.union_scan_reader()
-    }
-}
-
-// A Selection is not a transparent wrapper. Its bound expressions and schema
-// still describe the input row, and its cardinality is the filtered row count.
-// Schema-changing offers and row cuts therefore retain TableAccess's refusal:
-// aggregation/projection would invalidate the bindings, while Limit/TopN could
-// discard qualifying rows. Go's LogicalSelection.PruneColumns keeps predicate
-// columns and its base PushDownTopN retains the cut above the Selection.
-// Predicate/range negotiation remains available to reordered joins without
-// allowing them to bypass this operator's obligations.
-impl<C: Columns> tidb_executor_internal_exec::table_access::TableAccess for SelectionExec<C> {
-    fn accept_scan_filter(
-        &mut self,
-        filter: &tidb_executor_internal_exec::predicate_pushdown::PushedScanFilter,
-        ctx: &crate::StmtContext,
-    ) -> bool {
-        self.child
-            .table_access()
-            .is_some_and(|access| access.accept_scan_filter(filter, ctx))
     }
 }
 

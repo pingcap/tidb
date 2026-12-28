@@ -17,130 +17,115 @@
 //! `onDropIndex` -- write-only, delete-only, delete-reorganization, gone --
 //! leaving the entries to the delete range the finished job records.
 
-use super::add_index::{
-    action_step, partition_ids, remove_index_and_hidden_columns, update_version_and_table_info, AddIndexSubmission,
-};
+use super::add_index::{action_step, modify_index_args, drop_index_column_flag, partition_ids, remove_dependent_hidden_columns, remove_index_info};
+use super::table::{job_args, update_version_and_table_info};
+use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
+use crate::executor::ExecutorStore;
+use tidb_model::Ident;
 
-/// Go `executor.dropIndex`, shared with `DropPrimaryKey`.
-pub(crate) fn drop_index_by_name<S: MetaSnapshot>(
-    _snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    index: &String,
-    if_exists: bool,
-    hypo: bool,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    if hypo {
-        let (_, stored) = locate_table(&catalog, schema, table)?;
-        let stored = stored.read();
-        job_context
-            .drop_hypo_index(
-                &schema.go_to_lower(),
-                stored.name.lowercase(),
-                index,
-                if_exists,
-            )
-            .map_err(DdlPlanError::from_mysql_error)?;
-        return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-            detail: format!("hypothetical index `{index}` dropped from the session"),
-            warnings: Vec::new(),
-        }));
-    }
-    let index_name = index.clone();
-    let (schema_id, stored) = locate_table(&catalog, schema, table)?;
-    let stored = stored.read();
-    super::materialized_view::check_materialized_view_group_key_index_constraints(&stored, &index_name, "DROP INDEX")
-        .map_err(DdlPlanError::from_mysql_error)?;
-    let index = find_index(&stored, &index_name);
-    // Go `CheckIsDropPrimaryKey`: a general index merely named `primary` is
-    // not the primary key (#14243).
-    let is_pk = index_name.go_to_lower() == "primary"
-        && index.as_ref().is_none_or(|index| index.read().primary);
+/// Go `CheckIsDropPrimaryKey`: a general index merely named `primary` is not
+/// the primary key (#14243).
+fn check_is_drop_primary_key(
+    index_name: &str,
+    index: Option<&GoShared<IndexInfo>>,
+    stored: &TableInfo,
+) -> Result<bool, TerrorError> {
+    let is_pk = index_name.go_to_lower() == "primary" && index.is_none_or(|index| index.read().primary);
     if is_pk {
         if index.is_none() && !stored.pk_is_handle {
-            return Err(DdlPlanError::from(
-                tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY
-                    .gen_with_stack_by_args(&[("PRIMARY".to_owned()).into()]),
-            ));
+            return Err(tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY.gen_with_stack_by_args(&["PRIMARY".into()]));
         }
         if stored.is_common_handle || stored.pk_is_handle {
-            return Err(DdlPlanError::Admission(
-                tidb_ddl_build::table_info_build::DdlAdmissionError::from_terror(
-                    &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_PRIMARY_KEY.gen_with_stack(
-                        "Unsupported drop primary key when the table is using clustered index",
-                    ),
-                ),
-            ));
-        }
-        // The context asks for a primary key only outside restricted SQL.
-        if job_context.metabuild_context().primary_key_required() {
-            return Err(DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_WITHOUT_PRIMARY_KEY.gen_with_stack_by_args(&[]),
-            ));
+            return Err(tidb_dbterror::ERR_UNSUPPORTED_MODIFY_PRIMARY_KEY
+                .gen_with_stack("Unsupported drop primary key when the table is using clustered index"));
         }
     }
-    let Some(index) = index else {
-        // Go `ErrCantDropFieldOrKey.GenWithStack("index %s doesn't exist")`,
-        // a note under IF EXISTS.
-        if if_exists {
-            return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                detail: format!("index `{index_name}` does not exist on `{schema}`.`{table}`"),
-                warnings: vec![crate::real_tikv_ddl::ddl_note(
-                    tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY
-                        .gen_with_stack(format!("index {index_name} doesn't exist")),
-                )],
-            }));
-        }
-        return Err(DdlPlanError::from(
-            tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY
-                .gen_with_stack(format!("index {} doesn't exist", (index_name))),
-        ));
-    };
-    super::materialized_view::check_index_operation_materialized_view_constraints(&stored, "DROP INDEX", false)
-        .map_err(DdlPlanError::from_mysql_error)?;
-    if !multi_schema {
-        super::materialized_view::check_base_table_dependent_mview_min_max_index_constraints(
-            job_context,
-            &catalog,
-            schema,
-            &stored,
-            &index_name,
-            "DROP INDEX",
-        )?;
-    }
-    let index = index.read().clone_like_go();
-    crate::foreign_key_build::check_index_needed_in_foreign_key(&catalog, schema, &stored, &index)
-        .map_err(DdlPlanError::Admission)?;
+    Ok(is_pk)
+}
 
-    let action = if is_pk {
-        ActionType::ACTION_DROP_PRIMARY_KEY
-    } else {
-        ActionType::ACTION_DROP_INDEX
-    };
-    let mut job = table_job(job_context, action, schema_id, schema, &stored);
-    job.schema_state = index.state;
-    let args = GoShared::new(tidb_model::ModifyIndexArgs {
-        index_args: vec![tidb_model::IndexArg {
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.dropIndex`, shared with `DropPrimaryKey`.
+    pub(crate) fn drop_index(
+        &mut self,
+        ident: &Ident,
+        index_name: &str,
+        if_exists: bool,
+        is_hypo: bool,
+    ) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let job = {
+            let stored = table.read();
+            check_not_cached(&stored, "Drop Index")?;
+            if is_hypo {
+                return Ok(self.context.drop_hypo_index(
+                    ident.schema.lowercase(),
+                    stored.name.lowercase(),
+                    index_name,
+                    if_exists,
+                )?);
+            }
+            super::materialized_view::check_materialized_view_group_key_index_constraints(
+                &stored,
+                index_name,
+                "DROP INDEX",
+            )?;
+            let index = find_index(&stored, index_name);
+            let is_pk = check_is_drop_primary_key(index_name, index.as_ref(), &stored)?;
+            // The context asks for a primary key only outside restricted SQL.
+            if is_pk && self.context.metabuild_context().primary_key_required() {
+                return Err(tidb_infoschema::infoschema_errors::ERR_TABLE_WITHOUT_PRIMARY_KEY
+                    .gen_with_stack_by_args(&[])
+                    .into());
+            }
+            let Some(index) = index else {
+                let error = tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY
+                    .gen_with_stack(format!("index {index_name} doesn't exist"));
+                if if_exists {
+                    self.context.append_sql_warn(crate::real_tikv_ddl::ddl_note(error));
+                    return Ok(());
+                }
+                return Err(error.into());
+            };
+            super::materialized_view::check_index_operation_materialized_view_constraints(
+                &stored,
+                "DROP INDEX",
+                false,
+            )?;
+            let catalog = self.info_schema()?;
+            if self.multi_schema_info.is_none() {
+                super::materialized_view::check_base_table_dependent_mview_min_max_index_constraints(
+                    self.context,
+                    &catalog,
+                    ident.schema.original(),
+                    &stored,
+                    index_name,
+                    "DROP INDEX",
+                )?;
+            }
+            let index = index.read();
+            crate::foreign_key_build::check_index_needed_in_foreign_key(
+                &catalog,
+                ident.schema.original(),
+                &stored,
+                &index,
+            )?;
+            let action = if is_pk {
+                ActionType::ACTION_DROP_PRIMARY_KEY
+            } else {
+                ActionType::ACTION_DROP_INDEX
+            };
+            let mut job = self.table_job(action, &schema, &stored);
+            job.schema_state = index.state;
+            job
+        };
+        let arg = tidb_model::IndexArg {
             index_name: CiString::new(index_name),
             if_exist: if_exists,
             ..tidb_model::IndexArg::default()
-        }]
-        .into(),
-        op_type: tidb_model::IndexOp::DROP_INDEX,
-        ..tidb_model::ModifyIndexArgs::default()
-    });
-    Ok(Some(AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::ModifyIndex(Some(args)),
-            id_allocated: true,
-        }),
-        Vec::new(),
-    )))
+        };
+        self.do_ddl_job2(job, modify_index_args(arg, tidb_model::IndexOp::DROP_INDEX))
+    }
 }
 
 /// Go `checkDropIndex`: the indexes the job names, each still there and not
@@ -156,15 +141,8 @@ fn check_drop_index(
     ),
     DdlPlanError,
 > {
-    let stored = checked_job_table(txn, active, false)?.read().clone();
-    let args = tidb_model::get_drop_index_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("DROP INDEX has nil args".to_owned()),
-            )
-        })?;
+    let stored = check_table_exist_and_cancel_non_exist_job(txn, active.job.schema_id, active)?;
+    let args = job_args(active, tidb_model::get_drop_index_args)?;
     let schema = active.job.schema_name.to_string();
     let mut indexes = Vec::new();
     for arg in args.read().index_args.iter_deref() {
@@ -244,16 +222,18 @@ pub(super) fn drop_index_infos(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     info: &mut TableInfo,
     indexes: &[GoShared<IndexInfo>],
-    start_ts: u64,
 ) -> Result<(super::DdlWrite, Vec<i64>), DdlPlanError> {
     let index_ids: Vec<i64> = indexes.iter().map(|index| index.read().id).collect();
-    for index_id in &index_ids {
-        remove_index_and_hidden_columns(info, *index_id);
+    for index in indexes {
+        let index = index.read().clone_like_go();
+        drop_index_column_flag(info, &index);
+        remove_dependent_hidden_columns(info, &index);
+        remove_index_info(info, index.id);
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockExceedErrorLimit").is_some_and(|val| val.bool()) {
         panic!("panic test in cancelling add index");
     }
-    let write = update_version_and_table_info(txn, active, active.job.schema_id, info, true, start_ts)?;
+    let write = update_version_and_table_info(txn, active, info, true)?;
     if indexes[0].read().is_columnar_index() {
         sync_dropped_columnar_index(info.id);
     }
@@ -265,7 +245,6 @@ pub(super) fn on_drop_index(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let (stored, checked) = check_drop_index(catalog, txn, active)?;
     let indexes = match checked {
@@ -289,7 +268,6 @@ pub(super) fn on_drop_index(
             .gen_with_stack_by_args(&["Drop Index".into()])
             .into());
     }
-    let database_id = active.job.schema_id;
     let mut info = stored.clone_like_go();
     let indexes: Vec<GoShared<IndexInfo>> = indexes
         .iter()
@@ -300,7 +278,7 @@ pub(super) fn on_drop_index(
     if !active.job.is_rollingback() && active.job.is_revertible_sub_job() {
         active.job.mark_non_revertible();
         active.job.schema_state = original_state;
-        let write = update_version_and_table_info(txn, active, database_id, &mut info, false, start_ts)?;
+        let write = update_version_and_table_info(txn, active, &mut info, false)?;
         return Ok(action_step(write));
     }
     let next = match original_state {
@@ -312,7 +290,7 @@ pub(super) fn on_drop_index(
             return Err(DdlPlanError::from(
                 tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                     FormatArg::from("index"),
-                    FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                    schema_state_arg(state),
                 ]),
             ))
         }
@@ -322,12 +300,12 @@ pub(super) fn on_drop_index(
             index.write().state = next;
         }
         active.job.schema_state = next;
-        let write = update_version_and_table_info(txn, active, database_id, &mut info, true, start_ts)?;
+        let write = update_version_and_table_info(txn, active, &mut info, true)?;
         return Ok(action_step(write));
     }
     // Delete-reorganization -> absent.
     let first = indexes[0].read().clone_like_go();
-    let (write, index_ids) = drop_index_infos(txn, active, &mut info, &indexes, start_ts)?;
+    let (write, index_ids) = drop_index_infos(txn, active, &mut info, &indexes)?;
     active.job.finish_table_job(
         JobState::DONE,
         SchemaState::NONE,

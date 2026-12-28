@@ -22,6 +22,7 @@
 
 use std::cmp::Ordering;
 
+use crate::agg_func::DEF_ROW_SIZE;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::compare::{get_compare_func, CompareFunc};
 use tidb_chunk::row::{OwnedRow, Row};
@@ -32,8 +33,6 @@ use crate::agg_func::{partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, Parti
 
 /// Go `DefPartialResult4RankSize`.
 pub const DEF_PARTIAL_RESULT_4_RANK_SIZE: i64 = 40;
-/// Go `DefRowSize`.
-pub const DEF_ROW_SIZE: i64 = 16;
 
 /// Go `partialResult4Rank`.
 #[derive(Clone, Debug, Default)]

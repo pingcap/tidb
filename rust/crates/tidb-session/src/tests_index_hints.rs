@@ -17,14 +17,7 @@
 //!
 //! # The seam these tests pin
 //!
-//! `tidb_ast::TableRef::hints` used to be produced by the parser and read by
-//! nobody on the live path: the access-path decision is
-//! `tidb_executor::driver::access::choose_index_range_path` ->
-//! `tidb_executor::access_cost::enumerate_paths` -> `choose_access_path` ->
-//! `tidb_executor::skyline::skyline_pruning`, and none of those saw a hint,
-//! so the session ACCEPTED an index hint and the plan DISREGARDED it.
-//!
-//! `tidb_executor::index_hints` now resolves a table's hints into the set of
+//! `tidb_executor::index_hints` resolves a table's hints into the set of
 //! paths that still exist, and `enumerate_paths` builds only those --
 //! Go's own placement, where `getPossibleAccessPaths` hands physical
 //! selection an already-restricted `available` and the excluded paths are

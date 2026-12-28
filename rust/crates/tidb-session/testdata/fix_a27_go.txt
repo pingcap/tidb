@@ -1,0 +1,85 @@
+## the_last_password_expire_clause_counts
+create user pw1 password expire interval 0 day password expire never
+select password_lifetime, password_expired from mysql.user where user='pw1'
+=> RS 0|N
+alter user pw1 password expire interval 0 day password expire default
+select password_lifetime, password_expired from mysql.user where user='pw1'
+=> RS NULL|N
+alter user pw1 password expire never password expire interval 0 day
+=> ERR 1525 Incorrect DAY value: '0'
+alter user pw1 password expire password expire interval 3 day
+select password_lifetime, password_expired from mysql.user where user='pw1'
+=> RS 3|N
+drop user pw1
+## a_plugin_without_reuse_checks_needs_a_reuse_rule_to_be_refused
+create user pw1 identified by 'a'
+alter user pw1 identified with 'auth_socket' as 'x'
+select plugin, authentication_string from mysql.user where user='pw1'
+=> RS auth_socket|x
+alter user pw1 identified with 'auth_socket' as 'x' password history 3
+=> ERR 1524 Plugin 'auth_socket' is not loaded
+alter user pw1 identified with 'nosuchplugin' by 'a'
+=> ERR 1524 Plugin 'nosuchplugin' is not loaded
+alter user pw1 identified with 'mysql_native_password' as 'a'
+=> ERR 1827 The password hash doesn't have the expected format. Check if the correct password algorithm is being used with the PASSWORD() function.
+drop user pw1
+## the_history_check_comes_before_the_secondary_password
+create user pw1 identified by 'b' password history 5
+alter user pw1 identified by ''
+alter user pw1 identified by 'b' retain current password
+=> ERR 3638 Cannot use these credentials for 'pw1@%' because they contradict the password history policy.
+alter user pw1 identified by 'c' retain current password
+=> ERR 3878 Empty password can not be retained as second password for user 'pw1'@'%'.
+set password for pw1 = 'b' retain current password
+=> ERR 3638 Cannot use these credentials for 'pw1@%' because they contradict the password history policy.
+set password for pw1 = 'c' retain current password
+=> ERR 3878 Empty password can not be retained as second password for user 'pw1'@'%'.
+select authentication_string, user_attributes from mysql.user where user='pw1'
+=> RS |{}
+alter user pw1 identified by 'c' retain current password
+=> ERR 3878 Empty password can not be retained as second password for user 'pw1'@'%'.
+select authentication_string, user_attributes from mysql.user where user='pw1'
+=> RS |{}
+alter user pw1 identified by 'd' retain current password
+=> ERR 3878 Empty password can not be retained as second password for user 'pw1'@'%'.
+alter user pw1 identified by 'c'
+select count(*) from mysql.password_history where user='pw1'
+=> RS 2
+alter user pw1 identified by 'e' password history 1
+select count(*) from mysql.password_history where user='pw1'
+=> RS 1
+alter user pw1 identified by 'd' password history default
+select count(*) from mysql.password_history where user='pw1'
+=> RS 0
+drop user pw1
+## an_anonymous_user_and_missing_ones
+create user ''@'%'
+alter user ''@'%' password expire
+=> ERR 3016 The password for anonymous user cannot be expired.
+alter user ''@'%' identified by 'q' retain current password password expire
+=> ERR 3016 The password for anonymous user cannot be expired.
+alter user ''@'%', nosuch password expire
+=> ERR 3016 The password for anonymous user cannot be expired.
+create user pw1 identified by 'a'
+alter user nosuch, pw1 identified by 'zz'
+=> ERR 1396 Operation ALTER USER failed for 'nosuch'@'%'
+select authentication_string from mysql.user where user='pw1'
+=> RS *667F407DE7C6AD07358FA38DAED7828A72014B4E
+alter user if exists nosuch, pw1 identified by 'zz'
+select authentication_string from mysql.user where user='pw1'
+=> RS *D7D6F58029EDE62070BA204436DE23AC54D8BD8A
+drop user pw1, ''@'%'
+## token_issuers_and_attributes
+create user pw1 identified by 'a'
+alter user pw1 require token_issuer 'i'
+alter user pw1 identified with 'tidb_auth_token'
+alter user pw1 require token_issuer 'i'
+select plugin, token_issuer, authentication_string from mysql.user where user='pw1'
+=> RS tidb_auth_token|i|
+alter user pw1 failed_login_attempts 3 password_lock_time 2 account unlock comment 'x'
+select json_remove(user_attributes, '$.Password_locking.auto_locked_last_changed') from mysql.user where user='pw1'
+=> RS {"Password_locking": {"auto_account_locked": "N", "failed_login_attempts": 3, "failed_login_count": 0, "password_lock_time_days": 2}, "metadata": {"comment": "x"}}
+alter user pw1 failed_login_attempts 0 password_lock_time 0
+select user_attributes from mysql.user where user='pw1'
+=> RS {"metadata": {"comment": "x"}}
+drop user pw1

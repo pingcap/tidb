@@ -26,7 +26,8 @@ bytes.workspace = true
 itoa = "1"
 parking_lot = "0.12"
 tidb-datatype = { path = "../tidb-datatype" }
-tracing = "0.1"
+tidb-log = { path = "../tidb-log" }
+tidb-logutil = { path = "../tidb-logutil" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

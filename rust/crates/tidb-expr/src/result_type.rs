@@ -28,6 +28,7 @@
 
 use crate::expression::Expression;
 use tidb_datatype::{FieldType, FieldTypeCode};
+use tidb_mysql::consts::MaxLongBlobWidth;
 
 use crate::builtin_ext::{GlCmpStringMode, GlSignature};
 
@@ -46,18 +47,16 @@ pub fn set_binary_charset(ft: &mut FieldType) {
 pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
     use tidb_ast::CastType;
     let ft = match cast_type {
-        // parser.y `"SIGNED" OptInteger`: TypeLonglong + CharsetBin/
-        // CollationBin/BinaryFlag.
-        CastType::Signed => {
+        // parser.y `"SIGNED" OptInteger` and `"UNSIGNED" OptInteger`:
+        // TypeLonglong + the binary charset/collation/flag, and UnsignedFlag.
+        CastType::Signed | CastType::Unsigned => {
             let mut ft = FieldType::new(FieldTypeCode::LongLong);
-            set_binary_charset(&mut ft);
-            ft
-        }
-        // parser.y `"UNSIGNED" OptInteger`: TypeLonglong +
-        // UnsignedFlag|BinaryFlag + the binary charset.
-        CastType::Unsigned => {
-            let mut ft = FieldType::new(FieldTypeCode::LongLong);
-            ft.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
+            let (flen, decimal) = ft.code().get_default_field_length_and_decimal_for_cast();
+            ft.set_flen(flen);
+            ft.set_decimal(decimal);
+            if matches!(cast_type, CastType::Unsigned) {
+                ft.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
+            }
             set_binary_charset(&mut ft);
             ft
         }
@@ -417,7 +416,7 @@ pub fn binary_literal_type(byte_len: usize, unsigned: bool) -> FieldType {
 /// the count or the class refuses them.
 #[cfg(test)]
 pub(crate) fn builtin_return_type(name: &str, args: &[Expression]) -> Option<FieldType> {
-    crate::builtin_registry::verify_args_by_count(name, args.len()).ok()?;
+    crate::builtin_registry::verify_args_wrapper(name, args.len()).ok()?;
     let f = crate::builtin::funcs(name)?
         .get_function(&crate::builtin::ColumnsBuildContext(&tidb_exprctx::NoColumns), args.to_vec())
         .ok()?;
@@ -507,7 +506,6 @@ pub(crate) fn date_arithmetic_return_type(unit: &str, args: &[Expression]) -> Op
     Some(result)
 }
 
-const MAX_LONG_BLOB_WIDTH: i64 = 4_294_967_295;
 
 /// The flen an argument carries once `WrapWithCastAsString` has wrapped it,
 /// which is the width `CONCAT` actually sums.
@@ -563,7 +561,7 @@ pub(crate) fn string_cast_flen(ft: &FieldType) -> i64 {
         EvalType::Datetime | EvalType::Timestamp if ft.code() == FieldTypeCode::Date => 10,
         EvalType::Datetime | EvalType::Timestamp => with_fraction(19),
         EvalType::Duration => with_fraction(10),
-        EvalType::Json => MAX_LONG_BLOB_WIDTH,
+        EvalType::Json => MaxLongBlobWidth,
         _ => UNSPECIFIED,
     }
 }

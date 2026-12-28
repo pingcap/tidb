@@ -94,6 +94,6 @@ impl MockStoreDomain {
     pub fn resource_groups_controller(
         &self,
     ) -> Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController> {
-        Arc::clone(self.stack._resource_groups.controller())
+        Arc::clone(self.stack.resource_groups.controller())
     }
 }

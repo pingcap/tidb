@@ -17,7 +17,7 @@
 use std::cell::RefCell;
 
 use super::*;
-use crate::builtin_registry::verify_args_by_count;
+use crate::builtin_registry::verify_args_wrapper;
 use crate::expression::Expression;
 use crate::math_fn::conv_valid_prefix;
 use crate::result_type::builtin_return_type;
@@ -1086,12 +1086,12 @@ fn logic_and_source_table() {
     }
     // Wrong parameter count refuses the signature outright -- Go's
     // newFunctionForTest validates via VerifyArgsWrapper, whose port is
-    // `builtin_registry::verify_args_by_count`.
+    // `builtin_registry::verify_args_wrapper`.
     assert!(matches!(
-        verify_args_by_count("and", 1),
+        verify_args_wrapper("and", 1),
         Err(EvalError::WrongParameterCount(_))
     ));
-    assert!(verify_args_by_count("and", 2).is_ok());
+    assert!(verify_args_wrapper("and", 2).is_ok());
     // Two operands BUILD fine (funcs[...] getFunction z,z succeeds).
     assert!(eval_default("and", vec![i_(0), i_(1)], int_ft()).is_ok());
 }
@@ -1131,7 +1131,7 @@ fn logic_or_source_table() {
         assert_eq!(got, expected, "or {args:?}");
     }
     assert!(matches!(
-        verify_args_by_count("or", 1),
+        verify_args_wrapper("or", 1),
         Err(EvalError::WrongParameterCount(_))
     ));
 }
@@ -1169,7 +1169,7 @@ fn logic_xor_source_table() {
         assert_eq!(got, expected, "xor {args:?}");
     }
     assert!(matches!(
-        verify_args_by_count("xor", 1),
+        verify_args_wrapper("xor", 1),
         Err(EvalError::WrongParameterCount(_))
     ));
 }
@@ -1206,11 +1206,11 @@ fn bit_or_bit_and_complete_tables() {
         Datum::Null
     );
     assert!(matches!(
-        verify_args_by_count("bitor", 1),
+        verify_args_wrapper("bitor", 1),
         Err(EvalError::WrongParameterCount(_))
     ));
     assert!(matches!(
-        verify_args_by_count("bitand", 1),
+        verify_args_wrapper("bitand", 1),
         Err(EvalError::WrongParameterCount(_))
     ));
 }
@@ -1233,7 +1233,7 @@ fn bit_neg_source_rows() {
         Datum::Null
     );
     assert!(matches!(
-        verify_args_by_count("bitneg", 2),
+        verify_args_wrapper("bitneg", 2),
         Err(EvalError::WrongParameterCount(_))
     ));
 }
@@ -1266,7 +1266,7 @@ fn unary_not_every_input_domain() {
         );
     }
     assert!(matches!(
-        verify_args_by_count("not", 2),
+        verify_args_wrapper("not", 2),
         Err(EvalError::WrongParameterCount(_))
     ));
 }
@@ -1329,24 +1329,24 @@ fn is_true_or_false_full_signature_table() {
 #[test]
 fn shift_parameter_count_boundaries() {
     assert!(matches!(
-        verify_args_by_count("leftshift", 1),
+        verify_args_wrapper("leftshift", 1),
         Err(EvalError::WrongParameterCount(_))
     ));
     assert!(matches!(
-        verify_args_by_count("rightshift", 1),
+        verify_args_wrapper("rightshift", 1),
         Err(EvalError::WrongParameterCount(_))
     ));
-    assert!(verify_args_by_count("leftshift", 2).is_ok());
+    assert!(verify_args_wrapper("leftshift", 2).is_ok());
 }
 
 /// Go `pkg/expression/builtin_op_test.go:246 TestBitXor` parameter-count row.
 #[test]
 fn bit_xor_parameter_count_boundaries() {
     assert!(matches!(
-        verify_args_by_count("bitxor", 1),
+        verify_args_wrapper("bitxor", 1),
         Err(EvalError::WrongParameterCount(_))
     ));
-    assert!(verify_args_by_count("bitxor", 2).is_ok());
+    assert!(verify_args_wrapper("bitxor", 2).is_ok());
 }
 
 // ---------------------------------------------------------------------------

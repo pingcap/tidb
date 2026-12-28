@@ -12,45 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shared Go `pkg/ddl` CHECK-constraint metadata construction.
-//!
-//! Both runnable local DDL and cluster DDL build the same `ConstraintInfo`.
-//! Keeping validation, naming, expression restoration, dependency discovery,
-//! and ID allocation here prevents the two catalog paths from accepting
-//! different SQL or persisting different metadata.
+//! Go `table/constraint.go`'s checks on a CHECK constraint's expression, and
+//! `ddl`'s `buildConstraintInfo` and `findDependentColsInExpr`.
 
-use std::collections::HashSet;
-
-use tidb_ast::{CheckConstraintDefinition, CiString, ColumnOption, Expr};
-use tidb_parser_format::RestoreFlags;
+use tidb_ast::{CiString, Expr, IndexPart, ReferOptionType};
 use tidb_datatype::FieldTypeFlags;
-use tidb_hack::GoCaseCompare;
-use tidb_model::table::ConstraintInfo;
 use tidb_expr::EvalErrorSql;
-use tidb_model::{ColumnInfo, SchemaState};
+use tidb_hack::{GoCaseCompare, GoToLower};
+use tidb_model::table::{ConstraintInfo, FKInfo};
+use tidb_model::{GoSharedPointerSlice, SchemaState, TableInfo};
+use tidb_mysql::consts::MaxConstraintIdentifierLen;
 use tidb_terror::MysqlError;
 
-use tidb_hack::GoToLower;
+use crate::create_table::Constraint;
 
-const MAX_CONSTRAINT_IDENTIFIER_LEN: usize = 64;
-
-/// One CHECK declaration plus whether it was written inline on a column.
-#[derive(Clone, Debug)]
-pub struct CheckConstraintInput {
-    /// The parsed CHECK payload.
-    pub definition: CheckConstraintDefinition,
-    /// The declaring column for an inline CHECK; `None` for a table CHECK.
-    pub in_column: Option<String>,
-}
-
-/// The part of an existing foreign key relevant to CHECK validation.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CheckConstraintForeignKey {
-    /// Referencing column names.
-    pub columns: Vec<String>,
-    /// Whether ON DELETE or ON UPDATE names any referential action.
-    pub has_referential_action: bool,
-}
 
 /// `proto` with the rendered `message`.
 fn refused(proto: &tidb_terror::TerrorError, message: impl Into<String>) -> MysqlError {
@@ -77,231 +52,149 @@ pub fn err_cant_drop_col_with_check_constraint(constraint_name: &str, column_nam
     )
 }
 
-/// Collects CHECK declarations in Go `buildColumnsAndConstraints` order:
-/// table constraints first, then inline column constraints.
+/// Go `table.ContainsAutoIncrementCol`.
 #[must_use]
-pub fn create_inputs(create: &tidb_ast::CreateTableStmt) -> Vec<CheckConstraintInput> {
-    let mut checks = create
-        .table_constraints
-        .iter()
-        .filter_map(|constraint| {
-            let tidb_ast::TableConstraint::Check(definition) = constraint else {
-                return None;
-            };
-            Some(CheckConstraintInput {
-                definition: definition.clone(),
-                in_column: None,
-            })
-        })
-        .collect::<Vec<_>>();
-    for column in &create.columns {
-        checks.extend(column.options.iter().filter_map(|option| {
-            let ColumnOption::Check(definition) = option else {
-                return None;
-            };
-            Some(CheckConstraintInput {
-                definition: definition.clone(),
-                in_column: Some(column.name.clone()),
-            })
-        }));
+pub fn contains_auto_increment_col(cols: &[String], tbl_info: &TableInfo) -> bool {
+    tbl_info
+        .get_auto_increment_col_info()
+        .is_some_and(|column| cols.iter().any(|col| col == column.read().name.lowercase()))
+}
+
+/// Go `table.HasForeignKeyRefAction`: a CHECK reads no column that a foreign
+/// key's action writes. `constraints` are the statement's, asked while the
+/// table has no foreign key built.
+///
+/// # Errors
+///
+/// 3823 naming the first such column.
+pub fn has_foreign_key_ref_action(
+    fk_infos: &GoSharedPointerSlice<FKInfo>,
+    constraints: &[Constraint<'_>],
+    name: &str,
+    depended_cols: &[String],
+) -> Result<(), MysqlError> {
+    let check = |fk_cols: &dyn Fn(&str) -> bool| match depended_cols.iter().find(|col| fk_cols(col)) {
+        None => Ok(()),
+        Some(col) => Err(refused(
+            &tidb_dbterror::ERR_CHECK_CONSTRAINT_USING_FK_REFER_ACTION_COLUMN,
+            format!(
+                "Column '{col}' cannot be used in a check constraint '{name}': needed in a foreign key constraint referential action."
+            ),
+        )),
+    };
+    if !fk_infos.is_empty() {
+        for fk_info in fk_infos.iter_deref() {
+            let fk_info = fk_info.read();
+            if fk_info.on_delete != 0 || fk_info.on_update != 0 {
+                let cols = fk_info.cols.snapshot();
+                check(&|col| cols.iter().any(|fk_col| fk_col.lowercase() == col))?;
+            }
+        }
+        return Ok(());
     }
-    checks
+    for constraint in constraints {
+        let Some(refer) = constraint.refer else { continue };
+        let acts = |action: Option<ReferOptionType>| action.unwrap_or_default() != ReferOptionType::NoOption;
+        if acts(refer.on_delete) || acts(refer.on_update) {
+            check(&|col| {
+                constraint
+                    .keys
+                    .iter()
+                    .any(|key| matches!(key, IndexPart::Column { name, .. } if name.go_lower_eq(col)))
+            })?;
+        }
+    }
+    Ok(())
 }
 
-/// Go uses different name scopes and missing-column diagnostics for CREATE
-/// and ALTER CHECK admission, while sharing expression and metadata validation.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum CheckConstraintBuildMode {
-    /// CREATE TABLE also reserves ordinary index names.
-    Create,
-    /// ALTER CHECK resolves only existing CHECK names and reports ErrBadField.
-    Alter,
-}
-
-/// Builds Go `ConstraintInfo` values and advances `max_constraint_id` once
-/// for each result.
+/// Go `buildConstraintInfo`. The restored expression's plain string literals
+/// carry `character_set_connection`, as in the AST the session parsed.
+///
+/// # Errors
+///
+/// 1059 for a name too long.
 #[allow(clippy::too_many_arguments)]
-pub fn build_constraint_infos(
-    table_name: &CiString,
-    columns: &[ColumnInfo],
-    non_fk_constraint_names: impl IntoIterator<Item = String>,
-    foreign_keys: &[CheckConstraintForeignKey],
-    checks: &[CheckConstraintInput],
-    max_constraint_id: &mut i64,
+pub fn build_constraint_info(
+    ctx: &tidb_metabuild::Context,
+    tbl_info: &TableInfo,
+    depended_cols: &[String],
+    name: &str,
+    expr: &Expr,
+    enforced: bool,
+    in_column: bool,
     state: SchemaState,
-    mode: CheckConstraintBuildMode,
-    context: &tidb_metabuild::Context,
-) -> Result<Vec<ConstraintInfo>, MysqlError> {
-    if checks.is_empty() {
-        return Ok(Vec::new());
+) -> Result<ConstraintInfo, MysqlError> {
+    if name.len() > MaxConstraintIdentifierLen {
+        return Err(refused(
+            &tidb_dbterror::ERR_TOO_LONG_IDENT,
+            format!("Identifier name '{name}' is too long"),
+        ));
     }
+    Ok(ConstraintInfo {
+        id: 0,
+        name: CiString::from(name),
+        table: tbl_info.name.clone(),
+        constraint_cols: depended_cols.iter().map(|col| CiString::from(col.as_str())).collect::<Vec<_>>().into(),
+        enforced,
+        in_column,
+        expr_string: expr.restore_with_flags_and_string_charset(
+            tidb_table::generated_column::generated_restore_flags(),
+            ctx.get_expr_ctx().get_charset_info().0,
+        ),
+        state,
+    })
+}
 
-    let mut used_names = non_fk_constraint_names
-        .into_iter()
-        .map(|name| name.go_to_lower())
-        .collect::<HashSet<_>>();
-
-    // Go validates every explicit name before assigning generated names. An
-    // unnamed first CHECK therefore skips a later explicit `t_chk_1`.
-    for check in checks {
-        let Some(name) = check
-            .definition
-            .name
-            .as_deref()
-            .filter(|name| !name.is_empty())
-        else {
-            continue;
-        };
-        if !used_names.insert(name.go_to_lower()) {
-            // Go CreateCheckConstraint reports constrName.L for ALTER,
-            // while CREATE TABLE reports the spelling in the statement.
-            let name = match mode {
-                CheckConstraintBuildMode::Alter => name.go_to_lower(),
-                CheckConstraintBuildMode::Create => name.to_owned(),
-            };
-            return Err(refused(
-                &tidb_dbterror::ERR_CHECK_CONSTRAINT_DUP_NAME,
-                format!("Duplicate check constraint name '{name}'."),
-            ));
-        }
+/// Go `table.IfCheckConstraintExprBoolType`, `expr` being the expression
+/// `info` stores.
+///
+/// # Errors
+///
+/// 3812 for a non-boolean expression, or the expression's own error.
+pub fn if_check_constraint_expr_bool_type(
+    ctx: &tidb_metabuild::Context,
+    info: &ConstraintInfo,
+    expr: &Expr,
+    table_info: &TableInfo,
+) -> Result<(), MysqlError> {
+    let (names, types): (Vec<_>, Vec<_>) = table_info
+        .columns
+        .iter_deref()
+        .filter_map(|column| {
+            let column = column.read();
+            (column.state == SchemaState::PUBLIC && !column.hidden).then(|| column.name_and_type())
+        })
+        .unzip();
+    let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
+    let mut resolver = tidb_table::generated_column::TableColumnResolver::with_like_default_escape(
+        &names,
+        &types,
+        eval_ctx.time_zone(),
+        eval_ctx.like_default_escape(),
+    )
+    .with_source_table(table_info.name.original())
+    .without_cast_array();
+    if let Some(database) = eval_ctx.current_database() {
+        resolver = resolver.with_current_database(&database);
     }
-
-    let column_names = columns
-        .iter()
-        .map(|column| column.name.original().to_owned())
-        .collect::<Vec<_>>();
-    let column_types = columns
-        .iter()
-        .map(|column| column.field_type.clone())
-        .collect::<Vec<_>>();
-    let mut generated = 1usize;
-    let mut infos = Vec::with_capacity(checks.len());
-
-    for check in checks {
-        let name = match check
-            .definition
-            .name
-            .as_deref()
-            .filter(|name| !name.is_empty())
-        {
-            Some(name) => name.to_owned(),
-            None => loop {
-                let candidate = format!("{}_chk_{generated}", table_name.lowercase());
-                generated += 1;
-                if used_names.insert(candidate.clone()) {
-                    break candidate;
-                }
-            },
-        };
-        if name.len() > MAX_CONSTRAINT_IDENTIFIER_LEN {
-            return Err(refused(
-                &tidb_dbterror::ERR_TOO_LONG_IDENT,
-                format!("Identifier name '{name}' is too long"),
-            ));
-        }
-        validate_expression_ast(&name, &check.definition.expression)?;
-
-        let dependencies = depended_columns(&check.definition.expression);
-        match &check.in_column {
-            Some(in_column) => check_column_dependencies(&name, in_column, check, &dependencies)?,
-            None => {
-                if let Some(missing) = dependencies.iter().find(|dependency| {
-                    !column_names.iter().any(|column| column.go_lower_eq(dependency))
-                }) {
-                    return Err(unknown_column(&name, missing, mode));
-                }
-            }
-        }
-        if dependencies.iter().any(|dependency| {
-            columns.iter().any(|column| {
-                column.name.original().go_lower_eq(dependency)
-                    && column.field_type.has_flag(FieldTypeFlags::AUTO_INCREMENT)
-            })
-        }) {
-            return Err(refused(
-                &tidb_dbterror::ERR_CHECK_CONSTRAINT_REFERS_AUTO_INCREMENT_COLUMN,
-                format!("Check constraint '{name}' cannot refer to an auto-increment column."),
-            ));
-        }
-        for foreign_key in foreign_keys {
-            if foreign_key.has_referential_action {
-                if let Some(dependency) = dependencies.iter().find(|dependency| {
-                    foreign_key
-                        .columns
-                        .iter()
-                        .any(|column| column.go_lower_eq(dependency))
-                }) {
-                    return Err(refused(
-                        &tidb_dbterror::ERR_CHECK_CONSTRAINT_USING_FK_REFER_ACTION_COLUMN,
-                        format!(
-                            "Column '{dependency}' cannot be used in a check constraint '{name}': needed in a foreign key constraint referential action."
-                        ),
-                    ));
-                }
-            }
-        }
-        let eval_ctx = context.get_expr_ctx().get_eval_ctx();
-        let mut resolver =
-            tidb_table::generated_column::TableColumnResolver::with_like_default_escape(
-                &column_names,
-                &column_types,
-                eval_ctx.time_zone(),
-                eval_ctx.like_default_escape(),
-            )
-            .without_cast_array();
-        if let Some(database) = eval_ctx.current_database() {
-            resolver = resolver.with_current_database(&database);
-        }
-        let built = tidb_expr::column_resolver::rewrite_expr_resolved(
-            &check.definition.expression,
-            &resolver,
-        )
+    let built = tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver)
         .map_err(|error| error.to_mysql_error())?;
-        if !built
-            .static_type()
-            .is_some_and(|field_type| field_type.has_flag(FieldTypeFlags::IS_BOOLEAN))
-        {
-            return Err(refused(
-                &tidb_dbterror::ERR_NON_BOOLEAN_EXPR_FOR_CHECK_CONSTRAINT,
-                format!(
-                    "An expression of non-boolean type specified to a check constraint '{name}'."
-                ),
-            ));
-        }
-
-        let flags = RestoreFlags::STRING_SINGLE_QUOTES
-            | RestoreFlags::KEYWORD_LOWERCASE
-            | RestoreFlags::NAME_BACK_QUOTES
-            | RestoreFlags::SPACES_AROUND_BINARY_OPERATION
-            | RestoreFlags::WITHOUT_SCHEMA_NAME
-            | RestoreFlags::WITHOUT_TABLE_NAME;
-        *max_constraint_id += 1;
-        infos.push(ConstraintInfo {
-            id: *max_constraint_id,
-            name: CiString::new(name),
-            table: table_name.clone(),
-            constraint_cols: dependencies
-                .into_iter()
-                .map(CiString::new)
-                .collect::<Vec<_>>()
-                .into(),
-            enforced: check.definition.enforced,
-            in_column: check.in_column.is_some(),
-            // Go `buildConstraintInfo` restores the AST the session parsed,
-            // whose plain string literals carry `character_set_connection`.
-            expr_string: check
-                .definition
-                .expression
-                .restore_with_flags_and_string_charset(flags, context.get_expr_ctx().get_charset_info().0),
-            state,
-        });
+    if !built.static_type().is_some_and(|field_type| field_type.has_flag(FieldTypeFlags::IS_BOOLEAN)) {
+        return Err(refused(
+            &tidb_dbterror::ERR_NON_BOOLEAN_EXPR_FOR_CHECK_CONSTRAINT,
+            format!(
+                "An expression of non-boolean type specified to a check constraint '{}'.",
+                info.name.original()
+            ),
+        ));
     }
-    Ok(infos)
+    Ok(())
 }
 
 /// Go `findDependentColsInExpr`: the lowercase name of every column the
 /// expression mentions, whether or not it exists.
-fn depended_columns(expression: &Expr) -> Vec<String> {
+#[must_use]
+pub fn find_dependent_cols_in_expr(expression: &Expr) -> Vec<String> {
     struct Names(Vec<String>);
     impl tidb_ast::Visitor for Names {
         fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
@@ -329,14 +222,14 @@ fn depended_columns(expression: &Expr) -> Vec<String> {
 /// Go `BuildTableInfo`'s dependency test of a CHECK written inside a column
 /// definition: it may name that column only, and one on no column can only
 /// be TRUE or FALSE.
-fn check_column_dependencies(
+pub(crate) fn check_column_dependencies(
     name: &str,
     in_column: &str,
-    check: &CheckConstraintInput,
     dependencies: &[String],
+    expr: &Expr,
 ) -> Result<(), MysqlError> {
     match dependencies {
-        [] if matches!(check.definition.expression, Expr::Bool(_)) => Ok(()),
+        [] if matches!(expr, Expr::Bool(_)) => Ok(()),
         [] => Err(MysqlError::from_terror(&tidb_terror::TerrorError::compatible(
             tidb_terror::CODE_UNKNOWN,
             "unsupported expression in check constraint",
@@ -353,26 +246,13 @@ fn check_column_dependencies(
     }
 }
 
-fn unknown_column(
-    name: &str,
-    missing: &str,
-    mode: CheckConstraintBuildMode,
-) -> MysqlError {
-    if mode == CheckConstraintBuildMode::Alter {
-        return refused(
-            &tidb_dbterror::ERR_BAD_FIELD,
-            format!(
-                "Unknown column '{missing}' in 'check constraint {name} expression'"
-            ),
-        );
-    }
-    refused(
-        &tidb_dbterror::ERR_TABLE_CHECK_CONSTRAINT_REFER_UNKNOWN,
-        format!("Check constraint '{name}' refers to non-existing column '{missing}'."),
-    )
-}
-
-fn validate_expression_ast(name: &str, expression: &Expr) -> Result<(), MysqlError> {
+/// Go `table.IsSupportedExpr`: a CHECK calls no non-deterministic function
+/// and reads no variable, subquery or DEFAULT.
+///
+/// # Errors
+///
+/// 3814, 3815 or 3816, naming the constraint.
+pub fn is_supported_expr(name: &str, expression: &Expr) -> Result<(), MysqlError> {
     struct Checker<'a> {
         name: &'a str,
         error: Option<MysqlError>,
@@ -477,36 +357,6 @@ fn is_disallowed_function(name: &str) -> bool {
             | "uuid_v7"
             | "uuid_short"
             | "sleep"
+            | "embed_text"
     )
-}
-
-#[test]
-fn duplicate_check_name_matches_create_and_alter_errors() {
-    let check = CheckConstraintInput {
-        definition: CheckConstraintDefinition {
-            name: Some("CAFE".to_owned()),
-            expression: Expr::Bool(true),
-            enforced: true,
-        },
-        in_column: None,
-    };
-    for (mode, expected) in [
-        (CheckConstraintBuildMode::Alter, "cafe"),
-        (CheckConstraintBuildMode::Create, "CAFE"),
-    ] {
-        let error = build_constraint_infos(
-            &CiString::new("t"),
-            &[],
-            ["cafe".to_owned()],
-            &[],
-            std::slice::from_ref(&check),
-            &mut 0,
-            SchemaState::PUBLIC,
-            mode,
-            &tidb_metabuild::Context::new([]),
-        )
-        .unwrap_err();
-        assert!(error.equal(&tidb_dbterror::ERR_CHECK_CONSTRAINT_DUP_NAME));
-        assert_eq!(error.message, format!("Duplicate check constraint name '{expected}'."));
-    }
 }

@@ -637,7 +637,7 @@ impl TableCommon {
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<Vec<Vec<u8>>, KvTableError> {
         let zone = ctx.time_zone();
-        let physical_id = self.record_physical_id(row, ctx)?;
+        let physical_id = self.locate_partition(row, ctx)?;
         let mut keys = Vec::new();
         for index in self.indexes.iter() {
             if !index.read().unique

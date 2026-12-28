@@ -24,10 +24,11 @@ use std::any::Any;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
-use tidb_datatype::{Datum, FieldType, FieldTypeCode, MyDecimal, RoundMode, MAX_DECIMAL_SCALE};
+use tidb_datatype::{Datum, FieldType, FieldTypeCode, MyDecimal, RoundMode};
 use tidb_driver_error::ExecError;
 use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
+use tidb_mysql::consts::MaxDecimalScale;
 use tidb_serialization::Cursor;
 
 use crate::spill_deserialize_helper::DeserializeHelper;
@@ -345,7 +346,7 @@ pub(crate) fn append_rounded_decimal(
     output: &mut Chunk,
 ) -> Result<(), ExecError> {
     let scale = match base.ret_tp.decimal() {
-        -1 => MAX_DECIMAL_SCALE as i32,
+        -1 => MaxDecimalScale as i32,
         scale => scale as i32,
     };
     if let Some(error) = value.round_in_place(scale, RoundMode::HalfUp) {

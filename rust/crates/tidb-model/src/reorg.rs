@@ -28,8 +28,8 @@ use crate::go_runtime::GoShared;
 use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::job::{JobMeta, TimeZoneLocation};
 use crate::serde_helpers::{
-    deserialize_go_object, go_json_field_matches, ignore_unknown, impl_go_json_deserialize,
-    is_fatal_json_error, FatalSeed, FatalValueSeed, GoJsonMerge, NullDefaultSeed, NullNoopSeed,
+    deserialize_go_object, go_json_field_matches, ignore_unknown, impl_go_json_deserialize, impl_go_json_merge_object,
+    FatalSeed, FatalValueSeed, GoJsonMerge, NullDefaultSeed, NullNoopSeed,
     OptionSharedAtomicReplaceSeed, OptionSharedMergeSeed, OptionSharedScalarSeed,
 };
 
@@ -535,98 +535,59 @@ impl DDLReorgMeta {
     }
 }
 
-impl GoJsonMerge for DDLReorgMeta {
-    fn go_json_merge<'de, D>(&mut self, deserializer: D) -> Result<(), D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct MergeVisitor<'a>(&'a mut DDLReorgMeta);
-
-        impl<'de> Visitor<'de> for MergeVisitor<'_> {
-            type Value = ();
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON object")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let destination = self.0;
-                let mut first_error = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    let field_result = (|| -> Result<(), A::Error> {
-                        if go_json_field_matches(&key, "sql_mode") {
-                            map.next_value_seed(NullNoopSeed(&mut destination.sql_mode))?;
-                        } else if go_json_field_matches(&key, "warnings") {
-                            map.next_value_seed(OptionSharedWarningMapSeed(
-                                &mut destination.warnings,
-                            ))?;
-                        } else if go_json_field_matches(&key, "warnings_count") {
-                            map.next_value_seed(OptionSharedWarningCountMapSeed(
-                                &mut destination.warnings_count,
-                            ))?;
-                        } else if go_json_field_matches(&key, "location") {
-                            map.next_value_seed(OptionSharedMergeSeed(&mut destination.location))?;
-                        } else if go_json_field_matches(&key, "reorg_tp") {
-                            map.next_value_seed(NullNoopSeed(&mut destination.reorg_type))?;
-                        } else if go_json_field_matches(&key, "is_fast_reorg") {
-                            map.next_value_seed(NullNoopSeed(&mut destination.is_fast_reorg))?;
-                        } else if go_json_field_matches(&key, "is_dist_reorg") {
-                            map.next_value_seed(NullNoopSeed(&mut destination.is_dist_reorg))?;
-                        } else if go_json_field_matches(&key, "use_cloud_storage") {
-                            map.next_value_seed(NullNoopSeed(&mut destination.use_cloud_storage))?;
-                        } else if go_json_field_matches(&key, "resource_group_name") {
-                            map.next_value_seed(NullNoopSeed(
-                                &mut destination.resource_group_name,
-                            ))?;
-                        } else if go_json_field_matches(&key, "version") {
-                            map.next_value_seed(NullNoopSeed(&mut destination.version))?;
-                        } else if go_json_field_matches(&key, "target_scope") {
-                            map.next_value_seed(NullNoopSeed(&mut destination.target_scope))?;
-                        } else if go_json_field_matches(&key, "max_node_count") {
-                            map.next_value_seed(NullNoopSeed(&mut destination.max_node_count))?;
-                        } else if go_json_field_matches(&key, "analyze_state") {
-                            map.next_value_seed(NullNoopSeed(&mut destination.analyze_state))?;
-                        } else if go_json_field_matches(&key, "stage") {
-                            map.next_value_seed(NullNoopSeed(&mut destination.stage))?;
-                        } else if go_json_field_matches(&key, "use_new_collate") {
-                            map.next_value_seed(OptionSharedScalarSeed(
-                                &mut destination.use_new_collate,
-                            ))?;
-                        } else if go_json_field_matches(&key, "concurrency") {
-                            map.next_value_seed(FatalSeed(AtomicI64Seed(
-                                &destination.concurrency,
-                            )))?;
-                        } else if go_json_field_matches(&key, "batch_size") {
-                            map.next_value_seed(FatalSeed(AtomicI64Seed(&destination.batch_size)))?;
-                        } else if go_json_field_matches(&key, "max_write_speed") {
-                            map.next_value_seed(FatalSeed(AtomicI64Seed(
-                                &destination.max_write_speed,
-                            )))?;
-                        } else {
-                            ignore_unknown(&mut map)?;
-                        }
-                        Ok(())
-                    })();
-                    if let Err(error) = field_result {
-                        if is_fatal_json_error(&error) {
-                            return Err(error);
-                        }
-                        first_error.get_or_insert(error);
-                    }
-                }
-                if let Some(error) = first_error {
-                    return Err(error);
-                }
-                Ok(())
-            }
-        }
-
-        deserialize_go_object(deserializer, MergeVisitor(self))
+impl_go_json_merge_object!(DDLReorgMeta, destination, map, key, {
+    if go_json_field_matches(&key, "sql_mode") {
+        map.next_value_seed(NullNoopSeed(&mut destination.sql_mode))?;
+    } else if go_json_field_matches(&key, "warnings") {
+        map.next_value_seed(OptionSharedWarningMapSeed(
+            &mut destination.warnings,
+        ))?;
+    } else if go_json_field_matches(&key, "warnings_count") {
+        map.next_value_seed(OptionSharedWarningCountMapSeed(
+            &mut destination.warnings_count,
+        ))?;
+    } else if go_json_field_matches(&key, "location") {
+        map.next_value_seed(OptionSharedMergeSeed(&mut destination.location))?;
+    } else if go_json_field_matches(&key, "reorg_tp") {
+        map.next_value_seed(NullNoopSeed(&mut destination.reorg_type))?;
+    } else if go_json_field_matches(&key, "is_fast_reorg") {
+        map.next_value_seed(NullNoopSeed(&mut destination.is_fast_reorg))?;
+    } else if go_json_field_matches(&key, "is_dist_reorg") {
+        map.next_value_seed(NullNoopSeed(&mut destination.is_dist_reorg))?;
+    } else if go_json_field_matches(&key, "use_cloud_storage") {
+        map.next_value_seed(NullNoopSeed(&mut destination.use_cloud_storage))?;
+    } else if go_json_field_matches(&key, "resource_group_name") {
+        map.next_value_seed(NullNoopSeed(
+            &mut destination.resource_group_name,
+        ))?;
+    } else if go_json_field_matches(&key, "version") {
+        map.next_value_seed(NullNoopSeed(&mut destination.version))?;
+    } else if go_json_field_matches(&key, "target_scope") {
+        map.next_value_seed(NullNoopSeed(&mut destination.target_scope))?;
+    } else if go_json_field_matches(&key, "max_node_count") {
+        map.next_value_seed(NullNoopSeed(&mut destination.max_node_count))?;
+    } else if go_json_field_matches(&key, "analyze_state") {
+        map.next_value_seed(NullNoopSeed(&mut destination.analyze_state))?;
+    } else if go_json_field_matches(&key, "stage") {
+        map.next_value_seed(NullNoopSeed(&mut destination.stage))?;
+    } else if go_json_field_matches(&key, "use_new_collate") {
+        map.next_value_seed(OptionSharedScalarSeed(
+            &mut destination.use_new_collate,
+        ))?;
+    } else if go_json_field_matches(&key, "concurrency") {
+        map.next_value_seed(FatalSeed(AtomicI64Seed(
+            &destination.concurrency,
+        )))?;
+    } else if go_json_field_matches(&key, "batch_size") {
+        map.next_value_seed(FatalSeed(AtomicI64Seed(&destination.batch_size)))?;
+    } else if go_json_field_matches(&key, "max_write_speed") {
+        map.next_value_seed(FatalSeed(AtomicI64Seed(
+            &destination.max_write_speed,
+        )))?;
+    } else {
+        ignore_unknown(&mut map)?;
     }
-}
+});
 
 impl_go_json_deserialize!(DDLReorgMeta);
 
@@ -798,83 +759,44 @@ impl BackfillMeta {
     }
 }
 
-impl GoJsonMerge for BackfillMeta {
-    fn go_json_merge<'de, D>(&mut self, deserializer: D) -> Result<(), D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct MergeVisitor<'a>(&'a mut BackfillMeta);
-
-        impl<'de> Visitor<'de> for MergeVisitor<'_> {
-            type Value = ();
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON object")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let destination = self.0;
-                let mut first_error = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    let field_result = (|| -> Result<(), A::Error> {
-                        if go_json_field_matches(&key, "is_unique") {
-                            map.next_value_seed(NullNoopSeed(&mut destination.is_unique))?;
-                        } else if go_json_field_matches(&key, "end_include") {
-                            map.next_value_seed(NullNoopSeed(&mut destination.end_include))?;
-                        } else if go_json_field_matches(&key, "err") {
-                            map.next_value_seed(FatalSeed(OptionSharedAtomicReplaceSeed::new(
-                                &mut destination.error,
-                                zero_terror_error,
-                            )))?;
-                        } else if go_json_field_matches(&key, "sql_mode") {
-                            map.next_value_seed(NullNoopSeed(&mut destination.sql_mode))?;
-                        } else if go_json_field_matches(&key, "warnings") {
-                            map.next_value_seed(OptionSharedWarningMapSeed(
-                                &mut destination.warnings,
-                            ))?;
-                        } else if go_json_field_matches(&key, "warnings_count") {
-                            map.next_value_seed(OptionSharedWarningCountMapSeed(
-                                &mut destination.warnings_count,
-                            ))?;
-                        } else if go_json_field_matches(&key, "location") {
-                            map.next_value_seed(OptionSharedMergeSeed(&mut destination.location))?;
-                        } else if go_json_field_matches(&key, "reorg_tp") {
-                            map.next_value_seed(NullNoopSeed(&mut destination.reorg_type))?;
-                        } else if go_json_field_matches(&key, "row_count") {
-                            map.next_value_seed(NullNoopSeed(&mut destination.row_count))?;
-                        } else if go_json_field_matches(&key, "start_key") {
-                            map.next_value_seed(SharedBytesSeed(&mut destination.start_key))?;
-                        } else if go_json_field_matches(&key, "end_key") {
-                            map.next_value_seed(SharedBytesSeed(&mut destination.end_key))?;
-                        } else if go_json_field_matches(&key, "curr_key") {
-                            map.next_value_seed(SharedBytesSeed(&mut destination.current_key))?;
-                        } else if go_json_field_matches(&key, "job_meta") {
-                            map.next_value_seed(OptionSharedMergeSeed(&mut destination.job_meta))?;
-                        } else {
-                            ignore_unknown(&mut map)?;
-                        }
-                        Ok(())
-                    })();
-                    if let Err(error) = field_result {
-                        if is_fatal_json_error(&error) {
-                            return Err(error);
-                        }
-                        first_error.get_or_insert(error);
-                    }
-                }
-                if let Some(error) = first_error {
-                    return Err(error);
-                }
-                Ok(())
-            }
-        }
-
-        deserialize_go_object(deserializer, MergeVisitor(self))
+impl_go_json_merge_object!(BackfillMeta, destination, map, key, {
+    if go_json_field_matches(&key, "is_unique") {
+        map.next_value_seed(NullNoopSeed(&mut destination.is_unique))?;
+    } else if go_json_field_matches(&key, "end_include") {
+        map.next_value_seed(NullNoopSeed(&mut destination.end_include))?;
+    } else if go_json_field_matches(&key, "err") {
+        map.next_value_seed(FatalSeed(OptionSharedAtomicReplaceSeed::new(
+            &mut destination.error,
+            zero_terror_error,
+        )))?;
+    } else if go_json_field_matches(&key, "sql_mode") {
+        map.next_value_seed(NullNoopSeed(&mut destination.sql_mode))?;
+    } else if go_json_field_matches(&key, "warnings") {
+        map.next_value_seed(OptionSharedWarningMapSeed(
+            &mut destination.warnings,
+        ))?;
+    } else if go_json_field_matches(&key, "warnings_count") {
+        map.next_value_seed(OptionSharedWarningCountMapSeed(
+            &mut destination.warnings_count,
+        ))?;
+    } else if go_json_field_matches(&key, "location") {
+        map.next_value_seed(OptionSharedMergeSeed(&mut destination.location))?;
+    } else if go_json_field_matches(&key, "reorg_tp") {
+        map.next_value_seed(NullNoopSeed(&mut destination.reorg_type))?;
+    } else if go_json_field_matches(&key, "row_count") {
+        map.next_value_seed(NullNoopSeed(&mut destination.row_count))?;
+    } else if go_json_field_matches(&key, "start_key") {
+        map.next_value_seed(SharedBytesSeed(&mut destination.start_key))?;
+    } else if go_json_field_matches(&key, "end_key") {
+        map.next_value_seed(SharedBytesSeed(&mut destination.end_key))?;
+    } else if go_json_field_matches(&key, "curr_key") {
+        map.next_value_seed(SharedBytesSeed(&mut destination.current_key))?;
+    } else if go_json_field_matches(&key, "job_meta") {
+        map.next_value_seed(OptionSharedMergeSeed(&mut destination.job_meta))?;
+    } else {
+        ignore_unknown(&mut map)?;
     }
-}
+});
 
 impl_go_json_deserialize!(BackfillMeta);
 

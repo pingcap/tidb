@@ -24,10 +24,11 @@ use crate::builtin_ext::json::{verify_json_args_type, verify_json_schema_valid_c
 use crate::builtin_miscellaneous::set_connection_charset;
 use crate::expr_util::disable_parse_json_flag_4_expr;
 use crate::expression::Expression;
-use crate::wrap_cast::{type_of, MAX_BLOB_WIDTH};
+use crate::wrap_cast::type_of;
 use crate::EvalError;
 use tidb_datatype::{EvalType, FieldTypeFlags};
 use tidb_exprctx::context::JsonError;
+use tidb_mysql::consts::MaxBlobWidth;
 use tidb_proto::tipb::ScalarFuncSig;
 
 /// The JSON document followed by `rest` for every later argument.
@@ -327,7 +328,7 @@ json_class!(
             ScalarFuncSig::JsonPrettySig,
         )?;
         bf.tp.add_flags(FieldTypeFlags::BINARY);
-        bf.tp.set_flen(MAX_BLOB_WIDTH * 4);
+        bf.tp.set_flen(MaxBlobWidth * 4);
         Ok(bf)
     }
 );

@@ -40,6 +40,7 @@ use crate::BaseLogicalPlan;
 use tidb_planner_core_base::{
     hash_possible_properties, possible_properties_equal, PossiblePropertiesInfo,
 };
+use tidb_planner_util::misc::get_max_sort_prefix;
 use tidb_planner_property::stats_info::StatsInfo;
 
 /// Go `ast.AggFuncFirstRow`.
@@ -196,17 +197,9 @@ impl LogicalAggregation {
         self.group_by_items
             .iter()
             .filter_map(|item| match item {
-                Expression::Column(column) => Some(tidb_planner_property::MppPartitionColumn {
-                    col: column.clone(),
-                    collate_id: column
-                        .get_static_type()
-                        .map(|field_type| {
-                            tidb_planner_property::get_collate_id_by_name_for_partition(
-                                field_type.collation_name(),
-                            )
-                        })
-                        .unwrap_or(-1),
-                }),
+                Expression::Column(column) => {
+                    Some(tidb_planner_property::MppPartitionColumn::from_column(column.clone()))
+                }
                 _ => None,
             })
             .collect()
@@ -602,7 +595,7 @@ impl LogicalAggregation {
         let group_by_cols = self.get_group_by_cols();
         let mut orders = Vec::with_capacity(child_props.orders.len());
         for candidate in &child_props.orders {
-            if tidb_planner_util::misc::max_sort_prefix_len(candidate, &group_by_cols) == group_by_cols.len() {
+            if get_max_sort_prefix(candidate, &group_by_cols).len() == group_by_cols.len() {
                 orders.push(candidate[..group_by_cols.len()].to_vec());
             }
         }

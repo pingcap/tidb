@@ -15,15 +15,6 @@
 //! Go `pkg/executor/join` hash-join row storage, covering
 //! `join_row_table.go`.
 //!
-//! SEED of `pkg/executor/join`: this file, [`crate::row_table_builder`]
-//! (`row_table_builder.go`), [`crate::hash_table_v2`] (`hash_table_v2.go`),
-//! [`crate::tagged_ptr`] (`tagged_ptr.go`), [`crate::concurrent_entry_map`]
-//! (`concurrent_map.go`), and [`crate::join_table_meta`]
-//! (`join_table_meta.go`) are ported; the probe side (`base_join_probe.go`,
-//! `*_join_probe.go`), spill (`hash_join_spill*.go`), and the executors
-//! (`hash_join_v1.go`, `hash_join_v2.go`, `merge_join.go`,
-//! `index_lookup_*.go`) are not.
-//!
 //! ## Row layout
 //!
 //! Byte-for-byte the source layout, on little-endian 64-bit targets:

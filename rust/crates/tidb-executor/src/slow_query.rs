@@ -35,28 +35,20 @@ use tidb_hack::raw_bytes::{bytes_to_str, str_to_bytes};
 use tidb_datatype::{
     from_go_time, BinaryJSON, Datum, FieldType, SessionTimeZone, Time, TimeType,
 };
+use tidb_variable::slow_log::{
+    SLOW_LOG_BINARY_PLAN_PREFIX, SLOW_LOG_PLAN_PREFIX, SLOW_LOG_PLAN_SUFFIX,
+    SLOW_LOG_PREV_STMT_PREFIX, SLOW_LOG_ROW_PREFIX_STR, SLOW_LOG_START_PREFIX_STR,
+};
 
-/// Go `variable.SlowLogStartPrefixStr`.
-const SLOW_LOG_START_PREFIX_STR: &str = "# Time: ";
-/// Go `variable.SlowLogRowPrefixStr`.
-const SLOW_LOG_ROW_PREFIX_STR: &str = "# ";
 /// Go `variable.SlowLogSQLSuffixStr`.
 const SLOW_LOG_SQL_SUFFIX_STR: &str = ";";
-/// Go `variable.SlowLogPrevStmtPrefix`.
-const SLOW_LOG_PREV_STMT_PREFIX: &str = "Prev_stmt: ";
-/// Go `variable.SlowLogPlanPrefix`.
-const SLOW_LOG_PLAN_PREFIX: &str = "tidb_decode_plan('";
-/// Go `variable.SlowLogBinaryPlanPrefix`.
-const SLOW_LOG_BINARY_PLAN_PREFIX: &str = "tidb_decode_binary_plan('";
-/// Go `variable.SlowLogPlanSuffix`.
-const SLOW_LOG_PLAN_SUFFIX: &str = "')";
 
 /// Go `slowLogTimeRangeInternalTolerance`: widens only the file pruning; rows
 /// are still filtered by the original ranges.
 const SLOW_LOG_TIME_RANGE_INTERNAL_TOLERANCE: Duration = Duration::from_secs(1);
 
 /// Go `vardef.MaxOfMaxAllowedPacket`, the longest slow-log line read.
-const MAX_LINE_SIZE: usize = 1 << 30;
+const MAX_LINE_SIZE: usize = tidb_config::config_tree::helpers::MAX_OF_MAX_ALLOWED_PACKET as usize;
 
 /// Go `slowLogChecker`: who may see an entry and when it must have run.
 #[derive(Clone, Debug, Default)]

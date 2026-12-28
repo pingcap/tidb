@@ -14,7 +14,6 @@
 
 //! Native versions of the typed boundary values that Go feeds to EncodeKey.
 
-use std::borrow::Cow;
 
 use tidb_charset::Collation;
 use tidb_chunk::{
@@ -85,7 +84,6 @@ impl BoundaryColumn {
         first_key: &mut Vec<u8>,
         last_key: &mut Vec<u8>,
         collation: Collation,
-        new_collation: bool,
     ) -> bool {
         if self.index >= chunk.num_cols() {
             return false;
@@ -102,10 +100,10 @@ impl BoundaryColumn {
         }
         let view = column.raw_cells();
         self.kind
-            .append(&view, first, first_key, collation, new_collation)
+            .append(&view, first, first_key, collation)
             && self
                 .kind
-                .append(&view, last, last_key, collation, new_collation)
+                .append(&view, last, last_key, collation)
     }
 }
 
@@ -116,7 +114,6 @@ impl KeyType {
         row: usize,
         output: &mut Vec<u8>,
         collation: Collation,
-        new_collation: bool,
     ) -> bool {
         if view.is_null(row) {
             output.push(NIL_FLAG);
@@ -145,13 +142,8 @@ impl KeyType {
             }
             Self::String => {
                 let bytes = view.get(row);
-                let key = if new_collation {
-                    collation.immutable_key(bytes)
-                } else {
-                    Cow::Borrowed(bytes)
-                };
                 output.push(BYTES_FLAG);
-                encode_bytes(output, &key);
+                encode_bytes(output, &collation.immutable_key(bytes));
             }
             Self::Json => {
                 let bytes = view.get(row);

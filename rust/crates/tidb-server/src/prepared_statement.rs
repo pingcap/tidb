@@ -18,42 +18,23 @@
 //! authority. Typed values are derived only after that split, matching Go's
 //! `parseBinaryParams` -> `expression.ExecBinaryParam` boundary.
 
+#![allow(non_upper_case_globals)] // Go's names of the MySQL constants
+
 use std::borrow::Cow;
+use crate::binary_params::PARAM_UNSIGNED_FLAG;
+use tidb_mysql::types::{
+    TypeBit, TypeBlob, TypeDate, TypeDatetime, TypeDouble, TypeDuration, TypeEnum, TypeFloat,
+    TypeGeometry, TypeInt24, TypeLong, TypeLongBlob, TypeLonglong, TypeMediumBlob, TypeNewDecimal,
+    TypeSet, TypeShort, TypeString, TypeTimestamp, TypeTiny, TypeTinyBlob, TypeUnspecified,
+    TypeVarString, TypeVarchar, TypeYear,
+};
+use tidb_mysql::consts::{CursorTypeForUpdate, CursorTypeScrollable};
 use tidb_param::PreparedValue;
 use tidb_server_internal_column::ColumnInfo;
 use crate::resultset::ResultSetOptions;
-use tidb_server_internal_column::TYPE_BIT;
-use tidb_server_internal_column::TYPE_BLOB;
-use tidb_format_textrow::TYPE_DATE;
-use tidb_format_textrow::TYPE_DATETIME;
-use tidb_format_textrow::TYPE_DOUBLE;
-use tidb_format_textrow::TYPE_DURATION;
-use tidb_server_internal_column::TYPE_ENUM;
-use tidb_format_textrow::TYPE_FLOAT;
-use tidb_format_textrow::TYPE_GEOMETRY;
-use tidb_format_textrow::TYPE_INT24;
-use tidb_format_textrow::TYPE_LONG;
-use tidb_format_textrow::TYPE_LONGLONG;
-use tidb_server_internal_column::TYPE_LONG_BLOB;
-use tidb_server_internal_column::TYPE_MEDIUM_BLOB;
-use tidb_format_textrow::TYPE_NEW_DECIMAL;
-use tidb_server_internal_column::TYPE_SET;
-use tidb_format_textrow::TYPE_SHORT;
-use tidb_server_internal_column::TYPE_STRING;
-use tidb_format_textrow::TYPE_TIMESTAMP;
-use tidb_format_textrow::TYPE_TINY;
-use tidb_server_internal_column::TYPE_TINY_BLOB;
-use crate::binary_params::TYPE_UNSPECIFIED;
-use tidb_server_internal_column::TYPE_VARCHAR;
-use tidb_server_internal_column::TYPE_VAR_STRING;
-use tidb_format_textrow::TYPE_YEAR;
 use crate::resultset::append_eof_packet;
 
-/// MySQL binary-protocol type tag for a signed or unsigned 64-bit integer.
-pub const MYSQL_TYPE_LONGLONG: u8 = 0x08;
 
-/// MySQL binary-protocol parameter flag bit that marks an integer unsigned.
-pub const MYSQL_UNSIGNED_FLAG: u8 = 0x80;
 
 /// One remembered two-byte parameter type from `COM_STMT_EXECUTE`.
 ///
@@ -91,7 +72,7 @@ impl PreparedParameterType {
 
     const fn wire_flags(self) -> u8 {
         if self.is_unsigned {
-            MYSQL_UNSIGNED_FLAG
+            PARAM_UNSIGNED_FLAG
         } else {
             0
         }
@@ -185,7 +166,7 @@ impl std::fmt::Display for PreparedStatementError {
             Self::UnsupportedCursorFlag(flag) => write!(
                 formatter,
                 "unsupported flag: {}",
-                if flag & CURSOR_TYPE_FOR_UPDATE != 0 { "CursorTypeForUpdate" } else { "CursorTypeScrollable" }
+                if flag & CursorTypeForUpdate != 0 { "CursorTypeForUpdate" } else { "CursorTypeScrollable" }
             ),
             Self::BinaryParameter(error) => error.fmt(formatter),
             Self::TrailingBytes { bytes } => {
@@ -214,7 +195,7 @@ impl From<&PreparedStatementError> for tidb_terror::MysqlError {
                 Self::from(raised.to_sql_error()).with_identity(Some(raised.identity()))
             }
             PreparedStatementError::UnsupportedCursorFlag(flag) => {
-                let format = if flag & CURSOR_TYPE_FOR_UPDATE != 0 {
+                let format = if flag & CursorTypeForUpdate != 0 {
                     "unsupported flag: CursorTypeForUpdate"
                 } else {
                     "unsupported flag: CursorTypeScrollable"
@@ -359,7 +340,7 @@ pub fn split_prepared_statement_execute<'a>(
         return Err(PreparedStatementError::ZeroStatementId);
     }
     let cursor_flags = cursor.read_u8("cursor flags")?;
-    if cursor_flags & (CURSOR_TYPE_FOR_UPDATE | CURSOR_TYPE_SCROLLABLE) != 0 {
+    if cursor_flags & (CursorTypeForUpdate | CursorTypeScrollable) != 0 {
         return Err(PreparedStatementError::UnsupportedCursorFlag(cursor_flags));
     }
     let _iteration_count = cursor.read_u32("iteration count")?;
@@ -383,7 +364,7 @@ pub fn split_prepared_statement_execute<'a>(
         let encoded = cursor.read_exact(parameter_count * 2, "parameter type vector").map_err(malformed)?;
         let types: Vec<_> = encoded
             .chunks_exact(2)
-            .map(|bytes| PreparedParameterType::new(bytes[0], bytes[1] & MYSQL_UNSIGNED_FLAG != 0))
+            .map(|bytes| PreparedParameterType::new(bytes[0], bytes[1] & PARAM_UNSIGNED_FLAG != 0))
             .collect();
         (PreparedParameterTypes::New(types.clone()), types)
     } else {
@@ -429,7 +410,7 @@ pub fn decode_prepared_statement_execute_with_bound_params(
 fn prepared_value_from_binary_param(
     parameter: tidb_param::BinaryParam<Cow<'_, [u8]>>,
 ) -> Result<PreparedValue, PreparedStatementError> {
-    if parameter.tp == crate::binary_params::TYPE_NULL {
+    if parameter.tp == tidb_mysql::types::TypeNull {
         return Ok(PreparedValue::Null);
     }
     if parameter.is_null {
@@ -439,7 +420,7 @@ fn prepared_value_from_binary_param(
         return Ok(
             if matches!(
                 parameter.tp,
-                TYPE_BLOB | TYPE_TINY_BLOB | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB
+                TypeBlob | TypeTinyBlob | TypeMediumBlob | TypeLongBlob
             ) {
                 PreparedValue::Bytes(Vec::new())
             } else {
@@ -448,52 +429,52 @@ fn prepared_value_from_binary_param(
         );
     }
     let value = match parameter.tp {
-        TYPE_TINY if parameter.is_unsigned => {
+        TypeTiny if parameter.is_unsigned => {
             PreparedValue::UnsignedLongLong(u64::from(parameter.val[0]))
         }
-        TYPE_TINY => PreparedValue::SignedLongLong(i64::from(parameter.val[0] as i8)),
-        TYPE_SHORT | TYPE_YEAR if parameter.is_unsigned => {
+        TypeTiny => PreparedValue::SignedLongLong(i64::from(parameter.val[0] as i8)),
+        TypeShort | TypeYear if parameter.is_unsigned => {
             PreparedValue::UnsignedLongLong(u64::from(u16::from_le_bytes(
                 parameter.val[..2].try_into().expect("short width"),
             )))
         }
-        TYPE_SHORT | TYPE_YEAR => PreparedValue::SignedLongLong(i64::from(i16::from_le_bytes(
+        TypeShort | TypeYear => PreparedValue::SignedLongLong(i64::from(i16::from_le_bytes(
             parameter.val[..2].try_into().expect("short width"),
         ))),
-        TYPE_INT24 | TYPE_LONG if parameter.is_unsigned => {
+        TypeInt24 | TypeLong if parameter.is_unsigned => {
             PreparedValue::UnsignedLongLong(u64::from(u32::from_le_bytes(
                 parameter.val[..4].try_into().expect("long width"),
             )))
         }
-        TYPE_INT24 | TYPE_LONG => PreparedValue::SignedLongLong(i64::from(i32::from_le_bytes(
+        TypeInt24 | TypeLong => PreparedValue::SignedLongLong(i64::from(i32::from_le_bytes(
             parameter.val[..4].try_into().expect("long width"),
         ))),
-        TYPE_LONGLONG if parameter.is_unsigned => PreparedValue::UnsignedLongLong(
+        TypeLonglong if parameter.is_unsigned => PreparedValue::UnsignedLongLong(
             u64::from_le_bytes(parameter.val[..8].try_into().expect("longlong width")),
         ),
-        TYPE_LONGLONG => PreparedValue::SignedLongLong(i64::from_le_bytes(
+        TypeLonglong => PreparedValue::SignedLongLong(i64::from_le_bytes(
             parameter.val[..8].try_into().expect("longlong width"),
         )),
-        TYPE_FLOAT => PreparedValue::Float(f32::from_bits(u32::from_le_bytes(
+        TypeFloat => PreparedValue::Float(f32::from_bits(u32::from_le_bytes(
             parameter.val[..4].try_into().expect("float width"),
         ))),
-        TYPE_DOUBLE => PreparedValue::Double(f64::from_bits(u64::from_le_bytes(
+        TypeDouble => PreparedValue::Double(f64::from_bits(u64::from_le_bytes(
             parameter.val[..8].try_into().expect("double width"),
         ))),
-        TYPE_DATE => PreparedValue::Date(render_binary_datetime(&parameter.val)?),
-        TYPE_DATETIME | TYPE_TIMESTAMP => {
+        TypeDate => PreparedValue::Date(render_binary_datetime(&parameter.val)?),
+        TypeDatetime | TypeTimestamp => {
             PreparedValue::Datetime(render_binary_datetime(&parameter.val)?)
         }
-        TYPE_DURATION => PreparedValue::Duration {
+        TypeDuration => PreparedValue::Duration {
             text: render_binary_duration(&parameter.val)?,
             fsp: if parameter.val.len() == 12 { 6 } else { 0 },
         },
-        TYPE_NEW_DECIMAL => PreparedValue::Decimal(parameter.val.into_owned()),
-        TYPE_BLOB | TYPE_TINY_BLOB | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB => {
+        TypeNewDecimal => PreparedValue::Decimal(parameter.val.into_owned()),
+        TypeBlob | TypeTinyBlob | TypeMediumBlob | TypeLongBlob => {
             PreparedValue::Bytes(parameter.val.into_owned())
         }
-        TYPE_UNSPECIFIED | TYPE_VARCHAR | TYPE_VAR_STRING | TYPE_STRING | TYPE_ENUM | TYPE_SET
-        | TYPE_GEOMETRY | TYPE_BIT => PreparedValue::String(parameter.val.into_owned()),
+        TypeUnspecified | TypeVarchar | TypeVarString | TypeString | TypeEnum | TypeSet
+        | TypeGeometry | TypeBit => PreparedValue::String(parameter.val.into_owned()),
         type_code => {
             return Err(crate::binary_params::BinaryParamError::UnknownFieldType { type_code }.into());
         }
@@ -501,12 +482,6 @@ fn prepared_value_from_binary_param(
     Ok(value)
 }
 
-/// `CURSOR_TYPE_READ_ONLY`: the one cursor kind Go supports.
-pub const CURSOR_TYPE_READ_ONLY: u8 = 0x01;
-/// `CURSOR_TYPE_FOR_UPDATE`, which Go refuses.
-const CURSOR_TYPE_FOR_UPDATE: u8 = 0x02;
-/// `CURSOR_TYPE_SCROLLABLE`, which Go refuses.
-const CURSOR_TYPE_SCROLLABLE: u8 = 0x04;
 
 /// Maximum row count accepted from one `COM_STMT_FETCH` request.
 ///

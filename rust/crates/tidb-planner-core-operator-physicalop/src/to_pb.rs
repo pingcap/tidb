@@ -763,23 +763,18 @@ impl PhysicalHashJoin {
     fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         use tidb_planner_core_base::LogicalJoinType;
 
-        // Go `GetNAJoinKeys`: the columns of each null-aware condition.
-        let na_join_keys = |side: usize| -> Vec<Expression> {
-            self.na_equal_conditions.iter().map(|condition| condition.get_args()[side].clone()).collect()
-        };
         if !self.left_join_keys.is_empty() && !self.na_equal_conditions.is_empty() {
             return Err(PlanError::internal("join key and na join key can not both exist"));
         }
 
         let is_null_aware_semi_join = !self.na_equal_conditions.is_empty();
         let (left_keys, right_keys) = if is_null_aware_semi_join {
-            (na_join_keys(0), na_join_keys(1))
+            tidb_planner_core_operator_logicalop::join::get_na_join_keys(&self.na_equal_conditions)
         } else {
-            (
-                self.left_join_keys.iter().cloned().map(Expression::Column).collect::<Vec<_>>(),
-                self.right_join_keys.iter().cloned().map(Expression::Column).collect::<Vec<_>>(),
-            )
+            (self.left_join_keys.clone(), self.right_join_keys.clone())
         };
+        let column_exprs = |keys: Vec<tidb_expr::column::Column>| keys.into_iter().map(Expression::Column).collect::<Vec<_>>();
+        let (left_keys, right_keys) = (column_exprs(left_keys), column_exprs(right_keys));
 
         let children = plan.children();
         let [left_child, right_child] = children else {

@@ -471,7 +471,7 @@ fn a_create_tables_diff_adds_every_affected_table() {
 }
 
 #[test]
-#[should_panic(expected = "nil affected option in create-tables schema diff")]
+#[should_panic(expected = "nil affected option in schema diff")]
 fn a_create_tables_diff_panics_on_a_nil_affected_option() {
     let (mut snapshot, catalog) = started_cluster();
     snapshot.commit_diff(
@@ -1116,6 +1116,23 @@ fn a_failed_diff_load_falls_back_to_a_full_load() {
     }
     diffs_reload(reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs"), "exchange partition");
     assert_eq!(*loaded.lock().unwrap(), [101]);
+}
+
+/// Go `LoadWithTS`: a diff that cannot be read ends the diff load, not the
+/// reload: the schema is read whole.
+#[test]
+fn an_unreadable_diff_takes_the_full_load() {
+    let (mut snapshot, catalog) = started_cluster();
+    snapshot.put(key::table_kv_key(3, 90), go_table(90, "More", "more"));
+    snapshot.commit_diff(101, "not a schema diff");
+    snapshot.commit_diff(102, &diff_json(102, ActionType::ACTION_CREATE_TABLE, 3, 90));
+    let reloaded = reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs");
+    let ReloadedCatalog::Full { catalog: full, reason } = reloaded else {
+        panic!("expected a full reload, got {reloaded:?}");
+    };
+    assert!(matches!(reason, FullReloadReason::DiffLoadFailed { .. }), "{reason}");
+    assert_eq!(full.schema_meta_version(), 102);
+    assert!(full.table_info_by_name("campaign", "more").is_some());
 }
 
 /// Go `applyRefreshMeta`: the store decides. A table gone from the store is

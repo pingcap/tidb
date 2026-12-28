@@ -19,6 +19,7 @@
 //! SEED: the common plans grow here as the statements that build them move
 //! onto the planner.
 
+use crate::show_schema::{self, PlanSchema};
 use tidb_datatype::FieldName;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
@@ -330,6 +331,63 @@ pub enum Plan {
     ExplainFor(Box<tidb_ast::ExplainForStmt>),
     /// Go `Trace` (`buildTrace`).
     Trace(Box<tidb_ast::TraceStmt>),
+}
+
+impl Plan {
+    /// Go `base.Plan`'s `Schema()` with `OutputNames()`: what the statement
+    /// answers, or `None` for one that answers no rows (`isNoResultPlan`).
+    /// `Explain`, `ExplainFor` and `CheckIndexRange` hold only their
+    /// statement here; their schema is their builder's.
+    #[must_use]
+    pub fn output(&self) -> Option<PlanSchema> {
+        use tidb_ast::{AdminShowDdlJobQueriesStmt, AdminStmt, RecommendIndexStmt, TrafficStmt};
+        let owned = |schema: &Schema, names: &[FieldName]| (!schema.columns.is_empty()).then(|| (schema.clone(), names.to_vec()));
+        match self {
+            Self::Logical(plan) => plan.schema().and_then(|schema| owned(schema, plan.output_names())),
+            Self::Physical(plan) => plan.schema().and_then(|schema| owned(schema, plan.output_names())),
+            Self::ImportInto(plan) => owned(&plan.schema, &plan.names),
+            Self::DryRunRefreshMaterializedView(plan) => owned(&plan.schema, &plan.names),
+            Self::ProfileRefreshMaterializedView(plan) => owned(&plan.schema, &plan.names),
+            Self::ShowNextRowID(plan) => owned(&plan.schema, &plan.names),
+            Self::CompareMaterializedView(compare) if compare.output_table.is_none() => {
+                Some(show_schema::build_compare_materialized_view_schema())
+            }
+            Self::RecoverIndex(_) => Some(show_schema::build_recover_index_fields()),
+            Self::CleanupIndex(_) => Some(show_schema::build_cleanup_index_fields()),
+            Self::ChecksumTable(_) => Some(show_schema::build_checksum_table_schema()),
+            Self::ShowDdl => Some(show_schema::build_show_ddl_fields()),
+            Self::ShowDdlJobQueries(show) => Some(match **show {
+                AdminShowDdlJobQueriesStmt::JobIds(_) => show_schema::build_show_ddl_job_queries_fields(),
+                AdminShowDdlJobQueriesStmt::Limit { .. } => show_schema::build_show_ddl_job_queries_with_range_fields(),
+            }),
+            Self::ShowSlow(_) => Some(show_schema::build_show_slow_schema()),
+            Self::DdlJobControl(_) => Some(show_schema::build_command_on_ddl_jobs_fields()),
+            Self::AdminShowBdrRole => Some(show_schema::build_admin_show_bdr_role_fields()),
+            Self::Traffic(traffic) if matches!(**traffic, TrafficStmt::ShowJobs) => {
+                Some(show_schema::build_show_traffic_jobs_schema())
+            }
+            Self::PlanReplayer(_) => Some(show_schema::plan_replayer_schema()),
+            Self::DistributeTable(_) => Some(show_schema::build_distribute_table_schema()),
+            Self::SplitRegion(_) => Some(show_schema::build_split_regions_schema()),
+            Self::RecommendIndex(recommend) => match **recommend {
+                RecommendIndexStmt::Run { .. } => Some(show_schema::recommend_index_run_schema()),
+                RecommendIndexStmt::ShowOption => Some(show_schema::recommend_index_show_schema()),
+                _ => None,
+            },
+            Self::Trace(trace) => show_schema::build_trace(trace).ok(),
+            Self::Simple(simple) => match &simple.statement {
+                tidb_ast::Stmt::Admin(admin) => match &**admin {
+                    AdminStmt::Brie(brie) => Some(show_schema::build_brie_schema(brie.kind))
+                        .filter(|(schema, _)| !schema.columns.is_empty()),
+                    AdminStmt::CalibrateResource(_) => Some(show_schema::build_calibrate_resource_schema()),
+                    AdminStmt::AddQueryWatch(_) => Some(show_schema::build_add_query_watch_schema()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 /// Go master `MViewDeltaMerge`: FAST refresh's merge of the log window into

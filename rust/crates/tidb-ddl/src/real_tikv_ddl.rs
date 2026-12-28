@@ -41,7 +41,7 @@ use tidb_store_driver_txn::transaction::StoreClient;
 use tidb_store_driver_txn::transaction::TikvStorage;
 
 use tidb_infoschema::cluster_catalog::{load_info_schema, MetaSnapshot};
-use crate::cluster_ddl::{plan_persisted_ddl_job_step, ExchangePartitionValidation, MdlInfoUpdate, PersistedDdlJobPlan};
+use crate::cluster_ddl::{transit_one_job_step, ExchangePartitionValidation, MdlInfoUpdate, PersistedDdlJobPlan};
 use tidb_ddl_build::plan_error::DdlPlanError;
 
 use tidb_store_driver_txn::cluster_table_storage::{LockKeysOutcome, SessionTransaction};
@@ -168,6 +168,33 @@ impl ClusterDdlError {
     /// A reorganization step's plain `errors.New` / `errors.Errorf`.
     pub(crate) fn backfill_message(message: impl Into<String>) -> Self {
         Self::Backfill(DdlPlanError::Encode(message.into()))
+    }
+}
+
+impl tidb_kv::NewTxnError for ClusterDdlError {
+    /// Go `kv.IsTxnRetryableError`.
+    fn is_retryable(&self) -> bool {
+        match self {
+            Self::ConcurrentSchemaChange { .. } => true,
+            Self::Commit(error) | Self::IndexBackfill(error) => is_txn_retryable_identity(error.identity),
+            Self::Plan(error) | Self::Backfill(error) => is_txn_retryable_job_error(error),
+            Self::Transaction(error) => is_txn_retryable_job_error(&DdlPlanError::from_cause(error.as_ref())),
+            Self::NotCommitted(_) | Self::Undetermined(_) | Self::SchemaSync(_) => false,
+        }
+    }
+
+    fn txn_retryable() -> Self {
+        classify_session_ddl_commit_error(0, MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE))
+    }
+
+    fn new_error(message: &str) -> Self {
+        Self::backfill_message(message)
+    }
+}
+
+impl From<tidb_gocontext::CtxError> for ClusterDdlError {
+    fn from(error: tidb_gocontext::CtxError) -> Self {
+        Self::backfill_message(error.to_string())
     }
 }
 
@@ -1816,11 +1843,10 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
                 .map_err(|error| ClusterDdlError::backfill_storage(error))?,
         )
         .with_auto_ids_opt(schema_state.worker.auto_ids.as_ref());
-        match plan_persisted_ddl_job_step(
+        match transit_one_job_step(
             &mut snapshot,
-            phase.ddl_job_id,
             start_ts,
-            schema_state,
+            &schema_state,
             &|| refresh_ddl_error_count_limit(&*sess_pool, phase.ddl_job_id),
         ) {
             Ok(PersistedDdlJobPlan::Paused) => {

@@ -82,7 +82,7 @@ pub(crate) fn serve(
         // Getters do not uniformly hide secrets: fully mask a non-empty
         // sensitive value, keeping an empty one as unset.
         let value = if sys_var.is_sensitive() && !value.is_empty() {
-            tidb_vardef::MASK_PWD.to_owned()
+            tidb_vardef::sysvar::MASK_PWD.to_owned()
         } else {
             value
         };

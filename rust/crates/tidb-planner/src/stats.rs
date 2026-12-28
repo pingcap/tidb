@@ -156,187 +156,151 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
         &self,
         op: &mut DataSource,
         self_schema: &Schema,
-        source_had_stats: bool,
         env: &DeriveStatsEnv<'_>,
     ) -> Result<(StatsInfo, bool), PlanError> {
-        let mut result = match op.table_stats.clone() {
-            // Go `initStats` (`core/stats.go`) always attaches at least
-            // the pseudo table before DeriveStats runs; a source with no
-            // `table_stats` means the builder skipped that step.
-            None => Err(PlanError::internal(
+        // Go `initStats` (`core/stats.go`) always attaches at least the
+        // pseudo table before DeriveStats runs; a source with no
+        // `table_stats` means the builder skipped that step.
+        let Some(table_stats) = op.table_stats.clone() else {
+            return Err(PlanError::internal(
                 "recursive_derive_stats: DataSource.table_stats is absent; \
                      Go's initStats attaches at least the pseudo table first",
-            )),
-            Some(table_stats) => {
-                if let Some(stats) = op.base.base.stats_info().cloned() {
-                    // Statistics the executor installed before this first
-                    // derivation stand in for Go's `deriveStatsByFilter`,
-                    // but Go's first `DeriveStats` also fixes each index
-                    // path's `IsSingleScan` here -- at join reorder for a
-                    // join, after the final column pruning otherwise.
-                    let missing = op
-                        .all_possible_access_paths
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, path)| path.is_single_scan.is_none())
-                        .map(|(position, _)| (position, is_single_scan(op, position, env.opt_prefix_index_single_scan)))
-                        .collect::<Vec<_>>();
-                    for (position, single_scan) in missing {
-                        op.all_possible_access_paths[position].is_single_scan = Some(single_scan);
-                    }
-                    Ok((stats, op.all_conds.is_empty()))
-                } else {
-                    // Go preprocesses pushed predicates before deriving
-                    // ranges and selectivity, retaining casts in projections.
-                    tidb_expr::expr_util::eliminate_no_precision_loss_casts(&mut op.pushed_down_conds, env.builder);
-                    // Go `deriveStats4DataSource`: `ds.stats =
-                    // deriveStatsByFilter(ds, ds.PushedDownConds, nil)`.
-                    let evaluate = tidb_ranger::points::StatementRangerEvaluator(env.eval_context);
-                    let derivation = crate::access_path::AccessPathDerivationContext {
-                        opt_prefix_index_single_scan: env.opt_prefix_index_single_scan,
-                        expr_pushdown_blacklist: env.expr_pushdown_blacklist,
-                        selectivity_factor: env.selectivity_factor,
-                        estimator_options: env.estimator_options.clone(),
-                        range_max_size: env.range_max_size,
-                        range_fallback_handler: env.range_fallback_handler,
-                        expression_evaluator: &evaluate,
-                        plan_cache_marker: env.plan_cache_marker(),
-                        used_stats_recorder: env
-                            .rule_context
-                            .and_then(|context| context.used_stats_recorder),
-                        push_down_warning_sink: env
-                            .rule_context
-                            .and_then(|context| context.derive_stats_sink)
-                            .map(|sink| sink as _),
-                    };
-                    // Go `deriveStats4DataSource`: `fillIndexPath` for every
-                    // index path before `deriveStatsByFilter`.
-                    crate::access_path::ordinary::fill_index_paths(op, &derivation)?;
-                    let filled_paths = op.derive_stats_filled_paths();
-                    // Go `deriveStatsByFilter`'s `Selectivity` reports the
-                    // columns and indexes it reads to the statement's
-                    // used-stats ledger.
-                    let record_used_item = |item_id, is_index| {
-                        op.record_used_item(derivation.used_stats_recorder, item_id, is_index);
-                    };
-                    // Go master `mview.SplitMLogCommitTSFilterSelectivity`:
-                    // a FAST refresh's mlog commit-ts filters are estimated
-                    // over the retained log window, not by `Selectivity`.
-                    let mlog_split = {
-                        let table_info = op.table_info.as_ref().map(|info| info.read());
-                        crate::mview::split_mlog_commit_ts_filter_selectivity(
-                            env.eval_context,
-                            table_info.as_deref(),
-                            self_schema,
-                            &op.pushed_down_conds,
-                        )
-                    };
-                    let (selectivity_conds, mlog_commit_ts_selectivity) = match mlog_split {
-                        Some((conds, selectivity)) => (std::borrow::Cow::Owned(conds), selectivity),
-                        None => (std::borrow::Cow::Borrowed(op.pushed_down_conds.as_slice()), 1.0),
-                    };
-                    let selectivity = analyzed_filter_selectivity_in(
-                        table_stats.hist_coll().map(std::convert::AsRef::as_ref),
-                        &selectivity_conds,
-                        &derivation,
-                        Some(&filled_paths),
-                        Some(&record_used_item),
-                    )
-                    // Go's table statistics always carry a collection.
-                    .unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR)
-                        * mlog_commit_ts_selectivity;
-                    let stats = table_stats.scale(selectivity, env.scale_ndv_skew_ratio);
-                    // Go derivePathStatsAndTryHeuristics fixes IsSingleScan
-                    // with the first stats profile. Join reorder can derive
-                    // this before the final column-pruning pass.
-                    for position in 0..op.all_possible_access_paths.len() {
-                        op.all_possible_access_paths[position].is_single_scan =
-                            Some(is_single_scan(op, position, env.opt_prefix_index_single_scan));
-                    }
-                    op.base.base.set_stats(Some(stats.clone()));
-                    Ok((stats, op.all_conds.is_empty()))
-                }
-            }
+            ));
         };
-        if result.is_ok() && (!source_had_stats || op.possible_access_paths.is_none()) {
-            let evaluate = tidb_ranger::points::StatementRangerEvaluator(env.eval_context);
-            let derivation = crate::access_path::AccessPathDerivationContext {
-                opt_prefix_index_single_scan: env.opt_prefix_index_single_scan,
-                expr_pushdown_blacklist: env.expr_pushdown_blacklist,
-                selectivity_factor: env.selectivity_factor,
-                estimator_options: env.estimator_options.clone(),
-                range_max_size: env.range_max_size,
-                range_fallback_handler: env.range_fallback_handler,
-                expression_evaluator: &evaluate,
-                plan_cache_marker: env.plan_cache_marker(),
-                used_stats_recorder: env
-                    .rule_context
-                    .and_then(|context| context.used_stats_recorder),
-                push_down_warning_sink: env
-                    .rule_context
-                    .and_then(|context| context.derive_stats_sink)
-                    .map(|sink| sink as _),
-            };
-            // Statistics the executor installed stood in for
-            // `deriveStatsByFilter`, so its `fillIndexPath` loop runs here.
-            if source_had_stats {
-                crate::access_path::ordinary::fill_index_paths(op, &derivation)?;
-            }
-            // Go `derivePathStatsAndTryHeuristics`: the heuristic-pruned
-            // paths become `ds.PossibleAccessPaths`.
-            let derived = derive_path_stats_and_try_heuristics(op, &derivation, env).and_then(|()| {
-                // Go `generateIndexMergePath` over the pruned paths.
-                crate::access_path::generate_index_merge_path(
-                    op,
-                    &derivation,
-                    env.index_merge_enabled,
-                    env.rule_context
-                        .is_some_and(|context| context.no_index_merge_hint),
-                    // Go fix control 52869, true when unset.
-                    env.rule_context
-                        .is_none_or(|context| context.index_merge_skip_range_scan_check),
-                )
-                .and_then(|merged| crate::access_path::clean_access_path_for_fts(op).map(|()| merged))
-            });
-            match derived {
-                Ok((index_merge_max_count, warning)) => {
-                    if let Some(warning) = warning {
-                        env.eval_context.append_warning(1105, &warning);
-                    }
-                    // Go `generateIndexMergePath`: merges built from
-                    // AllConds may see more filters than the stats
-                    // derived from PushedDownConds, so the largest
-                    // merge row count caps the DataSource's rows.
-                    if let (Some(max_rows), Ok((stats, _)), Some(table_stats)) = (
-                        index_merge_max_count,
-                        result.as_mut(),
-                        op.table_stats.as_ref(),
-                    ) {
-                        if stats.row_count() > max_rows {
-                            let scaled =
-                                table_stats.scale_by_expect_cnt(max_rows, env.scale_ndv_skew_ratio);
-                            op.base.base.set_stats_shared(Some(scaled.clone()));
-                            *stats = scaled.into_inner();
-                        }
-                    }
-                    let (min_selectivity, index_force) = get_general_attributes_from_paths(
-                        op.possible_paths().into_iter().flatten(),
-                        op.table_stats.as_deref().map_or(0.0, StatsInfo::row_count),
-                    );
-                    op.access_path_min_selectivity = min_selectivity;
-                    if index_force {
-                        if let Some(sink) =
-                            env.rule_context.and_then(|context| context.derive_stats_sink)
-                        {
-                            sink.set_index_force();
-                        }
-                    }
+        let no_conds = op.all_conds.is_empty();
+        let installed = op.base.base.stats_info().cloned();
+        if installed.is_some() {
+            // Statistics the executor installed before this first derivation
+            // stand in for Go's `deriveStatsByFilter`, but Go's first
+            // `DeriveStats` also fixes each index path's `IsSingleScan` here
+            // -- at join reorder for a join, after the final column pruning
+            // otherwise.
+            for position in 0..op.all_possible_access_paths.len() {
+                if op.all_possible_access_paths[position].is_single_scan.is_none() {
+                    fix_single_scan(op, position, env);
                 }
-                Err(error) => result = Err(error),
             }
         }
-        result
+        let installed = match installed {
+            Some(stats) if op.possible_access_paths.is_some() => return Ok((stats, no_conds)),
+            installed => installed,
+        };
+        let rule_context = env.rule_context;
+        let evaluate = tidb_ranger::points::StatementRangerEvaluator(env.eval_context);
+        let derivation = crate::access_path::AccessPathDerivationContext {
+            opt_prefix_index_single_scan: env.opt_prefix_index_single_scan,
+            expr_pushdown_blacklist: env.expr_pushdown_blacklist,
+            selectivity_factor: env.selectivity_factor,
+            estimator_options: env.estimator_options.clone(),
+            range_max_size: env.range_max_size,
+            range_fallback_handler: env.range_fallback_handler,
+            expression_evaluator: &evaluate,
+            plan_cache_marker: env.plan_cache_marker(),
+            used_stats_recorder: rule_context.and_then(|context| context.used_stats_recorder),
+            push_down_warning_sink: rule_context.and_then(|context| context.derive_stats_sink).map(|sink| sink as _),
+        };
+        if installed.is_none() {
+            // Go preprocesses pushed predicates before deriving ranges and
+            // selectivity, retaining casts in projections.
+            tidb_expr::expr_util::eliminate_no_precision_loss_casts(&mut op.pushed_down_conds, env.builder);
+            if let Some(recorder) = derivation.used_stats_recorder {
+                recorder.record_used_info(op.physical_table_id, op.statistic_table.as_deref());
+            }
+        }
+        crate::access_path::ordinary::fill_index_paths(op, &derivation)?;
+        let mut stats = match installed {
+            Some(stats) => stats,
+            None => derive_stats_by_filter(op, &table_stats, self_schema, &derivation, env),
+        };
+        // The heuristic-pruned paths become `ds.PossibleAccessPaths`.
+        derive_path_stats_and_try_heuristics(op, &derivation, env)?;
+        let (index_merge_max_count, warning) = crate::access_path::generate_index_merge_path(
+            op,
+            &derivation,
+            env.index_merge_enabled,
+            rule_context.is_some_and(|context| context.no_index_merge_hint),
+            // Go fix control 52869, true when unset.
+            rule_context.is_none_or(|context| context.index_merge_skip_range_scan_check),
+        )?;
+        crate::access_path::clean_access_path_for_fts(op)?;
+        if let Some(warning) = warning {
+            env.eval_context.append_warning(1105, &warning);
+        }
+        // Go `generateIndexMergePath`: merges built from AllConds may see
+        // more filters than the stats derived from PushedDownConds, so the
+        // largest merge row count caps the DataSource's rows.
+        if let Some(max_rows) = index_merge_max_count.filter(|&max_rows| stats.row_count() > max_rows) {
+            let scaled = table_stats.scale_by_expect_cnt(max_rows, env.scale_ndv_skew_ratio);
+            op.base.base.set_stats_shared(Some(scaled.clone()));
+            stats = scaled.into_inner();
+        }
+        let (min_selectivity, index_force) =
+            get_general_attributes_from_paths(op.possible_paths().into_iter().flatten(), table_stats.row_count());
+        op.access_path_min_selectivity = min_selectivity;
+        if index_force {
+            if let Some(sink) = rule_context.and_then(|context| context.derive_stats_sink) {
+                sink.set_index_force();
+            }
+        }
+        Ok((stats, no_conds))
     }
+}
+
+/// Go `derivePathStatsAndTryHeuristics` fixes `IsSingleScan` with the first
+/// stats profile; join reorder can derive this before the final column-pruning
+/// pass.
+fn fix_single_scan(op: &mut DataSource, position: usize, env: &DeriveStatsEnv<'_>) {
+    op.all_possible_access_paths[position].is_single_scan =
+        Some(is_single_scan(op, position, env.opt_prefix_index_single_scan));
+}
+
+/// Go `deriveStatsByFilter(ds, conds, filledPaths)`, set as the source's
+/// statistics.
+fn derive_stats_by_filter(
+    op: &mut DataSource,
+    table_stats: &StatsInfo,
+    self_schema: &Schema,
+    derivation: &crate::access_path::AccessPathDerivationContext<'_>,
+    env: &DeriveStatsEnv<'_>,
+) -> StatsInfo {
+    let filled_paths = op.derive_stats_filled_paths();
+    // `Selectivity` reports the columns and indexes it reads to the
+    // statement's used-stats ledger.
+    let record_used_item = |item_id, is_index| {
+        op.record_used_item(derivation.used_stats_recorder, item_id, is_index);
+    };
+    // Go master `mview.SplitMLogCommitTSFilterSelectivity`: a FAST refresh's
+    // mlog commit-ts filters are estimated over the retained log window, not
+    // by `Selectivity`.
+    let mlog_split = {
+        let table_info = op.table_info.as_ref().map(|info| info.read());
+        crate::mview::split_mlog_commit_ts_filter_selectivity(
+            env.eval_context,
+            table_info.as_deref(),
+            self_schema,
+            &op.pushed_down_conds,
+        )
+    };
+    let (selectivity_conds, mlog_commit_ts_selectivity) = match mlog_split {
+        Some((conds, selectivity)) => (std::borrow::Cow::Owned(conds), selectivity),
+        None => (std::borrow::Cow::Borrowed(op.pushed_down_conds.as_slice()), 1.0),
+    };
+    let selectivity = analyzed_filter_selectivity_in(
+        table_stats.hist_coll().map(std::convert::AsRef::as_ref),
+        &selectivity_conds,
+        derivation,
+        Some(&filled_paths),
+        Some(&record_used_item),
+    )
+    // Go's table statistics always carry a collection.
+    .unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR)
+        * mlog_commit_ts_selectivity;
+    let stats = table_stats.scale(selectivity, env.scale_ndv_skew_ratio);
+    for position in 0..op.all_possible_access_paths.len() {
+        fix_single_scan(op, position, env);
+    }
+    op.base.base.set_stats(Some(stats.clone()));
+    stats
 }
 
 /// Go `getGeneralAttributesFromPaths`: the smallest fraction of

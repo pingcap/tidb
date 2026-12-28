@@ -276,7 +276,7 @@ impl EvalErrorSql for EvalError {
             // (`clauseMsg`), for example `Unknown column 'j' in 'order clause'`.
             EvalError::UnknownColumnInClause(column, clause) => go(
                 &tidb_plannererrors::ERR_UNKNOWN_COLUMN,
-                &[column.go_to_lower().into(), clause.into()],
+                &[column.into(), clause.into()],
             ),
             EvalError::UnsupportedOperandPair(lhs, rhs) => sql_error(
                 1105,

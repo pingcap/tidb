@@ -28,6 +28,7 @@ use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_model::{ActionType, Job};
 use tidb_proto::backup::BackupMeta;
+use tidb_vardef::tidb_vars::PD_ENABLE_FOLLOWER_HANDLE_REGION;
 
 use super::common::Config;
 use crate::checkpoint::manager::{new_snapshot_table_meta_manager, SnapshotMetaManager};
@@ -1412,8 +1413,6 @@ fn has_checkpoint_persisted(ctx: &Context, cfg: &RestoreConfig) -> Result<bool> 
     }
 }
 
-/// Go `vardef.PDEnableFollowerHandleRegion`.
-const PD_ENABLE_FOLLOWER_HANDLE_REGION: &str = "pd_enable_follower_handle_region";
 
 /// Go `RunRestore` for a snapshot restore: the log backup check, the PD
 /// task registration, the restore registry, then [`run_snapshot_restore`];

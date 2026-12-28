@@ -1,0 +1,143 @@
+""	ok []	ok []
+"nosuch"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `nosuch` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `nosuch` into map[string]int"
+"1"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!int `1` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!int `1` into map[string]int"
+"1.5"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!float `1.5` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!float `1.5` into map[string]int"
+"true"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!bool `true` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!bool `true` into map[string]int"
+"~"	ok []	ok []
+"null"	ok []	ok []
+"'q'"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `q` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `q` into map[string]int"
+"[]"	ok []	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"[a,b]"	ok ["a" "b"]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"[a,1,2.5,true,~]"	ok ["a" "1" "2.5" "true" ""]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"[a"	"yaml: line 1: did not find expected ',' or ']'"	"yaml: line 1: did not find expected ',' or ']'"
+"[a,b"	"yaml: line 1: did not find expected ',' or ']'"	"yaml: line 1: did not find expected ',' or ']'"
+"{a"	"yaml: line 1: did not find expected ',' or '}'"	"yaml: line 1: did not find expected ',' or '}'"
+"{a: 1"	"yaml: line 1: did not find expected ',' or '}'"	"yaml: line 1: did not find expected ',' or '}'"
+"{a: 1, b"	"yaml: line 1: did not find expected ',' or '}'"	"yaml: line 1: did not find expected ',' or '}'"
+"[a]]"	ok ["a"]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"]"	"yaml: did not find expected node content"	"yaml: did not find expected node content"
+"}"	"yaml: did not find expected node content"	"yaml: did not find expected node content"
+",a"	"yaml: did not find expected node content"	"yaml: did not find expected node content"
+"a]"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a]` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a]` into map[string]int"
+"[[a],b]"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"[{a: 1}]"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"{a: 1}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":1]
+"{a: 1, a: 2}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: key \"a\" already set in map"
+"{a: 1, 'a': 2, b: x}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: key \"a\" already set in map\n  line 1: cannot unmarshal !!str `x` into int"
+"{a: x}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `x` into int"
+"{a: '1'}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `1` into int"
+"{a: 1.5}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":1]
+"{a: 1.0}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":1]
+"{a: 0x10}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":16]
+"{a: 010}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":8]
+"{a: 0b11}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":3]
+"{a: 1_000}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":1000]
+"{a: +3}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":3]
+"{a: -3}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":-3]
+"{a: true}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!bool `true` into int"
+"{a: 9223372036854775808}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!int `9223372...` into int"
+"{a: 1e3}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":1000]
+"{a: [1]}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into int"
+"{a: {b: 1}}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into int"
+"{[a]: 1}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into string"
+"{{a: 1}: 1}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into string"
+"{+zone=sh:1}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["+zone=sh:1":0]
+"{\"+zone=sh\":1}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["+zone=sh":1]
+"{'a':1}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":1]
+"{a: }"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":0]
+"{a}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":0]
+"{a, b}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":0 "b":0]
+"- a\n- b"	ok ["a" "b"]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"- a\nb"	"yaml: line 3: could not find expected ':'"	"yaml: line 3: could not find expected ':'"
+"a: 1\nb: 2"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":1 "b":2]
+"a: 1\nb"	"yaml: line 3: could not find expected ':'"	"yaml: line 3: could not find expected ':'"
+"a: x\nb: y"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `x` into int\n  line 2: cannot unmarshal !!bool `y` into int"
+"a: 1\n b: 2"	"yaml: line 2: mapping values are not allowed in this context"	"yaml: line 2: mapping values are not allowed in this context"
+"  - a\n - b"	ok ["a"]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"\"abc"	"yaml: found unexpected end of stream"	"yaml: found unexpected end of stream"
+"'abc"	"yaml: found unexpected end of stream"	"yaml: found unexpected end of stream"
+"[\"a]"	"yaml: found unexpected end of stream"	"yaml: found unexpected end of stream"
+"{\"a: 1}"	"yaml: found unexpected end of stream"	"yaml: found unexpected end of stream"
+"@a"	"yaml: found character that cannot start any token"	"yaml: found character that cannot start any token"
+"`a"	"yaml: found character that cannot start any token"	"yaml: found character that cannot start any token"
+"%a"	"yaml: found unknown directive name"	"yaml: found unknown directive name"
+"verylongscalarvalue"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `verylon...` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `verylon...` into map[string]int"
+"{a: verylongscalarvalue}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `verylon...` into int"
+"[a b, c]"	ok ["a b" "c"]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"a: b: c"	"yaml: mapping values are not allowed in this context"	"yaml: mapping values are not allowed in this context"
+"[a: 1]"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"[a: 1, b]"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"{a: 1} b"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":1]
+"[a] b"	ok ["a"]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"\"a\" b"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a` into map[string]int"
+"# c"	ok []	ok []
+"[a, # c\n b]"	ok ["a" "b"]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"[a,\n b"	"yaml: line 2: did not find expected ',' or ']'"	"yaml: line 2: did not find expected ',' or ']'"
+"[a,\n [b],\n {c: 1}]"	"yaml: unmarshal errors:\n  line 2: cannot unmarshal !!seq into string\n  line 3: cannot unmarshal !!map into string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"{a: 1,\n b: x,\n c: y}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 2: cannot unmarshal !!str `x` into int\n  line 3: cannot unmarshal !!bool `y` into int"
+"2020-01-01"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!timestamp `2020-01-01` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!timestamp `2020-01-01` into map[string]int"
+"{a: 2020-01-01}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!timestamp `2020-01-01` into int"
+"{? a : 1}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":1]
+"[?a]"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"[a?b]"	"yaml: did not find expected ',' or ']'"	"yaml: did not find expected ',' or ']'"
+"{a?b: 1}"	"yaml: did not find expected ',' or '}'"	"yaml: did not find expected ',' or '}'"
+"{+region=us-east-1:1, +region=us-east-2:2}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["+region=us-east-1:1":0 "+region=us-east-2:2":0]
+"a:b"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a:b` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a:b` into map[string]int"
+"a :b"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a :b` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a :b` into map[string]int"
+"a : 1"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":1]
+"- - a"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"- a: 1"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"-a"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `-a` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `-a` into map[string]int"
+"--a"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `--a` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `--a` into map[string]int"
+"-"	ok [""]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"[-a]"	ok ["-a"]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"[- a]"	"yaml: did not find expected node content"	"yaml: did not find expected node content"
+"[a,,b]"	"yaml: did not find expected node content"	"yaml: did not find expected node content"
+"[,a]"	"yaml: did not find expected node content"	"yaml: did not find expected node content"
+"{,a: 1}"	"yaml: did not find expected node content"	"yaml: did not find expected node content"
+"{a: 1,,}"	"yaml: did not find expected node content"	"yaml: did not find expected node content"
+"\"\\x\""	"yaml: did not find expected hexdecimal number"	"yaml: did not find expected hexdecimal number"
+"\"\\u00e9\""	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `é` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `é` into map[string]int"
+"\ta"	"yaml: found character that cannot start any token"	"yaml: found character that cannot start any token"
+"[\ta]"	ok ["a"]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"a\n  b"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a b` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a b` into map[string]int"
+"[a\n  b]"	ok ["a b"]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"[a\n]"	ok ["a"]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"{a\n: 1}"	"yaml: line 1: did not find expected ',' or '}'"	"yaml: line 1: did not find expected ',' or '}'"
+"..."	"yaml: did not find expected node content"	"yaml: did not find expected node content"
+"---"	ok []	ok []
+"--- a"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a` into map[string]int"
+"yes"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!bool `yes` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!bool `yes` into map[string]int"
+"[yes, no]"	ok ["yes" "no"]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"{yes: 1}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["yes":1]
+"{1: 2}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["1":2]
+"{1.5: 2, ~: 3}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["":3 "1.5":2]
+"<<: a"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: map merge requires map or sequence of maps as the value"
+"{<<: {a: 1}}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":1]
+".5"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!float `.5` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!float `.5` into map[string]int"
+"{a: .5}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":0]
+"{a: .inf}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!float `.inf` into int"
+"{a: 5.}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":5]
+"{a: 1e400}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `1e400` into int"
+"é"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `é` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `é` into map[string]int"
+"[é]"	ok ["é"]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"{a: 'x'}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `x` into int"
+"'a': 1"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	ok ["a":1]
+"\"a\":1"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a` into map[string]int"
+"+zone=sh"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `+zone=sh` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `+zone=sh` into map[string]int"
+"[+zone=sh, -zone=bj]"	ok ["+zone=sh" "-zone=bj"]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"{\"+zone=sh\": 1, \"-zone=bj\": two}"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `two` into int"
+"constraints"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `constra...` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `constra...` into map[string]int"
+"[ "	"yaml: line 1: did not find expected node content"	"yaml: line 1: did not find expected node content"
+"{ "	"yaml: line 1: did not find expected node content"	"yaml: line 1: did not find expected node content"
+"[a}"	"yaml: did not find expected ',' or ']'"	"yaml: did not find expected ',' or ']'"
+"{a]"	"yaml: did not find expected ',' or '}'"	"yaml: did not find expected ',' or '}'"
+"{a: 1]"	"yaml: did not find expected ',' or '}'"	"yaml: did not find expected ',' or '}'"
+"[a: ]"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!map into string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+":"	"yaml: did not find expected key"	"yaml: did not find expected key"
+": a"	"yaml: did not find expected key"	"yaml: did not find expected key"
+"[:]"	"yaml: did not find expected node content"	"yaml: did not find expected node content"
+"{:}"	"yaml: did not find expected node content"	"yaml: did not find expected node content"
+"[a:]"	ok ["a:"]	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]int"
+"\"a\nb\""	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a b` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a b` into map[string]int"
+"'a''b'"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a'b` into []string"	"yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `a'b` into map[string]int"

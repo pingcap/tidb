@@ -54,7 +54,6 @@ use std::collections::BTreeMap;
 
 use tidb_ast::{CreateViewStmt, Expr, QueryStmt, SelectField, SelectStmt, SetOprTermBody};
 use tidb_datatype::FieldName;
-use tidb_exprctx::Columns;
 use tidb_hack::GoToLower;
 
 use super::aggregation::{
@@ -347,7 +346,7 @@ fn expand_aggregate_columns<N: tidb_ast::Visitable>(
     );
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildDDL`'s `*ast.CreateViewStmt` arm: build the body with
     /// `isCreateView`, `canExpandAST` and `renameView` set, leave the expanded
     /// body in `create.query` for `ddl.BuildViewInfo` to restore, and name the
@@ -366,6 +365,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         view_schema: &str,
         create: &mut CreateViewStmt,
     ) -> Result<LogicalPlan, PlanError> {
+        // Go runs a DDL statement with truncation ignored, so the build of the
+        // body warns of nothing.
+        let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
         if check_for_user_variables(&create.query) {
             return Err(PlanError::from(
                 tidb_dbterror::ERR_VIEW_SELECT_VARIABLE.gen_with_stack_by_args(&[]),

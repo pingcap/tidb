@@ -15,8 +15,8 @@
 //! remaining generic date syntax in `crate::func`.
 
 use crate::cast::to_i64_signed;
-use crate::coerce::coerce_str;
 use crate::{Columns, Datum, EvalError};
+use tidb_datatype::TimestampInterval;
 
 /// The calendar `(year, month, day)` a *component* date-part function
 /// (`YEAR`/`MONTH`/`DAYOFMONTH`/`QUARTER`) reads, which in Go is the whole of
@@ -167,12 +167,6 @@ fn expand_year(value: u32, digits: usize) -> i64 {
     }
 }
 
-/// Go `calcDaynr` for `TIMEDIFF` datetime arithmetic, which permits zero
-/// month/day components under `IgnoreZeroInDate`.
-pub(crate) fn time_diff_daynr(year: i64, month: u32, day: u32) -> i64 {
-    tidb_datatype::calc_daynr(year, i64::from(month), i64::from(day))
-}
-
 /// Go `GetLastDay`: the days in `month` of `year`, `0` for an out-of-range
 /// month so a range check against it always fails.
 fn days_in_month(year: i64, month: u32) -> u32 {
@@ -188,31 +182,9 @@ pub(crate) fn week_core(y: i64, m: u32, d: u32) -> tidb_datatype::CoreTime {
     tidb_datatype::CoreTime::from_date(y as u16, m as u8, d as u8, 0, 0, 0, 0)
 }
 
-/// Days since an arbitrary fixed epoch (1970-01-01) for a Gregorian
-/// calendar date — Howard Hinnant's well-known `days_from_civil` algorithm
-/// (<http://howardhinnant.github.io/date_algorithms.html>), correct for the
-/// proleptic Gregorian calendar. Only used for the RELATIVE difference
-/// `DATEDIFF` computes, so matching MySQL's own internal epoch exactly
-/// doesn't matter — any consistent day-numbering gives the same difference.
-pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (i64::from(m) + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
-/// The inverse of [`days_from_civil`]: the Gregorian calendar date for a day
-/// count `z` since the same 1970-01-01 epoch — Howard Hinnant's
-/// `civil_from_days` algorithm, from the same public source. Used by
-/// [`from_days`] (which converts through [`days_from_civil`]'s own epoch —
-/// see `TO_DAYS`'s `719_528` offset, so the exact epoch choice is internal
-/// and doesn't need to match MySQL's) and, unlike `from_days`, directly on
-/// its OWN public epoch by `crate::time_fn`'s `NOW()`/`CURRENT_TIMESTAMP()`
-/// (a true Unix timestamp's day count IS already `z` in this function's own
-/// terms, since both anchor to 1970-01-01).
+/// The Gregorian calendar date of the day `z` days after 1970-01-01: Howard
+/// Hinnant's `civil_from_days`
+/// (<http://howardhinnant.github.io/date_algorithms.html>).
 pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -254,184 +226,19 @@ pub(crate) fn from_days(vals: &[Datum]) -> Result<Datum, EvalError> {
     Ok(Datum::new_time(ret))
 }
 
-/// `DATEDIFF(date1, date2)`, ported from `builtinDateDiffSig.evalInt` in
-/// `pkg/expression/builtin_time.go`.  Both arguments are parsed as calendar
-/// dates; any time-of-day suffix is deliberately ignored, matching TiDB's
-/// `types.DateDiff` contract.  The value-only boundary returns `NULL` for a
-/// failed temporal conversion and has no warning/SQLMode state.
-pub(crate) fn date_diff(vals: &[Datum]) -> Result<Datum, EvalError> {
-    if vals.len() != 2 {
-        return Err(EvalError::Unsupported("bad function arity"));
-    }
-    let (Some(left), Some(right)) = (coerce_str(&vals[0])?, coerce_str(&vals[1])?) else {
-        return Ok(Datum::Null);
-    };
-    let (Some((ly, lm, ld)), Some((ry, rm, rd))) = (parse_date_ymd(&left), parse_date_ymd(&right))
-    else {
-        return Ok(Datum::Null);
-    };
-    // Go `types.DateDiff`: `calcDaynr(t1) - calcDaynr(t2)`.
-    Ok(Datum::Int(
-        time_diff_daynr(ly, lm, ld) - time_diff_daynr(ry, rm, rd),
-    ))
-}
-
-#[derive(Clone, Copy)]
-struct TimestampDiffDateTime {
-    year: i64,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-    second: u32,
-    microsecond: u32,
-}
-
-/// Parses a strict DATE/DATETIME string for `TIMESTAMPDIFF`.
-fn parse_timestamp_diff_datetime(input: &str) -> Option<TimestampDiffDateTime> {
-    let input = input.trim();
-    let (date, time) = input
-        .split_once(char::is_whitespace)
-        .or_else(|| input.split_once('T'))
-        .map_or((input, "00:00:00"), |(date, time)| (date, time.trim()));
-    let (year, month, day) = parse_date_ymd(date)?;
-    let (hour, minute, second, fraction) = parse_time_with_fraction(time)?;
-    let fsp = fraction.len();
-    let microsecond = fraction.parse::<u32>().ok().unwrap_or(0) * 10u32.pow(6 - fsp as u32);
-    Some(TimestampDiffDateTime {
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        second,
-        microsecond,
-    })
-}
-
-/// `TIMESTAMPDIFF(unit, datetime_expr1, datetime_expr2)`, ported from
-/// `builtinTimestampDiffSig.evalInt` and `types.TimestampDiff`.  The Rust
-/// value boundary accepts scalar DATE/DATETIME strings and returns the exact
-/// integer result; typed temporal conversion, warning state, and SQL-mode
-/// handling remain at the caller boundary.
-pub(crate) fn timestamp_diff(vals: &[Datum]) -> Result<Datum, EvalError> {
-    if vals.len() != 3 {
-        return Err(EvalError::Unsupported("bad function arity"));
-    }
-    let (Some(unit), Some(left), Some(right)) = (
-        coerce_str(&vals[0])?,
-        coerce_str(&vals[1])?,
-        coerce_str(&vals[2])?,
-    ) else {
-        return Ok(Datum::Null);
-    };
-    let Some(left) = parse_timestamp_diff_datetime(&left) else {
-        return Ok(Datum::Null);
-    };
-    let Some(right) = parse_timestamp_diff_datetime(&right) else {
-        return Ok(Datum::Null);
-    };
-
-    // Go `calcTimeTimeDiff` counts days with `calcDaynr`.
-    let left_day = time_diff_daynr(left.year, left.month, left.day);
-    let right_day = time_diff_daynr(right.year, right.month, right.day);
-    let left_clock = i64::from(left.hour) * 3_600_000_000
-        + i64::from(left.minute) * 60_000_000
-        + i64::from(left.second) * 1_000_000
-        + i64::from(left.microsecond);
-    let right_clock = i64::from(right.hour) * 3_600_000_000
-        + i64::from(right.minute) * 60_000_000
-        + i64::from(right.second) * 1_000_000
-        + i64::from(right.microsecond);
-    let delta = (right_day - left_day) * 86_400_000_000 + right_clock - left_clock;
-    let negative = delta < 0;
-    let absolute = delta.unsigned_abs();
-    let seconds = absolute / 1_000_000;
-    let microseconds = absolute % 1_000_000;
-    let sign = if negative { -1 } else { 1 };
-
-    let (begin, end) = if negative {
-        (right, left)
-    } else {
-        (left, right)
-    };
-    let months = if matches!(
-        unit.to_ascii_uppercase().as_str(),
-        "YEAR" | "QUARTER" | "MONTH"
-    ) {
-        let mut years = end.year - begin.year;
-        let date_before =
-            end.month < begin.month || (end.month == begin.month && end.day < begin.day);
-        if date_before {
-            years -= 1;
-        }
-        let mut months = 12 * years;
-        if date_before {
-            months += 12 - (i64::from(begin.month) - i64::from(end.month));
-        } else {
-            months += i64::from(end.month) - i64::from(begin.month);
-        }
-        if end.day < begin.day
-            || (end.day == begin.day
-                && (end.hour * 3_600 + end.minute * 60 + end.second
-                    < begin.hour * 3_600 + begin.minute * 60 + begin.second
-                    || (end.hour * 3_600 + end.minute * 60 + end.second
-                        == begin.hour * 3_600 + begin.minute * 60 + begin.second
-                        && end.microsecond < begin.microsecond)))
-        {
-            months -= 1;
-        }
-        months
-    } else {
-        0
-    };
-
-    let unit = unit.to_ascii_uppercase();
-    let result = match unit.as_str() {
-        "YEAR" => months / 12 * sign,
-        "QUARTER" => months / 3 * sign,
-        "MONTH" => months * sign,
-        "WEEK" => (seconds / 86_400 / 7) as i64 * sign,
-        "DAY" => (seconds / 86_400) as i64 * sign,
-        "HOUR" => (seconds / 3_600) as i64 * sign,
-        "MINUTE" => (seconds / 60) as i64 * sign,
-        "SECOND" => seconds as i64 * sign,
-        "MICROSECOND" => (seconds * 1_000_000 + microseconds) as i64 * sign,
-        _ => 0,
-    };
-    Ok(Datum::Int(result))
-}
-
-/// `TO_DAYS(date)`, implemented through the same zero-date day number used by
-/// `types.TimestampDiff("DAY", types.ZeroDate, date)`.  This preserves the
-/// source's year-zero `0000-01-01 -> 1` behavior; an invalid zero date, or a
-/// date with no day number, warns and is NULL (`builtinToDaysSig`).
+/// Go `builtinToDaysSig.evalInt`.
 pub(crate) fn to_days(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalError> {
-    let [value] = vals else {
-        return Err(EvalError::Unsupported("bad function arity"));
-    };
-    let Some(time) = super::checked_date_arg(value, cols, tidb_datatype::Time::invalid_zero)?
-    else {
-        return Ok(Datum::Null);
-    };
-    let core = time.core_time();
-    let days = time_diff_daynr(
-        i64::from(core.year()),
-        u32::from(core.month()),
-        u32::from(core.day()),
-    );
-    if days == 0 {
-        crate::expression_errors::handle_truncate(cols, &tidb_datatype::types_errors::wrong_value_text("datetime", &time))?;
-        return Ok(Datum::Null);
-    }
-    Ok(Datum::Int(days))
+    since_zero_date(vals, cols, TimestampInterval::Day)
 }
 
-/// `TO_SECONDS(date)`, implemented through the same zero-date timestamp
-/// arithmetic as the Go builtin (`builtinToSecondsSig`).  Fractional seconds
-/// are deliberately ignored because the source's `SECOND` unit returns whole
-/// seconds; an invalid zero date, or a zero result, warns and is NULL.
+/// Go `builtinToSecondsSig.evalInt`.
 pub(crate) fn to_seconds(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalError> {
+    since_zero_date(vals, cols, TimestampInterval::Second)
+}
+
+/// `types.TimestampDiff(unit, types.ZeroDate, arg)`: an invalid zero date, or
+/// a zero result, warns and is NULL.
+fn since_zero_date(vals: &[Datum], cols: &dyn Columns, unit: TimestampInterval) -> Result<Datum, EvalError> {
     let [value] = vals else {
         return Err(EvalError::Unsupported("bad function arity"));
     };
@@ -439,20 +246,12 @@ pub(crate) fn to_seconds(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, Ev
     else {
         return Ok(Datum::Null);
     };
-    let core = time.core_time();
-    let seconds = time_diff_daynr(
-        i64::from(core.year()),
-        u32::from(core.month()),
-        u32::from(core.day()),
-    ) * 86_400
-        + i64::from(core.hour()) * 3_600
-        + i64::from(core.minute()) * 60
-        + i64::from(core.second());
-    if seconds == 0 {
+    let ret = tidb_datatype::CoreTime::default().timestamp_diff(time.core_time(), unit);
+    if ret == 0 {
         crate::expression_errors::handle_truncate(cols, &tidb_datatype::types_errors::wrong_value_text("datetime", &time))?;
         return Ok(Datum::Null);
     }
-    Ok(Datum::Int(seconds))
+    Ok(Datum::Int(ret))
 }
 
 /// Go determines a temporal `DATE_ADD` result's FSP from the argument
@@ -576,52 +375,6 @@ pub(crate) fn format_decimal_composite_interval(unit: &str, decimal: &crate::Dec
     } else {
         formatted
     }
-}
-
-/// `ExtractDatetimeNum`'s composite formulas: `DAY_*` variants use the
-/// actual day-of-month, and `YEAR_MONTH` is `year * 100 + month`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors Go's composite-unit extraction signature"
-)]
-/// Parses a `HH:MM:SS` time-of-day string into `(hour, minute, second)`,
-/// each range-validated (`0..=23`/`0..=59`/`0..=59`) — `None` if malformed
-/// or out of range. Strict about the `:` separator, unlike
-/// [`parse_date_ymd`]'s lenient date-separator handling: every date/
-/// datetime value this crate itself ever produces is `HH:MM:SS` exactly,
-/// and every corpus/test input uses the same well-formed shape, so
-/// leniency here has not been demonstrated as necessary the way the DATE
-/// separator's was (confirmed via `goeval` to matter for real inputs).
-pub(crate) fn parse_time_hms(s: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = s.splitn(3, ':');
-    let h: u32 = parts.next()?.parse().ok()?;
-    let mi: u32 = parts.next()?.parse().ok()?;
-    let sec: u32 = parts.next()?.parse().ok()?;
-    if h > 23 || mi > 59 || sec > 59 {
-        return None;
-    }
-    Some((h, mi, sec))
-}
-
-/// `DATE_FORMAT`'s time-of-day parser extends [`parse_time_hms`] with the
-/// optional fractional seconds which `%f` renders. The Go source delegates
-/// this to `types.Time.DateFormat` (`pkg/types/time.go`); retaining the
-/// written fraction here is enough for the evaluator's string-only domain.
-pub(crate) fn parse_time_with_fraction(s: &str) -> Option<(u32, u32, u32, String)> {
-    if !s.contains('.') {
-        let (hour, minute, second) = parse_time_hms(s)?;
-        return Some((hour, minute, second, String::new()));
-    }
-    let mut parts = s.splitn(3, ':');
-    let h: u32 = parts.next()?.parse().ok()?;
-    let mi: u32 = parts.next()?.parse().ok()?;
-    let sec_part = parts.next()?;
-    let (sec_part, fraction) = sec_part.split_once('.').unwrap_or((sec_part, ""));
-    let sec: u32 = sec_part.parse().ok()?;
-    if h > 23 || mi > 59 || sec > 59 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some((h, mi, sec, fraction.chars().take(6).collect()))
 }
 
 #[cfg(test)]

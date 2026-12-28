@@ -270,7 +270,7 @@ fn test_schema_read_only_incomplete_transaction_scan() {
             }
         }
         let _scan = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterReadOnlyTxnQuery", move |scan| {
-            if let Some(scan) = scan.downcast_mut::<tidb_ddl::cluster_ddl::alter_schema::ReadOnlyTxnScan>() {
+            if let Some(scan) = scan.downcast_mut::<tidb_ddl::cluster_ddl::schema::ReadOnlyTxnScan>() {
                 if scan.sql.starts_with("SELECT ID ") == polling {
                     scan.rows.clear();
                     scan.warnings.push(tidb_context::SqlWarn::with_code(
@@ -757,7 +757,7 @@ fn test_schema_read_only_batch_transaction_polling() {
     let polls = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let seen = Arc::clone(&polls);
     let _scan = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterReadOnlyTxnQuery", move |scan| {
-        let scan = scan.downcast_ref::<tidb_ddl::cluster_ddl::alter_schema::ReadOnlyTxnScan>().expect("Go's scan");
+        let scan = scan.downcast_ref::<tidb_ddl::cluster_ddl::schema::ReadOnlyTxnScan>().expect("Go's scan");
         if scan.sql.starts_with("SELECT RELATED_TABLE_IDS") {
             let first = first.lock().unwrap().take();
             if let Some((scanned, resumed)) = first {

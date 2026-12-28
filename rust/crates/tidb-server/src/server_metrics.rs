@@ -42,7 +42,7 @@ pub mod disconnect {
     /// Go `DisconnectByClientWithError`.
     pub const BY_CLIENT_WITH_ERROR: &str = super::labels::ERROR;
     /// Go `DisconnectErrorUndetermined`.
-    pub const UNDETERMINED: &str = "undetermined";
+    pub const UNDETERMINED: &str = super::labels::UNDETERMINED;
 }
 
 /// Go's unistore bootstrap materializes these series through subsystem

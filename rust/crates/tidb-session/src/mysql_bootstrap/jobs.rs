@@ -41,17 +41,17 @@ use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 use super::{
     build_bootstrap_table, build_bootstrap_view, encode_error,
     get_schema_cache_size, schema_cache_size_kv_key, BootstrapEnvironment, BootstrapError,
-    BootstrapLayout, BootstrapSplits, BootstrapWrite, BOOTSTRAP_VIEWS, SYSTEM_DB,
-    SYSTEM_DB_CHARSET, SYSTEM_DB_COLLATION, SYS_DB,
+    BootstrapLayout, BootstrapSplits, BootstrapWrite, BOOTSTRAP_VIEWS, 
+    SYSTEM_DB_CHARSET, SYSTEM_DB_COLLATION, 
 };
 use tidb_infoschema::cluster_catalog::{load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot};
-use tidb_ddl::cluster_ddl::add_index::AddIndexSubmission;
 use tidb_ddl::cluster_ddl::{
-    plan_persisted_ddl_job_step, PersistedDdlJobPlan, ResourceGroupUpdate,
+    transit_one_job_step, PersistedDdlJobPlan, ResourceGroupUpdate,
 };
 use tidb_ddl_jobsubmit::plan_assign_global_ids;
 use tidb_metadef::system::SYSTEM_DATABASE_ID;
 use tidb_metadef::{BOOTSTRAP_TABLES, DDL_TABLE_VERSION_TABLES, NEXT_GEN_ONLY_BOOTSTRAP_TABLES};
+use tidb_mysql::consts::{SysDB, SystemDB};
 
 
 /// The writes a planner has made on top of a snapshot, readable through the
@@ -219,38 +219,27 @@ fn run_ddl_job<S: MetaSnapshot>(
         statement: sql.lines().next().unwrap_or(sql).trim().to_owned(),
         detail,
     };
-    let context: tidb_ddl::cluster_ddl::DdlContext = std::sync::Arc::new(bootstrap_context(sql));
+    let context = bootstrap_context(sql);
     let tidb_ast::Stmt::Ddl(statement) = parse_statement(sql)? else { return Err(job_error("bootstrap statement is not DDL".to_owned())); };
     let start_ts = clock.tick();
-    // Go `doDDLWorks`: the same typed executor builders as ordinary SQL.
-    let submission = match &*statement {
+    // Go `doDDLWorks`: the same executor methods as ordinary SQL.
+    let executor = tidb_ddl::executor::JobCapture::new(overlay, start_ts);
+    match &*statement {
         tidb_ast::DdlStmt::CreateDatabase { name, if_not_exists, options } => {
-            let (charset, collate) = tidb_ddl::cluster_ddl::database_charset_collation(&options, context.as_ref())
-                .map_err(|error| job_error(error.to_string()))?;
-            tidb_ddl::cluster_ddl::create_schema::create_schema_with_info(
-                overlay,
-                tidb_ddl::cluster_ddl::create_schema::build_db_info(&name, &charset, &collate, None),
-                if *if_not_exists { tidb_ddl::OnExist::Ignore } else { tidb_ddl::OnExist::Error },
-                context.as_ref(), start_ts, false)
+            tidb_ddl::executor::create_schema(&executor, name, *if_not_exists, options, &context)
         }
         tidb_ast::DdlStmt::CreateTable(create) => {
-            let (schema, name) = tidb_ddl::cluster_ddl::split_name(&create.name, SYSTEM_DB, "table")
-                .map_err(|error| job_error(error.to_string()))?;
-            let build = tidb_ddl::cluster_ddl::CreateTableBuild::new(&create, &schema, &context)
-                .map_err(|error| job_error(error.to_string()))?;
-            tidb_ddl::cluster_ddl::create_table::create_table_job(
-                overlay, &schema, &name, create.if_not_exists, &build, context.as_ref(), &|| Ok(0), start_ts, false)
+            tidb_ddl::executor::create_table(&executor, create, SystemDB, &context)
         }
         tidb_ast::DdlStmt::CreateView(create) => {
-            let (schema, name) = tidb_ddl::cluster_ddl::split_name(&create.name, SYSTEM_DB, "view")
+            let (schema, name) = tidb_ddl::cluster_ddl::split_name(&create.name, SystemDB, "view")
                 .map_err(|error| job_error(error.to_string()))?;
-            tidb_ddl::cluster_ddl::create_object::create_view(
-                overlay, &schema, &name, create.or_replace, view.expect("bootstrap view metadata"),
-                context.as_ref(), &|| Ok(0), start_ts, false)
+            let info = view.expect("bootstrap view metadata");
+            tidb_ddl::executor::create_view(&executor, &schema, &name, create.or_replace, info, &context)
         }
         _ => return Err(job_error("unexpected bootstrap DDL".to_owned())),
     }.map_err(|error| job_error(error.to_string()))?;
-    let Some(AddIndexSubmission::Job(mut spec, _)) = submission else {
+    let Some(mut spec) = executor.into_job() else {
         return Err(job_error("the statement queued no DDL job".to_owned()));
     };
     spec.job.version = JobVersion::V2;
@@ -273,11 +262,10 @@ fn run_ddl_job<S: MetaSnapshot>(
         let mut schema_state = sessions.schema_state(job_id, true)
             .map_err(|error| job_error(error.to_string()))?;
         schema_state.worker.seq_allocator = clock.seq_allocator();
-        let plan = plan_persisted_ddl_job_step(
+        let plan = transit_one_job_step(
             overlay,
-            job_id,
             clock.tick(),
-            schema_state,
+            &schema_state,
             &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT,
         )
         .map_err(|error| job_error(error.to_string()))?;
@@ -474,11 +462,11 @@ fn plan_with_executor<S: MetaSnapshot>(
     let classic = layout == BootstrapLayout::Classic;
     // By name: under the classic layout no id is reserved for it.
     let existing_database = load_info_schema(snapshot)?
-        .schema_by_name(SYSTEM_DB)
+        .schema_by_name(SystemDB)
         .map(|database| database.read().id);
     if existing_database.is_some() && !resume {
         return Err(BootstrapError::AlreadyPresent {
-            object: format!("the `{SYSTEM_DB}` database"),
+            object: format!("the `{SystemDB}` database"),
         });
     }
     let mut overlay = Overlay::new(snapshot);
@@ -511,7 +499,7 @@ fn plan_with_executor<S: MetaSnapshot>(
         SYSTEM_DATABASE_ID
     };
     if existing_database.is_none() {
-        write_database(&mut overlay, database_id, SYSTEM_DB)?;
+        write_database(&mut overlay, database_id, SystemDB)?;
     }
 
     let mut created_tables = Vec::new();
@@ -527,7 +515,7 @@ fn plan_with_executor<S: MetaSnapshot>(
         // id, cut in one split, built under the metabuild default
         // (`tidb_enable_clustered_index` ON: `mysql.user`, `mysql.tidb`,
         // `mysql.global_variables` and most others have a common handle).
-        write_database(&mut overlay, tidb_metadef::system::SYS_DATABASE_ID, SYS_DB)?;
+        write_database(&mut overlay, tidb_metadef::system::SYS_DATABASE_ID, SysDB)?;
         let mut batch = Vec::new();
         for table in BOOTSTRAP_TABLES.iter() {
             let info = build_bootstrap_table(table, start_ts)?;
@@ -577,7 +565,7 @@ fn plan_with_executor<S: MetaSnapshot>(
     if classic {
         // `systemDatabases`: `mysql` exists, so its `IF NOT EXISTS` queues no
         // job; `sys` does. Then one `CREATE TABLE` per `mysql.*` table.
-        let create_sys = format!("CREATE DATABASE IF NOT EXISTS `{SYS_DB}`");
+        let create_sys = format!("CREATE DATABASE IF NOT EXISTS `{SysDB}`");
         run(
             &mut overlay,
             &mut clock,

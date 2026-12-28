@@ -24,7 +24,8 @@ use tidb_model::TableInfo;
 
 use crate::errors::{self, Result};
 use crate::glue::Domain;
-use crate::pdclient::{compose_ts, PdClient};
+use crate::pdclient::PdClient;
+use tikv_client::oracle::compose_ts;
 use crate::utils::backoff::new_aggressive_pd_backoff_strategy;
 use crate::utils::retry::with_retry;
 

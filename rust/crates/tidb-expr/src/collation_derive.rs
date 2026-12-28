@@ -44,12 +44,12 @@ use crate::EvalError;
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
 use tidb_charset::Collation;
 
-const CHARSET_UTF8: &str = "utf8";
-const CHARSET_UTF8MB4: &str = "utf8mb4";
-const CHARSET_BIN: &str = "binary";
-const CHARSET_ASCII: &str = "ascii";
-const COLLATION_UTF8MB4: &str = "utf8mb4_bin";
-const COLLATION_BIN: &str = "binary";
+pub(crate) const CHARSET_UTF8: &str = "utf8";
+pub(crate) const CHARSET_UTF8MB4: &str = "utf8mb4";
+pub(crate) const CHARSET_BIN: &str = "binary";
+pub(crate) const CHARSET_ASCII: &str = "ascii";
+pub(crate) const COLLATION_UTF8MB4: &str = "utf8mb4_bin";
+pub(crate) const COLLATION_BIN: &str = "binary";
 
 /// The charset/collation a string expression with no source of its own takes:
 /// Go's `ctx.GetCharsetInfo()` (`@@character_set_connection` /

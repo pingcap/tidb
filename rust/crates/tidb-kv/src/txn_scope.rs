@@ -22,7 +22,7 @@
 //! context hidden behind it.
 
 /// Scope used by PD for globally synchronized timestamps.
-pub const GLOBAL_TXN_SCOPE: &str = "global";
+pub const GLOBAL_TXN_SCOPE: &str = tikv_client::oracle::GLOBAL_TXN_SCOPE;
 
 /// SQL-visible scope for a transaction that uses a local timestamp oracle.
 pub const LOCAL_TXN_SCOPE: &str = "local";

@@ -51,7 +51,7 @@
 //!
 //! - **`fc.getFunction` is the class's own.** Every name in Go's `funcs` map
 //!   has its function class in [`crate::builtin::funcs`]; arity is verified
-//!   by [`crate::builtin_registry::verify_args_by_count`], and the class's
+//!   by [`crate::builtin_registry::verify_args_wrapper`], and the class's
 //!   `get_function` wraps the arguments, infers the return type and derives
 //!   the collation, as Go's does. Only extension functions, registered by
 //!   arity alone, have no class yet.
@@ -82,7 +82,7 @@
 //!   mutates the slice and the caller's must not change. Rust takes the
 //!   `Vec<Expression>` by value, so ownership already guarantees it.
 
-use crate::builtin_registry::verify_args_by_count;
+use crate::builtin_registry::verify_args_wrapper;
 use crate::constant_fold::{fold_constant_in_mode, ConstantFoldMode};
 use crate::expression::Expression;
 use crate::scalar_function::ScalarFunction;
@@ -274,7 +274,7 @@ pub fn new_function_impl(
         type_infer_for_null(&mut func_args);
     }
 
-    verify_args_by_count(func_name, func_args.len())?;
+    verify_args_wrapper(func_name, func_args.len())?;
     // Go: `f, err := fc.getFunction(ctx, funcArgs)`.
     let Some(class) = crate::builtin::funcs_or_extension(func_name) else {
         return Err(crate::builtin_registry::unresolved_error(

@@ -17,6 +17,7 @@
 //! `finishRecoverTable` / `finishRecoverSchema`: RECOVER / FLASHBACK TABLE
 //! and FLASHBACK DATABASE.
 
+use super::table::{job_args, update_version_and_table_info};
 use super::*;
 use std::sync::Arc;
 
@@ -301,17 +302,8 @@ pub(super) fn on_recover_table(
     start_ts: u64,
     sessions: &DdlStepWorker,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = match tidb_model::get_recover_args(&mut active.job) {
-        Ok(Some(args)) => args,
-        // Invalid arguments: cancel the job.
-        Ok(None) => {
-            return Err(cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("RECOVER TABLE job has nil args".to_owned()),
-            ))
-        }
-        Err(error) => return Err(cancel_ddl_job(active, DdlPlanError::Encode(error.to_string()))),
-    };
+    let args = job_args(active, tidb_model::get_recover_args)?;
+    txn.set_job_args(&args);
     let recover_info = args
         .read()
         .recover_table_infos()
@@ -335,26 +327,9 @@ pub(super) fn on_recover_table(
     let gc_enable = tidb_gcutil::check_gc_enable(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()))
         .map_err(|error| cancel_ddl_job(active, gc_error(error)))?;
 
-    // Go `checkTableNotExists` against the info cache, then
-    // `checkTableIDNotExists` against meta.
-    let name = table.read().name.clone();
-    let Some(database) = catalog.schema_by_id(schema_id) else {
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[
-                format!("(Schema ID {schema_id})").into(),
-            ])),
-        ));
-    };
-    let schema_name = database.read().name.original().to_owned();
-    if catalog.table_exists(&schema_name, name.original()) {
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS.gen_with_stack_by_args(&[
-                format!("{schema_name}.{}", name.original()).into(),
-            ])),
-        ));
-    }
+    super::table::check_table_not_exists(catalog, schema_id, table.read().name.lowercase())
+        .map_err(|error| cancel_ddl_job(active, error))?;
+    // Go `checkTableIDNotExists`.
     let table_id = table.read().id;
     let meta = txn.meta();
     let existing = meta
@@ -456,18 +431,8 @@ pub(super) fn on_recover_table(
             if table_info.partition.is_none() {
                 tids = vec![table_info.id];
             }
-            args.write().affected_physical_ids = tids.clone();
-            let mut write = add_index::table_step_with_diff(
-                txn,
-                active,
-                schema_id,
-                &mut table_info,
-                true,
-                start_ts,
-                // Go `SetSchemaDiffForRecoverTable`: the placement rule cache
-                // is updated for every physical table.
-                |diff| diff.affected_options = partition::build_placement_affects(&tids, &tids).into(),
-            )?;
+            args.write().affected_physical_ids = tids;
+            let mut write = update_version_and_table_info(txn, active, &mut table_info, true)?;
             {
                 let mut table = table.write();
                 table.state = SchemaState::PUBLIC;
@@ -492,7 +457,7 @@ pub(super) fn on_recover_table(
         state => Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("table"),
-                FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                schema_state_arg(state),
             ]),
         )),
     }
@@ -506,17 +471,7 @@ pub(super) fn on_recover_schema(
     start_ts: u64,
     sessions: &DdlStepWorker,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = match tidb_model::get_recover_args(&mut active.job) {
-        Ok(Some(args)) => args,
-        // Invalid arguments: cancel the job.
-        Ok(None) => {
-            return Err(cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("RECOVER SCHEMA job has nil args".to_owned()),
-            ))
-        }
-        Err(error) => return Err(cancel_ddl_job(active, DdlPlanError::Encode(error.to_string()))),
-    };
+    let args = job_args(active, tidb_model::get_recover_args)?;
     let recover_schema_info = args
         .read()
         .recover_info
@@ -664,41 +619,13 @@ pub(super) fn on_recover_schema(
             // Use to update the InfoSchema.
             let schema_id = schema_info.read().id;
             active.job.schema_id = schema_id;
-            // Go `SetSchemaDiffForRecoverSchema`: one option per table the
-            // job ARGS name (none when the tables were loaded on execute),
-            // and the reload reads the tables from meta.
-            let affected_options = args
-                .read()
-                .recover_table_infos()
-                .iter()
-                .filter_map(|info| info.read().table_info.as_ref().map(|table| table.read().id))
-                .map(|table_id| tidb_model::AffectedOption {
-                    schema_id,
-                    old_schema_id: schema_id,
-                    table_id,
-                    old_table_id: table_id,
-                })
-                .collect::<Vec<_>>();
-            let meta = txn.meta();
-            let action_type = active.job.type_;
-            let (schema_version, diff) = update_schema_version(
-                &meta,
-                active,
-                SchemaDiff {
-                    action_type,
-                    schema_id,
-                    affected_options: affected_options.into(),
-                    read_table_from_meta: true,
-                    ..SchemaDiff::default()
-                },
-            )?;
+            let mut write = update_schema_version(txn, active, &[])?;
             active.job.finish_db_job(
                 JobState::DONE,
                 SchemaState::PUBLIC,
-                schema_version,
+                write.schema_version,
                 Some(GoShared::new(schema_info.read().clone())),
             );
-            let mut write = versioned_write(active.job.id, Vec::new(), schema_version, diff);
             write.created_id = Some(schema_id);
             write.placement_bundles = placement_bundles;
             write.label_rules = label_rules.steps;

@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-kv = { path = "../tidb-kv" }
 tidb-util = { path = "../tidb-util" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-timer = { path = "../tidb-timer" }
@@ -27,6 +28,7 @@ tidb-log = { path = "../tidb-log" }
 tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-syssession = { path = "../tidb-syssession" }
+tidb-vardef = { path = "../tidb-vardef" }
 tikv-client.workspace = true
 
 [[test]]

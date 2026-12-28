@@ -26,11 +26,9 @@
 
 use std::fmt;
 
-use crate::column::Column;
+use tidb_model::column::EXTRA_HANDLE_ID;
 
-/// `model.ExtraHandleID` (`pkg/meta/model/table.go`): the id of the implicit
-/// `_tidb_rowid` handle column. Inlined to avoid depending on `tidb-model`.
-const EXTRA_HANDLE_ID: i64 = -1;
+use crate::column::Column;
 
 /// Go `KeyInfo`: a candidate key, i.e. the columns that make a row unique.
 pub type KeyInfo = Vec<Column>;

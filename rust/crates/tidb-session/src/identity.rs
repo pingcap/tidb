@@ -183,7 +183,7 @@ impl Session {
     /// they captured is unchanged: the identity, the registry handle (whose
     /// tables they read live), the active roles and the bypass flag, plus the
     /// [`PrivilegeExtras`] fields, whose setters drop them.
-    pub(crate) fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
+    pub(crate) fn statement_privilege_checks(&self) -> Arc<tidb_sessionctx::StatementPrivilegeChecks> {
         let identity = self.vars.user.as_ref();
         let roles = self.active_roles();
         let mut cached = self.privilege_extras.checks.write();
@@ -198,23 +198,23 @@ impl Session {
                     _ => false,
                 }
         }) {
-            return cached.checks.clone();
+            return Arc::clone(&cached.checks);
         }
         let account = self.statement_account();
         let enforced = account.as_ref().filter(|_| !self.privilege_bypassed);
-        let checks = tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
+        let checks = Arc::new(tidb_sessionctx::StatementPrivilegeChecks {
             schema_read_only_write: self.schema_read_only_write_check_over(account.clone()),
             dynamic: enforced.map(dynamic_privilege_check_over),
             view_definer: enforced.map(view_definer_privilege_check_over),
             session: enforced.map(session_privilege_check_over),
-        };
+        });
         *cached = Some(CachedPrivilegeChecks {
             identity: identity.cloned(),
             registry: self.privileges.clone(),
             roles: roles.to_vec(),
             bypassed: self.privilege_bypassed,
             schema_read_only_bypass: self.vars.schema_read_only_bypass.clone(),
-            checks: checks.clone(),
+            checks: Arc::clone(&checks),
         });
         checks
     }
@@ -994,6 +994,9 @@ impl Session {
         // the statement's warnings (planning can walk the statement again).
         if scan.ignore_calc_found_rows {
             self.stmt_ctx_shared.set_ignore_calc_found_rows(true);
+        }
+        if scan.for_share_lock_enabled_by_noop {
+            self.stmt_ctx_shared.set_for_share_lock_enabled_by_noop();
         }
         for warning in std::mem::take(&mut scan.noop_warnings) {
             if warning.message().contains("SQL_CALC_FOUND_ROWS")
@@ -1916,6 +1919,10 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         self.vars.sql_mode().has_strict_mode()
     }
 
+    fn oracle_sql_mode(&self) -> bool {
+        self.vars.sql_mode().0 & tidb_mysql::ModeOracle.0 != 0
+    }
+
     fn is_local_temporary_table(&self, path: &[tidb_ast::Name]) -> bool {
         self.is_local_temporary_table_path(path)
     }
@@ -1991,6 +1998,20 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         Err(PlanError::from(
             tidb_infoschema::err_table_not_exists(&database, &name),
         ))
+    }
+
+    fn sequence_by_name(&self, path: &[tidb_ast::Name], verb: &'static str) -> Result<(), tidb_planner_core_base::PlanError> {
+        use tidb_planner_core_base::PlanError;
+        use tidb_util::misc::SequenceSchema;
+        self.table_by_name(path, verb)?;
+        let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db)
+            .map_err(|_| PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
+        let shared = self.lock_catalog().map_err(|error| PlanError::internal(error.to_string()))?;
+        let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
+        tidb_infoschema::SequenceSnapshot::new(catalog, None)
+            .get_sequence_by_name(database, name)
+            .map(drop)
+            .map_err(PlanError::from)
     }
 
     fn like_source_info(
@@ -2100,7 +2121,7 @@ struct CachedPrivilegeChecks {
     roles: Vec<tidb_privilege::Account>,
     bypassed: bool,
     schema_read_only_bypass: Vec<String>,
-    checks: tidb_executor::stmt_ctx_build::StatementPrivilegeChecks,
+    checks: Arc<tidb_sessionctx::StatementPrivilegeChecks>,
 }
 
 pub(crate) struct StatementAccount {

@@ -28,9 +28,9 @@
 use tidb_model::TableInfoHolder;
 use tidb_ast::{QueryStmt, Stmt};
 use tidb_datatype::{
-    FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone, UNSPECIFIED_LENGTH,
+    FieldType, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH,
 };
-use tidb_exprctx::ZonedNoColumns;
+use tidb_sessionctx::StmtContext;
 use tidb_intset::FastIntSet;
 
 use tidb_infoschema::table_source::TableSource;
@@ -142,7 +142,7 @@ fn catalog() -> TestCatalog {
 
 struct Harness {
     catalog: TestCatalog,
-    ctx: ZonedNoColumns,
+    ctx: StmtContext,
     plan_ids: PlanIdAllocator,
     column_ids: ColumnIdAllocator,
 }
@@ -151,19 +151,18 @@ impl Harness {
     fn new() -> Self {
         Self {
             catalog: catalog(),
-            ctx: ZonedNoColumns(SessionTimeZone::utc()),
+            ctx: StmtContext::for_query(),
             plan_ids: PlanIdAllocator::default(),
             column_ids: ColumnIdAllocator::new(),
         }
     }
 
-    fn builder(&self) -> PlanBuilder<'_, TestCatalog, ZonedNoColumns> {
+    fn builder(&self) -> PlanBuilder<'_, TestCatalog> {
         PlanBuilder::new(
             &self.catalog,
             &self.ctx,
             &self.plan_ids,
             &self.column_ids,
-            SessionTimeZone::utc(),
         )
     }
 }
@@ -176,7 +175,7 @@ fn parse_query(sql: &str) -> QueryStmt {
 }
 
 fn build_in(
-    builder: &mut PlanBuilder<'_, TestCatalog, ZonedNoColumns>,
+    builder: &mut PlanBuilder<'_, TestCatalog>,
     sql: &str,
 ) -> Result<LogicalPlan, PlanError> {
     let query = parse_query(sql);
@@ -237,11 +236,11 @@ fn test_union_all_is_a_bare_union_all_with_one_projection_per_branch() {
 #[test]
 fn extract_fd_source_union_all_common_equivalence() {
     let plain = build("SELECT a, b FROM t UNION ALL SELECT a, b FROM t");
-    assert!(plain.extract_fd(&tidb_exprctx::NoColumns).equivalence_cols().is_empty());
+    assert!(plain.extract_fd(&tidb_exprctx::NoColumns, &tidb_planner_core_base::ColumnIdAllocator::new()).equivalence_cols().is_empty());
 
     let selected = build("SELECT a, b FROM t WHERE a = b UNION ALL SELECT a, b FROM t WHERE a = b");
     let schema = selected.schema().expect("union schema");
-    let fd = selected.extract_fd(&tidb_exprctx::NoColumns);
+    let fd = selected.extract_fd(&tidb_exprctx::NoColumns, &tidb_planner_core_base::ColumnIdAllocator::new());
     assert!(fd
         .closure_of_equivalence(&FastIntSet::new([schema.columns[0].unique_id]))
         .has(schema.columns[1].unique_id));
@@ -742,9 +741,9 @@ fn test_no_sequence_is_built_unless_mpp_shared_cte_execution_is_on() {
     let plan = build(sql);
     assert!(!operator_names(&plan).iter().any(|tp| tp == "Sequence"));
 
-    let harness = Harness::new();
+    let mut harness = Harness::new();
+    harness.ctx = StmtContext::for_query().with_vars(|vars| vars.enable_mpp_shared_cte_execution = true);
     let mut builder = harness.builder();
-    builder.enable_mpp_shared_cte_execution = true;
     let plan = build_in(&mut builder, sql).expect("the sequence form builds");
     assert_eq!(plan.tp(), "Sequence");
     // The CTE producers come FIRST and the main query LAST; see

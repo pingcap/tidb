@@ -33,7 +33,6 @@
 
 use tidb_ast::{Expr, WindowDef, WindowOver};
 use tidb_datatype::FieldName;
-use tidb_exprctx::Columns;
 use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
@@ -344,7 +343,7 @@ pub(super) fn source_column(name: &FieldName) -> Expr {
     ))
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `resolveHavingAndOrderBy`'s HAVING half. Returns the aggregates
     /// lifted out of it, which the block's aggregation computes.
     ///

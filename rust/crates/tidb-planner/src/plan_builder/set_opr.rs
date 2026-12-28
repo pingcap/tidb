@@ -83,8 +83,8 @@ use tidb_expr::expr_util::extract::is_col_op_col;
 use tidb_expr::expr_util::{FunctionBuilder, RealFunctionBuilder};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_exprctx::Columns;
 
+use tidb_mysql::consts::MaxIntWidth;
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
@@ -96,8 +96,6 @@ use tidb_planner_core_base::PlanError;
 use tidb_infoschema::table_source::TableSource;
 use super::{snapshot_schema_and_names, PlanBuilder};
 
-/// Go `mysql.MaxIntWidth` (`parser/mysql/type.go`).
-const MAX_INT_WIDTH: i64 = 20;
 
 /// Go `unionJoinFieldType(a, b)` (`logical_plan_builder.go:2001`): "finds the
 /// type which can carry the given types in Union".
@@ -141,9 +139,9 @@ pub fn union_join_field_type(a: &FieldType, b: &FieldType) -> FieldType {
     if result.eval_type() != tidb_datatype::EvalType::Int
         && (a.eval_type() == tidb_datatype::EvalType::Int
             || b.eval_type() == tidb_datatype::EvalType::Int)
-        && (result.flen() < MAX_INT_WIDTH && result.flen() != UNSPECIFIED_LENGTH)
+        && (result.flen() < MaxIntWidth && result.flen() != UNSPECIFIED_LENGTH)
     {
-        result.set_flen(MAX_INT_WIDTH);
+        result.set_flen(MaxIntWidth);
     }
     tidb_expr::builtin_string::set_bin_flag_or_bin_str(b, &mut result);
     result
@@ -203,7 +201,7 @@ fn schema_len(plan: &LogicalPlan) -> usize {
     plan.schema().map_or(0, |schema| schema.columns.len())
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `setUnionFlen(resultTp, cols)` (`logical_plan_builder.go:2035`):
     /// "Set the flen of the union column using the max flen in children."
     ///

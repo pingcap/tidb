@@ -82,9 +82,10 @@ struct Shared {
     handle_cols: Vec<Column>,
     /// Go `handleIdx`: the handle columns' offsets in a table row.
     handle_idx: Vec<usize>,
-    /// Go `needPartitionHandle(getHandleFromIndex)` / `(getHandleFromTable)`.
-    partition_handle_from_index: bool,
-    partition_handle_from_table: bool,
+    /// Go `partitionTableMode`.
+    partition_table_mode: bool,
+    /// Go `index.Global`.
+    global_index: bool,
     /// Go `keepOrder`.
     keep_order: bool,
     /// Go `startTS`.
@@ -113,6 +114,27 @@ struct Shared {
     /// Go `checkIndexValue`: an `ADMIN CHECK` lookup compares each index row
     /// with its table row instead of returning rows.
     check_index_value: Option<CheckIndexValue>,
+}
+
+impl Shared {
+    /// Go `isCommonHandle`.
+    fn is_common_handle(&self) -> bool {
+        !(self.handle_cols.len() == 1 && self.handle_cols[0].id == tidb_model::column::EXTRA_HANDLE_ID)
+            && self.table_info.read().is_common_handle
+    }
+
+    /// Go `needPartitionHandle`. A pushed-down lookup is neither over a
+    /// global index nor in order, so it needs none.
+    fn need_partition_handle(&self, tp: GetHandleType) -> bool {
+        match tp {
+            GetHandleType::FromIndex => self.global_index || (self.partition_table_mode && self.keep_order),
+            // "execute `admin check [table|index]` with global index" too.
+            GetHandleType::FromTable => {
+                ((self.global_index || self.partition_table_mode) && self.keep_order)
+                    || (self.global_index && self.check_index_value.is_some())
+            }
+        }
+    }
 }
 
 /// Go `checkIndexValue` (`distsql.go`).
@@ -263,8 +285,6 @@ pub struct IndexLookUpExecutor {
     index_id: i64,
     /// Go `prunedPartitions` (`partitionTableMode`), else the table's id.
     table_ids: Vec<i64>,
-    /// Go `partitionTableMode`.
-    partition_table_mode: bool,
     /// Go `partitionIDMap`: a global index's pruned partitions.
     partition_id_map: std::collections::BTreeSet<i64>,
     /// Go `partitionRangeMap`: an index join task's ranges of each partition.
@@ -285,8 +305,6 @@ pub struct IndexLookUpExecutor {
     by_items: Vec<tidb_expression_aggregation::ByItems>,
     /// Go `dagPB.OutputOffsets` (`buildIndexScanOutputOffsets`).
     index_output_offsets: Vec<u32>,
-    /// Go `getRetTpsForIndexReader()`.
-    index_types: Vec<FieldType>,
     /// Go `PushedLimit`.
     pushed_limit: Option<PushedDownLimit>,
     /// Go `indexLookupSize` / `indexLookupConcurrency`.
@@ -323,64 +341,58 @@ pub struct IndexLookUpExecutor {
 }
 
 impl IndexLookUpExecutor {
-    /// Go `buildIndexLookUpReader` for a `kv.TiKV` lookup:
-    /// `buildNoRangeIndexLookUpReader`, then, for a dynamically pruned
-    /// partitioned table, its partitions -- a `TableDualExec` when none
-    /// survive.
+    /// Go's `buildIndexReader` and `buildIndexLookUpReader` after their
+    /// `buildNoRange…`: a dynamically pruned partitioned table reads its
+    /// pruned partitions, a `TableDualExec` when none survive; a global index
+    /// reads the table itself and keeps its entries of those partitions
+    /// (`partitionIDMap`).
     ///
     /// # Errors
-    /// A lookup without an index or table scan, a store without a client,
-    /// or a failed partition pruning.
-    pub fn build(
-        meta: ExecutorMeta,
+    /// The partition pruning's.
+    pub(crate) fn with_pruned_partitions(
+        mut self,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
-        v: &PhysicalIndexLookUpReader,
+        plan_part_info: Option<&tidb_planner_core_operator_physicalop::PhysPlanPartInfo>,
     ) -> Result<Box<dyn Executor>, ExecError> {
-        let dual = meta.clone();
-        Ok(match Self::build_no_range(meta, ctx, is, v)? {
-            Some(lookup) => Box::new(lookup),
-            None => Box::new(crate::table_dual::TableDualExec::new(dual, 0)),
-        })
+        let table_info = self.shared.table_info.clone();
+        let table_info = table_info.read();
+        if ctx.static_partition_prune()
+            || table_info.get_partition_info().is_none()
+            // Go `is.IsPartitionTable()`: already pruned when translated to a
+            // logical union.
+            || self.shared.physical_table_id != table_info.id
+        {
+            return Ok(Box::new(self));
+        }
+        let pids = crate::index_reader::get_partition_ids_after_pruning(is, &table_info, plan_part_info, ctx)?;
+        if self.shared.global_index {
+            self.partition_id_map = pids.into_iter().collect();
+        } else if pids.is_empty() {
+            return Ok(Box::new(crate::table_dual::TableDualExec::new(self.meta, 0)));
+        } else {
+            self.set_pruned_partitions(pids);
+        }
+        Ok(Box::new(self))
     }
 
-    /// Go `buildNoRangeIndexLookUpReader` and `buildIndexLookUpReader`'s
-    /// partition pruning: the lookup, or `None` when no partition survives.
-    ///
-    /// # Errors
-    /// As [`Self::build`].
-    pub(crate) fn build_no_range(
-        meta: ExecutorMeta,
-        ctx: &crate::StmtContext,
-        is: &tidb_infoschema::SessionExtendedInfoSchema,
-        v: &PhysicalIndexLookUpReader,
-    ) -> Result<Option<Self>, ExecError> {
-        Self::build_no_range_with_pruning(meta, ctx, is, v, true)
+    /// Go `e.prunedPartitions = partitions` with `e.partitionTableMode`.
+    fn set_pruned_partitions(&mut self, partitions: Vec<i64>) {
+        self.table_ids = partitions;
+        Arc::get_mut(&mut self.shared).expect("the partitions are set before the lookup runs").partition_table_mode = true;
     }
 
-    /// Go `buildNoRangeIndexLookUpReader` alone, as `buildCheckTable` builds
-    /// its lookups: no partition pruning, whose reader has no
-    /// `PhysPlanPartInfo`.
+    /// Go `buildNoRangeIndexLookUpReader`: the lookup before its caller
+    /// prunes partitions.
     ///
     /// # Errors
-    /// As [`Self::build`].
+    /// A reader without its scans, or a store without a client.
     pub(crate) fn build_no_range_index_look_up_reader(
         meta: ExecutorMeta,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
         v: &PhysicalIndexLookUpReader,
     ) -> Result<Self, ExecError> {
-        Self::build_no_range_with_pruning(meta, ctx, is, v, false)?
-            .ok_or_else(|| ExecError::Internal("an unpruned lookup has a table".into()))
-    }
-
-    fn build_no_range_with_pruning(
-        meta: ExecutorMeta,
-        ctx: &crate::StmtContext,
-        is: &tidb_infoschema::SessionExtendedInfoSchema,
-        v: &PhysicalIndexLookUpReader,
-        prune: bool,
-    ) -> Result<Option<Self>, ExecError> {
         let internal = |message: &'static str| ExecError::Internal(message.into());
         // Go `v.IndexPlans`, `v.IndexPlansUnNatureOrders` and `v.TablePlans`.
         let (index_plans, index_plans_un_nature_orders) = v.index_plans();
@@ -454,79 +466,13 @@ impl IndexLookUpExecutor {
             .iter()
             .map(|column| usize::try_from(column.index).map_err(|_| internal("an unresolved handle column")))
             .collect::<Result<Vec<_>, _>>()?;
-        // Go `partitionTableMode`: a dynamically pruned partitioned table
-        // (not through a global index) reads its pruned partitions.
-        let mut table_ids = vec![scan.physical_table_id];
-        let mut partition_table_mode = false;
-        // A global index keeps its entries of the pruned partitions (Go
-        // `partitionIDMap`).
-        let mut partition_id_map = std::collections::BTreeSet::new();
-        if prune
-            && !ctx.static_partition_prune()
-            && scan.physical_table_id == table_info.id
-            && table_info.get_partition_info().is_some()
-        {
-            let pids = crate::index_reader::get_partition_ids_after_pruning(is, &table_info, v.plan_part_info.as_deref(), ctx)?;
-            if index_info.global {
-                partition_id_map = pids.into_iter().collect();
-            } else if pids.is_empty() {
-                return Ok(None);
-            } else {
-                table_ids = pids;
-                partition_table_mode = true;
-            }
-        }
-        let index_schema = scan.base.base.schema().ok_or_else(|| internal("the index scan has no schema"))?;
-        let is_common_handle = !(handle_cols.len() == 1 && handle_cols[0].id == tidb_model::column::EXTRA_HANDLE_ID)
-            && table_info.is_common_handle;
-        // Go `buildIndexScanOutputOffsets`: the order-by columns, the handle,
-        // and the physical table id when the scan needs it.
-        let need_extra_output_col = table_info.get_partition_info().is_some()
-            && (index_info.global || (!scan.by_items.is_empty() && !ctx.static_partition_prune()));
         let handle_len = if v.common_handle_cols.is_empty() { 1 } else { v.common_handle_cols.len() };
-        let mut index_output_offsets = Vec::new();
-        let mut index_types: Vec<FieldType> = Vec::new();
-        let mut by_items = Vec::new();
-        for item in &scan.by_items {
-            let tidb_expr::expression::Expression::Column(column) = &item.expr else {
-                return Err(internal("Not support non-column in orderBy pushed down"));
-            };
-            let position = index_schema
-                .columns
-                .iter()
-                .position(|candidate| candidate.id == column.id)
-                .ok_or_else(|| internal("Not found order by related columns in indexScan.schema"))?;
-            index_output_offsets.push(position as u32);
-            let mut key = column.clone();
-            key.index = by_items.len() as i64;
-            index_types.push(column.ret_type.as_deref().map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null), FieldType::clone));
-            by_items.push(tidb_expression_aggregation::ByItems {
-                expr: tidb_expr::expression::Expression::Column(key),
-                desc: item.desc,
-                nulls_high: item.nulls_high,
-            });
-        }
-        // Go `len(columns)+i`: the handle columns after the index columns,
-        // where `InitSchema` appends them, then the physical table id.
-        let index_columns = index_info.columns.len();
-        index_output_offsets.extend((0..handle_len).map(|i| (index_columns + i) as u32));
-        if need_extra_output_col {
-            index_output_offsets.push((index_columns + handle_len) as u32);
-        }
-        if is_common_handle {
-            index_types.extend(handle_cols.iter().map(|column| {
-                column.ret_type.as_deref().map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null), FieldType::clone)
-            }));
-        } else {
-            index_types.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
-        }
-        // Go `needPartitionHandle`.
-        let keep_order = scan.keep_order;
-        let partition_handle_from_index = index_info.global || (partition_table_mode && keep_order);
-        let partition_handle_from_table = (index_info.global || partition_table_mode) && keep_order;
-        if partition_handle_from_index {
-            index_types.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
-        }
+        let index_output_offsets = crate::builder::build_index_scan_output_offsets(
+            scan,
+            index_info.columns.len(),
+            handle_len,
+            scan.need_extra_output_col(&table_info, &index_info, !ctx.static_partition_prune()),
+        )?;
         // Go `GetAvgTableRowSize`.
         let avg_table_row_size = v.table_plan.as_ref().map_or(0.0, |plan| {
             plan.cop_avg_row_size(false, crate::builder_utils::enable_chunk_rpc(ctx))
@@ -546,9 +492,9 @@ impl IndexLookUpExecutor {
             primary_key_index,
             handle_cols,
             handle_idx,
-            partition_handle_from_index,
-            partition_handle_from_table,
-            keep_order,
+            partition_table_mode: false,
+            global_index: index_info.global,
+            keep_order: scan.keep_order,
             start_ts: store.start_ts(),
             columns: ts.columns.as_slice().into(),
             physical_table_id: ts.physical_table_id,
@@ -564,25 +510,9 @@ impl IndexLookUpExecutor {
                 meta.max_chunk_size(),
             )
             .with_alloc_pool(meta.alloc_pool().cloned()),
-            // Go `initRuntimeStats` and `prepareHandleFetch`'s
-            // `indexScanBasicStats` of the index plan root.
-            stats: ctx.executor_runtime_stats_source().map(|source| {
-                let index_root = index_plans.last().map_or(meta.id() as i64, |plan| i64::from(plan.id()));
-                crate::index_lookup_stats::IndexLookUpStatsHandle {
-                    stats: Arc::new(crate::index_lookup_stats::IndexLookUpRunTimeStats::new(
-                        ctx.index_lookup_concurrency(),
-                    )),
-                    index_scan_basic: (index_root != meta.id() as i64)
-                        .then(|| source.basic_runtime_stats(index_root))
-                        .flatten(),
-                    source: Arc::clone(source),
-                    table_root_plan_id: table_plans.last().map_or(meta.id() as i64, |plan| i64::from(plan.id())),
-                    plan_id: meta.id() as i64,
-                    index_end_recorded: false,
-                }
-            }),
+            stats: Self::init_runtime_stats(ctx, meta.id() as i64, &index_plans, &table_plans),
         };
-        Ok(Some(Self {
+        Ok(Self {
             index_root_plan_id: *index_plan_ids.last().unwrap_or(&(meta.id() as isize)),
             meta,
             shared: Arc::new(shared),
@@ -591,19 +521,17 @@ impl IndexLookUpExecutor {
             index_plans: index_plans.into_iter().cloned().collect(),
             index_plan_ids,
             index_id: index_info.id,
-            table_ids,
-            partition_table_mode,
-            partition_id_map,
+            table_ids: vec![scan.physical_table_id],
+            partition_id_map: std::collections::BTreeSet::new(),
             partition_range_map: None,
             ranges: scan.ranges.to_vec(),
             group_by_col_idxs: scan.group_by_col_idxs.clone(),
             nulls_high_col_idxs: scan.nulls_high_col_idxs.clone(),
             grouped_ranges: scan.grouped_ranges.clone(),
-            range_rebuild: crate::driver::physical_builder::correlated_index_range_rebuilder(scan, ctx),
+            range_rebuild: crate::builder::correlated_index_range_rebuilder(scan, ctx),
             desc: scan.desc,
-            by_items,
+            by_items: crate::builder::by_items_over_index_output(&scan.by_items),
             index_output_offsets,
-            index_types,
             pushed_limit: v.pushed_limit,
             index_lookup_size: ctx.index_lookup_size(),
             index_lookup_concurrency: ctx.index_lookup_concurrency(),
@@ -619,7 +547,45 @@ impl IndexLookUpExecutor {
             worker_cancel: None,
             workers: None,
             dummy,
-        }))
+        })
+    }
+
+    /// Go `initRuntimeStats`, with `prepareHandleFetch`'s
+    /// `indexScanBasicStats` of the index plan root.
+    fn init_runtime_stats(
+        ctx: &crate::StmtContext,
+        plan_id: i64,
+        index_plans: &[&PhysicalPlan],
+        table_plans: &[&PhysicalPlan],
+    ) -> Option<crate::index_lookup_stats::IndexLookUpStatsHandle> {
+        let source = ctx.executor_runtime_stats_source()?;
+        let root = |plans: &[&PhysicalPlan]| plans.last().map_or(plan_id, |plan| i64::from(plan.id()));
+        let index_root = root(index_plans);
+        Some(crate::index_lookup_stats::IndexLookUpStatsHandle {
+            stats: Arc::new(crate::index_lookup_stats::IndexLookUpRunTimeStats::new(ctx.index_lookup_concurrency())),
+            index_scan_basic: (index_root != plan_id).then(|| source.basic_runtime_stats(index_root)).flatten(),
+            source: Arc::clone(source),
+            table_root_plan_id: root(table_plans),
+            plan_id,
+            index_end_recorded: false,
+        })
+    }
+
+    /// Go `getRetTpsForIndexReader`.
+    fn get_ret_tps_for_index_reader(&self) -> Vec<FieldType> {
+        if let Some(check) = &self.shared.check_index_value {
+            return check.idx_col_tps.clone();
+        }
+        let mut tps = crate::builder::by_item_types(&self.by_items);
+        if self.shared.is_common_handle() {
+            tps.extend(self.shared.handle_cols.iter().map(crate::builder::column_type));
+        } else {
+            tps.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+        }
+        if self.shared.need_partition_handle(GetHandleType::FromIndex) {
+            tps.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+        }
+        tps
     }
 
     /// What Go `IndexLookUpExecutor.Close` records once its stats are
@@ -665,9 +631,7 @@ impl IndexLookUpExecutor {
             return Err(ExecError::Internal("the lookup's table plans start with no table scan".into()));
         };
         let shared = Arc::get_mut(&mut self.shared).expect("the checker is built before the lookup runs");
-        let is_common_handle = !(shared.handle_cols.len() == 1
-            && shared.handle_cols[0].id == tidb_model::column::EXTRA_HANDLE_ID)
-            && shared.table_info.read().is_common_handle;
+        let is_common_handle = shared.is_common_handle();
         let mut full_col_len = shared.index.read().columns.len() + v.common_handle_cols.len();
         if !is_common_handle {
             full_col_len += 1;
@@ -687,11 +651,6 @@ impl IndexLookUpExecutor {
         if shared.index.read().global {
             tps.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
         }
-        // Go `getRetTpsForIndexReader` answers `idxColTps`.
-        self.index_types.clone_from(&tps);
-        // Go `needPartitionHandle(getHandleFromTable)`: "execute `admin check
-        // [table|index]` with global index".
-        shared.partition_handle_from_table |= shared.index.read().global;
         // Go `table.FindColumns(e.table.Cols(), colNames, true)`.
         let mut idx_tbl_cols = Vec::with_capacity(is.idx_cols.len());
         for col in is.columns.iter().take(is.idx_cols.len()) {
@@ -737,25 +696,18 @@ impl IndexLookUpExecutor {
     }
 
     /// Go `buildIndexLookUpReaderForIndexJoin` over a dynamically pruned
-    /// partitioned table: the task's partitions (`prunedPartitions`, `None`
-    /// keeps a global index's table), ranges and per-partition ranges
-    /// (`partitionRangeMap`), then `exec.Open`.
+    /// partitioned table: the task's ranges and partitions, then `exec.Open`.
     ///
     /// # Errors
     /// As [`Executor::open`].
-    pub(crate) fn open_for_index_join(
-        &mut self,
-        partitions: Option<Vec<i64>>,
-        ranges: Vec<tidb_ranger::types::Range>,
-        partition_range_map: Option<std::collections::HashMap<i64, Vec<tidb_ranger::types::Range>>>,
-    ) -> Result<(), ExecError> {
-        if let Some(partitions) = partitions {
-            self.table_ids = partitions;
-            self.partition_table_mode = true;
+    pub(crate) fn open_for_index_join(&mut self, result: crate::builder::IndexJoinPartitionRanges) -> Result<(), ExecError> {
+        match result.partitions {
+            crate::builder::IndexJoinPartitions::Global(partition_id_map) => self.partition_id_map = partition_id_map,
+            crate::builder::IndexJoinPartitions::Pruned(partitions) => self.set_pruned_partitions(partitions),
         }
-        self.ranges = ranges;
+        self.ranges = result.ranges;
         self.range_rebuild = None;
-        self.partition_range_map = partition_range_map;
+        self.partition_range_map = result.range_map;
         self.open()
     }
 
@@ -774,7 +726,7 @@ impl IndexLookUpExecutor {
             .iter()
             .enumerate()
             .map(|(idx, ranges)| {
-                let physical_table_id = if self.partition_table_mode {
+                let physical_table_id = if self.shared.partition_table_mode {
                     self.table_ids[idx % self.table_ids.len()]
                 } else {
                     self.shared.physical_table_id
@@ -850,7 +802,7 @@ impl IndexLookUpExecutor {
         )
             .map_err(crate::builder_utils::plan_exec_error)?;
         let mut by_items = self.by_items.clone();
-        let mut index_types = self.index_types.clone();
+        let mut index_types = self.get_ret_tps_for_index_reader();
         // Go `tblScanIdxForRewritePartitionID`.
         let mut tbl_scan_idx_for_rewrite_partition_id = None;
         if self.index_look_up_push_down {
@@ -871,7 +823,7 @@ impl IndexLookUpExecutor {
             }];
             let output_len = self.index_plans.last().and_then(|plan| plan.schema()).map_or(0, |schema| schema.len());
             dag.output_offsets = (0..output_len as u32).collect();
-            if self.partition_table_mode {
+            if self.shared.partition_table_mode {
                 tbl_scan_idx_for_rewrite_partition_id = Some(
                     dag.executors
                         .iter()
@@ -952,7 +904,6 @@ impl IndexLookUpExecutor {
             scanned_keys: 0,
             mem_tracker: index_mem_tracker,
             next_task_id: 0,
-            partition_table_mode: self.partition_table_mode,
             index_look_up_push_down: self.index_look_up_push_down,
             tbl_scan_idx_for_rewrite_partition_id,
             ctx: worker_ctx,
@@ -1038,7 +989,7 @@ impl IndexLookUpExecutor {
 
     /// Go `adaptiveLimitIndexLookupMayNeedMergeSort`.
     fn adaptive_limit_may_need_merge_sort(&self) -> bool {
-        if self.partition_table_mode || !self.grouped_ranges.is_empty() {
+        if self.shared.partition_table_mode || !self.grouped_ranges.is_empty() {
             return true;
         }
         if self.by_items.is_empty() {
@@ -1171,9 +1122,6 @@ struct IndexWorker {
     mem_tracker: Arc<tidb_memory::Tracker>,
     /// Go `lookupTableTask.id`.
     next_task_id: i64,
-    /// Go `partitionTableMode`.
-    partition_table_mode: bool,
-    /// Go `indexPaging`.
     /// Go `indexLookUpPushDown`.
     index_look_up_push_down: bool,
     /// Go `tblScanIdxForRewritePartitionID`: the pushed lookup's table scan,
@@ -1270,7 +1218,7 @@ impl IndexWorker {
         let mut idx = 0;
         while idx < results.len() {
             // Go `tableLookUpTask.partitionTable = prunedPartitions[curResultIdx]`.
-            let partition = self.partition_table_mode.then(|| self.table_ids[idx % self.table_ids.len()]);
+            let partition = self.shared.partition_table_mode.then(|| self.table_ids[idx % self.table_ids.len()]);
             let (source, cost) = &mut results[idx];
             if !self.fetch_handles(source, partition, &mut chk, &handle_offsets, |task, done| sender.dispatch(task, done))? {
                 return Ok(());
@@ -1309,7 +1257,7 @@ impl IndexWorker {
             self.shared.ctx.clone(),
         )?;
         merged.open()?;
-        let partition = self.partition_table_mode.then(|| self.table_ids[0]);
+        let partition = self.shared.partition_table_mode.then(|| self.table_ids[0]);
         let (mut chk, handle_offsets) = self.prepare_handle_fetch();
         let outcome =
             self.fetch_handles(&mut merged, partition, &mut chk, &handle_offsets, |task, done| sender.dispatch(task, done));
@@ -1485,7 +1433,7 @@ impl IndexWorker {
         'results: while outcome.is_ok() && idx < results.len() {
             let (result, cost) = &mut results[idx];
             let cost = *cost;
-            let partition = self.partition_table_mode.then(|| self.table_ids[idx % self.table_ids.len()]);
+            let partition = self.shared.partition_table_mode.then(|| self.table_ids[idx % self.table_ids.len()]);
             loop {
                 if let Some(limit) = self.pushed_limit {
                     if self.scanned_keys >= limit.count + limit.offset {
@@ -1612,7 +1560,7 @@ impl IndexWorker {
     /// Go `getHandleOffsets`.
     fn handle_offsets(&self) -> Vec<usize> {
         let mut num_cols_without_pid = self.index_types.len();
-        if self.shared.partition_handle_from_index {
+        if self.shared.need_partition_handle(GetHandleType::FromIndex) {
             num_cols_without_pid -= 1;
         }
         let handle_cols = self.shared.handle_cols.len();
@@ -1817,10 +1765,7 @@ fn get_handle(
     handle_idx: &[usize],
     tp: GetHandleType,
 ) -> Result<Handle, ExecError> {
-    let is_common_handle = !(shared.handle_cols.len() == 1
-        && shared.handle_cols[0].id == tidb_model::column::EXTRA_HANDLE_ID)
-        && shared.table_info.read().is_common_handle;
-    let mut handle = if is_common_handle {
+    let mut handle = if shared.is_common_handle() {
         let mut datums: Vec<Datum> = Vec::with_capacity(handle_idx.len());
         for (i, &idx) in handle_idx.iter().enumerate() {
             let mut rtp = shared.handle_cols[i]
@@ -1853,11 +1798,7 @@ fn get_handle(
         let idx = handle_idx.first().copied().unwrap_or(0);
         Handle::Int(tidb_kv::IntHandle::new(row.get_int64(idx)))
     };
-    let partition_handle = match tp {
-        GetHandleType::FromIndex => shared.partition_handle_from_index,
-        GetHandleType::FromTable => shared.partition_handle_from_table,
-    };
-    if partition_handle {
+    if shared.need_partition_handle(tp) {
         let pid = row.get_int64(row.len() - 1);
         handle = Handle::Partition(tidb_kv::PartitionHandle::new(pid, Some(handle)));
     }
@@ -2242,17 +2183,11 @@ impl Executor for SelectResultExec {
     }
 }
 
-/// Go `indexUsageReporter.reportCopIndexUsageForTable(e.table, e.index.ID,
-/// e.idxPlans[0].ID())`'s source.
-impl tidb_executor_internal_exec::table_access::TableAccess for IndexLookUpExecutor {
+impl Executor for IndexLookUpExecutor {
+    /// Go `indexUsageReporter.reportCopIndexUsageForTable(e.table, e.index.ID,
+    /// e.idxPlans[0].ID())`'s source.
     fn index_usage_plan_id(&self) -> Option<i64> {
         Some(self.shared.index_scan_plan_id as i64)
-    }
-}
-
-impl Executor for IndexLookUpExecutor {
-    fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
-        Some(self)
     }
 
     /// Go `IndexLookUpExecutor.Detach`: its context becomes static; it has no child.

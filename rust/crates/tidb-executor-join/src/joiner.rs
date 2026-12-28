@@ -39,35 +39,10 @@
 //! different output rows, and only the joiner that evaluated the condition
 //! knows which happened.
 //!
-//! SEED SCOPE. `pkg/executor/join` is a large package; this file is
-//! `joiner.go` and nothing else. LANDED here: the [`Joiner`] trait, its nine
-//! implementations (`semiJoiner`, `antiSemiJoiner`, `nullAwareAntiSemiJoiner`,
-//! `leftOuterSemiJoiner`, `antiLeftOuterSemiJoiner`,
-//! `nullAwareAntiLeftOuterSemiJoiner`, `leftOuterJoiner`, `rightOuterJoiner`,
-//! `innerJoiner`), the shared `baseJoiner` state and its
-//! `makeJoinRowToChunk`/`makeShallowJoinRow`/`filter`/
-//! `filterAndCheckOuterRowStatus`/`Clone` helpers, `NewJoiner`, `JoinerType`,
-//! `outerRowStatusFlag` and `NAAJType`. NOT landed by this file (each is its
-//! own Go file and its own unit): `base_join_probe.go`, `hash_join_v1.go`,
-//! `hash_join_v2.go`, `hash_join_base.go`, `hash_join_spill*.go`,
-//! `merge_join.go`, `index_lookup_*join.go`, the per-type `*_join_probe.go`
-//! v2 probes, `hash_table_v1.go`, `hash_join_stats.go`, `concurrent_map.go`.
-//! `hash_table_v2.go`, `join_row_table.go`, `row_table_builder.go`,
-//! `join_table_meta.go` and `tagged_ptr.go` already live in `tidb-exec`.
-//!
-//! REUSE. The pairing engine this crate already ships is
-//! `crate::join::JoinExec`, which inlines a fused subset of these semantics
-//! (`crate::join::JoinKind`, `emit_outer_row`) for the five join kinds its
-//! driver can build. That executor is untouched: this module is the faithful
-//! `joiner.go` surface, and it is the one a v2 probe or a full `hash_join_v1`
-//! port would be written against. The two are deliberately not merged yet --
-//! folding `JoinExec` onto `Joiner` changes the wired engine's behaviour and
-//! is a separate, testable step.
-//!
 //! NARROWINGS, each named:
 //!
 //! - `sessionctx.Context` is replaced by a [`Columns`] evaluation context,
-//!   which is the same substitution `crate::join::JoinExec` makes. The
+//!   as in the executors. The
 //!   session-variable reads Go does inside the joiner
 //!   (`MaxChunkSize`, `InitChunkSize`, `EnableVectorizedExpression`) become
 //!   explicit constructor arguments, because no `SessionVars` is reachable
@@ -84,14 +59,13 @@
 //! - `Joiner::join_type` replaces Go's `JoinerType` type switch: Rust has no
 //!   equivalent of a type switch over trait objects, so each implementation
 //!   reports its own type. Go's function maps every non-listed joiner to
-//!   `InnerJoin`; here the two null-aware joiners report their own
-//!   (`AntiSemiJoin` / `AntiLeftOuterSemiJoin`) rather than Go's `InnerJoin`
-//!   fallthrough, which is a Go artifact of the switch listing only the
-//!   non-null-aware types.
+//!   `InnerJoin`; here the null-aware anti semi joiner reports its own
+//!   `AntiSemiJoin` rather than Go's `InnerJoin` fallthrough, which is a Go
+//!   artifact of the switch not listing it.
 //! - Go's `TryToMatchInners(..., opt ...NAAJType)` variadic becomes a single
 //!   [`NAAJType`] argument. `NAAJType::Unknown` is Go's zero value; Go would
 //!   panic on `opt[0]` with no argument, whereas
-//!   `nullAwareAntiLeftOuterSemiJoiner::on_match` here emits nothing for
+//!   `nullAwareOuterSemiJoiner::on_match` here emits nothing for
 //!   `Unknown` (its `switch` has no default arm).
 //! - `logutil.BgLogger().Debug("InlineProjection", ...)` in `NewJoiner` is
 //!   dropped: there is no logger on this path.
@@ -109,8 +83,9 @@ use tidb_exprctx::Columns;
 
 use tidb_driver_error::ExecError;
 
-/// Go `plannerbase.JoinType` (`pkg/planner/core/base`), restricted to the
-/// values `NewJoiner` accepts.
+/// Go `plannerbase.JoinType` (`pkg/planner/core/base`). `NewJoiner` accepts
+/// all but the full outer join, whose hash join builds a left and a right
+/// outer one.
 ///
 /// It is declared here rather than imported because the planner's own type is
 /// not part of this crate's dependency set; the two are kept in sync by name.
@@ -122,6 +97,8 @@ pub enum JoinType {
     LeftOuter,
     /// Go `RightOuterJoin`.
     RightOuter,
+    /// Go `FullOuterJoin`.
+    FullOuter,
     /// Go `SemiJoin`: emit the outer row once when some inner row matches.
     SemiJoin,
     /// Go `AntiSemiJoin`: emit the outer row when NO inner row matches.
@@ -598,6 +575,15 @@ pub trait Joiner: Send {
     }
 }
 
+/// Go `iter.Error()` after a loop over the iterator: a spilled row that
+/// could not be read back ended it early.
+pub(crate) fn iterator_error(iterator: &LendingIterator<'_>) -> Result<(), ExecError> {
+    match iterator.error() {
+        Some(error) => Err(ExecError::SpillFailed(error.to_owned())),
+        None => Ok(()),
+    }
+}
+
 /// How many more rows the caller's output chunk wants, Go's
 /// `chk.RequiredRows() - chk.NumRows()`.
 fn num_to_append(chk: &Chunk) -> usize {
@@ -647,6 +633,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for SemiJoiner<C> {
             }
             inners.next_row();
         }
+        iterator_error(inners)?;
         Ok((false, false))
     }
 
@@ -691,6 +678,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for SemiJoiner<C> {
             outers.next_row();
             budget -= 1;
         }
+        iterator_error(outers)?;
         Ok(())
     }
 
@@ -763,6 +751,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for NullAwareAntiSemiJoiner<C> 
             }
             inners.next_row();
         }
+        iterator_error(inners)?;
         Ok((false, false))
     }
 
@@ -843,6 +832,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiSemiJoiner<C> {
             has_null = has_null || is_null;
             inners.next_row();
         }
+        iterator_error(inners)?;
         Ok((false, has_null))
     }
 
@@ -887,6 +877,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiSemiJoiner<C> {
             outers.next_row();
             budget -= 1;
         }
+        iterator_error(outers)?;
         Ok(())
     }
 
@@ -968,6 +959,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for LeftOuterSemiJoiner<C> {
             has_null = has_null || is_null;
             inners.next_row();
         }
+        iterator_error(inners)?;
         Ok((false, has_null))
     }
 
@@ -1013,6 +1005,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for LeftOuterSemiJoiner<C> {
             outers.next_row();
             budget -= 1;
         }
+        iterator_error(outers)?;
         Ok(())
     }
 
@@ -1045,30 +1038,37 @@ impl<C: Columns + Clone + Send + 'static> Joiner for LeftOuterSemiJoiner<C> {
 }
 
 // ---------------------------------------------------------------------------
-// nullAwareAntiLeftOuterSemiJoiner (`joiner.go:658`)
+// nullAwareOuterSemiJoiner (`joiner.go:739`)
 // ---------------------------------------------------------------------------
 
-/// Go `nullAwareAntiLeftOuterSemiJoiner`: null-aware `NOT IN` in the
-/// left-outer-semi shape. Unlike [`AntiLeftOuterSemiJoiner`], its conditions
-/// hold only the inner filters, so `EvalBool`'s nullness is never consulted --
-/// the NA-EQ nullness arrives as [`NAAJType`] instead.
-pub struct NullAwareAntiLeftOuterSemiJoiner<C: Columns> {
+/// Go `nullAwareOuterSemiJoiner`: the value of a null-aware `IN` or `NOT IN`.
+/// Unlike [`LeftOuterSemiJoiner`] and [`AntiLeftOuterSemiJoiner`], its
+/// conditions hold only the inner filters, so `EvalBool`'s nullness is never
+/// consulted -- the NA-EQ nullness arrives as [`NAAJType`] instead.
+pub struct NullAwareOuterSemiJoiner<C: Columns> {
     base: BaseJoiner<C>,
+    /// `NOT IN`, and not `IN`.
+    anti: bool,
 }
 
-impl<C: Columns + Clone> NullAwareAntiLeftOuterSemiJoiner<C> {
-    /// Go `nullAwareAntiLeftOuterSemiJoiner.onMatch`.
+impl<C: Columns + Clone> NullAwareOuterSemiJoiner<C> {
+    /// Go `matchValue`: the result of an exact match without a NULL.
+    fn match_value(&self) -> i64 {
+        i64::from(!self.anti)
+    }
+
+    /// Go `nullAwareOuterSemiJoiner.onMatch`.
     fn on_match(&self, outer: Row<'_>, chk: &mut Chunk, opt: NAAJType) {
         match opt {
             NAAJType::LeftNotNullRightNotNull => {
-                // Neither side is null: `x NOT IN (x...)` -> (rhs, 0).
+                // Neither side is null: `x IN (x...)` -> 1, `NOT IN` -> 0.
                 let l_wide = chk.append_row_by_col_idxs(outer, self.base.l_used.as_deref());
-                chk.append_int64(l_wide, 0);
+                chk.append_int64(l_wide, self.match_value());
             }
             NAAJType::LeftNotNullRightHasNull
             | NAAJType::LeftHasNullRightHasNull
             | NAAJType::LeftHasNullRightNotNull => {
-                // Either `x NOT IN (null...)` or a null left key: -> (rhs, null).
+                // Either `x IN (null...)` or a null left key -> NULL.
                 let l_wide = chk.append_row_by_col_idxs(outer, self.base.l_used.as_deref());
                 chk.append_null(l_wide);
             }
@@ -1078,7 +1078,7 @@ impl<C: Columns + Clone> NullAwareAntiLeftOuterSemiJoiner<C> {
     }
 }
 
-impl<C: Columns + Clone + Send + 'static> Joiner for NullAwareAntiLeftOuterSemiJoiner<C> {
+impl<C: Columns + Clone + Send + 'static> Joiner for NullAwareOuterSemiJoiner<C> {
     fn try_to_match_inners(
         &mut self,
         outer: Row<'_>,
@@ -1110,6 +1110,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for NullAwareAntiLeftOuterSemiJ
             }
             inners.next_row();
         }
+        iterator_error(inners)?;
         Ok((false, false))
     }
 
@@ -1126,10 +1127,10 @@ impl<C: Columns + Clone + Send + 'static> Joiner for NullAwareAntiLeftOuterSemiJ
     }
 
     fn on_miss_match(&mut self, _has_null: bool, outer: Row<'_>, chk: &mut Chunk) {
-        // Reaching here means no short path fired: `null/x NOT IN (empty set)`
-        // or `x NOT IN (non-empty set without x and without null)`.
+        // No inner row may be equal: `null/x IN (empty set)` or
+        // `x IN (non-empty set without x and without null)`.
         let l_wide = chk.append_row_by_col_idxs(outer, self.base.l_used.as_deref());
-        chk.append_int64(l_wide, 1);
+        chk.append_int64(l_wide, 1 - self.match_value());
     }
 
     fn is_semi_join_without_condition(&self) -> bool {
@@ -1137,7 +1138,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for NullAwareAntiLeftOuterSemiJ
     }
 
     fn join_type(&self) -> JoinType {
-        JoinType::AntiLeftOuterSemiJoin
+        if self.anti { JoinType::AntiLeftOuterSemiJoin } else { JoinType::LeftOuterSemiJoin }
     }
 
     fn join_row_counter(&mut self) -> &mut JoinRowCounter {
@@ -1145,8 +1146,9 @@ impl<C: Columns + Clone + Send + 'static> Joiner for NullAwareAntiLeftOuterSemiJ
     }
 
     fn clone_joiner(&self) -> Box<dyn Joiner> {
-        Box::new(NullAwareAntiLeftOuterSemiJoiner {
+        Box::new(NullAwareOuterSemiJoiner {
             base: self.base.clone_base(),
+            anti: self.anti,
         })
     }
 }
@@ -1203,6 +1205,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiLeftOuterSemiJoiner<C> 
             has_null = has_null || is_null;
             inners.next_row();
         }
+        iterator_error(inners)?;
         Ok((false, has_null))
     }
 
@@ -1248,6 +1251,7 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiLeftOuterSemiJoiner<C> 
             outers.next_row();
             budget -= 1;
         }
+        iterator_error(outers)?;
         Ok(())
     }
 
@@ -1385,6 +1389,7 @@ impl<C: Columns + Clone> RowJoiner<C> {
         if let Some(scratch) = scratch {
             self.base.chk = Some(scratch);
         }
+        iterator_error(inners)?;
         if !conditional {
             return Ok((true, false));
         }
@@ -1453,6 +1458,7 @@ impl<C: Columns + Clone> RowJoiner<C> {
         if let Some(scratch) = scratch {
             self.base.chk = Some(scratch);
         }
+        iterator_error(outers)?;
         outer_row_status.clear();
         outer_row_status.resize(cursor, OuterRowStatusFlag::Matched);
         if !conditional {
@@ -1733,12 +1739,16 @@ pub fn new_joiner<C: Columns + Clone + Send + 'static>(
         }
         JoinType::LeftOuterSemiJoin => {
             base.shallow_row = Some(Chunk::new_chunk_with_capacity(&shallow_row_type, 1));
-            Box::new(LeftOuterSemiJoiner { base })
+            if is_na {
+                Box::new(NullAwareOuterSemiJoiner { base, anti: false })
+            } else {
+                Box::new(LeftOuterSemiJoiner { base })
+            }
         }
         JoinType::AntiLeftOuterSemiJoin => {
             base.shallow_row = Some(Chunk::new_chunk_with_capacity(&shallow_row_type, 1));
             if is_na {
-                Box::new(NullAwareAntiLeftOuterSemiJoiner { base })
+                Box::new(NullAwareOuterSemiJoiner { base, anti: true })
             } else {
                 Box::new(AntiLeftOuterSemiJoiner { base })
             }
@@ -1763,6 +1773,7 @@ pub fn new_joiner<C: Columns + Clone + Send + 'static>(
                 _ => Box::new(InnerJoiner { inner }),
             }
         }
+        JoinType::FullOuter => panic!("unsupported join type in func NewJoiner()"),
     }
 }
 

@@ -2515,27 +2515,67 @@ fn historical_read_batch_schema_data_and_timestamp_lifetime() {
     );
 }
 
+/// Runs `sql` through the node and drains what it answers.
+fn run(
+    session: &mut Session,
+    sql: &str,
+) -> Result<(), tidb_terror::MysqlError> {
+    if session.node_conn().execute_write(sql)?.is_some() {
+        return Ok(());
+    }
+    use crate::domain::resultset_source::ResultSetSource;
+    let mut result = session.node_conn().execute(sql)?;
+    let source = result.source();
+    while !source.next_batch(8).expect("batch").is_empty() {}
+    source.finish().expect("finish");
+    source.close().expect("close");
+    Ok(())
+}
+
+/// Go `executeAdminSetBDRRole` / `executeAdminUnsetBDRRole` write the role in
+/// the session's transaction (`e.Ctx().Txn(true)`), while ADMIN SHOW BDR ROLE
+/// reads it in a new one (`AdminShowBDRRoleExec`): a role set inside a
+/// transaction shows after COMMIT, ROLLBACK undoes it, and a second writer
+/// conflicts. Captured from Go TiDB.
+#[test]
+fn bdr_role_joins_the_sessions_transaction() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(941)).unwrap();
+    let mut other = stack.factory.open_session(session_context(942)).unwrap();
+    let role = |session: &mut Session| displayed(rows(session, "admin show bdr role"));
+
+    session.node_conn().control_transaction("BEGIN").unwrap();
+    run(&mut session, "admin set bdr role primary").unwrap();
+    assert_eq!(role(&mut session), [[""]]);
+    assert_eq!(role(&mut other), [[""]]);
+    session.node_conn().control_transaction("ROLLBACK").unwrap();
+    assert_eq!(role(&mut session), [[""]]);
+
+    run(&mut session, "set autocommit = 0").unwrap();
+    run(&mut session, "admin set bdr role secondary").unwrap();
+    assert_eq!(role(&mut other), [[""]]);
+    session.node_conn().control_transaction("COMMIT").unwrap();
+    assert_eq!(role(&mut other), [["secondary"]]);
+    run(&mut session, "admin unset bdr role").unwrap();
+    assert_eq!(role(&mut session), [["secondary"]]);
+    session.node_conn().control_transaction("COMMIT").unwrap();
+    assert_eq!(role(&mut other), [[""]]);
+    run(&mut session, "set autocommit = 1").unwrap();
+
+    session.node_conn().control_transaction("BEGIN OPTIMISTIC").unwrap();
+    run(&mut session, "admin set bdr role primary").unwrap();
+    run(&mut other, "admin set bdr role secondary").unwrap();
+    let error = session.node_conn().control_transaction("COMMIT").unwrap_err();
+    assert_eq!(error.code, 9007, "{}", error.message);
+    assert_eq!(role(&mut session), [["secondary"]]);
+}
+
 /// Go keeps the BDR role in the meta key `BDRRole`, and refuses a DDL its
 /// role denies: the submitter (`SubmitBatch`'s `IsDenied`) and the ADD /
 /// MODIFY COLUMN builders. A cluster node reads and writes the key in TiKV
 /// meta, and its planner admits each change it publishes the same way.
 #[test]
 fn cluster_bdr_role_lives_in_meta_and_refuses_denied_ddl() {
-    fn run(
-        session: &mut Session,
-        sql: &str,
-    ) -> Result<(), tidb_terror::MysqlError> {
-        if session.node_conn().execute_write(sql)?.is_some() {
-            return Ok(());
-        }
-        use crate::domain::resultset_source::ResultSetSource;
-        let mut result = session.node_conn().execute(sql)?;
-        let source = result.source();
-        while !source.next_batch(8).expect("batch").is_empty() {}
-        source.finish().expect("finish");
-        source.close().expect("close");
-        Ok(())
-    }
     const DENIED: &str =
         "The operation is not allowed while the bdr role of this cluster is set to primary.";
     let (stack, _users) = cop_backed_stack();
@@ -3262,6 +3302,15 @@ fn label_rule_ddl_writes_the_nodes_label_manager() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1018)).unwrap();
     session.node_conn().execute_write("USE test").unwrap();
+    // The stored rule's ID names the store's keyspace; the reader shows it
+    // without (Go `label.RestoreRuleID`).
+    let codec = stack.opener.store().store().keyspace();
+    let manager = tidb_domain_infosync::info_syncer::label_rule_manager();
+    let stored = |table: &str, partition: &str| {
+        let id = tidb_ddl_label::new_rule_id(&codec, "test", table, partition);
+        manager.get_label_rules(&[id.clone()]).unwrap().remove(&id)
+    };
+    let rule = |object: &str| format!("schema/{object}");
     session
         .node_conn()
         .execute_write(
@@ -3286,10 +3335,16 @@ fn label_rule_ddl_writes_the_nodes_label_manager() {
     assert_eq!(
         attributes(&mut session),
         [
-            ["schema/test/t1", "key-range", "\"key=value\""],
-            ["schema/test/t1/p0", "key-range", "\"k2=v2\""],
+            [rule("test/t1"), "key-range".to_owned(), "\"key=value\"".to_owned()],
+            [rule("test/t1/p0"), "key-range".to_owned(), "\"k2=v2\"".to_owned()],
         ]
     );
+    // Another keyspace's rule of a table of the same name and ID is not shown.
+    let mut other = stored("t1", "").expect("the table's rule");
+    assert!(stored("t1", "p0").is_some());
+    other.id = "keyspace/7/schema/test/t1".to_owned();
+    manager.put_label_rule(&other).unwrap();
+    assert_eq!(attributes(&mut session).len(), 2);
     session
         .node_conn()
         .execute_write("RENAME TABLE t1 TO t2")
@@ -3301,17 +3356,18 @@ fn label_rule_ddl_writes_the_nodes_label_manager() {
     assert_eq!(
         attributes(&mut session),
         [
-            ["schema/test/t2", "key-range", "\"key=value\""],
-            ["schema/test/t2/p0", "key-range", "\"k2=v2\""],
+            [rule("test/t2"), "key-range".to_owned(), "\"key=value\"".to_owned()],
+            [rule("test/t2/p0"), "key-range".to_owned(), "\"k2=v2\"".to_owned()],
         ]
     );
+    assert!(stored("t1", "").is_none() && stored("t2", "").is_some());
     session
         .node_conn()
         .execute_write("ALTER TABLE t2 ATTRIBUTES=DEFAULT")
         .unwrap();
     assert_eq!(
         attributes(&mut session),
-        [["schema/test/t2/p0", "key-range", "\"k2=v2\""]]
+        [[rule("test/t2/p0"), "key-range".to_owned(), "\"k2=v2\"".to_owned()]]
     );
     let error = session
         .node_conn()
@@ -3346,8 +3402,8 @@ fn label_rule_ddl_writes_the_nodes_label_manager() {
         .execute_write("DROP DATABASE d2")
         .unwrap();
     assert_eq!(
-        tidb_domain_infosync::info_syncer::label_rule_manager()
-            .get_label_rules(&["schema/d2/x".to_owned()])
+        manager
+            .get_label_rules(&[tidb_ddl_label::new_rule_id(&codec, "d2", "x", "")])
             .unwrap()
             .len(),
         0
@@ -7364,13 +7420,9 @@ fn test_drop_schema_deletes_only_existing_label_rules() {
     rows(&mut tk, "alter table t1 attributes=\"merge_option=allow\"");
     rows(&mut tk, "alter table t1 partition p0 attributes=\"merge_option=deny\"");
     rows(&mut tk, "alter table t3 attributes=\"merge_option=deny\"");
-    let rule_id = |table: &str, partition: &str| {
-        if partition.is_empty() {
-            format!("schema/drop_db/{table}")
-        } else {
-            format!("schema/drop_db/{table}/{partition}")
-        }
-    };
+    // The IDs of the rules in PD depend on the keyspace of the store.
+    let codec = stack.opener.store().store().keyspace();
+    let rule_id = |table: &str, partition: &str| tidb_ddl_label::new_rule_id(&codec, "drop_db", table, partition);
     let mut expected = vec![rule_id("t1", ""), rule_id("t1", "p0"), rule_id("t3", "")];
     // The existing rules are looked up in batches of 10000 tables and
     // partitions, so use enough partitions for two batches, with rules at the

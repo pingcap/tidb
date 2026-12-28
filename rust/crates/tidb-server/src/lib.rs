@@ -14,7 +14,7 @@
 
 //! MySQL connection dispatch and SQL node lifecycle.
 //!
-//! [`mysql_connection`] decodes protocol commands and dispatches queries,
+//! [`conn`] decodes protocol commands and dispatches queries,
 //! transaction control and prepared statements through the shared session.
 //! [`SqlNode`] owns the listener and connection lifecycle. Authentication
 //! passes through [`ConfiguredUserStore`] and the shared privilege registry.
@@ -52,7 +52,6 @@ pub mod binary_params;
 pub mod prepared_statement;
 mod proxy_protocol;
 pub mod error_packet;
-pub mod command;
 /// Result-set packets: column definitions, rows and EOF.
 pub mod resultset;
 pub mod server_errors;
@@ -79,7 +78,9 @@ mod dxf_handler;
 mod keyspace_jobs;
 mod ddl_check_handler;
 pub mod main_flags;
-mod mysql_connection;
+mod conn;
+mod conn_stmt;
+mod conn_stmt_retry;
 pub mod node_flags;
 mod mysql_tls;
 mod tls_conn;
@@ -118,7 +119,7 @@ mod status_transport;
 mod user_connections;
 pub use auth_exchange::{
     decode_client_packet, AuthClientResponse, AuthExchangeError, AuthMoreData, AuthSwitchRequest,
-    AUTH_MORE_DATA_PREFIX, AUTH_SWITCH_REQUEST,
+    AUTH_MORE_DATA_PREFIX, 
 };
 pub use auth_plugin_registry::{
     AuthPluginAdmission, AuthPluginDescriptor, AuthPluginRegistry, AuthPluginRegistryError,
@@ -129,14 +130,14 @@ pub use configured_user_store::{
     AuthenticatedIdentity, AuthenticationFailure, ConfiguredUserStore, ConfiguredUserStoreError,
 };
 pub use handshake::{
-    negotiate_capabilities, parse_response, parse_response_body, parse_response_body_into,
+    parse_response, parse_response_body, parse_response_body_into,
     parse_response_header, parse_response_header_into, HandshakeError, HandshakeResponseHeader,
     InitialHandshake,
 };
 pub use handshake_response::{HandshakeResponse41, WireString};
 pub use client_socket::ClientSocket;
 
-pub use mysql_connection::{
+pub use conn::{
     serve_mysql_connection, serve_mysql_connection_with_tls, ConnectionCommandCounts,
     ConnectionExit, ConnectionReport, MysqlConnectionError,
 };

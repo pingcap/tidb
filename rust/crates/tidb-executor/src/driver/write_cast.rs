@@ -73,6 +73,11 @@ pub(crate) fn materialize_generated_for_write(
     policy: GeneratedWrite,
     planned: Option<&[Option<Expression>]>,
 ) -> Result<(), DriverError> {
+    // A statement row holds the visible columns; generation fills the
+    // hidden ones in their `TableInfo.Columns` places.
+    if row.len() < table.columns().len() {
+        *row = table.stored_row(std::mem::take(row));
+    }
     materialize_generated_for_write_selected(table, row, ctx, policy, planned, None, None)
 }
 
@@ -85,7 +90,7 @@ pub(crate) fn materialize_generated_for_write(
 /// planner did not build.
 pub(crate) fn materialize_generated_for_write_selected(
     table: &tidb_table::tables::TableCommon,
-    row: &mut Vec<Datum>,
+    row: &mut [Datum],
     ctx: &crate::StmtContext,
     policy: GeneratedWrite,
     planned: Option<&[Option<Expression>]>,
@@ -93,11 +98,6 @@ pub(crate) fn materialize_generated_for_write_selected(
     database: Option<&str>,
 ) -> Result<(), DriverError> {
     let columns = table.columns();
-    // A statement row holds the visible columns; generation fills the
-    // hidden ones in their `TableInfo.Columns` places.
-    if row.len() < columns.len() {
-        *row = table.stored_row(std::mem::take(row));
-    }
     use tidb_table::generated_column::GeneratedColumnSlot as _;
     let nothing_to_generate = match (planned, listed) {
         (None, Some(listed)) => listed.is_empty(),
@@ -114,7 +114,7 @@ pub(crate) fn materialize_generated_for_write_selected(
 #[inline(never)] // seldom run: kept out of its hot caller
 fn generate_columns(
     table: &tidb_table::tables::TableCommon,
-    row: &mut Vec<Datum>,
+    row: &mut [Datum],
     ctx: &crate::StmtContext,
     policy: GeneratedWrite,
     planned: Option<&[Option<Expression>]>,

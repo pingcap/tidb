@@ -25,6 +25,74 @@ pub trait SimpleExec: crate::admin::AdminExec {
     /// server's TLS config swap.
     fn reload_tls(&mut self, no_rollback_on_error: bool) -> Result<(), DriverError>;
 
+    /// Go `executeAlterInstance`.
+    fn execute_alter_instance(&mut self, alter: &tidb_ast::AlterInstanceStmt) -> Result<(), DriverError> {
+        tidb_logutil::bg_logger().info(
+            "execute reload tls",
+            &[tidb_log::Field::new("NoRollbackOnError", tidb_log::Value::Bool(alter.no_rollback_on_error))],
+        );
+        self.reload_tls(alter.no_rollback_on_error)
+    }
+
+    /// Go `executeFlush`.
+    fn execute_flush(&mut self, flush: &tidb_ast::FlushStmt) -> Result<(), DriverError> {
+        match &flush.target {
+            tidb_ast::FlushStmtType::Tables { tables, read_lock } => {
+                // Go `Preprocess` resolves the statement's table names.
+                for path in tables {
+                    let (database, name) = self.split_table_path(path)?;
+                    self.with_catalog_mut(|catalog| {
+                        catalog.table_by_name(&tidb_hack::go_to_lower(&database), &name)?;
+                        Ok(())
+                    })?;
+                }
+                if *read_lock {
+                    // Go returns this as a plain error, double space and all.
+                    return Err(DriverError::unsupported(
+                        "FLUSH TABLES WITH READ LOCK is not supported.  Please use @@tidb_snapshot",
+                    ));
+                }
+            }
+            tidb_ast::FlushStmtType::Privileges => self.flush_privileges()?,
+            // Go `plugin.NotifyFlush` fails for a name no loaded plugin
+            // answers to, and no plugin framework runs here.
+            tidb_ast::FlushStmtType::TiDbPlugins(plugins) => {
+                if let Some(name) = plugins.first() {
+                    return Err(DriverError::unsupported(format!("plugin '{name}' not found")));
+                }
+            }
+            tidb_ast::FlushStmtType::Status => self.session_vars_mut().keys_examined = 0,
+            tidb_ast::FlushStmtType::ClientErrorsSummary => {
+                let scope = if tidb_keyspace::is_multi_keyspace_mode() { self.slow_query_keyspace() } else { String::new() };
+                tidb_errno::infoschema::flush_stats_in(&scope);
+            }
+            // Go `executeFlushStatsDelta` dumps the domain's buffered deltas:
+            // the session's node routes the statement to its statistics
+            // service.
+            tidb_ast::FlushStmtType::StatsDelta { .. } => {
+                return Err(DriverError::unsupported("statistics statements run on the session's node"));
+            }
+            tidb_ast::FlushStmtType::Hosts | tidb_ast::FlushStmtType::Logs(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Go `executeAdmin`.
+    fn execute_admin(&mut self, admin: &tidb_ast::AdminStmt) -> Result<Option<StmtOutput>, DriverError> {
+        match admin {
+            tidb_ast::AdminStmt::Reload(tidb_ast::AdminReloadKind::Statistics) => {
+                return Err(DriverError::Mysql(crate::MysqlError::unknown(
+                    "Extended statistics feature has been removed",
+                )));
+            }
+            tidb_ast::AdminStmt::FlushPlanCache(scope) => self.execute_admin_flush_plan_cache(*scope)?,
+            tidb_ast::AdminStmt::SetBdrRole(role) => self.execute_admin_set_bdr_role(*role)?,
+            tidb_ast::AdminStmt::UnsetBdrRole => self.execute_admin_unset_bdr_role()?,
+            _ => return Ok(None),
+        }
+        Ok(Some(StmtOutput::Done(true)))
+    }
+
     /// Go `SimpleExec.Next`: one arm per statement type.
     fn simple_next(&mut self, stmt: &tidb_ast::Stmt) -> Result<Option<StmtOutput>, DriverError> {
         match stmt {
@@ -40,15 +108,12 @@ pub trait SimpleExec: crate::admin::AdminExec {
                     Ok(Some(StmtOutput::Affected(0)))
                 }
                 tidb_ast::SessionStmt::SetDefaultRole(set_default) => {
-                    self.set_default_role_stmt(set_default)?;
-                    self.notify_update_privilege(
-                        set_default.users.iter().map(|user| user.user.clone()).collect(),
-                    )?;
+                    self.execute_set_default_role(set_default)?;
                     Ok(Some(StmtOutput::Affected(0)))
                 }
                 // `SET PASSWORD` writes `mysql.user`, not a variable.
                 tidb_ast::SessionStmt::SetPassword(set_password) => {
-                    self.set_password_stmt(set_password)?;
+                    self.execute_set_pwd(set_password)?;
                     Ok(Some(StmtOutput::Affected(0)))
                 }
                 tidb_ast::SessionStmt::SetSessionStates(set) => {
@@ -90,33 +155,19 @@ pub trait SimpleExec: crate::admin::AdminExec {
                     if_exists,
                     users,
                 } => {
-                    self.drop_user_stmt(*is_role, *if_exists, users)?;
-                    self.notify_update_privilege(users.iter().map(|user| user.user.clone()).collect())?;
+                    self.execute_drop_user(*is_role, *if_exists, users)?;
                     Ok(Some(StmtOutput::Affected(0)))
                 }
                 tidb_ast::AdminStmt::AlterInstance(alter) => {
-                    tidb_logutil::bg_logger().info(
-                        "execute reload tls",
-                        &[tidb_log::Field::new("NoRollbackOnError", tidb_log::Value::Bool(alter.no_rollback_on_error))],
-                    );
-                    self.reload_tls(alter.no_rollback_on_error)?;
+                    self.execute_alter_instance(alter)?;
                     Ok(Some(StmtOutput::Affected(0)))
                 }
                 tidb_ast::AdminStmt::AlterUser(alter) => {
-                    self.alter_user_stmt(alter)?;
-                    self.notify_update_privilege(
-                        alter.users.iter().map(|spec| spec.user.user.clone()).collect(),
-                    )?;
+                    self.execute_alter_user(alter)?;
                     Ok(Some(StmtOutput::Affected(0)))
                 }
                 tidb_ast::AdminStmt::RenameUser { pairs } => {
-                    self.rename_user_stmt(pairs)?;
-                    self.notify_update_privilege(
-                        pairs
-                            .iter()
-                            .flat_map(|pair| [pair.old_user.user.clone(), pair.new_user.user.clone()])
-                            .collect(),
-                    )?;
+                    self.execute_rename_user(pairs)?;
                     Ok(Some(StmtOutput::Affected(0)))
                 }
                 tidb_ast::AdminStmt::CreateRole {
@@ -131,7 +182,34 @@ pub trait SimpleExec: crate::admin::AdminExec {
                 // refused it, or noted `IF EXISTS`; the executor does nothing
                 // and the open transaction stays.
                 tidb_ast::AdminStmt::DropProcedure(_) => Ok(Some(StmtOutput::Affected(0))),
-                _ => self.admin_next(admin),
+                tidb_ast::AdminStmt::GrantRole(grant) => {
+                    self.execute_grant_role(grant)?;
+                    Ok(Some(StmtOutput::Affected(0)))
+                }
+                tidb_ast::AdminStmt::RevokeRole(revoke) => {
+                    self.execute_revoke_role(revoke)?;
+                    Ok(Some(StmtOutput::Affected(0)))
+                }
+                tidb_ast::AdminStmt::Flush(flush) => {
+                    self.execute_flush(flush)?;
+                    Ok(Some(StmtOutput::Done(true)))
+                }
+                tidb_ast::AdminStmt::Kill(kill) => self.execute_kill_stmt(kill),
+                // We just ignore it.
+                tidb_ast::AdminStmt::Binlog(_) => Ok(Some(StmtOutput::Affected(0))),
+                tidb_ast::AdminStmt::ServerControl(_) => {
+                    crate::admin::execute_shutdown(self.session_vars().connection_id.unwrap_or(0));
+                    Ok(Some(StmtOutput::Affected(0)))
+                }
+                tidb_ast::AdminStmt::AlterRange(range) => {
+                    self.execute_alter_range(range)?;
+                    Ok(Some(StmtOutput::Affected(0)))
+                }
+                tidb_ast::AdminStmt::DropQueryWatch(drop) => {
+                    self.execute_drop_query_watch(drop)?;
+                    Ok(Some(StmtOutput::Done(true)))
+                }
+                _ => self.execute_admin(admin),
             },
             _ => Ok(None),
         }

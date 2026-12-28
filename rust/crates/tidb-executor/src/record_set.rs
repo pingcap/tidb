@@ -106,7 +106,7 @@ impl PendingQuery {
     /// whose EOF publishes the found rows (Go `recordSet.Next`), then
     /// finishes it. The caller publishes the statement's completion.
     fn collect<S: RecordSetSession>(self, session: &mut S) -> Result<StmtOutput, DriverError> {
-        session.set_last_result_names(
+        session.set_output_names(
             self.record_set.output_names().clone(),
             self.record_set.current_db(),
         );
@@ -405,9 +405,6 @@ pub trait RecordSetSession: crate::stmt_ctx_build::ResetContextOfStmt {
     fn clear_statement_snapshot(&mut self);
     /// Moves the statement context's warnings onto the session.
     fn drain_eval_warnings(&mut self, ctx: &StmtContext);
-    /// The result's column names and current database, which the next
-    /// statement's `SHOW FIELDS`-style readers report.
-    fn set_last_result_names(&mut self, names: tidb_datatype::OutputNames, current_db: &str);
     /// Go `ExecStmt.FinishExecuteStmt`: the statement's completion state.
     fn finish_statement_state(&mut self, result: &Result<StatementCompletion, DriverError>);
     /// Go `recordSet.Next` at EOF: `StmtCtx.SetFoundRows(rows)`, and

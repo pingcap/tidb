@@ -185,7 +185,7 @@ pub fn new_pitr_coll(ctx: &Context, deps: &PitrCollDep) -> Result<PitrCollector>
     let pd = Arc::clone(&deps.pd_cli);
     let tso = move |ctx: &Context| -> Result<u64> {
         let (l, o) = pd.get_ts(ctx)?;
-        Ok(crate::pdclient::compose_ts(l, o))
+        Ok(tikv_client::oracle::compose_ts(l, o))
     };
     let t = tso(ctx)?;
     let restore_storage = tidb_objstore::create(ctx, &deps.storage, false).map_err(objstore_err)?;

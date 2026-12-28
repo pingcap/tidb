@@ -11,6 +11,8 @@ description = "Go master pkg/mvservice: the materialized view refresh, MV log pu
 workspace = true
 
 [dependencies]
+tikv-client.workspace = true
+tidb-errno = { path = "../tidb-errno" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 chrono = { workspace = true }
 tidb-cpu = { path = "../tidb-cpu" }

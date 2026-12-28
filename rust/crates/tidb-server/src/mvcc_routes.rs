@@ -68,7 +68,6 @@ pub fn mvcc_response(path: &str, store: &dyn RegionStore, schema: &Schema) -> Op
 }
 
 #[derive(Serialize)]
-#[cfg(feature = "failpoints")]
 struct RowKeyDeleteResponse {
     key: String,
 }
@@ -77,7 +76,6 @@ struct RowKeyDeleteResponse {
 /// `/test/delete/rowkey/{db}/{table}` and
 /// `/test/delete/indexkey/{db}/{table}/{index}`: POST deletes the row's
 /// record key, or its index entry, in a new internal `tools` transaction.
-#[cfg(feature = "failpoints")]
 pub fn delete_key_response(
     path: &str,
     request: &str,
@@ -100,7 +98,6 @@ pub fn delete_key_response(
     }))
 }
 
-#[cfg(feature = "failpoints")]
 fn handle_delete_key(
     schema: &Schema,
     transactions: &std::sync::Arc<dyn tidb_domain_core::cluster_transactions::ClusterTransactions>,

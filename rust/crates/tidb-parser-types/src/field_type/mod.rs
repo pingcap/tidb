@@ -19,10 +19,12 @@ mod memory;
 mod names;
 
 pub use tidb_charset::CharsetName;
+use tidb_mysql::types as mysql;
 use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::EvalType;
 use tidb_charset::{Charset, Collation};
 use tidb_goruntime::GoString;
+use tidb_mysql::consts::{MaxDecimalScale, MaxDecimalWidth};
 use tidb_parser_format::output_format;
 use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
@@ -69,10 +71,6 @@ pub const fn field_type_has_charset(code: FieldTypeCode, flags: u32) -> bool {
 
 /// Source sentinel for unspecified field length or decimal scale.
 pub const UNSPECIFIED_LENGTH: i64 = -1;
-/// MySQL's maximum DECIMAL scale accepted by parser field metadata.
-pub const MAX_DECIMAL_SCALE: i64 = 30;
-/// MySQL's maximum DECIMAL precision accepted by parser field metadata.
-pub const MAX_DECIMAL_WIDTH: i64 = 65;
 /// Variable-width storage sentinel from the source package.
 pub const VAR_STORAGE_LEN: i64 = -1;
 
@@ -99,57 +97,57 @@ pub struct FieldTypeFlags;
 
 impl FieldTypeFlags {
     /// Column is declared NOT NULL.
-    pub const NOT_NULL: u32 = 1 << 0;
+    pub const NOT_NULL: u32 = mysql::NotNullFlag as u32;
     /// Column participates in a primary key.
-    pub const PRI_KEY: u32 = 1 << 1;
+    pub const PRI_KEY: u32 = mysql::PriKeyFlag as u32;
     /// Column has a unique-key flag.
-    pub const UNIQUE_KEY: u32 = 1 << 2;
+    pub const UNIQUE_KEY: u32 = mysql::UniqueKeyFlag as u32;
     /// Column participates in a non-unique key.
-    pub const MULTIPLE_KEY: u32 = 1 << 3;
+    pub const MULTIPLE_KEY: u32 = mysql::MultipleKeyFlag as u32;
     /// Field is represented as a BLOB family type.
-    pub const BLOB: u32 = 1 << 4;
+    pub const BLOB: u32 = mysql::BlobFlag as u32;
     /// Numeric field uses unsigned interpretation.
-    pub const UNSIGNED: u32 = 1 << 5;
+    pub const UNSIGNED: u32 = mysql::UnsignedFlag as u32;
     /// Numeric field uses zero-filled display.
-    pub const ZEROFILL: u32 = 1 << 6;
+    pub const ZEROFILL: u32 = mysql::ZerofillFlag as u32;
     /// Field uses binary string semantics.
-    pub const BINARY: u32 = 1 << 7;
+    pub const BINARY: u32 = mysql::BinaryFlag as u32;
     /// Field is an ENUM.
-    pub const ENUM: u32 = 1 << 8;
+    pub const ENUM: u32 = mysql::EnumFlag as u32;
     /// Column is auto-incrementing.
-    pub const AUTO_INCREMENT: u32 = 1 << 9;
+    pub const AUTO_INCREMENT: u32 = mysql::AutoIncrementFlag as u32;
     /// Column has timestamp semantics.
-    pub const TIMESTAMP: u32 = 1 << 10;
+    pub const TIMESTAMP: u32 = mysql::TimestampFlag as u32;
     /// Field is a SET.
-    pub const SET: u32 = 1 << 11;
+    pub const SET: u32 = mysql::SetFlag as u32;
     /// Column has no default value.
-    pub const NO_DEFAULT_VALUE: u32 = 1 << 12;
+    pub const NO_DEFAULT_VALUE: u32 = mysql::NoDefaultValueFlag as u32;
     /// Column updates to the current time automatically.
-    pub const ON_UPDATE_NOW: u32 = 1 << 13;
+    pub const ON_UPDATE_NOW: u32 = mysql::OnUpdateNowFlag as u32;
     /// Column is part of a partition key.
-    pub const PART_KEY: u32 = 1 << 14;
+    pub const PART_KEY: u32 = mysql::PartKeyFlag as u32;
     /// Numeric field flag alias used by the source.
-    pub const NUM: u32 = 1 << 15;
+    pub const NUM: u32 = mysql::NumFlag as u32;
     /// Group flag alias sharing the NUM bit.
-    pub const GROUP: u32 = 1 << 15;
+    pub const GROUP: u32 = mysql::GroupFlag as u32;
     /// Field has a unique constraint.
-    pub const UNIQUE: u32 = 1 << 16;
+    pub const UNIQUE: u32 = mysql::UniqueFlag as u32;
     /// Binary comparison is requested.
-    pub const BIN_CMP: u32 = 1 << 17;
+    pub const BIN_CMP: u32 = mysql::BinCmpFlag as u32;
     /// Parser should convert the field to JSON.
-    pub const PARSE_TO_JSON: u32 = 1 << 18;
+    pub const PARSE_TO_JSON: u32 = mysql::ParseToJSONFlag as u32;
     /// Field represents a boolean value.
-    pub const IS_BOOLEAN: u32 = 1 << 19;
+    pub const IS_BOOLEAN: u32 = mysql::IsBooleanFlag as u32;
     /// Prevent implicit NULL insertion.
-    pub const PREVENT_NULL_INSERT: u32 = 1 << 20;
+    pub const PREVENT_NULL_INSERT: u32 = mysql::PreventNullInsertFlag as u32;
     /// ENUM/SET values may be represented as integers.
-    pub const ENUM_SET_AS_INT: u32 = 1 << 21;
+    pub const ENUM_SET_AS_INT: u32 = mysql::EnumSetAsIntFlag as u32;
     /// Index metadata marks this field for removal.
-    pub const DROP_COLUMN_INDEX: u32 = 1 << 22;
+    pub const DROP_COLUMN_INDEX: u32 = mysql::DropColumnIndexFlag as u32;
     /// Field is generated from an expression.
-    pub const GENERATED_COLUMN: u32 = 1 << 23;
+    pub const GENERATED_COLUMN: u32 = mysql::GeneratedColumnFlag as u32;
     /// Charset was introduced with an underscore introducer.
-    pub const UNDERSCORE_CHARSET: u32 = 1 << 24;
+    pub const UNDERSCORE_CHARSET: u32 = mysql::UnderScoreCharsetFlag as u32;
 }
 
 /// MySQL field type codes needed by the currently supported datum domain.
@@ -728,9 +726,9 @@ impl FieldType {
             return true;
         }
         self.decimal >= 0
-            && self.decimal <= MAX_DECIMAL_SCALE
+            && self.decimal <= MaxDecimalScale
             && self.flen > 0
-            && self.flen <= MAX_DECIMAL_WIDTH
+            && self.flen <= MaxDecimalWidth
             && self.flen >= self.decimal
     }
 
@@ -978,10 +976,10 @@ impl FieldType {
         self.is_string() && !self.is_binary_string()
     }
 
-    /// Mirrors `pkg/types/etc.go::NeedRestoredData` with the new-collation
-    /// switch enabled, as used by current TiDB storage paths.
+    /// Go `types.NeedRestoredData`: under the collation mode the cluster runs
+    /// in.
     pub fn need_restored_data(&self) -> bool {
-        self.need_restored_data_with_collation(true)
+        self.need_restored_data_with_collation(tidb_charset::charset::new_collation_enabled())
     }
 
     /// Mirrors `pkg/types/etc.go::NeedRestoredDataWithCollate` for the
@@ -1006,7 +1004,7 @@ impl FieldType {
     /// Mirrors `FieldType.SetFlenUnderLimit`.
     pub fn set_flen_under_limit(&mut self, flen: i64) {
         self.flen = if self.code() == FieldTypeCode::NewDecimal {
-            flen.min(MAX_DECIMAL_WIDTH)
+            flen.min(MaxDecimalWidth)
         } else {
             flen
         };
@@ -1015,7 +1013,7 @@ impl FieldType {
     /// Mirrors `FieldType.SetDecimalUnderLimit`.
     pub fn set_decimal_under_limit(&mut self, decimal: i64) {
         self.decimal = if self.code() == FieldTypeCode::NewDecimal {
-            decimal.min(MAX_DECIMAL_SCALE)
+            decimal.min(MaxDecimalScale)
         } else {
             decimal
         };
@@ -1122,21 +1120,21 @@ impl FieldType {
             return;
         }
         if old.decimal < 0 {
-            self.decimal = MAX_DECIMAL_SCALE;
+            self.decimal = MaxDecimalScale;
         } else {
             self.set_decimal_under_limit(old.decimal + decimal_delta);
         }
         self.flen = if old.flen < 0 {
-            MAX_DECIMAL_WIDTH
+            MaxDecimalWidth
         } else {
             (old.flen
                 + flen_delta
                 + if old.decimal < 0 {
-                    MAX_DECIMAL_SCALE
+                    MaxDecimalScale
                 } else {
                     0
                 })
-            .min(MAX_DECIMAL_WIDTH)
+            .min(MaxDecimalWidth)
         };
     }
 
@@ -1462,9 +1460,10 @@ mod tests {
     use std::hash::{Hash, Hasher};
 
     use super::{
-        FieldType, FieldTypeCode, FieldTypeFlags, MAX_DECIMAL_SCALE, MAX_DECIMAL_WIDTH,
+        FieldType, FieldTypeCode, FieldTypeFlags, 
         UNSPECIFIED_LENGTH,
     };
+    use tidb_mysql::consts::{MaxDecimalScale, MaxDecimalWidth};
 
     // The Go-compatible mutators (SetFlag/AddFlag/AndFlag/ToggleFlag/DelFlag,
     // SetFlen/SetDecimal, SetCharset/SetCollate, SetElems).
@@ -2075,12 +2074,12 @@ mod tests {
             .with_decimal(2)
             .is_decimal_valid());
         assert!(!FieldType::new(FieldTypeCode::NewDecimal)
-            .with_flen(MAX_DECIMAL_WIDTH + 1)
+            .with_flen(MaxDecimalWidth + 1)
             .with_decimal(2)
             .is_decimal_valid());
         assert!(!FieldType::new(FieldTypeCode::NewDecimal)
             .with_flen(10)
-            .with_decimal(MAX_DECIMAL_SCALE + 1)
+            .with_decimal(MaxDecimalScale + 1)
             .is_decimal_valid());
         assert!(FieldType::new(FieldTypeCode::Long)
             .with_flen(0)

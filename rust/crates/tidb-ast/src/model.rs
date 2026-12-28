@@ -409,6 +409,16 @@ pub enum PrimaryKeyStorage {
 }
 
 impl PrimaryKeyStorage {
+    /// Go `ast.PrimaryKeyType`, whose zero is `PrimaryKeyTypeDefault`.
+    #[must_use]
+    pub const fn tp(self) -> i64 {
+        match self {
+            Self::Clustered => 1,
+            Self::NonClustered => 2,
+            Self::Unknown(value) => value,
+        }
+    }
+
     /// Returns the canonical source spelling.
     pub const fn sql(self) -> &'static str {
         match self {

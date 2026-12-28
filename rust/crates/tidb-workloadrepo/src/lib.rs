@@ -31,6 +31,7 @@ use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
+use tidb_mysql::consts::WorkloadSchema;
 use tidb_owner::Manager;
 use tidb_pd_client::{EtcdClient, EtcdWatcher};
 use tidb_sqlescape::must_escape_sql_text;
@@ -51,9 +52,9 @@ fn wrong_value_for_var(name: &str, value: &str) -> MysqlError {
     )
 }
 
-/// Go `w.wg.RunWithRecover(run, recoverFn, label)`: a panic ends this
+/// What the callers of `w.wg.RunWithRecover` do with a panic: it ends this
 /// goroutine alone, with its line.
-fn run_with_recover(what: &str, run: impl FnOnce()) {
+fn recover_with_log(what: &str, run: impl FnOnce()) {
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
         bg_logger().info(
             &format!("workload repository {what} panic"),
@@ -62,8 +63,6 @@ fn run_with_recover(what: &str, run: impl FnOnce()) {
     }
 }
 
-/// Go `mysql.WorkloadSchema`.
-pub const WORKLOAD_SCHEMA: &str = tidb_mysql::consts::WorkloadSchema;
 /// Go `repositoryDest`.
 pub const REPOSITORY_DEST: &str = "tidb_workload_repository_dest";
 /// Go `repositoryRetentionDays`.
@@ -254,7 +253,7 @@ pub fn workload_tables() -> Vec<RepositoryTable> {
         dest_table: HIST_SNAPSHOTS.to_owned(),
         where_clause: String::new(),
         create_stmt: format!(
-            "CREATE TABLE IF NOT EXISTS `{WORKLOAD_SCHEMA}`.`{HIST_SNAPSHOTS}` (\n\t\t\tSNAP_ID int unsigned NOT NULL COMMENT 'Global unique identifier of the snapshot',\n\t\t\tBEGIN_TIME DATETIME NOT NULL COMMENT 'Datetime that TiDB begins taking this snapshot.',\n\t\t\tEND_TIME DATETIME NULL COMMENT 'Datetime that TiDB finish taking this snapshot.',\n\t\t\tDB_VER JSON NULL COMMENT 'Versions of TiDB, TiKV, PD at the moment',\n\t\t\tWR_VER int unsigned NULL COMMENT 'Version to identify the compatibility of workload schema between releases.',\n\t\t\tSOURCE VARCHAR(20) NULL COMMENT 'The program that initializes the snaphost. ',\n\t\t\tERROR TEXT DEFAULT NULL COMMENT 'extra messages are written if anything happens to block that snapshots.')"
+            "CREATE TABLE IF NOT EXISTS `{WorkloadSchema}`.`{HIST_SNAPSHOTS}` (\n\t\t\tSNAP_ID int unsigned NOT NULL COMMENT 'Global unique identifier of the snapshot',\n\t\t\tBEGIN_TIME DATETIME NOT NULL COMMENT 'Datetime that TiDB begins taking this snapshot.',\n\t\t\tEND_TIME DATETIME NULL COMMENT 'Datetime that TiDB finish taking this snapshot.',\n\t\t\tDB_VER JSON NULL COMMENT 'Versions of TiDB, TiKV, PD at the moment',\n\t\t\tWR_VER int unsigned NULL COMMENT 'Version to identify the compatibility of workload schema between releases.',\n\t\t\tSOURCE VARCHAR(20) NULL COMMENT 'The program that initializes the snaphost. ',\n\t\t\tERROR TEXT DEFAULT NULL COMMENT 'extra messages are written if anything happens to block that snapshots.')"
         ),
         insert_stmt: String::new(),
     };
@@ -312,7 +311,7 @@ pub fn build_create_query(table: &RepositoryTable, source: &TableInfo) -> Result
     }
     let mut sql = must_escape_sql_text(
         "CREATE TABLE IF NOT EXISTS %n.%n (",
-        &[name_arg(WORKLOAD_SCHEMA), name_arg(&table.dest_table)],
+        &[name_arg(WorkloadSchema), name_arg(&table.dest_table)],
     );
     if table.table_type == TableType::Snapshot {
         sql.push_str("`SNAP_ID` INT UNSIGNED NOT NULL, ");
@@ -334,7 +333,7 @@ pub fn build_insert_query(table: &RepositoryTable, source: &TableInfo) -> Result
     }
     let mut sql = must_escape_sql_text(
         "INSERT %n.%n (",
-        &[name_arg(WORKLOAD_SCHEMA), name_arg(&table.dest_table)],
+        &[name_arg(WorkloadSchema), name_arg(&table.dest_table)],
     );
     let columns: String = source
         .columns
@@ -539,7 +538,7 @@ impl Worker {
         let worker = Arc::clone(self);
         let thread = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
             .name("workloadrepo-prestart".to_owned()), move || {
-                run_with_recover("prestart", || worker.run_repository(owner, store, stop));
+                recover_with_log("prestart", || worker.run_repository(owner, store, stop));
             })
             .map_err(|error| error.to_string())?;
         state.threads.push(thread);
@@ -641,11 +640,11 @@ impl Worker {
         stop: Arc<AtomicBool>,
     ) {
         tidb_goruntime::thread::scope(|scope| {
-            scope.spawn(|| run_with_recover("sample", || self.run_sampling_loop(&stop)));
-            scope.spawn(|| run_with_recover("snapshot", || {
+            scope.spawn(|| recover_with_log("sample", || self.run_sampling_loop(&stop)));
+            scope.spawn(|| recover_with_log("snapshot", || {
                 self.run_snapshot_loop(owner.as_ref(), store.as_ref(), &stop);
             }));
-            scope.spawn(|| run_with_recover("housekeeper", || {
+            scope.spawn(|| recover_with_log("housekeeper", || {
                 self.run_housekeeping_loop(owner.as_ref(), &stop);
             }));
         });
@@ -841,7 +840,7 @@ impl Worker {
             let next = snap_id.wrapping_add(1);
             if let Err(error) = run_query(
                 session.as_mut(),
-                &format!("INSERT INTO `{WORKLOAD_SCHEMA}`.`{HIST_SNAPSHOTS}` (`BEGIN_TIME`, `SNAP_ID`) VALUES (now(), %?) ON DUPLICATE KEY UPDATE `BEGIN_TIME` = now()"),
+                &format!("INSERT INTO `{WorkloadSchema}`.`{HIST_SNAPSHOTS}` (`BEGIN_TIME`, `SNAP_ID`) VALUES (now(), %?) ON DUPLICATE KEY UPDATE `BEGIN_TIME` = now()"),
                 &[SqlArg::UInt(next)],
             ) {
                 last_error = format!("could not insert into hist_snapshots: {error}");
@@ -882,7 +881,7 @@ impl Worker {
     fn query_max_snap_id(session: &mut dyn RepositorySession) -> Result<u64, String> {
         let rows = run_query(
             session,
-            &format!("SELECT MAX(`SNAP_ID`) FROM `{WORKLOAD_SCHEMA}`.`{HIST_SNAPSHOTS}`"),
+            &format!("SELECT MAX(`SNAP_ID`) FROM `{WorkloadSchema}`.`{HIST_SNAPSHOTS}`"),
             &[],
         )?;
         let Some(value) = rows.first().and_then(|row| row.first()) else {
@@ -950,7 +949,7 @@ impl Worker {
         let mut session = self.get_session();
         if let Err(error) = run_query(
             session.as_mut(),
-            &format!("UPDATE `{WORKLOAD_SCHEMA}`.`{HIST_SNAPSHOTS}` SET `END_TIME` = now(), `ERROR` = COALESCE(CONCAT(ERROR, %?), ERROR, %?) WHERE `SNAP_ID` = %?"),
+            &format!("UPDATE `{WorkloadSchema}`.`{HIST_SNAPSHOTS}` SET `END_TIME` = now(), `ERROR` = COALESCE(CONCAT(ERROR, %?), ERROR, %?) WHERE `SNAP_ID` = %?"),
             &[error_arg.clone(), error_arg, SqlArg::UInt(snap_id)],
         ) {
             bg_logger().info(
@@ -1020,10 +1019,10 @@ impl Worker {
 
     fn create_all_tables(&self, now: DateTime<Local>) -> Result<(), String> {
         let mut session = self.get_session();
-        if !session.schema_exists(WORKLOAD_SCHEMA) {
+        if !session.schema_exists(WorkloadSchema) {
             Self::execute_retry(
                 session.as_mut(),
-                &format!("create database if not exists {WORKLOAD_SCHEMA}"),
+                &format!("create database if not exists {WorkloadSchema}"),
                 &[],
             )?;
         }
@@ -1033,7 +1032,7 @@ impl Worker {
             .unwrap_or_else(|error| error.into_inner());
         for table in tables.iter_mut() {
             if session
-                .table_info(WORKLOAD_SCHEMA, &table.dest_table)
+                .table_info(WorkloadSchema, &table.dest_table)
                 .is_ok()
             {
                 continue;
@@ -1068,7 +1067,7 @@ impl Worker {
             .iter()
             .all(|table| {
                 session
-                    .table_info(WORKLOAD_SCHEMA, &table.dest_table)
+                    .table_info(WorkloadSchema, &table.dest_table)
                     .ok()
                     .and_then(|info| info.partitions.last().cloned())
                     .and_then(|name| parse_partition_name(&name).ok())
@@ -1095,7 +1094,7 @@ impl Worker {
         table: &str,
         now: DateTime<Local>,
     ) -> Result<(), String> {
-        let info = session.table_info(WORKLOAD_SCHEMA, table).inspect_err(|error| {
+        let info = session.table_info(WorkloadSchema, table).inspect_err(|error| {
             bg_logger().info(
                 "workload repository cannot get table",
                 &[tidb_log::Field::string("tbl", table), err_field(error)],
@@ -1108,7 +1107,7 @@ impl Worker {
             );
         })?;
         if !skip {
-            let sql = format!("ALTER TABLE `{WORKLOAD_SCHEMA}`.`{table}` ADD PARTITION ({definitions})");
+            let sql = format!("ALTER TABLE `{WorkloadSchema}`.`{table}` ADD PARTITION ({definitions})");
             Self::execute_retry(session, &sql, &[]).inspect_err(|error| {
                 bg_logger().info(
                     "workload repository cannot add partitions",
@@ -1127,7 +1126,7 @@ impl Worker {
         retention: i64,
     ) -> Result<(), String> {
         let info = session
-            .table_info(WORKLOAD_SCHEMA, table)
+            .table_info(WorkloadSchema, table)
             .map_err(|error| format!("workload repository could not find table `{table}`: {error}"))?;
         if info.partitions.is_empty() {
             return Err(format!("workload repository could not load partition information for '{table}'"));
@@ -1142,7 +1141,7 @@ impl Worker {
             }
             Self::execute_retry(
                 session,
-                &format!("ALTER TABLE `{WORKLOAD_SCHEMA}`.`{table}` DROP PARTITION `{partition}`"),
+                &format!("ALTER TABLE `{WorkloadSchema}`.`{table}` DROP PARTITION `{partition}`"),
                 &[],
             )
             .map_err(|error| {

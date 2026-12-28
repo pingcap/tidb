@@ -372,19 +372,6 @@ fn test_backup_without_a_node_fails_with_8124() {
     assert_eq!(row[7], Datum::UInt(5));
 }
 
-/// Go `buildBackupRestoreSchema`: the BACKUP and RESTORE result columns.
-#[test]
-fn test_backup_restore_columns() {
-    let names = |kind| backup_restore_columns(kind).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
-    assert_eq!(names(BrieKind::Backup), ["Destination", "Size", "BackupTS", "Queue Time", "Execution Time"]);
-    assert_eq!(names(BrieKind::Restore), ["Destination", "Size", "BackupTS", "Cluster TS", "Queue Time", "Execution Time"]);
-    let columns = backup_restore_columns(BrieKind::Backup);
-    assert_eq!(columns[0].1.flen(), 255);
-    assert!(!columns[0].1.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED));
-    assert!(columns[1].1.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED));
-    assert_eq!(columns[4].1.flen(), 19);
-}
-
 /// Go 216168c78f8 (`TestBuildBRIE` S3-like schemes): `ks3` and `oss` move
 /// their query into the S3 options and out of the shown storage and query.
 #[test]

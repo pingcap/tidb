@@ -18,7 +18,8 @@
 
 use chrono::{DateTime, Duration, Utc};
 use tidb_ast::CalibrateResourceOption;
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_datatype::Datum;
+use tidb_executor::sessionctx::SessionContext as _;
 use tidb_driver_error::DriverError;
 use tidb_executor::calibrate_resource::{self as calibrate, TimePointValue, TimeSeriesValues};
 use tidb_executor::StmtOutput;
@@ -56,10 +57,7 @@ impl Session {
         } else {
             self.dynamic_calibrate(stmt)?
         };
-        Ok(StmtOutput::Rows {
-            columns: vec![("QUOTA".to_owned(), FieldType::new(FieldTypeCode::LongLong))],
-            rows: vec![vec![Datum::UInt(quota)]],
-        })
+        Ok(self.plan_rows(tidb_planner::show_schema::build_calibrate_resource_schema(), vec![vec![Datum::UInt(quota)]]))
     }
 
     /// Go `infoschema.GetClusterServerInfo(e.Ctx())`.

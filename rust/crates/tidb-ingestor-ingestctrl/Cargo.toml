@@ -11,6 +11,7 @@ description = "Go pkg/ingestor/ingestctrl: local engines and TiKV ingest control
 workspace = true
 
 [dependencies]
+tidb-size = { path = "../tidb-size" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-util = { path = "../tidb-util" }

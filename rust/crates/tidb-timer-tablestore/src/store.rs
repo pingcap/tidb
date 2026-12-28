@@ -25,6 +25,7 @@
 use std::sync::Arc;
 
 use chrono::{Datelike, NaiveDateTime, Timelike};
+use tidb_kv::INTERNAL_TIMER;
 use tidb_timeutil::{parse_time_zone, system_location, TimeZone};
 
 use tidb_timer::error::{Result, TimerError};
@@ -40,17 +41,14 @@ use tidb_timer::timer::{
     TimerSpec,
 };
 use tidb_pd_client::EtcdClient;
+use tidb_vardef::sysvar::TIME_ZONE;
 
 use super::sql::{
     build_delete_timer_sql, build_insert_timer_sql, build_select_timer_sql, build_update_timer_sql,
     indent_string, EventExtObj, ManualRequestObj, SqlArg, TimerExt,
 };
 
-/// Go `kv.InternalTimer`.
-pub const INTERNAL_TIMER: &str = "Timer";
 
-/// Go `vardef.TimeZone`.
-pub const VARDEF_TIME_ZONE: &str = "time_zone";
 
 /// `boundary:` one column of `pkg/util/chunk.Row`, restricted to the types
 /// `listWithSctx` reads.
@@ -384,7 +382,7 @@ impl<C: SessionContext + ?Sized + 'static> TableTimerStoreCore<C> {
         let (sql, args) = build_select_timer_sql(&self.db_name, &self.tbl_name, cond)?;
         let exec = sctx.sql_executor();
         let rows = execute_sql(exec.as_ref(), &sql, &args)?;
-        let tidb_time_zone = sctx.get_global_system_var(VARDEF_TIME_ZONE)?;
+        let tidb_time_zone = sctx.get_global_system_var(TIME_ZONE)?;
 
         let mut timers = Vec::with_capacity(rows.len());
         for row in &rows {

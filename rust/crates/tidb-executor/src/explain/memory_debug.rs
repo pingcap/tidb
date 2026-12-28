@@ -171,7 +171,7 @@ fn gen_info(status: &str, need_profile: bool, heap_in_use: i64, tracked: i64) ->
 /// Go `updateTriggerIntervalByHeapInUse`: how often to look, and how many
 /// looks make a record.
 fn update_trigger_interval_by_heap_in_use(heap_in_use: i64) -> (Duration, u64) {
-    const GB: i64 = 1 << 30;
+    const GB: i64 = tidb_size::GB as i64;
     if heap_in_use < 30 * GB {
         (Duration::from_secs(5), 6)
     } else if heap_in_use < 40 * GB {
@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn the_interval_grows_with_the_heap() {
-        const GB: i64 = 1 << 30;
+        const GB: i64 = tidb_size::GB as i64;
         let seconds = |heap| {
             let (interval, print_mod) = update_trigger_interval_by_heap_in_use(heap);
             (interval.as_secs(), print_mod)

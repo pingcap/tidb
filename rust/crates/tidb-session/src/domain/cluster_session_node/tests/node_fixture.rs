@@ -14,6 +14,7 @@ use super::mock_seams::*;
 use crate::domain::configured_user_store::ConfiguredUserStore;
 use crate::domain::resultset_source::ResultSetSource;
 use crate::domain::session_api::{ConnectionCancellation, ConnectionClose};
+use tidb_datatype::FieldTypeFlags;
 use tidb_terror::MysqlError;
 use sha1::{Digest, Sha1};
 use std::net::SocketAddr;
@@ -28,10 +29,6 @@ use tidb_model::{SchemaState, TableInfo};
 
 pub(super) const ABC_HASH: &str = "*0D3CED9BEC10A777AEC23CCC353A8C08A633045E";
 pub(super) const SALT: [u8; 20] = [7; 20];
-/// Go `mysql.PriKeyFlag`.
-pub(super) const PRI_KEY_FLAG: u32 = 1 << 1;
-/// Go `mysql.AutoIncrementFlag`.
-pub(super) const AUTO_INCREMENT_FLAG: u32 = 1 << 9;
 
 /// The verdict the MySQL front end turns into "close without a packet":
 /// `write_query_error` refuses an undetermined error before writing anything.
@@ -84,7 +81,7 @@ pub(super) fn undetermined_cluster_commit_error(_subject: &str) -> MysqlError {
 /// value the server, not the client, decides.
 pub(super) fn auto_increment_column(id: i64, offset: i64, name: &str) -> ModelColumnInfo {
     let mut field_type = FieldType::new(FieldTypeCode::LongLong);
-    field_type.add_flags(PRI_KEY_FLAG | AUTO_INCREMENT_FLAG);
+    field_type.add_flags(FieldTypeFlags::PRI_KEY | FieldTypeFlags::AUTO_INCREMENT);
     let mut column = ModelColumnInfo::new(id, name, field_type);
     column.offset = offset;
     column
@@ -93,7 +90,7 @@ pub(super) fn auto_increment_column(id: i64, offset: i64, name: &str) -> ModelCo
 pub(super) fn column(id: i64, offset: i64, name: &str, primary: bool) -> ModelColumnInfo {
     let mut field_type = FieldType::new(FieldTypeCode::LongLong);
     if primary {
-        field_type.add_flags(PRI_KEY_FLAG);
+        field_type.add_flags(FieldTypeFlags::PRI_KEY);
     }
     let mut column = ModelColumnInfo::new(id, name, field_type);
     column.offset = offset;
@@ -327,12 +324,14 @@ pub(super) fn created_table(schema: &str, sql: &str, id: i64) -> TableInfo {
     let statement = tidb_parser::parse(sql).expect("fixture CREATE TABLE parses");
     let tidb_ast::Stmt::Ddl(ddl) = statement else { panic!("not DDL: {sql}") };
     let tidb_ast::DdlStmt::CreateTable(create) = &*ddl else { panic!("not CREATE TABLE: {sql}") };
-    let mut info = tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+    let mut info = tidb_ddl_build::create_table::build_table_info_with_stmt(
+        &tidb_metabuild::Context::default(),
         create,
+        None,
         schema,
         "utf8mb4",
         "utf8mb4_bin",
-        &tidb_metabuild::Context::default(),
+        None,
         false,
     )
     .expect("fixture CREATE TABLE builds");

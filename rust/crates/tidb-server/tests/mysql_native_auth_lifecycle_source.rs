@@ -15,20 +15,19 @@ use tidb_goruntime::sync::Mutex;
 
 use sha1::{Digest, Sha1};
 use tidb_datatype::Datum;
+use tidb_mysql::consts::{
+    ClientConnectAtts, ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41,
+    ClientSecureConnection,
+};
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
-use tidb_server::command::COM_PING;
-use tidb_server::command::COM_QUERY;
-use tidb_server::command::COM_QUIT;
+use tidb_mysql::consts::ComPing;
+use tidb_mysql::consts::ComQuery;
+use tidb_mysql::consts::ComQuit;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
 use tidb_terror::MysqlError;
 
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 const NATIVE_PLUGIN: &str = "mysql_native_password";
 const ALICE_STAGE_TWO: &str = "*14E65567ABDB5135D0CFD9A70B3032C179A49EE7";
 
@@ -72,11 +71,11 @@ fn native_response(password: &[u8], salt: &[u8]) -> [u8; 20] {
 }
 
 fn handshake_response(user: &str, plugin: &str, auth: &[u8]) -> Vec<u8> {
-    let capabilities = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_CONNECT_ATTRS
-        | CLIENT_DEPRECATE_EOF;
+    let capabilities = ClientProtocol41
+        | ClientSecureConnection
+        | ClientPluginAuth
+        | ClientConnectAtts
+        | ClientDeprecateEOF;
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
     response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
@@ -231,7 +230,7 @@ fn native_nonroot_auth_query_ping_quit_publishes_canonical_session_identity() {
     write_packet(
         &mut client,
         0,
-        &[COM_QUERY]
+        &[ComQuery]
             .into_iter()
             .chain(b"select id from campaign21.rows".iter().copied())
             .collect::<Vec<_>>(),
@@ -242,10 +241,10 @@ fn native_nonroot_auth_query_ping_quit_publishes_canonical_session_identity() {
     assert_eq!(reader.read_packet().unwrap(), b"\x0242");
     assert_eq!(reader.read_packet().unwrap()[0], 0xfe);
 
-    write_packet(&mut client, 0, &[COM_PING]);
+    write_packet(&mut client, 0, &[ComPing]);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
 
     let report = worker.join().unwrap();
     assert_eq!(report.exit, ConnectionExit::Quit);
@@ -311,7 +310,7 @@ fn nonnative_client_plugin_runs_real_auth_switch_packet_sequence() {
     write_packet(&mut client, 3, &native_response(b"secret", &salt));
     reader.set_sequence(4);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
-    write_packet(&mut client, 0, &[COM_QUIT]);
+    write_packet(&mut client, 0, &[ComQuit]);
 
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
     let contexts = factory.contexts.lock().unwrap();

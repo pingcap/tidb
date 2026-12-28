@@ -15,15 +15,22 @@
 //! Go `pkg/server/internal/column`: a result column's protocol metadata
 //! (`Info`), its column-definition packet (`Dump`) and the row packets.
 
+#![allow(non_upper_case_globals)] // Go's names of the MySQL constants
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
 
 use tidb_chunk::row::Row;
 use tidb_format_textrow::{
-    append_string_value, format_value_text, result_encoder::ResultEncoder, TextColumn, TYPE_DATE,
-    TYPE_DATETIME, TYPE_DOUBLE, TYPE_DURATION, TYPE_FLOAT, TYPE_INT24, TYPE_LONG, TYPE_LONGLONG,
-    TYPE_NEW_DECIMAL, TYPE_SHORT, TYPE_TIMESTAMP, TYPE_TINY, TYPE_YEAR,
+    append_string_value, format_value_text, result_encoder::ResultEncoder, TextColumn, 
+};
+use tidb_mysql::consts::MaxLongBlobWidth;
+use tidb_mysql::types::{
+    BinaryFlag, EnumFlag, SetFlag, TypeBlob, TypeDate, TypeDatetime, TypeDouble, TypeDuration,
+    TypeEnum, TypeFloat, TypeInt24, TypeLong, TypeLongBlob, TypeLonglong, TypeMediumBlob,
+    TypeNewDecimal, TypeSet, TypeShort, TypeString, TypeTiDBVectorFloat32, TypeTimestamp, TypeTiny,
+    TypeTinyBlob, TypeYear,
 };
 use tidb_server_internal_dump::{
     append_length_encoded_bytes, append_length_encoded_with, binary_date_time, binary_time,
@@ -35,48 +42,13 @@ use tidb_terror::MysqlError;
 pub const MAX_COLUMN_NAME_SIZE: usize = 256;
 
 /// MySQL `utf8mb4_bin`, TiDB's default metadata collation.
-pub const DEFAULT_COLLATION_ID: u16 = 46;
+pub const DEFAULT_COLLATION_ID: u16 = tidb_mysql::charset::DefaultCollationID;
 
 /// MySQL `binary` collation.
-pub const BINARY_DEFAULT_COLLATION_ID: u16 = 63;
+pub const BINARY_DEFAULT_COLLATION_ID: u16 = tidb_mysql::charset::BinaryDefaultCollationID as u16;
 
-/// Maximum advertised width for a LONG BLOB field.
-pub const MAX_LONG_BLOB_WIDTH: u32 = 4_294_967_295;
 
-/// MySQL field-type constants used by column metadata.
-/// CHAR/STRING.
-pub const TYPE_STRING: u8 = 0xfe;
-/// VARCHAR.
-pub const TYPE_VARCHAR: u8 = 15;
-/// VAR_STRING.
-pub const TYPE_VAR_STRING: u8 = 0xfd;
-/// BIT.
-pub const TYPE_BIT: u8 = 16;
-/// Legacy NEWDATE.
-pub const TYPE_NEW_DATE: u8 = 14;
-/// JSON.
-pub const TYPE_JSON: u8 = 0xf5;
-/// ENUM.
-pub const TYPE_ENUM: u8 = 0xf7;
-/// SET.
-pub const TYPE_SET: u8 = 0xf8;
-/// TINY_BLOB.
-pub const TYPE_TINY_BLOB: u8 = 0xf9;
-/// MEDIUM_BLOB.
-pub const TYPE_MEDIUM_BLOB: u8 = 0xfa;
-/// LONG_BLOB.
-pub const TYPE_LONG_BLOB: u8 = 0xfb;
-/// BLOB.
-pub const TYPE_BLOB: u8 = 0xfc;
-/// TiDB's vector-float32 extension type.
-pub const TYPE_TIDB_VECTOR_FLOAT32: u8 = 0xe1;
 
-/// MySQL field flags used by `ColumnInfo`.
-pub const BINARY_FLAG: u16 = 1 << 7;
-/// ENUM field flag.
-pub const ENUM_FLAG: u16 = 1 << 8;
-/// SET field flag.
-pub const SET_FLAG: u16 = 1 << 11;
 
 /// A default value emitted by `COM_FIELD_LIST` column metadata.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -208,7 +180,7 @@ impl ColumnInfo {
     }
 
     fn dump_charset(&self) -> u16 {
-        if self.type_code == TYPE_TIDB_VECTOR_FLOAT32 {
+        if self.type_code == TypeTiDBVectorFloat32 {
             DEFAULT_COLLATION_ID
         } else {
             self.charset
@@ -216,8 +188,8 @@ impl ColumnInfo {
     }
 
     fn dump_length(&self) -> u32 {
-        if self.type_code == TYPE_TIDB_VECTOR_FLOAT32 {
-            MAX_LONG_BLOB_WIDTH
+        if self.type_code == TypeTiDBVectorFloat32 {
+            MaxLongBlobWidth as u32
         } else {
             self.column_length
         }
@@ -289,27 +261,27 @@ pub fn dump_binary_row(
             continue;
         }
         match column.type_code {
-            TYPE_TINY => buffer.push(values.get_int64(idx) as u8),
-            TYPE_SHORT | TYPE_YEAR => {
+            TypeTiny => buffer.push(values.get_int64(idx) as u8),
+            TypeShort | TypeYear => {
                 buffer.extend_from_slice(&(values.get_int64(idx) as u16).to_le_bytes());
             }
-            TYPE_INT24 | TYPE_LONG => {
+            TypeInt24 | TypeLong => {
                 buffer.extend_from_slice(&(values.get_int64(idx) as u32).to_le_bytes());
             }
-            TYPE_LONGLONG => buffer.extend_from_slice(&values.get_uint64(idx).to_le_bytes()),
-            TYPE_FLOAT => {
+            TypeLonglong => buffer.extend_from_slice(&values.get_uint64(idx).to_le_bytes()),
+            TypeFloat => {
                 buffer.extend_from_slice(&values.get_float32(idx).to_bits().to_le_bytes());
             }
-            TYPE_DOUBLE => {
+            TypeDouble => {
                 buffer.extend_from_slice(&values.get_float64(idx).to_bits().to_le_bytes());
             }
-            TYPE_NEW_DECIMAL => append_length_encoded_with(buffer, |buffer| {
+            TypeNewDecimal => append_length_encoded_with(buffer, |buffer| {
                 values.get_my_decimal(idx).append_result_string_bytes(buffer);
             }),
-            TYPE_DATE | TYPE_DATETIME | TYPE_TIMESTAMP => {
+            TypeDate | TypeDatetime | TypeTimestamp => {
                 binary_date_time(buffer, values.get_time(idx));
             }
-            TYPE_DURATION => binary_time(buffer, values.get_duration(idx, 0).nanoseconds()),
+            TypeDuration => binary_time(buffer, values.get_duration(idx, 0).nanoseconds()),
             type_code => append_length_encoded_with(buffer, |buffer| {
                 append_string_value(buffer, &values, idx, type_code, column.charset, encoder)
             })
@@ -365,9 +337,9 @@ fn invalid_type(type_code: u8) -> MysqlError {
 /// Returns the metadata flags exposed for a MySQL field type.
 pub fn dump_flag(type_code: u8, flag: u16) -> u16 {
     match type_code {
-        TYPE_SET => flag | SET_FLAG,
-        TYPE_ENUM => flag | ENUM_FLAG,
-        TYPE_TIDB_VECTOR_FLOAT32 => flag & !BINARY_FLAG,
+        TypeSet => flag | (SetFlag as u16),
+        TypeEnum => flag | (EnumFlag as u16),
+        TypeTiDBVectorFloat32 => flag & !(BinaryFlag as u16),
         _ => flag,
     }
 }
@@ -375,9 +347,9 @@ pub fn dump_flag(type_code: u8, flag: u16) -> u16 {
 /// Returns the type code advertised in metadata.
 pub fn dump_type(type_code: u8) -> u8 {
     match type_code {
-        TYPE_SET | TYPE_ENUM => TYPE_STRING,
-        TYPE_TIDB_VECTOR_FLOAT32 => TYPE_LONG_BLOB,
-        TYPE_TINY_BLOB | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB => TYPE_BLOB,
+        TypeSet | TypeEnum => TypeString,
+        TypeTiDBVectorFloat32 => TypeLongBlob,
+        TypeTinyBlob | TypeMediumBlob | TypeLongBlob => TypeBlob,
         _ => type_code,
     }
 }

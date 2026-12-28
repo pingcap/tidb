@@ -1,0 +1,107 @@
+## function_call_defaults
+drop table if exists d
+create table d (a int default (rand()))
+create table d (a int default (rand(1)), b double default (rand(1, 2)))
+=> ERR 1582 Incorrect parameter count in the call to native function 'rand'
+create table d (a varchar(40) default (uuid(1)))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 45 near "1)))" 
+create table d (a binary(16) default (uuid_to_bin()))
+=> ERR 1582 Incorrect parameter count in the call to native function 'uuid_to_bin'
+create table d (a binary(16) default (uuid_to_bin(uuid(), 1, 2)))
+=> ERR 1582 Incorrect parameter count in the call to native function 'uuid_to_bin'
+create table d0 (a varchar(40) default (date_format(now(), '%Y-%m')), b varchar(40) default (date_format(now(), '%Y-%m-%d %H:%i:%s')))
+create table d1 (b varchar(40) default (date_format(now(), '%Y')))
+=> ERR 3770 Default value expression of column 'b' contains a disallowed function: `KindString %Y`.
+create table d1 (b varchar(40) default (date_format(now(), 5)))
+=> ERR 3770 Default value expression of column 'b' contains a disallowed function: `KindInt64 5`.
+create table d1 (b varchar(40) default (Date_Format(curdate(), '%Y-%m')))
+=> ERR 3770 Default value expression of column 'b' contains a disallowed function: `Date_Format with disallowed args`.
+create table d1 (b varchar(40) default (date_format(now())))
+=> ERR 1582 Incorrect parameter count in the call to native function 'date_format'
+create table d1 (b varchar(40) default (date_format(now(1, 2), '%Y-%m')))
+=> ERR 1582 Incorrect parameter count in the call to native function 'now'
+create table d1 (b varchar(40) default (replace(upper(uuid()), '-', '')), c varchar(40) default (replace(convert(upper(uuid()) using utf8mb4), '-', '')))
+show create table d1
+=> RS d1|CREATE TABLE `d1` (\n  `b` varchar(40) DEFAULT (replace(upper(uuid()), _utf8mb4'-', _utf8mb4'')),\n  `c` varchar(40) DEFAULT (replace(convert(upper(uuid()) using 'utf8mb4'), _utf8mb4'-', _utf8mb4''))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table d2 (b varchar(40) default (replace(uuid(), '-', '')))
+=> ERR 3770 Default value expression of column 'b' contains a disallowed function: `replace with disallowed args`.
+create table d2 (b varchar(40) default (replace(upper(uuid(1)), '-', '')))
+=> ERR 1582 Incorrect parameter count in the call to native function 'uuid'
+create table d2 (b varchar(40) default (replace(upper('a'), '-', '')))
+=> ERR 3770 Default value expression of column 'b' contains a disallowed function: `replace with disallowed args`.
+create table d2 (b varchar(40) default (replace(upper(uuid()), '-')))
+=> ERR 1582 Incorrect parameter count in the call to native function 'replace'
+create table d2 (b varchar(40) default (upper(substring_index(user(), '@', 1))))
+show create table d2
+=> RS d2|CREATE TABLE `d2` (\n  `b` varchar(40) DEFAULT (upper(substring_index(user(), _utf8mb4'@', 1)))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table d3 (b varchar(40) default (upper(substring_index(user(), '#', 1))))
+=> ERR 3770 Default value expression of column 'b' contains a disallowed function: `KindString #`.
+create table d3 (b varchar(40) default (upper(substring_index(user(), '@'))))
+=> ERR 1582 Incorrect parameter count in the call to native function 'substring_index'
+create table d3 (b varchar(40) default (upper(substring_index('a', '@', 1))))
+=> ERR 3770 Default value expression of column 'b' contains a disallowed function: `upper with disallowed args`.
+create table d3 (b varchar(40) default (Upper('a')))
+=> ERR 3770 Default value expression of column 'b' contains a disallowed function: `Upper with disallowed args`.
+create table d3 (b date default (str_to_date('1980-01-01', '%Y-%m-%d')))
+show create table d3
+=> RS d3|CREATE TABLE `d3` (\n  `b` date DEFAULT (str_to_date(_utf8mb4'1980-01-01', _utf8mb4'%Y-%m-%d'))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table d4 (b date default (str_to_date('1980-01-01')))
+=> ERR 1582 Incorrect parameter count in the call to native function 'str_to_date'
+create table d4 (b date default (str_to_date(now(), '%Y-%m-%d')))
+=> ERR 3770 Default value expression of column 'b' contains a disallowed function: `str_to_date with disallowed args`.
+create table d4 (b json default (json_object('a', 1)), c json default (json_array(1, 2)), e json default (json_quote('a')))
+show create table d4
+=> RS d4|CREATE TABLE `d4` (\n  `b` json DEFAULT (json_object(_utf8mb4'a', 1)),\n  `c` json DEFAULT (json_array(1, 2)),\n  `e` json DEFAULT (json_quote(_utf8mb4'a'))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table d5 (e json default (json_quote('a', 'b')))
+=> ERR 1582 Incorrect parameter count in the call to native function 'json_quote'
+create table d5 (e json default (json_quote()))
+=> ERR 1582 Incorrect parameter count in the call to native function 'json_quote'
+create table d5 (a datetime(3) default current_timestamp)
+=> ERR 1067 Invalid default value for 'a'
+create table d5 (a datetime(3) default current_timestamp(2))
+=> ERR 1067 Invalid default value for 'a'
+create table d5 (a datetime default current_timestamp(2))
+=> ERR 1067 Invalid default value for 'a'
+create table d5 (a datetime(3) default now(3), b timestamp default localtime, c date default (current_date), e datetime default (current_date))
+show create table d5
+=> RS d5|CREATE TABLE `d5` (\n  `a` datetime(3) DEFAULT CURRENT_TIMESTAMP(3),\n  `b` timestamp DEFAULT CURRENT_TIMESTAMP,\n  `c` date DEFAULT (CURRENT_DATE),\n  `e` datetime DEFAULT (CURRENT_DATE)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table d6 (a datetime(3) default (current_date))
+=> ERR 1067 Invalid default value for 'a'
+create table d8 (a time default (current_date))
+show create table d8
+=> RS d8|CREATE TABLE `d8` (\n  `a` time DEFAULT '00:00:00'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table d9 (a varchar(20) default (current_date), b varchar(30) default (now()))
+=> ERR 1067 Invalid default value for 'b'
+create table d6 (a varchar(20) default (concat('a', 'b')))
+=> ERR 3770 Default value expression of column 'a' contains a disallowed function: `concat`.
+create table d6 (a varchar(20) default (Lower('A')))
+=> ERR 3770 Default value expression of column 'a' contains a disallowed function: `Lower`.
+create table d6 (a varchar(20) default (vec_from_text('[1]', 2)))
+=> ERR 1582 Incorrect parameter count in the call to native function 'vec_from_text'
+create table d6 (a vector default (vec_from_text('[1,2]')), b int default (abs(-1)))
+=> ERR 3770 Default value expression of column 'b' contains a disallowed function: `abs`.
+create table d6 (a vector default (vec_from_text('[1,2]')))
+show create table d6
+=> RS d6|CREATE TABLE `d6` (\n  `a` vector DEFAULT (vec_from_text(_utf8mb4'[1,2]'))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+insert into d4 values ()
+insert into d6 values ()
+select * from d4
+=> RS {"a": 1}|[1, 2]|"a"
+select * from d6
+=> RS [1,2]
+create sequence s
+create table d7 (a varchar(10) default (nextval(s)))
+=> ERR 8228 Unsupported sequence default value for column type 'a'
+create table d7 (a bigint default (next value for s), b int default nextval(s))
+show create table d7
+=> RS d7|CREATE TABLE `d7` (\n  `a` bigint DEFAULT (nextval(`test`.`s`)),\n  `b` int DEFAULT (nextval(`test`.`s`))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+insert into d7 values ()
+select * from d7
+=> RS 1|2
+alter table d7 add column c varchar(40) default (uuid())
+=> ERR 1674 Statement is unsafe because it uses a system function that may return a different value on the slave
+alter table d7 add column c bigint default (next value for s)
+=> ERR 8230 Unsupported using sequence as default value in add column 'c'
+alter table d7 add column c date default (str_to_date('1980-01-01', '%Y-%m-%d'))
+select c from d7
+=> RS 1980-01-01

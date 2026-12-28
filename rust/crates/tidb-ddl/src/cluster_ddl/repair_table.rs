@@ -17,8 +17,11 @@
 //! table `domainutil.RepairInfo` holds and queues `ActionRepairTable`, whose
 //! `onRepairTable` writes the table back in one step.
 
-use super::add_index::{action_step, AddIndexSubmission};
+use super::add_index::action_step;
+use super::executor_alter::{Executor, ExecutorResult};
+use super::table::job_args;
 use super::*;
+use crate::executor::ExecutorStore;
 use tidb_domainutil::REPAIR_INFO;
 
 /// Go `dbterror.ErrRepairTableFail.GenWithStackByArgs(reason)`.
@@ -97,187 +100,160 @@ fn get_index_info_by_name_and_column(
     })
 }
 
-/// Go `executor.RepairTable`: typed arguments through `doDDLJob2`.
-#[allow(clippy::too_many_arguments)]
-pub fn repair_table_with_info<S: MetaSnapshot>(
-    snapshot: &mut S,
-    schema: &str,
-    table: &str,
-    build: &CreateTableBuild,
-    job_context: &dyn DdlSessionContext,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    // Existence of DB and table has been checked in the preprocessor, which
-    // hands Go's executor both through the session's values.
-    let (old_table_info, old_db_info) = REPAIR_INFO.get_repaired_table_info_by_table_name(
-        CiString::new(schema.to_owned()).lowercase(),
-        CiString::new(table.to_owned()).lowercase(),
-    );
-    let Some(old_table_info) = old_table_info else {
-        return Err(DdlPlanError::from(
-            tidb_dbterror::ERR_REPAIR_TABLE_FAIL.gen_with_stack("Failed to get the repaired table"),
-        ));
-    };
-    let Some(old_db_info) = old_db_info else {
-        return Err(DdlPlanError::from(
-            tidb_dbterror::ERR_REPAIR_TABLE_FAIL
-                .gen_with_stack("Failed to get the repaired database"),
-        ));
-    };
-    let old_table_info = old_table_info.read();
-    let old_db_info = old_db_info.read();
-    // By now only support same DB repair.
-    if CiString::new(build.schema.to_owned()).lowercase() != old_db_info.name.lowercase() {
-        return Err(DdlPlanError::from(
-            tidb_dbterror::ERR_REPAIR_TABLE_FAIL
-                .gen_with_stack("Repaired table should in same database with the old one"),
-        ));
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.RepairTable`.
+    pub(crate) fn repair_table(&mut self, statement: &tidb_ast::RepairTableStmt) -> ExecutorResult {
+        // Existence of DB and table has been checked in the preprocessor,
+        // which hands Go's executor both through the session's values.
+        let (schema, table) = split_name(&statement.table, self.current_db, "table")?;
+        let (schema, table) = (schema.go_to_lower(), table.go_to_lower());
+        let repair_fail = |message: &str| tidb_dbterror::ERR_REPAIR_TABLE_FAIL.gen_with_stack(message);
+        let (old_table_info, old_db_info) = REPAIR_INFO.get_repaired_table_info_by_table_name(&schema, &table);
+        let old_table_info = old_table_info.ok_or_else(|| repair_fail("Failed to get the repaired table"))?;
+        let old_db_info = old_db_info.ok_or_else(|| repair_fail("Failed to get the repaired database"))?;
+        let (job, args) = self.repair_table_job(statement, &old_table_info.read(), &old_db_info.read())?;
+        self.do_ddl_job2(job, args)?;
+        // Remove the old TableInfo from repairInfo before domain reload.
+        REPAIR_INFO.remove_from_repair_info(&schema, &table);
+        Ok(())
     }
-    // Go `buildTableInfoWithCheck` under the old table's charset, collation
-    // and placement policy.
-    let mut new_table_info = build
-        .for_database(&old_table_info.charset, &old_table_info.collate)
-        .map_err(DdlPlanError::Admission)?;
-    let written_policy =
-        tidb_ddl_build::table_partition::written_placement_policy(&build.create.table_options);
-    if let Some(name) = written_policy {
-        new_table_info.placement_policy_ref =
-            Some(tidb_model::GoShared::new(tidb_model::PolicyRefInfo {
-                id: 0,
-                name: CiString::new(name),
-            }));
-    } else {
-        tidb_ddl_build::table_info_build::inherit_database_placement(
-            &mut new_table_info,
-            old_table_info.placement_policy_ref.as_ref(),
-        );
-    }
-    let mut warnings = Vec::new();
-    check_table_info_valid_extra(
-        tiflash_stores,
-        &build.schema,
-        &mut new_table_info,
-        &mut warnings,
-    )?;
-    // Override newTableInfo with oldTableInfo's element necessary.
-    new_table_info.id = old_table_info.id;
-    check_and_override_partition_id(&new_table_info, &old_table_info)?;
-    new_table_info.auto_inc_id = old_table_info.auto_inc_id;
-    // If any old columnInfo has lost, that means the old column ID lost too,
-    // repair failed. FULLTEXT field references are recorded by the freshly
-    // built column IDs, so they are remapped together with the columns.
-    let mut column_ids = std::collections::HashMap::new();
-    for new_one in new_table_info.columns.iter_deref() {
-        let mut new_one = new_one.write();
-        let Some(old) = old_table_info.find_public_column_by_name(new_one.name.lowercase()) else {
-            return Err(repair_table_fail(format!(
-                "Column {} has lost",
-                new_one.name.lowercase()
-            )));
-        };
-        let old = old.read();
-        if new_one.get_type() != old.get_type() {
-            return Err(repair_table_fail(format!(
-                "Column {} type should be the same",
-                new_one.name.lowercase()
-            )));
+
+    /// The table written by the statement, with the identities of the one it
+    /// repairs.
+    fn repair_table_job(
+        &self,
+        statement: &tidb_ast::RepairTableStmt,
+        old_table_info: &TableInfo,
+        old_db_info: &DBInfo,
+    ) -> ExecutorResult<(Job, JobArgsValue)> {
+        // By now only support same DB repair.
+        let create = &statement.create;
+        let (create_schema, _) = split_name(&create.name, self.current_db, "table")?;
+        if create_schema.go_to_lower() != old_db_info.name.lowercase() {
+            return Err(tidb_dbterror::ERR_REPAIR_TABLE_FAIL
+                .gen_with_stack("Repaired table should in same database with the old one")
+                .into());
         }
-        if new_one.get_flen() != old.get_flen() {
-            tidb_ddl_logutil::ddl_logger().warn(
-                &format!(
-                    "admin repair table : Column {} flen is not equal to the old one",
+        let mut new_table_info = self.build_table_info_with_check(create, &create_schema, old_table_info)?;
+        partition::rewrite_partition_query_string(self.context, create.partitioning.as_ref(), &new_table_info)?;
+        // Override newTableInfo with oldTableInfo's element necessary.
+        new_table_info.id = old_table_info.id;
+        check_and_override_partition_id(&new_table_info, &old_table_info)?;
+        new_table_info.auto_inc_id = old_table_info.auto_inc_id;
+        // If any old columnInfo has lost, that means the old column ID lost too,
+        // repair failed. FULLTEXT field references are recorded by the freshly
+        // built column IDs, so they are remapped together with the columns.
+        let mut column_ids = std::collections::HashMap::new();
+        for new_one in new_table_info.columns.iter_deref() {
+            let mut new_one = new_one.write();
+            let Some(old) = old_table_info.find_public_column_by_name(new_one.name.lowercase()) else {
+                return Err(repair_table_fail(format!(
+                    "Column {} has lost",
                     new_one.name.lowercase()
-                ),
-                &[],
-            );
+                )).into());
+            };
+            let old = old.read();
+            if new_one.get_type() != old.get_type() {
+                return Err(repair_table_fail(format!(
+                    "Column {} type should be the same",
+                    new_one.name.lowercase()
+                )).into());
+            }
+            if new_one.get_flen() != old.get_flen() {
+                tidb_ddl_logutil::ddl_logger().warn(
+                    &format!(
+                        "admin repair table : Column {} flen is not equal to the old one",
+                        new_one.name.lowercase()
+                    ),
+                    &[],
+                );
+            }
+            column_ids.insert(new_one.id, old.id);
+            new_one.id = old.id;
         }
-        column_ids.insert(new_one.id, old.id);
-        new_one.id = old.id;
-    }
-    for index in new_table_info.indices.iter_deref() {
-        if let Some(info) = &index.read().full_text_info {
-            for field in info.write().index_fields.iter_mut().flatten() {
-                if let Some(&old_id) = column_ids.get(&field.column_id) {
-                    field.column_id = old_id;
+        for index in new_table_info.indices.iter_deref() {
+            if let Some(info) = &index.read().full_text_info {
+                for field in info.write().index_fields.iter_mut().flatten() {
+                    if let Some(&old_id) = column_ids.get(&field.column_id) {
+                        field.column_id = old_id;
+                    }
                 }
             }
         }
-    }
-    // If any old indexInfo has lost, that means the index ID lost too, so
-    // did the data, repair failed.
-    for new_one in new_table_info.indices.iter_deref() {
-        let mut new_one = new_one.write();
-        let Some(old) = get_index_info_by_name_and_column(&old_table_info, &new_one) else {
-            return Err(repair_table_fail(format!(
-                "Index {} has lost",
-                new_one.name.lowercase()
-            )));
-        };
-        let old = old.read();
-        if new_one.tp != old.tp {
-            return Err(repair_table_fail(format!(
-                "Index {} type should be the same",
-                new_one.name.lowercase()
-            )));
+        // If any old indexInfo has lost, that means the index ID lost too, so
+        // did the data, repair failed.
+        for new_one in new_table_info.indices.iter_deref() {
+            let mut new_one = new_one.write();
+            let Some(old) = get_index_info_by_name_and_column(&old_table_info, &new_one) else {
+                return Err(repair_table_fail(format!(
+                    "Index {} has lost",
+                    new_one.name.lowercase()
+                )).into());
+            };
+            let old = old.read();
+            if new_one.tp != old.tp {
+                return Err(repair_table_fail(format!(
+                    "Index {} type should be the same",
+                    new_one.name.lowercase()
+                )).into());
+            }
+            new_one.id = old.id;
         }
-        new_one.id = old.id;
+
+        new_table_info.state = SchemaState::PUBLIC;
+        check_table_info_valid(&mut new_table_info)?;
+        new_table_info.state = SchemaState::NONE;
+
+        let mut job = session_job(self.context, ActionType::ACTION_REPAIR_TABLE);
+        job.schema_id = old_db_info.id;
+        job.table_id = new_table_info.id;
+        job.schema_name = old_db_info.name.lowercase().into();
+        job.table_name = new_table_info.name.lowercase().into();
+        let args = tidb_model::RepairTableArgs {
+            table_info: GoField::new(Some(GoShared::new(new_table_info))),
+        };
+        Ok((job, JobArgsValue::RepairTable(Some(GoShared::new(args)))))
     }
 
-    new_table_info.state = SchemaState::PUBLIC;
-    check_table_info_valid(&mut new_table_info)?;
-    new_table_info.state = SchemaState::NONE;
-
-    let mut job = session_job(job_context, ActionType::ACTION_REPAIR_TABLE);
-    job.schema_id = old_db_info.id;
-    job.table_id = new_table_info.id;
-    job.schema_name = old_db_info.name.lowercase().to_owned().into();
-    job.table_name = new_table_info.name.lowercase().to_owned().into();
-    // Go's `rewritePartitionQueryString` rewrote `QueryString` before the
-    // job copies it.
-    job.query = tidb_ddl_build::partition_interval::rewritten_query(
-        job_context.ddl_query(),
-        build.context.ddl_query_rewrite().as_ref(),
-    )
-    .into();
-    let args = tidb_model::RepairTableArgs {
-        table_info: tidb_model::GoField::new(Some(GoShared::new(new_table_info))),
-    };
-    let built = AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::RepairTable(Some(GoShared::new(args))),
-            id_allocated: true,
-        }),
-        warnings,
-    );
-    submit_built_job(snapshot, Some(built), start_ts, upgrading)
+    /// Go `buildTableInfoWithCheck`, under the charset, collation and
+    /// placement policy of the table being repaired.
+    fn build_table_info_with_check(
+        &self,
+        create: &CreateTableStmt,
+        schema: &str,
+        old_table_info: &TableInfo,
+    ) -> ExecutorResult<TableInfo> {
+        let mb_ctx = self.context.metabuild_context();
+        let mut info = tidb_ddl_build::create_table::build_table_info_with_stmt(
+            &mb_ctx,
+            create,
+            None,
+            schema,
+            &old_table_info.charset,
+            &old_table_info.collate,
+            old_table_info.placement_policy_ref.as_ref(),
+            self.context.enable_check_constraint(),
+        )?;
+        tidb_ddl_build::table_info_build::check_table_info_valid_with_stmt(
+            &mb_ctx,
+            &info,
+            schema,
+            create,
+            false,
+        )?;
+        check_table_info_valid_extra(self.context, &|| self.store.tiflash_store_count(), schema, &mut info)?;
+        Ok(info)
+    }
 }
 
 /// Go `onRepairTable`.
 pub(super) fn on_repair_table(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let schema_id = active.job.schema_id;
     // Invalid arguments, cancel this job.
-    let args = match tidb_model::get_repair_table_args(&mut active.job) {
-        Ok(Some(args)) => args,
-        Ok(None) => {
-            return Err(cancel_ddl_job(
-                active,
-                DdlPlanError::Encode("repair table job has nil args".to_owned()),
-            ))
-        }
-        Err(error) => {
-            return Err(cancel_ddl_job(
-                active,
-                DdlPlanError::Encode(error.to_string()),
-            ))
-        }
-    };
+    let args = job_args(active, tidb_model::get_repair_table_args)?;
     let Some(table) = args.read().table_info.get() else {
         return Err(cancel_ddl_job(
             active,
@@ -287,39 +263,30 @@ pub(super) fn on_repair_table(
     table.write().state = SchemaState::NONE;
 
     // Check the old DB and old table exist.
-    checked_job_table(txn, active, true)?;
+    get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
 
     // When in repair mode, the repaired table in a server is not access to
     // user, the table after repairing will be removed from repair list.
     // Other server left behind alive may need to restart to get the latest
     // schema version.
-    let meta = txn.meta();
-    let diff = SchemaDiff {
-        action_type: active.job.type_,
-        schema_id,
-        table_id: active.job.table_id,
-        ..SchemaDiff::default()
-    };
-    let (schema_version, diff) = update_schema_version(&meta, active, diff)?;
+    let write = update_schema_version(txn, active, &[])?;
     // none -> public
     {
         let mut info = table.write();
         info.state = SchemaState::PUBLIC;
-        info.update_ts = start_ts;
         // Go `repairTableOrViewWithCheck`.
         if let Err(error) = check_table_info_valid(&mut info) {
             drop(info);
             return Err(cancel_ddl_job(active, error));
         }
-        meta.update_table(schema_id, &mut info)
-            .map_err(|error| job_meta_error(&meta, error))?;
+        update_table(txn, schema_id, &mut info, true)?;
     }
     // Finish this job.
     active.job.finish_table_job(
         JobState::DONE,
         SchemaState::PUBLIC,
-        schema_version,
+        write.schema_version,
         Some(table),
     );
-    Ok(action_step(versioned_write(active.job.id, Vec::new(), schema_version, diff)))
+    Ok(action_step(write))
 }

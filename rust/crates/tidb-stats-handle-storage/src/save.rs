@@ -27,7 +27,7 @@ use tidb_model::ColumnInfo;
 use tidb_model::table_info::TableInfo;
 
 /// Go `statistics.Version2`.
-pub const STATS_VERSION_2: i64 = 2;
+pub const STATS_VERSION_2: i64 = tidb_stats::table_statistics::VERSION2;
 
 /// Go `statistics.AnalyzeResults`, as this tier's analyzer produces it.
 pub struct AnalyzeResults<'a> {
@@ -262,23 +262,12 @@ pub fn save_col_or_idx_stats_to_storage<C: StatsSessionContext + ?Sized>(
     Ok(version)
 }
 
-/// Go `statstypes.MetaUpdate`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MetaUpdate {
-    /// Go `PhysicalID`.
-    pub physical_id: i64,
-    /// Go `Count`.
-    pub count: i64,
-    /// Go `ModifyCount`.
-    pub modify_count: i64,
-}
-
 /// Go `SaveMetaToStorage`: one batch upsert of `stats_meta` at the
 /// transaction's start TS.
 pub fn save_meta_to_storage<C: StatsSessionContext + ?Sized>(
     sctx: &C,
     refresh_last_hist_ver: bool,
-    meta_updates: &[MetaUpdate],
+    meta_updates: &[tidb_stats_handle_types::MetaUpdate],
 ) -> Result<(), SqlExecError> {
     let version = get_start_ts(sctx)?;
     let sql = if refresh_last_hist_ver {

@@ -25,7 +25,7 @@ use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use std::borrow::Cow;
 
 use tidb_ast::{DmlStmt, SessionStmt, Stmt, Visitable, Visitor};
-use tidb_datatype::{Datum, FieldTypeFlags};
+use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
 use tidb_hack::{GoCaseCompare, GoToLower};
 
@@ -47,12 +47,7 @@ enum ResourceGroupHintRejection {
 fn system_variable_constant(def: &sysvar::SysVarDef, value: &str, vars: &crate::SessionVars) -> tidb_ast::Expr {
     let (datum, code, flags) = def.get_native_val_type(value);
     let mut field_type = tidb_datatype::FieldType::new(code);
-    if flags.unsigned {
-        field_type.add_flags(FieldTypeFlags::UNSIGNED);
-    }
-    if flags.binary {
-        field_type.add_flags(FieldTypeFlags::BINARY);
-    }
+    field_type.add_flags(flags);
     if code == tidb_datatype::FieldTypeCode::VarString {
         let info = vars.charset_info();
         field_type.set_charset_name(&info.0);
@@ -61,7 +56,7 @@ fn system_variable_constant(def: &sysvar::SysVarDef, value: &str, vars: &crate::
         field_type.set_charset_name("binary");
         field_type.set_collation_name("binary");
     }
-    tidb_expr::ValueExprDatum { datum, field_type }.into_expr()
+    tidb_expr::ValueExprDatum { datum, field_type, system_variable: true }.into_expr()
 }
 
 /// One complete mutable AST pass for variable substitution.

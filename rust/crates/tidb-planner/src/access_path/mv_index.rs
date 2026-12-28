@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::index_merge::{enumerated_indexes, estimate_partial_index_ranges, is_in_index_merge_hints};
 
 use tidb_planner_util::path::AccessPath;
-use super::AccessPathDerivationContext;
+use super::{range_error, AccessPathDerivationContext};
 use tidb_planner_core_operator_logicalop::DataSource;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_property::stats_info::HistCollExt;
@@ -446,23 +446,7 @@ fn build_partial_path_for_mv_index(
     let (cols, lengths): (Vec<_>, Vec<_>) = columns.iter().cloned().unzip();
     let detached = ctx
         .detach_index_range(access_filters, &cols, &lengths)
-        .map_err(|error| match error {
-            tidb_ranger::points::PointBuilderError::Eval(error) => error.into(),
-            tidb_ranger::points::PointBuilderError::Value(error) => PlanError::from(
-                tidb_plannererrors::ERR_INTERNAL
-                    .gen_with_stack_by_args(&[(error.to_string()).into()]),
-            ),
-            tidb_ranger::points::PointBuilderError::Unsupported(message) => PlanError::from(
-                tidb_plannererrors::ERR_UNSUPPORTED_TYPE.gen_with_stack(message),
-            ),
-            // Go returns `ConvertTo`'s typed error as it is.
-            tidb_ranger::points::PointBuilderError::Terror(error) => PlanError::from(error),
-            // Go's `errInvalidTimestampRange` never leaves the ranger: it becomes
-            // a range fallback there.
-            error @ tidb_ranger::points::PointBuilderError::InvalidTimestampRange => PlanError::from(
-                tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[error.to_string().into()]),
-            ),
-        })?;
+        .map_err(range_error)?;
     // Not all filters are used in this case.
     if !detached.remained_conds.is_empty() {
         return Ok(None);

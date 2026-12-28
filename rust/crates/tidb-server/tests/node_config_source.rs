@@ -179,6 +179,12 @@ fn version_flag_prints_the_effective_source_identity_without_topology() {
         .args(["-V", "--config", path.as_str()])
         .output()
         .expect("run tidb-server -V");
+    if tidb_config_kerneltype::is_next_gen() {
+        // NextGen's edition and versions are its build's (Go `main`).
+        assert!(!output.status.success(), "{:?}", output.status);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("not allowed to set in nextgen kernel"));
+        return;
+    }
     assert!(output.status.success(), "{:?}", output.status);
     let output = String::from_utf8(output.stdout).unwrap();
     assert!(output.contains("Store: tikv"), "{output}");
@@ -576,6 +582,7 @@ fn unistore_node_exits_when_the_status_port_cannot_bind() {
         .args(["--store", "unistore", "--host", "127.0.0.1", "-P", "0", "--socket", ""])
         .args(["--status-host", "127.0.0.1", "--status", &status_port])
         .args(["--config", file.0.to_str().unwrap()])
+        .args(crate::kernel_args())
         .stdout(stdout)
         .stderr(stderr)
         .spawn()
@@ -602,6 +609,57 @@ fn unistore_node_exits_when_the_status_port_cannot_bind() {
     assert!(!status.success(), "{status:?}\n{log}");
     // Go `startStatusHTTP`'s "listen failed" line.
     assert!(log.contains("[\"listen failed\"]"), "{log}");
+}
+
+/// Go `Server.Run` under `force-init-stats`: the status port answers while the
+/// statistics load, the SQL port only opens after them.
+#[test]
+fn the_sql_port_opens_after_the_startup_statistics() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    const LOAD: &str = "github.com/pingcap/tidb/pkg/statistics/handle/beforeInitStatsLite";
+    // Both held at once, so the two ports differ.
+    let ports = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let [sql_port, status_port] = [0, 1].map(|index: usize| ports[index].local_addr().unwrap().port());
+    drop(ports);
+    let base = std::env::temp_dir().join(format!("tidb-server-init-stats-{}", std::process::id()));
+    let file = ConfigFile::write("init_stats", &format!("tmp-storage-path = {base:?}\n"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tidb-server"))
+        .env("GO_FAILPOINTS", format!("{LOAD}=pause;github.com/pingcap/tidb/pkg/server/enableTestAPI=return"))
+        .args(["--store", "unistore", "--host", "127.0.0.1", "-P", &sql_port.to_string(), "--socket", ""])
+        .args(["--status-host", "127.0.0.1", "--status", &status_port.to_string()])
+        .args(["--config", file.0.to_str().unwrap()])
+        .args(crate::kernel_args())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start tidb-server");
+    let until = |what: &str, mut done: Box<dyn FnMut() -> bool>| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(180);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            tidb_goruntime::proc::sleep(Duration::from_millis(20));
+        }
+    };
+    let result = std::panic::catch_unwind(|| {
+        until("the status port opens", Box::new(move || TcpStream::connect(("127.0.0.1", status_port)).is_ok()));
+        // Long enough for a server that does not wait to open its port.
+        tidb_goruntime::proc::sleep(Duration::from_millis(200));
+        assert!(TcpStream::connect(("127.0.0.1", sql_port)).is_err(), "the SQL port opened before the statistics");
+        let mut release = TcpStream::connect(("127.0.0.1", status_port)).unwrap();
+        write!(release, "DELETE /fail/{LOAD} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        release.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+        until("the SQL port opens", Box::new(move || TcpStream::connect(("127.0.0.1", sql_port)).is_ok()));
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&base);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 #[test]

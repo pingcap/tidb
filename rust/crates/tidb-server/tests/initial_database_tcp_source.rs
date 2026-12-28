@@ -42,21 +42,19 @@ use std::sync::Arc;
 
 use sha1::{Digest, Sha1};
 use tidb_datatype::Datum;
+use tidb_mysql::consts::{
+    ClientConnectAtts, ClientConnectWithDB, ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41,
+    ClientSecureConnection,
+};
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
-use tidb_server::command::COM_INIT_DB;
-use tidb_server::command::COM_QUERY;
-use tidb_server::command::COM_QUIT;
+use tidb_mysql::consts::ComInitDB;
+use tidb_mysql::consts::ComQuery;
+use tidb_mysql::consts::ComQuit;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
 use tidb_terror::MysqlError;
 
-const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 
 /// The one table the session serves, reachable unqualified only while its own
 /// schema is selected.
@@ -128,6 +126,14 @@ impl QuerySession for Session {
         sql: &str,
         _stmt: &tidb_ast::Stmt,
     ) -> Result<Option<QueryResult<'a>>, MysqlError> {
+        // Go `useDB`.
+        if let Some(name) = sql.strip_prefix("use `").and_then(|rest| rest.strip_suffix('`')) {
+            if !self.databases.contains(name) {
+                return Err(MysqlError::new(1049, *b"42000", format!("Unknown database '{name}'")));
+            }
+            self.current = name.to_owned();
+            return Ok(None);
+        }
         let qualified = format!("SELECT id FROM {SCHEMA}.rows");
         if sql == qualified || (sql == "SELECT id FROM rows" && self.current == SCHEMA) {
             return Ok(Some(QueryResult::new(Box::new(Rows::default()))));
@@ -137,18 +143,6 @@ impl QuerySession for Session {
             *b"42S02",
             format!("Table '{}.rows' doesn't exist", self.current),
         ))
-    }
-
-    fn select_database(&mut self, name: &str) -> Result<(), MysqlError> {
-        if !self.databases.contains(name) {
-            return Err(MysqlError::new(
-                1049,
-                *b"42000",
-                format!("Unknown database '{name}'"),
-            ));
-        }
-        self.current = name.to_owned();
-        Ok(())
     }
 }
 
@@ -240,13 +234,13 @@ fn write_client_response(
     password: &[u8],
     database: InitialDatabase,
 ) {
-    let mut capabilities = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_CONNECT_ATTRS
-        | CLIENT_DEPRECATE_EOF;
+    let mut capabilities = ClientProtocol41
+        | ClientSecureConnection
+        | ClientPluginAuth
+        | ClientConnectAtts
+        | ClientDeprecateEOF;
     if !matches!(database, InitialDatabase::None) {
-        capabilities |= CLIENT_CONNECT_WITH_DB;
+        capabilities |= ClientConnectWithDB;
     }
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
@@ -258,7 +252,7 @@ fn write_client_response(
     let auth = native_response(password, salt);
     response.push(u8::try_from(auth.len()).unwrap());
     response.extend_from_slice(&auth);
-    if server_capability & CLIENT_CONNECT_WITH_DB != 0 {
+    if server_capability & ClientConnectWithDB != 0 {
         match database {
             InitialDatabase::None => {}
             InitialDatabase::Named(name) => {
@@ -346,7 +340,7 @@ fn connect(
 }
 
 fn query(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str) -> Vec<Vec<u8>> {
-    let mut payload = vec![COM_QUERY];
+    let mut payload = vec![ComQuery];
     payload.extend_from_slice(sql.as_bytes());
     let mut writer = PacketWriter::with_sequence(&mut *client, 0);
     writer.write_packet(&payload).unwrap();
@@ -370,7 +364,7 @@ fn query(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str
 
 fn quit(client: &mut TcpStream, server: std::thread::JoinHandle<()>) {
     let mut writer = PacketWriter::with_sequence(client, 0);
-    writer.write_packet(&[COM_QUIT]).unwrap();
+    writer.write_packet(&[ComQuit]).unwrap();
     writer.flush().unwrap();
     server.join().unwrap();
 }
@@ -454,7 +448,7 @@ fn com_init_db_switches_the_selected_schema() {
     let (mut client, mut reader, server, answer) = connect(InitialDatabase::None);
     assert_eq!(answer[0], 0x00);
 
-    let mut payload = vec![COM_INIT_DB];
+    let mut payload = vec![ComInitDB];
     payload.extend_from_slice(SCHEMA.as_bytes());
     let mut writer = PacketWriter::with_sequence(&mut client, 0);
     writer.write_packet(&payload).unwrap();
@@ -469,7 +463,7 @@ fn com_init_db_switches_the_selected_schema() {
     let packets = query(&mut client, &mut reader, "SELECT id FROM rows");
     assert_eq!(packets[0], vec![1]);
 
-    let mut payload = vec![COM_INIT_DB];
+    let mut payload = vec![ComInitDB];
     payload.extend_from_slice(b"campaign31_missing");
     let mut writer = PacketWriter::with_sequence(&mut client, 0);
     writer.write_packet(&payload).unwrap();

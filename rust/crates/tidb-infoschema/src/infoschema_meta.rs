@@ -29,6 +29,7 @@
 
 use crate::SessionExtendedInfoSchema;
 use tidb_datatype::{FieldType, FieldTypeCode, UNSPECIFIED_LENGTH};
+use tidb_datatype::FieldTypeFlags;
 use tidb_goruntime::GoString;
 use tidb_hack::GoCaseCompare;
 
@@ -41,11 +42,11 @@ const CHARSET: &str = "utf8mb4";
 const COLLATION: &str = "utf8mb4_bin";
 
 /// Go `mysql.NotNullFlag`.
-const NOT_NULL_FLAG: u32 = 1;
+const NOT_NULL_FLAG: u32 = FieldTypeFlags::NOT_NULL;
 /// Go `mysql.UnsignedFlag`.
-const UNSIGNED_FLAG: u32 = 32;
+const UNSIGNED_FLAG: u32 = FieldTypeFlags::UNSIGNED;
 /// Go `mysql.PriKeyFlag`.
-const PRI_KEY_FLAG: u32 = 2;
+const PRI_KEY_FLAG: u32 = FieldTypeFlags::PRI_KEY;
 /// Go `resourcegroup.MaxGroupNameLength`.
 const RESOURCE_GROUP_NAME_LENGTH: i64 = 32;
 

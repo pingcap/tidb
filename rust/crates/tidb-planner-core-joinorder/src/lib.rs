@@ -2506,7 +2506,6 @@ mod tests {
             &self,
             source: &mut tidb_planner_core_operator_logicalop::data_source::DataSource,
             _self_schema: &Schema,
-            _source_had_stats: bool,
             _env: &tidb_planner_core_operator_logicalop::rewrite::DeriveStatsEnv<'_>,
         ) -> Result<(StatsInfo, bool), tidb_planner_core_base::PlanError> {
             let stats = source

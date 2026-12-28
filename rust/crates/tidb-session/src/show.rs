@@ -132,27 +132,6 @@ impl tidb_executor::show::exec::ShowExec for Session {
         Ok(&self.vars.current_db)
     }
 
-    /// The catalog `SHOW TABLE STATUS` reads its size columns from (Go runs
-    /// it over every column of `information_schema.tables`): the statement's
-    /// own schema image, with each table's sizes estimated from Go
-    /// `storage.GetTableSizeStats` through the node's provider; the
-    /// in-process store answers from its own table statistics.
-    ///
-    /// Go's reader reads exactly the physical IDs the statement's InfoSchema
-    /// holds, so a table the statement's snapshot holds is sized even when a
-    /// later DDL dropped it.
-    fn table_storage_statistics_catalog(
-        &mut self,
-    ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, DriverError> {
-        let scratch = self.with_catalog_mut(|catalog| Ok(catalog.clone()))?;
-        tidb_executor::memtable_retrievers::table_storage_statistics_catalog_of(
-            scratch,
-            &self.stats_handle,
-            self.table_storage_stats.as_deref(),
-            true,
-        )
-    }
-
     fn column_stats_usage_provider(&self) -> Option<std::sync::Arc<dyn ColumnStatsUsageProvider>> {
         self.column_stats_usage.clone()
     }
@@ -177,13 +156,13 @@ impl tidb_executor::show::exec::ShowExec for Session {
         self.process.as_ref().map(|guard| guard.registry().clone())
     }
 
-    fn show_session_states_rows(&self) -> Result<Vec<Vec<Datum>>, DriverError> {
+    fn fetch_show_session_states(&self) -> Result<Vec<Vec<Datum>>, DriverError> {
         Session::fetch_show_session_states(self)
     }
 
     /// Go fetchClusterConfig checks CONFIG before discovery and reports per-node
     /// failures as warnings while retaining successful nodes.
-    fn cluster_config_table_rows(
+    fn fetch_cluster_config(
         &mut self,
         filters: &[tidb_planner::memtable_predicate_extractor::ClusterTableFilter],
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
@@ -357,18 +336,11 @@ impl tidb_executor::admin::AdminExec for Session {
         Session::execute_statement_owned(self, stmt, sql)
     }
 
-    /// Go `meta.Mutator`'s `BDRRole` key on the session's store.
-    fn bdr_role_store(&self) -> Result<std::sync::Arc<dyn BdrRoleStore>, DriverError> {
-        self.bdr_role_store.clone().ok_or_else(|| {
-            DriverError::unsupported("ADMIN SET/UNSET/SHOW BDR ROLE needs this node's TiKV meta store")
-        })
-    }
-
-    fn flush_session_plan_cache(
+    fn execute_admin_flush_plan_cache(
         &mut self,
         scope: tidb_ast::AdminPlanCacheScope,
     ) -> Result<(), DriverError> {
-        Session::flush_session_plan_cache(self, scope)
+        Session::execute_admin_flush_plan_cache(self, scope)
     }
 
     fn take_snapshot(&self) -> Option<tidb_executor::admin::TakeSnapshot> {
@@ -389,6 +361,12 @@ impl tidb_executor::admin::AdminExec for Session {
             .open_system_session()
             .map_err(tidb_driver_error::DriverError::from)?;
         Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(session)))
+    }
+
+    fn txn(&mut self) -> Result<std::sync::Arc<dyn tidb_kv::storage::TableStorage>, DriverError> {
+        self.begin_implicit_transaction()?;
+        self.transaction_store()
+            .ok_or_else(|| DriverError::unsupported("this session has no transaction"))
     }
 
     fn admin_check_count(&mut self, sql: &str, snapshot: u64) -> Result<i64, DriverError> {
@@ -438,7 +416,7 @@ impl tidb_executor::admin::AdminExec for Session {
 
     /// Go `Compile` + `runStmt` for a SHOW the planner builds: the statement
     /// the preprocess walk resolved (`resolveShowStmt`), planned (`buildShow` and the
-    /// optimizer), its `PhysicalShow`'s rows fetched ([`Self::fetch_show`],
+    /// optimizer), its `PhysicalShow`'s rows fetched ([`Self::fetch_all`],
     /// Go `ShowExec.fetchAll`), and the plan's selections, limit, projection
     /// and sort run over them. Planning and running read the statement's
     /// catalog (its snapshot and temporary tables); fetching holds none, so
@@ -477,15 +455,15 @@ impl tidb_executor::admin::AdminExec for Session {
         tidb_executor::plan_replayer::PlanReplayerExec::plan_replayer_stmt(self, stmt)
     }
 
-    fn query_watch_stmt(&mut self, stmt: &tidb_ast::AdminStmt) -> Result<StmtOutput, DriverError> {
-        match stmt {
-            tidb_ast::AdminStmt::AddQueryWatch(add) => self.add_query_watch(add),
-            tidb_ast::AdminStmt::DropQueryWatch(drop) => self.drop_query_watch(drop).map(|()| StmtOutput::Done(true)),
-            _ => unreachable!("only QUERY WATCH reaches query_watch_stmt"),
-        }
+    fn add_query_watch(&mut self, stmt: &tidb_ast::AddQueryWatchStmt) -> Result<StmtOutput, DriverError> {
+        Session::add_query_watch(self, stmt)
     }
 
-    fn alter_range_stmt(&mut self, stmt: &tidb_ast::AlterRangeStmt) -> Result<StmtOutput, DriverError> {
+    fn execute_drop_query_watch(&mut self, stmt: &tidb_ast::DropQueryWatchStmt) -> Result<(), DriverError> {
+        Session::execute_drop_query_watch(self, stmt)
+    }
+
+    fn execute_alter_range(&mut self, stmt: &tidb_ast::AlterRangeStmt) -> Result<(), DriverError> {
         let store = self
             .domain_services()
             .and_then(|services| services.domain.upgrade())
@@ -500,7 +478,7 @@ impl tidb_executor::admin::AdminExec for Session {
             owner: format!("session/{}", self.server_id()),
         };
         self.with_planning_catalog(|is| tidb_executor::admin::execute_alter_range(stmt, is, &journal))?;
-        Ok(StmtOutput::Affected(0))
+        Ok(())
     }
 
     fn calibrate_resource_stmt(
@@ -569,13 +547,19 @@ impl Session {
         self.drain_eval_warnings(ctx);
         // A selection the optimizer folded to false leaves no `PhysicalShow`
         // to fetch for, as Go builds no `ShowExec` under a `TableDual`.
-        if let Some(leaf) = tidb_executor::driver::physical_show_of(&physical).cloned() {
-            let rows = self.fetch_show(&leaf)?;
-            ctx.show_retrieval().supply(leaf.base.base.id(), rows);
+        let leaf = tidb_executor::driver::physical_show_of(&physical).cloned();
+        let result = match &leaf {
+            Some(leaf) => {
+                let result = std::sync::Arc::new(self.fetch_all(leaf)?);
+                ctx.show_retrieval().supply(leaf.base.base.id(), std::sync::Arc::clone(&result));
+                Some(result)
+            }
+            None => None,
+        };
+        let mut output = tidb_executor::admin::AdminExec::run_physical_show(self, &mut physical, ctx)?;
+        if let (StmtOutput::Rows { columns, .. }, Some(result)) = (&mut output, &result) {
+            tidb_executor::show::exec::raise_varchar_flen(columns, result);
         }
-        let (columns, rows) = self.with_catalog_retrieving(ctx, |catalog| {
-            tidb_executor::driver::open_show_plan(&mut physical, catalog, ctx)?.collect()
-        })?;
-        Ok(StmtOutput::Rows { columns, rows })
+        Ok(output)
     }
 }

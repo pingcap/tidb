@@ -19,7 +19,6 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 mod base_join_probe_source;
-mod concurrent_entry_map_source;
 mod cteutil_source;
 mod ddl_job_queue_executor_source;
 mod hash_join_v2_source;

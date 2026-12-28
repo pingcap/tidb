@@ -21,23 +21,12 @@ use tidb_goruntime::sync::RwLock;
 use tidb_datatype::FieldName;
 use tidb_expr::column::Column;
 
-/// Go `util.GetMaxSortPrefix(sortCols, allCols)`
-/// (`pkg/planner/util/misc.go`): how many leading `sort_cols` are also in
-/// `all_cols`, positionally.
+/// Go `GetMaxSortPrefix`: each leading sort column's offset in `all_cols`,
+/// up to the first one that is not there.
 #[must_use]
-pub fn max_sort_prefix_len(sort_cols: &[Column], all_cols: &[Column]) -> usize {
-    let limit = sort_cols.len().min(all_cols.len());
-    let mut length = 0;
-    while length < limit {
-        if !all_cols
-            .iter()
-            .any(|column| column.unique_id == sort_cols[length].unique_id)
-        {
-            break;
-        }
-        length += 1;
-    }
-    length
+pub fn get_max_sort_prefix(sort_cols: &[Column], all_cols: &[Column]) -> Vec<usize> {
+    let offset = |sort_col: &Column| all_cols.iter().position(|col| col.unique_id == sort_col.unique_id);
+    sort_cols.iter().map_while(offset).collect()
 }
 
 /// Go `hint.HintedTable` identity used by join hints.
@@ -261,7 +250,7 @@ mod tests {
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
 
-    use super::max_sort_prefix_len;
+    use super::get_max_sort_prefix;
 
     fn column(unique_id: i64) -> Column {
         Column::new(unique_id, FieldType::new(FieldTypeCode::LongLong))
@@ -271,9 +260,9 @@ mod tests {
     #[test]
     fn max_sort_prefix_stops_at_the_first_miss() {
         assert_eq!(
-            max_sort_prefix_len(&[column(1), column(9), column(2)], &[column(1), column(2)]),
-            1
+            get_max_sort_prefix(&[column(2), column(1), column(9), column(1)], &[column(1), column(2)]),
+            [1, 0]
         );
-        assert_eq!(max_sort_prefix_len(&[], &[column(1)]), 0);
+        assert!(get_max_sort_prefix(&[], &[column(1)]).is_empty());
     }
 }

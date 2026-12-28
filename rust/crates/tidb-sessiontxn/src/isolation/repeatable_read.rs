@@ -17,9 +17,10 @@
 use super::txn_start_ts;
 use crate::{error_action, no_idea, retry_ready, StmtErrorAction, StmtErrorHandlePoint, TxnContext, TxnContextProvider};
 use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
+use tidb_errno::errcode::ErrWriteConflict;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
-use tidb_store_driver_error::pessimistic_lock_error::{lock_error_to_sql_error, ERR_WRITE_CONFLICT};
+use tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error;
 use tidb_terror::MysqlError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -178,7 +179,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
                 if deadlock.is_some_and(|deadlock| !deadlock.is_retryable) {
                     return error_action(error);
                 }
-                if deadlock.is_none() && error.code != ERR_WRITE_CONFLICT {
+                if deadlock.is_none() && error.code != ErrWriteConflict {
                     if let Err(failed) = update_for_update_ts(&*self.txn, cx, &mut self.latest_for_update_ts) {
                         tidb_logutil::bg_logger()
                             .warn("UpdateForUpdateTS failed", &[tidb_logutil::zap_error(failed.error_string())]);
@@ -228,7 +229,7 @@ pub(crate) fn prepare_lock_error_retry(
         );
         return txn.cancel_fair_locking().map_err(MysqlError::unknown);
     }
-    if lock_err.code == ERR_WRITE_CONFLICT {
+    if lock_err.code == ErrWriteConflict {
         let wait_time = cx.lock_wait_start_time().elapsed().unwrap_or_default();
         if wait_time.as_millis() >= u128::from(cx.lock_wait_timeout()) {
             return Err(lock_error_to_sql_error(&*tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT));
@@ -446,7 +447,7 @@ mod tests {
     }
 
     fn write_conflict() -> MysqlError {
-        MysqlError::new(ERR_WRITE_CONFLICT, *b"HY000", "write conflict")
+        MysqlError::new(ErrWriteConflict, *b"HY000", "write conflict")
     }
 
     fn deadlock(is_retryable: bool) -> tikv_client::Error {
@@ -471,7 +472,7 @@ mod tests {
             (write_conflict(), true, false),
         ] {
             for read_committed in [false, true] {
-                if read_committed && error.code == ERR_WRITE_CONFLICT {
+                if read_committed && error.code == ErrWriteConflict {
                     continue;
                 }
                 let txn = RecordingTxn::default();

@@ -33,7 +33,6 @@ pub(crate) enum UpdateOutcome {
     Changed,
     Unchanged,
     Skipped,
-    ForeignKeySkipped,
 }
 
 impl UpdateOutcome {
@@ -45,9 +44,6 @@ impl UpdateOutcome {
     /// IGNORE is not a found row.
     pub(crate) fn touched(self) -> bool {
         matches!(self, Self::Changed | Self::Unchanged)
-    }
-    pub(crate) fn ignored(self) -> bool {
-        matches!(self, Self::ForeignKeySkipped)
     }
 }
 
@@ -73,7 +69,7 @@ impl<'a> UpdateRecords<'a> {
         name: &str,
         id: &TableHandle,
         old: &[Datum],
-        new: &mut Vec<Datum>,
+        new: &mut [Datum],
         partitions: Option<&[i64]>,
         ignore: bool,
         generation: GeneratedWrite,
@@ -131,7 +127,7 @@ impl<'a> UpdateRecords<'a> {
                 .borrow_mut()
                 .check_fk_ignore_err(catalog, database, name, new, ctx)?
         {
-            return Ok(UpdateOutcome::ForeignKeySkipped);
+            return Ok(UpdateOutcome::Skipped);
         }
         let exchange_check =
             super::exchange_partition::exchange_partition_check(catalog, database, name)?;
@@ -304,16 +300,21 @@ pub(crate) fn add_unchanged_keys_for_lock_by_row(
     Ok(())
 }
 
+/// A write error under IGNORE: Go `updateRecord` answers `HandleError`'s nil
+/// for a row its partition set refuses, which its caller takes for an
+/// unchanged row, and returns the others to a caller that skips the row.
 fn ignored_write_error(
     error: DriverError,
     ignore: bool,
     ctx: &crate::StmtContext,
 ) -> Result<UpdateOutcome, DriverError> {
-    if ignore && error.equal(&tidb_kv::kv_errors::ERR_KEY_EXISTS) {
+    let skips_row = error.equal(&tidb_kv::kv_errors::ERR_KEY_EXISTS)
+        || error.equal(&tidb_table::table_errors::ERR_CHECK_CONSTRAINT_VIOLATED);
+    if ignore && skips_row {
         let warning = error.to_mysql_error();
         ctx.append_mysql_error(tidb_context::WarningLevel::Warning, &warning);
-    } else {
-        handle_partition_write_error(error, ignore, ctx)?;
+        return Ok(UpdateOutcome::Skipped);
     }
-    Ok(UpdateOutcome::Skipped)
+    handle_partition_write_error(error, ignore, ctx)?;
+    Ok(UpdateOutcome::Unchanged)
 }

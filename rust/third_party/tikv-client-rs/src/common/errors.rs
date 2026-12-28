@@ -178,6 +178,10 @@ pub enum Error {
     /// `ExtractKeyErr` returns it.
     #[error("{}", crate::error::key_error_message(.0))]
     KeyError(Box<ProtoKeyError>),
+    /// The commit timestamp is below the lock's minimum commit timestamp. The
+    /// key is as TiKV sent it; the text shows it as client-go's log does.
+    #[error("{}", crate::logutil::hex(&**.0))]
+    CommitTsExpired(Box<crate::proto::kvrpcpb::CommitTsExpired>),
     /// A malformed memcomparable region key returned by PD or TiKV.
     ///
     /// This preserves client-go's `internal/apicodec.decodeError`
@@ -304,6 +308,15 @@ impl From<ProtoKeyError> for Error {
                 value: Vec::new(),
             }
             .into();
+        }
+        // So do the pessimistic lock's `keyErr.Deadlock`, whose keys the
+        // deadlock history shows, and the commit's `GetCommitTsExpired`,
+        // whose key is compared with the primary key.
+        if let Some(deadlock) = error.deadlock.take() {
+            return crate::error::DeadlockError { deadlock, is_retryable: false }.into();
+        }
+        if let Some(expired) = error.commit_ts_expired.take() {
+            return Error::CommitTsExpired(Box::new(expired));
         }
         crate::redact::redact_key_error_if_necessary(&mut error);
         if let Some(shared_lock_lost) = error.shared_lock_lost.take() {

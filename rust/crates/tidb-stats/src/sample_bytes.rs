@@ -19,11 +19,11 @@
 //! encoded sample bytes. This leaf owns those scalar byte-length decisions;
 //! Datum/protobuf conversion and collector state remain external.
 
-/// Source `mysql.MaxFieldVarCharLength`.
-pub const MAX_FIELD_VARCHAR_LENGTH: usize = 65_535;
+
+use tidb_mysql::consts::MaxFieldVarCharLength;
 
 /// Source `statistics.MaxSampleValueLength`.
-pub const MAX_SAMPLE_VALUE_LENGTH: usize = MAX_FIELD_VARCHAR_LENGTH / 2;
+pub const MAX_SAMPLE_VALUE_LENGTH: usize = (MaxFieldVarCharLength as usize) / 2;
 
 /// Returns whether a sample survives `SampleCollectorFromProto`'s length gate.
 pub const fn sample_value_is_usable(byte_len: usize) -> bool {

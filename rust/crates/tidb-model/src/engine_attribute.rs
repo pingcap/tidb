@@ -79,18 +79,26 @@ pub const STORAGE_CLASS_TIER_DEFAULT: &str = STORAGE_CLASS_TIER_STANDARD;
 /// Go `StorageClassDef`: the tier and scope definition of a storage class,
 /// as `decodeStorageClassDef` (package ddl) reads it. Go's
 /// `StorageClassSettings` is a list of these.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct StorageClassDef {
     /// The tier name.
     pub tier: String,
     /// Scope: the partition/table names this applies to.
+    #[serde(serialize_with = "null_when_empty")]
     pub names_in: Vec<String>,
     /// Scope: an upper bound.
     pub less_than: Option<String>,
     /// Scope: an explicit value set.
+    #[serde(serialize_with = "null_when_empty")]
     pub values_in: Vec<String>,
     /// The transition rules.
+    #[serde(serialize_with = "null_when_empty")]
     pub transitions: Vec<StorageClassTransitRule>,
+}
+
+/// A nil slice, as Go leaves an absent list, is `null` in JSON.
+fn null_when_empty<T: Serialize, S: serde::Serializer>(list: &[T], serializer: S) -> Result<S::Ok, S::Error> {
+    (!list.is_empty()).then_some(list).serialize(serializer)
 }
 
 impl StorageClassDef {

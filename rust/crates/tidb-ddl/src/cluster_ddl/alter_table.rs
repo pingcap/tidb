@@ -12,982 +12,981 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The ALTER TABLE jobs Go finishes in one step: the executor checks the
-//! statement and queues a job with its arguments; the owner re-reads the
-//! table, applies the arguments and publishes one schema version --
-//! `onModifyTableComment`, `onAlterIndexVisibility`, `onRenameIndex`,
-//! `onDropForeignKey`, `onModifyTableCharsetAndCollate`, `onSetDefaultValue`,
-//! `onShardRowID` and `onModifyTableAutoIDCache`.
+//! Go `ddl/executor.go`: the ALTER TABLE statements whose job ends in one
+//! step. The owner's steps are in [`super::table`], [`super::index`],
+//! [`super::column`], [`super::engine_attribute`] and [`super::ttl`].
 
-use super::add_index::{action_step, update_version_and_table_info, AddIndexSubmission};
+use super::executor_alter::{Executor, ExecutorResult};
+use super::table::{is_column_affected_by_charset_conversion, verify_no_overflow_shard_bits};
 use super::*;
-use tidb_model::JobArgs;
+use crate::executor::ExecutorStore;
+use tidb_model::{Ident, JobArgs};
 
-/// The actions [`plan_persisted_alter_table_job_step`] runs.
-pub(crate) const ALTER_TABLE_ACTIONS: [ActionType; 25] = [
-    ActionType::ACTION_MODIFY_TABLE_COMMENT,
-    ActionType::ACTION_ALTER_INDEX_VISIBILITY,
-    ActionType::ACTION_RENAME_INDEX,
-    ActionType::ACTION_DROP_FOREIGN_KEY,
-    ActionType::ACTION_MODIFY_TABLE_CHARSET_AND_COLLATE,
-    ActionType::ACTION_SET_DEFAULT_VALUE,
-    ActionType::ACTION_SHARD_ROW_ID,
-    ActionType::ACTION_MODIFY_TABLE_AUTO_IDCACHE,
-    ActionType::ACTION_REBASE_AUTO_ID,
-    ActionType::ACTION_REBASE_AUTO_RANDOM_BASE,
-    ActionType::ACTION_ALTER_TTLINFO,
-    ActionType::ACTION_ALTER_TTLREMOVE,
-    ActionType::ACTION_ALTER_TABLE_PLACEMENT,
-    ActionType::ACTION_ALTER_TABLE_PARTITION_PLACEMENT,
-    ActionType::ACTION_ALTER_TABLE_ATTRIBUTES,
-    ActionType::ACTION_ALTER_TABLE_PARTITION_ATTRIBUTES,
-    ActionType::ACTION_ALTER_TABLE_AFFINITY,
-    ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY,
-    ActionType::ACTION_ALTER_TABLE_SET_REGION_SPLIT_POLICY,
-    ActionType::ACTION_SET_TI_FLASH_REPLICA,
-    ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS,
-    ActionType::ACTION_ALTER_CACHE_TABLE,
-    ActionType::ACTION_ALTER_NO_CACHE_TABLE,
-    ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE,
-    ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL,
-];
-
-fn already_satisfied(detail: String) -> Option<AddIndexSubmission> {
-    Some(AddIndexSubmission::AlreadySatisfied {
-        detail,
-        warnings: Vec::new(),
-    })
+/// The involving objects of a job that also reads a placement policy (Go's
+/// `InvolvingSchemaInfo` of a table's own row and the policy's shared one).
+fn involve_placement_policy(job: &mut Job, policy: Option<&GoShared<tidb_model::PolicyRefInfo>>) {
+    let Some(policy) = policy else { return };
+    job.involving_schema_info = GoSharedSlice::from_vec(vec![
+        tidb_model::InvolvingSchemaInfo {
+            database: job.schema_name.clone(),
+            table: job.table_name.clone(),
+            ..tidb_model::InvolvingSchemaInfo::default()
+        },
+        tidb_model::InvolvingSchemaInfo {
+            policy: policy.read().name.lowercase().to_owned().into(),
+            mode: tidb_model::InvolvingSchemaInfoMode::SHARED,
+            ..tidb_model::InvolvingSchemaInfo::default()
+        },
+    ]);
 }
 
-/// Go `executor.AlterTableEngineAttribute`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_table_engine_attribute<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    engine_attribute: &String,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    // Go master (74567244061): the rule must fit the table's partition key,
-    // and an interval selector waits for every node to evaluate it.
-    let (_, stored) = locate_table(catalog, schema, table)?;
-    tidb_ddl_build::storage_class_interval::check_storage_class_less_than_partition_key(
-        engine_attribute,
-        &stored.read(),
-    )
-    .map_err(DdlPlanError::from_mysql_error)?;
-    tidb_ddl_build::storage_class_interval::check_storage_class_interval_compatibility(engine_attribute)
-        .map_err(DdlPlanError::from_mysql_error)?;
-    let (action, schema, table, args) = (
-        ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE,
-        schema,
-        table,
-        JobArgsValue::ModifyTableEngineAttribute(Some(GoShared::new(
-            tidb_model::ModifyTableEngineAttributeArgs {
-                engine_attribute: GoField::new(engine_attribute.clone().into()),
-            },
-        ))),
-    );
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
-
-/// Go `executor.AlterTableComment`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_table_comment<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    comment: &String,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = (
-        ActionType::ACTION_MODIFY_TABLE_COMMENT,
-        schema,
-        table,
-        JobArgsValue::ModifyTableComment(Some(GoShared::new(tidb_model::ModifyTableCommentArgs {
-            comment: GoField::new(comment.clone().into()),
-        }))),
-    );
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
-
-/// Go `executor.AlterIndexVisibility`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_index_visibility<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    index: &String,
-    invisible: &bool,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        let (_, stored) = locate_table(&catalog, schema, table)?;
-        let stored = stored.read();
-        let mut probe = stored.clone_like_go();
-        // Go `validateAlterIndexVisibility` early-returns on an unchanged
-        // visibility only outside a multi-schema change; inside one the
-        // sub-job is always built, so `checkMultiSchemaInfo` sees it.
-        if let AlterColumnOutcome::AlreadySatisfied(detail) =
-            apply_index_visibility(&mut probe, schema, table, index, *invisible)?
-        {
-            if !multi_schema {
-                return Ok(already_satisfied(detail));
-            }
-        }
-        super::materialized_view::check_index_operation_materialized_view_constraints(&stored, "ALTER INDEX", false)
-            .map_err(DdlPlanError::from_mysql_error)?;
-        if *invisible && !multi_schema {
-            super::materialized_view::check_base_table_dependent_mview_min_max_index_constraints(
-                job_context,
-                catalog,
-                schema,
-                &stored,
-                index,
-                "ALTER INDEX INVISIBLE",
+impl<E: ExecutorStore> Executor<'_, E> {
+    /// Go `executor.AlterTableEngineAttribute`.
+    pub(super) fn alter_table_engine_attribute(
+        &mut self,
+        ident: &Ident,
+        engine_attribute: String,
+    ) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let job = {
+            let table = table.read();
+            // Go master (74567244061): the rule must fit the table's partition
+            // key, and an interval selector waits for every node to evaluate it.
+            tidb_ddl_build::storage_class_interval::check_storage_class_less_than_partition_key(
+                &engine_attribute,
+                &table,
             )?;
-        }
-        (
-            ActionType::ACTION_ALTER_INDEX_VISIBILITY,
-            schema,
-            table,
-            JobArgsValue::AlterIndexVisibility(Some(GoShared::new(
-                tidb_model::AlterIndexVisibilityArgs {
-                    index_name: GoField::new(CiString::new(index.clone())),
-                    invisible: GoField::new(*invisible),
+            tidb_ddl_build::storage_class_interval::check_storage_class_interval_compatibility(
+                &engine_attribute,
+            )?;
+            self.table_job(ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE, &schema, &table)
+        };
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::ModifyTableEngineAttribute(Some(GoShared::new(
+                tidb_model::ModifyTableEngineAttributeArgs {
+                    engine_attribute: GoField::new(engine_attribute.into()),
                 },
             ))),
         )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
+    }
 
-/// Go `executor.RenameIndex`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn rename_index<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    from: &String,
-    to: &String,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        let (_, stored) = locate_table(&catalog, schema, table)?;
-        let stored = stored.read();
-        check_rename_index_cache(&stored)?;
-        let mut probe = stored.clone_like_go();
-        if let AlterColumnOutcome::AlreadySatisfied(detail) =
-            apply_rename_index(&mut probe, schema, table, from, to)?
-        {
-            return Ok(already_satisfied(detail));
-        }
-        (
-            ActionType::ACTION_RENAME_INDEX,
-            schema,
-            table,
+    /// Go `executor.AlterTableComment`.
+    pub(super) fn alter_table_comment(&mut self, ident: &Ident, comment: &str) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        // Strict SQL mode refuses a comment that is too long, else it warns
+        // and truncates.
+        let comment = tidb_ddl_build::validate_comment_length(
+            comment,
+            ident.name.lowercase(),
+            tidb_ddl_build::CommentOwner::Table,
+            &self.context.metabuild_context(),
+        )?;
+        let job = self.table_job(ActionType::ACTION_MODIFY_TABLE_COMMENT, &schema, &table.read());
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::ModifyTableComment(Some(GoShared::new(tidb_model::ModifyTableCommentArgs {
+                comment: GoField::new(comment.into()),
+            }))),
+        )
+    }
+
+    /// Go `executor.AlterIndexVisibility`.
+    pub(super) fn alter_index_visibility(
+        &mut self,
+        ident: &Ident,
+        index_name: &str,
+        visibility: tidb_ast::IndexVisibility,
+    ) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let index_name = CiString::new(index_name);
+        let invisible = visibility == tidb_ast::IndexVisibility::Invisible;
+        let catalog = self.info_schema()?;
+        let job = {
+            let table = table.read();
+            if super::index::validate_alter_index_visibility(
+                &index_name,
+                invisible,
+                &table,
+                self.multi_schema_info.is_some(),
+            )? {
+                return Ok(());
+            }
+            super::materialized_view::check_index_operation_materialized_view_constraints(
+                &table,
+                "ALTER INDEX",
+                false,
+            )?;
+            if invisible && self.multi_schema_info.is_none() {
+                super::materialized_view::check_base_table_dependent_mview_min_max_index_constraints(
+                    self.context,
+                    &catalog,
+                    ident.schema.original(),
+                    &table,
+                    index_name.original(),
+                    "ALTER INDEX INVISIBLE",
+                )?;
+            }
+            self.table_job(ActionType::ACTION_ALTER_INDEX_VISIBILITY, &schema, &table)
+        };
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::AlterIndexVisibility(Some(GoShared::new(
+                tidb_model::AlterIndexVisibilityArgs {
+                    index_name: GoField::new(index_name),
+                    invisible: GoField::new(invisible),
+                },
+            ))),
+        )
+    }
+
+    /// Go `executor.RenameIndex`.
+    pub(super) fn rename_index(&mut self, ident: &Ident, from: &str, to: &str) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let (from, to) = (CiString::new(from), CiString::new(to));
+        let job = {
+            let table = table.read();
+            super::index::check_rename_index_cache(&table)?;
+            if super::index::validate_rename_index(&from, &to, &table)? {
+                return Ok(());
+            }
+            self.table_job(ActionType::ACTION_RENAME_INDEX, &schema, &table)
+        };
+        let index_arg = |index_name| tidb_model::IndexArg {
+            index_name,
+            ..tidb_model::IndexArg::default()
+        };
+        self.do_ddl_job2(
+            job,
             JobArgsValue::ModifyIndex(Some(GoShared::new(tidb_model::ModifyIndexArgs {
-                index_args: vec![
-                    tidb_model::IndexArg {
-                        index_name: CiString::new(from.clone()),
-                        ..tidb_model::IndexArg::default()
-                    },
-                    tidb_model::IndexArg {
-                        index_name: CiString::new(to.clone()),
-                        ..tidb_model::IndexArg::default()
-                    },
-                ]
-                .into(),
+                index_args: vec![index_arg(from), index_arg(to)].into(),
                 ..tidb_model::ModifyIndexArgs::default()
             }))),
         )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
+    }
 
-/// Go `executor.DropForeignKey`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn drop_foreign_key<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    name: &String,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        let (_, stored) = locate_table(&catalog, schema, table)?;
-        let stored = stored.read();
-        if !stored
-            .foreign_keys
-            .iter_deref()
-            .any(|fk| fk.read().name.lowercase() == name.go_to_lower())
-        {
-            return Err(foreign_key_not_exists(name));
-        }
-        (
-            ActionType::ACTION_DROP_FOREIGN_KEY,
-            schema,
-            table,
+    /// Go `executor.DropForeignKey`.
+    pub(super) fn drop_foreign_key(&mut self, ident: &Ident, fk_name: &str) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let fk_name = CiString::new(fk_name);
+        let mut job = {
+            let table = table.read();
+            if !table
+                .foreign_keys
+                .iter_deref()
+                .any(|fk| fk.read().name.lowercase() == fk_name.lowercase())
+            {
+                let error = &tidb_infoschema::infoschema_errors::ERR_FOREIGN_KEY_NOT_EXISTS;
+                return Err(error.gen_with_stack_by_args(&[fk_name.original().into()]).into());
+            }
+            self.table_job(ActionType::ACTION_DROP_FOREIGN_KEY, &schema, &table)
+        };
+        job.schema_state = SchemaState::PUBLIC;
+        self.do_ddl_job2(
+            job,
             JobArgsValue::DropForeignKey(Some(GoShared::new(tidb_model::DropForeignKeyArgs {
-                foreign_key_name: GoField::new(CiString::new(name.clone())),
+                foreign_key_name: GoField::new(fk_name),
             }))),
         )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
+    }
 
-/// Go `executor.AlterTableCharsetAndCollate`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_table_charset_and_collate<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    charset: &String,
-    collate: &String,
-    overwrite_columns: &bool,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        check_table_charset_named(charset, collate)?;
-        let (_, stored) = locate_table(&catalog, schema, table)?;
-        let stored = stored.read();
-        let mut probe = stored.clone_like_go();
-        if let AlterColumnOutcome::AlreadySatisfied(detail) = apply_table_charset_and_collate(
-            &catalog,
-            schema,
-            table,
-            &mut probe,
-            charset,
-            collate,
-            *overwrite_columns,
-        )? {
-            return Ok(already_satisfied(detail));
+    /// Go `executor.AlterTableCharsetAndCollate`.
+    pub(super) fn alter_table_charset_and_collate(
+        &mut self,
+        ident: &Ident,
+        to_charset: &str,
+        to_collate: &str,
+        needs_overwrite_cols: bool,
+    ) -> ExecutorResult {
+        if to_charset.is_empty() && to_collate.is_empty() {
+            return Err(tidb_dbterror::ERR_UNKNOWN_CHARACTER_SET.gen_with_stack_by_args(&["".into()]).into());
         }
-        // Go: "Combined ALTER reaches its actual column states in the
-        // owner's batch."
-        if *overwrite_columns && !multi_schema {
-            for column in stored.columns.iter_deref() {
-                let column = column.read();
-                if !is_column_affected_by_charset_conversion(&column, &probe.charset, &probe.collate) {
-                    continue;
-                }
-                let masked = catalog
-                    .masking_policy_by_table_column(&tidb_gocontext::Context::background(), stored.id, column.id)
-                    .map_err(DdlPlanError::from_mysql_error)?
-                    .is_some();
-                if masked {
-                    return Err(super::modify_column::unsupported_modify_column(
-                        "masked column charset/collation change is forbidden",
-                    ));
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let catalog = self.info_schema()?;
+        let (job, args) = {
+            let table = table.read();
+            // An omitted charset does not change; an omitted collation is the
+            // default one of the charset.
+            let to_charset = if to_charset.is_empty() { table.charset.clone() } else { to_charset.to_owned() };
+            let to_collate = if to_collate.is_empty() {
+                tidb_ddl_build::column_types::get_default_collation(
+                    &to_charset,
+                    self.context.default_collation_for_utf8mb4(),
+                )?
+            } else {
+                to_collate.to_owned()
+            };
+            if check_alter_table_charset(&table, &schema.read(), &to_charset, &to_collate, needs_overwrite_cols)? {
+                return Ok(());
+            }
+            // Go: "Combined ALTER reaches its actual column states in the
+            // owner's batch."
+            if needs_overwrite_cols && self.multi_schema_info.is_none() {
+                for column in table.columns.iter_deref() {
+                    let column = column.read();
+                    if !is_column_affected_by_charset_conversion(&column, &to_charset, &to_collate) {
+                        continue;
+                    }
+                    let masked = catalog
+                        .masking_policy_by_table_column(&tidb_gocontext::Context::background(), table.id, column.id)?
+                        .is_some();
+                    if masked {
+                        return Err(super::modify_column::unsupported_modify_column(
+                            "masked column charset/collation change is forbidden",
+                        )
+                        .into());
+                    }
                 }
             }
-        }
-        (
-            ActionType::ACTION_MODIFY_TABLE_CHARSET_AND_COLLATE,
-            schema,
-            table,
-            JobArgsValue::ModifyTableCharsetAndCollate(Some(GoShared::new(
+            (
+                self.table_job(ActionType::ACTION_MODIFY_TABLE_CHARSET_AND_COLLATE, &schema, &table),
                 tidb_model::ModifyTableCharsetAndCollateArgs {
-                    to_charset: GoField::new(probe.charset.clone().into()),
-                    to_collate: GoField::new(probe.collate.clone().into()),
-                    needs_overwrite_columns: GoField::new(*overwrite_columns),
+                    to_charset: GoField::new(to_charset.into()),
+                    to_collate: GoField::new(to_collate.into()),
+                    needs_overwrite_columns: GoField::new(needs_overwrite_cols),
                 },
-            ))),
-        )
-    };
-    tidb_failpoint::inject_call(
-        "github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyTableCharsetAndCollateJob",
-        &mut (),
-    );
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
+            )
+        };
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyTableCharsetAndCollateJob",
+            &mut (),
+        );
+        self.do_ddl_job2(job, JobArgsValue::ModifyTableCharsetAndCollate(Some(GoShared::new(args))))
+    }
 
-/// Go `isColumnAffectedByCharsetConversion`.
-fn is_column_affected_by_charset_conversion(
-    column: &tidb_model::ColumnInfo,
-    to_charset: &str,
-    to_collate: &str,
-) -> bool {
-    column.state == SchemaState::PUBLIC
-        && column.field_type.has_charset()
-        && (!column.field_type.charset_name().eq_ignore_ascii_case(to_charset)
-            || !column.field_type.collation_name().eq_ignore_ascii_case(to_collate))
-}
-
-/// Go `executor.AlterColumn`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_column<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    column: &String,
-    default_value: &Option<Box<tidb_ast::Expr>>,
-    context: &DdlStatementContext,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        let (_, stored) = locate_table(&catalog, schema, table)?;
-        let stored = stored.read();
-        let mut probe = stored.clone_like_go();
-        apply_set_column_default(
-            &mut probe,
-            table,
-            column,
-            default_value.as_deref(),
-            &context.0,
-        )?;
-        let changed = tidb_model::column::find_column_info(&probe.columns, column)
-            .expect("the default was set on this column")
-            .read()
-            .clone_like_go();
-        (
-            ActionType::ACTION_SET_DEFAULT_VALUE,
-            schema,
-            table,
+    /// Go `executor.AlterColumn`: SET DEFAULT with `default_value`, else DROP
+    /// DEFAULT.
+    pub(super) fn alter_column(
+        &mut self,
+        ident: &Ident,
+        column: &str,
+        default_value: Option<&tidb_ast::Expr>,
+    ) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let (job, column) = {
+            let table = table.read();
+            let mut column = tidb_model::column::find_column_info(&table.columns, column)
+                .filter(|column| column.read().state == SchemaState::PUBLIC)
+                .ok_or_else(|| {
+                    tidb_dbterror::ERR_BAD_FIELD
+                        .gen_with_stack_by_args(&[column.to_owned().into(), ident.name.original().to_owned().into()])
+                })?
+                .read()
+                .clone_like_go();
+            if default_value.is_some() && is_auto_random_column_id(&table, column.id) {
+                return Err(tidb_dbterror::ERR_INVALID_AUTO_RANDOM
+                    .gen_with_stack_by_args(&["auto_random is incompatible with default".into()])
+                    .into());
+            }
+            let name = column.name.original().to_owned();
+            tidb_ddl_build::table_info_build::alter_column(
+                &name,
+                &mut column,
+                default_value,
+                &self.context.metabuild_context(),
+            )?;
+            (self.table_job(ActionType::ACTION_SET_DEFAULT_VALUE, &schema, &table), column)
+        };
+        self.do_ddl_job2(
+            job,
             JobArgsValue::SetDefaultValue(Some(GoShared::new(tidb_model::SetDefaultValueArgs {
-                column: GoField::new(Some(GoShared::new(changed))),
+                column: GoField::new(Some(GoShared::new(column))),
             }))),
         )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
+    }
 
-/// Go `executor.ShardRowID`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn shard_row_id<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    bits: &u64,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        let (_, stored) = locate_table(&catalog, schema, table)?;
-        let stored = stored.read();
-        if stored.temp_table_type != tidb_model::TempTableType::NONE {
-            return Err(coded_refusal(
-                &tidb_dbterror::ERR_OPT_ON_TEMPORARY_TABLE,
-                "`shard_row_id_bits` is unsupported on temporary tables.".to_owned(),
-            ));
-        }
-        if *bits == stored.shard_row_id_bits {
-            return Ok(already_satisfied(format!(
-                "`{schema}`.`{table}` already has SHARD_ROW_ID_BITS = {bits}"
-            )));
-        }
-        if *bits > 0 && (stored.pk_is_handle || stored.is_common_handle) {
-            return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
-                &tidb_dbterror::ERR_UNSUPPORTED_SHARD_ROW_ID_BITS.gen_with_stack_by_args(&[]),
-            )));
-        }
-        (
-            ActionType::ACTION_SHARD_ROW_ID,
-            schema,
-            table,
+    /// Go `executor.ShardRowID`.
+    pub(super) fn shard_row_id(&mut self, ident: &Ident, bits: u64) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let (job, info) = {
+            let table = table.read();
+            if table.temp_table_type != tidb_model::TempTableType::NONE {
+                return Err(coded_refusal(
+                    &tidb_dbterror::ERR_OPT_ON_TEMPORARY_TABLE,
+                    "`shard_row_id_bits` is unsupported on temporary tables.".to_owned(),
+                )
+                .into());
+            }
+            if bits == table.shard_row_id_bits {
+                return Ok(());
+            }
+            if bits > 0 && (table.pk_is_handle || table.is_common_handle) {
+                return Err(tidb_dbterror::ERR_UNSUPPORTED_SHARD_ROW_ID_BITS.gen_with_stack_by_args(&[]).into());
+            }
+            (self.table_job(ActionType::ACTION_SHARD_ROW_ID, &schema, &table), table.clone())
+        };
+        let schema_id = job.schema_id;
+        verify_no_overflow_shard_bits(self.snapshot()?, schema_id, &info, bits)?;
+        self.do_ddl_job2(
+            job,
             JobArgsValue::ShardRowId(Some(GoShared::new(tidb_model::ShardRowIDArgs {
-                shard_row_id_bits: GoField::new(*bits),
+                shard_row_id_bits: GoField::new(bits),
             }))),
         )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
+    }
 
-/// Go `executor.AlterTableAutoIDCache`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_table_auto_id_cache<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    new_cache: &i64,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        let (_, stored) = locate_table(&catalog, schema, table)?;
-        let stored = stored.read();
-        if (*new_cache == 1) != (stored.auto_id_cache == 1) {
-            return Err(DdlPlanError::Unsupported(
+    /// Go `executor.AlterTableAutoIDCache`.
+    pub(super) fn alter_table_auto_id_cache(&mut self, ident: &Ident, new_cache: i64) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let job = {
+            let table = table.read();
+            if (new_cache == 1) != (table.auto_id_cache == 1) {
+                return Err(DdlPlanError::Unsupported(
                     "Can't Alter AUTO_ID_CACHE between 1 and non-1, the underlying implementation is different"
                         .to_owned(),
-                ));
-        }
-        (
-            ActionType::ACTION_MODIFY_TABLE_AUTO_IDCACHE,
-            schema,
-            table,
+                )
+                .into());
+            }
+            self.table_job(ActionType::ACTION_MODIFY_TABLE_AUTO_IDCACHE, &schema, &table)
+        };
+        self.do_ddl_job2(
+            job,
             JobArgsValue::ModifyTableAutoIdCache(Some(GoShared::new(
                 tidb_model::ModifyTableAutoIDCacheArgs {
-                    new_cache: GoField::new(*new_cache),
+                    new_cache: GoField::new(new_cache),
                 },
             ))),
         )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
-
-/// Go `executor.RebaseAutoID` up to its job, for the counter `tp`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn rebase_auto_id<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    new_base: i64,
-    tp: AutoIdKind,
-    force: bool,
-    job_context: &dyn DdlSessionContext,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let (schema_id, stored) = locate_table(catalog, schema, table)?;
-    let stored = stored.read();
-    let action = match tp {
-        AutoIdKind::Random => {
-            if stored.auto_random_bits == 0 || stored.get_pk_col_info().is_none() {
-                return Err(DdlPlanError::from(
-                    tidb_dbterror::ERR_INVALID_AUTO_RANDOM
-                        .gen_with_stack_by_args(&["alter auto_random_base of a non auto_random table".into()]),
-                ));
-            }
-            let maximum = tidb_autoid::shard_id_format::ShardIdFormat::new(
-                stored.is_auto_random_bit_col_unsigned(),
-                stored.auto_random_bits,
-                stored.auto_random_range_bits,
-            )
-            .incremental_mask();
-            if maximum & new_base != new_base {
-                return Err(DdlPlanError::from(tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
-                    format!(
-                        "alter auto_random_base to {new_base} overflows the incremental bits, max allowed base is {maximum}"
-                    )
-                    .into(),
-                ])));
-            }
-            ActionType::ACTION_REBASE_AUTO_RANDOM_BASE
-        }
-        AutoIdKind::Increment => ActionType::ACTION_REBASE_AUTO_ID,
-    };
-    let requested = new_base;
-    let new_base = if force {
-        requested
-    } else {
-        adjust_new_base_to_next_global_id(snapshot, tp, schema_id, &stored, requested)?
-    };
-    if new_base != requested {
-        warnings.push(tidb_context::SqlWarn::with_code(
-            WarningLevel::Warning,
-            tidb_mysql::errors::errcode::ErrUnknown,
-            cant_reset_auto_increment(requested, new_base),
-        ));
     }
-    let args = JobArgsValue::RebaseAutoId(Some(GoShared::new(tidb_model::RebaseAutoIDArgs {
-        new_base: GoField::new(new_base),
-        force: GoField::new(force),
-    })));
-    finish_alter_table_job(catalog, job_context, action, schema, table, args, warnings, None)
-}
 
-/// Go `executor.AlterTableTTLInfoOrEnable`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_table_ttl_info<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    ttl_info: &Option<Box<tidb_model::TTLInfo>>,
-    enable: &Option<bool>,
-    job_interval: &Option<String>,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        let (_, stored) = locate_table(catalog, schema, table)?;
-        let stored = stored.read();
-        match ttl_info {
-            Some(ttl) => {
-                let mut candidate = stored.clone_like_go();
-                candidate.ttl_info = Some(GoShared::new((**ttl).clone()));
-                let referred = !catalog.get_table_referred_foreign_keys(schema, table,
-                )
-                .is_empty();
-                tidb_ddl_build::table_info_build::check_ttl_info_valid(&candidate, referred)
-                    .map_err(DdlPlanError::from_mysql_error)?;
+    /// Go `executor.RebaseAutoID` for the counter `tp`.
+    pub(super) fn rebase_auto_id(
+        &mut self,
+        ident: &Ident,
+        new_base: i64,
+        tp: AutoIdKind,
+        force: bool,
+    ) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let schema_id = schema.read().id;
+        let (job, new_base) = {
+            let table = table.read();
+            let action = match tp {
+                AutoIdKind::Random => {
+                    if table.auto_random_bits == 0 || table.get_pk_col_info().is_none() {
+                        return Err(tidb_dbterror::ERR_INVALID_AUTO_RANDOM
+                            .gen_with_stack_by_args(&["alter auto_random_base of a non auto_random table".into()])
+                            .into());
+                    }
+                    let maximum = tidb_autoid::shard_id_format::ShardIdFormat::new(
+                        table.is_auto_random_bit_col_unsigned(),
+                        table.auto_random_bits,
+                        table.auto_random_range_bits,
+                    )
+                    .incremental_mask();
+                    if maximum & new_base != new_base {
+                        return Err(tidb_dbterror::ERR_INVALID_AUTO_RANDOM
+                            .gen_with_stack_by_args(&[format!(
+                                "alter auto_random_base to {new_base} overflows the incremental bits, max allowed base is {maximum}"
+                            )
+                            .into()])
+                            .into());
+                    }
+                    ActionType::ACTION_REBASE_AUTO_RANDOM_BASE
+                }
+                AutoIdKind::Increment => ActionType::ACTION_REBASE_AUTO_ID,
+            };
+            let adjusted = if force {
+                new_base
+            } else {
+                adjust_new_base_to_next_global_id(self.snapshot()?, tp, schema_id, &table, new_base)?
+            };
+            if adjusted != new_base {
+                self.context
+                    .append_warning_parts(tidb_mysql::errors::errcode::ErrUnknown, &cant_reset_auto_increment(new_base, adjusted));
             }
-            None if stored.ttl_info.is_none() => {
-                let option = if enable.is_some() {
-                    "TTL_ENABLE"
-                } else {
-                    "TTL_JOB_INTERVAL"
-                };
-                let error = tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_SET_TTL_OPTION_FOR_NON_TTL_TABLE
-                        .gen_with_stack_by_args(&[option.to_string().into()]),
-                );
-                return Err(DdlPlanError::from_mysql_error(error));
-            }
-            None => {}
-        }
-        if ttl_info.is_none() {
-            if let Some(job_interval) = job_interval {
-                tidb_ddl_build::check_ttl_job_interval(job_interval).map_err(DdlPlanError::from_mysql_error)?;
-            }
-        }
-        (
-            ActionType::ACTION_ALTER_TTLINFO,
-            schema,
-            table,
-            JobArgsValue::AlterTtlInfo(Some(GoShared::new(tidb_model::AlterTTLInfoArgs {
-                ttl_info: ttl_info.as_ref().map(|ttl| GoShared::new((**ttl).clone())),
-                ttl_enable: *enable,
-                ttl_cron_job_schedule: job_interval.clone(),
+            (self.table_job(action, &schema, &table), adjusted)
+        };
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::RebaseAutoId(Some(GoShared::new(tidb_model::RebaseAutoIDArgs {
+                new_base: GoField::new(new_base),
+                force: GoField::new(force),
             }))),
         )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
+    }
 
-/// Go `executor.AlterTableRemoveTTL`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_table_remove_ttl<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        let (_, stored) = locate_table(catalog, schema, table)?;
-        let stored = stored.read();
-        if stored.ttl_info.is_none() {
-            return Ok(already_satisfied(format!(
-                "`{schema}`.`{table}` has no TTL"
-            )));
-        }
-        (
-            ActionType::ACTION_ALTER_TTLREMOVE,
-            schema,
-            table,
-            tidb_model::EmptyArgs::into_job_args_value(Some(GoShared::new(
-                tidb_model::EmptyArgs::default(),
-            ))),
+    /// Go `executor.AlterTableTTLInfoOrEnable`.
+    pub(super) fn alter_table_ttl_info_or_enable(
+        &mut self,
+        ident: &Ident,
+        ttl_info: Option<tidb_model::TTLInfo>,
+        ttl_enable: Option<bool>,
+        ttl_cron_job_schedule: Option<String>,
+    ) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let catalog = self.info_schema()?;
+        let ttl_info = ttl_info.map(GoShared::new);
+        let job = {
+            let table = table.read();
+            if let Some(ttl_info) = &ttl_info {
+                let mut changed = table.clone_like_go();
+                changed.ttl_info = Some(GoShared::clone(ttl_info));
+                let referred = !catalog
+                    .get_table_referred_foreign_keys(ident.schema.original(), ident.name.original())
+                    .is_empty();
+                tidb_ddl_build::table_info_build::check_ttl_info_valid(&changed, referred)?;
+            } else {
+                if table.ttl_info.is_none() {
+                    let option = if ttl_enable.is_some() { "TTL_ENABLE" } else { "TTL_JOB_INTERVAL" };
+                    return Err(tidb_dbterror::ERR_SET_TTL_OPTION_FOR_NON_TTL_TABLE
+                        .gen_with_stack_by_args(&[option.into()])
+                        .into());
+                }
+                if let Some(interval) = &ttl_cron_job_schedule {
+                    tidb_ddl_build::check_ttl_job_interval(interval)?;
+                }
+            }
+            self.table_job(ActionType::ACTION_ALTER_TTLINFO, &schema, &table)
+        };
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::AlterTtlInfo(Some(GoShared::new(tidb_model::AlterTTLInfoArgs {
+                ttl_info,
+                ttl_enable,
+                ttl_cron_job_schedule,
+            }))),
         )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
+    }
 
-/// Go `executor.AlterTablePlacement`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_table_placement<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    policy: &String,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let shared_policy: Option<String>;
-    let (action, schema, table, args) = {
-        let (_, stored) = locate_table(catalog, schema, table)?;
-        if let Some(ignored) = check_ignore_placement_ddl(job_context) {
-            return Ok(Some(ignored));
+    /// Go `executor.AlterTableRemoveTTL`.
+    pub(super) fn alter_table_remove_ttl(&mut self, ident: &Ident) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        if table.read().ttl_info.is_none() {
+            return Ok(());
         }
-        let stored = stored.read();
-        if stored.temp_table_type != tidb_model::TempTableType::NONE {
+        let job = self.table_job(ActionType::ACTION_ALTER_TTLREMOVE, &schema, &table.read());
+        self.do_ddl_job2(job, empty_args())
+    }
+
+    /// Go `executor.AlterTablePlacement`.
+    pub(super) fn alter_table_placement(&mut self, ident: &Ident, policy: &str) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        if self.check_ignore_placement_ddl() {
+            return Ok(());
+        }
+        if table.read().temp_table_type != tidb_model::TempTableType::NONE {
             return Err(coded_refusal(
                 &tidb_dbterror::ERR_OPT_ON_TEMPORARY_TABLE,
                 "`placement` is unsupported on temporary tables.".to_owned(),
-            ));
+            )
+            .into());
         }
-        let reference = check_and_normalize_placement_policy(snapshot, policy_ref_named(policy))?;
-        shared_policy = reference
-            .as_ref()
-            .map(|reference| reference.read().name.lowercase().to_owned());
-        (
-            ActionType::ACTION_ALTER_TABLE_PLACEMENT,
-            schema,
-            table,
-            JobArgsValue::AlterTablePlacement(Some(GoShared::new(
-                tidb_model::AlterTablePlacementArgs {
-                    placement_policy_ref: reference,
-                },
-            ))),
+        let policy = check_and_normalize_placement_policy(self.snapshot()?, policy_ref_named(policy))?;
+        let mut job = self.table_job(ActionType::ACTION_ALTER_TABLE_PLACEMENT, &schema, &table.read());
+        involve_placement_policy(&mut job, policy.as_ref());
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::AlterTablePlacement(Some(GoShared::new(tidb_model::AlterTablePlacementArgs {
+                placement_policy_ref: policy,
+            }))),
         )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
+    }
 
-/// Go `executor.AlterTablePartitionPlacement`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_table_partition_placement<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    partition: &String,
-    policy: &String,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let shared_policy: Option<String>;
-    let (action, schema, table, args) = {
-        let (_, stored) = locate_table(catalog, schema, table)?;
-        let stored = stored.read();
-        let partition_id = find_partition_id(&stored, partition)?;
-        if let Some(ignored) = check_ignore_placement_ddl(job_context) {
-            return Ok(Some(ignored));
+    /// Go `executor.AlterTablePartitionOptions`: PLACEMENT POLICY is the one
+    /// partition option; the last one written wins.
+    pub(super) fn alter_table_partition_options(
+        &mut self,
+        ident: &Ident,
+        partition: &str,
+        options: &[tidb_ast::TableOption],
+    ) -> ExecutorResult {
+        let mut policy = None;
+        for option in options {
+            match option {
+                tidb_ast::TableOption::PlacementPolicy(name) => policy = Some(name),
+                _ => return Err(DdlAdmissionError::plain("unknown partition option").into()),
+            }
         }
-        let reference = check_and_normalize_placement_policy(snapshot, policy_ref_named(policy))?;
-        shared_policy = reference
-            .as_ref()
-            .map(|reference| reference.read().name.lowercase().to_owned());
-        (
-            ActionType::ACTION_ALTER_TABLE_PARTITION_PLACEMENT,
-            schema,
-            table,
-            JobArgsValue::AlterTablePartition(Some(GoShared::new(
-                tidb_model::AlterTablePartitionArgs {
-                    partition_id: GoField::new(partition_id),
-                    policy_ref_info: GoField::new(reference),
-                    ..tidb_model::AlterTablePartitionArgs::default()
-                },
-            ))),
-        )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
+        match policy {
+            Some(policy) => self.alter_table_partition_placement(ident, partition, policy),
+            None => Ok(()),
+        }
+    }
 
-/// Go `executor.AlterTableAttributes`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_table_attributes<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    attributes: &tidb_ast::AttributesSpec,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        let Some(database) = catalog.schema_by_name(schema) else {
-            return Err(DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[(schema.clone()).into()]),
-            ));
+    /// Go `executor.AlterTablePartitionPlacement`.
+    fn alter_table_partition_placement(
+        &mut self,
+        ident: &Ident,
+        partition: &str,
+        policy: &str,
+    ) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let partition_id = find_partition_id(&table.read(), partition)?;
+        if self.check_ignore_placement_ddl() {
+            return Ok(());
+        }
+        let policy = check_and_normalize_placement_policy(self.snapshot()?, policy_ref_named(policy))?;
+        let mut job = self.table_job(ActionType::ACTION_ALTER_TABLE_PARTITION_PLACEMENT, &schema, &table.read());
+        involve_placement_policy(&mut job, policy.as_ref());
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::AlterTablePartition(Some(GoShared::new(tidb_model::AlterTablePartitionArgs {
+                partition_id: GoField::new(partition_id),
+                policy_ref_info: GoField::new(policy),
+                ..tidb_model::AlterTablePartitionArgs::default()
+            }))),
+        )
+    }
+
+    /// Go `executor.AlterTableAttributes`.
+    pub(super) fn alter_table_attributes(
+        &mut self,
+        ident: &Ident,
+        attributes: &tidb_ast::AttributesSpec,
+    ) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let (job, rule) = {
+            let table = table.read();
+            let rule = label_rules::table_attributes_rule(
+                &self.store.store_keyspace(),
+                attributes,
+                schema.read().name.lowercase(),
+                &LabelRuleTable::from_table_info(&table),
+            )
+            .map_err(invalid_attributes_spec)?;
+            (self.table_job(ActionType::ACTION_ALTER_TABLE_ATTRIBUTES, &schema, &table), rule)
         };
-        let (_, stored) = locate_table(catalog, schema, table)?;
-        let stored = stored.read();
-        // Go `e.store.GetCodec()`: the session's keyspace.
-        let rule = label_rules::table_attributes_rule(
-            tidb_domain_infosync::info_syncer::get().label_codec(),
-            attributes,
-            database.read().name.lowercase(),
-            &LabelRuleTable::from_table_info(&stored),
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::AlterTableAttributes(Some(GoShared::new(tidb_model::AlterTableAttributesArgs {
+                label_rule: Some(GoShared::new(label_rule_json(&rule)?)),
+            }))),
         )
-        .map_err(invalid_attributes_spec)?;
-        (
-            ActionType::ACTION_ALTER_TABLE_ATTRIBUTES,
-            schema,
-            table,
-            JobArgsValue::AlterTableAttributes(Some(GoShared::new(
-                tidb_model::AlterTableAttributesArgs {
-                    label_rule: Some(GoShared::new(label_rule_json(&rule)?)),
-                },
-            ))),
-        )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
+    }
 
-/// Go `executor.AlterTablePartitionAttributes`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_table_partition_attributes<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    partition: &String,
-    attributes: &Option<String>,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        let Some(database) = catalog.schema_by_name(schema) else {
-            return Err(DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[(schema.clone()).into()]),
-            ));
+    /// Go `executor.AlterTablePartitionAttributes`.
+    pub(super) fn alter_table_partition_attributes(
+        &mut self,
+        ident: &Ident,
+        partition: &str,
+        attributes: &Option<String>,
+    ) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let (job, partition_id, rule) = {
+            let table = table.read();
+            let partition_id = find_partition_id(&table, partition)?;
+            let rule = label_rules::partition_attributes_rule(
+                &self.store.store_keyspace(),
+                attributes,
+                schema.read().name.lowercase(),
+                table.name.lowercase(),
+                &partition.go_to_lower(),
+                partition_id,
+            )
+            .map_err(invalid_attributes_spec)?;
+            (
+                self.table_job(ActionType::ACTION_ALTER_TABLE_PARTITION_ATTRIBUTES, &schema, &table),
+                partition_id,
+                rule,
+            )
         };
-        let (_, stored) = locate_table(catalog, schema, table)?;
-        let stored = stored.read();
-        let partition_id = find_partition_id(&stored, partition)?;
-        let rule = label_rules::partition_attributes_rule(
-            tidb_domain_infosync::info_syncer::get().label_codec(),
-            attributes,
-            database.read().name.lowercase(),
-            stored.name.lowercase(),
-            &partition.go_to_lower(),
-            partition_id,
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::AlterTablePartition(Some(GoShared::new(tidb_model::AlterTablePartitionArgs {
+                partition_id: GoField::new(partition_id),
+                label_rule: GoField::new(Some(GoShared::new(label_rule_json(&rule)?))),
+                ..tidb_model::AlterTablePartitionArgs::default()
+            }))),
         )
-        .map_err(invalid_attributes_spec)?;
-        (
-            ActionType::ACTION_ALTER_TABLE_PARTITION_ATTRIBUTES,
-            schema,
-            table,
-            JobArgsValue::AlterTablePartition(Some(GoShared::new(
-                tidb_model::AlterTablePartitionArgs {
-                    partition_id: GoField::new(partition_id),
-                    label_rule: GoField::new(Some(GoShared::new(label_rule_json(&rule)?))),
-                    ..tidb_model::AlterTablePartitionArgs::default()
+    }
+
+    /// Go `executor.AlterTableAffinity`.
+    pub(super) fn alter_table_affinity(&mut self, ident: &Ident, affinity_level: &str) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let affinity = tidb_ddl_build::table_affinity(affinity_level).map_err(driver_refusal)?;
+        let job = {
+            let table = table.read();
+            tidb_ddl_build::validate_table_affinity(
+                table.temp_table_type != tidb_model::TempTableType::NONE,
+                table.get_partition_info().is_some(),
+                affinity.as_ref(),
+            )
+            .map_err(driver_refusal)?;
+            self.table_job(ActionType::ACTION_ALTER_TABLE_AFFINITY, &schema, &table)
+        };
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::AlterTableAffinity(Some(GoShared::new(tidb_model::AlterTableAffinityArgs {
+                affinity: affinity.map(GoShared::new),
+                old_affinity: None,
+            }))),
+        )
+    }
+
+    /// Go `executor.AlterTableAffinityPolicy`: sets the balance policy of the
+    /// affinity groups of a table, or of the group of a partition, which PD
+    /// stores.
+    pub(super) fn alter_table_affinity_policy(
+        &mut self,
+        ident: &Ident,
+        partition: Option<&str>,
+        raw_policy: &str,
+    ) -> ExecutorResult {
+        if self.multi_schema_info.is_some() {
+            return Err(go_unsupported_multi_schema_change("AFFINITY_POLICY").into());
+        }
+        let (policy, ok) = tidb_ast::normalize_table_affinity_policy(raw_policy);
+        if !ok {
+            return Err(tidb_dbterror::ERR_INVALID_AFFINITY_POLICY
+                .gen_with_stack_by_args(&[format!("'{raw_policy}'").into()])
+                .into());
+        }
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let partition_names: Vec<CiString> = partition.map(CiString::new).into_iter().collect();
+        let job = {
+            let table = table.read();
+            // The job resolves the groups again when it runs.
+            crate::ddl_affinity::affinity_policy_group_ids(&self.store.store_keyspace(), &table, &partition_names)?;
+            if table.affinity.as_ref().is_some_and(|affinity| affinity.read().level == "table") {
+                self.context.append_sql_warn(tidb_context::SqlWarn::with_code(
+                    WarningLevel::Note,
+                    tidb_errno::errcode::ErrUnknown,
+                    TABLE_AFFINITY_POLICY_NOT_BALANCED,
+                ));
+            }
+            self.table_job(ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY, &schema, &table)
+        };
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::AlterTableAffinityPolicy(Some(GoShared::new(
+                tidb_model::AlterTableAffinityPolicyArgs {
+                    policy,
+                    partition_names,
                 },
             ))),
         )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
+    }
+
+    /// Go `executor.AlterTableSetRegionSplitPolicy`.
+    pub(super) fn alter_table_set_region_split_policy(
+        &mut self,
+        ident: &Ident,
+        target: &tidb_ast::SplitTarget,
+        option: &tidb_ast::SplitOption,
+    ) -> ExecutorResult {
+        use tidb_ddl_build::split_region::SplitPolicyTarget;
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let target = match target {
+            tidb_ast::SplitTarget::Table => SplitPolicyTarget::Table,
+            tidb_ast::SplitTarget::PrimaryKey => SplitPolicyTarget::PrimaryKey,
+            tidb_ast::SplitTarget::Index(name) => SplitPolicyTarget::Index(name),
+        };
+        let (job, index_name, policy) = {
+            let table = table.read();
+            let (index_name, policy) = tidb_ddl_build::split_region::normalize_split_policy(
+                target,
+                option,
+                &table,
+                &self.context.session_zone(),
+            )
+            .map_err(driver_refusal)?;
+            let mut job = self.table_job(ActionType::ACTION_ALTER_TABLE_SET_REGION_SPLIT_POLICY, &schema, &table);
+            add_scatter_region(&mut job, self.context);
+            (job, index_name, policy)
+        };
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::AlterTableSetRegionSplitPolicy(Some(GoShared::new(
+                tidb_model::AlterTableSetRegionSplitPolicyArgs {
+                    index_name,
+                    policy: Some(GoShared::new(policy)),
+                },
+            ))),
+        )
+    }
+
+    /// Go `executor.AlterTableSetTiFlashReplica`. `reset_available` is Go's
+    /// rule repair (`refreshTiFlashPlacementRules`), which submits its reset
+    /// job directly (`doDDLJob2`), past the statement's checks.
+    pub(crate) fn alter_table_set_ti_flash_replica(
+        &mut self,
+        ident: &Ident,
+        count: u64,
+        labels: &[String],
+        hypo: bool,
+        reset_available: bool,
+    ) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let job = {
+            let table = table.read();
+            if !reset_available {
+                tidb_ddl_build::ddl_executor::is_table_tiflash_supported(ident.schema.original(), &table)?;
+                let current = table.tiflash_replica.as_ref().map(|replica| replica.read().clone());
+                if !tidb_ddl_build::ddl_executor::should_modify_tiflash_replica(current.as_ref(), count, labels) {
+                    return Ok(());
+                }
+                // Go `setHypoTiFlashReplica`: session state, no job.
+                if hypo {
+                    self.context.set_hypo_tiflash_replica(
+                        ident.schema.lowercase(),
+                        table.name.lowercase(),
+                        count > 0,
+                    );
+                    return Ok(());
+                }
+                check_tiflash_replica_count(count, &|| self.store.tiflash_store_count())?;
+                if count > 0 {
+                    check_columnar_storage_enabled(&|name| self.context.get_global_var(name))?;
+                }
+            }
+            self.table_job(ActionType::ACTION_SET_TI_FLASH_REPLICA, &schema, &table)
+        };
+        self.do_ddl_job2(
+            job,
+            JobArgsValue::SetTiFlashReplica(Some(GoShared::new(tidb_model::SetTiFlashReplicaArgs {
+                tiflash_replica: tidb_model::TiFlashReplicaSpec {
+                    count,
+                    labels: Some(labels.to_vec()),
+                    hypo: false,
+                },
+                reset_available,
+                ..tidb_model::SetTiFlashReplicaArgs::default()
+            }))),
+        )
+    }
+
+    /// Go `executor.AlterTableCache`. Its size check and the lock row in
+    /// `mysql.table_cache_meta` run as the job is submitted
+    /// (`prepare_executor_job`).
+    pub(super) fn alter_table_cache(&mut self, ident: &Ident) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let job = {
+            let table = table.read();
+            if table.table_cache_status_type == tidb_model::TableCacheStatusType::ENABLE {
+                return Ok(());
+            }
+            if tidb_metadef::is_mem_or_sys_db(ident.schema.lowercase()) {
+                return Err(coded_refusal(
+                    &tidb_dbterror::ERR_UNSUPPORTED_ALTER_CACHE_FOR_SYS_TABLE,
+                    "ALTER table cache for tables in system database is currently unsupported",
+                )
+                .into());
+            }
+            if table.temp_table_type != tidb_model::TempTableType::NONE {
+                return Err(alter_temporary_table_cache().into());
+            }
+            if table.partition.is_some() {
+                return Err(partition_mode_on_cache_table().into());
+            }
+            self.table_job(ActionType::ACTION_ALTER_CACHE_TABLE, &schema, &table)
+        };
+        self.do_ddl_job2(job, empty_args())
+    }
+
+    /// Go `executor.AlterTableNoCache`.
+    pub(super) fn alter_table_no_cache(&mut self, ident: &Ident) -> ExecutorResult {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        if table.read().table_cache_status_type == tidb_model::TableCacheStatusType::DISABLE {
+            return Ok(());
+        }
+        let job = self.table_job(ActionType::ACTION_ALTER_NO_CACHE_TABLE, &schema, &table.read());
+        self.do_ddl_job2(job, empty_args())
+    }
+
+    /// Go `executor.OrderByColumns`.
+    pub(super) fn order_by_columns(&mut self, ident: &Ident) -> ExecutorResult {
+        let (_, table) = self.get_schema_and_table_by_ident(ident)?;
+        if table.read().get_pk_col_info().is_some() {
+            self.context.append_warning_parts(
+                tidb_mysql::errors::errcode::ErrUnknown,
+                &format!(
+                    "ORDER BY ignored as there is a user-defined clustered index in the table '{}'",
+                    ident.name.original()
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// Go `executor.UpdateTableReplicaInfo`.
+    pub(crate) fn update_table_replica_info(&mut self, physical_id: i64, available: bool) -> ExecutorResult {
+        let catalog = self.info_schema()?;
+        // Go `is.TableByID`, else `FindTableByPartitionID`.
+        let found = catalog.physical_table_info_by_id(physical_id).and_then(|table| {
+            let schema = catalog.schema_name_by_table_id(table.read().id)?;
+            Some((catalog.schema_by_name(&schema)?, table))
+        });
+        let (schema, table) = found.ok_or_else(|| {
+            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                .gen_with_stack(format!("Table which ID = {physical_id} does not exist."))
+        })?;
+        let job = {
+            let table = table.read();
+            let unchanged = table.tiflash_replica.as_ref().is_none_or(|replica| {
+                let replica = replica.read();
+                let current = if table.id == physical_id {
+                    replica.available
+                } else {
+                    replica.is_partition_available(physical_id)
+                };
+                current == available
+            });
+            if unchanged {
+                return Ok(());
+            }
+            self.table_job(ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS, &schema, &table)
+        };
+        let args = tidb_model::UpdateTiFlashReplicaStatusArgs { available, physical_id };
+        self.do_ddl_job2(job, JobArgsValue::UpdateTiFlashReplicaStatus(Some(GoShared::new(args))))
+    }
 }
 
-/// Go `executor.AlterTableAffinity`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_table_affinity<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    level: &String,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        let (_, stored) = locate_table(catalog, schema, table)?;
-        let stored = stored.read();
-        refuse_non_base_table(&stored, schema, table)?;
-        let affinity = tidb_ddl_build::table_affinity(level).map_err(driver_refusal)?;
-        tidb_ddl_build::validate_table_affinity(
-            stored.temp_table_type != tidb_model::TempTableType::NONE,
-            stored.get_partition_info().is_some(),
-            affinity.as_ref(),
-        )
-        .map_err(driver_refusal)?;
-        (
-            ActionType::ACTION_ALTER_TABLE_AFFINITY,
-            schema,
-            table,
-            JobArgsValue::AlterTableAffinity(Some(GoShared::new(
-                tidb_model::AlterTableAffinityArgs {
-                    affinity: affinity.map(GoShared::new),
-                    old_affinity: None,
-                },
-            ))),
-        )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
+fn empty_args() -> JobArgsValue {
+    tidb_model::EmptyArgs::into_job_args_value(Some(GoShared::new(tidb_model::EmptyArgs::default())))
+}
+
+/// Go `checkAlterTableCharset`; `true` when there is nothing to change.
+///
+/// # Errors
+///
+/// The refusal of a charset or collation the table or, with
+/// `needs_overwrite_cols`, one of its columns cannot take.
+pub(super) fn check_alter_table_charset(
+    info: &TableInfo,
+    database: &DBInfo,
+    to_charset: &str,
+    to_collate: &str,
+    needs_overwrite_cols: bool,
+) -> Result<bool, DdlPlanError> {
+    // Loading an old schema may have changed its charset, so its table is
+    // altered even when both are equal.
+    if info.charset == to_charset
+        && info.collate == to_collate
+        && info.version >= tidb_model::table_info::TABLE_INFO_VERSION2
+        && info.columns.iter_deref().all(|column| {
+            let column = column.read();
+            let charset = column.field_type.charset_name();
+            charset == "binary" || (charset == to_charset && column.field_type.collation_name() == to_collate)
+        })
+    {
+        return Ok(true);
+    }
+
+    let (orig_charset, orig_collate) = resolve_charset_collation(
+        &[
+            (info.charset.as_str(), info.collate.as_str()),
+            (database.charset.as_str(), database.collate.as_str()),
+        ],
+        "",
     )
+    .map_err(DdlPlanError::from_mysql_error)?;
+    check_column_charset("", to_charset, to_collate, &orig_charset, &orig_collate, false)?;
+    if !needs_overwrite_cols {
+        // The columns keep their charset and collation.
+        return Ok(false);
+    }
+
+    check_index_length_with_new_charset(info, to_charset, to_collate)?;
+    for column in info.columns.iter_deref() {
+        let column = column.read();
+        if column.field_type.code() == tidb_datatype::FieldTypeCode::Varchar {
+            tidb_ddl_build::column_field_type::is_varchar_too_big_field_length(
+                column.field_type.flen(),
+                column.name.original(),
+                to_charset,
+            )
+            .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_terror(&error)))?;
+        }
+        let charset = column.field_type.charset_name();
+        if charset == "binary" || charset.is_empty() {
+            continue;
+        }
+        let name = column.name.lowercase();
+        check_column_charset(
+            name,
+            to_charset,
+            to_collate,
+            charset,
+            column.field_type.collation_name(),
+            is_column_with_index(name, info),
+        )?;
+    }
+    Ok(false)
+}
+
+/// Go `checkModifyCharsetAndCollation` as `checkAlterTableCharset` calls it,
+/// which rewords the refusal of an indexed column's collation.
+fn check_column_charset(
+    column: &str,
+    to_charset: &str,
+    to_collate: &str,
+    orig_charset: &str,
+    orig_collate: &str,
+    need_rewrite_collation_data: bool,
+) -> Result<(), DdlPlanError> {
+    tidb_ddl_build::modify_column_type::check_modify_charset_and_collation(
+        to_charset,
+        to_collate,
+        orig_charset,
+        orig_collate,
+        need_rewrite_collation_data,
+    )
+    .map_err(|refusal| {
+        DdlPlanError::from_mysql_error(refusal.into_error(|| {
+            format!(
+                "Unsupported converting collation of column '{column}' from '{orig_collate}' to '{to_collate}' when index is defined on it."
+            )
+        }))
+    })
+}
+
+/// Go `checkIndexLengthWithNewCharset`: every index's key length, summed over
+/// its parts with each column converted to the new charset, must still fit
+/// `MaxIndexLength` -- `CONVERT TO CHARACTER SET utf8mb4` quadruples a
+/// `varchar(1000) utf8` key part from 3000 to 4000 bytes.
+fn check_index_length_with_new_charset(
+    info: &TableInfo,
+    to_charset: &str,
+    to_collate: &str,
+) -> Result<(), DdlPlanError> {
+    let columns: Vec<tidb_model::ColumnInfo> = info
+        .columns
+        .iter_deref()
+        .map(|column| {
+            let mut column = column.read().clone_like_go();
+            super::table::set_column_charset(&mut column, to_charset, to_collate);
+            column
+        })
+        .collect();
+    for index in info.indices.iter_deref() {
+        let index = index.read();
+        let parts = index.columns.iter_deref().map(|part| part.read().clone()).collect::<Vec<_>>();
+        tidb_ddl_build::index::check_index_prefix_length(&columns, &parts, index.get_columnar_index_type())
+            .map_err(DdlPlanError::from_mysql_error)?;
+    }
+    Ok(())
+}
+
+/// Go `isColumnWithIndex`: whether any index names this column, which is what
+/// makes a collation change require rewriting the stored entries.
+fn is_column_with_index(name: &str, table: &TableInfo) -> bool {
+    let wanted = name.go_to_lower();
+    table.indices.iter_deref().any(|index| {
+        index
+            .read()
+            .columns
+            .iter_deref()
+            .any(|column| column.read().name.lowercase() == wanted)
+    })
+}
+
+/// Go `IsAutoRandomColumnID`.
+fn is_auto_random_column_id(info: &TableInfo, column_id: i64) -> bool {
+    if info.auto_random_bits == 0 {
+        return false;
+    }
+    if info.pk_is_handle {
+        return info.get_pk_col_info().is_some_and(|column| column.read().id == column_id);
+    }
+    info.is_common_handle
+        && info.indices.iter_deref().find(|index| index.read().primary).is_some_and(|primary| {
+            let primary = primary.read();
+            let offset = primary.columns.get(0).map(|part| part.read().offset);
+            offset
+                .and_then(|offset| info.columns.get(offset as usize))
+                .is_some_and(|column| column.read().id == column_id)
+        })
 }
 
 /// Go `errTableAffinityPolicyNotBalanced`: tells that PD does not balance the
@@ -997,388 +996,7 @@ const TABLE_AFFINITY_POLICY_NOT_BALANCED: &str =
     "PD does not balance the affinity group of a table with AFFINITY='table'; \
      AFFINITY_POLICY only decides whether PD may change the leader of the group target while the group is degraded";
 
-/// Go `executor.AlterTableAffinityPolicy`: sets the balance policy of the
-/// affinity groups of a table, or of the group of a partition, which PD stores.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn alter_table_affinity_policy(
-    codec: &dyn tidb_ddl_label::LabelCodec,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    partition: Option<&str>,
-    raw_policy: &str,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    if multi_schema {
-        return Err(go_unsupported_multi_schema_change("AFFINITY_POLICY").into());
-    }
-    let (policy, ok) = tidb_ast::normalize_table_affinity_policy(raw_policy);
-    if !ok {
-        return Err(DdlPlanError::from(
-            tidb_dbterror::ERR_INVALID_AFFINITY_POLICY
-                .gen_with_stack_by_args(&[format!("'{raw_policy}'").into()]),
-        ));
-    }
-    let (action, schema, table, args) = {
-        let (_, stored) = locate_table(catalog, schema, table)?;
-        let stored = stored.read();
-        refuse_non_base_table(&stored, schema, table)?;
-        let partition_names: Vec<tidb_ast::CiString> = partition
-            .map(|name| vec![tidb_ast::CiString::new(name)])
-            .unwrap_or_default();
-        // The job resolves the groups again when it runs.
-        crate::ddl_affinity::affinity_policy_group_ids(codec, &stored, &partition_names)?;
-        if stored
-            .affinity
-            .as_ref()
-            .is_some_and(|affinity| affinity.read().level == "table")
-        {
-            job_context.append_sql_warn(tidb_context::SqlWarn::with_code(
-                WarningLevel::Note,
-                tidb_errno::errcode::ErrUnknown,
-                TABLE_AFFINITY_POLICY_NOT_BALANCED,
-            ));
-        }
-        (
-            ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY,
-            schema,
-            table,
-            JobArgsValue::AlterTableAffinityPolicy(Some(GoShared::new(
-                tidb_model::AlterTableAffinityPolicyArgs {
-                    policy,
-                    partition_names,
-                },
-            ))),
-        )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        Vec::new(),
-        None,
-    )
-}
-
-/// Go `executor.AlterTableSetRegionSplitPolicy`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_table_set_region_split_policy<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    target: &tidb_ast::SplitTarget,
-    option: &tidb_ast::SplitOption,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        let (_, stored) = locate_table(catalog, schema, table)?;
-        let stored = stored.read();
-        let target = match target {
-            tidb_ast::SplitTarget::Table => tidb_ddl_build::split_region::SplitPolicyTarget::Table,
-            tidb_ast::SplitTarget::PrimaryKey => {
-                tidb_ddl_build::split_region::SplitPolicyTarget::PrimaryKey
-            }
-            tidb_ast::SplitTarget::Index(name) => {
-                tidb_ddl_build::split_region::SplitPolicyTarget::Index(name)
-            }
-        };
-        let (index_name, policy) =
-            tidb_ddl_build::split_region::normalize_split_policy(
-                target,
-                option,
-                &stored,
-                &job_context.session_zone(),
-            )
-                .map_err(driver_refusal)?;
-        (
-            ActionType::ACTION_ALTER_TABLE_SET_REGION_SPLIT_POLICY,
-            schema,
-            table,
-            JobArgsValue::AlterTableSetRegionSplitPolicy(Some(GoShared::new(
-                tidb_model::AlterTableSetRegionSplitPolicyArgs {
-                    index_name,
-                    policy: Some(GoShared::new(policy)),
-                },
-            ))),
-        )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
-
-/// Go `executor.AlterTableSetTiFlashReplica`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_table_set_ti_flash_replica<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    count: &u64,
-    labels: &Vec<String>,
-    reset_available: &bool,
-    hypo: &bool,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        let (_, stored) = locate_table(catalog, schema, table)?;
-        let stored = stored.read();
-        // Go's rule repair (`refreshTiFlashPlacementRules`) submits its
-        // reset job directly (`doDDLJob2`), past the statement's checks.
-        if !*reset_available {
-            tidb_ddl_build::ddl_executor::is_table_tiflash_supported(schema, &stored)
-                .map_err(DdlPlanError::from_mysql_error)?;
-            let current = stored
-                .tiflash_replica
-                .as_ref()
-                .map(|replica| replica.read().clone());
-            if !tidb_ddl_build::ddl_executor::should_modify_tiflash_replica(
-                current.as_ref(),
-                *count,
-                labels,
-            ) {
-                return Ok(already_satisfied(format!(
-                    "`{schema}`.`{table}` already has this TiFlash replica"
-                )));
-            }
-            // Go `setHypoTiFlashReplica`: session state, no job.
-            if *hypo {
-                job_context.set_hypo_tiflash_replica(
-                    &schema.go_to_lower(),
-                    stored.name.lowercase(),
-                    *count > 0,
-                );
-                return Ok(already_satisfied(format!(
-                    "hypothetical TiFlash replica of `{schema}`.`{table}` recorded"
-                )));
-            }
-            // Go `checkTiFlashReplicaCount`: with TiFlash enabled, no more
-            // replicas than PD's TiFlash stores.
-            check_tiflash_replica_count(*count, tiflash_stores)?;
-            if *count > 0 {
-                check_columnar_storage_enabled(&|name| job_context.get_global_var(name))?;
-            }
-        }
-        (
-            ActionType::ACTION_SET_TI_FLASH_REPLICA,
-            schema,
-            table,
-            JobArgsValue::SetTiFlashReplica(Some(GoShared::new(
-                tidb_model::SetTiFlashReplicaArgs {
-                    tiflash_replica: tidb_model::TiFlashReplicaSpec {
-                        count: *count,
-                        labels: Some(labels.clone()),
-                        hypo: false,
-                    },
-                    reset_available: *reset_available,
-                    ..tidb_model::SetTiFlashReplicaArgs::default()
-                },
-            ))),
-        )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
-
-/// Go `executor.UpdateTableReplicaInfo`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn update_table_replica_info<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    table_id: &i64,
-    available: &bool,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-
-    // Go `is.TableByID`, else `FindTableByPartitionID`.
-    let Some((database, stored)) = catalog.physical_table_info_by_id(*table_id).and_then(|stored| {
-        let database = catalog
-            .schema_name_by_table_id(stored.read().id)
-            .and_then(|name| catalog.schema_by_name(&name))?;
-        Some((database, stored))
-    }) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack(format!("Table which ID = {table_id} does not exist.")),
-        ));
-    };
-    let stored = stored.read();
-    let unchanged = stored.tiflash_replica.as_ref().is_none_or(|replica| {
-        let replica = replica.read();
-        if stored.id == *table_id {
-            replica.available == *available
-        } else {
-            replica.is_partition_available(*table_id) == *available
-        }
-    });
-    if unchanged {
-        return Ok(already_satisfied(
-            "TiFlash replica status already matches".to_owned(),
-        ));
-    }
-    let mut job = session_job(
-        job_context,
-        ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS,
-    );
-    job.schema_id = database.read().id;
-    job.table_id = stored.id;
-    job.schema_name = database.read().name.lowercase().to_owned().into();
-    job.table_name = stored.name.lowercase().to_owned().into();
-    return Ok(Some(AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args: JobArgsValue::UpdateTiFlashReplicaStatus(Some(GoShared::new(
-                tidb_model::UpdateTiFlashReplicaStatusArgs {
-                    available: *available,
-                    physical_id: *table_id,
-                },
-            ))),
-            id_allocated: true,
-        }),
-        warnings,
-    )));
-}
-
-/// Go `executor.AlterTableCache`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn alter_table_cache<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    cache: &bool,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        let (_, stored) = locate_table(catalog, schema, table)?;
-        let stored = stored.read();
-        let wanted = if *cache {
-            tidb_model::TableCacheStatusType::ENABLE
-        } else {
-            tidb_model::TableCacheStatusType::DISABLE
-        };
-        if stored.table_cache_status_type == wanted {
-            return Ok(already_satisfied(format!(
-                "`{schema}`.`{table}` is already {}",
-                if *cache { "cached" } else { "not cached" }
-            )));
-        }
-        if *cache {
-            if tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
-                return Err(coded_refusal(
-                    &tidb_dbterror::ERR_UNSUPPORTED_ALTER_CACHE_FOR_SYS_TABLE,
-                    "ALTER table cache for tables in system database is currently unsupported",
-                ));
-            }
-            if stored.temp_table_type != tidb_model::TempTableType::NONE {
-                return Err(alter_temporary_table_cache());
-            }
-            if stored.partition.is_some() {
-                return Err(partition_mode_on_cache_table());
-            }
-        }
-        (
-            if *cache {
-                ActionType::ACTION_ALTER_CACHE_TABLE
-            } else {
-                ActionType::ACTION_ALTER_NO_CACHE_TABLE
-            },
-            schema,
-            table,
-            tidb_model::EmptyArgs::into_job_args_value(Some(GoShared::new(
-                tidb_model::EmptyArgs::default(),
-            ))),
-        )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
-
-fn finish_alter_table_job(
-    catalog: &SessionExtendedInfoSchema,
-    job_context: &dyn DdlSessionContext,
-    action: ActionType,
-    schema: &str,
-    table: &str,
-    args: JobArgsValue,
-    warnings: Vec<tidb_context::SqlWarn>,
-    shared_policy: Option<String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let (schema_id, stored) = locate_table(&catalog, schema, table)?;
-    let stored = stored.read();
-    let mut job = table_job(job_context, action, schema_id, schema, &stored);
-    if action == ActionType::ACTION_DROP_FOREIGN_KEY {
-        job.schema_state = SchemaState::PUBLIC;
-    }
-    if let Some(policy) = shared_policy {
-        job.involving_schema_info = GoSharedSlice::from_vec(vec![
-            tidb_model::InvolvingSchemaInfo {
-                database: job.schema_name.clone(),
-                table: job.table_name.clone(),
-                ..tidb_model::InvolvingSchemaInfo::default()
-            },
-            tidb_model::InvolvingSchemaInfo {
-                policy: policy.into(),
-                mode: tidb_model::InvolvingSchemaInfoMode::SHARED,
-                ..tidb_model::InvolvingSchemaInfo::default()
-            },
-        ]);
-    }
-    Ok(Some(AddIndexSubmission::Job(
-        Box::new(tidb_ddl_jobsubmit::JobSpec {
-            job,
-            args,
-            id_allocated: true,
-        }),
-        warnings,
-    )))
-}
-
-fn driver_refusal(error: impl Into<tidb_terror::MysqlError>) -> DdlPlanError {
+pub(super) fn driver_refusal(error: impl Into<tidb_terror::MysqlError>) -> DdlPlanError {
     DdlPlanError::from_mysql_error(error.into())
 }
 
@@ -1396,19 +1014,8 @@ fn label_rule_json(
     serde_json::to_value(rule).map_err(|error| DdlPlanError::Encode(error.to_string()))
 }
 
-/// Go `onAlterTableAttributes` / `onAlterTablePartitionAttributes`'s PD
-/// call for a persisted rule.
-fn label_rule_step(rule: &serde_json::Value) -> Result<LabelRuleStep, DdlPlanError> {
-    let rule: tidb_ddl_label::Rule = serde_json::from_value(rule.clone())
-        .map_err(|error| DdlPlanError::Encode(error.to_string()))?;
-    Ok(LabelRuleStep {
-        write: label_rules::on_alter_table_attributes(rule),
-        error_context: Some(LABEL_RULES_NOTIFY_ERROR),
-    })
-}
-
 /// Go `ErrOptOnTemporaryTable` for ALTER TABLE CACHE.
-fn alter_temporary_table_cache() -> DdlPlanError {
+pub(super) fn alter_temporary_table_cache() -> DdlPlanError {
     coded_refusal(
         &tidb_dbterror::ERR_OPT_ON_TEMPORARY_TABLE,
         "`alter temporary table cache` is unsupported on temporary tables.",
@@ -1416,32 +1023,11 @@ fn alter_temporary_table_cache() -> DdlPlanError {
 }
 
 /// Go `ErrOptOnCacheTable` for a partitioned table.
-fn partition_mode_on_cache_table() -> DdlPlanError {
+pub(super) fn partition_mode_on_cache_table() -> DdlPlanError {
     coded_refusal(
         &tidb_dbterror::ERR_OPT_ON_CACHE_TABLE,
         "'partition mode' is unsupported on cache tables.",
     )
-}
-
-/// Go `table.ErrUnknownPartition` as the partition jobs answer it.
-fn unknown_partition(info: &TableInfo) -> DdlPlanError {
-    coded_refusal(
-        &tidb_table::table_errors::ERR_UNKNOWN_PARTITION,
-        format!(
-            "Unknown partition 'drop?' in table '{}'",
-            info.name.original()
-        ),
-    )
-}
-
-/// Whether `physical_id` is one of `table`'s partitions.
-fn partition_of(table: &TableInfo, physical_id: i64) -> bool {
-    table.get_partition_info().is_some_and(|partition| {
-        partition
-            .read()
-            .definitions
-            .with_visible(|definitions| definitions.iter().any(|p| p.id == physical_id))
-    })
 }
 
 /// Go `tables.FindPartitionByName` for a partition-management statement.
@@ -1457,7 +1043,7 @@ fn find_partition_id(table: &TableInfo, partition: &str) -> Result<i64, DdlPlanE
 }
 
 /// Go's "Can't reset AUTO_INCREMENT" message.
-fn cant_reset_auto_increment(requested: i64, adjusted: i64) -> String {
+pub(super) fn cant_reset_auto_increment(requested: i64, adjusted: i64) -> String {
     format!(
         "Can't reset AUTO_INCREMENT to {requested} without FORCE option, using {adjusted} instead"
     )
@@ -1551,7 +1137,7 @@ fn auto_increment_counter<S: MetaSnapshot>(
 
 /// Go `adjustNewBaseToNextGlobalID`: never below the next id the counter
 /// would hand out (`NextGlobalAutoID`), compared unsigned.
-fn adjust_new_base_to_next_global_id<S: MetaSnapshot>(
+pub(super) fn adjust_new_base_to_next_global_id<S: MetaSnapshot>(
     snapshot: &mut S,
     kind: AutoIdKind,
     db_id: i64,
@@ -1567,7 +1153,7 @@ fn adjust_new_base_to_next_global_id<S: MetaSnapshot>(
 
 /// Go `onRebaseAutoID`'s `alloc.Rebase(newBase-1)` (only ever grows) or
 /// `alloc.ForceRebase(newBase-1)` (sets exactly).
-fn rebase_auto_increment_counter<S: MetaSnapshot>(
+pub(super) fn rebase_auto_increment_counter<S: MetaSnapshot>(
     snapshot: &mut S,
     kind: AutoIdKind,
     db_id: i64,
@@ -1609,967 +1195,6 @@ fn rebase_auto_increment_counter<S: MetaSnapshot>(
         )?);
     }
     Ok(())
-}
-
-/// Go: a multi-schema sub-job stops at its revertible point first,
-/// publishing nothing.
-fn revertible_point(
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-) -> Option<PersistedDdlActionStep> {
-    if !active.job.is_revertible_sub_job() {
-        return None;
-    }
-    active.job.mark_non_revertible();
-    Some(action_step(job_only_write(active.job.id, Vec::new())))
-}
-
-/// Go: a multi-schema sub-job stops at its revertible point first, storing
-/// the table as it stands without a new version.
-pub(super) fn revertible_point_with_table(
-    txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    info: &mut TableInfo,
-    with_check: bool,
-    start_ts: u64,
-) -> Result<Option<PersistedDdlActionStep>, DdlPlanError> {
-    if !active.job.is_revertible_sub_job() {
-        return Ok(None);
-    }
-    active.job.mark_non_revertible();
-    if with_check {
-        check_table_info_or_cancel(active, info)?;
-    }
-    let schema_id = active.job.schema_id;
-    let write = update_version_and_table_info(txn, active, schema_id, info, false, start_ts)?;
-    Ok(Some(action_step(write)))
-}
-
-/// Go `ErrOptOnCacheTable` for `Rename Index`.
-fn check_rename_index_cache(info: &TableInfo) -> Result<(), DdlPlanError> {
-    if info.table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE {
-        return Err(coded_refusal(
-            &tidb_dbterror::ERR_OPT_ON_CACHE_TABLE,
-            "'Rename Index' is unsupported on cache tables.",
-        ));
-    }
-    Ok(())
-}
-
-/// Go `job.FinishTableJob(model.JobStateDone, model.StatePublic, ver,
-/// tblInfo)` before any version is written: the job ends with the table as
-/// it stands.
-fn finish_without_version(
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    info: &TableInfo,
-) -> PersistedDdlActionStep {
-    active.job.finish_table_job(
-        JobState::DONE,
-        SchemaState::PUBLIC,
-        0,
-        Some(GoShared::new(info.clone())),
-    );
-    action_step(job_only_write(active.job.id, Vec::new()))
-}
-
-fn args_error(
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    error: serde_json::Error,
-) -> DdlPlanError {
-    cancel_ddl_job(active, DdlPlanError::Encode(error.to_string()))
-}
-
-fn nil_args(active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob) -> DdlPlanError {
-    cancel_ddl_job(
-        active,
-        DdlPlanError::Encode(format!("{} job has nil args", active.job.type_)),
-    )
-}
-
-/// The owner halves.
-pub(super) fn plan_persisted_alter_table_job_step(
-    txn: &mut JobTxn<'_>,
-    catalog: &SessionExtendedInfoSchema,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    start_ts: u64,
-) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let mut info = checked_job_table(txn, active, true)?.read().clone();
-    let schema_id = active.job.schema_id;
-    let schema = active.job.schema_name.to_string();
-    let table = info.name.original().to_owned();
-    let mut with_check = false;
-    let mut finished_state = SchemaState::PUBLIC;
-    let mut counter_writes = Vec::new();
-    let mut bundles = Vec::new();
-    let mut label_steps = Vec::new();
-    let mut old_affinity_args = None;
-    let placement_error =
-        |error: tidb_placement::PlacementError| DdlPlanError::plain_refusal(error.to_string());
-    match active.job.type_ {
-        ActionType::ACTION_MODIFY_TABLE_COMMENT => {
-            let args = tidb_model::get_modify_table_comment_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            if let Some(step) = revertible_point(active) {
-                return Ok(step);
-            }
-            info.comment = args.read().comment.get().to_string();
-        }
-        // Go `onModifyTableEngineAttribute`: the written attribute is kept
-        // for SHOW CREATE TABLE, and `onAlterTableStorageClassSettings`
-        // re-resolves the table's and every partition's class when it names
-        // one. A recalculation job (74567244061) instead moves the partitions
-        // that newly cross an interval selector's time from STANDARD to IA.
-        ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE | ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL => {
-            let args = tidb_model::get_modify_table_engine_attribute_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let interval_recalculation =
-                active.job.type_ == ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL;
-            let engine_attribute = args.read().engine_attribute.get().to_string();
-            if interval_recalculation {
-                tidb_model::parse_engine_attribute_from_string(&engine_attribute)
-                    .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?;
-                let skipped = if info.engine_attribute != engine_attribute {
-                    Some("storage class interval recalculation skipped, engine attribute changed")
-                } else if info.mode != tidb_model::TableMode::NORMAL {
-                    // SQL cannot change a table in import or restore mode. The
-                    // recalculation does not go through SQL, so it leaves such
-                    // a table alone: a log restore replays schema changes onto
-                    // it at a fixed timestamp, which a newer metadata write
-                    // would hide.
-                    Some("storage class interval recalculation skipped, table is not in normal mode")
-                } else {
-                    None
-                };
-                if let Some(message) = skipped {
-                    tidb_ddl_logutil::ddl_logger().info(
-                        message,
-                        &[
-                            tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id)),
-                            tidb_log::Field::new("table", tidb_log::Value::Str(info.name.original().to_owned())),
-                        ],
-                    );
-                    return Ok(finish_without_version(active, &info));
-                }
-                if let Some(step) = revertible_point(active) {
-                    return Ok(step);
-                }
-                // Move only the partitions that newly cross their less_than
-                // time from STANDARD to IA, evaluated on the current metadata
-                // with the owner's time. Other partitions keep their tiers, so
-                // one the rules would move out of IA, for example after the
-                // clock moved back, neither moves nor blocks the others.
-                let changes = crate::storage_class_interval_recalc::eval_storage_class_interval_changes(
-                    &info,
-                    tidb_ddl_build::storage_class_interval::storage_class_interval_now(),
-                )
-                .map_err(|error| cancel_ddl_job(active, driver_refusal(error)))?;
-                if changes.to_ia.is_empty() {
-                    tidb_ddl_logutil::ddl_logger().info(
-                        "storage class interval recalculation skipped, no partition changes",
-                        &[
-                            tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id)),
-                            tidb_log::Field::new("table", tidb_log::Value::Str(info.name.original().to_owned())),
-                        ],
-                    );
-                    return Ok(finish_without_version(active, &info));
-                }
-                let partitions =
-                    crate::storage_class_interval_recalc::apply_storage_class_interval_changes(&info, &changes);
-                tidb_ddl_logutil::ddl_logger().info(
-                    "storage class interval recalculation moves partitions to IA",
-                    &[
-                        tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id)),
-                        tidb_log::Field::new("table", tidb_log::Value::Str(info.name.original().to_owned())),
-                        tidb_log::Field::new("partitions", tidb_log::Value::Str(format!("{partitions:?}"))),
-                    ],
-                );
-            } else {
-                let settings =
-                    tidb_ddl_build::storage_class::get_storage_class_settings_from_table_info(
-                        &engine_attribute,
-                    )
-                    .map_err(|error| cancel_ddl_job(active, driver_refusal(error)))?;
-                // An older SQL node submits a new rule without the admission
-                // checks, so the owner repeats them, as the schema read-only
-                // check does.
-                tidb_ddl_build::storage_class_interval::check_storage_class_less_than_partition_key(
-                    &engine_attribute,
-                    &info,
-                )
-                .map_err(|error| cancel_ddl_job(active, driver_refusal(error)))?;
-                tidb_ddl_build::storage_class_interval::check_storage_class_interval_compatibility(&engine_attribute)
-                    .map_err(|error| cancel_ddl_job(active, driver_refusal(error)))?;
-                if let Some(step) = revertible_point(active) {
-                    return Ok(step);
-                }
-                info.engine_attribute = engine_attribute;
-                if let Some(settings) = settings {
-                    let (tier, transitions) =
-                        tidb_ddl_build::storage_class::build_storage_class_for_table(&settings);
-                    info.storage_class_tier = tier;
-                    info.storage_class_transitions = transitions.into();
-                    let has_definitions = info
-                        .partition
-                        .as_ref()
-                        .is_some_and(|partition| !partition.read().definitions.is_empty());
-                    if has_definitions {
-                        let spec = stored_partition_spec(&info)
-                            .map_err(|error| cancel_ddl_job(active, error))?;
-                        let (stored, expr) = {
-                            let partition = info.partition.as_ref().expect("checked above").read();
-                            (partition.definitions.snapshot(), partition.expr.clone())
-                        };
-                        let definitions = stored.iter().collect::<Vec<_>>();
-                        let classes =
-                            tidb_ddl_build::storage_class::build_storage_class_for_partitions(
-                                &settings,
-                                tidb_ddl_build::storage_class::StorageClassPartitionKey {
-                                    kind: &spec.kind,
-                                    expr: &expr,
-                                },
-                                &definitions,
-                                &tidb_metabuild::Context::new_non_strict_context(),
-                            )
-                            .map_err(|error| cancel_ddl_job(active, driver_refusal(error)))?;
-                        let partition = info.partition.as_ref().expect("checked above").read();
-                        for (ordinal, (tier, transitions)) in classes.into_iter().enumerate() {
-                            partition.definitions.update(ordinal, |definition| {
-                                definition.storage_class_tier = tier;
-                                definition.storage_class_transitions = transitions.into();
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        // Go `onRebaseAutoID`.
-        ActionType::ACTION_REBASE_AUTO_ID | ActionType::ACTION_REBASE_AUTO_RANDOM_BASE => {
-            let kind = if active.job.type_ == ActionType::ACTION_REBASE_AUTO_ID {
-                AutoIdKind::Increment
-            } else {
-                AutoIdKind::Random
-            };
-            let args = tidb_model::get_rebase_auto_id_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let (mut new_base, force) = {
-                let args = args.read();
-                (args.new_base.get(), args.force.get())
-            };
-            if let Some(step) = revertible_point(active) {
-                return Ok(step);
-            }
-            if !force {
-                let adjusted =
-                    adjust_new_base_to_next_global_id(txn, kind, schema_id, &info, new_base)?;
-                if adjusted != new_base {
-                    active.job.warning = Some(GoShared::new(tidb_terror::TerrorError::synthesize(
-                        tidb_terror::TerrorClass::Ddl,
-                        tidb_terror::TerrorCode::new(isize::from(
-                            tidb_mysql::errors::errcode::ErrUnknown as i16,
-                        )),
-                        cant_reset_auto_increment(new_base, adjusted),
-                    )));
-                }
-                new_base = adjusted;
-            }
-            match kind {
-                AutoIdKind::Increment => info.auto_inc_id = new_base,
-                AutoIdKind::Random => info.auto_rand_id = new_base,
-            }
-            rebase_auto_increment_counter(
-                txn,
-                kind,
-                schema_id,
-                &info,
-                new_base,
-                force,
-                &mut counter_writes,
-            )
-            .map_err(|error| cancel_ddl_job(active, error))?;
-        }
-        // Go `onTTLInfoChange`.
-        ActionType::ACTION_ALTER_TTLINFO => {
-            let args = tidb_model::get_alter_ttl_info_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let (ttl_info, ttl_enable, schedule) = {
-                let args = args.read();
-                (
-                    args.ttl_info.clone(),
-                    args.ttl_enable,
-                    args.ttl_cron_job_schedule.clone(),
-                )
-            };
-            let set_ttl_option = |option: &str| {
-                let error = tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_SET_TTL_OPTION_FOR_NON_TTL_TABLE
-                        .gen_with_stack_by_args(&[option.to_string().into()]),
-                );
-                DdlPlanError::from_mysql_error(error)
-            };
-            if let Some(ttl_info) = ttl_info {
-                let mut ttl = ttl_info.read().clone();
-                if let Some(old) = &info.ttl_info {
-                    let old = old.read();
-                    if ttl_enable.is_none() {
-                        ttl.enable = old.enable;
-                    }
-                    if schedule.is_none() {
-                        ttl.job_interval = old.job_interval.clone();
-                    }
-                }
-                info.ttl_info = Some(GoShared::new(ttl));
-            }
-            if let Some(enable) = ttl_enable {
-                let Some(ttl) = &info.ttl_info else {
-                    return Err(set_ttl_option("TTL_ENABLE"));
-                };
-                ttl.write().enable = enable;
-            }
-            if let Some(schedule) = schedule {
-                let Some(ttl) = &info.ttl_info else {
-                    return Err(set_ttl_option("TTL_JOB_INTERVAL"));
-                };
-                ttl.write().job_interval = schedule;
-            }
-        }
-        // Go `onTTLInfoRemove`.
-        ActionType::ACTION_ALTER_TTLREMOVE => info.ttl_info = None,
-        ActionType::ACTION_ALTER_INDEX_VISIBILITY => {
-            let args = tidb_model::get_alter_index_visibility_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let (index, invisible) = {
-                let args = args.read();
-                (args.index_name.get(), args.invisible.get())
-            };
-            let mut probe = info.clone_like_go();
-            match apply_index_visibility(&mut probe, &schema, &table, index.original(), invisible) {
-                Ok(AlterColumnOutcome::Applied) => {
-                    // Go `checkAlterIndexVisibility`: an index turning
-                    // invisible must not be one a MIN/MAX view needs.
-                    if invisible {
-                        super::materialized_view::check_base_table_dependent_mview_min_max_index_constraints_in_owner(
-                            catalog,
-                            active,
-                            &info,
-                            &probe,
-                            index.original(),
-                            "ALTER INDEX INVISIBLE",
-                        )?;
-                    }
-                    if let Some(step) =
-                        revertible_point_with_table(txn, active, &mut info, false, start_ts)?
-                    {
-                        return Ok(step);
-                    }
-                    info = probe;
-                    with_check = true;
-                }
-                // Go `checkAlterIndexVisibility`'s skip: done, nothing written.
-                Ok(AlterColumnOutcome::AlreadySatisfied(_)) => {
-                    active.job.state = JobState::DONE;
-                    return Ok(job_control_step(&active.job));
-                }
-                Err(error) => return Err(cancel_ddl_job(active, error)),
-            }
-        }
-        ActionType::ACTION_RENAME_INDEX => {
-            let args = tidb_model::get_modify_index_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let (from, to) = {
-                let args = args.read();
-                let name = |position: usize| {
-                    args.index_args
-                        .get(position)
-                        .map(|arg| arg.read().index_name.original().to_owned())
-                        .unwrap_or_default()
-                };
-                (name(0), name(1))
-            };
-            check_rename_index_cache(&info)?;
-            let mut probe = info.clone_like_go();
-            match apply_rename_index(&mut probe, &schema, &table, &from, &to) {
-                Ok(AlterColumnOutcome::Applied) => {
-                    if let Some(step) =
-                        revertible_point_with_table(txn, active, &mut info, true, start_ts)?
-                    {
-                        return Ok(step);
-                    }
-                    info = probe;
-                }
-                Ok(AlterColumnOutcome::AlreadySatisfied(_)) => {
-                    active.job.state = JobState::DONE;
-                    return Ok(job_control_step(&active.job));
-                }
-                Err(error) => return Err(cancel_ddl_job(active, error)),
-            }
-        }
-        ActionType::ACTION_DROP_FOREIGN_KEY => {
-            let args = tidb_model::get_drop_foreign_key_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let name = args.read().foreign_key_name.get();
-            super::drop_foreign_key(&mut info, name.original())
-                .map_err(|error| cancel_ddl_job(active, error))?;
-            finished_state = SchemaState::NONE;
-        }
-        ActionType::ACTION_MODIFY_TABLE_CHARSET_AND_COLLATE => {
-            let args = tidb_model::get_modify_table_charset_and_collate_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let (charset, collate, overwrite) = {
-                let args = args.read();
-                (
-                    args.to_charset.get().to_string(),
-                    args.to_collate.get().to_string(),
-                    args.needs_overwrite_columns.get(),
-                )
-            };
-            // Go's double check, which applies even when nothing changes.
-            let mut probe = info.clone_like_go();
-            let outcome = apply_table_charset_and_collate(
-                catalog, &schema, &table, &mut probe, &charset, &collate, overwrite,
-            )
-            .map_err(|error| cancel_ddl_job(active, error))?;
-            if let Some(step) = revertible_point(active) {
-                return Ok(step);
-            }
-            // Go: preceding DROP sub-jobs have already made their columns
-            // non-public in this transaction; the policy check runs before
-            // the conversion is written.
-            if overwrite {
-                let affected: Vec<i64> = info
-                    .columns
-                    .iter_deref()
-                    .filter(|column| {
-                        is_column_affected_by_charset_conversion(&column.read(), &charset, &collate)
-                    })
-                    .map(|column| column.read().id)
-                    .collect();
-                if !affected.is_empty() {
-                    let policies = super::masking_policy::get_masking_policies_by_table_id_from_sys_table(
-                        txn, info.id,
-                    )
-                    .map_err(DdlPlanError::from_mysql_error)?;
-                    if policies.iter().any(|policy| affected.contains(&policy.column_id)) {
-                        return Err(cancel_ddl_job(
-                            active,
-                            super::modify_column::unsupported_modify_column(
-                                "masked column charset/collation change is forbidden",
-                            ),
-                        ));
-                    }
-                }
-            }
-            info = probe;
-            if let AlterColumnOutcome::AlreadySatisfied(_) = outcome {
-                info.charset = charset;
-                info.collate = collate;
-            }
-        }
-        ActionType::ACTION_SET_DEFAULT_VALUE => {
-            let args = tidb_model::get_set_default_value_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let changed = args
-                .read()
-                .column
-                .get()
-                .ok_or_else(|| nil_args(active))?
-                .read()
-                .clone_like_go();
-            if let Some(step) = revertible_point_with_table(txn, active, &mut info, true, start_ts)? {
-                return Ok(step);
-            }
-            // Go `updateColumnDefaultValue`: the default fields onto the
-            // column as it stands now.
-            let Some(old) =
-                tidb_model::column::find_column_info(&info.columns, changed.name.lowercase())
-                    .filter(|column| column.read().state == SchemaState::PUBLIC)
-            else {
-                return Err(cancel_ddl_job(
-                    active,
-                    DdlPlanError::from(
-                        tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
-                            .gen_with_stack_by_args(&[
-                                (changed.name.original().to_owned()).into(),
-                                (table.clone()).into(),
-                            ]),
-                    ),
-                ));
-            };
-            let mut old = old.write();
-            old.default_value = changed.default_value.clone();
-            old.default_value_bit = changed.default_value_bit.clone();
-            old.default_is_expr = changed.default_is_expr;
-            let no_default = u64::from(FieldTypeFlags::NO_DEFAULT_VALUE);
-            if changed.get_flag() & no_default != 0 {
-                old.add_flag(no_default);
-            } else {
-                old.del_flag(no_default);
-            }
-            tidb_ddl_build::table_info_build::recheck_column_default_in_reorg_context(&old)
-                .map_err(|error| cancel_ddl_job(active, DdlPlanError::Admission(error)))?;
-        }
-        ActionType::ACTION_SHARD_ROW_ID => {
-            let args = tidb_model::get_shard_row_id_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let bits = args.read().shard_row_id_bits.get();
-            if bits < info.shard_row_id_bits {
-                info.shard_row_id_bits = bits;
-            } else {
-                verify_no_overflow_shard_bits(txn, schema_id, &info, bits)
-                    .map_err(|error| cancel_ddl_job(active, error))?;
-                info.shard_row_id_bits = bits;
-                info.max_shard_row_id_bits = bits;
-            }
-        }
-        ActionType::ACTION_MODIFY_TABLE_AUTO_IDCACHE => {
-            let args = tidb_model::get_modify_table_auto_id_cache_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            info.auto_id_cache = args.read().new_cache.get();
-        }
-        // Go `onAlterTablePlacement`.
-        ActionType::ACTION_ALTER_TABLE_PLACEMENT => {
-            let args = tidb_model::get_alter_table_placement_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let reference = args.read().placement_policy_ref.clone();
-            placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(txn, active, &reference)?;
-            let old_enables_placement = info.placement_policy_ref.is_some();
-            info.placement_policy_ref = reference;
-            let policies = load_policies(txn)?;
-            match tidb_placement::new_table_bundle(&policies, &info)
-                .map_err(|error| cancel_ddl_job(active, placement_error(error)))?
-            {
-                Some(bundle) => bundles.push(bundle),
-                None if old_enables_placement => bundles.push(tidb_placement::new_bundle(info.id)),
-                None => {}
-            }
-        }
-        // Go `onAlterTablePartitionPlacement`.
-        ActionType::ACTION_ALTER_TABLE_PARTITION_PLACEMENT => {
-            let args = tidb_model::get_alter_table_partition_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let (partition_id, reference) = {
-                let args = args.read();
-                (args.partition_id.get(), args.policy_ref_info.get())
-            };
-            let definitions = info
-                .get_partition_info()
-                .map(|partition| partition.read().definitions.clone());
-            let ordinal = definitions.as_ref().and_then(|definitions| {
-                definitions
-                    .snapshot()
-                    .iter()
-                    .position(|definition| definition.id == partition_id)
-            });
-            let (Some(definitions), Some(ordinal)) = (definitions, ordinal) else {
-                return Err(cancel_ddl_job(active, unknown_partition(&info)));
-            };
-            let mut old_enables_placement = false;
-            let mut definition = None;
-            definitions.update(ordinal, |def| {
-                old_enables_placement = def.placement_policy_ref.is_some();
-                def.placement_policy_ref = reference.clone();
-                definition = Some(def.clone());
-            });
-            let definition = definition.expect("the partition was found above");
-            placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(txn, active, &reference)?;
-            let policies = load_policies(txn)?;
-            match tidb_placement::new_partition_bundle(&policies, &definition)
-                .map_err(|error| cancel_ddl_job(active, placement_error(error)))?
-            {
-                Some(bundle) => bundles.push(bundle),
-                None if old_enables_placement => {
-                    bundles.push(tidb_placement::new_bundle(definition.id))
-                }
-                None => {}
-            }
-        }
-        // Go `onAlterTableAttributes`.
-        ActionType::ACTION_ALTER_TABLE_ATTRIBUTES => {
-            let args = tidb_model::get_alter_table_attributes_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let rule = args
-                .read()
-                .label_rule
-                .clone()
-                .ok_or_else(|| nil_args(active))?;
-            let step = label_rule_step(&rule.read())?;
-            label_steps.push(step);
-        }
-        // Go `onAlterTablePartitionAttributes`.
-        ActionType::ACTION_ALTER_TABLE_PARTITION_ATTRIBUTES => {
-            let args = tidb_model::get_alter_table_partition_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let (partition_id, rule) = {
-                let args = args.read();
-                (args.partition_id.get(), args.label_rule.get())
-            };
-            if !partition_of(&info, partition_id) {
-                return Err(cancel_ddl_job(active, unknown_partition(&info)));
-            }
-            let rule = rule.ok_or_else(|| nil_args(active))?;
-            let step = label_rule_step(&rule.read())?;
-            label_steps.push(step);
-        }
-        // Go `onAlterTableAffinity`: the new groups first (the job fails when
-        // PD refuses); the old level's stay until the job commits.
-        ActionType::ACTION_ALTER_TABLE_AFFINITY => {
-            let args = tidb_model::get_alter_table_affinity_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let affinity = args
-                .read()
-                .affinity
-                .as_ref()
-                .map(|affinity| affinity.read().clone());
-            let old_affinity = info.affinity.clone();
-            tidb_ddl_build::validate_table_affinity(
-                info.temp_table_type != tidb_model::TempTableType::NONE,
-                info.get_partition_info().is_some(),
-                affinity.as_ref(),
-            )
-            .map_err(|error| cancel_ddl_job(active, driver_refusal(error)))?;
-            info.affinity = affinity.map(GoShared::new);
-            // A cancelled job's `deleteAffinityGroupsOfCancelledJob` deletes
-            // the groups of a new level, including groups PD created before
-            // it failed.
-            if info.affinity.is_some() || old_affinity.is_some() {
-                crate::ddl_affinity::create_table_affinity_groups_in_pd(txn.keyspace(), &info, &[])
-                    .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
-                if old_affinity.is_none() {
-                    // Creation can reuse groups whose deletion failed when
-                    // affinity was disabled.
-                    let group_ids = crate::ddl_affinity::affinity_policy_group_ids(txn.keyspace(), &info, &[])
-                        .map_err(|error| cancel_ddl_job(active, error))?;
-                    // Older PD versions without the policy API only support
-                    // the default behavior.
-                    match crate::ddl_affinity::set_affinity_policy_in_pd(
-                        &info,
-                        &group_ids,
-                        tidb_ast::TABLE_AFFINITY_POLICY_AUTO,
-                    ) {
-                        Err(error) if !error.is_policy_not_supported() => {
-                            return Err(if error.is_retryable() {
-                                error.into_step_error()
-                            } else {
-                                cancel_ddl_job(active, error.into_step_error())
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            // The groups of the old level stay until the job commits, because
-            // a later failure in this step can still cancel the job and keep
-            // the old affinity; `cleanup_alter_table_affinity_groups_after_commit`
-            // deletes them afterwards.
-            args.write().old_affinity = old_affinity;
-            old_affinity_args = Some(args);
-        }
-        // Go `onAlterTableAffinityPolicy`: sets the balance policy of the
-        // groups of the table, or of some of its partitions, in PD. Setting
-        // it is idempotent, so a retry after an owner change gives the same
-        // result; the table metadata stays as it is.
-        ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY => {
-            let args = tidb_model::get_alter_table_affinity_policy_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let (policy, partition_names) = {
-                let args = args.read();
-                (args.policy.clone(), args.partition_names.clone())
-            };
-            // Resolve the groups from the current metadata, which jobs queued
-            // before this one, such as TRUNCATE or ALTER TABLE ... AFFINITY,
-            // may have changed.
-            let group_ids = crate::ddl_affinity::affinity_policy_group_ids(txn.keyspace(), &info, &partition_names)
-                .map_err(|error| cancel_ddl_job(active, error))?;
-            if let Err(error) = crate::ddl_affinity::set_affinity_policy_in_pd(&info, &group_ids, &policy) {
-                return Err(if error.is_retryable() {
-                    error.into_step_error()
-                } else {
-                    cancel_ddl_job(active, error.into_step_error())
-                });
-            }
-        }
-        // Go `onAlterTableSetRegionSplitPolicy`.
-        ActionType::ACTION_ALTER_TABLE_SET_REGION_SPLIT_POLICY => {
-            let args = tidb_model::get_alter_table_set_region_split_policy_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let (index_name, policy) = {
-                let args = args.read();
-                (
-                    args.index_name.clone(),
-                    args.policy
-                        .as_ref()
-                        .map(|policy| policy.read().clone())
-                        .unwrap_or_default(),
-                )
-            };
-            if !index_name.is_empty() && find_index(&info, &index_name).is_none() {
-                return Err(cancel_ddl_job(
-                    active,
-                    DdlPlanError::from(
-                        tidb_infoschema::infoschema_errors::ERR_KEY_NOT_EXISTS
-                            .gen_with_stack_by_args(&[index_name.into(), (table.clone()).into()]),
-                    ),
-                ));
-            }
-            tidb_ddl_build::table_info_build::set_region_split_policy(
-                &mut info,
-                &index_name,
-                policy,
-            );
-            // Go `preSplitAndScatterTable` with the job's scatter scope
-            // (`ScatterOff` when unset).
-            crate::pre_split::pre_split_and_scatter_by_job(txn.region_store().as_ref(), &active.job, &info, None);
-        }
-        // Go `onSetTableFlashReplica`.
-        ActionType::ACTION_SET_TI_FLASH_REPLICA => {
-            let args = tidb_model::get_set_tiflash_replica_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            tidb_failpoint::inject(
-                "github.com/pingcap/tidb/pkg/ddl/forceSetTiFlashReplicaSkipColumnarStorageGate",
-                |_| args.write().skip_columnar_storage_gate = true,
-            );
-            let (spec, reset_available, skip_columnar_storage_gate) = {
-                let args = args.read();
-                (args.tiflash_replica.clone(), args.reset_available, args.skip_columnar_storage_gate)
-            };
-            if tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string().go_to_lower()) {
-                return Err(DdlPlanError::from(
-                    tidb_dbterror::ERR_UNSUPPORTED_TI_FLASH_OPERATION_FOR_SYS_OR_MEM_TABLE.clone(),
-                ));
-            }
-            // Go `w.checkTiFlashReplicaCount` over a session of `w.sessPool`.
-            let session = txn.session();
-            let stores = || {
-                session
-                    .pool
-                    .tiflash_store_count()
-                    .map_err(|error| error.message.to_string())
-            };
-            check_tiflash_replica_count(spec.count, &stores)
-                .map_err(|error| cancel_ddl_job(active, error))?;
-            // Removing the replica, or repairing its placement rules, does not
-            // require Columnar Storage.
-            if spec.count > 0 && !skip_columnar_storage_gate {
-                check_columnar_storage_enabled(&|name| session.pool.get_global_var(name))
-                    .map_err(|error| cancel_ddl_job(active, error))?;
-            }
-
-            // Go: the PD rules before the table info; a refusal cancels.
-            let labels = spec.labels.clone().unwrap_or_default();
-            if let Some(partition) = info.get_partition_info() {
-                let (definitions, adding) = {
-                    let partition = partition.read();
-                    (
-                        partition.definitions.snapshot(),
-                        partition.adding_definitions.snapshot(),
-                    )
-                };
-                tidb_ddl_logutil::ddl_logger().info(
-                    "Set TiFlash replica pd rule for partitioned table",
-                    &[tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id))],
-                );
-                configure_tiflash_pd_for_partitions(
-                    false,
-                    &definitions,
-                    spec.count,
-                    &labels,
-                    info.id,
-                )
-                .map_err(|error| cancel_ddl_job(active, error))?;
-                configure_tiflash_pd_for_partitions(true, &adding, spec.count, &labels, info.id)
-                    .map_err(|error| cancel_ddl_job(active, error))?;
-            } else {
-                tidb_ddl_logutil::ddl_logger().info(
-                    "Set TiFlash replica pd rule",
-                    &[tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id))],
-                );
-                configure_tiflash_pd_for_table(info.id, spec.count, &labels)
-                    .map_err(|error| cancel_ddl_job(active, error))?;
-            }
-            if spec.count > 0 {
-                let available = !reset_available
-                    && info
-                        .tiflash_replica
-                        .as_ref()
-                        .is_some_and(|old| old.read().available);
-                let mut replica = tidb_model::table::TiFlashReplicaInfo::default();
-                replica.count = spec.count;
-                replica.location_labels = spec.labels.unwrap_or_default().into();
-                replica.available = available;
-                info.tiflash_replica = Some(GoShared::new(replica));
-            } else {
-                if info.tiflash_replica.is_some() {
-                    // Go `infosync.DeleteTiFlashTableSyncProgress`.
-                    tidb_domain_infosync::info_syncer::delete_tiflash_table_sync_progress(
-                        &info,
-                    );
-                }
-                info.tiflash_replica = None;
-            }
-        }
-        // Go `onUpdateTiFlashReplicaStatus`.
-        ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS => {
-            let args = tidb_model::get_update_tiflash_replica_status_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let (available, physical_id) = {
-                let args = args.read();
-                (args.available, args.physical_id)
-            };
-            let already = info.tiflash_replica.as_ref().is_none_or(|replica| {
-                let replica = replica.read();
-                if info.id == physical_id {
-                    replica.available == available
-                } else {
-                    replica.is_partition_available(physical_id) == available
-                }
-            });
-            if already {
-                return Err(cancel_ddl_job(
-                    active,
-                    DdlPlanError::Encode(format!(
-                        "the replica available status of table {} is already updated",
-                        info.name
-                    )),
-                ));
-            }
-            let replica = info.tiflash_replica.clone().expect("checked above");
-            if info.id == physical_id {
-                replica.write().available = available;
-            } else if let Some(partition) = info.get_partition_info() {
-                let mut replica = replica.write();
-                let mut ids: Vec<i64> = replica.available_partition_ids.iter().copied().collect();
-                if available {
-                    let definitions = partition.read().definitions.snapshot();
-                    if definitions
-                        .iter()
-                        .any(|definition| definition.id == physical_id)
-                    {
-                        ids.push(physical_id);
-                    }
-                    replica.available = definitions
-                        .iter()
-                        .all(|definition| ids.contains(&definition.id));
-                } else if let Some(position) = ids.iter().position(|id| *id == physical_id) {
-                    ids.remove(position);
-                    replica.available = false;
-                    tidb_ddl_logutil::ddl_logger().info(
-                        "TiFlash replica become unavailable",
-                        &[
-                            tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id)),
-                            tidb_log::Field::new("partitionID", tidb_log::Value::I64(physical_id)),
-                        ],
-                    );
-                }
-                replica.available_partition_ids = ids.into();
-            } else {
-                return Err(cancel_ddl_job(
-                    active,
-                    DdlPlanError::Encode(format!(
-                        "unknown physical ID {physical_id} in table {}",
-                        info.name.original()
-                    )),
-                ));
-            }
-            if replica.read().available {
-                tidb_ddl_logutil::ddl_logger().info(
-                    "TiFlash replica available",
-                    &[tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id))],
-                );
-            }
-        }
-        // Go `onAlterCacheTable` / `onAlterNoCacheTable`: through
-        // `TableCacheStatusSwitching`, one version each way.
-        ActionType::ACTION_ALTER_CACHE_TABLE | ActionType::ACTION_ALTER_NO_CACHE_TABLE => {
-            let cache = active.job.type_ == ActionType::ACTION_ALTER_CACHE_TABLE;
-            let (target, from) = if cache {
-                (
-                    tidb_model::TableCacheStatusType::ENABLE,
-                    tidb_model::TableCacheStatusType::DISABLE,
-                )
-            } else {
-                (
-                    tidb_model::TableCacheStatusType::DISABLE,
-                    tidb_model::TableCacheStatusType::ENABLE,
-                )
-            };
-            if info.table_cache_status_type == target {
-                active.job.finish_table_job(
-                    JobState::DONE,
-                    SchemaState::PUBLIC,
-                    0,
-                    Some(GoShared::new(info.clone())),
-                );
-                return Ok(action_step(job_only_write(active.job.id, Vec::new())));
-            }
-            if cache {
-                if info.temp_table_type != tidb_model::TempTableType::NONE {
-                    return Err(alter_temporary_table_cache());
-                }
-                if info.partition.is_some() {
-                    return Err(partition_mode_on_cache_table());
-                }
-            }
-            if info.table_cache_status_type == from {
-                info.table_cache_status_type = tidb_model::TableCacheStatusType::SWITCHING;
-                check_table_info_or_cancel(active, &mut info)?;
-                let write =
-                    update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
-                return Ok(action_step(write));
-            }
-            if info.table_cache_status_type != tidb_model::TableCacheStatusType::SWITCHING {
-                let status = format!("{:?}", info.table_cache_status_type);
-                return Err(cancel_ddl_job(
-                    active,
-                    DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_STATE.generate(format!(
-                        "invalid {} state {status}",
-                        if cache {
-                            "alter table cache"
-                        } else {
-                            "alter table no cache"
-                        }
-                    ))),
-                ));
-            }
-            info.table_cache_status_type = target;
-            with_check = true;
-        }
-        action => unreachable!("{action} is not a one-step ALTER TABLE job"),
-    }
-    if with_check {
-        check_table_info_or_cancel(active, &mut info)?;
-    }
-    let mut write = update_version_and_table_info(txn, active, schema_id, &mut info, true, start_ts)?;
-    write.mutations.extend(counter_writes);
-    write.placement_bundles = bundles;
-    write.label_rules = label_steps;
-    active.job.finish_table_job(
-        JobState::DONE,
-        finished_state,
-        write.schema_version,
-        Some(GoShared::new(info.clone())),
-    );
-    if let Some(args) = old_affinity_args {
-        active.job.fill_args(Some(args));
-    }
-    Ok(action_step(write))
 }
 
 /// Go `cleanupAlterTableAffinityGroupsAfterCommit`: once an ALTER TABLE ...
@@ -2624,44 +1249,6 @@ pub(super) fn cleanup_alter_table_affinity_groups_after_commit(
             ],
         );
     }
-}
-
-/// Go `convertJob2RollbackJob` for these actions.
-pub(super) fn convert_job_2_rollback_job(
-    txn: &mut JobTxn<'_>,
-    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let cancel = match active.job.type_ {
-        // `cancelOnlyNotHandledJob(job, model.StateNone)`.
-        ActionType::ACTION_ALTER_INDEX_VISIBILITY
-        | ActionType::ACTION_MODIFY_TABLE_CHARSET_AND_COLLATE
-        | ActionType::ACTION_SHARD_ROW_ID
-        | ActionType::ACTION_MODIFY_TABLE_AUTO_IDCACHE
-        | ActionType::ACTION_REBASE_AUTO_ID => active.job.schema_state == SchemaState::NONE,
-        // `cancelOnlyNotHandledJob(job, model.StatePublic)`.
-        ActionType::ACTION_DROP_FOREIGN_KEY => active.job.schema_state == SchemaState::PUBLIC,
-        // `rollingbackRenameIndex`: cancellable while the source is public.
-        ActionType::ACTION_RENAME_INDEX => {
-            let info = checked_job_table(txn, active, true)?.read().clone();
-            let args = tidb_model::get_modify_index_args(&mut active.job)
-                .map_err(|error| args_error(active, error))?
-                .ok_or_else(|| nil_args(active))?;
-            let from = args
-                .read()
-                .index_args
-                .get(0)
-                .map(|arg| arg.read().index_name.original().to_owned())
-                .unwrap_or_default();
-            find_index(&info, &from).is_some_and(|index| index.read().state == SchemaState::PUBLIC)
-        }
-        // The default arm: always cancelled.
-        _ => true,
-    };
-    if cancel {
-        return Err(cancelled_ddl_job(active));
-    }
-    active.job.state = JobState::RUNNING;
-    Ok(job_control_step(&active.job))
 }
 
 /// Go `checkTiFlashReplicaCount`: with TiFlash enabled, a replica count above
@@ -2765,77 +1352,5 @@ pub(super) fn check_columnar_storage_enabled_for_new_table(
         check_columnar_storage_enabled_for_index(get_global_var)
     } else {
         check_columnar_storage_enabled(get_global_var)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct EmptySnapshot;
-
-    impl tidb_infoschema::cluster_catalog::MetaSnapshot for EmptySnapshot {
-        fn get(
-            &mut self,
-            _: &[u8],
-        ) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
-            Ok(None)
-        }
-
-        fn scan_prefix(
-            &mut self,
-            _: &[u8],
-        ) -> Result<
-            tidb_infoschema::cluster_catalog::MetaPairs,
-            tidb_infoschema::cluster_catalog::ClusterCatalogError,
-        > {
-            Ok(Vec::new())
-        }
-    }
-
-    #[test]
-    fn alter_table_affinity_policy_refuses_multi_schema_and_invalid_value() {
-        let mut snapshot = EmptySnapshot;
-        let catalog =
-            tidb_infoschema::cluster_catalog::load_executor_info_schema(&mut snapshot).unwrap();
-        let schema = "test".to_owned();
-        let table = "t".to_owned();
-        let job_context = tidb_sessionctx::StmtContext::default();
-
-        let err = match alter_table_affinity_policy(
-            &tidb_ddl_label::CodecV1,
-            &catalog,
-            &schema,
-            &table,
-            None,
-            "fixed",
-            &job_context,
-            true,
-        ) {
-            Err(err) => err,
-            Ok(_) => panic!("multi_schema AFFINITY_POLICY must fail"),
-        };
-        assert_eq!(
-            err.to_sql_error().to_string(),
-            "ERROR 8200 (HY000): Unsupported multi schema change for AFFINITY_POLICY"
-        );
-
-        let err = match alter_table_affinity_policy(
-            &tidb_ddl_label::CodecV1,
-            &catalog,
-            &schema,
-            &table,
-            None,
-            "manual",
-            &job_context,
-            false,
-        ) {
-            Err(err) => err,
-            Ok(_) => panic!("invalid AFFINITY_POLICY value must fail"),
-        };
-        assert_eq!(
-            err.to_sql_error().to_string(),
-            "ERROR 8266 (HY000): AFFINITY_POLICY must be 'auto' or 'fixed', got 'manual'"
-        );
     }
 }

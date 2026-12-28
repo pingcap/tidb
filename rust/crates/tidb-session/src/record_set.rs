@@ -64,15 +64,6 @@ impl tidb_executor::record_set::RecordSetSession for Session {
         Session::drain_eval_warnings(self, ctx);
     }
 
-    fn set_last_result_names(
-        &mut self,
-        names: tidb_datatype::OutputNames,
-        current_db: &str,
-    ) {
-        self.last_result_output_names = names;
-        current_db.clone_into(&mut self.last_result_current_db);
-    }
-
     fn finish_statement_state(&mut self, result: &Result<StatementCompletion, DriverError>) {
         Session::finish_statement_state(self, result, true);
     }

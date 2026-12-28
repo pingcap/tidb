@@ -930,7 +930,7 @@ impl Inspection<'_> {
 
 /// Go `configInspection.convertReadableSizeToByteSize`.
 fn convert_readable_size_to_byte_size(size_str: &str) -> Result<u64, String> {
-    const KB: u64 = 1 << 10;
+    use tidb_size::KB;
     let rate = [("KiB", KB), ("MiB", KB << 10), ("GiB", KB << 20), ("TiB", KB << 30), ("PiB", KB << 40)]
         .into_iter()
         .find(|(suffix, _)| size_str.ends_with(suffix))

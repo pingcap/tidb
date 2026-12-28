@@ -405,3 +405,22 @@ fn create_table_pre_splits_and_scatters_once() {
     rows(&mut session, "create table pre_split_t (a int) shard_row_id_bits = 2 pre_split_regions = 2");
     assert_eq!(*scopes.lock().unwrap(), ["table"]);
 }
+
+/// Go `AlterTableSetRegionSplitPolicy` hands the session's
+/// `tidb_scatter_region` to the owner, which splits by the new policy.
+#[test]
+fn alter_table_split_scatters_like_the_session_asks() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(2177)).unwrap();
+    rows(&mut session, "use test");
+    rows(&mut session, "create table split_policy_t (a int, b int, key ib(b))");
+    rows(&mut session, "set @@tidb_scatter_region = 'global'");
+    let scopes = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
+    let _pre_split =
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/preSplitAndScatter", {
+            let scopes = scopes.clone();
+            move |scope| scopes.lock().unwrap().push(scope.downcast_mut::<String>().expect("the scatter scope").clone())
+        });
+    rows(&mut session, "alter table split_policy_t split index ib between (0) and (1000) regions 4");
+    assert_eq!(*scopes.lock().unwrap(), ["global"]);
+}

@@ -22,28 +22,13 @@ use tidb_planner_core_operator_physicalop::*;
 /// Replaces every `PhysicalUnionScan` by its child (the reader below already
 /// merges the transaction's own rows, and a temporary table's).
 #[must_use]
-pub fn remove_union_scans(mut plan: PhysicalPlan) -> PhysicalPlan {
-    while let PhysicalPlan::UnionScan(_) = &plan {
-        let mut children = std::mem::take(plan.base_mut().children_mut());
-        let Some(child) = children.pop() else {
-            return plan;
-        };
-        plan = child;
-    }
-    let children = std::mem::take(plan.base_mut().children_mut());
-    plan.base_mut()
-        .set_children(children.into_iter().map(remove_union_scans).collect());
-    if let PhysicalPlan::Dml(root) = &mut plan {
-        if let Some(select) = root.select_plan.take() {
-            root.select_plan = Some(remove_union_scans(select));
-        }
-    }
-    plan
+pub fn remove_union_scans(plan: PhysicalPlan) -> PhysicalPlan {
+    remove_operators(plan, |plan| matches!(plan, PhysicalPlan::UnionScan(_)))
 }
 
-/// Replaces every `PhysicalLock` by its child.
-pub(crate) fn remove_locks(mut plan: PhysicalPlan) -> PhysicalPlan {
-    while let PhysicalPlan::Lock(_) = &plan {
+/// Replaces every operator `removed` names by its child.
+fn remove_operators(mut plan: PhysicalPlan, removed: fn(&PhysicalPlan) -> bool) -> PhysicalPlan {
+    while removed(&plan) {
         let mut children = std::mem::take(plan.base_mut().children_mut());
         let Some(child) = children.pop() else {
             return plan;
@@ -52,7 +37,12 @@ pub(crate) fn remove_locks(mut plan: PhysicalPlan) -> PhysicalPlan {
     }
     let children = std::mem::take(plan.base_mut().children_mut());
     plan.base_mut()
-        .set_children(children.into_iter().map(remove_locks).collect());
+        .set_children(children.into_iter().map(|child| remove_operators(child, removed)).collect());
+    if let PhysicalPlan::Dml(root) = &mut plan {
+        if let Some(select) = root.select_plan.take() {
+            root.select_plan = Some(remove_operators(select, removed));
+        }
+    }
     plan
 }
 
@@ -82,8 +72,8 @@ pub(crate) fn set_point_get_lock(plan: &mut PhysicalPlan, lock: (tidb_planner_co
 /// `Batch_Point_Get`, the `UnionScan` (a point get reads its own transaction's
 /// rows itself) and the `SelectLock` above it disappear from the plan. The
 /// point get takes the lock over when `lock_eligible` says the statement locks
-/// (Go `getLockWaitTime`: inside a transaction, for a supported lock type);
-/// otherwise the lock is simply dropped.
+/// ([`crate::point_get_plan::get_lock_wait_time`]); otherwise the lock is
+/// simply dropped.
 #[must_use]
 pub fn eliminate_union_scan_and_lock(plan: PhysicalPlan, lock_eligible: bool) -> PhysicalPlan {
     let mut has_point_get = false;
@@ -107,12 +97,12 @@ pub fn eliminate_union_scan_and_lock(plan: PhysicalPlan, lock_eligible: bool) ->
         return plan;
     }
     let mut plan = plan;
-    if let Some(lock) = lock.filter(|(lock_type, _)| {
-        lock_eligible && *lock_type != tidb_planner_core_operator_logicalop::SelectLockType::None
+    if let Some(lock) = lock.and_then(|(lock_type, wait_sec)| {
+        crate::point_get_plan::get_lock_wait_time(lock_eligible, lock_type, wait_sec)
     }) {
         set_point_get_lock(&mut plan, lock);
     }
-    remove_locks(remove_union_scans(plan))
+    remove_operators(plan, |plan| matches!(plan, PhysicalPlan::UnionScan(_) | PhysicalPlan::Lock(_)))
 }
 
 /// Go `avoidColumnEvaluatorForProjBelowUnion` (`optimizer.go`, run by
@@ -368,7 +358,6 @@ pub(crate) fn count_star_rewrite(plan: &mut PhysicalPlan, column_ids: &tidb_plan
 
 fn count_star_rewrite_internal(plan: &mut PhysicalPlan, column_ids: &tidb_planner_core_base::ColumnIdAllocator) {
     use tidb_expr::expression::Expression;
-    use tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind;
     let (agg_funcs, group_by_items, children) = match plan {
         PhysicalPlan::HashAgg(agg) => { let agg = &mut **agg; (&mut agg.agg_funcs, &agg.group_by_items, agg.base.children_mut()) },
         PhysicalPlan::StreamAgg(agg) => { let agg = &mut **agg; (&mut agg.agg_funcs, &agg.group_by_items, agg.base.children_mut()) },
@@ -389,13 +378,10 @@ fn count_star_rewrite_internal(plan: &mut PhysicalPlan, column_ids: &tidb_planne
     let PhysicalPlan::TableScan(scan) = &mut children[0] else {
         return;
     };
-    let full_scan = scan
-        .resolved_descriptor
-        .is_some_and(|descriptor| descriptor.scan_kind() == ResolvedTableScanKind::Full);
     let Some(schema) = scan.base.base.schema() else {
         return;
     };
-    if !full_scan || scan.store_type != tidb_kv::store_type::StoreType::TiFlash || schema.columns.len() != 1 {
+    if !scan.is_full_scan() || scan.store_type != tidb_kv::store_type::StoreType::TiFlash || schema.columns.len() != 1 {
         return;
     }
     // Go `rewriteTableScanAndAggArgs`: prefer the narrowest NOT NULL column

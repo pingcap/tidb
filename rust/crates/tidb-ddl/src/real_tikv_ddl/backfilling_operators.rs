@@ -16,10 +16,9 @@ use tidb_chunk::chunk::Chunk;
 use tidb_ddl_copr::CopContext;
 use tidb_ddl_ingest::backend::BackendCtx;
 use tidb_dxf_execute::Collector;
+use tidb_metrics::ddl::LBL_ADD_INDEX;
 use tidb_resourcemanager_pool_workerpool::{TaskMayPanic, Worker, WorkerPool};
 
-/// Go `metrics.LblAddIndex`.
-const LBL_ADD_INDEX: &str = "add_index";
 
 /// Go `dbterror.ErrReorgPanic`, which a panicking task reports.
 fn reorg_panic() -> OperatorError {

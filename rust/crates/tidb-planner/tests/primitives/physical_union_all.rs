@@ -18,7 +18,7 @@
 //! `pkg/planner/core/casetest/mpp/mpp_test.go:446`.
 
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalUnionAll};
-use tidb_planner_core_operator_physicalop::{exhaust_physical_plans_4_logical_union_all, PhysicalPlan};
+use tidb_planner_core_operator_physicalop::{exhaust_physical_plans_4_logical_union_all, ExhaustContext, PhysicalPlan};
 use tidb_planner_property::{PhysicalProperty, SortItem, TaskType};
 use tidb_planner_core_base::PlanIdAllocator;
 
@@ -43,7 +43,7 @@ fn mpp_requirement_is_the_mpp_union_over_mpp_children() {
         ..PhysicalProperty::default()
     };
     for (mpp_allowed, child_task_tp) in [(true, TaskType::Mpp), (false, TaskType::Root)] {
-        let plans = exhaust_physical_plans_4_logical_union_all(&union, &mpp, &allocator, 1.0, mpp_allowed);
+        let plans = exhaust_physical_plans_4_logical_union_all(&union, &mpp, &ExhaustContext { mpp_allowed, ..ExhaustContext::new(&allocator) });
         assert_eq!(plans.len(), 1);
         let PhysicalPlan::UnionAll(plan) = &plans[0] else {
             panic!("a wired PhysicalUnionAll, got {:?}", plans[0]);
@@ -58,7 +58,7 @@ fn mpp_requirement_is_the_mpp_union_over_mpp_children() {
     ] {
         let partitioned = PhysicalProperty { mpp_partition_tp, ..mpp.clone() };
         assert!(
-            exhaust_physical_plans_4_logical_union_all(&union, &partitioned, &allocator, 1.0, true).is_empty()
+            exhaust_physical_plans_4_logical_union_all(&union, &partitioned, &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&allocator) }).is_empty()
         );
     }
 }
@@ -67,13 +67,7 @@ fn mpp_requirement_is_the_mpp_union_over_mpp_children() {
 fn root_union_all_emits_source_candidate_order() {
     let allocator = PlanIdAllocator::new();
     let union = LogicalUnionAll::new(BaseLogicalPlan::new(&allocator, LogicalUnionAll::TYPE, 7));
-    let plans = exhaust_physical_plans_4_logical_union_all(
-        &union,
-        &PhysicalProperty::default(),
-        &allocator,
-        1.0,
-        false,
-    );
+    let plans = exhaust_physical_plans_4_logical_union_all(&union, &PhysicalProperty::default(), &ExhaustContext::new(&allocator));
     assert_eq!(plans.len(), 1, "MPP disabled yields one root candidate");
     let PhysicalPlan::UnionAll(plan) = &plans[0] else {
         panic!("a wired PhysicalUnionAll, got {:?}", plans[0]);
@@ -92,7 +86,7 @@ fn sort_requests_are_rejected() {
         ..PhysicalProperty::default()
     };
     assert!(
-        exhaust_physical_plans_4_logical_union_all(&union, &sorted, &allocator, 1.0, false)
+        exhaust_physical_plans_4_logical_union_all(&union, &sorted, &ExhaustContext::new(&allocator))
             .is_empty()
     );
 }

@@ -245,7 +245,7 @@ pub fn pb_to_expr_in(
     }
     let sig = tipb::ScalarFuncSig::try_from(expr.sig.unwrap_or_default())
         .map_err(|_| format!("unknown scalar signature {}", expr.sig.unwrap_or_default()))?;
-    let builtin = PbBuiltin::new(sig)
+    let builtin = PbBuiltin::get_signature_by_pb(sig)
         .ok_or_else(|| format!("scalar signature {sig:?} is not a pushdown builtin"))?;
     if args.iter().any(|arg| arg.static_type().is_none()) {
         // Go's decodeValueList leaves RetType nil, which panics in collation

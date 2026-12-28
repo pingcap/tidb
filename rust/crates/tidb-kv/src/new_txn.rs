@@ -125,7 +125,7 @@ pub struct RunInNewTxnContext {
 /// The attempts of one `RunInNewTxn` call: the first one's start timestamp is
 /// registered until the call returns, so that the log of long internal
 /// transactions can name it.
-pub struct InnerTxnAttempts<'a> {
+struct InnerTxnAttempts<'a> {
     registry: &'a InnerTxnStartTsBox,
     original_start_ts: Option<u64>,
 }
@@ -137,7 +137,7 @@ impl<'a> InnerTxnAttempts<'a> {
     }
 
     /// An attempt began at `start_ts`.
-    pub fn began(&mut self, start_ts: u64) {
+    fn began(&mut self, start_ts: u64) {
         if self.original_start_ts.is_none() {
             self.original_start_ts = Some(start_ts);
             self.registry.store_inner_txn_ts(start_ts);
@@ -145,7 +145,7 @@ impl<'a> InnerTxnAttempts<'a> {
     }
 
     /// The attempt at `start_ts` failed with `error` and another one follows.
-    pub fn retried(&self, start_ts: u64, error: &dyn std::fmt::Display) {
+    fn retried(&self, start_ts: u64, error: &dyn std::fmt::Display) {
         use tidb_log::{Field, Value};
         tidb_logutil::bg_logger().warn(
             "RunInNewTxn",

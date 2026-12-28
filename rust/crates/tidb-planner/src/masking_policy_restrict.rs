@@ -384,7 +384,7 @@ fn plan_id(plan: &LogicalPlan) -> i32 {
     plan.base().base.id()
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `PlanBuilder.checkMaskingPolicyRestrictOnSelectPlan`.
     pub(crate) fn check_masking_policy_restrict_on_select_plan(
         &mut self,
@@ -506,7 +506,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         .gen_with_stack_by_args(&[column_name.into()]),
                 ));
             }
-            self.ctx.record_masking_policy_check(policy.id, table_id, column_id, op);
+            Columns::record_masking_policy_check(self.ctx, policy.id, table_id, column_id, op);
             checked.insert(policy.id);
         }
         Ok(())
@@ -522,7 +522,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         can_current_session_read_unmasked_column(
             self.ctx,
             self.column_ids,
-            self.time_zone.clone(),
+            self.ctx.session_zone(),
             policy,
             tbl_info,
             col_info,
@@ -589,7 +589,7 @@ impl PendingStateWrite {
     }
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `PlanBuilder.checkMaskingPolicyStateWrite` for the values the
     /// rewrites over `plan` recorded: "rejects an expression that keeps the
     /// value of stored in observable state, such as session state or shared

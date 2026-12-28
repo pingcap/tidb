@@ -17,20 +17,10 @@
 //! read from this handle's table statistics.
 
 use tidb_infoschema::SessionExtendedInfoSchema;
-use tidb_stats_handle_storage::table_size_stats::{estimates_from, TableSizeSource, TableStorageEstimate};
-
-/// The estimates of every stored table in `catalog`, from the catalog's own
-/// table statistics (the in-process store's statistics handle).
-#[must_use]
-pub fn table_storage_estimates(
-    catalog: &SessionExtendedInfoSchema,
-    handle: &crate::StatsHandle,
-) -> Vec<TableStorageEstimate> {
-    estimates_from(catalog, &CatalogTableStatistics(catalog, handle))
-}
+use tidb_stats_handle_storage::table_size_stats::TableSizeSource;
 
 /// The in-process catalog's table statistics.
-struct CatalogTableStatistics<'a>(&'a SessionExtendedInfoSchema, &'a crate::StatsHandle);
+pub struct CatalogTableStatistics<'a>(pub &'a SessionExtendedInfoSchema, pub &'a crate::StatsHandle);
 
 impl TableSizeSource for CatalogTableStatistics<'_> {
     fn table_rows(&self, physical_id: i64) -> u64 {

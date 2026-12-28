@@ -90,13 +90,6 @@ pub struct ExplainContext {
     pub explain_format: String,
 }
 
-/// Result field names selected by `Explain.prepareSchema`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExplainSchema {
-    /// Ordered names of the columns returned by EXPLAIN.
-    pub field_names: Vec<&'static str>,
-}
-
 /// A flattened operator's task identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExplainTask {
@@ -157,10 +150,12 @@ pub struct ExplainOperator {
     /// An identifier that overrides `operator_id` in every format, Go's
     /// `CTEDefinition.ExplainID` (`CTE_<IDForStorage>`, never suffix-stripped).
     pub fixed_id: Option<String>,
-    /// Whether `children` were swapped to put the build side first. Go's
-    /// `FlattenPhysicalPlan(plan, buildSideFirst)` does that for the row and
-    /// `tidb_json` formats but not for `binary`, which keeps plan order.
-    pub build_side_swapped: bool,
+    /// Go `FlatOperator.NeedReverseDriverSide`: the children are in plan
+    /// order, probe side first.
+    pub need_reverse_driver_side: bool,
+    /// The operator information without identifier suffixes, which Go's
+    /// brief binary plan keeps beside the full one.
+    pub brief_operator_info: String,
 }
 
 impl ExplainOperator {
@@ -183,7 +178,8 @@ impl ExplainOperator {
             operator_info: String::new(),
             children: Vec::new(),
             fixed_id: None,
-            build_side_swapped: false,
+            need_reverse_driver_side: false,
+            brief_operator_info: String::new(),
         }
     }
 
@@ -253,15 +249,16 @@ impl ExplainOperator {
     /// form drops the `_N` suffix.
     #[must_use]
     pub fn explain_id(&self, brief: bool) -> String {
-        if let Some(id) = &self.fixed_id {
-            return format!("{id}{}", self.label);
+        format!("{}{}", self.name(brief), self.label)
+    }
+
+    /// Go `ExplainID().String()`.
+    pub(crate) fn name(&self, brief: bool) -> String {
+        match &self.fixed_id {
+            Some(id) => id.clone(),
+            None if brief => self.operator.clone(),
+            None => format!("{}_{}", self.operator, self.id),
         }
-        let id = if brief {
-            self.operator.clone()
-        } else {
-            format!("{}_{}", self.operator, self.id)
-        };
-        format!("{id}{}", self.label)
     }
 }
 
@@ -293,111 +290,16 @@ impl Explain {
         }
     }
 
-    /// Selects the exact Go field-name schema and initializes statement context.
+    /// Go `Explain.prepareSchema`; initializes the statement context.
     pub fn prepare_schema(
         &self,
         context: &mut ExplainContext,
-    ) -> Result<ExplainSchema, ExplainError> {
+    ) -> Result<crate::show_schema::PlanSchema, ExplainError> {
         context.in_explain_stmt = true;
         if context.explain_format.is_empty() {
             context.explain_format = self.format.as_str().to_owned();
         }
-        let runtime = self.analyze || self.runtime_stats;
-        let names = match (self.format, runtime) {
-            (ExplainFormat::Row | ExplainFormat::Brief | ExplainFormat::PlanCache, false) => {
-                vec!["id", "estRows", "task", "access object", "operator info"]
-            }
-            (ExplainFormat::PlanTree, false) => {
-                vec!["id", "task", "access object", "operator info"]
-            }
-            (ExplainFormat::Verbose, false) => vec![
-                "id",
-                "estRows",
-                "estCost",
-                "task",
-                "access object",
-                "operator info",
-            ],
-            (ExplainFormat::Verbose, true) => vec![
-                "id",
-                "estRows",
-                "estCost",
-                "actRows",
-                "task",
-                "access object",
-                "execution info",
-                "operator info",
-                "memory",
-                "disk",
-            ],
-            (ExplainFormat::TrueCardCost, _) => vec![
-                "id",
-                "estRows",
-                "estCost",
-                "costFormula",
-                "actRows",
-                "task",
-                "access object",
-                "execution info",
-                "operator info",
-                "memory",
-                "disk",
-            ],
-            (ExplainFormat::CostTrace, false) => vec![
-                "id",
-                "estRows",
-                "estCost",
-                "costFormula",
-                "task",
-                "access object",
-                "operator info",
-            ],
-            (ExplainFormat::CostTrace, true) => vec![
-                "id",
-                "estRows",
-                "estCost",
-                "costFormula",
-                "actRows",
-                "task",
-                "access object",
-                "execution info",
-                "operator info",
-                "memory",
-                "disk",
-            ],
-            (ExplainFormat::Row | ExplainFormat::Brief | ExplainFormat::PlanCache, true) => vec![
-                "id",
-                "estRows",
-                "actRows",
-                "task",
-                "access object",
-                "execution info",
-                "operator info",
-                "memory",
-                "disk",
-            ],
-            (ExplainFormat::Dot, _) => vec!["dot contents"],
-            (ExplainFormat::Hint, _) => vec!["hint"],
-            (ExplainFormat::Binary, _) => vec!["binary plan"],
-            (ExplainFormat::TidbJson, _) => vec!["TiDB_JSON"],
-            // Go: `TODO: Populate RU-specific columns after per-operator RU
-            // attribution is available.`
-            (ExplainFormat::Ru, _) => crate::common_plans::EXPLAIN_RU_FIELD_NAMES.to_vec(),
-            (ExplainFormat::Vars, _) => vec!["type", "name", "value", "default"],
-            (ExplainFormat::Json, _) => {
-                return Err(ExplainError::UnsupportedFormat {
-                    format: self.format.as_str().to_owned(),
-                    analyze: self.analyze,
-                });
-            }
-            (ExplainFormat::PlanTree, true) => {
-                return Err(ExplainError::UnsupportedFormat {
-                    format: self.format.as_str().to_owned(),
-                    analyze: true,
-                });
-            }
-        };
-        Ok(ExplainSchema { field_names: names })
+        prepare_schema(self.format, self.analyze, self.runtime_stats)
     }
 
     /// Renders ROW/VERBOSE/BRIEF/PLAN_CACHE/PLAN_TREE from the retained physical tree.
@@ -429,6 +331,135 @@ impl Explain {
         );
         Ok(&self.rows)
     }
+}
+
+/// Go `Explain.prepareSchema`: the columns of an EXPLAIN in `format`, whose
+/// target ran under it (`analyze`) or has runtime statistics.
+///
+/// # Errors
+/// A format Go refuses.
+pub fn prepare_schema(
+    format: ExplainFormat,
+    analyze: bool,
+    runtime_stats: bool,
+) -> Result<crate::show_schema::PlanSchema, ExplainError> {
+    let runtime = analyze || runtime_stats;
+    let field_names: &[&str] = match (format, runtime) {
+        (ExplainFormat::Row | ExplainFormat::Brief | ExplainFormat::PlanCache, false) => {
+            &["id", "estRows", "task", "access object", "operator info"]
+        }
+        (ExplainFormat::PlanTree, false) => {
+            &["id", "task", "access object", "operator info"]
+        }
+        (ExplainFormat::Verbose, false) => &[
+            "id",
+            "estRows",
+            "estCost",
+            "task",
+            "access object",
+            "operator info",
+        ],
+        (ExplainFormat::Verbose, true) => &[
+            "id",
+            "estRows",
+            "estCost",
+            "actRows",
+            "task",
+            "access object",
+            "execution info",
+            "operator info",
+            "memory",
+            "disk",
+        ],
+        (ExplainFormat::TrueCardCost, _) => &[
+            "id",
+            "estRows",
+            "estCost",
+            "costFormula",
+            "actRows",
+            "task",
+            "access object",
+            "execution info",
+            "operator info",
+            "memory",
+            "disk",
+        ],
+        (ExplainFormat::CostTrace, false) => &[
+            "id",
+            "estRows",
+            "estCost",
+            "costFormula",
+            "task",
+            "access object",
+            "operator info",
+        ],
+        (ExplainFormat::CostTrace, true) => &[
+            "id",
+            "estRows",
+            "estCost",
+            "costFormula",
+            "actRows",
+            "task",
+            "access object",
+            "execution info",
+            "operator info",
+            "memory",
+            "disk",
+        ],
+        (ExplainFormat::Row | ExplainFormat::Brief | ExplainFormat::PlanCache, true) => &[
+            "id",
+            "estRows",
+            "actRows",
+            "task",
+            "access object",
+            "execution info",
+            "operator info",
+            "memory",
+            "disk",
+        ],
+        (ExplainFormat::Dot, _) => &["dot contents"],
+        (ExplainFormat::Hint, _) => &["hint"],
+        (ExplainFormat::Binary, _) => &["binary plan"],
+        (ExplainFormat::TidbJson, _) => &["TiDB_JSON"],
+        // Go: `TODO: Populate RU-specific columns after per-operator RU
+        // attribution is available.`
+        (ExplainFormat::Ru, _) => &crate::common_plans::EXPLAIN_RU_FIELD_NAMES,
+        (ExplainFormat::Vars, _) => &["type", "name", "value", "default"],
+        (ExplainFormat::Json, _) => {
+            return Err(ExplainError::UnsupportedFormat {
+                format: format.as_str().to_owned(),
+                analyze: analyze,
+            });
+        }
+        (ExplainFormat::PlanTree, true) => {
+            return Err(ExplainError::UnsupportedFormat {
+                format: format.as_str().to_owned(),
+                analyze: true,
+            });
+        }
+    };
+    Ok(crate::show_schema::explain_fields(field_names))
+}
+
+/// Go `Explain.prepareSchema`'s columns of EXPLAIN EXPLORE.
+#[must_use]
+pub fn explore_schema() -> crate::show_schema::PlanSchema {
+    crate::show_schema::explain_fields(&[
+        "statement",
+        "binding_hint",
+        "plan",
+        "plan_digest",
+        "avg_latency",
+        "exec_times",
+        "avg_scan_rows",
+        "avg_returned_rows",
+        "latency_per_returned_row",
+        "scan_rows_per_returned_row",
+        "recommend",
+        "reason",
+        "explain_analyze",
+        "binding",
+    ])
 }
 
 fn render_operator(

@@ -32,7 +32,8 @@
 //!   `TestIsPrefixNext`, `TestPointGet`, `TestClosureExecutor`.
 //! The real MVCC and coprocessor tests above remain registered.
 
-use tidb_unistore_cophandler::{handle_cop_request, REQ_TYPE_DAG};
+use tidb_kv::REQ_TYPE_DAG;
+use tidb_unistore_cophandler::handle_cop_request;
 use tidb_unistore_tikv::mvcc_store::{MvccStore, PessimisticLockReq, PrewriteReq};
 use tidb_unistore_kverrors::KvError;
 use prost::Message;

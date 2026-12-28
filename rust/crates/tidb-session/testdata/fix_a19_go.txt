@@ -1,0 +1,303 @@
+## a_table_is_built_once_under_its_databases_charset
+create database l1 charset latin1
+create table l1.t1 (a varchar(20000))
+show create table l1.t1
+=> RS t1|CREATE TABLE `t1` (\n  `a` varchar(20000) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_bin
+set sql_mode=''
+create table l1.t2 (a varchar(30000))
+show warnings
+=> RS 
+show create table l1.t2
+=> RS t2|CREATE TABLE `t2` (\n  `a` varchar(30000) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_bin
+create table l1.t3 (a varchar(70000))
+show warnings
+=> RS Warning|1246|Converting column 'a' from VARCHAR to TEXT
+show create table l1.t3
+=> RS t3|CREATE TABLE `t3` (\n  `a` mediumtext DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_bin
+set sql_mode=default
+create table l1.t4 (a varchar(70000))
+=> ERR 1074 Column length too big for column 'a' (max = 65535); use BLOB or TEXT instead
+create table l1.t5 (a varchar(800) primary key)
+show warnings
+=> RS 
+create table l1.t6 (a varchar(3000) primary key)
+create table l1.t7 (a varchar(4000) primary key)
+=> ERR 1071 Specified key was too long (4000 bytes); max key length is 3072 bytes
+create table l1.t8 (a varchar(1000), key k(a))
+create table l1.t9 (a char(1) default '中')
+create table l1.t10 (a varchar(20000)) charset utf8mb4
+=> ERR 1074 Column length too big for column 'a' (max = 16383); use BLOB or TEXT instead
+create table nodb.t (a int, a int)
+=> ERR 1049 Unknown database 'nodb'
+create table nodb.t (a varchar(70000))
+=> ERR 1049 Unknown database 'nodb'
+create table if not exists nodb.t (a int)
+=> ERR 1049 Unknown database 'nodb'
+create table l1.t1 (a int, a int)
+=> ERR 1050 Table 'l1.t1' already exists
+create table if not exists l1.t1 (a int, a int)
+create table if not exists l1.t1 (a varchar(70000))
+=> ERR 1074 Column length too big for column 'a' (max = 65535); use BLOB or TEXT instead
+create table if not exists l1.t1 (a int)
+show warnings
+=> RS Note|1050|Table 'l1.t1' already exists
+create table l1.t1 (a int, b nosuch.x)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 35 near "nosuch.x)" 
+create table l1.p1 (a int) partition by range(a) (partition p0 values less than (10), partition p0 values less than (20))
+=> ERR 1517 Duplicate partition name p0
+create table l1.p2 (a varchar(3000) primary key) partition by key(a) partitions 2
+create table l1.f1 (a int, foreign key (a) references l1.f1(b))
+=> ERR 3734 Failed to add the foreign key constraint. Missing column 'b' for constraint 'fk_1' in the referenced table 'f1'
+create table l1.i1 (a int primary key) partition by range(a) interval(10) first partition less than (10) last partition less than (30)
+show create table l1.i1
+=> RS i1|CREATE TABLE `i1` (\n  `a` int NOT NULL,\n  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */\n) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_bin\nPARTITION BY RANGE (`a`)\n(PARTITION `P_LT_10` VALUES LESS THAN (10),\n PARTITION `P_LT_20` VALUES LESS THAN (20),\n PARTITION `P_LT_30` VALUES LESS THAN (30))
+create table l1.i1 (a int primary key) partition by range(a) interval(10) first partition less than (10) last partition less than (30)
+=> ERR 1050 Table 'l1.i1' already exists
+create table l1.like1 like l1.t1
+show create table l1.like1
+=> RS like1|CREATE TABLE `like1` (\n  `a` varchar(20000) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_bin
+create table l1.like1 like l1.t1
+=> ERR 1050 Table 'l1.like1' already exists
+create table if not exists l1.like1 like l1.t1
+show warnings
+=> RS Note|1050|Table 'l1.like1' already exists
+create table l1.t1 like l1.t1
+=> ERR 1050 Table 'l1.t1' already exists
+create table l1.like2 like nodb.t
+=> ERR 1146 Table 'nodb.t' doesn't exist
+create table l1.like2 like l1.nosuch
+=> ERR 1146 Table 'l1.nosuch' doesn't exist
+create table nodb.like2 like l1.t1
+=> ERR 1049 Unknown database 'nodb'
+create table nodb.like2 like l1.nosuch
+=> ERR 1146 Table 'l1.nosuch' doesn't exist
+create global temporary table l1.g1 (a varchar(20000)) on commit delete rows
+drop database l1
+## views_and_sequences_are_created_like_go
+create table t1 (a int)
+create view nodb.v as select 1
+=> ERR 1049 Unknown database 'nodb'
+create view t1 as select 1
+=> ERR 1050 Table 'test.t1' already exists
+create or replace view t1 as select 1
+=> ERR 1347 'test.t1' is not VIEW
+create or replace view v1 as select 1
+create or replace view v1 as select 2
+select * from v1
+=> RS 2
+create view v1 as select 1
+=> ERR 1050 Table 'test.v1' already exists
+create sequence nodb.s
+=> ERR 1049 Unknown database 'nodb'
+create sequence t1
+=> ERR 1050 Table 'test.t1' already exists
+create sequence if not exists t1
+show warnings
+=> RS Note|1050|Table 'test.t1' already exists
+create sequence s1
+create sequence s1
+=> ERR 1050 Table 'test.s1' already exists
+create sequence if not exists s1
+show warnings
+=> RS Note|1050|Table 'test.s1' already exists
+create sequence if not exists v1
+show warnings
+=> RS Note|1050|Table 'test.v1' already exists
+create sequence s2 increment 0
+=> ERR 4136 Sequence 'test.s2' values are conflicting
+alter sequence nosuch increment 2
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+alter sequence if exists nosuch increment 2
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+alter sequence t1 increment 2
+=> ERR 1347 'test.t1' is not SEQUENCE
+alter sequence s1 increment 0
+=> ERR 4136 Sequence 'test.s1' values are conflicting
+alter sequence s1 increment 2
+show warnings
+=> RS 
+## what_a_drop_answers
+create table t1 (a int)
+create table t2 (a int)
+create table c1 (a int)
+alter table c1 cache
+create sequence s1
+create view v1 as select 1
+drop view mysql.tidb
+=> ERR 8267 Drop tidb system table 'mysql.tidb' is forbidden
+drop sequence mysql.tidb
+=> ERR 8267 Drop tidb system table 'mysql.tidb' is forbidden
+drop table mysql.tidb
+=> ERR 8267 Drop tidb system table 'mysql.tidb' is forbidden
+drop sequence if exists mysql.tidb
+=> ERR 8267 Drop tidb system table 'mysql.tidb' is forbidden
+drop view if exists mysql.tidb
+=> ERR 8267 Drop tidb system table 'mysql.tidb' is forbidden
+drop sequence if exists t1, v1, nos
+show warnings
+=> RS Note|1347|'test.t1' is not SEQUENCE;Note|1347|'test.v1' is not SEQUENCE;Note|4139|Unknown SEQUENCE: 'test.nos'
+drop sequence t1
+=> ERR 1347 'test.t1' is not SEQUENCE
+drop sequence nos, nos2
+=> ERR 4139 Unknown SEQUENCE: 'test.nos,test.nos2'
+drop sequence nos, t1
+=> ERR 1347 'test.t1' is not SEQUENCE
+drop view t1
+=> ERR 1347 'test.t1' is not VIEW
+drop view if exists t1
+=> ERR 1347 'test.t1' is not VIEW
+drop view v1, nov
+=> ERR 1051 Unknown table 'test.nov'
+drop view if exists v1, nov
+show warnings
+=> RS Note|1051|Unknown table 'test.nov';Note|1051|Unknown table 'test.v1'
+drop table v1
+=> ERR 1051 Unknown table 'test.v1'
+drop table s1
+=> ERR 1051 Unknown table 'test.s1'
+drop table if exists s1
+show warnings
+=> RS Note|1051|Unknown table 'test.s1'
+drop table t2, nos, nodb.x
+=> ERR 1051 Unknown table 'test.nos,nodb.x'
+drop table if exists t2, nos, t2
+show warnings
+=> RS Note|1051|Unknown table 'test.nos';Note|1051|Unknown table 'test.t2';Note|1051|Unknown table 'test.t2'
+drop view s1
+=> ERR 1347 'test.s1' is not VIEW
+drop sequence s1, s1
+=> ERR 4139 Unknown SEQUENCE: 'test.s1'
+drop sequence if exists s1, s1
+show warnings
+=> RS Note|4139|Unknown SEQUENCE: 'test.s1';Note|4139|Unknown SEQUENCE: 'test.s1'
+drop table t1, t1
+=> ERR 1051 Unknown table 'test.t1'
+drop table c1
+=> ERR 8242 'Drop Table' is unsupported on cache tables.
+drop table if exists c1
+=> ERR 8242 'Drop Table' is unsupported on cache tables.
+drop table if exists nodb.t
+show warnings
+=> RS Note|1051|Unknown table 'nodb.t'
+drop database nodb
+=> ERR 1008 Can't drop database 'nodb'; database doesn't exist
+drop database if exists nodb
+show warnings
+=> RS 
+create table parent (a int primary key)
+create table child (a int, foreign key fk(a) references parent(a))
+drop table parent
+=> ERR 3730 Cannot drop table 'parent' referenced by a foreign key constraint 'fk' on table 'child'.
+drop table nosuch, parent
+=> ERR 3730 Cannot drop table 'parent' referenced by a foreign key constraint 'fk' on table 'child'.
+drop table parent, child
+show tables
+=> RS c1
+create table parent2 (a int primary key)
+create table child2 (a int, foreign key fk(a) references parent2(a))
+drop table nosuch, parent2, child2
+=> ERR 1051 Unknown table 'test.nosuch'
+show tables
+=> RS c1
+drop view if exists parent2, nosuch
+show warnings
+=> RS Note|1051|Unknown table 'test.nosuch';Note|1051|Unknown table 'test.parent2'
+## schemas_and_placement_policies_answer_like_go
+create database d1
+create database d1
+=> ERR 1007 Can't create database 'd1'; database exists
+create database if not exists d1
+show warnings
+=> RS Note|1007|Can't create database 'd1'; database exists
+create database d2 charset nosuch
+=> ERR 1115 Unknown character set: 'nosuch'
+create database d2 charset latin1 collate utf8mb4_bin
+=> ERR 1253 COLLATION 'utf8mb4_bin' is not valid for CHARACTER SET 'latin1'
+alter database nodb charset utf8mb4
+=> ERR 1049 Unknown database 'nodb'
+alter database d1 charset latin1
+alter database d1 collate utf8mb4_bin charset latin1
+=> ERR 1302 Conflicting declarations: 'CHARACTER SET utf8mb4' and 'CHARACTER SET latin1'
+show create database d1
+=> RS d1|CREATE DATABASE `d1` /*!40100 DEFAULT CHARACTER SET latin1 */
+create placement policy pa followers=2
+create placement policy pa followers=2
+=> ERR 8238 Placement policy 'pa' already exists
+create placement policy if not exists pa followers=2
+show warnings
+=> RS Note|8238|Placement policy 'pa' already exists
+create or replace placement policy pa followers=1
+create or replace placement policy if not exists pa followers=1
+=> ERR 1221 Incorrect usage of OR REPLACE and IF NOT EXISTS
+create placement policy `default` followers=1
+=> ERR 1382 The 'default' syntax is reserved for purposes internal to the MySQL server
+create placement policy pb followers=0
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 38 near ""FOLLOWERS must be positive 
+create placement policy pb followers=1 constraints='nosuch'
+=> ERR 1105 invalid label constraints format: should be [constraint1, ...] or {constraint1: cnt1, ...}, error yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `nosuch` into map[string]int, or any yaml compatible representation
+alter placement policy zz followers=1
+=> ERR 8239 Unknown placement policy 'zz'
+alter placement policy pa followers=0
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 37 near ""FOLLOWERS must be positive 
+drop placement policy zz
+=> ERR 8239 Unknown placement policy 'zz'
+drop placement policy if exists zz
+show warnings
+=> RS Note|8239|Unknown placement policy 'zz'
+create table pt1 (a int) placement policy zz
+=> ERR 8239 Unknown placement policy 'zz'
+create table pt1 (a int) placement policy pa
+drop placement policy pa
+=> ERR 8241 Placement policy 'pa' is still in use
+alter database nodb placement policy pa
+=> ERR 1049 Unknown database 'nodb'
+alter database d1 placement policy zz
+=> ERR 8239 Unknown placement policy 'zz'
+alter database d1 placement policy pa
+create table d1.t1 (a int)
+show create table d1.t1
+=> RS t1|CREATE TABLE `t1` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_bin /*T![placement] PLACEMENT POLICY=`pa` */
+create table d1.t2 (a int) placement policy `default`
+show create table d1.t2
+=> RS t2|CREATE TABLE `t2` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_bin
+create database d3 placement policy zz
+=> ERR 8239 Unknown placement policy 'zz'
+set tidb_placement_mode='ignore'
+create placement policy p2 followers=1
+show warnings
+=> RS Note|1105|Placement is ignored when TIDB_PLACEMENT_MODE is 'IGNORE'
+create or replace placement policy if not exists p2 followers=1
+show warnings
+=> RS Note|1105|Placement is ignored when TIDB_PLACEMENT_MODE is 'IGNORE'
+alter placement policy zz followers=1
+show warnings
+=> RS Note|1105|Placement is ignored when TIDB_PLACEMENT_MODE is 'IGNORE'
+drop placement policy zz
+show warnings
+=> RS Note|1105|Placement is ignored when TIDB_PLACEMENT_MODE is 'IGNORE'
+alter database nodb placement policy pa
+=> ERR 1049 Unknown database 'nodb'
+alter database d1 placement policy pa
+show warnings
+=> RS Note|1105|Placement is ignored when TIDB_PLACEMENT_MODE is 'IGNORE'
+create table t11 (a int) placement policy zz
+show warnings
+=> RS Note|1105|Placement is ignored when TIDB_PLACEMENT_MODE is 'IGNORE'
+create table if not exists t11 (a int) placement policy zz
+show warnings
+=> RS Note|1050|Table 'test.t11' already exists;Note|1105|Placement is ignored when TIDB_PLACEMENT_MODE is 'IGNORE'
+create table t11 (a int) placement policy zz
+=> ERR 1050 Table 'test.t11' already exists
+show warnings
+=> RS Error|1050|Table 'test.t11' already exists;Note|1105|Placement is ignored when TIDB_PLACEMENT_MODE is 'IGNORE'
+create database d4 placement policy zz
+show warnings
+=> RS Note|1105|Placement is ignored when TIDB_PLACEMENT_MODE is 'IGNORE'
+alter database d1 charset utf8mb4 placement policy pa
+show warnings
+=> RS Note|1105|Placement is ignored when TIDB_PLACEMENT_MODE is 'IGNORE'
+set tidb_placement_mode=default
+drop database d1
+drop database d4
+drop table pt1
+drop placement policy pa

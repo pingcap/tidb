@@ -32,91 +32,11 @@
 //! answered OK. Same for the multi-table `ADMIN CHECK TABLE t1, t2` form,
 //! which Go's own planner rejects.
 
-use tidb_meta::BdrRoleStore;
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_datatype::Datum;
+use tidb_meta::transaction::{Mutator, StoreTransaction};
 
 use crate::DriverError;
 use crate::StmtOutput;
-
-/// Go `SimpleExec.executeFlush`.
-///
-/// Most targets are accepted and do nothing observable here: the counters and
-/// caches they reset are per-instance, and this node re-reads accounts from
-/// the cluster rather than holding the privilege cache Go notifies. The two
-/// that are NOT no-ops keep Go's exact answers.
-///
-/// `keyspace` is the session's: a multi-keyspace node counts client errors
-/// per keyspace.
-pub fn flush_stmt(flush: &tidb_ast::FlushStmt, keyspace: &str) -> Result<StmtOutput, DriverError> {
-    match &flush.target {
-        tidb_ast::FlushStmtType::Tables { read_lock, .. } => {
-            if *read_lock {
-                // Go returns this as a plain error, double space and all.
-                return Err(DriverError::unsupported(
-                    "FLUSH TABLES WITH READ LOCK is not supported.  Please use @@tidb_snapshot",
-                ));
-            }
-        }
-        // Go `plugin.NotifyFlush` fails for a name no loaded plugin answers
-        // to, and no plugin framework runs here, so every name fails.
-        tidb_ast::FlushStmtType::TiDbPlugins(plugins) => {
-            if let Some(name) = plugins.first() {
-                return Err(DriverError::unsupported(format!(
-                    "plugin '{name}' not found"
-                )));
-            }
-        }
-        // Go `executeFlushStatsDeltaOnCurrentInstance` dumps the domain's
-        // buffered deltas through the statistics handle: the session's node
-        // routes the statement to its statistics service.
-        tidb_ast::FlushStmtType::StatsDelta { .. } => {
-            return Err(DriverError::unsupported(
-                "statistics statements run on the session's node",
-            ));
-        }
-        tidb_ast::FlushStmtType::ClientErrorsSummary => {
-            let keyspace = if tidb_keyspace::is_multi_keyspace_mode() { keyspace } else { "" };
-            tidb_errno::infoschema::flush_stats_in(keyspace);
-        }
-        tidb_ast::FlushStmtType::Status
-        | tidb_ast::FlushStmtType::Privileges
-        | tidb_ast::FlushStmtType::Hosts
-        | tidb_ast::FlushStmtType::Logs(_) => {}
-    }
-    Ok(StmtOutput::Done(true))
-}
-
-/// Go `ShowDDLExec`'s six columns. The rows come from the session, which owns
-/// the node identity and the followed schema version.
-pub fn show_ddl_output(rows: &[Vec<Datum>]) -> StmtOutput {
-    let varchar = |size: i64| FieldType::new(FieldTypeCode::Varchar).with_flen(size);
-    StmtOutput::Rows {
-        columns: vec![
-            (
-                "SCHEMA_VER".to_owned(),
-                FieldType::new(FieldTypeCode::LongLong).with_flen(4),
-            ),
-            ("OWNER_ID".to_owned(), varchar(64)),
-            ("OWNER_ADDRESS".to_owned(), varchar(32)),
-            ("RUNNING_JOBS".to_owned(), varchar(256)),
-            ("SELF_ID".to_owned(), varchar(64)),
-            ("QUERY".to_owned(), varchar(256)),
-        ],
-        rows: rows.to_vec(),
-    }
-}
-
-/// Go `ShowImports`, which `buildShowSchema` has no case for: this tier
-/// answers the empty `Job_ID | State` listing.
-pub fn show_imports() -> StmtOutput {
-    StmtOutput::Rows {
-        columns: vec![
-            ("Job_ID".to_owned(), FieldType::new(FieldTypeCode::LongLong)),
-            ("State".to_owned(), FieldType::new(FieldTypeCode::Varchar)),
-        ],
-        rows: Vec::new(),
-    }
-}
 
 /// Go's ADMIN executors (`ShowDDLJobsExec`, `ShowDDLJobQueriesExec`,
 /// `ShowSlowExec`, `ChecksumTableExec`, `SplitTableRegionExec`,
@@ -149,6 +69,12 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// session's `OptimizerUseInvisibleIndexes` on ("Here we need check all
     /// indexes, includes invisible index").
     fn admin_check_count(&mut self, sql: &str, snapshot: u64) -> Result<i64, DriverError>;
+    /// Go `e.Ctx().Txn(true)`: the statement's transaction, which under
+    /// `autocommit = 0` opens the session's.
+    ///
+    /// # Errors
+    /// The activation's.
+    fn txn(&mut self) -> Result<std::sync::Arc<dyn tidb_kv::storage::TableStorage>, DriverError>;
     /// Go `SQLBindExec.reloadBindings`: `BindingHandle().
     /// LoadFromStorageToCache(true, false)`.
     fn reload_bindings(&mut self) -> Result<(), DriverError>;
@@ -221,10 +147,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             self.set_compile_failed();
         }
         let row = row?;
-        Ok(StmtOutput::Rows {
-            columns: crate::split_region::build_split_regions_schema(),
-            rows: vec![row],
-        })
+        Ok(self.plan_rows(tidb_planner::show_schema::build_split_regions_schema(), vec![row]))
     }
 
     /// go `ChecksumTableExec` (`pkg/executor/checksum.go`), built by
@@ -316,17 +239,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 ]
             })
             .collect();
-        let ulonglong = || unsigned_column(FieldTypeCode::LongLong);
-        Ok(StmtOutput::Rows {
-            columns: vec![
-                ("Db_name".to_owned(), FieldType::new(FieldTypeCode::Varchar)),
-                ("Table_name".to_owned(), FieldType::new(FieldTypeCode::Varchar)),
-                ("Checksum_crc64_xor".to_owned(), ulonglong()),
-                ("Total_kvs".to_owned(), ulonglong()),
-                ("Total_bytes".to_owned(), ulonglong()),
-            ],
-            rows,
-        })
+        Ok(self.plan_rows(tidb_planner::show_schema::build_checksum_table_schema(), rows))
     }
 
     /// Go `CancelJobs` / `PauseJobs` / `ResumeJobs` on a system session
@@ -354,7 +267,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         &mut self,
         control: &tidb_ast::AdminDdlJobControlStmt,
     ) -> Result<StmtOutput, DriverError> {
-        let varchar = || FieldType::new(FieldTypeCode::Varchar);
         let errs = self.command_ddl_jobs(control.kind, &control.job_ids)?;
         let rows = control
             .job_ids
@@ -369,13 +281,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 ]
             })
             .collect();
-        Ok(StmtOutput::Rows {
-            columns: vec![
-                ("JOB_ID".to_owned(), varchar()),
-                ("RESULT".to_owned(), varchar()),
-            ],
-            rows,
-        })
+        Ok(self.plan_rows(tidb_planner::show_schema::build_command_on_ddl_jobs_fields(), rows))
     }
 
     /// go `buildShowSlowSchema` (`pkg/planner/core/planbuilder.go:3340`)
@@ -386,7 +292,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     ) -> Result<StmtOutput, DriverError> {
         use tidb_datatype::{from_go_time, Time, TimeType};
         let records = tidb_domain::topn_slow_query::show_slow_query(&self.slow_query_keyspace(), &show.mode, show.count);
-        let varchar = || FieldType::new(FieldTypeCode::Varchar);
         let rows = records
             .into_iter()
             .map(|record| {
@@ -439,37 +344,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 ]
             })
             .collect();
-        Ok(StmtOutput::Rows {
-            columns: vec![
-                ("SQL".to_owned(), varchar()),
-                ("START".to_owned(), unsigned_column(FieldTypeCode::Timestamp)),
-                ("DURATION".to_owned(), unsigned_column(FieldTypeCode::Duration)),
-                ("DETAILS".to_owned(), varchar()),
-                ("SUCC".to_owned(), unsigned_column(FieldTypeCode::Tiny)),
-                ("CONN_ID".to_owned(), unsigned_column(FieldTypeCode::LongLong)),
-                ("TRANSACTION_TS".to_owned(), unsigned_column(FieldTypeCode::LongLong)),
-                ("USER".to_owned(), varchar()),
-                ("DB".to_owned(), varchar()),
-                ("TABLE_IDS".to_owned(), varchar()),
-                ("INDEX_IDS".to_owned(), varchar()),
-                ("INTERNAL".to_owned(), unsigned_column(FieldTypeCode::Tiny)),
-                ("DIGEST".to_owned(), varchar()),
-                ("SESSION_ALIAS".to_owned(), varchar()),
-                (
-                    "IA_REMOTE_READ_SEGMENT_COUNT".to_owned(),
-                    unsigned_column(FieldTypeCode::LongLong),
-                ),
-                (
-                    "IA_REMOTE_READ_SEGMENT_SIZE".to_owned(),
-                    unsigned_column(FieldTypeCode::LongLong),
-                ),
-                (
-                    "IA_REMOTE_READ_SEGMENT_WAIT_TIME".to_owned(),
-                    unsigned_column(FieldTypeCode::Double),
-                ),
-            ],
-            rows,
-        })
+        Ok(self.plan_rows(tidb_planner::show_schema::build_show_slow_schema(), rows))
     }
 
     /// Go `ShowDDLJobQueriesExec` / `ShowDDLJobQueriesWithRangeExec`: the
@@ -479,10 +354,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         &mut self,
         show: &tidb_ast::AdminShowDdlJobQueriesStmt,
     ) -> Result<StmtOutput, DriverError> {
-        /// Go `ddl.DefNumHistoryJobs`.
-        const DEF_NUM_HISTORY_JOBS: usize = 10;
         let history_limit = match show {
-            tidb_ast::AdminShowDdlJobQueriesStmt::JobIds(_) => DEF_NUM_HISTORY_JOBS,
+            tidb_ast::AdminShowDdlJobQueriesStmt::JobIds(_) => tidb_ddl::ddl_history::DEF_NUM_HISTORY_JOBS,
             tidb_ast::AdminShowDdlJobQueriesStmt::Limit { offset, count } => {
                 usize::try_from(offset.saturating_add(*count)).unwrap_or(usize::MAX)
             }
@@ -495,7 +368,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             .chain(history.iter().take(history_limit))
             .filter(|job| seen.insert(job.id))
             .collect::<Vec<_>>();
-        let varchar = || FieldType::new(FieldTypeCode::Varchar);
         let text = |value: &str| Datum::Bytes(value.as_bytes().to_vec());
         match show {
             tidb_ast::AdminShowDdlJobQueriesStmt::JobIds(ids) => {
@@ -512,10 +384,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                         })
                         .collect()
                 };
-                Ok(StmtOutput::Rows {
-                    columns: vec![("QUERY".to_owned(), varchar())],
-                    rows,
-                })
+                Ok(self.plan_rows(tidb_planner::show_schema::build_show_ddl_job_queries_fields(), rows))
             }
             tidb_ast::AdminShowDdlJobQueriesStmt::Limit { offset, count } => {
                 let offset = usize::try_from(*offset).unwrap_or(usize::MAX);
@@ -530,15 +399,27 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                         .map(|(_, job)| vec![text(&job.id.to_string()), text(&job.query.to_utf8_lossy_go())])
                         .collect()
                 };
-                Ok(StmtOutput::Rows {
-                    columns: vec![
-                        ("JOB_ID".to_owned(), varchar()),
-                        ("QUERY".to_owned(), varchar()),
-                    ],
-                    rows,
-                })
+                Ok(self.plan_rows(tidb_planner::show_schema::build_show_ddl_job_queries_with_range_fields(), rows))
             }
         }
+    }
+
+    /// Runs a planned SHOW whose rows `ctx` was supplied with.
+    ///
+    /// # Errors
+    /// The executor's.
+    fn run_physical_show(
+        &mut self,
+        physical: &mut tidb_planner_core_operator_physicalop::PhysicalPlan,
+        ctx: &crate::StmtContext,
+    ) -> Result<StmtOutput, DriverError> {
+        let ((columns, rows), names, current_db) = self.with_catalog_retrieving(ctx, |catalog| {
+            let record_set = crate::driver::open_show_plan(physical, catalog, ctx)?;
+            let (names, current_db) = (record_set.output_names().clone(), record_set.current_db().to_owned());
+            Ok((record_set.collect()?, names, current_db))
+        })?;
+        self.set_output_names(names, &current_db);
+        Ok(StmtOutput::Rows { columns, rows })
     }
 
     /// Go `ShowDDLJobsExec`: the newest `job_number` jobs of the DDL history
@@ -550,8 +431,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         &mut self,
         show: &tidb_ast::AdminShowDdlJobsStmt,
     ) -> Result<StmtOutput, DriverError> {
-        /// Go `ddl.DefNumHistoryJobs`.
-        const DEF_NUM_HISTORY_JOBS: usize = 10;
         // Go `buildAdmin`: `LogicalShowDDLJobs` under the WHERE's selection.
         let ctx = self.statement_context(false);
         let current_db = self.session_vars().current_db.clone();
@@ -569,7 +448,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             let job_number = if leaf.job_number > 0 {
                 usize::try_from(leaf.job_number).unwrap_or(usize::MAX)
             } else {
-                DEF_NUM_HISTORY_JOBS
+                tidb_ddl::ddl_history::DEF_NUM_HISTORY_JOBS
             };
             let plan_id = leaf.base.base.id();
             // Go `ShowDDLJobsExec.Next`: every running job, then at most
@@ -586,13 +465,10 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                     .flat_map(|job| crate::ddl_jobs::ddl_job_rows(job, true, catalog, &tz))
                     .collect::<Vec<_>>())
             })?;
-            ctx.show_retrieval().supply(plan_id, rows);
+            ctx.show_retrieval().supply(plan_id, std::sync::Arc::new(rows));
         }
         ctx.set_reading_rows();
-        let (columns, rows) = self.with_catalog_retrieving(&ctx, |catalog| {
-            crate::driver::open_show_plan(&mut physical, catalog, &ctx)?.collect()
-        })?;
-        Ok(StmtOutput::Rows { columns, rows })
+        self.run_physical_show(&mut physical, &ctx)
     }
 
     /// Go `CheckTableExec` / `CheckIndexRangeExec`.
@@ -655,7 +531,17 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         let table_info = self.compile_step(table_info)?;
         let lower = index_name.to_lowercase();
         let cols = table_info.cols();
-        let mut columns = Vec::new();
+        let mut names = Vec::new();
+        let mut schema = tidb_expr::schema::Schema::default();
+        let mut append = |column: &str, field_type: tidb_datatype::FieldType| {
+            names.push(tidb_datatype::FieldName::new(tidb_datatype::FieldNameMetadata {
+                database: tidb_datatype::IdentifierMetadata::new(database),
+                table: tidb_datatype::IdentifierMetadata::new(name),
+                column: tidb_datatype::IdentifierMetadata::new(column),
+                ..Default::default()
+            }));
+            schema.columns.push(tidb_expr::column::Column::new(0, field_type));
+        };
         let mut index_info = None;
         for idx_info in table_info.indices.iter_deref() {
             let idx_info = idx_info.read();
@@ -668,12 +554,9 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                     .ok()
                     .and_then(|offset| cols.get(offset))
                     .ok_or_else(|| DriverError::unsupported("an index column is not a public table column"))?;
-                columns.push((idx_col.name.original().to_owned(), col.read().field_type.clone()));
+                append(idx_col.name.original(), col.read().field_type.clone());
             }
-            columns.push((
-                "extra_handle".to_owned(),
-                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-            ));
+            append("extra_handle", tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
             index_info = Some(idx_info.clone());
         }
         let Some(index_info) = index_info else {
@@ -687,19 +570,9 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             .client()
             .ok_or_else(|| DriverError::unsupported("the store has no coprocessor client"))?;
         let start_ts = store.start_ts();
-        let schema = tidb_expr::schema::Schema::new(
-            columns
-                .iter()
-                .map(|(_, field_type)| {
-                    let mut column = tidb_expr::column::Column::default();
-                    column.ret_type = Some(tidb_datatype::SharedFieldType::new(field_type.clone()));
-                    column
-                })
-                .collect(),
-        );
         let (init_cap, max_chunk_size) = ctx.executor_chunk_sizes();
         // Go `newBaseExecutor`: the session's `AllocPool`.
-        let meta = tidb_executor_internal_exec::ExecutorMeta::new(schema, 0, init_cap, max_chunk_size)
+        let meta = tidb_executor_internal_exec::ExecutorMeta::new(schema.clone(), 0, init_cap, max_chunk_size)
             .with_alloc_pool(ctx.chunk_allocator());
         let field_types = meta.ret_field_types().to_vec();
         let mut exec = crate::check_index_range::CheckIndexRangeExec::new(
@@ -728,7 +601,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         };
         crate::Executor::close(&mut exec)?;
         drained?;
-        Ok(StmtOutput::Rows { columns, rows })
+        Ok(self.plan_rows((schema, names), rows))
     }
 
     /// What Go's admin index executors reach through `sctx`: the
@@ -761,14 +634,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         let mut exec = crate::admin_index_exec::RecoverIndexExec::build(admin, table, &index)
             .ok_or_else(|| secondary_index_not_found(&index, &table_name))?;
         let (added, scanned) = exec.next().map_err(DriverError::from)?;
-        let count = unsigned_column(FieldTypeCode::LongLong);
-        Ok(StmtOutput::Rows {
-            columns: vec![
-                ("ADDED_COUNT".to_owned(), count.clone()),
-                ("SCAN_COUNT".to_owned(), count),
-            ],
-            rows: vec![vec![Datum::Int(added), Datum::Int(scanned)]],
-        })
+        Ok(self.plan_rows(tidb_planner::show_schema::build_recover_index_fields(), vec![vec![Datum::Int(added), Datum::Int(scanned)]]))
     }
 
     /// Go `CleanupIndexExec`: `REMOVED_COUNT` for the entries of the named
@@ -801,13 +667,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         let mut exec = crate::admin_index_exec::CleanupIndexExec::build(admin, table, &index)
             .ok_or_else(|| secondary_index_not_found(&index, &table_name))?;
         let removed = exec.next().map_err(DriverError::from)?;
-        Ok(StmtOutput::Rows {
-            columns: vec![(
-                "REMOVED_COUNT".to_owned(),
-                unsigned_column(FieldTypeCode::LongLong),
-            )],
-            rows: vec![vec![Datum::UInt(removed)]],
-        })
+        Ok(self.plan_rows(tidb_planner::show_schema::build_cleanup_index_fields(), vec![vec![Datum::UInt(removed)]]))
     }
 
     /// Go `CheckTableExec.Next`'s consistency check over one table, or one
@@ -895,7 +755,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 name,
                 only_index,
             )?;
-            let srcs = crate::driver::physical_builder::build_check_table_lookups(
+            let srcs = crate::builder::build_check_table_lookups(
                 &plan.index_look_up_readers,
                 catalog,
                 ctx,
@@ -930,6 +790,36 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         Ok(checked)
     }
 
+    /// Go `SimpleExec.executeAdminSetBDRRole`: the role joins the session
+    /// transaction's writes.
+    fn execute_admin_set_bdr_role(&mut self, role: tidb_ast::BdrRole) -> Result<(), DriverError> {
+        let role = match role {
+            tidb_ast::BdrRole::Primary => "primary",
+            tidb_ast::BdrRole::Secondary => "secondary",
+        };
+        let txn = self.txn()?;
+        Mutator::new(StoreTransaction::new(&*txn)).set_bdr_role(role.as_bytes()).map_err(meta_error)
+    }
+
+    /// Go `SimpleExec.executeAdminUnsetBDRRole`.
+    fn execute_admin_unset_bdr_role(&mut self) -> Result<(), DriverError> {
+        let txn = self.txn()?;
+        Mutator::new(StoreTransaction::new(&*txn)).clear_bdr_role().map_err(meta_error)
+    }
+
+    /// Go `AdminShowBDRRoleExec.Next`: the role a new transaction reads.
+    fn admin_show_bdr_role_next(&mut self) -> Result<Vec<u8>, DriverError> {
+        let storage = self.txn_store().and_then(|txn| txn.kv_storage()).ok_or_else(|| DriverError::unsupported("this session has no TiKV storage"))?;
+        let mut role = Ok(Vec::new());
+        storage
+            .run_in_new_write_txn(tidb_kv::INTERNAL_TXN_ADMIN, tidb_kv::TxnWriteLevel::META_MUTATOR, &mut |_, txn| {
+                role = Mutator::new(StoreTransaction::new(txn)).bdr_role();
+                Ok(())
+            })
+            .map_err(DriverError::from)?;
+        role.map_err(meta_error)
+    }
+
     /// Go `ExplainExec` over the planned statement.
     fn explain_stmt(
         &mut self,
@@ -941,10 +831,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         stmt: tidb_ast::Stmt,
         sql: &str,
     ) -> Result<StmtOutput, DriverError>;
-    /// Go `meta.Mutator`'s BDR role, read and written in a new transaction.
-    fn bdr_role_store(&self) -> Result<std::sync::Arc<dyn BdrRoleStore>, DriverError>;
     /// Go `SimpleExec.executeAdminFlushPlanCache`.
-    fn flush_session_plan_cache(
+    fn execute_admin_flush_plan_cache(
         &mut self,
         scope: tidb_ast::AdminPlanCacheScope,
     ) -> Result<(), DriverError>;
@@ -1049,10 +937,12 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     ) -> Result<Option<StmtOutput>, DriverError>;
     /// Go `querywatch.AddExecutor.Next` / `ExecDropQueryWatch` over the
     /// domain's runaway manager.
-    fn query_watch_stmt(&mut self, stmt: &tidb_ast::AdminStmt) -> Result<StmtOutput, DriverError>;
+    fn add_query_watch(&mut self, stmt: &tidb_ast::AddQueryWatchStmt) -> Result<StmtOutput, DriverError>;
+    /// Go `SimpleExec.executeDropQueryWatch`.
+    fn execute_drop_query_watch(&mut self, stmt: &tidb_ast::DropQueryWatchStmt) -> Result<(), DriverError>;
 
     /// Go `SimpleExec.executeAlterRange` against the statement's infoschema.
-    fn alter_range_stmt(&mut self, stmt: &tidb_ast::AlterRangeStmt) -> Result<StmtOutput, DriverError>;
+    fn execute_alter_range(&mut self, stmt: &tidb_ast::AlterRangeStmt) -> Result<(), DriverError>;
     /// Go `calibrateresource.Executor.Next`.
     fn calibrate_resource_stmt(
         &mut self,
@@ -1094,16 +984,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                         error,
                     ));
                 })?;
-                let (schema, names) = tidb_planner::show_schema::build_show_traffic_jobs_schema();
-                let columns = schema
-                    .columns
-                    .iter()
-                    .zip(names)
-                    .filter_map(|(column, name)| {
-                        Some((name.names.column.original.to_string(), column.ret_type.as_deref()?.clone()))
-                    })
-                    .collect();
-                return Ok(StmtOutput::Rows { columns, rows });
+                return Ok(self.plan_rows(tidb_planner::show_schema::build_show_traffic_jobs_schema(), rows));
             }
         }
         Ok(StmtOutput::Affected(0))
@@ -1120,78 +1001,50 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     fn server_info_syncer(&self)
         -> Option<&std::sync::Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>>;
 
-    /// The `AdminStmt` dispatch for the whole admin/inspection surface: the `SHOW` family here, plus
-    /// `EXPLAIN`, `GRANT`/`REVOKE`/`SHOW GRANTS`, and `KILL` delegated to
-    /// their own modules.
-    /// Go `executorBuilder.build` over the ADMIN plans and the executors
-    /// `Next` runs: one arm per statement.
+    /// Go `executorBuilder.buildBRIE` and the `Next` of what it builds.
+    fn brie_stmt(&mut self, stmt: &tidb_ast::BrieStmt) -> Result<Option<StmtOutput>, DriverError> {
+        crate::brie::require_brie_privilege(self, stmt.kind)?;
+        let stmt = &crate::brie::keyspace::tenant_statement(stmt, &self.slow_query_keyspace())?;
+        let queue = crate::brie::keyspace::StatementBrie::current()?.queue;
+        match stmt.kind {
+            tidb_ast::BrieKind::ShowBackupMetadata => {
+                {
+                    let rows = crate::brie::show_meta_next(stmt, &self.session_time_zone())?;
+                    Ok(Some(self.plan_rows(tidb_planner::show_schema::build_brie_schema(stmt.kind), rows)))
+                }
+            }
+            tidb_ast::BrieKind::ShowQuery => {
+                let rows = crate::brie::show_query_next(&queue, stmt.job_id as u64);
+                Ok(Some(self.plan_rows(tidb_planner::show_schema::build_brie_schema(stmt.kind), rows)))
+            }
+            tidb_ast::BrieKind::CancelJob => Ok(Some(crate::brie::cancel_job_next(
+                &queue, stmt.job_id as u64, self,
+            ))),
+            tidb_ast::BrieKind::Backup | tidb_ast::BrieKind::Restore => {
+                let exec = crate::brie::build_brie(stmt, &self.session_time_zone())?;
+                let conn_id = self.session_vars().connection_id.unwrap_or(0);
+                {
+                    let rows = crate::brie::brie_next(&tidb_gocontext::Context::background(), exec, conn_id, self.brie_sql_killer())?;
+                    Ok(Some(self.plan_rows(tidb_planner::show_schema::build_brie_schema(stmt.kind), rows)))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Go's `Next` of the executors `executorBuilder.build` makes of the ADMIN
+    /// family's own plans (those of its `Simple` plans are
+    /// [`crate::simple::exec::SimpleExec::simple_next`]'s).
     fn admin_next(
         &mut self,
         admin: &tidb_ast::AdminStmt,
     ) -> Result<Option<StmtOutput>, DriverError> {
         match admin {
-            // `EXPLAIN <select>`: plan the statement and report the plan,
-            // running nothing. Go's EXPLAIN plans without executing (an
-            // `EXPLAIN INSERT` inserts no row, captured), and so does
-            // this: `crate::explain_select_stmt` re-runs the
-            // driver's own read-path decisions without touching storage.
-            //
-            // See `crate::explain`'s module doc for every place
-            // this tier's plan text diverges from Go's and why.
-            tidb_ast::AdminStmt::Brie(stmt) => {
-                crate::brie::require_brie_privilege(self, stmt.kind)?;
-                let stmt = &crate::brie::keyspace::tenant_statement(stmt, &self.slow_query_keyspace())?;
-                let queue = crate::brie::keyspace::StatementBrie::current()?.queue;
-                match stmt.kind {
-                    tidb_ast::BrieKind::ShowBackupMetadata => {
-                        crate::brie::show_meta_next(stmt, &self.session_time_zone()).map(Some)
-                    }
-                    tidb_ast::BrieKind::ShowQuery => Ok(Some(crate::brie::show_query_next(
-                        &queue, stmt.job_id as u64,
-                    ))),
-                    tidb_ast::BrieKind::CancelJob => Ok(Some(crate::brie::cancel_job_next(
-                        &queue, stmt.job_id as u64, self,
-                    ))),
-                    tidb_ast::BrieKind::Backup | tidb_ast::BrieKind::Restore => {
-                        let exec = crate::brie::build_brie(stmt, &self.session_time_zone())?;
-                        let conn_id = self.session_vars().connection_id.unwrap_or(0);
-                        crate::brie::brie_next(&tidb_gocontext::Context::background(), exec, conn_id, self.brie_sql_killer()).map(Some)
-                    }
-                    _ => Ok(None),
-                }
-            }
             tidb_ast::AdminStmt::Explain(explain) => self.explain_stmt(explain),
-            // Go `executeAdminSetBDRRole` / `executeAdminUnsetBDRRole` write
-            // the meta key `BDRRole`; `AdminShowBDRRoleExec` reads it.
-            tidb_ast::AdminStmt::SetBdrRole(_)
-            | tidb_ast::AdminStmt::UnsetBdrRole
-            | tidb_ast::AdminStmt::ShowBdrRole => {
-                let role = match admin {
-                    tidb_ast::AdminStmt::SetBdrRole(tidb_ast::BdrRole::Primary) => "primary",
-                    tidb_ast::AdminStmt::SetBdrRole(tidb_ast::BdrRole::Secondary) => "secondary",
-                    tidb_ast::AdminStmt::UnsetBdrRole => "",
-                    _ => {
-                        let role = self
-                            .bdr_role_store()?
-                            .get()
-                            .map_err(DriverError::unsupported)?;
-                        let mut field_type =
-                            tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::String);
-                        field_type.set_flen(1);
-                        return Ok(Some(StmtOutput::Rows {
-                            columns: vec![("BDR_ROLE".to_owned(), field_type)],
-                            rows: vec![vec![Datum::Bytes(role.into_bytes())]],
-                        }));
-                    }
-                };
-                self.bdr_role_store()?
-                    .set(role)
-                    .map_err(DriverError::unsupported)?;
-                Ok(Some(StmtOutput::Done(true)))
-            }
-            tidb_ast::AdminStmt::FlushPlanCache(scope) => {
-                self.flush_session_plan_cache(*scope)?;
-                Ok(Some(StmtOutput::Done(true)))
+            tidb_ast::AdminStmt::ShowBdrRole => {
+                let role = self.admin_show_bdr_role_next()?;
+                let rows = vec![vec![Datum::Bytes(role)]];
+                Ok(Some(self.plan_rows(tidb_planner::show_schema::build_admin_show_bdr_role_fields(), rows)))
             }
             // SQL bindings. See `crate::binding_arm`, and `crate::binding`
             // for the normalization and hint-transfer they are built on.
@@ -1220,10 +1073,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 take_snapshot()?;
                 Ok(Some(StmtOutput::Done(true)))
             }
-            // `ADMIN RELOAD <blacklist>`: Go's `ReloadExprPushdownBlacklist`
-            // and `ReloadOptRuleBlacklist` executors, each of which reads its
-            // `mysql.*` table and publishes what the optimizer consults. Both
-            // answer no rows, as every ADMIN maintenance statement does.
             tidb_ast::AdminStmt::Reload(tidb_ast::AdminReloadKind::ExprPushdownBlacklist) => {
                 self.reload_expr_pushdown_blacklist()?;
                 Ok(Some(StmtOutput::Done(true)))
@@ -1232,18 +1081,9 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 self.reload_opt_rule_blacklist()?;
                 Ok(Some(StmtOutput::Done(true)))
             }
-            // go `SimpleExec.executeReloadBindings` (`pkg/executor/simple.go`):
-            // the reload re-syncs the binding cache from storage and answers
-            // no rows, like every maintenance statement.
             tidb_ast::AdminStmt::Reload(tidb_ast::AdminReloadKind::Bindings) => {
                 self.reload_bindings()?;
                 Ok(Some(StmtOutput::Done(true)))
-            }
-            // Go `executeAdminReloadStatistics`.
-            tidb_ast::AdminStmt::Reload(tidb_ast::AdminReloadKind::Statistics) => {
-                Err(DriverError::Mysql(crate::MysqlError::unknown(
-                    "Extended statistics feature has been removed",
-                )))
             }
             // Go `plugin.ChangeDisableFlagAndFlush`: no plugin is loaded
             // here, so the first named plugin is unknown.
@@ -1253,12 +1093,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 )))),
                 None => Ok(Some(StmtOutput::Done(true))),
             },
-            // go `SimpleExec.executeAdminBindingControl` (`pkg/executor/simple.go`):
-            // `ADMIN FLUSH BINDINGS` publishes the cache and answers OK;
-            // `CAPTURE`/`EVOLVE` refuse with the two messages Go's own
-            // feature gates produce (`Auto Capture is not supported` when
-            // `tidb_capture_plan_baselines` is off, and the baseline-evolution
-            // GA refusal).
             tidb_ast::AdminStmt::BindingControl(kind) => match kind {
                 tidb_ast::AdminBindingControlKind::Flush => Ok(Some(StmtOutput::Done(true))),
                 tidb_ast::AdminBindingControlKind::Capture => {
@@ -1268,113 +1102,41 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                     "Cannot enable baseline evolution feature, it is not generally available now",
                 )),
             },
-            // go `execCommandOnDDLJobs` (`pkg/executor/admin.go`): one
-            // `(JOB_ID, RESULT)` row per requested id, not an error.
             tidb_ast::AdminStmt::DdlJobControl(control) => {
                 Ok(Some(self.ddl_job_control_stmt(control)?))
             }
             tidb_ast::AdminStmt::SplitRegion(split) => Ok(Some(self.split_region_stmt(split)?)),
-            // go `ChecksumTableExec` (`pkg/executor/checksum.go`).
             tidb_ast::AdminStmt::AdminChecksum(checksum) => {
                 Ok(Some(self.admin_checksum_stmt(&checksum.tables)?))
             }
-            // go `adminShowSlowExec` over the domain's slow-query memory.
             tidb_ast::AdminStmt::ShowSlow(show) => Ok(Some(self.admin_show_slow_stmt(show)?)),
-            // go `fetchShowDDLJobs` over the finished-job history.
             tidb_ast::AdminStmt::ShowDdlJobs(show) => {
                 Ok(Some(self.admin_show_ddl_jobs_stmt(show)?))
             }
-            // go `ShowDDLJobQueriesExec` / `...WithRangeExec`.
             tidb_ast::AdminStmt::ShowDdlJobQueries(show) => {
                 Ok(Some(self.admin_show_ddl_job_queries_stmt(show)?))
             }
-            // go `SimpleExec.executeExplainFor` (`pkg/executor/simple.go`).
             tidb_ast::AdminStmt::ExplainFor(explain_for) => {
                 let explained = self.explain_for_stmt(explain_for);
                 self.compile_step(explained)
             }
-            // Go `TraceExec`: runs the statement, then reports the spans.
             tidb_ast::AdminStmt::Trace(trace) => self.trace_stmt(trace),
-            // Go `PlanReplayerExec`.
             tidb_ast::AdminStmt::PlanReplayer(replayer) => self.plan_replayer_stmt(replayer),
-            // Go `querywatch.AddExecutor` and `SimpleExec.executeDropQueryWatch`.
-            tidb_ast::AdminStmt::AddQueryWatch(_) | tidb_ast::AdminStmt::DropQueryWatch(_) => {
-                self.query_watch_stmt(admin).map(Some)
-            }
-            // Go `calibrateresource.Executor`.
-            tidb_ast::AdminStmt::CalibrateResource(calibrate) => {
-                self.calibrate_resource_stmt(calibrate).map(Some)
-            }
-            // Go `executorBuilder.buildTraffic`.
             tidb_ast::AdminStmt::Traffic(traffic) => self.traffic_stmt(traffic).map(Some),
-            // Go `RecommendIndexExec` (`executor/recommend_index.go`).
             tidb_ast::AdminStmt::RecommendIndex(recommend) => {
                 self.recommend_index_stmt(recommend).map(Some)
             }
-            tidb_ast::AdminStmt::Grant(grant) => {
-                self.grant_stmt(grant)?;
-                // Go `GrantExec.Next`: `NotifyUpdatePrivilege(userSpecToUserList(e.Users))`.
-                self.notify_update_privilege(grant.users.iter().map(|spec| spec.user.user.clone()).collect())?;
-                Ok(Some(StmtOutput::Affected(0)))
-            }
-            tidb_ast::AdminStmt::Revoke(revoke) => {
-                self.revoke_stmt(revoke)?;
-                // Go `RevokeExec.Next`.
-                self.notify_update_privilege(revoke.users.iter().map(|spec| spec.user.user.clone()).collect())?;
-                Ok(Some(StmtOutput::Affected(0)))
-            }
-            tidb_ast::AdminStmt::GrantRole(grant) => {
-                self.grant_role_stmt(grant)?;
-                // Go `executeGrantRole`.
-                self.notify_update_privilege(grant.users.iter().map(|user| user.user.clone()).collect())?;
-                Ok(Some(StmtOutput::Affected(0)))
-            }
-            tidb_ast::AdminStmt::RevokeRole(revoke) => {
-                self.revoke_role_stmt(revoke)?;
-                // Go `executeRevokeRole`.
-                self.notify_update_privilege(revoke.users.iter().map(|user| user.user.clone()).collect())?;
-                Ok(Some(StmtOutput::Affected(0)))
-            }
-            // Go `SimpleExec.executeFlush`.
-            tidb_ast::AdminStmt::Flush(flush) => {
-                // Go `Preprocess` resolves the statement's table names.
-                if let tidb_ast::FlushStmtType::Tables { tables, .. } = &flush.target {
-                    for path in tables {
-                        let (database, name) = self.split_table_path(path)?;
-                        self.with_catalog_mut(|catalog| {
-                            catalog.table_by_name(&tidb_hack::go_to_lower(&database), &name)?;
-                            Ok(())
-                        })?;
-                    }
-                }
-                if matches!(flush.target, tidb_ast::FlushStmtType::Status) {
-                    self.session_vars_mut().keys_examined = 0;
-                }
-                if matches!(flush.target, tidb_ast::FlushStmtType::Privileges) {
-                    self.flush_privileges()?;
-                }
-                return flush_stmt(flush, &self.slow_query_keyspace()).map(Some);
-            }
             tidb_ast::AdminStmt::ShowDdl => {
-                return Ok(Some(show_ddl_output(&self.show_ddl_rows()?)));
+                let rows = self.show_ddl_rows()?;
+                return Ok(Some(self.plan_rows(tidb_planner::show_schema::build_show_ddl_fields(), rows)));
             }
             // Go `Compile` + `runStmt` over `buildShow`'s plan.
             tidb_ast::AdminStmt::Show(show) if crate::show::is_planned_show(show.tp) => {
                 self.run_planned_show(show).map(Some)
             }
-            // Go has no `ShowImports` fetcher or schema (`buildShowSchema`
-            // names no columns for it); this tier answers the empty
-            // `Job_ID | State` listing.
-            tidb_ast::AdminStmt::Show(show) if show.tp == tidb_ast::ShowStmtType::Imports => {
-                Ok(Some(show_imports()))
-            }
-            // Go `SimpleExec.executeKillStmt`.
-            tidb_ast::AdminStmt::Kill(kill) => self.kill_stmt(kill),
-            // Go `CheckTableExec` / `CheckIndexRangeExec`.
             tidb_ast::AdminStmt::AdminCheck(check) => {
                 self.admin_check_stmt(check.as_ref()).map(Some)
             }
-            // Go `RecoverIndexExec` / `CleanupIndexExec`.
             tidb_ast::AdminStmt::AdminRecoverIndex(recover) => {
                 self.admin_recover_index_stmt(recover.as_ref()).map(Some)
             }
@@ -1384,46 +1146,13 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             tidb_ast::AdminStmt::Show(show) if crate::show::answers_no_columns(show.tp) => {
                 Ok(Some(StmtOutput::Affected(0)))
             }
-            // Go `SimpleExec.executeShutdown` + `asyncDelayShutdown`
-            // (pkg/executor/simple.go:3584-3611): the statement answers
-            // success immediately, and a 1-second-delayed task SIGTERMs this
-            // very process, whose installed handler performs the graceful
-            // stop. `RESTART`/`HELP` keep their unsupported report.
-            tidb_ast::AdminStmt::AlterRange(range) => self.alter_range_stmt(range).map(Some),
-            // Go `CancelDistributionJobExec`.
-            tidb_ast::AdminStmt::CancelDistributionJob(job_id) => {
-                crate::distribute::cancel_distribution_job(*job_id as u64).map(|()| Some(StmtOutput::Affected(0)))
-            }
-            // Go `SimpleExec.Next`: `case *ast.BinlogStmt: // We just
-            // ignore it.`
-            tidb_ast::AdminStmt::Binlog(_) => Ok(Some(StmtOutput::Affected(0))),
-            // Go `PlanBuilder.Build` has no case for these, so its default
-            // names the AST node (`Unsupported type %T`, 8108).
-            tidb_ast::AdminStmt::CreateStatistics(_) => {
-                self.compile_step(Err(unsupported_type("*ast.CreateStatisticsStmt")))
-            }
-            tidb_ast::AdminStmt::DropStatistics(_) => {
-                self.compile_step(Err(unsupported_type("*ast.DropStatisticsStmt")))
-            }
-            tidb_ast::AdminStmt::GrantProxy(_) => self.compile_step(Err(unsupported_type("*ast.GrantProxyStmt"))),
-            tidb_ast::AdminStmt::ServerControl(control) => match &**control {
-                tidb_ast::ServerControlStmt::Shutdown => {
-                    execute_shutdown(self.session_vars().connection_id.unwrap_or(0));
-                    Ok(Some(StmtOutput::Affected(0)))
-                }
-                // Go's executor builder names the AST node of the statements
-                // it has no executor for (`Unsupported type *ast.HelpStmt`,
-                // 8108).
-                tidb_ast::ServerControlStmt::Restart => self.compile_step(Err(unsupported_type("*ast.RestartStmt"))),
-                tidb_ast::ServerControlStmt::Help(_) => self.compile_step(Err(unsupported_type("*ast.HelpStmt"))),
-            },
             _ => Ok(None),
         }
     }
 
     /// Go `KillStmt` (`executor/simple.go`'s `executeKillStmt`): kills a local
     /// connection or query, or forwards the kill to the server owning the id.
-    fn kill_stmt(&mut self, kill: &tidb_ast::KillStmt) -> Result<Option<StmtOutput>, DriverError> {
+    fn execute_kill_stmt(&mut self, kill: &tidb_ast::KillStmt) -> Result<Option<StmtOutput>, DriverError> {
         const INVALID_OPERATION: &str = "Invalid operation. Please use 'KILL TIDB [CONNECTION | QUERY] [connectionID | CONNECTION_ID()]' instead";
         let registry = self.process_registry();
         let target = match &kill.target {
@@ -1567,12 +1296,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             }
         }
         let format = explain_for.format.to_lowercase();
-        let text = |name: &str| {
-            (
-                name.to_owned(),
-                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString),
-            )
-        };
         // Go `buildExplainFor`: no plan at all is the statement's own
         // empty result; any other plan needs one of the three formats.
         if matches!(plan, tidb_sessmgr::ProcessPlan::None) {
@@ -1594,15 +1317,12 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                             "EXPLAIN FOR CONNECTION in this format for a statement that reads a masked column".into(),
                         ]))
                     })?;
-                let (columns, _) =
-                    crate::explain::explain_ddl_plan(&self.statement_context(false), crate::ExplainFormat::Row, false)?;
-                return Ok(Some(StmtOutput::Rows {
-                    columns,
-                    rows: rows
-                        .iter()
-                        .map(|row| row.iter().map(|value| tidb_datatype::Datum::Bytes(value.as_bytes().to_vec())).collect())
-                        .collect(),
-                }));
+                let rows = rows
+                    .iter()
+                    .map(|row| row.iter().map(|value| tidb_datatype::Datum::Bytes(value.as_bytes().to_vec())).collect())
+                    .collect();
+                let schema = crate::explain::explain_schema(crate::ExplainFormat::Row, false)?;
+                return Ok(Some(self.plan_rows(schema, rows)));
             }
         }
         let explain_format = match format.as_str() {
@@ -1627,48 +1347,17 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             // An `Explain` plan renders nothing, under the analyze
             // header of the format.
             _ => {
-                let names: &[&str] = if explain_format == crate::ExplainFormat::Verbose {
-                    &[
-                        "id",
-                        "estRows",
-                        "estCost",
-                        "actRows",
-                        "task",
-                        "access object",
-                        "execution info",
-                        "operator info",
-                        "memory",
-                        "disk",
-                    ]
-                } else {
-                    &[
-                        "id",
-                        "estRows",
-                        "actRows",
-                        "task",
-                        "access object",
-                        "execution info",
-                        "operator info",
-                        "memory",
-                        "disk",
-                    ]
-                };
-                return Ok(Some(StmtOutput::Rows {
-                    columns: names.iter().map(|name| text(name)).collect(),
-                    rows: Vec::new(),
-                }));
+                let schema = crate::explain::explain_schema(explain_format, true)?;
+                return Ok(Some(self.plan_rows(schema, Vec::new())));
             }
         };
         // Go `shouldDecodeBriefBinaryPlan`: a target without a collector, or
         // an `Execute` plan, whose parameters belong to its own execution,
         // renders from the brief binary plan its process info recorded.
         if !brief_binary_plan.is_empty() && (runtime_stats_coll.is_none() || in_execute) {
-            return crate::explain_connection_brief_plan(
-                &brief_binary_plan.get(),
-                explain_format,
-                runtime_stats_coll.is_some(),
-            )
-            .map(|(columns, rows)| Some(StmtOutput::Rows { columns, rows }));
+            let rows = crate::explain_connection_brief_plan(&brief_binary_plan.get(), explain_format)?;
+            let schema = crate::explain::explain_schema(explain_format, runtime_stats_coll.is_some())?;
+            return Ok(Some(self.plan_rows(schema, rows)));
         }
         // Go `buildExplainFor`: the target's `RuntimeStatsColl`, or none.
         let ctx = self.statement_context(false).with_executor_runtime_stats_source(
@@ -1681,7 +1370,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 .and_then(|memory| memory.get::<tidb_variable::mem_quota::StatementMemoryParts>())
                 .map(crate::StatementMemory::from_parts),
         );
-        let (columns, rows) = self.with_catalog_mut(|catalog| {
+        let schema = crate::explain::explain_schema(explain_format, ctx.executor_runtime_stats_source().is_some())?;
+        let rows = self.with_catalog_mut(|catalog| {
             crate::explain_connection_plan(
                 &plan
                     .get::<tidb_planner_core_operator_physicalop::PhysicalPlan>()
@@ -1691,7 +1381,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 explain_format,
             )
         })?;
-        Ok(Some(StmtOutput::Rows { columns, rows }))
+        Ok(Some(self.plan_rows(schema, rows)))
     }
 
     /// Go `TraceExec`: runs the statement, then reports the spans.
@@ -1699,13 +1389,12 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         &mut self,
         trace: &tidb_ast::TraceStmt,
     ) -> Result<Option<StmtOutput>, DriverError> {
-        crate::trace::check(trace, self.preprocess_context())?;
+        let schema = crate::trace::check(trace, self.preprocess_context())?;
         self.stmt_ctx_shared().set_reading_rows();
         crate::trace::refuse_trace_plan(trace)
             .map_err(|message| DriverError::Mysql(crate::MysqlError::unknown(message)))?;
-        let (columns, rows) = crate::trace::trace_exec_next(&mut TraceSession(self), trace)
-            .map_err(|message| DriverError::Mysql(crate::MysqlError::unknown(message)))?;
-        Ok(Some(StmtOutput::Rows { columns, rows }))
+        let rows = crate::trace::trace_exec_next(&mut TraceSession(self), trace);
+        Ok(Some(self.plan_rows(schema, rows)))
     }
 
     /// Go `LoadExprPushdownBlacklist`, and the `ADMIN RELOAD
@@ -1893,10 +1582,8 @@ pub(crate) fn admin_index_table_mut<'a>(
     }
 }
 
-/// Go `buildColumnWithName`'s type: every column that is not a string is
-/// unsigned.
-fn unsigned_column(code: tidb_datatype::FieldTypeCode) -> tidb_datatype::FieldType {
-    tidb_datatype::FieldType::new(code).with_flags(tidb_datatype::FieldTypeFlags::UNSIGNED)
+fn meta_error(error: tidb_meta::MetaError) -> DriverError {
+    DriverError::unsupported(error.to_string())
 }
 
 /// Go `executorBuilder.buildRecoverIndex`/`buildCleanupIndex`'s
@@ -1970,14 +1657,6 @@ impl<E: AdminExec + ?Sized> crate::check_table_index::CheckTableSession for Admi
                 .map_err(admin_check_error)
         })
     }
-}
-
-/// Go `PlanBuilder.Build`'s default: `ErrUnsupportedType.GenWithStack(
-/// "Unsupported type %T", node)` for the Go type `go_type`.
-fn unsupported_type(go_type: &str) -> DriverError {
-    DriverError::from(
-        (&tidb_plannererrors::ERR_UNSUPPORTED_TYPE).gen_with_stack(format!("Unsupported type {go_type}")),
-    )
 }
 
 /// Where ALTER RANGE journals the range bundle it writes: the keyspace's
@@ -2071,7 +1750,7 @@ pub fn kill_by_sql_stmt(
 
 /// Go `SimpleExec.executeShutdown`: the statement answers at once, and
 /// [`async_delay_shutdown`] stops this process after a second.
-fn execute_shutdown(connection_id: u64) {
+pub(crate) fn execute_shutdown(connection_id: u64) {
     tidb_logutil::bg_logger().info(
         "execute shutdown statement",
         &[tidb_log::Field::new("conn", tidb_log::Value::U64(connection_id))],

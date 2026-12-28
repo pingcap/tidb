@@ -126,9 +126,9 @@ impl<'s> ClusterServerSession<'s> {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone();
-                        write.render(commit_details.as_ref())
-                    })
-                    .map(|(columns, rows)| StmtOutput::Rows { columns, rows });
+                        let rows = write.render(commit_details.as_ref())?;
+                        Ok(tidb_executor::sessionctx::SessionContext::plan_rows(&mut *self.session, write.schema()?, rows))
+                    });
                 self.session.drain_eval_warnings(write.statement_context());
                 self.session
                     .finish_statement_execution(rendered)
@@ -144,7 +144,7 @@ impl<'s> ClusterServerSession<'s> {
                 let field_types: Vec<_> = columns.iter().map(|(_, field_type)| field_type.clone()).collect();
                 let chunk = self.session.result_write_chunk_for(&field_types);
                 MaterializedResultSetSource::new(
-                    crate::domain::pipeline_session::select_fields(&columns),
+                    crate::domain::pipeline_session::result_set_fields(&columns, self.session.last_result_output_names()),
                     rows,
                 )
                 .with_write_chunk(chunk)

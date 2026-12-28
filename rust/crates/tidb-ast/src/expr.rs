@@ -1183,6 +1183,17 @@ impl Expr {
             if ["nextval", "lastval", "setval"].iter().any(|function| name.eq_ignore_ascii_case(function)))
     }
 
+    /// The sequence that a call of `NEXTVAL`, `LASTVAL` or `SETVAL` names.
+    pub fn sequence_name(&self) -> Option<&crate::NamePath> {
+        match self {
+            Expr::Func { args, .. } | Expr::GenericFuncCall { args, .. } if self.is_sequence_function() => match args.first() {
+                Some(Expr::TableName(path)) => Some(path),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The parts of `x [NOT] IN (SELECT ...)`. `x IN ((SELECT ...))` is one
     /// too: Go's parser leaves it a one-element list, which the rewriter's
     /// `PatternInExpr` arm reads as the subquery, however many parentheses

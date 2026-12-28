@@ -52,6 +52,9 @@ impl<'s> ClusterServerSession<'s> {
                 unreachable!("a BATCH statement answers with a result set")
             }
         };
+        // Go's BATCH result names its columns alone; the names recorded last
+        // are those of the shard query.
+        self.session.last_result_output_names = Default::default();
         Ok(self.materialized_result(&columns, rows))
     }
 }

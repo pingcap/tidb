@@ -19,6 +19,9 @@
 //! singleton, and kernel-type selector are represented by explicit facts so
 //! this leaf does not reach into session or process state.
 
+use crate::tidb_vars::{OFF, ON};
+use crate::tidb_vars::OOM_ACTION_LOG;
+
 /// Source names whose initial values have environment-sensitive overrides.
 pub const ENABLE_ASYNC_COMMIT: &str = "tidb_enable_async_commit";
 /// System variable controlling one-phase commit.
@@ -53,12 +56,6 @@ pub struct GlobalSysvarEnvironment {
     pub next_gen: bool,
 }
 
-/// TiDB's source constants used by the override table.
-pub const ON: &str = "ON";
-/// Canonical disabled value.
-pub const OFF: &str = "OFF";
-/// Canonical out-of-memory logging action.
-pub const OOM_ACTION_LOG: &str = "LOG";
 /// Canonical row-format v2 value.
 pub const ROW_FORMAT_V2: &str = "2";
 /// Canonical fast assertion value.

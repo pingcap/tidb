@@ -205,7 +205,7 @@ fn test_purge_materialized_view_log_disallow_explicit_transaction() {
 
 /// Go `sessionctx.LastExecuteDDL` after a statement: set by a DDL node
 /// (`session.go`), which the server's query metrics skip; this node's server
-/// keys that skip on `Stmt::Ddl` (`mysql_connection.rs`).
+/// keys that skip on `Stmt::Ddl` (`conn.rs`).
 fn last_execute_ddl(tk: &Session, sql: &str) -> bool {
     matches!(tk.parse(sql).unwrap(), tidb_ast::Stmt::Ddl(_))
 }
@@ -268,7 +268,7 @@ fn read_affected_rows_metric_value(label: &str) -> f64 {
 /// second after the DDL statement returned; a test that reads the counter
 /// around a statement of its own starts from a notifier with nothing left to
 /// delete.
-pub(super) fn wait_ddl_notifier_drained(tk: &mut Session) {
+pub(in super::super) fn wait_ddl_notifier_drained(tk: &mut Session) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     while single_value(tk, "select count(*) from mysql.tidb_ddl_notifier") != "0" {
         assert!(std::time::Instant::now() < deadline, "the DDL notifier kept undelivered events");

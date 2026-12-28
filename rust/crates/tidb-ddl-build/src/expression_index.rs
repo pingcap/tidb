@@ -166,32 +166,24 @@
 //! the whole `funcs` registry to tell from a builtin merely off the GA list.
 
 use tidb_ast::{Expr, IndexPart};
-use tidb_datatype::FieldType;
+use std::borrow::Cow;
 
+use tidb_ast::CiString;
+use tidb_datatype::{FieldTypeCode, FieldTypeFlags};
+use tidb_model::column::{ColumnInfo, GoStringSet, CURR_LATEST_COLUMN_INFO_VERSION};
+use tidb_model::schema_state::SchemaState;
+use tidb_model::table_info::TableInfo;
+
+use tidb_mysql::consts::MaxColumnNameLength;
 use tidb_terror::MysqlError;
 
 use crate::generated_column::is_disallowed_generated_function;
 use tidb_table::generated_column::TableColumnResolver;
-use tidb_table::generated_column::{GeneratedColumn, GeneratedColumnDefinition};
-use tidb_hack::GoCaseCompare;
-use tidb_hack::GoToLower;
 use tidb_expr::EvalErrorSql;
 
 /// Go `pkg/ddl/executor.go`'s `expressionIndexPrefix`.
 const HIDDEN_COLUMN_PREFIX: &str = "_V$";
 
-/// Go `mysql.MaxColumnNameLength`.
-const MAX_COLUMN_NAME_LENGTH: usize = 64;
-
-/// The hidden column an expression key part is rewritten into.
-pub struct HiddenIndexColumn {
-    /// The generated name, `_V$_<index name>_<part index>`.
-    pub name: String,
-    /// The column's type, which is the expression's own result type.
-    pub field_type: FieldType,
-    /// The virtual generation that computes the indexed value.
-    pub generated: GeneratedColumn,
-}
 
 /// The functions Go allows a FUNCTION CALL in an expression index to be:
 /// `variable.GAFunction4ExpressionIndex`
@@ -612,179 +604,169 @@ pub fn check_illegal_fn_4_generated(
     scan.verdict(name)
 }
 
-/// Go `BuildHiddenColumnInfo`: turns an index's EXPRESSION key parts into
-/// hidden virtual generated columns, one per part, leaving the ordinary
-/// column parts alone.
+/// Go `buildHiddenColumnInfoWithCheck`: every expression key part becomes a
+/// hidden VIRTUAL generated column `_V$_<index>_<position>`, which the part
+/// then names. Returns the new columns, with neither id nor offset.
 ///
-/// `names`/`types` are the table's columns in physical order, so a built
-/// expression indexes the same row the write and read paths pass around --
-/// the property [`crate::generated_column`] relies on.
+/// The string literals of an expression carry the session's
+/// `character_set_connection` (Go's parser types them with it), so the stored
+/// text writes it as their `_charset` introducer.
 ///
-/// Returns one entry per expression part, paired with that part's position in
-/// `parts` so the caller can put the hidden column's offset back in the right
-/// key slot.
+/// # Errors
 ///
-/// `connection_charset` is
-/// the DDL session's `character_set_connection`: Go's parser gave each plain
-/// string literal of the key part that charset, so the hidden column's
-/// stored expression writes it as the `_charset` introducer. `table` is the
-/// table of Go's `expression.WithTableInfo(CurrentDB, tblInfo)`: a key part's
-/// column qualified by another table is unknown.
-pub fn build_hidden_column_info(
-    table: &str,
-    index_name: &str,
-    parts: &[IndexPart],
-    names: &[String],
-    types: &[FieldType],
-    zone: &tidb_datatype::SessionTimeZone,
-    like_default_escape: u8,
-    connection_charset: &str,
-    default_week_format: i64,
-) -> Result<Vec<(usize, HiddenIndexColumn)>, MysqlError> {
-    let mut built = Vec::new();
-    for (position, part) in parts.iter().enumerate() {
+/// 1059 for a name too long, 1060 for one taken, 1054 for an unknown column,
+/// 3754, 3762, and what `checkIllegalFn4Generated` refuses.
+pub fn build_hidden_column_info_with_check(
+    ctx: &tidb_metabuild::Context,
+    index_part_specifications: &mut Cow<'_, [IndexPart]>,
+    index_name: &CiString,
+    tbl_info: &TableInfo,
+) -> Result<Vec<ColumnInfo>, MysqlError> {
+    let has_expr = |parts: &[IndexPart]| parts.iter().any(|part| matches!(part, IndexPart::Expr { .. }));
+    if !has_expr(index_part_specifications) {
+        return Ok(Vec::new());
+    }
+    precheck_build_hidden_column_info(index_part_specifications, index_name)?;
+    build_hidden_column_info(ctx, index_part_specifications.to_mut(), index_name, tbl_info)
+}
+
+/// Go `precheckBuildHiddenColumnInfo`.
+fn precheck_build_hidden_column_info(
+    index_part_specifications: &[IndexPart],
+    index_name: &CiString,
+) -> Result<(), MysqlError> {
+    for (i, part) in index_part_specifications.iter().enumerate() {
         let IndexPart::Expr { expr, .. } = part else {
             continue;
         };
-        // Go `BuildHiddenColumnInfo` (3189a0ef128): the session's WEEK mode
-        // is captured in the hidden column.
-        let expr = &*crate::generated_column::normalize_generated_column_week_mode(default_week_format, expr);
-        let name = format!("{HIDDEN_COLUMN_PREFIX}_{index_name}_{position}");
-        // Go `precheckBuildHiddenColumnInfo`: the generated name is subject
-        // to the ordinary identifier length limit, reported against the
-        // hidden column rather than the index.
-        if name.chars().count() > MAX_COLUMN_NAME_LENGTH {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_TOO_LONG_IDENT.gen_with_stack_by_args(&[
-                    ("hidden column".to_owned()).to_string().into(),
-                ]),
+        if hidden_column_name(index_name, i).chars().count() > MaxColumnNameLength {
+            return Err(MysqlError::from_terror(
+                &tidb_dbterror::ERR_TOO_LONG_IDENT.gen_with_stack_by_args(&["hidden column".into()]),
             ));
         }
-        check_illegal_fn_4_generated(&tidb_hack::go_to_lower(index_name), GenType::Index, expr)?;
-        // Go: the hidden column's name must not already be taken. Captured as
-        // 1060 against a user column literally called `_V$_idxh_0`.
-        if names.iter().any(|n| n.go_equal_fold(&name.go_to_lower())) {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
-                    .gen_with_stack_by_args(&[name.to_string().into()]),
-            ));
-        }
+        check_illegal_fn_4_generated(index_name.lowercase(), GenType::Index, expr)?;
+    }
+    Ok(())
+}
 
-        let resolver = TableColumnResolver::with_like_default_escape(
-            names,
-            types,
-            zone.clone(),
-            like_default_escape,
-        )
-        .with_source_table(table);
-        let built_expr = match tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver) {
-            Ok(built_expr) => built_expr,
-            Err(error) => {
-                return Err(match (resolver.missing_name(), error) {
-                    // Go reports 1054 with the clause `expression`, not the
-                    // `generated column function` a column generation uses.
-                    (Some(missing), _) => tidb_terror::MysqlError::from_terror(
-                        &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(
-                            &[
-                                tidb_hack::go_to_lower(missing).into(),
-                                ("expression".to_owned()).to_string().into(),
-                            ],
-                        ),
-                    ),
-                    (None, tidb_exprctx::EvalError::Unsupported(_)) => {
-                        tidb_terror::MysqlError::unknown(
-                            "this expression index's expression is not supported yet",
-                        )
-                    }
-                    // Go returns `BuildSimpleExpr`'s own error, such as
-                    // `CAST(j AS JSON ARRAY)`'s 1235.
-                    (None, error) => error.to_mysql_error(),
-                });
-            }
+fn hidden_column_name(index_name: &CiString, position: usize) -> String {
+    format!("{HIDDEN_COLUMN_PREFIX}_{}_{position}", index_name.original())
+}
+
+/// Go `BuildHiddenColumnInfo`.
+fn build_hidden_column_info(
+    ctx: &tidb_metabuild::Context,
+    index_part_specifications: &mut [IndexPart],
+    index_name: &CiString,
+    tbl_info: &TableInfo,
+) -> Result<Vec<ColumnInfo>, MysqlError> {
+    // Go `expression.WithTableInfo(CurrentDB, tblInfo)`: an expression never
+    // names the hidden column of another index.
+    let (names, types): (Vec<_>, Vec<_>) = tbl_info
+        .columns
+        .iter_deref()
+        .filter_map(|column| {
+            let column = column.read();
+            (column.state == SchemaState::PUBLIC && !column.hidden).then(|| column.name_and_type())
+        })
+        .unzip();
+    let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
+    let mut hidden_cols = Vec::new();
+    for (i, part) in index_part_specifications.iter_mut().enumerate() {
+        let IndexPart::Expr { expr, desc } = part else {
+            continue;
         };
-        if let Some(missing) = resolver.missing_name() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                    tidb_hack::go_to_lower(missing).into(),
-                    ("expression".to_owned()).to_string().into(),
-                ]),
+        let name = CiString::new(hidden_column_name(index_name, i));
+        if let Some(existing) = tbl_info.find_public_column_by_name(name.lowercase()) {
+            return Err(MysqlError::from_terror(
+                &tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
+                    .gen_with_stack_by_args(&[existing.read().name.original().into()]),
             ));
         }
-        // Go `BuildHiddenColumnInfo`: an expression that IS a column is 3762,
-        // checked on the BUILT expression so `((a))` and `(((a)))` are both
-        // caught, exactly as Go's `expr.(*expression.Column)` is.
-        if matches!(built_expr, tidb_expr::expression::Expression::Column(_)) {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_FUNCTIONAL_INDEX_ON_FIELD
-                    .gen_with_stack_by_args(&[]),
+        let expr = &*crate::generated_column::normalize_generated_column_week_mode(eval_ctx.default_week_format(), expr);
+        let resolver = TableColumnResolver::with_like_default_escape(
+            &names,
+            &types,
+            eval_ctx.time_zone(),
+            eval_ctx.like_default_escape(),
+        )
+        .with_source_table(tbl_info.name.original());
+        let built = tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver).map_err(|error| match error {
+            tidb_exprctx::EvalError::Unsupported(_) => {
+                MysqlError::unknown("this expression index's expression is not supported yet")
+            }
+            error => error.to_mysql_error(),
+        })?;
+        if matches!(built, tidb_expr::expression::Expression::Column(_)) {
+            return Err(MysqlError::from_terror(
+                &tidb_dbterror::ERR_FUNCTIONAL_INDEX_ON_FIELD.gen_with_stack_by_args(&[]),
             ));
         }
-
-        // Go takes the hidden column's type from `expr.GetType()`. Here the
-        // scalar function has already coerced its own result into exactly this
-        // type before returning it (`ScalarFunction::coerce_to_ret_type`), so
-        // the cast `materialize` then applies is a no-op rather than a second,
-        // disagreeing conversion.
-        //
-        // An expression with no static type has nothing to encode the index
-        // entry as, so it is refused rather than given a guessed one: an
-        // index whose key type disagrees with the value it stores reads back
-        // the wrong rows and `ADMIN CHECK TABLE` would call it consistent.
-        let Some(mut field_type) = built_expr.static_type().cloned() else {
-            return Err(tidb_terror::MysqlError::unknown(
+        // An index whose key type disagrees with the value it stores reads
+        // back the wrong rows, so a type is never guessed.
+        let Some(mut field_type) = built.static_type().cloned() else {
+            return Err(MysqlError::unknown(
                 "an expression index over an expression with no static type is not supported yet",
             ));
         };
-        // Go `BuildHiddenColumnInfo` resets flags a wrong type inference may
-        // have left, widens an unspecified temporal fsp to the maximum, and
-        // gives an array the binary collation ("will influence how TiKV
-        // handles the index value").
-        field_type.del_flag(
-            tidb_datatype::FieldTypeFlags::PRI_KEY
-                | tidb_datatype::FieldTypeFlags::UNIQUE_KEY
-                | tidb_datatype::FieldTypeFlags::AUTO_INCREMENT,
-        );
+        // Reset some flags, which a wrong type inference may have left.
+        field_type.del_flag(FieldTypeFlags::PRI_KEY | FieldTypeFlags::UNIQUE_KEY | FieldTypeFlags::AUTO_INCREMENT);
         if matches!(
             field_type.code(),
-            tidb_datatype::FieldTypeCode::Datetime
-                | tidb_datatype::FieldTypeCode::Date
-                | tidb_datatype::FieldTypeCode::Timestamp
-                | tidb_datatype::FieldTypeCode::Duration
+            FieldTypeCode::Datetime | FieldTypeCode::Date | FieldTypeCode::Timestamp | FieldTypeCode::Duration
         ) && field_type.decimal() == tidb_datatype::UNSPECIFIED_LENGTH
         {
             field_type.set_decimal(tidb_datatype::MAX_FSP);
         }
+        // The collation has no effect on the array itself, but it influences
+        // how TiKV handles the index value.
         if field_type.is_array() {
             field_type.set_charset_name("binary");
             field_type.set_collation_name("binary");
         }
-        let expr_text =
-            expr.restore_with_flags_and_string_charset(tidb_table::generated_column::generated_restore_flags(), connection_charset);
-        built.push((
-            position,
-            HiddenIndexColumn {
-                name,
-                field_type,
-                generated: GeneratedColumnDefinition {
-                    expr_text,
-                    // Go sets `GeneratedStored: false`: the value is
-                    // recomputed on every read, and only the INDEX stores it.
-                    stored: false,
-                    dependencies: resolver.dependency_names(),
-                    expr: built_expr,
-                    source: expr.clone(),
-                    build_zone: zone.clone(),
-                    build_like_default_escape: like_default_escape,
-                    // Go rebuilds the hidden column from its text in each
-                    // writing session (`resolveGeneratedColumns`), so a
-                    // temporal literal folds in that session's zone.
-                    zone_sensitive: resolver.zone_was_read(),
-                    like_default_escape_sensitive: resolver.like_default_escape_was_read(),
-                }.into(),
-            },
-        ));
+        let mut dependences = GoStringSet::default();
+        for dependency in resolver.dependency_names() {
+            dependences.insert(tidb_hack::go_to_lower(&dependency));
+        }
+        if !ctx.enable_auto_increment_in_generated() {
+            check_expression_index_auto_increment(index_name.original(), &dependences, tbl_info)?;
+        }
+        hidden_cols.push(ColumnInfo {
+            name: name.clone(),
+            generated_expr_string: expr.restore_with_flags_and_string_charset(
+                tidb_table::generated_column::generated_restore_flags(),
+                ctx.get_expr_ctx().get_charset_info().0,
+            ),
+            dependences,
+            field_type,
+            hidden: true,
+            version: CURR_LATEST_COLUMN_INFO_VERSION,
+            ..ColumnInfo::default()
+        });
+        *part = IndexPart::Column {
+            qualifier: Default::default(),
+            name: name.original().to_owned(),
+            prefix_len: None,
+            desc: *desc,
+            parsers: Vec::new(),
+        };
     }
-    Ok(built)
+    Ok(hidden_cols)
+}
+
+/// Go `checkExpressionIndexAutoIncrement`: an expression index reads no
+/// AUTO_INCREMENT column.
+fn check_expression_index_auto_increment(
+    name: &str,
+    dependencies: &GoStringSet,
+    tb_info: &TableInfo,
+) -> Result<(), MysqlError> {
+    match tb_info.get_auto_increment_col_info() {
+        Some(column) if dependencies.contains(column.read().name.lowercase()) => Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_EXPRESSION_INDEX_CAN_NOT_REFER.gen_with_stack_by_args(&[name.into()]),
+        )),
+        _ => Ok(()),
+    }
 }
 
 

@@ -21,9 +21,6 @@ use tidb_expr::schema::Schema;
 use tidb_kv::store_type::StoreType;
 use tidb_planner_cardinality::derive_stats::ScaleByExpectCnt;
 use tidb_planner_core_base::PlanError;
-use tidb_planner_core_operator_logicalop::data_source_paths::{
-    ResolvedTableDescriptor, ResolvedTableScanKind, TableScanExplainIdSuffix,
-};
 use tidb_planner_core_operator_logicalop::DataSource;
 use tidb_planner_core_operator_physicalop::enforce::push_down_reporter;
 use tidb_planner_core_operator_physicalop::pushdown::{
@@ -40,16 +37,6 @@ use tidb_ranger::types::SharedRanges;
 
 use super::dispatch::{add_selection_condition_for_global_index, data_source_handle_cols, DispatchContext};
 use super::convert_index_merge::{data_source_column_infos, index_scan_schema};
-
-/// The descriptor a TiKV scan of `ds` lowers from.
-pub(super) fn table_descriptor(ds: &DataSource, scan_kind: ResolvedTableScanKind) -> ResolvedTableDescriptor {
-    ResolvedTableDescriptor::new(
-        ds.physical_table_id,
-        ds.is_common_handle(),
-        scan_kind,
-        TableScanExplainIdSuffix::IncludePlanId,
-    )
-}
 
 /// `PhysicalTableScan{...}.Init(ds.SCtx(), ds.QueryBlockOffset())` with the
 /// fields every table scan of `ds` takes from it, over `ranges`; the caller
@@ -79,8 +66,6 @@ pub(super) fn new_physical_table_scan(
         is_temporary: ds.is_temporary(),
         // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
         used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
-        table_scan_penalty: ds.table_scan_penalty_input(),
-        resolved_descriptor: Some(table_descriptor(ds, ResolvedTableScanKind::RowId)),
         ranges,
         handle_idx: Vec::new(),
         is_mpp_or_batch_cop: false,
@@ -198,9 +183,6 @@ pub(super) fn new_physical_index_scan(
         tbl_col_hists: ds.tbl_col_hists.clone(),
         table_as_name: ds.table_as_name.clone(),
         db_name: ds.db_name.clone(),
-        // Go `getPlanCostVer24PhysicalIndexScan` prices the scan's own
-        // physical schema.
-        cost_columns: schema,
         data_source_schema: data_source_schema.or_else(|| ds.base.base.schema().cloned()).map(Box::new),
         idx_cols,
         idx_col_lens,

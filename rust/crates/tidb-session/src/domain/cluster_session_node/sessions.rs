@@ -86,7 +86,6 @@ impl DomainSessions for Domain {
         session.install_domain_services(crate::domain_services::DomainServices {
             ddl: Arc::new(ClusterDdlService {
                 ddl: Arc::clone(&self.ddl),
-                catalog: Arc::clone(&self.catalog),
                 domain: self.binding_session_factory.clone(),
             }),
             accounts: Arc::new(ClusterAccountService {
@@ -290,7 +289,6 @@ impl DomainSessions for Domain {
             }),
             buffer: buffer.clone(),
             connection_id: connection_id,
-            ok_packet: WriteOutcome::default(),
             parked_local_infile: None,
             new_txn_in_stmt: None,
             store: None,
@@ -450,9 +448,6 @@ impl DomainSessions for Domain {
         session.set_table_storage_stats_provider(Arc::new(ClusterTableStorageStatsProvider {
             domain: self.binding_session_factory.clone(),
         }));
-        if let Some(store) = self.bdr_role_store.get() {
-            session.set_bdr_role_store(Arc::clone(store));
-        }
         if let Some(owner) = self.ddl.owner_manager() {
             session.set_ddl_owner_manager(owner);
         }
@@ -1062,7 +1057,7 @@ impl tidb_syssession::SessionContext for ClusterStatsSessionContext {
 impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext {
     /// Go `StatementContext.AffectedRows()`: the last statement's OK-packet count.
     fn affected_rows(&self) -> u64 {
-        self.with_session(|session| Ok(session.node.ok_packet.affected_rows))
+        self.with_session(|session| Ok(session.session.affected_rows()))
             .unwrap_or(0)
     }
 

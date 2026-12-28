@@ -282,7 +282,7 @@ fn convert(
     let inner_non_null = || {
         inner_schema.contains(is_null_column)
             && join.base.children()[inner_index]
-                .extract_fd(ctx.eval_context)
+                .extract_fd(ctx.eval_context, ctx.column_allocator)
                 .not_null_cols()
                 .has(is_null_column.unique_id)
     };

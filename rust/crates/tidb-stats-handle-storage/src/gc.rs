@@ -24,9 +24,6 @@ use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::SqlExecError;
 use tidb_stats_handle_util::{exec_rows, get_start_ts, wrap_txn, StatsSessionContext};
 
-/// Go `lockstats.DeleteLockSQL`.
-const DELETE_LOCK_SQL: &str = "DELETE FROM mysql.stats_table_locked WHERE table_id = %?";
-
 /// Go `DeleteTableStatsFromKV`: each table's statistics removed and its
 /// `stats_meta` re-versioned so other nodes notice. A soft delete (`DROP
 /// STATS`) resets the histogram rows instead of deleting them.
@@ -62,7 +59,7 @@ pub fn delete_table_stats_from_kv<C: StatsSessionContext + ?Sized>(
             "delete from mysql.stats_fm_sketch where table_id = %?",
             "delete from mysql.column_stats_usage where table_id = %?",
             "delete from mysql.analyze_options where table_id = %?",
-            DELETE_LOCK_SQL,
+            tidb_stats_handle_lockstats::session_stats_lock::DELETE_LOCK_SQL,
         ] {
             exec_rows(sctx, sql, &id)?;
         }

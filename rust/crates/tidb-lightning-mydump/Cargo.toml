@@ -11,6 +11,7 @@ description = "TiDB pkg/lightning/mydump: the CSV and SQL dump parsers, file met
 workspace = true
 
 [dependencies]
+tidb-mathutil = { path = "../tidb-mathutil" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-datatype = { path = "../tidb-datatype" }
@@ -38,6 +39,7 @@ tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
+tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest"] }
 tidb-sqlkiller = { path = "../tidb-sqlkiller", features = ["failpoints", "intest"] }
 tidb-tracing = { path = "../tidb-tracing", features = ["intest"] }

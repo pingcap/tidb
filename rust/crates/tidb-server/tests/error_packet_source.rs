@@ -14,9 +14,9 @@
 
 #![allow(missing_docs)]
 
+use tidb_mysql::consts::ErrHeader;
 use tidb_server::error_packet::encode_error_packet;
 use tidb_server::error_packet::ErrorPacket;
-use tidb_server::error_packet::ERR_HEADER;
 
 #[test]
 fn write_error_protocol_41_matches_go_field_order() {
@@ -26,7 +26,7 @@ fn write_error_protocol_41_matches_go_field_order() {
     assert_eq!(
         encode_error_packet(&packet),
         [
-            ERR_HEADER, 0x51, 0x04, b'#', b'H', b'Y', b'0', b'0', b'0', b'u', b'n', b'k', b'n',
+            ErrHeader, 0x51, 0x04, b'#', b'H', b'Y', b'0', b'0', b'0', b'u', b'n', b'k', b'n',
             b'o', b'w', b'n', b' ', b'e', b'r', b'r', b'o', b'r',
         ]
     );
@@ -41,7 +41,7 @@ fn write_error_legacy_omits_protocol_41_sqlstate() {
     assert_eq!(
         encode_error_packet(&packet),
         [
-            ERR_HEADER, 0x17, 0x04, b'U', b'n', b'k', b'n', b'o', b'w', b'n', b' ', b'c', b'o',
+            ErrHeader, 0x17, 0x04, b'U', b'n', b'k', b'n', b'o', b'w', b'n', b' ', b'c', b'o',
             b'm', b'm', b'a', b'n', b'd'
         ]
     );
@@ -54,7 +54,7 @@ fn write_error_preserves_custom_code_state_and_message_bytes() {
     let packet = ErrorPacket::new(0, [0xff, 0x00, b'X'], [0x80, 0x00, b'!'], true);
     assert_eq!(
         encode_error_packet(&packet),
-        [ERR_HEADER, 0x00, 0x00, b'#', 0xff, 0x00, b'X', 0x80, 0x00, b'!']
+        [ErrHeader, 0x00, 0x00, b'#', 0xff, 0x00, b'X', 0x80, 0x00, b'!']
     );
 }
 
@@ -63,6 +63,6 @@ fn write_error_legacy_does_not_emit_state_even_if_custom_bytes_exist() {
     let packet = ErrorPacket::new(1, *b"#HY", b"message", false);
     assert_eq!(
         encode_error_packet(&packet),
-        [ERR_HEADER, 0x01, 0x00, b'm', b'e', b's', b's', b'a', b'g', b'e']
+        [ErrHeader, 0x01, 0x00, b'm', b'e', b's', b's', b'a', b'g', b'e']
     );
 }

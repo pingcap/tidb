@@ -25,13 +25,12 @@ use std::sync::{Arc, LazyLock};
 use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Instant;
 
+use tidb_kv::INTERNAL_TXN_DDL;
 use tidb_metrics::ddl::DDL_JOB_TABLE_DURATION;
 use tidb_datatype::Datum;
 use tidb_sqlexec::{ExecutionContext, RecordSet};
 use tidb_sqlescape::SqlArg;
 
-/// Go `kv.InternalTxnDDL`.
-pub const INTERNAL_TXN_DDL: &str = "ddl";
 
 struct DdlJobTableTimer<'a> {
     started: Instant,
@@ -359,7 +358,6 @@ impl NotifyBeginTxnChannel {
 pub static TEST_NOTIFY_BEGIN_TXN_CHANNEL: LazyLock<NotifyBeginTxnChannel> =
     LazyLock::new(NotifyBeginTxnChannel::default);
 
-#[cfg(feature = "failpoints")]
 fn notify_begin_txn_failpoint() {
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/session/NotifyBeginTxnCh", |value| {
         let value = value.int();
@@ -371,11 +369,6 @@ fn notify_begin_txn_failpoint() {
             MOCK_DDL_ONCE.store(0, Ordering::SeqCst);
         }
     });
-}
-
-#[cfg(not(feature = "failpoints"))]
-fn notify_begin_txn_failpoint() {
-    let _ = MOCK_DDL_ONCE.load(Ordering::Relaxed);
 }
 
 /// The branches distinguished by Go's destroy type switch.

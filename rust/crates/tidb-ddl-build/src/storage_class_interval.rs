@@ -21,10 +21,9 @@ use chrono::{DateTime, NaiveDateTime, Timelike, Utc};
 use tidb_datatype::{CoreTime, FieldTypeCode, Time, TimeType};
 use tidb_model::partition::PartitionInfo;
 use tidb_model::TableInfo;
-use tidb_table::partition_routing::PartitionKind;
 use tidb_terror::MysqlError;
 
-use crate::storage_class::StorageClassPartitionKey;
+use crate::partition::{find_column_by_name, unwrap_parentheses};
 use tidb_model::StorageClassDef;
 
 /// Go `storageClassInterval`: a parsed `INTERVAL <n> <unit>` value of
@@ -56,7 +55,8 @@ fn storage_class_interval_unit(unit: &str) -> Option<StorageClassIntervalUnit> {
     })
 }
 
-fn invalid_spec(message: impl Into<String>) -> MysqlError {
+/// Go `ErrStorageClassInvalidSpec` with its message.
+pub(crate) fn invalid_spec(message: impl Into<String>) -> MysqlError {
     MysqlError::from_terror(
         &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(&[message.into().into()]),
     )
@@ -176,51 +176,45 @@ fn err_storage_class_interval_unsupported_partition() -> MysqlError {
     )
 }
 
-/// Go `unwrapParentheses`: `expr` without the parentheses around it, so that
-/// `RANGE ((TO_DAYS(d)))` is read as `RANGE (TO_DAYS(d))`.
-fn unwrap_parentheses(mut expr: &tidb_ast::Expr) -> &tidb_ast::Expr {
-    while let tidb_ast::Expr::Paren(inner) = expr {
-        expr = inner;
-    }
-    expr
-}
-
 /// Go `getStorageClassIntervalKeyKind`.
 ///
 /// # Errors
 /// `ErrStorageClassInvalidSpec` when interval selectors do not support the
 /// partition key.
-pub fn get_storage_class_interval_key_kind(
-    key: StorageClassPartitionKey<'_>,
-) -> Result<StorageClassIntervalKeyKind, MysqlError> {
-    match key.kind {
-        PartitionKind::RangeColumns { field_types, .. } => match field_types.as_slice() {
-            [column] if matches!(column.code(), FieldTypeCode::Date | FieldTypeCode::Datetime) => {
-                Ok(StorageClassIntervalKeyKind::ColumnTime)
-            }
-            _ => Err(err_storage_class_interval_unsupported_partition()),
-        },
-        PartitionKind::Range { .. } => {
-            let expr = tidb_model::generated_expr::parse_expression(key.expr)
-                .map_err(|_| err_storage_class_interval_unsupported_partition())?;
+pub fn get_storage_class_interval_key_kind(tb_info: &TableInfo) -> Result<StorageClassIntervalKeyKind, MysqlError> {
+    let unsupported = err_storage_class_interval_unsupported_partition;
+    let partition = tb_info.partition.as_ref().ok_or_else(unsupported)?.read().clone();
+    if partition.partition_type != tidb_ast::PartitionType::RANGE {
+        return Err(unsupported());
+    }
+    match partition.columns.snapshot().as_slice() {
+        [] => {
+            let expr = tidb_model::generated_expr::parse_expression(&partition.expr).map_err(|_| unsupported())?;
             let (name, args) = match unwrap_parentheses(&expr) {
                 tidb_ast::Expr::Func { name, args, .. } | tidb_ast::Expr::GenericFuncCall { name, args, .. } => {
                     (name, args)
                 }
-                _ => return Err(err_storage_class_interval_unsupported_partition()),
+                _ => return Err(unsupported()),
             };
             if !matches!(args.as_slice(), [tidb_ast::Expr::Column(_)]) {
-                return Err(err_storage_class_interval_unsupported_partition());
+                return Err(unsupported());
             }
             match name.to_lowercase().as_str() {
                 "to_days" => Ok(StorageClassIntervalKeyKind::ToDays),
                 "to_seconds" => Ok(StorageClassIntervalKeyKind::ToSeconds),
                 "year" => Ok(StorageClassIntervalKeyKind::Year),
                 "unix_timestamp" => Ok(StorageClassIntervalKeyKind::UnixTimestamp),
-                _ => Err(err_storage_class_interval_unsupported_partition()),
+                _ => Err(unsupported()),
             }
         }
-        _ => Err(err_storage_class_interval_unsupported_partition()),
+        [column]
+            if find_column_by_name(column.lowercase(), tb_info).is_some_and(|column| {
+                matches!(column.read().field_type.code(), FieldTypeCode::Date | FieldTypeCode::Datetime)
+            }) =>
+        {
+            Ok(StorageClassIntervalKeyKind::ColumnTime)
+        }
+        _ => Err(unsupported()),
     }
 }
 
@@ -280,18 +274,8 @@ pub fn is_storage_class_string_range_key(tb_info: &TableInfo) -> bool {
         return false;
     }
     let column_name = partition.columns.snapshot()[0].lowercase().to_owned();
-    tb_info
-        .columns
-        .iter_deref()
-        .find(|column| column.read().name.lowercase() == column_name)
+    find_column_by_name(&column_name, tb_info)
         .is_some_and(|column| column.read().field_type.code().is_string())
-}
-
-/// [`is_storage_class_string_range_key`] over a partition key: RANGE COLUMNS
-/// on a single string column.
-pub(crate) fn is_storage_class_string_range_key_for(key: StorageClassPartitionKey<'_>) -> bool {
-    matches!(key.kind, PartitionKind::RangeColumns { field_types, .. }
-        if field_types.len() == 1 && field_types[0].code().is_string())
 }
 
 /// Go `convertStorageClassIntervalToLessThan`: the `less_than` literal the
@@ -301,11 +285,11 @@ pub(crate) fn is_storage_class_string_range_key_for(key: StorageClassPartitionKe
 /// # Errors
 /// An unsupported partition key or an out-of-range interval.
 pub fn convert_storage_class_interval_to_less_than(
-    key: StorageClassPartitionKey<'_>,
+    tb_info: &TableInfo,
     interval: StorageClassInterval,
     now: DateTime<Utc>,
 ) -> Result<String, MysqlError> {
-    let kind = get_storage_class_interval_key_kind(key)?;
+    let kind = get_storage_class_interval_key_kind(tb_info)?;
     let less_than = interval.less_than_time(now)?;
     let less_than_datetime = Time::new(tidb_datatype::from_go_time(less_than.and_utc()), TimeType::DateTime, 6)
         .expect("a DATETIME(6) built from a calendar time is valid");
@@ -388,17 +372,6 @@ pub fn check_storage_class_less_than_partition_key(engine_attribute: &str, tb_in
     let partition = partition.read().clone();
     let range_key = partition.partition_type == tidb_ast::PartitionType::RANGE;
     let integer_range_key = range_key && partition.columns.is_empty();
-    // Go reads the key from `tbInfo` only where a rule needs it.
-    let mut spec = None;
-    let mut spec = || -> Result<tidb_table::partition_routing::PartitionExpr, MysqlError> {
-        if let Some(spec) = &spec {
-            return Ok(Clone::clone(spec));
-        }
-        let columns = tb_info.columns.iter_deref().collect::<Vec<_>>();
-        let built = tidb_table::table_from_meta::partition_spec_for(tb_info.name.original(), &columns, &partition)?;
-        spec = Some(built.clone());
-        Ok(built)
-    };
     for def in &defs {
         let Some(less_than) = def.less_than.as_deref() else {
             continue;
@@ -413,19 +386,12 @@ pub fn check_storage_class_less_than_partition_key(engine_attribute: &str, tb_in
             // Parse every literal, even one that no partition reaches, such as
             // when names_in names every partition.
             if range_key {
-                let spec = spec()?;
-                // Go compares under a fresh `exprstatic.NewExprContext()`.
-                crate::storage_class::check_storage_class_less_than_value(
-                    &spec.kind,
-                    less_than,
-                    &tidb_metabuild::Context::new([]),
-                )?;
+                crate::storage_class::check_storage_class_less_than_value(tb_info, less_than)?;
             }
             continue;
         };
         check_storage_class_interval_def(def)?;
-        let spec = spec()?;
-        get_storage_class_interval_key_kind(StorageClassPartitionKey { kind: &spec.kind, expr: &partition.expr })?;
+        get_storage_class_interval_key_kind(tb_info)?;
         // An out-of-range interval does not depend on the time, so reject it
         // now rather than when a partition first reaches the rule.
         interval.less_than_time(storage_class_interval_now())?;
@@ -495,59 +461,25 @@ mod tests {
         let tidb_ast::Stmt::Ddl(ddl) = tidb_parser::parse(sql).unwrap() else { panic!("{sql} is DDL") };
         let tidb_ast::DdlStmt::CreateTable(create) = ddl.as_ref() else { panic!("{sql} creates a table") };
         let ctx = tidb_metabuild::Context::new([]);
-        let mut info =
-            crate::table_info_build::build_table_info_from_ast(create, "utf8mb4", "utf8mb4_bin", &ctx, false)
-                .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
-        // Go `BuildTableInfoFromAST` resolves the partitions' storage classes.
-        if let Some(partition) = info.partition.clone() {
-            let partition = partition.read().clone();
-            let columns = info.columns.iter_deref().collect::<Vec<_>>();
-            let spec = tidb_table::table_from_meta::partition_spec_for("t", &columns, &partition).unwrap();
-            let mut definitions = partition.definitions.snapshot();
-            crate::storage_class::rebuild_storage_class_for_partitions(
-                &info.engine_attribute,
-                &spec.kind,
-                &partition.expr,
-                &mut definitions,
-                &ctx,
-            )
-            .unwrap();
-            let mut partition = partition;
-            partition.definitions = definitions.into();
-            info.partition = Some(tidb_model::GoShared::new(partition));
-        }
-        info
-    }
-
-    fn with_key<T>(info: &TableInfo, f: impl FnOnce(StorageClassPartitionKey<'_>) -> T) -> T {
-        let Some(partition) = info.partition.as_ref() else {
-            return f(StorageClassPartitionKey { kind: &PartitionKind::None, expr: "" });
-        };
-        let partition = partition.read().clone();
-        let columns = info.columns.iter_deref().collect::<Vec<_>>();
-        let spec = tidb_table::table_from_meta::partition_spec_for("t", &columns, &partition).unwrap();
-        f(StorageClassPartitionKey { kind: &spec.kind, expr: &partition.expr })
+        crate::table_info_build::build_table_info_from_ast(create, "utf8mb4", "utf8mb4_bin", &ctx, false)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
     }
 
     /// Go `evalStorageClassTiers`.
     fn eval_tiers(info: &TableInfo, storage_class: &str, now: DateTime<Utc>) -> BTreeMap<String, String> {
         let defs = crate::storage_class::build_storage_class_settings_from_json(Some(storage_class.as_bytes())).unwrap();
         let definitions = info.partition.as_ref().unwrap().read().definitions.snapshot();
-        let refs = definitions.iter().collect::<Vec<_>>();
-        let ctx = tidb_metabuild::Context::new([]);
-        with_key(info, |key| {
-            let evaluator = StorageClassPartitionEvaluator::new(key, &refs, &defs, now, &ctx).unwrap();
-            definitions
-                .iter()
-                .map(|definition| {
-                    let tier = evaluator
-                        .matching_def(definition)
-                        .unwrap()
-                        .map_or(tidb_model::engine_attribute::STORAGE_CLASS_TIER_DEFAULT, |def| &*def.tier);
-                    (definition.name.lowercase().to_owned(), tier.to_owned())
-                })
-                .collect()
-        })
+        let evaluator = StorageClassPartitionEvaluator::new(info, &definitions, &defs, now).unwrap();
+        definitions
+            .iter()
+            .map(|definition| {
+                let tier = evaluator
+                    .matching_def(definition)
+                    .unwrap()
+                    .map_or(tidb_model::engine_attribute::STORAGE_CLASS_TIER_DEFAULT, |def| &*def.tier);
+                (definition.name.lowercase().to_owned(), tier.to_owned())
+            })
+            .collect()
     }
 
     /// Go `TestParseStorageClassInterval`.
@@ -633,7 +565,7 @@ mod tests {
             "create table t (dt date) partition by range ((to_days(dt))) (partition p0 values less than (to_days('2023-01-01')))",
         ] {
             let info = table_info(sql);
-            with_key(&info, |key| get_storage_class_interval_key_kind(key)).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+            get_storage_class_interval_key_kind(&info).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
         }
         for sql in [
             "create table t (id int)",
@@ -647,7 +579,7 @@ mod tests {
             "create table t (dt date) partition by hash (to_days(dt)) partitions 2",
         ] {
             let info = table_info(sql);
-            let error = with_key(&info, |key| get_storage_class_interval_key_kind(key)).unwrap_err();
+            let error = get_storage_class_interval_key_kind(&info).unwrap_err();
             assert!(error.message.contains("'less_than' interval only supports"), "{sql}: {}", error.message);
         }
     }
@@ -826,11 +758,12 @@ partition p0 values less than ('2023-02-01'))",
     /// Go `BuildStorageClassForPartitions` over `info`'s definitions, as tiers
     /// by partition.
     fn build_tiers(info: &TableInfo, defs: &[StorageClassDef]) -> Result<BTreeMap<String, String>, MysqlError> {
-        let definitions = info.partition.as_ref().unwrap().read().definitions.snapshot();
-        let refs = definitions.iter().collect::<Vec<_>>();
-        let ctx = tidb_metabuild::Context::new([]);
-        let classes = with_key(info, |key| crate::storage_class::build_storage_class_for_partitions(defs, key, &refs, &ctx))?;
-        Ok(definitions.iter().zip(classes).map(|(definition, (tier, _))| (definition.name.lowercase().to_owned(), tier)).collect())
+        let mut definitions = info.partition.as_ref().unwrap().read().definitions.snapshot();
+        crate::storage_class::build_storage_class_for_partitions(&mut definitions, info, defs)?;
+        Ok(definitions
+            .into_iter()
+            .map(|definition| (definition.name.lowercase().to_owned(), definition.storage_class_tier))
+            .collect())
     }
 
     /// Go `TestStorageClassNamesInOverridesRangeSelectors`.

@@ -27,14 +27,13 @@ use tidb_codec::{COMPACT_BYTES_FLAG, NIL_FLAG, VARINT_FLAG};
 use tidb_datatype::{EvalType, FieldTypeCode, RuntimeCollator};
 use tidb_driver_error::ExecError;
 use tidb_executor_aggfuncs::agg_func::AggPartialResultMapper;
+use tidb_executor_aggfuncs::func_percentile::DEF_SLICE_SIZE;
 use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
 use tidb_goruntime::go_runtime::{go_64_next_slice_capacity_for_element, GoSliceElementLayout};
 
 /// Go `defaultGroupKeyCap`: a pooled key buffer's capacity.
 pub(crate) const DEFAULT_GROUP_KEY_CAP: usize = 8;
-/// Go `aggfuncs.DefSliceSize`.
-const DEF_SLICE_SIZE: i64 = 24;
 
 /// Go `AfFinalResult`: a final worker's chunk, or its error.
 pub(crate) struct AfFinalResult {

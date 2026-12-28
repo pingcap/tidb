@@ -19,6 +19,7 @@ test-util = [
 ]
 
 [dependencies]
+tidb-size = { path = "../tidb-size" }
 tidb-go-httpproxy = { path = "../tidb-go-httpproxy" }
 tidb-go-net = { path = "../tidb-go-net" }
 arc-swap = "1.9.2"
@@ -53,6 +54,7 @@ tidb-executor-aggregate = { path = "../tidb-executor-aggregate" }
 tidb-executor-sortexec = { path = "../tidb-executor-sortexec" }
 tidb-executor-join = { path = "../tidb-executor-join" }
 tidb-executor-internal-exec = { path = "../tidb-executor-internal-exec" }
+tidb-executor-internal-util = { path = "../tidb-executor-internal-util" }
 tidb-executor-lockstats = { path = "../tidb-executor-lockstats" }
 tidb-exeerrors = { path = "../tidb-exeerrors" }
 tidb-printer = { path = "../tidb-printer" }

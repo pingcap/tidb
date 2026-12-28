@@ -453,8 +453,6 @@ impl Default for TableCharset {
     }
 }
 
-/// Go `mysql.NotNullFlag`.
-pub const NOT_NULL_FLAG: u32 = 1;
 
 impl crate::column::Column {
     /// The value a row written before this column existed reads back.

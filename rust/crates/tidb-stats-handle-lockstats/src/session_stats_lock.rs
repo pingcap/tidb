@@ -40,7 +40,7 @@ const SELECT_DELTA_SQL: &str =
 /// Go `updateDeltaSQL`.
 const UPDATE_DELTA_SQL: &str = "UPDATE mysql.stats_meta SET version = %?, count = IF(count + %? > 0, count + %?, 0), modify_count = modify_count + %? WHERE table_id = %?";
 /// Go `DeleteLockSQL`.
-const DELETE_LOCK_SQL: &str = "DELETE FROM mysql.stats_table_locked WHERE table_id = %?";
+pub const DELETE_LOCK_SQL: &str = "DELETE FROM mysql.stats_table_locked WHERE table_id = %?";
 
 /// The lock policy's statements on one statistics session.
 pub struct SessionStatsLockTransaction<'a, C: StatsSessionContext + ?Sized> {

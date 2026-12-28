@@ -32,6 +32,7 @@
 
 use std::borrow::Cow;
 use std::rc::Rc;
+use tidb_datatype::UNSPECIFIED_LENGTH;
 use tidb_expr::expr_util::normal_form::{
     flatten_cnf_conditions, flatten_cnf_conditions_ref, flatten_dnf_conditions,
     flatten_dnf_conditions_ref,
@@ -40,7 +41,7 @@ use tidb_expr::expr_util::predicates::contains;
 use tidb_expr::expression::Expression;
 use tidb_expr::simple_expr::{compose_cnf_condition, compose_dnf_condition};
 
-use super::checker::{ConditionChecker, UNSPECIFIED_LENGTH};
+use super::checker::ConditionChecker;
 
 /// Go `detachColumnCNFConditions`: `(access_conditions,
 /// filter_conditions)`.
@@ -2178,7 +2179,7 @@ pub fn merge_dnf_items_4_col(
     dnf_items: &[Expression],
     opt_prefix_index_single_scan: bool,
 ) -> Vec<Expression> {
-    const EXTRA_HANDLE_ID: i64 = -1;
+    use tidb_model::column::EXTRA_HANDLE_ID;
     let mut merged = Vec::with_capacity(dnf_items.len());
     let mut col_order: Vec<i64> = Vec::new();
     let mut col_to_items: std::collections::HashMap<i64, Vec<Expression>> =

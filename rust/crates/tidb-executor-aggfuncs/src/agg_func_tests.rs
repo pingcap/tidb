@@ -746,12 +746,12 @@ fn json(value: i64) -> Datum {
 
 fn gen_enum(name: &str) -> Datum {
     let collation = tidb_charset::Collation::DEFAULT;
-    Datum::Enum(tidb_datatype::parse_enum(&GEN_ELEMS, name, collation).expect("an element"), collation)
+    Datum::Enum(tidb_datatype::parse_enum(&GEN_ELEMS, name, tidb_datatype::Collator::of(collation)).expect("an element"), collation)
 }
 
 fn gen_set(name: &str) -> Datum {
     let collation = tidb_charset::Collation::DEFAULT;
-    Datum::Set(tidb_datatype::parse_set(&GEN_ELEMS, name, collation).expect("elements"), collation)
+    Datum::Set(tidb_datatype::parse_set(&GEN_ELEMS, name, tidb_datatype::Collator::of(collation)).expect("elements"), collation)
 }
 
 /// Go `TestMergePartialResult4MaxMin`.
@@ -1564,7 +1564,8 @@ fn test_json_arrayagg() {
 /// a NULL row the interface alone.
 #[test]
 fn test_mem_json_arrayagg() {
-    use crate::func_json_arrayagg::{DEF_PARTIAL_RESULT_4_JSON_ARRAYAGG, DEF_SLICE_SIZE};
+    use crate::func_json_arrayagg::DEF_PARTIAL_RESULT_4_JSON_ARRAYAGG;
+    use crate::func_percentile::DEF_SLICE_SIZE;
     for tp in [FieldTypeCode::LongLong, FieldTypeCode::Double, FieldTypeCode::String, FieldTypeCode::Json, FieldTypeCode::Duration, FieldTypeCode::NewDecimal, FieldTypeCode::Date] {
         let p = AggTest::new("json_arrayagg", tp, 5, Vec::new());
         let src_chk = p.gen_src_chk();
@@ -2049,7 +2050,8 @@ fn test_lead_lag() {
 /// that keeps the partition's rows charges `DefRowSize` per row.
 #[test]
 fn test_mem_window_functions() {
-    use crate::func_rank::{DEF_PARTIAL_RESULT_4_RANK_SIZE, DEF_ROW_SIZE};
+    use crate::agg_func::DEF_ROW_SIZE;
+    use crate::func_rank::DEF_PARTIAL_RESULT_4_RANK_SIZE;
     use FieldTypeCode as T;
     for (name, constant, alloc, row_bytes) in [
         ("rank", 0, DEF_PARTIAL_RESULT_4_RANK_SIZE, DEF_ROW_SIZE),

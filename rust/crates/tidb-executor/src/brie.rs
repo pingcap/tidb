@@ -23,7 +23,7 @@ use std::sync::{Arc, LazyLock};
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 use tidb_ast::{BrieKind, BrieStmt};
-use tidb_datatype::{Datum, FieldType, FieldTypeCode, Time, TimeType};
+use tidb_datatype::{Datum, Time, TimeType};
 use tidb_gocontext::{CancelFunc, Context};
 
 const CLEAR_INTERVAL: Duration = Duration::from_secs(10 * 60);
@@ -307,22 +307,15 @@ fn local_time(timestamp: Option<i64>) -> Datum {
 }
 
 /// Go `showQueryExec.Next`.
-pub fn show_query_next(queue: &BrieQueue, id: u64) -> StmtOutput {
-    let rows = queue
+pub fn show_query_next(queue: &BrieQueue, id: u64) -> Vec<Vec<Datum>> {
+    queue
         .query_task(id)
         .map(|info| {
             vec![vec![Datum::new_string_datum(
                 info.lock().unwrap().query.as_str(),
             )]]
         })
-        .unwrap_or_default();
-    StmtOutput::Rows {
-        columns: vec![(
-            "Query".into(),
-            FieldType::new(FieldTypeCode::Varchar).with_flen(4096),
-        )],
-        rows,
-    }
+        .unwrap_or_default()
 }
 
 /// Go `cancelJobExec.Next`.
@@ -348,7 +341,7 @@ pub fn cancel_job_next(
 pub fn show_meta_next(
     stmt: &BrieStmt,
     zone: &tidb_datatype::SessionTimeZone,
-) -> Result<StmtOutput, DriverError> {
+) -> Result<Vec<Vec<Datum>>, DriverError> {
     let ctx = Context::background();
     let exec = tidb_br::task::show::create_exec(
         &ctx,
@@ -395,18 +388,7 @@ pub fn show_meta_next(
             ]
         })
         .collect();
-    let columns = [
-        ("Database", FieldTypeCode::Varchar, 255),
-        ("Table", FieldTypeCode::Varchar, 255),
-        ("Total_kvs", FieldTypeCode::LongLong, 20),
-        ("Total_bytes", FieldTypeCode::LongLong, 20),
-        ("Time_range_start", FieldTypeCode::Datetime, 19),
-        ("Time_range_end", FieldTypeCode::Datetime, 19),
-    ]
-    .into_iter()
-    .map(|(name, code, flen)| (name.into(), FieldType::new(code).with_flen(flen)))
-    .collect();
-    Ok(StmtOutput::Rows { columns, rows })
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -820,29 +802,6 @@ fn map_brie_err(
     }
 }
 
-/// Go `buildBackupRestoreSchema`'s columns (`buildColumnWithName`:
-/// unsigned on every type but VARCHAR).
-fn backup_restore_columns(kind: BrieKind) -> Vec<(String, FieldType)> {
-    let column = |name: &str, code: FieldTypeCode, flen: i64| {
-        let mut ft = FieldType::new(code).with_flen(flen);
-        if code != FieldTypeCode::Varchar {
-            ft.set_flag(tidb_datatype::FieldTypeFlags::UNSIGNED);
-        }
-        (name.to_owned(), ft)
-    };
-    let mut columns = vec![
-        column("Destination", FieldTypeCode::Varchar, 255),
-        column("Size", FieldTypeCode::LongLong, 20),
-        column("BackupTS", FieldTypeCode::LongLong, 20),
-    ];
-    if kind == BrieKind::Restore {
-        columns.push(column("Cluster TS", FieldTypeCode::LongLong, 20));
-    }
-    columns.push(column("Queue Time", FieldTypeCode::Datetime, 19));
-    columns.push(column("Execution Time", FieldTypeCode::Datetime, 19));
-    columns
-}
-
 /// Go `BRIEExec.Next`: queues the task, waits for the node's one BRIE
 /// worker, runs it, and answers its row. `SHOW BACKUPS` sees it meanwhile.
 pub fn brie_next(
@@ -850,7 +809,7 @@ pub fn brie_next(
     mut exec: BRIEExec,
     conn_id: u64,
     killer: Arc<tidb_sqlkiller::SqlKiller>,
-) -> Result<StmtOutput, DriverError> {
+) -> Result<Vec<Vec<Datum>>, DriverError> {
     let services = keyspace::StatementBrie::current()?;
     services.configure(&mut exec);
     let bq = &services.queue;
@@ -946,7 +905,7 @@ pub fn brie_next(
     }
     row.push(queue_time);
     row.push(exec_time);
-    Ok(StmtOutput::Rows { columns: backup_restore_columns(kind), rows: vec![row] })
+    Ok(vec![row])
 }
 
 /// Go `ast.BRIEKind.String`.

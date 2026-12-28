@@ -23,7 +23,6 @@
 //! supplying the same storage capabilities. Bootstrap and catalog reloads run
 //! against that store; no PD or etcd connection is needed.
 
-use crate::domain::cluster_session_node::DomainLoginPolicy as _;
 use std::sync::Arc;
 
 use tidb_copr::cop_paging::CopRuntimeConfig;
@@ -255,20 +254,16 @@ pub struct UnistoreClusterStack {
     /// Go `InitDistTaskLoop`'s loop where the stack's owner started one;
     /// declared first so it stops before the domain closes.
     pub dist_task_loop: Option<tidb_domain_core::domain::dist_task::DistTaskLoop>,
-    /// Go `PollTiFlashRoutine`, which the DDL runs on every store. Declared
-    /// first so it stops before the domain closes the DDL and sessions a
-    /// pass may be using (Go's `Domain.Close` cancels the routine's context
-    /// first).
-    pub _tiflash_replica_poll: tidb_ddl::tiflash_replica_manager::TiFlashReplicaPoller,
+    /// The loops over the domain, stopped before it closes.
+    pub loops: crate::domain::new_domain::SessionLoops,
+    /// The domain's own loops.
+    pub workers: crate::domain::new_domain::DomainWorkers,
     /// The stack's domain.
     pub factory: Arc<tidb_domain_core::domain::Domain>,
     /// The schema version the stack bootstrapped to.
     pub schema_version: i64,
     /// The node's statistics cache.
     pub stats: Arc<tidb_stats_handle_syncload::stats_watch::SharedStats>,
-    /// Go `updateStatsWorker` and its siblings.
-    pub _stats_maintenance:
-        Option<tidb_domain_core::domain::stats_maintenance::StatsMaintenanceWorker>,
     /// The `engine=tiflash` stores `mockstore.WithMockTiFlash` added,
     /// `(store id, address)`.
     pub mock_tiflash_stores: Vec<(u64, String)>,
@@ -280,48 +275,15 @@ pub struct UnistoreClusterStack {
     pub clean_dead_table_lock: Arc<dyn Fn(&std::collections::HashSet<String>) + Send + Sync>,
     /// Go `cluster.MockRegionManager`: the mock store's regions.
     pub mock_region_manager: Arc<tidb_unistore_tikv::region_manager::MockRegionManager>,
-    // Guards, dropped in declaration order: reload threads first, then the
-    // store they read from.
-    /// Go `Domain.loadSchemaInLoop`.
-    pub _reloader: tidb_infoschema_issyncer::catalog_watch::Syncer,
-    /// Go `LoadSysVarCacheLoop`.
-    pub _sysvar_reloader: tidb_infoschema_issyncer::reload_signal::ReloadLoop,
-    /// Go `LoadPrivilegeLoop`'s loop (`None` under `skip-grant-table`).
-    pub _privilege_reloader: Option<tidb_infoschema_issyncer::reload_signal::ReloadLoop<tidb_domain_core::cluster_privileges::PrivilegeEvent>>,
-    /// Go `loadStatsWorker`.
-    pub _stats_reloader: tidb_infoschema_issyncer::reload_signal::ReloadLoop,
-    /// Go `globalBindHandleWorkerLoop`.
-    pub _binding_reloader: tidb_bindinfo::cluster_binding_seam::BindingReloader,
-    /// Go `mdlCheckLoop` over the node's `MemSyncer`.
-    pub _schema_sync_ack: tidb_ddl::schema_sync::SchemaSyncAck,
-    /// Go `asyncLoadHistogram`.
-    pub _async_stats_loader: tidb_stats_handle_syncload::stats_watch::AsyncStatsLoader,
+    /// Go `initResourceGroupsController` over unistore's mock PD client.
+    pub resource_groups: crate::domain::new_domain::ResourceGroups<tidb_unistore::mock::StorePdClient>,
+    /// The node's registrations.
+    pub leases: crate::domain::new_domain::DomainLeases,
     /// See [`InProcessStack::rpc`].
     pub rpc: tidb_unistore::rpc::RpcClient,
     /// Go `kv.Storage` of the store: the transaction opener the bootstrap
     /// and upgrade's meta transactions run on.
     pub opener: tidb_ddl::embedded_store::InProcessOpener,
-    /// Go `initResourceGroupsController` over unistore's mock PD client.
-    pub _resource_groups: EmbeddedResourceGroups,
-}
-
-/// The embedded store's resource-groups controller, stopped when the stack
-/// drops (Go `Domain.Close`).
-pub struct EmbeddedResourceGroups {
-    store: Arc<TikvStore<tidb_unistore::mock::StorePdClient>>,
-    controller: Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
-}
-
-#[path = "unistore_node_keyspace.rs"]
-mod multi_keyspace;
-
-impl Drop for EmbeddedResourceGroups {
-    fn drop(&mut self) {
-        crate::domain::resource_groups_controller::stop_resource_groups_controller(
-            &self.store,
-            &self.controller,
-        );
-    }
 }
 
 /// Builds the wide cluster-session factory over the embedded store:
@@ -581,8 +543,6 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     mock_tiflash:usize,
     keyspace:Option<tikv_client::proto::keyspacepb::KeyspaceMeta>,
 )->Result<UnistoreClusterStack,crate::domain::real_tikv_node::RunConfiguredNodeError> {
-    use crate::domain::cluster_session_node::{RealClusterDdl, RealClusterTransactions};
-    use tidb_domain_core::domain::Domain;
     use crate::domain::real_tikv_node::RunConfiguredNodeError;
 
     let engine = RunConfiguredNodeError::Engine;
@@ -606,38 +566,16 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     let region_store: Arc<dyn tidb_kv::region_map::RegionStore> = Arc::new(
         tidb_kv::tikv_region_store::TikvRegionStore::new((*tikv_store).clone(), Vec::new()),
     );
-    // Go `affinity.InitManager(nil)`: unistore has no PD HTTP client, so the
-    // affinity groups live in the mock manager.
-    tidb_domain_affinity::init_manager(None);
-    // Go `GlobalInfoSyncerInit` without PD: the store's own info syncer,
-    // whose managers are the mocks (`mockLabelManager`,
-    // `mockPlacementManager`, `mockScheduleManager`, the mock resource
-    // manager) and which has no `pdHTTPCli`. The newest store's is also the
-    // process's; its domain keeps it (design §6.2).
+    // Go `initResourceManagerClient(nil)`: the mock resource manager.
     let info_syncer = Arc::new(tidb_domain_infosync::info_syncer::InfoSyncer::new(
         tidb_keyspace::KeyspaceCodec::keyspace_id(tikv_store.as_ref()),
     ));
-    // Go `initResourceManagerClient(nil)`: the mock resource manager.
     info_syncer.init_resource_manager_client(None);
     tidb_domain_infosync::info_syncer::set_global_info_syncer(Arc::clone(&info_syncer));
     let _info_syncer = tidb_domain_infosync::info_syncer::enter(Arc::clone(&info_syncer));
     // Go `initDomainSysVars` and `LoadSysVarCacheLoop`: the domain owns the
     // sysvar cache from here, and the SetGlobal hooks run.
     users.global_vars().arm_domain_hooks();
-    // Go `initResourceGroupsController(ctx, store.GetPDClient(), serverID)`:
-    // unistore's PD client embeds that mock, and the controller over it
-    // prices every request and response into the statement's RU details.
-    let resource_groups = EmbeddedResourceGroups {
-        controller: crate::domain::resource_groups_controller::start_resource_groups_controller_over(
-            &tikv_store,
-            0,
-            Arc::new(tidb_unistore::embedded_resource_groups::EmbeddedResourceGroupProvider::new(
-                Arc::clone(&info_syncer),
-            )),
-        )?,
-        store: Arc::clone(&tikv_store),
-    };
-
     // The bootstrap: every boot, because the store is empty every boot --
     // unless it starts from a bootstrapped image, whose resource manager
     // write is replayed instead.
@@ -648,7 +586,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         false,
     )
     .map_err(|error| engine(MysqlError::unknown(error)))?;
-    let (schema_version, bootstrap_splits) = match image {
+    let bootstrap_splits = match image {
         None => {
             let bootstrap_started = std::time::Instant::now();
             // Go `bootstrap(s)`: the owner of a fresh bootstrap disables
@@ -664,10 +602,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
                     IN_PROCESS_TIMEOUT,
                 )
                 .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
-            let schema_version = crate::bootstrap_publish::notify_committed_bootstrap(
-                schema_version,
-                None,
-            )
+            crate::bootstrap_publish::notify_committed_bootstrap(schema_version, None)
             .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
             crate::bootstrap_publish::log_bootstrap_successful(bootstrap_started);
             crate::upgrade_run::finish_bootstrap(&crate::bootstrap::TxnUpgradeStore::new(
@@ -675,7 +610,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
                 IN_PROCESS_TIMEOUT,
             ))
             .map_err(|error| engine(MysqlError::unknown(error)))?;
-            (schema_version, bootstrap_splits)
+            bootstrap_splits
         }
         Some(image) => {
             if let Some(update) = &image.resource_group_update {
@@ -683,7 +618,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
                     .apply()
                     .map_err(|error| engine(MysqlError::unknown(error)))?;
             }
-            (image.schema_version, image.splits.clone())
+            image.splits.clone()
         }
     };
     // Go `EnableSplitTableRegion` (config `split-table`): the bootstrap cut
@@ -691,11 +626,6 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     if tidb_ddl::ENABLE_SPLIT_TABLE_REGION.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         tidb_ddl::pre_split::split_bootstrap_tables(region_store.as_ref(), &bootstrap_splits);
     }
-
-
-    let (startup, startup_lease_grant_ts) =
-        tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(&opener, IN_PROCESS_TIMEOUT)
-            .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
 
     // The bootstrap persisted the system time zone and the global-variable
     // rows this instant; reading them back through the same seam is the
@@ -712,332 +642,64 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     // rebases through. Its requests name the Nullspace keyspace.
     let auto_id_service: Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc> =
         tidb_autoid_service::Service::mock_for_test(Arc::new(opener.clone()), u32::MAX);
-    // One registry for the whole node: sessions' INSERTs, the DDL owner's and
-    // the statistics writers' `mysql.*` rows, and the reload's rebases.
-    let node_auto_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> = Arc::new(
-        tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone(), IN_PROCESS_TIMEOUT)
-            .with_service(Arc::clone(&auto_id_service)),
-    );
-    let (catalog, reloader, schema_validator) =
-        crate::domain::real_tikv_node::spawn_catalog_reloader(
-            startup,
-            startup_lease_grant_ts,
-            opener.clone(),
-            config.schema_lease,
-            Arc::clone(&node_auto_ids),
-        )
-        .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
-    let stats = crate::domain::real_tikv_node::new_node_stats()
-        .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
-
-
-    let peer_store = (*tikv_store).clone();
-    // Go's CLUSTER_INFO retrievers over the embedded store.
-    let store_discovery: Arc<dyn tidb_domain::cluster_topology::ClusterDiscovery> = Arc::new(
-        tidb_domain::cluster_discovery::EmbeddedStoreDiscovery::new((*tikv_store).clone()),
-    );
-    // Go mockstore's `GetMPPClient`: copr's `MPPClient` over the embedded
-    // store's RPC client.
-    let mpp_client: Arc<dyn tidb_kv::MppClient> = {
-        let catalog = Arc::clone(&catalog);
-        Arc::new(tidb_copr::mpp_client::MPPClient::new(
-            (*tikv_store).clone(),
-            move || catalog.get_latest().schema_meta_version(),
-        ))
-    };
     let copr_cache = tidb_copr::copr_cache::CoprCache::from_config(
         &tidb_config::tikvcfg::get_global_config().tikv_client.copr_cache,
     )
     .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
-    let transport_factory = Arc::new(InProcessReadSessionFactory { tikv_store, copr_cache });
-    // This node's own server-info record: the id Go mints with `uuid.New()`
-    // for its DDL owner, and the address/ports/labels a peer would read.
-    // With no etcd client the syncer publishes nothing and answers reads
-    // with this node alone -- Go's `etcdCli == nil` path, and exactly what
-    // `information_schema.TIDB_SERVERS_INFO` shows on a single node.
-    let server_info = Arc::new(
-        tidb_domain_serverinfo::serverinfo_syncer::Syncer::new_with_status_endpoint_claim(
-            crate::domain::serverinfo_etcd::get_server_info(config),
-            None,
-            config.report_status,
+    let options = crate::domain::new_domain::DomainOptions {
+        config,
+        users,
+        opener,
+        txn_timeout: IN_PROCESS_TIMEOUT,
+        read_timeout: IN_PROCESS_TIMEOUT,
+        process_identity: None,
+        connection_ids: None,
+        info_syncer: Arc::clone(&info_syncer),
+        etcd: None,
+        unprefixed_etcd: None,
+        auto_id_service,
+        region_store,
+        kv_client: Arc::new(tidb_copr::cop_client::CopClient::new(Arc::new(InProcessReadSessionFactory {
+            tikv_store: Arc::clone(&tikv_store),
+            copr_cache,
+        }))),
+        discovery: Arc::new(tidb_domain::cluster_discovery::EmbeddedStoreDiscovery::new((*tikv_store).clone())),
+        resource_group_provider: Arc::new(
+            tidb_unistore::embedded_resource_groups::EmbeddedResourceGroupProvider::new(Arc::clone(&info_syncer)),
         ),
-    );
-    // Go `GlobalInfoSyncerInit`: the process's global info syncer.
-    tidb_domain_serverinfo::serverinfo_syncer::set_global_syncer(Some(Arc::clone(&server_info)));
-    // Go `InfoSyncer.serverInfoSyncer`: the domain's statements read their
-    // keyspace's members through it (design §6.2).
-    info_syncer.init_server_info_syncer(Some(Arc::clone(&server_info)));
-    let stats_owner: Arc<dyn tidb_owner::Manager> = Arc::new(tidb_owner::MockManager::new(
-        tidb_owner::Context::background(),
-        server_info.get_local_server_info().static_info.id.clone(),
-        // Go Domain.NewOwnerManager supplies store.UUID(). Opener clones
-        // share this store authority, while independent embedded stores do not.
-        Some(&format!("embedded-authority-{}", opener.authority_id())),
-        crate::domain::cluster_session_node::STATS_OWNER_KEY,
-    ));
-    let kv_client: Arc<dyn tidb_kv::Client> = Arc::new(
-        tidb_copr::cop_client::CopClient::new(transport_factory),
-    );
-    let binding_owner_id = server_info.get_local_server_info().static_info.id.clone();
-    // Go `NewDomain` without etcd: `NewMemSyncer`, and `mdlCheckLoop`
-    // acknowledging a job once no transaction holds its tables at an older
-    // version -- the owner's `WaitVersionSynced` waits on it.
-    let schema_pins = Arc::new(tidb_ddl::schema_sync::SchemaPinRegistry::default());
-    let min_job_id_refresher = Arc::new(tidb_ddl_systable::MinJobIdRefresher::new());
-    // Go `Syncer.sysSessionPool` (see `cluster_stack`).
-    let ddl_session_pool = Arc::new(crate::ddl_session_pool::NodeDdlSessionPool::mock_storage());
-    // Go creates the syncer in `NewDomain` and starts `mdlCheckLoop` in
-    // `Domain.Start`, once the system sessions exist: after the bind below.
-    let schema_sync_ack = tidb_ddl::schema_sync::SchemaSyncAck::initialize(
-        None,
-        server_info.get_local_server_info().static_info.id,
-        Arc::clone(&server_info),
-    )
-    .map_err(|error| engine(MysqlError::unknown(error)))?;
-    let start_mdl_check_loop = {
-        let (catalog, pins, refresher, validator) = (
-            Arc::clone(&catalog),
-            Arc::clone(&schema_pins),
-            Arc::clone(&min_job_id_refresher),
-            Arc::clone(&schema_validator),
-        );
-        let (waker, stats) = (reloader.waker(), reloader.stats_source());
-        let sessions = Arc::clone(&ddl_session_pool);
-        move |ack: tidb_ddl::schema_sync::SchemaSyncAck| {
-            ack.start(
-                catalog,
-                sessions as _,
-                pins,
-                refresher,
-                validator,
-                waker,
-                stats,
-                tidb_ddl::schema_sync::mdl_check_look_duration(),
-            )
-            .map_err(|error| engine(MysqlError::unknown(error)))
-        }
+        global_config_pd: None,
+        ddl_id: None,
+        // Go's mockstore reports none, so the DDL layer emulates it.
+        support_delete_range: false,
+        cross_keyspaces: false,
+        spill_storage,
+        memory_arbitrator,
     };
-    let cluster_ddl = Arc::new(
-        RealClusterDdl::new(
-            opener.clone(),
-            Arc::clone(&catalog),
-            IN_PROCESS_TIMEOUT,
-            // No etcd: schema changes announce themselves to nobody, and the
-            // reload tick above is the only follower -- correct for one node.
-            None,
-            Arc::clone(&server_info),
-            Some(schema_sync_ack.syncer()),
-            Arc::clone(&schema_validator),
-            min_job_id_refresher,
-            Arc::clone(&ddl_session_pool) as _,
-            Arc::clone(&node_auto_ids),
-        )
-        .with_auto_ids(auto_id_service)
-        .with_region_store(Arc::clone(&region_store)),
-    );
-
-    let analyze: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze> = Arc::new(
-        tidb_executor::cluster_analyze_seam::RealClusterAnalyze::new(
-            Arc::new(opener.clone()),
-            Arc::clone(&stats),
-            IN_PROCESS_TIMEOUT,
-            config.stats_lease.slow_save_interval(),
-        ),
-    );
-    let tiflash_replica_control: Arc<dyn tidb_ddl::tiflash_replica_manager::TiFlashReplicaControl> =
-        Arc::clone(&cluster_ddl) as _;
+    let domain = crate::domain::new_domain::new_domain(&options, tidb_ddl::StartMode::Normal)?;
+    let loops = crate::domain::new_domain::bootstrap_session_impl(&options, &domain)?;
     let set_tiflash_poll: Arc<dyn Fn(bool) + Send + Sync> = {
-        let ddl = Arc::clone(&cluster_ddl);
+        let ddl = Arc::clone(&domain.ddl);
         Arc::new(move |enable| if enable { ddl.enable_tiflash_poll() } else { ddl.disable_tiflash_poll() })
     };
     let clean_dead_table_lock: Arc<dyn Fn(&std::collections::HashSet<String>) + Send + Sync> = {
-        let ddl = Arc::clone(&cluster_ddl);
+        let ddl = Arc::clone(&domain.ddl);
         Arc::new(move |alive_servers| ddl.clean_dead_table_lock_for_test(alive_servers))
     };
-    let tiflash_catalog = Arc::clone(&catalog);
-    let factory = Domain::new(
-        Arc::new(RealClusterTransactions::new(
-            opener.clone(),
-            IN_PROCESS_TIMEOUT,
-        )),
-        Arc::clone(&cluster_ddl) as _,
-        Arc::new(tidb_domain_core::cluster_account_seam::RealClusterAccountWriter::new(
-            users.accounts(),
-            None,
-        )),
-        Arc::new(crate::cluster_sysvar_writer::RealClusterSysvarWriter::new(
-            Arc::new(opener.clone()),
-            users.global_vars(),
-            IN_PROCESS_TIMEOUT,
-            None,
-            Arc::clone(&ddl_session_pool) as _,
-        )),
-        catalog,
-        users.accounts(),
-        users.global_vars(),
-        Arc::clone(&stats),
-        Arc::clone(&node_auto_ids),
-        crate::domain::cluster_session_node::open_pool_session,
-    )
-    .with_kv_client(kv_client)
-    .with_mpp_client(mpp_client)
-    .with_region_store(region_store)
-    .with_server_info(Arc::clone(&server_info))
-    .with_cluster_topology(Arc::new(tidb_domain::cluster_topology::ClusterTopology::new(
-        server_info,
-        Some(store_discovery),
-    )))
-    // No etcd: the standalone server ID, as Go's Domain allocator names.
-    .with_connection_ids(tidb_domain_core::connection_ids::new_connection_id_allocator(
-        &config.global_config,
-        None,
-    ))
-    .with_stats_owner(stats_owner)
-    .with_schema_pins(schema_pins)
-    // Go `NewDomain`: the domain's one validator, which every session's
-    // commit and `DDLExec.toErr` check against.
-    .with_schema_validator(Arc::clone(&schema_validator));
-    let factory = match spill_storage {
-        Some(storage) => factory.with_spill_storage(storage),
-        None => factory,
-    };
-    let factory = match memory_arbitrator {
-        Some(arbitrator) => factory.with_mem_arbitrator(arbitrator),
-        None => factory,
-    };
-    factory.set_stats_lease(config.stats_lease.slow_save_interval());
-    factory.install_store_keyspace(opener.store().get_keyspace().to_owned());
-    factory.install_info_syncer(Arc::clone(&info_syncer));
-    // Go `dom.ResourceGroupsController()`: the domain's statements read its
-    // controller.
-    crate::domain::resource_groups_controller::bind_resource_groups_controller(
-        &factory,
-        &resource_groups.controller,
-    );
-    let factory = factory.shared();
-    // Go `initResourceGroupsController`'s runaway manager over unistore's
-    // mock PD client; `Domain.Start` runs its loops.
-    crate::domain::resource_groups_controller::start_runaway_manager(
-        &factory,
-        &resource_groups.store,
-        &resource_groups.controller,
-    );
-    crate::domain::cluster_session_node::NodeServices::new(analyze)
-    .with_cluster_peer_client(Arc::new(tidb_executor::cluster_peer::ClusterPeerClient::new(
-        peer_store,
-    )))
-    .with_cluster_config_client(Arc::new(
-        tidb_executor::cluster_config::ClusterConfigClient::new(&config.cluster_security)
-            .map_err(|error| engine(MysqlError::unknown(error)))?,
-    ))
-    .with_cluster_diagnostics_client(Arc::new(
-        tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(
-            &config.cluster_security,
-            tidb_kv::driver::tikv_store::process_io_runtime()
-                .map_err(|error| engine(MysqlError::unknown(error)))?,
-        )
-            .map_err(|error| engine(MysqlError::unknown(error)))?,
-    ))
-    .bind(&factory);
-    // The pool's sessions are the node's, so it is bound once the node's
-    // session services are, and the DDL that uses them starts then.
-    ddl_session_pool.bind(&factory);
-    // Go's mockstore reports no delete-range support, so the DDL layer
-    // emulates it.
-    cluster_ddl
-        .new_del_range_manager()
-        .and_then(|()| cluster_ddl.start(tidb_ddl::StartMode::Bootstrap, config.run_ddl))
-        .map_err(|error| engine(MysqlError::unknown(error)))?;
-    let schema_sync_ack = start_mdl_check_loop(schema_sync_ack)?;
-    crate::domain::real_tikv_node::new_privilege_handle(&users, factory.advanced_sys_session_pool());
-    // Go `LoadPrivilegeLoop`, before `LoadSysVarCacheLoop` (`bootstrapSessionImpl`).
-    let privilege_reloader = crate::domain::real_tikv_node::load_privilege_loop(config, users, &factory)?;
-    // Go `LoadSysVarCacheLoop`, started once the domain's sessions exist.
-    let sysvar_reloader = tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop(
-        users.global_vars(),
-        factory.advanced_sys_session_pool(),
-        crate::domain::real_tikv_node::sysvar_reload_interval(config.schema_lease),
-    )
-    .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
-    // Go `InitBindingHandle`, after the sysvar cache.
-    let binding_reloader = crate::domain::cluster_session_node::init_binding_handle(
-        &factory,
-        Arc::new(tidb_owner::MockManager::new(
-            tidb_owner::Context::background(),
-            binding_owner_id,
-            Some(&format!("embedded-authority-{}", opener.authority_id())),
-            "/tidb/bindinfo/owner",
-        )),
-    )
-    .map_err(|error| engine(MysqlError::unknown(error)))?;
-    // Go `BootstrapSession`: extension bootstrap follows InitBindingHandle.
-    crate::extensionimpl::bootstrap::bootstrap(Arc::new(tidb_sqlexec::BackgroundContext), &factory)
-        .map_err(|error| engine(MysqlError::unknown(error)))?;
-    // Go `UpdateTableStatsLoop`, after the binding handle.
-    let (stats_reloader, async_stats_loader) = crate::domain::real_tikv_node::spawn_node_stats(
-        Arc::clone(&stats),
-        Arc::clone(&factory.catalog),
-        config.stats_lease,
-        factory.advanced_sys_session_pool(),
-        factory.load_workers(),
-    )
-    .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
-    // Go `UpdateTableStatsLoop`: the statistics owner, whose listener is the
-    // DDL notifier that delivers DDL events to the stats handle, campaigns
-    // when `tidb_enable_stats_owner` is on -- in every domain, testkit's too.
-    factory
-        .start_stats_owner(config.stats_lease)
-        .map_err(|error| engine(MysqlError::unknown(format!("campaign stats owner failed: {error}"))))?;
-    factory.attach_login_storage(&users);
-    let stack_opener = opener.clone();
-    factory.install_bdr_role_store(
-        Arc::new(opener),
-        IN_PROCESS_TIMEOUT,
-        Arc::clone(&ddl_session_pool) as _,
-    );
-    factory.load_signing_cert_loop(
-        &config.global_config.security.session_token_signing_cert,
-        &config.global_config.security.session_token_signing_key,
-    );
-
-    let stats_maintenance =
-        tidb_domain_core::domain::stats_maintenance::StatsMaintenanceWorker::start(
-            &factory,
-            config.stats_lease,
-            config.schema_lease,
-            async_stats_loader.initialization(),
-        )
-        .map_err(|error| engine(MysqlError::unknown(error)))?;
-
-    let tiflash_replica_poll =
-        tidb_ddl::tiflash_replica_manager::TiFlashReplicaManager::new(tiflash_catalog, tiflash_replica_control)
-            .in_keyspace(tidb_ddl::tiflash_replica_manager::KeyspaceScope {
-                info_syncer: Arc::clone(&info_syncer),
-                vardef: users.global_vars().vardef(),
-            })
-            .spawn();
-
     Ok(UnistoreClusterStack {
         dist_task_loop: None,
-        factory,
-        schema_version,
-        stats,
-        _stats_maintenance: stats_maintenance,
+        loops,
+        workers: domain.workers,
+        stats: Arc::clone(&domain.factory.stats),
+        factory: domain.factory,
+        schema_version: domain.schema_version,
         mock_tiflash_stores,
         set_tiflash_poll,
         clean_dead_table_lock,
-        mock_region_manager: Arc::clone(&regions),
-        _tiflash_replica_poll: tiflash_replica_poll,
-        _reloader: reloader,
-        _sysvar_reloader: sysvar_reloader,
-        _privilege_reloader: privilege_reloader,
-        _stats_reloader: stats_reloader,
-        _binding_reloader: binding_reloader,
-        _schema_sync_ack: schema_sync_ack,
-        _async_stats_loader: async_stats_loader,
+        mock_region_manager: regions,
+        resource_groups: domain.resource_groups,
+        leases: domain.leases,
         rpc,
-        opener: stack_opener,
-        _resource_groups: resource_groups,
+        opener: options.opener,
     })
 }
 

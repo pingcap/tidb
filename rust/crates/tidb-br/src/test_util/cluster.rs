@@ -28,7 +28,7 @@ use tidb_sqlescape::SqlArg;
 use crate::errors::{self, Result};
 use crate::glue::{
     CreateTableConfig, Domain, GlobalIdAllocator, Glue, GlueClient, InfoSchema, LabelRule,
-    MetaUpdate, Progress, Session, Storage,
+    Progress, Session, Storage,
 };
 
 /// What the cluster holds and what was done to it.
@@ -59,7 +59,7 @@ pub struct ClusterState {
     /// `LoadStatsFromJSONConcurrently` inputs: `(table, [physical ID])`.
     pub partition_stats_loaded: Vec<(String, Vec<i64>)>,
     /// `SaveMetaToStorage` batches.
-    pub meta_updates: Vec<Vec<MetaUpdate>>,
+    pub meta_updates: Vec<Vec<tidb_stats_handle_types::MetaUpdate>>,
     /// `UpdateLabelRules` set-rule IDs per call.
     pub label_patches: Vec<Vec<String>>,
     /// `NotifyUpdateAllUsersPrivilege` calls.
@@ -352,7 +352,7 @@ impl Domain for MockCluster {
         ));
         Ok(())
     }
-    fn save_meta_to_storage(&self, updates: &[MetaUpdate]) -> Result<()> {
+    fn save_meta_to_storage(&self, updates: &[tidb_stats_handle_types::MetaUpdate]) -> Result<()> {
         self.state().meta_updates.push(updates.to_vec());
         Ok(())
     }

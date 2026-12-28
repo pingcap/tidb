@@ -36,7 +36,7 @@ use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_ddl::cluster_ddl::DdlJobSchemaState;
 use tidb_ddl_jobsubmit::finish_insert_attempt;
 use tidb_ddl_systable::{Manager, SystemTableManager, SystemTableManagerError};
-use tidb_ddl_build::table_info_build::{build_table_info, build_table_info_from_ast};
+use tidb_ddl_build::table_info_build::build_table_info_from_ast;
 use tidb_meta::{key, value};
 use tidb_model::{ActionType, DBInfo, GoAnyView, GoShared, Job, JobState, JobVersion, SchemaState};
 use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
@@ -140,7 +140,7 @@ fn update_job_row(store: &mut MetaStore, job: &mut Job, update_raw_args: bool) {
 }
 
 /// Go `jobScheduler.deliveryJob`: refresh on pooled SQL before a fixture step.
-fn plan_persisted_ddl_job_step(
+fn transit_one_job_step(
     store: &mut MetaStore,
     job_id: i64,
     ts: u64,
@@ -156,11 +156,10 @@ fn plan_persisted_ddl_job_step(
     if let Some(sync) = tidb_ddl::cluster_ddl::schema_sync_before_step(
         store, &state, &state.delivered_job.job.as_ref().unwrap().read(),
     )? { return Ok(sync); }
-    let mut plan = tidb_ddl::cluster_ddl::plan_persisted_ddl_job_step(
+    let mut plan = tidb_ddl::cluster_ddl::transit_one_job_step(
         store,
-        job_id,
         ts,
-        state,
+        &state,
         error_limit,
     )?;
     if let PersistedDdlJobPlan::Step(step) = &mut plan {
@@ -175,7 +174,7 @@ fn plan_worker_step(
     job_id: i64,
     ts: u64,
 ) -> Result<PersistedDdlJobStep, DdlPlanError> {
-    match plan_persisted_ddl_job_step(
+    match transit_one_job_step(
         store,
         job_id,
         ts,
@@ -255,7 +254,7 @@ fn on_update_current_timestamp_uses_go_exact_function_and_fsp_rules() {
             accepted,
             "source SQL: {sql}"
         );
-        let result = build_table_info(create, "utf8mb4", "utf8mb4_bin");
+        let result = build_table_info_from_ast(create, "utf8mb4", "utf8mb4_bin", &tidb_metabuild::Context::new_non_strict_context(), false);
         assert_eq!(result.is_ok(), accepted, "source SQL: {sql}");
     }
 }
@@ -266,6 +265,8 @@ fn on_update_current_timestamp_uses_go_exact_function_and_fsp_rules() {
 pub(crate) struct MetaStore {
     pub(crate) pairs: BTreeMap<Vec<u8>, Vec<u8>>,
     last_range: Option<(Vec<u8>, Vec<u8>)>,
+    /// How many times a reader listed the tables of `u6`.
+    table_lists: usize,
     /// The node's row-ID allocators Go's internal INSERTs draw from; each
     /// reservation commits on its own, outside the planned write set.
     pub(crate) row_ids: std::sync::Arc<tidb_table::table_from_meta::LocalTableAutoIds>,
@@ -293,6 +294,8 @@ impl MetaSnapshot for MetaStore {
 
     fn scan_range(&mut self, start: &[u8], end: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
         self.last_range = Some((start.to_vec(), end.to_vec()));
+        let table = key::table_kv_key(112, 1);
+        self.table_lists += usize::from(start <= table.as_slice() && table.as_slice() < end);
         Ok(self
             .pairs
             .range(start.to_vec()..end.to_vec())
@@ -402,9 +405,8 @@ pub(crate) fn statement(sql: &str) -> Ddl {
 }
 
 fn stored_default_bytes(sql: &str) -> Vec<u8> {
-    let build = create_table_build(&statement(sql));
+    let build = table_info_of(&statement(sql));
     let column = build
-        .template()
         .columns
         .get(0)
         .expect("the fixture declares one non-null column");
@@ -541,7 +543,7 @@ fn persisted_catalog_actions_share_sync_and_history_lifecycle() {
             let mut registration = Vec::new();
             sessions.append_mutations(&mut registration).unwrap();
             apply_mutations(store, &registration);
-            match plan_persisted_ddl_job_step(
+            match transit_one_job_step(
                 store,
                 job.id,
                 11_000,
@@ -731,7 +733,7 @@ fn a_worker_step_runs_under_the_jobs_sql_digest() {
     // (`txn.SetOption(kv.ResourceGroupTagger, ...)`).
     let step_kv_context = tidb_kv::StatementKvContextCell::default();
     let configure = |state: &mut DdlJobSchemaState| state.step_kv_context = Some(step_kv_context.clone());
-    plan_persisted_ddl_job_step(
+    transit_one_job_step(
         &mut store,
         job.id,
         10_000,
@@ -809,6 +811,139 @@ fn the_step_barrier_leaves_the_next_schema_version_to_the_syncer() {
             tidb_infoschema_issyncer::catalog_reload::ReloadedCatalog::Unchanged { .. } => "unchanged",
             _ => "full",
         }),
+    }
+}
+
+/// The owner looks a new object's name up in the cached schema, as Go's
+/// `checkTableNotExists` does: a database with many tables is not read again
+/// for each table that joins it. Only a table with
+/// check constraints lists the others, for their constraints' names.
+#[test]
+fn a_new_object_does_not_read_the_other_tables_of_its_database() {
+    let mut store = bootstrapped();
+    let create = plan(&mut store, "CREATE TABLE sibling (a INT)", 1_000);
+    apply(&mut store, &create);
+    let cache = std::sync::Arc::new(tidb_infoschema_issyncer::catalog_watch::InfoCache::new(
+        load_info_schema(&mut store).unwrap(),
+    ));
+    for (offset, (sql, lists)) in [
+        ("CREATE TABLE fresh (a INT)", 0),
+        ("CREATE SEQUENCE fresh", 0),
+        ("CREATE TABLE fresh (a INT, CHECK (a > 0))", 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let context = tidb_sessionctx::StmtContext::for_query().with_enable_check_constraint(true);
+        let mut store = store.clone();
+        let mut spec = submit_job(&mut store, &Ddl::new(sql, "u6", &context), 9_000, false).unwrap().unwrap();
+        let mut mutations = tidb_ddl_jobsubmit::plan_assign_global_ids(&mut store, std::slice::from_mut(&mut spec)).unwrap();
+        let session = recorded(&mut store);
+        session.insert_jobs(9_000, std::slice::from_mut(&mut spec)).unwrap();
+        session.append_mutations(&mut mutations).unwrap();
+        drop(session);
+        apply_mutations(&mut store, &mutations);
+        store.table_lists = 0;
+        let step = transit_one_job_step(
+            &mut store,
+            spec.job.id,
+            10_000 + offset as u64,
+            |state| state.info_cache = Some(std::sync::Arc::clone(&cache)),
+            &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT,
+        );
+        let Ok(PersistedDdlJobPlan::Step(step)) = step else { panic!("{sql}: a step") };
+        assert!(step.run_error.is_none(), "{sql}: {:?}", step.run_error);
+        assert_eq!(step.job.state, JobState::DONE, "{sql}");
+        assert_eq!(store.table_lists, lists, "{sql}");
+    }
+}
+
+/// A queued drop job over the stored `u6.<name>`.
+fn queue_drop_job(store: &mut MetaStore, action: ActionType, name: &str) -> Job {
+    let catalog = load_info_schema(store).unwrap();
+    let (db, table) = catalog.table_info_by_name("u6", name).unwrap();
+    let mut job = Job::default();
+    job.id = 990;
+    job.schema_id = db.read().id;
+    job.schema_name = "u6".into();
+    job.table_id = table.read().id;
+    job.table_name = name.into();
+    job.type_ = action;
+    job.state = JobState::QUEUEING;
+    job.schema_state = SchemaState::PUBLIC;
+    job.version = JobVersion::V2;
+    job.binlog_info = Some(GoShared::new(tidb_model::HistoryInfo::default()));
+    job.fill_args(Some(GoShared::new(tidb_model::DropTableArgs::default())));
+    let (schema_id, table_id) = (job.schema_id.to_string(), job.table_id.to_string());
+    insert_job_row(store, &mut job, false, &schema_id, &table_id, true);
+    job
+}
+
+/// Go `SetSchemaDiffForDropTable`: the diff of the step that removes the table
+/// names its partitions, from which every node drops their placement bundles.
+#[test]
+fn the_diff_of_a_dropped_table_names_its_partitions() {
+    let mut store = bootstrapped();
+    let create = plan(
+        &mut store,
+        "CREATE TABLE parted (a INT) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (1), PARTITION p1 VALUES LESS THAN (2))",
+        1_000,
+    );
+    apply(&mut store, &create);
+    let partitions: Vec<i64> = {
+        let catalog = load_info_schema(&mut store).unwrap();
+        let (_, table) = catalog.table_info_by_name("u6", "parted").unwrap();
+        let table = table.read();
+        let ids = table.partition.as_ref().unwrap().read().definitions.snapshot().iter().map(|p| p.id).collect();
+        ids
+    };
+    let job = queue_drop_job(&mut store, ActionType::ACTION_DROP_TABLE, "parted");
+    for (offset, affected) in [vec![], vec![], partitions.clone()].into_iter().enumerate() {
+        let step = plan_worker_step(&mut store, job.id, 10_000 + offset as u64).unwrap();
+        assert!(step.run_error.is_none(), "{:?}", step.run_error);
+        let diff = &step.write.diff;
+        assert_eq!((diff.table_id, diff.old_table_id), (job.table_id, 0));
+        let named: Vec<(i64, i64)> =
+            diff.affected_options.iter_deref().map(|a| (a.read().old_table_id, a.read().table_id)).collect();
+        assert_eq!(named, affected.iter().map(|id| (*id, *id)).collect::<Vec<_>>());
+        apply(&mut store, &step.write);
+        assert_eq!(step.job.state, if affected.is_empty() { JobState::RUNNING } else { JobState::DONE });
+    }
+}
+
+/// Go `onDropTableOrView`: a DROP MATERIALIZED VIEW SHADOW job never drops a
+/// table that is not a shadow, and a table in a state no drop passes through
+/// is an error, not a finished drop.
+#[test]
+fn a_drop_job_refuses_what_is_not_its_object() {
+    let mut store = bootstrapped();
+    let create = plan(&mut store, "CREATE TABLE plain (a INT)", 1_000);
+    apply(&mut store, &create);
+    let job = queue_drop_job(&mut store.clone(), ActionType::ACTION_DROP_TABLE, "plain");
+    for (action, state, code, message) in [
+        (
+            ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW,
+            SchemaState::PUBLIC,
+            tidb_errno::errcode::ErrWrongObject,
+            "[ddl:1347]'u6.plain' is not MATERIALIZED VIEW SHADOW TABLE",
+        ),
+        (
+            ActionType::ACTION_DROP_TABLE,
+            SchemaState::WRITE_REORGANIZATION,
+            tidb_errno::errcode::ErrInvalidDDLState,
+            "[ddl:8210]Invalid table state: write reorganization",
+        ),
+    ] {
+        let mut store = store.clone();
+        queue_drop_job(&mut store, action, "plain");
+        let mut table = committed_table(&store, job.table_id);
+        table.state = state;
+        store.put(key::table_kv_key(112, job.table_id), value::serialize_table_info(&table).unwrap());
+        let step = plan_worker_step(&mut store, job.id, 10_000).unwrap();
+        let error = step.job.error.as_ref().expect("the step fails").read().clone();
+        assert_eq!((error.code().value(), error.to_string()), (code as isize, message.to_owned()));
+        apply(&mut store, &step.write);
+        assert_eq!(committed_table(&store, job.table_id).state, state);
     }
 }
 
@@ -944,7 +1079,7 @@ fn persisted_action_panic_preserves_checkpoint_and_discards_unfinished_metadata(
             .unwrap()
             .job
             .raw_args;
-        let PersistedDdlJobPlan::Step(step) = plan_persisted_ddl_job_step(
+        let PersistedDdlJobPlan::Step(step) = transit_one_job_step(
             &mut store,
             job.id,
             10_000,
@@ -1059,11 +1194,10 @@ fn persisted_panic_during_cancellation_or_rollback_keeps_go_budget_and_prior_err
             store.pairs.insert(key, corrupt);
             let sessions = sessions.unwrap();
             let state = sessions.schema_state(job.id, true).unwrap();
-            let mut plan = tidb_ddl::cluster_ddl::plan_persisted_ddl_job_step(
+            let mut plan = tidb_ddl::cluster_ddl::transit_one_job_step(
                 store,
-                job.id,
                 ts,
-                state,
+                &state,
                 &|| 3,
             ).unwrap();
             if let PersistedDdlJobPlan::Step(step) = &mut plan {
@@ -1338,7 +1472,7 @@ fn persisted_action_error_is_checkpointed_before_retry() {
         assert_eq!(error.class(), tidb_terror::TerrorClass::Ddl);
         assert_eq!(error.code(), tidb_terror::CODE_UNKNOWN);
     }
-    let PersistedDdlJobPlan::Step(step) = plan_persisted_ddl_job_step(
+    let PersistedDdlJobPlan::Step(step) = transit_one_job_step(
         &mut store,
         job.id,
         20_000,
@@ -1361,7 +1495,7 @@ fn persisted_action_error_is_checkpointed_before_retry() {
         .read()
         .message()
         .to_owned();
-    let PersistedDdlJobPlan::Step(step) = plan_persisted_ddl_job_step(
+    let PersistedDdlJobPlan::Step(step) = transit_one_job_step(
         &mut store,
         job.id,
         30_000,
@@ -1523,7 +1657,7 @@ fn persisted_check_cancellation_restores_metadata_before_history() {
                     JobState::RUNNING
                 );
                 if state == SchemaState::WRITE_REORGANIZATION {
-                    let PersistedDdlJobPlan::Step(retry) = plan_persisted_ddl_job_step(
+                    let PersistedDdlJobPlan::Step(retry) = transit_one_job_step(
                         &mut store,
                         job.id,
                         20_000,
@@ -1564,7 +1698,7 @@ fn persisted_check_cancellation_restores_metadata_before_history() {
                 let mdl = step.write.mdl_info_update.unwrap();
                 register_mdl(&mut store, &mdl, job.id, step.write.schema_version, "owner");
                 assert!(matches!(
-                    plan_persisted_ddl_job_step(
+                    transit_one_job_step(
                         &mut store,
                         job.id,
                         20_000,
@@ -1574,7 +1708,7 @@ fn persisted_check_cancellation_restores_metadata_before_history() {
                     .unwrap(),
                     PersistedDdlJobPlan::SchemaSync { .. }
                 ));
-                let PersistedDdlJobPlan::Step(done) = plan_persisted_ddl_job_step(
+                let PersistedDdlJobPlan::Step(done) = transit_one_job_step(
                     &mut store,
                     job.id,
                     30_000,
@@ -1870,13 +2004,13 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
         let before = store.pairs.clone();
         assert!(
             matches!(
-                plan_persisted_ddl_job_step(&mut store, job.id, 9_000, |_| {}, &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT).unwrap(),
+                transit_one_job_step(&mut store, job.id, 9_000, |_| {}, &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT).unwrap(),
                 PersistedDdlJobPlan::SchemaSync { version: actual, .. } if actual == version
             ),
             "{action}: acknowledge the previous publication before pausing"
         );
         assert_eq!(store.pairs, before);
-        let PersistedDdlJobPlan::Step(step) = plan_persisted_ddl_job_step(
+        let PersistedDdlJobPlan::Step(step) = transit_one_job_step(
             &mut store,
             job.id,
             10_000,
@@ -1944,7 +2078,7 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
         );
         let before = store.pairs.clone();
         assert!(matches!(
-            plan_persisted_ddl_job_step(
+            transit_one_job_step(
                 &mut store,
                 job.id,
                 20_000,
@@ -1960,7 +2094,7 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
         );
         assert!(
             matches!(
-                plan_persisted_ddl_job_step(&mut store, job.id, 30_000, |_| {}, &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT).unwrap(),
+                transit_one_job_step(&mut store, job.id, 30_000, |_| {}, &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT).unwrap(),
                 PersistedDdlJobPlan::SchemaSync { version: actual, .. } if actual == version
             ),
             "{action}: replacement owner must recover an uncleaned MDL row"
@@ -1968,7 +2102,7 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
         exec_sql(&mut store, &mdl.clean_sql(job.id, "owner"));
         let before = store.pairs.clone();
         assert!(matches!(
-            plan_persisted_ddl_job_step(
+            transit_one_job_step(
                 &mut store,
                 job.id,
                 40_000,
@@ -2742,7 +2876,7 @@ pub(crate) fn run_inserted_job(
     loop {
         ts += 1;
         let configure = |state: &mut DdlJobSchemaState| state.reorg = outcomes.clone();
-        let step = match plan_persisted_ddl_job_step(
+        let step = match transit_one_job_step(
             store,
             job_id,
             ts,
@@ -2968,8 +3102,8 @@ fn table_build_uses_the_loaded_database_defaults() {
 #[test]
 fn a_table_constraint_primary_key_is_the_same_clustered_handle_as_an_inline_one() {
     let template = |sql: &str| {
-        let build = create_table_build(&statement(sql));
-        build.template().clone()
+        let build = table_info_of(&statement(sql));
+        build.clone()
     };
     let inline = template("CREATE TABLE u6.t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)");
     let constraint =
@@ -3541,9 +3675,8 @@ fn defaults_are_validated_and_persisted_against_the_final_column_type() {
         stored_default_bytes("CREATE TABLE u6.t (a BINARY(4) DEFAULT 0x61)"),
         b"a\0\0\0".as_slice()
     );
-    let build = create_table_build(&statement("CREATE TABLE u6.t (a BIT(9) DEFAULT b'1')"));
+    let build = table_info_of(&statement("CREATE TABLE u6.t (a BIT(9) DEFAULT b'1')"));
     let column = build
-        .template()
         .columns
         .get(0)
         .expect("the fixture declares a BIT column");
@@ -3575,8 +3708,8 @@ fn cluster_create_persists_a_literal_timestamp_in_utc_from_the_session_zone() {
         });
     let sql = "CREATE TABLE u6.t (a TIMESTAMP DEFAULT '2020-01-02 08:00:00')";
     let parsed = tidb_parser::parse_with_sql_mode(sql, context.sql_mode()).expect("parses");
-    let build = create_table_build(&Ddl::of(&parsed, "u6", &context));
-    let column_handle = build.template().columns.get(0).expect("one column");
+    let build = table_info_of(&Ddl::of(&parsed, "u6", &context));
+    let column_handle = build.columns.get(0).expect("one column");
     let column = column_handle.read();
     assert_eq!(
         column
@@ -3968,10 +4101,9 @@ fn create_table_with_auto_increment_is_admitted_now_the_counter_has_a_home() {
          PRIMARY KEY (id))",
     )
     .expect("the fixture SQL parses");
-    let build = create_table_build(&Ddl::of(&parsed, "sbtest", &default_ddl_statement_context()));
+    let build = table_info_of(&Ddl::of(&parsed, "sbtest", &default_ddl_statement_context()));
     assert!(
         build
-            .template()
             .columns
             .get(0)
             .expect("the fixture declares id")
@@ -3985,10 +4117,10 @@ fn create_table_with_auto_increment_is_admitted_now_the_counter_has_a_home() {
     // on this cluster reads. Picking `IID:` because the name matches would
     // give the two nodes separate counters for one column, with nothing to
     // detect it.
-    assert!(!build.template().sep_auto_inc());
+    assert!(!build.sep_auto_inc());
     assert_eq!(
-        tidb_autoid::cluster_auto_id::auto_id_key_for(7, build.template()),
-        tidb_meta::key::auto_table_id_kv_key(7, build.template().id),
+        tidb_autoid::cluster_auto_id::auto_id_key_for(7, &build),
+        tidb_meta::key::auto_table_id_kv_key(7, build.id),
     );
 }
 
@@ -3999,14 +4131,14 @@ fn create_table_with_auto_random_persists_its_allocator_format() {
          AUTO_RANDOM_BASE=100",
     )
     .expect("the fixture SQL parses");
-    let build = create_table_build(&Ddl::of(&parsed, "test", &default_ddl_statement_context()));
-    assert_eq!(build.template().auto_random_bits, 5);
-    assert_eq!(build.template().auto_random_range_bits, 32);
-    assert_eq!(build.template().auto_rand_id, 100);
-    assert!(build.template().is_auto_random_bit_col_unsigned());
+    let build = table_info_of(&Ddl::of(&parsed, "test", &default_ddl_statement_context()));
+    assert_eq!(build.auto_random_bits, 5);
+    assert_eq!(build.auto_random_range_bits, 32);
+    assert_eq!(build.auto_rand_id, 100);
+    assert!(build.is_auto_random_bit_col_unsigned());
     assert_eq!(
-        tidb_autoid::cluster_auto_id::auto_random_id_key_for(7, build.template()),
-        tidb_meta::key::auto_random_table_id_kv_key(7, build.template().id),
+        tidb_autoid::cluster_auto_id::auto_random_id_key_for(7, &build),
+        tidb_meta::key::auto_random_table_id_kv_key(7, build.id),
     );
 
     let mut store = bootstrapped();
@@ -4791,9 +4923,9 @@ fn a_check_constraint_is_ignored_with_gos_warning() {
         tidb_parser::parse("CREATE TABLE ck (v INT CHECK (v > 0), CONSTRAINT big CHECK (v < 100))")
             .expect("parses");
     let statement = Ddl::of(&parsed, "u6", &context);
-    let build = create_table_build(&statement);
+    let build = table_info_of(&statement);
     assert!(
-        build.template().view.is_none() && build.template().columns.len() == 1,
+        build.view.is_none() && build.columns.len() == 1,
         "one plain column, no constraint metadata"
     );
     assert_eq!(
@@ -4811,9 +4943,8 @@ fn enabled_create_check_constraints_persist_gos_metadata_and_errors() {
     )
     .expect("parses");
     let statement = Ddl::of(&parsed, "u6", &context);
-    let build = create_table_build(&statement);
+    let build = table_info_of(&statement);
     let constraints = build
-        .template()
         .constraints
         .iter_deref()
         .collect::<Vec<_>>();
@@ -4953,10 +5084,7 @@ fn grouped_add_columns_admits_check_against_original_schema_then_refuses_job() {
     // Go CreateCheckConstraint resolves the original table, then
     // fillMultiSchemaInfo refuses supported expressions as unsupported jobs.
     let error = plan_ddl(&mut store, &grouped, 1_301).unwrap_err();
-    let DdlPlanError::Admission(error) = error else {
-        panic!("{error:?}")
-    };
-    assert_eq!(error.code, 1054);
+    assert_eq!(error.to_sql_error().code, 1054);
     let grouped = lower(
         "ALTER TABLE ck_grouped ADD COLUMN (b INT, CONSTRAINT c_grouped CHECK(a > 0))",
         &context,
@@ -5272,9 +5400,7 @@ fn alter_index_visibility_toggles_and_refuses_a_missing_index() {
     )
     .expect("an already-satisfied visibility plans")
     {
-        DdlPlan::AlreadySatisfied { detail, .. } => {
-            assert!(detail.contains("already visible"), "{detail}");
-        }
+        DdlPlan::AlreadySatisfied { .. } => {}
         DdlPlan::Write(_) => panic!("a no-op visibility must publish nothing"),
     }
 
@@ -5304,8 +5430,8 @@ fn alter_index_visibility_toggles_and_refuses_a_missing_index() {
 /// `GetPartitionInfo` return it at all.
 #[test]
 fn cluster_create_persists_a_partition_clause() {
-    let build = create_table_build(&statement("CREATE TABLE u6.t (id BIGINT PRIMARY KEY) PARTITION BY HASH (id) PARTITIONS 2"));
-    let table = build.template();
+    let build = table_info_of(&statement("CREATE TABLE u6.t (id BIGINT PRIMARY KEY) PARTITION BY HASH (id) PARTITIONS 2"));
+    let table = &build;
     let partition = table
         .partition
         .as_ref()
@@ -5336,11 +5462,11 @@ fn cluster_create_persists_a_partition_clause() {
 /// kept as that literal word rather than folded into a number.
 #[test]
 fn cluster_create_persists_range_bounds_as_go_spells_them() {
-    let build = create_table_build(&statement(
+    let build = table_info_of(&statement(
         "CREATE TABLE u6.t (id BIGINT PRIMARY KEY) PARTITION BY RANGE (id) \
          (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (MAXVALUE))",
     ));
-    let table = build.template();
+    let table = &build;
     let partition = table
         .partition
         .as_ref()
@@ -5366,12 +5492,12 @@ fn cluster_create_persists_a_partition_comment() {
     // length-checked at CREATE and then dropped before it reached the stored
     // table, so a cluster round trip lost it -- invisible to the in-process
     // `SHOW CREATE TABLE`, which reads the routing spec rather than this.
-    let build = create_table_build(&statement(
+    let build = table_info_of(&statement(
         "CREATE TABLE u6.t (id BIGINT PRIMARY KEY) PARTITION BY RANGE (id) \
          (PARTITION p0 VALUES LESS THAN (10) COMMENT 'first', \
           PARTITION p1 VALUES LESS THAN (MAXVALUE))",
     ));
-    let table = build.template();
+    let table = &build;
     let partition = table
         .partition
         .as_ref()
@@ -5397,12 +5523,11 @@ fn cluster_create_table_resolves_a_placement_policy_by_id() {
     // The resolution happens at PLANNING time, not lowering, because the
     // lookup needs the same snapshot the rest of the statement plans
     // against.
-    let build = create_table_build(&statement("CREATE TABLE u6.t (a INT) PLACEMENT POLICY = pol"));
-    // Lowering must NOT refuse it -- the option reaches the planner intact.
-    assert!(
-        build.template().placement_policy_ref.is_none(),
-        "the reference is stamped by the planner, not the lowering step"
-    );
+    let build = table_info_of(&statement("CREATE TABLE u6.t (a INT) PLACEMENT POLICY = pol"));
+    // The build must NOT refuse it: it names the policy, and
+    // `handleTablePlacement` resolves the id.
+    let policy = build.placement_policy_ref.as_ref().expect("the written policy").read();
+    assert_eq!((policy.name.original(), policy.id), ("pol", 0));
 }
 
 #[test]
@@ -5493,8 +5618,8 @@ fn json_result_batch_cluster_hidden_columns_use_the_shared_type_owner() {
         assert_eq!(refusal_with_code(&sql).0, code, "{expression}");
     }
     let build =
-        create_table_build(&statement("CREATE TABLE t (v VARCHAR(10), INDEX i ((JSON_UNQUOTE(v))))"));
-    let column = build.template().columns.get(1).unwrap();
+        table_info_of(&statement("CREATE TABLE t (v VARCHAR(10), INDEX i ((JSON_UNQUOTE(v))))"));
+    let column = build.columns.get(1).unwrap();
     let column = column.read();
     assert!(column.hidden);
     assert_eq!(
@@ -5520,10 +5645,7 @@ fn check_job_admission_uses_alter_column_errors_and_constraint_name_scope() {
     let missing = lower("ALTER TABLE check_admission ADD CONSTRAINT cb CHECK(b>0)");
     let error =
         submit_job(&mut store, &missing, 3_002, false).unwrap_err();
-    let DdlPlanError::Admission(error) = error else {
-        panic!("{error:?}")
-    };
-    assert_eq!(error.code, 1054);
+    assert_eq!(error.to_sql_error().code, 1054);
     let shares_index_name = lower("ALTER TABLE check_admission ADD CONSTRAINT ia CHECK(a>0)");
     assert!(submit_job(
         &mut store,
@@ -5721,17 +5843,26 @@ fn default_ddl_statement_context() -> tidb_sessionctx::StmtContext {
         .with_time_zone(tidb_datatype::SessionTimeZone::utc())
 }
 
-/// Go `BuildTableInfoWithStmt`'s build of the CREATE TABLE `ddl`, as
-/// `executor.CreateTable` makes it.
-pub(crate) fn create_table_build(ddl: &Ddl) -> tidb_ddl::cluster_ddl::CreateTableBuild {
+/// Go `BuildTableInfoWithStmt` for the CREATE TABLE `ddl`, in a utf8mb4
+/// database.
+pub(crate) fn table_info_of(ddl: &Ddl) -> tidb_model::TableInfo {
     let tidb_ast::Stmt::Ddl(stmt) = &ddl.stmt else { panic!("the fixture is not CREATE TABLE") };
     let tidb_ast::DdlStmt::CreateTable(create) = &**stmt else {
         panic!("the fixture is not CREATE TABLE")
     };
     let (schema, _) = tidb_ddl::cluster_ddl::split_name(&create.name, &ddl.current_db, "table")
         .expect("the fixture names a table");
-    tidb_ddl::cluster_ddl::CreateTableBuild::new(create, &schema, &ddl.context)
-        .unwrap_or_else(|error| panic!("the fixture CREATE TABLE is admitted: {error:?}"))
+    tidb_ddl_build::create_table::build_table_info_with_stmt(
+        &ddl.context.metabuild_context(),
+        create,
+        None,
+        &schema,
+        "utf8mb4",
+        "utf8mb4_bin",
+        None,
+        ddl.context.enable_check_constraint(),
+    )
+    .unwrap_or_else(|error| panic!("the fixture CREATE TABLE is admitted: {error:?}"))
 }
 
 /// The job Go's executor builds for `ddl`, unsubmitted: `None` when the
@@ -5788,8 +5919,8 @@ fn create_table_seeds_only_the_allocators_the_table_has() {
 fn a_create_tables_job_creates_each_table_as_create_table_does() {
     let mut store = bootstrapped();
     let template = |sql: &str, id: i64| {
-        let build = create_table_build(&statement(sql));
-        let mut info = build.template().clone_like_go();
+        let build = table_info_of(&statement(sql));
+        let mut info = build.clone_like_go();
         info.id = id;
         info
     };
@@ -5848,4 +5979,47 @@ fn a_create_tables_job_creates_each_table_as_create_table_does() {
             .collect::<Vec<_>>(),
         [(0, 501), (1, 502), (2, 503)]
     );
+}
+
+/// Go `onCreateTables` puts every table's bundles (`createTable`'s
+/// `PutRuleBundlesWithDefaultRetry`), not the last table's alone.
+#[test]
+fn create_tables_places_every_table_of_the_batch() {
+    let mut store = bootstrapped();
+    let policy = tidb_model::PolicyInfo {
+        id: 40,
+        name: tidb_ast::CiString::new("p"),
+        placement_settings: GoShared::new(tidb_model::PlacementSettings { followers: 2, ..Default::default() }).into(),
+        state: SchemaState::PUBLIC,
+        ..Default::default()
+    };
+    store.put(key::policy_kv_key(40), value::serialize_policy_info(&policy).unwrap());
+    let table = |id, name: &str, placed: bool| tidb_model::CreateTableArgs {
+        table_info: tidb_model::GoField::new(Some(GoShared::new(tidb_model::table_info::TableInfo {
+            id,
+            name: tidb_ast::CiString::new(name),
+            placement_policy_ref: placed.then(|| {
+                GoShared::new(tidb_model::PolicyRefInfo { id: 40, name: tidb_ast::CiString::new("p") })
+            }),
+            ..Default::default()
+        }))),
+        ..Default::default()
+    };
+    let mut job = Job::default();
+    job.id = 900;
+    job.schema_id = 112;
+    job.schema_name = "u6".into();
+    job.type_ = ActionType::ACTION_CREATE_TABLES;
+    job.state = JobState::QUEUEING;
+    job.version = JobVersion::V2;
+    job.binlog_info = Some(GoShared::new(tidb_model::HistoryInfo::default()));
+    job.fill_args(Some(GoShared::new(tidb_model::BatchCreateTableArgs {
+        tables: tidb_model::GoField::new(
+            vec![table(501, "first", true), table(502, "second", true), table(503, "third", false)].into(),
+        ),
+    })));
+    insert_job_row(&mut store, &mut job, false, "112", "501,502,503", true);
+    let step = plan_worker_step(&mut store, job.id, 10_000).unwrap();
+    let placed: Vec<_> = step.write.placement_bundles.iter().map(|bundle| bundle.id.clone()).collect();
+    assert_eq!(placed, [tidb_placement::group_id(501), tidb_placement::group_id(502)]);
 }

@@ -40,6 +40,20 @@ pub enum StmtOutput {
 
 /// Go `sessionctx.Context`, which embeds `contextutil.ValueStoreContext`.
 pub trait SessionContext: tidb_context::ValueStoreContext<Key = str> {
+    /// Go `ExecStmt.OutputNames`: the names of the statement's result, with
+    /// the current database `recordSet.Fields` reads beside them.
+    fn set_output_names(&mut self, names: tidb_datatype::OutputNames, current_db: &str);
+    /// The result set of a plan whose executor answers `rows`: its columns
+    /// are the plan's `Schema()` and `OutputNames()`.
+    fn plan_rows(
+        &mut self,
+        plan: tidb_planner::show_schema::PlanSchema,
+        rows: Vec<Vec<tidb_datatype::Datum>>,
+    ) -> StmtOutput {
+        let columns = tidb_planner::show_schema::result_columns(&plan);
+        self.set_output_names(tidb_datatype::OutputNames::shared(std::sync::Arc::new(plan.1)), "");
+        StmtOutput::Rows { columns, rows }
+    }
     /// Go `GetSessionVars`.
     fn session_vars(&self) -> &SessionVars;
     /// Go `GetSessionVars`, for an executor that changes them.

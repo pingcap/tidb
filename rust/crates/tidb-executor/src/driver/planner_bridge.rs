@@ -24,7 +24,6 @@ pub(crate) use tidb_planner::dml_optimize::update_target_columns;
 pub(crate) use tidb_planner::statement_plan::*;
 use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 
-use super::PlannerCatalogContext;
 use tidb_expr::expr_util::RealFunctionBuilder;
 use tidb_expr::expression::Expression;
 use tidb_hack::{GoCaseCompare, GoToLower};
@@ -91,15 +90,10 @@ pub(crate) fn admin_check_table_plan(
     table_name: &str,
     index: Option<&str>,
 ) -> Result<tidb_planner::plan_builder::admin_check::CheckTable, super::DriverError> {
-    let source = catalog
-        .planner_catalog(current_db, ctx.latest_index_schema())
-        .with_statement_hypo_state(ctx)
-        .with_statement_dirty_tables(ctx)
-        .with_statement_privilege_verifier(ctx)
-        .with_statement_related_tables_for_mdl(ctx);
+    let source = tidb_planner::catalog_ctx::statement_catalog(catalog, current_db, ctx);
     let plan_ids = PlanIdAllocator::new();
     let column_ids = ColumnIdAllocator::new();
-    PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, ctx.session_zone())
+    PlanBuilder::new(&source, ctx, &plan_ids, &column_ids)
         .build_admin_check_table(db_name, table_name, index)
         .map_err(super::planner_error_to_driver)
 }
@@ -118,7 +112,7 @@ fn reads_parameter(expression: &Expression) -> bool {
     }
 }
 
-pub(super) fn materialize_physical_expression(expression: &mut Expression) {
+pub(crate) fn materialize_physical_expression(expression: &mut Expression) {
     match expression {
         Expression::Column(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {
         }
@@ -152,38 +146,6 @@ pub(super) fn materialize_physical_expression(expression: &mut Expression) {
 }
 
 pub(crate) use tidb_planner::optimize::{BuildVisits, ScalarSubqueryPlan};
-
-/// Go `optimizeForTest`'s build and optimize: the logical plan (whose
-/// output names Go's tests read) and the physical plan.
-#[cfg(test)]
-pub(crate) fn planner_optimized_query_with_allocators_for_test(
-    query: &tidb_ast::QueryStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &crate::StmtContext,
-    plan_ids: &PlanIdAllocator,
-    column_ids: &ColumnIdAllocator,
-) -> Result<
-    (
-        tidb_planner_core_operator_logicalop::LogicalPlan,
-        PhysicalPlan,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
-    planner_optimized_query_with_allocators(
-        &crate::driver::planner_bridge::driver_hooks(catalog),
-        query,
-        catalog,
-        current_database,
-        ctx,
-        false,
-        plan_ids,
-        column_ids,
-        &tidb_planner::optimize::ScalarSubqueryRegistry::default(),
-        BuildVisits::Discard,
-        tidb_planner::optimize::QueryBuild::Statement,
-    )
-}
 
 /// Go `evalFieldDefaultValue` (`expression_rewriter.go:3303`) for the
 /// planner's [`tidb_planner::plan_builder::DefaultEvaluator`]: the public
@@ -288,7 +250,7 @@ impl tidb_planner::optimize::PlanningHooks for DriverHooks<'_> {
     }
 
     fn eval_subquery_first_row(&self) -> tidb_planner::optimize::EvalSubqueryFirstRow {
-        crate::driver::physical_builder::eval_subquery_first_row
+        crate::select::eval_subquery_first_row
     }
 
     fn prepare_plan(
@@ -296,7 +258,7 @@ impl tidb_planner::optimize::PlanningHooks for DriverHooks<'_> {
         plan: &mut PhysicalPlan,
         ctx: &crate::StmtContext,
     ) -> Result<(), crate::DriverError> {
-        crate::driver::physical_builder::prepare_plan_for_explain(plan, self.catalog, ctx)
+        crate::explain::prepare_plan_for_explain(plan, self.catalog, ctx)
     }
 
     fn field_default(
@@ -337,19 +299,12 @@ pub(crate) fn statistics_usage_before_and_after_logical_optimization(
 > {
     let plan_ids = PlanIdAllocator::new();
     let column_ids = ColumnIdAllocator::new();
-    let source = catalog
-        .planner_catalog(current_database, ctx.latest_index_schema())
-        .with_statement_hypo_state(ctx)
-        .with_statement_dirty_tables(ctx)
-        .with_statement_privilege_verifier(ctx)
-        .with_statement_related_tables_for_mdl(ctx);
+    let source = tidb_planner::catalog_ctx::statement_catalog(catalog, current_database, ctx);
     let session_zone = ctx.session_zone();
     let prune_fallback = |table_id: i64, table_name: &str| {
         tidb_planner::optimize::dynamic_prune_fallback(catalog, ctx, table_id, table_name)
     };
-    let mut builder = PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, session_zone.clone());
-    // Go `PlanBuilder.Init(sctx, ...)`: the session variables the build reads.
-    builder.init_session_vars();
+    let mut builder = PlanBuilder::new(&source, ctx, &plan_ids, &column_ids);
     builder.set_partition_processor_enabled(ctx.static_partition_prune());
     builder.set_dynamic_prune_fallback(&prune_fallback);
     let node = tidb_resolve::NodeW::new(query.clone());

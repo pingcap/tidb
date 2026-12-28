@@ -17,9 +17,9 @@
 use super::txn_start_ts;
 use crate::{error_action, no_idea, retry_ready, StmtErrorAction, StmtErrorHandlePoint, TxnContext, TxnContextProvider};
 use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
+use tidb_errno::errcode::ErrWriteConflict;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
-use tidb_store_driver_error::pessimistic_lock_error::ERR_WRITE_CONFLICT;
 use tidb_terror::MysqlError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -261,12 +261,12 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         match point {
             StmtErrorHandlePoint::AfterPessimisticLock => {
                 let retryable = super::repeatable_read::deadlock_of(&error)
-                    .map_or(error.code == ERR_WRITE_CONFLICT, |deadlock| deadlock.is_retryable);
+                    .map_or(error.code == ErrWriteConflict, |deadlock| deadlock.is_retryable);
                 if !retryable {
                     return error_action(error);
                 }
                 super::repeatable_read::prepare_lock_error_retry(&*self.txn, cx, &error)?;
-                if error.code == ERR_WRITE_CONFLICT && self.check_ts_in_write_stmt.load(Ordering::Relaxed) {
+                if error.code == ErrWriteConflict && self.check_ts_in_write_stmt.load(Ordering::Relaxed) {
                     RC_CHECK_TS_CONFLICT_TOTAL.with_label_values(&["write_check"]).inc();
                 }
                 super::repeatable_read::update_for_update_ts(&*self.txn, cx, &mut self.latest_for_update_ts)?;
@@ -276,7 +276,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
             // statement that read with `RCCheckTS` is retried from the
             // beginning.
             StmtErrorHandlePoint::AfterQuery
-                if error.code == ERR_WRITE_CONFLICT && cx.rc_check_ts() =>
+                if error.code == ErrWriteConflict && cx.rc_check_ts() =>
             {
                 RC_CHECK_TS_CONFLICT_TOTAL.with_label_values(&["read_check"]).inc();
                 tidb_logutil::bg_logger().info(

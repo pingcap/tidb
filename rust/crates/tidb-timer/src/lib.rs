@@ -61,9 +61,6 @@
 //! - `NewSchedIntervalPolicy`'s `failpoint.Inject("overwrite-ttl-job-interval")`
 //!   does not come across; this workspace has no failpoint registry, and the
 //!   injection only shortens the interval inside TTL's own integration tests.
-//! - `pkg/util.RunWithRetry`, the single symbol `client.go` borrows from
-//!   `pkg/util`, is reproduced privately in `client.rs` without its Prometheus
-//!   counter.
 //!
 //! Go's `memoryStoreCore.List` iterates a map, so it returns records in a
 //! random order; the Rust port iterates a `HashMap` and is likewise unordered.

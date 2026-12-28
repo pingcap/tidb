@@ -22,7 +22,7 @@
 //! SCOPE: the `Executor` trait core (open/next/close/schema/ret_field_types/
 //! init_cap/max_chunk_size/new_chunk) plus the operator set: `TableDualExec`,
 //! `ProjectionExec`, `SelectionExec`, `HashAggExec`, `SortExec`, `LimitExec`,
-//! `HashJoinExec`/`JoinExec`, `ApplyExec`, `ExplainExec`, the KV
+//! the joins, `ApplyExec`, `ExplainExec`, the KV
 //! table scan and index-range/access-path sources, and the `driver` that builds
 //! them from an AST. One file per Go operator, comments citing the Go symbol.
 //!
@@ -67,6 +67,8 @@ pub mod account_state;
 pub mod admin;
 pub mod operate_ddl_jobs;
 pub mod builder;
+mod internal_exec;
+mod select;
 pub mod ddl_exec;
 pub mod stats_exec;
 /// The record sets a statement returns (Go `ExecStmt`'s `recordSet`).
@@ -159,9 +161,11 @@ use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 mod tests_generated_column_ddl;
 use tidb_distsql::split_ranges_across_int64_boundary;
 pub mod import_into;
+pub(crate) mod delete;
 pub(crate) mod insert;
 pub(crate) mod insert_common;
 pub(crate) mod replace;
+pub(crate) mod update;
 pub mod mview;
 pub mod index_merge_reader;
 #[cfg(test)]
@@ -227,14 +231,13 @@ pub use apply::ApplyExec;
 #[cfg(any(test, feature = "test-util"))]
 pub use ddl::run_create_table_on;
 #[cfg(any(test, feature = "test-util"))]
-pub use driver::physical_builder::POINT_GET_EXECUTORS_RECREATED;
+pub use crate::point_get::POINT_GET_EXECUTORS_RECREATED;
 pub use ddl_sequence::show_create_sequence;
 pub use driver::plan_cache::{PlanCacheInvalidation, SessionPlanCache};
 pub use driver::planner_bridge::driver_hooks;
+pub use tidb_planner::plan_cache::{PlanCacheExecution, PlanCacheStmt};
+pub use tidb_planner::plan_cache_utils::PreparedPlanCacheEnvironment;
 pub use driver::{
-    access::{
-        PreparedPlanCacheEnvironment, PlanCacheExecution, PlanCacheStmt,
-    },
     bind_statement, bound_parameter_values, check_bind,
     parameter_count, parsed_parameter_count,
     plan_query_meta_stmt_with_subqueries, prepared_query_columns, PlannedResultColumns,
@@ -250,7 +253,7 @@ use tidb_driver_error::DriverError;
 use tidb_terror::MysqlError;
 use tidb_driver_error::ExecError;
 pub use foreign_key::update_fk_check_lock_stats;
-pub use explain::{brief_binary_plan, calculate_plan_digest, gen_brief_plan, record_relevant_opt_vars_and_fixes, AnalyzedWrite, explain_analyze_delete_stmt, explain_analyze_insert_stmt, explain_connection_brief_plan, explain_connection_plan, query_plan_cost, explain_analyze_physical_plan, explain_analyze_select_stmt, explain_analyze_set_opr_stmt, explain_analyze_update_stmt, explain_delete_stmt, explain_insert_stmt, explain_mview_complete_delta_apply, explain_mview_delta_merge, explain_physical_plan, explain_select_stmt, explain_set_opr_stmt, explain_update_stmt, process_plan_info};
+pub use explain::{get_brief_binary_plan, calculate_plan_digest, gen_brief_plan, record_relevant_opt_vars_and_fixes, AnalyzedWrite, explain_analyze_delete_stmt, explain_analyze_insert_stmt, explain_connection_brief_plan, explain_connection_plan, query_plan_cost, explain_analyze_physical_plan, explain_analyze_select_stmt, explain_analyze_set_opr_stmt, explain_analyze_update_stmt, explain_delete_stmt, explain_insert_stmt, explain_mview_complete_delta_apply, explain_mview_delta_merge, explain_physical_plan, explain_select_stmt, explain_set_opr_stmt, explain_update_stmt, process_plan_info};
 use tidb_sessionctx::explain_format::ExplainFormat;
 
 /// An adapter over `txn_store`: Go `sctx.Txn()`: the store the statement's session reads and writes
@@ -340,7 +343,7 @@ pub use mem_table::MemTableSourceExec;
 pub use mpp_query::MppQueryInfo;
 pub use projection::ProjectionExec;
 pub use selection::SelectionExec;
-use tidb_sessionctx::{scanner_sql_mode, SessionPrivilegeCheck, LockedTables, RetryInfo, RowIdShardGenerator, StatementClass, StmtContext, StmtContextSessionState};
+use tidb_sessionctx::{scanner_sql_mode, LockedTables, RetryInfo, RowIdShardGenerator, StatementClass, StmtContext, StmtContextSessionState};
 use tidb_stmtctx::{PlanSource, ProcessPlanInfo, StoredPlan};
 use tidb_variable::session_vars::DdlReorgVars;
 use tidb_variable::MdlRelatedTableRecorder;
@@ -357,7 +360,7 @@ use tidb_exprctx::BlockEncryptionMode;
 use tidb_exprctx::EvalError;
 use tidb_datatype::SessionTimeZone;
 use tidb_mathutil::MysqlRng;
-pub use view::{resolve_view_definition, view_column_list};
+pub use view::{resolve_view_definition, try_fill_view_column_type};
 
 /// Explicit isolated spill authorities for executor tests.
 #[cfg(test)]

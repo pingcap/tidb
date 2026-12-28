@@ -15,7 +15,7 @@
 //! End-to-end over TCP: `CREATE USER` + `GRANT` from a root connection, a
 //! SECOND real connection authenticating as the newly granted user, and
 //! `SHOW GRANTS` / `SHOW PROCESSLIST` / `information_schema.PROCESSLIST` /
-//! `KILL` proved through the real handshake/auth/COM_QUERY wire path rather
+//! `KILL` proved through the real handshake/auth/ComQuery wire path rather
 //! than one in-process `Session`.
 //!
 //! This closes a specific gap: privilege-registry unit tests
@@ -46,9 +46,13 @@
 use sha1::{Digest, Sha1};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+use tidb_mysql::consts::{
+    ClientConnectAtts, ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41,
+    ClientSecureConnection,
+};
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
-use tidb_server::command::COM_QUERY;
+use tidb_mysql::consts::ComQuery;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{
     serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit,
@@ -63,11 +67,6 @@ fn node_over(store: &ConfiguredUserStore) -> std::sync::Arc<MockStoreDomain> {
         .expect("boot the server's store")
 }
 
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 
 /// The operator's initial provisioning: `root`/`rootpw` and nothing else.
 /// Every other account in this file is created at runtime through SQL.
@@ -145,11 +144,11 @@ fn try_authenticate_with_plugin(
     reader.set_sequence(0);
     let initial = reader.read_packet().unwrap();
     let salt = handshake_salt(&initial);
-    let capabilities = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_CONNECT_ATTRS
-        | CLIENT_DEPRECATE_EOF;
+    let capabilities = ClientProtocol41
+        | ClientSecureConnection
+        | ClientPluginAuth
+        | ClientConnectAtts
+        | ClientDeprecateEOF;
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
     response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
@@ -251,9 +250,9 @@ fn skip_grant_table_still_rejects_insecure_transport_before_auth_switch() {
     );
     assert_eq!(reply[0], 0xff, "must reject before AuthSwitch: {reply:?}");
     assert_eq!(u16::from_le_bytes([reply[1], reply[2]]), 3159);
-    assert_eq!(&reply[4..9], b"HY000");
+    // Go accepts the client's capabilities after this check: no SQL state.
     assert_eq!(
-        String::from_utf8_lossy(&reply[9..]),
+        String::from_utf8_lossy(&reply[3..]),
         "Connections using insecure transport are prohibited while --require_secure_transport=ON."
     );
     assert_eq!(
@@ -282,11 +281,11 @@ fn read_text_value(packet: &mut &[u8]) -> String {
     String::from_utf8_lossy(&read_length_encoded_string(packet)).into_owned()
 }
 
-/// Sends one write/DDL COM_QUERY and returns the OK packet's affected-row
+/// Sends one write/DDL ComQuery and returns the OK packet's affected-row
 /// count, failing loudly (with the ERR payload) if the server answered an
 /// error instead.
 fn run_write(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str) -> u64 {
-    let mut command = vec![COM_QUERY];
+    let mut command = vec![ComQuery];
     command.extend_from_slice(sql.as_bytes());
     write_packet(client, 0, &command);
     reader.set_sequence(1);
@@ -298,7 +297,7 @@ fn run_write(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: 
     u64::from(packet[1])
 }
 
-/// Sends one COM_QUERY expected to fail, and returns
+/// Sends one ComQuery expected to fail, and returns
 /// `(error_code, SQLSTATE, message)` read straight off the ERR packet's wire
 /// bytes.
 fn run_query_expect_error(
@@ -306,7 +305,7 @@ fn run_query_expect_error(
     reader: &mut PacketReader<TcpStream>,
     sql: &str,
 ) -> (u16, String, String) {
-    let mut command = vec![COM_QUERY];
+    let mut command = vec![ComQuery];
     command.extend_from_slice(sql.as_bytes());
     write_packet(client, 0, &command);
     reader.set_sequence(1);
@@ -321,9 +320,9 @@ fn run_query_expect_error(
     (code, sql_state, message)
 }
 
-/// Sends one COM_QUERY and reads its (deprecate-EOF) text result set.
+/// Sends one ComQuery and reads its (deprecate-EOF) text result set.
 fn run_query(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str) -> Vec<Vec<String>> {
-    let mut command = vec![COM_QUERY];
+    let mut command = vec![ComQuery];
     command.extend_from_slice(sql.as_bytes());
     write_packet(client, 0, &command);
     reader.set_sequence(1);
@@ -1526,7 +1525,7 @@ fn query_metadata_and_rows(
     reader: &mut PacketReader<TcpStream>,
     sql: &str,
 ) -> (Vec<u16>, Vec<Vec<Vec<u8>>>) {
-    let mut command = vec![COM_QUERY];
+    let mut command = vec![ComQuery];
     command.extend_from_slice(sql.as_bytes());
     write_packet(client, 0, &command);
     reader.set_sequence(1);
@@ -1709,12 +1708,11 @@ fn test_client_errors() {
     let _ = acceptor.join();
 }
 
-/// Go `Server.checkConnectionCount`, which `openSession` runs while it reads
-/// the client's handshake response: a connection over `Instance.MaxConnections`
-/// (the registered clients, read live, so `SET GLOBAL max_connections`
-/// applies) is answered `1040 Too many connections` with the negotiated
-/// SQLSTATE after the initial handshake, and the error counts under the
-/// connecting user.
+/// Go `Server.checkConnectionCount`, which `openSession` runs before the
+/// greeting: a connection over `Instance.MaxConnections` (the registered
+/// clients, read live, so `SET GLOBAL max_connections` applies) is answered
+/// `1040 Too many connections` as the connection's first packet, without an SQL
+/// state, and the error counts for no user.
 #[test]
 fn max_connections_is_checked_when_the_session_opens() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -1752,13 +1750,10 @@ fn max_connections_is_checked_when_the_session_opens() {
     let mut first_reader = PacketReader::new(first.try_clone().unwrap());
     authenticate(&mut first, &mut first_reader, "root", b"rootpw");
 
-    let mut second = TcpStream::connect(address).unwrap();
+    let second = TcpStream::connect(address).unwrap();
     let mut second_reader = PacketReader::new(second.try_clone().unwrap());
-    let reply = try_authenticate(&mut second, &mut second_reader, "root", b"rootpw");
-    assert_eq!(reply[0], 0xff, "over the limit must be an ERR: {reply:?}");
-    assert_eq!(u16::from_le_bytes([reply[1], reply[2]]), 1040);
-    assert_eq!(&reply[3..9], b"#08004");
-    assert_eq!(String::from_utf8_lossy(&reply[9..]), "Too many connections");
+    second_reader.set_sequence(0);
+    assert_eq!(second_reader.read_packet().unwrap(), b"\xff\x10\x04Too many connections");
     // Go `userForErrorStats`: an error before the login counts for no user.
     let rows = run_query(
         &mut first,

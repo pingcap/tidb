@@ -115,6 +115,24 @@ pub(crate) fn count_pseudo_estimation(statistics: Option<&Table>) {
     }
 }
 
+/// Go `StmtCtx.GetUsedStatsInfo(true).RecordUsedInfo` of the table statistics
+/// [`get_stats_table`] answered with; a `None` is Go's `PseudoTable`.
+pub(crate) fn record_used_info(
+    ctx: &tidb_sessionctx::StmtContext,
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    physical_table_id: i64,
+    statistics: Option<&Table>,
+) {
+    let (version, realtime_count, modify_count) =
+        statistics.map_or((tidb_stats::PSEUDO_VERSION, tidb_stats::PSEUDO_ROW_COUNT, 0), |statistics| {
+            let counts = &statistics.hist_coll;
+            let version = if counts.pseudo { tidb_stats::PSEUDO_VERSION } else { statistics.version };
+            (version, counts.realtime_count, counts.modify_count)
+        });
+    let name = catalog.get_tbl_info_for_used_stats_by_physical_id(physical_table_id);
+    ctx.record_used_stats_info(physical_table_id, name, version, realtime_count, modify_count);
+}
+
 /// Go `stats.LoadTableStats`: records the statement's `UsedStatsInfo` entry
 /// for `physical_table_id` from `GetStatsTable` unless planning already did,
 /// and returns that entry.
@@ -127,29 +145,7 @@ pub fn load_table_stats(
     if recorded.is_none() {
         let statistics = get_stats_table(ctx, catalog, physical_table_id);
         count_pseudo_estimation(statistics.as_deref());
-        // A `None` from `get_stats_table` is Go's `PseudoTable`.
-        let (version, realtime_count, modify_count) = statistics.map_or(
-            (tidb_stats::PSEUDO_VERSION, tidb_stats::PSEUDO_ROW_COUNT, 0),
-            |statistics| {
-                let version = if statistics.hist_coll.pseudo {
-                    tidb_stats::PSEUDO_VERSION
-                } else {
-                    statistics.version
-                };
-                (
-                    version,
-                    statistics.hist_coll.realtime_count,
-                    statistics.hist_coll.modify_count,
-                )
-            },
-        );
-        ctx.record_used_stats_info(
-            physical_table_id,
-            catalog.get_tbl_info_for_used_stats_by_physical_id(physical_table_id),
-            version,
-            realtime_count,
-            modify_count,
-        );
+        record_used_info(ctx, catalog, physical_table_id, statistics.as_deref());
         return ctx.used_stats_info_shared(physical_table_id);
     }
     recorded

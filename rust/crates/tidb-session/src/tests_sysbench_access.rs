@@ -491,10 +491,7 @@ fn the_handle_range_corpus_matches_go() {
 /// `tryPointGetPlan` an `ast.SelectStmt` synthesized from the write's own
 /// `TableRefs`/`Where`/`Order`/`Limit`, and only when that declines does the
 /// ordinary path plan a `DataSource` whose table path gets its ranges from
-/// `deriveTablePathStats` exactly as a `SELECT`'s does. This tier reuses BOTH
-/// halves, and in that order: `tidb_executor::driver::access::try_point_get`
-/// -- the same function a `SELECT` reaches -- then
-/// `tidb_executor::handle_range`, the crate's single range algebra. So a
+/// `deriveTablePathStats` exactly as a `SELECT`'s does. So a
 /// write whose `WHERE` pins a whole key reads `Point_Get`, a write the ranger
 /// bounds reads `TableRangeScan`, and anything else still reads the table.
 ///

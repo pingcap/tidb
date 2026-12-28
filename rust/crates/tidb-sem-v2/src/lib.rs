@@ -90,15 +90,10 @@ use tidb_log::Value;
 
 use tidb_logutil as logutil;
 use tidb_hack::go_to_lower;
+use tidb_vardef::tidb_vars::{OFF, TIDB_ENABLE_ENHANCED_SECURITY};
 use sql_rule::sql_rule_by_name;
 
 // Go `vardef` constants, inlined (see the module boundaries).
-/// Go `vardef.TiDBEnableEnhancedSecurity`.
-pub const TIDB_ENABLE_ENHANCED_SECURITY: &str = "tidb_enable_enhanced_security";
-/// Go `vardef.On`.
-pub const ON: &str = "ON";
-/// Go `vardef.Off`.
-pub const OFF: &str = "OFF";
 /// The value `EnableBy` stores to mark SEM as configured by a config file.
 pub const CONFIG: &str = "CONFIG";
 /// The `RESTRICTED_` privilege prefix.

@@ -21,14 +21,10 @@ use crate::expression::Expression;
 use crate::wrap_cast::type_of;
 use crate::EvalError;
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags};
+use tidb_datatype::UNSPECIFIED_LENGTH;
+use tidb_mysql::consts::{MaxDecimalScale, MaxIntWidth};
 use tidb_proto::tipb::ScalarFuncSig;
 
-/// Go `types.UnspecifiedLength`.
-const UNSPECIFIED_LENGTH: i64 = -1;
-/// Go `mysql.MaxIntWidth`.
-const MAX_INT_WIDTH: i64 = 20;
-/// Go `mysql.MaxDecimalScale`.
-const MAX_DECIMAL_SCALE: i64 = 30;
 
 /// A Go function class whose `getFunction` is `newBaseBuiltinFuncWithTp`
 /// over fixed evaluation types and one signature.
@@ -214,7 +210,7 @@ fn calculate_decimal_4_round_and_truncate(
         return type_of(&args[0]).decimal();
     };
     match crate::arg_eval_type::eval_int(&second_const) {
-        Ok(Some(arg_dec)) if arg_dec >= 0 => arg_dec.min(MAX_DECIMAL_SCALE),
+        Ok(Some(arg_dec)) if arg_dec >= 0 => arg_dec.min(MaxDecimalScale),
         _ => 0,
     }
 }
@@ -236,7 +232,7 @@ fn get_eval_tp_4_floor_and_ceil(arg: &Expression) -> (EvalType, EvalType) {
     match field_tp.eval_type() {
         EvalType::Int => (EvalType::Int, EvalType::Int),
         // len(math.MaxInt64) - 1
-        EvalType::Decimal if field_tp.flen() - field_tp.decimal() > MAX_INT_WIDTH - 2 => {
+        EvalType::Decimal if field_tp.flen() - field_tp.decimal() > MaxIntWidth - 2 => {
             (EvalType::Decimal, EvalType::Decimal)
         }
         EvalType::Decimal => (EvalType::Int, EvalType::Decimal),

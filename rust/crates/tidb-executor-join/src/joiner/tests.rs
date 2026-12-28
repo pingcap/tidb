@@ -28,6 +28,7 @@
 use super::*;
 
 use tidb_chunk::chunk::Chunk;
+use tidb_chunk::iterator::Iterator4Chunk;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
 use tidb_exprctx::Columns;
@@ -519,64 +520,85 @@ fn null_aware_anti_semi_joiner_refuses_the_probe_row_for_any_bucket_row() {
     );
 }
 
+/// Go `TestNullAwareOuterSemiJoiner`, but for the iterator's error.
 #[test]
-fn null_aware_anti_left_outer_semi_joiner_takes_its_flag_from_the_naaj_type() {
-    let outer = chunk_of(&[Some(7)]);
-    let inners = chunk_of(&[Some(0)]);
-    let flag_for = |opt: NAAJType| {
-        let mut joiner = new_joiner(
-            TestCtx,
-            JoinType::AntiLeftOuterSemiJoin,
-            false,
-            &[],
-            Vec::new(),
-            &[long()],
-            &[long()],
-            None,
-            true,
-            sizes(),
-        );
-        drive(&mut *joiner, &outer, 0, &inners, 2, opt)
+fn test_null_aware_outer_semi_joiner() {
+    let two = [long(), long()];
+    let make_rows = |rows: &[[Option<i64>; 2]]| {
+        let mut chunk = Chunk::new(&two, MAX_CHUNK, MAX_CHUNK);
+        for row in rows {
+            for (col, value) in row.iter().enumerate() {
+                chunk.append_datum(col, &value.map_or(Datum::Null, Datum::Int));
+            }
+        }
+        chunk
     };
-    // Neither key null: `x NOT IN (x...)` is FALSE.
-    assert_eq!(
-        flag_for(NAAJType::LeftNotNullRightNotNull),
-        vec![vec![Some(7), Some(0)]]
-    );
-    // A null on either side makes the answer UNKNOWN.
-    for opt in [
-        NAAJType::LeftNotNullRightHasNull,
-        NAAJType::LeftHasNullRightHasNull,
-        NAAJType::LeftHasNullRightNotNull,
-    ] {
-        assert_eq!(flag_for(opt), vec![vec![Some(7), None]]);
-    }
+    for (join_type, match_val) in [(JoinType::LeftOuterSemiJoin, 1), (JoinType::AntiLeftOuterSemiJoin, 0)] {
+        let miss_val = 1 - match_val;
+        let new = |conditions: Vec<Expression>, children_used| {
+            new_joiner(TestCtx, join_type, false, &[], conditions, &two, &two, children_used, true, sizes())
+        };
+        let try_match = |joiner: &mut dyn Joiner, outer: Row<'_>, inners: &Chunk, res: &mut Chunk, opt| {
+            let mut iter = LendingIterator::Chunk(Iterator4Chunk::new(inners));
+            iter.begin();
+            let matched = joiner.try_to_match_inners(outer, &mut iter, res, opt).unwrap();
+            (matched, iter.current().is_none())
+        };
 
-    // An empty bucket is a miss, and a miss is TRUE regardless of nullness.
-    let mut joiner = new_joiner(
-        TestCtx,
-        JoinType::AntiLeftOuterSemiJoin,
-        false,
-        &[],
-        Vec::new(),
-        &[long()],
-        &[long()],
-        None,
-        true,
-        sizes(),
-    );
-    let empty = chunk_of(&[]);
-    assert_eq!(
-        drive(
-            &mut *joiner,
-            &outer,
-            0,
-            &empty,
-            2,
-            NAAJType::LeftHasNullRightHasNull
-        ),
-        vec![vec![Some(7), Some(1)]]
-    );
+        // No other conditions.
+        let joiner = new(Vec::new(), None);
+        assert!(joiner.is_semi_join_without_condition());
+        let outer = make_rows(&[[Some(10), Some(20)]]);
+        let inners = make_rows(&[[Some(10), Some(30)], [Some(10), Some(40)]]);
+        let cloned = joiner.clone_joiner();
+        for mut target in [joiner, cloned] {
+            assert_eq!(target.join_type(), join_type);
+            let mut res = output(3);
+            let exact = NAAJType::LeftNotNullRightNotNull;
+            assert_eq!(try_match(&mut *target, outer.get_row(0), &make_rows(&[]), &mut res, exact).0, (false, false));
+            assert_eq!(res.num_rows(), 0);
+            for (opt, want) in [
+                (exact, Some(match_val)),
+                (NAAJType::LeftNotNullRightHasNull, None),
+                (NAAJType::LeftHasNullRightHasNull, None),
+                (NAAJType::LeftHasNullRightNotNull, None),
+            ] {
+                res.reset();
+                assert_eq!(try_match(&mut *target, outer.get_row(0), &inners, &mut res, opt), ((true, false), true));
+                assert_eq!(rows_of(&res), [[Some(10), Some(20), want]], "{join_type:?} {opt:?}");
+            }
+            // A miss is the same whatever `has_null` says.
+            res.reset();
+            target.on_miss_match(false, outer.get_row(0), &mut res);
+            target.on_miss_match(true, outer.get_row(0), &mut res);
+            assert_eq!(rows_of(&res), [[Some(10), Some(20), Some(miss_val)]; 2]);
+        }
+
+        // A condition over a column the inline projection prunes:
+        // lhs.col1 < rhs.col1.
+        let condition = crate::test_kit::compare_on("lt", 1, 1, 2);
+        let mut joiner = new(vec![condition], Some((vec![0], Vec::new())));
+        assert!(!joiner.is_semi_join_without_condition());
+        let outer = make_rows(&[[Some(7), Some(50)]]);
+        let inners = make_rows(&[[Some(7), Some(10)], [Some(7), None], [Some(7), Some(60)], [Some(7), Some(70)]]);
+        let mut res = output(2);
+        let exact = NAAJType::LeftNotNullRightNotNull;
+        assert_eq!(try_match(&mut *joiner, outer.get_row(0), &inners, &mut res, exact), ((true, false), true));
+        assert_eq!(rows_of(&res), [[Some(7), Some(match_val)]]);
+        // A NULL condition refuses the row as a false one does.
+        let refused = make_rows(&[[Some(7), Some(10)], [Some(7), None]]);
+        res.reset();
+        let has_null = NAAJType::LeftNotNullRightHasNull;
+        assert_eq!(try_match(&mut *joiner, outer.get_row(0), &refused, &mut res, has_null).0, (false, false));
+        assert_eq!(res.num_rows(), 0);
+
+        // Without output columns only the flag is left.
+        let mut joiner = new(Vec::new(), Some((Vec::new(), Vec::new())));
+        let mut res = output(1);
+        assert!(try_match(&mut *joiner, outer.get_row(0), &inners, &mut res, exact).0 .0);
+        joiner.on_miss_match(false, outer.get_row(0), &mut res);
+        assert_eq!(rows_of(&res), [[Some(match_val)], [Some(miss_val)]]);
+    }
 }
 
 // ---------------------------------------------------------------------------

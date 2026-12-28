@@ -91,6 +91,24 @@ mod duplicate_ports;
 mod warning_answers;
 mod fix_a16;
 mod fix_a17;
+mod fix_a18;
+mod fix_a19;
+mod fix_a20;
+mod fix_a22;
+mod fix_a23;
+mod fix_a24;
+mod fix_a25;
+mod fix_a26;
+mod fix_a27;
+mod fix_a28;
+mod fix_a29;
+mod fix_a30;
+mod fix_a31;
+mod fix_a32;
+mod fix_a33;
+mod fix_a34;
+mod fix_a35;
+mod schema_diffs;
 mod ddl_reorg_errors;
 mod executor_logs;
 mod forbidden_ddl_next_gen;
@@ -138,6 +156,8 @@ mod schema_in_transaction;
 mod schema_read_only;
 mod storage_class_interval;
 mod plan_answers;
+mod plan_costs;
+mod plan_enumeration;
 mod planner_core_tests;
 mod query_answers;
 mod select_answers;
@@ -154,6 +174,7 @@ mod subqueries;
 mod table_mode;
 mod table_round_trip;
 mod table_tables;
+mod tiflash_attach;
 mod tiflash_partition;
 mod trace_events;
 mod transaction_tests;
@@ -278,6 +299,7 @@ pub(super) fn displayed(rows: Vec<Vec<Datum>>) -> Vec<Vec<String>> {
                         tidb_go_strconv::format_float(f64::from(v), b'f', -1, 32)
                     }
                     Datum::Null => "NULL".to_owned(),
+                    Datum::VectorFloat32(value) => value.to_string(),
                     other => format!("{other:?}"),
                 })
                 .collect()
@@ -295,10 +317,10 @@ pub(super) fn displayed(rows: Vec<Vec<Datum>>) -> Vec<Vec<String>> {
 fn a_ddl_step_announces_its_version_to_the_reload_loop() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(131)).unwrap();
-    let before = stack._reloader.stats().nudged;
+    let before = stack.workers.reloader.stats().nudged;
     rows(&mut session, "create table test.announce_t (a int)");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while stack._reloader.stats().nudged == before {
+    while stack.workers.reloader.stats().nudged == before {
         assert!(std::time::Instant::now() < deadline, "no schema version was announced to the reload loop");
         tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
     }
@@ -4899,7 +4921,7 @@ fn run_load_data_cases(cases: &[(&str, &str, &[u8], &str, &str)], connection_id:
                     }
                     Ok(tidb_executor::ddl_exec::WriteOutcome {
                         affected_rows: session.affected_rows(),
-                        last_insert_id: session.statement_last_insert_id(),
+                        last_insert_id: session.statement_insert_id(),
                     })
                 })();
                 let actual = match outcome {
@@ -6588,7 +6610,7 @@ fn test_rebuild_secure_transport() {
     }
     let _restore = Restore(tidb_tls::REQUIRE_SECURE_TRANSPORT.load(Ordering::SeqCst));
     let (mut stack, _users) = cop_backed_stack();
-    stack._sysvar_reloader.shutdown().unwrap();
+    stack.loops.sysvar_reloader.shutdown().unwrap();
     let mut session = stack.factory.open_session(session_context(1794)).unwrap();
     rows(
         &mut session,
@@ -6647,10 +6669,10 @@ fn the_sysvar_reload_reads_a_peers_row_through_the_domains_sessions_as_go() {
         &mut session,
         "REPLACE INTO mysql.global_variables VALUES ('tidb_mem_quota_query', '536870912')",
     );
-    let reloads = stack._sysvar_reloader.stats().reloads;
-    stack._sysvar_reloader.waker().nudge();
+    let reloads = stack.loops.sysvar_reloader.stats().reloads;
+    stack.loops.sysvar_reloader.waker().nudge();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while stack._sysvar_reloader.stats().reloads == reloads {
+    while stack.loops.sysvar_reloader.stats().reloads == reloads {
         assert!(std::time::Instant::now() < deadline, "the sysvar reload did not run");
         tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
@@ -7107,7 +7129,7 @@ fn a_writes_read_takes_the_distsql_scan_concurrency_like_go() {
 fn test_upgrade_sysvars() {
     let (mut stack, _users) = cop_backed_stack();
     // Only the explicit rebuild below may discover the committed row.
-    stack._sysvar_reloader.shutdown().unwrap();
+    stack.loops.sysvar_reloader.shutdown().unwrap();
     let mut session = stack.factory.open_session(session_context(1793)).unwrap();
     rows(
         &mut session,
@@ -7308,22 +7330,23 @@ fn test_statement_duration_metrics() {
 
     // multi statement timing: one sample per statement, by its own type.
     let (insert_before, update_before) = (statement("Insert"), statement("Update"));
-    for sql in tk
-        .split_statements(
+    for (sql, stmt) in tk
+        .parse_command(
             "insert into statement_duration values (1, 0); update statement_duration set v = v + 1 where id = 1",
-            true,
         )
         .unwrap()
     {
-        rows(&mut tk, &sql);
+        tk.begin_parsed_statement(&sql, &stmt).unwrap();
+        tk.run_with_columns_parsed(stmt, &sql).unwrap();
     }
     assert!(tk.vars.in_multi_stmts);
     // A multi-statement text the capability check refuses is still one
     // (Go labels the refused command `MultiStmt`); a single one is not.
     rows(&mut tk, "set tidb_multi_statement_mode = OFF");
-    assert!(tk.split_statements("select 1; select 2", false).is_err());
+    tk.parse_command("select 1; select 2").unwrap();
+    assert!(tk.check_multi_statement_mode(false).is_err());
     assert!(tk.vars.in_multi_stmts);
-    tk.split_statements("select 1", false).unwrap();
+    tk.parse_command("select 1").unwrap();
     assert!(!tk.vars.in_multi_stmts);
     assert_eq!(statement("Insert"), insert_before + 1);
     assert_eq!(statement("Update"), update_before + 1);

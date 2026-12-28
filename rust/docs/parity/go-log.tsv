@@ -38,7 +38,6 @@ pkg/ddl	cluster.go	Warn	prepare flashback miss resp body
 pkg/ddl	column.go	Debug	txn fetches handle info
 pkg/ddl	column.go	Error	Element type for updateColumnWorker incorrect
 pkg/ddl	create_table.go	Warn	failed to roll back TTL table registration in external workload controller
-pkg/ddl	ddl.go	Error	Error publish schema change event
 pkg/ddl	ddl_history.go	Info	failpoint history-ddl-jobs-limit
 pkg/ddl	ddl_tiflash_api.go	Error	failed to get session for pollTiFlashReplicaStatus
 pkg/ddl	ddl_tiflash_api.go	Error	failed to get sessionPool for refreshTiFlashTicker
@@ -47,15 +46,10 @@ pkg/ddl	ddl_tiflash_api.go	Error	update tiflash sync progress cache failed
 pkg/ddl	ddl_tiflash_api.go	Fatal	TiFlashManagement init failed
 pkg/ddl	ddl_tiflash_api.go	Warn	refreshTiFlashPlacementRules returns error
 pkg/ddl	ddl_workerpool.go	Info	closing workerPool
-pkg/ddl	engine_attribute.go	Info	storage class: alter table settings
-pkg/ddl	engine_attribute.go	Info	storage class: create table with settings
 pkg/ddl	engine_attribute.go	Info	storage class: get settings from table info
-pkg/ddl	executor.go	Error	Can't find related PARTITION definition in prepare stmt
 pkg/ddl	executor.go	Info	system variable tidb_analyze_version not found, use default value
 pkg/ddl	executor.go	Info	system variable tidb_scatter_region not found, use default value
 pkg/ddl	executor.go	Info	system variable tidb_stats_update_during_ddl not found, use default value
-pkg/ddl	executor.go	Warn	admin check table before drop
-pkg/ddl	executor.go	Warn	discard internal session because tidb_enable_fast_table_check change failed
 pkg/ddl	executor.go	Warn	failed to read tidb_columnar_storage_enabled for columnar storage check: domain is unavailable
 pkg/ddl	index.go	Debug	txn fetches handle info
 pkg/ddl	index.go	Error	Element type for addIndexTxnWorker incorrect
@@ -72,7 +66,6 @@ pkg/ddl	modify_column.go	Warn	run modify column job failed, RemoveDDLReorgHandle
 pkg/ddl	mview_worker.go	Warn	load DDL error count limit failed
 pkg/ddl	owner_mgr.go	Error	close etcd client failed
 pkg/ddl	partition.go	Debug	txn fetches handle info
-pkg/ddl	partition.go	Error	isPartExpr failed parsing expression!
 pkg/ddl	partition.go	Error	update tiflash sync progress cache failed
 pkg/ddl	partition.go	Warn	reorg partition job failed, RemoveDDLReorgHandle failed, can't convert job to rollback
 pkg/ddl	reorg.go	Warn	owner ts mismatch, return timeout error and retry
@@ -83,8 +76,6 @@ pkg/ddl	sanity_check.go	Error	query delete range count failed
 pkg/ddl	schema.go	Warn	drop schema TTL external workload compensation failed
 pkg/ddl	schema_version.go	Warn	get current version failed
 pkg/ddl	schema_version.go	Warn	get global version failed
-pkg/ddl	storage_class.go	Info	storage class: set partition storage class
-pkg/ddl	storage_class.go	Info	storage class: set table storage class
 pkg/ddl	storage_class_interval_recalc.go	Warn	storage class interval recalculation skipped, information schema is unavailable
 pkg/ddl	storage_class_transition.go	Warn	complete storage class transition failed
 pkg/ddl	storage_class_transition.go	Warn	get session for storage class transition poll failed
@@ -199,7 +190,6 @@ pkg/executor	batch_checker.go	Warn	get key string failed
 pkg/executor	check_table_index.go	Error	close record set failed
 pkg/executor	compiler.go	Error	compile SQL panic
 pkg/executor	coprocessor.go	Debug	handle coprocessor stream request
-pkg/executor	delete.go	Error	schema columns and fields mismatch
 pkg/executor	import_into.go	Error	close importer failed
 pkg/executor	import_into.go	Error	flush stats failed
 pkg/executor	import_into.go	Info	get job importer
@@ -314,9 +304,6 @@ pkg/infoschema	tables.go	Warn	create microservice server info request error
 pkg/infoschema	tables.go	Warn	create pd server info request error
 pkg/infoschema	tables.go	Warn	request microservice server info error
 pkg/infoschema	tables.go	Warn	request pd server info error
-pkg/infoschema/issyncer	loader.go	Info	diff load InfoSchema get empty schema diff
-pkg/infoschema/issyncer	loader.go	Info	diff load InfoSchema success
-pkg/infoschema/issyncer	loader.go	Info	full load InfoSchema success
 pkg/infoschema/issyncer	loader.go	Info	infoschema v1/v2 switch
 pkg/infoschema/issyncer	loader.go	Warn	failed to get schema version
 pkg/infoschema/issyncer	syncer.go	Error	domain is closed, exit info schema sync loop
@@ -367,7 +354,6 @@ pkg/ingestor/ingestctrl	local.go	Warn	create import client failed
 pkg/ingestor/ingestctrl	local.go	Warn	get import client failed
 pkg/ingestor/ingestctrl	local_unix.go	Info	Set the maximum number of open file descriptors(rlimit)
 pkg/ingestor/ingestctrl	region_job.go	Debug	new region job
-pkg/ingestor/simplesst	byte_reader.go	Warn	encounter (0, ErrUnexpectedEOF) during during read, retry it
 pkg/meta/autoid	autoid.go	Debug	alloc N signed ID
 pkg/meta/autoid	autoid.go	Debug	alloc unsigned ID
 pkg/meta/autoid	autoid_service.go	Warn	close grpc connection error
@@ -457,8 +443,6 @@ pkg/planner/core	indexmerge_path.go	Debug	something wrong happened, use the defa
 pkg/planner/core	indexmerge_unfinished_path.go	Debug	something wrong happened, use the default selectivity
 pkg/planner/core	logical_plan_builder.go	Warn	Error occurred while maintaining the functional dependency
 pkg/planner/core	logical_plan_builder.go	Warn	build plan for view failed
-pkg/planner/core	memtable_infoschema_extractor.go	Warn	compile regexp failed in infoSchema extractor
-pkg/planner/core	memtable_infoschema_extractor.go	Warn	schema not found for table info
 pkg/planner/core	memtable_predicate_extractor.go	Error	extract table_id failed
 pkg/planner/core	memtable_predicate_extractor.go	Warn	fail to get param
 pkg/planner/core	optimizer.go	Debug	Finish runtime filter generator
@@ -469,8 +453,6 @@ pkg/planner/core	plan_cache_utils.go	Error	database not found in info schema
 pkg/planner/core	plan_cache_utils.go	Error	table not found in info schema
 pkg/planner/core	plan_cacheable_checker.go	Warn	find table failed
 pkg/planner/core	planbuilder.go	Error	getting must-analyzed columns failed
-pkg/planner/core	planbuilder.go	Info	build physical index lookup reader, the index isn't public
-pkg/planner/core	planbuilder.go	Info	build physical index lookup reader, the index isn't public in forUpdateRead
 pkg/planner/core	planbuilder.go	Warn	Column not found in table while getting predicate columns
 pkg/planner/core	planbuilder.go	Warn	Unknown default column choice, analyze all columns
 pkg/planner/core	point_get_plan.go	Warn	get information schema failed
@@ -571,20 +553,16 @@ pkg/privilege/privileges	privileges.go	Warn	global priv check ssl fail
 pkg/privilege/privileges	privileges.go	Warn	skip unsupported SAN type
 pkg/privilege/privileges	privileges.go	Warn	verify through extension auth plugin failed
 pkg/resourcegroup/runaway	checker.go	Debug	invalid switch resource group
-pkg/server	conn.go	Debug	Could not send handshake due to connection has be closed by client-side
 pkg/server	conn.go	Debug	close new context failed
 pkg/server	conn.go	Debug	close old context failed
 pkg/server	conn.go	Debug	could not close connection
 pkg/server	conn.go	Debug	flush response to client failed
 pkg/server	conn.go	Debug	unexpected compression algorithm value
-pkg/server	conn.go	Debug	write response to client failed
-pkg/server	conn.go	Debug	writeError failed
 pkg/server	conn.go	Error	Failed to get ServerInfo for uptime status
 pkg/server	conn.go	Error	authSM3 packet flush failed
 pkg/server	conn.go	Error	close pipe failed in `load data`
 pkg/server	conn.go	Error	drain connection failed in load data
 pkg/server	conn.go	Error	write query result panic
-pkg/server	conn.go	Fatal	critical error, stop the server
 pkg/server	conn.go	Warn	Failed to get authentication method for user
 pkg/server	conn.go	Warn	authSha packet flush failed
 pkg/server	conn.go	Warn	get character_set_client system variable failed
@@ -624,7 +602,6 @@ pkg/server	server.go	Error	Failed to get UNIX socket peer credentials
 pkg/server	server.go	Error	PROXY protocol failed
 pkg/server	server.go	Error	accept failed
 pkg/server	server.go	Error	get peer host failed
-pkg/server	server.go	Info	close connection directly when shutting down
 pkg/server	server.go	Info	do connection event failed
 pkg/server	server.go	Warn	do connection event failed
 pkg/server	server.go	Warn	error setting write deadline for kill.

@@ -735,6 +735,8 @@ pub struct SessionVars {
     /// (`GetTextToLog(false)`), which a slow `COMMIT` prints as `Prev_stmt`.
     /// (Go `SessionVars.PrevStmt`.)
     pub prev_stmt_text: PrevStmtText,
+    /// Go `StmtCtx.TaskID`: counts the statement contexts.
+    pub stmt_ctx_task_id: u64,
     /// Go `SessionVars.FoundInPlanCache`: whether the statement RUNNING now
     /// found its plan in the cache. Reset for every statement.
     /// (Go `SessionVars.FoundInPlanCache`.)
@@ -1186,6 +1188,7 @@ impl Default for SessionVars {
             last_found_rows: 0,
             current_db_changed: false,
             prev_stmt_text: PrevStmtText::default(),
+            stmt_ctx_task_id: 0,
             found_in_plan_cache: false,
             prev_found_in_plan_cache: false,
             pre_use_chunk_alloc: tidb_vardef::defaults::DEF_TIDB_USE_ALLOC,
@@ -2874,8 +2877,8 @@ impl SessionVars {
             None if charset == "utf8mb4" => self.get_system("default_collation_for_utf8mb4")?,
             None => charset_info.default_collation,
             Some(name) => {
-                let collation = crate::sysvar::supported_collation(name, name)
-                    .map_err(VarError::from_sql_error)?;
+                let collation = tidb_datatype::get_collation_by_name(name)
+                    .map_err(|error| VarError::from_terror(&error))?;
                 if collation.charset_name != charset {
                     return Err(tidb_terror::MysqlError::from_sql_error(
                         tidb_mysql::errors::SqlError::new(

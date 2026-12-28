@@ -17,6 +17,7 @@ tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-errno = { path = "../tidb-errno" }
+tidb-size = { path = "../tidb-size" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-context = { path = "../tidb-context" }
 tidb-mysql = { path = "../tidb-mysql" }

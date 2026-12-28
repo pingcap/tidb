@@ -215,6 +215,7 @@ fn add_vector_index_simple_like_go() {
         rows(session, "show warnings"),
         [["Note", "1061", "Duplicate key name 'idx'"]]
     );
+    assert_eq!(index_names(session, "t"), ["idx|BTREE", "vecIdx|VECTOR", "vecIdx1|VECTOR"]);
     // The index name already exists, so IF NOT EXISTS makes the statement a no-op.
     exec(session, "alter table t add vector index if not exists idx((vec_cosine_distance(c))) USING HNSW;");
 
@@ -386,6 +387,7 @@ fn add_columnar_index_simple_like_go() {
         rows(session, "show warnings"),
         [["Note", "1061", "Duplicate key name 'idx'"]]
     );
+    assert_eq!(index_names(session, "t"), ["idx|BTREE"]);
     // The index name already exists, so IF NOT EXISTS makes the statement a no-op.
     exec(session, "alter table t add columnar index if not exists idx(c) USING INVERTED;");
 

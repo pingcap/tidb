@@ -688,7 +688,8 @@ impl InfoSchemaV2 {
             .by_id
             .get(&id, self.schema_meta_version)
     }
-    /// Go `infoschemaV2.IterateAllTableItems`.
+    /// Go `infoschemaV2.IterateAllTableItems`: from the last `(schema, table)`
+    /// name to the first.
     pub fn iterate_all_table_items(&self, mut visit: impl FnMut(TableItem) -> bool) {
         self.keep_alive();
         let items = self

@@ -18,7 +18,7 @@
 //! `pkg/planner/core/tests/pointget/point_get_plan_test.go:407`.
 
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalLock, SelectLockType};
-use tidb_planner_core_operator_physicalop::{exhaust_physical_plans_4_logical_lock, PhysicalPlan};
+use tidb_planner_core_operator_physicalop::{exhaust_physical_plans_4_logical_lock, ExhaustContext, PhysicalPlan};
 use tidb_planner_property::{PhysicalProperty, TaskType};
 use tidb_planner_core_base::PlanIdAllocator;
 
@@ -33,7 +33,7 @@ fn mpp_lock_is_rejected_before_plan_creation() {
         task_tp: TaskType::Mpp,
         ..PhysicalProperty::default()
     };
-    assert!(exhaust_physical_plans_4_logical_lock(&lock, &prop, &allocator, 1.0).is_empty());
+    assert!(exhaust_physical_plans_4_logical_lock(&lock, &prop, &ExhaustContext::new(&allocator)).is_empty());
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn point_get_lock_explain_info_preserves_source_text() {
         tidb_planner_core_operator_logicalop::lock::SelectLockInfo { lock_type: SelectLockType::ForUpdate, ..Default::default() },
     );
     let plans =
-        exhaust_physical_plans_4_logical_lock(&lock, &PhysicalProperty::default(), &allocator, 1.0);
+        exhaust_physical_plans_4_logical_lock(&lock, &PhysicalProperty::default(), &ExhaustContext::new(&allocator));
     let PhysicalPlan::Lock(plan) = &plans[0] else {
         panic!("a wired PhysicalLock, got {:?}", plans[0]);
     };
@@ -62,7 +62,7 @@ fn nonzero_wait_seconds_and_lock_type_are_lossless() {
     );
     lock.lock.wait_sec = 42;
     let plans =
-        exhaust_physical_plans_4_logical_lock(&lock, &PhysicalProperty::default(), &allocator, 1.0);
+        exhaust_physical_plans_4_logical_lock(&lock, &PhysicalProperty::default(), &ExhaustContext::new(&allocator));
     let PhysicalPlan::Lock(plan) = &plans[0] else {
         panic!("a wired PhysicalLock, got {:?}", plans[0]);
     };

@@ -57,20 +57,18 @@ use tidb_serialization::{INT_LEN, UINT64_LEN};
 use tidb_memory::Tracker;
 use tidb_sqlkiller::SqlKiller;
 
+use crate::base_join_probe::check_sql_killer;
 use crate::join_row_table::{
     RowLayoutMeta, RowTableSegment, FAKE_ADDR_PLACE_HOLDER, FAKE_ADDR_PLACE_HOLDER_LEN,
     SIZE_OF_ELEMENT_SIZE,
 };
 
-const FNV64_OFFSET_BASIS: u64 = 14_695_981_039_346_656_037;
-const FNV64_PRIME: u64 = 1_099_511_628_211;
-
 /// Go `hash/fnv`'s 64-bit FNV-1, the hash the source builds join keys with.
 #[must_use]
 pub fn fnv64(data: &[u8]) -> u64 {
-    let mut hash = FNV64_OFFSET_BASIS;
+    let mut hash = tidb_codec::FNV64_OFFSET_BASIS;
     for &byte in data {
-        hash = hash.wrapping_mul(FNV64_PRIME);
+        hash = hash.wrapping_mul(tidb_codec::FNV64_PRIME);
         hash ^= u64::from(byte);
     }
     hash
@@ -138,7 +136,7 @@ pub const fn generate_partition_index(hash_value: u64, partition_mask_offset: us
 }
 
 /// Go `HashJoinCtxV2.BuildFilter`, evaluated with VectorizedFilter.
-pub type BuildFilter<'a> = &'a crate::base_join_probe::JoinFilter<'a>;
+pub type BuildFilter = Arc<crate::base_join_probe::JoinFilter<'static>>;
 
 /// Everything outside the builder that one `processOneChunk` call reads.
 pub struct BuildContext<'a> {
@@ -149,7 +147,7 @@ pub struct BuildContext<'a> {
     /// Serializer for join keys.
     pub key_serializer: &'a JoinKeyColumns,
     /// Build expressions, evaluated chunk-wide; `None` keeps every row.
-    pub build_filter: Option<BuildFilter<'a>>,
+    pub build_filter: Option<&'a BuildFilter>,
     /// Running total of the source's hash-table memory tracker.
     pub consumed_memory: i64,
     /// Shared tracker and killer used by the native build stage.
@@ -157,6 +155,9 @@ pub struct BuildContext<'a> {
     /// The statement's killer, checked while building.
     pub sql_killer: Option<&'a SqlKiller>,
 }
+
+const KILLED_DURING_BUILD: &str = "github.com/pingcap/tidb/pkg/executor/join/killedDuringBuild";
+const KILLED_DURING_RESTORE_BUILD: &str = "github.com/pingcap/tidb/pkg/executor/join/killedDuringRestoreBuild";
 
 impl<'a> BuildContext<'a> {
     /// Creates a context with an empty memory tracker and no filter.
@@ -177,11 +178,10 @@ impl<'a> BuildContext<'a> {
         }
     }
 
-    fn check_killed(&self) -> Result<(), RowTableBuildError> {
-        if let Some(error) = self.sql_killer.and_then(SqlKiller::handle_signal) {
-            return Err(RowTableBuildError::Killed(error.to_sql_error()));
-        }
-        Ok(())
+    fn check_killed(&self, failpoint: &str) -> Result<(), RowTableBuildError> {
+        self.sql_killer
+            .map_or(Ok(()), |killer| check_sql_killer(killer, failpoint))
+            .map_err(RowTableBuildError::Killed)
     }
 
     fn consume(&mut self, delta: i64) {
@@ -432,7 +432,7 @@ impl RowTableBuilder {
                     .map_err(RowTableBuildError::Expression)?,
             );
         }
-        context.check_killed()?;
+        context.check_killed(KILLED_DURING_BUILD)?;
 
         let result = if self.has_nullable_key {
             context.key_serializer.serialize_with_hashes(
@@ -463,7 +463,7 @@ impl RowTableBuilder {
         {
             return Err(RowTableBuildError::JoinKeyTooLarge);
         }
-        context.check_killed()?;
+        context.check_killed(KILLED_DURING_BUILD)?;
 
         self.init_hash_value_and_part_index_for_one_chunk(context.partition);
         self.append_to_row_table(chunk, context)
@@ -488,7 +488,7 @@ impl RowTableBuilder {
         let mut fake_part = 0;
         for index in 0..rows {
             if index % 200 == 0 {
-                context.check_killed()?;
+                context.check_killed(KILLED_DURING_RESTORE_BUILD)?;
             }
             let row = chunk.get_row(index);
             let valid = row.get_bytes(1)[0] != 0;
@@ -534,7 +534,7 @@ impl RowTableBuilder {
             .collect();
         for index in 0..rows {
             if index % 200 == 0 {
-                context.check_killed()?;
+                context.check_killed(KILLED_DURING_RESTORE_BUILD)?;
             }
             let row = chunk.get_row(index);
             let segment = &mut segments[self.part_idx_vector[index]];
@@ -653,7 +653,7 @@ impl RowTableBuilder {
                 + helper.valid_row_num * INT_LEN as i64;
         }
         context.consume(total_mem_usage);
-        context.check_killed()?;
+        context.check_killed(KILLED_DURING_BUILD)?;
 
         for (part_idx, segment) in segments.iter_mut().enumerate() {
             let helper = self.helpers[part_idx];
@@ -689,7 +689,7 @@ impl RowTableBuilder {
         for logical_row_index in 0..self.used_rows.len() {
             // Go appendToRowTable checks every ten rows and the final row.
             if logical_row_index % 10 == 0 || logical_row_index + 1 == self.used_rows.len() {
-                context.check_killed()?;
+                context.check_killed(KILLED_DURING_BUILD)?;
             }
             let physical_row_index = self.used_rows[logical_row_index];
             let has_valid_key = self.has_valid_key(physical_row_index);

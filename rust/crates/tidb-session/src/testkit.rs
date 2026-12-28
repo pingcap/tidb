@@ -94,17 +94,24 @@ impl TestKit {
     /// TiFlash stores (`tiflash0`, `tiflash1`), a `MockTiFlash` that knows
     /// them installed as infosync's (`infosync.SetMockTiFlash`), and a short
     /// `PollTiFlashInterval`. Go's is one second because its tests sleep for
-    /// their rounds; these count them (`wait_poll_rounds_for_test`).
+    /// their rounds; these count them (`wait_poll_rounds_for_test`). The poller
+    /// passes its rounds by until the mock is installed: it sets the rule
+    /// group's index once, and without a mock that is nowhere.
     #[must_use]
     pub fn new_with_tiflash_context() -> (Self, std::sync::Arc<tidb_domain_infosync::tiflash_manager::MockTiFlash>) {
         tidb_ddl::tiflash_replica_manager::set_poll_tiflash_interval(std::time::Duration::from_millis(50));
         tidb_ddl::tiflash_replica_manager::PULL_TIFLASH_PD_TICK.store(60 * 20, std::sync::atomic::Ordering::SeqCst);
         let tiflash = std::sync::Arc::new(tidb_domain_infosync::tiflash_manager::MockTiFlash::new());
+        let paused = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/BeforeRefreshTiFlashTickerLoop",
+            "return",
+        );
         let tk = Self::new_with_mock_tiflash(2);
         for (store_id, address) in tk.session.mock_tiflash_stores_for_test() {
             tiflash.add_store(store_id, &address);
         }
         tidb_domain_infosync::info_syncer::set_mock_tiflash(std::sync::Arc::clone(&tiflash));
+        drop(paused);
         (tk, tiflash)
     }
 
@@ -145,26 +152,30 @@ impl TestKit {
 
     /// Go `tk.Exec(sql)`.
     pub fn exec(&mut self, sql: &str) -> Result<StmtResult, MysqlError> {
-        // Go `ExecWithContext`: every statement of the text runs in order;
-        // the first one's result set is the answer.
-        let statements = self
-            .session
-            .split_statements(sql, true)
-            .map_err(|error| error.to_mysql_error())?;
-        if statements.len() > 1 {
-            let mut first = None;
-            for statement in &statements {
-                let result = self.exec(statement)?;
-                first.get_or_insert(result);
-            }
-            return Ok(first.expect("at least one statement"));
+        let statements = self.session.parse_command(sql).map_err(|error| error.to_mysql_error())?;
+        self.exec_statements(statements)
+    }
+
+    /// Go `ExecWithContext`: every statement of the text runs in order; the
+    /// first one's result set is the answer.
+    fn exec_statements(&mut self, statements: Vec<(std::borrow::Cow<'_, str>, tidb_ast::Stmt)>) -> Result<StmtResult, MysqlError> {
+        let mut first = None;
+        for (sql, stmt) in statements {
+            commits_land_before_analyze(&self.session, &sql);
+            let result = self
+                .session
+                .begin_parsed_statement(&sql, &stmt)
+                .and_then(|()| self.session.run_with_columns_parsed(stmt, &sql))
+                .map(StmtResult::from)
+                .map_err(|error| error.to_mysql_error());
+            self.affected_rows = match &result {
+                Ok(StmtResult::Affected(rows)) => *rows,
+                _ => 0,
+            };
+            let result = result?;
+            first.get_or_insert(result);
         }
-        let result = self.session.run(sql).map_err(|error| error.to_mysql_error());
-        self.affected_rows = match &result {
-            Ok(StmtResult::Affected(rows)) => *rows,
-            _ => 0,
-        };
-        result
+        Ok(first.unwrap_or(StmtResult::Affected(0)))
     }
 
     /// Go `tk.Session().PrepareStmt(sql)`: `(stmtID, paramCount, fields,
@@ -300,15 +311,23 @@ impl TestKit {
 
     /// Go `tk.Exec(sql)` read as `(rs, err)`.
     pub fn exec_rs(&mut self, sql: &str) -> (TkResult, Option<MysqlError>) {
-        let multi = self.session.split_statements(sql, true).is_ok_and(|statements| statements.len() > 1);
-        if multi {
-            return match self.exec(sql) {
+        let mut statements = match self.session.parse_command(sql) {
+            Ok(statements) => statements,
+            Err(error) => return (TkResult::nil(), Some(error.to_mysql_error())),
+        };
+        if statements.len() != 1 {
+            return match self.exec_statements(statements) {
                 Ok(StmtResult::Rows(rows)) => (TkResult::new(sql, &rows), None),
                 Ok(_) => (TkResult::nil(), None),
                 Err(error) => (TkResult::nil(), Some(error)),
             };
         }
-        match self.session.run_with_fields(sql) {
+        let (_, stmt) = statements.pop().expect("one statement");
+        let run = self
+            .session
+            .begin_parsed_statement(sql, &stmt)
+            .and_then(|()| self.session.node_conn().run_parsed_statement_fields(sql, stmt));
+        match run {
             Ok((fields, tidb_executor::StmtOutput::Rows { rows, .. })) => {
                 let mut rs = TkResult::new(sql, &rows);
                 rs.fields = fields;

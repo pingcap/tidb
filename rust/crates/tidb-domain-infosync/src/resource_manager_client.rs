@@ -26,8 +26,6 @@ use tidb_goruntime::sync::RwLock;
 
 use tidb_proto::resource_manager as rmpb;
 
-/// Go `constants.NullKeyspaceID`.
-pub const NULL_KEYSPACE_ID: u32 = 0xFFFF_FFFF;
 
 /// The writes of Go's `pd.ResourceManagerClient` the DDL job workers make.
 pub trait ResourceManagerClient: Send + Sync {

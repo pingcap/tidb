@@ -60,8 +60,7 @@ pub use request_builder::{
     build_table_ranges, common_handle_ranges_to_kv_ranges, index_ranges_to_kv_ranges,
     index_ranges_to_kv_ranges_with_mem_tracker, scan_limit_with_minimal_concurrency,
     split_ranges_across_int64_boundary, table_handle_ranges_to_kv_ranges, table_ranges_to_kv_ranges,
-    KvRequestBuildError, KvRequestBuilder, RequestBuilder, TableIndexRangeSpec, TableRangeSpec, DC_LABEL_KEY,
-    GLOBAL_REPLICA_SCOPE,
+    KvRequestBuildError, KvRequestBuilder, RequestBuilder, TableIndexRangeSpec, TableRangeSpec,
 };
 pub use select_iter::SelectResultRow;
 pub use table_handle_ranges::table_handles_to_kv_ranges;

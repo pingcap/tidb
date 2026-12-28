@@ -16,9 +16,9 @@
 
 use std::collections::HashMap;
 
-use tidb_server::handshake::{
-    CLIENT_CONNECT_ATTRS, CLIENT_CONNECT_WITH_DB, CLIENT_PLUGIN_AUTH, CLIENT_PROTOCOL_41,
-    CLIENT_SECURE_CONNECTION, CLIENT_ZSTD_COMPRESSION_ALGORITHM,
+use tidb_mysql::consts::{
+    ClientConnectAtts, ClientConnectWithDB, ClientPluginAuth, ClientProtocol41,
+    ClientSecureConnection, ClientZstdCompressionAlgorithm,
 };
 use tidb_server::{parse_response, HandshakeResponse41, WireString};
 
@@ -92,12 +92,12 @@ fn response41_owns_every_field_and_clones_without_aliasing() {
 
 #[test]
 fn parser_populates_the_complete_response41_contract() {
-    let capability = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_CONNECT_WITH_DB
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_CONNECT_ATTRS
-        | CLIENT_ZSTD_COMPRESSION_ALGORITHM;
+    let capability = ClientProtocol41
+        | ClientSecureConnection
+        | ClientConnectWithDB
+        | ClientPluginAuth
+        | ClientConnectAtts
+        | ClientZstdCompressionAlgorithm;
     let mut packet = response_header(capability, 45);
     packet.extend_from_slice(b"root\0");
     packet.push(3);

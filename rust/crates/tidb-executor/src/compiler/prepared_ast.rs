@@ -61,8 +61,12 @@ pub struct PreparedAst {
     /// The statement's parameter markers in binding order, once asked
     /// ([`Self::marker_orders`]); shared by clones.
     marker_orders: Arc<std::sync::OnceLock<Vec<usize>>>,
-    /// The statement's locking clauses, which each EXECUTE's path depends on.
-    lock_clauses: crate::access_path::LockClauses,
+    /// Whether the statement has a locking clause, which each EXECUTE's path
+    /// depends on.
+    has_lock_clause: bool,
+    /// Go `PrepareExec.Fields`' columns and names, over the database current
+    /// at PREPARE.
+    result_columns: Arc<crate::driver::PlannedResultColumns>,
 }
 
 pub use tidb_planner::plan_cache_utils::PreparedPlanCacheEnvironmentCache;
@@ -142,10 +146,17 @@ impl PreparedAst {
             .get_or_init(|| tidb_planner::plan_cache::statement_marker_orders(&self.statement))
     }
 
-    /// The statement's locking clauses.
+    /// The columns the statement answers with the plan's output names, both
+    /// empty when it answers no rows.
     #[must_use]
-    pub const fn lock_clauses(&self) -> crate::access_path::LockClauses {
-        self.lock_clauses
+    pub fn result_columns(&self) -> &crate::driver::PlannedResultColumns {
+        &self.result_columns
+    }
+
+    /// Whether the statement has a locking clause.
+    #[must_use]
+    pub const fn has_lock_clause(&self) -> bool {
+        self.has_lock_clause
     }
 
     /// Go `PlanCacheStmt.dbName` / `tblName`.
@@ -358,7 +369,8 @@ pub trait PreparedAstCompile: super::CompilerSession {
         };
         self.check_prepared_tables(&statement, &catalog)?;
         let cacheable = self.plan_cache_stmt_cacheable(&mut statement, &catalog);
-        self.check_prepare_plan(&statement, validated_query.as_ref(), parameter_count, &catalog, &planner_context)?;
+        let result_columns =
+            self.check_prepare_plan(&statement, validated_query.as_ref(), parameter_count, &catalog, &planner_context)?;
         // The entry keys on the tables the build resolved.
         let related_tables: Vec<(tidb_ast::Name, tidb_ast::Name)> = self
             .statement_related_table_ids()
@@ -396,7 +408,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
         Ok(PreparedAst {
             schema_version: Arc::new(std::sync::atomic::AtomicU64::new(schema_version)),
             sql: sql.into(),
-            lock_clauses: crate::access_path::LockClauses::of(&statement),
+            has_lock_clause: crate::access_path::has_lock_clause(&statement),
             statement: Arc::new(statement),
             parameter_count,
             privilege_requests: privilege_requests.into(),
@@ -408,6 +420,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
             table_names: PreparedTableNames::default(),
             related_tables: related_tables.into(),
             marker_orders: Arc::default(),
+            result_columns: Arc::new(result_columns),
         })
     }
 }

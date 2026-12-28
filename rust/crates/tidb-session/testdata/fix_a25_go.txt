@@ -1,0 +1,186 @@
+## point_plans_under_each_lock_clause
+set tidb_enable_noop_functions=1
+create table t(a int primary key,b int,unique key ub(b))
+insert into t values(1,1),(2,2)
+explain select a from t where a=1 for update
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select a from t where a=1 for update nowait
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select a from t where a=1 for update wait 1
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select a from t where a=1 for update skip locked
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select a from t where a=1 for share
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select a from t where a=1 for share nowait
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select a from t where a=1 for share skip locked
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select a from t where a in (1,2) for update
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false
+explain select a from t where a in (1,2) for update nowait
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false
+explain select a from t where a in (1,2) for update wait 1
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false
+explain select a from t where a in (1,2) for update skip locked
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false
+explain select a from t where a in (1,2) for share
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false
+explain select a from t where a in (1,2) for share nowait
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false
+explain select a from t where a in (1,2) for share skip locked
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false
+explain select a+1 from t where b=1 for update
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|
+explain select a+1 from t where b=1 for update nowait
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|
+explain select a+1 from t where b=1 for update wait 1
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|
+explain select a+1 from t where b=1 for update skip locked
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|
+explain select a+1 from t where b=1 for share
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|
+explain select a+1 from t where b=1 for share nowait
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|
+explain select a+1 from t where b=1 for share skip locked
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|
+explain select a+1 from t for update
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for update 0
+explain select a+1 from t for update nowait
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for update nowait 0
+explain select a+1 from t for update wait 1
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for update wait 1
+explain select a+1 from t for update skip locked
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for update skip locked 0
+explain select a+1 from t for share
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for share 0
+explain select a+1 from t for share nowait
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for share nowait 0
+explain select a+1 from t for share skip locked
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for share skip locked 0
+begin
+explain select a from t where a=1 for update
+=> RS Point_Get_1|1.00|root|table:t|handle:1, lock
+explain select a from t where a=1 for update nowait
+=> RS Point_Get_1|1.00|root|table:t|handle:1, lock
+explain select a from t where a=1 for update wait 1
+=> RS Point_Get_1|1.00|root|table:t|handle:1, lock
+explain select a from t where a=1 for update skip locked
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select a from t where a=1 for share
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select a from t where a=1 for share nowait
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select a from t where a=1 for share skip locked
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select a from t where a in (1,2) for update
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false, lock
+explain select a from t where a in (1,2) for update nowait
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false, lock
+explain select a from t where a in (1,2) for update wait 1
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false, lock
+explain select a from t where a in (1,2) for update skip locked
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false
+explain select a from t where a in (1,2) for share
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false
+explain select a from t where a in (1,2) for share nowait
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false
+explain select a from t where a in (1,2) for share skip locked
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false
+explain select a+1 from t where b=1 for update
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|lock
+explain select a+1 from t where b=1 for update nowait
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|lock
+explain select a+1 from t where b=1 for update wait 1
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|lock
+explain select a+1 from t where b=1 for update skip locked
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|
+explain select a+1 from t where b=1 for share
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|
+explain select a+1 from t where b=1 for share nowait
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|
+explain select a+1 from t where b=1 for share skip locked
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|
+explain select a+1 from t for update
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for update 0
+explain select a+1 from t for update nowait
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for update nowait 0
+explain select a+1 from t for update wait 1
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for update wait 1
+explain select a+1 from t for update skip locked
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for update skip locked 0
+explain select a+1 from t for share
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for share 0
+explain select a+1 from t for share nowait
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for share nowait 0
+explain select a+1 from t for share skip locked
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for share skip locked 0
+rollback
+begin
+insert into t values(3,3)
+explain select a from t where a=1 for share
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select a from t where a=1 for update skip locked
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+rollback
+set tidb_enable_shared_lock_promotion=1
+begin
+explain select a from t where a=1 for update
+=> RS Point_Get_1|1.00|root|table:t|handle:1, lock
+explain select a from t where a=1 for update nowait
+=> RS Point_Get_1|1.00|root|table:t|handle:1, lock
+explain select a from t where a=1 for update wait 1
+=> RS Point_Get_1|1.00|root|table:t|handle:1, lock
+explain select a from t where a=1 for update skip locked
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select a from t where a=1 for share
+=> RS Point_Get_1|1.00|root|table:t|handle:1, lock
+explain select a from t where a=1 for share nowait
+=> RS Point_Get_1|1.00|root|table:t|handle:1, lock
+explain select a from t where a=1 for share skip locked
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select a from t where a in (1,2) for update
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false, lock
+explain select a from t where a in (1,2) for update nowait
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false, lock
+explain select a from t where a in (1,2) for update wait 1
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false, lock
+explain select a from t where a in (1,2) for update skip locked
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false
+explain select a from t where a in (1,2) for share
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false, lock
+explain select a from t where a in (1,2) for share nowait
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false, lock
+explain select a from t where a in (1,2) for share skip locked
+=> RS Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false
+explain select a+1 from t where b=1 for update
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|lock
+explain select a+1 from t where b=1 for update nowait
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|lock
+explain select a+1 from t where b=1 for update wait 1
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|lock
+explain select a+1 from t where b=1 for update skip locked
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|
+explain select a+1 from t where b=1 for share
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|lock
+explain select a+1 from t where b=1 for share nowait
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|lock
+explain select a+1 from t where b=1 for share skip locked
+=> RS Projection_5|1.00|root||plus(test.t.a, 1)->Column#4;└─Point_Get_7|1.00|root|table:t, index:ub(b)|
+explain select a+1 from t for update
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for update 0
+explain select a+1 from t for update nowait
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for update nowait 0
+explain select a+1 from t for update wait 1
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for update wait 1
+explain select a+1 from t for update skip locked
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for update skip locked 0
+explain select a+1 from t for share
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for share 0
+explain select a+1 from t for share nowait
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for share nowait 0
+explain select a+1 from t for share skip locked
+=> RS     └─IndexFullScan_8|10000.00|cop[tikv]|table:t, index:ub(b)|keep order:false, stats:pseudo;  └─IndexReader_9|10000.00|root||index:IndexFullScan_8;Projection_4|10000.00|root||plus(test.t.a, 1)->Column#4;└─SelectLock_5|10000.00|root||for share skip locked 0
+rollback
+explain select a from t where a=1 for share
+=> RS Point_Get_1|1.00|root|table:t|handle:1

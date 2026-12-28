@@ -14,7 +14,7 @@
 use tidb_model::TableInfoHolder;
 use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_planner_util::path::AccessPath;
-use super::AccessPathDerivationContext;
+use super::{range_error, AccessPathDerivationContext};
 use tidb_planner_core_operator_logicalop::DataSource;
 use tidb_planner_core_base::PlanError;
 use tidb_expr::{column::Column, expression::Expression};
@@ -75,23 +75,7 @@ pub(crate) fn fill_index_path(
         let (cols, lengths): (smallvec::SmallVec<[_; 4]>, smallvec::SmallVec<[_; 4]>) = columns.iter().cloned().unzip();
         context
             .detach_index_range(conditions, &cols, &lengths)
-            .map_err(|error| match error {
-                tidb_ranger::points::PointBuilderError::Eval(error) => error.into(),
-                tidb_ranger::points::PointBuilderError::Value(error) => PlanError::from(
-                    tidb_plannererrors::ERR_INTERNAL
-                        .gen_with_stack_by_args(&[(error.to_string()).into()]),
-                ),
-                tidb_ranger::points::PointBuilderError::Unsupported(message) => PlanError::from(
-                    tidb_plannererrors::ERR_UNSUPPORTED_TYPE.gen_with_stack(message),
-                ),
-                // Go returns `ConvertTo`'s typed error as it is.
-                tidb_ranger::points::PointBuilderError::Terror(error) => PlanError::from(error),
-                // Go's `errInvalidTimestampRange` never leaves the ranger: it becomes
-                // a range fallback there.
-                error @ tidb_ranger::points::PointBuilderError::InvalidTimestampRange => PlanError::from(
-                    tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[error.to_string().into()]),
-                ),
-            })?
+            .map_err(range_error)?
     };
     path.full_idx_cols = Some(full_columns);
     path.idx_cols = columns;
@@ -421,23 +405,6 @@ pub(crate) fn detach_table_path(
     let common_index = primary_index;
     let common_columns =
         common_index.map_or_else(Vec::new, |index| source.index_range_columns(index));
-    let map_error = |error| match error {
-        tidb_ranger::points::PointBuilderError::Eval(error) => PlanError::from(error),
-        tidb_ranger::points::PointBuilderError::Value(error) => PlanError::from(
-            tidb_plannererrors::ERR_INTERNAL
-                .gen_with_stack_by_args(&[(error.to_string()).into()]),
-        ),
-        tidb_ranger::points::PointBuilderError::Unsupported(message) => PlanError::from(
-            tidb_plannererrors::ERR_UNSUPPORTED_TYPE.gen_with_stack(message),
-        ),
-        // Go returns `ConvertTo`'s typed error as it is.
-        tidb_ranger::points::PointBuilderError::Terror(error) => PlanError::from(error),
-        // Go's `errInvalidTimestampRange` never leaves the ranger: it becomes
-        // a range fallback there.
-        error @ tidb_ranger::points::PointBuilderError::InvalidTimestampRange => PlanError::from(
-            tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[error.to_string().into()]),
-        ),
-    };
     let mut correlated_access_count = 0;
     let mut pinned_cols = Vec::new();
     let detached = if common_index.is_some() {
@@ -451,7 +418,7 @@ pub(crate) fn detach_table_path(
             let (columns, lengths): (Vec<_>, Vec<_>) = common_columns.iter().cloned().unzip();
             let mut detached = context
                 .detach_index_range(conditions, &columns, &lengths)
-                .map_err(map_error)?;
+                .map_err(range_error)?;
             if correlated_access {
                 let (moved, remained, pinned) = split_correlated_access(
                     context,
@@ -479,7 +446,7 @@ pub(crate) fn detach_table_path(
             context.range_max_size,
             context.expression_evaluator,
         )
-        .map_err(map_error)?;
+        .map_err(range_error)?;
         if let (Some(marker), Some(reason)) = (
             context.plan_cache_marker,
             built.skip_plan_cache_reason.as_deref(),

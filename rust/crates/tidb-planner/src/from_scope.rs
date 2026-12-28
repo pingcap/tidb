@@ -14,7 +14,7 @@
 
 //! Compatibility name scopes for DML assignments and scalar rewriting.
 //! Logical source construction belongs to `tidb-planner::plan_builder`;
-//! physical row execution belongs to `driver::physical_builder`.
+//! physical row execution belongs to `tidb-executor::builder`.
 
 use tidb_datatype::{Datum, FieldType};
 use tidb_driver_error::DriverError;
@@ -24,7 +24,7 @@ use tidb_infoschema::{split_table_path, TableEntry};
 use tidb_hack::GoCaseCompare;
 
 /// The joined `FROM` scope: every table's columns concatenated left to right,
-/// which is the row layout [`JoinExec`] produces.
+/// which is the row layout the join executors produce.
 ///
 /// `NATURAL`/`USING` coalescing does not change that row layout at all -- it
 /// is expressed here, as the two pieces of naming a coalesced join adds on

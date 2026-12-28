@@ -135,7 +135,7 @@ impl PeerService {
     /// Go `CoprocessorDAGHandler.HandleRequest` (`buildDAGExecutor`, then
     /// the plan's executors and `buildUnaryResponse`).
     fn execute(&self, request: coprocessor::Request, source_addr: &str) -> Result<coprocessor::Response, String> {
-        if request.tp != tidb_executor::coprocessor::REQ_TYPE_DAG {
+        if request.tp != tidb_kv::REQ_TYPE_DAG {
             return Err(format!("unsupported request type {}", request.tp));
         }
         let dag = tipb::DagRequest::decode(request.data.as_ref()).map_err(|e| e.to_string())?;

@@ -278,7 +278,7 @@ impl KeyspaceRuntime {
     /// resource-group controller, then the server-id and server-info leases.
     /// After this the process may shut the store authority down.
     pub(crate) fn release(mut self) {
-        self.stack.stop_resource_groups();
+        drop(self.stack.resource_groups.take());
         for lease in self.stack.leases.drain(..) {
             drop(lease);
         }

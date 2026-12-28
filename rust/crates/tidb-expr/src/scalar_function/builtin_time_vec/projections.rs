@@ -66,12 +66,21 @@ fn project(
     Ok(Some(compute(left.core_time(), right.core_time())))
 }
 
+/// The answer to arguments that are not all values: NULL.
+fn null_argument(values: &[Datum]) -> Result<Datum, EvalError> {
+    if values.iter().any(Datum::is_null) {
+        return Ok(Datum::Null);
+    }
+    Err(EvalError::Unsupported("a date argument reached the signature without its ETDatetime cast"))
+}
+
+/// Go `builtinDateDiffSig.evalInt`.
 pub(in crate::scalar_function) fn date_diff_row(
     values: &[Datum],
     ctx: &dyn Columns,
 ) -> Result<Datum, EvalError> {
     let [Datum::Time(left), Datum::Time(right)] = values else {
-        return crate::time_fn::calendar::date_diff(values);
+        return null_argument(values);
     };
     if left.invalid_zero() || right.invalid_zero() {
         invalid_dates(ctx, *left, *right)?;
@@ -82,6 +91,7 @@ pub(in crate::scalar_function) fn date_diff_row(
     )))
 }
 
+/// Go `builtinTimestampDiffSig.evalInt`.
 pub(in crate::scalar_function) fn timestamp_diff_row(
     values: &[Datum],
     ctx: &dyn Columns,
@@ -89,7 +99,7 @@ pub(in crate::scalar_function) fn timestamp_diff_row(
     let [unit @ (Datum::String(_) | Datum::Bytes(_)), Datum::Time(left), Datum::Time(right)] =
         values
     else {
-        return crate::time_fn::calendar::timestamp_diff(values);
+        return null_argument(values);
     };
     if left.invalid_zero() || right.invalid_zero() {
         invalid_dates(ctx, *left, *right)?;

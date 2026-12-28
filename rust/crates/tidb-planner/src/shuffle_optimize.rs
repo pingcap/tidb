@@ -17,7 +17,7 @@ use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalPlan, Phys
 use tidb_planner_property::PhysicalProperty;
 use tidb_planner_core_base::{PlanError, PlanIdAllocator};
 use tidb_planner_core_operator_physicalop::task::Task;
-use crate::task_attach::attach_plan_2_task;
+use crate::task::attach_plan_2_task;
 use tidb_expr::expression::Expression;
 
 /// Resolved session inputs for Go's shuffle rewrite.

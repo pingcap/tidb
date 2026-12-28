@@ -24,11 +24,10 @@ use tidb_ddl_build::modify_column_change::{
 use tidb_model::job_enums::modify_type;
 use tidb_model::{ColumnInfo, GoShared, GoSharedPointerSlice, IndexColumn, IndexInfo, TableInfo};
 use tidb_mysql::consts::SqlMode;
+use tidb_mysql::types::TypeNull;
 
 const STRICT_ALL_TABLES: SqlMode = tidb_mysql::consts::ModeStrictAllTables;
 const MODE_NONE: SqlMode = tidb_mysql::consts::ModeNone;
-/// Go `mysql.TypeNull`, the legacy stored kind.
-const MYSQL_TYPE_NULL: u8 = 6;
 
 /// Go `colDefStrToColInfo`: `alter table t modify column a <def>`'s column,
 /// built against the default charset and collation.
@@ -226,7 +225,7 @@ fn test_modify_column_resolve_modify_column_type() {
         case("intWideningNullToNotNull", "int", "bigint not null", modify_type::NO_REORG_WITH_CHECK),
         case("intNarrowStrict", "bigint", "int", modify_type::NO_REORG_WITH_CHECK),
         Case { sql_mode: MODE_NONE, ..case("intNarrowNonStrict", "bigint", "int", modify_type::REORG) },
-        Case { stored_type: MYSQL_TYPE_NULL, ..case("intNarrowLegacyTypeNull", "bigint", "int", modify_type::REORG) },
+        Case { stored_type: TypeNull, ..case("intNarrowLegacyTypeNull", "bigint", "int", modify_type::REORG) },
         Case { partitioned: true, ..case("intNarrowPartitioned", "bigint", "int", modify_type::REORG) },
         Case { has_tiflash: true, ..case("intNarrowTiFlash", "bigint", "int", modify_type::REORG) },
         case("intSignToggleStatsFallback", "int", "int unsigned", modify_type::REORG),

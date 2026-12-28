@@ -15,24 +15,21 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
 use sha1::{Digest, Sha1};
+use tidb_mysql::consts::{
+    ClientConnectAtts, ClientConnectWithDB, ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41,
+    ClientSecureConnection, ComChangeUser,
+};
 use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
 use tidb_privilege::{encode_password_for_plugin, PluginCredential};
 use tidb_protocol::{PacketReader, PacketWriter, DEFAULT_MAX_ALLOWED_PACKET};
-use tidb_server::command::COM_QUIT;
+use tidb_mysql::consts::ComQuit;
 use tidb_server::{
     serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation,
     ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext,
 };
 use tidb_terror::MysqlError;
 
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
-const COM_CHANGE_USER: u8 = 0x11;
 const NATIVE: &str = "mysql_native_password";
 const CACHING_SHA2: &str = "caching_sha2_password";
 const TIDB_SM3: &str = "tidb_sm3_password";
@@ -61,21 +58,29 @@ impl QuerySession for Session {
         sql: &str,
         _stmt: &tidb_ast::Stmt,
     ) -> Result<Option<QueryResult<'a>>, MysqlError> {
-        self.db = sql.strip_prefix("use ").expect("only USE is issued by these tests").to_owned();
-        Ok(None)
-    }
-
-    fn current_database(&self) -> &str {
-        &self.db
-    }
-
-    fn select_database(&mut self, name: &str) -> Result<(), MysqlError> {
+        match sql {
+            "undetermined" => return Err(MysqlError::from_terror(&tidb_terror::ERR_RESULT_UNDETERMINED)),
+            "duplicate" => {
+                return Err(MysqlError::new(1062, *b"23000", "Duplicate entry '1' for key 't.PRIMARY'")
+                    .with_identity(Some(tidb_kv::kv_errors::ERR_KEY_EXISTS.identity())))
+            }
+            "nowait" => {
+                return Err(MysqlError::new(3572, *b"HY000", "NOWAIT")
+                    .with_identity(Some(tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.identity())))
+            }
+            _ => {}
+        }
+        let name = sql.strip_prefix("use ").expect("only USE is issued by these tests").trim_matches('`');
         if self.shared.dropped.lock().unwrap().iter().any(|db| db == name) {
             return Err(MysqlError::unknown(format!("Unknown database '{name}'")));
         }
         self.db = name.to_owned();
         self.shared.log.lock().unwrap().push(format!("session {} on {name}", self.id));
-        Ok(())
+        Ok(None)
+    }
+
+    fn current_database(&self) -> &str {
+        &self.db
     }
 
     fn set_connection_attributes(&mut self, attributes: std::collections::BTreeMap<String, String>) {
@@ -194,7 +199,7 @@ fn serve_low_priv_on(
     registry: tidb_privilege::PrivilegeRegistry,
 ) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
     let plugin = [NATIVE.as_bytes(), &[0]].concat();
-    serve_login(keyspace, registry, CLIENT_PLUGIN_AUTH, &plugin)
+    serve_login(keyspace, registry, ClientPluginAuth, &plugin)
 }
 
 /// Logs in as `low_priv` with these further capabilities and the fields of
@@ -240,7 +245,7 @@ fn start_login(
     reader.set_sequence(0);
     let greeting = reader.read_packet().unwrap();
     let salt = handshake_salt(&greeting);
-    let capabilities = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_DEPRECATE_EOF | capabilities;
+    let capabilities = ClientProtocol41 | ClientSecureConnection | ClientDeprecateEOF | capabilities;
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
     response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
@@ -256,7 +261,7 @@ fn start_login(
 /// A `COM_CHANGE_USER` payload: user, auth, an empty database, the
 /// two-byte character set, then the plugin (`None`: no plugin field).
 fn change_user_packet(user: &str, auth: &[u8], plugin: Option<&str>) -> Vec<u8> {
-    let mut data = vec![COM_CHANGE_USER];
+    let mut data = vec![ComChangeUser];
     data.extend_from_slice(user.as_bytes());
     data.push(0);
     data.push(u8::try_from(auth.len()).unwrap());
@@ -270,7 +275,7 @@ fn change_user_packet(user: &str, auth: &[u8], plugin: Option<&str>) -> Vec<u8> 
 }
 
 fn quit(mut wire: Wire, worker: std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
-    write_packet(&mut wire.client, 0, &[COM_QUIT]);
+    write_packet(&mut wire.client, 0, &[ComQuit]);
     worker.join().unwrap().unwrap();
 }
 
@@ -313,7 +318,7 @@ fn errors_count_for_the_user_after_the_login() {
     let before = count("", access_denied);
     let registry = registry_from_user_rows(vec![account("counted_user", NATIVE, "")]);
     let plugin = [NATIVE.as_bytes(), &[0]].concat();
-    let (mut wire, _factory, worker) = start_login(None, registry, CLIENT_PLUGIN_AUTH, &plugin);
+    let (mut wire, _factory, worker) = start_login(None, registry, ClientPluginAuth, &plugin);
     assert_eq!(wire.read(2)[0], 0xff, "low_priv does not exist");
     worker.join().unwrap().unwrap();
     assert_eq!((count("", access_denied), count("low_priv", access_denied)), (before + 1, 0));
@@ -322,7 +327,7 @@ fn errors_count_for_the_user_after_the_login() {
     // a change counts for the new one.
     let (mut wire, _factory, worker) = serve_low_priv(accounts());
     let malformed = |wire: &mut Wire| {
-        write_packet(&mut wire.client, 0, &[COM_CHANGE_USER, b'x', 0]);
+        write_packet(&mut wire.client, 0, &[ComChangeUser, b'x', 0]);
         assert_eq!(wire.read(1)[0], 0xff, "a malformed packet");
     };
     let code = 1105;
@@ -560,7 +565,7 @@ fn test_change_user_auth_switch() {
 }
 
 /// Go `handleChangeUser` has no "Unknown auth plugin": a client without
-/// CLIENT_PLUGIN_AUTH names none and changes to a native account.
+/// ClientPluginAuth names none and changes to a native account.
 #[test]
 fn a_client_without_plugins_changes_its_user() {
     let accounts = vec![account("low_priv", NATIVE, ""), account("user1", NATIVE, "secret")];
@@ -586,7 +591,7 @@ fn a_reset_restores_the_connection() {
     let (mut wire, factory, worker) = serve_login(
         None,
         registry_from_user_rows(vec![account("low_priv", NATIVE, "")]),
-        CLIENT_CONNECT_WITH_DB | CLIENT_PLUGIN_AUTH | CLIENT_CONNECT_ATTRS,
+        ClientConnectWithDB | ClientPluginAuth | ClientConnectAtts,
         &fields,
     );
     let mut run = |command: &[u8]| {
@@ -601,6 +606,7 @@ fn a_reset_restores_the_connection() {
     assert_eq!(log(), begun(1, "first"));
 
     run(b"\x03use second");
+    assert_eq!(log(), ["session 1 on second"]);
     assert!(run(b"\x0e").ends_with("second"));
     assert!(run(b"\x1f").ends_with("first"), "a USE statement does not name the database to restore");
     assert_eq!(log(), begun(2, "first"));
@@ -632,4 +638,100 @@ fn a_short_statement_packet_is_malformed() {
         }
     }
     quit(wire, worker);
+}
+
+/// Go `handshake` writes the login's OK by hand: the constant status, whatever
+/// the session's own is by then.
+#[test]
+fn the_logins_ok_is_constant() {
+    let plugin = [NATIVE.as_bytes(), &[0]].concat();
+    let registry = registry_from_user_rows(vec![account("low_priv", NATIVE, "")]);
+    let (mut wire, _factory, worker) = start_login(None, registry, ClientPluginAuth, &plugin);
+    assert_eq!(wire.read(2), [0, 0, 0, 2, 0, 0, 0]);
+    quit(wire, worker);
+}
+
+/// Go `ReadCommand`'s `ErrMalformPacket`: a packet without a command closes the
+/// connection, and the client is not told why.
+#[test]
+fn an_empty_command_closes_the_connection() {
+    let (mut wire, _factory, worker) = serve_low_priv(vec![account("low_priv", NATIVE, "")]);
+    write_packet(&mut wire.client, 0, &[]);
+    wire.reader.set_sequence(1);
+    assert!(matches!(wire.reader.read_packet(), Err(tidb_protocol::PacketError::EndOfStream)));
+    assert!(worker.join().unwrap().is_err());
+}
+
+/// Go `handleDispatchError` answers whatever `handleChangeUser` returns, a
+/// packet that broke its exchange too, and the old session goes on.
+#[test]
+fn a_broken_change_of_user_keeps_the_connection() {
+    let (mut wire, factory, worker) =
+        serve_low_priv(vec![account("low_priv", NATIVE, ""), account("sha2", "caching_sha2_password", "p")]);
+    write_packet(&mut wire.client, 0, &change_user_packet("sha2", b"x", Some("caching_sha2_password")));
+    assert_eq!(wire.read(1)[0], 0xfe, "the switch to the account's plugin");
+    // Go reads no further than the header of a packet out of order, so one
+    // without a body leaves both sides in step.
+    write_packet(&mut wire.client, 0, &[]);
+    let answer = b"\xff\x74\x1f#HY000invalid sequence, received 0 while expecting 2";
+    assert_eq!(wire.read(2), answer);
+    write_packet(&mut wire.client, 0, &[0x0e]); // COM_PING
+    assert_eq!(wire.read(1)[0], 0);
+    assert_eq!(factory.contexts.lock().unwrap().len(), 1, "the old session stays");
+    quit(wire, worker);
+}
+
+/// Go answers a client that ends its side during the authentication switch.
+#[test]
+fn a_login_cut_short_is_answered() {
+    let plugin = [NATIVE.as_bytes(), &[0]].concat();
+    let registry = registry_from_user_rows(vec![account("low_priv", "caching_sha2_password", "p")]);
+    let (mut wire, _factory, worker) = start_login(None, registry, ClientPluginAuth, &plugin);
+    assert_eq!(wire.read(2)[0], 0xfe, "the switch to the account's plugin");
+    wire.client.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(wire.read(3), b"\xff\x51\x04#HY000EOF");
+    assert!(worker.join().unwrap().is_err());
+}
+
+/// Go `handleDispatchError`: a commit whose outcome is unknown closes the
+/// connection without a word to the client.
+#[test]
+fn an_undetermined_result_closes_the_connection() {
+    let (mut wire, _factory, worker) = serve_low_priv(vec![account("low_priv", NATIVE, "")]);
+    write_packet(&mut wire.client, 0, b"\x03undetermined");
+    wire.reader.set_sequence(1);
+    assert!(matches!(wire.reader.read_packet(), Err(tidb_protocol::PacketError::EndOfStream)));
+    let error = worker.join().unwrap().unwrap_err();
+    assert!(error.contains("ResultUndetermined"), "{error}");
+}
+
+/// Go `handleDispatchError` warns `command dispatched failed` with
+/// `errStrForLog(err)`, the error's class included, and the statement that
+/// `getLastStmtInConn` renders; NOWAIT's expected refusal is a debug line.
+#[test]
+fn a_dispatch_failure_logs_the_error_text_go_prints() {
+    let sink = Arc::new(tidb_log::MemorySink::default());
+    let config = tidb_log::Config { level: "info".into(), disable_timestamp: true, ..tidb_log::Config::default() };
+    let (logger, _) = tidb_log::init_test_logger(sink.clone(), &config).unwrap();
+    let restore = tidb_log::replace_globals(logger);
+    let (mut wire, _factory, worker) = serve_low_priv(vec![account("low_priv", NATIVE, "")]);
+    for sql in ["nowait", "duplicate"] {
+        write_packet(&mut wire.client, 0, format!("\x03{sql}").as_bytes());
+        assert_eq!(wire.read(1)[0], 0xff);
+    }
+    quit(wire, worker);
+    let log = sink.string();
+    let lines: Vec<&str> = log.lines().filter(|line| line.contains("command dispatched failed")).collect();
+    let [line] = lines[..] else { panic!("{log}") };
+    for part in [
+        "[kv:1062]Duplicate entry '1' for key 't.PRIMARY'",
+        "[sql=duplicate]",
+        "addr:127.0.0.1:",
+        "user:low_priv",
+        "[command=Query]",
+        "[txn_mode=OPTIMISTIC]",
+    ] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    restore.restore();
 }

@@ -1,0 +1,357 @@
+## an_exact_match_like_is_an_equality
+old collations
+create table t (id int primary key, a varchar(20), b varchar(20) collate utf8mb4_general_ci, c varbinary(20), k int, unique key ua(a), key kb(b))
+insert into t values (1,'abc','abc','abc',1),(2,'ABC','ABC','ABC',2),(3,'abc ','abc ','abc ',3),(4,'a%','a%','a%',4),(5,null,null,null,5)
+explain format='brief' select * from t where a like 'abc'
+=> RS Point_Get|1.00|root|table:t, index:ua(a)|
+select * from t where a like 'abc'
+=> RS 1|abc|abc|abc|1
+explain format='brief' select * from t where a not like 'abc'
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;TableReader|6656.67|root||data:Selection;└─Selection|6656.67|cop[tikv]||ne(test.t.a, "abc")
+select * from t where a not like 'abc'
+=> RS 2|ABC|ABC|ABC|2;3|abc |abc |abc |3;4|a%|a%|a%|4
+explain format='brief' select * from t where b like 'abc'
+=> RS IndexLookUp|10.00|root||;└─TableRowIDScan(Probe)|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo;├─IndexRangeScan(Build)|10.00|cop[tikv]|table:t, index:kb(b)|range:["abc","abc"], keep order:false, stats:pseudo
+select * from t where b like 'abc'
+=> RS 1|abc|abc|abc|1
+explain format='brief' select * from t where b ilike 'abc'
+=> RS IndexLookUp|10.00|root||;└─TableRowIDScan(Probe)|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo;├─IndexRangeScan(Build)|10.00|cop[tikv]|table:t, index:kb(b)|range:["abc","abc"], keep order:false, stats:pseudo
+select * from t where b ilike 'abc'
+=> RS 1|abc|abc|abc|1
+explain format='brief' select * from t where a like 'a\%'
+=> RS Point_Get|1.00|root|table:t, index:ua(a)|
+select * from t where a like 'a\%'
+=> RS 4|a%|a%|a%|4
+explain format='brief' select * from t where a like 'a|%' escape '|'
+=> RS Point_Get|1.00|root|table:t, index:ua(a)|
+explain format='brief' select * from t where a like 'a%'
+=> RS IndexLookUp|250.00|root||;│ └─IndexRangeScan|250.00|cop[tikv]|table:t, index:ua(a)|range:["a","b"), keep order:false, stats:pseudo;└─TableRowIDScan(Probe)|250.00|cop[tikv]|table:t|keep order:false, stats:pseudo;├─Selection(Build)|250.00|cop[tikv]||like(test.t.a, "a%", 92)
+explain format='brief' select * from t where c like 'abc'
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;TableReader|10.00|root||data:Selection;└─Selection|10.00|cop[tikv]||eq(test.t.c, "abc")
+explain format='brief' select * from t where k like '1'
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;TableReader|8000.00|root||data:Selection;└─Selection|8000.00|cop[tikv]||like(cast(test.t.k, var_string(20)), "1", 92)
+select * from t where k like '1'
+=> RS 1|abc|abc|abc|1
+explain format='brief' select * from t where a like null
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;TableReader|1000.00|root||data:Selection;└─Selection|1000.00|cop[tikv]||like(test.t.a, NULL, 92)
+explain format='brief' select * from t where a like 1
+=> RS Point_Get|1.00|root|table:t, index:ua(a)|
+explain format='brief' select * from t where a like concat('ab','c')
+=> RS Point_Get|1.00|root|table:t, index:ua(a)|
+explain format='brief' select * from t where a like ''
+=> RS Point_Get|1.00|root|table:t, index:ua(a)|
+explain format='brief' select * from t where 'abc' like 'abc'
+=> RS TableReader|10000.00|root||data:TableFullScan;└─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+explain format='brief' select * from t where b = 'abc'
+=> RS IndexLookUp|10.00|root||;└─TableRowIDScan(Probe)|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo;├─IndexRangeScan(Build)|10.00|cop[tikv]|table:t, index:kb(b)|range:["abc","abc"], keep order:false, stats:pseudo
+select * from t where b = 'ABC'
+=> RS 2|ABC|ABC|ABC|2
+select b, count(*) from t group by b order by b
+=> RS ABC|1;NULL|1;a%|1;abc |1;abc|1
+select * from t where b in ('ABC','x') order by id
+=> RS 2|ABC|ABC|ABC|2
+explain format='brief' select a like 'abc', a not like 'abc' from t
+=> RS   └─IndexFullScan|10000.00|cop[tikv]|table:t, index:ua(a)|keep order:false, stats:pseudo;Projection|10000.00|root||eq(test.t.a, abc)->Column#7, ne(test.t.a, abc)->Column#8;└─IndexReader|10000.00|root||index:IndexFullScan
+select a collate utf8mb4_general_ci = 'ABC' from t order by id
+=> RS 0;0;0;1;NULL
+select max(b), min(b) from t
+=> RS abc |ABC
+select distinct b from t order by b
+=> RS ABC;NULL;a%;abc;abc 
+select * from t t1 join t t2 on t1.b = t2.b order by t1.id, t2.id
+=> RS 1|abc|abc|abc|1|1|abc|abc|abc|1;2|ABC|ABC|ABC|2|2|ABC|ABC|ABC|2;3|abc |abc |abc |3|3|abc |abc |abc |3;4|a%|a%|a%|4|4|a%|a%|a%|4
+select weight_string(b) from t order by id
+=> RS ABC;NULL;a%;abc;abc 
+select strcmp(b, 'ABC') from t order by id
+=> RS 0;1;1;1;NULL
+select 'a' = 'A', 'a' = 'a ', 'a' like 'A', 'a' collate utf8mb4_general_ci = 'A'
+=> RS 0|0|0|0
+select locate('B', b), instr(b, 'B'), find_in_set('ABC', b), field('ABC', b) from t order by id
+=> RS 0|0|0|0;2|2|0|0;2|2|0|0;2|2|1|1;NULL|NULL|NULL|0
+select collation(b), coercibility(b) from t limit 1
+=> RS utf8mb4_general_ci|2
+## strings_compare_by_their_bytes
+old collations
+create table t (id int primary key, a varchar(20) collate utf8mb4_general_ci, b varchar(20), c char(10) collate utf8mb4_unicode_ci, e enum('a','B','c') collate utf8mb4_general_ci, s set('x','Y') collate utf8mb4_general_ci, v varbinary(20), g varchar(20) charset gbk, unique key uab(a,b), key kc(c), key kbp(b(2)))
+insert into t values (1,'a','a','a','a','x','a','a'),(2,'A','A','A','b','Y','A','A'),(3,'a ','a ','a ','c','x,y','a ','a '),(4,'b','b','b',null,null,'b','中'),(5,'B ','B ','B ','B','y','B ','文'),(6,null,null,null,'a','','',null)
+=> ERR 1265 Data truncated for column 'e' at row 2
+insert into t values (7,'a','a','z','a','x','a','a')
+insert into t values (8,'A','a','z','a','x','a','a')
+select id from t where a = 'a' order by id
+=> RS 7
+select id from t where a = 'a ' order by id
+=> RS 
+select id from t where a > 'a' order by id
+=> RS 
+select id from t where a < 'b' order by id
+=> RS 7;8
+select id from t where a between 'A' and 'a' order by id
+=> RS 7;8
+select id from t where a in ('a','B') order by id
+=> RS 7
+select id from t where c = 'A' order by id
+=> RS 
+select id from t where b like 'a%' order by id
+=> RS 7;8
+select id from t where b like 'a_' order by id
+=> RS 
+select id from t where b = 'a ' order by id
+=> RS 
+select id from t where e = 'b' order by id
+=> RS 
+select id from t where e = 'B' order by id
+=> RS 
+select id from t where s = 'X,Y' order by id
+=> RS 
+select id from t where v = 'a' order by id
+=> RS 7;8
+select id from t where g > 'A' order by id
+=> RS 7;8
+select id, a from t order by a, id
+=> RS 7|a;8|A
+select id, c from t order by c desc, id
+=> RS 7|z;8|z
+select id, g from t order by g, id
+=> RS 7|a;8|a
+select a, count(*) from t group by a order by a
+=> RS A|1;a|1
+select c, count(*) from t group by c order by c
+=> RS z|2
+select count(distinct a), count(distinct c), count(distinct a, c) from t
+=> RS 2|1|2
+select max(a), min(a), max(c), min(c), max(e), min(e), max(s), min(s) from t
+=> RS a|A|z|z|a|a|x|x
+select group_concat(distinct a order by a) from t
+=> RS A,a
+select group_concat(distinct c order by c desc separator '|') from t
+=> RS z
+select distinct e from t order by e
+=> RS a
+select distinct s from t order by s
+=> RS x
+select t1.id, t2.id from t t1 join t t2 on t1.a = t2.a order by 1, 2
+=> RS 7|7;8|8
+select /*+ merge_join(t1, t2) */ t1.id, t2.id from t t1 join t t2 on t1.a = t2.a order by 1, 2
+=> RS 7|7;8|8
+select /*+ inl_join(t2) */ t1.id, t2.id from t t1 join t t2 on t1.a = t2.a order by 1, 2
+=> RS 7|7;8|8
+select /*+ hash_join(t1, t2) */ t1.id, t2.id from t t1 join t t2 on t1.a = t2.c order by 1, 2
+=> ERR 1267 Illegal mix of collations (utf8mb4_general_ci,IMPLICIT) and (utf8mb4_unicode_ci,IMPLICIT) for operation '='
+select t1.id, t2.id from t t1 join t t2 on t1.a = t2.v order by 1, 2
+=> RS 7|7;7|8
+select id, row_number() over (partition by a order by id) from t order by id
+=> RS 7|1;8|1
+select id, rank() over (order by c) from t order by id
+=> RS 7|1;8|1
+select strcmp(a, 'A'), strcmp('a', 'a '), strcmp(c, 'a') from t order by id
+=> RS 0|-1|1;1|-1|1
+select 'a' = 'a ', 'a' < 'a ', 'a' <=> 'A', 'a' in ('A', 'a '), 'a' between 'A' and 'B', 'ß' = 'ss'
+=> RS 0|1|0|0|0|0
+select 'a' = 'A' collate utf8mb4_general_ci, 'a ' = 'a' collate utf8mb4_unicode_ci, 'a' = 'a ' collate utf8mb4_0900_ai_ci
+=> RS 0|0|0
+select 'aBc' like 'abc' collate utf8mb4_general_ci, 'aBc' like 'a%C' collate utf8mb4_general_ci, 'aBc' ilike 'a%C'
+=> RS 0|0|1
+select find_in_set('A', 'a,b' collate utf8mb4_general_ci), field('A', 'a', 'A'), field('a', 'a ', 'a')
+=> RS 0|2|2
+select locate('B', 'abc' collate utf8mb4_general_ci), instr('abc' collate utf8mb4_general_ci, 'B'), position('B' in 'abc')
+=> RS 0|2|0
+select replace('aBcAbC', 'b', 'x'), trim(both 'A' from 'aba' collate utf8mb4_general_ci), substring_index('aXbxc', 'x', 1)
+=> RS aBcAxC|aba|aXb
+select elt(1, 'a'), least('a', 'B'), greatest('a', 'B'), least('a', 'A' collate utf8mb4_general_ci), greatest('a', 'a ')
+=> RS a|B|a|A|a 
+select nullif('a', 'A' collate utf8mb4_general_ci), if('a' = 'A', 1, 2), case 'a' when 'A' collate utf8mb4_general_ci then 1 when 'a' then 2 end
+=> RS a|2|2
+select 'abc' regexp 'B', 'abc' collate utf8mb4_general_ci regexp 'B', regexp_instr('abc' collate utf8mb4_general_ci, 'B'), regexp_replace('abc' collate utf8mb4_general_ci, 'B', 'x'), regexp_like('abc', 'B', 'i')
+=> RS 0|1|2|axc|1
+select weight_string('aB '), weight_string('aB ' collate utf8mb4_general_ci), weight_string('ab' as char(4)), weight_string('中' collate utf8mb4_unicode_ci)
+=> RS aB |aB |ab  |中
+select hex(weight_string(g)) from t order by id
+=> RS 61;61
+select json_contains('["a"]', '"A"'), json_search('["a","A"]', 'all', 'a'), 'a' member of ('["A"]')
+=> RS 0|"$[0]"|0
+select count(*) from t where a not in (select c from t where c is not null)
+=> ERR 1267 Illegal mix of collations (utf8mb4_general_ci,IMPLICIT) and (utf8mb4_unicode_ci,IMPLICIT) for operation '='
+select id from t where (a, b) = ('a', 'A') order by id
+=> RS 
+select id from t where (a, b) in (('a', 'a'), ('A', 'A')) order by id
+=> RS 7
+select id from t where a = c order by id
+=> ERR 1267 Illegal mix of collations (utf8mb4_general_ci,IMPLICIT) and (utf8mb4_unicode_ci,IMPLICIT) for operation '='
+select id from t where a = c collate utf8mb4_general_ci order by id
+=> RS 
+select id from t where not (a = 'a' and b = 'a') order by id
+=> RS 8
+## writes_key_strings_by_their_bytes
+old collations
+create table t (id int primary key, a varchar(20) collate utf8mb4_general_ci, b varchar(20), c char(10) collate utf8mb4_unicode_ci, e enum('a','B','c') collate utf8mb4_general_ci, s set('x','Y') collate utf8mb4_general_ci, v varbinary(20), g varchar(20) charset gbk, unique key uab(a,b), key kc(c), key kbp(b(2)))
+insert into t values (1,'a','a','a','a','x','a','a'),(2,'A','A','A','b','Y','A','A'),(3,'a ','a ','a ','c','x,y','a ','a '),(4,'b','b','b',null,null,'b','中'),(5,'B ','B ','B ','B','y','B ','文'),(6,null,null,null,'a','','',null)
+=> ERR 1265 Data truncated for column 'e' at row 2
+insert into t values (7,'a','a','z','a','x','a','a')
+update t set b = 'q' where a = 'A'
+select id, a, b from t order by id
+=> RS 7|a|a
+delete from t where c = 'a'
+select id from t order by id
+=> RS 7
+insert into t values (20, 'a', 'q', 'k', 'a', 'x', 'a', 'a') on duplicate key update c = 'dup'
+replace into t values (21, 'A', 'q', 'k', 'a', 'x', 'a', 'a')
+select id, a, b, c from t order by id
+=> RS 20|a|q|k;21|A|q|k;7|a|a|z
+admin check table t
+## a_clustered_string_key_is_the_stored_string
+old collations
+create table u (a varchar(10) collate utf8mb4_general_ci, b int, primary key (a) clustered)
+insert into u values ('a', 1), ('A', 2), ('a ', 3), ('b', 4)
+insert into u values ('a', 9)
+=> ERR 1062 Duplicate entry 'a' for key 'u.PRIMARY'
+select * from u where a = 'a'
+=> RS a|1
+select * from u where a in ('a', 'A ')
+=> RS a|1
+select * from u where a >= 'a' order by a
+=> RS a |3;a|1;b|4
+select * from u order by a
+=> RS A|2;a |3;a|1;b|4
+admin check table u
+## partitions_take_strings_by_their_bytes
+old collations
+create table p (a varchar(10) collate utf8mb4_general_ci, b int) partition by range columns (a) (partition p0 values less than ('b'), partition p1 values less than ('z'), partition p2 values less than (maxvalue))
+insert into p values ('a', 1), ('B', 2), ('b', 3), ('Z', 4), ('z', 5)
+select * from p partition (p0) order by b
+=> RS B|2;Z|4;a|1
+select * from p partition (p1) order by b
+=> RS b|3
+explain format='brief' select * from p where a = 'B'
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:p|keep order:false, stats:pseudo;TableReader|10.00|root|partition:p0|data:Selection;└─Selection|10.00|cop[tikv]||eq(test.p.a, "B")
+select * from p where a = 'B'
+=> RS B|2
+create table l (a varchar(10) collate utf8mb4_general_ci) partition by list columns (a) (partition p0 values in ('a', 'A'), partition p1 values in ('a ', 'b'))
+insert into l values ('a'), ('A'), ('a '), ('b')
+insert into l values ('B')
+=> ERR 1526 Table has no partition for value from column_list
+select * from l partition (p0) order by a
+=> RS A;a
+create table h (a varchar(10) collate utf8mb4_general_ci, b int) partition by key (a) partitions 4
+insert into h values ('a', 1), ('A', 2), ('a ', 3), ('b', 4)
+select b from h partition (p0) order by b
+=> RS 
+select b from h partition (p1) order by b
+=> RS 3;4
+select b from h partition (p2) order by b
+=> RS 
+select b from h partition (p3) order by b
+=> RS 1;2
+select * from h where a = 'A'
+=> RS A|2
+create table le (a varchar(10) collate utf8mb4_general_ci) partition by list columns (a) (partition p0 values in ('a'), partition p1 values in ('a'))
+=> ERR 1495 Multiple definition of same constant in list partitioning
+## columns_change_between_collations
+old collations
+create table t (id int primary key, a varchar(20) collate utf8mb4_general_ci, b varchar(20), c char(10) collate utf8mb4_unicode_ci, e enum('a','B','c') collate utf8mb4_general_ci, s set('x','Y') collate utf8mb4_general_ci, v varbinary(20), g varchar(20) charset gbk, unique key uab(a,b), key kc(c), key kbp(b(2)))
+create table ge (a varchar(10) collate utf8mb4_general_ci, g varchar(10) collate utf8mb4_general_ci as (upper(a)), key kg (g), key ke ((lower(a))))
+insert into ge (a) values ('a'), ('A'), ('b ')
+select * from ge where g = 'a' order by a
+=> RS 
+select * from ge where g = 'A' order by a
+=> RS A|A;a|A
+select * from ge where lower(a) = 'a' order by a
+=> RS A|A;a|A
+select 'a' = 'A', 'a' like 'A', collation('a'), coercibility('a')
+=> RS 0|0|utf8mb4_bin|4
+create table x (a varchar(10) collate utf8mb4_zh_pinyin_tidb_as_cs)
+create table x (a varchar(10) collate utf8mb4_german2_ci)
+=> ERR 1050 Table 'test.x' already exists
+create table y (a varchar(10) collate utf8mb4_unicode_520_ci)
+create table z1 (a varchar(10)) collate utf8mb4_0900_bin
+insert into z1 values ('a'), ('a '), ('A')
+select * from z1 where a = 'a'
+=> RS a
+select distinct a from z1 order by a
+=> RS A;a;a 
+alter table z1 modify a varchar(10) collate utf8mb4_general_ci
+show create table z1
+=> RS z1|CREATE TABLE `z1` (\n  `a` varchar(10) COLLATE utf8mb4_general_ci DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin
+with recursive r as (select 'a' as x union distinct select concat(x, ' ') from r where length(x) < 3) select x, length(x) from r order by 2
+=> RS a|1
+explain format='brief' select * from t where c = 'b'
+=> RS IndexLookUp|10.00|root||;└─TableRowIDScan(Probe)|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo;├─IndexRangeScan(Build)|10.00|cop[tikv]|table:t, index:kc(c)|range:["b","b"], keep order:false, stats:pseudo
+explain format='brief' select * from t where b > 'a' and b < 'b'
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;TableReader|250.00|root||data:Selection;└─Selection|250.00|cop[tikv]||gt(test.t.b, "a"), lt(test.t.b, "b")
+alter table t modify a varchar(20) collate utf8mb4_unicode_ci
+alter table t convert to character set utf8mb4 collate utf8mb4_bin
+=> ERR 8200 Unsupported modify charset from gbk to utf8mb4
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `id` int NOT NULL,\n  `a` varchar(20) COLLATE utf8mb4_unicode_ci DEFAULT NULL,\n  `b` varchar(20) DEFAULT NULL,\n  `c` char(10) COLLATE utf8mb4_unicode_ci DEFAULT NULL,\n  `e` enum('a','B','c') COLLATE utf8mb4_general_ci DEFAULT NULL,\n  `s` set('x','Y') COLLATE utf8mb4_general_ci DEFAULT NULL,\n  `v` varbinary(20) DEFAULT NULL,\n  `g` varchar(20) CHARACTER SET gbk COLLATE gbk_bin DEFAULT NULL,\n  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */,\n  UNIQUE KEY `uab` (`a`,`b`),\n  KEY `kc` (`c`),\n  KEY `kbp` (`b`(2))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+explain format='brief' select t1.id from t t1 join t t2 on t1.a = t2.v
+=> RS   └─IndexFullScan|9990.00|cop[tikv]|table:t1, index:uab(a, b)|keep order:false, stats:pseudo;HashJoin|12487.50|root||inner join, equal:[eq(test.t.a, test.t.v)];│   └─TableFullScan|10000.00|cop[tikv]|table:t2|keep order:false, stats:pseudo;│ └─Selection|9990.00|cop[tikv]||not(isnull(test.t.v));└─IndexReader(Probe)|9990.00|root||index:IndexFullScan;├─TableReader(Build)|9990.00|root||data:Selection
+explain format='brief' select a, count(*) from t group by a order by a
+=> RS       └─IndexFullScan|10000.00|cop[tikv]|table:t, index:uab(a, b)|keep order:true, stats:pseudo;    └─StreamAgg|8000.00|cop[tikv]||group by:test.t.a, funcs:count(1)->Column#19;  └─IndexReader|8000.00|root||index:StreamAgg;Projection|8000.00|root||test.t.a, Column#10;└─StreamAgg|8000.00|root||group by:test.t.a, funcs:count(Column#19)->Column#10, funcs:firstrow(test.t.a)->test.t.a
+explain format='brief' select id from t where a > 'a' and a < 'c' order by a limit 2
+=> RS     └─IndexRangeScan|2.00|cop[tikv]|table:t, index:uab(a, b)|range:("a","c"), keep order:true, stats:pseudo;  └─Limit|2.00|cop[tikv]||offset:0, count:2;Limit|2.00|root||offset:0, count:2;└─IndexReader|2.00|root||index:Limit
+select a from t union select v from t order by 1
+=> RS 
+select a from t intersect select c from t order by 1
+=> RS 
+select a from t except select c from t order by 1
+=> RS 
+## each_use_of_a_table_starts_its_used_statistics_afresh
+create table u (id int primary key, a varchar(20), b varchar(20), key kb(b))
+insert into u values (1, 'a', 'a'), (2, 'b', 'b')
+analyze table u all columns
+alter table u add index uab(a, b)
+explain format='brief' select id from u where a > 'a'
+=> RS   └─IndexRangeScan|1.00|cop[tikv]|table:u, index:uab(a, b)|range:("a",+inf], keep order:false, stats:partial[uab:missing];IndexReader|1.00|root||index:Projection;└─Projection|1.00|cop[tikv]||test.u.id
+explain format='brief' select u1.a from u u1, u u2
+=> RS   └─TableFullScan|2.00|cop[tikv]|table:u2|keep order:false;HashJoin|4.00|root||CARTESIAN inner join;│ └─TableFullScan|2.00|cop[tikv]|table:u1|keep order:false;└─TableReader(Probe)|2.00|root||data:TableFullScan;├─TableReader(Build)|2.00|root||data:TableFullScan
+explain format='brief' select u2.a from u u1, u u2
+=> RS   └─TableFullScan|2.00|cop[tikv]|table:u1|keep order:false, stats:partial[uab:missing];HashJoin|4.00|root||CARTESIAN inner join;│ └─TableFullScan|2.00|cop[tikv]|table:u2|keep order:false, stats:partial[uab:missing];└─TableReader(Probe)|2.00|root||data:TableFullScan;├─TableReader(Build)|2.00|root||data:TableFullScan
+explain format='brief' select u1.id from u u1 left join u u2 on u1.a = u2.id
+=> RS     └─TableFullScan|2.00|cop[tikv]|table:u1|keep order:false;  └─TableReader|2.00|root||data:TableFullScan;HashJoin|2.00|root||left outer join, left side:Projection, equal:[eq(Column#9, Column#10)];│   └─TableFullScan|2.00|cop[tikv]|table:u2|keep order:false;│ └─TableReader|2.00|root||data:TableFullScan;└─Projection(Probe)|2.00|root||test.u.id, cast(test.u.a, double BINARY)->Column#9;├─Projection(Build)|2.00|root||cast(test.u.id, double BINARY)->Column#10
+explain format='brief' select u1.id from u u1 left join u u2 on u1.id = u2.a
+=> RS       └─TableFullScan|2.00|cop[tikv]|table:u1|keep order:false, stats:partial[uab:missing];    └─TableReader|2.00|root||data:TableFullScan;  │     └─TableFullScan|2.00|cop[tikv]|table:u2|keep order:false, stats:partial[uab:missing];  │   └─TableReader|2.00|root||data:TableFullScan;  │ └─Selection|1.60|root||eq(cast(cast(test.u.a, bigint BINARY), double BINARY), cast(test.u.a, double BINARY));  └─Projection(Probe)|2.00|root||test.u.id, test.u.id->Column#1;  ├─Projection(Build)|1.60|root||cast(test.u.a, bigint BINARY)->Column#13;Projection|2.00|root||test.u.id;└─HashJoin|2.00|root||left outer join, left side:Projection, equal:[eq(Column#1, Column#13)]
+explain format='brief' select u1.a from u u1, u u2 where u1.id = u2.id
+=> RS   └─TableFullScan|2.00|cop[tikv]|table:u1|keep order:true;MergeJoin|2.00|root||inner join, left key:test.u.id, right key:test.u.id;│ └─TableFullScan|2.00|cop[tikv]|table:u2|keep order:true;└─TableReader(Probe)|2.00|root||data:TableFullScan;├─TableReader(Build)|2.00|root||data:TableFullScan
+explain format='brief' select u1.id from u u1 join u u2 on u1.a = u2.a
+=> RS   └─IndexFullScan|2.00|cop[tikv]|table:u1, index:uab(a, b)|keep order:true, stats:partial[uab:missing];MergeJoin|2.00|root||inner join, left key:test.u.a, right key:test.u.a;│ └─IndexFullScan|2.00|cop[tikv]|table:u2, index:uab(a, b)|keep order:true, stats:partial[uab:missing];└─IndexReader(Probe)|2.00|root||index:IndexFullScan;├─IndexReader(Build)|2.00|root||index:IndexFullScan
+## enum_and_set_names_are_read_by_their_bytes
+old collations
+create table e (id int primary key, e enum('a','B') collate utf8mb4_general_ci, s set('x','Y') collate utf8mb4_general_ci, key ke(e), key ks(s))
+insert into e values (1, 'a', 'x'), (2, 'B', 'Y'), (3, 'a', 'x,Y'), (4, null, null)
+insert into e values (5, 'A', 'x')
+=> ERR 1265 Data truncated for column 'e' at row 1
+insert into e values (5, 'a', 'X')
+=> ERR 1265 Data truncated for column 's' at row 1
+explain format='brief' select id from e where e = 'A'
+=> RS Projection|1.00|root||test.e.id;└─TableDual|1.00|root||rows:0
+select id from e where e = 'A'
+=> RS 
+select id from e where e = 'a'
+=> RS 1;3
+select id from e where e in ('b', 'a')
+=> RS 1;3
+select id from e where e in ('B', 'A')
+=> RS 2
+select id from e where e > 'a'
+=> RS 
+select id from e where s = 'X'
+=> RS 
+select id from e where s = 'x,Y'
+=> RS 3
+select id, e from e where e = 'b' or e = 'B'
+=> RS 2|B
+select e1.id, e2.id from e e1 join e e2 on e1.e = e2.e where e1.e = 'A'
+=> RS 
+select e1.id, e2.id from e e1 join e e2 on e1.e = e2.e where e1.e = 'B'
+=> RS 2|2
+update e set e = 'b' where id = 1
+=> ERR 1265 Data truncated for column '%s' at row %d
+update e set e = 'B' where id = 1
+select cast(e as char), s from e
+=> RS B|Y;B|x;NULL|NULL;a|x,Y
+select 'a' collate utf8mb4_nosuch
+=> ERR 1273 Unknown collation: 'utf8mb4_nosuch'
+select 'a' collate gbk_chinese_ci = 'A'
+=> RS 0
+create table ed (e enum('a','A') collate utf8mb4_general_ci)
+create table ee (e enum('a','B') collate utf8mb4_general_ci default 'b')
+=> ERR 1067 Invalid default value for 'e'

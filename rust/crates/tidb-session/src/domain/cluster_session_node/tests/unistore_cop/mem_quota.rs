@@ -131,7 +131,9 @@ fn a_runaway_cross_join_is_cancelled_not_run_to_exhaustion() {
     table_of(&mut tk, 48);
     // `make_bushy_join` pairs four disconnected tables as `(t1 x t2) x (t3 x t4)`,
     // so the top join's build side materializes `48 * 48 = 2304` rows and
-    // exceeds the 256 KiB query quota (matching Go's `TestCartesianJoinPanic`).
+    // exceeds the 256 KiB query quota. It must not go to disk instead: that
+    // runs beside the join, in Go as here, and may end the excess in time.
+    rows(&mut tk, "SET GLOBAL tidb_enable_tmp_storage_on_oom = OFF");
     assert_eq!(error(&mut tk, "SELECT * FROM t t1, t t2, t t3, t t4").code, 8175);
 }
 

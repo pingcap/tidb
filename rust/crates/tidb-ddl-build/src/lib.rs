@@ -29,23 +29,19 @@ pub mod column_field_type;
 pub mod foreign_key;
 pub mod index;
 pub mod check_constraint;
-pub mod constraint_names;
+pub mod create_table;
 pub mod split_region;
 pub mod storage_class;
 pub mod storage_class_interval;
 pub mod modify_column_change;
 pub mod modify_column_type;
 pub mod partition_interval;
-pub mod table_partition_range;
-pub mod table_partition_list;
 pub mod table_info_build;
 pub mod materialized_view;
-pub mod table_partition;
 pub mod table_lock;
 pub mod column_changes;
 pub mod table_lifecycle;
 pub mod label_rules;
-pub mod partition_ddl;
 pub mod multi_schema_change;
 pub mod cluster;
 pub mod ddl_executor;
@@ -54,6 +50,7 @@ pub mod metabuild;
 pub mod session_context;
 pub mod session_pool;
 pub mod backfilling;
+pub mod partition;
 pub mod partition_reorg;
 pub mod reorg_errors;
 pub mod table_backfill;
@@ -72,6 +69,8 @@ pub enum CommentOwner {
     Field,
     /// An index: `ErrTooLongIndexComment` (1688).
     Index,
+    /// A partition: `ErrTooLongTablePartitionComment` (1793).
+    Partition,
 }
 
 /// Go `validateCommentLength`: a table comment holds at most 2048 bytes and
@@ -87,7 +86,7 @@ pub fn validate_comment_length(
     const MAX_COMMENT_LENGTH: usize = 1024;
     let max_len = match owner {
         CommentOwner::Table => MAX_COMMENT_LENGTH * 2,
-        CommentOwner::Field | CommentOwner::Index => MAX_COMMENT_LENGTH,
+        CommentOwner::Field | CommentOwner::Index | CommentOwner::Partition => MAX_COMMENT_LENGTH,
     };
     let bytes = tidb_hack::raw_bytes::str_to_bytes(comment);
     if bytes.len() <= max_len {
@@ -99,6 +98,9 @@ pub fn validate_comment_length(
         CommentOwner::Table => (&*tidb_dbterror::ERR_TOO_LONG_TABLE_COMMENT, "table"),
         CommentOwner::Field => (&*tidb_dbterror::ERR_TOO_LONG_FIELD_COMMENT, "field"),
         CommentOwner::Index => (&*tidb_dbterror::ERR_TOO_LONG_INDEX_COMMENT, "index"),
+        CommentOwner::Partition => {
+            (&*tidb_dbterror::ERR_TOO_LONG_TABLE_PARTITION_COMMENT, "table partition")
+        }
     };
     let message = format!("Comment for {owner} '{shown}' is too long (max = {max_len})");
     if ctx.get_sql_mode().has_strict_mode() {

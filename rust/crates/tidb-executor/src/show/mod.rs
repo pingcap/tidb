@@ -101,7 +101,7 @@ pub fn fetch_show_databases(
     ctx: &dyn SessionContext,
     is: &crate::SessionExtendedInfoSchema,
     extractor: Extractor<'_>,
-) -> Vec<String> {
+) -> Vec<Vec<Datum>> {
     is.database_names()
         .into_iter()
         .filter(|name| ctx.privilege_manager().db_is_visible(name))
@@ -109,6 +109,7 @@ pub fn fetch_show_databases(
             let lower = tidb_hack::go_to_lower(name);
             extractor_admits(extractor, &lower, &lower)
         })
+        .map(|name| vec![Datum::new_string_datum(name)])
         .collect()
 }
 
@@ -123,7 +124,7 @@ pub fn fetch_show_tables(
     database: &str,
     full: bool,
     extractor: Extractor<'_>,
-) -> Result<Vec<(String, Option<&'static str>)>, crate::DriverError> {
+) -> Result<Vec<Vec<Datum>>, crate::DriverError> {
     use tidb_hack::GoCaseCompare;
     use tidb_mysql::privilege::{AllPrivMask, CreateTMPTablePriv, PrivilegeType};
 
@@ -174,7 +175,9 @@ pub fn fetch_show_tables(
                     "BASE TABLE"
                 }
             });
-            (name, table_type)
+            let mut row = vec![Datum::new_string_datum(name)];
+            row.extend(table_type.map(Datum::new_string_datum));
+            row
         })
         .collect())
 }
@@ -320,7 +323,7 @@ mod show_create_default_tests {
 /// file and the CURRENT transaction's start timestamp as the position, with
 /// the three replication columns empty. Tools that call this to fence a dump
 /// read the position.
-pub fn master_status_rows(position: i64) -> Vec<Vec<Datum>> {
+pub fn fetch_show_master_status(position: i64) -> Vec<Vec<Datum>> {
     vec![vec![
         Datum::Bytes(b"tidb-binlog".to_vec()),
         Datum::Int(position),
@@ -336,7 +339,7 @@ pub fn master_status_rows(position: i64) -> Vec<Vec<Datum>> {
 /// over `pkg/privilege/privileges/privileges.go:60`'s list, in stored order.
 /// Go `ShowExec.fetchShowPrivileges` (`pkg/executor/show.go:2036`): the
 /// static table, then every dynamic privilege.
-pub fn show_privileges_rows() -> Vec<Vec<Datum>> {
+pub fn fetch_show_privileges() -> Vec<Vec<Datum>> {
     const STATIC_PRIVILEGES: &[(&str, &str, &str)] = &[
         ("Alter", "Tables", "To alter the table"),
         ("Alter routine", "Functions,Procedures", "To alter or drop stored functions/procedures"),

@@ -50,6 +50,7 @@
 //!   flag appearing on an aliased `*ScalarFunction`'s type, which no
 //!   aggregate path does.
 
+use tidb_datatype::{MAX_FSP, MIN_FSP, UNSPECIFIED_FSP};
 use tidb_exprctx::context::{Columns, EvalError};
 use crate::expression::{ConstLevel, Expression};
 pub use crate::builtin_cast::{
@@ -58,32 +59,13 @@ pub use crate::builtin_cast::{
 };
 pub use crate::builtin::{BuildContext, ColumnsBuildContext, UnfoldedBuildContext};
 use tidb_datatype::{
-    EvalType, FieldType, FieldTypeCode, FieldTypeFlags, MAX_DECIMAL_WIDTH, UNSPECIFIED_LENGTH,
+    EvalType, FieldType, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH,
+};
+use tidb_mysql::consts::{
+    MaxDateWidth, MaxDatetimeWidthNoFsp, MaxDecimalWidth, MaxDurationWidthNoFsp, MaxIntWidth,
+    MaxRealWidth,
 };
 
-/// `mysql.MaxIntWidth`.
-pub(super) const MAX_INT_WIDTH: i64 = 20;
-/// `mysql.MaxRealWidth`.
-pub const MAX_REAL_WIDTH: i64 = 23;
-/// `mysql.MaxDateWidth` (`YYYY-MM-DD`).
-const MAX_DATE_WIDTH: i64 = 10;
-/// `mysql.MaxDatetimeWidthNoFsp` (`YYYY-MM-DD HH:MM:SS`).
-const MAX_DATETIME_WIDTH_NO_FSP: i64 = 19;
-/// `mysql.MaxDurationWidthNoFsp` (`HH:MM:SS`).
-const MAX_DURATION_WIDTH_NO_FSP: i64 = 10;
-/// `mysql.MaxBlobWidth`.
-pub const MAX_BLOB_WIDTH: i64 = 16_777_216;
-/// `mysql.MaxFieldCharLength`.
-pub const MAX_FIELD_CHAR_LENGTH: i64 = 255;
-/// `mysql.NotFixedDec`.
-pub const NOT_FIXED_DEC: i64 = 31;
-/// `types.MinFsp`.
-const MIN_FSP: i64 = 0;
-/// `types.MaxFsp`.
-const MAX_FSP: i64 = 6;
-/// `types.UnspecifiedFsp`, which shares the `-1` sentinel with
-/// `types.UnspecifiedLength`.
-const UNSPECIFIED_FSP: i64 = -1;
 /// The flen `WrapWithCastAsJSON` hardcodes (`:2879`).
 const JSON_CAST_FLEN: i64 = 12_582_912;
 
@@ -160,7 +142,7 @@ pub fn wrap_with_cast_as_real(
         return Ok(expr);
     }
     let mut tp = FieldType::new(FieldTypeCode::Double);
-    tp.set_flen(MAX_REAL_WIDTH);
+    tp.set_flen(MaxRealWidth);
     tp.set_decimal(UNSPECIFIED_LENGTH);
     set_bin_chs_cln_flag(&mut tp);
     tp.add_flags(source.flags() & (FieldTypeFlags::UNSIGNED | FieldTypeFlags::NOT_NULL));
@@ -176,7 +158,7 @@ pub const fn minimal_decimal_len_for_holding_integer(code: FieldTypeCode) -> i64
         FieldTypeCode::Long => 10,
         FieldTypeCode::LongLong => 20,
         FieldTypeCode::Year => 4,
-        _ => MAX_INT_WIDTH,
+        _ => MaxIntWidth,
     }
 }
 
@@ -198,8 +180,8 @@ pub fn wrap_with_cast_as_decimal(
         tp.set_flen(minimal_decimal_len_for_holding_integer(source.code()));
         tp.set_decimal(0);
     }
-    if tp.flen() == UNSPECIFIED_LENGTH || tp.flen() > MAX_DECIMAL_WIDTH {
-        tp.set_flen(MAX_DECIMAL_WIDTH);
+    if tp.flen() == UNSPECIFIED_LENGTH || tp.flen() > MaxDecimalWidth {
+        tp.set_flen(MaxDecimalWidth);
     }
     set_bin_chs_cln_flag(&mut tp);
     tp.add_flags(source.flags() & (FieldTypeFlags::UNSIGNED | FieldTypeFlags::NOT_NULL));
@@ -233,7 +215,7 @@ pub fn wrap_with_cast_as_string(
         arg_len += 3;
     }
     if source.eval_type() == EvalType::Int {
-        arg_len = MAX_INT_WIDTH;
+        arg_len = MaxIntWidth;
         // TiKV needs a BIT's real byte length while evaluating e.g. ascii(bit).
         if source.code() == FieldTypeCode::Bit {
             arg_len = (source.flen() + 7) / 8;
@@ -296,9 +278,9 @@ pub fn wrap_with_cast_as_time(
         EvalType::VectorFloat32 => {}
     }
     match tp.code() {
-        FieldTypeCode::Date => tp.set_flen(MAX_DATE_WIDTH),
+        FieldTypeCode::Date => tp.set_flen(MaxDateWidth),
         FieldTypeCode::Datetime | FieldTypeCode::Timestamp => {
-            tp.set_flen(MAX_DATETIME_WIDTH_NO_FSP);
+            tp.set_flen(MaxDatetimeWidthNoFsp);
             if tp.decimal() > 0 {
                 tp.set_flen(tp.flen() + 1 + tp.decimal());
             }
@@ -325,7 +307,7 @@ pub fn wrap_with_cast_as_duration(
         }
         _ => tp.set_decimal(MAX_FSP),
     }
-    tp.set_flen(MAX_DURATION_WIDTH_NO_FSP);
+    tp.set_flen(MaxDurationWidthNoFsp);
     if tp.decimal() > 0 {
         tp.set_flen(tp.flen() + 1 + tp.decimal());
     }

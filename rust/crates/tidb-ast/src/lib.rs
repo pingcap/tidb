@@ -365,7 +365,7 @@ pub use set::{
 };
 pub use show::{ShowProfileType, ShowStmt, ShowStmtType};
 pub use traffic::{
-    RefreshStatsMode, RefreshStatsStmt, StatsObject, TrafficCaptureOption, TrafficReplayOption,
+    dedup_stats_objects, RefreshStatsMode, RefreshStatsStmt, StatsObject, TrafficCaptureOption, TrafficReplayOption,
     TrafficStmt,
 };
 pub use transaction::{BeginStmt, CompletionType};

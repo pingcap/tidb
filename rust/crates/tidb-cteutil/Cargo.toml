@@ -15,6 +15,7 @@ test = false
 workspace = true
 
 [dependencies]
+tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-memory = { path = "../tidb-memory" }
 tidb-driver-error = { path = "../tidb-driver-error" }

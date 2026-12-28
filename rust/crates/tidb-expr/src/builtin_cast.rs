@@ -25,13 +25,10 @@ use crate::result_type::adjust_ret_ft_for_cast_string;
 use crate::scalar_function::ScalarFunction;
 use crate::wrap_cast::type_of;
 use crate::EvalError;
+use crate::collation_derive::{CHARSET_ASCII, CHARSET_BIN};
 use tidb_datatype::{EvalType, FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_proto::tipb::ScalarFuncSig;
 
-/// Go `charset.CharsetBin`.
-const CHARSET_BIN: &str = "binary";
-/// Go `charset.CharsetASCII`.
-const CHARSET_ASCII: &str = "ascii";
 
 /// The signature a cast class sets for an argument of `arg_tp`, from the
 /// codes of its int, real, decimal, time, duration, JSON and string

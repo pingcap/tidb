@@ -17,10 +17,11 @@
 use std::collections::VecDeque;
 use std::io::{self, Cursor, IoSlice, Write};
 
+use tidb_mysql::consts::MaxPayloadLen;
 use tidb_protocol::{
     CompressedHeader, CompressedReader, CompressedWriter, CompressionAlgorithm, PacketError,
     PacketIoReader, PacketIoWriter, PacketReader, PacketWriter, DEFAULT_MAX_ALLOWED_PACKET,
-    MAX_COMPRESSED_BATCH_SIZE, MAX_PAYLOAD_LEN, MIN_COMPRESS_LENGTH,
+    MAX_COMPRESSED_BATCH_SIZE, MIN_COMPRESS_LENGTH,
 };
 
 const QUERY_PAYLOAD: &[u8] =
@@ -54,12 +55,12 @@ fn test_packet_io_write() {
     let mut writer =
         PacketIoWriter::new(Cursor::new(Vec::new()), CompressionAlgorithm::None).unwrap();
     writer
-        .write_packet_buffer(&vec![0; MAX_PAYLOAD_LEN + 4])
+        .write_packet_buffer(&vec![0; MaxPayloadLen + 4])
         .unwrap();
     writer.flush().unwrap();
     let encoded = writer.into_inner().into_inner();
     assert_eq!(&encoded[..4], &[0xff, 0xff, 0xff, 0]);
-    assert_eq!(&encoded[MAX_PAYLOAD_LEN + 4..], &[0, 0, 0, 1]);
+    assert_eq!(&encoded[MaxPayloadLen + 4..], &[0, 0, 0, 1]);
 }
 
 #[test]
@@ -80,7 +81,7 @@ fn test_packet_io_write_packets_preserves_each_logical_frame() {
 
 #[test]
 fn buffered_packets_preserve_compression_fragmentation_and_sequence_wrap() {
-    let boundary = vec![b'x'; MAX_PAYLOAD_LEN];
+    let boundary = vec![b'x'; MaxPayloadLen];
     let payloads = [b"".as_slice(), b"row", boundary.as_slice(), b"end"];
     for algorithm in [CompressionAlgorithm::None, CompressionAlgorithm::Zlib, CompressionAlgorithm::Zstd] {
         let mut expected = PacketIoWriter::new(Vec::new(), algorithm).unwrap();
@@ -196,10 +197,10 @@ impl Write for FrameTransport {
 #[test]
 fn each_uncompressed_frame_reaches_transport_as_one_write() {
     for mode_aware in [false, true] {
-        for length in [3, 0, MAX_PAYLOAD_LEN, MAX_PAYLOAD_LEN + 1] {
+        for length in [3, 0, MaxPayloadLen, MaxPayloadLen + 1] {
             let payload = vec![b'x'; length];
             let mut transport = FrameTransport::default();
-            let frame_count = length / MAX_PAYLOAD_LEN + 1;
+            let frame_count = length / MaxPayloadLen + 1;
             let expected_sequence = 255_u8.wrapping_add(frame_count as u8);
             if mode_aware {
                 let mut writer =
@@ -252,13 +253,13 @@ fn frame_writes_retry_partial_and_interrupted_transfers_without_changing_bytes()
 
 #[test]
 fn failed_frame_writes_preserve_only_completed_frame_sequences() {
-    let payload = vec![b'x'; MAX_PAYLOAD_LEN + 8];
+    let payload = vec![b'x'; MaxPayloadLen + 8];
     let mut expected = vec![255, 255, 255, 255];
-    expected.extend_from_slice(&payload[..MAX_PAYLOAD_LEN]);
+    expected.extend_from_slice(&payload[..MaxPayloadLen]);
     expected.extend_from_slice(&[8, 0, 0, 0]);
-    expected.extend_from_slice(&payload[MAX_PAYLOAD_LEN..]);
+    expected.extend_from_slice(&payload[MaxPayloadLen..]);
     for mode_aware in [false, true] {
-        for limit in [0, 2, 7, MAX_PAYLOAD_LEN + 4, MAX_PAYLOAD_LEN + 6] {
+        for limit in [0, 2, 7, MaxPayloadLen + 4, MaxPayloadLen + 6] {
             for kind in [io::ErrorKind::WriteZero, io::ErrorKind::BrokenPipe] {
                 let mut transport = FrameTransport {
                     failure: Some((limit, kind)),
@@ -276,7 +277,7 @@ fn failed_frame_writes_preserve_only_completed_frame_sequences() {
                     (result, writer.sequence())
                 };
                 assert!(matches!(result, Err(PacketError::Io(error)) if error.kind() == kind));
-                assert_eq!(sequence, if limit >= MAX_PAYLOAD_LEN + 4 { 0 } else { 255 });
+                assert_eq!(sequence, if limit >= MaxPayloadLen + 4 { 0 } else { 255 });
                 assert_eq!(transport.bytes, expected[..limit]);
             }
         }
@@ -326,15 +327,15 @@ fn test_packet_io_read_uncompressed() {
     assert_eq!(reader.read_packet().unwrap(), vec![1]);
     assert_eq!(reader.sequence(), 1);
 
-    let mut encoded = vec![0; MAX_PAYLOAD_LEN + 9];
+    let mut encoded = vec![0; MaxPayloadLen + 9];
     encoded[..4].copy_from_slice(&[0xff, 0xff, 0xff, 0]);
-    encoded[MAX_PAYLOAD_LEN + 4..MAX_PAYLOAD_LEN + 8].copy_from_slice(&[1, 0, 0, 1]);
-    encoded[MAX_PAYLOAD_LEN + 8] = 0x0a;
+    encoded[MaxPayloadLen + 4..MaxPayloadLen + 8].copy_from_slice(&[1, 0, 0, 1]);
+    encoded[MaxPayloadLen + 8] = 0x0a;
     let mut reader = PacketIoReader::new(Cursor::new(encoded), CompressionAlgorithm::None).unwrap();
     let payload = reader.read_packet().unwrap();
     assert_eq!(reader.sequence(), 2);
-    assert_eq!(payload.len(), MAX_PAYLOAD_LEN + 1);
-    assert_eq!(payload[MAX_PAYLOAD_LEN], 0x0a);
+    assert_eq!(payload.len(), MaxPayloadLen + 1);
+    assert_eq!(payload[MaxPayloadLen], 0x0a);
 }
 
 #[test]

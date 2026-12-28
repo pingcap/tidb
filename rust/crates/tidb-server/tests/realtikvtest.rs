@@ -227,7 +227,7 @@ impl Drop for RealTiKV {
         for worker in self.stack.workers.drain(..) {
             drop(worker);
         }
-        self.stack.stop_resource_groups();
+        drop(self.stack.resource_groups.take());
         // Go `dom.Close()` (`ddl.Stop`): revoke the DDL owner's etcd lease
         // now, or the next test's node waits out its TTL before it can own
         // DDL.
@@ -445,7 +445,7 @@ impl TcpTk {
 
     /// Go mysql driver's COM_QUERY.
     pub fn send_query(&mut self, sql: &str) {
-        let mut command = vec![tidb_server::command::COM_QUERY];
+        let mut command = vec![tidb_mysql::consts::ComQuery];
         command.extend_from_slice(sql.as_bytes());
         self.write_packet(0, &command);
         self.reader.set_sequence(1);
@@ -453,7 +453,7 @@ impl TcpTk {
 
     /// Go `sql.Conn.PrepareContext`: read all parameter and column metadata.
     pub fn prepare(&mut self, sql: &str) -> u32 {
-        let mut command = vec![tidb_server::command::COM_STMT_PREPARE];
+        let mut command = vec![tidb_mysql::consts::ComStmtPrepare];
         command.extend_from_slice(sql.as_bytes());
         self.write_packet(0, &command);
         self.reader.set_sequence(1);
@@ -471,7 +471,7 @@ impl TcpTk {
 
     /// Go `Stmt.ExecContext` / `Stmt.QueryContext` for a statement with no parameters.
     pub fn send_prepared(&mut self, id: u32) {
-        let mut command = vec![tidb_server::command::COM_STMT_EXECUTE];
+        let mut command = vec![tidb_mysql::consts::ComStmtExecute];
         command.extend_from_slice(&id.to_le_bytes());
         command.push(0);
         command.extend_from_slice(&1_u32.to_le_bytes());

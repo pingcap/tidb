@@ -42,6 +42,7 @@ pub mod global_config_sync;
 pub mod cluster_topology;
 pub mod serverinfo_etcd;
 pub mod real_tikv_node;
+pub mod new_domain;
 pub mod unistore_node;
 pub mod mock_store;
 

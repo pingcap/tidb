@@ -177,7 +177,7 @@ const fn specific(privilege: &'static str) -> VisitAuthError {
     VisitAuthError::SpecificAccessDenied { privilege }
 }
 
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+impl<S: TableSource> PlanBuilder<'_, S> {
     /// A table name as Go's preprocessor leaves it: `(schema.L, name.L,
     /// name.O)`, the schema defaulting to the current database.
     fn qualified(&self, path: &[tidb_ast::Name]) -> (String, String, String) {
@@ -319,15 +319,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     statement: Some(admin.clone()),
                 }))
             }
-            AdminStmt::CreateProcedure(_) => {
-                // Go `PlanBuilder.Build` has no builder for `ast.ProcedureInfo`
-                // (a plain `stmtNode`, not a `DDLNode`): the statement falls
-                // through to the closing `ErrUnsupportedType`.
-                return Err(PlanError::from(
-                    tidb_plannererrors::ERR_UNSUPPORTED_TYPE
-                        .gen_with_stack("Unsupported type *ast.ProcedureInfo"),
-                ));
-            }
+            // Go `PlanBuilder.Build` has no case for these (`ast.ProcedureInfo`
+            // is a plain `stmtNode`), so its default names the AST node.
+            AdminStmt::CreateProcedure(_) => return Err(unsupported_type("*ast.ProcedureInfo")),
+            AdminStmt::CreateStatistics(_) => return Err(unsupported_type("*ast.CreateStatisticsStmt")),
+            AdminStmt::DropStatistics(_) => return Err(unsupported_type("*ast.DropStatisticsStmt")),
+            AdminStmt::GrantProxy(_) => return Err(unsupported_type("*ast.GrantProxyStmt")),
+            AdminStmt::ServerControl(control) => match &**control {
+                tidb_ast::ServerControlStmt::Shutdown => return self.build_simple(stmt),
+                tidb_ast::ServerControlStmt::Restart => return Err(unsupported_type("*ast.RestartStmt")),
+                tidb_ast::ServerControlStmt::Help(_) => return Err(unsupported_type("*ast.HelpStmt")),
+            },
             AdminStmt::SplitRegion(split) => return self.build_split_region(split),
             AdminStmt::RecommendIndex(recommend) => Plan::RecommendIndex(recommend.clone()),
             AdminStmt::CompactTable(compact) => {
@@ -342,16 +344,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 Plan::CompactTable(compact.clone())
             }
             AdminStmt::Grant(_)
-            | AdminStmt::GrantProxy(_)
             | AdminStmt::GrantRole(_)
             | AdminStmt::Revoke(_)
             | AdminStmt::RevokeRole(_)
             | AdminStmt::Brie(_)
             | AdminStmt::Binlog(_)
             | AdminStmt::Kill(_)
-            | AdminStmt::CreateStatistics(_)
-            | AdminStmt::DropStatistics(_)
-            | AdminStmt::ServerControl(_)
             | AdminStmt::CancelDistributionJob(_)
             | AdminStmt::CalibrateResource(_)
             | AdminStmt::AddQueryWatch(_)
@@ -395,7 +393,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 AdminStmt::Flush(flush) => match &mut flush.target {
                     tidb_ast::FlushStmtType::StatsDelta { objects, .. } => {
                         self.fill_default_db_for_stats_objects(objects)?;
-                        dedup_stats_objects(objects);
+                        tidb_ast::dedup_stats_objects(objects);
                         self.require_select_priv_for_stats_objects(objects);
                     }
                     _ => self.visit_info.push(visit(
@@ -817,7 +815,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if let Stmt::Admin(admin) = &mut statement {
             if let AdminStmt::RefreshStats(refresh) = admin.as_mut() {
                 self.fill_default_db_for_stats_objects(&mut refresh.objects)?;
-                dedup_stats_objects(&mut refresh.objects);
+                refresh.dedup();
                 let restore_admin = self.session_ctx.is_some_and(|session| {
                     session.request_dynamic_verification("RESTORE_ADMIN", false)
                 });
@@ -1756,7 +1754,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
         let (charset, collation) = self.ctx.connection_charset_info();
         let (charset, collation) = (charset.to_owned(), collation.to_owned());
-        let config = self.parser_config;
+        let config = self.ctx.parser_config();
         let parse = |sql: &str| {
             tidb_parser::parse_with_config_and_connection(sql, config, &charset, &collation)
                 .map_err(|error| error.compatibility_message(sql))
@@ -1862,6 +1860,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 }
 
+/// Go `ErrUnsupportedType.GenWithStack("Unsupported type %T", node)`.
+fn unsupported_type(node: &str) -> PlanError {
+    PlanError::from(tidb_plannererrors::ERR_UNSUPPORTED_TYPE.gen_with_stack(format!("Unsupported type {node}")))
+}
+
 /// Go `Simple{Statement: node}` for a statement with no visit of its own.
 fn simple(stmt: &Stmt) -> Plan {
     Plan::Simple(Box::new(Simple {
@@ -1876,40 +1879,6 @@ fn sql_bind(op: SqlBindOp) -> Plan {
         op,
         statement: None,
     }))
-}
-
-/// Go `FlushStmt.DedupFlushObjects` / `RefreshStatsStmt.Dedup`: a global
-/// object covers everything, a database covers its tables, and repeats go.
-fn dedup_stats_objects(objects: &mut Vec<tidb_ast::StatsObject>) {
-    if objects
-        .iter()
-        .any(|object| matches!(object, tidb_ast::StatsObject::Global))
-    {
-        *objects = vec![tidb_ast::StatsObject::Global];
-        return;
-    }
-    let databases: Vec<String> = objects
-        .iter()
-        .filter_map(|object| match object {
-            tidb_ast::StatsObject::Database(database) => Some(go_to_lower(database)),
-            _ => None,
-        })
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    objects.retain(|object| {
-        let key = match object {
-            tidb_ast::StatsObject::Global => "*.*".to_owned(),
-            tidb_ast::StatsObject::Database(database) => format!("{}.*", go_to_lower(database)),
-            tidb_ast::StatsObject::Table { database, table } => {
-                let database = go_to_lower(database.as_deref().unwrap_or_default());
-                if databases.contains(&database) {
-                    return false;
-                }
-                format!("{database}.{}", go_to_lower(table))
-            }
-        };
-        seen.insert(key)
-    });
 }
 
 /// Go `VisitInfo4PrivCheck` (`optimizer.go`): the visit infos the privilege
@@ -2030,7 +1999,7 @@ fn check_alter_ddl_job_opt_value(opt: &AlterDdlJobOpt) -> Result<(), PlanError> 
 }
 
 /// Go `units.PiB`.
-const PIB: i64 = 1 << 50;
+const PIB: i64 = tidb_size::PB as i64;
 
 /// Go `GetThreadOrBatchSizeFromExpression`.
 ///

@@ -12,13 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use tidb_mysql::consts::{EOFHeader, OKHeader};
 use tidb_server_internal_dump::{append_length_encoded_bytes, append_length_encoded_int};
 
-/// MySQL's OK packet header.
-pub const OK_HEADER: u8 = 0x00;
 
-/// MySQL's EOF packet header.
-pub const EOF_HEADER: u8 = 0xfe;
 
 /// The source-owned fields emitted by TiDB's `writeOK` helper.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -97,7 +94,7 @@ pub fn encode_ok_packet(packet: &OkPacket) -> Vec<u8> {
     let mut payload = Vec::new();
     append_ok_like(
         &mut payload,
-        OK_HEADER,
+        OKHeader,
         [packet.affected_rows, packet.last_insert_id],
         packet.protocol_41.then_some([packet.status_flags, packet.warnings]),
         &packet.info,
@@ -111,14 +108,14 @@ pub fn append_eof_packet(payload: &mut Vec<u8>, options: &ResultSetOptions) {
     if options.deprecate_eof {
         append_ok_like(
             payload,
-            EOF_HEADER,
+            EOFHeader,
             [options.affected_rows, options.last_insert_id],
             options.protocol_41.then_some([options.status_flags, options.warnings]),
             &options.info,
         );
         return;
     }
-    payload.push(EOF_HEADER);
+    payload.push(EOFHeader);
     if options.protocol_41 {
         payload.extend_from_slice(&options.warnings.to_le_bytes());
         payload.extend_from_slice(&options.status_flags.to_le_bytes());
@@ -126,7 +123,7 @@ pub fn append_eof_packet(payload: &mut Vec<u8>, options: &ResultSetOptions) {
 }
 
 /// Go `writeOkWith`'s payload.
-fn append_ok_like(
+pub(crate) fn append_ok_like(
     payload: &mut Vec<u8>,
     header: u8,
     counts: [u64; 2],

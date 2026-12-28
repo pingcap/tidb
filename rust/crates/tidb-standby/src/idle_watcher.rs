@@ -20,15 +20,10 @@ use std::time::Duration;
 
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
+use tidb_mysql::consts::{ClientInteractive, ComSleep, ServerStatusInTrans};
 
 use crate::{save_tidb_normal_restart_info, tidb_exit, ExitSignal, LoadKeyspaceController};
 
-/// Go `mysql.ComSleep`.
-const COM_SLEEP: u8 = 0;
-/// Go `mysql.ServerStatusInTrans`.
-const SERVER_STATUS_IN_TRANS: u16 = 0x0001;
-/// Go `mysql.ClientInteractive`.
-const CLIENT_INTERACTIVE: u32 = 1 << 10;
 
 /// The server as the idle watcher reads it (Go `*server.Server`).
 pub trait IdleServer: Send + Sync {
@@ -74,15 +69,15 @@ impl LoadKeyspaceController {
         let (mut process_count, mut in_trans_count) = (0, 0);
         for (command, state) in svr.get_user_process_list() {
             // ignore sleep sessions (waiting for client query).
-            if command != COM_SLEEP {
+            if command != ComSleep {
                 process_count += 1;
             }
-            if state & SERVER_STATUS_IN_TRANS > 0 {
+            if state & ServerStatusInTrans > 0 {
                 in_trans_count += 1;
             }
         }
         let client_interactive_count =
-            svr.get_client_capability_list().into_iter().filter(|capability| capability & CLIENT_INTERACTIVE > 0).count();
+            svr.get_client_capability_list().into_iter().filter(|capability| capability & ClientInteractive > 0).count();
         bg_logger().info(
             "connection idle for too long",
             &[
