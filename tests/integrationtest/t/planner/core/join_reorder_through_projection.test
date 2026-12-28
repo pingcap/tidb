@@ -1082,7 +1082,7 @@ order by 1;
 # into the join group first. This specifically exercises:
 # Selection -> JoinGroup extraction + colExprMap substitution for otherConds.
 set tidb_opt_join_reorder_through_sel = on;
-set tidb_opt_join_reorder_threshold = 63;
+set tidb_opt_join_reorder_threshold = 17;
 explain format = 'plan_tree' select t1.a, dt.key_a, dt.doubled_b from t1,
   (select t2.a as key_a, t2.b * 2 as doubled_b from t2 join t3 on t2.a = t3.a) dt
 where t1.a = dt.key_a and dt.doubled_b > 100;

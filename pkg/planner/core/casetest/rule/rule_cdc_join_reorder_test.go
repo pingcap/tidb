@@ -430,7 +430,10 @@ func TestDPJoinReorderSearchSize(tt *testing.T) {
 		const tables = 18
 		tk.MustExec("use test")
 		tk.MustExec("set @@tidb_opt_enable_advanced_join_reorder = 1")
+		// The variable takes at most 17, the largest group the DP search takes.
 		tk.MustExec("set @@tidb_opt_join_reorder_threshold = 63")
+		tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1292 Truncated incorrect tidb_opt_join_reorder_threshold value: '63'"))
+		tk.MustQuery("select @@tidb_opt_join_reorder_threshold").Check(testkit.Rows("17"))
 		var factCols, names, chainConds, starConds []string
 		tk.MustExec("drop table if exists f")
 		for i := 1; i < tables; i++ {
@@ -469,7 +472,10 @@ func TestDPJoinReorderSearchSize(tt *testing.T) {
 		tk.MustQuery(star(15)).Check(testkit.Rows("1"))
 		require.True(t, tooLarge())
 
-		// 18 tables are more than the search takes, whatever the shape.
+		// 18 tables are more than the search takes, whatever the shape. Only a
+		// value that was not validated asks for it, such as one stored by an
+		// earlier version, where the maximum was 63.
+		tk.Session().GetSessionVars().TiDBOptJoinReorderThreshold = 63
 		tk.MustQuery(star(17)).Check(testkit.Rows("1"))
 		require.True(t, tooLarge())
 		tk.MustQuery("select count(*) from f, " + strings.Join(names, ", ") + " where f.d1_id = d1.id and " + strings.Join(chainConds, " and ")).
@@ -481,6 +487,8 @@ func TestDPJoinReorderSearchSize(tt *testing.T) {
 		for _, w := range tk.MustQuery("show warnings").Rows() {
 			require.NotContains(t, fmt.Sprintf("%v", w), "leading hint is inapplicable")
 		}
+
+		tk.MustExec("set @@tidb_opt_join_reorder_threshold = 17")
 
 		// A killed statement leaves the search with the interruption, also when
 		// nearly all of the pairs it visits are skipped, as in the chain, and

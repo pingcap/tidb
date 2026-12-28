@@ -375,8 +375,10 @@ const dpMaxCandidateJoins = 10000
 // dpMaxNodes is the largest join group the DP search takes. The search visits
 // every pair of disjoint subsets, about 3^n/2 of them, and keeps a plan for each
 // of the 2^n subsets, whatever the shape of the join: 17 nodes are 65 million
-// pairs (about 0.2 seconds), 21 nodes are 10 billion.
-const dpMaxNodes = 17
+// pairs (about 0.2 seconds), 21 nodes are 10 billion. It is also the maximum of
+// tidb_opt_join_reorder_threshold, so a larger group only gets here with a value
+// that was not validated, such as one stored by an earlier version.
+const dpMaxNodes = vardef.MaxTiDBOptJoinReorderThreshold
 
 var errDPSearchTooLarge = errors.New("the DP join reorder search is too large")
 
