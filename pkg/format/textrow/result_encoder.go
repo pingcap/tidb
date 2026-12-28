@@ -85,6 +85,45 @@ func (d *ResultEncoder) Clean() {
 	d.scratch = nil
 }
 
+// CharsetName returns the configured result charset name.
+func (d *ResultEncoder) CharsetName() string {
+	return d.chsName
+}
+
+// PrepareReuse ensures scratch buffers are ready for another statement execution.
+func (d *ResultEncoder) PrepareReuse() {
+	if d.buffer == nil {
+		d.buffer = &bytes.Buffer{}
+	} else {
+		d.buffer.Reset()
+	}
+	if d.scratch == nil {
+		d.scratch = make([]byte, 0, 48)
+	} else {
+		d.scratch = d.scratch[:0]
+	}
+	d.dataEncoding = nil
+	d.dataIsBinary = false
+}
+
+// CleanForReuse releases oversized buffers and resets small ones for reuse by the same connection.
+func (d *ResultEncoder) CleanForReuse() {
+	d.dataEncoding = nil
+	d.dataIsBinary = false
+	if d.buffer != nil {
+		if d.buffer.Cap() <= 4096 {
+			d.buffer.Reset()
+		} else {
+			d.buffer = nil
+		}
+	}
+	if cap(d.scratch) <= 4096 {
+		d.scratch = d.scratch[:0]
+	} else {
+		d.scratch = nil
+	}
+}
+
 // UpdateDataEncoding updates the data encoding.
 func (d *ResultEncoder) UpdateDataEncoding(chsID uint16) {
 	chs, _, err := charset.GetCharsetInfoByID(int(chsID))

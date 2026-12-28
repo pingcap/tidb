@@ -1969,6 +1969,12 @@ type SessionVars struct {
 
 	// EnableCachePrepareStmt indicates whether to cache prepare stmt in plan cache.
 	EnableCachePrepareStmt bool
+
+	// LastQueryDurObserver caches the resolved Prometheus observer for QueryDurationHistogram.
+	LastQueryDurMetricSQLType string
+	LastQueryDurMetricDB      string
+	LastQueryDurMetricRG      string
+	LastQueryDurObserver      interface{ Observe(float64) }
 }
 
 // ResetRelevantOptVarsAndFixes resets the relevant optimizer variables and fixes.
