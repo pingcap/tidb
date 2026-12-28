@@ -4953,16 +4953,20 @@ fn test_alter_materialized_view_log_add_column_refresh_lock_lifetime() {
                 "create table t_alter_mlog_lock (a int not null, b int not null)",
                 "create materialized view log on t_alter_mlog_lock (a, b)",
                 "create materialized view mv_alter_mlog_lock (a, s, cnt) refresh fast as select a, sum(b), count(1) from t_alter_mlog_lock group by a",
-                "create materialized view log on mv_alter_mlog_lock (a)",
             ]);
-            let mv = latest_table(&stack, "mv_alter_mlog_lock");
-            let lock_name = format!("mv_refresh_{}_{}", mv.db_id, mv.id);
+            let is_add_column_job = |job: &tidb_model::Job| {
+                job.table_name.to_string() == "$mlog$mv_alter_mlog_lock"
+                    && [tidb_model::ActionType::ACTION_ADD_COLUMN, tidb_model::ActionType::ACTION_MULTI_SCHEMA_CHANGE].contains(&job.type_)
+            };
+            // "Register before CREATE to exercise the same-named job on every
+            // run. Its final schema sync callback can run after CREATE
+            // returns."
             let _cancel = rollback.then(|| {
                 let cancel_tk = tidb_goruntime::sync::Mutex::new(stack.factory.open_session(session_context(2164)).unwrap());
                 let cancelled = AtomicBool::new(false);
                 tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", move |job| {
                     let job = job.downcast_mut::<tidb_model::Job>().unwrap();
-                    if job.table_name.to_string() != "$mlog$mv_alter_mlog_lock" || cancelled.swap(true, Ordering::AcqRel) {
+                    if !is_add_column_job(job) || !job.is_running() || cancelled.swap(true, Ordering::AcqRel) {
                         return;
                     }
                     let id = job.id;
@@ -4970,12 +4974,15 @@ fn test_alter_materialized_view_log_add_column_refresh_lock_lifetime() {
                     assert!(answer.contains("successful"), "{answer}");
                 })
             });
+            must_exec_all(&mut tk, &["create materialized view log on mv_alter_mlog_lock (a)"]);
+            let mv = latest_table(&stack, "mv_alter_mlog_lock");
+            let lock_name = format!("mv_refresh_{}_{}", mv.db_id, mv.id);
             let (paused_tx, paused_rx) = tidb_goruntime::chan::unbounded::<()>();
             let (resume_tx, resume_rx) = tidb_goruntime::chan::unbounded::<()>();
             let pause = tidb_goruntime::sync::Mutex::new(Some((paused_tx, resume_rx)));
             let _before = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", move |arg| {
                 let (job, _) = arg.downcast_mut::<(tidb_model::Job, i64)>().unwrap();
-                if job.table_name.to_string() == "$mlog$mv_alter_mlog_lock" && (job.is_done() || job.is_rollback_done()) {
+                if is_add_column_job(job) && (job.is_done() || job.is_rollback_done()) {
                     if let Some((paused, resume)) = pause.lock().unwrap().take() {
                         paused.send(()).unwrap();
                         let _ = resume.recv();
