@@ -21,6 +21,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/coprocessor"
+	"github.com/pingcap/kvproto/pkg/errorpb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/tikvpb"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
@@ -57,10 +58,33 @@ func TestLegacyKillDAGIsRejected(t *testing.T) {
 	dag := &tipb.DAGRequest{Executors: []*tipb.Executor{{
 		Tp: tipb.ExecType_TypeKill, Kill: &tipb.Kill{},
 	}}}
-	data, err := dag.Marshal()
-	require.NoError(t, err)
-	_, err = NewCoprocessorDAGHandler(sctx).buildDAGExecutor(context.Background(), &coprocessor.Request{Tp: kv.ReqTypeDAG, Data: data})
-	require.ErrorContains(t, err, "exec type TypeKill")
+	send := func(ranges ...*coprocessor.KeyRange) *coprocessor.Response {
+		t.Helper()
+		data, err := dag.Marshal()
+		require.NoError(t, err)
+		return NewCoprocessorDAGHandler(sctx).HandleRequest(context.Background(), &coprocessor.Request{
+			Tp: kv.ReqTypeDAG, Context: &kvrpcpb.Context{}, Data: data, Ranges: ranges,
+		})
+	}
+	for _, query := range []bool{true, false} {
+		dag.Executors[0].Kill.Query = query
+		resp := send()
+		require.Empty(t, resp.OtherError)
+		require.Equal(t, &errorpb.Error{Message: errLegacyKill.Error()}, resp.RegionError)
+	}
+	// Only the rangeless, single-executor request needs the compatibility response.
+	resp := send(&coprocessor.KeyRange{})
+	require.Nil(t, resp.RegionError)
+	require.Contains(t, resp.OtherError, "exec type TypeKill")
+
+	// A preceding plan must not mask the unsupported executor error.
+	query := "ADMIN RELOAD BINDINGS"
+	dag.Executors = append([]*tipb.Executor{{
+		Tp: tipb.ExecType_TypeBroadcastQuery, BroadcastQuery: &tipb.BroadcastQuery{Query: &query},
+	}}, dag.Executors...)
+	resp = send()
+	require.Nil(t, resp.RegionError)
+	require.Contains(t, resp.OtherError, "exec type TypeKill")
 }
 
 type remoteKillTestManager struct {
@@ -83,10 +107,10 @@ func (m *remoteKillTestManager) KillRemote(_ uint64, _ bool, authorize func(*aut
 	return nil
 }
 
-func TestCoprocessorAuthorizedKill(t *testing.T) {
-	issuer := remoteKillAuthorization{Username: "app", Hostname: "%"}
-	admin := remoteKillAuthorization{Username: "app", Hostname: "%", ConnectionAdmin: true}
-	restrictedAdmin := remoteKillAuthorization{Username: "app", Hostname: "%", ConnectionAdmin: true, RestrictedConnectionAdmin: true}
+func TestExecuteRemoteKillAuthorization(t *testing.T) {
+	issuer := remoteKillAuthorization{IssuerAuthUsername: "app", IssuerAuthHostname: "%"}
+	admin := remoteKillAuthorization{IssuerAuthUsername: "app", IssuerAuthHostname: "%", ConnectionAdmin: true}
+	restrictedAdmin := remoteKillAuthorization{IssuerAuthUsername: "app", IssuerAuthHostname: "%", ConnectionAdmin: true, RestrictedConnectionAdmin: true}
 	for _, tc := range []struct {
 		name    string
 		auth    remoteKillAuthorization

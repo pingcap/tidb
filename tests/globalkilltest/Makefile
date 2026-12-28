@@ -32,6 +32,12 @@ GLOBAL_KILL_TEST_SERVER_LDFLAGS +=  -X "github.com/pingcap/tidb/pkg/util/globalc
 
 default: server buildsucc
 
+.PHONY: test-rolling-upgrade
+test-rolling-upgrade:
+	@test -f "$(LEGACY_TIDB)" && test -x "$(LEGACY_TIDB)" || { echo "Set LEGACY_TIDB to the pre-upgrade tidb-server binary" >&2; exit 1; }
+	go test -count=1 -run '^TestMultipleTiDBRollingUpgrade$$' $(BASE_DIR)/tests/globalkilltest \
+		-args -legacy_tidb "$(abspath $(LEGACY_TIDB))" $(GLOBAL_KILL_TEST_ARGS)
+
 buildsucc:
 	@echo "Build TiDB Server (Global Kill Test) successfully! Setup a cluster with PD & TiKV, then Run ./run-tests.sh --pd=<pd client path>."
 

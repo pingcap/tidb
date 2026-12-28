@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/coprocessor"
 	"github.com/pingcap/kvproto/pkg/errorpb"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
@@ -63,6 +64,20 @@ func buildTestCopTasks(bo *Backoffer, cache *RegionCache, ranges *KeyRanges, req
 		eventCb:  eventCb,
 		respChan: true,
 	})
+}
+
+func TestTiDBSendErrorForRemoteKill(t *testing.T) {
+	worker := &copIteratorWorker{req: &kv.Request{Tp: kv.ReqTypeTiDBKill}}
+	task := &copTask{storeType: kv.TiDB}
+	result, err := worker.handleTiDBSendReqErr(context.DeadlineExceeded, task)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Nil(t, result)
+
+	// A cluster table scan can still return partial results with a warning.
+	worker.req.Tp = kv.ReqTypeDAG
+	result, err = worker.handleTiDBSendReqErr(context.DeadlineExceeded, task)
+	require.NoError(t, err)
+	require.NotEmpty(t, result.resp.GetData())
 }
 
 func TestEnsureMonotonicKeyRanges(t *testing.T) {
@@ -758,6 +773,28 @@ func TestBuildPagingTasks(t *testing.T) {
 
 func TestBuildCopTaskContext(t *testing.T) {
 	t.Run("does not cancel backoffer context", testBuildCopTaskDoesNotCancelBoCtx)
+	t.Run("remote KILL cancellation during TiDB discovery", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		const hook = "github.com/pingcap/tidb/pkg/domain/infosync/beforeGetAllServerInfo"
+		var discoveryCtx context.Context
+		require.NoError(t, failpoint.EnableCall(hook, func(c context.Context) {
+			discoveryCtx = c
+			cancel()
+		}))
+		t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
+
+		bo := backoff.NewBackofferWithVars(ctx, 3000, nil)
+		req := &kv.Request{StoreType: kv.TiDB, Tp: kv.ReqTypeTiDBKill, TiDBServerID: 1}
+		// Observe the lookup context without requiring an initialized info syncer.
+		_, _ = buildTestCopTasks(bo, nil, NewKeyRanges(nil), req, nil)
+		require.NotNil(t, discoveryCtx)
+		require.ErrorIs(t, discoveryCtx.Err(), context.Canceled)
+		deadline, ok := discoveryCtx.Deadline()
+		require.True(t, ok)
+		want, _ := ctx.Deadline()
+		require.Equal(t, want, deadline)
+	})
 	t.Run("statement timeout during PD region scan", testBuildCopTasksTimeoutDuringPDRegionScan)
 	t.Run("batch statement timeout during PD region scan", testBuildBatchCopTasksTimeoutDuringPDRegionScan)
 }

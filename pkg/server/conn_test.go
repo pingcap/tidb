@@ -449,6 +449,7 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 	tk.MustExec("create user u_rg resource group rg_test")
 	require.NoError(t, changeUser("u_rg", ""))
 	requireCounter(1, 0)
+	require.Equal(t, "u_rg", cc.getCtx().authenticatedUser.AuthUsername)
 	require.NoError(t, changeUser("u_rg", ""))
 	requireCounter(1, 0)
 
@@ -465,6 +466,7 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 
 	require.Error(t, changeUser("no_such_user", ""))
 	require.Equal(t, "u_rg", cc.user)
+	require.Equal(t, "u_rg", cc.getCtx().authenticatedUser.AuthUsername)
 	requireCounter(1, 0)
 
 	// Restore the database while the privilege cache still references a dropped group.
@@ -516,6 +518,7 @@ func TestResetConnectionKeepsAuthenticatedAccount(t *testing.T) {
 	tk.MustExec("CREATE USER 'reset_host'@'localhost'")
 	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
 	require.Equal(t, "%", conn.Context().GetSessionVars().User.AuthHostname)
+	require.Equal(t, "%", conn.Context().authenticatedUser.AuthHostname)
 
 	tk.MustExec("DROP USER 'reset_host'@'%'")
 	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))

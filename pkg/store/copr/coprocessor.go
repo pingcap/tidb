@@ -549,7 +549,7 @@ func buildCopTasks(bo *Backoffer, ranges *KeyRanges, opt *buildCopTaskOpt) ([]*c
 	reordered := ensureMonotonicKeyRanges(ctx, ranges)
 	cmdType := tikvrpc.CmdCop
 	if req.StoreType == kv.TiDB {
-		return buildTiDBMemCopTasks(ranges, req)
+		return buildTiDBMemCopTasks(ctx, ranges, req)
 	}
 	rangesLen := ranges.Len()
 	// something went wrong, disable hints to avoid out of range index.
@@ -914,8 +914,8 @@ func (b *batchStoreTaskBuilder) build() []*copTask {
 	return b.tasks
 }
 
-func buildTiDBMemCopTasks(ranges *KeyRanges, req *kv.Request) ([]*copTask, error) {
-	servers, err := infosync.GetAllServerInfo(context.Background())
+func buildTiDBMemCopTasks(ctx context.Context, ranges *KeyRanges, req *kv.Request) ([]*copTask, error) {
+	servers, err := infosync.GetAllServerInfo(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -3095,6 +3095,10 @@ func (s *copIteratorRuntimeStats) append(copStats *CopRuntimeStats) {
 }
 
 func (worker *copIteratorWorker) handleTiDBSendReqErr(err error, task *copTask) (*copTaskResult, error) {
+	// KILL needs an acknowledgement from the target, even when there are no rows.
+	if worker.req.Tp == kv.ReqTypeTiDBKill {
+		return nil, err
+	}
 	errCode := errno.ErrUnknown
 	errMsg := err.Error()
 	if terror.ErrorEqual(err, derr.ErrTiKVServerTimeout) {

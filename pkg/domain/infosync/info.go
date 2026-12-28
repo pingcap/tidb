@@ -357,6 +357,7 @@ func SetKeyspaceConfig(ctx context.Context, keyspaceName string, config pdhttp.U
 
 // GetAllServerInfo gets all servers static information from etcd.
 func GetAllServerInfo(ctx context.Context) (map[string]*serverinfo.ServerInfo, error) {
+	failpoint.InjectCall("beforeGetAllServerInfo", ctx)
 	is, err := getGlobalInfoSyncer()
 	if err != nil {
 		return nil, err

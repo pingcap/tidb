@@ -1197,29 +1197,40 @@ func (s *Server) KillWithNormalCloseMsg(connectionID uint64, query bool, maxExec
 
 // KillRemote authorizes the target session and interrupts it if it is still current.
 func (s *Server) KillRemote(connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error {
+	if authorize == nil {
+		return errors.New("remote KILL requires authorization")
+	}
 	s.rwlock.RLock()
 	conn := s.clients[connectionID]
+	s.rwlock.RUnlock()
 	if conn == nil {
-		s.rwlock.RUnlock()
 		if s.dom != nil {
-			return s.dom.KillSysProcessIfAuthorized(connectionID, func() error { return authorize(nil) })
+			// All internal processes require the same privilege. A missing ID is a no-op.
+			if err := authorize(nil); err == nil {
+				s.dom.SysProcTracker().KillSysProcess(connectionID)
+			} else if s.dom.HasSysProcess(connectionID) {
+				return err
+			}
 		}
 		return nil
 	}
+
 	conn.ctx.RLock()
-	account, target := conn.ctx.account, conn.ctx.TiDBContext
+	target := conn.ctx.TiDBContext
+	var identity auth.UserIdentity
+	if target != nil {
+		identity = target.authenticatedUser
+	}
 	conn.ctx.RUnlock()
-	s.rwlock.RUnlock()
-	if account == nil || target == nil {
+	if identity.AuthUsername == "" && identity.AuthHostname == "" {
 		return errors.New("remote KILL target has no authenticated session")
 	}
 
 	// Checking the target's privileges can load account data from the store.
-	identity := *account
 	if err := authorize(&identity); err != nil {
 		return err
 	}
-	killer, err := s.interruptRemoteSession(connectionID, conn, target, account, query)
+	killer, err := s.interruptRemoteSession(connectionID, conn, target, query)
 	if err != nil {
 		return err
 	}
@@ -1227,22 +1238,16 @@ func (s *Server) KillRemote(connectionID uint64, query bool, authorize func(*aut
 	return nil
 }
 
-func (s *Server) interruptRemoteSession(connectionID uint64, conn *clientConn, target *TiDBContext, account *auth.UserIdentity, query bool) (*sqlkiller.SQLKiller, error) {
+func (s *Server) interruptRemoteSession(connectionID uint64, conn *clientConn, target *TiDBContext, query bool) (*sqlkiller.SQLKiller, error) {
 	s.rwlock.RLock()
 	defer s.rwlock.RUnlock()
 	conn.ctx.RLock()
 	defer conn.ctx.RUnlock()
-	if s.clients[connectionID] != conn || conn.ctx.TiDBContext != target || conn.ctx.account != account {
+	if s.clients[connectionID] != conn || conn.ctx.TiDBContext != target {
 		return nil, errors.New("remote KILL target session changed")
 	}
 	metrics.ServerEventCounter.WithLabelValues(metrics.EventKill).Inc()
-	if !query {
-		s.markConnectionForShutdown(conn, sessmgr.NormalCloseMsgKillStmtFromRemote)
-	}
-	killer := &target.GetSessionVars().SQLKiller
-	killer.SendKillSignal(sqlkiller.QueryInterrupted)
-	conn.cancelDispatch()
-	return killer, nil
+	return s.signalKill(conn, query, false, false, sessmgr.NormalCloseMsgKillStmtFromRemote), nil
 }
 
 func (s *Server) kill(connectionID uint64, query bool, maxExecutionTime bool, runaway bool, normalCloseMsg string) {
@@ -1260,25 +1265,30 @@ func (s *Server) kill(connectionID uint64, query bool, maxExecutionTime bool, ru
 		return
 	}
 
-	if !query {
-		s.markConnectionForShutdown(conn, normalCloseMsg)
-	}
-	killQuery(conn, maxExecutionTime, runaway)
+	s.signalKill(conn, query, maxExecutionTime, runaway, normalCloseMsg).FinishResultSet()
 }
 
-func (s *Server) markConnectionForShutdown(conn *clientConn, normalCloseMsg string) {
-	conn.setStatus(connStatusWaitShutdown)
-	if conn.bufReadConn != nil {
-		// Wake connections blocked on reads or writes so their dispatch loop can exit.
-		if err := conn.bufReadConn.SetWriteDeadline(time.Now()); err != nil {
-			logutil.BgLogger().Warn("error setting write deadline for kill.", zap.Error(err))
+// signalKill returns the selected session's killer so remote callers can
+// finish the result set after releasing the connection and session locks.
+func (s *Server) signalKill(conn *clientConn, query, maxExecutionTime, runaway bool, normalCloseMsg string) *sqlkiller.SQLKiller {
+	if !query {
+		// Mark the client connection status as WaitShutdown, when clientConn.Run detect
+		// this, it will end the dispatch loop and exit.
+		conn.setStatus(connStatusWaitShutdown)
+		if conn.bufReadConn != nil {
+			// When attempting to 'kill connection' and TiDB is stuck in the network stack while writing packets,
+			// we can quickly exit the network stack and terminate the SQL execution by setting WriteDeadline.
+			if err := conn.bufReadConn.SetWriteDeadline(time.Now()); err != nil {
+				logutil.BgLogger().Warn("error setting write deadline for kill.", zap.Error(err))
+			}
+			conn.bufReadConn.AbortReads()
 		}
-		conn.bufReadConn.AbortReads()
+		if normalCloseMsg != "" && s.StandbyController != nil {
+			tidbGatewayConnID := conn.attrs[tidbGatewayAttrsConnKey]
+			s.SetNormalClosedConn(keyspace.GetKeyspaceNameBySettings(), tidbGatewayConnID, normalCloseMsg)
+		}
 	}
-	if normalCloseMsg != "" && s.StandbyController != nil {
-		tidbGatewayConnID := conn.attrs[tidbGatewayAttrsConnKey]
-		s.SetNormalClosedConn(keyspace.GetKeyspaceNameBySettings(), tidbGatewayConnID, normalCloseMsg)
-	}
+	return signalQueryKill(conn, maxExecutionTime, runaway)
 }
 
 // UpdateTLSConfig implements the SessionManager interface.
@@ -1291,7 +1301,7 @@ func (s *Server) GetTLSConfig() *tls.Config {
 	return (*tls.Config)(atomic.LoadPointer(&s.tlsConfig))
 }
 
-func killQuery(conn *clientConn, maxExecutionTime, runaway bool) {
+func signalQueryKill(conn *clientConn, maxExecutionTime, runaway bool) *sqlkiller.SQLKiller {
 	sessVars := conn.ctx.GetSessionVars()
 	if runaway {
 		sessVars.SQLKiller.SendKillSignal(sqlkiller.RunawayQueryExceeded)
@@ -1301,7 +1311,7 @@ func killQuery(conn *clientConn, maxExecutionTime, runaway bool) {
 		sessVars.SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
 	}
 	conn.cancelDispatch()
-	sessVars.SQLKiller.FinishResultSet()
+	return &sessVars.SQLKiller
 }
 
 // KillSysProcesses kill sys processes such as auto analyze.
@@ -1327,7 +1337,7 @@ func (s *Server) KillAllConnections() {
 		if err := conn.closeWithoutLock(); err != nil {
 			terror.Log(err)
 		}
-		killQuery(conn, false, false)
+		signalQueryKill(conn, false, false).FinishResultSet()
 	}
 
 	s.KillSysProcesses()

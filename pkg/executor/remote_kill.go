@@ -36,10 +36,12 @@ const (
 )
 
 type remoteKillAuthorization struct {
-	ConnID                    uint64
-	Query                     bool
-	Username                  string
-	Hostname                  string
+	ConnID             uint64
+	Query              bool
+	IssuerAuthUsername string `json:"Username"`
+	IssuerAuthHostname string `json:"Hostname"`
+	// Both checks use the issuer's active roles. The restricted privilege
+	// must also be explicitly granted, regardless of the issuer's SEM setting.
 	ConnectionAdmin           bool
 	RestrictedConnectionAdmin bool
 }
@@ -107,7 +109,7 @@ func consumeRemoteKill(ctx context.Context, sctx sessionctx.Context, token []byt
 		return errors.New("invalid remote KILL authorization")
 	}
 	connID, truncated, err := globalconn.ParseConnID(authorization.ConnID)
-	if err != nil || truncated || connID.ServerID != serverID || (authorization.Username == "" && authorization.Hostname == "") {
+	if err != nil || truncated || connID.ServerID != serverID || (authorization.IssuerAuthUsername == "" && authorization.IssuerAuthHostname == "") {
 		return errors.New("invalid remote KILL authorization")
 	}
 	return executeRemoteKill(ctx, sctx, authorization)

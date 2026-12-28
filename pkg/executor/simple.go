@@ -3123,7 +3123,7 @@ func executeRemoteKill(ctx context.Context, sctx sessionctx.Context, authorizati
 		return errors.New("remote KILL is unavailable")
 	}
 	return killer.KillRemote(authorization.ConnID, authorization.Query, func(target *auth.UserIdentity) error {
-		if target != nil && target.AuthUsername == authorization.Username && target.AuthHostname == authorization.Hostname {
+		if target != nil && target.AuthUsername == authorization.IssuerAuthUsername && target.AuthHostname == authorization.IssuerAuthHostname {
 			return nil
 		}
 		if !authorization.ConnectionAdmin {
@@ -3154,9 +3154,9 @@ func killRemoteConn(ctx context.Context, sctx sessionctx.Context, gcid *globalco
 	roles := vars.ActiveRoles
 	token, err := publishRemoteKill(ctx, sctx, gcid.ServerID, remoteKillAuthorization{
 		ConnID: gcid.ToConnID(), Query: query,
-		Username:        vars.User.AuthUsername,
-		Hostname:        vars.User.AuthHostname,
-		ConnectionAdmin: checker.RequestDynamicVerification(roles, "CONNECTION_ADMIN", false),
+		IssuerAuthUsername: vars.User.AuthUsername,
+		IssuerAuthHostname: vars.User.AuthHostname,
+		ConnectionAdmin:    checker.RequestDynamicVerification(roles, "CONNECTION_ADMIN", false),
 		// SUPER may satisfy restricted privileges when the issuer has SEM disabled.
 		RestrictedConnectionAdmin: checker.HasExplicitlyGrantedDynamicPrivilege(roles, "RESTRICTED_CONNECTION_ADMIN", false) &&
 			checker.RequestDynamicVerification(roles, "RESTRICTED_CONNECTION_ADMIN", false),
@@ -3196,7 +3196,7 @@ func killRemoteConn(ctx context.Context, sctx sessionctx.Context, gcid *globalco
 		return errors.New("remote KILL target TiDB is unavailable")
 	}
 
-	logutil.BgLogger().Info("Killed remote connection", zap.Uint64("serverID", gcid.ServerID),
+	logutil.BgLogger().Info("Remote KILL request processed", zap.Uint64("serverID", gcid.ServerID),
 		zap.Uint64("conn", gcid.ToConnID()), zap.Bool("query", query))
 	return nil
 }

@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -307,18 +308,18 @@ func (s *GlobalKillSuite) startTiDBWithoutPD(port int, statusPort int) (cmd *exe
 }
 
 func (s *GlobalKillSuite) startTiDBWithPD(port int, statusPort int, pdPath string) (cmd *exec.Cmd, err error) {
-	return s.startTiDBWithBinary(*tidbBinaryPath, port, statusPort, pdPath)
+	return s.startTiDBWithBinary(*tidbBinaryPath, port, statusPort, pdPath, fmt.Sprintf("%s/tidb%d.log", *tmpPath, port), *serverLogLevel)
 }
 
-func (s *GlobalKillSuite) startTiDBWithBinary(binary string, port int, statusPort int, pdPath string) (*exec.Cmd, error) {
+func (s *GlobalKillSuite) startTiDBWithBinary(binary string, port int, statusPort int, pdPath, logFile, level string) (*exec.Cmd, error) {
 	cmd := exec.Command(binary,
 		"--store=tikv",
-		fmt.Sprintf("-L=%s", *serverLogLevel),
+		"-L="+level,
 		fmt.Sprintf("--path=%s", pdPath),
 		fmt.Sprintf("-P=%d", port),
 		"--advertise-address=127.0.0.1",
 		fmt.Sprintf("--status=%d", statusPort),
-		fmt.Sprintf("--log-file=%s/tidb%d.log", *tmpPath, port),
+		"--log-file="+logFile,
 		fmt.Sprintf("--log-slow-query=%s/tidb-slow%d.log", *tmpPath, port),
 		fmt.Sprintf("--config=%s", s.getTiDBConfigPath()))
 	return s.startTiDB(cmd, statusPort)
@@ -349,10 +350,11 @@ func (s *GlobalKillSuite) stopService(name string, cmd *exec.Cmd, graceful bool)
 		log.Info("stopped: " + cmd.String())
 	}()
 	if graceful {
-		if err = cmd.Process.Signal(os.Interrupt); err != nil {
+		// TiDB reserves SIGINT for forced shutdown and exits with status 130.
+		if err = cmd.Process.Signal(syscall.SIGTERM); err != nil {
 			return errors.Trace(err)
 		}
-		ch := make(chan error)
+		ch := make(chan error, 1)
 		go func() {
 			ch <- cmd.Wait()
 		}()
@@ -365,7 +367,10 @@ func (s *GlobalKillSuite) stopService(name string, cmd *exec.Cmd, graceful bool)
 			return nil
 		case <-time.After(60 * time.Second):
 			err = fmt.Errorf("service \"%s\" can't gracefully stop in time", name)
-			log.Info(err.Error())
+			if killErr := cmd.Process.Kill(); killErr != nil && !errors.ErrorEqual(killErr, os.ErrProcessDone) {
+				return errors.Annotate(err, killErr.Error())
+			}
+			<-ch
 			return err
 		}
 	}
@@ -510,42 +515,84 @@ func sleepRoutine(ctx context.Context, sleepTime int, conn *sql.Conn, connID uin
 	ch <- sleepResult{elapsed: elapsed}
 }
 
-// NOTICE: db1 & db2 can be the same object, for getting conn1 & conn2 from the same TiDB instance.
-func (s *GlobalKillSuite) killByKillStatement(t *testing.T, db1 *sql.DB, db2 *sql.DB, sleepTime int) time.Duration {
-	ctx := context.TODO()
-
-	conn1, err := db1.Conn(ctx)
+func testKillQuery(t *testing.T, targetDB, issuerDB *sql.DB) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeoutConnectDB)
+	defer cancel()
+	target, err := targetDB.Conn(ctx)
 	require.NoError(t, err)
-	defer conn1.Close()
-
-	var connID1 uint64
-	err = conn1.QueryRowContext(ctx, "SELECT CONNECTION_ID();").Scan(&connID1)
+	defer target.Close()
+	issuer, err := issuerDB.Conn(ctx)
 	require.NoError(t, err)
-	log.Info("connID1", zap.String("connID1", "0x"+strconv.FormatUint(connID1, 16)))
+	defer issuer.Close()
+	checkKillQuery(ctx, t, targetDB, target, issuer, "")
+}
 
-	ch := make(chan sleepResult)
-	go sleepRoutine(ctx, sleepTime, conn1, connID1, ch)
+func checkKillQuery(ctx context.Context, t *testing.T, observer *sql.DB, target, issuer *sql.Conn, wantWarning string) {
+	t.Helper()
+	var id uint64
+	require.NoError(t, target.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id))
+	// Pin both connections so a reconnect cannot look like a successful interruption.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	query := "SELECT SLEEP(30)"
+	if wantWarning != "" {
+		// A rejected KILL must let the original statement finish normally.
+		query = "SELECT SLEEP(3)"
+	}
+	done := make(chan error, 1)
+	var interrupted int
+	go func() {
+		done <- target.QueryRowContext(ctx, query).Scan(&interrupted)
+	}()
+	isRunning := func() bool {
+		var running int
+		err := observer.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.processlist WHERE ID = ? AND INFO LIKE 'SELECT SLEEP(%'", id).Scan(&running)
+		return err == nil && running == 1
+	}
+	require.Eventually(t, isRunning, 5*time.Second, 50*time.Millisecond, "SLEEP did not start on connection %d", id)
 
-	time.Sleep(waitToStartup) // wait go-routine to start.
-	conn2, err := db2.Conn(ctx)
+	_, err := issuer.ExecContext(ctx, fmt.Sprintf("KILL QUERY %d", id))
 	require.NoError(t, err)
-	defer conn2.Close()
+	wantInterrupted := 1
+	if wantWarning == "" {
+		requireNoKillWarnings(ctx, t, issuer)
+	} else {
+		requireKillWarning(ctx, t, issuer, wantWarning)
+		require.True(t, isRunning(), "SLEEP on connection %d ended before the rejection was observed", id)
+		wantInterrupted = 0
+	}
+	require.NoError(t, <-done)
+	require.Equal(t, wantInterrupted, interrupted)
+	var after uint64
+	require.NoError(t, target.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&after))
+	require.Equal(t, id, after)
+}
 
-	var connID2 uint64
-	err = conn2.QueryRowContext(ctx, "SELECT CONNECTION_ID();").Scan(&connID2)
+func checkRejectedKillConnection(ctx context.Context, t *testing.T, target, issuer *sql.Conn, id uint64, wantWarning string) {
+	t.Helper()
+	_, err := issuer.ExecContext(ctx, fmt.Sprintf("KILL CONNECTION %d", id))
 	require.NoError(t, err)
-	log.Info("connID2", zap.String("connID2", "0x"+strconv.FormatUint(connID2, 16)))
+	requireKillWarning(ctx, t, issuer, wantWarning)
+	require.NoError(t, target.PingContext(ctx))
+}
 
-	log.Info("exec: KILL QUERY",
-		zap.String("connID1", "0x"+strconv.FormatUint(connID1, 16)),
-		zap.String("connID2", "0x"+strconv.FormatUint(connID2, 16)),
-	)
-	_, err = conn2.ExecContext(ctx, fmt.Sprintf("KILL QUERY %v", connID1))
-	require.NoError(t, err)
+func requireKillWarning(ctx context.Context, t *testing.T, issuer *sql.Conn, want string) {
+	t.Helper()
+	var level, warning string
+	var code int
+	require.NoError(t, issuer.QueryRowContext(ctx, "SHOW WARNINGS").Scan(&level, &code, &warning))
+	require.Contains(t, warning, want)
+	firstLine, _, _ := strings.Cut(warning, "\n")
+	t.Logf("%s %d: %s", level, code, firstLine)
+}
 
-	r := <-ch
-	require.NoError(t, err)
-	return r.elapsed
+func requireNoKillWarnings(ctx context.Context, t *testing.T, issuer *sql.Conn) {
+	t.Helper()
+	var level, warning string
+	var code int
+	err := issuer.QueryRowContext(ctx, "SHOW WARNINGS").Scan(&level, &code, &warning)
+	require.ErrorIs(t, err, sql.ErrNoRows, "unexpected KILL warning %d: %s", code, warning)
 }
 
 // [Test Scenario 1] A TiDB without PD, killed by Ctrl+C, and killed by KILL.
@@ -577,8 +624,7 @@ func doTestWithoutPD(t *testing.T, enable32Bits bool) {
 	s.testKillByCtrlC(t, port, 2)
 
 	// Test KILL statement
-	elapsed := s.killByKillStatement(t, db, db, 2)
-	require.Less(t, elapsed, 2*time.Second)
+	testKillQuery(t, db, db)
 }
 
 // [Test Scenario 2] One TiDB with PD, killed by Ctrl+C, and killed by KILL.
@@ -612,8 +658,7 @@ func doTestOneTiDB(t *testing.T, enable32Bits bool) {
 	s.testKillByCtrlC(t, port, sleepTime)
 
 	// Test KILL statement
-	elapsed := s.killByKillStatement(t, db, db, sleepTime)
-	require.Less(t, elapsed, sleepTime*time.Second)
+	testKillQuery(t, db, db)
 }
 
 // [Test Scenario 3] Multiple TiDB nodes, killed {local,remote} by {Ctrl-C,KILL}.
@@ -635,19 +680,30 @@ func TestMultipleTiDBRollingUpgrade(t *testing.T) {
 	newStatusPort, oldStatusPort := *tidbStatusPort+1, *tidbStatusPort+2
 	tidbNew, err := s.startTiDBWithPD(newPort, newStatusPort, *pdClientPath)
 	require.NoError(t, err)
-	defer s.stopService("new TiDB", tidbNew, true)
+	defer func() { require.NoError(t, s.stopService("new TiDB", tidbNew, true)) }()
 
-	t.Run("mixed versions", func(t *testing.T) {
-		tidbOld, err := s.startTiDBWithBinary(*legacyTiDBPath, oldPort, oldStatusPort, *pdClientPath)
+	if !t.Run("mixed versions", func(t *testing.T) {
+		legacyLog := filepath.Join(*tmpPath, "legacy-"+s.clusterID+".log")
+		// v8.5.6 logs recovered worker panics at WARN. Keep the INFO startup
+		// marker as a positive check even when -server_log_level is error.
+		tidbOld, err := s.startTiDBWithBinary(*legacyTiDBPath, oldPort, oldStatusPort, *pdClientPath, legacyLog, "info")
 		require.NoError(t, err)
-		defer s.stopService("legacy TiDB", tidbOld, true)
+		defer func() {
+			require.NoError(t, s.stopService("legacy TiDB", tidbOld, true))
+			// Older coprocessor workers recover a panic and return a SQL warning.
+			data, err := os.ReadFile(legacyLog)
+			require.NoError(t, err)
+			legacyOutput := string(data)
+			require.True(t, strings.Contains(legacyOutput, "server is running MySQL protocol"), "missing legacy TiDB startup log in %s", legacyLog)
+			require.False(t, strings.Contains(legacyOutput, "copIteratorWork meet panic"), "see %s", legacyLog)
+		}()
 		for _, tc := range []struct {
 			name                   string
 			issuerPort, targetPort int
 			warning                string
 		}{
 			{name: "new to old", issuerPort: newPort, targetPort: oldPort, warning: "unsupported request type"},
-			{name: "old to new", issuerPort: oldPort, targetPort: newPort, warning: "exec type TypeKill"},
+			{name: "old to new", issuerPort: oldPort, targetPort: newPort, warning: "legacy KILL is unsupported across versions. Run KILL on the target TiDB instance"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), timeoutConnectDB)
@@ -656,29 +712,30 @@ func TestMultipleTiDBRollingUpgrade(t *testing.T) {
 				defer issuer.Close()
 				target := s.mustConnectTiDB(t, tc.targetPort)
 				defer target.Close()
-				_, err := issuer.conn.ExecContext(ctx, fmt.Sprintf("KILL CONNECTION %d", target.connID))
-				require.NoError(t, err)
-				var level, warning string
-				var code int
-				require.NoError(t, issuer.conn.QueryRowContext(ctx, "SHOW WARNINGS").Scan(&level, &code, &warning))
-				require.Contains(t, warning, tc.warning)
-				require.NoError(t, target.conn.PingContext(ctx))
+				t.Run("QUERY", func(t *testing.T) {
+					checkKillQuery(ctx, t, target.db, target.conn, issuer.conn, tc.warning)
+				})
+				t.Run("CONNECTION", func(t *testing.T) {
+					checkRejectedKillConnection(ctx, t, target.conn, issuer.conn, target.connID, tc.warning)
+				})
 			})
 		}
-	})
+	}) {
+		return
+	}
 
 	// Rejoin the cluster with the new binary and verify remote KILL works again.
 	upgraded, err := s.startTiDBWithPD(oldPort, oldStatusPort, *pdClientPath)
 	require.NoError(t, err)
-	defer s.stopService("upgraded TiDB", upgraded, true)
+	defer func() { require.NoError(t, s.stopService("upgraded TiDB", upgraded, true)) }()
 	issuer, err := s.connectTiDB(newPort)
 	require.NoError(t, err)
 	defer issuer.Close()
 	target, err := s.connectTiDB(oldPort)
 	require.NoError(t, err)
 	defer target.Close()
-	const sleepTime = 2
-	require.Less(t, s.killByKillStatement(t, issuer, target, sleepTime), sleepTime*time.Second)
+	testKillQuery(t, target, issuer)
+	testKillQuery(t, issuer, target)
 }
 
 func doTestMultipleTiDB(t *testing.T, enable32Bits bool) {
@@ -710,7 +767,6 @@ func doTestMultipleTiDB(t *testing.T, enable32Bits bool) {
 	defer db2.Close()
 
 	const sleepTime = 2
-	var elapsed time.Duration
 
 	// kill local by CTRL-C
 	// mysql client "CTRL-C" truncate connection id to 32bits, and is ignored by TiDB.
@@ -718,12 +774,10 @@ func doTestMultipleTiDB(t *testing.T, enable32Bits bool) {
 	s.testKillByCtrlC(t, port1, sleepTime)
 
 	// kill local by KILL
-	elapsed = s.killByKillStatement(t, db1a, db1b, sleepTime)
-	require.Less(t, elapsed, sleepTime*time.Second)
+	testKillQuery(t, db1a, db1b)
 
 	// kill remotely
-	elapsed = s.killByKillStatement(t, db1a, db2, sleepTime)
-	require.Less(t, elapsed, sleepTime*time.Second)
+	testKillQuery(t, db1a, db2)
 
 	t.Run("non-TiDB client", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), timeoutConnectDB)
@@ -776,15 +830,21 @@ func doTestMultipleTiDB(t *testing.T, enable32Bits bool) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			issuer := connect(t, tc.issuer, port1)
-			if tc.activateRole {
-				_, err := issuer.ExecContext(ctx, "SET ROLE global_kill_role")
-				require.NoError(t, err)
-			}
 			target := connect(t, "global_kill_owner", port2)
 			var connectionID uint64
 			require.NoError(t, target.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&connectionID))
+			if tc.activateRole {
+				_, err := issuer.ExecContext(ctx, "SET ROLE NONE")
+				require.NoError(t, err)
+				checkKillQuery(ctx, t, db2, target, issuer, "CONNECTION_ADMIN")
+				checkRejectedKillConnection(ctx, t, target, issuer, connectionID, "CONNECTION_ADMIN")
+				_, err = issuer.ExecContext(ctx, "SET ROLE global_kill_role")
+				require.NoError(t, err)
+			}
+			checkKillQuery(ctx, t, db2, target, issuer, "")
 			_, err := issuer.ExecContext(ctx, fmt.Sprintf("KILL CONNECTION %d", connectionID))
 			require.NoError(t, err)
+			requireNoKillWarnings(ctx, t, issuer)
 			require.Error(t, target.PingContext(ctx))
 			require.NoError(t, ctx.Err())
 		})
@@ -894,11 +954,8 @@ func doTestLostConnection(t *testing.T, enable32Bits bool) {
 		}()
 
 		// [Test Scenario 7] Connections can be killed after PD lost connection for long time and then recovered.
-		elapsed := s.killByKillStatement(t, db1, db1, 2)
-		require.Less(t, elapsed, 2*time.Second)
-
-		elapsed = s.killByKillStatement(t, db1, db2, 2)
-		require.Less(t, elapsed, 2*time.Second)
+		testKillQuery(t, db1, db1)
+		testKillQuery(t, db1, db2)
 	}
 }
 

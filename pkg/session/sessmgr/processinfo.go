@@ -259,7 +259,8 @@ type NormalCloseKiller interface {
 }
 
 // RemoteKiller authorizes and interrupts the same authenticated session.
-// A nil account denotes an internal process.
+// The required callback runs without connection or process locks. A nil
+// account asks whether the caller can interrupt internal processes.
 type RemoteKiller interface {
 	KillRemote(connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error
 }
