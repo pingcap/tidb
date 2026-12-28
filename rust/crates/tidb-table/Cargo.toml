@@ -12,6 +12,8 @@ smallvec.workspace = true
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-metrics = { path = "../tidb-metrics" }
 tracing = "0.1"
+tidb-log = { path = "../tidb-log" }
+tidb-logutil = { path = "../tidb-logutil" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-exeerrors = { path = "../tidb-exeerrors" }

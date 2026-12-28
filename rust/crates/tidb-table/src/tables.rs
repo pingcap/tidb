@@ -3249,7 +3249,7 @@ impl TableCommon {
     /// generation dependencies, which is what the cluster loader reads from
     /// `IndexInfo.MVIndex` and the hidden column's `Dependences`; a local
     /// index and a loaded one then look the same to the planner.
-    pub fn record_mv_key_part_source(&mut self, index: &Index) {
+    fn record_mv_key_part_source(&mut self, index: &Index) {
         let Some(generated) = index
             .column_offsets
             .iter()
@@ -3460,13 +3460,6 @@ impl TableCommon {
     #[must_use]
     pub fn mv_key_part_source(&self, index_id: i64) -> Option<&str> {
         self.mv_key_part_sources.get(&index_id).map(String::as_str)
-    }
-
-    /// Records the source column of a multi-valued index's ARRAY key part.
-    /// Loaders and DDL call this once per multi-valued index they admit;
-    /// recording nothing leaves the index unplannable, never misplannable.
-    pub fn set_mv_key_part_source(&mut self, index_id: i64, source: String) {
-        self.mv_key_part_sources.insert(index_id, source);
     }
 
     /// The indexes the planner may use: the visible ones.

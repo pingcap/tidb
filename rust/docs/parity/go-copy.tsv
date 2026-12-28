@@ -31,7 +31,6 @@ code	tidb-executor::build_mem_index_lookup_reader tidb-executor::build_mem_index
 code	tidb-executor::fetch_node tidb-infoschema-perfschema::data_for_remote_profile	67
 code	tidb-executor::query_range tidb-tidbmanager::free	45
 code	tidb-executor::run_create_table_on_with tidb-infoschema-perfschema::run_create_system_table_in	56
-code	tidb-executor::update_generated_offsets tidb-table::table_from_meta_impl	49
 code	tidb-expr::handle_truncate tidb-exprctx::handle_truncate_error	41
 code	tidb-expr::handle_wrong_value_for_type tidb-exprctx::handle_truncate_error	41
 code	tidb-gcworker::delete_ranges tidb-gcworker::redo_delete_ranges	183
@@ -149,7 +148,6 @@ idle	tidb-executor-join::reset_hash_table_context_for_restore	9
 idle	tidb-executor-join::reset_probe_status	5
 idle	tidb-executor-join::set_next_row_address	5
 idle	tidb-executor-sortexec::greater_row	4
-idle	tidb-executor-sortexec::spill_to_disk	9
 idle	tidb-executor::get_mem_rows_iter	15
 idle	tidb-executor::table_kv_ranges	24
 idle	tidb-expr::columns_by_indices	6
@@ -605,7 +603,6 @@ near	tidb-br::append tidb-br::flush_checksum_item	77
 near	tidb-br::new_backoff_retry_all_error_strategy tidb-br::new_backoff_retry_all_except_strategy	39
 near	tidb-br::normalize_rule tidb-br::parse_rule	59
 near	tidb-br::parse_import_threads_from_config tidb-br::parse_log_backup_enable_from_config	71
-near	tidb-chunk::begin_close tidb-chunk::begin_reset	139
 near	tidb-chunk::memory_usage tidb-chunk::used_memory_usage	54
 near	tidb-codec::append tidb-codec::append_parts	111
 near	tidb-config::store_global_config tidb-config::update_global	63
@@ -1291,6 +1288,7 @@ words	tidb-copr::backoff_tiflash_rpc@batch_cop_tasks.rs tidb-copr::backoff_tifla
 words	tidb-copr::coprocessor_response_process_time_nanos tikv-client-rs::kv_cpu	8
 words	tidb-copr::decode_region tikv-client-rs::decode_region	8
 words	tidb-copr::is_empty tidb-copr::range_issues_field	6
+words	tidb-cteutil::new tidb-executor-join::track_build_side	10	Go writes it twice: setupCTEStorageTracker and BuildHashTableForList
 words	tidb-datatype::convert_to_decimal_target tidb-datatype::to_decimal_with_context	33
 words	tidb-datatype::converted_result tidb-datatype::numeric_outcome	6
 words	tidb-datatype::decimal_conversion_error tidb-expr::constant_decimal_error	9
