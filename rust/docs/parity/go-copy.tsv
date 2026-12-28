@@ -1425,6 +1425,7 @@ words	tidb-pd-client::origin tikv-client-rs::pick_service_url	8
 words	tidb-plancodec::print_dynamic_partition_object tidb-planner-core-access::fmt	7
 words	tidb-planner-cardinality::detach_index_range tidb-planner::detach_index_range	10
 words	tidb-planner-core-base::hash_possible_properties tidb-planner-util::hash_column	7
+words	tidb-planner-core-operator-logicalop::add_condition_facts tidb-planner-core-operator-logicalop::extract_fd_for_semi_join	7	Go's ExtractFDForSemiJoin takes no equivalences and other conditions
 words	tidb-planner-core-operator-logicalop::hash64 tidb-planner-util::hash64	7
 words	tidb-planner-core-operator-logicalop::hash_column tidb-planner-util::hash_column	4
 words	tidb-planner-core-operator-logicalop::prune_columns_local tidb-planner-core-operator-logicalop::rebuild_schema_after_pruning	5

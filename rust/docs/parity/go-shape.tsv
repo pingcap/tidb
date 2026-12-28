@@ -44,7 +44,6 @@ long	tidb-partialjson::tokenize_bytes	174
 long	tidb-planner-core-operator-logicalop::ascend	312
 long	tidb-planner-core-operator-logicalop::descend	277
 long	tidb-planner-core-operator-logicalop::descend_with_schema	195
-long	tidb-planner-core-operator-logicalop::extract_fd_with_context	426
 long	tidb-planner-core-operator-logicalop::hash64	164
 long	tidb-planner-core-operator-logicalop::predicate_push_down_local	233
 long	tidb-planner-core-operator-physicalop::build_final_mode_aggregation_of	214
