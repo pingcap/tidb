@@ -105,7 +105,7 @@ func (u *bindingCacheUpdater) LoadFromStorageToCache(fullLoad, fromRemote bool) 
 		timeCondition = fmt.Sprintf("USE INDEX (time_index) WHERE update_time>'%s'", updateTimeBoundary.String())
 	}
 	condition := fmt.Sprintf(`%s ORDER BY update_time, create_time`, timeCondition)
-	bindings, err := readBindingsFromStorage(u.sPool, condition)
+	bindings, err := readBindingsFromStorage(u.sPool, nil, condition)
 	if err != nil {
 		return err
 	}

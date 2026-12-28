@@ -415,6 +415,8 @@ func newPlanCacheKeyWithMatchedBinding(
 
 	// the user might switch the prune mode dynamically
 	pruneMode := sctx.GetSessionVars().PartitionPruneMode.Load()
+	insertStmt, isInsert := stmt.PreparedAst.Stmt.(*ast.InsertStmt)
+	hasOnDuplicate := isInsert && len(insertStmt.OnDuplicate) > 0
 
 	// precalculate the length of the hash buffer, note each time add an element to the buffer, need
 	// to update hashLen accordingly
@@ -428,8 +430,13 @@ func newPlanCacheKeyWithMatchedBinding(
 	}
 	// latestSchemaVersion + sqlMode + enableNoBackslashEscapesInLike + timeZoneOffset + isolationReadEngines + selectLimit
 	hashLen += 8 + 8 + 1 + 8 + 4 /*len(kv.TiDB.Name())*/ + 4 /*len(kv.TiKV.Name())*/ + 7 /*len(kv.TiFlash.Name())*/ + 8
-	// binding + connCharset + connCollation + inRestrictedSQL + readOnly + superReadOnly + exprPushdownBlacklistReloadTimeStamp + hasSubquery + foreignKeyChecks + enableAlternativeLogicalPlans + maxKeysRead
+	// binding + connCharset + connCollation + inRestrictedSQL + readOnly + superReadOnly +
+	// exprPushdownBlacklistReloadTimeStamp + hasSubquery + foreignKeyChecks + enableAlternativeLogicalPlans +
+	// maxKeysRead
 	hashLen += len(binding) + len(connCharset) + len(connCollation) + 3 + 8 + 4
+	if hasOnDuplicate {
+		hashLen++ // enableOnDuplicateExpressionReuse
+	}
 	if len(stmt.limits) > 0 {
 		// '|' + each limit count/offset takes 8 bytes + '|'
 		hashLen += 2 + len(stmt.limits)*2*8
@@ -502,6 +509,11 @@ func newPlanCacheKeyWithMatchedBinding(
 
 	// tidb_max_keys_read disables index lookup push-down when the plan is built.
 	hash = append(hash, bool2Byte(vars.MaxKeysRead > 0))
+
+	if hasOnDuplicate {
+		// This variable affects INSERT ... ON DUPLICATE KEY UPDATE expression sharing
+		hash = append(hash, bool2Byte(vars.EnableOnDuplicateExprReuse))
+	}
 
 	// "limit ?" can affect the cached plan: "limit 1" and "limit 10000" should use different plans.
 	if len(stmt.limits) > 0 {
@@ -591,6 +603,7 @@ type PlanCacheValue struct {
 	SQLText          string
 	StmtType         string             // select, update, insert, delete, etc.
 	ParseUser        string             // the user who parses/compiles this plan.
+	ParseHost        string             // the host of the user who parses/compiles this plan.
 	Binding          string             // the binding of this plan.
 	OptimizerEnvHash string             // other environment information that might affect the plan like "time_zone", "sql_mode".
 	ParseValues      string             // the actual values used when parsing/compiling this plan.
@@ -681,7 +694,7 @@ func (v *PlanCacheValue) MemoryUsage() (sum int64) {
 		sum += name.MemoryUsage()
 	}
 	sum += int64(len(v.SQLDigest)) + int64(len(v.SQLText)) + int64(len(v.StmtType)) + int64(len(v.BinaryPlan)) +
-		int64(len(v.ParseUser)) + int64(len(v.Binding)) + int64(len(v.OptimizerEnvHash)) + int64(len(v.ParseValues))
+		int64(len(v.ParseUser)) + int64(len(v.ParseHost)) + int64(len(v.Binding)) + int64(len(v.OptimizerEnvHash)) + int64(len(v.ParseValues))
 
 	// Runtime Info Size
 	sum += size.SizeOfFloat64 * 7
@@ -716,9 +729,10 @@ func NewPlanCacheValue(
 	for i, tp := range paramTypes {
 		userParamTypes[i] = tp.Clone()
 	}
-	var userName string
+	var userName, hostName string
 	if sctx.GetSessionVars().User != nil { // might be nil if in test
 		userName = sctx.GetSessionVars().User.AuthUsername
+		hostName = sctx.GetSessionVars().User.AuthHostname
 	}
 
 	flat := FlattenPhysicalPlan(plan, false)
@@ -741,6 +755,7 @@ func NewPlanCacheValue(
 		SQLText:          stmt.StmtText,
 		StmtType:         stmt.PreparedAst.StmtType,
 		ParseUser:        userName,
+		ParseHost:        hostName,
 		Binding:          binding,
 		OptimizerEnvHash: optEnvHash,
 		ParseValues:      types.DatumsToStrNoErr(sctx.GetSessionVars().PlanCacheParams.AllParamValues()),

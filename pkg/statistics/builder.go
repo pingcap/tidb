@@ -23,7 +23,6 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/collate"
@@ -362,7 +361,7 @@ func BuildColumn(ctx sessionctx.Context, numBuckets, id int64, collector *Sample
 // BuildHistAndTopN build a histogram and TopN for a column or an index from samples.
 func BuildHistAndTopN(
 	ctx sessionctx.Context,
-	numBuckets, numTopN int,
+	opts HistogramOptions,
 	id int64,
 	collector *SampleCollector,
 	tp *types.FieldType,
@@ -412,13 +411,13 @@ func BuildHistAndTopN(
 	if err != nil {
 		return nil, nil, err
 	}
+	numBuckets, numTopN := int(opts.NumBuckets), int(opts.NumTopN)
 	hg := NewHistogram(id, ndv, nullCount, 0, tp, numBuckets, collector.TotalSize)
 
 	sampleNum := int64(len(samples))
 	// As we use samples to build the histogram, the bucket number and repeat should multiply a factor.
 	sampleFactor := float64(count) / float64(sampleNum)
-	// If a numTopN value other than the active analyze default is passed in, we assume it's a value that the user wants us to honor.
-	allowPruning := isAnalyzeDefaultValue(numTopN, vardef.AnalyzeDefaultNumTopN.Load())
+	allowPruning := opts.AllowTopNPruning
 
 	// Step1: collect topn from samples using bounded min-heap and track their index ranges
 	boundedMinHeap := generic.NewBoundedMinHeap(numTopN, func(a, b TopNWithRange) int {
@@ -528,7 +527,7 @@ func BuildHistAndTopN(
 	if samplesExcludingTopN > 0 {
 		remainingNDV := ndv - lenTopN
 		// if we pruned the topN, it means that there are no remaining skewed values in the samples
-		if lenTopN < int64(numTopN) && isAnalyzeDefaultValue(numBuckets, vardef.AnalyzeDefaultNumBuckets.Load()) {
+		if lenTopN < int64(numTopN) && opts.AllowBucketReduction {
 			// set the number of buckets to be the number of remaining distinct values divided by bucketNDVDivisor
 			// but no less than 1 and no more than the original number of buckets
 			numBuckets = int(min(max(1, remainingNDV/bucketNDVDivisor), int64(numBuckets)))
@@ -545,10 +544,6 @@ func BuildHistAndTopN(
 	}
 
 	return hg, topn, nil
-}
-
-func isAnalyzeDefaultValue(value int, defaultValue uint64) bool {
-	return value >= 0 && uint64(value) == defaultValue
 }
 
 // pruneTopNItem tries to prune the least common values in the top-n list if it is not significantly more common than the values not in the list.

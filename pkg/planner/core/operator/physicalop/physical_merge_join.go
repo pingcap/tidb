@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/costusage"
 	"github.com/pingcap/tidb/pkg/planner/util/utilfuncp"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
 	h "github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intset"
@@ -249,7 +250,12 @@ func getEnforcedMergeJoin(p *logicalop.LogicalJoin, prop *property.PhysicalPrope
 
 // ShouldSkipHashJoin is to judge whether to skip hash join
 func ShouldSkipHashJoin(p *logicalop.LogicalJoin) bool {
-	return (p.PreferJoinType&h.PreferNoHashJoin) > 0 || (p.SCtx().GetSessionVars().DisableHashJoin)
+	if (p.PreferJoinType & h.PreferNoHashJoin) > 0 {
+		// The hint decides: the variable has no effect on this join.
+		return true
+	}
+	p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableHashJoin)
+	return p.SCtx().GetSessionVars().DisableHashJoin
 }
 
 // BuildMergeJoinPlan builds a PhysicalMergeJoin from the given fields. Currently, it is only used for test purpose.

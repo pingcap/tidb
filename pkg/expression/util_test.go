@@ -197,11 +197,14 @@ func TestSubstituteSource(t *testing.T) {
 		return NewFunction(ctx, ast.GT, tp, args...)
 	})
 	clone := sourced.Clone().(*ScalarFunction)
+	cloneWithArgs := sourced.CloneWithArgs(sourced.GetArgs()).(*ScalarFunction)
 	requireSame(plain, sourced)
 	requireSame(plain, clone)
+	requireSame(plain, cloneWithArgs)
 	require.Equal(t, ast.LT, substitute(plain, true))
 	require.Equal(t, ast.GT, substitute(sourced, true))
 	require.Equal(t, ast.GT, substitute(clone, true))
+	require.Equal(t, ast.GT, substitute(cloneWithArgs, true))
 	// Only ColumnSubstituteAllFromSource uses the source.
 	require.Equal(t, ast.LT, substitute(sourced, false))
 
@@ -259,6 +262,7 @@ func TestSubstituteSource(t *testing.T) {
 	requireSame(plain, sourced)
 	require.Equal(t, ast.LT, substitute(sourced, true))
 	require.Equal(t, ast.LT, substitute(sourced.Clone().(*ScalarFunction), true))
+	require.Equal(t, ast.LT, substitute(cloneWithArgs, true))
 	clone.transformSubstituteSource(func(e Expression) Expression { return e })
 	require.Equal(t, ast.LT, substitute(clone, true))
 }

@@ -3381,6 +3381,17 @@ func TestRepairIngestIndexOutputAddIndexSQL(t *testing.T) {
 	data, err := sqlStorage.ReadFile(ctx, "add-index.sql")
 	require.NoError(t, err)
 	sqlText := string(data)
+	require.NotContains(t, sqlText, "/*br:repair-index*/")
+	drops := 0
+	for _, row := range tk.MustQuery("SELECT job_meta FROM mysql.tidb_ddl_history").Rows() {
+		var job model.Job
+		require.NoError(t, job.Decode([]byte(row[0].(string))))
+		if job.TableName == "repair_index_export_t" && job.Type == model.ActionDropIndex {
+			require.NotContains(t, job.Query, "/*br:repair-index*/")
+			drops++
+		}
+	}
+	require.Equal(t, 2, drops)
 	require.Contains(t, sqlText, "ALTER TABLE `test`.`repair_index_export_t` ADD INDEX `i1`(`id`) USING BTREE VISIBLE LOCAL;")
 	require.Contains(t, sqlText, "ALTER TABLE `test`.`repair_index_export_t` ADD UNIQUE KEY `i2`(`a`) USING BTREE VISIBLE LOCAL;")
 }
@@ -3646,6 +3657,23 @@ func TestRepairIngestIndexWithForeignKey(t *testing.T) {
 		require.Equal(t, childTableInfo.ForeignKeys[0].Name, newChildTableInfo.ForeignKeys[0].Name)
 		require.NotEqual(t, childTableInfo.ForeignKeys[0].ID, newChildTableInfo.ForeignKeys[0].ID)
 	}
+
+	// TiCDC reads the original query from the finished job, including after
+	// a checkpoint retry. Check the marker at that boundary.
+	seen := make(map[model.ActionType]bool)
+	for _, row := range tk.MustQuery("SELECT job_meta FROM mysql.tidb_ddl_history").Rows() {
+		var job model.Job
+		require.NoError(t, job.Decode([]byte(row[0].(string))))
+		if job.SchemaName != "test" || (job.TableName != "child" && job.TableName != "parent") {
+			continue
+		}
+		switch job.Type {
+		case model.ActionDropIndex, model.ActionAddIndex, model.ActionDropForeignKey, model.ActionAddForeignKey:
+			require.True(t, strings.HasPrefix(job.Query, "/*br:repair-index*/ ALTER TABLE "), job.Query)
+			seen[job.Type] = true
+		}
+	}
+	require.Len(t, seen, 4)
 }
 
 type mockBatchProcessor struct {

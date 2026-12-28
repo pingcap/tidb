@@ -362,6 +362,8 @@ func TestPreparedPlanCachePlanSelectionRegressions(t *testing.T) {
 	runPreparedPlanCacheLeftJoinRangeScan(t, tk)
 	runPreparedPlanCacheInlJoinRangeScan(t, tk)
 	runPreparedPlanCachePointGetSafety(t, tk)
+
+	t.Run("OnDuplicateUpdateExpressionReuseKey", testPlanCacheKeyIncludesOnDuplicateUpdateExpressionReuse)
 }
 
 func TestPreparedPlanCacheWarningRegressions(t *testing.T) {
@@ -2667,5 +2669,51 @@ func testNonPreparedCoalesceNested(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func testPlanCacheKeyIncludesOnDuplicateUpdateExpressionReuse(t *testing.T) {
+	ctx := coretestsdk.MockContext()
+	sql := `insert into t values (?, ?, ?) on duplicate key update
+		c2 = if(values(c2) > c2 and values(c3) > 0, values(c2), c2),
+		c3 = if(values(c2) > c2 and values(c3) > 0, values(c3), c3)`
+	stmtNode, err := parser.New().ParseOneStmt(sql, "", "")
+	require.NoError(t, err)
+	stmt := &plannercore.PlanCacheStmt{
+		PreparedAst:   &ast.Prepared{Stmt: stmtNode},
+		StmtDB:        "test",
+		StmtText:      sql,
+		SchemaVersion: 1,
+		RelateVersion: map[int64]uint64{},
+		StmtCacheable: true,
+	}
+
+	buildKey := func(enableOnDuplicateExpressionReuse bool) string {
+		ctx.GetSessionVars().EnableOnDuplicateExprReuse = enableOnDuplicateExpressionReuse
+		key, _, cacheable, reason, err := plannercore.NewPlanCacheKey(ctx, stmt)
+		require.NoError(t, err)
+		require.True(t, cacheable)
+		require.Empty(t, reason)
+		return key
+	}
+
+	keyWithReuse := buildKey(true)
+	keyWithoutReuse := buildKey(false)
+	require.NotEqual(t, keyWithReuse, keyWithoutReuse)
+	require.Equal(t, keyWithReuse, buildKey(true))
+
+	for _, sql := range []string{
+		"select * from t where c1 = ?",
+		"update t set c2 = ? where c1 = ?",
+		"delete from t where c1 = ?",
+		"insert into t values (?, ?, ?)",
+		"insert into t select * from s where c1 = ?",
+		"replace into t values (?, ?, ?)",
+	} {
+		stmtNode, err := parser.New().ParseOneStmt(sql, "", "")
+		require.NoError(t, err)
+		stmt.PreparedAst.Stmt = stmtNode
+		stmt.StmtText = sql
+		require.Equal(t, buildKey(true), buildKey(false), sql)
 	}
 }

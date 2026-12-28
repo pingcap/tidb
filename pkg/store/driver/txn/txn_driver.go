@@ -300,6 +300,13 @@ func (txn *tikvTxn) SetOption(opt int, val any) {
 		txn.KVTxn.GetSnapshot().SetReplicaReadAdjuster(val.(txnkv.ReplicaReadAdjuster))
 	case kv.TxnSource:
 		txn.KVTxn.SetTxnSource(val.(uint64))
+	case kv.WriteResourceContext:
+		options := val.(kv.WriteResourceOptions)
+		txn.KVTxn.SetResourceControlContextProvider(options.Provider)
+		txn.KVTxn.GetSnapshot().SetScanContext(options.ScanContext)
+	case kv.WriteCommitAdmission:
+		policy := val.(kv.WriteRunawayPolicy)
+		txn.KVTxn.SetCommitAdmission(policy.NeedsCommitEstimate(), policy.BeforeCommit)
 	case kv.ResourceGroupName:
 		txn.KVTxn.SetResourceGroupName(val.(string))
 	case kv.LoadBasedReplicaReadThreshold:

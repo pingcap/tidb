@@ -891,6 +891,7 @@ var MySQLErrName = map[uint16]*mysql.ErrMessage{
 	ErrInvalidNumberOfArgs:                                   mysql.Message("Too many arguments for function %s; maximum allowed is %d", nil),
 	ErrFieldInGroupingNotGroupBy:                             mysql.Message("Argument %s of GROUPING function is not in GROUP BY", nil),
 	ErrRoleNotGranted:                                        mysql.Message("%s is not granted to %s", nil),
+	ErrSRSNotFound:                                           mysql.Message("There's no spatial reference system with SRID %d.", nil),
 	ErrMaxExecTimeExceeded:                                   mysql.Message("Query execution was interrupted, maximum statement execution time exceeded", nil),
 	ErrLockAcquireFailAndNoWaitSet:                           mysql.Message("Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.", nil),
 	ErrNotHintUpdatable:                                      mysql.Message("Variable '%s' might not be affected by SET_VAR hint.", nil),
@@ -1221,4 +1222,11 @@ var MySQLErrName = map[uint16]*mysql.ErrMessage{
 	ErrUserPrefixMismatch:                 mysql.Message("User name prefix does not match the assigned keyspace.", nil),
 	ErrMVAdvisoryLockConflict:             mysql.Message("materialized view advisory lock conflict: %s", nil),
 	ErrMVRefreshLogBaselineChanged:        mysql.Message("refresh materialized view %s.%s fast: input log baseline has changed; run COMPLETE refresh to rebuild it", nil),
+
+	ErrAffinityTableGroupExists:       mysql.Message("Affinity table group '%-.192s' already exists", nil),
+	ErrAffinityTableGroupNotExists:    mysql.Message("Unknown affinity table group '%-.192s'", nil),
+	ErrAffinityTableGroupUnavailable:  mysql.Message("Affinity table groups are unavailable: %s", nil),
+	ErrInvalidAffinityTableGroup:      mysql.Message("Invalid affinity table group: %s", nil),
+	ErrAffinityTableGroupIDBudget:     mysql.Message("Cannot reserve %d physical IDs for the affinity table group: the current global ID is %d, and it cannot exceed %s = %d after the reservation", nil),
+	ErrAffinityTableGroupInconsistent: mysql.Message("Affinity table group conflicts with PD: %s", nil),
 }

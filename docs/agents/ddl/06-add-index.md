@@ -41,8 +41,8 @@ Add index is a “normal” DDL action in terms of SQL surface, but the job args
 
 Owner scheduling + worker:
 
-- Reorg worker pool: `pkg/ddl/job_scheduler.go` (routes `mysql.tidb_ddl_job.reorg=1` jobs to `reorgWorkerPool`)
-- Worker type: `pkg/ddl/job_worker.go` (`addIdxWorker`)
+- `pkg/ddl/job_scheduler.go` dispatches reorg jobs to `reorgWorkerPool` (`addIdxWorker`). Next-gen routes standalone add-index and add-primary-key jobs to `bgJobWorkerPool` (`backgroundWorker`).
+- For Classic scheduling limits and precautions, see [Raising concurrency for a Classic DXF index build](#raising-concurrency-for-a-classic-dxf-index-build).
 - Add-index handler: `pkg/ddl/index.go:onCreateIndex`
 
 The `reorg` routing flag is decided at submission time:
@@ -71,7 +71,7 @@ At each boundary, the worker updates table metadata and schema version so all no
    - State machine: `job.ReorgMeta.AnalyzeState` (see `pkg/ddl/index.go:onCreateIndex`)
    - Execution: `pkg/ddl/index.go:startAnalyzeAndWait`
 
-Only after analyze is **done/skipped/timeout/failed** does the worker finalize the index to `StatePublic` and finish the job.
+Only after analyze is **done/skipped/timeout/failed** does the worker finalize the index to `StatePublic` and finish the job. The worker waits for the analyze with no time limit; `timeout` occurs only in jobs from earlier versions. If the job finishes first, for example after a cancel, the worker stops the analyze (`pkg/ddl/ddl.go:removeJobCtx`). The analyze scans with the `tidb_distsql_scan_concurrency` of the session that submitted the DDL, which the job records, not with `tidb_sysproc_scan_concurrency`. Jobs from earlier versions do not record it and use the default, 15.
 
 ## Reorg meta: what controls backfill mode
 
@@ -83,6 +83,93 @@ Before the job is submitted, add index initializes `job.ReorgMeta` from global/s
   - `tidb_enable_dist_task` (`vardef.EnableDistTask`) — **requires** fast reorg; otherwise the job rejects (`ErrUnsupportedDistTask`)
 
 `job.ReorgMeta` also carries persisted reorg parameters (concurrency, batch size, max write speed) and (for dist-task) target scope / max node count.
+
+## Raising concurrency for a Classic DXF index build
+
+**Only raise these limits during an offline maintenance window with application traffic stopped.** Keep application traffic off until you restore both limits and the batch has drained. TiDB does not check for application traffic before applying either setting.
+
+TiDB applies `tidb_ddl_reorg_task_concurrency_limit` (0–128) to **all** reorg jobs, including local index builds and materialized view creation. `tidb_dxf_task_concurrency_limit` (0–1000) applies independently to all DXF tasks, including imports. Each scheduler uses the larger of its normal limit and the configured value. Both default to 0.
+
+Account for load on the DDL owner before choosing a batch size.
+
+- Avoid overlapping the batch with local reorg jobs. Local ingest readers and writers share the DDL owner's pool of up to 1024 sessions. Too many concurrent local builds can exhaust the pool and stall DDL. The DXF task limit cannot protect that pool.
+- For **unique indexes with DXF local sorting**, the DDL owner checks for duplicates on TiKV after distributed backfill. Each job can check up to twice its `tidb_ddl_reorg_worker_cnt` Regions concurrently, outside DXF slot accounting. Start with a smaller batch of unique indexes and monitor the owner and TiKV during this phase. Non-unique indexes and DXF global sorting skip this owner-side check.
+- With `tidb_stats_update_during_ddl = ON` and `tidb_analyze_version = 2`, the owner can run `ANALYZE` after backfill on non-partitioned tables, even for non-unique indexes. These scans run outside DXF slot accounting. Each job uses the submitting session's `tidb_distsql_scan_concurrency` (default 15). If statistics can wait, keep `tidb_stats_update_during_ddl` at its default of `OFF` for the batch. Otherwise, allow for overlapping scans when sizing the batch.
+
+1. Record the persisted values of both flags and both limits from `mysql.global_variables` for use in step 5. A TiDB instance can still report an older value through `@@GLOBAL` while a change is propagating. If a variable has no row, record `DEFAULT` for it.
+
+   Check both the DDL and DXF queues. `ADMIN SHOW DDL JOBS` does not list independent DXF tasks such as `IMPORT INTO`. Raising the DXF limit can start queued imports even when application traffic has stopped.
+
+   ```sql
+   SELECT variable_name, variable_value
+   FROM mysql.global_variables
+   WHERE variable_name IN (
+       'tidb_ddl_enable_fast_reorg', 'tidb_enable_dist_task',
+       'tidb_ddl_reorg_task_concurrency_limit', 'tidb_dxf_task_concurrency_limit'
+   );
+   ADMIN SHOW DDL JOBS;
+   SELECT type, state, COUNT(*) FROM mysql.tidb_global_task GROUP BY type, state;
+   ```
+
+2. Enable fast reorg and DXF before submitting new index builds. Changing these flags does not convert existing jobs.
+
+   ```sql
+   SET GLOBAL tidb_ddl_enable_fast_reorg = ON;
+   SET GLOBAL tidb_enable_dist_task = ON;
+   ```
+
+3. Global changes propagate asynchronously. Run the following query in **each submitting connection**, including after reconnecting. Record the session settings and wait until both global flags read `1` on every connection before raising the limits or submitting jobs.
+
+   ```sql
+   SELECT @@GLOBAL.tidb_ddl_enable_fast_reorg, @@GLOBAL.tidb_enable_dist_task,
+          @@SESSION.tidb_ddl_reorg_worker_cnt, @@SESSION.tidb_max_dist_task_nodes,
+          @@SESSION.tidb_stats_update_during_ddl, @@SESSION.tidb_analyze_version,
+          @@SESSION.tidb_distsql_scan_concurrency;
+   ```
+
+   For example, on 16 eligible TiDB nodes with 64 CPU cores each, apply these settings in each submitting session. By default, a DXF task can use multiple nodes and consume slots on each. Optionally limit each task to one node to favor more independent builds at once. This can increase the time for an individual build.
+
+   ```sql
+   SET SESSION tidb_ddl_reorg_worker_cnt = 16;
+   SET SESSION tidb_max_dist_task_nodes = 1;
+   ```
+
+4. Run a representative build at normal concurrency first. Once the backfill mode is selected, check `COMMENTS` in `ADMIN SHOW DDL JOBS` for both `ingest` and `DXF`. An `ingest` label alone means local ingest. The `cloud` label is optional.
+
+   For **DXF local sorting** (`ingest, DXF` without `cloud`), monitor free space on each eligible TiDB node's ingest volume before and during the batch. When the read-index step starts, free space must exceed 10% of the volume's capacity plus 2 GiB per runtime slot. TiDB caps the extra allowance at `tidb_ddl_disk_quota`. Four 16-slot tasks can all pass with just over 32 GiB above the 10% threshold because the check reserves no space. If earlier tasks consume that headroom, a later index build can fail without retrying.
+
+   Recheck both queues from step 1. Let local or unidentified reorg jobs and competing DXF tasks finish before raising the limits. For a batch of DXF index builds only, **raise both limits to the same value**, increasing them gradually as resources permit. Raise the DXF limit first, then the DDL limit.
+
+   When fewer schedulers are active than the effective DXF limit, each round scans the front of the queue. The scan covers up to twice the effective limit and includes other DXF workloads. For example, with 64 unfinished tasks and a DXF limit of 24, DXF checks the first 48. If all slots are busy, pause or cancel requests for tasks farther back can wait until earlier tasks finish.
+
+   With one node per task and 16 slots per task, the example targets 64 concurrent builds across the cluster, or four per node on average. Available slots and job conflicts determine actual placement and concurrency.
+
+   ```sql
+   SET GLOBAL tidb_dxf_task_concurrency_limit = 64;
+   SET GLOBAL tidb_ddl_reorg_task_concurrency_limit = 64;
+   ```
+
+5. If local jobs appear, resource pressure rises, or the batch ends, stop submitting jobs and restore the DDL and DXF limits recorded in step 1. The following example assumes both limits were `0`.
+
+   ```sql
+   SET GLOBAL tidb_ddl_reorg_task_concurrency_limit = 0;
+   SET GLOBAL tidb_dxf_task_concurrency_limit = 0;
+   ```
+
+   Lowering the limits does not cancel running jobs. The DDL owner keeps the expanded worker pool and any sessions held by its workers until it gives up ownership or shuts down.
+
+   Wait for the full batch, including any duplicate checks and `ANALYZE` operations, to finish. Use `SET GLOBAL` to restore any flags changed in step 2 to the values recorded in step 1, restoring `tidb_enable_dist_task` before `tidb_ddl_enable_fast_reorg`. Restore the session settings recorded in step 3 on each reused connection.
+
+   Rerun the `mysql.global_variables` query from step 1 and confirm that both flags and both limits match the recorded values. For any variable recorded as `DEFAULT`, expect `ON` for a flag or `0` for a limit.
+
+   Before resuming application traffic, allow at least 30 seconds after the last `SET GLOBAL` for the changes to propagate. TiDB refreshes its system variable cache on etcd notifications and uses a 30-second fallback timer. Propagation can take longer if a refresh is delayed or fails.
+
+   **Optional per-instance check.** If you need to confirm propagation before resuming traffic, run the following query directly on each TiDB instance. Check that all four values match the restored settings. The query returns `1` for `ON` and `0` for `OFF`.
+
+   ```sql
+   SELECT @@GLOBAL.tidb_ddl_enable_fast_reorg, @@GLOBAL.tidb_enable_dist_task,
+          @@GLOBAL.tidb_ddl_reorg_task_concurrency_limit, @@GLOBAL.tidb_dxf_task_concurrency_limit;
+   ```
 
 ## Choosing a backfill process (txn vs txn-merge vs ingest)
 

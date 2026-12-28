@@ -76,6 +76,10 @@ func (rc *SnapClient) SetDomain(dom *domain.Domain) {
 	rc.dom = dom
 }
 
+func (rc *SnapClient) SetRestorer(restorer restore.SstRestorer) {
+	rc.restorer = restorer
+}
+
 func (rc *SnapClient) SetDatabases(dbs map[string]*metautil.Database) {
 	rc.databases = dbs
 }

@@ -315,7 +315,6 @@ type StatementContext struct {
 	contextutil.RangeFallbackHandler
 
 	IgnoreExplainIDSuffix bool
-	MultiSchemaInfo       *model.MultiSchemaInfo
 	// If the select statement was like 'select * from t as of timestamp ...' or in a stale read transaction
 	// or is affected by the tidb_read_staleness session variable, then the statement will be makred as isStaleness
 	// in stmtCtx
@@ -503,6 +502,8 @@ type StatementContext struct {
 	UseDynamicPruneMode bool
 	// ColRefFromPlan mark the column ref used by assignment in update statement.
 	ColRefFromUpdatePlan intset.FastIntSet
+	// SkipAlternativeLogicalPlans prevents re-evaluating unsafe expressions during plan rebuilds.
+	SkipAlternativeLogicalPlans bool
 	// AlternativeLogicalPlanDecorrelatedApply indicates whether the current logical
 	// optimization round decorrelated at least one Apply into Join.
 	AlternativeLogicalPlanDecorrelatedApply bool
@@ -513,9 +514,8 @@ type StatementContext struct {
 	// logical build round produced an order-aware join reorder candidate that is
 	// worth exploring in a dedicated alternative round.
 	AlternativeLogicalPlanOrderAwareJoinReorder bool
-	// AlternativeLogicalPlanPreferCorrelate indicates whether the current logical
-	// build round encountered a non-correlated IN subquery eligible for the
-	// correlate-to-Apply alternative.
+	// AlternativeLogicalPlanPreferCorrelate indicates whether an IN or NOT IN
+	// subquery can benefit from the correlate round.
 	AlternativeLogicalPlanPreferCorrelate bool
 	// AlternativeLogicalPlanSemiJoinRewrite indicates whether the current logical
 	// build found a semi join that can try an additional SEMI_JOIN_REWRITE round.
@@ -779,6 +779,7 @@ const (
 // ResetAlternativeLogicalPlanSignals clears the statement-local signals used by the
 // alternative logical plan feature.
 func (sc *StatementContext) ResetAlternativeLogicalPlanSignals() {
+	sc.SkipAlternativeLogicalPlans = false
 	sc.AlternativeLogicalPlanDecorrelatedApply = false
 	sc.AlternativeLogicalPlanSameOrderIndexJoin = false
 	sc.AlternativeLogicalPlanOrderAwareJoinReorder = false
@@ -811,9 +812,7 @@ func (sc *StatementContext) MarkAlternativeLogicalPlanOrderAwareJoinReorder() {
 	sc.AlternativeLogicalPlanOrderAwareJoinReorder = true
 }
 
-// MarkAlternativeLogicalPlanPreferCorrelate records that the current logical
-// build round encountered a non-correlated IN subquery that is eligible for
-// the correlate-to-Apply alternative.
+// MarkAlternativeLogicalPlanPreferCorrelate requests the correlate round for this statement.
 func (sc *StatementContext) MarkAlternativeLogicalPlanPreferCorrelate() {
 	sc.AlternativeLogicalPlanPreferCorrelate = true
 }

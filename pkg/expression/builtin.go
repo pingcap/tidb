@@ -403,6 +403,10 @@ func (b *baseBuiltinFunc) isChildrenVectorized() bool {
 	return b.childrenVectorized
 }
 
+func (b *baseBuiltinFunc) setRetTp(tp *types.FieldType) {
+	b.tp = tp
+}
+
 func (b *baseBuiltinFunc) getRetTp() *types.FieldType {
 	if b.tp.EvalType() == types.ETString {
 		if b.tp.GetFlen() >= mysql.MaxBlobWidth {
@@ -446,6 +450,18 @@ func (b *baseBuiltinFunc) cloneFrom(from *baseBuiltinFunc) {
 	}
 }
 
+func (b *baseBuiltinFunc) cloneFromWithArgs(from *baseBuiltinFunc, args []Expression) {
+	b.args = slices.Clone(args)
+	b.tp = from.tp
+	b.pbCode = from.pbCode
+	b.useNewCollate = from.useNewCollate
+	b.childrenVectorized = false
+	b.childrenVectorizedOnce = new(sync.Once)
+	if from.ctor != nil {
+		b.ctor = from.ctor.Clone()
+	}
+}
+
 func (*baseBuiltinFunc) Clone() builtinFunc {
 	panic("you should not call this method.")
 }
@@ -468,6 +484,11 @@ func (b *baseBuiltinCastFunc) metadata() proto.Message {
 
 func (b *baseBuiltinCastFunc) cloneFrom(from *baseBuiltinCastFunc) {
 	b.baseBuiltinFunc.cloneFrom(&from.baseBuiltinFunc)
+	b.inUnion = from.inUnion
+}
+
+func (b *baseBuiltinCastFunc) cloneFromWithArgs(from *baseBuiltinCastFunc, args []Expression) {
+	b.baseBuiltinFunc.cloneFromWithArgs(&from.baseBuiltinFunc, args)
 	b.inUnion = from.inUnion
 }
 
@@ -566,6 +587,7 @@ type builtinFunc interface {
 	equal(EvalContext, builtinFunc) bool
 	// getRetTp returns the return type of the built-in function.
 	getRetTp() *types.FieldType
+	setRetTp(*types.FieldType)
 	// setPbCode sets pbCode for signature.
 	setPbCode(tipb.ScalarFuncSig)
 	// PbCode returns PbCode of this signature.
@@ -578,6 +600,8 @@ type builtinFunc interface {
 	metadata() proto.Message
 	// Clone returns a copy of itself.
 	Clone() builtinFunc
+	// CloneWithArgs clones itself and uses the provided arguments without cloning them.
+	CloneWithArgs(args []Expression) builtinFunc
 
 	MemoryUsage() int64
 

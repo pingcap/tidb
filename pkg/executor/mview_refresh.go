@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -232,6 +233,7 @@ WHERE REFRESH_JOB_ID = %?
 type mvRefreshStmtResult struct {
 	affectedRows uint64
 	message      string
+	warnings     []stmtctx.SQLWarn
 }
 
 func newMVRefreshStmtResultFromWriteCounts(insertRows, updateRows, deleteRows int64) mvRefreshStmtResult {
@@ -250,14 +252,24 @@ func formatMVRefreshWriteResultMessage(insertRows, updateRows, deleteRows int64)
 	)
 }
 
-func captureMVRefreshStmtResult(sessVars *variable.SessionVars) mvRefreshStmtResult {
+func captureMVRefreshStmtResult(sessVars *variable.SessionVars, mode ast.RefreshMaterializedViewMode) mvRefreshStmtResult {
 	if sessVars == nil || sessVars.StmtCtx == nil {
 		return mvRefreshStmtResult{}
 	}
-	return mvRefreshStmtResult{
+	result := mvRefreshStmtResult{
 		affectedRows: sessVars.StmtCtx.AffectedRows(),
 		message:      sessVars.StmtCtx.GetMessage(),
 	}
+	// Keep expression warnings across bookkeeping statements, without exposing
+	// optimizer hints from the internally generated refresh plan.
+	if mode == ast.RefreshMaterializedViewModeFast || mode == ast.RefreshMaterializedViewModeCompleteDeltaApply {
+		for _, warn := range sessVars.StmtCtx.GetWarnings() {
+			if group, ok := errctx.GroupForError(warn.Err); ok && (group == errctx.ErrGroupTruncate || group == errctx.ErrGroupDividedByZero) {
+				result.warnings = append(result.warnings, warn)
+			}
+		}
+	}
+	return result
 }
 
 func applyMVRefreshStmtResult(stmtCtx *stmtctx.StatementContext, result mvRefreshStmtResult) {
@@ -266,6 +278,9 @@ func applyMVRefreshStmtResult(stmtCtx *stmtctx.StatementContext, result mvRefres
 	}
 	stmtCtx.SetAffectedRows(result.affectedRows)
 	stmtCtx.SetMessage(result.message)
+	if len(result.warnings) > 0 {
+		stmtCtx.AppendWarnings(result.warnings)
+	}
 }
 
 // Next implements the Executor Next interface.
@@ -657,7 +672,7 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		if err != nil {
 			return finalizeFailure(err)
 		}
-		refreshStmtResult := captureMVRefreshStmtResult(sessVars)
+		refreshStmtResult := captureMVRefreshStmtResult(sessVars, refreshMode)
 		observeMVRefreshScheduleDuration(refreshScheduleDuration)
 		finalizeSuccess(buildReadTSO)
 		applyMVRefreshStmtResult(e.Ctx().GetSessionVars().StmtCtx, refreshStmtResult)
@@ -949,7 +964,7 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 			return finalizeFailure(err)
 		}
 	}
-	refreshStmtResult := captureMVRefreshStmtResult(sessVars)
+	refreshStmtResult := captureMVRefreshStmtResult(sessVars, refreshMode)
 	failpoint.InjectCall("mvRefreshInputCaptured", refreshSctx, actualRefreshReadTSO)
 	failpoint.InjectCall("refreshMaterializedViewAfterDataChanges")
 	failpoint.Inject("mockRefreshMaterializedViewErrorAfterDataChanges", func(val failpoint.Value) {

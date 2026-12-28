@@ -164,6 +164,8 @@ var actionTraits = [256]actionTrait{
 	ActionCreateResourceGroup:                   activeActionTrait(reorgNever, rollbackAlways),
 	ActionAlterResourceGroup:                    activeActionTrait(reorgNever, rollbackAlways),
 	ActionDropResourceGroup:                     activeActionTrait(reorgNever, rollbackAlways),
+	ActionCreateAffinityTableGroup:              activeActionTrait(reorgNever, rollbackAlways),
+	ActionDropAffinityTableGroup:                activeActionTrait(reorgNever, rollbackAtStatePublic),
 	ActionAlterTablePartitioning:                activeActionTrait(reorgAlways, rollbackExceptPublic),
 	ActionRemovePartitioning:                    activeActionTrait(reorgAlways, rollbackExceptPublic),
 	ActionAddColumnarIndex:                      activeActionTrait(reorgNever, rollbackAlways),

@@ -171,6 +171,34 @@ func testHashRowContainer(t *testing.T, hashFunc func() hash.Hash64, spill bool)
 	return rowContainer, copiedRC
 }
 
+func BenchmarkGetMatchedRowsAndPtrs(b *testing.B) {
+	// Go 1.27.3 can keep up to four candidate RowPtrs on the stack.
+	for _, n := range []int{1, 4, 5} {
+		b.Run(fmt.Sprintf("matches=%d", n), func(b *testing.B) {
+			fields := []*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}
+			chk := chunk.NewChunkWithCapacity(fields, n)
+			for range n {
+				chk.AppendInt64(0, 1)
+			}
+			h := &HashContext{AllTypes: fields, KeyColIdx: []int{0}}
+			rc := newHashRowContainer(mock.NewContext(), h, fields)
+			b.Cleanup(func() { require.NoError(b, rc.Close()) })
+			require.NoError(b, rc.PutChunk(chk, nil))
+
+			// Reuse the output buffer to isolate allocations made by the probe.
+			key, row := h.HashVals[0].Sum64(), chk.GetRow(0)
+			buf := make([]chunk.Row, 0, n)
+			b.ReportAllocs()
+			for b.Loop() {
+				rows, _, err := rc.GetMatchedRowsAndPtrs(key, row, h, buf, nil, false)
+				if err != nil || len(rows) != n {
+					b.Fatalf("expected %d matches, got %d, err %v", n, len(rows), err)
+				}
+			}
+		})
+	}
+}
+
 func concurrentMapHashTableTrackedMemoryUsage(m *concurrentMapHashTable) int64 {
 	memoryUsage := int64(unsafe.Sizeof(concurrentMapHashTable{})) + int64(len(m.hashMap))*int64(unsafe.Sizeof(concurrentMapShared{}))
 	for _, shard := range m.hashMap {

@@ -170,6 +170,12 @@ func TestVersionWithUpdate(t *testing.T) {
 	require.Equal(t, versionWithUpdate(mysql.ServerVersion), v.GetString())
 	require.Equal(t, f.PbCode(), f.Clone().PbCode())
 
+	cloned := f.CloneWithArgs(f.getArgs())
+	require.NotSame(t, f, cloned)
+	clonedValue, err := evalBuiltinFunc(cloned, ctx, chunk.Row{})
+	require.NoError(t, err)
+	require.Equal(t, v.GetString(), clonedValue.GetString())
+
 	for _, c := range []struct{ in, out string }{
 		{"8.0.11-TiDB-v9.0.0", "8.0.11.0-TiDB-v9.0.0"},
 		{"8.0.11-TiDB-CLOUD.202603.0", "8.0.11.0-TiDB-CLOUD.202603.0"},

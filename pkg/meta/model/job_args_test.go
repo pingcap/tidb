@@ -637,6 +637,21 @@ func TestResourceGroupArgs(t *testing.T) {
 	}
 }
 
+func TestAffinityTableGroupArgs(t *testing.T) {
+	inArgs := &AffinityTableGroupArgs{GroupInfo: &AffinityTableGroupInfo{
+		ID: 100, Name: ast.NewCIStr("Group1"), Partitions: 4, MemberSlots: 8, StartID: 101,
+	}}
+	for _, tp := range []ActionType{ActionCreateAffinityTableGroup, ActionDropAffinityTableGroup} {
+		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+			j2 := &Job{}
+			require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, tp)))
+			args, err := GetAffinityTableGroupArgs(j2)
+			require.NoError(t, err)
+			require.Equal(t, inArgs, args)
+		}
+	}
+}
+
 func TestGetAlterSequenceArgs(t *testing.T) {
 	inArgs := &AlterSequenceArgs{
 		Ident: ast.Ident{
@@ -1362,7 +1377,7 @@ func TestAddIndexArgs(t *testing.T) {
 			SQLMode:                 mysql.ModeANSI,
 			IndexID:                 1,
 			IfExist:                 false,
-			IsGlobal:                false,
+			IsGlobal:                true,
 			FuncExpr:                "test_string",
 			SplitOpt:                &IndexArgSplitOpt{Num: 4},
 		}},
@@ -1492,6 +1507,21 @@ func TestAddIndexArgs(t *testing.T) {
 		require.Equal(t, inArgs.IndexArgs[0].IsGlobal, a.IsGlobal)
 		require.Equal(t, inArgs.PartitionIDs, args.PartitionIDs)
 	}
+
+	// Each rollback step decodes the drop arguments and persists them for the next owner.
+	inArgs.OpType = OpRollbackAddIndex
+	job = &Job{}
+	require.NoError(t, job.Decode(getFinishedJobBytes(t, inArgs, JobVersion1, ActionAddIndex)))
+	job.State = JobStateRollingback
+	_, err = GetDropIndexArgs(job)
+	require.NoError(t, err)
+	data, err := job.Encode(true)
+	require.NoError(t, err)
+	next := &Job{}
+	require.NoError(t, next.Decode(data))
+	rollbackArgs, err := GetFinishedModifyIndexArgs(next)
+	require.NoError(t, err)
+	require.Equal(t, inArgs.PartitionIDs, rollbackArgs.PartitionIDs)
 }
 
 func TestAddFullTextIndexArgsV2(t *testing.T) {

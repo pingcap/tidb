@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
+	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
@@ -37,6 +38,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	"github.com/pingcap/tidb/pkg/resourcegroup/runaway"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	kvstore "github.com/pingcap/tidb/pkg/store"
@@ -244,6 +246,26 @@ func TestNormalizeStmtCancellationError(t *testing.T) {
 	require.True(t, exeerrors.ErrMaxExecTimeExceeded.Equal(err))
 
 	vars.SQLKiller.Reset()
+	// A background kill can arrive just before a successful Exec detaches
+	// its trackers and resets the session signal, ahead of autocommit.
+	checker := runaway.NewChecker(&runaway.Manager{}, "test", &rmpb.RunawaySettings{
+		Action: rmpb.RunawayAction_Kill, Rule: &rmpb.RunawayRule{ExecElapsedTimeMs: 1},
+	}, "insert into t values (1)", "digest", "", time.Now().Add(-time.Second))
+	w := checker.NewWriteChecker(context.Background(), nil, func() {
+		vars.SQLKiller.SendKillSignal(sqlkiller.RunawayQueryExceeded)
+	}, "")
+	defer w.Finish()
+	vars.StmtCtx.RunawayChecker = w
+	w.CheckRuleKillAction()
+	vars.SQLKiller.Reset()
+	ctx, stop := w.CommitContext(context.Background())
+	defer stop()
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.True(t, exeerrors.ErrResourceGroupQueryRunawayInterrupted.Equal(executor.NormalizeStmtCancellationError(vars, ctx.Err())))
+	require.NoError(t, executor.NormalizeStmtCancellationError(vars, nil))
+	require.ErrorIs(t, executor.NormalizeStmtCancellationError(vars, otherErr), otherErr)
+	require.True(t, terror.ErrResultUndetermined.Equal(executor.NormalizeStmtCancellationError(vars, terror.ErrResultUndetermined)))
+
 	vars.SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
 	require.True(t, exeerrors.ErrQueryInterrupted.Equal(handlePendingSQLKillerSignal(vars)))
 	require.True(t, exeerrors.ErrQueryInterrupted.Equal(executor.NormalizeStmtCancellationError(vars, context.Canceled)))
