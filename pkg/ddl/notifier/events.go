@@ -520,9 +520,9 @@ func NewFlashbackClusterEvent() *SchemaChangeEvent {
 // NewMiniTableInfoForSchemaEvent extracts the table information required by a drop schema event.
 func NewMiniTableInfoForSchemaEvent(table *model.TableInfo) *MiniTableInfoForSchemaEvent {
 	miniTable := &MiniTableInfoForSchemaEvent{
-		HasMVSchedule: table.MaterializedView != nil || table.MaterializedViewLog != nil,
-		ID:            table.ID,
-		Name:          table.Name,
+		ID:         table.ID,
+		Name:       table.Name,
+		IsMVOrMLog: table.MaterializedView != nil || table.MaterializedViewLog != nil,
 	}
 	if table.Partition != nil {
 		miniTable.Partitions = make([]*MiniPartitionInfoForSchemaEvent, len(table.Partition.Definitions))
@@ -571,10 +571,10 @@ type MiniDBInfoForSchemaEvent struct {
 // DropSchemaEvent, it's more efficient to use this mini version.
 // So please do not use this mini version in other places.
 type MiniTableInfoForSchemaEvent struct {
-	HasMVSchedule bool                               `json:"has_mv_schedule,omitempty"`
-	ID            int64                              `json:"id"`
-	Name          ast.CIStr                          `json:"name"`
-	Partitions    []*MiniPartitionInfoForSchemaEvent `json:"partitions,omitempty"`
+	ID         int64                              `json:"id"`
+	Name       ast.CIStr                          `json:"name"`
+	Partitions []*MiniPartitionInfoForSchemaEvent `json:"partitions,omitempty"`
+	IsMVOrMLog bool                               `json:"is_mv_or_mlog,omitempty"`
 }
 
 // MiniPartitionInfoForSchemaEvent is a mini version of PartitionInfo for DropSchemaEvent only.

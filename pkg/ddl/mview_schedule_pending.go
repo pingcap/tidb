@@ -60,7 +60,7 @@ func HandleMVScheduleEvent(ctx context.Context, sctx sessionctx.Context, event *
 	case model.ActionDropSchema:
 		var ids []any
 		for _, tbl := range event.GetDropSchemaInfo().Tables {
-			if tbl.HasMVSchedule {
+			if tbl.IsMVOrMLog {
 				ids = append(ids, tbl.ID)
 			}
 		}
