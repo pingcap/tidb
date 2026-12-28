@@ -431,7 +431,96 @@ pub struct BuilderParts<'a> {
     pub on_delete_root: Option<&'a dyn Fn()>,
 }
 
+/// What Go keeps in `SessionVars` while it plans one statement: the plan and
+/// column id counters (`PlanID`, `PlanColumnID`) and the scalar subqueries the
+/// build evaluated (`MapScalarSubQ`).
+#[derive(Default)]
+pub struct PlanState {
+    /// Go `SessionVars.PlanID`.
+    pub plan_ids: PlanIdAllocator,
+    /// Go `SessionVars.PlanColumnID`.
+    pub column_ids: ColumnIdAllocator,
+    /// Go `SessionVars.MapScalarSubQ`.
+    pub registry: ScalarSubqueryRegistry,
+}
+
+impl PlanState {
+    /// What a builder of this statement is configured from.
+    pub fn parts<'a>(
+        &'a self,
+        hooks: &'a dyn PlanningHooks,
+        catalog: &'a tidb_infoschema::SessionExtendedInfoSchema,
+        current_database: &'a str,
+        ctx: &'a StmtContext,
+    ) -> BuilderParts<'a> {
+        BuilderParts {
+            catalog,
+            current_database,
+            ctx,
+            use_plan_cache: false,
+            plan_ids: &self.plan_ids,
+            column_ids: &self.column_ids,
+            session_ctx: None,
+            registry: &self.registry,
+            hooks,
+            on_delete_root: None,
+        }
+    }
+
+    /// The scalar subqueries the build evaluated, which EXPLAIN renders after
+    /// the plan.
+    #[must_use]
+    pub fn into_scalar_subqueries(self) -> Vec<std::sync::Arc<ScalarSubqueryPlan>> {
+        self.registry.take()
+    }
+}
+
 impl BuilderParts<'_> {
+    /// Go `core.DoOptimize`: `logicalOptimize`, then `physicalOptimize` and
+    /// `postOptimize`; the optimized logical plan, the physical plan and its
+    /// cost.
+    ///
+    /// # Errors
+    ///
+    /// The optimization's failure.
+    pub fn do_optimize(&self, plan: LogicalPlan, opt_flag: u64) -> Result<(LogicalPlan, PhysicalPlan, f64), PlanError> {
+        self.do_optimize_with_update_refs(plan, opt_flag, &std::collections::BTreeSet::new())
+    }
+
+    /// [`Self::do_optimize`] for an UPDATE's read: Go's
+    /// `StmtCtx.ColRefFromUpdatePlan`, the columns its assignments read, keeps
+    /// the projection that names them.
+    ///
+    /// # Errors
+    ///
+    /// The optimization's failure.
+    pub fn do_optimize_with_update_refs(
+        &self,
+        plan: LogicalPlan,
+        opt_flag: u64,
+        col_ref_from_update_plan: &std::collections::BTreeSet<i64>,
+    ) -> Result<(LogicalPlan, PhysicalPlan, f64), PlanError> {
+        let logical = crate::optimizer::optimize_built_logical(
+            plan,
+            opt_flag,
+            self.catalog,
+            self.ctx,
+            self.use_plan_cache,
+            self.plan_ids,
+            self.column_ids,
+            &self.ctx.session_zone(),
+        )?;
+        let (physical, cost) = crate::optimizer::physical_optimize(
+            &logical,
+            self.plan_ids,
+            self.column_ids,
+            self.ctx,
+            col_ref_from_update_plan,
+            &crate::optimizer::StatementUsedStats { catalog: self.catalog, context: self.ctx },
+        )?;
+        Ok((logical, physical, cost))
+    }
+
     /// Leaves the statement the scalar subqueries its plan was built with,
     /// whose plans its plan texts show (Go keeps them in
     /// `SessionVars.MapScalarSubQ`).
@@ -566,18 +655,7 @@ fn evaluate_subquery(
         (parts.catalog, parts.ctx, parts.plan_ids, parts.column_ids);
     let run = parts.hooks.eval_subquery_first_row();
     // Go `DoOptimize(ctx, planCtx.builder.ctx, planCtx.builder.optFlag, np)`.
-    let logical = crate::optimizer::optimize_built_logical(
-        inner.clone(),
-        opt_flag,
-        catalog,
-        ctx,
-        parts.use_plan_cache,
-        plan_ids,
-        column_ids,
-        &ctx.session_zone(),
-    )?;
-    let mut physical =
-        crate::optimizer::physical_plan_for_logical(&logical, plan_ids, column_ids, catalog, ctx)?;
+    let (logical, mut physical, _) = parts.do_optimize(inner.clone(), opt_flag)?;
     // Go allocates `outputColIDs` from `np.Schema()` before it runs the
     // child, so the ids precede any execution-time allocation.
     let width = subquery_output_width(
@@ -814,33 +892,19 @@ pub fn build_logical_plan(
     })
 }
 
-/// Whose build a query's is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum QueryBuild {
-    /// Go `planner.optimize` of a statement that is a query, with the
-    /// alternative rounds only a logical plan gets.
-    Statement,
-    /// The read of a DML, which Go builds inside the DML's `PlanBuilder`:
-    /// the DML's plan is no logical plan, so its one round is the only one.
-    DmlRead,
-}
-
 /// What one query build does with its `PlanBuilder`'s visit infos (Go
 /// `builder.GetVisitInfo()`).
 pub enum BuildVisits<'a> {
-    /// The statement's own build: Go `planner.optimize` checks them
+    /// The statement's own build, a plan-cache miss's (Go `generateNewPlan` ->
+    /// `Optimize`) included: Go `planner.optimize` checks them
     /// (`CheckPrivilege`, `CheckTableLock`) between `buildLogicalPlan` and
     /// `DoOptimize`.
     Check,
-    /// The read of a DML, which Go builds inside the same `PlanBuilder` as
-    /// the write: its visits join the DML's, checked once the DML is built.
+    /// PREPARE's build of a DML, which Go checks at EXECUTE.
     Collect(&'a mut Vec<VisitInfo>),
-    /// A build that is no statement's: PREPARE's (Go builds it with the
-    /// plan builder alone) or an inspection's.
+    /// A build that is no statement's: an inspection's, or a foreign-key
+    /// cascade's (Go's `buildFKCascadePlan` checks no privileges).
     Discard,
-    /// A plan-cache miss's build (Go `generateNewPlan` -> `Optimize`),
-    /// checked as the statement's own build is; it plans with the cache on.
-    Cached,
 }
 
 /// The part of Go `buildAndOptimizeLogicalPlanRound` every query build runs,
@@ -867,7 +931,7 @@ pub fn build_and_optimize_logical_plan_round(
     // first) and before `DoOptimize` (whose errors come after).
     if !*checked {
         match visits {
-            BuildVisits::Check | BuildVisits::Cached => {
+            BuildVisits::Check => {
                 crate::privilege_check::check_plan_privilege(ctx, parts.catalog, &built_visits)
                     .map_err(driver_error_to_plan)?
             }
@@ -878,7 +942,7 @@ pub fn build_and_optimize_logical_plan_round(
         // extra tables, in each build `buildAndOptimizeLogicalPlanRound`
         // runs for a statement, a cached plan's included; not PREPARE's,
         // which Go builds without optimizing.
-        if matches!(visits, BuildVisits::Check | BuildVisits::Cached) {
+        if matches!(visits, BuildVisits::Check) {
             for (table, mode) in &table_mode_check_tables {
                 tidb_infoschema::check_table_mode_is_normal(table, *mode).map_err(PlanError::from)?;
             }
@@ -897,53 +961,11 @@ pub fn build_and_optimize_logical_plan_round(
             .order_aware_join_reorder
             .store(true, Ordering::Release);
     }
-    // Go `core.DoOptimize`: `logicalOptimize`, then `physicalOptimize` and
-    // `postOptimize`.
-    let logical = crate::optimizer::optimize_built_logical(
-        plan,
-        opt_flag_adjust(opt_flag),
-        parts.catalog,
-        ctx,
-        parts.use_plan_cache,
-        parts.plan_ids,
-        parts.column_ids,
-        &ctx.session_zone(),
-    )?;
-    let (mut physical, mut cost) = crate::optimizer::physical_optimize(
-        &logical,
-        parts.plan_ids,
-        parts.column_ids,
-        ctx,
-        &std::collections::BTreeSet::new(),
-        &crate::optimizer::StatementUsedStats {
-            catalog: parts.catalog,
-            context: ctx,
-        },
-    )?;
+    let (logical, mut physical, mut cost) = parts.do_optimize(plan, opt_flag_adjust(opt_flag))?;
     // Go: the SQL_CALC_FOUND_ROWS count branch is `DoOptimize`d on its own
     // with the statement's flags, then joined with the data plan.
     if let Some(count_logic) = found_rows_plan {
-        let count_logic = crate::optimizer::optimize_built_logical(
-            count_logic,
-            opt_flag_adjust(opt_flag),
-            parts.catalog,
-            ctx,
-            parts.use_plan_cache,
-            parts.plan_ids,
-            parts.column_ids,
-            &ctx.session_zone(),
-        )?;
-        let (count_plan, count_cost) = crate::optimizer::physical_optimize(
-            &count_logic,
-            parts.plan_ids,
-            parts.column_ids,
-            ctx,
-            &std::collections::BTreeSet::new(),
-            &crate::optimizer::StatementUsedStats {
-                catalog: parts.catalog,
-                context: ctx,
-            },
-        )?;
+        let (_, count_plan, count_cost) = parts.do_optimize(count_logic, opt_flag_adjust(opt_flag))?;
         physical = tidb_planner_core_operator_physicalop::physical_calc_found_rows::PhysicalCalcFoundRows::new(
             parts.plan_ids,
             physical,
@@ -1002,8 +1024,7 @@ impl crate::optimize::LogicalPlanRounds for QueryRounds<'_, '_> {
 }
 
 /// Go `planner.optimize` over a query: its rounds
-/// ([`crate::optimize::optimize`]), or the one build of a DML's
-/// read.
+/// ([`crate::optimize::optimize`]).
 ///
 /// # Errors
 ///
@@ -1012,9 +1033,7 @@ pub fn optimize_query(
     parts: &BuilderParts<'_>,
     query: &tidb_ast::QueryStmt,
     visits: BuildVisits<'_>,
-    build: QueryBuild,
 ) -> Result<(LogicalPlan, PhysicalPlan), PlanError> {
-    use crate::optimize::LogicalPlanRounds as _;
     let mut rounds = QueryRounds {
         parts,
         query,
@@ -1022,13 +1041,7 @@ pub fn optimize_query(
         checked: false,
         round_start: (0, 0, 0),
     };
-    let planned = if build == QueryBuild::DmlRead {
-        rounds
-            .build_and_optimize(parts.ctx, |flag| flag)
-            .map(|(logical, physical, _)| (logical, physical))
-    } else {
-        crate::optimize::optimize(parts.ctx, &mut rounds)
-    }?;
+    let planned = crate::optimize::optimize(parts.ctx, &mut rounds)?;
     parts.keep_scalar_subqueries();
     Ok(planned)
 }
@@ -1097,7 +1110,7 @@ pub fn optimize_query_stmt(
     // `TryFastPlan`: the statement's one build, whose visit infos
     // `CheckPrivilege` reads before the optimizer runs.
     crate::privilege_check::check_select_into(query)?;
-    let (logical, physical) = optimize_query(parts, query, BuildVisits::Check, QueryBuild::Statement)
+    let (logical, physical) = optimize_query(parts, query, BuildVisits::Check)
         .map_err(planner_error_to_driver)?;
     // Go's collector frees the logical plan after the response is written.
     tidb_goruntime::deferred_drop::defer_drop(logical);

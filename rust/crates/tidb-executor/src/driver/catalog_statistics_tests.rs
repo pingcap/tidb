@@ -30,10 +30,10 @@
         let tidb_ast::Stmt::Query(query) = tidb_parser::parse(sql).expect("parses") else {
             panic!("not a query");
         };
-        let tidb_ast::QueryStmt::Select(select) = &*query else {
-            panic!("not a SELECT");
-        };
-        crate::driver::planner_bridge::physical_select_plan(&crate::driver::planner_bridge::driver_hooks(catalog), select, catalog, DEFAULT_DATABASE, context)
+        let state = tidb_planner::optimize::PlanState::default();
+        let hooks = crate::driver::planner_bridge::driver_hooks(catalog);
+        let parts = state.parts(&hooks, catalog, DEFAULT_DATABASE, context);
+        tidb_planner::optimize::optimize_query(&parts, &query, crate::driver::planner_bridge::BuildVisits::Discard)
             .expect("ordinary planning");
     }
 

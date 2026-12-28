@@ -60,7 +60,7 @@ pub(crate) mod mview_cast;
 pub mod mview_complete_delta_apply;
 pub mod mview_delta_merge;
 pub(crate) mod mview_delta_merge_agg_builder;
-pub(crate) use tidb_planner::dml_optimize::{multi_dml_explain_plan, MultiDmlRef};
+pub(crate) use tidb_planner::dml_optimize::MultiDmlRef;
 
 pub use dml::dml_visit_info;
 /// Go `PlanBuilder.Build` for a query whose plan is discarded: the visit
@@ -325,6 +325,28 @@ pub(crate) fn optimize_query_stmt_with_scalar_subqueries(
     DriverError,
 > {
     planner_bridge::optimize_query_stmt(&crate::driver::planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx)
+}
+
+/// Go `planner.Optimize` for an UPDATE or DELETE: `TryFastPlan`, else the
+/// statement's one build and optimization; its plan and the scalar subqueries
+/// the build evaluated.
+pub(crate) fn optimize_dml_stmt(
+    write: MultiDmlRef<'_>,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+) -> Result<
+    (
+        tidb_planner_core_operator_physicalop::PhysicalPlan,
+        Vec<std::sync::Arc<planner_bridge::ScalarSubqueryPlan>>,
+    ),
+    DriverError,
+> {
+    let state = tidb_planner::optimize::PlanState::default();
+    let hooks = planner_bridge::driver_hooks(catalog);
+    let parts = state.parts(&hooks, catalog, current_db, ctx);
+    let physical = tidb_planner::dml_optimize::optimize_dml(&parts, write, planner_bridge::BuildVisits::Check)?;
+    Ok((physical, state.into_scalar_subqueries()))
 }
 
 pub(super) fn run_physical_set_opr_stmt(
@@ -700,20 +722,14 @@ pub fn plan_query_meta_stmt_with_subqueries(
     DriverError,
 > {
     validate_sequence_names(query, ctx)?;
-    planner_bridge::physical_query_plan_with_scalar_subqueries(&crate::driver::planner_bridge::driver_hooks(catalog), query,
-        catalog,
-        current_db,
-        ctx,
-        planner_bridge::BuildVisits::Discard,
-    )
-    .map(|(physical, registered)| {
-        let subqueries = registered
-            .into_iter()
-            .map(|subquery| subquery.physical.clone())
-            .collect();
-        (physical, subqueries)
-    })
-    .map_err(planner_error_to_driver)
+    let state = tidb_planner::optimize::PlanState::default();
+    let hooks = planner_bridge::driver_hooks(catalog);
+    let parts = state.parts(&hooks, catalog, current_db, ctx);
+    let (_, physical) = tidb_planner::optimize::optimize_query(&parts, query, planner_bridge::BuildVisits::Discard)
+        .map_err(planner_error_to_driver)?;
+    let subqueries =
+        state.into_scalar_subqueries().into_iter().map(|subquery| subquery.physical.clone()).collect();
+    Ok((physical, subqueries))
 }
 
 /// Go `PrepareExec`: builds a query's plan, which refuses what does not

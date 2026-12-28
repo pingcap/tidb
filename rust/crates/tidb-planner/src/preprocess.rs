@@ -3046,7 +3046,7 @@ mod preprocessor_tests {
 /// `select 1 from (select a from t0 limit 1 union all select a from t0 limit 1) tmp`,
 /// which Go rejects with 1221.
 pub fn validate_query_usage(
-    query: &tidb_ast::QueryStmt,
+    query: &impl tidb_ast::Visitable,
     ctx: &tidb_sessionctx::StmtContext,
 ) -> Result<(), tidb_driver_error::DriverError> {
     struct QueryUsage {

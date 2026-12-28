@@ -147,38 +147,6 @@ pub(crate) fn materialize_physical_expression(expression: &mut Expression) {
 
 pub(crate) use tidb_planner::optimize::{BuildVisits, ScalarSubqueryPlan};
 
-/// Go `optimizeForTest`'s build and optimize: the logical plan (whose
-/// output names Go's tests read) and the physical plan.
-#[cfg(test)]
-pub(crate) fn planner_optimized_query_with_allocators_for_test(
-    query: &tidb_ast::QueryStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &crate::StmtContext,
-    plan_ids: &PlanIdAllocator,
-    column_ids: &ColumnIdAllocator,
-) -> Result<
-    (
-        tidb_planner_core_operator_logicalop::LogicalPlan,
-        PhysicalPlan,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
-    planner_optimized_query_with_allocators(
-        &crate::driver::planner_bridge::driver_hooks(catalog),
-        query,
-        catalog,
-        current_database,
-        ctx,
-        false,
-        plan_ids,
-        column_ids,
-        &tidb_planner::optimize::ScalarSubqueryRegistry::default(),
-        BuildVisits::Discard,
-        tidb_planner::optimize::QueryBuild::Statement,
-    )
-}
-
 /// Go `evalFieldDefaultValue` (`expression_rewriter.go:3303`) for the
 /// planner's [`tidb_planner::plan_builder::DefaultEvaluator`]: the public
 /// column's `table.GetColDefaultValue` under the statement's context -- a

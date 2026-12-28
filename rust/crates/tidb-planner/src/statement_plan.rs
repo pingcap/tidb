@@ -19,8 +19,6 @@
 //! discarded build collects.
 
 use tidb_planner_core_base::PlanTree;
-use std::cell::RefCell;
-use std::rc::Rc;
 
 use tidb_driver_error::DriverError;
 use tidb_infoschema::SessionExtendedInfoSchema;
@@ -31,226 +29,11 @@ use tidb_sessionctx::StmtContext;
 
 use crate::catalog_ctx::statement_catalog;
 use crate::optimize::{
-    BuildVisits, BuilderParts, DiscardedSubquery, QueryBuild, ScalarSubqueryPlan,
-    ScalarSubqueryRegistry, driver_error_to_plan, subquery_output_width,
+    BuilderParts, DiscardedSubquery, PlanState, ScalarSubqueryPlan, driver_error_to_plan, subquery_output_width,
 };
-use crate::optimizer::{optimize_built_logical, physical_plan_for_logical};
 use crate::plan_builder::PlanBuilder;
 use tidb_infoschema::table_source::TableSource as _;
 use tidb_planner_core_rule::flags;
-
-fn planner_physical_select(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    select: &tidb_ast::SelectStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-    use_plan_cache: bool,
-) -> Result<(LogicalPlan, PhysicalPlan), tidb_planner_core_base::PlanError> {
-    let query = tidb_ast::QueryStmt::Select(Box::new(select.clone()));
-    planner_optimized_query_with_allocators(
-        hooks,
-        &query,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache,
-        &PlanIdAllocator::new(),
-        &ColumnIdAllocator::new(),
-        &ScalarSubqueryRegistry::default(),
-        BuildVisits::Discard,
-        QueryBuild::Statement,
-    )
-}
-
-/// Go `planner.optimize` over a query with fresh allocators.
-///
-/// # Errors
-///
-/// The planning's failure.
-pub fn planner_physical_query(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    query: &tidb_ast::QueryStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-    use_plan_cache: bool,
-) -> Result<(LogicalPlan, PhysicalPlan), tidb_planner_core_base::PlanError> {
-    let plan_ids = PlanIdAllocator::new();
-    let column_ids = ColumnIdAllocator::new();
-    planner_physical_query_with_allocators(
-        hooks,
-        query,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache,
-        &plan_ids,
-        &column_ids,
-        if use_plan_cache { BuildVisits::Cached } else { BuildVisits::Discard },
-        QueryBuild::Statement,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn planner_physical_query_with_allocators(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    query: &tidb_ast::QueryStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-    use_plan_cache: bool,
-    plan_ids: &PlanIdAllocator,
-    column_ids: &ColumnIdAllocator,
-    visits: BuildVisits<'_>,
-    build: QueryBuild,
-) -> Result<(LogicalPlan, PhysicalPlan), tidb_planner_core_base::PlanError> {
-    planner_physical_query_with_registry(
-        hooks,
-        query,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache,
-        plan_ids,
-        column_ids,
-        visits,
-        build,
-    )
-    .map(|(logical, physical, _)| (logical, physical))
-}
-
-/// [`planner_physical_query_with_allocators`], additionally handing back the
-/// uncorrelated subqueries the build evaluated so EXPLAIN can append their
-/// registered roots.
-#[allow(clippy::too_many_arguments)]
-pub fn planner_physical_query_with_registry(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    query: &tidb_ast::QueryStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-    use_plan_cache: bool,
-    plan_ids: &PlanIdAllocator,
-    column_ids: &ColumnIdAllocator,
-    visits: BuildVisits<'_>,
-    build: QueryBuild,
-) -> Result<
-    (
-        LogicalPlan,
-        PhysicalPlan,
-        Vec<std::sync::Arc<ScalarSubqueryPlan>>,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
-    let registry = ScalarSubqueryRegistry::default();
-    let (logical, physical) = planner_optimized_query_with_allocators(
-        hooks,
-        query,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache,
-        plan_ids,
-        column_ids,
-        &registry,
-        visits,
-        build,
-    )?;
-    let registered = Rc::try_unwrap(registry)
-        .map(RefCell::into_inner)
-        .unwrap_or_default();
-    Ok((logical, physical, registered))
-}
-
-/// Builds the ordinary physical SELECT tree consumed by the common executor
-/// builder. Go passes both fresh and cache-rebuilt plans to
-/// `executorBuilder.build`; keeping the full tree here prevents ordinary
-/// execution from rediscovering its operators from the SQL AST.
-pub fn physical_select_plan(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    select: &tidb_ast::SelectStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-) -> Result<PhysicalPlan, tidb_planner_core_base::PlanError> {
-    planner_physical_select(hooks, select, catalog, current_database, ctx, false)
-        .map(|(_, physical)| physical)
-}
-
-/// [`physical_select_plan`] drawing plan and column ids from the given
-/// allocators, as Go's session-wide `PlanID` / `PlanColumnID` counters do
-/// for several selects optimized under one statement.
-pub fn physical_select_plan_with_allocators(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    select: &tidb_ast::SelectStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-    plan_ids: &PlanIdAllocator,
-    column_ids: &ColumnIdAllocator,
-) -> Result<PhysicalPlan, tidb_planner_core_base::PlanError> {
-    let query = tidb_ast::QueryStmt::Select(Box::new(select.clone()));
-    planner_optimized_query_with_allocators(
-        hooks,
-        &query,
-        catalog,
-        current_database,
-        ctx,
-        false,
-        plan_ids,
-        column_ids,
-        &ScalarSubqueryRegistry::default(),
-        BuildVisits::Discard,
-        QueryBuild::Statement,
-    )
-    .map(|(_, physical)| physical)
-}
-
-/// Builds the ordinary physical tree for either Go query-statement shape.
-/// Set operations, their CTEs, and plain SELECTs therefore all enter the same
-/// logical optimizer, physical search, and executor-builder switch.
-pub fn physical_query_plan(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    query: &tidb_ast::QueryStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-) -> Result<PhysicalPlan, tidb_planner_core_base::PlanError> {
-    planner_physical_query(hooks, query, catalog, current_database, ctx, false)
-        .map(|(_, physical)| physical)
-}
-
-/// [`physical_query_plan`], additionally handing back the uncorrelated
-/// subqueries the build evaluated. Go keeps them in `StmtCtx` and EXPLAIN
-/// appends each one's optimized child as an extra root.
-pub fn physical_query_plan_with_scalar_subqueries(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    query: &tidb_ast::QueryStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-    visits: BuildVisits<'_>,
-) -> Result<
-    (PhysicalPlan, Vec<std::sync::Arc<ScalarSubqueryPlan>>),
-    tidb_planner_core_base::PlanError,
-> {
-    let plan_ids = PlanIdAllocator::new();
-    let column_ids = ColumnIdAllocator::new();
-    planner_physical_query_with_registry(
-        hooks,
-        query,
-        catalog,
-        current_database,
-        ctx,
-        false,
-        &plan_ids,
-        &column_ids,
-        visits,
-        QueryBuild::Statement,
-    )
-    .map(|(_, physical, registered)| (physical, registered))
-}
 
 /// The plan Go's PREPARE builds of a query (`GeneratePlanCacheStmtWithAST`'s
 /// `destBuilder.Build`). It is not optimized: only the uncorrelated
@@ -266,20 +49,8 @@ pub fn prepared_query_plan(
     current_database: &str,
     ctx: &StmtContext,
 ) -> Result<LogicalPlan, tidb_planner_core_base::PlanError> {
-    let (plan_ids, column_ids) = (PlanIdAllocator::new(), ColumnIdAllocator::new());
-    let registry = ScalarSubqueryRegistry::default();
-    let parts = BuilderParts {
-        hooks,
-        on_delete_root: None,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache: false,
-        plan_ids: &plan_ids,
-        column_ids: &column_ids,
-        registry: &registry,
-        session_ctx: None,
-    };
+    let state = PlanState::default();
+    let parts = state.parts(hooks, catalog, current_database, ctx);
     crate::optimize::build_logical_plan(&parts, query, None).map(|(plan, ..)| plan)
 }
 
@@ -294,57 +65,10 @@ pub fn optimize_query_stmt(
     current_database: &str,
     ctx: &StmtContext,
 ) -> Result<(PhysicalPlan, Vec<std::sync::Arc<ScalarSubqueryPlan>>), DriverError> {
-    let (plan_ids, column_ids) = (PlanIdAllocator::new(), ColumnIdAllocator::new());
-    let registry = ScalarSubqueryRegistry::default();
-    let parts = BuilderParts {
-        hooks,
-        on_delete_root: None,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache: false,
-        plan_ids: &plan_ids,
-        column_ids: &column_ids,
-        registry: &registry,
-        session_ctx: None,
-    };
+    let state = PlanState::default();
+    let parts = state.parts(hooks, catalog, current_database, ctx);
     let physical = crate::optimize::optimize_query_stmt(&parts, query)?;
-    let registered = Rc::try_unwrap(registry)
-        .map(RefCell::into_inner)
-        .unwrap_or_default();
-    Ok((physical, registered))
-}
-
-/// Go `planner.optimize` over a query
-/// ([`crate::optimize::optimize_query`]) with this
-/// statement's hooks.
-#[allow(clippy::too_many_arguments)]
-pub fn planner_optimized_query_with_allocators(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    query: &tidb_ast::QueryStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-    use_plan_cache: bool,
-    plan_ids: &PlanIdAllocator,
-    column_ids: &ColumnIdAllocator,
-    registry: &ScalarSubqueryRegistry,
-    visits: BuildVisits<'_>,
-    build: QueryBuild,
-) -> Result<(LogicalPlan, PhysicalPlan), tidb_planner_core_base::PlanError> {
-    let parts = BuilderParts {
-        hooks,
-        on_delete_root: None,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache,
-        plan_ids,
-        column_ids,
-        registry,
-        session_ctx: None,
-    };
-    crate::optimize::optimize_query(&parts, query, visits, build)
+    Ok((physical, state.into_scalar_subqueries()))
 }
 
 /// Go `planner.Optimize` for a `ShowStmt`: `PlanBuilder.Build`'s
@@ -363,21 +87,8 @@ pub fn physical_show_plan(
     ),
     tidb_planner_core_base::PlanError,
 > {
-    let plan_ids = PlanIdAllocator::new();
-    let column_ids = ColumnIdAllocator::new();
-    let registry = ScalarSubqueryRegistry::default();
-    let parts = BuilderParts {
-        hooks,
-        on_delete_root: None,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache: false,
-        plan_ids: &plan_ids,
-        column_ids: &column_ids,
-        registry: &registry,
-        session_ctx: None,
-    };
+    let state = PlanState::default();
+    let parts = state.parts(hooks, catalog, current_database, ctx);
     let (plan, opt_flag, visits) = parts.build(None, |builder| {
         let plan = builder.build_show(show)?;
         Ok((plan, builder.get_opt_flag(), builder.visit_info.clone()))
@@ -385,17 +96,7 @@ pub fn physical_show_plan(
     let crate::common_plans::Plan::Logical(plan) = plan else {
         return Ok((plan, visits));
     };
-    let logical = optimize_built_logical(
-        plan,
-        opt_flag,
-        catalog,
-        ctx,
-        false,
-        &plan_ids,
-        &column_ids,
-        &ctx.session_zone(),
-    )?;
-    physical_plan_for_logical(&logical, &plan_ids, &column_ids, catalog, ctx)
+    parts.do_optimize(plan, opt_flag).map(|(_, physical, _)| physical)
         .map(|physical| (crate::common_plans::Plan::Physical(physical), visits))
 }
 
@@ -423,21 +124,8 @@ pub fn set_plan(
     ),
     tidb_planner_core_base::PlanError,
 > {
-    let plan_ids = PlanIdAllocator::new();
-    let column_ids = ColumnIdAllocator::new();
-    let registry = ScalarSubqueryRegistry::default();
-    let parts = BuilderParts {
-        hooks,
-        on_delete_root: None,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache: false,
-        plan_ids: &plan_ids,
-        column_ids: &column_ids,
-        registry: &registry,
-        session_ctx: None,
-    };
+    let state = PlanState::default();
+    let parts = state.parts(hooks, catalog, current_database, ctx);
     timed_build(ctx, || {
         parts.build(None, |builder| {
             let crate::common_plans::Plan::Set(plan) = builder.build_set(set)? else {
@@ -457,21 +145,8 @@ pub fn rewrite_ast_expr_with_plan_ctx(
     current_database: &str,
     ctx: &StmtContext,
 ) -> Result<tidb_expr::expression::Expression, tidb_planner_core_base::PlanError> {
-    let plan_ids = PlanIdAllocator::new();
-    let column_ids = ColumnIdAllocator::new();
-    let registry = ScalarSubqueryRegistry::default();
-    let parts = BuilderParts {
-        hooks,
-        on_delete_root: None,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache: false,
-        plan_ids: &plan_ids,
-        column_ids: &column_ids,
-        registry: &registry,
-        session_ctx: None,
-    };
+    let state = PlanState::default();
+    let parts = state.parts(hooks, catalog, current_database, ctx);
     parts.build(None, |builder| builder.rewrite_ast_expr_with_plan_ctx(expr))
 }
 
@@ -491,21 +166,8 @@ pub fn statement_plan(
     ),
     tidb_planner_core_base::PlanError,
 > {
-    let plan_ids = PlanIdAllocator::new();
-    let column_ids = ColumnIdAllocator::new();
-    let registry = ScalarSubqueryRegistry::default();
-    let parts = BuilderParts {
-        hooks,
-        on_delete_root: None,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache: false,
-        plan_ids: &plan_ids,
-        column_ids: &column_ids,
-        registry: &registry,
-        session_ctx: Some(session_ctx),
-    };
+    let state = PlanState::default();
+    let parts = BuilderParts { session_ctx: Some(session_ctx), ..state.parts(hooks, catalog, current_database, ctx) };
     let (mut plan, visits, opt_flag) = timed_build(ctx, || {
         parts.build(None, |builder| {
             let plan = builder.build_stmt(stmt)?;
@@ -517,18 +179,7 @@ pub fn statement_plan(
             let crate::common_plans::Plan::Logical(logical) = *select else {
                 unreachable!("buildImportInto supplies a logical SELECT");
             };
-            let logical = optimize_built_logical(
-                logical,
-                opt_flag,
-                catalog,
-                ctx,
-                false,
-                &plan_ids,
-                &column_ids,
-                &ctx.session_zone(),
-            )?;
-            let physical =
-                physical_plan_for_logical(&logical, &plan_ids, &column_ids, catalog, ctx)?;
+            let (_, physical, _) = parts.do_optimize(logical, opt_flag)?;
             import.select_plan = Some(Box::new(crate::common_plans::Plan::Physical(physical)));
         }
     }
@@ -547,36 +198,13 @@ pub fn import_query_plan(
     session_ctx: &dyn crate::plan_builder::stmt_build::SessionPlanContext,
 ) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, tidb_planner_core_base::PlanError>
 {
-    let plan_ids = PlanIdAllocator::new();
-    let column_ids = ColumnIdAllocator::new();
-    let registry = ScalarSubqueryRegistry::default();
-    let parts = BuilderParts {
-        hooks,
-        on_delete_root: None,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache: false,
-        plan_ids: &plan_ids,
-        column_ids: &column_ids,
-        registry: &registry,
-        session_ctx: Some(session_ctx),
-    };
+    let state = PlanState::default();
+    let parts = BuilderParts { session_ctx: Some(session_ctx), ..state.parts(hooks, catalog, current_database, ctx) };
     let (logical, opt_flag) = parts.build(None, |builder| {
         let logical = builder.build_query_stmt(query, false)?;
         Ok((logical, builder.get_opt_flag()))
     })?;
-    let logical = optimize_built_logical(
-        logical,
-        opt_flag,
-        catalog,
-        ctx,
-        false,
-        &plan_ids,
-        &column_ids,
-        &ctx.session_zone(),
-    )?;
-    physical_plan_for_logical(&logical, &plan_ids, &column_ids, catalog, ctx)
+    parts.do_optimize(logical, opt_flag).map(|(_, physical, _)| physical)
 }
 
 /// Go `planner.Optimize` for `ADMIN SHOW DDL JOBS [n] [WHERE ...]`:
@@ -589,36 +217,13 @@ pub fn physical_admin_show_ddl_jobs_plan(
     current_database: &str,
     ctx: &StmtContext,
 ) -> Result<PhysicalPlan, tidb_planner_core_base::PlanError> {
-    let plan_ids = PlanIdAllocator::new();
-    let column_ids = ColumnIdAllocator::new();
-    let registry = ScalarSubqueryRegistry::default();
-    let parts = BuilderParts {
-        hooks,
-        on_delete_root: None,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache: false,
-        plan_ids: &plan_ids,
-        column_ids: &column_ids,
-        registry: &registry,
-        session_ctx: None,
-    };
+    let state = PlanState::default();
+    let parts = state.parts(hooks, catalog, current_database, ctx);
     let (plan, opt_flag) = parts.build(None, |builder| {
         let plan = builder.build_admin_show_ddl_jobs(job_number, where_clause)?;
         Ok((plan, builder.get_opt_flag()))
     })?;
-    let logical = optimize_built_logical(
-        plan,
-        opt_flag,
-        catalog,
-        ctx,
-        false,
-        &plan_ids,
-        &column_ids,
-        &ctx.session_zone(),
-    )?;
-    physical_plan_for_logical(&logical, &plan_ids, &column_ids, catalog, ctx)
+    parts.do_optimize(plan, opt_flag).map(|(_, physical, _)| physical)
 }
 
 /// Go `buildDDL`'s `*ast.CreateViewStmt` arm over this catalog: the body is
@@ -633,21 +238,8 @@ pub fn build_create_view(
     current_database: &str,
     ctx: &StmtContext,
 ) -> Result<Vec<tidb_datatype::FieldType>, tidb_planner_core_base::PlanError> {
-    let plan_ids = PlanIdAllocator::new();
-    let column_ids = ColumnIdAllocator::new();
-    let registry = ScalarSubqueryRegistry::default();
-    let parts = BuilderParts {
-        hooks,
-        on_delete_root: None,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache: false,
-        plan_ids: &plan_ids,
-        column_ids: &column_ids,
-        registry: &registry,
-        session_ctx: None,
-    };
+    let state = PlanState::default();
+    let parts = state.parts(hooks, catalog, current_database, ctx);
     parts.build(None, |builder| {
         let plan = builder.build_create_view(view_schema, create)?;
         Ok(logical_column_types(&plan))
@@ -668,21 +260,8 @@ pub fn view_column_types(
     catalog: &SessionExtendedInfoSchema,
     ctx: &StmtContext,
 ) -> Result<Vec<Option<tidb_datatype::FieldType>>, tidb_planner_core_base::PlanError> {
-    let plan_ids = PlanIdAllocator::new();
-    let column_ids = ColumnIdAllocator::new();
-    let registry = ScalarSubqueryRegistry::default();
-    let parts = BuilderParts {
-        hooks,
-        on_delete_root: None,
-        catalog,
-        current_database: database,
-        ctx,
-        use_plan_cache: false,
-        plan_ids: &plan_ids,
-        column_ids: &column_ids,
-        registry: &registry,
-        session_ctx: None,
-    };
+    let state = PlanState::default();
+    let parts = state.parts(hooks, catalog, database, ctx);
     // Go builds the view on a system session, whose warnings stay there.
     let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
     parts.build(None, |builder| {
@@ -728,19 +307,7 @@ pub fn rewrite_statement_value(
     current_database: &str,
     ctx: &StmtContext,
 ) -> Result<tidb_expr::expression::Expression, tidb_planner_core_base::PlanError> {
-    BuilderParts {
-        hooks,
-        on_delete_root: None,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache: false,
-        plan_ids: &PlanIdAllocator::new(),
-        column_ids: &ColumnIdAllocator::new(),
-        registry: &ScalarSubqueryRegistry::default(),
-        session_ctx: None,
-    }
-    .build(None, |builder| {
+    PlanState::default().parts(hooks, catalog, current_database, ctx).build(None, |builder| {
         let mock_table_plan = builder.mock_table_plan_of(database, table);
         builder.rewrite_over_mock_table_plan(value, mock_table_plan)
     })
@@ -751,30 +318,19 @@ pub fn rewrite_statement_value(
 /// first.
 pub fn refusal_after_source(
     hooks: &dyn crate::optimize::PlanningHooks,
-    source: &tidb_ast::QueryStmt,
+    source: &tidb_ast::SelectStmt,
     refusal: tidb_planner_core_base::PlanError,
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
 ) -> tidb_planner_core_base::PlanError {
-    let parts = BuilderParts {
-        hooks,
-        on_delete_root: None,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache: false,
-        plan_ids: &PlanIdAllocator::new(),
-        column_ids: &ColumnIdAllocator::new(),
-        registry: &ScalarSubqueryRegistry::default(),
-        session_ctx: None,
-    };
+    let state = PlanState::default();
+    let parts = state.parts(hooks, catalog, current_database, ctx);
     // Go builds the read without a select list; a sequence has no column for
     // `*` to list.
-    let mut source = source.clone();
-    if let tidb_ast::QueryStmt::Select(select) = &mut source {
-        select.fields = vec![tidb_ast::SelectField::Expr { expr: tidb_ast::Expr::Int("1".into()), alias: None }].into();
-    }
+    let mut select = source.clone();
+    select.fields = vec![tidb_ast::SelectField::Expr { expr: tidb_ast::Expr::Int("1".into()), alias: None }].into();
+    let source = tidb_ast::QueryStmt::Select(Box::new(select));
     match crate::optimize::build_logical_plan(&parts, &source, None) {
         Ok((plan, ..)) => {
             plan.dismantle();
@@ -891,21 +447,8 @@ pub fn insert_plan(
     ),
     tidb_planner_core_base::PlanError,
 > {
-    let plan_ids = PlanIdAllocator::new();
-    let column_ids = ColumnIdAllocator::new();
-    let registry = ScalarSubqueryRegistry::default();
-    let parts = BuilderParts {
-        hooks,
-        on_delete_root: None,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache,
-        plan_ids: &plan_ids,
-        column_ids: &column_ids,
-        registry: &registry,
-        session_ctx: None,
-    };
+    let state = PlanState::default();
+    let parts = BuilderParts { use_plan_cache, ..state.parts(hooks, catalog, current_database, ctx) };
     // Go `buildLogicalPlan`: `builder.Build` of an INSERT optimizes its source
     // too.
     ctx.phase_durations().reset_rewrite_phase_info();
@@ -924,17 +467,7 @@ pub fn insert_plan(
                         .order_aware_join_reorder
                         .store(true, std::sync::atomic::Ordering::Release);
                 }
-                let logical = optimize_built_logical(
-                    logical,
-                    opt_flag,
-                    catalog,
-                    ctx,
-                    use_plan_cache,
-                    &plan_ids,
-                    &column_ids,
-                    &ctx.session_zone(),
-                )?;
-                physical_plan_for_logical(&logical, &plan_ids, &column_ids, catalog, ctx)
+                parts.do_optimize(logical, opt_flag).map(|(_, physical, _)| physical)
             },
             |target, on_duplicate_columns| {
                 let spec = crate::dml_optimize::FkPlanSpec {
@@ -944,7 +477,7 @@ pub fn insert_plan(
                     replace: insert.replace,
                     on_duplicate_cols: on_duplicate_columns.to_vec(),
                 };
-                crate::dml_optimize::build_fk_triggers(catalog, ctx, "Insert", &spec, &plan_ids)
+                crate::dml_optimize::build_fk_triggers(catalog, ctx, "Insert", &spec, &state.plan_ids)
                     .map_err(driver_error_to_plan)
             },
         )?;
@@ -957,7 +490,7 @@ pub fn insert_plan(
                 crate::masking_policy_restrict::record_masking_policy_row_read(
                     catalog,
                     ctx,
-                    &column_ids,
+                    &state.column_ids,
                     &ctx.session_zone(),
                     &tbl_info,
                 )?;
@@ -971,8 +504,7 @@ pub fn insert_plan(
     ctx.phase_durations().set_duration_rewrite(begin_rewrite.elapsed());
     let (visits, table_mode_check_tables) = visits;
     parts.keep_scalar_subqueries();
-    let registered = registry.borrow().clone();
-    Ok((built, visits, registered, table_mode_check_tables))
+    Ok((built, visits, state.into_scalar_subqueries(), table_mode_check_tables))
 }
 
 /// Go `buildInsert`'s expression phase over a SELECT supplied by the prepared
@@ -985,21 +517,8 @@ pub fn cached_insert_expressions(
     current_database: &str,
     ctx: &StmtContext,
 ) -> Result<crate::plan_builder::insert::InsertExpressions, tidb_planner_core_base::PlanError> {
-    let plan_ids = PlanIdAllocator::new();
-    let column_ids = ColumnIdAllocator::new();
-    let registry = ScalarSubqueryRegistry::default();
-    let parts = BuilderParts {
-        hooks,
-        on_delete_root: None,
-        catalog,
-        current_database,
-        ctx,
-        use_plan_cache: false,
-        plan_ids: &plan_ids,
-        column_ids: &column_ids,
-        registry: &registry,
-        session_ctx: None,
-    };
+    let state = PlanState::default();
+    let parts = state.parts(hooks, catalog, current_database, ctx);
     parts.build(None, |builder| {
         let target = builder.resolve_insert_target(insert)?;
         let select = match physical {

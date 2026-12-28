@@ -64,7 +64,6 @@ long	tidb-planner::extract_join_group	250
 long	tidb-planner::flatten_plan_children	163
 long	tidb-planner::lower_scalar_subqueries_below	326
 long	tidb-planner::optimize_apply	324
-long	tidb-planner::physical_dml_plan_and_scalar_subqueries_with_cache_mode	273
 long	tidb-planner::physical_optimize	195
 long	tidb-planner::resolve_indices_itself	308
 long	tidb-planner::rewrite_leaf_call	226

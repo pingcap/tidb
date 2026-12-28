@@ -1339,7 +1339,6 @@ words	tidb-executor-join::init_for_scan_row_table@base_semi_join.rs tidb-executo
 words	tidb-executor-join::run_tasks@index_lookup_hash_join.rs tidb-executor-join::run_tasks@index_lookup_join.rs	15
 words	tidb-executor-sortexec::close@lib.rs tidb-executor-sortexec::close@topn.rs	13
 words	tidb-executor-windows::append_frame_results tidb-executor-windows::produce	15
-words	tidb-executor::build_dml_visit_info tidb-planner::cached_dml_physical_plan	15
 words	tidb-executor::datum_i64 tidb-mvservice::datum_i64	6
 words	tidb-executor::decode_index_cmsketch tidb-stats-handle-storage::cmsketch_from_json	14
 words	tidb-executor::default tidb-stats::default	5

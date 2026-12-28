@@ -385,57 +385,22 @@ fn build_dml_visit_info(
     ctx: &crate::StmtContext,
     no_execution: bool,
 ) -> Result<Vec<tidb_planner::plan_builder::visit_info::VisitInfo>, DriverError> {
-    use {multi_dml_physical_plan, MultiDmlRef};
-    use super::planner_bridge::BuildVisits;
     let hooks = &super::planner_bridge::driver_hooks(catalog).with_no_execution(no_execution);
-    let mut visits = Vec::new();
-    let (operator, write, source, fk_spec) = match dml {
-        tidb_ast::DmlStmt::Update(update) => match update_source_query(update) {
-            Some(source) => (
-                "Update",
-                MultiDmlRef::Update(update),
-                source,
-                build_tbl_2_update_columns(update, current_db)?,
-            ),
-            None => {
-                let write = MultiDmlRef::Update(update);
-                multi_dml_physical_plan(hooks, write, catalog, current_db, ctx, BuildVisits::Collect(&mut visits))?;
-                return Ok(visits);
-            }
-        },
-        tidb_ast::DmlStmt::Delete(delete) => match delete_source_query(delete) {
-            Some(source) => (
-                "Delete",
-                MultiDmlRef::Delete(delete),
-                source,
-                fk_spec_for_delete(delete, current_db)?,
-            ),
-            None => {
-                let write = MultiDmlRef::Delete(delete);
-                multi_dml_physical_plan(hooks, write, catalog, current_db, ctx, BuildVisits::Collect(&mut visits))?;
-                return Ok(visits);
-            }
-        },
+    let write = match dml {
+        tidb_ast::DmlStmt::Update(update) => MultiDmlRef::Update(update),
+        tidb_ast::DmlStmt::Delete(delete) => MultiDmlRef::Delete(delete),
         // Go `buildInsert`: the source, then the VALUES lists and the ON
         // DUPLICATE assignments.
         tidb_ast::DmlStmt::Insert(insert) => {
             let (_, planned) = build_insert_plan(hooks, insert, catalog, current_db, ctx, false)?;
             return Ok(planned.visits);
         }
-        _ => return Ok(visits),
+        _ => return Ok(Vec::new()),
     };
-    physical_dml_plan_with_cache_mode(hooks, operator,
-        Some(&source),
-        Some(write),
-        catalog,
-        current_db,
-        ctx,
-        false,
-        std::slice::from_ref(&fk_spec),
-        None,
-        BuildVisits::Collect(&mut visits),
-        None,
-    )?;
+    let mut visits = Vec::new();
+    let state = tidb_planner::optimize::PlanState::default();
+    let parts = state.parts(hooks, catalog, current_db, ctx);
+    optimize_dml(&parts, write, super::planner_bridge::BuildVisits::Collect(&mut visits))?;
     Ok(visits)
 }
 
@@ -937,26 +902,9 @@ pub fn compile_update_plan(
             ));
         }
     }
-    let source = update_source_query(update);
     // Go `planner.Optimize`.
     let optimize = super::start_optimize_region();
-    let physical = match &update.kind {
-            tidb_ast::UpdateKind::Single(_) => physical_dml_plan(&crate::driver::planner_bridge::driver_hooks(catalog), "Update",
-                source.as_ref(),
-                MultiDmlRef::Update(update),
-                catalog,
-                current_db,
-                ctx,
-                &build_tbl_2_update_columns(update, current_db)?,
-            ),
-            tidb_ast::UpdateKind::Multi { .. } => multi_dml_physical_plan(&crate::driver::planner_bridge::driver_hooks(catalog), MultiDmlRef::Update(update),
-                catalog,
-                current_db,
-                ctx,
-                super::planner_bridge::BuildVisits::Check,
-            )
-            .map(|(plan, _)| plan),
-    }?;
+    let (physical, _) = super::optimize_dml_stmt(MultiDmlRef::Update(update), catalog, current_db, ctx)?;
     optimize.end();
     Ok(std::sync::Arc::new(physical))
 }
@@ -1091,7 +1039,7 @@ pub fn try_point_plan(
                 _ => (None, tidb_mysql::UpdatePriv),
             };
             match source {
-                Some(tidb_ast::QueryStmt::Select(select)) => (
+                Some(select) => (
                     PointPlanKind::Dml,
                     super::point_get_plan::try_dml_point_plan(
                         &select,
@@ -1110,7 +1058,7 @@ pub fn try_point_plan(
                         },
                     ),
                 ),
-                _ => (PointPlanKind::Other, Ok(None)),
+                None => (PointPlanKind::Other, Ok(None)),
             }
         }
         _ => (PointPlanKind::Other, Ok(None)),
@@ -1263,23 +1211,7 @@ pub fn compile_delete_plan(
     }
     // Go `planner.Optimize`.
     let optimize = super::start_optimize_region();
-    let physical = match &delete.kind {
-            tidb_ast::DeleteKind::Single(_) => physical_dml_plan(&crate::driver::planner_bridge::driver_hooks(catalog), "Delete",
-                source.as_ref(),
-                MultiDmlRef::Delete(delete),
-                catalog,
-                current_db,
-                ctx,
-                &fk_spec_for_delete(delete, current_db)?,
-            ),
-            tidb_ast::DeleteKind::Multi { .. } => multi_dml_physical_plan(&crate::driver::planner_bridge::driver_hooks(catalog), MultiDmlRef::Delete(delete),
-                catalog,
-                current_db,
-                ctx,
-                super::planner_bridge::BuildVisits::Check,
-            )
-            .map(|(plan, _)| plan),
-    }?;
+    let (physical, _) = super::optimize_dml_stmt(MultiDmlRef::Delete(delete), catalog, current_db, ctx)?;
     optimize.end();
     Ok(std::sync::Arc::new(physical))
 }
