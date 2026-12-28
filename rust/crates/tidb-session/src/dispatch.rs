@@ -1274,6 +1274,8 @@ impl Session {
             self.vars.statement_insert_id = 0;
             self.statement_kind = StatementKind::Select;
             self.statement_read_only = statement.is_read_only(true);
+            // With autocommit off the read joins a transaction.
+            self.begin_implicit_transaction()?;
             // Go `GetPlanFromPlanCache` step 3: a table changed since the
             // transaction began makes the cached plan stale, which replans.
             if self.in_transaction() && self.record_mdl_related_table_names(execution.plan().table_names(), statement.is_read_only(true))? {

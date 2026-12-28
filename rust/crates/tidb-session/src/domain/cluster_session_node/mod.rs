@@ -230,6 +230,7 @@ pub use node_services::{node_services, NodeServices};
 mod non_transactional_dml;
 mod plan_replayer_load;
 mod prefetch;
+mod prepared;
 mod record_set;
 use tidb_domain_core::schema_sync;
 mod statistics;
@@ -2125,9 +2126,8 @@ impl<'s> ClusterServerSession<'s> {
         // Go's `session.ExecuteStmt` region covers `Compile` and `runStmt`;
         // a query's record set is opened inside it and drained outside.
         let execute_stmt = tidb_tracing::begin_thread_region_scope("session.ExecuteStmt");
-        self.session.on_stmt_start(stmt);
-        self.lifecycle().on_provider_stmt_start(stmt)?;
-        self.begin_statement();
+        self.prepare_txn_ctx(stmt)?;
+        self.on_txn_manager_stmt_start(stmt)?;
         // A query or a write is compiled, and timed, where it is planned.
         let compile_started =
             (!matches!(stmt, Stmt::Query(_) | Stmt::Dml(_))).then(tidb_goruntime::time::Instant::now);
@@ -2166,31 +2166,37 @@ impl<'s> ClusterServerSession<'s> {
             self.session.update_telemetry_metric();
             outcome
         });
-        // Go `ExecuteStmt`'s deferred `OnStmtEnd`.
+        self.end_execute_stmt(stmt, executed, record_failure).map(Executed::Done)
+    }
+
+    /// The end of Go `ExecuteStmt` for a statement that answers no result
+    /// set: the deferred `OnStmtEnd`, the statement's count, and its error
+    /// appended to the statement context (`record_failure`), which Go
+    /// `TiDBContext.ExecuteStmt` does.
+    fn end_execute_stmt(
+        &mut self,
+        stmt: &Stmt,
+        executed: Result<WriteOutcome, MysqlError>,
+        record_failure: bool,
+    ) -> Result<WriteOutcome, MysqlError> {
         self.node.txn.events_mut().on_stmt_end();
-        match executed {
+        match &executed {
             Ok(outcome) => {
                 self.session.count_executed_statement();
-                self.session.set_statement_outcome(outcome);
-                Ok(Executed::Done(outcome))
+                self.session.set_statement_outcome(*outcome);
             }
+            // The data-conversion codes a DML filed as its own warning are
+            // not appended twice.
             Err(error) => {
-                // Go `TiDBContext.ExecuteStmt` appends the error to the
-                // statement context; the data-conversion codes a DML filed as
-                // its own warning are not appended twice.
                 if record_failure
                     && (matches!(stmt, Stmt::Ddl(_))
                         || !matches!(error.code, 1148 | 1210 | 1264 | 1265 | 1366 | 1406))
                 {
-                    self.session.record_ddl_failure(
-                        error.code,
-                        error.message.clone(),
-                        error.identity,
-                    );
+                    self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
                 }
-                Err(error)
             }
         }
+        executed
     }
 
     /// Finishes the parked statement over the client's file, which it reads
@@ -2223,579 +2229,6 @@ impl<'s> ClusterServerSession<'s> {
         self.session.select_database(name).map_err(MysqlError::from)
     }
 
-
-    /// Go `QueryCtx.Prepare` for any statement the binary protocol prepares.
-    pub fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
-        // Go's PREPARE reports no warning its plan raises; EXECUTE does.
-        let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
-        // Transaction control carries no markers and answers with no columns,
-        // so there is nothing to probe -- and probing it would RUN it, which
-        // for `ROLLBACK` means publishing the buffer this connection is about
-        // to discard. It is applied at EXECUTE, through
-        // [`Self::control_transaction`].
-        // Go `PrepareStmt`'s `loadCommonGlobalVariablesIfNeeded`.
-        self.session
-            .load_common_global_variables_if_needed()
-            .map_err(MysqlError::from)?;
-        let parsed = self.session.parse_and_reset_context_to_prepare(sql).map_err(MysqlError::from)?;
-        if classify_transaction_control_stmt(&parsed).is_some() {
-            if self.session.vars().enable_prepared_plan_cache() {
-                self.session.warn_skip_prepared_plan_cache(tidb_planner::plan_cacheable_checker::NOT_CACHEABLE_STATEMENT);
-            }
-            return Ok(PreparedGeneral::with_transaction_control(sql, parsed));
-        }
-        // Go `PrepareExec` plans against the transaction's infoschema
-        // (`GetTxnInfoSchema`): the latest schema outside a transaction, so a
-        // table another connection created since this one's last statement
-        // resolves.
-        self.rebuild_catalog_if_stale();
-        // The build reads inside the statement, as Go's `PrepareExec` does
-        // after `PrepareTxnCtx`: an uncorrelated subquery of a DML is
-        // evaluated while `buildInsert` / `buildUpdate` / `buildDelete` run.
-        let resource_group = self.session.current_resource_group().to_owned();
-        let prepared_ast =
-            self.probe_statement(StatementReadShape::Unknown, &resource_group, |session| {
-                session
-                    .prepare_ast_parsed(sql, parsed.clone())
-                    .map_err(MysqlError::from)
-            })?;
-        let kind = self.session.statement_kind_parsed(prepared_ast.statement());
-        if kind == StmtKind::Write {
-            // A prepared DDL is admitted here and executed at EXECUTE, so a
-            // refusal -- an unsupported shape, an unsupported column type --
-            // is reported at PREPARE, where Go reports it too. Its WARNINGS
-            // (a FLUSH STATS_DELTA's missing tables, lowering notes) are
-            // Go's execution-time ones: PREPARE shows only its plan-cache
-            // note, and EXECUTE routes the statement again.
-            let warnings_before = self.session.warnings().len();
-            // Go's PREPARE preprocesses and builds the statement; its
-            // privileges are EXECUTE's.
-            let executor = self
-                .session
-                .compile_statement_for_prepare(prepared_ast.statement())
-                .map_err(MysqlError::from)?;
-            self.route_for(prepared_ast.statement(), &executor)?;
-            self.session.truncate_warnings(warnings_before);
-            // Keep ordinary DML's parsed tree as well.  The MySQL binary
-            // protocol prepares YCSB's INSERT/UPDATE/DELETE once and then
-            // executes that handle thousands of times; throwing this tree
-            // away here would send every execution back through parse and
-            // SQL-text binding, defeating the prepared path's fixed-plan
-            // work.  Routed schema/account/ANALYZE statements still use their
-            // dedicated SQL route at EXECUTE and must not be run through the
-            // ordinary statement driver.
-            if !matches!(prepared_ast.statement(), tidb_ast::Stmt::Dml(_)) {
-                return Ok(PreparedGeneral::with_routed_ast(prepared_ast, &self.session.vars().current_db));
-            }
-            return Ok(PreparedGeneral::with_prepared_ast(prepared_ast, &self.session.vars().current_db));
-        }
-        Ok(PreparedGeneral::with_prepared_ast(prepared_ast, &self.session.vars().current_db))
-    }
-
-
-    /// Go `QueryCtx.ExecuteStmt` of a prepared statement with its parameter
-    /// `values`.
-    pub fn execute_general(
-        mut self,
-        statement: &PreparedGeneral,
-        values: &[tidb_param::PreparedValue],
-    ) -> Result<GeneralExecuteOutcome<'s>, MysqlError> {
-        self.node.txn.events_mut().begin_stmt();
-        self.session.restore_statement_variables();
-        self.session.reset_plan_cache_tracker();
-        // Go `PrepareTxnCtx`'s `decideTxnMode`, before the statement plans.
-        match statement.prepared_ast() {
-            Some(prepared) => self.session.decide_autocommit_statement_txn_mode(prepared.statement()),
-            None => self.session.set_autocommit_pessimistic_statement(false),
-        }
-        // Go `ExecutePreparedStmt` runs `ExecuteStmt`: `Compile`'s fresh
-        // `TelemetryInfo` and `runStmt`'s `updateTelemetryMetric`.
-        self.session.reset_telemetry_info();
-        if self.session.staleness_requires_read_only() || self.session.is_restricted_by_read_only_mode() {
-            self.check_prepared_read_only(statement)?;
-        }
-        let process_statement = self
-            .session
-            .retain_process_statement_with_digest(statement.sql(), statement.digest());
-        // A `BEGIN` is a `BEGIN` whichever protocol carried it. Run as an
-        // ordinary statement it would flip only the driver session's own flag
-        // and leave `self.node.txn.explicit()` unopened -- the two pieces of transaction
-        // state disagreeing, with every following statement reading at a fresh
-        // timestamp and a racing writer never detected. Routed here the state
-        // cannot diverge, whoever calls this.
-        if statement.template().is_none() {
-            // Go executes the prepared node, its values on its markers. Values
-            // that do not convert are reported by the lifecycle below.
-            let bound;
-            let parsed = match statement.transaction_control() {
-                Some(retained) => Some(retained),
-                None => {
-                    let template = statement.routed_ast().map(crate::PreparedAst::statement);
-                    bound = self
-                        .session
-                        .exec_binary_param(template, values)
-                        .ok()
-                        .zip(template)
-                        .and_then(|(params, template)| tidb_executor::bind_statement(template.clone(), &params).ok());
-                    bound.as_ref()
-                }
-            };
-            if let Some(parsed) = parsed.filter(|parsed| classify_transaction_control_stmt(parsed).is_some()) {
-                self.session.count_stmt_node(parsed);
-                self.session.set_binary_prepared_execution(true);
-                let result = self.control_transaction_parsed(statement.sql(), parsed);
-                self.session.set_binary_prepared_execution(false);
-                self.session.update_telemetry_metric();
-                result?;
-                self.session.count_executed_statement();
-                return Ok(GeneralExecuteOutcome::Write(WriteOutcome {
-                    affected_rows: 0,
-                    last_insert_id: 0,
-                }));
-            }
-            if let Some(parsed) = parsed {
-                self.session.set_binary_prepared_execution(true);
-                self.session.routed_uncacheable_reason = statement
-                    .routed_ast()
-                    .and_then(crate::PreparedAst::uncacheable_reason)
-                    .map(str::to_owned);
-                let result = self.execute_write_parsed(statement.sql(), parsed);
-                self.session.routed_uncacheable_reason = None;
-                self.session.set_binary_prepared_execution(false);
-                if let Some(outcome) = result? {
-                    self.session.set_statement_outcome(outcome);
-                    return Ok(GeneralExecuteOutcome::Write(outcome));
-                }
-            }
-        }
-        // Plan-cache validation must see the current schema before the read
-        // policy is declared. Rebuilding only inside the statement lifecycle
-        // would let a stale row-handle plan choose MaxTS and then fall back to
-        // a newly rebuilt, potentially multi-read plan.
-        self.rebuild_catalog_if_stale();
-        let schema_version = self
-            .session
-            .lock_catalog()
-            .map_err(MysqlError::from)?
-            .schema_version();
-        // Bind and classify against the catalog and transaction that this
-        // execution will use, not the state preceding the statement refresh.
-        let sql = statement.sql();
-        let prepared_ast = statement.prepared_ast();
-        let snapshot_ts_evaluator = prepared_ast.and_then(crate::PreparedAst::snapshot_ts_evaluator);
-        let charset_info = prepared_ast.map(|prepared| prepared.charset_info().clone());
-        let schema_unchanged = prepared_ast.is_some_and(|prepared| prepared.schema_version() == schema_version);
-        self.session.set_executing_prepared(snapshot_ts_evaluator, charset_info, schema_unchanged);
-        let retained = statement.template();
-        let (effective_template, binding) = retained.map_or((None, None), |template| {
-            let (effective, binding) = self.session.prepared_statement_with_binding(template, |session| {
-                session.exec_binary_param(Some(template), values).unwrap_or_default()
-            });
-            (Some(effective), binding)
-        });
-        let effective = effective_template.as_deref();
-        // Go `Compile` of the EXECUTE counts the prepared statement once its
-        // `Optimize` planned it: a cached plan when it binds, a rebuilt one
-        // when the compile boundary succeeds (counted once, however many
-        // attempts the statement takes).
-        let compiles = self.session.successful_compiles();
-        // The statement's resource group, resolved once for both its
-        // statement count and its context.
-        let resource_group = match effective {
-            Some(template) => self.session.statement_resource_group(template).into_owned(),
-            None => self
-                .session
-                .statement_resource_group_sql(statement.sql())
-                .map_err(MysqlError::from)?,
-        };
-        let mut stmt_node_count = effective.and_then(|template| {
-            // An EXECUTE counts its prepared statement, whose group is its own.
-            let same = !matches!(template, Stmt::Session(session) if matches!(&**session, tidb_ast::SessionStmt::Execute { .. }));
-            self.session.stmt_node_count_in_group(template, same.then_some(resource_group.as_str()))
-        });
-        self.prepare_statement_context(
-            &resource_group,
-            effective.is_some_and(|stmt| matches!(stmt, Stmt::Query(_))),
-        )?;
-        // Go `ExecuteStmt`: `PrepareTxnCtx`, then `ResetContextOfStmt` once,
-        // before `Compile`'s plan-cache lookup.
-        let is_write = match effective {
-            Some(template) => self.session.statement_kind_parsed(template) == StmtKind::Write,
-            None => self.session.statement_kind(&sql).map_err(MysqlError::from)? == StmtKind::Write,
-        };
-        if let Some(template) = effective {
-            if matches!(template, Stmt::Query(_)) {
-                // Go `executePlanCacheStmt`'s `ContextWithInitializedExecDetails`
-                // with `PlanCacheStmt`'s PREPARE-time NormalizedSQL & SQLDigest.
-                self.session.context_with_initialized_exec_details_with_source(statement.source());
-                self.session.on_stmt_start(template);
-                self.lifecycle().on_provider_stmt_start(template)?;
-            } else if is_write {
-                // Session finishes its scratch execution inside the durable
-                // storage attempt. Retain one observation until commit/retry
-                // has completed.
-                self.session
-                    .begin_prepared_routed_statement_observation_with_source(
-                        statement.source(),
-                        template,
-                        prepared_ast.map(crate::PreparedAst::shared_statement),
-                    );
-                // Go `ExecuteStmt`'s `onTxnManagerStmtStartOrRetry`, before
-                // `Compile`'s plan-cache lookup (whose miss warms the
-                // statement's provider up).
-                self.session.on_stmt_start(template);
-                self.lifecycle().on_provider_stmt_start(template)?;
-            }
-            self.session.set_binary_prepared_execution(true);
-            self.session.reset_context_of_prepared_stmt(
-                &sql,
-                template,
-                prepared_ast.map(crate::PreparedAst::shared_statement),
-            );
-            self.session.set_binary_prepared_execution(false);
-            // Go `GetPlanFromPlanCache` step 3, before the lookups below.
-            // The kept names are the retained statement's, not a binding's.
-            let kept = prepared_ast
-                .filter(|prepared| std::ptr::eq(prepared.statement(), template))
-                .map(crate::PreparedAst::table_names);
-            self.session
-                .update_prepared_tables_for_plan_cache(template, kept)
-                .map_err(MysqlError::from)?;
-        }
-        // Go `ExecuteStmt`'s `ExecBinaryParam`, under the statement context
-        // reset above. Its error is the statement's, reported inside the
-        // statement lifecycle that opens below.
-        let (params, mut generate_new_plan_error) = match self.session.exec_binary_param(effective, values) {
-            Ok(params) => (params, None),
-            Err(error) => (
-                Vec::new(),
-                Some(tidb_executor::compiler::GenerateNewPlanError { error, warnings: Vec::new() }),
-            ),
-        };
-        // A stale read plans afresh, as every other stale read here does
-        // (`prepared_plan_cache_environment`).
-        let cache_allowed = snapshot_ts_evaluator.is_none()
-            && effective.is_some_and(|template| {
-                self.session
-                    .prepared_plan_cache_allowed_for_statement(template)
-            });
-        // On a Go plan-cache miss, physical optimization first gives
-        // TryFastPlan this shape; the point plan it returns is what later
-        // cache hits rebuild. Do not substitute the generic SELECT tree for
-        // that point plan merely because both descriptors were retained.
-        // Go `generateNewPlan`'s error is the statement's; it too is
-        // reported inside that lifecycle.
-        // Go `ExecuteStmt` binds the transaction context (`PrepareTxnCtx`)
-        // before `Compile` consults the plan cache, so a miss planned there
-        // -- an uncorrelated subquery evaluated during optimization included
-        // -- reads the statement's snapshot. The candidate is bound inside
-        // the statement lifecycle below.
-        let candidate = cache_allowed.then(|| statement.plan_cache_stmt()).flatten();
-        let is_query = |plan: &&std::sync::Arc<tidb_executor::PlanCacheStmt>| matches!(plan.statement(), Stmt::Query(_));
-        let select_candidate = candidate.filter(is_query);
-        let fast_select = select_candidate.is_some();
-        // A cacheable prepared DML is looked up inside the statement
-        // lifecycle below, as a SELECT is: a miss's `Optimize` evaluates an
-        // uncorrelated subquery against the statement's snapshot (Go reads
-        // it through the provider `ExecuteStmt` started before `Compile`).
-        let dml_candidate = candidate.filter(|plan| !is_query(plan));
-        let direct_dml = dml_candidate.is_some();
-        let direct = fast_select || direct_dml;
-        // A retained SELECT a cached plan may serve only needs its values
-        // checked as a bind would (the same error, `generateNewPlan`'s); the
-        // read shape is the statement's structure, so no bound copy is made.
-        // A binding's rewritten statement is bound as before.
-        let checked_unbound = fast_select
-            && matches!(effective_template, Some(std::borrow::Cow::Borrowed(_)))
-            && prepared_ast.is_some();
-        if checked_unbound && generate_new_plan_error.is_none() {
-            if let Some(prepared) = prepared_ast {
-                if let Err(error) = tidb_executor::check_bind(prepared.marker_orders(), &params) {
-                    generate_new_plan_error = Some(tidb_executor::compiler::GenerateNewPlanError {
-                        error,
-                        warnings: Vec::new(),
-                    });
-                }
-            }
-        }
-        let bound_template = if (direct && !fast_select) || checked_unbound || generate_new_plan_error.is_some() {
-            None
-        } else {
-            // A statement whose values do not bind fails inside the
-            // lifecycle that opens below, like a plan `Compile` refuses.
-            effective.and_then(|template| {
-                tidb_executor::bind_statement(template.clone(), &params)
-                    .map_err(|error| {
-                        generate_new_plan_error =
-                            Some(tidb_executor::compiler::GenerateNewPlanError {
-                                error,
-                                warnings: Vec::new(),
-                            });
-                    })
-                    .ok()
-            })
-        };
-        let shape = if fast_select {
-            // A retained physical SELECT still needs the locking statement's
-            // fresh for-update snapshot and lock-value cache on every replay.
-            // The shape is structural: the unbound template has the bound
-            // statement's.
-            match prepared_ast.filter(|_| checked_unbound) {
-                Some(prepared) => tidb_executor::access_path::query_shape(prepared.has_lock_clause()),
-                None => bound_template.as_ref().map_or(StatementReadShape::Unknown, tidb_executor::access_path::statement_read_shape),
-            }
-        } else if direct_dml {
-            StatementReadShape::Write
-        } else {
-            bound_template.as_ref().map_or_else(
-                || self.session.statement_read_shape(&sql, &params),
-                tidb_executor::access_path::statement_read_shape,
-            )
-        };
-        if effective.is_some_and(|stmt| matches!(stmt, Stmt::Query(_))) {
-            let telemetry = self.session.statement_telemetry();
-            let result = self.open_statement_result(shape, &resource_group, |session| {
-                session.set_binary_prepared_execution(true);
-                // Go `Compile` counts the statement once a plan serves it:
-                // the retained SELECT's, or one `Optimize` builds. A retained
-                // plan that does not bind for these values serves nothing.
-                let mut cached_select_served = false;
-                let opened = (|| {
-                    if let Some(failure) = &generate_new_plan_error {
-                        return session.open_failed_generate_new_plan_for(
-                            effective.expect("a cached plan retains its statement"),
-                            &params,
-                            failure.clone(),
-                            prepared_ast
-                                .expect("a cached plan retains its definition"),
-                        );
-                    }
-                    let cached_select = match &select_candidate {
-                        Some(plan) => match session.get_plan_from_plan_cache(
-                            plan,
-                            &params,
-                            effective.expect("cacheable prepared SELECT retains a statement"),
-                            binding.as_ref(),
-                        ) {
-                            Ok(cached) => cached,
-                            // Go `generateNewPlan`'s error is the statement's.
-                            Err(failure) => {
-                                return session.open_failed_generate_new_plan_for(
-                                    effective.expect("a cached plan retains its statement"),
-                                    &params,
-                                    failure,
-                                    prepared_ast
-                                        .expect("a cached plan retains its definition"),
-                                );
-                            }
-                        },
-                        None => None,
-                    };
-                    if let Some(cached) = &cached_select {
-                        cached_select_served = true;
-                        session.open_prepared_record_set_for(
-                            cached,
-                            prepared_ast
-                                .expect("cached SELECT retains its definition"),
-                        )
-                    } else {
-                        // A point-plan identity miss rebuilds the ordinary bound plan.
-                        let bound = match &bound_template {
-                            Some(bound) => bound.clone(),
-                            None => tidb_executor::bind_statement(
-                                effective
-                                    .expect("prepared query retains its template")
-                                    .clone(),
-                                &params,
-                            )?,
-                        };
-                        if let Some(retained) = retained {
-                            session.hand_over_prepared_binding(binding.as_ref(), retained, &params)?;
-                        }
-                        session.open_bound_record_set_for(
-                            bound,
-                            prepared_ast
-                                .expect("prepared query retains its definition"),
-                        )
-                    }
-                })();
-                session.set_binary_prepared_execution(false);
-                if let (Some(binding), Ok(_)) = (&binding, &opened) {
-                    session.note_prepared_binding(binding);
-                }
-                if cached_select_served || session.successful_compiles() != compiles {
-                    if let Some(count) = stmt_node_count.take() {
-                        count.record();
-                    }
-                }
-                if opened.is_err() {
-                    session.close_context_of_prepared_stmt();
-                }
-                opened.map_err(|error| {
-                    MysqlError::from(prepared_ast.map_or_else(
-                        || error.clone(),
-                        |prepared| prepared.schema_change_error(schema_version, error.clone()),
-                    ))
-                })
-            });
-            telemetry.update_telemetry_metric();
-            let result = result?;
-            if let Some(prepared) = prepared_ast {
-                prepared.set_schema_version(schema_version);
-            }
-            telemetry.count_executed_statement();
-            return Ok(GeneralExecuteOutcome::Rows(match process_statement {
-                Some(statement) => result.with_process_statement(statement),
-                None => result,
-            }));
-        }
-        let observed_write = is_write && effective.is_some();
-        self.session.set_binary_prepared_execution(true);
-        if let Some(stmt) = effective {
-            self.session.set_statement_telemetry_info(stmt);
-        }
-        let attempt = self.with_prelocked_statement(shape, &resource_group, is_write, |session| {
-            if let Some(failure) = &generate_new_plan_error {
-                let prepared = prepared_ast
-                    .or(statement.routed_ast())
-                    .expect("a prepared statement retains its definition");
-                return session
-                    .run_failed_generate_new_plan_for(
-                        effective.unwrap_or(prepared.statement()),
-                        &params,
-                        failure.clone(),
-                        prepared,
-                    )
-                    .map_err(MysqlError::from);
-            }
-            if let Some(plan) = &dml_candidate {
-                let template = effective.expect("cacheable prepared DML retains a statement");
-                let prepared = prepared_ast
-                    .expect("direct prepared DML has its retained definition");
-                match session.get_plan_from_plan_cache(plan, &params, template, binding.as_ref()) {
-                    Ok(Some(cached)) => {
-                        return session.execute_cached_prepared_dml_for(&cached, prepared).map_err(MysqlError::from);
-                    }
-                    // Go `generateNewPlan`'s error is the statement's.
-                    Err(failure) => {
-                        return session
-                            .run_failed_generate_new_plan_for(template, &params, failure, prepared)
-                            .map_err(MysqlError::from);
-                    }
-                    // Not cacheable here: the statement compiles as a bound one.
-                    Ok(None) => {
-                        let bound = tidb_executor::bind_statement(template.clone(), &params)
-                            .map_err(|error| MysqlError::from(crate::DriverError::from(error)))?;
-                        if let Some(retained) = retained {
-                            session.hand_over_prepared_binding(binding.as_ref(), retained, &params).map_err(MysqlError::from)?;
-                        }
-                        return session.run_parsed_bound_owned_for(bound, prepared).map_err(MysqlError::from);
-                    }
-                }
-            }
-            if let Some(bound) = bound_template.as_ref().cloned() {
-                if let Some(retained) = retained {
-                    session.hand_over_prepared_binding(binding.as_ref(), retained, &params).map_err(MysqlError::from)?;
-                }
-                session
-                    .run_parsed_bound_owned_for(
-                        bound,
-                        prepared_ast
-                            .expect("a retained template has its prepared definition"),
-                    )
-                    .map_err(MysqlError::from)
-            } else {
-                let prepared = statement
-                    .routed_ast()
-                    .expect("a statement without a template is a routed one");
-                let bound = tidb_executor::bind_statement(prepared.statement().clone(), &params)
-                    .map_err(|error| MysqlError::from(crate::DriverError::from(error)))?;
-                session.run_parsed_bound_owned_for(bound, prepared).map_err(MysqlError::from)
-            }
-        });
-        let attempt = attempt.map_err(|error| match prepared_ast {
-            Some(prepared) => prepared_schema_change_error(prepared, schema_version, error),
-            None => error,
-        });
-        if attempt.is_ok() {
-            if let Some(prepared) = prepared_ast {
-                prepared.set_schema_version(schema_version);
-            }
-        }
-        self.session.set_binary_prepared_execution(false);
-        self.session.close_context_of_prepared_stmt();
-        self.session.update_telemetry_metric();
-        if direct || self.session.successful_compiles() != compiles {
-            if let Some(count) = stmt_node_count {
-                count.record();
-            }
-        }
-        if attempt.is_ok() {
-            if let Some(binding) = &binding {
-                self.session.note_prepared_binding(binding);
-            }
-            self.session.count_executed_statement();
-        }
-        if observed_write {
-            let affected_rows = match &attempt {
-                Ok(StmtOutput::Affected(count)) => *count,
-                _ => 0,
-            };
-            self.session.finish_routed_statement_observation_with_error(
-                attempt.is_ok(),
-                affected_rows,
-                attempt.as_ref().err().map(Into::into),
-            );
-        }
-        let output = attempt?;
-        let affected_rows = match &output {
-            StmtOutput::Affected(count) => *count,
-            StmtOutput::Rows { .. } | StmtOutput::Done(_) => 0,
-        };
-        if is_write {
-            self.session.add_statement_read_keys(affected_rows);
-        }
-        if let StmtOutput::Rows { columns, rows } = output {
-            let result = self.materialized_result(&columns, rows);
-            return Ok(GeneralExecuteOutcome::Rows(match process_statement {
-                Some(statement) => result.with_process_statement(statement),
-                None => result,
-            }));
-        }
-        let outcome = WriteOutcome {
-            affected_rows,
-            last_insert_id: self.session.statement_insert_id(),
-        };
-        self.session.set_statement_outcome(outcome);
-        Ok(GeneralExecuteOutcome::Write(outcome))
-    }
-
-    /// Whether a prepared statement may run where only reads may: Go
-    /// `validateStatementReadOnlyInStaleness` for a stale read, then
-    /// `planner.Optimize` -> `allowInReadOnlyMode` (plan-cache hits included).
-    #[cold]
-    #[inline(never)]
-    fn check_prepared_read_only(&self, statement: &PreparedGeneral) -> Result<(), MysqlError> {
-        let parsed;
-        let prepared = match statement.template().or_else(|| statement.transaction_control()) {
-            Some(retained) => Some(retained),
-            None => {
-                parsed = (*self.session).parse_statement(statement.sql()).ok();
-                parsed.as_ref()
-            }
-        };
-        self.session
-            .validate_execute_read_only_in_staleness(prepared)
-            .map_err(MysqlError::from)?;
-        match prepared {
-            Some(prepared) => self
-                .session
-                .validate_statement_read_only_mode(prepared)
-                .map_err(MysqlError::from),
-            None => Ok(()),
-        }
-    }
-
     /// The result set of a statement that answered its rows whole.
     #[cold]
     #[inline(never)]
@@ -2815,19 +2248,6 @@ impl<'s> ClusterServerSession<'s> {
             )
             .with_statement_output(&crate::domain::resultset_source::StatementStatus::of(&self.session))
     }
-}
-
-/// `error` as an EXECUTE reports it: what `prepared` maps it to when the
-/// schema has moved on since its PREPARE.
-#[cold]
-#[inline(never)]
-fn prepared_schema_change_error(prepared: &crate::PreparedAst, schema_version: u64, error: MysqlError) -> MysqlError {
-    let driver_error = tidb_driver_error::DriverError::from(error.clone());
-    let mapped = prepared.schema_change_error(schema_version, driver_error);
-    if mapped.clone().to_mysql_error().code != error.code {
-        return MysqlError::from(mapped);
-    }
-    error
 }
 
 /// The steps Go's `ExecuteStmt` takes for each statement kind, run by
@@ -2989,7 +2409,10 @@ impl<'s> ClusterServerSession<'s> {
             self.session.record_parse_failure(&error);
             MysqlError::from(error)
         })?;
-        self.execute_write_parsed(sql, &stmt)
+        Ok(match self.run_statement(sql, &stmt, false)? {
+            Executed::Done(outcome) => Some(outcome),
+            Executed::Query(_) | Executed::Trace => None,
+        })
     }
 
     /// One parse per command (Go `session.ParseSQL`, done by the connection
@@ -3077,29 +2500,17 @@ impl<'s> ClusterServerSession<'s> {
         Ok((rows, fields))
     }
 
-    /// [`Self::run_statement`] for a caller that runs a statement for its
-    /// OK outcome, opening a query itself when there is none.
-    pub(crate) fn execute_write_parsed(
-        &mut self,
-        sql: &str,
-        stmt: &Stmt,
-    ) -> Result<Option<WriteOutcome>, MysqlError> {
-        Ok(match self.run_statement(sql, stmt, false)? {
-            Executed::Done(outcome) => Some(outcome),
-            Executed::Query(_) | Executed::Trace => None,
-        })
-    }
-
-    /// Go `PrepareTxnCtx` and `ResetContextOfStmt`: once per statement,
-    /// before it is compiled.
-    fn begin_statement(&mut self) {
+    /// Go `PrepareTxnCtx`: once per statement, before it starts on the
+    /// transaction's provider and is compiled.
+    fn prepare_txn_ctx(&mut self, stmt: &Stmt) -> Result<(), MysqlError> {
         // Go builds a fresh `TxnCtx` -- membuffer and GLOBAL temporary rows --
         // for every statement no transaction continues into: neither this
         // node's explicit transaction nor one the session itself opened.
-        if self.node.txn.explicit().is_none() {
+        let continues = self.node.txn.explicit().is_some();
+        if !continues {
             self.session.start_statement_transaction_scope();
         }
-        self.session.count_txn_statement(self.node.txn.explicit().is_none());
+        self.session.count_txn_statement(!continues);
         // No plan the previous statement compiled outlives it.
         self.session.clear_precompiled_statement();
         // A statement without a query result leaves no result field names.
@@ -3108,6 +2519,24 @@ impl<'s> ClusterServerSession<'s> {
         // chooses a statement snapshot. Keep schema refresh ahead of routing,
         // access-shape classification, and the statement lifecycle.
         self.rebuild_catalog_if_stale();
+        // With autocommit off a statement over rows enters the transaction it
+        // may activate.
+        if continues
+            || self.session.is_autocommit()
+            || !matches!(stmt, Stmt::Dml(_)) && self.session.statement_kind_parsed(stmt) == StmtKind::Write
+        {
+            return Ok(());
+        }
+        let resource_group = self.session.statement_resource_group(stmt).into_owned();
+        let is_write = self.session.statement_read_shape_bound(stmt) == StatementReadShape::Write;
+        self.prepare_statement_context(&resource_group, !is_write)
+            .map_err(|error| self.record_statement_failure(error))
+    }
+
+    /// Go `ExecuteStmt`'s `onTxnManagerStmtStartOrRetry`.
+    fn on_txn_manager_stmt_start(&mut self, stmt: &Stmt) -> Result<(), MysqlError> {
+        self.session.on_stmt_start(stmt);
+        self.lifecycle().on_provider_stmt_start(stmt)
     }
 
     /// Go `executor.Compiler.Compile` as this node runs it: the plan kind
@@ -3260,7 +2689,7 @@ impl<'s> ClusterServerSession<'s> {
     }
 
     /// Go's `runStmt` for a statement that answers a result set.
-    fn open_query(mut self, sql: &str, stmt: &Stmt) -> Result<QueryResult<'s>, MysqlError> {
+    fn open_query(self, sql: &str, stmt: &Stmt) -> Result<QueryResult<'s>, MysqlError> {
         if let Stmt::Dml(dml) = stmt {
             if let tidb_ast::DmlStmt::Batch(batch) = dml.as_ref() {
                 return self.run_non_transactional_dml(batch);
@@ -3278,16 +2707,10 @@ impl<'s> ClusterServerSession<'s> {
         };
         let resource_group = self.session.statement_resource_group(stmt).into_owned();
         let shape = self.session.statement_read_shape_bound(stmt);
-        self.session.on_stmt_start(stmt);
-        self.lifecycle().on_provider_stmt_start(stmt)?;
-        // Go `ExecuteStmt`'s deferred `OnStmtEnd`: a query's ExecuteStmt
-        // returns its record set before the rows are read.
-        self.node.txn.events_mut().on_stmt_end();
-        let telemetry = self.session.statement_telemetry();
         // Go `ExecuteStmt` compiles a locking SELECT once; its
         // `handlePessimisticLockError` re-opens the compiled plan.
         self.session.forget_exec_stmt();
-        let result = self.open_statement_result(shape, &resource_group, |session| {
+        self.run_stmt(shape, &resource_group, process_statement, |session| {
             match session.take_retry_exec_stmt().map(|kept| *kept) {
                 Some(crate::dispatch::ExecStmt::Query(compiled)) => {
                     session.open_compiled_query_retry(Box::new(compiled), sql)
@@ -3295,7 +2718,24 @@ impl<'s> ClusterServerSession<'s> {
                 _ => session.open_record_set_parsed(stmt.clone(), sql),
             }
             .map_err(MysqlError::from)
-        });
+        })
+    }
+
+    /// The end of Go `ExecuteStmt` for a statement that answers a result
+    /// set, which `open` compiles and opens; every attempt of a locking read
+    /// calls it again.
+    fn run_stmt(
+        mut self,
+        shape: StatementReadShape,
+        resource_group: &str,
+        process_statement: Option<crate::process::ProcessStatementGuard>,
+        open: impl FnMut(&mut Session) -> Result<crate::OpenedStatement, MysqlError>,
+    ) -> Result<QueryResult<'s>, MysqlError> {
+        // Go `ExecuteStmt`'s deferred `OnStmtEnd`: it returns the record set
+        // before the rows are read.
+        self.node.txn.events_mut().on_stmt_end();
+        let telemetry = self.session.statement_telemetry();
+        let result = self.open_statement_result(shape, resource_group, open);
         // Go `runStmt`'s `updateTelemetryMetric` after `Exec` opened the
         // record set (once, whatever retries it took), and `ExecuteStmt`'s
         // count when it succeeded.

@@ -1255,7 +1255,10 @@ impl Session {
     /// transaction itself -- the cluster node, whose explicit transaction is
     /// its own and which knows no transaction continues into this statement.
     pub fn reset_transaction_scope(&mut self) {
-        self.staged_writes = std::sync::Arc::default();
+        match std::sync::Arc::get_mut(&mut self.staged_writes) {
+            Some(writes) => writes.clear(),
+            None => self.staged_writes = std::sync::Arc::default(),
+        }
     }
 
     /// Runs one DML statement over the catalog this statement sees.
