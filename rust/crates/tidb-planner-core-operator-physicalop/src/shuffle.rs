@@ -82,23 +82,6 @@ impl PhysicalShuffle {
         ))
     }
 
-    /// Owned shuffle metadata; the normal plan walk accounts for children.
-    pub fn memory_usage(&self) -> i64 {
-        self.base.base.memory_usage()
-            + (std::mem::size_of::<Self>() - std::mem::size_of::<BasePhysicalPlan>()) as i64
-            + ((self.tails.capacity() + self.data_sources.capacity()) * std::mem::size_of::<i32>())
-                as i64
-            + (self.by_item_arrays.capacity() * std::mem::size_of::<Vec<Expression>>()) as i64
-            + self
-                .by_item_arrays
-                .iter()
-                .map(|items| {
-                    (items.capacity() * std::mem::size_of::<Expression>()) as i64
-                        + items.iter().map(Expression::memory_usage).sum::<i64>()
-                })
-                .sum::<i64>()
-    }
-
     /// Go `PhysicalShuffle.ResolveIndices`'s by-item half: binds each data
     /// source's sort items to that source's schema.
     pub fn resolve_by_items(&mut self) -> Result<(), PlanError> {

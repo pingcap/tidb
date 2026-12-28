@@ -4357,7 +4357,7 @@ impl PhysicalPlan {
         let mut total = 0;
         let mut stack = vec![self];
         while let Some(node) = stack.pop() {
-            total += memory::go_node_memory_usage(node);
+            total += memory::node_memory_usage(node);
             for child in node.children() {
                 stack.push(child);
             }
