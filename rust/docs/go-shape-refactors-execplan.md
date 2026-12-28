@@ -112,7 +112,9 @@ Steps:
      candidates `find_best_task/exhaust_physical_plans.rs` and the operators' files in
      `tidb-planner-core-operator-physicalop`, the cost model `plan_cost_ver1.rs` and
      `plan_cost_ver2.rs` over the state in `find_best_task/coster.rs`;
-  d. the connection and SHOW: `serve_connection_inner` (563), `fetch_show`;
+  d. (done) the connection is `clientConn` in `conn.rs`, `conn_stmt.rs` and
+     `conn_stmt_retry.rs`; `show/exec.rs` is `ShowExec.fetchAll` over one function
+     per SHOW; the columns of fixed results are in `tidb-planner/src/show_schema.rs`;
   e. executor building: `build_with_state` (478); then the rest by size.
   Not here: functions P3 removes or rewrites (`copy_statement_vars`,
   `execute_general`, `plan_and_execute_parsed_statement`).
