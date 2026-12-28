@@ -37,26 +37,6 @@ use crate::StmtOutput;
 
 use tidb_hack::GoToLower;
 
-/// A statement's privilege checks ([`StmtCtxSession::statement_privilege_checks`]).
-/// `None` is a session that enforces no privileges (Go's nil manager).
-#[derive(Clone)]
-pub struct StatementPrivilegeChecks {
-    /// Go `privilege.HasExplicitReplicaWriterAdmin` /
-    /// `CanWriteReadOnlySchema` for this session (bf712cf67f6).
-    pub schema_read_only_write: Option<tidb_sessionctx::SchemaReadOnlyWriteCheck>,
-    /// Go `PrivilegeChecker.RequestDynamicVerification` for checks Go makes
-    /// while building and evaluating an extension function.
-    pub dynamic: Option<tidb_sessionctx::DynamicPrivilegeCheck>,
-    /// Go `privilege.Manager.RequestVerificationWithUser` for the planner's
-    /// view expansion: whether an account -- matched against the stored ones
-    /// by host pattern, with its default roles -- holds a privilege.
-    pub view_definer: Option<tidb_sessionctx::ViewDefinerPrivilegeCheck>,
-    /// Go `privilege.Manager.RequestVerification(activeRoles, ...)` for the
-    /// planner: whether this session's account, with its active roles, holds
-    /// a privilege.
-    pub session: Option<crate::SessionPrivilegeCheck>,
-}
-
 /// The statement context's SESSION-VARIABLE half: what Go's
 /// `ResetContextOfStmt` and the planner read off `SessionVars`' typed fields
 /// (`AllowWriteRowID`, `CTEMaxRecursionDepth`, `SQLMode`...), each maintained
@@ -1678,6 +1658,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_tiflash_fine_grained_shuffle(tiflash_fine_grained_shuffle_session_live(self.session_vars()))
                 .with_runtime_filter_types(runtime_filter_types_live(self.session_vars()))
                 .with_cartesian_join_order_threshold(self.session_vars().cartesian_join_order_threshold())
+                .with_select_limit(snapshot.select_limit)
+                .with_allow_tiflash_fallback(snapshot.extra.allow_tiflash_fallback)
                 .with_stats_load_sync_wait_ms(self.session_vars().stats_load_sync_wait())
                 .with_ddl_job_context(
                     self.ddl_cdc_write_source(),
@@ -1946,7 +1928,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         });
         self.statement_result_authority_ref()
             .replace(Some(result_authority));
-        let privilege_checks = self.statement_privilege_checks();
         // The session scope: this generation's handle while the statement's
         // resource group and engines are the ones it was built with (one
         // reference count, not one per value), else a new one.
@@ -2003,7 +1984,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             shared: Arc::clone(self.stmt_ctx_shared()),
             mpp_query_info: Arc::clone(self.mpp_query_info_ref()),
             mpp_server_id: (self.server_id_getter_ref())(),
-            allow_tiflash_fallback: snapshot.extra.allow_tiflash_fallback,
             handles: self.statement_session_handles(),
             kv_exec_counter: self.statement_kv_exec_counter(),
             runaway: Arc::clone(self.statement_runaway_ref()),
@@ -2017,11 +1997,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             txn_store: self.txn_store(),
             sequences: Some(self.sequence_snapshot()),
             scope,
-            select_limit: snapshot.select_limit,
-            dynamic_privilege: privilege_checks.dynamic,
-            schema_read_only_write: privilege_checks.schema_read_only_write,
-            view_definer_privilege: privilege_checks.view_definer,
-            session_privilege: privilege_checks.session,
+            privilege_checks: self.statement_privilege_checks(),
             mdl_related_table: self.mdl_related_table_recorder(),
             statement_handles: Some(tidb_sessionctx::StatementHandles {
                 process_plan_info: Some(Arc::clone(self.process_plan_info_ref())),
@@ -2774,8 +2750,8 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
         None
     }
     /// The statement's privilege checks, built over one reading of the
-    /// session's account ([`StatementPrivilegeChecks`]).
-    fn statement_privilege_checks(&self) -> StatementPrivilegeChecks;
+    /// session's account ([`tidb_sessionctx::StatementPrivilegeChecks`]).
+    fn statement_privilege_checks(&self) -> Arc<tidb_sessionctx::StatementPrivilegeChecks>;
     /// Go SessionVars.ConstraintCheckInPlacePessimistic, read live per statement.
     fn pessimistic_constraint_check_in_place(&self) -> bool;
     /// The node's followed cluster schema version, or 0 for a tier with no

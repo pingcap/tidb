@@ -641,18 +641,18 @@ fn statement_privilege_checks_are_reused_until_an_input_changes() {
         root.run(sql).unwrap();
     }
     let mut u1 = session_as(&registry, root.shared_catalog(), "u1", "%");
-    let select = |checks: &tidb_executor::stmt_ctx_build::StatementPrivilegeChecks| {
+    let select = |checks: &tidb_sessionctx::StatementPrivilegeChecks| {
         (checks.session.as_ref().expect("an enforcing session"))("test", "t", "", tidb_mysql::SelectPriv)
     };
     let first = u1.statement_privilege_checks();
     let again = u1.statement_privilege_checks();
-    assert!(std::sync::Arc::ptr_eq(first.session.as_ref().unwrap(), again.session.as_ref().unwrap()));
+    assert!(std::sync::Arc::ptr_eq(&first, &again));
     assert!(!select(&again), "r1 is not active");
     root.run("grant insert on test.t to u1").unwrap();
     assert!((again.session.as_ref().unwrap())("test", "t", "", tidb_mysql::InsertPriv), "kept checks read grants live");
     u1.run("set role all").unwrap();
     let with_role = u1.statement_privilege_checks();
-    assert!(!std::sync::Arc::ptr_eq(first.session.as_ref().unwrap(), with_role.session.as_ref().unwrap()));
+    assert!(!std::sync::Arc::ptr_eq(&first, &with_role));
     assert!(select(&with_role), "the active role grants SELECT");
     u1.run("set role none").unwrap();
     assert!(!select(&u1.statement_privilege_checks()));

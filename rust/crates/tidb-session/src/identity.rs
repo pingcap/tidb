@@ -183,7 +183,7 @@ impl Session {
     /// they captured is unchanged: the identity, the registry handle (whose
     /// tables they read live), the active roles and the bypass flag, plus the
     /// [`PrivilegeExtras`] fields, whose setters drop them.
-    pub(crate) fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
+    pub(crate) fn statement_privilege_checks(&self) -> Arc<tidb_sessionctx::StatementPrivilegeChecks> {
         let identity = self.vars.user.as_ref();
         let roles = self.active_roles();
         let mut cached = self.privilege_extras.checks.write();
@@ -198,23 +198,23 @@ impl Session {
                     _ => false,
                 }
         }) {
-            return cached.checks.clone();
+            return Arc::clone(&cached.checks);
         }
         let account = self.statement_account();
         let enforced = account.as_ref().filter(|_| !self.privilege_bypassed);
-        let checks = tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
+        let checks = Arc::new(tidb_sessionctx::StatementPrivilegeChecks {
             schema_read_only_write: self.schema_read_only_write_check_over(account.clone()),
             dynamic: enforced.map(dynamic_privilege_check_over),
             view_definer: enforced.map(view_definer_privilege_check_over),
             session: enforced.map(session_privilege_check_over),
-        };
+        });
         *cached = Some(CachedPrivilegeChecks {
             identity: identity.cloned(),
             registry: self.privileges.clone(),
             roles: roles.to_vec(),
             bypassed: self.privilege_bypassed,
             schema_read_only_bypass: self.vars.schema_read_only_bypass.clone(),
-            checks: checks.clone(),
+            checks: Arc::clone(&checks),
         });
         checks
     }
@@ -2121,7 +2121,7 @@ struct CachedPrivilegeChecks {
     roles: Vec<tidb_privilege::Account>,
     bypassed: bool,
     schema_read_only_bypass: Vec<String>,
-    checks: tidb_executor::stmt_ctx_build::StatementPrivilegeChecks,
+    checks: Arc<tidb_sessionctx::StatementPrivilegeChecks>,
 }
 
 pub(crate) struct StatementAccount {

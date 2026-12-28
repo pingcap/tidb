@@ -712,7 +712,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Some(access)
     }
 
-    fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
+    fn statement_privilege_checks(&self) -> std::sync::Arc<tidb_sessionctx::StatementPrivilegeChecks> {
         Session::statement_privilege_checks(self)
     }
 

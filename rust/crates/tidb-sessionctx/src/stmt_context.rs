@@ -1549,8 +1549,6 @@ pub struct StmtContextSessionState {
     pub kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
     /// Current domain/server-info identity used when building MPP executors.
     pub mpp_server_id: u64,
-    /// Whether TiFlash errors may fall back to TiKV, disabling MPP recovery.
-    pub allow_tiflash_fallback: bool,
     /// Go `StmtCtx.RunawayChecker`, derived once the statement is planned.
     pub runaway: Arc<StatementRunaway>,
     /// The current transaction's (or, in autocommit, current statement's)
@@ -1565,23 +1563,8 @@ pub struct StmtContextSessionState {
     pub txn_store: Option<Arc<dyn tidb_kv::storage::TableStorage>>,
     /// Current catalog sequence snapshot; `None` reaches no sequence.
     pub sequences: Option<Arc<dyn SequenceSchema>>,
-    /// Go `SessionVars.SelectLimit`, used to suppress the fast point-plan path.
-    pub select_limit: u64,
-    /// The session's dynamic-privilege answer (Go's `PrivilegeChecker`
-    /// property); `None` is an unrestricted session.
-    pub dynamic_privilege: Option<DynamicPrivilegeCheck>,
-    /// Go `privilege.HasExplicitReplicaWriterAdmin` (`None` asked) and
-    /// `privilege.CanWriteReadOnlySchema` (`Some(database)`) for this
-    /// session (bf712cf67f6); `None` answers false to both.
-    pub schema_read_only_write: Option<SchemaReadOnlyWriteCheck>,
-    /// Go `RequestVerificationWithUser`, which the planner asks for a
-    /// `SQL SECURITY DEFINER` view's definer; `None` is a session that
-    /// enforces no privileges.
-    pub view_definer_privilege: Option<ViewDefinerPrivilegeCheck>,
-    /// Go `RequestVerification(activeRoles, ...)`, which the planner asks for
-    /// the session's own account while it expands a view under EXPLAIN;
-    /// `None` is a session that enforces no privileges.
-    pub session_privilege: Option<SessionPrivilegeCheck>,
+    /// The session's privilege answers.
+    pub privilege_checks: Arc<StatementPrivilegeChecks>,
     /// Go `SessionVars.GetRelatedTableForMDL()` as the planner fills it for
     /// this statement (`tryLockMDLAndUpdateSchemaIfNecessary`); `None` when the
     /// statement locks nothing (no metadata-lock gate, or Go's autocommit
@@ -1664,18 +1647,13 @@ impl Default for StmtContextSessionState {
             handles: Arc::default(),
             kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle::default(),
             mpp_server_id: 0,
-            allow_tiflash_fallback: false,
             runaway: Arc::default(),
             staged_writes: Arc::default(),
             txn_temporary_tables: Arc::default(),
             txn_cached_tables: Arc::default(),
             txn_store: None,
             sequences: None,
-            select_limit: u64::MAX,
-            dynamic_privilege: None,
-            schema_read_only_write: None,
-            view_definer_privilege: None,
-            session_privilege: None,
+            privilege_checks: StatementPrivilegeChecks::none(),
             mdl_related_table: None,
             statement_handles: None,
             locked_tables: None,
@@ -1836,8 +1814,41 @@ impl Default for StmtSessionHandles {
 /// an extension function asks it while building and evaluating.
 pub type DynamicPrivilegeCheck = Arc<dyn Fn(&str, bool) -> bool + Send + Sync>;
 
-/// See [`StmtContextSessionState::schema_read_only_write`].
+/// See [`StatementPrivilegeChecks::schema_read_only_write`].
 pub type SchemaReadOnlyWriteCheck = Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
+
+/// What Go's planner and expressions ask the session's privilege manager.
+/// The session builds it once per account, role set and registry; its
+/// statements share it. `None` is a session that enforces no privileges
+/// (Go's nil manager).
+#[derive(Clone, Default)]
+pub struct StatementPrivilegeChecks {
+    /// Go `privilege.HasExplicitReplicaWriterAdmin` (`None` asked) and
+    /// `privilege.CanWriteReadOnlySchema` (`Some(database)`) for this
+    /// session (bf712cf67f6); `None` answers false to both.
+    pub schema_read_only_write: Option<SchemaReadOnlyWriteCheck>,
+    /// Go `PrivilegeChecker.RequestDynamicVerification` for checks Go makes
+    /// while building and evaluating an extension function.
+    pub dynamic: Option<DynamicPrivilegeCheck>,
+    /// Go `RequestVerificationWithUser`, which the planner asks for a
+    /// `SQL SECURITY DEFINER` view's definer -- matched against the stored
+    /// accounts by host pattern, with its default roles.
+    pub view_definer: Option<ViewDefinerPrivilegeCheck>,
+    /// Go `RequestVerification(activeRoles, ...)`, which the planner asks for
+    /// the session's own account while it expands a view under EXPLAIN.
+    pub session: Option<SessionPrivilegeCheck>,
+}
+
+impl StatementPrivilegeChecks {
+    /// No checks, one handle per thread.
+    #[must_use]
+    pub fn none() -> Arc<Self> {
+        thread_local! {
+            static NONE: Arc<StatementPrivilegeChecks> = Arc::default();
+        }
+        NONE.try_with(Arc::clone).unwrap_or_default()
+    }
+}
 
 /// See [`StmtSessionHandles::schema_read_only_activation`].
 pub type SchemaReadOnlyActivation =
@@ -2105,12 +2116,13 @@ impl tidb_sessionexpr::PropSessionContext for StmtContext {
     }
 
     fn get_privilege_manager(&self) -> Option<Arc<dyn tidb_sessionexpr::PrivilegeManager>> {
-        if self.session_privilege.is_none() && self.dynamic_privilege.is_none() {
+        let checks = &self.privilege_checks;
+        if checks.session.is_none() && checks.dynamic.is_none() {
             return None;
         }
         Some(Arc::new(SessionPrivilegeChecker {
-            session: self.session_privilege.clone(),
-            dynamic: self.dynamic_privilege.clone(),
+            session: checks.session.clone(),
+            dynamic: checks.dynamic.clone(),
         }))
     }
 
@@ -2574,6 +2586,11 @@ pub struct StmtVars {
     ddl_session_alias: String,
     /// Go `SessionVars.StatsLoadSyncWait`, in milliseconds.
     stats_load_sync_wait_ms: u64,
+    /// Go `SessionVars.SelectLimit`; `u64::MAX` is the unlimited sentinel. It
+    /// suppresses the fast point-plan path.
+    select_limit: u64,
+    /// Whether TiFlash errors may fall back to TiKV, disabling MPP recovery.
+    allow_tiflash_fallback: bool,
     /// The scanner's client and connection encodings (Go `GetParseParams`)
     /// for a re-parse of the CLIENT's statement text, which arrives in the
     /// client's character set. The default (utf8mb4) is right for text this
@@ -2613,7 +2630,6 @@ pub struct StmtContextData {
     /// [`StmtContextSessionState::mpp_query_info`]; released in the pool.
     mpp_query_info: LentToStatement<tidb_kv::mpp_query::MppQueryInfo>,
     mpp_server_id: u64,
-    allow_tiflash_fallback: bool,
     /// Go `StatementContext.CtxID`, unique for each newly created statement.
     context_id: u64,
     /// Go's `StaticWarnHandler` entries: a LEVEL, a code and a message.
@@ -2719,26 +2735,8 @@ pub struct StmtContextData {
     tiflash_replica_read: tidb_tiflash::ReplicaRead,
     /// Go `StmtCtx.TiFlashEngineRemovedDueToStrictSQLMode`.
     tiflash_engine_removed_due_to_strict_sql_mode: bool,
-    /// Go `SessionVars.SelectLimit`; `u64::MAX` is the unlimited sentinel.
-    select_limit: u64,
-    /// The session's dynamic-privilege answer (Go's `PrivilegeChecker`
-    /// property); `None` is an unrestricted session.
-    dynamic_privilege: Option<DynamicPrivilegeCheck>,
-    /// Go `privilege.HasExplicitReplicaWriterAdmin` (`None` asked) and
-    /// `privilege.CanWriteReadOnlySchema` (`Some(database)`) for this
-    /// session (bf712cf67f6); `None` answers false to both.
-    schema_read_only_write: Option<SchemaReadOnlyWriteCheck>,
-    /// Go `sequenceOperator.checkReadOnly`'s refusal (bf712cf67f6): the
-    /// latest schema's read-only flag for a sequence's database, unless the
-    /// session may write it.
-    /// Go `RequestVerificationWithUser`, which the planner asks for a
-    /// `SQL SECURITY DEFINER` view's definer; `None` is a session that
-    /// enforces no privileges.
-    view_definer_privilege: Option<ViewDefinerPrivilegeCheck>,
-    /// Go `RequestVerification(activeRoles, ...)`, which the planner asks for
-    /// the session's own account while it expands a view under EXPLAIN;
-    /// `None` is a session that enforces no privileges.
-    session_privilege: Option<SessionPrivilegeCheck>,
+    /// The session's privilege answers, shared by its statements.
+    privilege_checks: Arc<StatementPrivilegeChecks>,
     /// Go `privilege.GetPrivilegeManager(sctx)` as `planner.optimize`'s
     /// `CheckPrivilege` reaches it after `PlanBuilder.Build`: the executor's
     /// `table_privilege::PlanPrivilegeCheck`, behind `Any` because its
@@ -4113,6 +4111,20 @@ context_configuration! {
 }
 
 stmt_vars_configuration! {
+    /// Sets `@@sql_select_limit` for this statement.
+    #[must_use]
+    pub fn with_select_limit(mut self, limit: u64) -> Self {
+        self.select_limit = limit;
+        self
+    }
+
+    /// Sets whether TiFlash errors may fall back to TiKV.
+    #[must_use]
+    pub fn with_allow_tiflash_fallback(mut self, allowed: bool) -> Self {
+        self.allow_tiflash_fallback = allowed;
+        self
+    }
+
     /// Sets `@@tidb_opt_cartesian_join_order_threshold` for this statement.
     #[must_use]
     pub fn with_cartesian_join_order_threshold(mut self, threshold: f64) -> Self {
@@ -4936,7 +4948,6 @@ statement_context_fields! {
             shared: LentToStatement(Some(session.shared)),
             mpp_query_info: LentToStatement(Some(session.mpp_query_info)),
             mpp_server_id: session.mpp_server_id,
-            allow_tiflash_fallback: session.allow_tiflash_fallback,
             client_error_count: 0,
             client_warning_count: 0,
             context_id: next_statement_context_id(),
@@ -4975,11 +4986,7 @@ statement_context_fields! {
                 tidb_vardef::defaults::DEF_TIFLASH_REPLICA_READ,
             ),
             tiflash_engine_removed_due_to_strict_sql_mode: false,
-            select_limit: session.select_limit,
-            dynamic_privilege: session.dynamic_privilege,
-            schema_read_only_write: session.schema_read_only_write,
-            view_definer_privilege: session.view_definer_privilege,
-            session_privilege: session.session_privilege,
+            privilege_checks: session.privilege_checks,
             plan_privilege_check: None,
             mdl_related_table: session.mdl_related_table,
             locked_tables: session.locked_tables,
@@ -5077,7 +5084,7 @@ impl StmtContext {
     /// The statement fallback policy that disables TiFlash gather recovery.
     #[must_use]
     pub fn allow_tiflash_fallback(&self) -> bool {
-        self.allow_tiflash_fallback
+        self.vars.allow_tiflash_fallback
     }
 
     /// The session compute placement policy captured for this statement.
@@ -6434,7 +6441,8 @@ impl StmtContext {
     /// `privilege.CanWriteReadOnlySchema(database)` (bf712cf67f6).
     #[must_use]
     pub fn can_write_read_only_schema(&self, database: Option<&str>) -> bool {
-        self.schema_read_only_write
+        self.privilege_checks
+            .schema_read_only_write
             .as_ref()
             .is_some_and(|check| check(database))
     }
@@ -6456,18 +6464,18 @@ impl StmtContext {
 
     /// The privilege check a view's definer runs its body under.
     pub fn view_definer_privilege(&self) -> Option<&ViewDefinerPrivilegeCheck> {
-        self.view_definer_privilege.as_ref()
+        self.privilege_checks.view_definer.as_ref()
     }
 
     /// The privilege answer the planner asks for the session's own account.
     pub fn session_privilege(&self) -> Option<&SessionPrivilegeCheck> {
-        self.session_privilege.as_ref()
+        self.privilege_checks.session.as_ref()
     }
 
-    /// Go `RequestDynamicVerification` for this session (see the field);
+    /// Go `RequestDynamicVerification` for this session;
     /// `None` without a privilege manager.
     pub fn dynamic_privilege(&self) -> Option<&DynamicPrivilegeCheck> {
-        self.dynamic_privilege.as_ref()
+        self.privilege_checks.dynamic.as_ref()
     }
 
     /// The statement's plan privilege check (see the field).
@@ -7376,7 +7384,7 @@ impl StmtContext {
     /// The statement's snapshot of Go `SessionVars.SelectLimit`; `u64::MAX` means no session-level cap.
     #[must_use]
     pub fn select_limit(&self) -> u64 {
-        self.select_limit
+        self.vars.select_limit
     }
 
     /// Go `sctx.Value(plannercore.PointPlanKey)`; see
@@ -10584,6 +10592,8 @@ fn build_statement_default_vars() -> Arc<StmtVars> {
             ddl_reorg_priority: 1,
             ddl_session_alias: String::new(),
             stats_load_sync_wait_ms: tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_SYNC_WAIT as u64,
+            select_limit: u64::MAX,
+            allow_tiflash_fallback: false,
             sysdate_is_now: false,
             coprocessor_read_policy: Default::default(),
             dist_sql_scan_concurrency: DEFAULT_DIST_SQL_SCAN_CONCURRENCY,
