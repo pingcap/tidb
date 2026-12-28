@@ -273,6 +273,14 @@ func (v *foundRowsChecker) Enter(node ast.Node) bool {
 		case n.SelectIntoOpt != nil:
 			reason = "SQL_CALC_FOUND_ROWS with SELECT INTO"
 		}
+	case *ast.SetOprStmt:
+		if n.LockInfo != nil && n.LockInfo.LockType != ast.SelectLockNone {
+			reason = "SQL_CALC_FOUND_ROWS with locking reads"
+		}
+	case *ast.SetOprSelectList:
+		if n.LockInfo != nil && n.LockInfo.LockType != ast.SelectLockNone {
+			reason = "SQL_CALC_FOUND_ROWS with locking reads"
+		}
 	case *ast.WindowFuncExpr:
 		reason = "SQL_CALC_FOUND_ROWS with window functions"
 	case *ast.OrderByClause:

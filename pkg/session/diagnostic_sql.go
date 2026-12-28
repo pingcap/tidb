@@ -199,6 +199,14 @@ func (c *diagnosticSQLChecker) Enter(node ast.Node) (skipChildren bool) {
 		if n.Kind != ast.SelectStmtKindSelect || n.LockInfo != nil || n.SelectIntoOpt != nil || hasDiagnosticSQLSetVarHint(n) {
 			c.denied = true
 		}
+	case *ast.SetOprStmt:
+		if n.LockInfo != nil && n.LockInfo.LockType != ast.SelectLockNone {
+			c.denied = true
+		}
+	case *ast.SetOprSelectList:
+		if n.LockInfo != nil && n.LockInfo.LockType != ast.SelectLockNone {
+			c.denied = true
+		}
 	case *ast.VariableExpr:
 		// This covers expressions such as @var := value.
 		if n.Value != nil {

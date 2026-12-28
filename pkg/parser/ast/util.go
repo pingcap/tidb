@@ -51,14 +51,25 @@ func IsReadOnly(node Node, checkGlobalVars bool) bool {
 	case *RecommendIndexStmt:
 		return st.Action == RecommendIndexActionRun || st.Action == RecommendIndexActionReturn
 	case *SetOprStmt:
-		for _, sel := range node.(*SetOprStmt).SelectList.Selects {
-			if !IsReadOnly(sel, checkGlobalVars) {
+		if st.LockInfo != nil && st.LockInfo.LockType != SelectLockNone {
+			return false
+		}
+		if st.SelectList != nil {
+			if st.SelectList.LockInfo != nil && st.SelectList.LockInfo.LockType != SelectLockNone {
 				return false
+			}
+			for _, sel := range st.SelectList.Selects {
+				if !IsReadOnly(sel, checkGlobalVars) {
+					return false
+				}
 			}
 		}
 		return true
 	case *SetOprSelectList:
-		for _, sel := range node.(*SetOprSelectList).Selects {
+		if st.LockInfo != nil && st.LockInfo.LockType != SelectLockNone {
+			return false
+		}
+		for _, sel := range st.Selects {
 			if !IsReadOnly(sel, checkGlobalVars) {
 				return false
 			}

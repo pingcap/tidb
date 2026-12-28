@@ -1151,6 +1151,13 @@ func (n *SetOprSelectList) AcceptInPlace(v InPlaceVisitor) bool {
 			return false
 		}
 	}
+	if n.LockInfo != nil {
+		for _, t := range n.LockInfo.Tables {
+			if !t.AcceptInPlace(v) {
+				return false
+			}
+		}
+	}
 	return v.Leave(n)
 }
 
@@ -1176,6 +1183,13 @@ func (n *SetOprStmt) AcceptInPlace(v InPlaceVisitor) bool {
 	if n.Limit != nil {
 		if !n.Limit.AcceptInPlace(v) {
 			return false
+		}
+	}
+	if n.LockInfo != nil {
+		for _, t := range n.LockInfo.Tables {
+			if !t.AcceptInPlace(v) {
+				return false
+			}
 		}
 	}
 	return v.Leave(n)
