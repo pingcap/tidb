@@ -144,12 +144,12 @@ use tidb_expropt::{
     SessionVars as ExproptSessionVars, SessionVarsProvider, SqlExecutor, SqlExecutorPropProvider,
 };
 use tidb_exprstatic::evalctx::{
-    make_eval_context_static, StaticConvertibleEvalContext, BLOCK_ENCRYPTION_MODE,
-    DEFAULT_WEEK_FORMAT, TIMESTAMP,
+    make_eval_context_static, StaticConvertibleEvalContext, 
 };
 use tidb_exprstatic::exprctx::{make_expr_context_static, StaticConvertibleExprContext};
 use tidb_exprstatic::{EvalCtxError, SessionVarsSnapshot};
 use tidb_infoschema_context::MetaOnlyInfoSchema;
+use tidb_vardef::sysvar::{BLOCK_ENCRYPTION_MODE, DEFAULT_WEEK_FORMAT, TIMESTAMP};
 use tidb_variable::user_vars::UserVarsReader;
 
 /// boundary: Go `sessionctx/variable.SessionVars` together with the

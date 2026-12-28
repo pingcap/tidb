@@ -133,6 +133,9 @@ pub struct DdlInfo {
 /// Go `DefNumGetDDLHistoryJobs`.
 pub const DEF_NUM_GET_DDL_HISTORY_JOBS: i32 = 2048;
 
+/// Go `DefNumHistoryJobs`: the default number of history jobs.
+pub const DEF_NUM_HISTORY_JOBS: usize = 10;
+
 /// Go `ScanHistoryDDLJobs`: without a start, the last `limit` (default
 /// [`DEF_NUM_GET_DDL_HISTORY_JOBS`]) history jobs; with one, a limit is
 /// required and the jobs run down from `start_job_id`.

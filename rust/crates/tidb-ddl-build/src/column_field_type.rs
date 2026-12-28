@@ -67,6 +67,7 @@ use tidb_goruntime::go_runtime::GoSharedSlice;
 use tidb_datatype::{enum_set_display_length_from_lengths, FieldType, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH};
 use tidb_charset::charset::get_charset_maxlen;
 use tidb_goruntime::GoString;
+use tidb_mysql::consts::MaxFieldVarCharLength;
 
 /// Go `charset.CharsetBin`.
 pub const BINARY_CHARSET: &str = "binary";
@@ -422,11 +423,10 @@ pub fn is_varchar_too_big_field_length(
     name: &str,
     charset: &str,
 ) -> Result<(), tidb_terror::TerrorError> {
-    const MAX_FIELD_VARCHAR_LENGTH: i64 = 65535;
     let Ok(maxlen) = get_charset_maxlen(charset) else {
         return Ok(());
     };
-    let maximum = MAX_FIELD_VARCHAR_LENGTH / i64::try_from(maxlen).unwrap_or(1);
+    let maximum = MaxFieldVarCharLength / i64::try_from(maxlen).unwrap_or(1);
     if flen == UNSPECIFIED_LENGTH || flen <= maximum {
         return Ok(());
     }

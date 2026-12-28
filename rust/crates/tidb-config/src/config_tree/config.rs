@@ -903,17 +903,17 @@ impl Config {
             ));
         }
         match self.log.timeout_action.to_lowercase().as_str() {
-            "" | crate::config_tree::LOG_TIMEOUT_ACTION_PANIC => {
-                self.log.timeout_action = crate::config_tree::LOG_TIMEOUT_ACTION_PANIC.to_owned();
+            "" | tidb_log::config::LOG_TIMEOUT_ACTION_PANIC => {
+                self.log.timeout_action = tidb_log::config::LOG_TIMEOUT_ACTION_PANIC.to_owned();
             }
-            crate::config_tree::LOG_TIMEOUT_ACTION_DISCARD => {
-                self.log.timeout_action = crate::config_tree::LOG_TIMEOUT_ACTION_DISCARD.to_owned();
+            tidb_log::config::LOG_TIMEOUT_ACTION_DISCARD => {
+                self.log.timeout_action = tidb_log::config::LOG_TIMEOUT_ACTION_DISCARD.to_owned();
             }
             _ => {
                 return Err(format!(
                     "log.timeout-action should be one of [{}, {}]",
-                    crate::config_tree::LOG_TIMEOUT_ACTION_PANIC,
-                    crate::config_tree::LOG_TIMEOUT_ACTION_DISCARD
+                    tidb_log::config::LOG_TIMEOUT_ACTION_PANIC,
+                    tidb_log::config::LOG_TIMEOUT_ACTION_DISCARD
                 ))
             }
         }

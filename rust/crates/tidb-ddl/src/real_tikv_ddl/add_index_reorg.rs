@@ -26,9 +26,10 @@ use tidb_kv::transaction::BufferMutation;
 use super::*;
 use tidb_infoschema::cluster_catalog::PagedMetaSnapshot;
 use crate::cluster_ddl::add_index::{
-    AddIndexReorg, ReorgHandle, ReorgOutcome, ReorgResult, ReorgStageRequest, COLUMN_ELEMENT_KEY,
-    INDEX_ELEMENT_KEY, TEMP_INDEX_PREFIX,
+    AddIndexReorg, ReorgHandle, ReorgOutcome, ReorgResult, ReorgStageRequest,
 };
+use tidb_meta::element::{COLUMN_ELEMENT_KEY, INDEX_ELEMENT_KEY};
+use tidb_tablecodec::table_key::TEMP_INDEX_PREFIX;
 use super::backfilling::{hex_field, write_physical_table_record, BackfillExecutor, BatchStep, TableRecordOutcome};
 
 #[path = "backfilling_ingest.rs"]

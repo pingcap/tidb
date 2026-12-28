@@ -17,10 +17,8 @@
 //! run in. Which mode a transaction opens in is the session's decision
 //! (`tidb_session::txn_mode`).
 
-/// Go `vardef.PessimisticTxnMode`.
-pub const PESSIMISTIC_TXN_MODE: &str = "pessimistic";
-/// Go `vardef.OptimisticTxnMode`.
-pub const OPTIMISTIC_TXN_MODE: &str = "optimistic";
+
+use crate::sysvar::{OPTIMISTIC_TXN_MODE, PESSIMISTIC_TXN_MODE};
 
 /// The mode a transaction actually runs in, once every default is resolved.
 ///

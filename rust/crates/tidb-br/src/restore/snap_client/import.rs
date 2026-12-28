@@ -78,9 +78,6 @@ pub enum RewriteMode {
 /// Go `DownloadRateLimitTTLSeconds`.
 pub const DOWNLOAD_RATE_LIMIT_TTL_SECONDS: u64 = 3600;
 
-/// Go `kvutil.BuildRequestSource(true, kv.InternalTxnBR, kvutil.ExplicitTypeBR)`.
-const BR_REQUEST_SOURCE: &str = "internal_br_br";
-
 /// Go `utils.DefaultWorkerTokenChannelSize`.
 const DEFAULT_WORKER_TOKEN_CHANNEL_SIZE: usize = 128;
 /// Go `utils.MaxWorkerTokenChannelSize`.
@@ -574,7 +571,7 @@ impl SnapFileImporter {
             request_type: import_sstpb::DownloadRequestType::Keyspace as i32,
             context: Some(kvrpcpb::Context {
                 resource_control_context: Some(kvrpcpb::ResourceControlContext::default()),
-                request_source: BR_REQUEST_SOURCE.to_owned(),
+                request_source: crate::task::backup::BR_REQUEST_SOURCE.to_owned(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -850,7 +847,7 @@ impl SnapFileImporter {
                 region_epoch: region.region.region_epoch,
                 peer: Some(*leader),
                 resource_control_context: Some(kvrpcpb::ResourceControlContext::default()),
-                request_source: BR_REQUEST_SOURCE.to_owned(),
+                request_source: crate::task::backup::BR_REQUEST_SOURCE.to_owned(),
                 ..Default::default()
             }),
             ssts: sst_metas.to_vec(),

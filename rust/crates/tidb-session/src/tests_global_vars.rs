@@ -3473,7 +3473,7 @@ fn internal_session_variable_is_listed_globally_only() {
 #[test]
 fn reset_context_of_stmt_copies_tikv_short_circuit_expression() {
     let mut session = Session::new();
-    let flag = tidb_sessionctx::statement_pushdown::FLAG_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION;
+    let flag = tidb_model::flags::FLAG_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION;
     let context = session.statement_context(false);
     assert!(!context.enable_tikv_short_circuit_expression());
     assert_eq!(context.push_down_flags() & flag, 0);

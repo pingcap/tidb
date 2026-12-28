@@ -1284,7 +1284,7 @@ fn upgrade_to_ver133(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver134(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    replace_global_variable(s, tidb_vardef::FOREIGN_KEY_CHECKS, SqlArg::String(b"ON"))?;
+    replace_global_variable(s, tidb_vardef::sysvar::FOREIGN_KEY_CHECKS, SqlArg::String(b"ON"))?;
     replace_global_variable(s, vardef::TIDB_ENABLE_FOREIGN_KEY, SqlArg::String(b"ON"))?;
     replace_global_variable(s, vardef::TIDB_ENABLE_HISTORICAL_STATS, SqlArg::String(b"ON"))?;
     replace_global_variable(s, vardef::TIDB_ENABLE_PLAN_REPLAYER_CAPTURE, SqlArg::String(b"ON"))?;
@@ -1525,7 +1525,7 @@ fn upgrade_to_ver191(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let sql = format!(
         "INSERT HIGH_PRIORITY IGNORE INTO mysql.global_variables VALUES('{}', '{}')",
         vardef::TIDB_TXN_MODE,
-        tidb_vardef::txn_mode::OPTIMISTIC_TXN_MODE
+        tidb_vardef::sysvar::OPTIMISTIC_TXN_MODE
     );
     must_execute(s, &sql, &[])
 }

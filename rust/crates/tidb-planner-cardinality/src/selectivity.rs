@@ -344,10 +344,10 @@ pub fn selectivity(
         for position in 0..index_columns.len().min(declared) {
             let mut length = info
                 .and_then(|lengths| lengths.get(position).copied())
-                .unwrap_or(tidb_ranger::checker::UNSPECIFIED_LENGTH);
+                .unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH);
             if rebuild_common_handle {
                 length = index_column_length(length, &index_columns[position]);
-                if length != tidb_ranger::checker::UNSPECIFIED_LENGTH {
+                if length != tidb_datatype::UNSPECIFIED_LENGTH {
                     index_columns.truncate(position);
                     break;
                 }
@@ -364,7 +364,7 @@ pub fn selectivity(
         // at full length: these lengths only shape the ranges built for
         // estimation, which compare against the handle columns' untruncated
         // statistics. A filled path's ranges come from the path instead.
-        lengths.resize(index_columns.len().max(lengths.len()), tidb_ranger::checker::UNSPECIFIED_LENGTH);
+        lengths.resize(index_columns.len().max(lengths.len()), tidb_datatype::UNSPECIFIED_LENGTH);
         // Go `getMaskAndRanges`: a filled access path's own ranges and
         // conditions (`cachedPath`), or ranges built here.
         let detached;
@@ -663,7 +663,7 @@ fn column_mask_and_ranges(
     let built = tidb_ranger::ranger::build_column_range_in(
         &access,
         field_type,
-        tidb_ranger::checker::UNSPECIFIED_LENGTH,
+        tidb_datatype::UNSPECIFIED_LENGTH,
         ctx.options.range_max_size,
         ctx.evaluate,
     )?;
@@ -782,8 +782,8 @@ fn covered_mask(exprs: &[Expression], access: &[Expression]) -> i64 {
 /// explicit length covering the entire column is an unspecified length.
 fn index_column_length(length: i64, column: &Column) -> i64 {
     let full = column.ret_type.as_deref().map(|ty| i64::from(ty.flen()));
-    if length != tidb_ranger::checker::UNSPECIFIED_LENGTH && Some(length) == full {
-        return tidb_ranger::checker::UNSPECIFIED_LENGTH;
+    if length != tidb_datatype::UNSPECIFIED_LENGTH && Some(length) == full {
+        return tidb_datatype::UNSPECIFIED_LENGTH;
     }
     length
 }
@@ -1320,7 +1320,7 @@ fn find_available_stats_for_col(coll: &HistColl, unique_id: i64) -> Option<Avail
         let prefix = coll
             .index_info(index_id)
             .and_then(|info| info.read().columns.get(0).map(|column| column.read().length))
-            .is_some_and(|length| length != tidb_ranger::checker::UNSPECIFIED_LENGTH);
+            .is_some_and(|length| length != tidb_datatype::UNSPECIFIED_LENGTH);
         if prefix || coll.pseudo || !coll.index_is_full_load(index_id) {
             return None;
         }

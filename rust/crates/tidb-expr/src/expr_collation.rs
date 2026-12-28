@@ -27,18 +27,16 @@
 //! instead of importing Go's planner-layer hasher interface.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use crate::collation_derive::{CHARSET_UTF8, CHARSET_UTF8MB4, COLLATION_UTF8MB4};
 use tidb_charset::CharsetName;
 
 // Charset / collation name constants, mirroring `pkg/parser/charset`. Kept as
 // local literals because `tidb-datatype` exposes these names only as enum arms,
 // not string constants.
-const CHARSET_UTF8: &str = "utf8";
-const CHARSET_UTF8MB4: &str = "utf8mb4";
 const CHARSET_GBK: &str = "gbk";
 const COLLATION_ASCII: &str = "ascii_bin";
 const COLLATION_LATIN1: &str = "latin1_bin";
 const COLLATION_UTF8: &str = "utf8_bin";
-const COLLATION_UTF8MB4: &str = "utf8mb4_bin";
 const COLLATION_GBK_BIN: &str = "gbk_bin";
 const COLLATION_UTF8MB4_0900_BIN: &str = "utf8mb4_0900_bin";
 
@@ -131,7 +129,7 @@ impl CollationInfo {
     /// separate field from the current coercibility value.
     #[must_use]
     pub fn hash64(&self) -> u64 {
-        let mut hash = FNV_OFFSET_64;
+        let mut hash = crate::column::FNV_OFFSET_64;
         fnv_hash_value(&mut hash, self.coer.load(Ordering::SeqCst) as u64);
         fnv_hash_value(&mut hash, u64::from(self.coer_init.load(Ordering::SeqCst)));
         fnv_hash_value(&mut hash, self.repertoire.0 as u64);
@@ -223,12 +221,9 @@ impl PartialEq for CollationInfo {
 
 impl Eq for CollationInfo {}
 
-const FNV_OFFSET_64: u64 = 14_695_981_039_346_656_037;
-const FNV_PRIME_64: u64 = 1_099_511_628_211;
-
 fn fnv_hash_value(hash: &mut u64, value: u64) {
     *hash ^= value;
-    *hash = hash.wrapping_mul(FNV_PRIME_64);
+    *hash = hash.wrapping_mul(crate::column::FNV_PRIME_64);
 }
 
 fn fnv_hash_string(hash: &mut u64, value: &str) {

@@ -26,6 +26,7 @@ use super::table::job_args;
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_model::Ident;
+use tidb_table::partition_metadata::PARTITION_MAX_VALUE;
 
 impl<E: ExecutorStore> Executor<'_, E> {
     /// Go `executor.ExchangeTablePartition`.
@@ -582,8 +583,6 @@ pub(super) fn rollingback_exchange_table_partition(
     rollback_exchange_table_partition(txn, active, &args, standalone)
 }
 
-/// Go `partitionMaxValue`.
-const PARTITION_MAX_VALUE: &str = "MAXVALUE";
 
 /// One `ExecRestrictedSQL` parameter Go appends (`any`).
 enum CheckParam {

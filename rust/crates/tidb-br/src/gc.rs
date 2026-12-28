@@ -57,7 +57,7 @@ impl BrServiceSafePoint {
     /// Go `MarshalLogObject`: the fields Go logs the safe point with.
     #[must_use]
     pub fn log_fields(&self) -> Vec<Field> {
-        let physical = crate::pdclient::extract_physical(self.backup_ts);
+        let physical = tikv_client::oracle::extract_physical(self.backup_ts);
         let backup_time = chrono::DateTime::from_timestamp_millis(physical)
             .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S%.3f %z %Z").to_string())
             .unwrap_or_default();

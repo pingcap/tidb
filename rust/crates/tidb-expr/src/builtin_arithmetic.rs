@@ -32,17 +32,14 @@ use crate::builtin::{
 use crate::expression::Expression;
 use crate::wrap_cast::type_of;
 use crate::EvalError;
+use tidb_mysql::consts::{MaxDecimalWidth, MaxRealWidth};
 use tidb_proto::tipb::ScalarFuncSig;
 use tidb_datatype::{
-    Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags, MAX_DECIMAL_WIDTH,
+    Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags, 
     UNSPECIFIED_LENGTH,
 };
+use tidb_vardef::defaults::DEF_DIV_PRECISION_INCREMENT;
 
-/// Go `mysql.MaxRealWidth` (`pkg/parser/mysql/const.go` = 23).
-const MAX_REAL_WIDTH: i64 = 23;
-/// Go `vardef.DefDivPrecisionIncrement` (= 4), the default used by isolated
-/// callers that have no statement context.
-const DEF_DIV_PRECISION_INCREMENT: i64 = 4;
 
 /// Go `isConstantBinaryLiteral`: a constant whose value is a binary literal
 /// (like `0x1234`) with a binary string type.
@@ -138,8 +135,8 @@ fn set_flen_decimal4_real_or_decimal(
         if !is_multiply {
             ret.set_decimal_under_limit(a.decimal().max(b.decimal()));
         }
-        if !is_real && ret.decimal() > tidb_datatype::MAX_DECIMAL_SCALE {
-            ret.set_decimal(tidb_datatype::MAX_DECIMAL_SCALE);
+        if !is_real && ret.decimal() > tidb_mysql::consts::MaxDecimalScale {
+            ret.set_decimal(tidb_mysql::consts::MaxDecimalScale);
         }
         if a.flen() == UNSPECIFIED_LENGTH || b.flen() == UNSPECIFIED_LENGTH {
             ret.set_flen(UNSPECIFIED_LENGTH);
@@ -153,18 +150,18 @@ fn set_flen_decimal4_real_or_decimal(
             ret.set_flen_under_limit(digits_int + ret.decimal() + 1);
         }
         if is_real {
-            ret.set_flen(ret.flen().min(MAX_REAL_WIDTH));
+            ret.set_flen(ret.flen().min(MaxRealWidth));
             return;
         }
-        ret.set_flen_under_limit(ret.flen().min(MAX_DECIMAL_WIDTH));
+        ret.set_flen_under_limit(ret.flen().min(MaxDecimalWidth));
         return;
     }
     if is_real {
         ret.set_flen(UNSPECIFIED_LENGTH);
         ret.set_decimal(UNSPECIFIED_LENGTH);
     } else {
-        ret.set_flen(MAX_DECIMAL_WIDTH);
-        ret.set_decimal(tidb_datatype::MAX_DECIMAL_SCALE);
+        ret.set_flen(MaxDecimalWidth);
+        ret.set_decimal(tidb_mysql::consts::MaxDecimalScale);
     }
 }
 
@@ -193,7 +190,7 @@ fn precision2_length_no_truncation(mut length: i64, scale: i64, has_unsigned_fla
 /// Go `arithmeticDivideFunctionClass.setType4DivReal`.
 fn set_type4_div_real(ret: &mut FieldType) {
     ret.set_decimal(UNSPECIFIED_LENGTH);
-    ret.set_flen(MAX_REAL_WIDTH);
+    ret.set_flen(MaxRealWidth);
 }
 
 /// Go `arithmeticDivideFunctionClass.setType4DivDecimal`.
@@ -211,7 +208,7 @@ fn set_type4_div_decimal(ret: &mut FieldType, a: &FieldType, b: &FieldType, div_
     };
     ret.set_decimal_under_limit(deca + div_prec_inc);
     if a.flen() == UNSPECIFIED_LENGTH {
-        ret.set_flen(MAX_DECIMAL_WIDTH);
+        ret.set_flen(MaxDecimalWidth);
         return;
     }
     let a_prec = decimal_length2_precision(a.flen(), a.decimal(), a.is_unsigned());
@@ -240,7 +237,7 @@ fn set_type4_mod_real_or_decimal(
             ret.set_flen_under_limit(ret.flen());
             return;
         }
-        ret.set_flen(ret.flen().min(MAX_REAL_WIDTH));
+        ret.set_flen(ret.flen().min(MaxRealWidth));
     }
 }
 
@@ -755,9 +752,8 @@ impl FunctionClass for ArithmeticModFunctionClass {
 
 #[cfg(test)]
 mod tests {
+    use tidb_mysql::consts::MaxIntWidth;
     use tidb_datatype::FieldTypeBuilder;
-    /// Go `mysql.MaxIntWidth`.
-    const MAX_INT_WIDTH: i64 = 20;
     use super::*;
     use crate::constant::Constant;
     use tidb_datatype::VectorFloat32;
@@ -767,7 +763,7 @@ mod tests {
             Datum::Int(v),
             FieldTypeBuilder::new()
                 .with_code(FieldTypeCode::LongLong)
-                .flen_set(MAX_INT_WIDTH)
+                .flen_set(MaxIntWidth)
                 .decimal_set(0)
                 .build(),
         ))
@@ -779,7 +775,7 @@ mod tests {
             FieldTypeBuilder::new()
                 .with_code(FieldTypeCode::LongLong)
                 .add_flags(FieldTypeFlags::UNSIGNED)
-                .flen_set(MAX_INT_WIDTH)
+                .flen_set(MaxIntWidth)
                 .decimal_set(0)
                 .build(),
         ))
@@ -790,7 +786,7 @@ mod tests {
             Datum::Real(v),
             FieldTypeBuilder::new()
                 .with_code(FieldTypeCode::Double)
-                .flen_set(MAX_REAL_WIDTH)
+                .flen_set(MaxRealWidth)
                 .decimal_set(UNSPECIFIED_LENGTH)
                 .build(),
         ))
@@ -849,9 +845,9 @@ mod tests {
 
         b.set_flen(65);
         set_flen_decimal4_real_or_decimal(&mut ret, &a, &b, true, false);
-        assert_eq!((ret.flen(), ret.decimal()), (MAX_REAL_WIDTH, 1));
+        assert_eq!((ret.flen(), ret.decimal()), (MaxRealWidth, 1));
         set_flen_decimal4_real_or_decimal(&mut ret, &a, &b, false, false);
-        assert_eq!((ret.flen(), ret.decimal()), (MAX_DECIMAL_WIDTH, 1));
+        assert_eq!((ret.flen(), ret.decimal()), (MaxDecimalWidth, 1));
 
         b.set_flen(UNSPECIFIED_LENGTH);
         set_flen_decimal4_real_or_decimal(&mut ret, &a, &b, true, false);
@@ -871,9 +867,9 @@ mod tests {
 
         b.set_flen(65);
         set_flen_decimal4_real_or_decimal(&mut ret, &a, &b, true, true);
-        assert_eq!((ret.flen(), ret.decimal()), (MAX_REAL_WIDTH, 1));
+        assert_eq!((ret.flen(), ret.decimal()), (MaxRealWidth, 1));
         set_flen_decimal4_real_or_decimal(&mut ret, &a, &b, false, true);
-        assert_eq!((ret.flen(), ret.decimal()), (MAX_DECIMAL_WIDTH, 1));
+        assert_eq!((ret.flen(), ret.decimal()), (MaxDecimalWidth, 1));
 
         b.set_flen(UNSPECIFIED_LENGTH);
         set_flen_decimal4_real_or_decimal(&mut ret, &a, &b, true, true);
@@ -912,7 +908,7 @@ mod tests {
         let real = infer_arithmetic_type("div", &real_expr(1.0), &int_expr(2)).unwrap();
         assert_eq!(real.code(), FieldTypeCode::Double);
         assert_eq!(real.decimal(), UNSPECIFIED_LENGTH);
-        assert_eq!(real.flen(), MAX_REAL_WIDTH);
+        assert_eq!(real.flen(), MaxRealWidth);
     }
 
     #[test]
@@ -938,10 +934,10 @@ mod tests {
         let mut u_ft = FieldTypeBuilder::new()
             .with_code(FieldTypeCode::LongLong)
             .add_flags(FieldTypeFlags::UNSIGNED)
-            .flen_set(MAX_INT_WIDTH)
+            .flen_set(MaxIntWidth)
             .decimal_set(0)
             .build();
-        u_ft.set_flen(MAX_INT_WIDTH);
+        u_ft.set_flen(MaxIntWidth);
         let u = Expression::Constant(Constant::new(Datum::UInt(1), u_ft));
 
         // plus/mul/intdiv: unsigned if either side is unsigned.

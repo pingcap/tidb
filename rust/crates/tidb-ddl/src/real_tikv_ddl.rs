@@ -285,6 +285,12 @@ impl ClusterDdlError {
     }
 }
 
+impl From<tidb_gocontext::CtxError> for ClusterDdlError {
+    fn from(error: tidb_gocontext::CtxError) -> Self {
+        Self::backfill_message(error.to_string())
+    }
+}
+
 impl std::error::Error for ClusterDdlError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {

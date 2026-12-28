@@ -19,6 +19,7 @@ use std::io::{Cursor, Read, Write};
 use flate2::bufread::ZlibDecoder;
 
 use crate::PacketError;
+use tidb_mysql::consts::ZlibCompressDefaultLevel;
 
 /// Go's maximum `net_buffer_length`, used as one compressed-envelope batch.
 pub const MAX_COMPRESSED_BATCH_SIZE: usize = 1 << 20;
@@ -27,8 +28,6 @@ pub const MAX_COMPRESSED_BATCH_SIZE: usize = 1 << 20;
 /// uncompressed (MySQL itself uses 50 bytes).
 pub const MIN_COMPRESS_LENGTH: usize = 512;
 
-/// Go `mysql.ZlibCompressDefaultLevel` (8947a33f183): best speed.
-const ZLIB_COMPRESS_DEFAULT_LEVEL: i32 = 1;
 
 /// Compression codec negotiated for the MySQL compressed protocol.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,12 +54,12 @@ pub struct CompressedHeader {
 impl CompressedHeader {
     /// Encodes both three-byte lengths and the outer sequence.
     pub fn encode(self) -> Result<[u8; 7], PacketError> {
-        if self.compressed_len > crate::MAX_PAYLOAD_LEN {
+        if self.compressed_len > tidb_mysql::consts::MaxPayloadLen {
             return Err(PacketError::PayloadLengthOverflow {
                 length: self.compressed_len,
             });
         }
-        if self.uncompressed_len > crate::MAX_PAYLOAD_LEN {
+        if self.uncompressed_len > tidb_mysql::consts::MaxPayloadLen {
             return Err(PacketError::PayloadLengthOverflow {
                 length: self.uncompressed_len,
             });
@@ -110,7 +109,7 @@ impl PacketCompressor {
         match self {
             Self::Zlib { encoder } => {
                 let encoder = encoder
-                    .get_or_insert_with(|| zlib_rs::Deflate::new(ZLIB_COMPRESS_DEFAULT_LEVEL, true, 15));
+                    .get_or_insert_with(|| zlib_rs::Deflate::new(ZlibCompressDefaultLevel, true, 15));
                 encoder.reset();
                 output.resize(output.len().max(zlib_rs::compress_bound(data.len())), 0);
                 let status = encoder

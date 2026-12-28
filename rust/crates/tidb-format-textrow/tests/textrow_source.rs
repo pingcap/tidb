@@ -26,10 +26,12 @@ use tidb_datatype::{
 use tidb_format_textrow::result_encoder::ResultEncoder;
 use tidb_format_textrow::{
     append_format_float, format_value_text, InvalidTypeError, TextColumn, NOT_FIXED_DECIMAL,
-    TYPE_DATETIME, TYPE_DOUBLE, TYPE_DURATION, TYPE_FLOAT, TYPE_GEOMETRY, TYPE_LONG, TYPE_LONGLONG,
-    TYPE_NEW_DECIMAL, TYPE_YEAR, UNSIGNED_FLAG,
 };
 use tidb_mysql::{TypeBlob, TypeEnum, TypeJSON, TypeSet, TypeVarchar};
+use tidb_mysql::types::{
+    TypeDatetime, TypeDouble, TypeDuration, TypeFloat, TypeGeometry, TypeLong, TypeLonglong,
+    TypeNewDecimal, TypeYear, UnsignedFlag,
+};
 
 /// Go `textrow.ColumnInfo{Type: type_code}`.
 const fn column(type_code: u8) -> TextColumn {
@@ -62,7 +64,7 @@ fn format(
 fn test_format_value_text() {
     let mut utf8 = ResultEncoder::new("utf8mb4");
     let decimal = |type_code, decimal| TextColumn { decimal, ..column(type_code) };
-    let unsigned = TextColumn { flag: UNSIGNED_FLAG, ..column(TYPE_LONGLONG) };
+    let unsigned = TextColumn { flag: UnsignedFlag as u16, ..column(TypeLonglong) };
     let time = Time::new(
         CoreTime::from_date(2017, 1, 6, 0, 0, 0, 0),
         TimeType::DateTime,
@@ -71,29 +73,29 @@ fn test_format_value_text() {
     .unwrap();
     let duration =
         MySqlDuration::from_nanoseconds((11 * 3600 + 30 * 60 + 45) * 1_000_000_000, 0).unwrap();
-    let table = TextColumn { table_is_empty: false, ..decimal(TYPE_DOUBLE, 2) };
+    let table = TextColumn { table_is_empty: false, ..decimal(TypeDouble, 2) };
     let cases = [
-        (decimal(TYPE_LONGLONG, NOT_FIXED_DECIMAL), Datum::Int(10), "10"),
+        (decimal(TypeLonglong, NOT_FIXED_DECIMAL), Datum::Int(10), "10"),
         (unsigned, Datum::UInt(11), "11"),
         // Go reads an UNSIGNED BIGINT cell with `GetUint64` whatever its
         // producer appended: SPLIT TABLE's `TOTAL_SPLIT_REGION` is an int64.
         (unsigned, Datum::Int(4), "4"),
         (unsigned, Datum::Int(-1), "18446744073709551615"),
-        (column(TYPE_LONG), Datum::Int(-10), "-10"),
-        (decimal(TYPE_FLOAT, 1), Datum::Float32(1.2), "1.2"),
-        (decimal(TYPE_FLOAT, 2), Datum::Float32(1.2), "1.20"),
-        (decimal(TYPE_DOUBLE, 1), Datum::Real(2.2), "2.2"),
-        (decimal(TYPE_DOUBLE, 2), Datum::Real(2.2), "2.20"),
+        (column(TypeLong), Datum::Int(-10), "-10"),
+        (decimal(TypeFloat, 1), Datum::Float32(1.2), "1.2"),
+        (decimal(TypeFloat, 2), Datum::Float32(1.2), "1.20"),
+        (decimal(TypeDouble, 1), Datum::Real(2.2), "2.2"),
+        (decimal(TypeDouble, 2), Datum::Real(2.2), "2.20"),
         // A table's column keeps its full precision.
         (table, Datum::Real(2.2), "2.2"),
         (column(TypeBlob), Datum::Bytes(b"foo".to_vec()), "foo"),
         (column(TypeVarchar), Datum::new_string_datum("bar"), "bar"),
-        (column(TYPE_DATETIME), Datum::Time(time), "2017-01-06 00:00:00"),
-        (column(TYPE_DURATION), Datum::Duration(duration), "11:30:45"),
-        (column(TYPE_NEW_DECIMAL), Datum::Decimal(Decimal::from_literal("1.23")), "1.23"),
-        (column(TYPE_NEW_DECIMAL), Datum::Decimal(Decimal::from_literal("-1.2300")), "-1.2300"),
-        (column(TYPE_YEAR), Datum::Int(0), "0000"),
-        (column(TYPE_YEAR), Datum::Int(1984), "1984"),
+        (column(TypeDatetime), Datum::Time(time), "2017-01-06 00:00:00"),
+        (column(TypeDuration), Datum::Duration(duration), "11:30:45"),
+        (column(TypeNewDecimal), Datum::Decimal(Decimal::from_literal("1.23")), "1.23"),
+        (column(TypeNewDecimal), Datum::Decimal(Decimal::from_literal("-1.2300")), "-1.2300"),
+        (column(TypeYear), Datum::Int(0), "0000"),
+        (column(TypeYear), Datum::Int(1984), "1984"),
         (column(TypeEnum), Datum::new_enum(MysqlEnum::new("ename", 0), Collation::DEFAULT), "ename"),
         (column(TypeSet), Datum::new_set(MysqlSet::new("sname", 0), Collation::DEFAULT), "sname"),
         (
@@ -118,7 +120,7 @@ fn test_format_value_text() {
 #[test]
 fn test_format_value_text_invalid_type() {
     let value = Datum::Bytes(vec![1]);
-    let error = format(column(TYPE_GEOMETRY), &mut ResultEncoder::new("utf8mb4"), &value).unwrap_err();
+    let error = format(column(TypeGeometry), &mut ResultEncoder::new("utf8mb4"), &value).unwrap_err();
     assert_eq!(error.to_string(), "invalid column type for text serialization");
 }
 

@@ -18,6 +18,10 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
+use tidb_mysql::consts::{
+    ClientCompress, ClientConnectAtts, ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41,
+    ClientSecureConnection, ClientZstdCompressionAlgorithm,
+};
 use tidb_protocol::CompressionAlgorithm;
 use tidb_protocol::PacketIoReader;
 use tidb_protocol::PacketIoWriter;
@@ -28,7 +32,6 @@ use tidb_mysql::consts::ComQuery;
 use tidb_mysql::consts::ComQuit;
 use tidb_mysql::consts::ComRefresh;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
-use tidb_server::handshake::CLIENT_ZSTD_COMPRESSION_ALGORITHM;
 use tidb_server::{
     serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionReport,
     ConnectionTracker, MysqlConnectionError,
@@ -42,12 +45,6 @@ fn node_over(store: &ConfiguredUserStore) -> std::sync::Arc<MockStoreDomain> {
         .expect("boot the server's store")
 }
 
-const CLIENT_COMPRESS: u32 = 1 << 5;
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 
 fn users() -> ConfiguredUserStore {
     ConfiguredUserStore::parse(
@@ -162,11 +159,11 @@ fn authenticate(
     raw_reader.set_sequence(0);
     let initial = raw_reader.read_packet().unwrap();
     let (salt, server_capabilities) = handshake_salt_and_capabilities(&initial);
-    let capabilities = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_CONNECT_ATTRS
-        | CLIENT_DEPRECATE_EOF
+    let capabilities = ClientProtocol41
+        | ClientSecureConnection
+        | ClientPluginAuth
+        | ClientConnectAtts
+        | ClientDeprecateEOF
         | compression_capability;
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
@@ -179,7 +176,7 @@ fn authenticate(
     response.extend_from_slice(&auth);
     response.extend_from_slice(b"mysql_native_password\0");
     response.push(0);
-    if compression_capability & CLIENT_ZSTD_COMPRESSION_ALGORITHM != 0 {
+    if compression_capability & ClientZstdCompressionAlgorithm != 0 {
         response.push(zstd_level);
     }
     write_raw_packet(client, 1, &response);
@@ -238,14 +235,14 @@ fn run_compressed_ping_pair(algorithm: CompressionAlgorithm, capability: u32) {
 
 #[test]
 fn live_commands_reset_negotiated_zlib_sequence_for_each_command() {
-    run_compressed_ping_pair(CompressionAlgorithm::Zlib, CLIENT_COMPRESS);
+    run_compressed_ping_pair(CompressionAlgorithm::Zlib, ClientCompress);
 }
 
 #[test]
 fn live_commands_reset_negotiated_zstd_sequence_for_each_command() {
     run_compressed_ping_pair(
         CompressionAlgorithm::Zstd,
-        CLIENT_ZSTD_COMPRESSION_ALGORITHM,
+        ClientZstdCompressionAlgorithm,
     );
 }
 
@@ -253,7 +250,7 @@ fn live_commands_reset_negotiated_zstd_sequence_for_each_command() {
 fn live_commands_prefer_zlib_when_both_compression_bits_are_set() {
     run_compressed_ping_pair(
         CompressionAlgorithm::Zlib,
-        CLIENT_COMPRESS | CLIENT_ZSTD_COMPRESSION_ALGORITHM,
+        ClientCompress | ClientZstdCompressionAlgorithm,
     );
 }
 
@@ -471,7 +468,7 @@ fn compression_statuses(algorithm: CompressionAlgorithm, capability: u32) -> Vec
 fn a_compressed_connection_reports_its_compression_like_go() {
     let row = |name: &str, value: &str| (name.to_owned(), value.to_owned());
     assert_eq!(
-        compression_statuses(CompressionAlgorithm::Zlib, CLIENT_COMPRESS),
+        compression_statuses(CompressionAlgorithm::Zlib, ClientCompress),
         [
             row("Compression", "ON"),
             row("Compression_algorithm", "zlib"),
@@ -479,7 +476,7 @@ fn a_compressed_connection_reports_its_compression_like_go() {
         ]
     );
     assert_eq!(
-        compression_statuses(CompressionAlgorithm::Zstd, CLIENT_ZSTD_COMPRESSION_ALGORITHM),
+        compression_statuses(CompressionAlgorithm::Zstd, ClientZstdCompressionAlgorithm),
         [
             row("Compression", "ON"),
             row("Compression_algorithm", "zstd"),

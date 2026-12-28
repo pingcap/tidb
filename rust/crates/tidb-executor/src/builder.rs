@@ -37,7 +37,6 @@ use tidb_executor_join::executor::HashJoinV2Plan;
 use crate::index_merge_reader::IndexMergeReaderExecutor;
 use crate::index_merge_reader::MergeByItem;
 use crate::index_merge_reader::PartialHandleSource;
-use crate::index_merge_reader::PushedDownLimit as ExecutorPushedDownLimit;
 use tidb_executor_join::join::IndexLookupPlan;
 use tidb_executor_join::join::IndexLookupSource;
 use tidb_executor_join::join::IndexProbeKeyDomain;
@@ -1627,7 +1626,7 @@ impl<'a> ExecutorBuilder<'a> {
             let config = tidb_config::config_tree::config::get_global_config();
             let replica_read = ctx.tiflash_replica_read();
             if !replica_read.is_all_replicas()
-                && !config.labels.contains_key(crate::local_mpp_coordinator::DC_LABEL_KEY)
+                && !config.labels.contains_key(tidb_placement::DC_LABEL_KEY)
             {
                 ctx.append_warning_parts(
                     1105,
@@ -2020,10 +2019,7 @@ impl<'a> ExecutorBuilder<'a> {
             ));
         }
         if let Some(limit) = reader.pushed_limit {
-            executor = executor.with_pushed_limit(ExecutorPushedDownLimit {
-                offset: limit.offset,
-                count: limit.count,
-            });
+            executor = executor.with_pushed_limit(limit);
         }
         if let PhysicalPlan::TableScan(ts) = table_scan {
             executor = executor.with_final_table_reader(self.final_table_reader(plan, reader, table_plan, ts, &table, client)?);

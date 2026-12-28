@@ -19,6 +19,7 @@
 use tidb_datatype::{Datum, strict_integer_display_width};
 
 use tidb_datatype::datum_text::sysvar_datum_text as datum_text;
+use tidb_table::origin_default::CURRENT_TIMESTAMP;
 use crate::DriverError;
 
 /// The `Type` cell of a `SHOW COLUMNS`/`DESCRIBE` row: Go `NewColDesc`'s
@@ -168,8 +169,6 @@ pub fn new_col_desc(column: &tidb_model::ColumnInfo) -> ColDesc {
     }
 }
 
-/// Go `ast.CurrentTimestamp`.
-const CURRENT_TIMESTAMP: &str = "CURRENT_TIMESTAMP";
 
 /// The default a TIMESTAMP column of `table_name` prints, in the session's
 /// time zone, when its description holds `stored`: Go `GetColDefaultValue`.
@@ -259,9 +258,6 @@ fn column_extra(column: &tidb_model::ColumnInfo) -> String {
         String::new()
     }
 }
-
-/// Go `mysql.NotNullFlag`.
-pub(crate) const NOT_NULL_FLAG: u32 = 1;
 
 /// Go `NewColDesc`'s key flag, shared by `SHOW COLUMNS` and
 /// `information_schema.COLUMNS`: what the flags of the column's type say, so

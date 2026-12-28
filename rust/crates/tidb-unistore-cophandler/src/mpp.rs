@@ -535,8 +535,8 @@ impl<'a> MppExecBuilder<'a> {
         };
         let mut com_key_tp = tidb_datatype::agg_field_type(&[probe_key_tp, build_key_tp]);
         if com_key_tp.code() == tidb_datatype::FieldTypeCode::NewDecimal {
-            com_key_tp.set_flen(tidb_mysql::MaxDecimalWidth as i64);
-            com_key_tp.set_decimal(tidb_mysql::MaxDecimalScale as i64);
+            com_key_tp.set_flen(tidb_mysql::MaxDecimalWidth);
+            com_key_tp.set_decimal(tidb_mysql::MaxDecimalScale);
         }
         // because the field type is immutable, so this kind of appending is safe.
         let field_types = left_types.into_iter().chain(right_types).collect();

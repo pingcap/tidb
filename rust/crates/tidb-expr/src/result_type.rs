@@ -28,6 +28,7 @@
 
 use crate::expression::Expression;
 use tidb_datatype::{FieldType, FieldTypeCode};
+use tidb_mysql::consts::MaxLongBlobWidth;
 
 use crate::builtin_ext::{GlCmpStringMode, GlSignature};
 
@@ -505,7 +506,6 @@ pub(crate) fn date_arithmetic_return_type(unit: &str, args: &[Expression]) -> Op
     Some(result)
 }
 
-const MAX_LONG_BLOB_WIDTH: i64 = 4_294_967_295;
 
 /// The flen an argument carries once `WrapWithCastAsString` has wrapped it,
 /// which is the width `CONCAT` actually sums.
@@ -561,7 +561,7 @@ pub(crate) fn string_cast_flen(ft: &FieldType) -> i64 {
         EvalType::Datetime | EvalType::Timestamp if ft.code() == FieldTypeCode::Date => 10,
         EvalType::Datetime | EvalType::Timestamp => with_fraction(19),
         EvalType::Duration => with_fraction(10),
-        EvalType::Json => MAX_LONG_BLOB_WIDTH,
+        EvalType::Json => MaxLongBlobWidth,
         _ => UNSPECIFIED,
     }
 }

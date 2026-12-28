@@ -741,7 +741,7 @@ pub(super) fn set_tidb_enable_stats_owner(_vars: &mut SessionVars, val: &str) ->
 /// Go `tidb_ddl_reorg_max_write_speed`'s `SetGlobal`.
 pub(super) fn set_tidb_ddl_reorg_max_write_speed(_vars: &mut SessionVars, val: &str) -> Result<(), VarError> {
     /// Go `units.PiB`.
-    const PIB: i64 = 1 << 50;
+    const PIB: i64 = tidb_size::PB as i64;
     let size = tidb_config_configtypes::ram_in_bytes(val).map_err(VarError::unknown)?;
     if !(0..=PIB).contains(&size) {
         // Here we limit the max value to 1 PiB instead of math.MaxInt64, since:

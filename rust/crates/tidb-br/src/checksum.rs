@@ -26,13 +26,12 @@ use tidb_gocontext::Context;
 use tidb_model::{IndexInfo, SchemaState, TableInfo};
 use tidb_proto::tipb;
 use tidb_kv::{KvRequestMetadata, TransportRequest};
+use tidb_vardef::defaults::DEF_DIST_SQL_SCAN_CONCURRENCY;
 
 use crate::errors::{self, Result};
 use crate::utils::backoff::{new_checksum_backoff_strategy, CHECKSUM_WAIT_INTERVAL};
 use crate::utils::retry::with_retry;
 
-/// Go `vardef.DefDistSQLScanConcurrency`.
-pub const DEF_DIST_SQL_SCAN_CONCURRENCY: u64 = 15;
 
 /// Go `ExecutorBuilder`.
 pub struct ExecutorBuilder<'a> {
@@ -55,7 +54,7 @@ impl<'a> ExecutorBuilder<'a> {
             table,
             ts,
             old_table: None,
-            concurrency: DEF_DIST_SQL_SCAN_CONCURRENCY,
+            concurrency: DEF_DIST_SQL_SCAN_CONCURRENCY as u64,
             backoff_weight: 0,
             old_keyspace: Vec::new(),
             new_keyspace: Vec::new(),

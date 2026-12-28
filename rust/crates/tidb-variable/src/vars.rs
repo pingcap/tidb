@@ -2854,8 +2854,8 @@ impl SessionVars {
             None if charset == "utf8mb4" => self.get_system("default_collation_for_utf8mb4")?,
             None => charset_info.default_collation,
             Some(name) => {
-                let collation = crate::sysvar::supported_collation(name, name)
-                    .map_err(VarError::from_sql_error)?;
+                let collation = tidb_datatype::get_collation_by_name(name)
+                    .map_err(|error| VarError::from_terror(&error))?;
                 if collation.charset_name != charset {
                     return Err(tidb_terror::MysqlError::from_sql_error(
                         tidb_mysql::errors::SqlError::new(

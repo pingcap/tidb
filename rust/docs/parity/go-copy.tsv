@@ -3,7 +3,6 @@ code	tidb-ast::accept tidb-ast::accept_ref	119
 code	tidb-ast::redact_url tidb-br::storage_url_for_restore_hash	51
 code	tidb-autoid-service::alloc_auto_id tidb-autoid::alloc	44
 code	tidb-copr::build_exceeds_bound_diag_fields tidb-copr::handle_cop_other_error	125
-code	tidb-datatype::default_field_type_for_value tidb-datatype::parser_default_field_type_for_value	370
 code	tidb-ddl-build::add_index_column_flag tidb-ddl::drop_index_column_flag	41
 code	tidb-ddl-build::build_table_info_with_like tidb-ddl::on_refresh_materialized_view_complete_out_of_place_cutover	46
 code	tidb-ddl-build::column_def_to_col tidb-ddl-build::process_modify_column_options	102	Go writes columnDefToCol and processModifyColumnOptions apart: the options they refuse and the flags they keep differ
@@ -381,7 +380,7 @@ name	collect_table_names	2
 name	column_is_handle	2
 name	columns_equal	2
 name	common_prefix_length	2
-name	compose_ts	3
+name	compose_ts	2
 name	configure_tiflash_pd_for_partitions	2
 name	configure_tiflash_pd_for_table	2
 name	convert_handle	2
@@ -406,7 +405,6 @@ name	decode_plan	2
 name	decode_record	2
 name	decode_rune	2
 name	decode_string	3
-name	decode_table_id	3
 name	decode_uint_desc	2
 name	decode_uvarint	3
 name	decode_value	2
@@ -424,7 +422,7 @@ name	encode_int_desc	2
 name	encode_key	5	one Go function each; the ingest one is tikv.Codec.EncodeKey of the store's keyspace
 name	encode_uint_desc	2
 name	encode_uvarint	3
-name	encode_varint	3
+name	encode_varint	2
 name	engine_error	2
 name	entry_by_code	2
 name	error_equal	2
@@ -548,7 +546,6 @@ name	read_u64	3
 name	record_relevant_opt_vars_and_fixes	2
 name	recover_panic	2
 name	redaction_mode	2
-name	refuses_null	2
 name	remove_dup_exprs	2
 name	replace_first	2
 name	replace_refresh_source_ids	2
@@ -1146,7 +1143,6 @@ type	tidb-ast::ColumnName tidb-session::ColumnName	3
 type	tidb-ast::ResourceGroupRunawayAction tidb-ast::RunawayActionType	4
 type	tidb-ast::StatementPriority tidb-mysql::Priority	4
 type	tidb-ast::SysVarScope tidb-sem-v2::SysVarScope	3
-type	tidb-br::MetaUpdate tidb-stats-handle-storage::MetaUpdate	3
 type	tidb-br::RegionInfo tikv-client-rs::RegionWithLeaderData	4
 type	tidb-charset::CaseRange tidb-mysql::CaseRange	4
 type	tidb-charset::Charset tidb-charset::EncodingType	6
@@ -1323,7 +1319,6 @@ words	tidb-datatype::parse_time tidb-expr::parse	5
 words	tidb-datatype::remove_leading_zeros@codec.rs tidb-datatype::remove_leading_zeros@mydecimal.rs	4
 words	tidb-datatype::truncated_wrong_value_error tidb-store-driver-error::catalog_error	7
 words	tidb-dbterror::std_err_msg tidb-terror::std_err_msg	8
-words	tidb-ddl-build::check_too_long_identifier tidb-ddl-build::check_too_long_table	9
 words	tidb-ddl-build::convert_in tidb-ddl::convert_to	5
 words	tidb-ddl-build::exec_restricted_sql_with tidb-ddl::gc_delete_range_job_ids	8
 words	tidb-ddl-build::find_column_info tidb-model::find_column_info	3
@@ -1451,7 +1446,6 @@ words	tidb-model::deserialize@job_json.rs tidb-model::deserialize@serde_helpers.
 words	tidb-model::deserialize@reorg.rs tidb-model::deserialize@serde_helpers.rs	8
 words	tidb-model::go_non_finite_float_description tikv-client-rs::go_fixed_float	6
 words	tidb-model::go_non_finite_float_description tikv-client-rs::go_general_float	6
-words	tidb-model::is_locked tidb-table::is_locked	6
 words	tidb-murmur3::sum32 tikv-client-rs::murmur3_sum32	10
 words	tidb-objstore-s3like::marshal_string_map tidb-timer-tablestore::write_string_array	5
 words	tidb-objstore::hostname tidb-sem::operating_system_hostname	4

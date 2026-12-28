@@ -18,6 +18,7 @@
 //! special indexes.
 
 use prost::Message;
+use tidb_codec::{BYTES_FLAG, MAX_FLAG, NIL_FLAG};
 use tidb_proto::tipb;
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
@@ -321,9 +322,6 @@ pub(crate) fn analyze_index_ndv_req(
 /// `PrefixNext` of the inclusive high key. Each entry is `(is_null_range,
 /// start, end)` in Go's request order.
 pub(crate) fn index_key_ranges(prefix: &[u8], single_column: bool) -> Vec<(bool, Vec<u8>, Vec<u8>)> {
-    const NIL_FLAG: u8 = 0;
-    const BYTES_FLAG: u8 = 1;
-    const MAX_FLAG: u8 = 250;
     let key = |flag: u8| [prefix, &[flag]].concat();
     if single_column {
         vec![

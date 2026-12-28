@@ -21,11 +21,11 @@ use tidb_expr::EvalErrorSql;
 use tidb_hack::{GoCaseCompare, GoToLower};
 use tidb_model::table::{ConstraintInfo, FKInfo};
 use tidb_model::{GoSharedPointerSlice, SchemaState, TableInfo};
+use tidb_mysql::consts::MaxConstraintIdentifierLen;
 use tidb_terror::MysqlError;
 
 use crate::create_table::Constraint;
 
-const MAX_CONSTRAINT_IDENTIFIER_LEN: usize = 64;
 
 /// `proto` with the rendered `message`.
 fn refused(proto: &tidb_terror::TerrorError, message: impl Into<String>) -> MysqlError {
@@ -124,7 +124,7 @@ pub fn build_constraint_info(
     in_column: bool,
     state: SchemaState,
 ) -> Result<ConstraintInfo, MysqlError> {
-    if name.len() > MAX_CONSTRAINT_IDENTIFIER_LEN {
+    if name.len() > MaxConstraintIdentifierLen {
         return Err(refused(
             &tidb_dbterror::ERR_TOO_LONG_IDENT,
             format!("Identifier name '{name}' is too long"),

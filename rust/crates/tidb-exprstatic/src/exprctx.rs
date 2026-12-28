@@ -32,12 +32,16 @@ use tidb_vardef::tidb_vars::{TIDB_ENABLE_NOOP_FUNCS, TIDB_SYSDATE_IS_NOW};
 use super::evalctx::{
     make_eval_context_static, new_session_vars_with_system_variables, tidb_opt_on_off_warn,
     with_err_level_map, with_type_flags, EvalContext, EvalCtxError, SessionVarsSnapshot,
-    StaticConvertibleEvalContext, BLOCK_ENCRYPTION_MODE, CHARACTER_SET_CONNECTION,
-    COLLATION_CONNECTION, DEFAULT_COLLATION_FOR_UTF8MB4, GROUP_CONCAT_MAX_LEN, OFF_INT, ON_INT,
-    WARN_INT, WINDOWING_USE_HIGH_PRECISION,
+    StaticConvertibleEvalContext, 
+    OFF_INT, ON_INT,
+    WARN_INT, 
 };
 use tidb_exprctx::{PlanColumnIdAllocator, SimplePlanColumnIdAllocator};
 use tidb_hack::go_to_lower;
+use tidb_vardef::sysvar::{
+    BLOCK_ENCRYPTION_MODE, CHARACTER_SET_CONNECTION, COLLATION_CONNECTION,
+    DEFAULT_COLLATION_FOR_UTF8MB4, GROUP_CONCAT_MAX_LEN, WINDOWING_USE_HIGH_PRECISION,
+};
 
 /// Go `exprCtxState`: the internal state of an [`ExprContext`], kept separate
 /// so that an [`ExprCtxOption`] can only run inside a constructor.

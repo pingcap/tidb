@@ -49,9 +49,6 @@ use tidb_log::{Field, Value};
 use tikv_client::pd_http;
 
 
-/// Go `NullspaceID` (`tikv/keyspace`): the keyspace id a classic API-V1
-/// cluster dispatches and reports under.
-pub const NULL_KEYSPACE_ID: u32 = 4294967295;
 
 /// Go `PollTiFlashInterval`: the interval between every poll, 2s unless a
 /// test sets it (Go's package variable).

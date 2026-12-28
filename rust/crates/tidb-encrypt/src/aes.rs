@@ -19,7 +19,8 @@ use aes::{Aes128, Aes192, Aes256};
 use std::borrow::Borrow;
 use std::fmt;
 
-pub(super) const AES_BLOCK_SIZE: usize = 16;
+/// Go `aes.BlockSize`: the AES block size in bytes.
+pub const AES_BLOCK_SIZE: usize = 16;
 
 /// Source-compatible failures from TiDB's AES helpers.
 #[derive(Debug)]

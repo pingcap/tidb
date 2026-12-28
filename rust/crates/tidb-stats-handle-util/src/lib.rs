@@ -28,7 +28,7 @@ pub use auto_analyze_proc_id_generator::{
     AutoAnalyzeProcIdGenerator, AutoAnalyzeProcessList, AutoAnalyzeTracker, Generator,
     GLOBAL_AUTO_ANALYZE_PROCESS_LIST,
 };
-pub use lease_getter::{LeaseGetter, StatsLease};
+pub use lease_getter::{LeaseGetter, StatsLease, LEASE_OFFSET};
 pub use pool::{Pool, StatsPool, StatsWorkerPool};
 pub use table_info::{InfoSchema, SnapshotTableInfoGetter, TableInfoGetter, TableItem};
 pub use util::{

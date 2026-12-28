@@ -15,6 +15,7 @@
 //! Go `pkg/planner/core/partidx/check_constraint.go`.
 
 // Every test binary runs on jemalloc, as the server binary does.
+use tidb_datatype::UNSPECIFIED_LENGTH;
 #[cfg(test)]
 use tidb_jemalloc as _;
 
@@ -23,7 +24,6 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
 
-use tidb_ranger::checker::UNSPECIFIED_LENGTH;
 use tidb_ranger::detacher::extract_access_conditions_for_column;
 use tidb_ranger::points::ExpressionEvaluator;
 use tidb_ranger::ranger::{build_column_range_in, union_ranges};

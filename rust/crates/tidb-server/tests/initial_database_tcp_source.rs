@@ -42,6 +42,10 @@ use std::sync::Arc;
 
 use sha1::{Digest, Sha1};
 use tidb_datatype::Datum;
+use tidb_mysql::consts::{
+    ClientConnectAtts, ClientConnectWithDB, ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41,
+    ClientSecureConnection,
+};
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
 use tidb_mysql::consts::ComInitDB;
@@ -51,12 +55,6 @@ use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
 use tidb_terror::MysqlError;
 
-const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 
 /// The one table the session serves, reachable unqualified only while its own
 /// schema is selected.
@@ -236,13 +234,13 @@ fn write_client_response(
     password: &[u8],
     database: InitialDatabase,
 ) {
-    let mut capabilities = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_CONNECT_ATTRS
-        | CLIENT_DEPRECATE_EOF;
+    let mut capabilities = ClientProtocol41
+        | ClientSecureConnection
+        | ClientPluginAuth
+        | ClientConnectAtts
+        | ClientDeprecateEOF;
     if !matches!(database, InitialDatabase::None) {
-        capabilities |= CLIENT_CONNECT_WITH_DB;
+        capabilities |= ClientConnectWithDB;
     }
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
@@ -254,7 +252,7 @@ fn write_client_response(
     let auth = native_response(password, salt);
     response.push(u8::try_from(auth.len()).unwrap());
     response.extend_from_slice(&auth);
-    if server_capability & CLIENT_CONNECT_WITH_DB != 0 {
+    if server_capability & ClientConnectWithDB != 0 {
         match database {
             InitialDatabase::None => {}
             InitialDatabase::Named(name) => {

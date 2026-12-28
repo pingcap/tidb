@@ -312,7 +312,7 @@ use tidb_tablecodec::{cut_datum_by_prefix_len, reach_prefix_len};
 /// turns inclusive, else `col > 'xx'` over a length-2 prefix would scan
 /// `(xx, +inf)` and miss `'xxx'`.
 pub fn cut_prefix_for_points(points: &mut [Point], length: i64, tp: &FieldType) {
-    if length == super::checker::UNSPECIFIED_LENGTH {
+    if length == tidb_datatype::UNSPECIFIED_LENGTH {
         return;
     }
     for p in points {
@@ -1366,7 +1366,7 @@ impl<'a> Builder<'a> {
                 // inversion wrong ('ab' between 'a' and 'b' would be
                 // missed): cut and convert HERE, after inverting.
                 let (mut range_points, has_null) =
-                    self.build_from_in(scalar, new_tp, super::checker::UNSPECIFIED_LENGTH, false);
+                    self.build_from_in(scalar, new_tp, tidb_datatype::UNSPECIFIED_LENGTH, false);
                 if has_null {
                     return Points::new();
                 }
@@ -2031,7 +2031,7 @@ mod tests {
         builder.build(
             expr,
             &FieldType::new(FieldTypeCode::LongLong),
-            super::super::checker::UNSPECIFIED_LENGTH,
+            tidb_datatype::UNSPECIFIED_LENGTH,
             false,
         )
     }
@@ -2188,7 +2188,7 @@ mod tests {
             builder.build(
                 &expression,
                 &unsigned_decimal,
-                super::super::checker::UNSPECIFIED_LENGTH,
+                tidb_datatype::UNSPECIFIED_LENGTH,
                 false,
             )
         };
@@ -2324,7 +2324,7 @@ mod tests {
         let points = builder.build(
             &Expression::ScalarFunction(like.into()),
             &str_ft,
-            super::super::checker::UNSPECIFIED_LENGTH,
+            tidb_datatype::UNSPECIFIED_LENGTH,
             true,
         );
         assert!(builder.err.is_none(), "{:?}", builder.err);
@@ -2361,7 +2361,7 @@ mod tests {
         let points = builder.build(
             &like,
             &str_ft,
-            super::super::checker::UNSPECIFIED_LENGTH,
+            tidb_datatype::UNSPECIFIED_LENGTH,
             true,
         );
         assert!(builder.err.is_none(), "{:?}", builder.err);

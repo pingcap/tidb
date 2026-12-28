@@ -41,8 +41,8 @@ use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 use super::{
     build_bootstrap_table, build_bootstrap_view, encode_error,
     get_schema_cache_size, schema_cache_size_kv_key, BootstrapEnvironment, BootstrapError,
-    BootstrapLayout, BootstrapSplits, BootstrapWrite, BOOTSTRAP_VIEWS, SYSTEM_DB,
-    SYSTEM_DB_CHARSET, SYSTEM_DB_COLLATION, SYS_DB,
+    BootstrapLayout, BootstrapSplits, BootstrapWrite, BOOTSTRAP_VIEWS, 
+    SYSTEM_DB_CHARSET, SYSTEM_DB_COLLATION, 
 };
 use tidb_infoschema::cluster_catalog::{load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot};
 use tidb_ddl::cluster_ddl::{
@@ -51,6 +51,7 @@ use tidb_ddl::cluster_ddl::{
 use tidb_ddl_jobsubmit::plan_assign_global_ids;
 use tidb_metadef::system::SYSTEM_DATABASE_ID;
 use tidb_metadef::{BOOTSTRAP_TABLES, DDL_TABLE_VERSION_TABLES, NEXT_GEN_ONLY_BOOTSTRAP_TABLES};
+use tidb_mysql::consts::{SysDB, SystemDB};
 
 
 /// The writes a planner has made on top of a snapshot, readable through the
@@ -228,10 +229,10 @@ fn run_ddl_job<S: MetaSnapshot>(
             tidb_ddl::executor::create_schema(&executor, name, *if_not_exists, options, &context)
         }
         tidb_ast::DdlStmt::CreateTable(create) => {
-            tidb_ddl::executor::create_table(&executor, create, SYSTEM_DB, &context)
+            tidb_ddl::executor::create_table(&executor, create, SystemDB, &context)
         }
         tidb_ast::DdlStmt::CreateView(create) => {
-            let (schema, name) = tidb_ddl::cluster_ddl::split_name(&create.name, SYSTEM_DB, "view")
+            let (schema, name) = tidb_ddl::cluster_ddl::split_name(&create.name, SystemDB, "view")
                 .map_err(|error| job_error(error.to_string()))?;
             let info = view.expect("bootstrap view metadata");
             tidb_ddl::executor::create_view(&executor, &schema, &name, create.or_replace, info, &context)
@@ -461,11 +462,11 @@ fn plan_with_executor<S: MetaSnapshot>(
     let classic = layout == BootstrapLayout::Classic;
     // By name: under the classic layout no id is reserved for it.
     let existing_database = load_info_schema(snapshot)?
-        .schema_by_name(SYSTEM_DB)
+        .schema_by_name(SystemDB)
         .map(|database| database.read().id);
     if existing_database.is_some() && !resume {
         return Err(BootstrapError::AlreadyPresent {
-            object: format!("the `{SYSTEM_DB}` database"),
+            object: format!("the `{SystemDB}` database"),
         });
     }
     let mut overlay = Overlay::new(snapshot);
@@ -498,7 +499,7 @@ fn plan_with_executor<S: MetaSnapshot>(
         SYSTEM_DATABASE_ID
     };
     if existing_database.is_none() {
-        write_database(&mut overlay, database_id, SYSTEM_DB)?;
+        write_database(&mut overlay, database_id, SystemDB)?;
     }
 
     let mut created_tables = Vec::new();
@@ -514,7 +515,7 @@ fn plan_with_executor<S: MetaSnapshot>(
         // id, cut in one split, built under the metabuild default
         // (`tidb_enable_clustered_index` ON: `mysql.user`, `mysql.tidb`,
         // `mysql.global_variables` and most others have a common handle).
-        write_database(&mut overlay, tidb_metadef::system::SYS_DATABASE_ID, SYS_DB)?;
+        write_database(&mut overlay, tidb_metadef::system::SYS_DATABASE_ID, SysDB)?;
         let mut batch = Vec::new();
         for table in BOOTSTRAP_TABLES.iter() {
             let info = build_bootstrap_table(table, start_ts)?;
@@ -564,7 +565,7 @@ fn plan_with_executor<S: MetaSnapshot>(
     if classic {
         // `systemDatabases`: `mysql` exists, so its `IF NOT EXISTS` queues no
         // job; `sys` does. Then one `CREATE TABLE` per `mysql.*` table.
-        let create_sys = format!("CREATE DATABASE IF NOT EXISTS `{SYS_DB}`");
+        let create_sys = format!("CREATE DATABASE IF NOT EXISTS `{SysDB}`");
         run(
             &mut overlay,
             &mut clock,

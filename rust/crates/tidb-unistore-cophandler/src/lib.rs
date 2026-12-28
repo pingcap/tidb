@@ -60,6 +60,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use prost::Message;
+use tidb_kv::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
 use tidb_proto::coprocessor;
 use tidb_proto::tipb;
 
@@ -67,13 +68,6 @@ use tidb_tablecodec::table_key::RecordHandle;
 use tidb_expr::EvalErrorSql;
 
 
-/// Go `kv.ReqTypeDAG` / `ReqTypeAnalyze` / `ReqTypeChecksum`
-/// (`pkg/kv/kv.go:375-377`).
-pub const REQ_TYPE_DAG: i64 = 103;
-/// See [`REQ_TYPE_DAG`].
-pub const REQ_TYPE_ANALYZE: i64 = 104;
-/// See [`REQ_TYPE_DAG`].
-pub const REQ_TYPE_CHECKSUM: i64 = 105;
 
 /// Go `dagContext`, the parse half: what `buildDAG` establishes before any
 /// executor runs.

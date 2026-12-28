@@ -22,6 +22,7 @@
 //! it.
 
 use tidb_goruntime::proc::GoBlockOn as _;
+use tikv_client::request::NULL_KEYSPACE_ID;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -47,8 +48,6 @@ pub fn pb_to_gc_state(pb: &tikv_client::proto::pdpb::GcState) -> GcState {
     }
 }
 
-/// Go PD client `constants.NullKeyspaceID`.
-pub const NULL_KEYSPACE_ID: u32 = u32::MAX;
 
 /// Go PD client `gc.GCState` without its GC barriers (which Go keeps
 /// unexported, so `json.Marshal` shows only these fields).

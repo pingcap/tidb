@@ -14,8 +14,8 @@
 
 use crate::CodecError;
 use tidb_datatype::{decimal_bin_size, Decimal, DecimalCodecWarning, MyDecimal};
+use tidb_mysql::consts::MaxDecimalScale;
 
-const MAX_DECIMAL_SCALE: i64 = 30;
 
 /// Appends TiDB/MySQL's mem-comparable decimal representation at the shape the
 /// value carries.
@@ -53,9 +53,9 @@ pub fn encode_decimal_fixed(
 ) -> Result<(), CodecError> {
     let (precision, scale) = if precision == 0 {
         let (precision, scale) = decimal.precision_and_frac();
-        (i64::from(precision), i64::from(scale).min(MAX_DECIMAL_SCALE))
+        (i64::from(precision), i64::from(scale).min(MaxDecimalScale))
     } else {
-        (precision, scale.min(MAX_DECIMAL_SCALE))
+        (precision, scale.min(MaxDecimalScale))
     };
     // Go appends these two bytes before `WriteBin`, including when `WriteBin`
     // rejects the signed shape. Preserve that partial-buffer contract.

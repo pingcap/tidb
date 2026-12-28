@@ -17,11 +17,12 @@
 
 use tidb_datatype::FieldTypeCode;
 use tidb_charset::Collation;
-use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata, NOT_FIXED_DEC};
+use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 use tidb_model::go_any::GoAnyView;
+use tidb_mysql::consts::NotFixedDec;
+use tidb_mysql::types::TypeVarString;
 use tidb_server_internal_column::ColumnDefault;
 use tidb_server_internal_column::ColumnInfo;
-use tidb_server_internal_column::TYPE_VAR_STRING;
 
 /// Go `ConvertColumnInfo`.
 pub fn convert_column_info(field: ResultFieldMetadata) -> ColumnInfo {
@@ -42,7 +43,7 @@ pub fn convert_column_info(field: ResultFieldMetadata) -> ColumnInfo {
         decimal: decimal_places(&field.field_type),
         // Keep things compatible for old clients.
         type_code: if code == FieldTypeCode::Varchar {
-            TYPE_VAR_STRING
+            TypeVarString
         } else {
             code.mysql_type()
         },
@@ -106,7 +107,7 @@ fn decimal_places(field: &ResultFieldTypeMetadata) -> u8 {
     match field.decimal {
         Some(decimal) => decimal,
         None if field.code == FieldTypeCode::Duration => 0,
-        None => NOT_FIXED_DEC,
+        None => NotFixedDec as u8,
     }
 }
 
@@ -172,8 +173,10 @@ fn default_field_length(code: FieldTypeCode) -> u32 {
 mod tests {
     use tidb_datatype::FieldTypeCode;
 use tidb_charset::Collation;
-    use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata, NOT_FIXED_DEC, UNSIGNED_FLAG};
-    use tidb_server_internal_column::TYPE_VAR_STRING;
+    use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
+    use tidb_mysql::types::UnsignedFlag;
+    use tidb_mysql::consts::NotFixedDec;
+    use tidb_mysql::types::TypeVarString;
 
     use super::convert_column_info;
 
@@ -187,7 +190,7 @@ use tidb_charset::Collation;
             empty_org_name: false,
             field_type: ResultFieldTypeMetadata {
                 code,
-                flags: UNSIGNED_FLAG,
+                flags: UnsignedFlag as u16,
                 flen: None,
                 decimal: None,
                 collation: Collation::Utf8Mb4Bin,
@@ -206,11 +209,11 @@ use tidb_charset::Collation;
         assert_eq!(output.org_table, "t");
         assert_eq!(output.name, "display");
         assert_eq!(output.org_name, "original");
-        assert_eq!(output.flag, UNSIGNED_FLAG);
+        assert_eq!(output.flag, UnsignedFlag as u16);
         assert_eq!(output.charset, 46);
-        assert_eq!(output.type_code, TYPE_VAR_STRING);
+        assert_eq!(output.type_code, TypeVarString);
         assert_eq!(output.column_length, 40);
-        assert_eq!(output.decimal, NOT_FIXED_DEC);
+        assert_eq!(output.decimal, NotFixedDec as u8);
 
         input.empty_org_name = true;
         assert!(convert_column_info(input.clone()).org_name.is_empty());
@@ -236,7 +239,7 @@ use tidb_charset::Collation;
 
         let integer = convert_column_info(field(FieldTypeCode::Long));
         assert_eq!(integer.column_length, 11);
-        assert_eq!(integer.decimal, NOT_FIXED_DEC);
+        assert_eq!(integer.decimal, NotFixedDec as u8);
 
         assert_eq!(
             convert_column_info(field(FieldTypeCode::Null)).column_length,

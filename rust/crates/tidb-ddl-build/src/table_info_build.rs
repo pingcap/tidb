@@ -26,6 +26,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use tidb_datatype::UNSPECIFIED_LENGTH;
 use tidb_terror::MysqlError;
 
 use tidb_ast::IndexType;
@@ -52,8 +53,6 @@ use tidb_model::schema_state::SchemaState;
 use tidb_model::table_info::TableInfo;
 use tidb_model::GoShared;
 
-/// Go `types.UnspecifiedLength`.
-pub const UNSPECIFIED_LENGTH: i64 = -1;
 
 use tidb_context::WarnErr;
 use tidb_vardef::modes::ClusteredIndexDefMode;
@@ -554,7 +553,8 @@ pub fn check_charset_and_collation(cs: &str, co: &str) -> Refusal<()> {
         ));
     }
     if !co.is_empty() {
-        crate::column_types::get_collation_by_name(co).map_err(default_admission_error)?;
+        tidb_datatype::get_collation_by_name(co)
+            .map_err(|error| DdlAdmissionError::from_terror(&error))?;
     }
     Ok(())
 }

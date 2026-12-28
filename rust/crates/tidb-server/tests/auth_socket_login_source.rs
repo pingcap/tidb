@@ -25,6 +25,9 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
+use tidb_mysql::consts::{
+    ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41, ClientSecureConnection,
+};
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
 use tidb_mysql::consts::ComQuit;
@@ -35,10 +38,6 @@ use tidb_session::domain::peer_address::PeerAddress;
 use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
 
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 
 struct Session;
 
@@ -109,7 +108,7 @@ fn login(users: ConfiguredUserStore, user: &str) -> (Vec<u8>, ConnectionReport, 
     reader.set_sequence(0);
     assert_eq!(reader.read_packet().unwrap()[0], 10, "protocol 10 greeting");
     let capabilities =
-        CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_DEPRECATE_EOF;
+        ClientProtocol41 | ClientSecureConnection | ClientPluginAuth | ClientDeprecateEOF;
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
     response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());

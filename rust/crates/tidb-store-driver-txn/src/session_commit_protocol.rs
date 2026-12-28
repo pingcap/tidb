@@ -18,8 +18,8 @@ use crate::transaction::CommitProtocol;
 
 use tidb_vardef::global_sysvar_initial::{
     global_system_variable_initial_value, GlobalSysvarEnvironment, ENABLE_1PC, ENABLE_ASYNC_COMMIT,
-    ON,
 };
+use tidb_vardef::tidb_vars::ON;
 
 /// Go `SessionVars.KVVars`' kill half, which `txn.SetVars` hands every
 /// backoffer of the transaction: `Killed` (`&SQLKiller.Signal`) and

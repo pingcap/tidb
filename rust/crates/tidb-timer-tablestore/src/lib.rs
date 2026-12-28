@@ -30,7 +30,7 @@
 //!   `tidb-syssession` types used directly, as Go imports
 //!   `pkg/session/syssession`.
 //! - [`store::SessionContext`] for `pkg/sessionctx.Context`'s session
-//!   variables, and [`store::VARDEF_TIME_ZONE`] for `sessionctx/vardef`.
+//!   variables, and [`store::TIME_ZONE`] for `sessionctx/vardef`.
 //! - `terror.Log` becomes a private logger call in [`store`].
 //! - [`sql::SqlArg`] for Go's `[]any` argument lists.
 //!

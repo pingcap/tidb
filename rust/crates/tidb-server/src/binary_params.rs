@@ -23,8 +23,16 @@
 //! decimal parser. Typed interpretation remains a downstream step, matching
 //! Go's `expression.ExecBinaryParam` boundary.
 
+#![allow(non_upper_case_globals)] // Go's names of the MySQL constants
+
 use std::borrow::Cow;
 
+use tidb_mysql::types::{
+    TypeBit, TypeBlob, TypeDate, TypeDatetime, TypeDouble, TypeDuration, TypeEnum, TypeFloat,
+    TypeGeometry, TypeInt24, TypeLong, TypeLongBlob, TypeLonglong, TypeMediumBlob, TypeNewDecimal,
+    TypeNull, TypeSet, TypeShort, TypeString, TypeTimestamp, TypeTiny, TypeTinyBlob,
+    TypeUnspecified, TypeVarString, TypeVarchar, TypeYear,
+};
 use tidb_server_internal_util::parse_length_encoded_int;
 use tidb_param::BinaryParam;
 
@@ -33,38 +41,10 @@ use tidb_charset::Encoding;
 use tidb_charset::TransformOp;
 use tidb_errno::errcode;
 
-use tidb_server_internal_column::TYPE_BIT;
-use tidb_server_internal_column::TYPE_BLOB;
-use tidb_server_internal_column::TYPE_ENUM;
-use tidb_server_internal_column::TYPE_LONG_BLOB;
-use tidb_server_internal_column::TYPE_MEDIUM_BLOB;
-use tidb_server_internal_column::TYPE_SET;
-use tidb_server_internal_column::TYPE_STRING;
-use tidb_server_internal_column::TYPE_TINY_BLOB;
-use tidb_server_internal_column::TYPE_VARCHAR;
-use tidb_server_internal_column::TYPE_VAR_STRING;
-use tidb_format_textrow::TYPE_DATE;
-use tidb_format_textrow::TYPE_DATETIME;
-use tidb_format_textrow::TYPE_DOUBLE;
-use tidb_format_textrow::TYPE_DURATION;
-use tidb_format_textrow::TYPE_FLOAT;
-use tidb_format_textrow::TYPE_GEOMETRY;
-use tidb_format_textrow::TYPE_INT24;
-use tidb_format_textrow::TYPE_LONG;
-use tidb_format_textrow::TYPE_LONGLONG;
-use tidb_format_textrow::TYPE_NEW_DECIMAL;
-use tidb_format_textrow::TYPE_SHORT;
-use tidb_format_textrow::TYPE_TIMESTAMP;
-use tidb_format_textrow::TYPE_TINY;
-use tidb_format_textrow::TYPE_YEAR;
 
-/// MySQL `TypeNull` — a NULL parameter that carries no value bytes.
-pub const TYPE_NULL: u8 = 6;
-/// MySQL `TypeUnspecified` — decoded like a length-encoded string parameter.
-pub const TYPE_UNSPECIFIED: u8 = 0;
 
 /// The MySQL binary-protocol unsigned flag bit in a parameter's type pair.
-const UNSIGNED_FLAG: u8 = 0x80;
+pub(crate) const PARAM_UNSIGNED_FLAG: u8 = 0x80;
 
 
 /// A rejection from [`parse_binary_params`], mirroring Go's two error returns.
@@ -178,15 +158,15 @@ pub fn parse_binary_params<'a, B>(
         //    directly. It defaults to BLOB, refined to the declared TEXT/BLOB
         //    type when the paramTypes vector carries one.
         if let Some(mut val) = bound_params.next().flatten() {
-            let mut tp = TYPE_BLOB;
+            let mut tp = TypeBlob;
             if (i << 1) + 1 < param_types.len() {
                 let declared = param_types[i << 1];
                 match declared {
-                    TYPE_VARCHAR | TYPE_VAR_STRING | TYPE_STRING | TYPE_BIT => {
+                    TypeVarchar | TypeVarString | TypeString | TypeBit => {
                         tp = declared;
                         val = decode_string_input(val, encoding);
                     }
-                    TYPE_BLOB | TYPE_TINY_BLOB | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB => {
+                    TypeBlob | TypeTinyBlob | TypeMediumBlob | TypeLongBlob => {
                         tp = declared;
                     }
                     _ => {}
@@ -209,7 +189,7 @@ pub fn parse_binary_params<'a, B>(
             .ok_or(BinaryParamError::MalformedPacket)?;
         if bitmap_byte & (1 << (i % 8)) != 0 {
             params.push(BinaryParam {
-                tp: TYPE_NULL,
+                tp: TypeNull,
                 is_unsigned: false,
                 is_null: false,
                 val: materialize(Cow::Borrowed(&[])),
@@ -221,20 +201,20 @@ pub fn parse_binary_params<'a, B>(
             return Err(BinaryParamError::MalformedPacket);
         }
         let tp = param_types[i << 1];
-        let is_unsigned = param_types[(i << 1) + 1] & UNSIGNED_FLAG != 0;
+        let is_unsigned = param_types[(i << 1) + 1] & PARAM_UNSIGNED_FLAG != 0;
 
         let mut is_null = false;
         let mut decode_with_decoder = false;
         let length: u64 = match tp {
-            TYPE_NULL => {
+            TypeNull => {
                 is_null = true;
                 0
             }
-            TYPE_TINY => 1,
-            TYPE_SHORT | TYPE_YEAR => 2,
-            TYPE_INT24 | TYPE_LONG | TYPE_FLOAT => 4,
-            TYPE_LONGLONG | TYPE_DOUBLE => 8,
-            TYPE_DATE | TYPE_TIMESTAMP | TYPE_DATETIME | TYPE_DURATION => {
+            TypeTiny => 1,
+            TypeShort | TypeYear => 2,
+            TypeInt24 | TypeLong | TypeFloat => 4,
+            TypeLonglong | TypeDouble => 8,
+            TypeDate | TypeTimestamp | TypeDatetime | TypeDuration => {
                 // A temporal value is prefixed by one byte giving its length.
                 let byte = param_values
                     .get(pos)
@@ -243,7 +223,7 @@ pub fn parse_binary_params<'a, B>(
                 pos += 1;
                 u64::from(byte)
             }
-            TYPE_NEW_DECIMAL | TYPE_BLOB | TYPE_TINY_BLOB | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB => {
+            TypeNewDecimal | TypeBlob | TypeTinyBlob | TypeMediumBlob | TypeLongBlob => {
                 let tail = param_values
                     .get(pos..)
                     .ok_or(BinaryParamError::MalformedPacket)?;
@@ -253,8 +233,8 @@ pub fn parse_binary_params<'a, B>(
                 pos += consumed;
                 length
             }
-            TYPE_UNSPECIFIED | TYPE_VARCHAR | TYPE_VAR_STRING | TYPE_STRING | TYPE_ENUM
-            | TYPE_SET | TYPE_GEOMETRY | TYPE_BIT => {
+            TypeUnspecified | TypeVarchar | TypeVarString | TypeString | TypeEnum
+            | TypeSet | TypeGeometry | TypeBit => {
                 let tail = param_values
                     .get(pos..)
                     .ok_or(BinaryParamError::MalformedPacket)?;

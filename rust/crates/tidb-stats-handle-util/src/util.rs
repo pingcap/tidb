@@ -32,6 +32,7 @@ use tidb_sqlexec_mock::MockRestrictedSqlExecutor;
 use tidb_syssession::{Pool as SessionPool, SessionContext};
 use tidb_sqlescape::SqlArg;
 use tidb_vardef::tidb_vars;
+use tidb_vardef::sysvar::{INNODB_LOCK_WAIT_TIMEOUT, TIME_ZONE};
 use tikv_client::trace::TraceContext;
 use tikv_client::util::with_internal_source_type;
 
@@ -49,8 +50,6 @@ pub const STATS_META_HISTORY_SOURCE_EXTENDED_STATS: &str = "extended stats";
 /// Go `FlagWrapTxn`.
 pub const FLAG_WRAP_TXN: i32 = 0;
 
-const INNODB_LOCK_WAIT_TIMEOUT: &str = "innodb_lock_wait_timeout";
-const TIME_ZONE: &str = "time_zone";
 const INTERNAL_STATS_FOREGROUND_PRIORITY: &str = "StatsForegroundPriority";
 
 /// Go `UseCurrentSessionOpt`.

@@ -16,7 +16,7 @@
 
 use tidb_datatype::{Datum, strict_integer_display_width};
 
-use super::columns::{literal_column_default_text, NOT_NULL_FLAG};
+use super::columns::literal_column_default_text;
 use crate::DriverError;
 
 use tidb_hack::GoCaseCompare;
@@ -234,7 +234,7 @@ pub fn construct_result_of_show_create_table(
         let auto_increment = table.auto_increment_offset() == Some(offset);
         // Go writes the pair together for an auto column, which has neither a
         // DEFAULT nor an ON UPDATE.
-        let not_null = auto_increment || column.read().field_type.flags() & NOT_NULL_FLAG != 0;
+        let not_null = auto_increment || column.read().field_type.flags() & tidb_datatype::FieldTypeFlags::NOT_NULL != 0;
         if not_null {
             clause.push_str(" NOT NULL");
         }

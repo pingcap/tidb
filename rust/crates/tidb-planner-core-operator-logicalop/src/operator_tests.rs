@@ -53,9 +53,10 @@ use super::lock::{
 };
 use super::max_one_row::LogicalMaxOneRow;
 use super::mem_table::{
-    LogicalMemTable, MemTableColumn, MemTableTopNHints, CLUSTER_TABLE_SLOW_LOG, SLOW_LOG_TIME_STR,
+    LogicalMemTable, MemTableColumn, MemTableTopNHints, CLUSTER_TABLE_SLOW_LOG,
     TABLE_SLOW_QUERY,
 };
+use tidb_variable::slow_log::SLOW_LOG_TIME_STR;
 use super::projection::LogicalProjection;
 use super::schema_producer;
 use super::selection::{is_valid_compare_constant_predicate, LogicalSelection, SELECTION_FACTOR};

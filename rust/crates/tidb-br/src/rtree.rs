@@ -39,13 +39,6 @@
 //! - `GetIncompleteRange`/`GetIncompleteRanges` return generated
 //!   `tidb_proto::kvrpcpb::KeyRange` values, matching Go's RPC boundary. The
 //!   distinct local [`KeyRange`] remains the algebra/logging type Go defines.
-//! - boundary: `NeedsMerge` trims an API-V2 keyspace prefix through
-//!   `tikv.DecodeKey` from `client-go`. That call is a four-byte split guarded
-//!   by the mode byte (`'x'` txn / `'r'` raw), which
-//!   [`rtree::decode_keyspace_key`] performs directly; no TiKV client comes
-//!   across. The same constants are visible in Go at
-//!   `pkg/util/rowcodec/common.go` (`keyspacePrefixLen = 4`,
-//!   `apiV2TxnModePrefix = 'x'`).
 //! - `github.com/google/btree`'s `BTreeG[T]` with a `Less` on `StartKey`
 //!   becomes [`std::collections::BTreeMap`] keyed by the start key.
 //!   `NewRangeTreeWithFreeListG`'s `FreeListG` is a Go allocation-reuse knob

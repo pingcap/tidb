@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tidb_log::Field;
 use tidb_logutil::bg_logger;
+use tidb_util::misc::run_with_retry;
 
 use crate::error::{Result, TimerError};
 use crate::go_time::{GoTime, MINUTE};
@@ -29,7 +30,7 @@ use crate::timer::{
 use crate::uuid::new_uuid_hex;
 
 /// Go `clientMaxRetry`.
-const CLIENT_MAX_RETRY: u32 = 5;
+const CLIENT_MAX_RETRY: usize = 5;
 /// Go `clientRetryBackoff`, in milliseconds.
 const CLIENT_RETRY_BACKOFF: u64 = 1000;
 
@@ -160,26 +161,6 @@ impl DefaultTimerClient {
     pub fn set_retry_backoff(&self, backoff: u64) {
         self.retry_backoff.store(backoff, Ordering::Relaxed);
     }
-}
-
-/// `boundary:` Go `pkg/util.RunWithRetry`, the only symbol `client.go` borrows
-/// from `pkg/util`. Reproduced here without its Prometheus
-/// `RetryableErrorCount` counter, which this workspace has no registry for.
-fn run_with_retry(
-    retry_count: u32,
-    backoff: u64,
-    mut attempt: impl FnMut() -> (bool, Result<()>),
-) -> Result<()> {
-    let mut last = Ok(());
-    for round in 1..=retry_count {
-        let (retryable, result) = attempt();
-        last = result;
-        if last.is_ok() || !retryable {
-            return last;
-        }
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(backoff * u64::from(round)));
-    }
-    last
 }
 
 impl TimerClient for DefaultTimerClient {

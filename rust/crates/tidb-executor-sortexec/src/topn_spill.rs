@@ -189,7 +189,7 @@ impl SpilledRun {
     pub fn write(
         field_types: &[FieldType],
         chunks: &[Chunk],
-        row_ptrs: &[(usize, usize)],
+        row_ptrs: &[tidb_chunk::list::RowPtr],
         row_index_start: usize,
         spill_chunk_size: usize,
         parent: &Arc<disk::Tracker>,
@@ -201,7 +201,7 @@ impl SpilledRun {
         let mut in_disk = DataInDiskByChunks::new(field_types.to_vec(), "", spill_storage);
         in_disk.disk_tracker().attach_to(&disk_tracker);
         let mut tmp = Chunk::new_chunk_with_capacity(field_types, spill_chunk_size);
-        for (relative_index, &(chunk_index, row_index)) in row_ptrs.iter().enumerate() {
+        for (relative_index, ptr) in row_ptrs.iter().enumerate() {
             // Go's `topNSpillHelper.spillHeap` polls `SQLKiller` every 100
             // heap positions, before appending that position's row. Keep the
             // original heap index for the output-time suffix path, whose
@@ -209,7 +209,7 @@ impl SpilledRun {
             if (row_index_start + relative_index) % 100 == 0 {
                 memory.check()?;
             }
-            tmp.append_row(chunks[chunk_index].get_row(row_index));
+            tmp.append_row(chunks[ptr.chk_idx as usize].get_row(ptr.row_idx as usize));
             if tmp.num_rows() >= spill_chunk_size {
                 in_disk.add(&tmp).map_err(spill_error)?;
                 tmp.reset();

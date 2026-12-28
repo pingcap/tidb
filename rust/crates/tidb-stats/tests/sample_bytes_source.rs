@@ -14,13 +14,14 @@
 
 //! Source-backed tests for sample byte-length decisions.
 
+use tidb_mysql::consts::MaxFieldVarCharLength;
 use tidb_stats::{
-    calc_total_size, sample_value_is_usable, MAX_FIELD_VARCHAR_LENGTH, MAX_SAMPLE_VALUE_LENGTH,
+    calc_total_size, sample_value_is_usable, MAX_SAMPLE_VALUE_LENGTH,
 };
 
 #[test]
 fn source_sample_length_boundary_is_inclusive() {
-    assert_eq!(MAX_FIELD_VARCHAR_LENGTH, 65_535);
+    assert_eq!((MaxFieldVarCharLength as usize), 65_535);
     assert_eq!(MAX_SAMPLE_VALUE_LENGTH, 32_767);
     assert!(sample_value_is_usable(0));
     assert!(sample_value_is_usable(MAX_SAMPLE_VALUE_LENGTH));

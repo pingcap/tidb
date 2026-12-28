@@ -103,7 +103,7 @@ pub use binary_literal::{
     BinaryLiteralWidth, BitLiteral, HexLiteral, InvalidBinaryLiteralWidth,
 };
 pub(crate) use tidb_charset::{charset, encoding_base};
-pub(crate) use tidb_charset::{Charset, CharsetError, Collation, CollationInfo};
+pub(crate) use tidb_charset::{Charset, Collation, CollationInfo};
 pub(crate) use tidb_charset::TransformOp;
 
 pub(crate) use tidb_charset::{find_encoding, find_encoding_take_utf8_as_noop, Encoding, EncodingResult, EncodingType};
@@ -113,11 +113,11 @@ pub use collation::{
     CollationCollator,
     binary_collation_name, binary_collator, collation_id_to_name, collation_name_to_id,
     collation_to_proto, compatible_collate, get_binary_collator, get_binary_collator_slice,
-    get_collator, get_collator_by_id, get_collator_with_mode, get_supported_collation_by_name,
+    get_collator, get_collator_by_id, get_collator_with_mode, get_collation_by_name,
     is_bin_collation, is_ci_collation, is_default_collation_for_utf8mb4, is_pad_space_collation,
     new_collation_enabled, proto_to_collation, restore_collation_id_if_needed,
     rewrite_new_collation_id_if_needed, set_new_collation_enabled_for_test,
-    substitute_missing_collation_to_default, supported_collations, CollationError, Collator,
+    substitute_missing_collation_to_default, supported_collations, Collator,
     WildcardPattern, DEFAULT_LEN,
 };
 pub use compare::{compare_int, int_ordering, vec_compare_ii, vec_compare_iu, vec_compare_ui, vec_compare_uu};
@@ -187,9 +187,9 @@ pub use field_name::{
 pub use field_type::{
     agg_field_type, aggregate_eval_type, default_field_type_for_value, enum_set_display_length,
     enum_set_display_length_from_lengths, field_type_has_charset, infer_param_type_from_datum,
-    merge_field_type, parser_default_field_type_for_value, set_type_flag, str_to_type, try_to_fix_flen_of_datetime, type_str,
+    merge_field_type, set_type_flag, str_to_type, try_to_fix_flen_of_datetime, type_str,
     type_to_str, GeometryType, RuntimeCollator, FieldType, SharedFieldType, FieldTypeBuilder, FieldTypeCode, FieldTypeFlags, FieldTypeValue,
-    MAX_DECIMAL_SCALE, MAX_DECIMAL_WIDTH, set_strict_integer_display_width, strict_integer_display_width, UNSPECIFIED_LENGTH,
+    set_strict_integer_display_width, strict_integer_display_width, UNSPECIFIED_LENGTH,
     VAR_STORAGE_LEN,
 };
 

@@ -972,7 +972,7 @@ impl ExternalCheckpointStorage {
     /// again 3 seconds after it is written.
     fn initial_lock(&self, ctx: &Context) -> Result<()> {
         let (p, l) = self.get_ts(ctx)?;
-        *self.lock_id.lock().unwrap() = crate::pdclient::compose_ts(p, l);
+        *self.lock_id.lock().unwrap() = tikv_client::oracle::compose_ts(p, l);
         let exist = self
             .storage
             .file_exists(ctx, self.flush_path.checkpoint_lock_path)

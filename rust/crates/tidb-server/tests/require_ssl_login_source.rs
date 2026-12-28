@@ -35,6 +35,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sha1::{Digest, Sha1};
+use tidb_mysql::consts::{
+    ClientConnectWithDB, ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41, ClientSSL,
+    ClientSecureConnection,
+};
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
 use tidb_mysql::consts::ComQuit;
@@ -45,12 +49,6 @@ use tidb_privilege::encode_password;
 use tidb_privilege::loaded::LoadedUser;
 use tidb_domain::global_sysvars::GlobalSysvars;
 
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
-const CLIENT_SSL: u32 = 1 << 11;
-const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
 const NATIVE: &str = "mysql_native_password";
 
 /// A fixture session; `SELECT SLEEP(n)` stands for a statement that polls
@@ -164,12 +162,12 @@ fn handshake_salt(initial: &[u8]) -> [u8; 20] {
 }
 
 fn base_capabilities(with_ssl: bool) -> u32 {
-    let base = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_DEPRECATE_EOF;
+    let base = ClientProtocol41
+        | ClientSecureConnection
+        | ClientPluginAuth
+        | ClientDeprecateEOF;
     if with_ssl {
-        base | CLIENT_SSL
+        base | ClientSSL
     } else {
         base
     }
@@ -180,7 +178,7 @@ fn handshake_response(user: &str, auth: &[u8], with_ssl: bool) -> Vec<u8> {
     let (user, database) = user.split_once('/').map_or((user, None), |(user, database)| (user, Some(database)));
     let mut capabilities = base_capabilities(with_ssl);
     if database.is_some() {
-        capabilities |= CLIENT_CONNECT_WITH_DB;
+        capabilities |= ClientConnectWithDB;
     }
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());

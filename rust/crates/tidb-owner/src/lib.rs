@@ -38,12 +38,12 @@ use tidb_metrics::owner::{
     WATCH_OWNER_TOTAL,
 };
 use tidb_pd_client::{EtcdClient, EtcdKeyValue};
+use tidb_pd_client::KEY_OP_RETRY_INTERVAL;
 use tidb_util::etcd::{
     new_session, LeaseClient, Session, NEW_SESSION_DEFAULT_RETRY_CNT, NEW_SESSION_RETRY_UNLIMITED,
 };
 
 const KEY_OP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-const KEY_OP_RETRY_INTERVAL: Duration = Duration::from_millis(30);
 
 /// Go `WaitTimeOnForceOwner`.
 pub static WAIT_TIME_ON_FORCE_OWNER_MILLIS: AtomicI64 = AtomicI64::new(5_000);

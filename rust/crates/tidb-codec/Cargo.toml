@@ -43,6 +43,7 @@ tidb-chunk = { path = "../tidb-chunk" }
 chrono.workspace = true
 tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 tidb-datatype = { path = "../tidb-datatype" }
+tidb-mysql = { path = "../tidb-mysql" }
 
 [[test]]
 name = "all"

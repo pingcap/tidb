@@ -245,18 +245,21 @@ strings! {
     PasswordHistoryTable = "password_history"; WorkloadSchema = "workload_schema";
 }
 
-constants! { u64;
+constants! { i64;
     NotFixedDec = 31; MaxIntWidth = 20; MaxRealWidth = 23; MaxFloatingTypeScale = 30;
     MaxFloatingTypeWidth = 255; MaxDecimalScale = 30; MaxDecimalWidth = 65;
     MaxDateWidth = 10; MaxDatetimeWidthNoFsp = 19; MaxDatetimeWidthWithFsp = 26;
     MaxDatetimeFullWidth = 29; MaxDurationWidthNoFsp = 10; MaxDurationWidthWithFsp = 17;
     MaxBlobWidth = 16_777_216; MaxLongBlobWidth = 4_294_967_295; MaxBitDisplayWidth = 64;
     MaxFloatPrecisionLength = 24; MaxDoublePrecisionLength = 53;
-    MaxFieldCharLength = 255; MaxFieldVarCharLength = 65_535; MaxTypeSetMembers = 64;
-    PWDHashLen = 40; SHAPWDHashLen = 70; SM3PWDHashLen = 70;
-    PartitionCountLimit = 8192; CursorTypeReadOnly = 1; CursorTypeForUpdate = 2;
-    CursorTypeScrollable = 4; ZlibCompressDefaultLevel = 1;
+    MaxFieldCharLength = 255; MaxFieldVarCharLength = 65_535;
 }
+constants! { usize;
+    MaxTypeSetMembers = 64; PWDHashLen = 40; SHAPWDHashLen = 70; SM3PWDHashLen = 70;
+}
+constants! { u64; PartitionCountLimit = 8192; }
+constants! { u8; CursorTypeReadOnly = 1; CursorTypeForUpdate = 2; CursorTypeScrollable = 4; }
+constants! { i32; ZlibCompressDefaultLevel = 1; }
 strings! {
     DefaultSQLMode = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION";
     PrimaryKeyName = "PRIMARY";

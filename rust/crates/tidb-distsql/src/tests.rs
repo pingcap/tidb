@@ -15,8 +15,9 @@
 use std::sync::{atomic::AtomicU64, Arc};
 
 use super::*;
-use tidb_kv::{KeyRange, PartitionedKeyRanges};
+use tidb_kv::{KeyRange, PartitionedKeyRanges, GLOBAL_REPLICA_SCOPE};
 use tidb_context::WarningLevel;
+use tidb_placement::DC_LABEL_KEY;
 
 #[test]
 fn test_context_detach_preserves_handles_and_copies_owned_state() {

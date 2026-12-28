@@ -24,6 +24,7 @@ use tidb_ast::CiString;
 use tidb_datatype::Datum;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_log::{Field, Value};
+use tidb_mysql::consts::WorkloadSchema;
 use tidb_proto::tipb::{access_object, AccessObject, ExplainData, ExplainOperator, TaskType};
 use tidb_sqlescape::SqlArg;
 
@@ -43,8 +44,6 @@ pub(crate) const TABLE_READ_COST: &str = "TableReadCost";
 const DEF_SNAPSHOT_INTERVAL: u64 = 3600;
 /// Go `histSnapshotsTable`.
 const HIST_SNAPSHOTS_TABLE: &str = "HIST_SNAPSHOTS";
-/// Go `mysql.WorkloadSchema`.
-const WORKLOAD_SCHEMA: &str = "workload_schema";
 
 /// Go `workloadQueryTemplate`.
 const WORKLOAD_QUERY_TEMPLATE: &str = "select summary_end.DIGEST, summary_end.DIGEST_TEXT, summary_end.BINARY_PLAN, \
@@ -120,9 +119,9 @@ impl Handle {
             let sql = tidb_sqlescape::escape_sql_text(
                 WORKLOAD_QUERY_TEMPLATE,
                 &[
-                    SqlArg::String(WORKLOAD_SCHEMA.as_bytes()),
+                    SqlArg::String(WorkloadSchema.as_bytes()),
                     SqlArg::Unsigned(end_snapshot_id),
-                    SqlArg::String(WORKLOAD_SCHEMA.as_bytes()),
+                    SqlArg::String(WorkloadSchema.as_bytes()),
                     SqlArg::Unsigned(start_snapshot_id),
                 ],
             )
@@ -281,7 +280,7 @@ fn find_closest_snapshot_id_by_time(session: &dyn Session, time: NaiveDateTime) 
     let sql = tidb_sqlescape::escape_sql_text(
         "select SNAPSHOT_ID from %?.%? where BEGIN_TIME > %? and END_TIME != NULL order by (%? - BEGIN_TIME) asc limit 1",
         &[
-            SqlArg::String(WORKLOAD_SCHEMA.as_bytes()),
+            SqlArg::String(WorkloadSchema.as_bytes()),
             SqlArg::String(HIST_SNAPSHOTS_TABLE.as_bytes()),
             SqlArg::Time(Some(earliest)),
             SqlArg::Time(Some(time)),

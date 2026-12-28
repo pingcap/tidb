@@ -326,22 +326,14 @@ impl tidb_br::glue::Domain for BrDomain {
     }
 
     /// Go `StatsHandle().SaveMetaToStorage(false, updates...)`.
-    fn save_meta_to_storage(&self, updates: &[tidb_br::glue::MetaUpdate]) -> Result<()> {
-        let updates: Vec<_> = updates
-            .iter()
-            .map(|u| tidb_stats_handle_storage::save::MetaUpdate {
-                physical_id: u.physical_id,
-                count: u.count,
-                modify_count: u.modify_count,
-            })
-            .collect();
+    fn save_meta_to_storage(&self, updates: &[tidb_stats_handle_types::MetaUpdate]) -> Result<()> {
         let pool = self.0.advanced_sys_session_pool();
         tidb_stats_handle_storage::stats_read_writer::save_meta_to_storage(
             &tidb_domain_core::sys_session::StatsPool {
                 session_pool: Some(&pool),
             },
             false,
-            &updates,
+            updates,
         )
         .map(|_| ())
         .map_err(sql_error)

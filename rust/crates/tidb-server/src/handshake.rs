@@ -26,40 +26,17 @@ use std::{
     sync::atomic::Ordering,
 };
 
+use tidb_mysql::consts::{
+    ClientConnectAtts, ClientConnectWithDB, ClientPluginAuth, ClientPluginAuthLenencClientData,
+    ClientSecureConnection, ClientZstdCompressionAlgorithm,
+};
 use tidb_protocol::{PacketError, PacketWriter};
 
 use crate::handshake_response::{HandshakeResponse41, WireString};
 
-/// MySQL `CLIENT_CONNECT_WITH_DB`.
-pub const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
-/// MySQL `CLIENT_FOUND_ROWS` (UPDATE reports matched rather than changed rows).
-pub const CLIENT_FOUND_ROWS: u32 = 1 << 1;
-/// MySQL `CLIENT_TRANSACTIONS` (the client understands transaction commands).
-pub const CLIENT_TRANSACTIONS: u32 = 1 << 13;
-/// MySQL `CLIENT_COMPRESS` (zlib compressed command packets).
-pub const CLIENT_COMPRESS: u32 = 1 << 5;
-/// MySQL `CLIENT_PROTOCOL_41`.
-pub const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-/// MySQL `CLIENT_SSL`.
-pub const CLIENT_SSL: u32 = 1 << 11;
-/// MySQL `CLIENT_SECURE_CONNECTION`.
-pub const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-/// MySQL `CLIENT_PLUGIN_AUTH`.
-pub const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-/// MySQL `CLIENT_CONNECT_ATTRS`.
-pub const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
-/// MySQL `CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA`.
-pub const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA: u32 = 1 << 21;
-/// MySQL `CLIENT_ZSTD_COMPRESSION_ALGORITHM`.
-pub const CLIENT_ZSTD_COMPRESSION_ALGORITHM: u32 = 1 << 26;
 
 /// TiDB's default metadata collation (`utf8mb4_bin`).
-pub const DEFAULT_COLLATION_ID: u8 = 46;
-/// The status flag set in the initial TiDB handshake, which Go hardcodes there
-/// too (`pkg/server/conn.go:496`) because the handshake precedes any session.
-/// Every LATER packet's status is the session's own -- see
-/// [`tidb_variable::wire_status::WireStatus`], which owns the rest of the bits.
-pub const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002;
+pub const DEFAULT_COLLATION_ID: u8 = tidb_mysql::charset::DefaultCollationID as u8;
 /// The protocol version emitted by TiDB's initial handshake.
 pub const PROTOCOL_VERSION_10: u8 = 10;
 /// The maximum connection-attribute payload accepted by TiDB's parser.
@@ -214,7 +191,7 @@ pub fn parse_response_body_into(
     response.user = WireString::from_bytes(user);
     offset = next;
 
-    if response.capability & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0 {
+    if response.capability & ClientPluginAuthLenencClientData != 0 {
         let marker = *data.get(offset).ok_or_else(|| {
             HandshakeError::Malformed("length-encoded auth marker is truncated".to_owned())
         })?;
@@ -236,7 +213,7 @@ pub fn parse_response_body_into(
                 offset = end;
             }
         }
-    } else if response.capability & CLIENT_SECURE_CONNECTION != 0 {
+    } else if response.capability & ClientSecureConnection != 0 {
         let auth_len = *data.get(offset).ok_or_else(|| {
             HandshakeError::Malformed("secure auth length is truncated".to_owned())
         })? as usize;
@@ -250,7 +227,7 @@ pub fn parse_response_body_into(
         offset = next;
     }
 
-    if response.capability & CLIENT_CONNECT_WITH_DB != 0 {
+    if response.capability & ClientConnectWithDB != 0 {
         let tail = data
             .get(offset..)
             .ok_or_else(|| HandshakeError::Malformed("database is truncated".to_owned()))?;
@@ -261,7 +238,7 @@ pub fn parse_response_body_into(
         }
     }
 
-    if response.capability & CLIENT_PLUGIN_AUTH != 0 {
+    if response.capability & ClientPluginAuth != 0 {
         let tail = data
             .get(offset..)
             .ok_or_else(|| HandshakeError::Malformed("auth plugin is truncated".to_owned()))?;
@@ -274,7 +251,7 @@ pub fn parse_response_body_into(
         }
     }
 
-    if response.capability & CLIENT_CONNECT_ATTRS != 0 {
+    if response.capability & ClientConnectAtts != 0 {
         let tail = data.get(offset..).ok_or_else(|| {
             HandshakeError::Malformed("connection attributes are truncated".to_owned())
         })?;
@@ -310,7 +287,7 @@ pub fn parse_response_body_into(
         }
     }
 
-    if response.capability & CLIENT_ZSTD_COMPRESSION_ALGORITHM != 0 {
+    if response.capability & ClientZstdCompressionAlgorithm != 0 {
         response.zstd_level = i32::from(*data.get(offset).ok_or_else(|| {
             HandshakeError::Malformed("zstd compression level is truncated".to_owned())
         })?);

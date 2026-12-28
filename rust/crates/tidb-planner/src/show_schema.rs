@@ -23,17 +23,12 @@ use tidb_datatype::{FieldNameMetadata, IdentifierMetadata};
 use tidb_datatype::{FieldName, FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
-
-/// Go `metadef.InformationSchemaName`, the `DBName` of every
-/// `buildColumnWithName` field.
-const INFORMATION_SCHEMA: &str = "INFORMATION_SCHEMA";
+use tidb_mysql::consts::MaxBlobWidth;
 
 /// Go `mysql.MaxDatabaseNameLength`, `MaxTableNameLength` and
 /// `MaxColumnNameLength`.
 const MAX_NAME_LENGTH: i64 = 64;
 
-/// Go `mysql.MaxBlobWidth`.
-const MAX_BLOB_WIDTH: i64 = tidb_mysql::consts::MaxBlobWidth as i64;
 
 /// A plan's `Schema()` and `OutputNames()`, one name per column.
 pub type PlanSchema = (Schema, Vec<FieldName>);
@@ -98,7 +93,7 @@ fn build_column_with_name(
     field_type.set_decimal(0);
     field_type.set_flag(flags);
     let name = FieldName::new(FieldNameMetadata {
-        database: IdentifierMetadata::new(INFORMATION_SCHEMA),
+        database: IdentifierMetadata::new(tidb_infoschema::infoschema_meta::INFORMATION_SCHEMA),
         table: IdentifierMetadata::new(table_name),
         column: IdentifierMetadata::new(name),
         ..FieldNameMetadata::default()
@@ -194,13 +189,13 @@ fn build_show_warnings_schema() -> PlanSchema {
 /// Go master `buildCompareMaterializedView`'s schema when the result is not
 /// written to an OUTPUT table: one `compare result` string.
 pub fn build_compare_materialized_view_schema() -> PlanSchema {
-    fixed_schema("", &[("compare result", FieldTypeCode::String, MAX_BLOB_WIDTH)])
+    fixed_schema("", &[("compare result", FieldTypeCode::String, MaxBlobWidth)])
 }
 
 /// Go master `refreshObserveSchema`: REFRESH ... DRY RUN / WITH PROFILE's
 /// one `refresh steps` string.
 pub fn build_refresh_observe_schema() -> PlanSchema {
-    fixed_schema("", &[("refresh steps", FieldTypeCode::String, MAX_BLOB_WIDTH)])
+    fixed_schema("", &[("refresh steps", FieldTypeCode::String, MaxBlobWidth)])
 }
 
 /// Go `buildShowTrafficJobsSchema`.
@@ -290,7 +285,7 @@ pub fn build_show_slow_schema() -> PlanSchema {
             ("SESSION_ALIAS", Varchar, 64),
             ("IA_REMOTE_READ_SEGMENT_COUNT", LongLong, size(LongLong)),
             ("IA_REMOTE_READ_SEGMENT_SIZE", LongLong, size(LongLong)),
-            ("IA_REMOTE_READ_SEGMENT_WAIT_TIME", Double, tidb_mysql::consts::MaxRealWidth as i64),
+            ("IA_REMOTE_READ_SEGMENT_WAIT_TIME", Double, tidb_mysql::consts::MaxRealWidth),
         ],
     )
 }
@@ -383,7 +378,7 @@ pub fn build_checksum_table_schema() -> PlanSchema {
 
 /// The schema Go `buildPlanReplayer` gives every PLAN REPLAYER.
 pub fn plan_replayer_schema() -> PlanSchema {
-    fixed_schema("", &[("Item", FieldTypeCode::Varchar, 32), ("Value", FieldTypeCode::Varchar, MAX_BLOB_WIDTH)])
+    fixed_schema("", &[("Item", FieldTypeCode::Varchar, 32), ("Value", FieldTypeCode::Varchar, MaxBlobWidth)])
 }
 
 /// The schema Go `buildRecommendIndex` gives RECOMMEND INDEX RUN.
@@ -420,20 +415,20 @@ pub fn build_trace(trace: &tidb_ast::TraceStmt) -> Result<PlanSchema, String> {
     if trace.trace_plan {
         let column = match trace.trace_plan_target.as_str() {
             "" => ("Dump_link", Varchar, 128),
-            "estimation" => ("CE_trace", Varchar, MAX_BLOB_WIDTH),
-            "debug" => ("Debug_trace", Varchar, MAX_BLOB_WIDTH),
+            "estimation" => ("CE_trace", Varchar, MaxBlobWidth),
+            "debug" => ("Debug_trace", Varchar, MaxBlobWidth),
             _ => return Err("trace plan target should only be 'estimation'".to_owned()),
         };
         return Ok(fixed_schema("", &[column]));
     }
     let columns: &[(&str, FieldTypeCode, i64)] = match trace.format.as_str() {
-        "row" => &[("operation", String, MAX_BLOB_WIDTH), ("startTS", String, MAX_BLOB_WIDTH), ("duration", String, MAX_BLOB_WIDTH)],
-        "json" => &[("operation", String, MAX_BLOB_WIDTH)],
+        "row" => &[("operation", String, MaxBlobWidth), ("startTS", String, MaxBlobWidth), ("duration", String, MaxBlobWidth)],
+        "json" => &[("operation", String, MaxBlobWidth)],
         "log" => &[
-            ("time", Timestamp, MAX_BLOB_WIDTH),
-            ("event", String, MAX_BLOB_WIDTH),
-            ("tags", String, MAX_BLOB_WIDTH),
-            ("spanName", String, MAX_BLOB_WIDTH),
+            ("time", Timestamp, MaxBlobWidth),
+            ("event", String, MaxBlobWidth),
+            ("tags", String, MaxBlobWidth),
+            ("spanName", String, MaxBlobWidth),
         ],
         _ => return Err("trace format should be one of 'row', 'log' or 'json'".to_owned()),
     };
@@ -442,7 +437,7 @@ pub fn build_trace(trace: &tidb_ast::TraceStmt) -> Result<PlanSchema, String> {
 
 /// The schema Go `Explain.prepareSchema` builds over a format's field names.
 pub(crate) fn explain_fields(field_names: &[&str]) -> PlanSchema {
-    let columns: Vec<_> = field_names.iter().map(|name| (*name, FieldTypeCode::String, MAX_BLOB_WIDTH)).collect();
+    let columns: Vec<_> = field_names.iter().map(|name| (*name, FieldTypeCode::String, MaxBlobWidth)).collect();
     fixed_schema("", &columns)
 }
 

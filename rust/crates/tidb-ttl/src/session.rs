@@ -67,9 +67,8 @@ use tidb_sqlexec::SqlExecutor;
 use tidb_ttl_metrics::{PhaseTracer, PhaseTracerExt, PHASE_BEGIN_TXN, PHASE_COMMIT_TXN, PHASE_OTHER};
 use tidb_sqlkiller::{KillSignal, SqlKiller};
 use tidb_timeutil::{parse_time_zone, TimeZone};
+use tidb_vardef::sysvar::TIME_ZONE;
 
-/// Go `vardef.TimeZone`, the system variable both time-zone paths read.
-const VAR_TIME_ZONE: &str = "time_zone";
 
 /// This module's error, standing in for Go's `error` return.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,7 +364,7 @@ impl<C: SessionContext> Session for TtlSession<C> {
     }
 
     fn global_time_zone(&self, _ctx: &tidb_gocontext::Context) -> Result<TimeZone> {
-        let name = self.sctx.get_global_system_var(VAR_TIME_ZONE)?;
+        let name = self.sctx.get_global_system_var(TIME_ZONE)?;
         parse_time_zone(&name).map_err(|err| error(err.to_string()))
     }
 

@@ -15,6 +15,10 @@ use tidb_goruntime::sync::Mutex;
 
 use sha1::{Digest, Sha1};
 use tidb_datatype::Datum;
+use tidb_mysql::consts::{
+    ClientConnectAtts, ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41,
+    ClientSecureConnection,
+};
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
 use tidb_mysql::consts::ComPing;
@@ -24,11 +28,6 @@ use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
 use tidb_terror::MysqlError;
 
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 const NATIVE_PLUGIN: &str = "mysql_native_password";
 const ALICE_STAGE_TWO: &str = "*14E65567ABDB5135D0CFD9A70B3032C179A49EE7";
 
@@ -72,11 +71,11 @@ fn native_response(password: &[u8], salt: &[u8]) -> [u8; 20] {
 }
 
 fn handshake_response(user: &str, plugin: &str, auth: &[u8]) -> Vec<u8> {
-    let capabilities = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_CONNECT_ATTRS
-        | CLIENT_DEPRECATE_EOF;
+    let capabilities = ClientProtocol41
+        | ClientSecureConnection
+        | ClientPluginAuth
+        | ClientConnectAtts
+        | ClientDeprecateEOF;
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
     response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());

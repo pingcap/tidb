@@ -21,11 +21,11 @@
 use std::sync::OnceLock;
 
 use tidb_datatype::Datum;
+use tidb_datatype::MAX_FSP;
 use tidb_goruntime::go_unicode::is_space_byte;
 
 use crate::{Columns, EvalError};
 
-const MAX_FSP: i32 = tidb_datatype::MAX_FSP as i32;
 
 /// Go `isDuration`: whether the text matches `durationPattern`, which only
 /// ASCII text does.

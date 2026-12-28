@@ -21,7 +21,7 @@ use tidb_log::{Field, Value};
 use tidb_model::action_type::ActionType;
 use tidb_model::Job;
 
-const MIB: i64 = 1 << 20;
+const MIB: i64 = tidb_size::MB as i64;
 
 /// Go `LastReorgMetaFastReorgDisabled`: whether a job on a system DB had
 /// fast reorg disabled (`reorgMetaRecordFastReorgDisabled`), for tests.

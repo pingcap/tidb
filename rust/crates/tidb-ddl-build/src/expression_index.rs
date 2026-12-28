@@ -174,6 +174,7 @@ use tidb_model::column::{ColumnInfo, GoStringSet, CURR_LATEST_COLUMN_INFO_VERSIO
 use tidb_model::schema_state::SchemaState;
 use tidb_model::table_info::TableInfo;
 
+use tidb_mysql::consts::MaxColumnNameLength;
 use tidb_terror::MysqlError;
 
 use crate::generated_column::is_disallowed_generated_function;
@@ -183,8 +184,6 @@ use tidb_expr::EvalErrorSql;
 /// Go `pkg/ddl/executor.go`'s `expressionIndexPrefix`.
 const HIDDEN_COLUMN_PREFIX: &str = "_V$";
 
-/// Go `mysql.MaxColumnNameLength`.
-const MAX_COLUMN_NAME_LENGTH: usize = 64;
 
 /// The functions Go allows a FUNCTION CALL in an expression index to be:
 /// `variable.GAFunction4ExpressionIndex`
@@ -640,7 +639,7 @@ fn precheck_build_hidden_column_info(
         let IndexPart::Expr { expr, .. } = part else {
             continue;
         };
-        if hidden_column_name(index_name, i).chars().count() > MAX_COLUMN_NAME_LENGTH {
+        if hidden_column_name(index_name, i).chars().count() > MaxColumnNameLength {
             return Err(MysqlError::from_terror(
                 &tidb_dbterror::ERR_TOO_LONG_IDENT.gen_with_stack_by_args(&["hidden column".into()]),
             ));

@@ -64,6 +64,7 @@ use tidb_gocontext::{CancelFunc, Context};
 use tidb_goruntime::chan::Receiver;
 use tidb_log::{Field, Value};
 use tidb_logutil::{bg_logger, zap_error};
+use tidb_pd_client::KEY_OP_RETRY_INTERVAL;
 use tidb_util::etcd::{
     new_session, new_session_with_metric_label, LeaseClient, Session, NEW_SESSION_DEFAULT_RETRY_CNT,
 };
@@ -272,8 +273,6 @@ pub fn put_kv_to_etcd(
 /// Go `etcd.KeyOpDefaultTimeout`, what `owner/manager.go` cleans up under.
 const OWNER_KEY_OP_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Go `etcd.KeyOpRetryInterval`.
-pub const KEY_OP_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(30);
 
 /// The line of Go `PutKVToEtcd` and `PutKVToEtcdMono` for one failed attempt.
 pub fn log_put_kv_failed(key: &str, value: &[u8], error: &str, retry_cnt: usize) {

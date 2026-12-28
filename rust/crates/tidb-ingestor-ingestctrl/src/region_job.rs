@@ -560,8 +560,10 @@ pub(crate) fn engine_error(e: tidb_ingestor_engineapi::Error) -> Error {
 /// Go `execute.Collector.Processed`: the bytes and pairs written.
 pub type Collector = Arc<dyn Fn(i64, i64) + Send + Sync>;
 
-/// Go `config.SplitRegionSize`.
-const SPLIT_REGION_SIZE: u64 = 96 << 20;
+/// Go lightning `config.SplitRegionSize`.
+pub const SPLIT_REGION_SIZE: u64 = 96 * tidb_size::MB;
+/// Go lightning `config.SplitRegionKeys`.
+pub const SPLIT_REGION_KEYS: i64 = 960_000;
 
 /// zap `zap.Reflect("metas", metas)` and the like, for a debug log.
 fn reflect(name: &'static str, value: &impl std::fmt::Debug) -> Field {

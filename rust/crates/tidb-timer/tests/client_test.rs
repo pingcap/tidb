@@ -545,8 +545,12 @@ fn test_default_client_manual_trigger_retry() {
                 .unwrap();
         }));
     }
+    // Go `util.RunWithRetry` counts every retryable error.
+    let retried = tidb_metrics::ddl::RETRYABLE_ERROR_COUNT.with_label_values(&["timer version not match"]);
+    let before = retried.get();
     let err = cli.manual_trigger_event(&ctx, &timer_id).unwrap_err();
     assert_eq!(err.to_string(), "timer version not match");
+    assert_eq!(retried.get() - before, 5.0);
 
     // retry to other error
     update_times.store(0, Ordering::SeqCst);

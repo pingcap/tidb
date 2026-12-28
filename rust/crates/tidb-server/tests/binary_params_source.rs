@@ -25,9 +25,9 @@
 #![allow(missing_docs)]
 
 use std::borrow::Cow;
+use tidb_mysql::types::TypeNull;
 use tidb_param::BinaryParam;
 use tidb_server::binary_params::BinaryParamError;
-use tidb_server::binary_params::TYPE_NULL;
 use tidb_server_internal_util::parse_length_encoded_int;
 
 /// Go `parseBinaryParams` with every value owned.
@@ -156,8 +156,8 @@ fn decimal_and_string_params_read_a_length_encoded_int() {
 fn a_declared_type_null_param_is_null_with_no_bytes() {
     // The switch's TypeNull arm: length 0, is_null true.
     assert_eq!(
-        split_one(&[TYPE_NULL, 0], &[]).unwrap(),
-        param(TYPE_NULL, false, true, &[])
+        split_one(&[TypeNull, 0], &[]).unwrap(),
+        param(TypeNull, false, true, &[])
     );
 }
 
@@ -166,7 +166,7 @@ fn the_null_bitmap_yields_a_type_null_param() {
     // Bit 0 set in the bitmap marks parameter 0 absent; Go emits BinaryParam{Tp:
     // TypeNull} with the is_null field left false (the tag itself is the signal).
     let parsed = parse_binary_params(1, &[None], &[0x1], &[1, 0], &[], "utf8mb4").unwrap();
-    assert_eq!(parsed, vec![param(TYPE_NULL, false, false, &[])]);
+    assert_eq!(parsed, vec![param(TypeNull, false, false, &[])]);
 }
 
 #[test]

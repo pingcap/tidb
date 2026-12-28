@@ -1080,8 +1080,9 @@ impl SnapClient {
     /// Go `HasBackedUpSysDB`: backups since BR 5.1.0 hold the system tables.
     #[must_use]
     pub fn has_backed_up_sys_db(&self) -> bool {
-        use crate::utils::misc::{temporary_db_name, SYSTEM_DB, SYS_DB, WORKLOAD_SCHEMA};
-        [SYSTEM_DB, SYS_DB, WORKLOAD_SCHEMA]
+        use crate::utils::misc::temporary_db_name;
+        use tidb_mysql::consts::{SysDB, SystemDB, WorkloadSchema};
+        [SystemDB, SysDB, WorkloadSchema]
             .iter()
             .any(|db| self.databases.contains_key(&temporary_db_name(db)))
     }

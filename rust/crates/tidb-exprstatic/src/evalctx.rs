@@ -47,6 +47,11 @@ use tidb_exprctx::{
     OptionalEvalPropKey, OptionalEvalPropKeySet, ERR_PARAM_INDEX_EXCEED_PARAM_COUNTS,
 };
 use tidb_expropt::{DynOptionalEvalPropProvider, EvalPropContext, OptionalEvalPropProviders};
+use tidb_vardef::sysvar::{
+    CHARACTER_SET_CONNECTION, COLLATION_CONNECTION, DEFAULT_COLLATION_FOR_UTF8MB4,
+    DEFAULT_WEEK_FORMAT, GROUP_CONCAT_MAX_LEN, MAX_ALLOWED_PACKET, SQL_MODE_VAR, TIMESTAMP,
+    TIME_ZONE, WINDOWING_USE_HIGH_PRECISION,
+};
 use tidb_variable::user_vars::{UserVars, UserVarsReader};
 use tidb_variable::vars::SessionVars;
 use tidb_hack::go_to_lower;
@@ -57,28 +62,6 @@ use tidb_hack::go_to_lower;
 /// as `DEF_MAX_ALLOWED_PACKET` — is not a dependency of this crate.
 pub const DEF_MAX_ALLOWED_PACKET: u64 = 64 << 20;
 
-/// boundary: Go `vardef.TimeZone`, from the unported `vardef/sysvar.go`.
-pub const TIME_ZONE: &str = "time_zone";
-/// boundary: Go `vardef.SQLModeVar`, from the unported `vardef/sysvar.go`.
-pub const SQL_MODE_VAR: &str = "sql_mode";
-/// boundary: Go `vardef.Timestamp`, from the unported `vardef/sysvar.go`.
-pub const TIMESTAMP: &str = "timestamp";
-/// boundary: Go `vardef.MaxAllowedPacket`, from the unported `vardef/sysvar.go`.
-pub const MAX_ALLOWED_PACKET: &str = "max_allowed_packet";
-/// boundary: Go `vardef.DefaultWeekFormat`, from the unported `vardef/sysvar.go`.
-pub const DEFAULT_WEEK_FORMAT: &str = "default_week_format";
-/// boundary: Go `vardef.CharacterSetConnection`, from the unported `vardef/sysvar.go`.
-pub const CHARACTER_SET_CONNECTION: &str = "character_set_connection";
-/// boundary: Go `vardef.CollationConnection`, from the unported `vardef/sysvar.go`.
-pub const COLLATION_CONNECTION: &str = "collation_connection";
-/// boundary: Go `vardef.DefaultCollationForUTF8MB4`, from the unported `vardef/sysvar.go`.
-pub const DEFAULT_COLLATION_FOR_UTF8MB4: &str = "default_collation_for_utf8mb4";
-/// boundary: Go `vardef.BlockEncryptionMode`, from the unported `vardef/sysvar.go`.
-pub const BLOCK_ENCRYPTION_MODE: &str = "block_encryption_mode";
-/// boundary: Go `vardef.WindowingUseHighPrecision`, from the unported `vardef/sysvar.go`.
-pub const WINDOWING_USE_HIGH_PRECISION: &str = "windowing_use_high_precision";
-/// boundary: Go `vardef.GroupConcatMaxLen`, from the unported `vardef/sysvar.go`.
-pub const GROUP_CONCAT_MAX_LEN: &str = "group_concat_max_len";
 
 pub use tidb_vardef::option_values::{tidb_opt_on_off_warn, OFF_INT, ON_INT, WARN_INT};
 

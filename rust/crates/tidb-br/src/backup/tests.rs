@@ -126,12 +126,12 @@ fn get_ts() {
 
     let current = now_ms();
     let ts = client.get_ts(&ctx, 0, 0).unwrap();
-    let d = current - crate::pdclient::extract_physical(ts);
+    let d = current - tikv_client::oracle::extract_physical(ts);
     assert!(d > -deviation && d < deviation, "{d}");
 
     let current = now_ms();
     let ts = client.get_ts(&ctx, 90 * 1_000_000_000, 0).unwrap();
-    let d = current - crate::pdclient::extract_physical(ts);
+    let d = current - tikv_client::oracle::extract_physical(ts);
     assert!(d > 90_000 - deviation && d < 90_000 + deviation, "{d}");
 
     let err = client
@@ -148,7 +148,7 @@ fn get_ts() {
     assert!(err.contains("backup ts overflow"), "{err}");
 
     let (p, l) = crate::pdclient::PdClient::get_ts(pd.as_ref(), &ctx).unwrap();
-    *pd.gc_safe_point.lock().unwrap() = crate::pdclient::compose_ts(p, l);
+    *pd.gc_safe_point.lock().unwrap() = tikv_client::oracle::compose_ts(p, l);
     let err = client
         .get_ts(&ctx, 10 * 3_600 * 1_000_000_000, 0)
         .unwrap_err()
@@ -161,13 +161,13 @@ fn get_ts() {
     );
 
     let (p, l) = crate::pdclient::PdClient::get_ts(pd.as_ref(), &ctx).unwrap();
-    let backup_ts = crate::pdclient::compose_ts(p, l);
+    let backup_ts = tikv_client::oracle::compose_ts(p, l);
     assert_eq!(
         client.get_ts(&ctx, 60 * 1_000_000_000, backup_ts).unwrap(),
         backup_ts
     );
 
-    let future = crate::pdclient::compose_ts(now_ms() + 60_000, 0);
+    let future = tikv_client::oracle::compose_ts(now_ms() + 60_000, 0);
     let err = client.get_ts(&ctx, 0, future).unwrap_err().to_string();
     assert!(
         err.contains("must not be later than current timestamp"),

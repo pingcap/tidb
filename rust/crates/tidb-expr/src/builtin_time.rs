@@ -31,26 +31,17 @@ use crate::wrap_cast::{
 use crate::EvalError;
 use tidb_datatype::{
     date_fsp, get_format_type_bytes, get_fsp, is_clock_unit, is_date_unit, is_microsecond_unit, Datum,
-    EvalType, FieldType, FieldTypeCode, FieldTypeFlags, MAX_DECIMAL_WIDTH, UNSPECIFIED_LENGTH,
+    EvalType, FieldType, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH,
 };
 use tidb_chunk::row::Row;
+use tidb_datatype::{DEFAULT_FSP, MAX_FSP, MIN_FSP};
+use tidb_mysql::consts::{
+    MaxDateWidth, MaxDatetimeFullWidth, MaxDatetimeWidthNoFsp, MaxDatetimeWidthWithFsp,
+    MaxDecimalWidth,
+};
 use tidb_proto::tipb::ScalarFuncSig;
 use tidb_terror::{TerrorCode, TerrorError};
 
-/// Go `types.MinFsp`.
-const MIN_FSP: i64 = 0;
-/// Go `types.MaxFsp`.
-const MAX_FSP: i64 = 6;
-/// Go `types.DefaultFsp`.
-const DEFAULT_FSP: i64 = 0;
-/// Go `mysql.MaxDateWidth`.
-const MAX_DATE_WIDTH: i64 = 10;
-/// Go `mysql.MaxDatetimeWidthNoFsp`.
-const MAX_DATETIME_WIDTH_NO_FSP: i64 = 19;
-/// Go `mysql.MaxDatetimeWidthWithFsp`.
-const MAX_DATETIME_WIDTH_WITH_FSP: i64 = 26;
-/// Go `mysql.MaxDatetimeFullWidth`.
-const MAX_DATETIME_FULL_WIDTH: i64 = 29;
 
 /// Go `Constant.EvalString` on an empty row: `None` is NULL. A byte that is not
 /// UTF-8 reads as U+FFFD.
@@ -390,7 +381,7 @@ string_class!(
                         if ret_type.decimal() == 0 && ret_type.code() == FieldTypeCode::NewDecimal
                         {
                             ret_type.set_decimal(6);
-                            let field_len = (ret_type.flen() + 6).min(MAX_DECIMAL_WIDTH);
+                            let field_len = (ret_type.flen() + 6).min(MaxDecimalWidth);
                             ret_type.set_flen(field_len);
                         }
                     }
@@ -750,7 +741,7 @@ impl FunctionClass for AddSubDateFunctionClass {
             FieldTypeCode::Duration => bf.set_decimal_and_flen_for_time(result_fsp),
             FieldTypeCode::Datetime => bf.set_decimal_and_flen_for_datetime(result_fsp),
             _ => {
-                bf.tp.set_flen(MAX_DATETIME_FULL_WIDTH);
+                bf.tp.set_flen(MaxDatetimeFullWidth);
                 bf.tp.set_decimal(MIN_FSP);
             }
         }
@@ -939,7 +930,7 @@ fn get_bf_4_time_add_sub(
         }
         _ => {
             bf.tp.set_code(FieldTypeCode::String);
-            bf.tp.set_flen(MAX_DATETIME_WIDTH_WITH_FSP);
+            bf.tp.set_flen(MaxDatetimeWidthWithFsp);
             bf.tp.set_decimal(UNSPECIFIED_LENGTH);
         }
     }
@@ -1183,9 +1174,9 @@ string_class!(
             _ => return Err(should_not_happen()),
         };
         let flen = if unit == "MICROSECOND" {
-            MAX_DATETIME_WIDTH_WITH_FSP
+            MaxDatetimeWidthWithFsp
         } else {
-            MAX_DATETIME_WIDTH_NO_FSP
+            MaxDatetimeWidthNoFsp
         };
         bf.tp.set_flen(flen);
         bf.pb_code = ScalarFuncSig::TimestampAdd;
@@ -1237,7 +1228,7 @@ string_class!(
         let mut bf =
             new_base_builtin_func_with_tp(ctx, func_name, args, arg_tp, &[EvalType::Int])?;
         bf.tp.set_code(FieldTypeCode::Datetime);
-        bf.tp.set_flen(MAX_DATE_WIDTH);
+        bf.tp.set_flen(MaxDateWidth);
         bf.tp.set_decimal(DEFAULT_FSP);
         Ok(bf.evaluated_by(crate::scalar_function::Kernel::Values(crate::time_fn::session_tz::tidb_parse_tso)))
     }

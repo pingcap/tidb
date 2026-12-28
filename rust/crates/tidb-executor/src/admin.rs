@@ -393,10 +393,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         &mut self,
         show: &tidb_ast::AdminShowDdlJobQueriesStmt,
     ) -> Result<StmtOutput, DriverError> {
-        /// Go `ddl.DefNumHistoryJobs`.
-        const DEF_NUM_HISTORY_JOBS: usize = 10;
         let history_limit = match show {
-            tidb_ast::AdminShowDdlJobQueriesStmt::JobIds(_) => DEF_NUM_HISTORY_JOBS,
+            tidb_ast::AdminShowDdlJobQueriesStmt::JobIds(_) => tidb_ddl::ddl_history::DEF_NUM_HISTORY_JOBS,
             tidb_ast::AdminShowDdlJobQueriesStmt::Limit { offset, count } => {
                 usize::try_from(offset.saturating_add(*count)).unwrap_or(usize::MAX)
             }
@@ -472,8 +470,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         &mut self,
         show: &tidb_ast::AdminShowDdlJobsStmt,
     ) -> Result<StmtOutput, DriverError> {
-        /// Go `ddl.DefNumHistoryJobs`.
-        const DEF_NUM_HISTORY_JOBS: usize = 10;
         // Go `buildAdmin`: `LogicalShowDDLJobs` under the WHERE's selection.
         let ctx = self.statement_context(false);
         let current_db = self.session_vars().current_db.clone();
@@ -491,7 +487,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             let job_number = if leaf.job_number > 0 {
                 usize::try_from(leaf.job_number).unwrap_or(usize::MAX)
             } else {
-                DEF_NUM_HISTORY_JOBS
+                tidb_ddl::ddl_history::DEF_NUM_HISTORY_JOBS
             };
             let plan_id = leaf.base.base.id();
             // Go `ShowDDLJobsExec.Next`: every running job, then at most

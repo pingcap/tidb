@@ -31,7 +31,7 @@ pub const TABLE_PREFIX: &[u8] = b"t";
 pub const META_PREFIX: &[u8] = b"m";
 const RECORD_PREFIX: &[u8] = b"_r";
 const INDEX_PREFIX: &[u8] = b"_i";
-const ID_LEN: usize = 8;
+pub(crate) const ID_LEN: usize = 8;
 const PREFIX_LEN: usize = 1 + ID_LEN + 2;
 /// Go `kv.NewCommonHandle` zero-pads any shorter encoding to this length, and
 /// `CommonHandle.Encoded()` hands the padded form to every key builder. A

@@ -18,6 +18,7 @@
 //! duplicate prefixes. The planner marks the scan and prices it at the
 //! prefix NDV; the scan's `ToPB` sends the request to TiKV (0c55bd87c60).
 
+use tidb_datatype::UNSPECIFIED_LENGTH;
 use tidb_planner_core_operator_logicalop::data_source::DataSource;
 use tidb_planner_core_operator_physicalop::enforce::MppWarningSink;
 use tidb_planner_core_operator_physicalop::task::CopTask;
@@ -26,8 +27,6 @@ use tidb_planner_property::stats_info::StatsInfo;
 use tidb_planner_property::{PhysicalProperty, SortItem};
 use tidb_planner_util::path::AccessPath;
 
-/// Go `types.UnspecifiedLength`.
-const UNSPECIFIED_LENGTH: i64 = -1;
 
 /// Go `estimateSkipScanNDV`: the number of distinct grouping prefixes across
 /// the table. A prefix can span several regions and yield a representative

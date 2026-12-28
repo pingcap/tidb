@@ -23,10 +23,9 @@ use crate::regexp::{err_regexp, err_regexp_wrapping, BINARY_COLLATE_ERR};
 use crate::wrap_cast::type_of;
 use crate::EvalError;
 use tidb_datatype::EvalType;
+use tidb_mysql::consts::MaxIntWidth;
 use tidb_proto::tipb::ScalarFuncSig;
 
-/// Go `mysql.MaxIntWidth`.
-const MAX_INT_WIDTH: i64 = 20;
 
 /// Go `regexpBaseFuncSig.isBinaryCollation` over the collation
 /// `newBaseBuiltinFuncWithTp` derived.
@@ -104,7 +103,7 @@ impl FunctionClass for RegexpInStrFunctionClass {
         let mut bf =
             new_base_builtin_func_with_tp(ctx, "regexp_instr", args, EvalType::Int, arg_tps)
                 .map_err(err_regexp_wrapping)?;
-        bf.tp.set_flen(MAX_INT_WIDTH);
+        bf.tp.set_flen(MaxIntWidth);
         bf.pb_code = ScalarFuncSig::RegexpInStrSig;
         if is_binary_collation(&bf) {
             return Err(err_regexp(BINARY_COLLATE_ERR));

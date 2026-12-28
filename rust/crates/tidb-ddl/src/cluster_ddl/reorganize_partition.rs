@@ -21,7 +21,8 @@
 //! into the new partitions and their indexes built) -> delete-reorganization
 //! -> public -> none, DML double writing both partition sets meanwhile.
 
-use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, AddIndexReorg, PartitionReorgPhase, ReorgOutcome, ReorgResult, ReorgStageRequest, COLUMN_ELEMENT_KEY};
+use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, AddIndexReorg, PartitionReorgPhase, ReorgOutcome, ReorgResult, ReorgStageRequest};
+use tidb_meta::element::COLUMN_ELEMENT_KEY;
 use super::index::allocate_index_id;
 use super::partition::{
     alter_table_partition_bundles, apply_add_partition_placement_and_label_rules,

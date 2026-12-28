@@ -16,6 +16,7 @@
 //! configures `ldap.LDAPSASLAuthImpl` or `ldap.LDAPSimpleAuthImpl`.
 
 use tidb_privilege_ldap::{LDAP_SASL_AUTH_IMPL, LDAP_SIMPLE_AUTH_IMPL};
+use tidb_vardef::sysvar::MASK_PWD;
 
 use crate::error::VarError;
 use crate::vars::SessionVars;
@@ -126,7 +127,6 @@ ldap_set_global! {
 }
 
 /// Go `vardef.MaskPwd`.
-use tidb_vardef::MASK_PWD;
 
 
 macro_rules! ldap_get_global {

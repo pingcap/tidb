@@ -20,7 +20,7 @@ use crate::{
     CollationCollator,
     binary_collation_name, binary_collator, collation_id_to_name, collation_name_to_id,
     collation_to_proto, compatible_collate, get_binary_collator_slice,
-    get_collator, get_collator_by_id, get_collator_with_mode, get_supported_collation_by_name,
+    get_collator, get_collator_by_id, get_collator_with_mode, get_collation_by_name,
     is_bin_collation, is_ci_collation, is_default_collation_for_utf8mb4, is_pad_space_collation,
     new_collation_enabled, proto_to_collation, restore_collation_id_if_needed,
     rewrite_new_collation_id_if_needed, set_new_collation_enabled_for_test,
@@ -67,8 +67,8 @@ fn collator_support_follows_the_registered_id() {
     tidb_charset::add_collation(tidb_charset::CollationInfo {
         id: implemented.id, ..other.clone()
     });
-    let old_name_supported = get_supported_collation_by_name(&implemented.name).is_ok();
-    let new_name_supported = get_supported_collation_by_name(&other.name).is_ok();
+    let old_name_supported = get_collation_by_name(&implemented.name).is_ok();
+    let new_name_supported = get_collation_by_name(&other.name).is_ok();
     let by_id = get_collator_by_id(implemented.id);
     tidb_charset::add_collation(implemented);
     tidb_charset::add_collation(other);
@@ -480,7 +480,7 @@ fn mode_id_and_helper_functions_follow_source() {
         "Go does not expose the registry's utf8mb3 alias canonicalization"
     );
     assert_eq!(
-        get_supported_collation_by_name("utf8mb4_0900_as_cs")
+        get_collation_by_name("utf8mb4_0900_as_cs")
             .unwrap_err()
             .to_string(),
         "[ddl:1273]Unsupported collation when new collation is enabled: 'utf8mb4_0900_as_cs'"

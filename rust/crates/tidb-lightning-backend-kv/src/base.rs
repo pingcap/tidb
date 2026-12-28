@@ -226,7 +226,7 @@ impl BaseKVEncoder {
             } else {
                 input.clone()
             };
-            if !(value.is_null() && refuses_null(&info.field_type)) {
+            if !(value.is_null() && tidb_table::bad_null::refuses_null(&info.field_type)) {
                 return Ok(value);
             }
             is_bad_null_value = true;
@@ -262,7 +262,7 @@ impl BaseKVEncoder {
             &info.field_type,
             info.name.original(),
             info.version,
-            refuses_null(&info.field_type),
+            tidb_table::bad_null::refuses_null(&info.field_type),
             ctx,
             tidb_chunk::row::Row::empty(),
         )
@@ -351,11 +351,6 @@ fn mysql_error(error: tidb_terror::MysqlError) -> EncodeError {
 
 fn column_error(error: tidb_table::column::ColumnError) -> EncodeError {
     mysql_error(tidb_table::tables::KvTableError::from(error).into_mysql_error())
-}
-
-/// Go `mysql.HasNotNullFlag || HasPreventNullInsertFlag`.
-fn refuses_null(field_type: &FieldType) -> bool {
-    field_type.flags() & (FieldTypeFlags::NOT_NULL | FieldTypeFlags::PREVENT_NULL_INSERT) != 0
 }
 
 /// Go `IsAutoIncCol`.

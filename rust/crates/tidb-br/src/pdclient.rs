@@ -155,18 +155,6 @@ impl From<tikv_client::RegionWithLeader> for PdRegion {
     }
 }
 
-/// Go `oracle.ComposeTS`.
-#[must_use]
-pub fn compose_ts(physical: i64, logical: i64) -> u64 {
-    ((physical << 18) + logical) as u64
-}
-
-/// Go `oracle.ExtractPhysical`.
-#[must_use]
-pub fn extract_physical(ts: u64) -> i64 {
-    (ts >> 18) as i64
-}
-
 /// A `tikv_client` error as a BR error. A gRPC failure keeps its
 /// `tonic::Status` as the cause, so Go's `status.Code(err)` checks see it.
 pub fn from_client_error(err: tikv_client::Error) -> errors::Error {

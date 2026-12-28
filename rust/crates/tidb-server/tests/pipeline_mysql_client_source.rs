@@ -24,6 +24,10 @@
 use sha1::{Digest, Sha1};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+use tidb_mysql::consts::{
+    ClientConnectAtts, ClientDeprecateEOF, ClientFoundRows, ClientLocalFiles, ClientPluginAuth,
+    ClientProtocol41, ClientSecureConnection, ComFieldList, ComInitDB, ComSetOption, ComShutdown,
+};
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
 use tidb_mysql::consts::ComPing;
@@ -48,12 +52,6 @@ fn node_over(store: &ConfiguredUserStore) -> std::sync::Arc<MockStoreDomain> {
         .expect("boot the server's store")
 }
 
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_FOUND_ROWS: u32 = 1 << 1;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 
 fn users() -> ConfiguredUserStore {
     // The account and DDL statements below are privileged on a Go TiDB, and
@@ -212,11 +210,11 @@ fn handshake_reply_with_password(
         "the server must advertise every requested optional capability"
     );
     let salt = handshake_salt(&initial);
-    let capabilities = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_CONNECT_ATTRS
-        | CLIENT_DEPRECATE_EOF
+    let capabilities = ClientProtocol41
+        | ClientSecureConnection
+        | ClientPluginAuth
+        | ClientConnectAtts
+        | ClientDeprecateEOF
         | additional_capabilities;
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
@@ -1659,7 +1657,7 @@ fn client_found_rows_reports_matched_updates_over_the_mysql_wire() {
     let mut client = TcpStream::connect(address).unwrap();
     let read_side = client.try_clone().unwrap();
     let mut reader = PacketReader::new(read_side);
-    authenticate_with_capabilities(&mut client, &mut reader, CLIENT_FOUND_ROWS);
+    authenticate_with_capabilities(&mut client, &mut reader, ClientFoundRows);
 
     assert_eq!(
         run_write(
@@ -3859,7 +3857,7 @@ fn a_login_loads_its_user_and_counts_against_max_user_connections_like_go() {
         reader.set_sequence(0);
         let salt = handshake_salt(&reader.read_packet().unwrap());
         let mut response = Vec::new();
-        let capabilities = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH;
+        let capabilities = ClientProtocol41 | ClientSecureConnection | ClientPluginAuth;
         response.extend_from_slice(&capabilities.to_le_bytes());
         response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
         response.push(46);
@@ -4642,10 +4640,10 @@ fn test_extension_conn_event() {
         reader.set_sequence(0);
         let initial = reader.read_packet().unwrap();
         let salt = handshake_salt(&initial);
-        let caps = CLIENT_PROTOCOL_41
-            | CLIENT_SECURE_CONNECTION
-            | CLIENT_PLUGIN_AUTH
-            | CLIENT_DEPRECATE_EOF
+        let caps = ClientProtocol41
+            | ClientSecureConnection
+            | ClientPluginAuth
+            | ClientDeprecateEOF
             | (1 << 3);
         let mut response = Vec::new();
         response.extend_from_slice(&caps.to_le_bytes());
@@ -5034,9 +5032,8 @@ fn a_decimal_parameter_need_not_be_canonical() {
 /// client sends it, and a statement that fails leaves the connection in step.
 #[test]
 fn load_data_local_reads_the_file_from_the_connection() {
-    const CLIENT_LOCAL_FILES: u32 = 1 << 7;
     let node = serve_node(std::time::Duration::from_secs(5));
-    let (mut client, mut reader) = client_with_capabilities(node.address, CLIENT_LOCAL_FILES);
+    let (mut client, mut reader) = client_with_capabilities(node.address, ClientLocalFiles);
     run_write(&mut client, &mut reader, "create table ld (id int primary key, v varchar(10))");
     let load = |client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str, packets: &[Vec<u8>]| {
         send_query(client, sql);
@@ -5127,7 +5124,6 @@ fn ping_warnings(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>) -
 /// each column, then an EOF; the wildcard is not read.
 #[test]
 fn com_field_list_answers_the_columns_like_go() {
-    const COM_FIELD_LIST: u8 = 0x04;
     let (address, worker) = serve_clients(1);
     let (mut client, mut reader) = connect(address);
     authenticate(&mut client, &mut reader);
@@ -5138,7 +5134,7 @@ fn com_field_list_answers_the_columns_like_go() {
     );
     run_write(&mut client, &mut reader, "create view v as select a from t");
     let mut columns = |name: &[u8]| {
-        let mut payload = vec![COM_FIELD_LIST];
+        let mut payload = vec![ComFieldList];
         payload.extend_from_slice(name);
         let mut packets = vec![command(&mut client, &mut reader, &payload)];
         while !matches!(packets.last().unwrap()[0], 0xfe | 0xff) {
@@ -5178,7 +5174,6 @@ fn command_quit(mut client: TcpStream, reader: PacketReader<TcpStream>) {
 /// privilege.
 #[test]
 fn com_shutdown_runs_the_statement_like_go() {
-    const COM_SHUTDOWN: u8 = 0x08;
     let (address, worker) = serve_clients(2);
     let (mut client, mut reader) = connect(address);
     authenticate(&mut client, &mut reader);
@@ -5189,7 +5184,7 @@ fn com_shutdown_runs_the_statement_like_go() {
     let reply = handshake_reply_with_password(&mut client, &mut reader, b"bob", b"", 0, 46);
     assert_eq!(reply[0], 0, "{reply:?}");
     assert_error_packet_exact(
-        &command(&mut client, &mut reader, &[COM_SHUTDOWN]),
+        &command(&mut client, &mut reader, &[ComShutdown]),
         8121,
         b"HY000",
         "privilege check for 'SHUTDOWN' fail",
@@ -5220,12 +5215,11 @@ fn a_packet_over_the_limit_is_answered_before_the_close_like_go() {
 /// error it ends with is the one warning of a later OK packet.
 #[test]
 fn com_init_db_parses_the_name_like_go() {
-    const COM_INIT_DB: u8 = 0x02;
     let (address, worker) = serve_clients(1);
     let (mut client, mut reader) = connect(address);
     authenticate(&mut client, &mut reader);
     let mut init_db =
-        |name: &str| command(&mut client, &mut reader, &[&[COM_INIT_DB], name.as_bytes()].concat());
+        |name: &str| command(&mut client, &mut reader, &[&[ComInitDB], name.as_bytes()].concat());
     let error = init_db("a`b");
     assert_error_packet(&error, 1064, b"42000");
     assert!(String::from_utf8_lossy(&error).contains("line 1 column 8 near \"b`\""), "{error:?}");
@@ -5241,11 +5235,10 @@ fn com_init_db_parses_the_name_like_go() {
 /// Go `handleSetOption` answers a short or unknown option and stays connected.
 #[test]
 fn a_malformed_set_option_keeps_the_connection_like_go() {
-    const COM_SET_OPTION: u8 = 0x1b;
     let (address, worker) = serve_clients(1);
     let (mut client, mut reader) = connect(address);
     authenticate(&mut client, &mut reader);
-    for payload in [&[COM_SET_OPTION, 1][..], &[COM_SET_OPTION, 5, 0]] {
+    for payload in [&[ComSetOption, 1][..], &[ComSetOption, 5, 0]] {
         assert_error_packet_exact(
             &command(&mut client, &mut reader, payload),
             1105,
@@ -5253,7 +5246,7 @@ fn a_malformed_set_option_keeps_the_connection_like_go() {
             "malform packet error",
         );
     }
-    assert_eq!(command(&mut client, &mut reader, &[COM_SET_OPTION, 1, 0])[0], 0xfe);
+    assert_eq!(command(&mut client, &mut reader, &[ComSetOption, 1, 0])[0], 0xfe);
     command_quit(client, reader);
     worker.join().unwrap();
 }

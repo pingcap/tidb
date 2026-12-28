@@ -25,13 +25,12 @@ use std::sync::{Arc, LazyLock};
 use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Instant;
 
+use tidb_kv::INTERNAL_TXN_DDL;
 use tidb_metrics::ddl::DDL_JOB_TABLE_DURATION;
 use tidb_datatype::Datum;
 use tidb_sqlexec::{ExecutionContext, RecordSet};
 use tidb_sqlescape::SqlArg;
 
-/// Go `kv.InternalTxnDDL`.
-pub const INTERNAL_TXN_DDL: &str = "ddl";
 
 struct DdlJobTableTimer<'a> {
     started: Instant,

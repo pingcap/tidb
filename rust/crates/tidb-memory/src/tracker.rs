@@ -24,6 +24,7 @@ use std::sync::{Arc, OnceLock, Weak};
 // goroutine on contention rather than OS-blocking its worker thread; actions
 // (such as parallel HashAgg spill wait) and memory arbitration can suspend
 // while a tracker mutex is held.
+use crate::arbitrator_utils::{BYTE_SIZE_GB, BYTE_SIZE_KB, BYTE_SIZE_MB};
 use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 use super::action::ArcAction;
@@ -167,9 +168,6 @@ enum Consumed {
     Killed(crate::KillStop),
 }
 
-const BYTE_SIZE_GB: i64 = 1 << 30;
-const BYTE_SIZE_MB: i64 = 1 << 20;
-const BYTE_SIZE_KB: i64 = 1 << 10;
 const BYTE_SIZE: i64 = 1;
 
 enum SlotAction {

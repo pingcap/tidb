@@ -1405,7 +1405,7 @@ fn query_output_types_on(
     context: &dyn DdlSessionContext,
 ) -> Result<Vec<tidb_datatype::FieldType>, MysqlError> {
     let exec_context = tidb_sqlexec::BackgroundContext;
-    let source = tidb_ddl_session::INTERNAL_TXN_DDL;
+    let source = tidb_kv::INTERNAL_TXN_DDL;
     let run = |sql: &str, args: &[tidb_sqlescape::SqlArg<'_>]| {
         session.execute_internal(&exec_context, source, sql, args).map_err(|error| tidb_terror::MysqlError::of_cause(error.as_ref()))
     };

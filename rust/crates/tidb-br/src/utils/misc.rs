@@ -18,6 +18,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tidb_model::TableInfo;
+use tidb_mysql::consts::{SysDB, SystemDB, WorkloadSchema};
 use tidb_proto::backup::File;
 use tidb_proto::metapb;
 
@@ -32,12 +33,6 @@ pub const LABEL_RULE_BATCH_SIZE: usize = 50;
 /// Go `storeDisconnectionDuration`.
 const STORE_DISCONNECTION_DURATION: Duration = Duration::from_secs(100);
 
-/// Go `mysql.SystemDB`.
-pub const SYSTEM_DB: &str = "mysql";
-/// Go `mysql.SysDB`.
-pub const SYS_DB: &str = "sys";
-/// Go `mysql.WorkloadSchema`.
-pub const WORKLOAD_SCHEMA: &str = "workload_schema";
 
 /// Go `NeedAutoID`.
 #[must_use]
@@ -131,14 +126,14 @@ pub fn sql_error_code(err: &(dyn std::error::Error + 'static)) -> Option<isize> 
 /// Go `IsTemplateSysDB`.
 #[must_use]
 pub fn is_template_sys_db(db_name_o: &str) -> bool {
-    db_name_o == format!("{TEMPORARY_DB_NAME_PREFIX}{SYSTEM_DB}")
-        || db_name_o == format!("{TEMPORARY_DB_NAME_PREFIX}{SYS_DB}")
+    db_name_o == format!("{TEMPORARY_DB_NAME_PREFIX}{SystemDB}")
+        || db_name_o == format!("{TEMPORARY_DB_NAME_PREFIX}{SysDB}")
 }
 
 /// Go `IsSysDB`.
 #[must_use]
 pub fn is_sys_db(db_lower_name: &str) -> bool {
-    db_lower_name == SYSTEM_DB || db_lower_name == SYS_DB || db_lower_name == WORKLOAD_SCHEMA
+    db_lower_name == SystemDB || db_lower_name == SysDB || db_lower_name == WorkloadSchema
 }
 
 /// Go `TemporaryDBName`.

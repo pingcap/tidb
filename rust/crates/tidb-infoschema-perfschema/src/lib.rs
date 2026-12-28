@@ -33,7 +33,7 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_hack::GoCaseCompare;
 
 /// The database name Go registers these tables under.
-pub const PERFORMANCE_SCHEMA: &str = "performance_schema";
+pub const PERFORMANCE_SCHEMA: &str = tidb_metadef::db::PERFORMANCE_SCHEMA_NAME_L;
 
 /// Go `autoid.PerformanceSchemaDBID` (`SystemSchemaIDFlag | 10000`).
 pub const PERFORMANCE_SCHEMA_DB_ID: i64 = (1 << 62) | 10000;

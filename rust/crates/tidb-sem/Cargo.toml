@@ -16,6 +16,8 @@ intest = ["tidb-intest/intest", "tidb-logutil/intest"]
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-mysql = { path = "../tidb-mysql" }
+tidb-vardef = { path = "../tidb-vardef" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-logutil = { path = "../tidb-logutil" }

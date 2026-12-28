@@ -32,8 +32,9 @@ use tidb_expr::constant::Constant;
 use tidb_exprctx::context::NoColumns;
 use tidb_expr::expression::Expression;
 use tidb_datatype::{
-    Datum, FieldType, FieldTypeCode, FieldTypeFlags, MAX_DECIMAL_WIDTH, UNSPECIFIED_LENGTH,
+    Datum, FieldType, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH,
 };
+use tidb_mysql::consts::MaxDecimalWidth;
 
 fn col(unique_id: i64, code: FieldTypeCode) -> Expression {
     Expression::Column(Column::new(unique_id, FieldType::new(code)))
@@ -138,7 +139,7 @@ fn group_concat_falls_back_to_the_connection_collation() {
     .unwrap();
     assert_eq!(d.ret_type.charset_name(), "utf8mb4");
     assert_eq!(d.ret_type.code(), FieldTypeCode::VarString);
-    assert_eq!(d.ret_type.flen(), tidb_expr::wrap_cast::MAX_BLOB_WIDTH);
+    assert_eq!(d.ret_type.flen(), tidb_mysql::consts::MaxBlobWidth);
     assert_eq!(d.ret_type.decimal(), 0);
 }
 
@@ -634,7 +635,7 @@ fn sum_is_decimal_for_integers_and_double_otherwise() {
     let mut unspecified = FieldType::new(FieldTypeCode::LongLong);
     unspecified.set_flen(UNSPECIFIED_LENGTH);
     let d = desc(names::SUM, vec![col_typed(0, unspecified)]);
-    assert_eq!(d.ret_type().flen(), MAX_DECIMAL_WIDTH);
+    assert_eq!(d.ret_type().flen(), MaxDecimalWidth);
 
     // The workspace default (BIGINT display width 20) takes the ordinary
     // flen + 21 path.
@@ -871,7 +872,7 @@ fn approx_percentile_types_follow_the_value_argument() {
         names::APPROX_PERCENTILE,
         vec![col_typed(0, dec), int_const(50)],
     );
-    assert_eq!(d.ret_type().flen(), MAX_DECIMAL_WIDTH);
+    assert_eq!(d.ret_type().flen(), MaxDecimalWidth);
     assert_eq!(d.ret_type().decimal(), 3);
 
     // Every rejection path.

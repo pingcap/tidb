@@ -18,6 +18,7 @@
 //! `dataForAnalyzeStatusHelper` read.
 
 use tidb_logutil::zap_error;
+use tidb_stats::analyze_jobs::{ANALYZE_FAILED, ANALYZE_FINISHED, ANALYZE_PENDING, ANALYZE_RUNNING};
 
 /// Pinned Go `BatchUpdateAnalyzeJobSQL`'s failure reason.
 pub const CORRUPTED_ANALYZE_JOB_FAILURE: &str =
@@ -40,12 +41,6 @@ pub trait AnalyzeStatusProvider: Send + Sync {
     ) -> i64;
 }
 
-/// Go `statistics.AnalyzePending` / `AnalyzeRunning` / `AnalyzeFinished` /
-/// `AnalyzeFailed`.
-const ANALYZE_PENDING: &str = "pending";
-const ANALYZE_RUNNING: &str = "running";
-const ANALYZE_FINISHED: &str = "finished";
-const ANALYZE_FAILED: &str = "failed";
 /// Go's `textMaxLength` for `job_info` and `fail_reason`.
 const TEXT_MAX_LENGTH: usize = 65535;
 

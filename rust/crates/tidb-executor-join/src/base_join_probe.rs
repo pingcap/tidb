@@ -68,6 +68,7 @@ use crate::joiner::JoinType;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_util::{copy_selected_rows, copy_selected_rows_with_row_id_func};
 use tidb_chunk::column::Column;
+use tidb_chunk::chunk::INITIAL_CAPACITY;
 use tidb_codec::{JoinKeyColumns, SerializedJoinKeys};
 
 use crate::hash_table_v2::{BuildRowLocation, HashTableV2, RowIter};
@@ -82,9 +83,6 @@ use crate::tagged_ptr::TagPtrHelper;
 /// one pass over the row layout.
 pub const BATCH_BUILD_ROW_SIZE: usize = 32;
 
-/// Go `chunk.InitialCapacity`, the capacity every per-worker scratch buffer
-/// starts at.
-pub const INITIAL_CAPACITY: usize = 32;
 
 /// Go `offsetAndLength`: a run of `length` output rows all copied from the
 /// same physical probe row `offset`.

@@ -26,12 +26,11 @@
 //! arm against the Go bodies.
 
 use tidb_datatype::{EvalType, FieldTypeCode};
+use tidb_datatype::UNSPECIFIED_LENGTH;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
 
-/// Go `types.UnspecifiedLength`.
-pub const UNSPECIFIED_LENGTH: i64 = -1;
 
 /// Go `conditionChecker`. The Go `ctx` field is an eval context consulted
 /// only for types and column identity; both read directly off this port's

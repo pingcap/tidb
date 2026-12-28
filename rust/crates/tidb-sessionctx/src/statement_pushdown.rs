@@ -27,30 +27,13 @@
 use tidb_datatype::{ConversionFlags, DEFAULT_STATEMENT_FLAGS};
 
 use tidb_errctx::{resolve_err_level, ErrGroup, Level, LevelMap};
+use tidb_model::flags::{
+    FLAG_DIVIDED_BY_ZERO_AS_WARNING, FLAG_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION,
+    FLAG_IGNORE_TRUNCATE, FLAG_IGNORE_ZERO_IN_DATE, FLAG_IN_INSERT_STMT, FLAG_IN_LOAD_DATA_STMT,
+    FLAG_IN_RESTRICTED_SQL, FLAG_IN_SELECT_STMT, FLAG_IN_UPDATE_OR_DELETE_STMT,
+    FLAG_OVERFLOW_AS_WARNING, FLAG_TRUNCATE_AS_WARNING,
+};
 
-/// TiKV request bit for ignored truncation errors.
-pub const FLAG_IGNORE_TRUNCATE: u64 = 1;
-/// TiKV request bit for truncation-as-warning.
-pub const FLAG_TRUNCATE_AS_WARNING: u64 = 1 << 1;
-/// TiKV request bit for an INSERT statement.
-pub const FLAG_IN_INSERT_STMT: u64 = 1 << 3;
-/// TiKV request bit for an UPDATE or DELETE statement.
-pub const FLAG_IN_UPDATE_OR_DELETE_STMT: u64 = 1 << 4;
-/// TiKV request bit for a SELECT statement.
-pub const FLAG_IN_SELECT_STMT: u64 = 1 << 5;
-/// TiKV request bit for overflow-as-warning.
-pub const FLAG_OVERFLOW_AS_WARNING: u64 = 1 << 6;
-/// TiKV request bit for ignored zero-in-date errors.
-pub const FLAG_IGNORE_ZERO_IN_DATE: u64 = 1 << 7;
-/// TiKV request bit for divided-by-zero-as-warning.
-pub const FLAG_DIVIDED_BY_ZERO_AS_WARNING: u64 = 1 << 8;
-/// TiKV request bit for a `LOAD DATA` statement.
-pub const FLAG_IN_LOAD_DATA_STMT: u64 = 1 << 10;
-/// TiKV request bit for restricted SQL (for example, auto-analyze work).
-pub const FLAG_IN_RESTRICTED_SQL: u64 = 1 << 11;
-/// TiKV request bit enabling short-circuit expression evaluation (Go
-/// master `FlagEnableTiKVShortCircuitExpression`, bb80c86a127).
-pub const FLAG_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION: u64 = 1 << 12;
 
 /// Statement kind bits composed by `StatementContext.PushDownFlags`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

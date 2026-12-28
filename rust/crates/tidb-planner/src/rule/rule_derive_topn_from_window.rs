@@ -61,6 +61,7 @@ use tidb_expression_aggregation::ByItems;
 use tidb_expr::expr_util::extract::find_upper_bound;
 use tidb_expr::expression::Expression;
 
+use tidb_expression_aggregation::names::ROW_NUMBER;
 use tidb_planner_core_base::PlanError;
 
 use tidb_planner_core_operator_logicalop::fold::{fold_owned, Descend, OwnedRewrite};
@@ -69,8 +70,6 @@ use tidb_planner_core_operator_logicalop::topn::LogicalTopN;
 use tidb_planner_core_operator_logicalop::window::{BoundType, FrameType, LogicalWindow};
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan};
 
-/// Go's `"row_number"`, the only window function this rule accepts.
-const ROW_NUMBER: &str = "row_number";
 
 /// Go `checkPartitionBy(p, d)` (`logical_selection.go:394`): the window's
 /// `PARTITION BY` must be a prefix of the data source's handle columns.

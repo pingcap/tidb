@@ -29,7 +29,8 @@ use tidb_proto::backup::File;
 
 use super::client::SnapClient;
 use crate::errors::{self, Result};
-use crate::glue::{Domain, Glue, MetaUpdate, Progress};
+use crate::glue::{Domain, Glue, Progress};
+use tidb_stats_handle_types::MetaUpdate;
 use crate::metautil;
 use crate::restore_utils::common::CreatedTable;
 use crate::restore_utils::misc::get_table_id_map;

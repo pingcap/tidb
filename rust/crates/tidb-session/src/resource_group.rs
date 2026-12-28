@@ -26,6 +26,7 @@ use tidb_ast::{
     ResourceGroupRunawayOption, ResourceGroupRunawayRule,
 };
 use tidb_config_configtypes::parse_duration;
+use tidb_ddl_resourcegroup::MAX_GROUP_NAME_LENGTH;
 use tidb_driver_error::DriverError;
 use tidb_terror::MysqlError;
 use tidb_hack::GoToLower;
@@ -37,8 +38,6 @@ use tidb_model::{
 
 use crate::Session;
 
-/// Go `resourcegroup.MaxGroupNameLength`.
-const MAX_GROUP_NAME_LENGTH: usize = 32;
 
 /// Go `unlimitedRURate`.
 const UNLIMITED_RU_RATE: u64 = i32::MAX as u64;

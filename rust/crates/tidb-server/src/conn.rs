@@ -18,9 +18,18 @@ use std::fmt;
 use std::sync::Arc;
 
 use tidb_ast::{DmlStmt, Stmt};
+use tidb_errno::errcode::{
+    ErUserAccessDeniedForUserAccountBlockedByPasswordLock, ErrAccessDenied, ErrAccountHasBeenLocked,
+    ErrMustChangePasswordLogin, ErrUnknown,
+};
 use tidb_format_textrow::result_encoder::ResultEncoder;
 use tidb_goruntime::time::Instant;
 use tidb_mysql::consts::{self, command_name};
+use tidb_mysql::consts::{
+    ClientCompress, ClientConnectAtts, ClientConnectWithDB, ClientDeprecateEOF, ClientFoundRows,
+    ClientLocalFiles, ClientMultiResults, ClientMultiStatements, ClientPluginAuth, ClientProtocol41,
+    ClientSSL, ClientSecureConnection, ClientTransactions, ClientZstdCompressionAlgorithm,
+};
 use tidb_protocol::{CompressionAlgorithm, PacketError};
 use tidb_session::domain::peer_address::PeerAddress;
 use tidb_terror::MysqlError;
@@ -36,9 +45,8 @@ use crate::connection_writers::{
 };
 use crate::driver::{QuerySession, QuerySessionFactory};
 use crate::handshake::{
-    parse_response, parse_response_header, InitialHandshake, CLIENT_COMPRESS, CLIENT_CONNECT_ATTRS,
-    CLIENT_CONNECT_WITH_DB, CLIENT_FOUND_ROWS, CLIENT_PLUGIN_AUTH, CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION,
-    CLIENT_SSL, CLIENT_TRANSACTIONS, CLIENT_ZSTD_COMPRESSION_ALGORITHM, DEFAULT_COLLATION_ID,
+    parse_response, parse_response_header, InitialHandshake, 
+    DEFAULT_COLLATION_ID,
 };
 use crate::mysql_tls::{ClientStream, MysqlServerTls};
 use crate::native_password::new_auth_salt;
@@ -65,17 +73,6 @@ pub(crate) fn decode_client_sql(bytes: &[u8], charset: &str) -> String {
     tidb_parser::carry_client_sql(bytes, tidb_charset::find_encoding(charset)).into_owned()
 }
 
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
-/// `CLIENT_MULTI_STATEMENTS`: the client may send several statements in one
-/// COM_QUERY. Go's server advertises it (`defaultCapability`), and
-/// `handleQuery` consults the CLIENT's bit before running a split text.
-pub(crate) const CLIENT_MULTI_STATEMENTS: u32 = 1 << 16;
-/// `CLIENT_MULTI_RESULTS`: the client understands
-/// `SERVER_MORE_RESULTS_EXISTS` chains. Advertised alongside
-/// `CLIENT_MULTI_STATEMENTS`, as Go does.
-const CLIENT_MULTI_RESULTS: u32 = 1 << 17;
-/// `CLIENT_LOCAL_FILES`: client-local transfer used by LOAD STATS.
-const CLIENT_LOCAL_FILES: u32 = 1 << 7;
 /// Go's `defaultCapability` (`pkg/server/server.go`).
 ///
 /// `CLIENT_CONNECT_WITH_DB` is load-bearing beyond selecting a schema. A real
@@ -87,32 +84,19 @@ const CLIENT_LOCAL_FILES: u32 = 1 << 7;
 const SERVER_CAPABILITIES: u32 = tidb_mysql::consts::ClientLongPassword
     | tidb_mysql::consts::ClientLongFlag
     | tidb_mysql::consts::ClientInteractive
-    | CLIENT_PROTOCOL_41
-    | CLIENT_COMPRESS
-    | CLIENT_CONNECT_WITH_DB
-    | CLIENT_FOUND_ROWS
-    | CLIENT_TRANSACTIONS
-    | CLIENT_SECURE_CONNECTION
-    | CLIENT_PLUGIN_AUTH
-    | CLIENT_CONNECT_ATTRS
-    | CLIENT_DEPRECATE_EOF
-    | CLIENT_ZSTD_COMPRESSION_ALGORITHM
-    | CLIENT_MULTI_STATEMENTS
-    | CLIENT_MULTI_RESULTS
-    | CLIENT_LOCAL_FILES;
-const ER_ACCESS_DENIED_ERROR: u16 = 1045;
-/// Go's `mysql.ErrAccountHasBeenLocked` (`pkg/errno/errcode.go`): the login
-/// errno an `ACCOUNT LOCK`'d (or ROLE) account gets, distinct from the
-/// generic access-denied a bad password or unknown user gets.
-const ER_ACCOUNT_HAS_BEEN_LOCKED: u16 = 3118;
-/// Go's `mysql.ErUserAccessDeniedForUserAccountBlockedByPasswordLock`: the
-/// errno an account auto-locked by `FAILED_LOGIN_ATTEMPTS` gets, distinct
-/// again from the manual `ACCOUNT LOCK` above.
-const ER_USER_ACCESS_DENIED_BLOCKED_BY_PASSWORD_LOCK: u16 = 3955;
-/// Go's `mysql.ErrMustChangePasswordLogin`: the login errno an account with
-/// an EXPIRED password gets when the server refuses expired logins.
-const ER_MUST_CHANGE_PASSWORD_LOGIN: u16 = 1862;
-pub(crate) const ER_UNKNOWN_ERROR: u16 = 1105;
+    | ClientProtocol41
+    | ClientCompress
+    | ClientConnectWithDB
+    | ClientFoundRows
+    | ClientTransactions
+    | ClientSecureConnection
+    | ClientPluginAuth
+    | ClientConnectAtts
+    | ClientDeprecateEOF
+    | ClientZstdCompressionAlgorithm
+    | ClientMultiStatements
+    | ClientMultiResults
+    | ClientLocalFiles;
 
 /// Go `clientConn.dispatch`'s default arm (`pkg/server/conn.go:1592-1593`)
 /// for a command byte with no owner. This is deliberately distinct from
@@ -120,7 +104,7 @@ pub(crate) const ER_UNKNOWN_ERROR: u16 = 1105;
 /// such as `COM_FIELD_LIST` that this node has not implemented.
 fn unknown_command_error(code: u8) -> MysqlError {
     plain_mysql_error(&tidb_mysql::errors::SqlError::new_f(
-        ER_UNKNOWN_ERROR,
+        ErrUnknown,
         "command %d not supported now",
         &[],
         &[code.into()],
@@ -625,7 +609,7 @@ fn gateway_tls_of(
     capability: u32,
     attrs: &std::collections::HashMap<crate::handshake_response::WireString, crate::handshake_response::WireString>,
 ) -> Option<tidb_variable::vars::TlsConnectionState> {
-    if capability & CLIENT_SSL != 0 || !tidb_config_deploymode::is_starter() {
+    if capability & ClientSSL != 0 || !tidb_config_deploymode::is_starter() {
         return None;
     }
     let key = std::env::var("GATEWAY_SECURECONN_ATTR_KEY").ok().filter(|key| !key.is_empty())?;
@@ -658,7 +642,7 @@ fn gateway_tls_state(attr_value: &str) -> Option<tidb_variable::vars::TlsConnect
 /// The error of a refused login. The unknown errors, such as `Unknown auth
 /// plugin` and `malform packet error`, are plain ones without a class.
 fn login_error(code: u16, state: [u8; 5], message: impl Into<String>) -> MysqlError {
-    let identity = (code != ER_UNKNOWN_ERROR).then(|| {
+    let identity = (code != ErrUnknown).then(|| {
         tidb_terror::TerrorIdentity::new(tidb_terror::TerrorClass::Server, tidb_terror::TerrorCode::new(code as isize))
     });
     MysqlError::new(code, state, message).with_identity(identity)
@@ -794,7 +778,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             pkt: PacketIo::new(stream.clone(), runtime.max_allowed_packet)?,
             stream,
             socket,
-            server_capability: SERVER_CAPABILITIES | if runtime.tls.is_some() { CLIENT_SSL } else { 0 },
+            server_capability: SERVER_CAPABILITIES | if runtime.tls.is_some() { ClientSSL } else { 0 },
             capability: 0,
             user: String::new(),
             dbname: String::new(),
@@ -858,7 +842,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         }
         // Go writes this OK by hand: `init_connect` leaves no trace in it.
         let mut data = vec![0, 0, 0];
-        if self.capability & CLIENT_PROTOCOL_41 != 0 {
+        if self.capability & ClientProtocol41 != 0 {
             data.extend_from_slice(&WireStatus::AUTOCOMMIT.bits().to_le_bytes());
             data.extend_from_slice(&[0, 0]);
         }
@@ -876,9 +860,9 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
     /// The codec that the client's capabilities chose, and Go's
     /// `mysql.Compression…` number of it.
     fn compression_algorithm(&self) -> (CompressionAlgorithm, u8) {
-        if self.capability & CLIENT_COMPRESS != 0 {
+        if self.capability & ClientCompress != 0 {
             (CompressionAlgorithm::Zlib, tidb_mysql::consts::CompressionZlib)
-        } else if self.capability & CLIENT_ZSTD_COMPRESSION_ALGORITHM != 0 {
+        } else if self.capability & ClientZstdCompressionAlgorithm != 0 {
             (CompressionAlgorithm::Zstd, tidb_mysql::consts::CompressionZstd)
         } else {
             (CompressionAlgorithm::None, tidb_mysql::consts::CompressionNone)
@@ -930,7 +914,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         }
         // A client before 4.1 is known by the first two bytes, whatever
         // follows them.
-        if u32::from(u16::from_le_bytes([data[0], data[1]])) & CLIENT_PROTOCOL_41 == 0 {
+        if u32::from(u16::from_le_bytes([data[0], data[1]])) & ClientProtocol41 == 0 {
             self.logger
                 .warn("ClientProtocol41 flag is not set, please upgrade client", &[]);
             return Err(not_supported_auth_mode().into());
@@ -939,7 +923,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         // is a *truncated* one: the socket is upgraded and the client repeats
         // the full response over the encrypted stream.
         let header = parse_response_header(&data).map_err(handshake_response_error)?.0;
-        if let Some(tls) = self.tls.filter(|_| header.capability & CLIENT_SSL != 0) {
+        if let Some(tls) = self.tls.filter(|_| header.capability & ClientSSL != 0) {
             self.stream.upgrade_to_tls(tls).map_err(MysqlConnectionError::Io)?;
             data = self.pkt.read_packet().inspect_err(|error| {
                 self.logger
@@ -988,7 +972,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         let mut resp = AuthResponse {
             auth: response.auth.to_vec(),
             auth_plugin: String::from_utf8_lossy(response.auth_plugin.as_bytes()).into_owned(),
-            plugin_auth: self.capability & CLIENT_PLUGIN_AUTH != 0,
+            plugin_auth: self.capability & ClientPluginAuth != 0,
         };
         self.handle_auth_plugin(&mut resp)?;
         match resp.auth_plugin.as_str() {
@@ -996,7 +980,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             tidb_mysql::consts::AuthTiDBSM3Password => resp.auth = self.auth_sm3(&resp)?,
             tidb_mysql::consts::AuthTiDBAuthToken => {}
             known if is_known_auth_plugin(known, &self.events.extensions) => {}
-            _ => return Err(login_error(ER_UNKNOWN_ERROR, *b"HY000", "Unknown auth plugin").into()),
+            _ => return Err(login_error(ErrUnknown, *b"HY000", "Unknown auth plugin").into()),
         }
         self.open_session_and_do_auth(&resp.auth, &resp.auth_plugin).inspect_err(|error| {
             self.logger.warn("open new session or authentication failure", &[error.log_field()]);
@@ -1072,7 +1056,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             },
             Err(AuthPluginRefusal::AccessDenied) => {
                 let message = access_denied_message(&self.user, &host, &resp.auth);
-                Err(login_error(ER_ACCESS_DENIED_ERROR, *b"28000", message).into())
+                Err(login_error(ErrAccessDenied, *b"28000", message).into())
             }
             Err(AuthPluginRefusal::NotSupportedAuthMode) => Err(not_supported_auth_mode().into()),
         }
@@ -1181,22 +1165,22 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             .map_err(|failure| match failure {
                 AuthenticationFailure::SecureTransportRequired => secure_transport_required(),
                 AuthenticationFailure::AccountLocked => {
-                    login_error(ER_ACCOUNT_HAS_BEEN_LOCKED, *b"HY000", account_locked_message(&self.user, &host))
+                    login_error(ErrAccountHasBeenLocked, *b"HY000", account_locked_message(&self.user, &host))
                 }
                 // The account locked itself after too many wrong passwords.
                 AuthenticationFailure::AutoLocked(lockout) => {
-                    login_error(ER_USER_ACCESS_DENIED_BLOCKED_BY_PASSWORD_LOCK, *b"HY000", lockout.message())
+                    login_error(ErUserAccessDeniedForUserAccountBlockedByPasswordLock, *b"HY000", lockout.message())
                 }
                 // The password is right but has expired, and the server does
                 // not admit expired logins into a sandbox session.
                 AuthenticationFailure::PasswordExpired => login_error(
-                    ER_MUST_CHANGE_PASSWORD_LOGIN,
+                    ErrMustChangePasswordLogin,
                     *b"HY000",
                     tidb_privilege::PasswordExpiredLogin.message(),
                 ),
                 AuthenticationFailure::Storage(error) => error,
                 AuthenticationFailure::AccessDenied => login_error(
-                    ER_ACCESS_DENIED_ERROR,
+                    ErrAccessDenied,
                     *b"28000",
                     access_denied_message(&self.user, &host, auth),
                 ),
@@ -1282,8 +1266,8 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
     /// What the client negotiated of a result set's packets.
     pub(crate) fn framing(&self) -> WireFraming {
         WireFraming {
-            deprecate_eof: self.capability & CLIENT_DEPRECATE_EOF != 0,
-            protocol_41: self.capability & CLIENT_PROTOCOL_41 != 0,
+            deprecate_eof: self.capability & ClientDeprecateEOF != 0,
+            protocol_41: self.capability & ClientProtocol41 != 0,
         }
     }
 
@@ -1319,13 +1303,13 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
     fn write_error(&mut self, error: &MysqlConnectionError) -> Result<(), MysqlConnectionError> {
         let error = error.to_client_error();
         tidb_errno::infoschema::increment_error(error.code, self.user_for_error_stats(), &self.peer.host());
-        self.pkt.write_packet(&error_payload(&error, self.capability & CLIENT_PROTOCOL_41 != 0))?;
+        self.pkt.write_packet(&error_payload(&error, self.capability & ClientProtocol41 != 0))?;
         self.flush()
     }
 
     /// Go `clientConn.writeOK`.
     pub(crate) fn write_ok(&mut self) -> Result<(), MysqlConnectionError> {
-        self.write_ok_with(crate::resultset::OK_HEADER, self.wire_status())?;
+        self.write_ok_with(tidb_mysql::consts::OKHeader, self.wire_status())?;
         self.flush()
     }
 
@@ -1333,7 +1317,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
     /// insert ID, warnings and message as they are now.
     fn write_ok_with(&mut self, header: u8, status: WireStatus) -> Result<(), MysqlConnectionError> {
         let ctx = self.ctx.as_ref().expect("an open session");
-        let protocol_41 = self.capability & CLIENT_PROTOCOL_41 != 0;
+        let protocol_41 = self.capability & ClientProtocol41 != 0;
         with_payload_buffer(|payload| {
             append_ok_like(
                 payload,
@@ -1348,11 +1332,11 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
 
     /// Go `clientConn.writeEOF`.
     pub(crate) fn write_eof(&mut self, status: WireStatus) -> Result<(), MysqlConnectionError> {
-        if self.capability & CLIENT_DEPRECATE_EOF != 0 {
-            return self.write_ok_with(crate::resultset::EOF_HEADER, status);
+        if self.capability & ClientDeprecateEOF != 0 {
+            return self.write_ok_with(tidb_mysql::consts::EOFHeader, status);
         }
-        let mut payload = vec![crate::resultset::EOF_HEADER];
-        if self.capability & CLIENT_PROTOCOL_41 != 0 {
+        let mut payload = vec![tidb_mysql::consts::EOFHeader];
+        if self.capability & ClientProtocol41 != 0 {
             let warnings = self.ctx().warning_count();
             payload.extend_from_slice(&warnings.to_le_bytes());
             payload.extend_from_slice(&status.bits().to_le_bytes());
@@ -1422,11 +1406,11 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         let mut resp = AuthResponse {
             auth: pass.to_vec(),
             auth_plugin: String::new(),
-            plugin_auth: self.capability & CLIENT_PLUGIN_AUTH != 0,
+            plugin_auth: self.capability & ClientPluginAuth != 0,
         };
         if !data.is_empty() {
             // skip character set
-            if self.capability & CLIENT_PROTOCOL_41 != 0 && data.len() >= 2 {
+            if self.capability & ClientProtocol41 != 0 && data.len() >= 2 {
                 data = &data[2..];
             }
             if resp.plugin_auth && !data.is_empty() {
@@ -1808,8 +1792,8 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         );
         let status = format!(
             "inTxn:{}, autocommit:{}",
-            u8::from(status & tidb_variable::wire_status::SERVER_STATUS_IN_TRANS != 0),
-            u8::from(status & tidb_variable::wire_status::SERVER_STATUS_AUTOCOMMIT != 0),
+            u8::from(status & tidb_mysql::consts::ServerStatusInTrans != 0),
+            u8::from(status & tidb_mysql::consts::ServerStatusAutocommit != 0),
         );
         // A session-less engine (the protocol tests' fakes) has no redaction
         // and no transaction.
@@ -2047,7 +2031,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             return Ok(());
         };
         if last > 0 {
-            ctx.check_multi_statement_mode(self.capability & CLIENT_MULTI_STATEMENTS != 0)?;
+            ctx.check_multi_statement_mode(self.capability & ClientMultiStatements != 0)?;
             // The prefetch can wait for pessimistic locks before any
             // statement runs, so it has a liveness probe of its own.
             let connection_alive = self.set_sql_killer_connection_alive();
@@ -2110,7 +2094,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         // so no attempt at it is repeated.
         let local_file =
             matches!(stmt, Stmt::Dml(dml) if matches!(&**dml, DmlStmt::LoadData(load) if load.local));
-        if local_file && self.capability & CLIENT_LOCAL_FILES == 0 {
+        if local_file && self.capability & ClientLocalFiles == 0 {
             return (StmtRetrySafety::Unsafe, Err(not_allowed_command().into()));
         }
         let safety = if local_file { StmtRetrySafety::Unsafe } else { StmtRetrySafety::Safe };
@@ -2175,12 +2159,12 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
     fn handle_file_trans_in_conn(&mut self, more_results: u16) -> Result<(), MysqlConnectionError> {
         let ctx = self.ctx.as_mut().expect("an open session");
         if ctx.take_local_infile_request().is_some() {
-            if self.capability & CLIENT_LOCAL_FILES == 0 {
+            if self.capability & ClientLocalFiles == 0 {
                 return Err(ctx.refuse_local_infile(not_allowed_command()).into());
             }
             finish_local_infile_over_connection(ctx, &mut self.pkt)??;
         }
-        self.write_ok_with(crate::resultset::OK_HEADER, self.wire_status().with(more_results))?;
+        self.write_ok_with(tidb_mysql::consts::OKHeader, self.wire_status().with(more_results))?;
         self.flush()?;
         self.queries += 1;
         Ok(())
@@ -2580,7 +2564,7 @@ fn trace_info_ctx(
 
 /// Go `SessionVars.InTxn`.
 fn session_in_txn<S: QuerySession>(engine: &S) -> bool {
-    engine.wire_status().bits() & tidb_variable::wire_status::SERVER_STATUS_IN_TRANS != 0
+    engine.wire_status().bits() & tidb_mysql::consts::ServerStatusInTrans != 0
 }
 
 /// How long the connection sat idle before a command, by whether a
@@ -2683,13 +2667,14 @@ mod unknown_command_tests {
 
 #[cfg(test)]
 mod capability_tests {
-    use super::{CLIENT_TRANSACTIONS, SERVER_CAPABILITIES};
+    use super::SERVER_CAPABILITIES;
+    use tidb_mysql::consts::ClientTransactions;
 
     #[test]
     fn server_advertises_go_transaction_capability() {
         // Go's `defaultCapability` includes ClientTransactions, so a client
         // must be able to negotiate transaction-aware status and commands.
-        assert_ne!(SERVER_CAPABILITIES & CLIENT_TRANSACTIONS, 0);
+        assert_ne!(SERVER_CAPABILITIES & ClientTransactions, 0);
     }
 }
 

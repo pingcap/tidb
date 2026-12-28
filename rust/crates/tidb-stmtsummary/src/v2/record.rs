@@ -104,9 +104,6 @@ use crate::statement_summary::{
 /// [`crate::statement_summary::MAX_ENCODED_PLAN_SIZE_IN_BYTES`] is separate.
 pub static MAX_ENCODED_PLAN_SIZE_IN_BYTES: AtomicUsize = AtomicUsize::new(1024 * 1024);
 
-/// Go `defaultMaxSQLLength`, the value `maxSQLLength` falls back to when
-/// `GlobalStmtSummary` is nil. `stmtsummary.go` declares the same constant.
-pub const DEFAULT_MAX_SQL_LENGTH: u32 = 32768;
 
 /// Go `StmtRecord`: a statement statistics record. `StmtRecord` is addable and
 /// mergable.
@@ -987,7 +984,7 @@ pub fn format_sql(sql: &str) -> String {
 }
 
 /// Go `maxSQLLength`: `GlobalStmtSummary.MaxSQLLength()`, or
-/// [`DEFAULT_MAX_SQL_LENGTH`] while the global is unset.
+/// [`crate::v2::stmtsummary::DEFAULT_MAX_SQL_LENGTH`] while the global is unset.
 pub fn max_sql_length() -> u32 {
     crate::v2::stmtsummary::global_max_sql_length()
 }
@@ -1671,7 +1668,7 @@ mod tests {
                 table: String::new(),
             },
         ];
-        info.normalized_sql = ("x".repeat(DEFAULT_MAX_SQL_LENGTH as usize + 1)).into();
+        info.normalized_sql = ("x".repeat(crate::v2::stmtsummary::DEFAULT_MAX_SQL_LENGTH as usize + 1)).into();
 
         let mut record = new_stmt_record(&info);
         record.add(&info);

@@ -538,7 +538,7 @@ fn build_list_partition_definitions(
                     );
                 }
             }
-            check_too_long_table(&definition.name)?;
+            crate::check_too_long_identifier(&definition.name)?;
             let mut part_vals = part_vals.iter();
             let in_values = values
                 .iter()
@@ -622,7 +622,7 @@ fn build_range_partition_definitions(
                 CommentOwner::Partition,
                 ctx,
             )?;
-            check_too_long_table(&definition.name)?;
+            crate::check_too_long_identifier(&definition.name)?;
             let less_than = exprs
                 .iter()
                 .enumerate()
@@ -694,25 +694,6 @@ pub fn partition_names_equal(left: &str, right: &str) -> bool {
 /// and `SS` remain distinct partition names.
 pub fn go_to_lower(name: &str) -> String {
     tidb_mysql::to_lowercase(name)
-}
-
-/// Go `checkTooLongTable` (`ddl/executor.go:864`), applied to a partition
-/// name because a partition IS a physical table and reuses
-/// `mysql.MaxTableNameLength`.
-///
-/// Counts RUNES, not bytes, so 64 CJK characters are legal where 65 ASCII
-/// ones are not. Go runs it INSIDE the per-definition loop for RANGE and
-/// LIST only -- HASH and KEY partition names are never length-checked at all,
-/// which is a quirk of where the call sits rather than a rule.
-pub fn check_too_long_table(name: &str) -> Result<(), MysqlError> {
-    const MAX_TABLE_NAME_LENGTH: usize = 64;
-    if name.chars().count() > MAX_TABLE_NAME_LENGTH {
-        return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_TOO_LONG_IDENT
-                .gen_with_stack_by_args(&[name.to_owned().into()]),
-        ));
-    }
-    Ok(())
 }
 
 /// Go `checkPartitionFuncValid`: the partition expression uses only allowed

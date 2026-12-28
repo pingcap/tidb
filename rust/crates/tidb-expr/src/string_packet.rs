@@ -29,6 +29,7 @@
 use crate::coerce::{borrow_str_bytes, coerce_str_bytes};
 use crate::string_signature::StrUnits;
 use crate::{Datum, EvalError};
+use tidb_mysql::consts::MaxBlobWidth;
 
 /// [`repeat`] with Go's body choice: `vec_flen` is `Some(bf.tp.GetFlen())`
 /// for `builtinRepeatSig.vecEvalString`, which after the packet check also
@@ -115,8 +116,7 @@ pub(crate) fn space_output_len(
         crate::expression_errors::handle_allowed_packet_overflowed(ctx, "space")?;
         return Ok(None);
     }
-    const MAX_BLOB_WIDTH: i64 = 16_777_216; // pkg/parser/mysql.MaxBlobWidth
-    if width > MAX_BLOB_WIDTH {
+    if width > MaxBlobWidth {
         return Ok(None);
     }
     Ok(Some(width as usize))
@@ -136,7 +136,6 @@ pub(crate) fn pad(
     binary: bool,
     ctx: &dyn crate::Columns,
 ) -> Result<Datum, EvalError> {
-    const MAX_BLOB_WIDTH: i64 = 16_777_216;
     if vals.len() != 3 {
         return Err(EvalError::Unsupported("bad LPAD/RPAD arguments"));
     }
@@ -163,7 +162,7 @@ pub(crate) fn pad(
         crate::expression_errors::handle_allowed_packet_overflowed(ctx, if left { "lpad" } else { "rpad" })?;
         return Ok(Datum::Null);
     }
-    if !(0..=MAX_BLOB_WIDTH).contains(&len) {
+    if !(0..=MaxBlobWidth).contains(&len) {
         return Ok(Datum::Null);
     }
     let (Some(text), Some(pad)) = (
@@ -278,7 +277,7 @@ pub(crate) fn weight_string(
 /// Go `mysql.MaxBytesOfCharacter`: the widest a single character can encode
 /// to, which `builtinLpadUTF8Sig`/`builtinRpadUTF8Sig` multiply the requested
 /// character count by before testing `max_allowed_packet`.
-const MAX_BYTES_OF_CHARACTER: u64 = 4;
+const MAX_BYTES_OF_CHARACTER: u64 = tidb_mysql::charset::MaxBytesOfCharacter as u64;
 /// `TO_BASE64(str)`: standard base-64 encoding (with `=` padding) of the
 /// argument's bytes.  `builtinToBase64Sig.evalString` in
 /// `pkg/expression/builtin_string.go` inserts a newline after every 76

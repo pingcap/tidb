@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::agg_func::DEF_INTERFACE_SIZE;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
 use tidb_datatype::{BinaryJSON, BinaryJSONValue, Datum, FieldType, FieldTypeCode, Opaque};
@@ -33,8 +34,6 @@ use crate::spill_serialize_helper::SerializeHelper;
 /// Go `DefPartialResult4JsonObjectAgg`.
 pub const DEF_PARTIAL_RESULT_4_JSON_OBJECT_AGG: i64 = 8;
 
-/// Go `DefInterfaceSize`.
-const DEF_INTERFACE_SIZE: i64 = 16;
 
 /// Go's `any` a JSON aggregate keeps (`getRealJSONValue`'s result): `None`
 /// is Go's `nil`.

@@ -34,5 +34,5 @@ pub use compression::{
 pub use error::PacketError;
 pub use packet::{
     PacketHeader, PacketIoReader, PacketIoWriter, PacketReader, PacketWriter,
-    DEFAULT_MAX_ALLOWED_PACKET, MAX_PAYLOAD_LEN,
+    DEFAULT_MAX_ALLOWED_PACKET, 
 };

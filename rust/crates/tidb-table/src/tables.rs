@@ -49,6 +49,7 @@ pub mod nonpublic_columns;
 pub mod partition_reorg;
 mod raw_row;
 pub use partition_reorg::{PartitionDoubleWrite, PartitionIndexMode};
+use tidb_datatype::FieldTypeFlags;
 use tidb_hack::GoCaseCompare;
 pub mod row_decoder;
 pub mod scan_from_infos;
@@ -81,7 +82,6 @@ use row_decoder::fill_handle_columns;
 pub use row_decoder::{ChunkDecoder, fill_row_checksum};
 use std::{borrow::Cow, collections::HashSet, sync::{Arc, LazyLock, OnceLock}};
 use smallvec::SmallVec;
-pub use table_meta::NOT_NULL_FLAG;
 use tidb_tablecodec::table_key::{encode_row_key_with_handle, get_table_handle_key_range};
 use tidb_datatype::{new_collation_enabled, Datum, FieldType, SessionTimeZone};
 use tidb_expr::expression::Expression;
@@ -4605,7 +4605,7 @@ pub fn null_timestamp_substitute(
     ctx: &dyn tidb_tblctx::MutateContext,
 ) -> Option<Datum> {
     if field_type.code() != tidb_datatype::FieldTypeCode::Timestamp
-        || field_type.flags() & NOT_NULL_FLAG == 0
+        || field_type.flags() & FieldTypeFlags::NOT_NULL == 0
     {
         return None;
     }

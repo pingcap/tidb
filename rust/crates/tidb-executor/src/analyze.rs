@@ -59,7 +59,7 @@ use tidb_stats::row_sample_collector::{
 use tidb_stats::sample_bytes::MAX_SAMPLE_VALUE_LENGTH;
 
 /// `statistics.Version2`, the only generation this engine writes.
-pub const STATS_VERSION_2: i64 = 2;
+pub const STATS_VERSION_2: i64 = tidb_stats::table_statistics::VERSION2;
 
 /// Pinned Go `CMSketchSizeLimit`: legacy CMS width/depth are still parsed and
 /// validated even though Analyze v2 does not build a CMSketch.

@@ -26,8 +26,6 @@ pub use tidb_planner::pb_to_plan::{PBPlanBuilder, PbMemTable, PbPlan, PbPlanNode
 use tidb_planner::pb_to_plan::validate_pb_expr;
 use tidb_proto::tipb;
 
-/// Go `kv.ReqTypeDAG`.
-pub const REQ_TYPE_DAG: i64 = 103;
 
 /// Go `FieldTypeFromPB` of an expression's declared result type.
 fn pb_field_type(expr: &tipb::Expr) -> FieldType {

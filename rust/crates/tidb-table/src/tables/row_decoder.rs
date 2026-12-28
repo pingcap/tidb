@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use tidb_chunk::chunk::Chunk;
+use tidb_datatype::FieldTypeFlags;
 use tidb_rowcodec::RawRowValue;
 use tidb_tablecodec::table_key::RECORD_ROW_KEY_LEN;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, SessionTimeZone};
@@ -26,7 +27,6 @@ use tidb_kv::CommonHandle;
 
 use tidb_datatype::UNSPECIFIED_LENGTH;
 use super::raw_row::common_handle_columns;
-use super::table_meta::NOT_NULL_FLAG;
 use super::{KvTableError, RowDecodeContext, TableCommon, TableHandle};
 
 /// Which generated columns a decoder evaluates.
@@ -667,7 +667,7 @@ impl RowDecoder {
 
     fn origin_default(&self, offset: usize) -> Result<Datum, KvTableError> {
         let column = &self.columns[offset];
-        if column.origin_default.is_none() && column.read().field_type.flags() & NOT_NULL_FLAG != 0 {
+        if column.origin_default.is_none() && column.read().field_type.flags() & FieldTypeFlags::NOT_NULL != 0 {
             return Err(KvTableError::Decode("Miss column".to_owned()));
         }
         column
@@ -1017,7 +1017,7 @@ fn column_origin_default_for_checksum(
     crate::column_default::get_col_default_value_from_nil(
         &column.read().field_type,
         column.read().name.original(),
-        column.read().field_type.flags() & NOT_NULL_FLAG != 0,
+        column.read().field_type.flags() & FieldTypeFlags::NOT_NULL != 0,
         context.expression(),
     )
     .map_err(KvTableError::from)

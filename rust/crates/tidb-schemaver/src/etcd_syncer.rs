@@ -56,9 +56,10 @@ use tidb_ddl_logutil::ddl_logger;
 use tidb_domain_serverinfo::serverinfo::ServerInfo;
 use prometheus::HistogramVec;
 use tidb_domain_serverinfo::serverinfo_syncer::{
-    delete_key_from_etcd, join_host_port, log_put_kv_failed, put_kv_to_etcd, EtcdOps, KEY_OP_RETRY_INTERVAL,
+    delete_key_from_etcd, join_host_port, log_put_kv_failed, put_kv_to_etcd, EtcdOps,
 };
 use tidb_log::{Field, Value};
+use tidb_pd_client::KEY_OP_RETRY_INTERVAL;
 use tidb_logutil::zap_error;
 use tidb_metrics::ddl::{
     DDL_DEPLOY_SYNCER_DURATION, DDL_OWNER_HANDLE_SYNCER_DURATION, DDL_UPDATE_SELF_VER_DURATION,

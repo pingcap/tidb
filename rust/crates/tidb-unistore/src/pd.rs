@@ -43,6 +43,7 @@ use tikv_client::{
 };
 
 use tidb_unistore_tikv::mock_pd::{GcState, GcStatesError, MockPd};
+use tikv_client::request::MAX_KEYSPACE_ID;
 
 #[cfg(any(test, feature = "test-util"))]
 thread_local! {
@@ -58,8 +59,6 @@ pub fn timestamps_served() -> u64 {
     TIMESTAMPS_SERVED.get()
 }
 
-/// PD's `constants.MaxKeyspaceID`.
-pub const MAX_KEYSPACE_ID: u32 = 0x00FF_FFFF;
 
 /// Go `mockKeyspaceManager`: the cluster's keyspaces, sorted by id.
 #[derive(Debug, Default)]

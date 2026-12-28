@@ -116,7 +116,7 @@ mod status_transport;
 mod user_connections;
 pub use auth_exchange::{
     decode_client_packet, AuthClientResponse, AuthExchangeError, AuthMoreData, AuthSwitchRequest,
-    AUTH_MORE_DATA_PREFIX, AUTH_SWITCH_REQUEST,
+    AUTH_MORE_DATA_PREFIX, 
 };
 pub use auth_plugin_registry::{
     AuthPluginAdmission, AuthPluginDescriptor, AuthPluginRegistry, AuthPluginRegistryError,

@@ -48,7 +48,7 @@ fn test_handle_bad_null() {
     assert!(!handle_bad_null(&mut value, &nullable, "a", NullLevel::Error, &context,).unwrap());
     assert_eq!(value, Datum::Null);
 
-    let not_null = nullable.with_flags(NOT_NULL_FLAG);
+    let not_null = nullable.with_flags(FieldTypeFlags::NOT_NULL);
     assert!(
         (handle_bad_null(&mut Datum::Null, &not_null, "a", NullLevel::Error, &context,)
             .map_err(DriverError::from))

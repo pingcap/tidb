@@ -59,8 +59,8 @@ use tidb_kv::transaction::{BufferMutation, MutationSetError};
 
 use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaSnapshot};
 use tidb_ddl::pre_split::BootstrapSplits;
-use tidb_syssession::mysql_system_tables::SYSTEM_DB;
 use tidb_ddl_build::table_info_build::{build_table_info_from_ast, DdlAdmissionError};
+use tidb_mysql::consts::{SysDB, SystemDB};
 
 pub(crate) mod jobs;
 mod rows;
@@ -398,7 +398,7 @@ pub fn bootstrap_next_gen_schemas<S: tidb_store_driver_txn::transaction::StoreCl
                 ],
             );
             mutator.create_sys_database_by_id_if_not_exists(
-                SYSTEM_DB,
+                SystemDB,
                 tidb_metadef::system::SYSTEM_DATABASE_ID,
             )?;
             batches.push(create_tables(
@@ -408,7 +408,7 @@ pub fn bootstrap_next_gen_schemas<S: tidb_store_driver_txn::transaction::StoreCl
             )?);
             if *with_sys {
                 mutator.create_sys_database_by_id_if_not_exists(
-                    SYS_DB,
+                    SysDB,
                     tidb_metadef::system::SYS_DATABASE_ID,
                 )?;
             }
@@ -549,13 +549,13 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
         let database_id = match layout {
             BootstrapLayout::NextGen => {
                 let id = tidb_metadef::system::SYSTEM_DATABASE_ID;
-                mutator.create_sys_database_by_id_if_not_exists(SYSTEM_DB, id)?;
+                mutator.create_sys_database_by_id_if_not_exists(SystemDB, id)?;
                 id
             }
             BootstrapLayout::Classic => match mutator.system_database_id()? {
                 0 => {
                     let id = mutator.gen_global_id()?;
-                    mutator.create_sys_database_by_id(SYSTEM_DB, id)?;
+                    mutator.create_sys_database_by_id(SystemDB, id)?;
                     id
                 }
                 id => id,
@@ -650,9 +650,6 @@ const BOOTSTRAP_VIEWS: &[BootstrapView] = &[
 /// in the bootstrap's one schema diff.
 pub const BOOTSTRAP_VIEW_COUNT: usize = BOOTSTRAP_VIEWS.len();
 
-/// Go `bootstrapSchemas`' `sys` database (`SysDatabaseID`), which holds the
-/// views above.
-const SYS_DB: &str = "sys";
 
 fn build_bootstrap_view(
     view: &BootstrapView,

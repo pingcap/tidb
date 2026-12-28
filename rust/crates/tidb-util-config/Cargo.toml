@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 tidb-logutil = { path = "../tidb-logutil" }
+tidb-vardef = { path = "../tidb-vardef" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-log = { path = "../tidb-log" }
 toml.workspace = true

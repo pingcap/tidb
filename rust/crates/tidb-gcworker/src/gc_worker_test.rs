@@ -20,6 +20,7 @@
 //! and the delete-range tables live in a fake session; the store's oracle
 //! is client-go's `MockOracle`, which tests move forward.
 
+use tikv_client::request::NULL_KEYSPACE_ID;
 use tidb_goruntime::proc::GoBlockOn as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};

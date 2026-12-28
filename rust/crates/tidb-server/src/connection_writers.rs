@@ -41,7 +41,7 @@ pub(crate) fn prepared_parameter_column() -> ColumnInfo {
         charset: 0,
         flag: 0,
         decimal: 0,
-        type_code: tidb_server_internal_column::TYPE_BLOB,
+        type_code: tidb_mysql::types::TypeBlob,
         default_value: None,
     }
 }

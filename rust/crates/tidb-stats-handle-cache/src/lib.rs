@@ -32,9 +32,6 @@ use tidb_stats_handle_cache_internal_lfu::Lfu;
 use tidb_stats_handle_cache_metrics as metrics;
 use tidb_stats_handle_metrics as handle_metrics;
 
-/// Go `LeaseOffset`.
-pub const LEASE_OFFSET: u32 = 5;
-
 /// Go `types.CacheUpdate`.
 #[derive(Clone, Debug, Default)]
 pub struct CacheUpdate {
@@ -232,7 +229,7 @@ impl StatsCacheImpl {
     pub fn get_next_check_version_with_offset(&self, lease: Duration) -> u64 {
         let nanos = i64::try_from(lease.as_nanos()).unwrap_or(i64::MAX);
         let offset =
-            tidb_stats_handle_util::duration_to_ts(nanos.saturating_mul(i64::from(LEASE_OFFSET)));
+            tidb_stats_handle_util::duration_to_ts(nanos.saturating_mul(i64::from(tidb_stats_handle_util::LEASE_OFFSET)));
         self.max_table_stats_version().saturating_sub(offset)
     }
 

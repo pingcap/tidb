@@ -15,6 +15,8 @@
 //! Go `pkg/format/textrow`: the text of one row value, in the result's
 //! character set.
 
+#![allow(non_upper_case_globals)] // Go's names of the MySQL constants
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
@@ -26,58 +28,25 @@ use std::io::Write as _;
 
 use tidb_chunk::column::Column;
 use tidb_datatype::BinaryJSON;
-use result_encoder::{ResultEncoder, UTF8MB4_DEFAULT_COLLATION_ID};
-use tidb_mysql::{
-    TypeBit as TYPE_BIT, TypeBlob as TYPE_BLOB, TypeEnum as TYPE_ENUM, TypeJSON as TYPE_JSON,
-    TypeLongBlob as TYPE_LONG_BLOB, TypeMediumBlob as TYPE_MEDIUM_BLOB, TypeSet as TYPE_SET,
-    TypeString as TYPE_STRING, TypeTiDBVectorFloat32 as TYPE_TIDB_VECTOR_FLOAT32,
-    TypeTinyBlob as TYPE_TINY_BLOB, TypeVarString as TYPE_VAR_STRING,
-    TypeVarchar as TYPE_VARCHAR,
+use tidb_mysql::types::{
+    TypeBit, TypeBlob, TypeDate, TypeDatetime, TypeDouble, TypeDuration, TypeEnum, TypeFloat,
+    TypeInt24, TypeJSON, TypeLong, TypeLongBlob, TypeLonglong, TypeMediumBlob, TypeNewDecimal,
+    TypeSet, TypeShort, TypeString, TypeTiDBVectorFloat32, TypeTimestamp, TypeTiny, TypeTinyBlob,
+    TypeVarString, TypeVarchar, TypeYear, UnsignedFlag,
 };
+use result_encoder::{ResultEncoder, UTF8MB4_DEFAULT_COLLATION_ID};
 
 // MySQL field-type codes consumed by the source `FormatValueText` switch.
-/// MySQL's `TINYINT` type code.
-pub const TYPE_TINY: u8 = 1;
-/// MySQL's `SMALLINT` type code.
-pub const TYPE_SHORT: u8 = 2;
-/// MySQL's `INT` type code.
-pub const TYPE_LONG: u8 = 3;
-/// MySQL's `MEDIUMINT` type code.
-pub const TYPE_INT24: u8 = 9;
-/// MySQL's `FLOAT` type code.
-pub const TYPE_FLOAT: u8 = 4;
-/// MySQL's `DOUBLE` type code.
-pub const TYPE_DOUBLE: u8 = 5;
-/// MySQL's `NULL` type code (`mysql.TypeNull`).
-pub const TYPE_NULL: u8 = 6;
-/// MySQL's `BIGINT` type code.
-pub const TYPE_LONGLONG: u8 = 8;
-/// MySQL's `YEAR` type code.
-pub const TYPE_YEAR: u8 = 13;
 
-/// MySQL's `GEOMETRY` type code, retained for explicit unsupported errors.
-pub const TYPE_GEOMETRY: u8 = 0xff;
 
-/// MySQL's `UNSIGNED` flag in a column's field flags.
-pub const UNSIGNED_FLAG: u16 = 1 << 5;
 
-/// MySQL's `NOT_FIXED_DEC` marker used by TiDB for an unspecified decimal.
+/// MySQL's `NotFixedDec` marker used by TiDB for an unspecified decimal.
 pub const NOT_FIXED_DECIMAL: u8 = 31;
 
-/// MySQL's `NEWDECIMAL` type code.
-pub const TYPE_NEW_DECIMAL: u8 = 0xf6;
 
-/// MySQL's `DATE` type code.
-pub const TYPE_DATE: u8 = 10;
 
-/// MySQL's `TIMESTAMP` type code.
-pub const TYPE_TIMESTAMP: u8 = 7;
 
-/// MySQL's `DATETIME` type code.
-pub const TYPE_DATETIME: u8 = 12;
 
-/// MySQL's `TIME` type code.
-pub const TYPE_DURATION: u8 = 11;
 
 /// Go `ColumnInfo`: the column attributes [`format_value_text`] needs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -185,29 +154,29 @@ pub fn format_value_text(
     encoder: &mut ResultEncoder,
 ) -> Result<(), InvalidTypeError> {
     match column.type_code {
-        TYPE_TINY | TYPE_SHORT | TYPE_INT24 | TYPE_LONG => {
+        TypeTiny | TypeShort | TypeInt24 | TypeLong => {
             append_signed(buffer, values.get_int64(row));
         }
-        TYPE_YEAR => match values.get_int64(row) {
+        TypeYear => match values.get_int64(row) {
             0 => buffer.extend_from_slice(b"0000"),
             year => append_signed(buffer, year),
         },
-        TYPE_LONGLONG if column.flag & UNSIGNED_FLAG != 0 => {
+        TypeLonglong if column.flag & (UnsignedFlag as u16) != 0 => {
             append_unsigned(buffer, values.get_uint64(row));
         }
-        TYPE_LONGLONG => append_signed(buffer, values.get_int64(row)),
-        TYPE_FLOAT => {
+        TypeLonglong => append_signed(buffer, values.get_int64(row)),
+        TypeFloat => {
             let value = f64::from(values.get_float32(row));
             append_format_float(buffer, value, float_precision(column), 32);
         }
-        TYPE_DOUBLE => {
+        TypeDouble => {
             append_format_float(buffer, values.get_float64(row), float_precision(column), 64);
         }
-        TYPE_NEW_DECIMAL => values.get_my_decimal(row).append_result_string_bytes(buffer),
-        TYPE_DATE | TYPE_DATETIME | TYPE_TIMESTAMP => {
+        TypeNewDecimal => values.get_my_decimal(row).append_result_string_bytes(buffer),
+        TypeDate | TypeDatetime | TypeTimestamp => {
             let _ = write!(buffer, "{}", values.get_time(row));
         }
-        TYPE_DURATION => {
+        TypeDuration => {
             let _ = write!(buffer, "{}", values.get_duration(row, i64::from(column.decimal)));
         }
         _ => return append_string_value(buffer, values, row, column.type_code, column.charset, encoder),
@@ -230,27 +199,27 @@ pub fn append_string_value(
 ) -> Result<(), InvalidTypeError> {
     let start = buffer.len();
     let charset = match type_code {
-        TYPE_STRING | TYPE_VAR_STRING | TYPE_VARCHAR | TYPE_BIT | TYPE_TINY_BLOB
-        | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB | TYPE_BLOB => {
+        TypeString | TypeVarString | TypeVarchar | TypeBit | TypeTinyBlob
+        | TypeMediumBlob | TypeLongBlob | TypeBlob => {
             buffer.extend_from_slice(&values.get_bytes(row));
             charset
         }
-        TYPE_ENUM => {
+        TypeEnum => {
             buffer.extend_from_slice(values.get_enum(row).name_bytes());
             charset
         }
-        TYPE_SET => {
+        TypeSet => {
             buffer.extend_from_slice(values.get_set(row).name_bytes());
             charset
         }
         // The collation of JSON type is always binary.
         // To be compatible with MySQL, here we treat it as utf-8.
-        TYPE_JSON => {
+        TypeJSON => {
             BinaryJSON::append_encoded_text(&values.get_bytes(row), buffer)
                 .expect("a JSON cell always carries its type code");
             UTF8MB4_DEFAULT_COLLATION_ID
         }
-        TYPE_TIDB_VECTOR_FLOAT32 => {
+        TypeTiDBVectorFloat32 => {
             let _ = write!(buffer, "{}", values.get_vector_float32(row));
             UTF8MB4_DEFAULT_COLLATION_ID
         }

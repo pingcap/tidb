@@ -69,11 +69,11 @@ pub fn is_valid_hash(plugin: &str, authentication_string: &str) -> bool {
             .expect("validated auth plugin")(authentication_string);
     }
     if plugin == AuthNativePassword {
-        authentication_string.len() == PWDHashLen as usize + 1
+        authentication_string.len() == PWDHashLen + 1
     } else if plugin == AuthCachingSha2Password {
-        authentication_string.len() == SHAPWDHashLen as usize
+        authentication_string.len() == SHAPWDHashLen
     } else if plugin == AuthTiDBSM3Password {
-        authentication_string.len() == SM3PWDHashLen as usize
+        authentication_string.len() == SM3PWDHashLen
     } else {
         plugin == AuthSocket
             || plugin == AuthTiDBAuthToken
@@ -217,11 +217,11 @@ pub fn encode_password_for_plugin(
                 return Ok(String::new());
             }
             let shaped = if plugin == AuthCachingSha2Password {
-                hash.len() == SHAPWDHashLen as usize
+                hash.len() == SHAPWDHashLen
             } else if plugin == AuthTiDBSM3Password {
-                hash.len() == SM3PWDHashLen as usize
+                hash.len() == SM3PWDHashLen
             } else if plugin == AuthNativePassword {
-                hash.len() == PWDHashLen as usize + 1 && hash.starts_with('*')
+                hash.len() == PWDHashLen + 1 && hash.starts_with('*')
             } else {
                 plugin == AuthSocket
             };

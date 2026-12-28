@@ -22,10 +22,9 @@ use tidb_model::{SessionInfo, TableLockInfo, TableLockState};
 
 use tidb_terror::MysqlError;
 
-/// Go `TableInfo.IsLocked`.
-#[must_use]
-pub fn is_locked(lock: Option<&TableLockInfo>) -> bool {
-    lock.is_some_and(|lock| !lock.sessions.is_empty())
+/// The lock while a session holds it.
+fn held(lock: Option<&TableLockInfo>) -> Option<&TableLockInfo> {
+    lock.filter(|lock| !lock.sessions.is_empty())
 }
 
 /// Go `findSessionInfoIndex`.
@@ -66,7 +65,7 @@ pub fn check_table_locked(
     tp: TableLockType,
     info: &SessionInfo,
 ) -> Result<(), MysqlError> {
-    let Some(lock) = lock.filter(|_| is_locked(lock)) else {
+    let Some(lock) = held(lock) else {
         return Ok(());
     };
     if lock.state == TableLockState::PRE_LOCK {
@@ -104,7 +103,7 @@ pub fn lock_table(
     tp: TableLockType,
     info: &SessionInfo,
 ) -> Result<TableLockInfo, MysqlError> {
-    let Some(lock) = lock.filter(|_| is_locked(lock)) else {
+    let Some(lock) = held(lock) else {
         return Ok(TableLockInfo {
             tp,
             sessions: vec![info.clone()].into(),
@@ -158,7 +157,7 @@ pub fn unlock_table(
     info: &SessionInfo,
     is_cleanup: bool,
 ) -> Option<Option<TableLockInfo>> {
-    let lock = lock.filter(|_| is_locked(lock))?;
+    let lock = held(lock)?;
     if is_cleanup {
         return Some(None);
     }

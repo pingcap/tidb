@@ -62,15 +62,12 @@ use crate::join_row_table::{
     SIZE_OF_ELEMENT_SIZE,
 };
 
-const FNV64_OFFSET_BASIS: u64 = 14_695_981_039_346_656_037;
-const FNV64_PRIME: u64 = 1_099_511_628_211;
-
 /// Go `hash/fnv`'s 64-bit FNV-1, the hash the source builds join keys with.
 #[must_use]
 pub fn fnv64(data: &[u8]) -> u64 {
-    let mut hash = FNV64_OFFSET_BASIS;
+    let mut hash = tidb_codec::FNV64_OFFSET_BASIS;
     for &byte in data {
-        hash = hash.wrapping_mul(FNV64_PRIME);
+        hash = hash.wrapping_mul(tidb_codec::FNV64_PRIME);
         hash ^= u64::from(byte);
     }
     hash

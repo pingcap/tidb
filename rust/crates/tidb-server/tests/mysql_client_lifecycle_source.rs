@@ -19,6 +19,11 @@ use tidb_goruntime::sync::Mutex;
 use sha1::{Digest, Sha1};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_executor::StatementMemory;
+use tidb_mysql::consts::{
+    ClientConnectAtts, ClientDeprecateEOF, ClientLocalFiles, ClientPluginAuth, ClientProtocol41,
+    ClientSecureConnection, ServerStatusAutocommit, ServerStatusInTrans,
+};
+use tidb_mysql::types::{TypeBlob, TypeLonglong};
 use tidb_vardef::OomAction;
 use tidb_planner::transaction_control::{classify_transaction_control, TransactionControl};
 use tidb_protocol::PacketReader;
@@ -34,22 +39,13 @@ use tidb_mysql::consts::ComStmtPrepare;
 use tidb_mysql::consts::ComStmtReset;
 use tidb_mysql::consts::ComStmtSendLongData;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
-use tidb_server_internal_column::TYPE_BLOB;
-use tidb_format_textrow::TYPE_LONGLONG;
 use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, GeneralExecuteOutcome, PreparedGeneral, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
 use tidb_variable::wire_status::WireStatus;
-use tidb_variable::wire_status::SERVER_STATUS_IN_TRANS;
 use tidb_terror::MysqlError;
 use tidb_executor::ddl_exec::WriteOutcome;
 use tidb_executor::stmt_ctx_build::ResultMaterializationAuthority;
 use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
 
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
-const CLIENT_LOCAL_FILES: u32 = 1 << 7;
 
 #[derive(Default)]
 struct Lifecycle {
@@ -266,12 +262,12 @@ fn authenticate_with_options(
     assert_eq!(initial[version_end + 16], 46);
 
     let mut capabilities =
-        CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_CONNECT_ATTRS;
+        ClientProtocol41 | ClientSecureConnection | ClientPluginAuth | ClientConnectAtts;
     if deprecate_eof {
-        capabilities |= CLIENT_DEPRECATE_EOF;
+        capabilities |= ClientDeprecateEOF;
     }
     if local_files {
-        capabilities |= CLIENT_LOCAL_FILES;
+        capabilities |= ClientLocalFiles;
     }
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
@@ -307,7 +303,7 @@ fn assert_column_packet(packet: &[u8], name: &[u8], org_name: &[u8], flags: u16)
     assert_eq!(read_length_encoded_string(&mut remaining), org_name);
     assert_eq!(remaining[0], 0x0c);
     assert_eq!(u16::from_le_bytes([remaining[1], remaining[2]]), 63);
-    assert_eq!(remaining[7], TYPE_LONGLONG);
+    assert_eq!(remaining[7], TypeLonglong);
     assert_eq!(u16::from_le_bytes([remaining[8], remaining[9]]), flags);
 }
 
@@ -660,7 +656,7 @@ impl QuerySession for PreparedSession {
     }
 
     fn wire_status(&self) -> WireStatus {
-        WireStatus::AUTOCOMMIT.with(SERVER_STATUS_IN_TRANS)
+        WireStatus::AUTOCOMMIT.with(ServerStatusInTrans)
     }
 }
 
@@ -1138,7 +1134,7 @@ fn prepared_execute_command(statement_id: u32, new_types: bool, value: i64) -> V
     command.push(0);
     command.push(u8::from(new_types));
     if new_types {
-        command.extend_from_slice(&[TYPE_LONGLONG, 0]);
+        command.extend_from_slice(&[TypeLonglong, 0]);
     }
     command.extend_from_slice(&value.to_le_bytes());
     command
@@ -1246,7 +1242,7 @@ fn a_prepared_write_answers_with_an_ok_packet_carrying_affected_rows() {
     execute.extend_from_slice(&1_u32.to_le_bytes());
     execute.push(0);
     execute.push(1);
-    execute.extend_from_slice(&[TYPE_LONGLONG, 0, TYPE_LONGLONG, 0]);
+    execute.extend_from_slice(&[TypeLonglong, 0, TypeLonglong, 0]);
     execute.extend_from_slice(&10_i64.to_le_bytes());
     execute.extend_from_slice(&100_i64.to_le_bytes());
     write_packet(&mut client, 0, &execute);
@@ -1393,7 +1389,7 @@ fn malformed_handshake_response_uses_the_generic_protocol_error() {
     reader.set_sequence(0);
     let _initial = reader.read_packet().unwrap();
 
-    let mut malformed = CLIENT_PROTOCOL_41.to_le_bytes().to_vec();
+    let mut malformed = ClientProtocol41.to_le_bytes().to_vec();
     malformed.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
     malformed.push(46);
     malformed.extend_from_slice(&[0; 23]);
@@ -2022,8 +2018,6 @@ fn read_write_ok_status_flags(reader: &mut PacketReader<TcpStream>, affected_row
 /// pins the whole word for BEGIN -> DML -> COMMIT.
 #[test]
 fn a_write_inside_a_transaction_reports_the_open_transaction_on_its_own_ok_packet() {
-    const SERVER_STATUS_IN_TRANS: u16 = 0x0001;
-    const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -2049,7 +2043,7 @@ fn a_write_inside_a_transaction_reports_the_open_transaction_on_its_own_ok_packe
     reader.set_sequence(2);
     // The post-authentication OK is written the same way, off the same live
     // status: a fresh session is in autocommit and in no transaction.
-    assert_eq!(read_ok_status_flags(&mut reader), SERVER_STATUS_AUTOCOMMIT);
+    assert_eq!(read_ok_status_flags(&mut reader), ServerStatusAutocommit);
 
     let query = |sql: &str| {
         let mut command = vec![ComQuery];
@@ -2062,14 +2056,14 @@ fn a_write_inside_a_transaction_reports_the_open_transaction_on_its_own_ok_packe
     reader.set_sequence(1);
     assert_eq!(
         read_write_ok_status_flags(&mut reader, 1),
-        SERVER_STATUS_AUTOCOMMIT
+        ServerStatusAutocommit
     );
 
     write_packet(&mut client, 0, &query("BEGIN"));
     reader.set_sequence(1);
     assert_eq!(
         read_ok_status_flags(&mut reader),
-        SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_IN_TRANS
+        ServerStatusAutocommit | ServerStatusInTrans
     );
 
     // The statement the bug was about.
@@ -2077,7 +2071,7 @@ fn a_write_inside_a_transaction_reports_the_open_transaction_on_its_own_ok_packe
     reader.set_sequence(1);
     assert_eq!(
         read_write_ok_status_flags(&mut reader, 1),
-        SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_IN_TRANS,
+        ServerStatusAutocommit | ServerStatusInTrans,
         "the DML's OK packet must report the transaction Connector/J has to COMMIT"
     );
 
@@ -2089,12 +2083,12 @@ fn a_write_inside_a_transaction_reports_the_open_transaction_on_its_own_ok_packe
     reader.set_sequence(1);
     assert_eq!(
         read_write_ok_status_flags(&mut reader, 1),
-        SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_IN_TRANS
+        ServerStatusAutocommit | ServerStatusInTrans
     );
 
     write_packet(&mut client, 0, &query("COMMIT"));
     reader.set_sequence(1);
-    assert_eq!(read_ok_status_flags(&mut reader), SERVER_STATUS_AUTOCOMMIT);
+    assert_eq!(read_ok_status_flags(&mut reader), ServerStatusAutocommit);
 
     write_packet(&mut client, 0, &[ComQuit]);
     let report = worker.join().unwrap();
@@ -2107,8 +2101,6 @@ fn begin_and_commit_dispatch_toggles_the_in_transaction_status_flag() {
     // pkg/session/tidb.go finishStmt / autocommit dispatch: BEGIN and COMMIT run
     // as transaction control, answering with an OK packet whose SERVER_STATUS_
     // IN_TRANS bit reflects whether a transaction is open — not as result sets.
-    const SERVER_STATUS_IN_TRANS: u16 = 0x0001;
-    const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -2146,7 +2138,7 @@ fn begin_and_commit_dispatch_toggles_the_in_transaction_status_flag() {
     let flags = read_ok_status_flags(&mut reader);
     assert_eq!(
         flags,
-        SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_IN_TRANS,
+        ServerStatusAutocommit | ServerStatusInTrans,
         "BEGIN must report an open transaction"
     );
 
@@ -2165,7 +2157,7 @@ fn begin_and_commit_dispatch_toggles_the_in_transaction_status_flag() {
     reader.set_sequence(1);
     let flags = read_ok_status_flags(&mut reader);
     assert_eq!(
-        flags, SERVER_STATUS_AUTOCOMMIT,
+        flags, ServerStatusAutocommit,
         "COMMIT must report the transaction closed"
     );
 
@@ -2175,11 +2167,11 @@ fn begin_and_commit_dispatch_toggles_the_in_transaction_status_flag() {
     reader.set_sequence(1);
     assert_eq!(
         read_ok_status_flags(&mut reader),
-        SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_IN_TRANS
+        ServerStatusAutocommit | ServerStatusInTrans
     );
     write_packet(&mut client, 0, &query("ROLLBACK"));
     reader.set_sequence(1);
-    assert_eq!(read_ok_status_flags(&mut reader), SERVER_STATUS_AUTOCOMMIT);
+    assert_eq!(read_ok_status_flags(&mut reader), ServerStatusAutocommit);
 
     write_packet(&mut client, 0, &[ComQuit]);
     let report = worker.join().unwrap();
@@ -2427,7 +2419,7 @@ fn send_long_data_writes_no_packet_and_lands_as_the_concatenated_parameter() {
     execute.extend_from_slice(&1_u32.to_le_bytes());
     execute.push(0); // null bitmap: neither parameter is NULL
     execute.push(1); // new parameter types bound
-    execute.extend_from_slice(&[TYPE_LONGLONG, 0, TYPE_BLOB, 0]);
+    execute.extend_from_slice(&[TypeLonglong, 0, TypeBlob, 0]);
     execute.extend_from_slice(&7_i64.to_le_bytes());
     write_packet(&mut client, 0, &execute);
 
@@ -2528,7 +2520,7 @@ fn long_data_quota_refuses_before_copy_and_releases_on_execute_and_close() {
     execute.extend_from_slice(&1_u32.to_le_bytes());
     execute.push(0);
     execute.push(1);
-    execute.extend_from_slice(&[TYPE_LONGLONG, 0, TYPE_BLOB, 0]);
+    execute.extend_from_slice(&[TypeLonglong, 0, TypeBlob, 0]);
     execute.extend_from_slice(&7_i64.to_le_bytes());
     write_packet(&mut client, 0, &execute);
     reader.set_sequence(1);
@@ -2636,7 +2628,7 @@ fn stmt_reset_drops_the_long_data_buffer_before_the_next_execute() {
     execute.extend_from_slice(&1_u32.to_le_bytes());
     execute.push(0);
     execute.push(1);
-    execute.extend_from_slice(&[TYPE_LONGLONG, 0, TYPE_BLOB, 0]);
+    execute.extend_from_slice(&[TypeLonglong, 0, TypeBlob, 0]);
     execute.extend_from_slice(&9_i64.to_le_bytes());
     execute.push(4);
     execute.extend_from_slice(b"kept");
@@ -2931,7 +2923,7 @@ fn test_stmt_send_long_data_max_allowed_packet() {
     execute.extend_from_slice(&1_u32.to_le_bytes());
     execute.push(0);
     execute.push(1);
-    execute.extend_from_slice(&[TYPE_LONGLONG, 0, TYPE_BLOB, 0]);
+    execute.extend_from_slice(&[TypeLonglong, 0, TypeBlob, 0]);
     execute.extend_from_slice(&7_i64.to_le_bytes());
     write_packet(&mut client, 0, &execute);
     reader.set_sequence(1);

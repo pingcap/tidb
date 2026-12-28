@@ -20,6 +20,7 @@
 //! conversion flags and warnings. Typed evaluation, contextual type inference,
 //! comparison, display and memory accounting remain incomplete.
 
+use crate::column::Fnv64;
 use tidb_datatype::RuntimeCollator;
 use std::hash::{Hash, Hasher};
 
@@ -518,30 +519,6 @@ impl<C: crate::Columns + ?Sized> tidb_context::ConversionWarningAppender
             warning.message.clone(),
             warning.identity,
         ));
-    }
-}
-
-const FNV_OFFSET_64: u64 = 14_695_981_039_346_656_037;
-const FNV_PRIME_64: u64 = 1_099_511_628_211;
-
-struct Fnv64(u64);
-
-impl Default for Fnv64 {
-    fn default() -> Self {
-        Self(FNV_OFFSET_64)
-    }
-}
-
-impl Hasher for Fnv64 {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 ^= u64::from(*byte);
-            self.0 = self.0.wrapping_mul(FNV_PRIME_64);
-        }
     }
 }
 

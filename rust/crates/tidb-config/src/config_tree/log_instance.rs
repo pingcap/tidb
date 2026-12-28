@@ -18,15 +18,14 @@
 use serde::{Deserialize, Serialize};
 
 use tidb_logutil::{FileLogConfig, LogConfig};
+use tidb_logutil::{
+    DEFAULT_LOG_MAX_SIZE, DEFAULT_QUERY_LOG_MAX_LEN, DEFAULT_RECORD_PLAN_IN_SLOW_LOG,
+    DEFAULT_SLOW_THRESHOLD, DEFAULT_TIDB_ENABLE_SLOW_LOG,
+};
 
 use super::marshal::{AtomicBool, NullableBool, NB_UNSET};
 
 // logutil defaults (Go `pkg/util/logutil`), inlined to avoid a heavy dep.
-const DEFAULT_LOG_MAX_SIZE: i64 = 300;
-const DEFAULT_SLOW_THRESHOLD: u64 = 300;
-const DEFAULT_QUERY_LOG_MAX_LEN: u64 = 4096;
-const DEFAULT_RECORD_PLAN_IN_SLOW_LOG: u32 = 1;
-const DEFAULT_TIDB_ENABLE_SLOW_LOG: bool = true;
 
 /// Log section of the config (Go `Log`).
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -105,15 +104,11 @@ impl Default for Log {
             slow_threshold: DEFAULT_SLOW_THRESHOLD,
             record_plan_in_slow_log: DEFAULT_RECORD_PLAN_IN_SLOW_LOG,
             timeout: 0,
-            timeout_action: crate::config_tree::LOG_TIMEOUT_ACTION_PANIC.to_owned(),
+            timeout_action: tidb_log::config::LOG_TIMEOUT_ACTION_PANIC.to_owned(),
         }
     }
 }
 
-/// pingcap/log `LogTimeoutActionPanic`.
-pub const LOG_TIMEOUT_ACTION_PANIC: &str = "panic";
-/// pingcap/log `LogTimeoutActionDiscard`.
-pub const LOG_TIMEOUT_ACTION_DISCARD: &str = "discard";
 
 impl Log {
     /// Go `getDisableTimestamp`.

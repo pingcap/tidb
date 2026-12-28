@@ -26,6 +26,7 @@ use std::{
     hash::BuildHasher,
     sync::{Arc, OnceLock},
 };
+use tidb_codec::{VALUE_UVARINT_FLAG, VALUE_VARINT_FLAG};
 use tidb_goruntime::sync::RwLock;
 
 use crate::protobuf_varint::{
@@ -36,8 +37,6 @@ use tidb_goruntime::go_pdqsort::go_sort_func_by;
 use tidb_datatype::Datum;
 use tidb_murmur3::{sum128, Hash128};
 
-const VALUE_VARINT_FLAG: u8 = 8;
-const VALUE_UVARINT_FLAG: u8 = 9;
 
 /// An unsupported Datum at the dependency-closed statistics value boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

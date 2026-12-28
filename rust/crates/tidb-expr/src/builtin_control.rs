@@ -23,25 +23,20 @@ use crate::collation_derive::check_and_derive_collation_from_exprs_with_connecti
 use crate::expression::Expression;
 use crate::wrap_cast::{set_bin_chs_cln_flag, type_of};
 use crate::EvalError;
+use crate::collation_derive::COLLATION_BIN;
+use tidb_mysql::charset::{DefaultCharset, DefaultCollationName};
 use tidb_datatype::{
     agg_field_type, aggregate_eval_type, EvalType, FieldType, FieldTypeCode, FieldTypeFlags,
     UNSPECIFIED_LENGTH,
 };
+use tidb_mysql::consts::MaxRealWidth;
 use tidb_proto::tipb::ScalarFuncSig;
 
-/// Go `mysql.MaxRealWidth`.
-const MAX_REAL_WIDTH: i64 = 23;
-/// Go `mysql.DefaultCharset`.
-const DEFAULT_CHARSET: &str = "utf8mb4";
-/// Go `mysql.DefaultCollationName`.
-const DEFAULT_COLLATION_NAME: &str = "utf8mb4_bin";
-/// Go `charset.CollationBin`.
-const COLLATION_BIN: &str = "binary";
 
 /// Go `maxlen`: `-1` is an unknown length, as an expression's is.
 fn maxlen(lhs_flen: i64, rhs_flen: i64) -> i64 {
     if lhs_flen < 0 || rhs_flen < 0 {
-        return MAX_REAL_WIDTH;
+        return MaxRealWidth;
     }
     lhs_flen.max(rhs_flen)
 }
@@ -177,8 +172,8 @@ fn add_collate_and_charset_and_flag_from_args(
             } else if is_binary_str(&lhs) || is_binary_str(&rhs) || !eval_type.is_string_kind() {
                 set_bin_chs_cln_flag(result_field_type);
             } else {
-                result_field_type.set_charset_name(DEFAULT_CHARSET);
-                result_field_type.set_collation_name(DEFAULT_COLLATION_NAME);
+                result_field_type.set_charset_name(DefaultCharset);
+                result_field_type.set_collation_name(DefaultCollationName);
                 result_field_type.set_flag(0);
             }
         }
@@ -204,8 +199,8 @@ fn add_collate_and_charset_and_flag_from_args(
             } else if binary_str_exist || !eval_type.is_string_kind() {
                 set_bin_chs_cln_flag(result_field_type);
             } else {
-                result_field_type.set_charset_name(DEFAULT_CHARSET);
-                result_field_type.set_collation_name(DEFAULT_COLLATION_NAME);
+                result_field_type.set_charset_name(DefaultCharset);
+                result_field_type.set_collation_name(DefaultCollationName);
                 result_field_type.set_flag(0);
             }
         }

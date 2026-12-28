@@ -31,7 +31,7 @@ use super::node_fixture::*;
 use crate::domain::resultset_source::ResultSetSource;
 use std::sync::atomic::Ordering;
 use tidb_datatype::Datum;
-use tidb_store_driver_error::pessimistic_lock_error::ERR_WRITE_CONFLICT;
+use tidb_errno::errcode::ErrWriteConflict;
 
 /// Runs one statement through PREPARE + EXECUTE with no parameters, the way
 /// `COM_STMT_PREPARE`/`COM_STMT_EXECUTE` do for a statement neither the point
@@ -374,7 +374,7 @@ fn a_prepared_transaction_that_lost_the_race_fails_at_commit() {
         .node_conn().execute_general(&statement, &[])
         .err()
         .expect("a prewrite at the BEGIN timestamp must lose to a newer commit");
-    assert_eq!(error.code, ERR_WRITE_CONFLICT, "{}", error.message);
+    assert_eq!(error.code, ErrWriteConflict, "{}", error.message);
 
     // The winner's row stands.
     assert_eq!(
@@ -483,7 +483,7 @@ fn an_explicit_transaction_does_not_lock_what_go_would_lock() {
             .err()
             .expect("the holder loses its own row, where Go's holder wins");
         assert_eq!(
-            error.code, ERR_WRITE_CONFLICT,
+            error.code, ErrWriteConflict,
             "`{locking_statement}`: {}",
             error.message
         );

@@ -13,7 +13,7 @@ use super::super::*;
 use super::node_fixture::*;
 use std::sync::atomic::Ordering;
 use tidb_datatype::Datum;
-use tidb_store_driver_error::pessimistic_lock_error::ERR_WRITE_CONFLICT;
+use tidb_errno::errcode::ErrWriteConflict;
 
 #[test]
 fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
@@ -653,7 +653,7 @@ fn an_explicit_transaction_that_lost_the_race_fails_at_commit() {
     // The code, not just the text: the client is told 9007, which is the
     // one thing a caller that only looked for `Err` from the coordinator
     // could never report.
-    assert_eq!(error.code, ERR_WRITE_CONFLICT, "{}", error.message);
+    assert_eq!(error.code, ErrWriteConflict, "{}", error.message);
     // Go sends `GetMsg()`, not `Error()`: no `[kv:9007]` prefix. And Go's
     // `tryReplaceWriteConflictError` names the table of both keys from the
     // transaction's infoschema.
@@ -752,7 +752,7 @@ fn a_failed_commit_files_its_error_in_the_warning_buffer() {
         .node_conn()
         .control_transaction("COMMIT")
         .expect_err("the prewrite loses to the newer commit");
-    assert_eq!(error.code, ERR_WRITE_CONFLICT, "{}", error.message);
+    assert_eq!(error.code, ErrWriteConflict, "{}", error.message);
     assert_failure_filed(&mut loser, &error);
 }
 

@@ -2015,7 +2015,7 @@ fn check_alter_ddl_job_opt_value(opt: &AlterDdlJobOpt) -> Result<(), PlanError> 
 }
 
 /// Go `units.PiB`.
-const PIB: i64 = 1 << 50;
+const PIB: i64 = tidb_size::PB as i64;
 
 /// Go `GetThreadOrBatchSizeFromExpression`.
 ///

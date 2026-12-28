@@ -19,6 +19,7 @@ tidb-go-semver = { path = "../tidb-go-semver" }
 tidb-objstore = { path = "../tidb-objstore" }
 arc-swap = "1.9.2"
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-vardef = { path = "../tidb-vardef" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-sem = { path = "../tidb-sem" }
 tidb-intest = { path = "../tidb-intest" }

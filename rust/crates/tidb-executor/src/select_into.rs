@@ -362,7 +362,7 @@ const EXP_FORMAT_SMALL: f64 = 1e-15;
 /// Go `DumpRealOutfile`: dumps a real number to `line_buf`.
 pub fn dump_real_outfile(real_buf: &mut Vec<u8>, line_buf: &mut Vec<u8>, v: f64, tp: &FieldType) {
     let mut prec = tidb_parser_types::field_type::UNSPECIFIED_LENGTH as i32;
-    if tp.decimal() > 0 && tp.decimal() != i64::from(crate::adapter::NOT_FIXED_DEC) {
+    if tp.decimal() > 0 && tp.decimal() != tidb_mysql::consts::NotFixedDec {
         prec = tp.decimal() as i32;
     }
     let abs_v = v.abs();

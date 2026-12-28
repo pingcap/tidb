@@ -14,6 +14,7 @@
 
 #![allow(missing_docs)]
 
+use tidb_mysql::types::TypeLonglong;
 use tidb_server::prepared_statement::decode_prepared_statement_close;
 use tidb_server::prepared_statement::decode_prepared_statement_execute;
 use tidb_server::prepared_statement::decode_prepared_statement_execute_with_bound_params;
@@ -28,7 +29,6 @@ use tidb_server::prepared_statement::PreparedStatementError;
 use tidb_server::prepared_statement::PreparedStatementSendLongData;
 use tidb_param::PreparedValue;
 use tidb_server::resultset::ResultSetOptions;
-use tidb_format_textrow::TYPE_LONGLONG;
 
 /// pkg/server/internal/parse/parse.go:35-48 `StmtFetchCmd`.
 ///
@@ -97,7 +97,7 @@ fn longlong_column(name: &str) -> ColumnInfo {
         charset: 63,
         flag: 0,
         decimal: 0,
-        type_code: TYPE_LONGLONG,
+        type_code: TypeLonglong,
         default_value: None,
     }
 }
@@ -215,14 +215,14 @@ fn execute_decodes_one_signed_bigint_and_retains_type_reuse_representation() {
     assert_eq!(first.cursor_flags, 0);
     assert_eq!(
         first.parameter_types,
-        PreparedParameterTypes::New(vec![PreparedParameterType::new(TYPE_LONGLONG, false)])
+        PreparedParameterTypes::New(vec![PreparedParameterType::new(TypeLonglong, false)])
     );
     assert_eq!(first.values, vec![PreparedValue::SignedLongLong(-42)]);
 
     let second = decode_prepared_statement_execute(
         &execute_payload(7, false, i64::MAX),
         1,
-        Some(&[PreparedParameterType::new(TYPE_LONGLONG, false)]),
+        Some(&[PreparedParameterType::new(TypeLonglong, false)]),
     )
     .unwrap();
     assert_eq!(second.parameter_types, PreparedParameterTypes::Reuse);
@@ -319,7 +319,7 @@ fn execute_ignores_fields_and_suffixes_that_go_does_not_observe() {
     let decoded = decode_prepared_statement_execute(
         &noncanonical_reuse,
         1,
-        Some(&[PreparedParameterType::new(TYPE_LONGLONG, false)]),
+        Some(&[PreparedParameterType::new(TypeLonglong, false)]),
     )
     .unwrap();
     assert_eq!(decoded.parameter_types, PreparedParameterTypes::Reuse);

@@ -19,6 +19,7 @@ test-util = [
 ]
 
 [dependencies]
+tidb-size = { path = "../tidb-size" }
 tidb-go-httpproxy = { path = "../tidb-go-httpproxy" }
 tidb-go-net = { path = "../tidb-go-net" }
 arc-swap = "1.9.2"

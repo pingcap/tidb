@@ -54,9 +54,8 @@ use tidb_datatype::FieldName;
 use crate::topn::LogicalTopN;
 use crate::{schema_producer, BaseLogicalPlan};
 use tidb_planner_property::stats_info::StatsInfo;
+use tidb_variable::slow_log::SLOW_LOG_TIME_STR;
 
-/// Go `variable.SlowLogTimeStr`.
-pub const SLOW_LOG_TIME_STR: &str = "Time";
 
 /// Go `infoschema.TableSlowQuery`.
 pub const TABLE_SLOW_QUERY: &str = "SLOW_QUERY";

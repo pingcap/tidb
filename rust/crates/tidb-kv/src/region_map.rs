@@ -400,8 +400,10 @@ impl RegionStore for LocalRegionStore {
 /// The mock cluster's bootstrap: one store, one region, one peer
 /// (`BootstrapWithSingleStore`), then ids from 4 upward.
 const BOOTSTRAP_STORE_ID: u64 = 1;
-const BOOTSTRAP_REGION_ID: u64 = 2;
-const BOOTSTRAP_PEER_ID: u64 = 3;
+/// The first region of a new cluster.
+pub const BOOTSTRAP_REGION_ID: u64 = 2;
+/// That region's only peer.
+pub const BOOTSTRAP_PEER_ID: u64 = 3;
 const FIRST_SPLIT_ID: u64 = 4;
 
 /// The start keys of every region but the first (whose start is `""`), with

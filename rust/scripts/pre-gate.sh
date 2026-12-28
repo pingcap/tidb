@@ -38,6 +38,8 @@ start go-port-census python3 scripts/go-port-census.py --check
 start client-tokio-audit python3 scripts/client-tokio-audit.py --check
 start go-failpoint-audit python3 scripts/go-failpoint-audit.py --check
 start go-vardef-audit python3 -I scripts/go-vardef-audit.py $master --check
+start go-sysvar-use-audit python3 -I scripts/go-sysvar-use-audit.py $master
+start go-const-audit python3 -I scripts/go-const-audit.py $master
 start go-sizeof-audit python3 -I scripts/go-sizeof-audit.py $master
 start go-blocking-audit python3 -I scripts/go-blocking-audit.py --check
 start go-lock-audit env -C crates python3 ../scripts/go-lock-audit.py --check

@@ -47,6 +47,10 @@ impl LeaseGetter for StatsLease {
     }
 }
 
+/// Go `LeaseOffset`: the time offset, in leases, for the stats cache to load
+/// statistics from the store.
+pub const LEASE_OFFSET: u32 = 5;
+
 #[cfg(test)]
 mod tests {
     use super::{LeaseGetter, StatsLease};

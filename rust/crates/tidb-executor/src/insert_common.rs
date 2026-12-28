@@ -28,6 +28,7 @@ use tidb_driver_error::{DriverError, ExecError};
 use tidb_expr::expression::Expression;
 use tidb_goruntime::sync::Mutex;
 use tidb_infoschema::{split_table_path, SessionExtendedInfoSchema, TableEntry};
+use tidb_planner::plan_builder::update_build::WRITE_ROW_ID_REFUSED;
 use tidb_table::tables::auto_increment::get_auto_record_id;
 use tidb_kv::storage::TableStorage;
 use tidb_kv::Key;
@@ -1336,10 +1337,6 @@ impl InsertTargetLayout {
     }
 }
 
-/// Go's message for writing `_tidb_rowid` without `tidb_opt_write_row_id`,
-/// raised as a plain error and so reaching the client as 1105.
-pub(crate) const WRITE_ROW_ID_REFUSED: &str =
-    "insert, update and replace statements for _tidb_rowid are not supported";
 
 /// Refuses a statement that names `_tidb_rowid` without
 /// `tidb_opt_write_row_id`.

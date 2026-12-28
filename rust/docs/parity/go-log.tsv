@@ -358,7 +358,6 @@ pkg/ingestor/ingestctrl	local.go	Warn	create import client failed
 pkg/ingestor/ingestctrl	local.go	Warn	get import client failed
 pkg/ingestor/ingestctrl	local_unix.go	Info	Set the maximum number of open file descriptors(rlimit)
 pkg/ingestor/ingestctrl	region_job.go	Debug	new region job
-pkg/ingestor/simplesst	byte_reader.go	Warn	encounter (0, ErrUnexpectedEOF) during during read, retry it
 pkg/meta/autoid	autoid.go	Debug	alloc N signed ID
 pkg/meta/autoid	autoid.go	Debug	alloc unsigned ID
 pkg/meta/autoid	autoid_service.go	Warn	close grpc connection error

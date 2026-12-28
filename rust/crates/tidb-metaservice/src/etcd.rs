@@ -27,14 +27,13 @@ use std::time::Duration;
 use tikv_client::proto::keyspacepb::KeyspaceMeta;
 
 use crate::{filter_empty_addrs, get_info, uses_global_meta_service_group, Info, MetaServiceError};
+use tikv_client::request::MAX_KEYSPACE_ID;
 
 /// Go `getAllMembersBackoffMs`.
 const GET_ALL_MEMBERS_BACKOFF_MS: u64 = 5000;
 /// client-go `BoRegionMiss`: base 2ms, cap 500ms, no jitter.
 const BO_REGION_MISS_BASE_MS: u64 = 2;
 const BO_REGION_MISS_CAP_MS: u64 = 500;
-/// client-go `maxKeyspaceID`.
-const MAX_KEYSPACE_ID: u32 = 0xFF_FFFF;
 
 /// Go `pd.Client` as this package reads it.
 pub trait PdClient: Send + Sync {

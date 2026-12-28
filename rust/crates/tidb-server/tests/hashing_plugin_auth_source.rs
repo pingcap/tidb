@@ -31,6 +31,9 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
+use tidb_mysql::consts::{
+    ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41, ClientSecureConnection,
+};
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
 use tidb_mysql::consts::ComQuit;
@@ -42,10 +45,6 @@ use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
 use tidb_privilege::{encode_password_for_plugin, PluginCredential};
 
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 const CACHING_SHA2: &str = "caching_sha2_password";
 const TIDB_SM3: &str = "tidb_sm3_password";
 const NATIVE: &str = "mysql_native_password";
@@ -90,10 +89,10 @@ fn write_packet(stream: &mut TcpStream, sequence: u8, payload: &[u8]) {
 }
 
 fn handshake_response(user: &str, plugin: &str, auth: &[u8]) -> Vec<u8> {
-    let capabilities = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_DEPRECATE_EOF;
+    let capabilities = ClientProtocol41
+        | ClientSecureConnection
+        | ClientPluginAuth
+        | ClientDeprecateEOF;
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
     response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());

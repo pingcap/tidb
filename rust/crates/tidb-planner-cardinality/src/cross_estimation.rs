@@ -201,7 +201,7 @@ pub fn cross_estimate_row_count(
     let Ok(built) = tidb_ranger::ranger::build_column_range_in(
         &access_conditions,
         field_type,
-        tidb_ranger::checker::UNSPECIFIED_LENGTH,
+        tidb_datatype::UNSPECIFIED_LENGTH,
         range_max_size,
         expression_evaluator,
     ) else {

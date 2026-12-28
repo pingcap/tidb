@@ -66,11 +66,8 @@ use crate::EvalError;
 use regex::Regex;
 use std::sync::OnceLock;
 use tidb_datatype::{FieldType, FieldTypeCode, Time, TimeType};
+use tidb_mysql::consts::{MaxDateWidth, MaxDatetimeWidthNoFsp};
 
-/// Go `mysql.MaxDateWidth`: `'YYYY-MM-DD'`.
-const MAX_DATE_WIDTH: i64 = 10;
-/// Go `mysql.MaxDatetimeWidthNoFsp`: `'YYYY-MM-DD HH:MM:SS'`.
-const MAX_DATETIME_WIDTH_NO_FSP: i64 = 19;
 
 /// Go's `timestampPattern`, transcreated character for character from
 /// `pkg/expression/builtin_time.go`. `\d` and `\s` are spelled out as their
@@ -143,7 +140,7 @@ pub fn date_literal(
     let mut ft = FieldType::new(FieldTypeCode::Date);
     crate::result_type::set_binary_charset(&mut ft);
     ft.set_decimal(0);
-    ft.set_flen(MAX_DATE_WIDTH);
+    ft.set_flen(MaxDateWidth);
     Ok((time, ft))
 }
 
@@ -179,7 +176,7 @@ pub fn timestamp_literal(
     let mut ft = FieldType::new(FieldTypeCode::Datetime);
     crate::result_type::set_binary_charset(&mut ft);
     ft.set_decimal_under_limit(fsp);
-    ft.set_flen_under_limit(MAX_DATETIME_WIDTH_NO_FSP + fsp + i64::from(fsp > 0));
+    ft.set_flen_under_limit(MaxDatetimeWidthNoFsp + fsp + i64::from(fsp > 0));
     Ok((time, ft))
 }
 

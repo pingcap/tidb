@@ -156,19 +156,10 @@ use tidb_expr::schema::Schema;
 
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_driver_error::ExecError;
+use tidb_planner_core_operator_physicalop::PushedDownLimit;
 use tidb_table::tables::TableHandle;
 use tidb_table::tables::RowDecodeContext;
 use tidb_table::tables::TableCommon;
-
-/// Go `physicalop.PushedDownLimit`: the `LIMIT count OFFSET offset` the
-/// planner pushed into the index merge, counted in HANDLES rather than rows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PushedDownLimit {
-    /// Go `Offset`.
-    pub offset: u64,
-    /// Go `Count`.
-    pub count: u64,
-}
 
 /// Go `pushedLimitCountingDown` (:1226): consume `handles` against `limit`,
 /// mutating it in place.

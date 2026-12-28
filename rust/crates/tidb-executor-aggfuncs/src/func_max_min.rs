@@ -25,8 +25,9 @@ use std::cmp::Ordering;
 use tidb_charset::Collation;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
-use tidb_datatype::{CollationCollator, Datum, Decimal, MyDecimal, StringDatum, MAX_DECIMAL_SCALE, MYDECIMAL_STRUCT_SIZE};
+use tidb_datatype::{CollationCollator, Datum, Decimal, MyDecimal, StringDatum, MYDECIMAL_STRUCT_SIZE};
 use tidb_driver_error::ExecError;
+use tidb_mysql::consts::MaxDecimalScale;
 use tidb_serialization as util;
 
 use crate::agg_func::{append_rounded_decimal, deserialize_partial_result_common, deserialize_typed_partial_results, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, MaxMinSlidingWindowAggFunc, PartialResult, PartialResultString, SlidingWindowAggFunc};
@@ -622,7 +623,7 @@ impl AggFunc for MaxMin {
             // Go `p.val.Round(&p.val, frac, types.ModeHalfUp)`.
             let mut frac = self.base.ret_tp.decimal();
             if frac == -1 {
-                frac = MAX_DECIMAL_SCALE as i64;
+                frac = MaxDecimalScale;
             }
             *decimal = decimal.round_to_scale(frac as i32);
         }

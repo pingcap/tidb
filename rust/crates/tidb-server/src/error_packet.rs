@@ -20,8 +20,8 @@
 //! source order. Error conversion, errno lookup, packet framing/flush,
 //! connection state, and capability negotiation remain outside this module.
 
-/// MySQL's ERR packet header.
-pub const ERR_HEADER: u8 = 0xff;
+
+use tidb_mysql::consts::ErrHeader;
 
 /// The source-owned fields emitted by TiDB's `writeError` helper.
 ///
@@ -71,7 +71,7 @@ pub fn encode_error_packet(packet: &ErrorPacket) -> Vec<u8> {
         0
     };
     let mut encoded = Vec::with_capacity(3 + state_len + packet.message.len());
-    encoded.push(ERR_HEADER);
+    encoded.push(ErrHeader);
     encoded.extend_from_slice(&packet.code.to_le_bytes());
     if packet.protocol_41 {
         encoded.push(b'#');

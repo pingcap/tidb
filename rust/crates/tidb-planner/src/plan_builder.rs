@@ -177,7 +177,7 @@ pub mod delete_pruning;
 pub mod dml_source;
 mod dml_targets;
 pub mod update_targets;
-mod update_build;
+pub mod update_build;
 mod dml_visits;
 pub mod insert;
 pub mod insert_on_duplicate;

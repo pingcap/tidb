@@ -23,6 +23,7 @@ tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-model = { path = "../tidb-model" }
+tidb-mysql = { path = "../tidb-mysql" }
 tidb-plancodec = { path = "../tidb-plancodec" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }

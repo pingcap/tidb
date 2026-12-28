@@ -14,6 +14,7 @@
 
 //! Source-shaped field-name authority from `pkg/types/field_name.go`.
 use smol_str::SmolStr;
+use tidb_size::SIZE_OF_BOOL;
 
 /// The string returned by Go's `(*FieldName).String` for a hidden field.
 pub const EMPTY_NAME: &str = "EMPTY_NAME";
@@ -178,7 +179,6 @@ impl FieldName {
     /// spellings plus the three flag bytes.
     #[must_use]
     pub fn memory_usage(&self) -> i64 {
-        const SIZE_OF_BOOL: i64 = 1;
         self.names.original_table.memory_usage()
             + self.names.original_column.memory_usage()
             + self.names.database.memory_usage()

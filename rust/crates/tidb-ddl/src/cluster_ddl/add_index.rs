@@ -32,14 +32,8 @@ use tidb_ast::{IndexOption, IndexPart};
 use tidb_ddl_build::index::{build_index_columns, check_create_global_index, IndexPartSpecification};
 use tidb_model::{ColumnarIndexType, Ident};
 
-/// Go `meta.IndexElementKey`.
-pub const INDEX_ELEMENT_KEY: &[u8] = b"_idx_";
 
-/// Go `meta.ColumnElementKey`.
-pub const COLUMN_ELEMENT_KEY: &[u8] = b"_col_";
 
-/// Go `tablecodec.TempIndexPrefix`.
-pub const TEMP_INDEX_PREFIX: i64 = 0x7fff_0000_0000_0000;
 
 /// What the owner must reorganize before an ADD INDEX job moves on.
 #[derive(Clone, Debug)]

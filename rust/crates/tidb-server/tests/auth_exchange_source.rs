@@ -14,9 +14,10 @@
 
 #![allow(missing_docs)]
 
+use tidb_mysql::consts::AuthSwitchRequest;
 use tidb_server::{
     decode_client_packet, AuthExchangeError, AuthMoreData, AuthSwitchRequest,
-    AUTH_MORE_DATA_PREFIX, AUTH_SWITCH_REQUEST,
+    AUTH_MORE_DATA_PREFIX, 
 };
 
 #[test]
@@ -28,7 +29,7 @@ fn auth_switch_request_preserves_go_plugin_and_challenge_field_order() {
     assert_eq!(
         request.encode_payload(),
         [
-            AUTH_SWITCH_REQUEST,
+            AuthSwitchRequest,
             b'c',
             b'a',
             b'c',
@@ -80,10 +81,10 @@ fn auth_more_data_adds_only_the_protocol_prefix() {
         Ok(more)
     );
     assert_eq!(
-        AuthMoreData::parse_payload(&[AUTH_SWITCH_REQUEST]),
+        AuthMoreData::parse_payload(&[AuthSwitchRequest]),
         Err(AuthExchangeError::UnexpectedHeader {
             expected: AUTH_MORE_DATA_PREFIX,
-            received: Some(AUTH_SWITCH_REQUEST),
+            received: Some(AuthSwitchRequest),
         })
     );
 }
@@ -101,13 +102,13 @@ fn client_auth_response_is_opaque_and_framed_without_verification() {
 #[test]
 fn auth_switch_parser_requires_both_nul_terminated_fields() {
     assert_eq!(
-        AuthSwitchRequest::parse_payload(&[AUTH_SWITCH_REQUEST, b'a']),
+        AuthSwitchRequest::parse_payload(&[AuthSwitchRequest, b'a']),
         Err(AuthExchangeError::Malformed(
             "auth switch plugin is not NUL terminated",
         ))
     );
     assert_eq!(
-        AuthSwitchRequest::parse_payload(&[AUTH_SWITCH_REQUEST, b'a', 0, b'x']),
+        AuthSwitchRequest::parse_payload(&[AuthSwitchRequest, b'a', 0, b'x']),
         Err(AuthExchangeError::Malformed(
             "auth switch challenge is not NUL terminated",
         ))

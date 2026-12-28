@@ -31,8 +31,6 @@ use tidb_model::{GoAnyView, GoShared, SchemaState, TableInfo};
 use tidb_expr::EvalErrorSql;
 use tidb_terror::MysqlError;
 
-/// Go `mysql.PriKeyFlag`: what marks the column `PKIsHandle` points at.
-const PRI_KEY_FLAG: u32 = 1 << 1;
 
 /// Where a loaded table's auto-increment counter comes from.
 ///
@@ -368,7 +366,7 @@ fn load_plain_columns(table: &TableInfo) -> Option<PlainColumns> {
         }
         if pk_handle.is_none()
             && table.pk_is_handle
-            && column.field_type.flags() & PRI_KEY_FLAG != 0
+            && column.field_type.flags() & FieldTypeFlags::PRI_KEY != 0
         {
             pk_handle = Some((offset, column.id));
         }
@@ -685,7 +683,7 @@ fn table_from_meta_impl(
     if table.pk_is_handle && plain_auto_increment.is_none() {
         columns
             .iter()
-            .position(|column| column.read().field_type.flags() & PRI_KEY_FLAG != 0)
+            .position(|column| column.read().field_type.flags() & FieldTypeFlags::PRI_KEY != 0)
             .ok_or_else(|| {
                 "it is marked PKIsHandle but has no public primary key column".to_owned()
             })?;
@@ -1287,7 +1285,7 @@ mod tests {
     fn cloning_a_loaded_table_preserves_unused_allocator_identity() {
         let mut column = ColumnInfo::new(1, "id", FieldType::new(FieldTypeCode::LongLong));
         column.state = SchemaState::PUBLIC;
-        column.field_type.add_flags(PRI_KEY_FLAG);
+        column.field_type.add_flags(FieldTypeFlags::PRI_KEY);
         let meta = GoShared::new(TableInfo {
             id: 7,
             columns: vec![column].into(),
@@ -1316,7 +1314,7 @@ mod tests {
                     column.offset = offset as i64;
                     column.state = SchemaState::PUBLIC;
                     if offset == 1 {
-                        column.field_type.add_flags(PRI_KEY_FLAG | FieldTypeFlags::AUTO_INCREMENT);
+                        column.field_type.add_flags(FieldTypeFlags::PRI_KEY | FieldTypeFlags::AUTO_INCREMENT);
                     }
                     column
                 })
@@ -1363,7 +1361,7 @@ mod tests {
     fn owned_metadata_keeps_intermediate_column_layout_and_names() {
         let mut id = ColumnInfo::new(1, "id", FieldType::new(FieldTypeCode::LongLong));
         id.state = SchemaState::PUBLIC;
-        id.field_type.add_flags(PRI_KEY_FLAG);
+        id.field_type.add_flags(FieldTypeFlags::PRI_KEY);
         let mut adding = ColumnInfo::new(2, "adding", FieldType::new(FieldTypeCode::LongLong));
         adding.state = SchemaState::WRITE_ONLY;
         adding.offset = 1;

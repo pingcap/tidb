@@ -2112,7 +2112,7 @@ fn flash_replica_summary_response(path: &str, request: &str, routes: &StatusRout
         "{{\"keyspace\":{},\"keyspace_id\":{},\"tidb_columnar_storage_enabled\":\"{}\",\"columnar_store_type\":{},\"can_disable\":{},\"table_count\":{table_count},\"reloaded\":{do_reload}}}",
         serde_json::Value::from(tidb_keyspace::get_keyspace_name_by_settings()),
         // The store codec's keyspace: `NulSpaceID` on a classic store.
-        tidb_kv::driver::tikv_store::NULL_KEYSPACE_ID,
+        tikv_client::request::NULL_KEYSPACE_ID,
         if on { "ON" } else { "OFF" },
         serde_json::Value::from(config.cse.columnar_store_type.clone()),
         table_count == 0,

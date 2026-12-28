@@ -4766,6 +4766,7 @@ dependencies = [
  "tidb-spill-storage",
  "tidb-sqlescape",
  "tidb-sqlkiller",
+ "tidb-stats-handle-types",
  "tidb-stats-util",
  "tidb-store-driver-txn",
  "tidb-structure",
@@ -4777,6 +4778,7 @@ dependencies = [
  "tidb-tracing",
  "tidb-util",
  "tidb-util-engine",
+ "tidb-vardef",
  "tidb-versioninfo",
  "tikv-client",
  "tokio",
@@ -5012,6 +5014,7 @@ dependencies = [
  "tidb-kv",
  "tidb-logutil",
  "tidb-memory",
+ "tidb-mysql",
  "tidb-rowcodec",
  "tidb-spill-storage",
  "tidb-sqlkiller",
@@ -5346,6 +5349,7 @@ dependencies = [
  "tidb-mysql",
  "tidb-parser-format",
  "tidb-parser-types",
+ "tidb-size",
  "tidb-sqlkiller",
  "tidb-stringutil",
  "tidb-terror",
@@ -5502,6 +5506,7 @@ dependencies = [
  "tidb-sessionstates",
  "tidb-sessmgr",
  "tidb-set",
+ "tidb-size",
  "tidb-sli",
  "tidb-spill-storage",
  "tidb-sqlescape",
@@ -6650,6 +6655,7 @@ dependencies = [
  "tidb-metrics",
  "tidb-mysql",
  "tidb-paging",
+ "tidb-placement",
  "tidb-plancodec",
  "tidb-ppcpuusage",
  "tidb-printer",
@@ -7041,6 +7047,7 @@ dependencies = [
  "tidb-metrics",
  "tidb-mysql",
  "tidb-owner",
+ "tidb-pd-client",
  "tidb-spill-storage",
  "tidb-sqlkiller",
  "tidb-stringutil",
@@ -8342,6 +8349,7 @@ dependencies = [
  "tidb-sessionstates",
  "tidb-sessmgr",
  "tidb-set",
+ "tidb-size",
  "tidb-sli",
  "tidb-spill-storage",
  "tidb-sqlescape",
@@ -8431,6 +8439,7 @@ dependencies = [
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",
+ "tidb-mysql",
  "tidb-plancodec",
  "tidb-printer",
  "tidb-redact",
@@ -9215,6 +9224,7 @@ dependencies = [
  "tidb-timeutil",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-vardef",
  "tidb-variable",
  "tidb-vitess",
  "tikv-client",
@@ -10187,6 +10197,7 @@ dependencies = [
  "tidb-mathutil",
  "tidb-memory",
  "tidb-metabuild",
+ "tidb-metadef",
  "tidb-model",
  "tidb-mysql",
  "tidb-parser",
@@ -10393,6 +10404,7 @@ dependencies = [
  "tidb-sessionstates",
  "tidb-sessmgr",
  "tidb-set",
+ "tidb-size",
  "tidb-sli",
  "tidb-spill-storage",
  "tidb-sqlkiller",
@@ -10433,6 +10445,7 @@ dependencies = [
  "tidb-ingestor-engineapi",
  "tidb-intest",
  "tidb-jemalloc",
+ "tidb-kv",
  "tidb-lightning-backend",
  "tidb-lightning-common",
  "tidb-lightning-log",
@@ -10442,10 +10455,12 @@ dependencies = [
  "tidb-memory",
  "tidb-metrics",
  "tidb-objstore",
+ "tidb-size",
  "tidb-spill-storage",
  "tidb-sqlkiller",
  "tidb-terror",
  "tidb-tracing",
+ "tidb-util",
 ]
 
 [[package]]
@@ -11495,6 +11510,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
+ "tidb-errno",
  "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-gocontext",
@@ -11543,6 +11559,7 @@ dependencies = [
  "tidb-tracing",
  "tidb-vardef",
  "tidb-variable",
+ "tikv-client",
 ]
 
 [[package]]
@@ -12400,6 +12417,7 @@ dependencies = [
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-vardef",
+ "tidb-variable",
 ]
 
 [[package]]
@@ -13202,6 +13220,7 @@ dependencies = [
  "flate2",
  "tidb-dev-unify",
  "tidb-jemalloc",
+ "tidb-mysql",
  "zlib-rs",
  "zstd",
 ]
@@ -13733,6 +13752,7 @@ dependencies = [
  "tidb-logutil",
  "tidb-memory",
  "tidb-metrics",
+ "tidb-pd-client",
  "tidb-spill-storage",
  "tidb-sqlkiller",
  "tidb-timeutil",
@@ -13771,6 +13791,7 @@ dependencies = [
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",
+ "tidb-mysql",
  "tidb-plancodec",
  "tidb-redact",
  "tidb-sem",
@@ -13779,6 +13800,7 @@ dependencies = [
  "tidb-sqlkiller",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-vardef",
  "tidb-variable",
  "windows-sys 0.61.2",
 ]
@@ -13810,6 +13832,7 @@ dependencies = [
  "tidb-sqlkiller",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-vardef",
 ]
 
 [[package]]
@@ -13847,6 +13870,7 @@ dependencies = [
  "tidb-sqlkiller",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-vardef",
  "tidb-variable",
 ]
 
@@ -14047,6 +14071,7 @@ dependencies = [
  "tidb-stats-handle-metrics",
  "tidb-stats-handle-storage",
  "tidb-stats-handle-syncload",
+ "tidb-stats-handle-types",
  "tidb-stats-handle-usage-indexusage",
  "tidb-stats-handle-util",
  "tidb-stats-util",
@@ -14127,6 +14152,7 @@ dependencies = [
  "tidb-jemalloc",
  "tidb-logutil",
  "tidb-memory",
+ "tidb-mysql",
  "tidb-server-err",
  "tidb-server-internal-dump",
  "tidb-spill-storage",
@@ -14237,6 +14263,7 @@ dependencies = [
  "tidb-ddl-jobsubmit",
  "tidb-ddl-label",
  "tidb-ddl-notifier",
+ "tidb-ddl-resourcegroup",
  "tidb-ddl-serverstate",
  "tidb-ddl-session",
  "tidb-ddl-systable",
@@ -14645,6 +14672,7 @@ dependencies = [
  "tidb-dxf-storage",
  "tidb-dxf-taskexecutor",
  "tidb-encrypt",
+ "tidb-errno",
  "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-goruntime",
@@ -14906,6 +14934,7 @@ dependencies = [
  "tidb-keyspace",
  "tidb-log",
  "tidb-logutil",
+ "tidb-mysql",
  "tidb-tidbmanager",
  "tidb-tracing",
 ]
@@ -15732,7 +15761,9 @@ dependencies = [
  "tidb-sqlexec",
  "tidb-sqlkiller",
  "tidb-stats",
+ "tidb-stats-handle-lockstats",
  "tidb-stats-handle-logutil",
+ "tidb-stats-handle-types",
  "tidb-stats-handle-usage-predicatecolumn",
  "tidb-stats-handle-util",
  "tidb-stats-util",
@@ -16257,6 +16288,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
+ "tidb-errno",
  "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-go-http",
@@ -16434,6 +16466,7 @@ dependencies = [
  "tidb-memoryusagealarm",
  "tidb-meta",
  "tidb-model",
+ "tidb-mysql",
  "tidb-parser",
  "tidb-plancodec",
  "tidb-planner",
@@ -16949,6 +16982,7 @@ dependencies = [
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",
+ "tidb-metrics",
  "tidb-parser",
  "tidb-plancodec",
  "tidb-printer",
@@ -16965,6 +16999,7 @@ dependencies = [
  "tidb-timeutil",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-util",
  "uuid",
 ]
 
@@ -17056,6 +17091,7 @@ dependencies = [
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-util",
+ "tidb-vardef",
  "tikv-client",
 ]
 
@@ -17363,6 +17399,7 @@ dependencies = [
  "tidb-tracing",
  "tidb-ttl-metrics",
  "tidb-unistore",
+ "tidb-vardef",
  "tikv-client",
 ]
 
@@ -17796,6 +17833,7 @@ dependencies = [
  "tidb-sqlkiller",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-vardef",
  "tidb-variable",
  "toml",
 ]
@@ -17953,6 +17991,7 @@ dependencies = [
  "tidb-redact",
  "tidb-replayer",
  "tidb-sessionstates",
+ "tidb-size",
  "tidb-spill-storage",
  "tidb-sqlkiller",
  "tidb-stmtctx",
@@ -18037,6 +18076,7 @@ dependencies = [
  "tidb-mathutil",
  "tidb-memory",
  "tidb-model",
+ "tidb-mysql",
  "tidb-plancodec",
  "tidb-printer",
  "tidb-proto",

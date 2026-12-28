@@ -15,6 +15,10 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
 use sha1::{Digest, Sha1};
+use tidb_mysql::consts::{
+    ClientConnectAtts, ClientConnectWithDB, ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41,
+    ClientSecureConnection, ComChangeUser,
+};
 use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
 use tidb_privilege::{encode_password_for_plugin, PluginCredential};
@@ -26,13 +30,6 @@ use tidb_server::{
 };
 use tidb_terror::MysqlError;
 
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
-const COM_CHANGE_USER: u8 = 0x11;
 const NATIVE: &str = "mysql_native_password";
 const CACHING_SHA2: &str = "caching_sha2_password";
 const TIDB_SM3: &str = "tidb_sm3_password";
@@ -188,7 +185,7 @@ fn serve_low_priv_on(
     registry: tidb_privilege::PrivilegeRegistry,
 ) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
     let plugin = [NATIVE.as_bytes(), &[0]].concat();
-    serve_login(registry, CLIENT_PLUGIN_AUTH, &plugin)
+    serve_login(registry, ClientPluginAuth, &plugin)
 }
 
 /// Logs in as `low_priv` with these further capabilities and the fields of
@@ -232,7 +229,7 @@ fn start_login(
     reader.set_sequence(0);
     let greeting = reader.read_packet().unwrap();
     let salt = handshake_salt(&greeting);
-    let capabilities = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_DEPRECATE_EOF | capabilities;
+    let capabilities = ClientProtocol41 | ClientSecureConnection | ClientDeprecateEOF | capabilities;
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
     response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
@@ -248,7 +245,7 @@ fn start_login(
 /// A `COM_CHANGE_USER` payload: user, auth, an empty database, the
 /// two-byte character set, then the plugin (`None`: no plugin field).
 fn change_user_packet(user: &str, auth: &[u8], plugin: Option<&str>) -> Vec<u8> {
-    let mut data = vec![COM_CHANGE_USER];
+    let mut data = vec![ComChangeUser];
     data.extend_from_slice(user.as_bytes());
     data.push(0);
     data.push(u8::try_from(auth.len()).unwrap());
@@ -300,7 +297,7 @@ fn errors_count_for_the_user_after_the_login() {
     let before = count("", access_denied);
     let registry = registry_from_user_rows(vec![account("counted_user", NATIVE, "")]);
     let plugin = [NATIVE.as_bytes(), &[0]].concat();
-    let (mut wire, _factory, worker) = start_login(registry, CLIENT_PLUGIN_AUTH, &plugin);
+    let (mut wire, _factory, worker) = start_login(registry, ClientPluginAuth, &plugin);
     assert_eq!(wire.read(2)[0], 0xff, "low_priv does not exist");
     worker.join().unwrap().unwrap();
     assert_eq!((count("", access_denied), count("low_priv", access_denied)), (before + 1, 0));
@@ -309,7 +306,7 @@ fn errors_count_for_the_user_after_the_login() {
     // a change counts for the new one.
     let (mut wire, _factory, worker) = serve_low_priv(accounts());
     let malformed = |wire: &mut Wire| {
-        write_packet(&mut wire.client, 0, &[COM_CHANGE_USER, b'x', 0]);
+        write_packet(&mut wire.client, 0, &[ComChangeUser, b'x', 0]);
         assert_eq!(wire.read(1)[0], 0xff, "a malformed packet");
     };
     let code = 1105;
@@ -500,7 +497,7 @@ fn a_reset_restores_the_connection() {
     let fields = [b"first\0".as_slice(), NATIVE.as_bytes(), b"\0\x09\x04prog\x03abc"].concat();
     let (mut wire, factory, worker) = serve_login(
         registry_from_user_rows(vec![account("low_priv", NATIVE, "")]),
-        CLIENT_CONNECT_WITH_DB | CLIENT_PLUGIN_AUTH | CLIENT_CONNECT_ATTRS,
+        ClientConnectWithDB | ClientPluginAuth | ClientConnectAtts,
         &fields,
     );
     let mut run = |command: &[u8]| {
@@ -555,7 +552,7 @@ fn a_short_statement_packet_is_malformed() {
 fn the_logins_ok_is_constant() {
     let plugin = [NATIVE.as_bytes(), &[0]].concat();
     let registry = registry_from_user_rows(vec![account("low_priv", NATIVE, "")]);
-    let (mut wire, _factory, worker) = start_login(registry, CLIENT_PLUGIN_AUTH, &plugin);
+    let (mut wire, _factory, worker) = start_login(registry, ClientPluginAuth, &plugin);
     assert_eq!(wire.read(2), [0, 0, 0, 2, 0, 0, 0]);
     quit(wire, worker);
 }
@@ -595,7 +592,7 @@ fn a_broken_change_of_user_keeps_the_connection() {
 fn a_login_cut_short_is_answered() {
     let plugin = [NATIVE.as_bytes(), &[0]].concat();
     let registry = registry_from_user_rows(vec![account("low_priv", "caching_sha2_password", "p")]);
-    let (mut wire, _factory, worker) = start_login(registry, CLIENT_PLUGIN_AUTH, &plugin);
+    let (mut wire, _factory, worker) = start_login(registry, ClientPluginAuth, &plugin);
     assert_eq!(wire.read(2)[0], 0xfe, "the switch to the account's plugin");
     wire.client.shutdown(std::net::Shutdown::Write).unwrap();
     assert_eq!(wire.read(3), b"\xff\x51\x04#HY000EOF");

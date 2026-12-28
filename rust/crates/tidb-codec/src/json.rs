@@ -22,32 +22,12 @@
 //! `PeekBytesAsJSON`.
 
 use crate::CodecError;
-use tidb_datatype::PackedTime;
-
-/// Go `types.JSONTypeCodeObject`.
-pub const JSON_TYPE_CODE_OBJECT: u8 = 0x01;
-/// Go `types.JSONTypeCodeArray`.
-pub const JSON_TYPE_CODE_ARRAY: u8 = 0x03;
-/// Go `types.JSONTypeCodeLiteral`.
-pub const JSON_TYPE_CODE_LITERAL: u8 = 0x04;
-/// Go `types.JSONTypeCode_INT64`.
-pub const JSON_TYPE_CODE_INT64: u8 = 0x09;
-/// Go `types.JSONTypeCodeUint64`.
-pub const JSON_TYPE_CODE_UINT64: u8 = 0x0a;
-/// Go `types.JSONTypeCodeFloat64`.
-pub const JSON_TYPE_CODE_FLOAT64: u8 = 0x0b;
-/// Go `types.JSONTypeCodeString`.
-pub const JSON_TYPE_CODE_STRING: u8 = 0x0c;
-/// Go `types.JSONTypeCodeOpaque`.
-pub const JSON_TYPE_CODE_OPAQUE: u8 = 0x0d;
-/// Go `types.JSONTypeCodeDate`.
-pub const JSON_TYPE_CODE_DATE: u8 = 0x0e;
-/// Go `types.JSONTypeCodeDatetime`.
-pub const JSON_TYPE_CODE_DATETIME: u8 = 0x0f;
-/// Go `types.JSONTypeCodeTimestamp`.
-pub const JSON_TYPE_CODE_TIMESTAMP: u8 = 0x10;
-/// Go `types.JSONTypeCodeDuration`.
-pub const JSON_TYPE_CODE_DURATION: u8 = 0x11;
+use tidb_datatype::{
+    JSON_TYPE_CODE_ARRAY, JSON_TYPE_CODE_DATE, JSON_TYPE_CODE_DATETIME, JSON_TYPE_CODE_DURATION,
+    JSON_TYPE_CODE_FLOAT64, JSON_TYPE_CODE_INT64, JSON_TYPE_CODE_LITERAL, JSON_TYPE_CODE_OBJECT,
+    JSON_TYPE_CODE_OPAQUE, JSON_TYPE_CODE_STRING, JSON_TYPE_CODE_TIMESTAMP, JSON_TYPE_CODE_UINT64,
+    PackedTime,
+};
 
 /// The temporal type selected by Go `BinaryJSON.GetTimeWithFsp`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

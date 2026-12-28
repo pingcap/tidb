@@ -24,6 +24,7 @@ use tidb_chunk::row::Row;
 use tidb_datatype::{Datum, EvalType};
 use tidb_exprctx::optional::OptionalEvalPropKey;
 use tidb_extension::{FunctionContext, FunctionDef};
+use tidb_mysql::consts::{MaxFieldVarCharLength, MaxIntWidth};
 use tidb_parser::auth::{RoleIdentity, UserIdentity};
 
 use crate::builtin::{new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass, SigFields};
@@ -32,10 +33,6 @@ use crate::expression::Expression;
 use crate::scalar_function::ScalarFunction;
 use crate::{Columns, EvalError};
 
-/// Go `mysql.MaxFieldVarCharLength`.
-const MAX_FIELD_VAR_CHAR_LENGTH: i64 = 65535;
-/// Go `mysql.MaxIntWidth`.
-const MAX_INT_WIDTH: i64 = 20;
 
 /// Go `extensionFuncs`, keyed by the lowercased name. A class is leaked:
 /// a built signature keeps its definition after the name is removed, as
@@ -121,13 +118,13 @@ fn new_extension_func_class(def: &FunctionDef) -> Result<ExtensionFuncClass, Eva
             if def.eval_string_func.is_none() {
                 return Err(EvalError::Raw("eval function is nil".to_owned()));
             }
-            MAX_FIELD_VAR_CHAR_LENGTH
+            MaxFieldVarCharLength
         }
         EvalType::Int => {
             if def.eval_int_func.is_none() {
                 return Err(EvalError::Raw("eval function is nil".to_owned()));
             }
-            MAX_INT_WIDTH
+            MaxIntWidth
         }
         other => {
             return Err(EvalError::Raw(format!(

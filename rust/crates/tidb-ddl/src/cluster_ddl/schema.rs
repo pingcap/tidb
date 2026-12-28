@@ -70,8 +70,7 @@ pub fn resolve_schema_options(
                 Some(value.clone())
             }
             DatabaseOption::Collate(value) => {
-                let info = tidb_ddl_build::column_types::get_collation_by_name(value)
-                    .map_err(DdlPlanError::from_mysql_error)?;
+                let info = tidb_datatype::get_collation_by_name(value).map_err(DdlPlanError::from)?;
                 collate = info.name;
                 alter_charset = true;
                 Some(info.charset_name)
@@ -1020,8 +1019,8 @@ pub fn database_charset_collation(
         charset = name;
     }
     if !collate.is_empty() {
-        let owner = tidb_ddl_build::column_types::get_collation_by_name(collate)
-            .map_err(DdlAdmissionError::from_mysql_error)?
+        let owner = tidb_datatype::get_collation_by_name(collate)
+            .map_err(|error| DdlAdmissionError::from_terror(&error))?
             .charset_name;
         if owner != charset {
             if explicit_collation && !explicit_charset {

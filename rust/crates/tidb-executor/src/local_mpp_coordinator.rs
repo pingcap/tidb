@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use prost::Message;
 use tidb_distsql::remote_scan::PushdownStatementContext;
 use tidb_kv::store_type::StoreType;
+use tidb_placement::DC_LABEL_KEY;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_physicalop::fragment::{
     collect_cte_counts, generate_root_mpp_tasks, CteCountsByAddress, CteLocalCount, Fragment, MppTaskGeneratorContext,
@@ -115,8 +116,6 @@ pub fn update_executor_table_id(
     Ok(())
 }
 
-/// Go `placement.DCLabelKey`.
-pub(crate) const DC_LABEL_KEY: &str = "zone";
 
 /// Go `tiFlashStoreInfo`.
 #[derive(Clone, Debug, Default)]

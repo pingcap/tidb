@@ -26,11 +26,12 @@ use crate::builtin_control::{is_binary_str, is_non_binary_str};
 use crate::builtin_miscellaneous::{function_class, set_connection_charset};
 use crate::expr_collation::{Coercibility, Repertoire};
 use crate::expression::Expression;
-use crate::wrap_cast::{set_bin_chs_cln_flag, type_of, MAX_BLOB_WIDTH};
+use crate::wrap_cast::{set_bin_chs_cln_flag, type_of};
 use crate::EvalError;
 use tidb_datatype::{
     Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH,
 };
+use tidb_mysql::consts::MaxBlobWidth;
 use tidb_proto::tipb::ScalarFuncSig;
 
 /// Go `SetBinFlagOrBinStr`.
@@ -109,12 +110,12 @@ string_class!(
         for i in 0..bf.args.len() {
             let arg_flen = type_of(&bf.args[i]).flen();
             if arg_flen < 0 {
-                bf.tp.set_flen(MAX_BLOB_WIDTH);
+                bf.tp.set_flen(MaxBlobWidth);
             }
             bf.tp.set_flen(bf.tp.flen() + arg_flen);
         }
-        if bf.tp.flen() >= MAX_BLOB_WIDTH {
-            bf.tp.set_flen(MAX_BLOB_WIDTH);
+        if bf.tp.flen() >= MaxBlobWidth {
+            bf.tp.set_flen(MaxBlobWidth);
         }
         bf.pb_code = ScalarFuncSig::Concat;
         Ok(bf)
@@ -133,7 +134,7 @@ string_class!(
         for i in 1..bf.args.len() {
             let arg_flen = type_of(&bf.args[i]).flen();
             if arg_flen < 0 {
-                bf.tp.set_flen(MAX_BLOB_WIDTH);
+                bf.tp.set_flen(MaxBlobWidth);
             }
             bf.tp.set_flen(bf.tp.flen() + arg_flen);
         }
@@ -141,8 +142,8 @@ string_class!(
         let seps_len = bf.args.len() as i64 - 2;
         bf.tp
             .set_flen(bf.tp.flen() + seps_len * type_of(&bf.args[0]).flen());
-        if bf.tp.flen() >= MAX_BLOB_WIDTH {
-            bf.tp.set_flen(MAX_BLOB_WIDTH);
+        if bf.tp.flen() >= MaxBlobWidth {
+            bf.tp.set_flen(MaxBlobWidth);
         }
         bf.pb_code = ScalarFuncSig::ConcatWs;
         Ok(bf)
@@ -202,7 +203,7 @@ string_class!(
 function_class!(
     /// Go `repeatFunctionClass`.
     RepeatFunctionClass, String, [String, Int], Repeat, |bf, _ctx| {
-        bf.tp.set_flen(MAX_BLOB_WIDTH);
+        bf.tp.set_flen(MaxBlobWidth);
         let arg_type = type_of(&bf.args[0]);
         set_bin_flag_or_bin_str(&arg_type, &mut bf.tp);
     }
@@ -260,7 +261,7 @@ function_class!(
     /// Go `spaceFunctionClass`.
     SpaceFunctionClass, String, [Int], Space, |bf, ctx| {
         set_connection_charset(bf, ctx);
-        bf.tp.set_flen(MAX_BLOB_WIDTH);
+        bf.tp.set_flen(MaxBlobWidth);
     }
 );
 
@@ -349,7 +350,7 @@ string_class!(
         } else {
             bf.tp.del_flag(FieldTypeFlags::BINARY);
         }
-        bf.tp.set_flen(MAX_BLOB_WIDTH);
+        bf.tp.set_flen(MaxBlobWidth);
         bf.pb_code = ScalarFuncSig::Convert;
         Ok(bf)
     }
@@ -541,11 +542,11 @@ function_class!(
 /// Go `getFlen4LpadAndRpad`.
 fn get_flen_4_lpad_and_rpad(ctx: &dyn BuildContext, arg: &Expression) -> i64 {
     if !matches!(arg, Expression::Constant(_)) {
-        return MAX_BLOB_WIDTH;
+        return MaxBlobWidth;
     }
     match eval_int_constant(ctx, arg) {
-        Some(length) if length <= MAX_BLOB_WIDTH => length,
-        _ => MAX_BLOB_WIDTH,
+        Some(length) if length <= MaxBlobWidth => length,
+        _ => MaxBlobWidth,
     }
 }
 
@@ -571,8 +572,8 @@ fn pad_function(
         return Ok(bf);
     }
     bf.tp.set_flen(bf.tp.flen() * 4);
-    if bf.tp.flen() > MAX_BLOB_WIDTH {
-        bf.tp.set_flen(MAX_BLOB_WIDTH);
+    if bf.tp.flen() > MaxBlobWidth {
+        bf.tp.set_flen(MaxBlobWidth);
     }
     bf.pb_code = utf8_sig;
     Ok(bf)
@@ -720,8 +721,8 @@ string_class!(
             new_base_builtin_func_with_tp(ctx, func_name, args, EvalType::String, &arg_tps)?;
         add_bin_flag(&mut bf.tp);
         bf.tp.set_flen(make_set_flen(ctx, &bf.args));
-        if bf.tp.flen() > MAX_BLOB_WIDTH {
-            bf.tp.set_flen(MAX_BLOB_WIDTH);
+        if bf.tp.flen() > MaxBlobWidth {
+            bf.tp.set_flen(MaxBlobWidth);
         }
         bf.pb_code = ScalarFuncSig::MakeSet;
         Ok(bf)
@@ -770,8 +771,8 @@ function_class!(
         } else {
             2 * flen + 2
         });
-        if bf.tp.flen() > MAX_BLOB_WIDTH {
-            bf.tp.set_flen(MAX_BLOB_WIDTH);
+        if bf.tp.flen() > MaxBlobWidth {
+            bf.tp.set_flen(MaxBlobWidth);
         }
     }
 );
@@ -853,7 +854,7 @@ string_class!(
         let mut bf =
             new_base_builtin_func_with_tp(ctx, func_name, args, EvalType::String, &arg_tps)?;
         set_connection_charset(&mut bf, ctx);
-        bf.tp.set_flen(MAX_BLOB_WIDTH);
+        bf.tp.set_flen(MaxBlobWidth);
         bf.pb_code = if bf.args.len() == 3 {
             ScalarFuncSig::FormatWithLocale
         } else {
@@ -872,8 +873,8 @@ function_class!(
             bf.tp.set_flen(UNSPECIFIED_LENGTH);
         } else {
             bf.tp.set_flen(flen * 3);
-            if bf.tp.flen() > MAX_BLOB_WIDTH {
-                bf.tp.set_flen(MAX_BLOB_WIDTH);
+            if bf.tp.flen() > MaxBlobWidth {
+                bf.tp.set_flen(MaxBlobWidth);
             }
         }
         set_bin_chs_cln_flag(&mut bf.tp);
@@ -913,7 +914,7 @@ string_class!(
             EvalType::String,
             &[EvalType::String, EvalType::Int, EvalType::Int, EvalType::String],
         )?;
-        bf.tp.set_flen(MAX_BLOB_WIDTH);
+        bf.tp.set_flen(MaxBlobWidth);
         add_bin_flag(&mut bf.tp);
         bf.pb_code = if is_binary_str(&bf.tp) {
             ScalarFuncSig::Insert

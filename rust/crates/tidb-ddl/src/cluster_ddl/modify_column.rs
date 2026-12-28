@@ -35,9 +35,8 @@ use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_model::Ident;
+use tidb_mysql::types::TypeNull;
 
-/// Go `mysql.TypeNull`, the `ModifyColumnType` older versions submitted.
-const MYSQL_TYPE_NULL: u8 = 6;
 
 impl<E: ExecutorStore> Executor<'_, E> {
     /// Go `executor.ModifyColumn`.
@@ -1401,7 +1400,7 @@ fn plan_modify_column_step_with_args(
     // For first time running this job, or the job from older version,
     // validate and resolve ModifyColumnType from current metadata.
     let mut resolved_modify_type = false;
-    if args.modify_column_type == modify_type::NONE || args.modify_column_type == MYSQL_TYPE_NULL {
+    if args.modify_column_type == modify_type::NONE || args.modify_column_type == TypeNull {
         let modify_type = if args.changing_column.is_some() {
             // Legacy jobs that already created a changing column/indexes on an
             // older binary must stay on the full-reorg state machine for both
@@ -1644,7 +1643,7 @@ fn rollback_modify_column_job_with_reorg(
                 let id = index.read().id;
                 changing_index_ids.push(id);
                 if merge {
-                    changing_index_ids.push(add_index::TEMP_INDEX_PREFIX | id);
+                    changing_index_ids.push(tidb_tablecodec::table_key::TEMP_INDEX_PREFIX | id);
                 }
             }
         }
@@ -1711,7 +1710,7 @@ fn ingest_temp_index_ids(job: &Job, indexes: &[GoShared<IndexInfo>]) -> Vec<i64>
     }
     indexes
         .iter()
-        .map(|index| add_index::TEMP_INDEX_PREFIX | index.read().id)
+        .map(|index| tidb_tablecodec::table_key::TEMP_INDEX_PREFIX | index.read().id)
         .collect()
 }
 

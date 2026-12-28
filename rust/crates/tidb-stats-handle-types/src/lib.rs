@@ -24,3 +24,14 @@ pub mod stats_cache;
 pub mod stats_lock_table;
 
 pub use stats_lock_table::StatsLockTable;
+
+/// Go `MetaUpdate`: the counts to record for one table or partition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MetaUpdate {
+    /// Go `PhysicalID`.
+    pub physical_id: i64,
+    /// Go `Count`.
+    pub count: i64,
+    /// Go `ModifyCount`.
+    pub modify_count: i64,
+}

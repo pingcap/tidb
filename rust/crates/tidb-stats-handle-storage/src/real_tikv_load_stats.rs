@@ -33,7 +33,7 @@ use crate::cluster_load_stats::{
     load_cluster_stats_target, resolve_cluster_load_stats, ClusterLoadStatsTarget,
     LoadedStatsTable, ResolvedClusterLoadStats,
 };
-use crate::save::MetaUpdate;
+use tidb_stats_handle_types::MetaUpdate;
 use crate::stats_read_writer::{self, StatsSessionPool};
 use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
 

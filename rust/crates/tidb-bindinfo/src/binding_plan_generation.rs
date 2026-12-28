@@ -598,10 +598,10 @@ fn adjust_fix(fix_id: u64, fix_val: &str) -> Result<String, DriverError> {
     match fix_id {
         // Flip the switch.
         tidb_fixcontrol::FIX_44855 | tidb_fixcontrol::FIX_52869 => {
-            if fix_val.trim().to_uppercase() == tidb_vardef::global_sysvar_initial::OFF {
-                Ok(tidb_vardef::global_sysvar_initial::ON.to_owned())
+            if fix_val.trim().to_uppercase() == tidb_vardef::tidb_vars::OFF {
+                Ok(tidb_vardef::tidb_vars::ON.to_owned())
             } else {
-                Ok(tidb_vardef::global_sysvar_initial::OFF.to_owned())
+                Ok(tidb_vardef::tidb_vars::OFF.to_owned())
             }
         }
         tidb_fixcontrol::FIX_45132 => {
@@ -1004,8 +1004,8 @@ mod tests {
 
     #[test]
     fn test_adjust_fixes() {
-        assert_eq!(adjust_fix(tidb_fixcontrol::FIX_44855, "on").unwrap(), tidb_vardef::global_sysvar_initial::OFF);
-        assert_eq!(adjust_fix(tidb_fixcontrol::FIX_44855, "off      ").unwrap(), tidb_vardef::global_sysvar_initial::ON);
+        assert_eq!(adjust_fix(tidb_fixcontrol::FIX_44855, "on").unwrap(), tidb_vardef::tidb_vars::OFF);
+        assert_eq!(adjust_fix(tidb_fixcontrol::FIX_44855, "off      ").unwrap(), tidb_vardef::tidb_vars::ON);
         assert_eq!(adjust_fix(tidb_fixcontrol::FIX_45132, "1000").unwrap(), "500");
         assert_eq!(adjust_fix(tidb_fixcontrol::FIX_45132, "30").unwrap(), "15");
         assert_eq!(adjust_fix(tidb_fixcontrol::FIX_45132, "8").unwrap(), "8");

@@ -42,9 +42,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, 
 // per-node key while a Go owner waits on the MDL per-job key.
 static ENABLE_MDL: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_MDL);
 
-/// Go `vardef.ForeignKeyChecks` (`sysvar.go`) is the name for
-/// 'foreign_key_checks' system variable.
-pub const FOREIGN_KEY_CHECKS: &str = "foreign_key_checks";
 
 static DDL_FLASHBACK_CONCURRENCY: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(defaults::DEF_TIDB_DDL_FLASHBACK_CONCURRENCY as i32);
@@ -605,8 +602,6 @@ pub static STATS_LOAD_PSEUDO_TIMEOUT: AtomicBool = AtomicBool::new(defaults::DEF
 /// Go `vardef.EnableBatchDML` (`tidb_enable_batch_dml`).
 pub static ENABLE_BATCH_DML: AtomicBool = AtomicBool::new(false);
 
-/// Go `vardef.MaskPwd`: the text a masked secret shows.
-pub const MASK_PWD: &str = "******";
 
 /// Go `vardef.EnableNoopVariables` (`tidb_enable_noop_variables`).
 pub static ENABLE_NOOP_VARIABLES: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_NOOP_VARIABLES);

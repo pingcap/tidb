@@ -20,6 +20,10 @@ use std::time::Duration;
 use tidb_datatype::{Datum, FieldTypeCode};
 
 use sha1::{Digest, Sha1};
+use tidb_mysql::consts::{
+    ClientConnectAtts, ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41,
+    ClientSecureConnection,
+};
 use tidb_protocol::CompressionAlgorithm;
 use tidb_protocol::PacketIoReader;
 use tidb_protocol::PacketIoWriter;
@@ -33,11 +37,6 @@ use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{ConcurrentSqlNode, ConfiguredUserStore, NodeConfig, PreparedGeneral, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
 use tidb_terror::MysqlError;
 
-const CLIENT_PROTOCOL_41: u32 = 1 << 9;
-const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
-const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 
 struct PanickingSession {
     context: SessionContext,
@@ -296,11 +295,11 @@ fn authenticate(
         CompressionAlgorithm::Zlib => 1 << 5,
         CompressionAlgorithm::Zstd => 1 << 26,
     };
-    let capabilities = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_CONNECT_ATTRS
-        | CLIENT_DEPRECATE_EOF
+    let capabilities = ClientProtocol41
+        | ClientSecureConnection
+        | ClientPluginAuth
+        | ClientConnectAtts
+        | ClientDeprecateEOF
         | (1 << 7)
         | compression
         | if tls.is_some() { 1 << 11 } else { 0 };

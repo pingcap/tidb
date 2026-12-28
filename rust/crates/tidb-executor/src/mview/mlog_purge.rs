@@ -28,6 +28,7 @@ use tidb_ast::PurgeMaterializedViewLogStmt;
 use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
 use crate::sessionctx::StmtOutput;
+use tidb_errno::errcode::ErrLockAcquireFailAndNoWaitSet;
 use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 
@@ -54,8 +55,6 @@ const MV_TASK_HIST_STATUS_RUNNING: &str = "running";
 const MV_TASK_HIST_STATUS_SUCCESS: &str = "success";
 const MV_TASK_HIST_STATUS_FAILED: &str = "failed";
 
-/// Go `mysql.ErrLockAcquireFailAndNoWaitSet`.
-const ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET: u16 = 3572;
 
 
 /// Go `if v, ok := val.(bool); ok && v` on an executor failpoint.
@@ -368,7 +367,7 @@ fn acquire_materialized_view_log_purge_lock<S: MvSession>(
         &[SqlArg::Signed(mlog_id)],
     )
     .map_err(|error| match &error {
-        DriverError::Mysql(mysql) if mysql.code == ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET => conflict(),
+        DriverError::Mysql(mysql) if mysql.code == ErrLockAcquireFailAndNoWaitSet => conflict(),
         _ if is_table_not_exists(&error) => purge_info_missing_table(),
         _ => error,
     })?;

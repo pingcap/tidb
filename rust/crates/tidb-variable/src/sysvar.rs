@@ -46,6 +46,8 @@
 //! capture does not expose, `InternalSessionVariable`, is retained by
 //! [`SysVarDef::is_internal_session_variable`].
 
+use tidb_vardef::tidb_vars::{FULL_DAY_TIME_FORMAT, LOCAL_DAY_TIME_FORMAT};
+
 /// Go `vardef.ScopeNone`: a read-only server property.
 pub const SCOPE_NONE: u8 = 0;
 
@@ -1321,8 +1323,6 @@ pub fn check_time_system_var(
 ) -> Result<String, ValidationError> {
     // `vardef.LocalDayTimeFormat` / `vardef.FullDayTimeFormat`, chosen by
     // length as Go does; the parse error IS the SET error (1105).
-    const LOCAL_DAY_TIME_FORMAT: &str = "15:04";
-    const FULL_DAY_TIME_FORMAT: &str = "15:04 -0700";
     let layout = if value.len() <= LOCAL_DAY_TIME_FORMAT.len() {
         LOCAL_DAY_TIME_FORMAT
     } else {
@@ -1740,29 +1740,6 @@ pub fn order_by_dependency<S: AsRef<str>>(names: &[S]) -> Vec<String> {
     depended
 }
 
-
-/// Go `collate.GetCollationByName` (`pkg/util/collate/collate.go`), which
-/// `checkCollation` and `checkDefaultCollationForUTF8MB4` (`varsutil.go`)
-/// resolve through: a name outside the parser registry is
-/// `ErrUnknownCollation`, and a registered collation the new collation
-/// framework does not implement is `ErrUnsupportedCollation`. Both are 1273.
-pub fn supported_collation(
-    value: &str,
-    original: &str,
-) -> Result<tidb_charset::CollationInfo, SqlError> {
-    tidb_datatype::get_supported_collation_by_name(value).map_err(|error| match error {
-        tidb_datatype::CollationError::UnsupportedCollation(_) => SqlError::new_f(
-            tidb_mysql::errors::errcode::ErrUnknownCollation,
-            "Unsupported collation when new collation is enabled: '%-.64s'",
-            &[],
-            &[FormatArg::from(original)],
-        ),
-        tidb_datatype::CollationError::Registry(_) => SqlError::new(
-            tidb_mysql::errors::errcode::ErrUnknownCollation,
-            &[FormatArg::from(original)],
-        ),
-    })
-}
 
 /// Go workloadrepo's `tidb_workload_repository_dest` validation, which Go's
 /// workload repository registers with this package: `''` or `table`.

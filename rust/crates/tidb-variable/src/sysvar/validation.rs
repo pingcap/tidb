@@ -518,11 +518,13 @@ pub(super) fn collations(
     lookup: Lookup<'_>,
 ) -> Result<String, ValidationError> {
     let collation =
-        supported_collation(&validated, original).map_err(ValidationError::SqlError)?;
+        tidb_datatype::get_collation_by_name(&validated)
+            .map_err(|error| ValidationError::SqlError(error.to_sql_error()))?;
     Ok(collation.name)
 }
 
-/// Go's `default_collation_for_utf8mb4` validation first resolves the
+/// Go `checkDefaultCollationForUTF8MB4`: `default_collation_for_utf8mb4`
+/// validation first resolves the
 /// name through the same registry, then admits only the three default
 /// utf8mb4 collations retained for compatibility.  The latter refusal
 /// is the registered TiDB error 3721 rather than a generic variable
@@ -535,7 +537,8 @@ fn default_collation_for_utf8mb4_closure(
     lookup: Lookup<'_>,
 ) -> Result<String, ValidationError> {
     let collation =
-        supported_collation(&validated, original).map_err(ValidationError::SqlError)?;
+        tidb_datatype::get_collation_by_name(&validated)
+            .map_err(|error| ValidationError::SqlError(error.to_sql_error()))?;
     if !matches!(
         collation.name.as_str(),
         "utf8mb4_bin" | "utf8mb4_general_ci" | "utf8mb4_0900_ai_ci"

@@ -79,6 +79,8 @@ use tidb_spill_storage::SpillStorage;
 
 use tidb_executor_internal_exec::fast_bytes_map::FastBytesHasher;
 
+use crate::concurrent_entry_map::SHARD_COUNT;
+
 /// A hasher whose `u64` key is already a hash: it hashes to itself.
 #[derive(Default)]
 pub struct IdentityU64Hasher(u64);
@@ -1613,12 +1615,10 @@ struct GoConcurrentMapShards {
 }
 
 impl GoConcurrentMapShards {
-    const SHARD_COUNT: u64 = 320;
-
     fn new() -> Self {
         GoConcurrentMapShards {
             shards: Mutex::new(
-                (0..Self::SHARD_COUNT).map(|_| tidb_hack::MemAwareMap::new(0)).collect(),
+                (0..SHARD_COUNT).map(|_| tidb_hack::MemAwareMap::new(0)).collect(),
             ),
             bytes: 0,
         }
@@ -1627,7 +1627,7 @@ impl GoConcurrentMapShards {
     /// Go `concurrentMap.Insert`'s `shard.items.Set(key, value)`.
     fn insert(&mut self, hash_key: u64) {
         let shards = self.shards.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let delta = shards[(hash_key % Self::SHARD_COUNT) as usize].set(hash_key, 0);
+        let delta = shards[(hash_key % SHARD_COUNT as u64) as usize].set(hash_key, 0);
         self.bytes = self.bytes.saturating_add(delta);
     }
 }

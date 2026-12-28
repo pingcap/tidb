@@ -11,6 +11,7 @@ description = "Go pkg/ingestor/simplesst: global sort's sorted KV and stat files
 workspace = true
 
 [dependencies]
+tidb-size = { path = "../tidb-size" }
 hex = "0.4"
 serde.workspace = true
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }
@@ -27,6 +28,7 @@ tidb-logutil = { path = "../tidb-logutil" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-objstore = { path = "../tidb-objstore" }
 tidb-terror = { path = "../tidb-terror" }
+tidb-util = { path = "../tidb-util" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
@@ -41,6 +43,7 @@ tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
+tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest"] }
 tidb-spill-storage = { path = "../tidb-spill-storage", features = ["failpoints", "intest"] }

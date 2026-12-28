@@ -35,24 +35,6 @@ use tidb_kv::driver::transaction_error::WriteConflictArgs;
 use crate::driver_error::to_tidb_err;
 use crate::driver_error::ConvertedDriverError;
 
-/// Go `errno.ErrLockWaitTimeout`.
-
-#[cfg(test)]
-const ERR_LOCK_WAIT_TIMEOUT: u16 = 1205;
-/// Go `errno.ErrLockDeadlock`.
-#[cfg(test)]
-const ERR_LOCK_DEADLOCK: u16 = 1213;
-/// Go `errno.ErrLockAcquireFailAndNoWaitSet`.
-#[cfg(test)]
-const ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET: u16 = 3572;
-/// Go `errno.ErrWriteConflict`, the statement-scoped conflict a pessimistic
-/// retry resolves.
-pub const ERR_WRITE_CONFLICT: u16 = 9007;
-/// Go `errno.ErrSharedLockLost`, a transaction-fatal shared-lock upgrade loss.
-pub const ERR_SHARED_LOCK_LOST: u16 = 9015;
-/// Go `errno.ErrRegionUnavailable`, a determinate routing failure that is not
-/// one of `pkg/kv.IsTxnRetryableError`'s three retryable identities.
-pub const ERR_REGION_UNAVAILABLE: u16 = 9005;
 
 /// Go `ExecStmt.retryCount` and `handlePessimisticLockError`'s retry gate.
 /// Each statement owns its counter; each retry reads the current process
@@ -209,9 +191,13 @@ mod tests {
     use super::{
         assertion_failed_sql_error, backoff_exhausted_to_sql_error, go_error_to_sql_error,
         lock_error_action, lock_error_to_sql_error, write_conflict_sql_error, LockErrorAction,
-        ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET, ERR_LOCK_DEADLOCK, ERR_LOCK_WAIT_TIMEOUT,
-        ERR_REGION_UNAVAILABLE, ERR_SHARED_LOCK_LOST, ERR_WRITE_CONFLICT,
     };
+    use tidb_errno::errcode::ErrLockAcquireFailAndNoWaitSet;
+    use tidb_errno::errcode::ErrLockDeadlock;
+    use tidb_errno::errcode::ErrLockWaitTimeout;
+    use tidb_errno::errcode::ErrRegionUnavailable;
+    use tidb_errno::errcode::ErrSharedLockLost;
+    use tidb_errno::errcode::ErrWriteConflict;
     use tikv_client::proto::{deadlock::WaitForEntry, kvrpcpb};
     use tikv_client::DeadlockError;
 
@@ -276,7 +262,7 @@ mod tests {
         };
         assert_eq!(action(&deadlock(true)), LockErrorAction::RetryStatement);
         assert_eq!(action(&deadlock(false)), LockErrorAction::StatementError);
-        assert_eq!(lock_error_to_sql_error(&deadlock(false)).code, ERR_LOCK_DEADLOCK);
+        assert_eq!(lock_error_to_sql_error(&deadlock(false)).code, ErrLockDeadlock);
         let conflict = tidb_kv::ERR_WRITE_CONFLICT.gen_with_stack("Write conflict, x [try again later]".to_owned());
         assert_eq!(action(&conflict), LockErrorAction::RetryStatement);
         let duplicate = tidb_kv::ERR_KEY_EXISTS.gen_with_stack_by_args(&["1".into(), "t.PRIMARY".into()]);
@@ -334,7 +320,7 @@ mod tests {
     fn transaction_ending_lock_errors_keep_their_identity() {
         let lost = tidb_kv::ERR_SHARED_LOCK_LOST.fast_gen_by_args(&[101_u64.into(), "6B6579".into()]);
         let error = lock_error_to_sql_error(&lost);
-        assert_eq!(error.code, ERR_SHARED_LOCK_LOST);
+        assert_eq!(error.code, ErrSharedLockLost);
         assert_eq!(error.state, *b"HY000");
         assert_eq!(
             error.message,
@@ -349,7 +335,7 @@ mod tests {
             tikv_client::retry::BO_REGION_SCHEDULING.terminal_error,
             "region scheduling exhausted",
         );
-        assert_eq!(scheduling.code, ERR_REGION_UNAVAILABLE);
+        assert_eq!(scheduling.code, ErrRegionUnavailable);
     }
 
     #[test]
@@ -364,12 +350,12 @@ mod tests {
             ),
             (
                 tikv_client::retry::BO_REGION_MISS,
-                Some(ERR_REGION_UNAVAILABLE),
+                Some(ErrRegionUnavailable),
                 None,
             ),
             (
                 tikv_client::retry::BO_REGION_SCHEDULING,
-                Some(ERR_REGION_UNAVAILABLE),
+                Some(ErrRegionUnavailable),
                 None,
             ),
             // Go `ToTiDBErr` of the class's sentinel; client-go never names
@@ -472,7 +458,7 @@ mod tests {
     #[test]
     fn nowait_reports_3572_exactly_as_tidb_does() {
         let error = lock_error_to_sql_error(&converted(tikv_client::error::StaticError::LockAcquireFailedNoWait));
-        assert_eq!(error.code, ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET);
+        assert_eq!(error.code, ErrLockAcquireFailAndNoWaitSet);
         assert_eq!(&error.state, b"HY000");
         assert_eq!(
             error.message,
@@ -484,7 +470,7 @@ mod tests {
     #[test]
     fn a_timed_out_wait_reports_1205() {
         let error = lock_error_to_sql_error(&converted(tikv_client::error::StaticError::LockWaitTimeout));
-        assert_eq!(error.code, ERR_LOCK_WAIT_TIMEOUT);
+        assert_eq!(error.code, ErrLockWaitTimeout);
         assert_eq!(error.message, "Lock wait timeout exceeded; try restarting transaction");
     }
 
@@ -504,7 +490,7 @@ mod tests {
             },
             is_retryable: false,
         }));
-        assert_eq!(error.code, ERR_LOCK_DEADLOCK);
+        assert_eq!(error.code, ErrLockDeadlock);
         assert_eq!(&error.state, b"40001");
         // `exeerrors.ErrDeadlock`'s `GetMsg()`: the client never sees the
         // `[executor:1213]` prefix of its `Error()`.
@@ -531,7 +517,7 @@ mod tests {
             Redaction::Disabled,
         );
         let error = write_conflict_sql_error(args.clone());
-        assert_eq!(error.code, ERR_WRITE_CONFLICT);
+        assert_eq!(error.code, ErrWriteConflict);
         assert_eq!(error.message, args.message());
         assert_eq!(
             error.message,

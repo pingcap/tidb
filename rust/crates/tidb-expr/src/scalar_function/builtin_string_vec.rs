@@ -2049,7 +2049,7 @@ fn pad<const UTF8: bool>(
         .flen();
     let unit = if UTF8 { 4 } else { 1 };
     let limit = if UTF8 {
-        flen.div_euclid(unit).min(crate::wrap_cast::MAX_BLOB_WIDTH)
+        flen.div_euclid(unit).min(tidb_mysql::consts::MaxBlobWidth)
     } else {
         flen
     };

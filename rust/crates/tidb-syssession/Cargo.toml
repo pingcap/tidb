@@ -16,6 +16,7 @@ tidb-intest = { path = "../tidb-intest" }
 tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-failpoint = { path = "../tidb-failpoint" }
+tidb-mysql = { path = "../tidb-mysql" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-meta = { path = "../tidb-meta" }

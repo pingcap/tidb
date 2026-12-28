@@ -46,7 +46,7 @@ struct BaseResourceCost {
 }
 
 /// Go `units.MiB`.
-const MIB: u64 = 1024 * 1024;
+const MIB: u64 = tidb_size::MB;
 
 /// Go `workloadBaseRUCostMap`: the base data to estimate the RU capacity of
 /// one tikv cpu, from benchmarks of each workload. `TPCH_10` is no entry;

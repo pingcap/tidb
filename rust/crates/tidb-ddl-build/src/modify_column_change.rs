@@ -21,11 +21,9 @@ use tidb_datatype::{FieldTypeCode, FieldTypeFlags};
 use tidb_model::job_enums::modify_type;
 use tidb_model::{ColumnInfo, TableInfo};
 use tidb_mysql::consts::SqlMode;
+use tidb_mysql::types::TypeNull;
 use tidb_terror::MysqlError;
 
-/// Go `mysql.TypeNull`: older TiDB versions stored it to mark jobs that
-/// could need reorg.
-const MYSQL_TYPE_NULL: u8 = 6;
 
 /// Go `utf8.UTFMax`.
 const UTF_MAX: i64 = 4;
@@ -422,7 +420,7 @@ fn apply_execution_restrictions(
     // Backward compatibility: older TiDB versions stored mysql.TypeNull to
     // mark jobs that could need reorg; keep them on the conservative
     // full-reorg path.
-    if stored_type == MYSQL_TYPE_NULL {
+    if stored_type == TypeNull {
         return modify_type::REORG;
     }
 

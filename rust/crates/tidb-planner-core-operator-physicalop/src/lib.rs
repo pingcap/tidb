@@ -3748,7 +3748,7 @@ pub struct FkTriggerNode {
 }
 
 /// Go `physicalop.PushedDownLimit`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PushedDownLimit {
     /// Go `Offset`.
     pub offset: u64,

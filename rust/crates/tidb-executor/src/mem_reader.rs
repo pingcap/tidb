@@ -1106,7 +1106,7 @@ impl MemIndexReader {
         let mut row = Vec::with_capacity(self.output_offset.len());
         for (position, offset) in self.output_offset.iter().copied().enumerate() {
             if self.phys_tbl_id_idx == Some(position) {
-                row.push(Datum::Int(decode_table_id(key)?));
+                row.push(Datum::Int(tidb_tablecodec::table_key::decode_table_id(key)));
                 continue;
             }
             let offset = if offset > phys_tbl_id_column_idx {
@@ -1524,17 +1524,6 @@ fn sort_rows(
         Some(error) => Err(error),
         None => Ok(()),
     }
-}
-
-/// Go `tablecodec.DecodeKeyHead(key)`, of which only the table id is used
-/// (:213).
-fn decode_table_id(key: &[u8]) -> Result<i64, MemReaderError> {
-    let encoded = key
-        .get(1..9)
-        .ok_or_else(|| MemReaderError::Decode("key is too short to carry a table id".to_owned()))?;
-    let (_, table_id) = tidb_codec::decode_int(encoded)
-        .map_err(|error| MemReaderError::Decode(format!("{error:?}")))?;
-    Ok(table_id)
 }
 
 /// Bridges [`tidb_kv::Handle`] (what tablecodec decodes) to this crate's

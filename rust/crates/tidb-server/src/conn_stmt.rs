@@ -19,13 +19,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_ast::Stmt;
+use tidb_mysql::consts::{ClientMultiStatements, CursorTypeReadOnly};
 use tidb_param::PreparedValue;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_session::domain::resultset_source::{ResultSetSource, TryDetach};
 use tidb_terror::MysqlError;
 use tidb_variable::wire_status::{SERVER_STATUS_CURSOR_EXISTS, SERVER_STATUS_LAST_ROW_SEND};
 
-use crate::conn::{decode_client_sql, malformed_packet, ClientConn, MysqlConnectionError, CLIENT_MULTI_STATEMENTS};
+use crate::conn::{decode_client_sql, malformed_packet, ClientConn, MysqlConnectionError};
 use crate::conn_stmt_retry::StmtRetrySafety;
 use crate::connection_writers::{plain_mysql_error, prepared_parameter_column};
 use crate::cursor_state::{CursorResultSet, CursorState, LazyCursorState};
@@ -33,7 +34,7 @@ use crate::driver::{QuerySession, QuerySessionFactory};
 use crate::prepared_statement::{
     decode_prepared_statement_close, decode_prepared_statement_fetch, decode_prepared_statement_send_long_data,
     encode_prepared_statement_prepare_response, split_prepared_statement_execute, PreparedParameterType,
-    PreparedParameterTypes, PreparedStatementError, CURSOR_TYPE_READ_ONLY,
+    PreparedParameterTypes, PreparedStatementError, 
 };
 use crate::resultset_writer::{write_column_info, write_result_set, ResultSetWriteError};
 use crate::sql_node::{GeneralExecuteOutcome, PreparedGeneral};
@@ -162,7 +163,7 @@ impl<F: QuerySessionFactory> ClientConn<'_, F> {
             }
         };
         drop(input_charset);
-        let use_cursor = execute.cursor_flags & CURSOR_TYPE_READ_ONLY != 0;
+        let use_cursor = execute.cursor_flags & CursorTypeReadOnly != 0;
         self.sql_type = sql_type;
         let expired_task_id = self.ctx().stmt_ctx_task_id();
         let result = self.execute_plan_cache_stmt(statement_id, &general, &execute.values, use_cursor);
@@ -384,8 +385,8 @@ impl<F: QuerySessionFactory> ClientConn<'_, F> {
     /// off (1), answered with an EOF packet.
     pub(crate) fn handle_set_option(&mut self, data: &[u8]) -> Result<(), MysqlConnectionError> {
         match data.first_chunk().map(|option| u16::from_le_bytes(*option)) {
-            Some(0) => self.capability |= CLIENT_MULTI_STATEMENTS,
-            Some(1) => self.capability &= !CLIENT_MULTI_STATEMENTS,
+            Some(0) => self.capability |= ClientMultiStatements,
+            Some(1) => self.capability &= !ClientMultiStatements,
             _ => return Err(malformed_packet().into()),
         }
         let capability = self.capability;

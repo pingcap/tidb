@@ -593,7 +593,7 @@ fn negotiate_common_type(
     {
         // TiFlash and MySQL cast to an integer only as Int64.
         common.set_code(FieldTypeCode::LongLong);
-        common.set_flen(tidb_mysql::consts::MaxIntWidth as i64);
+        common.set_flen(tidb_mysql::consts::MaxIntWidth);
     }
     let (left_convert, right_convert) =
         (need_convert(left, &common), need_convert(right, &common));

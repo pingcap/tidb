@@ -1,0 +1,27 @@
+# Constants defined more than once where Go defines them once (scripts/go-const-audit.py).
+copied	BIAS	crates/tidb-expr/src/math_fn/go_exp_log.rs crates/tidb-expr/src/math_fn/go_trig.rs
+copied	BLOCK_SIZE	crates/tidb-intset/src/sparse.rs crates/tidb-stringutil/src/lib.rs
+copied	CANCELLED	crates/tidb-metrics/src/owner.rs crates/tidb-ttl/src/cache/ttlstatus.rs
+copied	CHARSET_BIN	crates/tidb-expr/src/collation_derive.rs crates/tidb-model/src/column.rs
+copied	CLOCKS_PER_SEC	crates/tidb-sysutil/src/host/darwin.rs crates/tidb-sysutil/src/host/parse.rs
+copied	COLLATION_BIN	crates/tidb-expr/src/collation_derive.rs crates/tidb-model/src/column.rs
+copied	COMPRESS_SUFFIX	crates/tidb-log/src/lumberjack.rs crates/tidb-sysutil/src/search_log.rs
+copied	DEF_NUM_HISTORY_JOBS	crates/tidb-br/src/backup/client.rs crates/tidb-ddl/src/ddl_history.rs
+copied	MASK	crates/tidb-expr/src/math_fn/go_exp_log.rs crates/tidb-expr/src/math_fn/go_trig.rs
+copied	MAX_BATCH_SIZE	crates/tidb-br/src/metautil/writer.rs crates/tidb-infoschema/src/masking_policy.rs
+copied	MAX_IDLE_WORKERS	crates/tidb-prefetch/src/lib.rs crates/tidb-timer-runtime/src/callback_workers.rs
+copied	MAX_TIMES	crates/tidb-executor/src/check_table_mv_index.rs crates/tidb-executor/src/fast_check_table.rs
+copied	NANOS_PER_MILLI	crates/tidb-infoschema-isvalidator/src/lib.rs crates/tidb-planner/src/memtable_predicate_extractor.rs
+copied	NANOS_PER_SECOND	crates/tidb-expr/src/scalar_function/builtin_time_vec/duration_constructors.rs crates/tidb-gcworker/src/gc_worker.rs
+copied	NONE	crates/tidb-ast/src/ddl.rs crates/tidb-exprctx/src/context.rs crates/tidb-model/src/job_enums.rs crates/tidb-model/src/reorg.rs crates/tidb-parser/src/prec.rs
+copied	RUNNING	crates/tidb-ttl/src/cache/task.rs crates/tidb-ttl/src/cache/ttlstatus.rs
+copied	SECONDS_PER_DAY	crates/tidb-go-zoneinfo/src/lib.rs crates/tidb-privilege/src/password_lock.rs
+copied	SHARD_COUNT	crates/tidb-resourcemanager-poolmanager/src/lib.rs crates/tidb-resourcemanager-util/src/lib.rs
+copied	SHIFT	crates/tidb-expr/src/math_fn/go_exp_log.rs crates/tidb-expr/src/math_fn/go_trig.rs
+copied	SOURCE_ALIGN	crates/tidb-executor-aggfuncs/src/func_json_objectagg.rs crates/tidb-executor/src/driver/multi_dml.rs crates/tidb-goruntime/src/go_string.rs crates/tidb-hack/src/map.rs crates/tidb-kv/src/handle.rs crates/tidb-set/src/lib.rs
+copied	SOURCE_SIZE	crates/tidb-executor-aggfuncs/src/func_json_objectagg.rs crates/tidb-goruntime/src/go_string.rs crates/tidb-hack/src/map.rs crates/tidb-kv/src/handle.rs
+copied	STACK	crates/tidb-goruntime/src/goroutine/join_progress.rs crates/tidb-server/src/sql_node/terminal_progress.rs
+copied	TYPE	crates/tidb-metrics/src/server.rs crates/tidb-server/src/extractor_handler.rs
+copied	UNSPECIFIED_NAME	crates/tidb-kv/src/mpp.rs crates/tidb-vardef/src/modes.rs
+copied	WAITING	crates/tidb-ttl/src/cache/task.rs crates/tidb-ttl/src/cache/ttlstatus.rs
+mysql	ERR_AUTOINC_READ_FAILED	crates/tidb-autoid-service/src/lib.rs

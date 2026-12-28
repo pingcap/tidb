@@ -2068,7 +2068,7 @@ pub(crate) fn tiflash_system_table_rows(
     client: Option<&dyn tidb_kv::tiflash_client::TiFlashClient>,
     catalog: &SessionExtendedInfoSchema,
 ) -> Result<Vec<Vec<Datum>>, crate::DriverError> {
-    const MAX_COUNT: usize = 1024;
+    use crate::mem_table::MAX_COUNT;
     if extractor.skip_request {
         return Ok(Vec::new());
     }

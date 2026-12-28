@@ -24,10 +24,9 @@
 
 use std::{fmt, io::Cursor};
 
+use tidb_mysql::consts::AuthSwitchRequest;
 use tidb_protocol::{PacketError, PacketReader, PacketWriter};
 
-/// MySQL's AuthSwitchRequest packet header.
-pub const AUTH_SWITCH_REQUEST: u8 = 0xfe;
 /// AuthMoreData packets begin with this marker before plugin-owned bytes.
 pub const AUTH_MORE_DATA_PREFIX: u8 = 0x01;
 
@@ -64,7 +63,7 @@ impl AuthSwitchRequest {
     pub fn encode_payload(&self) -> Vec<u8> {
         let mut payload =
             Vec::with_capacity(1 + self.client_plugin.len() + 1 + self.auth_data.len() + 1);
-        payload.push(AUTH_SWITCH_REQUEST);
+        payload.push(AuthSwitchRequest);
         payload.extend_from_slice(self.client_plugin.as_bytes());
         payload.push(0);
         payload.extend_from_slice(&self.auth_data);
@@ -83,9 +82,9 @@ impl AuthSwitchRequest {
     /// the bytes appended by Go's request builder.  The returned challenge is
     /// still opaque and must be passed to the selected auth implementation.
     pub fn parse_payload(payload: &[u8]) -> Result<Self, AuthExchangeError> {
-        if payload.first().copied() != Some(AUTH_SWITCH_REQUEST) {
+        if payload.first().copied() != Some(AuthSwitchRequest) {
             return Err(AuthExchangeError::UnexpectedHeader {
-                expected: AUTH_SWITCH_REQUEST,
+                expected: AuthSwitchRequest,
                 received: payload.first().copied(),
             });
         }

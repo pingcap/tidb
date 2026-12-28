@@ -436,7 +436,7 @@ fn build_column_ranges_for(expr_text: &str, col_pos: usize, length: i64) -> Resu
 /// Go `TestColumnRange` (`ranger_test.go:512`), the full case table.
 #[test]
 fn column_ranges_match_gos_case_table() {
-    const UNSPECIFIED: i64 = super::checker::UNSPECIFIED_LENGTH;
+    const UNSPECIFIED: i64 = tidb_datatype::UNSPECIFIED_LENGTH;
     let cases: &[(usize, &str, &str, i64)] = &[
         (
             0,
@@ -813,7 +813,7 @@ fn build_index_ranges_for(expr_text: &str, index_pos: usize) -> Result<String, S
         .map(|cond| push_down_not(&cond, &builder))
         .collect();
     let index_cols = table.index_columns(index_pos);
-    let lengths = vec![super::checker::UNSPECIFIED_LENGTH; index_cols.len()];
+    let lengths = vec![tidb_datatype::UNSPECIFIED_LENGTH; index_cols.len()];
     let result =
         super::detacher::detach_cond_and_build_range_for_index(&conds, &index_cols, &lengths, 0)
             .map_err(|error| format!("detach: {error:?}"))?;
@@ -952,7 +952,7 @@ fn year_index_ranges_match_go() {
                 .map(|cond| push_down_not(&cond, &builder))
                 .collect();
             let cols = [table.a.clone()];
-            let lengths = [super::checker::UNSPECIFIED_LENGTH];
+            let lengths = [tidb_datatype::UNSPECIFIED_LENGTH];
             let result =
                 super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0)
                     .map_err(|error| format!("detach: {error:?}"))?;
@@ -1221,7 +1221,7 @@ impl IndexRangeTable {
 
     /// The `(columns, prefix lengths)` of the index at `indexPos`.
     fn index(&self, index_pos: usize) -> (Vec<Column>, Vec<i64>) {
-        let unspec = super::checker::UNSPECIFIED_LENGTH;
+        let unspec = tidb_datatype::UNSPECIFIED_LENGTH;
         let col = |offset: usize| self.columns[offset].clone();
         match index_pos {
             // idx_ab(a(50), b): a's declared length EQUALS its flen, which
@@ -1632,7 +1632,7 @@ fn bin_collation_simple_detach_matches_go() {
         rewrite_expr_resolved(&select.where_clause.expect("where"), &table).expect("rewrites");
     let conds = split_cnf_items(&rewritten);
     let cols = vec![table.columns[5].clone()];
-    let lengths = vec![super::checker::UNSPECIFIED_LENGTH];
+    let lengths = vec![tidb_datatype::UNSPECIFIED_LENGTH];
     let (ranges, access_conds, remained_conds) =
         super::detacher::detach_simple_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, &crate::points::evaluate_static, super::detacher::RangerOptions::default())
             .expect("detaches");
@@ -1743,7 +1743,7 @@ fn issue_40997_dnf_ranges_match_go() {
         .map(planner_rewriter_stage)
         .map(|cond| push_down_not(&cond, &builder))
         .collect();
-    let lengths = vec![super::checker::UNSPECIFIED_LENGTH; 3];
+    let lengths = vec![tidb_datatype::UNSPECIFIED_LENGTH; 3];
     let result =
         super::detacher::detach_cond_and_build_range_for_index(&conds, &table.columns, &lengths, 0)
             .expect("detaches");
@@ -1894,7 +1894,7 @@ fn min_access_conds_for_dnf_match_go() {
                 .map_err(|error| format!("rewrite: {error:?}"))?;
             let conds = split_cnf_items(&rewritten);
             let cols = table.index(*index_pos);
-            let lengths = vec![super::checker::UNSPECIFIED_LENGTH; cols.len()];
+            let lengths = vec![tidb_datatype::UNSPECIFIED_LENGTH; cols.len()];
             let result =
                 super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0)
                     .map_err(|error| format!("detach: {error:?}"))?;
@@ -2109,7 +2109,7 @@ fn range_fallback_ladder_matches_go() {
         .iter()
         .map(|o| table.columns[*o].clone())
         .collect();
-    let lengths = vec![super::checker::UNSPECIFIED_LENGTH; 3];
+    let lengths = vec![tidb_datatype::UNSPECIFIED_LENGTH; 3];
 
     let detach = |quota: i64| {
         super::detacher::detach_cond_and_build_range_for_index(&conds, &cols, &lengths, quota)
@@ -2403,7 +2403,7 @@ fn build_range_fallbacks_match_go() {
     assert_eq!(filters.len(), 0);
     let tp = string_table.a.ret_type.clone().expect("typed");
     let result =
-        super::ranger::build_column_range(&conds, &tp, super::checker::UNSPECIFIED_LENGTH, 0)
+        super::ranger::build_column_range(&conds, &tp, tidb_datatype::UNSPECIFIED_LENGTH, 0)
             .expect("builds");
     assert_eq!(
         ranges_to_go_string(&result.ranges),
@@ -2411,7 +2411,7 @@ fn build_range_fallbacks_match_go() {
     );
     let quota = super::types::ranges_mem_usage(&result.ranges) - 1;
     let fallback =
-        super::ranger::build_column_range(&conds, &tp, super::checker::UNSPECIFIED_LENGTH, quota)
+        super::ranger::build_column_range(&conds, &tp, tidb_datatype::UNSPECIFIED_LENGTH, quota)
             .expect("builds");
     assert_eq!(ranges_to_go_string(&fallback.ranges), "[[NULL,+inf]]");
     assert_eq!(stringify_conds(&fallback.access_conds, &string_name), "[]");
@@ -2809,7 +2809,7 @@ fn taobench_edge_dnf_index_ranges_match_go() {
             .map(|cond| push_down_not(&cond, &builder))
             .collect();
         let index_cols = EdgesTable::columns();
-        let lengths = vec![super::checker::UNSPECIFIED_LENGTH; index_cols.len()];
+        let lengths = vec![tidb_datatype::UNSPECIFIED_LENGTH; index_cols.len()];
         let result = super::detacher::detach_cond_and_build_range_for_index(
             &conds,
             &index_cols,

@@ -16,9 +16,8 @@ use std::io::{self, IoSlice, Read, Write};
 
 use crate::compression::{CompressedReader, CompressedWriter, CompressionAlgorithm};
 use crate::error::PacketError;
+use tidb_mysql::consts::MaxPayloadLen;
 
-/// Maximum payload represented by one MySQL packet frame.
-pub const MAX_PAYLOAD_LEN: usize = (1 << 24) - 1;
 
 /// TiDB's production default for `max_allowed_packet`.
 pub const DEFAULT_MAX_ALLOWED_PACKET: usize = 64 << 20;
@@ -35,7 +34,7 @@ pub struct PacketHeader {
 impl PacketHeader {
     /// Constructs a header after checking the three-byte length limit.
     pub fn new(payload_len: usize, sequence: u8) -> Result<Self, PacketError> {
-        if payload_len > MAX_PAYLOAD_LEN {
+        if payload_len > MaxPayloadLen {
             return Err(PacketError::PayloadLengthOverflow {
                 length: payload_len,
             });
@@ -48,7 +47,7 @@ impl PacketHeader {
 
     /// Encodes the header in MySQL's little-endian three-byte length format.
     pub fn encode(self) -> [u8; 4] {
-        debug_assert!(self.payload_len <= MAX_PAYLOAD_LEN);
+        debug_assert!(self.payload_len <= MaxPayloadLen);
         [
             self.payload_len as u8,
             (self.payload_len >> 8) as u8,
@@ -118,14 +117,14 @@ impl<W: Write> PacketWriter<W> {
 
     /// Writes one logical payload and its terminating frame.
     ///
-    /// Payloads at least `MAX_PAYLOAD_LEN` bytes long are split into full
+    /// Payloads at least `MaxPayloadLen` bytes long are split into full
     /// frames.  As required by the MySQL protocol (and TiDB's Go
     /// `PacketIO.WritePacket`), an exact multiple receives a final zero-length
     /// frame so the reader can distinguish it from a continuation.
     pub fn write_packet(&mut self, payload: &[u8]) -> Result<(), PacketError> {
         let mut remaining = payload;
         loop {
-            let frame_len = remaining.len().min(MAX_PAYLOAD_LEN);
+            let frame_len = remaining.len().min(MaxPayloadLen);
             let header = PacketHeader::new(frame_len, self.sequence)?.encode();
             write_uncompressed_frame(&mut self.inner, &header, &remaining[..frame_len])?;
             self.sequence = self.sequence.wrapping_add(1);
@@ -133,7 +132,7 @@ impl<W: Write> PacketWriter<W> {
 
             // A full frame always needs one more read to determine whether the
             // logical packet continues, including when no bytes remain.
-            if frame_len < MAX_PAYLOAD_LEN {
+            if frame_len < MaxPayloadLen {
                 return Ok(());
             }
         }
@@ -226,7 +225,7 @@ impl<R: Read> PacketReader<R> {
             }
             accumulated_len = next_len;
 
-            if header.payload_len < MAX_PAYLOAD_LEN {
+            if header.payload_len < MaxPayloadLen {
                 return Ok(payload);
             }
         }
@@ -353,7 +352,7 @@ impl<R: Read> PacketIoReader<R> {
                 payload.truncate(old_len);
                 return Err(error);
             }
-            if header.payload_len < MAX_PAYLOAD_LEN {
+            if header.payload_len < MaxPayloadLen {
                 return Ok(payload);
             }
         }
@@ -518,17 +517,17 @@ impl<W: Write> PacketIoWriter<W> {
         if !matches!(self.output, PacketOutput::Uncompressed(_)) {
             return self.write_logical_payload(payload);
         }
-        let headers = (payload.len() / MAX_PAYLOAD_LEN + 1).saturating_mul(4);
+        let headers = (payload.len() / MaxPayloadLen + 1).saturating_mul(4);
         self.framed.reserve(payload.len().saturating_add(headers));
         let mut remaining = payload;
         loop {
-            let frame_len = remaining.len().min(MAX_PAYLOAD_LEN);
+            let frame_len = remaining.len().min(MaxPayloadLen);
             self.framed
                 .extend_from_slice(&PacketHeader::new(frame_len, self.sequence)?.encode());
             self.framed.extend_from_slice(&remaining[..frame_len]);
             self.sequence = self.sequence.wrapping_add(1);
             remaining = &remaining[frame_len..];
-            if frame_len < MAX_PAYLOAD_LEN {
+            if frame_len < MaxPayloadLen {
                 return Ok(());
             }
         }
@@ -593,12 +592,12 @@ impl<W: Write> PacketIoWriter<W> {
         self.flush_pending_frames()?;
         let mut remaining = payload;
         loop {
-            let frame_len = remaining.len().min(MAX_PAYLOAD_LEN);
+            let frame_len = remaining.len().min(MaxPayloadLen);
             let header = PacketHeader::new(frame_len, self.sequence)?.encode();
             self.output.write_frame(&header, &remaining[..frame_len])?;
             self.sequence = self.sequence.wrapping_add(1);
             remaining = &remaining[frame_len..];
-            if frame_len < MAX_PAYLOAD_LEN {
+            if frame_len < MaxPayloadLen {
                 return Ok(());
             }
         }

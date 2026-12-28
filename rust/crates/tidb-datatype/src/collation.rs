@@ -19,7 +19,6 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::fmt;
 
 use tidb_goruntime::go_chars;
 use tidb_stringutil::{
@@ -35,39 +34,12 @@ use crate::charset::{
 pub use tidb_charset::charset::{
     exact_new_collation, is_bin_collation, new_collation_enabled, set_new_collation_enabled_for_test,
 };
-use crate::{CharsetError, Collation, CollationInfo, Encoding};
+use tidb_terror::TerrorError;
+
+use crate::{Collation, CollationInfo, Encoding};
 
 /// Source `DefaultLen`, used when a string datum has no known length.
 pub const DEFAULT_LEN: usize = 0;
-
-/// Errors owned by the collation package.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CollationError {
-    /// Parser charset-registry lookup failure.
-    Registry(CharsetError),
-    /// The registry knows the name but new-collation mode has no implementation.
-    UnsupportedCollation(String),
-}
-
-impl fmt::Display for CollationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Registry(error) => error.fmt(formatter),
-            Self::UnsupportedCollation(name) => write!(
-                formatter,
-                "[ddl:1273]Unsupported collation when new collation is enabled: '{name}'"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for CollationError {}
-
-impl From<CharsetError> for CollationError {
-    fn from(error: CharsetError) -> Self {
-        Self::Registry(error)
-    }
-}
 
 /// Runtime collator resolution. `DerivedBinary` is the legacy mode authority
 /// used for every collation name when new collations are disabled.
@@ -275,20 +247,24 @@ pub fn collation_name_to_id(name: &str) -> i32 {
     tidb_charset::charset::get_collation_id_by_name(name).unwrap_or(46)
 }
 
-/// Checks both registry existence and new-collation implementation support.
-pub fn get_supported_collation_by_name(name: &str) -> Result<CollationInfo, CollationError> {
-    let row = charset_collation_by_name(name)?;
+/// Go `collate.GetCollationByName`: a name outside the parser registry is
+/// `ErrUnknownCollation`, and with the new collation framework enabled one
+/// without its own implementation is `ErrUnsupportedCollation`; both are 1273.
+pub fn get_collation_by_name(name: &str) -> Result<CollationInfo, TerrorError> {
+    let Ok(row) = charset_collation_by_name(name) else {
+        return Err(tidb_charset::charset_errors::ERR_UNKNOWN_COLLATION
+            .gen_with_stack_by_args(&[name.into()]));
+    };
     if new_collation_enabled() && implemented_collation(row.id).is_none() {
-        return Err(CollationError::UnsupportedCollation(
-            name.chars().take(64).collect(),
-        ));
+        return Err(crate::collate_errors::ERR_UNSUPPORTED_COLLATION
+            .gen_with_stack_by_args(&[name.into()]));
     }
     Ok(row)
 }
 
 /// Substitutes the default for a missing or currently unsupported collation.
 pub fn substitute_missing_collation_to_default(name: &str) -> String {
-    get_supported_collation_by_name(name)
+    get_collation_by_name(name)
         .map(|_| name.to_owned())
         .unwrap_or_else(|_| Collation::DEFAULT.name().to_owned())
 }

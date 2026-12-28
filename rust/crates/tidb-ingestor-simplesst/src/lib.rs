@@ -126,6 +126,12 @@ impl From<tidb_lightning_membuf::ErrCannotAcquireMemory> for Error {
     }
 }
 
+impl From<tidb_gocontext::CtxError> for Error {
+    fn from(e: tidb_gocontext::CtxError) -> Self {
+        Self::Storage(e.into())
+    }
+}
+
 /// The package's result.
 pub type Result<T> = std::result::Result<T, Error>;
 

@@ -234,7 +234,7 @@ fn is_full_backup(cmd_name: &str) -> bool {
 }
 
 /// Go `kvutil.BuildRequestSource(true, kv.InternalTxnBR, kvutil.ExplicitTypeBR)`.
-const BR_REQUEST_SOURCE: &str = "internal_br_br";
+pub(crate) const BR_REQUEST_SOURCE: &str = "internal_br_br";
 
 /// Go `getProgressCountOfRanges`: the regions of the ranges, or the ranges
 /// themselves past a thousand of them.

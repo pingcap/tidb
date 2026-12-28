@@ -14,7 +14,7 @@
 
 use super::*;
 use tidb_datatype::Datum;
-use crate::wrap_cast::MAX_BLOB_WIDTH;
+use tidb_mysql::consts::{MaxBlobWidth, MaxLongBlobWidth};
 use crate::constant::Constant;
 
 // `adjustRetFtForCastString` sizes an unspecified CHAR target from the
@@ -642,12 +642,12 @@ mod concat_flen_tests {
         let unsized_arg = arg(FieldTypeCode::Varchar, UNSPECIFIED, UNSPECIFIED);
         assert_eq!(
             flen_of("concat", std::slice::from_ref(&unsized_arg)),
-            MAX_BLOB_WIDTH - 1
+            MaxBlobWidth - 1
         );
         // A second argument pushes the sum back over the clamp.
         assert_eq!(
             flen_of("concat", &[unsized_arg, varchar(16)]),
-            MAX_BLOB_WIDTH
+            MaxBlobWidth
         );
     }
 }
@@ -794,11 +794,11 @@ mod go_string_flen_tests {
             "lower",
             &[typed(
                 FieldTypeCode::LongBlob,
-                MAX_LONG_BLOB_WIDTH,
+                MaxLongBlobWidth,
                 UNSPECIFIED,
             )],
             FieldTypeCode::LongBlob,
-            MAX_LONG_BLOB_WIDTH,
+            MaxLongBlobWidth,
         );
         // And a `varchar(0)` argument keeps a ZERO-width result, which is the
         // third refusal (3761).
@@ -824,8 +824,8 @@ mod go_string_flen_tests {
         };
         assert_eq!(at(65535), FieldTypeCode::VarString);
         assert_eq!(at(65536), FieldTypeCode::MediumBlob);
-        assert_eq!(at(MAX_BLOB_WIDTH - 1), FieldTypeCode::MediumBlob);
-        assert_eq!(at(MAX_BLOB_WIDTH), FieldTypeCode::LongBlob);
+        assert_eq!(at(MaxBlobWidth - 1), FieldTypeCode::MediumBlob);
+        assert_eq!(at(MaxBlobWidth), FieldTypeCode::LongBlob);
     }
 
     /// `TRIM(remstr FROM str)` is the one form in the family whose
@@ -847,25 +847,25 @@ mod go_string_flen_tests {
             "space",
             &[c_int_d()],
             FieldTypeCode::LongBlob,
-            MAX_BLOB_WIDTH,
+            MaxBlobWidth,
         );
         assert_go(
             "repeat",
             &[c_char(), c_int_d()],
             FieldTypeCode::LongBlob,
-            MAX_BLOB_WIDTH,
+            MaxBlobWidth,
         );
         assert_go(
             "insert_func",
             &[c_char(), c_int_d(), c_int_d(), c_char()],
             FieldTypeCode::LongBlob,
-            MAX_BLOB_WIDTH,
+            MaxBlobWidth,
         );
         assert_go(
             "format",
             &[c_double_d(), c_double_d()],
             FieldTypeCode::LongBlob,
-            MAX_BLOB_WIDTH,
+            MaxBlobWidth,
         );
         for name in ["bin", "oct"] {
             assert_go(name, &[c_int_d()], FieldTypeCode::VarString, 64);
@@ -937,7 +937,7 @@ mod go_string_flen_tests {
                 name,
                 &[c_char(), c_int_d(), c_char()],
                 FieldTypeCode::LongBlob,
-                MAX_BLOB_WIDTH,
+                MaxBlobWidth,
             );
         }
     }

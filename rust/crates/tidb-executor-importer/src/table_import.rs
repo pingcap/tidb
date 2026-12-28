@@ -118,9 +118,9 @@ impl Drop for EngineCleanup<'_> {
 }
 
 /// Go `config.SplitRegionSize`.
-pub const SPLIT_REGION_SIZE: i64 = 96 << 20;
+pub const SPLIT_REGION_SIZE: i64 = tidb_ingestor_ingestctrl::region_job::SPLIT_REGION_SIZE as i64;
 /// Go `config.SplitRegionKeys`.
-pub const SPLIT_REGION_KEYS: i64 = 960_000;
+pub const SPLIT_REGION_KEYS: i64 = tidb_ingestor_ingestctrl::region_job::SPLIT_REGION_KEYS;
 /// Go `DefaultDiskQuota`.
 pub const DEFAULT_DISK_QUOTA: i64 = 50 << 30;
 

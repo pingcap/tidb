@@ -33,8 +33,8 @@ use tidb_metrics::telemetry::TELEMETRY_ACCOUNT_LOCK_CNT;
 // Go `pkg/metrics` label values.
 const LBL_PESSIMISTIC: &str = "pessimistic";
 const LBL_OPTIMISTIC: &str = "optimistic";
-const LBL_OK: &str = "ok";
-const LBL_ERROR: &str = "error";
+const LBL_OK: &str = tidb_metrics::server::labels::OK;
+const LBL_ERROR: &str = tidb_metrics::server::labels::ERROR;
 const LBL_COMMIT: &str = "commit";
 const LBL_ABORT: &str = "abort";
 const LBL_INTERNAL: &str = "internal";

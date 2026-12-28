@@ -20,6 +20,7 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use tidb_domain_core::domain::Domain;
+use tidb_errno::errcode::{ErrLockDeadlock, ErrLockWaitTimeout};
 use tidb_sessionctx::advisory_lock_state::{
     AdvisoryLockError, AdvisoryLockLease, AdvisoryLockService,
 };
@@ -27,10 +28,6 @@ use tidb_sessionctx::advisory_lock_state::{
 use super::DomainSessions as _;
 use crate::Session;
 
-/// Go `mysql.ErrLockWaitTimeout`.
-const ERR_LOCK_WAIT_TIMEOUT: u16 = 1205;
-/// Go `mysql.ErrLockDeadlock`.
-const ERR_LOCK_DEADLOCK: u16 = 1213;
 
 /// Go `session.GetAdvisoryLock` / `IsUsedAdvisoryLock` over the domain's
 /// internal sessions (`getInternalSession`).
@@ -117,8 +114,8 @@ impl AdvisoryLockService for SessionAdvisoryLockService {
             // caller reads a lock wait timeout or a deadlock.
             lock.close();
             return Err(match error.code {
-                ERR_LOCK_WAIT_TIMEOUT => AdvisoryLockError::Timeout,
-                ERR_LOCK_DEADLOCK => AdvisoryLockError::Deadlock,
+                code if code == ErrLockWaitTimeout => AdvisoryLockError::Timeout,
+                code if code == ErrLockDeadlock => AdvisoryLockError::Deadlock,
                 _ => AdvisoryLockError::Internal(error.message),
             });
         }

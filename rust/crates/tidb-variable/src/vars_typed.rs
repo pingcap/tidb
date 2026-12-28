@@ -444,7 +444,7 @@ pub(crate) fn registry_txn_mode() -> tidb_vardef::txn_mode::SessionTxnMode {
 /// Go `s.TxnMode = strings.ToUpper(val)`, which every reader compares with
 /// `ast.Pessimistic`: anything else, the empty value included, is optimistic.
 fn parse_txn_mode(value: &str) -> tidb_vardef::txn_mode::SessionTxnMode {
-    if value.eq_ignore_ascii_case(tidb_vardef::txn_mode::PESSIMISTIC_TXN_MODE) {
+    if value.eq_ignore_ascii_case(tidb_vardef::sysvar::PESSIMISTIC_TXN_MODE) {
         tidb_vardef::txn_mode::SessionTxnMode::Pessimistic
     } else {
         tidb_vardef::txn_mode::SessionTxnMode::Optimistic

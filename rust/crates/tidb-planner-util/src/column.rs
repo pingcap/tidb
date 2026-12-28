@@ -15,11 +15,10 @@
 //! Go `pkg/planner/util/column.go`: index columns resolved to expression
 //! columns.
 
+use tidb_datatype::UNSPECIFIED_LENGTH;
 use tidb_expr::column::Column;
 use tidb_model::{ColumnInfo, GoShared, IndexColumn, IndexInfo};
 
-/// Go `types.UnspecifiedLength`.
-const UNSPECIFIED_LENGTH: i64 = tidb_datatype::UNSPECIFIED_LENGTH;
 
 /// Go `indexCol2Col`: the column of `cols` whose `colInfos` entry names the
 /// index column, a copy flagged `IsPrefix` when the index holds only a

@@ -93,7 +93,7 @@ fn row_checksum_field_type() -> FieldType {
     FieldType::new(tidb_datatype::FieldTypeCode::String)
         .with_charset_name(tidb_mysql::charset::DefaultCharset)
         .with_collation_name(tidb_mysql::charset::DefaultCollationName)
-        .with_flen(tidb_mysql::consts::MaxBlobWidth as i64)
+        .with_flen(tidb_mysql::consts::MaxBlobWidth)
         .with_decimal(0)
 }
 

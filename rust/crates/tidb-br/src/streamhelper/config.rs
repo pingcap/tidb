@@ -16,7 +16,7 @@
 //! Go `streamhelper/config`: the advancer's intervals. TiDB uses
 //! `TiDBConfig`, whose lag limit is `tidb_advancer_check_point_lag_limit`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// Go `DefaultTryAdvanceThreshold`.
@@ -29,10 +29,6 @@ pub const DEFAULT_BACKOFF_TIME: Duration = Duration::from_secs(5);
 pub const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(12);
 /// Go `DefaultMaxConcurrencyAdvance`.
 pub const DEFAULT_MAX_CONCURRENCY_ADVANCE: usize = 8;
-
-/// Go `vardef.AdvancerCheckPointLagLimit`, in nanoseconds: set by
-/// `tidb_advancer_check_point_lag_limit`.
-pub static ADVANCER_CHECK_POINT_LAG_LIMIT: AtomicU64 = AtomicU64::new(48 * 3600 * 1_000_000_000);
 
 /// Go `config.Config`.
 pub trait Config: Send + Sync {
@@ -123,6 +119,23 @@ impl Config for TiDBConfig {
         self.command.get_resolve_lock_interval()
     }
     fn get_check_point_lag_limit(&self) -> Duration {
-        Duration::from_nanos(ADVANCER_CHECK_POINT_LAG_LIMIT.load(Ordering::Relaxed))
+        // The variable is at least a second.
+        Duration::from_nanos(tidb_vardef::ADVANCER_CHECK_POINT_LAG_LIMIT.load(Ordering::SeqCst).unsigned_abs())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go `TiDBConfig.GetCheckPointLagLimit`: the advancer of a server follows
+    /// `tidb_advancer_check_point_lag_limit`, whose `SetGlobal` stores the
+    /// `vardef` value.
+    #[test]
+    fn the_lag_limit_is_the_system_variables() {
+        let config = TiDBConfig { command: CommandConfig::default() };
+        assert_eq!(config.get_check_point_lag_limit(), DEFAULT_CHECK_POINT_LAG_LIMIT);
+        tidb_vardef::ADVANCER_CHECK_POINT_LAG_LIMIT.store(3_600_000_000_000, Ordering::SeqCst);
+        assert_eq!(config.get_check_point_lag_limit(), Duration::from_secs(3600));
     }
 }

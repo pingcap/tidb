@@ -22,6 +22,12 @@ use std::any::Any;
 use tidb_ast::{Visitable, Visitor};
 use tidb_hack::go_to_lower;
 
+use tidb_mysql::consts::{
+    MaxBitDisplayWidth, MaxDecimalScale, MaxDecimalWidth, MaxDoublePrecisionLength,
+    MaxFieldCharLength, MaxFieldVarCharLength, MaxFloatingTypeScale, MaxFloatingTypeWidth,
+    MaxKeyParts, MaxTypeSetMembers,
+};
+use tidb_parser::auth::{HOST_NAME_MAX_LENGTH, USER_NAME_MAX_LENGTH};
 use tidb_planner_core_base::PlanError;
 
 /// Query-local CTE visibility shared by physical-table admission and PREPARE
@@ -1883,30 +1889,6 @@ use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
 use tidb_terror::MysqlError;
 
-/// `mysql.MaxKeyParts`.
-const MAX_KEY_PARTS: usize = 16;
-/// `mysql.MaxFieldCharLength`.
-const MAX_FIELD_CHAR_LENGTH: i64 = 255;
-/// `mysql.MaxFieldVarCharLength`.
-const MAX_FIELD_VARCHAR_LENGTH: i64 = 65535;
-/// `mysql.MaxDoublePrecisionLength`.
-const MAX_DOUBLE_PRECISION_LENGTH: i64 = 53;
-/// `mysql.MaxFloatingTypeScale`.
-const MAX_FLOATING_TYPE_SCALE: i64 = 30;
-/// `mysql.MaxFloatingTypeWidth`.
-const MAX_FLOATING_TYPE_WIDTH: i64 = 255;
-/// `mysql.MaxDecimalScale`.
-const MAX_DECIMAL_SCALE: i64 = 30;
-/// `mysql.MaxDecimalWidth`.
-const MAX_DECIMAL_WIDTH: i64 = 65;
-/// `mysql.MaxBitDisplayWidth`.
-const MAX_BIT_DISPLAY_WIDTH: i64 = 64;
-/// `mysql.MaxTypeSetMembers`.
-const MAX_TYPE_SET_MEMBERS: usize = 64;
-/// `auth.UserNameMaxLength`.
-const USER_NAME_MAX_LENGTH: usize = 32;
-/// `auth.HostNameMaxLength`.
-const HOST_NAME_MAX_LENGTH: usize = 255;
 
 /// Go's preprocessor grammar checks over one DDL statement. `strict` is the
 /// session's strict SQL mode, which decides whether an over-long VARCHAR is
@@ -2363,10 +2345,10 @@ fn check_index_info(name: &str, parts: &[IndexPart]) -> Result<(), MysqlError> {
             &tidb_dbterror::ERR_WRONG_NAME_FOR_INDEX.gen_with_stack_by_args(&[name.into()]),
         ));
     }
-    if parts.len() > MAX_KEY_PARTS {
+    if parts.len() > MaxKeyParts {
         return Err(MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_TOO_MANY_KEY_PARTS
-                .gen_with_stack_by_args(&[MAX_KEY_PARTS.into()]),
+                .gen_with_stack_by_args(&[MaxKeyParts.into()]),
         ));
     }
     for part in parts {
@@ -2480,9 +2462,9 @@ impl ColumnCheckError {
             ),
             Self::TooBigFieldLength => {
                 let maximum = if is_varchar(column) {
-                    MAX_FIELD_VARCHAR_LENGTH
+                    MaxFieldVarCharLength
                 } else {
-                    MAX_FIELD_CHAR_LENGTH
+                    MaxFieldCharLength
                 };
                 coded(
                     &tidb_datatype::types_errors::ERR_TOO_BIG_FIELD_LENGTH,
@@ -2520,7 +2502,7 @@ impl ColumnCheckError {
             Self::TooBigPrecision { precision } => coded(
                 &tidb_datatype::types_errors::ERR_TOO_BIG_PRECISION,
                 format!(
-                    "Too-big precision {precision} specified for '{name}'. Maximum is {MAX_DECIMAL_WIDTH}."
+                    "Too-big precision {precision} specified for '{name}'. Maximum is {MaxDecimalWidth}."
                 ),
             ),
             Self::InvalidFieldSize => coded(
@@ -2572,7 +2554,7 @@ fn check_column(column: &ColumnDef) -> Result<(), ColumnCheckError> {
     }
     match code {
         FieldTypeCode::String => {
-            if flen.is_some_and(|flen| flen > MAX_FIELD_CHAR_LENGTH) {
+            if flen.is_some_and(|flen| flen > MaxFieldCharLength) {
                 return Err(ColumnCheckError::TooBigFieldLength);
             }
         }
@@ -2587,26 +2569,26 @@ fn check_column(column: &ColumnDef) -> Result<(), ColumnCheckError> {
                     .charset
                     .as_deref()
                     .is_some_and(|charset| charset.eq_ignore_ascii_case("binary"));
-            if binary && flen.is_some_and(|flen| flen > MAX_FIELD_VARCHAR_LENGTH) {
+            if binary && flen.is_some_and(|flen| flen > MaxFieldVarCharLength) {
                 return Err(ColumnCheckError::TooBigFieldLength);
             }
         }
         FieldTypeCode::Float | FieldTypeCode::Double => match (flen, numeric(1)) {
             (Some(flen), None) => {
-                if code == FieldTypeCode::Float && flen > MAX_DOUBLE_PRECISION_LENGTH {
+                if code == FieldTypeCode::Float && flen > MaxDoublePrecisionLength {
                     return Err(ColumnCheckError::WrongFieldSpec);
                 }
             }
             (Some(flen), Some(decimal)) => {
-                if decimal > MAX_FLOATING_TYPE_SCALE {
+                if decimal > MaxFloatingTypeScale {
                     return Err(ColumnCheckError::TooBigScale {
                         scale: decimal,
-                        maximum: MAX_FLOATING_TYPE_SCALE,
+                        maximum: MaxFloatingTypeScale,
                     });
                 }
-                if flen > MAX_FLOATING_TYPE_WIDTH || flen == 0 {
+                if flen > MaxFloatingTypeWidth || flen == 0 {
                     return Err(ColumnCheckError::TooBigDisplayWidth {
-                        maximum: MAX_FLOATING_TYPE_WIDTH,
+                        maximum: MaxFloatingTypeWidth,
                     });
                 }
                 if flen < decimal {
@@ -2616,7 +2598,7 @@ fn check_column(column: &ColumnDef) -> Result<(), ColumnCheckError> {
             _ => {}
         },
         FieldTypeCode::Set => {
-            if args.len() > MAX_TYPE_SET_MEMBERS {
+            if args.len() > MaxTypeSetMembers {
                 return Err(ColumnCheckError::TooBigSet);
             }
             for argument in args {
@@ -2629,13 +2611,13 @@ fn check_column(column: &ColumnDef) -> Result<(), ColumnCheckError> {
         }
         FieldTypeCode::NewDecimal => {
             let decimal = numeric(1);
-            if let Some(decimal) = decimal.filter(|decimal| *decimal > MAX_DECIMAL_SCALE) {
+            if let Some(decimal) = decimal.filter(|decimal| *decimal > MaxDecimalScale) {
                 return Err(ColumnCheckError::TooBigScale {
                     scale: decimal,
-                    maximum: MAX_DECIMAL_SCALE,
+                    maximum: MaxDecimalScale,
                 });
             }
-            if let Some(flen) = flen.filter(|flen| *flen > MAX_DECIMAL_WIDTH) {
+            if let Some(flen) = flen.filter(|flen| *flen > MaxDecimalWidth) {
                 return Err(ColumnCheckError::TooBigPrecision { precision: flen });
             }
             if let (Some(flen), Some(decimal)) = (flen, decimal) {
@@ -2649,9 +2631,9 @@ fn check_column(column: &ColumnDef) -> Result<(), ColumnCheckError> {
                 if flen <= 0 {
                     return Err(ColumnCheckError::InvalidFieldSize);
                 }
-                if flen > MAX_BIT_DISPLAY_WIDTH {
+                if flen > MaxBitDisplayWidth {
                     return Err(ColumnCheckError::TooBigDisplayWidth {
-                        maximum: MAX_BIT_DISPLAY_WIDTH,
+                        maximum: MaxBitDisplayWidth,
                     });
                 }
             }

@@ -1773,7 +1773,7 @@ fn ddl_session_sql_ctx<C: tidb_ddl_session::SessionContext + ?Sized>(
     args: &[tidb_sqlescape::SqlArg<'_>],
 ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
     let record_set = session
-        .execute_internal(context, tidb_ddl_session::INTERNAL_TXN_DDL, sql, args)
+        .execute_internal(context, tidb_kv::INTERNAL_TXN_DDL, sql, args)
         .map_err(|error| tidb_terror::MysqlError::of_cause(error.as_ref()))?;
     match record_set {
         Some(mut record_set) => tidb_sqlexec::drain_record_set(context, record_set.as_mut(), 8)

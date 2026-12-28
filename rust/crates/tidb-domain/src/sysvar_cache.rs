@@ -100,13 +100,12 @@
 
 use std::collections::HashMap;
 use tidb_goruntime::sync::{Mutex, RwLock};
+use tidb_vardef::sysvar::MAX_ALLOWED_PACKET;
 
 /// The one query `fetchTableValues` runs.
 pub const SYSVAR_TABLE_QUERY: &str =
     "SELECT variable_name, variable_value FROM mysql.global_variables";
 
-/// Go `vardef.MaxAllowedPacket` (`pkg/sessionctx/vardef/sysvar.go:300`).
-pub const MAX_ALLOWED_PACKET: &str = "max_allowed_packet";
 
 /// Errors this module can produce.
 #[derive(Clone, Debug, PartialEq, Eq)]

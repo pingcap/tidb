@@ -32,7 +32,7 @@ enum MemTableRows {
 }
 
 /// Go `memtableRetriever.retrieve`'s `maxCount`: the rows one `Next` answers.
-const MAX_COUNT: usize = 1024;
+pub(crate) const MAX_COUNT: usize = 1024;
 
 /// A source that emits the given rows once, then EOF.
 pub struct MemTableSourceExec {

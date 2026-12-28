@@ -57,6 +57,7 @@ use tidb_ast::CiString;
 use tidb_codec::{decode_cmp_uint_to_int, decode_one, BYTES_FLAG, INT_FLAG, UINT_FLAG};
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_charset::Collation;
+use tidb_datatype::UNSPECIFIED_LENGTH;
 use tidb_exprstatic::ExprContext;
 use tidb_expr::column_resolver::ZonedNoResolver;
 use tidb_expr::simple_expr::{parse_simple_expr, BuildOptions, SimpleExprError};
@@ -683,8 +684,6 @@ fn ttl_index_scan_plan_less(lhs: &TtlIndexScanPlan, rhs: &TtlIndexScanPlan) -> b
     lhs.scan_columns.len() < rhs.scan_columns.len()
 }
 
-/// `types.UnspecifiedLength`.
-const UNSPECIFIED_LENGTH: i64 = -1;
 
 impl PhysicalTable {
     /// Go `FindTTLIndex`: an index that can scan in its physical index order,

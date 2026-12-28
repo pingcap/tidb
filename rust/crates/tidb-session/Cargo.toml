@@ -10,6 +10,7 @@ description = "Session lifecycle and state authority for the TiDB Rust rewrite."
 autotests = false
 
 [dependencies]
+tidb-ddl-resourcegroup = { path = "../tidb-ddl-resourcegroup" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 foldhash.workspace = true
 tidb-executor-importer = { path = "../tidb-executor-importer" }
