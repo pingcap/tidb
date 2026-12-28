@@ -500,13 +500,18 @@ func (tc *TransactionContext) GetCurrentSavepoint() TxnCtxNeedToRestore {
 		tableDeltaMap[k] = v.Clone()
 	}
 	var rowVersionPos int
+	var lockCache map[string][]byte
 	if tc.RowVersions != nil {
+		// Lock cache entries lack commit timestamps. Leave the saved cache nil
+		// so locking reads after rollback fetch values and versions together.
 		rowVersionPos = tc.RowVersions.Savepoint()
+	} else {
+		lockCache = maps.Clone(tc.pessimisticLockCache)
 	}
 	return TxnCtxNeedToRestore{
 		rowVersionPos:        rowVersionPos,
 		TableDeltaMap:        tableDeltaMap,
-		pessimisticLockCache: maps.Clone(tc.pessimisticLockCache),
+		pessimisticLockCache: lockCache,
 		CachedTables:         maps.Clone(tc.CachedTables),
 		InsertTTLRowsCount:   tc.InsertTTLRowsCount,
 	}
@@ -516,9 +521,6 @@ func (tc *TransactionContext) GetCurrentSavepoint() TxnCtxNeedToRestore {
 func (tc *TransactionContext) RestoreBySavepoint(savepoint TxnCtxNeedToRestore) {
 	if tc.RowVersions != nil {
 		tc.RowVersions.Restore(savepoint.rowVersionPos)
-		// A second rollback to this savepoint must discard later cached values
-		// together with their row versions.
-		savepoint.pessimisticLockCache = maps.Clone(savepoint.pessimisticLockCache)
 	}
 	tc.TableDeltaMap = savepoint.TableDeltaMap
 	tc.pessimisticLockCache = savepoint.pessimisticLockCache
