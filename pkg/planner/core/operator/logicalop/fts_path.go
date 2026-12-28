@@ -481,25 +481,16 @@ func findCurrentFTSPath(paths []*util.AccessPath, indexID int64) *util.AccessPat
 	return nil
 }
 
-// BindEmptyFTSScore preserves a single matching projection when constant
-// folding will remove the scan. For nonempty plans the selected index must
-// resolve the parser choices before the planner can compare the two matches.
-func (p *LogicalSelection) BindEmptyFTSScore(match *expression.ScalarFunction) expression.Expression {
-	ds, ok := p.Children()[0].(*DataSource)
-	if !ok || !slices.ContainsFunc(p.Conditions, func(cond expression.Expression) bool {
-		return IsConstFalse(p.SCtx().GetSessionVars().StmtCtx, cond)
-	}) {
-		return match
+// Only the WHERE directly on this query block's scan can supply its legacy score.
+func (p *LogicalProjection) legacyFTSPredicates() []expression.Expression {
+	sel, ok := p.Children()[0].(*LogicalSelection)
+	if !ok || sel.QueryBlockOffset() != p.QueryBlockOffset() {
+		return nil
 	}
-	indexes := collectFTSConditionIndexes(p.Conditions)
-	if indexes.Len() != 1 {
-		return match
+	if _, ok := sel.Children()[0].(*DataSource); !ok {
+		return nil
 	}
-	i, _ := indexes.Next(0)
-	if !match.Equal(p.SCtx().GetExprCtx().GetEvalCtx(), unwrapFTSPredicate(p.Conditions[i])) {
-		return match
-	}
-	return ds.EnsureFTSScoreColumn()
+	return expression.Filter(nil, sel.Conditions, expression.ContainsFullTextSearchFn)
 }
 
 func unwrapFTSPredicate(predicate expression.Expression) expression.Expression {

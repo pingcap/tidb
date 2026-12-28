@@ -94,9 +94,17 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		tk.MustExec("use test")
 		const query = "select id, fts_match_word('hello', title) as score from t1 where "
 		const match = "fts_match_word('hello', title)"
-		for _, predicate := range []string{match + " and false", "1 = 0 and " + match, match + " and null"} {
+		for _, predicate := range []string{
+			match + " and false",
+			"1 = 0 and " + match,
+			match + " and null",
+			match + " and " + match + " and false",
+			"(" + match + " or " + match + ") and false",
+			match + " and id = 1 and id = 2",
+			"(" + match + " or " + match + ") and id = 1 and id = 2",
+		} {
 			rs, err := tk.Exec(query + predicate)
-			require.NoError(t, err)
+			require.NoError(t, err, predicate)
 			fields := rs.Fields()
 			tk.ResultSetToResult(rs, predicate).Check(testkit.Rows())
 			require.Len(t, fields, 2)
@@ -110,6 +118,8 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			"false and fts_match_word('hello', body)",
 			match + " and fts_match_word('other', body) and false",
 			"(" + match + " or id = 1) and false",
+			"fts_match_word('other', title) and id = 1 and id = 2",
+			"(" + match + " or fts_match_word('other', title)) and false",
 		} {
 			tk.MustContainErrMsg(query+predicate, "matching 'FTS_MATCH_WORD()' in WHERE")
 		}
