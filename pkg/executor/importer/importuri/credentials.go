@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package importinto provides shared checks for LOAD DATA and IMPORT INTO.
-package importinto
+// Package importuri provides shared URI checks for LOAD DATA and IMPORT INTO.
+package importuri
 
 import (
 	"net/url"

@@ -1,9 +1,9 @@
 load("@io_bazel_rules_go//go:def.bzl", "go_library")
 
 go_library(
-    name = "importinto",
+    name = "importuri",
     srcs = ["credentials.go"],
-    importpath = "github.com/pingcap/tidb/pkg/importinto",
+    importpath = "github.com/pingcap/tidb/pkg/executor/importer/importuri",
     visibility = ["//visibility:public"],
     deps = [
         "//pkg/objstore",

@@ -34,8 +34,8 @@ import (
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/executor/importer/importuri"
 	"github.com/pingcap/tidb/pkg/expression"
-	"github.com/pingcap/tidb/pkg/importinto"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/importdef"
@@ -4997,7 +4997,7 @@ func (b *PlanBuilder) buildLoadData(ctx context.Context, ld *ast.LoadDataStmt) (
 			return nil, err
 		}
 	}
-	needsFilePriv := importinto.UsesCredentialsFile(source, ld.Options)
+	needsFilePriv := importuri.UsesCredentialsFile(source, ld.Options)
 	if semv1.IsEnabled() && needsFilePriv {
 		return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("LOAD DATA with credentials-file")
 	}
@@ -5209,7 +5209,7 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 		if err != nil {
 			return nil, err
 		}
-		needsFilePriv = objstore.IsLocal(u) || importinto.UsesCredentialsFile(u, ld.Options)
+		needsFilePriv = objstore.IsLocal(u) || importuri.UsesCredentialsFile(u, ld.Options)
 		if semv1.IsEnabled() && needsFilePriv {
 			return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO from server disk")
 		}
