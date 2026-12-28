@@ -18,7 +18,7 @@
 use tidb_model::TableInfoHolder;
 use std::collections::BTreeMap;
 
-use tidb_ast::{DeleteKind, DeleteStmt, Join, JoinNode, TableRef};
+use tidb_ast::{DeleteKind, DeleteStmt, Join, JoinNode, Name, TableRef, WithClause};
 use tidb_hack::go_to_lower;
 
 use tidb_infoschema::table_source::TableSource;
@@ -26,74 +26,85 @@ use super::delete_pruning::DeleteTarget;
 use super::PlanBuilder;
 use tidb_planner_core_base::PlanError;
 
-/// What Go's `collectTableName` records for the sources of a `FROM`.
-#[derive(Default)]
-struct CollectedNames<'a> {
-    /// `updatableName`: whether a write may name the source.
-    updatable: BTreeMap<String, bool>,
-    /// `info`: the table a name stands for, when its source is a table name.
-    tables: BTreeMap<String, &'a TableRef>,
+/// The sources of a multi-table DELETE's `FROM` by name: Go's `updatableList`
+/// and `tableNameByKey`.
+pub(crate) struct DeleteSources<'a>(BTreeMap<String, DeleteSource<'a>>);
+
+/// One source: the table its name stands for, unless it is a derived table,
+/// and whether a write may name it.
+#[derive(Clone, Copy)]
+pub(crate) struct DeleteSource<'a> {
+    table: Option<&'a TableRef>,
+    can_update: bool,
 }
 
-fn is_cte(delete: &DeleteStmt, table: &TableRef) -> bool {
-    let [name] = table.name.as_slice() else {
-        return false;
-    };
-    delete.with.as_ref().is_some_and(|with| {
-        with.ctes
-            .iter()
-            .any(|cte| tidb_mysql::lowercase_equal(&cte.name, name))
-    })
-}
+impl<'a> DeleteSources<'a> {
+    /// The sources of `from`; `current_db` is in lower case.
+    pub(crate) fn of(with: Option<&WithClause>, from: &'a Join, current_db: &str) -> Self {
+        let mut sources = Self(BTreeMap::new());
+        sources.collect_join(with, current_db, from);
+        sources
+    }
 
-fn collect_table_name<'a>(
-    delete: &DeleteStmt,
-    current_database: &str,
-    node: &'a JoinNode,
-    names: &mut CollectedNames<'a>,
-) {
-    match node {
-        JoinNode::Join(join) => collect_join(delete, current_database, join, names),
-        JoinNode::Table(table) => {
-            let cte = is_cte(delete, table);
-            let name = match &table.alias {
-                Some(alias) => go_to_lower(alias),
-                None => match table.name.as_slice() {
-                    // A CTE reference has no schema.
-                    [name] if cte => go_to_lower(name),
-                    // Go's preprocessor fills the schema of a base table; its
-                    // key is `schema.name`, the current database when the
-                    // statement left the schema out.
-                    [name] => format!("{current_database}.{}", go_to_lower(name)),
-                    path => path
-                        .iter()
-                        .map(|part| go_to_lower(part))
-                        .collect::<Vec<_>>()
-                        .join("."),
-                },
-            };
-            names.tables.insert(name.clone(), table);
-            // `canUpdate && s.Schema.L != ""`.
-            names.updatable.insert(name, !cte);
+    fn collect_join(&mut self, with: Option<&WithClause>, current_db: &str, join: &'a Join) {
+        self.collect_table_name(with, current_db, &join.left);
+        if let Some(right) = &join.right {
+            self.collect_table_name(with, current_db, right);
         }
-        JoinNode::Derived { alias, .. } => {
-            if let Some(alias) = alias {
-                names.updatable.insert(go_to_lower(alias), false);
+    }
+
+    /// Go `collectTableName`.
+    fn collect_table_name(&mut self, with: Option<&WithClause>, current_db: &str, node: &'a JoinNode) {
+        match node {
+            JoinNode::Join(join) => self.collect_join(with, current_db, join),
+            JoinNode::Table(table) => {
+                // Go's preprocessor has filled the schema of every base table;
+                // a CTE reference has none and cannot be written.
+                let cte = is_cte(with, table);
+                let name = match (&table.alias, table.name.as_slice()) {
+                    (Some(alias), _) => go_to_lower(alias),
+                    (None, [name]) if !cte => format!("{current_db}.{}", go_to_lower(name)),
+                    (None, path) => path.iter().map(|part| go_to_lower(part)).collect::<Vec<_>>().join("."),
+                };
+                self.0.insert(name, DeleteSource { table: Some(table), can_update: !cte });
+            }
+            JoinNode::Derived { alias, .. } => {
+                if let Some(alias) = alias {
+                    self.0.insert(go_to_lower(alias), DeleteSource { table: None, can_update: false });
+                }
             }
         }
     }
+
+    /// Whether a bare name is one of the sources by itself (an alias, a CTE).
+    pub(crate) fn has(&self, name: &str) -> bool {
+        self.0.contains_key(&go_to_lower(name))
+    }
+
+    /// Go `resolveMultiDeleteTarget`: an unqualified alias matches before
+    /// `current_db.table`. Answers the table and whether it can be written.
+    pub(crate) fn resolve_multi_delete_target(
+        &self,
+        target: &[Name],
+        current_db: &str,
+    ) -> Option<(Option<&'a TableRef>, bool)> {
+        let source = match target {
+            [name] => {
+                let name = go_to_lower(name);
+                self.0.get(&name).or_else(|| self.0.get(&format!("{current_db}.{name}")))
+            }
+            [schema, name] => self.0.get(&format!("{}.{}", go_to_lower(schema), go_to_lower(name))),
+            _ => None,
+        }?;
+        Some((source.table, source.can_update))
+    }
 }
 
-fn collect_join<'a>(
-    delete: &DeleteStmt,
-    current_database: &str,
-    join: &'a Join,
-    names: &mut CollectedNames<'a>,
-) {
-    collect_table_name(delete, current_database, &join.left, names);
-    if let Some(right) = &join.right {
-        collect_table_name(delete, current_database, right, names);
-    }
+fn is_cte(with: Option<&WithClause>, table: &TableRef) -> bool {
+    let [name] = table.name.as_slice() else {
+        return false;
+    };
+    with.is_some_and(|with| with.ctes.iter().any(|cte| tidb_mysql::lowercase_equal(&cte.name, name)))
 }
 
 impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
@@ -112,37 +123,12 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
                 "target resolution is for a multi-table DELETE",
             ));
         };
-        let mut names = CollectedNames::default();
         let current_database = go_to_lower(self.source.current_database());
-        collect_join(delete, &current_database, from, &mut names);
+        let sources = DeleteSources::of(delete.with.as_ref(), from, &current_database);
         let mut resolved: Vec<DeleteTarget> = Vec::new();
         for target in targets {
-            let (schema, written) = match target.as_slice() {
-                [name] => (String::new(), name.as_str()),
-                [schema, name] => (go_to_lower(schema), name.as_str()),
-                _ => {
-                    return Err(PlanError::from(
-                        tidb_plannererrors::ERR_UNKNOWN_TABLE.gen_with_stack_by_args(
-                            &[(target.join(".")).into(), "MULTI DELETE".into()],
-                        ),
-                    ))
-                }
-            };
-            let name = go_to_lower(written);
-            let mut found = if schema.is_empty() {
-                names.updatable.get(&name).map(|can| (*can, name.clone()))
-            } else {
-                None
-            };
-            if found.is_none() {
-                let key = if schema.is_empty() {
-                    format!("{current_database}.{name}")
-                } else {
-                    format!("{schema}.{name}")
-                };
-                found = names.updatable.get(&key).map(|can| (*can, key));
-            }
-            let Some((can_update, key)) = found else {
+            let written = target.last().map_or("", |name| name.as_str());
+            let Some((table_ref, can_update)) = sources.resolve_multi_delete_target(target, &current_database) else {
                 return Err(PlanError::from(
                     tidb_plannererrors::ERR_UNKNOWN_TABLE
                         .gen_with_stack_by_args(&[written.into(), "MULTI DELETE".into()]),
@@ -154,10 +140,7 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
                         .gen_with_stack_by_args(&[written.into(), "DELETE".into()]),
                 ));
             }
-            let table_ref = names
-                .tables
-                .get(&key)
-                .ok_or_else(|| PlanError::internal("an updatable name has no table"))?;
+            let table_ref = table_ref.ok_or_else(|| PlanError::internal("an updatable name has no table"))?;
             let (database, table) = match table_ref.name.as_slice() {
                 [table] => (self.source.current_database(), table.as_str()),
                 [database, table] => (database.as_str(), table.as_str()),
@@ -185,7 +168,7 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
             let target = DeleteTarget {
                 database: meta.db_name.clone(),
                 table: meta.table_name().to_string(),
-                visible: name,
+                visible: go_to_lower(written),
             };
             if !resolved.iter().any(|existing| {
                 existing.database == target.database

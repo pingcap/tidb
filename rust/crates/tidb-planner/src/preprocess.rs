@@ -22,6 +22,7 @@ use std::any::Any;
 use tidb_ast::{Visitable, Visitor};
 use tidb_hack::go_to_lower;
 
+use crate::plan_builder::dml_targets::DeleteSources;
 use tidb_mysql::consts::{
     MaxBitDisplayWidth, MaxDecimalScale, MaxDecimalWidth, MaxDoublePrecisionLength,
     MaxFieldCharLength, MaxFieldVarCharLength, MaxFloatingTypeScale, MaxFloatingTypeWidth,
@@ -412,27 +413,19 @@ fn pin_prepared_multi_delete_targets(stmt: &mut tidb_ast::Stmt, stmt_db: &str) {
     let tidb_ast::DmlStmt::Delete(delete) = &mut **dml else {
         return;
     };
-    let ctes: Vec<String> = delete
-        .with
-        .as_ref()
-        .map(|with| with.ctes.iter().map(|cte| go_to_lower(&cte.name)).collect())
-        .unwrap_or_default();
     let tidb_ast::DeleteKind::Multi { targets, from, .. } = &mut delete.kind else {
         return;
     };
     if stmt_db.is_empty() {
         return;
     }
-    let mut updatable = std::collections::BTreeMap::new();
-    let mut by_key = std::collections::BTreeMap::new();
-    let from = tidb_ast::JoinNode::Join(Box::new((**from).clone()));
-    collect_delete_table_names(&from, &go_to_lower(&stmt_db), &ctes, &mut updatable, &mut by_key);
+    let sources = DeleteSources::of(delete.with.as_ref(), from, &go_to_lower(stmt_db));
     for target in targets.iter_mut() {
         // Go `resolveMultiDeleteTarget`: a bare name the FROM provides (an
         // alias, a CTE) matches first; any other falls back to the default
         // database.
         if let [name] = target.as_slice() {
-            if !updatable.contains_key(&go_to_lower(&name)) {
+            if !sources.has(name) {
                 target.insert(0, stmt_db.to_owned());
             }
         }
@@ -1111,39 +1104,19 @@ impl Preprocessor<'_> {
         &mut self,
         targets: &[tidb_ast::NamePath],
         from: &tidb_ast::Join,
-        ctes: &[String],
+        with: Option<&tidb_ast::WithClause>,
     ) -> Vec<String> {
-        let current_db = go_to_lower(self.ctx.current_db().to_owned());
-        let mut updatable = std::collections::BTreeMap::new();
-        let mut by_key = std::collections::BTreeMap::new();
-        collect_delete_table_names(
-            &tidb_ast::JoinNode::Join(Box::new(from.clone())),
-            &current_db,
-            ctes,
-            &mut updatable,
-            &mut by_key,
-        );
+        let current_db = go_to_lower(self.ctx.current_db());
+        let sources = DeleteSources::of(with, from, &current_db);
         let mut names = Vec::new();
         for target in targets {
-            let (schema, name) = match target.as_slice() {
-                [schema, name] => (go_to_lower(&schema), go_to_lower(&name)),
-                [name] => (String::new(), go_to_lower(&name)),
-                _ => continue,
-            };
-            let mut key = name.clone();
-            let mut found = if schema.is_empty() { updatable.get(&key).copied() } else { None };
-            if found.is_none() {
-                key = if schema.is_empty() { format!("{current_db}.{name}") } else { format!("{schema}.{name}") };
-                found = updatable.get(&key).copied();
-            }
             // The planner reports an unknown or non-updatable target.
-            let (Some(true), Some(path)) = (found, by_key.get(&key)) else {
+            let Some((Some(table), true)) = sources.resolve_multi_delete_target(target, &current_db) else {
                 continue;
             };
-            let path: &tidb_ast::NamePath = path;
-            if let Some((db, _)) = self.ctx.resolved_table(path) {
+            if let Some((db, _)) = self.ctx.resolved_table(&table.name) {
                 names.push(db);
-                self.check_local_temporary_table_read_only(path);
+                self.check_local_temporary_table_read_only(&table.name);
             }
         }
         names
@@ -1188,12 +1161,7 @@ impl Preprocessor<'_> {
     fn extract_delete_schemas(&mut self, delete: &tidb_ast::DeleteStmt) -> Vec<String> {
         match &delete.kind {
             tidb_ast::DeleteKind::Multi { targets, from, .. } => {
-                let ctes: Vec<String> = delete
-                    .with
-                    .as_ref()
-                    .map(|with| with.ctes.iter().map(|cte| go_to_lower(&cte.name)).collect())
-                    .unwrap_or_default();
-                self.extract_multi_delete_schemas(targets, from, &ctes)
+                self.extract_multi_delete_schemas(targets, from, delete.with.as_ref())
             }
             tidb_ast::DeleteKind::Single(table) => {
                 self.check_local_temporary_table_read_only(&table.name);
@@ -1367,46 +1335,6 @@ fn collect_join_tables<'a>(join: &'a tidb_ast::Join, tables: &mut Vec<&'a tidb_a
     node(&join.left, tables);
     if let Some(right) = &join.right {
         node(right, tables);
-    }
-}
-
-/// Go `collectTableName` (`logical_plan_builder.go`): each source of a
-/// multi-table DELETE's FROM under its alias or `schema.table` (a CTE under
-/// its bare name), with whether a write may name it.
-fn collect_delete_table_names(
-    node: &tidb_ast::JoinNode,
-    current_db: &str,
-    ctes: &[String],
-    updatable: &mut std::collections::BTreeMap<String, bool>,
-    by_key: &mut std::collections::BTreeMap<String, tidb_ast::NamePath>,
-) {
-    match node {
-        tidb_ast::JoinNode::Join(join) => {
-            collect_delete_table_names(&join.left, current_db, ctes, updatable, by_key);
-            if let Some(right) = &join.right {
-                collect_delete_table_names(right, current_db, ctes, updatable, by_key);
-            }
-        }
-        tidb_ast::JoinNode::Table(table) => {
-            // Go's preprocessor has filled every base table's schema; a CTE
-            // reference keeps its bare name and is not updatable
-            // (`canUpdate && s.Schema.L != ""`).
-            let cte = matches!(table.name.as_slice(), [name] if ctes.contains(&go_to_lower(&name)));
-            let name = match (&table.alias, table.name.as_slice()) {
-                (Some(alias), _) => go_to_lower(&alias),
-                (None, [schema, name]) => format!("{}.{}", go_to_lower(&schema), go_to_lower(&name)),
-                (None, [name]) if cte => go_to_lower(&name),
-                (None, [name]) => format!("{current_db}.{}", go_to_lower(&name)),
-                (None, _) => return,
-            };
-            by_key.insert(name.clone(), table.name.clone());
-            updatable.insert(name, !cte);
-        }
-        tidb_ast::JoinNode::Derived { alias, .. } => {
-            if let Some(alias) = alias {
-                updatable.insert(go_to_lower(&alias), false);
-            }
-        }
     }
 }
 

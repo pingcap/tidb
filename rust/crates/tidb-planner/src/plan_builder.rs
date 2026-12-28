@@ -175,7 +175,7 @@ pub mod calc_found_rows;
 pub mod cte;
 pub mod delete_pruning;
 pub mod dml_source;
-mod dml_targets;
+pub(crate) mod dml_targets;
 pub mod update_targets;
 pub mod update_build;
 mod dml_visits;
