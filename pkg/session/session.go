@@ -4272,9 +4272,7 @@ func (s *session) MatchIdentity(ctx context.Context, username, remoteHost string
 
 // ResetConnection restores the authenticated account and saved database on a fresh session.
 // Matching the client host again could select a different account without a password check.
-// Once account verification succeeds it returns replaced=true, even if restoring dbName fails,
-// so the caller can still swap in the clean authenticated session and release the old one.
-func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, dbName string) (bool, error) {
+func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, dbName string) error {
 	user := *old.GetSessionVars().User
 	pm := privilege.GetPrivilegeManager(old)
 	info, err := pm.VerifyResetConnectionAccount(ctx, s, &user)
@@ -4286,7 +4284,7 @@ func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, d
 		}
 		logutil.Logger(ctx).Warn("account verification failed during connection reset",
 			zap.String("user", user.AuthUsername), zap.String("host", user.AuthHostname), zap.Error(err))
-		return false, errors.New("Could not reset connection")
+		return errors.New("Could not reset connection")
 	}
 	// Reuse the authenticated manager so the login plugin checks even the
 	// internal USE. Active roles still reset to the account's current defaults.
@@ -4296,9 +4294,10 @@ func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, d
 
 	// Restore the saved database before entering password sandbox mode. The
 	// executor still checks access, and the sandbox blocks subsequent client USE.
-	var useErr error
 	if dbName != "" {
-		_, useErr = s.ExecuteStmt(ctx, &ast.UseStmt{DBName: dbName})
+		if _, err := s.ExecuteStmt(ctx, &ast.UseStmt{DBName: dbName}); err != nil {
+			return err
+		}
 	}
 	if info.InSandBoxMode {
 		s.EnableSandBoxMode()
@@ -4310,7 +4309,7 @@ func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, d
 			s.sessionVars.ResourceGroupName = group
 		}
 	}
-	return true, useErr
+	return nil
 }
 
 // SetSessionStatesHandler implements the Session.SetSessionStatesHandler interface.

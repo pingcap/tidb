@@ -2872,37 +2872,28 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 
 	tidbCtx, err := cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
 	if err != nil {
-		cleanupFailedResetContext(ctx, oldCtx)
+		cc.cleanupFailedResetContext(ctx, oldCtx)
 		return err
 	}
-	// Keep the old session only when account verification itself fails.
-	replaced, err := tidbCtx.ResetConnection(ctx, oldCtx.Session, cc.dbname)
-	if !replaced {
+	// Keep the old session until both account and database restoration succeed.
+	if err := tidbCtx.ResetConnection(ctx, oldCtx.Session, cc.dbname); err != nil {
 		tidbCtx.CloseForReset()
-		cleanupFailedResetContext(ctx, oldCtx)
+		cc.cleanupFailedResetContext(ctx, oldCtx)
 		return err
-	}
-	if err != nil {
-		// DB restoration failed after authentication; install the clean session with no active DB.
-		cc.dbname = ""
-		tidbCtx.SetCommandValue(mysql.ComResetConnection)
 	}
 
-	tidbCtx.GetSessionVars().ConnectionInfo = cc.connectInfo()
 	tidbCtx.SetSessionManager(cc.server)
 	cc.SetCtx(tidbCtx)
 	cc.moveResourceGroupCounter(oldResourceGroup)
 	oldCtx.CloseForReset()
-	if err != nil {
-		return err
-	}
 	return cc.handleCommonConnectionReset(ctx)
 }
 
-func cleanupFailedResetContext(ctx context.Context, tc *TiDBContext) {
+func (cc *clientConn) cleanupFailedResetContext(ctx context.Context, tc *TiDBContext) {
 	// Roll back first so row locks are released and TxnCtx.CouldRetry is false before closing statements.
 	tc.Session.RollbackTxn(ctx)
 	tc.closeStatements()
+	clear(tc.stmts)
 	vars := tc.GetSessionVars()
 	vars.TxnCtx.StartTS = 0
 	vars.TxnCtx.TemporaryTables = nil
@@ -2911,6 +2902,8 @@ func cleanupFailedResetContext(ctx context.Context, tc *TiDBContext) {
 		if err := domain.GetDomain(tc.Session).DDLExecutor().UnlockTables(tc.Session, lockedTables); err != nil {
 			logutil.Logger(ctx).Error("release table lock failed during failed connection reset",
 				zap.Uint64("conn", vars.ConnectionID), zap.Error(err))
+			// Retire the connection after sending the reset error so stale table locks are not kept on a reused socket.
+			cc.setStatus(connStatusWaitShutdown)
 		}
 	}
 	tc.Session.ReleaseAllAdvisoryLocks()
@@ -2925,9 +2918,11 @@ func cleanupFailedResetContext(ctx context.Context, tc *TiDBContext) {
 	}
 	vars.LocalTemporaryTables = nil
 	vars.TemporaryTableData = nil
-	vars.ActiveRoles = nil
+	vars.ActiveRoles = make([]*auth.RoleIdentity, 0)
 	vars.UserVars = variable.NewUserVars()
 	vars.StmtCtx.PrevLastInsertID = 0
+	vars.StmtCtx.LastInsertID = 0
+	vars.StmtCtx.LastInsertIDSet = false
 }
 
 func (cc *clientConn) handleCommonConnectionReset(ctx context.Context) error {
