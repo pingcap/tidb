@@ -564,14 +564,13 @@ func TestTextFallbackReusesWarningBuffer(t *testing.T) {
 func TestLoadDataLocalRetrySafety(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	for _, tt := range []struct {
-		name     string
-		local    bool
-		readLoop bool
-		err      error
-		action   sessiontxn.StmtErrorAction
+		name   string
+		local  bool
+		err    error
+		action sessiontxn.StmtErrorAction
 	}{
 		{name: "transaction retry", local: true, err: errors.New("execution failed"), action: sessiontxn.StmtActionRetryReady},
-		{name: "TiFlash fallback", local: true, readLoop: true, err: storeerr.ErrTiFlashServerTimeout, action: sessiontxn.StmtActionNoIdea},
+		{name: "TiFlash fallback", local: true, err: storeerr.ErrTiFlashServerTimeout, action: sessiontxn.StmtActionNoIdea},
 		{name: "server file", err: errors.New("execution failed"), action: sessiontxn.StmtActionNoIdea},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -583,7 +582,7 @@ func TestLoadDataLocalRetrySafety(t *testing.T) {
 			}}
 			// Upload contents may begin with a command byte. The failed upload
 			// must drain through the empty terminator while preserving the next
-			// command, even when the background reader is enabled.
+			// command.
 			input := &testutil.BytesConn{Buffer: *bytes.NewBuffer([]byte{
 				2, 0, 0, 1, mysql.ComQuery, 'x',
 				0, 0, 0, 2,
@@ -592,15 +591,11 @@ func TestLoadDataLocalRetrySafety(t *testing.T) {
 			buffered := serverutil.NewBufferedReadConn(input)
 			var output bytes.Buffer
 			cc := &clientConn{
-				capability: mysql.ClientLocalFiles,
-				alloc:      arena.NewAllocator(1024),
-				chunkAlloc: chunk.NewAllocator(),
-				pkt:        packetio.New(buffered),
-			}
-			if tt.readLoop {
-				cc.bufReadConn = buffered
-				cc.pkt.StartReadLoop()
-				t.Cleanup(func() { _ = buffered.Close() })
+				capability:  mysql.ClientLocalFiles,
+				alloc:       arena.NewAllocator(1024),
+				chunkAlloc:  chunk.NewAllocator(),
+				pkt:         packetio.New(buffered),
+				bufReadConn: buffered,
 			}
 			cc.pkt.SetBufWriter(bufio.NewWriter(&output))
 			attempts := 0

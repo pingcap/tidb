@@ -17,11 +17,11 @@ package util
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
 	"os"
-	"sync"
 	"testing"
 	"time"
 
@@ -29,61 +29,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// startReadActions keeps all buffered reads on the connection's one reader.
-func startReadActions(t *testing.T, conn *BufferedReadConn) chan func() {
-	t.Helper()
-	actions := make(chan func())
-	require.True(t, conn.StartReadLoop(func() {
-		for {
-			select {
-			case action := <-actions:
-				action()
-			case <-conn.Done():
-				return
-			}
-		}
-	}))
-	t.Cleanup(func() { _ = conn.Close() })
-	return actions
-}
-
-func runReadAction(t *testing.T, actions chan func(), action func()) {
-	t.Helper()
-	done := make(chan struct{})
-	select {
-	case actions <- func() { action(); close(done) }:
-	case <-time.After(time.Second):
-		t.Fatal("reader did not accept an action")
-	}
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("reader did not complete an action")
-	}
-}
-
 func TestBufferedReadConnIsAlive(t *testing.T) {
 	client, server := testutil.NewTCPConnPair(t)
 	conn := NewBufferedReadConn(server)
-	require.Equal(t, -1, conn.IsAlive())
-	actions := startReadActions(t, conn)
 	require.Equal(t, 1, conn.IsAlive())
-	require.False(t, conn.StartReadLoop(func() { t.Error("reader started twice") }))
 
 	payload := []byte("ping")
 	_, err := client.Write(payload)
 	require.NoError(t, err)
-	var got []byte
-	runReadAction(t, actions, func() {
-		got = make([]byte, len(payload))
-		_, err = io.ReadFull(conn, got)
-	})
+	got := make([]byte, len(payload))
+	_, err = io.ReadFull(conn, got)
 	require.NoError(t, err)
 	require.Equal(t, payload, got)
 	require.Equal(t, 1, conn.IsAlive())
 
 	require.NoError(t, client.Close())
-	runReadAction(t, actions, func() { _, err = conn.Peek(1) })
+	require.Eventually(t, func() bool { return conn.IsAlive() == 0 }, time.Second, time.Millisecond)
+	_, err = conn.Peek(1)
 	require.ErrorIs(t, err, io.EOF)
 	require.Equal(t, 0, conn.IsAlive())
 }
@@ -91,34 +53,19 @@ func TestBufferedReadConnIsAlive(t *testing.T) {
 func TestBufferedReadConnIsAliveAfterTLSClose(t *testing.T) {
 	clientTLS, serverTLS := testutil.NewTLSConnPair(t)
 	conn := NewBufferedReadConn(serverTLS)
-	actions := startReadActions(t, conn)
 	pending := []byte("next command")
 	_, err := clientTLS.Write(pending)
 	require.NoError(t, err)
 	require.NoError(t, clientTLS.CloseWrite())
 
-	// Prefetch without consuming protocol bytes until the TLS close_notify.
-	var buffered int
-	runReadAction(t, actions, func() {
-		for conn.Buffered() < conn.Size() {
-			if _, err = conn.Peek(conn.Buffered() + 1); err != nil {
-				break
-			}
-		}
-		buffered = conn.Buffered()
-	})
-	require.ErrorIs(t, err, io.EOF)
-	require.Equal(t, 0, conn.IsAlive())
-	require.Equal(t, len(pending), buffered)
+	require.Eventually(t, func() bool { return conn.IsAlive() == 0 }, time.Second, time.Millisecond)
+	require.Equal(t, len(pending), conn.Buffered())
 
-	var got []byte
-	runReadAction(t, actions, func() {
-		got = make([]byte, len(pending))
-		_, err = io.ReadFull(conn, got)
-	})
+	got := make([]byte, len(pending))
+	_, err = io.ReadFull(conn, got)
 	require.NoError(t, err)
 	require.Equal(t, pending, got)
-	runReadAction(t, actions, func() { _, err = conn.Read(make([]byte, 1)) })
+	_, err = conn.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF, "Peek must preserve EOF after buffered bytes are consumed")
 }
 
@@ -141,28 +88,24 @@ func TestBufferedReadConnPreservesPeekError(t *testing.T) {
 	terminal := errors.New("terminal transport error")
 	underlying := &errorAfterDataConn{Conn: server, err: terminal}
 	conn := NewBufferedReadConn(underlying)
-	actions := startReadActions(t, conn)
-	var got []byte
-	var err error
-	runReadAction(t, actions, func() { got, err = conn.Peek(8) })
+	got, err := conn.Peek(8)
 	require.ErrorIs(t, err, terminal)
 	require.Equal(t, "pending", string(got))
 	require.Equal(t, 0, conn.IsAlive())
-	runReadAction(t, actions, func() { got, err = conn.Peek(8) })
+	got, err = conn.Peek(8)
 	require.ErrorIs(t, err, terminal)
 	require.Equal(t, "pending", string(got))
-	runReadAction(t, actions, func() {
-		got = make([]byte, 7)
-		_, err = io.ReadFull(conn, got)
-	})
+
+	got = make([]byte, 7)
+	_, err = io.ReadFull(conn, got)
 	require.NoError(t, err)
 	require.Equal(t, "pending", string(got))
-	runReadAction(t, actions, func() { _, err = conn.Read(make([]byte, 1)) })
+	_, err = conn.Read(make([]byte, 1))
 	require.ErrorIs(t, err, terminal)
 	require.Equal(t, 1, underlying.reads, "Peek must not discard the terminal error")
 }
 
-func TestBufferedReadConnReadLoopPreservesDataAndDeadline(t *testing.T) {
+func TestBufferedReadConnPreservesDataAndDeadline(t *testing.T) {
 	for _, transport := range []string{"tcp", "tls"} {
 		t.Run(transport, func(t *testing.T) {
 			var client, server net.Conn
@@ -172,22 +115,18 @@ func TestBufferedReadConnReadLoopPreservesDataAndDeadline(t *testing.T) {
 				client, server = testutil.NewTCPConnPair(t)
 			}
 			conn := NewBufferedReadConn(server)
-			first := []byte("buffered before the read loop starts")
+			first := []byte("buffered before a probe")
 			_, err := client.Write(first)
 			require.NoError(t, err)
 			_, err = conn.Peek(len(first))
 			require.NoError(t, err)
-			actions := startReadActions(t, conn)
-			var got []byte
-			runReadAction(t, actions, func() {
-				got = make([]byte, len(first))
-				_, err = io.ReadFull(conn, got)
-			})
+			got := make([]byte, len(first))
+			_, err = io.ReadFull(conn, got)
 			require.NoError(t, err)
 			require.Equal(t, first, got)
 
 			require.NoError(t, conn.SetReadDeadline(time.Now()))
-			runReadAction(t, actions, func() { _, err = conn.Peek(1) })
+			_, err = conn.Peek(1)
 			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 			require.Equal(t, 1, conn.IsAlive(), "a wakeup timeout does not mean the peer is dead")
 
@@ -195,15 +134,14 @@ func TestBufferedReadConnReadLoopPreservesDataAndDeadline(t *testing.T) {
 			second := []byte("following packet")
 			_, err = client.Write(second)
 			require.NoError(t, err)
-			runReadAction(t, actions, func() {
-				got = make([]byte, len(second))
-				_, err = io.ReadFull(conn, got)
-			})
+
+			got = make([]byte, len(second))
+			_, err = io.ReadFull(conn, got)
 			require.NoError(t, err)
 			require.Equal(t, second, got)
 
 			require.NoError(t, conn.SetDeadline(time.Now()))
-			runReadAction(t, actions, func() { _, err = conn.Read(make([]byte, 1)) })
+			_, err = conn.Read(make([]byte, 1))
 			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 			require.Equal(t, 1, conn.IsAlive())
 		})
@@ -211,43 +149,36 @@ func TestBufferedReadConnReadLoopPreservesDataAndDeadline(t *testing.T) {
 }
 
 func TestBufferedReadConnAbortReads(t *testing.T) {
-	for _, beforeStart := range []bool{false, true} {
-		t.Run(map[bool]string{false: "running", true: "before start"}[beforeStart], func(t *testing.T) {
-			client, server := testutil.NewTCPConnPair(t)
-			conn := NewBufferedReadConn(server)
-			_, err := client.Write([]byte("pending"))
-			require.NoError(t, err)
-			_, err = conn.Peek(1)
-			require.NoError(t, err)
-			if beforeStart {
-				conn.AbortReads()
-			}
-			actions := startReadActions(t, conn)
-			conn.AbortReads()
-			require.ErrorIs(t, conn.SetReadDeadline(time.Time{}), os.ErrDeadlineExceeded)
-			require.ErrorIs(t, conn.SetReadDeadline(time.Now().Add(time.Hour)), os.ErrDeadlineExceeded)
-			runReadAction(t, actions, func() { _, err = conn.Read(make([]byte, 1)) })
-			require.ErrorIs(t, err, os.ErrDeadlineExceeded, "interrupt must also reject buffered bytes")
-			runReadAction(t, actions, func() { _, err = conn.Peek(1) })
-			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
-		})
-	}
+	t.Run("buffered", func(t *testing.T) {
+		client, server := testutil.NewTCPConnPair(t)
+		conn := NewBufferedReadConn(server)
+		_, err := client.Write([]byte("pending"))
+		require.NoError(t, err)
+		_, err = conn.Peek(1)
+		require.NoError(t, err)
+		conn.AbortReads()
+		conn.AbortReads()
+		require.ErrorIs(t, conn.SetPacketReadTimeout(time.Hour), os.ErrDeadlineExceeded)
+		require.ErrorIs(t, conn.SetReadDeadline(time.Time{}), os.ErrDeadlineExceeded)
+		require.ErrorIs(t, conn.SetReadDeadline(time.Now().Add(time.Hour)), os.ErrDeadlineExceeded)
+		_, err = conn.Read(make([]byte, 1))
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded, "interrupt must also reject buffered bytes")
+		_, err = conn.Peek(1)
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	})
 
 	t.Run("blocked read", func(t *testing.T) {
 		_, server := testutil.NewTCPConnPair(t)
 		underlying := &blockedReadConn{
-			Conn:          server,
-			readStarted:   make(chan struct{}),
-			releaseRead:   make(chan struct{}),
-			closeReturned: make(chan struct{}, 1),
+			Conn:        server,
+			readStarted: make(chan struct{}),
 		}
-		close(underlying.releaseRead)
 		conn := NewBufferedReadConn(underlying)
 		result := make(chan error, 1)
-		require.True(t, conn.StartReadLoop(func() {
+		go func() {
 			_, err := conn.Read(make([]byte, 1))
 			result <- err
-		}))
+		}()
 		t.Cleanup(func() { _ = conn.Close() })
 		// Read must pass its initial interruption check before KILL, so this
 		// case requires the transport deadline to wake the pending read.
@@ -256,6 +187,7 @@ func TestBufferedReadConnAbortReads(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("network reader did not start")
 		}
+		require.Equal(t, -1, conn.IsAlive())
 		conn.AbortReads()
 		select {
 		case err := <-result:
@@ -270,7 +202,6 @@ func TestBufferedReadConnPrefetchIsBounded(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
 	conn := NewBufferedReadConn(server)
-	actions := startReadActions(t, conn)
 	payload := bytes.Repeat([]byte("x"), conn.Size()+1)
 	writeDone := make(chan error, 1)
 	go func() {
@@ -279,15 +210,13 @@ func TestBufferedReadConnPrefetchIsBounded(t *testing.T) {
 		_ = client.Close()
 	}()
 	var err error
-	var buffered int
-	runReadAction(t, actions, func() {
-		for conn.Buffered() < conn.Size() {
-			if _, err = conn.Peek(conn.Buffered() + 1); err != nil {
-				break
-			}
+	for conn.Buffered() < conn.Size() {
+		if _, err = conn.Peek(conn.Buffered() + 1); err != nil {
+			break
 		}
-		buffered = conn.Buffered()
-	})
+	}
+	buffered := conn.Buffered()
+
 	require.NoError(t, err)
 	require.Equal(t, DefaultReaderSize, buffered)
 	select {
@@ -295,11 +224,10 @@ func TestBufferedReadConnPrefetchIsBounded(t *testing.T) {
 		t.Fatal("prefetch exceeded the fixed buffer capacity")
 	default:
 	}
-	runReadAction(t, actions, func() { _, err = conn.Peek(conn.Size() + 1) })
+	_, err = conn.Peek(conn.Size() + 1)
 	require.ErrorIs(t, err, bufio.ErrBufferFull)
 	require.Equal(t, 1, conn.IsAlive(), "buffer capacity is not a connection error")
-	var got []byte
-	runReadAction(t, actions, func() { got, err = io.ReadAll(conn) })
+	got, err := io.ReadAll(conn)
 	require.NoError(t, err)
 	require.Equal(t, payload, got)
 	require.NoError(t, <-writeDone)
@@ -310,14 +238,14 @@ func TestBufferedReadConnConcurrentReadAndIsAlive(t *testing.T) {
 	client, server := testutil.NewTCPConnPair(t)
 	conn := NewBufferedReadConn(server)
 	readDone := make(chan error, 1)
-	require.True(t, conn.StartReadLoop(func() {
+	go func() {
 		_, err := io.Copy(io.Discard, conn)
 		readDone <- err
-	}))
+	}()
 	t.Cleanup(func() { _ = conn.Close() })
 	payload := bytes.Repeat([]byte("x"), 4096)
 	for range 100 {
-		require.Equal(t, 1, conn.IsAlive())
+		require.NotZero(t, conn.IsAlive())
 		_, err := client.Write(payload)
 		require.NoError(t, err)
 	}
@@ -333,81 +261,122 @@ func TestBufferedReadConnConcurrentReadAndIsAlive(t *testing.T) {
 
 type blockedReadConn struct {
 	net.Conn
-	readStarted   chan struct{}
-	releaseRead   chan struct{}
-	closeReturned chan struct{}
+	readStarted chan struct{}
 }
 
 func (c *blockedReadConn) Read(b []byte) (int, error) {
 	close(c.readStarted)
-	<-c.releaseRead
 	return c.Conn.Read(b)
 }
 
-func (c *blockedReadConn) Close() error {
-	err := c.Conn.Close()
-	c.closeReturned <- struct{}{}
-	return err
+// splitRecordConn holds back the tail of a real encrypted record.
+type splitRecordConn struct {
+	net.Conn
+	split bool
+	tail  []byte
 }
 
-func TestBufferedReadConnCloseWaitsForReadLoop(t *testing.T) {
-	client, server := net.Pipe()
-	defer client.Close()
-	underlying := &blockedReadConn{
-		Conn:          server,
-		readStarted:   make(chan struct{}),
-		releaseRead:   make(chan struct{}),
-		closeReturned: make(chan struct{}, 2),
+func (c *splitRecordConn) Write(p []byte) (int, error) {
+	if !c.split {
+		return c.Conn.Write(p)
 	}
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(underlying.releaseRead) }) }
-	defer release()
-	conn := NewBufferedReadConn(underlying)
-	require.True(t, conn.StartReadLoop(func() { _, _ = conn.Peek(1) }))
-	select {
-	case <-underlying.readStarted:
-	case <-time.After(time.Second):
-		t.Fatal("network reader did not start")
-	}
-	closeDone := make(chan error, 2)
-	for range 2 {
-		go func() { closeDone <- conn.Close() }()
-	}
-	for range 2 {
-		select {
-		case <-underlying.closeReturned:
-		case <-time.After(time.Second):
-			t.Fatal("underlying connection was not closed")
-		}
-	}
-	select {
-	case <-conn.Done():
-	default:
-		t.Fatal("Close did not signal packet waiters")
-	}
-	select {
-	case <-closeDone:
-		t.Fatal("Close returned before the network reader exited")
-	default:
-	}
-	release()
-	for range 2 {
-		select {
-		case err := <-closeDone:
-			require.NoError(t, err)
-		case <-time.After(time.Second):
-			t.Fatal("Close did not wait for the network reader to exit")
-		}
-	}
-	require.Equal(t, 0, conn.IsAlive())
+	c.split = false
+	c.tail = bytes.Clone(p[8:])
+	_, err := c.Conn.Write(p[:8])
+	return len(p), err
 }
 
-func TestBufferedReadConnStartReadLoopAfterClose(t *testing.T) {
-	_, server := testutil.NewTCPConnPair(t)
+func TestTLSProbe(t *testing.T) {
+	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+		for _, scenario := range []string{"split", "notify", "notify and FIN", "FIN", "partial FIN", "pipeline", "concurrent"} {
+			t.Run(tls.VersionName(version)+"/"+scenario, func(t *testing.T) {
+				raw, server := testutil.NewTCPConnPair(t)
+				wire := &splitRecordConn{Conn: raw}
+				client, secured := testutil.HandshakeTLS(t, wire, NewBufferedReadConn(server), version)
+				conn := NewBufferedReadConn(secured)
+				payload := []byte("select value from t where id=1")
+				write := func() {
+					_, err := client.Write(payload)
+					require.NoError(t, err)
+				}
+				read := func() {
+					got := make([]byte, len(payload))
+					_, err := io.ReadFull(conn, got)
+					require.NoError(t, err)
+					require.Equal(t, payload, got)
+				}
+				switch scenario {
+				case "split", "partial FIN":
+					wire.split = true
+					write()
+					require.NotEmpty(t, wire.tail)
+					if scenario == "split" {
+						if conn.sc != nil {
+							require.Eventually(t, func() bool { return probeConnAliveDetailed(conn.sc) == probeAliveData }, time.Second, time.Millisecond)
+						}
+						start := time.Now()
+						alive := conn.IsAlive()
+						elapsed := time.Since(start)
+						require.Equal(t, 1, alive)
+						if conn.sc != nil {
+							require.Less(t, elapsed, 2*time.Millisecond)
+							require.Equal(t, probeAliveEmpty, probeConnAliveDetailed(conn.sc))
+						}
+						_, err := raw.Write(wire.tail)
+						require.NoError(t, err)
+						read()
+						return
+					}
+					require.NoError(t, raw.Close())
+				case "FIN":
+					require.NoError(t, raw.Close())
+				case "notify", "notify and FIN", "pipeline":
+					if scenario == "pipeline" {
+						write()
+						write()
+					}
+					require.NoError(t, client.CloseWrite())
+					if scenario == "notify and FIN" {
+						require.NoError(t, raw.Close())
+					}
+				case "concurrent":
+					done := make(chan error, 1)
+					go func() { _, err := io.Copy(io.Discard, conn); done <- err }()
+					for range 100 {
+						write()
+						require.NotZero(t, conn.IsAlive())
+					}
+					require.NoError(t, client.CloseWrite())
+					require.NoError(t, <-done)
+				}
+				require.Eventually(t, func() bool { return conn.IsAlive() == 0 }, time.Second, time.Millisecond)
+				if scenario == "pipeline" {
+					read()
+					read()
+					_, err := conn.Read(make([]byte, 1))
+					require.ErrorIs(t, err, io.EOF)
+				}
+			})
+		}
+	}
+}
+
+func TestSetPacketReadTimeout(t *testing.T) {
+	client, server := testutil.NewTCPConnPair(t)
 	conn := NewBufferedReadConn(server)
-	require.NoError(t, conn.Close())
-	require.False(t, conn.StartReadLoop(func() { t.Error("closed connection started a reader") }))
-	require.Equal(t, 0, conn.IsAlive())
-	_, err := conn.Peek(1)
-	require.ErrorIs(t, err, net.ErrClosed)
+	require.NoError(t, conn.SetPacketReadTimeout(50*time.Millisecond))
+	first := conn.netDeadline
+	require.NoError(t, conn.SetPacketReadTimeout(time.Second))
+	require.Equal(t, first, conn.netDeadline)
+	_, err := client.Write([]byte{1, 0})
+	require.NoError(t, err)
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		_, _ = client.Write([]byte{0, 0})
+	}()
+	var header [4]byte
+	_, err = io.ReadFull(conn, header[:])
+	require.NoError(t, err)
+	require.Equal(t, [4]byte{1}, header)
+	require.Equal(t, conn.deadline, conn.netDeadline)
 }

@@ -2216,8 +2216,7 @@ func setResourceGroupTaggerForMultiStmtPrefetch(snapshot kv.Snapshot, sqls strin
 
 // setSQLKillerConnectionAlive installs a connection-liveness probe on the
 // session SQLKiller for execution checkpoints such as HandleSignal and the
-// slow pre-commit backstop. The probe reads the connection reader's atomic
-// liveness state; it does not start a separate monitor for each statement.
+// slow pre-commit backstop. The probe checks the transport on demand.
 func (cc *clientConn) setSQLKillerConnectionAlive() func() {
 	sessVars := cc.ctx.GetSessionVars()
 	isAlive := cc.isConnectionAlive

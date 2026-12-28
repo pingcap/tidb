@@ -1466,7 +1466,6 @@ func TestKillConnectionReadCannotBeReset(t *testing.T) {
 	defer client.Close()
 	bufReadConn := serverutil.NewBufferedReadConn(server)
 	pkt := packetio.New(bufReadConn)
-	pkt.StartReadLoop()
 	conn.bufReadConn = bufReadConn
 	conn.pkt = pkt
 	defer conn.Close()
@@ -2634,11 +2633,7 @@ func TestChangeUserAuthSwitch(t *testing.T) {
 				brc := serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: input})
 				pkt := packetio.New(brc)
 				pkt.SetBufWriter(bufio.NewWriter(&output))
-				// Cover both synchronous authentication and the post-handshake reader.
-				if emptyPlugin {
-					pkt.StartReadLoop()
-					t.Cleanup(func() { require.NoError(t, brc.Close()) })
-				}
+
 				cc := &clientConn{
 					connectionID: 1,
 					alloc:        arena.NewAllocator(1024),
@@ -2732,11 +2727,7 @@ func TestChangeUserAuthSwitch(t *testing.T) {
 				cc.pkt.SetBufWriter(bufio.NewWriter(&output))
 				cc.pkt.SetSequence(0)
 				output.Reset()
-				if emptyPlugin {
-					cc.pkt.StartReadLoop()
-					nextConn := cc.bufReadConn
-					t.Cleanup(func() { require.NoError(t, nextConn.Close()) })
-				}
+
 				initialAuth = scramble(testCase.plugin, testCase.password)
 				data = append([]byte(nextUser), 0, byte(len(initialAuth)))
 				data = append(data, initialAuth...)

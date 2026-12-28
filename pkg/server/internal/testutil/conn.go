@@ -54,6 +54,12 @@ func NewTCPConnPair(t testing.TB) (client, server net.Conn) {
 func NewTLSConnPair(t testing.TB) (clientTLS, serverTLS *tls.Conn) {
 	t.Helper()
 	client, server := NewTCPConnPair(t)
+	return HandshakeTLS(t, client, server, 0)
+}
+
+// HandshakeTLS establishes TLS over the supplied transports, optionally pinning the protocol version.
+func HandshakeTLS(t testing.TB, client, server net.Conn, version uint16) (clientTLS, serverTLS *tls.Conn) {
+	t.Helper()
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	certificate := &x509.Certificate{
@@ -71,6 +77,8 @@ func NewTLSConnPair(t testing.TB) (clientTLS, serverTLS *tls.Conn) {
 	roots := x509.NewCertPool()
 	roots.AddCert(parsed)
 	serverTLS = tls.Server(server, &tls.Config{
+		MinVersion:   version,
+		MaxVersion:   version,
 		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: privateKey}},
 	})
 	clientTLS = tls.Client(client, &tls.Config{RootCAs: roots, ServerName: "localhost"})

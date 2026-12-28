@@ -61,7 +61,6 @@ const defaultWriterSize = 16 * 1024
 // PacketIO is a helper to read and write data in packet format.
 // MySQL Packets: https://dev.mysql.com/doc/internals/en/mysql-packet.html
 type PacketIO struct {
-	readLoop         *packetReadLoop
 	bufReadConn      *util.BufferedReadConn
 	bufWriter        *bufio.Writer
 	compressedWriter *compressedWriter
@@ -75,6 +74,7 @@ type PacketIO struct {
 	zstdLevel            zstd.EncoderLevel
 	sequence             uint8
 	compressedSequence   uint8
+	readHeader           [4]byte
 }
 
 // New creates a new PacketIO reading from the given *util.BufferedReadConn,
@@ -134,7 +134,6 @@ func (p *PacketIO) SetCompressionAlgorithm(ca int) {
 }
 
 // SetBufferedReadConn sets the BufferedReadConn of PacketIO.
-// The connection must be set before StartReadLoop.
 func (p *PacketIO) SetBufferedReadConn(bufReadConn *util.BufferedReadConn) {
 	p.bufReadConn = bufReadConn
 	p.bufWriter = bufio.NewWriterSize(bufReadConn, defaultWriterSize)
@@ -146,21 +145,18 @@ func (p *PacketIO) SetReadTimeout(timeout time.Duration) {
 }
 
 func (p *PacketIO) readOnePacket() ([]byte, error) {
-	var header [4]byte
-	r := io.NopCloser(p.bufReadConn)
+	header := p.readHeader[:]
 	if p.readTimeout > 0 {
-		if err := p.bufReadConn.SetReadDeadline(time.Now().Add(p.readTimeout)); err != nil {
+		if err := p.bufReadConn.SetPacketReadTimeout(p.readTimeout); err != nil {
 			return nil, err
 		}
 	}
-	if p.compressionAlgorithm == mysql.CompressionNone {
-		if _, err := io.ReadFull(r, header[:]); err != nil {
-			return nil, errors.Trace(err)
-		}
-	} else {
-		if _, err := io.ReadFull(p.compressedReader, header[:]); err != nil {
-			return nil, errors.Trace(err)
-		}
+	var r io.Reader = p.bufReadConn
+	if p.compressionAlgorithm != mysql.CompressionNone {
+		r = p.compressedReader
+	}
+	if _, err := io.ReadFull(r, header); err != nil {
+		return nil, errors.Trace(err)
 	}
 
 	length := int(uint32(header[0]) | uint32(header[1])<<8 | uint32(header[2])<<16)
@@ -185,22 +181,18 @@ func (p *PacketIO) readOnePacket() ([]byte, error) {
 	}
 
 	data := make([]byte, length)
-	if p.readTimeout > 0 {
+	var buffered int
+	if p.compressionAlgorithm != mysql.CompressionNone {
+		buffered = len(p.compressedReader.data) - p.compressedReader.pos
+	} else {
+		buffered = p.bufReadConn.Buffered()
+	}
+	if p.readTimeout > 0 && length > buffered {
 		if err := p.bufReadConn.SetReadDeadline(time.Now().Add(p.readTimeout)); err != nil {
 			return nil, err
 		}
 	}
-	if p.compressionAlgorithm == mysql.CompressionNone {
-		if _, err := io.ReadFull(r, data); err != nil {
-			return nil, errors.Trace(err)
-		}
-	} else {
-		if _, err := io.ReadFull(p.compressedReader, data); err != nil {
-			return nil, errors.Trace(err)
-		}
-	}
-	err := r.Close()
-	if err != nil {
+	if _, err := io.ReadFull(r, data); err != nil {
 		return nil, errors.Trace(err)
 	}
 	return data, nil
@@ -211,17 +203,8 @@ func (p *PacketIO) SetMaxAllowedPacket(maxAllowedPacket uint64) {
 	p.maxAllowedPacket = maxAllowedPacket
 }
 
-// ReadPacket reads a handshake or continuation payload. After StartReadLoop,
-// the protocol reader decodes it without treating its first byte as a command.
+// ReadPacket reads a command, handshake or continuation payload.
 func (p *PacketIO) ReadPacket() ([]byte, error) {
-	if p.readLoop != nil {
-		result := p.requestRead(readPacketPayload)
-		return result.data, result.err
-	}
-	return p.readPacket()
-}
-
-func (p *PacketIO) readPacket() ([]byte, error) {
 	p.accumulatedLength = 0
 	if p.readTimeout == 0 {
 		if err := p.bufReadConn.SetReadDeadline(time.Time{}); err != nil {

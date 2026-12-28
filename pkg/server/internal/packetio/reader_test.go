@@ -20,7 +20,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"sync"
 	"testing"
 	"time"
 
@@ -32,7 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPacketIOReadLoopContinuations(t *testing.T) {
+func TestPacketIOContinuations(t *testing.T) {
 	for _, compression := range []int{mysql.CompressionNone, mysql.CompressionZlib, mysql.CompressionZstd} {
 		t.Run(fmt.Sprint(compression), func(t *testing.T) {
 			client, server := net.Pipe()
@@ -47,7 +46,6 @@ func TestPacketIOReadLoopContinuations(t *testing.T) {
 			}
 			p.SetReadTimeout(3 * time.Second)
 			peer.SetReadTimeout(3 * time.Second)
-			p.StartReadLoop()
 			// Continuation bytes can look like commands. Both chunks and the
 			// empty terminator may share a compressed envelope.
 			upload := []byte{mysql.ComQuit, mysql.ComQuery, 'x'}
@@ -106,13 +104,12 @@ func TestPacketIOReadLoopContinuations(t *testing.T) {
 	}
 }
 
-func TestPacketIOReadLoopDeadline(t *testing.T) {
+func TestPacketIODeadline(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
 	conn := util.NewBufferedReadConn(server)
 	defer conn.Close()
 	p := New(conn)
-	p.StartReadLoop()
 	p.SetReadTimeout(20 * time.Millisecond)
 	_, err := p.ReadPacket()
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
@@ -123,7 +120,7 @@ func TestPacketIOReadLoopDeadline(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 }
 
-func TestPacketIOReadLoopCommandValidation(t *testing.T) {
+func TestPacketIOCommandValidation(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		wire    []byte
@@ -138,9 +135,6 @@ func TestPacketIOReadLoopCommandValidation(t *testing.T) {
 			conn := util.NewBufferedReadConn(&testutil.BytesConn{Buffer: *bytes.NewBuffer(tt.wire)})
 			defer conn.Close()
 			p := New(conn)
-			p.StartReadLoop()
-			// Update policy after startup; the reader must use this request's
-			// limit rather than a snapshot taken at handshake time.
 			p.SetMaxAllowedPacket(4)
 			p.SetReadTimeout(time.Second)
 			_, err := p.ReadCommand()
@@ -149,12 +143,11 @@ func TestPacketIOReadLoopCommandValidation(t *testing.T) {
 	}
 }
 
-func TestPacketIOReadLoopClose(t *testing.T) {
+func TestPacketIOClose(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
 	conn := util.NewBufferedReadConn(server)
 	p := New(conn)
-	p.StartReadLoop()
 	result := make(chan error, 1)
 	go func() {
 		_, err := p.ReadCommand()
@@ -163,76 +156,13 @@ func TestPacketIOReadLoopClose(t *testing.T) {
 	require.NoError(t, conn.Close())
 	select {
 	case err := <-result:
-		require.ErrorIs(t, err, net.ErrClosed)
+		require.True(t, errors.ErrorEqual(err, net.ErrClosed) || errors.ErrorEqual(err, io.ErrClosedPipe), "%v", err)
 	case <-time.After(time.Second):
 		t.Fatal("Close did not stop the command reader")
 	}
 }
 
-type panicReadConn struct {
-	net.Conn
-}
-
-func (*panicReadConn) Read([]byte) (int, error) {
-	panic("injected reader panic")
-}
-
-func TestPacketIOReadLoopPanic(t *testing.T) {
-	for _, source := range []string{"transport", "decoder"} {
-		for _, readKind := range []string{"command", "continuation"} {
-			t.Run(source+"/"+readKind, func(t *testing.T) {
-				client, server := net.Pipe()
-				defer client.Close()
-				panicking := &panicReadConn{Conn: server}
-				var transport net.Conn = panicking
-				if source == "decoder" {
-					transport = server
-				}
-				conn := util.NewBufferedReadConn(transport)
-				defer conn.Close()
-				p := New(conn)
-				if source == "decoder" {
-					p.SetCompressionAlgorithm(mysql.CompressionZlib)
-					// Panic only when a request reaches the compressed decoder.
-					p.compressedReader.r = panicking
-				}
-				p.StartReadLoop()
-				result := make(chan error, 1)
-				go func() {
-					var err error
-					if readKind == "command" {
-						_, err = p.ReadCommand()
-					} else {
-						_, err = p.ReadPacket()
-					}
-					result <- err
-				}()
-				select {
-				case err := <-result:
-					require.ErrorIs(t, err, net.ErrClosed)
-				case <-time.After(time.Second):
-					t.Fatal("reader panic did not release the packet waiter")
-				}
-				require.Eventually(t, func() bool { return conn.IsAlive() == 0 }, time.Second, time.Millisecond)
-				select {
-				case <-conn.Done():
-					t.Fatal("reader panic must leave connection cleanup to its owner")
-				default:
-				}
-				closed := make(chan error, 1)
-				go func() { closed <- conn.Close() }()
-				select {
-				case err := <-closed:
-					require.NoError(t, err)
-				case <-time.After(time.Second):
-					t.Fatal("Close did not join the panicked reader")
-				}
-			})
-		}
-	}
-}
-
-func TestPacketIOReadLoopMultiPacket(t *testing.T) {
+func TestPacketIOMultiPacket(t *testing.T) {
 	for _, compression := range []int{mysql.CompressionNone, mysql.CompressionZlib, mysql.CompressionZstd} {
 		t.Run(fmt.Sprint(compression), func(t *testing.T) {
 			client, server := net.Pipe()
@@ -247,7 +177,6 @@ func TestPacketIOReadLoopMultiPacket(t *testing.T) {
 			}
 			p.SetReadTimeout(5 * time.Second)
 			p.SetMaxAllowedPacket(mysql.MaxPayloadLen + 1)
-			p.StartReadLoop()
 			payload := make([]byte, mysql.MaxPayloadLen+1)
 			payload[0], payload[len(payload)-1] = mysql.ComQuery, 'x'
 			written := make(chan error, 1)
@@ -269,15 +198,12 @@ func TestPacketIOReadLoopMultiPacket(t *testing.T) {
 }
 
 // dataAndTimeoutConn models a TLS read that returns application data and a
-// timeout from an incomplete following alert. Its first read waits for the
-// requester's wake deadline, so the command request is queued before Peek ends.
+// timeout from an incomplete following alert.
 type dataAndTimeoutConn struct {
 	net.Conn
-	started chan struct{}
-	wake    chan struct{}
-	wire    []byte
-	once    sync.Once
-	read    bool
+	wire []byte
+
+	read bool
 }
 
 func (c *dataAndTimeoutConn) Read(data []byte) (int, error) {
@@ -287,40 +213,29 @@ func (c *dataAndTimeoutConn) Read(data []byte) (int, error) {
 		return n, io.EOF
 	}
 	c.read = true
-	close(c.started)
-	<-c.wake
 	n := copy(data, c.wire[:5])
 	c.wire = c.wire[n:]
 	return n, os.ErrDeadlineExceeded
 }
 
-func (c *dataAndTimeoutConn) SetReadDeadline(deadline time.Time) error {
-	if !deadline.IsZero() && !deadline.After(time.Now()) {
-		c.once.Do(func() { close(c.wake) })
-	}
-	return nil
-}
-
-func TestPacketIOReadLoopCachedWakeTimeout(t *testing.T) {
+func TestPacketIOCachedTimeout(t *testing.T) {
 	for _, payload := range [][]byte{{mysql.ComPing}, {mysql.ComQuery, 'x'}} {
 		t.Run(fmt.Sprint(len(payload)), func(t *testing.T) {
 			client, server := net.Pipe()
 			defer client.Close()
 			underlying := &dataAndTimeoutConn{
-				Conn: server, started: make(chan struct{}), wake: make(chan struct{}),
-				wire: append([]byte{byte(len(payload)), 0, 0, 0}, payload...),
+				Conn: server, wire: append([]byte{byte(len(payload)), 0, 0, 0}, payload...),
 			}
 			conn := util.NewBufferedReadConn(underlying)
 			defer conn.Close()
 			p := New(conn)
-			p.StartReadLoop()
-			<-underlying.started
+			require.Equal(t, 1, conn.IsAlive())
 			command, err := p.ReadCommand()
 			require.NoError(t, err)
 			require.Equal(t, payload[0], command.Type)
 			require.Equal(t, payload[1:], command.Data)
 			require.Eventually(t, func() bool { return conn.IsAlive() == 0 }, time.Second, time.Millisecond,
-				"a cached wake timeout must not stop EOF detection while the command executes")
+				"a cached timeout must not stop EOF detection while the command executes")
 		})
 	}
 }
