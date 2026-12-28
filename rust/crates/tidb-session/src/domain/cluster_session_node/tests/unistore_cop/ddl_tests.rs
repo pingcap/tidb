@@ -5789,6 +5789,8 @@ fn concurrent_create_tables_go_through_one_submit_loop() {
 /// renames, RECOVER finds the drop by name or BY JOB, and GC is on again.
 #[test]
 fn flashback_and_recover_table_bring_a_dropped_table_back_as_go() {
+    // The read-only job's transaction scan needs a status port.
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return(true)");
     let (stack, _users) = cop_backed_stack();
     let mut session = stack
         .factory
@@ -5845,6 +5847,17 @@ fn flashback_and_recover_table_bring_a_dropped_table_back_as_go() {
          where table_name = 'rt2' and job_type = 'drop table' order by job_id desc limit 1",
     );
     let job = &job[0][0];
+    // Go refuses a read-only database before it submits a job.
+    query(&mut session, "alter database test read only = 1");
+    assert_eq!(
+        query_error(&mut session, &format!("recover table by job {job}")),
+        (3989, "Schema 'test' is in read only mode.".to_owned())
+    );
+    assert_eq!(
+        query(&mut session, "admin show ddl jobs 1")[0][3],
+        "modify schema read only"
+    );
+    query(&mut session, "alter database test read only = 0");
     query(&mut session, &format!("recover table by job {job}"));
     assert_eq!(query(&mut session, "show tables in test"), [["rt2"]]);
     assert_eq!(
