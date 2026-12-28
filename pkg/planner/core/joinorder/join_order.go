@@ -22,8 +22,10 @@ import (
 	"math/bits"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -414,6 +416,155 @@ func (j *joinOrderDP) optimize() (base.LogicalPlan, error) {
 	return plan, nil
 }
 
+// dpSearch is the state of the DP search of one join group. The search does
+// not stop when it gets too large or takes too long; it does less work from
+// there, in two steps:
+//
+//  1. Left-deep: the rest of the subsets only try the joins that have a single
+//     input on one side, which is k joins for a subset of k inputs, not 2^k.
+//  2. Collapse: the best plans found so far for the largest subsets become
+//     inputs themselves, and the search starts again, left-deep, on the fewer
+//     inputs that are left.
+//
+// Each step starts after dpMaxCandidateJoins more candidate joins, or when
+// planning has used a part of max_execution_time: one half for the first step,
+// three quarters for the second.
+type dpSearch struct {
+	ctx base.PlanContext
+	// tables is the number of tables of the join group, for the warnings.
+	tables int
+	// visited counts the pairs of subsets, for the kill check.
+	visited uint64
+	// built counts the candidate joins built in the current step, and
+	// totalBuilt in the whole search.
+	built, totalBuilt uint64
+	// leftDeep is set from the first step on, exhausted when the round is over
+	// and its plans have to be collapsed.
+	leftDeep, exhausted bool
+	// outOfTime is set when the second deadline has passed: the inputs that
+	// are left are then connected by the greedy algorithm.
+	outOfTime bool
+	// The deadlines of the two steps, if the statement has a time limit.
+	hasDeadline                    bool
+	leftDeepAt, collapseAt         time.Time
+	warnedLeftDeep, warnedCollapse bool
+}
+
+// dpTimeCheckBuiltMask makes the DP search look at the kill signal and the
+// clock once every 256 candidate joins it builds, about every 3 milliseconds,
+// as well as every dpKillCheckMask+1 pairs it visits.
+const dpTimeCheckBuiltMask = 1<<8 - 1
+
+// dpMaxLeftDeepNodes is the largest join group the DP search takes when it is
+// left-deep from the start: it visits n*2^n pairs then, 21 million for 20 nodes.
+const dpMaxLeftDeepNodes = 20
+
+// dpMaxTotalCandidateJoins is the number of candidate joins the DP search may
+// build over all of its rounds. Beyond it, the inputs that are left are
+// connected by the greedy algorithm.
+const dpMaxTotalCandidateJoins = 4 * dpMaxCandidateJoins
+
+func newDPSearch(ctx base.PlanContext, tables int) *dpSearch {
+	s := &dpSearch{ctx: ctx, tables: tables}
+	vars := ctx.GetSessionVars()
+	failpoint.Inject("dpSearchOutOfTime", func(val failpoint.Value) {
+		// 1: the first deadline has passed, 2: both have.
+		s.hasDeadline = true
+		s.leftDeepAt = vars.StartTime
+		s.collapseAt = vars.StartTime
+		if val.(int) < 2 {
+			s.collapseAt = time.Now().Add(time.Hour)
+		}
+		failpoint.Return(s)
+	})
+	limit := vars.GetMaxExecutionTime()
+	// A MAX_EXECUTION_TIME hint takes any uint64; a limit that does not fit in a
+	// time.Duration is further away than any search runs.
+	if limit == 0 || limit > uint64(math.MaxInt64/int64(time.Millisecond)) || vars.StartTime.IsZero() {
+		return s
+	}
+	d := time.Duration(limit) * time.Millisecond
+	s.hasDeadline = true
+	s.leftDeepAt = vars.StartTime.Add(d / 2)
+	s.collapseAt = vars.StartTime.Add(d / 4 * 3)
+	return s
+}
+
+func (s *dpSearch) warn(warned *bool, cause, effect string) {
+	if *warned {
+		return
+	}
+	*warned = true
+	s.ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf(
+		"the DP join reorder search of %d tables %s, %s", s.tables, cause, effect))
+}
+
+const (
+	dpCauseSize = "is too large"
+	dpCauseTime = "has used too much of max_execution_time"
+)
+
+// reduce moves the search one step on.
+func (s *dpSearch) reduce(cause string) {
+	s.built = 0
+	if !s.leftDeep {
+		s.leftDeep = true
+		s.warn(&s.warnedLeftDeep, cause, "the rest of it only tries joins with a single table or partial plan on one side")
+		return
+	}
+	s.exhausted = true
+	if s.outOfTime {
+		s.warn(&s.warnedCollapse, cause, "its best partial plans are kept and the greedy algorithm joins them")
+		return
+	}
+	s.warn(&s.warnedCollapse, cause, "its best partial plans are kept and the search goes on with them")
+}
+
+// checkTime moves the search on when a deadline has passed.
+func (s *dpSearch) checkTime() {
+	if !s.hasDeadline {
+		return
+	}
+	now := time.Now()
+	if now.After(s.collapseAt) {
+		s.outOfTime = true
+		for !s.exhausted {
+			s.reduce(dpCauseTime)
+		}
+	} else if !s.leftDeep && now.After(s.leftDeepAt) {
+		s.reduce(dpCauseTime)
+	}
+}
+
+// visit counts a pair of subsets. The search is exponential in the number of
+// nodes, so it has to notice when the statement is killed. Every pair counts,
+// also the ones that are skipped: most pairs of a sparse join group are.
+func (s *dpSearch) visit() error {
+	if s.visited++; s.visited&dpKillCheckMask == 0 {
+		if err := s.ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
+			return err
+		}
+		s.checkTime()
+	}
+	return nil
+}
+
+// build counts a candidate join. A dense join group builds a join for most of
+// the pairs it visits, so the kill signal and the clock are checked here too.
+func (s *dpSearch) build() error {
+	s.totalBuilt++
+	if s.built++; s.built > dpMaxCandidateJoins {
+		s.reduce(dpCauseSize)
+	}
+	if s.totalBuilt&dpTimeCheckBuiltMask == 0 {
+		if err := s.ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
+			return err
+		}
+		s.checkTime()
+	}
+	return nil
+}
+
 func (j *joinOrderDP) optimizeWithDetector(detector *ConflictDetector, nodes []*Node) (base.LogicalPlan, bool, error) {
 	if len(nodes) == 0 {
 		return nil, false, errors.New("internal error: join group has no nodes")
@@ -421,38 +572,127 @@ func (j *joinOrderDP) optimizeWithDetector(detector *ConflictDetector, nodes []*
 	if len(nodes) == 1 {
 		return nodes[0].p, true, nil
 	}
-
-	nodeCount := len(nodes)
-	if nodeCount > dpMaxNodes {
+	// The search visits about 3^n/2 pairs of subsets, or n*2^n when it is
+	// left-deep, and keeps a plan for each of the 2^n subsets.
+	if len(nodes) > dpMaxLeftDeepNodes {
 		return nil, false, errDPSearchTooLarge
 	}
+	s := newDPSearch(j.ctx, len(nodes))
+	if len(nodes) > dpMaxNodes {
+		s.reduce(dpCauseSize)
+	}
 
-	bestPlan := make([]*Node, 1<<uint(nodeCount))
-	for _, node := range nodes {
-		// NOTE: Because hints are currently not effective in DP, the node here must be a single leaf vertex(i.e., only one bit is set to 1 and the rest are 0).
-		// Therefore, we can directly use node.bitSet as the mask. If hint support is added in the future, this part must be updated accordingly.
-		mask, err := node.bitSet.GetSmallUInt64()
+	for {
+		bestPlan, err := j.searchRound(s, detector, nodes)
 		if err != nil {
 			return nil, false, err
 		}
-		bestPlan[mask] = node
+		if !s.exhausted {
+			return j.finishRound(detector, nodes, bestPlan)
+		}
+		// Collapse: go on with the best plans of the largest subsets as inputs.
+		forest := dpForest(detector, nodes, bestPlan)
+		if len(forest) >= len(nodes) {
+			// Nothing to keep: no join was finished.
+			return nil, false, errDPSearchTooLarge
+		}
+		if len(forest) == 1 {
+			return forest[0].p, true, nil
+		}
+		nodes = forest
+		if s.outOfTime || s.totalBuilt > dpMaxTotalCandidateJoins {
+			return j.connectGreedy(detector, nodes)
+		}
+		s.exhausted = false
+		s.built = 0
+	}
+}
+
+// connectGreedy connects the inputs that are left with the greedy algorithm.
+func (j *joinOrderDP) connectGreedy(detector *ConflictDetector, nodes []*Node) (base.LogicalPlan, bool, error) {
+	slices.SortStableFunc(nodes, func(a, b *Node) int {
+		return cmp.Compare(a.cumCost, b.cumCost)
+	})
+	cartesianFactor := j.ctx.GetSessionVars().CartesianJoinOrderThreshold
+	allowNoEQ := cartesianFactor > 0 && j.group.allInnerJoin
+	greedy := newJoinOrderGreedy(j.ctx, j.group)
+	root, err := greedy.optimizeWithStart(detector, nodes, 0, cartesianFactor, allowNoEQ)
+	if err != nil || root == nil {
+		return nil, false, err
+	}
+	return root.p, true, nil
+}
+
+// searchRound runs the DP search over nodes, which are the leaves of the join
+// group in the first round and partial plans and leaves after a collapse. It
+// returns the best plan of each subset of nodes: subset i has the nodes whose
+// index is a bit of i. The round is over early when s.exhausted is set.
+func (j *joinOrderDP) searchRound(s *dpSearch, detector *ConflictDetector, nodes []*Node) ([]*Node, error) {
+	nodeCount := len(nodes)
+	bestPlan := make([]*Node, 1<<uint(nodeCount))
+	for i, node := range nodes {
+		bestPlan[uint64(1)<<uint(i)] = node
 	}
 
 	cartesianFactor := j.ctx.GetSessionVars().CartesianJoinOrderThreshold
+	// tryJoin builds the join of the best plans of left and right, if it can
+	// be the best plan of subset.
+	tryJoin := func(subset, left, right uint64) error {
+		leftPlan := bestPlan[left]
+		rightPlan := bestPlan[right]
+		if leftPlan == nil || rightPlan == nil {
+			// leftPlan or rightPlan will be nil if there is no valid join order for the corresponding subset,
+			// for example, when the subset contains two nodes but they cannot be joined together.
+			return nil
+		}
+
+		var checkResult *CheckConnectionResult
+		var newNode *Node
+		var err error
+		if cartesianFactor > 0 {
+			checkResult, newNode, err = checkConnectionAndMakeJoin(detector, leftPlan, rightPlan, j.group.vertexHints, true)
+		} else {
+			// A join without an EQ edge costs +Inf here, and so does every plan
+			// built on it. Such plans never win and buildBushyTreeFromDP()
+			// ignores them, so do not build the join at all: building one for
+			// each pair of unconnected subsets makes the search take minutes
+			// from about 14 nodes.
+			checkResult, err = detector.CheckConnection(leftPlan, rightPlan)
+			if err == nil && checkResult.Connected() && !checkResult.NoEQEdge() {
+				// The cost of a join is its row count plus the cost of its inputs, so
+				// inputs that already cost as much as the best plan cannot beat it.
+				if best := bestPlan[subset]; best != nil && leftPlan.cumCost+rightPlan.cumCost >= best.cumCost {
+					return nil
+				}
+				newNode, err = detector.MakeJoin(checkResult, j.group.vertexHints)
+			}
+		}
+		if err != nil || newNode == nil {
+			return err
+		}
+		if err = s.build(); err != nil {
+			return err
+		}
+		if checkResult.NoEQEdge() {
+			newNode.cumCost, err = applyCartesianFactor(newNode.cumCost, cartesianFactor)
+			if err != nil {
+				return err
+			}
+		}
+		if bestPlan[subset] == nil || newNode.cumCost < bestPlan[subset].cumCost {
+			bestPlan[subset] = newNode
+		}
+		return nil
+	}
+
 	fullMask := (uint64(1) << uint(nodeCount)) - 1
-	var visited, built uint64
-	for subset := uint64(1); subset <= fullMask; subset++ {
+	for subset := uint64(1); subset <= fullMask && !s.exhausted; subset++ {
 		if bits.OnesCount64(subset) == 1 {
 			continue
 		}
-		for left := (subset - 1) & subset; left > 0; left = (left - 1) & subset {
-			// The search is exponential in the number of nodes, so it has to stop
-			// when the statement is killed. Count every pair, also the ones skipped
-			// below: most pairs of a sparse join group are.
-			if visited++; visited&dpKillCheckMask == 0 {
-				if err := j.ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
-					return nil, false, err
-				}
+		for left := (subset - 1) & subset; left > 0 && !s.leftDeep; left = (left - 1) & subset {
+			if err := s.visit(); err != nil {
+				return nil, err
 			}
 			right := subset ^ left
 			if left > right {
@@ -461,57 +701,31 @@ func (j *joinOrderDP) optimizeWithDetector(detector *ConflictDetector, nodes []*
 				// check ConflictDetector.CheckConnection() for more details.
 				continue
 			}
-			leftPlan := bestPlan[left]
-			rightPlan := bestPlan[right]
-			if leftPlan == nil || rightPlan == nil {
-				// leftPlan or rightPlan will be nil if there is no valid join order for the corresponding subset,
-				// for example, when the subset contains two nodes but they cannot be joined together.
-				continue
+			if err := tryJoin(subset, left, right); err != nil {
+				return nil, err
 			}
-
-			var checkResult *CheckConnectionResult
-			var newNode *Node
-			var err error
-			if cartesianFactor > 0 {
-				checkResult, newNode, err = checkConnectionAndMakeJoin(detector, leftPlan, rightPlan, j.group.vertexHints, true)
-			} else {
-				// A join without an EQ edge costs +Inf here, and so does every plan
-				// built on it. Such plans never win and buildBushyTreeFromDP()
-				// ignores them, so do not build the join at all: building one for
-				// each pair of unconnected subsets makes the search take minutes
-				// from about 14 nodes.
-				checkResult, err = detector.CheckConnection(leftPlan, rightPlan)
-				if err == nil && checkResult.Connected() && !checkResult.NoEQEdge() {
-					// The cost of a join is its row count plus the cost of its inputs, so
-					// inputs that already cost as much as the best plan cannot beat it.
-					if best := bestPlan[subset]; best != nil && leftPlan.cumCost+rightPlan.cumCost >= best.cumCost {
-						continue
-					}
-					newNode, err = detector.MakeJoin(checkResult, j.group.vertexHints)
-				}
+		}
+		if !s.leftDeep {
+			continue
+		}
+		// Left-deep: one node on the right. A subset whose full search was cut
+		// short is done again here; the joins it already has are not built twice.
+		for rest := subset; rest > 0 && !s.exhausted; rest &= rest - 1 {
+			if err := s.visit(); err != nil {
+				return nil, err
 			}
-			if err != nil {
-				return nil, false, err
-			}
-			if newNode == nil {
-				continue
-			}
-			if built++; built > dpMaxCandidateJoins {
-				return nil, false, errDPSearchTooLarge
-			}
-			if checkResult.NoEQEdge() {
-				newNode.cumCost, err = applyCartesianFactor(newNode.cumCost, cartesianFactor)
-				if err != nil {
-					return nil, false, err
-				}
-			}
-			if bestPlan[subset] == nil || newNode.cumCost < bestPlan[subset].cumCost {
-				bestPlan[subset] = newNode
+			right := rest & -rest
+			if err := tryJoin(subset, subset^right, right); err != nil {
+				return nil, err
 			}
 		}
 	}
+	return bestPlan, nil
+}
 
-	finalPlan := bestPlan[fullMask]
+// finishRound returns the plan of a round that ran to its end.
+func (j *joinOrderDP) finishRound(detector *ConflictDetector, nodes []*Node, bestPlan []*Node) (base.LogicalPlan, bool, error) {
+	finalPlan := bestPlan[len(bestPlan)-1]
 	// Example: for (t1 ⋈ t2), (t3 ⋈ t4) with cartesianFactor <= 0, every full plan
 	// needs one cartesian edge and therefore has +Inf cost. Returning the first
 	// non-nil fullMask plan directly could keep a shape like (t1 × (t3 ⋈ t4)) ⋈ t2.
@@ -976,7 +1190,11 @@ type dpSubsetCandidate struct {
 //     forest roots.
 //  3. Add any uncovered leaf back into the forest so every base relation is
 //     represented before the final bushy-tree stitch.
-func buildBushyTreeFromDP(ctx base.PlanContext, detector *ConflictDetector, leaves []*Node, bestPlan []*Node, vertexHints map[int]*JoinMethodHint) (*Node, error) {
+//
+// dpForest picks, from the best plans of a DP round, the plans to go on with:
+// the finite, complete plans of the largest subsets that do not overlap, and
+// the leaves they do not cover.
+func dpForest(detector *ConflictDetector, leaves []*Node, bestPlan []*Node) []*Node {
 	candidates := make([]dpSubsetCandidate, 0, len(bestPlan))
 	for mask, node := range bestPlan {
 		if node == nil || math.IsInf(node.cumCost, 1) {
@@ -991,7 +1209,7 @@ func buildBushyTreeFromDP(ctx base.PlanContext, detector *ConflictDetector, leav
 		})
 	}
 	slices.SortFunc(candidates, func(a, b dpSubsetCandidate) int {
-		if cmpVal := cmp.Compare(bits.OnesCount64(b.mask), bits.OnesCount64(a.mask)); cmpVal != 0 {
+		if cmpVal := cmp.Compare(b.node.bitSet.Len(), a.node.bitSet.Len()); cmpVal != 0 {
 			return cmpVal
 		}
 		if cmpVal := cmp.Compare(a.node.cumCost, b.node.cumCost); cmpVal != 0 {
@@ -1016,6 +1234,11 @@ func buildBushyTreeFromDP(ctx base.PlanContext, detector *ConflictDetector, leav
 		forest = append(forest, leaf)
 		covered.UnionWith(leaf.bitSet)
 	}
+	return forest
+}
+
+func buildBushyTreeFromDP(ctx base.PlanContext, detector *ConflictDetector, leaves []*Node, bestPlan []*Node, vertexHints map[int]*JoinMethodHint) (*Node, error) {
+	forest := dpForest(detector, leaves, bestPlan)
 	if len(forest) == 0 {
 		return nil, nil
 	}

@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/stretchr/testify/require"
@@ -447,44 +448,85 @@ func TestDPJoinReorderSearchSize(tt *testing.T) {
 		tk.MustExec("create table f (" + strings.Join(factCols, ", ") + ")")
 		tk.MustExec("insert into f values (" + strings.TrimSuffix(strings.Repeat("1, ", tables-1), ", ") + ")")
 
-		tooLarge := func() bool {
+		warned := func(text string) bool {
 			for _, w := range tk.MustQuery("show warnings").Rows() {
-				if strings.Contains(fmt.Sprintf("%v", w), "the DP join reorder search of") {
+				if strings.Contains(fmt.Sprintf("%v", w), text) {
 					return true
 				}
 			}
 			return false
 		}
+		const (
+			leftDeep = "the rest of it only tries joins with a single table or partial plan on one side"
+			collapse = "its best partial plans are kept and the search goes on with them"
+			greedy   = "is too large, the greedy algorithm is used instead"
+			tooLong  = "has used too much of max_execution_time"
+			joined   = "its best partial plans are kept and the greedy algorithm joins them"
+		)
 
 		// A chain of 17 tables has 3^17/2 pairs of subsets but fewer than a
 		// thousand joins with an EQ edge, so the DP search finishes.
 		chain := "select count(*) from " + strings.Join(names, ", ") + " where " + strings.Join(chainConds, " and ")
 		tk.MustQuery(chain).Check(testkit.Rows("2"))
-		require.False(t, tooLarge())
+		require.False(t, warned("the DP join reorder search"))
 
-		// A star of 16 tables has hundreds of thousands of connected pairs.
+		// A star of 16 tables has hundreds of thousands of connected pairs: the
+		// search goes left-deep, and then goes on with its partial plans.
 		star := func(dims int) string {
 			return "select count(*) from f, " + strings.Join(names[:dims], ", ") + " where " + strings.Join(starConds[:dims], " and ")
 		}
 		tk.MustQuery(star(15)).Check(testkit.Rows("1"))
-		require.True(t, tooLarge())
+		require.True(t, warned("is too large, "+leftDeep))
+		tk.MustQuery(star(15)).Check(testkit.Rows("1"))
+		require.True(t, warned("is too large, "+collapse))
+		tk.MustQuery(star(15)).Check(testkit.Rows("1"))
+		require.False(t, warned(greedy))
 
-		// 18 tables are more than the search takes, whatever the shape.
+		// 18 tables are searched left-deep from the start, whatever the shape.
 		tk.MustQuery(star(17)).Check(testkit.Rows("1"))
-		require.True(t, tooLarge())
-		tk.MustQuery("select count(*) from f, " + strings.Join(names, ", ") + " where f.d1_id = d1.id and " + strings.Join(chainConds, " and ")).
-			Check(testkit.Rows("1"))
-		require.True(t, tooLarge())
+		require.True(t, warned("is too large, "+leftDeep))
+		chain18 := "select count(*) from f, " + strings.Join(names, ", ") + " where f.d1_id = d1.id and " + strings.Join(chainConds, " and ")
+		tk.MustQuery(chain18).Check(testkit.Rows("1"))
+		require.True(t, warned("is too large, "+leftDeep))
+		tk.MustQuery(chain18).Check(testkit.Rows("1"))
+		require.False(t, warned(collapse))
 
-		// The greedy algorithm applies the leading hint, so the DP warning about it must not appear.
-		tk.MustQuery(strings.Replace(star(17), "select", "select /*+ leading(d3, f) */", 1)).Check(testkit.Rows("1"))
-		for _, w := range tk.MustQuery("show warnings").Rows() {
-			require.NotContains(t, fmt.Sprintf("%v", w), "leading hint is inapplicable")
-		}
+		// 21 tables are more than the search takes: the greedy algorithm orders
+		// them. It applies the leading hint, so the DP warning about the hint
+		// must not appear.
+		star21 := "select /*+ leading(d3, f) */ count(*) from f, " + strings.Join(names, ", ") + ", d1 x1, d2 x2, d3 x3 where " +
+			strings.Join(starConds, " and ") + " and f.d1_id = x1.id and f.d2_id = x2.id and f.d3_id = x3.id"
+		tk.MustQuery(star21).Check(testkit.Rows("1"))
+		require.True(t, warned(greedy))
+		tk.MustQuery(star21).Check(testkit.Rows("1"))
+		require.False(t, warned("leading hint is inapplicable"))
+
+		// With a time limit the search is reduced in the same two steps, when
+		// planning has used half and three quarters of the limit. The statement
+		// is not failed. The failpoint puts the first deadline (1) or both (2)
+		// at the start of the statement.
+		tk.MustExec("set @@max_execution_time = 600000")
+		tk.MustQuery(chain).Check(testkit.Rows("2"))
+		require.False(t, warned("the DP join reorder search"))
+		tk.MustExec("set @@max_execution_time = 0")
+		fp := "github.com/pingcap/tidb/pkg/planner/core/joinorder/dpSearchOutOfTime"
+		testfailpoint.Enable(t, fp, "return(1)")
+		tk.MustQuery(chain).Check(testkit.Rows("2"))
+		require.True(t, warned(tooLong+", "+leftDeep))
+		tk.MustQuery(chain).Check(testkit.Rows("2"))
+		require.False(t, warned(collapse))
+		testfailpoint.Enable(t, fp, "return(2)")
+		tk.MustQuery(chain).Check(testkit.Rows("2"))
+		require.True(t, warned(tooLong+", "+joined))
+		tk.MustQuery(star(15)).Check(testkit.Rows("1"))
+		require.True(t, warned(tooLong+", "+joined))
+		testfailpoint.Disable(t, fp)
+		tk.MustQuery(chain).Check(testkit.Rows("2"))
+		require.False(t, warned("the DP join reorder search"))
 
 		// A killed statement leaves the search with the interruption, also when
 		// nearly all of the pairs it visits are skipped, as in the chain, and
-		// when the search is too large before its first kill check, as in the
+		// when it builds a join for most of the pairs it visits, as in the
 		// cartesian join of 10 tables. The planner is called directly, because
 		// running a statement resets the kill signal first.
 		planKilled := func(sql string) error {
@@ -508,6 +550,6 @@ func TestDPJoinReorderSearchSize(tt *testing.T) {
 		// A small star still gets the full search.
 		tk.MustQuery("select count(*) from f, d1, d2, d3 where f.d1_id = d1.id and f.d2_id = d2.id and f.d3_id = d3.id").
 			Check(testkit.Rows("1"))
-		require.False(t, tooLarge())
+		require.False(t, warned("the DP join reorder search"))
 	})
 }
