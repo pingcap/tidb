@@ -119,8 +119,8 @@ Steps:
      one method per Go `executorBuilder` method, and each reader's own code is in Go's
      file (`point_get.rs`, `mem_reader.rs`, `index_merge_reader.rs`, ...);
   f. the rest by size.
-  Not here: functions P3 removes or rewrites (`copy_statement_vars`,
-  `execute_general`, `plan_and_execute_parsed_statement`).
+  Not here: functions P3 removes or rewrites (`execute_general`,
+  `plan_and_execute_parsed_statement`).
   Done: no merged function; no function over twice Go's length without a reason.
 - [ ] P3 Statement state (E2-E5): one `StmtCtx` per statement, session variables
   read instead of copied, one `ExecuteStmt` and one `Compile`.
@@ -135,8 +135,10 @@ Steps:
      runtime statistics, about 50 us, are reset per statement in Go too;
   b. `StmtVars` and `StatementVarSnapshot` become one struct of typed values
      behind that pointer, filled by the variables' `SetSession` hooks as Go's
-     `SessionVars` fields are, one family per commit. `copy_statement_vars` runs
-     only after a `SET`, so this is for maintenance, not speed;
+     `SessionVars` fields are, one family per commit. `session_stmt_vars` fills
+     `StmtVars` in one struct literal and `StatementVarSnapshot` keeps only what
+     the context does not hold; both run only after a `SET`, so this is for
+     maintenance, not speed;
   c. `PlanBuilder` reads the statement context instead of its copied fields.
 - [ ] P4 Transactions and cancellation (R2b-5, R2e, R3, B2.3): `LazyTxn` over
   `tikvTxn`, one `kv.Transaction`, one `context.Context`, client-go's `KVStore`

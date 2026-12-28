@@ -3458,11 +3458,11 @@ impl Session {
                 self.server_status_2_str_static(),
                 u64::try_from(self.current_tso().value()).unwrap_or_default(),
                 &self.active_resource_group,
-                &snapshot.ddl_session_alias,
+                &snapshot.stmt_vars.ddl_session_alias,
                 snapshot.redact_sql,
                 tidb_sessmgr::processinfo::OOMAlarmVariablesInfo {
                     session_analyze_version: snapshot.analyze_version,
-                    session_enabled_rate_limit_action: snapshot.rate_limit_action,
+                    session_enabled_rate_limit_action: snapshot.stmt_vars.enabled_rate_limit_action,
                     session_mem_quota_query: self.vars.mem_quota_query,
                 },
             );

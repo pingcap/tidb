@@ -28,14 +28,13 @@ long	tidb-executor-join::prepare	214
 long	tidb-executor-join::probe_hashed_chunk	290
 long	tidb-executor-join::probe_unique_exact_int_chunk	269
 long	tidb-executor::build_load_data	173
-long	tidb-executor::copy_statement_vars	504
 long	tidb-executor::optimizer_cost_env	222
 long	tidb-executor::point_prune_partitions	173
 long	tidb-executor::refresh_complete_in_place_locked	252
 long	tidb-executor::run_load_data	243
 long	tidb-executor::run_multi_update	325
 long	tidb-executor::run_update_with_physical	174
-long	tidb-executor::session_statement_context_over	290
+long	tidb-executor::session_statement_context_over	272
 long	tidb-executor::write_slow_log	269
 long	tidb-expr::cast_to_time_value_in	203
 long	tidb-expr::derive_collation_with_arg_tps	187
