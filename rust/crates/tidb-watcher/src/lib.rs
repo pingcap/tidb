@@ -627,12 +627,13 @@ mod tests {
         }
     }
 
-    /// Renames between two polls: Go's test may rename while a poll lists, and
-    /// a list that read one directory before and the other after shows a new
-    /// file, not a moved one.
-    fn rename(w: &Watcher, from: &Path, to: &Path) {
+    /// Takes a file away between two polls. Go's test may do it while a poll
+    /// lists: a list that read one directory before and the other after shows
+    /// a new file, not a moved one, and a file gone between the directory's
+    /// read and its own is an error.
+    fn between_polls(w: &Watcher, change: impl FnOnce() -> std::io::Result<()>) {
         let _polls_wait = w.state.lock().unwrap();
-        std::fs::rename(from, to).unwrap();
+        change().unwrap();
     }
 
     #[test]
@@ -663,10 +664,10 @@ mod tests {
         chmod(&old_path);
         assert_event(&w, &old_path, op::CHMOD);
 
-        rename(&w, &old_path, &new_path);
+        between_polls(&w, || std::fs::rename(&old_path, &new_path));
         assert_event(&w, &old_path, op::RENAME);
 
-        std::fs::remove_file(&new_path).unwrap();
+        between_polls(&w, || std::fs::remove_file(&new_path));
         assert_event(&w, &new_path, op::REMOVE);
 
         std::fs::File::create(&old_path).unwrap();
@@ -675,7 +676,7 @@ mod tests {
         let dir2 = tempfile::tempdir().unwrap();
         let old_path2 = dir2.path().join(old_name);
         w.add(dir2.path()).unwrap();
-        rename(&w, &old_path, &old_path2);
+        between_polls(&w, || std::fs::rename(&old_path, &old_path2));
         assert_event(&w, &old_path, op::MOVE);
 
         w.close();

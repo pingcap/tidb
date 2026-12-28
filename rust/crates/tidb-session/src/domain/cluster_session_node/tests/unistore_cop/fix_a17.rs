@@ -117,7 +117,7 @@ fn a_replayed_insert_takes_the_failed_attempts_ids() {
     let mut tk = session(&stack, 913);
     exec_all(&mut tk, &["use test", "set tidb_txn_mode = optimistic"]);
     let duplicate = |id: u8| format!("ERR 1062 Duplicate entry '{id}' for key 't.PRIMARY'");
-    for (sql, failed, stored, last_insert_id, next) in [
+    let cases = [
         ("insert into t(a,b) values (null,1),(9,2),(null,3)", "", "1|1;9|2;10|3", "1", "11"),
         ("insert into t(a,b) values (9,1),(null,2),(null,3)", &*duplicate(9), "", "10", "12"),
         ("insert into t(a,b) values (null,1),(null,2),(9,3),(null,4),(null,5)", "", "1|1;2|2;9|3;10|4;11|5", "1", "12"),
@@ -129,8 +129,15 @@ fn a_replayed_insert_takes_the_failed_attempts_ids() {
         ("replace into t(a,b) values (null,1),(9,2),(null,3)", "", "1|1;9|2;10|3", "1", "11"),
         ("insert into t(b) values (1)", "", "1|1", "1", "2"),
         ("insert ignore into t(a,b) values (5,1),(null,2),(9,3),(null,4)", "", "5|1;6|3;9|4", "6", "11"),
-    ] {
-        exec_all(&mut tk, &["drop table if exists t", "create table t(a int primary key auto_increment, b int)"]);
+    ];
+    for case in 0..cases.len() {
+        exec_all(&mut tk, &[&format!("create database d{case}"), &format!("create table d{case}.t(a int primary key auto_increment, b int)")]);
+    }
+    // The failpoint fails the next commit of the process, which must not be
+    // the one that delivers a DDL event.
+    super::materialized_view::log_purge::wait_ddl_notifier_drained(&mut tk);
+    for (case, (sql, failed, stored, last_insert_id, next)) in cases.into_iter().enumerate() {
+        exec_all(&mut tk, &[&format!("use d{case}")]);
         let fails = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/session/mockCommitError8942", "1*return(true)");
         assert_eq!(answer(&mut tk, sql), failed, "{sql}");
         drop(fails);
