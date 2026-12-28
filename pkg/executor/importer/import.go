@@ -60,6 +60,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/types"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	contextutil "github.com/pingcap/tidb/pkg/util/context"
@@ -1632,6 +1633,16 @@ func (e *LoadDataController) GetLoadDataReaderInfos() []LoadDataReaderInfo {
 // GetParser returns a parser for the data file.
 func (e *LoadDataController) GetParser(
 	ctx context.Context,
+<<<<<<< HEAD
+=======
+	logger *zap.Logger,
+	format string,
+	sqlMode mysql.SQLMode,
+	charset *string,
+	csvConfig *config.CSVConfig,
+	fieldMappings []*FieldMapping,
+	dataStore storeapi.Storage,
+>>>>>>> 22427786d41 (executor, lightning: preserve binary bytes during CSV import (#75242))
 	dataFileInfo LoadDataReaderInfo,
 ) (parser mydump.Parser, err error) {
 	reader, err2 := dataFileInfo.Opener(ctx)
@@ -1684,11 +1695,41 @@ func (e *LoadDataController) GetParser(
 	if err != nil {
 		return nil, exeerrors.ErrLoadDataWrongFormatConfig.GenWithStack(err.Error())
 	}
+	if csvParser, ok := parser.(*mydump.CSVParser); ok {
+		binaryColumns := make([]bool, len(fieldMappings))
+		for i, mapping := range fieldMappings {
+			if col := mapping.Column; col != nil {
+				binaryColumns[i] = types.IsBinaryStr(&col.FieldType) || col.GetType() == mysql.TypeBit
+			}
+		}
+		csvParser.SetBinaryColumns(binaryColumns)
+	}
 	parser.SetLogger(litlog.Logger{Logger: logutil.Logger(ctx)})
 
 	return parser, nil
 }
 
+<<<<<<< HEAD
+=======
+// GetParser returns a parser for the data file.
+func (e *LoadDataController) GetParser(
+	ctx context.Context,
+	dataFileInfo LoadDataReaderInfo,
+) (parser mydump.Parser, err error) {
+	return newLoadDataParser(
+		ctx,
+		e.logger,
+		e.Format,
+		e.SQLMode,
+		e.Charset,
+		e.GenerateCSVConfig(),
+		e.FieldMappings,
+		e.dataStore,
+		dataFileInfo,
+	)
+}
+
+>>>>>>> 22427786d41 (executor, lightning: preserve binary bytes during CSV import (#75242))
 // HandleSkipNRows skips the first N rows of the data file.
 func (e *LoadDataController) HandleSkipNRows(parser mydump.Parser) error {
 	// handle IGNORE N LINES
