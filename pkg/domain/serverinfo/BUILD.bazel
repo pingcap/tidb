@@ -36,7 +36,11 @@ go_test(
     srcs = ["syncer_test.go"],
     embed = [":serverinfo"],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 4,
+=======
+    shard_count = 8,
+>>>>>>> ea42a651211 (domain: trigger topology sync immediately on server label update (#75555))
     deps = [
         "//pkg/config",
         "//pkg/config/kerneltype",
