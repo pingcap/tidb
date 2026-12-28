@@ -936,7 +936,7 @@ func (e *InsertValues) fillRow(ctx context.Context, row []types.Datum, hasValue 
 		}
 	}
 
-	if len(gCols) > 0 {
+	if numGeneratedCols := len(gCols); numGeneratedCols > 0 {
 		tbl := e.Table.Meta()
 		sctx := e.Ctx()
 		evalCtx := sctx.GetExprCtx().GetEvalCtx()
@@ -946,7 +946,9 @@ func (e *InsertValues) fillRow(ctx context.Context, row []types.Datum, hasValue 
 		// evaluated. Previously MutRowFromDatums was called inside the loop, causing a
 		// full row copy O(columns) allocation for every generated column — O(G*C) total.
 		mutRow := chunk.MutRowFromDatums(row)
-		for i, gCol := range gCols {
+		// Range over the count to avoid a heap copy in Go 1.27.3 (see https://go.dev/issue/79909).
+		for i := range numGeneratedCols {
+			gCol := gCols[i]
 			if expression.IsEmbedTextFuncCall(gCol.GeneratedExpr.Internal()) {
 				continue
 			}
