@@ -4437,15 +4437,20 @@ mod tests {
     }
 
     /// A goroutine's short wait ends near its deadline: the worker does not
-    /// park past a pending timer of its own.
+    /// park past a pending timer of its own. A worker that did would be late
+    /// every time; one that the system runs late now and then is not, so the
+    /// shortest of the waits decides.
     #[test]
     fn a_worker_timer_fires_near_its_deadline() {
         let waited = spawn(STACK, || {
-            let started = std::time::Instant::now();
-            for _ in 0..200 {
-                block_on(sleep_on_worker(Duration::from_micros(100)));
-            }
-            started.elapsed() / 200
+            (0..200)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    block_on(sleep_on_worker(Duration::from_micros(100)));
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
         })
         .unwrap()
         .join()
