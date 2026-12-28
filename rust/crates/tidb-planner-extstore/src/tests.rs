@@ -1130,15 +1130,14 @@ mod go_tests {
     /// Go extstore local-directory fixtures, using isolated native directories.
     fn test_local_path(writable:bool) {
         use tidb_config::config_tree::config::update_global;
-        use std::os::unix::fs::PermissionsExt;
         let _restore=RestoreConfig(tidb_config::config_tree::config::retain_global_config(),tidb_vardef::CLOUD_STORAGE_URI.read().unwrap().clone());
         let base=std::env::temp_dir().join(format!("o15-local-path-{}",uuid::Uuid::new_v4()));
-        let log=base.join("log");let temp=base.join("tmp");let replayer=log.join("replayer");
-        std::fs::create_dir_all(&replayer).unwrap();
-        if !writable {std::fs::set_permissions(&replayer,std::fs::Permissions::from_mode(0o555)).unwrap();}
+        let log=base.join("log");let temp=base.join("tmp");
+        // Without its `replayer` directory the log directory takes no probe
+        // file from any user; root ignores a read-only mode.
+        std::fs::create_dir_all(if writable{log.join("replayer")}else{log.clone()}).unwrap();
         update_global(|config|{config.log.file.filename=log.join("tidb.log").to_string_lossy().into_owned();config.temp_dir=temp.to_string_lossy().into_owned();});
         let actual=get_local_path_dir_name();
-        std::fs::set_permissions(&replayer,std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(base).unwrap();
         assert_eq!(actual,if writable{log}else{temp});
     }
