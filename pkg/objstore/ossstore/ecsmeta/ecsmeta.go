@@ -45,7 +45,10 @@ func NewClient() *Client {
 	return &Client{endpoint: "http://" + IP}
 }
 
-const requestTimeout = 10 * time.Second
+const (
+	requestTimeout = 10 * time.Second
+	lookupTimeout  = 30 * time.Second
+)
 
 // Keep tokens and credentials on the instance even when HTTP_PROXY is set.
 var httpClient = &http.Client{
@@ -60,7 +63,7 @@ var httpClient = &http.Client{
 
 // RegionID returns the region of the current ECS instance.
 func (c *Client) RegionID(ctx context.Context) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
 	session, err := c.newSession(ctx)
 	if err != nil {
@@ -80,6 +83,8 @@ type Credentials struct {
 
 // RAMRoleCredentials uses one metadata token for role discovery and credential retrieval.
 func (c *Client) RAMRoleCredentials(ctx context.Context) (Credentials, error) {
+	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
+	defer cancel()
 	session, err := c.newSession(ctx)
 	if err != nil {
 		return Credentials{}, errors.Trace(err)

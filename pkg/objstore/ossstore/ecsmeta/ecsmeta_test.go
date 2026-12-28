@@ -15,11 +15,15 @@
 package ecsmeta
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -102,7 +106,35 @@ func TestRegionID(t *testing.T) {
 	}
 }
 
+type slowMetadataTransport struct{}
+
+func (slowMetadataTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	switch req.URL.Path {
+	case "/latest/api/token", "/latest/meta-data/ram/security-credentials/":
+		time.Sleep(8 * time.Second)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("test"))}, nil
+	default:
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}
+}
+
 func TestRAMRoleCredentials(t *testing.T) {
+	t.Run("shared lookup deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			original := httpClient
+			httpClient = &http.Client{Transport: slowMetadataTransport{}}
+			t.Cleanup(func() { httpClient = original })
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			start := time.Now()
+			_, err := NewClient().RAMRoleCredentials(ctx)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Equal(t, 30*time.Second, time.Since(start))
+		})
+	})
+
 	var tokens atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Method == http.MethodPut && req.URL.Path == "/latest/api/token" {
