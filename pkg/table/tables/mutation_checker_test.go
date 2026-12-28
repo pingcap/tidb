@@ -518,3 +518,141 @@ func buildIndexKeyValue(index table.Index, rowToInsert []types.Datum, tc types.C
 	}
 	return key, value, nil
 }
+
+type mockMutationTxn struct {
+	kv.Transaction
+}
+
+func (*mockMutationTxn) IsPipelined() bool {
+	return false
+}
+
+type mockMutationEntry struct {
+	k kv.Key
+	f kv.KeyFlags
+	v []byte
+}
+
+type mockMutationMemBuffer struct {
+	kv.MemBuffer
+	entries []mockMutationEntry
+}
+
+func (m *mockMutationMemBuffer) InspectStage(_ kv.StagingHandle, fn func(kv.Key, kv.KeyFlags, []byte)) {
+	for _, e := range m.entries {
+		fn(e.k, e.f, e.v)
+	}
+}
+
+func TestMutationColMapsCachedOnTableCommon(t *testing.T) {
+	c1FT := *types.NewFieldType(mysql.TypeLong)
+	c1FT.SetFlag(mysql.PriKeyFlag)
+	c2FT := *types.NewFieldType(mysql.TypeVarchar)
+
+	tblInfo := &model.TableInfo{
+		ID:         100,
+		Name:       ast.NewCIStr("t_cache"),
+		State:      model.StatePublic,
+		PKIsHandle: true,
+		Columns: []*model.ColumnInfo{
+			{ID: 1, Name: ast.NewCIStr("c1"), Offset: 0, State: model.StatePublic, FieldType: c1FT},
+			{ID: 2, Name: ast.NewCIStr("c2"), Offset: 1, State: model.StatePublic, FieldType: c2FT},
+		},
+		Indices: []*model.IndexInfo{
+			{
+				ID:    1,
+				Name:  ast.NewCIStr("idx_c2"),
+				State: model.StatePublic,
+				Columns: []*model.IndexColumn{
+					{Name: ast.NewCIStr("c2"), Offset: 1, Length: types.UnspecifiedLength},
+				},
+			},
+		},
+	}
+
+	tblIface, err := TableFromMeta(autoid.NewAllocators(false), tblInfo)
+	require.NoError(t, err)
+	tbl := tblIface.(*TableCommon)
+
+	require.NotNil(t, tbl.mutationColMaps)
+	initialMaps := tbl.mutationColMaps
+	require.Same(t, initialMaps, getTableColumnMaps(tbl))
+
+	// ResetColumnsCache clears mutationColMaps; getTableColumnMaps returns a fresh build without mutating tbl.mutationColMaps.
+	tbl.ResetColumnsCache()
+	require.Nil(t, tbl.mutationColMaps)
+	rebuiltMaps := getTableColumnMaps(tbl)
+	require.NotNil(t, rebuiltMaps)
+	require.Nil(t, tbl.mutationColMaps)
+	require.NotSame(t, initialMaps, rebuiltMaps)
+	require.Contains(t, rebuiltMaps.IndexIDToInfo, int64(1))
+
+	// A new TableCommon built after DDL gets a distinct mutationColMaps reflecting the new schema.
+	tblInfoDDL := tblInfo.Clone()
+	tblInfoDDL.Columns = append(tblInfoDDL.Columns, &model.ColumnInfo{
+		ID:        3,
+		Name:      ast.NewCIStr("c3"),
+		Offset:    2,
+		State:     model.StatePublic,
+		FieldType: *types.NewFieldType(mysql.TypeLong),
+	})
+	tbl2Iface, err := TableFromMeta(autoid.NewAllocators(false), tblInfoDDL)
+	require.NoError(t, err)
+	tbl2 := tbl2Iface.(*TableCommon)
+	require.NotNil(t, tbl2.mutationColMaps)
+	require.NotSame(t, rebuiltMaps, tbl2.mutationColMaps)
+	_, hasC3Old := rebuiltMaps.ColumnIDToInfo[3]
+	require.False(t, hasC3Old)
+	_, hasC3New := tbl2.mutationColMaps.ColumnIDToInfo[3]
+	require.True(t, hasC3New)
+
+	// Fast path when len(indexMutations) == 0 vs indexed path using cached mutationColMaps.
+	tc := types.DefaultStmtNoWarningContext.WithLocation(time.UTC)
+	rd := rowcodec.Encoder{Enable: true}
+	row := []types.Datum{types.NewIntDatum(7), types.NewStringDatum("hello")}
+	handle := kv.IntHandle(7)
+	rowKey := tablecodec.EncodeRowKeyWithHandle(tblInfo.ID, handle)
+	rowVal, err := tablecodec.EncodeRow(tc.Location(), row, []int64{1, 2}, nil, nil, nil, &rd)
+	require.NoError(t, err)
+
+	tbl.ResetColumnsCache()
+	fastMB := &mockMutationMemBuffer{
+		entries: []mockMutationEntry{{k: rowKey, v: rowVal}},
+	}
+	err = checkDataConsistency(&mockMutationTxn{}, tc, tbl, row, nil, fastMB, kv.StagingHandle(1), nil)
+	require.NoError(t, err)
+	require.Nil(t, tbl.mutationColMaps)
+
+	badFastMB := &mockMutationMemBuffer{
+		entries: []mockMutationEntry{{k: tablecodec.EncodeRowKey(tblInfo.ID, []byte{1}), v: rowVal}},
+	}
+	err = checkDataConsistency(&mockMutationTxn{}, tc, tbl, row, nil, badFastMB, kv.StagingHandle(1), nil)
+	require.Error(t, err)
+
+	idxKey, idxVal, err := buildIndexKeyValue(tbl.Indices()[0], row, tc, tbl.Indices()[0].Meta(), tbl, handle)
+	require.NoError(t, err)
+	indexedMB := &mockMutationMemBuffer{
+		entries: []mockMutationEntry{
+			{k: rowKey, v: rowVal},
+			{k: idxKey, v: idxVal},
+		},
+	}
+	// Fallback when mutationColMaps is nil after ResetColumnsCache.
+	err = checkDataConsistency(&mockMutationTxn{}, tc, tbl, row, nil, indexedMB, kv.StagingHandle(1), nil)
+	require.NoError(t, err)
+	require.Nil(t, tbl.mutationColMaps)
+
+	wrongRow := []types.Datum{types.NewIntDatum(7), types.NewStringDatum("mismatch")}
+	err = checkDataConsistency(&mockMutationTxn{}, tc, tbl, wrongRow, nil, indexedMB, kv.StagingHandle(1), nil)
+	require.Error(t, err)
+
+	// Fresh TableCommon from TableFromMeta uses cached mutationColMaps on the indexed path.
+	tblFreshIface, err := TableFromMeta(autoid.NewAllocators(false), tblInfo)
+	require.NoError(t, err)
+	tblFresh := tblFreshIface.(*TableCommon)
+	require.NotNil(t, tblFresh.mutationColMaps)
+	err = checkDataConsistency(&mockMutationTxn{}, tc, tblFresh, row, nil, indexedMB, kv.StagingHandle(1), nil)
+	require.NoError(t, err)
+	err = checkDataConsistency(&mockMutationTxn{}, tc, tblFresh, wrongRow, nil, indexedMB, kv.StagingHandle(1), nil)
+	require.Error(t, err)
+}

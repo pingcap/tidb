@@ -1344,3 +1344,55 @@ func TestGlobalMemArbitrator(t *testing.T) {
 		}
 	}
 }
+
+func TestMemArbitratorReuseAcrossReset(t *testing.T) {
+	SetupGlobalMemArbitratorForTest(t.TempDir())
+	defer CleanupGlobalMemArbitratorForTest()
+	prevLimit := ServerMemoryLimit.Load()
+	ServerMemoryLimit.Store(10 << 30)
+	defer ServerMemoryLimit.Store(prevLimit)
+	AjustGlobalMemArbitratorLimit()
+	require.True(t, SetGlobalMemArbitratorWorkMode(ArbitratorModeStandardName))
+	m := GlobalMemArbitrator()
+	require.NotNil(t, m)
+
+	tracker := NewTracker(1, -1)
+	tracker.SessionID.Store(101)
+	killer := &sqlkiller.SQLKiller{}
+
+	require.True(t, tracker.InitMemArbitrator(m, killer, InvalidDigestID, ArbitrationPriorityMedium, false, 0, false))
+	first := tracker.MemArbitrator
+	require.NotNil(t, first)
+	require.True(t, tracker.DetachMemArbitrator(false))
+
+	// Simulates StatementContext.Reset: takes detached small-budget arbitrator,
+	// wipes MemArbitrator, then stashes it as reusable without activating MemArbitrator.
+	stashed := tracker.TakeReusableMemArbitrator()
+	require.Nil(t, tracker.MemArbitrator)
+	tracker.SetReusableMemArbitrator(stashed)
+	require.Nil(t, tracker.MemArbitrator)
+
+	// Survives an intervening Reset cycle that skips InitMemArbitrator (e.g. BEGIN/COMMIT).
+	stashed = tracker.TakeReusableMemArbitrator()
+	tracker.SetReusableMemArbitrator(stashed)
+	require.Nil(t, tracker.MemArbitrator)
+
+	// Next InitMemArbitrator reuses the exact same *memArbitrator instance.
+	require.True(t, tracker.InitMemArbitrator(m, killer, InvalidDigestID, ArbitrationPriorityMedium, false, 0, false))
+	require.Same(t, first, tracker.MemArbitrator)
+	require.True(t, tracker.DetachMemArbitrator(false))
+
+	// Big-budget arbitrators must be discarded rather than reused.
+	require.True(t, tracker.InitMemArbitrator(m, killer, InvalidDigestID, ArbitrationPriorityMedium, false, 4<<10, false))
+	big := tracker.MemArbitrator
+	require.NotNil(t, big)
+	require.True(t, big.useBigBudget())
+	require.True(t, tracker.DetachMemArbitrator(false))
+
+	discarded := tracker.TakeReusableMemArbitrator()
+	require.Equal(t, ReusableMemArbitrator{}, discarded)
+	tracker.SetReusableMemArbitrator(discarded)
+	require.True(t, tracker.InitMemArbitrator(m, killer, InvalidDigestID, ArbitrationPriorityMedium, false, 0, false))
+	require.NotSame(t, big, tracker.MemArbitrator)
+	require.True(t, tracker.DetachMemArbitrator(false))
+}

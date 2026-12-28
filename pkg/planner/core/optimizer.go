@@ -239,6 +239,8 @@ func VisitInfo4PrivCheck(ctx context.Context, is infoschema.InfoSchema, node ast
 		// Dropping a local temporary table doesn't need any privileges.
 		if stmt.IsView {
 			privVisitInfo = vs
+		} else if !infoschema.HasLocalTemporaryTable(is) && stmt.TemporaryKeyword != ast.TemporaryLocal {
+			privVisitInfo = vs
 		} else {
 			privVisitInfo = make([]visitInfo, 0, len(vs))
 			if stmt.TemporaryKeyword != ast.TemporaryLocal {
@@ -253,6 +255,9 @@ func VisitInfo4PrivCheck(ctx context.Context, is infoschema.InfoSchema, node ast
 		// Some statements ignore local temporary tables, so they should check the privileges on normal tables.
 		privVisitInfo = vs
 	default:
+		if !infoschema.HasLocalTemporaryTable(is) {
+			return vs
+		}
 		privVisitInfo = make([]visitInfo, 0, len(vs))
 		for _, v := range vs {
 			if needCheckTmpTablePriv(ctx, is, v) {

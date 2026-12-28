@@ -4,6 +4,7 @@ go_library(
     name = "generic",
     srcs = [
         "bounded_min_heap.go",
+        "scoped_cache.go",
         "sync_map.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/util/generic",
@@ -15,6 +16,7 @@ go_test(
     timeout = "short",
     srcs = [
         "bounded_min_heap_test.go",
+        "scoped_cache_test.go",
         "sync_map_test.go",
     ],
     embed = [":generic"],

@@ -220,6 +220,9 @@ type digestBiMap interface {
 
 	// SQLDigest2NoDBDigest converts sqlDigest to noDBDigest.
 	SQLDigest2NoDBDigest(sqlDigest string) string
+
+	// Empty reports whether the map currently has zero entries.
+	Empty() bool
 }
 
 type digestBiMapImpl struct {
@@ -229,6 +232,7 @@ type digestBiMapImpl struct {
 	// the slice to avoid changing elements visible to earlier snapshots.
 	noDBDigest2SQLDigest map[string][]string // noDBDigest --> sqlDigests
 	sqlDigest2noDBDigest map[string]string   // sqlDigest --> noDBDigest
+	entryCount           atomic.Int64
 }
 
 func newDigestBiMap() digestBiMap {
@@ -249,6 +253,7 @@ func (b *digestBiMapImpl) Add(noDBDigest, sqlDigest string) {
 	}
 	b.noDBDigest2SQLDigest[noDBDigest] = append(b.noDBDigest2SQLDigest[noDBDigest], sqlDigest)
 	b.sqlDigest2noDBDigest[sqlDigest] = noDBDigest
+	b.entryCount.Store(int64(len(b.sqlDigest2noDBDigest)))
 }
 
 // Del deletes the specified sqlDigests, copying each affected bucket at most once.
@@ -281,6 +286,11 @@ func (b *digestBiMapImpl) Del(sqlDigests ...string) {
 		}
 		b.noDBDigest2SQLDigest[noDBDigest] = remaining
 	}
+	b.entryCount.Store(int64(len(b.sqlDigest2noDBDigest)))
+}
+
+func (b *digestBiMapImpl) Empty() bool {
+	return b.entryCount.Load() == 0
 }
 
 // All returns all the sqlDigests.
@@ -379,7 +389,9 @@ func newBindingCache(ctx context.Context, maxCost int64) BindingCache {
 }
 
 func (c *bindingCache) MatchingBinding(sctx sessionctx.Context, noDBDigest string, tableNames []*ast.TableName) (matchedBinding *Binding, isMatched bool) {
-	if c.Size() == 0 {
+	// Fast-path empty binding caches via digestBiMap's atomic counter instead of
+	// c.Size(), which scans 512 scattered *uint64 counters in ristretto.Metrics.
+	if c.digestBiMap.Empty() {
 		return
 	}
 	possibleBindings := make([]*Binding, 0, 2)

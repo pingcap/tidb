@@ -42,6 +42,13 @@ const (
 	// so that errors in client can be correctly converted to tidb errors.
 )
 
+// monotonicBaseTime anchors process-relative monotonic durations so SQLKiller
+// can store lastCheckNano in a zero-alloc atomic.Int64 (instead of escaping a
+// 24-byte time.Time via atomic.Pointer). Because monotonicBaseTime carries a
+// monotonic clock reading, time.Since(monotonicBaseTime) also takes Go stdlib's
+// runtimeNano-only fast path and skips reading wall-clock time.
+var monotonicBaseTime = time.Now()
+
 // SQLKiller is used to kill a query.
 type SQLKiller struct {
 	Finish    func()
@@ -62,7 +69,7 @@ type SQLKiller struct {
 	// If the query is in writeResultSet and Finish() can acquire rs.finishLock, we can assume the query is waiting for the client to receive data from the server over network I/O.
 	InWriteResultSet atomic.Bool
 
-	lastCheckTime     atomic.Pointer[time.Time]
+	lastCheckNano     atomic.Int64
 	IsConnectionAlive atomic.Pointer[func() bool]
 }
 
@@ -220,16 +227,16 @@ func (killer *SQLKiller) HandleSignal() error {
 	// For performance reasons, the check interval should be at least `checkConnectionAliveDur`(1 second).
 	fn := killer.IsConnectionAlive.Load()
 	if fn != nil {
-		var checkConnectionAliveDur time.Duration = time.Second
-		now := time.Now()
+		var checkConnectionAliveDur int64 = int64(time.Second)
+		now := int64(time.Since(monotonicBaseTime)) + 1
 		if intest.InTest {
-			checkConnectionAliveDur = time.Millisecond
+			checkConnectionAliveDur = int64(time.Millisecond)
 		}
-		lastCheckTime := killer.lastCheckTime.Load()
-		if lastCheckTime == nil {
-			killer.lastCheckTime.Store(&now)
-		} else if now.Sub(*lastCheckTime) > checkConnectionAliveDur {
-			killer.lastCheckTime.Store(&now)
+		lastCheck := killer.lastCheckNano.Load()
+		if lastCheck == 0 {
+			killer.lastCheckNano.Store(now)
+		} else if now-lastCheck > checkConnectionAliveDur {
+			killer.lastCheckNano.Store(now)
 			if !(*fn)() {
 				killer.sendKillSignal(QueryInterrupted)
 			}
@@ -273,5 +280,5 @@ func (killer *SQLKiller) Reset() {
 	if status != UnspecifiedKillSignal {
 		logutil.BgLogger().Warn("kill finished", zap.Uint64("conn", killer.ConnID.Load()))
 	}
-	killer.lastCheckTime.Store(nil)
+	killer.lastCheckNano.Store(0)
 }

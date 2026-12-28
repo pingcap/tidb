@@ -15,6 +15,7 @@
 package textrow_test
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/format/textrow"
@@ -60,4 +61,18 @@ func TestIsStringColumnType(t *testing.T) {
 	}
 
 	require.False(t, textrow.IsStringColumnType(mysql.TypeLonglong))
+}
+
+func TestResultEncoderCleanForReuse(t *testing.T) {
+	d := textrow.NewResultEncoder("gbk")
+	require.Equal(t, []byte{0xd2, 0xbb}, d.EncodeMeta([]byte("一")))
+	d.CleanForReuse()
+	require.Equal(t, []byte{0xd2, 0xbb}, d.EncodeMeta([]byte("一")))
+
+	// Oversized (> 4 KiB) transform buffer is replaced cleanly and remains usable without PrepareReuse.
+	large := bytes.Repeat([]byte("一"), 4000)
+	out := d.EncodeMeta(large)
+	require.Len(t, out, 8000)
+	d.CleanForReuse()
+	require.Equal(t, []byte{0xd2, 0xbb}, d.EncodeMeta([]byte("一")))
 }

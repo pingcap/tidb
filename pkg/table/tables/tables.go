@@ -88,10 +88,14 @@ type TableCommon struct {
 	encoder codec.Encoder
 	// skipAssert is used for partitions that are in WriteOnly/DeleteOnly state.
 	skipAssert bool
+
+	// mutationColMaps caches immutable column/index metadata for CheckDataConsistency.
+	mutationColMaps *columnMaps
 }
 
 // ResetColumnsCache implements testingKnob interface.
 func (t *TableCommon) ResetColumnsCache() {
+	t.mutationColMaps = nil
 	t.publicColumns = t.getCols(full)
 	t.visibleColumns = t.getCols(visible)
 	t.hiddenColumns = t.getCols(hidden)
@@ -281,6 +285,7 @@ func (t *TableCommon) initTableIndices() error {
 		}
 		t.indices = append(t.indices, idx)
 	}
+	t.mutationColMaps = buildColumnMaps(t)
 	return nil
 }
 

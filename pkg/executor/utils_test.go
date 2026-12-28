@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/stretchr/testify/require"
 )
@@ -499,4 +500,60 @@ func TestDeriveMLogPurgeThrottleDeadline(t *testing.T) {
 	deadline, err = deriveMLogPurgeThrottleDeadline(context.Background(), nil, nil, false, "test", "t", &next)
 	require.NoError(t, err)
 	require.WithinDuration(t, next, *deadline, time.Second)
+}
+
+func TestReuseOrRenewDMLChildChunk(t *testing.T) {
+	fields := []*types.FieldType{
+		types.NewFieldType(mysql.TypeLonglong),
+		types.NewFieldType(mysql.TypeVarchar),
+	}
+
+	// PointGet child: maxChunkSize == 1, full chunk still reuses.
+	pgChk := chunk.NewChunkWithCapacity(fields, 1)
+	pgChk.AppendInt64(0, 1)
+	pgChk.AppendString(1, "a")
+	reusedPG := reuseOrRenewDMLChildChunk(pgChk, 1024, 1, true)
+	require.Same(t, pgChk, reusedPG)
+	require.Equal(t, 0, reusedPG.NumRows())
+	require.Equal(t, 1, reusedPG.Capacity())
+
+	// Partial chunk (< capacity): reuses existing chunk.
+	partChk := chunk.NewChunkWithCapacity(fields, 32)
+	for i := range 5 {
+		partChk.AppendInt64(0, int64(i))
+		partChk.AppendString(1, "x")
+	}
+	reusedPart := reuseOrRenewDMLChildChunk(partChk, 1024, 1024, true)
+	require.Same(t, partChk, reusedPart)
+	require.Equal(t, 0, reusedPart.NumRows())
+	require.Equal(t, 32, reusedPart.Capacity())
+
+	// Full chunk below maxChunkSize: renews and grows capacity.
+	fullChk := chunk.NewChunkWithCapacity(fields, 32)
+	for i := range 32 {
+		fullChk.AppendInt64(0, int64(i))
+		fullChk.AppendString(1, "y")
+	}
+	renewed := reuseOrRenewDMLChildChunk(fullChk, 1024, 1024, true)
+	require.NotSame(t, fullChk, renewed)
+	require.Equal(t, 0, renewed.NumRows())
+	require.Equal(t, 64, renewed.Capacity())
+
+	// Full chunk already at maxChunkSize: reuses without allocating.
+	maxChk := chunk.NewChunkWithCapacity(fields, 64)
+	for i := range 64 {
+		maxChk.AppendInt64(0, int64(i))
+		maxChk.AppendString(1, "z")
+	}
+	reusedMax := reuseOrRenewDMLChildChunk(maxChk, 64, 64, true)
+	require.Same(t, maxChk, reusedMax)
+	require.Equal(t, 0, reusedMax.NumRows())
+	require.Equal(t, 64, reusedMax.Capacity())
+
+	// canReuse == false (e.g. FK / multi-update same table): always renews.
+	noReuseChk := chunk.NewChunkWithCapacity(fields, 32)
+	noReuseChk.AppendInt64(0, 1)
+	noReuseChk.AppendString(1, "n")
+	renewedNoReuse := reuseOrRenewDMLChildChunk(noReuseChk, 1024, 1024, false)
+	require.NotSame(t, noReuseChk, renewedNoReuse)
 }
