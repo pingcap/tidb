@@ -39,6 +39,26 @@
 
     static STATS_LOAD_TEST_LOCK: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
 
+    /// `SET GLOBAL tidb_stats_load_pseudo_timeout` until the value drops; the
+    /// holder has [`STATS_LOAD_TEST_LOCK`].
+    struct PseudoTimeout;
+
+    impl PseudoTimeout {
+        fn set(enabled: bool) -> Self {
+            tidb_vardef::STATS_LOAD_PSEUDO_TIMEOUT.store(enabled, std::sync::atomic::Ordering::SeqCst);
+            Self
+        }
+    }
+
+    impl Drop for PseudoTimeout {
+        fn drop(&mut self) {
+            tidb_vardef::STATS_LOAD_PSEUDO_TIMEOUT.store(
+                tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_PSEUDO_TIMEOUT,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+    }
+
     #[derive(Default)]
     struct RecordingLoader {
         requests: tidb_goruntime::sync::Mutex<Vec<tidb_model::StatsLoadItem>>,
@@ -229,7 +249,7 @@
             ..Default::default()
         };
 
-        let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_policy(100, true, 0);
+        let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_sync_wait_ms(100);
         load_needed_items(&catalog, &context, &catalog.statistics_demand(context.stats_handle(), &usage))
             .expect("start synchronous load");
         sync_wait_stats_load(&context)
@@ -269,7 +289,8 @@
                     "sync load took too long to return".to_owned(),
                 ))
                 .unwrap();
-            let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_policy(100, pseudo, 1000);
+            let _pseudo = PseudoTimeout::set(pseudo);
+            let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_sync_wait_ms(100).with_max_execution_time_ms(1000);
             context.install_pending_statistics_load(
                 vec![receiver],
                 vec![requested],
@@ -320,7 +341,8 @@
             },
             full_load: true,
         };
-        let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_policy(100, false, 1000);
+        let _pseudo = PseudoTimeout::set(false);
+        let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_sync_wait_ms(100).with_max_execution_time_ms(1000);
         let (sender, receiver) = tidb_goruntime::chan::bounded(1);
         sender
             .send(tidb_stats_handle_syncload::sync_load::SyncLoadOutcome::Item {
@@ -369,7 +391,8 @@
                 },
                 full_load: true,
             };
-            let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_policy(100, false, 1);
+            let _pseudo = PseudoTimeout::set(false);
+            let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_sync_wait_ms(100).with_max_execution_time_ms(1);
             let (sender, receiver) = tidb_goruntime::chan::bounded(1);
             let sender = if closed {
                 drop(sender);
@@ -608,7 +631,7 @@
         for (partitioned, static_prune) in [(false, false), (true, false), (true, true)] {
             let (catalog, handle, table_id, partition_ids, indexes) = index_pruning_catalog(partitioned);
             let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle))
-                .with_stats_load_policy(0, true, 0)
+                .with_stats_load_sync_wait_ms(0)
                 .with_opt_index_prune_threshold(1)
                 .with_static_partition_prune(static_prune);
 
@@ -697,7 +720,7 @@
         let usage_list = tidb_stats_handle_usage::SessionStatsList::new();
         let usage = usage_list.new_session_stats_item();
         let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle))
-            .with_stats_load_policy(100, true, 0)
+            .with_stats_load_sync_wait_ms(100)
             .with_plan_replayer_capture(true)
             .with_column_stats_usage(crate::stmt_ctx_build::col_stats_usage_updater(&Some(Arc::clone(&usage))).as_ref());
 

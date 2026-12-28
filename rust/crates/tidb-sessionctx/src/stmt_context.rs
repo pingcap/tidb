@@ -2527,10 +2527,6 @@ pub struct StmtVars {
     /// (`tidb_enable_ordered_result_mode`); see
     /// [`StmtContext::stable_result_mode`].
     enable_stable_result_mode: bool,
-    /// `tidb_ignore_inlist_plan_digest`: selections and projections collapse
-    /// their IN lists in the normalized plan text (Go
-    /// `vardef.IgnoreInlistPlanDigest`).
-    ignore_inlist_plan_digest: bool,
     /// Go master `EnableTiKVShortCircuitExpression` (bb80c86a127): the
     /// session's `tidb_enable_tikv_short_circuit_expression` at
     /// `ResetContextOfStmt`, pushed down as
@@ -2563,6 +2559,21 @@ pub struct StmtVars {
     /// Go `SessionVars.EnableMPPSharedCTEExecution`
     /// (`tidb_opt_enable_mpp_shared_cte_execution`).
     enable_mpp_shared_cte_execution: bool,
+    /// The session inputs of Go's `handleFineGrainedShuffle`.
+    tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession,
+    /// Go `SessionVars.runtimeFilterTypes`, empty while
+    /// `runtimeFilterMode` is `OFF`.
+    runtime_filter_types: Vec<tidb_variable::session_vars::RuntimeFilterType>,
+    /// Go `SessionVars.CartesianJoinOrderThreshold`.
+    cartesian_join_order_threshold: f64,
+    /// Go `SessionVars.CDCWriteSource`, persisted in every user DDL job.
+    ddl_cdc_write_source: u64,
+    /// Go `SessionVars.DDLReorgPriority`, used by ADD CHECK validation reads.
+    ddl_reorg_priority: i64,
+    /// Go `TraceInfo.SessionAlias`, captured when the DDL job is submitted.
+    ddl_session_alias: String,
+    /// Go `SessionVars.StatsLoadSyncWait`, in milliseconds.
+    stats_load_sync_wait_ms: u64,
     /// The scanner's client and connection encodings (Go `GetParseParams`)
     /// for a re-parse of the CLIENT's statement text, which arrives in the
     /// client's character set. The default (utf8mb4) is right for text this
@@ -2832,11 +2843,6 @@ pub struct StmtContextData {
     /// The Go pessimistic transaction-context provider that takes this
     /// statement's `AdviseOptimizeWithPlan`, if any.
     txn_plan_advisor: Option<Arc<dyn TxnPlanAdvisor>>,
-    /// The session inputs of Go's `handleFineGrainedShuffle`.
-    tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession,
-    /// Go `SessionVars.runtimeFilterTypes`, empty while
-    /// `runtimeFilterMode` is `OFF`.
-    runtime_filter_types: Vec<tidb_variable::session_vars::RuntimeFilterType>,
     /// The TiFlash servers Go's `handleFineGrainedShuffle` sizes streams
     /// from; `None` where the statement has no cluster to ask.
     tiflash_cluster_info: Option<Arc<dyn TiFlashClusterInfo>>,
@@ -2886,8 +2892,6 @@ pub struct StmtContextData {
     /// Go `metabuild.WithPreSplitRegions`: the session's
     /// `@@tidb_pre_split_regions`.
     pre_split_regions: u64,
-    /// Go `SessionVars.CartesianJoinOrderThreshold`.
-    cartesian_join_order_threshold: f64,
     /// Go master `SessionVars.InMViewMaintenance` and `InRestrictedSQL`, as
     /// the materialized view guards read them.
     in_mview_maintenance: bool,
@@ -2980,20 +2984,10 @@ pub struct StmtContextData {
     ddl_sql_mode: i64,
     /// Original DDL text persisted in Go `model.Job.Query` before submission.
     ddl_query: String,
-    /// Go `SessionVars.CDCWriteSource`, persisted in every user DDL job.
-    ddl_cdc_write_source: u64,
     /// Go `SessionVars.EnableRowLevelChecksum`, captured for DDL admission.
     ddl_enable_row_level_checksum: bool,
-    /// Go `SessionVars.DDLReorgPriority`, used by ADD CHECK validation reads.
-    ddl_reorg_priority: i64,
-    /// Go `TraceInfo.SessionAlias`, captured when the DDL job is submitted.
-    ddl_session_alias: String,
     /// `None` reads as the defaults: only a DDL statement captures them.
     ddl_reorg_vars: Option<Box<DdlReorgVars>>,
-    /// Go `SessionVars.StatsLoadSyncWait`, in milliseconds.
-    stats_load_sync_wait_ms: u64,
-    /// Go `vardef.StatsLoadPseudoTimeout`.
-    stats_load_pseudo_timeout: bool,
     /// The statement skipped Go's preprocessor, so no CTE counted a consumer
     /// (the Index Advisor optimizes parsed statements directly).
     skip_cte_consumer_counts: bool,
@@ -3396,20 +3390,6 @@ context_configuration! {
     }
 
 
-    /// Captures the remaining session fields Go persists with a DDL job.
-    #[must_use]
-    pub fn with_ddl_job_context(
-        mut self,
-        cdc_write_source: u64,
-        reorg_priority: i64,
-        session_alias: impl Into<String>,
-    ) -> Self {
-        self.ddl_cdc_write_source = cdc_write_source;
-        self.ddl_reorg_priority = reorg_priority;
-        self.ddl_session_alias = session_alias.into();
-        self
-    }
-
     /// Attaches `NO_UNSIGNED_SUBTRACTION` for expression build and runtime.
     #[must_use]
     pub fn with_no_unsigned_subtraction(mut self, enabled: bool) -> Self {
@@ -3417,16 +3397,9 @@ context_configuration! {
         self
     }
 
-    /// Attaches Go's synchronous statistics-load policy.
+    /// Sets the statement's `GetMaxExecutionTime()`, in milliseconds.
     #[must_use]
-    pub fn with_stats_load_policy(
-        mut self,
-        wait_ms: u64,
-        pseudo_timeout: bool,
-        max_execution_time_ms: u64,
-    ) -> Self {
-        self.stats_load_sync_wait_ms = wait_ms;
-        self.stats_load_pseudo_timeout = pseudo_timeout;
+    pub fn with_max_execution_time_ms(mut self, max_execution_time_ms: u64) -> Self {
         self.max_execution_time_ms = max_execution_time_ms;
         self
     }
@@ -3565,13 +3538,6 @@ context_configuration! {
 
     /// Go ParallelApply's independently cancellable child request context.
     pub fn with_coprocessor_worker_scope(mut self) -> Self { self.memory = StatementMemorySlot(Some(self.memory.get().clone().with_coprocessor_worker_scope())); self }
-
-    /// Sets `@@tidb_opt_cartesian_join_order_threshold` for this statement.
-    #[must_use]
-    pub fn with_cartesian_join_order_threshold(mut self, threshold: f64) -> Self {
-        self.cartesian_join_order_threshold = threshold;
-        self
-    }
 
     /// Sets the session's `InternalSQLScanUserTable` for this statement.
     #[must_use]
@@ -3857,24 +3823,9 @@ context_configuration! {
         self
     }
 
-    /// Sets the runtime filter types, empty for the `OFF` mode.
+    /// Sets the TiFlash servers Go's `handleFineGrainedShuffle` asks.
     #[must_use]
-    pub fn with_runtime_filter_types(
-        mut self,
-        runtime_filter_types: Vec<tidb_variable::session_vars::RuntimeFilterType>,
-    ) -> Self {
-        self.runtime_filter_types = runtime_filter_types;
-        self
-    }
-
-    /// Sets the session inputs of Go's `handleFineGrainedShuffle`.
-    #[must_use]
-    pub fn with_tiflash_fine_grained_shuffle(
-        mut self,
-        session: TiFlashFineGrainedShuffleSession,
-        cluster: Option<&Arc<dyn TiFlashClusterInfo>>,
-    ) -> Self {
-        self.tiflash_fine_grained_shuffle = session;
+    pub fn with_tiflash_cluster_info(mut self, cluster: Option<&Arc<dyn TiFlashClusterInfo>>) -> Self {
         keep_or_set(&mut self.tiflash_cluster_info, cluster);
         self
     }
@@ -4162,6 +4113,51 @@ context_configuration! {
 }
 
 stmt_vars_configuration! {
+    /// Sets `@@tidb_opt_cartesian_join_order_threshold` for this statement.
+    #[must_use]
+    pub fn with_cartesian_join_order_threshold(mut self, threshold: f64) -> Self {
+        self.cartesian_join_order_threshold = threshold;
+        self
+    }
+
+    /// Sets the runtime filter types, empty for the `OFF` mode.
+    #[must_use]
+    pub fn with_runtime_filter_types(
+        mut self,
+        runtime_filter_types: Vec<tidb_variable::session_vars::RuntimeFilterType>,
+    ) -> Self {
+        self.runtime_filter_types = runtime_filter_types;
+        self
+    }
+
+    /// Captures the remaining session fields Go persists with a DDL job.
+    #[must_use]
+    pub fn with_ddl_job_context(
+        mut self,
+        cdc_write_source: u64,
+        reorg_priority: i64,
+        session_alias: impl Into<String>,
+    ) -> Self {
+        self.ddl_cdc_write_source = cdc_write_source;
+        self.ddl_reorg_priority = reorg_priority;
+        self.ddl_session_alias = session_alias.into();
+        self
+    }
+
+    /// Sets the session inputs of Go's `handleFineGrainedShuffle`.
+    #[must_use]
+    pub fn with_tiflash_fine_grained_shuffle(mut self, session: TiFlashFineGrainedShuffleSession) -> Self {
+        self.tiflash_fine_grained_shuffle = session;
+        self
+    }
+
+    /// Sets `@@tidb_stats_load_sync_wait` for this statement.
+    #[must_use]
+    pub fn with_stats_load_sync_wait_ms(mut self, wait_ms: u64) -> Self {
+        self.stats_load_sync_wait_ms = wait_ms;
+        self
+    }
+
     /// Declares `@@auto_increment_increment` and `@@auto_increment_offset`.
     #[must_use]
     pub fn with_auto_increment_step(mut self, increment: u64, offset: u64) -> Self {
@@ -4662,13 +4658,6 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Records `tidb_ignore_inlist_plan_digest`.
-    #[must_use]
-    pub fn with_ignore_inlist_plan_digest(mut self, enabled: bool) -> Self {
-        self.ignore_inlist_plan_digest = enabled;
-        self
-    }
-
     /// Go master `ResetContextOfStmt`'s
     /// `sc.EnableTiKVShortCircuitExpression = vars.EnableTiKVShortCircuitExpression`.
     #[must_use]
@@ -5012,8 +5001,6 @@ statement_context_fields! {
             enable_mview: false,
             rc_check_ts: false,
             txn_plan_advisor: None,
-            tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession::default(),
-            runtime_filter_types: Vec::new(),
             weak_consistency: false,
             row_encoding_config: tidb_tblctx::RowEncodingConfig::default(),
             pessimistic_lazy_dup_check: false,
@@ -5029,8 +5016,6 @@ statement_context_fields! {
             ),
             shard_row_id_bits: 0,
             pre_split_regions: 0,
-            cartesian_join_order_threshold:
-                tidb_vardef::defaults::DEF_OPT_CARTESIAN_JOIN_ORDER_THRESHOLD,
             in_mview_maintenance: false,
             in_restricted_sql: false,
             internal_sql_scan_user_table: false,
@@ -5055,14 +5040,8 @@ statement_context_fields! {
             memory: StatementMemorySlot(Some(memory)),
             ddl_sql_mode: session.ddl_sql_mode,
             ddl_query: String::new(),
-            ddl_cdc_write_source: 0,
             ddl_enable_row_level_checksum: false,
-            // Go initializes `DDLReorgPriority` to `kv.PriorityLow`.
-            ddl_reorg_priority: 1,
-            ddl_session_alias: String::new(),
             ddl_reorg_vars: None,
-            stats_load_sync_wait_ms: tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_SYNC_WAIT as u64,
-            stats_load_pseudo_timeout: tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_PSEUDO_TIMEOUT,
             skip_cte_consumer_counts: false,
             enable_correlate_subquery: false,
             allow_in_subq_to_join_and_agg: true,
@@ -5272,10 +5251,11 @@ impl StmtContext {
         self.select_for_update_refusal
     }
 
-    /// Go `vardef.IgnoreInlistPlanDigest`.
+    /// Go `vardef.IgnoreInlistPlanDigest`, read when the plan is normalized:
+    /// another session's `SET GLOBAL` counts at once.
     #[must_use]
     pub fn ignore_inlist_plan_digest(&self) -> bool {
-        self.vars.ignore_inlist_plan_digest
+        tidb_vardef::IGNORE_INLIST_PLAN_DIGEST.load(Ordering::Relaxed)
     }
 
     /// Go `checkStableResultMode`: the variable is on and the statement is
@@ -5766,13 +5746,13 @@ impl StmtContext {
     /// CDC write-source identifier captured for a persisted DDL job.
     #[must_use]
     pub fn ddl_cdc_write_source(&self) -> u64 {
-        self.ddl_cdc_write_source
+        self.vars.ddl_cdc_write_source
     }
 
     /// Reorganization priority captured for ADD CHECK.
     #[must_use]
     pub fn ddl_reorg_priority(&self) -> i64 {
-        self.ddl_reorg_priority
+        self.vars.ddl_reorg_priority
     }
 
     /// Connection identifier captured in Go `TraceInfo`.
@@ -5790,13 +5770,13 @@ impl StmtContext {
             return logger;
         };
         let logger = tidb_logutil::with_conn_id(&logger, connection_id);
-        tidb_logutil::with_session_alias(&logger, &self.ddl_session_alias)
+        tidb_logutil::with_session_alias(&logger, &self.vars.ddl_session_alias)
     }
 
     /// Session alias captured in Go `TraceInfo`.
     #[must_use]
     pub fn ddl_session_alias(&self) -> &str {
-        &self.ddl_session_alias
+        &self.vars.ddl_session_alias
     }
 
     /// Whether executor filters use Go's vectorized expression path.
@@ -5880,13 +5860,14 @@ impl StmtContext {
     /// The statement's snapshot of Go `SessionVars.StatsLoadSyncWait`, in milliseconds.
     #[must_use]
     pub fn stats_load_sync_wait_ms(&self) -> u64 {
-        self.stats_load_sync_wait_ms
+        self.vars.stats_load_sync_wait_ms
     }
 
-    /// Go `vardef.StatsLoadPseudoTimeout`.
+    /// Go `vardef.StatsLoadPseudoTimeout`, read when the wait fails: another
+    /// session's `SET GLOBAL` counts at once.
     #[must_use]
     pub fn stats_load_pseudo_timeout(&self) -> bool {
-        self.stats_load_pseudo_timeout
+        tidb_vardef::STATS_LOAD_PSEUDO_TIMEOUT.load(Ordering::Relaxed)
     }
 
     /// The statement's snapshot of Go `SessionVars.OptIndexPruneThreshold`.
@@ -5983,11 +5964,11 @@ impl StmtContext {
     #[must_use]
     pub fn stats_load_wait_ms(&self) -> u64 {
         if self.max_execution_time_ms > 0
-            && self.max_execution_time_ms < self.stats_load_sync_wait_ms
+            && self.max_execution_time_ms < self.vars.stats_load_sync_wait_ms
         {
             self.max_execution_time_ms
         } else {
-            self.stats_load_sync_wait_ms
+            self.vars.stats_load_sync_wait_ms
         }
     }
 
@@ -6870,7 +6851,7 @@ impl StmtContext {
     /// The session's `@@tidb_opt_cartesian_join_order_threshold`.
     #[must_use]
     pub fn cartesian_join_order_threshold(&self) -> f64 {
-        self.cartesian_join_order_threshold
+        self.vars.cartesian_join_order_threshold
     }
 
     /// Go `SessionVars.InternalSQLScanUserTable`.
@@ -7534,13 +7515,13 @@ impl StmtContext {
     /// `IsRuntimeFilterEnabled()` is false.
     #[must_use]
     pub fn runtime_filter_types(&self) -> &[tidb_variable::session_vars::RuntimeFilterType] {
-        &self.runtime_filter_types
+        &self.vars.runtime_filter_types
     }
 
     /// The session inputs of Go's `handleFineGrainedShuffle`.
     #[must_use]
     pub fn tiflash_fine_grained_shuffle(&self) -> TiFlashFineGrainedShuffleSession {
-        self.tiflash_fine_grained_shuffle
+        self.vars.tiflash_fine_grained_shuffle
     }
 
     /// The TiFlash cluster Go's `handleFineGrainedShuffle` asks.
@@ -9945,10 +9926,10 @@ mod tests {
 
     #[test]
     fn stats_load_wait_is_capped_and_failure_state_is_shared_by_clones() {
-        let ctx = StmtContext::for_query().with_stats_load_policy(100, true, 7);
+        let ctx = StmtContext::for_query().with_stats_load_sync_wait_ms(100).with_max_execution_time_ms(7);
         let clone = ctx.clone().configure(|config| {
             let _ = config
-                .with_stats_load_policy(100, true, 11)
+                .with_max_execution_time_ms(11)
                 .with_executor_chunk_sizes(8, 64);
         });
         assert_eq!(ctx.stats_load_wait_ms(), 7);
@@ -10594,6 +10575,15 @@ fn build_statement_default_vars() -> Arc<StmtVars> {
             allow_remove_auto_inc: false,
             placement_mode_ignore: false,
             enable_mpp_shared_cte_execution: false,
+            tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession::default(),
+            runtime_filter_types: Vec::new(),
+            cartesian_join_order_threshold:
+                tidb_vardef::defaults::DEF_OPT_CARTESIAN_JOIN_ORDER_THRESHOLD,
+            ddl_cdc_write_source: 0,
+            // Go initializes `DDLReorgPriority` to `kv.PriorityLow`.
+            ddl_reorg_priority: 1,
+            ddl_session_alias: String::new(),
+            stats_load_sync_wait_ms: tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_SYNC_WAIT as u64,
             sysdate_is_now: false,
             coprocessor_read_policy: Default::default(),
             dist_sql_scan_concurrency: DEFAULT_DIST_SQL_SCAN_CONCURRENCY,
@@ -10694,7 +10684,6 @@ fn build_statement_default_vars() -> Arc<StmtVars> {
             track_aggregate_memory_usage: tidb_vardef::defaults::DEF_TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
             slow_query_file: empty_arc_str(),
             enable_stable_result_mode: false,
-            ignore_inlist_plan_digest: tidb_vardef::defaults::DEF_TIDB_IGNORE_INLIST_PLAN_DIGEST,
             enable_tikv_short_circuit_expression: tidb_vardef::defaults::DEF_TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION,
                         parser_config: tidb_parser::ParserConfig::default(),
 })

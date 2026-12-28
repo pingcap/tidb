@@ -491,7 +491,6 @@ mod tests {
                 max_threads,
                 hash_join_v2: false,
             },
-            None,
         );
         let mut plan = mpp_window_plan(partial_sort);
         handle_fine_grained_shuffle(&ctx, &mut plan);

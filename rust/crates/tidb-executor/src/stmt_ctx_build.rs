@@ -91,8 +91,6 @@ pub struct StatementVarSnapshot {
     join_reorder_threshold: i32,
     selectivity_factor: f64,
     enable_pseudo_for_outdated_stats: bool,
-    stats_load_sync_wait_ms: u64,
-    stats_load_pseudo_timeout: bool,
     opt_index_prune_threshold: i32,
     range_max_size: i64,
     range_max_count: i64,
@@ -114,7 +112,6 @@ pub struct StatementVarSnapshot {
     enable_skew_distinct_agg: bool,
     max_execution_time_ms: u64,
     constraint_check_in_place: bool,
-    cartesian_join_order_threshold: f64,
     index_join_max_scan_rows_ratio: f64,
     allow_projection_push_down: bool,
     allow_distinct_agg_push_down: bool,
@@ -152,8 +149,6 @@ pub struct StatementVarSnapshot {
     allow_derive_topn: bool,
     hashagg_partial_concurrency: usize,
     hashagg_final_concurrency: usize,
-    ddl_cdc_write_source: u64,
-    ddl_reorg_priority: i64,
     /// The alias DDL jobs record for the
     /// session (`tidb_ddl_session_alias`).
     pub ddl_session_alias: String,
@@ -215,8 +210,6 @@ struct StatementExtraVars {
     auto_increment_step: (u64, u64),
     mpp_version: tidb_kv::MppVersion,
     mpp_exchange_compression_mode: tidb_vardef::modes::ExchangeCompressionMode,
-    tiflash_fine_grained_shuffle_session: tidb_sessionctx::TiFlashFineGrainedShuffleSession,
-    runtime_filter_types: Vec<tidb_variable::session_vars::RuntimeFilterType>,
     enable_strict_not_null_check: bool,
     enable_reusechunk: bool,
     dml_batch_size: i64,
@@ -1218,11 +1211,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 policy: index_lookup_push_down_policy,
             };
         let stable_result_mode = self.session_vars().enable_stable_result_mode();
-        // Go `vardef.IgnoreInlistPlanDigest`: a GLOBAL-only switch.
-        let ignore_inlist_plan_digest = self
-                .session_vars()
-                .system_value(tidb_vardef::tidb_vars::TIDB_IGNORE_INLIST_PLAN_DIGEST)
-                .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1");
         let enable_tikv_short_circuit_expression = self
                 .session_vars()
                 .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION)
@@ -1303,13 +1291,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             join_reorder_threshold: self.session_vars().tidb_opt_join_reorder_threshold(),
             selectivity_factor: self.session_vars().selectivity_factor(),
             enable_pseudo_for_outdated_stats: self.session_vars().enable_pseudo_for_outdated_stats(),
-            stats_load_sync_wait_ms: self.session_vars().stats_load_sync_wait(),
-            stats_load_pseudo_timeout: self
-                .session_vars()
-                .system_value(tidb_vardef::tidb_vars::TIDB_STATS_LOAD_PSEUDO_TIMEOUT)
-                .map_or(true, |value| {
-                    !value.eq_ignore_ascii_case("OFF") && value != "0"
-                }),
             opt_index_prune_threshold: self.session_vars().opt_index_prune_threshold(),
             range_max_size: self.session_vars().range_max_size(),
             range_max_count: self.session_vars().range_max_count(),
@@ -1331,7 +1312,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             enable_skew_distinct_agg: self.session_vars().enable_skew_distinct_agg(),
             max_execution_time_ms: self.session_vars().max_execution_time(),
             constraint_check_in_place: self.session_vars().constraint_check_in_place(),
-            cartesian_join_order_threshold: self.session_vars().cartesian_join_order_threshold(),
             index_join_max_scan_rows_ratio: self.session_vars().index_join_max_scan_rows_ratio(),
             allow_projection_push_down: self.session_vars().allow_projection_push_down(),
             allow_distinct_agg_push_down: self.session_vars().allow_distinct_agg_push_down(),
@@ -1377,8 +1357,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             allow_derive_topn: self.session_vars().allow_derive_topn(),
             hashagg_partial_concurrency: resolved_concurrency(self.session_vars().hash_agg_partial_concurrency()),
             hashagg_final_concurrency: resolved_concurrency(self.session_vars().hash_agg_final_concurrency()),
-            ddl_cdc_write_source: self.ddl_cdc_write_source(),
-            ddl_reorg_priority: i64::from(self.session_vars().ddl_reorg_priority()),
             ddl_session_alias: self
                 .session_vars()
                 .session_alias().to_owned(),
@@ -1565,8 +1543,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             },
             mpp_version: choose_mpp_version_live(self.session_vars()),
             mpp_exchange_compression_mode: mpp_exchange_compression_mode_live(self.session_vars()),
-            tiflash_fine_grained_shuffle_session: tiflash_fine_grained_shuffle_session_live(self.session_vars()),
-            runtime_filter_types: runtime_filter_types_live(self.session_vars()),
             enable_strict_not_null_check: {
                 static IDX: tidb_variable::sysvar::StaticSysVarIndex =
                     tidb_variable::sysvar::StaticSysVarIndex::new(
@@ -1638,7 +1614,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_join_reorder_through_sel(join_reorder_through_sel)
                 .with_outer_join_reorder(outer_join_reorder)
                 .with_enable_stable_result_mode(stable_result_mode)
-                .with_ignore_inlist_plan_digest(ignore_inlist_plan_digest)
                 .with_enable_tikv_short_circuit_expression(enable_tikv_short_circuit_expression)
                 .with_allow_write_row_id(snapshot.allow_write_row_id)
                 .with_static_partition_prune(static_partition_prune)
@@ -1699,7 +1674,16 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_allow_remove_auto_inc(snapshot.extra.allow_remove_auto_inc)
                 .with_placement_mode_ignore(snapshot.extra.placement_mode_ignore)
                 .with_enable_mpp_shared_cte_execution(snapshot.enable_mpp_shared_cte_execution)
-                .with_allow_derive_topn(snapshot.allow_derive_topn);
+                .with_allow_derive_topn(snapshot.allow_derive_topn)
+                .with_tiflash_fine_grained_shuffle(tiflash_fine_grained_shuffle_session_live(self.session_vars()))
+                .with_runtime_filter_types(runtime_filter_types_live(self.session_vars()))
+                .with_cartesian_join_order_threshold(self.session_vars().cartesian_join_order_threshold())
+                .with_stats_load_sync_wait_ms(self.session_vars().stats_load_sync_wait())
+                .with_ddl_job_context(
+                    self.ddl_cdc_write_source(),
+                    i64::from(self.session_vars().ddl_reorg_priority()),
+                    snapshot.ddl_session_alias.clone(),
+                );
         snapshot.stmt_vars = Arc::new(vars);
         let snapshot = Arc::new(snapshot);
         *self.statement_var_cache_ref().borrow_mut() = Some(Arc::clone(&snapshot));
@@ -2096,7 +2080,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_string_type_flags(string_type_flags)
                     .with_mview_maintenance(vars.in_mview_maintenance, vars.restricted_sql)
                     .with_internal_sql_scan_user_table(vars.internal_sql_scan_user_table)
-                    .with_cartesian_join_order_threshold(snapshot.cartesian_join_order_threshold)
                     .with_request_source(session_request_source(vars))
                     .with_kv_exec_counter(self.statement_kv_exec_counter())
                     .with_keys_read(crate::KeysReadBudget::new(
@@ -2142,16 +2125,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_straight_join_order(self.stmt_hints_ref().straight_join_order)
                     .with_index_lookup_push_down_session(index_lookup_push_down_session)
                     .with_allow_in_subq_to_join_and_agg(allow_in_subq_to_join_and_agg)
-                    .with_tiflash_fine_grained_shuffle(
-                        snapshot.extra.tiflash_fine_grained_shuffle_session,
-                        self.tiflash_cluster_info(),
-                    )
-                    .with_runtime_filter_types(snapshot.extra.runtime_filter_types.clone())
-                    .with_stats_load_policy(
-                        snapshot.stats_load_sync_wait_ms,
-                        snapshot.stats_load_pseudo_timeout,
-                        max_execution_time_ms,
-                    )
+                    .with_tiflash_cluster_info(self.tiflash_cluster_info())
+                    .with_max_execution_time_ms(max_execution_time_ms)
                     // The statement's reads.
                     .with_replica_read(replica_read)
                     .with_read_consistency(read_replica_scope, is_staleness)
@@ -2176,11 +2151,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_select_for_update_refusal(crate::adapter::select_for_update_refusal(self))
                     // Its DDL.
                     .with_enable_mview(vars.enable_mview())
-                    .with_ddl_job_context(
-                        snapshot.ddl_cdc_write_source,
-                        snapshot.ddl_reorg_priority,
-                        snapshot.ddl_session_alias.clone(),
-                    )
                     // What it records.
                     .with_column_stats_usage(self.column_stats_usage_updater())
                     .with_index_usage_collector_of(
