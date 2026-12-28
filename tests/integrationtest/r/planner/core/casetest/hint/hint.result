@@ -29,7 +29,7 @@ IndexLookUp	root		limit embedded(offset:0, count:1)
 │ └─IndexRangeScan	cop[tikv]	table:t1, index:idx_a(a)	range:[-inf,10), keep order:false, stats:pseudo
 └─TableRowIDScan(Probe)	cop[tikv]	table:t1	keep order:false, stats:pseudo
 Level	Code	Message
-Warning	1105	The ORDER_INDEX hint is applied as USE_INDEX because no plan can use the order of the index
+Warning	1105	ORDER_INDEX(t1, idx_a) is applied as USE_INDEX because no plan can use the order of the index
 explain format='plan_tree' select /*+ order_index(t, primary) */ * from t where a<10 limit 1;
 id	task	access object	operator info
 Limit	root		offset:0, count:1
@@ -37,7 +37,7 @@ Limit	root		offset:0, count:1
   └─Limit	cop[tikv]		offset:0, count:1
     └─TableRangeScan	cop[tikv]	table:t	range:[-inf,10), keep order:false, stats:pseudo
 Level	Code	Message
-Warning	1105	The ORDER_INDEX hint is applied as USE_INDEX because no plan can use the order of the index
+Warning	1105	ORDER_INDEX(t, primary) is applied as USE_INDEX because no plan can use the order of the index
 analyze table th;
 analyze table thp;
 analyze table thh;
@@ -1811,13 +1811,13 @@ TopN	2.00	root		planner__core__casetest__hint__hint.probe.b, offset:0, count:2
   └─IndexReader(Probe)	10000.00	root		index:IndexFullScan
     └─IndexFullScan	10000.00	cop[tikv]	table:p, index:iba(b, a)	keep order:false, stats:pseudo
 Level	Code	Message
-Warning	1105	The ORDER_INDEX hint is applied as USE_INDEX because no plan can use the order of the index
+Warning	1105	ORDER_INDEX(p, iba) is applied as USE_INDEX because no plan can use the order of the index
 select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
 b
 10
 20
 Level	Code	Message
-Warning	1105	The ORDER_INDEX hint is applied as USE_INDEX because no plan can use the order of the index
+Warning	1105	ORDER_INDEX(p, iba) is applied as USE_INDEX because no plan can use the order of the index
 explain format = 'brief' select /*+ order_index(p iba) */ p.b from probe p order by p.b limit 2;
 id	estRows	task	access object	operator info
 Limit	2.00	root		offset:0, count:2
@@ -1831,21 +1831,21 @@ IndexLookUp	1.00	root	partition:all	limit embedded(offset:0, count:1)
 │ └─IndexRangeScan	1.00	cop[tikv]	table:thh, index:a(a)	range:[-inf,10), keep order:false, stats:pseudo
 └─TableRowIDScan(Probe)	1.00	cop[tikv]	table:thh	keep order:false, stats:pseudo
 Level	Code	Message
-Warning	1105	The ORDER_INDEX hint is applied as USE_INDEX because no plan can use the order of the index
+Warning	1105	ORDER_INDEX(thh, a) is applied as USE_INDEX because no plan can use the order of the index
 explain format = 'brief' update /*+ order_index(p iba) */ probe p set p.a = p.a + 1 where p.b < 10;
 id	estRows	task	access object	operator info
 Update	N/A	root		N/A
 └─IndexReader	3323.33	root		index:IndexRangeScan
   └─IndexRangeScan	3323.33	cop[tikv]	table:p, index:iba(b, a)	range:[-inf,10), keep order:false, stats:pseudo
 Level	Code	Message
-Warning	1105	The ORDER_INDEX hint is applied as USE_INDEX because no plan can use the order of the index
+Warning	1105	ORDER_INDEX(p, iba) is applied as USE_INDEX because no plan can use the order of the index
 explain format = 'brief' delete /*+ order_index(p iba) */ from probe p where p.b < 10;
 id	estRows	task	access object	operator info
 Delete	N/A	root		N/A
 └─IndexReader	3323.33	root		index:IndexRangeScan
   └─IndexRangeScan	3323.33	cop[tikv]	table:p, index:iba(b, a)	range:[-inf,10), keep order:false, stats:pseudo
 Level	Code	Message
-Warning	1105	The ORDER_INDEX hint is applied as USE_INDEX because no plan can use the order of the index
+Warning	1105	ORDER_INDEX(p, iba) is applied as USE_INDEX because no plan can use the order of the index
 prepare st from 'select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2';
 Level	Code	Message
 Warning	1815	(planner__core__casetest__hint__hint.p, iba) is inapplicable, check whether the table(planner__core__casetest__hint__hint.p) exists
@@ -1854,11 +1854,15 @@ b
 10
 20
 Level	Code	Message
-Warning	1105	The ORDER_INDEX hint is applied as USE_INDEX because no plan can use the order of the index
+Warning	1105	ORDER_INDEX(p, iba) is applied as USE_INDEX because no plan can use the order of the index
+Warning	1105	skip prepared plan-cache: an ORDER_INDEX hint is applied as USE_INDEX
 execute st;
 b
 10
 20
+Level	Code	Message
+Warning	1105	ORDER_INDEX(p, iba) is applied as USE_INDEX because no plan can use the order of the index
+Warning	1105	skip prepared plan-cache: an ORDER_INDEX hint is applied as USE_INDEX
 explain format = 'brief' select /*+ order_index(p iba) */ p.b from probe p order by p.b limit 2;
 id	estRows	task	access object	operator info
 Limit	2.00	root		offset:0, count:2
@@ -1874,3 +1878,37 @@ select @@last_plan_from_binding;
 @@last_plan_from_binding
 1
 drop session binding for select p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+explain format = 'brief' (select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2) union all (select /*+ order_index(q iba) */ q.b from probe q order by q.b limit 2);
+id	estRows	task	access object	operator info
+Union	4.00	root		
+├─TopN	2.00	root		planner__core__casetest__hint__hint.probe.b, offset:0, count:2
+│ └─HashJoin	10000.00	root		inner join, equal:[eq(planner__core__casetest__hint__hint.probe.a, planner__core__casetest__hint__hint.build.a)]
+│   ├─HashAgg(Build)	8000.00	root		group by:planner__core__casetest__hint__hint.build.a, funcs:firstrow(planner__core__casetest__hint__hint.build.a)->planner__core__casetest__hint__hint.build.a
+│   │ └─TableReader	8000.00	root		data:HashAgg
+│   │   └─HashAgg	8000.00	cop[tikv]		group by:planner__core__casetest__hint__hint.build.a, 
+│   │     └─TableFullScan	10000.00	cop[tikv]	table:t	keep order:false, stats:pseudo
+│   └─IndexReader(Probe)	10000.00	root		index:IndexFullScan
+│     └─IndexFullScan	10000.00	cop[tikv]	table:p, index:iba(b, a)	keep order:false, stats:pseudo
+└─Limit	2.00	root		offset:0, count:2
+  └─IndexReader	2.00	root		index:Limit
+    └─Limit	2.00	cop[tikv]		offset:0, count:2
+      └─IndexFullScan	2.00	cop[tikv]	table:q, index:iba(b, a)	keep order:true, stats:pseudo
+Level	Code	Message
+Warning	1105	ORDER_INDEX(p, iba) is applied as USE_INDEX because no plan can use the order of the index
+set tidb_opt_enable_alternative_logical_plans = on;
+explain format = 'brief' select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+id	estRows	task	access object	operator info
+Limit	2.00	root		offset:0, count:2
+└─Apply	2.00	root		CARTESIAN semi join, left side:IndexReader
+  ├─IndexReader(Build)	22.50	root		index:IndexFullScan
+  │ └─IndexFullScan	22.50	cop[tikv]	table:p, index:iba(b, a)	keep order:true, stats:pseudo
+  └─Limit(Probe)	22.50	root		offset:0, count:1
+    └─TableReader	22.50	root		data:Limit
+      └─Limit	22.50	cop[tikv]		offset:0, count:1
+        └─Selection	22.50	cop[tikv]		eq(planner__core__casetest__hint__hint.build.a, planner__core__casetest__hint__hint.probe.a)
+          └─TableFullScan	22500.00	cop[tikv]	table:t	keep order:false, stats:pseudo
+set tidb_opt_enable_alternative_logical_plans = default;
+set tidb_isolation_read_engines = 'tiflash';
+explain format = 'brief' select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+Error 1815 (HY000): Internal : No access path for table 'p' is found with 'tidb_isolation_read_engines' = 'tiflash', valid values can be 'tikv'. Please check tiflash replica.
+set tidb_isolation_read_engines = default;

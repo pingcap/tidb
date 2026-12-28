@@ -784,28 +784,104 @@ var alternativeRounds = [...]alternativeRound{
 	},
 }
 
+// noPhysicalPlanMsg is the message of the error that physical optimization returns when no
+// candidate plan satisfies the statement.
+const noPhysicalPlanMsg = "Can't find a proper physical plan for this query"
+
 // optimizeRelaxingOrderIndexHint optimizes the statement. An ORDER_INDEX hint only allows the
 // hinted index scan where an operator above asks for its order, so a statement in which no
 // operator can use that order has no plan at all. Such a statement is planned again with
 // ORDER_INDEX acting as USE_INDEX, and a warning tells the user that the order was not kept.
+//
+// Only the hints that have to be relaxed are: each hint is tried alone first, so that the
+// other ORDER_INDEX hints of the statement keep forcing their order, and all of them are
+// relaxed together only when no single one is enough.
+//
+// Planning again builds the statement again from the AST, as a failed binding does. An
+// expression that is evaluated while the plan is built is therefore evaluated once more: a
+// column default that reads a sequence leaves a gap in the sequence.
 func optimizeRelaxingOrderIndexHint(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW, is infoschema.InfoSchema) (base.Plan, types.NameSlice, float64, error) {
 	stmtCtx := sctx.GetSessionVars().StmtCtx
-	stmtCtx.HasForcedKeepOrderHint, stmtCtx.RelaxForcedKeepOrder = false, false
+	stmtCtx.ForcedKeepOrderHints, stmtCtx.RelaxedKeepOrderHints = nil, nil
 	warnings := stmtCtx.GetWarnings()
 	plan, names, cost, err := optimize(ctx, sctx, node, is)
-	if err == nil || !stmtCtx.HasForcedKeepOrderHint || !plannererrors.ErrInternal.Equal(err) {
+	hints := append([]string(nil), stmtCtx.ForcedKeepOrderHints...)
+	if err == nil || len(hints) == 0 || !plannererrors.ErrInternal.Equal(err) || !strings.Contains(err.Error(), noPhysicalPlanMsg) {
 		return plan, names, cost, err
 	}
-	stmtCtx.RelaxForcedKeepOrder = true
-	defer func() { stmtCtx.RelaxForcedKeepOrder = false }()
+	defer func() { stmtCtx.RelaxedKeepOrderHints = nil }()
+	attempts := make([][]string, 0, len(hints)+1)
+	if len(hints) > 1 {
+		for _, h := range hints {
+			attempts = append(attempts, []string{h})
+		}
+	}
+	attempts = append(attempts, hints)
+	for _, relaxed := range attempts {
+		stmtCtx.RelaxedKeepOrderHints = make(map[string]struct{}, len(relaxed))
+		for _, h := range relaxed {
+			stmtCtx.RelaxedKeepOrderHints[h] = struct{}{}
+		}
+		stmtCtx.SetWarnings(warnings)
+		relaxedPlan, relaxedNames, relaxedCost, relaxedErr := optimize(ctx, sctx, node, is)
+		if relaxedErr != nil {
+			continue
+		}
+		// A relaxed hint may still get its order, for example from a plan of an alternative
+		// logical plan round, which is only reached once the first round has a plan.
+		lost := relaxedHintsWithoutOrder(relaxedPlan, relaxed)
+		for _, h := range lost {
+			stmtCtx.AppendWarning(errors.NewNoStackErrorf("ORDER_INDEX(%s) is applied as USE_INDEX because no plan can use the order of the index", h))
+		}
+		if len(lost) > 0 {
+			// A cached plan would be reused without this warning.
+			stmtCtx.SetSkipPlanCache("an ORDER_INDEX hint is applied as USE_INDEX")
+		}
+		return relaxedPlan, relaxedNames, relaxedCost, nil
+	}
+	// The hints are not the reason, report the first error.
 	stmtCtx.SetWarnings(warnings)
-	relaxedPlan, relaxedNames, relaxedCost, relaxedErr := optimize(ctx, sctx, node, is)
-	if relaxedErr != nil {
-		// The hint is not the reason, report the first error.
-		return plan, names, cost, err
+	return plan, names, cost, err
+}
+
+// relaxedHintsWithoutOrder returns the relaxed ORDER_INDEX hints whose scan in the plan does not
+// keep the order of the index. A hint whose scan is not found counts as not keeping it.
+func relaxedHintsWithoutOrder(plan base.Plan, relaxed []string) []string {
+	flat := core.FlattenPhysicalPlan(plan, false)
+	if flat == nil {
+		return relaxed
 	}
-	stmtCtx.AppendWarning(errors.NewNoStackError("The ORDER_INDEX hint is applied as USE_INDEX because no plan can use the order of the index"))
-	return relaxedPlan, relaxedNames, relaxedCost, nil
+	// keepOrder[hint] is true when every scan of the hinted index keeps order.
+	keepOrder := make(map[string]bool, len(relaxed))
+	record := func(tblName ast.CIStr, asName *ast.CIStr, idxName string, keep bool) {
+		if asName != nil && asName.L != "" {
+			tblName = *asName
+		}
+		key := tblName.L + ", " + idxName
+		if seen, ok := keepOrder[key]; ok {
+			keep = keep && seen
+		}
+		keepOrder[key] = keep
+	}
+	trees := append([]core.FlatPlanTree{flat.Main}, flat.CTEs...)
+	trees = append(trees, flat.ScalarSubQueries...)
+	for _, tree := range trees {
+		for _, op := range tree {
+			switch scan := op.Origin.(type) {
+			case *physicalop.PhysicalIndexScan:
+				record(scan.Table.Name, scan.TableAsName, scan.Index.Name.L, scan.KeepOrder)
+			case *physicalop.PhysicalTableScan:
+				record(scan.Table.Name, scan.TableAsName, "primary", scan.KeepOrder)
+			}
+		}
+	}
+	lost := make([]string, 0, len(relaxed))
+	for _, h := range relaxed {
+		if !keepOrder[h] {
+			lost = append(lost, h)
+		}
+	}
+	return lost
 }
 
 func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW, is infoschema.InfoSchema) (base.Plan, types.NameSlice, float64, error) {

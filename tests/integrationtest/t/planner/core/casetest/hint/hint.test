@@ -278,3 +278,17 @@ create session binding for select p.b from probe p where p.a in (select t.a from
 select p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
 select @@last_plan_from_binding;
 drop session binding for select p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+
+# Two ORDER_INDEX hints, only one of which cannot be honoured: the other still forces its order.
+--enable_warnings
+explain format = 'brief' (select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2) union all (select /*+ order_index(q iba) */ q.b from probe q order by q.b limit 2);
+# With the alternative logical plan rounds.
+set tidb_opt_enable_alternative_logical_plans = on;
+explain format = 'brief' select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+set tidb_opt_enable_alternative_logical_plans = default;
+# An error that ORDER_INDEX does not cause is returned as it is.
+set tidb_isolation_read_engines = 'tiflash';
+-- error 1815
+explain format = 'brief' select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+set tidb_isolation_read_engines = default;
+--disable_warnings

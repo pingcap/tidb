@@ -1669,10 +1669,14 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 			path.Forced = true
 			if hint.HintType == ast.HintOrderIndex {
 				stmtCtx := ctx.GetSessionVars().StmtCtx
-				stmtCtx.HasForcedKeepOrderHint = true
+				hintKey := tblName.L + ", " + idxName.L
+				if !slices.Contains(stmtCtx.ForcedKeepOrderHints, hintKey) {
+					stmtCtx.ForcedKeepOrderHints = append(stmtCtx.ForcedKeepOrderHints, hintKey)
+				}
 				// When no plan can use the order of the index, the statement is planned
 				// again and the hint only chooses the index.
-				path.ForceKeepOrder = !stmtCtx.RelaxForcedKeepOrder
+				_, relaxed := stmtCtx.RelaxedKeepOrderHints[hintKey]
+				path.ForceKeepOrder = !relaxed
 			}
 			if hint.HintType == ast.HintNoOrderIndex {
 				path.ForceNoKeepOrder = true

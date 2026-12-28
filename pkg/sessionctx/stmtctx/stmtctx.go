@@ -418,11 +418,12 @@ type StatementContext struct {
 	TaskID            uint64 // unique ID for an execution of a statement
 	TaskMapBakTS      uint64 // counter for
 
-	// HasForcedKeepOrderHint is set when an ORDER_INDEX hint forced an access path to keep order.
-	HasForcedKeepOrderHint bool
-	// RelaxForcedKeepOrder makes ORDER_INDEX act as USE_INDEX. The optimizer sets it to plan the
-	// statement again when no plan can use the order of the hinted index.
-	RelaxForcedKeepOrder bool
+	// ForcedKeepOrderHints lists the ORDER_INDEX hints of the statement, each as "table, index",
+	// in the order the plan builder met them.
+	ForcedKeepOrderHints []string
+	// RelaxedKeepOrderHints holds the ORDER_INDEX hints that act as USE_INDEX. The optimizer
+	// fills it to plan the statement again when no plan can use the order of a hinted index.
+	RelaxedKeepOrderHints map[string]struct{}
 
 	// stmtCache is used to store some statement-related values.
 	// add mutex to protect stmtCache concurrent access
