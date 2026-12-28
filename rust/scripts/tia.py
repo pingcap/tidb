@@ -443,8 +443,10 @@ class Selection:
     def imports(lines):
         """{(full path, whether public)} of a file's `use` items."""
         found = set()
-        for public, tree in re.findall(r"^\s*(pub(?:\([^)]*\))?\s+)?use\s+([^;]+);", "\n".join(lines), re.M):
-            work = [("", re.sub(r"//.*", "", tree))]
+        # Comments first: one inside a `use` list may hold a `;` or a brace.
+        code = "\n".join(re.sub(r"//.*", "", line) for line in lines)
+        for public, tree in re.findall(r"^\s*(pub(?:\([^)]*\))?\s+)?use\s+([\w\s:{},*#]+);", code, re.M):
+            work = [("", tree)]
             while work:
                 prefix, tree = work.pop()
                 tree = tree.strip()

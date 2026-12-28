@@ -50,6 +50,7 @@ start go-metric-audit python3 -I scripts/go-metric-audit.py $master --check
 start go-log-audit python3 -I scripts/go-log-audit.py $master
 start go-unported-audit python3 -I scripts/go-unported-audit.py $master
 start go-metric-audit-test python3 -I scripts/tests/test_go_metric_audit.py
+start tia-test python3 -I scripts/tests/test_tia.py
 
 # The server as it is shipped: the test builds turn the test features on.
 start product-build env CARGO_INCREMENTAL=1 CARGO_PROFILE_DEV_DEBUG=0 cargo check --quiet --locked -p tidb-server --bin tidb-server
