@@ -228,6 +228,8 @@ CREATE USER setglobal_a@localhost;
 CREATE USER setglobal_b@localhost;
 GRANT SUPER ON *.* to setglobal_a@localhost;
 set global innodb_commit_concurrency=16;
+set global tidb_cloud_storage_uri='gs://sort?credentials-file=creds.json';
+Error 1227 (42000): Access denied; you need (at least one of) the FILE privilege(s) for this operation
 set global innodb_commit_concurrency=16;
 Error 1227 (42000): Access denied; you need (at least one of) the SUPER or SYSTEM_VARIABLES_ADMIN privilege(s) for this operation
 # TestCheckPointGetDBPrivilege

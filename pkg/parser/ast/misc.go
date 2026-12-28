@@ -1324,8 +1324,15 @@ func (n *VariableAssignment) Restore(ctx *format.RestoreCtx) error {
 		// processlist, statement logging, and audit paths.
 		ctx.WriteString("******")
 	} else if n.Name == TiDBCloudStorageURI {
-		// need to redact the url for safety when `show processlist;`
-		ctx.WritePlain(RedactURL(n.Value.(ValueExpr).GetString()))
+		switch value := n.Value.(type) {
+		case ValueExpr:
+			ctx.WritePlain(RedactURL(value.GetString()))
+		case *DefaultExpr:
+			ctx.WriteKeyWord("DEFAULT")
+		default:
+			// Expressions can contain URI fragments that cannot be redacted separately.
+			ctx.WriteString("******")
+		}
 	} else if err := n.Value.Restore(ctx); err != nil {
 		return errors.Annotate(err, "An error occurred while restore VariableAssignment.Value")
 	}

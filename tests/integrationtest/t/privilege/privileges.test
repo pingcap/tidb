@@ -316,6 +316,8 @@ GRANT SUPER ON *.* to setglobal_a@localhost;
 connect (setglobala,localhost,setglobal_a,,);
 connection setglobala;
 set global innodb_commit_concurrency=16;
+--error ErrSpecificAccessDenied
+set global tidb_cloud_storage_uri='gs://sort?credentials-file=creds.json';
 disconnect setglobala;
 
 connect (setglobalb,localhost,setglobal_b,,);
