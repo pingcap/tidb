@@ -2080,7 +2080,7 @@ func collectColumnGrant(record *columnsPrivRecord, user, host string, columnPriv
 		for _, priv := range mysql.AllColumnPrivs {
 			if priv&record.ColumnPriv > 0 {
 				old := privColumns[priv]
-				privColumns[priv] = append(old, record.ColumnName)
+				privColumns[priv] = append(old, stringutil.Escape(record.ColumnName, sqlMode))
 				columnPrivTable[recordKey] = privColumns
 			}
 		}
