@@ -28,7 +28,7 @@ use tikv_client::pd_http;
 use crate::conn::{get_all_tikv_stores_with_retry, StoreBehavior};
 use crate::errors::{self, Result};
 use crate::metautil;
-use crate::pdclient::PdClient;
+use tidb_kv::pd_client::PdClient;
 use crate::restore::split::{new_client, SplitClient};
 use crate::restore_utils::CreatedTable;
 

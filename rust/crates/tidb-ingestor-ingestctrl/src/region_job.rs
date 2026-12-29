@@ -213,7 +213,7 @@ impl<S: tikv_client::PdClient> RemoteImportClient<S> {
         // Go `split.NewCodecAwareClient(..., config.RegionSplitBatchSize,
         // config.RegionSplitConcurrency)`, the latter GOMAXPROCS.
         let split_cli = tidb_br::restore::split::new_client(
-            Arc::new(tidb_br::pdclient::TikvPdClient::new(store.clone())),
+            Arc::new(store.clone()),
             store.pd_http_client(),
             security.clone(),
             Arc::clone(store.runtime()),

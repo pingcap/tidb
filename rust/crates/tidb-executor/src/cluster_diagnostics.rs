@@ -22,7 +22,7 @@
 //! every other component serves it on its client address.
 
 use tidb_goruntime::go_heap;
-use tidb_br::errors::GrpcStatus;
+use tidb_kv::pd_client::GrpcStatus;
 use tidb_goruntime::proc::GoBlockOn as _;
 use std::future::Future;
 use std::pin::Pin;

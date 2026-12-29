@@ -46,7 +46,7 @@ use crate::errors::{self, Result, ERR_INVALID_ARGUMENT, ERR_KV_STORAGE};
 use crate::gc;
 use crate::glue::{Glue, Storage};
 use crate::metautil::{self, MetaItem, MetaWriter};
-use crate::pdclient::PdClient;
+use tidb_kv::pd_client::PdClient;
 use tikv_client::oracle::{compose_ts, extract_physical};
 use crate::rtree::{KeyRange, ProgressRange, ProgressRangeTree, RangeTree};
 use crate::utils::error_handling::{handle_backup_error, ErrorContext, ErrorHandlingStrategy};
@@ -143,7 +143,7 @@ impl ClientMgr for crate::conn::Mgr {
                     .resolve_locks_with_opts(&kvrpcpb::Context::default(), backoffer, opts)
                     .await
             })
-            .map_err(crate::pdclient::from_client_error)?;
+            .map_err(tidb_kv::pd_client::from_client_error)?;
         Ok((res.ignore_locks, res.access_locks))
     }
 

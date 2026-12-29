@@ -802,7 +802,7 @@ fn get_max_replica(ctx: &Context, mgr: &Mgr) -> Result<u64> {
                         .get_pd_http_client()
                         .get_replicate_config(),
                 )
-                .map_err(crate::pdclient::from_client_error)?;
+                .map_err(tidb_kv::pd_client::from_client_error)?;
             Ok(())
         },
         &mut crate::utils::backoff::new_aggressive_pd_backoff_strategy(),
@@ -825,7 +825,7 @@ fn get_stores(ctx: &Context, mgr: &Mgr) -> Result<tikv_client::pd_http::StoresIn
         || {
             stores = Some(
                 rt.go_block_on(mgr.pd_controller.get_pd_http_client().get_stores())
-                    .map_err(crate::pdclient::from_client_error)?,
+                    .map_err(tidb_kv::pd_client::from_client_error)?,
             );
             Ok(())
         },
@@ -1082,7 +1082,7 @@ pub fn filter_restore_files(
 /// The TiFlash stores cannot be listed.
 pub fn pre_check_table_tiflash_replica(
     ctx: &Context,
-    pd_client: &dyn crate::pdclient::PdClient,
+    pd_client: &dyn tidb_kv::pd_client::PdClient,
     tables: &mut [metautil::Table],
     is_next_gen_restore: bool,
 ) -> Result<()> {

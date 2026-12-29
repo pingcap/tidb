@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_br::glue::{Glue, GlueClient, Progress};
-use tidb_br::pdclient::{PdClient, TikvPdClient};
+use tidb_kv::pd_client::PdClient;
 use tidb_br::restore::import_mode_switcher::ImportModeSwitcher;
 use tidb_br::restore::snap_client::{RestoreTablesContext, SnapClient};
 use tidb_br::restore_utils::{get_rewrite_rules, CreatedTable};
@@ -161,7 +161,7 @@ fn restore_tables_into_new_ids_matches_source() {
     .unwrap();
     let rt = Arc::clone(store.runtime());
     let pd_http = store.pd_http_client();
-    let pd: Arc<dyn PdClient> = Arc::new(TikvPdClient::new(store));
+    let pd: Arc<dyn PdClient> = Arc::new(store);
 
     let cipher = tidb_proto::backup::CipherInfo {
         cipher_type: tidb_proto::encryptionpb::EncryptionMethod::Plaintext as i32,

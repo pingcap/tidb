@@ -112,9 +112,9 @@ pub trait GlobalTimer: Send + Sync {
     fn get_ts(&self, ctx: &Context) -> Result<(i64, i64)>;
 }
 
-impl<T: crate::pdclient::PdClient + ?Sized> GlobalTimer for T {
+impl<T: tidb_kv::pd_client::PdClient + ?Sized> GlobalTimer for T {
     fn get_ts(&self, ctx: &Context) -> Result<(i64, i64)> {
-        crate::pdclient::PdClient::get_ts(self, ctx)
+        tidb_kv::pd_client::PdClient::get_ts(self, ctx)
     }
 }
 

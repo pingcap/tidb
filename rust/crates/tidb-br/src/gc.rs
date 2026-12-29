@@ -23,7 +23,7 @@ use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 
 use crate::errors::{self, Result, ERR_BACKUP_GC_SAFEPOINT_EXCEEDED, ERR_INVALID_ARGUMENT};
-use crate::pdclient::PdClient;
+use tidb_kv::pd_client::PdClient;
 
 /// Go `preUpdateServiceSafePointFactor`.
 const PRE_UPDATE_SERVICE_SAFE_POINT_FACTOR: i64 = 3;

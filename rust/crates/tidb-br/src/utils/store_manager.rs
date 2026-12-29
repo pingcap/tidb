@@ -28,7 +28,7 @@ use tidb_log::{Field, Value};
 use tonic::transport::Channel;
 
 use crate::errors::{self, Result, ERR_FAILED_TO_CONNECT};
-use crate::pdclient::PdClient;
+use tidb_kv::pd_client::PdClient;
 
 /// Go `defaultDialTimeout`.
 const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(30);

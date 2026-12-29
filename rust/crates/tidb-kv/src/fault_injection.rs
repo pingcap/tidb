@@ -90,8 +90,20 @@ impl<S: Storage> Storage for InjectedStore<S> {
         self.storage.get_lock_waits()
     }
 
+    fn get_cluster_id(&self) -> u64 {
+        self.storage.get_cluster_id()
+    }
+
     fn keyspace_id(&self) -> u32 {
         self.storage.keyspace_id()
+    }
+
+    fn get_keyspace(&self) -> &str {
+        self.storage.get_keyspace()
+    }
+
+    fn get_pd_client(&self) -> Option<&dyn crate::pd_client::PdClient> {
+        self.storage.get_pd_client()
     }
 
     fn as_helper_storage(&self) -> Option<&dyn HelperStorage> {

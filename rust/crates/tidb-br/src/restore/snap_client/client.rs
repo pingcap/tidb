@@ -42,7 +42,7 @@ use crate::conn::{get_all_tikv_stores_with_retry, StoreBehavior};
 use crate::errors::{self, Result};
 use crate::glue::{Domain, Glue};
 use crate::metautil;
-use crate::pdclient::PdClient;
+use tidb_kv::pd_client::PdClient;
 use crate::pdutil::{ClusterConfig, PdController};
 use crate::restore::import_client::ImportClient;
 use crate::restore::internal::prealloc_db::{new_db, PolicyMap, DB};

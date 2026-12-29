@@ -1278,9 +1278,9 @@ fn composed_auto_id_sequence_and_schema_diff_methods_preserve_source_order() {
 #[test]
 fn scalar_settings_preserve_absence_formatting_and_non_boolean_lock_bytes() {
     let meta = Mutator::new(MemoryTransaction::default());
-    assert_eq!(meta.ddl_table_version().unwrap(), DdlTableVersion::INIT);
+    assert_eq!(meta.get_ddl_table_version().unwrap(), DdlTableVersion::INIT);
     assert_eq!(
-        meta.next_gen_boot_table_version().unwrap(),
+        meta.get_next_gen_boot_table_version().unwrap(),
         NextGenBootTableVersion::INIT
     );
     meta.set_ddl_table_version(DdlTableVersion::DDL_NOTIFIER)
@@ -1288,11 +1288,11 @@ fn scalar_settings_preserve_absence_formatting_and_non_boolean_lock_bytes() {
     meta.set_next_gen_boot_table_version(NextGenBootTableVersion::MASKING_POLICY)
         .unwrap();
     assert_eq!(
-        meta.ddl_table_version().unwrap(),
+        meta.get_ddl_table_version().unwrap(),
         DdlTableVersion::DDL_NOTIFIER
     );
     assert_eq!(
-        meta.next_gen_boot_table_version().unwrap(),
+        meta.get_next_gen_boot_table_version().unwrap(),
         NextGenBootTableVersion::MASKING_POLICY
     );
 
@@ -1378,11 +1378,11 @@ fn malformed_scalar_storage_returns_the_source_parse_error_class() {
     }
 
     assert_eq!(
-        with_string_value(key::DDL_TABLE_VERSION, b"x").ddl_table_version(),
+        with_string_value(key::DDL_TABLE_VERSION, b"x").get_ddl_table_version(),
         Err(MetaError::Structure(StructureError::InvalidIntValue))
     );
     assert_eq!(
-        with_string_value(key::BOOT_TABLE_VERSION, b"x").next_gen_boot_table_version(),
+        with_string_value(key::BOOT_TABLE_VERSION, b"x").get_next_gen_boot_table_version(),
         Err(MetaError::Structure(StructureError::InvalidIntValue))
     );
     assert_eq!(
@@ -2238,10 +2238,6 @@ impl tidb_kv::kv_storage::HelperStorage for RecordedMvcc {
     }
 
     fn keyspace(&self) -> tikv_client::request::Keyspace {
-        unreachable!()
-    }
-
-    fn load_keyspace(&self, _: &str) -> std::result::Result<(), String> {
         unreachable!()
     }
 

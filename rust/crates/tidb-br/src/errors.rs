@@ -100,19 +100,7 @@ pub fn grpc_code(err: &(dyn StdError + 'static)) -> tonic::Code {
     tonic::Code::Unknown
 }
 
-/// A gRPC failure, shown as grpc-go's `status.Error` shows it
-/// (`rpc error: code = Unavailable desc = ...`): BR decides on retries by
-/// the message text too.
-#[derive(Debug, Clone)]
-pub struct GrpcStatus(pub tonic::Status);
-
-impl std::fmt::Display for GrpcStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&tikv_client::grpc_error_text(&self.0))
-    }
-}
-
-impl StdError for GrpcStatus {}
+pub use tidb_kv::pd_client::GrpcStatus;
 
 /// A gRPC status as a BR error.
 #[must_use]

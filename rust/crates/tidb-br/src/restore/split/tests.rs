@@ -31,7 +31,7 @@ use tidb_proto::{kvrpcpb, metapb, pdpb};
 use super::client::{is_scatter_region_finished, MockSplit, MAX_BATCH_SPLIT_SIZE};
 use super::*;
 use crate::errors::{self, Result};
-use crate::pdclient::{PdClient, PdRegion};
+use tidb_kv::pd_client::{PdClient, Region as PdRegion};
 use crate::utils::backoff::BackoffStrategy;
 use crate::utils::retry::with_retry;
 

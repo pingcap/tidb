@@ -163,12 +163,11 @@ where
     S: StoreClient,
 {
     // Go `initMDLForBootstrap` (35599163cae) before the domain starts.
-    let store = crate::bootstrap::TxnUpgradeStore::new(opener, PRODUCTION_CONTROL_PLANE_TIMEOUT);
     let initialized = if start_mode == tidb_ddl::StartMode::Br {
         // Go `InitMDLVariableForBR`: BR must not enable MDL on its behalf.
-        crate::upgrade_run::init_mdl_variable(&store, crate::upgrade_run::MdlInitPolicy::KeepDisabledOnNull).map(drop)
+        crate::upgrade_run::init_mdl_variable(opener, crate::upgrade_run::MdlInitPolicy::KeepDisabledOnNull).map(drop)
     } else {
-        crate::upgrade_run::init_mdl_for_bootstrap(&store, start_mode).map(drop)
+        crate::upgrade_run::init_mdl_for_bootstrap(opener, start_mode).map(drop)
     };
     initialized.map_err(|error| {
         RunConfiguredNodeError::Engine(MysqlError::unknown(format!(
@@ -217,25 +216,6 @@ where
     initialize_cluster_system_tz_with_read(|| Ok(tz))?;
     tidb_datatype::set_new_collation_enabled_for_test(new_collation_enabled);
     Ok(())
-}
-
-/// Go `initMDLVariable(store, mdlInitEnableOnNull)`: the metadata-lock
-/// switch is its meta key (`Mutator.GetMetadataLock`), not the
-/// `mysql.global_variables` row; a missing key is turned on and stored. The
-/// process flag follows.
-pub fn init_mdl_variable<S>(
-    opener: &TikvStorage<S>,
-    timeout: Duration,
-) -> Result<(), RunConfiguredNodeError>
-where
-    S: StoreClient,
-{
-    crate::upgrade_run::init_mdl_variable(
-        &crate::bootstrap::TxnUpgradeStore::new(opener, timeout),
-        crate::upgrade_run::MdlInitPolicy::EnableOnNull,
-    )
-    .map(drop)
-    .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))
 }
 
 fn initialize_cluster_system_tz_with_read(
@@ -427,7 +407,7 @@ mod tests {
             return;
         }
         let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
-        let timeout = Duration::from_secs(5);
+        use crate::upgrade_run::{init_mdl_variable, MdlInitPolicy};
         let set = |value: Option<bool>| {
             tidb_kv::run_in_new_txn(&tidb_gocontext::Context::background(), &opener, true, |_, txn| {
                 if let Some(value) = value {
@@ -439,10 +419,10 @@ mod tests {
             .unwrap();
         };
         set(Some(false));
-        init_mdl_variable(&opener, timeout).unwrap();
+        init_mdl_variable(&opener, MdlInitPolicy::EnableOnNull).unwrap();
         assert!(!tidb_vardef::is_mdl_enabled(false));
         set(Some(true));
-        init_mdl_variable(&opener, timeout).unwrap();
+        init_mdl_variable(&opener, MdlInitPolicy::EnableOnNull).unwrap();
         assert!(tidb_vardef::is_mdl_enabled(false));
     }
 

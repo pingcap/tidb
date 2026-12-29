@@ -274,13 +274,16 @@ impl GcBarrierDaemon {
             match cached {
                 Some(id) => id,
                 None => {
-                    let id = pd_cli.load_keyspace(ctx, keyspace_name)?.get_id();
+                    let id = pd_cli.load_keyspace(ctx, keyspace_name).map_err(|error| error.to_string())?.get_id();
                     self.ks_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(keyspace_name.to_owned(), id);
                     id
                 }
             }
         };
-        pd_cli.set_gc_barrier(ctx, ks_id, &gc_barrier_id(read_ts), read_ts, read(&GC_BARRIER_TTL))
+        pd_cli
+            .set_gc_barrier(ctx, ks_id, &gc_barrier_id(read_ts), read_ts, read(&GC_BARRIER_TTL))
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 }
 

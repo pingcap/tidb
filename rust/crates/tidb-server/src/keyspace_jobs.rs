@@ -30,7 +30,8 @@ pub(crate) fn load_keyspace(
     ctx: &Context,
     keyspace: &str,
 ) -> Result<(), String> {
-    domain.transactions.store().get_pd_client().map_or(Ok(()), |pd| pd.load_keyspace(ctx, keyspace).map(drop))
+    let Some(pd) = domain.transactions.store().get_pd_client() else { return Ok(()) };
+    pd.load_keyspace(ctx, keyspace).map(drop).map_err(|error| error.to_string())
 }
 
 /// Go `activeJobsRequestRunning`: "Admission is shared by all handlers so

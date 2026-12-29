@@ -59,7 +59,7 @@ struct MockMgr {
 impl MockMgr {
     fn new(pd: Arc<MockPdClient>) -> Arc<Self> {
         let gc = crate::gc::new_manager(
-            Arc::clone(&pd) as Arc<dyn crate::pdclient::PdClient>,
+            Arc::clone(&pd) as Arc<dyn tidb_kv::pd_client::PdClient>,
             crate::gc::NULLSPACE_ID,
         );
         Arc::new(Self { pd, gc })
@@ -73,8 +73,8 @@ impl ClientMgr for MockMgr {
     fn reset_backup_client(&self, _: &Context, _: u64) -> Result<BackupClient> {
         Ok(lazy_client("http://127.0.0.1:1"))
     }
-    fn get_pd_client(&self) -> Arc<dyn crate::pdclient::PdClient> {
-        Arc::clone(&self.pd) as Arc<dyn crate::pdclient::PdClient>
+    fn get_pd_client(&self) -> Arc<dyn tidb_kv::pd_client::PdClient> {
+        Arc::clone(&self.pd) as Arc<dyn tidb_kv::pd_client::PdClient>
     }
     fn get_storage(&self) -> Arc<dyn Storage> {
         unreachable!("the mock manager has no store")
@@ -147,7 +147,7 @@ fn get_ts() {
         .to_string();
     assert!(err.contains("backup ts overflow"), "{err}");
 
-    let (p, l) = crate::pdclient::PdClient::get_ts(pd.as_ref(), &ctx).unwrap();
+    let (p, l) = tidb_kv::pd_client::PdClient::get_ts(pd.as_ref(), &ctx).unwrap();
     *pd.gc_safe_point.lock().unwrap() = tikv_client::oracle::compose_ts(p, l);
     let err = client
         .get_ts(&ctx, 10 * 3_600 * 1_000_000_000, 0)
@@ -160,7 +160,7 @@ fn get_ts() {
         "{err}"
     );
 
-    let (p, l) = crate::pdclient::PdClient::get_ts(pd.as_ref(), &ctx).unwrap();
+    let (p, l) = tidb_kv::pd_client::PdClient::get_ts(pd.as_ref(), &ctx).unwrap();
     let backup_ts = tikv_client::oracle::compose_ts(p, l);
     assert_eq!(
         client.get_ts(&ctx, 60 * 1_000_000_000, backup_ts).unwrap(),
@@ -727,7 +727,7 @@ fn observe_store_changes_async() {
     super::store::observe_store_changes_async(
         &ctx,
         tx,
-        Arc::clone(&pd) as Arc<dyn crate::pdclient::PdClient>,
+        Arc::clone(&pd) as Arc<dyn tidb_kv::pd_client::PdClient>,
     );
     // Nothing happens.
     assert!(rx.recv_timeout(Duration::from_secs(1)).is_err());

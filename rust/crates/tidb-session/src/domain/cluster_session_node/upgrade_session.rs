@@ -24,12 +24,13 @@ use tidb_terror::MysqlError;
 
 use super::sessions::{cluster_stats_session, DomainSessions};
 use super::Domain;
-use crate::bootstrap::{UpgradeSession, UpgradeStore};
+use crate::bootstrap::UpgradeSession;
+use tidb_kv::kv_storage::Storage;
 
 /// Go `createSession(store)` in `runInBootstrapSession`.
 struct BootstrapSession<'a> {
     context: Arc<dyn DomainSysSession>,
-    store: &'a dyn UpgradeStore,
+    store: &'a dyn Storage,
     state_syncer: &'a dyn tidb_ddl_serverstate::Syncer,
 }
 
@@ -60,7 +61,7 @@ impl UpgradeSession for BootstrapSession<'_> {
             .map_err(|error| error.to_string())
     }
 
-    fn get_store(&self) -> &dyn UpgradeStore {
+    fn get_store(&self) -> &dyn Storage {
         self.store
     }
 
@@ -91,7 +92,7 @@ impl UpgradeSession for BootstrapSession<'_> {
 /// a new internal session of the domain.
 pub fn run_upgrade(
     domain: &Arc<Domain>,
-    store: &dyn UpgradeStore,
+    store: &dyn Storage,
     state_syncer: &dyn tidb_ddl_serverstate::Syncer,
     migration: crate::upgrade_run::LegacyMdlMigration,
 ) -> Result<(), String> {
@@ -106,7 +107,7 @@ pub fn run_upgrade(
 /// `f`'s, or the session could not be opened.
 pub fn with_starter_session(
     domain: &Arc<Domain>,
-    store: &dyn UpgradeStore,
+    store: &dyn Storage,
     state_syncer: &dyn tidb_ddl_serverstate::Syncer,
     f: &mut dyn FnMut(&mut dyn UpgradeSession) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -122,7 +123,7 @@ pub fn with_starter_session(
 /// opened.
 pub fn check_bootstrapped(
     domain: &Arc<Domain>,
-    store: &dyn UpgradeStore,
+    store: &dyn Storage,
     state_syncer: &dyn tidb_ddl_serverstate::Syncer,
 ) -> Result<bool, String> {
     crate::bootstrap::check_bootstrapped(&mut bootstrap_session(domain, store, state_syncer)?)
@@ -186,7 +187,7 @@ pub fn load_global_vars_from_system_db(domain: &Arc<Domain>) -> Result<(String, 
 /// A statement's error, or the session could not be opened.
 pub fn do_dml_works(
     domain: &Arc<Domain>,
-    store: &dyn UpgradeStore,
+    store: &dyn Storage,
     state_syncer: &dyn tidb_ddl_serverstate::Syncer,
 ) -> Result<(), String> {
     let mut session = bootstrap_session(domain, store, state_syncer)?;
@@ -254,7 +255,7 @@ pub fn do_bootstrap_sql_file(domain: &Arc<Domain>) -> Result<(), (&'static str, 
 /// gives the session.
 fn bootstrap_session<'a>(
     domain: &Arc<Domain>,
-    store: &'a dyn UpgradeStore,
+    store: &'a dyn Storage,
     state_syncer: &'a dyn tidb_ddl_serverstate::Syncer,
 ) -> Result<BootstrapSession<'a>, String> {
     let context = super::open_pool_session(domain, 0)?;

@@ -29,7 +29,7 @@ use tonic::transport::Channel;
 
 use super::limit::ResourceConcurrentLimiter;
 use crate::errors::{self, Result};
-use crate::pdclient::PdClient;
+use tidb_kv::pd_client::PdClient;
 use crate::utils::backoff::new_backup_sst_backoff_strategy;
 use crate::utils::retry::with_retry;
 use crate::utils::storewatch::{Callback, Watcher};

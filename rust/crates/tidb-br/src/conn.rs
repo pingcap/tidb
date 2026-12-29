@@ -32,7 +32,7 @@ use crate::errors::{self, Result, ERR_PD_INVALID_RESPONSE};
 use crate::gc;
 use crate::glue::{Domain, Glue, Storage};
 
-use crate::pdclient::{PdClient, TikvPdClient};
+use tidb_kv::pd_client::PdClient;
 use crate::pdutil::PdController;
 use crate::utils::backoff::new_aggressive_pd_backoff_strategy;
 use crate::utils::retry::with_retry;
@@ -345,7 +345,7 @@ impl Mgr {
     pub fn new(ctx: &Context, g: &dyn Glue, opts: MgrOptions<'_>) -> Result<Self> {
         tidb_log::info("new mgr", &[Field::new("pdAddrs", Value::Str(format!("{:?}", opts.pd_addrs)))]);
         let storage = g.open()?;
-        let pd_client: Arc<dyn PdClient> = Arc::new(TikvPdClient::new(storage.tikv().clone()));
+        let pd_client: Arc<dyn PdClient> = Arc::new(storage.tikv().clone());
         let pd_http = storage
             .tikv()
             .pd_http_client()

@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tidb_goruntime::sync::Mutex;
 
 use super::*;
-use crate::bootstrap::{execute_internal, get_tidb_var, TxnUpgradeStore, UpgradeSession, UpgradeStore};
+use crate::bootstrap::{execute_internal, get_tidb_var, UpgradeSession};
+use tidb_kv::kv_storage::Storage;
 use crate::starter_bootstrap_file::*;
 use tidb_config::config_tree::config::{get_global_config, store_global_config, update_global};
 use tidb_sqlescape::SqlArg;
@@ -43,16 +44,12 @@ impl Drop for KeyspaceName {
     }
 }
 
-fn store(stack: &UnistoreClusterStack) -> TxnUpgradeStore<'_, tidb_unistore::mock::StorePdClient> {
-    TxnUpgradeStore::new(&stack.opener, Duration::from_secs(10))
-}
 
 /// Go `CreateSessionAndSetID(t, store)`: `f` on a new internal session.
 fn with_session(stack: &UnistoreClusterStack, mut f: impl FnMut(&mut dyn UpgradeSession)) {
-    let store = store(stack);
     crate::domain::cluster_session_node::with_starter_session(
         &stack.factory,
-        &store,
+        &stack.opener,
         &tidb_ddl_serverstate::MemSyncer::new(),
         &mut |s| {
             f(s);
@@ -225,7 +222,7 @@ fn test_starter_bootstrap_file_upgrade_skips_older_file() {
 /// preconditions and fails the first `remaining_failures` updates.
 struct FakeStarterStore<'a> {
     stack: &'a UnistoreClusterStack,
-    upgrade_store: TxnUpgradeStore<'a, tidb_unistore::mock::StorePdClient>,
+    store: &'a dyn Storage,
     /// Whether the store has a keyspace at all.
     has_keyspace: bool,
     /// Go `codec.keyspaceMeta` when it is not PD's own object.
@@ -242,7 +239,7 @@ impl<'a> FakeStarterStore<'a> {
     fn new(stack: &'a UnistoreClusterStack, meta: Option<KeyspaceMetaView>) -> Self {
         Self {
             stack,
-            upgrade_store: store(stack),
+            store: &stack.opener,
             has_keyspace: meta.is_some(),
             codec_meta: Mutex::new(None),
             pd_meta: Mutex::new(meta.unwrap_or_default()),
@@ -256,8 +253,8 @@ impl<'a> FakeStarterStore<'a> {
 }
 
 impl StarterBootstrapStore for FakeStarterStore<'_> {
-    fn upgrade_store(&self) -> &dyn UpgradeStore {
-        &self.upgrade_store
+    fn storage(&self) -> &dyn Storage {
+        self.store
     }
 
     fn codec_keyspace_meta(&self) -> Option<KeyspaceMetaView> {
@@ -322,7 +319,7 @@ impl StarterBootstrapStore for FakeStarterStore<'_> {
         self.domain_sessions.fetch_add(1, Ordering::SeqCst);
         crate::domain::cluster_session_node::with_starter_session(
             &self.stack.factory,
-            &self.upgrade_store,
+            self.store,
             &tidb_ddl_serverstate::MemSyncer::new(),
             f,
         )
@@ -347,7 +344,7 @@ fn test_starter_bootstrap_store_version_gate() {
         ]}"#,
     );
     upgrade_starter_bootstrap_with_file(&store, &bootstrap_file).unwrap();
-    assert_eq!(get_store_starter_bootstrap_version(&store.upgrade_store).unwrap(), 3);
+    assert_eq!(get_store_starter_bootstrap_version(store.store).unwrap(), 3);
     with_session(&stack, |se| {
         assert_eq!(tidb_var(se, STARTER_BOOTSTRAP_VERSION_VAR).as_deref(), Some("3"));
         assert_eq!(tidb_var(se, "starter_file_store_version").as_deref(), Some("initialized"));
@@ -359,9 +356,9 @@ fn test_starter_bootstrap_store_version_gate() {
     upgrade_starter_bootstrap_with_file(&store, &current_bootstrap_file).unwrap();
     assert_eq!(store.domain_sessions.load(Ordering::SeqCst), 1, "a finished file starts no domain");
 
-    finish_starter_bootstrap(&store.upgrade_store, 0).unwrap();
+    finish_starter_bootstrap(store.store, 0).unwrap();
     upgrade_starter_bootstrap_with_file(&store, &bootstrap_file).unwrap();
-    assert_eq!(get_store_starter_bootstrap_version(&store.upgrade_store).unwrap(), 3);
+    assert_eq!(get_store_starter_bootstrap_version(store.store).unwrap(), 3);
     assert_eq!(store.domain_sessions.load(Ordering::SeqCst), 2);
 }
 
@@ -441,13 +438,13 @@ fn test_starter_privilege_reset_workflow() {
         update_starter_bootstrap_version(se, 2).unwrap();
         must_exec(se, "COMMIT", &[]);
     });
-    finish_starter_bootstrap(&store.upgrade_store, 2).unwrap();
+    finish_starter_bootstrap(store.store, 2).unwrap();
 
     let bootstrap_file = valid_starter_privilege_bootstrap_file();
     let error = upgrade_starter_bootstrap_with_file(&store, &bootstrap_file).unwrap_err();
     assert!(error.contains("transient keyspace config update"), "{error}");
     assert_eq!(store.update_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(get_store_starter_bootstrap_version(&store.upgrade_store).unwrap(), 3);
+    assert_eq!(get_store_starter_bootstrap_version(store.store).unwrap(), 3);
     assert_eq!(store.pd_meta.lock().unwrap().config[BRANCH_RESET_DONE_KEY], "False");
     assert_eq!(store.pd_meta.lock().unwrap().config[RESTORE_RESET_DONE_KEY], "False");
     with_session(&stack, |se| {
@@ -492,7 +489,7 @@ fn starter_privilege_reset_stack() -> (UnistoreClusterStack, Arc<ConfiguredUserS
         update_starter_bootstrap_version(se, 3).unwrap();
         must_exec(se, "COMMIT", &[]);
     });
-    finish_starter_bootstrap(&store(&stack), 3).unwrap();
+    finish_starter_bootstrap(&stack.opener, 3).unwrap();
     (stack, users)
 }
 
@@ -594,7 +591,7 @@ fn test_starter_privilege_reset_refuses_older_file() {
             config: HashMap::from([(RESTORE_RESET_DONE_KEY.to_owned(), "False".to_owned())]),
         }),
     );
-    finish_starter_bootstrap(&store.upgrade_store, 5).unwrap();
+    finish_starter_bootstrap(store.store, 5).unwrap();
     let error = upgrade_starter_bootstrap_with_file(&store, &valid_starter_privilege_bootstrap_file()).unwrap_err();
     assert!(error.contains("starter bootstrap file version 3 is older than copied version 5"), "{error}");
     assert_eq!(store.update_calls.load(Ordering::SeqCst), 0);

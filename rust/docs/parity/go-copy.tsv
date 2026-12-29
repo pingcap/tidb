@@ -675,7 +675,6 @@ text	Cannot enable baseline evolution feature, it is not generally available now
 text	China National Standard GB18030	2	read: the same text for different jobs
 text	Chinese Internal Code Specification	2	read: the same text for different jobs
 text	DDL owner manager is not initialized	2	read: the same text for different jobs
-text	GC API only support storage with PD	2	read: the same text for different jobs
 text	Get tiflash system tables can only run with tikv compatible storage	2	read: the same text for different jobs
 text	GetForUpdateTS not supported for stalenessTxnProvider	2	read: the same text for different jobs
 text	Incorrect arguments to ESCAPE	2	read: the same text for different jobs
@@ -731,7 +730,6 @@ text	grpc-keepalive-timeout should be at least 0.05, but got	2	read: the same te
 text	has already been registered	2	read: the same text for different jobs
 text	ignore_plan_cache hint used in SQL query	2	read: the same text for different jobs
 text	infoSyncer is not initialized	2	read: the same text for different jobs
-text	ingest parameter metadata is unavailable from this storage owner	2	read: the same text for different jobs
 text	invalid bytes to decode value	2	client-go keeps its own util/codec beside pkg/util/codec
 text	invalid encoded key flag	2	Go codec.DecodeOne's text inside the record-key error; tidb-structure's belongs to its own key format
 text	invalid index column offset	2	read: the same text for different jobs

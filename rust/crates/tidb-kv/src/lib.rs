@@ -66,6 +66,7 @@ mod mem_storage;
 mod mpp;
 pub mod new_txn;
 mod option;
+pub mod pd_client;
 mod resource_group;
 pub mod retry;
 pub mod rpc;

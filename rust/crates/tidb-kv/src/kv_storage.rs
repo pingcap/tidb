@@ -166,27 +166,6 @@ pub trait HelperStorage: crate::tiflash_client::TiFlashClient {
     ) -> Result<tikv_client::proto::kvrpcpb::MvccGetByKeyResponse, String>;
 }
 
-/// Go `pd.Client`, with the calls TiDB makes on `kv.StorageWithPD`'s
-/// `GetPDClient`.
-pub trait PdClient: Send + Sync {
-    /// Go `LoadKeyspace`.
-    fn load_keyspace(
-        &self,
-        ctx: &tidb_gocontext::Context,
-        name: &str,
-    ) -> Result<tikv_client::proto::keyspacepb::KeyspaceMeta, String>;
-
-    /// Go `GetGCStatesClient(keyspaceID).SetGCBarrier`.
-    fn set_gc_barrier(
-        &self,
-        ctx: &tidb_gocontext::Context,
-        keyspace_id: u32,
-        barrier_id: &str,
-        barrier_ts: u64,
-        ttl: std::time::Duration,
-    ) -> Result<(), String>;
-}
-
 /// Go `oracle.Future`: a timestamp request already sent, answered by its wait.
 pub type TimestampFuture = Box<dyn FnOnce() -> Result<u64, String> + Send>;
 
@@ -241,6 +220,11 @@ pub trait Storage: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Go `GetClusterID`.
+    fn get_cluster_id(&self) -> u64 {
+        0
+    }
+
     /// Go `GetCodec().GetKeyspaceID()`: `tikv.NullspaceID` for API V1.
     fn keyspace_id(&self) -> u32 {
         u32::MAX
@@ -253,7 +237,7 @@ pub trait Storage: Send + Sync {
 
     /// Go `store.(kv.StorageWithPD).GetPDClient()`: `None` for a store
     /// without a PD server.
-    fn get_pd_client(&self) -> Option<&dyn PdClient> {
+    fn get_pd_client(&self) -> Option<&dyn crate::pd_client::PdClient> {
         None
     }
 
@@ -301,6 +285,10 @@ impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
         (**self).get_lock_waits()
     }
 
+    fn get_cluster_id(&self) -> u64 {
+        (**self).get_cluster_id()
+    }
+
     fn keyspace_id(&self) -> u32 {
         (**self).keyspace_id()
     }
@@ -309,7 +297,7 @@ impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
         (**self).get_keyspace()
     }
 
-    fn get_pd_client(&self) -> Option<&dyn PdClient> {
+    fn get_pd_client(&self) -> Option<&dyn crate::pd_client::PdClient> {
         (**self).get_pd_client()
     }
 

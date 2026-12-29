@@ -23,10 +23,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_datatype::Datum;
+use tidb_kv::kv_storage::Storage;
 use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 use tidb_meta::transaction::{KvTransaction, Mutator};
-use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 use crate::mysql_bootstrap::TIDB_SERVER_VERSION_VAR;
 use crate::upgrade_def::CURRENT_BOOTSTRAP_VERSION;
@@ -43,7 +43,7 @@ pub trait UpgradeSession {
     /// Go `GetSessionVars().GlobalVarsAccessor.SetGlobalSysVar`.
     fn set_global_sys_var(&mut self, name: &str, value: &str) -> Result<(), String>;
     /// Go `GetStore()`.
-    fn get_store(&self) -> &dyn UpgradeStore;
+    fn get_store(&self) -> &dyn Storage;
     /// Go `domain.GetDomain(s).DDL().StateSyncer()`.
     fn state_syncer(&self) -> &dyn tidb_ddl_serverstate::Syncer;
     /// Go `Parse`: the statements of `sql` under the session's sql_mode.
@@ -55,162 +55,17 @@ pub trait UpgradeSession {
     fn set_in_restricted_sql(&mut self, restricted: bool) -> Result<bool, MysqlError>;
 }
 
-/// Go `kv.Storage` as the bootstrap and upgrade reach it: each method is one
-/// `kv.RunInNewTxn` over a meta mutator.
-pub trait UpgradeStore {
-    /// Go `Mutator.GetMetadataLock`; `None` is Go's `isNull`.
-    fn get_metadata_lock(&self) -> Result<Option<bool>, String>;
-    /// Go `Mutator.SetMetadataLock`.
-    fn set_metadata_lock(&self, enable: bool) -> Result<(), String>;
-    /// Go `initMDLVariable`'s transaction (35599163cae): applies `policy` to
-    /// the metadata-lock key and answers `(enable, isNull)`.
-    fn init_metadata_lock(&self, policy: crate::upgrade_run::MdlInitPolicy) -> Result<(bool, bool), String> {
-        let stored = if policy == crate::upgrade_run::MdlInitPolicy::ForceEnable {
-            None
-        } else {
-            self.get_metadata_lock()?
-        };
-        let (enable, is_null, write) = crate::upgrade_run::apply_mdl_init_policy(stored, policy);
-        if let Some(value) = write {
-            self.set_metadata_lock(value)?;
-        }
-        Ok((enable, is_null))
-    }
-    /// Go `Mutator.GetDDLTableVersion`.
-    fn get_ddl_table_version(&self) -> Result<i64, String>;
-    /// Go `Reader.GetBootstrapVersion`.
-    fn get_bootstrap_version(&self) -> Result<i64, String>;
-    /// Go `Mutator.FinishBootstrap`.
-    fn finish_bootstrap(&self, version: i64) -> Result<(), String>;
-    /// Go `Reader.GetStarterBootstrapVersion` in `RunInNewTxn(..., false, ...)`.
-    fn get_starter_bootstrap_version(&self) -> Result<i64, String>;
-    /// Go `Mutator.FinishStarterBootstrap` in `RunInNewTxn(..., true, ...)`.
-    fn finish_starter_bootstrap(&self, version: i64) -> Result<(), String>;
-    /// Go `Storage.GetClusterID`.
-    fn get_cluster_id(&self) -> u64;
-    /// Go `meta.NewReader(store.GetSnapshot(ver)).IsLegacyNextGen()`.
-    fn is_legacy_next_gen(&self) -> Result<bool, String>;
-}
-
-/// Go `kv.Storage` over this node's transaction opener.
-pub struct TxnUpgradeStore<'opener, S: StoreClient> {
-    opener: &'opener TikvStorage<S>,
-    timeout: Duration,
-}
-
-impl<'opener, S: StoreClient> TxnUpgradeStore<'opener, S> {
-    /// The store every meta transaction of the upgrade runs on.
-    pub fn new(opener: &'opener TikvStorage<S>, timeout: Duration) -> Self {
-        Self { opener, timeout }
-    }
-
-    fn run_in_new_txn(
-        &self,
-        source_type: &str,
-        retryable: bool,
-        mut body: impl FnMut(&Mutator<KvTransaction<'_>>) -> tidb_meta::Result<()>,
-    ) -> Result<(), String> {
-        let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), source_type);
-        tidb_kv::run_in_new_txn(&ctx, self.opener, retryable, |_, txn| Ok(body(&Mutator::new(KvTransaction::new(txn)))?))
-            .map_err(|error| error.to_string())
-    }
-}
-
-impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
-    fn get_metadata_lock(&self) -> Result<Option<bool>, String> {
-        let mut enable = None;
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_DDL, true, |mutator| {
-            enable = mutator.get_metadata_lock()?;
-            Ok(())
-        })?;
-        Ok(enable)
-    }
-
-    fn set_metadata_lock(&self, enable: bool) -> Result<(), String> {
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_DDL, true, |mutator| {
-            mutator.set_metadata_lock(enable)
-        })
-    }
-
-    fn init_metadata_lock(&self, policy: crate::upgrade_run::MdlInitPolicy) -> Result<(bool, bool), String> {
-        // Go applies the policy in one transaction.
-        let (mut enable, mut is_null) = (false, false);
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_DDL, true, |mutator| {
-            let stored = if policy == crate::upgrade_run::MdlInitPolicy::ForceEnable {
-                None
-            } else {
-                mutator.get_metadata_lock()?
-            };
-            let write;
-            (enable, is_null, write) = crate::upgrade_run::apply_mdl_init_policy(stored, policy);
-            match write {
-                Some(value) => mutator.set_metadata_lock(value),
-                None => Ok(()),
-            }
-        })?;
-        Ok((enable, is_null))
-    }
-
-    fn get_ddl_table_version(&self) -> Result<i64, String> {
-        let mut transaction = self.opener.begin().map_err(|error| error.to_string())?;
-        let version = {
-            let mut snapshot =
-                tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot::new(
-                    &mut *transaction,
-                    self.timeout,
-                );
-            crate::mysql_bootstrap::get_ddl_table_version(&mut snapshot)
-                .map_err(|error| error.to_string())?
-        };
-        transaction
-            .rollback()
-            .map_err(|error| error.to_string())?;
-        Ok(version)
-    }
-
-    fn get_bootstrap_version(&self) -> Result<i64, String> {
-        let mut version = 0;
-        // Go `mustGetStoreBootstrapVersion`: `RunInNewTxn(..., true, ...)`.
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
-            version = mutator.get_bootstrap_version()?;
-            Ok(())
-        })?;
-        Ok(version)
-    }
-
-    fn finish_bootstrap(&self, version: i64) -> Result<(), String> {
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
-            mutator.finish_bootstrap(version)
-        })
-    }
-
-    fn get_starter_bootstrap_version(&self) -> Result<i64, String> {
-        let mut version = 0;
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, false, |mutator| {
-            version = mutator.get_starter_bootstrap_version()?;
-            Ok(())
-        })?;
-        Ok(version)
-    }
-
-    fn finish_starter_bootstrap(&self, version: i64) -> Result<(), String> {
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
-            mutator.finish_starter_bootstrap(version)
-        })
-    }
-
-    fn get_cluster_id(&self) -> u64 {
-        self.opener.cluster_id()
-    }
-
-    fn is_legacy_next_gen(&self) -> Result<bool, String> {
-        let mut legacy = false;
-        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
-            legacy = mutator.is_legacy_next_gen()?;
-            Ok(())
-        })?;
-        Ok(legacy)
-    }
+/// Go `kv.RunInNewTxn` with a meta mutator over the transaction, as the
+/// bootstrap and the upgrade run it.
+pub(crate) fn run_in_new_txn(
+    store: &dyn Storage,
+    source_type: &str,
+    retryable: bool,
+    mut body: impl FnMut(&Mutator<KvTransaction<'_>>) -> tidb_meta::Result<()>,
+) -> Result<(), String> {
+    let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), source_type);
+    tidb_kv::run_in_new_txn(&ctx, store, retryable, |_, txn| Ok(body(&Mutator::new(KvTransaction::new(txn)))?))
+        .map_err(|error| error.to_string())
 }
 
 /// Go `initLegacyECDSASessionToken`: loads the one-way compatibility gate.
@@ -220,15 +75,12 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
 /// # Errors
 ///
 /// The meta transaction failed.
-pub fn init_legacy_ecdsa_session_token<S: StoreClient>(
-    store: &TxnUpgradeStore<'_, S>,
-    bootstrap: bool,
-) -> Result<(), String> {
+pub fn init_legacy_ecdsa_session_token(store: &dyn Storage, bootstrap: bool) -> Result<(), String> {
     if tidb_config_kerneltype::is_next_gen() {
         return Ok(());
     }
     let mut disabled = false;
-    store.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
+    run_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
         if bootstrap {
             disabled = true;
             return mutator.set_legacy_ecdsa_session_token_disabled();

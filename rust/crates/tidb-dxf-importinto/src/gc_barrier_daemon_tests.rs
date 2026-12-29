@@ -21,7 +21,8 @@ use std::time::Instant;
 use tidb_dxf::{Task, TaskState, TaskType};
 use tidb_dxf_scheduler::mock::MockTaskManager;
 use tidb_dxf_scheduler::TaskManager;
-use tidb_kv::kv_storage::{PdClient, Storage, Transaction};
+use tidb_kv::kv_storage::{Storage, Transaction};
+use tidb_kv::pd_client::{Error, PdClient};
 use tidb_dxf_planner::LogicalPlan as _;
 use tidb_dxf_storage::StorageError;
 
@@ -74,18 +75,22 @@ impl ExpiringPd {
     }
 }
 
+fn error(message: String) -> Error {
+    Box::<dyn std::error::Error + Send + Sync>::from(message).into()
+}
+
 impl PdClient for ExpiringPd {
-    fn load_keyspace(&self, _: &Context, name: &str) -> Result<tikv_client::proto::keyspacepb::KeyspaceMeta, String> {
+    fn load_keyspace(&self, _: &Context, name: &str) -> Result<tikv_client::proto::keyspacepb::KeyspaceMeta, Error> {
         self.load_calls.fetch_add(1, Ordering::SeqCst);
-        let id = *self.ks_ids.get(name).ok_or_else(|| format!("unknown keyspace {name}"))?;
+        let id = *self.ks_ids.get(name).ok_or_else(|| error(format!("unknown keyspace {name}")))?;
         let id = Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(id));
         Ok(tikv_client::proto::keyspacepb::KeyspaceMeta { keyspace: id, name: name.to_owned(), ..Default::default() })
     }
 
-    fn set_gc_barrier(&self, ctx: &Context, _: u32, barrier_id: &str, barrier_ts: u64, ttl: Duration) -> Result<(), String> {
+    fn set_gc_barrier(&self, ctx: &Context, _: u32, barrier_id: &str, barrier_ts: u64, ttl: Duration) -> Result<(String, u64, Duration), Error> {
         if !self.delay.is_zero() {
             tidb_goruntime::select! {
-                recv(ctx.done()) -> _ => return Err("context canceled".to_owned()),
+                recv(ctx.done()) -> _ => return Err(Arc::new(ctx.err().expect("the context is done"))),
                 default(self.delay) => {}
             }
         }
@@ -93,11 +98,11 @@ impl PdClient for ExpiringPd {
         let mut state = self.state.lock().unwrap();
         if barrier_ts < state.0 {
             self.rejected.fetch_add(1, Ordering::SeqCst);
-            return Err(format!("barrier ts {barrier_ts} is behind txn safe point {}", state.0));
+            return Err(error(format!("barrier ts {barrier_ts} is behind txn safe point {}", state.0)));
         }
         state.1.insert(barrier_id.to_owned(), ExpiringBarrierEntry { ts: barrier_ts, expires_at: now + ttl });
         self.renewed.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        Ok((barrier_id.to_owned(), barrier_ts, ttl))
     }
 }
 

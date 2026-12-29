@@ -23,7 +23,7 @@ func	pkg/dxf/importinto/taskinfo	3
 func	pkg/dxf/operator	1
 func	pkg/errctx	1
 func	pkg/errno	1
-func	pkg/executor	223
+func	pkg/executor	222
 func	pkg/executor/aggfuncs	59
 func	pkg/executor/aggregate	4
 func	pkg/executor/importer	8
@@ -125,7 +125,7 @@ func	pkg/sessionctx/vardef	1
 func	pkg/sessionctx/variable	20
 func	pkg/sessiontxn	1
 func	pkg/sessiontxn/internal	1
-func	pkg/sessiontxn/isolation	9
+func	pkg/sessiontxn/isolation	8
 func	pkg/sessiontxn/staleread	4
 func	pkg/statistics	18
 func	pkg/statistics/asyncload	1

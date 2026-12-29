@@ -39,7 +39,7 @@ use tidb_log::{Field, Value};
 use tikv_client::pd_http;
 
 use crate::errors::{self, Result, ERR_PD_UPDATE_FAILED};
-use crate::pdclient::PdClient;
+use tidb_kv::pd_client::PdClient;
 
 /// Go `pauseTimeout`.
 pub const PAUSE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -156,7 +156,7 @@ pub struct PdController {
 }
 
 fn pd_err(err: tikv_client::Error) -> errors::Error {
-    crate::pdclient::from_client_error(err)
+    tidb_kv::pd_client::from_client_error(err)
 }
 
 /// Go `parseVersion`: v0.0.0 for an unparsable version.

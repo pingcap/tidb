@@ -30,7 +30,7 @@ use super::advancer_cliext::AdvancerExt;
 pub use super::regioniter::{RegionWithLeader, Store, TiKVClusterMeta};
 use super::advancer::ResolveLockPlan;
 use crate::errors::{self, Result};
-use crate::pdclient::PdClient;
+use tidb_kv::pd_client::PdClient;
 use crate::utils::store_manager::StoreManager;
 
 /// Go `logBackupServiceID`.
@@ -428,7 +428,7 @@ impl<PdC: tikv_client::PdClient> LockResolverEnv for TikvLockResolver<PdC> {
             1,
             handler,
         );
-        self.runtime.go_block_on(runner.run_on_range(start, end)).map_err(crate::pdclient::from_client_error)
+        self.runtime.go_block_on(runner.run_on_range(start, end)).map_err(tidb_kv::pd_client::from_client_error)
     }
 }
 

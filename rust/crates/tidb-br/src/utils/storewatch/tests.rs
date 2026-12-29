@@ -24,40 +24,12 @@ impl SequentialReturningStoreMeta {
 }
 
 impl PdClient for SequentialReturningStoreMeta {
-    fn get_cluster_id(&self, _: &Context) -> u64 {
-        0
-    }
     fn get_all_stores(&self, _: &Context, _: bool) -> Result<Vec<metapb::Store>> {
         self.sequence
             .lock()
             .unwrap()
             .pop()
             .ok_or_else(|| errors::errorf("too many call to `GetAllStores` in test"))
-    }
-    fn get_ts(&self, _: &Context) -> Result<(i64, i64)> {
-        unreachable!()
-    }
-    fn update_gc_safe_point(&self, _: &Context, _: u64) -> Result<u64> {
-        unreachable!()
-    }
-    fn update_service_gc_safe_point(&self, _: &Context, _: &str, _: i64, _: u64) -> Result<u64> {
-        unreachable!()
-    }
-    fn get_keyspace_gc_safe_point(&self, _: &Context, _: u32) -> Result<u64> {
-        unreachable!()
-    }
-    fn set_gc_barrier(
-        &self,
-        _: &Context,
-        _: u32,
-        _: &str,
-        _: u64,
-        _: std::time::Duration,
-    ) -> Result<(String, u64, std::time::Duration)> {
-        unreachable!()
-    }
-    fn delete_gc_barrier(&self, _: &Context, _: u32, _: &str) -> Result<()> {
-        unreachable!()
     }
 }
 

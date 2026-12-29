@@ -80,12 +80,11 @@ pub fn publish_bootstrap<S: StoreClient>(
 ) -> Result<BootstrapSplits, String> {
     let mut splits = init_system_tables(opener)?;
     crate::mysql_bootstrap::init_tidb_schema_cache_size(opener)?;
-    let store = crate::bootstrap::TxnUpgradeStore::new(opener, timeout);
-    crate::upgrade_run::init_mdl_for_bootstrap(&store, tidb_ddl::StartMode::Bootstrap)?;
+    crate::upgrade_run::init_mdl_for_bootstrap(opener, tidb_ddl::StartMode::Bootstrap)?;
     let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_bootstrap(opener.clone(), timeout)?;
     let domain = pool.store_domain().ok_or_else(|| "the bootstrap pool has no domain".to_owned())?;
     do_ddl_works(&domain)?;
-    crate::domain::cluster_session_node::do_dml_works(&domain, &store, &tidb_ddl_serverstate::MemSyncer::new())?;
+    crate::domain::cluster_session_node::do_dml_works(&domain, opener, &tidb_ddl_serverstate::MemSyncer::new())?;
     splits.table_ids = created_table_ids(&domain)?;
     Ok(splits)
 }

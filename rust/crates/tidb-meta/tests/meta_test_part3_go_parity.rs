@@ -161,13 +161,13 @@ fn is_database_exist_tracks_sys_database_creation() {
 fn boot_table_version_writes_only_the_next_gen_key() {
     let meta = Mutator::new(MemoryTransaction::default());
     assert_eq!(
-        meta.next_gen_boot_table_version().unwrap(),
+        meta.get_next_gen_boot_table_version().unwrap(),
         NextGenBootTableVersion::INIT
     );
     meta.set_next_gen_boot_table_version(NextGenBootTableVersion::BASE)
         .unwrap();
     assert_eq!(
-        meta.next_gen_boot_table_version().unwrap(),
+        meta.get_next_gen_boot_table_version().unwrap(),
         NextGenBootTableVersion::BASE
     );
     // Go master `meta.go`: storage-class transition is 3, materialized view
@@ -176,7 +176,7 @@ fn boot_table_version_writes_only_the_next_gen_key() {
     assert_eq!(NextGenBootTableVersion::MATERIALIZED_VIEW.0, 4);
     assert_eq!(NextGenBootTableVersion::MATERIALIZED_VIEW_REFRESH_SOURCE.0, 5);
     // Make sure we use the correct key.
-    assert_eq!(meta.ddl_table_version().unwrap(), DdlTableVersion::INIT);
+    assert_eq!(meta.get_ddl_table_version().unwrap(), DdlTableVersion::INIT);
 }
 
 /// Go `TestCreateSysDatabaseByIDIfNotExists` (`pkg/meta/meta_test.go:1421`):

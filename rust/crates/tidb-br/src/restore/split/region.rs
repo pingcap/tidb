@@ -42,8 +42,8 @@ fn before_end(key: &[u8], end: &[u8]) -> bool {
     key < end || end.is_empty()
 }
 
-impl From<crate::pdclient::PdRegion> for RegionInfo {
-    fn from(r: crate::pdclient::PdRegion) -> Self {
+impl From<tidb_kv::pd_client::Region> for RegionInfo {
+    fn from(r: tidb_kv::pd_client::Region) -> Self {
         Self {
             region: r.meta,
             leader: r.leader,

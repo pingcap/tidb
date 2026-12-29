@@ -22,8 +22,9 @@ use tidb_ddl::StartMode;
 
 use crate::bootstrap::{
     get_bootstrap_version, internal_sql_timeout, update_bootstrap_ver, UpgradeResult,
-    UpgradeSession, UpgradeStore,
+    UpgradeSession,
 };
+use tidb_kv::kv_storage::Storage;
 use crate::upgrade_def::{
     upgrade_to_ver99_after, upgrade_to_ver99_before, CURRENT_BOOTSTRAP_VERSION,
     UPGRADE_TO_VER_FUNCTIONS, VERSION174,
@@ -50,17 +51,22 @@ pub fn get_start_mode(ver: i64) -> StartMode {
 
 /// Go `mustGetStoreBootstrapVersion`: the version in meta, which
 /// `finishBootstrap` writes.
-pub fn must_get_store_bootstrap_version(store: &dyn UpgradeStore) -> Result<i64, String> {
-    store
-        .get_bootstrap_version()
-        .map_err(|error| format!("get store bootstrap version failed: {error}"))
+pub fn must_get_store_bootstrap_version(store: &dyn Storage) -> Result<i64, String> {
+    let mut ver = 0;
+    crate::bootstrap::run_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |t| {
+        ver = t.get_bootstrap_version()?;
+        Ok(())
+    })
+    .map_err(|error| format!("get store bootstrap version failed: {error}"))?;
+    Ok(ver)
 }
 
 /// Go `finishBootstrap`.
-pub fn finish_bootstrap(store: &dyn UpgradeStore) -> UpgradeResult {
-    store
-        .finish_bootstrap(CURRENT_BOOTSTRAP_VERSION)
-        .map_err(|error| format!("finish bootstrap failed: {error}"))
+pub fn finish_bootstrap(store: &dyn Storage) -> UpgradeResult {
+    crate::bootstrap::run_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |t| {
+        t.finish_bootstrap(CURRENT_BOOTSTRAP_VERSION)
+    })
+    .map_err(|error| format!("finish bootstrap failed: {error}"))
 }
 
 /// Go `mdlInitPolicy` (35599163cae).
@@ -106,8 +112,14 @@ pub fn apply_mdl_init_policy(stored: Option<bool>, policy: MdlInitPolicy) -> (bo
 /// Go `initMDLVariable`: applies `policy` in one transaction and updates the
 /// process-wide MDL setting only after it commits; answers whether the key
 /// was absent.
-pub fn init_mdl_variable(store: &dyn UpgradeStore, policy: MdlInitPolicy) -> Result<bool, String> {
-    let (enable, is_null) = store.init_metadata_lock(policy)?;
+pub fn init_mdl_variable(store: &dyn Storage, policy: MdlInitPolicy) -> Result<bool, String> {
+    let (mut enable, mut is_null) = (false, false);
+    crate::bootstrap::run_in_new_txn(store, tidb_kv::INTERNAL_TXN_DDL, true, |t| {
+        let stored = if policy == MdlInitPolicy::ForceEnable { None } else { t.get_metadata_lock()? };
+        let write;
+        (enable, is_null, write) = apply_mdl_init_policy(stored, policy);
+        write.map_or(Ok(()), |value| t.set_metadata_lock(value))
+    })?;
     tidb_vardef::set_enable_mdl(enable);
     Ok(is_null)
 }
@@ -116,7 +128,7 @@ pub fn init_mdl_variable(store: &dyn UpgradeStore, policy: MdlInitPolicy) -> Res
 /// domain (and its DDL scheduler) starts, and whether the upgrade needs the
 /// legacy version-99 migration.
 pub fn init_mdl_for_bootstrap(
-    store: &dyn UpgradeStore,
+    store: &dyn Storage,
     start_mode: tidb_ddl::StartMode,
 ) -> Result<LegacyMdlMigration, String> {
     let is_null = match start_mode {

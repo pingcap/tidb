@@ -1184,7 +1184,7 @@ pub(crate) fn upgrade_to_ver99_after(s: &mut dyn UpgradeSession) -> UpgradeResul
         vardef::TIDB_ENABLE_MDL
     );
     must_execute(s, &sql, &[])?;
-    s.get_store().set_metadata_lock(true)
+    crate::bootstrap::run_in_new_txn(s.get_store(), tidb_kv::INTERNAL_TXN_DDL, true, |t| t.set_metadata_lock(true))
 }
 
 fn upgrade_to_ver100(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1470,7 +1470,11 @@ fn upgrade_to_ver177(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 
 /// Go `writeDDLTableVersion` writes mDDLTableVersion into mysql.tidb.
 pub(crate) fn write_ddl_table_version(s: &mut dyn UpgradeSession) -> UpgradeResult {
-    let ddl_table_version = s.get_store().get_ddl_table_version()?;
+    let mut ddl_table_version = 0;
+    crate::bootstrap::run_in_new_txn(s.get_store(), tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |t| {
+        ddl_table_version = t.get_ddl_table_version()?.0;
+        Ok(())
+    })?;
     must_execute(
         s,
         r#"INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, "DDL Table Version. Do not delete.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE= %?"#,
@@ -2131,7 +2135,12 @@ fn upgrade_to_ver322(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     if tidb_config_kerneltype::is_classic() {
         return Ok(());
     }
-    if s.get_store().is_legacy_next_gen()? {
+    let mut snapshot = s.get_store().begin_read_only().map_err(|error| error.to_string())?;
+    let is_legacy_next_gen = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(&mut *snapshot))
+        .is_legacy_next_gen()
+        .map_err(|error| error.to_string())?;
+    drop(snapshot);
+    if is_legacy_next_gen {
         do_reentrant_ddl(s, metadef::CREATE_TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE, &[])?;
     }
     Ok(())

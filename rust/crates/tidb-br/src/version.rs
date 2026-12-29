@@ -142,7 +142,7 @@ pub type VerChecker<'a> = &'a dyn Fn(&metapb::Store, &Version) -> Result<()>;
 /// PD's error, a version mismatch, or the checker's error.
 pub fn check_cluster_version(
     ctx: &tidb_gocontext::Context,
-    client: &dyn crate::pdclient::PdClient,
+    client: &dyn tidb_kv::pd_client::PdClient,
     checker: VerChecker<'_>,
 ) -> Result<()> {
     let stores = client.get_all_stores(ctx, true)?;

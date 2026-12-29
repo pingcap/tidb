@@ -347,14 +347,11 @@ impl BootstrapImage {
         // the legacy ECDSA session-token gate first, as a stack's own
         // bootstrap does.
         crate::bootstrap::init_legacy_ecdsa_session_token(
-            &crate::bootstrap::TxnUpgradeStore::new(&stack.opener, IN_PROCESS_TIMEOUT),
+            &stack.opener,
             true,
         )?;
         let splits = crate::bootstrap_publish::publish_bootstrap(&stack.opener, IN_PROCESS_TIMEOUT)?;
-        crate::upgrade_run::finish_bootstrap(&crate::bootstrap::TxnUpgradeStore::new(
-            &stack.opener,
-            IN_PROCESS_TIMEOUT,
-        ))?;
+        crate::upgrade_run::finish_bootstrap(&stack.opener)?;
         // Go's image is a copy of a CLOSED store: `KVStore.Close` waits for
         // the async-commit secondaries the bootstrap's commits left running,
         // so no committed transaction's lock is in it. A lock carried into
@@ -519,7 +516,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     // Go `bootstrapSessionImpl`: load the legacy ECDSA session-token gate
     // before any bootstrap, upgrade, normal, or diagnostic domain can start.
     crate::bootstrap::init_legacy_ecdsa_session_token(
-        &crate::bootstrap::TxnUpgradeStore::new(&opener, IN_PROCESS_TIMEOUT),
+        &opener,
         false,
     )
     .map_err(|error| engine(MysqlError::unknown(error)))?;
@@ -529,17 +526,14 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             // Go `bootstrap(s)`: the owner of a fresh bootstrap disables
             // legacy ECDSA session tokens without checking cluster versions.
             crate::bootstrap::init_legacy_ecdsa_session_token(
-                &crate::bootstrap::TxnUpgradeStore::new(&opener, IN_PROCESS_TIMEOUT),
+                &opener,
                 true,
             )
             .map_err(|error| engine(MysqlError::unknown(error)))?;
             let bootstrap_splits = crate::bootstrap_publish::publish_bootstrap(&opener, IN_PROCESS_TIMEOUT)
                 .map_err(|error| engine(MysqlError::unknown(error)))?;
             crate::bootstrap_publish::log_bootstrap_successful(bootstrap_started);
-            crate::upgrade_run::finish_bootstrap(&crate::bootstrap::TxnUpgradeStore::new(
-                &opener,
-                IN_PROCESS_TIMEOUT,
-            ))
+            crate::upgrade_run::finish_bootstrap(&opener)
             .map_err(|error| engine(MysqlError::unknown(error)))?;
             bootstrap_splits
         }

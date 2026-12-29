@@ -23,7 +23,7 @@ use tidb_gocontext::Context;
 use tidb_proto::metapb;
 
 use crate::errors::Result;
-use crate::pdclient::PdClient;
+use tidb_kv::pd_client::PdClient;
 
 pub mod cluster;
 

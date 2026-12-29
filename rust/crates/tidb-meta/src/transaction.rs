@@ -1579,13 +1579,13 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.GetDDLTableVersion`.
-    pub fn ddl_table_version(&self) -> Result<DdlTableVersion> {
+    pub fn get_ddl_table_version(&self) -> Result<DdlTableVersion> {
         self.table_version(key::DDL_TABLE_VERSION)
             .map(DdlTableVersion)
     }
 
     /// Go `Mutator.GetNextGenBootTableVersion`.
-    pub fn next_gen_boot_table_version(&self) -> Result<NextGenBootTableVersion> {
+    pub fn get_next_gen_boot_table_version(&self) -> Result<NextGenBootTableVersion> {
         self.table_version(key::BOOT_TABLE_VERSION)
             .map(NextGenBootTableVersion)
     }

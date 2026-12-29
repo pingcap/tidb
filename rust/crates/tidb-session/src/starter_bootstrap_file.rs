@@ -23,7 +23,8 @@ use std::time::Instant;
 use tidb_ast::Stmt;
 use tidb_sqlescape::SqlArg;
 
-use crate::bootstrap::{execute_internal, get_tidb_var, UpgradeSession, UpgradeStore};
+use crate::bootstrap::{execute_internal, get_tidb_var, UpgradeSession};
+use tidb_kv::kv_storage::Storage;
 
 /// Go `starterBootstrapVersionVar`.
 pub const STARTER_BOOTSTRAP_VERSION_VAR: &str = "starter_bootstrap_version";
@@ -110,8 +111,8 @@ pub enum PdKeyspaceLoadError {
 /// What `upgradeStarterBootstrap` reaches outside the session: the store's
 /// keyspace metadata and PD, the bootstrap owner lock and a full domain.
 pub trait StarterBootstrapStore {
-    /// The store's meta transactions (Go `kv.RunInNewTxn`).
-    fn upgrade_store(&self) -> &dyn UpgradeStore;
+    /// The store itself.
+    fn storage(&self) -> &dyn Storage;
     /// Go `store.GetCodec().GetKeyspaceMeta()`, loaded at open; `None`
     /// without a keyspace.
     fn codec_keyspace_meta(&self) -> Option<KeyspaceMetaView>;
@@ -246,7 +247,7 @@ pub fn upgrade_starter_bootstrap_with_file(
     // Reset markers are written before TiDB starts, so the codec snapshot is
     // sufficient for the no-reset fast path.
     let (mut reset_state, mut privilege_reset_pending) = read_privilege_reset_from_codec(store)?;
-    let mut completed_version = get_store_starter_bootstrap_version(store.upgrade_store())?;
+    let mut completed_version = get_store_starter_bootstrap_version(store.storage())?;
     if !privilege_reset_pending && !need_starter_bootstrap_upgrade(completed_version, bootstrap_file) {
         return Ok(());
     }
@@ -259,7 +260,7 @@ pub fn upgrade_starter_bootstrap_with_file(
         if privilege_reset_pending {
             (reset_state, privilege_reset_pending) = load_privilege_reset_from_pd(store)?;
         }
-        completed_version = get_store_starter_bootstrap_version(store.upgrade_store())?;
+        completed_version = get_store_starter_bootstrap_version(store.storage())?;
         if !privilege_reset_pending && !need_starter_bootstrap_upgrade(completed_version, bootstrap_file) {
             return Ok(());
         }
@@ -302,7 +303,7 @@ fn upgrade_on_session(
             ));
         }
         reset_privileges_locked(s, bootstrap_file)?;
-        finish_starter_bootstrap(store.upgrade_store(), bootstrap_file.version)?;
+        finish_starter_bootstrap(store.storage(), bootstrap_file.version)?;
         mark_privilege_reset_complete(store, reset_state)
             .map_err(|error| format!("complete starter privilege reset: {error}"))?;
         tidb_logutil::bg_logger().info(
@@ -317,11 +318,11 @@ fn upgrade_on_session(
     }
     if !need_starter_bootstrap_upgrade(stored_version, bootstrap_file) {
         // The SQL version can be ahead after a crash before the completion key is written.
-        return finish_starter_bootstrap(store.upgrade_store(), stored_version);
+        return finish_starter_bootstrap(store.storage(), stored_version);
     }
     if stored_version == 0 {
         run_starter_bootstrap_locked(s, bootstrap_file)?;
-        finish_starter_bootstrap(store.upgrade_store(), bootstrap_file.version)?;
+        finish_starter_bootstrap(store.storage(), bootstrap_file.version)?;
         tidb_logutil::bg_logger().info(
             "starter bootstrap file initialization finished",
             &[
@@ -332,7 +333,7 @@ fn upgrade_on_session(
         return Ok(());
     }
     upgrade_starter_bootstrap_from_version(s, bootstrap_file, stored_version)?;
-    finish_starter_bootstrap(store.upgrade_store(), bootstrap_file.version)?;
+    finish_starter_bootstrap(store.storage(), bootstrap_file.version)?;
     tidb_logutil::bg_logger().info(
         "starter bootstrap file upgrade finished",
         &[
@@ -419,17 +420,22 @@ fn mark_privilege_reset_complete(
 }
 
 /// Go `getStoreStarterBootstrapVersion`.
-pub fn get_store_starter_bootstrap_version(store: &dyn UpgradeStore) -> Result<i64, String> {
-    store
-        .get_starter_bootstrap_version()
-        .map_err(|error| format!("get starter bootstrap version from store: {error}"))
+pub fn get_store_starter_bootstrap_version(store: &dyn Storage) -> Result<i64, String> {
+    let mut version = 0;
+    crate::bootstrap::run_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, false, |t| {
+        version = t.get_starter_bootstrap_version()?;
+        Ok(())
+    })
+    .map_err(|error| format!("get starter bootstrap version from store: {error}"))?;
+    Ok(version)
 }
 
 /// Go `finishStarterBootstrap`.
-pub fn finish_starter_bootstrap(store: &dyn UpgradeStore, version: i64) -> Result<(), String> {
-    store
-        .finish_starter_bootstrap(version)
-        .map_err(|error| format!("finish starter bootstrap in store: {error}"))
+pub fn finish_starter_bootstrap(store: &dyn Storage, version: i64) -> Result<(), String> {
+    crate::bootstrap::run_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |t| {
+        t.finish_starter_bootstrap(version)
+    })
+    .map_err(|error| format!("finish starter bootstrap in store: {error}"))
 }
 
 /// Go `loadStarterBootstrapFile`.

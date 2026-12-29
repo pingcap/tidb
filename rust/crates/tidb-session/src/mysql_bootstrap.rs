@@ -28,11 +28,10 @@
 use std::fmt;
 
 use tidb_ast::{DdlStmt, Stmt};
-use tidb_meta::{key, value};
 use tidb_metadef::BootstrapTable;
 use tidb_model::table_info::TableInfo;
 
-use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaSnapshot};
+use tidb_infoschema::cluster_catalog::ClusterCatalogError;
 use tidb_ddl_build::table_info_build::{build_table_info_from_ast, DdlAdmissionError};
 use tidb_mysql::consts::{SysDB, SystemDB};
 
@@ -203,18 +202,6 @@ fn bootstrap_context(sql: &str) -> tidb_sessionctx::StmtContext {
         })
 }
 
-/// Reads Go `Mutator.GetDDLTableVersion` at this snapshot.
-///
-/// A keyspace no TiDB has touched has no such key, and Go's own reader treats
-/// that absence as `InitDDLTableVersion` — zero.
-pub fn get_ddl_table_version<S: MetaSnapshot>(snapshot: &mut S) -> Result<i64, BootstrapError> {
-    match snapshot.get(&key::ddl_table_version_kv_key())? {
-        Some(stored) => value::parse_int_value(&stored)
-            .map_err(|error| BootstrapError::Encode(format!("DDLTableVersion: {error}"))),
-        None => Ok(0),
-    }
-}
-
 /// Go `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)` for a retried meta
 /// transaction.
 fn ddl_txn_context() -> tidb_gocontext::Context {
@@ -321,7 +308,7 @@ pub fn bootstrap_next_gen_schemas<S: tidb_store_driver_txn::transaction::StoreCl
             );
             return Ok(());
         }
-        let current = mutator.next_gen_boot_table_version()?.0;
+        let current = mutator.get_next_gen_boot_table_version()?.0;
         let mut largest = current;
         for (version, with_sys, tables) in &versions {
             if current >= *version {
@@ -477,7 +464,7 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
     tidb_kv::run_in_new_txn(&ddl_txn_context(), opener, true, |_, txn| {
         batches.clear();
         let mutator = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
-        let current = mutator.ddl_table_version()?.0;
+        let current = mutator.get_ddl_table_version()?.0;
         // Go `Mutator.CreateMySQLDatabaseIfNotExists`, under this layout.
         let database_id = match layout {
             BootstrapLayout::NextGen => {

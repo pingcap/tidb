@@ -420,41 +420,6 @@ where
     }
 }
 
-/// Go `tikvStore.GetPDClient()`.
-impl<S> tidb_kv::kv_storage::PdClient for TikvStorage<S>
-where
-    S: StoreClient + 'static,
-{
-    fn load_keyspace(
-        &self,
-        ctx: &tidb_gocontext::Context,
-        name: &str,
-    ) -> Result<tikv_client::proto::keyspacepb::KeyspaceMeta, String> {
-        let pd = self.store.store().pd_client();
-        self.store
-            .block_on(ctx.under(tikv_client::PdClient::load_keyspace(pd.as_ref(), name)))
-            .map_err(|ended| ended.to_string())?
-            .map_err(|error| error.to_string())
-    }
-
-    fn set_gc_barrier(
-        &self,
-        ctx: &tidb_gocontext::Context,
-        keyspace_id: u32,
-        barrier_id: &str,
-        barrier_ts: u64,
-        ttl: Duration,
-    ) -> Result<(), String> {
-        let pd = self.store.store().pd_client();
-        let set = tikv_client::PdClient::set_keyspace_gc_barrier(pd, keyspace_id, barrier_id, barrier_ts, ttl);
-        self.store
-            .block_on(ctx.under(set))
-            .map_err(|ended| ended.to_string())?
-            .map(drop)
-            .map_err(|error| error.to_string())
-    }
-}
-
 /// Go `tikvStore` as `kv.Storage`.
 impl<S> tidb_kv::kv_storage::Storage for TikvStorage<S>
 where
@@ -472,6 +437,10 @@ where
         self.store.get_lock_waits()
     }
 
+    fn get_cluster_id(&self) -> u64 {
+        self.store.cluster_id()
+    }
+
     fn keyspace_id(&self) -> u32 {
         self.store.store().keyspace().context_keyspace_id().unwrap_or(u32::MAX)
     }
@@ -480,8 +449,8 @@ where
         self.store.get_keyspace()
     }
 
-    fn get_pd_client(&self) -> Option<&dyn tidb_kv::kv_storage::PdClient> {
-        Some(self)
+    fn get_pd_client(&self) -> Option<&dyn tidb_kv::pd_client::PdClient> {
+        Some(&*self.store)
     }
 
     fn as_helper_storage(&self) -> Option<&dyn tidb_kv::kv_storage::HelperStorage> {
