@@ -391,6 +391,46 @@ func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
 	if unrelatedPanic.Outcome != pkgOutcomeRed || !reflect.DeepEqual(unrelatedPanic.FailedTests, []string{"panic", "TestActive"}) {
 		t.Fatalf("expected RED for unrelated active panic despite passing sibling log, got %+v", unrelatedPanic)
 	}
+
+	// 16. Parent with its own structured error (OutputType: "error") alongside exempt subtest stays RED.
+	parentErrJSON := strings.Join([]string{
+		`{"Action":"run","Package":"example/p","Test":"TestParentErr"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestParentErr","Output":"    p_test.go:10: parent err\n","OutputType":"error"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestParentErr/subFP"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestParentErr/subFP","Output":"failpoint: newFP does not exist\n","OutputType":"error"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestParentErr/subFP"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestParentErr"}`,
+	}, "\n")
+	parentErrRes := classifyGoTestJSON("pkg/ddl", []string{"TestParentErr"}, 1, parentErrJSON, time.Second, []string{"newFP"})
+	if parentErrRes.Outcome != pkgOutcomeRed || !reflect.DeepEqual(parentErrRes.FailedTests, []string{"TestParentErr"}) {
+		t.Fatalf("expected RED for parent with OutputType=error, got %+v", parentErrRes)
+	}
+
+	// 17. Subtest name containing '/' (no intermediate TestSlash/group event) propagates exemption to TestSlash.
+	slashSubJSON := strings.Join([]string{
+		`{"Action":"run","Package":"example/p","Test":"TestSlash"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestSlash/group/leaf"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestSlash/group/leaf","Output":"failpoint: newFP does not exist\n","OutputType":"error"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestSlash/group/leaf"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestSlash"}`,
+	}, "\n")
+	slashSubRes := classifyGoTestJSON("pkg/ddl", []string{"TestSlash"}, 1, slashSubJSON, time.Second, []string{"newFP"})
+	if slashSubRes.Outcome != pkgOutcomeMissingFP {
+		t.Fatalf("expected NEW_FAILPOINT for slash-named subtest, got %+v", slashSubRes)
+	}
+
+	// 18. Active subtest panic on missing new failpoint alongside an innocent parallel test => NEW_FAILPOINT.
+	parallelSubPanicJSON := strings.Join([]string{
+		`{"Action":"run","Package":"example/p","Test":"TestBlocked"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestNested"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestNested/worker"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestNested/worker","Output":"panic: failpoint: newFP does not exist\n"}`,
+		`{"Action":"fail","Package":"example/p"}`,
+	}, "\n")
+	parallelSubPanicRes := classifyGoTestJSON("pkg/ddl", []string{"TestBlocked", "TestNested"}, 1, parallelSubPanicJSON, time.Second, []string{"newFP"})
+	if parallelSubPanicRes.Outcome != pkgOutcomeMissingFP {
+		t.Fatalf("expected NEW_FAILPOINT for active subtest panic with innocent parallel TestBlocked, got %+v", parallelSubPanicRes)
+	}
 }
 
 func TestResolveModuleAndPkg(t *testing.T) {

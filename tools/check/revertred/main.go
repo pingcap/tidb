@@ -67,10 +67,11 @@ type hunkChanges struct {
 }
 
 type goTestEvent struct {
-	Action  string `json:"Action"`
-	Package string `json:"Package"`
-	Test    string `json:"Test"`
-	Output  string `json:"Output"`
+	Action     string `json:"Action"`
+	Package    string `json:"Package"`
+	Test       string `json:"Test"`
+	Output     string `json:"Output"`
+	OutputType string `json:"OutputType"`
 }
 
 type pkgBaseResult struct {
@@ -670,8 +671,10 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 	ranSet := map[string]bool{}
 	passedSet := map[string]bool{}
 	skippedSet := map[string]bool{}
-	activeSet := map[string]bool{}
+	activeExactSet := map[string]bool{}
 	failedSet := map[string]bool{}
+	ownErrorSet := map[string]bool{}
+	panickingTests := map[string]bool{}
 	var testOutputs map[string][]string
 	if len(newFailpoints) > 0 {
 		testOutputs = map[string][]string{}
@@ -701,41 +704,48 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 					plainLines = append(plainLines, outLine)
 				}
 			case "run":
-				if selectedSet[topTest] {
+				if ev.Test != "" && selectedSet[topTest] {
 					ranSet[topTest] = true
-					if isTopSelected {
-						activeSet[topTest] = true
-					}
+					activeExactSet[ev.Test] = true
 				}
 			case "pass":
-				if isTopSelected {
-					passedSet[topTest] = true
-					delete(activeSet, topTest)
+				if ev.Test != "" && selectedSet[topTest] {
+					delete(activeExactSet, ev.Test)
+					if isTopSelected {
+						passedSet[topTest] = true
+					}
 				}
 			case "skip":
-				if isTopSelected {
-					skippedSet[topTest] = true
-					delete(activeSet, topTest)
+				if ev.Test != "" && selectedSet[topTest] {
+					delete(activeExactSet, ev.Test)
+					if isTopSelected {
+						skippedSet[topTest] = true
+					}
 				}
 			case "fail":
 				if ev.Test != "" && selectedSet[topTest] {
 					failedSet[ev.Test] = true
 					ranSet[topTest] = true
-					if isTopSelected {
-						delete(activeSet, topTest)
-					}
+					delete(activeExactSet, ev.Test)
 				}
 			case "output":
 				outLine := strings.TrimRight(ev.Output, "\r\n")
 				if outLine != "" {
 					plainLines = append(plainLines, outLine)
-					if testOutputs != nil && ev.Test != "" && selectedSet[topTest] {
-						testOutputs[ev.Test] = append(testOutputs[ev.Test], outLine)
+					if ev.Test != "" && selectedSet[topTest] {
+						if testOutputs != nil {
+							testOutputs[ev.Test] = append(testOutputs[ev.Test], outLine)
+						}
+						if ev.OutputType == "error" && !isMissingNewFailpoint(outLine, newFailpoints) {
+							ownErrorSet[ev.Test] = true
+						}
 					}
 					if strings.Contains(outLine, "panic:") {
 						hasPanic = true
 						if ev.Test == "" {
 							unattributedPanicLines = append(unattributedPanicLines, outLine)
+						} else if selectedSet[topTest] {
+							panickingTests[ev.Test] = true
 						}
 					}
 				}
@@ -790,7 +800,7 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 	realFailed := map[string]bool{}
 	hasMissingFPTest := false
 	// Process failed tests deepest-first so missing-failpoint exemptions propagate cleanly
-	// through arbitrary intermediate subtest hierarchies (e.g. TestParent/sub/leaf).
+	// to the nearest existing ancestor in failedSet (handling names containing '/').
 	failedNames := sortedKeysBool(failedSet)
 	sort.SliceStable(failedNames, func(i, j int) bool {
 		di := strings.Count(failedNames[i], "/")
@@ -804,17 +814,24 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 	hasChildFail := map[string]bool{}
 	hasRealChildFail := map[string]bool{}
 	for _, ft := range failedNames {
-		exempt := missingFPExact[ft] || (hasChildFail[ft] && !hasRealChildFail[ft])
+		exempt := missingFPExact[ft] || (hasChildFail[ft] && !hasRealChildFail[ft] && !ownErrorSet[ft])
 		if exempt {
 			hasMissingFPTest = true
 		} else {
 			realFailed[ft] = true
 		}
-		if idx := strings.LastIndexByte(ft, '/'); idx >= 0 {
-			parent := ft[:idx]
-			hasChildFail[parent] = true
-			if !exempt {
-				hasRealChildFail[parent] = true
+		for anc := ft; ; {
+			idx := strings.LastIndexByte(anc, '/')
+			if idx < 0 {
+				break
+			}
+			anc = anc[:idx]
+			if failedSet[anc] {
+				hasChildFail[anc] = true
+				if !exempt {
+					hasRealChildFail[anc] = true
+				}
+				break
 			}
 		}
 	}
@@ -824,30 +841,28 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 		res.Outcome = pkgOutcomeRed
 		return res
 	}
-	if hasPanic && len(activeSet) > 0 {
-		// Check whether every active test's panic is specifically attributable to a missing new failpoint.
-		// Never let output from other completed/passing tests exempt an active test's panic.
-		if len(newFailpoints) > 0 {
-			unattrMissingFP := isMissingNewFailpoint(strings.Join(unattributedPanicLines, "\n"), newFailpoints)
-			realActive := make([]string, 0, len(activeSet))
-			for at := range activeSet {
-				ownHasPanic := false
-				for _, l := range testOutputs[at] {
-					if strings.Contains(l, "panic:") {
-						ownHasPanic = true
-						break
-					}
-				}
-				if missingFPExact[at] || (!ownHasPanic && unattrMissingFP) {
+	if hasPanic && len(activeExactSet) > 0 {
+		// Attribute panics strictly to panicking active tests/subtests rather than innocent parallel tests.
+		activePanicking := make([]string, 0, len(activeExactSet))
+		for at := range activeExactSet {
+			if panickingTests[at] {
+				activePanicking = append(activePanicking, at)
+			}
+		}
+		sort.Strings(activePanicking)
+
+		if len(activePanicking) > 0 {
+			realPanicking := make([]string, 0, len(activePanicking))
+			for _, at := range activePanicking {
+				if missingFPExact[at] {
 					hasMissingFPTest = true
 					continue
 				}
-				realActive = append(realActive, at)
+				realPanicking = append(realPanicking, at)
 			}
-			if len(realActive) > 0 {
-				sort.Strings(realActive)
+			if len(realPanicking) > 0 {
 				res.Outcome = pkgOutcomeRed
-				res.FailedTests = append([]string{"panic"}, realActive...)
+				res.FailedTests = append([]string{"panic"}, realPanicking...)
 				return res
 			}
 			if hasMissingFPTest {
@@ -855,8 +870,12 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 				return res
 			}
 		} else {
+			if len(newFailpoints) > 0 && isMissingNewFailpoint(strings.Join(unattributedPanicLines, "\n"), newFailpoints) {
+				res.Outcome = pkgOutcomeMissingFP
+				return res
+			}
 			res.Outcome = pkgOutcomeRed
-			res.FailedTests = append([]string{"panic"}, sortedKeysBool(activeSet)...)
+			res.FailedTests = append([]string{"panic"}, sortedKeysBool(activeExactSet)...)
 			return res
 		}
 	}
@@ -864,7 +883,7 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 		res.Outcome = pkgOutcomeMissingFP
 		return res
 	}
-	if len(ranSet) == 0 || (len(activeSet) == 0 && (len(passedSet) > 0 || len(skippedSet) > 0)) {
+	if len(ranSet) == 0 || (len(activeExactSet) == 0 && (len(passedSet) > 0 || len(skippedSet) > 0)) {
 		res.Outcome = pkgOutcomeSetupFail
 		return res
 	}
