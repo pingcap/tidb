@@ -294,6 +294,24 @@ pub fn get_cipher_key_content(key: &str, file: &str) -> Result<Vec<u8>, String> 
     hex::decode(data).map_err(|_| "cipher key must be a valid hexadecimal string: [BR:Common:ErrInvalidArgument]invalid argument".into())
 }
 
+/// The cleanups Go defers in a task, run in reverse order.
+#[derive(Default)]
+pub(super) struct Defers(Vec<Box<dyn FnOnce()>>);
+
+impl Defers {
+    pub(super) fn push(&mut self, f: impl FnOnce() + 'static) {
+        self.0.push(Box::new(f));
+    }
+}
+
+impl Drop for Defers {
+    fn drop(&mut self) {
+        while let Some(f) = self.0.pop() {
+            f();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
