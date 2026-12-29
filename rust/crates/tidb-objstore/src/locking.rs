@@ -97,18 +97,12 @@ impl std::fmt::Display for LockMeta {
     }
 }
 
-/// Go `os.Hostname`.
-fn hostname() -> String {
-    let uname = rustix::system::uname();
-    uname.nodename().to_string_lossy().into_owned()
-}
-
 /// Go `MakeLockMeta`: the lock's metadata from this process.
 #[must_use]
 pub fn make_lock_meta(input: &LockMetaInput) -> LockMeta {
     LockMeta {
         locked_at: tidb_go_zoneinfo::format::format_rfc3339_nano(&chrono::Local::now()),
-        locker_host: hostname(),
+        locker_host: tidb_goruntime::go_os::hostname().unwrap_or_else(|err| format!("UnknownHost(err={err})")),
         locker_pid: i64::from(std::process::id()),
         txn_id: Vec::new(),
         owner_id: input.owner_id.clone(),

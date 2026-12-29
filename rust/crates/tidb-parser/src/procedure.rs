@@ -213,22 +213,7 @@ impl<'sql> Parser<'sql> {
     /// Whether a Go `ProcedureIdentifier` is next: an identifier that is no
     /// keyword, or one of the full-text words.
     fn at_procedure_identifier(&self) -> bool {
-        self.peek().kind == TokenKind::Ident
-            || [
-                kw::FTS_MATCH_WORD,
-                kw::STANDARD,
-                kw::MULTILINGUAL,
-                kw::NGRAM,
-                kw::EXACT,
-                kw::PATH_HIERARCHY,
-                kw::MIN_GRAM,
-                kw::MAX_GRAM,
-                kw::LOWER_CASE,
-                kw::GRANULARITY,
-                kw::DELIMITER,
-            ]
-            .into_iter()
-            .any(|word| self.is_kw(word))
+        self.is_kw(kw::FTS_MATCH_WORD) || self.is_plain_name_at(0)
     }
 
     fn parse_procedure_identifier(&mut self) -> PResult<String> {

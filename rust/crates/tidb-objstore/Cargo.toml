@@ -38,7 +38,7 @@ reqsign-core = "4"
 reqsign-aws-v4 = "4"
 reqsign-google = "4"
 reqwest = { workspace = true, features = ["form"] }
-rustix = { workspace = true, features = ["fs", "process", "system"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 chrono.workspace = true

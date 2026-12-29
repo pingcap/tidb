@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 
-//! Go's `os` package: the calls that take permission bits.
+//! Go's `os` package: the host's name, and the calls that take permission bits.
 
 use std::io;
 use std::path::Path;
@@ -12,6 +12,17 @@ fn dir_builder(perm: u32) -> std::fs::DirBuilder {
     #[cfg(not(unix))]
     let _ = perm;
     builder
+}
+
+/// Go `os.Hostname()`.
+///
+/// # Errors
+/// The system has no name (Go: "empty hostname").
+pub fn hostname() -> io::Result<String> {
+    match rustix::system::uname().nodename().to_string_lossy() {
+        name if name.is_empty() => Err(io::Error::other("empty hostname")),
+        name => Ok(name.into_owned()),
+    }
 }
 
 /// Go `os.Mkdir(path, perm)`.

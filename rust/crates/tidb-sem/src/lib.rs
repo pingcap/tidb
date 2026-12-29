@@ -118,54 +118,6 @@ const INVISIBLE_SYS_VARS: &[&str] = &[
 /// The process-wide SEM flag (Go's `semEnabled int32`).
 static SEM_ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Read the OS hostname independently of the SQL hostname default.
-#[cfg(unix)]
-pub fn operating_system_hostname() -> Option<String> {
-    let system = rustix::system::uname();
-    let hostname = system.nodename().to_string_lossy();
-    (!hostname.is_empty()).then(|| hostname.into_owned())
-}
-
-#[cfg(windows)]
-pub fn operating_system_hostname() -> Option<String> {
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_MORE_DATA};
-    use windows_sys::Win32::System::SystemInformation::{
-        ComputerNamePhysicalDnsHostname, GetComputerNameExW,
-    };
-
-    let mut size = 64_u32;
-    loop {
-        let mut buffer = vec![0_u16; size as usize];
-        let mut written = size;
-        // SAFETY: `buffer` has `written` writable UTF-16 elements and remains
-        // alive for the call; Windows updates `written` with the used/needed
-        // element count exactly as Go's os.Hostname implementation expects.
-        let succeeded = unsafe {
-            GetComputerNameExW(
-                ComputerNamePhysicalDnsHostname,
-                buffer.as_mut_ptr(),
-                &mut written,
-            )
-        };
-        if succeeded != 0 {
-            buffer.truncate(written as usize);
-            return Some(String::from_utf16_lossy(&buffer));
-        }
-        // SAFETY: GetLastError has no preconditions and is read immediately
-        // after the failed Win32 call.
-        let error = unsafe { GetLastError() };
-        if error != ERROR_MORE_DATA || written <= size {
-            return None;
-        }
-        size = written;
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn operating_system_hostname() -> Option<String> {
-    None
-}
-
 /// Go `Enable`: turns SEM on.
 pub fn enable() {
     SEM_ENABLED.store(true, Ordering::SeqCst);
@@ -182,7 +134,7 @@ pub fn enable() {
 pub fn disable() {
     SEM_ENABLED.store(false, Ordering::SeqCst);
     tidb_variable::sysvar::set_sys_var(ENHANCED_SECURITY_SYS_VAR, OFF);
-    if let Some(hostname) = operating_system_hostname() {
+    if let Ok(hostname) = tidb_goruntime::go_os::hostname() {
         tidb_variable::sysvar::set_sys_var(HOSTNAME_SYS_VAR, &hostname);
     }
 }

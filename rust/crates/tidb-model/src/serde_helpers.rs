@@ -1762,27 +1762,28 @@ pub fn is_false(value: &bool) -> bool {
 
 /// Serializes an integer-keyed map in Go's key order.
 ///
-/// `encoding/json` renders a `map[int64]bool`'s keys as strings and sorts them
-/// by that string form, so `{2, 10}` comes out as `10` then `2`. A `BTreeMap`
-/// orders numerically; sorting the rendered keys here restores Go's order.
-pub fn go_int_key_map<S>(
-    value: &std::collections::BTreeMap<i64, bool>,
+/// `encoding/json` renders a `map[int64]V`'s keys as strings and sorts them
+/// by that string form, so `{2, 10}` comes out as `10` then `2`.
+///
+/// # Errors
+/// The serializer's.
+pub fn go_int_key_map<'a, V, S>(
+    entries: impl IntoIterator<Item = (&'a i64, &'a V)>,
     serializer: S,
 ) -> Result<S::Ok, S::Error>
 where
+    V: serde::Serialize + 'a,
     S: Serializer,
 {
     use serde::ser::SerializeMap;
 
-    let mut rendered: Vec<(String, bool)> = value
-        .iter()
-        .map(|(key, flag)| (key.to_string(), *flag))
-        .collect();
-    rendered.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut rendered: Vec<(String, &V)> =
+        entries.into_iter().map(|(key, value)| (key.to_string(), value)).collect();
+    rendered.sort_unstable_by(|left, right| left.0.cmp(&right.0));
 
     let mut map = serializer.serialize_map(Some(rendered.len()))?;
-    for (key, flag) in &rendered {
-        map.serialize_entry(key, flag)?;
+    for (key, value) in rendered {
+        map.serialize_entry(&key, value)?;
     }
     map.end()
 }

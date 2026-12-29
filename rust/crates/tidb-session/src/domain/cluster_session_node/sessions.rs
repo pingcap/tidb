@@ -1155,14 +1155,7 @@ impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext 
     }
 
     fn location(&self) -> String {
-        self.with_session(|session| {
-            session
-                .session
-                .vars()
-                .get_system("time_zone")
-                .map_err(|error| stats_session_error(format!("{error:?}")))
-        })
-        .unwrap_or_else(|_| "SYSTEM".to_owned())
+        super::ttl_sessions::read_system(&self.state, "time_zone").unwrap_or_else(|_| "SYSTEM".to_owned())
     }
 
     fn set_statement_time_zone(&self, _value: &str) {

@@ -70,7 +70,6 @@ sha2.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 hex = "0.4"
-tidb-sem = { path = "../tidb-sem" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 getrandom.workspace = true
 tidb-failpoint = { path = "../tidb-failpoint" }

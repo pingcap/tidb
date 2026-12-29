@@ -573,6 +573,8 @@ impl RpcClient {
 
     /// Go `RPCClient.SendRequest`, its request switch: the store's response
     /// to `req`, before the response hook sees it.
+    /// Go serves it on the client's own goroutine; the server is synchronous, so
+    /// a tokio worker hands its other tasks over meanwhile (`rpc::blocking`).
     async fn send_request(&self, req: &dyn Request) -> Result<Box<dyn Any>> {
         use tikv_client::proto::errorpb;
         let store_id = self
@@ -584,7 +586,7 @@ impl RpcClient {
         macro_rules! serve {
             ($request:ty, $method:ident) => {
                 if let Some(request) = any.downcast_ref::<$request>() {
-                    let response = serve_blocking(|| self.handler.$method(request));
+                    let response = tidb_kv::rpc::blocking(|| self.handler.$method(request));
                     return Ok(Box::new(response));
                 }
             };
@@ -598,7 +600,7 @@ impl RpcClient {
                     ..kvrpcpb::ScanResponse::default()
                 }));
             }
-            return Ok(Box::new(serve_blocking(|| self.handler.kv_scan(request))));
+            return Ok(Box::new(tidb_kv::rpc::blocking(|| self.handler.kv_scan(request))));
         }
         if let Some(request) = any.downcast_ref::<kvrpcpb::PrewriteRequest>() {
             if let Some(result) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcPrewriteResult").and_then(|val| val.as_string()) {
@@ -627,7 +629,7 @@ impl RpcClient {
             }
             self.handle_delay(request.start_version, request.context.as_ref())
                 .await;
-            let response = serve_blocking(|| self.handler.kv_prewrite(request));
+            let response = tidb_kv::rpc::blocking(|| self.handler.kv_prewrite(request));
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcPrewriteTimeout").is_some_and(|val| val.bool()) {
                 return Err(undetermined_error());
             }
@@ -638,7 +640,7 @@ impl RpcClient {
                 .await;
             // Go `Server.KvPessimisticLock`: a conflicting lock is waited for
             // with the store released, so its holder can finish.
-            let (response, wait) = serve_blocking(|| self.handler.kv_pessimistic_lock_begin(request));
+            let (response, wait) = tidb_kv::rpc::blocking(|| self.handler.kv_pessimistic_lock_begin(request));
             let Some(wait) = wait else {
                 return Ok(Box::new(response));
             };
@@ -680,7 +682,7 @@ impl RpcClient {
                     _ => {}
                 }
             }
-            let response = serve_blocking(|| self.handler.kv_commit(request));
+            let response = tidb_kv::rpc::blocking(|| self.handler.kv_commit(request));
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcCommitTimeout").is_some_and(|val| val.bool()) {
                 return Err(undetermined_error());
             }
@@ -701,7 +703,7 @@ impl RpcClient {
                     ..kvrpcpb::BatchGetResponse::default()
                 }));
             }
-            return Ok(Box::new(serve_blocking(|| self.handler.kv_batch_get(request))));
+            return Ok(Box::new(tidb_kv::rpc::blocking(|| self.handler.kv_batch_get(request))));
         }
         serve!(kvrpcpb::BatchRollbackRequest, kv_batch_rollback);
         serve!(kvrpcpb::ScanLockRequest, kv_scan_lock);
@@ -724,7 +726,7 @@ impl RpcClient {
         }
         if let Some(request) = any.downcast_ref::<kvrpcpb::FlushRequest>() {
             self.handle_delay(request.start_ts, request.context.as_ref()).await;
-            return Ok(Box::new(serve_blocking(|| self.handler.kv_flush(request))));
+            return Ok(Box::new(tidb_kv::rpc::blocking(|| self.handler.kv_flush(request))));
         }
         serve!(kvrpcpb::BufferBatchGetRequest, kv_buffer_batch_get);
         if let Some(request) = any.downcast_ref::<BatchCoprocessorStreamRequest>() {
@@ -800,26 +802,6 @@ fn undetermined_error() -> Error {
     Error::UndeterminedError(Box::new(Error::StringError(
         "Execution result undetermined".to_owned(),
     )))
-}
-
-/// Go `RPCClient.SendRequest` calls the unistore server on the client's own
-/// goroutine, which parks while the server waits on latches or its writer
-/// and lets the other goroutines run. The server is synchronous here, so on
-/// the multi-thread runtime it runs in `block_in_place`: the worker's queued
-/// tasks move to another thread while it blocks. A current-thread runtime
-/// has no other thread to hand them to, and runs it inline.
-fn serve_blocking<T>(serve: impl FnOnce() -> T) -> T {
-    // A goroutine's worker is a current-thread runtime whatever runtime the
-    // goroutine has entered: it serves inline, as Go's goroutine does.
-    if tidb_goruntime::proc::is_goroutine() {
-        return serve();
-    }
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(serve)
-        }
-        _ => serve(),
-    }
 }
 
 /// A blocking wait the server runs while the caller's goroutine parks (Go's

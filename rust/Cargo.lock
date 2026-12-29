@@ -13893,8 +13893,6 @@ dependencies = [
 name = "tidb-sem"
 version = "0.0.0"
 dependencies = [
- "fs4",
- "rustix",
  "tidb-cgroup",
  "tidb-config-kerneltype",
  "tidb-dev-unify",
@@ -13919,7 +13917,6 @@ dependencies = [
  "tidb-tracing",
  "tidb-vardef",
  "tidb-variable",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

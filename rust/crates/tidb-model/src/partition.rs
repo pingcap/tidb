@@ -288,7 +288,7 @@ where
 {
     match value {
         None => serializer.serialize_none(),
-        Some(value) => crate::serde_helpers::go_int_key_map(&value.read(), serializer),
+        Some(value) => crate::serde_helpers::go_int_key_map(&*value.read(), serializer),
     }
 }
 

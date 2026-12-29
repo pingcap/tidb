@@ -172,14 +172,10 @@ impl<'sql> Parser<'sql> {
 
     /// Go `"SHOW" CharsetKw ShowLikeOrWhereOpt`.
     fn parse_show_charset(&mut self) -> PResult<Option<AdminStmt>> {
-        if self.is_kw(kw::CHARSET) {
-            self.advance();
-        } else if self.is_kw(kw::CHARACTER) || self.is_kw(kw::CHAR) {
-            self.advance();
-            self.expect_kw(kw::SET)?;
-        } else {
+        if ![kw::CHARSET, kw::CHARACTER, kw::CHAR].into_iter().any(|word| self.is_kw(word)) {
             return Ok(None);
         }
+        self.parse_charset_kw()?;
         self.show_with_like_or_where(ShowStmtType::Charset).map(Some)
     }
 

@@ -7967,29 +7967,19 @@ impl StmtContext {
     /// the source time-to-YEAR concatenation rule.
     #[must_use]
     pub fn reorg_type_flags_with_sql_mode(&self) -> tidb_datatype::ConversionFlags {
-        tidb_datatype::STRICT_FLAGS
-            .with_truncate_as_warning(!self.strict)
-            .with_ignore_invalid_date_err(self.date_modes().allow_invalid_dates)
-            .with_ignore_zero_in_date_err(!self.strict || self.date_modes().allow_invalid_dates)
-            .with_cast_time_to_year_through_concat(true)
+        tidb_util::misc::reorg_type_flags_with_sql_mode(self.date_modes(), self.strict)
     }
 
     /// Go `ResetContextOfStmt`'s `SELECT` flags for reading a stored default.
     #[must_use]
     pub fn query_default_conversion_flags(&self) -> tidb_datatype::ConversionFlags {
-        tidb_datatype::DEFAULT_STATEMENT_FLAGS
-            .with_truncate_as_warning(true)
-            .with_ignore_zero_in_date_err(true)
-            .with_ignore_invalid_date_err(self.date_modes().allow_invalid_dates)
+        tidb_util::misc::query_type_flags(self.date_modes())
     }
 
     /// Go `ResetContextOfStmt`'s `SHOW` flags for reading a stored default.
     #[must_use]
     pub fn show_default_conversion_flags(&self) -> tidb_datatype::ConversionFlags {
-        tidb_datatype::DEFAULT_STATEMENT_FLAGS
-            .with_ignore_truncate_err(true)
-            .with_ignore_zero_in_date_err(true)
-            .with_ignore_invalid_date_err(self.date_modes().allow_invalid_dates)
+        tidb_util::misc::show_type_flags(self.date_modes())
     }
 
     /// Records a warning the driver rendered itself.

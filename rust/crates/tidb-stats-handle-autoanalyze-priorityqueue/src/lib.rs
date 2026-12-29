@@ -19,7 +19,7 @@
 use tidb_jemalloc as _;
 
 use chrono::{DateTime, FixedOffset, Timelike, Utc};
-use serde::{ser::SerializeMap, Serialize, Serializer};
+use serde::{Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use tidb_goruntime::chan::{Receiver, RecvTimeoutError, Sender};
@@ -102,26 +102,14 @@ pub struct AnalysisJobJson {
     pub has_newly_added_index: bool,
 }
 
-fn serialize_partition_index_ids<S>(
+fn serialize_partition_index_ids<S: Serializer>(
     values: &Option<HashMap<i64, Vec<i64>>>,
     serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    let Some(values) = values else {
-        return serializer.serialize_none();
-    };
-    let mut entries = values
-        .iter()
-        .map(|(key, value)| (key.to_string(), value))
-        .collect::<Vec<_>>();
-    entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    let mut map = serializer.serialize_map(Some(entries.len()))?;
-    for (key, value) in entries {
-        map.serialize_entry(&key, value)?;
+) -> Result<S::Ok, S::Error> {
+    match values {
+        None => serializer.serialize_none(),
+        Some(values) => tidb_model::serde_helpers::go_int_key_map(values, serializer),
     }
-    map.end()
 }
 
 fn serialize_go_json_f64<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Error>
