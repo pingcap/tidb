@@ -265,6 +265,12 @@ type RemoteKiller interface {
 	KillRemote(connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error
 }
 
+// LocalSQLKiller applies SQL KILL authorization to the current local session.
+// The authorization callback has the same contract as RemoteKiller.
+type LocalSQLKiller interface {
+	KillLocalSQL(connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error
+}
+
 // KillWithNormalCloseMsg kills a connection and records a normal-close reason when the session manager supports it.
 func KillWithNormalCloseMsg(sm Manager, connectionID uint64, query bool, maxExecutionTime bool, runaway bool, normalCloseMsg string) {
 	if normalCloseMsg != "" {

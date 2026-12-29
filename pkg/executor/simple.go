@@ -3056,24 +3056,17 @@ func (e *SimpleExec) executeSetPwd(ctx context.Context, s *ast.SetPwdStmt) error
 func (e *SimpleExec) executeKillStmt(ctx context.Context, s *ast.KillStmt) error {
 	if x, ok := s.Expr.(*ast.FuncCallExpr); ok {
 		if x.FnName.L == ast.ConnectionID {
-			sm := e.Ctx().GetSessionManager()
-			killBySQLStmt(sm, e.Ctx().GetSessionVars().ConnectionID, s.Query)
-			return nil
+			return killLocalConn(ctx, e.Ctx(), e.Ctx().GetSessionVars().ConnectionID, s.Query)
 		}
 		return errors.New("Invalid operation. Please use 'KILL TIDB [CONNECTION | QUERY] [connectionID | CONNECTION_ID()]' instead")
 	}
 	if !config.GetGlobalConfig().EnableGlobalKill {
 		conf := config.GetGlobalConfig()
 		if s.TiDBExtension || conf.CompatibleKillQuery {
-			sm := e.Ctx().GetSessionManager()
-			if sm == nil {
-				return nil
-			}
-			killBySQLStmt(sm, s.ConnectionID, s.Query)
-		} else {
-			err := errors.NewNoStackError("Invalid operation. Please use 'KILL TIDB [CONNECTION | QUERY] [connectionID | CONNECTION_ID()]' instead")
-			e.Ctx().GetSessionVars().StmtCtx.AppendWarning(err)
+			return killLocalConn(ctx, e.Ctx(), s.ConnectionID, s.Query)
 		}
+		err := errors.NewNoStackError("Invalid operation. Please use 'KILL TIDB [CONNECTION | QUERY] [connectionID | CONNECTION_ID()]' instead")
+		e.Ctx().GetSessionVars().StmtCtx.AppendWarning(err)
 		return nil
 	}
 
@@ -3097,24 +3090,35 @@ func (e *SimpleExec) executeKillStmt(ctx context.Context, s *ast.KillStmt) error
 		return nil
 	}
 
-	if gcid.ServerID != sm.ServerID() {
-		if err := killRemoteConn(ctx, e.Ctx(), &gcid, s.Query); err != nil {
-			err1 := errors.NewNoStackError("KILL remote connection failed: " + err.Error())
-			e.Ctx().GetSessionVars().StmtCtx.AppendWarning(err1)
-		}
-	} else {
-		killBySQLStmt(sm, s.ConnectionID, s.Query)
+	if gcid.ServerID == sm.ServerID() {
+		return killLocalConn(ctx, e.Ctx(), s.ConnectionID, s.Query)
 	}
-
+	if err := killRemoteConn(ctx, e.Ctx(), &gcid, s.Query); err != nil {
+		err1 := errors.NewNoStackError("KILL remote connection failed: " + err.Error())
+		e.Ctx().GetSessionVars().StmtCtx.AppendWarning(err1)
+	}
 	return nil
 }
 
-func killBySQLStmt(sm sessmgr.Manager, connectionID uint64, query bool) {
+func killLocalConn(ctx context.Context, sctx sessionctx.Context, connectionID uint64, query bool) error {
+	sm := sctx.GetSessionManager()
+	if sm == nil {
+		return nil
+	}
+	if killer, ok := sm.(sessmgr.LocalSQLKiller); ok {
+		authorization := currentKillAuthorization(sctx, connectionID, query)
+		return killer.KillLocalSQL(connectionID, query, func(target *auth.UserIdentity) error {
+			return authorization.authorizeTarget(ctx, sctx, target)
+		})
+	}
+
+	// Session managers without execution-time authorization use the planner's check.
 	normalCloseMsg := ""
 	if !query {
 		normalCloseMsg = sessmgr.NormalCloseMsgKillStmt
 	}
 	sessmgr.KillWithNormalCloseMsg(sm, connectionID, query, false, false, normalCloseMsg)
+	return nil
 }
 
 func executeRemoteKill(ctx context.Context, sctx sessionctx.Context, authorization remoteKillAuthorization) error {
@@ -3123,20 +3127,41 @@ func executeRemoteKill(ctx context.Context, sctx sessionctx.Context, authorizati
 		return errors.New("remote KILL is unavailable")
 	}
 	return killer.KillRemote(authorization.ConnID, authorization.Query, func(target *auth.UserIdentity) error {
-		if target != nil && target.AuthUsername == authorization.IssuerAuthUsername && target.AuthHostname == authorization.IssuerAuthHostname {
-			return nil
-		}
-		if !authorization.ConnectionAdmin {
-			return plannererrors.ErrSpecificAccessDenied.FastGenByArgs("SUPER or CONNECTION_ADMIN")
-		}
-		if target != nil && sem.IsEnabled() && !authorization.RestrictedConnectionAdmin {
-			checker := privilege.GetPrivilegeManager(sctx)
-			if checker == nil || checker.RequestDynamicVerificationWithUser(ctx, "RESTRICTED_USER_ADMIN", false, target) {
-				return plannererrors.ErrSpecificAccessDenied.FastGenByArgs("RESTRICTED_CONNECTION_ADMIN")
-			}
-		}
-		return nil
+		return authorization.authorizeTarget(ctx, sctx, target)
 	})
+}
+
+func (authorization remoteKillAuthorization) authorizeTarget(ctx context.Context, sctx sessionctx.Context, target *auth.UserIdentity) error {
+	if target != nil && target.AuthUsername == authorization.IssuerAuthUsername && target.AuthHostname == authorization.IssuerAuthHostname {
+		return nil
+	}
+	if !authorization.ConnectionAdmin {
+		return plannererrors.ErrSpecificAccessDenied.FastGenByArgs("SUPER or CONNECTION_ADMIN")
+	}
+	if target != nil && sem.IsEnabled() && !authorization.RestrictedConnectionAdmin {
+		checker := privilege.GetPrivilegeManager(sctx)
+		if checker == nil || checker.RequestDynamicVerificationWithUser(ctx, "RESTRICTED_USER_ADMIN", false, target) {
+			return plannererrors.ErrSpecificAccessDenied.FastGenByArgs("RESTRICTED_CONNECTION_ADMIN")
+		}
+	}
+	return nil
+}
+
+func currentKillAuthorization(sctx sessionctx.Context, connectionID uint64, query bool) remoteKillAuthorization {
+	vars := sctx.GetSessionVars()
+	authorization := remoteKillAuthorization{ConnID: connectionID, Query: query}
+	if vars.User != nil {
+		authorization.IssuerAuthUsername = vars.User.AuthUsername
+		authorization.IssuerAuthHostname = vars.User.AuthHostname
+	}
+	if checker := privilege.GetPrivilegeManager(sctx); checker != nil {
+		roles := vars.ActiveRoles
+		authorization.ConnectionAdmin = checker.RequestDynamicVerification(roles, "CONNECTION_ADMIN", false)
+		// SUPER may satisfy restricted privileges when the issuer has SEM disabled.
+		authorization.RestrictedConnectionAdmin = checker.HasExplicitlyGrantedDynamicPrivilege(roles, "RESTRICTED_CONNECTION_ADMIN", false) &&
+			checker.RequestDynamicVerification(roles, "RESTRICTED_CONNECTION_ADMIN", false)
+	}
+	return authorization
 }
 
 func killRemoteConn(ctx context.Context, sctx sessionctx.Context, gcid *globalconn.GCID, query bool) error {
@@ -3151,16 +3176,7 @@ func killRemoteConn(ctx context.Context, sctx sessionctx.Context, gcid *globalco
 	}
 	ctx, cancel := context.WithTimeout(ctx, remoteKillTTL*time.Second)
 	defer cancel()
-	roles := vars.ActiveRoles
-	token, err := publishRemoteKill(ctx, sctx, gcid.ServerID, remoteKillAuthorization{
-		ConnID: gcid.ToConnID(), Query: query,
-		IssuerAuthUsername: vars.User.AuthUsername,
-		IssuerAuthHostname: vars.User.AuthHostname,
-		ConnectionAdmin:    checker.RequestDynamicVerification(roles, "CONNECTION_ADMIN", false),
-		// SUPER may satisfy restricted privileges when the issuer has SEM disabled.
-		RestrictedConnectionAdmin: checker.HasExplicitlyGrantedDynamicPrivilege(roles, "RESTRICTED_CONNECTION_ADMIN", false) &&
-			checker.RequestDynamicVerification(roles, "RESTRICTED_CONNECTION_ADMIN", false),
-	})
+	token, err := publishRemoteKill(ctx, sctx, gcid.ServerID, currentKillAuthorization(sctx, gcid.ToConnID(), query))
 	if err != nil {
 		return err
 	}

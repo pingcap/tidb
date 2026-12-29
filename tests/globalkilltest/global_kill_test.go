@@ -29,7 +29,7 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/coprocessor"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
@@ -517,14 +517,16 @@ func sleepRoutine(ctx context.Context, sleepTime int, conn *sql.Conn, connID uin
 
 func testKillQuery(t *testing.T, targetDB, issuerDB *sql.DB) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), timeoutConnectDB)
-	defer cancel()
-	target, err := targetDB.Conn(ctx)
+	connectCtx, cancelConnect := context.WithTimeout(context.Background(), timeoutConnectDB)
+	defer cancelConnect()
+	target, err := targetDB.Conn(connectCtx)
 	require.NoError(t, err)
 	defer target.Close()
-	issuer, err := issuerDB.Conn(ctx)
+	issuer, err := issuerDB.Conn(connectCtx)
 	require.NoError(t, err)
 	defer issuer.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), timeoutConnectDB)
+	defer cancel()
 	checkKillQuery(ctx, t, targetDB, target, issuer, "")
 }
 
@@ -561,8 +563,16 @@ func checkKillQuery(ctx context.Context, t *testing.T, observer *sql.DB, target,
 		requireKillWarning(ctx, t, issuer, wantWarning)
 		wantInterrupted = 0
 	}
-	require.NoError(t, <-done)
-	require.Equal(t, wantInterrupted, interrupted)
+	err = <-done
+	if wantWarning == "" && err != nil {
+		// The process list can show the query before SLEEP is evaluated.
+		var mysqlErr *mysql.MySQLError
+		require.ErrorAs(t, err, &mysqlErr)
+		require.EqualValues(t, 1317, mysqlErr.Number, "ER_QUERY_INTERRUPTED")
+	} else {
+		require.NoError(t, err)
+		require.Equal(t, wantInterrupted, interrupted)
+	}
 	var after uint64
 	require.NoError(t, target.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&after))
 	require.Equal(t, id, after)
@@ -705,12 +715,12 @@ func TestMultipleTiDBRollingUpgrade(t *testing.T) {
 			{name: "old to new", issuerPort: oldPort, targetPort: newPort, warning: "legacy KILL is unsupported across versions. Run KILL on the target TiDB instance"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), timeoutConnectDB)
-				defer cancel()
 				issuer := s.mustConnectTiDB(t, tc.issuerPort)
 				defer issuer.Close()
 				target := s.mustConnectTiDB(t, tc.targetPort)
 				defer target.Close()
+				ctx, cancel := context.WithTimeout(context.Background(), timeoutConnectDB)
+				defer cancel()
 				t.Run("QUERY", func(t *testing.T) {
 					checkKillQuery(ctx, t, target.db, target.conn, issuer.conn, tc.warning)
 				})
@@ -796,8 +806,8 @@ func doTestMultipleTiDB(t *testing.T, enable32Bits bool) {
 		require.NoError(t, db2.PingContext(ctx))
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeoutConnectDB)
-	defer cancel()
+	setupCtx, cancelSetup := context.WithTimeout(context.Background(), timeoutConnectDB)
+	defer cancelSetup()
 	for _, stmt := range []string{
 		"CREATE USER global_kill_owner",
 		"CREATE USER global_kill_operator",
@@ -805,11 +815,11 @@ func doTestMultipleTiDB(t *testing.T, enable32Bits bool) {
 		"GRANT CONNECTION_ADMIN ON *.* TO global_kill_role",
 		"GRANT global_kill_role TO global_kill_operator",
 	} {
-		_, err := db1a.ExecContext(ctx, stmt)
+		_, err := db1a.ExecContext(setupCtx, stmt)
 		require.NoError(t, err)
 	}
 
-	connect := func(t *testing.T, name string, port int) *sql.Conn {
+	connect := func(ctx context.Context, t *testing.T, name string, port int) *sql.Conn {
 		t.Helper()
 		db, err := sql.Open("mysql", fmt.Sprintf("%s@tcp(127.0.0.1:%d)/", name, port))
 		require.NoError(t, err)
@@ -828,8 +838,10 @@ func doTestMultipleTiDB(t *testing.T, enable32Bits bool) {
 		{name: "active role", issuer: "global_kill_operator", activateRole: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			issuer := connect(t, tc.issuer, port1)
-			target := connect(t, "global_kill_owner", port2)
+			ctx, cancel := context.WithTimeout(context.Background(), timeoutConnectDB)
+			defer cancel()
+			issuer := connect(ctx, t, tc.issuer, port1)
+			target := connect(ctx, t, "global_kill_owner", port2)
 			var connectionID uint64
 			require.NoError(t, target.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&connectionID))
 			if tc.activateRole {
@@ -848,6 +860,48 @@ func doTestMultipleTiDB(t *testing.T, enable32Bits bool) {
 			require.NoError(t, ctx.Err())
 		})
 	}
+
+	t.Run("same username different host", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), timeoutConnectDB)
+		defer cancel()
+		const user = "global_kill_host_owner"
+		_, err := db1a.ExecContext(ctx, "CREATE USER '"+user+"'@'%'")
+		require.NoError(t, err)
+		issuer := connect(ctx, t, user, port1)
+		var account string
+		require.NoError(t, issuer.QueryRowContext(ctx, "SELECT CURRENT_USER()").Scan(&account))
+		require.Equal(t, user+"@%", account)
+
+		// The open issuer keeps its matched account. New connections match the exact host.
+		_, err = db1a.ExecContext(ctx, "CREATE USER '"+user+"'@'127.0.0.1'")
+		require.NoError(t, err)
+		_, err = db2.ExecContext(ctx, "FLUSH PRIVILEGES")
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			name string
+			port int
+		}{
+			{name: "local", port: port1},
+			{name: "remote", port: port2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), timeoutConnectDB)
+				defer cancel()
+				target := connect(ctx, t, user, tc.port)
+				var account string
+				var id uint64
+				require.NoError(t, target.QueryRowContext(ctx, "SELECT CURRENT_USER(), CONNECTION_ID()").Scan(&account, &id))
+				require.Equal(t, user+"@127.0.0.1", account)
+				if tc.port == port1 {
+					_, err := issuer.ExecContext(ctx, fmt.Sprintf("KILL CONNECTION %d", id))
+					require.ErrorContains(t, err, "CONNECTION_ADMIN")
+					require.NoError(t, target.PingContext(ctx))
+				} else {
+					checkRejectedKillConnection(ctx, t, target, issuer, id, "CONNECTION_ADMIN")
+				}
+			})
+		}
+	})
 }
 
 func TestLostConnection(t *testing.T) {

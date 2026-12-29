@@ -1197,8 +1197,17 @@ func (s *Server) KillWithNormalCloseMsg(connectionID uint64, query bool, maxExec
 
 // KillRemote authorizes the target session and interrupts it if it is still current.
 func (s *Server) KillRemote(connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error {
+	return s.killAuthorizedSession(connectionID, query, sessmgr.NormalCloseMsgKillStmtFromRemote, authorize)
+}
+
+// KillLocalSQL authorizes and interrupts the target of a local SQL KILL.
+func (s *Server) KillLocalSQL(connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error {
+	return s.killAuthorizedSession(connectionID, query, sessmgr.NormalCloseMsgKillStmt, authorize)
+}
+
+func (s *Server) killAuthorizedSession(connectionID uint64, query bool, normalCloseMsg string, authorize func(*auth.UserIdentity) error) error {
 	if authorize == nil {
-		return errors.New("remote KILL requires authorization")
+		return errors.New("KILL requires authorization")
 	}
 	s.rwlock.RLock()
 	conn := s.clients[connectionID]
@@ -1223,14 +1232,14 @@ func (s *Server) KillRemote(connectionID uint64, query bool, authorize func(*aut
 	}
 	conn.ctx.RUnlock()
 	if identity.AuthUsername == "" && identity.AuthHostname == "" {
-		return errors.New("remote KILL target has no authenticated session")
+		return errors.New("KILL target has no authenticated session")
 	}
 
 	// Checking the target's privileges can load account data from the store.
 	if err := authorize(&identity); err != nil {
 		return err
 	}
-	killer, err := s.interruptRemoteSession(connectionID, conn, target, query)
+	killer, err := s.interruptAuthorizedSession(connectionID, conn, target, query, normalCloseMsg)
 	if err != nil {
 		return err
 	}
@@ -1238,16 +1247,16 @@ func (s *Server) KillRemote(connectionID uint64, query bool, authorize func(*aut
 	return nil
 }
 
-func (s *Server) interruptRemoteSession(connectionID uint64, conn *clientConn, target *TiDBContext, query bool) (*sqlkiller.SQLKiller, error) {
+func (s *Server) interruptAuthorizedSession(connectionID uint64, conn *clientConn, target *TiDBContext, query bool, normalCloseMsg string) (*sqlkiller.SQLKiller, error) {
 	s.rwlock.RLock()
 	defer s.rwlock.RUnlock()
 	conn.ctx.RLock()
 	defer conn.ctx.RUnlock()
 	if s.clients[connectionID] != conn || conn.ctx.TiDBContext != target {
-		return nil, errors.New("remote KILL target session changed")
+		return nil, errors.New("KILL target session changed")
 	}
 	metrics.ServerEventCounter.WithLabelValues(metrics.EventKill).Inc()
-	return s.signalKill(conn, query, false, false, sessmgr.NormalCloseMsgKillStmtFromRemote), nil
+	return s.signalKill(conn, query, false, false, normalCloseMsg), nil
 }
 
 func (s *Server) kill(connectionID uint64, query bool, maxExecutionTime bool, runaway bool, normalCloseMsg string) {
