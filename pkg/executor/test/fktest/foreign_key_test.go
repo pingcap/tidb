@@ -26,6 +26,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/executor"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -2958,4 +2959,110 @@ func TestForeignKeyChildNameUsedByTemporaryTable(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestForeignKeyCascadeWithSchemaChangeInTxn(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	for _, withTempTable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("temporary_table=%v", withTempTable), func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("drop table if exists grandchild, child, parent, other")
+			tk.MustExec("create table other (id int primary key)")
+			tk.MustExec("create table parent (id int primary key)")
+			tk.MustExec("create table child (id int primary key, pid int, foreign key (pid) references parent(id) on delete cascade)")
+			tk.MustExec("create table grandchild (id int primary key, pid int, v int, foreign key (pid) references child(id) on delete cascade)")
+			tk.MustExec("insert into parent values (1), (2), (3)")
+			tk.MustExec("insert into child values (1, 1), (2, 2), (3, 3)")
+			tk.MustExec("insert into grandchild values (1, 1, 1), (2, 2, 2), (3, 3, 3)")
+			if withTempTable {
+				tk.MustExec("create temporary table child (a int)")
+				tk.MustExec("create temporary table grandchild (a int)")
+			}
+
+			// The index is added after the transaction starts. All the cascades in the transaction must maintain it.
+			tk.MustExec("begin pessimistic")
+			tk.MustExec("insert into other values (1)")
+			tk2 := testkit.NewTestKit(t, store)
+			tk2.MustExec("use test")
+			tk2.MustExec("alter table grandchild add index idx_v(v)")
+			tk.MustExec("delete from parent where id = 1")
+			tk.MustExec("delete from parent where id = 2")
+			tk.MustExec("commit")
+
+			tk2.MustExec("admin check table child")
+			tk2.MustExec("admin check table grandchild")
+			tk2.MustQuery("select v from grandchild use index(idx_v)").Check(testkit.Rows("3"))
+		})
+	}
+}
+
+func TestForeignKeyFailToLoadTable(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_schema_cache_size = 512 * 1024 * 1024")
+	tk.MustExec("use test")
+	tk.MustExec("create table parent (id int primary key)")
+	tk.MustExec("create table child (id int primary key, pid int, foreign key (pid) references parent(id) on delete cascade)")
+	tk.MustExec("insert into parent values (1)")
+	tk.MustExec("insert into child values (1, 1)")
+
+	for _, withTempTable := range []bool{false, true} {
+		for _, ca := range []struct {
+			evicted string
+			loaded  string
+			sql     string
+		}{
+			{evicted: "parent", loaded: "child", sql: "insert into child values (2, 2)"},
+			{evicted: "parent", loaded: "child", sql: "update child set pid = 2 where id = 1"},
+			{evicted: "child", loaded: "parent", sql: "delete from parent where id = 1"},
+		} {
+			comment := fmt.Sprintf("%s, temporary table: %v", ca.sql, withTempTable)
+			if withTempTable {
+				tk.MustExec(fmt.Sprintf("create temporary table %s (a int)", ca.evicted))
+			}
+			tk.MustQuery("select count(*) from " + ca.loaded).Check(testkit.Rows("1"))
+			ok, v2 := infoschema.IsV2(dom.InfoSchema())
+			require.True(t, ok)
+			v2.EvictTable(ast.NewCIStr("test"), ast.NewCIStr(ca.evicted))
+			// The foreign key must not be ignored if the other table can't be loaded.
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/infoschema/mockLoadTableInfoError", `return(true)`)
+			err := tk.ExecToErr(ca.sql)
+			testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/infoschema/mockLoadTableInfoError")
+			require.ErrorContains(t, err, "mockLoadTableInfoError", comment)
+			if withTempTable {
+				tk.MustExec("drop temporary table " + ca.evicted)
+			}
+			tk.MustQuery("select * from parent").Check(testkit.Rows("1"))
+			tk.MustQuery("select * from child").Check(testkit.Rows("1 1"))
+		}
+	}
+}
+
+func TestForeignKeyCascadeWithReplacedMaskedTableInTxn(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	root := testkit.NewTestKit(t, store)
+	require.NoError(t, root.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
+	root.MustExec("use test")
+	root.MustExec("create table parent (id int primary key)")
+	root.MustExec("create table child (id int primary key, pid int, foreign key (pid) references parent(id) on delete cascade)")
+	root.MustExec("create table grandchild (id int primary key, pid int, c varchar(20), foreign key (pid) references child(id) on delete cascade)")
+	root.MustExec("create masking policy p on grandchild(c) as case when current_user()='root@%' then c else mask_full(c) end enable")
+	root.MustExec("insert into parent values (1), (2)")
+	root.MustExec("insert into child values (1, 1), (2, 2)")
+	root.MustExec("create user u_fk_mask")
+	root.MustExec("grant select, delete on test.* to u_fk_mask")
+
+	// The nested cascade is the first access to the table that is replaced after the transaction starts.
+	// The later statements in the transaction must still find its masking policy.
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "u_fk_mask", Hostname: "%"}, nil, nil, nil))
+	tk.MustExec("use test")
+	tk.MustExec("set transaction_isolation='READ-COMMITTED'")
+	tk.MustExec("begin pessimistic")
+	root.MustExec("truncate table grandchild")
+	root.MustExec("insert into grandchild values (1, 1, 'abc'), (2, 2, 'abc')")
+	tk.MustExec("delete from parent where id = 1")
+	tk.MustQuery("select * from grandchild").Check(testkit.Rows("2 2 XXX"))
+	tk.MustExec("rollback")
 }

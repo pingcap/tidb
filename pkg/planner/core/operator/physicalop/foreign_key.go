@@ -449,7 +449,10 @@ func buildOnDeleteOrUpdateFKTrigger(
 ) (*FKCheck, *FKCascade, error) {
 	childTable, err := fkTableByName(is, referredFK.ChildSchema, referredFK.ChildTable)
 	if err != nil {
-		return nil, nil, nil
+		if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
 	}
 	fk := model.FindFKInfoByName(childTable.Meta().ForeignKeys, referredFK.ChildFKName.L)
 	candidateFK := fk
@@ -477,8 +480,10 @@ func buildOnDeleteOrUpdateFKTrigger(
 	}
 	refreshedReferredFK := *referredFK
 	refreshedReferredFK.Cols = fk.RefCols
-	if db, ok := schemaByTableOrLatest(ctx, is, childTable.Meta()); ok && db != nil {
-		refreshedReferredFK.ChildSchema = db.Name
+	// The local temporary tables keep the database info from when they were created, so ignore it.
+	childDB, childDBExists := schemaByTableOrLatest(ctx, temptable.DetachLocalTemporaryTableInfoSchema(is), childTable.Meta())
+	if childDBExists {
+		refreshedReferredFK.ChildSchema = childDB.Name
 	}
 	refreshedReferredFK.ChildTable = childTable.Meta().Name
 	refreshedReferredFK.ChildFKName = fk.Name
@@ -500,9 +505,8 @@ func buildOnDeleteOrUpdateFKTrigger(
 		if err != nil {
 			return nil, nil, err
 		}
-		db, ok := schemaByTableOrLatest(ctx, is, childTable.Meta())
-		if ok && db.ReadOnly && !privilege.CanWriteReadOnlySchema(ctx, db.Name.L) {
-			return nil, nil, errors.Trace(infoschema.ErrSchemaInReadOnlyMode.GenWithStackByArgs(db.Name.O))
+		if childDBExists && childDB.ReadOnly && !privilege.CanWriteReadOnlySchema(ctx, childDB.Name.L) {
+			return nil, nil, errors.Trace(infoschema.ErrSchemaInReadOnlyMode.GenWithStackByArgs(childDB.Name.O))
 		}
 		return nil, fkCascade, nil
 	default:
@@ -524,7 +528,10 @@ func isMapContainAnyCols(colsMap map[string]struct{}, cols ...ast.CIStr) bool {
 func buildFKCheckOnModifyChildTable(ctx base.PlanContext, is infoschema.InfoSchema, fk *model.FKInfo, failedErr error) (*FKCheck, error) {
 	referTable, err := fkTableByName(is, fk.RefSchema, fk.RefTable)
 	if err != nil {
-		return nil, nil
+		if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	referTable, _, err = pinAndCheckFKTable(context.Background(), ctx, fk.RefSchema, referTable, is)
 	if err != nil {
