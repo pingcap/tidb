@@ -624,8 +624,18 @@ func (p *PhysicalMergeJoin) GetPlanCostVer2(taskType property.TaskType, option *
 	filterCost := costusage.SumCostVer2(filterCostVer2(option, leftRows, p.LeftConditions, cpuFactor),
 		filterCostVer2(option, rightRows, p.RightConditions, cpuFactor),
 		filterCostVer2(option, leftRows+rightRows, p.OtherConditions, cpuFactor)) // OtherConditions are applied to both sides
-	groupCost := costusage.SumCostVer2(groupCostVer2(option, leftRows, expression.Column2Exprs(p.LeftJoinKeys), cpuFactor),
-		groupCostVer2(option, rightRows, expression.Column2Exprs(p.RightJoinKeys), cpuFactor))
+	// A merge join compares the join keys of the rows of both inputs on a single thread. The keys are
+	// columns, which groupCostVer2 counts as nearly free, so a row of a merge join was costed about 40
+	// times cheaper than a row probed by a hash join with 5 workers. mergeJoinCompareRatio is measured:
+	// with it a merge join that reads all of a large input costs the same as the index join or hash join
+	// that takes the same time.
+	const mergeJoinCompareRatio = 0.5
+	numKeys := max(1, float64(len(p.LeftJoinKeys)))
+	groupCost := costusage.NewCostVer2(option, cpuFactor,
+		(leftRows+rightRows)*numKeys*mergeJoinCompareRatio*cpuFactor.Value,
+		func() string {
+			return fmt.Sprintf("compare((%v+%v)*keys(%v)*%v*%v)", leftRows, rightRows, numKeys, mergeJoinCompareRatio, cpuFactor)
+		})
 
 	leftChildCost, err := p.Children()[0].GetPlanCostVer2(taskType, option)
 	if err != nil {
@@ -635,6 +645,12 @@ func (p *PhysicalMergeJoin) GetPlanCostVer2(taskType property.TaskType, option *
 	if err != nil {
 		return costusage.ZeroCostVer2, err
 	}
+
+	// In the recursive part of a CTE the side without the working table is read (and sorted) again by
+	// every iteration.
+	leftIters, rightIters := cteRescanIterations(p.Children()[0], p.Children()[1])
+	leftChildCost = cteRescanCost(leftChildCost, leftIters)
+	rightChildCost = cteRescanCost(rightChildCost, rightIters)
 
 	p.PlanCostVer2 = costusage.SumCostVer2(leftChildCost, rightChildCost, filterCost, groupCost)
 	p.PlanCostInit = true
@@ -682,6 +698,16 @@ func (p *PhysicalHashJoin) GetPlanCostVer2(taskType property.TaskType, option *o
 		return costusage.ZeroCostVer2, err
 	}
 
+	// In the recursive part of a CTE the side without the working table is read again by every
+	// iteration, and so is the hash table built from it or the probing done with it.
+	buildIters, probeIters := cteRescanIterations(build, probe)
+	buildChildCost = cteRescanCost(buildChildCost, buildIters)
+	buildHashCost = cteRescanCost(buildHashCost, buildIters)
+	buildFilterCost = cteRescanCost(buildFilterCost, buildIters)
+	probeChildCost = cteRescanCost(probeChildCost, probeIters)
+	probeHashCost = cteRescanCost(probeHashCost, probeIters)
+	probeFilterCost = cteRescanCost(probeFilterCost, probeIters)
+
 	if taskType == property.MppTaskType { // BCast or Shuffle Join, use mppConcurrency
 		p.PlanCostVer2 = costusage.SumCostVer2(buildChildCost, probeChildCost,
 			costusage.DivCostVer2(costusage.SumCostVer2(buildHashCost, buildFilterCost, probeHashCost, probeFilterCost), mppConcurrency))
@@ -714,7 +740,9 @@ func (p *PhysicalIndexJoin) getIndexJoinCostVer2(taskType property.TaskType, opt
 	cpuFactor := getTaskCPUFactorVer2(p, taskType)
 	memFactor := getTaskMemFactorVer2(p, taskType)
 	requestFactor := getTaskRequestFactorVer2(p, taskType)
-	scanFactor := getTaskScanFactorVer2(p, kv.TiKV, taskType)
+	// The seeks are done on the probe side, so the factor is the one of its table: getTaskScanFactorVer2
+	// on the join itself would look at the table of its first child, which may be the build side.
+	scanFactor := getTaskScanFactorVer2(probe, kv.TiKV, taskType)
 
 	buildFilterCost := filterCostVer2(option, buildRows, buildFilters, cpuFactor)
 	buildChildCost, err := build.GetPlanCostVer2(taskType, option)
@@ -949,12 +977,56 @@ func (p *PhysicalCTE) GetPlanCostVer2(taskType property.TaskType, option *optimi
 	return p.PlanCostVer2, nil
 }
 
-func indexJoinSeekingCostVer2(option *optimizetrace.PlanCostOption, buildRows, numRanges float64, scanFactor costusage.CostVer2Factor) costusage.CostVer2 {
-	if buildRows <= 1 || numRanges <= 1 { // ignore seeking cost
-		return costusage.ZeroCostVer2
+// cteRecursiveIterations is the number of iterations assumed for the recursive part of a CTE. The real
+// number is not known when the plan is chosen: it is the depth of the data.
+const cteRecursiveIterations = 10
+
+// cteRescanIterations returns how many times each child of a join is executed for one execution of the
+// costed plan. The recursive part of a CTE runs once per iteration, and its working table (CTETable)
+// holds only the rows of the previous iteration, so the cost of the side that reads it follows the
+// rows of the CTE. The other side does not change between iterations, but a merge join or a hash join
+// reads all of it every time, which an index join driven by the working table does not.
+func cteRescanIterations(left, right base.PhysicalPlan) (leftIters, rightIters float64) {
+	leftHas, rightHas := containsCTETable(left), containsCTETable(right)
+	if leftHas == rightHas {
+		return 1, 1
 	}
+	if leftHas {
+		return 1, cteRecursiveIterations
+	}
+	return cteRecursiveIterations, 1
+}
+
+// cteRescanCost returns the cost of a part of a join that runs iters times. A part that runs once is
+// returned as it is, so that the cost and its formula do not change outside of a recursive CTE.
+func cteRescanCost(cost costusage.CostVer2, iters float64) costusage.CostVer2 {
+	if iters == 1 {
+		return cost
+	}
+	return costusage.MulCostVer2(cost, iters)
+}
+
+// containsCTETable returns true if the plan reads the working table of a recursive CTE.
+func containsCTETable(p base.PhysicalPlan) bool {
+	if _, ok := p.(*PhysicalCTETable); ok {
+		return true
+	}
+	for _, child := range p.Children() {
+		if containsCTETable(child) {
+			return true
+		}
+	}
+	return false
+}
+
+func indexJoinSeekingCostVer2(option *optimizetrace.PlanCostOption, buildRows, numRanges float64, scanFactor costusage.CostVer2Factor) costusage.CostVer2 {
+	// Every lookup of an outer row seeks once per range of the inner side, and at least once: the
+	// inner scan is costed as a scan of the rows that one lookup returns, which is far less than the
+	// seek that finds them. Without this cost a lookup looks about as cheap as scanning a few rows, and
+	// an IndexJoin with many outer rows is chosen over a HashJoin that scans the inner side once.
 	// Large IN lists like `a in (1, 2, 3...)` could generate a large number of ranges and seeking operations, which could be magnified by IndexJoin
 	// and slow down the query performance obviously, we need to consider this part of cost. Please see a case in issue #62499.
+	numRanges = max(numRanges, 1)
 	// To simplify the calculation of seeking cost, we treat a seeking operation as a scan of 10 rows with 8 row-width.
 	// 10 is based on a simple experiment, please see https://github.com/pingcap/tidb/issues/62499#issuecomment-3301796153.
 	return costusage.NewCostVer2(option, scanFactor,

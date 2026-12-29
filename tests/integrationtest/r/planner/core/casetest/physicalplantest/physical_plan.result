@@ -727,10 +727,10 @@ CTE_4	1.64	root		Recursive CTE
 │ └─TableDual	1.00	root		rows:1
 └─Projection(Recursive Part)	0.64	root		cast(plus(Column#15, 1), bigint BINARY)->Column#18
   └─HashJoin	0.64	root		CARTESIAN inner join, other cond:lt(Column#15, Column#16)
-    ├─Selection(Build)	0.80	root		not(isnull(Column#16))
-    │ └─CTEFullScan	1.00	root	CTE:maxa	data:CTE_1
-    └─Selection(Probe)	0.80	root		not(isnull(Column#15))
-      └─CTETable	1.00	root		Scan on CTE_4
+    ├─Selection(Build)	0.80	root		not(isnull(Column#15))
+    │ └─CTETable	1.00	root		Scan on CTE_4
+    └─Selection(Probe)	0.80	root		not(isnull(Column#16))
+      └─CTEFullScan	1.00	root	CTE:maxa	data:CTE_1
 CTE_1	1.00	root		Non-Recursive CTE
 └─StreamAgg(Seed Part)	1.00	root		funcs:max(Column#3)->Column#4
   └─Projection	1.00	root		8->Column#3
@@ -842,11 +842,11 @@ CTEFullScan_36	20000.00	root	CTE:cte1	data:CTE_1
 CTE_1	20000.00	root		Recursive CTE
 ├─TableReader_20(Seed Part)	10000.00	root		data:TableFullScan_19
 │ └─TableFullScan_19	10000.00	cop[tikv]	table:test	keep order:false, stats:pseudo
-└─HashJoin_30(Recursive Part)	10000.00	root		inner join, equal:[eq(planner__core__casetest__physicalplantest__physical_plan.test.a, planner__core__casetest__physicalplantest__physical_plan.test.a)]
-  ├─Selection_31(Build)	8000.00	root		not(isnull(planner__core__casetest__physicalplantest__physical_plan.test.a))
-  │ └─CTEFullScan_32	10000.00	root	CTE:cte	data:CTE_0
-  └─Selection_33(Probe)	8000.00	root		not(isnull(planner__core__casetest__physicalplantest__physical_plan.test.a))
-    └─CTETable_34	10000.00	root		Scan on CTE_1
+└─HashJoin_29(Recursive Part)	10000.00	root		inner join, equal:[eq(planner__core__casetest__physicalplantest__physical_plan.test.a, planner__core__casetest__physicalplantest__physical_plan.test.a)]
+  ├─Selection_33(Build)	8000.00	root		not(isnull(planner__core__casetest__physicalplantest__physical_plan.test.a))
+  │ └─CTETable_34	10000.00	root		Scan on CTE_1
+  └─Selection_31(Probe)	8000.00	root		not(isnull(planner__core__casetest__physicalplantest__physical_plan.test.a))
+    └─CTEFullScan_32	10000.00	root	CTE:cte	data:CTE_0
 CTE_0	10000.00	root		Non-Recursive CTE
 └─TableReader_25(Seed Part)	10000.00	root		data:TableFullScan_24
   └─TableFullScan_24	10000.00	cop[tikv]	table:test	keep order:false, stats:pseudo
