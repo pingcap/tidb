@@ -819,16 +819,13 @@ fn timeout_recv() {
 }
 
 fn backup_of_a_silent_store_times_out(rt: &tokio::runtime::Runtime, headers: bool) {
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr = listener.local_addr().unwrap();
     rt.spawn(
         tonic::transport::Server::builder()
             .add_service(backuppb::backup_server::BackupServer::new(SilentBackup { headers }))
-            .serve(addr),
+            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
     );
-    tidb_goruntime::proc::sleep(Duration::from_millis(200));
     let origin = *super::store::TIMEOUT_ONE_RESPONSE.lock().unwrap();
     *super::store::TIMEOUT_ONE_RESPONSE.lock().unwrap() = Duration::from_millis(800);
     let (tx, _rx) = tidb_goruntime::chan::unbounded();

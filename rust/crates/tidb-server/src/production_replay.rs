@@ -349,7 +349,7 @@ impl ReplayBackend for UnistoreConnections {
         let recording_config =
             difftest_result_tests::replay::integrationtest_dir().join("config.toml");
         let recording_config = recording_config.to_string_lossy().into_owned();
-        let status_port = crate::node_status::free_status_port().to_string();
+        let (status_listener, status_port) = crate::node_status::listen_status_for_test();
         let config = crate::parse_node_config([
             "tidb-server",
             "--store",
@@ -357,7 +357,7 @@ impl ReplayBackend for UnistoreConnections {
             "-P",
             "0",
             "--status",
-            status_port.as_str(),
+            &status_port.to_string(),
             "--config",
             recording_config.as_str(),
         ])
@@ -375,7 +375,7 @@ impl ReplayBackend for UnistoreConnections {
             stack.factory.expensive_query_handle(),
             stack.factory.session_manager(),
         );
-        let status = crate::node_status::serve_status_for_test(&config, &stack.factory);
+        let status = crate::node_status::serve_status_for_test(status_listener, &stack.factory);
         // Go `BootstrapSession` ends with `dom.InitDistTaskLoop()`.
         let dist_task_loop = stack.factory.init_dist_task_loop()?;
         let mut pool = UnistoreConnections {

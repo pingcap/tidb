@@ -36,27 +36,27 @@ pub(crate) fn peer_service(factory: &Arc<Domain>) -> crate::peer_rpc::PeerServic
     .with_broadcast_query_runner(factory.broadcast_query_runner())
 }
 
-/// A free local port for a test node's status listener, which its server
-/// info must name before the node is built.
+/// A test node's status listener on a free port, which its server info must
+/// name before the node is built. The listener stays open until
+/// [`serve_status_for_test`] serves on it, so no other process takes the port
+/// while the node is built.
 #[cfg(test)]
-pub(crate) fn free_status_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free local port")
-        .port()
+pub(crate) fn listen_status_for_test() -> (std::net::TcpListener, u16) {
+    let listener = crate::net_listen::listen_tcp("0.0.0.0", 0, false).expect("a free local port");
+    let port = listener.local_addr().expect("the listener's address").port();
+    (listener, port)
 }
 
-/// Go `startStatusHTTP` for a test node: the status listener at the
-/// configured address, serving the node's coprocessor (the TiDB tasks its
-/// CLUSTER_* readers send) as a running tidb-server does.
+/// Go `startStatusHTTP` for a test node: `listener` serves the node's
+/// coprocessor (the TiDB tasks its CLUSTER_* readers send) as a running
+/// tidb-server does.
 #[cfg(test)]
 pub(crate) fn serve_status_for_test(
-    config: &tidb_domain_core::node_config::NodeConfig,
+    listener: std::net::TcpListener,
     factory: &Arc<Domain>,
 ) -> crate::http_status::StatusServer {
-    crate::http_status::start_status_listener_with_routes(
-        &config.status_host,
-        config.status_port,
+    crate::http_status::serve_status_listener(
+        listener,
         Arc::new(crate::sql_node::ConnectionTracker::default()),
         "test".into(),
         "test".into(),
@@ -215,7 +215,7 @@ pub(crate) mod tests {
         tidb_session::domain::unistore_node::UnistoreClusterStack,
         crate::http_status::StatusServer,
     ) {
-        let status_port = free_status_port().to_string();
+        let (listener, status_port) = listen_status_for_test();
         let config = crate::parse_node_config([
             "tidb-server",
             "--store",
@@ -223,7 +223,7 @@ pub(crate) mod tests {
             "-P",
             "0",
             "--status",
-            status_port.as_str(),
+            &status_port.to_string(),
             "--socket",
             "",
         ])
@@ -236,7 +236,14 @@ pub(crate) mod tests {
         let stack =
             tidb_session::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 0)
                 .unwrap();
-        let status = serve_status_for_test(&config, &stack.factory);
+        // Another process looking for a free port must not have been given
+        // this one while the node was built.
+        assert!(
+            std::net::TcpListener::bind(("0.0.0.0", status_port)).is_err(),
+            "the status port was free while the node was built"
+        );
+        let status = serve_status_for_test(listener, &stack.factory);
+        assert_eq!(status.local_addr().port(), status_port);
         (stack, status)
     }
 

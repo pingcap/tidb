@@ -222,9 +222,27 @@ pub fn start_status_listener_with_routes(
     git_hash: String,
     routes: StatusRoutes,
 ) -> std::io::Result<StatusServer> {
+    // A refused TLS policy opens no port.
+    crate::status_transport::tls_acceptor(&routes.security)?;
+    let listener = crate::net_listen::listen_tcp(host, port, false)?;
+    serve_status_listener(listener, tracker, version, git_hash, routes)
+}
+
+/// Go `startStatusServerAndRPCServer`: serves the status port's routes on a
+/// listener already bound (Go `Server.statusListener`).
+///
+/// # Errors
+///
+/// The cluster TLS policy's refusal or the listener's failure.
+pub(crate) fn serve_status_listener(
+    listener: std::net::TcpListener,
+    tracker: Arc<ConnectionTracker>,
+    version: String,
+    git_hash: String,
+    routes: StatusRoutes,
+) -> std::io::Result<StatusServer> {
     crate::server_metrics::init();
     let tls = crate::status_transport::tls_acceptor(&routes.security)?;
-    let listener = crate::net_listen::listen_tcp(host, port, false)?;
     listener.set_nonblocking(true)?;
     let local_addr = listener.local_addr()?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
