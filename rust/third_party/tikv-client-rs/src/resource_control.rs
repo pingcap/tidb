@@ -14,6 +14,44 @@ use crate::proto::{coprocessor, kvrpcpb, resource_manager};
 use crate::store::{CoprocessorStreamResponse, Request};
 use crate::Result;
 
+/// client-go `tikvrpc.ResourceControlContextProvider`: the statement's
+/// overrides, the resource group (empty for the request's own) and the
+/// priority, asked when a new batch is made. It is called concurrently, also
+/// by background commit work.
+#[derive(Clone)]
+pub struct ResourceControlContextProvider(Arc<dyn Fn() -> (String, u64) + Send + Sync>);
+
+impl ResourceControlContextProvider {
+    pub fn new(provider: impl Fn() -> (String, u64) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(provider))
+    }
+
+    /// client-go `ResourceControlContextProvider.Context`: the overrides over
+    /// `base`, before the request enters resource control. An empty group
+    /// bypasses resource control, including its accounting.
+    #[must_use]
+    pub fn context(&self, base: &str) -> kvrpcpb::ResourceControlContext {
+        let mut context =
+            kvrpcpb::ResourceControlContext { resource_group_name: base.to_owned(), ..Default::default() };
+        if !base.is_empty() {
+            let (group, priority) = (self.0)();
+            if !group.is_empty() {
+                context.resource_group_name = group;
+            }
+            context.override_priority = priority;
+        }
+        context
+    }
+}
+
+/// The resource group a request is made for: its owner's, and the statement's
+/// overrides of it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ResourceGroup<'a> {
+    pub(crate) name: Option<&'a str>,
+    pub(crate) provider: Option<&'a ResourceControlContextProvider>,
+}
+
 /// Source RU pre-charge inputs translated from Rust's typed request and route
 /// boundaries. A write byte count of `None` denotes a read request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

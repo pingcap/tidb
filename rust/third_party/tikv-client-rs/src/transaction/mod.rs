@@ -13,6 +13,7 @@ pub use buffer::{
 };
 pub use client::Client;
 pub use client::ProtoLockInfo;
+pub use commit_cost::CommitCost;
 pub use kv_snapshot::{KvSnapshot, ScanContext};
 pub(crate) use lock::HasLocks;
 pub use priority::Priority;
@@ -76,6 +77,7 @@ mod art;
 mod buffer;
 mod client;
 pub mod gc;
+mod commit_cost;
 mod kv_snapshot;
 pub(crate) mod latch;
 // client-go `txnkv/txnlock/lock_resolver.go` lives at its Go path.

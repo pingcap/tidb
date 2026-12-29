@@ -283,6 +283,10 @@ impl Request for TxnRequest {
         self.wire_mut().set_resource_control_penalty(penalty);
     }
 
+    fn set_resource_control_context(&mut self, context: kvrpcpb::ResourceControlContext) {
+        self.wire_mut().set_resource_control_context(context);
+    }
+
     fn set_resource_control_priority_if_unset(&mut self, priority: u64) {
         self.wire_mut().set_resource_control_priority_if_unset(priority);
     }

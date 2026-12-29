@@ -441,6 +441,8 @@ pub trait Request: Any + Sync + Send + 'static {
     }
     /// Applies resource-group priority only when the caller has not supplied one.
     fn set_resource_control_priority_if_unset(&mut self, _priority: u64) {}
+    /// Replaces the request's whole resource control context.
+    fn set_resource_control_context(&mut self, _context: kvrpcpb::ResourceControlContext) {}
     /// Set TiKV's server-side maximum execution duration.
     ///
     /// Requests without a `Context` deliberately retain the no-op default.
@@ -1047,6 +1049,10 @@ macro_rules! impl_request {
                     .resource_control_context
                     .get_or_insert_with(kvrpcpb::ResourceControlContext::default)
                     .penalty = penalty.map(Box::new);
+            }
+
+            fn set_resource_control_context(&mut self, context: kvrpcpb::ResourceControlContext) {
+                *context_resource_control(&mut self.context) = context;
             }
 
             fn set_resource_control_priority_if_unset(&mut self, priority: u64) {
@@ -1703,6 +1709,10 @@ impl Request for coprocessor::Request {
         penalty: Option<crate::proto::resource_manager::Consumption>,
     ) {
         context_resource_control(&mut self.context).penalty = penalty.map(Box::new);
+    }
+
+    fn set_resource_control_context(&mut self, context: kvrpcpb::ResourceControlContext) {
+        *context_resource_control(&mut self.context) = context;
     }
 
     fn set_resource_control_priority_if_unset(&mut self, priority: u64) {

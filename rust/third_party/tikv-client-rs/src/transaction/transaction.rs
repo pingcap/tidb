@@ -46,9 +46,10 @@ use crate::request::PlanBuilder;
 use crate::request::RetryOptions;
 use crate::request::Shardable;
 use crate::request::TruncateKeyspace;
-use crate::transaction::{KvSnapshot, UnionStore};
+use crate::transaction::commit_cost::CommitCostBuilder;
+use crate::transaction::{CommitCost, KvSnapshot, UnionStore};
 use crate::resource_control::{
-    RequestInfo as ResourceControlRequestInfo, ResourceGroupControllerHandle,
+    RequestInfo as ResourceControlRequestInfo, ResourceControlContextProvider, ResourceGroup, ResourceGroupControllerHandle,
     ResponseInfo as ResourceControlResponseInfo,
 };
 use crate::retry::{
@@ -802,6 +803,17 @@ impl HeartbeatControl {
     }
 }
 
+/// client-go `txnFileReplicaCount`: a transaction file charges the whole write
+/// against the voters of the primary's region.
+fn txn_file_replica_count(region: &RegionWithLeader) -> i64 {
+    region
+        .region
+        .peers
+        .iter()
+        .filter(|peer| peer.role == crate::proto::metapb::PeerRole::Voter as i32)
+        .count() as i64
+}
+
 type TxnFileResourceAccounting = (
     ResourceGroupControllerHandle,
     String,
@@ -813,6 +825,13 @@ type TxnFileResourceAccounting = (
 /// copies only while a committer still holds it.
 #[derive(Clone, Default)]
 struct CommitSettings(Arc<CommitSettingsFields>);
+
+/// client-go `KVTxn.commitAdmission` and `estimateCommitCost`.
+#[derive(Clone)]
+struct CommitAdmission {
+    estimate: bool,
+    check: Arc<dyn Fn(CommitCost) -> Result<()> + Send + Sync>,
+}
 
 impl std::ops::Deref for CommitSettings {
     type Target = CommitSettingsFields;
@@ -844,6 +863,8 @@ struct CommitSettingsFields {
     request_source: RequestSource,
     resource_group_tag: Option<Vec<u8>>,
     resource_group_tagger: Option<TransactionResourceGroupTagger>,
+    resource_context: Option<ResourceControlContextProvider>,
+    commit_admission: Option<CommitAdmission>,
     pipelined: PipelinedTxnOptions,
     txn_file_disabled: bool,
     binlog: Option<Arc<dyn BinlogExecutor>>,
@@ -872,6 +893,8 @@ impl Default for CommitSettingsFields {
             request_source: RequestSource::default(),
             resource_group_tag: None,
             resource_group_tagger: None,
+            resource_context: None,
+            commit_admission: None,
             pipelined: PipelinedTxnOptions::default(),
             txn_file_disabled: false,
             binlog: None,
@@ -1579,6 +1602,7 @@ impl<PdC: PdClient + 'static> DirectGetAttempt<PdC> {
             )) else {
                 return retry(plan);
             };
+            dispatch.apply_resource_context();
             if dispatch.apply_store(&store).is_err() {
                 return retry(plan);
             }
@@ -1685,6 +1709,7 @@ pub(crate) struct PointGet<PdC: PdClient> {
     pub(crate) runtime_stats: Option<Arc<SnapshotRuntimeStats>>,
     pub(crate) variables: Arc<Variables>,
     pub(crate) resource_group_name: Option<String>,
+    pub(crate) resource_context: Option<ResourceControlContextProvider>,
     pub(crate) resource_control: Option<ResourceGroupControllerHandle>,
     pub(crate) ru_details: Option<Arc<crate::RuDetails>>,
     pub(crate) priority: Priority,
@@ -1756,7 +1781,7 @@ impl<PdC: PdClient> PointGet<PdC> {
         rpc_interceptor: Option<&RpcInterceptorChain>,
         runtime_stats: Option<&Arc<SnapshotRuntimeStats>>,
         variables: &Arc<Variables>,
-        resource_group_name: Option<&str>,
+        resource_group: ResourceGroup<'_>,
         resource_control: Option<&ResourceGroupControllerHandle>,
         ru_details: Option<&Arc<crate::RuDetails>>,
         priority: Priority,
@@ -1799,7 +1824,7 @@ impl<PdC: PdClient> PointGet<PdC> {
             keyspace,
             keyspace_name,
             rpc_interceptor.cloned(),
-            resource_group_name,
+            resource_group,
             resource_control.cloned(),
             ru_details.cloned(),
             replica_read_config,
@@ -1864,7 +1889,7 @@ impl<PdC: PdClient> PointGet<PdC> {
         rpc_interceptor: Option<&RpcInterceptorChain>,
         runtime_stats: Option<&Arc<SnapshotRuntimeStats>>,
         variables: &Variables,
-        resource_group_name: Option<&str>,
+        resource_group: ResourceGroup<'_>,
         resource_control: Option<&ResourceGroupControllerHandle>,
         ru_details: Option<&Arc<crate::RuDetails>>,
         priority: Priority,
@@ -1908,7 +1933,7 @@ impl<PdC: PdClient> PointGet<PdC> {
             keyspace,
             keyspace_name,
             rpc_interceptor.cloned(),
-            resource_group_name,
+            resource_group,
             resource_control.cloned(),
             ru_details.cloned(),
             replica_read_config,
@@ -1965,7 +1990,7 @@ impl<PdC: PdClient> PointGet<PdC> {
             self.keyspace,
             self.keyspace_name.as_deref(),
             self.rpc_interceptor,
-            self.resource_group_name.as_deref(),
+            ResourceGroup { name: self.resource_group_name.as_deref(), provider: self.resource_context.as_ref() },
             self.resource_control,
             self.ru_details,
             self.replica_read_config,
@@ -2041,6 +2066,7 @@ impl<PdC: PdClient> SnapshotScan<PdC> {
         let scanner_retry_owner =
             crate::request::plan::new_snapshot_retry_owner(Arc::clone(&snapshot_variables));
         let resource_group_name = get.resource_group_name;
+        let resource_context = get.resource_context;
         let resource_control = get.resource_control;
         let ru_details = get.ru_details;
         let priority = get.priority;
@@ -2091,7 +2117,7 @@ impl<PdC: PdClient> SnapshotScan<PdC> {
                 keyspace,
                 keyspace_name.as_deref(),
                 scan_rpc_interceptor.clone(),
-                resource_group_name.as_deref(),
+                ResourceGroup { name: resource_group_name.as_deref(), provider: resource_context.as_ref() },
                 resource_control.clone(),
                 ru_details.clone(),
                 replica_read_config.clone(),
@@ -2181,7 +2207,7 @@ impl<PdC: PdClient> SnapshotScan<PdC> {
                     keyspace,
                     keyspace_name.as_deref(),
                     get_rpc_interceptor.clone(),
-                    resource_group_name.as_deref(),
+                    ResourceGroup { name: resource_group_name.as_deref(), provider: resource_context.as_ref() },
                     resource_control.clone(),
                     ru_details.clone(),
                     get_replica_read_config.clone(),
@@ -2323,7 +2349,7 @@ impl<PdC: PdClient> BatchGet<PdC> {
             keyspace,
             settings.keyspace_name.as_deref(),
             settings.rpc_interceptor,
-            settings.resource_group_name.as_deref(),
+            ResourceGroup { name: settings.resource_group_name.as_deref(), provider: settings.resource_context.as_ref() },
             settings.resource_control,
             settings.ru_details,
             settings.replica_read_config,
@@ -2404,7 +2430,7 @@ impl<PdC: PdClient> BatchGet<PdC> {
             keyspace,
             settings.keyspace_name.as_deref(),
             settings.rpc_interceptor,
-            settings.resource_group_name.as_deref(),
+            ResourceGroup { name: settings.resource_group_name.as_deref(), provider: settings.resource_context.as_ref() },
             settings.resource_control,
             settings.ru_details,
             settings.replica_read_config,
@@ -2929,7 +2955,10 @@ impl<PdC: PdClient> Transaction<PdC> {
             .request_source(self.commit_settings.request_source.context_value())
             .keyspace_name_option(self.store.keyspace_name.as_deref())
             .rpc_interceptor_option(self.rpc_interceptor.clone())
-            .resource_group_option(self.resource_group_name.as_deref())
+            .resource_group_option(ResourceGroup {
+                name: self.resource_group_name.as_deref(),
+                provider: self.commit_settings.resource_context.as_ref(),
+            })
             .resource_control_option(self.resource_control.clone())
             .ru_details_option(self.ru_details.clone())
             .replica_read(self.snapshot.replica_read_config())
@@ -3331,6 +3360,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let remote_snapshot_runtime_stats = remote.settings.runtime_stats.clone();
         let remote_snapshot_variables = remote.settings.variables.clone();
         let remote_resource_group_name = remote.settings.resource_group_name.clone();
+        let remote_resource_context = remote.settings.resource_context.clone();
         let remote_resource_control = self.resource_control.clone();
         let remote_ru_details = self.ru_details.clone();
         let remote_retry_options = self.options.retry_options.clone();
@@ -3364,6 +3394,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 let snapshot_runtime_stats = remote_snapshot_runtime_stats.clone();
                 let snapshot_variables = remote_snapshot_variables.clone();
                 let resource_group_name = remote_resource_group_name.clone();
+                let resource_context = remote_resource_context.clone();
                 let resource_control = remote_resource_control.clone();
                 let ru_details = remote_ru_details.clone();
                 let retry_options = remote_retry_options.clone();
@@ -3405,7 +3436,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                         remote_keyspace,
                         keyspace_name.as_deref(),
                         rpc_interceptor,
-                        resource_group_name.as_deref(),
+                        ResourceGroup { name: resource_group_name.as_deref(), provider: resource_context.as_ref() },
                         resource_control,
                         ru_details,
                         replica_read_config,
@@ -3521,6 +3552,25 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.snapshot.set_snapshot_resource_group_name(name);
     }
 
+
+    /// client-go `KVTxn.SetResourceControlContextProvider`: per-batch resource
+    /// control for this transaction and its snapshot.
+    pub fn set_resource_control_context_provider(&mut self, provider: Option<ResourceControlContextProvider>) {
+        self.commit_settings.resource_context.clone_from(&provider);
+        self.snapshot.set_resource_control_context_provider(provider);
+    }
+
+    /// client-go `KVTxn.SetCommitAdmission`: the last decision on a buffered
+    /// transaction's commit. A rejected attempt never starts remote commit
+    /// writes. `estimate` asks for the cost; an empty commit passes a zero
+    /// one.
+    pub fn set_commit_admission(
+        &mut self,
+        estimate: bool,
+        check: Arc<dyn Fn(CommitCost) -> Result<()> + Send + Sync>,
+    ) {
+        self.commit_settings.commit_admission = Some(CommitAdmission { estimate, check });
+    }
 
     /// Native shorthand for [`Self::set_resource_group_name`].
     pub fn set_resource_group(&mut self, resource_group_name: impl Into<String>) {
@@ -3986,6 +4036,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let snapshot_runtime_stats = batch.settings.runtime_stats.clone();
         let snapshot_variables = batch.settings.variables.clone();
         let resource_group_name = batch.settings.resource_group_name.clone();
+        let resource_context = batch.settings.resource_context.clone();
         let resource_control = self.resource_control.clone();
         let ru_details = self.ru_details.clone();
         let keys = keys
@@ -4025,7 +4076,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             keyspace,
             keyspace_name.as_deref(),
             rpc_interceptor,
-            resource_group_name.as_deref(),
+            ResourceGroup { name: resource_group_name.as_deref(), provider: resource_context.as_ref() },
             resource_control,
             ru_details,
             replica_read_config,
@@ -5504,6 +5555,11 @@ impl<PdC: PdClient> Transaction<PdC> {
             });
         if mutations.is_empty() && !has_flushed_pipelined_mutations {
             assert!(primary_key.is_none());
+            // Every locked key has a mutation, so a rejection leaves no
+            // pessimistic lock to roll back.
+            if let Some(admission) = &self.commit_settings.commit_admission {
+                (admission.check)(CommitCost::default())?;
+            }
             self.prewritten = false;
             self.commit_timestamp = None;
             self.set_status(TransactionStatus::Committed);
@@ -6251,7 +6307,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.store.keyspace,
             self.store.keyspace_name.as_deref(),
             self.rpc_interceptor.clone(),
-            None,
+            ResourceGroup::default(),
             None,
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
@@ -6301,6 +6357,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let scanner_retry_owner =
             crate::request::plan::new_snapshot_retry_owner(Arc::clone(&snapshot_variables));
         let resource_group_name = scan.get.resource_group_name.clone();
+        let resource_context = scan.get.resource_context.clone();
         let resource_control = self.resource_control.clone();
         let ru_details = scan.get.ru_details.clone();
         let priority = self.options.priority;
@@ -6349,7 +6406,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 keyspace,
                 keyspace_name.as_deref(),
                 scan_rpc_interceptor.clone(),
-                resource_group_name.as_deref(),
+                ResourceGroup { name: resource_group_name.as_deref(), provider: resource_context.as_ref() },
                 resource_control.clone(),
                 ru_details.clone(),
                 replica_read_config.clone(),
@@ -6430,7 +6487,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     keyspace,
                     keyspace_name.as_deref(),
                     get_rpc_interceptor.clone(),
-                    resource_group_name.as_deref(),
+                    ResourceGroup { name: resource_group_name.as_deref(), provider: resource_context.as_ref() },
                     resource_control.clone(),
                     ru_details.clone(),
                     get_replica_read_config.clone(),
@@ -7697,7 +7754,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.store.keyspace,
             self.store.keyspace_name.as_deref(),
             interceptor,
-            None,
+            ResourceGroup::default(),
             None,
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
@@ -7954,7 +8011,7 @@ fn plan_with_keyspace_name<PdC: PdClient, Req: KvRequest>(
     keyspace: Keyspace,
     keyspace_name: Option<&str>,
     rpc_interceptor: Option<RpcInterceptorChain>,
-    resource_group_name: Option<&str>,
+    resource_group: ResourceGroup<'_>,
     resource_control: Option<ResourceGroupControllerHandle>,
     ru_details: Option<Arc<crate::RuDetails>>,
     replica_read_config: ReplicaReadConfig,
@@ -7963,7 +8020,7 @@ fn plan_with_keyspace_name<PdC: PdClient, Req: KvRequest>(
     let mut builder = PlanBuilder::new(rpc, keyspace, request);
     builder.set_keyspace_name_option(keyspace_name);
     builder.set_rpc_interceptor_option(rpc_interceptor);
-    builder.set_resource_group_option(resource_group_name);
+    builder.set_resource_group_option(resource_group);
     builder.set_resource_control_option(resource_control);
     builder.set_ru_details_option(ru_details);
     builder.set_replica_read(replica_read_config);
@@ -8252,7 +8309,7 @@ impl<PdC: PdClient> KeepAlive<PdC> {
             self.keyspace,
             self.keyspace_name.as_deref(),
             None,
-            None,
+            ResourceGroup::default(),
             None,
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
@@ -8905,6 +8962,15 @@ struct Committer<PdC: PdClient = PdRpcClient> {
     primary_commit_batch: Vec<Key>,
     #[new(default)]
     committed: bool,
+    /// The commit goes through transaction files.
+    #[new(default)]
+    is_txn_file: bool,
+    /// client-go `twoPhaseCommitter.prewriteStarted`.
+    #[new(default)]
+    prewrite_started: bool,
+    /// The commit admission refused the attempt.
+    #[new(default)]
+    admission_rejected: bool,
     #[new(default)]
     binlog_skipped: bool,
     #[new(default)]
@@ -8973,6 +9039,9 @@ impl<PdC: PdClient> Clone for Committer<PdC> {
             undetermined: self.undetermined,
             primary_commit_batch: self.primary_commit_batch.clone(),
             committed: self.committed,
+            is_txn_file: self.is_txn_file,
+            prewrite_started: self.prewrite_started,
+            admission_rejected: self.admission_rejected,
             binlog_skipped: self.binlog_skipped,
             tried_async_commit: self.tried_async_commit,
             tried_one_pc: self.tried_one_pc,
@@ -9020,6 +9089,9 @@ impl<PdC: PdClient> Committer<PdC> {
             undetermined: self.undetermined,
             primary_commit_batch: std::mem::take(&mut self.primary_commit_batch),
             committed: self.committed,
+            is_txn_file: self.is_txn_file,
+            prewrite_started: self.prewrite_started,
+            admission_rejected: self.admission_rejected,
             binlog_skipped: self.binlog_skipped,
             tried_async_commit: self.tried_async_commit,
             tried_one_pc: self.tried_one_pc,
@@ -9068,6 +9140,19 @@ impl<PdC: PdClient> Committer<PdC> {
         }
     }
 
+    /// client-go `txnFileResourceControlContext`: only the priority can change
+    /// after the transaction file selected its billing group.
+    fn attach_txn_file_resource_control_context<R: StoreRequest>(&self, request: &mut R) {
+        let Some(provider) = &self.settings.resource_context else {
+            return self.attach_resource_group_name(request);
+        };
+        if let Some(group) = &self.resource_group_name {
+            let mut context = provider.context(group);
+            context.resource_group_name.clone_from(group);
+            request.set_resource_control_context(context);
+        }
+    }
+
     fn source_retry_owner(
         &self,
         max_sleep_ms: u64,
@@ -9108,7 +9193,7 @@ impl<PdC: PdClient> Committer<PdC> {
             self.keyspace,
             self.keyspace_name.as_deref(),
             rpc_interceptor,
-            self.resource_group_name.as_deref(),
+            ResourceGroup { name: self.resource_group_name.as_deref(), provider: None },
             self.resource_control.clone(),
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
@@ -9268,6 +9353,22 @@ impl<PdC: PdClient> Committer<PdC> {
         });
     }
 
+    /// client-go `KVTxn.rollbackPessimisticLocksBeforePrewrite`.
+    #[cold]
+    #[inline(never)]
+    fn rollback_pessimistic_locks_before_prewrite(&self) {
+        if !matches!(self.options.kind, TransactionKind::Pessimistic(_)) {
+            return;
+        }
+        let committer = self.clone();
+        let rolled_back = crate::trace::with_trace_context_blocking(crate::trace::TraceContext::new(), || {
+            committer.rollback_blocking(false, crate::async_util::Cancellation::default())
+        });
+        if let Err(error) = rolled_back {
+            log::warn!(error:% = error; "lock cleanup before prewrite failed");
+        }
+    }
+
     #[cfg(test)]
     async fn commit(self) -> Result<Option<Timestamp>> {
         crate::go::run_sync(move || self.commit_with_value_discard_blocking(|| {}))
@@ -9287,7 +9388,16 @@ impl<PdC: PdClient> Committer<PdC> {
             error => error,
         });
 
-        if result.is_err() && !self.committed && !self.undetermined {
+        // No prewrite was sent: only the pessimistic locks taken before need
+        // to go.
+        let failed_before_prewrite = result.is_err()
+            && self.settings.commit_admission.is_some()
+            && !self.is_txn_file
+            && !self.settings.pipelined.enable
+            && !self.prewrite_started;
+        if failed_before_prewrite {
+            self.rollback_pessimistic_locks_before_prewrite();
+        } else if result.is_err() && !self.committed && !self.undetermined && !self.admission_rejected {
             if self.settings.pipelined.enable {
                 // Without a flushed range there is nothing to roll back.
                 if self.pipelined_state.range_start.is_some() && self.pipelined_state.range_end.is_some() {
@@ -9347,9 +9457,11 @@ impl<PdC: PdClient> Committer<PdC> {
             | crate::metrics::TxnCommitProtocol::AsyncCommit => result.is_ok(),
             crate::metrics::TxnCommitProtocol::TwoPc => self.committed || self.undetermined,
         };
-        crate::metrics::record_txn_commit(protocol, metric_succeeded);
+        if !self.admission_rejected {
+            crate::metrics::record_txn_commit(protocol, metric_succeeded);
+        }
 
-        if let Some(binlog) = &self.settings.binlog {
+        if let Some(binlog) = self.settings.binlog.as_ref().filter(|_| !failed_before_prewrite) {
             if self.binlog_skipped {
                 binlog.skip();
             } else {
@@ -9389,6 +9501,78 @@ impl<PdC: PdClient> Committer<PdC> {
         result
     }
 
+    /// client-go `twoPhaseCommitter.estimateCommitCost`: reads the final
+    /// mutations and warms the region cache prewrite uses.
+    #[cold]
+    #[inline(never)]
+    fn estimate_commit_cost(&self, admission: &CommitAdmission) -> Result<CommitCost> {
+        if !admission.estimate {
+            return Ok(CommitCost::default());
+        }
+        // client-go counts the keys as the MemDB holds them.
+        let prefix_len = match self.keyspace {
+            Keyspace::Enable { .. } => crate::request::KEYSPACE_PREFIX_LEN,
+            _ => 0,
+        };
+        let primary = self.primary_key.as_ref().ok_or(Error::NoPrimaryKey)?;
+        let mut builder =
+            CommitCostBuilder::new(crate::kv::TXN_COMMIT_BATCH_SIZE.load(atomic::Ordering::Relaxed) as usize);
+        for mutation in &self.mutations {
+            let key = <&Key>::from(&mutation.key);
+            if !builder.location.as_ref().is_some_and(|region| region.contains(key)) {
+                builder.enter_region(self.rpc.region_for_key_blocking(key)?);
+            }
+            if key == primary {
+                builder.at_primary();
+            }
+            builder.add(
+                key.len() - prefix_len,
+                mutation.value.len(),
+                mutation.op != kvrpcpb::Op::CheckNotExists as i32,
+            );
+        }
+        Ok(builder.finish(primary.len() - prefix_len, self.options.async_commit, self.options.try_one_pc))
+    }
+
+    /// The start of client-go `executeTxnFile`: the last decision on the
+    /// commit, and the one group that is charged and settled for the whole
+    /// transaction.
+    fn admit_txn_file(&mut self) -> Result<()> {
+        if let Some(admission) = self.settings.commit_admission.clone() {
+            self.admission_rejected = true;
+            let cost = if admission.estimate { self.estimate_txn_file_cost()? } else { CommitCost::default() };
+            (admission.check)(cost)?;
+            self.admission_rejected = false;
+        }
+        if let (Some(group), Some(provider)) = (&mut self.resource_group_name, &self.settings.resource_context) {
+            *group = provider.context(group).resource_group_name;
+        }
+        Ok(())
+    }
+
+    /// client-go `estimateTxnFileCost`: the whole write is charged against the
+    /// voters of the primary's region; prewrite and commit are charged apart.
+    #[cold]
+    #[inline(never)]
+    fn estimate_txn_file_cost(&self) -> Result<CommitCost> {
+        let primary = self.primary_key.as_ref().ok_or(Error::NoPrimaryKey)?;
+        let voters = txn_file_replica_count(&self.rpc.region_for_key_blocking(primary)?).max(1) as f64;
+        Ok(CommitCost {
+            weighted_write_bytes: self.txn_file_write_bytes() as f64 * voters,
+            weighted_write_requests: voters,
+        })
+    }
+
+    /// client-go `twoPhaseCommitter.txnFileWriteBytes`.
+    fn txn_file_write_bytes(&self) -> u64 {
+        let ratio = crate::config::get_global_config().tikv_client.txn_file_ru_discount_ratio;
+        if ratio > 0.0 && ratio < 1.0 {
+            (self.buffer_size as f64 * ratio) as u64
+        } else {
+            self.buffer_size
+        }
+    }
+
     /// [`Self::execute_commit`] on the caller's goroutine (Part F): the same steps,
     /// with the commit chain's own calls synchronous and every other wait
     /// parking the goroutine.
@@ -9422,6 +9606,8 @@ impl<PdC: PdClient> Committer<PdC> {
         if self.should_use_txn_file() {
             self.options.async_commit = false;
             self.options.try_one_pc = false;
+            self.is_txn_file = true;
+            self.admit_txn_file()?;
             // Boxed for the same reason as the txn-file rollback above.
             return crate::go::block_on(crate::async_util::box_built(|| self.execute_txn_file(discard_values)));
         }
@@ -9475,6 +9661,11 @@ impl<PdC: PdClient> Committer<PdC> {
         if self.settings.session_id > 0 {
             crate::util::eval_failpoint_blocking("beforePrewrite", |_| ()).ok();
         }
+        if let Some(admission) = self.settings.commit_admission.clone() {
+            let cost = self.estimate_commit_cost(&admission)?;
+            (admission.check)(cost).inspect_err(|_| self.admission_rejected = true)?;
+        }
+        self.prewrite_started = true;
         if self.mutations.len()
             >= PRE_SPLIT_DETECT_THRESHOLD.load(atomic::Ordering::Relaxed) as usize
         {
@@ -9862,7 +10053,7 @@ impl<PdC: PdClient> Committer<PdC> {
             self.keyspace,
             self.keyspace_name.as_deref(),
             rpc_interceptor,
-            self.resource_group_name.as_deref(),
+            ResourceGroup { name: self.resource_group_name.as_deref(), provider: None },
             self.resource_control.clone(),
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
@@ -10122,7 +10313,7 @@ impl<PdC: PdClient> Committer<PdC> {
             self.keyspace,
             self.keyspace_name.as_deref(),
             self.rpc_interceptor.clone(),
-            self.resource_group_name.as_deref(),
+            ResourceGroup { name: self.resource_group_name.as_deref(), provider: None },
             self.resource_control.clone(),
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
@@ -10343,25 +10534,9 @@ impl<PdC: PdClient> Committer<PdC> {
             .leader
             .as_ref()
             .map_or(0, |leader| leader.store_id);
-        let replica_number = store
-            .region_with_leader
-            .region
-            .peers
-            .iter()
-            .filter(|peer| {
-                crate::proto::metapb::PeerRole::try_from(peer.role)
-                    == Ok(crate::proto::metapb::PeerRole::Voter)
-            })
-            .count() as i64;
-        let ratio = crate::config::get_global_config()
-            .tikv_client
-            .txn_file_ru_discount_ratio;
-        let mut write_bytes = self.buffer_size;
-        if ratio > 0.0 && ratio < 1.0 {
-            write_bytes = (write_bytes as f64 * ratio) as u64;
-        }
+        let replica_number = txn_file_replica_count(&store.region_with_leader);
         let request = ResourceControlRequestInfo::new(
-            Some(write_bytes),
+            Some(self.txn_file_write_bytes()),
             leader_store_id,
             replica_number,
             false,
@@ -10670,7 +10845,7 @@ impl<PdC: PdClient> Committer<PdC> {
         request.assertion_level = kvrpcpb::AssertionLevel::Off as i32;
         request.txn_file_chunks.clone_from(&batch.chunks.chunk_ids);
         request.txn_size = batch.transaction_size();
-        self.attach_resource_group_name(&mut request);
+        self.attach_txn_file_resource_control_context(&mut request);
         self.settings.apply_txn_file_prewrite(
             &mut request,
             &batch.first_key,
@@ -10804,7 +10979,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let keys = batch.sample_data_keys.iter().cloned().map(Key::from);
         let mut request = new_commit_request(keys, self.start_version.clone(), commit_timestamp);
         request.is_txn_file = true;
-        self.attach_resource_group_name(&mut request);
+        self.attach_txn_file_resource_control_context(&mut request);
         self.settings
             .apply_request(&mut request, SNAPSHOT_READ_TIMEOUT_MEDIUM);
         if retry_backoff.is_retry_request().await {
@@ -10890,7 +11065,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let keys = batch.sample_data_keys.iter().cloned().map(Key::from);
         let mut request = new_batch_rollback_request(keys, self.start_version.clone());
         request.is_txn_file = true;
-        self.attach_resource_group_name(&mut request);
+        self.attach_txn_file_resource_control_context(&mut request);
         self.settings
             .apply_request(&mut request, SNAPSHOT_READ_TIMEOUT_SHORT);
         if retry_backoff.is_retry_request().await {
@@ -11484,7 +11659,7 @@ impl<PdC: PdClient> Committer<PdC> {
             self.keyspace,
             self.keyspace_name.as_deref(),
             rpc_interceptor,
-            self.resource_group_name.as_deref(),
+            ResourceGroup { name: self.resource_group_name.as_deref(), provider: self.settings.resource_context.as_ref() },
             self.resource_control.clone(),
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
@@ -11676,7 +11851,7 @@ impl<PdC: PdClient> Committer<PdC> {
             self.keyspace,
             self.keyspace_name.as_deref(),
             Some(rpc_interceptor),
-            self.resource_group_name.as_deref(),
+            ResourceGroup { name: self.resource_group_name.as_deref(), provider: self.settings.resource_context.as_ref() },
             self.resource_control.clone(),
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
@@ -12017,7 +12192,7 @@ impl<PdC: PdClient> Committer<PdC> {
             self.keyspace,
             self.keyspace_name.as_deref(),
             self.rpc_interceptor,
-            self.resource_group_name.as_deref(),
+            ResourceGroup { name: self.resource_group_name.as_deref(), provider: self.settings.resource_context.as_ref() },
             self.resource_control,
             self.ru_details,
             ReplicaReadConfig::default(),
@@ -12091,7 +12266,7 @@ impl<PdC: PdClient> Committer<PdC> {
             self.keyspace,
             self.keyspace_name.as_deref(),
             self.rpc_interceptor.clone(),
-            self.resource_group_name.as_deref(),
+            ResourceGroup { name: self.resource_group_name.as_deref(), provider: self.settings.resource_context.as_ref() },
             self.resource_control.clone(),
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
@@ -12214,7 +12389,7 @@ impl<PdC: PdClient> Committer<PdC> {
                     self.keyspace,
                     self.keyspace_name.as_deref(),
                     self.rpc_interceptor.clone(),
-                    None,
+                    ResourceGroup::default(),
                     None,
                     self.ru_details.clone(),
                     ReplicaReadConfig::default(),
@@ -27629,6 +27804,7 @@ mod tests {
     include!("integration_lock_source_tests.rs");
     include!("integration_2pc_source_tests.rs");
     include!("commit_metrics_tests.rs");
+    include!("commit_admission_tests.rs");
 }
 
 #[cfg(test)]

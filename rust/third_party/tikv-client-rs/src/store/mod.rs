@@ -119,7 +119,7 @@ impl RegionStore {
         region_with_leader: RegionWithLeader,
         client: Arc<dyn KvClient + Send + Sync>,
     ) -> Self {
-        let resource_control_replica_number = source_replica_number(&region_with_leader);
+        let resource_control_replica_number = resource_control_replica_count(&region_with_leader);
         Self {
             target_peer: region_with_leader.leader.clone(),
             region_with_leader,
@@ -353,7 +353,8 @@ impl Drop for StoreToken {
     }
 }
 
-fn source_replica_number(region: &RegionWithLeader) -> i64 {
+/// client-go `locate.ResourceControlReplicaCount`.
+pub(crate) fn resource_control_replica_count(region: &RegionWithLeader) -> i64 {
     if region.region.peers.is_empty() {
         return 1;
     }
