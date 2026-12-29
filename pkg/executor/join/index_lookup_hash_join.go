@@ -316,7 +316,12 @@ func (e *IndexNestedLoopHashJoin) getResultFromChannel(ctx context.Context, resu
 	case result, ok = <-resultCh:
 		if !ok {
 			// Canceled workers also close resultCh, so don't report cancellation as EOF.
-			return nil, ctx.Err()
+			err := ctx.Err()
+			// A panicking worker records its error before canceling ctx, so check panicErr after ctx.
+			if err != nil && e.panicErr.Load() {
+				err = e.panicErr.error
+			}
+			return nil, err
 		}
 		if result.err != nil {
 			return nil, result.err

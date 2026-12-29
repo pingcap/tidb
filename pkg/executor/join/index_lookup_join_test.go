@@ -208,6 +208,30 @@ func TestIndexJoinCanceledIsNotEOF(t *testing.T) {
 	}
 }
 
+func TestOrderedIndexHashJoinKeepsWorkerPanic(t *testing.T) {
+	resultCh, taskCh := make(chan *indexHashJoinResult), make(chan *indexHashJoinTask)
+	close(resultCh)
+	close(taskCh)
+	workerPanic := errors.New("worker panic")
+	// One worker finished the current task, then another one panicked and canceled the workers.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Both the closed channel and the canceled context are ready, so select picks either.
+	for range 100 {
+		e := &IndexNestedLoopHashJoin{
+			IndexLookUpJoin: IndexLookUpJoin{BaseExecutor: exec.NewBaseExecutor(mock.NewContext(), nil, 0)},
+			prepared:        true,
+			taskCh:          taskCh,
+			curTask:         &indexHashJoinTask{resultCh: resultCh},
+			KeepOuterOrder:  true,
+			ctxWithCancel:   ctx,
+		}
+		e.panicErr.error = workerPanic
+		e.panicErr.Store(true)
+		require.ErrorIs(t, e.Next(ctx, chunk.NewChunkWithCapacity(nil, 1)), workerPanic)
+	}
+}
+
 func TestIndexJoinInnerResultCleanup(t *testing.T) {
 	for _, mode := range []string{"oom", "error", "canceled", "eof", "batch"} {
 		t.Run(mode, func(t *testing.T) {

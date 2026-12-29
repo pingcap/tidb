@@ -2310,10 +2310,14 @@ func (cc *clientConn) isConnectionAlive() bool {
 // cancelDispatch cancels the running command. The cause tells the command why it was canceled.
 func (cc *clientConn) cancelDispatch(cause error) {
 	cc.mu.RLock()
-	cancelFunc := cc.mu.cancelFunc
-	cc.mu.RUnlock()
-	if cancelFunc != nil {
-		cancelFunc(cause)
+	defer cc.mu.RUnlock()
+	cc.cancelDispatchLocked(cause)
+}
+
+// cancelDispatchLocked is cancelDispatch for callers that already hold cc.mu.
+func (cc *clientConn) cancelDispatchLocked(cause error) {
+	if cc.mu.cancelFunc != nil {
+		cc.mu.cancelFunc(cause)
 	}
 }
 

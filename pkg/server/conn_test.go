@@ -1621,6 +1621,66 @@ func TestConnKillDuringStmtReset(t *testing.T) {
 	}
 }
 
+func TestConnLateKill(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	srv := CreateMockServer(t, store)
+	defer srv.Close()
+	query := append([]byte{mysql.ComQuery}, "select 1"...)
+
+	for _, tt := range []struct {
+		name      string
+		killQuery bool
+		wantErr   error
+	}{
+		{name: "kill query spares the next statement", killQuery: true},
+		{name: "kill connection stops the next statement", wantErr: exeerrors.ErrQueryInterrupted},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := CreateMockConn(t, srv)
+			defer conn.Close()
+
+			signalSent, cancelAllowed, killDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			allowCancel := sync.OnceFunc(func() { close(cancelAllowed) })
+			defer allowCancel()
+
+			// Pause the kill after it sets the signal and before it cancels the statement.
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/util/sqlkiller/beforeLogKillSignal", func() {
+				close(signalSent)
+				<-cancelAllowed
+			})
+			var stmts atomic.Int32
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/beforeResetSQLKiller", func(connID uint64) {
+				if connID != conn.ID() {
+					return
+				}
+				switch stmts.Add(1) {
+				case 1: // The kill targets the first statement.
+					go func() {
+						defer close(killDone)
+						srv.Kill(conn.ID(), tt.killQuery, false, false)
+					}()
+					<-signalSent
+				case 2: // If the second statement can start during the kill, resume the kill here.
+					allowCancel()
+					<-killDone
+				}
+			})
+
+			require.NoError(t, conn.Dispatch(context.Background(), query))
+			// KILL QUERY blocks the second statement until the kill is done, so resume it from here.
+			timer := time.AfterFunc(time.Second, allowCancel)
+			defer timer.Stop()
+			err := conn.Dispatch(context.Background(), query)
+			require.EqualValues(t, 2, stmts.Load())
+			if tt.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestConnDMLExecutionTimeout(t *testing.T) {
 	const dmlTimeout = 500
 

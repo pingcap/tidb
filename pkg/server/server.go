@@ -1251,7 +1251,14 @@ func (s *Server) kill(connectionID uint64, query bool, maxExecutionTime bool, ru
 			s.SetNormalClosedConn(keyspace.GetKeyspaceNameBySettings(), tidbGatewayConnID, normalCloseMsg)
 		}
 	}
-	killQuery(conn, maxExecutionTime, runaway)
+	if query {
+		// Hold the lock so that the next command can't start and be hit by this kill.
+		conn.mu.RLock()
+		defer conn.mu.RUnlock()
+		killQuery(conn, maxExecutionTime, runaway, conn.cancelDispatchLocked)
+		return
+	}
+	killQuery(conn, maxExecutionTime, runaway, conn.cancelDispatch)
 }
 
 // UpdateTLSConfig implements the SessionManager interface.
@@ -1264,7 +1271,7 @@ func (s *Server) GetTLSConfig() *tls.Config {
 	return (*tls.Config)(atomic.LoadPointer(&s.tlsConfig))
 }
 
-func killQuery(conn *clientConn, maxExecutionTime, runaway bool) {
+func killQuery(conn *clientConn, maxExecutionTime, runaway bool, cancelDispatch func(cause error)) {
 	sessVars := conn.ctx.GetSessionVars()
 	reason := sqlkiller.QueryInterrupted
 	if runaway {
@@ -1275,7 +1282,7 @@ func killQuery(conn *clientConn, maxExecutionTime, runaway bool) {
 	sessVars.SQLKiller.SendKillSignal(reason)
 	// ResetContextOfStmt can clear the signal of a kill that arrives while the
 	// statement is starting, so the canceled context also carries the reason.
-	conn.cancelDispatch(sessVars.SQLKiller.KillError(reason))
+	cancelDispatch(sessVars.SQLKiller.KillError(reason))
 	sessVars.SQLKiller.FinishResultSet()
 }
 
@@ -1302,7 +1309,7 @@ func (s *Server) KillAllConnections() {
 		if err := conn.closeWithoutLock(); err != nil {
 			terror.Log(err)
 		}
-		killQuery(conn, false, false)
+		killQuery(conn, false, false, conn.cancelDispatch)
 	}
 
 	s.KillSysProcesses()
