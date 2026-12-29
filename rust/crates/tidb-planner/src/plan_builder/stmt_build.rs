@@ -86,13 +86,13 @@ pub trait SessionPlanContext {
         super::analyze::AnalyzePlanVars::default()
     }
 
-    /// Go `b.ctx.GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx, nil,
-    /// sql, args...)`.
+    /// Go `ExecRowsWithCtx(ctx, sctx, sql, args...)` in a session of
+    /// `domain.GetAnalyzeStatsHandle(b.ctx).SPool()`.
     ///
     /// # Errors
     ///
     /// The statement's failure.
-    fn exec_restricted_sql(
+    fn exec_rows_in_stats_pool(
         &self,
         _sql: &str,
         _args: &[tidb_sqlescape::SqlArg],
@@ -109,15 +109,20 @@ pub trait SessionPlanContext {
         Ok(Vec::new())
     }
 
-    /// Go `statistics.AnalyzeVersionMatchesForTableStats(
-    /// statsHandle.GetPhysicalTableStats(physicalID, tblInfo), version)`.
-    fn analyze_version_matches(&self, _physical_id: i64, _table: &tidb_model::TableInfo, _version: i64) -> bool {
-        true
-    }
-
-    /// Go `statsHandle.AnalyzeVersionMatchesForTable(tblInfo, version)`.
-    fn analyze_version_matches_for_table(&self, _table: &tidb_model::TableInfo, _version: i64) -> bool {
-        true
+    /// Go `domain.GetAnalyzeStatsHandle(b.ctx).AnalyzeVersionMatches(
+    /// physicalIDs, version)`: whether the statistics of each of `table`'s
+    /// physical tables are missing, pseudo or of `version`.
+    ///
+    /// # Errors
+    ///
+    /// The statistics read's failure.
+    fn analyze_version_matches(
+        &self,
+        _physical_ids: &[i64],
+        _table: &tidb_model::TableInfo,
+        _version: i64,
+    ) -> Result<bool, PlanError> {
+        Ok(true)
     }
 }
 

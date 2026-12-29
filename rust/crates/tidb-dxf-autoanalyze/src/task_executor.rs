@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use tidb_domain_core::domain::Domain;
+use tidb_domain_core::sys_session::DomainSysSession;
 use tidb_dxf::{StepResource, Subtask, Task, TaskBase};
 use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor, SubtaskSummary};
 use tidb_dxf_storage::SessionContext;
@@ -30,20 +31,31 @@ use tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext;
 
 use crate::proto::TaskMeta;
 
-/// Go `domain.GetDomain`: the domain of a session of the task table. The
-/// session tier, which knows the session's type, supplies it.
-pub type GetDomain = fn(&dyn SessionContext) -> Option<Arc<Domain>>;
+/// What Go takes from a `sessionctx.Context`, supplied by the session tier,
+/// which knows the type of the DXF sessions.
+#[derive(Clone, Copy)]
+pub struct Sessions {
+    /// Go `domain.GetDomain`: the domain of a session of the task table.
+    pub get_domain: fn(&dyn SessionContext) -> Option<Arc<Domain>>,
+    /// A DXF session as the statistics handle uses it.
+    pub stats_session: fn(Arc<dyn SessionContext>) -> Option<Arc<dyn DomainSysSession>>,
+}
+
+/// Go `sqlsvrapi.Runtime`: the runtime of the keyspace of a task.
+type TaskRuntime = Arc<dyn tidb_domain_sqlsvrapi::Runtime<dyn SessionContext>>;
 
 /// Go `taskExecutor`.
 pub(crate) struct TaskExecutorImpl {
     base: BaseTaskExecutor,
-    get_domain: GetDomain,
+    runtime: Option<TaskRuntime>,
+    sessions: Sessions,
 }
 
 /// Go `newTaskExecutor`.
-pub(crate) fn new_task_executor(ctx: &Context, task: Task, param: Param, get_domain: GetDomain) -> Arc<TaskExecutorImpl> {
+pub(crate) fn new_task_executor(ctx: &Context, task: Task, param: Param, sessions: Sessions) -> Arc<TaskExecutorImpl> {
+    let runtime = param.task_runtime.clone();
     Arc::<TaskExecutorImpl>::new_cyclic(|this| {
-        let e = TaskExecutorImpl { base: BaseTaskExecutor::new(ctx, task, param), get_domain };
+        let e = TaskExecutorImpl { base: BaseTaskExecutor::new(ctx, task, param), runtime, sessions };
         e.base.set_extension(this.clone());
         e
     })
@@ -59,7 +71,8 @@ impl Extension for TaskExecutorImpl {
             base: BaseStepExecutor::default(),
             keyspace: task.base.keyspace.clone(),
             task_table: Arc::clone(self.base.get_task_table()),
-            get_domain: self.get_domain,
+            runtime: self.runtime.clone(),
+            sessions: self.sessions,
         }))
     }
     /// The priority queue of the stats owner analyzes the table again later
@@ -102,7 +115,8 @@ struct StepExecutorImpl {
     base: BaseStepExecutor,
     keyspace: String,
     task_table: Arc<dyn TaskTable>,
-    get_domain: GetDomain,
+    runtime: Option<TaskRuntime>,
+    sessions: Sessions,
 }
 
 impl StepExecFrameworkInfo for StepExecutorImpl {
@@ -122,7 +136,7 @@ impl StepExecutor for StepExecutorImpl {
         // table.
         let mut local_dom = None;
         self.task_table.with_new_session(&mut |se| {
-            local_dom = (self.get_domain)(se);
+            local_dom = (self.sessions.get_domain)(se);
             Ok(())
         })?;
         let local_dom = local_dom.ok_or("the current node has no domain")?;
@@ -132,7 +146,8 @@ impl StepExecutor for StepExecutorImpl {
         // keyspace needs a cross keyspace session. On classic, the keyspaces are always the same.
         let cross_keyspace = local_dom.store_keyspace() != self.keyspace;
         let result = if cross_keyspace {
-            Err("cross keyspace auto analyze is not supported".into())
+            let runtime = self.runtime.as_ref().ok_or("the task has no runtime")?;
+            crate::cross_keyspace::run_cross_keyspace(ctx, &**runtime, self.sessions, &local_dom, &meta)
         } else {
             run_in_local_keyspace(ctx, &local_dom, &meta)
         };
@@ -178,7 +193,7 @@ fn run_in_local_keyspace(ctx: &Context, dom: &Arc<Domain>, meta: &TaskMeta) -> R
 /// Go `runAnalyze`: runs the statement of `meta` in the session, as a system
 /// process of `dom`. The slot of the subtask does not limit it: it builds
 /// with `tidb_auto_build_stats_concurrency`, as on the stats owner.
-fn run_analyze(
+pub(crate) fn run_analyze(
     ctx: &Context,
     sctx: &dyn AutoAnalyzeSessionContext,
     dom: &Domain,

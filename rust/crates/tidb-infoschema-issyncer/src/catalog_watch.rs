@@ -417,6 +417,20 @@ impl InfoCache {
         }
     }
 
+    /// Go `infoschema.BuildForTables` with the latest schema as the parent,
+    /// its tables made by this cache's builder. The cache does not keep it.
+    #[must_use]
+    pub fn build_for_tables(
+        &self,
+        schema_version: i64,
+        ts: u64,
+        tables: Vec<tidb_infoschema::cluster_catalog::TableWithDB>,
+    ) -> Arc<SessionExtendedInfoSchema> {
+        let schema =
+            tidb_infoschema::cluster_catalog::build_for_tables(&self.get_latest(), schema_version, ts, tables);
+        self.build(schema, None, false)
+    }
+
     /// Installs what builds each version's tables and rebuilds the versions
     /// this cache holds with it.
     pub fn install_schema_builder(&self, builder: SchemaBuilder) {

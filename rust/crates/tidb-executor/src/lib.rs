@@ -65,7 +65,7 @@ pub mod admin;
 pub mod operate_ddl_jobs;
 pub mod builder;
 mod internal_exec;
-mod select;
+pub mod select;
 pub mod ddl_exec;
 pub mod stats_exec;
 /// The record sets a statement returns (Go `ExecStmt`'s `recordSet`).

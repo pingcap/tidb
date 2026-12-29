@@ -64,7 +64,7 @@ impl DispatchingSession for ClusterStatsSessionContext {
 
     fn flush_table_stats_delta_for_analyze(&self, db: &str, table: &str) -> Result<(), SqlExecError> {
         self.with_session(|session| {
-            let analyze = Arc::clone(&session.domain_services().analyze);
+            let analyze = Arc::clone(&session.analyze_stats_handle().exec);
             let service = analyze(&session.session);
             session.session.flush_table_stats_delta_for_analyze(db, table, service.as_ref()).map_err(Into::into)
         })
@@ -109,10 +109,22 @@ fn get_domain(sctx: &dyn tidb_dxf_storage::SessionContext) -> Option<Arc<Domain>
         .flatten()
 }
 
+/// A DXF session as the statistics handle uses it.
+fn stats_session(
+    sctx: Arc<dyn tidb_dxf_storage::SessionContext>,
+) -> Option<Arc<dyn tidb_domain_core::sys_session::DomainSysSession>> {
+    let sctx: Arc<dyn std::any::Any + Send + Sync> = sctx;
+    Some(sctx.downcast::<ClusterStatsSessionContext>().ok()?)
+}
+
+/// The session tier's half of `pkg/dxf/autoanalyze`.
+pub(super) const SESSIONS: tidb_dxf_autoanalyze::Sessions =
+    tidb_dxf_autoanalyze::Sessions { get_domain, stats_session };
+
 /// Go `bootstrapSessionImpl`'s `dxfautoanalyze.Register()` and the
 /// `Domain.SetAutoAnalyzeDispatcher` of the session's domain map.
 pub(crate) fn install_auto_analyze_dispatcher(domain: &Arc<Domain>) {
-    tidb_dxf_autoanalyze::register(get_domain);
+    tidb_dxf_autoanalyze::register(SESSIONS);
     let stopped = Arc::downgrade(domain);
     domain.set_auto_analyze_dispatcher(Arc::new(tidb_dxf_autoanalyze::new_dispatcher(
         Arc::new(DomainStatsCache(Arc::downgrade(domain))),

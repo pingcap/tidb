@@ -137,8 +137,6 @@ pkg/domain/crossks	cross_ks.go	Info	create cross keyspace session manager
 pkg/domain/crossks	cross_ks.go	Warn	failed to close etcd client
 pkg/domain/crossks	cross_ks.go	Warn	failed to close store
 pkg/domain/crossks	ddl_submit.go	Warn	get target DDL history failed, retrying
-pkg/domain/crossks	global_vars.go	Warn	global variable cache watch channel closed
-pkg/domain/crossks	global_vars.go	Warn	reload global variable cache failed
 pkg/domain/infosync	info.go	Debug	CalculateColumnarIndexProgress
 pkg/domain/infosync	info.go	Debug	ReportMinStartTS
 pkg/domain/infosync	info.go	Debug	updateTiFlashStores finished
@@ -446,7 +444,6 @@ pkg/planner/core	plan_cache_utils.go	Error	table not found in info schema
 pkg/planner/core	plan_cacheable_checker.go	Warn	find table failed
 pkg/planner/core	planbuilder.go	Error	getting must-analyzed columns failed
 pkg/planner/core	planbuilder.go	Warn	Column not found in table while getting predicate columns
-pkg/planner/core	planbuilder.go	Warn	Unknown default column choice, analyze all columns
 pkg/planner/core	point_get_plan.go	Warn	get information schema failed
 pkg/planner/core	preprocess.go	Error	InfoSchema is not SessionExtendedInfoSchema
 pkg/planner/core	rule_correlate.go	Warn	CorrelateSolver panic

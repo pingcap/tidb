@@ -96,9 +96,8 @@ impl DomainSessions for Domain {
                 writer: Arc::clone(&self.sysvars),
                 domain: self.binding_session_factory.clone(),
             }),
-            analyze: super::statistics::analyze_service(self),
+            analyze: super::statistics::analyze_handle(self),
             stats: super::statistics::stats_statement_service(self),
-            analyze_plan: super::statistics::analyze_plan_service(self),
             domain: self.binding_session_factory.clone(),
         });
         // Go `GetBindingHandle(sctx)` reads the domain's handle at match time:
@@ -1581,6 +1580,33 @@ impl tidb_domain_core::sys_session::DomainSysSession for ClusterStatsSessionCont
             Ok(())
         })
         .map_err(|error| error.to_string())
+    }
+
+    fn build_info_schema_for_tables(
+        &self,
+        schema_version: i64,
+        ts: u64,
+        tables: Vec<tidb_infoschema::cluster_catalog::TableWithDB>,
+    ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, String> {
+        self.with_session(|session| Ok((*session.node.catalog.build_for_tables(schema_version, ts, tables)).clone()))
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_snapshot_info_schema(&self, schema: Option<&tidb_infoschema::SessionExtendedInfoSchema>) {
+        let _ = self.with_session(|session| {
+            session.node.follower.set_snapshot_info_schema(session.session, schema);
+            Ok(())
+        });
+    }
+
+    fn bind_analyze_stats_handle(&self, handle: Option<tidb_domain_core::sys_session::AnalyzeHandleWithoutCache>) {
+        let _ = self.with_session(|session| {
+            let handle = handle
+                .zip(session.node.cross_ks_store.as_ref())
+                .map(|(handle, target)| super::statistics::new_handle_without_cache(target, handle));
+            session.session.bind_analyze_stats_handle(handle);
+            Ok(())
+        });
     }
 
     fn set_enable_non_prepared_plan_cache(&self, enabled: bool) {

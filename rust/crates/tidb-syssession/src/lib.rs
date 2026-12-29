@@ -234,16 +234,27 @@ impl<C: SessionContext + ?Sized> InternalState<C> {
     }
 }
 
+/// Ends a session that no pool keeps: closes its context, or returns the
+/// session to the source it was borrowed from.
+type Destroy<C> = Box<dyn Fn(&C) + Send + Sync>;
+
 struct InternalSession<C: SessionContext + ?Sized> {
     context: Mutex<Arc<C>>,
+    destroy: Destroy<C>,
     state: Mutex<InternalState<C>>,
 }
 
 impl<C: SessionContext + ?Sized + 'static> InternalSession<C> {
-    fn new(context: Arc<C>, owner: Owner<C>) -> Result<Arc<Self>> {
-        owner.hook.on_became_owner(context.as_ref())?;
+    /// Go `newInternalSession`: a session that is not created is destroyed.
+    fn new(context: Arc<C>, owner: Owner<C>, destroy: Destroy<C>) -> Result<Arc<Self>> {
+        let created = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owner.hook.on_became_owner(context.as_ref())));
+        if !matches!(created, Ok(Ok(()))) {
+            destroy(context.as_ref());
+        }
+        created.unwrap_or_else(|payload| std::panic::resume_unwind(payload))?;
         Ok(Arc::new(Self {
             context: Mutex::new(context),
+            destroy,
             state: Mutex::new(InternalState {
                 owner: Some(owner),
                 sequence: 0,
@@ -416,7 +427,7 @@ impl<C: SessionContext + ?Sized + 'static> InternalSession<C> {
     fn resign_owner_and_close(&self, owner: &Owner<C>) -> Result<()> {
         let context = self.context();
         let resigned = owner.hook.on_resign_owner(context.as_ref());
-        context.close();
+        (self.destroy)(context.as_ref());
         resigned
     }
 
@@ -544,7 +555,7 @@ impl<C: SessionContext + ?Sized + 'static> Session<C> {
     /// Creates a session owned by the returned proxy.
     pub fn new_for_test(context: Arc<C>) -> Result<Self> {
         let owner = owner(Arc::new(SessionOwner));
-        let internal = InternalSession::new(context, owner.clone())?;
+        let internal = InternalSession::new(context, owner.clone(), Box::new(C::close))?;
         Ok(Self { internal, owner })
     }
 
@@ -709,7 +720,7 @@ struct PoolState<C: SessionContext + ?Sized> {
 /// Recyclable pool of system-internal sessions.
 pub struct AdvancedSessionPool<C: SessionContext + ?Sized + 'static = dyn SessionContext> {
     capacity: usize,
-    factory: Arc<dyn Fn() -> Result<Arc<C>> + Send + Sync>,
+    factory: Arc<dyn Fn() -> Result<(Arc<C>, Destroy<C>)> + Send + Sync>,
     owner: Owner<C>,
     state: Mutex<PoolState<C>>,
 }
@@ -740,6 +751,30 @@ impl<C: SessionContext + ?Sized + 'static> AdvancedSessionPool<C> {
     pub fn new(
         capacity: i64,
         factory: impl Fn() -> Result<Arc<C>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_destroy(capacity, move || Ok((factory()?, Box::new(C::close))))
+    }
+
+    /// Go `NewAdvancedSessionPoolFromPool`: borrows sessions from `source`
+    /// and reuses them only within the new pool. Discarding a session
+    /// destroys it in the source instead of closing its context, so the
+    /// source can unregister it. The caller still owns `source`. `cast` views
+    /// a session of the source as one of this pool.
+    pub fn from_pool<S: SessionContext + ?Sized + 'static>(
+        capacity: i64,
+        source: Arc<dyn Pool<S>>,
+        cast: impl Fn(Arc<S>) -> Result<Arc<C>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_destroy(capacity, move || {
+            let borrowed = source.get()?;
+            let context = cast(borrowed.internal.context()).inspect_err(|_| borrowed.close())?;
+            Ok((context, Box::new(move |_: &C| borrowed.close())))
+        })
+    }
+
+    fn with_destroy(
+        capacity: i64,
+        factory: impl Fn() -> Result<(Arc<C>, Destroy<C>)> + Send + Sync + 'static,
     ) -> Self {
         let capacity = if capacity <= 0 || capacity > POOL_MAX_SIZE as i64 {
             assert_unexpected(&format!("invalid capacity: {capacity}"));
@@ -773,21 +808,8 @@ impl<C: SessionContext + ?Sized + 'static> AdvancedSessionPool<C> {
         let internal = match cached {
             Some(internal) => internal,
             None => {
-                let context = (self.factory)()?;
-                let created = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    InternalSession::new(Arc::clone(&context), self.owner.clone())
-                }));
-                match created {
-                    Ok(Ok(internal)) => internal,
-                    Ok(Err(error)) => {
-                        context.close();
-                        return Err(error);
-                    }
-                    Err(payload) => {
-                        context.close();
-                        std::panic::resume_unwind(payload);
-                    }
-                }
+                let (context, destroy) = (self.factory)()?;
+                InternalSession::new(context, self.owner.clone(), destroy)?
             }
         };
         tidb_intest::assert_func(Some(|| self.can_lend(&internal)));
@@ -1480,7 +1502,7 @@ mod tests {
     }
 
     #[test]
-    fn pool_close_is_idempotent_and_rejects_get() {
+    fn test_session_pool_close() {
         let pool = AdvancedSessionPool::new(1, || Ok(Arc::new(MockContext::new())));
         let session = pool.get().unwrap();
         pool.put(&session);
@@ -1491,6 +1513,22 @@ mod tests {
             pool.get(),
             Err(error) if error == SysSessionError::new("session pool closed")
         ));
+
+        // A pool made from another pool destroys the sessions it borrows
+        // instead of returning them.
+        let source = Arc::new(AdvancedSessionPool::new(1, || Ok(Arc::new(MockContext::new()))));
+        let pool = AdvancedSessionPool::from_pool(1, source.clone(), Ok);
+        let idle = pool.get().unwrap();
+        let discard = pool.get().unwrap();
+        let first = idle.internal_context_for_test();
+        let second = discard.internal_context_for_test();
+        let closed = |context: &MockContext| context.closed.load(Ordering::SeqCst);
+        pool.put(&idle);
+        discard.close();
+        assert_eq!((closed(&first), closed(&second)), (0, 1));
+        pool.close();
+        assert_eq!((closed(&first), closed(&second)), (1, 1));
+        assert_eq!(source.size(), 0);
     }
 
     #[test]
@@ -1579,7 +1617,7 @@ mod tests {
     fn transfer_owner_failure_closes_internal_session() {
         let context = Arc::new(MockContext::new());
         let original = owner::<MockContext>(Arc::new(NoopOwner));
-        let internal = InternalSession::new(context.clone(), original.clone()).unwrap();
+        let internal = InternalSession::new(context.clone(), original.clone(), Box::new(MockContext::close)).unwrap();
         let replacement = owner::<MockContext>(Arc::new(FailingOwner));
         assert_eq!(
             internal

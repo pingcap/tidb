@@ -90,7 +90,7 @@ impl<C: SessionContext + ?Sized + 'static> GlobalVarCache<C> {
         &self.instance
     }
 
-    /// Go `SessionManager.GlobalVarRefreshStarted`: whether a first read
+    /// What Go's test export of the session manager answers: whether a first read
     /// started the refresh.
     #[must_use]
     pub fn refresh_started(&self) -> bool {
@@ -212,8 +212,8 @@ impl<C: SessionContext + ?Sized + 'static> GlobalVarCache<C> {
     /// Go `GetTiDBTableValue`.
     fn get_tidb_table_value(&self, name: &str) -> Result<String, String> {
         let rows = self.query(
-            "SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME=%?",
-            &[SqlArg::String(name.as_bytes())],
+            "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?",
+            &[SqlArg::from("mysql"), SqlArg::from("tidb"), SqlArg::String(name.as_bytes())],
         )?;
         sysvar_cache::tidb_table_value(name, &rows).map_err(|error| error.to_string())
     }

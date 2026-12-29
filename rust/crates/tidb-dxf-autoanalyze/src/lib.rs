@@ -23,6 +23,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+mod cross_keyspace;
 mod dispatch;
 mod proto;
 mod scheduler;
@@ -30,7 +31,8 @@ mod task_executor;
 
 pub use dispatch::{new_dispatcher, register, Dispatcher};
 pub use proto::TaskMeta;
-pub use task_executor::GetDomain;
+pub use cross_keyspace::run_cross_keyspace;
+pub use task_executor::Sessions;
 
 /// Go's test export `PlacedTasks`: the number of tasks that hold a place.
 #[must_use]

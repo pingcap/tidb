@@ -1072,6 +1072,13 @@ fn show_analyze_status_reads_persisted_jobs_like_go() {
 fn corrupted_analyze_job_cleanup_matches_go() {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    if tidb_config_kerneltype::is_next_gen() {
+        // A live DXF service node is not a server of the keyspace. Its job must stay.
+        tidb_dxf_storage::get_dxf_svc_task_mgr()
+            .expect("the service's task manager")
+            .init_meta(&tidb_gocontext::Context::background(), "10.0.0.2:4000", "")
+            .expect("the service node");
+    }
     let mut session = stack
         .factory
         .open_session(session_context(79))
@@ -1118,6 +1125,9 @@ fn corrupted_analyze_job_cleanup_matches_go() {
              (7, {old}, 'test', 't', '', 'job', NULL, NULL, 'pending', '10.0.0.1:4000', 7)"
         ),
     );
+    if tidb_config_kerneltype::is_next_gen() {
+        insert(&mut session, format!("(8, {old}, 'test', 't', '', 'job', NULL, NULL, 'pending', '10.0.0.2:4000', 8)"));
+    }
 
     let processes = stack.factory.processes();
     let _analyze = processes.register(
@@ -1162,7 +1172,8 @@ fn corrupted_analyze_job_cleanup_matches_go() {
             ["5", "finished", "1", "1"],
             ["6", "pending", "0", "1"],
             ["7", "pending", "0", "1"],
-        ]
+            ["8", "pending", "0", "1"],
+        ][..if tidb_config_kerneltype::is_next_gen() { 8 } else { 7 }]
     );
     // `update_time` is `ON UPDATE CURRENT_TIMESTAMP`: the rows the batch
     // UPDATE changed (jobs 1 and 4) move on, the others keep theirs (gorun:
@@ -1194,6 +1205,9 @@ fn corrupted_analyze_job_cleanup_matches_go() {
             tidb_stats_handle_autoanalyze::analyze_jobs::CORRUPTED_ANALYZE_JOB_FAILURE,
         ]]
     );
+    if tidb_config_kerneltype::is_next_gen() {
+        assert_eq!(displayed(rows(&mut session, "SELECT state FROM mysql.analyze_jobs WHERE id = 8")), [["pending"]]);
+    }
 }
 
 #[test]

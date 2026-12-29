@@ -20,6 +20,16 @@ use crate::driver::DriverError;
 use crate::adapter::exec_stmt::build;
 use crate::mem_table_retrieval::prepare_execution_plan;
 
+/// Go `executor.Start`: the backend components.
+pub fn start() {
+    tidb_pdhelper::GLOBAL_PD_HELPER.start();
+}
+
+/// Go `executor.Stop`.
+pub fn stop() {
+    tidb_pdhelper::GLOBAL_PD_HELPER.stop();
+}
+
 /// Go `executor.EvalSubqueryFirstRow` (`pkg/executor/select.go:598`): build
 /// the separately evaluated child, pull ONE chunk, and hand back its first
 /// row together with whether any row came back.

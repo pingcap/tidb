@@ -12,6 +12,7 @@ description = "TiDB statistics handle types: Go pkg/statistics/handle/types (Rus
 test = false
 
 [dependencies]
+tidb-model = { path = "../tidb-model" }
 tidb-stats = { path = "../tidb-stats" }
 
 [lints]

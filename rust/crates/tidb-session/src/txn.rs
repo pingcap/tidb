@@ -1107,6 +1107,12 @@ impl Session {
         self.snapshot_schema = Some((ts, schema));
     }
 
+    /// Go `SnapshotInfoschema != nil && SnapshotTS == 0`: statements plan with
+    /// a schema that was given to the session, and read the current data.
+    pub(crate) fn binds_schema_alone(&self) -> bool {
+        matches!(self.snapshot_schema, Some((0, _)))
+    }
+
     /// Go `SessionVars.SnapshotInfoschema`: whether a SET-time snapshot is retained.
     pub fn has_snapshot_info_schema(&self) -> bool {
         self.snapshot_schema.is_some()

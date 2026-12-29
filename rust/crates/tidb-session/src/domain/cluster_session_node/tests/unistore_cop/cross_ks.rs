@@ -59,6 +59,7 @@ fn test_manager() {
             None,
             tidb_domain::global_sysvars::GlobalSysvars::new(),
         )),
+        new_analyzer: Box::new(|_| unreachable!("the test runs no ANALYZE")),
     });
     assert!(create_cross_ks_session(&resources.keyspace, resources.clone(), 991).is_err());
     let mut session = create_cross_ks_session("other-keyspace", resources.clone(), 992).unwrap();

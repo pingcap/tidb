@@ -15,8 +15,8 @@
 //! The approximate table-count cache of Go
 //! `pkg/executor/internal/pdhelper/pd.go`.
 //!
-//! The Go `PDHelper` derives one underscore-delimited table/partition key,
-//! returns cached values with `hasPD = true`, and otherwise invokes its PD or
+//! The Go `PDHelper` derives one key from the keyspace, the table and the
+//! partition, returns cached values with `hasPD = true`, and otherwise invokes its PD or
 //! restricted-SQL loader before inserting the value with a bounded TTL cache.
 //! This leaf preserves that key, hit/miss, TTL, and LRU-capacity contract while
 //! leaving the wall clock, PD/storage client and SQL executor to its callers:
@@ -46,26 +46,28 @@ pub trait ApproximateTableCountProvider: Send + Sync {
     ) -> (f64, bool);
 }
 
-/// Builds the source approximate-count cache key.
-///
-/// This intentionally uses the source's direct underscore join. Escaping or
-/// normalizing names would create a different cache identity and belongs to a
-/// higher-level identifier contract.
+/// Go `approximateTableCountKey`. Table IDs are unique only within a
+/// keyspace, and a next-gen service node analyzes many keyspaces. Keyspace
+/// names can contain "_", so the separator is NUL.
 fn approximate_table_count_key(
+    keyspace: &str,
     table_id: i64,
     db_name: &str,
     table_name: &str,
     partition_name: &str,
 ) -> String {
-    format!("{table_id}_{db_name}_{table_name}_{partition_name}")
+    format!("{keyspace}\0{table_id}\0{db_name}\0{table_name}\0{partition_name}")
 }
+
+/// Go `GlobalPDHelper`.
+pub static GLOBAL_PD_HELPER: std::sync::LazyLock<PDHelper> = std::sync::LazyLock::new(PDHelper::default);
 
 /// Go `pdhelper.PDHelper`: approximate table counts, each cached until it goes
 /// 30 seconds unread.
 pub struct PDHelper {
     cache_for_approximate_table_count_from_storage: Arc<Cache<f64>>,
     /// Go `wg`: the cleanup [`Self::start`] runs.
-    cleanup: Option<tidb_goruntime::proc::JoinHandle<()>>,
+    cleanup: tidb_goruntime::sync::Mutex<Option<tidb_goruntime::proc::JoinHandle<()>>>,
 }
 
 impl Default for PDHelper {
@@ -77,21 +79,31 @@ impl Default for PDHelper {
 
 impl PDHelper {
     fn with_cache(ttl: Duration, capacity: usize) -> Self {
-        Self { cache_for_approximate_table_count_from_storage: Arc::new(Cache::new(ttl, capacity)), cleanup: None }
+        Self { cache_for_approximate_table_count_from_storage: Arc::new(Cache::new(ttl, capacity)), cleanup: Default::default() }
     }
 
-    /// Go `PDHelper.Start`: cleans the cache up until this value drops
-    /// (`Stop`).
-    #[must_use]
-    pub fn start(mut self) -> Self {
+    /// Go `PDHelper.Start`: the background task cleans up the cache.
+    pub fn start(&self) {
+        let mut cleanup = self.cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cleanup.is_some() {
+            return;
+        }
         let cache = Arc::clone(&self.cache_for_approximate_table_count_from_storage);
-        self.cleanup = Some(
+        *cleanup = Some(
             tidb_goruntime::go::Builder::new()
                 .name("pd-helper-cleanup".to_owned())
                 .spawn(move || cache.start())
                 .expect("PD helper cleanup worker must start"),
         );
-        self
+    }
+
+    /// Go `PDHelper.Stop`: stops the background task.
+    pub fn stop(&self) {
+        let cleanup = self.cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(cleanup) = cleanup {
+            self.cache_for_approximate_table_count_from_storage.stop();
+            let _ = cleanup.join();
+        }
     }
 
     /// Go `PDHelper.GetApproximateTableCountFromStorage`: the cached count, or
@@ -100,28 +112,20 @@ impl PDHelper {
     /// cache's lock, so concurrent misses may load one key twice.
     pub fn get_approximate_table_count_from_storage(
         &self,
+        keyspace: &str,
         table_id: i64,
         db_name: &str,
         table_name: &str,
         partition_name: &str,
         load: impl FnOnce() -> (f64, bool),
     ) -> (f64, bool) {
-        let key = approximate_table_count_key(table_id, db_name, table_name, partition_name);
+        let key = approximate_table_count_key(keyspace, table_id, db_name, table_name, partition_name);
         if let Some(count) = self.cache_for_approximate_table_count_from_storage.get(&key) {
             return (count, true);
         }
         let (count, has_pd) = load();
         self.cache_for_approximate_table_count_from_storage.set(&key, count, Duration::ZERO);
         (count, has_pd)
-    }
-}
-
-impl Drop for PDHelper {
-    fn drop(&mut self) {
-        if let Some(cleanup) = self.cleanup.take() {
-            self.cache_for_approximate_table_count_from_storage.stop();
-            let _ = cleanup.join();
-        }
     }
 }
 
@@ -173,7 +177,7 @@ impl ApproximateTableCountProvider for NoPdApproximateTableCounts {
         table: &str,
         partition: &str,
     ) -> (f64, bool) {
-        self.0.get_approximate_table_count_from_storage(physical_id, database, table, partition, || (0.0, false))
+        self.0.get_approximate_table_count_from_storage("", physical_id, database, table, partition, || (0.0, false))
     }
 }
 
@@ -184,10 +188,11 @@ mod tests {
     /// Go `TestTTLCache`.
     #[test]
     fn test_ttl_cache() {
-        let helper = PDHelper::with_cache(Duration::from_millis(100), 2).start();
+        let helper = PDHelper::with_cache(Duration::from_millis(100), 2);
+        helper.start();
         let misses = std::cell::Cell::new(0);
         let get = |id, db: &str, table: &str| {
-            let answer = helper.get_approximate_table_count_from_storage(id, db, table, "partition", || {
+            let answer = helper.get_approximate_table_count_from_storage("ks", id, db, table, "partition", || {
                 misses.set(misses.get() + 1);
                 (1.0, true)
             });
@@ -207,11 +212,19 @@ mod tests {
         get(2, "db1", "table1");
         get(3, "db2", "table2");
         assert_eq!(misses.get(), 7);
+        helper.stop();
     }
 
+    /// Table IDs are unique only within a keyspace, and names can hold "_".
     #[test]
-    fn approximate_table_count_key_preserves_source_join() {
-        assert_eq!(approximate_table_count_key(42, "db", "table", "p0"), "42_db_table_p0");
-        assert_eq!(approximate_table_count_key(-1, "db_with_under", "table", ""), "-1_db_with_under_table_");
+    fn a_count_is_cached_for_its_keyspace_and_names() {
+        let helper = PDHelper::default();
+        let get = |keyspace, db, table, count| {
+            helper.get_approximate_table_count_from_storage(keyspace, 1, db, table, "", || (count, true)).0
+        };
+        assert_eq!(get("ks1", "a_b", "c", 1.0), 1.0);
+        assert_eq!(get("ks2", "a_b", "c", 2.0), 2.0);
+        assert_eq!(get("ks1", "a", "b_c", 3.0), 3.0);
+        assert_eq!(get("ks1", "a_b", "c", 4.0), 1.0);
     }
 }

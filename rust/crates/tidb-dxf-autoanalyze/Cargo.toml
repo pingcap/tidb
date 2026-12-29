@@ -15,6 +15,7 @@ serde.workspace = true
 serde_json.workspace = true
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-domain-core = { path = "../tidb-domain-core" }
+tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }
 tidb-dxf = { path = "../tidb-dxf" }
 tidb-dxf-dxfutil = { path = "../tidb-dxf-dxfutil" }
 tidb-dxf-execute = { path = "../tidb-dxf-execute" }
@@ -25,6 +26,8 @@ tidb-dxf-taskexecutor = { path = "../tidb-dxf-taskexecutor" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-infoschema = { path = "../tidb-infoschema" }
+tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-log = { path = "../tidb-log" }
@@ -37,6 +40,7 @@ tidb-stats-handle-autoanalyze-exec = { path = "../tidb-stats-handle-autoanalyze-
 tidb-stats-handle-logutil = { path = "../tidb-stats-handle-logutil" }
 tidb-stats-handle-types = { path = "../tidb-stats-handle-types" }
 tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
+tidb-syssession = { path = "../tidb-syssession" }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

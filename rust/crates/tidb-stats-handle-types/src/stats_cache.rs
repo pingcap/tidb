@@ -24,6 +24,14 @@ pub trait StatsCache: Send + Sync {
     fn update_stats_cache(&self, tables: Vec<(i64, Arc<Table>)>);
 }
 
+/// Go `types.PhysicalTableStatsGetter`.
+pub trait PhysicalTableStatsGetter: Send + Sync {
+    /// Go `GetPhysicalTableStats`: the statistics of one physical table of
+    /// `table`, a table of database `db`; `None` for a table that has only
+    /// Go's `PseudoTable`.
+    fn get_physical_table_stats(&self, physical_id: i64, table: &tidb_model::TableInfo, db: &str) -> Option<Arc<Table>>;
+}
+
 /// Go `types.StatsCacheLoader`: loads stored statistics into the cache.
 pub trait StatsCacheLoader: Send + Sync {
     /// Go `StatsCacheLoader.Update`: reloads the statistics of the physical

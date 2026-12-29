@@ -617,14 +617,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         for path in &analyze.tables {
             tables.push(self.analyze_table_name(path)?);
         }
-        if let tidb_ast::AnalyzeTarget::Index(_) = &analyze.target {
-            // Go `buildAnalyzeIndex` / `buildAnalyzeAllIndex`.
-            let tbl_info = tables[0].table_info.read().clone();
-            let (physical_ids, _) = get_physical_ids_and_partition_names(&tbl_info, &analyze.partitions)?;
-            if !self.analyze_version_matches_for_physical_ids(&tbl_info, &physical_ids, stats_version) {
-                self.append_analyze_version_overwrite_warning();
-            }
-        }
         self.build_analyze_table(analyze, &tables, &opts, stats_version, &vars)
     }
 
@@ -704,14 +696,22 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         Ok(p)
     }
 
-    /// Go `analyzeVersionMatchesForPhysicalIDs`.
-    fn analyze_version_matches_for_physical_ids(&self, tbl_info: &TableInfo, physical_ids: &[i64], version: i64) -> bool {
-        let Some(session) = self.session_ctx else {
-            return true;
-        };
-        physical_ids
-            .iter()
-            .all(|physical_id| session.analyze_version_matches(*physical_id, tbl_info, version))
+    /// Go `StatsHandle.AnalyzeVersionMatches`.
+    fn analyze_version_matches(&self, tbl_info: &TableInfo, physical_ids: &[i64], version: i64) -> Result<bool, PlanError> {
+        self.session_ctx
+            .map_or(Ok(true), |session| session.analyze_version_matches(physical_ids, tbl_info, version))
+    }
+
+    /// Go `analyzeVersionMatchesForTable`: whether the table already matches
+    /// the requested session version. For partitioned tables it checks the
+    /// global stats and every partition; for non-partitioned tables it checks
+    /// the table stats alone.
+    fn analyze_version_matches_for_table(&self, tbl_info: &TableInfo, requested_version: i64) -> Result<bool, PlanError> {
+        let mut physical_ids = vec![tbl_info.id];
+        if let Some(pi) = tbl_info.get_partition_info() {
+            physical_ids.extend(pi.read().definitions.snapshot().iter().map(|def| def.id));
+        }
+        self.analyze_version_matches(tbl_info, &physical_ids, requested_version)
     }
 
     /// Go `appendAnalyzeVersionOverwriteWarning`.
@@ -757,15 +757,15 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let mut must_analyzed_cols = CalcOnceMap::default();
         let is_partitioned = tbl.table_info.read().get_partition_info().is_some();
         let mut target_physical_ids_version_match =
-            self.analyze_version_matches_for_physical_ids(&tbl.table_info.read(), &physical_ids, version);
+            self.analyze_version_matches(&tbl.table_info.read(), &physical_ids, version)?;
+        if index_flag && !target_physical_ids_version_match {
+            self.append_analyze_version_overwrite_warning();
+        }
         if !is_analyze_table && vars.dynamic_prune && is_partitioned {
             // Dynamic partition analyze later merges all partitions into
             // table-level stats, so the rewrite decision follows the
             // table-level stats.
-            let table_version_matches = self
-                .session_ctx
-                .is_none_or(|session| session.analyze_version_matches_for_table(&tbl.table_info.read(), version));
-            if !table_version_matches {
+            if !self.analyze_version_matches_for_table(&tbl.table_info.read(), version)? {
                 (physical_ids, partition_names) = get_physical_ids_and_partition_names(&tbl.table_info.read(), &[])?;
                 self.append_analyze_warning(
                     "The analyze version from the session is not compatible with the existing statistics of the table. TiDB will analyze all partitions to rewrite the table statistics with the session-selected version".to_owned(),
@@ -1337,7 +1337,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let Some(session) = self.session_ctx else {
             return Ok((analyze_options, ColumnChoice::Default, Vec::new()));
         };
-        let rows = session.exec_restricted_sql(
+        let rows = session.exec_rows_in_stats_pool(
             "select sample_num,sample_rate,buckets,topn,column_choice,column_ids,ndv_rate from mysql.analyze_options where table_id = %?",
             &[tidb_sqlescape::SqlArg::Signed(physical_id)],
         )?;

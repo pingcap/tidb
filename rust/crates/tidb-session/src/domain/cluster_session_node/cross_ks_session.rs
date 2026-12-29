@@ -25,6 +25,9 @@ pub struct CrossKsSessionResources {
     /// Go `Domain.GetKSGlobalVarAccessor`: the target keyspace's global
     /// variables.
     pub global_vars: Arc<tidb_domain_crossks::GlobalVarCache<dyn tidb_dxf_storage::SessionContext>>,
+    /// The analyzer of the target store's tables with a statistics lease.
+    pub new_analyzer:
+        Box<dyn Fn(std::time::Duration) -> Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze> + Send + Sync>,
 }
 
 /// Go `getCrossKSSessionFactory`'s `createCrossKSSession`: target sessions do
@@ -114,6 +117,12 @@ pub(crate) fn create_cross_ks_session_over(
     }));
     session.enable_privilege_bypass();
     session.set_connection_id(connection_id);
+    // The session's own process entry: a system process that KILL reaches
+    // while the session is tracked as one.
+    let process = tidb_sessmgr::ProcessRegistry::default()
+        .register_internal(connection_id, session.current_database().to_owned());
+    process.transaction_observer().use_external_owner();
+    session.attach_process(connection_id, process);
     session.clear_connection_id();
     session.set_info_schema(loaded.clone());
     session.set_plan_cache_schema_version(loaded.schema_meta_version() as u64);

@@ -283,13 +283,24 @@ impl TableStorageStatsProvider for ClusterTableStorageStatsProvider {
     }
 }
 
-/// Go `pdhelper.GlobalPDHelper`: approximate table row counts from PD, cached.
+/// What Go's `pdhelper` takes from the session of the statement.
+enum CountingSession {
+    /// A session of this domain.
+    Domain(Arc<std::sync::OnceLock<Weak<Domain>>>),
+    /// A cross keyspace session: the statement's own pool and schema.
+    CrossKs {
+        keyspace: String,
+        pool: Arc<crate::sys_session::DomainSysSessionPool>,
+        snapshot_info_schema: Option<tidb_infoschema::SessionExtendedInfoSchema>,
+    },
+}
+
+/// Go `pdhelper.GlobalPDHelper` for the store of one session: approximate
+/// table row counts from PD, cached.
 pub struct ClusterApproximateTableCountProvider {
-    /// The node's transactions, which reach PD.
+    /// The store's transactions, which reach PD.
     pub transactions: Arc<dyn ClusterTransactions>,
-    /// Go `domain.GetAnalyzeStatsHandle(sctx).SPool()`'s owner.
-    domain: Arc<std::sync::OnceLock<Weak<Domain>>>,
-    helper: tidb_pdhelper::PDHelper,
+    session: CountingSession,
 }
 
 impl ClusterApproximateTableCountProvider {
@@ -297,10 +308,42 @@ impl ClusterApproximateTableCountProvider {
         transactions: Arc<dyn ClusterTransactions>,
         domain: Arc<std::sync::OnceLock<Weak<Domain>>>,
     ) -> Self {
-        Self {
-            transactions,
-            domain,
-            helper: tidb_pdhelper::PDHelper::default().start(),
+        Self { transactions, session: CountingSession::Domain(domain) }
+    }
+
+    /// The counts of a store that is not this node's own, for a statement
+    /// whose statistics handle has `pool`. A cross keyspace session loads
+    /// only system tables, so the statement's schema names the table.
+    #[must_use]
+    pub fn new_cross_ks(
+        transactions: Arc<dyn ClusterTransactions>,
+        keyspace: String,
+        pool: Arc<crate::sys_session::DomainSysSessionPool>,
+        snapshot_info_schema: Option<tidb_infoschema::SessionExtendedInfoSchema>,
+    ) -> Self {
+        Self { transactions, session: CountingSession::CrossKs { keyspace, pool, snapshot_info_schema } }
+    }
+
+    /// Go `getApproximateTableCountFromStorage`.
+    fn get_approximate_table_count_from_storage(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        tid: i64,
+        db_name: &str,
+        table_name: &str,
+        partition_name: &str,
+    ) -> (f64, bool) {
+        match self.transactions.record_region_stats(ctx, tid) {
+            // If this table is not small, we directly use the count from PD,
+            // since for a small table, it's possible that it's data is in the
+            // same region with part of another large table. Thus, we use the
+            // number of the regions of the table's table KV to decide whether
+            // the table is small.
+            Ok(Some(stats)) if stats.count > 2 => (stats.storage_keys as f64, true),
+            // Otherwise, we use count(*) to calc it's size, since it's very
+            // small, the table data can be filled in no more than 2 regions.
+            Ok(Some(_)) => self.count_table_rows(ctx, db_name, table_name, partition_name),
+            Ok(None) | Err(_) => (0.0, false),
         }
     }
 
@@ -308,37 +351,56 @@ impl ClusterApproximateTableCountProvider {
     fn count_table_rows(
         &self,
         ctx: &tidb_gocontext::Context,
-        database: &str,
-        table: &str,
-        partition: &str,
-    ) -> Option<i64> {
+        db_name: &str,
+        table_name: &str,
+        partition_name: &str,
+    ) -> (f64, bool) {
         use tidb_sqlescape::SqlArg;
         let mut sql = "select count(*) from %n.%n".to_owned();
-        let mut arguments = vec![SqlArg::String(database.as_bytes()), SqlArg::String(table.as_bytes())];
-        if !partition.is_empty() {
+        let mut arguments = vec![SqlArg::from(db_name), SqlArg::from(table_name)];
+        if !partition_name.is_empty() {
             sql.push_str(" partition(%n)");
-            arguments.push(SqlArg::String(partition.as_bytes()));
+            arguments.push(SqlArg::from(partition_name));
         }
         let ctx = tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
-        let session_pool = self.domain.get().and_then(Weak::upgrade).map(|domain| domain.advanced_sys_session_pool());
-        let mut count = None;
-        crate::sys_session::StatsPool { session_pool: session_pool.as_ref() }
-            .call_with_sctx(
-                &mut |sctx| {
-                    let (rows, _) = tidb_stats_handle_util::exec_rows_with_ctx(&ctx, sctx, &sql, &arguments)?;
-                    count = rows.first().and_then(|row| row.first()).map(tidb_datatype::Datum::get_int64);
-                    Ok(())
-                },
-                &[],
-            )
-            .ok()?;
-        count
+        let (pool, snapshot_info_schema) = match &self.session {
+            CountingSession::Domain(domain) => {
+                (domain.get().and_then(Weak::upgrade).map(|domain| domain.advanced_sys_session_pool()), None)
+            }
+            CountingSession::CrossKs { pool, snapshot_info_schema, .. } => {
+                (Some(Arc::clone(pool)), snapshot_info_schema.as_ref())
+            }
+        };
+        let Some(pool) = pool else { return (0.0, false) };
+        let mut rows = Vec::new();
+        let counted = tidb_stats_handle_util::call_with_sctx(
+            pool.as_ref(),
+            |internal_sctx| {
+                // Clear it at the end, because the pool lends the session to
+                // queries on system tables.
+                let _snapshot_info_schema = snapshot_info_schema
+                    .map(|schema| crate::sys_session::with_snapshot_info_schema(internal_sctx, schema));
+                rows = tidb_stats_handle_util::exec_rows_with_ctx(&ctx, internal_sctx, &sql, &arguments)?.0;
+                Ok(())
+            },
+            &[],
+        );
+        // The COUNT(*) would always return one row.
+        let Some(count) = counted.ok().and_then(|()| rows.first()?.first().map(tidb_datatype::Datum::get_int64)) else {
+            return (0.0, false);
+        };
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/executor/internal/pdhelper/afterCountTableRows",
+            &mut (partition_name.to_owned(), count),
+        );
+        (count as f64, true)
     }
 }
 
 impl tidb_pdhelper::ApproximateTableCountProvider
     for ClusterApproximateTableCountProvider
 {
+    /// Go `PDHelper.GetApproximateTableCountFromStorage`.
     fn approximate_table_count(
         &self,
         ctx: &tidb_gocontext::Context,
@@ -347,23 +409,27 @@ impl tidb_pdhelper::ApproximateTableCountProvider
         table: &str,
         partition: &str,
     ) -> (f64, bool) {
-        self.helper.get_approximate_table_count_from_storage(physical_id, database, table, partition, || {
-            let mut region_stats = self.transactions.record_region_stats(ctx, physical_id);
-            // Go `getApproximateTableCountFromStorage`'s
-            // `calcSampleRateByStorageCount`: PD answers one region of a million
-            // keys.
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/pdhelper/calcSampleRateByStorageCount").is_some() {
-                region_stats = Ok(Some(tidb_pdhelper::RegionCountStats { count: 1, storage_keys: 1_000_000 }));
+        // Force the TiDB thinking that there's PD and the count of region is
+        // small.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/pdhelper/calcSampleRateByStorageCount").is_some() {
+            return self.count_table_rows(ctx, database, table, partition);
+        }
+        let domain;
+        let keyspace = match &self.session {
+            CountingSession::Domain(own) => {
+                domain = own.get().and_then(Weak::upgrade);
+                domain.as_ref().map_or("", |domain| domain.store_keyspace())
             }
-            match region_stats {
-                Ok(Some(stats)) if stats.count > 2 => (stats.storage_keys as f64, true),
-                Ok(Some(_)) => {
-                    self.count_table_rows(ctx, database, table, partition)
-                        .map_or((0.0, false), |count| (count as f64, true))
-                }
-                Ok(None) | Err(_) => (0.0, false),
-            }
-        })
+            CountingSession::CrossKs { keyspace, .. } => keyspace,
+        };
+        tidb_pdhelper::GLOBAL_PD_HELPER.get_approximate_table_count_from_storage(
+            keyspace,
+            physical_id,
+            database,
+            table,
+            partition,
+            || self.get_approximate_table_count_from_storage(ctx, physical_id, database, table, partition),
+        )
     }
 }
 
@@ -1506,7 +1572,7 @@ impl Domain {
                 if rows.is_empty() {
                     return Ok(());
                 }
-                let instances = syncer
+                let mut instances = syncer
                     .get_all_server_info()
                     .map_err(crate::sys_session::stats_session_error)?
                     .into_values()
@@ -1517,6 +1583,16 @@ impl Domain {
                         )
                     })
                     .collect::<HashSet<_>>();
+                if tidb_config_kerneltype::is_next_gen() {
+                    // A job can also run on a DXF service node, which is not a server of this keyspace. Its node
+                    // ID is also IP:Port. On a list error the function returns: it marks no live job as failed.
+                    let nodes = tidb_dxf_storage::get_dxf_svc_task_mgr()?
+                        .get_all_nodes(&tidb_kv::with_internal_source_type(
+                            &tidb_gocontext::Context::background(),
+                            tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
+                        ))?;
+                    instances.extend(nodes.into_iter().map(|node| node.id));
+                }
                 let job_ids: Vec<String> = rows
                     .iter()
                     .filter(|row| {
@@ -1803,6 +1879,12 @@ impl Domain {
             self.stats_usage.lease(),
             i64::try_from(lease.as_nanos()).unwrap_or(i64::MAX),
         );
+    }
+
+    /// Go `Handle.Lease`.
+    #[must_use]
+    pub fn stats_lease(&self) -> Duration {
+        Duration::from_nanos(tidb_stats_handle_util::LeaseGetter::lease(self.stats_usage.lease()).max(0) as u64)
     }
 
     /// Go `statsUsageImpl.DumpStatsDeltaToKV`.
@@ -3569,13 +3651,7 @@ impl TiDBTableValues {
 
     /// Go `setTiDBTableValue`: ON/OFF stored as `true`/`false`.
     fn set_tidb_table_value(&self, name: &str, value: &str, comment: &str) -> Result<(), String> {
-        let value = if value.eq_ignore_ascii_case("ON") {
-            "true"
-        } else if value.eq_ignore_ascii_case("OFF") {
-            "false"
-        } else {
-            value
-        };
+        let value = tidb_vardef::option_values::on_off_to_true_false(value);
         // Go `SetTiDBTableValue`: `ExecRestrictedSQL` under
         // `kv.InternalTxnSysVar`.
         let ctx = tikv_client::util::with_internal_source_type(

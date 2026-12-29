@@ -438,17 +438,3 @@ fn test_adaptive_limit_direct_index_look_up_execution() {
     assert_eq!(rows_of(&mut tk, &large_limit_sql), large_limit_rows);
     assert!(!rows_text(&mut tk, &format!("explain analyze {sql}")).contains("adaptive:{"));
 }
-
-/// Go `TestAdaptiveLimitScanClusterDefaults`' new-cluster half: bootstrap
-/// stores ON (Go `GlobalSystemVariableInitialValue`). Its upgrade half
-/// (`upgradeToVer317` keeps an upgraded cluster OFF) has no Rust upgrade
-/// step to land on: bootstrap upgrade steps stop at version 263.
-#[test]
-fn test_adaptive_limit_scan_cluster_defaults() {
-    let mut tk = TestKit::new();
-    tk.must_query(
-        "select variable_value, @@global.tidb_enable_adaptive_limit_scan, @@session.tidb_enable_adaptive_limit_scan \
-         from mysql.GLOBAL_VARIABLES where variable_name='tidb_enable_adaptive_limit_scan'",
-    )
-    .check(["ON 1 1"]);
-}

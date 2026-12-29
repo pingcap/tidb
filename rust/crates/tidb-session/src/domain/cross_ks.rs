@@ -226,6 +226,16 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
                 etcd.clone(),
                 instance_vars,
             )),
+            new_analyzer: {
+                let opener = Arc::new(opener.clone());
+                Box::new(move |stats_lease| {
+                    Arc::new(tidb_executor::cluster_analyze_seam::ClusterAnalyzeWithoutCache::new(
+                        Arc::clone(&opener),
+                        transaction_timeout,
+                        stats_lease,
+                    ))
+                })
+            },
         });
         let pool = new_cross_ks_session_pool(current_keyspace.to_owned(), resources.clone());
         let reload_opener = opener.clone();

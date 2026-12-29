@@ -291,9 +291,11 @@ fn analyze_table_routes_to_the_statistics_seam() {
 
 /// The mock node holds no `mysql.analyze_options`, which Go's planner reads
 /// (`getSavedAnalyzeOpts`) only while `tidb_persist_analyze_options` is on.
-fn without_saved_analyze_options(_node: &MockNode) {
-    // Go `vardef.PersistAnalyzeOptions`, which `SET GLOBAL` sets.
-    tidb_vardef::PERSIST_ANALYZE_OPTIONS.store(false, std::sync::atomic::Ordering::SeqCst);
+fn without_saved_analyze_options(node: &MockNode) {
+    node.sysvars
+        .live
+        .set(tidb_vardef::tidb_vars::TIDB_PERSIST_ANALYZE_OPTIONS, "OFF".to_owned())
+        .expect("a global variable");
 }
 
 /// Opens a connection authenticated as `user`, which is how a test says

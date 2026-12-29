@@ -155,7 +155,7 @@ pub fn analyze_col_task_tables(plan: &Analyze) -> Vec<(String, String)> {
 fn build_analyze<'a>(
     plan: &'a Analyze,
     vars: &AnalyzeStatement,
-    stats: &tidb_stats_handle_syncload::stats_watch::SharedStats,
+    stats: &dyn tidb_stats_handle_types::stats_cache::PhysicalTableStatsGetter,
     approximate_counts: &dyn ApproximateTableCountProvider,
     ctx: &tidb_gocontext::Context,
     stats_pool: &dyn StatsSessionPool,
@@ -188,7 +188,7 @@ fn build_analyze_sampling_pushdown<'a>(
     plan: &'a Analyze,
     task: &'a AnalyzeColumnsTask,
     vars: &AnalyzeStatement,
-    stats: &tidb_stats_handle_syncload::stats_watch::SharedStats,
+    stats: &dyn tidb_stats_handle_types::stats_cache::PhysicalTableStatsGetter,
     approximate_counts: &dyn ApproximateTableCountProvider,
     ctx: &tidb_gocontext::Context,
     stats_pool: &dyn StatsSessionPool,
@@ -210,12 +210,8 @@ fn build_analyze_sampling_pushdown<'a>(
         // Go `getAdjustedSampleRate`.
         let tbl_info = task.tbl_info.read();
         let physical_id = info.table_id.get_statistics_id();
-        let pseudo_cacheable = tbl_info.temp_table_type == tidb_model::TempTableType::NONE
-            && !tidb_filter::is_system_schema(&tidb_hack::go_to_lower(&info.db_name));
         let realtime_count = stats
-            .get_physical_table_stats(physical_id, tbl_info.partition.is_some(), pseudo_cacheable, || {
-                tidb_stats::pseudo_table(&tbl_info, false, true)
-            })
+            .get_physical_table_stats(physical_id, &tbl_info, &info.db_name)
             .map_or(tidb_stats::PSEUDO_ROW_COUNT, |cached| cached.hist_coll.realtime_count);
         let (rate, reason) = automatic_sample_rate(
             Some(realtime_count),
@@ -884,7 +880,7 @@ pub fn analyze_exec_next<S: StoreClient>(
     opener: &TikvStorage<S>,
     plan: &Analyze,
     vars: &AnalyzeStatement,
-    stats: &tidb_stats_handle_syncload::stats_watch::SharedStats,
+    stats: &dyn tidb_stats_handle_types::stats_cache::PhysicalTableStatsGetter,
     approximate_counts: &dyn ApproximateTableCountProvider,
     resource_group: &str,
     timeout: Duration,

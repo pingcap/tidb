@@ -49,6 +49,24 @@ pub trait DomainSysSession:
     /// `GetSessionVars().SnapshotInfoschema = schema`.
     fn bind_snapshot(&self, ts: u64, schema: &tidb_infoschema::SessionExtendedInfoSchema) -> Result<(), String>;
 
+    /// Go `infoschema.BuildForTables(sctx.GetLatestInfoSchema(),
+    /// schemaVersion, ts, tables...)`: the schema of only `tables`, which the
+    /// session's keyspace has at `ts`.
+    fn build_info_schema_for_tables(
+        &self,
+        schema_version: i64,
+        ts: u64,
+        tables: Vec<tidb_infoschema::cluster_catalog::TableWithDB>,
+    ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, String>;
+
+    /// Go `GetSessionVars().SnapshotInfoschema = schema` while `SnapshotTS`
+    /// is 0: the statements plan with `schema` and read the current data.
+    fn set_snapshot_info_schema(&self, schema: Option<&tidb_infoschema::SessionExtendedInfoSchema>);
+
+    /// Go `BindAnalyzeStatsHandle`: supplies a handle for one ANALYZE
+    /// statement on a session without a domain; `None` ends the binding.
+    fn bind_analyze_stats_handle(&self, handle: Option<AnalyzeHandleWithoutCache>);
+
     /// Go `GetSessionVars().EnableNonPreparedPlanCache = enabled`.
     fn set_enable_non_prepared_plan_cache(&self, enabled: bool);
 
@@ -92,6 +110,49 @@ pub fn exec_sql<S: tidb_syssession::SessionContext + ?Sized>(
     );
     tidb_sqlexec::exec_sql(&context, sctx.sql_executor().as_ref(), sql, arguments)
         .map_err(|error| error.to_string())
+}
+
+/// What Go's `analyze.NewHandleWithoutCache` is made from, and the process
+/// its analyze jobs name: a statistics handle whose session has no domain.
+#[derive(Clone)]
+pub struct AnalyzeHandleWithoutCache {
+    /// Go `Handle.SessionPool`.
+    pub pool: Arc<DomainSysSessionPool>,
+    /// Go `leaseGetter.Lease()`.
+    pub stats_lease: std::time::Duration,
+    /// Go `dispatcherJobRecorder.procID`.
+    pub process_id: u64,
+}
+
+/// Go `vars.SnapshotInfoschema = is` with its deferred `= nil`: the binding
+/// ends when the answer drops.
+#[must_use]
+pub fn with_snapshot_info_schema<'a>(
+    sctx: &'a dyn DomainSysSession,
+    schema: &tidb_infoschema::SessionExtendedInfoSchema,
+) -> impl Drop + 'a {
+    struct Clear<'a>(&'a dyn DomainSysSession);
+    impl Drop for Clear<'_> {
+        fn drop(&mut self) {
+            self.0.set_snapshot_info_schema(None);
+        }
+    }
+    sctx.set_snapshot_info_schema(Some(schema));
+    Clear(sctx)
+}
+
+/// Go `domain.BindAnalyzeStatsHandle(sctx, handle)` with its deferred
+/// `restore()`: the binding ends when the answer drops.
+#[must_use]
+pub fn with_analyze_stats_handle(sctx: &dyn DomainSysSession, handle: AnalyzeHandleWithoutCache) -> impl Drop + '_ {
+    struct Restore<'a>(&'a dyn DomainSysSession);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.bind_analyze_stats_handle(None);
+        }
+    }
+    sctx.bind_analyze_stats_handle(Some(handle));
+    Restore(sctx)
 }
 
 /// Go `Domain.AdvancedSysSessionPool()`.

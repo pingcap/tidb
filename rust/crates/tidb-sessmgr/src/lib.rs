@@ -816,9 +816,7 @@ impl ProcessRegistry {
 
     /// Go `Server.KillSysProcesses`: interrupts every system process.
     pub fn kill_sys_processes(&self) {
-        let ids: Vec<u64> =
-            self.systems.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keys().copied().collect();
-        for id in ids {
+        for id in self.get_sys_process_list().into_keys() {
             self.kill_sys_process(id);
         }
     }
@@ -1631,7 +1629,7 @@ impl Drop for ProcessStatementGuard {
 }
 
 impl ProcessGuard {
-    /// Go `session.ShowAsRunning`: shows `sql`, which another node runs while
+    /// `Session::show_as_running`: shows `sql`, which another node runs while
     /// this session waits, until the answer is dropped. The command stays
     /// `Sleep`.
     #[must_use]

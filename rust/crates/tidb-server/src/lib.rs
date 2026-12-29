@@ -252,6 +252,8 @@ fn run_node_with_log(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
     start_system_time_monitor();
     let spill_storage = open_spill_storage(&config)?;
     let memory_arbitrator = MemoryArbitratorAuthority::open(&config)?;
+    tidb_executor::select::start();
+    let _executor_cleanup = ExecutorCleanup;
     tidb_resourcemanager::instance_resource_manager().start();
     let _resource_manager_cleanup = ResourceManagerCleanup;
     tidb_metrics::metricsutil::register_metrics();
@@ -372,6 +374,14 @@ struct TempDirCleanup;
 struct CgroupMonitorCleanup;
 
 struct ResourceManagerCleanup;
+
+struct ExecutorCleanup;
+
+impl Drop for ExecutorCleanup {
+    fn drop(&mut self) {
+        tidb_executor::select::stop();
+    }
+}
 
 impl Drop for CgroupMonitorCleanup {
     fn drop(&mut self) {

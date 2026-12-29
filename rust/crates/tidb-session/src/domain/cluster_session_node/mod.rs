@@ -1575,6 +1575,13 @@ impl<'s> ClusterServerSession<'s> {
             .expect("attach_connection installs the domain's services")
     }
 
+    /// Go `GetAnalyzeStatsHandle(sctx)` where Go dereferences the answer.
+    fn analyze_stats_handle(&self) -> &crate::domain_services::AnalyzeStatsHandle {
+        self.session
+            .analyze_stats_handle()
+            .expect("ANALYZE runs in a session with a statistics handle")
+    }
+
     /// Go `sessiontxn.NewTxnInStmt` (`executor/ddl.go:151`, `simple.go:153`,
     /// `grant.go:144`, `revoke.go:71`): a DDL, account or ANALYZE statement
     /// runs under a session transaction opened at a fresh TSO, and the

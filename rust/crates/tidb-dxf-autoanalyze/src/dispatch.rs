@@ -31,7 +31,7 @@ use tidb_stats_handle_types::stats_cache::StatsCacheLoader;
 use tidb_stats_handle_util::{AutoAnalyzeProcIdGenerator, AutoAnalyzeTracker};
 
 use crate::proto::TaskMeta;
-use crate::task_executor::GetDomain;
+use crate::task_executor::Sessions;
 
 /// Go `cancelRetryInterval`: how long to wait before trying to cancel a task
 /// again.
@@ -41,15 +41,16 @@ const CANCEL_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// wait if this node cannot read the task.
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Go `Register`: registers the auto-analyze task type to DXF.
-pub fn register(get_domain: GetDomain) {
+/// Go `Register`: registers the auto-analyze task type to DXF. `sessions` is
+/// what the step executor asks of the session tier.
+pub fn register(sessions: Sessions) {
     tidb_dxf_scheduler::register_scheduler_factory(
         AUTO_ANALYZE,
         Arc::new(|ctx, task, param| crate::scheduler::new_scheduler(ctx, task, param)),
     );
     tidb_dxf_taskexecutor::register_task_type(
         AUTO_ANALYZE,
-        Arc::new(move |ctx, task, param| crate::task_executor::new_task_executor(ctx, task, param, get_domain)),
+        Arc::new(move |ctx, task, param| crate::task_executor::new_task_executor(ctx, task, param, sessions)),
     );
 }
 

@@ -862,17 +862,6 @@ pub(super) fn get_tidb_external_ts() -> Result<String, VarError> {
     crate::domain_slots::get_external_timestamp().map(|ts| ts.to_string())
 }
 
-/// Go `trueFalseToOnOff`.
-fn true_false_to_on_off(value: String) -> String {
-    if value.eq_ignore_ascii_case("true") {
-        "ON".to_owned()
-    } else if value.eq_ignore_ascii_case("false") {
-        "OFF".to_owned()
-    } else {
-        value
-    }
-}
-
 /// Go `sysvar.go`'s `GetGlobal` of the GC variables, which read the
 /// `tikv_gc_*` rows of `mysql.tidb` through the session's accessor
 /// (`getTiDBTableValue`); `None` for any other variable.
@@ -881,7 +870,10 @@ pub fn get_gc_global<E>(name: &str, get_tidb_table_value: impl Fn(&str) -> Resul
     use tidb_vardef::tidb_vars as vardef;
     // Go `getTiDBTableValue`: the default on an empty result or an error.
     let value = |row: &str, default: &str| {
-        get_tidb_table_value(row).map_or_else(|_| default.to_owned(), true_false_to_on_off)
+        get_tidb_table_value(row).map_or_else(
+            |_| default.to_owned(),
+            |value| tidb_vardef::option_values::true_false_to_on_off(&value).into_owned(),
+        )
     };
     Some(match name {
         vardef::TIDB_GC_ENABLE => value("tikv_gc_enable", "ON"),

@@ -48,6 +48,7 @@ mod aggregates;
 mod add_unique_index_duplicates;
 mod alter_table_answers;
 mod analyzetest;
+mod autoanalyze_cross_keyspace;
 mod autoanalyze_dispatch;
 mod batch_dml;
 mod chunk_allocator;
@@ -1713,7 +1714,7 @@ fn non_serving_tidb_rpc_nodes_are_skipped() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(7304)).expect("session opens");
     rows(&mut session, "use test");
-    let _br = tidb_failpoint::enable_for_test(
+    let br = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
         r#"return(`{"br":{"ddl_id":"br","ip":"","listening_port":4000,"status_port":10080,"version":"8.0.11-TiDB-v8.5.0","disable_rpc":true}}`)"#,
     );
@@ -1722,6 +1723,15 @@ fn non_serving_tidb_rpc_nodes_are_skipped() {
     assert!(slow.is_empty());
     // cluster_info is the address source for config/log/metrics fanout.
     assert!(displayed(rows(&mut session, "select instance from information_schema.cluster_info where type = 'tidb'")).is_empty());
+    drop(br);
+    // The entry of a cross keyspace runtime names a node of another keyspace,
+    // which would run the request there (Go 178446fa89).
+    let _assumed = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+        r#"return(`{"other":{"ddl_id":"other","ip":"","listening_port":4000,"status_port":10080,"version":"8.0.11-TiDB-v8.5.0","assumed_keyspace":"SYSTEM"}}`)"#,
+    );
+    assert!(rows(&mut session, "select * from information_schema.cluster_slow_query").is_empty());
+    assert!(displayed(rows(&mut session, "show warnings")).is_empty());
 }
 
 #[test]

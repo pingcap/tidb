@@ -471,6 +471,7 @@ name	make_mut	2
 name	message_by_code	2
 name	multierr_append	2
 name	new_obj_store_with_recording	2
+name	new_scheduler	2	Go has one newScheduler in each DXF task package
 name	next_key	2
 name	next_power_of_two	3
 name	not_supported	3
@@ -544,6 +545,7 @@ name	sql_with_params	2
 name	stats_meta_count_and_modify_count	2
 name	std_err_msg	2
 name	step_session	2
+name	submit_task	3	Go's autoanalyze.submitTask, importinto.submitTask and handle.SubmitTask are three functions
 name	symmetric_op	2
 name	table_size	2
 name	tidb_opt_int	2
@@ -1120,6 +1122,7 @@ type	tidb-distsql::PagingConfig tidb-kv::Paging	4
 type	tidb-domain-affinity::AffinityGroup tikv-client-rs::AffinityGroup	5
 type	tidb-domain-affinity::AffinityGroupState tikv-client-rs::AffinityGroupState	4
 type	tidb-domain-infosync::ResourceManagerClient tikv-client-rs::ResourceGroupProvider	5
+type	tidb-dxf-autoanalyze::SchedulerImpl tidb-dxf-example::SchedulerImpl	2	Go has one schedulerImpl in each DXF task package
 type	tidb-dxf-execute::SubtaskSummary tidb-dxf-execute::SubtaskSummaryJson	6
 type	tidb-dxf-importinto::CollectConflictsStepExecutor tidb-dxf-importinto::ConflictResolutionStepExecutor	7	Go collectConflictsStepExecutor and conflictResolutionStepExecutor
 type	tidb-dxf-metering::MeteringData tidb-metering-sdk::MeteringData	4
@@ -1288,6 +1291,7 @@ words	tidb-domain-core::with_physical_table_stats tidb-stats-handle::with_physic
 words	tidb-domain-infosync::new tikv-client-rs::default_resource_group	10
 words	tidb-domain::slow_log_threshold tidb-variable::slow_log_threshold	6
 words	tidb-domain::strip_scheme tikv-client-rs::target	5
+words	tidb-dxf-autoanalyze::new_scheduler tidb-dxf-example::new_scheduler	4	Go has one newScheduler in each DXF task package
 words	tidb-dxf-dxfmetric::family tikv-client-rs::collect	8
 words	tidb-dxf-importinto::serialize tidb-model::go_int_key_map	12
 words	tidb-dxf-importinto::serialize tidb-stats-handle-autoanalyze-priorityqueue::serialize_partition_index_ids	11

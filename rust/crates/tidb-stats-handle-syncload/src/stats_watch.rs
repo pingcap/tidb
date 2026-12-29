@@ -215,6 +215,17 @@ impl std::fmt::Debug for SharedStats {
     }
 }
 
+/// The published statistics as ANALYZE reads them.
+impl tidb_stats_handle_types::stats_cache::PhysicalTableStatsGetter for SharedStats {
+    fn get_physical_table_stats(&self, physical_id: i64, table: &tidb_model::TableInfo, db: &str) -> Option<Arc<Table>> {
+        let cacheable = table.temp_table_type == tidb_model::TempTableType::NONE
+            && !tidb_filter::is_system_schema(&tidb_hack::go_to_lower(db));
+        SharedStats::get_physical_table_stats(self, physical_id, table.partition.is_some(), cacheable, || {
+            tidb_stats::pseudo_table(table, false, true)
+        })
+    }
+}
+
 impl SharedStats {
     /// Publishes an initial snapshot, normally the node's startup load.
     pub fn new(snapshot: StatsSnapshot) -> Result<Self, String> {

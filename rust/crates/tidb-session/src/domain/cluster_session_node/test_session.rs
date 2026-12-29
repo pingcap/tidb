@@ -175,7 +175,7 @@ impl<'s> ClusterServerSession<'s> {
             .domain_services()
             .expect("a node session holds its domain's services")
             .clone();
-        services.analyze = super::statistics::analyze_service_over(factory, Arc::clone(&analyze));
+        services.analyze.exec = super::statistics::analyze_service_over(factory, Arc::clone(&analyze));
         self.session.install_domain_services(services);
         super::node_services(self.node.domain()).set_analyze(analyze);
     }

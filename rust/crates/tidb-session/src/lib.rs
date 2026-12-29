@@ -531,6 +531,8 @@ pub struct Session {
     /// What the session's executors reach through Go's `Domain`; `None` for
     /// an in-process session.
     domain_services: Option<crate::domain_services::DomainServices>,
+    /// Go's `analyzeStatsHandleKey` value.
+    bound_analyze_stats_handle: Option<domain_services::AnalyzeStatsHandle>,
     /// Go `Domain.NotifyUpdateAllUsersPrivilege`: the domain's reload of
     /// every user and its announcement to every node of the cluster after
     /// FLUSH PRIVILEGES. `None` for a session with no domain, which reloads
@@ -1219,6 +1221,7 @@ impl Session {
             in_prepare: false,
             from_remote: false,
             domain_services: None,
+            bound_analyze_stats_handle: None,
             privilege_change_notifier: None,
             pending_privilege_users: None,
             context_values: HashMap::new(),
@@ -4009,50 +4012,50 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
         }
     }
 
-    fn exec_restricted_sql(
+    fn exec_rows_in_stats_pool(
         &self,
         sql: &str,
         args: &[tidb_sqlescape::SqlArg],
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_planner_core_base::PlanError> {
-        // Go `kv.InternalTxnStatsForegroundPriority`.
-        tidb_executor::memtable_reader::exec_restricted_sql_over(
+        let Some(handle) = self.analyze_stats_handle() else {
+            return Ok(Vec::new());
+        };
+        // Deliberately not the analyze source: reading saved options is
+        // lightweight metadata work, not the heavy scan that background
+        // throttling targets.
+        let ctx = tidb_kv::with_internal_source_type(
             &tidb_gocontext::Context::background(),
-            self.restricted_sql_executor().as_deref(),
-            "StatsForegroundPriority",
-            sql,
-            args,
-        )
-        .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
+            tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
+        );
+        handle
+            .plan
+            .exec_rows(&ctx, sql, args)
+            .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
     }
 
     fn get_predicate_columns(&self, table: &tidb_model::TableInfo) -> Result<Vec<i64>, tidb_planner_core_base::PlanError> {
-        let Some(services) = self.domain_services() else {
+        let Some(handle) = self.analyze_stats_handle() else {
             return Ok(Vec::new());
         };
-        services
-            .analyze_plan
+        handle
+            .plan
             .get_predicate_columns(table)
             .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
     }
 
-    fn analyze_version_matches(&self, physical_id: i64, table: &tidb_model::TableInfo, version: i64) -> bool {
-        self.domain_services()
-            .is_none_or(|services| services.analyze_plan.analyze_version_matches(physical_id, table, version))
-    }
-
-    fn analyze_version_matches_for_table(&self, table: &tidb_model::TableInfo, version: i64) -> bool {
-        // Go `statsAnalyze.AnalyzeVersionMatchesForTable`: the global stats,
-        // then each partition's.
-        if !self.analyze_version_matches(table.id, table, version) {
-            return false;
-        }
-        let Some(pi) = table.get_partition_info() else {
-            return true;
+    fn analyze_version_matches(
+        &self,
+        physical_ids: &[i64],
+        table: &tidb_model::TableInfo,
+        version: i64,
+    ) -> Result<bool, tidb_planner_core_base::PlanError> {
+        let Some(handle) = self.analyze_stats_handle() else {
+            return Ok(true);
         };
-        let definitions = pi.read().definitions.snapshot();
-        definitions
-            .iter()
-            .all(|def| self.analyze_version_matches(def.id, table, version))
+        handle
+            .plan
+            .analyze_version_matches(physical_ids, table, version)
+            .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
     }
 
     fn is_auto_analyze_process(&self, connection_id: u64) -> bool {
