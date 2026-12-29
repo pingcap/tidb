@@ -249,27 +249,6 @@ pub fn eval_expression_once(
     dual.set_num_virtual_rows(1);
     expression.eval_datum(ctx, dual.get_row(0))
 }
-
-/// Fits a value into a `DECIMAL(precision, scale)` column for storage:
-/// rounds a numeric value to `scale` and range-checks its integer part
-/// (see [`Decimal::fit_precision_scale`]). Returns the rounded value, or
-/// `None` when the integer part overflows (the caller turns that into a
-/// column-out-of-range error). `NULL` and any non-numeric value pass
-/// through unchanged — coercing those is outside this width-check's scope.
-/// Used by `tidb_exec`'s `INSERT`/`UPDATE` column-width validation.
-pub fn fit_decimal_column(value: Datum, precision: u32, scale: u32) -> Option<Datum> {
-    match value {
-        Datum::Decimal(d) => d.fit_precision_scale(precision, scale).map(Datum::Decimal),
-        Datum::Int(i) => Decimal::from_int(i)
-            .fit_precision_scale(precision, scale)
-            .map(Datum::Decimal),
-        Datum::UInt(i) => Decimal::from_uint(i)
-            .fit_precision_scale(precision, scale)
-            .map(Datum::Decimal),
-        other => Some(other),
-    }
-}
-
 /// Evaluates an expression, resolving column references via `cols`.
 pub fn eval_in(expr: &Expr, cols: &dyn Columns) -> Result<Datum, EvalError> {
     let built = column_resolver::rewrite_expr_resolved(expr, &column_resolver::ContextResolver(cols))?;

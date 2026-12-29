@@ -96,13 +96,10 @@ impl From<tidb_table::column::CastError> for ExecError {
 }
 
 /// The Go error a decimal operation returns beside its bounded value.
-impl From<tidb_datatype::DecimalCodecWarning> for ExecError {
+impl From<tidb_datatype::DecimalError> for ExecError {
     #[cold]
-    fn from(error: tidb_datatype::DecimalCodecWarning) -> Self {
-        Self::Eval(EvalError::Conversion(match error {
-            tidb_datatype::DecimalCodecWarning::Overflow => tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
-            tidb_datatype::DecimalCodecWarning::Truncated => tidb_datatype::types_errors::ERR_TRUNCATED.clone(),
-        }))
+    fn from(error: tidb_datatype::DecimalError) -> Self {
+        Self::Eval(EvalError::Conversion(error.to_error()))
     }
 }
 

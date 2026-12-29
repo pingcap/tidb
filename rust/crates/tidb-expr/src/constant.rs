@@ -480,10 +480,8 @@ impl Constant {
 pub(crate) fn constant_decimal_error(error: tidb_datatype::DecimalError) -> EvalError {
     use tidb_datatype::DecimalError;
     EvalError::Conversion(match error {
-        DecimalError::Truncated => tidb_datatype::types_errors::ERR_TRUNCATED.clone(),
-        DecimalError::Overflow => tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
-        DecimalError::BadNumber => tidb_datatype::types_errors::ERR_BAD_NUMBER.clone(),
         DecimalError::TruncatedWrongValue => tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.clone(),
+        error => error.to_error(),
     })
 }
 
@@ -493,22 +491,19 @@ pub(crate) fn constant_decimal_error(error: tidb_datatype::DecimalError) -> Eval
 fn adjust_decimal(value: Datum, target: Option<&FieldType>) -> Result<Datum, EvalError> {
     match (value, target) {
         (Datum::Decimal(value), Some(target)) if i64::from(value.precision_and_frac().1) < target.decimal() => {
-            round_decimal(&value, target.decimal() as i32, true).map(Datum::Decimal)
+            round_decimal(&value, target.decimal() as i32, tidb_datatype::RoundMode::HalfUp).map(Datum::Decimal)
         }
         (value, _) => Ok(value),
     }
 }
 
-/// [`tidb_datatype::Decimal::round_with_error`] with its error as the
+/// [`tidb_datatype::Decimal::round`] with its error as the
 /// expression's.
-pub(crate) fn round_decimal(value: &tidb_datatype::Decimal, scale: i32, round: bool) -> Result<tidb_datatype::Decimal, EvalError> {
-    use tidb_datatype::{DecimalCodecWarning, DecimalError};
-    value.round_with_error(scale, round).map_err(|error| {
-        constant_decimal_error(match error {
-            DecimalCodecWarning::Truncated => DecimalError::Truncated,
-            DecimalCodecWarning::Overflow => DecimalError::Overflow,
-        })
-    })
+pub(crate) fn round_decimal(value: &tidb_datatype::Decimal, scale: i32, mode: tidb_datatype::RoundMode) -> Result<tidb_datatype::Decimal, EvalError> {
+    match value.round(scale, mode) {
+        (rounded, None) => Ok(rounded),
+        (_, Some(error)) => Err(constant_decimal_error(error)),
+    }
 }
 
 /// Borrow the active evaluator's warning sink; no per-conversion warning store.

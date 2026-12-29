@@ -934,18 +934,18 @@ mod tests {
                         (Datum::Int(20241301), FieldTypeCode::LongLong, None),
                         (
                             Datum::Decimal(
-                                tidb_datatype::Decimal::parse_mysql("20240809235959.9").0,
+                                tidb_datatype::Decimal::from_string("20240809235959.9").0,
                             ),
                             FieldTypeCode::NewDecimal,
                             Some("2024-08-10 00:00:00"),
                         ),
                         (
-                            Datum::Decimal(tidb_datatype::Decimal::parse_mysql("0.01").0),
+                            Datum::Decimal(tidb_datatype::Decimal::from_string("0.01").0),
                             FieldTypeCode::NewDecimal,
                             Some("0000-00-00 00:00:00"),
                         ),
                         (
-                            Datum::Decimal(tidb_datatype::Decimal::parse_mysql("0.1").0),
+                            Datum::Decimal(tidb_datatype::Decimal::from_string("0.1").0),
                             FieldTypeCode::NewDecimal,
                             (mode & 1 != 0).then_some("0000-00-00 00:00:00"),
                         ),
@@ -1016,7 +1016,7 @@ mod tests {
                         FieldType::new(FieldTypeCode::Datetime),
                     ));
                     let numeric = Expression::Constant(Constant::new(
-                        Datum::Decimal(tidb_datatype::Decimal::parse_mysql(text).0),
+                        Datum::Decimal(tidb_datatype::Decimal::from_string(text).0),
                         FieldType::new(FieldTypeCode::NewDecimal),
                     ));
                     let (mut left, mut right) = if flip {
@@ -1113,7 +1113,7 @@ mod tests {
                 .with_flen((text.trim_start_matches('-').len() - 1) as i64)
                 .with_decimal(1);
             let mut constant = Constant::new(
-                Datum::Decimal(tidb_datatype::Decimal::parse_mysql(text).0),
+                Datum::Decimal(tidb_datatype::Decimal::from_string(text).0),
                 source,
             );
             constant.subquery_ref_id = 77;

@@ -12,25 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! What TYPE a rewritten expression reports, split out of `rewriter.rs`.
-//!
-//! The rewriter has two jobs: build the expression tree, and stamp each node
-//! with the field type Go's `getFunction` would have given it. This module is
-//! the second job -- the per-builtin result-type table
-//! ([`builtin_return_type`]), the literal type rules Go's
-//! `types.DefaultTypeForValue` applies, and the flen/decimal arithmetic those
-//! two share (`concat_flen`, `string_cast_flen`
-//! and friends).
-//!
-//! It is kept apart from the tree building because a wrong type here is a
-//! chunk-cell panic rather than a wrong answer, so the rules deserve to be
-//! read as one table instead of scattered through the rewrite arms.
+//! The types of a cast's target and of a literal: Go's
+//! `types.DefaultTypeForValue` and `adjustRetFtForCastString`.
 
-use crate::expression::Expression;
 use crate::wrap_cast::set_bin_chs_cln_flag;
 use tidb_datatype::{FieldType, FieldTypeCode};
-use tidb_mysql::consts::MaxLongBlobWidth;
-
 
 /// The result type `CAST(expr AS cast_type)` builds, with its character set
 /// not yet settled (Go `ast.FuncCastExpr.Tp` as the parser leaves it).
@@ -185,6 +171,24 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
     Some(ft)
 }
 
+/// Go `decimalPrecisionToLength`: the characters a DECIMAL of this precision
+/// and scale prints.
+fn decimal_precision_to_length(ft: &FieldType) -> i64 {
+    let precision = ft.flen();
+    let scale = ft.decimal();
+    if precision == tidb_datatype::UNSPECIFIED_LENGTH || scale == tidb_datatype::UNSPECIFIED_LENGTH {
+        return tidb_datatype::UNSPECIFIED_LENGTH;
+    }
+    let mut ret = precision;
+    if scale > 0 {
+        ret += 1;
+    }
+    if !ft.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED) && precision > 0 {
+        ret += 1; // for negative sign
+    }
+    ret.max(1)
+}
+
 /// Go `adjustRetFtForCastString` (`builtin_cast.go`): a `CAST(... AS CHAR)`
 /// target with an unspecified width takes the width of the value the cast
 /// produces, per the argument's family (and `CAST(json AS CHAR)` widens the
@@ -263,22 +267,7 @@ pub fn adjust_ret_ft_for_cast_string(ret_ft: &mut FieldType, arg_ft: &FieldType)
             ret_ft.set_flen(flen);
         }
         tidb_datatype::EvalType::Decimal => {
-            let precision = arg_ft.flen();
-            let scale = arg_ft.decimal();
-            if precision == UNSPECIFIED || scale == UNSPECIFIED {
-                return;
-            }
-            let mut ret = precision;
-            if scale > 0 {
-                ret += 1;
-            }
-            if !arg_ft.has_flag(FieldTypeFlags::UNSIGNED) && precision > 0 {
-                ret += 1; // for negative sign
-            }
-            if ret == 0 {
-                ret = 1;
-            }
-            ret_ft.set_flen(ret);
+            ret_ft.set_flen(decimal_precision_to_length(arg_ft));
         }
         tidb_datatype::EvalType::Datetime | tidb_datatype::EvalType::Timestamp => {
             let mut flen = if arg_ft.code() == FieldTypeCode::Date {
@@ -405,155 +394,12 @@ pub fn binary_literal_type(byte_len: usize, unsigned: bool) -> FieldType {
 /// The return type Go's function class gives `name` over `args`, `None` when
 /// the count or the class refuses them.
 #[cfg(test)]
-pub(crate) fn builtin_return_type(name: &str, args: &[Expression]) -> Option<FieldType> {
+pub(crate) fn builtin_return_type(name: &str, args: &[crate::expression::Expression]) -> Option<FieldType> {
     crate::builtin_registry::verify_args_wrapper(name, args.len()).ok()?;
     let f = crate::builtin::funcs(name)?
         .get_function(&crate::builtin::ColumnsBuildContext(&tidb_exprctx::NoColumns), args.to_vec())
         .ok()?;
     Some(f.get_ret_tp())
-}
-
-pub(crate) fn date_arithmetic_return_type(unit: &str, args: &[Expression]) -> Option<FieldType> {
-    use tidb_datatype::EvalType;
-    let [date, amount] = args else {
-        return None;
-    };
-    let date_type = date.static_type()?;
-    let clock_unit = matches!(
-        unit.to_ascii_uppercase().as_str(),
-        "MICROSECOND"
-            | "SECOND"
-            | "MINUTE"
-            | "HOUR"
-            | "SECOND_MICROSECOND"
-            | "MINUTE_MICROSECOND"
-            | "HOUR_MICROSECOND"
-            | "DAY_MICROSECOND"
-            | "MINUTE_SECOND"
-            | "HOUR_SECOND"
-            | "DAY_SECOND"
-            | "HOUR_MINUTE"
-            | "DAY_MINUTE"
-            | "DAY_HOUR"
-    );
-    let date_unit = matches!(
-        unit.to_ascii_uppercase().as_str(),
-        "DAY"
-            | "WEEK"
-            | "MONTH"
-            | "QUARTER"
-            | "YEAR"
-            | "DAY_MICROSECOND"
-            | "DAY_SECOND"
-            | "DAY_MINUTE"
-            | "DAY_HOUR"
-            | "YEAR_MONTH"
-    );
-    let code = if date_type.code() == FieldTypeCode::Date {
-        if clock_unit {
-            FieldTypeCode::Datetime
-        } else {
-            FieldTypeCode::Date
-        }
-    } else {
-        match date_type.eval_type() {
-            EvalType::Duration if date_unit && !unit.eq_ignore_ascii_case("DAY_MICROSECOND") => {
-                FieldTypeCode::Datetime
-            }
-            EvalType::Duration => FieldTypeCode::Duration,
-            EvalType::Datetime | EvalType::Timestamp => FieldTypeCode::Datetime,
-            _ => FieldTypeCode::VarString,
-        }
-    };
-    let mut result = FieldType::new(code);
-    match code {
-        FieldTypeCode::Date => {
-            result.set_flen(10);
-            result.set_decimal(0);
-        }
-        FieldTypeCode::Datetime | FieldTypeCode::Duration => {
-            let fsp = i64::from(crate::time_fn::calendar::date_add_result_fsp(
-                unit,
-                Some(date_type),
-                amount.static_type(),
-            )?);
-            result.set_decimal(fsp);
-            result.set_flen(
-                if code == FieldTypeCode::Datetime {
-                    19
-                } else {
-                    10
-                } + if fsp == 0 { 0 } else { fsp + 1 },
-            );
-            set_bin_chs_cln_flag(&mut result);
-        }
-        FieldTypeCode::VarString => {
-            result.set_flen(29);
-            result.set_decimal(0);
-        }
-        _ => unreachable!("DATE_ADD result type is closed"),
-    }
-    Some(result)
-}
-
-
-/// The flen an argument carries once `WrapWithCastAsString` has wrapped it,
-/// which is the width `CONCAT` actually sums.
-///
-/// Two Go functions decide it in sequence (`pkg/expression/builtin_cast.go`).
-/// `WrapWithCastAsString` asks for a width: a string argument is not wrapped
-/// at all and keeps its own flen, an integer widens to `MaxIntWidth` whatever
-/// its declared display width (a `BIT(n)` instead asks for its byte count),
-/// a decimal gains three for the sign, the point and a leading zero, and a
-/// float or double asks for nothing because `CAST(f AS CHAR)`'s printed width
-/// is not predictable. `setCastFlen`-style sizing on the cast's own return
-/// type then fills in every width still unasked-for, which is where the
-/// remaining types get theirs.
-///
-/// Captured from Go, one `CONCAT` argument each: `DOUBLE` 370, `FLOAT` 87,
-/// `DATE` 10, `DATETIME` 19, `DATETIME(3)` 23, `TIME(2)` 13, `TINYINT(4)` 20,
-/// `BIT(8)` 1, `DECIMAL(10,2)` 13, `VARCHAR(16)` 16.
-///
-/// Not modeled: a DECIMAL whose own flen is unspecified, where Go computes
-/// `decimalPrecisionToLength`. That leaves the unspecified path below, which
-/// is Go's answer for an argument of genuinely unknown width.
-pub(crate) fn string_cast_flen(ft: &FieldType) -> i64 {
-    use tidb_datatype::EvalType;
-    const UNSPECIFIED: i64 = tidb_datatype::UNSPECIFIED_LENGTH;
-
-    let eval_type = ft.eval_type();
-    let requested = match eval_type {
-        // Already a string: no cast is inserted at all.
-        EvalType::String => return ft.flen(),
-        EvalType::Int if ft.code() == FieldTypeCode::Bit => (ft.flen() + 7) / 8,
-        EvalType::Int => 20,
-        EvalType::Decimal if ft.flen() != UNSPECIFIED => ft.flen() + 3,
-        EvalType::Real => UNSPECIFIED,
-        _ => ft.flen(),
-    };
-    if requested != UNSPECIFIED {
-        return requested;
-    }
-
-    // The cast's return-type sizing, reached only for a width nobody asked for.
-    let with_fraction = |base: i64| {
-        if ft.decimal() > 0 {
-            base + 1 + ft.decimal()
-        } else {
-            base
-        }
-    };
-    match eval_type {
-        // 87 and 370 are Go's own worst-case widths for `%f`-formatted
-        // f32/f64, not MySQL's 12/22 -- TiDB never uses scientific notation.
-        EvalType::Real if ft.code() == FieldTypeCode::Float => 87,
-        EvalType::Real => 370,
-        EvalType::Datetime | EvalType::Timestamp if ft.code() == FieldTypeCode::Date => 10,
-        EvalType::Datetime | EvalType::Timestamp => with_fraction(19),
-        EvalType::Duration => with_fraction(10),
-        EvalType::Json => MaxLongBlobWidth,
-        _ => UNSPECIFIED,
-    }
 }
 
 #[cfg(test)]

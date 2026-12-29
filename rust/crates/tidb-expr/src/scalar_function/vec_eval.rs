@@ -786,7 +786,7 @@ pub(super) fn put(
             column.set_cell_bytes(index, &value.to_ne_bytes())
         }
         Datum::Decimal(value) => {
-            column.set_cell_bytes(index, &value.to_chunk_my_decimal_lossy().to_raw_bytes())
+            column.set_cell_bytes(index, &value.to_my_decimal().to_raw_bytes())
         }
         Datum::Time(value) => column.set_cell_bytes(index, &value.go_raw().to_ne_bytes()),
         Datum::Duration(value) => column.set_cell_bytes(index, &value.nanoseconds().to_ne_bytes()),

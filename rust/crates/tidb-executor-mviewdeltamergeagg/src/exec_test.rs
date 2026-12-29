@@ -691,7 +691,7 @@ fn test_mark_update_touched_rows_by_column_decimal_value_comparison() {
     let compact = MyDecimal::from_string(b"50").0;
     let compact_dec = tidb_datatype::Decimal::from_my_decimal(&compact);
     let (encoded, _) = compact_dec.to_bin(32, 0).unwrap();
-    let padded = tidb_datatype::Decimal::from_bin(&encoded, 32, 0).unwrap().0.to_my_decimal().unwrap();
+    let padded = MyDecimal::from_bin(&encoded, 32, 0).0;
     assert_eq!(std::cmp::Ordering::Equal, padded.compare(&compact));
     let fifty_one = MyDecimal::from_string(b"51").0;
     let rows: Vec<[Option<&MyDecimal>; 2]> = vec![

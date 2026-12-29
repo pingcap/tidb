@@ -1362,12 +1362,12 @@ fn rewrite_value_expr(value: &tidb_ast::ValueExpr) -> Result<Expression, EvalErr
 /// digits, which is what the word buffer leaves for a zero integer
 /// part.
 fn rewrite_decimal_literal(text: &str) -> Result<Expression, EvalError> {
-    let (value, err) = tidb_datatype::Decimal::parse_mysql(text);
+    let (value, err) = tidb_datatype::Decimal::from_string(text);
     // Go's other disposition: a value the buffer cannot hold AT ALL
     // (`ErrDataOutOfRange`) becomes `mysql.DefaultDecimal`, the
     // 65-nine saturation value, rather than the partial parse.
-    let value = if matches!(err, Some(tidb_datatype::DecimalParseError::Overflow)) {
-        tidb_datatype::Decimal::parse_mysql(DEFAULT_DECIMAL_LITERAL).0
+    let value = if matches!(err, Some(tidb_datatype::DecimalError::Overflow)) {
+        tidb_datatype::Decimal::from_string(DEFAULT_DECIMAL_LITERAL).0
     } else {
         value
     };

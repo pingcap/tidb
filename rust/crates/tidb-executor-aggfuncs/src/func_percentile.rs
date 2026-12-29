@@ -258,7 +258,7 @@ percentile_original!(PercentileOriginal4Real, f64, elem: 8,
     append: |chk, ordinal, v| chk.append_float64(ordinal, *v));
 percentile_original!(PercentileOriginal4Decimal, MyDecimal, elem: 40,
     eval: |d| match d {
-        Datum::Decimal(v) => crate::func_sum::my_decimal(&v)?,
+        Datum::Decimal(v) => v.to_my_decimal(),
         _ => return Err(unexpected("decimal")),
     },
     less: |a, b| a.compare(b).is_lt(),

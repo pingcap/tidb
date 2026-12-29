@@ -216,16 +216,14 @@ fn interval(unit: &str, value: Datum, decimal: i64, ctx: &dyn Columns) -> Result
         }
         Datum::Decimal(value) if unit.eq_ignore_ascii_case("SECOND") => value.to_string(),
         Datum::Decimal(value) => {
-            let rounded = value.round_to_i64();
-            if rounded.is_none() {
+            let (rounded, error) = value.round_to_int();
+            if error.is_some() {
                 crate::expression_errors::handle_truncate(
                     ctx,
                     &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &value),
                 )?;
             }
-            rounded
-                .unwrap_or_else(|| value.round_to_i64_saturating())
-                .to_string()
+            rounded.to_string()
         }
         value => {
             let text = tidb_goruntime::GoString::from_bytes(

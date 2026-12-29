@@ -30,13 +30,9 @@ fn offset_forms_and_aggregate_ordering() {
         "1|2;2|3;3|4"
     );
 
-    // ORDER BY a folded aggregate with an explicit group tiebreaker. SUM
-    // folds to a DECIMAL, so assert on the debug form's digit bytes:
-    // group 3 holds "15" (bytes 49,53) and the tie groups hold "3" (49).
-    let ordered = rows(&mut session, "select g, sum(v) from t group by g order by sum(v) desc, g");
-    let groups: Vec<&str> = ordered.split(';').collect();
-    assert_eq!(groups.len(), 3);
-    assert!(groups[0].starts_with("3|") && groups[0].contains("49, 53"), "{ordered}");
-    assert!(groups[1].starts_with("1|") && groups[1].contains("51"), "{ordered}");
-    assert!(groups[2].starts_with("2|") && groups[2].contains("51"), "{ordered}");
+    // ORDER BY an aggregate with an explicit group tiebreaker.
+    assert_eq!(
+        rows(&mut session, "select g, sum(v) from t group by g order by sum(v) desc, g"),
+        "3|Decimal(15);1|Decimal(3);2|Decimal(3)"
+    );
 }

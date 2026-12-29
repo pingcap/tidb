@@ -1387,7 +1387,7 @@ mod tests {
             Datum::Float32(1.0),
             Datum::new_string_datum(bytes),
             Datum::new_bytes_datum(bytes),
-            Datum::new_decimal(Decimal::from_signed_literal("1234.1234")),
+            Datum::new_decimal(Decimal::from_literal("1234.1234")),
             Datum::new_enum(enum_value, Collation::Binary),
         ];
         // Go's sizes on 64-bit: a 72-byte Datum and a 40-byte MyDecimal.
@@ -1423,7 +1423,7 @@ mod tests {
             Datum::Float32(-3.1111111),
             Datum::Real(4.123),
             Datum::Real(f64::INFINITY),
-            Datum::new_decimal(Decimal::from_signed_literal("6.6")),
+            Datum::new_decimal(Decimal::from_literal("6.6")),
             Datum::new_string_datum("abc"),
             Datum::new_collation_string_datum("", Collation::Binary),
             Datum::new_duration(MySqlDuration::from_nanoseconds(11_111, 0).unwrap()),

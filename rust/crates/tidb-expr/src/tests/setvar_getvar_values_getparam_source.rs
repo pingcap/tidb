@@ -575,7 +575,7 @@ fn vectorized_builtin_other_func_representable_arms() {
         ("sv_real", Datum::Real(8.0), FieldType::new(C::Double)),
         (
             "sv_dec",
-            Datum::Decimal(tidb_datatype::Decimal::parse_mysql("900000.000000").0),
+            Datum::Decimal(tidb_datatype::Decimal::from_string("900000.000000").0),
             FieldType::new(C::NewDecimal),
         ),
     ] {

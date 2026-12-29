@@ -94,7 +94,7 @@ impl AvgMerger {
     /// Go's `types.DecimalDiv` and `Round` of one row.
     fn decimal_average(&self, sum: &MyDecimal, count: i64) -> Result<MyDecimal, ExecError> {
         let (avg, error) = Decimal::from_my_decimal(sum)
-            .div_mysql_with_warning(&Decimal::from_int(count), self.div_precision_increment)
+            .decimal_div(&Decimal::from_int(count), self.div_precision_increment)
             .expect("the count is positive");
         if let Some(error) = error {
             return Err(error.into());
@@ -103,8 +103,10 @@ impl AvgMerger {
             tidb_datatype::UNSPECIFIED_LENGTH => tidb_mysql::consts::MaxDecimalScale,
             frac => frac,
         };
-        let avg = avg.round_with_error(frac as i32, true)?;
-        avg.to_my_decimal().map_err(|e| err(format!("{e:?}")))
+        match avg.round(frac as i32, tidb_datatype::RoundMode::HalfUp) {
+            (avg, None) => Ok(avg.to_my_decimal()),
+            (_, Some(error)) => Err(error.into()),
+        }
     }
 }
 

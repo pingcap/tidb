@@ -2,7 +2,7 @@
 //! logical type.
 
 use chrono::{DateTime, TimeZone, Timelike, Utc};
-use tidb_datatype::{from_go_time, Datum, Decimal, MySqlDuration, SessionTimeZone, Time, TimeType};
+use tidb_datatype::{from_go_time, Datum, Decimal, MyDecimal, MySqlDuration, RoundMode, SessionTimeZone, Time, TimeType};
 
 use crate::spark_rebase::{SparkRebaseMicrosLookup, JULIAN_DAY_OF_UNIX_EPOCH, MICROS_PER_DAY};
 
@@ -151,11 +151,12 @@ fn set_time_as_duration(val: i64, unit: TimeUnit, loc: &SessionTimeZone, adjuste
 
 /// Go `setParquetDecimalFromInt64`.
 fn decimal_from_int64(unscaled: i64, scale: i32) -> Result<Datum, String> {
-    let (shifted, warning) = Decimal::from_int(unscaled).shift_mysql(-scale);
-    if warning.is_some() {
-        return Err("parquet decimal value out of range".to_owned());
+    let (shifted, error) = Decimal::from_int(unscaled).shift(-scale);
+    if let Some(error) = error {
+        return Err(error.to_error().to_string());
     }
-    Ok(Datum::Decimal(shifted.truncate_to_scale(scale)))
+    let (value, error) = shifted.round(scale, RoundMode::Truncate);
+    error.map_or(Ok(Datum::Decimal(value)), |error| Err(error.to_error().to_string()))
 }
 
 /// Go `setDatumFromDecimalByte`.
@@ -176,11 +177,8 @@ fn decimal_from_bytes(val: &[u8], scale: i32) -> Result<Datum, String> {
     if val.len() >= MAXIMUM_DECIMAL_BYTES || scale > 81 {
         return Ok(Datum::new_string_datum(get_string_from_parquet_byte(&mut val, scale)));
     }
-    let (dec, warning) = Decimal::from_parquet_array(&mut val, scale);
-    if warning.is_some() {
-        return Err("parquet decimal value out of range".to_owned());
-    }
-    Ok(Datum::Decimal(dec))
+    let (value, error) = MyDecimal::from_parquet_array(&mut val, scale);
+    error.map_or(Ok(Datum::Decimal(value.into())), |error| Err(error.to_error().to_string()))
 }
 
 /// Go `getStringFromParquetByte`: a decimal too wide for `MyDecimal`, as

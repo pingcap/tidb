@@ -2155,7 +2155,7 @@ use tidb_exprctx::Level;
         ] {
             chunk.append_uint64(0, integer);
             chunk.append_string(1, string);
-            let decimal = Decimal::from_literal(decimal).to_my_decimal().unwrap();
+            let decimal = Decimal::from_literal(decimal).to_my_decimal();
             chunk.append_my_decimal(2, &decimal);
             chunk.append_json(3, &BinaryJSON::parse(json).unwrap());
         }
@@ -2247,8 +2247,8 @@ use tidb_exprctx::Level;
         field.set_decimal(14);
         let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 3);
         for dividend in [1, 2, 2] {
-            let value = Decimal::parse_mysql(&format!("{dividend}.0000000000")).0;
-            let value = value.decimal_div(&Decimal::parse_mysql("3.0000000000").0, 4).unwrap();
+            let value = Decimal::from_string(&format!("{dividend}.0000000000")).0;
+            let value = value.decimal_div(&Decimal::from_string("3.0000000000").0, 4).unwrap().0;
             chunk.append_datum(0, &Datum::Decimal(value));
         }
         let warnings = Warnings(Default::default());

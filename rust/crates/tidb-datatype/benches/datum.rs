@@ -46,7 +46,7 @@ fn main() {
         Datum::new_int(1),
         Datum::new_real(1.23),
         Datum::new_string_datum("abcde"),
-        Datum::new_decimal(Decimal::from_signed_literal("1.2345")),
+        Datum::new_decimal(Decimal::from_literal("1.2345")),
         Datum::new_time(timestamp),
     ];
     let equal_values = values.clone();
@@ -64,7 +64,7 @@ fn main() {
         Datum::new_uint(2),
         Datum::new_float32_from_f64(-3.111_111_1),
         Datum::new_real(4.123),
-        Datum::new_decimal(Decimal::from_signed_literal("6.66666")),
+        Datum::new_decimal(Decimal::from_literal("6.66666")),
         Datum::new_string_datum("dklsfjkaslnfwoiewlkfjaslkfjljs"),
         Datum::new_bytes_datum(b"xxxxxxxxxxxxxxxxxxxxxxx"),
         Datum::MinNotNull,

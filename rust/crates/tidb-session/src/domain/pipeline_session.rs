@@ -124,19 +124,17 @@ fn parse_decimal_param<'c>(
     digits: &[u8],
     context: &dyn Fn() -> &'c dyn tidb_exprctx::Columns,
 ) -> Result<Datum, tidb_terror::TerrorError> {
-    use tidb_datatype::{types_errors, DecimalParseError};
+    use tidb_datatype::{types_errors, DecimalError};
     let text = String::from_utf8_lossy(digits);
-    let (value, error) = tidb_datatype::Decimal::parse_mysql(&*text);
+    let (value, error) = tidb_datatype::Decimal::from_string(&*text);
     let Some(error) = error else {
         return Ok(Datum::Decimal(value));
     };
     let error = match error {
-        DecimalParseError::Truncated => types_errors::ERR_TRUNCATED.clone(),
-        DecimalParseError::Overflow => types_errors::ERR_OVERFLOW.clone(),
-        DecimalParseError::BadNumber => types_errors::ERR_BAD_NUMBER.clone(),
-        DecimalParseError::TruncatedWrongValue => {
+        DecimalError::TruncatedWrongValue => {
             types_errors::ERR_TRUNCATED_WRONG_VAL.fast_gen_by_args(&["DECIMAL".into(), text.as_ref().into()])
         }
+        error => error.to_error(),
     };
     let context = context();
     let warnings = tidb_expr::constant::ConversionWarnings(context);

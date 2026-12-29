@@ -1632,11 +1632,7 @@ fn cast_string_as_decimal(
                 &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &text),
             )?;
         } else {
-            let error = match error {
-                DecimalError::Truncated => tidb_datatype::types_errors::ERR_TRUNCATED.clone(),
-                DecimalError::Overflow => tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
-                _ => tidb_datatype::types_errors::ERR_BAD_NUMBER.clone(),
-            };
+            let error = error.to_error();
             match ctx.truncate_level() {
                 crate::Level::Error => return Err(EvalError::Conversion(error)),
                 crate::Level::Warn => {

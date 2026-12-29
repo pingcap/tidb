@@ -107,7 +107,7 @@ fn constant_value(label: char) -> Option<Datum> {
         '1' => Datum::Int(1),
         'x' => Datum::BinaryLiteral(BinaryLiteral::from(vec![0x12])),
         'q' => Datum::String(StringDatum::new("1.5", Collation::Utf8Mb4Bin)),
-        'm' => Datum::Decimal(Decimal::parse_mysql("1.5").0),
+        'm' => Datum::Decimal(Decimal::from_string("1.5").0),
         'e' => Datum::Real(1.5),
         _ => return None,
     })

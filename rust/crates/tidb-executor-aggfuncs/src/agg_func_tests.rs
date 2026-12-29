@@ -439,7 +439,7 @@ fn distinct_update_mem_deltas_with_value(p: &AggTest, value_bytes: i64) -> Vec<i
                     let Datum::Decimal(value) = row.get_datum(0, &p.key_type) else {
                         unreachable!("a decimal column")
                     };
-                    value.to_hash_key().expect("a hash key").0.len() as i64
+                    value.to_hash_key().expect("a hash key").len() as i64
                 }
                 FieldTypeCode::String => GoString::from(row.get_bytes(0).to_vec()).len() as i64,
                 _ => 0,
@@ -648,7 +648,7 @@ fn test_mem_sum() {
 }
 
 fn decimal_text(text: &str) -> Datum {
-    Datum::Decimal(Decimal::parse_mysql(text).0)
+    Datum::Decimal(Decimal::from_string(text).0)
 }
 
 /// Go `TestMergePartialResult4Avg`.

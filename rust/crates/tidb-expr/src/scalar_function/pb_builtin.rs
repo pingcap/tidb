@@ -695,22 +695,9 @@ fn convert_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Re
     if value.is_null() {
         return Ok(Datum::Null);
     }
-    let target = function.args[1].eval_arg(ctx, row)?;
-    let target = crate::coerce::coerce_str_bytes(&target)?.unwrap_or_default();
-    let target = String::from_utf8_lossy(&target).into_owned();
-    let arg_type = function.args[0]
-        .static_type()
-        .cloned()
-        .unwrap_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::VarString));
-    let value = crate::cast::cast_arg_as_string(&value, Some(&arg_type), ctx)?;
-    let explicit_collation = crate::collation_derive::coercibility_of(&function.args[0])
-        == crate::expr_collation::Coercibility::EXPLICIT;
-    let string_type = crate::cast::cast_arg_as_string_type(
-        &arg_type,
-        explicit_collation,
-        ctx.connection_charset_info(),
-    );
-    crate::convert_charset::convert_using(&value, &string_type, &target)
+    let [arg_type, result_type] = [function.args[0].static_type(), function.get_static_type()]
+        .map(|field| field.expect("a built call has its types"));
+    crate::convert_charset::convert_using(&value, arg_type, result_type.charset_name())
 }
 
 /// Go `builtinCoalesceTimeSig` and `builtinCoalesceDurationSig` stamp the
@@ -1556,8 +1543,14 @@ impl PbBuiltin {
         matches!(self.kernel, Kernel::Cast { in_union: true, .. })
     }
 
-    pub(crate) fn is_date_arithmetic(self) -> bool {
-        matches!(self.kernel, Kernel::DateArithmetic { .. })
+    /// The function whose class builds an `AddDate*` or `SubDate*` signature
+    /// in Go's `getSignatureByPB`.
+    pub(crate) fn date_arithmetic_name(self) -> Option<&'static str> {
+        match self.kernel {
+            Kernel::DateArithmetic { subtract: false } => Some("adddate"),
+            Kernel::DateArithmetic { subtract: true } => Some("subdate"),
+            _ => None,
+        }
     }
 
     /// Go signature value operations shared by `eval*` and `vecEval*`.

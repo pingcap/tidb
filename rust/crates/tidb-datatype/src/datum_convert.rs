@@ -663,7 +663,7 @@ impl Datum {
                 });
             }
             Self::Decimal(value) if converted.event.is_some() => {
-                if value.round_to_i64().is_none() {
+                if value.round_to_int().1.is_some() {
                     diagnostics.error(|| ERR_OVERFLOW.clone());
                 } else {
                     diagnostics.numeric_overflow(converted.event.as_ref());
@@ -1357,30 +1357,25 @@ fn produce_decimal_reported(
             });
             return None;
         }
-        let original = value;
-        let rounded = original.round_to_scale(target.decimal() as i32);
-        value = match rounded.fit_precision_scale(target.flen() as u32, target.decimal() as u32) {
-            Some(value) => {
-                if value != original {
-                    diagnostics.warn(|| {
-                        ERR_TRUNCATED_WRONG_VALUE
-                            .generate(crate::types_errors::truncated_wrong_value_text("DECIMAL", &original))
-                    });
-                    event = Some(ScalarConversionEvent::RoundedToScale);
-                }
-                value
-            }
-            None => {
-                diagnostics.error(|| decimal_target_overflow(target));
-                let value = Decimal::max_or_min(
-                    rounded.is_negative(),
-                    target.flen() as u32,
-                    target.decimal() as u32,
-                );
-                event = Some(overflow_event(value.to_string(), target.code()));
-                value
-            }
-        };
+        let (flen, decimal) = (target.flen() as i32, target.decimal() as i32);
+        let old = (value.storage_scale() as i32 > decimal).then_some(value);
+        if value.storage_scale() as i32 != decimal {
+            // Go leaves the error to the check of the integer digits below.
+            value = value.round_to_scale(decimal);
+        }
+        // The integer digits count after the rounding: "99.9999" becomes
+        // "100.000" at scale 3.
+        if flen - decimal < value.significant_integer_digits() {
+            diagnostics.error(|| decimal_target_overflow(target));
+            value = Decimal::new_max_or_min_dec(value.is_negative(), flen, decimal);
+            event = Some(overflow_event(value.to_string(), target.code()));
+        } else if let Some(old) = old.filter(|old| *old != value) {
+            diagnostics.warn(|| {
+                ERR_TRUNCATED_WRONG_VALUE
+                    .generate(crate::types_errors::truncated_wrong_value_text("DECIMAL", &old))
+            });
+            event = Some(ScalarConversionEvent::RoundedToScale);
+        }
     }
     if target.is_unsigned() && value.is_negative() {
         value = value.unsigned_production_zero();
@@ -1605,10 +1600,7 @@ pub fn get_max_value(target: &FieldType) -> Datum {
         | FieldTypeCode::MediumBlob
         | FieldTypeCode::LongBlob => Datum::new_collation_string_datum([250], target.collation()),
         FieldTypeCode::NewDecimal => {
-            Datum::new_decimal(Decimal::from_signed_literal(&max_decimal_text(
-                target.flen().max(0) as usize,
-                target.decimal().max(0) as usize,
-            )))
+            Datum::new_decimal(max_or_min_decimal_of(false, target))
         }
         FieldTypeCode::Duration => {
             Datum::new_duration(MySqlDuration::maximum(0).expect("FSP zero is valid"))
@@ -1666,13 +1658,7 @@ pub fn get_min_value(target: &FieldType) -> Datum {
         | FieldTypeCode::TinyBlob
         | FieldTypeCode::MediumBlob
         | FieldTypeCode::LongBlob => Datum::new_collation_string_datum([1], target.collation()),
-        FieldTypeCode::NewDecimal => Datum::new_decimal(Decimal::from_signed_literal(&format!(
-            "-{}",
-            max_decimal_text(
-                target.flen().max(0) as usize,
-                target.decimal().max(0) as usize
-            )
-        ))),
+        FieldTypeCode::NewDecimal => Datum::new_decimal(max_or_min_decimal_of(true, target)),
         FieldTypeCode::Duration => Datum::new_duration(
             MySqlDuration::from_nanoseconds(crate::MIN_TIME_NANOS, 0)
                 .expect("source minimum duration is valid"),
@@ -1743,11 +1729,14 @@ fn source_kind_bound(source: &Datum, rounding: RoundingType) -> Datum {
         }),
         Datum::Real(_) => Datum::Real(if maximum { f64::MAX } else { -f64::MAX }),
         Datum::Decimal(value) => {
-            let digits = value.coefficient_digits().len().max(1);
-            let scale = value.scale() as usize;
-            let text = max_decimal_text(digits, scale);
-            let signed = if maximum { text } else { format!("-{text}") };
-            Datum::new_decimal(Decimal::from_signed_literal(&signed))
+            // Go takes the integer digits for the scale of the bound.
+            let digits_int = i32::from(value.digits_int());
+            let flen = digits_int + i32::from(value.digits_frac());
+            Datum::new_decimal(Decimal::new_max_or_min_dec(
+                !maximum,
+                flen.min(tidb_mysql::consts::MaxDecimalWidth as i32),
+                digits_int.min(tidb_mysql::consts::MaxDecimalScale as i32),
+            ))
         }
         _ => {
             if maximum {
@@ -1800,12 +1789,11 @@ fn decimal_to_signed(
     upper: i64,
     target: FieldTypeCode,
 ) -> Converted<i64> {
-    let rounded = value.round_to_i64();
-    let raw = rounded.unwrap_or_else(|| value.round_to_i64_saturating());
+    let (raw, error) = value.round_to_int();
     let bounded = crate::convert::converted_result(convert_int_to_int(raw, lower, upper, target));
     Converted {
         value: bounded.value,
-        event: if rounded.is_none() {
+        event: if error.is_some() {
             Some(overflow_event(value.to_string(), target))
         } else {
             bounded.event
@@ -1872,12 +1860,9 @@ fn complete_utf8_prefix(bytes: &[u8], limit: usize) -> usize {
     end
 }
 
-fn max_decimal_text(flen: usize, scale: usize) -> String {
-    let integer = flen.saturating_sub(scale);
-    if scale == 0 {
-        return "9".repeat(integer);
-    }
-    format!("{}.{}", "9".repeat(integer.max(1)), "9".repeat(scale))
+/// Go `NewMaxOrMinDec` for a column's type.
+fn max_or_min_decimal_of(negative: bool, target: &FieldType) -> Decimal {
+    Decimal::new_max_or_min_dec(negative, target.flen().max(0) as i32, target.decimal().max(0) as i32)
 }
 
 fn exact<T>(value: T) -> Converted<T> {
@@ -2147,7 +2132,7 @@ mod tests {
                         ("20240809235959.9999999", Some("2024-08-10 00:00:00")),
                         ("201705051315111.22", None),
                     ] {
-                        let input = Datum::Decimal(Decimal::parse_mysql(text).0);
+                        let input = Datum::Decimal(Decimal::from_string(text).0);
                         let target = FieldType::new(code).with_decimal(fsp);
                         let actual = input.convert_to_in(&target, crate::STRICT_FLAGS, &zone);
                         let case = format!("{zone:?} {code:?} fsp={fsp} input={text}");
@@ -2420,11 +2405,11 @@ mod tests {
             .with_flen(5)
             .with_decimal(2);
         assert_eq!(
-            Datum::new_decimal(Decimal::from_signed_literal("12.345"))
+            Datum::new_decimal(Decimal::from_literal("12.345"))
                 .convert_to(&decimal, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap()
                 .value,
-            Datum::new_decimal(Decimal::from_signed_literal("12.35"))
+            Datum::new_decimal(Decimal::from_literal("12.35"))
         );
     }
 
@@ -2885,7 +2870,7 @@ mod tests {
             let target = FieldType::new(FieldTypeCode::NewDecimal)
                 .with_flen(flen)
                 .with_decimal(scale);
-            let converted = Datum::new_decimal(Decimal::from_signed_literal(input))
+            let converted = Datum::new_decimal(Decimal::from_literal(input))
                 .convert_to(&target, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap();
             assert_eq!(
@@ -3010,5 +2995,11 @@ mod tests {
                 converted.value
             );
         }
+        // Go `NewMaxOrMinDec(true, 3, 3)`: no integer digit.
+        let mut fraction = FieldType::new(FieldTypeCode::NewDecimal);
+        fraction.set_flen(3);
+        fraction.set_decimal(3);
+        assert_eq!(get_min_value(&fraction).as_decimal().unwrap().to_string(), "-0.999");
+        assert_eq!(get_max_value(&fraction).as_decimal().unwrap().to_string(), "0.999");
     }
 }

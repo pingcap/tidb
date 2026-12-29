@@ -532,8 +532,8 @@ mod sel_fast_path_tests {
         field.set_decimal(14);
         let mut chk = Chunk::new(std::slice::from_ref(&field), 5, 5);
         for dividend in 1..=5 {
-            let value = Decimal::parse_mysql(&format!("{dividend}.0000000000")).0;
-            let value = value.decimal_div(&Decimal::parse_mysql("7.0000000000").0, 4).unwrap();
+            let value = Decimal::from_string(&format!("{dividend}.0000000000")).0;
+            let value = value.decimal_div(&Decimal::from_string("7.0000000000").0, 4).unwrap().0;
             chk.append_datum(0, &Datum::Decimal(value));
         }
         let mut column = Column::new(1, field);

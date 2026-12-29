@@ -39,7 +39,7 @@ use tidb_exprctx::context::Columns;
 use tidb_mysql::consts::{MaxDecimalWidth, MaxRealWidth};
 use tidb_proto::tipb::ScalarFuncSig;
 use tidb_datatype::{
-    Datum, Decimal, DecimalCodecWarning, DecimalIntegerWarning, EvalType, FieldType, FieldTypeCode,
+    Datum, Decimal, DecimalError, EvalType, FieldType, FieldTypeCode,
     FieldTypeFlags, UNSPECIFIED_LENGTH, VectorFloat32,
 };
 use tidb_vardef::defaults::DEF_DIV_PRECISION_INCREMENT;
@@ -1019,31 +1019,29 @@ fn decimal_sum(
     function: &ScalarFunction,
     ctx: &dyn Columns,
     symbol: &str,
-    (value, warning): (Decimal, Option<DecimalCodecWarning>),
+    (value, warning): (Decimal, Option<DecimalError>),
 ) -> Result<Datum, EvalError> {
     match warning {
         None => Ok(Datum::Decimal(value)),
-        Some(DecimalCodecWarning::Overflow) => Err(overflow_error(function, "DECIMAL", symbol, ctx)),
-        Some(DecimalCodecWarning::Truncated) => {
-            Err(crate::constant::constant_decimal_error(tidb_datatype::DecimalError::Truncated))
-        }
+        Some(DecimalError::Overflow) => Err(overflow_error(function, "DECIMAL", symbol, ctx)),
+        Some(error) => Err(EvalError::Conversion(error.to_error())),
     }
 }
 
 /// Go `builtinArithmeticPlusDecimalSig`.
 fn plus_decimal(function: &ScalarFunction, ctx: &dyn Columns, a: &Decimal, b: &Decimal) -> Result<Datum, EvalError> {
-    decimal_sum(function, ctx, "+", a.add_mysql(b))
+    decimal_sum(function, ctx, "+", a.decimal_add(b))
 }
 
 /// Go `builtinArithmeticMinusDecimalSig`.
 fn minus_decimal(function: &ScalarFunction, ctx: &dyn Columns, a: &Decimal, b: &Decimal) -> Result<Datum, EvalError> {
-    decimal_sum(function, ctx, "-", a.sub_mysql(b))
+    decimal_sum(function, ctx, "-", a.decimal_sub(b))
 }
 
 /// Go `builtinArithmeticMultiplyDecimalSig`, which ignores `ErrTruncated`.
 fn multiply_decimal(function: &ScalarFunction, ctx: &dyn Columns, a: &Decimal, b: &Decimal) -> Result<Datum, EvalError> {
-    let (product, warning) = a.mul_mysql(b);
-    if warning == Some(DecimalCodecWarning::Overflow) {
+    let (product, warning) = a.decimal_mul(b);
+    if warning == Some(DecimalError::Overflow) {
         return Err(overflow_error(function, "DECIMAL", "*", ctx));
     }
     Ok(Datum::Decimal(product))
@@ -1051,23 +1049,19 @@ fn multiply_decimal(function: &ScalarFunction, ctx: &dyn Columns, a: &Decimal, b
 
 /// Go `builtinArithmeticDivideDecimalSig`.
 fn divide_decimal(function: &ScalarFunction, ctx: &dyn Columns, a: &Decimal, b: &Decimal) -> Result<Datum, EvalError> {
-    if b.is_zero() {
+    let increment = effective_div_precision_increment(ctx.div_precision_increment());
+    let Some((quotient, error)) = a.decimal_div(b, increment) else {
         crate::expression_errors::handle_division_by_zero(ctx)?;
         return Ok(Datum::Null);
-    }
-    let overflow = || overflow_error(function, "DECIMAL", "/", ctx);
-    let scale = a.scale() + effective_div_precision_increment(ctx.div_precision_increment());
-    let (quotient, warning) = a.true_div_with_warning(b, scale).ok_or_else(overflow)?;
-    let (precision, fraction) = quotient.precision_and_frac();
-    match warning {
-        Some(DecimalCodecWarning::Truncated) => handle_decimal_truncate(ctx, &quotient)?,
-        // Go's nine-word buffer holds an integer part of 81 digits.
-        Some(DecimalCodecWarning::Overflow) => return Err(overflow()),
-        None if precision - fraction > 81 => return Err(overflow()),
+    };
+    match error {
+        Some(DecimalError::Truncated) => handle_decimal_truncate(ctx, &quotient)?,
+        Some(DecimalError::Overflow) => return Err(overflow_error(function, "DECIMAL", "/", ctx)),
+        Some(error) => return Err(EvalError::Conversion(error.to_error())),
         None => {
             let decimal = function.get_static_type().map_or(UNSPECIFIED_LENGTH, FieldType::decimal);
-            if i64::from(fraction) < decimal {
-                return Ok(Datum::Decimal(quotient.round_to_scale(decimal as i32)));
+            if i64::from(quotient.precision_and_frac().1) < decimal {
+                return crate::constant::round_decimal(&quotient, decimal as i32, tidb_datatype::RoundMode::HalfUp).map(Datum::Decimal);
             }
         }
     }
@@ -1099,7 +1093,7 @@ fn int_divide_decimal(function: &ScalarFunction, ctx: &dyn Columns, a: &Decimal,
     // or overflow its nine-word buffer. ToInt/ToUint therefore equal exact
     // coefficient division truncated toward zero, including (-1, 0] -> 0.
     if a.storage_scale() <= 3 && a.storage_scale() == b.storage_scale() && increment <= 30 {
-        if let (Some((left, _)), Some((right, _))) = (a.coefficient_i128(), b.coefficient_i128()) {
+        if let (Some((left, _)), Some((right, _))) = (a.to_i128_scaled(), b.to_i128_scaled()) {
             return left
                 .checked_div(right)
                 .and_then(|quotient| {
@@ -1112,33 +1106,24 @@ fn int_divide_decimal(function: &ScalarFunction, ctx: &dyn Columns, a: &Decimal,
                 .ok_or_else(overflow);
         }
     }
-    let (mut quotient, warning) = a
-        .div_mysql_with_warning(b, increment)
-        .expect("nonzero decimal divisor was checked");
-    if warning == Some(DecimalCodecWarning::Truncated) {
-        // MyDecimal.String cannot pad resultFrac beyond the remaining nine-word
-        // buffer after DecimalDiv truncated its fractional storage.
-        let (precision, fraction) = quotient.precision_and_frac();
-        let integer_words = (precision - fraction + 8) / 9;
-        quotient = quotient.truncate_to_scale(((9 - integer_words).max(0) * 9).min(quotient.scale() as i32));
-    }
-    if warning.is_some() {
+    let (quotient, error) = a.decimal_div(b, increment).expect("nonzero decimal divisor was checked");
+    if error.is_some() {
         handle_decimal_truncate(ctx, &quotient)?;
     }
     if unsigned {
-        match quotient.to_u64_trunc() {
+        match quotient.to_uint() {
             // A quotient in (-1, 0] is 0 instead of the error.
-            (_, Some(DecimalIntegerWarning::Overflow))
-                if quotient.to_i64_trunc() == (0, Some(DecimalIntegerWarning::Truncated)) =>
+            (_, Some(DecimalError::Overflow))
+                if quotient.to_int() == (0, Some(DecimalError::Truncated)) =>
             {
                 Ok(Datum::UInt(0))
             }
-            (_, Some(DecimalIntegerWarning::Overflow)) => Err(overflow()),
+            (_, Some(DecimalError::Overflow)) => Err(overflow()),
             (value, _) => Ok(Datum::UInt(value)),
         }
     } else {
-        match quotient.to_i64_trunc() {
-            (_, Some(DecimalIntegerWarning::Overflow)) => Err(overflow()),
+        match quotient.to_int() {
+            (_, Some(DecimalError::Overflow)) => Err(overflow()),
             (value, _) => Ok(Datum::Int(value)),
         }
     }
@@ -1146,11 +1131,14 @@ fn int_divide_decimal(function: &ScalarFunction, ctx: &dyn Columns, a: &Decimal,
 
 /// Go `builtinArithmeticModDecimalSig`.
 fn mod_decimal(ctx: &dyn Columns, a: &Decimal, b: &Decimal) -> Result<Datum, EvalError> {
-    if let Some(remainder) = a.rem_mysql(b) {
-        return Ok(Datum::Decimal(remainder));
+    match a.decimal_mod(b) {
+        Some((remainder, None)) => Ok(Datum::Decimal(remainder)),
+        Some((_, Some(error))) => Err(EvalError::Conversion(error.to_error())),
+        None => {
+            crate::expression_errors::handle_division_by_zero(ctx)?;
+            Ok(Datum::Null)
+        }
     }
-    crate::expression_errors::handle_division_by_zero(ctx)?;
-    Ok(Datum::Null)
 }
 
 /// TiDB preserves a declared decimal division result scale when the session

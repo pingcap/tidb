@@ -237,7 +237,7 @@ fn real_arithmetic(
 fn decimal_string(value: &Datum) -> String {
     match value {
         Datum::Decimal(decimal) => {
-            String::from_utf8_lossy(&decimal.to_chunk_my_decimal_lossy().to_string_bytes()).into_owned()
+            String::from_utf8_lossy(&decimal.to_my_decimal().to_string_bytes()).into_owned()
         }
         other => other.sql_string().unwrap_or_default(),
     }

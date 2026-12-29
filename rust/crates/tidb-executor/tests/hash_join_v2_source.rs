@@ -3351,8 +3351,8 @@ use tidb_charset::Collation;
     cases.push((
         FieldType::new(FieldTypeCode::NewDecimal),
         ColumnType::Decimal,
-        Datum::new_decimal(Decimal::from_signed_literal("1.20")),
-        Datum::new_decimal(Decimal::from_signed_literal("2.50")),
+        Datum::new_decimal(Decimal::from_literal("1.20")),
+        Datum::new_decimal(Decimal::from_literal("2.50")),
     ));
     cases.push((
         FieldType::new(FieldTypeCode::Timestamp),

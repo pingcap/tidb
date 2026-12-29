@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::expression::Expression;
 use super::*;
 use tidb_datatype::Datum;
 use tidb_mysql::consts::{MaxBlobWidth, MaxLongBlobWidth};

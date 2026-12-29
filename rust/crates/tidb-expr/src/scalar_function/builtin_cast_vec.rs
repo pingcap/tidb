@@ -172,7 +172,7 @@ impl CastVec<'_> {
             match error {
                 Some(DecimalError::Overflow) => match ctx.truncate_level() {
                     crate::Level::Error => {
-                        return Err(decimal_cast_error(DecimalError::Overflow));
+                        return Err(EvalError::Conversion(DecimalError::Overflow.to_error()));
                     }
                     crate::Level::Warn => {
                         let expression = super::string_with_ctx(arg, ctx).unwrap_or_default();
@@ -188,10 +188,8 @@ impl CastVec<'_> {
                         tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", tidb_datatype::format_float_g_shortest(value))),
                     ));
                 }
-                Some(DecimalError::BadNumber) => {
-                    return Err(decimal_cast_error(DecimalError::BadNumber));
-                }
                 Some(DecimalError::Truncated) | None => {}
+                Some(error) => return Err(EvalError::Conversion(error.to_error())),
             }
             *dest = produce_decimal(field, decimal, ctx)?;
             Ok(true)
@@ -222,7 +220,7 @@ impl CastVec<'_> {
             let (value, error) = decimal.to_float64();
             if let Some(error) = error {
                 if error != DecimalError::Overflow {
-                    return Err(decimal_cast_error(error));
+                    return Err(EvalError::Conversion(error.to_error()));
                 }
                 ctx.handle_truncate_error(tidb_datatype::types_errors::ERR_OVERFLOW.clone())?;
                 return Ok(false);
@@ -236,33 +234,12 @@ impl CastVec<'_> {
     fn decimal_as_int(&self, result: &mut Column) -> Result<(), EvalError> {
         let Self { function, ctx, input, unsigned, clamp_negative, .. } = *self;
         cast_fixed(function, ctx, input, result, |bytes, dest| {
-            let decimal = decode_decimal(bytes);
-            let mut rounded = decimal;
-            if let Some(error) = decimal.round(&mut rounded, 0, RoundMode::HalfUp) {
-                return Err(decimal_cast_error(error));
-            }
-            let (value, error) = if !unsigned {
-                rounded.to_int()
-            } else if clamp_negative && rounded.is_negative() {
-                (0, None)
-            } else {
-                let (bits, error) = rounded.to_uint();
-                (bits as i64, error)
-            };
-            *dest = value.to_ne_bytes();
-            if let Some(error) = error {
-                match ctx.truncate_level() {
-                    crate::Level::Error => return Err(decimal_cast_error(error)),
-                    crate::Level::Warn => {
-                        ctx.append_go_warning(
-                            &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                            &decimal_int_overflow_warning(bytes),
-                        );
-                    }
-                    crate::Level::Ignore => {}
-                }
-            }
-            Ok(true)
+            let value = decode_decimal(bytes);
+            let (integer, handled) = crate::cast::cast_decimal_as_int(&value, unsigned, clamp_negative, ctx, || {
+                format!("Truncated incorrect DECIMAL value: '{}'", go_struct_text(bytes))
+            });
+            *dest = integer.to_ne_bytes();
+            handled.map(|()| true)
         })
     }
 
@@ -285,7 +262,7 @@ impl CastVec<'_> {
             let Datum::Decimal(value) = value else {
                 unreachable!()
             };
-            *dest = value.to_chunk_my_decimal_lossy().to_raw_bytes();
+            *dest = value.to_my_decimal().to_raw_bytes();
             Ok(())
         })
     }
@@ -325,42 +302,11 @@ impl CastVec<'_> {
     /// Go `builtinCastRealAsIntSig.vecEvalInt`.
     fn real_as_int(&self, result: &mut Column) -> Result<(), EvalError> {
         let Self { function, ctx, input, unsigned, clamp_negative, .. } = *self;
-        let flags = ctx.type_flags();
         cast_fixed(function, ctx, input, result, |bytes, dest| {
             let value = f64::from_ne_bytes(bytes);
-            let converted = if !unsigned {
-                tidb_datatype::convert_float_to_int(
-                    value,
-                    i64::MIN,
-                    i64::MAX,
-                    FieldTypeCode::LongLong,
-                )
-            } else if clamp_negative && value < 0.0 {
-                Ok(0)
-            } else {
-                tidb_datatype::convert_float_to_uint(
-                    flags,
-                    value,
-                    u64::MAX,
-                    FieldTypeCode::LongLong,
-                )
-                .map(|value| value as i64)
-                .map_err(|(value, error)| (value as i64, error))
-            };
-            match converted {
-                Ok(value) => *dest = value.to_ne_bytes(),
-                Err((saturated, _)) => {
-                    *dest = saturated.to_ne_bytes();
-                    let rounded = tidb_datatype::round_float(value);
-                    ctx.handle_truncate_error(
-                        tidb_datatype::types_errors::ERR_OVERFLOW.generate(format!(
-                            "constant {} overflows bigint",
-                            tidb_datatype::format_float_g_shortest(rounded)
-                        )),
-                    )?;
-                }
-            }
-            Ok(true)
+            let (integer, handled) = crate::cast::cast_real_as_int(value, unsigned, clamp_negative, ctx);
+            *dest = integer.to_ne_bytes();
+            handled.map(|()| true)
         })
     }
 
@@ -569,20 +515,12 @@ fn string_datum(bytes: &[u8], field: Option<&FieldType>) -> Datum {
     }
 }
 
-fn decimal_cast_error(error: DecimalError) -> EvalError {
-    use tidb_datatype::types_errors::{ERR_BAD_NUMBER, ERR_OVERFLOW, ERR_TRUNCATED};
-    EvalError::Conversion(match error {
-        DecimalError::Overflow => ERR_OVERFLOW.clone(),
-        DecimalError::Truncated => ERR_TRUNCATED.clone(),
-        _ => ERR_BAD_NUMBER.clone(),
-    })
-}
-
-fn decimal_int_overflow_warning(bytes: [u8; MYDECIMAL_STRUCT_SIZE]) -> String {
+/// Go's `%s` of a `MyDecimal` passed by value, as `vecEvalInt` passes it to
+/// its warning: `String` has a pointer receiver, so `fmt` applies the verb to
+/// the fields, each padded by the message's `%-.128s`.
+fn go_struct_text(bytes: [u8; MYDECIMAL_STRUCT_SIZE]) -> String {
     use std::fmt::Write as _;
 
-    // Go's vector signature passes MyDecimal by value to %-.128s.
-    // String has a pointer receiver, so fmt applies the verb to the fields.
     let [integer, fraction, result_fraction, negative]: [u8; 4] =
         bytes[..4].try_into().expect("decimal header");
     let mut out = format!(
@@ -596,13 +534,7 @@ fn decimal_int_overflow_warning(bytes: [u8; MYDECIMAL_STRUCT_SIZE]) -> String {
         write!(out, "%!s(int32={:0128})", i32::from_ne_bytes(*word)).unwrap();
     }
     out.push_str("]}");
-    tidb_mysql::errors::SqlError::new_f(
-        tidb_mysql::errors::errcode::ErrTruncatedWrongValue,
-        "Truncated incorrect DECIMAL value: '%s'",
-        &[0],
-        &[out.into()],
-    )
-    .message
+    out
 }
 
 /// The warning-free part of Go `ProduceDecWithSpecifiedTp`, on packed words.
@@ -633,10 +565,7 @@ fn produce_decimal(
     } else {
         false
     };
-    if fits {
-        if field.is_unsigned() && decimal.is_negative() {
-            decimal = MyDecimal::from_uint(0);
-        }
+    if fits && !(field.is_unsigned() && decimal.is_negative()) {
         return Ok(decimal.to_raw_bytes());
     }
     let warnings = crate::constant::ConversionWarnings(ctx);
@@ -655,7 +584,7 @@ fn produce_decimal(
         return Err(EvalError::Conversion(error));
     }
     match converted.value {
-        Datum::Decimal(value) => Ok(value.to_chunk_my_decimal_lossy().to_raw_bytes()),
+        Datum::Decimal(value) => Ok(value.to_my_decimal().to_raw_bytes()),
         _ => Err(EvalError::Unsupported("decimal cast result type")),
     }
 }

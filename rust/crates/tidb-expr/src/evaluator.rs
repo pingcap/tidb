@@ -1601,7 +1601,7 @@ mod tests {
         decimal_type.set_decimal(2);
         let mut input = Chunk::new_chunk_with_capacity(&[decimal_type.clone(), long()], 4);
         for (value, int_value) in [("313.99", 313), ("314.00", 314), ("314.01", 315)] {
-            input.append_my_decimal(0, &Decimal::from_literal(value).to_my_decimal().unwrap());
+            input.append_my_decimal(0, &Decimal::from_literal(value).to_my_decimal());
             input.append_int64(1, int_value);
         }
         input.append_null(0);
@@ -1681,7 +1681,7 @@ mod tests {
         ] {
             match value {
                 Some(text) => input
-                    .append_my_decimal(0, &Decimal::from_literal(text).to_my_decimal().unwrap()),
+                    .append_my_decimal(0, &Decimal::from_literal(text).to_my_decimal()),
                 None => input.append_null(0),
             }
             match int_value {

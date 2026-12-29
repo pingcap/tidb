@@ -175,16 +175,6 @@ enum SumValue {
     Decimal(MyDecimal),
 }
 
-/// Go `types.DecimalAdd`.
-fn decimal_add(old: &MyDecimal, delta: &MyDecimal) -> Result<MyDecimal, ExecError> {
-    let (sum, warning) =
-        tidb_datatype::Decimal::from_my_decimal(old).add_mysql(&tidb_datatype::Decimal::from_my_decimal(delta));
-    if let Some(warning) = warning {
-        return Err(warning.into());
-    }
-    sum.to_my_decimal().map_err(|e| err(format!("{e:?}")))
-}
-
 impl SumMerger {
     /// The SUM of the old and delta values of `row_idx`, both present.
     fn add(&self, cols: &SumMergeColumns<'_>, row_idx: usize) -> Result<SumValue, ExecError> {
@@ -198,10 +188,17 @@ impl SumMerger {
             SumKind::Float64 => {
                 SumValue::Float64(cols.old_col.get_float64(row_idx) + cols.delta_col.get_float64(row_idx))
             }
-            SumKind::Decimal => SumValue::Decimal(decimal_add(
-                &cols.old_col.get_my_decimal(row_idx),
-                &cols.delta_col.get_my_decimal(row_idx),
-            )?),
+            SumKind::Decimal => {
+                let mut sum = MyDecimal::default();
+                if let Some(error) = tidb_datatype::decimal_add(
+                    &cols.old_col.get_my_decimal(row_idx),
+                    &cols.delta_col.get_my_decimal(row_idx),
+                    &mut sum,
+                ) {
+                    return Err(error.into());
+                }
+                SumValue::Decimal(sum)
+            }
         })
     }
 

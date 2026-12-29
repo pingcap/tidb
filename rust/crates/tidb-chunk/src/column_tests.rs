@@ -1687,9 +1687,9 @@ fn go_test_my_decimal() {
             let (d, error) = MyDecimal::from_float64(i as f64 * 1.1);
             assert!(error.is_none());
             let (sum, warning) =
-                Decimal::from_my_decimal(cell).add_mysql(&Decimal::from_my_decimal(&d));
+                Decimal::from_my_decimal(cell).decimal_add(&Decimal::from_my_decimal(&d));
             assert!(warning.is_none());
-            *cell = sum.to_chunk_my_decimal().expect("doubled decimal fits");
+            *cell = sum.to_my_decimal();
         }
     });
 

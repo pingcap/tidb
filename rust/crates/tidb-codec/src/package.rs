@@ -307,7 +307,7 @@ pub(crate) fn hash_datum_payload<'a>(
                 value
                     .to_hash_key()
                     .map_err(|_| CodecError::DecimalOutOfRange)?
-                    .0,
+                    .into_vec(),
             )),
         ),
         (FieldTypeCode::Enum, Datum::Enum(value, _))

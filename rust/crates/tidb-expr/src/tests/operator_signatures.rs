@@ -760,7 +760,7 @@ fn decimal_division_reports_codec_truncation_warning() {
 // errno 1690 / SQLSTATE 22003.
 #[test]
 fn test_decimal_err_overflow() {
-    let positive = Decimal::from_signed_literal(&format!("81{}", "0".repeat(79)));
+    let positive = Decimal::from_literal(&format!("81{}", "0".repeat(79)));
     let negative = positive.negate();
     let tenth = Decimal::from_literal("0.1");
 
@@ -819,7 +819,7 @@ fn decimal_integer_division_small_coefficients_match_bounded_kernel() {
                 let a = Decimal::from_scaled_i128(numerator, scale);
                 let b = Decimal::from_scaled_i128(denominator, scale);
                 let (quotient, warning) = a
-                    .div_mysql_with_warning(
+                    .decimal_div(
                         &b,
                         if increment == 0 { 4 } else { increment },
                     )
@@ -830,18 +830,18 @@ fn decimal_integer_division_small_coefficients_match_bounded_kernel() {
                 );
                 for unsigned in [false, true] {
                     let integer = if unsigned {
-                        match quotient.to_u64_trunc() {
-                            (_, Some(tidb_datatype::DecimalIntegerWarning::Overflow))
-                                if quotient.to_i64_trunc()
-                                    != (0, Some(tidb_datatype::DecimalIntegerWarning::Truncated)) =>
+                        match quotient.to_uint() {
+                            (_, Some(tidb_datatype::DecimalError::Overflow))
+                                if quotient.to_int()
+                                    != (0, Some(tidb_datatype::DecimalError::Truncated)) =>
                             {
                                 None
                             }
                             (value, _) => Some(Datum::UInt(value)),
                         }
                     } else {
-                        match quotient.to_i64_trunc() {
-                            (_, Some(tidb_datatype::DecimalIntegerWarning::Overflow)) => None,
+                        match quotient.to_int() {
+                            (_, Some(tidb_datatype::DecimalError::Overflow)) => None,
                             (value, _) => Some(Datum::Int(value)),
                         }
                     };
@@ -1144,7 +1144,7 @@ fn unsigned_and_mixed_mul_match_go_overflow_check() {
 
 #[test]
 fn decimal_mul_uses_bounded_mydecimal_semantics() {
-    let huge = Datum::Decimal(Decimal::from_signed_literal(&format!(
+    let huge = Datum::Decimal(Decimal::from_literal(&format!(
         "1{}",
         "0".repeat(60)
     )));
@@ -1153,15 +1153,15 @@ fn decimal_mul_uses_bounded_mydecimal_semantics() {
         Err(out_of_range("DECIMAL", BinaryOp::Mul, &huge, &huge))
     );
 
-    let left = Datum::Decimal(Decimal::from_signed_literal(
+    let left = Datum::Decimal(Decimal::from_literal(
         "-0.0000000000000000000000000000000000000000000000000017382578996420603",
     ));
-    let right = Datum::Decimal(Decimal::from_signed_literal(
+    let right = Datum::Decimal(Decimal::from_literal(
         "-13890436710184412000000000000000000000000000000000000000000000000000000000000",
     ));
     assert_eq!(
         eval_binary(BinaryOp::Mul, left, right),
-        Ok(Datum::Decimal(Decimal::from_signed_literal(
+        Ok(Datum::Decimal(Decimal::from_literal(
             "0.000000000000000000000000000000"
         )))
     );

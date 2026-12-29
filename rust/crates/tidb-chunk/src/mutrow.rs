@@ -382,7 +382,7 @@ fn make_mut_row_bytes_column(bytes: &[u8]) -> Column {
 /// `MutRow` does not introduce a new overflow panic at this boundary.
 ///
 fn my_decimal_of(decimal: &tidb_datatype::Decimal) -> MyDecimal {
-    decimal.to_chunk_my_decimal_lossy()
+    decimal.to_my_decimal()
 }
 
 /// Go `makeMutRowColumn`: a one-row column holding `value`.

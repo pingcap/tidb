@@ -135,9 +135,7 @@ pub(in crate::scalar_function) fn from_unixtime_row(
 ) -> Result<Datum, EvalError> {
     let value = match &values[0] {
         Datum::Null => return Ok(Datum::Null),
-        Datum::Decimal(value) => value
-            .to_my_decimal()
-            .map_err(crate::constant::constant_decimal_error)?,
+        Datum::Decimal(value) => value.to_my_decimal(),
         _ => return Err(EvalError::Unsupported("FROM_UNIXTIME over a non-decimal argument")),
     };
     let fsp = function

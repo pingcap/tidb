@@ -893,12 +893,12 @@ mod tests {
                 Datum::UInt(255),
             ),
             (
-                Datum::Decimal(crate::Decimal::parse_mysql("-0.1").0),
+                Datum::Decimal(crate::Decimal::from_string("-0.1").0),
                 FieldType::new(FieldTypeCode::Tiny).with_added_flags(FieldTypeFlags::UNSIGNED),
                 Datum::UInt(0),
             ),
             (
-                Datum::Decimal(crate::Decimal::parse_mysql("9223372036854775808.1").0),
+                Datum::Decimal(crate::Decimal::from_string("9223372036854775808.1").0),
                 FieldType::new(FieldTypeCode::LongLong),
                 Datum::Int(i64::MAX),
             ),

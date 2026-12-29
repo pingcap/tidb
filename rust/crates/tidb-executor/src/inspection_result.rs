@@ -89,7 +89,7 @@ fn get_float64(row: &[Datum], index: usize) -> f64 {
     match row.get(index) {
         Some(Datum::Real(value)) => *value,
         Some(Datum::Decimal(value)) => {
-            let bytes = value.to_chunk_my_decimal_lossy().to_raw_bytes();
+            let bytes = value.to_my_decimal().to_raw_bytes();
             f64::from_le_bytes([
                 bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
             ])

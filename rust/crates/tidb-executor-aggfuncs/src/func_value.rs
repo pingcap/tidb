@@ -163,7 +163,7 @@ impl ValueEvaluator {
             (ValueKind::Int, Datum::UInt(v)) => chk.append_int64(col_idx, *v as i64),
             (ValueKind::Float32, Datum::Float32(v)) => chk.append_float32(col_idx, *v as f32),
             (ValueKind::Float64, Datum::Real(v)) => chk.append_float64(col_idx, *v),
-            (ValueKind::Decimal, Datum::Decimal(v)) => chk.append_my_decimal(col_idx, &crate::func_sum::my_decimal(v)?),
+            (ValueKind::Decimal, Datum::Decimal(v)) => chk.append_my_decimal(col_idx, &v.to_my_decimal()),
             (ValueKind::Time, Datum::Time(v)) => chk.append_time(col_idx, *v),
             (ValueKind::Duration, Datum::Duration(v)) => chk.append_duration(col_idx, *v),
             (ValueKind::String, Datum::String(text)) => chk.append_bytes(col_idx, text.bytes()),

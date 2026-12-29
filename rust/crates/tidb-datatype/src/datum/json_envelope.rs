@@ -20,7 +20,7 @@
 
 use super::{Datum, DatumKind, DatumValueError};
 use crate::{
-    BinaryJSON, BinaryLiteral, Collation, Decimal, MySqlDuration, MysqlEnum, MysqlSet, Time,
+    BinaryJSON, BinaryLiteral, Collation, MyDecimal, MySqlDuration, MysqlEnum, MysqlSet, Time,
 };
 
 impl Datum {
@@ -54,7 +54,7 @@ impl Datum {
                 insert_bytes(&mut object, value.as_bytes())
             }
             Self::Decimal(value) => {
-                object.insert("mydecimal".to_owned(), value.mysql_json_value());
+                object.insert("mydecimal".to_owned(), value.marshal_json());
             }
             Self::Duration(value) => {
                 insert_i64(&mut object, value.nanoseconds());
@@ -131,8 +131,8 @@ impl Datum {
                     )
                 })
                 .and_then(|value| {
-                    Decimal::from_mysql_json_value(value)
-                        .map(Self::new_decimal)
+                    MyDecimal::unmarshal_json(value)
+                        .map(|value| Self::new_decimal(value.into()))
                         .map_err(DatumValueError::Comparison)
                 }),
             9 => MySqlDuration::from_nanoseconds(
@@ -242,7 +242,7 @@ mod tests {
             Datum::Float32(f64::from(1.23_f32)),
             Datum::Real(1.23),
             Datum::Real(f64::NEG_INFINITY),
-            Datum::new_decimal(Decimal::from_signed_literal("1.2345")),
+            Datum::new_decimal(Decimal::from_literal("1.2345")),
             Datum::new_string_datum("abcde"),
             Datum::new_collation_string_datum("abcde", Collation::Binary),
             Datum::new_duration(MySqlDuration::from_nanoseconds(1, 0).unwrap()),

@@ -816,7 +816,7 @@ fn test_cast_functions_time_to_decimal_saturates() {
         &ctx,
     )
     .unwrap();
-    let want = Decimal::parse_mysql("99999.99").0;
+    let want = Decimal::from_string("99999.99").0;
     assert_eq!(out, Datum::Decimal(want));
 }
 

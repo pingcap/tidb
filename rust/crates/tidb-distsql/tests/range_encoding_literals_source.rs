@@ -190,7 +190,7 @@ fn index_ranges_to_kv_ranges_charges_go_key_capacities() {
         high_exclude: true,
     };
     assert_eq!(charge(&[lone]), 198);
-    let decimal = Datum::Decimal(tidb_datatype::Decimal::parse_mysql("12.345").0);
+    let decimal = Datum::Decimal(tidb_datatype::Decimal::from_string("12.345").0);
     assert_eq!(charge(&[range(vec![decimal.clone()], vec![decimal], false, false)]), 145);
 }
 
