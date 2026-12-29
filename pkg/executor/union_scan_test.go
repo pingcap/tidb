@@ -181,6 +181,28 @@ func TestUnionScanForMemBufferReader(t *testing.T) {
 		tk.MustQuery("select * from t1 use index(idx2);").Check(testkit.Rows("1 2 1"))
 		tk.MustExec("admin check table t1;")
 	}
+
+	// Keys of ENUM and SET columns are ordered by their numeric values, not by their names.
+	tk.MustExec("drop table if exists te, tc")
+	tk.MustExec("create table te (id int primary key, e enum('low','med','high'), s set('z','y','x'), v int, key ie(e), key idx_s(s))")
+	tk.MustExec("create table tc (e enum('low','med','high'), s set('z','y','x'), v int, primary key (e, s) clustered)")
+	tk.MustExec("insert into te values (1,'low','z',1),(2,'med','y',2)")
+	tk.MustExec("insert into tc values ('low','z',1),('med','y',2),('high','z',3)")
+	tk.MustExec("begin")
+	tk.MustExec("insert into te values (3,'high','x',3)")
+	tk.MustExec("insert into tc values ('high','x',4)")
+	tk.MustQuery("select id from te use index(ie) order by e").Check(testkit.Rows("1", "2", "3"))
+	tk.MustQuery("select id from te use index(ie) order by e desc").Check(testkit.Rows("3", "2", "1"))
+	tk.MustQuery("select e from te use index(ie) order by e limit 1").Check(testkit.Rows("low"))
+	tk.MustQuery("select id from te use index(idx_s) order by s").Check(testkit.Rows("1", "2", "3"))
+	tk.MustQuery("select id from te use index(idx_s) order by s desc").Check(testkit.Rows("3", "2", "1"))
+	tk.MustQuery("select v from tc order by e, s").Check(testkit.Rows("1", "2", "3", "4"))
+	tk.MustQuery("select v from tc order by e desc, s desc").Check(testkit.Rows("4", "3", "2", "1"))
+	tk.MustExec("update te set v = 99 order by e desc limit 1")
+	tk.MustExec("commit")
+	tk.MustQuery("select id, v from te order by id").Check(testkit.Rows("1 1", "2 2", "3 99"))
+	tk.MustExec("admin check table te")
+	tk.MustExec("admin check table tc")
 }
 
 func TestIssue53951(t *testing.T) {
