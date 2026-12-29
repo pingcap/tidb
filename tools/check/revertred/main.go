@@ -644,12 +644,13 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 
 	var buildFail bool
 	var buildLines []string
-	var plainLines []string
+	rawLines := strings.Split(rawOut, "\n")
+	plainLines := make([]string, 0, len(rawLines))
 	ranSet := map[string]bool{}
 	failedSet := map[string]bool{}
 	hasPanic := false
 
-	for _, line := range strings.Split(rawOut, "\n") {
+	for _, line := range rawLines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
