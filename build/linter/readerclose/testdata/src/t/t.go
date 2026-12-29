@@ -370,3 +370,69 @@ func goodLocalSliceClosed(ctx context.Context, s Storage) error {
 	defer rs[0].Close()
 	return nil
 }
+
+func goodCallbackSliceAndStruct(ctx context.Context, s Storage) error {
+	r1, err := s.Open(ctx, "cb1.csv")
+	if err != nil {
+		return err
+	}
+	callbacks := []func(){func() { _ = r1.Close() }}
+	defer callbacks[0]()
+
+	r2, err := s.Open(ctx, "cb2.csv")
+	if err != nil {
+		return err
+	}
+	cb := struct{ fn func() }{fn: func() { _ = r2.Close() }}
+	defer cb.fn()
+	return nil
+}
+
+func badMapOverwrittenKey(ctx context.Context, s Storage, other objectio.Reader) error {
+	r, err := s.Open(ctx, "m_overwrite.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	m := map[string]objectio.Reader{"x": r}
+	m["x"] = other
+	defer m["x"].Close()
+	return nil
+}
+
+type customMapKey string
+
+func goodMapInterfaceKey(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "m_any.csv")
+	if err != nil {
+		return err
+	}
+	m := map[any]objectio.Reader{}
+	m[any("x")] = r
+	defer m[any("x")].Close()
+	return nil
+}
+
+func badMapDistinctInterfaceKeyTypes(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "m_any_diff.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	m := map[any]objectio.Reader{}
+	m[any(customMapKey("x"))] = r
+	defer m[any("x")].Close()
+	return nil
+}
+
+func wrapViaStash(r objectio.Reader) *holder {
+	h := &holder{}
+	stash(h, r)
+	return h
+}
+
+func goodWrapViaStash(ctx context.Context, s Storage) (*holder, error) {
+	r, err := s.Open(ctx, "wrap_stash.csv")
+	if err != nil {
+		return nil, err
+	}
+	return wrapViaStash(r), nil
+}
