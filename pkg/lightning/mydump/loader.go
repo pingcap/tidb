@@ -700,10 +700,7 @@ func (s *mdLoaderSetup) sampleParquetFiles(ctx context.Context, infos []*FileInf
 		file := largest[table].FileMeta
 		rows, rowSize, err := parquetfile.SampleStatisticsFromParquet(ctx, file.Path, s.loader.GetStore())
 		if err != nil {
-			logutil.Logger(ctx).Error("fail to sample parquet row size", zap.String("category", "loader"),
-				zap.String("path", file.Path), zap.String("schema", table.Schema), zap.String("table", table.Name),
-				zap.Stringer("type", file.Type), zap.Error(err))
-			return parquetInfo{}, errors.Trace(err)
+			return parquetInfo{}, errors.Annotatef(err, "sample parquet file '%s' of table %s failed", file.Path, table.String())
 		}
 		return parquetInfo{rowSize, float64(file.FileSize) / (rowSize * float64(rows))}, nil
 	})
