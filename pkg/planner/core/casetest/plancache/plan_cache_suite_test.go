@@ -362,6 +362,7 @@ func TestPreparedPlanCachePlanSelectionRegressions(t *testing.T) {
 	runPreparedPlanCacheLeftJoinRangeScan(t, tk)
 	runPreparedPlanCacheInlJoinRangeScan(t, tk)
 	runPreparedPlanCachePointGetSafety(t, tk)
+	runPreparedPlanCacheCNFSubsetRange(t, tk)
 
 	t.Run("OnDuplicateUpdateExpressionReuseKey", testPlanCacheKeyIncludesOnDuplicateUpdateExpressionReuse)
 }
@@ -552,6 +553,46 @@ func runPreparedPlanCacheInvalidRange(t *testing.T, tk *testkit.TestKit) {
 	tk.MustExec("execute st using @l, @r")
 	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
 	tk.MustExec("deallocate prepare st")
+}
+
+func runPreparedPlanCacheCNFSubsetRange(t *testing.T, tk *testkit.TestKit) {
+	tk.MustExec("use test")
+	const two = "((a = ? and b > 3) or (a = ? and b > 5))"
+	cases := []struct {
+		where      string
+		warm, next []int
+		rows       []string
+	}{
+		{"a > ? and " + two, []int{1, 2, 4}, []int{3, 2, 4}, []string{"2"}},
+		{"a >= ? and " + two, []int{1, 2, 4}, []int{3, 2, 4}, []string{"2"}},
+		{"a between ? and ? and " + two, []int{1, 5, 2, 4}, []int{3, 5, 2, 4}, []string{"2"}},
+		{"a >= 2 and " + two, []int{2, 4}, []int{1, 4}, []string{"2"}},
+		{two + " and ((a = ? and b < 7) or (a = ? and b < 8))", []int{2, 4, 2, 4}, []int{1, 4, 1, 4}, []string{"2", "3"}},
+	}
+	for _, typ := range []string{"int", "varchar(10)"} {
+		tk.MustExec("drop table if exists t_cnf_subset_range")
+		tk.MustExec(fmt.Sprintf("create table t_cnf_subset_range (id int primary key, a %s, b int, key idx_ab(a, b))", typ))
+		tk.MustExec("insert into t_cnf_subset_range values (1, '2', 4), (2, '4', 6), (3, '1', 4)")
+		for _, c := range cases {
+			tk.MustExec(fmt.Sprintf(`prepare st from "select id from t_cnf_subset_range use index(idx_ab) where %s order by id"`, c.where))
+			execute := func(vals []int) *testkit.Result {
+				params := make([]string, 0, len(vals))
+				for i, v := range vals {
+					value := fmt.Sprintf("'%d'", v)
+					if typ == "int" {
+						value = fmt.Sprint(v)
+					}
+					tk.MustExec(fmt.Sprintf("set @p%d = %s", i, value))
+					params = append(params, fmt.Sprintf("@p%d", i))
+				}
+				return tk.MustQuery("execute st using " + strings.Join(params, ","))
+			}
+			execute(c.warm)
+			execute(c.next).Check(testkit.Rows(c.rows...))
+			tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+			tk.MustExec("deallocate prepare st")
+		}
+	}
 }
 
 func runPreparedPlanCacheDisableEnable(t *testing.T, tk *testkit.TestKit) {
