@@ -173,6 +173,7 @@ impl CommandCounters {
         }
     }
 
+    /// Go `CachedQueryTotalCountBySQLType` beside the count of the command.
     fn count(&mut self, code: u8, group: &str, sql_type: QuerySqlType, failed: bool) {
         let typed = self.by_sql_type[sql_type as usize].get_or_insert_with(|| {
             let (command, group) = (cmd_to_string(code), Self::group_label(code, group));

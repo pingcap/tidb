@@ -14,8 +14,9 @@
 
 //! Geometry columns, against the answers a Go TiDB recorded in
 //! `testdata/fix_a57_go.txt` (`pkg/ddl/db_integration_test.go`'s
-//! `TestGeometryColumn*`, `tiflash_replica_test.go`'s
-//! `TestSetTiFlashReplicaForGeometryColumn`).
+//! `TestGeometryColumnDefault`, `TestGeometryColumnIndex`,
+//! `TestGeometryColumnModify` and `TestGeometryGeneratedColumnCastAsJSON`,
+//! `tiflash_replica_test.go`'s `TestSetTiFlashReplicaForGeometryColumn`).
 
 use super::sql_kit::*;
 use super::{cop_backed_stack, testkit};

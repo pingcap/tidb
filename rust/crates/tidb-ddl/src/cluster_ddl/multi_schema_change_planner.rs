@@ -753,6 +753,7 @@ impl MultiSchemaPlanner {
             in_degree[edge.to] += 1;
             successors[edge.from].push(edge.to);
         }
+        // Go `mscNode.sortPriority`, then the specification's position.
         let ranked = |n: usize| Reverse((matches!(specs[n], AlterTableAction::RenameColumn(_)), n));
         let mut ready: BinaryHeap<_> = (0..specs.len()).filter(|n| in_degree[*n] == 0).map(ranked).collect();
         let mut order = Vec::with_capacity(specs.len());

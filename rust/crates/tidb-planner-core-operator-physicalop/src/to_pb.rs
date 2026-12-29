@@ -127,7 +127,8 @@ fn to_pb_field_type_with_check(ft: &tidb_datatype::FieldType, store_type: StoreT
     expr_to_pb::to_pb_field_type_with_check(ft, store_type).map_err(PlanError::internal)
 }
 
-/// Go `util.GetPushDownCtxFromBuildPBContext`: the push-down context over the
+/// Go `util.GetPushDownCtxFromBuildPBContext` and
+/// `NewPushDownContextFromSessionVars`: the push-down context over the
 /// operator's input row.
 struct PushDownCtx<'a, 'b> {
     ctx: &'a BuildPbContext<'b>,

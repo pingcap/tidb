@@ -49,7 +49,7 @@ pub const GO_EMPTY_POINT_GET_PLAN_SIZE: i64 = 504;
 /// Go `emptyBatchPointGetPlanSize`.
 pub const GO_EMPTY_BATCH_POINT_GET_PLAN_SIZE: i64 = 568;
 /// Go `model.EmptyColumnInfoSize`.
-pub const GO_EMPTY_COLUMN_INFO_SIZE: i64 = 344;
+pub const GO_EMPTY_COLUMN_INFO_SIZE: i64 = 352;
 /// Go `pushedDownLimitSize`.
 const GO_PUSHED_DOWN_LIMIT_SIZE: i64 = 16;
 /// Go `unsafe.Sizeof(ast.SelectLockInfo{})`.

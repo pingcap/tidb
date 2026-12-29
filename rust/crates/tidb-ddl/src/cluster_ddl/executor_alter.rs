@@ -630,7 +630,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
     }
 
     /// Go master `executor.addMaterializedViewLogColumns`: an ADD COLUMN of
-    /// the log per base column, typed as the log keeps it
+    /// the log per base column (`materializedViewLogColumnSpec`), typed as the log keeps it
     /// (`FieldTypeForMaterializedViewLogColumn`), after `after` (the last
     /// tracked column) or first. Several run as one multi-schema change whose
     /// sub-jobs are built in reverse, so the public order is the list's; none

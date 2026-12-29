@@ -338,7 +338,11 @@ pub fn parse_test(text: &str) -> Result<Vec<Item>, String> {
         // lines, so a continuation line's indentation never reaches the
         // server -- nor the column name it derives from the SQL text
         // (`elt(4, "hello", "中文",\n"tidb")`).
-        buffer.push(trimmed);
+        //
+        // The `query` command runs, and echoes, the rest of its line. It lets
+        // a script write a statement that starts with a command's name.
+        let statement = if buffer.is_empty() { trimmed.strip_prefix("query").filter(|rest| rest.starts_with(' ')) } else { None };
+        buffer.push(statement.unwrap_or(trimmed));
         if !trimmed.ends_with(';') {
             continue;
         }
@@ -742,6 +746,15 @@ mod tests {
         // And the recording, which writes nothing for either bare `;`, aligns.
         let aligned = align(&items, "insert into t values (1);\nselect a;\na\n1\n").unwrap();
         assert_eq!(aligned[1].1, vec!["a", "1"]);
+    }
+
+    #[test]
+    fn the_query_command_runs_and_echoes_the_rest_of_its_line() {
+        let items = parse_test("query QUERY WATCH REMOVE 1;\nselect 1;\n").unwrap();
+        let blocks = align(&items, " QUERY WATCH REMOVE 1;\nselect 1;\n1\n1\n").unwrap();
+        assert_eq!(blocks[0].0.echo_lines(), ["QUERY WATCH REMOVE 1;"]);
+        assert!(blocks[0].1.is_empty());
+        assert_eq!(blocks[1].1, ["1", "1"]);
     }
 
     #[test]

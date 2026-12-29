@@ -1233,7 +1233,8 @@ impl TxnManager {
             session.finish_txn_fair_locking(true);
             return nothing_written(runaway);
         }
-        // Go `doCommit`: the execution was cancelled after its last request.
+        // Go `doCommit` under `WriteChecker.CommitContext`: the execution was
+        // cancelled after its last request.
         if let Some(runaway) = runaway.filter(|runaway| runaway.execution().is_cancelled()) {
             self.abandon_autocommit_txn(session, transaction);
             return Err(crate::statement_lifecycle::handle_pending_sql_killer_signal(session)

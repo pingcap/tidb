@@ -602,6 +602,7 @@ fn adjust_var(var_name: &str, var_val: OptVarValue) -> Result<OptVarValue, Drive
         (ExploreVar::Ratio(_), OptVarValue::Float(v)) if v <= 0.0 => OptVarValue::Float(0.1),
         (ExploreVar::Ratio(_), OptVarValue::Float(v)) if v + 0.1 > 1.0 => OptVarValue::Float(v),
         (ExploreVar::Ratio(_), OptVarValue::Float(v)) => OptVarValue::Float(v + 0.1),
+        // Go `flipSwitch`.
         (ExploreVar::Switch(_), OptVarValue::Bool(v)) => OptVarValue::Bool(!v),
         (_, value) => unreachable!("{var_name} never holds {value:?}"),
     })

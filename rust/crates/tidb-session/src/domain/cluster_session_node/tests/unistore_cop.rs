@@ -208,6 +208,7 @@ mod tiflash_attach;
 mod tiflash_partition;
 mod trace_events;
 mod transaction_tests;
+mod db_integration_test;
 mod starter_bootstrap_file;
 mod statement_edges;
 mod statement_locks;

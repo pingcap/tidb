@@ -190,6 +190,7 @@ pub(crate) fn supports_write_runaway(
     let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(dml) = physical else {
         return false;
     };
+    // Go `session.IsPipelinedDML`.
     let pipelined = ctx
         .session_txn_future()
         .is_some_and(|session| session.bulk_dml_enabled() && session.use_pipelined_dml(ctx, is, false).is_some());

@@ -1767,6 +1767,44 @@ mod tests {
         assert_eq!(second.encode_to_vec(), go["cached_second_task"]);
     }
 
+    /// Go `TestDispatchLocalCTECounts`: a fragment that reads one shared CTE
+    /// and produces another takes both counts of each address it goes to, and
+    /// a missing count is an error, not a zero.
+    #[test]
+    fn test_dispatch_local_cte_counts() {
+        let mut dag = tipb::Executor {
+            tp: Some(ExecType::TypeCteSink as i32),
+            cte_sink: Some(Box::new(tipb::CteSink {
+                cte_id: 2,
+                child: Some(Box::new(tipb::Executor {
+                    tp: Some(ExecType::TypeCteSource as i32),
+                    cte_source: Some(tipb::CteSource { cte_id: 1, ..Default::default() }),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let count = |sink_num, source_num| CteLocalCount { sink_num, source_num };
+        let mut counts = [
+            HashMap::from([(1, count(1, 2)), (2, count(2, 1))]),
+            HashMap::from([(1, count(2, 1)), (2, count(1, 2))]),
+        ];
+        let stores = HashMap::new();
+        let mut helper = mock_task_zone_info_helper(false, "", "", &stores);
+        for local in &counts {
+            helper.fill_task_info(&mut dag, Some(local)).unwrap();
+            let sink = dag.cte_sink.as_ref().unwrap();
+            assert_eq!((sink.cte_sink_num, sink.cte_source_num), (local[&2].sink_num, local[&2].source_num));
+            let source = sink.child.as_ref().unwrap().cte_source.as_ref().unwrap();
+            assert_eq!((source.cte_sink_num, source.cte_source_num), (local[&1].sink_num, local[&1].source_num));
+        }
+        counts[0].remove(&1);
+        let error = helper.fill_task_info(&mut dag, Some(&counts[0])).unwrap_err();
+        assert_eq!(error, "missing local counts for MPP shared CTE 1");
+        assert!(helper.fill_task_info(&mut dag, None).is_err());
+    }
+
     fn summary(executor_id: &str, rows: u64) -> tipb::ExecutorExecutionSummary {
         tipb::ExecutorExecutionSummary {
             time_processed_ns: Some(1),

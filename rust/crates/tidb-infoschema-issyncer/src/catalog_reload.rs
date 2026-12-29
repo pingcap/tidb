@@ -444,7 +444,8 @@ fn can_skip_schema_checker_ddl(action: ActionType) -> bool {
 /// rebase or an AUTO_ID_CACHE change drops them, a multi-schema change's
 /// sub-action included. `applyCreateTable` also recreates them for a
 /// recovered table, whose diff names no old table to keep them from, and for
-/// a repaired or exchanged one (`dropTableForUpdate`).
+/// a repaired or exchanged one (`dropTableForUpdate`). Go `ReconcileAllocators`
+/// then makes those the new table info lacks; here each is made on first use.
 fn rebuild_changed_allocators(row_ids: &dyn tidb_table::table_from_meta::TableAutoIds, diff: &tidb_model::SchemaDiff, ids: &[i64]) {
     for action in std::iter::once(diff.action_type).chain(diff.sub_action_types.iter().copied()) {
         if matches!(

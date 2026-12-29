@@ -324,12 +324,8 @@ pkg/ingestor/ingestctrl	engine.go	Debug	closing local engine
 pkg/ingestor/ingestctrl	engine.go	Debug	load engine meta
 pkg/ingestor/ingestctrl	engine.go	Debug	local db missing engine meta
 pkg/ingestor/ingestctrl	engine.go	Debug	save engine meta
-pkg/ingestor/ingestctrl	engine.go	Info	compact sst
 pkg/ingestor/ingestctrl	engine.go	Info	write data to local DB
 pkg/ingestor/ingestctrl	engine.go	Panic	fail to create iterator
-pkg/ingestor/ingestctrl	engine.go	Warn	async cleanup sst file failed
-pkg/ingestor/ingestctrl	engine.go	Warn	duplicated key found, skip write
-pkg/ingestor/ingestctrl	engine.go	Warn	duplicated key found, skipped
 pkg/ingestor/ingestctrl	engine.go	Warn	local db failed to deserialize meta
 pkg/ingestor/ingestctrl	engine_mgr.go	Info	no one removes folder
 pkg/ingestor/ingestctrl	engine_mgr.go	Panic	fail to create iterator
@@ -339,6 +335,11 @@ pkg/ingestor/ingestctrl	engine_mgr.go	Warn	iterate duplicate db failed
 pkg/ingestor/ingestctrl	engine_mgr.go	Warn	remove duplicate db file failed
 pkg/ingestor/ingestctrl	engine_properties.go	Warn	decodeRangeProperties failed
 pkg/ingestor/ingestctrl	engine_properties.go	Warn	get sst table properties failed
+pkg/ingestor/ingestctrl	engine_sst.go	Info	compact sst
+pkg/ingestor/ingestctrl	engine_sst.go	Warn	async cleanup sst file failed
+pkg/ingestor/ingestctrl	engine_sst.go	Warn	duplicated key found, skip write
+pkg/ingestor/ingestctrl	engine_sst.go	Warn	duplicated key found, skipped
+pkg/ingestor/ingestctrl	engine_sst.go	Warn	ingest SSTs without merging because disk headroom could not be reserved
 pkg/ingestor/ingestctrl	local.go	Debug	import write
 pkg/ingestor/ingestctrl	local.go	Warn	create import client failed
 pkg/ingestor/ingestctrl	local.go	Warn	get import client failed
@@ -529,8 +530,6 @@ pkg/privilege/privileges	privileges.go	Warn	global priv check ssl fail
 pkg/privilege/privileges	privileges.go	Warn	skip unsupported SAN type
 pkg/privilege/privileges	privileges.go	Warn	verify through extension auth plugin failed
 pkg/resourcegroup/runaway	checker.go	Debug	invalid switch resource group
-pkg/server	conn.go	Debug	close new context failed
-pkg/server	conn.go	Debug	close old context failed
 pkg/server	conn.go	Debug	could not close connection
 pkg/server	conn.go	Debug	flush response to client failed
 pkg/server	conn.go	Debug	unexpected compression algorithm value
@@ -555,7 +554,6 @@ pkg/server	conn_stmt.go	Warn	fail to reset statement in EXECUTE command
 pkg/server	http_status.go	Error	encode json failed
 pkg/server	http_status.go	Error	generate root failed
 pkg/server	http_status.go	Error	get HTTP router path failed
-pkg/server	http_status.go	Error	invalid TLS config
 pkg/server	http_status.go	Error	new failed
 pkg/server	http_status.go	Error	tikv store not etcd background
 pkg/server	http_status.go	Error	write HTTP index page failed

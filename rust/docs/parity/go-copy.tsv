@@ -121,7 +121,6 @@ idle	tidb-domain-affinity::get_groups	6
 idle	tidb-domain-core::get_ks_info_cache	10
 idle	tidb-domain-infosync::close_status_server	5
 idle	tidb-domain::check_plan_replayer_task_exists	10
-idle	tidb-dxf-example::new_task_executor	7
 idle	tidb-dxf-operator::new_async_operator_with_transform	20
 idle	tidb-dxf-testutil::collect_subtask	4
 idle	tidb-dxf-testutil::get_task_ks	6
@@ -306,8 +305,6 @@ idle	tidb-unistore-tikv::put_store	4
 idle	tidb-unistore::bootstrap_with_multi_regions	20
 idle	tidb-unistore::bootstrap_with_multi_stores	33
 idle	tidb-util-serviceurl::normalize_service_url	4
-idle	tidb-vardef::on_off_to_true_false	9
-idle	tidb-vardef::true_false_to_on_off	9
 idle	tidb-variable::collect_allow_func_name_4_expression_index	4
 list	tidb-datatype::parse_interval_value tidb-model::TIME_UNIT_TYPES	20
 list	tidb-executor-importer::CSV_ONLY_OPTIONS@import.rs tidb-executor-importer::CSV_ONLY_OPTIONS@import_into_options.rs	8
@@ -471,7 +468,6 @@ name	make_mut	2
 name	message_by_code	2
 name	multierr_append	2
 name	new_obj_store_with_recording	2
-name	new_scheduler	2	Go has one newScheduler in each DXF task package
 name	next_key	2
 name	next_power_of_two	3
 name	not_supported	3
@@ -545,7 +541,6 @@ name	sql_with_params	2
 name	stats_meta_count_and_modify_count	2
 name	std_err_msg	2
 name	step_session	2
-name	submit_task	3	Go's autoanalyze.submitTask, importinto.submitTask and handle.SubmitTask are three functions
 name	symmetric_op	2
 name	table_size	2
 name	tidb_opt_int	2
@@ -604,7 +599,6 @@ near	tidb-ddl::masking_policy_job tidb-ddl::resource_group_job	90
 near	tidb-ddl::update_masking_policy_in_sys_table tidb-ddl::update_masking_policy_names_in_sys_table	83
 near	tidb-distsql::fill_chunk tidb-distsql::next_row	68
 near	tidb-domain-affinity::manager tidb-domain-affinity::set_pd_client_for_test	39
-near	tidb-domain-core::cleanup_corrupted_analyze_jobs_on_current_instance tidb-domain-core::cleanup_corrupted_analyze_jobs_on_dead_instances	182
 near	tidb-domain-core::drop tidb-domain-core::shutdown	50
 near	tidb-domain-crossks::close_entry tidb-domain-crossks::get	47
 near	tidb-domain-infosync::add_resource_group tidb-domain-infosync::modify_resource_group	35
@@ -717,7 +711,7 @@ near	tidb-server::read_nonblocking tidb-server::write	43
 near	tidb-server::read_nonblocking tidb-server::write_vectored	43
 near	tidb-server::set_read_timeout tidb-server::socket_handle	53
 near	tidb-server::write tidb-server::write_vectored	91
-near	tidb-session::alter_ddl_job tidb-session::command_ddl_jobs	63
+near	tidb-session::alter_ddl_job tidb-session::command_ddl_jobs	55
 near	tidb-session::call_with_sctx tidb-session::execute	68
 near	tidb-session::close tidb-session::drop	101
 near	tidb-session::get tidb-session::open_sql_session	48
@@ -871,7 +865,6 @@ same	tidb-server::drop@sql_node.rs tidb-server::drop@sql_node.rs	40
 same	tidb-session::distsql_scan_concurrency tidb-session::mem_quota_query	36
 same	tidb-session::distsql_scan_concurrency tidb-session::retry_limit	36
 same	tidb-session::enter_new_pessimistic_txn tidb-session::new_txn	37
-same	tidb-session::flush_stats_delta@statistics.rs tidb-session::flush_stats_delta@statistics.rs	53
 same	tidb-session::global_txn_entry_size_limit tidb-session::txn_entry_size_limit	36
 same	tidb-session::input_charset tidb-session::result_charset	32
 same	tidb-session::mem_quota_query tidb-session::retry_limit	36
@@ -913,7 +906,6 @@ text	LockOnlyIfExists is set for LockKeys but ReturnValues is not set	2
 text	Optimizer hint syntax error at line	2
 text	PURGE MATERIALIZED VIEW LOG	2
 text	SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME=%?	2
-text	SPATIAL index is not supported	3	Go refuses it at the same three places: the preprocessor, createIndex and checkIndexColumn
 text	TLS reload requires a running server	2
 text	TiFlash compute topology fetcher is not initialized	2
 text	Truncated incorrect DECIMAL value	3
@@ -1122,7 +1114,6 @@ type	tidb-distsql::PagingConfig tidb-kv::Paging	4
 type	tidb-domain-affinity::AffinityGroup tikv-client-rs::AffinityGroup	5
 type	tidb-domain-affinity::AffinityGroupState tikv-client-rs::AffinityGroupState	4
 type	tidb-domain-infosync::ResourceManagerClient tikv-client-rs::ResourceGroupProvider	5
-type	tidb-dxf-autoanalyze::SchedulerImpl tidb-dxf-example::SchedulerImpl	2	Go has one schedulerImpl in each DXF task package
 type	tidb-dxf-execute::SubtaskSummary tidb-dxf-execute::SubtaskSummaryJson	6
 type	tidb-dxf-importinto::CollectConflictsStepExecutor tidb-dxf-importinto::ConflictResolutionStepExecutor	7	Go collectConflictsStepExecutor and conflictResolutionStepExecutor
 type	tidb-dxf-metering::MeteringData tidb-metering-sdk::MeteringData	4
@@ -1277,7 +1268,6 @@ words	tidb-ddl-build::find_column_info tidb-model::find_column_info	3
 words	tidb-ddl-ingest::create_dir tidb-disk::create_dir_all_0750	6
 words	tidb-ddl-ingest::create_dir tidb-extsort::create_sort_directory	6
 words	tidb-ddl::check_request@foreign_key.rs tidb-ddl::check_request@modify_column.rs	15
-words	tidb-ddl::expected_mview_cutover_del_range_cnt tidb-ddl::insert_mview_cutover_del_range	7	Go has both: one inserts the ranges, the test check counts them independently
 words	tidb-ddl::internal_ddl_context tidb-ddl::split_context	2
 words	tidb-ddl::masking_policy_type_from_expr tidb-model::new	9
 words	tidb-ddl::on_drop_index tidb-ddl::plan_rollback_add_index	46
@@ -1291,7 +1281,6 @@ words	tidb-domain-core::with_physical_table_stats tidb-stats-handle::with_physic
 words	tidb-domain-infosync::new tikv-client-rs::default_resource_group	10
 words	tidb-domain::slow_log_threshold tidb-variable::slow_log_threshold	6
 words	tidb-domain::strip_scheme tikv-client-rs::target	5
-words	tidb-dxf-autoanalyze::new_scheduler tidb-dxf-example::new_scheduler	4	Go has one newScheduler in each DXF task package
 words	tidb-dxf-dxfmetric::family tikv-client-rs::collect	8
 words	tidb-dxf-importinto::serialize tidb-model::go_int_key_map	12
 words	tidb-dxf-importinto::serialize tidb-stats-handle-autoanalyze-priorityqueue::serialize_partition_index_ids	11
@@ -1313,7 +1302,6 @@ words	tidb-executor-windows::append_frame_results tidb-executor-windows::produce
 words	tidb-executor::compile_dml_plan tidb-executor::compile_query_plan	3	The two arms of Go Compiler.Compile's one planner.Optimize call; they join when the statement gets one Compile (plan P3, E5).
 words	tidb-executor::datum_i64 tidb-mvservice::datum_i64	6
 words	tidb-executor::decode_index_cmsketch tidb-stats-handle-storage::cmsketch_from_json	14
-words	tidb-executor::default tidb-stats::default	5
 words	tidb-executor::handle_generation_truncate tidb-table::handle_raw_cast_error	15
 words	tidb-executor::histogram_from_proto tidb-stats-handle-storage::histogram_from_json	12
 words	tidb-executor::is_isolation tidb-session::is_isolation	7
@@ -1437,7 +1425,6 @@ words	tidb-resourcemanager-scheduler::elapsed_nanos tidb-resourcemanager::elapse
 words	tidb-server::poll_readable tidb-server::thread_io	17
 words	tidb-session::binding_now_timestamp tidb-session::binding_timestamp	10
 words	tidb-session::enter_if_autocommit_off tidb-session::enter_implicit_provider	8
-words	tidb-session::location tidb-session::read_system	8
 words	tidb-session::log_commit_failed tidb-session::log_retried_commit	8
 words	tidb-session::read_system tidb-session::system_var	8
 words	tidb-session::run_in_new_txn tidb-store-driver-txn::run_in_new_txn	11

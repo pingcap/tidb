@@ -1264,6 +1264,8 @@ pub(crate) struct InternalBindingWriter {
 
 /// Go `bindingAuto`'s session pool: the handle's storage sessions.
 impl tidb_bindinfo::binding_auto::PlanExploreSessionPool for InternalBindingWriter {
+    /// A session of its own, not a pooled one, which ends with the call: Go's
+    /// `restoreExploredSettings` has nothing to put back here.
     fn call_with_sctx(
         &self,
         body: &mut dyn FnMut(

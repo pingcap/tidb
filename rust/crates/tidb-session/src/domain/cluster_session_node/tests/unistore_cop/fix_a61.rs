@@ -14,7 +14,11 @@
 
 //! Go `pkg/ddl/multi_schema_change_test.go` of `95f8ee9f55` (one ALTER TABLE
 //! ordered by what its specifications need of each other), recorded from Go
-//! into `testdata/fix_a61_go.txt`. The cases that write during the job are in
+//! into `testdata/fix_a61_go.txt`: `TestMultiSchemaChangeCheckConstraint`,
+//! `TestMultiSchemaChangeDependencyErrors`,
+//! `TestMultiSchemaChangeDependencyMView`,
+//! `TestMultiSchemaChangeForeignKeyProjection` and
+//! `TestMultiSchemaChangeIndexDependencies` among them. The cases that write during the job are in
 //! `tests/ddl_multi_schema_change_test.rs`.
 
 use super::sql_kit::*;

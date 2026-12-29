@@ -205,7 +205,9 @@ pub fn create_local_backend<S: tikv_client::PdClient>(
 }
 
 /// Go `CreateIngestor`: an ingestor for globally sorted index data, without
-/// local sort directories. `concurrency` is as for [`create_local_backend`].
+/// local sort directories (Go tests that a failure leaves none behind, in
+/// `TestCreateIngestorTLSFailureDoesNotCreateSortDirectory`; here none is ever
+/// named). `concurrency` is as for [`create_local_backend`].
 ///
 /// # Errors
 /// The ingest environment is not initialized, or the stores refuse the

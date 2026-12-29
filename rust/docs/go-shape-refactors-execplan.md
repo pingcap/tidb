@@ -84,9 +84,7 @@ Steps:
   options, the etcd watch and its error, partition definitions, region-split keys, strconv,
   URL forms, hex, base64, the JSON null rules, the timer's JSON decoder.
   Done: every entry between crates is merged or has its reason.
-- [ ] P1b Before any split: port the newer Go commits and move the pin (H3), so
-  that P2 splits against today's Go; then finish the audit's open packets and
-  the areas the search for duplicates did not reach (ranges, cost and selectivity, partition pruning, chunk, spill and sort, BR and
+- [ ] P1b Finish the audit's open packets and the areas the search for duplicates did not reach (ranges, cost and selectivity, partition pruning, chunk, spill and sort, BR and
   ingest, object stores, PD access, status routes, collation, histogram blobs).
   A wrong answer there matters more than the shape of a function.
   Unported and found by the metric and idle checks: the global memory arbitrator,
@@ -231,7 +229,6 @@ of this plan.
   nothing uses. `buildOneRowTableScan` (`reorg.go`) belongs to it.
 - [ ] G6 The copies `go-copy-audit.py --list` reports between crates, each moved
   to the lowest crate its callers share, a wrong copy replaced by the right one.
-- [ ] H3 Port Go master's commits after the pinned one, then move the pin.
 - [ ] H4 Read again what the fixes changed; repeat until a pass finds nothing.
 
 ### D. Continuous

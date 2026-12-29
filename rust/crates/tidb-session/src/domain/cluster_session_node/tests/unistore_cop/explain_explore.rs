@@ -143,6 +143,17 @@ fn explore_plans_have_indexes(tk: &mut Session, sql: &str) {
     assert!(has_index_b, "expected index b plan in explain explore output: {rows:?}");
 }
 
+/// Go `TestExplainExploreIgnoresUntunableVars`: the optimizer records
+/// `tidb_opt_enable_skip_scan` as relevant to the statement, and plan
+/// generation, which can't tune it, skips it instead of failing.
+#[test]
+fn test_explain_explore_ignores_untunable_vars() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 2205);
+    exec_all(&mut tk, &["create table t1 (a int, b int, c int, key(a), key(b))"]);
+    assert!(!q(&mut tk, "explain explore select /*+ skip_scan(t1) */ * from t1 where b = 1").is_empty());
+}
+
 /// Go `TestExplainExplorePrivileges`.
 #[test]
 fn test_explain_explore_privileges() {

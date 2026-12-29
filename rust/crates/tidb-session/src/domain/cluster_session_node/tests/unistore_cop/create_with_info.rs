@@ -85,6 +85,66 @@ fn test_create_table_with_info() {
     assert!(generated > id, "{generated} > {id}");
 }
 
+/// Go `TestCreateTableLikePlacementPolicyIsolation`: the copy that CREATE
+/// TABLE ... LIKE makes shares its source's policy references, and the
+/// creation resolves them without writing them.
+#[test]
+fn test_create_table_like_placement_policy_isolation() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(2206)).unwrap();
+    for sql in [
+        "use test",
+        "create placement policy p1 followers=2",
+        "create table src (id int) placement policy=p1 partition by range (id) (
+            partition p0 values less than (100) placement policy=p1,
+            partition p1 values less than (1000))",
+    ] {
+        rows(&mut session, sql);
+    }
+    let table_of = |name: &str| {
+        let latest = stack.factory.catalog.get_latest();
+        let table = latest.v2().unwrap().table_by_name("test", name, None).unwrap();
+        let info = table.info.read().clone_like_go();
+        info
+    };
+    let policy_id = policy(&stack, "p1").unwrap().id;
+    // Sentinel IDs in the source's references show a write to them.
+    let sentinel = |id| tidb_model::GoShared::new(tidb_model::PolicyRefInfo { id, name: CiString::new("p1") });
+    let (table_ref, part_ref) = (sentinel(99999), sentinel(88888));
+    let mut source = table_of("src");
+    source.placement_policy_ref = Some(table_ref.clone());
+    source
+        .partition
+        .as_ref()
+        .unwrap()
+        .read()
+        .definitions
+        .update(0, |definition| definition.placement_policy_ref = Some(part_ref.clone()));
+    let like = tidb_ddl_build::table_info_build::build_table_info_with_like(
+        "test",
+        "dst",
+        &source,
+        tidb_ast::CreateTableTemporary::None,
+        false,
+    )
+    .unwrap();
+    stack
+        .factory
+        .ddl
+        .batch_create_table_with_info(
+            "test",
+            vec![like],
+            config(OnExist::Error, false),
+            &tidb_sessionctx::StmtContext::for_query().with_ddl_query("skip"),
+        )
+        .unwrap();
+    assert_eq!((table_ref.read().id, part_ref.read().id), (99999, 88888));
+    let copied = table_of("dst");
+    assert_eq!(copied.placement_policy_ref.as_ref().unwrap().read().id, policy_id);
+    let partition = copied.partition.as_ref().unwrap().read();
+    assert_eq!(partition.definitions.get(0).placement_policy_ref.as_ref().unwrap().read().id, policy_id);
+}
+
 /// Go `TestBatchCreateTable`: one `create tables` job, Go's duplicate-name
 /// refusal, and a prebuilt view.
 #[test]

@@ -1204,8 +1204,8 @@ impl<T: MetaTransaction> Mutator<T> {
             .h_del(key::AFFINITY_TABLE_GROUPS, &[&key::affinity_table_group_key(group_id)])
     }
 
-    /// Go `Mutator.GetAffinityTableGroup`: `None` when the group doesn't
-    /// exist.
+    /// Go `Mutator.GetAffinityTableGroup`, with `decodeAffinityTableGroup`:
+    /// `None` when the group doesn't exist.
     pub fn affinity_table_group(&self, group_id: i64) -> Result<Option<AffinityTableGroupInfo>> {
         self.hash_entry(key::AFFINITY_TABLE_GROUPS, &key::affinity_table_group_key(group_id), value::decode_object)
     }
