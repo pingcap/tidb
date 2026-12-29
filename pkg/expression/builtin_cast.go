@@ -165,6 +165,10 @@ func (c *castAsIntFunctionClass) getFunction(ctx BuildContext, args []Expression
 	case types.ETDuration:
 		sig = &builtinCastDurationAsIntSig{bf}
 		sig.setPbCode(tipb.ScalarFuncSig_CastDurationAsInt)
+		if c.tp.GetType() == mysql.TypeYear {
+			// Converting TIME to YEAR adds the duration to the current date.
+			markTimeDependent(ctx)
+		}
 	case types.ETJson:
 		sig = &builtinCastJSONAsIntSig{bf}
 		sig.setPbCode(tipb.ScalarFuncSig_CastJsonAsInt)
