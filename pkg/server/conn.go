@@ -1319,8 +1319,7 @@ func (cc *clientConn) handleReadCommandError(ctx context.Context, err error, sta
 
 // closeConnError asks handleDispatchError to log and record metrics for the
 // wrapped error, then close the client connection without sending a MySQL ERR
-// packet (matching ErrResultUndetermined's disconnect contract without reusing
-// connStatusWaitShutdown, which is reserved for KILL).
+// packet.
 //
 // In MySQL, COM_RESET_CONNECTION resets session state in place and avoids the
 // session-replacement failure modes TiDB can hit (such as account verification
