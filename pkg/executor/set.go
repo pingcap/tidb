@@ -23,11 +23,7 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
-<<<<<<< HEAD
-=======
-	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/objstore"
->>>>>>> 9446c338990 (*: enforce GCS credential file restrictions in LOAD DATA, IMPORT INTO, and SET GLOBAL (#75553))
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -292,8 +288,6 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 	return nil
 }
 
-<<<<<<< HEAD
-=======
 func (e *SetExecutor) checkCloudStorageURIPrivilege(uri string) error {
 	u, err := objstore.ParseRawURL(uri)
 	if err != nil || !objstore.UsesCredentialsFile(u) {
@@ -310,60 +304,6 @@ func (e *SetExecutor) checkCloudStorageURIPrivilege(uri string) error {
 	return nil
 }
 
-func redactSysVarValue(name, value string) string {
-	switch strings.ToLower(name) {
-	case vardef.TiDBCloudStorageURI:
-		return ast.RedactURL(value)
-	case vardef.TiDBExpEmbedJinaAIAPIKey,
-		vardef.TiDBExpEmbedOpenAIAPIKey,
-		vardef.TiDBExpEmbedCohereAPIKey,
-		vardef.TiDBExpEmbedHuggingFaceAPIKey,
-		vardef.TiDBExpEmbedNvidiaNIMAPIKey,
-		vardef.TiDBExpEmbedGeminiAPIKey:
-		return redactAPIKey(value)
-	default:
-		return value
-	}
-}
-
-func redactAPIKey(value string) string {
-	if value == "" {
-		return ""
-	}
-	return "******"
-}
-
-func notifyExternalWorkloadGCLifeTime(ctx context.Context, sctx sessionctx.Context, setValue string) {
-	mgr := extworkload.GetManagerFromStore(sctx.GetStore())
-	if !extworkload.IsEnabled(mgr) || !pd.IsKeyspaceUsingKeyspaceLevelGC(mgr.Meta()) {
-		return
-	}
-
-	gcLifeTimeVal, err := variable.GetSysVar(vardef.TiDBGCLifetime).GetGlobalFromHook(ctx, sctx.GetSessionVars())
-	if err != nil {
-		logutil.BgLogger().Warn("failed to load effective external workload GC life time",
-			zap.String("name", vardef.TiDBGCLifetime),
-			zap.String("val", setValue),
-			zap.Error(err))
-		return
-	}
-	gcLifeTime, err := time.ParseDuration(gcLifeTimeVal)
-	if err != nil {
-		logutil.BgLogger().Warn("failed to parse effective external workload GC life time",
-			zap.String("name", vardef.TiDBGCLifetime),
-			zap.String("val", gcLifeTimeVal),
-			zap.Error(err))
-		return
-	}
-	if err := mgr.UpdateGCLifeTime(ctx, gcLifeTime); err != nil {
-		logutil.BgLogger().Warn("failed to update external workload GC life time",
-			zap.String("name", vardef.TiDBGCLifetime),
-			zap.String("val", gcLifeTimeVal),
-			zap.Error(err))
-	}
-}
-
->>>>>>> 9446c338990 (*: enforce GCS credential file restrictions in LOAD DATA, IMPORT INTO, and SET GLOBAL (#75553))
 func (e *SetExecutor) setCharset(cs, co string, isSetName bool) error {
 	var err error
 	sessionVars := e.Ctx().GetSessionVars()
