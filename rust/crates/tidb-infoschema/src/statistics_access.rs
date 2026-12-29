@@ -22,7 +22,10 @@ use crate::*;
 
 impl SessionExtendedInfoSchema {
     /// The `TableInfo` facts Go `Handle.getStatsByPhysicalID` reads on a
-    /// statistics cache miss, for a table or partition id of this image.
+    /// statistics cache miss, for a table or partition id of this image. One
+    /// map serves every lookup in the image, as Go's `SnapshotTableInfoGetter`
+    /// (`NewSnapshotTableInfoGetter`, `buildPartitionID2TableID`) does; an image over the V2 schema asks its
+    /// partition index.
     #[must_use]
     pub fn statistics_schema(&self, table_id: i64) -> Option<Arc<tidb_stats::PseudoStatsTable>> {
         let schemas = self.statistics_schemas.get_or_init(|| {

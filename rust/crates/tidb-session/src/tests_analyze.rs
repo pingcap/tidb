@@ -2027,6 +2027,27 @@ fn partition_load_status(session: &mut Session) -> Vec<String> {
     status
 }
 
+/// Go `TestSnapshotTableInfoGetterAvoidsV1PartitionScan`: one map of the
+/// schema image answers a table's id and its partitions'.
+#[test]
+fn one_map_finds_the_table_of_every_physical_id() {
+    let mut session = Session::new();
+    session.run("create table normal (a int)").unwrap();
+    session.run("create table partitioned (a int) partition by hash(a) partitions 2").unwrap();
+    let schema = crate::domain::mock_store::domain_of(&session).unwrap().domain().catalog.get_latest();
+    let normal = schema.table_info_by_name("test", "normal").unwrap().1.read().id;
+    let (partitioned, partitions) = {
+        let (_, info) = schema.table_info_by_name("test", "partitioned").unwrap();
+        let info = info.read();
+        (info.id, info.get_partition_info().unwrap().read().definitions.map_visible(|definition| definition.id))
+    };
+    assert_eq!(schema.statistics_schema(normal).unwrap().info.read().id, normal);
+    for id in [partitioned].into_iter().chain(partitions) {
+        assert_eq!(schema.statistics_schema(id).unwrap().info.read().id, partitioned);
+    }
+    assert!(schema.statistics_schema(1 << 60).is_none());
+}
+
 /// Under static pruning Go loads each read partition's own statistics
 /// (`expandStatsNeededColumnsForStaticPruning`), whose table both loaders find
 /// by the partition's id (`TableInfoGetter.TableInfoByID`). Go's answers for

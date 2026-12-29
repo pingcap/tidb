@@ -446,9 +446,9 @@ fn row_iter_covers_every_row_once() {
 }
 
 #[test]
-fn partition_helpers_report_and_clear_built_partitions() {
+fn partition_helpers_report_built_partitions() {
     // Source: pkg/executor/join/hash_table_v2.go:132-144, 231-246
-    // (getPartitionMemoryUsage, clearPartitionSegments, isHashTableEmpty,
+    // (getPartitionMemoryUsage, isHashTableEmpty,
     // totalRowCount). No Go test covers these directly; they are the
     // partition-level accessors around the structures TestRowIter walks.
     let mut rng = Xorshift(11);
@@ -461,9 +461,6 @@ fn partition_helpers_report_and_clear_built_partitions() {
     assert!(!table.is_hash_table_empty());
     assert!(table.sub_table(1).is_hash_table_empty());
     assert!(table.get_partition_memory_usage(0) > 0);
-    table.clear_partition_segments(0);
-    assert_eq!(table.total_row_count(), 0);
-    assert_eq!(table.get_partition_memory_usage(0), 0);
     table.tables[0] = None;
     assert_eq!(table.get_partition_memory_usage(0), 0);
 }

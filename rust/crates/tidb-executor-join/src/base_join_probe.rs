@@ -442,7 +442,7 @@ pub type ProbeFilter<'a> = &'a JoinFilter<'a>;
 /// is the narrowed boundary, carrying one field per Go access site.
 pub struct ProbeContext<'a> {
     /// Immutable routing and worker-private disk lanes for this build round.
-    pub spill: Option<&'a crate::hash_join_spill_helper::HashJoinSpill>,
+    pub spill: Option<&'a crate::hash_join_spill_helper::HashJoinSpillHelper>,
     /// Go `hashTableContext.hashTable`.
     pub hash_table: &'a HashTableV2,
     /// Go `hashTableMeta`, row-layout half.
@@ -866,7 +866,7 @@ impl BaseJoinProbe {
                 );
                 self.spilled_idx.push(logical_row);
                 if target.is_full() {
-                    spill.spill_probe_chunk(self.work_id, part_index, target)?;
+                    spill.spill_probe_chk(self.work_id, part_index, target)?;
                     target.reset();
                 }
                 self.matched_rows_headers[logical_row] = 0;
@@ -955,7 +955,7 @@ impl BaseJoinProbe {
                 target.append_partial_row(2, self.current_chunk.as_ref().unwrap().get_row(row));
                 self.spilled_idx.push(row);
                 if target.is_full() {
-                    spill.spill_probe_chunk(self.work_id, part, target)?;
+                    spill.spill_probe_chk(self.work_id, part, target)?;
                     target.reset();
                 }
             } else {
@@ -980,7 +980,7 @@ impl BaseJoinProbe {
         if let Some(spill) = ctx.spill {
             for (part, chunk) in self.spill_tmp.iter_mut().enumerate() {
                 if chunk.num_rows() > 0 {
-                    spill.spill_probe_chunk(self.work_id, part, chunk)?;
+                    spill.spill_probe_chk(self.work_id, part, chunk)?;
                     chunk.reset();
                 }
             }
