@@ -3393,3 +3393,54 @@ func TestColumnPrivilege4TraceAndExplain(t *testing.T) {
 	userTk.MustQuery(traceSQL).CheckNotContain("session.RollbackTxn")
 	userTk.MustQuery(explainSQL)
 }
+
+func TestAlterRangePrivilege(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE PLACEMENT POLICY p_range_priv FOLLOWERS=2`)
+	t.Cleanup(func() {
+		rootTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = default`)
+		rootTk.MustExec(`ALTER RANGE meta PLACEMENT POLICY = default`)
+		rootTk.MustExec(`DROP PLACEMENT POLICY IF EXISTS p_range_priv`)
+	})
+
+	rootTk.MustExec(`CREATE USER 'range_no_priv'@'%'`)
+	rootTk.MustExec(`CREATE USER 'range_placement_admin'@'%'`)
+	rootTk.MustExec(`GRANT PLACEMENT_ADMIN ON *.* TO 'range_placement_admin'@'%'`)
+	rootTk.MustExec(`CREATE USER 'range_super'@'%'`)
+	rootTk.MustExec(`GRANT SUPER ON *.* TO 'range_super'@'%'`)
+
+	noPrivTk := testkit.NewTestKit(t, store)
+	require.NoError(t, noPrivTk.Session().Auth(&auth.UserIdentity{
+		Username: "range_no_priv", Hostname: "%", AuthUsername: "range_no_priv", AuthHostname: "%",
+	}, nil, nil, nil))
+	for _, sql := range []string{
+		`ALTER RANGE global PLACEMENT POLICY = 'p_range_priv'`,
+		`ALTER RANGE global PLACEMENT POLICY = default`,
+		`ALTER RANGE meta PLACEMENT POLICY = 'p_range_priv'`,
+		`ALTER RANGE meta PLACEMENT POLICY = default`,
+	} {
+		err := noPrivTk.ExecToErr(sql)
+		require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the SUPER or PLACEMENT_ADMIN privilege(s) for this operation")
+	}
+
+	adminTk := testkit.NewTestKit(t, store)
+	require.NoError(t, adminTk.Session().Auth(&auth.UserIdentity{
+		Username: "range_placement_admin", Hostname: "%", AuthUsername: "range_placement_admin", AuthHostname: "%",
+	}, nil, nil, nil))
+	adminTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = 'p_range_priv'`)
+	adminTk.MustExec(`ALTER RANGE meta PLACEMENT POLICY = 'p_range_priv'`)
+	adminTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = default`)
+	adminTk.MustExec(`ALTER RANGE meta PLACEMENT POLICY = default`)
+
+	rootTk.MustExec(`REVOKE PLACEMENT_ADMIN ON *.* FROM 'range_placement_admin'@'%'`)
+	err := adminTk.ExecToErr(`ALTER RANGE global PLACEMENT POLICY = 'p_range_priv'`)
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the SUPER or PLACEMENT_ADMIN privilege(s) for this operation")
+
+	superTk := testkit.NewTestKit(t, store)
+	require.NoError(t, superTk.Session().Auth(&auth.UserIdentity{
+		Username: "range_super", Hostname: "%", AuthUsername: "range_super", AuthHostname: "%",
+	}, nil, nil, nil))
+	superTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = 'p_range_priv'`)
+	superTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = default`)
+}
