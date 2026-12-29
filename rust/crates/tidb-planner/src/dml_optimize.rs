@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `planner.Optimize` for an UPDATE or DELETE (`pkg/planner/optimize.go`,
-//! `buildUpdate` / `buildDelete` in `logical_plan_builder.go`, the point
-//! plans of `point_get_plan.go`), `OptimizeForForeignKeyCascade` and the
+//! Go `planner.Optimize` for an INSERT, UPDATE or DELETE
+//! (`pkg/planner/optimize.go`, `buildInsert` in `planbuilder.go`,
+//! `buildUpdate` / `buildDelete` in `logical_plan_builder.go`, the point plans of `point_get_plan.go`), `OptimizeForForeignKeyCascade` and the
 //! foreign-key trigger plans (`foreign_key.go`).
 
 use std::collections::BTreeMap;
@@ -29,6 +29,7 @@ use tidb_planner_core_operator_physicalop::physical_common_plans::{TblColPosInfo
 use tidb_planner_core_operator_physicalop::{
     BasePhysicalPlan, FkTriggerNode, PhysicalDmlRoot, PhysicalPlan, PlanBox, UpdateAssign,
 };
+use tidb_planner_core_rule::flags;
 use tidb_sessionctx::StmtContext;
 
 use crate::catalog_ctx::statement_catalog;
@@ -249,19 +250,48 @@ pub fn optimize_dml(
         DmlWrite::Update(update) => crate::preprocess::validate_query_usage(update, ctx),
         DmlWrite::Delete(delete) => crate::preprocess::validate_query_usage(delete, ctx),
     }?;
-    let (mut plan, visit_info, table_mode_check_tables) = build(parts, write)?;
-    // Go checks once `buildUpdate` / `buildDelete` returned, the read's
-    // `DoOptimize` included; then `CheckTableMode` with the tables the
-    // read's views expanded to.
+    check_and_prepare(parts, build(parts, write)?, visits)
+}
+
+/// Go `planner.Optimize` for an INSERT or REPLACE, which has no fast plan.
+/// Like [`optimize_dml`], PREPARE runs the plan builder alone.
+///
+/// # Errors
+///
+/// The build's refusal, the optimizer's or the privilege check's error.
+pub fn optimize_insert(
+    parts: &BuilderParts<'_>,
+    insert: &tidb_ast::InsertStmt,
+    visits: BuildVisits<'_>,
+) -> Result<PhysicalPlan, DriverError> {
+    if !matches!(visits, BuildVisits::Collect(_)) {
+        // Go `Optimize`'s warm-up (`optimize.go:361`).
+        parts.ctx.advise_txn_warmup();
+    }
+    check_and_prepare(parts, build_insert(parts, insert)?, visits)
+}
+
+/// A write's plan, its builder's visit infos and the tables its views
+/// expanded to.
+type BuiltWrite = (PhysicalPlan, Vec<VisitInfo>, Vec<(String, tidb_model::TableMode)>);
+
+/// Go `buildAndOptimizeLogicalPlanRound` past a write's build, the read's
+/// `DoOptimize` included: `CheckPrivilege`, then `CheckTableMode` with the
+/// tables the read's views expanded to.
+fn check_and_prepare(
+    parts: &BuilderParts<'_>,
+    (mut plan, visit_info, table_mode_check_tables): BuiltWrite,
+    visits: BuildVisits<'_>,
+) -> Result<PhysicalPlan, DriverError> {
     match visits {
         BuildVisits::Check => {
-            crate::privilege_check::check_plan_privilege(ctx, parts.catalog, &visit_info)?;
+            crate::privilege_check::check_plan_privilege(parts.ctx, parts.catalog, &visit_info)?;
             crate::privilege_check::check_table_mode_check_tables(&table_mode_check_tables)?;
         }
         BuildVisits::Collect(collected) => collected.extend(visit_info),
         BuildVisits::Discard => {}
     }
-    parts.hooks.prepare_plan(&mut plan, ctx)?;
+    parts.hooks.prepare_plan(&mut plan, parts.ctx)?;
     Ok(plan)
 }
 
@@ -303,7 +333,7 @@ pub fn optimize_for_foreign_key_cascade(
 fn build(
     parts: &BuilderParts<'_>,
     write: DmlWrite<'_>,
-) -> Result<(PhysicalPlan, Vec<VisitInfo>, Vec<(String, tidb_model::TableMode)>), DriverError> {
+) -> Result<BuiltWrite, DriverError> {
     let BuilderParts { catalog, ctx, plan_ids, .. } = *parts;
     // Go `DoOptimize` of the read, with the columns an UPDATE's assignments
     // read (`StmtCtx.ColRefFromUpdatePlan`).
@@ -336,6 +366,62 @@ fn build(
                     },
                 ),
             }?;
+            Ok((plan, std::mem::take(&mut builder.visit_info), std::mem::take(&mut builder.table_mode_check_tables)))
+        })
+    })
+    .map_err(planner_error_to_driver)?;
+    parts.keep_scalar_subqueries();
+    Ok(built)
+}
+
+/// Go `PlanBuilder.buildInsert`: one builder and one scalar subquery registry
+/// for the target, SELECT, VALUES and ON DUPLICATE. Like [`build`], it
+/// optimizes the source itself.
+fn build_insert(parts: &BuilderParts<'_>, insert: &tidb_ast::InsertStmt) -> Result<BuiltWrite, DriverError> {
+    let BuilderParts { catalog, ctx, plan_ids, column_ids, .. } = *parts;
+    let built = crate::statement_plan::timed_build(ctx, || {
+        parts.build(None, |builder| {
+            let plan = builder.build_insert(
+                insert,
+                |builder, logical, opt_flag| {
+                    ctx.set_block_as_names(builder.statement_block_as_names());
+                    ctx.phase_durations().begin_optimize();
+                    if ctx.enable_alternative_logical_plans()
+                        && opt_flag & flags::PUSH_DOWN_TOPN != 0
+                        && opt_flag & flags::JOIN_REORDER != 0
+                    {
+                        ctx.alternative_logical_plan_signals()
+                            .order_aware_join_reorder
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    parts.do_optimize(logical, opt_flag).map(|(_, physical, _)| physical)
+                },
+                |target, on_duplicate_columns| {
+                    let spec = FkPlanSpec {
+                        database: target.database.clone(),
+                        table: target.table.clone(),
+                        updated_cols: Vec::new(),
+                        replace: insert.replace,
+                        on_duplicate_cols: on_duplicate_columns.to_vec(),
+                    };
+                    build_fk_triggers(catalog, ctx, "Insert", &spec, plan_ids).map_err(driver_error_to_plan)
+                },
+            )?;
+            ctx.set_block_as_names(builder.statement_block_as_names());
+            // Go `buildInsert`: "The assignments are evaluated on the existing
+            // row" -- `recordMaskingPolicyRowRead` over the target table.
+            if !insert.on_duplicate.is_empty() {
+                let target = builder.resolve_insert_target(insert)?;
+                if let Some((_, tbl_info)) = catalog.table_info_by_name(&target.database, &target.table) {
+                    crate::masking_policy_restrict::record_masking_policy_row_read(
+                        catalog,
+                        ctx,
+                        column_ids,
+                        &ctx.session_zone(),
+                        &tbl_info,
+                    )?;
+                }
+            }
             Ok((plan, std::mem::take(&mut builder.visit_info), std::mem::take(&mut builder.table_mode_check_tables)))
         })
     })

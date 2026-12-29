@@ -308,7 +308,7 @@ maps.
     keeps connection-level work only.
   - Done: a text EXECUTE and `COM_STMT_EXECUTE` are one `PreparedExecution`
     (`execute_prepared.rs`) inside the statement lifecycle of every statement.
-- [ ] E4 One `planner.Optimize` entry. Today: `optimize_query`, `optimize_dml`, `insert_plan` and `optimize_stmt` (SHOW, IMPORT's query, ADMIN SHOW DDL JOBS), all over one `PlanState`; joining them waits for the one `Compile` (E3).
+- [ ] E4 One `planner.Optimize` entry. Done: a query (`optimize_query_stmt`) and a write (`optimize_dml`, `optimize_insert`) are planned by one function each, for a text statement, a plan-cache miss and EXPLAIN. Left: `optimize_stmt` (SHOW, IMPORT's query, ADMIN SHOW DDL JOBS) and one entry over the three, all over one `PlanState`.
 - [ ] E5 Statement `context.Context` (with R3): the StmtCtx owns a cancel
   context; `Executor::open/next` take it; port Go's `ctx.Err()` sites and
   cancel-mid-statement tests.

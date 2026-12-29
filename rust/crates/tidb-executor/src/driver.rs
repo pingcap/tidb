@@ -328,19 +328,34 @@ pub(crate) fn optimize_dml_stmt(
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
-) -> Result<
-    (
-        tidb_planner_core_operator_physicalop::PhysicalPlan,
-        Vec<std::sync::Arc<planner_bridge::ScalarSubqueryPlan>>,
-    ),
-    DriverError,
-> {
+) -> Result<OptimizedWrite, DriverError> {
     let state = tidb_planner::optimize::PlanState::default();
     let hooks = planner_bridge::driver_hooks(catalog);
     let parts = state.parts(&hooks, catalog, current_db, ctx);
     let physical = tidb_planner::dml_optimize::optimize_dml(&parts, write, planner_bridge::BuildVisits::Check)?;
     Ok((physical, state.into_scalar_subqueries()))
 }
+
+/// [`optimize_dml_stmt`] for an INSERT, which has no fast plan.
+pub(crate) fn optimize_insert_stmt(
+    insert: &tidb_ast::InsertStmt,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+) -> Result<OptimizedWrite, DriverError> {
+    let state = tidb_planner::optimize::PlanState::default();
+    let hooks = planner_bridge::driver_hooks(catalog);
+    let parts = state.parts(&hooks, catalog, current_db, ctx);
+    let physical = tidb_planner::dml_optimize::optimize_insert(&parts, insert, planner_bridge::BuildVisits::Check)?;
+    Ok((physical, state.into_scalar_subqueries()))
+}
+
+/// A write's plan and the scalar subqueries its build evaluated, which
+/// EXPLAIN renders after it.
+pub(crate) type OptimizedWrite = (
+    tidb_planner_core_operator_physicalop::PhysicalPlan,
+    Vec<std::sync::Arc<planner_bridge::ScalarSubqueryPlan>>,
+);
 
 pub(super) fn run_physical_set_opr_stmt(
     set_opr: &tidb_ast::SetOprStmt,

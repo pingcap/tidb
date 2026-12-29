@@ -32,7 +32,7 @@ use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_planner::find_best_task::coster::Ver2Coster;
 
 use tidb_planner::dml_optimize::DmlWrite;
-use crate::driver::{run_delete_stmt_with_physical, run_insert_stmt_with_physical_and_visits, run_update_stmt_with_physical, DriverError};
+use crate::driver::{run_delete_stmt_with_physical, run_insert_stmt_with_physical, run_update_stmt_with_physical, DriverError};
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_sessionctx::explain_format::ExplainFormat;
 #[allow(unused_imports)]
@@ -1069,10 +1069,7 @@ pub fn explain_insert_stmt(
     // Go `buildInsert` resolves the target columns and checks a VALUES list's
     // width before it builds an INSERT ... SELECT's source.
     crate::driver::validate_insert_for_explain(insert, catalog, current_db, ctx, None)?;
-    let (physical, planned) =
-        crate::driver::build_insert_plan(&crate::driver::planner_bridge::driver_hooks(catalog), insert, catalog, current_db, ctx, false)?;
-    crate::table_privilege::check_plan_privilege(ctx, catalog, &planned.visits)?;
-    tidb_planner::privilege_check::check_table_mode_check_tables(&planned.table_mode_check_tables)?;
+    let (physical, scalar_subqueries) = crate::driver::optimize_insert_stmt(insert, catalog, current_db, ctx)?;
     // The source's own width: Go appends ON DUPLICATE fields past it.
     let select_width = match &physical {
         PhysicalPlan::Dml(root) => root.select_plan.as_ref().and_then(|select| {
@@ -1084,7 +1081,7 @@ pub fn explain_insert_stmt(
         _ => None,
     };
     crate::driver::validate_insert_for_explain(insert, catalog, current_db, ctx, select_width)?;
-    render_built_plan(ctx, &physical, catalog, format, &planned.scalar_subqueries)
+    render_built_plan(ctx, &physical, catalog, format, &scalar_subqueries)
 }
 
 /// An `EXPLAIN ANALYZE` write whose analyze child ran (Go `handleNoDelay`
@@ -1175,27 +1172,16 @@ pub fn explain_analyze_insert_stmt(
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    let (mut physical, planned) = match planned {
+    let (mut physical, scalar_subqueries) = match planned {
         // A plan the plan cache has: its expressions are the statement's.
-        Some(physical) => (physical, None),
+        Some(physical) => (physical, Vec::new()),
         None => {
-            let (physical, planned) =
-                crate::driver::build_insert_plan(&crate::driver::planner_bridge::driver_hooks(catalog), insert, catalog, current_db, ctx, false)?;
-            (std::sync::Arc::new(physical), Some(planned))
+            let (physical, scalar_subqueries) =
+                crate::driver::optimize_insert_stmt(insert, catalog, current_db, ctx)?;
+            (std::sync::Arc::new(physical), scalar_subqueries)
         }
     };
-    let scalar_subqueries =
-        planned.as_ref().map(|planned| planned.scalar_subqueries.clone()).unwrap_or_default();
-    // The executor consumes the expressions this builder already planned.
-    run_insert_stmt_with_physical_and_visits(
-        insert,
-        catalog,
-        current_db,
-        ctx,
-        Some(&mut physical),
-        planned,
-        batch,
-    )?;
+    run_insert_stmt_with_physical(insert, catalog, current_db, ctx, Some(&mut physical), batch)?;
     // The write ran and closed (Go `handleNoDelayExecutor`).
     Ok(AnalyzedWrite {
         ctx: analyzed.clone(),

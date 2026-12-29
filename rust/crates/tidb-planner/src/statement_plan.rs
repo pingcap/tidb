@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `planner.Optimize` over the statements other than UPDATE and DELETE:
+//! Go `planner.Optimize` over the statements other than the writes:
 //! queries (with their scalar subqueries), SHOW, SET, the other statements
 //! `PlanBuilder.Build` plans, IMPORT INTO's query, ADMIN SHOW DDL JOBS,
-//! CREATE VIEW and a view's column types, INSERT, and the visit infos a
-//! discarded build collects.
+//! CREATE VIEW and a view's column types, and the visit infos a discarded
+//! build collects.
 
 use tidb_driver_error::DriverError;
 use tidb_infoschema::SessionExtendedInfoSchema;
@@ -27,14 +27,13 @@ use tidb_sessionctx::StmtContext;
 
 use crate::catalog_ctx::statement_catalog;
 use crate::optimize::{
-    BuilderParts, DiscardedSubquery, PlanState, ScalarSubqueryPlan, driver_error_to_plan, subquery_output_width,
+    BuilderParts, DiscardedSubquery, PlanState, ScalarSubqueryPlan, subquery_output_width,
 };
 use crate::common_plans::Plan;
 use crate::plan_builder::PlanBuilder;
 use crate::plan_builder::visit_info::VisitInfo;
 use tidb_infoschema::table_source::TableSource as _;
 use tidb_planner_core_base::PlanError;
-use tidb_planner_core_rule::flags;
 
 /// The plan Go's PREPARE builds of a query (`GeneratePlanCacheStmtWithAST`'s
 /// `destBuilder.Build`). It is not optimized: only the uncorrelated
@@ -418,107 +417,6 @@ fn query_visit_info_inner(
         .build_query_node(&node, false)
         .map_err(crate::optimize::planner_error_to_driver)?;
     Ok(std::mem::take(&mut builder.visit_info))
-}
-
-/// Go `PlanBuilder.buildInsert`, using one configured builder and one scalar
-/// subquery registry for the target, SELECT, VALUES and ON DUPLICATE.
-pub fn insert_plan(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    insert: &tidb_ast::InsertStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-    use_plan_cache: bool,
-) -> Result<
-    (
-        PhysicalPlan,
-        Vec<VisitInfo>,
-        Vec<std::sync::Arc<ScalarSubqueryPlan>>,
-        Vec<(String, tidb_model::TableMode)>,
-    ),
-    PlanError,
-> {
-    let state = PlanState::default();
-    let parts = BuilderParts { use_plan_cache, ..state.parts(hooks, catalog, current_database, ctx) };
-    // Go `buildLogicalPlan`: `builder.Build` of an INSERT optimizes its source
-    // too.
-    let (built, visits) = timed_build(ctx, || parts.build(None, |builder| {
-        let built = builder.build_insert(
-            insert,
-            |builder, logical, opt_flag| {
-                ctx.set_block_as_names(builder.statement_block_as_names());
-                ctx.phase_durations().begin_optimize();
-                if ctx.enable_alternative_logical_plans()
-                    && opt_flag & flags::PUSH_DOWN_TOPN != 0
-                    && opt_flag & flags::JOIN_REORDER != 0
-                {
-                    ctx.alternative_logical_plan_signals()
-                        .order_aware_join_reorder
-                        .store(true, std::sync::atomic::Ordering::Release);
-                }
-                parts.do_optimize(logical, opt_flag).map(|(_, physical, _)| physical)
-            },
-            |target, on_duplicate_columns| {
-                let spec = crate::dml_optimize::FkPlanSpec {
-                    database: target.database.clone(),
-                    table: target.table.clone(),
-                    updated_cols: Vec::new(),
-                    replace: insert.replace,
-                    on_duplicate_cols: on_duplicate_columns.to_vec(),
-                };
-                crate::dml_optimize::build_fk_triggers(catalog, ctx, "Insert", &spec, &state.plan_ids)
-                    .map_err(driver_error_to_plan)
-            },
-        )?;
-        ctx.set_block_as_names(builder.statement_block_as_names());
-        // Go `buildInsert`: "The assignments are evaluated on the existing
-        // row" -- `recordMaskingPolicyRowRead` over the target table.
-        if !insert.on_duplicate.is_empty() {
-            let target = builder.resolve_insert_target(insert)?;
-            if let Some((_, tbl_info)) = catalog.table_info_by_name(&target.database, &target.table) {
-                crate::masking_policy_restrict::record_masking_policy_row_read(
-                    catalog,
-                    ctx,
-                    &state.column_ids,
-                    &ctx.session_zone(),
-                    &tbl_info,
-                )?;
-            }
-        }
-        Ok((
-            built,
-            (std::mem::take(&mut builder.visit_info), std::mem::take(&mut builder.table_mode_check_tables)),
-        ))
-    }))?;
-    let (visits, table_mode_check_tables) = visits;
-    parts.keep_scalar_subqueries();
-    Ok((built, visits, state.into_scalar_subqueries(), table_mode_check_tables))
-}
-
-/// Go `buildInsert`'s expression phase over a SELECT supplied by the prepared
-/// plan cache. A cache hit does not build or optimize the source again.
-pub fn cached_insert_expressions(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    insert: &tidb_ast::InsertStmt,
-    physical: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-) -> Result<crate::plan_builder::insert::InsertExpressions, PlanError> {
-    let state = PlanState::default();
-    let parts = state.parts(hooks, catalog, current_database, ctx);
-    parts.build(None, |builder| {
-        let target = builder.resolve_insert_target(insert)?;
-        let select = match physical {
-            PhysicalPlan::Dml(root) => root
-                .select_plan
-                .as_ref()
-                .and_then(PhysicalPlan::schema)
-                .zip(root.insert_select.as_ref()),
-            _ => None,
-        };
-        builder.build_insert_expressions(insert, &target, select)
-    })
 }
 
 /// Go `getAffectCols` of `buildInsert`: the columns an INSERT writes.

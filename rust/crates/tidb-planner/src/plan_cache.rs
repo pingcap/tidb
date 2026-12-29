@@ -1807,32 +1807,9 @@ pub fn cached_dml_physical_plan(
     ctx: &StmtContext,
     cacheability: crate::plan_cache_rebuild::PlanCacheabilityContext,
 ) -> Result<Option<(tidb_planner_core_operator_physicalop::PhysicalPlan, bool)>, DriverError> {
-    use crate::dml_optimize::DmlWrite;
+    use crate::{dml_optimize::DmlWrite, optimize::BuildVisits};
     let Stmt::Dml(dml) = statement else {
         return Ok(None);
-    };
-    if let tidb_ast::DmlStmt::Insert(insert) = dml.as_ref() {
-        ctx.start_prepared_range_tracking();
-        // Go `generateNewPlan` -> `Optimize`'s warm-up: an INSERT has no fast
-        // plan (`optimize.go:361`).
-        ctx.advise_txn_warmup();
-        let (built, _, _, table_mode_check_tables) =
-            crate::statement_plan::insert_plan(hooks, insert, catalog, current_database, ctx, true)
-                .map_err(crate::optimize::planner_error_to_driver)?;
-        // Go `generateNewPlan` -> `Optimize` -> `CheckTableMode`'s view tables.
-        crate::privilege_check::check_table_mode_check_tables(&table_mode_check_tables)?;
-        let mut root = built;
-        hooks.prepare_plan(&mut root, ctx)?;
-        if ctx.skip_plan_cache() {
-            return Ok(Some((root, false)));
-        }
-        let cacheable = keeps_plan(&root, ctx, cacheability);
-        return Ok(Some((root, cacheable)));
-    }
-    let write = match dml.as_ref() {
-        tidb_ast::DmlStmt::Update(update) => DmlWrite::Update(update),
-        tidb_ast::DmlStmt::Delete(delete) => DmlWrite::Delete(delete),
-        _ => return Ok(None),
     };
     ctx.start_prepared_range_tracking();
     let state = crate::optimize::PlanState::default();
@@ -1840,7 +1817,15 @@ pub fn cached_dml_physical_plan(
         use_plan_cache: true,
         ..state.parts(hooks, catalog, current_database, ctx)
     };
-    let root = crate::dml_optimize::optimize_dml(&parts, write, crate::optimize::BuildVisits::Check)?;
+    let optimize_dml = |write| crate::dml_optimize::optimize_dml(&parts, write, BuildVisits::Check);
+    let root = match dml.as_ref() {
+        tidb_ast::DmlStmt::Insert(insert) => {
+            crate::dml_optimize::optimize_insert(&parts, insert, BuildVisits::Check)?
+        }
+        tidb_ast::DmlStmt::Update(update) => optimize_dml(DmlWrite::Update(update))?,
+        tidb_ast::DmlStmt::Delete(delete) => optimize_dml(DmlWrite::Delete(delete))?,
+        _ => return Ok(None),
+    };
     let cacheable = !ctx.skip_plan_cache() && keeps_plan(&root, ctx, cacheability);
     Ok(Some((root, cacheable)))
 }
