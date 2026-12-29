@@ -52,6 +52,11 @@ func bad(k kv.Key, ks []kv.Key, raw []byte, ka keyAlias, ksa keySliceAlias) {
 	_ = zap.String("k", fmt.Sprintf("[%s, %s)", hex.EncodeToString(k), string(k))) // want `avoid logging unredacted kv\.Key via zap\.String; use redact\.Key`
 	_ = zap.String("k", fmt.Sprintf("key=%s", k.String()))                         // want `avoid logging unredacted kv\.Key via zap\.String; use redact\.Key`
 	_ = zap.String("k", fmt.Sprintln("key=", k.String()))                          // want `avoid logging unredacted kv\.Key via zap\.String; use redact\.Key`
+	_ = zap.Binary("k", []byte(k))                                                 // want `avoid logging unredacted kv\.Key via zap\.Binary; use redact\.Key`
+	_ = zap.ByteString("k", []byte(k))                                             // want `avoid logging unredacted kv\.Key via zap\.ByteString; use redact\.Key`
+	_ = zap.Any("k", any(k))                                                       // want `avoid logging unredacted kv\.Key via zap\.Any; use redact\.Key`
+	_ = zap.String("k", hex.EncodeToString([]byte(k)))                             // want `avoid logging unredacted kv\.Key via zap\.String; use redact\.Key`
+	_ = zap.String("k", fmt.Sprintf("%x", []byte(k)))                              // want `avoid logging unredacted kv\.Key via zap\.String; use redact\.Key`
 }
 
 func good(k kv.Key, ok otherKey, raw []byte) {
@@ -60,6 +65,8 @@ func good(k kv.Key, ok otherKey, raw []byte) {
 	_ = zap.Stringer("k", redact.Stringer("ON", k))
 	_ = zap.Stringer("other", ok)
 	_ = zap.Binary("raw", raw)
+	_ = zap.Binary("raw", []byte(raw))
+	_ = zap.String("raw", hex.EncodeToString([]byte(raw)))
 	string := func(kv.Key) string { return "redacted" }
 	_ = zap.String("shadowed", string(k))
 	//nolint:redactkey

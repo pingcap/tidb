@@ -54,7 +54,7 @@ func run(pass *analysis.Pass) (any, error) {
 			valArg := call.Args[1]
 			switch zapFunc {
 			case "Stringer", "Stringers", "Binary", "ByteString", "Any", "Reflect":
-				isKey, isSlice := classifyKVKeyType(pass.TypesInfo.TypeOf(valArg))
+				isKey, isSlice := classifyKVKeyExpr(pass.TypesInfo, valArg)
 				if isKey {
 					if isSlice {
 						pass.Reportf(
@@ -136,8 +136,26 @@ func classifyKVKeyType(t types.Type) (isKey bool, isSlice bool) {
 	}
 }
 
-func isKVKeyType(t types.Type) bool {
-	isKey, _ := classifyKVKeyType(t)
+// classifyKVKeyExpr classifies expr as a kv.Key (or slice thereof), unwrapping
+// explicit type conversions such as []byte(k) or any(k).
+func classifyKVKeyExpr(info *types.Info, expr ast.Expr) (isKey bool, isSlice bool) {
+	if expr == nil {
+		return false, false
+	}
+	expr = ast.Unparen(expr)
+	if isKey, isSlice = classifyKVKeyType(info.TypeOf(expr)); isKey {
+		return true, isSlice
+	}
+	if call, ok := expr.(*ast.CallExpr); ok && len(call.Args) == 1 {
+		if tv, ok := info.Types[ast.Unparen(call.Fun)]; ok && tv.IsType() {
+			return classifyKVKeyExpr(info, call.Args[0])
+		}
+	}
+	return false, false
+}
+
+func isKVKeyExpr(info *types.Info, expr ast.Expr) bool {
+	isKey, _ := classifyKVKeyExpr(info, expr)
 	return isKey
 }
 
@@ -153,14 +171,14 @@ func isUnredactedKVKeyStringExpr(info *types.Info, expr ast.Expr) bool {
 	callFun := ast.Unparen(call.Fun)
 	// string(k) (must refer to the predeclared string type, not a shadowed identifier).
 	if ident, ok := callFun.(*ast.Ident); ok && info.Uses[ident] == types.Universe.Lookup("string") && len(call.Args) == 1 {
-		return isKVKeyType(info.TypeOf(call.Args[0]))
+		return isKVKeyExpr(info, call.Args[0])
 	}
 	sel, ok := callFun.(*ast.SelectorExpr)
 	if !ok || sel.Sel == nil {
 		return false
 	}
 	// k.String()
-	if sel.Sel.Name == "String" && len(call.Args) == 0 && isKVKeyType(info.TypeOf(sel.X)) {
+	if sel.Sel.Name == "String" && len(call.Args) == 0 && isKVKeyExpr(info, sel.X) {
 		return true
 	}
 	fn, ok := info.Uses[sel.Sel].(*types.Func)
@@ -170,12 +188,12 @@ func isUnredactedKVKeyStringExpr(info *types.Info, expr ast.Expr) bool {
 	pkgPath := fn.Pkg().Path()
 	switch {
 	case pkgPath == "encoding/hex" && fn.Name() == "EncodeToString" && len(call.Args) == 1:
-		return isKVKeyType(info.TypeOf(call.Args[0]))
+		return isKVKeyExpr(info, call.Args[0])
 	case pkgPath == "strings" && (fn.Name() == "ToUpper" || fn.Name() == "ToLower") && len(call.Args) == 1:
 		return isUnredactedKVKeyStringExpr(info, call.Args[0])
 	case pkgPath == "fmt" && (fn.Name() == "Sprintf" || fn.Name() == "Sprint" || fn.Name() == "Sprintln"):
 		for _, arg := range call.Args {
-			if isKVKeyType(info.TypeOf(arg)) || isUnredactedKVKeyStringExpr(info, arg) {
+			if isKVKeyExpr(info, arg) || isUnredactedKVKeyStringExpr(info, arg) {
 				return true
 			}
 		}
