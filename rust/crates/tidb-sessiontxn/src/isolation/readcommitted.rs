@@ -14,7 +14,6 @@
 
 //! Go `pkg/sessiontxn/isolation/readcommitted.go`.
 
-use super::txn_start_ts;
 use crate::{error_action, no_idea, retry_ready, StmtErrorAction, StmtErrorHandlePoint, TxnContext, TxnContextProvider};
 use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
 use tidb_errno::errcode::ErrWriteConflict;
@@ -102,7 +101,7 @@ impl PessimisticRCTxnContextProvider {
         if let Some(ts) = self.retry_ts {
             self.txn.snapshot_at_for(ts, locking)
         } else if cx.rc_check_ts() {
-            self.txn.snapshot_at_for(self.txn.for_update_ts(), locking)
+            self.txn.snapshot_at_for(cx.for_update_ts().get().max(self.txn.start_ts()), locking)
         } else {
             // Go `getStmtTS`: `prepareStmtTS`, then the future's wait, whose
             // answer becomes the statement's (and for-update) timestamp.
@@ -111,25 +110,24 @@ impl PessimisticRCTxnContextProvider {
             let counters = cx.tso_counters();
             let phase_durations = cx.phase_durations();
             let rc_check_ts = self.rc_check_ts;
+            let for_update_ts = cx.for_update_ts().clone();
             let source: tidb_domain_core::cluster_transactions::ForUpdateTsSource = Arc::new(move || {
                 prepare_stmt_ts(&stmt_ts, rc_check_ts, Some(&oracle));
                 let future = stmt_ts
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .replace(StmtTsFuture::Constant);
-                match future {
-                    Some(StmtTsFuture::Oracle(wait)) => {
-                        let ts = super::wait_ts(wait, &phase_durations)?;
-                        // Go `getOracleFuture`.
-                        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/waitTsoOfOracleFuture")
-                            .is_some()
-                        {
-                            counters.tso_wait_count_inc();
-                        }
-                        Ok(Some(ts))
+                if let Some(StmtTsFuture::Oracle(wait)) = future {
+                    let ts = super::wait_ts(wait, &phase_durations)?;
+                    // Go `getOracleFuture`.
+                    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/waitTsoOfOracleFuture")
+                        .is_some()
+                    {
+                        counters.tso_wait_count_inc();
                     }
-                    _ => Ok(None),
+                    for_update_ts.advance(ts);
                 }
+                Ok(for_update_ts.get())
             });
             self.txn.deferred_statement_snapshot(locking, source)
         }
@@ -157,16 +155,6 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         is_successful: bool,
     ) -> Result<(), MysqlError> {
         super::on_pessimistic_stmt_end(&*self.txn, is_successful)
-    }
-
-    fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
-        txn_start_ts(&*self.txn)?;
-        Ok(self.txn.for_update_ts())
-    }
-
-    fn get_stmt_for_update_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
-        txn_start_ts(&*self.txn)?;
-        Ok(self.txn.for_update_ts())
     }
 
     fn get_snapshot_with_stmt_read_ts(

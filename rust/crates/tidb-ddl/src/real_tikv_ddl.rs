@@ -1482,7 +1482,7 @@ where
         let buffer = MutationBuffer::new();
         // Go `genGIDAndCallWithRetry`'s `kv.NewLockCtx`.
         let mut lock_ctx = tidb_kv::LockCtx::new(
-            transaction.for_update_ts(),
+            transaction.start_ts(),
             tidb_kv::transaction::LockWaitTime::default().lock_wait_time(),
             std::time::SystemTime::now(),
         );
@@ -1494,8 +1494,8 @@ where
                     return Err(ClusterDdlError::NotCommitted(error.to_string()));
                 }
             };
-        let for_update_ts = match lock_outcome {
-            LockKeysOutcome::Locked { for_update_ts, .. } => for_update_ts,
+        match lock_outcome {
+            LockKeysOutcome::Locked => {}
             // A newer commit beat the lock: Go's `genGIDAndCallWithRetry`
             // treats the retryable error by starting the attempt over in a
             // new transaction (the statement's staged state is discarded
@@ -1524,13 +1524,13 @@ where
         let planned = (|| -> Result<_, ClusterDdlError> {
             let mut snapshot = SnapshotMetaSnapshot::new(
                 transaction
-                    .snapshot_at_for(for_update_ts, true)
+                    .snapshot_at_for(transaction.start_ts(), true)
                     .map_err(|error| ClusterDdlError::backfill_storage(error))?,
             );
             // The statement stages into the transaction that holds the lock:
             // the session's BEGIN binds its buffer to it.
             transaction.bind_mutation_buffer(&buffer);
-            let ddl_se = sess_pool.open_step_session(for_update_ts, &buffer)
+            let ddl_se = sess_pool.open_step_session(transaction.start_ts(), &buffer)
                 .map_err(DdlPlanError::from_mysql_error)?;
             let mut execute = |sql: &str| {
                 tidb_ddl_build::session_pool::execute(&ddl_se, sql, "insert_job", &[]).map(drop)

@@ -158,25 +158,13 @@ of this plan.
   (`lock_values` = `LockCtx.Values`, assertion level) move to
   where Go keeps them; (3) `LazyClusterTransaction` holds it as `LazyTxn`
   holds `kv.Transaction`, and `SessionTransaction` goes.
-  Step 1b (recon 2026-12-01): Go `newLockCtx` (`executor/select.go:339`)
-  is built in `TikvTxn::acquire` from the applied `StatementKvContext`
-  (killed, lock_expired, lock_wait_start, max_execution_deadline, tagger)
-  and the transaction's own `for_update_ts` / `check_existence`. In Go the
-  executor builds it from `sessionVars` and
-  `TxnManager.GetStmtForUpdateTS()`, and `OnDeadlock` pushes the deadlock
-  history (Rust records it in `acquire_statement_locks`). Order: (i)
-  `new_lock_ctx` in `tidb-executor` from the statement's inputs, the
-  session's `lock_txn_keys` / `lock_pessimistic_statement_with` call one
-  `OpenClusterTransaction::lock_keys(lock_ctx, keys)`; (ii) the statement's
-  `for_update_ts` moves to the txn provider (session), where Go's
-  `GetStmtForUpdateTS` reads it; (iii) `StatementKvContext` splits into
-  ctx values (R3-5) and the session vars `newLockCtx` reads. Found after
-  1b-1: (ii) comes first. The two live lock sites are the session's
-  statement lock (`lock_txn_keys`) and the executor's in-execution lock
-  (`TableStorage::lock_keys_for_read`, `access_path.rs`, Go
-  `PointGetExecutor.lockKeyIfNeeded`); the executor cannot build a
-  `LockCtx` until it can read the statement's `for_update_ts`, which today
-  only `TikvTxn` holds.
+  Step 1b: the executor builds the statement's `LockCtx`
+  (`select_lock::new_lock_ctx`) from `GetStmtForUpdateTS()`, and
+  `TxnCtx.forUpdateTS` has one home, the session's cell its provider
+  advances. Left: `LockKeysOutcome` against Go's plain `error` of
+  `LockKeys` (its classes are `handlePessimisticLockError`'s to decide), and
+  `StatementKvContext` splits into ctx values (R3-5) and the session vars
+  `newLockCtx` reads.
 - [ ] R2e `kv.Transaction` / `kv.Storage` with Go's method set in `tidb-kv`
   (B2 puts them there): writes through the MemBuffer's `Set` / `Delete`;
   `Commit(ctx)` takes no mutations. Left: `Storage::begin_read_only`

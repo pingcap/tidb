@@ -14,7 +14,6 @@
 
 //! Go `pkg/sessiontxn/isolation/serializable.go`.
 
-use super::txn_start_ts;
 use crate::{error_action, no_idea, StmtErrorAction, StmtErrorHandlePoint, TxnContext, TxnContextProvider};
 use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
 use tidb_kv::cluster_storage::ClusterSnapshot;
@@ -64,14 +63,6 @@ impl TxnContextProvider for PessimisticSerializableTxnContextProvider {
     }
 
     // Go `getStmtReadTSFunc = getStmtForUpdateTSFunc = getTxnStartTS`.
-    fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
-        txn_start_ts(&*self.txn)
-    }
-
-    fn get_stmt_for_update_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
-        txn_start_ts(&*self.txn)
-    }
-
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
         cx: &mut dyn TxnContext,

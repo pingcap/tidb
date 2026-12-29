@@ -13,7 +13,6 @@
 // limitations under the License.
 
 //! TiDB lock errors and statement contracts over client-rust.
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Wait budget for one locking statement, in client-go's exact encoding.
@@ -46,18 +45,4 @@ impl LockWaitTime {
             Self::Timeout(timeout) => i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX),
         }
     }
-}
-
-/// Locks one statement acquired, and the timestamp they were acquired under.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AcquiredLocks {
-    /// Statement timestamp every lock in this batch carries.
-    pub for_update_ts: u64,
-    /// Row values TiKV returned with the locks — Go `LockCtx.Values`, filled
-    /// when the request carried `return_values`
-    /// (`pkg/executor/point_get.go:614 InitReturnValues(1)`; the response
-    /// lands in `TxnCtx.SetPessimisticLockCache`, and the executor's own
-    /// `get` then reads from that cache instead of storage). Empty unless
-    /// the `LockCtx` asked for them (`InitReturnValues`). A key maps to `None` when TiKV reports it absent.
-    pub values: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
 }

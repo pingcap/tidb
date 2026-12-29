@@ -384,8 +384,8 @@ fn store_facade_fair_retry_and_statement_cancel_keep_transaction_locks() {
     txn.start_fair_locking().unwrap();
     lock_keys_plain(&mut txn, &[b"stale".to_vec()], LockWaitTime::NoWait, &call)
         .unwrap();
-    update_for_update_ts(&store, &mut txn);
-    lock_keys_plain(&mut txn, &[b"wanted".to_vec()], LockWaitTime::NoWait, &call)
+    let retry_ts = update_for_update_ts(&store, &mut txn);
+    lock_keys_at(&mut txn, retry_ts, &[b"wanted".to_vec()], LockWaitTime::NoWait, &call, false)
         .unwrap();
     txn.done_fair_locking().unwrap();
     assert_eq!(
@@ -419,14 +419,14 @@ fn store_facade_lock_values_distinguish_missing_and_previously_locked_keys() {
             &call,
         )
         .unwrap();
-    assert_eq!(result.values.get(b"missing".as_slice()), Some(&None));
+    assert_eq!(result.get(b"missing".as_slice()), Some(&None));
     let result = lock_keys_rv(&mut txn,
             &[b"missing".to_vec()],
             LockWaitTime::NoWait,
             &call,
         )
         .unwrap();
-    assert!(result.values.is_empty(), "a held key returns no value");
+    assert!(result.is_empty(), "a held key returns no value");
     txn.rollback().unwrap();
 }
 
@@ -595,6 +595,9 @@ fn resource_group(context: Option<&kvrpcpb::Context>) -> Option<String> {
         .map(|resource| resource.resource_group_name.clone())
 }
 
+/// Go `lockCtx.Values` of the keys a lock newly took.
+type LockedValues = std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
 /// Go `onTxnActiveFunc`: the session's transaction in pessimistic mode.
 /// Go `txn.LockKeys(ctx, kv.NewLockCtx(forUpdateTS, wait, now), keys)`,
 /// with `InitReturnValues` when `return_values`.
@@ -604,12 +607,25 @@ fn lock_keys_with(
     wait: tidb_kv::transaction::LockWaitTime,
     call: &tidb_gocontext::Context,
     return_values: bool,
-) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
-    let mut lock_ctx = tidb_kv::LockCtx::new(txn.for_update_ts(), wait.lock_wait_time(), std::time::SystemTime::now());
+) -> Result<LockedValues, Box<dyn std::error::Error + Send + Sync>> {
+    lock_keys_at(txn, txn.start_ts(), keys, wait, call, return_values)
+}
+
+/// [`lock_keys_with`] of a statement retried at `for_update_ts`.
+fn lock_keys_at(
+    txn: &mut tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient>,
+    for_update_ts: u64,
+    keys: &[Vec<u8>],
+    wait: tidb_kv::transaction::LockWaitTime,
+    call: &tidb_gocontext::Context,
+    return_values: bool,
+) -> Result<LockedValues, Box<dyn std::error::Error + Send + Sync>> {
+    let mut lock_ctx = tidb_kv::LockCtx::new(for_update_ts, wait.lock_wait_time(), std::time::SystemTime::now());
     if return_values {
         lock_ctx.init_return_values(keys.len());
     }
-    txn.lock_keys_in_statement(&mut lock_ctx, keys, call)
+    txn.lock_keys_in_statement(&mut lock_ctx, keys, call)?;
+    Ok(if return_values { lock_ctx.take_values_not_locked().collect() } else { LockedValues::new() })
 }
 
 fn lock_keys_plain(
@@ -617,7 +633,7 @@ fn lock_keys_plain(
     keys: &[Vec<u8>],
     wait: tidb_kv::transaction::LockWaitTime,
     call: &tidb_gocontext::Context,
-) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<LockedValues, Box<dyn std::error::Error + Send + Sync>> {
     lock_keys_with(txn, keys, wait, call, false)
 }
 
@@ -626,7 +642,7 @@ fn lock_keys_rv(
     keys: &[Vec<u8>],
     wait: tidb_kv::transaction::LockWaitTime,
     call: &tidb_gocontext::Context,
-) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<LockedValues, Box<dyn std::error::Error + Send + Sync>> {
     lock_keys_with(txn, keys, wait, call, true)
 }
 
@@ -640,7 +656,6 @@ fn update_for_update_ts(
     if txn.is_in_fair_locking_mode() {
         txn.retry_fair_locking().unwrap();
     }
-    txn.set_for_update_ts(timestamp).unwrap();
     timestamp
 }
 
@@ -860,8 +875,6 @@ fn commit_declares_a_pessimistic_check_only_for_keys_it_actually_locked() {
     )
     .unwrap();
     let lock_for_update_ts = sent.lock().unwrap().locks[0].for_update_ts;
-    let statement_ts = update_for_update_ts(&store, &mut txn);
-    assert!(statement_ts > lock_for_update_ts);
     let outcome_start_ts = txn.start_ts();
     let outcome = txn
         .commit_mutations(
@@ -928,12 +941,11 @@ fn a_returning_value_lock_carries_the_rows_answer() {
         )
         .unwrap();
     assert_eq!(
-        acquired.values.get(b"row".as_slice()).map(|v| v.as_deref()),
+        acquired.get(b"row".as_slice()).map(|v| v.as_deref()),
         Some(Some(b"row-value".as_slice()))
     );
     assert_eq!(
         acquired
-            .values
             .get(b"absent".as_slice())
             .map(|v| v.as_deref()),
         Some(None)
@@ -1146,11 +1158,11 @@ fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
     let failure = lock_keys_rv(&mut txn, &[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
         .unwrap_err();
     assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*failure)), "{failure}");
-    update_for_update_ts(&store, &mut txn);
-    let acquired = lock_keys_rv(&mut txn, &[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
+    let retry_ts = update_for_update_ts(&store, &mut txn);
+    let acquired = lock_keys_at(&mut txn, retry_ts, &[b"k".to_vec()], LockWaitTime::AlwaysWait, &call, true)
         .unwrap();
     assert_eq!(
-        acquired.values.get(b"k".as_slice()).map(|v| v.as_deref()),
+        acquired.get(b"k".as_slice()).map(|v| v.as_deref()),
         Some(Some(b"newer".as_slice()))
     );
     txn.rollback().unwrap();
@@ -1195,8 +1207,8 @@ fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
     let (mut first, result) = waiter.join().unwrap();
     let woken = result.unwrap_err();
     assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*woken)), "{woken}");
-    update_for_update_ts(&store, &mut first);
-    lock_keys_plain(&mut first, &[b"k2".to_vec()], LockWaitTime::AlwaysWait, &call)
+    let retry_ts = update_for_update_ts(&store, &mut first);
+    lock_keys_at(&mut first, retry_ts, &[b"k2".to_vec()], LockWaitTime::AlwaysWait, &call, false)
         .unwrap();
     first.rollback().unwrap();
 }
@@ -1315,9 +1327,10 @@ fn a_cancelled_fair_locking_releases_the_statement_locks() {
     let mut other = pessimistic(&store);
     // unistore answers a waiter that a release wakes with a write conflict,
     // at which the statement asks again.
-    while let Err(error) = lock_keys_plain(&mut other, &[b"taken".to_vec()], LockWaitTime::AlwaysWait, &call) {
+    let mut ts = other.start_ts();
+    while let Err(error) = lock_keys_at(&mut other, ts, &[b"taken".to_vec()], LockWaitTime::AlwaysWait, &call, false) {
         assert!(format!("{error:?}").starts_with("WriteConflict"), "{error:?}");
-        update_for_update_ts(&store, &mut other);
+        ts = update_for_update_ts(&store, &mut other);
     }
     other.rollback().unwrap();
     lock_keys_plain(&mut txn, &[b"later".to_vec()], LockWaitTime::NoWait, &call).unwrap();

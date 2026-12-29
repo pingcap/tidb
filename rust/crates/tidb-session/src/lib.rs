@@ -758,9 +758,9 @@ pub struct Session {
     /// The running statement's processed keys, shared by every context it
     /// builds (Go `DistSQLContext.MaxKeysReadCounter`).
     statement_keys_read: Arc<std::sync::atomic::AtomicU64>,
-    /// Go `SessionVars.TxnCtx.forUpdateTS` as the cluster tier last published
-    /// it for a pessimistic statement. A value older than the open
-    /// transaction's start is stale and `GetForUpdateTS` answers the start.
+    /// Go `SessionVars.TxnCtx.forUpdateTS`, which the transaction's provider
+    /// advances: zero from the transaction's start until a statement takes
+    /// one of its own (`GetForUpdateTS` answers the start timestamp then).
     current_for_update_ts: tidb_exprctx::CurrentTso,
     /// The running statement's own `TxnCtx.StartTS` when its tier tore the
     /// autocommit transaction down (clearing [`Self::current_tso`]) before
@@ -1763,8 +1763,8 @@ impl Session {
         self.phase_durations.clone()
     }
 
-    /// Where the cluster tier publishes the open pessimistic transaction's
-    /// for-update timestamp (Go `TransactionContext.SetForUpdateTS`).
+    /// Go `SessionVars.TxnCtx.forUpdateTS`; see the field.
+    #[must_use]
     pub fn current_for_update_ts(&self) -> &tidb_exprctx::CurrentTso {
         &self.current_for_update_ts
     }

@@ -76,11 +76,9 @@ use tidb_store_driver_error::pessimistic_lock_error::{
 /// half of Go's `handlePessimisticDML` protocol.
 #[derive(Debug)]
 pub enum LockKeysOutcome {
-    /// Every key is locked at `for_update_ts`; the statement stands.
-    Locked {
-        /// The statement timestamp the locks carry.
-        for_update_ts: u64,
-    },
+    /// Every key is locked at the `LockCtx`'s `ForUpdateTS`; the statement
+    /// stands.
+    Locked,
     /// The locks are HELD, but a newer committed version beat the statement
     /// (fair locking's `locked_with_conflict`, or a write conflict during
     /// acquisition). The statement's effects must be rolled back and the
@@ -126,7 +124,7 @@ impl StatementLockFailure {
     #[must_use]
     pub fn from_outcome(outcome: LockKeysOutcome) -> Option<Self> {
         match outcome {
-            LockKeysOutcome::Locked { .. } => None,
+            LockKeysOutcome::Locked => None,
             LockKeysOutcome::RetryStatement { lock_error, .. } => Some(Self::Retry { lock_error }),
             LockKeysOutcome::StatementError(error) => Some(Self::Statement(error)),
             LockKeysOutcome::TransactionError(error) => Some(Self::Transaction(error)),
@@ -203,15 +201,15 @@ fn acquire_statement_locks<S: StoreClient>(
     // of its own: each lock RPC is bounded by the client's request timeout.
     let result = transaction.lock_keys_in_statement(lock_ctx, keys, &tidb_gocontext::Context::background());
     match result {
-        Ok(acquired) => {
+        Ok(()) => {
             // Go `PointGetExecutor.lockKeyBase` / `BatchPointGetExec`:
             // `IterateValuesNotLocked` -> `TxnCtx.SetPessimisticLockCache`.
-            for (key, value) in acquired.values {
-                lock_cache.set_pessimistic_lock_cache(key, value);
+            if lock_ctx.return_values {
+                for (key, value) in lock_ctx.take_values_not_locked() {
+                    lock_cache.set_pessimistic_lock_cache(key, value);
+                }
             }
-            LockKeysOutcome::Locked {
-                for_update_ts: acquired.for_update_ts,
-            }
+            LockKeysOutcome::Locked
         }
         Err(error) => {
             let error: &(dyn std::error::Error + 'static) = error.as_ref();
@@ -673,10 +671,10 @@ impl<S: StoreClient> TxnShared<S> {
 }
 
 /// Go's provider `getForUpdateTs` as a deferred statement snapshot asks it
-/// at its first read: `Some(ts)`, a fresh timestamp the transaction takes as
-/// its for-update one (`TxnCtx.SetForUpdateTS`, `kv.SnapshotTS`); `None`,
-/// keep the current one (`optimizeForNotFetchingLatestTS`).
-pub type ForUpdateTsSource = Arc<dyn Fn() -> Result<Option<u64>, String> + Send + Sync>;
+/// at its first read: `TxnCtx.forUpdateTS`, a fresh one unless the statement
+/// keeps the last (`optimizeForNotFetchingLatestTS`); zero for a transaction
+/// that has none, which reads at its start timestamp (`GetForUpdateTS`).
+pub type ForUpdateTsSource = Arc<dyn Fn() -> Result<u64, String> + Send + Sync>;
 
 impl<S: StoreClient> fmt::Debug for SessionTransaction<S> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -843,32 +841,6 @@ impl<S: StoreClient> SessionTransaction<S> {
     #[must_use]
     pub fn is_read_only(&self) -> bool {
         self.shared.with_txn(|transaction| transaction.kv_txn.inner().is_read_only()).unwrap_or(true)
-    }
-
-    /// Go `TransactionContext.forUpdateTS` as client-go keeps it: the
-    /// pessimistic transaction's current for-update timestamp, zero for an
-    /// optimistic or finished transaction.
-    #[must_use]
-    pub fn for_update_ts(&self) -> u64 {
-        if !self.pessimistic {
-            return 0;
-        }
-        self.shared.with_txn(|transaction| transaction.for_update_ts()).unwrap_or(0)
-    }
-
-    /// Go `txn.SetOption(kv.SnapshotTS, ts)` / `TxnCtx.SetForUpdateTS`: the
-    /// for-update timestamp the provider's `updateForUpdateTS` fetched.
-    ///
-    /// # Errors
-    ///
-    /// The timestamp does not advance, or the transaction is not pessimistic.
-    pub fn set_for_update_ts(&self, timestamp: u64) -> Result<(), StorageError> {
-        if !self.pessimistic {
-            return Err(StorageError::Backend(
-                "only a pessimistic transaction advances its for-update timestamp".to_owned(),
-            ));
-        }
-        self.with_valid_txn(|transaction| transaction.set_for_update_ts(timestamp))
     }
 
     /// `use_txn` of the transaction, its failure as the statement reports it.
@@ -1336,8 +1308,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
     }
 
     /// The timestamp this statement reads at. A deferred handle's first read
-    /// asks the provider (Go `getForUpdateTs`) and the transaction takes the
-    /// answer as its for-update timestamp.
+    /// asks the provider (Go `getForUpdateTs`).
     fn statement_read_ts(&self) -> Result<u64, StorageError> {
         use std::sync::atomic::Ordering;
         if let Some(read_ts) = self.read_ts {
@@ -1354,18 +1325,7 @@ impl<S: StoreClient> SessionSnapshot<S> {
         // statement's timestamp instead of reading at the start one.
         let mut pending = source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(source) = pending.take() {
-            let fetched = source().map_err(StorageError::Backend)?;
-            let read_ts = self
-                .shared
-                .with_txn(|transaction| {
-                    if let Some(timestamp) = fetched {
-                        transaction
-                            .set_for_update_ts(timestamp)
-                            .map_err(|error| StorageError::Backend(error.to_string()))?;
-                    }
-                    Ok(transaction.for_update_ts())
-                })
-                .unwrap_or_else(|| Err(invalid_txn()))?;
+            let read_ts = source().map_err(StorageError::Backend)?.max(self.start_ts);
             self.deferred_read_ts.store(read_ts, Ordering::Release);
         }
         drop(pending);

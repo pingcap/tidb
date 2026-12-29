@@ -62,10 +62,6 @@ pub struct TikvTxn<S: PdClient> {
     snapshot_read_options: Option<tidb_kv::SnapshotReadOptions>,
     /// Go `KVTxn.isPessimistic`.
     pessimistic: bool,
-    /// The statement timestamp locking reads and locks use (Go
-    /// `LockCtx.ForUpdateTS`); the start timestamp until a statement
-    /// advances it.
-    for_update_ts: u64,
     /// The statement values last installed on the client transaction.
     applied_kv_context: AppliedKvContext,
 }
@@ -334,7 +330,6 @@ impl<S: PdClient> TikvTxn<S> {
             authority_id,
             snapshot_read_options: None,
             pessimistic: false,
-            for_update_ts: start_ts,
             applied_kv_context: Default::default(),
         });
         txn.set_size_limits(tidb_kv::txn_entry_size_limit(), tidb_kv::txn_total_size_limit());
@@ -1079,32 +1074,16 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn is_pessimistic(&self) -> bool {
         self.pessimistic
     }
-    /// The statement timestamp used by subsequent locking reads.
-    pub fn for_update_ts(&self) -> u64 {
-        self.for_update_ts
-    }
-    /// Go `txn.SetOption(kv.SnapshotTS, ts)` with `TxnCtx.SetForUpdateTS`:
-    /// the statement's for-update timestamp, which the provider fetched
-    /// (`updateForUpdateTS`).
-    pub fn set_for_update_ts(&mut self, timestamp: u64) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if timestamp <= self.for_update_ts {
-            return Err("for_update_ts did not advance".into());
-        }
-        self.for_update_ts = timestamp;
-        Ok(())
-    }
     /// Go `doLockKeys` -> `txn.LockKeys(ctx, lockCtx, keys)` for a statement
     /// whose executor built `lock_ctx` (Go `newLockCtx`): the statement's
-    /// kv context applied, the lock, and the
-    /// values the locks returned (`lockCtx.Values`) for keys this statement
-    /// newly locked. `newLockCtx`'s `InitCheckExistence` is decided here,
+    /// kv context applied, then the lock. `newLockCtx`'s `InitCheckExistence` is decided here,
     /// where the statement's assertion level is held.
     pub fn lock_keys_in_statement(
         &mut self,
         lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[impl AsRef<[u8]>],
         call: &tidb_gocontext::Context,
-    ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.calls.set(call);
         self.apply_statement_kv_context();
         if lock_ctx.for_update_ts > 0 && self.check_existence {
@@ -1118,16 +1097,7 @@ impl<S: PdClient> TikvTxn<S> {
                 cell.merge_lock_details(details, lock_ctx.in_share_mode);
             }
         }
-        result?;
-        let values = if lock_ctx.return_values {
-            lock_ctx.take_values_not_locked().collect()
-        } else {
-            std::collections::BTreeMap::new()
-        };
-        Ok(tidb_kv::transaction::AcquiredLocks {
-            for_update_ts: lock_ctx.for_update_ts,
-            values,
-        })
+        result
     }
     /// Go `tikvTxn.LockKeys`: client-go's `LockKeys` under `lock_ctx`, its
     /// error through `extractKeyErr`, then

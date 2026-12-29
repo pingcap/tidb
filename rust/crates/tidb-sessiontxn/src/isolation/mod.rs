@@ -46,13 +46,13 @@ pub(crate) fn for_update_ts_source(
     keep: std::sync::Arc<std::sync::atomic::AtomicBool>,
     oracle: crate::Oracle,
     phase_durations: tidb_variable::phase_durations::SessionPhaseDurations,
+    for_update_ts: tidb_variable::vars::CurrentTso,
 ) -> tidb_domain_core::cluster_transactions::ForUpdateTsSource {
     std::sync::Arc::new(move || {
-        if keep.load(std::sync::atomic::Ordering::Acquire) {
-            Ok(None)
-        } else {
-            wait_ts(oracle(), &phase_durations).map(Some)
+        if !keep.load(std::sync::atomic::Ordering::Acquire) {
+            for_update_ts.advance(wait_ts(oracle(), &phase_durations)?);
         }
+        Ok(for_update_ts.get())
     })
 }
 

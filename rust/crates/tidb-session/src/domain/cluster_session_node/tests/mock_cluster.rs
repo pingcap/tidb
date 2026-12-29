@@ -734,18 +734,8 @@ impl OpenClusterTransaction for MockSessionTransaction {
         self.cluster.statement_lock_failure.lock().unwrap().take()
     }
 
-    /// The provider's fresh for-update timestamp (`updateForUpdateTS`).
-    fn set_for_update_ts(&self, _timestamp: u64) -> Result<(), String> {
-        if self.pessimistic {
-            Ok(())
-        } else {
-            Err("only a pessimistic transaction advances its for-update timestamp".to_owned())
-        }
-    }
-
     /// The fixture's snapshot takes no locks during execution, so every
-    /// statement reads at the timestamp its provider answers (a kept one is
-    /// still a fresh one here: the fixture tracks no for-update timestamp)
+    /// statement reads at the timestamp its provider answers,
     /// and its keys are locked by the statement's lock step.
     fn deferred_statement_snapshot(
         &self,
@@ -755,7 +745,7 @@ impl OpenClusterTransaction for MockSessionTransaction {
         if !self.pessimistic {
             return Err("only a pessimistic transaction reads at a statement timestamp".to_owned());
         }
-        let read_ts = source()?.unwrap_or_else(|| self.cluster.timestamp());
+        let read_ts = source()?.max(self.start_ts());
         self.snapshot_at(read_ts)
     }
 
@@ -797,8 +787,6 @@ impl OpenClusterTransaction for MockSessionTransaction {
                 lock_error: tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(&tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[0u64.into(), 0u64.into(), 1u64.into(), "<unknown>".into(), "".into(), " primary=<unknown>".into(), "".into(), "LockedWithConflict".into()])),
             });
         }
-        Ok(LockKeysOutcome::Locked {
-            for_update_ts: self.start_ts,
-        })
+        Ok(LockKeysOutcome::Locked)
     }
 }

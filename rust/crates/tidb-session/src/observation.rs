@@ -1728,8 +1728,7 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
             0 => self.statement_txn_start_ts,
             start_ts => start_ts,
         };
-        let for_update_ts = u64::try_from(self.current_for_update_ts.value()).unwrap_or(0);
-        (start_ts, for_update_ts.max(start_ts))
+        (start_ts, self.current_for_update_ts.get().max(start_ts))
     }
 
     fn slow_log_warnings(&self) -> Vec<tidb_variable::slow_log::JSONSQLWarnForSlowLog> {

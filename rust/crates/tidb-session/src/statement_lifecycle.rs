@@ -706,11 +706,6 @@ impl StatementLifecycle<'_> {
 
                     .bind_read_view(read_snapshot);
             }
-            // Go `TransactionContext.SetForUpdateTS`: the statement's for-update
-            // timestamp, which `tidb_last_query_info` reports.
-            self.session
-                .current_for_update_ts()
-                .publish(provider.txn().for_update_ts());
             return snapshot;
         }
         // Every statement outside a transaction entered its implicit one
@@ -1081,10 +1076,10 @@ impl tidb_executor::adapter::PessimisticDmlSession for StatementLifecycle<'_> {
     }
 
     fn lock_ctx_inputs(&self) -> Option<(u64, tidb_kv::StatementKvContextCell)> {
-        // The provider's `GetStmtForUpdateTS` is its transaction's: the
-        // statement has run, so its for-update timestamp is resolved.
+        // Go `TxnCtx.GetForUpdateTS()`: the statement has run, so its
+        // for-update timestamp is resolved.
         let transaction = self.txn.current()?;
-        Some((transaction.for_update_ts(), self.session.statement_kv_context_cell()))
+        Some((self.session.current_for_update_ts().get().max(transaction.start_ts()), self.session.statement_kv_context_cell()))
     }
 
     fn lock_txn_keys(
@@ -1196,12 +1191,6 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
             if let Some(start_ts) = read_ts.get() {
                 self.session.record_started_txn_info(start_ts);
             }
-        }
-        // Go `TransactionContext.GetForUpdateTS` as the statement left it: a deferred
-        // handle advances the for-update timestamp at its first read, after
-        // the open published the transaction's earlier one.
-        if let Some(transaction) = self.txn.explicit() {
-            self.session.current_for_update_ts().publish(transaction.for_update_ts());
         }
         if autocommit_write {
             // The attempt's locking reads end here; the statement's

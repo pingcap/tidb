@@ -602,7 +602,7 @@ pub trait PessimisticDmlSession {
             }
         };
         match outcome {
-            LockKeysOutcome::Locked { .. } => Ok(PessimisticStep::Done),
+            LockKeysOutcome::Locked => Ok(PessimisticStep::Done),
             LockKeysOutcome::RetryStatement { lock_error, .. } => {
                 self.record_lock_error(tidb_errno::errcode::ErrWriteConflict);
                 Ok(PessimisticStep::Failed { lock_error })

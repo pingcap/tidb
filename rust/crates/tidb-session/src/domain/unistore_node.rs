@@ -176,7 +176,7 @@ mod transaction_buffer_tests {
             transaction
                 .lock_keys(
                     &mut tidb_kv::LockCtx::new(
-                        transaction.for_update_ts(),
+                        transaction.start_ts(),
                         tidb_kv::transaction::LockWaitTime::default().lock_wait_time(),
                         std::time::SystemTime::now(),
                     ),
@@ -184,7 +184,7 @@ mod transaction_buffer_tests {
                     Default::default(),
                 )
                 .unwrap(),
-            tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome::Locked { .. }
+            tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome::Locked
         ));
         transaction
             .commit_with(

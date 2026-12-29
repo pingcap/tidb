@@ -160,6 +160,10 @@ pub trait TxnContext: isolation::ProviderSessionVars {
     /// and read committed's `prepareStmtTS` make the statement's
     /// timestamp from.
     fn oracle(&self) -> Oracle;
+    /// Go `TxnCtx.forUpdateTS`, which `SetForUpdateTS` advances; a
+    /// transaction that has none reads at its start timestamp
+    /// (`GetForUpdateTS`).
+    fn for_update_ts(&self) -> &tidb_variable::vars::CurrentTso;
     /// Go `sctx.GetStore().CurrentVersion(txnScope)`: a fresh TSO, which
     /// `updateForUpdateTS` makes the statement's for-update timestamp.
     ///
@@ -257,19 +261,6 @@ pub trait TxnContextProvider: Send {
     fn txn(&self) -> &dyn OpenClusterTransaction;
     /// The transaction, for its commit or rollback.
     fn into_txn(self: Box<Self>) -> Box<dyn OpenClusterTransaction>;
-    /// Go `GetStmtReadTS`: the read timestamp of a SELECT (not FOR UPDATE).
-    ///
-    /// # Errors
-    ///
-    /// The transaction could not be activated.
-    fn get_stmt_read_ts(&mut self, cx: &mut dyn TxnContext) -> Result<u64, MysqlError>;
-    /// Go `GetStmtForUpdateTS`: the timestamp of an INSERT / UPDATE /
-    /// DELETE or a SELECT ... FOR UPDATE.
-    ///
-    /// # Errors
-    ///
-    /// The transaction could not be activated.
-    fn get_stmt_for_update_ts(&mut self, cx: &mut dyn TxnContext) -> Result<u64, MysqlError>;
     /// Go `GetSnapshotWithStmtReadTS`.
     ///
     /// # Errors

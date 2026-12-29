@@ -394,20 +394,6 @@ pub trait OpenClusterTransaction: Send {
         false
     }
 
-    /// Go `TransactionContext.forUpdateTS`: the pessimistic transaction's
-    /// current for-update timestamp. Zero (the optimistic answer) defers to
-    /// the start timestamp in `GetForUpdateTS`.
-    fn for_update_ts(&self) -> u64 {
-        0
-    }
-
-    /// Go `txn.SetOption(kv.SnapshotTS, ts)` / `TxnCtx.SetForUpdateTS`: the
-    /// for-update timestamp the provider fetched (`updateForUpdateTS`),
-    /// which a retried statement reads and locks at.
-    fn set_for_update_ts(&self, _timestamp: u64) -> Result<(), String> {
-        Err("only a pessimistic transaction advances its for-update timestamp".to_owned())
-    }
-
     /// Go `txn.SetOption(kv.SnapshotTS, ts)` of a READ COMMITTED statement:
     /// its reads ask the store again, at whatever timestamp.
     fn reset_statement_reads(&self) {}
@@ -1100,14 +1086,6 @@ where
 
     fn is_pessimistic(&self) -> bool {
         SessionTransaction::is_pessimistic(self)
-    }
-
-    fn for_update_ts(&self) -> u64 {
-        SessionTransaction::for_update_ts(self)
-    }
-
-    fn set_for_update_ts(&self, timestamp: u64) -> Result<(), String> {
-        SessionTransaction::set_for_update_ts(self, timestamp).map_err(|error| error.to_string())
     }
 
     fn reset_statement_reads(&self) {

@@ -235,6 +235,17 @@ impl CurrentTso {
         self.0.store(tso, std::sync::atomic::Ordering::Release);
     }
 
+    /// Go `TransactionContext.SetForUpdateTS`: the timestamp only advances.
+    pub fn advance(&self, tso: u64) {
+        self.0.fetch_max(tso, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// The timestamp itself; zero when there is none.
+    #[must_use]
+    pub fn get(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Clears the completed transaction from the session.
     pub fn clear(&self) {
         self.publish(0);
@@ -243,7 +254,7 @@ impl CurrentTso {
     /// Returns the signed value `TIDB_CURRENT_TSO()` exposes.
     #[must_use]
     pub fn value(&self) -> i64 {
-        i64::try_from(self.0.load(std::sync::atomic::Ordering::Acquire)).unwrap_or(i64::MAX)
+        i64::try_from(self.get()).unwrap_or(i64::MAX)
     }
 }
 

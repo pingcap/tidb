@@ -708,14 +708,6 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         self.shared.pessimistic
     }
 
-    fn for_update_ts(&self) -> u64 {
-        self.shared
-            .state()
-            .open
-            .as_ref()
-            .map_or(0, |transaction| transaction.for_update_ts())
-    }
-
     // Go `LazyTxn`'s `kv.FairLockingController`: the store transaction's once
     // it is active, and `enterFairLockingOnValid` while it is pending.
     fn start_fair_locking(&self) -> Result<(), String> {
@@ -755,12 +747,6 @@ impl OpenClusterTransaction for LazyClusterTransaction {
             Some(transaction) => transaction.is_in_fair_locking_mode(),
             None => state.enter_fair_locking_on_valid,
         }
-    }
-
-    fn set_for_update_ts(&self, timestamp: u64) -> Result<(), String> {
-        let mut state = self.shared.state();
-        Shared::activate_in(&mut state).map_err(|error| error.to_string())?;
-        state.open.as_ref().expect("just activated").set_for_update_ts(timestamp)
     }
 
     fn reset_statement_reads(&self) {

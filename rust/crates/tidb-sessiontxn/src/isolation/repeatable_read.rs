@@ -83,15 +83,6 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
         super::on_pessimistic_stmt_end(&*self.txn, is_successful)
     }
 
-    fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
-        txn_start_ts(&*self.txn)
-    }
-
-    fn get_stmt_for_update_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
-        txn_start_ts(&*self.txn)?;
-        Ok(self.txn.for_update_ts())
-    }
-
     // Go `getStmtReadTS` is the start ts; `getForUpdateTs` a fresh one.
     fn stmt_read_ts_precedes_for_update_ts(&self) -> bool {
         true
@@ -101,10 +92,8 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
         &mut self,
         cx: &mut dyn TxnContext,
     ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
-        let locking = cx.locking_read();
-        self.retry_snapshot(locking).unwrap_or_else(|| {
-            self.txn.snapshot_for(locking).map_err(MysqlError::unknown)
-        })
+        // No retry moves Go's `getTxnStartTS`.
+        self.txn.snapshot_for(cx.locking_read()).map_err(MysqlError::unknown)
     }
 
     fn get_snapshot_with_stmt_for_update_ts(
@@ -117,6 +106,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
                 Arc::clone(&self.optimize_for_not_fetching_latest_ts),
                 cx.oracle(),
                 cx.phase_durations(),
+                cx.for_update_ts().clone(),
             );
             self.txn
                 .deferred_statement_snapshot(locking, source)
@@ -239,7 +229,7 @@ pub(crate) fn prepare_lock_error_retry(
                 "pessimistic write conflict, retry statement",
                 &[
                     start_ts,
-                    Field::new("forUpdateTS", Value::U64(txn.for_update_ts())),
+                    Field::new("forUpdateTS", Value::U64(cx.for_update_ts().get().max(txn.start_ts()))),
                     Field::string("err", lock_err.error_string()),
                 ],
             );
@@ -249,8 +239,8 @@ pub(crate) fn prepare_lock_error_retry(
 }
 
 /// Go `updateForUpdateTS`: a fresh `CurrentVersion` becomes the
-/// transaction's for-update timestamp (`TxnCtx.SetForUpdateTS`,
-/// `txn.SetOption(kv.SnapshotTS, ...)`) and the provider's latest one.
+/// transaction's for-update timestamp (`TxnCtx.SetForUpdateTS`) and the
+/// provider's latest one.
 pub(crate) fn update_for_update_ts(
     txn: &dyn OpenClusterTransaction,
     cx: &dyn TxnContext,
@@ -261,7 +251,7 @@ pub(crate) fn update_for_update_ts(
         cx.tso_counters().tso_request_count_inc();
     }
     let version = cx.current_version()?;
-    txn.set_for_update_ts(version).map_err(MysqlError::unknown)?;
+    cx.for_update_ts().advance(version);
     *latest = Some(version);
     Ok(())
 }
@@ -354,10 +344,6 @@ mod tests {
         fn rollback(self: Box<Self>) -> Result<(), String> {
             Ok(())
         }
-        fn set_for_update_ts(&self, timestamp: u64) -> Result<(), String> {
-            self.calls.lock().unwrap().push(format!("SetForUpdateTS({timestamp})"));
-            Ok(())
-        }
         fn is_in_fair_locking_mode(&self) -> bool {
             true
         }
@@ -381,6 +367,8 @@ mod tests {
 
     #[derive(Default)]
     struct Cx {
+        /// Go `TxnCtx.forUpdateTS`.
+        for_update_ts: tidb_variable::vars::CurrentTso,
         /// How long the statement has waited for locks.
         waited: std::time::Duration,
         /// PD answers no timestamp.
@@ -421,6 +409,9 @@ mod tests {
         }
         fn oracle(&self) -> crate::Oracle {
             Arc::new(|| Box::new(|| Ok(42)))
+        }
+        fn for_update_ts(&self) -> &tidb_variable::vars::CurrentTso {
+            &self.for_update_ts
         }
         fn current_version(&self) -> Result<u64, MysqlError> {
             if self.no_version {
@@ -478,7 +469,6 @@ mod tests {
                     continue;
                 }
                 let txn = RecordingTxn::default();
-                let calls = std::sync::Arc::clone(&txn.calls);
                 let mut provider: Box<dyn TxnContextProvider> = if read_committed {
                     Box::new(crate::isolation::readcommitted::PessimisticRCTxnContextProvider::new(Box::new(txn)))
                 } else {
@@ -488,8 +478,8 @@ mod tests {
                 let point = StmtErrorHandlePoint::AfterPessimisticLock;
                 let answer = provider.on_stmt_error_for_next_action(&mut cx, point, error.clone()).unwrap_err();
                 assert_eq!((answer.code, &answer.message), (error.code, &error.message));
-                let expected: &[&str] = if moved && !read_committed { &["SetForUpdateTS(42)"] } else { &[] };
-                assert_eq!(*calls.lock().unwrap(), expected, "{error:?}");
+                let expected = if moved && !read_committed { 42 } else { 0 };
+                assert_eq!(cx.for_update_ts.get(), expected, "{error:?}");
             }
         }
     }
@@ -513,12 +503,13 @@ mod tests {
         assert!(matches!(action, crate::StmtErrorAction::RetryReady));
         provider.on_stmt_retry(&mut cx).unwrap();
         assert_eq!(provider.retry_ts, Some(42));
-        assert_eq!(*calls.lock().unwrap(), ["SetForUpdateTS(42)", "RetryFairLocking"]);
+        assert_eq!(cx.for_update_ts.get(), 42);
+        assert_eq!(*calls.lock().unwrap(), ["RetryFairLocking"]);
     }
 
     /// Go `handleAfterPessimisticLockError` of both pessimistic providers: a
-    /// single-statement deadlock cancels fair locking before the for-update
-    /// timestamp advances; a write conflict does not.
+    /// single-statement deadlock cancels fair locking, a write conflict does
+    /// not; either advances the for-update timestamp.
     #[test]
     fn a_single_statement_deadlock_leaves_fair_locking() {
         let deadlock = deadlock(true);
@@ -531,16 +522,15 @@ mod tests {
                 Box::new(PessimisticRRTxnContextProvider::new(Box::new(txn)))
             };
             let mut act = |error| {
-                let action = provider.on_stmt_error_for_next_action(
-                    &mut Cx::default(),
-                    StmtErrorHandlePoint::AfterPessimisticLock,
-                    error,
-                );
+                let mut cx = Cx::default();
+                let action =
+                    provider.on_stmt_error_for_next_action(&mut cx, StmtErrorHandlePoint::AfterPessimisticLock, error);
                 assert!(matches!(action, Ok(crate::StmtErrorAction::RetryReady)));
+                assert_eq!(cx.for_update_ts.get(), 42);
                 std::mem::take(&mut *calls.lock().unwrap())
             };
-            assert_eq!(act(lock_error_to_sql_error(&deadlock)), ["CancelFairLocking", "SetForUpdateTS(42)"]);
-            assert_eq!(act(write_conflict()), ["SetForUpdateTS(42)"]);
+            assert_eq!(act(lock_error_to_sql_error(&deadlock)), ["CancelFairLocking"]);
+            assert!(act(write_conflict()).is_empty());
         }
     }
 
@@ -581,17 +571,16 @@ mod tests {
         let txn = RecordingTxn::default();
         let source = std::sync::Arc::clone(&txn.source);
         let mut provider = PessimisticRRTxnContextProvider::new(Box::new(txn));
-        let mut cx = Cx::default();
-        let mut ask = |provider: &mut PessimisticRRTxnContextProvider| {
-            let _ = provider.get_snapshot_with_stmt_for_update_ts(&mut cx);
+        let ask = |provider: &mut PessimisticRRTxnContextProvider| {
+            let _ = provider.get_snapshot_with_stmt_for_update_ts(&mut Cx::default());
             (source.lock().unwrap().take().unwrap())().unwrap()
         };
-        assert_eq!(ask(&mut provider), Some(42));
+        assert_eq!(ask(&mut provider), 42);
         let advisor = provider.plan_advisor(false, false, false).unwrap();
         let point_get = PhysicalPlan::PointGet(Default::default());
         assert!(!advisor.advise_optimize_with_plan(&point_get, false));
-        assert_eq!(ask(&mut provider), None);
+        assert_eq!(ask(&mut provider), 0);
         provider.on_stmt_start(&mut Cx::default(), None).unwrap();
-        assert_eq!(ask(&mut provider), Some(42));
+        assert_eq!(ask(&mut provider), 42);
     }
 }

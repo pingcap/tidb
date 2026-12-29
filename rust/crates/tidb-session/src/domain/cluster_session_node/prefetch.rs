@@ -47,7 +47,7 @@ impl ClusterServerSession<'_> {
             }
             // Do not handle the case that ForUpdateTS is changed for
             // simplicity.
-            if transaction.for_update_ts() != start_ts {
+            if self.session.current_for_update_ts().get().max(start_ts) != start_ts {
                 return Ok(());
             }
         }

@@ -58,7 +58,7 @@ fn new_lock_ctx<S: tidb_store_driver_txn::transaction::StoreClient>(
     transaction: &SessionTransaction<S>,
 ) -> tidb_kv::LockCtx {
     tidb_kv::LockCtx::new(
-        transaction.for_update_ts(),
+        transaction.start_ts(),
         tidb_kv::transaction::LockWaitTime::default().lock_wait_time(),
         std::time::SystemTime::now(),
     )
@@ -81,7 +81,7 @@ fn a_promoted_session_transaction_locks_fairly_when_the_switch_is_on() {
         .lock_keys(&mut new_lock_ctx(&transaction), &[row_key(1).into()], Default::default())
         .expect("the first locking statement promotes the lazy pessimistic state");
     assert!(
-        matches!(outcome, LockKeysOutcome::Locked { .. }),
+        matches!(outcome, LockKeysOutcome::Locked),
         "an uncontended key is granted outright: {outcome:?}"
     );
     assert!(
@@ -107,7 +107,7 @@ fn a_promoted_session_transaction_stays_in_normal_mode_when_the_switch_is_off() 
     let outcome = transaction
         .lock_keys(&mut new_lock_ctx(&transaction), &[row_key(2).into()], Default::default())
         .expect("the first locking statement promotes the lazy pessimistic state");
-    assert!(matches!(outcome, LockKeysOutcome::Locked { .. }));
+    assert!(matches!(outcome, LockKeysOutcome::Locked));
     assert!(
         !transaction.is_in_fair_locking_mode(),
         "`@@tidb_pessimistic_txn_fair_locking = OFF` locks in Normal mode"

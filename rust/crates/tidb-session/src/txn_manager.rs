@@ -278,6 +278,10 @@ impl TxnContext for SessionTxnContext<'_> {
         })
     }
 
+    fn for_update_ts(&self) -> &tidb_exprctx::CurrentTso {
+        self.session.current_for_update_ts()
+    }
+
     fn current_version(&self) -> Result<u64, MysqlError> {
         self.transactions.store().get_oracle().get_timestamp().map_err(MysqlError::unknown)
     }
@@ -539,6 +543,8 @@ impl TxnManager {
         request: &EnterNewTxnRequest,
         inputs: EnterNewTxnInputs<'_>,
     ) -> Result<(), MysqlError> {
+        // The new `TxnCtx` has no for-update timestamp of its own yet.
+        session.current_for_update_ts().clear();
         let pessimistic = match request.txn_mode {
             TxnMode::Pessimistic => true,
             TxnMode::Optimistic => false,

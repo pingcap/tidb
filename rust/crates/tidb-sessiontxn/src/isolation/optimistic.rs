@@ -14,7 +14,7 @@
 
 //! Go `pkg/sessiontxn/isolation/optimistic.go`.
 
-use super::{txn_start_ts, ProviderSessionVars};
+use super::ProviderSessionVars;
 use crate::{EnterNewTxnType, TxnContext, TxnContextProvider};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
@@ -47,15 +47,7 @@ impl TxnContextProvider for OptimisticTxnContextProvider {
     }
 
     // Go `getStmtReadTSFunc = p.getTxnStartTS`.
-    fn get_stmt_read_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
-        txn_start_ts(&*self.txn)
-    }
-
     // Go `getStmtForUpdateTSFunc = p.getTxnStartTS`.
-    fn get_stmt_for_update_ts(&mut self, _cx: &mut dyn TxnContext) -> Result<u64, MysqlError> {
-        txn_start_ts(&*self.txn)
-    }
-
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
         cx: &mut dyn TxnContext,
