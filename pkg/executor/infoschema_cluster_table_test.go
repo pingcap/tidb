@@ -286,6 +286,12 @@ func TestTiDBClusterInfo(t *testing.T) {
 		row("pd", mockAddr, mockAddr, "4.0.0-alpha", "mock-pd-githash"),
 		row("tikv", "store1", "", "", ""),
 	))
+	// issue:75144, a node registers its custom server-version while this node uses the default one.
+	originVersion := mysql.ServerVersion
+	mysql.ServerVersion = "8.0.18"
+	rows := tk.MustQuery("select version from information_schema.cluster_info where type = 'tidb'")
+	mysql.ServerVersion = originVersion
+	rows.Check(testkit.Rows("8.0.18"))
 	startTime := types.NewTime(types.FromGoTime(s.startTime), mysql.TypeDatetime, 0).String()
 	tk.MustQuery("select type, instance, start_time from information_schema.cluster_info where type = 'pd'").Check(testkit.Rows(
 		row("pd", mockAddr, startTime),
