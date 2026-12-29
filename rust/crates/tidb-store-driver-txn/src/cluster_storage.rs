@@ -1289,10 +1289,12 @@ impl SwappableSnapshot {
             .clone()
     }
 
+    /// The bound snapshot; without one, the error of Go's `txnManager` whose
+    /// `ctxProvider` is nil.
     fn snapshot(&self) -> Result<Arc<dyn ClusterSnapshot>, StorageError> {
         self.bound().ok_or_else(|| {
             StorageError::Backend(
-                "no statement snapshot is bound to this session's cluster storage".to_owned(),
+                "context provider not set".to_owned(),
             )
         })
     }
@@ -1324,10 +1326,7 @@ impl ClusterSnapshot for SwappableSnapshot {
     }
 
     fn stmt_read_ts(&self) -> Result<u64, StorageError> {
-        // A build with no statement snapshot bound (an EXPLAIN-only plan)
-        // reads nothing, as `start_ts` answers it; a bound one's failure to
-        // activate is the statement's.
-        self.bound().map_or(Ok(0), |snapshot| snapshot.stmt_read_ts())
+        self.snapshot()?.stmt_read_ts()
     }
 
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {

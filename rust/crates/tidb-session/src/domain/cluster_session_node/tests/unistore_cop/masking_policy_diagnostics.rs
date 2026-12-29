@@ -475,7 +475,6 @@ fn masking_policy_diagnostics_compile() {
     // evaluates the subquery: the error is redacted and filed once.
     let evaluated = "uuid_to_bin((select min(c) from ts))";
     for statement in [
-        format!("explain explore select 1 from plain where 'x' in ({evaluated}, b)"),
         format!("explain select 1 from plain where 'x' in ({evaluated}, b)"),
         format!("set @x = {evaluated}"),
         format!("set session tidb_opt_agg_push_down = {evaluated}"),
@@ -488,6 +487,12 @@ fn masking_policy_diagnostics_compile() {
         );
         assert!(text(&mut reader, "show errors").len() <= 1, "{statement}");
     }
+    // An exploration plans on a session of the domain, which marks no masked
+    // read; it has no snapshot either, so it evaluates no table's value.
+    assert_eq!(
+        diagnostics(&mut reader, &format!("explain explore select 1 from plain where 'x' in ({evaluated}, b)")),
+        ["Error 1105 (HY000): context provider not set"]
+    );
     run(&mut reader, &format!("plan replayer dump explain select 1 from plain where 'x' in ({evaluated}, b)"));
     assert_eq!(
         text(&mut reader, "show warnings"),

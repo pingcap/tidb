@@ -109,7 +109,6 @@ impl DomainSessions for Domain {
             session.set_global_binding_writer(Arc::new(InternalBindingWriter {
                 factory: self.binding_session_factory.clone(),
                 bindings: Arc::clone(bindings),
-                connection_id,
             }));
         }
     }
@@ -1248,7 +1247,6 @@ impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext 
 pub(crate) struct InternalBindingWriter {
     pub(crate) factory: Weak<Domain>,
     pub(crate) bindings: Arc<dyn tidb_bindinfo::cluster_binding_seam::ClusterBindings>,
-    pub(crate) connection_id: u64,
 }
 
 /// Go `bindingAuto`'s session pool: the handle's storage sessions.
@@ -1262,7 +1260,7 @@ impl tidb_bindinfo::binding_auto::PlanExploreSessionPool for InternalBindingWrit
         let factory = self.factory.upgrade().ok_or_else(|| {
             tidb_driver_error::DriverError::unsupported("global binding session factory is stopped")
         })?;
-        let mut internal_session = factory.open_storage_session(self.connection_id).map_err(tidb_driver_error::DriverError::from)?;
+        let mut internal_session = factory.open_system_session().map_err(tidb_driver_error::DriverError::from)?;
         // Go bindinfo's `kv.WithInternalSourceType(ctx, kv.InternalTxnBindInfo)`.
         internal_session.set_internal_request_source(tidb_kv::INTERNAL_TXN_BIND_INFO);
         internal_session.set_global_binding_cache(self.bindings.cache());
@@ -1306,7 +1304,7 @@ impl crate::binding_arm::GlobalBindingWriter for InternalBindingWriter {
             tidb_driver_error::DriverError::unsupported("global binding session factory is stopped")
         })?;
         let mut internal_session = factory
-            .open_storage_session(self.connection_id)
+            .open_system_session()
             .map_err(tidb_driver_error::DriverError::from)?;
         // Go bindinfo's `kv.WithInternalSourceType(ctx, kv.InternalTxnBindInfo)`.
         internal_session.set_internal_request_source(tidb_kv::INTERNAL_TXN_BIND_INFO);

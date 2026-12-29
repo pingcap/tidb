@@ -219,10 +219,7 @@ impl Session {
     ) -> Result<T, DriverError> {
         let current_db = self.vars.current_db.clone();
         let ctx = self.statement_context(false);
-        // This session has no user, so its plan reads the masked values, and
-        // the asking session's `ExecuteStmt` knows only its own statement.
         self.with_catalog_retrieving(&ctx, |catalog| plan(query, catalog, &current_db, &ctx))
-            .map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))
     }
 
     /// Go `GetLatestInfoSchema().TableInfoByName(schema, table)`.
