@@ -2895,20 +2895,24 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 //     and other state alive when a pool reuses the socket (e.g.,
 //     mysql-connector-python returns it to the pool in finally), while
 //     maintaining a separate in-place copy of session.Close() is fragile.
-//   - Sending a SQL-level ERR packet (e.g., 1044/42000 or 1105/HY000) before
-//     closing tells drivers the socket is still healthy rather than broken:
-//     HikariCP (which checks SQLSTATE 08xxx) and SQLAlchemy (which checks
-//     disconnect codes like 2006/2013) do not immediately evict on 1044/42000
-//     and may keep a closed socket in the pool, and .NET MySqlConnector lets
-//     MySqlException propagate out of OpenAsync() instead of silently
-//     replacing the session as it does on IOException/SocketException.
-//   - Closing directly makes clients observe EOF (2013 / 08S01 / IOException),
-//     so pools immediately evict (HikariCP, SQLAlchemy, node-mysql2,
-//     mysql_async, MariaDB Connector/J, mysqli), transparently replace (.NET
-//     MySqlConnector), or reconnect on the next is_connected() ping
-//     (mysql-connector-python), while defer cc.Close() runs the single
-//     canonical oldCtx.Close() cleanup path and TiDB logs/metrics still record
-//     the root cause.
+//   - Most pools that reset on return (node-mysql2, mysql_async, MariaDB
+//     Connector/J) discard on any error/EOF, and mysql-connector-python
+//     detects the closed socket via is_connected() ping on the next
+//     get_connection() and reconnects.
+//   - The clearest advantage of closing without an ERR packet is checkout-time
+//     reset in .NET MySqlConnector (GetSessionAsync / TryResetConnectionAsync):
+//     a 1044 ERR packet propagates MySqlException out of OpenAsync(), whereas
+//     closing directly raises IOException/SocketException, which
+//     TryResetConnectionAsync catches so the pool silently discards the old
+//     session and opens a fresh one transparently.
+//   - Likewise, generic disconnect classifiers (e.g., HikariCP checking
+//     SQLSTATE 08xxx or SQLAlchemy checking codes like 2006/2013 when reset is
+//     explicitly invoked) immediately evict on EOF (2013 / 08S01) instead of
+//     treating 1044/42000 as a non-fatal SQL error.
+//
+// Closing directly lets defer cc.Close() run the single canonical
+// oldCtx.Close() cleanup path while TiDB logs/metrics still record the root
+// cause.
 func (cc *clientConn) handleResetConnection(ctx context.Context) (err error) {
 	defer func() {
 		if err != nil {
