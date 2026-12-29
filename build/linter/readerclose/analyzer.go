@@ -699,6 +699,41 @@ func sliceSlotOverwritten(containers []ssa.Value, idx ssa.Value, origStore, read
 	return useInvalidatedByStoreOrder(origStore, readInstr, isOverwrite)
 }
 
+func valueMayAlias(v, target ssa.Value, seen map[ssa.Value]bool) bool {
+	if v == nil || target == nil || seen[v] {
+		return false
+	}
+	if v == target {
+		return true
+	}
+	seen[v] = true
+	switch x := v.(type) {
+	case *ssa.ChangeType:
+		return valueMayAlias(x.X, target, seen)
+	case *ssa.Phi:
+		for _, e := range x.Edges {
+			if valueMayAlias(e, target, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func helperOverwritesParamSlot(fn *ssa.Function, param *ssa.Parameter) bool {
+	if fn == nil || param == nil {
+		return false
+	}
+	for _, b := range fn.Blocks {
+		for _, instr := range b.Instrs {
+			if st, ok := instr.(*ssa.Store); ok && valueMayAlias(st.Addr, param, map[ssa.Value]bool{}) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // enqueueValidAddrLoads follows local aliases of a callback address (FieldAddr/IndexAddr)
 // and same-package helper pointer parameters, checking ordering/overwrites on the actual
 // value loads (*ssa.UnOp MUL) rather than address creation or inert address passing.
@@ -736,16 +771,39 @@ func enqueueValidAddrLoads(addr ssa.Value, depth int, isInvalid func(ssa.Instruc
 			case *ssa.ChangeType:
 				push(x, cur.depth, cur.isInvalid)
 			case *ssa.Store:
-				// Storing the pointer itself into a local pointer variable (e.g., var p *func(); p = &c.fn).
-				if x.Val == cur.val {
-					if alloc, ok := x.Addr.(*ssa.Alloc); ok {
-						if arefs := alloc.Referrers(); arefs != nil {
-							for _, ar := range *arefs {
-								if loadPtr, ok := ar.(*ssa.UnOp); ok && loadPtr.Op == token.MUL && loadPtr.X == alloc {
-									push(loadPtr, cur.depth, cur.isInvalid)
-								}
+				// Storing the pointer itself into a local variable or aggregate slot
+				// (e.g., var p *func(); p = &c.fn, or p := struct{ addr *func() }{addr: &c.fn}).
+				if x.Val != cur.val {
+					continue
+				}
+				switch dst := x.Addr.(type) {
+				case *ssa.Alloc:
+					if arefs := dst.Referrers(); arefs != nil {
+						for _, ar := range *arefs {
+							loadPtr, ok := ar.(*ssa.UnOp)
+							if !ok || loadPtr.Op != token.MUL || loadPtr.X != dst {
+								continue
 							}
+							if useInvalidatedByStoreOrder(x, loadPtr, func(instr ssa.Instruction) bool {
+								st, ok := instr.(*ssa.Store)
+								return ok && st != x && st.Addr == dst
+							}) {
+								continue
+							}
+							push(loadPtr, cur.depth, cur.isInvalid)
 						}
+					}
+				case *ssa.FieldAddr:
+					if cur.depth < maxDepth {
+						enqueueStructFieldReads(dst.X, dst.Field, x, cur.depth+1, func(ptrLoad ssa.Value) {
+							push(ptrLoad, cur.depth+1, cur.isInvalid)
+						}, map[ssa.Value]int{})
+					}
+				case *ssa.IndexAddr:
+					if cur.depth < maxDepth {
+						enqueueSliceIndexReads(dst.X, dst.Index, x, cur.depth+1, func(ptrLoad ssa.Value) {
+							push(ptrLoad, cur.depth+1, cur.isInvalid)
+						}, map[ssa.Value]int{})
 					}
 				}
 			case *ssa.UnOp:
@@ -767,10 +825,27 @@ func enqueueValidAddrLoads(addr ssa.Value, depth int, isInvalid func(ssa.Instruc
 						helperInvalid := func(read ssa.Instruction) bool {
 							return useInvalidatedByStoreOrder(nil, read, func(instr ssa.Instruction) bool {
 								st, ok := instr.(*ssa.Store)
-								return ok && st.Addr == param
+								return ok && valueMayAlias(st.Addr, param, map[ssa.Value]bool{})
 							})
 						}
 						push(param, cur.depth+1, helperInvalid)
+						// If the call returns this unchanged pointer back to the caller without
+						// overwriting *param, propagate it to the corresponding caller-side result.
+						if callIns, ok := x.(*ssa.Call); ok && !helperOverwritesParamSlot(callee, param) {
+							if _, isTuple := callIns.Type().(*types.Tuple); !isTuple {
+								if pIdx, matched := returnedUnchangedParam(callee, 0); matched && pIdx == i {
+									push(callIns, cur.depth, cur.isInvalid)
+								}
+							} else if crefs := callIns.Referrers(); crefs != nil {
+								for _, cr := range *crefs {
+									if ext, ok := cr.(*ssa.Extract); ok {
+										if pIdx, matched := returnedUnchangedParam(callee, ext.Index); matched && pIdx == i {
+											push(ext, cur.depth, cur.isInvalid)
+										}
+									}
+								}
+							}
+						}
 					}
 				}
 			}

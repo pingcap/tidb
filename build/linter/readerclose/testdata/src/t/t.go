@@ -817,3 +817,60 @@ func goodCallbackAddrCalledByHelper(ctx context.Context, s Storage) error {
 	defer callCallbackPtr(p)
 	return nil
 }
+
+func goodCallbackAddrInStruct(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_addr_struct.csv")
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	p := struct{ addr *func() }{addr: &c.fn}
+	defer (*p.addr)()
+	return nil
+}
+
+func badCallbackPtrReassigned(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_ptr_reassigned.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	noop := func() {}
+	p := &c.fn
+	defer func() { _ = p }()
+	p = &noop
+	defer (*p)()
+	return nil
+}
+
+func overwritePhiPtr(p, other *func(), b bool) {
+	q := p
+	if b {
+		q = other
+	}
+	*q = func() {}
+	(*q)()
+}
+
+func badCallbackHelperPhiOverwrite(ctx context.Context, s Storage, b bool) error {
+	r, err := s.Open(ctx, "cb_phi_ow.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	noop := func() {}
+	overwritePhiPtr(&c.fn, &noop, b)
+	return nil
+}
+
+func identityCallbackPtr(p *func()) *func() { return p }
+
+func goodCallbackIdentityPtrReturn(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_id_ptr_ret.csv")
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	defer (*identityCallbackPtr(&c.fn))()
+	return nil
+}
