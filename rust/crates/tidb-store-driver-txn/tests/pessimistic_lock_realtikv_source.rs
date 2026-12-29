@@ -179,7 +179,7 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
 
     // Releasing without committing must leave nothing behind for the next run.
     waiter
-        .rollback_statement_and_txn(&call())
+        .rollback()
         .expect("the waiter releases every lock it holds");
 
     println!(
@@ -214,7 +214,7 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
         .begin()
         .map(pessimistic)
         .expect("open the fair-locking pessimistic transaction");
-    reader.set_fair_locking(true);
+    reader.start_fair_locking().expect("fair locking starts");
     let reader_for_update_ts = reader.for_update_ts();
 
     // A second transaction commits a new version of the very key the reader is
@@ -263,7 +263,6 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
         reader_for_update_ts,
         "the lock does not move the statement's timestamp; the retry allocates its own"
     );
-    assert_eq!(reader.max_locked_with_conflict_ts(), commit_ts);
     println!(
         "fair_locking_realtikv phase=locked_with_conflict locked_ts={commit_ts} \
          requested_for_update_ts={reader_for_update_ts}"
@@ -272,8 +271,9 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
     // The lock really exists at the higher timestamp: releasing it at the
     // requested `for_update_ts` would silently leave it behind, so a NOWAIT
     // attempt by a third transaction after the rollback is the proof it went.
+    reader.cancel_fair_locking().expect("the statement's locks go");
     reader
-        .rollback_statement_and_txn(&call())
+        .rollback()
         .expect("the fair lock is released at the timestamp it really carries");
     let mut prober = opener
         .begin()
@@ -285,7 +285,7 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
         )
         .expect("a released fair lock leaves the key immediately lockable");
     prober
-        .rollback_statement_and_txn(&call())
+        .rollback()
         .expect("the prober releases what it took");
     println!("fair_locking_realtikv phase=released_at_conflict_ts");
 

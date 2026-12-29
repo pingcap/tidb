@@ -68,6 +68,17 @@ pub(crate) fn wait_ts(
     Ok(ts)
 }
 
+/// Go `basePessimisticTxnContextProvider.OnPessimisticStmtStart`.
+pub(crate) fn on_pessimistic_stmt_start(
+    txn: &dyn OpenClusterTransaction,
+    cx: &dyn crate::TxnContext,
+) -> Result<(), MysqlError> {
+    if cx.pessimistic_fair_locking() {
+        txn.start_fair_locking().map_err(MysqlError::unknown)?;
+    }
+    Ok(())
+}
+
 /// Go `basePessimisticTxnContextProvider.OnPessimisticStmtEnd`: the
 /// statement's fair-locking scope ends (done when it succeeded, cancelled
 /// when it failed), then its pessimistic lock cache joins the transaction's
@@ -76,13 +87,31 @@ pub(crate) fn on_pessimistic_stmt_end(
     txn: &dyn OpenClusterTransaction,
     is_successful: bool,
 ) -> Result<(), MysqlError> {
-    txn.finish_pessimistic_statement(is_successful).map_err(MysqlError::unknown)?;
+    if txn.is_in_fair_locking_mode() {
+        if is_successful { txn.done_fair_locking() } else { txn.cancel_fair_locking() }.map_err(MysqlError::unknown)?;
+    }
     if let Some(cache) = txn.pessimistic_lock_cache() {
         if is_successful {
             cache.flush_stmt_pessimistic_lock_cache();
         } else {
             cache.clear_current_stmt_pessimistic_lock_cache();
         }
+    }
+    Ok(())
+}
+
+/// Go `basePessimisticTxnContextProvider.retryFairLockingIfNeeded`.
+pub(crate) fn retry_fair_locking_if_needed(txn: &dyn OpenClusterTransaction) -> Result<(), MysqlError> {
+    if txn.is_in_fair_locking_mode() {
+        txn.retry_fair_locking().map_err(MysqlError::unknown)?;
+    }
+    Ok(())
+}
+
+/// Go `basePessimisticTxnContextProvider.cancelFairLockingIfNeeded`.
+pub(crate) fn cancel_fair_locking_if_needed(txn: &dyn OpenClusterTransaction) -> Result<(), MysqlError> {
+    if txn.is_in_fair_locking_mode() {
+        txn.cancel_fair_locking().map_err(MysqlError::unknown)?;
     }
     Ok(())
 }

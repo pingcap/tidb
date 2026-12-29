@@ -541,7 +541,6 @@ impl ClusterTransactions for MockTransactions {
         &self,
         resource_group: &str,
         pessimistic: bool,
-        _fair_locking: bool,
         _low_resolution: bool,
         _pipelined: Option<tikv_client::PipelinedTxnOptions>,
         options: SessionTransactionOptions,
@@ -582,7 +581,6 @@ impl ClusterTransactions for MockTransactions {
     fn begin(
         &self,
         pessimistic: bool,
-        _fair_locking: bool,
         resource_group: &str,
         options: SessionTransactionOptions,
     ) -> Result<Box<dyn OpenClusterTransaction>, String> {

@@ -47,8 +47,7 @@ impl TxnContextProvider for PessimisticSerializableTxnContextProvider {
 
     // Go `basePessimisticTxnContextProvider.OnPessimisticStmtStart`.
     fn on_pessimistic_stmt_start(&mut self, cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
-        self.txn.set_fair_locking(cx.pessimistic_fair_locking());
-        Ok(())
+        super::on_pessimistic_stmt_start(&*self.txn, cx)
     }
 
     fn on_pessimistic_stmt_end(

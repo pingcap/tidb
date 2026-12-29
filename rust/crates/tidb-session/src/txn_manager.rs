@@ -649,7 +649,6 @@ impl TxnManager {
                 let pending = transactions.prepare_autocommit_txn(
                     &resource_group,
                     pessimistic,
-                    false,
                     low_resolution,
                     pipelined,
                     options.clone(),
@@ -843,9 +842,6 @@ impl TxnManager {
             return;
         }
         self.decide_could_retry(session, pessimistic, EnterNewTxnType::BeforeStmt, true);
-        // Fair locking starts per statement, from the provider's
-        // `OnPessimisticStmtStart`.
-        let fair_locking = false;
         let transactions = Arc::clone(&self.transactions);
         let current_tso = session.current_tso().clone();
         let observer = session.transaction_observer();
@@ -855,7 +851,7 @@ impl TxnManager {
         let phase_durations = session.phase_durations();
         let opener: TransactionOpener = Box::new(move |options| {
             let begin = tidb_goruntime::time::Instant::now();
-            let transaction = transactions.begin(pessimistic, fair_locking, &resource_group, options.clone());
+            let transaction = transactions.begin(pessimistic, &resource_group, options.clone());
             // Go `txnFuture.wait`.
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
             phase_durations.set_duration_wait_ts(begin.elapsed());
@@ -919,9 +915,6 @@ impl TxnManager {
             return Ok(());
         }
         self.decide_could_retry(session, pessimistic, EnterNewTxnType::WithBeginStmt, true);
-        // Fair locking starts per statement, from the provider's
-        // `OnPessimisticStmtStart`.
-        let fair_locking = false;
         // Go `prepareTxn`'s `newOracleFuture`.
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
             session.tso_counters().tso_request_count_inc();
@@ -931,7 +924,6 @@ impl TxnManager {
         let begin = tidb_goruntime::time::Instant::now();
         let transaction = self.transactions.begin(
             pessimistic,
-            fair_locking,
             resource_group,
             Self::statement_transaction_options(session),
         );

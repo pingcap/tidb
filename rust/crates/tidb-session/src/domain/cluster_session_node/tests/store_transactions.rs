@@ -150,7 +150,7 @@ fn session_activation_retains_options_after_timestamp_future_failure() {
             commit_hook: None,
         };
         let pending = transactions
-            .prepare_autocommit_txn("default", pessimistic, false, false, None, options)
+            .prepare_autocommit_txn("default", pessimistic, false, None, options)
             .unwrap();
         let transaction = pending.wait().unwrap();
         assert!(!fail.load(Ordering::Acquire));

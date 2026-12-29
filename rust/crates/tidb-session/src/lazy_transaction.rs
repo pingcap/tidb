@@ -234,9 +234,9 @@ struct Pending {
     /// `LazyTxn.stagingHandle`).
     buffer: Option<MutationBuffer>,
     checker: Option<Arc<dyn SchemaLeaseChecker>>,
-    /// Go `enterFairLockingOnValid`: the statement's fair locking, set while
-    /// the transaction was pending, for the activation to start.
-    fair_locking_on_valid: Option<bool>,
+    /// Go `enterFairLockingOnValid`: fair locking was started while the
+    /// transaction was pending, for the activation to start.
+    enter_fair_locking_on_valid: bool,
     /// The activation's own failure, reported by every later call that needs
     /// the transaction.
     failed: Option<StorageError>,
@@ -257,11 +257,16 @@ impl Pending {
             assertion_level: None,
             buffer,
             checker: None,
-            fair_locking_on_valid: None,
+            enter_fair_locking_on_valid: false,
             failed: None,
             related: None,
             open: None,
         }
+    }
+
+    /// Fair locking ends before the transaction was active.
+    fn leave_pending_fair_locking(&mut self, not_started: &str) -> Result<(), String> {
+        if std::mem::take(&mut self.enter_fair_locking_on_valid) { Ok(()) } else { Err(not_started.to_owned()) }
     }
 }
 
@@ -321,8 +326,8 @@ impl Shared {
                 if let Some(buffer) = &state.buffer {
                     transaction.bind_mutation_buffer(buffer);
                 }
-                if let Some(enabled) = state.fair_locking_on_valid.take() {
-                    transaction.set_fair_locking(enabled);
+                if std::mem::take(&mut state.enter_fair_locking_on_valid) {
+                    transaction.start_fair_locking().map_err(StorageError::Backend)?;
                 }
                 if let Some(checker) = &state.checker {
                     let mut transaction = transaction;
@@ -711,11 +716,44 @@ impl OpenClusterTransaction for LazyClusterTransaction {
             .map_or(0, |transaction| transaction.for_update_ts())
     }
 
-    fn set_fair_locking(&self, enabled: bool) {
+    // Go `LazyTxn`'s `kv.FairLockingController`: the store transaction's once
+    // it is active, and `enterFairLockingOnValid` while it is pending.
+    fn start_fair_locking(&self) -> Result<(), String> {
         let mut state = self.shared.state();
         match state.open.as_ref() {
-            Some(transaction) => transaction.set_fair_locking(enabled),
-            None => state.fair_locking_on_valid = Some(enabled),
+            Some(transaction) => transaction.start_fair_locking(),
+            None => {
+                state.enter_fair_locking_on_valid = true;
+                Ok(())
+            }
+        }
+    }
+
+    fn retry_fair_locking(&self) -> Result<(), String> {
+        self.shared.state().open.as_ref().map_or(Ok(()), |transaction| transaction.retry_fair_locking())
+    }
+
+    fn cancel_fair_locking(&self) -> Result<(), String> {
+        let mut state = self.shared.state();
+        match state.open.as_ref() {
+            Some(transaction) => transaction.cancel_fair_locking(),
+            None => state.leave_pending_fair_locking("trying to cancel fair locking when it's not started"),
+        }
+    }
+
+    fn done_fair_locking(&self) -> Result<(), String> {
+        let mut state = self.shared.state();
+        match state.open.as_ref() {
+            Some(transaction) => transaction.done_fair_locking(),
+            None => state.leave_pending_fair_locking("trying to finish fair locking when it's not started"),
+        }
+    }
+
+    fn is_in_fair_locking_mode(&self) -> bool {
+        let state = self.shared.state();
+        match state.open.as_ref() {
+            Some(transaction) => transaction.is_in_fair_locking_mode(),
+            None => state.enter_fair_locking_on_valid,
         }
     }
 
@@ -728,20 +766,6 @@ impl OpenClusterTransaction for LazyClusterTransaction {
     fn reset_statement_reads(&self) {
         if let Some(transaction) = self.shared.state().open.as_ref() {
             transaction.reset_statement_reads();
-        }
-    }
-
-    fn retry_fair_locking(&self) -> Result<(), String> {
-        match self.shared.state().open.as_ref() {
-            Some(transaction) => transaction.retry_fair_locking(),
-            None => Ok(()),
-        }
-    }
-
-    fn cancel_fair_locking(&self) -> Result<(), String> {
-        match self.shared.state().open.as_ref() {
-            Some(transaction) => transaction.cancel_fair_locking(),
-            None => Ok(()),
         }
     }
 
@@ -792,13 +816,6 @@ impl OpenClusterTransaction for LazyClusterTransaction {
 
     fn txn_future_preparer(&self) -> Option<Arc<dyn TxnFuturePreparer>> {
         Some(Arc::clone(&self.shared) as Arc<dyn TxnFuturePreparer>)
-    }
-
-    fn finish_pessimistic_statement(&self, successful: bool) -> Result<(), String> {
-        match self.shared.state().open.as_ref() {
-            Some(transaction) => transaction.finish_pessimistic_statement(successful),
-            None => Ok(()),
-        }
     }
 }
 

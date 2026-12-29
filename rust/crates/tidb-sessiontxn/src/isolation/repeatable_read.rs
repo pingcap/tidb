@@ -72,8 +72,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
 
     // Go `basePessimisticTxnContextProvider.OnPessimisticStmtStart`.
     fn on_pessimistic_stmt_start(&mut self, cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
-        self.txn.set_fair_locking(cx.pessimistic_fair_locking());
-        Ok(())
+        super::on_pessimistic_stmt_start(&*self.txn, cx)
     }
 
     fn on_pessimistic_stmt_end(
@@ -158,7 +157,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
         super::on_stmt_retry(&*self.txn);
         self.retry_ts = self.latest_for_update_ts;
         self.optimize_for_not_fetching_latest_ts.store(false, Ordering::Release);
-        self.txn.retry_fair_locking().map_err(MysqlError::unknown)
+        super::retry_fair_locking_if_needed(&*self.txn)
     }
 
     /// Go `handleAfterPessimisticLockError`: a write conflict within the
@@ -227,7 +226,7 @@ pub(crate) fn prepare_lock_error_retry(
                 Field::new("deadlockKeyHash", Value::U64(deadlock.deadlock_key_hash)),
             ],
         );
-        return txn.cancel_fair_locking().map_err(MysqlError::unknown);
+        return super::cancel_fair_locking_if_needed(txn);
     }
     if lock_err.code == ErrWriteConflict {
         let wait_time = cx.lock_wait_start_time().elapsed().unwrap_or_default();
@@ -358,6 +357,9 @@ mod tests {
         fn set_for_update_ts(&self, timestamp: u64) -> Result<(), String> {
             self.calls.lock().unwrap().push(format!("SetForUpdateTS({timestamp})"));
             Ok(())
+        }
+        fn is_in_fair_locking_mode(&self) -> bool {
+            true
         }
         fn retry_fair_locking(&self) -> Result<(), String> {
             self.calls.lock().unwrap().push("RetryFairLocking".to_owned());

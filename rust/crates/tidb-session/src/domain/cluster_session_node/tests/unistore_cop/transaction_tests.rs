@@ -5103,7 +5103,7 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
     let options = || tidb_domain_core::session_transaction::restricted_transaction_options(&domain.global_vars);
     // Go's step transaction: begun first, its MemDB the step session's.
     let step_txn = || {
-        let txn = domain.transactions.begin(false, false, "", options()).unwrap();
+        let txn = domain.transactions.begin(false, "", options()).unwrap();
         let buffer = MutationBuffer::new();
         txn.bind_mutation_buffer(&buffer);
         (txn.start_ts(), txn, buffer)
@@ -5206,7 +5206,6 @@ fn a_step_sessions_statements_all_commit_with_the_step_as_go() {
     let txn = domain
         .transactions
         .begin(
-            false,
             false,
             "",
             tidb_domain_core::session_transaction::restricted_transaction_options(&domain.global_vars),

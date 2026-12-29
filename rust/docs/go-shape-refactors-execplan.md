@@ -142,18 +142,12 @@ of this plan.
 
 ### C. Commit error path (R2 continued, after B)
 
-- Held (2026-12-01): fair locking starts at the first lock of a
-  statement (the provider sets the switch; the driver arms it), not in
-  `OnPessimisticStmtStart` itself: Rust runs that hook before the executor
-  build that activates the transaction, while Go runs it after (so Go's
-  `p.txn != nil` always holds there). Equivalent; moving the hook after the
-  build is part of the adapter's restructure.
 - [ ] R2b-5 `SessionTransaction` (state behind a Mutex) against Go
   `LazyTxn`: the fourth layer folds or becomes `LazyTxn`'s shape.
   Recon 2026-12-01: the stack is `LazyClusterTransaction` (session, 710
   lines: Go `LazyTxn`'s pending state) -> `dyn OpenClusterTransaction`
   (domain-core) -> `SessionTransaction` (store-driver-txn, Mutex'd
-  `Optimistic | Pessimistic{lock_values} | Finished`) -> `TikvTxn`; Go is
+  `Option<Box<TikvTxn>>`) -> `TikvTxn`; Go is
   `LazyTxn` -> `tikvTxn{*KVTxn}`. `OpenClusterTransaction` (34 methods:
   activation, snapshot, commit / rollback, the lock family,
   for-update-ts, option setters) is a second Go `kv.Transaction` beside
@@ -161,7 +155,7 @@ of this plan.
   trait in `tidb-kv` with Go's method names, the lock family as Go's
   `LockKeys(ctx, lockCtx, keys)` with `LockCtx`; (2) `TikvTxn` implements
   it (Go `tikvTxn`), and `SessionTransaction`'s per-state fields
-  (`lock_values` = `LockCtx.Values`, fair locking, assertion level) move to
+  (`lock_values` = `LockCtx.Values`, assertion level) move to
   where Go keeps them; (3) `LazyClusterTransaction` holds it as `LazyTxn`
   holds `kv.Transaction`, and `SessionTransaction` goes.
   Step 1b (recon 2026-12-01): Go `newLockCtx` (`executor/select.go:339`)

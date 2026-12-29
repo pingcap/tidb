@@ -300,10 +300,6 @@ pub trait ClusterTransactions: Send + Sync {
     /// this attempt: an autocommit DML runs optimistically unless it is the
     /// retry of a write conflict (or the non-default `pessimistic-auto-commit`
     /// config is on).
-    /// `fair_locking` is Go `OnPessimisticStmtStart`'s gate
-    /// (`pkg/sessiontxn/isolation/base.go:711`): the session's
-    /// `@@tidb_pessimistic_txn_fair_locking`, false for an internal
-    /// statement.
     /// `low_resolution` is Go `newOracleFuture`'s `UseLowResolutionTSO`;
     /// `pipelined` is Go `PrepareTSFuture`'s `usePipelinedDmlOrWarn` with the
     /// session's `PipelinedDMLConfig` (`tikv.WithPipelinedTxn`).
@@ -311,7 +307,6 @@ pub trait ClusterTransactions: Send + Sync {
         &self,
         resource_group: &str,
         pessimistic: bool,
-        fair_locking: bool,
         low_resolution: bool,
         pipelined: Option<tikv_client::PipelinedTxnOptions>,
         options: SessionTransactionOptions,
@@ -346,7 +341,6 @@ pub trait ClusterTransactions: Send + Sync {
     fn begin(
         &self,
         pessimistic: bool,
-        fair_locking: bool,
         resource_group: &str,
         options: SessionTransactionOptions,
     ) -> Result<Box<dyn OpenClusterTransaction>, String>;
@@ -517,15 +511,32 @@ pub trait OpenClusterTransaction: Send {
     /// its reads ask the store again, at whatever timestamp.
     fn reset_statement_reads(&self) {}
 
-    /// Go `KVTxn.RetryFairLocking` (`OnStmtRetry` in fair-locking mode).
+    /// Go `kv.FairLockingController.StartFairLocking`: the locks of the
+    /// statement that starts are taken fairly.
+    fn start_fair_locking(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Go `kv.FairLockingController.RetryFairLocking`.
     fn retry_fair_locking(&self) -> Result<(), String> {
         Ok(())
     }
 
-    /// Go `KVTxn.CancelFairLocking`: releases the locks the statement took
-    /// fairly and leaves fair locking until the next statement starts.
+    /// Go `kv.FairLockingController.CancelFairLocking`: the locks the
+    /// statement took fairly go.
     fn cancel_fair_locking(&self) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Go `kv.FairLockingController.DoneFairLocking`: the locks the statement
+    /// took fairly are the transaction's.
+    fn done_fair_locking(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Go `kv.FairLockingController.IsInFairLockingMode`.
+    fn is_in_fair_locking_mode(&self) -> bool {
+        false
     }
 
     /// A pessimistic statement handle whose for-update timestamp its first
@@ -575,19 +586,6 @@ pub trait OpenClusterTransaction: Send {
     ) -> Result<LockKeysOutcome, String> {
         Err("only a pessimistic transaction locks statement keys".to_owned())
     }
-
-    /// Releases the locks a FAILED statement accumulated across its retry
-    /// rounds -- Go `OnPessimisticStmtEnd(isSuccessful=false)` ->
-    /// `CancelFairLocking`. The optimistic default holds no locks and
-    /// releases nothing.
-    fn finish_pessimistic_statement(&self, _successful: bool) -> Result<(), String> {
-        Ok(())
-    }
-
-    /// Go `OnPessimisticStmtStart` -> `StartFairLocking`: whether this
-    /// statement's locks are taken fairly. The optimistic default locks
-    /// nothing.
-    fn set_fair_locking(&self, _enabled: bool) {}
 
     /// The transaction's pending timestamp future, which Go's provider
     /// prepares (`prepareTxn`) or replaces by a constant
@@ -888,7 +886,6 @@ where
     opener: Arc<TikvStorage<S>>,
     start_ts: StartTsFuture,
     pessimistic: bool,
-    fair_locking: bool,
     /// A stale read's transaction opens read-only.
     read_only: bool,
     /// Go `txnFuture.pipelined` with its `PipelinedDMLConfig`.
@@ -935,10 +932,7 @@ where
                 );
                 return if self.pessimistic {
                     SessionTransaction::begin_pessimistic(self.opener, options)
-                        .map(|transaction| {
-                            transaction.set_fair_locking(self.fair_locking);
-                            Box::new(transaction) as Box<dyn OpenClusterTransaction>
-                        })
+                        .map(|transaction| Box::new(transaction) as Box<dyn OpenClusterTransaction>)
                         .map_err(|error| error.to_string())
                 } else {
                     SessionTransaction::begin(self.opener, options)
@@ -951,12 +945,7 @@ where
             // Go `decideTxnMode`: the retry of a conflicted autocommit DML is
             // pessimistic, so it waits on the row instead of failing again.
             SessionTransaction::begin_pessimistic_at(self.opener, start_ts, options)
-                .map(|transaction| {
-                    // Go `OnPessimisticStmtStart` -> `StartFairLocking`, gated on
-                    // the session's `@@tidb_pessimistic_txn_fair_locking`.
-                    transaction.set_fair_locking(self.fair_locking);
-                    Box::new(transaction) as Box<dyn OpenClusterTransaction>
-                })
+                .map(|transaction| Box::new(transaction) as Box<dyn OpenClusterTransaction>)
                 .map_err(|error| error.to_string())
         } else if let Some(pipelined) = self.pipelined {
             SessionTransaction::begin_pipelined_at(self.opener, start_ts, options, pipelined)
@@ -1173,7 +1162,6 @@ where
         &self,
         resource_group: &str,
         pessimistic: bool,
-        fair_locking: bool,
         low_resolution: bool,
         pipelined: Option<tikv_client::PipelinedTxnOptions>,
         options: SessionTransactionOptions,
@@ -1186,7 +1174,6 @@ where
             opener,
             start_ts: StartTsFuture::Oracle(start_ts),
             pessimistic,
-            fair_locking,
             read_only: false,
             pipelined,
             options,
@@ -1203,7 +1190,6 @@ where
             opener: self.opener_for_resource_group(resource_group),
             start_ts: StartTsFuture::Constant(ts),
             pessimistic: false,
-            fair_locking: false,
             read_only: true,
             pipelined: None,
             options,
@@ -1238,20 +1224,12 @@ where
     fn begin(
         &self,
         pessimistic: bool,
-        fair_locking: bool,
         resource_group: &str,
         options: SessionTransactionOptions,
     ) -> Result<Box<dyn OpenClusterTransaction>, String> {
         let opener = self.opener_for_resource_group(resource_group);
         let transaction = if pessimistic {
-            SessionTransaction::begin_pessimistic(opener, options).map(
-                |transaction| {
-                    // Go `OnPessimisticStmtStart` -> `KVTxn.StartFairLocking`,
-                    // gated on the session's `@@tidb_pessimistic_txn_fair_locking`.
-                    transaction.set_fair_locking(fair_locking);
-                    transaction
-                },
-            )
+            SessionTransaction::begin_pessimistic(opener, options)
         } else {
             SessionTransaction::begin(opener, options)
         };
@@ -1358,12 +1336,24 @@ where
         SessionTransaction::reset_statement_reads(self);
     }
 
+    fn start_fair_locking(&self) -> Result<(), String> {
+        SessionTransaction::start_fair_locking(self).map_err(|error| error.to_string())
+    }
+
     fn retry_fair_locking(&self) -> Result<(), String> {
         SessionTransaction::retry_fair_locking(self).map_err(|error| error.to_string())
     }
 
     fn cancel_fair_locking(&self) -> Result<(), String> {
         SessionTransaction::cancel_fair_locking(self).map_err(|error| error.to_string())
+    }
+
+    fn done_fair_locking(&self) -> Result<(), String> {
+        SessionTransaction::done_fair_locking(self).map_err(|error| error.to_string())
+    }
+
+    fn is_in_fair_locking_mode(&self) -> bool {
+        SessionTransaction::is_in_fair_locking_mode(self)
     }
 
     fn deferred_statement_snapshot(
@@ -1400,14 +1390,6 @@ where
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Result<LockKeysOutcome, String> {
         SessionTransaction::lock_keys(self, lock_ctx, keys, duplicate_hints).map_err(|error| error.to_string())
-    }
-
-    fn finish_pessimistic_statement(&self, successful: bool) -> Result<(), String> {
-        SessionTransaction::finish_statement(self, successful).map_err(|error| error.to_string())
-    }
-
-    fn set_fair_locking(&self, enabled: bool) {
-        SessionTransaction::set_fair_locking(self, enabled);
     }
 }
 
@@ -1711,7 +1693,6 @@ impl tidb_kv::NewTxnStorage for ClusterWriteTxnStorage {
         let transaction = self
             .transactions
             .begin(
-                false,
                 false,
                 "default",
                 SessionTransactionOptions::from(

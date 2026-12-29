@@ -33,8 +33,6 @@
 //! TiDB transaction consumers it stands in for; the vendored crate's
 //! `SyncTransaction` supplies the runtime and its nested-runtime guard.
 
-use std::sync::Arc;
-
 use tikv_client::transaction::Transaction;
 use crate::transaction::TikvTxn;
 use tikv_client::PdClient;
@@ -278,11 +276,6 @@ impl<PdC: PdClient> TikvTxn<PdC> {
         self.read_only
     }
 
-    /// Whether nothing has been staged yet, as Go `KVTxn.IsReadOnly`.
-    pub fn has_no_writes(&mut self) -> bool {
-        self.is_empty()
-    }
-
     /// Ends a transaction that wrote nothing.
     ///
     /// A writable transaction still has to be rolled back so its locks and
@@ -367,26 +360,6 @@ pub(crate) fn go_error(error: TikvTransactionError) -> Box<dyn std::error::Error
 /// finishes through the same two-phase commit; these are the calls the
 /// statement layer makes between those two points.
 impl<PdC: PdClient> TikvTxn<PdC> {
-    /// Reads one key under a statement-time pessimistic lock, as Go
-    /// `KVTxn.LockKeys` followed by the read for `SELECT ... FOR UPDATE`.
-    pub fn get_for_update(&mut self, key: &Key) -> Result<Option<Vec<u8>>, TikvTransactionError> {
-        Ok(self.run(|transaction| transaction.get_for_update_blocking(key.as_bytes().to_vec()))?)
-    }
-
-    /// Reads several keys under statement-time pessimistic locks.
-    pub fn batch_get_for_update(
-        &mut self,
-        keys: &[Key],
-    ) -> Result<Vec<(Key, Vec<u8>)>, TikvTransactionError> {
-        Ok(self
-            .run(|transaction| {
-                transaction.batch_get_for_update_blocking(keys.iter().map(|key| key.as_bytes().to_vec()))
-            })?
-            .into_iter()
-            .map(|pair| (Key::from(Vec::<u8>::from(pair.0)), pair.1))
-            .collect())
-    }
-
     /// The keys this transaction currently holds pessimistic locks on.
     ///
     /// Lock state is the *engine's* own: client-go records it as the
@@ -416,45 +389,57 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     }
 }
 
-/// Statement-scoped pessimistic locking, TiDB's fair locking.
-///
-/// `@@tidb_pessimistic_txn_fair_locking` is client-go's *aggressive locking*:
-/// a statement's locks are taken inside a scope that can be retried at a fresh
-/// `for_update_ts` (the statement re-runs against newer data) or cancelled
-/// (the statement rolls back, releasing only its own locks) without ending the
-/// transaction. These are the calls the previous facade spelled
-/// `advance_for_update_ts`, `release_statement_locks`, and
-/// `pessimistic_rollback`.
+/// Go `tikvTxn`'s `kv.FairLockingController`: client-go's aggressive locking.
 impl<PdC: PdClient> TikvTxn<PdC> {
-    /// Opens a statement lock scope.
-    pub fn start_statement_locking(&mut self) {
+    /// Go `tikvTxn.StartFairLocking`.
+    ///
+    /// # Errors
+    ///
+    /// The NextGen store locks no key fairly.
+    pub fn start_fair_locking(&mut self) -> Result<(), tidb_kv::Error> {
+        if tidb_config_kerneltype::is_next_gen() {
+            return Err(Box::new(tidb_kv::kv_errors::ERR_NOT_IMPLEMENTED.gen_with_stack_by_args(&[])));
+        }
         self.kv_txn.inner_mut().start_aggressive_locking();
+        Ok(())
     }
 
-    /// Whether a statement lock scope is open.
-    pub fn is_statement_locking(&mut self) -> bool {
+    /// Go `tikvTxn.RetryFairLocking`: the statement re-runs, and the locks it
+    /// has taken go unless the retry takes them again.
+    ///
+    /// # Errors
+    ///
+    /// The client could not release the locks of the attempt before.
+    pub fn retry_fair_locking(&mut self) -> Result<(), tidb_kv::Error> {
+        self.run(|transaction| transaction.retry_aggressive_locking_blocking())
+            .map_err(|error| self.extract_key_err(error.into()))
+    }
+
+    /// Go `tikvTxn.CancelFairLocking`: the locks taken fairly go, and the
+    /// transaction leaves fair locking.
+    ///
+    /// # Errors
+    ///
+    /// The client could not release the locks.
+    pub fn cancel_fair_locking(&mut self) -> Result<(), tidb_kv::Error> {
+        self.run(|transaction| transaction.cancel_aggressive_locking_blocking())
+            .map_err(|error| self.extract_key_err(error.into()))
+    }
+
+    /// Go `tikvTxn.DoneFairLocking`: the locks taken fairly are the
+    /// transaction's, which leaves fair locking.
+    ///
+    /// # Errors
+    ///
+    /// The client could not release the locks no retry took again.
+    pub fn done_fair_locking(&mut self) -> Result<(), tidb_kv::Error> {
+        self.run(|transaction| transaction.done_aggressive_locking_blocking())
+            .map_err(|error| self.extract_key_err(error.into()))
+    }
+
+    /// Go `tikvTxn.IsInFairLockingMode`.
+    pub fn is_in_fair_locking_mode(&mut self) -> bool {
         self.kv_txn.inner_mut().is_in_aggressive_locking_mode()
-    }
-
-    /// Retries the statement at a fresh `for_update_ts`, keeping the locks it
-    /// already holds that are still wanted. This is the facade's
-    /// `advance_for_update_ts`.
-    pub fn retry_statement_locking(&mut self) -> Result<(), TikvTransactionError> {
-        self.run(|transaction| transaction.retry_aggressive_locking_blocking())?;
-        Ok(())
-    }
-
-    /// Rolls the statement back, releasing the locks it took and nothing else.
-    /// This is the facade's `release_statement_locks`/`pessimistic_rollback`.
-    pub fn cancel_statement_locking(&mut self) -> Result<(), TikvTransactionError> {
-        self.run(|transaction| transaction.cancel_aggressive_locking_blocking())?;
-        Ok(())
-    }
-
-    /// Closes the statement scope, keeping its locks for the transaction.
-    pub fn done_statement_locking(&mut self) -> Result<(), TikvTransactionError> {
-        self.run(|transaction| transaction.done_aggressive_locking_blocking())?;
-        Ok(())
     }
 }
 
@@ -484,69 +469,6 @@ impl<PdC: PdClient> TikvTxn<PdC> {
             .ok()
     }
 
-}
-
-/// One statement's pessimistic lock acquisition, as Go builds it.
-///
-/// TiDB fills a `kv.LockCtx` -- `InitReturnValues` when the statement needs
-/// the rows it is about to modify, a `LockExpired` pointer so client-go's TTL
-/// manager can report a timed-out transaction -- hands it to `LockKeys`, and
-/// reads the results back out of the same context. This is that shape.
-pub struct AcquiredStatementLocks {
-    /// Rows TiKV returned with the locks, when return-values was requested.
-    pub values: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-    /// Set when fair locking granted a lock despite a newer committed version:
-    /// the lock stands, but the statement's result is stale and must be
-    /// recomputed at a timestamp that can see that version.
-    pub max_locked_with_conflict_ts: u64,
-}
-
-impl<PdC: PdClient> TikvTxn<PdC> {
-    /// Acquires this statement's pessimistic locks at its read timestamp.
-    ///
-    /// Go passes `TxnCtx.GetForUpdateTS()` through `LockCtx.ForUpdateTS`. Zero
-    /// means optimistic lock bookkeeping in client-go; it must not be used as
-    /// a placeholder for a pessimistic statement timestamp.
-    ///
-    /// `lock_expired` is TiDB's own flag, shared with the engine exactly as Go
-    /// shares `&sessionVars.TxnCtx.LockExpire` through `lockCtx.LockExpired`:
-    /// the TTL manager writes through it when the transaction outlives
-    /// `MaxTxnTTL`, and TiDB then admits only COMMIT and ROLLBACK.
-    pub fn lock_statement_keys(
-        &mut self,
-        keys: &[Key],
-        return_values: bool,
-        for_update_ts: u64,
-        lock_wait_time_ms: i64,
-        lock_expired: Option<Arc<std::sync::atomic::AtomicU32>>,
-    ) -> Result<AcquiredStatementLocks, TikvTransactionError> {
-        let mut context = tikv_client::kv::LockContext::new(
-            for_update_ts,
-            lock_wait_time_ms,
-            std::time::SystemTime::now(),
-        );
-        if return_values {
-            context.init_return_values(keys.len());
-        }
-        context.lock_expired = lock_expired;
-        self.run(|transaction| {
-            transaction.lock_keys_with_context_blocking(&mut context, keys.iter().map(|key| key.as_bytes().to_vec()))
-        })?;
-        let values = if return_values {
-            keys.iter()
-                .map(|key| {
-                    let (value, _) = context.value_not_locked(key.as_bytes());
-                    (key.as_bytes().to_vec(), value)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        Ok(AcquiredStatementLocks {
-            values,
-            max_locked_with_conflict_ts: context.max_locked_with_conflict_ts,
-        })
-    }
 }
 
 #[cfg(test)]

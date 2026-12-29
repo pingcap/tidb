@@ -148,8 +148,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
 
     // Go `basePessimisticTxnContextProvider.OnPessimisticStmtStart`.
     fn on_pessimistic_stmt_start(&mut self, cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
-        self.txn.set_fair_locking(cx.pessimistic_fair_locking());
-        Ok(())
+        super::on_pessimistic_stmt_start(&*self.txn, cx)
     }
 
     fn on_pessimistic_stmt_end(
@@ -246,7 +245,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
         self.txn.reset_statement_reads();
         // Go `prepareStmt(false)`.
         *self.stmt_ts.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.txn.retry_fair_locking().map_err(MysqlError::unknown)
+        super::retry_fair_locking_if_needed(&*self.txn)
     }
 
     /// Go `handleAfterPessimisticLockError`: a write conflict within the

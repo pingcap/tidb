@@ -75,11 +75,7 @@ fn a_promoted_session_transaction_locks_fairly_when_the_switch_is_on() {
     let transaction =
         SessionTransaction::begin_pessimistic(opener, bootstrap_commit_protocol())
             .expect("a pessimistic transaction begins");
-    transaction.set_fair_locking(true);
-    assert!(
-        !transaction.is_in_fair_locking_mode(),
-        "before the first locking statement there is no locking transaction to arm"
-    );
+    transaction.start_fair_locking().expect("fair locking starts");
 
     let outcome = transaction
         .lock_keys(&mut new_lock_ctx(&transaction), &[row_key(1).into()], Default::default())
@@ -90,8 +86,10 @@ fn a_promoted_session_transaction_locks_fairly_when_the_switch_is_on() {
     );
     assert!(
         transaction.is_in_fair_locking_mode(),
-        "the switch taken at BEGIN must reach the promoted locking transaction"
+        "the lock leaves the statement's fair locking on"
     );
+    transaction.done_fair_locking().expect("the statement ends");
+    assert!(!transaction.is_in_fair_locking_mode());
     transaction.rollback().expect("the lock is released");
 }
 

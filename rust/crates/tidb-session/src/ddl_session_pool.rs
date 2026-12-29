@@ -754,7 +754,6 @@ impl ClusterTransactions for StepTransactions {
         &self,
         _resource_group: &str,
         _pessimistic: bool,
-        _fair_locking: bool,
         _low_resolution: bool,
         _pipelined: Option<tikv_client::PipelinedTxnOptions>,
         _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
@@ -775,7 +774,6 @@ impl ClusterTransactions for StepTransactions {
     fn begin(
         &self,
         _pessimistic: bool,
-        _fair_locking: bool,
         _resource_group: &str,
         _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
     ) -> Result<Box<dyn tidb_domain_core::cluster_transactions::OpenClusterTransaction>, String> {

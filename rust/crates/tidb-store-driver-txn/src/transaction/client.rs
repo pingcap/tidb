@@ -42,7 +42,6 @@ pub struct TikvTxn<S: PdClient> {
     /// Go's `ctx` for this transaction's RPCs.
     calls: CallSlot,
 
-    sql_staging: bool,
     check_existence: bool,
     pub(crate) start_ts: u64,
     _start_ts_guard: tidb_kv::inner_txn::StartTsGuard,
@@ -67,9 +66,6 @@ pub struct TikvTxn<S: PdClient> {
     /// `LockCtx.ForUpdateTS`); the start timestamp until a statement
     /// advances it.
     for_update_ts: u64,
-    fair_locking: bool,
-    max_conflict_ts: u64,
-    statement_stage: Option<tidb_kv::StagingHandle>,
     /// The statement values last installed on the client transaction.
     applied_kv_context: AppliedKvContext,
 }
@@ -335,7 +331,6 @@ impl<S: PdClient> TikvTxn<S> {
             commit_details: None,
             store: Arc::clone(store),
             calls,
-            sql_staging: false,
             check_existence: false,
             start_ts,
             _start_ts_guard: tidb_kv::inner_txn::ACTIVE_START_TS.hold(start_ts),
@@ -343,9 +338,6 @@ impl<S: PdClient> TikvTxn<S> {
             snapshot_read_options: None,
             pessimistic: false,
             for_update_ts: start_ts,
-            fair_locking: false,
-            max_conflict_ts: 0,
-            statement_stage: None,
             applied_kv_context: Default::default(),
         });
         txn.set_size_limits(tidb_kv::txn_entry_size_limit(), tidb_kv::txn_total_size_limit());
@@ -910,7 +902,6 @@ impl<S: PdClient> TikvTxn<S> {
     }
     /// TiDB's SQL staging handle borrows the exact buffer committed by the client.
     pub fn mem_buffer(&mut self) -> &std::sync::Arc<tikv_client::transaction::unionstore::MemDb> {
-        self.sql_staging = true;
         self.kv_txn.get_mem_buffer()
     }
     /// Applies a statement plan atomically to the native staging buffer.
@@ -945,7 +936,6 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         call: &tidb_gocontext::Context,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        self.finish_statement(true)?;
         self.calls.set(call);
         self.apply_statement_kv_context();
         // Go `SetOptionsBeforeCommit`'s `kv.WriteCommitAdmission`: a pipelined
@@ -989,6 +979,8 @@ impl<S: PdClient> TikvTxn<S> {
     /// Go `KVTxn.Rollback`: ends the transaction and releases its locks
     /// without publishing writes.
     pub fn rollback(mut self) -> Result<(), tidb_kv::Error> {
+        // Go `Rollback()` takes no ctx: its requests run on the store's.
+        self.calls.set(&tidb_gocontext::Context::background());
         self.apply_statement_kv_context();
         self.kv_finish_without_writes()
             .map_err(Self::transaction_error)
@@ -1090,84 +1082,19 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn for_update_ts(&self) -> u64 {
         self.for_update_ts
     }
-    /// Selects client aggressive locking for subsequent statement scopes.
-    pub fn set_fair_locking(&mut self, enabled: bool) {
-        self.fair_locking = enabled;
-    }
-    /// Whether fair locking is enabled for this transaction.
-    pub fn is_in_fair_locking_mode(&self) -> bool {
-        self.fair_locking
-    }
-    /// Greatest conflict timestamp returned by fair locking.
-    pub fn max_locked_with_conflict_ts(&self) -> u64 {
-        self.max_conflict_ts
-    }
-    /// Opens the client statement scope, reusing the SQL staging owner when bound.
-    pub fn start_statement(&mut self) {
-        if !self.sql_staging && self.statement_stage.is_none() {
-            self.statement_stage = Some(self.staging());
-        }
-        if self.fair_locking && !self.is_statement_locking() {
-            self.start_statement_locking();
-        }
-    }
-    /// Completes or cancels the native statement scope while retaining ordinary locks.
-    pub fn finish_statement(
-        &mut self,
-        successful: bool,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if self.is_statement_locking() {
-            if successful {
-                self.done_statement_locking()
-            } else {
-                self.cancel_statement_locking()
-            }
-            .map_err(|error| self.extract_key_err(error))?;
-        }
-        if let Some(stage) = self.statement_stage.take() {
-            if successful {
-                self.release(stage);
-            } else {
-                self.cleanup(stage);
-            }
-        }
-        Ok(())
-    }
     /// Go `txn.SetOption(kv.SnapshotTS, ts)` with `TxnCtx.SetForUpdateTS`:
     /// the statement's for-update timestamp, which the provider fetched
-    /// (`updateForUpdateTS`), and the restart of a non-SQL user's statement
-    /// stage (Go `StmtRollback`).
+    /// (`updateForUpdateTS`).
     pub fn set_for_update_ts(&mut self, timestamp: u64) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if timestamp <= self.for_update_ts {
             return Err("for_update_ts did not advance".into());
         }
-        if let Some(stage) = self.statement_stage.take() {
-            self.cleanup(stage);
-            self.statement_stage = Some(self.staging());
-        }
         self.for_update_ts = timestamp;
-        Ok(())
-    }
-    /// Go `KVTxn.RetryFairLocking`, which the provider's `OnStmtRetry` calls
-    /// in fair-locking mode.
-    pub fn retry_fair_locking(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if self.is_statement_locking() {
-            self.retry_statement_locking().map_err(|error| self.extract_key_err(error))?;
-        }
-        Ok(())
-    }
-    /// Go `KVTxn.CancelFairLocking`: the locks taken fairly go, and fair
-    /// locking ends until it is started again.
-    pub fn cancel_fair_locking(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.fair_locking = false;
-        if self.is_statement_locking() {
-            self.cancel_statement_locking().map_err(|error| self.extract_key_err(error))?;
-        }
         Ok(())
     }
     /// Go `doLockKeys` -> `txn.LockKeys(ctx, lockCtx, keys)` for a statement
     /// whose executor built `lock_ctx` (Go `newLockCtx`): the statement's
-    /// kv context applied, the lock under the statement stage, and the
+    /// kv context applied, the lock, and the
     /// values the locks returned (`lockCtx.Values`) for keys this statement
     /// newly locked. `newLockCtx`'s `InitCheckExistence` is decided here,
     /// where the statement's assertion level is held.
@@ -1179,7 +1106,6 @@ impl<S: PdClient> TikvTxn<S> {
     ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
         self.calls.set(call);
         self.apply_statement_kv_context();
-        self.start_statement();
         if lock_ctx.for_update_ts > 0 && self.check_existence {
             lock_ctx.init_check_existence(keys.len());
         }
@@ -1191,7 +1117,6 @@ impl<S: PdClient> TikvTxn<S> {
                 cell.merge_lock_details(details, lock_ctx.in_share_mode);
             }
         }
-        self.max_conflict_ts = self.max_conflict_ts.max(lock_ctx.max_locked_with_conflict_ts);
         result?;
         let values = if lock_ctx.return_values {
             lock_ctx.take_values_not_locked().collect()
@@ -1220,16 +1145,6 @@ impl<S: PdClient> TikvTxn<S> {
         });
         result.map_err(|error| self.extract_key_err(crate::TikvTransactionError::Client(error)))?;
         generate_write_conflict_for_locked_with_conflict(self.start_ts, lock_ctx, keys)
-    }
-    /// Cancels the active statement, then [`Self::rollback`].
-    pub fn rollback_statement_and_txn(
-        mut self,
-        call: &tidb_gocontext::Context,
-    ) -> Result<(), tidb_kv::Error> {
-        self.calls.set(call);
-        self.apply_statement_kv_context();
-        self.finish_statement(false).map_err(Self::read_error)?;
-        self.rollback()
     }
 }
 /// Go `tikvTxn.generateWriteConflictForLockedWithConflict`: a lock fair
@@ -1268,8 +1183,8 @@ fn generate_write_conflict_for_locked_with_conflict(
 impl<S: PdClient> Drop for TikvTxn<S> {
     fn drop(&mut self) {
         if self.kv_txn.inner_mut().is_valid() {
-            if self.is_statement_locking() {
-                let _ = self.cancel_statement_locking();
+            if self.is_in_fair_locking_mode() {
+                let _ = self.cancel_fair_locking();
             }
             // Go drops a transaction that ended without a commit or rollback
             // (`doCommit` for a read-only one).
