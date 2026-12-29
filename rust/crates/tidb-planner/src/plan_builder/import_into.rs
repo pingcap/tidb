@@ -112,7 +112,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 })
                 .collect(),
             generated: Vec::new(),
-            hidden: Vec::new(),
+            hidden: table.columns.iter().map(|column| column.read().hidden).collect(),
             offsets: Vec::new(),
             extra_handle_offset: None,
         };

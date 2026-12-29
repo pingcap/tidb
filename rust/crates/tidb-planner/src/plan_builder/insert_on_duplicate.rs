@@ -296,16 +296,10 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let offset = super::find_field_name(target_names, &assignment.col)
             .ok()
             .flatten()
-            .ok_or_else(|| {
-                // A hidden column is refused by its stored name.
-                let hidden = target
-                    .hidden
-                    .iter()
-                    .find(|hidden| tidb_mysql::lowercase_equal(hidden, written));
-                unknown(hidden.cloned().unwrap_or_else(|| {
-                    assignment.col.join(".")
-                }))
-            })?;
+            .ok_or_else(|| unknown(assignment.col.join(".")))?;
+        if target.hidden[offset] {
+            return Err(unknown(target.columns[offset].0.clone()));
+        }
         if target.generated[offset] {
             let same = match &assignment.value {
                 Expr::Default(None) => true,

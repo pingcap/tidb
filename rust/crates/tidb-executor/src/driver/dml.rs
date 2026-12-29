@@ -38,7 +38,7 @@ use tidb_planner_core_operator_physicalop::FkTriggerNode;
 
 
 pub(crate) use defaults::{
-    column_metadata, kv_column_metadata, materialize_column_default,
+    kv_column_metadata, materialize_column_default,
     stored_column_metadata, ColumnDefaultMeta, DefaultUse, PreparedOnUpdateNow,
 };
 
@@ -928,30 +928,18 @@ pub fn run_delete_stmt_with_physical(
     Ok(ctx.affected_rows())
 }
 
-
 /// A one-row chunk holding `row`, so an expression can be evaluated over it.
-///
-/// `field_types` is the SCHEMA the expression was built against, and it is
-/// what decides the chunk's width. A row read straight from storage is wider
-/// than that when the table has hidden expression-index columns; those are
-/// the TAIL (see `tidb_ddl_build::expression_index`), and no expression a statement
-/// can write is able to name one, so the visible prefix is exactly the row
-/// the expression means.
+/// `field_types` is the schema the expression was built against.
 pub(crate) fn row_chunk(
     row: &[Datum],
     field_types: &[FieldType],
-) -> Result<tidb_chunk::chunk::Chunk, DriverError> {
+) -> tidb_chunk::chunk::Chunk {
+    debug_assert_eq!(row.len(), field_types.len());
     let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(field_types, 1);
-    for (i, value) in row.iter().take(field_types.len()).enumerate() {
+    for (i, value) in row.iter().enumerate() {
         chunk.append_datum(i, value);
     }
-    // A row SHORTER than the schema (a partially built one) still has to
-    // present every column, or a reference to a trailing one reads off the
-    // end.
-    for i in row.len()..field_types.len() {
-        chunk.append_datum(i, &Datum::Null);
-    }
-    Ok(chunk)
+    chunk
 }
 
 /// The integer a record handle reports as `_tidb_rowid`.

@@ -26,8 +26,8 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 This section orders the lettered items below; their details stay there.
 Measured on 2026-12-29 (`docs/parity/go-shape.tsv`, `go-copy.tsv`):
 
-- Copies: 1,495 known: 253 idle ports, and 1,242 others, including the helper names
-  and messages that several crates repeat, and look-alikes.
+- Copies: 1,195 known, each kept with its reason in the ledger: idle ports, the
+  helper names and messages that several crates repeat, and look-alikes.
 - Shape: 56 known. 20 functions over twice Go's length: arms of one `match` over the
   expression nodes, wiring, generated code in Go, or code P3 rewrites. 36 Go functions
   that two Rust functions name, all layers of one port. No merged function.
@@ -69,21 +69,6 @@ Steps:
   written outside its shared crate (strconv, URLs, hex, base64, JSON). Open:
   configuration defaults written as constants beside the setting; the Go commit
   ledger; reading the 3,900 Go tests Rust never names, package by package; random plans in the pre-gate (F7).
-- [ ] P1 Copies between crates (G6), bugs first. It starts by rechecking the 36
-  groups found by reading (12 already lost at least one copy) and listing the
-  open ones here:
-  a. the 280 idle ports, those with a live twin first;
-  b. statement semantics written twice between planner, executor and DDL;
-  c. standard-library behaviour still written in place: quoting, times, varints;
-  d. autoid, statistics, import and task-framework helpers;
-  e. messages and records declared twice; the missing log messages, one Go file at a
-     time, with the product `eprintln!` lines that bypass the logger.
-  Merged so far: the etcd session and its keepalive (8 copies), autoid's
-  `RunInNewTxn` loops, the statement count of a transaction, the plan decoding of
-  the statement summary, panic texts, log-field constructors, request-source
-  options, the etcd watch and its error, partition definitions, region-split keys, strconv,
-  URL forms, hex, base64, the JSON null rules, the timer's JSON decoder.
-  Done: every entry between crates is merged or has its reason.
 - [ ] P1b Finish the audit's open packets and the areas the search for duplicates did not reach (ranges, cost and selectivity, partition pruning, chunk, spill and sort, BR and
   ingest, object stores, PD access, status routes, collation, histogram blobs).
   A wrong answer there matters more than the shape of a function.
@@ -97,10 +82,6 @@ Steps:
   copies inside one crate that are still in the ledger.
   Not here: functions P3 removes or rewrites (`execute_general`,
   `plan_and_execute_parsed_statement`).
-  An INSERT's row holds the visible columns only until its hidden generated ones are
-  computed (`InsertTarget`), where Go's holds every column of `TableInfo2SchemaAndNames`.
-  So `ON DUPLICATE KEY UPDATE b = VALUES(hidden)` is refused, and a hidden column in an
-  INSERT's expression is reported unknown in lower case.
 - [ ] P3 Statement state (E2-E5): one `StmtCtx` per statement, session variables
   read instead of copied, one `ExecuteStmt` and one `Compile`.
   Two halves that touch different files: the statement context and the session
@@ -231,8 +212,6 @@ of this plan.
   scans whole rows as KV pairs (`table_backfill.rs`, `fetch_ingest_rows`) and
   decodes them on the node; `tidb-ddl-copr` holds an older `CopContext` that
   nothing uses. `buildOneRowTableScan` (`reorg.go`) belongs to it.
-- [ ] G6 The copies `go-copy-audit.py --list` reports between crates, each moved
-  to the lowest crate its callers share, a wrong copy replaced by the right one.
 - [ ] H4 Read again what the fixes changed; repeat until a pass finds nothing.
 
 ### D. Continuous

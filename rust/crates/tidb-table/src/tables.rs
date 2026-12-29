@@ -2829,19 +2829,6 @@ impl TableCommon {
         &self.visible_offsets
     }
 
-    /// The stored row whose visible columns hold `visible`, in order, and
-    /// whose hidden columns are NULL until their generation fills them.
-    #[must_use]
-    pub fn stored_row(&self, visible: Vec<Datum>) -> Vec<Datum> {
-        let mut row = vec![Datum::Null; self.public_columns.len().max(visible.len())];
-        let mut offsets = (0..row.len()).filter(|offset| !self.is_hidden(*offset));
-        for value in visible {
-            let offset = offsets.next().expect("a stored row has room for every visible value");
-            row[offset] = value;
-        }
-        row
-    }
-
     /// Columns carried by Go's logical `DataSource`, including hidden
     /// expression-index columns. Index-join key metadata addresses index
     /// offsets in this complete physical row layout.

@@ -31,22 +31,24 @@ use super::{ClauseCode, PlanBuilder};
 use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalTableDual};
 use tidb_planner_core_base::PlanError;
 
-/// The columns of an INSERT's target the statement writes, resolved as Go's
-/// `getAffectCols` does over the table's visible columns.
+/// The columns of an INSERT's target, and those the statement writes, as Go's
+/// `getAffectCols` finds them among the visible ones.
 #[derive(Clone, Debug)]
 pub struct InsertTarget {
     /// The target's schema.
     pub database: String,
     /// The target's stored name.
     pub table: String,
-    /// The visible columns in table order, then `_tidb_rowid` when the
+    /// Go `Table.Cols()`, the row the statement builds: the public columns in
+    /// table order, hidden ones included, then `_tidb_rowid` when the
     /// statement names it (Go gives that slot a synthetic `TypeLonglong`
     /// column, `NewExtraHandleColInfo`).
     pub columns: Vec<(String, FieldType)>,
     /// Whether each of [`Self::columns`] is a generated column.
     pub generated: Vec<bool>,
-    /// The hidden columns' stored names, which no statement may assign.
-    pub hidden: Vec<String>,
+    /// Whether each of [`Self::columns`] is hidden: no statement may name it,
+    /// but for `VALUES(col)`.
+    pub hidden: Vec<bool>,
     /// For each column the statement lists (all of them when it lists none),
     /// its position in [`Self::columns`].
     pub offsets: Vec<usize>,
@@ -231,6 +233,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             let id = self.column_ids.alloc();
             let mut column = Column::new(id, field_type.clone());
             column.orig_name = tidb_ast::format_name!("{}.{}.{name}", target.database, target.table);
+            column.is_hidden = target.hidden[offset];
             schema.columns.push(column);
             // Go's `TableInfo2SchemaAndNames` has the table's own columns.
             if Some(offset) == target.extra_handle_offset {
@@ -421,18 +424,15 @@ pub fn resolve_insert_target(
     }
     let mut columns: Vec<(String, FieldType)> = Vec::with_capacity(table.columns.len());
     let mut generated = Vec::with_capacity(table.columns.len());
-    let mut hidden = Vec::new();
+    let mut hidden = Vec::with_capacity(table.columns.len());
     for column in table.columns.iter() {
         let column = column.read();
         if column.state != tidb_model::SchemaState::PUBLIC {
             continue;
         }
-        if column.hidden {
-            hidden.push(column.name.original().to_owned());
-        } else {
-            columns.push(column.name_and_type());
-            generated.push(column.is_generated());
-        }
+        columns.push(column.name_and_type());
+        generated.push(column.is_generated());
+        hidden.push(column.hidden);
     }
     let written = if insert.set_syntax { &insert.set_columns } else { &insert.columns };
     let named = || written.iter().map(|path| path.last().map_or("", |name| name.as_ref()));
@@ -448,6 +448,7 @@ pub fn resolve_insert_target(
             FieldType::new(FieldTypeCode::LongLong),
         ));
         generated.push(false);
+        hidden.push(false);
         columns.len() - 1
     });
     let offsets = if names_a_column {
@@ -455,7 +456,8 @@ pub fn resolve_insert_target(
             .map(|name| {
                 columns
                     .iter()
-                    .position(|(candidate, _)| tidb_mysql::lowercase_equal(candidate, name))
+                    .zip(&hidden)
+                    .position(|((candidate, _), hidden)| !hidden && tidb_mysql::lowercase_equal(candidate, name))
                     .ok_or_else(|| {
                         PlanError::from(
                             tidb_plannererrors::ERR_UNKNOWN_COLUMN
@@ -468,7 +470,7 @@ pub fn resolve_insert_target(
             })
             .collect_results()?
     } else {
-        (0..columns.len()).collect()
+        (0..columns.len()).filter(|offset| !hidden[*offset]).collect()
     };
     Ok(InsertTarget {
         database: table.db_name.clone(),
