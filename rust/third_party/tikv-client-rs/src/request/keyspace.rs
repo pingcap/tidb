@@ -918,23 +918,21 @@ impl ApiV2Codec {
         start: &[u8],
         end: &[u8],
     ) -> crate::Result<(Vec<u8>, Vec<u8>)> {
-        let decoded_start = if start.is_empty() {
-            Vec::new()
-        } else {
-            decode_memcomparable_key(start)?
-        };
-        let decoded_end = if end.is_empty() {
-            Vec::new()
-        } else {
-            decode_memcomparable_key(end)?
-        };
-        self.check_range_bounds(&decoded_start, &decoded_end)?;
+        let (start, end) = self.decode_cached_region_range(start, end)?;
         Ok((
-            self.strip_decoded_region_prefix(decoded_start)
-                .unwrap_or_default(),
-            self.strip_decoded_region_prefix(decoded_end)
-                .unwrap_or_default(),
+            self.strip_decoded_region_prefix(start).unwrap_or_default(),
+            self.strip_decoded_region_prefix(end).unwrap_or_default(),
         ))
+    }
+
+    /// A region's bounds as the region cache holds them: physical keys, with
+    /// their keyspace prefix (see `PdRegionCodec`), as PD's answers are
+    /// decoded. client-go's cache holds keys without it.
+    fn decode_cached_region_range(&self, start: &[u8], end: &[u8]) -> crate::Result<(Vec<u8>, Vec<u8>)> {
+        let decode = |key: &[u8]| if key.is_empty() { Ok(Vec::new()) } else { decode_memcomparable_key(key) };
+        let (start, end) = (decode(start)?, decode(end)?);
+        self.check_range_bounds(&start, &end)?;
+        Ok((start, end))
     }
 
     /// Decodes API V2 boundaries on every region returned by commands such as
@@ -950,7 +948,9 @@ impl ApiV2Codec {
         Ok(())
     }
 
-    /// Decodes the API-v2 key fields carried by a region error in place.
+    /// Decodes the API-v2 key fields carried by a region error in place. The
+    /// regions and bucket keys it brings go into the region cache, so they are
+    /// decoded to the keys that one holds.
     pub fn decode_region_error(
         &self,
         error: &mut crate::proto::errorpb::Error,
@@ -964,7 +964,7 @@ impl ApiV2Codec {
         if let Some(epoch_not_match) = &mut error.epoch_not_match {
             let mut decoded_regions = Vec::with_capacity(epoch_not_match.current_regions.len());
             for mut region in std::mem::take(&mut epoch_not_match.current_regions) {
-                match self.decode_region_range(&region.start_key, &region.end_key) {
+                match self.decode_cached_region_range(&region.start_key, &region.end_key) {
                     Ok((start_key, end_key)) => {
                         region.start_key = start_key;
                         region.end_key = end_key;
@@ -981,7 +981,7 @@ impl ApiV2Codec {
 
         if let Some(bucket_version_not_match) = &mut error.bucket_version_not_match {
             bucket_version_not_match.keys =
-                self.decode_bucket_keys(&bucket_version_not_match.keys)?;
+                ApiV1Codec::new(KeyMode::Txn).decode_bucket_keys(&bucket_version_not_match.keys)?;
         }
 
         Ok(())
@@ -1827,7 +1827,8 @@ mod tests {
         );
 
         // Bucket mismatch keys are consumed by RegionCache as region keys, so
-        // the API-v2 response codec must decode them before they are cached.
+        // the API-v2 response codec decodes them to the keys it holds: physical
+        // ones, with the keyspace prefix.
         let mut region_error = crate::proto::errorpb::Error {
             bucket_version_not_match: Some(crate::proto::errorpb::BucketVersionNotMatch {
                 keys: physical_bucket_keys.clone(),
@@ -1838,7 +1839,7 @@ mod tests {
         v2.decode_region_error(&mut region_error).unwrap();
         assert_eq!(
             region_error.bucket_version_not_match.unwrap().keys,
-            [Vec::new(), b"middle".to_vec(), Vec::new()]
+            ApiV1Codec::new(KeyMode::Txn).decode_bucket_keys(&physical_bucket_keys).unwrap()
         );
 
         let mut malformed = crate::proto::errorpb::Error {
@@ -1897,8 +1898,8 @@ mod tests {
         codec.decode_region_error(&mut epoch_not_match).unwrap();
         let regions = epoch_not_match.epoch_not_match.unwrap().current_regions;
         assert_eq!(regions.len(), 1);
-        assert_eq!(regions[0].start_key, b"a");
-        assert_eq!(regions[0].end_key, b"z");
+        assert_eq!(regions[0].start_key, codec.encode_key(b"a"));
+        assert_eq!(regions[0].end_key, codec.encode_key(b"z"));
     }
 
     #[test]
@@ -2641,34 +2642,24 @@ mod tests {
             regions.iter().map(|region| region.id).collect::<Vec<_>>(),
             [1, 2, 3, 4]
         );
-        assert_eq!(
-            (
-                regions[0].start_key.as_slice(),
-                regions[0].end_key.as_slice()
-            ),
-            (b"".as_slice(), b"".as_slice())
-        );
-        assert_eq!(
-            (
-                regions[1].start_key.as_slice(),
-                regions[1].end_key.as_slice()
-            ),
-            (b"".as_slice(), b"".as_slice())
-        );
-        assert_eq!(
-            (
-                regions[2].start_key.as_slice(),
-                regions[2].end_key.as_slice()
-            ),
-            (b"".as_slice(), b"left".as_slice())
-        );
-        assert_eq!(
-            (
-                regions[3].start_key.as_slice(),
-                regions[3].end_key.as_slice()
-            ),
-            (b"left".as_slice(), b"right".as_slice())
-        );
+        // The bounds of the Go test are those of client-go's cache, without the
+        // prefix and cut at the keyspace's ends; this cache holds physical keys.
+        let bounds = |start: &[u8], end: &[u8]| {
+            let mut encoded = (Vec::new(), Vec::new());
+            crate::kv::codec::encode_bytes(&mut encoded.0, start);
+            crate::kv::codec::encode_bytes(&mut encoded.1, end);
+            codec.decode_region_range(&encoded.0, &encoded.1).unwrap()
+        };
+        let expected: [(&[u8], &[u8], &[u8], &[u8]); 4] = [
+            (&prefix, &end, b"", b""),
+            (&before, &after, b"", b""),
+            (&before, &inside_left, b"", b"left"),
+            (&inside_left, &inside_right, b"left", b"right"),
+        ];
+        for (region, (start, end, logical_start, logical_end)) in regions.iter().zip(expected) {
+            assert_eq!((region.start_key.as_slice(), region.end_key.as_slice()), (start, end));
+            assert_eq!(bounds(start, end), (logical_start.to_vec(), logical_end.to_vec()));
+        }
     }
 
     #[test]

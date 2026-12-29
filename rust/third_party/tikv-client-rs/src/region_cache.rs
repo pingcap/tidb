@@ -6557,6 +6557,36 @@ pub(crate) mod test {
         assert_eq!(cached.tiflash_cursor.load(SeqCst), 9);
     }
 
+    /// The regions a store names in `EpochNotMatch` go into the cache beside
+    /// those PD answers, so both carry the keyspace prefix: without it a new
+    /// region of the keyspace would cover `t...`, inside the range of the
+    /// region before the keyspace's, whose load then counted as stale for ever.
+    #[tokio::test]
+    async fn a_keyspace_region_of_an_epoch_error_leaves_its_neighbour_loadable() {
+        let codec = crate::request::ApiV2Codec::new(crate::request::KeyMode::Txn, 7).unwrap();
+        let (start_key, end_key) = codec.encode_region_range(b"t1", b"t2");
+        let mut split = region(1, start_key, end_key);
+        split.region.region_epoch.as_mut().unwrap().version = 3;
+        let mut error = crate::proto::errorpb::Error {
+            epoch_not_match: Some(crate::proto::errorpb::EpochNotMatch { current_regions: vec![split.region.clone()] }),
+            ..Default::default()
+        };
+        codec.decode_region_error(&mut error).unwrap();
+        split.region = error.epoch_not_match.unwrap().current_regions.remove(0);
+
+        let client = Arc::new(MockRetryClient::default());
+        let mut neighbour = region(2, vec![], codec.encode_key(b"t1"));
+        neighbour.region.region_epoch.as_mut().unwrap().version = 2;
+        client.regions.lock().await.insert(2, neighbour);
+        let cache = RegionCache::new(client);
+        assert!(cache.add_region(split).await);
+
+        let meta_key: Key = codec.encode_key(b"m").into();
+        assert_eq!(cache.get_region_by_key(&meta_key).await.unwrap().id(), 2);
+        assert!(cache.get_cached_region_by_key(&meta_key).is_some());
+        assert_eq!(cache.get_region_by_key(&codec.encode_key(b"t1x").into()).await.unwrap().id(), 1);
+    }
+
     #[tokio::test]
     async fn test_add_intersecting_regions() {
         let retry_client = Arc::new(MockRetryClient::default());
