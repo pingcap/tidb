@@ -117,25 +117,52 @@ func rebuildStorageClassForPartitions(tbInfo *model.TableInfo, partitions []mode
 	return BuildStorageClassForPartitions(partitions, tbInfo, settings)
 }
 
-func (w *worker) onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+func precheckModifyEngineAttribute(_ *worker, jobCtx *jobContext, job *model.Job) (bool, error) {
+	_, _, _, err := checkEngineAttribute(jobCtx, job)
+	return false, err
+}
+
+func checkEngineAttribute(jobCtx *jobContext, job *model.Job) (*model.TableInfo, *model.ModifyTableEngineAttributeArgs, *model.EngineAttribute, error) {
 	args, err := model.GetModifyTableEngineAttributeArgs(job)
 	if err != nil {
 		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
+		return nil, nil, nil, errors.Trace(err)
 	}
 	intervalRecalculation := job.Type == model.ActionRecalculateStorageClassInterval
 
 	attr, err := model.ParseEngineAttributeFromString(args.EngineAttribute)
 	if err != nil {
 		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
+		return nil, nil, nil, errors.Trace(err)
 	}
 
 	tblInfo, err := GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, job.SchemaID)
 	if err != nil {
-		return ver, errors.Trace(err)
+		return nil, nil, nil, errors.Trace(err)
 	}
 
+	// An older SQL node submits a new rule without the admission checks, so the
+	// owner repeats them, as the schema read-only check does.
+	if !intervalRecalculation {
+		if err := checkStorageClassLessThanPartitionKey(args.EngineAttribute, tblInfo); err != nil {
+			job.State = model.JobStateCancelled
+			return nil, nil, nil, err
+		}
+		if err := checkStorageClassIntervalCompatibility(jobCtx.ctx, args.EngineAttribute); err != nil {
+			job.State = model.JobStateCancelled
+			return nil, nil, nil, err
+		}
+	}
+
+	return tblInfo, args, attr, nil
+}
+
+func (w *worker) onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+	tblInfo, args, attr, err := checkEngineAttribute(jobCtx, job)
+	if err != nil {
+		return ver, err
+	}
+	intervalRecalculation := job.Type == model.ActionRecalculateStorageClassInterval
 	if intervalRecalculation && tblInfo.EngineAttribute != args.EngineAttribute {
 		logutil.BgLogger().Info("storage class interval recalculation skipped, engine attribute changed",
 			zap.Int64("tableID", tblInfo.ID), zap.String("table", tblInfo.Name.O))
@@ -153,23 +180,6 @@ func (w *worker) onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job
 		return ver, nil
 	}
 
-	// An older SQL node submits a new rule without the admission checks, so the
-	// owner repeats them, as the schema read-only check does.
-	if !intervalRecalculation {
-		if err := checkStorageClassLessThanPartitionKey(args.EngineAttribute, tblInfo); err != nil {
-			job.State = model.JobStateCancelled
-			return ver, err
-		}
-		if err := checkStorageClassIntervalCompatibility(jobCtx.ctx, args.EngineAttribute); err != nil {
-			job.State = model.JobStateCancelled
-			return ver, err
-		}
-	}
-
-	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		return ver, nil
-	}
 	oldState := snapshotPhysicalStorageClasses(tblInfo)
 
 	if intervalRecalculation {

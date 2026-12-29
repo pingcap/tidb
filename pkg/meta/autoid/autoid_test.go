@@ -694,7 +694,7 @@ func (r *clientRequirement) AutoIDClient() *autoid.ClientDiscover {
 	return &r.client
 }
 
-func TestRebuildAllocatorsFromTblInfo(t *testing.T) {
+func TestReconcileAllocators(t *testing.T) {
 	store, err := mockstore.NewMockStore()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
@@ -719,26 +719,26 @@ func TestRebuildAllocatorsFromTblInfo(t *testing.T) {
 	})
 	require.NoError(t, err)
 	kept := autoid.NewAllocatorsFromTblInfo(r, 1, info)
-	rebuild := func() autoid.Allocators {
-		kept = autoid.RebuildAllocatorsFromTblInfo(r, 1, info, kept)
+	reconcile := func() autoid.Allocators {
+		kept = autoid.ReconcileAllocators(r, 1, info, kept)
 		return kept
 	}
 	old := kept.Get(autoid.RowIDAllocType)
 	_, _, err = old.Alloc(ctx, 1, 1, 1)
 	require.NoError(t, err)
-	reused := rebuild().Get(autoid.RowIDAllocType)
+	reused := reconcile().Get(autoid.RowIDAllocType)
 	require.Same(t, old, reused)
 	require.Equal(t, int64(1), reused.Base())
 	require.Equal(t, int64(10), reused.End())
 
 	col.AddFlag(mysql.UnsignedFlag)
-	unsigned := rebuild().Get(autoid.RowIDAllocType)
+	unsigned := reconcile().Get(autoid.RowIDAllocType)
 	require.NotSame(t, old, unsigned)
 	col.DelFlag(mysql.UnsignedFlag)
-	signed := rebuild().Get(autoid.RowIDAllocType)
+	signed := reconcile().Get(autoid.RowIDAllocType)
 	require.NotSame(t, unsigned, signed)
 	info.AutoIDCache = 20
-	resized := rebuild().Get(autoid.RowIDAllocType)
+	resized := reconcile().Get(autoid.RowIDAllocType)
 	require.NotSame(t, signed, resized)
 	_, _, err = resized.Alloc(ctx, 1, 1, 1)
 	require.NoError(t, err)
@@ -752,30 +752,30 @@ func TestRebuildAllocatorsFromTblInfo(t *testing.T) {
 		// A large first batch grows the dynamic step without relying on timing.
 		_, _, err := dynamic.Alloc(ctx, uint64(autoid.GetStep()*2), 1, 1)
 		require.NoError(t, err)
-		allocs = autoid.RebuildAllocatorsFromTblInfo(r, 1, tbl, allocs)
+		allocs = autoid.ReconcileAllocators(r, 1, tbl, allocs)
 		require.Same(t, dynamic, allocs.Get(autoid.RowIDAllocType))
 
 		tbl.AutoIDCache = 10
-		allocs = autoid.RebuildAllocatorsFromTblInfo(r, 1, tbl, allocs)
+		allocs = autoid.ReconcileAllocators(r, 1, tbl, allocs)
 		custom := allocs.Get(autoid.RowIDAllocType)
 		require.NotSame(t, dynamic, custom)
 		tbl.AutoIDCache = 20
-		allocs = autoid.RebuildAllocatorsFromTblInfo(r, 1, tbl, allocs)
+		allocs = autoid.ReconcileAllocators(r, 1, tbl, allocs)
 		require.NotSame(t, custom, allocs.Get(autoid.RowIDAllocType))
 	})
 
 	info.AutoIDCache = 1
-	separate := rebuild()
+	separate := reconcile()
 	require.True(t, separate.SepAutoInc)
 	require.Nil(t, separate.Get(autoid.RowIDAllocType))
 	inc := separate.Get(autoid.AutoIncrementType)
 	require.Equal(t, autoid.AutoIncrementType, inc.GetType())
-	require.Same(t, inc, rebuild().Get(autoid.AutoIncrementType))
+	require.Same(t, inc, reconcile().Get(autoid.AutoIncrementType))
 	col.AddFlag(mysql.UnsignedFlag)
-	require.NotSame(t, inc, rebuild().Get(autoid.AutoIncrementType))
+	require.NotSame(t, inc, reconcile().Get(autoid.AutoIncrementType))
 	col.DelFlag(mysql.AutoIncrementFlag)
 	info.AutoRandomBits = 5
-	random := rebuild()
+	random := reconcile()
 	require.Len(t, random.Allocs, 1)
 	require.NotNil(t, random.Get(autoid.AutoRandomType))
 	require.Nil(t, random.Get(autoid.AutoIncrementType))
@@ -786,7 +786,7 @@ func TestRebuildAllocatorsFromTblInfo(t *testing.T) {
 	require.NoError(t, randAlloc.Rebase(ctx, math.MinInt64, false))
 	require.Equal(t, int64(math.MinInt64), randAlloc.Base())
 	col.DelFlag(mysql.UnsignedFlag)
-	signedRandom := rebuild().Get(autoid.AutoRandomType)
+	signedRandom := reconcile().Get(autoid.AutoRandomType)
 	require.NotSame(t, randAlloc, signedRandom)
 	require.NoError(t, signedRandom.Rebase(ctx, math.MinInt64, false))
 	require.Zero(t, signedRandom.Base())
@@ -797,9 +797,9 @@ func TestRebuildAllocatorsFromTblInfo(t *testing.T) {
 	}
 	allocs := autoid.NewAllocatorsFromTblInfo(r, 1, seq)
 	seq.Sequence = &model.SequenceInfo{Increment: 1}
-	same := autoid.RebuildAllocatorsFromTblInfo(r, 1, seq, allocs)
+	same := autoid.ReconcileAllocators(r, 1, seq, allocs)
 	require.Same(t, allocs.Get(autoid.SequenceType), same.Get(autoid.SequenceType))
 	seq.Sequence.Increment = 2
-	changed := autoid.RebuildAllocatorsFromTblInfo(r, 1, seq, same)
+	changed := autoid.ReconcileAllocators(r, 1, seq, same)
 	require.NotSame(t, same.Get(autoid.SequenceType), changed.Get(autoid.SequenceType))
 }

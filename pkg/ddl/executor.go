@@ -38,6 +38,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/ddl/resourcegroup"
+	"github.com/pingcap/tidb/pkg/ddl/serverstate"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/errctx"
@@ -169,6 +170,8 @@ type Executor interface {
 	AddResourceGroup(ctx sessionctx.Context, stmt *ast.CreateResourceGroupStmt) error
 	AlterResourceGroup(ctx sessionctx.Context, stmt *ast.AlterResourceGroupStmt) error
 	DropResourceGroup(ctx sessionctx.Context, stmt *ast.DropResourceGroupStmt) error
+	CreateAffinityTableGroup(ctx sessionctx.Context, stmt *ast.CreateAffinityTableGroupStmt) error
+	DropAffinityTableGroup(ctx sessionctx.Context, stmt *ast.DropAffinityTableGroupStmt) error
 	FlashbackCluster(ctx sessionctx.Context, flashbackTS uint64) error
 	// RefreshMeta can only be called by BR during the log restore phase.
 	RefreshMeta(ctx sessionctx.Context, args *model.RefreshMetaArgs) error
@@ -217,8 +220,9 @@ type ExecutorForTest interface {
 
 // all fields are shared with ddl now.
 type executor struct {
-	sessPool    *sess.Pool
-	statsHandle *handle.Handle
+	serverStateSyncer serverstate.Syncer
+	sessPool          *sess.Pool
+	statsHandle       *handle.Handle
 
 	// startMode stores the start mode of the ddl executor, it's used to indicate
 	// whether the executor is responsible for auto ID rebase.
@@ -4117,10 +4121,23 @@ func (e *executor) renameColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Contex
 		return err
 	}
 
+	modifyType := model.ModifyTypeRenameOnly
+	if bctx == nil && metadef.IsSystemRelatedDB(ident.Schema.L) && e.serverStateSyncer != nil {
+		// Older DDL owners route ModifyTypeRenameOnly to reorg. Read live state
+		// because the submitting non-owner's upgrade cache can be stale.
+		stateInfo, err := e.serverStateSyncer.GetGlobalState(e.ctx)
+		if err != nil {
+			return err
+		}
+		if stateInfo.State == serverstate.StateUpgrading {
+			modifyType = model.ModifyTypeNone
+		}
+	}
 	args := &model.ModifyColumnArgs{
-		Column:        newCol,
-		OldColumnName: oldColName,
-		Position:      spec.Position,
+		Column:           newCol,
+		ModifyColumnType: modifyType,
+		OldColumnName:    oldColName,
+		Position:         spec.Position,
 	}
 	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
@@ -5786,7 +5803,7 @@ func (e *executor) createPrimaryKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 		IndexArgs: []*model.IndexArg{{
 			Unique:                  true,
 			IndexName:               indexName,
-			IndexPartSpecifications: indexPartSpecifications,
+			IndexPartSpecifications: bctx.resolvePreRenameIndexParts(indexPartSpecifications),
 			IndexOption:             indexOption,
 			SQLMode:                 sqlMode,
 			Global:                  false,

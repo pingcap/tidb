@@ -28,8 +28,7 @@ If your logic must survive restart/owner transfer, it belongs in the **job execu
    - Add a method in `pkg/ddl/executor.go` (or reuse an existing one).
    - Build `model.Job` + typed args (prefer v2 if supported by the job type).
 5. Worker execution:
-   - Register the action's `runStep`, `cancelStep`, and `needGC` handlers in `pkg/ddl/action_spec.go` (`TestActionSpecsComplete` enforces completeness).
-   - If the action needs deferred physical data cleanup (any `needGC` handler other than `noGC`), also implement and test delete-range generation in `pkg/ddl/delete_range.go` (`insertJobIntoDeleteRangeTable`); registering `needGC` only marks the job eligible for cleanup and `TestActionSpecsComplete` does not verify range generation.
+   - Register the action's `runStep`, `cancelStep`, and `gc` contract (`noActionGC` or an `&actionGC{...}` descriptor pairing `needGC`, `insertDelRange` in `pkg/ddl/delete_range.go`, and `expectedDelRangeCnt` in `pkg/ddl/sanity_check.go`) in `pkg/ddl/action_spec.go` (`TestActionSpecsComplete` enforces completeness).
    - Implement job step transitions and meta writes.
    - Ensure schema diff/version update and `WaitVersionSynced` happen at the right boundaries.
 6. Regression tests:

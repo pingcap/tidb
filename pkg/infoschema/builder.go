@@ -95,6 +95,8 @@ func (b *Builder) ApplyDiff(m meta.Reader, diff *model.SchemaDiff) ([]int64, err
 		return nil, applyCreateOrAlterResourceGroup(b, m, diff)
 	case model.ActionDropResourceGroup:
 		return applyDropResourceGroup(b, m, diff), nil
+	case model.ActionCreateAffinityTableGroup, model.ActionDropAffinityTableGroup:
+		return nil, applyAffinityTableGroup(b, m, diff)
 	case model.ActionCreateMaskingPolicy, model.ActionAlterMaskingPolicy, model.ActionDropMaskingPolicy:
 		return applyMaskingPolicyChange(b, m, diff)
 	case model.ActionTruncateTablePartition, model.ActionTruncateTable:
@@ -769,20 +771,27 @@ func refreshMaskingPoliciesForTableIDs(b *Builder, tableIDs ...int64) error {
 	return nil
 }
 
-// getKeptAllocators discards caches invalidated independently of the new table definition.
+// getKeptAllocators returns cached allocators that are not invalidated by diff's DDL action(s).
 func getKeptAllocators(diff *model.SchemaDiff, oldAllocs autoid.Allocators) autoid.Allocators {
-	actions := []model.ActionType{diff.Type}
-	if diff.Type == model.ActionMultiSchemaChange {
-		actions = diff.SubActionTypes
-	}
 	var autoIDChanged, autoRandomChanged bool
-	for _, action := range actions {
-		switch action {
-		case model.ActionRebaseAutoID, model.ActionModifyTableAutoIDCache:
+	markChanged := func(tp model.ActionType) {
+		switch tp {
+		case model.ActionRebaseAutoID:
 			autoIDChanged = true
 		case model.ActionRebaseAutoRandomBase:
 			autoRandomChanged = true
+		case model.ActionModifyTableAutoIDCache:
+			// AutoIDCache applies to rowid/auto_increment as well as auto_random allocators.
+			autoIDChanged = true
+			autoRandomChanged = true
 		}
+	}
+	if diff.Type == model.ActionMultiSchemaChange {
+		for _, t := range diff.SubActionTypes {
+			markChanged(t)
+		}
+	} else {
+		markChanged(diff.Type)
 	}
 	if !autoIDChanged && !autoRandomChanged {
 		return oldAllocs
@@ -975,7 +984,7 @@ func applyCreateTable(b *Builder, m meta.Reader, dbInfo *model.DBInfo, tableID i
 			return nil, errors.Trace(err)
 		}
 	}
-	allocs = autoid.RebuildAllocatorsFromTblInfo(b.Requirement, dbInfo.ID, tblInfo, allocs)
+	allocs = autoid.ReconcileAllocators(b.Requirement, dbInfo.ID, tblInfo, allocs)
 
 	tbl, err := tableFromMeta(allocs, b.factory, tblInfo)
 	if err != nil {
@@ -1143,6 +1152,7 @@ func (b *Builder) InitWithOldInfoSchema(oldSchema InfoSchema) error {
 	b.infoSchema.ruleBundleMap = maps.Clone(oldIS.ruleBundleMap)
 	b.infoSchema.policyMap = oldIS.ClonePlacementPolicies()
 	b.infoSchema.resourceGroupMap = oldIS.CloneResourceGroups()
+	b.infoSchema.affinityTableGroupMap = maps.Clone(oldIS.affinityTableGroupMap)
 	oldIS.maskingPolicyMutex.RLock()
 	b.infoSchema.maskingPolicyTableColumnMap = make(map[int64]map[int64]*model.MaskingPolicyInfo, len(oldIS.maskingPolicyTableColumnMap))
 	for tableID, colMap := range oldIS.maskingPolicyTableColumnMap {
@@ -1383,6 +1393,15 @@ func NewBuilder(r autoid.Requirement, schemaCacheSize uint64, factory func() (po
 // WithStore attaches the given store to builder.
 func (b *Builder) WithStore(s kv.Storage) *Builder {
 	b.store = s
+	return b
+}
+
+// WithAffinityTableGroups sets the affinity table groups of a full load. Call it
+// before InitWithDBInfos.
+func (b *Builder) WithAffinityTableGroups(groups []*model.AffinityTableGroupInfo) *Builder {
+	for _, group := range groups {
+		b.infoSchema.affinityTableGroupMap[group.Name.L] = group
+	}
 	return b
 }
 

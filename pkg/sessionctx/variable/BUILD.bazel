@@ -33,6 +33,7 @@ go_library(
         "//pkg/kv",
         "//pkg/meta/model",
         "//pkg/metrics",
+        "//pkg/objstore/endpoint",
         "//pkg/parser",
         "//pkg/parser/ast",
         "//pkg/parser/auth",

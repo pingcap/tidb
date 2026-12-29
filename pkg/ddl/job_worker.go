@@ -414,7 +414,7 @@ func (w *worker) registerMDLInfo(job *model.Job, ver int64) error {
 // Therefore, please make sure any modification is compatible with BR.
 func JobNeedGC(job *model.Job) bool {
 	spec, ok := lookupActionSpec(job.Type)
-	if !ok {
+	if !ok || spec.gc == nil || spec.gc.needGC == nil {
 		return false
 	}
 	if !job.IsCancelled() && job.Warning != nil && dbterror.ErrCantDropFieldOrKey.Equal(job.Warning) {
@@ -422,7 +422,7 @@ func JobNeedGC(job *model.Job) bool {
 		// delete the ranges.
 		return false
 	}
-	return spec.needGC(job)
+	return spec.gc.needGC(job)
 }
 
 // finishDDLJob deletes the finished DDL job from the DDL queue and puts it in the history queue.
@@ -1103,7 +1103,10 @@ func (w *worker) runOneJobStep(
 	// same KV transaction under the outer `stepSavepoint` in `transitOneJobStep`:
 	// unhandled errors, cancellations, and panics discard both KV writes and in-memory
 	// job mutations unless a rollback converter explicitly calls `keepRollbackTransition`.
-	if spec, ok := lookupActionSpec(job.Type); ok {
+	if job.Type != model.ActionMultiSchemaChange && job.MultiSchemaInfo != nil &&
+		job.MultiSchemaInfo.Revertible && !job.IsRollingback() {
+		ver, err = stageMultiSchemaSubJob(w, jobCtx, job)
+	} else if spec, ok := lookupActionSpec(job.Type); ok {
 		ver, err = spec.runStep(w, jobCtx, job)
 	} else {
 		// Invalid job, cancel it.

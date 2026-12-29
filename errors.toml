@@ -751,6 +751,11 @@ error = '''
 Failed to read auto-random value from storage engine
 '''
 
+["autoid:8060"]
+error = '''
+Invalid auto_increment settings: auto_increment_increment: %d, auto_increment_offset: %d, both of them must be in range [1..65535]
+'''
+
 ["ddl:0"]
 error = '''
 TiFlash mode will take effect after at least one TiFlash replica is set for the table
@@ -1699,6 +1704,26 @@ Cannot drop, change or modify column '%s': it is referenced in partial index '%s
 ["ddl:8276"]
 error = '''
 Job [%v] has been paused by TiDB because a storage node does not have enough disk space: %s
+'''
+
+["ddl:8281"]
+error = '''
+Affinity table groups are unavailable: %s
+'''
+
+["ddl:8282"]
+error = '''
+Invalid affinity table group: %s
+'''
+
+["ddl:8283"]
+error = '''
+Cannot reserve %d physical IDs for the affinity table group: the current global ID is %d, and it cannot exceed %s = %d after the reservation
+'''
+
+["ddl:8284"]
+error = '''
+Affinity table group conflicts with PD: %s
 '''
 
 ["ddl:9014"]
@@ -3144,6 +3169,16 @@ Table %s is in mode %s
 ["schema:8259"]
 error = '''
 Invalid mode set from (or by default) %s to %s for table %s
+'''
+
+["schema:8279"]
+error = '''
+Affinity table group '%-.192s' already exists
+'''
+
+["schema:8280"]
+error = '''
+Unknown affinity table group '%-.192s'
 '''
 
 ["server:1040"]

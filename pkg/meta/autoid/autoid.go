@@ -264,10 +264,14 @@ func (all Allocators) Filter(pred func(Allocator) bool) Allocators {
 	}
 }
 
+type allocatorBatch struct {
+	mu   sync.Mutex
+	base int64
+	end  int64
+}
+
 type allocator struct {
-	mu    sync.Mutex
-	base  int64
-	end   int64
+	*allocatorBatch
 	store kv.Storage
 	// dbID is database ID where it was created.
 	dbID          int64
@@ -634,13 +638,14 @@ func NewAllocator(r Requirement, dbID, tbID int64, isUnsigned bool,
 		store = r.Store()
 	}
 	alloc := &allocator{
-		store:         store,
-		dbID:          dbID,
-		tbID:          tbID,
-		isUnsigned:    isUnsigned,
-		step:          GetStep(),
-		lastAllocTime: time.Now(),
-		allocType:     allocType,
+		allocatorBatch: &allocatorBatch{},
+		store:          store,
+		dbID:           dbID,
+		tbID:           tbID,
+		isUnsigned:     isUnsigned,
+		step:           GetStep(),
+		lastAllocTime:  time.Now(),
+		allocType:      allocType,
 	}
 	for _, fn := range opts {
 		fn.ApplyOn(alloc)
@@ -667,9 +672,10 @@ func NewAllocator(r Requirement, dbID, tbID int64, isUnsigned bool,
 // NewSequenceAllocator returns a new sequence value generator on the store.
 func NewSequenceAllocator(store kv.Storage, dbID, tbID int64, info *model.SequenceInfo) Allocator {
 	return &allocator{
-		store: store,
-		dbID:  dbID,
-		tbID:  tbID,
+		allocatorBatch: &allocatorBatch{},
+		store:          store,
+		dbID:           dbID,
+		tbID:           tbID,
 		// Sequence allocator is always signed.
 		isUnsigned:    false,
 		lastAllocTime: time.Now(),
@@ -689,17 +695,13 @@ func NewAllocatorsFromTblInfo(r Requirement, dbID int64, tblInfo *model.TableInf
 	hasRowID := !tblInfo.PKIsHandle && !tblInfo.IsCommonHandle
 	hasAutoIncID := tblInfo.GetAutoIncrementColInfo() != nil
 	if hasRowID || (hasAutoIncID && !tblInfo.SepAutoInc()) {
-		alloc := NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoIncColUnsigned(), RowIDAllocType, idCacheOpt, tblVer)
-		allocs = append(allocs, alloc)
+		allocs = append(allocs, NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoIncColUnsigned(), RowIDAllocType, idCacheOpt, tblVer))
 	}
 	if hasAutoIncID && tblInfo.SepAutoInc() {
-		alloc := NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoIncColUnsigned(), AutoIncrementType, idCacheOpt, tblVer)
-		allocs = append(allocs, alloc)
+		allocs = append(allocs, NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoIncColUnsigned(), AutoIncrementType, idCacheOpt, tblVer))
 	}
-	hasAutoRandID := tblInfo.ContainsAutoRandomBits()
-	if hasAutoRandID {
-		alloc := NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoRandomBitColUnsigned(), AutoRandomType, idCacheOpt, tblVer)
-		allocs = append(allocs, alloc)
+	if tblInfo.ContainsAutoRandomBits() {
+		allocs = append(allocs, NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoRandomBitColUnsigned(), AutoRandomType, idCacheOpt, tblVer))
 	}
 	if tblInfo.IsSequence() {
 		allocs = append(allocs, NewSequenceAllocator(r.Store(), dbID, tblInfo.ID, tblInfo.Sequence))
@@ -707,9 +709,12 @@ func NewAllocatorsFromTblInfo(r Requirement, dbID int64, tblInfo *model.TableInf
 	return NewAllocators(tblInfo.SepAutoInc(), allocs...)
 }
 
-// RebuildAllocatorsFromTblInfo preserves cached batches only for allocators
-// that still match the table definition after a schema change.
-func RebuildAllocatorsFromTblInfo(r Requirement, dbID int64, tblInfo *model.TableInfo, kept Allocators) Allocators {
+// ReconcileAllocators reconciles kept cached allocators against tblInfo using
+// the same construction rules as NewAllocatorsFromTblInfo. Callers must first
+// drop any allocators invalidated by the DDL action (such as rebase,
+// AUTO_ID_CACHE, or sequence changes); reuse requires matching
+// physical types and configuration so cached batches remain valid.
+func ReconcileAllocators(r Requirement, dbID int64, tblInfo *model.TableInfo, kept Allocators) Allocators {
 	desired := NewAllocatorsFromTblInfo(r, dbID, tblInfo)
 	if len(kept.Allocs) == 0 {
 		return desired
@@ -719,14 +724,14 @@ func RebuildAllocatorsFromTblInfo(r Requirement, dbID int64, tblInfo *model.Tabl
 		if (tp == RowIDAllocType || tp == AutoIncrementType) && kept.SepAutoInc != desired.SepAutoInc {
 			continue
 		}
-		if old := kept.Get(tp); matchesAllocator(old, want) {
+		if old := kept.Get(tp); canReuseAllocator(old, want, tblInfo) {
 			desired.Allocs[i] = old
 		}
 	}
 	return desired
 }
 
-func matchesAllocator(old, want Allocator) bool {
+func canReuseAllocator(old, want Allocator, tblInfo *model.TableInfo) bool {
 	switch a := old.(type) {
 	case *allocator:
 		b, ok := want.(*allocator)
@@ -737,9 +742,25 @@ func matchesAllocator(old, want Allocator) bool {
 		// without this lock, so it must finish before we rebuild the allocators.
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		return a.allocType == b.allocType && a.dbID == b.dbID && a.tbID == b.tbID &&
-			a.tbVersion == b.tbVersion && a.isUnsigned == b.isUnsigned &&
-			a.customStep == b.customStep && (!a.customStep || a.step == b.step) &&
+		if a.allocType != b.allocType || a.dbID != b.dbID || a.tbID != b.tbID ||
+			a.tbVersion != b.tbVersion || a.customStep != b.customStep || (a.customStep && a.step != b.step) {
+			return false
+		}
+		if a.isUnsigned != b.isUnsigned && a.allocType == RowIDAllocType {
+			col := tblInfo.GetAutoIncrementColInfo()
+			if col == nil && a.isUnsigned && a.end < 0 {
+				// After removing AUTO_INCREMENT, hidden handles may still need
+				// unsigned arithmetic for a shared counter above MaxInt64.
+				return true
+			}
+			if col != nil && col.GetType() != mysql.TypeLonglong && a.base >= 0 && a.end >= 0 {
+				// Skipping a reserved batch can exhaust a narrow column. Give the
+				// new allocator its own signedness but share the locked cursor so
+				// concurrent schema versions cannot issue the same ID.
+				b.allocatorBatch = a.allocatorBatch
+			}
+		}
+		return a.isUnsigned == b.isUnsigned &&
 			(a.sequence == b.sequence || (a.sequence != nil && b.sequence != nil && *a.sequence == *b.sequence))
 	case *singlePointAlloc:
 		b, ok := want.(*singlePointAlloc)
@@ -775,8 +796,8 @@ func (alloc *allocator) Alloc(ctx context.Context, n uint64, increment, offset i
 		return 0, 0, nil
 	}
 	if alloc.allocType == AutoIncrementType || alloc.allocType == RowIDAllocType {
-		if !validIncrementAndOffset(increment, offset) {
-			return 0, 0, errInvalidIncrementAndOffset.GenWithStackByArgs(increment, offset)
+		if !ValidIncrementAndOffset(increment, offset) {
+			return 0, 0, ErrInvalidIncrementAndOffset.GenWithStackByArgs(increment, offset)
 		}
 	}
 	alloc.mu.Lock()
@@ -793,7 +814,9 @@ func (alloc *allocator) AllocSeqCache() (minv, maxv int64, round int64, err erro
 	return alloc.alloc4Sequence()
 }
 
-func validIncrementAndOffset(increment, offset int64) bool {
+// ValidIncrementAndOffset checks whether increment and offset are in the range allowed
+// for auto_increment_increment and auto_increment_offset.
+func ValidIncrementAndOffset(increment, offset int64) bool {
 	return (increment >= minIncrement && increment <= maxIncrement) && (offset >= minIncrement && offset <= maxIncrement)
 }
 
