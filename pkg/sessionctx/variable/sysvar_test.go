@@ -2774,28 +2774,25 @@ func (f *failingGlobalVarAccessor) GetGlobalSysVar(name string) (string, error) 
 }
 
 func TestGetSessionOrGlobalSystemVarReadOnlyConcurrent(t *testing.T) {
+	const (
+		globalSessionVar = vardef.TiDBOptSeekFactor
+		sessionOnlyVar   = vardef.TiDBDDLReorgPriority
+	)
 	expectedVars := NewSessionVars(nil)
 	expectedVars.GlobalVarsAccessor = NewMockGlobalAccessor()
 	expected := make(map[string]string)
 	var names []string
-	var globalSessionVar, sessionOnlyVar string
 	for _, sv := range GetSysVars() {
 		if sv.HasSessionScope() && sv.GetSession == nil {
 			names = append(names, sv.Name)
 			val, err := expectedVars.GetSessionOrGlobalSystemVar(context.Background(), sv.Name)
 			require.NoError(t, err)
 			expected[sv.Name] = val
-			if globalSessionVar == "" && sv.HasGlobalScope() {
-				globalSessionVar = sv.Name
-			}
-			if sessionOnlyVar == "" && !sv.HasGlobalScope() {
-				sessionOnlyVar = sv.Name
-			}
 		}
 	}
 	require.NotEmpty(t, names)
-	require.NotEmpty(t, globalSessionVar)
-	require.NotEmpty(t, sessionOnlyVar)
+	require.Contains(t, expected, globalSessionVar)
+	require.Contains(t, expected, sessionOnlyVar)
 
 	const branches = 8
 	for range 10 {

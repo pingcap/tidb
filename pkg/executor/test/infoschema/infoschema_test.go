@@ -1381,21 +1381,9 @@ func TestVariablesInfoJoinSessionVariablesConcurrent(t *testing.T) {
 	expectedCountInt, err := strconv.Atoi(expectedCount)
 	require.NoError(t, err)
 
-	explainRows := tk.MustQuery(
-		"EXPLAIN SELECT COUNT(*) FROM information_schema.variables_info v " +
-			"JOIN performance_schema.session_variables p ON v.VARIABLE_NAME = p.VARIABLE_NAME",
-	).Rows()
-	var plan strings.Builder
-	for _, row := range explainRows {
-		for _, col := range row {
-			fmt.Fprintf(&plan, "%v ", col)
-		}
-		plan.WriteByte('\n')
-	}
-	require.Contains(t, plan.String(), "HashJoin")
-
 	const joinSQL = "SELECT COUNT(*) FROM information_schema.variables_info v " +
 		"JOIN performance_schema.session_variables p ON v.VARIABLE_NAME = p.VARIABLE_NAME"
+	tk.MustHavePlan(joinSQL, "HashJoin")
 	for range 10 {
 		freshTK := testkit.NewTestKit(t, store)
 		freshTK.MustQuery(joinSQL).Check(testkit.Rows(expectedCount))
