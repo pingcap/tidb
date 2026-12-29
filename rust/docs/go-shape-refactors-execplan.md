@@ -24,13 +24,13 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 ### Order of work (user, 2026-12-26: "a plan to fix the structural divergence and remove duplicated implementations")
 
 This section orders the lettered items below; their details stay there.
-Measured on 2026-12-27 (`docs/parity/go-shape.tsv`, `go-copy.tsv`):
+Measured on 2026-12-29 (`docs/parity/go-shape.tsv`, `go-copy.tsv`):
 
-- Copies: 1,629 known: 274 idle ports, and 1,355 others, including the helper names
-  and messages that several crates repeat, and look-alikes not yet judged.
-- Shape: 238 known: oversized functions, functions that merge several Go functions,
-  and Go functions ported twice (the last judged: what is left are the layers of one
-  port that name the same Go function).
+- Copies: 1,495 known: 253 idle ports, and 1,242 others, including the helper names
+  and messages that several crates repeat, and look-alikes.
+- Shape: 56 known. 20 functions over twice Go's length: arms of one `match` over the
+  expression nodes, wiring, generated code in Go, or code P3 rewrites. 36 Go functions
+  that two Rust functions name, all layers of one port. No merged function.
 - Layers: a transaction has four layers (Go two); statement state is copied
   through `StmtContext`'s 240 setters and three snapshot types; cancellation has
   `CancelHandle`, the client's `Cancellation` and `TraceContext` beside Go's one
@@ -94,32 +94,11 @@ Steps:
   reconciler, the instance plan cache's eviction and metrics.
   About 40 product sites drop the stop that `tracker.consume` returns, where Go's
   `Consume` panics at once; Rust stops only at the next check.
-- [ ] P2 The merged and oversized functions, with their files (F6, G5).
-  The copies inside one crate go with the function that holds them; what is
-  left is merged at the end of the step. In this order:
-  a. (done) INSERT, REPLACE and LOAD DATA: `insert_common.rs`, `insert.rs`,
-     `replace.rs`, `batch_checker.rs`;
-  b. (done) DDL: the submitter is `Executor` with one method per Go executor method.
-     The owner's worker is `job_worker.rs`, with one `run_one_job_step` for jobs and
-     sub-jobs, and its steps are Go's functions in Go's files, over one
-     `update_schema_version`. CREATE TABLE is built by `create_table.rs`, partitions
-     are built and checked by `partition.rs`, in Go's order;
-  c. (done) plan search: attaching to tasks is `tidb-planner/src/task.rs`, enumerating
-     candidates `find_best_task/exhaust_physical_plans.rs` and the operators' files in
-     `tidb-planner-core-operator-physicalop`, the cost model `plan_cost_ver1.rs` and
-     `plan_cost_ver2.rs` over the state in `find_best_task/coster.rs`;
-  d. (done) the connection is `clientConn` in `conn.rs`, `conn_stmt.rs` and
-     `conn_stmt_retry.rs`; `show/exec.rs` is `ShowExec.fetchAll` over one function
-     per SHOW; the columns of fixed results are in `tidb-planner/src/show_schema.rs`;
-  e. (done) executor building: `ExecutorBuilder` in `tidb-executor/src/builder.rs` has
-     one method per Go `executorBuilder` method, and each reader's own code is in Go's
-     file (`point_get.rs`, `mem_reader.rs`, `index_merge_reader.rs`, ...). UPDATE and
-     DELETE are `update.rs` and `delete.rs`, the joins `merge_join.rs`,
-     `hash_join_v1.rs`, `hash_join_v2.rs` and the index joins' files;
-  f. the rest by size.
+- [ ] P2 The merged and oversized functions, with their files (F6, G5): done but for
+  the 20 long functions above, each split when its code is next changed, and the
+  copies inside one crate that are still in the ledger.
   Not here: functions P3 removes or rewrites (`execute_general`,
   `plan_and_execute_parsed_statement`).
-  Done: no merged function; no function over twice Go's length without a reason.
 - [ ] P3 Statement state (E2-E5): one `StmtCtx` per statement, session variables
   read instead of copied, one `ExecuteStmt` and one `Compile`.
   Two halves that touch different files: the statement context and the session

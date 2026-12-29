@@ -6,7 +6,7 @@ func	pkg/ddl/ingest	5
 func	pkg/ddl/jobsubmit	3
 func	pkg/ddl/notifier	1
 func	pkg/ddl/schematracker	18
-func	pkg/distsql	9
+func	pkg/distsql	8
 func	pkg/domain	27
 func	pkg/domain/crossks	4
 func	pkg/domain/infosync	12
@@ -164,7 +164,7 @@ func	pkg/util/cdcutil	2
 func	pkg/util/cgmon	2
 func	pkg/util/cgroup	19
 func	pkg/util/chunk	12
-func	pkg/util/codec	9
+func	pkg/util/codec	8
 func	pkg/util/collate	7
 func	pkg/util/collate/ucadata/generator	10
 func	pkg/util/collate/ucaimpl	1

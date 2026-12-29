@@ -686,10 +686,10 @@ near	tidb-objstore::try_lock_remote_read tidb-objstore::try_lock_remote_write	84
 near	tidb-parser::parse_admin_checksum tidb-parser::parse_admin_cleanup_table_lock	55
 near	tidb-parser::parse_auth_hash tidb-parser::parse_load_string_value	63
 near	tidb-parser::parse_cast tidb-parser::parse_json_sum_crc32	66	two productions of Go's grammar: ARRAY is optional in one and required, with its own error, in the other
-near	tidb-parser::parse_datetime_precision_func tidb-parser::parse_optional_braces_func	53
+near	tidb-parser::parse_datetime_precision_func tidb-parser::parse_optional_braces_func	48
 near	tidb-parser::parse_group_by_list tidb-parser::parse_order_list	78
 near	tidb-parser::parse_identifier tidb-parser::parse_identifier_name	45
-near	tidb-parser::parse_substring_func tidb-parser::parse_translate	94
+near	tidb-parser::parse_substring_func tidb-parser::parse_translate	92
 near	tidb-parser::parse_with_config_and_connection tidb-parser::parse_with_sql_mode_config_and_connection	62
 near	tidb-planner-core-joinorder::has_remaining_edges tidb-planner-core-joinorder::has_remaining_edges_in_subset	55
 near	tidb-planner-core-operator-logicalop::append_expr tidb-planner::append_expr	68	Go writes both: LogicalProjection.AppendExpr substitutes the child's columns, task.go's appendExpr adds a cast to a physical projection
@@ -756,7 +756,6 @@ same	tidb-ast::accept@mview.rs tidb-ast::accept@mview.rs	58
 same	tidb-ast::accept_ref@mview.rs tidb-ast::accept_ref@mview.rs	56
 same	tidb-ast::eq@lib.rs tidb-ast::eq@lib.rs	45
 same	tidb-ast::restore_into@analyze.rs tidb-ast::restore_into@incremental.rs	55
-same	tidb-ast::restore_into@check.rs tidb-ast::restore_into@check.rs	49
 same	tidb-ast::restore_roles tidb-ast::restore_users	41
 same	tidb-autoid::alloc_auto_id tidb-autoid::rebase	53
 same	tidb-autoid::checked_force_rebase_base@lib.rs tidb-autoid::checked_force_rebase_base@lib.rs	55
@@ -843,6 +842,7 @@ same	tidb-model::decode@partition.rs tidb-model::decode@partition.rs	68
 same	tidb-model::decode@partition.rs tidb-model::decode@table_info.rs	68
 same	tidb-model::deserialize@resource_group.rs tidb-model::deserialize@resource_group.rs	143
 same	tidb-model::fill_args tidb-model::fill_finished_args	63
+same	tidb-parser::parse_extended_stats_type tidb-parser::parse_runaway_watch_type	55	two unrelated keyword-to-enum maps of three arms
 same	tidb-parser::parse_show_status tidb-parser::parse_show_variables	49
 same	tidb-parser::parse_timestamp_add tidb-parser::parse_timestamp_diff	106	two productions of Go's grammar with their own nodes
 same	tidb-planner-core-operator-logicalop::column_sort_items_equal tidb-planner-core-operator-logicalop::sort_items_equal	58
@@ -1200,6 +1200,7 @@ type	tikv-client-rs::ServiceRegistryEntry tikv-client-rs::ServiceRegistryEntryWi
 type	tikv-client-rs::SnapshotRequestType tikv-client-rs::SnapshotRpcCommand	4
 type	tikv-client-rs::TrafficDetails tikv-client-rs::TrafficDetailsSnapshot	8
 words	tidb-ast::deserialize tidb-ddl-serverstate::deserialize	17
+words	tidb-ast::format_cast tidb-ast::restore_func_cast_expr	17	Go has FuncCastExpr.Format and FuncCastExpr.Restore
 words	tidb-ast::is_sensitive tidb-session::statement_secure_text	15
 words	tidb-ast::restore_dml_order_limit tidb-ast::restore_order_by	7
 words	tidb-ast::restore_into tidb-ast::sql	7
@@ -1402,7 +1403,6 @@ words	tidb-parser-types::name tidb-parser::geometry_type_name	16
 words	tidb-parser::at_procedure_identifier tidb-parser::is_plain_name_at	13
 words	tidb-parser::check_hashing_password tidb-privilege::check_hashing_password	2
 words	tidb-parser::default_restore_flags tidb-table::default_restore_flags	3
-words	tidb-parser::parse_analyze_incremental tidb-parser::parse_analyze_table	8
 words	tidb-parser::parse_case tidb-parser::parse_procedure_case	14
 words	tidb-parser::parse_charset_kw tidb-parser::parse_show_charset	8
 words	tidb-parser::parse_num_literal tidb-parser::parse_num_literal_or_marker	11

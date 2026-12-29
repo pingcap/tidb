@@ -84,7 +84,12 @@ def go_functions(tree):
     maps that Rust writes as a lookup function, so named."""
     sizes = collections.defaultdict(list)
     roots = [os.path.join(tree, part) for part in ("pkg", "br", "cmd", "lightning", "dumpling")]
-    for path in (p for root in roots for p in files(root, ".go", {"testdata", "tests"})):
+    paths = [p for root in roots for p in files(root, ".go", {"testdata", "tests"})]
+    # The hand-written parser is Go code of this repository only.
+    parser = os.path.join(os.path.dirname(ROOT), "pkg", "parser")
+    paths += [os.path.join(parser, name) for name in sorted(os.listdir(parser))
+              if name.endswith(".go") and not os.path.exists(os.path.join(tree, "pkg", "parser", name))]
+    for path in paths:
         if path.endswith("_test.go"):
             continue
         text = read(path)
