@@ -299,6 +299,42 @@ fn test_coprocessor_block_issues_56916() {
     )));
 }
 
+/// Go `BuildCopIterator`: a cooled-down read (`issue56916`) has one worker,
+/// also for its small tasks, so its requests never overlap.
+#[test]
+fn a_cooled_down_read_sends_one_request_at_a_time() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 874);
+    exec_all(&mut tk, &[
+        "create table t_cooled(id int primary key, a int, b int, index a(a))",
+        "insert into t_cooled values(1,1,1),(2,2,2),(3,3,3),(4,4,4),(5,5,5),(6,6,6),(7,7,7),(8,8,8)",
+        "split table t_cooled by (2),(3),(4),(5),(6),(7),(8)",
+        "set @@tidb_index_lookup_concurrency = 1",
+        "set @@tidb_store_batch_size = 0",
+    ]);
+    let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let rows_of_table = tidb_tablecodec::table_key::gen_table_record_prefix(table_id_of(&mut tk, "t_cooled"));
+    let (inside, seen) = (Arc::clone(&now), Arc::clone(&most));
+    let _hook = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx",
+        move |req: &mut dyn std::any::Any| {
+            let req = req.downcast_mut::<tidb_proto::CoprocessorRequest>().expect("a coprocessor request");
+            if req.ranges.first().is_some_and(|range| range.start.starts_with(&rows_of_table)) {
+                seen.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
+                inside.fetch_sub(1, Ordering::SeqCst);
+            }
+        },
+    );
+    let sql = "select sum(b) from t_cooled use index(a) where a > 0";
+    assert_eq!(q(&mut tk, sql), [["36"]]);
+    assert!(most.swap(0, Ordering::SeqCst) > 1, "the small tasks run beside each other");
+    let _issue56916 = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/issue56916", "return");
+    assert_eq!(q(&mut tk, sql), [["36"]]);
+    assert_eq!(most.load(Ordering::SeqCst), 1);
+}
+
 /// Go `handleTaskOnce`'s `onBeforeSendReqCtx` (as Go
 /// `TestIndexLookUpPushDownCopTask` hooks it): every coprocessor request
 /// reaches the hook before it is sent, carrying the session's alias.

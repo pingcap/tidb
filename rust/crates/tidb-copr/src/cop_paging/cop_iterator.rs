@@ -20,9 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
 
-use tidb_kv::rpc::{
-    go_max_procs, wait_with_call};
-
+use tidb_kv::rpc::wait_with_call;
 use tidb_kv::QueryResponseError;
 use tidb_kv::QueryResultSubset;
 use tidb_kv::ResponseRuntimeStats;
@@ -95,15 +93,13 @@ pub(crate) trait CopWorkerSource: CopTaskSource + Sized {
     fn keep_order(&self) -> bool;
     /// Go `kv.Request.RequestSource`.
     fn request_source(&self) -> &tidb_kv::RequestSource;
-    fn concurrency(&self) -> usize;
     fn into_tasks(self) -> Vec<Self>;
     fn task(&self) -> &crate::region_task::RegionTaskEnvelope;
-    fn use_row_hints(&self) -> bool;
     fn start_worker(&mut self);
 }
 
 pub(crate) type ConcurrentStart<R> =
-    fn(R, bool, Option<Arc<RateLimitAction>>) -> Box<dyn ConcurrentRead + Send>;
+    fn(R, (usize, usize), Option<Arc<RateLimitAction>>) -> Box<dyn ConcurrentRead + Send>;
 
 /// The responses of a read's workers, each with the keys it read.
 pub(crate) trait ConcurrentRead {
@@ -317,7 +313,8 @@ impl<R: tidb_kv::Response> CopIterator<R> {
         };
         let driver = match start {
             Some(start) if lite.is_none() => {
-                Driver::Concurrent(start(source, false, action_on_exceed.clone()))
+                let workers = info.map_or((1, 0), |info| (info.concurrency, info.extra_concurrency));
+                Driver::Concurrent(start(source, workers, action_on_exceed.clone()))
             }
             _ => Driver::Inline(source),
         };
@@ -459,7 +456,7 @@ impl<R: CopTaskSource> CopIterator<R> {
                     };
                     // Go `liteCopIteratorWorker.runWorkerConcurrently`.
                     trigger_lite_worker_fallback_hook();
-                    self.driver = Driver::Concurrent(start(source, true, self.action_on_exceed.clone()));
+                    self.driver = Driver::Concurrent(start(source, (1, 0), self.action_on_exceed.clone()));
                 }
             }
         } else if !matches!(&result, Err(QueryResponseError::Pending)) {
@@ -1113,9 +1110,12 @@ fn send_rate_capacity(keep_order: bool, request_source: &tidb_kv::RequestSource,
 /// as touched.
 const COP_WORKER_STACK_BYTES: usize = 1024 * 1024;
 
+/// Go `copIterator.open` past its lite worker: `normal_workers` for every
+/// task and `small_workers` for the small ones (`copIterator.concurrency` and
+/// `smallTaskConcurrency`).
 pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
     source: R,
-    lite_fallback: bool,
+    (normal_workers, small_workers): (usize, usize),
     action_on_exceed: Option<Arc<RateLimitAction>>,
 ) -> Box<dyn ConcurrentRead + Send> {
     let call = source.call();
@@ -1124,32 +1124,8 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
     let limiter_wait = source.limiter_wait_stats();
     let ordered = source.keep_order();
     let request_source = source.request_source().clone();
-    let requested_concurrency = source.concurrency();
     let mem_tracker = source.mem_tracker();
-    let use_row_hints = source.use_row_hints() && !lite_fallback;
     let tasks = source.into_tasks();
-    let small_count = if use_row_hints {
-        tasks
-            .iter()
-            .filter(|source| source.task().is_small())
-            .count()
-    } else {
-        0
-    };
-    // Go `smallTaskConcurrency(tasks, c.store.numcpu)` with `numcpu =
-    // runtime.GOMAXPROCS(0)` (`pkg/store/copr/store.go:109`).
-    let mut small_workers =
-        crate::region_task::RegionTaskEnvelope::small_concurrency(small_count, go_max_procs());
-    if ordered {
-        small_workers = small_workers.min(20);
-    }
-    // Go liteWorker.runWorkerConcurrently starts one normal worker even
-    // when region rebuilding has split its original task into many tasks.
-    let normal_workers = if lite_fallback {
-        1
-    } else {
-        requested_concurrency.min(tasks.len() - small_count).max(1)
-    };
     let workers = normal_workers + small_workers;
     let group = Arc::new(WorkerGroup {
         spaces: (0..tasks.len())
@@ -1289,7 +1265,6 @@ mod tests {
     /// Tasks of so many pages each, over no store.
     struct PagedTasks {
         pages: Vec<usize>,
-        concurrency: usize,
         progress: Arc<Progress>,
         task: crate::region_task::RegionTaskEnvelope,
         source: tidb_kv::RequestSource,
@@ -1301,13 +1276,12 @@ mod tests {
             let progress = Arc::new(Progress::default());
             let tasks = Self {
                 pages: pages.to_vec(),
-                concurrency,
                 progress: Arc::clone(&progress),
                 task: Default::default(),
                 source: Default::default(),
                 worker: false,
             };
-            (start_concurrent(tasks, false, None), progress)
+            (start_concurrent(tasks, (concurrency.min(pages.len()), 0), None), progress)
         }
     }
 
@@ -1364,15 +1338,11 @@ mod tests {
         fn request_source(&self) -> &tidb_kv::RequestSource {
             &self.source
         }
-        fn concurrency(&self) -> usize {
-            self.concurrency
-        }
         fn into_tasks(self) -> Vec<Self> {
             self.pages
                 .iter()
                 .map(|pages| Self {
                     pages: vec![*pages],
-                    concurrency: self.concurrency,
                     progress: Arc::clone(&self.progress),
                     task: self.task.clone(),
                     source: self.source.clone(),
@@ -1382,9 +1352,6 @@ mod tests {
         }
         fn task(&self) -> &crate::region_task::RegionTaskEnvelope {
             &self.task
-        }
-        fn use_row_hints(&self) -> bool {
-            false
         }
         fn start_worker(&mut self) {
             self.worker = true;
