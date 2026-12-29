@@ -119,6 +119,28 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			require.Equal(t, tc.want == tipb.FTSQueryType_FTSQueryTypeWithScore, hasScore, tc.sql)
 		}
 	})
+	t.Run("score one conjunct of a full-text AND", func(t *testing.T) {
+		tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+		const a = "fts_match_word('hello', title)"
+		const b = "fts_match_word('world', title)"
+		const from = " from t1 where " + a + " and " + b
+		const scoreA = "(hello IN test.t1.title AND filter(world IN test.t1.title))->_FTS_SCORE"
+		const scoreB = "(filter(hello IN test.t1.title) AND world IN test.t1.title)->_FTS_SCORE"
+		for _, tc := range []struct {
+			sql  string
+			want string
+		}{
+			{"select " + a + from, scoreA},
+			{"select " + a + ", " + a + from, scoreA},
+			{"select id" + from + " order by " + b + " desc limit 1", "top1 " + scoreB},
+			{"select " + a + from + " order by " + a + " desc limit 1", "top1 " + scoreA},
+		} {
+			tk.MustQuery("explain format='brief' " + tc.sql).CheckContain("ftsIndex:" + tc.want)
+		}
+		const mismatch = "in SELECT must match the one in WHERE"
+		tk.MustContainErrMsg("explain select "+a+", "+b+from, mismatch)
+		tk.MustContainErrMsg("explain select "+a+from+" order by "+b+" desc limit 1", mismatch)
+	})
 	tk.MustExec(`create table t_multi(
 		id int primary key, a text, b text collate utf8mb4_bin, c text, d text collate utf8mb4_0900_bin,
 		fulltext key ft_multi(
@@ -129,6 +151,10 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		)
 	)`)
 	testkit.SetTiFlashReplica(t, dom, "test", "t_multi")
+	tk.MustQuery(`explain format='brief' select id from t_multi
+		where (fts_match_word('apple', a) or fts_match_word('boy', b with parser ngram))
+		and (fts_match_word('banana', a) or fts_match_word('girl', b with parser ngram))`).
+		CheckContain("ftsIndex:((apple IN test.t_multi.a OR boy IN test.t_multi.b) AND (banana IN test.t_multi.a OR girl IN test.t_multi.b))")
 	// An explicit COLLATE can override the column's bytewise equality.
 	for _, predicate := range []string{
 		"d = 'ABC' collate utf8mb4_general_ci",
@@ -212,8 +238,9 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 	}{
 		{"select * from t1 where fts_match_word('hello', title) or id=1", "does not cover column"},
 		{"select * from t1 where not fts_match_word('hello', title)", "scored pure-negative FTS match expression is not supported"},
+		{"select * from t1 where not fts_match_word('hello', title) and not fts_match_word('world', title)", "scored pure-negative FTS match expression is not supported"},
 		{"select * from t1 where fts_match_word('hello', title)=1", "matching current TiFlash full-text index path"},
-		{"select * from t1 where fts_match_word('hello', title) and fts_match_word('world', title)", "must be used alone"},
+		{"select * from t1 where fts_match_word('hello', title) and fts_match_word('world', body)", "does not cover column"},
 		{"select count(*) from t1 group by fts_match_word('hello', title)", "GROUP BY"},
 		{"select sum(fts_match_word('hello', title)) from t1", "aggregate function arguments"},
 		{"select sum(fts_match_word('hello', title)) over () from t1", "requires a matching 'FTS_MATCH_WORD()' in WHERE"},

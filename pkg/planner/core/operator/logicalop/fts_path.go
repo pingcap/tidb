@@ -55,7 +55,7 @@ func NewFTSScoreFieldType() *types.FieldType {
 	return ftsScoreFieldType.Clone()
 }
 
-// resolveFTSWherePredicate binds the one legal FTS predicate owned by this
+// resolveFTSWherePredicate binds all FTS predicates owned by this
 // DataSource, preserving the logical conditions independently of which ones
 // the selected index executes. Unsupported bindings are rejected by the final rule.
 func (ds *DataSource) resolveFTSWherePredicate() error {
@@ -85,17 +85,7 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 		return nil
 	}
 	ftsCondIndexes := collectFTSConditionIndexes(ds.PushedDownConds)
-	// TODO: we only support single search function in this phase,
-	// we will extend this in the next dev round.
-	if ftsCondIndexes.Len() != 1 {
-		return nil
-	}
-	matchedCondIndex, ok := ftsCondIndexes.Next(0)
-	if !ok {
-		return nil
-	}
-	searchExpr := unwrapFTSPredicate(ds.PushedDownConds[matchedCondIndex])
-	if searchExpr == nil {
+	if ftsCondIndexes.IsEmpty() {
 		return nil
 	}
 	if !ftsConditionsOwned(ds, ftsCondIndexes) {
@@ -127,9 +117,6 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 	if selected == nil || !selected.matchedCondIndexes.Equals(ftsCondIndexes) {
 		return nil
 	}
-	if _, ok := selected.requiredRebuilt[matchedCondIndex]; !ok {
-		return plannererrors.ErrWrongUsage.FastGen("failed to rebuild the full-text query expression")
-	}
 	removableCondIndexes := selected.removableCondIndexes
 	rebuiltConds := selected.rebuiltConds
 	if len(rebuiltConds) == 0 {
@@ -138,7 +125,7 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 	if removableCondIndexes.Len() > ftsCondIndexes.Len() {
 		if !ftsConditionsOwned(ds, removableCondIndexes) {
 			// Keep all rebuilt conditions as safe FTS prefilters, but fall back to
-			// marking only the explicit lossless FTS predicate as exact. Exact rewrites
+			// marking only the explicit lossless FTS predicates as exact. Exact rewrites
 			// are still necessary conditions when their originals remain residual.
 			removableCondIndexes = ftsCondIndexes
 		}
@@ -388,7 +375,6 @@ type ftsIndexCandidate struct {
 	index                *model.IndexInfo
 	path                 *util.AccessPath
 	matchedCondIndexes   intset.FastIntSet
-	requiredRebuilt      map[int]expression.Expression
 	removableCondIndexes intset.FastIntSet
 	coveredCondIndexes   intset.FastIntSet
 	rebuiltConds         []expression.Expression
@@ -463,7 +449,6 @@ func selectFTSIndex(
 			index:                index,
 			path:                 path,
 			matchedCondIndexes:   matchedCondIndexes,
-			requiredRebuilt:      rebuiltExprs,
 			removableCondIndexes: removableCondIndexes,
 			coveredCondIndexes:   coveredCondIndexes,
 			rebuiltConds:         rebuiltConds,
