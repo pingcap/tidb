@@ -407,6 +407,9 @@ func ExecRCRestrictedSQL(sysSessionPool util.SessionPool, sql string, params []a
 
 // AddRunawayWatch is used to add runaway watch item manually.
 func (rm *Manager) AddRunawayWatch(record *QuarantineRecord) (uint64, error) {
+	if len(record.WatchText) > maxRunawayTextBytes {
+		return 0, errors.Errorf("watch text exceeds the %d-byte limit", maxRunawayTextBytes)
+	}
 	se, err := rm.sysSessionPool.Get()
 	defer func() {
 		rm.sysSessionPool.Put(se)

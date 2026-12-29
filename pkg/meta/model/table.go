@@ -287,6 +287,7 @@ func (t *TableInfo) Clone() *TableInfo {
 	nt := *t
 	nt.Columns = make([]*ColumnInfo, len(t.Columns))
 	nt.Indices = make([]*IndexInfo, len(t.Indices))
+	nt.Constraints = nil
 	nt.ForeignKeys = nil
 
 	for i := range t.Columns {
@@ -295,6 +296,13 @@ func (t *TableInfo) Clone() *TableInfo {
 
 	for i := range t.Indices {
 		nt.Indices[i] = t.Indices[i].Clone()
+	}
+
+	if len(t.Constraints) > 0 {
+		nt.Constraints = make([]*ConstraintInfo, len(t.Constraints))
+		for i := range t.Constraints {
+			nt.Constraints[i] = t.Constraints[i].Clone()
+		}
 	}
 
 	if len(t.ForeignKeys) > 0 {
@@ -516,7 +524,7 @@ func (t *TableInfo) ClearPlacement() {
 // GetPrimaryKey extract the primary key in a table and return `IndexInfo`
 // The returned primary key could be explicit or implicit.
 // If there is no explicit primary key in table,
-// the first UNIQUE INDEX on NOT NULL columns will be the implicit primary key.
+// the first non-partial UNIQUE INDEX on NOT NULL columns will be the implicit primary key.
 // For more information about implicit primary key, see
 // https://dev.mysql.com/doc/refman/8.0/en/invisible-indexes.html
 func (t *TableInfo) GetPrimaryKey() *IndexInfo {
@@ -531,8 +539,8 @@ func (t *TableInfo) GetPrimaryKey() *IndexInfo {
 		if len(key.Columns) == 0 {
 			continue
 		}
-		// find the first unique key with NOT NULL columns
-		if implicitPK == nil && key.Unique {
+		// find the first non-partial unique key with NOT NULL columns
+		if implicitPK == nil && key.Unique && !key.HasCondition() {
 			// ensure all columns in unique key have NOT NULL flag
 			allColNotNull := true
 			skip := false
@@ -1329,11 +1337,6 @@ func (pi *PartitionInfo) SetOriginalPartitionIDs() {
 // session should not see (may be duplicate errors on insert/update though)
 // For example during truncate or drop partition.
 func (pi *PartitionInfo) IDsInDDLToIgnore() []int64 {
-	// TODO:
-	// Drop partition:
-	// TODO: Make similar changes as in Truncate Partition:
-	// Add a state blocking read and write in the partitions to be dropped,
-	// to avoid situations like https://github.com/pingcap/tidb/issues/55888
 	// Add partition:
 	// TODO: Add tests!
 	// Exchange Partition:
@@ -1371,10 +1374,21 @@ func (pi *PartitionInfo) IDsInDDLToIgnore() []int64 {
 			}
 			return ids
 		}
+	case ActionReorganizePartition, ActionRemovePartitioning, ActionAlterTablePartitioning:
+		// Reorganize-family DDLs populate DroppingDefinitions before backfill;
+		// Definitions still includes them during StateDeleteOnly/WriteOnly/WriteReorganization.
+		// Only ignore them once backfill swaps Definitions (StateDeleteReorganization/StatePublic).
+		if (pi.DDLState == StateDeleteReorganization || pi.DDLState == StatePublic) && len(pi.DroppingDefinitions) > 0 {
+			ids := make([]int64, 0, len(pi.DroppingDefinitions))
+			for _, def := range pi.DroppingDefinitions {
+				ids = append(ids, def.ID)
+			}
+			return ids
+		}
 	case ActionAddTablePartition:
 		// TODO: Add tests for ADD PARTITION multi-domain with Global Index!
 		if len(pi.AddingDefinitions) > 0 {
-			ids := make([]int64, 0, len(pi.DroppingDefinitions))
+			ids := make([]int64, 0, len(pi.AddingDefinitions))
 			for _, def := range pi.AddingDefinitions {
 				ids = append(ids, def.ID)
 			}
@@ -1456,6 +1470,9 @@ type ConstraintInfo struct {
 
 // Clone clones ConstraintInfo.
 func (ci *ConstraintInfo) Clone() *ConstraintInfo {
+	if ci == nil {
+		return nil
+	}
 	nci := *ci
 
 	nci.ConstraintCols = slices.Clone(ci.ConstraintCols)

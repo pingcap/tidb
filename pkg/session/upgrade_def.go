@@ -43,6 +43,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	utilparser "github.com/pingcap/tidb/pkg/util/parser"
+	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"go.uber.org/zap"
@@ -544,6 +545,24 @@ const (
 	// version319 adds ndv_rate to mysql.analyze_options and keeps sampled NDV
 	// off on upgraded clusters.
 	version319 = 319
+
+	// version320 adds restore name routing identity to mysql.tidb_restore_registry.
+	version320 = 320
+
+	// version321 creates the materialized view input-log baseline table.
+	version321 = 321
+
+	// version322 creates storage-class transition history for legacy NextGen keyspaces.
+	version322 = 322
+
+	// version323 sets tidb_enable_dist_task_auto_analyze to OFF for upgraded clusters.
+	version323 = 323
+
+	// version324 preserves access to custom storage endpoints on classic clusters without SEM.
+	version324 = 324
+
+	// version325 creates mysql.tidb_mvservice_schedule_sync_state.
+	version325 = 325
 )
 
 // versionedUpgradeFunction is a struct that holds the upgrade function related
@@ -557,7 +576,7 @@ type versionedUpgradeFunction struct {
 
 // currentBootstrapVersion is defined as a variable, so we can modify its value for testing.
 // please make sure this is the largest version
-var currentBootstrapVersion int64 = version319
+var currentBootstrapVersion int64 = version325
 
 var (
 	// this list must be ordered by version in ascending order, and the function
@@ -751,6 +770,12 @@ var (
 		{version: version317, fn: upgradeToVer317},
 		{version: version318, fn: upgradeToVer318},
 		{version: version319, fn: upgradeToVer319},
+		{version: version320, fn: upgradeToVer320},
+		{version: version321, fn: upgradeToVer321},
+		{version: version322, fn: upgradeToVer322},
+		{version: version323, fn: upgradeToVer323},
+		{version: version324, fn: upgradeToVer324},
+		{version: version325, fn: upgradeToVer325},
 	}
 )
 
@@ -2376,4 +2401,50 @@ func upgradeToVer319(s sessionapi.Session, _ int64) {
 	// Keep sampled NDV off on upgraded clusters: old TiDB cannot read sampled
 	// sketches, so it is turned on only after every node is upgraded.
 	initGlobalVariableIfNotExists(s, vardef.TiDBAnalyzeSampledNDVThreshold, 0)
+}
+
+func upgradeToVer320(s sessionapi.Session, _ int64) {
+	doReentrantDDL(s, "ALTER TABLE mysql.tidb_restore_registry ADD COLUMN source_filter_strings MEDIUMTEXT NOT NULL DEFAULT '' AFTER filter_hash", infoschema.ErrColumnExists)
+	doReentrantDDL(s, "ALTER TABLE mysql.tidb_restore_registry ADD COLUMN route_strings MEDIUMTEXT NOT NULL DEFAULT '' AFTER source_filter_strings", infoschema.ErrColumnExists)
+	doReentrantDDL(s, "ALTER TABLE mysql.tidb_restore_registry ADD COLUMN route_hash VARCHAR(64) NOT NULL DEFAULT '' AFTER route_strings", infoschema.ErrColumnExists)
+	doReentrantDDL(s, `ALTER TABLE mysql.tidb_restore_registry
+		ADD UNIQUE INDEX unique_registration_params_v2 (
+			filter_hash, route_hash, start_ts, restored_ts, upstream_cluster_id, with_sys_table, cmd(256))`, dbterror.ErrDupKeyName)
+	doReentrantDDL(s, "ALTER TABLE mysql.tidb_restore_registry DROP INDEX unique_registration_params", dbterror.ErrCantDropFieldOrKey)
+}
+
+func upgradeToVer321(s sessionapi.Session, _ int64) {
+	doReentrantDDL(s, metadef.CreateTiDBMViewFastRefreshSourceInfoTable)
+}
+
+func upgradeToVer322(s sessionapi.Session, _ int64) {
+	if kerneltype.IsClassic() {
+		return
+	}
+	store := s.GetStore()
+	ver, err := store.CurrentVersion(kv.GlobalTxnScope)
+	terror.MustNil(err)
+	isLegacyNextGen, err := meta.NewReader(store.GetSnapshot(ver)).IsLegacyNextGen()
+	terror.MustNil(err)
+	if isLegacyNextGen {
+		// Legacy keyspaces skip the reserved-ID NextGen schema bootstrap.
+		doReentrantDDL(s, metadef.CreateTiDBStorageClassTransitionHistoryTable)
+	}
+}
+
+func upgradeToVer323(s sessionapi.Session, _ int64) {
+	// Keep auto-analyze on the stats owner in upgraded clusters: a node of an
+	// old version cannot run the tasks, so only new clusters get the ON default.
+	initGlobalVariableIfNotExists(s, vardef.TiDBEnableDistTaskAutoAnalyze, vardef.Off)
+}
+
+func upgradeToVer324(s sessionapi.Session, _ int64) {
+	if kerneltype.IsClassic() && !sem.IsEnabled() {
+		// Existing IMPORT INTO and LOAD DATA jobs may use private storage endpoints.
+		initGlobalVariableIfNotExists(s, vardef.TiDBCloudStorageAllowedEndpoints, "*")
+	}
+}
+
+func upgradeToVer325(s sessionapi.Session, _ int64) {
+	doReentrantDDL(s, metadef.CreateTiDBMVServiceScheduleSyncStateTable)
 }

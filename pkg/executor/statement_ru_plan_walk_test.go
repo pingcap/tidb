@@ -17,6 +17,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"sync/atomic"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -45,6 +47,14 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/util"
 )
+
+func statementRUTestConditions(count int) expression.CNFExprs {
+	conditions := make(expression.CNFExprs, count)
+	for i := range conditions {
+		conditions[i] = expression.NewOne()
+	}
+	return conditions
+}
 
 func newStatementRUOwnerForTest() (*ExecStmt, *statementRUOwner) {
 	ctx := mock.NewContext()
@@ -182,11 +192,39 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 				coll.GetBasicRuntimeStats(operator.Origin.ID(), true).Record(0, rows)
 			}
 			calculator := &statementRUCalculator{}
-			result := calculateStatementRUPlanChildFirst(tree, 0, coll, calculator, 10, ruv2.StmtUnits{}, nil)
+			result := calculateStatementRUPlanChildFirst(tree, 0, coll, calculator, 10, true, ruv2.StmtUnits{}, nil)
 			require.Equal(t, statementRUOperatorComplete, result.state)
 			require.EqualValues(t, rows, result.outputRows)
 			require.Equal(t, ruv2.StmtUnits{CPUWork: float64(rows), OperatorNum: 3}, calculator.units)
 		}
+	})
+	t.Run("projection hash work after fractional sort", func(t *testing.T) {
+		useStatementRUFormula(t, "cpu_work + 4 * expr_hash + operator_num", "0", "0")
+		ctx := mock.NewContext()
+		stats := &property.StatsInfo{}
+		mem := physicalop.PhysicalMemTable{}.Init(ctx, stats, 0)
+		sort := physicalop.PhysicalSort{}.Init(ctx, stats, 0)
+		sort.SetChildren(mem)
+		tp := types.NewFieldType(mysql.TypeVarString)
+		hash, err := expression.NewFunction(ctx.GetExprCtx(), ast.MD5, tp, &expression.Column{RetType: tp})
+		require.NoError(t, err)
+		projection := physicalop.PhysicalProjection{Exprs: []expression.Expression{hash}}.Init(ctx, stats, 0)
+		projection.SetChildren(sort)
+		tree := plannercore.FlattenPhysicalPlan(projection, false).Main
+		coll := execdetails.NewRuntimeStatsColl(nil)
+		for _, op := range tree {
+			coll.GetBasicRuntimeStats(op.Origin.ID(), true).Record(0, 5)
+		}
+		calculator := newStatementRUCalculator(statementRUCalculationSetup{fullReport: true})
+		operators := make([]plannercore.ExplainRUOperatorResult, len(tree))
+		result := calculateStatementRUPlanChildFirst(tree, 0, coll, &calculator, len(tree), true, ruv2.StmtUnits{}, operators)
+		require.Equal(t, statementRUOperatorComplete, result.state)
+		finalized, ok := calculator.finalize()
+		require.True(t, ok)
+		require.Equal(t, 5.0, finalized.units.ExprHash)
+		require.Equal(t, 5.0, finalized.report.matrix()[statementRUTiDB][statementRUProjection].ExprHash)
+		require.InDelta(t, 26, operators[0].SelfRU, 1e-9)
+		require.InDelta(t, finalized.result.TotalRU, operators[0].CumRU, 1e-9)
 	})
 	t.Run("DML requires typed processed work", func(t *testing.T) {
 		ctx := mock.NewContext()
@@ -209,14 +247,14 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 					coll.RegisterStats(plan.ID(), tc.stats)
 				}
 				calculator := &statementRUCalculator{}
-				result := calculateStatementRUPlanChildFirst(tree, 0, coll, calculator, 10, ruv2.StmtUnits{}, nil)
+				result := calculateStatementRUPlanChildFirst(tree, 0, coll, calculator, 10, true, ruv2.StmtUnits{}, nil)
 				require.Equal(t, tc.want, result.state)
 				if tc.want == statementRUOperatorComplete {
 					require.Equal(t, tc.stats.CPUWork, calculator.units.CPUWork)
 				}
 			})
 		}
-		result := calculateStatementRUPlanChildFirst(tree, 0, nil, &statementRUCalculator{}, 10, ruv2.StmtUnits{}, nil)
+		result := calculateStatementRUPlanChildFirst(tree, 0, nil, &statementRUCalculator{}, 10, true, ruv2.StmtUnits{}, nil)
 		require.Equal(t, statementRUOperatorUnsupported, result.state)
 	})
 	setPlan := func(fixture statementRUSimpleSelectFixture, plan base.PhysicalPlan) {
@@ -366,17 +404,6 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		fixture.stmt.finishStatementRUForTest(nil)
 		require.Equal(t, int64(1), calibrationCount.Load())
 		require.Equal(t, statementRUCalibrationIncomplete, snapshot.State)
-		flat, _ := fixture.stmt.Ctx.GetSessionVars().StmtCtx.GetFlatPlan().(*plannercore.FlatPhysicalPlan)
-		if flat == nil {
-			flat = plannercore.FlattenPhysicalPlan(fixture.stmt.Plan, false)
-		}
-		wantUnits.OperatorNum = float64(len(flat.Main))
-		for _, tree := range flat.CTEs {
-			wantUnits.OperatorNum += float64(len(tree))
-		}
-		for _, tree := range flat.ScalarSubQueries {
-			wantUnits.OperatorNum += float64(len(tree))
-		}
 		require.Equal(t, wantUnits, snapshot.Units)
 		wantResult, valid := ruv2.Calculate(wantUnits, ruv2.DefaultWeights())
 		require.True(t, valid)
@@ -442,6 +469,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		))
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          1,
 			ScanBytes:            74,
 			NetBytes:             46,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -460,6 +488,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		))
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          1,
 			ScanBytes:            185,
 			NetBytes:             52,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -471,6 +500,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		registerPointStats(fixture, plan, util.PointResponseStats{})
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          1,
 			NetBytes:             29,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
 		})
@@ -484,6 +514,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		))
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          1,
 			NetBytes:             29,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
 		})
@@ -492,6 +523,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 	t.Run("missing point response provider contributes zero", func(t *testing.T) {
 		fixture, _ := pointLookupFixture(t, false)
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          1,
 			NetBytes:             29,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
 		})
@@ -520,6 +552,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			)},
 		)
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          1,
 			NetBytes:             29,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
 		})
@@ -637,8 +670,9 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		)
 
 		requirePublication(t, statementRUSimpleSelectFixture{stmt: stmt, owner: stmt.statementRUOwner}, ruv2.StmtUnits{
-			ScanBytes: 1009,
-			NetBytes:  29,
+			OperatorNum: 1,
+			ScanBytes:   1009,
+			NetBytes:    29,
 		})
 	})
 
@@ -785,25 +819,27 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		recordRootRows(fixture, left, 3)
 		recordRootRows(fixture, right, 2)
 		recordRootRows(fixture, join, 4)
+		fixture.stmt.Ctx.GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(join.ID(), &execdetails.JoinedRowsRuntimeStats{Rows: 4})
 	}
 
 	for _, tc := range []struct {
 		kind            string
 		expressionCount int64
+		otherCount      int64
 	}{
-		{kind: "hash", expressionCount: 12},
-		{kind: "merge", expressionCount: 10},
-		{kind: "index", expressionCount: 15},
-		{kind: "index_hash", expressionCount: 15},
-		{kind: "index_merge", expressionCount: 21},
+		{kind: "hash", expressionCount: 12, otherCount: 4},
+		{kind: "merge", expressionCount: 10, otherCount: 4},
+		{kind: "index", expressionCount: 15, otherCount: 4},
+		{kind: "index_hash", expressionCount: 15, otherCount: 4},
+		{kind: "index_merge", expressionCount: 21, otherCount: 5},
 	} {
 		t.Run("Join formula counts every expression family "+tc.kind, func(t *testing.T) {
 			fixture := newStatementRUSimpleSelectFixture(t)
 			join, left, right := newJoin(fixture, tc.kind)
 			setCommonConditions := func(baseJoin *physicalop.BasePhysicalJoin) {
-				baseJoin.LeftConditions = make(expression.CNFExprs, 2)
-				baseJoin.RightConditions = make(expression.CNFExprs, 3)
-				baseJoin.OtherConditions = make(expression.CNFExprs, 4)
+				baseJoin.LeftConditions = statementRUTestConditions(2)
+				baseJoin.RightConditions = statementRUTestConditions(3)
+				baseJoin.OtherConditions = statementRUTestConditions(4)
 			}
 			switch typed := join.(type) {
 			case *physicalop.PhysicalHashJoin:
@@ -823,9 +859,9 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 				setCommonConditions(&typed.BasePhysicalJoin)
 				typed.NeedOuterSort = true
 				typed.OuterCompareFuncs = make([]expression.CompareFunc, 2)
-				typed.LeftConditions = make(expression.CNFExprs, 3)
-				typed.RightConditions = make(expression.CNFExprs, 4)
-				typed.OtherConditions = make(expression.CNFExprs, 5)
+				typed.LeftConditions = statementRUTestConditions(3)
+				typed.RightConditions = statementRUTestConditions(4)
+				typed.OtherConditions = statementRUTestConditions(5)
 				typed.CompareFilters = &physicalop.ColWithCmpFuncManager{OpType: make([]string, 6)}
 			}
 			recordJoinRows(fixture, join, left, right)
@@ -834,7 +870,8 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			}
 			setPlan(fixture, join)
 			want := ruv2.StmtUnits{
-				CPUWork:              5 * float64(tc.expressionCount),
+				OperatorNum:          3,
+				CPUWork:              5*float64(tc.expressionCount-tc.otherCount) + 4*float64(tc.otherCount),
 				NetBytes:             20,
 				FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
 				JoinOutputRows:       4,
@@ -844,6 +881,93 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			}
 			requirePublication(t, fixture, want)
 		})
+	}
+
+	for _, kind := range []string{"index", "index_hash", "index_merge"} {
+		t.Run(kind+" range expression without candidates", func(t *testing.T) {
+			fixture := newStatementRUSimpleSelectFixture(t)
+			join, outer, inner := newJoin(fixture, kind)
+			col := &expression.Column{RetType: types.NewFieldType(mysql.TypeVarString)}
+			hash, err := expression.NewFunctionBase(fixture.stmt.Ctx.GetExprCtx(), ast.MD5, col.RetType, col)
+			require.NoError(t, err)
+			filters := &physicalop.ColWithCmpFuncManager{TargetCol: col, AffectedColSchema: expression.NewSchema()}
+			filters.AppendNewExpr(ast.GT, hash, []*expression.Column{col})
+			switch j := join.(type) {
+			case *physicalop.PhysicalIndexJoin:
+				j.CompareFilters = filters
+			case *physicalop.PhysicalIndexHashJoin:
+				j.CompareFilters = filters
+				// Deduplicating three outer rows into one lookup must not lower the outer-row estimate.
+				fixture.stmt.Ctx.GetSessionVars().StmtCtx.RuntimeStatsColl.RecordIndexJoinRangeRows(j.ID(), 1)
+			case *physicalop.PhysicalIndexMergeJoin:
+				j.CompareFilters = filters
+				// Exercise the flat plan with the probe side first.
+				j.InnerChildIdx = 0
+				j.SetChildren(inner, outer)
+			}
+			recordRootRows(fixture, outer, 3)
+			recordRootRows(fixture, inner, 0)
+			recordRootRows(fixture, join, 0)
+			setPlan(fixture, join)
+			requirePublication(t, fixture, ruv2.StmtUnits{
+				OperatorNum: 3, NetBytes: 20, CPUWork: 9, ExprUnits: ruv2.ExprUnits{ExprHash: 3},
+				FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
+			})
+		})
+		t.Run(kind+" requires observed empty outer to skip probe", func(t *testing.T) {
+			fixture := newStatementRUSimpleSelectFixture(t)
+			join, outer, _ := newJoin(fixture, kind)
+			flat := plannercore.FlattenPhysicalPlan(join, false)
+			stats := fixture.stmt.Ctx.GetSessionVars().StmtCtx.RuntimeStatsColl
+			count := func() float64 {
+				finalized, ok := calculateStatementRU(flat, stats, nil, statementRUWriteSnapshot{}, fixture.owner.calculationSetup, true)
+				require.True(t, ok)
+				return finalized.units.OperatorNum
+			}
+			require.Equal(t, float64(3), count())
+			recordRootRows(fixture, outer, 0)
+			require.Equal(t, float64(2), count())
+		})
+	}
+
+	for _, kind := range []string{"hash", "merge", "index", "index_hash", "index_merge"} {
+		for _, candidateRows := range []int64{0, 1, 12, -1} {
+			for _, otherCount := range []int{0, 1, 3} {
+				t.Run(fmt.Sprintf("Join residual work %s pairs %d expressions %d", kind, candidateRows, otherCount), func(t *testing.T) {
+					fixture := newStatementRUSimpleSelectFixture(t)
+					join, left, right := newJoin(fixture, kind)
+					conditions := statementRUTestConditions(otherCount)
+					switch typed := join.(type) {
+					case *physicalop.PhysicalHashJoin:
+						typed.OtherConditions = conditions
+					case *physicalop.PhysicalMergeJoin:
+						typed.OtherConditions = conditions
+					case *physicalop.PhysicalIndexJoin:
+						typed.OtherConditions = conditions
+					case *physicalop.PhysicalIndexHashJoin:
+						typed.OtherConditions = conditions
+					case *physicalop.PhysicalIndexMergeJoin:
+						typed.OtherConditions = conditions
+					}
+					recordRootRows(fixture, left, 3)
+					recordRootRows(fixture, right, 4)
+					// All candidates fail the residual filter; output cannot price the work.
+					recordRootRows(fixture, join, 0)
+					fixture.stmt.Ctx.GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(join.ID(), &execdetails.JoinedRowsRuntimeStats{Rows: candidateRows})
+					setPlan(fixture, join)
+					if candidateRows < 0 {
+						requireNoPublication(t, fixture)
+						return
+					}
+					requirePublication(t, fixture, ruv2.StmtUnits{
+						OperatorNum: 3,
+						CPUWork:     7 + float64(candidateRows)*float64(otherCount), NetBytes: 20,
+						FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
+						JoinOutputRows:       float64(candidateRows),
+					})
+				})
+			}
+		}
 	}
 
 	t.Run("Join accepts build-side-first display order", func(t *testing.T) {
@@ -860,6 +984,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		fixture.stmt.Ctx.GetSessionVars().StmtCtx.SetFlatPlan(flat)
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          3,
 			CPUWork:              5,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -875,6 +1000,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		recordHashState(fixture, join, 2)
 		setPlan(fixture, join)
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          3,
 			CPUWork:              5,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -897,8 +1023,10 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		join, left, _ := newJoin(fixture, "merge")
 		recordRootRows(fixture, left, 3)
 		recordRootRows(fixture, join, 4)
+		fixture.stmt.Ctx.GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(join.ID(), &execdetails.JoinedRowsRuntimeStats{Rows: 4})
 		setPlan(fixture, join)
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          3,
 			CPUWork:              3,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -937,7 +1065,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		planCtx := fixture.stmt.Ctx.(*mock.Context)
 		baseAgg := &physicalop.BasePhysicalAgg{
 			GroupByItems: []expression.Expression{expression.NewOne(), expression.NewOne()},
-			AggFuncs:     make([]*aggregation.AggFuncDesc, 3),
+			AggFuncs:     []*aggregation.AggFuncDesc{{}, {}, {}},
 		}
 		var agg base.PhysicalPlan
 		if hash {
@@ -963,6 +1091,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		recordScan(fixture, agg, 7, 7, 70)
 		setPlan(fixture, join)
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          4,
 			CPUWork:              32,
 			ScanBytes:            70,
 			NetBytes:             20,
@@ -976,6 +1105,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		agg := newAggregation(fixture, true, reader)
 		setPlan(fixture, agg)
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          2,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
 		})
@@ -997,6 +1127,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			}
 			setPlan(fixture, agg)
 			want := ruv2.StmtUnits{
+				OperatorNum:          2,
 				CPUWork:              15,
 				NetBytes:             20,
 				FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1017,6 +1148,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		recordHashState(fixture, agg, 0)
 		setPlan(fixture, agg)
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          2,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
 		})
@@ -1028,6 +1160,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		recordHashState(missing, missingAgg, 0)
 		setPlan(missing, missingAgg)
 		requirePublication(t, missing, ruv2.StmtUnits{
+			OperatorNum:          2,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
 		})
@@ -1051,9 +1184,10 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			statementRUWriteSnapshot{}, fixture.owner.calculationSetup, true)
 		require.True(t, ok)
 		require.Equal(t, ruv2.StmtUnits{CPUWork: 15, HashStateRows: 2, OperatorNum: 1},
-			finalized.report.units[statementRUTiKV][statementRUHashAgg])
+			finalized.report.matrix()[statementRUTiKV][statementRUHashAgg])
 		require.Equal(t, float64(49), finalized.engineRU.TiKV)
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          2,
 			CPUWork:              15,
 			HashStateRows:        2,
 			ScanBytes:            10,
@@ -1073,6 +1207,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		recordScan(fixture, agg, 1, 1, 10)
 		setPlan(fixture, reader)
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          2,
 			ScanBytes:            10,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1095,6 +1230,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			recordScan(fixture, agg, 1, 1, 10)
 			setPlan(fixture, reader)
 			want := ruv2.StmtUnits{
+				OperatorNum:          2,
 				CPUWork:              15,
 				ScanBytes:            10,
 				NetBytes:             20,
@@ -1117,6 +1253,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			ProcessedKeysSize: 10000,
 		})
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          1,
 			ScanBytes:            10,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1139,6 +1276,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		setPlan(fixture, reader)
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          2,
 			CPUWork:              14,
 			ScanBytes:            10,
 			NetBytes:             20,
@@ -1158,6 +1296,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		setPlan(fixture, selection)
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          2,
 			CPUWork:              12,
 			ScanBytes:            10,
 			NetBytes:             20,
@@ -1175,6 +1314,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		setPlan(fixture, sort)
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          2,
 			CPUWork:              24,
 			ScanBytes:            10,
 			NetBytes:             20,
@@ -1209,6 +1349,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		setPlan(fixture, topN)
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          2,
 			CPUWork:              100 * math.Log2(10),
 			ScanBytes:            10,
 			NetBytes:             20,
@@ -1227,6 +1368,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		setPlan(fixture, topN)
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          2,
 			ScanBytes:            10,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1256,6 +1398,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		setPlan(fixture, limit)
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          2,
 			CPUWork:              13,
 			ScanBytes:            10,
 			NetBytes:             20,
@@ -1274,6 +1417,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			setPlan(fixture, unionScan)
 
 			requirePublication(t, fixture, ruv2.StmtUnits{
+				OperatorNum:          2,
 				CPUWork:              8,
 				ScanBytes:            10,
 				NetBytes:             20,
@@ -1285,23 +1429,29 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			fixture := newStatementRUSimpleSelectFixture(t)
 			planCtx := fixture.stmt.Ctx.(*mock.Context)
 			reader := fixture.stmt.Plan.(*physicalop.PhysicalTableReader)
+			orderCol := &expression.Column{RetType: types.NewFieldType(mysql.TypeLonglong)}
+			decimalBound := expression.BuildCastFunction(planCtx.GetExprCtx(), orderCol, types.NewFieldType(mysql.TypeNewDecimal))
 			window := physicalop.PhysicalWindow{
 				WindowFuncDescs: []*aggregation.WindowFuncDesc{{}, {}},
 				PartitionBy:     []property.SortItem{{}},
-				OrderBy:         []property.SortItem{{}},
+				OrderBy:         []property.SortItem{{Col: orderCol}},
 				Frame: &logicalop.WindowFrame{
-					Start: &logicalop.FrameBound{CalcFuncs: []expression.Expression{expression.NewOne()}},
-					End: &logicalop.FrameBound{CalcFuncs: []expression.Expression{
-						expression.NewOne(), expression.NewOne(),
-					}},
+					Type:  ast.Ranges,
+					Start: &logicalop.FrameBound{CalcFuncs: []expression.Expression{decimalBound}},
+					End:   &logicalop.FrameBound{CalcFuncs: []expression.Expression{orderCol}},
 				},
 			}.Init(planCtx, &property.StatsInfo{RowCount: 8}, 0)
+			for _, bound := range []*logicalop.FrameBound{window.Frame.Start, window.Frame.End} {
+				bound.CmpFuncs = make([]expression.CompareFunc, 1)
+				require.NoError(t, bound.UpdateCompareCols(planCtx, []*expression.Column{orderCol}))
+			}
 			window.SetChildren(reader)
 			recordRootRows(fixture, reader, 8)
 			setPlan(fixture, window)
 
 			requirePublication(t, fixture, ruv2.StmtUnits{
-				CPUWork:              56,
+				OperatorNum:          2,
+				CPUWork:              8 * (2 + 2 + 2 + 1),
 				ScanBytes:            10,
 				NetBytes:             20,
 				FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1327,6 +1477,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			setPlan(fixture, shuffle)
 
 			requirePublication(t, fixture, ruv2.StmtUnits{
+				OperatorNum:          3,
 				CPUWork:              6,
 				ScanBytes:            10,
 				NetBytes:             20,
@@ -1352,6 +1503,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			setPlan(fixture, reader)
 
 			requirePublication(t, fixture, ruv2.StmtUnits{
+				OperatorNum:          4,
 				ScanBytes:            51,
 				NetBytes:             20,
 				FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1372,6 +1524,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			_, zeroChild := newUnionScan(zero)
 			recordRootRows(zero, zeroChild, 0)
 			requirePublication(t, zero, ruv2.StmtUnits{
+				OperatorNum:          2,
 				ScanBytes:            10,
 				NetBytes:             20,
 				FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1380,6 +1533,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			missing := newStatementRUSimpleSelectFixture(t)
 			newUnionScan(missing)
 			requirePublication(t, missing, ruv2.StmtUnits{
+				OperatorNum:          2,
 				ScanBytes:            10,
 				NetBytes:             20,
 				FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1408,6 +1562,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			_, zeroChild := newWindow(zero)
 			recordRootRows(zero, zeroChild, 0)
 			requirePublication(t, zero, ruv2.StmtUnits{
+				OperatorNum:          2,
 				ScanBytes:            10,
 				NetBytes:             20,
 				FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1416,6 +1571,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			missing := newStatementRUSimpleSelectFixture(t)
 			newWindow(missing)
 			requirePublication(t, missing, ruv2.StmtUnits{
+				OperatorNum:          2,
 				ScanBytes:            10,
 				NetBytes:             20,
 				FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1458,6 +1614,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			setPlan(fixture, shuffle)
 
 			requirePublication(t, fixture, ruv2.StmtUnits{
+				OperatorNum:          6,
 				CPUWork:              21,
 				ScanBytes:            17,
 				NetBytes:             20,
@@ -1492,6 +1649,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			recordRootRows(zero, zeroSource, 0)
 			recordRootRows(zero, zeroReceiver, 0)
 			requirePublication(t, zero, ruv2.StmtUnits{
+				OperatorNum:          3,
 				ScanBytes:            10,
 				NetBytes:             20,
 				FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1501,6 +1659,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			_, _, missingReceiver := newShuffle(missing)
 			recordRootRows(missing, missingReceiver, 0)
 			requirePublication(t, missing, ruv2.StmtUnits{
+				OperatorNum:          3,
 				ScanBytes:            10,
 				NetBytes:             20,
 				FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1510,6 +1669,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			_, source, _ := newShuffle(unobservedReceiver)
 			recordRootRows(unobservedReceiver, source, 3)
 			requirePublication(t, unobservedReceiver, ruv2.StmtUnits{
+				OperatorNum:          3,
 				CPUWork:              6,
 				ScanBytes:            10,
 				NetBytes:             20,
@@ -1520,6 +1680,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			newShuffle(noStats)
 			noStats.stmt.Ctx.GetSessionVars().StmtCtx.RuntimeStatsColl = nil
 			requirePublication(t, noStats, ruv2.StmtUnits{
+				OperatorNum:          3,
 				NetBytes:             20,
 				FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
 			})
@@ -1568,6 +1729,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 						return
 					}
 					requirePublication(t, fixture, ruv2.StmtUnits{
+						OperatorNum:          4,
 						ScanBytes:            tc.wantScanBytes,
 						NetBytes:             20,
 						FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1671,6 +1833,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		setPlan(fixture, limit)
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          2,
 			ScanBytes:            10,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1682,7 +1845,10 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		planCtx := fixture.stmt.Ctx.(*mock.Context)
 		reader := fixture.stmt.Plan.(*physicalop.PhysicalTableReader)
 		scan := reader.TablePlan.(*physicalop.PhysicalTableScan)
-		topN := physicalop.PhysicalTopN{Count: 8}.
+		col := &expression.Column{RetType: types.NewFieldType(mysql.TypeVarString)}
+		hash, err := expression.NewFunctionBase(planCtx.GetExprCtx(), ast.MD5, col.RetType, col)
+		require.NoError(t, err)
+		topN := physicalop.PhysicalTopN{Count: 8, ByItems: []*plannerutil.ByItems{{Expr: hash}, {Expr: col}}}.
 			Init(planCtx, &property.StatsInfo{RowCount: 8}, 0)
 		topN.SetChildren(scan)
 		reader.TablePlan = topN
@@ -1692,7 +1858,9 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		setPlan(fixture, reader)
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
-			CPUWork:              300,
+			OperatorNum:          2,
+			CPUWork:              300 + 100,
+			ExprUnits:            ruv2.ExprUnits{ExprHash: 100},
 			ScanBytes:            10,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1729,6 +1897,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		setPlan(fixture, reader)
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          2,
 			CPUWork:              11,
 			ScanBytes:            10,
 			NetBytes:             20,
@@ -1751,6 +1920,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		setPlan(fixture, reader)
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          2,
 			ScanBytes:            10,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1770,6 +1940,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		setPlan(fixture, indexReader)
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          1,
 			ScanBytes:            12,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1789,6 +1960,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		setPlan(fixture, indexReader)
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          1,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
 		})
@@ -1809,6 +1981,41 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		requireNoPublication(t, fixture)
 	})
 
+	t.Run("IndexLookup counts only executed request branches", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			buildRows     uint64
+			probeObserved bool
+			partial       bool
+			want          float64
+		}{
+			{"empty build", 0, false, false, 1},
+			{"nonempty build", 1, true, false, 2},
+			{"incomplete empty build", 0, false, true, 2},
+			{"observed empty probe", 0, true, false, 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fixture := newStatementRUSimpleSelectFixture(t)
+				reader, indexScan, tableScan := newIndexLookupPlan(fixture)
+				recordCopRows(fixture, indexScan, tc.buildRows)
+				sc := fixture.stmt.Ctx.GetSessionVars().StmtCtx
+				if tc.partial {
+					sc.RuntimeStatsColl.RecordExpectedCopResponseSummaries([]int{indexScan.ID()})
+				}
+				if tc.probeObserved {
+					recordCopRows(fixture, tableScan, 0)
+				}
+				flat := plannercore.FlattenPhysicalPlan(reader, false)
+				finalized, operators, ok := calculateStatementRUWithOperators(flat, sc.RuntimeStatsColl,
+					execdetails.NewRUV2Metrics(), statementRUWriteSnapshot{}, statementRUCalculationSetup{fullReport: true}, true)
+				require.True(t, ok)
+				require.Equal(t, tc.want, finalized.units.OperatorNum)
+				requireStatementRUReportConservation(t, finalized)
+				require.Equal(t, tc.want-1, operators.Main[flat.Main[0].ChildrenIdx[1]].SelfRU)
+			})
+		}
+	})
+
 	t.Run("IndexLookup sums visible index and table request branches", func(t *testing.T) {
 		fixture := newStatementRUSimpleSelectFixture(t)
 		indexLookup, indexScan, tableScan := newIndexLookupPlan(fixture)
@@ -1817,6 +2024,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		setPlan(fixture, indexLookup)
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          2,
 			ScanBytes:            33,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1830,6 +2038,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		setPlan(fixture, indexLookup)
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          2,
 			ScanBytes:            12,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1843,6 +2052,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		setPlan(fixture, indexLookup)
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
+			OperatorNum:          2,
 			ScanBytes:            21,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -2034,8 +2244,9 @@ func TestStatementRUTerminalFirstCallWins(t *testing.T) {
 		t.Cleanup(func() { stmt.Ctx.GetSessionVars().SQLKiller.Reset() })
 		rs := &recordSet{stmt: stmt}
 
-		require.Error(t, rs.Next(context.Background(), nil))
-		require.Empty(t, rs.lastErrs, "the RU-only abort must not change legacy terminal errors")
+		err := rs.Next(context.Background(), nil)
+		require.Error(t, err)
+		require.Equal(t, []error{err}, rs.lastErrs)
 		stmt.finishStatementRUForTest(nil)
 		require.Zero(t, owner.calculationSetup)
 	})

@@ -60,14 +60,14 @@ func TestMaskingPolicyOperationsRequireSysTable(t *testing.T) {
 		{
 			name: "truncate",
 			run: func() error {
-				return w.updateMaskingPolicyTableIDAfterTruncate(jobCtx, 1, 2)
+				return w.updateMaskingPolicyTableID(jobCtx, 1, 2)
 			},
 		},
 		{
 			name: "rename",
 			run: func() error {
 				return w.updateMaskingPolicyNamesAfterRename(
-					jobCtx.stepCtx,
+					jobCtx,
 					1,
 					ast.NewCIStr("old_db"), ast.NewCIStr("new_db"),
 					ast.NewCIStr("old_table"), ast.NewCIStr("new_table"),

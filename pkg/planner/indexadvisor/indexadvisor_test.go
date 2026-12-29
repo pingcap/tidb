@@ -556,6 +556,19 @@ func TestIndexAdvisorRunFor(t *testing.T) {
 		tk.MustQueryToErr(fmt.Sprintf(`recommend index return result for '%s'`, sql))
 	}
 	tk.MustQueryToErr(`recommend index return result for 'select a from t1' with timeout='xxx'`)
+	for _, action := range []string{"run", "return result"} {
+		t.Run(action, func(t *testing.T) {
+			prefix := "recommend index " + action + " for "
+			for _, sql := range []string{
+				"select * from t1 where a = ?",
+				"select * from t1 where a = 1; select * from t2 where b = ?",
+			} {
+				err := tk.QueryToErr(prefix + "'" + sql + "'")
+				require.ErrorContains(t, err, "parameter markers")
+			}
+			tk.MustQuery(prefix + `"select '?' from t1 where a = 1"`)
+		})
+	}
 }
 
 func TestIndexAdvisorStorage(t *testing.T) {
@@ -569,20 +582,20 @@ func TestIndexAdvisorStorage(t *testing.T) {
 	require.Len(t, results, 1)
 	tk.MustQuery(q).Check(testkit.Rows())
 	// Cost estimation must not enqueue column usage for a later background write.
-	require.NoError(t, dom.StatsHandle().DumpColStatsUsageToKV())
+	require.NoError(t, dom.StatsHandle().Usage().DumpColStatsUsageToKV())
 	tk.MustQuery(`select * from mysql.column_stats_usage`).Check(testkit.Rows())
 
 	require.Equal(t, results, tk.MustQuery(`recommend index run for "select a from t where a=1"`).Rows())
 	tk.MustQuery(q).Sort().Check(testkit.Rows(
 		"a \"Column [a] appear in Equal or Range Predicate clause(s) in query: select `a` from `test` . `t` where `a` = ?\""))
-	require.NoError(t, dom.StatsHandle().DumpColStatsUsageToKV())
+	require.NoError(t, dom.StatsHandle().Usage().DumpColStatsUsageToKV())
 	tk.MustQuery(`select * from mysql.column_stats_usage`).Check(testkit.Rows())
 
 	// Detect both new inserts and upserts, even if two calls finish in the same second.
 	tk.MustExec(`update mysql.index_advisor_results set updated_at='2000-01-01', index_details='{}'`)
 	stored := tk.MustQuery(`select * from mysql.index_advisor_results order by id`).Rows()
 	tk.MustQuery(`select a from t where a=1`)
-	require.NoError(t, dom.StatsHandle().DumpColStatsUsageToKV())
+	require.NoError(t, dom.StatsHandle().Usage().DumpColStatsUsageToKV())
 	tk.MustExec(`update mysql.column_stats_usage set last_used_at='2000-01-01'`)
 	usage := tk.MustQuery(`select * from mysql.column_stats_usage order by table_id, column_id`).Rows()
 	require.NotEmpty(t, usage)
@@ -591,7 +604,7 @@ func TestIndexAdvisorStorage(t *testing.T) {
 	require.Len(t, tk.MustQuery(`recommend index return result for "select b from t where b=1" with max_num_index=1`).Rows(), 1)
 	require.Equal(t, stored, tk.MustQuery(`select * from mysql.index_advisor_results order by id`).Rows())
 	require.Equal(t, options, tk.MustQuery(`select * from mysql.tidb_kernel_options order by module, name`).Rows())
-	require.NoError(t, dom.StatsHandle().DumpColStatsUsageToKV())
+	require.NoError(t, dom.StatsHandle().Usage().DumpColStatsUsageToKV())
 	require.Equal(t, usage, tk.MustQuery(`select * from mysql.column_stats_usage order by table_id, column_id`).Rows())
 	tk.MustQuery(`recommend index run for "select a from t where a=1"`)
 

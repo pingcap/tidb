@@ -15,13 +15,17 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math/bits"
+	"strconv"
+	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	executil "github.com/pingcap/tidb/pkg/executor/internal/util"
+	"github.com/pingcap/tidb/pkg/executor/mviewdeltamergeagg"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
@@ -29,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/execdetails"
 )
 
 const (
@@ -53,6 +58,7 @@ type MViewCompleteDeltaApplyExec struct {
 	CurrentCompareInputColIDs    []int
 	RecomputedCompareInputColIDs []int
 
+	caster             executil.MViewRowCaster
 	writableFieldTypes []*types.FieldType
 	compareColumns     []mviewCompleteDeltaCompareColumn
 	oldRow             []types.Datum
@@ -67,6 +73,7 @@ type MViewCompleteDeltaApplyExec struct {
 	updateTouchedBitmap []uint8
 	updateTouchedStride int
 	executed            bool
+	runtimeStats        *mviewCompleteDeltaApplyRuntimeStats
 }
 
 type mviewCompleteDeltaCompareColumn struct {
@@ -84,6 +91,60 @@ type mviewCompleteDeltaApplyWriterStats struct {
 	insertRows int64
 	updateRows int64
 	deleteRows int64
+}
+
+type mviewCompleteDeltaApplyRuntimeStats struct {
+	writerTime   time.Duration
+	writerDetail mviewCompleteDeltaApplyWriterStats
+}
+
+func (s *mviewCompleteDeltaApplyRuntimeStats) reset() {
+	if s == nil {
+		return
+	}
+	s.writerTime = 0
+	s.writerDetail = mviewCompleteDeltaApplyWriterStats{}
+}
+
+func (s *mviewCompleteDeltaApplyRuntimeStats) String() string {
+	if s == nil {
+		return ""
+	}
+	var buf bytes.Buffer
+	buf.WriteString("mview_complete_delta_apply:{writer:{time:")
+	buf.WriteString(execdetails.FormatDuration(s.writerTime))
+	buf.WriteString(", chunks:")
+	buf.WriteString(strconv.FormatInt(s.writerDetail.chunks, 10))
+	buf.WriteString(", row_ops:")
+	buf.WriteString(strconv.FormatInt(s.writerDetail.rowOps, 10))
+	buf.WriteString(", rows:{insert:")
+	buf.WriteString(strconv.FormatInt(s.writerDetail.insertRows, 10))
+	buf.WriteString(", update:")
+	buf.WriteString(strconv.FormatInt(s.writerDetail.updateRows, 10))
+	buf.WriteString(", delete:")
+	buf.WriteString(strconv.FormatInt(s.writerDetail.deleteRows, 10))
+	buf.WriteString("}}}")
+	return buf.String()
+}
+
+func (s *mviewCompleteDeltaApplyRuntimeStats) Clone() execdetails.RuntimeStats {
+	if s == nil {
+		return &mviewCompleteDeltaApplyRuntimeStats{}
+	}
+	return &mviewCompleteDeltaApplyRuntimeStats{writerTime: s.writerTime, writerDetail: s.writerDetail}
+}
+
+func (s *mviewCompleteDeltaApplyRuntimeStats) Merge(other execdetails.RuntimeStats) {
+	tmp, ok := other.(*mviewCompleteDeltaApplyRuntimeStats)
+	if !ok || tmp == nil {
+		return
+	}
+	s.writerTime += tmp.writerTime
+	s.writerDetail.merge(tmp.writerDetail)
+}
+
+func (*mviewCompleteDeltaApplyRuntimeStats) Tp() int {
+	return execdetails.TpMViewCompleteDeltaApplyRuntimeStats
 }
 
 func (s *mviewCompleteDeltaApplyWriterStats) merge(other mviewCompleteDeltaApplyWriterStats) {
@@ -136,6 +197,7 @@ func (e *MViewCompleteDeltaApplyExec) Open(ctx context.Context) error {
 	}
 
 	writableCols := e.TargetTable.WritableCols()
+	e.caster = executil.NewMViewRowCaster(e.Ctx().GetExprCtx(), writableCols)
 	e.writableFieldTypes = make([]*types.FieldType, len(writableCols))
 	for i := range writableCols {
 		e.writableFieldTypes[i] = &writableCols[i].FieldType
@@ -163,6 +225,14 @@ func (e *MViewCompleteDeltaApplyExec) Next(ctx context.Context, req *chunk.Chunk
 		return nil
 	}
 	e.executed = true
+	if e.BaseExecutor.RuntimeStats() != nil {
+		if e.runtimeStats == nil {
+			e.runtimeStats = &mviewCompleteDeltaApplyRuntimeStats{}
+		} else {
+			e.runtimeStats.reset()
+		}
+		defer e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(e.ID(), e.runtimeStats)
+	}
 
 	child := e.Children(0)
 	if child == nil {
@@ -190,14 +260,22 @@ func (e *MViewCompleteDeltaApplyExec) Next(ctx context.Context, req *chunk.Chunk
 			stmtCtx.SetMessage(writerStats.stmtMessage())
 			return nil
 		}
+		writeStart := time.Time{}
+		if e.runtimeStats != nil {
+			writeStart = time.Now()
+		}
 		if err := e.applyChunk(txn, tableCtx, stmtCtx, insertSizeHintStep, e.childChunk, &writerStats); err != nil {
 			return err
+		}
+		if e.runtimeStats != nil {
+			e.runtimeStats.writerTime += time.Since(writeStart)
 		}
 	}
 }
 
 // Close implements the Executor interface.
 func (e *MViewCompleteDeltaApplyExec) Close() error {
+	e.caster = executil.MViewRowCaster{}
 	e.writableFieldTypes = nil
 	e.compareColumns = nil
 	e.oldRow = nil
@@ -209,6 +287,7 @@ func (e *MViewCompleteDeltaApplyExec) Close() error {
 	e.updateTouchedBitmap = nil
 	e.updateTouchedStride = 0
 	e.executed = false
+	e.runtimeStats = nil
 	return e.BaseExecutor.Close()
 }
 
@@ -236,6 +315,9 @@ func (e *MViewCompleteDeltaApplyExec) applyChunk(
 		if stmtWriterStats != nil {
 			stmtWriterStats.merge(writerStatsDelta)
 		}
+		if e.runtimeStats != nil {
+			e.runtimeStats.writerDetail.merge(writerStatsDelta)
+		}
 	}()
 
 	insertOrdinal := 0
@@ -247,6 +329,9 @@ func (e *MViewCompleteDeltaApplyExec) applyChunk(
 		case mviewCompleteDeltaDiffOpInsert:
 			writerStatsDelta.insertRows++
 			e.buildInsertRow(row)
+			if err := e.caster.CastInsert(e.newRow); err != nil {
+				return err
+			}
 
 			sizeHint := 0
 			if insertOrdinal%insertSizeHintStep == 0 {
@@ -280,18 +365,26 @@ func (e *MViewCompleteDeltaApplyExec) applyChunk(
 			}
 		case mviewCompleteDeltaDiffOpUpdate:
 			changed := e.buildTouchedFromBitmap(updateOrdinal)
-			if changed {
-				writerStatsDelta.updateRows++
-				e.buildUpdateRows(row)
-				handle, err := e.TargetHandleCols.BuildHandle(stmtCtx, row)
-				if err != nil {
-					return err
-				}
-				if err := e.TargetTable.UpdateRecord(tableCtx, txn, handle, e.oldRow, e.newRow, e.touched); err != nil {
-					return err
-				}
-			}
 			updateOrdinal++
+			if !changed {
+				continue
+			}
+			e.buildUpdateRows(row)
+			changed, err := e.caster.CastUpdate(e.oldRow, e.newRow, e.touched)
+			if err != nil {
+				return err
+			}
+			if !changed {
+				continue
+			}
+			writerStatsDelta.updateRows++
+			handle, err := e.TargetHandleCols.BuildHandle(stmtCtx, row)
+			if err != nil {
+				return err
+			}
+			if err := e.TargetTable.UpdateRecord(tableCtx, txn, handle, e.oldRow, e.newRow, e.touched); err != nil {
+				return err
+			}
 		default:
 			return errors.Errorf("MViewCompleteDeltaApply invalid diff op %d at row %d", op, rowIdx)
 		}
@@ -463,11 +556,16 @@ func validateMViewCompleteDeltaWritableInputColTypes(target table.Table, childTy
 		if inputColID < 0 || inputColID >= len(childTypes) {
 			return errors.Errorf("MViewCompleteDeltaApply writable input col id %d at writable offset %d out of source range [0,%d)", inputColID, i, len(childTypes))
 		}
-		if childTypes[inputColID] == nil {
+		inputTp := childTypes[inputColID]
+		if inputTp == nil {
 			return errors.Errorf("MViewCompleteDeltaApply writable input col id %d type is unavailable", inputColID)
 		}
-		if !(&writableCols[i].FieldType).Equal(childTypes[inputColID]) {
-			return errors.Errorf("MViewCompleteDeltaApply writable input col id %d type mismatch for target column %s", inputColID, writableCols[i].Name.O)
+		targetTp := &writableCols[i].FieldType
+		if !mviewdeltamergeagg.MatchesOutputType(targetTp, inputTp) {
+			return errors.Errorf(
+				"MViewCompleteDeltaApply writable input col id %d type mismatch, target col `%s` expects %s but input is %s",
+				inputColID, writableCols[i].Name.O, targetTp.String(), inputTp.String(),
+			)
 		}
 	}
 	return nil

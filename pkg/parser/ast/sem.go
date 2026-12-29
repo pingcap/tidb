@@ -16,6 +16,20 @@ package ast
 // DDL Statements
 
 const (
+	// CompareMaterializedViewCommand represents COMPARE MATERIALIZED VIEW statement
+	CompareMaterializedViewCommand = "COMPARE MATERIALIZED VIEW"
+	// ShowCreateMaterializedViewCommand represents SHOW CREATE MATERIALIZED VIEW statement
+	ShowCreateMaterializedViewCommand = "SHOW CREATE MATERIALIZED VIEW"
+	// ShowCreateMaterializedViewLogCommand represents SHOW CREATE MATERIALIZED VIEW LOG statement
+	ShowCreateMaterializedViewLogCommand = "SHOW CREATE MATERIALIZED VIEW LOG"
+	// ShowMaterializedViewsCommand represents SHOW MATERIALIZED VIEWS statement
+	ShowMaterializedViewsCommand = "SHOW MATERIALIZED VIEWS"
+	// ShowMaterializedViewLogsCommand represents SHOW MATERIALIZED VIEW LOGS statement
+	ShowMaterializedViewLogsCommand = "SHOW MATERIALIZED VIEW LOGS"
+	// ShowMaterializedViewRemainLogsCommand represents SHOW MATERIALIZED VIEW REMAIN_LOGS statement
+	ShowMaterializedViewRemainLogsCommand = "SHOW MATERIALIZED VIEW REMAIN_LOGS"
+	// ShowMaterializedViewLogWaitPurgeCommand represents SHOW MATERIALIZED VIEW LOG WAIT_PURGE statement
+	ShowMaterializedViewLogWaitPurgeCommand = "SHOW MATERIALIZED VIEW LOG WAIT_PURGE"
 	// AlterDatabaseCommand represents ALTER DATABASE statement
 	AlterDatabaseCommand = "ALTER DATABASE"
 	// AlterInstanceCommand represents ALTER INSTANCE statement
@@ -106,6 +120,10 @@ const (
 	RenameUserCommand = "RENAME USER"
 	// AdminRepairTableCommand represents ADMIN REPAIR TABLE statement
 	AdminRepairTableCommand = "ADMIN REPAIR TABLE"
+	// CreateAffinityTableGroupCommand represents CREATE AFFINITY TABLE GROUP statement
+	CreateAffinityTableGroupCommand = "CREATE AFFINITY TABLE GROUP"
+	// DropAffinityTableGroupCommand represents DROP AFFINITY TABLE GROUP statement
+	DropAffinityTableGroupCommand = "DROP AFFINITY TABLE GROUP"
 	// TruncateTableCommand represents TRUNCATE TABLE statement
 	TruncateTableCommand = "TRUNCATE TABLE"
 	// UnlockTablesCommand represents UNLOCK TABLES statement
@@ -278,6 +296,12 @@ const (
 	ShowAffinityCommand = "SHOW AFFINITY"
 	// ShowStorageClassTransitionsCommand represents SHOW STORAGE_CLASS TRANSITIONS statement.
 	ShowStorageClassTransitionsCommand = "SHOW STORAGE_CLASS TRANSITIONS"
+	// ShowAffinityTableGroupsCommand represents SHOW AFFINITY TABLE GROUPS statement
+	ShowAffinityTableGroupsCommand = "SHOW AFFINITY TABLE GROUPS"
+	// ShowAffinityTableGroupStatusCommand represents SHOW AFFINITY TABLE GROUP STATUS statement
+	ShowAffinityTableGroupStatusCommand = "SHOW AFFINITY TABLE GROUP STATUS"
+	// ShowCreateAffinityTableGroupCommand represents SHOW CREATE AFFINITY TABLE GROUP statement
+	ShowCreateAffinityTableGroupCommand = "SHOW CREATE AFFINITY TABLE GROUP"
 )
 
 // Admin Commands
@@ -343,6 +367,8 @@ const (
 	AdminCreateWorkloadSnapshotCommand = "ADMIN CREATE WORKLOAD SNAPSHOT"
 	// AdminReloadClusterBindingsCommand represents ADMIN RELOAD CLUSTER BINDINGS statement
 	AdminReloadClusterBindingsCommand = "ADMIN RELOAD CLUSTER BINDINGS"
+	// AdminRepairAffinityTableGroupCommand represents ADMIN REPAIR AFFINITY TABLE GROUP statement
+	AdminRepairAffinityTableGroupCommand = "ADMIN REPAIR AFFINITY TABLE GROUP"
 )
 
 // BRIE Commands
@@ -726,6 +752,16 @@ func (n *RepairTableStmt) SEMCommand() string {
 }
 
 // SEMCommand returns the command string for the statement.
+func (n *CreateAffinityTableGroupStmt) SEMCommand() string {
+	return CreateAffinityTableGroupCommand
+}
+
+// SEMCommand returns the command string for the statement.
+func (n *DropAffinityTableGroupStmt) SEMCommand() string {
+	return DropAffinityTableGroupCommand
+}
+
+// SEMCommand returns the command string for the statement.
 func (n *TruncateTableStmt) SEMCommand() string {
 	return TruncateTableCommand
 }
@@ -788,6 +824,18 @@ func (n *SetOprStmt) SEMCommand() string {
 // SEMCommand returns the command string for the statement.
 func (n *ShowStmt) SEMCommand() string {
 	switch n.Tp {
+	case ShowCreateMaterializedView:
+		return ShowCreateMaterializedViewCommand
+	case ShowCreateMaterializedViewLog:
+		return ShowCreateMaterializedViewLogCommand
+	case ShowMaterializedViews:
+		return ShowMaterializedViewsCommand
+	case ShowMaterializedViewLogs:
+		return ShowMaterializedViewLogsCommand
+	case ShowMaterializedViewRemainLogs:
+		return ShowMaterializedViewRemainLogsCommand
+	case ShowMaterializedViewLogWaitPurge:
+		return ShowMaterializedViewLogWaitPurgeCommand
 	case ShowCreateTable:
 		return ShowCreateTableCommand
 	case ShowCreateView:
@@ -922,6 +970,12 @@ func (n *ShowStmt) SEMCommand() string {
 		return ShowAffinityCommand
 	case ShowStorageClassTransitions:
 		return ShowStorageClassTransitionsCommand
+	case ShowAffinityTableGroups:
+		return ShowAffinityTableGroupsCommand
+	case ShowAffinityTableGroupStatus:
+		return ShowAffinityTableGroupStatusCommand
+	case ShowCreateAffinityTableGroup:
+		return ShowCreateAffinityTableGroupCommand
 	default:
 		return UnknownCommand
 	}
@@ -1012,6 +1066,11 @@ func (n *AdminStmt) SEMCommand() string {
 	default:
 		return UnknownCommand
 	}
+}
+
+// SEMCommand returns the command string for the statement.
+func (n *RepairAffinityTableGroupStmt) SEMCommand() string {
+	return AdminRepairAffinityTableGroupCommand
 }
 
 // SEMCommand returns the command string for the statement.
@@ -1415,4 +1474,9 @@ func (n *ProcedureErrorVal) SEMCommand() string {
 // SEMCommand returns the command string for the statement.
 func (n *ProcedureErrorState) SEMCommand() string {
 	return ProcedureCommand
+}
+
+// SEMCommand returns the command string for the statement.
+func (n *CompareMaterializedViewStmt) SEMCommand() string {
+	return CompareMaterializedViewCommand
 }

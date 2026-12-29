@@ -107,6 +107,8 @@ type BaseTaskExecutor struct {
 	Extension
 
 	currSubtaskID atomic.Int64
+	draining      atomic.Bool
+	drainCh       chan struct{}
 
 	mu struct {
 		sync.RWMutex
@@ -144,6 +146,7 @@ func NewBaseTaskExecutor(ctx context.Context, task *proto.Task, param Param) *Ba
 		cancel:       cancelFunc,
 		logger:       logger,
 		sampleLogger: sampleLogger,
+		drainCh:      make(chan struct{}),
 	}
 	taskExecutorImpl.task.Store(task)
 	return taskExecutorImpl
@@ -278,6 +281,9 @@ func (e *BaseTaskExecutor) Run() {
 			taskBase := e.task.Load()
 			e.failOneSubtask(e.ctx, taskBase.ID, err4Panic)
 		}
+		if e.draining.Load() && e.ctx.Err() == nil {
+			e.resetRunningSubtasks()
+		}
 		if e.stepExec != nil {
 			e.cleanStepExecutor()
 		}
@@ -294,12 +300,15 @@ func (e *BaseTaskExecutor) Run() {
 	skipBackoff := false
 	for {
 		trace.DiscardOrFlush(ctx)
-		if e.ctx.Err() != nil {
+		if e.ctx.Err() != nil || e.draining.Load() {
 			return
 		}
 		if !skipBackoff {
+			failpoint.InjectCall("beforeRunBackoff")
 			select {
 			case <-e.ctx.Done():
+				return
+			case <-e.drainCh:
 				return
 			case <-time.After(checkInterval):
 			}
@@ -389,6 +398,9 @@ func (e *BaseTaskExecutor) Run() {
 				zap.String("step", proto.Step2Str(task.Type, task.Step)),
 				zap.Error(err))
 			continue
+		}
+		if e.draining.Load() {
+			return
 		}
 		err = e.runSubtask(subtask)
 		if err != nil {
@@ -630,7 +642,7 @@ func (e *BaseTaskExecutor) tryModifyTaskRequiredSlots(ctx context.Context, oldTa
 		// in time, so we trigger GC here.
 		//nolint: revive
 		runtime.GC()
-		e.requiredSlotsModifyApplied(latestTask.RequiredSlots)
+		e.requiredSlotsModifyApplied(latestTask.RequiredSlots, newResource)
 	} else if latestTask.RequiredSlots > oldTask.RequiredSlots {
 		exchanged := e.slotMgr.exchange(&latestTask.TaskBase)
 		if !exchanged {
@@ -646,11 +658,12 @@ func (e *BaseTaskExecutor) tryModifyTaskRequiredSlots(ctx context.Context, oldTa
 			return
 		}
 
-		e.requiredSlotsModifyApplied(latestTask.RequiredSlots)
+		e.requiredSlotsModifyApplied(latestTask.RequiredSlots, newResource)
 	}
 }
 
-func (e *BaseTaskExecutor) requiredSlotsModifyApplied(newSlots int) {
+func (e *BaseTaskExecutor) requiredSlotsModifyApplied(newSlots int, newResource *proto.StepResource) {
+	e.stepExec.SetResource(newResource)
 	clone := *e.task.Load()
 	e.logger.Info("task required slots modification applied",
 		zap.Int64("currSubtaskID", e.currSubtaskID.Load()), zap.Int("old", clone.RequiredSlots),
@@ -685,6 +698,48 @@ func (e *BaseTaskExecutor) CancelRunningSubtask() {
 // Cancel implements TaskExecutor.Cancel.
 func (e *BaseTaskExecutor) Cancel() {
 	e.cancel()
+}
+
+// Drain implements TaskExecutor.Drain.
+func (e *BaseTaskExecutor) Drain() {
+	if e.draining.CompareAndSwap(false, true) {
+		e.logger.Info("drain task executor after current subtask")
+		if e.drainCh != nil {
+			close(e.drainCh)
+		}
+		failpoint.InjectCall("afterDrainTaskExecutor", e.GetTaskBase().ID)
+	}
+}
+
+// resetRunningSubtasks converts any remaining idempotent running subtasks on this
+// node back to pending when exiting due to Drain (for example after a retryable
+// error or dead-node failover), so the balancer does not treat them as actively
+// running on a live node after slots have been released.
+func (e *BaseTaskExecutor) resetRunningSubtasks() {
+	task := e.task.Load()
+	backoffer := backoff.NewExponential(scheduler.RetrySQLInterval, 2, scheduler.RetrySQLMaxInterval)
+	err := handle.RunWithRetry(e.ctx, scheduler.RetrySQLTimes, backoffer, e.logger,
+		func(ctx context.Context) (bool, error) {
+			subtasks, err := e.taskTable.GetSubtasksByExecIDAndStepAndStates(
+				ctx, e.execID, task.ID, task.Step, proto.SubtaskStateRunning)
+			if err != nil {
+				return true, err
+			}
+			toPending := make([]*proto.SubtaskBase, 0, len(subtasks))
+			for _, st := range subtasks {
+				if e.IsIdempotent(st) {
+					toPending = append(toPending, &st.SubtaskBase)
+				}
+			}
+			if len(toPending) == 0 {
+				return false, nil
+			}
+			return true, e.taskTable.RunningSubtasksBack2Pending(ctx, toPending)
+		},
+	)
+	if err != nil {
+		e.logger.Warn("reset running subtasks to pending on drain failed", zap.Error(err))
+	}
 }
 
 // Close closes the TaskExecutor when all the subtasks are complete.

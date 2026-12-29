@@ -300,6 +300,13 @@ func DoMatchCustomized(str string, patWeights []rune, patTypes []byte, matcher f
 	return doMatchInner(lenPatWeights, lenRunes, patTypes, func(a, b int) bool { return matcher(runes[a], patWeights[b]) })
 }
 
+// DoMatchByIndex matches a string of lenChars units against a compiled pattern when
+// the caller owns the unit representation. matcher reports whether the unit at
+// strIdx equals the pattern unit at patIdx; it is only called for PatMatch units.
+func DoMatchByIndex(lenPatWeights, lenChars int, patTypes []byte, matcher func(strIdx, patIdx int) bool) bool {
+	return doMatchInner(lenPatWeights, lenChars, patTypes, matcher)
+}
+
 // doMatchInner matches the string with patChars and patTypes.
 // The algorithm has linear time complexity.
 // https://research.swtch.com/glob
@@ -506,6 +513,29 @@ func LowerOneString(str []byte) {
 			str[i] = toLowerIfAlphaASCII(str[i])
 		}
 	}
+}
+
+// EqualFoldASCII reports whether a and b are equal under ASCII case-folding.
+func EqualFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		ca, cb := a[i], b[i]
+		if ca == cb {
+			continue
+		}
+		if IsUpperASCII(ca) {
+			ca = toLowerIfAlphaASCII(ca)
+		}
+		if IsUpperASCII(cb) {
+			cb = toLowerIfAlphaASCII(cb)
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }
 
 // IsNumericASCII judges if a byte is numeric

@@ -21,7 +21,6 @@ import (
 
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/codec"
@@ -182,6 +181,59 @@ func mergeCases() []mergeCase {
 					require.LessOrEqualf(t, m, int64(2*nonFatTarget),
 						"bucket %d mass %d exceeds 2× non-fat target", i, m)
 				}
+			},
+		},
+		{
+			// A global bucket boundary landing exactly on a partition
+			// bucket's upper must retain the whole same-upper group even
+			// when the size gate fires after part of it has been consumed.
+			name:       "same_upper_group_crosses_bucket_gate",
+			expBuckets: 2,
+			parts: func() []partSpec {
+				parts := []partSpec{{hist: []bucketSpec{{lo: di(0), up: di(0), mass: 98, repeat: 98}}}}
+				for range 100 {
+					parts = append(parts, partSpec{hist: []bucketSpec{{lo: di(10), up: di(10), mass: 1, repeat: 1}}})
+				}
+				return append(parts, partSpec{hist: []bucketSpec{{lo: di(20), up: di(20), mass: 1, repeat: 1}}})
+			}(),
+			wantBuckets: []bucketSpec{
+				{lo: di(0), up: di(10), mass: 198},
+				{lo: di(20), up: di(20), mass: 1},
+			},
+			extra: func(t *testing.T, hist *statistics.Histogram, _ *statistics.TopN) {
+				require.Equal(t, int64(100), hist.Buckets[0].Repeat)
+			},
+			globalNDV: 3,
+			estimates: func(t *testing.T, e estimator) {
+				require.Equal(t, float64(100), e.equal(10))
+			},
+		},
+		{
+			// The group can span partition histograms and virtual buckets
+			// made from non-promoted TopN entries, including encoded indexes.
+			name:       "same_upper_group_with_virtual_topn_index",
+			expBuckets: 2,
+			isIndex:    true,
+			parts: func() []partSpec {
+				parts := []partSpec{{hist: []bucketSpec{{lo: di(0), up: di(0), mass: 8, repeat: 8}}}}
+				for range 9 {
+					parts = append(parts, partSpec{hist: []bucketSpec{{lo: di(10), up: di(10), mass: 1, repeat: 1}}})
+				}
+				return append(parts, partSpec{
+					topN: []topnSpec{{val: di(10), count: 1}},
+					hist: []bucketSpec{{lo: di(20), up: di(20), mass: 1, repeat: 1}},
+				})
+			}(),
+			wantBuckets: []bucketSpec{
+				{lo: di(0), up: di(10), mass: 18},
+				{lo: di(20), up: di(20), mass: 1},
+			},
+			extra: func(t *testing.T, hist *statistics.Histogram, _ *statistics.TopN) {
+				require.Equal(t, int64(10), hist.Buckets[0].Repeat)
+			},
+			globalNDV: 3,
+			estimates: func(t *testing.T, e estimator) {
+				require.Equal(t, float64(10), e.equal(10))
 			},
 		},
 		{
@@ -695,7 +747,7 @@ func TestMergePartTopNAndHistToGlobalErrors(t *testing.T) {
 	killer := sqlkiller.SQLKiller{}
 
 	t.Run("nil_topns_and_hists", func(t *testing.T) {
-		_, _, err := statistics.MergePartTopNAndHistToGlobal(sc, &killer, nil, nil, 2, 10, false)
+		_, _, err := statistics.MergePartTopNAndHistToGlobal(sc, &killer, nil, nil, statistics.HistogramOptions{NumTopN: 2, NumBuckets: 10}, false)
 		require.Error(t, err)
 	})
 
@@ -708,7 +760,7 @@ func TestMergePartTopNAndHistToGlobalErrors(t *testing.T) {
 			sc, &killer,
 			[]*statistics.TopN{topN, topN},
 			[]*statistics.Histogram{nil, nil},
-			2, 10, false,
+			statistics.HistogramOptions{NumTopN: 2, NumBuckets: 10}, false,
 		)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "no partition histograms")
@@ -772,7 +824,7 @@ func TestMergePartTopNAndHistToGlobalVirtualHistChunking(t *testing.T) {
 	killer := sqlkiller.SQLKiller{}
 	topNs, hists := buildInputs(t, sc, tc)
 	gTopN, gHist, err := statistics.MergePartTopNAndHistToGlobal(
-		sc, &killer, topNs, hists, tc.numTopN, tc.expBuckets, tc.isIndex,
+		sc, &killer, topNs, hists, tc.histogramOptions(true), tc.isIndex,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, gHist)
@@ -844,7 +896,8 @@ func TestMergePartTopNAndHistToGlobalVirtualHistChunking(t *testing.T) {
 //     this is a complete enumeration too and the singletons survive.
 //  5. The gate follows tidb_analyze_default_num_topn rather than the
 //     compiled-in constant: with the active default raised, that size
-//     prunes while the constant default is treated as explicit.
+//     prunes while the constant default is treated as explicit. The
+//     planner applies the sysvar, so the cases pass its decision.
 func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 	sc := stmtctx.NewStmtCtxWithTimeZone(time.UTC)
 	killer := sqlkiller.SQLKiller{}
@@ -884,7 +937,7 @@ func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 	}
 	topNs, hists := buildInputs(t, sc, explicitTC)
 	gTopN, gHist, err := statistics.MergePartTopNAndHistToGlobal(
-		sc, &killer, topNs, hists, explicitTC.numTopN, explicitTC.expBuckets, explicitTC.isIndex,
+		sc, &killer, topNs, hists, explicitTC.histogramOptions(false), explicitTC.isIndex,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, gHist)
@@ -903,7 +956,7 @@ func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 	}
 	dTopNs, dHists := buildInputs(t, sc, defaultTC)
 	dTopN, dHist, err := statistics.MergePartTopNAndHistToGlobal(
-		sc, &killer, dTopNs, dHists, defaultTC.numTopN, defaultTC.expBuckets, defaultTC.isIndex,
+		sc, &killer, dTopNs, dHists, defaultTC.histogramOptions(true), defaultTC.isIndex,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, dHist)
@@ -925,7 +978,7 @@ func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 	}
 	smallTopNs, smallHists := buildInputs(t, sc, smallTC)
 	smallGTopN, smallGHist, err := statistics.MergePartTopNAndHistToGlobal(
-		sc, &killer, smallTopNs, smallHists, smallTC.numTopN, smallTC.expBuckets, smallTC.isIndex,
+		sc, &killer, smallTopNs, smallHists, smallTC.histogramOptions(true), smallTC.isIndex,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, smallGHist)
@@ -948,7 +1001,7 @@ func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 	}
 	exactTopNs, exactHists := buildInputs(t, sc, exactTC)
 	exactGTopN, exactGHist, err := statistics.MergePartTopNAndHistToGlobal(
-		sc, &killer, exactTopNs, exactHists, exactTC.numTopN, exactTC.expBuckets, exactTC.isIndex,
+		sc, &killer, exactTopNs, exactHists, exactTC.histogramOptions(true), exactTC.isIndex,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, exactGHist)
@@ -961,11 +1014,8 @@ func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 	// BuildHistAndTopN: with the active default raised to 150,
 	// numTopN=150 prunes singletons, while numTopN=statistics.DefaultTopNValue
 	// (the constant, no longer the active default) is treated as an
-	// explicit user choice and keeps them.
-	oldDefault := vardef.AnalyzeDefaultNumTopN.Load()
-	vardef.AnalyzeDefaultNumTopN.Store(150)
-	defer vardef.AnalyzeDefaultNumTopN.Store(oldDefault)
-
+	// explicit user choice and keeps them. The planner makes this decision,
+	// so pass it in the options.
 	sysvarTC := mergeCase{
 		name:       "sysvar_default_topn_filters_singletons",
 		numTopN:    150,
@@ -974,7 +1024,7 @@ func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 	}
 	sTopNs, sHists := buildInputs(t, sc, sysvarTC)
 	sTopN, sHist, err := statistics.MergePartTopNAndHistToGlobal(
-		sc, &killer, sTopNs, sHists, sysvarTC.numTopN, sysvarTC.expBuckets, sysvarTC.isIndex,
+		sc, &killer, sTopNs, sHists, sysvarTC.histogramOptions(true), sysvarTC.isIndex,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, sHist)
@@ -994,7 +1044,7 @@ func TestMergePartTopNAndHistToGlobalSingletonFilter(t *testing.T) {
 	}
 	cTopNs, cHists := buildInputs(t, sc, constTC)
 	cTopN, cHist, err := statistics.MergePartTopNAndHistToGlobal(
-		sc, &killer, cTopNs, cHists, constTC.numTopN, constTC.expBuckets, constTC.isIndex,
+		sc, &killer, cTopNs, cHists, constTC.histogramOptions(false), constTC.isIndex,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, cHist)

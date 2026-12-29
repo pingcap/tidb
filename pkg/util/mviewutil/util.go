@@ -15,13 +15,30 @@
 package mviewutil
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/generatedexpr"
 )
+
+// ShadowTablePrefix identifies candidate tables for abandoned refresh-shadow cleanup.
+const ShadowTablePrefix = "__mv_shadow_"
+
+// RefreshAdvisoryLockName identifies the lock shared by MV refresh and DDL that
+// must exclude an in-flight refresh of the same MV.
+func RefreshAdvisoryLockName(schemaID, mviewID int64) string {
+	return fmt.Sprintf("mv_refresh_%d_%d", schemaID, mviewID)
+}
+
+// PurgeAdvisoryLockName identifies the lock shared by a log purge and DDL
+// retiring that physical log.
+func PurgeAdvisoryLockName(mlogID int64) string {
+	return fmt.Sprintf("mlog_purge_%d", mlogID)
+}
 
 // CheckMaterializedViewSelect checks the SELECT clauses that are not supported
 // by materialized views. It is called before the planner builds the SELECT so
@@ -40,6 +57,11 @@ func CheckMaterializedViewSelect(selectNode ast.ResultSetNode) error {
 	if sel.SelectIntoOpt != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support SELECT INTO")
 	}
+	// DEFAULT(col) can change without generating log rows. FAST refresh also
+	// evaluates the predicate against the log, which has its own column defaults.
+	if !ast.Walk(sel, defaultExprChecker{}) {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support DEFAULT(column) expressions")
+	}
 	if sel.From == nil || sel.From.TableRefs == nil || sel.From.TableRefs.Right != nil {
 		return nil
 	}
@@ -56,6 +78,52 @@ func CheckMaterializedViewSelect(selectNode ast.ResultSetNode) error {
 	}
 	if tbl.TableSample != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support TABLESAMPLE")
+	}
+	return nil
+}
+
+type defaultExprChecker struct{}
+
+func (defaultExprChecker) Enter(ast.Node) bool { return false }
+
+func (defaultExprChecker) Leave(n ast.Node) bool {
+	_, isDefault := n.(*ast.DefaultExpr)
+	return !isDefault
+}
+
+// CheckVirtualColumnDefaults rejects DEFAULT(column) reachable through virtual
+// columns used by the view. Stored values are not recomputed when a default changes.
+func CheckVirtualColumnDefaults(cols map[string]*model.ColumnInfo, usedCols map[string]struct{}) error {
+	checked := make(map[string]struct{})
+	var check func(string) error
+	check = func(name string) error {
+		col := cols[name]
+		if col == nil || !col.IsVirtualGenerated() {
+			return nil
+		}
+		if _, ok := checked[name]; ok {
+			return nil
+		}
+		checked[name] = struct{}{}
+		// Dependences records references to other columns but omits DEFAULT's argument.
+		expr, err := generatedexpr.ParseExpression(col.GeneratedExprString)
+		if err != nil {
+			return err
+		}
+		if !ast.Walk(expr, defaultExprChecker{}) {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support DEFAULT(column) in virtual generated column %s", col.Name.O)
+		}
+		for dep := range col.Dependences {
+			if err := check(dep); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for name := range usedCols {
+		if err := check(name); err != nil {
+			return err
+		}
 	}
 	return nil
 }

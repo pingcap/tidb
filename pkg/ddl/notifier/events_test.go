@@ -85,6 +85,14 @@ func TestMVAlterEventConstructors(t *testing.T) {
 	require.Equal(t, model.ActionAlterMaterializedViewRefresh, alterMVRefresh.GetType())
 	require.Same(t, mvTbl, alterMVRefresh.GetAlterMaterializedViewRefreshInfo())
 	require.Same(t, oldMVTbl, alterMVRefresh.inner.OldTableInfo)
+	alterMVRefresh.SetMViewScheduleVersion(42, 101)
+	data, err := alterMVRefresh.MarshalJSON()
+	require.NoError(t, err)
+	var event SchemaChangeEvent
+	require.NoError(t, event.UnmarshalJSON(data))
+	jobID, ver := event.GetMViewScheduleVersion()
+	require.Equal(t, int64(42), jobID)
+	require.Equal(t, int64(101), ver)
 
 	alterMVAttrs := NewAlterMaterializedViewAttributesEvent(mvTbl, oldMVTbl)
 	require.Equal(t, model.ActionAlterMaterializedViewAttributes, alterMVAttrs.GetType())
@@ -96,9 +104,64 @@ func TestMVAlterEventConstructors(t *testing.T) {
 	require.Same(t, mlogTbl, alterMLogPurge.GetAlterMaterializedViewLogPurgeInfo())
 	require.Same(t, oldMLogTbl, alterMLogPurge.inner.OldTableInfo)
 
-	cutover := NewMViewRefreshOutOfPlaceCutoverEvent(mvTbl, oldMVTbl)
+	cutover := NewMViewRefreshOutOfPlaceCutoverEvent(mvTbl, oldMVTbl, mlogTbl, oldMLogTbl)
 	require.Equal(t, model.ActionMViewRefreshOutOfPlaceCutover, cutover.GetType())
 	newTableInfo, oldTableInfo := cutover.GetMViewRefreshOutOfPlaceCutoverInfo()
 	require.Same(t, mvTbl, newTableInfo)
 	require.Same(t, oldMVTbl, oldTableInfo)
+	newMLogInfo, oldMLogInfo := cutover.GetMViewRefreshOutOfPlaceCutoverMLogInfo()
+	require.Same(t, mlogTbl, newMLogInfo)
+	require.Same(t, oldMLogTbl, oldMLogInfo)
+	encoded, err := cutover.MarshalJSON()
+	require.NoError(t, err)
+	var decoded SchemaChangeEvent
+	require.NoError(t, decoded.UnmarshalJSON(encoded))
+	newMLogInfo, oldMLogInfo = decoded.GetMViewRefreshOutOfPlaceCutoverMLogInfo()
+	require.Equal(t, mlogTbl, newMLogInfo)
+	require.Equal(t, oldMLogTbl, oldMLogInfo)
+	withoutLog := NewMViewRefreshOutOfPlaceCutoverEvent(mvTbl, oldMVTbl, nil, nil)
+	newMLogInfo, oldMLogInfo = withoutLog.GetMViewRefreshOutOfPlaceCutoverMLogInfo()
+	require.Nil(t, newMLogInfo)
+	require.Nil(t, oldMLogInfo)
+}
+
+func TestDropSchemaEventMiniTableInfo(t *testing.T) {
+	table := &model.TableInfo{
+		ID:   101,
+		Name: ast.NewCIStr("partitioned"),
+		Partition: &model.PartitionInfo{
+			Definitions: []model.PartitionDefinition{
+				{ID: 201, Name: ast.NewCIStr("p0")},
+				{ID: 202, Name: ast.NewCIStr("p1")},
+			},
+		},
+	}
+
+	miniTable := NewMiniTableInfoForSchemaEvent(table)
+	require.Equal(t, &MiniTableInfoForSchemaEvent{
+		ID:   101,
+		Name: ast.NewCIStr("partitioned"),
+		Partitions: []*MiniPartitionInfoForSchemaEvent{
+			{ID: 201, Name: ast.NewCIStr("p0")},
+			{ID: 202, Name: ast.NewCIStr("p1")},
+		},
+	}, miniTable)
+
+	tables := []*MiniTableInfoForSchemaEvent{
+		miniTable,
+		NewMiniTableInfoForSchemaEvent(&model.TableInfo{ID: 102, MaterializedView: &model.MaterializedViewInfo{}}),
+		NewMiniTableInfoForSchemaEvent(&model.TableInfo{ID: 103, MaterializedViewLog: &model.MaterializedViewLogInfo{}}),
+	}
+	event := NewDropSchemaEvent(&model.DBInfo{ID: 1, Name: ast.NewCIStr("test")}, tables)
+	data, err := event.MarshalJSON()
+	require.NoError(t, err)
+	var decoded SchemaChangeEvent
+	require.NoError(t, decoded.UnmarshalJSON(data))
+	miniDBInfo := decoded.GetDropSchemaInfo()
+	require.Equal(t, int64(1), miniDBInfo.ID)
+	require.Equal(t, ast.NewCIStr("test"), miniDBInfo.Name)
+	require.Equal(t, tables, miniDBInfo.Tables)
+	require.False(t, miniDBInfo.Tables[0].IsMVOrMLog)
+	require.True(t, miniDBInfo.Tables[1].IsMVOrMLog)
+	require.True(t, miniDBInfo.Tables[2].IsMVOrMLog)
 }

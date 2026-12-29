@@ -44,6 +44,7 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor"
 	"github.com/pingcap/tidb/pkg/dxf/importinto"
+	"github.com/pingcap/tidb/pkg/dxf/importinto/taskkey"
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/ingestor/ingestctrl"
@@ -106,7 +107,15 @@ func (s *mockGCSSuite) TestImportIntoPrivilegePositiveCase() {
 	s.tk.MustQuery(sql)
 	s.tk.MustQuery("select * from t").Check(testkit.Rows("1 test1 11", "2 test2 22"))
 	if kerneltype.IsClassic() {
-		// works even SEM enabled
+		// The suite allows the emulator endpoint; clear that exception to check
+		// the rejection path under SEM.
+		s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+		originalAllowedEndpoints := s.tk.MustQuery("select @@global.tidb_cloud_storage_allowed_endpoints").Rows()[0][0]
+		s.tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = ''")
+		s.T().Cleanup(func() {
+			s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+			s.tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = ?", originalAllowedEndpoints)
+		})
 		sem.Enable()
 		s.T().Cleanup(func() {
 			sem.Disable()
@@ -114,7 +123,10 @@ func (s *mockGCSSuite) TestImportIntoPrivilegePositiveCase() {
 		s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
 		s.tk.MustExec("truncate table t")
 		s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "test_import_into", Hostname: "localhost"}, nil, nil, nil))
-		s.tk.MustQuery(sql)
+		s.ErrorContains(s.tk.ExecToErr(sql), "storage endpoint is not allowed by tidb_cloud_storage_allowed_endpoints")
+		// Route the default GCS client to this test's emulator.
+		s.T().Setenv("STORAGE_EMULATOR_HOST", s.server.URL())
+		s.tk.MustQuery("import into t FROM 'gs://privilege-test/db.tbl.*.csv'")
 		s.tk.MustQuery("select * from t").Check(testkit.Rows("1 test1 11", "2 test2 22"))
 
 		sem.Disable()
@@ -766,6 +778,48 @@ func (s *mockGCSSuite) TestOtherCharset() {
 	))
 }
 
+func (s *mockGCSSuite) TestBinaryCharset() {
+	s.prepareAndUseDB("load_binary_charset")
+	s.tk.MustExec(`CREATE TABLE t (
+		id INT PRIMARY KEY, img BLOB, sig VARBINARY(8), fixed BINARY(8),
+		bits BIT(16), txt VARCHAR(32)
+		) CHARACTER SET utf8mb4;`)
+
+	for _, tc := range []struct {
+		charset, raw, text, expected string
+	}{
+		{
+			charset: "latin1", raw: "\xa9J\x8f\xe5\xcc\xb1", text: "\xe9",
+			expected: "A94A8FE5CCB1 A94A8FE5CCB1 A94A8FE5CCB10000 FFFE C3A9",
+		},
+		{
+			charset: "gbk", raw: "\x89PNG\x1a", text: "\xd6\xd0\xce\xc4",
+			expected: "89504E471A 89504E471A 89504E471A000000 FFFE E4B8ADE69687",
+		},
+		{
+			charset: "gb18030", raw: "\x81\x30\x81\x30", text: "\x81\x30\x81\x30",
+			expected: "81308130 81308130 8130813000000000 FFFE C280",
+		},
+	} {
+		s.Run(tc.charset, func() {
+			s.tk.MustExec("TRUNCATE TABLE t")
+			s.server.CreateObject(fakestorage.Object{
+				ObjectAttrs: fakestorage.ObjectAttrs{
+					BucketName: "test-load-binary-charset",
+					Name:       tc.charset + ".csv",
+				},
+				Content: []byte(fmt.Sprintf("%s,%s,\xff\xfe,%s,%s,1\n", tc.raw, tc.text, tc.raw, tc.raw)),
+			})
+			sql := fmt.Sprintf(`IMPORT INTO t (img,@text,bits,fixed,sig,id) SET txt=@text
+				FROM 'gs://test-load-binary-charset/%s.csv?endpoint=%s' WITH character_set='%s'`,
+				tc.charset, gcsEndpoint, tc.charset)
+			s.tk.MustQuery(sql)
+			s.tk.MustQuery("SELECT HEX(img), HEX(sig), HEX(fixed), HEX(bits), HEX(txt) FROM t").
+				Check(testkit.Rows(tc.expected))
+		})
+	}
+}
+
 func (s *mockGCSSuite) TestMaxWriteSpeed() {
 	if kerneltype.IsNextGen() {
 		s.T().Skip("we don't need to limit write speed with next-gen")
@@ -919,7 +973,7 @@ func (s *mockGCSSuite) TestColumnsAndUserVars() {
 func (s *mockGCSSuite) checkTaskMetaRedacted(jobID int64) {
 	taskManager, err := storage.GetTaskManager()
 	s.NoError(err)
-	taskKey := importinto.TaskKey(jobID)
+	taskKey := taskkey.ForJob(jobID)
 	ctx := context.Background()
 	ctx = util.WithInternalSourceType(ctx, "taskManager")
 	task, err2 := taskManager.GetTaskByKeyWithHistory(ctx, taskKey)
@@ -1453,7 +1507,7 @@ func (s *mockGCSSuite) TestImportIntoWithMockDataSize() {
 	defer setAmplifyFactorFn(1)
 	s.tk.MustExec("create table t (a int, b int);")
 	checkResourceParamFn := func(jobID int64, thread, maxNode int) {
-		taskKey := importinto.TaskKey(jobID)
+		taskKey := taskkey.ForJob(jobID)
 		taskRows := s.tk.MustQuery(`
 			with global_tasks as (
 				select id, max_node_count from mysql.tidb_global_task where task_key = ?

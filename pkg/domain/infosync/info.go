@@ -364,6 +364,25 @@ func GetAllServerInfo(ctx context.Context) (map[string]*serverinfo.ServerInfo, e
 	return is.svrInfoSyncer.GetAllServerInfo(ctx)
 }
 
+// CheckAffinityTableGroupSupported returns ErrAffinityTableGroupUnavailable unless
+// every TiDB node advertises support for affinity table groups. Errors of reading
+// the server info are returned as they are, so that callers can retry them.
+func CheckAffinityTableGroupSupported(ctx context.Context) error {
+	servers, err := GetAllServerInfo(ctx)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if len(servers) == 0 {
+		return dbterror.ErrAffinityTableGroupUnavailable.GenWithStackByArgs("cannot determine whether all TiDB nodes support them")
+	}
+	for _, server := range servers {
+		if server == nil || !server.AffinityTableGroup {
+			return dbterror.ErrAffinityTableGroupUnavailable.GenWithStackByArgs("some TiDB nodes do not support them")
+		}
+	}
+	return nil
+}
+
 // UpdateServerLabel updates the server label for global info syncer.
 func UpdateServerLabel(ctx context.Context, labels map[string]string) error {
 	is, err := getGlobalInfoSyncer()
@@ -446,6 +465,9 @@ func pdResponseHandler(resp *http.Response, res any) error {
 	defer func() { terror.Log(resp.Body.Close()) }()
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
+		if resp.StatusCode != http.StatusOK {
+			return &pdHTTPStatusError{error: err, statusCode: resp.StatusCode}
+		}
 		return err
 	}
 	if resp.StatusCode == http.StatusOK {
@@ -460,10 +482,20 @@ func pdResponseHandler(resp *http.Response, res any) error {
 		zap.String("url", resp.Request.URL.RequestURI()),
 		zap.Int("http status", resp.StatusCode),
 	)
-	if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusPreconditionFailed {
-		return ErrHTTPServiceError.FastGen("%s", bodyBytes)
+	// Placement and other PD callers rely on the legacy handling of these
+	// statuses. Affinity requests need to distinguish them from success.
+	if !isAffinityGroupAPIPath(resp.Request.URL.Path) &&
+		(resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusPreconditionFailed) {
+		return nil
 	}
-	return nil
+	return &pdHTTPStatusError{
+		error:      ErrHTTPServiceError.FastGen("%s", bodyBytes),
+		statusCode: resp.StatusCode,
+	}
+}
+
+func isAffinityGroupAPIPath(reqPath string) bool {
+	return reqPath == pdhttp.AffinityGroups || strings.HasSuffix(reqPath, pdhttp.AffinityGroups) || strings.Contains(reqPath, pdhttp.AffinityGroups+"/")
 }
 
 // GetAllRuleBundles is used to get all rule bundles from PD It is used to load full rules from PD while fullload infoschema.

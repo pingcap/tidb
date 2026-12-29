@@ -118,6 +118,17 @@ func TestCreateMaterializedViewLogNameLengthByRune(t *testing.T) {
 	tk.MustExec("use test")
 
 	maxBaseNameLen := mysql.MaxTableNameLength - len([]rune(model.MaterializedViewLogTableNamePrefix))
+	asciiBaseName := strings.Repeat("t", mysql.MaxTableNameLength)
+	asciiMLogName := model.MaterializedViewLogTableNamePrefix + strings.Repeat("t", maxBaseNameLen)
+	require.Equal(t, asciiMLogName, model.MaterializedViewLogTableName(ast.NewCIStr(asciiBaseName)).O)
+	tk.MustExec(fmt.Sprintf("create table `%s` (id int primary key)", asciiBaseName))
+	tk.MustExec(fmt.Sprintf("create materialized view log on `%s` (id)", asciiBaseName))
+	tk.MustQuery(fmt.Sprintf("select table_name from information_schema.tables where table_schema='test' and table_name='%s'", asciiMLogName)).Check(testkit.Rows(asciiMLogName))
+	tk.MustExec(fmt.Sprintf("insert into `%s` values (1)", asciiBaseName))
+	tk.MustQuery(fmt.Sprintf("select id, `_MLOG$_DML_TYPE`, `_MLOG$_OLD_NEW` from `%s`", asciiMLogName)).Check(testkit.Rows("1 I 1"))
+	tk.MustExec(fmt.Sprintf("drop materialized view log on `%s`", asciiBaseName))
+	tk.MustQuery(fmt.Sprintf("select table_name from information_schema.tables where table_schema='test' and table_name='%s'", asciiMLogName)).Check(testkit.Rows())
+
 	maxName := strings.Repeat("表", maxBaseNameLen)
 	maxMLogName := model.MaterializedViewLogTableName(ast.NewCIStr(maxName)).O
 	require.Equal(t, mysql.MaxTableNameLength, len([]rune(maxMLogName)))
@@ -130,6 +141,10 @@ func TestCreateMaterializedViewLogNameLengthByRune(t *testing.T) {
 	tk.MustExec(fmt.Sprintf("create table `%s` (a int)", tooLongName))
 	err := tk.ExecToErr(fmt.Sprintf("create materialized view log on `%s` (a)", tooLongName))
 	require.ErrorContains(t, err, "already exists")
+
+	tk.MustExec(fmt.Sprintf("drop materialized view log on `%s`", maxName))
+	tk.MustExec(fmt.Sprintf("create materialized view log on `%s` (a)", tooLongName))
+	tk.MustQuery(fmt.Sprintf("select count(*) from information_schema.tables where table_schema='test' and table_name='%s'", maxMLogName)).Check(testkit.Rows("1"))
 }
 
 func TestCreateMaterializedViewLogPurgeExprTypeValidation(t *testing.T) {
@@ -145,8 +160,29 @@ func TestCreateMaterializedViewLogPurgeExprTypeValidation(t *testing.T) {
 	require.ErrorContains(t, err, "PURGE START WITH expression must return DATE/DATETIME/TIMESTAMP")
 	err = tk.ExecToErr("create materialized view log on t (a) purge next 600")
 	require.ErrorContains(t, err, "PURGE NEXT expression must return DATE/DATETIME/TIMESTAMP")
+	err = tk.ExecToErr("create materialized view log on t (a) purge start with if(schema() = 'test', current_date, null) next now() + interval 1 hour")
+	require.ErrorContains(t, err, "PURGE START WITH expression cannot use session-dependent function SCHEMA()")
+	err = tk.ExecToErr("create materialized view log on t (a) purge start with if(release_all_locks() = 0, now(), null) next now() + interval 1 hour")
+	require.ErrorContains(t, err, "PURGE START WITH expression cannot use session-dependent function RELEASE_ALL_LOCKS()")
+	err = tk.ExecToErr("create materialized view log on t (a) purge start with if(benchmark(1, 1) = 0, now(), null) next now() + interval 1 hour")
+	require.ErrorContains(t, err, "PURGE START WITH expression cannot use function BENCHMARK()")
+	err = tk.ExecToErr("create materialized view log on t (a) purge start with if(true, now(), tidb_bounded_staleness(now(), now())) next now() + interval 1 hour")
+	require.ErrorContains(t, err, "PURGE START WITH expression cannot use functions that require additional session or server state")
+	const badTime = "date_add(now(), interval json_length('invalid') second)"
+	for _, schedule := range []string{
+		"start with now() + interval 1 hour next " + badTime,
+		"start with cast(null as datetime) next " + badTime,
+		"next " + badTime,
+		"start with " + badTime + " next now()",
+	} {
+		err = tk.ExecToErr("create materialized view log on t (a) purge " + schedule)
+		require.ErrorContains(t, err, "Invalid JSON text")
+	}
+	require.Empty(t, tk.MustQuery("admin show ddl jobs where JOB_TYPE='create materialized view log'").Rows())
 	tk.MustExec("create table t_date_schedule (a int)")
 	tk.MustExec("create materialized view log on t_date_schedule (a) purge next cast('2030-01-02' as date)")
+	tk.MustExec("create table t_current_date_schedule (a int)")
+	tk.MustExec("create materialized view log on t_current_date_schedule (a) purge start with current_date next date_add(now(), interval 1 hour)")
 	tk.MustExec("create materialized view log on t (a) purge start with now() next date_add(now(), interval 1 hour)")
 }
 
@@ -204,11 +240,30 @@ func TestAlterMaterializedViewLogPurgeExprTypeValidation(t *testing.T) {
 	err = tk.ExecToErr("alter materialized view log on t purge next 300")
 	require.ErrorContains(t, err, "PURGE NEXT expression must return DATE/DATETIME/TIMESTAMP")
 
+	err = tk.ExecToErr("alter materialized view log on t purge next if(@@session.time_zone = 'UTC', now(), current_date)")
+	require.ErrorContains(t, err, "PURGE NEXT expression cannot reference variables")
+	err = tk.ExecToErr("alter materialized view log on t purge next if(tidb_current_tso() is null, current_date, now())")
+	require.ErrorContains(t, err, "PURGE NEXT expression cannot use functions that require additional session or server state")
+
+	tk.MustExec("create sequence test.s")
+	for _, tc := range []struct{ call, name string }{
+		{"nextval(test.s)", "NEXTVAL"},
+		{"next value for test.s", "NEXTVAL"},
+		{"setval(test.s, 100)", "SETVAL"},
+	} {
+		t.Run(tc.call, func(t *testing.T) {
+			err := tk.ExecToErr(fmt.Sprintf("alter materialized view log on t purge next if(%s > 0, now() + interval 1 hour, null)", tc.call))
+			require.ErrorContains(t, err, "PURGE NEXT expression cannot use function "+tc.name+"()")
+		})
+	}
+	tk.MustQuery("select nextval(test.s)").Check(testkit.Rows("1"))
+
 	err = tk.ExecToErr("alter materialized view log on t purge immediate")
 	require.ErrorContains(t, err, "PURGE IMMEDIATE is not supported for ALTER MATERIALIZED VIEW LOG")
 
 	tk.MustExec("alter materialized view log on t purge next cast('2030-01-02' as date)")
-	tk.MustExec("alter materialized view log on t purge start with now() next date_add(now(), interval 1 hour)")
+	tk.MustExec("alter materialized view log on t purge start with current_date next date_add(now(), interval 1 hour)")
+	tk.MustExec("alter materialized view log on t purge start with now() next now() + interval 1 hour")
 }
 
 func TestCreateMaterializedViewLogPurgeInfoNextUnixSecondsDerivation(t *testing.T) {
@@ -246,6 +301,10 @@ func TestCreateMaterializedViewLogPurgeInfoNextUnixSecondsDerivation(t *testing.
 		"select NEXT_PURGE_UNIX_SECONDS is null from mysql.tidb_mlog_purge_info where MLOG_ID = %d",
 		mlogNoScheduleID,
 	)).Check(testkit.Rows("1"))
+
+	tk.MustExec("create table t_purge_null_start (a int)")
+	tk.MustExec("create materialized view log on t_purge_null_start (a) purge start with cast(null as datetime) next now() + interval 1 hour")
+	tk.MustQuery(fmt.Sprintf("select NEXT_PURGE_UNIX_SECONDS is null from mysql.tidb_mlog_purge_info where MLOG_ID = %d", getMLogID("t_purge_null_start"))).Check(testkit.Rows("1"))
 
 	tk.MustExec("create table t_purge_near_now (a int)")
 	tk.MustExec("create materialized view log on t_purge_near_now (a) purge start with now() next date_add(now(), interval 40 minute)")
@@ -287,12 +346,12 @@ func TestCreateMaterializedViewLogRejectNonBaseObject(t *testing.T) {
 		{"create materialized view log on gt (a)", "gt"},
 		{"create materialized view log on mysql.user (User)", "user"},
 		{"create materialized view log on information_schema.tables (TABLE_SCHEMA)", "tables"},
-		{"create materialized view log on mv (a, cnt)", "mv"},
 	} {
 		err := tk.ExecToErr(testCase.sql)
 		require.Error(t, err, testCase.sql)
 		require.Contains(t, err.Error(), "is not BASE TABLE")
 	}
+	tk.MustExec("create materialized view log on mv (a, cnt)")
 	tk.MustExec("create table t_mlog_base (a int)")
 	tk.MustExec("create materialized view log on t_mlog_base (a)")
 	err := tk.ExecToErr("create materialized view log on `$mlog$t_mlog_base` (a)")
@@ -452,16 +511,33 @@ func TestAlterMaterializedViewLogPurgeScheduleUTC(t *testing.T) {
 	initialPurgeScheduleSQLMode := info.PurgeScheduleSQLMode
 
 	tk.MustExec("set time_zone = '+08:00'")
+	// The result type is DATETIME, but evaluating the interval fails.
+	const badTime = "date_add(now(), interval json_length('invalid') second)"
+	for _, schedule := range []string{
+		"next " + badTime,
+		"start with " + badTime + " next now()",
+		"start with now() next " + badTime,
+		"start with now() + interval 1 hour next " + badTime,
+		"start with cast(null as datetime) next " + badTime,
+	} {
+		tk.MustGetErrCode("alter materialized view log on t purge "+schedule, mysql.ErrInvalidJSONText)
+	}
+	require.Empty(t, tk.MustQuery("admin show ddl jobs where JOB_TYPE='alter materialized view log purge'").Rows())
+	_, unchanged := getMLog()
+	require.Equal(t, info.PurgeNext, unchanged.PurgeNext)
+	require.Empty(t, unchanged.PurgeStartWith)
+	tk.MustQuery("select @@time_zone").Check(testkit.Rows("+08:00"))
+
 	tk.MustExec("alter materialized view log on t purge")
 	_, info = getMLog()
 	require.Equal(t, initialPurgeScheduleSQLMode, info.PurgeScheduleSQLMode)
 	require.Empty(t, info.PurgeNext)
 
 	tk.MustExec("set sql_mode = 'PIPES_AS_CONCAT'")
-	tk.MustExec("alter materialized view log on t purge next cast('2030-01-02 10:00:00' as datetime)")
+	tk.MustExec("alter materialized view log on t purge next cast(date_add('2030-01-01', interval (1 || 2) day) as datetime)")
 	_, info = getMLog()
 	require.Equal(t, tk.Session().GetSessionVars().SQLMode, info.PurgeScheduleSQLMode)
-	tk.MustQuery("select NEXT_PURGE_UNIX_SECONDS = 1893578400 from mysql.tidb_mlog_purge_info where MLOG_ID = " + strconv.FormatInt(mlogTable.ID, 10)).Check(testkit.Rows("1"))
+	tk.MustQuery("select NEXT_PURGE_UNIX_SECONDS = TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', '2030-01-13 00:00:00') from mysql.tidb_mlog_purge_info where MLOG_ID = " + strconv.FormatInt(mlogTable.ID, 10)).Check(testkit.Rows("1"))
 
 	tk.MustExec("set time_zone = 'America/Los_Angeles'")
 	tk.MustExec("alter materialized view log on t purge next cast('2021-03-14 02:30:00' as datetime)")
@@ -490,7 +566,13 @@ func TestAlterMaterializedViewLogAddColumnRejectsInvalidColumns(t *testing.T) {
 	require.ErrorContains(t, err, "ALTER MATERIALIZED VIEW LOG does not support BLOB column b")
 	err = tk.ExecToErr("alter materialized view log on t_add_mlog_unsupported add column (j)")
 	require.ErrorContains(t, err, "ALTER MATERIALIZED VIEW LOG does not support JSON column j")
+	tk.MustExec("insert into t_add_mlog_unsupported (id, g1) values (1, 10)")
 	tk.MustExec("alter materialized view log on t_add_mlog_unsupported add column (g2)")
+	tk.MustExec("update t_add_mlog_unsupported set g1 = 20 where id = 1")
+	tk.MustQuery("select id, g2, `_MLOG$_DML_TYPE`, `_MLOG$_OLD_NEW` from `$mlog$t_add_mlog_unsupported` where `_MLOG$_DML_TYPE` = 'U'").Sort().Check(testkit.Rows(
+		"1 11 U -1",
+		"1 21 U 1",
+	))
 }
 
 func TestAlterMaterializedViewLogAddColumnCopiesBaseColumnMetadata(t *testing.T) {

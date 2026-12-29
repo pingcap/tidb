@@ -40,6 +40,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/server"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -291,6 +292,54 @@ func TestSetTiFlashReplicaForAddGBKColumn(t *testing.T) {
 	tk.MustGetErrCode("alter table tgb18030 add column c1 varchar(10);", errno.ErrUnsupportedDDLOperation)
 	tk.MustGetErrCode("alter table tgb18030 add column c1 varchar(10), add column c2 varchar(10);", errno.ErrUnsupportedDDLOperation)
 	tk.MustExec("alter table tgb18030 add column c1 varchar(10) character set utf8;")
+}
+
+func TestSetTiFlashReplicaForGeometryColumn(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomainWithSchemaLease(t, tiflashReplicaLease, mockstore.WithMockTiFlash(1))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	// TiFlash does not support geometry, so a geometry column can't be added to a table
+	// with a TiFlash replica, and a table with one can't get a replica.
+	tk.MustExec("create table t (id int);")
+	tk.MustExec("alter table t set tiflash replica 1;")
+	tbl := external.GetTableByName(t, tk, "test", "t")
+	require.NotNil(t, tbl.Meta().TiFlashReplica)
+	require.Equal(t, uint64(1), tbl.Meta().TiFlashReplica.Count)
+	tk.MustGetErrMsg("alter table t add column g point;", "[ddl:8200]unsupported add column 'g' when altering 't' with TiFlash replicas and geometry type")
+	tk.MustGetErrCode("alter table t add column c int, add column g geometry srid 0;", errno.ErrUnsupportedDDLOperation)
+	tk.MustExec("alter table t add column c int;")
+
+	tk.MustExec("create table tgeo (id int, g geometry);")
+	tk.MustGetErrMsg("alter table tgeo set tiflash replica 1;", "[ddl:8200]Unsupported `set TiFlash replica` settings for table contains geometry column 'g'")
+	tk.MustGetErrMsg("alter table tgeo set tiflash replica 0;", "[ddl:8200]Unsupported `set TiFlash replica` settings for table contains geometry column 'g'")
+	tbl = external.GetTableByName(t, tk, "test", "tgeo")
+	require.Nil(t, tbl.Meta().TiFlashReplica)
+
+	// The job checks again, for a statement that checked the table before the column was added.
+	db, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
+	require.True(t, ok)
+	tk.Session().SetValue(sessionctx.QueryString, "skip")
+	for _, count := range []uint64{1, 0} {
+		job := &model.Job{
+			Version:    model.GetJobVerInUse(),
+			SchemaID:   db.ID,
+			TableID:    tbl.Meta().ID,
+			SchemaName: "test",
+			TableName:  "tgeo",
+			Type:       model.ActionSetTiFlashReplica,
+			BinlogInfo: &model.HistoryInfo{},
+		}
+		args := &model.SetTiFlashReplicaArgs{TiflashReplica: ast.TiFlashReplicaSpec{Count: count}}
+		err := dom.DDLExecutor().(ddl.ExecutorForTest).DoDDLJobWrapper(tk.Session(), ddl.NewJobWrapperWithArgs(job, args, true))
+		if count > 0 {
+			require.True(t, dbterror.ErrUnsupportedTiFlashOperationForGeometryTable.Equal(err), "%v", err)
+		} else {
+			require.NoError(t, err)
+		}
+		tbl = external.GetTableByName(t, tk, "test", "tgeo")
+		require.Nil(t, tbl.Meta().TiFlashReplica)
+	}
 }
 
 func TestSetTableFlashReplicaForSystemTable(t *testing.T) {

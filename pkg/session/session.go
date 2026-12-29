@@ -28,7 +28,6 @@ import (
 	"fmt"
 	"iter"
 	"maps"
-	"math"
 	"math/rand"
 	"regexp"
 	"runtime/pprof"
@@ -55,6 +54,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/domain/sqlsvrapi"
+	dxfautoanalyze "github.com/pingcap/tidb/pkg/dxf/autoanalyze"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor"
@@ -124,6 +124,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/backoff"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/coldpath"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
@@ -152,12 +153,12 @@ import (
 	"github.com/tikv/client-go/v2/trace"
 	"github.com/tikv/client-go/v2/txnkv/transaction"
 	tikvutil "github.com/tikv/client-go/v2/util"
-	gouberatomic "go.uber.org/atomic"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
 
 func init() {
+	ddl.InferMaterializedViewSchema = plannercore.InferMaterializedViewSchema
 	executor.CreateSession = func(ctx sessionctx.Context) (sessionctx.Context, error) {
 		return CreateSession(ctx.GetStore())
 	}
@@ -174,6 +175,10 @@ type stmtRecord struct {
 	st      sqlexec.Statement
 	stmtCtx *stmtctx.StatementContext
 }
+
+const internalAdvisoryLockOwnerIDBase = uint64(1) << 32
+
+var internalAdvisoryLockOwnerIDAlloc atomic.Uint64
 
 // StmtHistory holds all histories of statements in a txn.
 type StmtHistory struct {
@@ -196,7 +201,7 @@ func (h *StmtHistory) Count() int {
 
 type session struct {
 	// processInfo is used by ShowProcess(), and should be modified atomically.
-	processInfo atomic.Pointer[sessmgr.ProcessInfo]
+	processInfo sessionProcessInfo
 	txn         LazyTxn
 
 	mu struct {
@@ -206,6 +211,13 @@ type session struct {
 
 	currentCtx  context.Context // only use for runtime.trace, Please NEVER use it.
 	currentPlan base.Plan
+	// Only the session's transaction owner accesses this encoding. Reads can
+	// share a start TS. The commit hook overwrites LastTxnInfo independently.
+	lastTxnInfoBeforeCommit struct {
+		scope   string
+		startTS uint64
+		encoded string
+	}
 
 	// dom is *domain.Domain, use `any` to avoid import cycle.
 	// cross keyspace session doesn't have domain set.
@@ -256,6 +268,8 @@ type session struct {
 
 	// Contains a list of sessions used to collect advisory locks.
 	advisoryLocks map[string]*advisoryLock
+	// advisoryLockOwnerID caches a stable non-zero owner ID for advisory locking.
+	advisoryLockOwnerID atomic.Uint64
 
 	extensions *extension.SessionExtensions
 
@@ -503,7 +517,9 @@ func (s *session) FieldList(tableName string) ([]*resolve.ResultField, error) {
 }
 
 // TxnInfo returns a pointer to a *copy* of the internal TxnInfo, thus is *read only*
-// Process field may not initialize if this is a session used internally.
+// It returns nil without an active transaction. Otherwise ProcessInfo includes
+// related tables even for internal sessions without a process-list entry; their
+// connection identity fields may be zero-valued.
 func (s *session) TxnInfo() *txninfo.TxnInfo {
 	s.txn.mu.RLock()
 	// Copy on read to get a snapshot, this API shouldn't be frequently called.
@@ -514,17 +530,21 @@ func (s *session) TxnInfo() *txninfo.TxnInfo {
 		return nil
 	}
 
-	processInfo := s.ShowProcess()
-	if processInfo == nil {
-		return &txnInfo
+	// Transaction scans need only the identity, even when a plan is pending.
+	// Internal sessions without a process-list entry still need their access set.
+	txnInfo.ProcessInfo = &txninfo.ProcessInfo{RelatedTableIDs: make(map[int64]struct{})}
+	s.processInfo.mu.Lock()
+	if pi := s.processInfo.current; pi != nil {
+		txnInfo.ProcessInfo.ConnectionID = pi.ID
+		txnInfo.ProcessInfo.Username = pi.User
+		txnInfo.ProcessInfo.CurrentDB = pi.DB
 	}
-	txnInfo.ProcessInfo = &txninfo.ProcessInfo{
-		ConnectionID:    processInfo.ID,
-		Username:        processInfo.User,
-		CurrentDB:       processInfo.DB,
-		RelatedTableIDs: make(map[int64]struct{}),
-	}
+	s.processInfo.mu.Unlock()
 	s.GetSessionVars().GetRelatedTableForMDL().Range(func(key, _ any) bool {
+		txnInfo.ProcessInfo.RelatedTableIDs[key.(int64)] = struct{}{}
+		return true
+	})
+	s.GetSessionVars().GetRelatedTableForReadOnly().Range(func(key, _ any) bool {
 		txnInfo.ProcessInfo.RelatedTableIDs[key.(int64)] = struct{}{}
 		return true
 	})
@@ -532,7 +552,11 @@ func (s *session) TxnInfo() *txninfo.TxnInfo {
 }
 
 func (s *session) doCommit(ctx context.Context) error {
+	w, _ := s.sessionVars.StmtCtx.RunawayChecker.(kv.WriteRunawayPolicy)
 	if !s.txn.Valid() {
+		if w != nil {
+			return w.BeforeCommit(transaction.CommitCost{})
+		}
 		return nil
 	}
 
@@ -543,7 +567,24 @@ func (s *session) doCommit(ctx context.Context) error {
 	}()
 	// check if the transaction is read-only
 	if s.txn.IsReadOnly() {
+		if w != nil {
+			return w.BeforeCommit(transaction.CommitCost{})
+		}
 		return nil
+	}
+	if w != nil {
+		var stop func()
+		ctx, stop = w.CommitContext(ctx)
+		defer stop()
+		defer func() {
+			// A canceled preparation can still own pessimistic locks.
+			if ctx.Err() != nil && s.txn.Valid() {
+				s.RollbackTxn(context.WithoutCancel(ctx))
+			}
+		}()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	// check if the cluster is read-only
 	if !s.sessionVars.InRestrictedSQL && (vardef.RestrictedReadOnly.Load() || vardef.VarTiDBSuperReadOnly.Load()) {
@@ -552,7 +593,7 @@ func (s *session) doCommit(ctx context.Context) error {
 		// to prevent the case that a long running auto-commit statement is now trying to commit.
 		pm := privilege.GetPrivilegeManager(s)
 		roles := s.sessionVars.ActiveRoles
-		if pm != nil && !pm.HasExplicitlyGrantedDynamicPrivilege(roles, "RESTRICTED_REPLICA_WRITER_ADMIN", false) {
+		if pm != nil && !pm.HasExplicitlyGrantedDynamicPrivilege(roles, privilege.ReplicaWriterAdminPriv, false) {
 			s.RollbackTxn(ctx)
 			return plannererrors.ErrSQLInReadOnlyMode
 		}
@@ -817,6 +858,9 @@ func (s *session) doCommitWithRetry(ctx context.Context) error {
 	}()
 	if !s.txn.Valid() {
 		// If the transaction is invalid, maybe it has already been rolled back by the client.
+		if w, ok := s.sessionVars.StmtCtx.RunawayChecker.(kv.WriteRunawayPolicy); ok {
+			return w.BeforeCommit(transaction.CommitCost{})
+		}
 		return nil
 	}
 	isInternalTxn := false
@@ -1038,11 +1082,16 @@ func (s *session) RollbackTxn(ctx context.Context) {
 		)
 	}
 
-	s.setLastTxnInfoBeforeTxnEnd()
+	// A forced close can overlap statement finalization. Leave the last
+	// transaction info and its cache to the statement owner in that case.
+	closing := ctx.Value(inCloseSession{}) != nil
+	if !closing {
+		s.setLastTxnInfoBeforeTxnEnd()
+	}
 	if s.txn.Valid() {
 		terror.Log(s.txn.Rollback())
 	}
-	if ctx.Value(inCloseSession{}) == nil {
+	if !closing {
 		s.cleanRetryInfo()
 	}
 	s.txn.changeToInvalid()
@@ -1065,12 +1114,16 @@ func (s *session) setLastTxnInfoBeforeTxnEnd() {
 		return
 	}
 
-	lastTxnInfo, err := json.Marshal(transaction.TxnInfo{
-		TxnScope: txnCtx.TxnScope,
-		StartTS:  txnCtx.StartTS,
-	})
-	terror.Log(err)
-	s.GetSessionVars().LastTxnInfo = string(lastTxnInfo)
+	cached := &s.lastTxnInfoBeforeCommit
+	if cached.startTS != txnCtx.StartTS || cached.scope != txnCtx.TxnScope {
+		data, err := json.Marshal(transaction.TxnInfo{
+			TxnScope: txnCtx.TxnScope,
+			StartTS:  txnCtx.StartTS,
+		})
+		terror.Log(err)
+		cached.startTS, cached.scope, cached.encoded = txnCtx.StartTS, txnCtx.TxnScope, string(data)
+	}
+	s.sessionVars.LastTxnInfo = cached.encoded
 }
 
 func (s *session) GetClient() kv.Client {
@@ -1472,6 +1525,11 @@ func (s *session) SetGlobalSysVar(ctx context.Context, name string, value string
 			return err
 		}
 	}
+	if sv.Name == vardef.TiDBEnableAffinityTableGroup && variable.TiDBOptOn(value) {
+		if err = infosync.CheckAffinityTableGroupSupported(ctx); err != nil {
+			return err
+		}
+	}
 	if err = sv.SetGlobalFromHook(ctx, s.sessionVars, value, false); err != nil {
 		return err
 	}
@@ -1765,6 +1823,30 @@ func (s *session) ParseSQL(ctx context.Context, sql string, params ...parser.Par
 	return res, warn, err
 }
 
+// Most process updates are superseded without ever being observed. The
+// session may overwrite pending, but a pointer returned by ShowProcess must
+// remain valid after subsequent updates. All fields are protected by mu.
+type sessionProcessInfo struct {
+	mu       sync.Mutex
+	pending  sessmgr.ProcessInfo
+	snapshot plannercore.BriefPlanSnapshot
+	// current is nil, points at pending, or points at an observer-owned copy.
+	current *sessmgr.ProcessInfo
+}
+
+func (p *sessionProcessInfo) publish() *sessmgr.ProcessInfo {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.current == &p.pending {
+		p.current = p.pending.Clone()
+		if len(p.snapshot) > 0 {
+			p.current.BriefBinaryPlan = p.snapshot.Encode()
+			p.snapshot = nil
+		}
+	}
+	return p.current
+}
+
 func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecutionTime uint64) {
 	// If command == mysql.ComSleep, it means the SQL execution is finished. The processinfo is reset to SLEEP.
 	// If the SQL finished and the session is not in transaction, the current start timestamp need to reset to 0.
@@ -1799,13 +1881,14 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		sqlCPUUsages = nil
 	}
 
+	snapshot := plannercore.CaptureBriefPlan(p)
 	pi := sessmgr.ProcessInfo{
 		ID:                    s.sessionVars.ConnectionID,
 		Port:                  s.sessionVars.Port,
 		DB:                    s.sessionVars.CurrentDB,
 		Command:               command,
 		Plan:                  p,
-		BriefBinaryPlan:       plannercore.GetBriefBinaryPlan(p),
+		RedactPlanValues:      p != nil && s.sessionVars.StmtCtx.ReadsMaskedColumn,
 		RuntimeStatsColl:      s.sessionVars.StmtCtx.RuntimeStatsColl,
 		Time:                  t,
 		State:                 s.Status(),
@@ -1828,24 +1911,14 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		SessionAlias:          s.sessionVars.SessionAlias,
 		CursorTracker:         s.cursorTracker,
 	}
-	oldPi := s.ShowProcess()
-	if p == nil {
-		// Store the last valid plan when the current plan is nil.
-		// This is for `explain for connection` statement has the ability to query the last valid plan.
-		if oldPi != nil && oldPi.Plan != nil && len(oldPi.BriefBinaryPlan) > 0 {
-			pi.Plan = oldPi.Plan
-			pi.RuntimeStatsColl = oldPi.RuntimeStatsColl
-			pi.BriefBinaryPlan = oldPi.BriefBinaryPlan
-		}
+	// Bound the uncompressed bytes retained on an idle session.
+	const maxDeferredPlanSize = 4096
+	if len(snapshot) > maxDeferredPlanSize {
+		pi.BriefBinaryPlan = snapshot.Encode()
+		snapshot = nil
 	}
-	// Preserve the statement start time across process-info updates and retries.
-	if oldPi != nil && (oldPi.Info == pi.Info && oldPi.Command == pi.Command ||
-		s.sessionVars.RetryInfo.Retrying) {
-		pi.Time = oldPi.Time
-	}
-	if oldPi != nil && oldPi.CurTxnStartTS != 0 && oldPi.CurTxnStartTS == pi.CurTxnStartTS {
-		// Keep the last expensive txn log time, avoid print too many expensive txn logs.
-		pi.ExpensiveTxnLogTime = oldPi.ExpensiveTxnLogTime
+	if pi.RedactPlanValues {
+		pi.PlanExplainRows = plannercore.GetExplainRowsForPlan(p)
 	}
 	_, digest := s.sessionVars.StmtCtx.SQLDigest()
 	pi.Digest = digest.String()
@@ -1858,17 +1931,75 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		pi.User = s.sessionVars.User.Username
 		pi.Host = s.sessionVars.User.Hostname
 	}
-	s.processInfo.Store(&pi)
+	info := &s.processInfo
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	oldPi := info.current
+	if p == nil {
+		// Store the last valid plan when the current plan is nil.
+		// This is for `explain for connection` statement has the ability to query the last valid plan.
+		if oldPi != nil && oldPi.Plan != nil && (len(info.snapshot) > 0 || len(oldPi.BriefBinaryPlan) > 0 || len(oldPi.PlanExplainRows) > 0) {
+			pi.Plan = oldPi.Plan
+			pi.RuntimeStatsColl = oldPi.RuntimeStatsColl
+			pi.BriefBinaryPlan = oldPi.BriefBinaryPlan
+			snapshot = info.snapshot
+			pi.PlanExplainRows = oldPi.PlanExplainRows
+			pi.RedactPlanValues = oldPi.RedactPlanValues
+		}
+	}
+	// Preserve the statement start time across process-info updates and retries.
+	if oldPi != nil && (oldPi.Info == pi.Info && oldPi.Command == pi.Command ||
+		s.sessionVars.RetryInfo.Retrying) {
+		pi.Time = oldPi.Time
+	}
+	if oldPi != nil && oldPi.CurTxnStartTS != 0 && oldPi.CurTxnStartTS == pi.CurTxnStartTS {
+		// Keep the last expensive txn log time, avoid print too many expensive txn logs.
+		pi.ExpensiveTxnLogTime = oldPi.ExpensiveTxnLogTime
+	}
+	info.pending = pi
+	info.snapshot = snapshot
+	info.current = &info.pending
+}
+
+// ForgetLastStatement drops the statement context and the process info of the last statement, for
+// a session that then shows as a process without a statement of its own. The warnings and the
+// SET_VAR restores of the last statement are lost.
+func (s *session) ForgetLastStatement() {
+	// The old context has the runaway checker of the last statement. Its deadline is in the
+	// past, so the checker would get the process killed.
+	s.sessionVars.StmtCtx = s.sessionVars.InitStatementContext()
+	// SetProcessInfo copies the plan of the old process info when the new statement has none.
+	info := &s.processInfo
+	info.mu.Lock()
+	info.pending = sessmgr.ProcessInfo{}
+	info.snapshot = nil
+	info.current = nil
+	info.mu.Unlock()
+}
+
+// ShowAsRunning shows sql as the running statement of an internal session until done is called.
+// Track the session as a process first: the process info takes the process ID of that moment.
+func (s *session) ShowAsRunning(sql string) (done func()) {
+	// An internal session has no command, so its statements show as ComSleep. Another command
+	// would show the start TS of the last transaction of the session, and hold back GC.
+	s.SetProcessInfo(sql, time.Now(), mysql.ComSleep, 0)
+	return func() {
+		s.SetProcessInfo("", time.Now(), mysql.ComSleep, 0)
+	}
 }
 
 // UpdateProcessInfo updates the session's process info for the running statement.
 func (s *session) UpdateProcessInfo() {
-	pi := s.ShowProcess()
+	info := &s.processInfo
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	pi := info.current
 	if pi == nil || pi.CurTxnStartTS != 0 {
 		return
 	}
 	// do not modify this two fields in place, see issue: issues/50607
-	shallowCP := pi.Clone()
+	info.pending = *pi
+	shallowCP := &info.pending
 	// Update the current transaction start timestamp.
 	shallowCP.CurTxnStartTS = s.sessionVars.TxnCtx.StartTS
 	if shallowCP.CurTxnStartTS == 0 {
@@ -1876,7 +2007,7 @@ func (s *session) UpdateProcessInfo() {
 		shallowCP.CurTxnStartTS = s.sessionVars.TxnCtx.StaleReadTs
 	}
 	shallowCP.CurTxnCreateTime = s.sessionVars.TxnCtx.CreateTime
-	s.processInfo.Store(shallowCP)
+	info.current = shallowCP
 }
 
 func (s *session) getOomAlarmVariablesInfo() sessmgr.OOMAlarmVariablesInfo {
@@ -1929,12 +2060,10 @@ func (s *session) executeInternalImpl(ctx context.Context, sql string, args ...a
 	rs, err = s.ExecuteStmt(ctx, stmtNode)
 	if err != nil {
 		s.sessionVars.StmtCtx.AppendError(err)
-	}
-	if rs == nil {
 		return nil, err
 	}
 
-	return rs, err
+	return rs, nil
 }
 
 // Execute is deprecated, we can remove it as soon as plugins are migrated.
@@ -2075,6 +2204,9 @@ func (s *session) ParseWithParams(ctx context.Context, sql string, args ...any) 
 // we need to be able to ROLLBACK in any arbitrary order
 // in order to release the locks.
 func (s *session) GetAdvisoryLock(lockName string, timeout int64) error {
+	if s.advisoryLocks == nil {
+		s.advisoryLocks = make(map[string]*advisoryLock)
+	}
 	if lock, ok := s.advisoryLocks[lockName]; ok {
 		lock.IncrReferences()
 		return nil
@@ -2083,7 +2215,8 @@ func (s *session) GetAdvisoryLock(lockName string, timeout int64) error {
 	if err != nil {
 		return err
 	}
-	lock := &advisoryLock{session: se, ctx: context.TODO(), owner: s.ShowProcess().ID, clean: clean}
+	failpoint.InjectCall("afterGetAdvisoryLockSession", s, se)
+	lock := &advisoryLock{session: se, ctx: context.TODO(), owner: s.getAdvisoryLockOwner(), clean: clean}
 	err = lock.GetLock(lockName, timeout)
 	if err != nil {
 		return err
@@ -2104,7 +2237,7 @@ func (s *session) IsUsedAdvisoryLock(lockName string) uint64 {
 	if err != nil {
 		return 0
 	}
-	lock := &advisoryLock{session: se, ctx: context.TODO(), owner: s.ShowProcess().ID, clean: clean}
+	lock := &advisoryLock{session: se, ctx: context.TODO(), owner: 0, clean: clean}
 	err = lock.IsUsedLock(lockName)
 	if err != nil {
 		// TODO: Return actual owner pid
@@ -2112,6 +2245,24 @@ func (s *session) IsUsedAdvisoryLock(lockName string) uint64 {
 		return 1
 	}
 	return 0
+}
+
+func (s *session) getAdvisoryLockOwner() uint64 {
+	if ownerID := s.advisoryLockOwnerID.Load(); ownerID != 0 {
+		return ownerID
+	}
+	ownerID, _, _ := s.ProcessInfoIDAndStmtCtx()
+	if ownerID == 0 {
+		// Keep fallback IDs even and above uint32, outside both GCID formats.
+		// The counter is process-local, so these IDs are not globally unique.
+		// Lock exclusion, reentrancy and release do not require globally unique
+		// owner IDs. Only the holding session reports this ID; other sessions report 1.
+		ownerID = internalAdvisoryLockOwnerIDBase + (internalAdvisoryLockOwnerIDAlloc.Add(1) << 1)
+	}
+	if s.advisoryLockOwnerID.CompareAndSwap(0, ownerID) {
+		return ownerID
+	}
+	return s.advisoryLockOwnerID.Load()
 }
 
 // ReleaseAdvisoryLock releases an advisory locks held by the session.
@@ -2238,14 +2389,15 @@ func ExecRestrictedStmt4Test(ctx context.Context, s sessionapi.Session,
 
 // only set and clean session with execOption
 func (s *session) useCurrentSession(execOption sqlexec.ExecOption) (*session, func(), error) {
-	var err error
-	orgSnapshotInfoSchema, orgSnapshotTS := s.sessionVars.SnapshotInfoschema, s.sessionVars.SnapshotTS
+	restoreSnapshot := func() {}
 	if execOption.SnapshotTS != 0 {
-		if err = s.sessionVars.SetSystemVar(vardef.TiDBSnapshot, strconv.FormatUint(execOption.SnapshotTS, 10)); err != nil {
-			return nil, nil, err
+		restoreSnapshot = s.sessionVars.SaveSnapshotState()
+		err := s.sessionVars.SetSystemVar(vardef.TiDBSnapshot, strconv.FormatUint(execOption.SnapshotTS, 10))
+		if err == nil {
+			s.sessionVars.SnapshotInfoschema, err = getSnapshotInfoSchema(s, execOption.SnapshotTS)
 		}
-		s.sessionVars.SnapshotInfoschema, err = getSnapshotInfoSchema(s, execOption.SnapshotTS)
 		if err != nil {
+			restoreSnapshot()
 			return nil, nil, err
 		}
 	}
@@ -2272,11 +2424,7 @@ func (s *session) useCurrentSession(execOption sqlexec.ExecOption) (*session, fu
 	return s, func() {
 		s.sessionVars.AnalyzeVersion = prevStatsVer
 		s.sessionVars.EnableAnalyzeSnapshot = prevAnalyzeSnapshot
-		if err := s.sessionVars.SetSystemVar(vardef.TiDBSnapshot, ""); err != nil {
-			logutil.BgLogger().Error("set tidbSnapshot error", zap.Error(err))
-		}
-		s.sessionVars.SnapshotInfoschema = orgSnapshotInfoSchema
-		s.sessionVars.SnapshotTS = orgSnapshotTS
+		restoreSnapshot()
 		s.sessionVars.PartitionPruneMode.Store(prePruneMode)
 		s.sessionVars.StmtCtx.OriginalSQL = prevSQL
 		s.sessionVars.StmtCtx.StmtType = prevStmtType
@@ -2471,6 +2619,13 @@ func (s *session) ExecuteStmt(ctx context.Context, stmtNode ast.StmtNode) (sqlex
 }
 
 func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (recordSet sqlexec.RecordSet, err error) {
+	// Reject user SQL before preparing a transaction or resetting statement
+	// state. Internal restricted SQL is used by diagnostic startup and metadata
+	// readers and must continue to run under the process-wide diagnostic mode.
+	if diagnosticmode.Enabled() && !s.sessionVars.InRestrictedSQL && !isDiagnosticSQLAllowed(stmtNode, s.sessionVars.CurrentDB, s.GetInfoSchema()) {
+		return nil, plannererrors.ErrSQLInReadOnlyMode
+	}
+
 	var (
 		stmt                                    *executor.ExecStmt
 		publishStatementRUOutcomeOnNormalReturn bool
@@ -2519,10 +2674,14 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 	if err := executor.ResetContextOfStmt(s, stmtNode); err != nil {
 		return nil, err
 	}
+	if sessVars.TxnCtx.RedactDiagnostics {
+		sessVars.StmtCtx.SetRedactTxnDiagnostics()
+	}
 	// ResetContextOfStmt clears SQLKiller, so honor a canceled caller before executing the next statement.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	s.rebindDroppedResourceGroup(ctx)
 	ruv2Metrics := execdetails.RUV2MetricsFromContext(ctx)
 	sessVars.RUV2Metrics = ruv2Metrics
 	bypass := shouldBypass(ctx, stmtNode, sessVars)
@@ -2639,12 +2798,18 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 		}
 	})
 
+	if sessVars.StmtCtx.RedactDiagnostics {
+		// Mark the transaction before the statement may end it.
+		sessVars.TxnCtx.RedactDiagnostics = true
+	}
 	// check if resource group hint is valid, can't do this in planner.Optimize because we can access
 	// infoschema there.
 	if sessVars.StmtCtx.ResourceGroupName != sessVars.ResourceGroupName {
 		// if target resource group doesn't exist, fallback to the origin resource group.
 		if _, ok := s.infoCache.GetLatest().ResourceGroupByName(ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)); !ok {
-			logutil.Logger(ctx).Warn("Unknown resource group from hint", zap.String("name", sessVars.StmtCtx.ResourceGroupName))
+			coldpath.Run(func() {
+				logutil.Logger(ctx).Warn("Unknown resource group from hint", zap.String("name", sessVars.StmtCtx.ResourceGroupName))
+			})
 			sessVars.StmtCtx.ResourceGroupName = sessVars.ResourceGroupName
 			if txn, err := s.Txn(false); err == nil && txn != nil && txn.Valid() {
 				kv.SetTxnResourceGroup(txn, sessVars.ResourceGroupName)
@@ -2653,24 +2818,30 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 	}
 
 	if err != nil {
-		s.rollbackOnError(ctx)
+		// Compilation can execute locking subqueries and abort an explicit transaction.
+		if !sessVars.InTxn() || shouldRollbackTxnOnError(&s.txn, err) {
+			s.RollbackTxn(ctx)
+		}
 
 		// Only print log message when this SQL is from the user.
 		// Mute the warning for internal SQLs.
 		if !s.sessionVars.InRestrictedSQL {
 			if !variable.ErrUnknownSystemVar.Equal(err) {
-				sql := stmtNode.Text()
-				sql = parser.Normalize(sql, s.sessionVars.EnableRedactLog)
-				if sql == `select $$` {
-					logutil.Logger(ctx).Debug("compile SQL failed, expected for this query", zap.Error(err),
-						zap.String("SQL", sql))
-				} else {
-					logutil.Logger(ctx).Warn("compile SQL failed", zap.Error(err),
-						zap.String("SQL", sql))
-				}
+				coldpath.Run(func() {
+					sql := stmtNode.Text()
+					sql = parser.Normalize(sql, s.sessionVars.EnableRedactLog)
+					if sql == `select $$` {
+						logutil.Logger(ctx).Debug("compile SQL failed, expected for this query", zap.Error(err),
+							zap.String("SQL", sql))
+					} else {
+						logutil.Logger(ctx).Warn("compile SQL failed", zap.Error(err),
+							zap.String("SQL", sql))
+					}
+				})
 			}
 		}
-		return nil, err
+		// Compiling evaluates the subqueries and constants of the statement.
+		return nil, sessVars.StmtCtx.RedactExecError(err)
 	}
 	durCompile := time.Since(s.sessionVars.StartTime)
 	s.GetSessionVars().DurationCompile = durCompile
@@ -2700,7 +2871,8 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 
 		memPriority := memory.ArbitrationPriorityMedium
 
-		if sg, ok := domain.GetDomain(s).InfoSchema().ResourceGroupByName(ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)); ok {
+		// A cross keyspace session has no domain, use its own info schema.
+		if sg, ok := s.infoCache.GetLatest().ResourceGroupByName(ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)); ok {
 			switch sg.Priority {
 			case ast.LowPriorityValue:
 				memPriority = memory.ArbitrationPriorityLow
@@ -2743,26 +2915,30 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 
 		// Emit stmt.start trace event (simplified for point-get fast path)
 		if traceevent.IsEnabled(traceevent.StmtLifecycle) {
-			fields := []zap.Field{
-				zap.Uint64("conn_id", s.sessionVars.ConnectionID),
-			}
-			// Include previous trace ID to create statement chain
-			if len(prevTraceID) > 0 {
-				fields = append(fields, zap.String("prev_trace_id", redact.Key(prevTraceID)))
-			}
-			traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.start", fields...)
+			coldpath.Run(func() {
+				fields := []zap.Field{
+					zap.Uint64("conn_id", s.sessionVars.ConnectionID),
+				}
+				// Include previous trace ID to create statement chain
+				if len(prevTraceID) > 0 {
+					fields = append(fields, zap.String("prev_trace_id", redact.Key(prevTraceID)))
+				}
+				traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.start", fields...)
+			})
 		}
 
 		// Defer stmt.finish trace event (simplified for point-get fast path)
 		defer func() {
 			if traceevent.IsEnabled(traceevent.StmtLifecycle) {
-				fields := []zap.Field{
-					zap.Uint64("conn_id", s.sessionVars.ConnectionID),
-				}
-				if err != nil {
-					fields = append(fields, zap.Error(err))
-				}
-				traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.finish", fields...)
+				coldpath.Run(func() {
+					fields := []zap.Field{
+						zap.Uint64("conn_id", s.sessionVars.ConnectionID),
+					}
+					if err != nil {
+						fields = append(fields, zap.Error(err))
+					}
+					traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.finish", fields...)
+				})
 			}
 		}()
 
@@ -2795,12 +2971,14 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 
 	if err != nil {
 		if !errIsNoisy(err) {
-			logutil.Logger(ctx).Warn("run statement failed",
-				zap.Int64("schemaVersion", s.GetInfoSchema().SchemaMetaVersion()),
-				zap.Error(err),
-				zap.String("session", s.String()))
+			coldpath.Run(func() {
+				logutil.Logger(ctx).Warn("run statement failed",
+					zap.Int64("schemaVersion", s.GetInfoSchema().SchemaMetaVersion()),
+					zap.Error(err),
+					zap.String("session", s.String()))
+			})
 		}
-		return recordSet, err
+		return nil, sessVars.StmtCtx.RedactExecError(err)
 	}
 	if !s.isInternal() && config.GetGlobalConfig().EnableTelemetry {
 		telemetry.CurrentExecuteCount.Inc()
@@ -2914,6 +3092,9 @@ func (s *session) validateStatementInTxn(stmtNode ast.StmtNode) error {
 	if _, ok := stmtToValidate.(*ast.PurgeMaterializedViewLogStmt); ok {
 		return errors.New("cannot run PURGE MATERIALIZED VIEW LOG in explicit transaction")
 	}
+	if _, ok := stmtToValidate.(*ast.RefreshMaterializedViewStmt); ok {
+		return errors.New("cannot run REFRESH MATERIALIZED VIEW in explicit transaction")
+	}
 	return nil
 }
 
@@ -2926,6 +3107,11 @@ func (s *session) validateStatementReadOnlyInStaleness(stmtNode ast.StmtNode) er
 	node := stmtNode.(ast.Node)
 	switch v := node.(type) {
 	case *ast.SplitRegionStmt:
+		return nil
+	case *ast.CompareMaterializedViewStmt:
+		if v.OutputTable != nil {
+			return errors.New(errMsg)
+		}
 		return nil
 	case *ast.SelectStmt:
 		// select lock statement needs start a transaction which will be conflict to stale read,
@@ -3012,6 +3198,7 @@ func resetStmtTraceID(ctx context.Context, se *session) (context.Context, []byte
 
 // runStmt executes the sqlexec.Statement and commit or rollback the current transaction.
 func runStmt(ctx context.Context, se *session, s sqlexec.Statement) (rs sqlexec.RecordSet, err error) {
+	defer s.(*executor.ExecStmt).FinishWriteRunaway()
 	failpoint.Inject("assertTxnManagerInRunStmt", func() {
 		sessiontxn.RecordAssert(se, "assertTxnManagerInRunStmt", true)
 		if stmt, ok := s.(*executor.ExecStmt); ok {
@@ -3107,6 +3294,7 @@ func runStmt(ctx context.Context, se *session, s sqlexec.Statement) (rs sqlexec.
 			err = errors.New("statement RU result-set test error")
 		}
 	})
+	failpoint.InjectCall("afterRunStmtExec", &sessVars.SQLKiller, rs != nil, &err)
 
 	if se.txn.Valid() && se.txn.IsPipelined() {
 		// Pipelined-DMLs can return assertion errors and write conflicts here because they flush
@@ -3125,6 +3313,13 @@ func runStmt(ctx context.Context, se *session, s sqlexec.Statement) (rs sqlexec.
 	if rs != nil {
 		if err != nil {
 			s.(*executor.ExecStmt).RecordStatementRUFinalOutcome(false)
+			if finisher, ok := rs.(interface{ Finish() error }); ok {
+				terror.Log(finisher.Finish())
+			}
+			// Pass the execution error to finalization before EXPLAIN ANALYZE DML can commit.
+			err = finishStmt(ctx, se, err, s)
+			terror.Log(executor.CloseRecordSetWithError(rs, err))
+			return nil, err
 		}
 		if se.GetSessionVars().StmtCtx.IsExplainAnalyzeDML {
 			if !sessVars.InTxn() {
@@ -3143,7 +3338,7 @@ func runStmt(ctx context.Context, se *session, s sqlexec.Statement) (rs sqlexec.
 			RecordSet: rs,
 			sql:       s,
 			se:        se,
-		}, err
+		}, nil
 	}
 
 	err = finishStmt(ctx, se, err, s)
@@ -3232,6 +3427,10 @@ func (rs *execStmtResult) TryDetach() (sqlexec.RecordSet, bool, error) {
 	if !plannercore.IsAutoCommitTxn(rs.se.GetSessionVars()) {
 		return nil, false, nil
 	}
+	// A detached record set leaves the statement that redacts its diagnostics.
+	if rs.se.GetSessionVars().StmtCtx.RedactDiagnostics {
+		return nil, false, nil
+	}
 
 	drs, ok := rs.RecordSet.(sqlexec.DetachableRecordSet)
 	if !ok {
@@ -3280,6 +3479,14 @@ func (s *session) PrepareStmt(sql string) (stmtID uint32, paramCount int, fields
 			s.sessionVars.StmtCtx.DetachMemDiskTracker()
 		}
 	}()
+	// Prepared statements are deliberately outside the diagnostic SQL
+	// allowlist. Reject them before preparing a transaction; otherwise
+	// COM_STMT_PREPARE could still allocate transaction state for a statement
+	// that will never be allowed to execute.
+	if diagnosticmode.Enabled() && !s.sessionVars.InRestrictedSQL {
+		err = plannererrors.ErrSQLInReadOnlyMode
+		return
+	}
 	if s.sessionVars.TxnCtx.InfoSchema == nil {
 		// We don't need to create a transaction for prepare statement, just get information schema will do.
 		s.sessionVars.TxnCtx.InfoSchema = s.infoCache.GetLatest()
@@ -3308,16 +3515,25 @@ func (s *session) PrepareStmt(sql string) (stmtID uint32, paramCount int, fields
 	var dedupKey string
 	if s.sessionVars.EnableCachePrepareStmt {
 		// Session-level prepare dedup cache: if the same SQL text has been prepared
-		// before in this session (with the same charset/collation/currentDB), reuse
-		// the already-built PlanCacheStmt and skip the expensive Preprocess+Build.
+		// before in this session with the same parsing context, reuse the
+		// already-built PlanCacheStmt and skip the expensive Build step.
 		charset, collation := s.sessionVars.GetCharsetInfo()
-		dedupKey = variable.PrepareDedupCacheKey(sql, charset, collation, s.sessionVars.CurrentDB, s.sessionVars.SQLMode)
+		clientCharset, charsetErr := s.sessionVars.GetSessionOrGlobalSystemVar(ctx, vardef.CharacterSetClient)
+		if charsetErr != nil {
+			// Match the fallback used by GetParseParams.
+			clientCharset = ""
+		}
+		dedupKey = variable.PrepareDedupCacheKey(sql, charset, collation, s.sessionVars.CurrentDB, clientCharset, s.sessionVars.SQLMode)
 		if v := s.sessionVars.GetPrepareStmtDedupCache(dedupKey); v != nil {
 			cached := v.(*plannercore.PrepareStmtCacheEntry)
 			is := sessiontxn.GetTxnManager(s).GetTxnInfoSchema()
 			if cached.Stmt.SchemaVersion == is.SchemaMetaVersion() {
-				newStmt, rebuildErr := s.rebuildFromPrepareCache(ctx, cached, sql, charset, collation)
+				newStmt, rebuildErr := s.rebuildFromPrepareCache(ctx, cached, sql)
 				if rebuildErr == nil {
+					if err = plannercore.CheckPreparedPriv(ctx, s, newStmt, is); err != nil {
+						s.rollbackOnError(ctx)
+						return
+					}
 					stmtID = s.sessionVars.GetNextPreparedStmtID()
 					if err = s.sessionVars.AddPreparedStmt(stmtID, newStmt); err != nil {
 						s.rollbackOnError(ctx)
@@ -3338,7 +3554,9 @@ func (s *session) PrepareStmt(sql string) (stmtID uint32, paramCount int, fields
 	prepareExec := executor.NewPrepareExec(s, sql)
 	err = prepareExec.Next(ctx, nil)
 	// Rollback even if err is nil.
-	s.rollbackOnError(ctx)
+	if !s.sessionVars.InTxn() || (err != nil && shouldRollbackTxnOnError(&s.txn, err)) {
+		s.RollbackTxn(ctx)
+	}
 
 	if err != nil {
 		return
@@ -3367,12 +3585,9 @@ func (s *session) PrepareStmt(sql string) (stmtID uint32, paramCount int, fields
 func (s *session) rebuildFromPrepareCache(
 	ctx context.Context,
 	cached *plannercore.PrepareStmtCacheEntry,
-	sql, charset, collation string,
+	sql string,
 ) (*plannercore.PlanCacheStmt, error) {
-	stmts, _, err := s.ParseSQL(ctx, sql,
-		parser.CharsetConnection(charset),
-		parser.CollationConnection(collation),
-	)
+	stmts, _, err := s.ParseSQL(ctx, sql, s.sessionVars.GetParseParams()...)
 	if err != nil {
 		return nil, err
 	}
@@ -3416,6 +3631,7 @@ func (s *session) rebuildFromPrepareCache(
 		StmtDB:              cached.Stmt.StmtDB,
 		StmtText:            cached.Stmt.StmtText,
 		VisitInfos:          cached.Stmt.VisitInfos,
+		PromotedVisitInfos:  cached.Stmt.PromotedVisitInfos,
 		NormalizedSQL:       cached.Stmt.NormalizedSQL,
 		SQLDigest:           cached.Stmt.SQLDigest,
 		ForUpdateRead:       cached.Stmt.ForUpdateRead,
@@ -3436,10 +3652,10 @@ func (s *session) rebuildFromPrepareCache(
 	// newly-parsed tree rather than the cached one.
 	plannercore.CollectPlanCacheStmtInfo(ctx, is, newStmt, stmtNode)
 
-	// dbName and tbls are only read during Execute (not written to by
+	// The table names and tbls are only read during Execute (not written to by
 	// CollectPlanCacheStmtInfo since that populates tables, not tbls).
 	// Clone them so that planCachePreprocess can safely replace tbls[i].
-	newStmt.SetDBNameAndTbls(cached.Stmt.DBName(), cached.Stmt.Tbls())
+	newStmt.SetDBNameAndTbls(cached.Stmt.DBName(), cached.Stmt.TableNames(), cached.Stmt.Tbls())
 
 	return newStmt, nil
 }
@@ -3508,6 +3724,15 @@ type inCloseSession struct{}
 // Close function does some clean work when session end.
 // Close should release the table locks which hold by the session.
 func (s *session) Close() {
+	s.close(true)
+}
+
+// CloseForReset leaves the memory pool available to the session using the same connection ID.
+func (s *session) CloseForReset() {
+	s.close(false)
+}
+
+func (s *session) close(removeMemPool bool) {
 	// TODO: do clean table locks when session exited without execute Close.
 	// TODO: do clean table locks when tidb-server was `kill -9`.
 	if s.HasLockedTables() && config.TableLockEnabled() {
@@ -3521,6 +3746,7 @@ func (s *session) Close() {
 		}
 	}
 	s.ReleaseAllAdvisoryLocks()
+	s.advisoryLockOwnerID.Store(0)
 	if s.statsCollector != nil {
 		s.statsCollector.Delete()
 	}
@@ -3542,7 +3768,7 @@ func (s *session) Close() {
 	if s.sessionPlanCache != nil {
 		s.sessionPlanCache.Close()
 	}
-	if s.sessionVars.ConnectionID != 0 {
+	if removeMemPool && s.sessionVars.ConnectionID != 0 {
 		memory.RemovePoolFromGlobalMemArbitrator(s.sessionVars.ConnectionID)
 	}
 	// Detach session trackers during session cleanup.
@@ -3654,10 +3880,8 @@ func (s *session) GetDistSQLCtx() *distsqlctx.DistSQLContext {
 			ConnectionID:                vars.ConnectionID,
 			SessionAlias:                vars.SessionAlias,
 
-			ExecDetails: &sc.SyncExecDetails,
-		}
-		if ret.MaxKeysRead > 0 {
-			ret.MaxKeysReadCounter = new(gouberatomic.Uint64)
+			ExecDetails:        &sc.SyncExecDetails,
+			MaxKeysReadCounter: &sc.KeysRead,
 		}
 		return ret
 	})
@@ -3673,6 +3897,47 @@ func (s *session) GetDistSQLCtx() *distsqlctx.DistSQLContext {
 	return dctx
 }
 
+// rebindDroppedResourceGroup moves the session off a resource group that no longer exists.
+// DROP RESOURCE GROUP only checks the users bound in mysql.user, so a session may still use a
+// dropped group: it logged in before ALTER USER moved the user, or it ran SET RESOURCE GROUP.
+// Once the PD resource controller forgets the group, every request of the session would fail
+// with ErrResourceGroupNotExists. The session takes the group a new session of its account
+// gets: the account's current group if resource control is enabled, otherwise default.
+func (s *session) rebindDroppedResourceGroup(ctx context.Context) {
+	sessVars := s.sessionVars
+	dropped := sessVars.ResourceGroupName
+	if dropped == "" || dropped == resourcegroup.DefaultResourceGroupName {
+		return
+	}
+	is := s.infoCache.GetLatest()
+	if _, ok := is.ResourceGroupByName(ast.NewCIStr(dropped)); ok {
+		return
+	}
+	target := resourcegroup.DefaultResourceGroupName
+	if user := sessVars.User; user != nil && vardef.EnableResourceControl.Load() {
+		if checker := privilege.GetPrivilegeManager(s); checker != nil {
+			if bound := checker.GetUserResourceGroup(user.AuthUsername, user.AuthHostname); bound != "" {
+				if _, ok := is.ResourceGroupByName(ast.NewCIStr(bound)); ok {
+					target = bound
+				}
+			}
+		}
+	}
+	logutil.Logger(ctx).Info("resource group of the session no longer exists, rebind the session",
+		zap.String("dropped", dropped), zap.String("target", target))
+	sessVars.SetResourceGroupName(target)
+	sessVars.StmtCtx.ResourceGroupName = target
+	sessVars.StmtCtx.AppendWarning(errors.NewNoStackErrorf(
+		"resource group %s no longer exists, the session now uses resource group %s", dropped, target))
+	// An open transaction keeps the group it started with. Update it so that its commit and the
+	// requests it sends from now on use the new group. client-go keeps the group of pessimistic
+	// lock requests from the transaction's first lock, so a transaction that already locked keys
+	// still sends its later locks with the dropped group.
+	if txn, err := s.Txn(false); err == nil && txn != nil && txn.Valid() {
+		kv.SetTxnResourceGroup(txn, target)
+	}
+}
+
 func resourceGroupAllowsPagingSizeBytes(dom *domain.Domain, resourceGroupName string) bool {
 	if dom == nil || resourceGroupName == "" {
 		return false
@@ -3682,7 +3947,13 @@ func resourceGroupAllowsPagingSizeBytes(dom *domain.Domain, resourceGroupName st
 			return state.HasLimitedBurst
 		}
 	}
-	rg, ok := dom.InfoSchema().ResourceGroupByName(ast.NewCIStr(resourceGroupName))
+	// The info schema is not loaded yet while the domain is initializing, for example when the
+	// masking policy loader runs internal SQL. Do not enable paging by bytes in that case.
+	is := dom.InfoSchema()
+	if is == nil {
+		return false
+	}
+	rg, ok := is.ResourceGroupByName(ast.NewCIStr(resourceGroupName))
 	return ok && rg.GetBurstLimitAdjusted() >= 0
 }
 
@@ -3893,51 +4164,25 @@ func authSuccessClearCount(s *session, user string, host string) error {
 }
 
 func verifyAccountAutoLock(s *session, user, host string) (bool, error) {
-	pm := privilege.GetPrivilegeManager(s)
-	// Use the cache to determine whether to unlock the account.
-	// If the account needs to be unlocked, read the database information to determine whether
-	// the account needs to be unlocked. Otherwise, an error message is displayed.
-	lockStatusInMemory, err := pm.VerifyAccountAutoLockInMemory(user, host)
-	if err != nil {
+	// Only an expired lock in the cache needs to be rechecked for unlocking.
+	// authSuccessClearCount handles locks missing from the cache.
+	locked, err := privilege.GetPrivilegeManager(s).VerifyAccountAutoLockInMemory(user, host)
+	if err != nil || !locked {
 		return false, err
 	}
-	// If the lock status in the cache is Unlock, the automatic unlock is skipped.
-	// If memory synchronization is slow and there is a lock in the database, it will be processed upon successful login.
-	if !lockStatusInMemory {
-		return false, nil
-	}
-	lockStatusChanged := false
-	var plJSON string
-	// After checking the cache, obtain the latest data from the database and determine
-	// whether to automatically unlock the database to prevent repeated unlock errors.
+	// Recheck under the mysql.user row lock. Another login may have already
+	// unlocked the account or triggered a new lock since the last cache update.
 	pl, err := getFailedLoginUserAttributes(s, user, host)
 	if err != nil {
 		return false, err
 	}
-	if pl.AutoAccountLocked {
-		// If it is locked, need to check whether it can be automatically unlocked.
-		lockTimeDay := pl.PasswordLockTimeDays
-		if lockTimeDay == -1 {
-			return false, privileges.GenerateAccountAutoLockErr(pl.FailedLoginAttempts, user, host, "unlimited", "unlimited")
-		}
-		lastChanged := pl.AutoLockedLastChanged
-		d := time.Now().Unix() - lastChanged
-		if d <= lockTimeDay*24*60*60 {
-			lds := strconv.FormatInt(lockTimeDay, 10)
-			rds := strconv.FormatInt(int64(math.Ceil(float64(lockTimeDay)-float64(d)/(24*60*60))), 10)
-			return false, privileges.GenerateAccountAutoLockErr(pl.FailedLoginAttempts, user, host, lds, rds)
-		}
-		// Generate unlock json string.
-		plJSON = privileges.BuildPasswordLockingJSON(pl.FailedLoginAttempts,
-			pl.PasswordLockTimeDays, "N", 0, time.Now().Format(time.UnixDate))
+	locked, err = pl.CheckAutoLock(user, host)
+	if err != nil || !locked {
+		return false, err
 	}
-	if plJSON != "" {
-		lockStatusChanged = true
-		if err = s.passwordLocking(user, host, plJSON); err != nil {
-			return false, err
-		}
-	}
-	return lockStatusChanged, nil
+	attrs := privileges.BuildSuccessPasswordLockingJSON(pl.FailedLoginAttempts, pl.PasswordLockTimeDays)
+	err = s.passwordLocking(user, host, attrs)
+	return err == nil, err
 }
 
 func authFailedTracking(s *session, user string, host string) (bool, *privileges.PasswordLocking, error) {
@@ -4091,21 +4336,46 @@ func (s *session) MatchIdentity(ctx context.Context, username, remoteHost string
 	return nil, errors.Wrapf(sessionapi.ErrIdentityNotFound, "could not find matching user in MatchIdentity: %s, %s", username, remoteHost)
 }
 
-// AuthWithoutVerification is required by the ResetConnection RPC
-func (s *session) AuthWithoutVerification(ctx context.Context, user *auth.UserIdentity) bool {
-	pm := privilege.GetPrivilegeManager(s)
-	authUser, err := s.MatchIdentity(ctx, user.Username, user.Hostname)
+// ResetConnection restores the authenticated account and saved database on a fresh session.
+// Matching the client host again could select a different account without a password check.
+func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, dbName string) error {
+	user := *old.GetSessionVars().User
+	pm := privilege.GetPrivilegeManager(old)
+	info, err := pm.VerifyResetConnectionAccount(ctx, s, &user)
 	if err != nil {
-		return false
+		// A timestamp parse error includes the raw value from mysql.user.
+		var parseErr *time.ParseError
+		if stderrs.As(err, &parseErr) {
+			err = errors.New("invalid password lock timestamp in mysql.user")
+		}
+		logutil.Logger(ctx).Warn("account verification failed during connection reset",
+			zap.String("user", user.AuthUsername), zap.String("host", user.AuthHostname), zap.Error(err))
+		return errors.New("Could not reset connection")
 	}
-	if pm.GetAuthWithoutVerification(authUser.Username, authUser.Hostname) {
-		user.AuthUsername = authUser.Username
-		user.AuthHostname = authUser.Hostname
-		s.sessionVars.User = user
-		s.sessionVars.ActiveRoles = pm.GetDefaultRoles(ctx, user.AuthUsername, user.AuthHostname)
-		return true
+	// Reuse the authenticated manager so the login plugin checks even the
+	// internal USE. Active roles still reset to the account's current defaults.
+	privilege.BindPrivilegeManager(s, pm)
+	s.sessionVars.User = &user
+	s.sessionVars.ActiveRoles = pm.GetDefaultRoles(ctx, user.AuthUsername, user.AuthHostname)
+
+	// Restore the saved database before entering password sandbox mode. The
+	// executor still checks access, and the sandbox blocks subsequent client USE.
+	if dbName != "" {
+		if _, err := s.ExecuteStmt(ctx, &ast.UseStmt{DBName: dbName}); err != nil {
+			return err
+		}
 	}
-	return false
+	if info.InSandBoxMode {
+		s.EnableSandBoxMode()
+	}
+	// USE can rebind a dropped group and move its gauge. Bind only after USE,
+	// leaving the server to move the gauge when it installs this session.
+	if group := info.ResourceGroupName; group != "" && vardef.EnableResourceControl.Load() {
+		if _, ok := s.infoCache.GetLatest().ResourceGroupByName(ast.NewCIStr(group)); ok {
+			s.sessionVars.ResourceGroupName = group
+		}
+	}
+	return nil
 }
 
 // SetSessionStatesHandler implements the Session.SetSessionStatesHandler interface.
@@ -4183,9 +4453,9 @@ func CreateSessionWithOpt(store kv.Storage, opt *Opt) (sessionapi.Session, error
 	// Add stats collector, and it will be freed by background stats worker
 	// which periodically updates stats using the collected data.
 	if do.StatsHandle() != nil && do.StatsUpdating() {
-		s.statsCollector = do.StatsHandle().NewSessionStatsItem().(*usage.SessionStatsItem)
+		s.statsCollector = do.StatsHandle().Usage().NewSessionStatsItem()
 		if config.GetGlobalConfig().Instance.EnableCollectExecutionInfo.Load() {
-			s.idxUsageCollector = do.StatsHandle().NewSessionIndexUsageCollector()
+			s.idxUsageCollector = do.StatsHandle().Usage().NewSessionIndexUsageCollector()
 		}
 	}
 
@@ -4235,24 +4505,24 @@ var (
 	errResultIsEmpty = dbterror.ClassExecutor.NewStd(errno.ErrResultIsEmpty)
 	// DDLJobTables is a list of tables definitions used in concurrent DDL.
 	DDLJobTables = []TableBasicInfo{
-		{ID: metadef.TiDBDDLJobTableID, Name: "tidb_ddl_job", SQL: metadef.CreateTiDBDDLJobTable},
-		{ID: metadef.TiDBDDLReorgTableID, Name: "tidb_ddl_reorg", SQL: metadef.CreateTiDBReorgTable},
-		{ID: metadef.TiDBDDLHistoryTableID, Name: "tidb_ddl_history", SQL: metadef.CreateTiDBDDLHistoryTable},
+		{ID: metadef.TiDBDDLJobTableID, Name: metadef.TiDBDDLJobTableName, SQL: metadef.CreateTiDBDDLJobTable},
+		{ID: metadef.TiDBDDLReorgTableID, Name: metadef.TiDBDDLReorgTableName, SQL: metadef.CreateTiDBReorgTable},
+		{ID: metadef.TiDBDDLHistoryTableID, Name: metadef.TiDBDDLHistoryTableName, SQL: metadef.CreateTiDBDDLHistoryTable},
 	}
 	// MDLTables is a list of tables definitions used for metadata lock.
 	MDLTables = []TableBasicInfo{
-		{ID: metadef.TiDBMDLInfoTableID, Name: "tidb_mdl_info", SQL: metadef.CreateTiDBMDLTable},
+		{ID: metadef.TiDBMDLInfoTableID, Name: metadef.TiDBMDLInfoTableName, SQL: metadef.CreateTiDBMDLTable},
 	}
 	// BackfillTables is a list of tables definitions used in dist reorg DDL.
 	BackfillTables = []TableBasicInfo{
-		{ID: metadef.TiDBBackgroundSubtaskTableID, Name: "tidb_background_subtask", SQL: metadef.CreateTiDBBackgroundSubtaskTable},
-		{ID: metadef.TiDBBackgroundSubtaskHistoryTableID, Name: "tidb_background_subtask_history", SQL: metadef.CreateTiDBBackgroundSubtaskHistoryTable},
+		{ID: metadef.TiDBBackgroundSubtaskTableID, Name: metadef.TiDBBackgroundSubtaskTableName, SQL: metadef.CreateTiDBBackgroundSubtaskTable},
+		{ID: metadef.TiDBBackgroundSubtaskHistoryTableID, Name: metadef.TiDBBackgroundSubtaskHistoryTableName, SQL: metadef.CreateTiDBBackgroundSubtaskHistoryTable},
 	}
 	// DDLNotifierTables contains the table definitions used in DDL notifier.
 	// It only contains the notifier table.
 	// Put it here to reuse a unified initialization function and make it easier to find.
 	DDLNotifierTables = []TableBasicInfo{
-		{ID: metadef.TiDBDDLNotifierTableID, Name: "tidb_ddl_notifier", SQL: metadef.CreateTiDBDDLNotifierTable},
+		{ID: metadef.TiDBDDLNotifierTableID, Name: metadef.TiDBDDLNotifierTableName, SQL: metadef.CreateTiDBDDLNotifierTable},
 	}
 
 	ddlTableVersionTables = []versionedDDLTables{
@@ -4316,18 +4586,30 @@ func InitDDLTables(store kv.Storage) error {
 	})
 }
 
-// initBootstrapDependentTables creates system tables that classic kernel upgrade
-// DDL may consult before the ordinary upgrade DDL reaches their creation step.
+// initBootstrapDependentTables creates system tables that Classic and legacy
+// NextGen upgrade DDL may consult before reaching their ordinary creation step.
 func initBootstrapDependentTables(store kv.Storage, ver int64) error {
-	// This is only for classic upgrades from below version280. Fresh bootstrap and
-	// next-gen create the table elsewhere. After version280, the table may have been renamed.
-	if !kerneltype.IsClassic() || ver <= notBootstrapped || ver >= version280 || currentBootstrapVersion < version280 {
+	// After version280, the table may have been renamed. Fresh bootstrap and
+	// native NextGen create the table elsewhere.
+	if ver <= notBootstrapped || ver >= version280 || currentBootstrapVersion < version280 {
 		return nil
 	}
+	failpoint.Inject("mockInitBootstrapDependentTablesError", func() {
+		failpoint.Return(errors.New("mock init bootstrap dependent tables error"))
+	})
 
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
 	return kv.RunInNewTxn(ctx, store, true, func(ctx context.Context, txn kv.Transaction) error {
 		t := meta.NewMutator(txn)
+		if kerneltype.IsNextGen() {
+			isLegacyNextGen, err := t.IsLegacyNextGen()
+			if err != nil {
+				return errors.Trace(err)
+			}
+			if !isLegacyNextGen {
+				return nil
+			}
+		}
 		dbID, err := t.CreateMySQLDatabaseIfNotExists()
 		if err != nil {
 			return err
@@ -4417,19 +4699,6 @@ func createAndSplitTables(store kv.Storage, t *meta.Mutator, dbID int64, tables 
 	return nil
 }
 
-// InitMDLVariableForBootstrap initializes the metadata lock variable.
-func InitMDLVariableForBootstrap(store kv.Storage) error {
-	err := kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL), store, true, func(_ context.Context, txn kv.Transaction) error {
-		t := meta.NewMutator(txn)
-		return t.SetMetadataLock(true)
-	})
-	if err != nil {
-		return err
-	}
-	vardef.SetEnableMDL(true)
-	return nil
-}
-
 // InitTiDBSchemaCacheSize initializes the tidb schema cache size.
 func InitTiDBSchemaCacheSize(store kv.Storage) error {
 	var (
@@ -4456,30 +4725,32 @@ func InitTiDBSchemaCacheSize(store kv.Storage) error {
 	return nil
 }
 
-// InitMDLVariable initializes the metadata lock variable.
-func InitMDLVariable(store kv.Storage) error {
-	isNull := false
-	enable := false
-	var err error
-	err = kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL), store, true, func(_ context.Context, txn kv.Transaction) error {
-		t := meta.NewMutator(txn)
-		enable, isNull, err = t.GetMetadataLock()
-		if err != nil {
-			return err
-		}
-		if isNull {
-			// Workaround for version: nightly-2022-11-07 to nightly-2022-11-17.
-			enable = true
-			logutil.BgLogger().Warn("metadata lock is null")
-			err = t.SetMetadataLock(true)
-			if err != nil {
-				return err
-			}
-		}
+// initLegacyECDSASessionToken loads the one-way compatibility gate. Only the
+// owner of a fresh bootstrap may persist it without checking cluster versions.
+func initLegacyECDSASessionToken(store kv.Storage, bootstrap bool) error {
+	if kerneltype.IsNextGen() {
 		return nil
+	}
+	disabled := false
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
+	err := kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
+		m := meta.NewMutator(txn)
+		if bootstrap {
+			disabled = true
+			return m.SetLegacyECDSASessionTokenDisabled()
+		}
+		var err error
+		disabled, err = m.GetLegacyECDSASessionTokenDisabled()
+		return err
 	})
-	vardef.SetEnableMDL(enable)
-	return err
+	if err != nil {
+		return err
+	}
+	if disabled {
+		// Publish only after persistence succeeds, and never undo an observed gate.
+		vardef.SetLegacyECDSASessionTokenDisabled(true)
+	}
+	return nil
 }
 
 // BootstrapSession bootstrap session and domain.
@@ -4510,6 +4781,10 @@ func BootstrapSession4DistExecution(store kv.Storage) (*domain.Domain, error) {
 // such as system time zone
 // - start domain and other routines.
 func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsImpl func(store kv.Storage, cnt int) ([]*session, error), extWorkloadMgr extworkload.Manager) (*domain.Domain, error) {
+	// Load before any bootstrap, upgrade, normal, or diagnostic domain can start.
+	if err := initLegacyECDSASessionToken(store, false); err != nil {
+		return nil, err
+	}
 	if diagnosticmode.Enabled() {
 		return bootstrapSessionImplDiagnostic(ctx, store)
 	}
@@ -4539,7 +4814,7 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 		}
 	}
 	if kerneltype.IsNextGen() {
-		if err := bootstrapSchemas(store); err != nil {
+		if err := bootstrapNextGenSchemas(store); err != nil {
 			return nil, err
 		}
 	}
@@ -4554,14 +4829,21 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 	if ver < currentBootstrapVersion {
 		err = runInBootstrapSession(store, ver, domainCreateOptions{extWorkloadMgr: extWorkloadMgr})
 		if err != nil {
+			store.SetOption(StoreBootstrappedKey, nil)
+			return nil, err
+		}
+		// Another node may have completed fresh bootstrap while this node waited.
+		if err = initLegacyECDSASessionToken(store, false); err != nil {
 			return nil, err
 		}
 	} else {
 		logutil.BgLogger().Info("cluster already bootstrapped", zap.Int64("version", ver))
-		err = InitMDLVariable(store)
-		if err != nil {
-			return nil, err
-		}
+	}
+	// The temporary upgrade domain can enable persisted MDL during the legacy
+	// migration. Reload it after that domain closes and before the final domain
+	// starts; the later sysvar-cache loop cannot safely repair this with queued jobs.
+	if _, err = initMDLVariable(store, mdlInitEnableOnNull); err != nil {
+		return nil, err
 	}
 	skipInitGlobalVarFromSystemDB := false
 	failpoint.Inject("skipInitGlobalVarFromSystemDB", func(val failpoint.Value) {
@@ -4593,6 +4875,7 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 			return importinto.NewImportExecutor(ctx, task, param)
 		},
 	)
+	dxfautoanalyze.Register()
 
 	concurrency := config.GetGlobalConfig().Performance.StatsLoadConcurrency
 	if concurrency == 0 {
@@ -4608,7 +4891,7 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 			return nil, err
 		}
 	}
-	ses, err := createSessionsImpl(store, 10)
+	ses, err := createSessionsImpl(store, 9)
 	if err != nil {
 		return nil, err
 	}
@@ -4620,8 +4903,7 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 	// ses[5]: telemetry, expression pushdown
 	// ses[6]: plan replayer collector
 	// ses[7]: dump file GC
-	// ses[8]: historical stats
-	// ses[9]: bootstrap SQL file
+	// ses[8]: bootstrap SQL file
 	for i := range ses {
 		ses[i].GetSessionVars().InRestrictedSQL = true
 	}
@@ -4708,16 +4990,13 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 	// setup dumpFileGcChecker
 	dom.SetupDumpFileGCChecker(ses[7])
 	dom.DumpFileGcCheckerLoop()
-	// setup historical stats worker
-	dom.SetupHistoricalStatsWorker(ses[8])
-	dom.StartHistoricalStatsWorker()
 	failToLoadOrParseSQLFile := false // only used for unit test
 	if runBootstrapSQLFile {
 		pm := &privileges.UserPrivileges{
 			Handle: dom.PrivilegeHandle(),
 		}
-		privilege.BindPrivilegeManager(ses[9], pm)
-		if err := doBootstrapSQLFile(ses[9]); err != nil && intest.EnableInternalCheck {
+		privilege.BindPrivilegeManager(ses[8], pm)
+		if err := doBootstrapSQLFile(ses[8]); err != nil && intest.EnableInternalCheck {
 			failToLoadOrParseSQLFile = true
 		}
 	}
@@ -4770,6 +5049,12 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 		}
 	}
 
+	if !intest.InTest {
+		if err = dom.StartMVService(); err != nil {
+			return nil, err
+		}
+	}
+
 	// This only happens in testing, since the failure of loading or parsing sql file
 	// would panic the bootstrapping.
 	if intest.EnableInternalCheck && failToLoadOrParseSQLFile {
@@ -4812,6 +5097,36 @@ func getStartMode(ver int64) ddl.StartMode {
 		return ddl.Upgrade
 	}
 	return ddl.Normal
+}
+
+type legacyMDLMigration int
+
+const (
+	skipLegacyMDLMigration legacyMDLMigration = iota
+	requireLegacyMDLMigration
+)
+
+func initMDLForBootstrap(store kv.Storage, startMode ddl.StartMode) (legacyMDLMigration, error) {
+	var (
+		isNull bool
+		err    error
+	)
+	switch startMode {
+	case ddl.Bootstrap:
+		_, err = initMDLVariable(store, mdlInitForceEnable)
+	case ddl.Upgrade:
+		isNull, err = initMDLVariable(store, mdlInitKeepDisabledOnNull)
+	case ddl.Normal:
+		// Another TiDB can complete the upgrade before this instance acquires
+		// the upgrade lock. See https://github.com/pingcap/tidb/issues/64539.
+		_, err = initMDLVariable(store, mdlInitEnableOnNull)
+	default:
+		err = errors.Errorf("unknown start mode %q when initializing metadata lock", startMode)
+	}
+	if isNull {
+		return requireLegacyMDLMigration, err
+	}
+	return skipLegacyMDLMigration, err
 }
 
 // runInBootstrapSession create a special session for bootstrap to run.
@@ -4865,6 +5180,13 @@ func runInBootstrapSession(store kv.Storage, ver int64, opts domainCreateOptions
 			}
 		}
 	}
+	// The scheduler can run as soon as the domain starts. Initialize runtime
+	// MDL first and remember whether the upgrade needs the legacy migration.
+	mdlMigration, err := initMDLForBootstrap(store, startMode)
+	if err != nil {
+		logutil.BgLogger().Fatal("init metadata lock before starting domain failed",
+			zap.String("startMode", string(startMode)), zap.Error(err))
+	}
 	s, err := createSessionWithDomainOptions(store, opts)
 	if err != nil {
 		// Bootstrap fail will cause program exit.
@@ -4890,13 +5212,7 @@ func runInBootstrapSession(store kv.Storage, ver int64, opts domainCreateOptions
 		// below sleep is used to mitigate https://github.com/pingcap/tidb/issues/57003,
 		// to let the older owner have time to notice that it's already retired.
 		time.Sleep(owner.WaitTimeOnForceOwner)
-		upgrade(s)
-	case ddl.Normal:
-		// We need to init MDL variable before start the domain to prevent potential stuck issue
-		// when upgrade is skipped. See https://github.com/pingcap/tidb/issues/64539.
-		if err := InitMDLVariable(store); err != nil {
-			logutil.BgLogger().Fatal("init metadata lock failed during normal startup", zap.Error(err))
-		}
+		upgradeWithMDLMigration(s, mdlMigration)
 	}
 	finishBootstrap(store)
 	s.ClearValue(sessionctx.Initing)
@@ -4966,9 +5282,18 @@ func createCrossKSSession(currKSStore kv.Storage, targetKS string, validator val
 	if err != nil {
 		return nil, err
 	}
+	globalVars, err := dom.GetKSGlobalVarAccessor(targetKS)
+	if err != nil {
+		return nil, err
+	}
 	// TODO: use the schema validator of the target keyspace when we implement
 	// the info schema syncer for cross keyspace access.
-	return createSessionWithOpt(store, nil, validator, infoCache, nil)
+	s, err := createSessionWithOpt(store, nil, validator, infoCache, nil)
+	if err != nil {
+		return nil, err
+	}
+	s.sessionVars.GlobalVarsAccessor = globalVars
+	return s, nil
 }
 
 func createSessionWithOpt(
@@ -5023,14 +5348,40 @@ func createSessionWithOpt(
 func attachStatsCollector(s *session, dom *domain.Domain) *session {
 	if dom.StatsHandle() != nil && dom.StatsUpdating() {
 		if s.statsCollector == nil {
-			s.statsCollector = dom.StatsHandle().NewSessionStatsItem().(*usage.SessionStatsItem)
+			s.statsCollector = dom.StatsHandle().Usage().NewSessionStatsItem()
 		}
 		if s.idxUsageCollector == nil && config.GetGlobalConfig().Instance.EnableCollectExecutionInfo.Load() {
-			s.idxUsageCollector = dom.StatsHandle().NewSessionIndexUsageCollector()
+			s.idxUsageCollector = dom.StatsHandle().Usage().NewSessionIndexUsageCollector()
 		}
 	}
 
 	return s
+}
+
+// AttachStatsCollectorForInternalSession lazily attaches the same collectors used by
+// regular sessions for a specific internal session when the caller knows it will touch
+// user tables. This intentionally keeps index usage collection enabled as well when
+// tidb_enable_collect_execution_info is on, because internal maintenance SQL should be
+// reflected in usage accounting just like foreground SQL.
+// It returns a restore function that detaches only the collectors attached by this call.
+func (s *session) AttachStatsCollectorForInternalSession() func() {
+	dom, ok := s.dom.(*domain.Domain)
+	if !ok || dom == nil {
+		return func() {}
+	}
+	hadStatsCollector := s.statsCollector != nil
+	hadIdxUsageCollector := s.idxUsageCollector != nil
+	attachStatsCollector(s, dom)
+	return func() {
+		if !hadStatsCollector && s.statsCollector != nil {
+			s.statsCollector.Delete()
+			s.statsCollector = nil
+		}
+		if !hadIdxUsageCollector && s.idxUsageCollector != nil {
+			s.idxUsageCollector.Flush()
+			s.idxUsageCollector = nil
+		}
+	}
 }
 
 // detachStatsCollector removes the stats collector in the session
@@ -5329,8 +5680,32 @@ func (s *session) GetStore() kv.Storage {
 	return s.store
 }
 
+// ProcessInfoTimeAndTimeout returns the same start time and effective timeout
+// in milliseconds as ShowProcess, without publishing or encoding a plan.
+func (s *session) ProcessInfoTimeAndTimeout() (time.Time, uint64) {
+	info := &s.processInfo
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	if info.current == nil {
+		return time.Time{}, 0
+	}
+	return info.current.Time, info.current.MaxExecutionTime
+}
+
 func (s *session) ShowProcess() *sessmgr.ProcessInfo {
-	return s.processInfo.Load()
+	return s.processInfo.publish()
+}
+
+// ProcessInfoIDAndStmtCtx lets connection metadata scans read the current
+// process ID and statement context without publishing or compressing a plan.
+func (s *session) ProcessInfoIDAndStmtCtx() (uint64, *stmtctx.StatementContext, bool) {
+	info := &s.processInfo
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	if info.current == nil {
+		return 0, nil, false
+	}
+	return info.current.ID, info.current.StmtCtx, true
 }
 
 // GetStartTSFromSession returns the startTS in the session `se`
@@ -5581,6 +5956,9 @@ func (s *session) GetInfoSchema() infoschemactx.MetaOnlyInfoSchema {
 
 func (s *session) GetLatestInfoSchema() infoschemactx.MetaOnlyInfoSchema {
 	is := s.infoCache.GetLatest()
+	if is == nil {
+		is, _ = s.sessionVars.SnapshotInfoschema.(infoschema.InfoSchema)
+	}
 	extIs := &infoschema.SessionExtendedInfoSchema{InfoSchema: is}
 	return temptable.AttachLocalTemporaryTableInfoSchema(s, extIs)
 }
@@ -5754,34 +6132,6 @@ func (s *session) SetMemoryFootprintChangeHook() {
 
 func (s *session) EncodeStates(ctx context.Context,
 	sessionStates *sessionstates.SessionStates) error {
-	// Transaction status is hard to encode, so we do not support it.
-	s.txn.mu.Lock()
-	valid := s.txn.Valid()
-	s.txn.mu.Unlock()
-	if valid {
-		return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session has an active transaction")
-	}
-	// Data in local temporary tables is hard to encode, so we do not support it.
-	// Check temporary tables here to avoid circle dependency.
-	if s.sessionVars.LocalTemporaryTables != nil {
-		localTempTables := s.sessionVars.LocalTemporaryTables.(*infoschema.SessionTables)
-		if localTempTables.Count() > 0 {
-			return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session has local temporary tables")
-		}
-	}
-	// The advisory locks will be released when the session is closed.
-	if len(s.advisoryLocks) > 0 {
-		return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session has advisory locks")
-	}
-	// The TableInfo stores session ID and server ID, so the session cannot be migrated.
-	if len(s.lockedTables) > 0 {
-		return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session has locked tables")
-	}
-	// It's insecure to migrate sandBoxMode because users can fake it.
-	if s.InSandBoxMode() {
-		return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session is in sandbox mode")
-	}
-
 	if err := s.sessionVars.EncodeSessionStates(ctx, sessionStates); err != nil {
 		return err
 	}
@@ -5842,6 +6192,38 @@ func (s *session) EncodeStates(ctx context.Context,
 	return nil
 }
 
+// CheckCanMigrateStates implements sessionctx.Context.
+func (s *session) CheckCanMigrateStates() error {
+	// Transaction status is hard to encode, so we do not support it.
+	s.txn.mu.Lock()
+	valid := s.txn.Valid()
+	s.txn.mu.Unlock()
+	if valid {
+		return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session has an active transaction")
+	}
+	// Data in local temporary tables is hard to encode, so we do not support it.
+	// Check temporary tables here to avoid circle dependency.
+	if s.sessionVars.LocalTemporaryTables != nil {
+		localTempTables := s.sessionVars.LocalTemporaryTables.(*infoschema.SessionTables)
+		if localTempTables.Count() > 0 {
+			return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session has local temporary tables")
+		}
+	}
+	// The advisory locks will be released when the session is closed.
+	if len(s.advisoryLocks) > 0 {
+		return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session has advisory locks")
+	}
+	// The TableInfo stores session ID and server ID, so the session cannot be migrated.
+	if len(s.lockedTables) > 0 {
+		return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session has locked tables")
+	}
+	// It's insecure to migrate sandBoxMode because users can fake it.
+	if s.InSandBoxMode() {
+		return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session is in sandbox mode")
+	}
+	return nil
+}
+
 func (s *session) DecodeStates(ctx context.Context,
 	sessionStates *sessionstates.SessionStates) error {
 	// Decode prepared statements and sql bindings.
@@ -5861,6 +6243,13 @@ func (s *session) DecodeStates(ctx context.Context,
 		if err := s.sessionVars.SetSystemVar(name, val); err != nil {
 			logutil.Logger(ctx).Warn("set session variable during decoding session states error",
 				zap.String("name", name), zap.String("value", val), zap.Error(err))
+		}
+	}
+
+	// SetSystemVar restores SnapshotTS without loading the corresponding schema.
+	if _, ok := sessionStates.SystemVars[vardef.TiDBSnapshot]; ok {
+		if err := executor.LoadSnapshotInfoSchemaIfNeeded(s, s.sessionVars.SnapshotTS); err != nil {
+			return err
 		}
 	}
 
@@ -5889,6 +6278,11 @@ func (s *session) DecodeStates(ctx context.Context,
 }
 
 func (s *session) setRequestSource(ctx context.Context, stmtLabel string, stmtNode ast.StmtNode) {
+	updateTxnCtxSource := func(isInternal bool, sourceType string) {
+		if s.sessionVars.TxnCtx != nil {
+			s.sessionVars.TxnCtx.SetRequestSource(isInternal, sourceType)
+		}
+	}
 	if !s.isInternal() {
 		if txn, _ := s.Txn(false); txn != nil && txn.Valid() {
 			if txn.IsPipelined() {
@@ -5897,12 +6291,14 @@ func (s *session) setRequestSource(ctx context.Context, stmtLabel string, stmtNo
 			txn.SetOption(kv.RequestSourceType, stmtLabel)
 		}
 		s.sessionVars.RequestSourceType = stmtLabel
+		updateTxnCtxSource(false, stmtLabel)
 		return
 	}
 	if source := ctx.Value(kv.RequestSourceKey); source != nil {
 		requestSource := source.(kv.RequestSource)
 		if requestSource.RequestSourceType != "" {
 			s.sessionVars.RequestSourceType = requestSource.RequestSourceType
+			updateTxnCtxSource(true, requestSource.RequestSourceType)
 			return
 		}
 	}
@@ -5928,8 +6324,22 @@ func (s *session) NewStmtIndexUsageCollector() *indexusage.StmtIndexUsageCollect
 	return indexusage.NewStmtIndexUsageCollector(s.idxUsageCollector)
 }
 
-// usePipelinedDmlOrWarn returns the current statement can be executed as a pipelined DML.
+// IsPipelinedDML reports the effective DML mode without activating the transaction.
+func (s *session) IsPipelinedDML(ctx context.Context) bool {
+	if s.txn.Valid() {
+		return s.txn.IsPipelined()
+	}
+	if s.txn.pending() {
+		return s.txn.txnFuture.pipelined
+	}
+	return s.usePipelinedDML(ctx, nil)
+}
+
 func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
+	return s.usePipelinedDML(ctx, s.sessionVars.StmtCtx)
+}
+
+func (s *session) usePipelinedDML(ctx context.Context, warnings *stmtctx.StatementContext) bool {
 	if !s.sessionVars.BulkDMLEnabled {
 		return false
 	}
@@ -5940,16 +6350,21 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 	if stmtCtx.IsReadOnly {
 		return false
 	}
+	warn := func(err error) {
+		if warnings != nil {
+			warnings.AppendWarning(err)
+		}
+	}
 	// The Starter deploy mode schedules background workloads on separate worker
 	// instances that do not support the pipelined protocol, so fall back to the
 	// standard path there.
 	if deploymode.IsStarter() {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML is not supported in this deployment. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML is not supported in this deployment. Fallback to standard mode"))
 		return false
 	}
 	vars := s.GetSessionVars()
 	if !vars.TxnCtx.EnableMDL {
-		stmtCtx.AppendWarning(
+		warn(
 			errors.New(
 				"Pipelined DML can not be used without Metadata Lock. Fallback to standard mode",
 			),
@@ -5957,30 +6372,30 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 		return false
 	}
 	if (vars.BatchCommit || vars.BatchInsert || vars.BatchDelete) && vars.DMLBatchSize > 0 && vardef.EnableBatchDML.Load() {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML can not be used with the deprecated Batch DML. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML can not be used with the deprecated Batch DML. Fallback to standard mode"))
 		return false
 	}
 	if !(stmtCtx.InInsertStmt || stmtCtx.InDeleteStmt || stmtCtx.InUpdateStmt) {
 		if !stmtCtx.IsReadOnly {
-			stmtCtx.AppendWarning(errors.New("Pipelined DML can only be used for auto-commit INSERT, REPLACE, UPDATE or DELETE. Fallback to standard mode"))
+			warn(errors.New("Pipelined DML can only be used for auto-commit INSERT, REPLACE, UPDATE or DELETE. Fallback to standard mode"))
 		}
 		return false
 	}
 	if s.isInternal() {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML can not be used for internal SQL. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML can not be used for internal SQL. Fallback to standard mode"))
 		return false
 	}
 	if vars.InTxn() {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML can not be used in transaction. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML can not be used in transaction. Fallback to standard mode"))
 		return false
 	}
 	if !vars.IsAutocommit() {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML can only be used in autocommit mode. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML can only be used in autocommit mode. Fallback to standard mode"))
 		return false
 	}
 	if s.GetSessionVars().ConstraintCheckInPlace {
 		// we enforce that pipelined DML must lazily check key.
-		stmtCtx.AppendWarning(
+		warn(
 			errors.New(
 				"Pipelined DML can not be used when tidb_constraint_check_in_place=ON. " +
 					"Fallback to standard mode",
@@ -5990,26 +6405,26 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 	}
 	is, ok := s.GetLatestInfoSchema().(infoschema.InfoSchema)
 	if !ok {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML failed to get latest InfoSchema. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML failed to get latest InfoSchema. Fallback to standard mode"))
 		return false
 	}
 	for _, t := range stmtCtx.Tables {
 		// get table schema from current infoschema
 		tbl, err := is.TableByName(ctx, ast.NewCIStr(t.DB), ast.NewCIStr(t.Table))
 		if err != nil {
-			stmtCtx.AppendWarning(errors.New("Pipelined DML failed to get table schema. Fallback to standard mode"))
+			warn(errors.New("Pipelined DML failed to get table schema. Fallback to standard mode"))
 			return false
 		}
 		if tbl.Meta().IsView() {
-			stmtCtx.AppendWarning(errors.New("Pipelined DML can not be used on view. Fallback to standard mode"))
+			warn(errors.New("Pipelined DML can not be used on view. Fallback to standard mode"))
 			return false
 		}
 		if tbl.Meta().IsSequence() {
-			stmtCtx.AppendWarning(errors.New("Pipelined DML can not be used on sequence. Fallback to standard mode"))
+			warn(errors.New("Pipelined DML can not be used on sequence. Fallback to standard mode"))
 			return false
 		}
 		if vars.ForeignKeyChecks && (len(tbl.Meta().ForeignKeys) > 0 || len(is.GetTableReferredForeignKeys(t.DB, t.Table)) > 0) {
-			stmtCtx.AppendWarning(
+			warn(
 				errors.New(
 					"Pipelined DML can not be used on table with foreign keys when foreign_key_checks = ON. Fallback to standard mode",
 				),
@@ -6017,7 +6432,7 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 			return false
 		}
 		if tbl.Meta().TempTableType != model.TempTableNone {
-			stmtCtx.AppendWarning(
+			warn(
 				errors.New(
 					"Pipelined DML can not be used on temporary tables. " +
 						"Fallback to standard mode",
@@ -6026,7 +6441,7 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 			return false
 		}
 		if tbl.Meta().TableCacheStatusType != model.TableCacheStatusDisable {
-			stmtCtx.AppendWarning(
+			warn(
 				errors.New(
 					"Pipelined DML can not be used on cached tables. " +
 						"Fallback to standard mode",
@@ -6039,7 +6454,7 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 	// tidb_dml_type=bulk will invalidate the config pessimistic-auto-commit.
 	// The behavior is as if the config is set to false. But we generate a warning for it.
 	if config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Load() {
-		stmtCtx.AppendWarning(
+		warn(
 			errors.New(
 				"pessimistic-auto-commit config is ignored in favor of Pipelined DML",
 			),

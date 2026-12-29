@@ -23,8 +23,11 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/schematracker"
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -35,6 +38,8 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/mock"
@@ -120,6 +125,9 @@ func execDDL(t *testing.T, tracker schematracker.SchemaTracker, sql string) {
 	case *ast.CreateIndexStmt:
 		sctx := mock.NewContext()
 		err = tracker.CreateIndex(sctx, stmt)
+	case *ast.DropIndexStmt:
+		sctx := mock.NewContext()
+		err = tracker.DropIndex(sctx, stmt)
 	default:
 		require.Failf(t, "unsupported DDL", "%T", stmt)
 	}
@@ -312,7 +320,7 @@ func checkShowCreateTable(t *testing.T, tblInfo *model.TableInfo, expected strin
 	sctx := mock.NewContext()
 
 	result := bytes.NewBuffer(make([]byte, 0, 512))
-	err := executor.ConstructResultOfShowCreateTable(sctx, tblInfo, autoid.Allocators{}, result)
+	err := executor.ConstructResultOfShowCreateTable(sctx, ast.CIStr{}, tblInfo, autoid.Allocators{}, result)
 	require.NoError(t, err)
 	require.Equal(t, expected, result.String())
 }
@@ -321,7 +329,7 @@ func checkShowCreateTableError(t *testing.T, tblInfo *model.TableInfo, expectedE
 	sctx := mock.NewContext()
 
 	result := bytes.NewBuffer(make([]byte, 0, 512))
-	err := executor.ConstructResultOfShowCreateTable(sctx, tblInfo, autoid.Allocators{}, result)
+	err := executor.ConstructResultOfShowCreateTable(sctx, ast.CIStr{}, tblInfo, autoid.Allocators{}, result)
 	require.ErrorContains(t, err, expectedErr)
 }
 
@@ -381,6 +389,214 @@ func TestCreateTableWithIndex(t *testing.T) {
 		"  KEY `idx_1` ((cast(`col_1` as char(64) array)))\n" +
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
 	checkShowCreateTable(t, tblInfo, expected)
+}
+
+func TestCreateIgnoredIndexTypeWithNilIndexOption(t *testing.T) {
+	tracker := schematracker.NewSchemaTracker(2)
+	tracker.CreateTestDB(nil)
+	execCreate(t, tracker, "create table test.t (a int, b text)")
+
+	// Non-btree indexes are ignored, so DM may construct statements internally
+	// without an IndexOption without panicking.
+	stmt := &ast.CreateIndexStmt{
+		KeyType:   ast.IndexKeyTypeColumnar,
+		IndexName: "ft",
+		Table:     &ast.TableName{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("t")},
+		IndexPartSpecifications: []*ast.IndexPartSpecification{
+			{Column: &ast.ColumnName{Name: ast.NewCIStr("b")}},
+		},
+	}
+	require.NoError(t, tracker.CreateIndex(mock.NewContext(), stmt))
+
+	tblInfo := mustTableByName(t, tracker, "test", "t")
+	require.Empty(t, tblInfo.Indices)
+}
+
+func TestSchemaTrackerIgnoresNonBTreeIndexes(t *testing.T) {
+	tracker := schematracker.NewSchemaTracker(2)
+	tracker.CreateTestDB(nil)
+
+	// The tracker only maintains btree indexes. FULLTEXT indexes are ignored
+	// instead of being approximated as btree indexes, which would reject TEXT
+	// columns without a prefix length.
+	execCreate(t, tracker, "create table test.t (a int, b text, fulltext key ft_b (b), columnar index ci_b (b) using inverted)")
+	tblInfo := mustTableByName(t, tracker, "test", "t")
+	require.Empty(t, tblInfo.Indices)
+
+	execCreate(t, tracker, "create table test.t_anon (a int, b text, fulltext (b))")
+	tblInfo = mustTableByName(t, tracker, "test", "t_anon")
+	require.Empty(t, tblInfo.Indices)
+
+	execDDL(t, tracker, "create fulltext index ft_b2 on test.t (b)")
+	execAlter(t, tracker, "alter table test.t add fulltext key ft_b3 (b)")
+	execDDL(t, tracker, "create index ci_b2 on test.t (b) using inverted")
+	tblInfo = mustTableByName(t, tracker, "test", "t")
+	require.Empty(t, tblInfo.Indices)
+
+	// Dropping, renaming or changing the visibility of an ignored index is a
+	// no-op.
+	execDDL(t, tracker, "drop index ft_b on test.t")
+	execAlter(t, tracker, "alter table test.t rename index ft_b3 to ft_b4")
+	execAlter(t, tracker, "alter table test.t alter index ft_b visible")
+	tblInfo = mustTableByName(t, tracker, "test", "t")
+	require.Empty(t, tblInfo.Indices)
+
+	// Visibility changes must still be applied to tracked btree indexes.
+	execCreate(t, tracker, "create table test.t_btree (a int, key idx_a (a))")
+	execAlter(t, tracker, "alter table test.t_btree alter index idx_a invisible")
+	tblInfo = mustTableByName(t, tracker, "test", "t_btree")
+	require.Len(t, tblInfo.Indices, 1)
+	require.True(t, tblInfo.Indices[0].Invisible)
+	execAlter(t, tracker, "alter table test.t_btree alter index idx_a visible")
+	tblInfo = mustTableByName(t, tracker, "test", "t_btree")
+	require.False(t, tblInfo.Indices[0].Invisible)
+
+	// Tables restored from TableInfo use the same filter, including index types
+	// that only exist in the AST (e.g. hypothetical indexes).
+	info := &model.TableInfo{
+		Name:    ast.NewCIStr("t_info"),
+		Columns: []*model.ColumnInfo{{Name: ast.NewCIStr("a"), ID: 1, State: model.StatePublic}},
+		Indices: []*model.IndexInfo{
+			{Name: ast.NewCIStr("idx_btree"), Tp: ast.IndexTypeBtree, State: model.StatePublic},
+			{Name: ast.NewCIStr("idx_ft"), Tp: ast.IndexTypeFulltext, State: model.StatePublic, FullTextInfo: &model.FullTextIndexInfo{}},
+			{Name: ast.NewCIStr("idx_hypo"), Tp: ast.IndexTypeHypo, State: model.StatePublic},
+		},
+	}
+	require.NoError(t, tracker.CreateTableWithInfo(mock.NewContext(), ast.NewCIStr("test"), info, nil))
+	tblInfo = mustTableByName(t, tracker, "test", "t_info")
+	require.Len(t, tblInfo.Indices, 1)
+	require.Equal(t, "idx_btree", tblInfo.Indices[0].Name.L)
+	require.Len(t, info.Indices, 3, "the original table info must not be mutated")
+
+	// Anonymous constraint names are allocated by the table builder over the
+	// complete constraint list, so the tracked UNIQUE index keeps the name it
+	// gets upstream ("b_2", because the ignored FULLTEXT index takes "b").
+	// Otherwise the tracker would name it "b" and a later "DROP INDEX b"
+	// (aimed at the FULLTEXT index) would remove the wrong index.
+	execCreate(t, tracker, "create table test.t_anon_name (b text, fulltext (b), unique (b(10)))")
+	tblInfo = mustTableByName(t, tracker, "test", "t_anon_name")
+	require.Len(t, tblInfo.Indices, 1)
+	require.Equal(t, "b_2", tblInfo.Indices[0].Name.L)
+	execDDL(t, tracker, "drop index b on test.t_anon_name")
+	tblInfo = mustTableByName(t, tracker, "test", "t_anon_name")
+	require.Len(t, tblInfo.Indices, 1)
+	require.Equal(t, "b_2", tblInfo.Indices[0].Name.L)
+
+	// Column-level constraints are expanded after the table-level ones, so an
+	// inline UNIQUE index must keep the upstream name as well.
+	execCreate(t, tracker, "create table test.t_inline_anon (b varchar(32) unique, fulltext (b))")
+	tblInfo = mustTableByName(t, tracker, "test", "t_inline_anon")
+	require.Len(t, tblInfo.Indices, 1)
+	require.Equal(t, "b_2", tblInfo.Indices[0].Name.L)
+	execDDL(t, tracker, "drop index b on test.t_inline_anon")
+	tblInfo = mustTableByName(t, tracker, "test", "t_inline_anon")
+	require.Len(t, tblInfo.Indices, 1)
+	require.Equal(t, "b_2", tblInfo.Indices[0].Name.L)
+
+	// Anonymous name allocation must stay case-insensitive when the preliminary
+	// pass makes a table-level index name explicit: the regenerated inline
+	// UNIQUE still needs the upstream "B_2" name, otherwise the tracker stores
+	// two indexes named "B" and a later DROP INDEX removes both.
+	execCreate(t, tracker, "create table test.t_mixed_case (B int unique, key (B))")
+	tblInfo = mustTableByName(t, tracker, "test", "t_mixed_case")
+	require.Len(t, tblInfo.Indices, 2)
+	require.Equal(t, "b", tblInfo.Indices[0].Name.L)
+	require.Equal(t, "b_2", tblInfo.Indices[1].Name.L)
+	execDDL(t, tracker, "drop index B on test.t_mixed_case")
+	tblInfo = mustTableByName(t, tracker, "test", "t_mixed_case")
+	require.Len(t, tblInfo.Indices, 1)
+	require.Equal(t, "b_2", tblInfo.Indices[0].Name.L)
+
+	// With CHECK constraints enabled, the preliminary naming pass must expand
+	// inline constraints just like the builder: an anonymous table-level CHECK
+	// must not take a name reserved by an inline named CHECK.
+	prevCheckConstraint := vardef.EnableCheckConstraint.Load()
+	vardef.EnableCheckConstraint.Store(true)
+	defer vardef.EnableCheckConstraint.Store(prevCheckConstraint)
+
+	checkTracker := schematracker.NewSchemaTracker(2)
+	checkTracker.CreateTestDB(nil)
+	execCreate(t, checkTracker, "create table test.t (a int constraint t_chk_1 check (a > 0), check (a < 100))")
+	tblInfo = mustTableByName(t, checkTracker, "test", "t")
+	require.Len(t, tblInfo.Constraints, 2)
+	require.Equal(t, "t_chk_2", tblInfo.Constraints[0].Name.L)
+	require.Equal(t, "t_chk_1", tblInfo.Constraints[1].Name.L)
+
+	// The same expansion keeps the generated name of an inline UNIQUE index
+	// aligned, so a later DROP INDEX targets the same index upstream.
+	uniqueTracker := schematracker.NewSchemaTracker(2)
+	uniqueTracker.CreateTestDB(nil)
+	execCreate(t, uniqueTracker, "create table test.t (t_chk_1 int unique, check (t_chk_1 > 0))")
+	tblInfo = mustTableByName(t, uniqueTracker, "test", "t")
+	require.Len(t, tblInfo.Indices, 1)
+	require.Equal(t, "t_chk_1", tblInfo.Indices[0].Name.L)
+	require.Len(t, tblInfo.Constraints, 1)
+	require.Equal(t, "t_chk_2", tblInfo.Constraints[0].Name.L)
+
+	// Repeated inline options must be expanded exactly like the builder: its
+	// duplicate guard reads mysql.UniqueFlag, which is never set, so every
+	// UNIQUE option yields a constraint. Compare independently parsed ASTs so
+	// neither side reuses names allocated by the other.
+	repeatedSQL := "create table test.t_repeated (t_chk int unique unique, check (t_chk > 0), check (t_chk < 100))"
+	repeatedTracker := schematracker.NewSchemaTracker(2)
+	repeatedTracker.CreateTestDB(nil)
+	execCreate(t, repeatedTracker, repeatedSQL)
+	tblInfo = mustTableByName(t, repeatedTracker, "test", "t_repeated")
+
+	upstreamParser := parser.New()
+	upstreamStmt, err := upstreamParser.ParseOneStmt(repeatedSQL, "", "")
+	require.NoError(t, err)
+	upstreamInfo, err := ddl.BuildTableInfoWithStmt(
+		ddl.NewMetaBuildContextWithSctx(mock.NewContext()),
+		upstreamStmt.(*ast.CreateTableStmt), "utf8mb4", "utf8mb4_bin", nil)
+	require.NoError(t, err)
+
+	names := func(info *model.TableInfo) ([]string, []string) {
+		indices := make([]string, 0, len(info.Indices))
+		for _, idx := range info.Indices {
+			indices = append(indices, idx.Name.L)
+		}
+		constraints := make([]string, 0, len(info.Constraints))
+		for _, constr := range info.Constraints {
+			constraints = append(constraints, constr.Name.L)
+		}
+		return indices, constraints
+	}
+	repeatedIndices, repeatedConstraints := names(tblInfo)
+	upstreamIndices, upstreamConstraints := names(upstreamInfo)
+	require.Equal(t, upstreamIndices, repeatedIndices)
+	require.Equal(t, upstreamConstraints, repeatedConstraints)
+
+	// Name allocation must not leak into the caller's AST.
+	p := parser.New()
+	stmt, err := p.ParseOneStmt("create table test.t_ast (b varchar(32) unique, fulltext (b))", "", "")
+	require.NoError(t, err)
+	createStmt := stmt.(*ast.CreateTableStmt)
+	require.NoError(t, tracker.CreateTable(mock.NewContext(), createStmt))
+	for _, constr := range createStmt.Constraints {
+		require.Empty(t, constr.Name)
+	}
+
+	// Tables loaded from an InfoSchema (e.g. when DM resumes tracking after a
+	// restart) go through the same filter. Otherwise the tracker would keep
+	// non-btree indexes that were dropped when the same table was created from
+	// DDL text, and comparisons against the real table would diverge.
+	is := infoschema.MockInfoSchema([]*model.TableInfo{
+		{
+			ID:      100,
+			Name:    ast.NewCIStr("t_from_is"),
+			Columns: []*model.ColumnInfo{{Name: ast.NewCIStr("a"), ID: 1, State: model.StatePublic}},
+			Indices: []*model.IndexInfo{
+				{Name: ast.NewCIStr("idx_btree"), Tp: ast.IndexTypeBtree, State: model.StatePublic},
+				{Name: ast.NewCIStr("idx_ft"), Tp: ast.IndexTypeFulltext, State: model.StatePublic, FullTextInfo: &model.FullTextIndexInfo{}},
+			},
+		},
+	})
+	restored := schematracker.NewSchemaTracker(2)
+	require.NoError(t, restored.InitFromIS(is))
+	tblInfo = mustTableByName(t, restored, "test", "t_from_is")
+	require.Len(t, tblInfo.Indices, 1)
+	require.Equal(t, "idx_btree", tblInfo.Indices[0].Name.L)
 }
 
 func TestIssue5092(t *testing.T) {
@@ -636,6 +852,35 @@ func TestImmutableTableInfo(t *testing.T) {
 	require.Equal(t, "utf8mb4_general_ci", tblInfo.Collate)
 	require.Equal(t, "utf8mb4", tblInfo.Columns[0].GetCharset())
 	require.Equal(t, "utf8mb4_general_ci", tblInfo.Columns[0].GetCollate())
+
+	t.Run("affinity", func(t *testing.T) {
+		execCreate(t, tracker, "CREATE TABLE test.affinity_test (id BIGINT PRIMARY KEY)")
+		original := mustTableByName(t, tracker, "test", "affinity_test")
+		require.Nil(t, original.Affinity)
+
+		execAlter(t, tracker, "ALTER TABLE test.affinity_test AFFINITY = 'TABLE'")
+		assigned := mustTableByName(t, tracker, "test", "affinity_test")
+		want := &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
+		require.Equal(t, want, assigned.Affinity)
+		require.Nil(t, original.Affinity)
+
+		beforeRejected := assigned.Clone()
+		stmt, err := parser.New().ParseOneStmt(
+			"ALTER TABLE test.affinity_test ADD COLUMN discarded INT, AFFINITY = 'none', AFFINITY = 'TaBlE-ish'", "", "",
+		)
+		require.NoError(t, err)
+		err = tracker.AlterTable(context.Background(), mock.NewContext(), stmt.(*ast.AlterTableStmt))
+		require.ErrorIs(t, err, dbterror.ErrInvalidTableAffinity)
+		require.Equal(t, beforeRejected, mustTableByName(t, tracker, "test", "affinity_test"))
+		require.Equal(t, beforeRejected, assigned)
+		require.ErrorContains(t, err, "Invalid AFFINITY 'TaBlE-ish'")
+
+		execAlter(t, tracker, "ALTER TABLE test.affinity_test AFFINITY = 'none'")
+		cleared := mustTableByName(t, tracker, "test", "affinity_test")
+		require.Nil(t, cleared.Affinity)
+		require.Equal(t, want, assigned.Affinity)
+		require.Nil(t, original.Affinity)
+	})
 }
 
 var _ sqlexec.RestrictedSQLExecutor = (*mockRestrictedSQLExecutor)(nil)
@@ -701,6 +946,20 @@ PARTITION pCentral VALUES IN (16, 17, 18, 19, 20)
 
 	sql = "ALTER TABLE test.employees11 DROP PARTITION pEast;"
 	execAlter(t, tracker, sql)
+}
+
+// TestAffinityPolicyKeepsTableInfo checks that AFFINITY_POLICY, which PD
+// stores, does not change the table info that the tracker keeps.
+func TestAffinityPolicyKeepsTableInfo(t *testing.T) {
+	tracker := schematracker.NewSchemaTracker(2)
+	tracker.CreateTestDB(nil)
+	execCreate(t, tracker, "create table test.t (a int) affinity = 'partition' partition by hash(a) partitions 2")
+	before := mustTableByName(t, tracker, "test", "t").Clone()
+
+	execAlter(t, tracker, "alter table test.t affinity_policy = 'fixed'")
+	require.Equal(t, before, mustTableByName(t, tracker, "test", "t").Clone())
+	execAlter(t, tracker, "alter table test.t partition p0 affinity_policy = 'auto'")
+	require.Equal(t, before, mustTableByName(t, tracker, "test", "t").Clone())
 }
 
 func TestCreateMaterializedViewLogScheduleExprTypeCheck(t *testing.T) {
@@ -831,4 +1090,110 @@ func TestDropMaterializedViewLogWithDependentMaterializedView(t *testing.T) {
 	err = tracker.DropMaterializedViewLog(sctx, dropStmt.(*ast.DropMaterializedViewLogStmt))
 	require.ErrorContains(t, err, "dependent materialized views exist")
 	require.NotNil(t, mustTableByName(t, tracker, "test", mlogName.O).MaterializedViewLog)
+}
+
+func TestCreateMaterializedViewLogIfNotExists(t *testing.T) {
+	tracker := schematracker.NewSchemaTracker(2)
+	tracker.CreateTestDB(nil)
+	execCreate(t, tracker, "create table test.t (a int, b int)")
+
+	sctx := mock.NewContext()
+	p := parser.New()
+	parseStmt := func(sql string) *ast.CreateMaterializedViewLogStmt {
+		stmt, err := p.ParseOneStmt(sql, "", "")
+		require.NoError(t, err)
+		return stmt.(*ast.CreateMaterializedViewLogStmt)
+	}
+
+	err := tracker.CreateMaterializedViewLog(sctx, parseStmt("create materialized view log if not exists on test.t (a)"))
+	require.NoError(t, err)
+	baseInfo := mustTableByName(t, tracker, "test", "t").Clone()
+	mlogInfo := mustTableByName(t, tracker, "test", "$mlog$t").Clone()
+
+	err = tracker.CreateMaterializedViewLog(sctx, parseStmt("create materialized view log on test.t (b)"))
+	require.Truef(t, infoschema.ErrTableExists.Equal(err), "err %v", err)
+	err = tracker.CreateMaterializedViewLog(sctx, parseStmt("create materialized view log if not exists on test.t (b)"))
+	require.NoError(t, err)
+	require.Equal(t, baseInfo, mustTableByName(t, tracker, "test", "t").Clone())
+	require.Equal(t, mlogInfo, mustTableByName(t, tracker, "test", "$mlog$t").Clone())
+
+	err = tracker.CreateMaterializedViewLog(sctx, parseStmt("create materialized view log if not exists on test.missing (a)"))
+	require.Truef(t, infoschema.ErrTableNotExists.Equal(err), "err %v", err)
+}
+
+type materializedViewLogExecutor struct {
+	ddl.Executor
+	afterCreate func(*ast.CreateMaterializedViewLogStmt)
+}
+
+func (e *materializedViewLogExecutor) CreateMaterializedViewLog(ctx sessionctx.Context, stmt *ast.CreateMaterializedViewLogStmt) error {
+	err := e.Executor.CreateMaterializedViewLog(ctx, stmt)
+	if err == nil {
+		e.afterCreate(stmt)
+	}
+	return err
+}
+
+func TestCreateMaterializedViewLogIfNotExistsConcurrentWithDDLChecker(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	realDDL, realExecutor := dom.DDL(), dom.DDLExecutor()
+	created, release := make(chan struct{}), make(chan struct{})
+	executor := &materializedViewLogExecutor{
+		Executor: realExecutor,
+		afterCreate: func(stmt *ast.CreateMaterializedViewLogStmt) {
+			if stmt.Cols[0].L == "a" {
+				close(created)
+				<-release
+			}
+		},
+	}
+	checker := schematracker.NewChecker(realDDL, executor, dom.InfoCache())
+	checker.CreateTestDB(nil)
+	dom.SetDDL(realDDL, checker)
+	t.Cleanup(func() { dom.SetDDL(realDDL, realExecutor) })
+
+	first, second := testkit.NewTestKit(t, store), testkit.NewTestKit(t, store)
+	first.MustExec("set tidb_mview_enable=on")
+	first.MustExec("use test")
+	second.MustExec("set tidb_mview_enable=on")
+	second.MustExec("use test")
+	first.MustExec("create table t (a int, b int)")
+
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	var wg sync.WaitGroup
+	defer func() { unblock(); wg.Wait() }()
+	var firstErr, secondErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		firstErr = first.ExecToErr("create materialized view log if not exists on t (a)")
+	}()
+	select {
+	case <-created:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timeout waiting for the first real DDL to finish")
+	}
+
+	secondDone := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(secondDone)
+		secondErr = second.ExecToErr("create materialized view log if not exists on t (b)")
+	}()
+	// Without serialization, the second call can populate the tracker with column b
+	// while the real log contains column a. A serialized call waits for the first
+	// call to finish updating and checking the tracker.
+	select {
+	case <-secondDone:
+	case <-time.After(time.Second):
+	}
+	unblock()
+	wg.Wait()
+	require.NoError(t, firstErr)
+	require.NoError(t, secondErr)
+	first.MustQuery("show warnings").Check(testkit.Rows())
+	second.MustQuery("show warnings").Check(testkit.Rows("Note 1050 Table 'test.$mlog$t' already exists"))
+	first.MustQuery("select column_name from information_schema.columns where table_schema = 'test' and table_name = '$mlog$t' order by ordinal_position").Check(testkit.Rows("a", model.MaterializedViewLogDMLTypeColumnName, model.MaterializedViewLogOldNewColumnName))
 }

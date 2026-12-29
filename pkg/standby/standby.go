@@ -283,8 +283,9 @@ func (c *LoadKeyspaceController) Handler(svr *server.Server) (string, *http.Serv
 		select {
 		case <-r.Context().Done(): // client closed connection.
 			go func() {
-				c.EndStandby(errors.New("client closed connection"))
-				tidbExit(syscall.SIGTERM)
+				if c.endStandby(errors.New("client closed connection")) {
+					tidbExit(syscall.SIGTERM)
+				}
 			}()
 		case <-timeout: // reach hardlimit timeout from config.
 			logutil.BgLogger().Warn("timeout waiting for activation")
@@ -294,8 +295,9 @@ func (c *LoadKeyspaceController) Handler(svr *server.Server) (string, *http.Serv
 				logutil.BgLogger().Error("failed to write response", zap.Error(err))
 			}
 			go func() {
-				c.EndStandby(errors.New("timeout waiting for activation"))
-				tidbExit(syscall.SIGTERM)
+				if c.endStandby(errors.New("timeout waiting for activation")) {
+					tidbExit(syscall.SIGTERM)
+				}
 			}()
 		case <-c.serverStartCh:
 			if c.startServerErr != nil {
@@ -480,6 +482,20 @@ func (c *LoadKeyspaceController) getCloseConnWait() time.Duration {
 
 var httpServer *http.Server
 
+// listenStandbyHTTP listens on the status address before activation, with the same TLS settings as the status server
+// uses after activation.
+func listenStandbyHTTP(addr string, security *config.Security) (net.Listener, error) {
+	clusterSecurity := security.ClusterSecurity()
+	tlsConfig, err := clusterSecurity.ToTLSConfig()
+	if err != nil {
+		return nil, fmt.Errorf("invalid TLS config: %w", err)
+	}
+	if tlsConfig = server.SetClusterCNChecker(tlsConfig, security.ClusterVerifyCN); tlsConfig != nil {
+		return tls.Listen("tcp", addr, tlsConfig)
+	}
+	return net.Listen("tcp", addr)
+}
+
 // WaitForActivate starts a http server to listen and wait for activation signal.
 func (c *LoadKeyspaceController) WaitForActivate() {
 	host := config.GetGlobalConfig().Status.StatusHost
@@ -504,19 +520,10 @@ func (c *LoadKeyspaceController) WaitForActivate() {
 	logutil.BgLogger().Info("tidb-server is now running as standby, waiting for activation...", zap.String("addr", httpServer.Addr))
 	go func() {
 		addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
-		l, err := net.Listen("tcp", addr)
+		l, err := listenStandbyHTTP(addr, &config.GetGlobalConfig().Security)
 		if err != nil {
 			logutil.BgLogger().Warn("failed to listen", zap.Error(err))
 			os.Exit(1)
-		}
-		clusterSecurity := config.GetGlobalConfig().Security.ClusterSecurity()
-		tlsConfig, err := clusterSecurity.ToTLSConfig()
-		if err != nil {
-			logutil.BgLogger().Warn("failed to get tls config", zap.Error(err))
-			os.Exit(1)
-		}
-		if tlsConfig != nil {
-			l = tls.NewListener(l, tlsConfig)
 		}
 		if err := httpServer.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logutil.BgLogger().Warn("failed to start tidb-server as standby", zap.Error(err))
@@ -564,7 +571,15 @@ func (c *LoadKeyspaceController) PrepareForActivation(svr server.StandbyReadySer
 
 // EndStandby is used to notify the temp http server that the tidb server is ready or failed to init.
 func (c *LoadKeyspaceController) EndStandby(err error) {
+	c.endStandby(err)
+}
+
+// endStandby reports whether this call completed activation. Only the winning
+// cancellation or timeout may terminate the server; later retries must not.
+func (c *LoadKeyspaceController) endStandby(err error) bool {
+	completed := false
 	c.endOnce.Do(func() {
+		completed = true
 		c.startServerErr = err
 		close(c.serverStartCh)
 		if httpServer != nil {
@@ -576,6 +591,7 @@ func (c *LoadKeyspaceController) EndStandby(err error) {
 			}
 		}
 	})
+	return completed
 }
 
 // OnServerShutdown is called when the server is going to shut down.

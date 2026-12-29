@@ -4,6 +4,7 @@ go_test(
     name = "txntest_test",
     timeout = "moderate",
     srcs = [
+        "classic_select_for_share_test.go",
         "isolation_test.go",
         "main_test.go",
         "replica_read_test.go",
@@ -19,6 +20,7 @@ go_test(
         "//pkg/config",
         "//pkg/config/kerneltype",
         "//pkg/ddl/placement",
+        "//pkg/domain",
         "//pkg/errno",
         "//pkg/expression",
         "//pkg/kv",
@@ -48,6 +50,8 @@ go_test(
         "@com_github_tikv_client_go_v2//tikv",
         "@com_github_tikv_client_go_v2//tikvrpc",
         "@com_github_tikv_client_go_v2//tikvrpc/interceptor",
+        "@com_github_tikv_client_go_v2//txnkv/txnlock",
+        "@com_github_tikv_pd_client//resource_group/controller",
         "@io_opencensus_go//stats/view",
     ],
 )

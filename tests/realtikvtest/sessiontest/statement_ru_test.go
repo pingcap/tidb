@@ -20,7 +20,10 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/resourcegroup/ruv2"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -51,9 +54,19 @@ type statementRURealTiKVObservation struct {
 }
 
 func TestStatementRUSimpleSelectRealTiKV(t *testing.T) {
+	if !kerneltype.IsNextGen() {
+		t.Skip("statement RU collection requires NextGen")
+	}
 	if !*realtikvtest.WithRealTiKV {
 		t.Skip("requires a RealTiKV cluster that publishes ExecDetailsV2.RuV2")
 	}
+	const engineFormula = "cpuwork + scanbyte + netbyte + frontendcompilebyte + hashstaterow + joinoutputrow + writestatement + operatornum + writekey + writebyte"
+	calculator, err := executor.CompileFormula(engineFormula, engineFormula,
+		"("+engineFormula+") * 10", "tidbRU + tikvRU + tiflashRU")
+	require.NoError(t, err)
+	previous := executor.StatementRUFormulaCalculator
+	executor.StatementRUFormulaCalculator = calculator
+	t.Cleanup(func() { executor.StatementRUFormulaCalculator = previous })
 	t.Cleanup(config.RestoreFunc())
 	config.UpdateGlobal(func(cfg *config.Config) { cfg.RUV2.ReportMode = config.RUReportModeFull })
 	store := realtikvtest.CreateMockStoreAndSetup(t)
@@ -71,8 +84,7 @@ func TestStatementRUSimpleSelectRealTiKV(t *testing.T) {
 	testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(
 		observedConnectionID uint64,
 		calibrationState string,
-		cpuWork, scanBytes, netBytes, frontendCompileBytes, hashStateRows, joinOutputRows float64,
-		writeStatement, operatorNum, writeKeys, writeBytes, _ float64,
+		units ruv2.StmtUnits,
 	) {
 		if observedConnectionID != connectionID {
 			return
@@ -81,16 +93,16 @@ func TestStatementRUSimpleSelectRealTiKV(t *testing.T) {
 		defer observation.Unlock()
 		observation.calibrationUnits++
 		observation.calibrationState = calibrationState
-		observation.cpuWork = cpuWork
-		observation.scanBytes = scanBytes
-		observation.netBytes = netBytes
-		observation.frontendBytes = frontendCompileBytes
-		observation.hashStateRows = hashStateRows
-		observation.joinOutputRows = joinOutputRows
-		observation.writeStatement = writeStatement
-		observation.operatorNum = operatorNum
-		observation.writeKeys = writeKeys
-		observation.writeBytes = writeBytes
+		observation.cpuWork = units.CPUWork
+		observation.scanBytes = units.ScanBytes
+		observation.netBytes = units.NetBytes
+		observation.frontendBytes = units.FrontendCompileBytes
+		observation.hashStateRows = units.HashStateRows
+		observation.joinOutputRows = units.JoinOutputRows
+		observation.writeStatement = units.WriteStatement
+		observation.operatorNum = units.OperatorNum
+		observation.writeKeys = units.WriteKeys
+		observation.writeBytes = units.WriteBytes
 	})
 
 	testCases := []struct {

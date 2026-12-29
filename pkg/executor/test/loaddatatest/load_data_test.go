@@ -27,17 +27,29 @@ import (
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/executor"
+	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/mydump"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	plannercore "github.com/pingcap/tidb/pkg/planner/core"
+	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/resourcemanager"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/gctuner"
+	mockctx "github.com/pingcap/tidb/pkg/util/mock"
+	semv1 "github.com/pingcap/tidb/pkg/util/sem"
+	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
@@ -81,33 +93,102 @@ func checkCases(
 }
 
 func TestLoadDataInitParam(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	ctx := tk.Session().(sessionctx.Context)
-	defer ctx.SetValue(executor.LoadDataVarKey, nil)
+	sctx := mockctx.NewContext()
+	defer sctx.Close()
 
-	tk.MustExec("use test")
-	tk.MustExec("drop table if exists load_data_test")
-	tk.MustExec("create table load_data_test (a varchar(10), b varchar(10))")
+	tblInfo := &model.TableInfo{
+		ID:    1,
+		Name:  ast.NewCIStr("load_data_test"),
+		State: model.StatePublic,
+		Columns: []*model.ColumnInfo{
+			{
+				ID:        1,
+				Name:      ast.NewCIStr("a"),
+				Offset:    0,
+				State:     model.StatePublic,
+				FieldType: *types.NewFieldType(mysql.TypeVarchar),
+			},
+			{
+				ID:        2,
+				Name:      ast.NewCIStr("b"),
+				Offset:    1,
+				State:     model.StatePublic,
+				FieldType: *types.NewFieldType(mysql.TypeVarchar),
+			},
+		},
+	}
+	tbl := tables.MockTableFromMeta(tblInfo)
+	require.NotNil(t, tbl)
+	tableName := &resolve.TableNameW{
+		TableName: &ast.TableName{
+			Schema: ast.NewCIStr("test"),
+			Name:   ast.NewCIStr("load_data_test"),
+		},
+		DBInfo: &model.DBInfo{
+			ID:   1,
+			Name: ast.NewCIStr("test"),
+		},
+		TableInfo: tblInfo,
+	}
+	buildController := func(sql string) (*importer.LoadDataController, error) {
+		node, err := parser.New().ParseOneStmt(sql, "", "")
+		require.NoError(t, err)
+		stmt, ok := node.(*ast.LoadDataStmt)
+		require.True(t, ok)
+		plan := &plannercore.LoadData{
+			FileLocRef:         stmt.FileLocRef,
+			OnDuplicate:        stmt.OnDuplicate,
+			Path:               stmt.Path,
+			Format:             stmt.Format,
+			Table:              tableName,
+			Charset:            stmt.Charset,
+			Columns:            stmt.Columns,
+			FieldsInfo:         stmt.FieldsInfo,
+			LinesInfo:          stmt.LinesInfo,
+			IgnoreLines:        stmt.IgnoreLines,
+			ColumnAssignments:  stmt.ColumnAssignments,
+			ColumnsAndUserVars: stmt.ColumnsAndUserVars,
+		}
+		importPlan, err := executor.NewPlanFromLoadDataPlan(sctx, plan)
+		if err != nil {
+			return nil, err
+		}
+		return importer.NewLoadDataController(importPlan, tbl, executor.ASTArgsFromPlan(plan))
+	}
+	assertErrorContains := func(sql string, contains string) {
+		ld, err := buildController(sql)
+		require.Nil(t, ld)
+		require.ErrorContains(t, err, contains)
+	}
+	assertErrorIs := func(sql string, target error) {
+		ld, err := buildController(sql)
+		require.Nil(t, ld)
+		require.ErrorIs(t, err, target)
+	}
+	assertValid := func(sql string) {
+		ld, err := buildController(sql)
+		require.NoError(t, err)
+		require.NotNil(t, ld)
+		defer ld.Close()
+	}
 
-	require.ErrorIs(t, tk.ExecToErr("load data infile '' into table load_data_test"),
+	assertErrorIs("load data infile '' into table load_data_test",
 		exeerrors.ErrLoadDataEmptyPath)
-	require.ErrorContains(t, tk.ExecToErr("load data infile '/a' into table load_data_test fields defined null by 'a' optionally enclosed"),
+	assertErrorContains("load data infile '/a' into table load_data_test fields defined null by 'a' optionally enclosed",
 		"must specify FIELDS [OPTIONALLY] ENCLOSED BY")
-	require.ErrorContains(t, tk.ExecToErr("load data infile '/a' into table load_data_test lines terminated by ''"),
+	assertErrorContains("load data infile '/a' into table load_data_test lines terminated by ''",
 		"LINES TERMINATED BY is empty")
-	require.ErrorContains(t, tk.ExecToErr("load data infile '/a' into table load_data_test fields enclosed by 'a' terminated by 'a'"),
+	assertErrorContains("load data infile '/a' into table load_data_test fields enclosed by 'a' terminated by 'a'",
 		"must not be prefix of each other")
 
 	// null def values
 	testFunc := func(sql string, expectedNullDef []string, expectedNullOptEnclosed bool) {
-		require.ErrorContains(t, tk.ExecToErr(sql), "reader is nil")
-		defer ctx.SetValue(executor.LoadDataVarKey, nil)
-		ld, ok := ctx.Value(executor.LoadDataVarKey).(*executor.LoadDataWorker)
-		require.True(t, ok)
+		ld, err := buildController(sql)
+		require.NoError(t, err)
 		require.NotNil(t, ld)
-		require.Equal(t, expectedNullDef, ld.GetController().FieldNullDef)
-		require.Equal(t, expectedNullOptEnclosed, ld.GetController().NullValueOptEnclosed)
+		defer ld.Close()
+		require.Equal(t, expectedNullDef, ld.FieldNullDef)
+		require.Equal(t, expectedNullOptEnclosed, ld.NullValueOptEnclosed)
 	}
 	testFunc("load data local infile '/a' into table load_data_test",
 		[]string{"\\N"}, false)
@@ -123,35 +204,120 @@ func TestLoadDataInitParam(t *testing.T) {
 		[]string{"NULL"}, false)
 
 	// positive case
-	require.ErrorContains(
-		t, tk.ExecToErr(
-			"load data local infile '/a' format 'sql file' into table"+
-				" load_data_test",
-		), "reader is nil",
+	assertValid(
+		"load data local infile '/a' format 'sql file' into table" +
+			" load_data_test",
 	)
-	ctx.SetValue(executor.LoadDataVarKey, nil)
-	require.ErrorContains(
-		t, tk.ExecToErr(
-			"load data local infile '/a' into table load_data_test fields"+
-				" terminated by 'a'",
-		), "reader is nil",
+	assertValid(
+		"load data local infile '/a' into table load_data_test fields" +
+			" terminated by 'a'",
 	)
-	ctx.SetValue(executor.LoadDataVarKey, nil)
-	require.ErrorContains(
-		t, tk.ExecToErr(
-			"load data local infile '/a' format 'delimited data' into"+
-				" table load_data_test fields terminated by 'a'",
-		), "reader is nil",
+	assertValid(
+		"load data local infile '/a' format 'delimited data' into" +
+			" table load_data_test fields terminated by 'a'",
 	)
-	ctx.SetValue(executor.LoadDataVarKey, nil)
 
 	// According to https://dev.mysql.com/doc/refman/8.0/en/load-data.html , fixed-row format should be used when fields
 	// terminated by '' and enclosed by ''. However, tidb doesn't support it yet and empty terminator leads to infinite
 	// loop in `indexOfTerminator` (see https://github.com/pingcap/tidb/issues/33298).
-	require.ErrorIs(t, tk.ExecToErr("load data local infile '/tmp/nonexistence.csv' into table load_data_test fields terminated by ''"),
+	assertErrorIs("load data local infile '/tmp/nonexistence.csv' into table load_data_test fields terminated by ''",
 		exeerrors.ErrLoadDataWrongFormatConfig)
-	require.ErrorIs(t, tk.ExecToErr("load data local infile '/tmp/nonexistence.csv' into table load_data_test fields terminated by '' enclosed by ''"),
+	assertErrorIs("load data local infile '/tmp/nonexistence.csv' into table load_data_test fields terminated by '' enclosed by ''",
 		exeerrors.ErrLoadDataWrongFormatConfig)
+}
+
+func TestLoadDataMissingDefaults(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set time_zone='+00:00'")
+	tk.MustExec(`create table missing_defaults (
+		id int primary key, a int not null default 100, b varchar(20) not null default 'fallback',
+		d date not null default '2000-01-01', ts timestamp not null default '2000-01-01 01:02:03',
+		n int, nullable_default int default 7, expr_default varchar(36) default (uuid()),
+		generated_value int as (a+1), current_ts timestamp not null default current_timestamp)`)
+	ctx := tk.Session().(sessionctx.Context)
+	load := func(data, columns string) {
+		ctx.SetValue(executor.LoadDataReaderBuilderKey, executor.LoadDataReaderBuilder{
+			Build: func(string) (io.ReadCloser, error) { return mydump.NewStringReader(data), nil },
+			Wg:    &sync.WaitGroup{},
+		})
+		tk.MustExec("load data local infile '/tmp/missing_defaults.csv' into table missing_defaults " + columns)
+	}
+	load("1\n2\n", "")
+	tk.MustQuery("select id,a,b,d,ts,n,nullable_default,length(expr_default),generated_value from missing_defaults order by id").Check(testkit.Rows(
+		"1 100 fallback 2000-01-01 2000-01-01 01:02:03 <nil> 7 36 101",
+		"2 100 fallback 2000-01-01 2000-01-01 01:02:03 <nil> 7 36 101"))
+	tk.MustQuery("select count(distinct expr_default) from missing_defaults").Check(testkit.Rows("2"))
+	tk.MustQuery("select count(*) from missing_defaults where current_ts between current_timestamp - interval 1 minute and current_timestamp").Check(testkit.Rows("2"))
+	// A mapped missing field gets its own default, independently of physical column order.
+	tk.MustExec("set @missing=123")
+	load("3\n", "(id,@missing,b,a) set n=ifnull(@missing,9)")
+	tk.MustQuery("select a,b,n,generated_value from missing_defaults where id=3").Check(testkit.Rows("100 fallback 9 101"))
+	// Explicit NULL and empty input remain different from an absent field.
+	load("4\t\\N\t\n", "(id,nullable_default,b)")
+	tk.MustQuery("select nullable_default,b='' from missing_defaults where id=4").Check(testkit.Rows("<nil> 1"))
+	tk.MustExec("drop table missing_defaults")
+	tk.MustExec("create table missing_defaults (id int primary key, a int not null, b varchar(10) not null, d date not null, seq int auto_increment unique)")
+	load("1\n", "")
+	tk.MustQuery("select id,a,b='',d,seq from missing_defaults").Check(testkit.Rows("1 0 1 0000-00-00 1"))
+}
+
+func TestLoadDataBinaryCharset(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tests := []struct {
+		name, charset, binary, text, textHex string
+	}{
+		{"latin1_jpeg", "latin1", "\xff\xd8\xff\xe0", "\xe9", "C3A9"},
+		{"latin1_invalid", "latin1", "\xa9J\x8f\xe5\xcc\xb1", "\xe9", "C3A9"},
+		{"gbk_text", "gbk", "\xd6\xd0\xce\xc4", "\xd6\xd0\xce\xc4", "E4B8ADE69687"},
+		{"gbk_png", "gbk", "\x89PNG\x1a", "\xd6\xd0\xce\xc4", "E4B8ADE69687"},
+		{"gb18030", "gb18030", "\x81\x30\x81\x30", "\x81\x30\x81\x30", "C280"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			ctx := tk.Session().(sessionctx.Context)
+			tk.MustExec("drop database if exists load_binary_charset")
+			tk.MustExec("create database load_binary_charset character set " + tt.charset)
+			tk.MustExec("use load_binary_charset")
+			tk.MustExec(`create table t (id int primary key, img blob, sig varbinary(8),
+				fixed binary(8), bits bit(16), txt varchar(32) character set utf8mb4 collate utf8mb4_bin)`)
+			for _, charsetClause := range []string{"character set " + tt.charset, ""} {
+				for _, reordered := range []bool{false, true} {
+					data := fmt.Sprintf("1\t%s\t%s\t%s\t\xff\xfe\t%s\n", tt.binary, tt.binary, tt.binary, tt.text)
+					columns := ""
+					if reordered {
+						data = fmt.Sprintf("%s\t%s\t\xff\xfe\t%s\t%s\t1\n", tt.binary, tt.text, tt.binary, tt.binary)
+						columns = "(img,@text,bits,fixed,sig,id) set txt=@text"
+					}
+					ctx.SetValue(executor.LoadDataReaderBuilderKey, executor.LoadDataReaderBuilder{
+						Build: func(string) (io.ReadCloser, error) { return mydump.NewStringReader(data), nil },
+						Wg:    &sync.WaitGroup{},
+					})
+					tk.MustExec("load data local infile '/tmp/binary_charset.csv' into table t " + charsetClause + " " + columns)
+					message := tk.Session().LastMessage()
+					tk.MustQuery("select hex(img),hex(sig),hex(fixed),hex(bits),hex(txt) from t").Check(testkit.Rows(
+						fmt.Sprintf("%X %X %X FFFE %s", tt.binary, tt.binary, tt.binary+string(make([]byte, 8-len(tt.binary))), tt.textHex)))
+					require.Equal(t, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 0", message)
+					tk.MustExec("delete from t")
+				}
+			}
+			tk.MustExec("drop database load_binary_charset")
+		})
+	}
+	t.Run("generated_column", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec(`create table binary_generated (id int, g int as (id+1), img blob,
+			txt varchar(10) character set utf8mb4)`)
+		checkCases([]testCase{{
+			data:        []byte("1\tignored\t\x8f\t\xe9\n"),
+			expected:    []string{"1|2|8F|C3A9"},
+			expectedMsg: "Records: 1  Deleted: 0  Skipped: 0  Warnings: 0",
+		}}, "load data local infile '/tmp/binary_charset.csv' into table binary_generated character set latin1",
+			t, tk, tk.Session().(sessionctx.Context), "select id,g,hex(img),hex(txt) from binary_generated", "delete from binary_generated")
+	})
 }
 
 func TestLoadData(t *testing.T) {
@@ -181,8 +347,8 @@ func TestLoadData(t *testing.T) {
 	// fields and lines are default, ReadOneBatchRows returns data is nil
 	tests := []testCase{
 		// In MySQL we have 4 warnings: 1*"Incorrect integer value: '' for column 'id' at row", 3*"Row 1 doesn't contain data for all columns"
-		{[]byte("\n"), []string{"1|<nil>|<nil>|<nil>"}, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 2"},
-		{[]byte("\t\n"), []string{"2|0|<nil>|<nil>"}, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 3"},
+		{[]byte("\n"), []string{"1|<nil>|def|<nil>"}, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 2"},
+		{[]byte("\t\n"), []string{"2|0|def|<nil>"}, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 3"},
 		{[]byte("3\t2\t3\t4\n"), []string{"3|2|3|4"}, trivialMsg},
 		{[]byte("3*1\t2\t3\t4\n"), []string{"3|2|3|4"}, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 1"},
 		{[]byte("4\t2\t\t3\t4\n"), []string{"4|2||3"}, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 1"},
@@ -209,7 +375,7 @@ func TestLoadData(t *testing.T) {
 		{[]byte("3\t2\t3\t4\t5||4\t22\t33||"), []string{
 			"3|2|3|4", "4|22|33|<nil>"}, "Records: 2  Deleted: 0  Skipped: 0  Warnings: 2"},
 		{[]byte("4\t2\t3\t4\t5||5\t22\t33||6\t222||"),
-			[]string{"4|2|3|4", "5|22|33|<nil>", "6|222|<nil>|<nil>"}, "Records: 3  Deleted: 0  Skipped: 0  Warnings: 3"},
+			[]string{"4|2|3|4", "5|22|33|<nil>", "6|222|def|<nil>"}, "Records: 3  Deleted: 0  Skipped: 0  Warnings: 3"},
 		{[]byte("6\t2\t34\t5||"), []string{"6|2|34|5"}, trivialMsg},
 	}
 	checkCases(tests, loadSQL, t, tk, ctx, selectSQL, deleteSQL)
@@ -218,8 +384,8 @@ func TestLoadData(t *testing.T) {
 	loadSQL = "load data local infile '/tmp/nonexistence.csv' " +
 		`ignore into table load_data_test fields terminated by '\\' lines starting by 'xxx' terminated by '|!#^'`
 	tests = []testCase{
-		{[]byte("xxx|!#^"), []string{"13|<nil>|<nil>|<nil>"}, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 2"},
-		{[]byte("xxx\\|!#^"), []string{"14|0|<nil>|<nil>"}, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 3"},
+		{[]byte("xxx|!#^"), []string{"13|<nil>|def|<nil>"}, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 2"},
+		{[]byte("xxx\\|!#^"), []string{"14|0|def|<nil>"}, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 3"},
 		{[]byte("xxx3\\2\\3\\4|!#^"), []string{"3|2|3|4"}, trivialMsg},
 		{[]byte("xxx4\\2\\\\3\\4|!#^"), []string{"4|2||3"}, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 1"},
 		{[]byte("xxx\\1\\2\\3\\4|!#^"), []string{"15|1|2|3"}, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 2"},
@@ -246,9 +412,9 @@ func TestLoadData(t *testing.T) {
 		{[]byte("xxx23\\2\\3\\4\\5|!#^xxx24\\22\\33|!#^"),
 			[]string{"23|2|3|4", "24|22|33|<nil>"}, "Records: 2  Deleted: 0  Skipped: 0  Warnings: 2"},
 		{[]byte("xxx24\\2\\3\\4\\5|!#^xxx25\\22\\33|!#^xxx26\\222|!#^"),
-			[]string{"24|2|3|4", "25|22|33|<nil>", "26|222|<nil>|<nil>"}, "Records: 3  Deleted: 0  Skipped: 0  Warnings: 3"},
+			[]string{"24|2|3|4", "25|22|33|<nil>", "26|222|def|<nil>"}, "Records: 3  Deleted: 0  Skipped: 0  Warnings: 3"},
 		{[]byte("xxx25\\2\\3\\4\\5|!#^26\\22\\33|!#^xxx27\\222|!#^"),
-			[]string{"25|2|3|4", "27|222|<nil>|<nil>"}, "Records: 2  Deleted: 0  Skipped: 0  Warnings: 2"},
+			[]string{"25|2|3|4", "27|222|def|<nil>"}, "Records: 2  Deleted: 0  Skipped: 0  Warnings: 2"},
 		{[]byte("xxx\\2\\34\\5|!#^"), []string{"28|2|34|5"}, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 1"},
 	}
 	checkCases(tests, loadSQL, t, tk, ctx, selectSQL, deleteSQL)
@@ -304,7 +470,7 @@ func TestLoadData(t *testing.T) {
 		"fields terminated by '#' enclosed by '\\\"' " +
 		"lines starting by 'xxx' terminated by '#\\n'"
 	tests = []testCase{
-		{[]byte("xxx1#\nxxx2#\n"), []string{"1|<nil>|<nil>|<nil>", "2|<nil>|<nil>|<nil>"}, "Records: 2  Deleted: 0  Skipped: 0  Warnings: 2"},
+		{[]byte("xxx1#\nxxx2#\n"), []string{"1|<nil>|def|<nil>", "2|<nil>|def|<nil>"}, "Records: 2  Deleted: 0  Skipped: 0  Warnings: 2"},
 		{[]byte("xxx1#2#3#4#\nnxxx2#3#4#5#\n"), []string{"1|2|3|4", "2|3|4|5"}, "Records: 2  Deleted: 0  Skipped: 0  Warnings: 0"},
 		{[]byte("xxx1#2#\"3#\"#\"4\n\"#\nxxx2#3#\"#4#\n\"#5#\n"), []string{"1|2|3#|4", "2|3|#4#\n|5"}, "Records: 2  Deleted: 0  Skipped: 0  Warnings: 0"},
 	}
@@ -506,6 +672,81 @@ func TestLoadDataFromServerFile(t *testing.T) {
 	require.ErrorContains(t, err, "[executor:8154]Don't support load data from tidb-server's disk.")
 }
 
+func TestLoadDataEndpointDomains(t *testing.T) {
+	tk := testkit.NewTestKit(t, loadDataStore)
+	tk.MustExec("create table test.load_data_endpoints (a int)")
+	t.Cleanup(func() { tk.MustExec("drop table test.load_data_endpoints") })
+	const source = "s3://bucket/data.csv?secret-access-key=secret-value&endpoint="
+	const custom = "https://storage.example.com"
+	for _, mode := range []string{"disabled", "v1", "v2"} {
+		t.Run(mode, func(t *testing.T) {
+			switch mode {
+			case "v1":
+				semv1.Enable()
+				t.Cleanup(semv1.Disable)
+			case "v2":
+				require.NoError(t, semv2.EnableBy(&semv2.Config{TiDBVersion: "v0.0.0"}))
+				t.Cleanup(semv2.Disable)
+			}
+			// Compile only: accepted sources must not open a storage connection.
+			checkSource := func(t *testing.T, path string, local bool, expectedErr error) {
+				t.Helper()
+				localKeyword := ""
+				if local {
+					localKeyword = "LOCAL "
+				}
+				node, err := parser.New().ParseOneStmt("LOAD DATA "+localKeyword+"INFILE '"+path+"' INTO TABLE test.load_data_endpoints", "", "")
+				require.NoError(t, err)
+				compiler := executor.Compiler{Ctx: tk.Session()}
+				stmt, err := compiler.Compile(context.Background(), node)
+				if expectedErr != nil {
+					require.ErrorIs(t, err, expectedErr)
+					require.NotContains(t, err.Error(), "secret-value")
+					return
+				}
+				require.NoError(t, err)
+				plan, ok := stmt.Plan.(*plannercore.LoadData)
+				require.True(t, ok)
+				require.Equal(t, path, plan.Path)
+				require.Equal(t, local, plan.FileLocRef == ast.FileLocClient)
+			}
+			checkSource(t, "gs://bucket/data.csv", false, nil)
+			checkSource(t, source, false, nil)
+			for _, scheme := range []string{"azure", "azblob"} {
+				checkSource(t, scheme+"://bucket/data.csv?account-name=account123&sas-token=secret-value", false, nil)
+				checkSource(t, scheme+"://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", false, exeerrors.ErrLoadDataInvalidURI)
+				checkSource(t, scheme+"://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", true, nil)
+			}
+			checkSource(t, source+"https://storage.googleapis.com", false, nil)
+			checkSource(t, source+"https://oss-cn-hangzhou.aliyuncs.com", false, nil)
+			checkSource(t, source+"https://s3.us-east-1.amazonaws.com", false, exeerrors.ErrLoadDataInvalidURI)
+			checkSource(t, "gs://bucket/data.csv?endpoint=https://storage.googleapis.com", false, exeerrors.ErrLoadDataInvalidURI)
+			checkSource(t, "oss://bucket/data.csv?endpoint=https://oss-cn-hangzhou.aliyuncs.com", false, exeerrors.ErrLoadDataInvalidURI)
+			checkSource(t, source+custom, false, exeerrors.ErrLoadDataInvalidURI)
+			checkSource(t, source+custom, true, nil)
+			checkSource(t, "/tmp/data%zz.csv?endpoint="+custom, true, nil)
+			checkSource(t, "s3://bucket/%zz?secret-access-key=secret-value", false, exeerrors.ErrLoadDataInvalidURI)
+			require.ErrorIs(t, tk.ExecToErr("LOAD DATA INFILE 'data.csv' INTO TABLE test.load_data_endpoints"), exeerrors.ErrLoadDataFromServerDisk)
+			tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = 'Storage.Example.COM'")
+			t.Cleanup(func() { tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = default") })
+			checkSource(t, source+custom, false, nil)
+			for _, path := range []string{
+				source + "https://sub.storage.example.com",
+				source + "https://storage.example.org",
+				"gs://bucket/data.csv?EndPoint=https://storage.example.org",
+				"azblob://bucket/data.csv?%65ndpoint=https://storage.example.org",
+				source + "https://storage.googleapis.com&endpoint=https://storage.example.org",
+			} {
+				checkSource(t, path, false, exeerrors.ErrLoadDataInvalidURI)
+			}
+			checkSource(t, "s3://bucket/data.csv?region=%zz&secret-access-key=secret-value", false, exeerrors.ErrLoadDataInvalidURI)
+			tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = 'storage.example.com, *'")
+			checkSource(t, source+"https://storage.example.org", false, nil)
+			checkSource(t, source+"https://storage.example.org&endpoint=file://storage.example.com", false, exeerrors.ErrLoadDataInvalidURI)
+		})
+	}
+}
+
 var loadDataStore kv.Storage
 var loadDataLowPriorityClient checkKVPrioClient
 
@@ -522,7 +763,6 @@ func prepareLoadDataStore() func() {
 	vardef.SetSchemaLease(500 * time.Millisecond)
 	session.DisableStats4Test()
 	domain.DisablePlanReplayerBackgroundJob4Test()
-	domain.DisableDumpHistoricalStats4Test()
 	dom, err := session.BootstrapSession(store)
 	if err != nil {
 		_ = store.Close()

@@ -29,7 +29,7 @@ jobs:
         with:
           bazelrc: ${{ secrets.BAZELRC }}
           gcp_sa_key: ${{ secrets.GCP_SA_KEY }}
-          go-version: 1.25
+          go-version: 1.27.3
       - name: Run Build
         shell: bash
         run: |
@@ -47,4 +47,4 @@ jobs:
             sed -i '/bazel-cache/d' WORKSPACE
             sed -i '/ats.apps.svc/d' WORKSPACE
           fi
-          make bazel_bin
+          bash .github/actions/tidb_build/retry-go-fetch.sh make bazel_bin

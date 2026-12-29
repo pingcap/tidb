@@ -80,6 +80,17 @@ type PointPlanVal struct {
 
 // TryFastPlan tries to use the PointGetPlan for the query.
 func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
+	// Fast plans return before the normal planner's table-mode check. A table
+	// that is not in Normal mode must remain inaccessible on these paths too.
+	for _, tbl := range node.GetResolveContext().GetTableNames() {
+		if tbl.TableInfo != nil && tbl.TableInfo.Mode != model.TableModeNormal {
+			return nil
+		}
+	}
+	if hint.ContainTableHintInStmtNode(node.Node, hint.HintSkipScan) && ctx.GetSessionVars().GetEnableSkipScan() {
+		// Resolve the hint through the normal builder so it can report inapplicability.
+		return nil
+	}
 	if checkStableResultMode(ctx) || fixcontrol.GetBoolWithDefault(ctx.GetSessionVars().OptimizerFixControl, fixcontrol.Fix52592, false) {
 		// the rule of stabilizing results has not taken effect yet, so cannot generate a plan here in this mode
 		// or Fix52592 is turn on to disable fast path for select, update and delete
@@ -90,7 +101,8 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 	ctx.GetSessionVars().PlanColumnID.Store(0)
 	switch x := node.Node.(type) {
 	case *ast.SelectStmt:
-		if x.SelectIntoOpt != nil {
+		// SQL_CALC_FOUND_ROWS must reach PlanBuilder to build the count branch.
+		if x.SelectIntoOpt != nil || shouldCalcFoundRows(ctx, x.SelectStmtOpts) {
 			return nil
 		}
 		defer func() {
@@ -100,21 +112,25 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 				p = nil
 			}
 		}()
+		privs := []mysql.PrivilegeType{mysql.SelectPriv}
+		if x.LockInfo.IsForShare() && isForSharePromoted(ctx.GetSessionVars()) {
+			privs = append(privs, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv)
+		}
 		// Try to convert the `SELECT a, b, c FROM t WHERE (a, b, c) in ((1, 2, 4), (1, 3, 5))` to
 		// `PhysicalUnionAll` which children are `PointGet` if exists an unique key (a, b, c) in table `t`
 		if fp := tryWhereIn2BatchPointGet(ctx, x, node.GetResolveContext()); fp != nil {
-			if checkFastPlanPrivilege(ctx, fp.DBName, fp.TblInfo.Name.L, mysql.SelectPriv) != nil {
+			if checkFastPlanPrivilege(ctx, fp.DBName, fp.TblInfo.Name.L, privs...) != nil {
 				return
 			}
 			if metadef.IsMemDB(fp.DBName) {
 				return nil
 			}
-			fp.Lock, fp.LockWaitTime = getLockWaitTime(ctx, x.LockInfo)
+			fp.Lock, fp.LockWaitTime, fp.InShareMode = getPointGetLockInfo(ctx, x.LockInfo)
 			p = fp
 			return
 		}
-		if fp := tryPointGetPlan(ctx, x, node.GetResolveContext(), isForUpdateReadSelectLock(x.LockInfo)); fp != nil {
-			if checkFastPlanPrivilege(ctx, fp.DBName, fp.TblInfo.Name.L, mysql.SelectPriv) != nil {
+		if fp := tryPointGetPlan(ctx, x, node.GetResolveContext(), isForUpdateReadSelectLock(ctx, x.LockInfo)); fp != nil {
+			if checkFastPlanPrivilege(ctx, fp.DBName, fp.TblInfo.Name.L, privs...) != nil {
 				return nil
 			}
 			if metadef.IsMemDB(fp.DBName) {
@@ -127,7 +143,7 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 				p = tableDual.Init(ctx, &property.StatsInfo{}, 0)
 				return
 			}
-			fp.Lock, fp.LockWaitTime = getLockWaitTime(ctx, x.LockInfo)
+			fp.Lock, fp.LockWaitTime, fp.InShareMode = getPointGetLockInfo(ctx, x.LockInfo)
 			p = fp
 			return
 		}
@@ -139,26 +155,26 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 	return nil
 }
 
-func getLockWaitTime(ctx base.PlanContext, lockInfo *ast.SelectLockInfo) (lock bool, waitTime int64) {
-	if lockInfo != nil {
-		if logicalop.IsSupportedSelectLockType(lockInfo.LockType) {
-			// Locking of rows for update using SELECT FOR UPDATE only applies when autocommit
-			// is disabled (either by beginning transaction with START TRANSACTION or by setting
-			// autocommit to 0. If autocommit is enabled, the rows matching the specification are not locked.
-			// See https://dev.mysql.com/doc/refman/5.7/en/innodb-locking-reads.html
-			sessVars := ctx.GetSessionVars()
-			if sessVars.PessimisticLockEligible() {
-				lock = true
-				waitTime = sessVars.LockWaitTimeout
-				if lockInfo.LockType == ast.SelectLockForUpdateWaitN {
-					waitTime = int64(lockInfo.WaitSec * 1000)
-				} else if lockInfo.LockType == ast.SelectLockForUpdateNoWait || lockInfo.LockType == ast.SelectLockForShareNoWait {
-					waitTime = tikvstore.LockNoWait
-				}
-			}
+func getPointGetLockInfo(ctx base.PlanContext, lockInfo *ast.SelectLockInfo) (lock bool, waitTime int64, inShareMode bool) {
+	sessVars := ctx.GetSessionVars()
+	inShareMode = sessVars.UseSelectForShare(lockInfo)
+	// A locking clause may be ignored, for example on an autocommit read.
+	if lockInfo == nil || !logicalop.IsSupportedSelectLockType(lockInfo.LockType) || !sessVars.PessimisticLockEligible(lockInfo) {
+		return false, 0, inShareMode
+	}
+
+	waitTime = sessVars.LockWaitTimeout
+	switch lockInfo.LockType {
+	case ast.SelectLockForUpdateWaitN:
+		waitTime = int64(lockInfo.WaitSec * 1000)
+	case ast.SelectLockForUpdateNoWait, ast.SelectLockForShareNoWait:
+		waitTime = tikvstore.LockNoWait
+	default:
+		if inShareMode {
+			waitTime = physicalop.SessionLockWaitTimeout
 		}
 	}
-	return
+	return true, waitTime, inShareMode
 }
 
 func newBatchPointGetPlan(
@@ -257,7 +273,6 @@ func newBatchPointGetPlan(
 	for _, idxInfo := range tbl.Indices {
 		if !idxInfo.Unique || idxInfo.State != model.StatePublic || (idxInfo.Invisible && !ctx.GetSessionVars().OptimizerUseInvisibleIndexes) || idxInfo.MVIndex ||
 			idxInfo.HasCondition() || !indexIsAvailableByHints(
-			ctx.GetSessionVars().CurrentDB,
 			dbName,
 			tblAlias,
 			idxInfo,
@@ -513,6 +528,17 @@ func tryWhereIn2BatchPointGet(ctx base.PlanContext, selStmt *ast.SelectStmt, res
 	}
 	p.DBName = dbName
 
+	// Build masking expressions for columns with masking policies.
+	// Only apply masking for real SELECT queries (not DML synthetic SELECTs
+	// which have empty Fields).
+	if is := ctx.GetInfoSchema(); is != nil && len(selStmt.Fields.Fields) > 0 {
+		maskExprs, err := buildMaskingExprsForPointGet(context.Background(), ctx, is.(infoschema.InfoSchema), schema, names, tbl)
+		if err != nil {
+			return nil
+		}
+		p.MaskingExprs = maskExprs
+	}
+
 	return p
 }
 
@@ -573,9 +599,9 @@ func tryPointGetPlan(ctx base.PlanContext, selStmt *ast.SelectStmt, resolveCtx *
 
 	handlePair, fieldType := findPKHandle(tbl, pairs)
 	dbName := getLowerDB(tblName.Schema, ctx.GetSessionVars())
+	isSelect := len(selStmt.Fields.Fields) > 0
 	if handlePair.value.Kind() != types.KindNull && len(pairs) == 1 &&
 		indexIsAvailableByHints(
-			ctx.GetSessionVars().CurrentDB,
 			dbName,
 			tblAlias.L,
 			nil,
@@ -585,7 +611,7 @@ func tryPointGetPlan(ctx base.PlanContext, selStmt *ast.SelectStmt, resolveCtx *
 		if isTableDual {
 			p := newPointGetPlan(ctx, dbName, schema, tbl, names)
 			p.IsTableDual = true
-			return p
+			return maybeApplyPointGetMasking(ctx, p, isSelect, schema, names, tbl)
 		}
 
 		p := newPointGetPlan(ctx, dbName, schema, tbl, names)
@@ -595,12 +621,13 @@ func tryPointGetPlan(ctx base.PlanContext, selStmt *ast.SelectStmt, resolveCtx *
 		p.HandleConstant = handlePair.con
 		p.HandleColOffset = pkColOffset
 		p.PartitionNames = tblName.PartitionNames
-		return p
+		return maybeApplyPointGetMasking(ctx, p, isSelect, schema, names, tbl)
 	} else if handlePair.value.Kind() != types.KindNull {
 		return nil
 	}
 
-	return checkTblIndexForPointPlan(ctx, tnW, schema, tblAlias.L, selStmt.TableHints, names, pairs, isTableDual, check)
+	p := checkTblIndexForPointPlan(ctx, tnW, schema, tblAlias.L, selStmt.TableHints, names, pairs, isTableDual, check)
+	return maybeApplyPointGetMasking(ctx, p, isSelect, schema, names, tbl)
 }
 
 func checkTblIndexForPointPlan(ctx base.PlanContext, tblName *resolve.TableNameW, schema *expression.Schema,
@@ -616,7 +643,6 @@ func checkTblIndexForPointPlan(ctx base.PlanContext, tblName *resolve.TableNameW
 	for _, idxInfo := range tbl.Indices {
 		if !idxInfo.Unique || idxInfo.State != model.StatePublic || (idxInfo.Invisible && !ctx.GetSessionVars().OptimizerUseInvisibleIndexes) || idxInfo.MVIndex ||
 			idxInfo.HasCondition() || !indexIsAvailableByHints(
-			ctx.GetSessionVars().CurrentDB,
 			dbName,
 			tblAlias,
 			idxInfo,
@@ -680,7 +706,6 @@ func checkTblIndexForPointPlan(ctx base.PlanContext, tblName *resolve.TableNameW
 // indexIsAvailableByHints checks whether this index is filtered by these specified index hints.
 // idxInfo is PK if it's nil
 func indexIsAvailableByHints(
-	currentDB string,
 	dbName string,
 	tblAlias string,
 	idxInfo *model.IndexInfo,
@@ -715,13 +740,11 @@ func indexIsAvailableByHints(
 			intest.Assert(false)
 			continue
 		}
+		// The table name matching logic from getPossibleAccessPaths(). The fast path has a single table, so a hint
+		// without a database name refers to it whatever its database, see QBHintHandler.resolveHintDBName.
 		hintDBName := h.Tables[0].DBName
-		if hintDBName.L == "" {
-			hintDBName = ast.NewCIStr(currentDB)
-		}
-		// The table name matching logic from getPossibleAccessPaths()
 		if h.Tables[0].TableName.L == tblAlias &&
-			(hintDBName.L == dbName || hintDBName.L == "*") {
+			(hintDBName.L == "" || hintDBName.L == dbName || hintDBName.L == "*") {
 			combinedHints = append(combinedHints, &ast.IndexHint{
 				IndexNames: h.Indexes,
 				HintType:   hintType,
@@ -773,6 +796,9 @@ func newPointGetPlan(ctx base.PlanContext, dbName string, schema *expression.Sch
 
 	p.Plan.SetStats(&property.StatsInfo{RowCount: 1})
 	ctx.GetSessionVars().StmtCtx.Tables = []stmtctx.TableEntry{{DB: dbName, Table: tbl.Name.L}}
+
+	// Build masking expressions for columns with masking policies.
+	// Only apply masking for top-level result-producing SELECT statements.
 	return p
 }
 
@@ -1206,14 +1232,14 @@ func tryUpdatePointPlan(ctx base.PlanContext, updateStmt *ast.UpdateStmt, resolv
 			return dual
 		}
 		if ctx.GetSessionVars().TxnCtx.IsPessimistic {
-			pointGet.Lock, pointGet.LockWaitTime = getLockWaitTime(ctx, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
+			pointGet.Lock, pointGet.LockWaitTime, pointGet.InShareMode = getPointGetLockInfo(ctx, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
 		}
 		return buildPointUpdatePlan(ctx, pointGet, pointGet.DBName, pointGet.TblInfo, updateStmt, resolveCtx)
 	}
 	batchPointGet := tryWhereIn2BatchPointGet(ctx, selStmt, resolveCtx)
 	if batchPointGet != nil {
 		if ctx.GetSessionVars().TxnCtx.IsPessimistic {
-			batchPointGet.Lock, batchPointGet.LockWaitTime = getLockWaitTime(ctx, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
+			batchPointGet.Lock, batchPointGet.LockWaitTime, batchPointGet.InShareMode = getPointGetLockInfo(ctx, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
 		}
 		return buildPointUpdatePlan(ctx, batchPointGet, batchPointGet.DBName, batchPointGet.TblInfo, updateStmt, resolveCtx)
 	}
@@ -1368,13 +1394,13 @@ func tryDeletePointPlan(ctx base.PlanContext, delStmt *ast.DeleteStmt, resolveCt
 			return dual
 		}
 		if ctx.GetSessionVars().TxnCtx.IsPessimistic {
-			pointGet.Lock, pointGet.LockWaitTime = getLockWaitTime(ctx, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
+			pointGet.Lock, pointGet.LockWaitTime, pointGet.InShareMode = getPointGetLockInfo(ctx, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
 		}
 		return buildPointDeletePlan(ctx, pointGet, pointGet.DBName, pointGet.TblInfo, delStmt.IgnoreErr)
 	}
 	if batchPointGet := tryWhereIn2BatchPointGet(ctx, selStmt, resolveCtx); batchPointGet != nil {
 		if ctx.GetSessionVars().TxnCtx.IsPessimistic {
-			batchPointGet.Lock, batchPointGet.LockWaitTime = getLockWaitTime(ctx, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
+			batchPointGet.Lock, batchPointGet.LockWaitTime, batchPointGet.InShareMode = getPointGetLockInfo(ctx, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
 		}
 		return buildPointDeletePlan(ctx, batchPointGet, batchPointGet.DBName, batchPointGet.TblInfo, delStmt.IgnoreErr)
 	}
@@ -1504,4 +1530,118 @@ func getHashOrKeyPartitionColumnName(tbl table.Table) *ast.CIStr {
 		return nil
 	}
 	return &col.Name.Name
+}
+
+// buildMaskingExprsForPointGet builds masking expressions for PointGetPlan/BatchPointGetPlan.
+// Their result datums must fit the fast executor's original column representation.
+func buildMaskingExprsForPointGet(
+	ctx context.Context,
+	sctx base.PlanContext,
+	is infoschema.InfoSchema,
+	schema *expression.Schema,
+	names []*types.FieldName,
+	tbl *model.TableInfo,
+) ([]expression.Expression, error) {
+	if is == nil || schema == nil || len(names) == 0 || tbl == nil || tbl.TempTableType != model.TempTableNone {
+		return nil, nil
+	}
+	sv := sctx.GetSessionVars()
+	if sv != nil && sv.InRestrictedSQL {
+		return nil, nil
+	}
+	if !infoschema.MaskingPoliciesLoaded(is) {
+		return nil, errors.New("masking policy cache requires normal planning")
+	}
+	hasPolicies, err := is.HasMaskingPolicies(ctx)
+	if err != nil || !hasPolicies {
+		return nil, err
+	}
+	cols := schema.Columns
+	if len(cols) == 0 || len(cols) != len(names) {
+		return nil, nil
+	}
+	replaceExprs := make([]expression.Expression, len(cols))
+	for i, col := range cols {
+		replaceExprs[i] = col
+	}
+	schemaVersion := is.SchemaMetaVersion()
+	hasMask := false
+	for i, col := range cols {
+		policy, colInfo, err := findMaskingPolicyForColumn(ctx, is, tbl, names[i])
+		if err != nil {
+			return nil, err
+		}
+		if policy == nil || colInfo == nil {
+			continue
+		}
+		if policy.Status != model.MaskingPolicyStatusEnable {
+			continue
+		}
+		expr, placeholder, err := getMaskingPolicyExpr(sctx.GetExprCtx(), sv, schemaVersion, policy, tbl, colInfo)
+		if err != nil {
+			return nil, err
+		}
+		if placeholder == nil {
+			continue
+		}
+		failed, masked := expression.ColumnSubstituteAll(sctx.GetExprCtx(), expr, expression.NewSchema(placeholder), []expression.Expression{col})
+		if failed {
+			return nil, errors.New("masking policy cannot be preserved through expression substitution")
+		}
+		maskedType := masked.GetType(sctx.GetExprCtx().GetEvalCtx())
+		// Fast executors retain both the original chunk layout and result metadata,
+		// including integer width, string length/charset and temporal precision.
+		// Scalar real expressions produce float64 datums even for FLOAT columns.
+		if !maskedType.Equal(col.RetType) || col.RetType.GetType() == mysql.TypeFloat ||
+			mysql.HasNotNullFlag(maskedType.GetFlag()) != mysql.HasNotNullFlag(col.RetType.GetFlag()) {
+			return nil, errors.New("masking result requires a different column representation")
+		}
+		replaceExprs[i] = masked
+		hasMask = true
+	}
+	if !hasMask {
+		return nil, nil
+	}
+	return replaceExprs, nil
+}
+
+// maybeApplyPointGetMasking builds and assigns masking expressions to a PointGetPlan.
+// It only applies masking for real SELECT queries (isSelect=true), not for DML
+// synthetic SELECTs used by UPDATE/DELETE fast paths.
+func maybeApplyPointGetMasking(ctx base.PlanContext, p *physicalop.PointGetPlan, isSelect bool, schema *expression.Schema, names []*types.FieldName, tbl *model.TableInfo) *physicalop.PointGetPlan {
+	if p == nil || !isSelect {
+		return p
+	}
+	if is := ctx.GetInfoSchema(); is != nil && len(names) > 0 {
+		maskExprs, err := buildMaskingExprsForPointGet(context.Background(), ctx, is.(infoschema.InfoSchema), schema, names, tbl)
+		if err != nil {
+			// Fail-closed: do not use PointGet fast path when masking cannot be applied.
+			// The query will fall back to the normal planner path.
+			return nil
+		}
+		p.MaskingExprs = maskExprs
+	}
+	return p
+}
+
+func findMaskingPolicyForColumn(ctx context.Context, is infoschema.InfoSchema, tbl *model.TableInfo, name *types.FieldName) (*model.MaskingPolicyInfo, *model.ColumnInfo, error) {
+	if tbl == nil || name == nil {
+		return nil, nil, nil
+	}
+	colName := name.OrigColName
+	if colName.L == "" {
+		colName = name.ColName
+	}
+	colInfo := tbl.FindPublicColumnByName(colName.L)
+	if colInfo == nil {
+		return nil, nil, nil
+	}
+	policy, ok, err := is.MaskingPolicyByTableColumn(ctx, tbl.ID, colInfo.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !ok || policy == nil {
+		return nil, nil, nil
+	}
+	return policy, colInfo, nil
 }

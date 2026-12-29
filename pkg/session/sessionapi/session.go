@@ -45,11 +45,13 @@ type Session interface {
 	AffectedRows() uint64 // Affected rows by latest executed stmt.
 	// Execute is deprecated, and only used by plugins. Use ExecuteStmt() instead.
 	Execute(context.Context, string) ([]sqlexec.RecordSet, error) // Execute a sql statement.
-	// ExecuteStmt executes a parsed statement.
+	// ExecuteStmt executes a parsed statement. On error it closes any result set and
+	// returns nil for the result. The caller closes any result set returned on success.
 	ExecuteStmt(context.Context, ast.StmtNode) (sqlexec.RecordSet, error)
 	// Parse is deprecated, use ParseWithParams() instead.
 	Parse(ctx context.Context, sql string) ([]ast.StmtNode, error)
 	// ExecuteInternal is a helper around ParseWithParams() and ExecuteStmt(). It is not allowed to execute multiple statements.
+	// On error it closes any result set and returns nil for the result. The caller closes any result set returned on success.
 	ExecuteInternal(context.Context, string, ...any) (sqlexec.RecordSet, error)
 	String() string // String is used to debug.
 	CommitTxn(context.Context) error
@@ -73,8 +75,10 @@ type Session interface {
 	SetCollation(coID int) error
 	SetSessionManager(sessmgr.Manager)
 	Close()
+	// CloseForReset releases the session while keeping the connection's memory pool.
+	CloseForReset()
 	Auth(user *auth.UserIdentity, auth, salt []byte, authConn conn.AuthConn) error
-	AuthWithoutVerification(ctx context.Context, user *auth.UserIdentity) bool
+	ResetConnection(ctx context.Context, old sessionctx.Context, dbName string) error
 	AuthPluginForUser(ctx context.Context, user *auth.UserIdentity) (string, error)
 	MatchIdentity(ctx context.Context, username, remoteHost string) (*auth.UserIdentity, error)
 	// Return the information of the txn current running

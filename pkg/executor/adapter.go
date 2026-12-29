@@ -45,6 +45,7 @@ import (
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/planner"
@@ -54,6 +55,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/plugin"
+	"github.com/pingcap/tidb/pkg/resourcegroup"
 	"github.com/pingcap/tidb/pkg/resourcegroup/runaway"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/sessionstates"
@@ -62,11 +64,13 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
+	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
 	util2 "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/breakpoint"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -88,6 +92,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/oracle"
+	"github.com/tikv/client-go/v2/tikvrpc"
 	tikvtrace "github.com/tikv/client-go/v2/trace"
 	"github.com/tikv/client-go/v2/util"
 	rmclient "github.com/tikv/pd/client/resource_group/controller"
@@ -109,11 +114,12 @@ type recordSet struct {
 	executor exec.Executor
 	// The `Fields` method may be called after `Close`, and the executor is cleared in the `Close` function.
 	// Therefore, we need to store the schema in `recordSet` to avoid a null pointer exception when calling `executor.Schema()`.
-	schema     *expression.Schema
-	stmt       *ExecStmt
-	lastErrs   []error
-	txnStartTS uint64
-	once       sync.Once
+	schema       *expression.Schema
+	stmt         *ExecStmt
+	lastErrs     []error
+	txnStartTS   uint64
+	returnedRows uint64
+	once         sync.Once
 	// traceID stores the trace ID for this statement execution.
 	// It's injected into the context during Next() to ensure trace correlation
 	// across TiDB -> client-go -> TiKV during lazy execution.
@@ -164,11 +170,10 @@ func colNames2ResultFields(schema *expression.Schema, names []*types.FieldName, 
 	return rfs
 }
 
-// Next use uses recordSet's executor to get next available chunk for later usage.
-// If chunk does not contain any rows, then we update last query found rows in session variable as current found rows.
-// The reason we need update is that chunk with 0 rows indicating we already finished current query, we need prepare for
-// next query.
-// If stmt is not nil and chunk with some rows inside, we simply update last query found rows by the number of row in chunk.
+// Next reads the next chunk and accumulates the number of returned rows.
+// An empty chunk after a successful read marks EOF. Only then does it publish
+// the final count, unless PreserveFoundRows is set. Errors and early close
+// leave the preceding session count unchanged.
 func (a *recordSet) Next(ctx context.Context, req *chunk.Chunk) (err error) {
 	defer func() {
 		r := recover()
@@ -184,6 +189,7 @@ func (a *recordSet) Next(ctx context.Context, req *chunk.Chunk) (err error) {
 	if a.stmt != nil {
 		if err := a.stmt.Ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
 			a.stmt.abortStatementRU()
+			a.lastErrs = append(a.lastErrs, err)
 			return err
 		}
 	}
@@ -202,29 +208,36 @@ func (a *recordSet) Next(ctx context.Context, req *chunk.Chunk) (err error) {
 	if e == nil {
 		err = exeerrors.ErrQueryInterrupted.GenWithStackByArgs()
 		a.lastErrs = append(a.lastErrs, err)
-		return err
+		return a.stmt.Ctx.GetSessionVars().StmtCtx.RedactExecError(err)
 	}
 
 	err = a.stmt.next(ctx, e, req)
 	if err != nil {
+		// A kill can cancel an in-flight fetch after the SQLKiller check above.
+		err = NormalizeStmtCancellationError(a.stmt.Ctx.GetSessionVars(), err)
 		if errors.Cause(err) == context.DeadlineExceeded {
 			if maxExecErr := checkMaxExecutionTimeExceeded(a.stmt.Ctx); maxExecErr != nil {
 				err = maxExecErr
 			}
 		}
 		a.lastErrs = append(a.lastErrs, err)
-		return err
+		return a.stmt.Ctx.GetSessionVars().StmtCtx.RedactExecError(err)
 	}
-	numRows := req.NumRows()
-	if numRows == 0 {
-		if a.stmt != nil {
-			a.stmt.recordStatementRURootEOF()
-			a.stmt.Ctx.GetSessionVars().LastFoundRows = a.stmt.Ctx.GetSessionVars().StmtCtx.FoundRows()
-		}
+	if numRows := req.NumRows(); numRows != 0 {
+		a.returnedRows += uint64(numRows)
 		return nil
 	}
 	if a.stmt != nil {
-		a.stmt.Ctx.GetSessionVars().StmtCtx.AddFoundRows(uint64(numRows))
+		a.stmt.recordStatementRURootEOF()
+		rows := a.returnedRows
+		if total, ok := e.FoundRows(); ok {
+			rows = total
+		}
+		sessVars := a.stmt.Ctx.GetSessionVars()
+		sessVars.StmtCtx.SetFoundRows(rows)
+		if !sessVars.StmtCtx.PreserveFoundRows {
+			sessVars.LastFoundRows = rows
+		}
 	}
 	return nil
 }
@@ -295,6 +308,9 @@ func (a *recordSet) Finish() error {
 	})
 	if err != nil {
 		a.lastErrs = append(a.lastErrs, err)
+		if a.stmt != nil {
+			err = a.stmt.Ctx.GetSessionVars().StmtCtx.RedactExecError(err)
+		}
 	}
 	return err
 }
@@ -399,6 +415,7 @@ type ExecStmt struct {
 	// or a test hook installs it. It must be installed before the ExecStmt
 	// is published and must not be replaced after execution begins.
 	statementRUOwner *statementRUOwner
+	writeRunaway     *runaway.WriteChecker
 
 	StmtNode ast.StmtNode
 
@@ -744,7 +761,9 @@ func (a *ExecStmt) Exec(ctx context.Context) (rs sqlexec.RecordSet, err error) {
 		}
 		sVal, err2 := sctx.GetSessionVars().GetSessionOrGlobalSystemVar(ctx, vardef.TiDBSysProcScanConcurrency)
 		terror.Log(err2)
-		if err2 == nil {
+		// A DDL waits for its ANALYZE, so the background scan concurrency does not
+		// apply to it. The DDL worker sets the scan concurrency of this session.
+		if err2 == nil && !sctx.GetSessionVars().EnableDDLAnalyzeExecOpt {
 			concurrency, err3 := strconv.ParseInt(sVal, 10, 64)
 			terror.Log(err3)
 			if err3 == nil {
@@ -771,17 +790,9 @@ func (a *ExecStmt) Exec(ctx context.Context) (rs sqlexec.RecordSet, err error) {
 		rm = dom.RunawayManager()
 	}
 	if vardef.EnableResourceControl.Load() && rm != nil {
-		sessionVars := sctx.GetSessionVars()
-		stmtCtx := sessionVars.StmtCtx
-		_, planDigest := GetPlanDigest(stmtCtx)
-		_, sqlDigest := stmtCtx.SQLDigest()
-		stmtCtx.RunawayChecker = rm.DeriveChecker(stmtCtx.ResourceGroupName, stmtCtx.OriginalSQL, sqlDigest.String(), planDigest.String(), sessionVars.StartTime)
-		switchGroupName, err := stmtCtx.RunawayChecker.BeforeExecutor()
+		ctx, err = a.prepareRunaway(ctx, rm)
 		if err != nil {
 			return nil, err
-		}
-		if len(switchGroupName) > 0 {
-			stmtCtx.ResourceGroupName = switchGroupName
 		}
 	}
 	ctx = a.observeStmtBeginForTopProfiling(ctx)
@@ -869,7 +880,9 @@ func NormalizeStmtCancellationError(sessVars *variable.SessionVars, err error) e
 	if err == nil || terror.ErrResultUndetermined.Equal(err) {
 		return err
 	}
-	if sessVars.SQLKiller.GetKillSignal() == sqlkiller.UnspecifiedKillSignal {
+	hasSignal := sessVars.SQLKiller.GetKillSignal() != sqlkiller.UnspecifiedKillSignal
+	w, _ := sessVars.StmtCtx.RunawayChecker.(*runaway.WriteChecker)
+	if !hasSignal && w == nil {
 		return err
 	}
 	cause := errors.Cause(err)
@@ -878,8 +891,17 @@ func NormalizeStmtCancellationError(sessVars *variable.SessionVars, err error) e
 		code != codes.Canceled && code != codes.DeadlineExceeded {
 		return err
 	}
-	if killErr := sessVars.SQLKiller.HandleSignal(); killErr != nil {
-		return killErr
+	if hasSignal {
+		if killErr := sessVars.SQLKiller.HandleSignal(); killErr != nil {
+			return killErr
+		}
+	}
+	// Exec detaches trackers before autocommit, which can clear the session
+	// signal while the write attempt is still canceled.
+	if w != nil {
+		if killErr := w.ExecutionError(); killErr != nil {
+			return killErr
+		}
 	}
 	return err
 }
@@ -1221,6 +1243,10 @@ func (a *ExecStmt) runPessimisticSelectForUpdate(ctx context.Context, e exec.Exe
 		if req.NumRows() == 0 {
 			// The returned record set only drains buffered rows; execution ends here.
 			a.recordStatementRURootEOF()
+			if proj, ok := e.(*ProjectionExec); ok && proj.calculateNoDelay {
+				a.logAudit()
+				return nil, nil
+			}
 			return &chunkRowRecordSet{rows: rows, e: e, execStmt: a}, nil
 		}
 		iter := chunk.NewIterator4Chunk(req)
@@ -1281,9 +1307,12 @@ func (a *ExecStmt) handlePessimisticDML(ctx context.Context, e exec.Executor) (e
 	if err != nil {
 		return err
 	}
-	txnCtx := sctx.GetSessionVars().TxnCtx
+	vars := sctx.GetSessionVars()
+	txnCtx := vars.TxnCtx
 	defer func() {
-		if err != nil && !sctx.GetSessionVars().ConstraintCheckInPlacePessimistic && sctx.GetSessionVars().InTxn() {
+		if err != nil && vars.InTxn() && !plannererrors.ErrNotSupportedYet.Equal(err) &&
+			!exeerrors.ErrDeadlock.Equal(err) && !kv.ErrSharedLockLost.Equal(err) &&
+			(txnCtx.UsedDeferredConstraintCheck.Load() || getPessimisticLazyCheckMode(vars) == table.DupKeyCheckInPrewrite) {
 			// If it's not a retryable error, rollback current transaction instead of rolling back current statement like
 			// in normal transactions, because we cannot locate and rollback the statement that leads to the lock error.
 			// This is too strict, but since the feature is not for everyone, it's the easiest way to guarantee safety.
@@ -1623,6 +1652,9 @@ func (a *ExecStmt) buildExecutor(ctx context.Context) (exec.Executor, error) {
 		}
 		e = executorExec.stmtExec
 	}
+	if err := validateNativeSelectForShareTxnMode(sctx, e); err != nil {
+		return nil, err
+	}
 	a.isSelectForUpdate = b.hasLock && (!stmtCtx.InDeleteStmt && !stmtCtx.InUpdateStmt && !stmtCtx.InInsertStmt)
 	return e, nil
 }
@@ -1773,6 +1805,7 @@ func (a *ExecStmt) observePhaseDurations(internal bool, commitDetails *util.Comm
 // 4. update the `PrevStmt` in session variable.
 // 5. reset `DurationParse` in session variable.
 func (a *ExecStmt) FinishExecuteStmt(txnTS uint64, err error, hasMoreResults bool) {
+	a.FinishWriteRunaway()
 	a.checkPlanReplayerCapture(txnTS)
 
 	sessVars := a.Ctx.GetSessionVars()
@@ -1798,9 +1831,10 @@ func (a *ExecStmt) FinishExecuteStmt(txnTS uint64, err error, hasMoreResults boo
 				// Only record the read keys in write statement which affect row more than 0.
 				a.Ctx.GetTxnWriteThroughputSLI().AddReadKeys(processedKeys)
 			}
-			sessVars.KeysExamined += uint64(processedKeys)
 		}
 	}
+	// Count the same keys as the tidb_max_keys_read budget.
+	sessVars.KeysExamined += sessVars.StmtCtx.KeysRead.Load()
 	succ := err == nil
 	if a.Plan != nil {
 		// If this statement has a Plan, the StmtCtx.plan should have been set when it comes here,
@@ -1910,6 +1944,8 @@ func (a *ExecStmt) recordAffectedRows2Metrics() {
 			metrics.AffectedRowsCounterNTDMLReplace.Add(float64(affectedRows))
 		case "PurgeMaterializedViewLog":
 			metrics.AffectedRowsCounterPurgeMLog.Add(float64(affectedRows))
+		case "RefreshMaterializedView":
+			metrics.AffectedRowsCounterRefreshMV.Add(float64(affectedRows))
 		}
 	}
 }
@@ -2126,6 +2162,20 @@ func (a *ExecStmt) LogSlowQuery(txnTS uint64, succ bool, hasMoreResults bool, st
 	if slowItems == nil {
 		slowItems = &variable.SlowQueryLogItems{}
 	}
+
+	var unredactedSQL string
+	// tidb_redact_log off already writes the original SQL to the slow log, so
+	// skip the cache. ON and MARKER redact that line. Only non-sensitive SELECT
+	// statements are queued, and SensitiveStmtNode must never retain its
+	// original SQL in memory.
+	if sessVars.EnableRedactLog != errors.RedactLogDisable && a.isSlowQueryCacheable() {
+		// Capture the original text before it is redacted into the slow log line.
+		// Only this SQL string is retained in memory.
+		// OriginalSQL may be a substring of a much larger multi-statement request;
+		// clone it so the cache does not retain that request's backing buffer.
+		unredactedSQL = strings.Clone(sessVars.StmtCtx.OriginalSQL)
+	}
+
 	SetSlowLogItems(a, txnTS, hasMoreResults, slowItems)
 	slowItems.RUDetails = a.ruDetailsForStatementLog(slowItems.RUDetails, statementRUTotal)
 	failpoint.Inject("assertSyncStatsFailed", func(val failpoint.Value) {
@@ -2135,6 +2185,16 @@ func (a *ExecStmt) LogSlowQuery(txnTS uint64, succ bool, hasMoreResults bool, st
 			}
 		}
 	})
+
+	if unredactedSQL != "" {
+		// Queue the plaintext before the redacted line is written. A full queue
+		// drops the cache entry and the disk write below still happens.
+		globalSlowQueryCache.putIntoCache(
+			slowQueryKeyOf(slowItems.TxnTS, slowQueryTimeKey(slowItems.TimeTotal), slowItems.Digest),
+			unredactedSQL,
+		)
+	}
+
 	slowLog := sessVars.SlowLogFormat(slowItems)
 	logutil.SlowQueryLogger.Warn(slowLog)
 
@@ -2415,6 +2475,8 @@ func (a *ExecStmt) SummaryStmt(succ bool, statementRUTotal ...float64) {
 	stmtExecInfo.Charset = charset
 	stmtExecInfo.Collation = collation
 	stmtExecInfo.NormalizedSQL = normalizedSQL
+	stmtExecInfo.SensitiveStmt, _ = a.StmtNode.(ast.SensitiveStmtNode)
+	stmtExecInfo.SampleParams = sessVars.PlanCacheParams
 	stmtExecInfo.Digest = digest.String()
 	stmtExecInfo.PrevSQL = prevSQL
 	stmtExecInfo.PrevSQLDigest = prevSQLDigest
@@ -2516,6 +2578,35 @@ func (a *ExecStmt) GetTextToLog(keepHint bool) string {
 		sql = redact.String(rmode, sessVars.StmtCtx.OriginalSQL+sessVars.PlanCacheParams.String())
 	}
 	return sql
+}
+
+// isSlowQueryCacheable reports whether this statement may keep its original SQL
+// in the plaintext slow-query cache. Only a directly executed SELECT qualifies.
+// Prepared executions, TABLE, VALUES, and sensitive statements do not.
+func (a *ExecStmt) isSlowQueryCacheable() bool {
+	if a.isPreparedStmt {
+		return false
+	}
+	if _, sensitive := a.StmtNode.(ast.SensitiveStmtNode); sensitive {
+		return false
+	}
+	sel, ok := a.StmtNode.(*ast.SelectStmt)
+	return ok && sel.Kind == ast.SelectStmtKindSelect
+}
+
+func restoreStmtTextForSlowLogWhenEmptySQL(stmt ast.StmtNode) string {
+	implementStmt, ok := stmt.(*ast.RefreshMaterializedViewImplementStmt)
+	if !ok || implementStmt.RefreshStmt == nil {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("IMPLEMENT FOR ")
+	if err := implementStmt.RefreshStmt.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)); err != nil {
+		logutil.BgLogger().Debug("restore refresh materialized view stmt for slow log failed", zap.Error(err))
+		return ""
+	}
+	sb.WriteString(" USING TIMESTAMP")
+	return sb.String()
 }
 
 // getLazyText is equivalent to `a.GetTextToLog(false)`. Note that the s.Params is a shallow copy of
@@ -2787,4 +2878,143 @@ func sendPlanReplayerDumpTask(key replayer.PlanReplayerTaskKey, sctx sessionctx.
 		}
 	}
 	domain.GetDomain(sctx).GetPlanReplayerHandle().SendTask(dumpTask)
+}
+
+// subqueryKeyCounter collects Cop scan deltas while the optimizer evaluates
+// scalar subqueries. The final plan and its runaway policy aren't available yet.
+// StmtCtx.KeysRead would also charge cache hits that scanned no keys.
+type subqueryKeyCounter struct {
+	keys atomic.Int64
+}
+
+func (c *subqueryKeyCounter) CheckThresholds(_ *util.RUDetails, keys int64, err error) error {
+	c.keys.Add(keys)
+	return err
+}
+
+func (*subqueryKeyCounter) BeforeExecutor() (string, error)         { return "", nil }
+func (*subqueryKeyCounter) BeforeCopRequest(*tikvrpc.Request) error { return nil }
+func (*subqueryKeyCounter) CheckAction() rmpb.RunawayAction         { return rmpb.RunawayAction_NoneAction }
+func (*subqueryKeyCounter) CheckRuleKillAction() (string, bool)     { return "", false }
+func (*subqueryKeyCounter) ResetTotalProcessedKeys()                {}
+func (c *subqueryKeyCounter) ProcessedKeys() int64                  { return c.keys.Load() }
+
+type writeRetryKey struct{}
+
+type writeRetryUsage struct {
+	ru   *util.RUDetails
+	keys int64
+}
+
+// WithWriteRetryUsage saves work from the failed attempt. Only prepareRunaway
+// knows whether the new plan and effective DML mode qualify for write checks.
+func WithWriteRetryUsage(ctx, previous context.Context, checker resourcegroup.RunawayChecker) context.Context {
+	var usage writeRetryUsage
+	usage.ru, _ = previous.Value(util.RUDetailsCtxKey).(*util.RUDetails)
+	if w, ok := checker.(resourcegroup.WriteRunawayChecker); ok {
+		usage.keys = w.ProcessedKeys()
+	}
+	return context.WithValue(ctx, writeRetryKey{}, usage)
+}
+
+// supportsWriteRunaway limits the pre-commit runaway check to a single buffered autocommit DML statement.
+func (a *ExecStmt) supportsWriteRunaway(ctx context.Context) bool {
+	vars := a.Ctx.GetSessionVars()
+	if !vars.IsAutocommit() || vars.InTxn() || vars.TxnCtx.IsExplicit || vars.InRestrictedSQL || vars.InNonTransactionalDML || vars.StmtCtx.InExplainStmt {
+		return false
+	}
+	if vars.BulkDMLEnabled {
+		mode, ok := a.Ctx.(interface{ IsPipelinedDML(context.Context) bool })
+		if !ok || mode.IsPipelinedDML(ctx) {
+			return false
+		}
+	}
+	batch := vardef.EnableBatchDML.Load() && vars.DMLBatchSize > 0
+	switch plan := a.Plan.(type) {
+	case *physicalop.Insert:
+		return !(batch && vars.BatchInsert)
+	case *physicalop.Update:
+		return true
+	case *physicalop.Delete:
+		// Only DeleteExec's single-table path commits in batches.
+		return plan.IsMultiTable || !(batch && vars.BatchDelete)
+	}
+	return false
+}
+
+// FinishWriteRunaway detaches this attempt from the connection before it can run another statement.
+func (a *ExecStmt) FinishWriteRunaway() {
+	if a.writeRunaway != nil {
+		a.writeRunaway.Finish()
+	}
+}
+
+func (a *ExecStmt) prepareRunaway(ctx context.Context, rm *runaway.Manager) (context.Context, error) {
+	vars := a.Ctx.GetSessionVars()
+	sc := vars.StmtCtx
+	var checker *runaway.Checker
+	var switchGroup string
+	var ru *util.RUDetails
+	write := a.supportsWriteRunaway(ctx)
+	if previous := a.writeRunaway; previous != nil && vars.RetryInfo.Retrying {
+		previous.Finish()
+		write, checker, switchGroup, ru = true, previous.Checker, previous.WatchSwitchGroup(), previous.RUDetails
+	} else {
+		_, plan := GetPlanDigest(sc)
+		normalizedSQL, sql := sc.SQLDigest()
+		if sc.InInsertStmt || sc.InUpdateStmt || sc.InDeleteStmt {
+			checker = rm.DeriveWriteChecker(sc.ResourceGroupName, sc.OriginalSQL, normalizedSQL, sql.String(), plan.String(), vars.StartTime, write)
+		} else {
+			checker = rm.DeriveChecker(sc.ResourceGroupName, sc.OriginalSQL, sql.String(), plan.String(), vars.StartTime)
+		}
+		var err error
+		switchGroup, err = checker.BeforeExecutor()
+		if err != nil {
+			return ctx, err
+		}
+	}
+	if switchGroup != "" {
+		sc.ResourceGroupName = switchGroup
+	}
+	if !write || checker == nil {
+		sc.RunawayChecker = checker
+		return ctx, nil
+	}
+	// Transaction replay already reuses the previous checker and RU. Only
+	// a new ExecStmt needs the usage saved by the server.
+	var prior writeRetryUsage
+	if ru == nil {
+		ru, _ = ctx.Value(util.RUDetailsCtxKey).(*util.RUDetails)
+		prior, _ = ctx.Value(writeRetryKey{}).(writeRetryUsage)
+	}
+	if ru == nil {
+		ru = util.NewRUDetails()
+	}
+	// Text retries report each attempt separately. Binary prepared execution
+	// already shares the same counter and needs no offset.
+	if prior.ru != nil && prior.ru != ru {
+		checker.SetPriorWriteRU(prior.ru)
+	}
+	w := checker.NewWriteChecker(ctx, ru, func() {
+		// The background monitor runs in a separate goroutine, so it cannot
+		// return an error to the executor. Context cancellation alone won't
+		// interrupt SLEEP(), which polls SQLKiller.
+		vars.SQLKiller.SendKillSignal(sqlkiller.RunawayQueryExceeded)
+	}, switchGroup)
+	// Replacing the counter transfers planning work once, even on a retry.
+	pending, _ := sc.RunawayChecker.(*subqueryKeyCounter)
+	a.writeRunaway, sc.RunawayChecker = w, w
+	if pending != nil || prior.keys > 0 {
+		keys := prior.keys
+		if pending != nil {
+			keys += pending.ProcessedKeys()
+		}
+		if err := w.CheckThresholds(nil, keys, nil); err != nil {
+			return ctx, err
+		}
+	}
+	if txn, e := a.Ctx.Txn(false); e == nil && txn.Valid() {
+		w.InstallResourceOptions(txn)
+	}
+	return w.ExecutionContext(), nil
 }

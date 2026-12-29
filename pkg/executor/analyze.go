@@ -42,7 +42,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/statistics"
-	"github.com/pingcap/tidb/pkg/statistics/handle"
+	"github.com/pingcap/tidb/pkg/statistics/handle/analyze"
 	statslogutil "github.com/pingcap/tidb/pkg/statistics/handle/logutil"
 	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
 	handleutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
@@ -51,7 +51,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
-	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/pingcap/tipb/go-tipb"
 	"github.com/tiancaiamao/gp"
@@ -66,11 +65,20 @@ type AnalyzeExec struct {
 	exec.BaseExecutor
 	tasks      []*analyzeTask
 	wg         *util.WaitGroupPool
-	opts       map[ast.AnalyzeOptionType]uint64
+	opts       statistics.AnalyzeOptions
 	OptionsMap map[int64]core.V2AnalyzeOptions
 	gp         *gp.Pool
 	// errExitCh is used to notice the worker that the whole analyze task is finished when to meet error.
 	errExitCh chan struct{}
+	// Warnings must use the same threshold as the sampling requests.
+	sampledNDVThreshold int64
+}
+
+func (e *AnalyzeExec) optionsFor(physicalID int64) statistics.AnalyzeOptions {
+	if opts, ok := e.OptionsMap[physicalID]; ok {
+		return opts.FilledOpts
+	}
+	return e.opts
 }
 
 var (
@@ -105,7 +113,27 @@ func runningUnderGoTest() bool {
 // tasks will capture base count / modify_count from mysql.stats_meta. Without this, a stale
 // pre-analyze delta can be applied later and double count rows or modifications.
 func flushStatsDeltaForAnalyze(ctx context.Context, sctx sessionctx.Context, plan *core.Analyze) error {
-	flushObjects := collectStatsDeltaFlushObjectsForAnalyze(plan)
+	if sctx.GetPlanCtx().IsCrossKS() {
+		// On next-gen, a DXF service node runs ANALYZE for tables of other keyspaces. It cannot broadcast
+		// to the TiDB servers that hold their deltas, so the flush must happen before ANALYZE starts.
+		return nil
+	}
+	return flushStatsDelta(ctx, sctx, collectStatsDeltaFlushObjectsForAnalyze(plan))
+}
+
+// FlushTableStatsDeltaForAnalyze must run on a TiDB node in the table's keyspace.
+// A node in another keyspace can see a newly inserted row but cannot flush the
+// pending row count delta on the node that handled the insert.
+func FlushTableStatsDeltaForAnalyze(ctx context.Context, sctx sessionctx.Context, dbName, tableName ast.CIStr) error {
+	flushObjects := []*ast.StatsObject{{
+		StatsObjectScope: ast.StatsObjectScopeTable,
+		DBName:           dbName,
+		TableName:        tableName,
+	}}
+	return flushStatsDelta(ctx, sctx, flushObjects)
+}
+
+func flushStatsDelta(ctx context.Context, sctx sessionctx.Context, flushObjects []*ast.StatsObject) error {
 	if len(flushObjects) == 0 {
 		return nil
 	}
@@ -113,21 +141,22 @@ func flushStatsDeltaForAnalyze(ctx context.Context, sctx sessionctx.Context, pla
 		return err
 	}
 
-	// HACK: test binaries have no real RPC peer to broadcast to; dump locally instead.
-	if runningUnderGoTest() {
-		flushedLocally, err := flushAnalyzeStatsDeltaForTest(ctx, sctx, plan)
-		if err != nil {
-			return err
-		}
-		if flushedLocally {
-			return nil
-		}
-	}
-
 	stmt := &ast.FlushStmt{
 		Tp:           ast.FlushStatsDelta,
 		IsCluster:    true,
 		FlushObjects: flushObjects,
+	}
+	// HACK: test binaries have no real RPC peer to broadcast to; dump locally instead.
+	if runningUnderGoTest() {
+		canBroadcast, err := canBroadcastAnalyzeStatsDeltaForTest(ctx)
+		if err != nil {
+			return err
+		}
+		// If every registered TiDB server has a reachable RPC endpoint, use the normal
+		// broadcast path so RPC-backed tests still exercise the production behavior.
+		if !canBroadcast {
+			return flushStatsDeltaOnCurrentInstance(ctx, sctx, stmt)
+		}
 	}
 	sql, err := restoreFlushStatsDeltaSQL(stmt)
 	if err != nil {
@@ -181,44 +210,24 @@ func collectStatsDeltaFlushObjectsForAnalyze(plan *core.Analyze) []*ast.StatsObj
 		tableName string
 	}
 	seenObjects := make(map[statsObjectKey]struct{}, len(plan.ColTasks))
-	appendFlushObject := func(task core.AnalyzeColumnsTask) {
-		dbName, tableName := task.DBName, task.TableName
-		if dbName == "" || tableName == "" {
+	for _, task := range plan.ColTasks {
+		if task.DBName == "" || task.TableName == "" {
 			intest.Assert(false, "analyze column task must have database-qualified table name")
-			return
+			continue
 		}
-		key := statsObjectKey{dbName: dbName, tableName: tableName}
+		dbName, tableName := ast.NewCIStr(task.DBName), ast.NewCIStr(task.TableName)
+		key := statsObjectKey{dbName: dbName.L, tableName: tableName.L}
 		if _, ok := seenObjects[key]; ok {
-			return
+			continue
 		}
 		seenObjects[key] = struct{}{}
 		flushObjects = append(flushObjects, &ast.StatsObject{
 			StatsObjectScope: ast.StatsObjectScopeTable,
-			DBName:           ast.NewCIStr(dbName),
-			TableName:        ast.NewCIStr(tableName),
+			DBName:           dbName,
+			TableName:        tableName,
 		})
 	}
-	for _, task := range plan.ColTasks {
-		appendFlushObject(task)
-	}
 	return flushObjects
-}
-
-func flushAnalyzeStatsDeltaForTest(ctx context.Context, sctx sessionctx.Context, plan *core.Analyze) (bool, error) {
-	canBroadcast, err := canBroadcastAnalyzeStatsDeltaForTest(ctx)
-	if err != nil {
-		return false, err
-	}
-	// If every registered TiDB server has a reachable RPC endpoint, use the normal
-	// broadcast path so RPC-backed tests still exercise the production behavior.
-	if canBroadcast {
-		return false, nil
-	}
-	targetIDs := collectAnalyzeStatsDeltaTargetIDsForTest(plan)
-	if len(targetIDs) == 0 {
-		return false, nil
-	}
-	return true, domain.GetDomain(sctx).StatsHandle().DumpStatsDeltaToKV(true, targetIDs...)
 }
 
 func canBroadcastAnalyzeStatsDeltaForTest(ctx context.Context) (bool, error) {
@@ -270,31 +279,6 @@ func isTiDBRPCReachableForTest(ctx context.Context, addr string) bool {
 	return true
 }
 
-func collectAnalyzeStatsDeltaTargetIDsForTest(plan *core.Analyze) []int64 {
-	targetIDs := make([]int64, 0, len(plan.ColTasks))
-	seenTargetIDs := make(map[int64]struct{}, len(plan.ColTasks))
-	appendTargetID := func(id int64) {
-		if _, ok := seenTargetIDs[id]; ok {
-			return
-		}
-		seenTargetIDs[id] = struct{}{}
-		targetIDs = append(targetIDs, id)
-	}
-	for _, task := range plan.ColTasks {
-		if task.TblInfo == nil {
-			intest.Assert(false, "analyze column task must have table info")
-			continue
-		}
-		appendTargetID(task.TblInfo.ID)
-		if partitionInfo := task.TblInfo.GetPartitionInfo(); partitionInfo != nil {
-			for _, def := range partitionInfo.Definitions {
-				appendTargetID(def.ID)
-			}
-		}
-	}
-	return targetIDs
-}
-
 // Next implements the Executor Next interface.
 // It will collect all the sample task and run them concurrently.
 func (e *AnalyzeExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
@@ -308,7 +292,7 @@ func (e *AnalyzeExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 			metrics.ManualAnalyzeCounter.WithLabelValues("succ").Inc()
 		}
 	}()
-	statsHandle := domain.GetDomain(e.Ctx()).StatsHandle()
+	statsHandle := domain.GetAnalyzeStatsHandle(e.Ctx())
 	infoSchema := sessiontxn.GetTxnManager(e.Ctx()).GetTxnInfoSchema()
 	sessionVars := e.Ctx().GetSessionVars()
 	ctx, stop := e.buildAnalyzeKillCtx(ctx)
@@ -320,7 +304,7 @@ func (e *AnalyzeExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 		return err
 	}
 	warnLockedTableMsg(sessionVars, needAnalyzeTableCnt, skippedTables)
-	warnUnusedNDVRate(sessionVars, tasks)
+	warnUnusedNDVRate(sessionVars, tasks, e.sampledNDVThreshold)
 
 	if len(tasks) == 0 {
 		return nil
@@ -413,6 +397,12 @@ TASKLOOP:
 		for i := sentTasks; i < len(tasks); i++ {
 			finishJobWithLog(statsHandle, tasks[i].job, err)
 		}
+		// The result handler returns early on a kill signal or a panic, so it may
+		// leave results it never read. waitFinish has closed resultsCh by now.
+		for result := range resultsCh {
+			finishJobWithLog(statsHandle, result.Job, err)
+			result.DestroyAndPutToPool()
+		}
 		return err
 	}
 
@@ -443,7 +433,7 @@ TASKLOOP:
 	}
 
 	// Update analyze options to mysql.analyze_options for auto analyze.
-	err = e.saveAnalyzeOptions()
+	err = e.saveAnalyzeOptions(statsHandle)
 	if err != nil {
 		sessionVars.StmtCtx.AppendWarning(err)
 	}
@@ -472,7 +462,7 @@ func (e *AnalyzeExec) waitFinish(ctx context.Context, g *errgroup.Group, results
 }
 
 // filterAndCollectTasks filters the tasks that are not locked and collects the table IDs.
-func filterAndCollectTasks(tasks []*analyzeTask, statsHandle *handle.Handle, is infoschema.InfoSchema) ([]*analyzeTask, uint, []string, error) {
+func filterAndCollectTasks(tasks []*analyzeTask, statsHandle *analyze.Handle, is infoschema.InfoSchema) ([]*analyzeTask, uint, []string, error) {
 	var (
 		filteredTasks       []*analyzeTask
 		skippedTables       []string
@@ -536,7 +526,7 @@ func filterAndCollectTasks(tasks []*analyzeTask, statsHandle *handle.Handle, is 
 }
 
 // getLockedTableAndPartitionIDs queries the locked tables and partitions.
-func getLockedTableAndPartitionIDs(statsHandle *handle.Handle, tasks []*analyzeTask) (map[int64]struct{}, error) {
+func getLockedTableAndPartitionIDs(statsHandle *analyze.Handle, tasks []*analyzeTask) (map[int64]struct{}, error) {
 	tidAndPids := make([]int64, 0, len(tasks))
 	// Check the locked tables in one transaction.
 	// We need to check all tables and its partitions.
@@ -571,10 +561,9 @@ func warnLockedTableMsg(sessionVars *variable.SessionVars, needAnalyzeTableCnt u
 // warnUnusedNDVRate warns when the tables and partitions to analyze ask for an
 // NDVRATE below 1, in the statement or in saved options, but none samples rows
 // because none has more than tidb_analyze_sampled_ndv_threshold rows.
-func warnUnusedNDVRate(sessionVars *variable.SessionVars, tasks []*analyzeTask) {
+func warnUnusedNDVRate(sessionVars *variable.SessionVars, tasks []*analyzeTask, sampledNDVThreshold int64) {
 	// Zero turns sampled NDV off, so skip the warning.
-	threshold := vardef.AnalyzeSampledNDVThreshold.Load()
-	if threshold == 0 {
+	if sampledNDVThreshold == 0 {
 		return
 	}
 	requested, used := false, false
@@ -588,14 +577,14 @@ func warnUnusedNDVRate(sessionVars *variable.SessionVars, tasks []*analyzeTask) 
 		if task.colExec.analyzePB.ColReq.NdvRate != nil {
 			used = true
 		}
-		if rate := math.Float64frombits(task.colExec.opts[ast.AnalyzeOptNDVRate]); rate > 0 && rate < 1 {
+		if rate := task.colExec.opts.NDVRate; rate > 0 && rate < 1 {
 			requested = true
 		}
 	}
 	if requested && !used {
 		sessionVars.StmtCtx.AppendWarning(errors.NewNoStackErrorf(
 			"NDVRATE is not used because no table or partition has more rows than %s(%d)",
-			vardef.TiDBAnalyzeSampledNDVThreshold, threshold))
+			vardef.TiDBAnalyzeSampledNDVThreshold, sampledNDVThreshold))
 	}
 }
 
@@ -633,8 +622,8 @@ func writeSavedAnalyzeOption(sql *strings.Builder, rawOpts map[ast.AnalyzeOption
 	sqlescape.MustFormatSQL(sql, "%?", val)
 }
 
-func (e *AnalyzeExec) saveAnalyzeOptions() error {
-	if !vardef.PersistAnalyzeOptions.Load() || len(e.OptionsMap) == 0 {
+func (e *AnalyzeExec) saveAnalyzeOptions(pool handleutil.SessionPool) error {
+	if len(e.OptionsMap) == 0 {
 		return nil
 	}
 	// only to save table options if dynamic prune mode
@@ -681,24 +670,22 @@ func (e *AnalyzeExec) saveAnalyzeOptions() error {
 		idx++
 	}
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
-	exec := e.Ctx().GetRestrictedSQLExecutor()
-	_, _, err := exec.ExecRestrictedSQL(ctx, nil, sql.String())
-	if err != nil {
-		return err
-	}
-	if dynamicPrune && len(resetOpts) > 0 && len(partitionIDs) > 0 {
-		if err := resetAnalyzeOptionsForPartitions(ctx, exec, resetOpts, partitionIDs); err != nil {
+	return handleutil.CallWithSCtx(pool.SPool(), func(sctx sessionctx.Context) error {
+		if _, _, err := handleutil.ExecRowsWithCtx(ctx, sctx, sql.String()); err != nil {
 			return err
 		}
-	}
-	return nil
+		if dynamicPrune && len(resetOpts) > 0 && len(partitionIDs) > 0 {
+			return resetAnalyzeOptionsForPartitions(ctx, sctx, resetOpts, partitionIDs)
+		}
+		return nil
+	})
 }
 
 // resetAnalyzeOptionsForPartitions clears only the options explicitly reset by
 // a whole-table ANALYZE in dynamic prune mode. Dynamic mode normally saves only
 // the table row, but old partition rows must not retain overrides that would
 // become effective again after switching back to static pruning.
-func resetAnalyzeOptionsForPartitions(ctx context.Context, exec sqlexec.RestrictedSQLExecutor, resetOpts map[ast.AnalyzeOptionType]struct{}, partitionIDs []int64) error {
+func resetAnalyzeOptionsForPartitions(ctx context.Context, sctx sessionctx.Context, resetOpts map[ast.AnalyzeOptionType]struct{}, partitionIDs []int64) error {
 	columns := []struct {
 		optType ast.AnalyzeOptionType
 		name    string
@@ -734,22 +721,8 @@ func resetAnalyzeOptionsForPartitions(ctx context.Context, exec sqlexec.Restrict
 		sqlescape.MustFormatSQL(sql, "%?", partitionID)
 	}
 	sql.WriteString(")")
-	_, _, err := exec.ExecRestrictedSQL(ctx, nil, sql.String())
+	_, _, err := handleutil.ExecRowsWithCtx(ctx, sctx, sql.String())
 	return err
-}
-
-func recordHistoricalStats(sctx sessionctx.Context, tableID int64) error {
-	statsHandle := domain.GetDomain(sctx).StatsHandle()
-	historicalStatsEnabled, err := statsHandle.CheckHistoricalStatsEnable()
-	if err != nil {
-		return errors.Errorf("check tidb_enable_historical_stats failed: %v", err)
-	}
-	if !historicalStatsEnabled {
-		return nil
-	}
-	historicalStatsWorker := domain.GetDomain(sctx).GetHistoricalStatsWorker()
-	historicalStatsWorker.SendTblToDumpHistoricalStats(tableID)
-	return nil
 }
 
 // handleResultsError will handle the error fetch from resultsCh and record it in log
@@ -795,7 +768,7 @@ func (e *AnalyzeExec) handleResultsErrorWithConcurrency(
 	globalStatsMap globalStatsMap,
 	resultsCh <-chan *statistics.AnalyzeResults,
 ) error {
-	statsHandle := domain.GetDomain(e.Ctx()).StatsHandle()
+	statsHandle := domain.GetAnalyzeStatsHandle(e.Ctx())
 	wg := util.NewWaitGroupPool(e.gp)
 	saveResultsCh := make(chan *statistics.AnalyzeResults, saveStatsConcurrency)
 	errCh := make(chan error, saveStatsConcurrency)
@@ -809,13 +782,16 @@ func (e *AnalyzeExec) handleResultsErrorWithConcurrency(
 			worker.run(ctx1, statsHandle, enableAnalyzeSnapshot)
 		})
 	}
-	tableIDs := map[int64]struct{}{}
 	panicCnt := 0
 	var err error
 	// Only if all the analyze workers exit can we close the saveResultsCh.
 	for panicCnt < buildStatsConcurrency {
 		if err := e.Ctx().GetSessionVars().SQLKiller.HandleSignal(); err != nil {
 			close(saveResultsCh)
+			// Save workers must observe the kill before the session resets SQLKiller.
+			// For cross-keyspace ANALYZE, they also need the statement's session pool
+			// to mark the remaining jobs as failed.
+			wg.Wait()
 			return err
 		}
 		results, ok := <-resultsCh
@@ -833,7 +809,6 @@ func (e *AnalyzeExec) handleResultsErrorWithConcurrency(
 			continue
 		}
 		handleGlobalStats(needGlobalStats, globalStatsMap, results)
-		tableIDs[results.TableID.GetStatisticsID()] = struct{}{}
 		failpoint.InjectCall("analyzeBeforeSendToSaveResults")
 		saveResultsCh <- results
 	}
@@ -848,12 +823,6 @@ func (e *AnalyzeExec) handleResultsErrorWithConcurrency(
 		intest.Assert(len(errSet) > 0, "errSet should at least contain one error")
 		errMsg := slices.Collect(maps.Keys(errSet))
 		err = errors.New(strings.Join(errMsg, ","))
-	}
-	for tableID := range tableIDs {
-		// Dump stats to historical storage.
-		if err := recordHistoricalStats(e.Ctx(), tableID); err != nil {
-			statslogutil.StatsErrVerboseLogger().Error("record historical stats failed", zap.Error(err))
-		}
 	}
 	return err
 }
@@ -906,9 +875,10 @@ func analyzeWorkerExitErr(ctx context.Context, errExitCh <-chan struct{}) error 
 
 // trySendAnalyzeResult may drop and destroy result when the statement is already
 // aborting, so callers should not reuse result after calling it.
-func (e *AnalyzeExec) trySendAnalyzeResult(ctx context.Context, statsHandle *handle.Handle, resultsCh chan<- *statistics.AnalyzeResults, result *statistics.AnalyzeResults) {
+func (e *AnalyzeExec) trySendAnalyzeResult(ctx context.Context, statsHandle *analyze.Handle, resultsCh chan<- *statistics.AnalyzeResults, result *statistics.AnalyzeResults) {
 	select {
 	case resultsCh <- result:
+		failpoint.InjectCall("analyzeResultSent")
 		return
 	case <-ctx.Done():
 	case <-e.errExitCh:
@@ -929,7 +899,7 @@ func (e *AnalyzeExec) trySendAnalyzeResult(ctx context.Context, statsHandle *han
 // ctx must be from AnalyzeExec.buildAnalyzeKillCtx
 func (e *AnalyzeExec) analyzeWorker(ctx context.Context, taskCh <-chan *analyzeTask, resultsCh chan<- *statistics.AnalyzeResults) {
 	var task *analyzeTask
-	statsHandle := domain.GetDomain(e.Ctx()).StatsHandle()
+	statsHandle := domain.GetAnalyzeStatsHandle(e.Ctx())
 	defer func() {
 		if r := recover(); r != nil {
 			statslogutil.StatsLogger().Warn("analyze worker panicked", zap.Any("recover", r), zap.Stack("stack"))
@@ -982,7 +952,7 @@ type baseAnalyzeExec struct {
 	tableID     statistics.AnalyzeTableID
 	concurrency int
 	analyzePB   *tipb.AnalyzeReq
-	opts        map[ast.AnalyzeOptionType]uint64
+	opts        statistics.AnalyzeOptions
 	job         *statistics.AnalyzeJob
 	snapshot    uint64
 }
@@ -1000,14 +970,14 @@ func AddNewAnalyzeJob(ctx sessionctx.Context, job *statistics.AnalyzeJob) {
 	} else {
 		instance = net.JoinHostPort(serverInfo.IP, strconv.Itoa(int(serverInfo.Port)))
 	}
-	statsHandle := domain.GetDomain(ctx).StatsHandle()
+	statsHandle := domain.GetAnalyzeStatsHandle(ctx)
 	err = statsHandle.InsertAnalyzeJob(job, instance, ctx.GetSessionVars().ConnectionID)
 	if err != nil {
 		statslogutil.StatsErrVerboseLogger().Error("failed to insert analyze job", zap.Error(err))
 	}
 }
 
-func finishJobWithLog(statsHandle *handle.Handle, job *statistics.AnalyzeJob, analyzeErr error) {
+func finishJobWithLog(statsHandle *analyze.Handle, job *statistics.AnalyzeJob, analyzeErr error) {
 	statsHandle.FinishAnalyzeJob(job, analyzeErr, statistics.TableAnalysisJob)
 	if job != nil {
 		var state string
