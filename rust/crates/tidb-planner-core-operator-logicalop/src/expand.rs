@@ -23,20 +23,13 @@
 //! normalised column adapters, and that contract now runs on the real operator
 //! as [`LogicalExpand::hash64`] and [`LogicalExpand::equals`]. The adapter
 //! module is gone; it had no consumer outside this crate.
-//!
-//! # Narrowings, by name
-//!
-//! * `GroupingMode tipb.GroupingMode`. `tidb-expr` models the same three modes
-//!   for the `GROUPING` function itself, but keeps them in a private module, so
-//!   [`GroupingMode`] here carries them again with the same wire discriminants.
-//!   Only two of the three are decisions in this file: `ModeNumericSet` reads
-//!   the id mapping, and everything else takes the bitmask.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_datatype::Datum;
 use tidb_expr::column::Column;
 use tidb_expr::grouping_sets::{GroupingSet, GroupingSets};
+use tidb_expr::GroupingMode;
 use tidb_expr::constant::Constant;
 use tidb_expr::expression::{CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
@@ -45,20 +38,6 @@ use tidb_expr::simple_expr::extract_cor_columns;
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher, NIL_FLAG, NOT_NIL_FLAG};
 use crate::{schema_producer, BaseLogicalPlan};
 use tidb_planner_core_base::PlanError;
-
-/// Go `tipb.GroupingMode`, which `LogicalExpand.GroupingMode` carries.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub enum GroupingMode {
-    /// Go `tipb.GroupingMode_ModeBitAnd`: a grouping id is a bitmask over the
-    /// distinct group-by columns.
-    #[default]
-    BitAnd,
-    /// Go `tipb.GroupingMode_ModeNumericCmp`.
-    NumericCmp,
-    /// Go `tipb.GroupingMode_ModeNumericSet`: a grouping id is the grouping
-    /// set's own index, used when more than 64 sets make a bitmask impossible.
-    NumericSet,
-}
 
 /// Go `logicalop.LogicalExpand` (`logical_expand.go:32`).
 #[derive(Clone, Debug, Default)]
@@ -531,17 +510,13 @@ fn hash_column_option(hasher: &mut impl Hasher, column: Option<&Column>) {
 
 fn columns_equal(left: &[Column], right: &[Column]) -> bool {
     left.len() == right.len()
-        && left.iter().zip(right).all(|(left, right)| {
-            left.id == right.id && left.unique_id == right.unique_id && left.index == right.index
-        })
+        && left.iter().zip(right).all(|(left, right)| left.equals(right))
 }
 
 fn column_options_equal(left: Option<&Column>, right: Option<&Column>) -> bool {
     match (left, right) {
         (None, None) => true,
-        (Some(left), Some(right)) => {
-            columns_equal(std::slice::from_ref(left), std::slice::from_ref(right))
-        }
+        (Some(left), Some(right)) => left.equals(right),
         _ => false,
     }
 }

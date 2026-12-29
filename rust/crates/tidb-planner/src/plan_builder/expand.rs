@@ -63,7 +63,8 @@ use super::{snapshot_schema_and_names, BlockExpand, PlanBuilder};
 use tidb_expr::grouping_sets::{
     adjust_nullability_from_grouping_sets, deduplicate_gby_expression, restore_gby_expression, rollup_grouping_sets,
 };
-use tidb_planner_core_operator_logicalop::expand::{GroupingMode, LogicalExpand};
+use tidb_expr::GroupingMode;
+use tidb_planner_core_operator_logicalop::expand::LogicalExpand;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_rule::flags;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
@@ -266,11 +267,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // block."
         self.current_block_expand = Some(BlockExpand {
             grouping_marks: expand.generate_grouping_marks(&distinct_gby_cols),
-            grouping_mode: Some(match mode {
-                GroupingMode::BitAnd => tidb_expr::GroupingMode::BitAnd,
-                GroupingMode::NumericCmp => tidb_expr::GroupingMode::NumericCmp,
-                GroupingMode::NumericSet => tidb_expr::GroupingMode::NumericSet,
-            }),
+            grouping_mode: Some(mode),
             grouping_id_col: Some(gid),
             grouping_pos_col: gpos_column,
             distinct_group_by_cols: distinct_gby_cols,

@@ -323,14 +323,18 @@ impl Session {
     /// (`bind_info.update_time` is a `TIMESTAMP(6)` column): the binding
     /// operator's Go `time.Now()`.
     pub(crate) fn binding_now_timestamp(&self, offset_micros: i64) -> String {
+        self.binding_clock(offset_micros).format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+    }
+
+    /// The statement clock in the session's zone.
+    pub(crate) fn binding_clock(&self, offset_micros: i64) -> chrono::NaiveDateTime {
         let zone = self.session_time_zone();
         let (clock_seconds, nanos, offset) = self.statement_clock(&zone);
-        let at = chrono::DateTime::from_timestamp(clock_seconds, nanos)
+        chrono::DateTime::from_timestamp(clock_seconds, nanos)
             .unwrap_or_else(chrono::Utc::now)
             .naive_utc()
             + chrono::Duration::seconds(i64::from(offset))
-            + chrono::Duration::microseconds(offset_micros);
-        at.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+            + chrono::Duration::microseconds(offset_micros)
     }
 }
 

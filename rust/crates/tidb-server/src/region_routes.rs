@@ -421,57 +421,9 @@ pub(crate) fn table_response(r: &crate::http_status::Request<'_>, op: TableOp) -
 fn regions_hot(store: &dyn RegionStore, schema: &Schema) -> Result<String, String> {
     let catalog = schema();
     let schemas = tidb_executor::memtable_retrievers::all_schemas(&catalog);
-    let scrape_hot_info = |hot_type| -> Result<Vec<HotTableIndex>, String> {
-        let client = tidb_store_helper::try_get_pdhttp_client(store)
-            .ok_or_else(|| tidb_store_helper::PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
-        let region_metrics = tidb_store_helper::fetch_hot_region(&client, hot_type)?;
-        Ok(tidb_store_helper::fetch_region_table_index(store, &region_metrics, &schemas)?
-            .iter()
-            .map(HotTableIndex::from)
-            .collect())
-    };
-    let hot_read = scrape_hot_info(tidb_store_helper::HotType::Read)?;
-    let hot_write = scrape_hot_info(tidb_store_helper::HotType::Write)?;
+    let hot_read = tidb_store_helper::scrape_hot_info(store, tidb_store_helper::HotType::Read, &schemas)?;
+    let hot_write = tidb_store_helper::scrape_hot_info(store, tidb_store_helper::HotType::Write, &schemas)?;
     to_json(&std::collections::BTreeMap::from([("read", hot_read), ("write", hot_write)]))
-}
-
-/// Go `helper.RegionMetric` as `WriteData` marshals it.
-#[derive(Serialize)]
-struct RegionMetric {
-    flow_bytes: u64,
-    max_hot_degree: i64,
-    #[serde(rename = "region_count")]
-    count: i64,
-}
-
-/// Go `helper.HotTableIndex` as `WriteData` marshals it.
-#[derive(Serialize)]
-struct HotTableIndex {
-    region_id: u64,
-    region_metric: RegionMetric,
-    db_name: String,
-    table_name: String,
-    table_id: i64,
-    index_name: String,
-    index_id: i64,
-}
-
-impl From<&tidb_store_helper::HotTableIndex> for HotTableIndex {
-    fn from(index: &tidb_store_helper::HotTableIndex) -> Self {
-        Self {
-            region_id: index.region_id,
-            region_metric: RegionMetric {
-                flow_bytes: index.region_metric.flow_bytes,
-                max_hot_degree: index.region_metric.max_hot_degree,
-                count: index.region_metric.count,
-            },
-            db_name: index.db_name.clone(),
-            table_name: index.table_name.clone(),
-            table_id: index.table_id,
-            index_name: index.index_name.clone(),
-            index_id: index.index_id,
-        }
-    }
 }
 
 use tidb_go_url::query_escape_string as query_escape;

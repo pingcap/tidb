@@ -627,7 +627,7 @@ pub(crate) fn restore_by_item_expr_with_context(
 }
 
 /// Restores an `ORDER BY` clause (nothing if empty).
-fn restore_order_by(out: &mut String, items: &[OrderItem], context: &RestoreContext) {
+pub(crate) fn restore_order_by(out: &mut String, items: &[OrderItem], context: &RestoreContext) {
     if items.is_empty() {
         return;
     }

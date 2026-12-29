@@ -35,7 +35,7 @@ use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 
-use tidb_planner_util::handle_cols::{CommonHandleIdentity, HandleColumnIdentity, HandleMetadataIdentity};
+use tidb_planner_util::handle_cols::{CommonHandleCols, IntHandleCols};
 use tidb_planner_core_operator_logicalop::schema_producer::expressions_equal;
 use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound, FrameType, RangeCmpDataType, WindowFrame};
 
@@ -356,15 +356,10 @@ fn window_frame_hash64_equals_tracks_frame_type_over_shared_bounds() {
 /// and `:132-158` (Equals).
 #[test]
 fn common_handle_cols_hash64_equals_tracks_table_index_and_column_identities() {
-    let handles = |table_id: i64, index_id: i64, col_ids: [i64; 2]| {
-        CommonHandleIdentity::new(
-            Some(HandleMetadataIdentity::new(table_id)),
-            Some(HandleMetadataIdentity::new(index_id)),
-            Some(vec![
-                HandleColumnIdentity::new(col_ids[0], col_ids[0], 0),
-                HandleColumnIdentity::new(col_ids[1], col_ids[1], 1),
-            ]),
-        )
+    let handles = |table_id: i64, index_id: i64, col_ids: [i64; 2]| CommonHandleCols {
+        tbl_info: tidb_model::GoShared::new(tidb_model::TableInfo { id: table_id, ..Default::default() }),
+        idx_info: tidb_model::GoShared::new(tidb_model::IndexInfo { id: index_id, ..Default::default() }),
+        columns: vec![column(col_ids[0], 0), column(col_ids[1], 1)],
     };
 
     // handles1 / handles2 over t{1}, idx{1}, [u1, u2] (:1034-1043).
@@ -389,4 +384,11 @@ fn common_handle_cols_hash64_equals_tracks_table_index_and_column_identities() {
     let h2 = handles(1, 1, [2, 2]);
     assert_ne!(h1.hash64(), h2.hash64());
     assert!(!h1.equals(&h2));
+
+    // An integer handle is its one column.
+    let int = |id| IntHandleCols { col: column(id, 0) };
+    assert_eq!(int(1).hash64(), int(1).hash64());
+    assert!(int(1).equals(&int(1)));
+    assert_ne!(int(1).hash64(), int(2).hash64());
+    assert!(!int(1).equals(&int(2)));
 }

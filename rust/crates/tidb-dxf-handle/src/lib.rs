@@ -622,6 +622,41 @@ pub fn new_obj_store_with_recording(
     Ok((rec, store))
 }
 
+/// Go `NewObjStoreWithRecording` with a step's deferred merge: when it is
+/// dropped, the storage's requests go into the subtask summary and its access
+/// to the meter recorder.
+pub struct RecordedObjStore {
+    /// Go `objStore`.
+    pub store: Arc<dyn tidb_objstore::storeapi::Storage>,
+    /// Go `accessRec`.
+    pub rec: Arc<tidb_objstore_recording::AccessStats>,
+    summary: Arc<tidb_dxf_execute::SubtaskSummary>,
+    meter_rec: Arc<tidb_dxf_metering::Recorder>,
+}
+
+impl RecordedObjStore {
+    /// Opens the storage of `uri`.
+    ///
+    /// # Errors
+    /// The URI does not parse, or the storage cannot be created.
+    pub fn new(
+        ctx: &tidb_gocontext::Context,
+        uri: &str,
+        summary: &Arc<tidb_dxf_execute::SubtaskSummary>,
+        meter_rec: Arc<tidb_dxf_metering::Recorder>,
+    ) -> std::result::Result<Self, String> {
+        let (rec, store) = new_obj_store_with_recording(ctx, uri)?;
+        Ok(Self { store, rec, summary: Arc::clone(summary), meter_rec })
+    }
+}
+
+impl Drop for RecordedObjStore {
+    fn drop(&mut self) {
+        self.summary.merge_obj_store_requests(&self.rec.requests);
+        self.meter_rec.merge_obj_store_access(&self.rec);
+    }
+}
+
 /// Go `NewObjStore`: the global-sort object storage of `uri`.
 ///
 /// # Errors

@@ -14,7 +14,7 @@ struct Writer {
     close_error: Mutex<Option<String>>,
 }
 impl MeteringWriter for Writer {
-    fn write(&self, ctx: &Context, data: &MeteringData) -> Result<(), String> {
+    fn write(&self, ctx: &Context, data: &mut MeteringData) -> Result<(), String> {
         self.calls.lock().unwrap().push(data.clone());
         let hook = self.hook.lock().unwrap().clone();
         hook.map_or(Ok(()), |hook| hook(ctx, data))

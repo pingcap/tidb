@@ -1037,7 +1037,7 @@ pub fn number_to_duration(
     ))
 }
 
-fn converted_result<T>(result: Result<T, (T, ScalarConversionError)>) -> Converted<T> {
+pub(crate) fn converted_result<T>(result: Result<T, (T, ScalarConversionError)>) -> Converted<T> {
     match result {
         Ok(value) => Converted::exact(value),
         Err((value, error)) => Converted {

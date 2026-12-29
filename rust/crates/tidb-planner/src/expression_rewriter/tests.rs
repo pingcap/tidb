@@ -20,7 +20,7 @@
 //! asserting.
 
 use tidb_datatype::{
-    Datum, FieldName, FieldNameMetadata, FieldType, FieldTypeCode, QualifiedColumnName,
+    Datum, FieldName, FieldNameMetadata, FieldType, FieldTypeCode,
 };
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;

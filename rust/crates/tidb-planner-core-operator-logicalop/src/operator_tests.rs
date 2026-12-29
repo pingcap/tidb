@@ -42,7 +42,8 @@ use super::cte::{
     LogicalCTETable,
 };
 use super::data_source::{DataSource};
-use super::expand::{GroupingMode, LogicalExpand};
+use super::expand::LogicalExpand;
+use tidb_expr::GroupingMode;
 use tidb_expr::grouping_sets::{GroupingExprs, GroupingSet, GroupingSets};
 use super::index_scan::{matches_indices_prop, LogicalIndexScan};
 use super::join::{is_eq_cond_from_in, LogicalJoin, OnConditionSplit};

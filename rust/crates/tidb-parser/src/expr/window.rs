@@ -159,13 +159,10 @@ impl<'sql> Parser<'sql> {
 
     /// `NumLiteral` or `paramMarker`.
     fn parse_num_literal_or_marker(&mut self) -> PResult<Expr> {
-        let token = self.peek();
-        if matches!(token.kind, TokenKind::IntLit | TokenKind::FloatLit | TokenKind::DecLit)
-            || (token.kind == TokenKind::Op && token.text == "?")
-        {
+        if self.is_op("?") {
             return self.parse_prefix_expr(prec::UNARY);
         }
-        Err(self.err_here("expected a number"))
+        self.parse_num_literal()
     }
 
     /// `WindowingClause`: `"OVER" WindowNameOrSpec`. The two forms restore

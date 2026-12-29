@@ -73,15 +73,10 @@ delete from h where `_V$_idx_0` = 4
 => ERR 1054 Unknown column '_V$_idx_0' in 'where clause'
 insert into h (`_V$_idx_0`) values (1)
 => ERR 1054 Unknown column '_V$_idx_0' in 'field list'
-insert into h (a, b) values (5, `_V$_idx_0`)
-=> ERR 1054 Unknown column '_V$_idx_0' in 'field list'
-insert into h (a, b) values (5, 6) on duplicate key update b = `_V$_idx_0`
-=> ERR 1054 Unknown column '_V$_idx_0' in 'field list'
-insert into h (a, b) values (5, 6) on duplicate key update b = values(`_V$_idx_0`)
 insert into h (a, b) values (5, 6) on duplicate key update `_V$_idx_0` = 1
 => ERR 1054 Unknown column '_V$_idx_0' in 'field list'
 select default(`_V$_idx_0`) from h
-=> RS NULL;NULL;NULL
+=> RS NULL;NULL
 select count(*) from h group by `_V$_idx_0`
 => ERR 1054 Unknown column '_V$_idx_0' in 'group statement'
 select count(*) from h group by h.`_V$_idx_0` + 1

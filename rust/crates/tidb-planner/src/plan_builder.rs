@@ -180,7 +180,7 @@ use tidb_planner_core_base::{PlanError, PlanIdAllocator};
 use tidb_infoschema::table_source::TableSource;
 use handle_col_helper::{HandleColHelper, HandleColMap, HandleCols};
 use marker::{MarkerKind, PlanMarker};
-use only_full_group_by::inner_from_parentheses_and_unary_plus;
+use only_full_group_by::get_inner_from_parentheses_and_unary_plus;
 
 pub use tidb_model::column::{EXTRA_COMMIT_TS_ID, EXTRA_COMMIT_TS_NAME, EXTRA_HANDLE_NAME, EXTRA_PHYS_TBL_ID};
 
@@ -1728,7 +1728,8 @@ impl ColumnResolver for PlanScopeResolver<'_> {
     }
 
     fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
-        self.scope_column(path).ok().flatten().map(|(column, _)| column).filter(|column| !column.is_hidden)
+        let (column, name) = self.scope_column(path).ok().flatten()?;
+        (name.is_none() || !column.is_hidden).then_some(column)
     }
 
     fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Result<Option<Expression>, EvalError> {
@@ -1756,7 +1757,8 @@ impl ColumnResolver for PlanScopeResolver<'_> {
             EvalError::Conversion(ambiguous_column(path.last().map_or("", |name| name.as_str())))
         };
         if let Some((mut column, name)) = self.scope_column(path).map_err(ambiguous)? {
-            if column.is_hidden {
+            // A marker names no column: a subquery's result is hidden and usable.
+            if name.is_some() && column.is_hidden {
                 let name = path.last().map_or_else(String::new, |name| name.to_string());
                 return Err(EvalError::UnknownColumnInClause(name, self.reported_clause()));
             }
@@ -4286,7 +4288,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // an aggregate field's expression is an `Expr::Column` marker here,
         // which Go names from the field's text.
         if let (true, Expr::Column(path)) =
-            (field.column_reference, inner_from_parentheses_and_unary_plus(&field.expr))
+            (field.column_reference, get_inner_from_parentheses_and_unary_plus(&field.expr))
         {
             let origin = match built {
                 Expression::Column(column) => Some(
@@ -4346,7 +4348,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     auxiliary_col_in_order_by: false,
                     expr: expr.clone(),
                     column_reference: matches!(
-                        inner_from_parentheses_and_unary_plus(expr),
+                        get_inner_from_parentheses_and_unary_plus(expr),
                         Expr::Column(_)
                     ),
                     alias: alias.as_deref().map(str::to_owned),
@@ -4410,7 +4412,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     auxiliary_col_in_order_by: false,
                     expr: expr.clone(),
                     column_reference: matches!(
-                        inner_from_parentheses_and_unary_plus(expr),
+                        get_inner_from_parentheses_and_unary_plus(expr),
                         Expr::Column(_)
                     ),
                     alias: alias.as_deref().map(str::to_owned),

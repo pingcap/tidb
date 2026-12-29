@@ -195,13 +195,7 @@ impl tidb_executor::bind_exec::SqlBindExec for Session {
     /// Go stores `types.NewTime(FromGoTime(now.In(tz)), TypeTimestamp, 3)`,
     /// which prints with three fractional digits.
     fn binding_timestamp(&self) -> String {
-        let zone = self.session_time_zone();
-        let (seconds, nanos, offset) = self.statement_clock(&zone);
-        let at = chrono::DateTime::from_timestamp(seconds, nanos)
-            .unwrap_or_else(chrono::Utc::now)
-            .naive_utc()
-            + chrono::Duration::seconds(i64::from(offset));
-        at.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+        self.binding_clock(0).format("%Y-%m-%d %H:%M:%S%.3f").to_string()
     }
 
     fn set_value_rows(

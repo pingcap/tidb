@@ -17,35 +17,11 @@
 //! Go's conversion rule (`getPointGetValue` / `checkCanConvertInPointGet`)
 //! lives with the planner in [`crate::point_get_value`], where a cached
 //! fast plan's rebuild applies it too. This module adds the executor-side
-//! answers for a constant that cannot be a key: a value outside the column's
-//! domain, or one longer than its capacity, matches no stored row.
+//! answer for a constant that cannot be a key: one longer than its column's
+//! capacity matches no stored row.
 
 use tidb_datatype::{Datum, FieldType};
-use crate::point_get_value::check_can_convert_in_point_get;
 pub use crate::point_get_value::point_get_value;
-
-/// Whether a constant cannot be represented in its column's domain.
-///
-/// Go `getNameValuePairs` returns the pair with `isTableDual` when
-/// `d.ConvertTo` reports `types.ErrOverflow`, and `tryPointGetPlan` then plans
-/// a `TableDual`: a value outside the column's domain can equal no stored
-/// value, so the statement's answer is the empty set. Rust's callers use this
-/// to answer the same empty set without a storage read.
-pub fn point_get_value_overflowed(column: &FieldType, value: &Datum) -> bool {
-    if value.is_null() || !check_can_convert_in_point_get(column, value) {
-        return false;
-    }
-    match value.convert_to_in_context(
-        column,
-        &tidb_datatype::ConversionContext::strict(),
-        tidb_datatype::SessionTimeZone::utc_ref(),
-    ) {
-        Ok(converted) => converted
-            .error
-            .is_some_and(|error| tidb_datatype::types_errors::ERR_OVERFLOW.equal(Some(&error))),
-        Err(_) => false,
-    }
-}
 
 /// Whether a parameter that fails its column conversion provably matches no
 /// stored value, so the statement's answer is the empty set without any
@@ -159,32 +135,6 @@ mod tests {
     #[test]
     fn a_null_constant_is_never_a_point_key() {
         assert_eq!(point_get_value(&int_column(), &Datum::Null), None);
-    }
-
-    #[test]
-    fn an_out_of_range_constant_overflows_its_column_domain() {
-        // Go `getNameValuePairs` returns `isTableDual` on `ErrOverflow`; the
-        // event is the Rust signal because `convert_to` clamps and records it.
-        assert!(point_get_value_overflowed(
-            &int_column(),
-            &Datum::new_string_datum("99999999999999999999999999")
-        ));
-        assert!(point_get_value_overflowed(
-            &int_column(),
-            &Datum::Real(1e300)
-        ));
-        assert!(!point_get_value_overflowed(
-            &int_column(),
-            &Datum::new_string_datum("1")
-        ));
-        assert!(!point_get_value_overflowed(&int_column(), &Datum::Int(1)));
-        assert!(!point_get_value_overflowed(&int_column(), &Datum::Null));
-        // A too-long string is a TRUNCATION, not an overflow, and Go's
-        // `ErrTruncatedWrongVal` arm keeps comparing it.
-        assert!(!point_get_value_overflowed(
-            &varchar_column(3),
-            &Datum::new_string_datum("abcdef")
-        ));
     }
 
     fn varchar_column(flen: i64) -> FieldType {

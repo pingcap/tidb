@@ -225,6 +225,7 @@ tidb-stats-handle-usage = { path = "../tidb-stats-handle-usage" }
 tidb-stats-handle-autoanalyze = { path = "../tidb-stats-handle-autoanalyze" }
 tidb-stats-handle-usage-indexusage = { path = "../tidb-stats-handle-usage-indexusage" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
+tidb-timeutil = { path = "../tidb-timeutil" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-util = { path = "../tidb-util" }
 tidb-vardef = { path = "../tidb-vardef" }

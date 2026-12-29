@@ -21,7 +21,7 @@ use tidb_sqlescape::SqlArg;
 use tidb_syssession::SessionContext as _;
 
 use super::sessions::ClusterStatsSessionContext;
-use super::ttl_sessions::read_system;
+use super::ttl_sessions::{read_system, write_system};
 
 /// A statement error as the service compares it: its MySQL code kept.
 fn mvs_error(error: tidb_sqlexec::SqlExecError) -> MvsError {
@@ -86,13 +86,7 @@ impl MVServiceSessionContext for ClusterStatsSessionContext {
     }
 
     fn set_system_var(&self, name: &str, value: &str) -> Result<(), MvsError> {
-        self.with_session(|session| {
-            session
-                .session
-                .set_internal_system_var(name, value.to_owned())
-                .map_err(|error| tidb_domain_core::sys_session::stats_session_error(format!("{error:?}")))
-        })
-        .map_err(mvs_error)
+        write_system(&self.state, name, value).map_err(mvs_error)
     }
 
     fn store_current_version(&self) -> Result<u64, MvsError> {

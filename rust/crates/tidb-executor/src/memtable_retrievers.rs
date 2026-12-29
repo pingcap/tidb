@@ -568,18 +568,13 @@ pub fn set_data_for_tidb_hot_regions(
     catalog: &SessionExtendedInfoSchema,
     store: &dyn RegionStore,
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
-    let client = store_helper::try_get_pdhttp_client(store)
-        .ok_or_else(|| plain_error(PD_HTTP_CLIENT_UNAVAILABLE))?;
     let schemas = all_schemas(catalog);
     let mut rows = Vec::new();
     for (hot_type, tp) in [
         (store_helper::HotType::Read, "read"),
         (store_helper::HotType::Write, "write"),
     ] {
-        let metrics = store_helper::fetch_hot_region(&client, hot_type)
-            .map_err(|error| plain_error(&error))?;
-        let hot_tables = store_helper::fetch_region_table_index(store, &metrics, &schemas)
-            .map_err(|error| plain_error(&error))?;
+        let hot_tables = store_helper::scrape_hot_info(store, hot_type, &schemas).map_err(|error| plain_error(&error))?;
         rows.extend(set_data_for_hot_region_by_metrics(&hot_tables, tp));
     }
     Ok(rows)

@@ -541,10 +541,10 @@ impl Datum {
         let lower = integer_signed_lower_bound(target);
         let upper = integer_signed_upper_bound(target);
         let converted = match self {
-            Self::Int(value) => numeric_outcome(convert_int_to_int(*value, lower, upper, target)),
-            Self::UInt(value) => numeric_outcome(convert_uint_to_int(*value, upper, target)),
+            Self::Int(value) => crate::convert::converted_result(convert_int_to_int(*value, lower, upper, target)),
+            Self::UInt(value) => crate::convert::converted_result(convert_uint_to_int(*value, upper, target)),
             Self::Real(value) | Self::Float32(value) => {
-                numeric_outcome(convert_float_to_int(*value, lower, upper, target))
+                crate::convert::converted_result(convert_float_to_int(*value, lower, upper, target))
             }
             Self::String(_) | Self::Bytes(_) => {
                 let parsed = crate::convert::str_to_int_reported(
@@ -554,7 +554,7 @@ impl Datum {
                     diagnostics,
                 );
                 let bounded =
-                    numeric_outcome(convert_int_to_int(parsed.value, lower, upper, target));
+                    crate::convert::converted_result(convert_int_to_int(parsed.value, lower, upper, target));
                 diagnostics.numeric_overflow(bounded.event.as_ref());
                 Converted {
                     value: bounded.value,
@@ -595,13 +595,13 @@ impl Datum {
                 target,
             ),
             Self::Decimal(value) => decimal_to_signed(value, lower, upper, target),
-            Self::Enum(value, _) => numeric_outcome(convert_float_to_int(
+            Self::Enum(value, _) => crate::convert::converted_result(convert_float_to_int(
                 value.to_number(),
                 lower,
                 upper,
                 target,
             )),
-            Self::Set(value, _) => numeric_outcome(convert_float_to_int(
+            Self::Set(value, _) => crate::convert::converted_result(convert_float_to_int(
                 value.to_number(),
                 lower,
                 upper,
@@ -616,7 +616,7 @@ impl Datum {
                         event: Some(ScalarConversionEvent::Truncated),
                     }
                 } else {
-                    let bounded = numeric_outcome(convert_uint_to_int(integer, upper, target));
+                    let bounded = crate::convert::converted_result(convert_uint_to_int(integer, upper, target));
                     diagnostics.numeric_overflow(bounded.event.as_ref());
                     bounded
                 }
@@ -682,10 +682,10 @@ impl Datum {
     ) -> Result<Converted<u64>, DatumValueError> {
         let upper = integer_unsigned_upper_bound(target);
         let converted = match self {
-            Self::Int(value) => numeric_outcome(convert_int_to_uint(flags, *value, upper, target)),
-            Self::UInt(value) => numeric_outcome(convert_uint_to_uint(*value, upper, target)),
+            Self::Int(value) => crate::convert::converted_result(convert_int_to_uint(flags, *value, upper, target)),
+            Self::UInt(value) => crate::convert::converted_result(convert_uint_to_uint(*value, upper, target)),
             Self::Real(value) | Self::Float32(value) => {
-                numeric_outcome(convert_float_to_uint(flags, *value, upper, target))
+                crate::convert::converted_result(convert_float_to_uint(flags, *value, upper, target))
             }
             Self::String(_) | Self::Bytes(_) => {
                 let parsed = crate::convert::str_to_uint_reported(
@@ -694,7 +694,7 @@ impl Datum {
                     flags.truncate_as_warning() || flags.ignore_truncate_err(),
                     diagnostics,
                 );
-                let bounded = numeric_outcome(convert_uint_to_uint(parsed.value, upper, target));
+                let bounded = crate::convert::converted_result(convert_uint_to_uint(parsed.value, upper, target));
                 // Go unsigned conversion gives a width error precedence over
                 // the prefix/parser error, while preserving any warning.
                 if let Some(ScalarConversionEvent::Overflow(ScalarConversionError::Overflow {
@@ -717,13 +717,13 @@ impl Datum {
             Self::Time(value) => decimal_to_unsigned(&value.to_number(), upper, target),
             Self::Duration(value) => decimal_to_unsigned(&value.to_number(), upper, target),
             Self::Decimal(value) => decimal_to_unsigned(value, upper, target),
-            Self::Enum(value, _) => numeric_outcome(convert_float_to_uint(
+            Self::Enum(value, _) => crate::convert::converted_result(convert_float_to_uint(
                 flags,
                 value.to_number(),
                 upper,
                 target,
             )),
-            Self::Set(value, _) => numeric_outcome(convert_float_to_uint(
+            Self::Set(value, _) => crate::convert::converted_result(convert_float_to_uint(
                 flags,
                 value.to_number(),
                 upper,
@@ -738,7 +738,7 @@ impl Datum {
                         event: Some(ScalarConversionEvent::Truncated),
                     }
                 } else {
-                    let bounded = numeric_outcome(convert_uint_to_uint(integer, upper, target));
+                    let bounded = crate::convert::converted_result(convert_uint_to_uint(integer, upper, target));
                     diagnostics.numeric_overflow(bounded.event.as_ref());
                     bounded
                 }
@@ -1802,7 +1802,7 @@ fn decimal_to_signed(
 ) -> Converted<i64> {
     let rounded = value.round_to_i64();
     let raw = rounded.unwrap_or_else(|| value.round_to_i64_saturating());
-    let bounded = numeric_outcome(convert_int_to_int(raw, lower, upper, target));
+    let bounded = crate::convert::converted_result(convert_int_to_int(raw, lower, upper, target));
     Converted {
         value: bounded.value,
         event: if rounded.is_none() {
@@ -1815,7 +1815,7 @@ fn decimal_to_signed(
 
 fn decimal_to_unsigned(value: &Decimal, upper: u64, target: FieldTypeCode) -> Converted<u64> {
     let converted = convert_decimal_to_uint(value, upper, target);
-    numeric_outcome(converted)
+    crate::convert::converted_result(converted)
 }
 
 /// Go's `gotime.Now()` projected with `.In(ctx.Location())`: the one place
@@ -1878,16 +1878,6 @@ fn max_decimal_text(flen: usize, scale: usize) -> String {
         return "9".repeat(integer);
     }
     format!("{}.{}", "9".repeat(integer.max(1)), "9".repeat(scale))
-}
-
-fn numeric_outcome<T>(result: Result<T, (T, ScalarConversionError)>) -> Converted<T> {
-    match result {
-        Ok(value) => exact(value),
-        Err((value, error)) => Converted {
-            value,
-            event: Some(ScalarConversionEvent::Overflow(error)),
-        },
-    }
 }
 
 fn exact<T>(value: T) -> Converted<T> {

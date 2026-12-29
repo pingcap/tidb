@@ -20,7 +20,7 @@
 //! and publishes it; rows that break it roll the job back through
 //! `dropForeignKey`.
 
-use super::add_index::{action_step, AddIndexReorg, ReorgOutcome, ReorgStageRequest};
+use super::add_index::{action_step, ReorgOutcome, ReorgStageRequest};
 use super::table::{finish_table_job, job_args, update_version_and_table_info};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::multi_schema_change_planner::{MultiSchemaBuildCtx, MultiSchemaPlanner};
@@ -200,7 +200,7 @@ pub(super) fn on_create_foreign_key(
                 match ReorgOutcome::checked(outcome, active.job.id) {
                     None => {
                         let check = foreign_key_check(&schema, &info, &fk);
-                        return Ok(check_request(active, &info, check));
+                        return Ok(super::modify_column::check_step(active, &info, ReorgStageRequest::CheckForeignKey(Box::new(check))));
                     }
                     Some(Some(error)) => {
                         active.job.state = JobState::ROLLINGBACK;
@@ -305,39 +305,6 @@ pub fn check_foreign_key_constrain(
         ));
     }
     Ok(())
-}
-
-fn check_request(
-    active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    info: &TableInfo,
-    check: ForeignKeyCheck,
-) -> PersistedDdlActionStep {
-    PersistedDdlActionStep {
-        write: job_only_write(active.job.id, Vec::new()),
-        update_raw_args: false,
-        run_error: None,
-        reorg: Some(AddIndexReorg {
-            job_id: active.job.id,
-            schema_name: active.job.schema_name.clone(),
-            query: active.job.query.clone(),
-            priority: active.job.priority,
-            stage: ReorgStageRequest::CheckForeignKey(Box::new(check)),
-            table: Box::new(info.clone_like_go()),
-            index_ids: Vec::new(),
-            merging: false,
-            physical_ids: Vec::new(),
-            batch_size: 1,
-            concurrency: 1,
-            session_vars: tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&active.job),
-            row_count: active.job.row_count,
-            column: None,
-            sub_job: add_index::reorg_sub_job(&active.job),
-            clean_up_global_index: false,
-            partition_phase: None,
-            schema_id: active.job.schema_id,
-            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
-        }),
-    }
 }
 
 /// Go `infoschema.ErrForeignKeyNotExists`.

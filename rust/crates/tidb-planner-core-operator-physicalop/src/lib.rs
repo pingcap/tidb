@@ -4840,26 +4840,6 @@ fn extract_outer_apply_correlated_cols_helper(
     (result, all_outer_schemas)
 }
 
-fn visit_expression_correlated_columns_mut(
-    expression: &mut tidb_expr::expression::Expression,
-    visitor: &mut impl FnMut(&mut CorrelatedColumn),
-) {
-    match expression {
-        tidb_expr::expression::Expression::CorrelatedColumn(column) => visitor(column),
-        tidb_expr::expression::Expression::ScalarFunction(function) => {
-            for argument in &mut function.args {
-                visit_expression_correlated_columns_mut(argument, visitor);
-            }
-        }
-        tidb_expr::expression::Expression::Constant(constant) => {
-            if let Some(expression) = constant.deferred_expr.as_deref_mut() {
-                visit_expression_correlated_columns_mut(expression, visitor);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn visit_physical_correlated_columns_mut(
     plan: &mut PhysicalPlan,
     visitor: &mut impl FnMut(&mut CorrelatedColumn),
@@ -4869,7 +4849,7 @@ fn visit_physical_correlated_columns_mut(
         visitor: &mut impl FnMut(&mut CorrelatedColumn),
     ) {
         for expression in values {
-            visit_expression_correlated_columns_mut(expression, visitor);
+            tidb_planner_core_operator_logicalop::correlated_misc::visit_expression_correlated_columns_mut(expression, visitor);
         }
     }
 
@@ -4879,7 +4859,7 @@ fn visit_physical_correlated_columns_mut(
     ) {
         for function in values {
             for argument in &mut function.args {
-                visit_expression_correlated_columns_mut(argument, visitor);
+                tidb_planner_core_operator_logicalop::correlated_misc::visit_expression_correlated_columns_mut(argument, visitor);
             }
         }
     }
@@ -4936,7 +4916,7 @@ fn visit_physical_correlated_columns_mut(
         }
         PhysicalPlan::Sort(op) => {
             for item in &mut op.by_items {
-                visit_expression_correlated_columns_mut(&mut item.expr, visitor);
+                tidb_planner_core_operator_logicalop::correlated_misc::visit_expression_correlated_columns_mut(&mut item.expr, visitor);
             }
         }
         PhysicalPlan::Apply(op) => {
@@ -4978,7 +4958,7 @@ fn visit_physical_correlated_columns_mut(
         }
         PhysicalPlan::TopN(op) => {
             for item in &mut op.by_items {
-                visit_expression_correlated_columns_mut(&mut item.expr, visitor);
+                tidb_planner_core_operator_logicalop::correlated_misc::visit_expression_correlated_columns_mut(&mut item.expr, visitor);
             }
         }
         PhysicalPlan::HashAgg(op) => {
@@ -5102,7 +5082,7 @@ pub fn rebind_apply_worker_expressions(
     columns: &[CorrelatedColumn],
 ) {
     for expression in expressions {
-        visit_expression_correlated_columns_mut(expression, &mut |correlation| {
+        tidb_planner_core_operator_logicalop::correlated_misc::visit_expression_correlated_columns_mut(expression, &mut |correlation| {
             if let Some(column) = columns
                 .iter()
                 .find(|column| column.column.unique_id == correlation.column.unique_id)

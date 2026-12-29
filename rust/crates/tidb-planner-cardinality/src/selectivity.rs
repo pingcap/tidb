@@ -696,26 +696,15 @@ fn detach_index_range(
     columns: &[Column],
     lengths: &[i64],
 ) -> Result<tidb_ranger::detacher::DetachRangeResult, PointBuilderError> {
-    let evaluate = ctx.evaluate;
-    let detached = match ctx.range_fallback_handler {
-        Some(handler) => tidb_ranger::detacher::detach_index_range_with_fallback_handler_in(
-            exprs,
-            columns,
-            lengths,
-            ctx.options.range_max_size,
-            handler,
-            evaluate,
-            ctx.options.ranger_options(),
-        ),
-        None => tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
-            exprs,
-            columns,
-            lengths,
-            ctx.options.range_max_size,
-            evaluate,
-            ctx.options.ranger_options(),
-        ),
-    }?;
+    let detached = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+        exprs,
+        columns,
+        lengths,
+        ctx.options.range_max_size,
+        ctx.range_fallback_handler,
+        ctx.evaluate,
+        ctx.options.ranger_options(),
+    )?;
     ctx.skip_plan_cache(detached.skip_plan_cache_reason.as_deref());
     Ok(detached)
 }

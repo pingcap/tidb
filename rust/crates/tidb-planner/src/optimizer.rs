@@ -1917,24 +1917,24 @@ mod statistics_initialization_tests {
                 if !bound {
                     // Go buildFromBinOp deliberately returns no points on Eval error.
                     let comparison_ranges =
-                        tidb_ranger::detacher::detach_index_range_with_fallback_handler_in(
+                        tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
                             std::slice::from_ref(&comparison),
                             std::slice::from_ref(&column),
                             &[-1],
                             context.range_max_size(),
-                            context.range_fallback_handler(),
+                            Some(context.range_fallback_handler()),
                             &evaluate,
                             context.ranger_options(),
                         )
                         .unwrap();
                     assert!(comparison_ranges.ranges.is_empty());
                 }
-                let direct = tidb_ranger::detacher::detach_index_range_with_fallback_handler_in(
+                let direct = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
                     &source.pushed_down_conds,
                     &[column],
                     &[-1],
                     context.range_max_size(),
-                    context.range_fallback_handler(),
+                    Some(context.range_fallback_handler()),
                     &evaluate,
                     context.ranger_options(),
                 );

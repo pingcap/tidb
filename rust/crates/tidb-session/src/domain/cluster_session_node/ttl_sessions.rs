@@ -52,6 +52,16 @@ pub(super) fn read_global(state: &ClusterStatsSessionState, name: &str) -> Resul
         .map_err(|error| error.to_string())
 }
 
+/// Go `SessionVars.SetSystemVar(name, value)` on the session.
+pub(super) fn write_system(state: &ClusterStatsSessionState, name: &str, value: impl Into<String>) -> Result<(), tidb_sqlexec::SqlExecError> {
+    state.with_session(|session| {
+        session
+            .session
+            .set_internal_system_var(name, value.into())
+            .map_err(|error| tidb_domain_core::sys_session::stats_session_error(format!("{error:?}")))
+    })
+}
+
 fn location_of(state: &ClusterStatsSessionState) -> TimeZone {
     state
         .with_session(|session| Ok(session.session.vars().session_time_zone().into()))

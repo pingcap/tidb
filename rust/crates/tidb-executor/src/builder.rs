@@ -2707,6 +2707,7 @@ pub(crate) fn correlated_table_range_rebuilder(
                 idx_cols,
                 idx_col_lens,
                 0,
+                None,
                 &evaluate,
                 ctx.ranger_options(),
             )

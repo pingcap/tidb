@@ -48,7 +48,7 @@ const SUPPORTED_OPTIONS: &[(&str, bool)] = &[
 ];
 
 /// Go `csvOnlyOptions`.
-const CSV_ONLY_OPTIONS: &[&str] = &[
+pub(crate) const CSV_ONLY_OPTIONS: &[&str] = &[
     "character_set",
     "fields_terminated_by",
     "fields_enclosed_by",

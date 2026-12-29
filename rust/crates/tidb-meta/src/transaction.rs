@@ -1114,7 +1114,7 @@ impl<T: MetaTransaction> Mutator<T> {
         structure.h_set(
             key::RESOURCE_GROUPS,
             &field,
-            &value::attach_magic_byte(&encode_resource_group(group)?),
+            &value::attach_magic_byte(&crate::value::to_json(group)?),
         )
     }
 
@@ -1132,7 +1132,7 @@ impl<T: MetaTransaction> Mutator<T> {
         structure.h_set(
             key::RESOURCE_GROUPS,
             &field,
-            &value::attach_magic_byte(&encode_resource_group(group)?),
+            &value::attach_magic_byte(&crate::value::to_json(group)?),
         )
     }
 

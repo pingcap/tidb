@@ -84,7 +84,7 @@ fn from_json<T: serde::de::DeserializeOwned>(value: &[u8]) -> Result<T> {
 
 /// Encodes exactly as Go's `json.Marshal` does, HTML escaping and float
 /// formatting included.
-fn to_json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
+pub(crate) fn to_json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
     tidb_model::serde_helpers::to_go_json(value)
         .map_err(|err| MetaError::InvalidJson(err.to_string()))
 }

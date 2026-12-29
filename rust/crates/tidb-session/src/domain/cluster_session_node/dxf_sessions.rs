@@ -81,13 +81,7 @@ impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
     }
 
     fn set_system_var(&self, name: &str, value: &str) -> Result<()> {
-        self.with_session(|session| {
-            session
-                .session
-                .set_internal_system_var(name, value.to_owned())
-                .map_err(|error| tidb_domain_core::sys_session::stats_session_error(format!("{error:?}")))
-        })
-        .map_err(|error| StorageError::Other(error.to_string()))
+        super::ttl_sessions::write_system(&self.state, name, value).map_err(|error| StorageError::Other(error.to_string()))
     }
 }
 

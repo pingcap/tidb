@@ -46,7 +46,7 @@ use tidb_expression_aggregation::AggFuncDesc;
 use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::{LogicalJoinType, PlanError};
 use tidb_planner_core_operator_logicalop::cte::CteClass;
-use tidb_planner_core_operator_logicalop::expand::GroupingMode;
+use tidb_expr::GroupingMode;
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_operator_logicalop::LogicalPlan;

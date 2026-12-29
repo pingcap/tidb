@@ -916,7 +916,7 @@ impl Plan {
 
     /// Go `Plan.CheckNonCSVFormatOptions`.
     pub fn check_non_csv_format_options(&self) -> Result<(), DriverError> {
-        for name in CSV_ONLY_OPTIONS {
+        for name in import_into_options::CSV_ONLY_OPTIONS {
             if self.specified_option_names.contains(*name) {
                 return Err(DriverError::from(
                     tidb_exeerrors::ERR_LOAD_DATA_UNSUPPORTED_OPTION
@@ -927,18 +927,6 @@ impl Plan {
         Ok(())
     }
 }
-
-/// Go `csvOnlyOptions`.
-const CSV_ONLY_OPTIONS: &[&str] = &[
-    "character_set",
-    "fields_terminated_by",
-    "fields_enclosed_by",
-    "fields_escaped_by",
-    "fields_defined_null_by",
-    "lines_terminated_by",
-    "skip_rows",
-    "split_file",
-];
 
 impl PostOpLevel {
     /// Go `PostOpLevel.String`.

@@ -1309,6 +1309,22 @@ fn check_request(
     new: &tidb_model::ColumnInfo,
     check_value_range: bool,
 ) -> PersistedDdlActionStep {
+    let check = ColumnDataCheck {
+        schema: target.schema.clone(),
+        table: Box::new(target.info.clone_like_go()),
+        old_column_id: target.old.read().id,
+        new_column: Box::new(new.clone_like_go()),
+        check_value_range,
+    };
+    check_step(active, &target.info, ReorgStageRequest::Check(check))
+}
+
+/// A step whose work outside the job is `stage`'s check of the table's rows.
+pub(super) fn check_step(
+    active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    info: &TableInfo,
+    stage: ReorgStageRequest,
+) -> PersistedDdlActionStep {
     reorg_step(
         &active.job,
         AddIndexReorg {
@@ -1316,14 +1332,8 @@ fn check_request(
             schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
             priority: active.job.priority,
-            stage: ReorgStageRequest::Check(ColumnDataCheck {
-                schema: target.schema.clone(),
-                table: Box::new(target.info.clone_like_go()),
-                old_column_id: target.old.read().id,
-                new_column: Box::new(new.clone_like_go()),
-                check_value_range,
-            }),
-            table: Box::new(target.info.clone_like_go()),
+            stage,
+            table: Box::new(info.clone_like_go()),
             index_ids: Vec::new(),
             merging: false,
             physical_ids: Vec::new(),

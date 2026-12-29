@@ -931,17 +931,18 @@ impl ClusterStatsSessionContext {
     }
 
     pub(super) fn set_var(&self, name: &str, value: impl Into<String>) {
-        let value = value.into();
-        self.with_session(
-            |session| match session.session.set_internal_system_var(name, value) {
-                Ok(()) => Ok(()),
-                Err(error) if error.equal(&tidb_variable::variable_errors::ERR_GLOBAL_VARIABLE) => {
-                    Ok(())
-                }
-                Err(error) => Err(stats_session_error(format!("{error:?}"))),
-            },
-        )
-        .expect("validated global variable must be valid in an internal session");
+        self.try_set_var(name, value).expect("validated global variable must be valid in an internal session");
+    }
+
+    /// Sets the session's `name`; a variable with a global scope alone keeps
+    /// its value.
+    fn try_set_var(&self, name: &str, value: impl Into<String>) -> Result<(), tidb_sqlexec::SqlExecError> {
+        self.with_session(|session| match session.session.set_internal_system_var(name, value.into()) {
+            Err(error) if !error.equal(&tidb_variable::variable_errors::ERR_GLOBAL_VARIABLE) => {
+                Err(stats_session_error(format!("{error:?}")))
+            }
+            _ => Ok(()),
+        })
     }
 
 }
@@ -1109,18 +1110,7 @@ impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext 
     }
 
     fn set_analyze_store_batch_size(&self, value: &str) -> Result<(), tidb_sqlexec::SqlExecError> {
-        self.with_session(|session| {
-            match session.session.set_internal_system_var(
-                tidb_vardef::tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE,
-                value,
-            ) {
-                Ok(()) => Ok(()),
-                Err(error) if error.equal(&tidb_variable::variable_errors::ERR_GLOBAL_VARIABLE) => {
-                    Ok(())
-                }
-                Err(error) => Err(stats_session_error(format!("{error:?}"))),
-            }
-        })
+        self.try_set_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE, value)
     }
 
     fn set_partition_prune_mode(&self, mode: &str) {
@@ -1161,12 +1151,7 @@ impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext 
     }
 
     fn set_time_zone(&self, value: &str) -> Result<(), tidb_sqlexec::SqlExecError> {
-        self.with_session(|session| {
-            session
-                .session
-                .set_internal_system_var("time_zone", value)
-                .map_err(|error| stats_session_error(format!("{error:?}")))
-        })
+        super::ttl_sessions::write_system(&self.state, "time_zone", value)
     }
 
     fn location(&self) -> String {
@@ -1191,14 +1176,7 @@ impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext 
     }
 
     fn system_var(&self, name: &str) -> Option<String> {
-        self.with_session(|session| {
-            session
-                .session
-                .vars()
-                .get_system(name)
-                .map_err(|error| stats_session_error(format!("{error:?}")))
-        })
-        .ok()
+        super::ttl_sessions::read_system(&self.state, name).ok()
     }
 
     fn analyze_skip_column_types(&self) -> std::collections::BTreeSet<String> {

@@ -97,6 +97,10 @@ Steps:
   copies inside one crate that are still in the ledger.
   Not here: functions P3 removes or rewrites (`execute_general`,
   `plan_and_execute_parsed_statement`).
+  An INSERT's row holds the visible columns only until its hidden generated ones are
+  computed (`InsertTarget`), where Go's holds every column of `TableInfo2SchemaAndNames`.
+  So `ON DUPLICATE KEY UPDATE b = VALUES(hidden)` is refused, and a hidden column in an
+  INSERT's expression is reported unknown in lower case.
 - [ ] P3 Statement state (E2-E5): one `StmtCtx` per statement, session variables
   read instead of copied, one `ExecuteStmt` and one `Compile`.
   Two halves that touch different files: the statement context and the session
