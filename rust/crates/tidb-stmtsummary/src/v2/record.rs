@@ -27,8 +27,7 @@
 //! - Go's embedded `stmtsummary.StmtRUSummary` and
 //!   `stmtsummary.StmtNetworkTrafficSummary` stay v1's [`StmtRuSummary`] and
 //!   [`StmtNetworkTrafficSummary`], reached through [`StmtRecord::ru`] and
-//!   [`StmtRecord::network`]; Go's embedding also flattens their JSON, which
-//!   this file's hand-written [`Serialize`] reproduces.
+//!   [`StmtRecord::network`]; Go's embedding also flattens their JSON.
 //!
 //! Where v2 genuinely diverges from v1's `stmtSummaryStats`:
 //!
@@ -49,8 +48,8 @@
 //!
 //! Narrowings:
 //!
-//! - `encoding/json` narrows to `serde` with a hand-written [`Serialize`] for
-//!   [`StmtRecord`]: it emits Go's field order, Go's `omitempty` on
+//! - Go's struct tags are `serde` attributes on [`StmtRecord`]: Go's field
+//!   order, Go's `omitempty` on
 //!   `keyspace_name` / `keyspace_id`, `time.Duration` as its nanosecond count,
 //!   `time.Time` in Go's RFC 3339 nano form, and Go's sorted map key order for
 //!   `backoff_types` / `auth_users` (`map[string]struct{}` renders as
@@ -75,14 +74,13 @@
 //!   truncation, as in v1's `format_sql`.
 
 use tidb_execdetails::exec_details::{duration_from_i64_nanos, duration_nanos_i64};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
-use serde::ser::{SerializeMap, Serializer};
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tidb_execdetails::exec_details::{
     get_ia_remote_read_segment_stats, CommitDetails, CommitDetailsInner, CopExecDetails,
     CopTasksSummary, ExecDetails, ResolveLockDetail, ScanDetail, TimeDetail,
@@ -107,7 +105,8 @@ pub static MAX_ENCODED_PLAN_SIZE_IN_BYTES: AtomicUsize = AtomicUsize::new(1024 *
 
 /// Go `StmtRecord`: a statement statistics record. `StmtRecord` is addable and
 /// mergable.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StmtRecord {
     /// Go `Begin`: each record is summarized between `[Begin, End)`.
     pub begin: i64,
@@ -148,6 +147,7 @@ pub struct StmtRecord {
     /// Go `PlanHint`.
     pub plan_hint: String,
     /// Go `IndexNames`.
+    #[serde(serialize_with = "tidb_goruntime::go_json::nil_if_empty")]
     pub index_names: Vec<String>,
     /// Go `ExecCount`.
     pub exec_count: i64,
@@ -157,42 +157,57 @@ pub struct StmtRecord {
     pub sum_warnings: i64,
     // Latency.
     /// Go `SumLatency`.
+    #[serde(with = "nanos")]
     pub sum_latency: Duration,
     /// Go `MaxLatency`.
+    #[serde(with = "nanos")]
     pub max_latency: Duration,
     /// Go `MinLatency`.
+    #[serde(with = "nanos")]
     pub min_latency: Duration,
     /// Go `SumParseLatency`.
+    #[serde(with = "nanos")]
     pub sum_parse_latency: Duration,
     /// Go `MaxParseLatency`.
+    #[serde(with = "nanos")]
     pub max_parse_latency: Duration,
     /// Go `SumCompileLatency`.
+    #[serde(with = "nanos")]
     pub sum_compile_latency: Duration,
     /// Go `MaxCompileLatency`.
+    #[serde(with = "nanos")]
     pub max_compile_latency: Duration,
     // Coprocessor.
     /// Go `SumNumCopTasks`.
     pub sum_num_cop_tasks: i64,
     /// Go `MaxCopProcessTime`.
+    #[serde(with = "nanos")]
     pub max_cop_process_time: Duration,
     /// Go `MaxCopProcessAddress`.
     pub max_cop_process_address: String,
     /// Go `MaxCopWaitTime`.
+    #[serde(with = "nanos")]
     pub max_cop_wait_time: Duration,
     /// Go `MaxCopWaitAddress`.
     pub max_cop_wait_address: String,
     // TiKV.
     /// Go `SumProcessTime`.
+    #[serde(with = "nanos")]
     pub sum_process_time: Duration,
     /// Go `MaxProcessTime`.
+    #[serde(with = "nanos")]
     pub max_process_time: Duration,
     /// Go `SumWaitTime`.
+    #[serde(with = "nanos")]
     pub sum_wait_time: Duration,
     /// Go `MaxWaitTime`.
+    #[serde(with = "nanos")]
     pub max_wait_time: Duration,
     /// Go `SumBackoffTime`.
+    #[serde(with = "nanos")]
     pub sum_backoff_time: Duration,
     /// Go `MaxBackoffTime`.
+    #[serde(with = "nanos")]
     pub max_backoff_time: Duration,
     /// Go `SumTotalKeys`.
     pub sum_total_keys: i64,
@@ -233,27 +248,37 @@ pub struct StmtRecord {
     /// Go `MaxIARemoteReadSegmentSize`.
     pub max_ia_remote_read_segment_size: u64,
     /// Go `SumIARemoteReadSegmentWaitTime`.
+    #[serde(with = "nanos")]
     pub sum_ia_remote_read_segment_wait_time: Duration,
     /// Go `MaxIARemoteReadSegmentWaitTime`.
+    #[serde(with = "nanos")]
     pub max_ia_remote_read_segment_wait_time: Duration,
     // Txn.
     /// Go `CommitCount`.
     pub commit_count: i64,
     /// Go `SumGetCommitTsTime`.
+    #[serde(with = "nanos")]
     pub sum_get_commit_ts_time: Duration,
     /// Go `MaxGetCommitTsTime`.
+    #[serde(with = "nanos")]
     pub max_get_commit_ts_time: Duration,
     /// Go `SumPrewriteTime`.
+    #[serde(with = "nanos")]
     pub sum_prewrite_time: Duration,
     /// Go `MaxPrewriteTime`.
+    #[serde(with = "nanos")]
     pub max_prewrite_time: Duration,
     /// Go `SumCommitTime`.
+    #[serde(with = "nanos")]
     pub sum_commit_time: Duration,
     /// Go `MaxCommitTime`.
+    #[serde(with = "nanos")]
     pub max_commit_time: Duration,
     /// Go `SumLocalLatchTime`.
+    #[serde(with = "nanos")]
     pub sum_local_latch_time: Duration,
     /// Go `MaxLocalLatchTime`.
+    #[serde(with = "nanos")]
     pub max_local_latch_time: Duration,
     /// Go `SumCommitBackoffTime`.
     pub sum_commit_backoff_time: i64,
@@ -282,8 +307,10 @@ pub struct StmtRecord {
     /// Go `SumBackoffTimes`.
     pub sum_backoff_times: i64,
     /// Go `BackoffTypes`.
+    #[serde(serialize_with = "tidb_goruntime::go_json::sorted_map")]
     pub backoff_types: HashMap<String, i64>,
     /// Go `AuthUsers` (`map[string]struct{}`).
+    #[serde(with = "user_set")]
     pub auth_users: HashSet<String>,
     // Other.
     /// Go `SumMem`.
@@ -297,12 +324,16 @@ pub struct StmtRecord {
     /// Go `SumAffectedRows`.
     pub sum_affected_rows: u64,
     /// Go `SumKVTotal`.
+    #[serde(with = "nanos")]
     pub sum_kv_total: Duration,
     /// Go `SumPDTotal`.
+    #[serde(with = "nanos")]
     pub sum_pd_total: Duration,
     /// Go `SumBackoffTotal`.
+    #[serde(with = "nanos")]
     pub sum_backoff_total: Duration,
     /// Go `SumWriteSQLRespTotal`.
+    #[serde(with = "nanos")]
     pub sum_write_sql_resp_total: Duration,
     /// Go `SumTidbCPU`.
     pub sum_tidb_cpu: i64,
@@ -317,8 +348,10 @@ pub struct StmtRecord {
     /// Go `Prepared`.
     pub prepared: bool,
     /// Go `FirstSeen`: the first time this type of SQL executes.
+    #[serde(with = "go_time")]
     pub first_seen: DateTime<Utc>,
     /// Go `LastSeen`: the last time this type of SQL executes.
+    #[serde(with = "go_time")]
     pub last_seen: DateTime<Utc>,
     // Plan cache.
     /// Go `PlanInCache`.
@@ -330,14 +363,18 @@ pub struct StmtRecord {
     /// Go `ExecRetryCount` (`uint`): pessimistic execution retry information.
     pub exec_retry_count: u64,
     /// Go `ExecRetryTime`.
+    #[serde(with = "nanos")]
     pub exec_retry_time: Duration,
     /// Go `KeyspaceName` (`json:",omitempty"`).
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub keyspace_name: String,
     /// Go `KeyspaceID` (`json:",omitempty"`).
+    #[serde(skip_serializing_if = "is_zero")]
     pub keyspace_id: u32,
     /// Go `ResourceGroupName`.
     pub resource_group_name: String,
     /// Go's embedded `stmtsummary.StmtRUSummary`.
+    #[serde(flatten)]
     pub ru: StmtRuSummary,
     /// Go `PlanCacheUnqualifiedCount`.
     pub plan_cache_unqualified_count: i64,
@@ -349,6 +386,7 @@ pub struct StmtRecord {
     /// Go `MaxMemArbitration`.
     pub max_mem_arbitration: f64,
     /// Go's embedded `stmtsummary.StmtNetworkTrafficSummary`.
+    #[serde(flatten)]
     pub network: StmtNetworkTrafficSummary,
     /// Go `StorageKV`: query read from TiKV.
     pub storage_kv: bool,
@@ -1056,7 +1094,8 @@ pub fn marshal_stmt_record_with_evicted(
     }
     tidb_model::serde_helpers::to_go_json(&RecordEnvelope {
         record: r,
-        additional_fields: Some(fields),
+        // Go marshals a map with sorted keys.
+        additional_fields: Some(fields.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()),
         evicted: if evicted { Some(true) } else { None },
     })
 }
@@ -1064,295 +1103,64 @@ pub fn marshal_stmt_record_with_evicted(
 /// Go `stmtRecordWithAdditionalFields` / `evictedStmtRecordWithAdditionalFields`
 /// / `evictedStmtRecord` collapsed into one shape: the optional fields are
 /// emitted only in the combinations Go's three types cover.
+#[derive(Serialize)]
 struct RecordEnvelope<'a> {
+    #[serde(flatten)]
     record: &'a StmtRecord,
-    additional_fields: Option<&'a HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    additional_fields: Option<BTreeMap<&'a str, &'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     evicted: Option<bool>,
 }
 
-impl Serialize for RecordEnvelope<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        self.record.serialize_entries(&mut map)?;
-        if let Some(fields) = self.additional_fields {
-            // Go marshals a map with sorted keys.
-            let sorted: BTreeMap<&str, &str> = fields
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            map.serialize_entry("additional_fields", &sorted)?;
-        }
-        if let Some(evicted) = self.evicted {
-            map.serialize_entry("evicted", &evicted)?;
-        }
-        map.end()
+/// A `time.Duration`: its nanosecond count.
+pub(crate) mod nanos {
+    use super::{duration_from_i64_nanos, duration_nanos_i64, Deserialize, Deserializer, Duration, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(value: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_i64(duration_nanos_i64(*value))
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+        i64::deserialize(deserializer).map(duration_from_i64_nanos)
     }
 }
 
-impl Serialize for StmtRecord {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        self.serialize_entries(&mut map)?;
-        map.end()
+/// A `time.Time`: RFC 3339 with nanoseconds.
+mod go_time {
+    use super::{DateTime, Deserialize, Deserializer, Serializer, Utc};
+
+    pub(super) fn serialize<S: Serializer>(value: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&tidb_go_time_layout::format_rfc3339_nano(value))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DateTime<Utc>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        tidb_go_time_layout::parse_rfc3339(&text)
+            .map(|time| time.with_timezone(&Utc))
+            .map_err(serde::de::Error::custom)
     }
 }
 
-impl StmtRecord {
-    /// Emits Go's JSON field order for `StmtRecord`, including the fields Go
-    /// flattens out of the two embedded summaries.
-    #[allow(clippy::too_many_lines)]
-    fn serialize_entries<M: SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
-        map.serialize_entry("begin", &self.begin)?;
-        map.serialize_entry("end", &self.end)?;
-        map.serialize_entry("schema_name", &self.schema_name)?;
-        map.serialize_entry("digest", &self.digest)?;
-        map.serialize_entry("plan_digest", &self.plan_digest)?;
-        map.serialize_entry("stmt_type", &self.stmt_type)?;
-        map.serialize_entry("normalized_sql", &self.normalized_sql)?;
-        map.serialize_entry("table_names", &self.table_names)?;
-        map.serialize_entry("is_internal", &self.is_internal)?;
-        map.serialize_entry("binding_sql", &self.binding_sql)?;
-        map.serialize_entry("binding_digest", &self.binding_digest)?;
-        map.serialize_entry("sample_sql", &self.sample_sql)?;
-        map.serialize_entry("charset", &self.charset)?;
-        map.serialize_entry("collation", &self.collation)?;
-        map.serialize_entry("prev_sql", &self.prev_sql)?;
-        map.serialize_entry("sample_plan", &self.sample_plan)?;
-        map.serialize_entry("sample_binary_plan", &self.sample_binary_plan)?;
-        map.serialize_entry("plan_hint", &self.plan_hint)?;
-        // Go marshals a nil slice as `null`.
-        if self.index_names.is_empty() {
-            map.serialize_entry("index_names", &Option::<&[String]>::None)?;
-        } else {
-            map.serialize_entry("index_names", &self.index_names)?;
-        }
-        map.serialize_entry("exec_count", &self.exec_count)?;
-        map.serialize_entry("sum_errors", &self.sum_errors)?;
-        map.serialize_entry("sum_warnings", &self.sum_warnings)?;
-        map.serialize_entry("sum_latency", &duration_nanos_i64(self.sum_latency))?;
-        map.serialize_entry("max_latency", &duration_nanos_i64(self.max_latency))?;
-        map.serialize_entry("min_latency", &duration_nanos_i64(self.min_latency))?;
-        map.serialize_entry("sum_parse_latency", &duration_nanos_i64(self.sum_parse_latency))?;
-        map.serialize_entry("max_parse_latency", &duration_nanos_i64(self.max_parse_latency))?;
-        map.serialize_entry("sum_compile_latency", &duration_nanos_i64(self.sum_compile_latency))?;
-        map.serialize_entry("max_compile_latency", &duration_nanos_i64(self.max_compile_latency))?;
-        map.serialize_entry("sum_num_cop_tasks", &self.sum_num_cop_tasks)?;
-        map.serialize_entry("max_cop_process_time", &duration_nanos_i64(self.max_cop_process_time))?;
-        map.serialize_entry("max_cop_process_address", &self.max_cop_process_address)?;
-        map.serialize_entry("max_cop_wait_time", &duration_nanos_i64(self.max_cop_wait_time))?;
-        map.serialize_entry("max_cop_wait_address", &self.max_cop_wait_address)?;
-        map.serialize_entry("sum_process_time", &duration_nanos_i64(self.sum_process_time))?;
-        map.serialize_entry("max_process_time", &duration_nanos_i64(self.max_process_time))?;
-        map.serialize_entry("sum_wait_time", &duration_nanos_i64(self.sum_wait_time))?;
-        map.serialize_entry("max_wait_time", &duration_nanos_i64(self.max_wait_time))?;
-        map.serialize_entry("sum_backoff_time", &duration_nanos_i64(self.sum_backoff_time))?;
-        map.serialize_entry("max_backoff_time", &duration_nanos_i64(self.max_backoff_time))?;
-        map.serialize_entry("sum_total_keys", &self.sum_total_keys)?;
-        map.serialize_entry("max_total_keys", &self.max_total_keys)?;
-        map.serialize_entry("sum_processed_keys", &self.sum_processed_keys)?;
-        map.serialize_entry("max_processed_keys", &self.max_processed_keys)?;
-        map.serialize_entry(
-            "sum_rocksdb_delete_skipped_count",
-            &self.sum_rocksdb_delete_skipped_count,
-        )?;
-        map.serialize_entry(
-            "max_rocksdb_delete_skipped_count",
-            &self.max_rocksdb_delete_skipped_count,
-        )?;
-        map.serialize_entry(
-            "sum_rocksdb_key_skipped_count",
-            &self.sum_rocksdb_key_skipped_count,
-        )?;
-        map.serialize_entry(
-            "max_rocksdb_key_skipped_count",
-            &self.max_rocksdb_key_skipped_count,
-        )?;
-        map.serialize_entry(
-            "sum_rocksdb_block_cache_hit_count",
-            &self.sum_rocksdb_block_cache_hit_count,
-        )?;
-        map.serialize_entry(
-            "max_rocksdb_block_cache_hit_count",
-            &self.max_rocksdb_block_cache_hit_count,
-        )?;
-        map.serialize_entry(
-            "sum_rocksdb_block_read_count",
-            &self.sum_rocksdb_block_read_count,
-        )?;
-        map.serialize_entry(
-            "max_rocksdb_block_read_count",
-            &self.max_rocksdb_block_read_count,
-        )?;
-        map.serialize_entry(
-            "sum_rocksdb_block_read_byte",
-            &self.sum_rocksdb_block_read_byte,
-        )?;
-        map.serialize_entry(
-            "max_rocksdb_block_read_byte",
-            &self.max_rocksdb_block_read_byte,
-        )?;
-        map.serialize_entry("ia_exec_count", &self.ia_exec_count)?;
-        map.serialize_entry(
-            "sum_ia_remote_read_segment_count",
-            &self.sum_ia_remote_read_segment_count,
-        )?;
-        map.serialize_entry(
-            "max_ia_remote_read_segment_count",
-            &self.max_ia_remote_read_segment_count,
-        )?;
-        map.serialize_entry(
-            "sum_ia_remote_read_segment_size",
-            &self.sum_ia_remote_read_segment_size,
-        )?;
-        map.serialize_entry(
-            "max_ia_remote_read_segment_size",
-            &self.max_ia_remote_read_segment_size,
-        )?;
-        map.serialize_entry(
-            "sum_ia_remote_read_segment_wait_time",
-            &duration_nanos_i64(self.sum_ia_remote_read_segment_wait_time),
-        )?;
-        map.serialize_entry(
-            "max_ia_remote_read_segment_wait_time",
-            &duration_nanos_i64(self.max_ia_remote_read_segment_wait_time),
-        )?;
-        map.serialize_entry("commit_count", &self.commit_count)?;
-        map.serialize_entry(
-            "sum_get_commit_ts_time",
-            &duration_nanos_i64(self.sum_get_commit_ts_time),
-        )?;
-        map.serialize_entry(
-            "max_get_commit_ts_time",
-            &duration_nanos_i64(self.max_get_commit_ts_time),
-        )?;
-        map.serialize_entry("sum_prewrite_time", &duration_nanos_i64(self.sum_prewrite_time))?;
-        map.serialize_entry("max_prewrite_time", &duration_nanos_i64(self.max_prewrite_time))?;
-        map.serialize_entry("sum_commit_time", &duration_nanos_i64(self.sum_commit_time))?;
-        map.serialize_entry("max_commit_time", &duration_nanos_i64(self.max_commit_time))?;
-        map.serialize_entry("sum_local_latch_time", &duration_nanos_i64(self.sum_local_latch_time))?;
-        map.serialize_entry("max_local_latch_time", &duration_nanos_i64(self.max_local_latch_time))?;
-        map.serialize_entry("sum_commit_backoff_time", &self.sum_commit_backoff_time)?;
-        map.serialize_entry("max_commit_backoff_time", &self.max_commit_backoff_time)?;
-        map.serialize_entry("sum_resolve_lock_time", &self.sum_resolve_lock_time)?;
-        map.serialize_entry("max_resolve_lock_time", &self.max_resolve_lock_time)?;
-        map.serialize_entry("sum_write_keys", &self.sum_write_keys)?;
-        map.serialize_entry("max_write_keys", &self.max_write_keys)?;
-        map.serialize_entry("sum_write_size", &self.sum_write_size)?;
-        map.serialize_entry("max_write_size", &self.max_write_size)?;
-        map.serialize_entry("sum_prewrite_region_num", &self.sum_prewrite_region_num)?;
-        map.serialize_entry("max_prewrite_region_num", &self.max_prewrite_region_num)?;
-        map.serialize_entry("sum_txn_retry", &self.sum_txn_retry)?;
-        map.serialize_entry("max_txn_retry", &self.max_txn_retry)?;
-        map.serialize_entry("sum_backoff_times", &self.sum_backoff_times)?;
-        // Go marshals maps with sorted keys; a nil map marshals as `null`.
-        let backoff_types: BTreeMap<&str, i64> = self
-            .backoff_types
-            .iter()
-            .map(|(k, v)| (k.as_str(), *v))
-            .collect();
-        map.serialize_entry("backoff_types", &backoff_types)?;
-        // Go's `map[string]struct{}` marshals each value as `{}`.
-        let auth_users: BTreeMap<&str, EmptyStruct> = self
-            .auth_users
-            .iter()
-            .map(|user| (user.as_str(), EmptyStruct))
-            .collect();
-        map.serialize_entry("auth_users", &auth_users)?;
-        map.serialize_entry("sum_mem", &self.sum_mem)?;
-        map.serialize_entry("max_mem", &self.max_mem)?;
-        map.serialize_entry("sum_disk", &self.sum_disk)?;
-        map.serialize_entry("max_disk", &self.max_disk)?;
-        map.serialize_entry("sum_affected_rows", &self.sum_affected_rows)?;
-        map.serialize_entry("sum_kv_total", &duration_nanos_i64(self.sum_kv_total))?;
-        map.serialize_entry("sum_pd_total", &duration_nanos_i64(self.sum_pd_total))?;
-        map.serialize_entry("sum_backoff_total", &duration_nanos_i64(self.sum_backoff_total))?;
-        map.serialize_entry(
-            "sum_write_sql_resp_total",
-            &duration_nanos_i64(self.sum_write_sql_resp_total),
-        )?;
-        map.serialize_entry("sum_tidb_cpu", &self.sum_tidb_cpu)?;
-        map.serialize_entry("sum_tikv_cpu", &self.sum_tikv_cpu)?;
-        map.serialize_entry("sum_result_rows", &self.sum_result_rows)?;
-        map.serialize_entry("max_result_rows", &self.max_result_rows)?;
-        map.serialize_entry("min_result_rows", &self.min_result_rows)?;
-        map.serialize_entry("prepared", &self.prepared)?;
-        map.serialize_entry("first_seen", &tidb_go_time_layout::format_rfc3339_nano(&self.first_seen))?;
-        map.serialize_entry("last_seen", &tidb_go_time_layout::format_rfc3339_nano(&self.last_seen))?;
-        map.serialize_entry("plan_in_cache", &self.plan_in_cache)?;
-        map.serialize_entry("plan_cache_hits", &self.plan_cache_hits)?;
-        map.serialize_entry("plan_in_binding", &self.plan_in_binding)?;
-        map.serialize_entry("exec_retry_count", &self.exec_retry_count)?;
-        map.serialize_entry("exec_retry_time", &duration_nanos_i64(self.exec_retry_time))?;
-        if !self.keyspace_name.is_empty() {
-            map.serialize_entry("keyspace_name", &self.keyspace_name)?;
-        }
-        if self.keyspace_id != 0 {
-            map.serialize_entry("keyspace_id", &self.keyspace_id)?;
-        }
-        map.serialize_entry("resource_group_name", &self.resource_group_name)?;
-        // Go's embedded StmtRUSummary.
-        map.serialize_entry("sum_rru", &self.ru.sum_rru)?;
-        map.serialize_entry("sum_wru", &self.ru.sum_wru)?;
-        map.serialize_entry("sum_ru_wait_duration", &duration_nanos_i64(self.ru.sum_ru_wait_duration))?;
-        map.serialize_entry("max_rru", &self.ru.max_rru)?;
-        map.serialize_entry("max_wru", &self.ru.max_wru)?;
-        map.serialize_entry("max_ru_wait_duration", &duration_nanos_i64(self.ru.max_ru_wait_duration))?;
-        map.serialize_entry(
-            "plan_cache_unqualified_count",
-            &self.plan_cache_unqualified_count,
-        )?;
-        map.serialize_entry(
-            "plan_cache_unqualified_last_reason",
-            &self.plan_cache_unqualified_last_reason,
-        )?;
-        map.serialize_entry("sum_mem_arbitration", &self.sum_mem_arbitration)?;
-        map.serialize_entry("max_mem_arbitration", &self.max_mem_arbitration)?;
-        // Go's embedded StmtNetworkTrafficSummary. Its `sent` counters carry
-        // Go's `send` spelling in the JSON tag.
-        map.serialize_entry(
-            "unpacked_bytes_send_tikv_total",
-            &self.network.unpacked_bytes_sent_tikv_total,
-        )?;
-        map.serialize_entry(
-            "unpacked_bytes_received_tikv_total",
-            &self.network.unpacked_bytes_received_tikv_total,
-        )?;
-        map.serialize_entry(
-            "unpacked_bytes_send_tikv_cross_zone",
-            &self.network.unpacked_bytes_sent_tikv_cross_zone,
-        )?;
-        map.serialize_entry(
-            "unpacked_bytes_received_tikv_cross_zone",
-            &self.network.unpacked_bytes_received_tikv_cross_zone,
-        )?;
-        map.serialize_entry(
-            "unpacked_bytes_send_tiflash_total",
-            &self.network.unpacked_bytes_sent_tiflash_total,
-        )?;
-        map.serialize_entry(
-            "unpacked_bytes_received_tiflash_total",
-            &self.network.unpacked_bytes_received_tiflash_total,
-        )?;
-        map.serialize_entry(
-            "unpacked_bytes_send_tiflash_cross_zone",
-            &self.network.unpacked_bytes_sent_tiflash_cross_zone,
-        )?;
-        map.serialize_entry(
-            "unpacked_bytes_received_tiflash_cross_zone",
-            &self.network.unpacked_bytes_received_tiflash_cross_zone,
-        )?;
-        map.serialize_entry("storage_kv", &self.storage_kv)?;
-        map.serialize_entry("storage_mpp", &self.storage_mpp)
+/// A `map[string]struct{}`: `{"user":{}}`, its keys sorted.
+mod user_set {
+    use super::{BTreeMap, BTreeSet, Deserialize, Deserializer, HashSet, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(users: &HashSet<String>, serializer: S) -> Result<S::Ok, S::Error> {
+        let users: BTreeSet<&String> = users.iter().collect();
+        serializer.collect_map(users.into_iter().map(|user| (user, BTreeMap::<(), ()>::new())))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<HashSet<String>, D::Error> {
+        let users = BTreeMap::<String, serde::de::IgnoredAny>::deserialize(deserializer)?;
+        Ok(users.into_keys().collect())
     }
 }
 
-/// Go's `struct{}` value in `map[string]struct{}`, which marshals as `{}`.
-struct EmptyStruct;
-
-impl Serialize for EmptyStruct {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_map(Some(0))?.end()
-    }
+/// `omitempty` of a number.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /* Go `record.go`'s production test fixture. */

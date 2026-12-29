@@ -15,7 +15,9 @@
 //! What Go's `encoding/json` does with `null` and with `[]byte`, as serde
 //! field attributes. Bytes held as a `Vec` are Go's nil slice when empty.
 
-use serde::{Deserialize, Deserializer};
+use std::collections::{BTreeMap, HashMap};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::go_base64;
 
@@ -39,6 +41,27 @@ pub fn value_kind(value: &serde_json::Value) -> &'static str {
 /// The value is neither `null` nor a `T`.
 pub fn null_as_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(deserializer: D) -> Result<T, D::Error> {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// `serialize_with` for a slice whose empty value is Go's nil one: `null`.
+///
+/// # Errors
+/// The serializer's.
+pub fn nil_if_empty<S: Serializer, T: Serialize>(slice: &[T], serializer: S) -> Result<S::Ok, S::Error> {
+    if slice.is_empty() {
+        serializer.serialize_none()
+    } else {
+        serializer.collect_seq(slice)
+    }
+}
+
+/// `serialize_with` for a map: its keys are sorted.
+///
+/// # Errors
+/// The serializer's.
+#[allow(clippy::implicit_hasher)]
+pub fn sorted_map<S: Serializer, K: Serialize + Ord, V: Serialize>(map: &HashMap<K, V>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(map.iter().collect::<BTreeMap<_, _>>())
 }
 
 /// A `[]byte` as JSON writes it: base64 text, a nil slice `null`.
