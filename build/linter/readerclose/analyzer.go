@@ -107,7 +107,14 @@ func analyzeFunc(pass *analysis.Pass, fn *ssa.Function, allowedFiles map[string]
 			case *ssa.Call:
 				readers := extractOpenedReaders(ins)
 				for _, readerVal := range readers {
-					if readerVal == nil || !isHandled(readerVal, 0, true, nil) {
+					if readerVal == nil {
+						reportOpenedReader(pass, ins.Pos(), allowedFiles)
+						break
+					}
+					if borrowedFromHandledInput(ins, readerVal) {
+						continue
+					}
+					if !isHandled(readerVal, 0, true, nil) {
 						reportOpenedReader(pass, ins.Pos(), allowedFiles)
 						break
 					}
@@ -182,26 +189,150 @@ func isObjectIOReader(t types.Type) bool {
 	return obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == objectIOPkgPath && obj.Name() == readerTypeName
 }
 
+// borrowedFromHandledInput reports whether readerVal is returned unchanged from
+// a same-package helper's input parameter whose caller argument is already handled.
+func borrowedFromHandledInput(call *ssa.Call, readerVal ssa.Value) bool {
+	callee := call.Call.StaticCallee()
+	if callee == nil || len(callee.Blocks) == 0 {
+		return false
+	}
+	resIdx := 0
+	if ext, ok := readerVal.(*ssa.Extract); ok {
+		resIdx = ext.Index
+	}
+	paramIdx, ok := returnedUnchangedParam(callee, resIdx)
+	if !ok || paramIdx < 0 || paramIdx >= len(call.Call.Args) {
+		return false
+	}
+	return isHandled(call.Call.Args[paramIdx], 0, true, nil)
+}
+
+func returnedUnchangedParam(fn *ssa.Function, resIdx int) (int, bool) {
+	var matched *ssa.Parameter
+	seenReturn := false
+	for _, block := range fn.Blocks {
+		for _, instr := range block.Instrs {
+			ret, ok := instr.(*ssa.Return)
+			if !ok {
+				continue
+			}
+			seenReturn = true
+			if resIdx >= len(ret.Results) {
+				return -1, false
+			}
+			p, isNil, ok := resolveUnchangedParam(ret.Results[resIdx], map[ssa.Value]bool{})
+			if !ok {
+				return -1, false
+			}
+			if isNil {
+				continue
+			}
+			if matched == nil {
+				matched = p
+			} else if matched != p {
+				return -1, false
+			}
+		}
+	}
+	if !seenReturn || matched == nil {
+		return -1, false
+	}
+	idx := paramIndex(matched)
+	return idx, idx >= 0
+}
+
+func resolveUnchangedParam(v ssa.Value, seen map[ssa.Value]bool) (*ssa.Parameter, bool, bool) {
+	if v == nil || seen[v] {
+		return nil, false, false
+	}
+	seen[v] = true
+	switch x := v.(type) {
+	case *ssa.Parameter:
+		return x, false, true
+	case *ssa.Const:
+		return nil, x.IsNil(), x.IsNil()
+	case *ssa.ChangeInterface:
+		return resolveUnchangedParam(x.X, seen)
+	case *ssa.ChangeType:
+		return resolveUnchangedParam(x.X, seen)
+	case *ssa.Phi:
+		var matched *ssa.Parameter
+		for _, edge := range x.Edges {
+			p, isNil, ok := resolveUnchangedParam(edge, seen)
+			if !ok {
+				return nil, false, false
+			}
+			if isNil {
+				continue
+			}
+			if matched == nil {
+				matched = p
+			} else if matched != p {
+				return nil, false, false
+			}
+		}
+		if matched == nil {
+			return nil, true, true
+		}
+		return matched, false, true
+	default:
+		return nil, false, false
+	}
+}
+
 const maxDepth = 4
 
 // isHandled returns true if v (or a wrapper holding v) is closed, stored into
 // escaping state, passed to a same-package function that closes/stores it, or
 // (when allowReturn is true) returned to the caller.
 // When inspecting a callee (depth > 0), onParamStore resolves stores into
-// callee parameters against the caller's argument bindings.
-func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(paramIdx int) bool) bool {
+// callee parameters (and optional struct field index, or -1 for whole/non-field)
+// against the caller's argument bindings.
+func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(paramIdx, fieldIdx int) bool) bool {
 	if start == nil || depth > maxDepth {
 		return false
 	}
 
 	visited := map[ssa.Value]bool{start: true}
+	unrestricted := map[ssa.Value]bool{start: true}
+	restrictedFields := map[ssa.Value]map[int]bool{}
 	queue := []ssa.Value{start}
 
 	enqueue := func(v ssa.Value) {
-		if v != nil && !visited[v] {
+		if v == nil {
+			return
+		}
+		if !unrestricted[v] {
+			unrestricted[v] = true
 			visited[v] = true
 			queue = append(queue, v)
 		}
+	}
+	enqueueField := func(v ssa.Value, fieldIdx int) {
+		if v == nil {
+			return
+		}
+		if fieldIdx < 0 {
+			enqueue(v)
+			return
+		}
+		if unrestricted[v] {
+			return
+		}
+		if restrictedFields[v] == nil {
+			restrictedFields[v] = map[int]bool{}
+		}
+		if !restrictedFields[v][fieldIdx] {
+			restrictedFields[v][fieldIdx] = true
+			visited[v] = true
+			queue = append(queue, v)
+		}
+	}
+	fieldAllowed := func(v ssa.Value, fieldIdx int) bool {
+		if unrestricted[v] {
+			return true
+		}
+		return restrictedFields[v][fieldIdx]
 	}
 
 	for len(queue) > 0 {
@@ -242,8 +373,8 @@ func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(p
 					return true
 				}
 				// If stored into a local variable or local struct/slice allocation,
-				// continue tracking the base local container(s).
-				enqueueLocalStoreTargets(ins.Addr, enqueue)
+				// continue tracking the base local container(s) with field precision.
+				enqueueLocalStoreTargets(ins.Addr, enqueue, enqueueField)
 
 			case *ssa.ChangeInterface:
 				enqueue(ins)
@@ -269,9 +400,13 @@ func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(p
 				// Loading back from a local pointer variable (e.g., *alloc).
 				enqueue(ins)
 			case *ssa.Field:
-				enqueue(ins)
+				if fieldAllowed(cur, ins.Field) {
+					enqueue(ins)
+				}
 			case *ssa.FieldAddr:
-				enqueue(ins)
+				if fieldAllowed(cur, ins.Field) {
+					enqueue(ins)
+				}
 			case *ssa.IndexAddr:
 				enqueue(ins)
 			case *ssa.Slice:
@@ -294,17 +429,17 @@ func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(p
 				enqueue(ins)
 
 			case *ssa.Defer:
-				if handleCallCommon(&ins.Call, cur, depth, visited, enqueue, onParamStore) {
+				if handleCallCommon(&ins.Call, cur, depth, visited, enqueue, enqueueField, onParamStore) {
 					return true
 				}
 
 			case *ssa.Go:
-				if handleCallCommon(&ins.Call, cur, depth, visited, enqueue, onParamStore) {
+				if handleCallCommon(&ins.Call, cur, depth, visited, enqueue, enqueueField, onParamStore) {
 					return true
 				}
 
 			case *ssa.Call:
-				if handleCallCommon(&ins.Call, cur, depth, visited, enqueue, onParamStore) {
+				if handleCallCommon(&ins.Call, cur, depth, visited, enqueue, enqueueField, onParamStore) {
 					return true
 				}
 				// If cur is passed as an argument to a constructor/wrapper call (e.g.,
@@ -331,7 +466,7 @@ func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(p
 
 // closureMayBeCalled checks whether closure c is invoked directly, deferred,
 // launched in a goroutine, or passed as an argument to a call (e.g., eg.Go / terror.Call),
-// following stores into local variables, slices, or struct fields.
+// following stores into local variables, slices, or matching struct fields/indices.
 func closureMayBeCalled(c ssa.Value) bool {
 	visited := map[ssa.Value]bool{c: true}
 	queue := []ssa.Value{c}
@@ -353,9 +488,10 @@ func closureMayBeCalled(c ssa.Value) bool {
 			case *ssa.Call, *ssa.Defer, *ssa.Go:
 				return true
 			case *ssa.Store:
-				if ins.Val == cur {
-					enqueueLocalStoreTargets(ins.Addr, enqueue)
+				if ins.Val != cur {
+					continue
 				}
+				enqueueMatchingClosureSlot(ins.Addr, enqueue)
 			case *ssa.UnOp:
 				enqueue(ins)
 			case *ssa.Phi:
@@ -364,18 +500,86 @@ func closureMayBeCalled(c ssa.Value) bool {
 				enqueue(ins)
 			case *ssa.MakeInterface:
 				enqueue(ins)
-			case *ssa.FieldAddr:
-				enqueue(ins)
-			case *ssa.IndexAddr:
-				enqueue(ins)
-			case *ssa.Field:
-				enqueue(ins)
-			case *ssa.Slice:
-				enqueue(ins)
 			}
 		}
 	}
 	return false
+}
+
+// enqueueMatchingClosureSlot follows only the matching struct field or slice/array
+// element slot when a closure is stored into a local container, so invoking a
+// different field (e.g., cb.noop()) or distinct constant index does not credit it.
+func enqueueMatchingClosureSlot(addr ssa.Value, enqueue func(ssa.Value)) {
+	switch a := addr.(type) {
+	case *ssa.Alloc:
+		enqueue(a)
+	case *ssa.FieldAddr:
+		enqueueStructFieldReads(a.X, a.Field, enqueue, map[ssa.Value]bool{})
+	case *ssa.IndexAddr:
+		enqueueSliceIndexReads(a.X, a.Index, enqueue)
+	}
+}
+
+func enqueueStructFieldReads(base ssa.Value, field int, enqueue func(ssa.Value), seen map[ssa.Value]bool) {
+	if base == nil || seen[base] {
+		return
+	}
+	seen[base] = true
+	refs := base.Referrers()
+	if refs == nil {
+		return
+	}
+	for _, r := range *refs {
+		switch x := r.(type) {
+		case *ssa.FieldAddr:
+			if x.X == base && x.Field == field {
+				enqueue(x)
+			}
+		case *ssa.Field:
+			if x.X == base && x.Field == field {
+				enqueue(x)
+			}
+		case *ssa.UnOp:
+			if x.Op == token.MUL && x.X == base {
+				enqueueStructFieldReads(x, field, enqueue, seen)
+			}
+		case *ssa.Store:
+			if x.Val == base {
+				enqueueStructFieldReads(x.Addr, field, enqueue, seen)
+			}
+		}
+	}
+}
+
+func enqueueSliceIndexReads(base ssa.Value, idx ssa.Value, enqueue func(ssa.Value)) {
+	if base == nil {
+		return
+	}
+	_, idxIsConst := idx.(*ssa.Const)
+	containers := []ssa.Value{base}
+	if refs := base.Referrers(); refs != nil {
+		for _, r := range *refs {
+			if sl, ok := r.(*ssa.Slice); ok && sl.X == base {
+				containers = append(containers, sl)
+			}
+		}
+	}
+	for _, c := range containers {
+		refs := c.Referrers()
+		if refs == nil {
+			continue
+		}
+		for _, r := range *refs {
+			ia, ok := r.(*ssa.IndexAddr)
+			if !ok || ia.X != c {
+				continue
+			}
+			_, otherIsConst := ia.Index.(*ssa.Const)
+			if !idxIsConst || !otherIsConst || mapKeysMatch(idx, ia.Index) {
+				enqueue(ia)
+			}
+		}
+	}
 }
 
 // enqueueMapLookups enqueues lookup results on store.Map matching store.Key (provided
@@ -388,8 +592,22 @@ func enqueueMapLookups(store *ssa.MapUpdate, enqueue func(ssa.Value)) {
 	if unop, ok := m.(*ssa.UnOp); ok && unop.Op == token.MUL {
 		if alloc, ok := unop.X.(*ssa.Alloc); ok {
 			if arefs := alloc.Referrers(); arefs != nil {
+				// Treat sibling loads of alloc as aliases for the same map object only
+				// when alloc is never reassigned, or when both loads observe the exact
+				// same preceding store to alloc in the same basic block.
+				stores := 0
 				for _, r := range *arefs {
-					if load, ok := r.(*ssa.UnOp); ok && load.Op == token.MUL && load != m {
+					if st, ok := r.(*ssa.Store); ok && st.Addr == alloc {
+						stores++
+					}
+				}
+				baseStore := precedingAllocStore(alloc, unop)
+				for _, r := range *arefs {
+					load, ok := r.(*ssa.UnOp)
+					if !ok || load.Op != token.MUL || load == m {
+						continue
+					}
+					if stores <= 1 || (baseStore != nil && load.Block() == unop.Block() && precedingAllocStore(alloc, load) == baseStore) {
 						maps = append(maps, load)
 					}
 				}
@@ -443,6 +661,22 @@ func enqueueMapLookups(store *ssa.MapUpdate, enqueue func(ssa.Value)) {
 	}
 }
 
+func precedingAllocStore(alloc *ssa.Alloc, load *ssa.UnOp) *ssa.Store {
+	if alloc == nil || load == nil || load.Block() == nil {
+		return nil
+	}
+	var last *ssa.Store
+	for _, instr := range load.Block().Instrs {
+		if instr == load {
+			return last
+		}
+		if st, ok := instr.(*ssa.Store); ok && st.Addr == alloc {
+			last = st
+		}
+	}
+	return nil
+}
+
 func mapKeyOverwrittenBefore(store *ssa.MapUpdate, use ssa.Instruction, mapAliases []ssa.Value) bool {
 	if store == nil || use == nil || store.Block() == nil || use.Block() == nil {
 		return false
@@ -478,14 +712,52 @@ func mapKeyOverwrittenBefore(store *ssa.MapUpdate, use ssa.Instruction, mapAlias
 		}
 	}
 
-	// If use is in a different block, also reject if that block overwrites the same key before use.
+	// If use is in a different block, also reject if any intermediate block on a path
+	// from store.Block() to use.Block(), or use.Block() itself before use, overwrites the key.
 	if use.Block() != store.Block() {
 		for _, instr := range use.Block().Instrs {
 			if instr == use {
-				return false
+				break
 			}
 			if isOverwrite(instr) {
 				return true
+			}
+		}
+		// Compute blocks that can reach use.Block() without passing back through store.Block().
+		canReachUse := map[*ssa.BasicBlock]bool{use.Block(): true}
+		backQueue := []*ssa.BasicBlock{use.Block()}
+		for len(backQueue) > 0 {
+			b := backQueue[0]
+			backQueue = backQueue[1:]
+			for _, pred := range b.Preds {
+				if pred != store.Block() && !canReachUse[pred] {
+					canReachUse[pred] = true
+					backQueue = append(backQueue, pred)
+				}
+			}
+		}
+		// Traverse forward from store.Block().Succs across blocks that can reach use.Block().
+		seenMid := map[*ssa.BasicBlock]bool{store.Block(): true, use.Block(): true}
+		fwdQueue := make([]*ssa.BasicBlock, 0, len(store.Block().Succs))
+		for _, succ := range store.Block().Succs {
+			if !seenMid[succ] && canReachUse[succ] {
+				seenMid[succ] = true
+				fwdQueue = append(fwdQueue, succ)
+			}
+		}
+		for len(fwdQueue) > 0 {
+			b := fwdQueue[0]
+			fwdQueue = fwdQueue[1:]
+			for _, instr := range b.Instrs {
+				if isOverwrite(instr) {
+					return true
+				}
+			}
+			for _, succ := range b.Succs {
+				if !seenMid[succ] && canReachUse[succ] {
+					seenMid[succ] = true
+					fwdQueue = append(fwdQueue, succ)
+				}
 			}
 		}
 	}
@@ -526,18 +798,44 @@ func computeCalleeFlowResults(callee *ssa.Function, common *ssa.CallCommon, cur 
 	return allowed
 }
 
-func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(paramIdx int)) map[int]bool {
+func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(paramIdx, fieldIdx int)) map[int]bool {
 	flows := make(map[int]bool)
 	if param == nil || depth > maxDepth {
 		return flows
 	}
-	visited := map[ssa.Value]bool{param: true}
+	unrestricted := map[ssa.Value]bool{param: true}
+	restrictedFields := map[ssa.Value]map[int]bool{}
 	queue := []ssa.Value{param}
 	enqueue := func(v ssa.Value) {
-		if v != nil && !visited[v] {
-			visited[v] = true
+		if v != nil && !unrestricted[v] {
+			unrestricted[v] = true
 			queue = append(queue, v)
 		}
+	}
+	enqueueField := func(v ssa.Value, fieldIdx int) {
+		if v == nil {
+			return
+		}
+		if fieldIdx < 0 {
+			enqueue(v)
+			return
+		}
+		if unrestricted[v] {
+			return
+		}
+		if restrictedFields[v] == nil {
+			restrictedFields[v] = map[int]bool{}
+		}
+		if !restrictedFields[v][fieldIdx] {
+			restrictedFields[v][fieldIdx] = true
+			queue = append(queue, v)
+		}
+	}
+	fieldAllowed := func(v ssa.Value, fieldIdx int) bool {
+		if unrestricted[v] {
+			return true
+		}
+		return restrictedFields[v][fieldIdx]
 	}
 	for len(queue) > 0 {
 		cur := queue[0]
@@ -557,17 +855,17 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 			case *ssa.Store:
 				if ins.Val == cur {
 					if onParamStore != nil {
-						if p := baseParam(ins.Addr); p != nil {
-							onParamStore(paramIndex(p))
+						if p, fidx := paramStoreTarget(ins.Addr); p != nil {
+							onParamStore(paramIndex(p), fidx)
 						}
 					}
-					enqueueLocalStoreTargets(ins.Addr, enqueue)
+					enqueueLocalStoreTargets(ins.Addr, enqueue, enqueueField)
 				}
 			case *ssa.MapUpdate:
 				if ins.Value == cur {
 					if onParamStore != nil {
-						if p := baseParam(ins.Map); p != nil {
-							onParamStore(paramIndex(p))
+						if p, fidx := paramStoreTarget(ins.Map); p != nil {
+							onParamStore(paramIndex(p), fidx)
 						}
 					}
 					enqueueMapLookups(ins, enqueue)
@@ -596,9 +894,13 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 			case *ssa.UnOp:
 				enqueue(ins)
 			case *ssa.Field:
-				enqueue(ins)
+				if fieldAllowed(cur, ins.Field) {
+					enqueue(ins)
+				}
 			case *ssa.FieldAddr:
-				enqueue(ins)
+				if fieldAllowed(cur, ins.Field) {
+					enqueue(ins)
+				}
 			case *ssa.IndexAddr:
 				enqueue(ins)
 			case *ssa.Slice:
@@ -614,15 +916,19 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 						subAllowed = make(map[int]bool)
 						for i, arg := range ins.Call.Args {
 							if arg == cur && i < len(callee.Params) {
-								subFlows := paramFlowsToReturns(callee.Params[i], depth+1, func(destParamIdx int) {
+								subFlows := paramFlowsToReturns(callee.Params[i], depth+1, func(destParamIdx, fieldIdx int) {
 									if destParamIdx >= 0 && destParamIdx < len(ins.Call.Args) {
 										dest := ins.Call.Args[destParamIdx]
 										if onParamStore != nil {
-											if p := baseParam(dest); p != nil {
-												onParamStore(paramIndex(p))
+											if p, outerField := paramStoreTarget(dest); p != nil {
+												if outerField >= 0 {
+													onParamStore(paramIndex(p), outerField)
+												} else {
+													onParamStore(paramIndex(p), fieldIdx)
+												}
 											}
 										}
-										enqueueLocalStoreTargets(dest, enqueue)
+										enqueueHelperStoreDest(dest, fieldIdx, enqueue, enqueueField)
 									}
 								})
 								for idx := range subFlows {
@@ -639,27 +945,34 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 	return flows
 }
 
-func baseParam(v ssa.Value) *ssa.Parameter {
+// paramStoreTarget resolves addr to its base *ssa.Parameter and, when the store
+// targets a direct struct field of that parameter, returns that field index (or -1).
+func paramStoreTarget(v ssa.Value) (*ssa.Parameter, int) {
 	cur := v
+	fieldIdx := -1
 	for cur != nil {
 		switch x := cur.(type) {
 		case *ssa.Parameter:
-			return x
+			return x, fieldIdx
 		case *ssa.FieldAddr:
+			fieldIdx = x.Field
+			cur = x.X
+		case *ssa.Field:
+			fieldIdx = x.Field
 			cur = x.X
 		case *ssa.IndexAddr:
+			fieldIdx = -1
 			cur = x.X
 		case *ssa.Slice:
+			fieldIdx = -1
 			cur = x.X
 		case *ssa.UnOp:
 			cur = x.X
-		case *ssa.Field:
-			cur = x.X
 		default:
-			return nil
+			return nil, -1
 		}
 	}
-	return nil
+	return nil, -1
 }
 
 func isMethodRecv(common *ssa.CallCommon, cur ssa.Value) bool {
@@ -773,7 +1086,8 @@ func handleCallCommon(
 	depth int,
 	visited map[ssa.Value]bool,
 	enqueue func(ssa.Value),
-	onParamStore func(paramIdx int) bool,
+	enqueueField func(ssa.Value, int),
+	onParamStore func(paramIdx, fieldIdx int) bool,
 ) bool {
 	if common.IsInvoke() {
 		if common.Value == cur && common.Method != nil && common.Method.Name() == "Close" {
@@ -803,15 +1117,15 @@ func handleCallCommon(
 	// Prefer inspecting the callee's SSA body when available instead of guessing by name.
 	if len(callee.Blocks) > 0 {
 		if depth < maxDepth {
-			callerParamStore := func(paramIdx int) bool {
+			callerParamStore := func(paramIdx, fieldIdx int) bool {
 				if paramIdx < 0 || paramIdx >= len(common.Args) {
 					return false
 				}
 				dest := common.Args[paramIdx]
-				if addrEscapes(dest, visited, onParamStore) {
+				if addrEscapesWithField(dest, fieldIdx, visited, onParamStore) {
 					return true
 				}
-				enqueueLocalStoreTargets(dest, enqueue)
+				enqueueHelperStoreDest(dest, fieldIdx, enqueue, enqueueField)
 				return false
 			}
 			for i, arg := range common.Args {
@@ -857,24 +1171,32 @@ func paramIndex(p *ssa.Parameter) int {
 // addrEscapes checks whether storing into addr transfers ownership out of the
 // current function (e.g., into a parameter's struct field, a global, or a slice/map
 // owned by a parameter/global).
-func addrEscapes(addr ssa.Value, visited map[ssa.Value]bool, onParamStore func(paramIdx int) bool) bool {
+func addrEscapes(addr ssa.Value, visited map[ssa.Value]bool, onParamStore func(paramIdx, fieldIdx int) bool) bool {
+	return addrEscapesWithField(addr, -1, visited, onParamStore)
+}
+
+func addrEscapesWithField(addr ssa.Value, innerField int, visited map[ssa.Value]bool, onParamStore func(paramIdx, fieldIdx int) bool) bool {
 	cur := addr
+	fieldIdx := innerField
 	for cur != nil {
 		switch x := cur.(type) {
 		case *ssa.Global:
 			return true
 		case *ssa.Parameter:
 			if onParamStore != nil {
-				return onParamStore(paramIndex(x))
+				return onParamStore(paramIndex(x), fieldIdx)
 			}
 			return true
 		case *ssa.FreeVar:
 			return true
 		case *ssa.FieldAddr:
+			fieldIdx = x.Field
 			cur = x.X
 		case *ssa.IndexAddr:
+			fieldIdx = -1
 			cur = x.X
 		case *ssa.Slice:
+			fieldIdx = -1
 			cur = x.X
 		case *ssa.Alloc, *ssa.MakeSlice:
 			// Local stack/heap or slice alloc does not escape by itself unless the
@@ -890,13 +1212,13 @@ func addrEscapes(addr ssa.Value, visited map[ssa.Value]bool, onParamStore func(p
 	return false
 }
 
-func escapesContainer(c ssa.Value, visited map[ssa.Value]bool, onParamStore func(paramIdx int) bool) bool {
+func escapesContainer(c ssa.Value, visited map[ssa.Value]bool, onParamStore func(paramIdx, fieldIdx int) bool) bool {
 	switch x := c.(type) {
 	case *ssa.Global, *ssa.FreeVar:
 		return true
 	case *ssa.Parameter:
 		if onParamStore != nil {
-			return onParamStore(paramIndex(x))
+			return onParamStore(paramIndex(x), -1)
 		}
 		return true
 	case *ssa.MakeMap:
@@ -910,19 +1232,34 @@ func escapesContainer(c ssa.Value, visited map[ssa.Value]bool, onParamStore func
 	}
 }
 
-func enqueueLocalStoreTargets(addr ssa.Value, enqueue func(ssa.Value)) {
+func enqueueLocalStoreTargets(addr ssa.Value, enqueue func(ssa.Value), enqueueField func(ssa.Value, int)) {
+	enqueueHelperStoreDest(addr, -1, enqueue, enqueueField)
+}
+
+func enqueueHelperStoreDest(addr ssa.Value, innerField int, enqueue func(ssa.Value), enqueueField func(ssa.Value, int)) {
 	cur := addr
+	fieldIdx := innerField
 	for cur != nil {
 		switch x := cur.(type) {
-		case *ssa.Alloc, *ssa.MakeSlice:
+		case *ssa.Alloc:
+			if fieldIdx >= 0 {
+				enqueueField(x, fieldIdx)
+			} else {
+				enqueue(x)
+			}
+			return
+		case *ssa.MakeSlice:
 			enqueue(x)
 			return
 		case *ssa.Slice:
 			enqueue(x)
+			fieldIdx = -1
 			cur = x.X
 		case *ssa.FieldAddr:
+			fieldIdx = x.Field
 			cur = x.X
 		case *ssa.IndexAddr:
+			fieldIdx = -1
 			cur = x.X
 		case *ssa.UnOp:
 			cur = x.X

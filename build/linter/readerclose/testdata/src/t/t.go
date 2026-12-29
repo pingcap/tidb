@@ -45,7 +45,8 @@ func newParquetReader(r io.ReadSeeker) (*parquetReader, error) {
 }
 
 type holder struct {
-	r objectio.Reader
+	r     objectio.Reader
+	other *fileMeta
 }
 
 func badDirectLeak(ctx context.Context, s Storage) error {
@@ -435,4 +436,96 @@ func goodWrapViaStash(ctx context.Context, s Storage) (*holder, error) {
 		return nil, err
 	}
 	return wrapViaStash(r), nil
+}
+
+func identityReader(r objectio.Reader) objectio.Reader {
+	return r
+}
+
+func goodIdentityAlias(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "identity.csv")
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	borrowed := identityReader(r)
+	_, err = io.ReadAll(borrowed)
+	return err
+}
+
+func badCallbackWrongField(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_wrong_field.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	cb := struct{ cleanup, noop func() }{
+		cleanup: func() { _ = r.Close() },
+		noop:    func() {},
+	}
+	defer cb.noop()
+	return nil
+}
+
+func consumeMap(_ map[string]objectio.Reader) {}
+
+func goodReassignedCapturedMap(ctx context.Context, s Storage, other objectio.Reader) error {
+	r, err := s.Open(ctx, "map_reassigned.csv")
+	if err != nil {
+		return err
+	}
+	m := make(map[string]objectio.Reader)
+	defer func() { consumeMap(m) }()
+	m["x"] = r
+	saved := m
+	m = make(map[string]objectio.Reader)
+	m["x"] = other
+	defer saved["x"].Close()
+	return nil
+}
+
+func badMapBranchOverwrite(ctx context.Context, s Storage, other objectio.Reader, cond bool) error {
+	r, err := s.Open(ctx, "map_branch_ow.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	m := map[string]objectio.Reader{"x": r}
+	if cond {
+		m["x"] = other
+	}
+	defer m["x"].Close()
+	return nil
+}
+
+func wrapOther(r objectio.Reader) *fileMeta {
+	h := &holder{}
+	stash(h, r)
+	return h.other
+}
+
+func badWrapOtherField(ctx context.Context, s Storage) (*fileMeta, error) {
+	r, err := s.Open(ctx, "wrap_other.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return nil, err
+	}
+	return wrapOther(r), nil
+}
+
+func badDirectStashOtherField(ctx context.Context, s Storage) (*fileMeta, error) {
+	r, err := s.Open(ctx, "stash_other.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return nil, err
+	}
+	h := &holder{}
+	stash(h, r)
+	return h.other, nil
+}
+
+func goodWrapSameField(ctx context.Context, s Storage) (objectio.Reader, error) {
+	r, err := s.Open(ctx, "wrap_same_field.csv")
+	if err != nil {
+		return nil, err
+	}
+	h := &holder{}
+	stash(h, r)
+	return h.r, nil
 }
