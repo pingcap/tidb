@@ -3549,6 +3549,154 @@ func TestAnalyzeMVIndex(t *testing.T) {
 	))
 }
 
+func TestAnalyzePartialIndex(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(id int primary key, a int, b int, index ia(a) where b is not null, index iall(a))")
+	// The partial index has 1000 of the 2000 rows: 10 values of a, 100 rows each.
+	// The rows it does not have hold 1000 other values of a.
+	rows := make([]string, 0, 2000)
+	for i := range 2000 {
+		if i%2 == 0 {
+			rows = append(rows, fmt.Sprintf("(%d, %d, 1)", i, i%20))
+		} else {
+			rows = append(rows, fmt.Sprintf("(%d, %d, null)", i, 10000+i))
+		}
+	}
+	tk.MustExec("insert into t values " + strings.Join(rows, ","))
+	tk.MustExec("analyze table t with 5 topn, 20 buckets")
+
+	// The statistics of the partial index describe its own rows only.
+	tk.MustQuery("select distinct_count, null_count from mysql.stats_histograms h, information_schema.tidb_indexes i " +
+		"where h.is_index = 1 and h.hist_id = i.index_id and i.table_name = 't' and i.key_name = 'ia'").Check(testkit.Rows("10 0"))
+	tk.MustQuery("select distinct_count, null_count from mysql.stats_histograms h, information_schema.tidb_indexes i " +
+		"where h.is_index = 1 and h.hist_id = i.index_id and i.table_name = 't' and i.key_name = 'iall'").Check(testkit.Rows("1010 0"))
+	indexStatsRows := func(table, name string) string {
+		topN := tk.MustQuery("show stats_topn where table_name = '" + table + "' and column_name = '" + name + "'").Rows()
+		buckets := tk.MustQuery("show stats_buckets where table_name = '" + table + "' and column_name = '" + name + "'").Rows()
+		total := 0
+		for _, row := range topN {
+			cnt, err := strconv.Atoi(row[6].(string))
+			require.NoError(t, err)
+			total += cnt
+		}
+		if len(buckets) > 0 {
+			cnt, err := strconv.Atoi(buckets[len(buckets)-1][6].(string))
+			require.NoError(t, err)
+			total += cnt
+		}
+		return strconv.Itoa(total)
+	}
+	require.Equal(t, "1000", indexStatsRows("t", "ia"))
+	require.Equal(t, "2000", indexStatsRows("t", "iall"))
+
+	rangeScanRows := func(sql string) string {
+		for _, row := range tk.MustQuery("explain format = 'brief' " + sql).Rows() {
+			if strings.Contains(row[0].(string), "IndexRangeScan") {
+				return row[1].(string)
+			}
+		}
+		return "no IndexRangeScan"
+	}
+	require.Equal(t, "100.00", rangeScanRows("select a from t use index (ia) where a = 4 and b is not null"))
+	require.Equal(t, "1000.00", rangeScanRows("select a from t use index (ia) where a >= 0 and a < 20 and b is not null"))
+	// No row of the partial index has such a value of a: the estimate is the one for a range outside the histogram.
+	require.Equal(t, "1.00", rangeScanRows("select a from t use index (ia) where a > 10000 and a < 13000 and b is not null"))
+
+	// A partial index with NULL keys: 500 NULL and 500 rows of a = 7 among its 1000 rows.
+	// The NULL count comes from the index, so only the other rows are derived from the samples.
+	tk.MustExec("create table tn(id int primary key, a int, b int, index ian(a) where b is not null)")
+	rows = rows[:0]
+	for i := range 2000 {
+		switch {
+		case i%4 == 0:
+			rows = append(rows, fmt.Sprintf("(%d, null, 1)", i))
+		case i%2 == 0:
+			rows = append(rows, fmt.Sprintf("(%d, 7, 1)", i))
+		default:
+			rows = append(rows, fmt.Sprintf("(%d, %d, null)", i, 10000+i))
+		}
+	}
+	tk.MustExec("insert into tn values " + strings.Join(rows, ","))
+	tk.MustExec("analyze table tn with 5 topn, 20 buckets")
+	tk.MustQuery("select distinct_count, null_count from mysql.stats_histograms h, information_schema.tables tb " +
+		"where h.is_index = 1 and h.table_id = tb.tidb_table_id and tb.table_name = 'tn'").Check(testkit.Rows("1 500"))
+	require.Equal(t, "500", indexStatsRows("tn", "ian"))
+
+	// The columns of the condition are analyzed whatever their type and the column list, so
+	// that the condition can be evaluated on the samples. j has a type that is skipped by
+	// default and b is not in the column list.
+	indexNDV := func(table string) string {
+		return tk.MustQuery("select distinct_count, null_count from mysql.stats_histograms h, information_schema.tables tb " +
+			"where h.is_index = 1 and h.table_id = tb.tidb_table_id and tb.table_name = '" + table + "'").Rows()[0][0].(string)
+	}
+	tk.MustExec("create table tj(id int primary key, a int, j json, index iaj(a) where j is not null)")
+	tk.MustExec("insert into tj select id, a, if(b is null, null, json_object('v', b)) from t")
+	tk.MustExec("analyze table tj with 5 topn, 20 buckets")
+	require.Equal(t, "1000", indexStatsRows("tj", "iaj"))
+	require.Equal(t, "10", indexNDV("tj"))
+	tk.MustExec("create table tc(id int primary key, a int, b int, index iac(a) where b is not null)")
+	tk.MustExec("insert into tc select * from t")
+	tk.MustExec("analyze table tc columns a with 5 topn, 20 buckets")
+	require.Equal(t, "1000", indexStatsRows("tc", "iac"))
+	require.Equal(t, "10", indexNDV("tc"))
+	// When the condition can't be evaluated on the samples, the histogram of the index is built
+	// from every row, and so are its distinct value count and its NULL count.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockPartialIndexConditionNotEvaluated", "return")
+	tk.MustExec("analyze table tc with 5 topn, 20 buckets")
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/executor/mockPartialIndexConditionNotEvaluated")
+	require.Equal(t, "2000", indexStatsRows("tc", "iac"))
+	require.Equal(t, "1010", indexNDV("tc"))
+
+	// A column that is not analyzed sits before the column of the condition, so the position of
+	// that column in the samples is not its offset in the table.
+	tk.MustExec("create table tm(id int primary key, j json, a int, b int, index iam(a) where b is not null)")
+	tk.MustExec("insert into tm select id, json_object('v', id), a, b from t")
+	tk.MustExec("analyze table tm with 5 topn, 20 buckets")
+	require.Equal(t, "1000", indexStatsRows("tm", "iam"))
+	// The same with a column left out of the column list: the samples hold a and c only.
+	tk.MustExec("create table tl(id int primary key, a int, b int, c int, index ial(a) where c is not null)")
+	tk.MustExec("insert into tl select id, a, 1, b from t")
+	tk.MustExec("analyze table tl columns a, c with 5 topn, 20 buckets")
+	require.Equal(t, "1000", indexStatsRows("tl", "ial"))
+
+	// One row of 2000 is in the index and 1 row in 100 is sampled. Whether or not the sample
+	// has that row, the index is saved with its row: the scan of the index counts its entries
+	// and gives the bucket when no sample has a key.
+	tk.MustExec("create table tz(id int primary key, a int, b int, index iaz(a) where b is not null)")
+	tk.MustExec("insert into tz select id, a, if(id = 1000, 1, null) from t")
+	tk.MustExec("analyze table tz with 0.01 samplerate")
+	tk.MustQuery("select distinct_count, null_count from mysql.stats_histograms h, information_schema.tables tb " +
+		"where h.is_index = 1 and h.table_id = tb.tidb_table_id and tb.table_name = 'tz'").Check(testkit.Rows("1 0"))
+	require.Equal(t, "1", indexStatsRows("tz", "iaz"))
+	require.Equal(t, "1.00", rangeScanRows("select a from tz use index (iaz) where a = 0 and b is not null"))
+
+	// The statistics of a partial index are not those of the table. tp has no other index on a,
+	// and half of its rows, which are not in the index, have a >= 10000.
+	planRows := func(sql, operator string) string {
+		for _, row := range tk.MustQuery("explain format = 'brief' " + sql).Rows() {
+			if strings.Contains(row[0].(string), operator) {
+				return row[1].(string)
+			}
+		}
+		return "no " + operator
+	}
+	tk.MustExec("create table tp(id int primary key, a int, b int, index iap(a) where b is not null)")
+	tk.MustExec("insert into tp select * from t")
+	tk.MustExec("analyze table tp with 5 topn, 20 buckets")
+	require.Equal(t, "1000.00", planRows("select * from tp where a >= 10000", "Selection"))
+	// With the condition of the index among the conditions, its statistics are used for the
+	// rows that the condition accepts.
+	require.Equal(t, "100.00", planRows("select * from tp where a = 4 and b is not null", "Selection"))
+	// The distinct values of a column group are not those of a partial index on its columns:
+	// the 2000 rows have 2000 values of (a, c), and 10 of them are in the index.
+	tk.MustExec("create table tg(id int primary key, a int, c int, b int, index iag(a, c) where b is not null)")
+	tk.MustExec("insert into tg select id, id, id, if(id < 10, 1, null) from t")
+	tk.MustExec("analyze table tg")
+	require.Equal(t, "2000.00", planRows("select a, c, count(*) from tg group by a, c", "HashAgg"))
+}
+
 func TestAnalyzePartitionVerify(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
