@@ -606,12 +606,18 @@ fn a_queue_refresh_does_not_copy_every_table() {
     rows(&mut session, "USE test");
     let queue = factory.auto_analyze_priority_queue(Duration::ZERO);
     queue.initialize().expect("priority queue initializes");
+    // The least of several runs: a run whose pooled session has no Top SQL
+    // entries of these statements, as after the collector took them, makes
+    // them again, some 60 allocations however many tables there are.
     let refresh = || {
-        // The first run fills the caches of the statistics session.
-        let _ = queue.process_dml_changes();
-        let before = tidb_jemalloc::thread_allocations();
-        let _ = queue.process_dml_changes();
-        tidb_jemalloc::thread_allocations() - before
+        (0..6)
+            .map(|_| {
+                let before = tidb_jemalloc::thread_allocations();
+                let _ = queue.process_dml_changes();
+                tidb_jemalloc::thread_allocations() - before
+            })
+            .min()
+            .expect("six runs")
     };
     let few = refresh();
     const TABLES: u64 = 40;
