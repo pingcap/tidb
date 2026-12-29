@@ -17,11 +17,7 @@ package planreplayer
 import (
 	"archive/zip"
 	"fmt"
-<<<<<<< HEAD
-=======
-	"io"
 	"io/fs"
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,15 +25,8 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
-<<<<<<< HEAD
-=======
-	"github.com/pingcap/tidb/pkg/executor"
-	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/parser/auth"
-	"github.com/pingcap/tidb/pkg/planner/extstore"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
 	"github.com/pingcap/tidb/pkg/util/replayer"
@@ -208,21 +197,14 @@ func TestPlanReplayerDumpSingle(t *testing.T) {
 	tk.MustQuery("show warnings").Check(testkit.Rows(
 		"Warning 1105 plan replayer: skipped the configuration, which requires the CONFIG privilege",
 		"Warning 1105 plan replayer: skipped the statistics of `test`.`t_dump_single`, which require the SELECT privilege"))
-	content, err = os.ReadFile(filepath.Join(tempDir, replayer.GetPlanReplayerDirName(), requirePlanReplayerFileToken(t, res.Rows())))
+	userReader, err := zip.OpenReader(filepath.Join(replayer.GetPlanReplayerDirName(), testdata.ConvertRowsToStrings(res.Rows())[0]))
 	require.NoError(t, err)
-	reader, err = zip.NewReader(bytes.NewReader(content), int64(len(content)))
-	require.NoError(t, err)
-	_, err = reader.Open("stats/test.t_dump_single.json")
+	defer func() { require.NoError(t, userReader.Close()) }()
+	_, err = userReader.Open("stats/test.t_dump_single.json")
 	require.ErrorIs(t, err, fs.ErrNotExist)
-	_, err = reader.Open("config.toml")
+	_, err = userReader.Open("config.toml")
 	require.ErrorIs(t, err, fs.ErrNotExist)
-	variables, err := fs.ReadFile(reader, "variables.toml")
+	variables, err := fs.ReadFile(userReader, "variables.toml")
 	require.NoError(t, err)
 	require.NotContains(t, string(variables), vardef.TiDBConfig)
-
-	// The archive has no statistics to protect, so the load does not disable auto analyze.
-	loadTK := testkit.NewTestKit(t, store)
-	loadTK.MustExec("set @@global.tidb_enable_auto_analyze = ON")
-	require.NoError(t, (&executor.PlanReplayerLoadInfo{Ctx: loadTK.Session()}).Update(content))
-	loadTK.MustQuery("select @@global.tidb_enable_auto_analyze").Check(testkit.Rows("1"))
 }

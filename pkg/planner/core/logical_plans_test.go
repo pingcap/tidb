@@ -1168,27 +1168,6 @@ func TestVisitInfo(t *testing.T) {
 		{
 			sql: `grant all privileges on test.* to 'test'@'%'`,
 			ans: []visitInfo{
-<<<<<<< HEAD
-				{mysql.SelectPriv, "test", "", "", nil, false, nil, false},
-				{mysql.InsertPriv, "test", "", "", nil, false, nil, false},
-				{mysql.UpdatePriv, "test", "", "", nil, false, nil, false},
-				{mysql.DeletePriv, "test", "", "", nil, false, nil, false},
-				{mysql.CreatePriv, "test", "", "", nil, false, nil, false},
-				{mysql.DropPriv, "test", "", "", nil, false, nil, false},
-				{mysql.GrantPriv, "test", "", "", nil, false, nil, false},
-				{mysql.ReferencesPriv, "test", "", "", nil, false, nil, false},
-				{mysql.LockTablesPriv, "test", "", "", nil, false, nil, false},
-				{mysql.CreateTMPTablePriv, "test", "", "", nil, false, nil, false},
-				{mysql.EventPriv, "test", "", "", nil, false, nil, false},
-				{mysql.CreateRoutinePriv, "test", "", "", nil, false, nil, false},
-				{mysql.AlterRoutinePriv, "test", "", "", nil, false, nil, false},
-				{mysql.AlterPriv, "test", "", "", nil, false, nil, false},
-				{mysql.ExecutePriv, "test", "", "", nil, false, nil, false},
-				{mysql.IndexPriv, "test", "", "", nil, false, nil, false},
-				{mysql.CreateViewPriv, "test", "", "", nil, false, nil, false},
-				{mysql.ShowViewPriv, "test", "", "", nil, false, nil, false},
-				{mysql.TriggerPriv, "test", "", "", nil, false, nil, false},
-=======
 				{mysql.SelectPriv, "test", "", "", nil, false, false, nil, false},
 				{mysql.InsertPriv, "test", "", "", nil, false, false, nil, false},
 				{mysql.UpdatePriv, "test", "", "", nil, false, false, nil, false},
@@ -1207,48 +1186,12 @@ func TestVisitInfo(t *testing.T) {
 				{mysql.IndexPriv, "test", "", "", nil, false, false, nil, false},
 				{mysql.CreateViewPriv, "test", "", "", nil, false, false, nil, false},
 				{mysql.ShowViewPriv, "test", "", "", nil, false, false, nil, false},
-				{mysql.OperateViewPriv, "test", "", "", nil, false, false, nil, false},
 				{mysql.TriggerPriv, "test", "", "", nil, false, false, nil, false},
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 			},
 		},
 		{
 			sql: `grant all privileges on *.* to 'test'@'%'`,
 			ans: []visitInfo{
-<<<<<<< HEAD
-				{mysql.SelectPriv, "", "", "", nil, false, nil, false},
-				{mysql.InsertPriv, "", "", "", nil, false, nil, false},
-				{mysql.UpdatePriv, "", "", "", nil, false, nil, false},
-				{mysql.DeletePriv, "", "", "", nil, false, nil, false},
-				{mysql.CreatePriv, "", "", "", nil, false, nil, false},
-				{mysql.DropPriv, "", "", "", nil, false, nil, false},
-				{mysql.ProcessPriv, "", "", "", nil, false, nil, false},
-				{mysql.ReferencesPriv, "", "", "", nil, false, nil, false},
-				{mysql.AlterPriv, "", "", "", nil, false, nil, false},
-				{mysql.ShowDBPriv, "", "", "", nil, false, nil, false},
-				{mysql.SuperPriv, "", "", "", nil, false, nil, false},
-				{mysql.ExecutePriv, "", "", "", nil, false, nil, false},
-				{mysql.IndexPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateUserPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateTablespacePriv, "", "", "", nil, false, nil, false},
-				{mysql.TriggerPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateViewPriv, "", "", "", nil, false, nil, false},
-				{mysql.ShowViewPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateRolePriv, "", "", "", nil, false, nil, false},
-				{mysql.DropRolePriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateTMPTablePriv, "", "", "", nil, false, nil, false},
-				{mysql.LockTablesPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateRoutinePriv, "", "", "", nil, false, nil, false},
-				{mysql.AlterRoutinePriv, "", "", "", nil, false, nil, false},
-				{mysql.EventPriv, "", "", "", nil, false, nil, false},
-				{mysql.ShutdownPriv, "", "", "", nil, false, nil, false},
-				{mysql.ReloadPriv, "", "", "", nil, false, nil, false},
-				{mysql.FilePriv, "", "", "", nil, false, nil, false},
-				{mysql.ConfigPriv, "", "", "", nil, false, nil, false},
-				{mysql.ReplicationClientPriv, "", "", "", nil, false, nil, false},
-				{mysql.ReplicationSlavePriv, "", "", "", nil, false, nil, false},
-				{mysql.GrantPriv, "", "", "", nil, false, nil, false},
-=======
 				{mysql.SelectPriv, "", "", "", nil, false, false, nil, false},
 				{mysql.InsertPriv, "", "", "", nil, false, false, nil, false},
 				{mysql.UpdatePriv, "", "", "", nil, false, false, nil, false},
@@ -1267,7 +1210,6 @@ func TestVisitInfo(t *testing.T) {
 				{mysql.TriggerPriv, "", "", "", nil, false, false, nil, false},
 				{mysql.CreateViewPriv, "", "", "", nil, false, false, nil, false},
 				{mysql.ShowViewPriv, "", "", "", nil, false, false, nil, false},
-				{mysql.OperateViewPriv, "", "", "", nil, false, false, nil, false},
 				{mysql.CreateRolePriv, "", "", "", nil, false, false, nil, false},
 				{mysql.DropRolePriv, "", "", "", nil, false, false, nil, false},
 				{mysql.CreateTMPTablePriv, "", "", "", nil, false, false, nil, false},
@@ -1282,7 +1224,6 @@ func TestVisitInfo(t *testing.T) {
 				{mysql.ReplicationClientPriv, "", "", "", nil, false, false, nil, false},
 				{mysql.ReplicationSlavePriv, "", "", "", nil, false, false, nil, false},
 				{mysql.GrantPriv, "", "", "", nil, false, false, nil, false},
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 			},
 		},
 		{
@@ -1302,27 +1243,6 @@ func TestVisitInfo(t *testing.T) {
 		{
 			sql: `revoke all privileges on test.* from 'test'@'%'`,
 			ans: []visitInfo{
-<<<<<<< HEAD
-				{mysql.SelectPriv, "test", "", "", nil, false, nil, false},
-				{mysql.InsertPriv, "test", "", "", nil, false, nil, false},
-				{mysql.UpdatePriv, "test", "", "", nil, false, nil, false},
-				{mysql.DeletePriv, "test", "", "", nil, false, nil, false},
-				{mysql.CreatePriv, "test", "", "", nil, false, nil, false},
-				{mysql.DropPriv, "test", "", "", nil, false, nil, false},
-				{mysql.GrantPriv, "test", "", "", nil, false, nil, false},
-				{mysql.ReferencesPriv, "test", "", "", nil, false, nil, false},
-				{mysql.LockTablesPriv, "test", "", "", nil, false, nil, false},
-				{mysql.CreateTMPTablePriv, "test", "", "", nil, false, nil, false},
-				{mysql.EventPriv, "test", "", "", nil, false, nil, false},
-				{mysql.CreateRoutinePriv, "test", "", "", nil, false, nil, false},
-				{mysql.AlterRoutinePriv, "test", "", "", nil, false, nil, false},
-				{mysql.AlterPriv, "test", "", "", nil, false, nil, false},
-				{mysql.ExecutePriv, "test", "", "", nil, false, nil, false},
-				{mysql.IndexPriv, "test", "", "", nil, false, nil, false},
-				{mysql.CreateViewPriv, "test", "", "", nil, false, nil, false},
-				{mysql.ShowViewPriv, "test", "", "", nil, false, nil, false},
-				{mysql.TriggerPriv, "test", "", "", nil, false, nil, false},
-=======
 				{mysql.SelectPriv, "test", "", "", nil, false, false, nil, false},
 				{mysql.InsertPriv, "test", "", "", nil, false, false, nil, false},
 				{mysql.UpdatePriv, "test", "", "", nil, false, false, nil, false},
@@ -1341,9 +1261,7 @@ func TestVisitInfo(t *testing.T) {
 				{mysql.IndexPriv, "test", "", "", nil, false, false, nil, false},
 				{mysql.CreateViewPriv, "test", "", "", nil, false, false, nil, false},
 				{mysql.ShowViewPriv, "test", "", "", nil, false, false, nil, false},
-				{mysql.OperateViewPriv, "test", "", "", nil, false, false, nil, false},
 				{mysql.TriggerPriv, "test", "", "", nil, false, false, nil, false},
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 			},
 		},
 		{
@@ -1363,40 +1281,6 @@ func TestVisitInfo(t *testing.T) {
 		{
 			sql: `revoke all privileges on *.* FROM u1`,
 			ans: []visitInfo{
-<<<<<<< HEAD
-				{mysql.SelectPriv, "", "", "", nil, false, nil, false},
-				{mysql.InsertPriv, "", "", "", nil, false, nil, false},
-				{mysql.UpdatePriv, "", "", "", nil, false, nil, false},
-				{mysql.DeletePriv, "", "", "", nil, false, nil, false},
-				{mysql.CreatePriv, "", "", "", nil, false, nil, false},
-				{mysql.DropPriv, "", "", "", nil, false, nil, false},
-				{mysql.ProcessPriv, "", "", "", nil, false, nil, false},
-				{mysql.ReferencesPriv, "", "", "", nil, false, nil, false},
-				{mysql.AlterPriv, "", "", "", nil, false, nil, false},
-				{mysql.ShowDBPriv, "", "", "", nil, false, nil, false},
-				{mysql.SuperPriv, "", "", "", nil, false, nil, false},
-				{mysql.ExecutePriv, "", "", "", nil, false, nil, false},
-				{mysql.IndexPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateUserPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateTablespacePriv, "", "", "", nil, false, nil, false},
-				{mysql.TriggerPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateViewPriv, "", "", "", nil, false, nil, false},
-				{mysql.ShowViewPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateRolePriv, "", "", "", nil, false, nil, false},
-				{mysql.DropRolePriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateTMPTablePriv, "", "", "", nil, false, nil, false},
-				{mysql.LockTablesPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateRoutinePriv, "", "", "", nil, false, nil, false},
-				{mysql.AlterRoutinePriv, "", "", "", nil, false, nil, false},
-				{mysql.EventPriv, "", "", "", nil, false, nil, false},
-				{mysql.ShutdownPriv, "", "", "", nil, false, nil, false},
-				{mysql.ReloadPriv, "", "", "", nil, false, nil, false},
-				{mysql.FilePriv, "", "", "", nil, false, nil, false},
-				{mysql.ConfigPriv, "", "", "", nil, false, nil, false},
-				{mysql.ReplicationClientPriv, "", "", "", nil, false, nil, false},
-				{mysql.ReplicationSlavePriv, "", "", "", nil, false, nil, false},
-				{mysql.GrantPriv, "", "", "", nil, false, nil, false},
-=======
 				{mysql.SelectPriv, "", "", "", nil, false, false, nil, false},
 				{mysql.InsertPriv, "", "", "", nil, false, false, nil, false},
 				{mysql.UpdatePriv, "", "", "", nil, false, false, nil, false},
@@ -1415,7 +1299,6 @@ func TestVisitInfo(t *testing.T) {
 				{mysql.TriggerPriv, "", "", "", nil, false, false, nil, false},
 				{mysql.CreateViewPriv, "", "", "", nil, false, false, nil, false},
 				{mysql.ShowViewPriv, "", "", "", nil, false, false, nil, false},
-				{mysql.OperateViewPriv, "", "", "", nil, false, false, nil, false},
 				{mysql.CreateRolePriv, "", "", "", nil, false, false, nil, false},
 				{mysql.DropRolePriv, "", "", "", nil, false, false, nil, false},
 				{mysql.CreateTMPTablePriv, "", "", "", nil, false, false, nil, false},
@@ -1430,7 +1313,6 @@ func TestVisitInfo(t *testing.T) {
 				{mysql.ReplicationClientPriv, "", "", "", nil, false, false, nil, false},
 				{mysql.ReplicationSlavePriv, "", "", "", nil, false, false, nil, false},
 				{mysql.GrantPriv, "", "", "", nil, false, false, nil, false},
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 			},
 		},
 		{
@@ -1481,33 +1363,6 @@ func TestVisitInfo(t *testing.T) {
 			},
 		},
 		{
-<<<<<<< HEAD
-=======
-			sql: "flush stats_delta ttt",
-			ans: []visitInfo{
-				{mysql.SelectPriv, "test", "ttt", "", nil, false, false, nil, false},
-			},
-		},
-		{
-			sql: "flush stats_delta test.ttt, test.*",
-			ans: []visitInfo{
-				{mysql.SelectPriv, "test", "", "", nil, false, false, nil, false},
-			},
-		},
-		{
-			sql: "flush stats_delta test.*",
-			ans: []visitInfo{
-				{mysql.SelectPriv, "test", "", "", nil, false, false, nil, false},
-			},
-		},
-		{
-			sql: "flush stats_delta *.*",
-			ans: []visitInfo{
-				{mysql.SelectPriv, "", "", "", plannererrors.ErrPrivilegeCheckFail, false, false, nil, false},
-			},
-		},
-		{
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 			sql: "SET GLOBAL wait_timeout=12345",
 			ans: []visitInfo{
 				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, false, []string{"SYSTEM_VARIABLES_ADMIN"}, false},

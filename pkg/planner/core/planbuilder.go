@@ -1630,12 +1630,6 @@ func (b *PlanBuilder) buildAdmin(ctx context.Context, as *ast.AdminStmt) (base.P
 	case ast.AdminReloadBindings:
 		b.requireReloadOrSuperPriv()
 		return &SQLBindPlan{SQLBindOp: OpReloadBindings}, nil
-<<<<<<< HEAD
-=======
-	case ast.AdminReloadClusterBindings:
-		b.requireReloadOrSuperPriv()
-		return &SQLBindPlan{SQLBindOp: OpReloadClusterBindings}, nil
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 	case ast.AdminReloadStatistics:
 		return &Simple{Statement: as, ResolveCtx: b.resolveCtx}, nil
 	case ast.AdminFlushPlanCache:
@@ -5854,17 +5848,6 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 		return b.buildShow(ctx, show)
 	}
 
-<<<<<<< HEAD
-=======
-	if explain.ReplayerFile != "" {
-		if semv1.IsEnabled() {
-			return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("EXPLAIN EXPLORE REPLAYER")
-		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"))
-		b.requirePlanReplayerLoadPriv()
-	}
-
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 	if explain.PlanDigest != "" { // explain [analyze] <SQLDigest>
 		hintedStmt, err := getHintedStmtThroughPlanDigest(b.ctx, explain.PlanDigest)
 		if err != nil {
@@ -6210,12 +6193,9 @@ func convert2OutputSchemasAndNames(names []string, ftypes []byte, flags []uint) 
 	return
 }
 
-<<<<<<< HEAD
-func (b *PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) base.Plan {
-	p := &PlanReplayer{ExecStmt: pc.Stmt, Analyze: pc.Analyze, Load: pc.Load, File: pc.File,
-=======
 func (b *PlanBuilder) requirePlanReplayerLoadPriv() {
-	// Restoring the archive disables global auto-analyze, so require the same privileges as SET GLOBAL.
+	// This version does not disable global auto-analyze after the load, but newer versions do.
+	// Require the same privileges as SET GLOBAL to keep the rule the same in all versions.
 	err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or SYSTEM_VARIABLES_ADMIN")
 	b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"SYSTEM_VARIABLES_ADMIN"}, false, err)
 	if semv2.IsInvisibleSysVar(vardef.TiDBEnableAutoAnalyze) || semv2.IsReadOnlyVariable(vardef.TiDBEnableAutoAnalyze) {
@@ -6224,11 +6204,7 @@ func (b *PlanBuilder) requirePlanReplayerLoadPriv() {
 	}
 }
 
-func (b *PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) (base.Plan, error) {
-	if pc.HistoricalStatsInfo != nil {
-		return nil, errors.New("WITH STATS AS OF TIMESTAMP is no longer supported because the historical statistics feature has been removed; remove the clause to dump the current statistics")
-	}
-
+func (b *PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) base.Plan {
 	if pc.Load {
 		b.requirePlanReplayerLoadPriv()
 	}
@@ -6243,16 +6219,7 @@ func (b *PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) (base.Plan, er
 		}
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv, mysql.SystemDB, "plan_replayer_task", "", err)
 	}
-	if pc.Capture || pc.Remove {
-		if !validPlanReplayerDigest(pc.SQLDigest) {
-			return nil, errors.New("invalid SQL digest: expected a non-empty hexadecimal string of at most 128 characters")
-		}
-		if pc.PlanDigest != "*" && !validPlanReplayerDigest(pc.PlanDigest) {
-			return nil, errors.New("invalid plan digest: expected a non-empty hexadecimal string of at most 128 characters or '*'")
-		}
-	}
-	p := &PlanReplayer{ExecStmt: pc.Stmt, StmtList: pc.StmtList, Analyze: pc.Analyze, Load: pc.Load, File: pc.File,
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
+	p := &PlanReplayer{ExecStmt: pc.Stmt, Analyze: pc.Analyze, Load: pc.Load, File: pc.File,
 		Capture: pc.Capture, Remove: pc.Remove, SQLDigest: pc.SQLDigest, PlanDigest: pc.PlanDigest}
 
 	if pc.HistoricalStatsInfo != nil {

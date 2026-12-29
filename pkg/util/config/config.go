@@ -27,27 +27,11 @@ import (
 	"go.uber.org/zap"
 )
 
-<<<<<<< HEAD
 // LoadConfig loads system variables from a toml reader. it is only for plan replayer and test.
-func LoadConfig(ctx sessionctx.Context, v io.ReadCloser) (unLoadVars []string, err error) {
-=======
-var ignoredSystemVariablesForPlanReplayerLoad = map[string]struct{}{
-	vardef.InnodbLockWaitTimeout: {}, // It is unnecessary to load this variable for plan replayer.
-	// The following variables override the read timestamp of the loading session.
-	// They do not affect the plan, but they make the load itself fail (DDL is
-	// rejected under tidb_low_resolution_tso / tidb_snapshot) or make the loaded
-	// schema invisible to the stale infoschema the session would read afterwards.
-	vardef.TiDBLowResolutionTSO: {},
-	vardef.TiDBSnapshot:         {},
-	vardef.TiDBReadStaleness:    {},
-}
-
-// LoadConfigForPlanReplayerLoad loads system variables from a toml reader. it is only for plan replayer and test.
 // It skips the session variables that canSet rejects and returns them in deniedVars.
-func LoadConfigForPlanReplayerLoad(
+func LoadConfig(
 	ctx sessionctx.Context, v io.ReadCloser, canSet func(*variable.SysVar) bool,
 ) (unLoadVars, deniedVars []string, err error) {
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 	varMap := make(map[string]string)
 
 	_, err = toml.NewDecoder(v).Decode(&varMap)

@@ -187,30 +187,6 @@ func TestDumpPlanReplayerAPI(t *testing.T) {
 	tk.MustExec("drop table planReplayer.t")
 	tk.MustExec(fmt.Sprintf(`plan replayer load "%s"`, path))
 
-<<<<<<< HEAD
-=======
-	showWarnings := func(tk *testkit.DBTestKit) string {
-		warnRows := tk.MustQuery("show warnings")
-		warnMessages := make([]string, 0)
-		for warnRows.Next() {
-			var level, msg string
-			var code int64
-			require.NoError(t, warnRows.Scan(&level, &code, &msg))
-			warnMessages = append(warnMessages, msg)
-		}
-		require.NoError(t, warnRows.Close())
-		return strings.Join(warnMessages, "\n")
-	}
-	require.Contains(t, showWarnings(tk), "tidb_enable_auto_analyze=OFF")
-
-	autoAnalyzeRows = tk.MustQuery("select @@global.tidb_enable_auto_analyze")
-	require.True(t, autoAnalyzeRows.Next(), "unexpected data")
-	var autoAnalyzeValue int64
-	require.NoError(t, autoAnalyzeRows.Scan(&autoAnalyzeValue))
-	require.Equal(t, int64(0), autoAnalyzeValue)
-	require.NoError(t, autoAnalyzeRows.Close())
-
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 	// 3-3. assert that the count and modify count in the stats is as expected
 	rows := tk.MustQuery(`show stats_meta where table_name="t"`)
 	require.True(t, rows.Next(), "unexpected data")
@@ -224,7 +200,8 @@ func TestDumpPlanReplayerAPI(t *testing.T) {
 	require.Equal(t, int64(4), modifyCount)
 	require.Equal(t, int64(8), count)
 
-	// 3-4. PLAN REPLAYER LOAD checks privileges for the global variable and for the statistics
+	// 3-4. PLAN REPLAYER LOAD checks privileges for the load and for the statistics
+	tk.MustExec("drop table planReplayer.t")
 	tk.MustExec("create user load_user")
 	tk.MustExec("grant create on planReplayer.* to load_user")
 	userDB, err := sql.Open("mysql", client.GetDSN(func(config *mysql.Config) {
@@ -243,14 +220,12 @@ func TestDumpPlanReplayerAPI(t *testing.T) {
 	_, err = userDB.Exec(loadSQL)
 	require.ErrorContains(t, err, "SUPER or SYSTEM_VARIABLES_ADMIN")
 	tk.MustExec("grant system_variables_admin on *.* to load_user")
-	tk.MustExec("set @@global.tidb_enable_auto_analyze = ON")
 	_, err = userDB.Exec(loadSQL)
 	require.ErrorContains(t, err, "INSERT command denied to user 'load_user'@'%' for table 't'")
 	// The denied load changes nothing.
-	require.NotContains(t, showWarnings(userTK), "tidb_enable_auto_analyze=OFF")
-	require.NoError(t, db.QueryRow("select @@global.tidb_enable_auto_analyze").Scan(&autoAnalyzeValue))
-	require.Equal(t, int64(1), autoAnalyzeValue)
-	tk.MustExec("grant insert, select on planReplayer.t to load_user")
+	_, err = db.Exec("select * from planReplayer.t")
+	require.ErrorContains(t, err, "Table 'planReplayer.t' doesn't exist")
+	tk.MustExec("grant insert, select on planReplayer.* to load_user")
 
 	// PLAN REPLAYER LOAD does not change the variables that SEM restricts, the same as SET
 	userTK.MustExec("set tidb_opt_agg_push_down = ON, tidb_opt_distinct_agg_push_down = ON")
@@ -261,6 +236,18 @@ func TestDumpPlanReplayerAPI(t *testing.T) {
 	_, err = userDB.Exec(loadSQL)
 	semv2.Disable()
 	require.NoError(t, err)
+	showWarnings := func(tk *testkit.DBTestKit) string {
+		warnRows := tk.MustQuery("show warnings")
+		warnMessages := make([]string, 0)
+		for warnRows.Next() {
+			var level, msg string
+			var code int64
+			require.NoError(t, warnRows.Scan(&level, &code, &msg))
+			warnMessages = append(warnMessages, msg)
+		}
+		require.NoError(t, warnRows.Close())
+		return strings.Join(warnMessages, "\n")
+	}
 	warnings := showWarnings(userTK)
 	require.Contains(t, warnings, "tidb_opt_agg_push_down")
 	require.Contains(t, warnings, "tidb_opt_distinct_agg_push_down")

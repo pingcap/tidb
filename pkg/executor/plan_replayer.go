@@ -379,11 +379,7 @@ func loadVariables(ctx sessionctx.Context, z *zip.Reader) (deniedVars []string, 
 			}
 			//nolint: errcheck,all_revive,revive
 			defer v.Close()
-<<<<<<< HEAD
-			unLoadVars, err = config.LoadConfig(ctx, v)
-=======
-			unLoadVars, deniedVars, err = config.LoadConfigForPlanReplayerLoad(ctx, v, canSet)
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
+			unLoadVars, deniedVars, err = config.LoadConfig(ctx, v, canSet)
 			if err != nil {
 				return nil, errors.AddStack(err)
 			}
@@ -453,16 +449,7 @@ func loadStats(ctx sessionctx.Context, f *zip.File) error {
 		ctx.GetSessionVars().StmtCtx.AppendWarning(errors.Join(fmt.Errorf("fail to unmarshal stats JSON for file %s", f.Name), err))
 		return nil
 	}
-<<<<<<< HEAD
-	do := domain.GetDomain(ctx)
-	h := do.StatsHandle()
-	if h == nil {
-		return errors.New("plan replayer: hanlde is nil")
-	}
-	return h.LoadStatsFromJSON(context.Background(), ctx.GetInfoSchema().(infoschema.InfoSchema), jsonTbl, 0)
-=======
 	return loadStatsFromJSONTable(ctx, jsonTbl)
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 }
 
 // Update updates the data of the corresponding table.
@@ -499,30 +486,13 @@ func (e *PlanReplayerLoadInfo) Update(data []byte) error {
 	if err != nil {
 		return err
 	}
-<<<<<<< HEAD
-
-=======
 	if len(deniedVars) > 0 {
 		warnings = append(warnings, errors.NewNoStackErrorf(
 			"plan replayer: skipped the variables %s, which the user has no privilege to set",
 			strings.Join(deniedVars, ", "),
 		))
 	}
-	// The dump has no statistics if the user had no privilege to read them.
-	if len(statsFiles) > 0 {
-		// Explicitly disable auto-analyze after restore so imported stats stay stable.
-		// Users can re-enable it manually when they no longer need a frozen replay env.
-		err = disableAutoAnalyzeForPlanReplayerLoad(e.Ctx)
-		if err != nil {
-			return err
-		}
-		// Notify users that PLAN REPLAYER LOAD disables auto-analyze to keep restored stats stable, also after an error.
-		warnings = append(warnings, errors.NewNoStackErrorf(
-			"`PLAN REPLAYER LOAD` sets @@global.%s=OFF to keep restored statistics stable; re-enable it manually if needed",
-			vardef.TiDBEnableAutoAnalyze,
-		))
-	}
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
+
 	// build schema and table first
 	err = e.createTable(z)
 	if err != nil {
@@ -559,10 +529,6 @@ func (e *PlanReplayerLoadInfo) Update(data []byte) error {
 		logutil.BgLogger().Warn("load bindings failed", zap.Error(err))
 		e.Ctx.GetSessionVars().StmtCtx.AppendWarning(fmt.Errorf("load bindings failed, err:%v", err))
 	}
-<<<<<<< HEAD
-=======
-
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 	return nil
 }
 

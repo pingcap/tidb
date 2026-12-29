@@ -1111,8 +1111,6 @@ func TestAdminCommand(t *testing.T) {
 	for _, sql := range reloadStmts {
 		require.ErrorIs(t, tk.ExecToErr(sql), plannererrors.ErrSpecificAccessDenied, sql)
 	}
-	// Do not run it with the privilege, because it waits 40 seconds for TiDB nodes that do not exist.
-	require.ErrorIs(t, tk.ExecToErr("ADMIN RELOAD CLUSTER BINDINGS"), plannererrors.ErrSpecificAccessDenied)
 
 	pluginStmts := []string{
 		"ADMIN PLUGINS ENABLE audit",
@@ -1917,10 +1915,6 @@ func TestCreateTmpTablesPriv(t *testing.T) {
 		},
 		{
 			sql:     "unlock stats tmp",
-			errcode: mysql.ErrTableaccessDenied,
-		},
-		{
-			sql:     "flush stats_delta tmp cluster",
 			errcode: mysql.ErrTableaccessDenied,
 		},
 		{
