@@ -24,6 +24,17 @@ import (
 func TestUnfoldableFuncs(t *testing.T) {
 	_, ok := unFoldableFunctions[ast.Sysdate]
 	require.True(t, ok)
+
+	// The synonyms of NOW() must be deferred and mutable like NOW() itself.
+	for _, fn := range []string{ast.Now, ast.CurrentTimestamp, ast.LocalTime, ast.LocalTimestamp} {
+		require.Contains(t, deferredFunctions, fn)
+		require.Contains(t, mutableEffectsFunctions, fn)
+	}
+	require.Contains(t, deferredFunctions, ast.TiDBCurrentTso)
+	// A deferred function has to be foldable.
+	for fn := range deferredFunctions {
+		require.NotContains(t, unFoldableFunctions, fn)
+	}
 }
 
 // CREATE TABLE (..., ... AS (func(...))) is using IllegalFunctions4GeneratedColumns

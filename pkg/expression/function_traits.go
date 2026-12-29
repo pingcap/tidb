@@ -186,6 +186,10 @@ var deferredFunctions = map[string]struct{}{
 	ast.Curdate:          {},
 	ast.CurrentDate:      {},
 	ast.UTCDate:          {},
+	ast.LocalTime:        {},
+	ast.LocalTimestamp:   {},
+	// TIDB_CURRENT_TSO() reads the start TS of the current transaction.
+	ast.TiDBCurrentTso: {},
 }
 
 // AllowedPartitionFuncMap stores functions which can be used in the partition expression.
@@ -269,6 +273,8 @@ var mutableEffectsFunctions = map[string]struct{}{
 	ast.Curdate:          {},
 	ast.CurrentDate:      {},
 	ast.UTCDate:          {},
+	ast.LocalTime:        {},
+	ast.LocalTimestamp:   {},
 
 	ast.Rand:        {},
 	ast.RandomBytes: {},
