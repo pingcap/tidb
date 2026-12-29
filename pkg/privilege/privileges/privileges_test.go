@@ -3268,6 +3268,25 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	lazyTk.MustExec(`INSERT INTO definer_secret.lazy_dst VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT x FROM definer_secret.v_lazy_def)`)
 	rootTk.MustQuery(`SELECT * FROM definer_secret.lazy_dst`).Check(testkit.Rows("1 0"))
 	lazyTk.MustGetErrCode(`INSERT INTO definer_secret.lazy_dst VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT x FROM definer_secret.v_lazy_def)`, mysql.ErrSubqueryNo1Row)
+
+	// Static resolution errors in ON DUPLICATE KEY UPDATE must not be masked
+	// by a view body hitting 1242 during pre-evaluation, even when that view
+	// uses DISTINCT ORDER BY on a subquery and disabling pre-evaluation would
+	// introduce plan-shape errors.
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_lazy_dist AS SELECT DISTINCT a FROM definer_secret.dist_t ORDER BY a, (SELECT c FROM definer_secret.dist_cfg) LIMIT 10`)
+	rootTk.MustExec(`INSERT INTO definer_secret.dist_cfg VALUES (2, 2)`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.lazy_dist_dst (id INT PRIMARY KEY, a INT, b INT)`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_lazy_dist TO 'definer_lazy'@'%'`)
+	rootTk.MustExec(`GRANT INSERT, UPDATE ON definer_secret.lazy_dist_dst TO 'definer_lazy'@'%'`)
+
+	lazyTk.MustGetErrCode(`INSERT INTO definer_secret.lazy_dist_dst VALUES (1, 0, 0) ON DUPLICATE KEY UPDATE a = (SELECT missing_col FROM definer_secret.v_lazy_dist)`, mysql.ErrBadField)
+	lazyTk.MustGetErrCode(`INSERT INTO definer_secret.lazy_dist_dst VALUES (6, 0, 0) ON DUPLICATE KEY UPDATE a = (SELECT missing_col FROM definer_secret.v_lazy_dist WHERE lazy_dist_dst.id > 0)`, mysql.ErrBadField)
+	lazyTk.MustGetErrCode(`INSERT INTO definer_secret.lazy_dist_dst VALUES (2, 0, 0) ON DUPLICATE KEY UPDATE a = (SELECT a FROM definer_secret.v_lazy_dist), b = missing_col`, mysql.ErrBadField)
+	lazyTk.MustGetErrCode(`INSERT INTO definer_secret.lazy_dist_dst VALUES (5, 0, 0) ON DUPLICATE KEY UPDATE a = (SELECT a FROM definer_secret.v_lazy_dist) + definer_secret.unknown_func()`, mysql.ErrSpDoesNotExist)
+	lazyTk.MustExec(`INSERT INTO definer_secret.lazy_dist_dst VALUES (3, 0, 0) ON DUPLICATE KEY UPDATE a = (SELECT a FROM definer_secret.v_lazy_dist)`)
+	rootTk.MustQuery(`SELECT id, a, b FROM definer_secret.lazy_dist_dst`).Check(testkit.Rows("3 0 0"))
+	lazyTk.MustGetErrCode(`INSERT INTO definer_secret.lazy_dist_dst VALUES (3, 9, 9) ON DUPLICATE KEY UPDATE a = (SELECT a FROM definer_secret.v_lazy_dist)`, mysql.ErrSubqueryNo1Row)
+	rootTk.MustQuery(`SELECT id, a, b FROM definer_secret.lazy_dist_dst`).Check(testkit.Rows("3 0 0"))
 }
 
 func TestSubqueryPreEvaluationSEMSysVar(t *testing.T) {

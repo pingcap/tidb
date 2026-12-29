@@ -371,6 +371,12 @@ type PlanBuilder struct {
 	// disableSubQueryPreprocessing indicates whether to pre-process uncorrelated sub-queries in rewriting stage.
 	disableSubQueryPreprocessing bool
 
+	// deferSubquery1242 holds back 1242 from subquery pre-evaluation during
+	// ON DUPLICATE KEY UPDATE rewriting until normal name resolution finishes,
+	// so static resolution errors are not masked by the deferred 1242.
+	deferSubquery1242         bool
+	deferredSubquery1242Error error
+
 	// definerViewStack tracks enclosing SQL SECURITY DEFINER view bodies being
 	// built. Subqueries pre-evaluated inside them are checked against the view
 	// definer and enclosing caller privileges before running, so preprocessing
@@ -4648,13 +4654,16 @@ func (b *PlanBuilder) buildInsert(ctx context.Context, insert *ast.InsertStmt) (
 		insertPlan.OnDuplicateExpressionReuseEnabled = true
 	}
 	onDupColSet, err := insertPlan.ResolveOnDuplicate(insert.OnDuplicate, tableInfo, func(node ast.ExprNode) (expression.Expression, error) {
+		prevDefer, prevErr := b.deferSubquery1242, b.deferredSubquery1242Error
+		b.deferSubquery1242, b.deferredSubquery1242Error = true, nil
+		defer func() {
+			b.deferSubquery1242, b.deferredSubquery1242Error = prevDefer, prevErr
+		}()
 		expr, err := b.rewriteInsertOnDuplicateUpdate(ctx, node, mockTablePlan, insertPlan, onDupMemo)
-		terr, ok := errors.Cause(err).(*terror.Error)
-		if !ok || terr.Code() != plannererrors.ErrSubqueryMoreThan1Row.Code() {
-			return expr, err
-		}
-		if staticErr := b.checkOnDuplicateNameResolutionErrWithoutPreEval(ctx, node, mockTablePlan, insertPlan); staticErr != nil {
-			return nil, staticErr
+		if err == nil && b.deferredSubquery1242Error != nil {
+			// Keep Expr nil for a lazy 1242 assignment, matching the contract
+			// in ResolveOnDuplicate/ResolveIndices.
+			return nil, b.deferredSubquery1242Error
 		}
 		return expr, err
 	})
@@ -4685,50 +4694,6 @@ func (b *PlanBuilder) buildInsert(ctx context.Context, insert *ast.InsertStmt) (
 	}
 	err = insertPlan.BuildOnInsertFKTriggers(b.ctx, b.is, tnW.DBInfo.Name.L)
 	return insertPlan, err
-}
-
-// checkOnDuplicateNameResolutionErrWithoutPreEval rewrites an ON DUPLICATE KEY
-// UPDATE expression with subquery pre-evaluation disabled after the regular
-// rewrite was deferred by 1242. Building a view in a subquery's FROM clause can
-// fail with 1242 before the outer projection resolves its columns, hiding an
-// unknown or ambiguous column error and letting a non-conflicting INSERT succeed.
-// Only MySQL error 1054 (unknown column) and 1052 (ambiguous column) from this
-// validation pass are reported: the non-pre-eval rewrite uses Apply plans, which
-// may reject otherwise valid expressions (see #75540), so any other error keeps
-// the original lazy 1242. PlanColumnID is intentionally left advanced to avoid
-// reusing IDs recorded by this pass.
-func (b *PlanBuilder) checkOnDuplicateNameResolutionErrWithoutPreEval(ctx context.Context, node ast.ExprNode, mockTablePlan base.LogicalPlan, insertPlan *physicalop.Insert) error {
-	sv := b.ctx.GetSessionVars()
-	sc := sv.StmtCtx
-	scState := sc.SaveLogicalPlanBuildState()
-	origBlockNames := sv.PlannerSelectBlockAsName.Load()
-	origMapScalarSubQ := sv.MapScalarSubQ
-	origHashCodeMap := sv.MapHashCode2UniqueID4ExtendedCol
-	origRewritePhaseInfo := sv.RewritePhaseInfo
-	defer func() {
-		sc.RestoreLogicalPlanBuildState(scState)
-		sv.PlannerSelectBlockAsName.Store(origBlockNames)
-		sv.MapScalarSubQ = origMapScalarSubQ
-		sv.MapHashCode2UniqueID4ExtendedCol = origHashCodeMap
-		sv.RewritePhaseInfo = origRewritePhaseInfo
-	}()
-	// MapHashCode2UniqueID4ExtendedCol is mutated in place during projection
-	// rewrite, so isolate it with a shallow copy instead of pointer restore.
-	sv.MapHashCode2UniqueID4ExtendedCol = maps.Clone(origHashCodeMap)
-
-	validator := NewPlanBuilder(PlanBuilderOptNoExecution{})
-	validator.Init(b.ctx, b.is, b.hintProcessor)
-	validator.resolveCtx = b.resolveCtx
-	validator.rootStmt = b.rootStmt
-	validator.outerCTEs = slices.Clone(b.outerCTEs)
-	validator.allowBuildCastArray = b.allowBuildCastArray
-	if _, err := validator.rewriteInsertOnDuplicateUpdate(ctx, node, mockTablePlan, insertPlan, nil); err != nil {
-		if terr, ok := errors.Cause(err).(*terror.Error); ok &&
-			(terr.Code() == plannererrors.ErrUnknownColumn.Code() || terr.Code() == plannererrors.ErrAmbiguous.Code()) {
-			return err
-		}
-	}
-	return nil
 }
 
 const minOnDuplicateFunctionCountForExpressionReuse = 8

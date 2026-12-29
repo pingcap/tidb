@@ -2253,8 +2253,16 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 	planCtx.builder.ctx.GetSessionVars().RegisterScalarSubQ(subqueryCtx)
 	row, err := EvalSubqueryFirstRow(ctx, physicalPlan, planCtx.builder.is, planCtx.builder.ctx)
 	if err != nil {
-		er.err = err
-		return true
+		terr, ok := errors.Cause(err).(*errors.Error)
+		if !planCtx.builder.deferSubquery1242 || !ok || terr.Code() != plannererrors.ErrSubqueryMoreThan1Row.Code() {
+			er.err = err
+			return true
+		}
+		// Keep planning in the normal pre-eval shape so static name and
+		// function errors still surface. The placeholder constants are never
+		// evaluated because ResolveOnDuplicate stores this error in LazyErr.
+		planCtx.builder.deferredSubquery1242Error = err
+		row = make([]types.Datum, np.Schema().Len())
 	}
 	newCols := make([]expression.Expression, 0, np.Schema().Len())
 	for i, data := range row {
