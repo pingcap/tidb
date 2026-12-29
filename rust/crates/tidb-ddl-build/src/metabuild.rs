@@ -94,6 +94,10 @@ impl crate::session_context::DdlSessionContext for StmtContext {
         StmtContext::ddl_sql_mode(self)
     }
 
+    fn build_parser_config(&self) -> tidb_parser::ParserConfig {
+        self.parser_config()
+    }
+
     fn sql_mode(&self) -> tidb_lexer::SqlMode {
         StmtContext::sql_mode(self)
     }

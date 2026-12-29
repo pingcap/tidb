@@ -2322,6 +2322,11 @@ where
                 }
             };
             if let Some(job) = history {
+                crate::sanity_check::check_history_job_in_test(
+                    job_context,
+                    self.scheduler.session_pool.as_ref(),
+                    &job,
+                );
                 // Go `DoDDLJob`: a synced history job succeeded whatever
                 // error a step recorded on it (a non-revertible sub-job that
                 // failed and cancelled itself); only a rolled-back or

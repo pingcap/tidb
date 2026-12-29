@@ -71,8 +71,6 @@ pkg/ddl	partition.go	Warn	reorg partition job failed, RemoveDDLReorgHandle faile
 pkg/ddl	reorg.go	Warn	owner ts mismatch, return timeout error and retry
 pkg/ddl	reorg_util.go	Warn	store does not implement helper.Storage interface
 pkg/ddl	rollingback.go	Info	run the cancelling DDL job
-pkg/ddl	sanity_check.go	Error	decode job's delete range count failed
-pkg/ddl	sanity_check.go	Error	query delete range count failed
 pkg/ddl	schema.go	Warn	drop schema TTL external workload compensation failed
 pkg/ddl	storage_class_interval_recalc.go	Warn	storage class interval recalculation skipped, information schema is unavailable
 pkg/ddl	storage_class_transition.go	Warn	complete storage class transition failed

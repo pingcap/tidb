@@ -286,7 +286,7 @@ pub enum PersistedDdlJobPlan {
     Reorg(add_index::AddIndexReorg),
 }
 
-mod action_spec;
+pub(crate) mod action_spec;
 pub mod add_column;
 pub mod add_index;
 pub(crate) mod analyze;
@@ -326,7 +326,7 @@ pub mod table_mode;
 pub mod truncate;
 mod ttl;
 mod rollingback;
-pub use job_worker::transit_one_job_step;
+pub use job_worker::{job_need_gc, transit_one_job_step};
 use schema_version::{set_schema_diff_for_multi_infos, update_schema_version};
 pub(crate) mod recover_table;
 pub use recover_table::{

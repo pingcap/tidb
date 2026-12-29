@@ -1339,7 +1339,8 @@ fn affinity_policy_job(stack: &UnistoreClusterStack, table: &str, policy: &str, 
 }
 
 /// Go `ExecutorForTest.DoDDLJobWrapper`.
-fn deliver_job(tk: &mut crate::testkit::TestKit, job: tidb_ddl::JobWrapper) -> Result<(), String> {
+fn deliver_job(tk: &mut crate::testkit::TestKit, mut job: tidb_ddl::JobWrapper) -> Result<(), String> {
+    job.job.query = "skip".into();
     let session = tk.session();
     let ddl = Arc::clone(&session.domain_services().unwrap().ddl);
     ddl.do_ddl_job_wrapper(&session.ddl_statement_context(), job).map(|_| ()).map_err(|error| error.to_string())

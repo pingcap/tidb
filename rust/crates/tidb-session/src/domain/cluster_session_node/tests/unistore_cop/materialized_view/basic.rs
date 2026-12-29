@@ -911,7 +911,9 @@ fn test_materialized_view_shadow_can_only_be_dropped_by_internal_cleanup() {
     assert_eq!(id_of(&stack, "__mv_shadow_cleanup"), shadow_id);
 
     let ddl = Arc::clone(&tk.domain_services().unwrap().ddl);
-    ddl.drop_materialized_view_shadow_table("test", "__mv_shadow_cleanup", &tk.ddl_statement_context()).unwrap();
+    // The session's text is still that of its last statement.
+    let context = tk.ddl_statement_context().with_ddl_query("drop table `__mv_shadow_cleanup`");
+    ddl.drop_materialized_view_shadow_table("test", "__mv_shadow_cleanup", &context).unwrap();
     assert!(stack.factory.catalog.get_latest().table_info_by_name("test", "__mv_shadow_cleanup").is_none());
     // Go `findLatestDDLHistoryJobID`.
     let rows: Vec<Vec<String>> = serde_json::from_str(

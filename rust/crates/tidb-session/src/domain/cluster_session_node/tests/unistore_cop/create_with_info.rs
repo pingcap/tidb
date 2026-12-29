@@ -32,7 +32,7 @@ fn test_create_table_with_info() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(2170)).unwrap();
     rows(&mut session, "use test");
-    let context = tidb_sessionctx::StmtContext::for_query();
+    let context = tidb_sessionctx::StmtContext::for_query().with_ddl_query("skip");
     stack
         .factory
         .ddl
@@ -92,7 +92,7 @@ fn test_batch_create_table() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(2171)).unwrap();
     rows(&mut session, "use test");
-    let context = tidb_sessionctx::StmtContext::for_query();
+    let context = tidb_sessionctx::StmtContext::for_query().with_ddl_query("skip");
     let mut infos = vec![
         table(0, "tables_1"),
         table(0, "tables_2"),
@@ -208,7 +208,7 @@ fn test_create_placement_policy_with_info() {
         &mut session,
         "create placement policy p LEARNERS=1 LEARNER_CONSTRAINTS=\"[+region=cn-west-1]\" FOLLOWERS=3 FOLLOWER_CONSTRAINTS=\"[+disk=ssd]\"",
     );
-    let context = tidb_sessionctx::StmtContext::for_query();
+    let context = tidb_sessionctx::StmtContext::for_query().with_ddl_query("skip");
     let old = policy(&stack, "p").unwrap();
     let with_settings = |name: &str, followers: u64, learner_constraints: &str| {
         let mut policy = old.clone();
@@ -351,7 +351,7 @@ fn test_create_table_with_br() {
             info,
             &involving_ref,
             config(OnExist::Error, false),
-            &tidb_sessionctx::StmtContext::for_query(),
+            &tidb_sessionctx::StmtContext::for_query().with_ddl_query("skip"),
         )
         .unwrap();
     // For BR execution, rebase is called twice, without changing the result.

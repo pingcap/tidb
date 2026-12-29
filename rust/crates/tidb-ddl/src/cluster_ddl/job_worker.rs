@@ -716,7 +716,7 @@ impl<S: MetaSnapshot> Worker<'_, S> {
         let job = &mut self.active.job;
         // Go `addDelRangeJob`: the keys the job left behind, recorded before
         // it moves to history, on a pooled session in their own transactions.
-        if crate::ddl_delete_range::job_need_gc(job) {
+        if job_need_gc(job) {
             crate::ddl_delete_range::add_del_range_job(session.pool.as_ref(), job)?;
         }
         match job.type_ {
@@ -765,4 +765,17 @@ impl<S: MetaSnapshot> Worker<'_, S> {
             error_count: job.error_count,
         }))
     }
+}
+
+/// Go `JobNeedGC`: whether a finished job left keys to delete.
+pub fn job_need_gc(job: &mut Job) -> bool {
+    let Some(gc) = action_spec::action_gc(job.type_) else { return false };
+    // A field or key that did not exist left nothing behind.
+    let nothing_dropped = job.warning.as_ref().is_some_and(|warning| {
+        tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY.equal(Some(&*warning.read()))
+    });
+    if !job.is_cancelled() && nothing_dropped {
+        return false;
+    }
+    (gc.need_gc)(job)
 }

@@ -51,6 +51,10 @@ pub trait DdlSessionContext: Send + Sync {
     fn ddl_sql_mode(&self) -> i64;
     /// The lexer's view of the SQL mode (`ANSI_QUOTES` and friends).
     fn sql_mode(&self) -> tidb_lexer::SqlMode;
+    /// Go `SessionVars.BuildParserConfig()`: the session's parser switches.
+    fn build_parser_config(&self) -> tidb_parser::ParserConfig {
+        tidb_parser::ParserConfig::default()
+    }
     /// The `QueryString` rewrite a partition statement's sugar recorded.
     fn ddl_query_rewrite(&self) -> Option<(String, String)>;
     /// Go `ctx.SetValue(sessionctx.QueryString, ...)`.
@@ -172,6 +176,10 @@ impl<T: DdlSessionContext + ?Sized> DdlSessionContext for std::sync::Arc<T> {
 
     fn in_restricted_sql(&self) -> bool {
         (**self).in_restricted_sql()
+    }
+
+    fn build_parser_config(&self) -> tidb_parser::ParserConfig {
+        (**self).build_parser_config()
     }
 
     fn table_lock_context(&self) -> Option<tidb_sessionctx::SessionTableLocks> {

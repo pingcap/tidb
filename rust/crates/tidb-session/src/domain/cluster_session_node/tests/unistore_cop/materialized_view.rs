@@ -3636,7 +3636,7 @@ fn test_flashback_table_materialized_views() {
     let context = tk.ddl_statement_context();
     ddl.create_materialized_view_shadow_table(schema_id, "test", shadow, &context).unwrap();
     check_unsupported(&mut tk, "mv_shadow", "materialized view shadow table");
-    ddl.drop_materialized_view_shadow_table("test", "mv_shadow", &context).unwrap();
+    ddl.drop_materialized_view_shadow_table("test", "mv_shadow", &context.with_ddl_query("skip")).unwrap();
     check_unsupported(&mut tk, "mv_shadow", "materialized view shadow table");
 
     must_exec_all(&mut tk, &["drop materialized view mv"]);
@@ -5589,7 +5589,8 @@ fn capture_ddl_job(session: &mut Session, sql: &str) -> tidb_ddl::JobWrapper {
 }
 
 /// Go `ExecutorForTest.DoDDLJobWrapper`.
-fn deliver_captured_job(session: &mut Session, job: tidb_ddl::JobWrapper) -> Result<(), String> {
+fn deliver_captured_job(session: &mut Session, mut job: tidb_ddl::JobWrapper) -> Result<(), String> {
+    job.job.query = "skip".into();
     let ddl = Arc::clone(&session.domain_services().unwrap().ddl);
     ddl.do_ddl_job_wrapper(&session.ddl_statement_context(), job).map(|_| ()).map_err(|error| error.to_string())
 }

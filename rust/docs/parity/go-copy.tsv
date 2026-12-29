@@ -776,6 +776,7 @@ same	tidb-ddl::close@backfilling_operators.rs tidb-ddl::close@backfilling_operat
 same	tidb-ddl::get_batch_table_scan_task tidb-ddl::get_batch_temp_index_scan_task	96
 same	tidb-ddl::get_split_idx_physical_start_and_other_idx_keys tidb-util-regionsplit::get_split_idx_physical_start_and_other_idx_keys	65
 same	tidb-ddl::inject_mock_dml_execution tidb-ddl::inject_mock_dml_execution_merging	54
+same	tidb-ddl::insert_drop_column_del_range tidb-ddl::insert_modify_column_del_range	108	Go has both, one per action; they read different job arguments
 same	tidb-ddl::read tidb-infoschema::read	34
 same	tidb-domain-core::drop@mod.rs tidb-domain-core::drop@mod.rs	55
 same	tidb-domain-core::drop@mod.rs tidb-domain-core::drop@ru_stats_writer.rs	55
@@ -1279,6 +1280,7 @@ words	tidb-ddl-ingest::create_dir tidb-disk::create_dir_all_0750	6
 words	tidb-ddl-ingest::create_dir tidb-extsort::create_sort_directory	6
 words	tidb-ddl::check_request@foreign_key.rs tidb-ddl::check_request@modify_column.rs	15
 words	tidb-ddl::drop_table_meta tidb-ddl::rollback_create_materialized_view	30	Go writes the two sequences apart: onDropTableOrView's last step and rollbackCreateMaterializedView, with their own log lines
+words	tidb-ddl::expected_mview_cutover_del_range_cnt tidb-ddl::insert_mview_cutover_del_range	7	Go has both: one inserts the ranges, the test check counts them independently
 words	tidb-ddl::internal_ddl_context tidb-ddl::split_context	2
 words	tidb-ddl::masking_policy_type_from_expr tidb-model::new	9
 words	tidb-ddl::on_drop_index tidb-ddl::plan_rollback_add_index	46
