@@ -282,6 +282,11 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 				fmt.Fprintf(stdout, "    HEAD ran 0 selected tests in ./%s; skipping package\n", pkg)
 				continue
 			}
+			if headRes.Outcome == pkgOutcomePartialPass {
+				fmt.Fprintf(stdout, "    HEAD skipped %v in ./%s; restricting base run to HEAD-passing tests %v\n",
+					headRes.SkippedTests, pkg, headRes.PassedTests)
+				pkgTests[pkg] = headRes.PassedTests
+			}
 			runnablePkgs = append(runnablePkgs, pkg)
 		}
 		if len(runnablePkgs) == 0 {
@@ -658,18 +663,57 @@ func fileMatchesBuildConstraints(filePath string, src []byte, activeTags map[str
 	return matchBuildFile(filePath, src, activeTags)
 }
 
-func exprHasCall(expr ast.Expr) bool {
-	found := false
-	ast.Inspect(expr, func(n ast.Node) bool {
-		if found {
-			return false
-		}
-		if _, ok := n.(*ast.CallExpr); ok {
-			found = true
-			return false
-		}
+var predeclaredTypes = map[string]bool{
+	"any": true, "bool": true, "byte": true, "comparable": true,
+	"complex64": true, "complex128": true, "error": true,
+	"float32": true, "float64": true,
+	"int": true, "int8": true, "int16": true, "int32": true, "int64": true,
+	"rune": true, "string": true,
+	"uint": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true, "uintptr": true,
+}
+
+func isTypeConversionCall(call *ast.CallExpr, declaredTypes map[string]bool) bool {
+	if len(call.Args) != 1 {
+		return false
+	}
+	fun := ast.Unparen(call.Fun)
+	switch x := fun.(type) {
+	case *ast.ArrayType, *ast.StructType, *ast.InterfaceType, *ast.MapType, *ast.ChanType, *ast.FuncType, *ast.StarExpr:
 		return true
-	})
+	case *ast.Ident:
+		return predeclaredTypes[x.Name] || declaredTypes[x.Name]
+	default:
+		return false
+	}
+}
+
+func exprHasCall(expr ast.Expr, declaredTypes map[string]bool) bool {
+	found := false
+	var walk func(ast.Node)
+	walk = func(node ast.Node) {
+		if node == nil || found {
+			return
+		}
+		ast.Inspect(node, func(n ast.Node) bool {
+			if found || n == nil {
+				return false
+			}
+			switch x := n.(type) {
+			case *ast.FuncLit:
+				// Creating an uncalled closure does not execute its body during init.
+				return false
+			case *ast.CallExpr:
+				if isTypeConversionCall(x, declaredTypes) {
+					walk(x.Args[0])
+					return false
+				}
+				found = true
+				return false
+			}
+			return true
+		})
+	}
+	walk(expr)
 	return found
 }
 
@@ -746,8 +790,10 @@ func filterTestsReferencingNewFailpoints(
 	}
 
 	fset := token.NewFileSet()
+	declaredTypes := map[string]bool{}
+	var parsedTestFiles []*ast.File
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), "_test.go") {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
 			continue
 		}
 		fullPath := filepath.Join(pkgDir, entry.Name())
@@ -759,6 +805,21 @@ func filterTestsReferencingNewFailpoints(
 		if parseErr != nil {
 			continue
 		}
+		for _, decl := range f.Decls {
+			if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.TYPE {
+				for _, spec := range gd.Specs {
+					if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name != nil {
+						declaredTypes[ts.Name.Name] = true
+					}
+				}
+			}
+		}
+		if strings.HasSuffix(entry.Name(), "_test.go") {
+			parsedTestFiles = append(parsedTestFiles, f)
+		}
+	}
+
+	for _, f := range parsedTestFiles {
 		for _, decl := range f.Decls {
 			switch d := decl.(type) {
 			case *ast.FuncDecl:
@@ -805,7 +866,7 @@ func filterTestsReferencingNewFailpoints(
 						scanNode(sym, val)
 						// Named package-level var initializers containing calls execute during
 						// package initialization even if no test reads the variable.
-						if d.Tok == token.VAR && sym != initSym && exprHasCall(val) {
+						if d.Tok == token.VAR && sym != initSym && exprHasCall(val, declaredTypes) {
 							scanNode(initSym, val)
 						}
 					}

@@ -257,7 +257,8 @@ func TestIndependent(t *testing.T) {}
 	}
 
 	// Executable named package-level var initializer (var reg = enableHelper()) must
-	// count as package-wide init dependency, whereas inert unused vars do not.
+	// count as package-wide init dependency, whereas inert conversions and uncalled
+	// closures do not.
 	varInitDir := t.TempDir()
 	varInitSrc := `package ddl
 
@@ -276,6 +277,53 @@ func TestReliesOnVarInit(t *testing.T) {}
 	)
 	if len(remVar) != 0 || !reflect.DeepEqual(skipVar, map[string][]string{"TestReliesOnVarInit": {"pkg/ddl/newInjectPoint"}}) {
 		t.Fatalf("var init filter = (rem=%v, skip=%v), want empty rem and skipped TestReliesOnVarInit", remVar, skipVar)
+	}
+
+	// Uncalled closure var and inert type conversions must NOT promote to package-wide <init>.
+	inertDir := t.TempDir()
+	inertSrc := `package ddl
+
+import "testing"
+
+type namedStr string
+
+var (
+	unusedClosure = func() { _ = enableFP() }
+	unusedStrConv = string("github.com/pingcap/tidb/pkg/ddl/newInjectPoint")
+	unusedBytes   = []byte("github.com/pingcap/tidb/pkg/ddl/newInjectPoint")
+	unusedNamed   = namedStr("github.com/pingcap/tidb/pkg/ddl/newInjectPoint")
+)
+
+func enableFP() string { return "github.com/pingcap/tidb/pkg/ddl/newInjectPoint" }
+func TestIndependentInert(t *testing.T) {}
+`
+	if err := os.WriteFile(filepath.Join(inertDir, "inert_test.go"), []byte(inertSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	remInert, skipInert := filterTestsReferencingNewFailpoints(
+		inertDir, "pkg/ddl", []string{"TestIndependentInert"}, got, buildTagSet("intest"),
+	)
+	if !reflect.DeepEqual(remInert, []string{"TestIndependentInert"}) || len(skipInert) != 0 {
+		t.Fatalf("inert var filter = (rem=%v, skip=%v), want [TestIndependentInert] and empty skip", remInert, skipInert)
+	}
+
+	// Immediately invoked closure and conversion wrapping a real call MUST promote to <init>.
+	iifeDir := t.TempDir()
+	iifeSrc := `package ddl
+
+import "testing"
+
+var iife = func() string { return "github.com/pingcap/tidb/pkg/ddl/newInjectPoint" }()
+func TestUnderIIFE(t *testing.T) {}
+`
+	if err := os.WriteFile(filepath.Join(iifeDir, "iife_test.go"), []byte(iifeSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	remIIFE, skipIIFE := filterTestsReferencingNewFailpoints(
+		iifeDir, "pkg/ddl", []string{"TestUnderIIFE"}, got, buildTagSet("intest"),
+	)
+	if len(remIIFE) != 0 || !reflect.DeepEqual(skipIIFE, map[string][]string{"TestUnderIIFE": {"pkg/ddl/newInjectPoint"}}) {
+		t.Fatalf("iife var filter = (rem=%v, skip=%v), want empty rem and skipped TestUnderIIFE", remIIFE, skipIIFE)
 	}
 }
 
@@ -599,5 +647,26 @@ func TestRunCLIEndToEnd(t *testing.T) {
 	code = runCLI(options{repo: repo, base: baseWithFPSHA, head: reuseFPSHA, timeout: 30 * time.Second}, &out, &errBuf)
 	if code != 1 || !strings.Contains(out.String(), "VERDICT: FAIL (FAKE-GREEN") {
 		t.Fatalf("expected FAIL(FAKE-GREEN) when failpoint already exists in unchanged base file, got code=%d\nout:\n%s\nerr:\n%s", code, out.String(), errBuf.String())
+	}
+
+	// 7. A test that skips on HEAD must NOT run on base and falsely verify REVERT-RED by failing on base.
+	mustGit("checkout", "-q", baseSHA)
+	mustWrite("calc/café.go", "package calc\n\nfunc Add(a, b int) int { return a + b }\n")
+	mustWrite("calc/calc_test.go", strings.Join([]string{
+		"package calc",
+		"import \"testing\"",
+		"func TestExisting(t *testing.T) {}",
+		"func TestPassWeak(t *testing.T) { if Add(2, 0) != 2 { t.Fatal(\"fail\") } }",
+		"func TestSkipOnHeadFailOnBase(t *testing.T) { if Add(2, 3) == 5 { t.Skip(\"skipped on head\") }; t.Fatal(\"base fail\") }",
+	}, "\n")+"\n")
+	mustGit("add", ".")
+	mustGit("commit", "-q", "-m", "head partial pass with skipped test")
+	partialHeadSHA := mustGit("rev-parse", "HEAD")
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(options{repo: repo, base: baseSHA, head: partialHeadSHA, timeout: 30 * time.Second}, &out, &errBuf)
+	if code != 1 || !strings.Contains(out.String(), "VERDICT: FAIL (FAKE-GREEN") || !strings.Contains(out.String(), "HEAD skipped [TestSkipOnHeadFailOnBase]") {
+		t.Fatalf("expected FAIL(FAKE-GREEN) restricting base to HEAD-passing tests, got code=%d\nout:\n%s\nerr:\n%s", code, out.String(), errBuf.String())
 	}
 }
