@@ -4316,20 +4316,26 @@ mod tests {
     #[test]
     fn pooled_stacks_unused_for_a_period_are_unmapped() {
         const SIZE: usize = STACK + 7 * 4096;
-        spawn(STACK, || burst(SIZE, 2 * STACK_CACHE_MAX)).unwrap().join().unwrap();
-        let pooled = pooled_stacks(SIZE);
-        assert!(pooled >= STACK_CACHE_MAX);
-        // The first trim after they arrived starts their period...
-        trim_stack_pool();
-        assert_eq!(pooled_stacks(SIZE), pooled);
-        // ...a burst within it uses some, which stay...
-        spawn(STACK, || burst(SIZE, STACK_CACHE_MAX + STACK_POOL_BATCH)).unwrap().join().unwrap();
-        trim_stack_pool();
-        let kept = pooled_stacks(SIZE);
-        assert!(kept > 0 && kept <= pooled, "{kept} of {pooled} pooled stacks kept after a smaller burst");
-        // ...and a period nothing ran in frees the rest.
-        trim_stack_pool();
-        assert_eq!(pooled_stacks(SIZE), 0);
+        // One goroutine runs it all. A joined goroutine's own stack goes back
+        // to its worker's cache only after `join` returned, and evicts pooled
+        // sizes from a full one: between two counts, more stacks than before.
+        let period = || {
+            burst(SIZE, 2 * STACK_CACHE_MAX);
+            let pooled = pooled_stacks(SIZE);
+            assert!(pooled >= STACK_CACHE_MAX);
+            // The first trim after they arrived starts their period...
+            trim_stack_pool();
+            assert_eq!(pooled_stacks(SIZE), pooled);
+            // ...a burst within it uses some, which stay...
+            burst(SIZE, STACK_CACHE_MAX + STACK_POOL_BATCH);
+            trim_stack_pool();
+            let kept = pooled_stacks(SIZE);
+            assert!(kept > 0 && kept <= pooled, "{kept} of {pooled} pooled stacks kept after a smaller burst");
+            // ...and a period nothing ran in frees the rest.
+            trim_stack_pool();
+            assert_eq!(pooled_stacks(SIZE), 0);
+        };
+        spawn(STACK, period).unwrap().join().unwrap();
     }
 
     /// A cache filled with one size's stacks still serves the next size:
