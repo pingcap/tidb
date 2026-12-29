@@ -636,4 +636,23 @@ func TestIndexAdvisorCreateIndexStmt(t *testing.T) {
 	require.Len(t, results, 1)
 	ddl := results[0][7].(string)
 	require.Equal(t, "CREATE INDEX idx_a ON t(a);", ddl)
+
+	// The statement names the database when the table is not in the current database.
+	tk.MustExec(`create database test2`)
+	tk.MustExec(`create table test2.t (a int, b int, c int)`)
+	results = tk.MustQuery(`recommend index run for "select a from test2.t where a=1"`).Rows()
+	require.Len(t, results, 1)
+	require.Equal(t, "test2", results[0][0])
+	ddl = results[0][7].(string)
+	require.Equal(t, "CREATE INDEX idx_a ON test2.t(a);", ddl)
+	tk.MustExec(ddl)
+	tk.MustQuery(`select table_schema from information_schema.statistics where table_name = 't' and index_name = 'idx_a'`).
+		Check(testkit.Rows("test2"))
+
+	tkNoDB := testkit.NewTestKit(t, store)
+	results = tkNoDB.MustQuery(`recommend index run for "select b from test.t where b=1"`).Rows()
+	require.Len(t, results, 1)
+	ddl = results[0][7].(string)
+	require.Equal(t, "CREATE INDEX idx_b ON test.t(b);", ddl)
+	tkNoDB.MustExec(ddl)
 }
