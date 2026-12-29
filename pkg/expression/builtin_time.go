@@ -2957,7 +2957,7 @@ func (du *baseDateArithmetical) getDateFromString(ctx EvalContext, args []Expres
 	}
 
 	tc := typeCtx(ctx)
-	date, err := types.ParseTime(tc, dateStr, dateTp, types.MaxFsp)
+	date, err := types.ParseTimeWithString(tc, types.HackedStr(dateStr), dateTp, types.MaxFsp)
 	if err != nil {
 		err = handleInvalidTimeError(ctx, err)
 		if err != nil {
@@ -2965,7 +2965,7 @@ func (du *baseDateArithmetical) getDateFromString(ctx EvalContext, args []Expres
 		}
 		return date, true, handleInvalidTimeError(ctx, err)
 	} else if sqlMode(ctx).HasNoZeroDateMode() && (date.Year() == 0 || date.Month() == 0 || date.Day() == 0) {
-		return types.ZeroTime, true, handleInvalidTimeError(ctx, types.ErrWrongValue.GenWithStackByArgs(types.DateTimeStr, dateStr))
+		return types.ZeroTime, true, handleInvalidTimeError(ctx, types.ErrWrongValue.GenWithStackByArgs(types.DateTimeStr, types.HackedStr(dateStr)))
 	}
 	return date, false, handleInvalidTimeError(ctx, err)
 }
@@ -3414,7 +3414,7 @@ func (du *baseDateArithmetical) vecGetDateFromString(b *baseBuiltinFunc, ctx Eva
 			dateTp = mysql.TypeDatetime
 		}
 
-		date, err := types.ParseTime(tc, dateStr, dateTp, types.MaxFsp)
+		date, err := types.ParseTimeWithString(tc, types.HackedStr(dateStr), dateTp, types.MaxFsp)
 		if err != nil {
 			err = handleInvalidTimeError(ctx, err)
 			if err != nil {
@@ -3422,7 +3422,7 @@ func (du *baseDateArithmetical) vecGetDateFromString(b *baseBuiltinFunc, ctx Eva
 			}
 			result.SetNull(i, true)
 		} else if sqlMode(ctx).HasNoZeroDateMode() && (date.Year() == 0 || date.Month() == 0 || date.Day() == 0) {
-			err = handleInvalidTimeError(ctx, types.ErrWrongValue.GenWithStackByArgs(types.DateTimeStr, dateStr))
+			err = handleInvalidTimeError(ctx, types.ErrWrongValue.GenWithStackByArgs(types.DateTimeStr, types.HackedStr(dateStr)))
 			if err != nil {
 				return err
 			}
