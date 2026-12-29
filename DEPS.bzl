@@ -4107,8 +4107,8 @@ def go_deps():
         name = "com_github_pingcap_kvproto",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/pingcap/kvproto",
-        sum = "h1:+qYWHA5QW97kec7OPvaNiJLiyDGtnFpzTgHHBVp035A=",
-        version = "v0.0.0-20261210054847-a97a75c2105a",
+        sum = "h1:vDLlyi4xtMrkcmkS97+EkD3PyeA6xeAe2X9j23i7d2Q=",
+        version = "v0.0.0-20261210065619-4a1a99dfdcdb",
     )
     go_repository(
         name = "com_github_pingcap_log",
@@ -4900,8 +4900,8 @@ def go_deps():
         build_tags = ["nextgen", "intest"],
         build_file_proto_mode = "disable_global",
         importpath = "github.com/tikv/pd/client",
-        sum = "h1:R0Ijy0sooyj8RzU0f8L0KfZ2raeI3rlXD+irzkPy4kE=",
-        version = "v0.0.0-20261208034717-d5c1ba0823cb",
+        sum = "h1:Dghbpz8ttaMoxKF2IiaqQHDTr1Lp2D269/gh0n1dRgs=",
+        version = "v0.0.0-20261228114637-ef26a3149eb6",
     )
     go_repository(
         name = "com_github_timakin_bodyclose",
