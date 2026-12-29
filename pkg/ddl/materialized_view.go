@@ -722,16 +722,6 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 		return err
 	}
 
-	if sel.Where != nil {
-		// Current-time functions can be folded within one statement, but their
-		// results can change between refreshes without producing any MLog rows.
-		currentTimeChecker := &mviewCurrentTimeChecker{}
-		ast.Walk(sel.Where, currentTimeChecker)
-		if currentTimeChecker.hasCurrentTime {
-			return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause must be deterministic")
-		}
-	}
-
 	// Validate Stage-1 query contract and ensure MV LOG columns cover query references.
 	queryAnalysis, err := validateCreateMaterializedViewQuery(
 		ctx,
@@ -1675,11 +1665,18 @@ func validateCreateMaterializedViewQuery(
 	}
 
 	if sel.Where != nil {
-		expr, err := buildMViewSingleTableExpr(sctx, baseTableName, fromAlias, baseTableInfo, sel.Where)
+		// Time-dependent functions can be folded within one statement, but their
+		// results can change between refreshes without producing any MLog rows.
+		currentTimeChecker := &mviewCurrentTimeChecker{}
+		ast.Walk(sel.Where, currentTimeChecker)
+		if currentTimeChecker.hasCurrentTime {
+			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause must be deterministic")
+		}
+		expr, timeDependent, err := buildMViewSingleTableExpr(sctx, baseTableName, fromAlias, baseTableInfo, sel.Where)
 		if err != nil {
 			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause is not supported")
 		}
-		if expression.CheckNonDeterministic(expr) {
+		if timeDependent || expression.CheckNonDeterministic(expr) {
 			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause must be deterministic")
 		}
 		for _, col := range collectColumnNamesInExpr(sel.Where) {
@@ -1865,20 +1862,32 @@ func extractSingleTableNameAndAliasFromSelect(sel *ast.SelectStmt) (*ast.TableNa
 	return tbl, ts.AsName, nil
 }
 
+type mviewWhereBuildContext struct {
+	expression.BuildContext
+	timeDependent bool
+}
+
+func (c *mviewWhereBuildContext) MarkTimeDependent() {
+	c.timeDependent = true
+}
+
+// buildMViewSingleTableExpr also reports time dependencies introduced during type resolution.
 func buildMViewSingleTableExpr(
 	sctx sessionctx.Context, baseTableName *ast.TableName, fromAlias ast.CIStr,
 	baseTableInfo *model.TableInfo, expr ast.ExprNode, opts ...expression.BuildOption,
-) (expression.Expression, error) {
+) (expression.Expression, bool, error) {
 	resolveTableName := baseTableName.Name
 	if fromAlias.L != "" {
 		resolveTableName = fromAlias
 	}
 	cols, names, err := expression.ColumnInfos2ColumnsAndNames(sctx.GetExprCtx(), baseTableName.Schema, resolveTableName, baseTableInfo.Cols(), baseTableInfo)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	opts = append(opts, expression.WithInputSchemaAndNames(expression.NewSchema(cols...), names, baseTableInfo))
-	return expression.BuildSimpleExpr(sctx.GetExprCtx(), expr, opts...)
+	ctx := &mviewWhereBuildContext{BuildContext: sctx.GetExprCtx()}
+	built, err := expression.BuildSimpleExpr(ctx, expr, opts...)
+	return built, ctx.timeDependent, err
 }
 
 func resolveMViewColumnName(col *ast.ColumnName, baseTableName *ast.TableName, fromAlias ast.CIStr, baseColMap map[string]*model.ColumnInfo) (string, error) {
@@ -1910,7 +1919,7 @@ func (c *mviewCurrentTimeChecker) Enter(node ast.Node) bool {
 		case ast.Now, ast.CurrentTimestamp, ast.LocalTime, ast.LocalTimestamp,
 			ast.Curdate, ast.CurrentDate, ast.UTCDate,
 			ast.Curtime, ast.CurrentTime, ast.UTCTime, ast.UTCTimestamp, ast.Sysdate,
-			ast.TiDBCurrentTso:
+			ast.TiDBCurrentTso, ast.TiDBBoundedStaleness:
 			c.hasCurrentTime = true
 		case ast.UnixTimestamp:
 			c.hasCurrentTime = len(fn.Args) == 0

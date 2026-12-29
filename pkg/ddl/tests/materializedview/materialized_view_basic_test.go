@@ -415,9 +415,9 @@ func TestCreateMaterializedViewRejectsTimeDependentWhere(t *testing.T) {
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("set time_zone = '+00:00'")
-	tk.MustExec("create table t_mv_time_where (g int not null, deadline datetime(6) not null)")
-	tk.MustExec("create materialized view log on t_mv_time_where (g, deadline)")
-	tk.MustExec("insert into t_mv_time_where values (1, '2020-01-01 00:00:00')")
+	tk.MustExec("create table t_mv_time_where (g int not null, deadline datetime(6) not null, tm time not null)")
+	tk.MustExec("create materialized view log on t_mv_time_where (g, deadline, tm)")
+	tk.MustExec("insert into t_mv_time_where values (1, '2020-01-01 00:00:00', '12:00:00')")
 
 	for i, predicate := range []string{
 		"deadline > now()",
@@ -437,6 +437,13 @@ func TestCreateMaterializedViewRejectsTimeDependentWhere(t *testing.T) {
 		"unix_timestamp() > 0",
 		"tidb_current_tso() > 0",
 		"deadline > tidb_parse_tso(tidb_current_tso())",
+		"deadline > tidb_bounded_staleness('2000-01-01', '2099-01-01')",
+		"deadline > cast(cast('00:00:00' as time) as datetime)",
+		"deadline > cast(tm as date)",
+		"deadline > cast(tm as datetime)",
+		"deadline > tm",
+		"deadline > cast('00:00:00' as time)",
+		"if(1, 1, deadline > cast(tm as datetime)) = 1",
 		"deadline > date_add(now(6), interval 1 day)",
 		"deadline > coalesce(now(6), deadline)",
 		"unix_timestamp(deadline) > unix_timestamp(now(6))",
@@ -451,6 +458,9 @@ func TestCreateMaterializedViewRejectsTimeDependentWhere(t *testing.T) {
 
 	for _, predicate := range []string{
 		"deadline > '2000-01-01'",
+		"deadline > cast('2000-01-01' as datetime)",
+		"cast(deadline as date) = '2020-01-01'",
+		"tm > cast('00:00:00' as time)",
 		"date_add(deadline, interval 1 day) > '2000-01-01'",
 		"unix_timestamp(deadline) > unix_timestamp('2000-01-01')",
 		"deadline > tidb_parse_tso(404411537129996288)",

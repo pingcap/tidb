@@ -540,6 +540,11 @@ func (c *castAsTimeFunctionClass) getFunction(ctx BuildContext, args []Expressio
 	case types.ETDuration:
 		sig = &builtinCastDurationAsTimeSig{bf}
 		sig.setPbCode(tipb.ScalarFuncSig_CastDurationAsTime)
+		// Converting TIME to a calendar date uses the statement's current date.
+		// Report the dependency before a constant argument can hide the cast.
+		if tracker, ok := ctx.(interface{ MarkTimeDependent() }); ok {
+			tracker.MarkTimeDependent()
+		}
 	case types.ETJson:
 		sig = &builtinCastJSONAsTimeSig{bf}
 		sig.setPbCode(tipb.ScalarFuncSig_CastJsonAsTime)
