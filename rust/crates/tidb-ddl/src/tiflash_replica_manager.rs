@@ -444,6 +444,7 @@ struct ReplicaTable {
     logical_available: bool,
 }
 
+/// Go `LoadTiFlashReplicaInfo` over every table with a replica.
 fn replica_tables(catalog: &tidb_infoschema::SessionExtendedInfoSchema) -> Vec<ReplicaTable> {
     let mut tables = Vec::new();
     for (_, table_infos) in catalog.list_tables_with_special_attribute(|t| t.tiflash_replica.is_some()) {
@@ -567,48 +568,52 @@ impl TiFlashReplicaManager {
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/BeforeRefreshTiFlashTickerLoop").is_some() {
                 return;
             }
-            if let Err(error) = self.poll_once() {
-                // Go: a `*infosync.MockTiFlashError` is suppressed -- a test
-                // without TiFlash set up no MockTiFlash.
-                if error != tidb_domain_infosync::tiflash_manager::MOCK_TIFLASH_NOT_ACCESSIBLE {
-                    tidb_ddl_logutil::ddl_logger()
-                        .warn("refreshTiFlashTicker returns error", &[zap_error(&error)]);
-                }
-            }
-            if tidb_config_kerneltype::is_next_gen() && self.ddl.is_owner() {
-                let tick = self.state.lock().expect("TiFlash poll state").ctx.poll_counter;
-                self.refresh_tiflash_placement_rules(&self.catalog.get_latest(), tick);
-            }
+            self.poll_round();
         })
     }
 
-    /// Go `infosync.UpdateTiFlashProgressCache`.
-    fn record_progress(&self, _state: &mut PollState, id: i64, progress: f64) {
-        tidb_domain_infosync::tiflash_manager::update_tiflash_progress_cache(id, progress);
-    }
-
-    /// One poll pass: sync placement rules for replica tables, then flip
-    /// availability for tables whose learners are all in place.
-    fn poll_once(&self) -> Result<(), String> {
-        // Go: the TiFlash rule group's config is set until it succeeds once,
-        // retried a minute after a failure, owner or not.
-        {
-            let mut state = self.state.lock().expect("TiFlash poll state");
-            let now = std::time::Instant::now();
-            if !state.has_set_tiflash_group && state.next_set_tiflash_group_time.is_none_or(|next| now >= next) {
-                match tidb_domain_infosync::tiflash_manager::set_tiflash_group_config() {
-                    Ok(()) => state.has_set_tiflash_group = true,
-                    Err(error) => {
-                        tidb_ddl_logutil::ddl_logger().warn("SetTiFlashGroupConfig failed", &[zap_error(&error)]);
-                        state.next_set_tiflash_group_time = Some(now + Duration::from_secs(60));
-                    }
-                }
-            }
-        }
+    /// One round of Go `PollTiFlashRoutine`.
+    fn poll_round(&self) {
+        self.set_tiflash_group_config();
         if !self.ddl.is_owner() {
             tidb_domain_infosync::tiflash_manager::clean_tiflash_progress_cache();
-            return Ok(());
+            return;
         }
+        if let Err(error) = self.refresh_tiflash_ticker() {
+            // Go: a `*infosync.MockTiFlashError` is suppressed -- a test
+            // without TiFlash set up no MockTiFlash.
+            if error != tidb_domain_infosync::tiflash_manager::MOCK_TIFLASH_NOT_ACCESSIBLE {
+                tidb_ddl_logutil::ddl_logger()
+                    .warn("refreshTiFlashTicker returns error", &[zap_error(&error)]);
+            }
+        }
+        if tidb_config_kerneltype::is_next_gen() {
+            let tick = self.state.lock().expect("TiFlash poll state").ctx.poll_counter;
+            self.refresh_tiflash_placement_rules(&self.catalog.get_latest(), tick);
+        }
+    }
+
+    /// "Once `SetTiFlashGroupConfig` succeed, we do not need to invoke it
+    /// again. If failed, we should retry it util success.", a minute later,
+    /// owner or not.
+    fn set_tiflash_group_config(&self) {
+        let mut state = self.state.lock().expect("TiFlash poll state");
+        let now = std::time::Instant::now();
+        if state.has_set_tiflash_group || state.next_set_tiflash_group_time.is_some_and(|next| now < next) {
+            return;
+        }
+        match tidb_domain_infosync::tiflash_manager::set_tiflash_group_config() {
+            Ok(()) => state.has_set_tiflash_group = true,
+            Err(error) => {
+                tidb_ddl_logutil::ddl_logger().warn("SetTiFlashGroupConfig failed", &[zap_error(&error)]);
+                state.next_set_tiflash_group_time = Some(now + Duration::from_secs(60));
+            }
+        }
+    }
+
+    /// Go `refreshTiFlashTicker`: the progress of every replica that is not
+    /// available yet, and its new status when it is.
+    fn refresh_tiflash_ticker(&self) -> Result<(), String> {
         let catalog = self.catalog.get_latest();
         let mut state = self.state.lock().expect("TiFlash poll state");
         if state.ctx.poll_counter % 5 == 0 {
@@ -626,17 +631,12 @@ impl TiFlashReplicaManager {
         state.ctx.poll_counter += 1;
         let stores = state.ctx.tiflash_stores.clone();
         let tikv_stores = state.ctx.tikv_stores.clone();
-        let cse = &tidb_config::config_tree::config::get_global_config().cse;
-        let check_tiflash = cse.is_tiflash_enabled();
-        let check_columnar = cse.is_columnar_store_enabled();
-        // Collect EVERY replica-carrying table first: the rule pass needs the
-        // full desired set (available tables keep their rule too), while the
-        // progress pass only advances not-yet-available ones.
-        let replica_tables = replica_tables(&catalog);
-        if stores.is_empty() && replica_tables.is_empty() {
-            return Ok(());
-        }
+        let (check_tiflash, check_columnar) = {
+            let cse = &tidb_config::config_tree::config::get_global_config().cse;
+            (cse.is_tiflash_enabled(), cse.is_columnar_store_enabled())
+        };
         poll_available_table_progress(&catalog, &mut state.ctx);
+        let replica_tables = replica_tables(&catalog);
         // Go `refreshTiFlashTicker`: a test waits while a physical table the
         // poller collected is in neither the table nor the partition map yet.
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/waitForAddPartition", |val| {
@@ -680,8 +680,10 @@ impl TiFlashReplicaManager {
             let mut columnar_progress = 1.0;
             if check_tiflash {
                 // Collect the replica progress for this table from TiFlash stores.
-                match self.progress(table_id, count, &stores) {
-                    Ok((avail_progress, progress)) => {
+                match tidb_domain_infosync::tiflash_manager::tiflash_replica_manager()
+                    .calculate_tiflash_progress(table_id, count, &stores)
+                {
+                    Ok((progress, avail_progress)) => {
                         tiflash_avail_progress = avail_progress;
                         tiflash_progress = progress;
                         tidb_ddl_logutil::ddl_logger().debug(
@@ -734,7 +736,7 @@ impl TiFlashReplicaManager {
                 "github.com/pingcap/tidb/pkg/ddl/PollTiFlashReplicaStatusReplaceCurAvailableValue",
                 |val| available = val.bool(),
             );
-            self.record_progress(&mut state, table_id, full_progress);
+            tidb_domain_infosync::tiflash_manager::update_tiflash_progress_cache(table_id, full_progress);
             // Go: keep the table in backoff until all replicas are built.
             if full_progress == 1.0 {
                 state.ctx.backoff.remove(table_id);
@@ -854,19 +856,6 @@ impl TiFlashReplicaManager {
             }
         }
     }
-
-    /// Go `infosync.CalculateTiFlashProgress`: `(one-replica progress, full
-    /// progress)`.
-    fn progress(
-        &self,
-        table_id: i64,
-        replica_count: u64,
-        stores: &[pd_http::StoreInfo],
-    ) -> Result<(f64, f64), String> {
-        let (full, one) = tidb_domain_infosync::tiflash_manager::tiflash_replica_manager()
-            .calculate_tiflash_progress(table_id, replica_count, stores)?;
-        Ok((one, full))
-    }
 }
 
 impl Drop for TiFlashReplicaManager {
@@ -947,6 +936,12 @@ mod tests {
         })));
         TiFlashReplicaManager::new(catalog, ddl)
     }
+    /// Go `infosync.CalculateTiFlashProgress`: `(full, one replica)`.
+    fn progress(table_id: i64, replica_count: u64, stores: &[pd_http::StoreInfo]) -> Result<(f64, f64), String> {
+        tidb_domain_infosync::tiflash_manager::tiflash_replica_manager()
+            .calculate_tiflash_progress(table_id, replica_count, stores)
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tidb_goruntime::sync::Mutex;
@@ -1010,17 +1005,17 @@ mod tests {
         let ddl = Arc::new(Ddl::default());
         let calls = Arc::new(AtomicUsize::new(0));
         let poller = manager(ddl.clone(), calls.clone());
-        poller.poll_once().unwrap();
+        poller.poll_round();
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
             "followers must not poll or publish"
         );
         ddl.owner.store(true, Ordering::SeqCst);
-        poller.poll_once().unwrap();
+        poller.poll_round();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         ddl.owner.store(false, Ordering::SeqCst);
-        poller.poll_once().unwrap();
+        poller.poll_round();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -1031,7 +1026,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let poller = manager(ddl, calls.clone());
         for tick in 0..11 {
-            poller.poll_once().unwrap();
+            poller.refresh_tiflash_ticker().unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), tick / 5 + 1);
         }
     }
@@ -1056,13 +1051,13 @@ mod tests {
             ddl,
             pd_http_client("127.0.0.1:1"),
         );
-        assert!(poller.poll_once().is_err());
-        assert!(poller.poll_once().is_err());
+        assert!(poller.refresh_tiflash_ticker().is_err());
+        assert!(poller.refresh_tiflash_ticker().is_err());
         for _ in 0..5 {
-            poller.poll_once().unwrap();
+            poller.refresh_tiflash_ticker().unwrap();
         }
         assert_eq!(calls.load(Ordering::SeqCst), 3);
-        poller.poll_once().unwrap();
+        poller.refresh_tiflash_ticker().unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
@@ -1188,7 +1183,7 @@ mod tests {
         ddl.owner.store(true, Ordering::SeqCst);
         let poller = fixture_manager(&http, ddl, &[]);
         poller.catalog.upsert((*image).clone());
-        poller.poll_once().unwrap();
+        poller.refresh_tiflash_ticker().unwrap();
         // Go's classic poller sets no rule: the DDL jobs do.
         assert!(!http
             .requests
@@ -1204,12 +1199,12 @@ mod tests {
         let ddl = Arc::new(Ddl::default());
         ddl.owner.store(true, Ordering::SeqCst);
         let poller = fixture_manager(&http, ddl.clone(), &[(7, true)]);
-        poller.poll_once().unwrap();
+        poller.refresh_tiflash_ticker().unwrap();
         assert_eq!(
             tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(7),
             None
         );
-        poller.poll_once().unwrap();
+        poller.refresh_tiflash_ticker().unwrap();
         assert_eq!(
             tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(7),
             Some(0.5)
@@ -1219,7 +1214,7 @@ mod tests {
             "full progress does not revoke usability"
         );
         ddl.owner.store(false, Ordering::SeqCst);
-        poller.poll_once().unwrap();
+        poller.poll_round();
         assert_eq!(
             tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(7),
             None,
@@ -1257,9 +1252,9 @@ mod tests {
             )));
             TiFlashReplicaManager::new(replica_catalog(&[(66661, false)]), ddl)
         };
-        poller.poll_once().unwrap();
+        poller.refresh_tiflash_ticker().unwrap();
         assert_eq!(tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(66661), Some(0.5));
-        poller.poll_once().unwrap();
+        poller.refresh_tiflash_ticker().unwrap();
         assert_eq!(
             http.requests
                 .lock()
@@ -1282,11 +1277,11 @@ mod tests {
                 successful_response(path)
             }
         });
-        let poller = fixture_manager(&http, Arc::new(Ddl::default()), &[]);
+        let _poller = fixture_manager(&http, Arc::new(Ddl::default()), &[]);
         let mut store = http.store();
-        assert!(poller.progress(7, 2, &[store.clone()]).is_err());
+        assert!(progress(7, 2, &[store.clone()]).is_err());
         store.store.state_name = "Offline".to_owned();
-        assert_eq!(poller.progress(7, 2, &[store]).unwrap(), (0.0, 0.0));
+        assert_eq!(progress(7, 2, &[store]).unwrap(), (0.0, 0.0));
     }
 
     /// Go helper.TestComputeTiFlashStatus: the first line is a count, not a region.
@@ -1514,7 +1509,7 @@ mod tests {
         let ddl = Arc::new(Ddl::default());
         ddl.owner.store(true, Ordering::SeqCst);
         fixture_manager(&http, ddl.clone(), &[(7, true), (8, false)])
-            .poll_once()
+            .refresh_tiflash_ticker()
             .unwrap();
         assert_eq!(*ddl.updates.lock().unwrap(), vec![(8, true)]);
         assert!(
@@ -1653,7 +1648,7 @@ mod tests {
                 ddl.clone(),
                 pd_http_client(&http.address),
             );
-            poller.poll_once().unwrap();
+            poller.refresh_tiflash_ticker().unwrap();
             let asked = |prefix: &str| {
                 http.requests
                     .lock()
@@ -1760,11 +1755,10 @@ mod tests {
                 successful_response(path)
             }
         });
-        let poller = fixture_manager(&http, Arc::new(Ddl::default()), &[]);
-        assert_eq!(poller.progress(7, 2, &[http.store()]).unwrap(), (1.0, 0.5));
+        let _poller = fixture_manager(&http, Arc::new(Ddl::default()), &[]);
+        assert_eq!(progress(7, 2, &[http.store()]).unwrap(), (0.5, 1.0));
         assert_eq!(
-            poller
-                .progress(7, 1, &[http.store(), http.store()])
+            progress(7, 1, &[http.store(), http.store()])
                 .unwrap(),
             (1.0, 1.0)
         );
@@ -1818,8 +1812,8 @@ mod tests {
                 successful_response(path)
             }
         });
-        let poller = fixture_manager(&http, Arc::new(Ddl::default()), &[]);
-        assert_eq!(poller.progress(7, 2, &[http.store()]).unwrap(), (1.0, 0.5),);
+        let _poller = fixture_manager(&http, Arc::new(Ddl::default()), &[]);
+        assert_eq!(progress(7, 2, &[http.store()]).unwrap(), (0.5, 1.0),);
     }
 
     #[test]
@@ -1831,8 +1825,8 @@ mod tests {
                 successful_response(path)
             }
         });
-        let poller = fixture_manager(&http, Arc::new(Ddl::default()), &[]);
-        assert!(poller.progress(7, 2, &[http.store()]).is_err());
+        let _poller = fixture_manager(&http, Arc::new(Ddl::default()), &[]);
+        assert!(progress(7, 2, &[http.store()]).is_err());
     }
 
     #[test]

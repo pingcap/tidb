@@ -153,9 +153,6 @@ fn transit_one_job_step(
     )?;
     let mut state = sessions.schema_state(job_id, true)?;
     configure(&mut state);
-    if let Some(sync) = tidb_ddl::cluster_ddl::schema_sync_before_step(
-        store, &state, &state.delivered_job.job.as_ref().unwrap().read(),
-    )? { return Ok(sync); }
     let mut plan = tidb_ddl::cluster_ddl::transit_one_job_step(
         store,
         ts,
@@ -169,11 +166,23 @@ fn transit_one_job_step(
 }
 
 
+/// The published version of the job that Go `transitOneJobStepAndWaitSync`
+/// waits for before the job's next step.
+fn mdl_version(store: &mut MetaStore, job_id: i64) -> Option<i64> {
+    let row_ids = store.row_ids.clone();
+    let state = tidb_session::ddl_session_pool::recorded::RecordedDdlSession::new(store, row_ids)
+        .unwrap()
+        .schema_state(job_id, true)
+        .unwrap();
+    tidb_ddl::cluster_ddl::get_mdl_ver(&state.worker, job_id).unwrap()
+}
+
 fn plan_worker_step(
     store: &mut MetaStore,
     job_id: i64,
     ts: u64,
 ) -> Result<PersistedDdlJobStep, DdlPlanError> {
+    assert_eq!(mdl_version(store, job_id), None, "a previous MDL barrier is still pending");
     match transit_one_job_step(
         store,
         job_id,
@@ -183,7 +192,6 @@ fn plan_worker_step(
     )? {
         PersistedDdlJobPlan::Step(step) => Ok(step),
         PersistedDdlJobPlan::Paused => panic!("paused job has no worker transaction"),
-        PersistedDdlJobPlan::SchemaSync { .. } => panic!("a previous MDL barrier is still pending"),
         PersistedDdlJobPlan::Reorg(_) => panic!("a reorganization runs outside the worker step"),
     }
 }
@@ -543,20 +551,11 @@ fn persisted_catalog_actions_share_sync_and_history_lifecycle() {
             let mut registration = Vec::new();
             sessions.append_mutations(&mut registration).unwrap();
             apply_mutations(store, &registration);
-            match transit_one_job_step(
-                store,
-                job.id,
-                11_000,
-                |_| {},
-                &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT,
-            )
-            .unwrap()
-            {
-                PersistedDdlJobPlan::SchemaSync { version, .. } => {
-                    assert_eq!(version, step.write.schema_version)
-                }
-                _ => panic!("a restarted owner must recover MDL before advancing"),
-            }
+            assert_eq!(
+                mdl_version(store, job.id),
+                Some(step.write.schema_version),
+                "a restarted owner must recover MDL before advancing"
+            );
             // Go `cleanMDLInfo`.
             let mdl_rows = |store: &mut MetaStore| {
                 recorded(store)
@@ -797,11 +796,10 @@ fn the_step_barrier_leaves_the_next_schema_version_to_the_syncer() {
         .unwrap()
         .schema_state(job.id, true)
         .unwrap();
-    let delivered = state.delivered_job.job.as_ref().unwrap().read().clone();
     let step = plan_worker_step(&mut store, job.id, 10_000).unwrap();
     apply(&mut store, &step.write);
     state.info_cache = Some(std::sync::Arc::clone(&cache));
-    tidb_ddl::cluster_ddl::schema_sync_before_step(&mut store, &state, &delivered).unwrap();
+    tidb_ddl::cluster_ddl::get_mdl_ver(&state.worker, job.id).unwrap();
     match cache.reload_with_ts(&mut store, &cache.get_latest()).unwrap() {
         tidb_infoschema_issyncer::catalog_reload::ReloadedCatalog::Diffs { changes, .. } => {
             assert!(changes.phy_tbl_ids.contains(&971), "{:?}", changes.phy_tbl_ids);
@@ -1697,22 +1695,12 @@ fn persisted_check_cancellation_restores_metadata_before_history() {
                 }
                 let mdl = step.write.mdl_info_update.unwrap();
                 register_mdl(&mut store, &mdl, job.id, step.write.schema_version, "owner");
-                assert!(matches!(
-                    transit_one_job_step(
-                        &mut store,
-                        job.id,
-                        20_000,
-                        |_| {},
-                        &|| 512,
-                    )
-                    .unwrap(),
-                    PersistedDdlJobPlan::SchemaSync { .. }
-                ));
+                assert_eq!(mdl_version(&mut store, job.id), Some(step.write.schema_version));
                 let PersistedDdlJobPlan::Step(done) = transit_one_job_step(
                     &mut store,
                     job.id,
                     30_000,
-                    |state| state.synced_version = Some(step.write.schema_version),
+                    |_| {},
                     &|| 512,
                 )
                 .unwrap() else {
@@ -2002,11 +1990,9 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
         let version = catalog.schema_meta_version();
         register_mdl(&mut store, &mdl, job.id, version, "owner");
         let before = store.pairs.clone();
-        assert!(
-            matches!(
-                transit_one_job_step(&mut store, job.id, 9_000, |_| {}, &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT).unwrap(),
-                PersistedDdlJobPlan::SchemaSync { version: actual, .. } if actual == version
-            ),
+        assert_eq!(
+            mdl_version(&mut store, job.id),
+            Some(version),
             "{action}: acknowledge the previous publication before pausing"
         );
         assert_eq!(store.pairs, before);
@@ -2014,7 +2000,7 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
             &mut store,
             job.id,
             10_000,
-            |state| state.synced_version = Some(version),
+            |_| {},
             &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT,
         )
         .unwrap() else {
@@ -2082,7 +2068,7 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
                 &mut store,
                 job.id,
                 20_000,
-                |state| state.synced_version = Some(version),
+                |_| {},
                 &|| { tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT },
             )
             .unwrap(),
@@ -2092,11 +2078,9 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
             store.pairs, before,
             "{action}: repeated pause has no writes"
         );
-        assert!(
-            matches!(
-                transit_one_job_step(&mut store, job.id, 30_000, |_| {}, &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT).unwrap(),
-                PersistedDdlJobPlan::SchemaSync { version: actual, .. } if actual == version
-            ),
+        assert_eq!(
+            mdl_version(&mut store, job.id),
+            Some(version),
             "{action}: replacement owner must recover an uncleaned MDL row"
         );
         exec_sql(&mut store, &mdl.clean_sql(job.id, "owner"));
@@ -2892,9 +2876,6 @@ pub(crate) fn run_inserted_job(
                 continue;
             }
             PersistedDdlJobPlan::Paused => panic!("paused job has no worker transaction"),
-            PersistedDdlJobPlan::SchemaSync { .. } => {
-                panic!("a previous MDL barrier is still pending")
-            }
         };
         outcomes.clear();
         apply(store, &step.write);

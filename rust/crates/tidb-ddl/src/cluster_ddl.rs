@@ -220,18 +220,13 @@ fn check_not_cached(table: &TableInfo, operation: &str) -> Result<(), TerrorErro
     Ok(())
 }
 
-/// Schema acknowledgements belong to one owner run, like Go jobContext. A new
-/// owner starts without acknowledgements and recovers durable schema state.
+/// What one delivery of a job keeps between its steps (Go `jobContext`).
 #[derive(Clone, Debug)]
 pub struct DdlJobSchemaState {
     /// Go `deliveryJob`'s `jobW`, refreshed by the scheduler between steps.
     pub delivered_job: tidb_model::JobW,
     /// Go IsMDLEnabled, including the next-generation kernel override.
     pub mdl_enabled: bool,
-    /// Last version acknowledged by this owner run.
-    pub synced_version: Option<i64>,
-    /// Version committed by this run that still needs acknowledgement.
-    pub pending_version: Option<i64>,
     /// The reorganizations and checks this owner run finished since the
     /// job's last committed step, oldest first (Go `reorgCtx.doneCh`, and the
     /// checks Go runs inside the step: a multi-schema step that publishes
@@ -262,8 +257,6 @@ impl DdlJobSchemaState {
         Self {
             delivered_job,
             mdl_enabled,
-            synced_version: None,
-            pending_version: None,
             reorg: Vec::new(),
             worker,
             step_kv_context: None,
@@ -272,26 +265,20 @@ impl DdlJobSchemaState {
             step_started: std::time::Instant::now(),
         }
     }
+
+    /// The job's `mysql.tidb_mdl_info` row, when metadata locks are on.
+    pub(crate) fn mdl_info_update(&self, job: &tidb_model::Job) -> Option<MdlInfoUpdate> {
+        self.mdl_enabled.then(|| MdlInfoUpdate {
+            omit_owner_id: tidb_metadef::is_system_related_db(&job.schema_name.to_string().go_to_lower()),
+        })
+    }
 }
 
-/// A persisted job cannot advance while its previous schema publication is
-/// unacknowledged. Go's scheduler recovers this barrier before calling a worker.
+/// What one step of a persisted job does.
 #[derive(Clone, Debug)]
 pub enum PersistedDdlJobPlan {
     /// Release the worker without finishing the job or rewriting its row.
     Paused,
-    /// Resume schema synchronization before another action or history write.
-    SchemaSync {
-        /// Committed version, or the latest nonempty diff on non-MDL recovery.
-        version: i64,
-        /// MDL-only durable table scope to clean after acknowledgement.
-        mdl_info: Option<MdlInfoUpdate>,
-        /// Non-MDL recovery republishes the latest version before waiting.
-        publish_version: bool,
-        /// The job as its last step left it, which Go's
-        /// `afterWaitSchemaSynced` call receives.
-        job: Box<tidb_model::Job>,
-    },
     /// One action or history transaction, planned from the current active row.
     Step(PersistedDdlJobStep),
     /// A reorganization the owner runs in its own transactions before it
@@ -346,90 +333,21 @@ pub use recover_table::{
     SnapshotMetaAt,
 };
 
-/// Go `transitOneJobStepAndWaitSync`: recover the schema barrier before
-/// entering `worker.transitOneJobStep` and opening its transaction.
-pub fn schema_sync_before_step<S: MetaSnapshot>(
-    snapshot: &mut S,
-    schema_state: &DdlJobSchemaState,
-    job: &tidb_model::Job,
-) -> Result<Option<PersistedDdlJobPlan>, DdlPlanError> {
-    // Go's barrier reads no schema at the step's snapshot.
-    let active = tidb_ddl_systable::ddl_job_table::ActiveDdlJob::from_job(job.clone());
-    recover_schema_before_step(snapshot, &active, schema_state, true).map(|(_, sync)| sync)
-}
-
-fn recover_schema_before_step<S: MetaSnapshot>(
-    snapshot: &mut S,
-    active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    schema_state: &DdlJobSchemaState,
-    check_barrier: bool,
-) -> Result<(Option<MdlInfoUpdate>, Option<PersistedDdlJobPlan>), DdlPlanError> {
-    let ddl_job_id = active.job.id;
-    let mdl_info = if schema_state.mdl_enabled {
-        let info = MdlInfoUpdate {
-            omit_owner_id: tidb_metadef::is_system_related_db(&active.job.schema_name.to_string().go_to_lower()),
-        };
-        if !check_barrier { return Ok((Some(info), None)); }
-        // Go `sysTblMgr.GetMDLVer` on the scheduler's session pool.
-        let pool = schema_state.worker.sess_pool.sess_pool().ok_or_else(||
-            DdlPlanError::Encode("the DDL session pool has no sessions".to_owned()))?;
-        let mdl_ver = tidb_ddl_systable::Manager::get_mdl_ver(
-            &tidb_ddl_systable::SystemTableManager::new(pool), ddl_job_id,
-        );
-        match mdl_ver {
-            Ok(version) if Some(version) != schema_state.synced_version => {
-                return Ok((None, Some(PersistedDdlJobPlan::SchemaSync {
-                    version,
-                    mdl_info: Some(info),
-                    publish_version: false,
-                    job: Box::new(active.job.clone()),
-                })));
-            }
-            Ok(_) => {}
-            Err(tidb_ddl_systable::SystemTableManagerError::NotFound) => {}
-            Err(error) => {
-                tidb_ddl_logutil::ddl_logger()
-                    .with_fields(&[tidb_log::Field::new("jobID", tidb_log::Value::I64(ddl_job_id))])
-                    .warn("check MDL info failed", &[tidb_logutil::zap_error(&error)]);
-                return Err(DdlPlanError::Encode(error.to_string()));
-            }
+/// Go `sysTblMgr.GetMDLVer` on the scheduler's session pool: the version a
+/// step of the job published that no owner has seen synchronized yet.
+pub fn get_mdl_ver(worker: &DdlStepWorker, ddl_job_id: i64) -> Result<Option<i64>, DdlPlanError> {
+    let pool = worker
+        .sess_pool
+        .sess_pool()
+        .ok_or_else(|| DdlPlanError::Encode("the DDL session pool has no sessions".to_owned()))?;
+    match tidb_ddl_systable::Manager::get_mdl_ver(&tidb_ddl_systable::SystemTableManager::new(pool), ddl_job_id) {
+        Ok(version) => Ok(Some(version)),
+        Err(tidb_ddl_systable::SystemTableManagerError::NotFound) => Ok(None),
+        Err(error) => {
+            job_logger(ddl_job_id).warn("check MDL info failed", &[tidb_logutil::zap_error(&error)]);
+            Err(DdlPlanError::Encode(error.to_string()))
         }
-        Some(info)
-    } else {
-        if !check_barrier { return Ok((None, None)); }
-        // Go waitVersionSyncedWithoutMDL recovers from a fresh snapshot, not
-        // from an MDL row or merely the job's possibly older LastSchemaVersion.
-        let can_sync = matches!(
-            active.job.state,
-            JobState::RUNNING | JobState::ROLLINGBACK | JobState::DONE | JobState::ROLLBACK_DONE
-        );
-        if can_sync {
-            if let Some(version) = schema_state.pending_version {
-                return Ok((None, Some(PersistedDdlJobPlan::SchemaSync {
-                    version,
-                    mdl_info: None,
-                    publish_version: false,
-                    job: Box::new(active.job.clone()),
-                })));
-            }
-            if schema_state.synced_version.is_none() && active.job.last_schema_version > 0 {
-                // Go `waitVersionSyncedWithoutMDL`: the fresh snapshot's
-                // `GetSchemaVersionWithNonEmptyDiff`.
-                let version =
-                    tidb_infoschema_issyncer::catalog_reload::get_schema_version_with_non_empty_diff(snapshot)?;
-                if version > 0 {
-                    return Ok((None, Some(PersistedDdlJobPlan::SchemaSync {
-                        version,
-                        mdl_info: None,
-                        publish_version: true,
-                        job: Box::new(active.job.clone()),
-                    })));
-                }
-            }
-        }
-        None
-    };
-    Ok((mdl_info, None))
+    }
 }
 
 /// Go `jobCtx.logger`: `DDLLogger().With(zap.Int64("jobID", jobID))`.

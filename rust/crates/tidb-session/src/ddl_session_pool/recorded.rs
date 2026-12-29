@@ -118,6 +118,7 @@ impl RecordedDdlSession {
                     tidb_store_driver_txn::meta_txn::MetaStore::new(std::sync::Arc::new(self.opener.clone()), Duration::from_secs(20)),
                 ))),
                 seq_allocator: Default::default(),
+                unsynced_jobs: Default::default(),
                 advisory_locks: Default::default(),
             },
         ))
