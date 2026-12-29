@@ -986,3 +986,37 @@ func TestUniqueGlobalIndexKeyWithNullValues(t *testing.T) {
 			"legacy (v0) global index key should NOT contain partition ID flag")
 	}
 }
+
+func TestDecodeHandleToDatumMapWithCollate(t *testing.T) {
+	ft := types.NewFieldType(mysql.TypeVarchar)
+	ft.SetCharset("utf8mb4")
+	ft.SetCollate("utf8mb4_general_ci")
+	columns := map[int64]*types.FieldType{1: ft}
+	encoded, err := codec.NewEncoder(false).EncodeKey(time.UTC, nil, types.NewStringDatum("SourceValue"))
+	require.NoError(t, err)
+	handle, err := kv.NewCommonHandle(encoded)
+	require.NoError(t, err)
+
+	originalMode := collate.NewCollationEnabled()
+	t.Cleanup(func() { collate.SetNewCollationEnabledForTest(originalMode) })
+	for _, processMode := range []bool{false, true} {
+		collate.SetNewCollationEnabledForTest(processMode)
+		t.Run(fmt.Sprintf("processMode=%t", processMode), func(t *testing.T) {
+			row, err := DecodeHandleToDatumMapWithCollate(handle, []int64{1}, columns, time.UTC, nil, false)
+			require.NoError(t, err)
+			require.Contains(t, row, int64(1))
+			value := row[1]
+			require.Equal(t, "SourceValue", value.GetString())
+
+			restored := map[int64]types.Datum{1: types.NewStringDatum("OriginalCase")}
+			row, err = DecodeHandleToDatumMapWithCollate(handle, []int64{1}, columns, time.UTC, restored, true)
+			require.NoError(t, err)
+			value = row[1]
+			require.Equal(t, "OriginalCase", value.GetString())
+
+			row, err = DecodeHandleToDatumMapWithCollate(handle, []int64{1}, columns, time.UTC, nil, true)
+			require.NoError(t, err)
+			require.Empty(t, row)
+		})
+	}
+}

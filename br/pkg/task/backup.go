@@ -54,6 +54,7 @@ const (
 	flagLastBackupTS     = "lastbackupts"
 	flagCompressionType  = "compression"
 	flagCompressionLevel = "compression-level"
+	flagOutputFormat     = "format"
 	flagRemoveSchedulers = "remove-schedulers"
 	flagRangeLimit       = "range-limit"
 	flagIgnoreStats      = "ignore-stats"
@@ -100,6 +101,7 @@ type BackupConfig struct {
 	Layout           repo.Layout       `json:"storage-layout" toml:"storage-layout"`
 	ReplicaReadLabel map[string]string `json:"replica-read-label" toml:"replica-read-label"`
 	TableConcurrency uint              `json:"table-concurrency" toml:"table-concurrency"`
+	OutputFormat     string            `json:"format" toml:"format"`
 	CompressionConfig
 
 	// for ebs-based backup
@@ -123,6 +125,8 @@ func DefineBackupFlags(flags *pflag.FlagSet) {
 	flags.String(flagBackupTS, "", "the backup ts support TSO or datetime,"+
 		" e.g. '400036290571534337', '2018-05-11 01:42:23'")
 	flags.Int64(flagGCTTL, gc.DefaultBRGCSafePointTTL, "the TTL (in seconds) that PD holds for BR's GC safepoint")
+	flags.String(flagOutputFormat, string(backup.FormatSST),
+		"backup data format: 'sst' (default); 'parquet' is reserved for snapshot export")
 	flags.String(flagCompressionType, "zstd",
 		"backup sst file compression algorithm, value can be one of 'lz4|zstd|snappy'")
 	flags.Int32(flagCompressionLevel, 0, "compression level used for sst file compression")
@@ -251,6 +255,15 @@ func (cfg *BackupConfig) ParseFromFlags(flags *pflag.FlagSet, skipCommonConfig b
 	if err != nil {
 		return errors.Trace(err)
 	}
+	formatValue, err := flags.GetString(flagOutputFormat)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	format, err := backup.ParseOutputFormat(formatValue)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	cfg.OutputFormat = string(format)
 	cfg.KeyspaceName, err = flags.GetString(flagKeyspaceName)
 	if err != nil {
 		return errors.Trace(err)
@@ -411,6 +424,9 @@ func isFullBackup(cmdName string) bool {
 
 // RunBackup starts a backup task inside the current goroutine.
 func RunBackup(c context.Context, g glue.Glue, cmdName string, cfg *BackupConfig) error {
+	if cfg.OutputFormat == string(backup.FormatParquet) {
+		return errors.Annotate(berrors.ErrInvalidArgument, "Parquet export is not wired into BR backup yet")
+	}
 	cfg.Adjust()
 	config.UpdateGlobal(func(conf *config.Config) {
 		conf.KeyspaceName = cfg.KeyspaceName

@@ -558,6 +558,14 @@ func DecodeRowToDatumMap(b []byte, cols map[int64]*types.FieldType, loc *time.Lo
 // DecodeHandleToDatumMap decodes a handle into datum map.
 func DecodeHandleToDatumMap(handle kv.Handle, handleColIDs []int64,
 	cols map[int64]*types.FieldType, loc *time.Location, row map[int64]types.Datum) (map[int64]types.Datum, error) {
+	return DecodeHandleToDatumMapWithCollate(handle, handleColIDs, cols, loc, row, collate.NewCollationEnabled())
+}
+
+// DecodeHandleToDatumMapWithCollate decodes a handle using the source data's
+// collation mode. Values already restored from the row take precedence.
+func DecodeHandleToDatumMapWithCollate(handle kv.Handle, handleColIDs []int64,
+	cols map[int64]*types.FieldType, loc *time.Location, row map[int64]types.Datum,
+	useNewCollate bool) (map[int64]types.Datum, error) {
 	if handle == nil || len(handleColIDs) == 0 {
 		return row, nil
 	}
@@ -569,7 +577,7 @@ func DecodeHandleToDatumMap(handle kv.Handle, handleColIDs []int64,
 		if !ok {
 			continue
 		}
-		if types.NeedRestoredData(ft) {
+		if types.NeedRestoredDataWithCollate(ft, useNewCollate) {
 			continue
 		}
 		d, err := decodeHandleToDatum(handle, ft, idx)
