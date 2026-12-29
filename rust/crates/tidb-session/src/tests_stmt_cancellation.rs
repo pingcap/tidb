@@ -20,14 +20,16 @@
 
 use crate::Session;
 
-/// Whether a coprocessor request reads the table: its ranges carry the
-/// keyspace prefix under API V2 (the NextGen kernel), so the logical key is
-/// compared.
+/// Whether a request's key is the table's: it carries the keyspace prefix
+/// under API V2 (the NextGen kernel), so the logical key is compared.
+fn of_table(context: Option<&tikv_client::proto::kvrpcpb::Context>, key: &[u8], prefix: &[u8]) -> bool {
+    let api_version = context.map_or(Default::default(), |context| context.api_version());
+    tikv_client::request::decode_api_key(key, api_version).is_ok_and(|(_, key)| key.starts_with(prefix))
+}
+
+/// Whether a coprocessor request reads the table.
 fn reads_table(request: &tikv_client::proto::coprocessor::Request, prefix: &[u8]) -> bool {
-    let api_version = request.context.as_ref().map_or(Default::default(), |context| context.api_version());
-    request.ranges.iter().any(|range| {
-        tikv_client::request::decode_api_key(&range.start, api_version).is_ok_and(|(_, key)| key.starts_with(prefix))
-    })
+    request.ranges.iter().any(|range| of_table(request.context.as_ref(), &range.start, prefix))
 }
 
 fn kill_during_cop(signal: tidb_sqlkiller::KillSignal) -> Result<(), tidb_terror::MysqlError> {
@@ -137,12 +139,23 @@ fn a_killed_batch_dml_runs_no_further_job() {
     session.run("create table batch_kill (id int primary key, v int)").unwrap();
     session.run("insert into batch_kill values (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)").unwrap();
     session.run("set tidb_nontransactional_ignore_error = 1").unwrap();
+    let table_id: i64 = crate::tests_support::row_text(session.run(
+        "select tidb_table_id from information_schema.tables where table_name = 'batch_kill'",
+    ))[0][0]
+        .parse()
+        .unwrap();
+    let prefix = tidb_tablecodec::table_key::gen_table_prefix(table_id);
     let command = session.begin_command();
     let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hook_writes = std::sync::Arc::clone(&writes);
     session.set_store_send_hook(Some(std::sync::Arc::new(move |request| {
-        if request.as_any().is::<tikv_client::proto::kvrpcpb::PrewriteRequest>()
-            && hook_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+        let ours = request
+            .as_any()
+            .downcast_ref::<tikv_client::proto::kvrpcpb::PrewriteRequest>()
+            .is_some_and(|request| {
+                request.mutations.iter().any(|mutation| of_table(request.context.as_ref(), &mutation.key, &prefix))
+            });
+        if ours && hook_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
         {
             command.cancel_with(tidb_sqlkiller::KillSignal::QueryInterrupted);
         }

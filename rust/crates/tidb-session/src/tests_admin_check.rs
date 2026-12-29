@@ -1111,16 +1111,11 @@ fn admin_check_compares_every_entry_of_a_multi_valued_index() {
         });
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sent = std::sync::Arc::clone(&seen);
-        session.set_store_send_hook(Some(std::sync::Arc::new(move |request| {
-            let Some(request) = request.as_any().downcast_ref::<tikv_client::proto::coprocessor::Request>() else {
-                return;
-            };
-            let dag: tidb_proto::tipb::DagRequest = prost::Message::decode(&request.data[..]).unwrap();
+        run_with_dags(&mut session, "t_partial_ts", "admin check index t_partial_ts by_flag", move |dag, is_index| {
             let selects = dag.executors.iter().any(|executor| executor.selection.is_some());
-            sent.lock().unwrap().push((dag.executors[0].idx_scan.is_some(), selects));
-        })));
-        assert_check_passes(&mut session, "admin check index t_partial_ts by_flag");
-        session.set_store_send_hook(None);
+            sent.lock().unwrap().push((is_index, selects));
+        })
+        .unwrap();
         let seen = seen.lock().unwrap();
         assert!(seen.contains(&(true, false)), "no index scan: {seen:?}");
         assert!(seen.contains(&(false, push)), "no table scan: {seen:?}");
