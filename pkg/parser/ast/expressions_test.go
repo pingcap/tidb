@@ -16,6 +16,7 @@ package ast_test
 import (
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/parser"
 	. "github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -409,4 +410,59 @@ func TestMatchAgainstExpr(t *testing.T) {
 		return node.(*SelectStmt).Where
 	}
 	runNodeRestoreTest(t, testCases, "SELECT * FROM t WHERE %s", extractNodeFunc)
+}
+
+func TestExpressionDeepEqualIgnoresSourceText(t *testing.T) {
+	p := parser.New()
+	stmt, err := p.ParseOneStmt("select a+1, a + 1, Abs(a), a+2 from t group by (a+1), (abs(a))", "", "")
+	require.NoError(t, err)
+	sel := stmt.(*SelectStmt)
+	field := func(i int) ExprNode { return sel.Fields.Fields[i].Expr }
+	groupBy := func(i int) ExprNode { return sel.GroupBy.Items[i].Expr.(*ParenthesesExpr).Expr }
+
+	// The parenthesised GROUP BY expression keeps its source text, the select field does not.
+	require.Equal(t, "a+1", groupBy(0).OriginalText())
+	require.Equal(t, "", field(0).OriginalText())
+	offset := groupBy(0).OriginTextPosition()
+
+	require.True(t, ExpressionDeepEqual(field(0), groupBy(0)))
+	require.True(t, ExpressionDeepEqual(field(1), groupBy(0)))
+	require.True(t, ExpressionDeepEqual(field(2), groupBy(1)))
+	require.False(t, ExpressionDeepEqual(field(3), groupBy(0)))
+
+	// Comparing must leave the nodes as they were.
+	require.Equal(t, "a+1", groupBy(0).OriginalText())
+	require.Equal(t, "a+1", groupBy(0).Text())
+	require.Equal(t, offset, groupBy(0).OriginTextPosition())
+	require.Equal(t, "Abs", field(2).(*FuncCallExpr).FnName.O)
+}
+
+func TestExpressionDeepEqualRestoresSharedNodes(t *testing.T) {
+	p := parser.New()
+	stmt, err := p.ParseOneStmt("select (Abs(a)) from t", "", "")
+	require.NoError(t, err)
+	inner := stmt.(*SelectStmt).Fields.Fields[0].Expr.(*ParenthesesExpr).Expr
+	text, offset := inner.OriginalText(), inner.OriginTextPosition()
+	require.Equal(t, "Abs(a)", text)
+
+	check := func() {
+		require.Equal(t, text, inner.OriginalText())
+		require.Equal(t, text, inner.Text())
+		require.Equal(t, offset, inner.OriginTextPosition())
+		require.Equal(t, "Abs", inner.(*FuncCallExpr).FnName.O)
+	}
+
+	// Both operands are the same node, as when GROUP BY refers to a select-field alias.
+	require.True(t, ExpressionDeepEqual(inner, inner))
+	check()
+
+	// Distinct operands that share a descendant.
+	require.True(t, ExpressionDeepEqual(&ParenthesesExpr{Expr: inner}, &ParenthesesExpr{Expr: inner}))
+	check()
+
+	// The same node twice within one operand, as `GROUP BY x+x` produces when x is a select-field alias.
+	require.True(t, ExpressionDeepEqual(&BinaryOperationExpr{L: inner, R: inner}, &BinaryOperationExpr{L: inner, R: inner}))
+	check()
+	require.False(t, ExpressionDeepEqual(&BinaryOperationExpr{L: inner, R: inner}, inner))
+	check()
 }

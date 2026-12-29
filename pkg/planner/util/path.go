@@ -477,8 +477,9 @@ func isColEqExpr(expr expression.Expression, col *expression.Column, checkFn fun
 	return false
 }
 
-// OnlyPointRange checks whether each range is a point(no interval range exists).
-func (path *AccessPath) OnlyPointRange(tc types.Context) bool {
+// OnlyPointRange checks whether every range is a point on the complete key.
+// Only common-handle paths require tblInfo.
+func (path *AccessPath) OnlyPointRange(tc types.Context, tblInfo *model.TableInfo) bool {
 	if path.IsIntHandlePath {
 		for _, ran := range path.Ranges {
 			if !ran.IsPointNullable(tc) {
@@ -487,9 +488,14 @@ func (path *AccessPath) OnlyPointRange(tc types.Context) bool {
 		}
 		return true
 	}
+	index := path.Index
+	if path.IsCommonHandlePath {
+		// path.Index may be the primary index or a columnar index (e.g., FTS or vector).
+		// In either case, the ranges are built from the primary index.
+		index = tblInfo.GetPrimaryKey()
+	}
 	for _, ran := range path.Ranges {
-		// Not point or the not full matched.
-		if !ran.IsPointNonNullable(tc) || len(ran.HighVal) != len(path.Index.Columns) {
+		if !ran.IsPointNonNullable(tc) || len(ran.HighVal) != len(index.Columns) {
 			return false
 		}
 	}

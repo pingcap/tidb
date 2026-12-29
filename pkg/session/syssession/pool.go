@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
@@ -80,6 +81,31 @@ func NewAdvancedSessionPool(capacity int, factory Factory) *AdvancedSessionPool 
 	}
 	pool.mu.cancel = cancel
 	return pool
+}
+
+// NewAdvancedSessionPoolFromPool borrows sessions from source and reuses them
+// only within the new pool. Discarding a session calls source.Destroy instead
+// of Close so the source can unregister it. The caller still owns source.
+func NewAdvancedSessionPoolFromPool(capacity int, source util.DestroyableSessionPool) *AdvancedSessionPool {
+	p := NewAdvancedSessionPool(capacity, func() (SessionContext, error) {
+		res, err := source.Get()
+		if err != nil {
+			return nil, err
+		}
+		sctx, ok := res.(SessionContext)
+		if !ok {
+			source.Destroy(res)
+			return nil, errors.Errorf("unexpected session type %T", res)
+		}
+		return sctx, nil
+	})
+	p.destroy = func(sctx SessionContext) { source.Destroy(sctx) }
+	return p
+}
+
+// SPool lets callers use this pool directly as a session pool provider.
+func (p *AdvancedSessionPool) SPool() Pool {
+	return p
 }
 
 func (p *AdvancedSessionPool) getInternal() (s *session, _ error) {

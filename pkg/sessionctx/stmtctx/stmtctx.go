@@ -315,7 +315,6 @@ type StatementContext struct {
 	contextutil.RangeFallbackHandler
 
 	IgnoreExplainIDSuffix bool
-	MultiSchemaInfo       *model.MultiSchemaInfo
 	// If the select statement was like 'select * from t as of timestamp ...' or in a stale read transaction
 	// or is affected by the tidb_read_staleness session variable, then the statement will be makred as isStaleness
 	// in stmtCtx
@@ -613,6 +612,10 @@ type StatementContext struct {
 	// statement because its shape has no native count plan and
 	// tidb_enable_noop_functions is ON or WARN.
 	IgnoreCalcFoundRows bool
+
+	// HasNativeSelectForShare indicates whether the current statement contains a `for share`
+	// clause executing under native `tidb_enable_select_for_share` mode.
+	HasNativeSelectForShare bool
 
 	// OperatorNum is used to record the number of operators in the current logical plan.
 	OperatorNum uint64

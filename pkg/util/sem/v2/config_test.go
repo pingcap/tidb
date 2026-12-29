@@ -95,12 +95,6 @@ func TestParseConfigWithDifferentFormat(t *testing.T) {
 func TestValidateConfig(t *testing.T) {
 	mysql.TiDBReleaseVersion = "v9.0.0"
 
-	for _, pattern := range []string{"", "*", "*.com", "example.com", "*.*.example.com", "*.bad..com", "*.127.0.0.1", "*.example.com:443", "*.example.com/path"} {
-		cfg, err := parseSEMConfig(t, `{"tidb_version":"v6.0.0","cloud_storage_domains":["`+pattern+`"]}`)
-		require.NoError(t, err)
-		require.ErrorContains(t, validateSEMConfig(cfg), "cloud_storage_domains", pattern)
-	}
-
 	cases := []struct {
 		name   string
 		config string

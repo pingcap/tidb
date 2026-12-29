@@ -113,7 +113,24 @@ func runningUnderGoTest() bool {
 // tasks will capture base count / modify_count from mysql.stats_meta. Without this, a stale
 // pre-analyze delta can be applied later and double count rows or modifications.
 func flushStatsDeltaForAnalyze(ctx context.Context, sctx sessionctx.Context, plan *core.Analyze) error {
+	if sctx.GetPlanCtx().IsCrossKS() {
+		// On next-gen, a DXF service node runs ANALYZE for tables of other keyspaces. It cannot broadcast
+		// to the TiDB servers that hold their deltas, so the flush must happen before ANALYZE starts.
+		return nil
+	}
 	return flushStatsDelta(ctx, sctx, collectStatsDeltaFlushObjectsForAnalyze(plan))
+}
+
+// FlushTableStatsDeltaForAnalyze must run on a TiDB node in the table's keyspace.
+// A node in another keyspace can see a newly inserted row but cannot flush the
+// pending row count delta on the node that handled the insert.
+func FlushTableStatsDeltaForAnalyze(ctx context.Context, sctx sessionctx.Context, dbName, tableName ast.CIStr) error {
+	flushObjects := []*ast.StatsObject{{
+		StatsObjectScope: ast.StatsObjectScopeTable,
+		DBName:           dbName,
+		TableName:        tableName,
+	}}
+	return flushStatsDelta(ctx, sctx, flushObjects)
 }
 
 func flushStatsDelta(ctx context.Context, sctx sessionctx.Context, flushObjects []*ast.StatsObject) error {
@@ -771,6 +788,10 @@ func (e *AnalyzeExec) handleResultsErrorWithConcurrency(
 	for panicCnt < buildStatsConcurrency {
 		if err := e.Ctx().GetSessionVars().SQLKiller.HandleSignal(); err != nil {
 			close(saveResultsCh)
+			// Save workers must observe the kill before the session resets SQLKiller.
+			// For cross-keyspace ANALYZE, they also need the statement's session pool
+			// to mark the remaining jobs as failed.
+			wg.Wait()
 			return err
 		}
 		results, ok := <-resultsCh

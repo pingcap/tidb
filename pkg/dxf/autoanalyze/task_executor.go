@@ -21,6 +21,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/domain/sqlsvrapi"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
@@ -51,8 +52,8 @@ func (*taskExecutor) IsIdempotent(*proto.Subtask) bool {
 	return true
 }
 
-func (e *taskExecutor) GetStepExecutor(*proto.Task) (execute.StepExecutor, error) {
-	return &stepExecutor{taskTable: e.GetTaskTable()}, nil
+func (e *taskExecutor) GetStepExecutor(task *proto.Task) (execute.StepExecutor, error) {
+	return &stepExecutor{runtime: e.TaskRuntime, keyspace: task.Keyspace, taskTable: e.GetTaskTable()}, nil
 }
 
 // IsRetryableError returns false: the priority queue of the stats owner
@@ -63,6 +64,8 @@ func (*taskExecutor) IsRetryableError(error) bool {
 
 type stepExecutor struct {
 	taskexecutor.BaseStepExecutor
+	runtime   sqlsvrapi.Runtime
+	keyspace  string
 	taskTable taskexecutor.TaskTable
 }
 
@@ -85,10 +88,18 @@ func (s *stepExecutor) RunSubtask(ctx context.Context, subtask *proto.Subtask) e
 	}
 
 	start := time.Now()
-	err := runInLocalKeyspace(ctx, localDom, meta)
+	var err error
+	// On next-gen, a DXF service node belongs to the SYSTEM keyspace, so a task of a user keyspace
+	// needs a cross keyspace session. On classic, the keyspaces are always the same.
+	crossKeyspace := localDom.Store().GetKeyspace() != s.keyspace
+	if crossKeyspace {
+		err = runCrossKeyspace(ctx, s.runtime, localDom, meta)
+	} else {
+		err = runInLocalKeyspace(ctx, localDom, meta)
+	}
 	logutil.Logger(ctx).Info("dist auto analyze subtask finished",
-		zap.String("sql", meta.SQL), zap.Strings("params", meta.Params),
-		zap.Duration("cost", time.Since(start)), zap.Error(err))
+		zap.String("taskKeyspace", s.keyspace), zap.String("sql", meta.SQL), zap.Strings("params", meta.Params),
+		zap.Bool("crossKeyspace", crossKeyspace), zap.Duration("cost", time.Since(start)), zap.Error(err))
 	return err
 }
 
