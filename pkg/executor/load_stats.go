@@ -17,14 +17,18 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/statistics/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 )
 
 var _ exec.Executor = &LoadStatsExec{}
@@ -83,14 +87,43 @@ func (e *LoadStatsInfo) Update(data []byte) error {
 	if err := json.Unmarshal(data, jsonTbl); err != nil {
 		return errors.Trace(err)
 	}
+	return loadStatsFromJSONTable(e.Ctx, jsonTbl)
+}
+
+// loadStatsFromJSONTable checks the privileges on the table and loads its statistics.
+func loadStatsFromJSONTable(sctx sessionctx.Context, jsonTbl *util.JSONTable) error {
 	// Check the `jsonTbl` in cases where the stats file with `null`.
 	if jsonTbl.TableName == "" && jsonTbl.Version == 0 {
 		return nil
 	}
-	do := domain.GetDomain(e.Ctx)
+	if err := checkLoadStatsPrivilege(sctx, jsonTbl.DatabaseName, jsonTbl.TableName); err != nil {
+		return err
+	}
+	do := domain.GetDomain(sctx)
 	h := do.StatsHandle()
 	if h == nil {
 		return errors.New("Load Stats: handle is nil")
 	}
+<<<<<<< HEAD
 	return h.LoadStatsFromJSON(context.Background(), e.Ctx.GetInfoSchema().(infoschema.InfoSchema), jsonTbl, 0)
+=======
+	return h.Storage().LoadStatsFromJSON(context.Background(), sctx.GetInfoSchema().(infoschema.InfoSchema), jsonTbl, 0)
+}
+
+// checkLoadStatsPrivilege requires the INSERT and SELECT privileges on the table, the same as ANALYZE TABLE.
+// The planner cannot do this check, because only the file contains the table name.
+func checkLoadStatsPrivilege(sctx sessionctx.Context, dbName, tableName string) error {
+	vars := sctx.GetSessionVars()
+	pm := privilege.GetPrivilegeManager(sctx)
+	if pm == nil {
+		return nil
+	}
+	for _, priv := range []mysql.PrivilegeType{mysql.InsertPriv, mysql.SelectPriv} {
+		if !pm.RequestVerification(vars.ActiveRoles, dbName, tableName, "", priv) {
+			return plannererrors.ErrTableaccessDenied.GenWithStackByArgs(
+				strings.ToUpper(priv.String()), vars.User.AuthUsername, vars.User.AuthHostname, tableName)
+		}
+	}
+	return nil
+>>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 }
