@@ -64,6 +64,7 @@ use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use crate::cluster_storage::{MutationBuffer, TableInfoCache};
 use tidb_kv::storage::StorageError;
 use tidb_kv::transaction::{BufferMutation, SchemaLease, SchemaLeaseChecker};
+use crate::transaction::snapshot::TikvSnapshot;
 use crate::transaction::{TikvStorage, TikvTxn, StoreClient};
 use tidb_kv::Key;
 
@@ -131,177 +132,40 @@ fn lock_keys<S: StoreClient>(
     Ok(())
 }
 
-/// One statement's read snapshot: a real read-only transaction at one PD
-/// timestamp, owned by the CONNECTION worker that opened it.
-///
-/// This is the autocommit shape. Inside an explicit transaction the session
-/// reads through [`SessionTransaction::snapshot`] instead, so every statement
-/// shares the one timestamp `BEGIN` took.
-///
-/// The transaction is held inline rather than behind a borrowed worker
-/// thread. Go's autocommit read builds its `KVSnapshot` on the connection
-/// goroutine and hands nothing to another thread, and there is nothing here
-/// that needs one either: the transaction reads over the node's shared
-/// client-rust store, and tidb-kv's `tests/transaction_send_source.rs`
-/// asserts the production transactions are `Send`. Sampling a 200-row
-/// range put 192 of 4195 samples in the handshake this removes -- the whole
-/// cost of shipping a purely local `begin_read_only_at` to another thread and
-/// waiting for it to come back.
-pub struct StatementSnapshot<S = tikv_client::PdRpcClient>
-where
-    S: StoreClient,
-{
-    /// The statement's read transaction; a statement setting takes the lock
-    /// (Go `SetOption` under `KVSnapshot.mu`). `None` once it has finished.
-    transaction: tidb_goruntime::sync::Mutex<Option<Box<TikvTxn<S>>>>,
-    /// The transaction's reads, which the statement's readers share; `None`
-    /// once the statement has finished, and every read after that is
-    /// refused.
-    snapshot: Option<crate::transaction::snapshot::TikvSnapshot<S>>,
-    start_ts: u64,
-}
-
-/// One statement snapshot whose ordinary PD timestamp request is in flight.
-///
-/// Unlike [`StatementSnapshot`], this owns only the in-flight timestamp. Go's
-/// warmup stores only an oracle future; the connection-worker transaction is
-/// opened when [`Self::wait`] activates the snapshot for the first storage read.
-pub struct PreparedStatementSnapshot<S = tikv_client::PdRpcClient>
-where
-    S: StoreClient,
-{
-    opener: Arc<TikvStorage<S>>,
-    start_ts: tidb_kv::driver::tikv_store::StoreTimestampFuture,
-}
-
-impl<S: StoreClient> PreparedStatementSnapshot<S> {
-    /// Waits for the timestamp prepared after planning, then opens the
-    /// read-only transaction HERE. `begin_read_only_at` spends no timestamp
-    /// and sends no request -- it is local state over an already-shared
-    /// transport -- so handing it to another thread only bought a round trip.
-    pub fn wait(self) -> Result<StatementSnapshot<S>, tidb_kv::Error> {
-        let start_ts = self
-            .start_ts
-            .wait()
-            .map_err(tidb_kv::Error::from)?;
-        let transaction = self.opener.begin_read_only_at(start_ts)?;
-        Ok(StatementSnapshot {
-            snapshot: Some(transaction.snapshot()),
-            transaction: tidb_goruntime::sync::Mutex::new(Some(transaction)),
-            start_ts,
-        })
-    }
-}
-
-impl<S: StoreClient> fmt::Debug for StatementSnapshot<S> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("StatementSnapshot")
-            .field("start_ts", &self.start_ts)
-            .field("open", &self.snapshot.is_some())
-            .finish()
-    }
-}
-
-impl StatementSnapshot {
-    /// Opens a validated historical read through the ordinary snapshot owner.
-    pub fn open_at<S: StoreClient>(
-        opener: Arc<TikvStorage<S>>,
-        start_ts: u64,
-    ) -> Result<StatementSnapshot<S>, tidb_kv::Error> {
-        let transaction = opener.begin_read_only_at(start_ts)?;
-        Ok(StatementSnapshot {
-            snapshot: Some(transaction.snapshot()),
-            transaction: tidb_goruntime::sync::Mutex::new(Some(transaction)),
-            start_ts,
-        })
-    }
-
-    /// Starts fetching one ordinary read-only transaction's PD timestamp
-    /// without opening the transaction itself.
-    pub fn prepare<S: StoreClient>(
-        opener: Arc<TikvStorage<S>>,
-        low_resolution: bool,
-    ) -> Result<PreparedStatementSnapshot<S>, tidb_kv::Error> {
-        let start_ts = opener.new_oracle_future(low_resolution);
-        Ok(PreparedStatementSnapshot {
-            opener,
-            start_ts,
-        })
-    }
-
-    /// Opens one read-only transaction on the CALLING thread, spending
-    /// exactly one PD timestamp.
-    pub fn open<S: StoreClient>(
-        opener: Arc<TikvStorage<S>>,
-    ) -> Result<StatementSnapshot<S>, tidb_kv::Error> {
-        StatementSnapshot::prepare(opener, false)?.wait()
-    }
-}
-
-impl<S: StoreClient> StatementSnapshot<S> {
-    /// The timestamp every read of this statement is served at.
-    #[must_use]
-    pub const fn start_ts(&self) -> u64 {
-        self.start_ts
-    }
-}
-
-impl<S: StoreClient> StatementSnapshot<S> {
-    /// Ends the statement's read transaction, leaving no locks behind.
-    ///
-    /// Calling it twice is a no-op: the statement is already finished.
-    pub fn finish(&mut self) -> Result<(), StorageError> {
-        self.snapshot = None;
-        let Some(transaction) = self.transaction.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take() else {
-            return Ok(());
-        };
-        transaction
-            .rollback()
-            .map(|_| ())
-            .map_err(|error| StorageError::Backend(error.to_string()))
-    }
-
-    fn reader(&self) -> Result<&crate::transaction::snapshot::TikvSnapshot<S>, StorageError> {
-        self.snapshot
-            .as_ref()
-            .ok_or_else(|| invalid_txn())
-    }
-
-    /// A statement setting on the open transaction.
-    fn with_transaction(&self, set: impl FnOnce(&mut TikvTxn<S>)) {
-        if let Some(transaction) = self
-            .transaction
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-        {
-            set(transaction);
-        }
-    }
-}
-
-impl<S: StoreClient> Drop for StatementSnapshot<S> {
-    fn drop(&mut self) {
-        // Go abandons an autocommit read snapshot after the statement: there
-        // are no writes or locks whose cleanup the foreground must observe.
-        // Ending it here costs nothing to wait for -- `finish_without_writes`
-        // on a read-only transaction is a local state transition and sends no
-        // request -- which is why this no longer has to be detached to keep
-        // the next statement off its critical path.
-        if let Some(transaction) = self
-            .transaction
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let _ = transaction.rollback();
-        }
-    }
-}
-
 /// Go `tikvSnapshot`'s reads under a context without a deadline.
-impl<S: StoreClient> ClusterSnapshot for crate::transaction::snapshot::TikvSnapshot<S> {
+impl<S: StoreClient> ClusterSnapshot for TikvSnapshot<S> {
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
+        Self::set_snapshot_read_options(self, &options);
+    }
+
+    fn clear_snapshot_runtime_stats(&self) {
+        self.set_snapshot_runtime_stats(None);
+    }
+
+    fn set_request_source(&self, source: &tidb_kv::RequestSource) {
+        Self::set_request_source(self, source);
+    }
+
+    fn set_not_fill_cache(&self, not_fill_cache: bool) {
+        Self::set_not_fill_cache(self, not_fill_cache);
+    }
+
+    fn set_priority(&self, priority: tidb_kv::Priority) {
+        Self::set_priority(self, priority);
+    }
+
+    fn set_resource_group_name(&self, name: &str) {
+        Self::set_resource_group_name(self, name);
+    }
+
+    fn set_resource_group_tagger(&self, tagger: &tidb_kv::StatementResourceGroupTagger) {
+        Self::set_resource_group_tagger(self, tagger);
+    }
+
+    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
+        self.state().kv_context = Some(context.clone());
+    }
+
     fn point_rpc_counts(&self) -> (u64, u64) {
         self.snapshot_point_rpc_counts()
     }
@@ -324,45 +188,6 @@ impl<S: StoreClient> ClusterSnapshot for crate::transaction::snapshot::TikvSnaps
 
     fn start_ts(&self) -> u64 {
         self.read_ts()
-    }
-}
-
-impl<S: StoreClient> ClusterSnapshot for StatementSnapshot<S> {
-    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
-        self.with_transaction(|transaction| transaction.set_snapshot_read_options(&options));
-    }
-
-    fn clear_snapshot_runtime_stats(&self) {
-        self.with_transaction(|transaction| transaction.clear_snapshot_runtime_stats());
-    }
-
-    fn set_request_source(&self, source: &tidb_kv::RequestSource) {
-        self.with_transaction(|transaction| transaction.set_request_source(source));
-    }
-
-    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
-        self.with_transaction(|transaction| transaction.set_statement_kv_context(context.clone()));
-    }
-
-    fn point_rpc_counts(&self) -> (u64, u64) {
-        self.reader()
-            .map_or((0, 0), |snapshot| snapshot.snapshot_point_rpc_counts())
-    }
-
-    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        ClusterSnapshot::get(self.reader()?, key)
-    }
-
-    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
-        ClusterSnapshot::batch_get(self.reader()?, keys)
-    }
-
-    fn scan(&self, start: &Key, end: &Key, limit: Option<usize>) -> Result<SnapshotPairs, StorageError> {
-        ClusterSnapshot::scan(self.reader()?, start, end, limit)
-    }
-
-    fn start_ts(&self) -> u64 {
-        self.start_ts
     }
 }
 
@@ -484,16 +309,11 @@ impl<S: StoreClient> ClusterSnapshot for MaxTsSnapshot<S> {
         self.consume()?;
         // A bounded single-row statement still has a range-shaped plan. Keep
         // its MaxTS declaration, but use the direct range reader rather than
-        // activating an ordinary timestamped transaction for each scan.
-        let call = self.cancellation.clone();
-        self.opener
-            .snapshot_scan_at_max_ts(
-                start.as_bytes(),
-                end.as_bytes(),
-                limit,
-                &call,
-                &self.take_read_options(),
-            )
+        // reading at an ordinary timestamp for each scan.
+        let snapshot = self.opener.get_snapshot(u64::MAX);
+        snapshot.set_snapshot_read_options(&self.take_read_options());
+        snapshot
+            .scan(start.as_bytes(), end.as_bytes(), limit, &self.cancellation)
             .map_err(classify)
     }
 
@@ -1035,26 +855,6 @@ struct SessionSnapshot<S: StoreClient> {
     settings: Mutex<StatementReadSettings>,
 }
 
-/// Go `KVTxn.GetSnapshot().Iter` over a committed reader.
-fn scan_committed<S: StoreClient>(
-    mut committed: tikv_client::transaction::SyncTransaction<S>,
-    start: &[u8],
-    end: &[u8],
-    limit: Option<usize>,
-) -> Result<SnapshotPairs, StorageError> {
-    use std::ops::Bound::{Excluded, Included, Unbounded};
-    let range = (
-        Included(start.to_vec()),
-        if end.is_empty() { Unbounded } else { Excluded(end.to_vec()) },
-    );
-    Ok(crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| {
-            transaction.scan_blocking(range, limit.unwrap_or(u32::MAX as usize).min(u32::MAX as usize) as u32)
-        })
-        .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))?
-        .map(|pair| (Vec::from(pair.0), pair.1))
-        .collect())
-}
-
 /// A statement's settings on its transaction's snapshot.
 #[derive(Default)]
 struct StatementReadSettings {
@@ -1068,7 +868,7 @@ struct StatementReadSettings {
 /// transaction's reads, and the rows its locks returned (Go's lock cache)
 /// when the statement may use them.
 struct StatementReader<S: StoreClient> {
-    snapshot: crate::transaction::snapshot::TikvSnapshot<S>,
+    snapshot: TikvSnapshot<S>,
     /// A locking read's values from the pessimistic lock cache, by key:
     /// foldhash, not SipHash.
     lock_values: Option<std::collections::HashMap<Vec<u8>, Option<Vec<u8>>, foldhash::quality::RandomState>>,
@@ -1087,7 +887,6 @@ impl<S: StoreClient> SessionSnapshot<S> {
         &self,
         cached: &[&[u8]],
         read_ts: u64,
-        call: &tidb_gocontext::Context,
     ) -> Result<StatementReader<S>, StorageError> {
         // The statement's settings are read in place under their own lock
         // (taken before the transaction's, never after it): no copy per read.
@@ -1109,9 +908,9 @@ impl<S: StoreClient> SessionSnapshot<S> {
                         })
                         .collect()
                 });
-                Ok(StatementReader { snapshot: transaction.snapshot_at(read_ts, call).map_err(classify)?, lock_values })
+                StatementReader { snapshot: transaction.snapshot_at(read_ts), lock_values }
             })
-            .unwrap_or_else(|| Err(invalid_txn()))
+            .ok_or_else(invalid_txn)
     }
 
     /// Go `KVTxn.GetSnapshot()` at `read_ts` for a committed read, built
@@ -1119,16 +918,15 @@ impl<S: StoreClient> SessionSnapshot<S> {
     fn committed_reader(
         &self,
         read_ts: u64,
-        call: &tidb_gocontext::Context,
-    ) -> Result<tikv_client::transaction::SyncTransaction<S>, StorageError> {
+    ) -> Result<TikvSnapshot<S>, StorageError> {
         let settings = self.settings();
         self.shared
             .with_txn(|transaction| {
                 transaction.set_snapshot_read_options(&settings.read_options);
                 drop(settings);
-                transaction.committed_snapshot_driver(read_ts, call).map_err(classify)
+                transaction.committed_snapshot(read_ts)
             })
-            .unwrap_or_else(|| Err(invalid_txn()))
+            .ok_or_else(invalid_txn)
     }
 
     /// The timestamp this statement reads at. A deferred handle's first read
@@ -1208,7 +1006,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         let bytes = key.as_bytes();
         let read_ts = self.statement_read_ts()?;
         let call = self.cancellation.clone();
-        let reader = self.statement_reader(&[bytes], read_ts, &call)?;
+        let reader = self.statement_reader(&[bytes], read_ts)?;
         if let Some(cached) = reader.lock_values.and_then(|mut values| values.remove(bytes)) {
             return Ok(cached);
         }
@@ -1224,7 +1022,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         let read_ts = self.statement_read_ts()?;
         let call = self.cancellation.clone();
         let lookups = keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let reader = self.statement_reader(&lookups, read_ts, &call)?;
+        let reader = self.statement_reader(&lookups, read_ts)?;
         let Some(lock_values) = reader.lock_values else {
             return reader
                 .snapshot
@@ -1261,7 +1059,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
     ) -> Result<SnapshotPairs, StorageError> {
         let read_ts = self.statement_read_ts()?;
         let call = self.cancellation.clone();
-        self.statement_reader(&[], read_ts, &call)?
+        self.statement_reader(&[], read_ts)?
             .snapshot
             .scan(start.as_bytes(), end.as_bytes(), limit, &call)
             .map_err(classify)
@@ -1274,33 +1072,23 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         limit: Option<usize>,
     ) -> Result<SnapshotPairs, StorageError> {
         let read_ts = self.statement_read_ts()?;
-        let call = self.cancellation.clone();
-        scan_committed(
-            self.committed_reader(read_ts, &call)?,
-            start.as_bytes(),
-            end.as_bytes(),
-            limit,
-        )
+        self.committed_reader(read_ts)?
+            .scan(start.as_bytes(), end.as_bytes(), limit, &self.cancellation)
+            .map_err(classify)
     }
 
     fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         let read_ts = self.statement_read_ts()?;
-        let call = self.cancellation.clone();
-        let mut committed = self.committed_reader(read_ts, &call)?;
-        crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.get_blocking(key.as_bytes().to_vec()))
-            .map_err(|error| classify(TikvTxn::<S>::client_key_error(error)))
+        self.committed_reader(read_ts)?
+            .get(key.as_bytes(), &self.cancellation)
+            .map(|result| result.value)
+            .map_err(classify)
     }
 
     fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
         let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
         let read_ts = self.statement_read_ts()?;
-        let call = self.cancellation.clone();
-        let mut committed = self.committed_reader(read_ts, &call)?;
-        Ok(crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.batch_get_with_options_blocking(keys.iter().cloned(), &[]))
-            .map_err(|error| classify(TikvTxn::<S>::client_key_error(error)))?
-            .into_iter()
-            .map(|(key, entry)| (Vec::from(key), entry.value))
-            .collect())
+        self.committed_reader(read_ts)?.batch_get(&keys, &self.cancellation).map_err(classify)
     }
 
     fn start_ts(&self) -> u64 {
@@ -1361,10 +1149,7 @@ pub fn classify(error: tidb_kv::Error) -> StorageError {
             &tidb_kv::kv_errors::ERR_WRITE_CONFLICT.gen_with_stack(conflict.message),
         ));
     }
-    match tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>() {
-        Some(terror) => StorageError::Sql(tidb_terror::MysqlError::from_terror(terror)),
-        None => StorageError::Backend(error.to_string()),
-    }
+    StorageError::from_kv_error(error)
 }
 
 /// Go `SetOptionsBeforeCommit` (`base.go:585-596`): the physical table (or
@@ -1524,31 +1309,6 @@ mod tests {
         assert_eq!(
             snapshot.start_ts, 10,
             "transaction identity remains unchanged"
-        );
-    }
-
-    #[test]
-    /// A finished statement snapshot refuses further reads, and finishing it
-    /// twice is a no-op.
-    ///
-    /// Owning the transaction inline means the lifecycle is enforced by the
-    /// snapshot itself.
-    fn a_finished_statement_snapshot_refuses_reads_and_finishes_once() {
-        let mut snapshot: StatementSnapshot = StatementSnapshot {
-            transaction: tidb_goruntime::sync::Mutex::new(None),
-            snapshot: None,
-            start_ts: 42,
-        };
-        assert_eq!(snapshot.start_ts(), 42);
-        assert!(
-            snapshot.finish().is_ok(),
-            "finishing an already-finished snapshot is a no-op, not an error"
-        );
-        let refused = snapshot.get(&Key::from_bytes(b"k".to_vec()));
-        // client-go `ErrInvalidTxn`, which `ToTiDBErr` makes `kv.ErrInvalidTxn`.
-        assert!(
-            refused == Err(StorageError::Sql(tidb_terror::MysqlError::from_terror(&tidb_kv::ERR_INVALID_TXN))),
-            "a read after finish must be refused: {refused:?}"
         );
     }
 

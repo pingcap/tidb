@@ -7277,6 +7277,7 @@ dependencies = [
  "tidb-mathutil",
  "tidb-memory",
  "tidb-memoryusagealarm",
+ "tidb-meta",
  "tidb-model",
  "tidb-plancodec",
  "tidb-printer",

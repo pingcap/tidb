@@ -336,7 +336,7 @@ where
     let (txn_timeout, read_timeout) = (*txn_timeout, *read_timeout);
     let store = opener.store();
     let (startup, startup_lease_grant_ts) =
-        tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(opener, read_timeout)
+        tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(opener)
             .map_err(engine_error)?;
     let schema_version = startup.schema_meta_version();
     // One registry for the whole domain, so every connection inserting into

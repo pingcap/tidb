@@ -30,7 +30,9 @@ use tidb_codec::encode_key;
 use tidb_datatype::{BinaryLiteral, Datum, Decimal};
 use tidb_proto::{CoprocessorKeyRange, ResourceGroupTag};
 use tidb_gocontext::Context;
-use tidb_kv::kv_storage::{SnapshotScanRegion, Storage, Transaction};
+use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
+use tidb_kv::storage::StorageError;
+use tidb_kv::kv_storage::{Storage, Transaction};
 use tidb_kv::*;
 use tidb_resourcegrouptag::FirstKeyRequest;
 use tidb_terror::TerrorError;
@@ -651,9 +653,6 @@ impl Transaction for MockTxn {
     fn scan(&mut self, _: &[u8], _: &[u8], _: Option<usize>, _: &Context) -> TxnResult<Vec<(Vec<u8>, Vec<u8>)>> {
         Ok(Vec::new())
     }
-    fn scan_regions(&mut self, _: &[u8], _: &[u8], _: &Context) -> TxnResult<Vec<SnapshotScanRegion>> {
-        Ok(Vec::new())
-    }
     fn stage(&mut self, _: tidb_kv::transaction::BufferMutation) -> TxnResult<()> {
         Ok(())
     }
@@ -674,11 +673,21 @@ impl Storage for MockStorage {
         self.0.fetch_add(1, Relaxed);
         Ok(Box::new(MockTxn::default()))
     }
-    fn begin_read_only(&self) -> TxnResult<Box<dyn Transaction>> {
-        Ok(Box::new(MockTxn::default()))
+    fn get_snapshot(&self, _: u64) -> Box<dyn ClusterSnapshot> {
+        Box::new(MockSnapshot)
     }
-    fn begin_read_only_at(&self, _: u64) -> TxnResult<Box<dyn Transaction>> {
-        Ok(Box::new(MockTxn::default()))
+}
+
+/// Go `mockSnapshot`: every key is missing.
+#[derive(Debug)]
+struct MockSnapshot;
+
+impl ClusterSnapshot for MockSnapshot {
+    fn get(&self, _: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+        Ok(None)
+    }
+    fn scan(&self, _: &Key, _: &Key, _: Option<usize>) -> Result<SnapshotPairs, StorageError> {
+        Ok(Vec::new())
     }
 }
 
@@ -859,10 +868,11 @@ fn TestFaultInjectionBasic() {
 
     let storage = new_injected_store(MockStorage::default(), &cfg);
     let mut txn = storage.begin().unwrap();
-    let mut snap = storage.begin_read_only_at(1).unwrap();
+    let snap = storage.get_snapshot(1);
     is_foo(txn.get(b"a", &call).unwrap_err());
-    is_foo(snap.get(b"a", &call).unwrap_err());
-    is_foo(snap.batch_get(&[], &call).unwrap_err());
+    let a = Key::from(b"a".to_vec());
+    is_foo(snap.get(&a).unwrap_err().into());
+    is_foo(snap.batch_get(&[]).unwrap_err().into());
     is_foo(txn.batch_get(&[], &call).unwrap_err());
     is_foo(txn.commit(&call).unwrap_err());
 
@@ -870,11 +880,11 @@ fn TestFaultInjectionBasic() {
     cfg.set_commit_error(None);
     let storage = new_injected_store(MockStorage::default(), &cfg);
     let mut txn = storage.begin().unwrap();
-    let mut snap = storage.begin_read_only_at(1).unwrap();
+    let snap = storage.get_snapshot(1);
     assert_eq!(txn.get(b"a", &call).unwrap(), None);
     assert!(txn.batch_get(&[], &call).unwrap().is_empty());
-    assert_eq!(snap.get(b"a", &call).unwrap(), None);
-    assert!(snap.batch_get(&[b"a".to_vec()], &call).unwrap().is_empty());
+    assert_eq!(snap.get(&a).unwrap(), None);
+    assert!(snap.batch_get(&[a]).unwrap().is_empty());
     assert!(is_txn_retryable_error(Some(&*txn.commit(&call).unwrap_err())));
 }
 
@@ -1061,8 +1071,8 @@ fn long_running_inner_transaction_uses_tso_physical_time() {
 fn TestInterface() {
     let call = Context::background();
     let storage = MockStorage::default();
-    let mut snapshot = storage.begin_read_only_at(1).unwrap();
-    assert!(snapshot.batch_get(&[b"abc".to_vec(), b"def".to_vec()], &call).unwrap().is_empty());
+    let snapshot = storage.get_snapshot(1);
+    assert!(snapshot.batch_get(&[Key::from(b"abc".to_vec()), Key::from(b"def".to_vec())]).unwrap().is_empty());
 
     let mut transaction = storage.begin().unwrap();
     transaction.start_ts();

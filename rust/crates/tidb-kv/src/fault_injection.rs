@@ -20,17 +20,19 @@ use std::sync::Arc;
 use tidb_gocontext::Context;
 use tidb_goruntime::sync::RwLock;
 
-use crate::kv_storage::{HelperStorage, SnapshotScanRegion, Storage, Transaction};
+use crate::cluster_storage::{ClusterSnapshot, SnapshotPairs};
+use crate::kv_storage::{HelperStorage, Storage, Transaction};
+use crate::storage::StorageError;
 use crate::Error;
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct InjectionState {
     get_error: Option<tidb_terror::TerrorError>,
     commit_error: Option<tidb_terror::TerrorError>,
 }
 
 /// Go `InjectionConfig`; a clone is the same configuration, as Go's pointer.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct InjectionConfig(Arc<RwLock<InjectionState>>);
 
 impl InjectionConfig {
@@ -122,17 +124,57 @@ impl<S: Storage> Storage for InjectedStore<S> {
         self.storage.begin().map(|transaction| self.wrap(transaction))
     }
 
-    fn begin_read_only(&self) -> Result<Box<dyn Transaction>, Error> {
-        self.storage.begin_read_only().map(|transaction| self.wrap(transaction))
+    fn current_version(&self) -> Result<u64, Error> {
+        self.storage.current_version()
     }
 
-    fn begin_read_only_at(&self, start_ts: u64) -> Result<Box<dyn Transaction>, Error> {
-        self.storage.begin_read_only_at(start_ts).map(|transaction| self.wrap(transaction))
+    fn get_snapshot(&self, ver: u64) -> Box<dyn ClusterSnapshot> {
+        Box::new(InjectedSnapshot { snapshot: self.storage.get_snapshot(ver), cfg: self.cfg.clone() })
     }
 }
 
-/// Go `InjectedTransaction`, and `InjectedSnapshot` for a transaction that
-/// only reads.
+/// Go `InjectedSnapshot`.
+#[derive(Debug)]
+struct InjectedSnapshot {
+    snapshot: Box<dyn ClusterSnapshot>,
+    cfg: InjectionConfig,
+}
+
+impl InjectedSnapshot {
+    fn get_error(&self) -> Result<(), StorageError> {
+        self.cfg.get_error().map_err(StorageError::from_kv_error)
+    }
+}
+
+impl ClusterSnapshot for InjectedSnapshot {
+    fn set_snapshot_read_options(&self, options: crate::SnapshotReadOptions) {
+        self.snapshot.set_snapshot_read_options(options);
+    }
+
+    fn set_request_source(&self, source: &crate::RequestSource) {
+        self.snapshot.set_request_source(source);
+    }
+
+    fn get(&self, key: &crate::Key) -> Result<Option<Vec<u8>>, StorageError> {
+        self.get_error()?;
+        self.snapshot.get(key)
+    }
+
+    fn batch_get(&self, keys: &[crate::Key]) -> Result<SnapshotPairs, StorageError> {
+        self.get_error()?;
+        self.snapshot.batch_get(keys)
+    }
+
+    fn scan(&self, start: &crate::Key, end: &crate::Key, limit: Option<usize>) -> Result<SnapshotPairs, StorageError> {
+        self.snapshot.scan(start, end, limit)
+    }
+
+    fn start_ts(&self) -> u64 {
+        self.snapshot.start_ts()
+    }
+}
+
+/// Go `InjectedTransaction`.
 struct InjectedTransaction {
     transaction: Box<dyn Transaction>,
     cfg: InjectionConfig,
@@ -185,10 +227,6 @@ impl Transaction for InjectedTransaction {
         call: &Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
         self.transaction.scan(start, end, limit, call)
-    }
-
-    fn scan_regions(&mut self, start: &[u8], end: &[u8], call: &Context) -> Result<Vec<SnapshotScanRegion>, Error> {
-        self.transaction.scan_regions(start, end, call)
     }
 
     fn stage(&mut self, mutation: crate::transaction::BufferMutation) -> Result<(), Error> {

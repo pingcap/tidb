@@ -20,17 +20,6 @@ use crate::transaction::{
     BufferMutation,
 };
 
-/// The rows served by one snapshot region.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SnapshotScanRegion {
-    /// Region that served these rows.
-    pub region: tikv_client::RegionVerId,
-    /// Exclusive region boundary observed by the response.
-    pub end_key: Vec<u8>,
-    /// Rows from this serving region.
-    pub pairs: Vec<(Vec<u8>, Vec<u8>)>,
-}
-
 /// Go `kv.Transaction`. Its reads see what it wrote.
 pub trait Transaction: Send {
     /// Go `StartTS`.
@@ -108,15 +97,6 @@ pub trait Transaction: Send {
         call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, crate::Error>;
 
-    /// [`Transaction::scan`] of `[start, end)` grouped by the regions that
-    /// served it.
-    fn scan_regions(
-        &mut self,
-        start: &[u8],
-        end: &[u8],
-        call: &tidb_gocontext::Context,
-    ) -> Result<Vec<SnapshotScanRegion>, crate::Error>;
-
     /// A write into the transaction's MemBuffer with its flags and
     /// assertion (Go `GetMemBuffer().SetWithFlags` / `SetAssertion`, as the
     /// table layer writes).
@@ -181,6 +161,13 @@ pub trait Oracle: Send + Sync {
 
     /// Go `GetStaleTimestamp(ctx, oracle.GlobalTxnScope, 0)`.
     fn get_stale_timestamp(&self) -> Result<u64, String> {
+        Err("the store has no timestamp oracle".to_owned())
+    }
+
+    /// Go `ValidateReadTS(ctx, readTS, isStaleRead, oracle.GlobalTxnScope)`:
+    /// refuses a timestamp PD has not given out yet. It is compared with the
+    /// last timestamp seen, and PD is asked only about a newer one.
+    fn validate_read_ts(&self, _read_ts: u64, _is_stale_read: bool) -> Result<(), String> {
         Err("the store has no timestamp oracle".to_owned())
     }
 
@@ -257,13 +244,14 @@ pub trait Storage: Send + Sync {
     /// Go `Begin`: a writable transaction at a fresh timestamp.
     fn begin(&self) -> Result<Box<dyn Transaction>, crate::Error>;
 
-    /// Go `GetSnapshot(CurrentVersion)`: a transaction at a fresh timestamp
-    /// that may only read.
-    fn begin_read_only(&self) -> Result<Box<dyn Transaction>, crate::Error>;
+    /// Go `CurrentVersion(kv.GlobalTxnScope)`.
+    fn current_version(&self) -> Result<u64, crate::Error> {
+        self.get_oracle().get_timestamp().map_err(crate::Error::from)
+    }
 
-    /// Go `GetSnapshot(kv.NewVersion(startTS))`: a transaction at `start_ts`
-    /// that may only read.
-    fn begin_read_only_at(&self, start_ts: u64) -> Result<Box<dyn Transaction>, crate::Error>;
+    /// Go `GetSnapshot(kv.NewVersion(ver))`: every read of it is served at
+    /// `ver`; `u64::MAX` (Go `kv.MaxVersion`) reads the latest rows.
+    fn get_snapshot(&self, ver: u64) -> Box<dyn crate::cluster_storage::ClusterSnapshot>;
 }
 
 impl std::fmt::Debug for dyn Storage {
@@ -319,11 +307,11 @@ impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
         (**self).begin()
     }
 
-    fn begin_read_only(&self) -> Result<Box<dyn Transaction>, crate::Error> {
-        (**self).begin_read_only()
+    fn current_version(&self) -> Result<u64, crate::Error> {
+        (**self).current_version()
     }
 
-    fn begin_read_only_at(&self, start_ts: u64) -> Result<Box<dyn Transaction>, crate::Error> {
-        (**self).begin_read_only_at(start_ts)
+    fn get_snapshot(&self, ver: u64) -> Box<dyn crate::cluster_storage::ClusterSnapshot> {
+        (**self).get_snapshot(ver)
     }
 }

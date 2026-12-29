@@ -235,17 +235,11 @@ fn test_add_index_merge_version_index_value() {
 
     let (tbl_id, idx_id) = *ids.lock().unwrap();
     let (_, opener) = tk.session().gc_worker_parts_for_test();
-    let mut transaction = opener.begin_read_only().unwrap();
     let (start, end) = tidb_tablecodec::get_table_index_key_range(tbl_id, idx_id);
-    let pairs = tidb_infoschema::cluster_catalog::MetaSnapshot::scan_range(
-        &mut tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot::new(
-            &mut *transaction,
-            tidb_ddl::embedded_store::IN_PROCESS_TIMEOUT,
-        ),
-        &start,
-        &end,
-    )
-    .unwrap();
+    let version = tidb_kv::kv_storage::Storage::current_version(&opener).unwrap();
+    let pairs = tidb_kv::kv_storage::Storage::get_snapshot(&opener, version)
+        .scan(&tidb_kv::Key::from(start), &tidb_kv::Key::from(end), None)
+        .unwrap();
     assert!(!pairs.is_empty());
     // The origin index value should not have 'm' version appended.
     assert_eq!(pairs[0].1, vec![0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1]);

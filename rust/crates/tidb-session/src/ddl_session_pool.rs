@@ -126,7 +126,7 @@ impl NodeDdlSessionPool {
         // Go `NewDomain` / `Domain.Init`: the domain owns one validator,
         // grants its initial lease on reload, and shares it with DDL and
         // sessions. A DDL barrier's zero wait is not a domain schema lease.
-        let (startup, at) = load_catalog_with_filter_at(&opener, timeout, skip_load_schema)
+        let (startup, at) = load_catalog_with_filter_at(&opener, skip_load_schema)
             .map_err(|e| e.to_string())?;
         let (catalog, reloader, schema_validator) =
             crate::domain::real_tikv_node::spawn_catalog_reloader(
@@ -689,15 +689,7 @@ impl ClusterTransactions for StepTransactions {
         &self,
         resource_group: &str,
     ) -> Result<Box<dyn tidb_kv::cluster_storage::ClusterSnapshot>, String> {
-        self.inner.open_snapshot_at(self.start_ts, resource_group)
-    }
-
-    fn open_snapshot_at(
-        &self,
-        read_ts: u64,
-        resource_group: &str,
-    ) -> Result<Box<dyn tidb_kv::cluster_storage::ClusterSnapshot>, String> {
-        self.inner.open_snapshot_at(read_ts, resource_group)
+        Ok(tidb_domain_core::cluster_transactions::get_snapshot_for_group(self.inner.store(), self.start_ts, resource_group))
     }
 
     fn open_max_ts_snapshot(
@@ -775,7 +767,7 @@ impl tidb_store_driver_txn::open_transaction::OpenClusterTransaction for StepTra
     }
 
     fn snapshot(&self) -> Result<Box<dyn tidb_kv::cluster_storage::ClusterSnapshot>, tidb_kv::storage::StorageError> {
-        self.inner.open_snapshot_at(self.start_ts, "").map_err(tidb_kv::storage::StorageError::Backend)
+        Ok(self.inner.store().get_snapshot(self.start_ts))
     }
 
     /// The writes stay in the step's buffer; the step commits them.

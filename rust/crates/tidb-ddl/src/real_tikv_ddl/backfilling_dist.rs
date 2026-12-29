@@ -289,9 +289,9 @@ fn generate_read_index_plan<S: StoreClient>(
     let backfiller = ddl.new_backfiller();
     let mut metas = Vec::new();
     for id in &reorg.physical_ids {
-        let mut snap = reorg_snapshot(&ddl.opener, reorg).map_err(|e| Arc::new(e) as Error)?;
-        let store = snap.table_storage().map_err(|e| plain(e.to_string()))?;
-        let range = table_backfill::get_table_range(&*store, reorg.table.name.original(), *id).map_err(|e| plain(e.message))?;
+        let ver = ddl.opener.current_version().map_err(|e| plain(e.to_string()))?;
+        let store = snapshot_tables(reorg_snapshot(&ddl.opener, ver, reorg));
+        let range = table_backfill::get_table_range(&store, reorg.table.name.original(), *id).map_err(|e| plain(e.message))?;
         let Some((start, end)) = range else {
             continue;
         };

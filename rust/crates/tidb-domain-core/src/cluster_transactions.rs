@@ -66,7 +66,7 @@ use tidb_store_driver_txn::transaction::StoreClient;
 
 use tidb_store_driver_txn::cluster_table_storage::{
     classify, MaxTsSnapshot,
-    PreparedStatementSnapshot, SessionTransaction, StatementSnapshot,
+    SessionTransaction,
 };
 use tidb_terror::MysqlError;
 use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
@@ -172,15 +172,6 @@ pub trait ClusterTransactions: Send + Sync {
     /// installed; ordinary statements use [`Self::prepare_snapshot`].
     fn open_snapshot(&self, resource_group: &str) -> Result<Box<dyn ClusterSnapshot>, String>;
 
-    /// The caller needs both schema and data at this historical timestamp.
-    fn open_snapshot_at(
-        &self,
-        _read_ts: u64,
-        _resource_group: &str,
-    ) -> Result<Box<dyn ClusterSnapshot>, String> {
-        Err("historical snapshots are unavailable from this storage owner".into())
-    }
-
     /// Opens one autocommit statement's read snapshot at `u64::MAX` -- the
     /// latest committed version -- spending no PD timestamp.
     ///
@@ -224,6 +215,19 @@ pub trait PendingClusterSnapshot: Send {
     /// Waits for preparation and returns the snapshot every statement read
     /// will share.
     fn wait(self: Box<Self>) -> Result<Box<dyn ClusterSnapshot>, String>;
+}
+
+/// Go `store.GetSnapshot(ver)` with `SetOption(kv.ResourceGroupName, ...)`: a
+/// statement's reads at a timestamp of its own.
+#[must_use]
+pub fn get_snapshot_for_group(
+    store: &dyn tidb_kv::kv_storage::Storage,
+    ver: u64,
+    resource_group: &str,
+) -> Box<dyn ClusterSnapshot> {
+    let snapshot = store.get_snapshot(ver);
+    snapshot.set_resource_group_name(resource_group);
+    snapshot
 }
 
 /// Go `txnFuture`: a transaction whose timestamp request is in flight.
@@ -383,8 +387,7 @@ impl StatementReadTs {
     }
 }
 
-/// The production transaction tier: real read-only transactions and the
-/// optimistic 2PC, both over the node's one process authority.
+/// The production transaction tier: snapshots and transactions over the node's one process authority.
 pub struct RealClusterTransactions<S = tikv_client::PdRpcClient>
 where
     S: StoreClient,
@@ -402,19 +405,21 @@ where
 /// One resource group's stamped opener; see `RealClusterTransactions::group_openers`.
 type GroupOpener<S> = (Arc<str>, Arc<TikvStorage<S>>);
 
-struct RealPendingSnapshot<S>(PreparedStatementSnapshot<S>)
+struct RealPendingSnapshot<S>
 where
-    S: StoreClient;
+    S: StoreClient,
+{
+    opener: Arc<TikvStorage<S>>,
+    start_ts: tidb_kv::driver::tikv_store::StoreTimestampFuture,
+}
 
 impl<S> PendingClusterSnapshot for RealPendingSnapshot<S>
 where
     S: StoreClient,
 {
     fn wait(self: Box<Self>) -> Result<Box<dyn ClusterSnapshot>, String> {
-        self.0
-            .wait()
-            .map(|snapshot| Box::new(snapshot) as Box<dyn ClusterSnapshot>)
-            .map_err(|error| error.to_string())
+        let start_ts = self.start_ts.wait().map_err(|error| tidb_kv::Error::from(error).to_string())?;
+        Ok(Box::new(self.opener.get_snapshot(start_ts)))
     }
 }
 
@@ -495,7 +500,6 @@ where
     S: StoreClient + Send + Sync + 'static,
 {
     fn wait(self: Box<Self>, options: SessionTransactionOptions) -> Result<Box<dyn OpenClusterTransaction>, StorageError> {
-        let read_only = matches!(self.start_ts, StartTsFuture::Constant(_));
         let start_ts = match self.start_ts {
             StartTsFuture::Constant(ts) => Some(ts),
             StartTsFuture::Oracle(future) => future
@@ -512,7 +516,7 @@ where
         };
         let transaction = self
             .opener
-            .begin_with_options(TxnOptions { start_ts, pipelined: self.pipelined, read_only })
+            .begin_with_options(TxnOptions { start_ts, pipelined: self.pipelined })
             .map_err(classify)?;
         Ok(SessionTransaction::new(transaction, options, self.pessimistic))
     }
@@ -544,41 +548,13 @@ where
         resource_group: &str,
         low_resolution: bool,
     ) -> Result<Box<dyn PendingClusterSnapshot>, String> {
-        StatementSnapshot::prepare(
-            self.opener_for_resource_group(resource_group),
-            low_resolution,
-        )
-            .map(|snapshot| {
-                Box::new(RealPendingSnapshot(snapshot)) as Box<dyn PendingClusterSnapshot>
-            })
-            .map_err(|error| error.to_string())
-    }
-
-    fn open_snapshot_at(
-        &self,
-        read_ts: u64,
-        resource_group: &str,
-    ) -> Result<Box<dyn ClusterSnapshot>, String> {
-        // Validate against this store's timestamp authority before opening any history.
-        // Native reads retain their ordinary GC visibility check.
-        let current = self.open_snapshot(resource_group)?;
-        let current_ts = current.start_ts();
-        drop(current);
-        if read_ts > current_ts {
-            return Err(format!("cannot set read timestamp to a future time, readTS: {read_ts}, currentTS: {current_ts}"));
-        }
-        StatementSnapshot::open_at(
-            self.opener_for_resource_group(resource_group),
-            read_ts,
-        )
-        .map(|snapshot| Box::new(snapshot) as Box<dyn ClusterSnapshot>)
-        .map_err(|error| error.to_string())
+        let opener = self.opener_for_resource_group(resource_group);
+        let start_ts = opener.new_oracle_future(low_resolution);
+        Ok(Box::new(RealPendingSnapshot { opener, start_ts }))
     }
 
     fn open_snapshot(&self, resource_group: &str) -> Result<Box<dyn ClusterSnapshot>, String> {
-        StatementSnapshot::open(self.opener_for_resource_group(resource_group))
-            .map(|snapshot| Box::new(snapshot) as Box<dyn ClusterSnapshot>)
-            .map_err(|error| error.to_string())
+        self.prepare_snapshot(resource_group, false)?.wait()
     }
 
     fn open_max_ts_snapshot(

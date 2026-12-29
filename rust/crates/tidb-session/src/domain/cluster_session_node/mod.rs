@@ -39,7 +39,7 @@
 //! failed, so a failure never leaves a lock behind.
 //!
 //! *Which* snapshot is the connection's transaction state. Outside `BEGIN` the
-//! connection opens one [`StatementSnapshot`] per statement, at its own
+//! connection reads one [`TikvSnapshot`] per statement, at its own
 //! timestamp, and publishes that statement's writes right after: Go's implicit
 //! per-statement transaction. The bind itself costs nothing -- the snapshot is
 //! prepared after planning and waited at the statement's FIRST read -- and one statement shape skips the
@@ -162,7 +162,7 @@
 //! driver's own error where it cannot.
 //!
 //! [`ClusterTableStorage`]: tidb_store_driver_txn::cluster_storage::ClusterTableStorage
-//! [`StatementSnapshot`]: tidb_store_driver_txn::cluster_table_storage::StatementSnapshot
+//! [`TikvSnapshot`]: tidb_store_driver_txn::transaction::snapshot::TikvSnapshot
 //! [`SessionTransaction`]: tidb_store_driver_txn::cluster_table_storage::SessionTransaction
 
 use tidb_executor::ddl_exec::TemporaryTableDdlExec;

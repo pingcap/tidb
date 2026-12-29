@@ -1335,7 +1335,7 @@ pub trait MviewRefreshExec: MvSession {
         let target_tso = match &s.as_of {
             Some(as_of) => {
                 let target = self.calculate_as_of_ts_expr(as_of)?;
-                self.validate_snapshot_read_ts(target)?;
+                self.validate_snapshot_read_ts(target, true)?;
                 target
             }
             None => 0,
@@ -2555,19 +2555,6 @@ pub trait MviewRefreshExec: MvSession {
         let stats = stats?;
         self.set_statement_message(stats.stmt_message());
         Ok(StmtOutput::Affected(stats.affected_rows()))
-    }
-
-    /// Go `sessionctx.ValidateSnapshotReadTS` for a stale read: a read
-    /// timestamp after the store's current one is refused.
-    fn validate_snapshot_read_ts(&self, read_ts: u64) -> Result<(), DriverError> {
-        let mut sys = self.open_refresh_system_session()?;
-        let current = sys.store_current_version().map_err(plain)?;
-        if read_ts > current {
-            return Err(plain(format!(
-                "cannot set read timestamp to a future time, readTS: {read_ts}, currentTS: {current}"
-            )));
-        }
-        Ok(())
     }
 
     /// Go master `collectFastRefreshMLogScanRows`: the rows the FAST merge's

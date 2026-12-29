@@ -252,11 +252,6 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     }
 
     /// Rolls the transaction back; staged entries never reach the store.
-    ///
-    /// Only a writable transaction can be rolled back: a read-only one never
-    /// took a lock or prewrote anything, so the engine rejects the call the
-    /// way client-go does. Callers that do not know which they hold should use
-    /// [`Self::kv_finish_without_writes`].
     pub fn kv_rollback(&mut self) -> Result<(), TikvTransactionError> {
         // Go `KVTxn.Rollback` with no committer sends nothing.
         if let Some(result) = self.kv_txn.inner_mut().rollback_without_committer() {
@@ -266,30 +261,6 @@ impl<PdC: PdClient> TikvTxn<PdC> {
         Ok(())
     }
 
-    /// Whether this transaction was opened read-only and so can never write.
-    ///
-    /// Distinct from the engine's `is_read_only`, which answers client-go
-    /// `KVTxn.IsReadOnly`'s dynamic question ("nothing staged yet") and is
-    /// therefore true of a fresh writable transaction as well.
-    #[must_use]
-    pub const fn is_read_only_mode(&self) -> bool {
-        self.read_only
-    }
-
-    /// Ends a transaction that wrote nothing.
-    ///
-    /// A writable transaction still has to be rolled back so its locks and
-    /// staged state are released; a read-only one has neither, and the engine
-    /// treats rolling it back as an invalid transition. This is the one call a
-    /// statement path can make without tracking which kind it opened — and the
-    /// engine's drop check requires making it, since dropping a still-active
-    /// transaction is a bug it refuses to ignore.
-    pub fn kv_finish_without_writes(&mut self) -> Result<(), TikvTransactionError> {
-        if self.read_only {
-            return Ok(());
-        }
-        self.kv_rollback()
-    }
 }
 
 /// Staging source mutations into the transaction's buffer.

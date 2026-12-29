@@ -321,9 +321,7 @@ impl DomainSessions for Domain {
             let statistics_view = Arc::clone(&self.statistics_view);
             session.set_historical_read_provider(Arc::new(move |ts, resource_group, schema| {
                 let hold = Arc::new(tidb_kv::ACTIVE_START_TS.hold(ts));
-                let snapshot = transactions
-                    .open_snapshot_at(ts, resource_group)
-                    .map_err(tidb_driver_error::DriverError::unsupported)?;
+                let snapshot = tidb_domain_core::cluster_transactions::get_snapshot_for_group(transactions.store(), ts, resource_group);
                 let (catalog, snapshot) = if let Some(schema) = schema {
                     (schema.clone(), snapshot)
                 } else {
@@ -377,14 +375,9 @@ impl DomainSessions for Domain {
             }));
             let stale_ts_transactions = Arc::clone(&transactions);
             session.set_stale_timestamp_provider(Arc::new(move || stale_ts_transactions.store().get_oracle().get_stale_timestamp()));
-            session.set_snapshot_schema_provider(Arc::new(move |ts, resource_group, validate| {
+            session.set_snapshot_schema_provider(Arc::new(move |ts, resource_group| {
                 let _hold = tidb_kv::ACTIVE_START_TS.hold(ts);
-                let snapshot = transactions
-                    .open_snapshot_at(ts, resource_group)
-                    .map_err(tidb_driver_error::DriverError::unsupported)?;
-                if validate {
-                    crate::gcutil::validate_snapshot(restricted_sql.as_ref(), ts)?;
-                }
+                let snapshot = tidb_domain_core::cluster_transactions::get_snapshot_for_group(transactions.store(), ts, resource_group);
                 load_snapshot_catalog(
                     snapshot,
                     &catalogs,
@@ -1803,10 +1796,7 @@ pub fn get_snapshot_info_schema(
     ts: u64,
 ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, tidb_driver_error::DriverError> {
     let _hold = tidb_kv::ACTIVE_START_TS.hold(ts);
-    let snapshot = domain
-        .transactions
-        .open_snapshot_at(ts, tidb_model::DEFAULT_RESOURCE_GROUP_NAME)
-        .map_err(tidb_driver_error::DriverError::unsupported)?;
+    let snapshot = domain.transactions.store().get_snapshot(ts);
     let cached_table_session: Arc<tidb_domain_core::cluster_session::CachedTableSessionFactory> =
         Arc::from(domain.cached_table_session_factory());
     load_snapshot_catalog(
@@ -1831,10 +1821,7 @@ pub fn build_import_query_info_schema(
     parent: &tidb_infoschema::SessionExtendedInfoSchema,
 ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, tidb_driver_error::DriverError> {
     let _hold = tidb_kv::ACTIVE_START_TS.hold(q.read_ts);
-    let snapshot = domain
-        .transactions
-        .open_snapshot_at(q.read_ts, tidb_model::DEFAULT_RESOURCE_GROUP_NAME)
-        .map_err(tidb_driver_error::DriverError::unsupported)?;
+    let snapshot = domain.transactions.store().get_snapshot(q.read_ts);
     let mut metadata = SnapshotMetaSnapshot::new(snapshot);
     let loaded = q
         .build_minimal_info_schema(&mut metadata, parent)

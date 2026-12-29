@@ -477,11 +477,8 @@ mod tests {
         fn begin(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
             Ok(Box::new(FakeTxn(self.0.clone())))
         }
-        fn begin_read_only(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-            self.begin()
-        }
-        fn begin_read_only_at(&self, _: u64) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-            self.begin()
+        fn get_snapshot(&self, _: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
+            unreachable!()
         }
     }
 
@@ -505,14 +502,6 @@ mod tests {
             unreachable!()
         }
         fn scan(&mut self, _: &[u8], _: &[u8], _: Option<usize>, _: &tidb_gocontext::Context) -> Result<Pairs, tidb_kv::Error> {
-            unreachable!()
-        }
-        fn scan_regions(
-            &mut self,
-            _: &[u8],
-            _: &[u8],
-            _: &tidb_gocontext::Context,
-        ) -> Result<Vec<tidb_kv::kv_storage::SnapshotScanRegion>, tidb_kv::Error> {
             unreachable!()
         }
         fn stage(&mut self, _: tidb_kv::transaction::BufferMutation) -> Result<(), tidb_kv::Error> {

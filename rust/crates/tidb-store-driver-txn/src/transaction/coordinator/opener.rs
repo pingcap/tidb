@@ -26,6 +26,7 @@ use tikv_client::PdRpcClient;
 use tidb_kv::driver::tikv_store::TikvStore;
 
 use super::{CommitProtocol, TikvTxn};
+use crate::transaction::snapshot::TikvSnapshot;
 
 /// Go `tikvStore` as the node's `kv.Storage`: `Begin`, `GetSnapshot` and the
 /// coprocessor store over one `KVStore`. Every transaction, optimistic or
@@ -55,8 +56,6 @@ pub struct TxnOptions {
     pub start_ts: Option<u64>,
     /// `tikv.WithPipelinedTxn`.
     pub pipelined: Option<tikv_client::PipelinedTxnOptions>,
-    /// The transaction never writes, so ending it sends nothing.
-    pub read_only: bool,
 }
 
 impl<S: tikv_client::PdClient> Clone for TikvStorage<S> {
@@ -181,13 +180,6 @@ where
         self.begin_with_options(TxnOptions::default())
     }
 
-    /// Opens a transaction that may only read.
-    ///
-    /// The native snapshot option enforces read-only access.
-    pub fn begin_read_only(&self) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
-        self.begin_with_options(TxnOptions { read_only: true, ..TxnOptions::default() })
-    }
-
     /// Go `newOracleFuture`: requests a start timestamp without opening a
     /// transaction, from the oracle's cache when `low_resolution`
     /// (`UseLowResolutionTSO`). A statement that never reaches the store
@@ -200,15 +192,10 @@ where
         }
     }
 
-    /// Opens a read-only transaction at a timestamp already obtained by
-    /// [`Self::new_oracle_future`].
-    ///
-    /// The native snapshot option enforces read-only access.
-    pub fn begin_read_only_at(
-        &self,
-        start_ts: u64,
-    ) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
-        self.begin_with_options(TxnOptions { start_ts: Some(start_ts), read_only: true, ..TxnOptions::default() })
+    /// Go `tikvStore.GetSnapshot(ver)`: every read of it is served at `ver`.
+    #[must_use]
+    pub fn get_snapshot(&self, ver: u64) -> TikvSnapshot<S> {
+        TikvSnapshot::get_snapshot(&self.store, ver, self.resource_group_name.as_deref())
     }
 
     /// Reads one point key at `u64::MAX` without activating a transaction.
@@ -222,38 +209,18 @@ where
         call: &tidb_gocontext::Context,
         options: &tidb_kv::SnapshotReadOptions,
     ) -> Result<(Option<Vec<u8>>, u64), tidb_kv::Error> {
-        TikvTxn::max_ts_point_get(&self.store, options, self.resource_group_name.as_deref(), key, call)
-    }
-
-    /// Reads a bounded range at `u64::MAX` without activating a transaction.
-    ///
-    /// This is the range-shaped companion to [`Self::snapshot_get_at_max_ts`]
-    /// used by a statement that is proven to return at most one row.
-    pub fn snapshot_scan_at_max_ts(
-        &self,
-        start_key: &[u8],
-        end_key: &[u8],
-        limit: Option<usize>,
-        call: &tidb_gocontext::Context,
-        options: &tidb_kv::SnapshotReadOptions,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
-        self.max_ts_snapshot(options).scan(start_key, end_key, limit, call)
-    }
-
-    /// Go `store.GetSnapshot(kv.MaxVersion)`: no transaction is opened.
-    fn max_ts_snapshot(&self, options: &tidb_kv::SnapshotReadOptions) -> crate::transaction::snapshot::TikvSnapshot<S> {
-        TikvTxn::max_ts_snapshot(&self.store, options, self.resource_group_name.as_deref())
+        crate::transaction::snapshot::max_ts_point_get(&self.store, options, self.resource_group_name.as_deref(), key, call)
     }
 
     /// Go `tikvStore.Begin(opts...)`: client-go `KVStore.Begin` under its
     /// options, then `NewTiKVTxn`.
     ///
-    /// `u64::MAX` is refused for a transaction that may write: it is the
+    /// `u64::MAX` is refused: it is the
     /// version of the latest committed data, and a write prewritten at it
     /// could conflict with nothing.
     pub fn begin_with_options(&self, options: TxnOptions) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
-        let TxnOptions { start_ts, pipelined, read_only } = options;
-        if start_ts == Some(u64::MAX) && !read_only {
+        let TxnOptions { start_ts, pipelined } = options;
+        if start_ts == Some(u64::MAX) {
             return Err(tidb_kv::Error::from(
                 "refusing to publish at the max-ts read marker: u64::MAX is the latest-committed \
                  read version, not a start timestamp a write may carry"
@@ -275,7 +242,7 @@ where
             ));
         }
         let mut transaction =
-            TikvTxn::new_opened_with(&self.store, start_ts, read_only, pipelined, self.authority_id())?;
+            TikvTxn::new_opened(&self.store, start_ts, pipelined, self.authority_id())?;
         transaction.set_commit_protocol(self.protocol);
         if let Some(resource_group_name) = self.resource_group_name.as_deref() {
             transaction.set_resource_group_name(resource_group_name);
@@ -298,6 +265,15 @@ where
         let oracle = self.store.store().get_oracle();
         self.store
             .block_on(async move { oracle.get_stale_timestamp(tikv_client::oracle::GLOBAL_TXN_SCOPE, 0).await })
+            .map_err(|error| error.to_string())
+    }
+
+    fn validate_read_ts(&self, read_ts: u64, is_stale_read: bool) -> Result<(), String> {
+        let oracle = self.store.store().get_oracle();
+        self.store
+            .block_on(async move {
+                oracle.validate_read_timestamp(read_ts, is_stale_read, &tikv_client::oracle::OracleOption::default()).await
+            })
             .map_err(|error| error.to_string())
     }
 
@@ -415,17 +391,12 @@ where
         Ok(TikvStorage::begin(self)?)
     }
 
-    fn begin_read_only(
-        &self,
-    ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-        Ok(TikvStorage::begin_read_only(self)?)
+    fn current_version(&self) -> Result<u64, tidb_kv::Error> {
+        self.store.current_timestamp().map_err(tidb_kv::Error::from)
     }
 
-    fn begin_read_only_at(
-        &self,
-        start_ts: u64,
-    ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-        Ok(TikvStorage::begin_read_only_at(self, start_ts)?)
+    fn get_snapshot(&self, ver: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
+        Box::new(TikvStorage::get_snapshot(self, ver))
     }
 }
 
@@ -505,15 +476,6 @@ where
         call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.snapshot_scan(start, end, limit, call)
-    }
-
-    fn scan_regions(
-        &mut self,
-        start: &[u8],
-        end: &[u8],
-        call: &tidb_gocontext::Context,
-    ) -> Result<Vec<tidb_kv::kv_storage::SnapshotScanRegion>, tidb_kv::Error> {
-        self.snapshot_scan_regions(start, end, call)
     }
 
     fn stage(

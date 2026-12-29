@@ -128,6 +128,8 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
     ///
     /// The expression's failure.
     fn calculate_as_of_ts_expr(&mut self, expr: &tidb_ast::Expr) -> Result<u64, DriverError>;
+    /// Go `sessionctx.ValidateSnapshotReadTS`.
+    fn validate_snapshot_read_ts(&self, read_ts: u64, is_stale_read: bool) -> Result<(), DriverError>;
     /// The session's current database.
     fn current_database(&self) -> &str;
     /// The statement's for-update TSO.

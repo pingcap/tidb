@@ -480,7 +480,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
         let target = match &s.as_of {
             Some(as_of) => {
                 let target = self.calculate_as_of_ts_expr(as_of)?;
-                self.validate_snapshot_read_ts(target)?;
+                self.validate_snapshot_read_ts(target, true)?;
                 target
             }
             None => 0,

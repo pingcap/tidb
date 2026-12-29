@@ -2135,11 +2135,11 @@ fn upgrade_to_ver322(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     if tidb_config_kerneltype::is_classic() {
         return Ok(());
     }
-    let mut snapshot = s.get_store().begin_read_only().map_err(|error| error.to_string())?;
-    let is_legacy_next_gen = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(&mut *snapshot))
+    let store = s.get_store();
+    let ver = store.current_version().map_err(|error| error.to_string())?;
+    let is_legacy_next_gen = tidb_meta::transaction::new_reader(store.get_snapshot(ver))
         .is_legacy_next_gen()
         .map_err(|error| error.to_string())?;
-    drop(snapshot);
     if is_legacy_next_gen {
         do_reentrant_ddl(s, metadef::CREATE_TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE, &[])?;
     }

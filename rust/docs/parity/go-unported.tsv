@@ -53,7 +53,7 @@ func	pkg/inference/embedding/jina	4
 func	pkg/inference/embedding/nvidia	5
 func	pkg/inference/embedding/openai	4
 func	pkg/inference/embedding/tidbcloud	5
-func	pkg/infoschema	60
+func	pkg/infoschema	59
 func	pkg/infoschema/issyncer	6
 func	pkg/ingestor/globalsort	3
 func	pkg/ingestor/ingestcli	2

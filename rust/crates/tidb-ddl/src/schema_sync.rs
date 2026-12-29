@@ -1287,7 +1287,7 @@ mod tests {
         tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).unwrap();
         tidb_vardef::set_enable_mdl(false);
         let mut loaded =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout).unwrap();
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener).unwrap();
         // Go's syncer reads `mysql.tidb_mdl_info` on a system session.
         let sessions = tidb_session::ddl_session_pool::NodeDdlSessionPool::for_store(
             opener.clone(),
@@ -1392,7 +1392,7 @@ mod tests {
         tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).unwrap();
         tidb_vardef::set_enable_mdl(false);
         let mut loaded =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout).unwrap();
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener).unwrap();
         let sessions = tidb_session::ddl_session_pool::NodeDdlSessionPool::for_store(
             opener.clone(),
             timeout,

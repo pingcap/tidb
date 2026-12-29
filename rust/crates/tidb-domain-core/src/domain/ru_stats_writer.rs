@@ -30,7 +30,7 @@ use tidb_domain::ru_stats::{
 };
 use tikv_client::pd_resource_group::controller::ResourceGroupProvider;
 use tikv_client::pd_resource_manager::with_ru_stats;
-use tidb_meta::transaction::{Consumption, KvTransaction, Mutator, RuStats};
+use tidb_meta::transaction::{new_reader, Consumption, KvTransaction, Mutator, RuStats, SnapshotReader};
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 use tidb_kv::kv_storage::Storage;
 use tidb_kv::{run_in_new_txn, INTERNAL_TXN_OTHERS};
@@ -92,13 +92,9 @@ where
     /// Go `meta.NewReader(store.GetSnapshot(kv.MaxVersion))`.
     fn read_meta<T>(
         &self,
-        read: impl FnOnce(&Mutator<KvTransaction<'_>>) -> tidb_meta::Result<T>,
+        read: impl FnOnce(&Mutator<SnapshotReader>) -> tidb_meta::Result<T>,
     ) -> Result<T, RuStatsError> {
-        let mut transaction = self
-            .opener
-            .begin_read_only()
-            .map_err(|error| RuStatsError::Other(error.to_string()))?;
-        read(&Mutator::new(KvTransaction::new(&mut *transaction)))
+        read(&new_reader(self.opener.get_snapshot(u64::MAX)))
             .map_err(|error| RuStatsError::Other(error.to_string()))
     }
 }

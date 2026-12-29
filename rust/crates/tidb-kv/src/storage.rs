@@ -56,9 +56,9 @@ pub enum StorageError {
 impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StorageError::Sql(error) => error.fmt(f),
-            StorageError::NotFound => self.to_mysql_error().fmt(f),
-            // Go passes a storage error up as it is: its text is its own.
+            // Go `err.Error()`, class and code included.
+            StorageError::Sql(error) => f.write_str(&error.error_string()),
+            StorageError::NotFound => f.write_str(&self.to_mysql_error().error_string()),
             StorageError::Backend(message) => f.write_str(message),
         }
     }
@@ -75,6 +75,16 @@ impl std::error::Error for StorageError {
 }
 
 impl StorageError {
+    /// A TiDB error (Go `errors.Cause`) keeps its SQL identity; any other is
+    /// its text.
+    #[must_use]
+    pub fn from_kv_error(error: crate::Error) -> Self {
+        match tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>() {
+            Some(terror) => Self::Sql(tidb_terror::MysqlError::from_terror(terror)),
+            None => Self::Backend(error.to_string()),
+        }
+    }
+
     /// Go `ToSQLError`: an error with a TiDB identity keeps it (`kv.ErrNotExist`
     /// is 8021); any other is 1105 with its text.
     #[must_use]
@@ -1012,7 +1022,7 @@ mod tests {
         let not_found = StorageError::NotFound.to_mysql_error();
         assert_eq!(not_found, tidb_terror::MysqlError::from_terror(&crate::ERR_NOT_EXIST));
         assert_eq!(not_found.code, 8021);
-        assert_eq!(StorageError::NotFound.to_string(), not_found.to_string());
+        assert_eq!(StorageError::NotFound.to_string(), not_found.error_string());
         let backend = StorageError::Backend("scanner iterator is invalid".to_owned()).to_mysql_error();
         assert_eq!(backend.code, 1105);
         assert_eq!(backend.to_string(), "scanner iterator is invalid");

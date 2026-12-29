@@ -68,13 +68,13 @@ impl Store {
             .tikv_store
             .block_on(self.tikv_store.store().begin_with_options(options))
             .unwrap();
-        tidb_store_driver_txn::transaction::client::TikvTxn::new_tikv_txn(&self.tikv_store, transaction)
+        tidb_store_driver_txn::transaction::client::TikvTxn::new_tikv_txn(&self.tikv_store, transaction, 0)
     }
     fn facade(&self) -> Box<tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient>> {
         tidb_store_driver_txn::transaction::client::TikvTxn::new_opened(
             &self.tikv_store,
             self.timestamp(),
-            false,
+            None,
             self.tikv_store.authority_id(),
         )
         .unwrap()
@@ -430,38 +430,10 @@ fn store_facade_lock_values_distinguish_missing_and_previously_locked_keys() {
     txn.rollback().unwrap();
 }
 
-#[test]
-fn store_facade_scan_regions_uses_actual_serving_responses() {
-    let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
-    let mut writer = store.begin(false);
-    writer
-        .set(Key::from(b"a".to_vec()), b"one".to_vec())
-        .unwrap();
-    writer
-        .set(Key::from(b"b".to_vec()), b"two".to_vec())
-        .unwrap();
-    writer.kv_commit().unwrap();
-    let mut txn = store.facade();
-    let regions = txn.snapshot_scan_regions(b"a", b"z", &call).unwrap();
-    assert_eq!(regions.len(), 1);
-    assert_eq!(
-        regions[0].pairs,
-        vec![
-            (b"a".to_vec(), b"one".to_vec()),
-            (b"b".to_vec(), b"two".to_vec())
-        ]
-    );
-    // Go's `MockRegionManager` bootstraps store 1, region 2, peer 3.
-    assert_eq!(regions[0].region.id, 2);
-    txn.rollback().unwrap();
-}
-
 /// A scan pair that met a lock is resolved and read again by a point Get
-/// (Go `scanner.go` `getData`); that answer serves the row, so the region
-/// fragments still hold it.
+/// (Go `scanner.go` `getData`); that answer serves the row.
 #[test]
-fn store_facade_scan_regions_serves_a_row_its_scan_found_locked() {
+fn a_scan_serves_a_row_it_found_locked() {
     let store = Store::new();
     // A committed transaction whose secondary still holds its lock, as a
     // reader meets one while client-go commits secondaries after returning.
@@ -500,11 +472,9 @@ fn store_facade_scan_regions_serves_a_row_its_scan_found_locked() {
     );
 
     let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
-    let mut txn = store.facade();
-    let regions = txn.snapshot_scan_regions(b"a", b"z", &call).unwrap();
-    assert_eq!(regions.len(), 1);
+    let txn = store.facade();
     assert_eq!(
-        regions[0].pairs,
+        txn.snapshot().scan(b"a", b"z", None, &call).unwrap(),
         vec![
             (b"a".to_vec(), b"one".to_vec()),
             (b"b".to_vec(), b"two".to_vec())
@@ -1083,7 +1053,7 @@ fn a_statements_own_statistics_leave_the_read_rules_in_force() {
     txn.set_snapshot_read_options(&options("one", &stats[1]));
     assert_eq!(read(&mut txn, b"b").as_deref(), Some("one"));
     assert_eq!(gets(), [1, 1, 0]);
-    txn.clear_snapshot_runtime_stats();
+    txn.set_snapshot_runtime_stats(None);
     assert_eq!(read(&mut txn, b"c").as_deref(), Some("one"));
     assert_eq!(gets(), [1, 1, 0]);
     txn.set_snapshot_read_options(&options("two", &stats[2]));

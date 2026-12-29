@@ -66,6 +66,21 @@ pub trait TableLoader: Send + Sync {
     ) -> Result<Vec<GoShared<TableInfo>>, ClusterCatalogError>;
 }
 
+/// Go `retryOnFlashbackInProgress`: retries `f` while table metadata cannot
+/// be read during flashback.
+fn retry_on_flashback_in_progress<T>(
+    mut f: impl FnMut() -> Result<T, ClusterCatalogError>,
+) -> Result<T, ClusterCatalogError> {
+    loop {
+        match f() {
+            Err(error) if error.to_string().contains("in flashback progress") => {
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
+            }
+            result => return result,
+        }
+    }
+}
+
 // Tombstones retain their identity payload, as Go tableItem does, so GC can
 // remove the matching by-ID entry even after a drop or full-load reset.
 #[derive(Clone, Debug)]
@@ -824,14 +839,8 @@ impl InfoSchemaV2 {
             }
         };
         if owner {
-            let result = loop {
-                match self.loader.load_table(db_id, table_id, self.ts) {
-                    Err(e) if e.to_string().contains("in flashback progress") => {
-                        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200))
-                    }
-                    result => break result.map(Arc::new),
-                }
-            };
+            let result =
+                retry_on_flashback_in_progress(|| self.loader.load_table(db_id, table_id, self.ts)).map(Arc::new);
             *call.result.lock().unwrap() = Some(result.clone());
             self.data.loads.lock().unwrap().remove(&key);
             call.ready.notify_all();
@@ -926,14 +935,7 @@ impl InfoSchemaV2 {
         let Some(db) = self.schema_by_name(schema) else {
             return Ok(Vec::new());
         };
-        loop {
-            match self.loader.list_tables(db.read().id, self.ts) {
-                Err(e) if e.to_string().contains("in flashback progress") => {
-                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200))
-                }
-                result => return result,
-            }
-        }
+        retry_on_flashback_in_progress(|| self.loader.list_tables(db.read().id, self.ts))
     }
     /// Go `infoschemaV2.SchemaSimpleTableInfos`: resident names, no table loads.
     pub fn schema_simple_table_infos(&self, schema: &str) -> Vec<TableItem> {

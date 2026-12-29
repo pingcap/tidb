@@ -1120,8 +1120,7 @@ impl WriteAndIngestStepExecutor {
     /// Go `store.CurrentVersion(GlobalTxnScope)`.
     fn current_version(&self) -> Result<u64, Error> {
         let store = crate::conflict_resolution::kv_store(self.runtime.as_ref())?;
-        let snapshot = store.begin_read_only().map_err(|e| plain(e.to_string()))?;
-        Ok(snapshot.start_ts())
+        store.current_version().map_err(|e| plain(e.to_string()))
     }
 
     /// Go `onFinished`.

@@ -1313,11 +1313,12 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         progress: &(dyn Fn(i64) + Sync),
     ) -> Result<tidb_stats_handle_storage::cluster_stats_load::ClusterTableStats, ClusterAnalyzeError> {
         let statement = &task.statement;
-        let transaction = self
-            .opener
-            .begin_read_only()
-            .map_err(|error| ClusterAnalyzeError::Other(error.to_string()))?;
-        let start_ts = if statement.analyze_snapshot { task.snapshot } else { transaction.start_ts() };
+        let start_ts = if statement.analyze_snapshot {
+            task.snapshot
+        } else {
+            tidb_kv::kv_storage::Storage::current_version(self.opener)
+                .map_err(|error| ClusterAnalyzeError::Other(error.to_string()))?
+        };
         let index = idx.index_info.read().clone();
         let report = analyze_independent_index_with_progress(
             self.opener,
@@ -1335,9 +1336,6 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
             progress,
         )
         .map_err(ClusterAnalyzeError::Analyze)?;
-        transaction
-            .rollback()
-            .map_err(|error| ClusterAnalyzeError::Other(error.to_string()))?;
         Ok(report.stats)
     }
 }

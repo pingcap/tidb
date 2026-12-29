@@ -465,12 +465,8 @@ impl tidb_kv::kv_storage::Storage for UnusedStore {
         unreachable!("the test opens no transaction")
     }
 
-    fn begin_read_only(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-        unreachable!("the test opens no transaction")
-    }
-
-    fn begin_read_only_at(&self, _: u64) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-        unreachable!("the test opens no transaction")
+    fn get_snapshot(&self, _: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
+        unreachable!("the test reads no snapshot")
     }
 }
 

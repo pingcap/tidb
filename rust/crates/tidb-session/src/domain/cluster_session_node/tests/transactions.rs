@@ -1373,34 +1373,6 @@ fn completion_types_end_both_halves_like_a_plain_commit() {
     assert_eq!(cluster.publications.load(Ordering::Acquire), 1);
 }
 
-/// A `BEGIN` spelling this node cannot honor is refused the same way, and
-/// leaves the session outside any transaction rather than inside one this
-/// node never opened.
-#[test]
-fn missing_historical_storage_opens_no_half_transaction() {
-    let (mut session, cluster) = open_session();
-    let opened_before = cluster.opened.load(Ordering::Acquire);
-    let error = session
-        .node_conn()
-        .control_transaction("START TRANSACTION READ ONLY AS OF TIMESTAMP '2020-01-01 00:00:00'")
-        .expect_err("a historical read this node cannot serve is refused");
-    assert!(
-        format!("{error:?}").contains("historical snapshots are unavailable"),
-        "got {error:?}"
-    );
-    assert!(!session.in_transaction());
-    assert_eq!(cluster.opened.load(Ordering::Acquire), opened_before);
-
-    // The session still works as an autocommit one: the write publishes.
-    session
-        .node_conn()
-        .execute_write("INSERT INTO t (id, v) VALUES (1, 10)")
-        .expect("insert")
-        .expect("a write answers with an OK packet");
-    assert_eq!(cluster.rows(), 1);
-    assert_eq!(cluster.publications.load(Ordering::Acquire), 1);
-}
-
 /// Go `sysvar.go:297`: `@@tidb_current_ts`'s GetSession hook returns
 /// `s.TxnCtx.StartTS` -- the OPEN transaction's timestamp, and `0` when
 /// none is open. The variable table's entry carries only the type and the

@@ -35,7 +35,7 @@ use crate::cluster_load_stats::{
 };
 use tidb_stats_handle_types::MetaUpdate;
 use crate::stats_read_writer::{self, StatsSessionPool};
-use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
+use tidb_infoschema_issyncer::real_tikv_catalog::loader_snapshot;
 
 /// What durable LOAD STATS storage completed before cache refresh.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -80,11 +80,10 @@ pub fn commit_cluster_load_stats<S: StoreClient>(
     opener: &TikvStorage<S>,
     stats_pool: &dyn StatsSessionPool,
     json: &JsonTable,
-    timeout: Duration,
     stats_lease: Duration,
     concurrency_for_partition: usize,
 ) -> Result<ClusterLoadStatsReport, ClusterLoadStatsCommitError> {
-    let resolved = resolve_tables(opener, json, timeout)?;
+    let resolved = resolve_tables(opener, json)?;
     let physical_ids = resolved
         .targets
         .iter()
@@ -232,16 +231,10 @@ fn run_load_workers<T: Sync>(
 fn resolve_tables<S: StoreClient>(
     opener: &TikvStorage<S>,
     json: &JsonTable,
-    timeout: Duration,
 ) -> Result<ResolvedClusterLoadStats, ClusterLoadStatsCommitError> {
-    let mut transaction = opener.begin_read_only().map_err(other)?;
-    let tables = {
-        let mut snapshot = TransactionMetaSnapshot::new(&mut *transaction, timeout);
-        let catalog = load_info_schema(&mut snapshot).map_err(other)?;
-        resolve_cluster_load_stats(&catalog, json).map_err(other)?
-    };
-    transaction.rollback().map_err(other)?;
-    Ok(tables)
+    let version = tidb_kv::kv_storage::Storage::current_version(opener).map_err(other)?;
+    let catalog = load_info_schema(&mut loader_snapshot(opener, version)).map_err(other)?;
+    resolve_cluster_load_stats(&catalog, json).map_err(other)
 }
 
 fn other(error: impl ToString) -> ClusterLoadStatsCommitError {

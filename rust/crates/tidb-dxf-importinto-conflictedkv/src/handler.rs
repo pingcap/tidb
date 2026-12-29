@@ -14,7 +14,9 @@ use tidb_gocontext::Context;
 use tidb_ingestor_simplesst::KVPair;
 use tidb_lightning_backend_kv::Pairs;
 use tidb_table::tables::{TableCommon, TableHandle};
-use tidb_kv::kv_storage::{Storage, Transaction};
+use tidb_kv::cluster_storage::ClusterSnapshot;
+use tidb_kv::kv_storage::Storage;
+use tidb_kv::Key;
 
 use crate::row_handle::KeyFilter;
 use crate::{other, Result};
@@ -357,7 +359,7 @@ fn record_handle(handle: &tidb_kv::Handle) -> tidb_tablecodec::table_key::Record
 /// handled one by one.
 pub struct LazyRefreshedSnapshot {
     store: Arc<dyn Storage>,
-    snapshot: Option<Box<dyn Transaction>>,
+    snapshot: Option<Box<dyn ClusterSnapshot>>,
     last_refresh_time: Instant,
     traffic_rec: Option<Arc<dyn TrafficRecorder>>,
 }
@@ -369,13 +371,13 @@ impl LazyRefreshedSnapshot {
         Self { store, snapshot: None, last_refresh_time: Instant::now(), traffic_rec }
     }
 
-    fn refresh_as_needed(&mut self) -> Result<&mut Box<dyn Transaction>> {
+    fn refresh_as_needed(&mut self) -> Result<&dyn ClusterSnapshot> {
         if self.snapshot.is_none() || self.last_refresh_time.elapsed() >= SNAPSHOT_REFRESH_INTERVAL {
-            let snapshot = self.store.begin_read_only().map_err(|e| other(e.to_string()))?;
-            self.snapshot = Some(snapshot);
+            let ver = self.store.current_version().map_err(|e| other(e.to_string()))?;
+            self.snapshot = Some(self.store.get_snapshot(ver));
             self.last_refresh_time = Instant::now();
         }
-        Ok(self.snapshot.as_mut().expect("refreshed above"))
+        Ok(self.snapshot.as_deref().expect("refreshed above"))
     }
 
     /// Go `BatchGet`: the keys that exist, with their values.
@@ -383,7 +385,8 @@ impl LazyRefreshedSnapshot {
     /// # Errors
     /// The snapshot could not be read.
     pub fn batch_get(&mut self, keys: &[Vec<u8>]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let res = self.refresh_as_needed()?.batch_get(keys, &store_call()).map_err(store_error)?;
+        let keys: Vec<Key> = keys.iter().map(|key| Key::from(key.clone())).collect();
+        let res = self.refresh_as_needed()?.batch_get(&keys).map_err(|error| store_error(Box::new(error)))?;
         if let Some(rec) = &self.traffic_rec {
             rec.inc_cluster_read_bytes(res.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum());
         }

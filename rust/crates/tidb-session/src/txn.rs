@@ -64,9 +64,9 @@ pub type MinSafeTsProvider = dyn Fn(&str) -> u64 + Send + Sync;
 /// Go `GetOracle().GetStaleTimestamp(ctx, oracle.GlobalTxnScope, 0)`.
 pub type StaleTimestampProvider = dyn Fn() -> Result<u64, String> + Send + Sync;
 
-/// SET-time validation and schema loading, without replacing the active row snapshot.
+/// SET-time schema loading, without replacing the active row snapshot.
 pub type SnapshotSchemaProvider =
-    dyn Fn(u64, &str, bool) -> Result<SessionExtendedInfoSchema, DriverError> + Send + Sync;
+    dyn Fn(u64, &str) -> Result<SessionExtendedInfoSchema, DriverError> + Send + Sync;
 
 /// Go `SessionVars.TxnCtx` of the open transaction; `Some` is Go's `InTxn`.
 ///
@@ -736,15 +736,27 @@ impl Session {
         if tikv_client::oracle::extract_physical(tso) <= MIN_PHYSICAL_MS {
             return Err(as_of_error("invalid TSO timestamp: TSO is before 2013-01-01"));
         }
-        // client-go `pdOracle.ValidateReadTS`; the snapshot's opening refuses
-        // the other future timestamps.
-        if tso == u64::MAX {
-            return Err(DriverError::unsupported(tikv_client::oracle::LatestStaleReadError.to_string()));
-        }
-        if tso >= i64::MAX as u64 {
-            return Err(DriverError::unsupported(format!("MaxInt64 <= readTS < MaxUint64, readTS={tso}")));
-        }
+        self.validate_snapshot_read_ts(tso, true)?;
         Ok(tso)
+    }
+
+    /// Go `sessionctx.ValidateSnapshotReadTS(ctx, store, readTS, isStaleRead)`:
+    /// the read timestamp must not exceed the PD timestamp.
+    pub(crate) fn validate_snapshot_read_ts(&self, read_ts: u64, is_stale_read: bool) -> Result<(), DriverError> {
+        self.get_store()
+            .get_oracle()
+            .validate_read_ts(read_ts, is_stale_read)
+            .map_err(DriverError::unsupported)
+    }
+
+    /// Go `staleread.parseAndValidateAsOf`: 0 without an `AS OF`.
+    pub(crate) fn parse_and_validate_as_of(&mut self, as_of: Option<&tidb_ast::Expr>) -> Result<u64, DriverError> {
+        let Some(expr) = as_of else {
+            return Ok(0);
+        };
+        let ts = self.calculate_as_of_ts_expr(expr)?;
+        self.validate_snapshot_read_ts(ts, true)?;
+        Ok(ts)
     }
 
     /// Go `plannerutil.EvalAstExprWithPlanCtx` for a session expression.
@@ -801,8 +813,6 @@ impl Session {
         }
     }
 
-    /// Installs the store's SET-time schema loader. The boolean requests timestamp
-    /// and GC validation when a new nonzero timestamp is selected, as in Go SetExecutor.
     /// Installs the store's min SafeTS (Go `GetMinSafeTS`).
     pub fn set_min_safe_ts_provider(&mut self, provider: std::sync::Arc<MinSafeTsProvider>) {
         self.min_safe_ts_provider = Some(provider);

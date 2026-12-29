@@ -11,7 +11,7 @@ use tidb_domain_serverinfo::serverinfo_syncer::{
 };
 use tidb_infoschema_issyncer::catalog_watch::{InfoCache, Syncer as InfoSchemaSyncer};
 use tidb_infoschema_issyncer::real_tikv_catalog::{
-    note_reload, ReloadedCatalogAt, TransactionMetaSnapshot,
+    loader_snapshot, note_reload, ReloadedCatalogAt,
 };
 use tidb_infoschema_isvalidator::{SchemaValidator, Validator as _};
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
@@ -151,21 +151,17 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         server_state
             .get_global_state(&tidb_gocontext::Context::background())
             .map_err(|error| error.to_string())?;
-        let timeout = Duration::from_secs(3); // Go Loader.LoadWithTS's TiKVClientReadTimeout.
         let transaction_timeout = tikv_client::tikv::READ_TIMEOUT_SHORT; // Go client.ReadTimeoutShort.
-        let mut txn = tidb_kv::kv_storage::Storage::begin_read_only(&opener)
-            .map_err(|error| error.to_string())?;
-        let startup_ts = txn.start_ts();
+        let startup_ts =
+            tidb_kv::kv_storage::Storage::current_version(&opener).map_err(|error| error.to_string())?;
         // Go `Loader.LoadWithTS`: the first load reads `legacyNextGen`.
         let legacy_next_gen = std::sync::OnceLock::new();
         let loaded = {
-            let mut snapshot = TransactionMetaSnapshot::new(txn.as_mut(), timeout);
+            let mut snapshot = loader_snapshot(&opener, startup_ts);
             tidb_infoschema_issyncer::cross_ks::init_legacy_next_gen(&mut snapshot, &legacy_next_gen)
                 .and_then(|_| tidb_infoschema_issyncer::cross_ks::load_info_schema(&mut snapshot))
                 .map_err(|error| error.to_string())?
         };
-        txn.rollback()
-            .map_err(|error| error.to_string())?;
         let auto_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> = Arc::new(
             tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone()),
         );
@@ -236,17 +232,14 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             catalog.clone(),
             schema_lease / 2,
             Box::new(move |current| {
-                let mut txn = tidb_kv::kv_storage::Storage::begin_read_only(&reload_opener)
+                let ts = tidb_kv::kv_storage::Storage::current_version(&reload_opener)
                     .map_err(|error| error.to_string())?;
-                let ts = txn.start_ts();
                 let reloaded = tidb_infoschema_issyncer::catalog_reload::reload_cross_ks_catalog(
-                    &mut TransactionMetaSnapshot::new(txn.as_mut(), timeout),
+                    &mut loader_snapshot(&reload_opener, ts),
                     current,
                     reload_catalog.legacy_next_gen_cell(),
                 )
                 .map_err(|error| error.to_string())?;
-                txn.rollback()
-                    .map_err(|error| error.to_string())?;
                 Ok(note_reload(
                     &reload_catalog,
                     &reload_validator,

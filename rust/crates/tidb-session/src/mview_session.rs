@@ -137,6 +137,10 @@ impl tidb_executor::mview::MvSession for Session {
         Session::calculate_as_of_ts_expr(self, expr)
     }
 
+    fn validate_snapshot_read_ts(&self, read_ts: u64, is_stale_read: bool) -> Result<(), DriverError> {
+        Session::validate_snapshot_read_ts(self, read_ts, is_stale_read)
+    }
+
     fn current_database(&self) -> &str {
         Session::current_database(self)
     }
@@ -234,7 +238,7 @@ impl tidb_executor::mview::MvSession for Session {
 
     fn snapshot_meta(&self, ts: u64) -> Result<tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot, String> {
         let domain = self.domain_handle().ok_or("the session has no domain")?;
-        domain.get_snapshot_meta(ts)
+        Ok(domain.get_snapshot_meta(ts))
     }
 
     fn ddl_service(&self) -> Option<Arc<dyn tidb_executor::ddl_exec::DdlService + Send + Sync>> {
@@ -250,10 +254,7 @@ impl tidb_executor::mview::MvSession for Session {
         Box::new(move |to_ts| {
             let domain =
                 domain.as_ref().ok_or_else(|| DriverError::unsupported("the session has no domain to read a snapshot from"))?;
-            let snapshot = domain
-                .transactions
-                .open_snapshot_at(to_ts, tidb_model::DEFAULT_RESOURCE_GROUP_NAME)
-                .map_err(DriverError::unsupported)?;
+            let snapshot = domain.transactions.store().get_snapshot(to_ts);
             let store = ctx
                 .txn_store()
                 .and_then(|store| store.snapshot_reader_at(snapshot))

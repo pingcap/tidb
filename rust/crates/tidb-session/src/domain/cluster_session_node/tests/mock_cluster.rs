@@ -406,6 +406,10 @@ impl tidb_kv::kv_storage::Oracle for MockTransactions {
         let timestamp = self.0.timestamp();
         Box::new(move || Ok(timestamp))
     }
+
+    fn validate_read_ts(&self, _: u64, _: bool) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl tidb_kv::kv_storage::Storage for MockTransactions {
@@ -417,11 +421,7 @@ impl tidb_kv::kv_storage::Storage for MockTransactions {
         panic!("unexpected mock Store call")
     }
 
-    fn begin_read_only(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-        panic!("unexpected mock Store call")
-    }
-
-    fn begin_read_only_at(&self, _: u64) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+    fn get_snapshot(&self, _: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
         panic!("unexpected mock Store call")
     }
 }

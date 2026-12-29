@@ -1640,10 +1640,7 @@ impl Session {
         let mut evaluated: Option<u64> = None;
         let mut resolved: Option<u64> = None;
         for expr in &visitor.taken {
-            let ts = match expr {
-                Some(expr) => self.calculate_as_of_ts_expr(expr)?,
-                None => 0,
-            };
+            let ts = self.parse_and_validate_as_of(expr.as_ref())?;
             if ts > 0 && resolved.is_none() {
                 resolved = Some(ts);
             }
@@ -1662,7 +1659,7 @@ impl Session {
         let ts = resolved.expect("at least one as-of expression");
         if self.vars.txn_read_ts() != 0 {
             if let Some(provider) = &self.snapshot_schema_provider {
-                provider(ts, self.current_resource_group(), false)?;
+                provider(ts, self.current_resource_group())?;
             }
             self.vars.use_txn_read_ts();
             self.cleanup_txn_read_ts();
@@ -3292,6 +3289,7 @@ impl Session {
                 None => return Ok(0),
             }
         };
+        self.validate_snapshot_read_ts(ts, true)?;
         self.snapshot_info_schema_at(ts)?;
         Ok(ts)
     }
@@ -3338,10 +3336,7 @@ impl Session {
         }
         let mut tables = tables.into_iter();
         // The first table evaluates the processor.
-        let stmt_ts = match tables.next().flatten() {
-            Some(expr) => self.calculate_as_of_ts_expr(&expr)?,
-            None => 0,
-        };
+        let stmt_ts = self.parse_and_validate_as_of(tables.next().flatten().as_ref())?;
         // Go `evaluateFromStmtTSOrSysVariable`.
         let txn_read_ts = self.vars.use_txn_read_ts();
         if txn_read_ts > 0 && stmt_ts > 0 {
@@ -3366,10 +3361,7 @@ impl Session {
         };
         // Every later table names the statement's instant.
         for expr in tables {
-            let table_ts = match expr {
-                Some(expr) => self.calculate_as_of_ts_expr(&expr)?,
-                None => 0,
-            };
+            let table_ts = self.parse_and_validate_as_of(expr.as_ref())?;
             if table_ts != stmt_ts {
                 return Err(different_as_of_time());
             }
@@ -3382,7 +3374,7 @@ impl Session {
 
     /// Go `GetSessionSnapshotInfoSchema`: the information schema at `ts`,
     /// the one `@@tx_read_ts` or `tidb_snapshot` already loaded when it is
-    /// that instant's. The store refuses a future ts.
+    /// that instant's.
     fn snapshot_info_schema_at(&mut self, ts: u64) -> Result<SessionExtendedInfoSchema, DriverError> {
         if let Some((selected, catalog)) = &self.snapshot_schema {
             if *selected == ts {
@@ -3392,7 +3384,7 @@ impl Session {
         let provider = self.snapshot_schema_provider.clone().ok_or_else(|| {
             DriverError::unsupported("stale reads require the store's snapshot schema provider")
         })?;
-        provider(ts, self.current_resource_group(), false)
+        provider(ts, self.current_resource_group())
     }
 
     /// Takes what the statement an EXECUTE runs kept from its PREPARE: the
@@ -3475,9 +3467,7 @@ impl Session {
         })?;
         // Go `CalculateTsWithReadStaleness`: `now + readStaleness`, clamped
         // by `CalAppropriateTime` between it and `now` at the stores' min
-        // SafeTS (`GetStmtMinSafeTime`; zero without a store). A read above
-        // the SafeTS is validated when its snapshot opens
-        // (`ValidateSnapshotReadTS`).
+        // SafeTS (`GetStmtMinSafeTime`; zero without a store).
         let staleness_ms = i64::try_from(seconds.unsigned_abs().saturating_mul(1000)).unwrap_or(i64::MAX);
         let now_physical = tikv_client::oracle::extract_physical(now_ts);
         let min_physical = now_physical.saturating_sub(staleness_ms).max(0);
@@ -3487,7 +3477,12 @@ impl Session {
             .map_or(0, |provider| provider(&tidb_config::tikvcfg::get_txn_scope_from_config()));
         let safe_physical = tikv_client::oracle::extract_physical(min_safe_ts);
         let read_physical = safe_physical.clamp(min_physical, now_physical);
-        Ok(tikv_client::oracle::compose_ts(read_physical, 0))
+        let read_ts = tikv_client::oracle::compose_ts(read_physical, 0);
+        // Above the min safe ts it is not known to be safe to read.
+        if read_physical > safe_physical {
+            self.validate_snapshot_read_ts(read_ts, true)?;
+        }
+        Ok(read_ts)
     }
 
     fn refuse_pinned_historical_read(&mut self, stmt: &Stmt) -> Result<(), DriverError> {

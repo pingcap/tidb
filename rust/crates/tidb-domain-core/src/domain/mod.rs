@@ -18,7 +18,6 @@
 //! sessions hold, is the parent module.
 
 pub mod ddl_notifier;
-mod meta_snapshot_store;
 mod ru_stats_writer;
 pub mod workload_learning;
 pub mod plan_replayer_owner;
@@ -2388,9 +2387,9 @@ impl Domain {
 
     /// Go `Domain.GetSnapshotMeta(startTS)`: a meta reader over the store's
     /// snapshot at `start_ts`.
-    pub fn get_snapshot_meta(&self, start_ts: u64) -> Result<SnapshotMetaSnapshot, String> {
-        let snapshot = self.transactions.open_snapshot_at(start_ts, "default")?;
-        Ok(SnapshotMetaSnapshot::new(snapshot))
+    #[must_use]
+    pub fn get_snapshot_meta(&self, start_ts: u64) -> SnapshotMetaSnapshot {
+        SnapshotMetaSnapshot::new(self.transactions.store().get_snapshot(start_ts))
     }
 
     /// The process list of every connection this factory has open.
@@ -3190,7 +3189,7 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::PriorityQueueSource
             .map(|database| database.id)
             .collect();
         tidb_meta::transaction::iter_all_tables(
-            &meta_snapshot_store::ClusterMetaSnapshotStore(factory.transactions.as_ref()),
+            factory.transactions.store(),
             current_ts,
             (tidb_cpu::get_cpu_count() / 2) as i32,
             &|| false,

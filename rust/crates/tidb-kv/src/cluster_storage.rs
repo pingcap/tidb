@@ -57,6 +57,15 @@ pub trait ClusterSnapshot: fmt::Debug + Send + Sync {
     /// transaction reads without filling TiKV's block cache.
     fn set_not_fill_cache(&self, _not_fill_cache: bool) {}
 
+    /// Go `snapshot.SetOption(kv.Priority, ...)`.
+    fn set_priority(&self, _priority: crate::Priority) {}
+
+    /// Go `snapshot.SetOption(kv.ResourceGroupName, ...)`.
+    fn set_resource_group_name(&self, _name: &str) {}
+
+    /// Go `snapshot.SetOption(kv.ResourceGroupTagger, ...)`.
+    fn set_resource_group_tagger(&self, _tagger: &crate::StatementResourceGroupTagger) {}
+
     /// Go read committed's `checkTSInWriteStmt`, which
     /// `AdviseOptimizeWithPlan` sets for a write whose plan keeps the last
     /// oracle timestamp: the statement reads under `RCCheckTS` isolation

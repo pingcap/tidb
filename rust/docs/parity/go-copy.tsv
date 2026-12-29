@@ -234,7 +234,6 @@ idle	tidb-stats::insert_row_value	8	the live code has it inside its caller
 idle	tidb-stats::insert_value	8	the live code has it inside its caller
 idle	tidb-stats::new_fm_sketch	4	the live code has it inside its caller
 idle	tidb-stmtsummary::update_metrics	4	the live code has it inside its caller
-idle	tidb-store-driver-txn::new_tikv_txn	6	the live code has it inside its caller
 idle	tidb-stringutil::convert_pos_in_utf8	9	the live code has it inside its caller
 idle	tidb-stringutil::memoize_str	6	the live code has it inside its caller
 idle	tidb-stringutil::trim_utf8_string	16	the live code has it inside its caller
@@ -596,7 +595,6 @@ near	tidb-session::info_schema tidb-session::refresh_latest_info_schema	39	read:
 near	tidb-session::setup_extract_handle tidb-session::start_plan_replayer_handle	62	read: alike in text, different rules
 near	tidb-sli::small_txn_write_duration tidb-sli::txn_write_throughput	53	read: alike in text, different rules
 near	tidb-stats-handle-storage::loaded_columns tidb-stats-handle-storage::loaded_indexes	84	read: alike in text, different rules
-near	tidb-store-driver-txn::batch_get tidb-store-driver-txn::batch_get_committed	58	read: alike in text, different rules
 near	tidb-store-driver-txn::first tidb-store-driver-txn::snapshot_first	58	read: alike in text, different rules
 near	tidb-store-driver-txn::presume_not_exists_keys tidb-store-driver-txn::take_presume_not_exists	63	read: alike in text, different rules
 near	tidb-stringutil::compile_pattern_binary_into tidb-stringutil::compile_pattern_into	60	read: alike in text, different rules
@@ -705,7 +703,6 @@ text	can't drop reserved resource group	2	read: the same text for different jobs
 text	can't use directory as log file name	2	read: the same text for different jobs
 text	cannot decrease the external timestamp	3	read: the same text for different jobs
 text	cannot set RU mode and Raw mode options at the same time	2	read: the same text for different jobs
-text	cannot set read timestamp to a future time, readTS	2	read: the same text for different jobs
 text	cluster session factory is stopped	4	read: the same text for different jobs
 text	column index is outside the input row	2	read: the same text for different jobs
 text	cross keyspace runtime holderID must not be empty	2	read: the same text for different jobs
@@ -1149,7 +1146,6 @@ words	tidb-stmtsummary::column_factory tidb-stmtsummary::column_value_factory	27
 words	tidb-store-driver-txn::apply_statement_kv_context tidb-store-driver-txn::install_statement_kv_context	17	Go sets the options of a KVTxn and of a KVSnapshot in two calls (SetOption of txn.go and snapshot.go); the transaction also skips what it already applied
 words	tidb-store-driver-txn::inspect_stage@cluster_storage.rs tidb-store-driver-txn::inspect_stage@tikv_mem_buffer.rs	6	two buffers
 words	tidb-store-driver-txn::read tidb-store-driver-txn::run_kv_txn	4	different transactions
-words	tidb-store-driver-txn::scan tidb-store-driver-txn::scan_committed	17	a transaction's and a snapshot's scan
 words	tidb-store-driver-txn::update_current tikv-client-rs::update_current	13	the client is a library of its own
 words	tidb-sys-linux::go_arch tidb-sysutil::goarch	13	a crate below the other
 words	tidb-table::decode tidb-table::decode_record	30	one column and a record

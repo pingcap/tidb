@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
-use tidb_kv::kv_storage::{SnapshotScanRegion, Storage, Transaction};
+use tidb_kv::kv_storage::{Storage, Transaction};
 use tidb_kv::transaction::BufferMutation;
 
 type CommitError = Box<dyn std::error::Error + Send + Sync>;
@@ -64,11 +64,8 @@ impl Storage for Handle {
         let ts = self.0.begun.fetch_add(1, Ordering::SeqCst) as u64 + 1;
         Ok(Box::new(Txn { store: Arc::clone(&self.0), start_ts: ts }))
     }
-    fn begin_read_only(&self) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
-        self.begin()
-    }
-    fn begin_read_only_at(&self, start_ts: u64) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
-        Ok(Box::new(Txn { store: Arc::clone(&self.0), start_ts }))
+    fn get_snapshot(&self, _: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
+        unreachable!("the test reads no snapshot")
     }
 }
 
@@ -99,14 +96,6 @@ impl Transaction for Txn {
         _: Option<usize>,
         _: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
-        Err(unsupported())
-    }
-    fn scan_regions(
-        &mut self,
-        _: &[u8],
-        _: &[u8],
-        _: &tidb_gocontext::Context,
-    ) -> Result<Vec<SnapshotScanRegion>, tidb_kv::Error> {
         Err(unsupported())
     }
     fn stage(&mut self, _: BufferMutation) -> Result<(), CommitError> {

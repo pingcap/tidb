@@ -22,6 +22,7 @@
 //! transaction is deterministic test infrastructure, not a second catalog
 //! implementation.
 
+use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_kv::storage::{StorageError, TableStorage};
 use tidb_kv::Key;
 use std::collections::{BTreeMap, BTreeSet};
@@ -185,6 +186,82 @@ impl RawTransaction for KvTransaction<'_> {
     }
 }
 
+/// The `kv.Snapshot` Go `meta.NewReader(snapshot)` takes.
+pub struct SnapshotReader(pub(crate) Box<dyn ClusterSnapshot>);
+
+/// client-go's `defaultScanBatchSize`.
+const DEFAULT_SCAN_BATCH_SIZE: usize = 256;
+
+/// Go `structure.ErrWriteOnSnapshot`.
+fn err_write_on_snapshot() -> MetaError {
+    MetaError::Structure(tidb_structure::StructureError::WriteOnSnapshot)
+}
+
+impl MetaTransaction for SnapshotReader {
+    fn start_ts(&self) -> u64 {
+        self.0.start_ts()
+    }
+
+    /// A snapshot has no transaction options.
+    fn configure_meta_mutator(&mut self) {}
+}
+
+impl MetaSnapshot for SnapshotReader {
+    fn mark_internal_meta_request(&mut self) {
+        self.0.set_request_source(&tidb_kv::RequestSource {
+            internal: true,
+            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_META),
+            ..tidb_kv::RequestSource::default()
+        });
+    }
+}
+
+impl RawTransaction for SnapshotReader {
+    type Error = MetaError;
+
+    fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let _untraced = tidb_tracing::with_thread_span(None);
+        self.0.get(&Key::from(key.to_vec())).map_err(|error| MetaError::Storage(error.to_string()))
+    }
+
+    fn set(&mut self, _key: Vec<u8>, _value: Vec<u8>) -> Result<()> {
+        Err(err_write_on_snapshot())
+    }
+
+    fn delete(&mut self, _key: &[u8]) -> Result<()> {
+        Err(err_write_on_snapshot())
+    }
+
+    /// A batch at a time, as client-go's scanner reads.
+    fn iterate_range(&mut self, start: &[u8], end: &[u8], visit: &mut RawRangeVisitor<'_, MetaError>) -> Result<()> {
+        let _untraced = tidb_tracing::with_thread_span(None);
+        let (mut start, end) = (Key::from(start.to_vec()), Key::from(end.to_vec()));
+        loop {
+            let batch = self
+                .0
+                .scan(&start, &end, Some(DEFAULT_SCAN_BATCH_SIZE))
+                .map_err(|error| MetaError::Storage(error.to_string()))?;
+            for (key, value) in &batch {
+                visit(key.as_ref(), value.as_ref())?;
+            }
+            match batch.last() {
+                Some((last, _)) if batch.len() == DEFAULT_SCAN_BATCH_SIZE => {
+                    let mut next = last.to_vec();
+                    next.push(0);
+                    start = Key::from(next);
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+}
+
+/// Go `meta.NewReader(snapshot)`: its reads are internal metadata requests.
+#[must_use]
+pub fn new_reader(snapshot: Box<dyn ClusterSnapshot>) -> Mutator<SnapshotReader> {
+    Mutator::new_reader(SnapshotReader(snapshot))
+}
+
 /// A `kv.Transaction` a statement holds as its store, for [`Mutator`]: reads
 /// see its buffered writes, and writes join them.
 pub struct StoreTransaction<'a> {
@@ -238,16 +315,6 @@ impl RawTransaction for StoreTransaction<'_> {
         }
         Ok(())
     }
-}
-
-/// Go `kv.Storage.GetSnapshot` boundary used by `IterAllTables`.
-pub trait MetaSnapshotStore: Sync {
-    /// Independent snapshot type. Each worker receives its own snapshot at the
-    /// same timestamp.
-    type Snapshot: MetaSnapshot;
-
-    /// Returns a snapshot at `start_ts`. Go's `GetSnapshot` cannot fail.
-    fn snapshot(&self, start_ts: u64) -> Self::Snapshot;
 }
 
 /// A deterministic raw transaction for source-derived unit tests.

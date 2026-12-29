@@ -147,12 +147,12 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
         if let Some(partition) = &table.partition {
             ids = partition.read().definitions.snapshot().iter().map(|d| d.id).collect();
         }
-        let mut snapshot = tidb_kv::kv_storage::Storage::begin_read_only(&self.storage).map_err(|e| e.to_string())?;
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), std::time::Duration::from_secs(60)).0;
+        let version = tidb_kv::kv_storage::Storage::current_version(&self.storage).map_err(|e| e.to_string())?;
+        let snapshot = tidb_kv::kv_storage::Storage::get_snapshot(&self.storage, version);
         for id in ids {
-            let start = tidb_tablecodec::table_key::gen_table_record_prefix(id);
-            let end = tidb_kv::Key::from(start.clone()).prefix_next().into_bytes();
-            if !snapshot.scan(&start, &end, Some(1), &call).map_err(|e| e.to_string())?.is_empty() {
+            let start = tidb_kv::Key::from(tidb_tablecodec::table_key::gen_table_record_prefix(id));
+            let end = start.prefix_next();
+            if !snapshot.scan(&start, &end, Some(1)).map_err(|e| e.to_string())?.is_empty() {
                 return Ok(false);
             }
         }

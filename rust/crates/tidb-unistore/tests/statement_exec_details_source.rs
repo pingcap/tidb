@@ -57,17 +57,16 @@ fn transaction_reads_charge_the_statement_exec_details() {
         Duration::from_secs(10),
     )
     .unwrap();
-    let mut transaction = opener.begin_read_only().unwrap();
+    let snapshot = opener.get_snapshot(tidb_kv::kv_storage::Storage::current_version(&opener).unwrap());
     let exec_details = Arc::new(tikv_client::util::ExecDetails::default());
     let cell = StatementKvContextCell::default();
     cell.publish(statement_context(&exec_details));
-    transaction.set_statement_kv_context(cell);
+    tidb_kv::cluster_storage::ClusterSnapshot::set_statement_kv_context(&snapshot, &cell);
     let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(10)).0;
-    transaction.snapshot_get(b"absent", &call).unwrap();
+    snapshot.get(b"absent", &call).unwrap();
     let charged = exec_details.snapshot();
     assert!(charged.wait_kv_response_duration_ns > 0, "{charged:?}");
     assert!(charged.traffic.sent_kv_total > 0, "{charged:?}");
-    transaction.rollback().unwrap();
 }
 
 /// Go `copIteratorWorker`'s `bo`, made on the statement ctx with

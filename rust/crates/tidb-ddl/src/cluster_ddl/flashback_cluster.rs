@@ -305,7 +305,7 @@ fn check_and_set_flashback_cluster_info(
         .store
         .as_deref()
         .ok_or_else(|| unknown("the DDL worker has no store to read snapshots from".to_owned()))?;
-    let snap_meta = get_snapshot_meta(store, flashback_ts)?;
+    let snap_meta = get_snapshot_meta(store, flashback_ts);
     let flashback_schema_version = snap_meta.read(|meta| meta.schema_version())?;
 
     let flashback_ts_string = flashback_ts_string(flashback_ts);
@@ -662,7 +662,7 @@ pub(super) fn on_flashback_cluster(
                 .store
                 .as_deref()
                 .ok_or_else(|| unknown("the DDL worker has no store to read snapshots from".to_owned()))?;
-            let key_ranges = get_flashback_key_ranges(catalog, &get_snapshot_meta(store, flashback_ts)?)?;
+            let key_ranges = get_flashback_key_ranges(catalog, &get_snapshot_meta(store, flashback_ts))?;
             {
                 let mut args = args.write();
                 args.start_ts = start_ts;

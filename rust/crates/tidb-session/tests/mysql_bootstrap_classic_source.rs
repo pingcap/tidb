@@ -80,14 +80,14 @@ fn apply_mutations(store: &mut MetaStore, mutations: &[BufferMutation]) {
 
 /// What a fresh store holds once Go's `bootstrap(s)` ran on it in `layout`.
 fn bootstrapped_with(layout: BootstrapLayout) -> MetaStore {
-    use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
+    use tidb_infoschema_issyncer::real_tikv_catalog::loader_snapshot;
     let timeout = std::time::Duration::from_secs(20);
     tidb_session::bootstrap_publish::override_layout_on_this_thread(Some(layout));
     let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
     tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).expect("a fresh store bootstraps");
     tidb_session::bootstrap_publish::override_layout_on_this_thread(None);
-    let mut transaction = opener.begin().unwrap();
-    let mut snapshot = TransactionMetaSnapshot::new(&mut *transaction, timeout);
+    let version = tidb_kv::kv_storage::Storage::current_version(&opener).unwrap();
+    let mut snapshot = loader_snapshot(&opener, version);
     let pairs = [b"m", b"t"].into_iter().flat_map(|prefix| snapshot.scan_prefix(prefix).unwrap()).collect();
     MetaStore { pairs }
 }

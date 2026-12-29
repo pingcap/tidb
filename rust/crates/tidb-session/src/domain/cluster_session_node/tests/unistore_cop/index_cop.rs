@@ -42,10 +42,7 @@ pub(super) fn mock_ingest_backend() -> impl Drop {
 /// Go `ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(sctx), tblInfo, idxInfos,
 /// "")` for `test.table`, with what the scan reads through.
 fn scan_context(stack: &UnistoreClusterStack, table: &str, indexes: &[&str]) -> Arc<ScanContext> {
-    let catalog = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(
-        &stack.opener,
-        std::time::Duration::from_secs(20),
-    )
+    let catalog = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&stack.opener)
     .unwrap();
     let info = catalog.table_info_by_name("test", table).unwrap().1.read().clone_like_go();
     let ids = indexes.iter().map(|name| info.find_index_by_name(name).unwrap().read().id).collect();

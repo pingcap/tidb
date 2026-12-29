@@ -849,7 +849,7 @@ fn dropped_schema_before_commit_meta(
             job.id
         )));
     }
-    let snap_meta = get_snapshot_meta(store, commit_ts - 1)?;
+    let snap_meta = get_snapshot_meta(store, commit_ts - 1);
     let Some(db_info) = snap_meta.database(job.schema_id)? else {
         return Err(unknown(format!(
             "schema metadata missing before drop database job {} commit",
@@ -1620,10 +1620,7 @@ mod tests {
         fn begin(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
             unreachable!()
         }
-        fn begin_read_only(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-            unreachable!()
-        }
-        fn begin_read_only_at(&self, _: u64) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        fn get_snapshot(&self, _: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
             unreachable!()
         }
     }

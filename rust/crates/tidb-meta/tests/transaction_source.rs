@@ -15,7 +15,7 @@
 //! Semantic tests for transaction-backed `pkg/meta` behavior.
 
 use tikv_client::proto::kvrpcpb::{MvccInfo, MvccWrite};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -24,11 +24,13 @@ use std::thread;
 use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 use tidb_ast::CiString;
+use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
+use tidb_kv::storage::StorageError;
 use tidb_meta::transaction::{
     default_group_meta_4_test, extract_schema_and_table_name_from_job,
     fast_unmarshal_table_name_info, iter_all_tables, is_job_match, get_oldest_schema_version, get_schema_diff_commit_ts,
     split_range_int64_max, is_table_info_must_load, unescape_name, unescape_name_bytes, AutoIdGroup,
-    DailyRuStats, DdlJobCodec, DdlTableVersion, GroupRuStats, MemoryTransaction, MetaSnapshotStore,
+    DailyRuStats, DdlJobCodec, DdlTableVersion, GroupRuStats, MemoryTransaction,
     MustLoadFilterAttr, Mutator, MutatorOption,
     NextGenBootTableVersion, Consumption, RuStats,
     NAME_EXTRACT_REGEXP,
@@ -1619,26 +1621,67 @@ fn table_name_regex_and_fast_decoder_cover_go_escape_vectors() {
 struct MemoryStore {
     snapshot: MemoryTransaction,
     timestamps: Mutex<Vec<u64>>,
+    marks: Arc<AtomicUsize>,
 }
 
-impl MetaSnapshotStore for MemoryStore {
-    type Snapshot = MemoryTransaction;
+impl tidb_kv::kv_storage::Storage for MemoryStore {
+    fn begin(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        unreachable!()
+    }
 
-    fn snapshot(&self, start_ts: u64) -> Self::Snapshot {
-        self.timestamps.lock().unwrap().push(start_ts);
-        self.snapshot.clone()
+    fn get_snapshot(&self, ver: u64) -> Box<dyn ClusterSnapshot> {
+        self.timestamps.lock().unwrap().push(ver);
+        Box::new(MemorySnapshot {
+            data: Mutex::new(self.snapshot.clone()),
+            marks: Arc::clone(&self.marks),
+        })
     }
 }
 
-struct VersionedMemoryStore {
-    versions: BTreeMap<u64, MemoryTransaction>,
+/// A `kv.Snapshot` over [`MemoryTransaction`], counting the labels of
+/// internal metadata requests.
+#[derive(Debug)]
+struct MemorySnapshot {
+    data: Mutex<MemoryTransaction>,
+    marks: Arc<AtomicUsize>,
 }
 
-impl MetaSnapshotStore for VersionedMemoryStore {
-    type Snapshot = MemoryTransaction;
+/// The storage's own error behind `error`.
+fn storage_error(error: MetaError) -> StorageError {
+    match error {
+        MetaError::Storage(message) => StorageError::Backend(message),
+        other => StorageError::Backend(other.to_string()),
+    }
+}
 
-    fn snapshot(&self, start_ts: u64) -> Self::Snapshot {
-        self.versions[&start_ts].clone()
+impl ClusterSnapshot for MemorySnapshot {
+    fn set_request_source(&self, source: &tidb_kv::RequestSource) {
+        assert!(source.internal);
+        assert_eq!(source.source_type, tidb_kv::INTERNAL_TXN_META);
+        self.marks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn get(&self, key: &tidb_kv::Key) -> std::result::Result<Option<Vec<u8>>, StorageError> {
+        self.data.lock().unwrap().get(key.as_bytes()).map_err(storage_error)
+    }
+
+    fn scan(
+        &self,
+        start: &tidb_kv::Key,
+        end: &tidb_kv::Key,
+        limit: Option<usize>,
+    ) -> std::result::Result<SnapshotPairs, StorageError> {
+        let mut pairs = Vec::new();
+        self.data
+            .lock()
+            .unwrap()
+            .iterate_range(start.as_bytes(), end.as_bytes(), &mut |key, value| {
+                pairs.push((key.to_vec(), value.to_vec()));
+                Ok(())
+            })
+            .map_err(storage_error)?;
+        pairs.truncate(limit.unwrap_or(usize::MAX));
+        Ok(pairs)
     }
 }
 
@@ -1650,11 +1693,8 @@ fn historical_snapshot_keeps_the_global_id_visible_at_its_start_ts() {
     assert_eq!(live.gen_global_id().unwrap(), 2);
     let version_two = live.inspect(Clone::clone).unwrap();
 
-    let store = VersionedMemoryStore {
-        versions: BTreeMap::from([(11, version_one), (22, version_two)]),
-    };
-    let historical = Mutator::new(store.snapshot(11));
-    let current = Mutator::new(store.snapshot(22));
+    let historical = Mutator::new(version_one);
+    let current = Mutator::new(version_two);
     assert_eq!(historical.global_id().unwrap(), 1);
     assert_eq!(current.global_id().unwrap(), 2);
 }
@@ -1690,8 +1730,9 @@ fn iter_all_tables_clamps_workers_streams_ranges_and_serializes_callbacks() {
         .unwrap();
     let marks = Arc::new(AtomicUsize::new(0));
     let store = MemoryStore {
-        snapshot: snapshot.with_internal_meta_mark_counter(Arc::clone(&marks)),
+        snapshot,
         timestamps: Mutex::new(Vec::new()),
+        marks: Arc::clone(&marks),
     };
     let in_callback = AtomicUsize::new(0);
     let max_in_callback = AtomicUsize::new(0);
@@ -1713,6 +1754,7 @@ fn iter_all_tables_clamps_workers_streams_ranges_and_serializes_callbacks() {
     let cancelled_store = MemoryStore {
         snapshot: store.snapshot.clone(),
         timestamps: Mutex::new(Vec::new()),
+        marks: Arc::default(),
     };
     assert_eq!(
         iter_all_tables(&cancelled_store, 88, 0, &|| true, |_| Ok(())),
@@ -1723,6 +1765,7 @@ fn iter_all_tables_clamps_workers_streams_ranges_and_serializes_callbacks() {
     let callback_error_store = MemoryStore {
         snapshot: store.snapshot.clone(),
         timestamps: Mutex::new(Vec::new()),
+        marks: Arc::default(),
     };
     assert_eq!(
         iter_all_tables(&callback_error_store, 99, 1, &|| false, |_| {
@@ -1737,6 +1780,7 @@ fn iter_all_tables_clamps_workers_streams_ranges_and_serializes_callbacks() {
             .clone()
             .with_iteration_error("snapshot range failed"),
         timestamps: Mutex::new(Vec::new()),
+        marks: Arc::default(),
     };
     assert_eq!(
         iter_all_tables(&range_error_store, 100, 1, &|| false, |_| Ok(())),
@@ -1746,6 +1790,7 @@ fn iter_all_tables_clamps_workers_streams_ranges_and_serializes_callbacks() {
     let panic_store = MemoryStore {
         snapshot: store.snapshot.clone(),
         timestamps: Mutex::new(Vec::new()),
+        marks: Arc::default(),
     };
     assert_eq!(
         iter_all_tables(&panic_store, 101, 1, &|| false, |_| -> Result<()> {
@@ -1763,6 +1808,7 @@ fn iter_all_tables_clamps_workers_streams_ranges_and_serializes_callbacks() {
     let malformed_store = MemoryStore {
         snapshot: malformed,
         timestamps: Mutex::new(Vec::new()),
+        marks: Arc::default(),
     };
     assert!(matches!(
         iter_all_tables(&malformed_store, 102, 1, &|| false, |_| Ok(())),
@@ -2233,11 +2279,7 @@ impl tidb_kv::kv_storage::Storage for RecordedMvcc {
         unreachable!()
     }
 
-    fn begin_read_only(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-        unreachable!()
-    }
-
-    fn begin_read_only_at(&self, _: u64) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+    fn get_snapshot(&self, _: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
         unreachable!()
     }
 }
@@ -2328,10 +2370,7 @@ impl tidb_kv::kv_storage::Storage for PlainStore {
     fn begin(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         unreachable!()
     }
-    fn begin_read_only(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-        unreachable!()
-    }
-    fn begin_read_only_at(&self, _: u64) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+    fn get_snapshot(&self, _: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
         unreachable!()
     }
 }
@@ -2346,10 +2385,7 @@ impl tidb_kv::kv_storage::Storage for HelperStore {
     fn begin(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         unreachable!()
     }
-    fn begin_read_only(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-        unreachable!()
-    }
-    fn begin_read_only_at(&self, _: u64) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+    fn get_snapshot(&self, _: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
         unreachable!()
     }
 }

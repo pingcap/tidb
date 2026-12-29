@@ -1227,22 +1227,8 @@ impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {
         use tidb_infoschema::cluster_catalog::{
             ClusterCatalogError, normalize_diff_loaded_table_info, with_meta_reader,
         };
-        let snapshot = self
-            .transactions
-            .open_snapshot_at(ts, "default")
-            .map_err(ClusterCatalogError::Snapshot)?;
-        snapshot.set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
-            read_timeout_ms: 3000,
-            ..Default::default()
-        });
-        // Go `meta.NewReader`: `RequestSourceInternal` / `InternalTxnMeta`.
-        snapshot.set_request_source(&tidb_kv::RequestSource {
-            internal: true,
-            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_META),
-            ..tidb_kv::RequestSource::default()
-        });
         let mut snapshot =
-            tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot::new(snapshot);
+            tidb_infoschema_issyncer::real_tikv_catalog::loader_snapshot(self.transactions.store(), ts);
         let mut info =
             with_meta_reader(&mut snapshot, |m| m.table(db_id, table_id))?.ok_or_else(|| {
                 ClusterCatalogError::Sql(tidb_terror::MysqlError::from_terror(
@@ -1294,23 +1280,9 @@ impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {
         Vec<tidb_model::GoShared<TableInfo>>,
         tidb_infoschema::cluster_catalog::ClusterCatalogError,
     > {
-        use tidb_infoschema::cluster_catalog::{ClusterCatalogError, list_tables_v2};
-        let snapshot = self
-            .transactions
-            .open_snapshot_at(ts, "default")
-            .map_err(ClusterCatalogError::Snapshot)?;
-        snapshot.set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
-            read_timeout_ms: 3000,
-            ..Default::default()
-        });
-        // Go `meta.NewReader`: `RequestSourceInternal` / `InternalTxnMeta`.
-        snapshot.set_request_source(&tidb_kv::RequestSource {
-            internal: true,
-            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_META),
-            ..tidb_kv::RequestSource::default()
-        });
+        use tidb_infoschema::cluster_catalog::list_tables_v2;
         let mut snapshot =
-            tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot::new(snapshot);
+            tidb_infoschema_issyncer::real_tikv_catalog::loader_snapshot(self.transactions.store(), ts);
         list_tables_v2(&mut snapshot, db_id)
             .map(|tables| tables.into_iter().map(tidb_model::GoShared::new).collect())
     }

@@ -704,7 +704,7 @@ fn test_materialized_view_modify_column_filter_only() {
         history.schema_version
     };
     let domain = tk.domain_services().unwrap().domain.upgrade().unwrap();
-    let mut meta = domain.get_snapshot_meta(domain.transactions.store().get_oracle().get_timestamp().unwrap()).unwrap();
+    let mut meta = domain.get_snapshot_meta(domain.transactions.store().get_oracle().get_timestamp().unwrap());
     let diff = tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| reader.schema_diff(version))
         .unwrap()
         .expect("the ALTER's diff");

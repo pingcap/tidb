@@ -94,7 +94,7 @@ fn first_temp_entry(
     let domain = kit.session().domain_services().unwrap().domain.upgrade().unwrap();
     let ts = domain.transactions.store().get_oracle().get_timestamp().unwrap();
     let pairs = tidb_infoschema::cluster_catalog::MetaSnapshot::scan_range(
-        &mut domain.get_snapshot_meta(ts).unwrap(),
+        &mut domain.get_snapshot_meta(ts),
         &start,
         &end,
     )

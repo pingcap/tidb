@@ -3087,7 +3087,7 @@ mod schema_sync_tests {
                 },
             )
         };
-        let before = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout)
+        let before = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener)
             .unwrap()
             .schema_meta_version();
         let checks = std::sync::atomic::AtomicUsize::new(0);
@@ -3100,7 +3100,7 @@ mod schema_sync_tests {
         };
         assert!(run(500, None, &lost_before_commit).is_err());
         assert_eq!(
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout)
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener)
                 .unwrap()
                 .schema_meta_version(),
             before
@@ -3218,7 +3218,7 @@ mod schema_sync_tests {
         );
         assert_eq!(barrier.waits.lock().unwrap().len(), wait_count);
         assert_eq!(
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout)
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener)
                 .unwrap()
                 .schema_meta_version(),
             before + 5
@@ -3280,7 +3280,7 @@ mod schema_sync_tests {
             .unwrap()
             .is_none());
         let catalog =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout).unwrap();
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener).unwrap();
         assert_eq!(catalog.schema_meta_version(), before + 5);
         assert!(!catalog
             .stored_schemas()
@@ -3351,7 +3351,7 @@ mod schema_sync_tests {
             tidb_errno::errcode::ErrCancelledDDLJob as isize
         );
         assert!(
-            !tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout)
+            !tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener)
                 .unwrap()
                 .stored_schemas()
                 .iter()
@@ -3750,7 +3750,7 @@ mod schema_sync_tests {
         check_job.id = 702;
         seed(&mut check_job);
         let before_panic_version =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout)
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener)
                 .unwrap()
                 .schema_meta_version();
         let panicking = tidb_failpoint::enable_call_for_test(
@@ -3800,7 +3800,7 @@ mod schema_sync_tests {
         assert_eq!(error.code(), tidb_terror::CODE_UNKNOWN);
         drop(panicking);
         let after =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout).unwrap();
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener).unwrap();
         // Nothing was published: a version the panicking steps generated (in
         // its own transaction, Go `setSchemaVersion`) carries no diff.
         {
@@ -3916,7 +3916,7 @@ mod schema_sync_tests {
             tidb_errno::errcode::ErrCancelledDDLJob as isize
         );
         let after =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout).unwrap();
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener).unwrap();
         let stored_table = after
             .stored_schemas()
             .iter()
@@ -4163,7 +4163,7 @@ where
         }
         let _reload = self.catalog.lock_reload();
         let current = self.catalog.get_latest();
-        let at = reload(&self.opener, self.timeout, &current, &self.catalog)
+        let at = reload(&self.opener, &current, &self.catalog)
             .map_err(|error| error.to_string())?;
         tidb_infoschema_issyncer::real_tikv_catalog::note_reload(
             &self.catalog,

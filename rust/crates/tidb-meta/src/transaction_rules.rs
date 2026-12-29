@@ -26,15 +26,14 @@ pub fn split_range_int64_max(count: i64) -> Vec<(String, String)> {
 /// ranges using between one and fifteen independent snapshots. The callback is
 /// serialized exactly as Go's `mu.Lock` region, while decoding and scanning
 /// remain concurrent.
-pub fn iter_all_tables<S, C, F>(
-    store: &S,
+pub fn iter_all_tables<C, F>(
+    store: &dyn tidb_kv::kv_storage::Storage,
     start_ts: u64,
     concurrency: i32,
     cancelled: &C,
     visit: F,
 ) -> Result<()>
 where
-    S: MetaSnapshotStore,
     C: Fn() -> bool + Sync,
     F: FnMut(&TableInfo) -> Result<()> + Send,
 {
@@ -48,7 +47,7 @@ where
     // starting the corresponding worker.
     let snapshots: Vec<_> = (0..concurrency)
         .map(|_| {
-            let mut snapshot = store.snapshot(start_ts);
+            let mut snapshot = SnapshotReader(store.get_snapshot(start_ts));
             snapshot.mark_internal_meta_request();
             snapshot
         })

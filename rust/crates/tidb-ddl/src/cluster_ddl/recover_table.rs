@@ -21,7 +21,7 @@ use tidb_gocontext::Context;
 use super::table::{job_args, update_version_and_table_info};
 use super::*;
 use std::sync::Arc;
-use tidb_meta::transaction::{KvTransaction, Mutator};
+use tidb_meta::transaction::Mutator;
 
 /// Go `recoverCheckFlagEnableGC`: GC was on when the job began.
 const RECOVER_CHECK_FLAG_ENABLE_GC: i64 = 1;
@@ -366,7 +366,7 @@ pub(super) fn on_recover_table(
         // A test may replace the snapshot reader.
         let mut hook = (info.clone(), Arc::clone(store));
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/recoverTableForeignKeySnapshot", &mut hook);
-        let snapshot_meta = get_snapshot_meta(&*hook.1, snapshot_ts)?;
+        let snapshot_meta = get_snapshot_meta(&*hook.1, snapshot_ts);
         let get_table = |schema_id, table_id| snapshot_meta.table(schema_id, table_id);
         let checked = crate::foreign_key_build::check_recover_table_foreign_keys(
             catalog,
@@ -552,7 +552,7 @@ pub(super) fn on_recover_schema(
                         "the DDL worker has no store to read the dropped schema's tables from",
                     ))
                 })?;
-                let snap_meta = get_snapshot_meta(&**store, snapshot_ts)?;
+                let snap_meta = get_snapshot_meta(&**store, snapshot_ts);
                 let tables = snap_meta
                     .read(|meta| meta.tables(schema_id))
                     .map_err(|error| cancel_ddl_job(active, error));
@@ -1057,19 +1057,13 @@ pub fn get_gc_safe_point(sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessio
     tidb_gcutil::get_gc_safe_point(&mut WorkerGcContext::new(sess_pool)).map_err(gc_error)
 }
 
-/// Go's `meta.Reader` over a snapshot of the store.
-pub struct SnapshotMeta(std::cell::RefCell<Box<dyn tidb_kv::kv_storage::Transaction>>);
+/// Go's `*meta.Reader` over a snapshot of the store.
+pub struct SnapshotMeta(Mutator<tidb_meta::transaction::SnapshotReader>);
 
 /// Go `dom.GetSnapshotMeta(ts)`, `meta.NewReader(store.GetSnapshot(kv.NewVersion(ts)))`.
-///
-/// # Errors
-///
-/// The snapshot could not be opened.
-pub fn get_snapshot_meta(store: &dyn tidb_kv::kv_storage::Storage, ts: u64) -> Result<SnapshotMeta, DdlPlanError> {
-    let snapshot = store
-        .begin_read_only_at(ts)
-        .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::of_cause(&*error)))?;
-    Ok(SnapshotMeta(std::cell::RefCell::new(snapshot)))
+#[must_use]
+pub fn get_snapshot_meta(store: &dyn tidb_kv::kv_storage::Storage, ts: u64) -> SnapshotMeta {
+    SnapshotMeta(tidb_meta::transaction::new_reader(store.get_snapshot(ts)))
 }
 
 pub(crate) fn snapshot_error(error: tidb_meta::MetaError) -> DdlPlanError {
@@ -1083,9 +1077,9 @@ impl SnapshotMeta {
     /// Reads through Go's `Reader` methods.
     pub fn read<T>(
         &self,
-        read: impl FnOnce(&Mutator<KvTransaction<'_>>) -> Result<T, tidb_meta::MetaError>,
+        read: impl FnOnce(&Mutator<tidb_meta::transaction::SnapshotReader>) -> Result<T, tidb_meta::MetaError>,
     ) -> Result<T, DdlPlanError> {
-        read(&Mutator::new(KvTransaction::new(&mut **self.0.borrow_mut()))).map_err(snapshot_error)
+        read(&self.0).map_err(snapshot_error)
     }
 
     /// Go `GetTable`.
@@ -1227,7 +1221,7 @@ fn recover_table_job(
 ) -> Result<tidb_ddl_jobsubmit::JobSpec, DdlPlanError> {
     let (catalog, store) = (source.catalog, source.store);
     let snapshot_ts = get_recover_snapshot_ts(job);
-    let snap_meta = get_snapshot_meta(store, snapshot_ts)?;
+    let snap_meta = get_snapshot_meta(store, snapshot_ts);
     let auto_ids = snap_meta.auto_ids(job.schema_id, job.table_id)?;
     let schema_id = job.schema_id;
     let Some(schema) = catalog.schema_by_id(schema_id) else {
@@ -1312,7 +1306,7 @@ pub fn snapshot_table(
     schema_id: i64,
     table_id: i64,
 ) -> Result<Option<TableInfo>, DdlPlanError> {
-    match get_snapshot_meta(store, ts)?.table(schema_id, table_id) {
+    match get_snapshot_meta(store, ts).table(schema_id, table_id) {
         Err(error) if error.equal(&tidb_meta::meta_errors::ERR_DB_NOT_EXISTS) => Ok(None),
         table => table,
     }
@@ -1558,7 +1552,7 @@ fn recover_schema_by_name<S: MetaSnapshot>(
         }
         // A drop that failed under a parallel DDL leaves no schema at its
         // snapshot; it is skipped.
-        let Some(schema_info) = get_snapshot_meta(store, snapshot_ts)?.database(job.schema_id)? else {
+        let Some(schema_info) = get_snapshot_meta(store, snapshot_ts).database(job.schema_id)? else {
             continue;
         };
         if schema_info.name.lowercase() != lower {
@@ -1589,7 +1583,7 @@ fn recover_schema_by_name<S: MetaSnapshot>(
             return Err(unknown("flashback database: invalid drop commit timestamp".to_owned()));
         }
         let snapshot_ts = commit_ts - 1;
-        let Some(schema_info) = get_snapshot_meta(store, snapshot_ts)?
+        let Some(schema_info) = get_snapshot_meta(store, snapshot_ts)
             .database(job.schema_id)?
             .filter(|schema_info| schema_info.name.lowercase() == lower)
         else {

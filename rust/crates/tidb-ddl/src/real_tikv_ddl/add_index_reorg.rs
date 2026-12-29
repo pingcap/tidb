@@ -23,8 +23,11 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use tidb_model::JobState;
 use tidb_ddl_build::table_backfill;
 use tidb_gocontext::Context;
+use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_kv::kv_storage::{Storage, Transaction};
 use tidb_kv::transaction::BufferMutation;
+use tidb_kv::Key;
+use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer};
 use tikv_client::proto::kvrpcpb::DiskFullOpt;
 
 use super::*;
@@ -276,13 +279,22 @@ fn set_job_options(txn: &mut dyn Transaction, reorg: &AddIndexReorg, disk_full_o
     txn.set_resource_group_name(&crate::job_ctx::job_resource_group_name(reorg.job_id, None));
 }
 
-/// Go `store.GetSnapshot(ver)` at the current version, as
-/// `iterateSnapshotKeys` and `GetRangeEndKey` read it.
-fn reorg_snapshot(store: &dyn Storage, reorg: &AddIndexReorg) -> Result<Box<dyn Transaction>, ClusterDdlError> {
-    let mut snap = store.begin_read_only()?;
-    set_job_options(&mut *snap, reorg, DiskFullOpt::NotAllowedOnFull);
+/// Go `store.GetSnapshot(ver)` with the options `iterateSnapshotKeys` and
+/// `GetRangeEndKey` set.
+fn reorg_snapshot(store: &dyn Storage, ver: u64, reorg: &AddIndexReorg) -> Arc<dyn ClusterSnapshot> {
+    let snap = store.get_snapshot(ver);
+    snap.set_priority(tidb_kv::Priority::from_raw(reorg.priority as isize));
+    if let Some(tagger) = crate::job_ctx::get_resource_group_tagger_for_top_sql(reorg.job_id) {
+        snap.set_resource_group_tagger(&tagger);
+    }
+    snap.set_resource_group_name(&crate::job_ctx::job_resource_group_name(reorg.job_id, None));
     snap.set_request_source(&crate::job_ctx::backfill_request_source(reorg.job_id));
-    Ok(snap)
+    Arc::from(snap)
+}
+
+/// The rows of `snap` as the table layer reads them.
+fn snapshot_tables(snap: Arc<dyn ClusterSnapshot>) -> ClusterTableStorage {
+    ClusterTableStorage::new(MutationBuffer::new(), snap)
 }
 
 /// Go `tablecodec.TempIndexPrefix | id`'s seek key in `physical_id`.
@@ -364,8 +376,7 @@ where
         );
     }
     crate::delay_for_async_commit();
-    let ctx = crate::job_ctx::backfill_ctx(reorg.job_id);
-    let mut snap = reorg_snapshot(opener, reorg)?;
+    let snap = reorg_snapshot(opener, opener.current_version()?, reorg);
     let handle = if reorg.merging {
         // Go `checkIfTempIndexReorgWorkCanSkip`.
         let empty = match tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/skipReorgWorkForTempIndex") {
@@ -376,7 +387,7 @@ where
                     for index_id in &reorg.index_ids {
                         let (start, end) = temp_index_range(*physical_id, *index_id);
                         // A failed probe only means the work is not skipped.
-                        empty &= snap.scan(&start, &end, Some(1), &ctx).map(|found| found.is_empty()).unwrap_or_else(|error| {
+                        empty &= snap.scan(&Key::from_bytes(start), &Key::from_bytes(end), Some(1)).map(|found| found.is_empty()).unwrap_or_else(|error| {
                             tidb_ddl_logutil::ddl_logger()
                                 .info("check if temp index is empty failed", &[zap_error(&error)]);
                             false
@@ -408,7 +419,7 @@ where
             if offset > 0 && !empty {
                 break;
             }
-            let range = match table_backfill::get_table_range(&*snap.table_storage()?, reorg.table.name.original(), *physical_id) {
+            let range = match table_backfill::get_table_range(&snapshot_tables(Arc::clone(&snap)), reorg.table.name.original(), *physical_id) {
                 Ok(range) => range,
                 Err(error) => {
                     if skippable {
@@ -1228,8 +1239,8 @@ impl<S: StoreClient> LocalReorg<'_, S> {
         if let ([first, ..], [.., last], true) = (&self.reorg.index_ids[..], &self.reorg.index_ids[..], self.reorg.merging) {
             return Ok(Ok((temp_index_range(physical_id, *first).0, temp_index_range(physical_id, *last).1)));
         }
-        let store = reorg_snapshot(self.opener, self.reorg)?.table_storage()?;
-        let range = table_backfill::get_table_range(&*store, self.reorg.table.name.original(), physical_id);
+        let store = snapshot_tables(reorg_snapshot(self.opener, self.opener.current_version()?, self.reorg));
+        let range = table_backfill::get_table_range(&store, self.reorg.table.name.original(), physical_id);
         Ok(range.map(Option::unwrap_or_default))
     }
 
@@ -1343,8 +1354,8 @@ impl<S: StoreClient> LocalReorg<'_, S> {
         };
         let reload_config = || latest_reorg_config(self.sess_pool, self.reorg);
         let range_end_key = |start: &[u8], end: &[u8]| {
-            let mut snap = reorg_snapshot(self.opener, self.reorg)?;
-            table_backfill::get_range_end_key(&*snap.table_storage()?, start, end)
+            let snap = reorg_snapshot(self.opener, u64::MAX, self.reorg);
+            table_backfill::get_range_end_key(&snapshot_tables(snap), start, end)
                 .map_err(|error| ClusterDdlError::IndexBackfill(table_backfill::index_backfill_error(error)))
         };
         let update_reorg_meta = |next_key: &[u8]| {

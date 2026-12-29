@@ -208,14 +208,10 @@ impl MysqlError {
     /// `Error()` of the cause alone (Go `errors.Cause(err).Error()`).
     fn cause_error_string(&self) -> String {
         match self.identity {
+            // `pingcap/errors` prints the bare code of an error that has no
+            // class text.
             Some(identity) => {
-                // `pingcap/errors` prints the bare code where the class has no
-                // registered description.
-                if identity.class().description().is_empty() {
-                    format!("[{}]{}", identity.code().value(), self.message)
-                } else {
-                    format!("[{}]{}", identity.rfc_code(), self.message)
-                }
+                format!("[{}]{}", identity.rfc_code().trim_start_matches(':'), self.message)
             }
             None => self.message.clone(),
         }

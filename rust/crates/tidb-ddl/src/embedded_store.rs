@@ -189,10 +189,9 @@ mod keyspace_tests {
                 let (_,result)=stack.tikv_store.block_on(stack.tikv_store.store().split_regions(keys,false,None));
                 result.unwrap();
             }
-            let mut txn=tidb_kv::kv_storage::Storage::begin_read_only(&stack.opener).unwrap();
-            let pairs=txn.scan(b"a",b"zz",None,&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), IN_PROCESS_TIMEOUT).0).unwrap();
+            let version=tidb_kv::kv_storage::Storage::current_version(&stack.opener).unwrap();
+            let pairs=tidb_kv::cluster_storage::ClusterSnapshot::scan(&stack.opener.get_snapshot(version),&tidb_kv::Key::from(b"a".to_vec()),&tidb_kv::Key::from(b"zz".to_vec()),None).unwrap();
             assert_eq!(pairs,vec![(b"a".to_vec(),b"a".to_vec()),(b"m".to_vec(),b"m".to_vec()),(b"z".to_vec(),b"z".to_vec())]);
-            txn.rollback().unwrap();
         }
     }
 }

@@ -765,7 +765,7 @@ mod startup_schema_lease_tests {
         crate::bootstrap_publish::publish_bootstrap(&opener, IN_PROCESS_TIMEOUT)
             .expect("bootstrap publish");
         let (startup, lease_grant_ts) =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(&opener, IN_PROCESS_TIMEOUT)
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(&opener)
                 .expect("startup catalog");
         let version = startup.schema_meta_version();
         assert!(lease_grant_ts > 0, "the load read at a real timestamp");
@@ -780,9 +780,7 @@ mod startup_schema_lease_tests {
                 Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
             )
             .expect("catalog reloader");
-        let transaction = opener.begin_read_only().expect("commit-time timestamp");
-        let commit_ts = transaction.start_ts();
-        transaction.rollback().expect("finish");
+        let commit_ts = tidb_kv::kv_storage::Storage::current_version(&opener).expect("commit-time timestamp");
         let (_, result) = validator.check(commit_ts, version, Some(&[]), false);
         assert_eq!(result, ValidatorResult::Succ);
     }
@@ -797,7 +795,7 @@ mod startup_schema_lease_tests {
         crate::bootstrap_publish::publish_bootstrap(&opener, IN_PROCESS_TIMEOUT)
             .expect("bootstrap publish");
         let (startup, _) =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(&opener, IN_PROCESS_TIMEOUT)
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(&opener)
                 .expect("startup catalog");
         let default = startup
             .resource_groups()

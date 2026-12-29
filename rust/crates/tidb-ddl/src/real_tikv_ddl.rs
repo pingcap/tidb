@@ -1279,11 +1279,9 @@ fn wait_version_synced_without_mdl(
         );
         ClusterDdlError::SchemaSync(error)
     };
-    let mut snapshot = store
-        .begin_read_only()
-        .map_err(|error| failed("get current version failed", error.to_string()))?;
-    let version = Mutator::new(KvTransaction::new(&mut *snapshot)).get_schema_version_with_non_empty_diff();
-    let _ = snapshot.rollback();
+    let version =
+        store.current_version().map_err(|error| failed("get current version failed", error.to_string()))?;
+    let version = tidb_meta::transaction::new_reader(store.get_snapshot(version)).get_schema_version_with_non_empty_diff();
     let version = version.map_err(|error| failed("get global version failed", error.to_string()))?;
     update_global_version_and_wait_synced(false, job, version, notifier, schema_sync)
 }

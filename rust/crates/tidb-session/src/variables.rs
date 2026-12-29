@@ -582,10 +582,11 @@ impl Session {
             self.snapshot_schema = None;
             return Ok(());
         }
-        let Some(provider) = &self.snapshot_schema_provider else {
+        let Some(provider) = self.snapshot_schema_provider.clone() else {
             return Ok(());
         };
-        match provider(ts, self.current_resource_group(), !one_shot && ts != old_ts) {
+        let validated = if ts == old_ts { Ok(()) } else { self.validate_new_snapshot_ts(ts, one_shot) };
+        match validated.and_then(|()| provider(ts, self.current_resource_group())) {
             Ok(schema) => {
                 self.snapshot_schema = Some((ts, schema));
                 Ok(())
@@ -599,6 +600,20 @@ impl Session {
                 Err(error)
             }
         }
+    }
+
+    /// Go `SetExecutor.setSysVariable`'s checks of a newly selected
+    /// `tidb_snapshot`, or of a `tx_read_ts` (`one_shot`), which client-go
+    /// checks against the GC safe point itself.
+    fn validate_new_snapshot_ts(&self, ts: u64, one_shot: bool) -> Result<(), DriverError> {
+        self.validate_snapshot_read_ts(ts, one_shot)?;
+        if one_shot {
+            return Ok(());
+        }
+        let restricted = self
+            .restricted_sql_executor()
+            .ok_or_else(|| DriverError::unsupported("the session has no restricted SQL executor to read the GC safe point"))?;
+        crate::gcutil::validate_snapshot(restricted.as_ref(), ts)
     }
 
     /// Evaluates a `SET` right-hand side to its TYPED value, which is what a

@@ -97,10 +97,7 @@ fn test_create_tables() {
         reads.load(Ordering::SeqCst) >= 2,
         "GetJobByID was not retried"
     );
-    let catalog = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(
-        &stack.opener,
-        Duration::from_secs(20),
-    )
+    let catalog = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&stack.opener)
     .unwrap();
     for name in ["s1", "s2", "s3"] {
         assert!(
