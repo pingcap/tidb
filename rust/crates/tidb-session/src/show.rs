@@ -392,7 +392,8 @@ impl tidb_executor::admin::AdminExec for Session {
                 .map_err(tidb_executor::driver::planner_error_to_driver)
                 .inspect_err(|_| self.set_compile_failed())?;
         }
-        let ctx = self.statement_context(false);
+        // Go `ResetContextOfStmt`'s `ShowStmt` arm.
+        let ctx = self.statement_context(false).with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
         let output = self.run_show_plan(show, &ctx);
         // The warnings of folding and evaluating its LIKE / WHERE.
         self.drain_eval_warnings(&ctx);

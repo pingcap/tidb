@@ -279,7 +279,16 @@ pub trait ExecutorBuild: BuildSession {
                 Ok(Some(StmtOutput::Done(true)))
             }
             Plan::ShowNextRowID(plan) => show_next_row_id_exec(self, plan).map(Some),
-            Plan::Logical(_) | Plan::Physical(_) | Plan::Set(_) => Ok(None),
+            // Go `ShowDDLJobsExec`, the one common statement planned to a
+            // physical plan.
+            Plan::Physical(physical) => {
+                let ctx = self.statement_context_for_stmt(stmt, false);
+                let output = crate::admin::AdminExec::show_ddl_jobs_exec(self, physical, &ctx);
+                // The warnings of evaluating its WHERE.
+                crate::ddl_exec::TemporaryTableDdlExec::drain_eval_warnings(self, &ctx);
+                output.map(Some)
+            }
+            Plan::Logical(_) | Plan::Set(_) => Ok(None),
             _ => match stmt {
                 Stmt::Admin(admin) => crate::admin::AdminExec::admin_next(self, admin),
                 _ => Ok(None),

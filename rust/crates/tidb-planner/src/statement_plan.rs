@@ -72,9 +72,10 @@ pub fn optimize_query_stmt(
 }
 
 impl BuilderParts<'_> {
-    /// Go `planner.optimize`'s one round for a statement whose plan may be no
-    /// logical plan: `builder.Build`, then `DoOptimize` for a logical one; the
-    /// plan and its visit infos.
+    /// Go `planner.optimize` for a statement that is no query or write:
+    /// `builder.Build`, then `DoOptimize` for a logical plan and, as
+    /// `buildImportInto` does itself, for IMPORT INTO's SELECT; the plan and
+    /// its visit infos.
     fn optimize_stmt(
         &self,
         build: impl FnOnce(&mut PlanBuilder<'_, tidb_infoschema::PlannerCatalog>) -> Result<Plan, PlanError>,
@@ -85,22 +86,18 @@ impl BuilderParts<'_> {
                 Ok((plan, builder.get_opt_flag(), std::mem::take(&mut builder.visit_info)))
             })
         })?;
-        let plan = match plan {
-            Plan::Logical(logical) => Plan::Physical(self.do_optimize(logical, opt_flag)?.1),
+        let optimized = |plan| match plan {
+            Plan::Logical(logical) => self.do_optimize(logical, opt_flag).map(|(_, physical, _)| Plan::Physical(physical)),
+            plan => Ok(plan),
+        };
+        let plan = match optimized(plan)? {
+            Plan::ImportInto(mut import) => {
+                import.select_plan = import.select_plan.take().map(|select| optimized(*select).map(Box::new)).transpose()?;
+                Plan::ImportInto(import)
+            }
             plan => plan,
         };
         Ok((plan, visits))
-    }
-
-    /// [`Self::optimize_stmt`] for a build that answers a logical plan.
-    fn optimize_logical(
-        &self,
-        build: impl FnOnce(&mut PlanBuilder<'_, tidb_infoschema::PlannerCatalog>) -> Result<LogicalPlan, PlanError>,
-    ) -> Result<PhysicalPlan, PlanError> {
-        let (Plan::Physical(physical), _) = self.optimize_stmt(|builder| build(builder).map(Plan::Logical))? else {
-            unreachable!("DoOptimize answers a physical plan");
-        };
-        Ok(physical)
     }
 }
 
@@ -151,14 +148,10 @@ pub fn set_plan(
 > {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, current_database, ctx);
-    timed_build(ctx, || {
-        parts.build(None, |builder| {
-            let Plan::Set(plan) = builder.build_set(set)? else {
-                unreachable!("buildSet answers a Set plan");
-            };
-            Ok((plan, builder.visit_info.clone()))
-        })
-    })
+    let (Plan::Set(plan), visits) = parts.optimize_stmt(|builder| builder.build_set(set))? else {
+        unreachable!("buildSet answers a Set plan");
+    };
+    Ok((plan, visits))
 }
 
 /// Go `rewriteAstExprWithPlanCtx(sctx, expr, nil, nil, false)`: an
@@ -193,27 +186,16 @@ pub fn statement_plan(
 > {
     let state = PlanState::default();
     let parts = BuilderParts { session_ctx: Some(session_ctx), ..state.parts(hooks, catalog, current_database, ctx) };
-    let (mut plan, visits, opt_flag) = timed_build(ctx, || {
-        parts.build(None, |builder| {
-            let plan = builder.build_stmt(stmt)?;
-            Ok((plan, builder.visit_info.clone(), builder.get_opt_flag()))
-        })
-    })?;
-    if let Plan::ImportInto(import) = &mut plan {
-        if let Some(select) = import.select_plan.take() {
-            let Plan::Logical(logical) = *select else {
-                unreachable!("buildImportInto supplies a logical SELECT");
-            };
-            let (_, physical, _) = parts.do_optimize(logical, opt_flag)?;
-            import.select_plan = Some(Box::new(Plan::Physical(physical)));
-        }
-    }
-    Ok((plan, visits))
+    parts.optimize_stmt(|builder| builder.build_stmt(stmt))
 }
 
 /// Go `Compiler.Compile` of the SELECT of an import query
-/// (`buildImportQueryExecutor`): the query built as `buildImportInto` builds
-/// its source, then optimized into a physical plan.
+/// (`buildImportQueryExecutor`): the query planned as any other
+/// ([`crate::optimize::optimize_query_stmt`]).
+///
+/// # Errors
+///
+/// The planning's failure.
 pub fn import_query_plan(
     hooks: &dyn crate::optimize::PlanningHooks,
     query: &tidb_ast::QueryStmt,
@@ -221,26 +203,10 @@ pub fn import_query_plan(
     current_database: &str,
     ctx: &StmtContext,
     session_ctx: &dyn crate::plan_builder::stmt_build::SessionPlanContext,
-) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, PlanError>
-{
+) -> Result<PhysicalPlan, DriverError> {
     let state = PlanState::default();
     let parts = BuilderParts { session_ctx: Some(session_ctx), ..state.parts(hooks, catalog, current_database, ctx) };
-    parts.optimize_logical(|builder| builder.build_query_stmt(query, false))
-}
-
-/// Go `planner.Optimize` for `ADMIN SHOW DDL JOBS [n] [WHERE ...]`:
-/// `buildAdmin`'s `LogicalShowDDLJobs` under its selection, optimized.
-pub fn physical_admin_show_ddl_jobs_plan(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    job_number: i64,
-    where_clause: Option<&tidb_ast::Expr>,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-) -> Result<PhysicalPlan, PlanError> {
-    let state = PlanState::default();
-    let parts = state.parts(hooks, catalog, current_database, ctx);
-    parts.optimize_logical(|builder| builder.build_admin_show_ddl_jobs(job_number, where_clause))
+    crate::optimize::optimize_query_stmt(&parts, query)
 }
 
 /// Go `buildDDL`'s `*ast.CreateViewStmt` arm over this catalog: the body is

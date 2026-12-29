@@ -305,7 +305,7 @@ maps.
     file request and the body of a text EXECUTE are still decided in it.
   - Done: a text EXECUTE and `COM_STMT_EXECUTE` are one `PreparedExecution`
     (`execute_prepared.rs`) inside the statement lifecycle of every statement.
-- [ ] E4 One `planner.Optimize` entry. Done: a query (`optimize_query_stmt`) and a write (`optimize_dml`, `optimize_insert`) are planned by one function each, for a text statement, a plan-cache miss and EXPLAIN. Left: `optimize_stmt` (SHOW, IMPORT's query, ADMIN SHOW DDL JOBS) and one entry over the three, all over one `PlanState`.
+- [ ] E4 One `planner.Optimize` entry. Done: a query (`optimize_query_stmt`), a write (`optimize_dml`, `optimize_insert`) and any other statement (`optimize_stmt`) are planned by one function each. Left: one entry over them; `optimize_stmt`'s callers check privileges after `DoOptimize`, Go before it.
 - [ ] E5 Statement `context.Context` (with R3): the StmtCtx owns a cancel
   context; `Executor::open/next` take it; port Go's `ctx.Err()` sites and
   cancel-mid-statement tests.

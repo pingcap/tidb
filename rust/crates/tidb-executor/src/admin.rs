@@ -422,23 +422,12 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// rendered by `appendJobToChunk` with its COMMENTS, a multi-schema
     /// change followed by its sub-jobs. The statement checks no table
     /// privilege.
-    fn admin_show_ddl_jobs_stmt(
+    fn show_ddl_jobs_exec(
         &mut self,
-        show: &tidb_ast::AdminShowDdlJobsStmt,
+        physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
+        ctx: &crate::StmtContext,
     ) -> Result<StmtOutput, DriverError> {
-        // Go `buildAdmin`: `LogicalShowDDLJobs` under the WHERE's selection.
-        let ctx = self.statement_context(false);
-        let current_db = self.session_vars().current_db.clone();
-        let planned = self.with_catalog_mut(|catalog| {
-            crate::driver::plan_admin_show_ddl_jobs(
-                show.job_number,
-                show.where_clause.as_ref(),
-                catalog,
-                &current_db,
-                &ctx,
-            )
-        });
-        let mut physical = self.compile_step(planned)?;
+        let mut physical = physical.clone();
         if let Some(leaf) = crate::driver::physical_show_ddl_jobs_of(&physical) {
             let job_number = if leaf.job_number > 0 {
                 usize::try_from(leaf.job_number).unwrap_or(usize::MAX)
@@ -463,7 +452,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             ctx.show_retrieval().supply(plan_id, std::sync::Arc::new(rows));
         }
         ctx.set_reading_rows();
-        self.run_physical_show(&mut physical, &ctx)
+        self.run_physical_show(&mut physical, ctx)
     }
 
     /// Go `CheckTableExec` / `CheckIndexRangeExec`.
@@ -1104,9 +1093,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 Ok(Some(self.admin_checksum_stmt(&checksum.tables)?))
             }
             tidb_ast::AdminStmt::ShowSlow(show) => Ok(Some(self.admin_show_slow_stmt(show)?)),
-            tidb_ast::AdminStmt::ShowDdlJobs(show) => {
-                Ok(Some(self.admin_show_ddl_jobs_stmt(show)?))
-            }
             tidb_ast::AdminStmt::ShowDdlJobQueries(show) => {
                 Ok(Some(self.admin_show_ddl_job_queries_stmt(show)?))
             }

@@ -567,7 +567,7 @@ pub fn plan_import_query(
     ctx: &crate::StmtContext,
     session_ctx: &dyn tidb_planner::plan_builder::stmt_build::SessionPlanContext,
 ) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
-    planner_bridge::import_query_plan(&crate::driver::planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx, session_ctx).map_err(planner_error_to_driver)
+    planner_bridge::import_query_plan(&crate::driver::planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx, session_ctx)
 }
 
 /// Go `Compile` for `SET`: `buildSet` over this catalog, with the
@@ -623,27 +623,6 @@ pub fn physical_show_of(
         tidb_planner_core_operator_physicalop::PhysicalPlan::Show(show) => Some(show),
         other => other.children().iter().find_map(physical_show_of),
     }
-}
-
-/// Go `Compile` for `ADMIN SHOW DDL JOBS [n] [WHERE ...]`.
-///
-/// # Errors
-///
-/// The WHERE's build error and any optimization failure.
-pub fn plan_admin_show_ddl_jobs(
-    job_number: i64,
-    where_clause: Option<&tidb_ast::Expr>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
-    planner_bridge::physical_admin_show_ddl_jobs_plan(&crate::driver::planner_bridge::driver_hooks(catalog), job_number,
-        where_clause,
-        catalog,
-        current_db,
-        ctx,
-    )
-    .map_err(planner_error_to_driver)
 }
 
 /// The `PhysicalShowDDLJobs` a planned ADMIN SHOW DDL JOBS reads, whose rows

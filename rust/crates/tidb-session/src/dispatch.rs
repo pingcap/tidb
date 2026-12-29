@@ -2544,9 +2544,9 @@ impl Session {
         // preprocessor, then `PlanBuilder.Build`'s visit infos, checked while
         // the statement is still side-effect free.
         let compiled = self.compile_stmt(stmt, prepared, compiled).inspect_err(|_| self.set_compile_failed())?;
-        // An IMPORT INTO has its plan; another statement here plans nothing, or
-        // in its own executor.
-        if compiled.is_some() && matches!(stmt, Stmt::Dml(_)) {
+        // An IMPORT INTO and an ADMIN SHOW DDL JOBS have their plans; another
+        // statement here plans nothing, or in its own executor.
+        if matches!((&compiled, stmt), (Some(tidb_planner::common_plans::Plan::Physical(_)), _) | (Some(_), Stmt::Dml(_))) {
             self.end_compile();
         }
         self.statement_preamble(stmt)?;
@@ -3018,8 +3018,7 @@ impl Session {
                 "{} is a DDL job, which the session's node runs",
                 variant_name(&**ddl)
             ))),
-            // SHOW compiles itself (`run_planned_show`), and a logical
-            // ADMIN plan (`LogicalShowDDLJobs`) reaches its executor here.
+            // SHOW compiles itself (`run_planned_show`).
             Stmt::Admin(admin) => tidb_executor::admin::AdminExec::admin_next(self, admin)
                 .and_then(|output| {
                     output.ok_or_else(|| {

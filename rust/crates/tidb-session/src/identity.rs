@@ -671,6 +671,9 @@ impl Session {
                 tidb_executor::driver::plan_statement(stmt, catalog, &session.vars.current_db, &ctx, *session)
             })
         })?;
+        // The plan's warnings go with its context: the statement's reset, which
+        // may follow the compile, empties the stash.
+        ctx.drain_fold_warnings();
         let visits = tidb_planner::plan_builder::stmt_build::visit_info_4_priv_check(
             stmt,
             visits,

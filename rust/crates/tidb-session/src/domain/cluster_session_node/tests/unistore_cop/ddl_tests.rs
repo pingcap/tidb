@@ -3487,6 +3487,34 @@ fn generated_columns_read_build_and_modify_as_go_on_the_production_node() {
     );
 }
 
+/// What folding or evaluating the WHERE of ADMIN SHOW DDL JOBS warns is the
+/// statement's, once. A query and its EXPLAIN warn of a truncation; SHOW and
+/// ADMIN ignore it. The answers are the Go oracle's.
+#[test]
+fn admin_show_ddl_jobs_keeps_its_warnings() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = sql_kit::session(&stack, 1022);
+    sql_kit::exec_all(&mut tk, &["create table t(a int)"]);
+    let divided: &[[&str; 3]] = &[["Warning", "1365", "Division by 0"]];
+    let truncated: &[[&str; 3]] = &[["Warning", "1292", "Truncated incorrect DOUBLE value: 'a'"]];
+    let cases = [
+        ("admin show ddl jobs 1 where 1/0 is null and job_id < 0", 0, divided),
+        ("admin show ddl jobs 1 where job_id/0 is null", 1, divided),
+        ("show tables where 1/0 is null", 1, divided),
+        ("explain select 1/0", 2, divided),
+        ("admin show ddl jobs where 1 = 'a'", 0, &[]),
+        ("admin show ddl jobs 1 where job_id + 'a' is null", 0, &[]),
+        ("show tables where 1 = 'a'", 0, &[]),
+        ("show tables where concat(Tables_in_test, 'x') + 1 is not null", 1, &[]),
+        ("select * from t where 1 = 'a'", 0, truncated),
+        ("explain select * from t where 1 = 'a'", 1, truncated),
+    ];
+    for (sql, count, warnings) in cases {
+        assert_eq!(sql_kit::q(&mut tk, sql).len(), count, "{sql}");
+        assert_eq!(sql_kit::q(&mut tk, "show warnings"), warnings, "{sql}");
+    }
+}
+
 /// Go `finishDDLJob` files every finished job in the meta `DDLJobHistory`
 /// hash, and `information_schema.DDL_JOBS` / `ADMIN SHOW DDL JOBS` read it
 /// (running jobs first): on the production node each direct DDL leaves one

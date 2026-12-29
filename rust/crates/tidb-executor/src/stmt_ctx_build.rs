@@ -447,6 +447,23 @@ pub fn syntax_error(error: tidb_parser::ParseError, sql: &str) -> DriverError {
     }
 }
 
+/// Whether `stmt` takes the `ShowStmt` or the `default` arm of Go
+/// `ResetContextOfStmt`, whose type flags are `WithIgnoreTruncateErr(true)`.
+/// An EXPLAIN takes the arm of the statement it explains.
+fn ignores_truncation(stmt: &tidb_ast::Stmt) -> bool {
+    match stmt {
+        tidb_ast::Stmt::Query(_) | tidb_ast::Stmt::Dml(_) => false,
+        tidb_ast::Stmt::Ddl(ddl) => {
+            !matches!(**ddl, tidb_ast::DdlStmt::CreateTable(_) | tidb_ast::DdlStmt::AlterTable(_))
+        }
+        // SPLIT TABLE has an arm of its own.
+        tidb_ast::Stmt::Admin(admin) => {
+            !matches!(**admin, tidb_ast::AdminStmt::Explain(_) | tidb_ast::AdminStmt::SplitRegion(_))
+        }
+        tidb_ast::Stmt::Session(_) => true,
+    }
+}
+
 /// Go `ResetContextOfStmt` (`executor/select.go`) and the statement-context builders over the session.
 pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// Installs the transaction owner's selected-row collector while it runs
@@ -1162,10 +1179,15 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // statement's runtime stats, so it does not reuse their collection.
         let reuse_runtime_stats =
             !matches!(stmt, tidb_ast::Stmt::Admin(admin) if matches!(**admin, tidb_ast::AdminStmt::ExplainFor(_)));
-        self.statement_context_of(is_dml, false, stmt.is_read_only(true), reuse_runtime_stats)
+        let context = self
+            .statement_context_of(is_dml, false, stmt.is_read_only(true), reuse_runtime_stats)
             .with_statement_priority(statement_priority(stmt))
             .with_not_fill_cache(crate::sessionctx::statement_not_fill_cache(stmt))
-            .with_client_warning_counts(self.sys_error_count(), self.sys_warning_count())
+            .with_client_warning_counts(self.sys_error_count(), self.sys_warning_count());
+        if ignores_truncation(stmt) {
+            return context.with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
+        }
+        context
     }
 
     /// Lends [`Self::latest_index_schema_snapshot`]: the node's one image is
