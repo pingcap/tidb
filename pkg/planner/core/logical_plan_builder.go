@@ -2004,6 +2004,9 @@ func (b *PlanBuilder) buildProjection(ctx context.Context, p base.LogicalPlan, f
 		// the column inside aggregate (only sum(b) here) should be resolved to original source column,
 		// while for others, just use expanded columns if exists: a'+ 1, b', group(gid)
 		newExpr = b.replaceGroupingFunc(newExpr)
+		if where := b.ftsScore.where; where != nil && where.MatchesFTSScore(newExpr) {
+			newExpr = b.ftsScore.column
+		}
 
 		// For window functions in the order by clause, we will append an field for it.
 		// We need rewrite the window mapper here so order by clause could find the added field.
@@ -4547,12 +4550,21 @@ func (b *PlanBuilder) TableHints() *h.PlanHints {
 	return b.tableHintInfo[len(b.tableHintInfo)-1]
 }
 
-type ftsScoreFinder struct{ found bool }
+type ftsScoreFinder struct {
+	found, legacy, subquery bool
+}
 
 func (f *ftsScoreFinder) Enter(n ast.Node) bool {
 	switch v := n.(type) {
 	case *ast.SubqueryExpr:
+		f.subquery = true
 		return true
+	case *ast.SelectField:
+		fn, ok := getInnerFromParenthesesAndUnaryPlus(v.Expr).(*ast.FuncCallExpr)
+		if ok && fn.FnName.L == ast.FTSMatchWord {
+			f.legacy = true
+			return true
+		}
 	case *ast.FuncCallExpr:
 		f.found = v.FnName.L == ast.FTSScore
 		return f.found
@@ -4563,10 +4575,14 @@ func (f *ftsScoreFinder) Enter(n ast.Node) bool {
 func (f *ftsScoreFinder) Leave(ast.Node) bool { return !f.found }
 
 // Bind before a projection subquery can add an Apply with a copy of the input schema.
-func (b *PlanBuilder) bindFTSScore(sel *ast.SelectStmt, p base.LogicalPlan) error {
+func (b *PlanBuilder) bindFTSScore(sel *ast.SelectStmt, p base.LogicalPlan) {
 	selection, ok := p.(*logicalop.LogicalSelection)
 	if !ok || selection.QueryBlockOffset() != b.getSelectOffset() || !containsFullTextSearchFn(selection.Conditions) {
-		return nil
+		return
+	}
+	ds, ok := selection.Children()[0].(*logicalop.DataSource)
+	if !ok {
+		return
 	}
 	finder := &ftsScoreFinder{}
 	if sel.OrderBy != nil {
@@ -4575,16 +4591,13 @@ func (b *PlanBuilder) bindFTSScore(sel *ast.SelectStmt, p base.LogicalPlan) erro
 	orderBy := finder.found
 	if !orderBy {
 		ast.Walk(sel.Fields, finder)
-		if !finder.found {
-			return nil
+		// Normally the selected index resolves legacy scores. Bind early only
+		// when Apply may copy the schema or an empty WHERE may remove the scan.
+		if !finder.found && !(finder.legacy && (finder.subquery || selection.HasEmptyFTSInput())) {
+			return
 		}
 	}
-	ds, ok := selection.Children()[0].(*logicalop.DataSource)
-	if !ok {
-		return plannererrors.ErrWrongUsage.FastGen("FTS_SCORE() requires a single full-text data source")
-	}
-	b.ftsScore = ftsScoreBinding{column: ds.EnsureFTSScoreColumn(), orderBy: orderBy}
-	return nil
+	b.ftsScore = ftsScoreBinding{column: ds.EnsureFTSScoreColumn(), orderBy: orderBy, where: selection}
 }
 
 func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p base.LogicalPlan, err error) {
@@ -4859,9 +4872,7 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 	} else if sel.Where != nil && b.ctx.GetSessionVars().StmtCtx.FTSFunctionIsUsed {
 		// An explicit aggregation has no per-document score. DISTINCT is
 		// applied later, after projecting scores from individual documents.
-		if err := b.bindFTSScore(sel, p); err != nil {
-			return nil, err
-		}
+		b.bindFTSScore(sel, p)
 	}
 
 	var oldLen int

@@ -30,6 +30,7 @@ const maxFTSTopK = ^uint32(0)
 type ftsScoreBinding struct {
 	column  *expression.Column
 	orderBy bool
+	where   *logicalop.LogicalSelection
 }
 
 // Resolve the bound column by identity, independently of intermediate operators.
@@ -113,12 +114,12 @@ func invalidFTSWhereShapeError() error {
 }
 
 func ftsScoreExprMatchesDataSource(ds *logicalop.DataSource, expr expression.Expression) bool {
-	if ds == nil || ds.FTSQueryInfo() == nil || len(ds.FTSQueryInfo().MatchExpr) != 1 ||
-		len(ds.PossibleAccessPaths) != 1 || ds.PossibleAccessPaths[0].FTSQueryInfo == nil {
+	info := ds.FTSQueryInfo()
+	if info == nil || len(info.MatchExpr) != 1 {
 		return false
 	}
 	candidate, ok := ds.BindFTSScoringExpression(expr, ds.PossibleAccessPaths[0].Index)
-	return ok && expression.FTSQueryPBMatchesScoringExpr(&ds.FTSQueryInfo().MatchExpr[0], candidate)
+	return ok && expression.FTSQueryPBMatchesScoringExpr(&info.MatchExpr[0], candidate)
 }
 
 // FullTextIndexResolverTopN binds legacy match expressions and identifies

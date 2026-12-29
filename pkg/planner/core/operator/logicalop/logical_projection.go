@@ -91,10 +91,6 @@ func (p *LogicalProjection) HashCode() []byte {
 
 // PredicatePushDown implements base.LogicalPlan.<1st> interface.
 func (p *LogicalProjection) PredicatePushDown(predicates []expression.Expression) (ret []expression.Expression, retPlan base.LogicalPlan, err error) {
-	if p.SCtx().GetSessionVars().StmtCtx.FTSFunctionIsUsed && slices.ContainsFunc(p.Exprs, expression.ContainsFullTextSearchFn) {
-		// Capture the matches before constant propagation can discard the entire WHERE.
-		defer p.bindEmptyFTSScore(p.legacyFTSPredicates())
-	}
 	if slices.ContainsFunc(p.Exprs, expression.HasAssignSetVarFunc) {
 		_, child, err := p.BaseLogicalPlan.PredicatePushDown(nil)
 		return predicates, child, err
@@ -102,26 +98,6 @@ func (p *LogicalProjection) PredicatePushDown(predicates []expression.Expression
 	canBePushed, canNotBePushed := breakDownPredicates(p, predicates)
 	remained, child, err := p.BaseLogicalPlan.PredicatePushDown(canBePushed)
 	return append(remained, canNotBePushed...), child, err
-}
-
-// A zero-row dual has no scan to supply the legacy score. Simplify just the
-// full-text predicates so ordinary AND/OR deduplication still applies.
-func (p *LogicalProjection) bindEmptyFTSScore(predicates []expression.Expression) {
-	dual, ok := p.Children()[0].(*LogicalTableDual)
-	if !ok || dual.RowCount != 0 || len(predicates) == 0 {
-		return
-	}
-	predicates = ruleutil.ApplyPredicateSimplification(p.SCtx(), predicates, true, nil)
-	if len(predicates) != 1 {
-		return
-	}
-	match := unwrapFTSPredicate(predicates[0])
-	ctx := p.SCtx().GetExprCtx().GetEvalCtx()
-	for i, expr := range p.Exprs {
-		if expression.InterpretFullTextSearchExpr(expr) != nil && expr.Equal(ctx, match) {
-			p.Exprs[i] = expression.NewNullWithFieldType(expr.GetType(ctx))
-		}
-	}
 }
 
 // PruneColumns implements base.LogicalPlan.<2nd> interface.

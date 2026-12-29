@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/intset"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
+	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"github.com/pingcap/tipb/go-tipb"
 )
 
@@ -144,7 +145,7 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 		}
 	}
 	rebuiltExpr := expression.ComposeCNFCondition(ds.SCtx().GetExprCtx(), rebuiltConds...)
-	if !ContainsPositiveFTSMatch(rebuiltExpr) {
+	if !containsPositiveFTSMatch(rebuiltExpr) {
 		return plannererrors.ErrWrongUsage.FastGen("scored pure-negative FTS match expression is not supported")
 	}
 	if !expression.CanExprsPushDown(
@@ -171,8 +172,7 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 		MatchExpr: []tipb.Expr{matchExpr},
 	}
 
-	// FTS_SCORE() was bound during plan building and survived column pruning.
-	// Legacy match projections are resolved later against the selected index.
+	// A score requested during plan building survived column pruning.
 	if ds.FTSScoreColumn() != nil {
 		queryInfo.QueryType = tipb.FTSQueryType_FTSQueryTypeWithScore
 	}
@@ -222,9 +222,9 @@ func hasPublicFTSIndex(table *model.TableInfo) bool {
 	return false
 }
 
-// ContainsPositiveFTSMatch mirrors the scored-query validation in the columnar
+// containsPositiveFTSMatch mirrors the scored-query validation in the columnar
 // engine. A match below NOT does not make that subtree positive.
-func ContainsPositiveFTSMatch(expr expression.Expression) bool {
+func containsPositiveFTSMatch(expr expression.Expression) bool {
 	scalar, ok := expr.(*expression.ScalarFunction)
 	if !ok {
 		return false
@@ -233,7 +233,13 @@ func ContainsPositiveFTSMatch(expr expression.Expression) bool {
 	case ast.FTSMatchWord:
 		return true
 	case ast.LogicAnd, ast.LogicOr, ast.IsTruthWithNull:
-		return slices.ContainsFunc(scalar.GetArgs(), ContainsPositiveFTSMatch)
+		for _, child := range scalar.GetArgs() {
+			if containsPositiveFTSMatch(child) {
+				return true
+			}
+		}
+	case ast.UnaryNot:
+		return false
 	}
 	return false
 }
@@ -481,18 +487,6 @@ func findCurrentFTSPath(paths []*util.AccessPath, indexID int64) *util.AccessPat
 	return nil
 }
 
-// Only the WHERE directly on this query block's scan can supply its legacy score.
-func (p *LogicalProjection) legacyFTSPredicates() []expression.Expression {
-	sel, ok := p.Children()[0].(*LogicalSelection)
-	if !ok || sel.QueryBlockOffset() != p.QueryBlockOffset() {
-		return nil
-	}
-	if _, ok := sel.Children()[0].(*DataSource); !ok {
-		return nil
-	}
-	return expression.Filter(nil, sel.Conditions, expression.ContainsFullTextSearchFn)
-}
-
 func unwrapFTSPredicate(predicate expression.Expression) expression.Expression {
 	wrapper, ok := predicate.(*expression.ScalarFunction)
 	if !ok || wrapper.FuncName.L != ast.IsTruthWithNull || len(wrapper.GetArgs()) != 1 {
@@ -727,8 +721,7 @@ func hasNullableSQLFilter(expr expression.Expression) bool {
 	case *expression.Column:
 		return !mysql.HasNotNullFlag(e.RetType.GetFlag())
 	case *expression.ScalarFunction:
-		// Nested exclusions have already been checked during the rebuild.
-		if e.FuncName.L == ast.FTSMatchWord || e.FuncName.L == ast.UnaryNot {
+		if e.FuncName.L == ast.FTSMatchWord {
 			return false
 		}
 		return slices.ContainsFunc(e.GetArgs(), hasNullableSQLFilter)
@@ -745,6 +738,9 @@ func (bindings ftsIndexBindings) checkExprCoveredByColumnarFTSAndRebuild(
 	e, ok := expr.(*expression.ScalarFunction)
 	if !ok {
 		return nil, false, nil
+	}
+	if (e.FuncName.L == ast.UnaryNot || e.FuncName.L == ast.NE) && hasNullableSQLFilter(e) {
+		return nil, false, errors.NewNoStackError("cannot negate a nullable SQL filter inside a full-text query")
 	}
 	switch e.FuncName.L {
 	case ast.LogicAnd, ast.LogicOr:
@@ -766,20 +762,19 @@ func (bindings ftsIndexBindings) checkExprCoveredByColumnarFTSAndRebuild(
 		if e.FuncName.L == ast.IsTruthWithNull {
 			return child, true, nil
 		}
-		if hasNullableSQLFilter(e.GetArgs()[0]) {
-			// A standalone SQL filter can stay residual. An inseparable FTS
-			// subtree must report the unsupported condition to the caller.
-			return nil, false, errors.NewNoStackError("cannot negate a nullable SQL filter inside a full-text query")
-		}
 		rebuilt, ok := rebuildFTSScalarFunction(ctx, e, child)
 		return rebuilt, ok, nil
-	case ast.EQ:
+	case ast.EQ, ast.NE:
 		column, constant, ok := extractFTSColumnConstant(e.GetArgs()[0], e.GetArgs()[1])
 		if !ok {
 			return nil, false, nil
 		}
 		_, comparisonCollation := e.CharsetAndCollation()
 		rebuilt, ok := bindings.rebuildFTSExactComparison(ctx, e.RetType, column, constant, comparisonCollation, table, index)
+		// SQL NOT pushdown can turn NOT (match AND x = 1) into NOT match OR x != 1.
+		if ok && e.FuncName.L == ast.NE {
+			rebuilt = expression.NewFunctionInternal(ctx, ast.UnaryNot, e.RetType.Clone(), rebuilt)
+		}
 		return rebuilt, ok, nil
 	case ast.Like:
 		_, collation := e.CharsetAndCollation()
@@ -985,10 +980,13 @@ func ftsExactQueryStorageValue(
 		return queryValue, true
 	case mysql.TypeDate, mysql.TypeNewDate, mysql.TypeDatetime, mysql.TypeTimestamp:
 		queryValue := value.GetMysqlTime()
-		if targetTp == mysql.TypeTimestamp && location != time.UTC {
-			if err := queryValue.ConvertTimeZone(location, time.UTC); err != nil {
+		if targetTp == mysql.TypeTimestamp && location != time.UTC && !queryValue.IsZero() {
+			// A repeated wall-clock time needs two UTC keys for both = and !=.
+			local, err := queryValue.GoTime(location)
+			if err != nil || !timeutil.IsUniqueLocalTime(local) {
 				return nil, false
 			}
+			queryValue.SetCoreTime(types.FromGoTime(local.UTC()))
 		}
 		packed, err := queryValue.ToPackedUint()
 		return packed, err == nil

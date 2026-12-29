@@ -2147,17 +2147,12 @@ func (p *RangeColumnsPruner) pruneUseBinarySearch(sctx base.PlanContext, op stri
 
 // PushDownNot here can convert condition 'not (a != 1)' to 'a = 1'. When we build range from conds, the condition like
 // 'not (a != 1)' would not be handled so we need to convert it to 'a = 1', which can be handled when building range.
-func PushDownNot(sctx base.PlanContext, conds []expression.Expression) []expression.Expression {
+func PushDownNot(ctx expression.BuildContext, conds []expression.Expression) []expression.Expression {
 	if len(conds) == 0 {
 		return conds
 	}
-	// Keep excluded terms out of the score in A AND NOT (B AND NOT C).
-	// Without a positive match, use the normal rewrite to expose one, e.g.
-	// NOT (NOT A OR x=1) becomes A AND x!=1.
-	protectFTS := sctx.GetSessionVars().StmtCtx.FTSFunctionIsUsed && slices.ContainsFunc(conds, logicalop.ContainsPositiveFTSMatch)
-	ctx := sctx.GetExprCtx()
 	for i, cond := range conds {
-		conds[i] = expression.PushDownNotWithFTSGuard(ctx, cond, protectFTS)
+		conds[i] = expression.PushDownNot(ctx, cond)
 	}
 	return conds
 }

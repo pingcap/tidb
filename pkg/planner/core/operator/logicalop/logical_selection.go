@@ -93,6 +93,55 @@ func (p *LogicalSelection) HashCode() []byte {
 	return result
 }
 
+// HasEmptyFTSInput checks whether ordinary SQL filters already preclude any hits.
+func (p *LogicalSelection) HasEmptyFTSInput() bool {
+	filters := expression.Filter(nil, p.Conditions, func(e expression.Expression) bool {
+		return !expression.ContainsFullTextSearchFn(e)
+	})
+	return len(filters) != 0 && Conds2TableDual(p, ruleutil.ApplyPredicateSimplification(p.SCtx(), filters, true, nil)) != nil
+}
+
+// MatchesFTSScore checks a legacy projection before the WHERE or the projection
+// can disappear. Use the same predicate simplification as ordinary SQL.
+func (p *LogicalSelection) MatchesFTSScore(expr expression.Expression) bool {
+	projected := expression.InterpretFullTextSearchExpr(expr)
+	if projected == nil {
+		return false
+	}
+	matches := expression.Filter(nil, p.Conditions, expression.ContainsFullTextSearchFn)
+	matches = ruleutil.ApplyPredicateSimplification(p.SCtx(), matches, true, nil)
+	if len(matches) != 1 {
+		return false
+	}
+	match := unwrapFTSPredicate(matches[0])
+	if match.Equal(p.SCtx().GetExprCtx().GetEvalCtx(), expr) {
+		return true
+	}
+	// An omitted parser depends on the selected index. Bind early only when
+	// all eligible paths agree. Otherwise leave resolution to the scan.
+	ds, ok := p.Children()[0].(*DataSource)
+	term := expression.InterpretFullTextSearchExpr(match)
+	if !ok || term == nil || projected.Query != term.Query {
+		return false
+	}
+	found := false
+	for _, path := range ds.PossibleAccessPaths {
+		if path.Index == nil || !path.Index.IsPublic() || path.Index.FullTextInfo == nil {
+			continue
+		}
+		where, err := resolveFTSQueryClause(path.Index, term)
+		if err != nil {
+			continue
+		}
+		candidate, err := resolveFTSQueryClause(path.Index, projected)
+		if err != nil || !slices.Equal(where.Fields, candidate.Fields) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
 // PredicatePushDown implements base.LogicalPlan.<1st> interface.
 func (p *LogicalSelection) PredicatePushDown(predicates []expression.Expression) ([]expression.Expression, base.LogicalPlan, error) {
 	exprCtx := p.SCtx().GetExprCtx()

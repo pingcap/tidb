@@ -2283,6 +2283,15 @@ func TestFTSExactQueryValueCanonicalization(t *testing.T) {
 		})
 	}
 
+	t.Run("repeated local timestamp cannot use one exact lookup", func(t *testing.T) {
+		loc, err := time.LoadLocation("America/Los_Angeles")
+		require.NoError(t, err)
+		ctx := exprstatic.NewExprContext(exprstatic.WithEvalCtx(exprstatic.NewEvalContext(exprstatic.WithLocation(loc))))
+		col := column(mysql.TypeTimestamp, mysql.NotNullFlag)
+		_, ok := ftsExactQueryValue(ctx, col, expression.NewStrConst("2024-11-03 01:30:00"), "")
+		require.False(t, ok)
+	})
+
 	binaryString := column(mysql.TypeVarchar, 0)
 	binaryString.RetType.SetCharset(charset.CharsetBin)
 	binaryString.RetType.SetCollate(charset.CollationBin)

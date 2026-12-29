@@ -963,11 +963,11 @@ var CompareOpMap = map[string]struct{}{
 	ast.In:     {},
 }
 
-func pushNotAcrossArgs(ctx BuildContext, exprs []Expression, not, preserveFTS bool) ([]Expression, bool) {
+func pushNotAcrossArgs(ctx BuildContext, exprs []Expression, not bool) ([]Expression, bool) {
 	newExprs := make([]Expression, 0, len(exprs))
 	flag := false
 	for _, expr := range exprs {
-		newExpr, changed := pushNotAcrossExpr(ctx, expr, not, preserveFTS)
+		newExpr, changed := pushNotAcrossExpr(ctx, expr, not)
 		flag = changed || flag
 		newExprs = append(newExprs, newExpr)
 	}
@@ -1126,19 +1126,16 @@ func eliminateCastFunction(sctx BuildContext, expr Expression) (_ Expression, ch
 // with is_true_with_null to preserve three-valued logic.
 // Output `changed` indicates whether the output expression differs from the
 // input `expr` because of the pushed-down-not.
-func pushNotAcrossExpr(ctx BuildContext, expr Expression, not, preserveFTS bool) (_ Expression, changed bool) {
+func pushNotAcrossExpr(ctx BuildContext, expr Expression, not bool) (_ Expression, changed bool) {
 	if f, ok := expr.(*ScalarFunction); ok {
 		switch f.FuncName.L {
 		case ast.UnaryNot:
-			if preserveFTS && ContainsFullTextSearchFn(f) {
-				return expr, false
-			}
 			child, err := wrapWithIsTrue(ctx, true, f.GetArgs()[0], true)
 			if err != nil {
 				return expr, false
 			}
 			var childExpr Expression
-			childExpr, changed = pushNotAcrossExpr(ctx, child, !not, preserveFTS)
+			childExpr, changed = pushNotAcrossExpr(ctx, child, !not)
 			if !changed && !not {
 				return expr, false
 			}
@@ -1147,7 +1144,7 @@ func pushNotAcrossExpr(ctx BuildContext, expr Expression, not, preserveFTS bool)
 			if not {
 				return NewFunctionInternal(ctx, oppositeOp[f.FuncName.L], f.GetType(ctx.GetEvalCtx()), f.GetArgs()...), true
 			}
-			newArgs, changed := pushNotAcrossArgs(ctx, f.GetArgs(), false, preserveFTS)
+			newArgs, changed := pushNotAcrossArgs(ctx, f.GetArgs(), false)
 			if !changed {
 				return f, false
 			}
@@ -1159,11 +1156,11 @@ func pushNotAcrossExpr(ctx BuildContext, expr Expression, not, preserveFTS bool)
 			)
 			funcName := f.FuncName.L
 			if not {
-				newArgs, _ = pushNotAcrossArgs(ctx, f.GetArgs(), true, preserveFTS)
+				newArgs, _ = pushNotAcrossArgs(ctx, f.GetArgs(), true)
 				funcName = oppositeOp[f.FuncName.L]
 				changed = true
 			} else {
-				newArgs, changed = pushNotAcrossArgs(ctx, f.GetArgs(), false, preserveFTS)
+				newArgs, changed = pushNotAcrossArgs(ctx, f.GetArgs(), false)
 			}
 			if !changed {
 				return f, false
@@ -1194,13 +1191,7 @@ func GetExprInsideIsTruth(expr Expression) Expression {
 
 // PushDownNot pushes the `not` function down to the expression's arguments.
 func PushDownNot(ctx BuildContext, expr Expression) Expression {
-	return PushDownNotWithFTSGuard(ctx, expr, false)
-}
-
-// PushDownNotWithFTSGuard can preserve the scope of NOT around full-text
-// matches while still simplifying unrelated SQL predicates in the same tree.
-func PushDownNotWithFTSGuard(ctx BuildContext, expr Expression, preserveFTS bool) Expression {
-	newExpr, _ := pushNotAcrossExpr(ctx, expr, false, preserveFTS)
+	newExpr, _ := pushNotAcrossExpr(ctx, expr, false)
 	return newExpr
 }
 

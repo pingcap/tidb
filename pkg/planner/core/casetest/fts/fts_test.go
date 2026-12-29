@@ -92,8 +92,8 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 	t.Run("score projection over an empty result", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
-		const query = "select id, fts_match_word('hello', title) as score from t1 where "
 		const match = "fts_match_word('hello', title)"
+		const query = "select id, " + match + " as score from t1 where "
 		for _, predicate := range []string{
 			match + " and false",
 			"1 = 0 and " + match,
@@ -111,7 +111,28 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			require.Equal(t, "id", fields[0].ColumnAsName.O)
 			require.Equal(t, "score", fields[1].ColumnAsName.O)
 			require.Equal(t, expression.NewFTSScoreFieldType().GetType(), fields[1].Column.GetType())
+
+			// Projection elimination can move the score into the outer query block.
+			tk.MustQuery("select score from (" + query + predicate + ") x").Check(testkit.Rows())
 		}
+		tk.MustQuery("with x as (" + query + match + " and false) select score from x").Check(testkit.Rows())
+		// A correlated field introduces an Apply regardless of its position in SELECT.
+		for _, fields := range []string{match + ", (select t1.id)", "(select t1.id), " + match} {
+			tk.MustQuery("select " + fields + " from t1 where " + match + " and false").Check(testkit.Rows())
+		}
+		tk.MustContainErrMsg("select "+match+" from (select title from t1 where "+match+" and false) x",
+			"matching 'FTS_MATCH_WORD()' in WHERE")
+
+		tk.MustExec(`prepare fts_empty from "explain format='brief' select score from (` + query + match + ` and ?) x"`)
+		for _, tc := range []struct{ value, plan string }{
+			{"1", "ftsIndex:"}, {"0", "TableDual"}, {"null", "TableDual"}, {"1", "ftsIndex:"},
+		} {
+			tk.MustExec("set @enabled = " + tc.value)
+			plan := tk.MustQuery("execute fts_empty using @enabled")
+			require.Contains(t, strings.Join(testdata.ConvertRowsToStrings(plan.Rows()), "\n"), tc.plan, tc.value)
+		}
+		tk.MustExec("deallocate prepare fts_empty")
+
 		for _, predicate := range []string{
 			"false",
 			"fts_match_word('other', title) and false",
@@ -210,6 +231,11 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 	testkit.SetTiFlashReplica(t, dom, "test", "t_multi")
 	t.Run("legacy negation and query block score binding", func(t *testing.T) {
 		const a = "fts_match_word('apple', a)"
+		const standard = "fts_match_word('apple', a with parser standard)"
+		tk.MustQuery("select " + a + " from t_multi where " + standard + " and false").Check(testkit.Rows())
+		tk.MustQuery("select " + standard + " from t_multi where " + a + " and false").Check(testkit.Rows())
+		tk.MustContainErrMsg("select fts_match_word('apple', a with parser ngram) from t_multi where "+a+" and false",
+			"matching 'FTS_MATCH_WORD()' in WHERE")
 		const b = "fts_match_word('berry', b)"
 		const subquery = "(select max(x.id) from t_multi x where x.d=t_multi.d)"
 		for _, query := range []string{
@@ -218,6 +244,8 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			"select id from t_multi where not (" + b + " and not " + a + ")",
 			"select id from t_multi where not (not " + a + " or d='tenant')",
 			"select id from t_multi where not (not " + a + " or id=1)",
+			"select id from t_multi where " + a + " or not (" + b + " or d!='tenant')",
+			"select id from t_multi where " + a + " or not (not " + b + " or d!='tenant')",
 			"select " + a + " as s from t_multi where not not " + a + " order by s desc limit 1",
 			"select id, fts_score(), " + subquery + " from t_multi where " + a,
 			"select id, " + subquery + ", fts_score() from t_multi where " + a,
@@ -249,9 +277,11 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			both   = a + " and " + b
 			either = a + " or " + b
 		)
-		for _, op := range []string{" and ", " or "} {
-			tk.MustContainErrMsg("explain select id, fts_score() from t_multi where "+a+" and not ("+b+op+"d='tenant')", "nullable")
-		}
+		// A nullable inequality can stay residual in a conjunction, but not inside an OR.
+		tk.MustContainErrMsg("explain select id, fts_score() from t_multi where "+a+" and not ("+b+" and d='tenant')", "nullable")
+		tk.MustContainErrMsg("explain select id from t_multi where "+a+" or d not in ('other', 'tenant')", "nullable")
+		// A second NOT cannot turn UNKNOWN on a missing exact field into a match.
+		tk.MustContainErrMsg("explain select id from t_multi where "+a+" or not not ("+b+" or d!='tenant')", "nullable")
 		abbreviate := strings.NewReplacer(
 			"apple IN test.t_multi.a", "A",
 			"berry IN test.t_multi.b", "B",
@@ -274,9 +304,9 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			{a + " or " + a + " or " + b, "(A OR B)"},
 			{"(" + a + " and " + a + ") or " + b, "(A OR B)"},
 			{a + " and (" + b + " or " + b + ")", "(A AND B)"},
-			{a + " and not (" + b + " and " + c + ")", "(A AND NOT((B AND C)))"},
-			{a + " and not (" + b + " or " + c + ")", "(A AND NOT((B OR C)))"},
-			{a + " and not (" + b + " and not " + c + ")", "(A AND NOT((B AND NOT(C))))"},
+			{a + " and not (" + b + " and " + c + ")", "(A AND (NOT(B) OR NOT(C)))"},
+			{a + " and not (" + b + " or " + c + ")", "(A AND (NOT(B) AND NOT(C)))"},
+			{a + " and not (" + b + " and not " + c + ")", "(A AND (NOT(B) OR C))"},
 			{a + " and (not " + b + " or " + c + ")", "(A AND (NOT(B) OR C))"},
 			{a + " and " + a + " and d = 'tenant' and d = 'tenant'", "(A AND T)"},
 			{"d = 'tenant' and " + both, "(T AND (A AND B))"},
@@ -288,7 +318,9 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			{a + " or (d = 'tenant' and not " + b + ")", "(A OR (T AND NOT(B)))"},
 			{a + " or not " + b, "(A OR NOT(B))"},
 			{a + " or not (d != 'tenant')", "(A OR T)"},
-			{a + " or (not (" + b + " and not " + c + ") and not (d != 'tenant'))", "(A OR (NOT((B AND NOT(C))) AND T))"},
+			{a + " or not (" + b + " or d != 'tenant')", "(A OR (NOT(B) AND T))"},
+			{a + " or not (not " + b + " or d != 'tenant')", "(A OR (B AND T))"},
+			{a + " or (not (" + b + " and not " + c + ") and not (d != 'tenant'))", "(A OR ((NOT(B) OR C) AND T))"},
 			{"not " + a + " and d = 'tenant'", "(NOT(A) AND T)"},
 			{"not " + a + " or d = 'tenant'", "(NOT(A) OR T)"},
 			{"(" + a + " or not " + b + ") and (" + c + " or not " + d + ")", "((A OR NOT(B)) AND (C OR NOT(D)))"},
@@ -318,6 +350,7 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			{both + " order by fts_score() desc limit 7 offset 3", true},
 			{both + " and d = 'tenant' order by fts_score() desc limit 10", true},
 			{both + " and d not in ('other', 'tenant') order by fts_score() desc limit 10", false},
+			{a + " and not (" + b + " or d='tenant') order by fts_score() desc limit 10", false},
 			{both + " and id > 5 order by fts_score() desc limit 10", false},
 			{"(" + a + " or d = 'tenant') and id > 3 order by fts_score() desc limit 10", false},
 			{both + " and length(c) > 5 order by fts_score() desc limit 10", false},
@@ -366,6 +399,10 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		inner := "(select id, b, fts_score() as score from t_multi where " + a + ") x"
 		tk.MustContainErrMsg("explain select score from "+inner+" where "+b, "different query blocks")
 		tk.MustQuery("explain select score from " + inner + " where id > 1")
+		// The outer copy of the same legacy term may be removed by ordinary SQL deduplication.
+		legacy := "(select a, " + a + " as score from t_multi where " + a + ") x"
+		tk.MustQuery("explain select score from " + legacy + " where " + a)
+		tk.MustContainErrMsg("explain select score from "+legacy+" where "+c, "must match the one in WHERE")
 		for _, predicate := range []string{a, both} {
 			tk.MustQuery("select fts_score() from t_multi where " + predicate + " and false").Check(testkit.Rows())
 		}
@@ -704,14 +741,18 @@ func TestTiFlashFTSPredicateContracts(t *testing.T) {
 		tk.MustContainErrMsg("explain select id from t_int force index(ft_text) where "+a+" or tag=17", "matching current TiFlash full-text index path")
 		tk.MustContainErrMsg("explain select id from t_int where "+a+" or tag>16", "matching current TiFlash full-text index path")
 	})
-	t.Run("NOT preserves a non-null exact filter inside the exclusion", func(t *testing.T) {
-		// Distributing NOT would turn the equality into an unsupported != branch.
-		for _, op := range []string{"and", "or"} {
-			sql := "explain format='brief' select id from t_int where fts_match_word('apple', body) and not " +
-				"(fts_match_word('berry', body) " + op + " active=0) order by fts_score() desc limit 2"
+	t.Run("NOT pushdown over a non-null exact filter", func(t *testing.T) {
+		const a = "fts_match_word('apple', body)"
+		const b = "fts_match_word('berry', body)"
+		for _, tc := range []struct{ predicate, tree string }{
+			{"not (" + b + " and active=0)", "(NOT(B) OR NOT(T))"},
+			{"not " + b + " or active<>0", "(NOT(B) OR NOT(T))"},
+			{"not (" + b + " or active=0)", "(NOT(B) AND NOT(T))"},
+		} {
+			sql := "explain format='brief' select id from t_int where " + a + " and (" + tc.predicate + ") order by fts_score() desc limit 2"
 			plan := strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery(sql).Rows()), "\n")
-			require.Contains(t, plan, "ftsIndex:top2 (apple IN test.t_int.body AND NOT((berry IN test.t_int.body "+
-				strings.ToUpper(op)+" filter(0 IN test.t_int.active))))->_FTS_SCORE", sql)
+			abbreviate := strings.NewReplacer("apple IN test.t_int.body", "A", "berry IN test.t_int.body", "B", "filter(0 IN test.t_int.active)", "T")
+			require.Contains(t, abbreviate.Replace(plan), "ftsIndex:top2 (A AND "+tc.tree+")->_FTS_SCORE", sql)
 		}
 	})
 	for _, tc := range []struct{ table, predicate, expectedRange string }{
