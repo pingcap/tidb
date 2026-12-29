@@ -4186,3 +4186,100 @@ func TestClusteredPrimaryKeyStatsInTableEstimate(t *testing.T) {
 	require.InDelta(t, 1000, estimateOfRows("select * from s where p = 'aaaaa'"), 100)
 	require.InDelta(t, 500, estimateOfRows("select * from s where p = 'bbbbb'"), 100)
 }
+
+func TestStringMatchEstimationOnNonStringColumns(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set @@tidb_default_string_match_selectivity = 0")
+	tk.MustExec("create table t(id int primary key, e enum('a','b'), b bit(8), dt datetime(6), ts timestamp, d date, tm time, " +
+		"key ie(e), key ib(b), key idt(dt), key its(ts), key id(d), key itm(tm))")
+	tk.MustExec("insert into t values " +
+		"(1, 'a', 97, '2024-01-01 01:02:03', '2024-01-01 01:02:03', '2024-01-01', '10:00:00'), " +
+		"(2, 'a', 97, '2024-01-01 01:02:03', '2024-01-01 01:02:03', '2024-01-01', '10:00:00'), " +
+		"(3, 'b', 98, '2025-01-02 01:02:03', '2025-01-02 01:02:03', '2025-01-02', '11:00:00')")
+
+	check := func(name string) {
+		for _, cond := range []string{
+			"e like 'a%'", "e regexp '^a'", "b like 'a%'",
+			"dt like '2024%'", "ts like '2024%'", "d like '2024%'", "tm like '10%'",
+		} {
+			for _, c := range []struct{ cond, rows string }{{cond, "2.00"}, {"not (" + cond + ")", "1.00"}} {
+				sql := "select * from t ignore index(ie, ib, idt, its, id, itm) where " + c.cond
+				require.NoError(t, tk.QueryToErr(sql), "%s: %s", name, c.cond)
+				rows := tk.MustQuery("explain format='brief' " + sql).Rows()
+				tk.MustQuery("show warnings").Check(testkit.Rows())
+				require.Equal(t, c.rows, rows[0][1], "%s: %s", name, c.cond)
+			}
+		}
+	}
+	// The statistics of the columns: once in the TopN, once in the histogram.
+	tk.MustExec("analyze table t all columns with 10 topn")
+	check("column topn")
+	tk.MustExec("analyze table t all columns with 0 topn")
+	check("column histogram")
+}
+
+func TestStringMatchSelectivityFromIndexStatsOnNonStringColumns(t *testing.T) {
+	// The TopN and the histogram of an index hold encoded index keys. They are used when the
+	// column itself has no statistics, for example a virtual generated column.
+	sctx := mock.NewContext()
+	bitTp := types.NewFieldTypeBuilder().SetType(mysql.TypeBit).SetFlen(8).BuildP()
+	enumTp := types.NewFieldTypeBuilder().SetType(mysql.TypeEnum).SetFlen(1).SetElems([]string{"a", "b"}).BuildP()
+	enumTp.SetCharset(mysql.DefaultCharset)
+	enumTp.SetCollate("utf8mb4_bin")
+	datetimeTp := types.NewFieldTypeBuilder().SetType(mysql.TypeDatetime).SetFlen(26).SetDecimal(6).BuildP()
+	parseTime := func(s string) types.Datum {
+		v, err := types.ParseDatetime(types.DefaultStmtNoWarningContext, s)
+		require.NoError(t, err)
+		return types.NewTimeDatum(v)
+	}
+	for _, c := range []struct {
+		name         string
+		tp           *types.FieldType
+		match, other types.Datum
+		pattern      string
+	}{
+		{"bit", bitTp, types.NewMysqlBitDatum(types.NewBinaryLiteralFromUint(97, 1)), types.NewMysqlBitDatum(types.NewBinaryLiteralFromUint(98, 1)), "a%"},
+		{"enum", enumTp, types.NewMysqlEnumDatum(types.Enum{Name: "a", Value: 1}), types.NewMysqlEnumDatum(types.Enum{Name: "b", Value: 2}), "a%"},
+		{"datetime", datetimeTp, parseTime("2024-01-01 01:02:03"), parseTime("2025-01-01 01:02:03"), "2024%"},
+	} {
+		matchKey, err := codec.EncodeKey(time.UTC, nil, c.match)
+		require.NoError(t, err)
+		otherKey, err := codec.EncodeKey(time.UTC, nil, c.other)
+		require.NoError(t, err)
+
+		topN := statistics.NewTopN(2)
+		topN.AppendTopN(matchKey, 2)
+		topN.AppendTopN(otherKey, 1)
+		hist := statistics.NewHistogram(1, 2, 0, 0, types.NewFieldType(mysql.TypeBlob), 2, 0)
+		matchBound, otherBound := types.NewBytesDatum(matchKey), types.NewBytesDatum(otherKey)
+		hist.AppendBucket(&matchBound, &matchBound, 2, 2)
+		hist.AppendBucket(&otherBound, &otherBound, 3, 1)
+
+		filter, err := expression.NewFunction(
+			sctx,
+			ast.Like,
+			types.NewFieldType(mysql.TypeLonglong),
+			&expression.Column{ID: 1, UniqueID: 1, RetType: c.tp},
+			&expression.Constant{Value: types.NewStringDatum(c.pattern), RetType: types.NewFieldType(mysql.TypeVarchar)},
+			&expression.Constant{Value: types.NewIntDatum('\\'), RetType: types.NewFieldType(mysql.TypeLonglong)},
+		)
+		require.NoError(t, err)
+		for _, stats := range []*statistics.Index{
+			{TopN: topN, Histogram: *statistics.NewHistogram(1, 0, 0, 0, types.NewFieldType(mysql.TypeBlob), 0, 0)},
+			{TopN: &statistics.TopN{}, Histogram: *hist},
+		} {
+			stats.Info = &model.IndexInfo{ID: 1, Columns: []*model.IndexColumn{{Length: types.UnspecifiedLength}}}
+			stats.StatsLoadedStatus = statistics.NewStatsFullLoadStatus()
+			stats.StatsVer = statistics.Version2
+			coll := statistics.NewHistColl(1, 3, 0, 0, 1)
+			coll.SetIdx(1, stats)
+			coll.Idx2ColUniqueIDs = map[int64][]int64{1: {1}}
+			ok, selectivity, err := cardinality.GetSelectivityByFilter(sctx, coll, filter)
+			require.NoError(t, err, c.name)
+			require.True(t, ok, c.name)
+			require.InEpsilon(t, 2.0/3.0, selectivity, 1e-12, c.name)
+		}
+	}
+}
