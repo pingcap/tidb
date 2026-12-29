@@ -1,0 +1,66 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package importinto
+
+import (
+	"context"
+	"time"
+
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/dxf/framework/dxfmetric"
+	"github.com/pingcap/tidb/pkg/dxf/framework/handle"
+	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
+	"go.uber.org/zap"
+)
+
+// DefaultExpiredFileCleanInterval is the interval of owner-side expired-file cleanup.
+var DefaultExpiredFileCleanInterval = 3 * time.Hour
+
+type expiredFileDaemon struct {
+	param scheduler.DaemonParam
+}
+
+func (d *expiredFileDaemon) Run(ctx context.Context) {
+	scheduler.RunPeriodic(ctx, DefaultExpiredFileCleanInterval, d.clean)
+}
+
+func (d *expiredFileDaemon) clean(ctx context.Context) {
+	if err := d.runOnce(ctx); err != nil && ctx.Err() == nil {
+		d.param.Logger.Warn("expired file cleanup failed", zap.Error(err))
+	}
+}
+
+func (d *expiredFileDaemon) runOnce(ctx context.Context) error {
+	uri := handle.GetCloudStorageURI(ctx, d.param.Store)
+	if uri == "" {
+		return nil
+	}
+	err := (&ImportCleaner{}).CleanExpiredFiles(ctx, d.param.TaskManager, uri)
+	if err != nil && ctx.Err() == nil {
+		dxfmetric.ScheduleEventCounter.WithLabelValues("-", dxfmetric.EventExpiredFileCleanupFailed).Inc()
+	}
+	return err
+}
+
+func newExpiredFileDaemon(param scheduler.DaemonParam) scheduler.Daemon {
+	if !kerneltype.IsNextGen() {
+		return nil
+	}
+	return &expiredFileDaemon{param: param}
+}
+
+func init() {
+	scheduler.RegisterDaemon("expired-file-cleaner", newExpiredFileDaemon)
+}

@@ -16,9 +16,11 @@ package runaway
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/pingcap/failpoint"
@@ -43,6 +45,8 @@ const (
 	MaxWaitDuration           = time.Second * 30
 	maxWatchListCap           = 10000
 	maxWatchRecordChannelSize = 1024
+	// sample_sql and watch_text are MySQL TEXT columns.
+	maxRunawayTextBytes = 1<<16 - 1
 
 	runawayRecordFlushInterval   = 30 * time.Second
 	runawayRecordGCInterval      = time.Hour * 24
@@ -326,6 +330,7 @@ func (rm *Manager) addWatchList(record *QuarantineRecord, ttl time.Duration, for
 
 // GetWatchList is used to get all watch items.
 func (rm *Manager) GetWatchList() []*QuarantineRecord {
+	failpoint.InjectCall("mockRunawayWatchList", rm.watchList)
 	items := rm.watchList.Items()
 	ret := make([]*QuarantineRecord, 0, len(items))
 	for _, item := range items {
@@ -344,13 +349,21 @@ func (rm *Manager) getWatchFromWatchList(key string) *QuarantineRecord {
 
 func (rm *Manager) markRunaway(checker *Checker, action, matchType string, now *time.Time, exceedCause string) {
 	source := rm.serverID
+	sample := checker.sampleSQL
+	if len(sample) > maxRunawayTextBytes {
+		end := maxRunawayTextBytes
+		for end > 0 && !utf8.RuneStart(sample[end]) {
+			end--
+		}
+		sample = sample[:end]
+	}
 	select {
 	case rm.runawayQueriesChan <- &Record{
 		ResourceGroupName: checker.resourceGroupName,
 		StartTime:         *now,
 		Match:             matchType,
 		Action:            action,
-		SampleText:        checker.originalSQL,
+		SampleText:        strings.Clone(sample),
 		SQLDigest:         checker.sqlDigest,
 		PlanDigest:        checker.planDigest,
 		Source:            source,

@@ -57,7 +57,6 @@ import (
 	util2 "github.com/pingcap/tidb/pkg/server/internal/util"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/statistics/handle/initstats"
-	"github.com/pingcap/tidb/pkg/store"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/cpuprofile"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -85,6 +84,11 @@ func (s *Server) startStatusHTTP() error {
 	if !s.cfg.Status.ReportStatus {
 		return nil
 	}
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	if s.statusClosed {
+		return net.ErrClosed
+	}
 	if diagnosticmode.Enabled() {
 		return s.startDiagnosticHTTP()
 	}
@@ -92,7 +96,7 @@ func (s *Server) startStatusHTTP() error {
 	if err != nil {
 		return err
 	}
-	go s.startHTTPServer()
+	s.statusWG.Run(s.startHTTPServer)
 	return nil
 }
 
@@ -116,7 +120,7 @@ func (s *Server) startDiagnosticHTTP() error {
 	// Publish before Serve starts so closeListener also handles early shutdown.
 	s.statusServer.Store(statusServer)
 	listener := s.statusListener
-	go util.WithRecovery(func() {
+	s.statusWG.RunWithRecover(func() {
 		if err := statusServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 			logutil.BgLogger().Warn("diagnostic http server error", zap.Error(err))
 		}
@@ -316,6 +320,7 @@ func (s *Server) startHTTPServer() {
 	router.Handle("/ddl/owner/resign", tikvhandler.NewDDLResignOwnerHandler(tikvHandlerTool.Store.(kv.Storage))).Name("DDL_Owner_Resign")
 
 	if kv.IsSystemKS(tikvHandlerTool.Store) {
+		router.Handle("/keyspaces/jobs/active", tikvhandler.NewKeyspaceActiveJobsHandler(tikvHandlerTool)).Methods(http.MethodPost).Name("Keyspace_Active_Jobs")
 		router.Handle("/dxf/schedule/status", tikvhandler.NewDXFScheduleStatusHandler()).Name("DXF_Schedule_Status")
 		router.Handle("/dxf/schedule", tikvhandler.NewDXFScheduleHandler()).Name("DXF_Schedule")
 		router.Handle("/dxf/schedule/tune", tikvhandler.NewDXFScheduleTuneHandler(tikvHandlerTool.Store.(kv.Storage))).Name("DXF_Schedule_Tune")
@@ -347,6 +352,11 @@ func (s *Server) startHTTPServer() {
 	// HTTP path for get server info.
 	router.Handle("/info", tikvhandler.NewServerInfoHandler(tikvHandlerTool)).Name("Info")
 	router.Handle("/info/all", tikvhandler.NewAllServerInfoHandler(tikvHandlerTool)).Name("InfoALL")
+	// Internal admin APIs (mTLS only).
+	router.Handle("/internal/v1/users/{username}/reset-password", handler.NewUserResetPasswordHandler(tikvHandlerTool.Store.(kv.Storage), s.cfg)).Name("InternalUserResetPassword")
+	router.Handle("/internal/v1/users/{username}/roles", handler.NewUserRolesHandler(tikvHandlerTool.Store.(kv.Storage), s.cfg)).Name("InternalUserBindRoles")
+	router.Handle("/internal/v1/users/{username}", handler.NewUserDeleteHandler(tikvHandlerTool.Store.(kv.Storage), s.cfg)).Name("InternalUserDelete")
+	router.Handle("/internal/v1/users", handler.NewUserCreateHandler(tikvHandlerTool.Store.(kv.Storage), s.cfg)).Name("InternalUserCreate")
 	// HTTP path for get db and table info that is related to the tableID.
 	router.Handle("/db-table/{tableID}", tikvhandler.NewDBTableHandler(tikvHandlerTool))
 	// HTTP path for live TiFlash replica count (cluster operators). GET only.
@@ -606,18 +616,18 @@ func (s *Server) startHTTPServer() {
 			new(failpoint.HttpHandler).ServeHTTP(w, r)
 		})
 
+		// ddlHook is enabled only for tests so we can substitute the callback in the DDL.
+		// It must be registered before "/test/{mod}/{op}", which also matches its path.
+		router.Handle("/test/ddl/hook", tikvhandler.DDLHookHandler{})
 		router.Handle("/test/{mod}/{op}", tikvhandler.NewTestHandler(tikvHandlerTool, 0))
 		// used to delete so specific row or index KEY directly to mock the
 		// dangling index or dangling record for test.
 		router.Handle("/test/delete/rowkey/{db}/{table}", tikvhandler.NewDeleteKeyHandler(tikvHandlerTool)).Name("DeleteRowKey")
 		router.Handle("/test/delete/indexkey/{db}/{table}/{index}", tikvhandler.NewDeleteKeyHandler(tikvHandlerTool)).Name("DeleteIndexKey")
+
+		// ttlJobTriggerHandler is enabled only for tests, so we can accelerate the schedule of TTL job
+		router.Handle("/test/ttl/trigger/{db}/{table}", ttlhandler.NewTTLJobTriggerHandler(tikvHandlerTool.Store.(kv.Storage)))
 	})
-
-	// ddlHook is enabled only for tests so we can substitute the callback in the DDL.
-	router.Handle("/test/ddl/hook", tikvhandler.DDLHookHandler{})
-
-	// ttlJobTriggerHandler is enabled only for tests, so we can accelerate the schedule of TTL job
-	router.Handle("/test/ttl/trigger/{db}/{table}", ttlhandler.NewTTLJobTriggerHandler(tikvHandlerTool.Store.(kv.Storage)))
 
 	var (
 		httpRouterPage bytes.Buffer
@@ -656,66 +666,88 @@ func (s *Server) startHTTPServer() {
 }
 
 // setupAutoIDService initializes and registers the AutoID service for TiKV stores
-func (s *Server) setupAutoIDService(grpcServer *grpc.Server) {
-	keyspaceName := config.GetGlobalKeyspaceName()
-
-	var fullPath string
-	if keyspaceName == "" {
-		fullPath = fmt.Sprintf("%s://%s", s.cfg.Store, s.cfg.Path)
-	} else {
-		fullPath = fmt.Sprintf("%s://%s?keyspaceName=%s", s.cfg.Store, s.cfg.Path, keyspaceName)
+func (s *Server) setupAutoIDService(ctx context.Context, grpcServer *grpc.Server) *autoid.Service {
+	failpoint.InjectCall("beforeAutoIDService")
+	driver, ok := s.driver.(*TiDBDriver)
+	if !ok {
+		return nil
 	}
-
-	store, err := store.New(fullPath)
-	if err != nil {
-		logutil.BgLogger().Error("new tikv store fail", zap.Error(err))
-		return
-	}
+	// Reuse the server's store. Reopening it initializes a PD client before the
+	// store cache lookup and cannot be canceled when shutdown starts.
+	store := driver.store
 
 	ebd, ok := store.(kv.EtcdBackend)
 	if !ok {
-		return
+		return nil
 	}
 
 	etcdAddr, err := ebd.EtcdAddrs()
 	if err != nil {
 		logutil.BgLogger().Error("tikv store not etcd background", zap.Error(err))
-		return
+		return nil
+	}
+	// Mock stores can implement EtcdBackend without supporting etcd.
+	if len(etcdAddr) == 0 {
+		return nil
 	}
 
 	selfAddr := net.JoinHostPort(s.cfg.AdvertiseAddress, strconv.Itoa(int(s.cfg.Status.StatusPort)))
-	service := autoid.New(selfAddr, etcdAddr, store, ebd.TLSConfig())
+	service, err := autoid.NewWithContext(ctx, selfAddr, etcdAddr, store, ebd.TLSConfig())
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		logutil.BgLogger().Fatal("initialize auto ID service failed", zap.Error(err))
+	}
 	logutil.BgLogger().Info("register auto service at", zap.String("addr", selfAddr))
 	pb.RegisterAutoIDAllocServer(grpcServer, service)
-	s.autoIDService = service
+	return service
 }
 
 func (s *Server) startStatusServerAndRPCServer(serverMux *http.ServeMux) {
+	failpoint.InjectCall("beforeStatusServerInit")
+	ctx := s.statusInitializationContext()
+	s.statusMu.Lock()
+	if s.statusClosed {
+		s.statusMu.Unlock()
+		return
+	}
 	m := cmux.New(s.statusListener)
 	// Match connections in order:
 	// First HTTP, and otherwise grpc.
-	httpL := m.Match(cmux.HTTP1Fast())
+	httpL := m.Match(cmux.HTTP1Fast(http.MethodPatch))
 	grpcL := m.Match(cmux.Any())
 
-	statusServer := &http.Server{Addr: s.statusAddr, Handler: util2.NewCorsHandler(serverMux, s.cfg)}
+	statusServer := &http.Server{Addr: s.statusAddr, Handler: util2.NewCorsHandler(serverMux, s.cfg), ConnContext: handler.StatusConnContext}
 	grpcServer := NewRPCServer(s.cfg, s.dom, s)
 	service.RegisterChannelzServiceToServer(grpcServer)
+	var autoIDService *autoid.Service
 	if s.cfg.Store == config.StoreTypeTiKV {
-		s.setupAutoIDService(grpcServer)
+		autoIDService = s.setupAutoIDService(ctx, grpcServer)
+	}
+	if ctx.Err() != nil {
+		if autoIDService != nil {
+			autoIDService.Close()
+		}
+		grpcServer.Stop()
+		s.statusMu.Unlock()
+		return
 	}
 
+	s.autoIDService = autoIDService
 	s.statusServer.Store(statusServer)
 	s.grpcServer = grpcServer
 
-	go util.WithRecovery(func() {
+	s.statusWG.RunWithRecover(func() {
 		err := grpcServer.Serve(grpcL)
 		logutil.BgLogger().Warn("grpc server error", zap.Error(err))
 	}, nil)
 
-	go util.WithRecovery(func() {
+	s.statusWG.RunWithRecover(func() {
 		err := statusServer.Serve(httpL)
 		logutil.BgLogger().Warn("http server error", zap.Error(err))
 	}, nil)
+	s.statusMu.Unlock()
 
 	err := m.Serve()
 	if err != nil {
@@ -725,9 +757,15 @@ func (s *Server) startStatusServerAndRPCServer(serverMux *http.ServeMux) {
 
 // SetCNChecker set the CN checker for server.
 func (s *Server) SetCNChecker(tlsConfig *tls.Config) *tls.Config {
-	if tlsConfig != nil && len(s.cfg.Security.ClusterVerifyCN) != 0 {
+	return SetClusterCNChecker(tlsConfig, s.cfg.Security.ClusterVerifyCN)
+}
+
+// SetClusterCNChecker makes tlsConfig accept only the client certificates whose Common Name is in clusterVerifyCN.
+// It does nothing if TLS is disabled or clusterVerifyCN is empty.
+func SetClusterCNChecker(tlsConfig *tls.Config, clusterVerifyCN []string) *tls.Config {
+	if tlsConfig != nil && len(clusterVerifyCN) != 0 {
 		checkCN := make(map[string]struct{})
-		for _, cn := range s.cfg.Security.ClusterVerifyCN {
+		for _, cn := range clusterVerifyCN {
 			cn = strings.TrimSpace(cn)
 			checkCN[cn] = struct{}{}
 		}
@@ -739,7 +777,7 @@ func (s *Server) SetCNChecker(tlsConfig *tls.Config) *tls.Config {
 					}
 				}
 			}
-			return errors.Errorf("client certificate authentication failed. The Common Name from the client certificate was not found in the configuration cluster-verify-cn with value: %s", s.cfg.Security.ClusterVerifyCN)
+			return errors.Errorf("client certificate authentication failed. The Common Name from the client certificate was not found in the configuration cluster-verify-cn with value: %s", clusterVerifyCN)
 		}
 		tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
 	}

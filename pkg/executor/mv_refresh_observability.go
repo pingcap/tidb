@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -388,7 +389,25 @@ func (e *RefreshMaterializedViewDryRunExec) buildOutOfPlaceRefreshPlanRows(ctx c
 	if err != nil {
 		return nil, err
 	}
-	return e.renderPlanRowsForInternalSQL(ctx, loadSQL)
+	internalSctx, err := e.GetSysSession()
+	if err != nil {
+		return nil, err
+	}
+	defer e.ReleaseSysSession(ctx, internalSctx)
+
+	restore, err := e.prepareMVRefreshObserveInternalSession(internalSctx)
+	if err != nil {
+		return nil, err
+	}
+	defer restore()
+
+	loadStmt, err := internalSctx.GetRestrictedSQLExecutor().ParseWithParams(ctx, loadSQL)
+	if err != nil {
+		return nil, err
+	}
+	// The existing MV can have an output MLog, which the real shadow table does not
+	// inherit. Render the plan without building an IMPORT executor for the MV.
+	return renderMVRefreshPlanRows(ctx, internalSctx, loadStmt, false)
 }
 
 func (e *RefreshMaterializedViewDryRunExec) renderPlanRowsForInternalStmt(ctx context.Context, stmt ast.StmtNode, scanUserTable bool) ([][]string, error) {
@@ -404,13 +423,22 @@ func (e *RefreshMaterializedViewDryRunExec) renderPlanRowsForInternalStmt(ctx co
 	}
 	defer restore()
 
+	return renderMVRefreshPlanRows(ctx, internalSctx, stmt, scanUserTable)
+}
+
+func renderMVRefreshPlanRows(ctx context.Context, internalSctx sessionctx.Context, stmt ast.StmtNode, scanUserTable bool) ([][]string, error) {
 	txnPreparer, ok := internalSctx.(interface {
 		PrepareTxnCtx(context.Context, ast.StmtNode) error
 	})
 	if !ok {
 		return nil, errors.New("dry run refresh materialized view: invalid internal session")
 	}
-	if err := txnPreparer.PrepareTxnCtx(ctx, nil); err != nil {
+	if err := txnPreparer.PrepareTxnCtx(ctx, stmt); err != nil {
+		return nil, err
+	}
+	// Planning directly bypasses ExecuteStmt, which normally initializes the
+	// statement context, including the map used to register MDL table IDs.
+	if err := ResetContextOfStmt(internalSctx, stmt); err != nil {
 		return nil, err
 	}
 	if scanUserTable {
@@ -420,8 +448,11 @@ func (e *RefreshMaterializedViewDryRunExec) renderPlanRowsForInternalStmt(ctx co
 
 	// The MDL table cache and related-table map must belong to the same session's
 	// transaction. Reusing the outer session's schema can register a table twice.
-	is := sessiontxn.GetTxnManager(internalSctx).GetTxnInfoSchema()
 	nodeW := resolve.NewNodeW(stmt)
+	if err := plannercore.Preprocess(ctx, internalSctx, nodeW, plannercore.InitTxnContextProvider); err != nil {
+		return nil, err
+	}
+	is := sessiontxn.GetTxnManager(internalSctx).GetTxnInfoSchema()
 	plan, _, err := plannercore.OptimizeAstNode(ctx, internalSctx, nodeW, is)
 	if err != nil {
 		return nil, err
@@ -782,6 +813,7 @@ func setMVRefreshObserveRedaction(sctx sessionctx.Context, mode string) func() {
 }
 
 func (e *RefreshMaterializedViewDryRunExec) prepareMVRefreshObserveInternalSession(sctx sessionctx.Context) (func(), error) {
+	failpoint.InjectCall("beforeMVRefreshObserveInternalSessionPrepare", sctx)
 	sessVars := sctx.GetSessionVars()
 	restoreExecutionVars, err := applyRefreshExecutionSessionVars(
 		sessVars,
@@ -805,6 +837,7 @@ func (e *RefreshMaterializedViewDryRunExec) prepareMVRefreshObserveInternalSessi
 			logutil.BgLogger().Warn("dry run refresh materialized view: failed to restore materialized view enablement", zap.Error(err))
 		}
 		restoreExecutionVars()
+		failpoint.InjectCall("afterMVRefreshObserveInternalSessionRestore", sctx)
 	}, nil
 }
 

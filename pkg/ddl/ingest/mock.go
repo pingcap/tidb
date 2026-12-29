@@ -154,9 +154,13 @@ func (m *MockBackendCtx) AdvanceWatermark(imported bool) error {
 
 // GetLocalBackend returns the local backend.
 func (m *MockBackendCtx) GetLocalBackend() *ingestctrl.Backend {
-	b := &ingestctrl.Backend{}
-	b.LocalStoreDir = filepath.Join(os.TempDir(), "mock_backend", strconv.FormatInt(m.jobID, 10))
-	return b
+	return &ingestctrl.Backend{
+		Ingestor: &ingestctrl.Ingestor{
+			BackendConfig: ingestctrl.BackendConfig{
+				LocalStoreDir: filepath.Join(os.TempDir(), "mock_backend", strconv.FormatInt(m.jobID, 10)),
+			},
+		},
+	}
 }
 
 // Close implements BackendCtx.
@@ -165,9 +169,9 @@ func (m *MockBackendCtx) Close() {
 	BackendCounterForTest.Dec()
 }
 
-// GetDiskUsage returns current disk usage of underlying backend.
-func (bc *MockBackendCtx) GetDiskUsage() uint64 {
-	return 0
+// GetDiskUsage returns backend disk usage and estimated buffered output in bytes.
+func (bc *MockBackendCtx) GetDiskUsage() (diskSize, memSize uint64) {
+	return 0, 0
 }
 
 // MockWriteHook the hook for write in mock engine.

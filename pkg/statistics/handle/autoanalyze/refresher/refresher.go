@@ -22,13 +22,13 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	"github.com/pingcap/tidb/pkg/sessionctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/exec"
 	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/priorityqueue"
 	statslogutil "github.com/pingcap/tidb/pkg/statistics/handle/logutil"
 	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
+	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"go.uber.org/zap"
 )
@@ -40,9 +40,6 @@ type Refresher struct {
 	ctx context.Context
 	// This will be refreshed every time we rebuild the priority queue.
 	autoAnalysisTimeWindow priorityqueue.AutoAnalysisTimeWindow
-
-	statsHandle    statstypes.StatsHandle
-	sysProcTracker sysproctrack.Tracker
 
 	// jobs is the priority queue of analysis jobs.
 	jobs *priorityqueue.AnalysisPriorityQueue
@@ -59,20 +56,23 @@ type Refresher struct {
 	lastSeenAutoAnalyzeRatio float64
 }
 
-// NewRefresher creates a new Refresher and starts the goroutine.
+// NewRefresher creates a new Refresher and starts the goroutine. Its jobs run in the sessions
+// of pool and run their statements through runner, and it makes them from the stats in
+// statsCache and tableStats.
 func NewRefresher(
 	ctx context.Context,
-	statsHandle statstypes.StatsHandle,
-	sysProcTracker sysproctrack.Tracker,
+	pool statsutil.SessionPool,
+	tables statsutil.TableInfoGetter,
+	statsCache priorityqueue.StatsCache,
+	tableStats statstypes.NonPseudoPhysicalTableStatsGetter,
+	runner *exec.Runner,
 	ddlNotifier *notifier.DDLNotifier,
 ) *Refresher {
 	maxConcurrency := int(vardef.AutoAnalyzeConcurrency.Load())
 	r := &Refresher{
-		ctx:            ctx,
-		statsHandle:    statsHandle,
-		sysProcTracker: sysProcTracker,
-		jobs:           priorityqueue.NewAnalysisPriorityQueue(statsHandle),
-		worker:         NewWorker(statsHandle, sysProcTracker, maxConcurrency),
+		ctx:    ctx,
+		jobs:   priorityqueue.NewAnalysisPriorityQueue(pool, tables, statsCache, tableStats),
+		worker: NewWorker(pool, runner, maxConcurrency),
 	}
 	if ddlNotifier != nil {
 		ddlNotifier.RegisterHandler(notifier.PriorityQueueHandlerID, r.jobs.HandleDDLEvent)

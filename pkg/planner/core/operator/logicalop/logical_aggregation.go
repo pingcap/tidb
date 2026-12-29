@@ -23,16 +23,43 @@ import (
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/cardinality"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	ruleutil "github.com/pingcap/tidb/pkg/planner/core/rule/util"
 	fd "github.com/pingcap/tidb/pkg/planner/funcdep"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
+	"github.com/pingcap/tidb/pkg/types"
 	h "github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intset"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 )
+
+// BuildDistinctForSchema returns one representative row per group, exposing
+// only output columns even when the grouping keys include internal handles.
+func BuildDistinctForSchema(child base.LogicalPlan, output *expression.Schema, names types.NameSlice, keys []*expression.Column) (*LogicalAggregation, error) {
+	plan4Agg := LogicalAggregation{
+		AggFuncs:     make([]*aggregation.AggFuncDesc, 0, output.Len()),
+		GroupByItems: expression.Column2Exprs(util.CloneCols(keys)),
+	}.Init(child.SCtx(), child.QueryBlockOffset())
+	for _, col := range output.Columns {
+		aggDesc, err := aggregation.NewAggFuncDesc(child.SCtx().GetExprCtx(), ast.AggFuncFirstRow, []expression.Expression{col}, false)
+		if err != nil {
+			return nil, err
+		}
+		plan4Agg.AggFuncs = append(plan4Agg.AggFuncs, aggDesc)
+	}
+	plan4Agg.SetChildren(child)
+	plan4Agg.SetSchema(output.Clone())
+	plan4Agg.SetOutputNames(names)
+	// Distinct will be rewritten as first_row, we reset the type here since the return type
+	// of first_row is not always the same as the column arg of first_row.
+	for i, col := range plan4Agg.Schema().Columns {
+		col.RetType = plan4Agg.AggFuncs[i].RetTp
+	}
+	return plan4Agg, nil
+}
 
 // LogicalAggregation represents an aggregate plan.
 type LogicalAggregation struct {
@@ -233,6 +260,11 @@ func (la *LogicalAggregation) DeriveStats(childStats []*property.StatsInfo, self
 		return la.StatsInfo(), false, nil
 	}
 	ndv, _ := cardinality.EstimateColsNDVWithMatchedLen(la.SCtx(), gbyCols, childSchema[0], childProfile)
+	// TODO: Generalize this check using functional dependencies from the child plan.
+	// If the grouping columns determine a non-null unique key of the input, each group contains one row.
+	if selfSchema.Len() == 1 && la.deduplicatesFilteredKey() {
+		ndv = childProfile.RowCount
+	}
 	la.SetStats(&property.StatsInfo{
 		RowCount: ndv,
 		ColNDVs:  make(map[int64]float64, selfSchema.Len()),
@@ -244,6 +276,65 @@ func (la *LogicalAggregation) DeriveStats(childStats []*property.StatsInfo, self
 	la.InputCount = childProfile.RowCount
 	la.StatsInfo().GroupNDVs = la.getGroupNDVs(childProfile, gbyCols)
 	return la.StatsInfo(), true, nil
+}
+
+// deduplicatesFilteredKey checks for a non-null key whose other columns are fixed.
+// PKOrUK omits prefix lengths. Equal BINARY values have equal byte prefixes,
+// whereas collation-equivalent text values can have distinct indexed prefixes.
+func (la *LogicalAggregation) deduplicatesFilteredKey() bool {
+	if len(la.GroupByItems) != 1 || len(la.AggFuncs) != 1 || len(la.Children()) != 1 {
+		return false
+	}
+	group, ok := la.GroupByItems[0].(*expression.Column)
+	agg := la.AggFuncs[0]
+	isSupportedKeyType := func(tp *types.FieldType) bool {
+		return mysql.IsIntegerType(tp.GetType()) || (tp.GetType() == mysql.TypeString && types.IsBinaryStr(tp))
+	}
+	if !ok || !isSupportedKeyType(group.RetType) || agg.Name != ast.AggFuncFirstRow || !la.IsCompleteModeAgg() || agg.HasDistinct ||
+		len(agg.OrderByItems) != 0 || len(agg.Args) != 1 || !group.EqualColumn(agg.Args[0]) {
+		return false
+	}
+	ds, ok := la.Children()[0].(*DataSource)
+	if !ok || len(ds.Schema().PKOrUK) == 0 || len(ds.PushedDownConds) == 0 {
+		return false
+	}
+	ctx := ds.SCtx().GetExprCtx().GetEvalCtx()
+	var fixed intset.FastIntSet
+	for _, cond := range ds.PushedDownConds {
+		col, con := expression.ExtractColumnEqualConstant(ctx, cond)
+		if col == nil || con.ConstLevel() != expression.ConstStrict {
+			continue
+		}
+		tp := col.GetType(ctx)
+		if !isSupportedKeyType(tp) || expression.GetAccurateCmpType(ctx, col, con) != tp.EvalType() {
+			continue
+		}
+		if _, coll := cond.CharsetAndCollation(); tp.EvalType() == types.ETString && coll != tp.GetCollate() {
+			continue
+		}
+		fixed.Insert(int(col.UniqueID))
+	}
+	if fixed.IsEmpty() || fixed.Has(int(group.UniqueID)) {
+		return false
+	}
+	for _, key := range ds.Schema().PKOrUK {
+		if len(key) < 2 {
+			continue
+		}
+		hasGroup, covered := false, true
+		for _, col := range key {
+			if group.EqualColumn(col) {
+				hasGroup = true
+			} else if !fixed.Has(int(col.UniqueID)) {
+				covered = false
+				break
+			}
+		}
+		if hasGroup && covered {
+			return true
+		}
+	}
+	return false
 }
 
 // ExtractColGroups implements base.LogicalPlan.<12th> interface.

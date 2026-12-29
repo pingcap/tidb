@@ -120,6 +120,7 @@ type executorBuilder struct {
 	inDeleteStmt                  bool
 	inInsertStmt                  bool
 	inSelectLockStmt              bool
+	evalSubqueryFirstRow          bool
 	inMViewDeltaMergeStmt         bool
 	inMViewCompleteDeltaApplyStmt bool
 
@@ -556,14 +557,16 @@ func buildIndexLookUpChecker(b *executorBuilder, p *physicalop.PhysicalIndexLook
 func (b *executorBuilder) buildCheckTable(v *plannercore.CheckTable) exec.Executor {
 	canUseFastCheck := true
 	for _, idx := range v.IndexInfos {
-		if idx.MVIndex || idx.IsColumnarIndex() {
+		if idx.IsColumnarIndex() {
 			canUseFastCheck = false
 			break
 		}
-		for _, col := range idx.Columns {
-			if col.Length != types.UnspecifiedLength {
-				canUseFastCheck = false
-				break
+		if !idx.MVIndex {
+			for _, col := range idx.Columns {
+				if col.Length != types.UnspecifiedLength {
+					canUseFastCheck = false
+					break
+				}
 			}
 		}
 		if !canUseFastCheck {
@@ -571,7 +574,13 @@ func (b *executorBuilder) buildCheckTable(v *plannercore.CheckTable) exec.Execut
 		}
 	}
 	if b.sctx.GetSessionVars().FastCheckTable && canUseFastCheck {
+		readTS, err := b.getSnapshotTS()
+		if err != nil {
+			b.err = err
+			return nil
+		}
 		e := &FastCheckTableExec{
+			readTS:       readTS,
 			BaseExecutor: exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID()),
 			dbName:       v.DBName,
 			table:        v.Table,
@@ -818,6 +827,32 @@ func (b *executorBuilder) buildDeallocate(v *plannercore.Deallocate) exec.Execut
 	return e
 }
 
+// validateNativeSelectForShareTxnMode enforces transaction-mode restrictions even
+// when planning folds the query to TableDual (for example LIMIT 0) or skips locks
+// on temporary tables.
+func validateNativeSelectForShareTxnMode(sctx sessionctx.Context, e exec.Executor) error {
+	vars := sctx.GetSessionVars()
+	stmtCtx := vars.StmtCtx
+	if !stmtCtx.HasNativeSelectForShare {
+		return nil
+	}
+	switch x := e.(type) {
+	case *PrepareExec, *DDLExec:
+		return nil
+	case *ExplainExec:
+		if x.explain != nil && !x.explain.Analyze {
+			return nil
+		}
+	}
+	if !vars.PessimisticLockEligible(nil) {
+		return nil
+	}
+	if vars.TxnCtx == nil || !vars.TxnCtx.IsPessimistic || !(vars.IsIsolation(ast.ReadCommitted) || vars.IsIsolation(ast.RepeatableRead)) {
+		return plannererrors.ErrNotSupportedYet.GenWithStackByArgs("SELECT FOR SHARE outside pessimistic READ COMMITTED or REPEATABLE READ transactions")
+	}
+	return nil
+}
+
 func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Executor {
 	if !b.inSelectLockStmt {
 		b.inSelectLockStmt = true
@@ -831,7 +866,7 @@ func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Execu
 	if b.err != nil {
 		return nil
 	}
-	if !b.sctx.GetSessionVars().PessimisticLockEligible() {
+	if !b.sctx.GetSessionVars().PessimisticLockEligible(v.Lock) {
 		// Locking of rows for update using SELECT FOR UPDATE only applies when autocommit
 		// is disabled (either by beginning transaction with START TRANSACTION or by setting
 		// autocommit to 0. If autocommit is enabled, the rows matching the specification are not locked.
@@ -843,6 +878,7 @@ func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Execu
 	e := &SelectLockExec{
 		BaseExecutor:       exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID(), src),
 		Lock:               v.Lock,
+		lockOnFetch:        b.evalSubqueryFirstRow && b.sctx.GetSessionVars().UseSelectForShare(v.Lock),
 		tblID2Handle:       v.TblID2Handle,
 		tblID2PhysTblIDCol: v.TblID2PhysTblIDCol,
 	}
@@ -919,7 +955,8 @@ func (b *executorBuilder) attachAdaptiveLimitController(
 		}
 		outer := skipAdaptiveLimitProjections(indexJoin.Children(0))
 		outerIndexLookup := adaptiveLimitIndexLookupCandidate(outer)
-		if outerIndexLookup == nil && !adaptiveLimitSingleReadEligible(outer) {
+		nestedJoins := adaptiveLimitNestedIndexJoins(outer)
+		if outerIndexLookup == nil && nestedJoins == nil && !adaptiveLimitSingleReadEligible(outer) {
 			return
 		}
 		demandRows := limitPlan.Offset + limitPlan.Count
@@ -942,6 +979,17 @@ func (b *executorBuilder) attachAdaptiveLimitController(
 		}
 		indexJoin.AdaptiveLimitController = controller
 		limitExec.adaptiveLimitController = controller
+		// Each nested join keeps its parent's window supplied, so admission at the
+		// top join also bounds the lookups queued by the joins below it.
+		parent := controller
+		for _, nestedJoin := range nestedJoins {
+			parent = exec.NewAdaptiveLimitNestedJoinController(exec.AdaptiveLimitConfig{
+				DemandRows:         demandRows,
+				InitialOuterWindow: min(initialOuterWindow, uint64(vars.MaxChunkSize)),
+				MaxOuterWindow:     maxOuterWindow,
+			}, parent)
+			nestedJoin.AdaptiveLimitController = parent
+		}
 		return
 	}
 
@@ -1007,6 +1055,29 @@ func adaptiveLimitIndexLookupCandidate(executor exec.Executor) *IndexLookUpExecu
 		return nil
 	}
 	return indexLookup
+}
+
+// adaptiveLimitNestedIndexJoins returns the chain of ordered IndexJoins that feed
+// the outer side of an adaptive IndexJoin, from the one nearest the Limit down to
+// the one that reads a single-read outer input. It returns nil unless every join
+// in the chain keeps its outer order and the chain ends in such a reader.
+func adaptiveLimitNestedIndexJoins(outer exec.Executor) []*join.IndexLookUpJoin {
+	var nestedJoins []*join.IndexLookUpJoin
+	for {
+		nestedJoin, ok := outer.(*join.IndexLookUpJoin)
+		if !ok || nestedJoin == nil {
+			break
+		}
+		if !nestedJoin.AdaptiveLimitEligible || nestedJoin.AdaptiveLimitController != nil {
+			return nil
+		}
+		nestedJoins = append(nestedJoins, nestedJoin)
+		outer = skipAdaptiveLimitProjections(nestedJoin.Children(0))
+	}
+	if len(nestedJoins) == 0 || !adaptiveLimitSingleReadEligible(outer) {
+		return nil
+	}
+	return nestedJoins
 }
 
 func skipAdaptiveLimitProjections(executor exec.Executor) exec.Executor {
@@ -1084,9 +1155,9 @@ func adaptiveLimitIndexLookupMayNeedMergeSort(indexLookup *IndexLookUpExecutor) 
 	if len(indexLookup.idxPlans) == 0 {
 		return true
 	}
-	// Correlated access can rebuild groupedRanges from GroupByColIdxs in Open.
+	// Correlated access can rebuild groupedRanges from GroupByColIdxs and NullsHighColIdxs in Open.
 	indexScan, ok := indexLookup.idxPlans[0].(*physicalop.PhysicalIndexScan)
-	return !ok || len(indexScan.GroupByColIdxs) > 0
+	return !ok || len(indexScan.GroupByColIdxs) > 0 || len(indexScan.NullsHighColIdxs) > 0
 }
 
 func (b *executorBuilder) buildPrepare(v *plannercore.Prepare) exec.Executor {
@@ -1149,6 +1220,7 @@ func (b *executorBuilder) buildShow(v *physicalop.PhysicalShow) exec.Executor {
 		Extended:              v.Extended,
 		Extractor:             v.Extractor,
 		ImportJobID:           v.ImportJobID,
+		RawImportJob:          v.RawImportJob,
 		DistributionJobID:     v.DistributionJobID,
 		ImportGroupKey:        v.ImportGroupKey,
 	}
@@ -1932,6 +2004,11 @@ type bypassDataSourceExecutor interface {
 func (us *UnionScanExec) handleCachedTable(b *executorBuilder, x bypassDataSourceExecutor, vars *variable.SessionVars, startTS uint64) {
 	tbl := x.Table()
 	if tbl.Meta().TableCacheStatusType == model.TableCacheStatusEnable {
+		if err := validateCachedTableSchema(us.Schema()); err != nil {
+			b.err = err
+			return
+		}
+
 		cachedTable := tbl.(table.CachedTable)
 		// Determine whether the cache can be used.
 		leaseDuration := time.Duration(vardef.TableCacheLease.Load()) * time.Second
@@ -1947,6 +2024,15 @@ func (us *UnionScanExec) handleCachedTable(b *executorBuilder, x bypassDataSourc
 			cachedTable.UpdateLockForRead(context.Background(), store, startTS, leaseDuration)
 		}
 	}
+}
+
+func validateCachedTableSchema(schema *expression.Schema) error {
+	for _, col := range schema.Columns {
+		if col.ID == model.ExtraCommitTSID {
+			return table.ErrOptOnCacheTable.GenWithStackByArgs(model.ExtraCommitTSName.O)
+		}
+	}
+	return nil
 }
 
 // buildMergeJoin builds MergeJoinExec executor.
@@ -2918,10 +3004,11 @@ func (b *executorBuilder) buildMemTable(v *physicalop.PhysicalMemTable) exec.Exe
 				BaseExecutor: exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID()),
 				table:        v.Table,
 				retriever: &memtableRetriever{
-					table:      v.Table,
-					columns:    v.Columns,
-					extractor:  v.Extractor,
-					memTracker: memTracker,
+					table:        v.Table,
+					columns:      v.Columns,
+					extractor:    v.Extractor,
+					memTracker:   memTracker,
+					historicalIS: historicalStmtInfoSchema(b.sctx, b.is),
 				},
 			}
 		case strings.ToLower(infoschema.TableTiDBTrx),
@@ -3470,7 +3557,7 @@ func (b *executorBuilder) updateForUpdateTS() error {
 	return err
 }
 
-func (b *executorBuilder) buildAnalyzeIndexPushdown(task plannercore.AnalyzeIndexTask, opts map[ast.AnalyzeOptionType]uint64, autoAnalyze string, planID int) *analyzeTask {
+func (b *executorBuilder) buildAnalyzeIndexPushdown(task plannercore.AnalyzeIndexTask, opts statistics.AnalyzeOptions, autoAnalyze string, planID int) *analyzeTask {
 	job := &statistics.AnalyzeJob{DBName: task.DBName, TableName: task.TableName, PartitionName: task.PartitionName, JobInfo: autoAnalyze + "analyze index " + task.IndexInfo.Name.O}
 	_, offset := timeutil.Zone(b.sctx.GetSessionVars().Location())
 	sc := b.sctx.GetSessionVars().StmtCtx
@@ -3503,11 +3590,11 @@ func (b *executorBuilder) buildAnalyzeIndexPushdown(task plannercore.AnalyzeInde
 		idxInfo:         task.IndexInfo,
 	}
 	topNSize := new(int32)
-	*topNSize = int32(opts[ast.AnalyzeOptNumTopN])
+	*topNSize = int32(opts.Histogram.NumTopN)
 	statsVersion := new(int32)
 	*statsVersion = int32(task.StatsVersion)
 	e.analyzePB.IdxReq = &tipb.AnalyzeIndexReq{
-		BucketSize: int64(opts[ast.AnalyzeOptNumBuckets]),
+		BucketSize: int64(opts.Histogram.NumBuckets),
 		NumColumns: int32(len(task.IndexInfo.Columns)),
 		TopNSize:   topNSize,
 		Version:    statsVersion,
@@ -3516,8 +3603,8 @@ func (b *executorBuilder) buildAnalyzeIndexPushdown(task plannercore.AnalyzeInde
 	if e.isCommonHandle && e.idxInfo.Primary {
 		e.analyzePB.Tp = tipb.AnalyzeType_TypeCommonHandle
 	}
-	depth := int32(opts[ast.AnalyzeOptCMSketchDepth])
-	width := int32(opts[ast.AnalyzeOptCMSketchWidth])
+	depth := int32(opts.CMSketchDepth)
+	width := int32(opts.CMSketchWidth)
 	e.analyzePB.IdxReq.CmsketchDepth = &depth
 	e.analyzePB.IdxReq.CmsketchWidth = &width
 	return &analyzeTask{taskType: idxTask, idxExec: e, job: job}
@@ -3525,13 +3612,11 @@ func (b *executorBuilder) buildAnalyzeIndexPushdown(task plannercore.AnalyzeInde
 
 func (b *executorBuilder) buildAnalyzeSamplingPushdown(
 	task plannercore.AnalyzeColumnsTask,
-	opts map[ast.AnalyzeOptionType]uint64,
+	opts statistics.AnalyzeOptions,
 	schemaForVirtualColEval *expression.Schema,
 	planID int,
+	sampledNDVThreshold int64,
 ) *analyzeTask {
-	if task.V2Options != nil {
-		opts = task.V2Options.FilledOpts
-	}
 	availableIdx := make([]*model.IndexInfo, 0, len(task.Indexes))
 	colGroups := make([]*tipb.AnalyzeColumnGroup, 0, len(task.Indexes))
 	if len(task.Indexes) > 0 {
@@ -3557,7 +3642,7 @@ func (b *executorBuilder) buildAnalyzeSamplingPushdown(
 	failpoint.Inject("injectAnalyzeSnapshot", func(val failpoint.Value) {
 		startTS = uint64(val.(int))
 	})
-	statsHandle := domain.GetDomain(b.sctx).StatsHandle()
+	statsHandle := domain.GetAnalyzeStatsHandle(b.sctx)
 	count, modifyCount, err := statsHandle.StatsMetaCountAndModifyCount(task.TableID.GetStatisticsID())
 	if err != nil {
 		b.err = err
@@ -3571,8 +3656,8 @@ func (b *executorBuilder) buildAnalyzeSamplingPushdown(
 	})
 	sampleRate := new(float64)
 	var sampleRateReason string
-	if opts[ast.AnalyzeOptNumSamples] == 0 {
-		*sampleRate = math.Float64frombits(opts[ast.AnalyzeOptSampleRate])
+	if opts.NumSamples == 0 {
+		*sampleRate = opts.SampleRate
 		if *sampleRate < 0 {
 			*sampleRate, sampleRateReason = b.getAdjustedSampleRate(b.ctx, task)
 			if task.PartitionName != "" {
@@ -3628,8 +3713,8 @@ func (b *executorBuilder) buildAnalyzeSamplingPushdown(
 		baseModifyCnt:           modifyCount,
 	}
 	e.analyzePB.ColReq = &tipb.AnalyzeColumnsReq{
-		BucketSize:   int64(opts[ast.AnalyzeOptNumBuckets]),
-		SampleSize:   int64(opts[ast.AnalyzeOptNumSamples]),
+		BucketSize:   int64(opts.Histogram.NumBuckets),
+		SampleSize:   int64(opts.NumSamples),
 		SampleRate:   sampleRate,
 		SketchSize:   statistics.MaxSketchSize,
 		ColumnsInfo:  util.ColumnsToProto(task.ColsInfo, task.TblInfo.PKIsHandle, false, false),
@@ -3637,7 +3722,7 @@ func (b *executorBuilder) buildAnalyzeSamplingPushdown(
 	}
 	// A rate raised to 1 is still sent, so the job shows it and NDVRATE does not
 	// look unused. TiKV reads every row at 1.
-	if rate, raised := b.chooseNDVRate(task, opts, count, *sampleRate); rate < 1 || raised {
+	if rate, raised := b.chooseNDVRate(task, opts, count, *sampleRate, sampledNDVThreshold); rate < 1 || raised {
 		e.analyzePB.ColReq.NdvRate = &rate
 	}
 	if task.TblInfo != nil {
@@ -3661,11 +3746,10 @@ const minNDVRate = 0.05
 // threshold / rows). Others use full input. TiKV draws the TopN and histogram
 // rows from the rows selected for NDV, so the rate covers sampleRate, or with
 // a fixed sample size that many rows. It also reports whether it raised the rate.
-func (b *executorBuilder) chooseNDVRate(task plannercore.AnalyzeColumnsTask, opts map[ast.AnalyzeOptionType]uint64, count int64, sampleRate float64) (float64, bool) {
-	threshold := vardef.AnalyzeSampledNDVThreshold.Load()
-	rate := math.Float64frombits(opts[ast.AnalyzeOptNDVRate])
+func (b *executorBuilder) chooseNDVRate(task plannercore.AnalyzeColumnsTask, opts statistics.AnalyzeOptions, count int64, sampleRate float64, sampledNDVThreshold int64) (float64, bool) {
+	rate := opts.NDVRate
 	// 1 NDVRATE reads every row whatever the row count, so skip the PD lookup.
-	if threshold == 0 || rate >= 1 {
+	if sampledNDVThreshold == 0 || rate >= 1 {
 		return 1, false
 	}
 	rows := float64(count)
@@ -3673,14 +3757,14 @@ func (b *executorBuilder) chooseNDVRate(task plannercore.AnalyzeColumnsTask, opt
 	if approx, _ := b.getApproximateTableCountFromStorage(b.ctx, task.TableID.GetStatisticsID(), task); statsCountFarBehindPD(rows, approx) {
 		rows = approx
 	}
-	if rows <= float64(threshold) {
+	if rows <= float64(sampledNDVThreshold) {
 		return 1, false
 	}
 	if rate <= 0 {
-		rate = max(minNDVRate, float64(threshold)/rows)
+		rate = max(minNDVRate, float64(sampledNDVThreshold)/rows)
 	}
 	needed := sampleRate
-	if samples := opts[ast.AnalyzeOptNumSamples]; samples > 0 {
+	if samples := opts.NumSamples; samples > 0 {
 		needed = min(1, float64(samples)/rows)
 	}
 	if rate >= needed {
@@ -3711,7 +3795,7 @@ func (b *executorBuilder) chooseNDVRate(task plannercore.AnalyzeColumnsTask, opt
 // So if we don't consider the top-n values, we can keep the sample size at 300*256.
 // But we may take some top-n before building the histogram, so we increase the sample a little.
 func (b *executorBuilder) getAdjustedSampleRate(ctx context.Context, task plannercore.AnalyzeColumnsTask) (sampleRate float64, reason string) {
-	statsHandle := domain.GetDomain(b.sctx).StatsHandle()
+	statsHandle := domain.GetAnalyzeStatsHandle(b.sctx)
 	defaultRate := 0.001
 	if statsHandle == nil {
 		return defaultRate, fmt.Sprintf("statsHandler is nil, use the default-rate=%v", defaultRate)
@@ -3764,15 +3848,16 @@ func (b *executorBuilder) getApproximateTableCountFromStorage(ctx context.Contex
 }
 
 func (b *executorBuilder) buildAnalyze(v *plannercore.Analyze) exec.Executor {
-	gp := domain.GetDomain(b.sctx).StatsHandle().GPool()
+	gp := domain.GetAnalyzeStatsHandle(b.sctx).GPool()
 	e := &AnalyzeExec{
-		BaseExecutor: exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID()),
-		tasks:        make([]*analyzeTask, 0, len(v.ColTasks)+len(v.IdxTasks)),
-		opts:         v.Opts,
-		OptionsMap:   v.OptionsMap,
-		wg:           util.NewWaitGroupPool(gp),
-		gp:           gp,
-		errExitCh:    make(chan struct{}),
+		BaseExecutor:        exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID()),
+		tasks:               make([]*analyzeTask, 0, len(v.ColTasks)+len(v.IdxTasks)),
+		opts:                v.Opts,
+		OptionsMap:          v.OptionsMap,
+		wg:                  util.NewWaitGroupPool(gp),
+		gp:                  gp,
+		errExitCh:           make(chan struct{}),
+		sampledNDVThreshold: v.SampledNDVThreshold,
 	}
 	autoAnalyze := ""
 	if b.sctx.GetSessionVars().InRestrictedSQL {
@@ -3812,14 +3897,16 @@ func (b *executorBuilder) buildAnalyze(v *plannercore.Analyze) exec.Executor {
 			return nil
 		}
 		schema := expression.NewSchema(columns...)
-		e.tasks = append(e.tasks, b.buildAnalyzeSamplingPushdown(task, v.Opts, schema, v.ID()))
+		opts := e.optionsFor(task.TableID.GetStatisticsID())
+		e.tasks = append(e.tasks, b.buildAnalyzeSamplingPushdown(task, opts, schema, v.ID(), v.SampledNDVThreshold))
 		// Other functions may set b.err, so we need to check it here.
 		if b.err != nil {
 			return nil
 		}
 	}
 	for _, task := range v.IdxTasks {
-		e.tasks = append(e.tasks, b.buildAnalyzeIndexPushdown(task, v.Opts, autoAnalyze, v.ID()))
+		opts := e.optionsFor(task.TableID.GetStatisticsID())
+		e.tasks = append(e.tasks, b.buildAnalyzeIndexPushdown(task, opts, autoAnalyze, v.ID()))
 		if b.err != nil {
 			return nil
 		}
@@ -4107,6 +4194,7 @@ func (b *executorBuilder) buildIndexLookUpJoin(v *physicalop.PhysicalIndexJoin) 
 		keyCollators = append(keyCollators, collate.GetCollator(v.InnerJoinKeys[i].RetType.GetCollate()))
 	}
 	readerBuilder.indexJoinKeyUniqueIDs = innerKeyColUniqueIDs
+	readerBuilder.indexJoinPlanID = v.ID()
 	e.OuterCtx.KeyCols = outerKeyCols
 	e.InnerCtx.KeyCols = innerKeyCols
 	e.InnerCtx.KeyColIDs = innerKeyColIDs
@@ -4192,6 +4280,7 @@ func (b *executorBuilder) buildIndexLookUpMergeJoin(v *physicalop.PhysicalIndexM
 		return nil
 	}
 	readerBuilder.indexJoinKeyUniqueIDs = innerKeyColUniqueIDs
+	readerBuilder.indexJoinPlanID = v.ID()
 
 	e := &join.IndexLookUpMergeJoin{
 		BaseExecutor: exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID(), outerExec),
@@ -4303,12 +4392,16 @@ func buildNoRangeTableReader(b *executorBuilder, v *physicalop.PhysicalTableRead
 		tablePlan:                  v.GetTablePlan(),
 		storeType:                  v.StoreType,
 		batchCop:                   v.ReadReqType == physicalop.BatchCop,
+		isFTS:                      ts.HasFullTextIndexPushDown(),
 	}
 	e.buildVirtualColumnInfo()
 
 	if v.StoreType == kv.TiDB && b.sctx.GetSessionVars().User != nil {
 		// User info is used to do privilege check. It is only used in TiDB cluster memory table.
 		e.dagPB.User = &tipb.UserIdentity{
+			// Keep the legacy wire semantics. Older TiDB peers interpret UserHost
+			// as the client hostname and rematch it against their privilege table.
+			// AuthHostname is an account host pattern and must not be sent here.
 			UserName: b.sctx.GetSessionVars().User.Username,
 			UserHost: b.sctx.GetSessionVars().User.Hostname,
 		}
@@ -4509,7 +4602,7 @@ func (b *executorBuilder) buildTableReader(v *physicalop.PhysicalTableReader) ex
 	return ret
 }
 
-func buildIndexRangeForEachPartition(rctx *rangerctx.RangerContext, usedPartitions []table.PhysicalTable, contentPos []int64,
+func (builder *dataReaderBuilder) buildIndexRangeForEachPartition(rctx *rangerctx.RangerContext, usedPartitions []table.PhysicalTable, contentPos []int64,
 	lookUpContent []*join.IndexJoinLookUpContent, indexRanges []*ranger.Range, keyOff2IdxOff []int, cwc *physicalop.ColWithCmpFuncManager,
 ) (map[int64][]*ranger.Range, error) {
 	contentBucket := make(map[int64][]*join.IndexJoinLookUpContent)
@@ -4523,7 +4616,7 @@ func buildIndexRangeForEachPartition(rctx *rangerctx.RangerContext, usedPartitio
 	}
 	nextRange := make(map[int64][]*ranger.Range)
 	for _, p := range usedPartitions {
-		ranges, err := buildRangesForIndexJoin(rctx, contentBucket[p.GetPhysicalID()], indexRanges, keyOff2IdxOff, cwc)
+		ranges, err := builder.buildRangesForIndexJoin(rctx, contentBucket[p.GetPhysicalID()], indexRanges, keyOff2IdxOff, cwc)
 		if err != nil {
 			return nil, err
 		}
@@ -4638,7 +4731,7 @@ func (builder *dataReaderBuilder) buildPartitionedTableReaderKVRangesForIndexJoi
 		}
 		if canLocateByKey {
 			for pid, contents := range contentsByPID {
-				tmp, err := buildKvRangesForIndexJoin(dctx, rctx, pid, -1, contents, indexRanges, keyOff2IdxOff, cwc, kvRangeMemTracker, interruptSignal)
+				tmp, err := builder.buildKvRangesForIndexJoin(dctx, rctx, pid, -1, contents, indexRanges, keyOff2IdxOff, cwc, kvRangeMemTracker, interruptSignal)
 				if err != nil {
 					return nil, err
 				}
@@ -4646,7 +4739,7 @@ func (builder *dataReaderBuilder) buildPartitionedTableReaderKVRangesForIndexJoi
 			}
 		} else {
 			for _, p := range usedPartitionList {
-				tmp, err := buildKvRangesForIndexJoin(dctx, rctx, p.GetPhysicalID(), -1, lookUpContents, indexRanges, keyOff2IdxOff, cwc, kvRangeMemTracker, interruptSignal)
+				tmp, err := builder.buildKvRangesForIndexJoin(dctx, rctx, p.GetPhysicalID(), -1, lookUpContents, indexRanges, keyOff2IdxOff, cwc, kvRangeMemTracker, interruptSignal)
 				if err != nil {
 					return nil, err
 				}
@@ -4717,7 +4810,7 @@ func (builder *dataReaderBuilder) buildIndexJoinPartitionRanges(
 		canPrune:   canPrune,
 	}
 	if canPrune {
-		rangeMap, err := buildIndexRangeForEachPartition(rctx, usedPartition, contentPos, lookUpContents, indexRanges, keyOff2IdxOff, cwc)
+		rangeMap, err := builder.buildIndexRangeForEachPartition(rctx, usedPartition, contentPos, lookUpContents, indexRanges, keyOff2IdxOff, cwc)
 		if err != nil {
 			return nil, err
 		}
@@ -4725,7 +4818,7 @@ func (builder *dataReaderBuilder) buildIndexJoinPartitionRanges(
 		res.ranges = indexRanges
 		return res, nil
 	}
-	ranges, err := buildRangesForIndexJoin(rctx, lookUpContents, indexRanges, keyOff2IdxOff, cwc)
+	ranges, err := builder.buildRangesForIndexJoin(rctx, lookUpContents, indexRanges, keyOff2IdxOff, cwc)
 	if err != nil {
 		return nil, err
 	}
@@ -5367,6 +5460,7 @@ type dataReaderBuilder struct {
 	selectResultHook // for testing
 	// indexJoinKeyUniqueIDs records the inner join key unique IDs for index join inner build.
 	indexJoinKeyUniqueIDs []int64
+	indexJoinPlanID       int
 	once                  *dataReaderBuilderOnce
 }
 
@@ -5398,6 +5492,7 @@ func (builder *dataReaderBuilder) cloneForIndexJoinBuild() *dataReaderBuilder {
 		executorBuilder:       &clonedExecBuilder,
 		selectResultHook:      builder.selectResultHook,
 		indexJoinKeyUniqueIDs: builder.indexJoinKeyUniqueIDs,
+		indexJoinPlanID:       builder.indexJoinPlanID,
 		once:                  builder.once,
 	}
 }
@@ -5582,6 +5677,7 @@ func (builder *dataReaderBuilder) buildUnionScanForIndexJoin(ctx context.Context
 		return nil, err
 	}
 	childBuilder.indexJoinKeyUniqueIDs = builder.indexJoinKeyUniqueIDs
+	childBuilder.indexJoinPlanID = builder.indexJoinPlanID
 
 	reader, err := childBuilder.BuildExecutorForIndexJoin(ctx, values, indexRanges, keyOff2IdxOff, cwc, canReorderHandles, memTracker, interruptSignal)
 	if err != nil {
@@ -5615,7 +5711,7 @@ func (builder *dataReaderBuilder) buildTableReaderForIndexJoin(ctx context.Conte
 	tbInfo := e.table.Meta()
 	if tbInfo.GetPartitionInfo() == nil || !builder.sctx.GetSessionVars().StmtCtx.UseDynamicPartitionPrune() {
 		if v.IsCommonHandle {
-			kvRanges, err := buildKvRangesForIndexJoin(e.dctx, e.rctx, getPhysicalTableID(e.table), -1, lookUpContents, indexRanges, keyOff2IdxOff, cwc, memTracker, interruptSignal)
+			kvRanges, err := builder.buildKvRangesForIndexJoin(e.dctx, e.rctx, getPhysicalTableID(e.table), -1, lookUpContents, indexRanges, keyOff2IdxOff, cwc, memTracker, interruptSignal)
 			if err != nil {
 				return nil, err
 			}
@@ -5789,7 +5885,7 @@ func (builder *dataReaderBuilder) buildIndexReaderForIndexJoin(ctx context.Conte
 	}
 	tbInfo := e.table.Meta()
 	if tbInfo.GetPartitionInfo() == nil || !builder.sctx.GetSessionVars().StmtCtx.UseDynamicPartitionPrune() {
-		kvRanges, err := buildKvRangesForIndexJoin(e.dctx, e.rctx, e.physicalTableID, e.index.ID, lookUpContents, indexRanges, keyOff2IdxOff, cwc, memoryTracker, interruptSignal)
+		kvRanges, err := builder.buildKvRangesForIndexJoin(e.dctx, e.rctx, e.physicalTableID, e.index.ID, lookUpContents, indexRanges, keyOff2IdxOff, cwc, memoryTracker, interruptSignal)
 		if err != nil {
 			return nil, err
 		}
@@ -5804,7 +5900,7 @@ func (builder *dataReaderBuilder) buildIndexReaderForIndexJoin(ctx context.Conte
 		if err != nil {
 			return nil, err
 		}
-		if e.ranges, err = buildRangesForIndexJoin(e.rctx, lookUpContents, indexRanges, keyOff2IdxOff, cwc); err != nil {
+		if e.ranges, err = builder.buildRangesForIndexJoin(e.rctx, lookUpContents, indexRanges, keyOff2IdxOff, cwc); err != nil {
 			return nil, err
 		}
 		if err := exec.Open(ctx, e); err != nil {
@@ -5846,7 +5942,7 @@ func (builder *dataReaderBuilder) buildIndexLookUpReaderForIndexJoin(ctx context
 
 	tbInfo := e.table.Meta()
 	if tbInfo.GetPartitionInfo() == nil || !builder.sctx.GetSessionVars().StmtCtx.UseDynamicPartitionPrune() {
-		kvRange, err := buildKvRangesForIndexJoin(e.dctx, e.rctx, getPhysicalTableID(e.table), e.index.ID, lookUpContents, indexRanges, keyOff2IdxOff, cwc, memTracker, interruptSignal)
+		kvRange, err := builder.buildKvRangesForIndexJoin(e.dctx, e.rctx, getPhysicalTableID(e.table), e.index.ID, lookUpContents, indexRanges, keyOff2IdxOff, cwc, memTracker, interruptSignal)
 		if err != nil {
 			return nil, err
 		}
@@ -5865,7 +5961,7 @@ func (builder *dataReaderBuilder) buildIndexLookUpReaderForIndexJoin(ctx context
 		if err != nil {
 			return nil, err
 		}
-		e.ranges, err = buildRangesForIndexJoin(e.rctx, lookUpContents, indexRanges, keyOff2IdxOff, cwc)
+		e.ranges, err = builder.buildRangesForIndexJoin(e.rctx, lookUpContents, indexRanges, keyOff2IdxOff, cwc)
 		if err != nil {
 			return nil, err
 		}
@@ -5935,12 +6031,15 @@ func (builder *dataReaderBuilder) buildProjectionForIndexJoin(
 }
 
 // buildRangesForIndexJoin builds kv ranges for index join when the inner plan is index scan plan.
-func buildRangesForIndexJoin(rctx *rangerctx.RangerContext, lookUpContents []*join.IndexJoinLookUpContent,
+func (builder *dataReaderBuilder) buildRangesForIndexJoin(rctx *rangerctx.RangerContext, lookUpContents []*join.IndexJoinLookUpContent,
 	ranges []*ranger.Range, keyOff2IdxOff []int, cwc *physicalop.ColWithCmpFuncManager,
 ) ([]*ranger.Range, error) {
 	retRanges := make([]*ranger.Range, 0, len(ranges)*len(lookUpContents))
 	lastPos := len(ranges[0].LowVal) - 1
 	tmpDatumRanges := make([]*ranger.Range, 0, len(lookUpContents))
+	if cwc != nil {
+		builder.sctx.GetSessionVars().StmtCtx.RuntimeStatsColl.RecordIndexJoinRangeRows(builder.indexJoinPlanID, len(lookUpContents))
+	}
 	for _, content := range lookUpContents {
 		for _, ran := range ranges {
 			for keyOff, idxOff := range keyOff2IdxOff {
@@ -5979,7 +6078,7 @@ func buildRangesForIndexJoin(rctx *rangerctx.RangerContext, lookUpContents []*jo
 }
 
 // buildKvRangesForIndexJoin builds kv ranges for index join when the inner plan is index scan plan.
-func buildKvRangesForIndexJoin(dctx *distsqlctx.DistSQLContext, pctx *rangerctx.RangerContext, tableID, indexID int64, lookUpContents []*join.IndexJoinLookUpContent,
+func (builder *dataReaderBuilder) buildKvRangesForIndexJoin(dctx *distsqlctx.DistSQLContext, pctx *rangerctx.RangerContext, tableID, indexID int64, lookUpContents []*join.IndexJoinLookUpContent,
 	ranges []*ranger.Range, keyOff2IdxOff []int, cwc *physicalop.ColWithCmpFuncManager, memTracker *memory.Tracker, interruptSignal *atomic.Value,
 ) (_ []kv.KeyRange, err error) {
 	kvRanges := make([]kv.KeyRange, 0, len(ranges)*len(lookUpContents))
@@ -5988,6 +6087,9 @@ func buildKvRangesForIndexJoin(dctx *distsqlctx.DistSQLContext, pctx *rangerctx.
 	}
 	lastPos := len(ranges[0].LowVal) - 1
 	tmpDatumRanges := make([]*ranger.Range, 0, len(lookUpContents))
+	if cwc != nil {
+		builder.sctx.GetSessionVars().StmtCtx.RuntimeStatsColl.RecordIndexJoinRangeRows(builder.indexJoinPlanID, len(lookUpContents))
+	}
 	for _, content := range lookUpContents {
 		for _, ran := range ranges {
 			for keyOff, idxOff := range keyOff2IdxOff {
@@ -6250,11 +6352,13 @@ func (b *executorBuilder) buildBatchPointGet(plan *physicalop.BatchPointGetPlan)
 		keepOrder:          plan.KeepOrder,
 		desc:               plan.Desc,
 		lock:               plan.Lock,
-		waitTime:           plan.LockWaitTime,
+		inShareMode:        plan.InShareMode,
+		waitTime:           physicalop.ResolveLockWaitTime(plan.LockWaitTime, b.sctx.GetSessionVars().LockWaitTimeout),
 		columns:            plan.Columns,
 		handles:            handles,
 		idxVals:            plan.IndexValues,
 		partitionNames:     plan.PartitionNames,
+		MaskingExprs:       plan.MaskingExprs,
 	}
 
 	e.snapshot, err = b.getSnapshot()
@@ -6291,6 +6395,10 @@ func (b *executorBuilder) buildBatchPointGet(plan *physicalop.BatchPointGetPlan)
 		return nil
 	}
 	if plan.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
+		if err := validateCachedTableSchema(plan.Schema()); err != nil {
+			b.err = err
+			return nil
+		}
 		if cacheTable := b.getCacheTable(plan.TblInfo, snapshotTS); cacheTable != nil {
 			e.snapshot = cacheTableSnapshot{e.snapshot, cacheTable}
 		}

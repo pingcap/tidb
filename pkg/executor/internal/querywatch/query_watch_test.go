@@ -22,11 +22,14 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	mysql "github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
 )
 
@@ -218,4 +221,147 @@ func TestQueryWatchIssue56897(t *testing.T) {
 	require.Nil(t, err)
 	_, err = tk.Exec("use mysql")
 	require.Nil(t, err)
+}
+
+func TestAutocommitWriteRunaway(t *testing.T) {
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/resourcegroup/runaway/FastRunawayGC", "return(1)")
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table watched (id int)")
+	require.ErrorContains(t, tk.QueryToErr("query watch add action kill sql text plan to 'insert into test.watched values (1)'"), "no plan digest")
+	tk.MustExec("insert into watched values (10),(11),(20)")
+	exactStatements := []string{
+		"insert into watched values (6)",
+		"replace into watched values (6)",
+		"update watched set id = 12 where id = 11",
+		"delete from watched where id >= 10 order by id limit 1",
+	}
+	for _, sql := range exactStatements {
+		tk.MustQuery("query watch add action kill sql text exact to '" + sql + "'")
+	}
+	tk.EventuallyMustQueryAndCheck("select count(*) from information_schema.runaway_watches where watch = 'Exact'", nil, testkit.Rows("4"), 10*time.Second, 100*time.Millisecond)
+	for _, sql := range exactStatements {
+		tk.MustGetErrCode(sql, mysql.ErrResourceGroupQueryRunawayQuarantine)
+	}
+	tk.MustExec("delete from watched where id >= 20 order by id limit 1")
+	tk.MustQuery("select id from watched order by id").Check(testkit.Rows("10", "11"))
+	tk.MustExec("delete from watched where id >= 10 order by id limit 2")
+	tk.MustQuery("select count(*) from watched").Check(testkit.Rows("0"))
+	tk.MustExec("replace into watched values (7)")
+	tk.MustQuery("query watch add action kill sql text exact to 'delete from watched where id = ? limit 1'")
+	tk.EventuallyMustQueryAndCheck("select count(*) from information_schema.runaway_watches where watch = 'Exact'", nil, testkit.Rows("5"), 10*time.Second, 100*time.Millisecond)
+	tk.MustExec("prepare del from 'delete from watched where id = ? limit 1'")
+	tk.MustExec("set @id=7")
+	tk.MustGetErrCode("execute del using @id", mysql.ErrResourceGroupQueryRunawayQuarantine)
+	tk.MustQuery("query watch add action kill sql text similar to 'insert into watched values (1)'")
+	tk.EventuallyMustQueryAndCheck("select count(*) from information_schema.runaway_watches where watch = 'Similar'", nil, testkit.Rows("1"), 10*time.Second, 100*time.Millisecond)
+	tk.MustGetErrCode("insert into watched values (2)", mysql.ErrResourceGroupQueryRunawayQuarantine)
+	tk.MustExec("set tidb_batch_commit=on")
+	tk.MustGetErrCode("insert into watched values (8)", mysql.ErrResourceGroupQueryRunawayQuarantine)
+	tk.MustExec("set tidb_batch_commit=off")
+	tk.MustExec("prepare w from 'insert into watched values (?)'")
+	tk.MustExec("set @id=3")
+	tk.MustGetErrCode("execute w using @id", mysql.ErrResourceGroupQueryRunawayQuarantine)
+	tk.MustExec("begin")
+	tk.MustExec("insert into watched values (4)")
+	tk.MustExec("commit")
+	tk.MustExec("set autocommit=0")
+	tk.MustExec("insert into watched values (5)")
+	tk.MustExec("commit")
+	tk.MustQuery("select id from watched order by id").Check(testkit.Rows("4", "5", "7"))
+	tk.MustExec("set autocommit=1")
+	tk.MustQuery("query watch add action dryrun sql text plan to 'select * from watched'")
+	if kerneltype.IsClassic() {
+		t.Run("processed keys across readers", func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table src (id int primary key)")
+			tk.MustExec("create table dst (id int)")
+			tk.MustExec("insert into src with recursive s(n) as (select 1 union all select n+1 from s where n < 60) select n from s")
+			tk.MustExec("create resource group runaway_keys_rg ru_per_sec=10000 query_limit=(processed_keys=100 action=kill)")
+			tk.MustExec("set resource group runaway_keys_rg")
+			tk.MustExec("set @saved_collect = @@tidb_enable_collect_execution_info")
+			defer tk.MustExec("set @@tidb_enable_collect_execution_info = @saved_collect")
+			for _, mode := range []string{"on", "off"} {
+				tk.MustExec("set @@tidb_enable_collect_execution_info = " + mode)
+				tk.MustExec("insert into dst select id from src")
+				tk.MustGetErrCode("insert into dst select id from src union all select id from src", mysql.ErrResourceGroupQueryRunawayInterrupted)
+			}
+			tk.MustExec("set resource group default")
+			tk.MustQuery("select count(*) from dst").Check(testkit.Rows("120"))
+		})
+
+		t.Run("processed keys during optimization", func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table scalar_src (id int primary key)")
+			tk.MustExec("create table scalar_dst (v int)")
+			tk.MustExec("insert into scalar_src with recursive s(n) as (select 1 union all select n+1 from s where n < 120) select n from s")
+			tk.MustExec("create resource group scalar_rg ru_per_sec=10000 query_limit=(processed_keys=100 action=kill)")
+			tk.MustExec("set resource group scalar_rg")
+			tk.MustExec("set @saved_collect = @@tidb_enable_collect_execution_info")
+			defer tk.MustExec("set @@tidb_enable_collect_execution_info = @saved_collect")
+			for _, mode := range []string{"on", "off"} {
+				tk.MustExec("set @@tidb_enable_collect_execution_info = " + mode)
+				// Ordinary reads and explicit transactions retain the legacy
+				// behavior. Only buffered writes count scans with collection off.
+				if mode == "off" {
+					tk.MustQuery("select sum(id) from scalar_src").Check(testkit.Rows("7260"))
+					tk.MustExec("begin")
+					tk.MustExec("insert into scalar_dst select id from scalar_src")
+					tk.MustExec("rollback")
+				} else {
+					require.ErrorContains(t, tk.QueryToErr("select sum(id) from scalar_src"), "ProcessedKeys = 120(100)")
+				}
+				tk.MustGetErrCode("insert into scalar_dst values ((select sum(id) from scalar_src))", mysql.ErrResourceGroupQueryRunawayInterrupted)
+				// Combine 60 keys from optimization and 60 from execution.
+				tk.MustGetErrCode("insert into scalar_dst select (select sum(id) from scalar_src where id <= 60) from scalar_src where id > 60", mysql.ErrResourceGroupQueryRunawayInterrupted)
+				tk.MustQuery("select * from scalar_dst").Check(testkit.Rows())
+				// A scan of 60 keys is below the limit and must only be counted once.
+				tk.MustExec("insert into scalar_dst values ((select sum(id) from scalar_src where id <= 60))")
+				tk.MustQuery("select * from scalar_dst").Check(testkit.Rows("1830"))
+				tk.MustExec("truncate table scalar_dst")
+			}
+		})
+
+		t.Run("multi-table delete with batch delete enabled", func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table a (id int primary key, v varbinary(1000), index(v))")
+			tk.MustExec("create table b like a")
+			tk.MustExec("insert into a with recursive s(n) as (select 1 union all select n+1 from s where n < 20) select n, repeat('x', 980) from s")
+			tk.MustExec("insert into b select * from a")
+			tk.MustExec("create resource group delete_rg ru_per_sec=10000 query_limit=(ru=20 action=kill)")
+			tk.MustExec("set @saved_batch = @@global.tidb_enable_batch_dml")
+			tk.MustExec("set global tidb_enable_batch_dml=on")
+			defer tk.MustExec("set global tidb_enable_batch_dml = @saved_batch")
+			tk.MustExec("set tidb_batch_delete=on, tidb_dml_batch_size=5")
+			tk.MustExec("set resource group delete_rg")
+			err := tk.ExecToErr("delete a, b from a join b on a.id = b.id")
+			require.ErrorContains(t, err, "estimated commit WRU")
+			tk.MustExec("set resource group default")
+			tk.MustQuery("select (select count(*) from a), (select count(*) from b)").Check(testkit.Rows("20 20"))
+		})
+
+		tk.MustExec("create resource group runaway_bulk_rg ru_per_sec=10000 query_limit=(ru=10 action=kill)")
+		tk.MustExec("create table bulk_watched (id int primary key, v blob)")
+		tk.MustExec("set resource group runaway_bulk_rg")
+		tk.MustExec("set tidb_batch_commit=on")
+		tk.MustGetErrCode("insert into bulk_watched values (1, repeat('a', 60000))", mysql.ErrResourceGroupQueryRunawayInterrupted)
+		tk.MustExec("insert into bulk_watched values (2, 'a')")
+		tk.MustExec("set tidb_batch_commit=off")
+		tk.MustExec("create resource group runaway_switch_rg ru_per_sec=10000 query_limit=(ru=10 action=switch_group(default))")
+		tk.MustExec("set resource group runaway_switch_rg")
+		sql := "update bulk_watched set v=repeat('private', 8000) where id=2"
+		tk.MustExec(sql)
+		normalized, _ := parser.NormalizeDigest(sql)
+		tk.EventuallyMustQueryAndCheck("select match_type, action, sample_sql from mysql.tidb_runaway_queries where resource_group_name='runaway_switch_rg'", nil,
+			testkit.RowsWithSep("|", "identify|switchgroup(default)|"+normalized), 10*time.Second, 100*time.Millisecond)
+		tk.MustExec("set resource group runaway_bulk_rg")
+		tk.MustExec("set tidb_dml_type='bulk'")
+		tk.MustExec("set tidb_constraint_check_in_place=on")
+		tk.MustGetErrCode("insert into bulk_watched values (3, repeat('a', 60000))", mysql.ErrResourceGroupQueryRunawayInterrupted)
+		tk.MustQuery("select id from bulk_watched").Check(testkit.Rows("2"))
+	}
 }

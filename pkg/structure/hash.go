@@ -42,8 +42,13 @@ func (t *TxStructure) HSet(key []byte, field []byte, value []byte) error {
 
 // HGet gets the value of a hash field.
 func (t *TxStructure) HGet(key []byte, field []byte) ([]byte, error) {
+	return t.HGetWithContext(context.TODO(), key, field)
+}
+
+// HGetWithContext gets the value of a hash field using the caller's context.
+func (t *TxStructure) HGetWithContext(ctx context.Context, key []byte, field []byte) ([]byte, error) {
 	dataKey := t.encodeHashDataKey(key, field)
-	value, err := kv.GetValue(context.TODO(), t.reader, dataKey)
+	value, err := kv.GetValue(ctx, t.reader, dataKey)
 	if kv.ErrNotExist.Equal(err) {
 		err = nil
 	}

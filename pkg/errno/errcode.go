@@ -866,6 +866,7 @@ const (
 	ErrPKIndexCantBeInvisible                                = 3522
 	ErrGrantRole                                             = 3523
 	ErrRoleNotGranted                                        = 3530
+	ErrSRSNotFound                                           = 3548
 	ErrAccessSysDBRejected                                   = 3552
 	ErrLockAcquireFailAndNoWaitSet                           = 3572
 	ErrCTERecursiveRequiresUnion                             = 3573
@@ -916,6 +917,7 @@ const (
 	ErrSpatialFunctionalIndex                                = 3760
 	ErrWrongKeyColumnFunctionalIndex                         = 3761
 	ErrFunctionalIndexOnField                                = 3762
+	ErrGeneratedColumnNamedFunctionIsNotAllowed              = 3763
 	ErrGeneratedColumnRowValueIsNotAllowed                   = 3764
 	ErrDefValGeneratedNamedFunctionIsNotAllowed              = 3770
 	ErrFKIncompatibleColumns                                 = 3780
@@ -1144,6 +1146,7 @@ const (
 	ErrPlacementPolicyNotExists           = 8239
 	ErrPlacementPolicyWithDirectOption    = 8240
 	ErrPlacementPolicyInUse               = 8241
+	ErrAccessDeniedToMaskedColumn         = 8278
 	ErrOptOnCacheTable                    = 8242
 	ErrHTTPServiceError                   = 8243
 	ErrPartitionColumnStatsMissing        = 8244
@@ -1186,6 +1189,14 @@ const (
 	ErrModifyColumnReferencedByPartialCondition = 8272
 	ErrCheckPartialIndexWithoutFastCheck        = 8273
 	ErrMaxKeysReadExceeded                      = 8274
+
+	// Affinity table group errors.
+	ErrAffinityTableGroupExists       = 8279
+	ErrAffinityTableGroupNotExists    = 8280
+	ErrAffinityTableGroupUnavailable  = 8281
+	ErrInvalidAffinityTableGroup      = 8282
+	ErrAffinityTableGroupIDBudget     = 8283
+	ErrAffinityTableGroupInconsistent = 8284
 
 	// [8800, 8900) are reserved for a downstream fork
 

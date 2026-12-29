@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -867,6 +868,7 @@ func attach2Task4NominalSort(pp base.PhysicalPlan, tasks ...base.Task) base.Task
 }
 
 func getPushedDownTopN(p *physicalop.PhysicalTopN, childPlan base.PhysicalPlan, storeTp kv.StoreType) (topN, newGlobalTopN *physicalop.PhysicalTopN) {
+	p.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix56318, "ON")
 	fixValue := fixcontrol.GetBoolWithDefault(p.SCtx().GetSessionVars().GetOptimizerFixControlMap(), fixcontrol.Fix56318, true)
 	// HeavyFunctionOptimize: if TopN's ByItems is a HeavyFunction (currently mainly for Vector Search), we will change
 	// the ByItems in order to reuse the function result.
@@ -883,6 +885,9 @@ func getPushedDownTopN(p *physicalop.PhysicalTopN, childPlan base.PhysicalPlan, 
 		}
 		newGlobalTopN = x.(*physicalop.PhysicalTopN)
 		// the projecton's construction cannot be create if the AllowProjectionPushDown is disable.
+		if storeTp == kv.TiKV {
+			p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptProjectionPushDown)
+		}
 		if storeTp == kv.TiKV && !p.SCtx().GetSessionVars().AllowProjectionPushDown {
 			newGlobalTopN = nil
 		}
@@ -1226,7 +1231,7 @@ func pushLimitDownToTiDBCop(p *physicalop.PhysicalTopN, copTsk *physicalop.CopTa
 	if tblScan.HandleCols == nil {
 		return nil, false
 	}
-	if len(colsProp.SortItems) != 1 || !colsProp.SortItems[0].Col.Equal(p.SCtx().GetExprCtx().GetEvalCtx(), tblScan.HandleCols.GetCol(0)) {
+	if len(colsProp.SortItems) != 1 || colsProp.SortItems[0].NullsHigh || !colsProp.SortItems[0].Col.Equal(p.SCtx().GetExprCtx().GetEvalCtx(), tblScan.HandleCols.GetCol(0)) {
 		return nil, false
 	}
 	if selOnTblScan != nil && tblScan.StatsInfo().RowCount > 0 {
@@ -1527,17 +1532,21 @@ func attach2Task4PhysicalProjection(pp base.PhysicalPlan, tasks ...base.Task) ba
 					cop.FinishIndexPlan()
 				}
 			}
+			if cop.SkipScan {
+				setSkipScanRows(p, cop.Plan().StatsCount())
+			}
 			copTask := attachPlan2Task(p, cop)
 			return copTask
 		}
 	} else if mpp, ok := t.(*physicalop.MppTask); ok {
 		if expression.CanExprsPushDown(util.GetPushDownCtx(p.SCtx()), p.Exprs, kv.TiFlash) {
-			p.SetChildren(mpp.Plan())
-			mpp.SetPlan(p)
-			return mpp
+			return p.Attach2MPPTask(mpp)
 		}
 	}
 	t = t.ConvertToRootTask(p.SCtx())
+	if p.RequiresSkipScan() {
+		setSkipScanRows(p, t.Plan().StatsCount())
+	}
 	t = attachPlan2Task(p, t)
 	return t
 }
@@ -1549,8 +1558,7 @@ func attach2Task4PhysicalExpand(pp base.PhysicalPlan, tasks ...base.Task) base.T
 	// current expand can only be run in MPP TiFlash mode or Root Tidb mode.
 	// if expr inside could not be pushed down to tiFlash, it will error in converting to pb side.
 	if mpp, ok := t.(*physicalop.MppTask); ok {
-		p.SetChildren(mpp.Plan())
-		mpp.SetPlan(p)
+		p.Attach2MPPTask(mpp)
 		return mpp
 	}
 	// For root task
@@ -1708,6 +1716,7 @@ func attach2Task4PhysicalStreamAgg(pp base.PhysicalPlan, tasks ...base.Task) bas
 	p := pp.(*physicalop.PhysicalStreamAgg)
 	t := tasks[0].Copy()
 	if cop, ok := t.(*physicalop.CopTask); ok {
+		skip := cop.SkipScan
 		// We should not push agg down across
 		//  1. double read, since the data of second read is ordered by handle instead of index. The `extraHandleCol` is added
 		//     if the double read needs to keep order. So we just use it to decided
@@ -1715,6 +1724,9 @@ func attach2Task4PhysicalStreamAgg(pp base.PhysicalPlan, tasks ...base.Task) bas
 		//  2. the case that there's filters should be calculated on TiDB side.
 		//  3. the case of index merge
 		if (cop.IndexPlan != nil && cop.TablePlan != nil && cop.KeepOrder) || len(cop.RootTaskConds) > 0 || len(cop.IdxMergePartPlans) > 0 {
+			if skip {
+				return base.InvalidTask
+			}
 			t = cop.ConvertToRootTask(p.SCtx())
 			attachPlan2Task(p, t)
 		} else {
@@ -1724,7 +1736,13 @@ func attach2Task4PhysicalStreamAgg(pp base.PhysicalPlan, tasks ...base.Task) bas
 				return base.InvalidTask
 			}
 			partialAgg, finalAgg := p.NewPartialAggregate(storeType, false)
+			if skip && partialAgg == nil {
+				return base.InvalidTask
+			}
 			if partialAgg != nil {
+				if skip && partialAgg.StatsCount() > cop.Plan().StatsCount() {
+					setSkipScanRows(partialAgg, cop.Plan().StatsCount())
+				}
 				if cop.TablePlan != nil {
 					cop.FinishIndexPlan()
 					// the partialAgg attachment didn't follow the attachPlan2Task function, so here we actively call
@@ -1760,6 +1778,23 @@ func attach2Task4PhysicalStreamAgg(pp base.PhysicalPlan, tasks ...base.Task) bas
 		attachPlan2Task(p, t)
 	}
 	return t
+}
+
+// setSkipScanRows updates the row estimate and caps existing NDVs at the new row count.
+// DataSource and partial aggregation can both emit more rows than estimated when
+// the same grouping prefix appears in multiple Regions.
+func setSkipScanRows(plan base.PhysicalPlan, rows float64) {
+	stats := *plan.StatsInfo()
+	stats.RowCount = rows
+	stats.ColNDVs = make(map[int64]float64, len(stats.ColNDVs))
+	for id, ndv := range plan.StatsInfo().ColNDVs {
+		stats.ColNDVs[id] = min(ndv, rows)
+	}
+	stats.GroupNDVs = append([]property.GroupNDV(nil), stats.GroupNDVs...)
+	for i := range stats.GroupNDVs {
+		stats.GroupNDVs[i].NDV = min(stats.GroupNDVs[i].NDV, rows)
+	}
+	plan.SetStats(&stats)
 }
 
 func attach2TaskForMpp1Phase(p *physicalop.PhysicalHashAgg, mpp *physicalop.MppTask) base.Task {
@@ -1988,7 +2023,7 @@ func adjust3StagePhaseAgg(p *physicalop.PhysicalHashAgg, partialAgg, finalAgg ba
 	physicalExpand.Schema().Append(groupingIDCol.(*expression.Column))
 	physicalExpand.GroupingIDCol = groupingIDCol.(*expression.Column)
 	// attach PhysicalExpand to mpp
-	attachPlan2Task(physicalExpand, mpp)
+	physicalExpand.Attach2MPPTask(mpp)
 
 	// having group sets
 	clonedAgg, err := finalAgg.Clone(p.SCtx())

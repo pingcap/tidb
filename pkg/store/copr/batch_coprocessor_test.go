@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/store/driver/backoff"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -212,7 +213,12 @@ func TestConsistentHash(t *testing.T) {
 	}
 }
 
-func TestDispatchPolicyRR(t *testing.T) {
+func TestTiFlashDispatch(t *testing.T) {
+	t.Run("RoundRobin", testDispatchPolicyRR)
+	t.Run("UseColumnarFTSConfig", testUseColumnarFTSConfig)
+}
+
+func testDispatchPolicyRR(t *testing.T) {
 	allAddrs := generateDifferentAddrs(100)
 	for range 100 {
 		regCnt := rand.Intn(10000)
@@ -583,5 +589,19 @@ func TestCheckAliveStore(t *testing.T) {
 			nil, tiflash.ClosestReplicas, 2, tasks, minReplicaNum, maxAllowedRemote)
 		require.True(t, needRetry)
 		require.Equal(t, 3, len(invalidRegions))
+	}
+}
+
+func testUseColumnarFTSConfig(t *testing.T) {
+	for _, autoScaler := range []bool{false, true} {
+		for _, columnar := range []bool{false, true} {
+			for _, columnarFTS := range []bool{false, true} {
+				for _, fts := range []bool{false, true} {
+					cfg := &config.Config{UseAutoScaler: autoScaler, UseColumnar: columnar, UseColumnarFTS: columnarFTS}
+					want := autoScaler && (!columnar || (fts && !columnarFTS))
+					require.Equal(t, want, shouldDispatchToAutoScalerForDisaggregatedTiFlash(cfg, fts), "%+v fts=%v", cfg, fts)
+				}
+			}
+		}
 	}
 }

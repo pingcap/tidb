@@ -214,11 +214,13 @@ func (e *DDLJobRetriever) appendJobToChunk(req *chunk.Chunk, job *model.Job, che
 			// For running rename table jobs, we use old table name stored in job
 			// since TableInfo is not set yet. So we extract the new table name from
 			// job args for consistent output.
-			if arg, err := model.GetRenameTableArgs(job); err == nil && len(arg.NewTableName.L) > 0 {
+			if arg, err := model.GetRenameTableArgs(job); err == nil && arg != nil && len(arg.NewTableName.L) > 0 {
 				tableName = arg.NewTableName.L
 			}
 		}
-		if job.BinlogInfo.MultipleTableInfos != nil {
+		// ALTER targets the base table. Dependent MVs and logs in the job history
+		// must not change its displayed name or the table used for privilege checks.
+		if job.BinlogInfo.MultipleTableInfos != nil && job.Type != model.ActionModifyColumn && job.Type != model.ActionMultiSchemaChange {
 			tablenames := new(strings.Builder)
 			for i, affect := range job.BinlogInfo.MultipleTableInfos {
 				if i > 0 {
