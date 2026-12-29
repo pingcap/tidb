@@ -16,6 +16,7 @@ package main
 
 import (
 	"bytes"
+	"go/build"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -111,6 +112,15 @@ func TestExisting(t *testing.T) {
 	if !reflect.DeepEqual(tests, []string{"TestExisting"}) {
 		t.Fatalf("expected deletion inside body to select TestExisting, got %v", tests)
 	}
+
+	// Deleting the first statement in TestExisting anchors on the opening line (line 7).
+	tests, _, err = extractChangedTestsFromFile(path, hunkChanges{pureDeletes: []int{7}}, tags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(tests, []string{"TestExisting"}) {
+		t.Fatalf("expected deletion on opening line to select TestExisting, got %v", tests)
+	}
 }
 
 func TestBuildConstraintEvaluation(t *testing.T) {
@@ -127,6 +137,13 @@ func TestBuildConstraintEvaluation(t *testing.T) {
 	tests, skipped, err := extractChangedTestsFromFile(rtPath, hunkChanges{modified: []int{21}}, tags)
 	if err != nil || !skipped || len(tests) != 0 {
 		t.Fatalf("expected realtikv after long header to skip, got tests=%v skipped=%v err=%v", tests, skipped, err)
+	}
+
+	// 1b. //go:build realtikv MUST still be skipped even when --tags includes realtikv.
+	rtTags := buildTagSet("intest,realtikv")
+	tests, skipped, err = extractChangedTestsFromFile(rtPath, hunkChanges{modified: []int{21}}, rtTags)
+	if err != nil || !skipped || len(tests) != 0 {
+		t.Fatalf("expected realtikv file to skip even with --tags realtikv, got tests=%v skipped=%v err=%v", tests, skipped, err)
 	}
 
 	// 2. //go:build !realtikv MUST NOT be skipped when realtikv is absent.
@@ -153,6 +170,14 @@ func TestBuildConstraintEvaluation(t *testing.T) {
 	tests, skipped, err = extractChangedTestsFromFile(osPath, hunkChanges{modified: []int{5}}, tags)
 	if err != nil || !skipped || len(tests) != 0 {
 		t.Fatalf("expected mismatched OS file to skip, got tests=%v skipped=%v err=%v", tests, skipped, err)
+	}
+
+	// 4. Toolchain feature tags (build.Default.ToolTags) must be included in buildTagSet.
+	if len(build.Default.ToolTags) > 0 {
+		tt := build.Default.ToolTags[0]
+		if !tags[tt] {
+			t.Fatalf("expected ToolTag %q in active buildTagSet", tt)
+		}
 	}
 }
 
@@ -248,6 +273,49 @@ func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
 	}
 	if v := evaluateVerdict([]pkgBaseResult{fpMissing}, []string{"newFP"}); v.Kind != verdictSkip || v.Reason != "NEW-FAILPOINT" {
 		t.Fatalf("expected SKIP(NEW-FAILPOINT), got %+v", v)
+	}
+
+	// 8. Independent failure in same package alongside a missing-failpoint test must stay RED.
+	mixedFPJSON := strings.Join([]string{
+		`{"Action":"run","Package":"example/p","Test":"TestReal"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestReal","Output":"    real_test.go:10: wrong result\n"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestReal"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestNewFP"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestNewFP","Output":"failpoint: failpoint \"pkg/ddl/newFP\" does not exist\n"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestNewFP"}`,
+	}, "\n")
+	mixedFP := classifyGoTestJSON("pkg/ddl", []string{"TestReal", "TestNewFP"}, 1, mixedFPJSON, time.Second, []string{"newFP"})
+	if mixedFP.Outcome != pkgOutcomeRed || !reflect.DeepEqual(mixedFP.FailedTests, []string{"TestReal"}) {
+		t.Fatalf("expected independent TestReal failure to stay RED, got %+v", mixedFP)
+	}
+
+	// 9. Skipped test on base (rc=0, skip event, 0 passed) must be NO_TESTS_RAN, NOT FAKE-GREEN.
+	skipJSON := strings.Join([]string{
+		`{"Action":"run","Package":"example/p","Test":"TestSkippedOnBase"}`,
+		`{"Action":"skip","Package":"example/p","Test":"TestSkippedOnBase"}`,
+		`{"Action":"pass","Package":"example/p"}`,
+	}, "\n")
+	skippedRes := classifyGoTestJSON("pkg/ddl", []string{"TestSkippedOnBase"}, 0, skipJSON, time.Second, nil)
+	if skippedRes.Outcome != pkgOutcomeNoTestsRan {
+		t.Fatalf("expected NO_TESTS_RAN for skipped test, got %+v", skippedRes)
+	}
+	if v := evaluateVerdict([]pkgBaseResult{skippedRes}, nil); v.Kind != verdictSkip {
+		t.Fatalf("expected SKIP for skipped test, got %+v", v)
+	}
+
+	// 10. Teardown panic in TestMain AFTER selected test already passed must be SETUP_FAIL, NOT RED.
+	teardownPanicJSON := strings.Join([]string{
+		`{"Action":"run","Package":"example/p","Test":"TestWeak"}`,
+		`{"Action":"pass","Package":"example/p","Test":"TestWeak"}`,
+		`{"Action":"output","Package":"example/p","Output":"panic: teardown failed\n"}`,
+		`{"Action":"fail","Package":"example/p"}`,
+	}, "\n")
+	teardownRes := classifyGoTestJSON("pkg/ddl", []string{"TestWeak"}, 1, teardownPanicJSON, time.Second, nil)
+	if teardownRes.Outcome != pkgOutcomeSetupFail {
+		t.Fatalf("expected SETUP_FAIL for teardown panic after test passed, got %+v", teardownRes)
+	}
+	if v := evaluateVerdict([]pkgBaseResult{teardownRes}, nil); v.Kind != verdictSkip || v.Reason != "SETUP-FAIL" {
+		t.Fatalf("expected SKIP(SETUP-FAIL) for teardown panic, got %+v", v)
 	}
 }
 

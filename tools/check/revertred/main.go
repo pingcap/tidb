@@ -455,6 +455,9 @@ func buildTagSet(userTags string) map[string]bool {
 	for _, rt := range build.Default.ReleaseTags {
 		tags[rt] = true
 	}
+	for _, tt := range build.Default.ToolTags {
+		tags[tt] = true
+	}
 	for _, t := range strings.FieldsFunc(userTags, func(r rune) bool { return r == ',' || r == ' ' }) {
 		if t != "" {
 			tags[t] = true
@@ -483,16 +486,33 @@ func fileMatchesBuildConstraints(src []byte, activeTags map[string]bool) bool {
 		}
 	}
 
-	eval := func(tag string) bool { return activeTags[tag] }
-	if goBuildExpr != nil {
-		return goBuildExpr.Eval(eval)
+	evalTags := func(tags map[string]bool) bool {
+		eval := func(tag string) bool { return tags[tag] }
+		if goBuildExpr != nil {
+			return goBuildExpr.Eval(eval)
+		}
+		for _, expr := range plusBuildExprs {
+			if !expr.Eval(eval) {
+				return false
+			}
+		}
+		return true
 	}
-	for _, expr := range plusBuildExprs {
-		if !expr.Eval(eval) {
+
+	// Always exclude files that require the realtikv tag, even if --tags includes realtikv,
+	// while still matching files constrained by !realtikv.
+	if activeTags["realtikv"] {
+		withoutRealTiKV := make(map[string]bool, len(activeTags))
+		for k, v := range activeTags {
+			if k != "realtikv" {
+				withoutRealTiKV[k] = v
+			}
+		}
+		if !evalTags(withoutRealTiKV) {
 			return false
 		}
 	}
-	return true
+	return evalTags(activeTags)
 }
 
 func extractChangedTestsFromFile(filePath string, hc hunkChanges, activeTags map[string]bool) ([]string, bool, error) {
@@ -530,10 +550,10 @@ func extractChangedTestsFromFile(filePath string, hc hunkChanges, activeTags map
 		}
 		if !matched {
 			// A zero-length deletion hunk anchors on the preceding surviving line.
-			// Match only if that anchor falls strictly inside the surviving function body,
+			// Match from the opening line (deleting the first statement) up to before the closing '}',
 			// so deleting a sibling test right after '}' does not select the preceding test.
 			for _, ln := range hc.pureDeletes {
-				if ln > startLine && ln < endLine {
+				if ln >= startLine && ln < endLine {
 					matched = true
 					break
 				}
@@ -647,7 +667,11 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 	rawLines := strings.Split(rawOut, "\n")
 	plainLines := make([]string, 0, len(rawLines))
 	ranSet := map[string]bool{}
+	passedSet := map[string]bool{}
+	skippedSet := map[string]bool{}
+	activeSet := map[string]bool{}
 	failedSet := map[string]bool{}
+	testOutputs := map[string][]string{}
 	hasPanic := false
 
 	for _, line := range rawLines {
@@ -661,6 +685,7 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 			if idx := strings.IndexByte(topTest, '/'); idx >= 0 {
 				topTest = topTest[:idx]
 			}
+			isTopSelected := ev.Test != "" && ev.Test == topTest && selectedSet[topTest]
 			switch ev.Action {
 			case "build-fail":
 				buildFail = true
@@ -673,16 +698,35 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 			case "run":
 				if selectedSet[topTest] {
 					ranSet[topTest] = true
+					if isTopSelected {
+						activeSet[topTest] = true
+					}
+				}
+			case "pass":
+				if isTopSelected {
+					passedSet[topTest] = true
+					delete(activeSet, topTest)
+				}
+			case "skip":
+				if isTopSelected {
+					skippedSet[topTest] = true
+					delete(activeSet, topTest)
 				}
 			case "fail":
 				if ev.Test != "" && selectedSet[topTest] {
 					failedSet[ev.Test] = true
 					ranSet[topTest] = true
+					if isTopSelected {
+						delete(activeSet, topTest)
+					}
 				}
 			case "output":
 				outLine := strings.TrimRight(ev.Output, "\r\n")
 				if outLine != "" {
 					plainLines = append(plainLines, outLine)
+					if selectedSet[topTest] {
+						testOutputs[topTest] = append(testOutputs[topTest], outLine)
+					}
 					if strings.Contains(outLine, "panic:") {
 						hasPanic = true
 					}
@@ -705,7 +749,6 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 
 	allPlain := strings.Join(plainLines, "\n")
 	res.RanTests = sortedKeysBool(ranSet)
-	res.FailedTests = sortedKeysBool(failedSet)
 	res.TailOutput = tailLines(allPlain, 12)
 
 	if buildFail {
@@ -714,27 +757,46 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 		return res
 	}
 	if rc == 0 {
-		if len(res.RanTests) == 0 {
+		if len(passedSet) == 0 {
+			// Either 0 selected tests ran or all executed selected tests called t.Skip.
 			res.Outcome = pkgOutcomeNoTestsRan
 			return res
 		}
 		res.Outcome = pkgOutcomePass
 		return res
 	}
-	if isMissingNewFailpoint(allPlain, newFailpoints) {
-		res.Outcome = pkgOutcomeMissingFP
-		return res
+
+	// Exclude only individual tests whose failure output indicates a missing newly-added failpoint;
+	// preserve independent failures in other selected tests within the same package.
+	realFailed := map[string]bool{}
+	hasMissingFPTest := false
+	for ft := range failedSet {
+		top := ft
+		if idx := strings.IndexByte(top, '/'); idx >= 0 {
+			top = top[:idx]
+		}
+		if isMissingNewFailpoint(strings.Join(testOutputs[top], "\n"), newFailpoints) {
+			hasMissingFPTest = true
+			continue
+		}
+		realFailed[ft] = true
 	}
+	res.FailedTests = sortedKeysBool(realFailed)
+
 	if len(res.FailedTests) > 0 {
 		res.Outcome = pkgOutcomeRed
 		return res
 	}
-	if hasPanic && len(res.RanTests) > 0 {
-		res.Outcome = pkgOutcomeRed
-		res.FailedTests = append([]string{"panic"}, res.RanTests...)
+	if hasMissingFPTest {
+		res.Outcome = pkgOutcomeMissingFP
 		return res
 	}
-	if len(res.RanTests) == 0 {
+	if hasPanic && len(activeSet) > 0 {
+		res.Outcome = pkgOutcomeRed
+		res.FailedTests = append([]string{"panic"}, sortedKeysBool(activeSet)...)
+		return res
+	}
+	if len(ranSet) == 0 || (len(activeSet) == 0 && (len(passedSet) > 0 || len(skippedSet) > 0)) {
 		res.Outcome = pkgOutcomeSetupFail
 		return res
 	}
@@ -882,6 +944,7 @@ func runGoTestJSON(wtDir, repoRelPkg string, tests []string, tags string, timeou
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = modDir
+	cmd.Env = sanitizedGitEnv(os.Environ())
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
@@ -903,6 +966,7 @@ func runGoTestJSON(wtDir, repoRelPkg string, tests []string, tags string, timeou
 func runMakeTarget(wtDir, target string) error {
 	cmd := exec.Command("make", target)
 	cmd.Dir = wtDir
+	cmd.Env = sanitizedGitEnv(os.Environ())
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w: %s", err, tailLines(string(out), 10))
