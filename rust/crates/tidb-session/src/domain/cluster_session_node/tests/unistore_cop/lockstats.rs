@@ -97,6 +97,21 @@ fn unlock_merges_the_delta_at_the_mocked_stats_version() {
     );
 }
 
+/// Go's `SHOW STATS_LOCKED` reads the locks on a statistics session, so it
+/// sees what others locked after this session's transaction began.
+#[test]
+fn show_stats_locked_reads_outside_the_sessions_transaction() {
+    let (stack, _users, mut session) =
+        session_with(1206, "create table t(a int, b varchar(10), index idx_b (b))");
+    let mut other = stack.factory.open_session(session_context(1207)).expect("session opens");
+    rows(&mut session, "begin");
+    assert!(rows(&mut session, "select * from t").is_empty());
+    rows(&mut other, "lock stats test.t");
+    assert_eq!(rows(&mut session, "show stats_locked").len(), 1);
+    rows(&mut other, "unlock stats test.t");
+    assert!(rows(&mut session, "show stats_locked").is_empty());
+}
+
 /// Go `TestLockAndUnlockTablesStats`.
 #[test]
 fn test_lock_and_unlock_tables_stats() {

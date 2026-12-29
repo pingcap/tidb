@@ -28,6 +28,7 @@ use tidb_planner_core_base::ShowPredicateExtractor;
 use tidb_stats::memory_usage::CacheItemMemoryUsage;
 use tidb_stats::{Histogram, Table, TopN};
 use tidb_stats_handle::catalog_statistics::CatalogStatistics;
+use tidb_stats_handle_lockstats::session_stats_lock;
 
 use crate::show::exec::ShowExec;
 use crate::{DriverError, SessionExtendedInfoSchema};
@@ -226,15 +227,20 @@ fn append_table_for_stats_meta(name: RowName<'_>, statistics: &Table) -> Option<
 /// Go `ShowExec.fetchShowStatsLocked`: the locked physical tables by ID.
 pub(crate) fn fetch_show_stats_locked<S: ShowExec + ?Sized>(session: &mut S) -> Result<Rows, DriverError> {
     let dynamic_partition_prune = session.session_vars().is_dynamic_partition_prune_enabled();
-    let context = session.statement_context(false);
     let domain = session.domain_info_schema();
-    let catalog = domain.lock().map_err(|_| DriverError::CatalogPoisoned)?;
     let mut table_info = BTreeMap::new();
-    for_each_physical_table(&catalog, dynamic_partition_prune, |name, id, _| {
-        table_info.insert(id, append_table_for_stats_locked(name));
-        Ok(())
-    })?;
-    let locked_tables = crate::stats_lock::query_locked_tables(&catalog, &context)?;
+    {
+        let catalog = domain.lock().map_err(|_| DriverError::CatalogPoisoned)?;
+        for_each_physical_table(&catalog, dynamic_partition_prune, |name, id, _| {
+            table_info.insert(id, append_table_for_stats_locked(name));
+            Ok(())
+        })?;
+    }
+    // Go `h.Locker().GetLockedTables`: a statistics session reads the locks,
+    // outside this session's transaction.
+    let context = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
+    let rows = session.exec_restricted_sql_with_options(&context, &[], session_stats_lock::SELECT_SQL, &[])?;
+    let locked_tables = session_stats_lock::locked_table_ids(&rows);
     table_info.retain(|id, _| locked_tables.contains(id));
     Ok(table_info.into_values().collect())
 }

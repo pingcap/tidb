@@ -207,7 +207,6 @@ pub mod remote_scan;
 pub mod selection;
 pub mod show_stats;
 pub mod shuffle;
-pub mod stats_lock;
 pub mod table_dual;
 pub mod table_reader;
 pub mod index_reader;
