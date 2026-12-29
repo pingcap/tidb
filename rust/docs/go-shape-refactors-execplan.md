@@ -300,8 +300,10 @@ maps.
 - [ ] E3 One `ExecuteStmt`/`Compile`:
   - Go's one `ExecStmt` is still two types: `identity::CompiledStmt` (a
     statement that is no query or DML, handed from the node's compile to its
-    executor) and `dispatch::ExecStmt` (a write or a locking read, kept for a
-    pessimistic retry). Join them.
+    executor) and `dispatch::ExecStmt` (`Session::compile`'s query or write).
+    Join them.
+  - A prepared SELECT whose plan is cached opens through
+    `prepare_cached_select_execution`, beside `open_cached_plan`.
   - One `execute_stmt` in `executeStmtImpl` order; the node's `run_statement`
     keeps connection-level work only.
   - Done: a text EXECUTE and `COM_STMT_EXECUTE` are one `PreparedExecution`

@@ -117,6 +117,8 @@ Rules for performance work:
   column answers the original value in its error: Go `session.PrepareStmt`
   returns the planner's error without `RedactExecError`, which `ExecuteStmt`
   applies to the text `PREPARE`. Rust redacts both.
+- `CREATE GLOBAL BINDING` for a statement whose planning fails on a masked value
+  answers the original value in its error. Rust redacts it.
 
 ## Not ported yet
 

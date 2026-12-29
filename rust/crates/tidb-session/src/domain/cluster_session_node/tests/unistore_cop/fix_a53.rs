@@ -36,3 +36,20 @@ fn a_begin_refused_for_a_future_timestamp_keeps_the_transaction() {
     exec_all(&mut writer, &["rollback"]);
     assert_eq!(q(&mut writer, "select count(*) from t"), [["0"]]);
 }
+
+/// The binary PREPARE of a BEGIN builds it too, with the tables' rows.
+#[test]
+fn a_binary_prepare_of_begin_as_of_reads_tables() {
+    let (stack, _users) = super::cop_backed_stack();
+    let mut tk = session(&stack, 2142);
+    exec_all(&mut tk, &["create table t(a int)", "insert into t values (1)"]);
+    let mut prepare = |timestamp: &str| {
+        let sql = format!("start transaction read only as of timestamp {timestamp}");
+        tk.node_conn().prepare_general(&sql).map(drop).map_err(|error| error.message)
+    };
+    assert_eq!(prepare("concat('2000-01-0', (select count(*) from t))"), Ok(()));
+    assert_eq!(
+        prepare("if((select count(*) from t) = 1, 'x', '2000-01-01')"),
+        Err("invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO".to_owned())
+    );
+}

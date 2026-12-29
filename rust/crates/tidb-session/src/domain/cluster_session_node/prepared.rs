@@ -43,7 +43,19 @@ fn attempt(
 
 impl<'s> ClusterServerSession<'s> {
     /// Go `QueryCtx.Prepare` for any statement the binary protocol prepares.
+    /// Compiling evaluates subqueries, so an error may hold a masked value.
     pub fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
+        self.prepare_stmt(sql).map_err(|error| {
+            if self.session.stmt_ctx_shared.redact_diagnostics() {
+                redact_query_error(error)
+            } else {
+                error
+            }
+        })
+    }
+
+    /// Go `session.PrepareStmt`.
+    fn prepare_stmt(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
         // Go's PREPARE reports no warning its plan raises; EXECUTE does.
         let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
         // Go `PrepareStmt`'s `loadCommonGlobalVariablesIfNeeded`.
@@ -56,10 +68,6 @@ impl<'s> ClusterServerSession<'s> {
             self.node.txn.events_mut().on_stmt_start("", None, "");
         }
         let parsed = self.session.parse_and_reset_context_to_prepare(sql).map_err(MysqlError::from)?;
-        if classify_transaction_control_stmt(&parsed).is_some() {
-            let prepared_ast = self.session.prepare_ast_parsed(sql, parsed).map_err(MysqlError::from)?;
-            return Ok(PreparedGeneral::with_routed_ast(prepared_ast, &self.session.vars().current_db));
-        }
         // Go `PrepareExec` plans against the transaction's infoschema
         // (`GetTxnInfoSchema`): the latest schema outside a transaction, so a
         // table another connection created since this one's last statement
@@ -73,8 +81,11 @@ impl<'s> ClusterServerSession<'s> {
             self.probe_statement(StatementReadShape::Unknown, &resource_group, |session| {
                 session
                     .prepare_ast_parsed(sql, parsed.clone())
-                    .map_err(|error| MysqlError::from(session.redact_exec_error(error)))
+                    .map_err(MysqlError::from)
             })?;
+        if classify_transaction_control_stmt(prepared_ast.statement()).is_some() {
+            return Ok(PreparedGeneral::with_routed_ast(prepared_ast, &self.session.vars().current_db));
+        }
         let kind = self.session.statement_kind_parsed(prepared_ast.statement());
         if kind == StmtKind::Write {
             // A prepared DDL is admitted here and executed at EXECUTE, so a
