@@ -635,3 +635,85 @@ func TestApplyDiffWarmAllocatorReconcileV1V2(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyExchangeTablePartitionAutoID(t *testing.T) {
+	re := internal.CreateAutoIDRequirement(t)
+	store := re.Store()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	ptDB := internal.MockDBInfo(t, store, "pt_db")
+	ntDB := internal.MockDBInfo(t, store, "nt_db")
+	pt := internal.MockTableInfo(t, store, "pt")
+	nt := internal.MockTableInfo(t, store, "nt")
+	partID, err := internal.GenGlobalID(store)
+	require.NoError(t, err)
+	pt.Partition = &model.PartitionInfo{
+		Type:        ast.PartitionTypeHash,
+		Expr:        "a",
+		Enable:      true,
+		Num:         1,
+		Definitions: []model.PartitionDefinition{{ID: partID, Name: ast.NewCIStr("p0")}},
+	}
+	ptDB.Deprecated.Tables = []*model.TableInfo{pt}
+	ntDB.Deprecated.Tables = []*model.TableInfo{nt}
+	internal.AddDB(t, store, ptDB)
+	internal.AddDB(t, store, ntDB)
+	internal.AddTable(t, store, ptDB.ID, pt)
+	internal.AddTable(t, store, ntDB.ID, nt)
+
+	builder := NewBuilder(re, 0, nil, NewData(), false)
+	require.NoError(t, builder.InitWithDBInfos([]*model.DBInfo{ptDB, ntDB}, nil, nil, nil, 1))
+	oldIS := builder.Build(0)
+	oldNTID := nt.ID
+	pt, nt = pt.Clone(), nt.Clone()
+	pt.Partition.Definitions[0].ID, nt.ID = oldNTID, partID
+	internal.DropTable(t, store, ntDB, oldNTID, nt.Name.L)
+	internal.AddTable(t, store, ntDB.ID, nt)
+	internal.UpdateTable(t, store, ptDB, pt)
+
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	require.NoError(t, m.GetAutoIDAccessors(ptDB.ID, pt.ID).Put(model.AutoIDGroup{
+		RowID:       100,
+		IncrementID: 20,
+	}))
+	require.NoError(t, m.GetAutoIDAccessors(ntDB.ID, partID).Put(model.AutoIDGroup{
+		RowID:       10,
+		IncrementID: 200,
+	}))
+	require.NoError(t, txn.Commit(ctx))
+
+	builder = NewBuilder(re, 0, nil, NewData(), false)
+	require.NoError(t, builder.InitWithOldInfoSchema(oldIS))
+	readTxn, err := store.Begin()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, readTxn.Rollback()) }()
+	_, err = builder.ApplyDiff(meta.NewMutator(readTxn), &model.SchemaDiff{
+		Type:         model.ActionExchangeTablePartition,
+		Version:      2,
+		OldSchemaID:  ntDB.ID,
+		OldTableID:   oldNTID,
+		SchemaID:     ntDB.ID,
+		TableID:      partID,
+		AffectedOpts: []*model.AffectedOption{{SchemaID: ptDB.ID, TableID: pt.ID}},
+	})
+	require.NoError(t, err)
+
+	checkTxn, err := store.Begin()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, checkTxn.Rollback()) }()
+	checkIDs := func(dbID, tableID int64, want model.AutoIDGroup) {
+		t.Helper()
+		got, err := meta.NewMutator(checkTxn).GetAutoIDAccessors(dbID, tableID).Get()
+		require.NoError(t, err)
+		require.Equal(t, want, got, "db %d table %d", dbID, tableID)
+	}
+	want := model.AutoIDGroup{
+		RowID:       100,
+		IncrementID: 200,
+	}
+	checkIDs(ntDB.ID, partID, want)
+	checkIDs(ptDB.ID, pt.ID, want)
+	checkIDs(ntDB.ID, oldNTID, model.AutoIDGroup{})
+}

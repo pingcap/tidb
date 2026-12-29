@@ -494,8 +494,8 @@ func applyExchangeTablePartition(b *Builder, m meta.Reader, diff *model.SchemaDi
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	// ntID is the new id for the partition!
-	err = updateAutoIDForExchangePartition(b.Requirement.Store(), ptSchemaID, ptID, ntSchemaID, ntID)
+	// After the swap, the non-partitioned table stores its auto IDs under partID.
+	err = updateAutoIDForExchangePartition(b.Requirement.Store(), ptSchemaID, ptID, ntSchemaID, partID)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
