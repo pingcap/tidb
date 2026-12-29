@@ -1604,6 +1604,9 @@ impl ClusterSnapshot for CacheTableSnapshot {
 struct ClusterTableStorageShared {
     buffer: MutationBuffer,
     snapshot: Arc<dyn ClusterSnapshot>,
+    /// Go `sctx.Txn()`: the transaction the statement is in now, which keys
+    /// lock in, whatever snapshot a view of this storage reads.
+    transaction: Arc<dyn ClusterSnapshot>,
     mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
     client: Option<Arc<dyn tidb_kv::Client>>,
     kv_storage: Option<Arc<dyn tidb_kv::storage::KvStorage>>,
@@ -1654,6 +1657,7 @@ impl ClusterTableStorage {
         ClusterTableStorage {
             shared: Arc::new(ClusterTableStorageShared {
                 buffer,
+                transaction: Arc::clone(&snapshot),
                 snapshot,
                 mpp_client: None,
                 client: None,
@@ -1780,9 +1784,7 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
-        self.shared.snapshot
-
-            .stmt_for_update_ts()
+        self.shared.transaction.stmt_for_update_ts()
     }
 
     fn stmt_read_ts(&self) -> Result<u64, StorageError> {
@@ -1845,7 +1847,7 @@ impl TableStorage for ClusterTableStorage {
         keys: &[Key],
     ) -> Result<(), StorageError> {
         self.check_usable()?;
-        self.shared.snapshot.lock_keys(lock_ctx, keys)
+        self.shared.transaction.lock_keys(lock_ctx, keys)
     }
 
     fn get(&self, key: &Key) -> Result<Vec<u8>, StorageError> {

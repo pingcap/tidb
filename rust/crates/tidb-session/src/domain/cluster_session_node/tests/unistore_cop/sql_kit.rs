@@ -44,7 +44,7 @@ impl Drop for OptimisticAutoCommit {
     }
 }
 
-fn set_pessimistic_auto_commit(on: bool) {
+pub(super) fn set_pessimistic_auto_commit(on: bool) {
     tidb_config::config_tree::config::update_global(|config| {
         config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(on);
     });
