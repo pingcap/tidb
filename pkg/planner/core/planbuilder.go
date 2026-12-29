@@ -207,6 +207,9 @@ const (
 // PlanBuilder builds Plan from an ast.Node.
 // It just builds the ast node straightforwardly.
 type PlanBuilder struct {
+	// hasUnboundParams is set on the builder validating a parameterized PREPARE.
+	hasUnboundParams bool
+
 	ctx          base.PlanContext
 	is           infoschema.InfoSchema
 	outerSchemas []*expression.Schema
@@ -1327,7 +1330,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 		} else {
 			ctx.GetSessionVars().RaiseWarningWhenMPPEnforced("MPP mode may be blocked because there aren't tiflash replicas of table `" + tblInfo.Name.O + "`.")
 		}
-	} else if !tblInfo.TiFlashReplica.Available {
+	} else if tblInfo.TiFlashReplica == nil || !tblInfo.TiFlashReplica.Available {
 		if isHypoTiFlashReplica {
 			publicPaths = append(publicPaths, genTiFlashPath(tblInfo))
 		} else {
@@ -1390,7 +1393,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 			if index.IsColumnarIndex() {
 				// Because the value of `TiFlashReplica.Available` changes as the user modify replica, it is not ideal if the state of index changes accordingly.
 				// So the current way to use the columnar indexes is to require the TiFlash Replica to be available.
-				if !tblInfo.TiFlashReplica.Available {
+				if tblInfo.TiFlashReplica == nil || !tblInfo.TiFlashReplica.Available {
 					continue
 				}
 				path := genTiFlashPath(tblInfo)
@@ -3718,6 +3721,10 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 		if tableInfo.Meta().TempTableType != model.TempTableNone {
 			return nil, plannererrors.ErrOptOnTemporaryTable.GenWithStackByArgs("show table distributions")
 		}
+	case ast.ShowStorageClassTransitions:
+		if !config.GetGlobalConfig().EnableStorageClass {
+			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("SHOW STORAGE_CLASS TRANSITIONS is disabled; set enable-storage-class = true in the TiDB configuration")
+		}
 	case ast.ShowReplicaStatus:
 		return nil, dbterror.ErrNotSupportedYet.GenWithStackByArgs("SHOW {REPLICA | SLAVE} STATUS")
 	}
@@ -4592,7 +4599,31 @@ func (b *PlanBuilder) buildSelectPlanOfInsert(ctx context.Context, insert *ast.I
 	return nil
 }
 
+func (b *PlanBuilder) parseImportSource(path string) (*url.URL, error) {
+	u, err := objstore.ParseRawURL(path)
+	if err != nil {
+		return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(ImportIntoDataSource, "invalid storage URL")
+	}
+	if !objstore.IsLocal(u) {
+		allowed, err := objstore.IsAllowedEndpoint(u, b.ctx.GetSessionVars().GlobalVarsAccessor)
+		if err != nil {
+			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(ImportIntoDataSource, "invalid storage URL query")
+		}
+		if !allowed {
+			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(ImportIntoDataSource, "storage endpoint is not allowed by "+vardef.TiDBCloudStorageAllowedEndpoints)
+		}
+	}
+	return u, nil
+}
+
 func (b *PlanBuilder) buildLoadData(ctx context.Context, ld *ast.LoadDataStmt) (base.Plan, error) {
+	// LOCAL paths name client files and must not be interpreted as storage URLs.
+	if ld.FileLocRef == ast.FileLocServerOrRemote {
+		if _, err := b.parseImportSource(ld.Path); err != nil {
+			return nil, err
+		}
+	}
+
 	mockTablePlan := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
 	var (
 		err     error
@@ -4794,9 +4825,9 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 	)
 
 	if ld.Select == nil {
-		u, err := url.Parse(ld.Path)
+		u, err := b.parseImportSource(ld.Path)
 		if err != nil {
-			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(ImportIntoDataSource, err.Error())
+			return nil, err
 		}
 		importFromServer = objstore.IsLocal(u)
 		if semv1.IsEnabled() {
@@ -5923,9 +5954,15 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 	var targetPlan base.Plan
 	if explain.Stmt != nil && !explain.Explore {
 		nodeW := resolve.NewNodeWWithCtx(explain.Stmt, b.resolveCtx)
-		if stmtCtx.ExplainFormat == types.ExplainFormatPlanCache {
+		switch {
+		case b.hasUnboundParams:
+			// TODO(tidb#74342): Revisit this workaround when FTS score binding handles
+			// zero-row plans. Optimizing here can fold a placeholder NULL into an
+			// empty scan before the matching score projection is bound.
+			targetPlan, err = b.Build(ctx, nodeW)
+		case stmtCtx.ExplainFormat == types.ExplainFormatPlanCache:
 			targetPlan, _, err = OptimizeAstNode(ctx, sctx, nodeW, b.is)
-		} else {
+		default:
 			targetPlan, _, err = OptimizeAstNodeNoCache(ctx, sctx, nodeW, b.is)
 		}
 		if err != nil {
@@ -6408,7 +6445,7 @@ func (*PlanBuilder) buildRecommendIndex(v *ast.RecommendIndexStmt) (base.Plan, e
 	}
 
 	switch v.Action {
-	case "run":
+	case ast.RecommendIndexActionRun, ast.RecommendIndexActionReturn:
 		schema := newColumnsWithNames(7)
 		schema.Append(buildColumnWithName("", "database", mysql.TypeVarchar, 64))
 		schema.Append(buildColumnWithName("", "table", mysql.TypeVarchar, 64))
@@ -6419,11 +6456,11 @@ func (*PlanBuilder) buildRecommendIndex(v *ast.RecommendIndexStmt) (base.Plan, e
 		schema.Append(buildColumnWithName("", "top_impacted_query", mysql.TypeBlob, -1))
 		schema.Append(buildColumnWithName("", "create_index_statement", mysql.TypeBlob, -1))
 		p.SetSchemaAndNames(schema.col2Schema(), schema.names)
-	case "set":
+	case ast.RecommendIndexActionSet:
 		if len(p.Options) == 0 {
 			return nil, fmt.Errorf("option is empty")
 		}
-	case "show":
+	case ast.RecommendIndexActionShow:
 		schema := newColumnsWithNames(3)
 		schema.Append(buildColumnWithName("", "option", mysql.TypeVarchar, 64))
 		schema.Append(buildColumnWithName("", "value", mysql.TypeVarchar, 64))

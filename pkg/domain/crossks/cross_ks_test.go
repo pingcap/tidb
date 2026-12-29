@@ -415,7 +415,7 @@ func TestDomainAcquireKSRuntimeHandle(t *testing.T) {
 	}
 	integration.BeforeTestExternal(t)
 	cluster := integration.NewClusterV3(t, &integration.ClusterConfig{Size: 2})
-	defer cluster.Terminate(t)
+	t.Cleanup(func() { cluster.Terminate(t) })
 	keyspaceIDs := map[string]uint32{
 		keyspace.System:     1,
 		"ks-runtime-domain": 2,
@@ -470,7 +470,7 @@ func TestDomainAcquireKSRuntimeHandle(t *testing.T) {
 	handle, err := sysKSDom.AcquireKSRuntime(targetKS, "test/domain-runtime-handle")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		handle.Release()
+		handle.Release(false)
 		ksMgr := sysKSDom.GetCrossKSMgr()
 		ksMgr.CloseKS(targetKS)
 	})
@@ -481,6 +481,28 @@ func TestDomainAcquireKSRuntimeHandle(t *testing.T) {
 	require.True(t, ok)
 	require.Same(t, sessMgr.Store(), handle.Store())
 	require.Same(t, sessMgr.SysSessionPool(), handle.SysSessionPool())
+	t.Run("job check and ordinary holder share a runtime", func(t *testing.T) {
+		ctx := util.WithInternalSourceType(context.Background(), kv.InternalTxnOthers)
+		check, err := sysKSDom.AcquireKSRuntimeWithContext(ctx, targetKS, "test/job-check")
+		require.NoError(t, err)
+		defer check.Release(true)
+		require.Same(t, handle.SysSessionPool(), check.SysSessionPool())
+		mgr := storage.NewTaskManager(check.SysSessionPool())
+		for _, sql := range []string{
+			"select count(1) from mysql.tidb_ddl_job",
+			"select count(1) from mysql.tidb_import_jobs where status in ('pending', 'running')",
+		} {
+			rows, err := mgr.ExecuteSQLWithNewSession(ctx, sql)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+		}
+		check.Release(true)
+		_, exists := crossKSMgr.Get(targetKS)
+		require.True(t, exists, "the ordinary holder still needs the runtime")
+		handle.Release(false)
+		_, exists = crossKSMgr.Get(targetKS)
+		require.True(t, exists, "ordinary release keeps the idle runtime available for reuse")
+	})
 }
 
 func TestDomainAlterTableModeInKeyspaceSubmitOnly(t *testing.T) {
@@ -673,7 +695,7 @@ func alterTableModeInKeyspaceForTest(
 	if err != nil {
 		return err
 	}
-	defer runtime.Release()
+	defer runtime.Release(false)
 	return runtime.AlterTableMode(ctx, req)
 }
 

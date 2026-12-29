@@ -27,6 +27,7 @@ import (
 
 	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/placement"
 	"github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -333,6 +334,25 @@ func (is *infoSchema) SchemaByID(id int64) (val *model.DBInfo, ok bool) {
 	return is.schemaByName(name)
 }
 
+// IsSystemTableInNextGen identifies system tables by reserved ID in native NextGen
+// keyspaces, or by loaded built-in names in Classic-bootstrapped NextGen keyspaces.
+// It does not access storage.
+func IsSystemTableInNextGen(is InfoSchema, isLegacyNextGen bool, id int64) bool {
+	if kerneltype.IsClassic() {
+		return false
+	}
+	if isLegacyNextGen {
+		// Current cross-keyspace DXF, statistics and import tables already exist
+		// in the TiDB 8.5 baseline used by legacy NextGen. Newly created built-ins
+		// may not yet be in this InfoSchema. The cross-keyspace loader resolves
+		// those IDs from snapshot metadata before applying diffs, so they can
+		// participate in MDL once loaded.
+		tbl, ok := is.TableItemByID(id)
+		return ok && metadef.IsBuiltinSystemTable(tbl.DBName.L, tbl.TableName.L)
+	}
+	return metadef.IsReservedID(id)
+}
+
 // SchemaByTable get a table's schema name
 func SchemaByTable(is InfoSchema, tableInfo *model.TableInfo) (val *model.DBInfo, ok bool) {
 	if tableInfo == nil {
@@ -399,6 +419,27 @@ func (is *infoSchema) SchemaTableInfos(ctx stdctx.Context, schema ast.CIStr) ([]
 		tables = append(tables, tbl.Meta())
 	}
 	return tables, nil
+}
+
+// iterSchemaTableInfos makes one streaming pass over all table infos in the schema.
+func (is *infoSchema) iterSchemaTableInfos(
+	ctx stdctx.Context,
+	schema ast.CIStr,
+	visit func(*model.TableInfo) error,
+) error {
+	schemaTables, ok := is.schemaMap[schema.L]
+	if !ok {
+		return nil
+	}
+	for _, tbl := range schemaTables.tables {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := visit(tbl.Meta()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SchemaSimpleTableInfos implements MetaOnlyInfoSchema.
@@ -1359,16 +1400,4 @@ func getTableInfo(tbl table.Table) *model.TableInfo {
 		return nil
 	}
 	return tbl.Meta()
-}
-
-func getTableInfoList(tables []table.Table) []*model.TableInfo {
-	if tables == nil {
-		return nil
-	}
-
-	infoLost := make([]*model.TableInfo, 0, len(tables))
-	for _, tbl := range tables {
-		infoLost = append(infoLost, tbl.Meta())
-	}
-	return infoLost
 }

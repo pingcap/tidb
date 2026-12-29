@@ -69,7 +69,8 @@ type Manager interface {
 	// RequestDynamicVerificationWithUser verifies a DYNAMIC privilege for a specific user.
 	RequestDynamicVerificationWithUser(ctx context.Context, privName string, grantable bool, user *auth.UserIdentity) bool
 
-	// VerifyAccountAutoLockInMemory automatically unlock when the time comes.
+	// VerifyAccountAutoLockInMemory checks the cached lock. A (true, nil) result
+	// means the lock has expired and login must recheck it in storage before unlocking.
 	VerifyAccountAutoLockInMemory(user string, host string) (bool, error)
 
 	// IsAccountAutoLockEnabled verifies whether the account has enabled Failed-Login Tracking and Temporary Account Locking.
@@ -85,6 +86,10 @@ type Manager interface {
 	// GetAuthWithoutVerification uses to get auth name without verification.
 	// Requires exact match on user name and host name.
 	GetAuthWithoutVerification(user, host string) bool
+
+	// VerifyResetConnectionAccount checks locks and password expiration for the
+	// exact account authenticated at login. COM_RESET_CONNECTION supplies no password.
+	VerifyResetConnectionAccount(ctx context.Context, sctx sessionctx.Context, user *auth.UserIdentity) (VerificationInfo, error)
 
 	// MatchIdentity matches an identity
 	MatchIdentity(ctx context.Context, user, host string, skipNameResolve bool) (string, string, bool)

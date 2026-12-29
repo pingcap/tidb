@@ -382,13 +382,21 @@ func (tc *TiDBContext) ExecuteStmt(ctx context.Context, stmt ast.StmtNode) (resu
 	return resultset.New(rs, nil), nil
 }
 
-// Close implements QueryCtx Close method.
-func (tc *TiDBContext) Close() error {
-	// close PreparedStatement associated with this connection
+func (tc *TiDBContext) closeStatements() {
 	for _, v := range tc.stmts {
 		terror.Call(v.Close)
 	}
+}
 
+// CloseForReset releases statements and session state without closing the connection's memory pool.
+func (tc *TiDBContext) CloseForReset() {
+	tc.closeStatements()
+	tc.Session.CloseForReset()
+}
+
+// Close implements QueryCtx Close method.
+func (tc *TiDBContext) Close() error {
+	tc.closeStatements()
 	tc.Session.Close()
 	return nil
 }

@@ -863,7 +863,7 @@ func (c *candidatePath) getCountAfterAccess4SkylinePruning() (float64, bool) {
 // compareCandidates is the core of skyline pruning, which is used to decide which candidate path is better.
 // The first return value is 1 if lhs is better, -1 if rhs is better, 0 if they are equivalent or not comparable.
 // The 2nd return value indicates whether the "better path" is missing statistics or not.
-func compareCandidates(sctx base.PlanContext, statsTbl *statistics.Table, prop *property.PhysicalProperty, lhs, rhs *candidatePath, preferRange bool) (int, bool) {
+func compareCandidates(sctx base.PlanContext, statsTbl *statistics.Table, prop *property.PhysicalProperty, lhs, rhs *candidatePath) (int, bool) {
 	// Due to #50125, full scan on MVIndex has been disabled, so MVIndex path might lead to 'can't find a proper plan' error at the end.
 	// Avoid MVIndex path to exclude all other paths and leading to 'can't find a proper plan' error, see #49438 for an example.
 	if isMVIndexPath(lhs.path) || isMVIndexPath(rhs.path) {
@@ -916,11 +916,13 @@ func compareCandidates(sctx base.PlanContext, statsTbl *statistics.Table, prop *
 		(lhs.eqOrInCount > 0 || rhs.eqOrInCount > 0) { // At least one index has equal/IN predicates
 		lhsFullMatch := isFullIndexMatch(lhs)
 		rhsFullMatch := isFullIndexMatch(rhs)
-		pseudoResult = comparePseudo(lhsPseudo, rhsPseudo, lhsFullMatch, rhsFullMatch, eqOrInResult, lhs.eqOrInCount, rhs.eqOrInCount, preferRange)
-		if pseudoResult > 0 && totalSum >= 0 {
+		pseudoResult = comparePseudo(lhsPseudo, rhsPseudo, lhsFullMatch, rhsFullMatch, eqOrInResult, lhs.eqOrInCount, rhs.eqOrInCount)
+		// Predicate counts alone cannot justify pruning an index on different columns.
+		// The winner must also strictly dominate the other path's access conditions.
+		if pseudoResult > 0 && comparable1 && accessResult > 0 && totalSum >= 0 {
 			return pseudoResult, lhsPseudo
 		}
-		if pseudoResult < 0 && totalSum <= 0 {
+		if pseudoResult < 0 && comparable1 && accessResult < 0 && totalSum <= 0 {
 			return pseudoResult, rhsPseudo
 		}
 	}
@@ -985,24 +987,40 @@ func isCandidatesPseudo(lhs, rhs *candidatePath, statsTbl *statistics.Table) (lh
 	lhsPseudo, rhsPseudo = statsTbl.HistColl.Pseudo, statsTbl.HistColl.Pseudo
 	if len(lhs.path.PartialIndexPaths) == 0 && len(rhs.path.PartialIndexPaths) == 0 {
 		if !lhs.path.IsTablePath() && lhs.path.Index != nil {
-			if statsTbl.ColAndIdxExistenceMap.HasAnalyzed(lhs.path.Index.ID, true) {
-				lhsPseudo = false // We have statistics for the lhs index
-			} else {
-				lhsPseudo = true
-			}
+			lhsPseudo = !hasStatsForEstimation(lhs, statsTbl)
 		}
 		if !rhs.path.IsTablePath() && rhs.path.Index != nil {
-			if statsTbl.ColAndIdxExistenceMap.HasAnalyzed(rhs.path.Index.ID, true) {
-				rhsPseudo = false // We have statistics on the rhs index
-			} else {
-				rhsPseudo = true
-			}
+			rhsPseudo = !hasStatsForEstimation(rhs, statsTbl)
 		}
 	}
 	return lhsPseudo, rhsPseudo
 }
 
-func comparePseudo(lhsPseudo, rhsPseudo, lhsFullMatch, rhsFullMatch bool, eqOrInResult, lhsEqOrInCount, rhsEqOrInCount int, preferRange bool) int {
+// hasStatsForEstimation returns true if the index of the candidate has statistics, or if every column
+// referenced by its access conditions has statistics. In the latter case, the row count of the index
+// is estimated from the column statistics (using exponential backoff for multiple columns), so the
+// candidate can be compared on its estimates rather than on the missing-statistics heuristics.
+func hasStatsForEstimation(c *candidatePath, statsTbl *statistics.Table) bool {
+	if statsTbl.ColAndIdxExistenceMap.HasAnalyzed(c.path.Index.ID, true) {
+		return true
+	}
+	if len(c.accessCondsColMap) == 0 {
+		return false
+	}
+	found := 0
+	for _, col := range c.path.IdxCols {
+		if _, ok := c.accessCondsColMap[col.UniqueID]; !ok {
+			continue
+		}
+		if !statsTbl.ColAndIdxExistenceMap.HasAnalyzed(col.ID, false) {
+			return false
+		}
+		found++
+	}
+	return found == len(c.accessCondsColMap)
+}
+
+func comparePseudo(lhsPseudo, rhsPseudo, lhsFullMatch, rhsFullMatch bool, eqOrInResult, lhsEqOrInCount, rhsEqOrInCount int) int {
 	// TO-DO: Consider a separate set of rules for global indexes.
 	// If one index has statistics and the other does not, choose the index with statistics if it
 	// has the same or higher number of equal/IN predicates.
@@ -1012,18 +1030,16 @@ func comparePseudo(lhsPseudo, rhsPseudo, lhsFullMatch, rhsFullMatch bool, eqOrIn
 	if !rhsPseudo && rhsEqOrInCount > 0 && eqOrInResult <= 0 {
 		return -1 // right wins
 	}
-	if preferRange {
-		// keep an index without statistics if that index has more equal/IN predicates, AND:
-		// 1) there are at least 2 equal/INs
-		// 2) OR - it's a full index match for all index predicates
-		if lhsPseudo && eqOrInResult > 0 &&
-			(lhsEqOrInCount > 1 || lhsFullMatch) {
-			return 1 // left wins
-		}
-		if rhsPseudo && eqOrInResult < 0 &&
-			(rhsEqOrInCount > 1 || rhsFullMatch) {
-			return -1 // right wins
-		}
+	// keep an index without statistics if that index has more equal/IN predicates, AND:
+	// 1) there are at least 2 equal/INs
+	// 2) OR - it's a full index match for all index predicates
+	if lhsPseudo && eqOrInResult > 0 &&
+		(lhsEqOrInCount > 1 || lhsFullMatch) {
+		return 1 // left wins
+	}
+	if rhsPseudo && eqOrInResult < 0 &&
+		(rhsEqOrInCount > 1 || rhsFullMatch) {
+		return -1 // right wins
 	}
 	return 0
 }
@@ -1065,6 +1081,9 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 	path.GroupedRanges = nil
 	path.GroupByColIdxs = nil
 
+	if path.FTSQueryInfo != nil {
+		return property.PropNotMatched
+	}
 	if ds.Table.Type().IsClusterTable() && !prop.IsSortItemEmpty() {
 		// TableScan with cluster table can't keep order.
 		return property.PropNotMatched
@@ -1514,7 +1533,7 @@ func matchPropForIndexMergeAlternatives(ds *logicalop.DataSource, path *util.Acc
 			// if matchIdxes greater than 1, we should sort this match alternative path by its CountAfterAccess.
 			alternatives := oneORBranch
 			slices.SortStableFunc(matchIdxes, func(a, b int) int {
-				res := cmpAlternatives(ds.SCtx().GetSessionVars())(alternatives[a], alternatives[b])
+				res := cmpAlternatives(ds)(alternatives[a], alternatives[b])
 				if res != 0 {
 					return res
 				}
@@ -1847,7 +1866,7 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 			if candidates[i].path.StoreType == kv.TiFlash {
 				continue
 			}
-			result, missingStats := compareCandidates(ds.SCtx(), ds.StatisticTable, prop, candidates[i], currentCandidate, preferRange)
+			result, missingStats := compareCandidates(ds.SCtx(), ds.StatisticTable, prop, candidates[i], currentCandidate)
 			if missingStats {
 				idxMissingStats = true // Ensure that we track idxMissingStats across all iterations
 			}
@@ -2397,7 +2416,10 @@ func convertToIndexMergeScan(ds *logicalop.DataSource, prop *property.PhysicalPr
 			effectiveProp = advisoryProp
 		}
 		if partPath.IsTablePath() {
-			scan = convertToPartialTableScan(ds, effectiveProp, partPath, partMatchPropResult, byItems)
+			scan, err = convertToPartialTableScan(ds, effectiveProp, partPath, partMatchPropResult, byItems)
+			if err != nil {
+				return base.InvalidTask, err
+			}
 		} else {
 			var remainingFilters []expression.Expression
 			scan, remainingFilters, err = physicalop.ConvertToPartialIndexScan(ds, cop.PhysPlanPartInfo, effectiveProp, partPath, partMatchPropResult, byItems)
@@ -2501,8 +2523,11 @@ func checkColinSchema(cols []*expression.Column, schema *expression.Schema) bool
 	return true
 }
 
-func convertToPartialTableScan(ds *logicalop.DataSource, prop *property.PhysicalProperty, path *util.AccessPath, matchProp property.PhysicalPropMatchResult, byItems []*util.ByItems) (tablePlan base.PhysicalPlan) {
-	ts, rowCount := physicalop.GetOriginalPhysicalTableScan(ds, prop, path, matchProp.Matched())
+func convertToPartialTableScan(ds *logicalop.DataSource, prop *property.PhysicalProperty, path *util.AccessPath, matchProp property.PhysicalPropMatchResult, byItems []*util.ByItems) (tablePlan base.PhysicalPlan, err error) {
+	ts, rowCount, err := physicalop.GetOriginalPhysicalTableScan(ds, prop, path, matchProp.Matched())
+	if err != nil {
+		return nil, err
+	}
 	overwritePartialTableScanSchema(ds, ts)
 	// remove ineffetive filter condition after overwriting physicalscan schema
 	newFilterConds := make([]expression.Expression, 0, len(path.TableFilters))
@@ -2533,10 +2558,10 @@ func convertToPartialTableScan(ds *logicalop.DataSource, prop *property.Physical
 		}
 		tablePlan = physicalop.PhysicalSelection{Conditions: ts.FilterCondition}.Init(ts.SCtx(), ts.StatsInfo().ScaleByExpectCnt(ds.SCtx().GetSessionVars(), selectivity*rowCount), ds.QueryBlockOffset())
 		tablePlan.SetChildren(ts)
-		return tablePlan
+		return tablePlan, nil
 	}
 	tablePlan = ts
-	return tablePlan
+	return tablePlan, nil
 }
 
 // overwritePartialTableScanSchema change the schema of partial table scan to handle columns.
@@ -2851,7 +2876,10 @@ func convertToTableScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 	hasTiFlash := ds.HasTiFlash()
 	mppAllowed := ds.SCtx().GetSessionVars().IsMPPAllowed()
 	hasTiFlashForMPP := hasTiFlash && mppAllowed
-	ts, _ := physicalop.GetOriginalPhysicalTableScan(ds, prop, candidate.path, candidate.matchPropResult.Matched())
+	ts, _, err := physicalop.GetOriginalPhysicalTableScan(ds, prop, candidate.path, candidate.matchPropResult.Matched())
+	if err != nil {
+		return base.InvalidTask, err
+	}
 	// In disaggregated tiflash mode, only MPP is allowed, cop and batchCop is deprecated.
 	// So if prop.TaskTp is RootTaskType, have to use mppTask then convert to rootTask.
 	isTiFlashPath := hasTiFlash && ts.StoreType == kv.TiFlash

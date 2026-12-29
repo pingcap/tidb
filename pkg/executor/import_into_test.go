@@ -28,17 +28,21 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/importinto"
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/executor/importer"
+	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/s3like"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
+	"github.com/pingcap/tidb/pkg/util/mock"
 	semv1 "github.com/pingcap/tidb/pkg/util/sem"
 	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/stretchr/testify/require"
@@ -88,6 +92,127 @@ func TestSecurityEnhancedMode(t *testing.T) {
 			// When SEM is enabled these features are restricted to all users
 			// regardless of what privileges they have available.
 			tk.MustMatchErrMsg("IMPORT INTO test.t FROM '/file.csv'", `(?i).*Feature 'IMPORT INTO .*from.*' is not supported when security enhanced mode is enabled`)
+		})
+	}
+}
+
+func TestImportIntoEndpointDomains(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create table test.t (id int)")
+	// An unknown option stops accepted sources before any storage access.
+	checkSource := func(t *testing.T, uri string, allowed bool) {
+		t.Helper()
+		sql := "IMPORT INTO test.t FROM '" + uri + "' WITH unknown_option=1"
+		if allowed {
+			require.ErrorIs(t, tk.QueryToErr(sql), exeerrors.ErrUnknownOption, objstore.RedactURL(uri))
+		} else {
+			err := tk.ExecToErr(sql)
+			require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI, objstore.RedactURL(uri))
+			require.ErrorContains(t, err, vardef.TiDBCloudStorageAllowedEndpoints)
+			require.NotContains(t, err.Error(), "secret-value")
+		}
+	}
+	const source = "s3://bucket/data.csv?access-key=ak&secret-access-key=secret-value&endpoint="
+	const custom = "https://bucket.region.example.com"
+	admin := testkit.NewTestKit(t, store)
+	for _, version := range []string{"disabled", "v1", "v2"} {
+		t.Run(version, func(t *testing.T) {
+			if fns, ok := semTestPatternFns[version]; ok {
+				fns[0](t, tk)
+				t.Cleanup(func() { fns[1](t, tk) })
+			}
+			checkSource(t, "gs://bucket/data.csv", true)
+			checkSource(t, source, true)
+			for _, scheme := range []string{"azure", "azblob"} {
+				checkSource(t, scheme+"://bucket/data.csv?account-name=account123&sas-token=secret-value", true)
+				checkSource(t, scheme+"://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", false)
+			}
+			err := tk.ExecToErr("IMPORT INTO test.t FROM 's3://bucket/%zz?secret-access-key=secret-value'")
+			require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
+			require.NotContains(t, err.Error(), "secret-value")
+			const malformed = "gs://bucket/data.csv?region=%zz&secret-access-key=secret-value"
+			t.Run("malformed source query", func(t *testing.T) {
+				err := tk.ExecToErr("IMPORT INTO test.t FROM '" + malformed + "'")
+				require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
+				require.NotContains(t, err.Error(), "secret-value")
+			})
+			checkSource(t, source+"https://storage.googleapis.com", true)
+			checkSource(t, source+"https://oss-cn-hangzhou.aliyuncs.com", true)
+			checkSource(t, source+"http%3A%2F%2FSTORAGE.GOOGLEAPIS.COM%3A8080%2F", true)
+			for _, endpoint := range []string{
+				"https://s3.us-east-1.amazonaws.com", "https://s3.cn-north-1.amazonaws.com.cn",
+				"https://account.blob.core.windows.net", "https://ks3-cn-beijing.ksyuncs.com",
+				"https://tos-cn-beijing.ivolces.com", "https://tos-cn-shanghai.volces.com",
+				"https://cos.ap-beijing.myqcloud.com", "https://cos.ap-beijing.tencentcos.cn",
+				"https://obs.ap-southeast-1.myhuaweicloud.com", "https://obs.cn-north-1.myhwclouds.com",
+				"https://s3.bj.bcebos.com", "https://tos-s3-ap-southeast-1.bytepluses.com",
+				custom, "http://127.0.0.1", "http://[::1]", "https://aliyuncs.com",
+				"https://storage.googleapis.com.example.org", "https://oss-cn-hangzhou.aliyuncs.com.example.org",
+				"https://storage.googleapis.com@other.example.org", "https://other.example.org/storage.googleapis.com",
+				"https://storage.googleapis.com&ENDPOINT=http://localhost",
+				"https://storage.googleapis.com&endpoint=http://localhost", "https://%25zz",
+				"https://user:secret-value@storage.googleapis.com", "file://storage.googleapis.com",
+			} {
+				checkSource(t, source+endpoint, false)
+			}
+			checkSource(t, "gs://bucket/data.csv?endpoint=https://storage.googleapis.com", false)
+			checkSource(t, "oss://bucket/data.csv?endpoint=https://oss-cn-hangzhou.aliyuncs.com", false)
+			checkSource(t, "gcs://bucket/data.csv?EndPoint="+custom, false)
+			checkSource(t, "azblob://bucket/data.csv?%65ndpoint="+custom, false)
+			if kerneltype.IsClassic() || version == "disabled" {
+				err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='azblob://sort?account-name=invalid_name&sas-token=secret-value'")
+				require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
+				require.NotContains(t, err.Error(), "secret-value")
+				t.Run("malformed sort query", func(t *testing.T) {
+					err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='" + malformed + "'")
+					require.ErrorIs(t, err, exeerrors.ErrInvalidOptionVal)
+					require.NotContains(t, err.Error(), "secret-value")
+				})
+				for _, endpoint := range []string{custom, "https://s3.amazonaws.com"} {
+					err = tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='s3://sort?endpoint=" + endpoint + "'")
+					require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
+					require.ErrorContains(t, err, vardef.TiDBCloudStorageAllowedEndpoints)
+				}
+			}
+			admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = '*.internal.example, *.Example.COM'")
+			t.Cleanup(func() { admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = default") })
+			checkSource(t, source+custom, true)
+			checkSource(t, source+"https://storage.internal.example:8443", true)
+			checkSource(t, source+"https://storage.googleapis.com", true)
+			checkSource(t, source+"https://s3.amazonaws.com", false)
+			checkSource(t, "gs://bucket/data.csv?endpoint="+custom, true)
+			checkSource(t, source+"https://example.com", false)
+			checkSource(t, source+"https://notexample.com", false)
+			checkSource(t, source+"https://storage.example.com.other.org", false)
+			checkSource(t, source+custom+"&ENDPOINT=http://localhost", false)
+			if version == "disabled" {
+				// A later invalid option stops execution before storage access.
+				err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='s3://sort?endpoint=" + custom + "', __max_engine_size='invalid'")
+				require.ErrorIs(t, err, exeerrors.ErrInvalidOptionVal)
+				require.ErrorContains(t, err, "__max_engine_size")
+				tk.MustQuery("select @@global.tidb_cloud_storage_allowed_endpoints").Check(testkit.Rows("*.internal.example,*.example.com"))
+				require.ErrorIs(t, admin.ExecToErr("set global tidb_cloud_storage_allowed_endpoints = '*,bad..example'"), variable.ErrWrongValueForVar)
+				checkSource(t, source+custom, true)
+				admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = '127.0.0.1,::1'")
+				checkSource(t, source+"http://127.0.0.1:9000", true)
+				checkSource(t, source+"http://127.0.0.2:9000", false)
+				checkSource(t, source+"http://[::1]:9000", true)
+				checkSource(t, source+"http://[::2]:9000", false)
+				admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = ''")
+				checkSource(t, source+"http://127.0.0.1:9000", false)
+			}
+			admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = 'db-tc'")
+			checkSource(t, source+"http://DB-TC:9000", true)
+			checkSource(t, source+"http://other.db-tc:9000", false)
+			checkSource(t, source+"http://db-tc.default.svc.cluster.local:9000", false)
+			admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = '*'")
+			checkSource(t, source+custom, true)
+			checkSource(t, source+"http://localhost:9000", true)
+			checkSource(t, source+"http://127.0.0.1:9000", true)
+			checkSource(t, source+"https://user:secret-value@storage.example.org", false)
+			checkSource(t, source+"file://storage.example.org", false)
+			checkSource(t, "azblob://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", false)
 		})
 	}
 }
@@ -210,10 +335,11 @@ func TestNextGenS3ExternalID(t *testing.T) {
 					require.NoError(t, err)
 					require.Contains(t, u.Query(), s3like.S3ExternalID)
 					require.Equal(t, "aaa", u.Query().Get(s3like.S3ExternalID))
+					require.Equal(t, "s+k", u.Query().Get(s3like.S3SecretAccessKey))
 					panic("FAIL IT, AS WE CANNOT RUN IT HERE")
 				})
 				for _, schema := range []string{"s3", "oss"} {
-					err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?access-key=ak&secret-access-key=sk'", schema))
+					err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?access-key=ak&secret-access-key=s+k'", schema))
 					require.ErrorContains(t, err, "FAIL IT, AS WE CANNOT RUN IT HERE")
 				}
 			})
@@ -517,4 +643,175 @@ func TestImportIntoValidateColAssignmentsWithEncodeCtx(t *testing.T) {
 			}
 		})
 	}
+}
+
+// maintenanceImportOpenSpy observes child side effects at the import admission boundary.
+type maintenanceImportOpenSpy struct {
+	exec.BaseExecutor
+	opened bool
+}
+
+func (s *maintenanceImportOpenSpy) Open(context.Context) error {
+	s.opened = true
+	return nil
+}
+
+func TestMaintenanceMode(t *testing.T) {
+	const ddlUnavailableMessage = "[executor:8277]During the maintenance window, DDL is currently unavailable. It will be available after maintenance finishes"
+	const importUnavailableMessage = "[executor:8277]During the maintenance window, IMPORT INTO is currently unavailable. It will be available after maintenance finishes"
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.MaintenanceMode = true
+	})
+	// Startup's restricted DDL must work even when user job admission is disabled.
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	if kerneltype.IsClassic() {
+		// Bypass config validation to verify the runtime guards are NextGen-only.
+		tk.MustExec("create table maintenance_classic (a int)")
+		tk.MustExec("alter table maintenance_classic add column b int")
+		tk.MustExec("drop table maintenance_classic")
+		sctx := mock.NewContext()
+		child := &maintenanceImportOpenSpy{BaseExecutor: exec.NewBaseExecutor(sctx, nil, 0)}
+		importExec := &executor.ImportIntoExec{BaseExecutor: exec.NewBaseExecutor(sctx, nil, 0, child)}
+		require.NoError(t, importExec.Open(context.Background()))
+		require.True(t, child.opened)
+		return
+	}
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnOthers)
+	for _, sql := range []string{
+		"create table test.starter_target (a int)",
+		"create table test.starter_source (a int)",
+		"alter table test.starter_source add column upgrade_column int",
+		"alter table test.starter_source drop column upgrade_column",
+	} {
+		rs, err := tk.Session().ExecuteInternal(ctx, sql)
+		require.NoError(t, err)
+		require.Nil(t, rs)
+	}
+
+	t.Run("user DDL", func(t *testing.T) {
+		for _, sql := range []string{
+			"create table starter_rejected (a int)",
+			"alter table starter_target add column b int",
+			"alter table starter_target add column b int, add column c int",
+			"drop table starter_target",
+			"create database starter_rejected_db",
+			"create global temporary table starter_global_temp (a int) on commit delete rows",
+		} {
+			require.ErrorContains(t, tk.ExecToErr(sql), ddlUnavailableMessage)
+			tk.MustGetErrCode(sql, 8277)
+		}
+		require.ErrorContains(t, tk.ExecToErr("explain analyze alter table starter_target add column b int"), ddlUnavailableMessage)
+		tk.MustQuery("show tables like 'starter_rejected'").Check(testkit.Rows())
+		tk.MustQuery("select count(*) from information_schema.columns where table_schema = 'test' and table_name = 'starter_target'").Check(testkit.Rows("1"))
+		tk.MustExec("prepare starter_ddl from 'create table starter_prepared (a int)'")
+		require.ErrorContains(t, tk.ExecToErr("execute starter_ddl"), ddlUnavailableMessage)
+		tk.MustExec("deallocate prepare starter_ddl")
+		id, _, _, err := tk.Session().PrepareStmt("create table starter_binary_prepared (a int)")
+		require.NoError(t, err)
+		_, err = tk.Session().ExecutePreparedStmt(context.Background(), id, nil)
+		require.ErrorContains(t, err, ddlUnavailableMessage)
+		require.NoError(t, tk.Session().DropPreparedStmt(id))
+		tk.MustQuery("show tables like 'starter_prepared'").Check(testkit.Rows())
+		tk.MustQuery("show tables like 'starter_binary_prepared'").Check(testkit.Rows())
+	})
+
+	t.Run("local temporary DDL and DML", func(t *testing.T) {
+		tk.MustExec("create temporary table starter_temp (a int)")
+		tk.MustExec("insert into starter_temp values (1)")
+		tk.MustQuery("select * from starter_temp").Check(testkit.Rows("1"))
+		tk.MustExec("drop temporary table starter_temp")
+		tk.MustExec("insert into starter_source values (1)")
+		tk.MustExec("update starter_source set a = 2")
+		tk.MustQuery("select * from starter_source").Check(testkit.Rows("2"))
+		tk.MustExec("delete from starter_source")
+	})
+
+	for _, closeSession := range []bool{false, true} {
+		t.Run(fmt.Sprintf("release existing table locks/close=%t", closeSession), func(t *testing.T) {
+			t.Cleanup(config.RestoreFunc())
+			config.UpdateGlobal(func(conf *config.Config) {
+				conf.EnableTableLock = true
+				conf.DelayCleanTableLock = 0
+				conf.MaintenanceMode = false
+			})
+			lockTK := testkit.NewTestKit(t, store)
+			closed := false
+			t.Cleanup(func() {
+				config.UpdateGlobal(func(conf *config.Config) {
+					conf.MaintenanceMode = false
+				})
+				if !closed {
+					lockTK.Session().Close()
+				}
+			})
+			lockTK.MustExec("use test")
+			lockTK.MustExec("lock tables starter_target write")
+			require.Len(t, lockTK.Session().GetAllTableLocks(), 1)
+			require.ErrorContains(t, tk.ExecToErr("insert into starter_target values (1)"), "Table 'starter_target' was locked")
+			config.UpdateGlobal(func(conf *config.Config) {
+				conf.MaintenanceMode = true
+			})
+			require.ErrorContains(t, lockTK.ExecToErr("lock tables starter_source write"), ddlUnavailableMessage)
+			require.Len(t, lockTK.Session().GetAllTableLocks(), 1)
+			if closeSession {
+				lockTK.Session().Close()
+				closed = true
+			} else {
+				lockTK.MustExec("unlock tables")
+			}
+			require.Empty(t, lockTK.Session().GetAllTableLocks())
+			tk.MustExec("insert into starter_target values (1)")
+			tk.MustExec("delete from starter_target")
+		})
+	}
+
+	t.Run("rejected table lock preserves session state", func(t *testing.T) {
+		t.Cleanup(config.RestoreFunc())
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.EnableTableLock = true
+		})
+		lockTK := testkit.NewTestKit(t, store)
+		lockTK.MustExec("use test")
+		require.ErrorContains(t, lockTK.ExecToErr("lock tables starter_target write"), ddlUnavailableMessage)
+		require.Empty(t, lockTK.Session().GetAllTableLocks())
+		lockTK.MustExec("create temporary table starter_lock_temp (a int)")
+		lockTK.MustExec("insert into starter_lock_temp values (1)")
+		lockTK.MustQuery("select * from starter_lock_temp").Check(testkit.Rows("1"))
+		lockTK.MustExec("drop temporary table starter_lock_temp")
+		lockTK.MustExec("unlock tables")
+	})
+
+	t.Run("IMPORT INTO", func(t *testing.T) {
+		for _, sql := range []string{
+			"import into starter_target from 's3://bucket/disabled.csv'",
+			"import into starter_target from 's3://bucket/disabled.csv' with detached",
+		} {
+			require.ErrorContains(t, tk.ExecToErr(sql), importUnavailableMessage)
+			tk.MustGetErrCode(sql, 8277)
+		}
+		tk.MustQuery("show import jobs").Check(testkit.Rows())
+		tk.MustQuery("select count(*) from mysql.tidb_global_task").Check(testkit.Rows("0"))
+		tk.MustQuery("select count(*) from mysql.tidb_global_task_history").Check(testkit.Rows("0"))
+	})
+
+	t.Run("import admission precedes child Open", func(t *testing.T) {
+		sctx := mock.NewContext()
+		child := &maintenanceImportOpenSpy{BaseExecutor: exec.NewBaseExecutor(sctx, nil, 0)}
+		importExec := &executor.ImportIntoExec{BaseExecutor: exec.NewBaseExecutor(sctx, nil, 0, child)}
+		require.ErrorContains(t, importExec.Open(context.Background()), importUnavailableMessage)
+		require.False(t, child.opened)
+		sctx.GetSessionVars().InRestrictedSQL = true
+		require.NoError(t, importExec.Open(context.Background()))
+		require.True(t, child.opened)
+	})
+
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.MaintenanceMode = false
+	})
+	tk.MustExec("create table starter_enabled (a int)")
+	tk.MustExec("alter table starter_enabled add column b int")
+	tk.MustExec("drop table starter_enabled")
 }

@@ -108,11 +108,9 @@ type jobContext struct {
 	stepCtxCancel        context.CancelCauseFunc
 	reorgTimeoutOccurred bool
 	inInnerRunOneJobStep bool // Only used for multi-schema change DDL job.
-	// DXF propagates add-index reorganization RU v2 through:
-	// BackfillTaskMeta.Summary.IndexKVSize -> recordDistTaskRU -> reorgCtx.ru ->
-	// reorgFnResult.ru -> stageReorgResultRU -> pendingReorgRU ->
-	// accountPendingReorgRU -> Job.RU. It is persisted only after the matching
-	// table-state transition succeeds.
+	// DXF propagates add-index reorganization RU v2 through recordDistTaskRU ->
+	// reorgCtx.ru -> reorgFnResult.ru -> stageReorgResultRU -> pendingReorgRU ->
+	// accountPendingReorgRU -> Job.RU, reading the workload from the task meta.
 	pendingReorgRU float64
 	// Keep storage-class history changes pending until a batched multi-schema
 	// step is known to commit its TableInfo changes.
@@ -643,9 +641,11 @@ func (w *worker) accountJobRU(job *model.Job) error {
 	if !kerneltype.IsNextGen() {
 		return nil
 	}
-	// For reorganization jobs, only distributed add-index currently accounts
-	// the reorganization workload itself. Other reorganization jobs account the
-	// DDL transaction below, but their reorganization RU v2 is not fully accounted.
+	// The reorganization work itself is accounted separately from this
+	// DDL-transaction sample: distributed add-index charges the ingest KV size,
+	// while transactional backfill workers charge their committed transaction
+	// bytes. Reorganization paths without either hook still only account the DDL
+	// transaction below.
 	txn, err := w.sess.Txn()
 	if err != nil {
 		return errors.Trace(err)
@@ -1187,7 +1187,7 @@ func (w *worker) runOneJobStep(
 		ver, err = onDropCheckConstraint(jobCtx, job)
 	case model.ActionAlterCheckConstraint:
 		ver, err = w.onAlterCheckConstraint(jobCtx, job)
-	case model.ActionModifyEngineAttribute:
+	case model.ActionModifyEngineAttribute, model.ActionRecalculateStorageClassInterval:
 		ver, err = w.onModifyTableEngineAttribute(jobCtx, job)
 	case model.ActionRefreshMeta:
 		ver, err = onRefreshMeta(jobCtx, job)

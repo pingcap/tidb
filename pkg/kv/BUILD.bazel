@@ -85,7 +85,7 @@ go_test(
     ],
     embed = [":kv"],
     flaky = True,
-    shard_count = 32,
+    shard_count = 33,
     deps = [
         "//pkg/config/kerneltype",
         "//pkg/keyspace",

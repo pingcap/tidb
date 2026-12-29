@@ -73,7 +73,7 @@ func (b *Builder) ApplyDiff(m meta.Reader, diff *model.SchemaDiff) ([]int64, err
 	case model.ActionCreateSchema:
 		return nil, applyCreateSchema(b, m, diff)
 	case model.ActionDropSchema:
-		return applyDropSchema(b, diff), nil
+		return applyDropSchema(b, diff)
 	case model.ActionRecoverSchema:
 		return applyRecoverSchema(b, m, diff)
 	case model.ActionModifySchemaCharsetAndCollate:
@@ -166,7 +166,7 @@ func applyRefreshMeta(b *Builder, m meta.Reader, diff *model.SchemaDiff) ([]int6
 				OldTableID:    oldTableID,
 				IsRefreshMeta: true,
 			}
-			return applyDropSchema(b, schemaDiff), nil
+			return applyDropSchema(b, schemaDiff)
 		}
 
 		// Schema exists in kv but not in infoschema, create it to infoschema
@@ -1084,7 +1084,15 @@ func (b *Builder) initVirtualTables(schemaVersion int64) error {
 	}
 	// Initialize virtual tables.
 	for _, driver := range drivers {
-		err := b.createSchemaTablesForDB(driver.DBInfo, driver.TableFromMeta, schemaVersion)
+		dbInfo := driver.DBInfo
+		if dbInfo.ID == autoid.InformationSchemaDBID && !config.GetGlobalConfig().EnableStorageClass {
+			// Filter after startup configuration is loaded, without changing the shared driver.
+			dbInfo = dbInfo.Copy()
+			dbInfo.Deprecated.Tables = slices.DeleteFunc(dbInfo.Deprecated.Tables, func(tbl *model.TableInfo) bool {
+				return tbl.Name.O == TableStorageClassTransitions
+			})
+		}
+		err := b.createSchemaTablesForDB(dbInfo, driver.TableFromMeta, schemaVersion)
 		if err != nil {
 			return errors.Trace(err)
 		}

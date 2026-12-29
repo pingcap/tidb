@@ -78,7 +78,7 @@ const (
 	MaxRocksdbBlockReadCountStr                = "MAX_ROCKSDB_BLOCK_READ_COUNT"
 	AvgRocksdbBlockReadByteStr                 = "AVG_ROCKSDB_BLOCK_READ_BYTE"
 	MaxRocksdbBlockReadByteStr                 = "MAX_ROCKSDB_BLOCK_READ_BYTE"
-	IAExecCountStr                             = "IA_REMOTE_EXEC_COUNT"
+	IAExecCountStr                             = "IA_EXEC_COUNT"
 	AvgIARemoteReadSegmentCountStr             = "AVG_IA_REMOTE_READ_SEGMENT_COUNT"
 	MaxIARemoteReadSegmentCountStr             = "MAX_IA_REMOTE_READ_SEGMENT_COUNT"
 	AvgIARemoteReadSegmentSizeStr              = "AVG_IA_REMOTE_READ_SEGMENT_SIZE"
@@ -508,7 +508,7 @@ var columnFactoryMap = map[string]columnFactory{
 		if err != nil {
 			logutil.BgLogger().Error("decode plan in statement summary failed",
 				zap.String("plan", record.SamplePlan),
-				zap.String("query", record.SampleSQL), zap.Error(err))
+				zap.String("query", record.NormalizedSQL), zap.Error(err))
 			plan = ""
 		}
 		return plan

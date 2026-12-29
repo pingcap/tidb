@@ -169,6 +169,7 @@ func (do *Domain) rebuildSysVarCache(ctx sessionctx.Context) error {
 	defer do.sysVarCache.Unlock()
 	do.sysVarCache.session = newSessionCache
 	do.sysVarCache.global = newGlobalCache
+	vardef.SysVarCacheLoaded.Store(true)
 	do.infoCache.ReSize(int(vardef.SchemaVersionCacheLimit.Load()))
 	return nil
 }

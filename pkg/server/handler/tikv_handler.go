@@ -267,13 +267,13 @@ func (t *TikvHandlerTool) GetRegionsMeta(regionIDs []uint64) ([]RegionMeta, erro
 		}
 
 		failpoint.Inject("errGetRegionByIDEmpty", func(val failpoint.Value) {
-			if val.(bool) {
+			if val.(bool) && region != nil {
 				region.Meta = nil
 			}
 		})
 
-		if region.Meta == nil {
-			return nil, errors.Errorf("region not found for regionID %q", regionID)
+		if region == nil || region.Meta == nil {
+			return nil, errors.Errorf("region not found for regionID %d", regionID)
 		}
 		regions[i] = RegionMeta{
 			ID:          regionID,

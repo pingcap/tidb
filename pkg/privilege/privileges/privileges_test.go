@@ -871,9 +871,13 @@ func TestExchangePartitionRejectsReservedSystemTableTarget(t *testing.T) {
 		PARTITION p1 VALUES LESS THAN (200)
 	)`)
 
-	err := tk.ExecToErr(`ALTER TABLE exchange_reserved.pt EXCHANGE PARTITION p0 WITH TABLE mysql.tidb_ddl_job`)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "Exchange partition on system table 'mysql.tidb_ddl_job'")
+	for _, table := range []string{"mysql.tidb_ddl_job", "mysql.tidb_ddl_reorg", "mysql.tidb_ddl_history"} {
+		t.Run(table, func(t *testing.T) {
+			err := tk.ExecToErr(fmt.Sprintf("ALTER TABLE exchange_reserved.pt EXCHANGE PARTITION p0 WITH TABLE %s", table))
+			require.Error(t, err)
+			require.Contains(t, err.Error(), fmt.Sprintf("Exchange partition on system table '%s'", table))
+		})
+	}
 }
 
 func TestRenameTablesChecksAllPairsPrivileges(t *testing.T) {
@@ -1488,6 +1492,11 @@ func testSecurityEnhancedModeSysVars(t *testing.T, semVer string) {
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
 	_, err = tk.Exec("SET GLOBAL tidb_top_sql_max_time_series_count = 100")
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
+	_, err = tk.Exec("SET GLOBAL tidb_cloud_storage_allowed_endpoints = '*'")
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
+	tk.MustQuery(`SHOW GLOBAL VARIABLES LIKE 'tidb_cloud_storage_allowed_endpoints'`).Check(testkit.Rows())
+	_, err = tk.Exec("SELECT @@global.tidb_cloud_storage_allowed_endpoints")
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
 
 	_, err = tk.Exec("SELECT @@global.tidb_force_priority")
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
@@ -1513,6 +1522,8 @@ func testSecurityEnhancedModeSysVars(t *testing.T, semVer string) {
 	// should not actually make any change.
 	tk.MustExec("SET @@global.tidb_force_priority = 'NO_PRIORITY'")
 	tk.MustExec("SET GLOBAL tidb_enable_telemetry = ON")
+	tk.MustExec("SET GLOBAL tidb_cloud_storage_allowed_endpoints = '*.example.com'")
+	tk.MustQuery("SELECT @@global.tidb_cloud_storage_allowed_endpoints").Check(testkit.Rows("*.example.com"))
 
 	tk.MustQuery(`SELECT @@global.tidb_force_priority`).Check(testkit.Rows("NO_PRIORITY"))
 	tk.MustQuery(`SELECT @@global.tidb_enable_telemetry`).Check(testkit.Rows("1"))
@@ -2325,7 +2336,7 @@ func TestVerificationInfoWithSessionTokenPlugin(t *testing.T) {
 	rootTk := testkit.NewTestKit(t, store)
 	rootTk.MustExec(`CREATE USER 'testuser'@'localhost' PASSWORD EXPIRE`)
 	// prepare session token
-	token, err := sessionstates.CreateSessionToken("testuser")
+	token, err := sessionstates.CreateSessionToken("testuser", "localhost")
 	require.NoError(t, err)
 	tokenBytes, err := json.Marshal(token)
 	require.NoError(t, err)
@@ -2356,9 +2367,29 @@ func TestVerificationInfoWithSessionTokenPlugin(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "rg1", tk.Session().GetSessionVars().ResourceGroupName)
 
+	// Loopback aliases still resolve to the same localhost privilege record.
+	loopbackUser := &auth.UserIdentity{Username: "testuser", Hostname: "127.0.0.1", AuthPlugin: mysql.AuthTiDBSessionToken}
+	require.NoError(t, tk.Session().Auth(loopbackUser, tokenBytes, nil, nil))
+
 	// Wrong token
 	err = tk.Session().Auth(user, nil, nil, nil)
 	require.ErrorContains(t, err, "Access denied")
+
+	// A valid token must not authenticate a different account, even when only
+	// the username case or the matched host differs.
+	rootTk.MustExec(`CREATE USER 'TESTUSER'@'localhost' IDENTIFIED BY 'other-password'`)
+	rootTk.MustExec(`CREATE USER 'testuser'@'%' IDENTIFIED BY 'other-password'`)
+	rootTk.MustExec(`GRANT ALL ON *.* TO 'TESTUSER'@'localhost', 'testuser'@'%'`)
+	for _, target := range []*auth.UserIdentity{
+		{Username: "TESTUSER", Hostname: "localhost", AuthPlugin: mysql.AuthTiDBSessionToken},
+		{Username: "testuser", Hostname: "192.0.2.1", AuthPlugin: mysql.AuthTiDBSessionToken},
+	} {
+		t.Run(target.String(), func(t *testing.T) {
+			targetTk := testkit.NewTestKit(t, store)
+			err := targetTk.Session().Auth(target, tokenBytes, nil, nil)
+			require.ErrorContains(t, err, "Access denied")
+		})
+	}
 }
 
 func TestNilHandleInSkipWithGrant(t *testing.T) {

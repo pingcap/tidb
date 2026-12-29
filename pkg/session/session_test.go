@@ -37,7 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
-	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	kvstore "github.com/pingcap/tidb/pkg/store"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
@@ -46,12 +46,124 @@ import (
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+func TestInitLegacyECDSASessionToken(t *testing.T) {
+	original := vardef.IsLegacyECDSASessionTokenDisabled()
+	t.Cleanup(func() { vardef.SetLegacyECDSASessionTokenDisabled(original) })
+	t.Run("fresh bootstrap", func(t *testing.T) {
+		if kerneltype.IsClassic() {
+			vardef.SetLegacyECDSASessionTokenDisabled(false)
+		}
+		store, dom := CreateStoreAndBootstrap(t)
+		defer func() { require.NoError(t, store.Close()) }()
+		defer dom.Close()
+		require.True(t, vardef.IsLegacyECDSASessionTokenDisabled())
+		version, err := store.CurrentVersion(kv.GlobalTxnScope)
+		require.NoError(t, err)
+		disabled, err := meta.NewReader(store.GetSnapshot(version)).GetLegacyECDSASessionTokenDisabled()
+		require.NoError(t, err)
+		require.Equal(t, kerneltype.IsClassic(), disabled)
+	})
+	if kerneltype.IsNextGen() {
+		require.True(t, vardef.IsLegacyECDSASessionTokenDisabled())
+		// A nil embedded store proves NextGen bypasses metadata entirely.
+		require.NoError(t, initLegacyECDSASessionToken(&legacySessionTokenStorage{}, false))
+		require.NoError(t, initLegacyECDSASessionToken(&legacySessionTokenStorage{}, true))
+		return
+	}
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	vardef.SetLegacyECDSASessionTokenDisabled(false)
+	// Existing clusters without the metadata key retain upgrade compatibility.
+	require.NoError(t, initLegacyECDSASessionToken(store, false))
+	require.False(t, vardef.IsLegacyECDSASessionTokenDisabled())
+
+	injectedErr := errors.New("legacy session token metadata failure")
+	failingStore := &legacySessionTokenStorage{
+		Storage:      store,
+		commitErr:    injectedErr,
+		beforeCommit: func() { require.False(t, vardef.IsLegacyECDSASessionTokenDisabled()) },
+	}
+	require.ErrorIs(t, initLegacyECDSASessionToken(failingStore, true), injectedErr)
+	require.False(t, vardef.IsLegacyECDSASessionTokenDisabled())
+	require.NoError(t, initLegacyECDSASessionToken(store, false))
+	require.False(t, vardef.IsLegacyECDSASessionTokenDisabled())
+
+	failingStore.commitErr = nil
+	failingStore.readErr = injectedErr
+	require.ErrorIs(t, initLegacyECDSASessionToken(failingStore, false), injectedErr)
+	require.False(t, vardef.IsLegacyECDSASessionTokenDisabled())
+	// Startup must propagate metadata read failures before initializing a domain.
+	_, err = BootstrapSession(failingStore)
+	require.ErrorIs(t, err, injectedErr)
+
+	// Fresh bootstrap commits the transition before publishing it in memory.
+	failingStore.readErr = nil
+	require.NoError(t, initLegacyECDSASessionToken(failingStore, true))
+	require.True(t, vardef.IsLegacyECDSASessionTokenDisabled())
+	vardef.SetLegacyECDSASessionTokenDisabled(false)
+	require.NoError(t, initLegacyECDSASessionToken(store, false))
+	require.True(t, vardef.IsLegacyECDSASessionTokenDisabled())
+	require.NoError(t, initLegacyECDSASessionToken(store, true))
+
+	// A missing flag from another store must never undo an observed transition.
+	emptyStore, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, emptyStore.Close()) })
+	require.NoError(t, initLegacyECDSASessionToken(emptyStore, false))
+	require.True(t, vardef.IsLegacyECDSASessionTokenDisabled())
+}
+
+type legacySessionTokenStorage struct {
+	kv.Storage
+	readErr      error
+	commitErr    error
+	beforeCommit func()
+}
+
+func (s *legacySessionTokenStorage) Begin(opts ...tikv.TxnOption) (kv.Transaction, error) {
+	txn, err := s.Storage.Begin(opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &legacySessionTokenTransaction{Transaction: txn, readErr: s.readErr, commitErr: s.commitErr, beforeCommit: s.beforeCommit}, nil
+}
+
+type legacySessionTokenTransaction struct {
+	kv.Transaction
+	readErr      error
+	commitErr    error
+	beforeCommit func()
+}
+
+func (t *legacySessionTokenTransaction) Get(ctx context.Context, key kv.Key, opts ...kv.GetOption) (kv.ValueEntry, error) {
+	if t.readErr != nil {
+		return kv.ValueEntry{}, t.readErr
+	}
+	return t.Transaction.Get(ctx, key, opts...)
+}
+
+func (t *legacySessionTokenTransaction) Commit(ctx context.Context) error {
+	if t.beforeCommit != nil {
+		t.beforeCommit()
+	}
+	if t.commitErr != nil {
+		if err := t.Transaction.Rollback(); err != nil {
+			return err
+		}
+		return t.commitErr
+	}
+	return t.Transaction.Commit(ctx)
+}
 
 func TestGetStartMode(t *testing.T) {
 	require.Equal(t, ddl.Normal, getStartMode(currentBootstrapVersion))
@@ -349,21 +461,20 @@ func TestMemArbitratorSession(t *testing.T) {
 	require.Equal(t, int64(3), approxCompilePlanTokenCnt("select @@version @a", false))
 
 	normalizedSQL := "select * from `t` where `a` = ?"
-	db1DigestID := buildMemArbitratorDigestID(normalizedSQL, []stmtctx.TableEntry{{DB: "db1", Table: "t"}}, "db1")
-	db2DigestID := buildMemArbitratorDigestID(normalizedSQL, []stmtctx.TableEntry{{DB: "db2", Table: "t"}}, "db2")
+	db1DigestID := buildMemArbitratorDigestID(normalizedSQL, "db1")
+	db2DigestID := buildMemArbitratorDigestID(normalizedSQL, "db2")
 	require.NotEqual(t, db1DigestID, db2DigestID)
 
 	explicitDBSQL := "select * from `db3`.`t` where `a` = ?"
-	db3Table := []stmtctx.TableEntry{{DB: "db3", Table: "t"}}
+	require.NotEqual(t,
+		buildMemArbitratorDigestID(explicitDBSQL, "db1"),
+		buildMemArbitratorDigestID(explicitDBSQL, "db2"))
 	require.Equal(t,
-		buildMemArbitratorDigestID(explicitDBSQL, db3Table, "db1"),
-		buildMemArbitratorDigestID(explicitDBSQL, db3Table, "db2"))
-	require.Equal(t,
-		buildMemArbitratorDigestID(explicitDBSQL, db3Table, "db1"),
-		buildMemArbitratorDigestID(explicitDBSQL, []stmtctx.TableEntry{{DB: "DB3", Table: "T"}}, "db1"))
+		buildMemArbitratorDigestID(explicitDBSQL, "DB1"),
+		buildMemArbitratorDigestID(explicitDBSQL, "db1"))
 
 	require.NotEqual(t,
-		buildMemArbitratorDigestID(normalizedSQL, nil, "db1"),
-		buildMemArbitratorDigestID(normalizedSQL, nil, "db2"))
-	require.Equal(t, memory.InvalidDigestID, buildMemArbitratorDigestID("", db3Table, "db1"))
+		buildMemArbitratorDigestID(normalizedSQL, "db1"),
+		buildMemArbitratorDigestID(normalizedSQL, "db2"))
+	require.Equal(t, memory.InvalidDigestID, buildMemArbitratorDigestID("", "db1"))
 }

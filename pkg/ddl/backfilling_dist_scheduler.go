@@ -174,6 +174,7 @@ func (sch *LitBackfillScheduler) OnNextSubtasksBatch(
 				store.(kv.StorageWithPD),
 				taskHandle,
 				task,
+				nodeCnt,
 				backfillMeta.CloudStorageURI,
 				logger)
 			if err != nil {
@@ -246,7 +247,38 @@ func skipMergeSort(stats []simplesst.MultipleFilesStat, concurrency int) bool {
 }
 
 // OnDone implements scheduler.Extension interface.
-func (*LitBackfillScheduler) OnDone(_ context.Context, _ diststorage.TaskHandle, _ *proto.Task) error {
+// For the temp-index merge step it records the committed transaction bytes of
+// the subtasks into task.Meta. The framework persists the mutated meta with the
+// success state transition, so recordDistTaskRU can convert it to RU later, even
+// after the subtasks are moved to the history tables. The recorded size is
+// best-effort, see mergeTempIndexExecutor.RunSubtask.
+func (sch *LitBackfillScheduler) OnDone(_ context.Context, h diststorage.TaskHandle, task *proto.Task) error {
+	// Only the NextGen temp-index merge is accounted, and reverted tasks are not
+	// accounted at all.
+	if !kerneltype.IsNextGen() || task.State == proto.TaskStateReverting || !sch.MergeTempIndex {
+		return nil
+	}
+	summaries, err := h.GetPreviousSubtaskSummary(task.ID, proto.BackfillStepMergeTempIndex)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	taskMeta := &BackfillTaskMeta{}
+	if err := json.Unmarshal(task.Meta, taskMeta); err != nil {
+		return errors.Trace(err)
+	}
+	var txnKVSize uint64
+	for _, summary := range summaries {
+		txnKVSize += uint64(summary.Processed.Load())
+	}
+	if taskMeta.Summary == nil {
+		taskMeta.Summary = &BackfillTaskSummary{}
+	}
+	taskMeta.Summary.MergeTempIndexTxnKVSize = txnKVSize
+	newMeta, err := json.Marshal(taskMeta)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	task.Meta = newMeta
 	return nil
 }
 
@@ -454,6 +486,7 @@ func generateGlobalSortIngestPlan(
 	store kv.StorageWithPD,
 	taskHandle diststorage.TaskHandle,
 	task *proto.Task,
+	nodeCnt int,
 	cloudStorageURI string,
 	logger *zap.Logger,
 ) ([][]byte, uint64, error) {
@@ -514,11 +547,6 @@ func generateGlobalSortIngestPlan(
 		failpoint.Return(metaArr, totalKVSize, nil)
 	})
 
-	instanceIDs, err := scheduler.GetLiveExecIDs(ctx)
-	if err != nil {
-		return nil, totalKVSize, err
-	}
-	iCnt := int64(len(instanceIDs))
 	metaArr := make([]*BackfillSubTaskMeta, 0, 16)
 	for i, g := range kvMetaGroups {
 		eleID := int64(0)
@@ -526,7 +554,7 @@ func generateGlobalSortIngestPlan(
 		if i < len(eleIDs) {
 			eleID = eleIDs[i]
 		}
-		newMeta, err := splitSubtaskMetaForOneKVMetaGroup(ctx, store, g, eleID, cloudStorageURI, iCnt, logger)
+		newMeta, err := splitSubtaskMetaForOneKVMetaGroup(ctx, store, g, eleID, cloudStorageURI, int64(nodeCnt), logger)
 		if err != nil {
 			return nil, totalKVSize, errors.Trace(err)
 		}
@@ -635,9 +663,10 @@ func splitSubtaskMetaForOneKVMetaGroup(
 		regionSplitKeys = append(regionSplitKeys, endKey)
 		m := &BackfillSubTaskMeta{
 			MetaGroups: []*globalsort.SortedKVMeta{{
-				StartKey:    startKey,
-				EndKey:      endKey,
-				TotalKVSize: kvMeta.TotalKVSize / uint64(instanceCnt),
+				StartKey: startKey,
+				EndKey:   endKey,
+				// A non-empty range must not be mistaken for an empty engine.
+				TotalKVSize: max(1, kvMeta.TotalKVSize/uint64(instanceCnt)),
 			}},
 			DataFiles:      dataFiles,
 			StatFiles:      statFiles,
