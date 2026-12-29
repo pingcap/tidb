@@ -718,15 +718,16 @@ func useInvalidatedBeforeDeferRun(origStore, deferInstr ssa.Instruction, isOverw
 	}
 	for _, b := range fn.Blocks {
 		for _, instr := range b.Instrs {
-			ret, ok := instr.(*ssa.Return)
-			if !ok {
+			switch instr.(type) {
+			case *ssa.Return, *ssa.Panic:
+			default:
 				continue
 			}
-			// Only check returns reachable from deferInstr.
-			if useInvalidatedByStoreOrder(deferInstr, ret, func(ssa.Instruction) bool { return false }) {
+			// Only check exits reachable from deferInstr.
+			if useInvalidatedByStoreOrder(deferInstr, instr, func(ssa.Instruction) bool { return false }) {
 				continue
 			}
-			if useInvalidatedByStoreOrder(origStore, ret, isOverwrite) {
+			if useInvalidatedByStoreOrder(origStore, instr, isOverwrite) {
 				return true
 			}
 		}
@@ -764,41 +765,110 @@ func sameSlotPointerLoad(a, b ssa.Value) bool {
 	if !oka || !okb || ua.Op != token.MUL || ub.Op != token.MUL {
 		return false
 	}
+	var isSlotReassign func(ssa.Instruction) bool
 	switch xa := ua.X.(type) {
 	case *ssa.FieldAddr:
-		if xb, ok := ub.X.(*ssa.FieldAddr); ok {
-			return xa.Field == xb.Field && valueMayAlias(xa.X, xb.X, map[ssa.Value]bool{})
+		xb, ok := ub.X.(*ssa.FieldAddr)
+		if !ok || xa.Field != xb.Field || !valueMayAlias(xa.X, xb.X, map[ssa.Value]bool{}) {
+			return false
+		}
+		isSlotReassign = func(instr ssa.Instruction) bool {
+			st, ok := instr.(*ssa.Store)
+			if !ok {
+				return false
+			}
+			if valueMayAlias(st.Addr, xa.X, map[ssa.Value]bool{}) {
+				return true
+			}
+			fa, ok := st.Addr.(*ssa.FieldAddr)
+			return ok && fa.Field == xa.Field && valueMayAlias(fa.X, xa.X, map[ssa.Value]bool{})
 		}
 	case *ssa.IndexAddr:
-		if xb, ok := ub.X.(*ssa.IndexAddr); ok {
-			return valueMayAlias(xa.X, xb.X, map[ssa.Value]bool{}) && mapKeysMatch(xa.Index, xb.Index)
+		xb, ok := ub.X.(*ssa.IndexAddr)
+		if !ok || !valueMayAlias(xa.X, xb.X, map[ssa.Value]bool{}) || !mapKeysMatch(xa.Index, xb.Index) {
+			return false
+		}
+		isSlotReassign = func(instr ssa.Instruction) bool {
+			st, ok := instr.(*ssa.Store)
+			if !ok {
+				return false
+			}
+			ia, ok := st.Addr.(*ssa.IndexAddr)
+			return ok && valueMayAlias(ia.X, xa.X, map[ssa.Value]bool{}) && mapKeysMatch(ia.Index, xa.Index)
+		}
+	default:
+		return false
+	}
+	// If the pointer slot itself is reassigned between the two loads (e.g., saved := p.addr;
+	// p.addr = &noop; *p.addr = ...), the two loads do not necessarily point to the same callback.
+	if ua.Parent() == ub.Parent() {
+		if !useInvalidatedByStoreOrder(ua, ub, func(ssa.Instruction) bool { return false }) &&
+			useInvalidatedByStoreOrder(ua, ub, isSlotReassign) {
+			return false
+		}
+		if !useInvalidatedByStoreOrder(ub, ua, func(ssa.Instruction) bool { return false }) &&
+			useInvalidatedByStoreOrder(ub, ua, isSlotReassign) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // helperOverwritesParamSlot reports whether fn may modify *param, recursively
-// inspecting same-package callees up to maxDepth and conservatively returning
-// true when a callee body is unavailable or param escapes via store/send/closure.
+// inspecting same-package callees up to maxDepth (including tracking pointer
+// aliases returned by nested read-only calls) and conservatively returning true
+// when a callee body is unavailable or param escapes via store/send/closure.
 func helperOverwritesParamSlot(fn *ssa.Function, param *ssa.Parameter, depth int) bool {
 	if fn == nil || param == nil {
 		return false
 	}
-	for _, b := range fn.Blocks {
-		for _, instr := range b.Instrs {
-			switch ins := instr.(type) {
+	aliases := map[ssa.Value]bool{param: true}
+	queue := []ssa.Value{param}
+	addAlias := func(v ssa.Value) {
+		if v != nil && !aliases[v] {
+			aliases[v] = true
+			queue = append(queue, v)
+		}
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		refs := cur.Referrers()
+		if refs == nil {
+			continue
+		}
+		for _, r := range *refs {
+			switch ins := r.(type) {
+			case *ssa.Phi:
+				addAlias(ins)
+			case *ssa.ChangeType:
+				addAlias(ins)
 			case *ssa.Store:
-				if valueMayAlias(ins.Addr, param, map[ssa.Value]bool{}) || valueMayAlias(ins.Val, param, map[ssa.Value]bool{}) {
+				if ins.Addr == cur || ins.Val == cur {
 					return true
+				}
+			case *ssa.Send:
+				if ins.X == cur {
+					return true
+				}
+			case *ssa.MapUpdate:
+				if ins.Value == cur {
+					return true
+				}
+			case *ssa.MakeClosure:
+				for _, bind := range ins.Bindings {
+					if bind == cur {
+						return true
+					}
 				}
 			case *ssa.Call, *ssa.Defer, *ssa.Go:
 				common := callCommonOf(ins)
-				if valueMayAlias(common.Value, param, map[ssa.Value]bool{}) {
+				if common.Value == cur {
 					return true
 				}
 				callee := common.StaticCallee()
 				for i, arg := range common.Args {
-					if !valueMayAlias(arg, param, map[ssa.Value]bool{}) {
+					if arg != cur {
 						continue
 					}
 					if callee == nil || len(callee.Blocks) == 0 || depth >= maxDepth || i >= len(callee.Params) {
@@ -807,19 +877,19 @@ func helperOverwritesParamSlot(fn *ssa.Function, param *ssa.Parameter, depth int
 					if helperOverwritesParamSlot(callee, callee.Params[i], depth+1) {
 						return true
 					}
-				}
-			case *ssa.Send:
-				if valueMayAlias(ins.X, param, map[ssa.Value]bool{}) {
-					return true
-				}
-			case *ssa.MapUpdate:
-				if valueMayAlias(ins.Value, param, map[ssa.Value]bool{}) {
-					return true
-				}
-			case *ssa.MakeClosure:
-				for _, bind := range ins.Bindings {
-					if valueMayAlias(bind, param, map[ssa.Value]bool{}) {
-						return true
+					// Track any pointer/resource result returned by the nested call as a potential alias.
+					if callIns, ok := ins.(*ssa.Call); ok && callIns.Type() != nil {
+						if _, isTuple := callIns.Type().(*types.Tuple); !isTuple {
+							if canHoldResource(callIns.Type()) {
+								addAlias(callIns)
+							}
+						} else if crefs := callIns.Referrers(); crefs != nil {
+							for _, cr := range *crefs {
+								if ext, ok := cr.(*ssa.Extract); ok && canHoldResource(ext.Type()) {
+									addAlias(ext)
+								}
+							}
+						}
 					}
 				}
 			}

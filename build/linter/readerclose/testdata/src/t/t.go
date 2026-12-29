@@ -977,3 +977,49 @@ func goodDirectDeferEvalBeforeReplace(ctx context.Context, s Storage) error {
 	c.fn = func() {}
 	return nil
 }
+
+func badCallbackReplacedBeforePanic(ctx context.Context, s Storage) {
+	r, err := s.Open(ctx, "cb_panic_replace.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	p := addrBox{addr: &c.fn}
+	defer runAddrBox(&p)
+	c.fn = func() {}
+	panic("boom")
+}
+
+func runSavedBeforeReassignAddrBox(p *addrBox) {
+	saved := p.addr
+	noop := func() {}
+	p.addr = &noop
+	*p.addr = func() {}
+	(*saved)()
+}
+
+func goodCallbackSavedAddrBeforeSlotReassign(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_saved_before_reassign.csv")
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	p := addrBox{addr: &c.fn}
+	defer runSavedBeforeReassignAddrBox(&p)
+	return nil
+}
+
+func replaceViaIdentityAndForward(p *func()) *func() {
+	*identityCallbackPtr(p) = func() {}
+	return p
+}
+
+func badCallbackReplacedViaIdentityReturn(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_id_ret_ow.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	defer (*replaceViaIdentityAndForward(&c.fn))()
+	return nil
+}
