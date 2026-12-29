@@ -610,7 +610,7 @@ func extractChangedTestsFromFile(filePath string, hc hunkChanges, activeTags map
 func collectChangedTests(repo, wtDir, baseSHA, headSHA string, testFiles []string, activeTags map[string]bool, newFailpoints []string) (map[string][]string, []string, []string, error) {
 	pkgTestSets := map[string]map[string]bool{}
 	var skippedFiles []string
-	var skippedNewFP []string
+	skippedNewFP := make([]string, 0, len(testFiles))
 	for _, tf := range testFiles {
 		diff, err := gitOutput(repo, "diff", "-U0", baseSHA+".."+headSHA, "--", tf)
 		if err != nil {
