@@ -196,6 +196,7 @@ type Executor interface {
 		cs ...CreateTableOption) error
 
 	// BatchCreateTableWithInfo is like CreateTableWithInfo, but can handle multiple tables.
+	// Member tables of an affinity table group are rejected; use CreateTableWithInfo instead.
 	BatchCreateTableWithInfo(ctx sessionctx.Context,
 		schema ast.CIStr,
 		info []*model.TableInfo,
@@ -1447,6 +1448,9 @@ func (e *executor) BatchCreateTableWithInfo(ctx sessionctx.Context,
 		}
 		if jobItem == nil {
 			continue
+		}
+		if err := checkNotAffinityTableGroupMember(info, "batch creation"); err != nil {
+			return err
 		}
 
 		// if jobW.Type == model.ActionCreateTables, it is initialized

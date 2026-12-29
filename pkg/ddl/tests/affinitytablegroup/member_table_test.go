@@ -380,10 +380,40 @@ func TestMemberTableOtherDDL(t *testing.T) {
 	} {
 		e.tk.MustGetErrCode(sql, errno.ErrAffinityTableGroupMember)
 	}
+	e.tk.MustExec("insert into t values (1)")
+	gidBefore := e.globalID()
 	member := e.table("t").Clone()
 	member.Name = ast.NewCIStr("t2")
 	err := e.dom.DDLExecutor().CreateTableWithInfo(e.tk.Session(), ast.NewCIStr("test"), member, nil, ddl.WithIDAllocated(true))
 	require.ErrorContains(t, err, "[ddl:8287]")
+	require.ErrorContains(t, err, "preallocated IDs")
+
+	plain := e.table("ordinary").Clone()
+	plain.Name = ast.NewCIStr("ordinary2")
+	err = e.dom.DDLExecutor().BatchCreateTableWithInfo(e.tk.Session(), ast.NewCIStr("test"), []*model.TableInfo{plain, member.Clone()})
+	require.ErrorContains(t, err, "[ddl:8287]")
+	require.ErrorContains(t, err, "batch creation")
+	require.False(t, e.dom.InfoSchema().TableExists(ast.NewCIStr("test"), ast.NewCIStr("ordinary2")))
+	require.False(t, e.dom.InfoSchema().TableExists(ast.NewCIStr("test"), ast.NewCIStr("t2")))
+
+	freshMember := member.Clone()
+	freshMember.ID = 0
+	for i := range freshMember.Partition.Definitions {
+		freshMember.Partition.Definitions[i].ID = 0
+	}
+	err = e.dom.DDLExecutor().BatchCreateTableWithInfo(e.tk.Session(), ast.NewCIStr("test"), []*model.TableInfo{freshMember})
+	require.ErrorContains(t, err, "[ddl:8287]")
+	require.ErrorContains(t, err, "batch creation")
+
+	err = e.dom.DDLExecutor().BatchCreateTableWithInfo(e.tk.Session(), ast.NewCIStr("test"), []*model.TableInfo{member.Clone()}, ddl.WithIDAllocated(true))
+	require.ErrorContains(t, err, "[ddl:8287]")
+	require.ErrorContains(t, err, "preallocated IDs")
+
+	existing := e.table("t").Clone()
+	require.NoError(t, e.dom.DDLExecutor().BatchCreateTableWithInfo(e.tk.Session(), ast.NewCIStr("test"), []*model.TableInfo{existing}, ddl.WithOnExist(ddl.OnExistIgnore)))
+
+	e.tk.MustQuery("select a from t").Check(testkit.Rows("1"))
+	require.Equal(t, gidBefore, e.globalID())
 	require.EqualValues(t, 0, e.requireMember("t", group))
 	require.EqualValues(t, 1, e.nextSlot(group))
 

@@ -147,7 +147,8 @@ themselves:
   member slot in the transaction that submits the job. The slot determines the
   partition IDs, while the table ID is an ordinary global ID. Slots are never
   returned, even if the job is cancelled. Such a job is submitted alone, so it is
-  not merged by fast create table. It depends on the group in shared mode, and the
+  not merged by fast create table, and `BatchCreateTableWithInfo` rejects member
+  tables. It depends on the group in shared mode, and the
   owner checks the group and the partition IDs again. A member has no PD groups of
   its own, so the table affinity paths above, including the reconciler, skip it.
 - `DROP AFFINITY TABLE GROUP` fails while the group has member tables. It can be
