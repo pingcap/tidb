@@ -97,7 +97,7 @@ func TestExisting(t *testing.T) {
 	}
 
 	tags := buildTagSet("intest")
-	tests, _, _, err := extractChangedTestsFromFile(path, hunkChanges{pureDeletes: []int{10}}, tags, nil)
+	tests, _, err := extractChangedTestsFromFile(path, hunkChanges{pureDeletes: []int{10}}, tags)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestExisting(t *testing.T) {
 		t.Fatalf("expected deletion after closing brace not to select TestExisting, got %v", tests)
 	}
 
-	tests, _, _, err = extractChangedTestsFromFile(path, hunkChanges{pureDeletes: []int{9}}, tags, nil)
+	tests, _, err = extractChangedTestsFromFile(path, hunkChanges{pureDeletes: []int{9}}, tags)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestExisting(t *testing.T) {
 	}
 
 	// Deleting the first statement in TestExisting anchors on the opening line (line 7).
-	tests, _, _, err = extractChangedTestsFromFile(path, hunkChanges{pureDeletes: []int{7}}, tags, nil)
+	tests, _, err = extractChangedTestsFromFile(path, hunkChanges{pureDeletes: []int{7}}, tags)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,14 +134,14 @@ func TestBuildConstraintEvaluation(t *testing.T) {
 	if err := os.WriteFile(rtPath, []byte(rtSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	tests, _, skipped, err := extractChangedTestsFromFile(rtPath, hunkChanges{modified: []int{21}}, tags, nil)
+	tests, skipped, err := extractChangedTestsFromFile(rtPath, hunkChanges{modified: []int{21}}, tags)
 	if err != nil || !skipped || len(tests) != 0 {
 		t.Fatalf("expected realtikv after long header to skip, got tests=%v skipped=%v err=%v", tests, skipped, err)
 	}
 
 	// 1b. //go:build realtikv MUST still be skipped even when --tags includes realtikv.
 	rtTags := buildTagSet("intest,realtikv")
-	tests, _, skipped, err = extractChangedTestsFromFile(rtPath, hunkChanges{modified: []int{21}}, rtTags, nil)
+	tests, skipped, err = extractChangedTestsFromFile(rtPath, hunkChanges{modified: []int{21}}, rtTags)
 	if err != nil || !skipped || len(tests) != 0 {
 		t.Fatalf("expected realtikv file to skip even with --tags realtikv, got tests=%v skipped=%v err=%v", tests, skipped, err)
 	}
@@ -152,7 +152,7 @@ func TestBuildConstraintEvaluation(t *testing.T) {
 	if err := os.WriteFile(notRTPath, []byte(notRTSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	tests, _, skipped, err = extractChangedTestsFromFile(notRTPath, hunkChanges{modified: []int{21}}, tags, nil)
+	tests, skipped, err = extractChangedTestsFromFile(notRTPath, hunkChanges{modified: []int{21}}, tags)
 	if err != nil || skipped || !reflect.DeepEqual(tests, []string{"TestNotRT"}) {
 		t.Fatalf("expected !realtikv to match, got tests=%v skipped=%v err=%v", tests, skipped, err)
 	}
@@ -167,7 +167,7 @@ func TestBuildConstraintEvaluation(t *testing.T) {
 	if err := os.WriteFile(osPath, []byte(osSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	tests, _, skipped, err = extractChangedTestsFromFile(osPath, hunkChanges{modified: []int{5}}, tags, nil)
+	tests, skipped, err = extractChangedTestsFromFile(osPath, hunkChanges{modified: []int{5}}, tags)
 	if err != nil || !skipped || len(tests) != 0 {
 		t.Fatalf("expected mismatched OS file to skip, got tests=%v skipped=%v err=%v", tests, skipped, err)
 	}
@@ -186,38 +186,31 @@ func TestDetectNewFailpoints(t *testing.T) {
 		"+++ b/pkg/ddl/job_worker.go",
 		`+	failpoint.Inject("newInjectPoint", func() {})`,
 		`+	failpoint.InjectCall("newInjectCall", job)`,
+		`-	failpoint.Inject("editedExisting", func() { old() })`,
+		`+	failpoint.Inject("editedExisting", func() { updated() })`,
 		`-	failpoint.Inject("removedPoint", func() {})`,
 	}, "\n")
-	got := detectNewFailpoints(diff)
+	got := detectAddedFailpointsInDiff(diff)
 	want := []string{"newInjectCall", "newInjectPoint"}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("detectNewFailpoints = %v, want %v", got, want)
+		t.Fatalf("detectAddedFailpointsInDiff = %v, want %v", got, want)
 	}
 
-	// Static exclusion: a test referencing a newly added failpoint is separated from sibling tests.
+	// Package-level test scan must detect failpoint references in helpers and package-level constants.
 	dir := t.TempDir()
-	fpTestPath := filepath.Join(dir, "fp_test.go")
-	fpTestSrc := `package sample
+	helperPath := filepath.Join(dir, "helper_test.go")
+	helperSrc := `package sample
 
-import "testing"
+const fpName = "github.com/pingcap/tidb/pkg/ddl/newInjectPoint"
 
-func TestReal(t *testing.T) {
-	t.Log("no new failpoint")
-}
-
-func TestWithNewFP(t *testing.T) {
-	_ = "github.com/pingcap/tidb/pkg/ddl/newInjectPoint"
-}
+func enableHelper() string { return fpName }
 `
-	if err := os.WriteFile(fpTestPath, []byte(fpTestSrc), 0o644); err != nil {
+	if err := os.WriteFile(helperPath, []byte(helperSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runnable, fpSkipped, skippedByTag, err := extractChangedTestsFromFile(fpTestPath, hunkChanges{modified: []int{6, 10}}, buildTagSet("intest"), got)
-	if err != nil || skippedByTag {
-		t.Fatalf("unexpected error/tag skip: err=%v skippedByTag=%v", err, skippedByTag)
-	}
-	if !reflect.DeepEqual(runnable, []string{"TestReal"}) || !reflect.DeepEqual(fpSkipped, []string{"TestWithNewFP"}) {
-		t.Fatalf("got runnable=%v fpSkipped=%v, want [TestReal] [TestWithNewFP]", runnable, fpSkipped)
+	matched := pkgTestFilesReferenceFailpoints(dir, got)
+	if !reflect.DeepEqual(matched, []string{"newInjectPoint"}) {
+		t.Fatalf("pkgTestFilesReferenceFailpoints = %v, want [newInjectPoint]", matched)
 	}
 }
 
@@ -329,6 +322,19 @@ func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
 	mixedPassSkip := classifyGoTestJSON("pkg/ddl", []string{"TestA", "TestB"}, 0, mixedPassSkipJSON, time.Second)
 	if mixedPassSkip.Outcome != pkgOutcomePass || !reflect.DeepEqual(mixedPassSkip.PassedTests, []string{"TestA"}) {
 		t.Fatalf("expected PassedTests=[TestA] excluding skipped TestB, got %+v", mixedPassSkip)
+	}
+
+	// 11. Panic attributed to already-completed TestA must NOT mark unfinished TestB as RED.
+	leakedPanicJSON := strings.Join([]string{
+		`{"Action":"run","Package":"example/p","Test":"TestA"}`,
+		`{"Action":"pass","Package":"example/p","Test":"TestA"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestB"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestA","Output":"panic: leaked goroutine from TestA\n"}`,
+		`{"Action":"fail","Package":"example/p"}`,
+	}, "\n")
+	leakedPanic := classifyGoTestJSON("pkg/ddl", []string{"TestA", "TestB"}, 1, leakedPanicJSON, time.Second)
+	if leakedPanic.Outcome != pkgOutcomeUnknownFail {
+		t.Fatalf("expected UNKNOWN_FAIL (not RED) when completed TestA panics while TestB is active, got %+v", leakedPanic)
 	}
 }
 
@@ -473,5 +479,22 @@ func TestRunCLIEndToEnd(t *testing.T) {
 	code = runCLI(options{repo: repo, base: baseSHA, head: wbSHA, timeout: 30 * time.Second}, &out, &errBuf)
 	if code != 0 || !strings.Contains(out.String(), "VERDICT: SKIP (COMPILE-COUPLED") {
 		t.Fatalf("expected SKIP(COMPILE-COUPLED) (exit 0), got code=%d\nout:\n%s\nerr:\n%s", code, out.String(), errBuf.String())
+	}
+
+	// 4. --pkgs filter must exclude out-of-scope packages with new failpoints so calc FAKE-GREEN still fails.
+	mustGit("checkout", "-q", baseSHA)
+	mustWrite("calc/café.go", "package calc\n\nfunc Add(a, b int) int { return a + b }\n")
+	mustWrite("calc/calc_test.go", "package calc\n\nimport \"testing\"\n\nfunc TestExisting(t *testing.T) {}\nfunc TestWeak(t *testing.T) { if Add(2, 0) != 2 { t.Fatal(\"fail\") } }\n")
+	mustWrite("submod/sub.go", "package submod\n\n// failpoint.Inject(\"brandNewFP\", func() {})\nfunc Double(x int) int { return x * 2 }\n")
+	mustWrite("submod/sub_test.go", "package submod\n\nimport \"testing\"\n\nconst fp = \"brandNewFP\"\nfunc TestSubBase(t *testing.T) {}\nfunc TestSubFP(t *testing.T) { _ = fp }\n")
+	mustGit("add", ".")
+	mustGit("commit", "-q", "-m", "pkgs filter with new failpoint in other pkg")
+	fpOtherSHA := mustGit("rev-parse", "HEAD")
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(options{repo: repo, base: baseSHA, head: fpOtherSHA, pkgs: "calc", timeout: 30 * time.Second}, &out, &errBuf)
+	if code != 1 || !strings.Contains(out.String(), "VERDICT: FAIL (FAKE-GREEN") {
+		t.Fatalf("expected FAIL(FAKE-GREEN) when --pkgs=calc excludes submod's new failpoint, got code=%d\nout:\n%s\nerr:\n%s", code, out.String(), errBuf.String())
 	}
 }
