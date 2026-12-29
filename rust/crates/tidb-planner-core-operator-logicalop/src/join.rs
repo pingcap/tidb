@@ -41,6 +41,7 @@ use tidb_datatype::{Datum, FieldName, FieldTypeFlags};
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::extract::is_col_op_col;
 use tidb_expr::expr_util::normal_form::expr_from_schema;
+use tidb_expr::expr_util::remove_dup_exprs;
 use tidb_expr::expr_util::normal_form::{
     derive_relaxed_filters_from_dnf, extract_filters_from_dn_fs,
 };
@@ -187,22 +188,6 @@ fn scalar_funcs_to_exprs(funcs: &[tidb_expr::expression::SharedScalarFunction]) 
         .cloned()
         .map(Expression::ScalarFunction)
         .collect()
-}
-
-/// Go `expression.RemoveDupExprs(exprs)`: keep the first of each distinct
-/// `HashCode`.
-fn remove_dup_exprs(exprs: Vec<Expression>) -> Vec<Expression> {
-    let mut seen: Vec<Vec<u8>> = Vec::with_capacity(exprs.len());
-    let mut kept = Vec::with_capacity(exprs.len());
-    for mut expr in exprs {
-        let code = expr.hash_code().to_vec();
-        if seen.iter().any(|other| other == &code) {
-            continue;
-        }
-        seen.push(code);
-        kept.push(expr);
-    }
-    kept
 }
 
 /// The four condition buckets `ExtractOnCondition` sorts an `ON` clause into,

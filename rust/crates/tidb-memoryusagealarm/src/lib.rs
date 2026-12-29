@@ -812,7 +812,7 @@ pub fn gen_log_fields(cost_time: ChronoDuration, info: &ProcessInfo, need_trunca
     let secs = nanos as f64 / 1_000_000_000.0;
     log_fields.push(Field::new(
         "cost_time",
-        Value::Str(format!("{}s", format_go_float(secs))),
+        Value::Str(format!("{}s", tidb_go_strconv::format_float(secs, b'f', -1, 64))),
     ));
     if let Some(exec_details) = &info.stmt_exec_details {
         log_fields.extend(exec_details.exec_details().to_zap_fields());
@@ -879,7 +879,7 @@ pub fn gen_log_fields(cost_time: ChronoDuration, info: &ProcessInfo, need_trunca
         let dur = mem_tracker.mem_arbitration();
         if !dur.is_zero() {
             // mem quota arbitration time of current SQL
-            s.push_str(&format!("cost_time {}s", format_go_float(dur.as_secs_f64())));
+            s.push_str(&format!("cost_time {}s", tidb_go_strconv::format_float(dur.as_secs_f64(), b'f', -1, 64)));
         }
         let (ts, sz) = mem_tracker.wait_arbitrate();
         if sz > 0 {
@@ -914,11 +914,6 @@ pub fn gen_log_fields(cost_time: ChronoDuration, info: &ProcessInfo, need_trunca
     ));
     log_fields.push(Field::new("affected rows", Value::U64(info.affected_rows)));
     log_fields
-}
-
-/// Go `strconv.FormatFloat(v, 'f', -1, 64)`.
-fn format_go_float(v: f64) -> String {
-    tidb_go_strconv::format_float(v, b'f', -1, 64)
 }
 
 #[cfg(test)]

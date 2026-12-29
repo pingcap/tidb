@@ -19,7 +19,6 @@
 use tidb_jemalloc as _;
 
 use std::sync::atomic::Ordering;
-use std::time::SystemTime;
 
 use tidb_resourcemanager_util::{Component, GoroutinePool, MIN_SCHEDULER_INTERVAL_NANOS};
 
@@ -53,7 +52,7 @@ impl CpuScheduler {
 
 impl Scheduler for CpuScheduler {
     fn tune(&self, _component: Component, pool: &dyn GoroutinePool) -> Command {
-        let elapsed = elapsed_nanos(pool.last_tuner_ts());
+        let elapsed = tidb_resourcemanager_util::elapsed_nanos(pool.last_tuner_ts());
         let minimum = MIN_SCHEDULER_INTERVAL_NANOS.load(Ordering::Relaxed);
         if elapsed < minimum as i128 {
             return Command::Hold;
@@ -72,9 +71,3 @@ impl Scheduler for CpuScheduler {
     }
 }
 
-fn elapsed_nanos(since: SystemTime) -> i128 {
-    match SystemTime::now().duration_since(since) {
-        Ok(elapsed) => elapsed.as_nanos() as i128,
-        Err(error) => -(error.duration().as_nanos() as i128),
-    }
-}

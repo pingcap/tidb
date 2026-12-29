@@ -28,6 +28,7 @@ tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-sqlexec-mock = { path = "../tidb-sqlexec-mock" }
 tidb-syssession = { path = "../tidb-syssession" }
 tidb-vardef = { path = "../tidb-vardef" }
+tidb-variable = { path = "../tidb-variable" }
 tikv-client.workspace = true
 
 [dev-dependencies]

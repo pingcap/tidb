@@ -12,6 +12,7 @@ autotests = false
 # and RPC remain separate capabilities with their own future crates.
 
 [dependencies]
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-placement = { path = "../tidb-placement" }
 tidb-variable = { path = "../tidb-variable" }

@@ -674,11 +674,6 @@ pub struct ImportSessionInfo {
     pub max_node_count_by_stores: usize,
 }
 
-/// Go `variable.TidbOptInt`.
-pub(crate) fn tidb_opt_int(value: &str, default: i64) -> i64 {
-    value.parse().unwrap_or(default)
-}
-
 /// The value text Go's `initParameters` keeps: `fmt.Sprintf("%v", value)`.
 fn option_value_text(option: &tidb_ast::LoadDataOption) -> Option<String> {
     option.value.as_ref()?;

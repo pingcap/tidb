@@ -638,7 +638,11 @@ pub fn auto_random_id_key_for(db_id: i64, table: &TableInfo) -> Vec<u8> {
     key::auto_random_table_id_kv_key(auto_id_schema(db_id, table), table.id)
 }
 
-fn auto_id_schema(db_id: i64, table: &TableInfo) -> i64 {
+/// The database whose meta keys hold `table`'s counters: a table or sequence
+/// renamed into another database keeps them where they were (Go
+/// `NewSequenceAllocator` / `NewAllocatorsFromTblInfo`).
+#[must_use]
+pub fn auto_id_schema(db_id: i64, table: &TableInfo) -> i64 {
     if table.auto_id_schema_id == 0 {
         db_id
     } else {

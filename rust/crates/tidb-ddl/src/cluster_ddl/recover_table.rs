@@ -1407,7 +1407,7 @@ fn get_recover_table_by_table_name<S: MetaSnapshot>(
         if error.equal(&tidb_variable::variable_errors::ERR_SNAPSHOT_TOO_OLD) {
             return Err(unknown(format!(
                 "Can't find dropped/truncated table '{table}' in GC safe point {}",
-                ts_convert2_time_string(gc_safe_point)
+                tidb_model::ts_convert_2_time(gc_safe_point).to_string()
             )));
         }
         return Err(error);
@@ -1424,11 +1424,6 @@ fn get_recover_table_by_table_name<S: MetaSnapshot>(
         ));
     }
     Ok((job, table_info))
-}
-
-/// Go `model.TSConvert2Time(ts).String()`.
-fn ts_convert2_time_string(ts: u64) -> String {
-    tidb_go_time_layout::go_unix_milli_string(tidb_model::GoTime::from_tso(ts).unix_milli())
 }
 
 /// Go `executor.RecoverSchema` and its DDLExec history lookup.

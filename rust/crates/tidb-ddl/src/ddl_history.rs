@@ -279,10 +279,7 @@ fn add_history_ddl_job_2_table(
         quote(&job.table_name.to_string()),
         quote(&job.schema_id.to_string()),
         quote(&job.table_id.to_string()),
-        // Go `model.TSConvert2Time(job.StartTS).String()`.
-        quote(&tidb_go_time_layout::go_unix_milli_string(
-            tidb_model::GoTime::from_tso(job.start_ts).unix_milli(),
-        )),
+        quote(&tidb_model::ts_convert_2_time(job.start_ts).to_string()),
     );
     session.execute(start_ts, &sql, "insert_history", &[]).map(|_| ())
 }

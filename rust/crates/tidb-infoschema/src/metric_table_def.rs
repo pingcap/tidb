@@ -69,7 +69,7 @@ impl MetricTableDef {
         quantile: f64,
     ) -> String {
         self.prom_ql
-            .replace(PROM_QL_QUANTILE_KEY, &format_float(quantile))
+            .replace(PROM_QL_QUANTILE_KEY, &tidb_go_strconv::format_float(quantile, b'f', -1, 64))
             .replace(
                 PROM_QL_LABEL_CONDITION_KEY,
                 &self.gen_label_condition(labels),
@@ -100,7 +100,7 @@ impl MetricTableDef {
     /// column's default in `genColumnInfos`.
     #[must_use]
     pub fn quantile_default(&self) -> String {
-        format_float(self.quantile)
+        tidb_go_strconv::format_float(self.quantile, b'f', -1, 64)
     }
 }
 
@@ -112,11 +112,6 @@ pub fn gen_label_condition_values(values: &BTreeSet<String>) -> String {
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join("|")
-}
-
-/// Go `strconv.FormatFloat(v, 'f', -1, 64)`.
-fn format_float(value: f64) -> String {
-    tidb_go_strconv::format_float(value, b'f', -1, 64)
 }
 
 /// Go `infoschema.MetricTableMap`, sorted by table name.

@@ -316,58 +316,55 @@ list	tidb-lexer::KEYWORDS_RESERVED tidb-lexer::RESERVED_KEYWORDS	233
 list	tidb-model::TIME_UNIT_TYPES tidb-planner::date_add_call	20
 list	tidb-model::TIME_UNIT_TYPES tidb-ttl::as_str	20
 list	tidb-mysql::PRIVILEGE_NAMES tidb-parser::parse_priv_type	34
-name	all_of	2
+name	all_of	2	different functions that share a name
 name	append_float	2
-name	apply_predicate_simplification	2
-name	apply_predicate_simplification_for_join	2
-name	auto_id_schema	2
+name	apply_predicate_simplification	2	one calls the other and turns its error or session into this layer's type
+name	apply_predicate_simplification_for_join	2	one calls the other and turns its error or session into this layer's type
 name	bad_number	2	each crate wraps Go's ErrBadNumber in its own error type
 name	bind_metrics_vars	2
-name	bootstrap_session	2
-name	build_create_view	2
+name	bootstrap_session	2	different functions that share a name
+name	build_create_view	2	one calls the other and turns its error or session into this layer's type
 name	build_fk_triggers	2
-name	build_value	2
+name	build_value	2	different functions that share a name
 name	byte_unit	2
 name	bytes_to_string	2
-name	calculate_plan_digest	2
-name	category_field	2
+name	calculate_plan_digest	2	one calls the other and turns its error or session into this layer's type
+name	category_field	2	different functions that share a name
 name	charset_default_collation_id	2
 name	charset_names	2
-name	check_bootstrapped	2
+name	check_bootstrapped	2	one calls the other and turns its error or session into this layer's type
 name	check_drop_table_partition	2
-name	check_hashing_password	2
 name	check_table_info_valid_extra	2
-name	check_valid	2
-name	child_schema	2
+name	check_valid	2	different functions that share a name
+name	child_schema	2	different functions that share a name
 name	clean_up_temp_dir	2
 name	cluster_security	2
-name	collect_table_names	2
+name	collect_table_names	2	different functions that share a name
 name	column_is_handle	2
 name	columns_equal	2
 name	common_prefix_length	2
 name	compose_ts	2
-name	configure_tiflash_pd_for_partitions	2
-name	configure_tiflash_pd_for_table	2
-name	convert_handle	2
-name	convert_kill_flag	2
-name	cpu_quota_to_gomaxprocs	2
+name	configure_tiflash_pd_for_partitions	2	one calls the other and turns its error or session into this layer's type
+name	configure_tiflash_pd_for_table	2	one calls the other and turns its error or session into this layer's type
+name	convert_handle	2	different functions that share a name
+name	convert_kill_flag	2	one calls the other and turns its error or session into this layer's type
+name	cpu_quota_to_gomaxprocs	2	Go has two such functions as well
 name	ctx_error	2
-name	datum_equals	2
 name	datum_i64	2
-name	datum_string	2
+name	datum_string	2	different functions that share a name
 name	datum_text	2
-name	datum_u64	2
+name	datum_u64	2	different functions that share a name
 name	decode_base64	2
-name	decode_binary_plan	3
+name	decode_binary_plan	3	Go has two such functions as well
 name	decode_client_sql	2
 name	decode_comparable_uvarint	2
 name	decode_comparable_varint	2
 name	decode_duration	2
-name	decode_index	2
+name	decode_index	2	different functions that share a name
 name	decode_int_desc	2
 name	decode_key	4	three Go functions: streamhelper decodeKey, tikv.Codec.DecodeKey, keydecoder.DecodeKey
-name	decode_plan	2
-name	decode_record	2
+name	decode_plan	2	Go has two such functions as well
+name	decode_record	2	different functions that share a name
 name	decode_rune	2
 name	decode_string	3
 name	decode_uint_desc	2
@@ -375,7 +372,6 @@ name	decode_uvarint	3
 name	decode_value	2
 name	decode_varint	2
 name	duration_nanos	2
-name	elapsed_nanos	2
 name	enable_top_sql	2
 name	encode_bytes	3
 name	encode_bytes_desc	2
@@ -386,36 +382,30 @@ name	encode_key	5	one Go function each; the ingest one is tikv.Codec.EncodeKey o
 name	encode_uint_desc	2
 name	encode_uvarint	3
 name	encode_varint	2
-name	engine_error	2
-name	entry_by_code	2
+name	engine_error	2	different functions that share a name
+name	entry_by_code	2	Go has two such functions as well
 name	error_equal	2
-name	error_text	2
-name	eval_expire_time	2
+name	error_text	2	different functions that share a name
+name	eval_expire_time	2	one calls the other and turns its error or session into this layer's type
 name	eval_int	3	Go's EvalInt of three receivers: a function argument, an aggregate's argument, a key constant
-name	expr_from_schema	2
-name	expressions_to_pb_list	2
+name	expressions_to_pb_list	2	one calls the other and turns its error or session into this layer's type
 name	find_column_info	2
-name	find_field_name_in	2
-name	find_primary_index	2
+name	find_field_name_in	2	different functions that share a name
 name	first_escape	2
-name	float_v	2
-name	format_address	2
+name	format_address	2	different functions that share a name
 name	format_duration	3
-name	format_float	3
-name	format_go_duration	2
-name	format_go_float	2
+name	format_go_duration	2	one calls the other and turns its error or session into this layer's type
 name	format_rfc3339_nano	2
 name	format_time	3
-name	format_tso_in_process_location	2
-name	format_value	2
+name	format_value	2	different functions that share a name
 name	from_context	2
-name	gen_brief_plan	2
-name	gen_key_exists_err	4
-name	get_cloud_storage_uri	2
-name	get_rpc_interceptor_from_ctx	2
+name	gen_brief_plan	2	one calls the other and turns its error or session into this layer's type
+name	gen_key_exists_err	4	one calls the other and turns its error or session into this layer's type
+name	get_cloud_storage_uri	2	one calls the other and turns its error or session into this layer's type
+name	get_rpc_interceptor_from_ctx	2	one calls the other and turns its error or session into this layer's type
 name	get_time_from_ts	4
 name	get_ts_with_retry	2
-name	get_txn_scope_from_config	2
+name	get_txn_scope_from_config	2	Go has two such functions as well
 name	global_system_variable_initial_value	2
 name	go_detached	2
 name	go_executor	2
@@ -424,26 +414,22 @@ name	go_json_float	2
 name	go_time_string	2
 name	go_zero_time	4
 name	grpc_code	2
-name	handle_column	2
+name	handle_column	2	different functions that share a name
 name	has_null_value	2
 name	has_prefix	3
 name	hash_column	3
-name	hex_bytes	2
-name	histogram_definitions	2
-name	histogram_opts	2
-name	indent_4_child	2
-name	index_ranges_to_kv_ranges	2
+name	histogram_definitions	2	different functions that share a name
+name	histogram_opts	2	different functions that share a name
+name	indent_4_child	2	one calls the other and turns its error or session into this layer's type
+name	index_ranges_to_kv_ranges	2	one calls the other and turns its error or session into this layer's type
 name	infer_materialized_view_schema	2	the executor half adds the planning hooks and the client's error
-name	ingest_error	2
+name	ingest_error	2	different functions that share a name
 name	init_connect	2	the variable's validator in tidb-variable, and Go clientConn.initConnect in tidb-server
 name	init_dashboard_series	3
 name	initialize_temp_dir	2
-name	insertion_sort	2
-name	intersect_sorted_ranges	2
-name	is_context_canceled	2
-name	is_mem_db	2
-name	is_mem_or_sys_db	2
-name	is_null_rejected	2
+name	intersect_sorted_ranges	2	different functions that share a name
+name	is_context_canceled	2	different functions that share a name
+name	is_null_rejected	2	one calls the other and turns its error or session into this layer's type
 name	is_space	4
 name	is_string	2
 name	json_array	2
@@ -452,31 +438,27 @@ name	json_value	2
 name	keep_alive	2	an RPC method of the transport and the etcd session's own loop
 name	keep_or_set	2
 name	key_error	2
-name	key_next	3
 name	key_of	3
 name	kv_table	2
-name	load_info_schema	2
-name	load_info_schema_for_mode	2
+name	load_info_schema	2	one calls the other and turns its error or session into this layer's type
+name	load_info_schema_for_mode	2	one calls the other and turns its error or session into this layer's type
 name	local_time	2
 name	lock_unpoison	2
 name	log_info	2
-name	lookup_addr	2
-name	lookup_name	2
-name	low_resolution_tso_update_interval	2
-name	lowercase_name	2
+name	lookup_addr	2	one calls the other and turns its error or session into this layer's type
+name	low_resolution_tso_update_interval	2	one calls the other and turns its error or session into this layer's type
 name	make_mut	2
-name	message_by_code	2
+name	message_by_code	2	Go has two such functions as well
 name	multierr_append	2
 name	new_obj_store_with_recording	2
-name	next_key	2
-name	next_power_of_two	3
-name	not_supported	3
+name	next_key	2	different functions that share a name
+name	next_power_of_two	3	different functions that share a name
+name	not_supported	3	different functions that share a name
 name	only_child	2	one takes a physical plan's child for an executor, the other lifts a logical plan's child out
-name	open_reader	2
-name	optimize_query_stmt	2
+name	open_reader	2	different functions that share a name
+name	optimize_query_stmt	2	one calls the other and turns its error or session into this layer's type
 name	option_vec_is_empty	2
 name	overflow_text	2
-name	parse_analyze_skip_column_types	2
 name	parse_bytes	2
 name	parse_float	3
 name	parse_i64	2
@@ -484,95 +466,92 @@ name	parse_int	3
 name	parse_query	3	Go has url.ParseQuery and objstore.ParseQuery
 name	parse_response	2
 name	parse_uint	3
-name	path_error	2
-name	physical_ids	3
-name	plain_err	2
+name	path_error	2	different functions that share a name
+name	physical_ids	3	different functions that share a name
+name	plain_err	2	Go has two such functions as well
 name	plain_error	2
 name	prefix_end	2
 name	prefix_next	2
 name	privilege_from_grant_name	2
-name	projection_expressions_to_pb_list	2
-name	propagate_constant	2
-name	propagate_constant_for_join	2
-name	push_down_reporter	2
-name	query_locked_tables	2
-name	query_value	2
-name	query_visit_info	2
-name	read_bytes	2
+name	projection_expressions_to_pb_list	2	one calls the other and turns its error or session into this layer's type
+name	propagate_constant	2	one calls the other and turns its error or session into this layer's type
+name	propagate_constant_for_join	2	one calls the other and turns its error or session into this layer's type
+name	push_down_reporter	2	one calls the other and turns its error or session into this layer's type
+name	query_value	2	different functions that share a name
+name	query_visit_info	2	one calls the other and turns its error or session into this layer's type
+name	read_bytes	2	different functions that share a name
 name	read_i64	2
-name	read_last_lines	2
+name	read_last_lines	2	Go has two such functions as well
 name	read_line	3	Go has util.ReadLine, reader.go readLine and sysutil's readLine
 name	read_lines	3	Go has util.ReadLines, reader.go readLines and sysutil's readLines
-name	read_refresh_source_ids	2
+name	read_refresh_source_ids	2	one calls the other and turns its error or session into this layer's type
 name	read_u16	2
 name	read_u32	3
 name	read_u64	3
 name	record_relevant_opt_vars_and_fixes	2
 name	recover_panic	2
 name	redaction_mode	2
-name	remove_dup_exprs	2
 name	replace_first	2
-name	replace_refresh_source_ids	2
-name	required_columns	2
-name	resolve_expression	2
-name	resolve_insert_target	2
-name	ret_type_of	2
+name	replace_refresh_source_ids	2	one calls the other and turns its error or session into this layer's type
+name	required_columns	2	different functions that share a name
+name	resolve_expression	2	different functions that share a name
+name	resolve_insert_target	2	one calls the other and turns its error or session into this layer's type
+name	ret_type_of	2	different functions that share a name
 name	rewrite_expr_resolved	2
 name	run_in_new_txn	2
 name	run_worker	4
 name	schema_of	2	the schema of a logical and of a physical plan, each with its own missing-schema error
 name	send_batch	2
-name	serialize_interface	2
+name	serialize_interface	2	one calls the other and turns its error or session into this layer's type
 name	session_vars	2
 name	set_level	3
 name	set_own_schema	2
 name	set_var	2
-name	setup_top_profiling	2
-name	sort_by_item_to_pb	2
+name	setup_top_profiling	2	one calls the other and turns its error or session into this layer's type
+name	sort_by_item_to_pb	2	one calls the other and turns its error or session into this layer's type
 name	spawn_on	2
-name	split_bootstrap_tables	2
-name	split_host_port	4
-name	split_table_path	2
+name	split_bootstrap_tables	2	one calls the other and turns its error or session into this layer's type
+name	split_host_port	4	Go has two such functions as well
+name	split_table_path	2	different functions that share a name
 name	sql_args	2
-name	sql_decode	2
-name	sql_encode	2
-name	sql_error	3
+name	sql_decode	2	Go has two such functions as well
+name	sql_encode	2	Go has two such functions as well
+name	sql_error	3	different functions that share a name
 name	sql_with_params	2
 name	stats_meta_count_and_modify_count	2
-name	std_err_msg	2
+name	std_err_msg	2	Go has two such functions as well
 name	step_session	2
-name	symmetric_op	2
-name	table_size	2
-name	tidb_opt_int	2
-name	time_datum	3
-name	time_unit	2
+name	symmetric_op	2	Go has two such functions as well
+name	table_size	2	different functions that share a name
+name	time_datum	3	different functions that share a name
+name	time_unit	2	different functions that share a name
 name	to_json	2
-name	to_pb_field_type_with_check	2
+name	to_pb_field_type_with_check	2	one calls the other and turns its error or session into this layer's type
 name	trace_event	2
-name	unescape_from	3
-name	unix_nanos	3
-name	unix_timestamp	2
+name	unescape_from	3	different functions that share a name
+name	unix_nanos	3	different functions that share a name
+name	unix_timestamp	2	different functions that share a name
 name	unquote_char	2
 name	unquote_string	2
 name	update_global	2
 name	url_path	2	Go's URL.Path read two ways: a request target with its escapes decoded, and a PD response's request URL
-name	validate_cloud_storage_uri	3
-name	validate_identifier	2
-name	validate_snapshot	2
-name	value_expr	2
-name	value_length	2
-name	varint_len	2
-name	view_invalid	2
+name	validate_cloud_storage_uri	3	one calls the other and turns its error or session into this layer's type
+name	validate_identifier	2	different functions that share a name
+name	validate_snapshot	2	different functions that share a name
+name	value_expr	2	different functions that share a name
+name	value_length	2	different functions that share a name
+name	varint_len	2	one per generated protobuf package, as in Go
+name	view_invalid	2	different functions that share a name
 name	visit_expression_correlated_columns_mut	2
-name	with_internal_source_type	2
-name	with_retry	3
+name	with_internal_source_type	2	one calls the other and turns its error or session into this layer's type
+name	with_retry	3	different functions that share a name
 name	with_rpc_interceptor	2
-name	worker_loop	2
-name	wrap_txn	2
+name	worker_loop	2	different functions that share a name
+name	wrap_txn	2	one calls the other and turns its error or session into this layer's type
 name	wrong_value	2
 name	zap_error	2
 name	zero_time	3
-name	zone_name	3
+name	zone_name	3	different functions that share a name
 near	tidb-ast::format_double_quoted_string tidb-domain::toml_quoted	83
 near	tidb-ast::sem_command tidb-ast::sql	72
 near	tidb-ast::target_qb_name tidb-hint::set_hint_qb_name	97
@@ -754,7 +733,6 @@ same	tidb-autoid::rebase_to_next@lib.rs tidb-autoid::rebase_to_next@lib.rs	67
 same	tidb-bindinfo::collect_subquery_offsets tidb-bindinfo::collect_term_offsets	66
 same	tidb-br::update_checksum_response tidb-executor::update_checksum_response	65
 same	tidb-cdcutil::info_key tidb-cdcutil::status_key	40
-same	tidb-charset::hex_bytes@ascii_encoding.rs tidb-charset::hex_bytes@utf8_encoding.rs	41
 same	tidb-charset::utf8_peek@ascii_encoding.rs tidb-charset::utf8_peek@utf8_encoding.rs	69
 same	tidb-chunk::alias tidb-chunk::alias_snapshot	64
 same	tidb-chunk::with_float64s_mut tidb-chunk::with_int64s_mut	45
@@ -881,7 +859,6 @@ same	tidb-topsql-reporter::register@datamodel.rs tidb-topsql-reporter::register@
 same	tidb-topsql-reporter::ru_records_top_n tidb-topsql-reporter::user_ru_collectings_top_n	59
 same	tidb-topsql-reporter::take@datamodel.rs tidb-topsql-reporter::take@datamodel.rs	60
 same	tidb-topsql-reporter::try_send@pubsub.rs tidb-topsql-reporter::try_send@single_target.rs	90
-same	tidb-unistore-cophandler::key_next tikv-client-rs::next_key	32
 same	tidb-unistore::bootstrap_with_multi_regions tikv-client-rs::bootstrap_with_multi_regions	124
 same	tidb-util-engine::is_tiflash tidb-util-engine::is_tiflash_http_resp	36
 same	tidb-variable::low_resolution_tso_update_interval tidb-variable::switch_ddl	38
@@ -1227,7 +1204,6 @@ words	tidb-charset::find_encoding tidb-charset::name	13
 words	tidb-charset::from_name tidb-charset::name	12
 words	tidb-charset::from_name tidb-lightning-mydump::new	13
 words	tidb-charset::is_supported_encoding tidb-charset::name	7
-words	tidb-charset::lookup_name tidb-filter::normalize_name	7
 words	tidb-charset::maxlen tidb-format-textrow::from_datatype	7
 words	tidb-charset::name tidb-executor-importer::is_supported_data_charset	7
 words	tidb-charset::name tidb-lightning-mydump::new	13
@@ -1241,7 +1217,6 @@ words	tidb-codec::decode_comparable_varint tikv-client-rs::decode_comparable_var
 words	tidb-codec::decode_datum tidb-codec::decode_one	25
 words	tidb-codec::encode_comparable_uvarint tikv-client-rs::encode_comparable_uvarint	4
 words	tidb-codec::temporal tidb-datatype::as_time	12
-words	tidb-column-mapping::lowercase_name tidb-expression-aggregation::lowercase_name	3
 words	tidb-config::cluster_security tidb-store-driver-txn::global_cluster_security	6
 words	tidb-config::go_field_name tikv-client-rs::go_field_name	7
 words	tidb-config::valid tikv-client-rs::validate	10
@@ -1321,15 +1296,12 @@ words	tidb-executor::zone_name tidb-timeutil::zone_name	4
 words	tidb-expr::err_regexp tidb-expr::get_function	8
 words	tidb-expr::err_regexp_wrapping_error tidb-expr::get_function	8
 words	tidb-expr::eval_int tidb-expr::eval_int_constant	6
-words	tidb-expr::expression_hash64 tidb-expr::hash_expression	14
 words	tidb-expr::find_nth tidb-expr::replace_matches	10
 words	tidb-expr::format_address tidb-expr::write_rows	13
 words	tidb-expr::from_days tidb-expr::vitess_hash	13
 words	tidb-expr::gc_column_expr_is_tidb_shard tidb-planner-core-operator-logicalop::is_shard_column	5
-words	tidb-expr::hash_column@column.rs tidb-expr::hash_column@constant.rs	14
 words	tidb-expr::map_integer tidb-expr::vitess_hash	8
 words	tidb-expr::redaction_mode tidb-mysql::redaction_mode	3
-words	tidb-expr::remove_dup_exprs tidb-planner-core-operator-logicalop::remove_dup_exprs	6
 words	tidb-expr::set_bin_chs_cln_flag tidb-expr::set_binary_charset	5
 words	tidb-expr::sort_by_item_to_pb tidb-planner-core-operator-physicalop::sort_by_item_to_pb	4
 words	tidb-expr::string_with_ctx@grouping_sets.rs tidb-expr::string_with_ctx@scalar_function.rs	2
@@ -1345,7 +1317,6 @@ words	tidb-go-zoneinfo::format_rfc3339_nano tikv-client-rs::format_rfc3339_nano	
 words	tidb-gocontext::fmt tikv-client-rs::fmt	5
 words	tidb-gocontext::under tidb-kv::wait_with_call	12
 words	tidb-goruntime::decode_go_utf8_lossy tikv-client-rs::append_go_json_string	9	both split off an incomplete last character with gostd::utf8; one decodes, one escapes
-words	tidb-goruntime::insertion_sort tidb-stats::insertion_sort	3
 words	tidb-hack::first_escape tidb-meta::first_escape	5
 words	tidb-hack::sole_mut tikv-client-rs::make_mut	8
 words	tidb-hack::sole_mut tikv-client-rs::unique_mut	9
@@ -1388,7 +1359,6 @@ words	tidb-objstore::hostname tidb-sem::operating_system_hostname	4
 words	tidb-parser-types::is_hybrid tidb-planner::is_hybrid	4
 words	tidb-parser-types::name tidb-parser::geometry_type_name	16
 words	tidb-parser::at_procedure_identifier tidb-parser::is_plain_name_at	13
-words	tidb-parser::check_hashing_password tidb-privilege::check_hashing_password	2
 words	tidb-parser::default_restore_flags tidb-table::default_restore_flags	3
 words	tidb-parser::parse_case tidb-parser::parse_procedure_case	14
 words	tidb-parser::parse_charset_kw tidb-parser::parse_show_charset	8
@@ -1421,7 +1391,6 @@ words	tidb-planner::rewrite_gby_exprs_with_plan tidb-planner::rewrite_on_conditi
 words	tidb-planner::row_number_partition_is_unique tidb-planner::window_is_topn	22
 words	tidb-planner::view_invalid tidb-session::view_invalid	4
 words	tidb-privilege::export_attributes tidb-privilege::patch	14
-words	tidb-resourcemanager-scheduler::elapsed_nanos tidb-resourcemanager::elapsed_nanos	6
 words	tidb-server::poll_readable tidb-server::thread_io	17
 words	tidb-session::binding_now_timestamp tidb-session::binding_timestamp	10
 words	tidb-session::enter_if_autocommit_off tidb-session::enter_implicit_provider	8

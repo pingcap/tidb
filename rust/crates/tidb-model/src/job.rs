@@ -1379,7 +1379,7 @@ fn shared_map_is_none_or_empty<K, V>(values: &Option<GoShared<BTreeMap<K, V>>>) 
 
 impl std::fmt::Display for Job {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let start = format_tso_in_process_location(self.start_ts);
+        let start = crate::bdr::ts_convert_2_time(self.start_ts);
         let error = self
             .error
             .as_ref()
@@ -1431,26 +1431,6 @@ impl std::fmt::Display for Job {
         }
         Ok(())
     }
-}
-
-fn format_tso_in_process_location(tso: u64) -> String {
-    use chrono::TimeZone as _;
-
-    let millis = crate::bdr::ts_convert_2_time(tso).unix_milli();
-    let value = chrono::Local
-        .timestamp_millis_opt(millis)
-        .single()
-        .expect("TSO physical milliseconds fit Chrono");
-    let mut output = value.format("%Y-%m-%d %H:%M:%S").to_string();
-    let fractional = millis.rem_euclid(1_000);
-    if fractional != 0 {
-        let fraction = format!("{fractional:03}");
-        output.push('.');
-        output.push_str(fraction.trim_end_matches('0'));
-    }
-    output.push(' ');
-    output.push_str(&value.format("%z %Z").to_string());
-    output
 }
 
 #[cfg(test)]

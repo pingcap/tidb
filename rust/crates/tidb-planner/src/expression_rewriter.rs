@@ -2456,13 +2456,6 @@ fn in_subquery_distinct_keys(
     Some(keys)
 }
 
-/// Go `expression.ExprFromSchema(expr, schema)`: every column `expr` reads is
-/// produced by `schema`.
-#[must_use]
-pub fn expr_from_schema(expr: &Expression, schema: &Schema) -> bool {
-    column_refs(expr).iter().all(|col| schema.contains(col))
-}
-
 /// Go `expression.NewOne()`.
 fn one() -> Expression {
     Expression::Constant(Constant::new_one())

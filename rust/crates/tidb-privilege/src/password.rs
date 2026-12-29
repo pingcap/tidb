@@ -129,7 +129,7 @@ pub fn check_password_for_plugin(
             authentication,
         ))
     } else if plugin == AuthCachingSha2Password || plugin == AuthTiDBSM3Password {
-        tidb_parser::auth::check_hashing_password_bytes(stored.as_bytes(), authentication, plugin)
+        tidb_parser::auth::check_hashing_password(stored.as_bytes(), authentication, plugin)
     } else {
         Ok(false)
     }
@@ -261,27 +261,6 @@ fn hash_password(password: &str, plugin: &str) -> String {
     // Go's `crypto/rand.Read` ends the process when the system has no entropy.
     tidb_parser::auth::new_hash_password(password, plugin)
         .expect("the system random generator works")
-}
-
-/// Go `pkg/parser/auth.CheckHashingPassword` (`caching_sha2.go` line 193):
-/// re-derives the stored hash from `password` using the SALT AND ITERATION
-/// COUNT the stored hash itself carries, and compares the whole envelope.
-///
-/// `password` is the CLEARTEXT, not a scramble: TiDB never implements the
-/// caching fast path, so both `caching_sha2_password` and
-/// `tidb_sm3_password` always drive the client through full authentication
-/// and hand `ConnectionVerification` the plaintext (`server/conn.go`'s
-/// `authSha`/`authSM3`, and `checkPasswordForPlugin` passing
-/// `string(authentication)` straight in).
-///
-/// `false` for every malformed stored hash, which is Go's answer too: its
-/// three error returns (wrong part count, digest type other than `A`,
-/// unparsable iteration count) all reach a caller that logs and treats the
-/// check as failed.
-#[must_use]
-pub fn check_hashing_password(stored: &str, password: &[u8], plugin: &str) -> bool {
-    tidb_parser::auth::check_hashing_password_bytes(stored.as_bytes(), password, plugin)
-        .unwrap_or(false)
 }
 
 /// An adapter over `get_auth_plugins`: Go `Extensions.GetAuthPlugins` as read by the privilege manager.

@@ -6648,6 +6648,7 @@ dependencies = [
  "tidb-execdetails",
  "tidb-exeerrors",
  "tidb-failpoint",
+ "tidb-go-strconv",
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-intest",
@@ -13213,6 +13214,7 @@ dependencies = [
  "tidb-mathutil",
  "tidb-memory",
  "tidb-memoryusagealarm",
+ "tidb-metadef",
  "tidb-metrics",
  "tidb-mysql",
  "tidb-parser",
@@ -16185,6 +16187,7 @@ dependencies = [
  "tidb-tracing",
  "tidb-util",
  "tidb-vardef",
+ "tidb-variable",
  "tikv-client",
 ]
 

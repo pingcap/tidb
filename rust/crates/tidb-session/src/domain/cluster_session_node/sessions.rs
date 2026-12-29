@@ -1202,7 +1202,7 @@ impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext 
     }
 
     fn analyze_skip_column_types(&self) -> std::collections::BTreeSet<String> {
-        tidb_stats_handle_util::parse_analyze_skip_column_types(
+        tidb_variable::varsutil::parse_analyze_skip_column_types(
             &self.var_text(tidb_vardef::tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES),
         )
     }

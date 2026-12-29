@@ -48,7 +48,7 @@ use tidb_memory::Tracker;
 use crate::analyze::HistogramOptions;
 use crate::cmsketch::TopN;
 use crate::correlation::calc_correlation;
-use crate::go_stable_sort::go_stable_sort_by;
+use tidb_goruntime::go_pdqsort::go_sort_stable_func_by;
 use crate::histogram::Histogram;
 use crate::histogram_allocation::bound_type_size;
 
@@ -892,7 +892,7 @@ fn compare_sample_values(left: &Datum, right: &Datum) -> Result<std::cmp::Orderi
 fn sort_builder_samples<S: Borrow<SampleItem>>(samples: &mut [S]) -> Result<(), DatumValueError> {
     // Go `sortSampleItems` keeps the first compare error.
     let mut error = None;
-    go_stable_sort_by(samples, |left, right| {
+    go_sort_stable_func_by(samples, |left, right| {
         match compare_sample_values(&left.borrow().value, &right.borrow().value) {
             Ok(ordering) => ordering,
             Err(found) => {

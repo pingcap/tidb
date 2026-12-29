@@ -60,7 +60,7 @@ impl fmt::Display for Utf8TransformError {
         write!(
             f,
             "Invalid utf8 character string: '{}'",
-            hex_bytes(&self.invalid)
+            tidb_goruntime::go_hex::encode_uppercase_to_string(&self.invalid)
         )
     }
 }
@@ -239,15 +239,6 @@ fn decode_utf8_group(src: &[u8]) -> (usize, bool) {
         return (1, false);
     }
     (width, true)
-}
-
-fn hex_bytes(bytes: &[u8]) -> String {
-    let mut result = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use fmt::Write;
-        write!(&mut result, "{byte:02X}").expect("writing to String cannot fail");
-    }
-    result
 }
 
 #[cfg(test)]

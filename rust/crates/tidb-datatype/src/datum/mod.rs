@@ -452,6 +452,19 @@ pub enum Datum {
 }
 
 impl Datum {
+    /// Go `Datum.Equals`: the same kind, bytes and collation; floats by their
+    /// bits, decimals and times by value.
+    #[must_use]
+    pub fn equals(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Real(left), Self::Real(right)) | (Self::Float32(left), Self::Float32(right)) => {
+                left.to_bits() == right.to_bits()
+            }
+            (Self::Time(left), Self::Time(right)) => left.compare(*right) == std::cmp::Ordering::Equal,
+            _ => self == other,
+        }
+    }
+
     /// Equivalent to Go `MinNotNullDatum`.
     pub const fn min_not_null_datum() -> Self {
         Self::MinNotNull

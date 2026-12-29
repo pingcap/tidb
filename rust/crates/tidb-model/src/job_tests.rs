@@ -648,3 +648,19 @@ fn arbitrary_job_strings_and_signed_sql_mode_round_trip() {
     assert!(encoded.contains(r#""bdr_role":"\ufffd""#));
     assert!(encoded.contains(r#""sql_mode":-9223372036854775808"#));
 }
+
+/// Go `Job.String` prints the start time with `%s` of a `time.Time`: the
+/// zone by its offset and its name.
+#[test]
+fn a_job_prints_its_start_time_as_go_does() {
+    // The zone is resolved once; nextest runs each test in its own process.
+    std::env::set_var("TZ", "Asia/Shanghai");
+    for (millis, time) in [
+        (0, "1970-01-01 08:00:00 +0800 CST"),
+        (1_792_512_051_740, "2026-10-21 00:00:51.74 +0800 CST"),
+    ] {
+        let job = Job { start_ts: millis << 18, ..Default::default() };
+        let printed = job.to_string();
+        assert!(printed.contains(&format!(", start time: {time}, Err:<nil>, ")), "{printed}");
+    }
+}

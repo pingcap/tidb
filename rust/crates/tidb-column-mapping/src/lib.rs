@@ -30,7 +30,7 @@ use tidb_goruntime::sync::{Mutex, MutexGuard, RwLock};
 use tidb_table_rule_selector::{InsertType, Selector, TrieSelector};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use tidb_mysql::to_lowercase as go_simple_lowercase;
+use tidb_mysql::{to_lowercase as go_simple_lowercase, to_lowercase_cow};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PartitionRule {
@@ -445,7 +445,7 @@ impl Mapping {
         if self.case_sensitive {
             (Cow::Borrowed(schema), Cow::Borrowed(table))
         } else {
-            (lowercase_name(schema), lowercase_name(table))
+            (to_lowercase_cow(schema), to_lowercase_cow(table))
         }
     }
 
@@ -563,14 +563,6 @@ fn find_column_position(cols: &[&str], col: &str) -> isize {
     cols.iter()
         .position(|c| *c == col)
         .map_or(-1, |i| i as isize)
-}
-
-fn lowercase_name(name: &str) -> Cow<'_, str> {
-    if name.is_ascii() && !name.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        Cow::Borrowed(name)
-    } else {
-        Cow::Owned(go_simple_lowercase(name))
-    }
 }
 
 fn table_key(schema: &str, table: &str) -> SmallVec<[u8; 64]> {

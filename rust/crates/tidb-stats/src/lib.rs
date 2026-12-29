@@ -47,7 +47,6 @@ pub mod fmsketch;
 pub mod fmsketch_codec;
 pub mod partition_ndv;
 mod protobuf_varint;
-mod go_stable_sort;
 pub mod histogram;
 pub mod histogram_allocation;
 pub mod analyze_index;

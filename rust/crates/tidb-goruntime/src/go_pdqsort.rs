@@ -36,6 +36,133 @@ pub fn go_sort_func_by<T>(data: &mut [T], mut compare: impl FnMut(&T, &T) -> Ord
     pdqsort(data, 0, data.len(), limit, &mut compare);
 }
 
+/// Go `slices.SortStableFunc(data, compare)`: insertion-sorted blocks of
+/// twenty, then SymMerge. The sequence of comparisons is Go's too, which
+/// matters to a comparator that records errors.
+pub fn go_sort_stable_func_by<T>(data: &mut [T], mut compare: impl FnMut(&T, &T) -> Ordering) {
+    stable(data, &mut compare);
+}
+
+fn stable<T>(data: &mut [T], compare: &mut impl FnMut(&T, &T) -> Ordering) {
+    let length = data.len();
+    let mut block_size = 20_usize;
+    let mut start = 0_usize;
+    let mut end = block_size;
+    while end <= length {
+        insertion_sort(data, start, end, compare);
+        start = end;
+        end += block_size;
+    }
+    insertion_sort(data, start, length, compare);
+
+    while block_size < length {
+        start = 0;
+        end = 2 * block_size;
+        while end <= length {
+            sym_merge(data, start, start + block_size, end, compare);
+            start = end;
+            end += 2 * block_size;
+        }
+        let middle = start + block_size;
+        if middle < length {
+            sym_merge(data, start, middle, length, compare);
+        }
+        block_size *= 2;
+    }
+}
+
+fn sym_merge<T>(
+    data: &mut [T],
+    start_bound: usize,
+    middle: usize,
+    end_bound: usize,
+    compare: &mut impl FnMut(&T, &T) -> Ordering,
+) {
+    if middle - start_bound == 1 {
+        let mut start = middle;
+        let mut end = end_bound;
+        while start < end {
+            let half = start.wrapping_add(end) >> 1;
+            if compare(&data[half], &data[start_bound]) == Ordering::Less {
+                start = half + 1;
+            } else {
+                end = half;
+            }
+        }
+        for cursor in start_bound..start.saturating_sub(1) {
+            data.swap(cursor, cursor + 1);
+        }
+        return;
+    }
+
+    if end_bound - middle == 1 {
+        let mut start = start_bound;
+        let mut end = middle;
+        while start < end {
+            let half = start.wrapping_add(end) >> 1;
+            if compare(&data[middle], &data[half]) != Ordering::Less {
+                start = half + 1;
+            } else {
+                end = half;
+            }
+        }
+        for cursor in (start + 1..=middle).rev() {
+            data.swap(cursor, cursor - 1);
+        }
+        return;
+    }
+
+    let midpoint = start_bound.wrapping_add(end_bound) >> 1;
+    let combined = midpoint + middle;
+    let (mut start, mut right) = if middle > midpoint {
+        (combined - end_bound, midpoint)
+    } else {
+        (start_bound, middle)
+    };
+    let pivot = combined - 1;
+
+    while start < right {
+        let candidate = start.wrapping_add(right) >> 1;
+        if compare(&data[pivot - candidate], &data[candidate]) != Ordering::Less {
+            start = candidate + 1;
+        } else {
+            right = candidate;
+        }
+    }
+
+    let end = combined - start;
+    if start < middle && middle < end {
+        rotate(data, start, middle, end);
+    }
+    if start_bound < start && start < midpoint {
+        sym_merge(data, start_bound, start, midpoint, compare);
+    }
+    if midpoint < end && end < end_bound {
+        sym_merge(data, midpoint, end, end_bound, compare);
+    }
+}
+
+fn rotate<T>(data: &mut [T], start: usize, middle: usize, end: usize) {
+    let mut left = middle - start;
+    let mut right = end - middle;
+    while left != right {
+        if left > right {
+            swap_range(data, middle - left, middle, right);
+            left -= right;
+        } else {
+            swap_range(data, middle - left, middle + right - left, left);
+            right -= left;
+        }
+    }
+    swap_range(data, middle - left, middle, left);
+}
+
+fn swap_range<T>(data: &mut [T], left: usize, right: usize, length: usize) {
+    for offset in 0..length {
+        data.swap(left + offset, right + offset);
+    }
+}
+
 fn insertion_sort<T>(
     data: &mut [T],
     start: usize,

@@ -17,18 +17,15 @@
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, LazyLock};
 
-use tidb_goruntime::sync::{Mutex, MutexGuard};
+use tidb_goruntime::sync::Mutex;
 
 use tidb_mysql::errors::FormatArg;
 use tidb_terror::TerrorError;
 use tidb_errno::errcode;
 
+use super::tracker::lock_unpoison;
 use super::Tracker;
 use tidb_sqlkiller::{KillSignal, SqlKiller};
-
-fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 /// A shared action handle (Go's `ActionOnExceed` interface value).
 pub type ArcAction = Arc<dyn ActionOnExceed + Send + Sync>;

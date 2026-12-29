@@ -334,7 +334,7 @@ impl Plan {
 
         if !tidb_config_kerneltype::is_next_gen() {
             if let Some(value) = &session.max_dist_task_nodes {
-                let count = super::import::tidb_opt_int(value, 0);
+                let count = tidb_variable::varsutil::tidb_opt_int(value, 0);
                 self.max_node_cnt = if count == -1 {
                     session.max_node_count_by_stores
                 } else {

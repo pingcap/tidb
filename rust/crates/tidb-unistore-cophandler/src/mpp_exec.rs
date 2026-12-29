@@ -47,7 +47,7 @@ use tidb_proto::kvrpcpb::ScanDetailV2;
 use tidb_proto::metapb;
 use tidb_proto::tipb;
 use tidb_tablecodec::table_key::RecordHandle;
-use tidb_kv::{CommonHandle, Handle, IntHandle};
+use tidb_kv::{CommonHandle, Handle, IntHandle, Key};
 use tidb_unistore_dbreader::{
     DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult, ScanReq,
 };
@@ -67,14 +67,6 @@ pub(crate) type Chunk = Vec<Row>;
 /// Go `chunk.IsFull` for a `NewChunkWithCapacity(fieldTypes, DefaultBatchSize)`.
 fn is_full(chk: &Chunk) -> bool {
     chk.len() >= DEFAULT_BATCH_SIZE
-}
-
-/// Go `kv.Key.Next`: the key followed by a zero byte.
-fn key_next(key: &[u8]) -> Vec<u8> {
-    let mut next = Vec::with_capacity(key.len() + 1);
-    next.extend_from_slice(key);
-    next.push(0);
-    next
 }
 
 /// The `error` an executor returns, by how `genRespWithMPPExec` answers it.
@@ -816,7 +808,7 @@ impl<'a> MppExec<'a> for TableScanExec<'a> {
                         ..coprocessor::KeyRange::default()
                     },
                     (Some(key), false) => coprocessor::KeyRange {
-                        end: key_next(key).into(),
+                        end: Key::from(key.as_slice()).next().into_bytes().into(),
                         ..coprocessor::KeyRange::default()
                     },
                     (None, false) => coprocessor::KeyRange {
@@ -1090,7 +1082,7 @@ impl<'a> MppExec<'a> for IndexScanExec<'a> {
                     }
                 } else {
                     coprocessor::KeyRange {
-                        end: key_next(&self.chunk_last_processed_keys[self.chk_idx - 1]).into(),
+                        end: Key::from(self.chunk_last_processed_keys[self.chk_idx - 1].as_slice()).next().into_bytes().into(),
                         ..coprocessor::KeyRange::default()
                     }
                 };
@@ -1219,7 +1211,7 @@ impl<'a> IndexLookUpExec<'a> {
             }
             ranges.push(coprocessor::KeyRange {
                 start: cur.keys[range_start].clone().into(),
-                end: key_next(&cur.keys[i]).into(),
+                end: Key::from(cur.keys[i].as_slice()).next().into_bytes().into(),
             });
             range_start = i + 1;
         }

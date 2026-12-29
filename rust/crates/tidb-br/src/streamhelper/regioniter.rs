@@ -18,6 +18,7 @@
 use std::time::Duration;
 
 use tidb_gocontext::Context;
+use tidb_kv::Key;
 use tidb_proto::metapb;
 use tidb_redact::{key as redact, key_owned};
 
@@ -74,19 +75,12 @@ pub trait TiKVClusterMeta: Send + Sync {
     fn fetch_current_ts(&self, ctx: &Context) -> Result<u64>;
 }
 
-/// Go `kv.Key.Next`.
-fn key_next(key: &[u8]) -> Vec<u8> {
-    let mut next = key.to_vec();
-    next.push(0);
-    next
-}
-
 /// Go `locateKeyOfRegion`.
 ///
 /// # Errors
 /// PD's error, or no region holds the key.
 pub fn locate_key_of_region(ctx: &Context, cli: &dyn TiKVClusterMeta, key: &[u8]) -> Result<RegionWithLeader> {
-    let regions = cli.region_scan(ctx, key, &key_next(key), 1)?;
+    let regions = cli.region_scan(ctx, key, &Key::from(key).next().into_bytes(), 1)?;
     regions.into_iter().next().ok_or_else(|| {
         errors::annotatef(&ERR_PD_BATCH_SCAN_REGION, format!("scanning the key {} returns empty region", redact(key)))
     })

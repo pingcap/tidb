@@ -276,7 +276,9 @@ fn an_arbitrary_byte_password_authenticates_without_utf8_narrowing() {
 /// the digest choice distinguishes them.
 #[test]
 fn the_two_hashing_plugins_do_not_accept_each_other_s_hashes() {
-    use tidb_privilege::check_hashing_password;
+    let check_hashing_password = |stored: &str, password: &[u8], plugin: &str| {
+        tidb_parser::auth::check_hashing_password(stored.as_bytes(), password, plugin).unwrap_or(false)
+    };
     let sha2 = encode_password_for_plugin(CACHING_SHA2, &PluginCredential::By("shared")).unwrap();
     let sm3 = encode_password_for_plugin(TIDB_SM3, &PluginCredential::By("shared")).unwrap();
     assert!(check_hashing_password(&sha2, b"shared", CACHING_SHA2));
