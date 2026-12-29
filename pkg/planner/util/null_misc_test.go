@@ -191,6 +191,66 @@ func TestIsNullRejectedProofModes(t *testing.T) {
 		newNullRejectStringConst("abc"),
 		innerS,
 	)
+	outerJSONDoc := expression.BuildCastFunction(exprCtx, outerC, types.NewFieldType(mysql.TypeJSON))
+	jsonContainsPathOneMatchBeforeNullablePath := newNullRejectFunc(
+		t,
+		exprCtx,
+		ast.JSONContainsPath,
+		types.NewFieldType(mysql.TypeLonglong),
+		newNullRejectJSONConst(t, `{"a": 1}`),
+		newNullRejectStringConst("one"),
+		newNullRejectStringConst("$.a"),
+		innerS,
+	)
+	jsonContainsPathAllMissBeforeNullablePath := newNullRejectFunc(
+		t,
+		exprCtx,
+		ast.JSONContainsPath,
+		types.NewFieldType(mysql.TypeLonglong),
+		newNullRejectJSONConst(t, `{"a": 1}`),
+		newNullRejectStringConst("all"),
+		newNullRejectStringConst("$.z"),
+		innerS,
+	)
+	jsonContainsPathOuterDocNullableLastPath := newNullRejectFunc(
+		t,
+		exprCtx,
+		ast.JSONContainsPath,
+		types.NewFieldType(mysql.TypeLonglong),
+		outerJSONDoc,
+		newNullRejectStringConst("one"),
+		newNullRejectStringConst("$.a"),
+		innerS,
+	)
+	jsonContainsPathOuterDocAllPathsNullable := newNullRejectFunc(
+		t,
+		exprCtx,
+		ast.JSONContainsPath,
+		types.NewFieldType(mysql.TypeLonglong),
+		outerJSONDoc,
+		newNullRejectStringConst("one"),
+		innerS,
+		innerS,
+	)
+	jsonContainsPathNullableDoc := newNullRejectFunc(
+		t,
+		exprCtx,
+		ast.JSONContainsPath,
+		types.NewFieldType(mysql.TypeLonglong),
+		expression.BuildCastFunction(exprCtx, innerS, types.NewFieldType(mysql.TypeJSON)),
+		newNullRejectStringConst("one"),
+		newNullRejectStringConst("$.a"),
+		outerC,
+	)
+	jsonContainsPathNullableOneOrAll := newNullRejectFunc(
+		t,
+		exprCtx,
+		ast.JSONContainsPath,
+		types.NewFieldType(mysql.TypeLonglong),
+		outerJSONDoc,
+		innerS,
+		newNullRejectStringConst("$.a"),
+	)
 	weekWithNullableMode := newNullRejectFunc(
 		t,
 		exprCtx,
@@ -383,6 +443,41 @@ func TestIsNullRejectedProofModes(t *testing.T) {
 			name:     "json_search_nullable_escape_falls_back_to_default_escape",
 			expr:     newNullRejectNotNull(t, exprCtx, jsonSearchNullableEscape),
 			expected: false,
+		},
+		{
+			name:     "json_contains_path_one_can_match_before_nullable_path",
+			expr:     jsonContainsPathOneMatchBeforeNullablePath,
+			expected: false,
+		},
+		{
+			name:     "json_contains_path_all_can_miss_before_nullable_path",
+			expr:     newNullRejectFunc(t, exprCtx, ast.UnaryNot, types.NewFieldType(mysql.TypeTiny), jsonContainsPathAllMissBeforeNullablePath),
+			expected: false,
+		},
+		{
+			name:     "json_contains_path_nullable_last_path_is_not_null_preserving",
+			expr:     jsonContainsPathOuterDocNullableLastPath,
+			expected: false,
+		},
+		{
+			name:     "json_contains_path_not_with_nullable_last_path_is_not_null_rejected",
+			expr:     newNullRejectFunc(t, exprCtx, ast.UnaryNot, types.NewFieldType(mysql.TypeTiny), jsonContainsPathOuterDocNullableLastPath),
+			expected: false,
+		},
+		{
+			name:     "json_contains_path_all_paths_nullable_rejects_null",
+			expr:     jsonContainsPathOuterDocAllPathsNullable,
+			expected: true,
+		},
+		{
+			name:     "json_contains_path_nullable_doc_rejects_null",
+			expr:     jsonContainsPathNullableDoc,
+			expected: true,
+		},
+		{
+			name:     "json_contains_path_nullable_one_or_all_rejects_null",
+			expr:     jsonContainsPathNullableOneOrAll,
+			expected: true,
 		},
 		{
 			name: "week_nullable_mode_uses_default_mode_zero",

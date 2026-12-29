@@ -206,7 +206,6 @@ var nullRejectNullPreservingFunctions = map[string]struct{}{
 	ast.JSONMerge:         {},
 	ast.JSONMergePreserve: {},
 	ast.JSONContains:      {},
-	ast.JSONContainsPath:  {},
 	ast.JSONOverlaps:      {},
 	ast.JSONMemberOf:      {},
 	ast.JSONValid:         {},

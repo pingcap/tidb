@@ -225,6 +225,26 @@ func proveNullRejectedScalarFunc(
 			return nullRejectProof{nonTrue: true, mustNull: true}
 		}
 		return nullRejectProof{}
+	case ast.JSONContainsPath:
+		// The document and the one_or_all argument are NULL-preserving. The path
+		// arguments are evaluated left to right and the evaluation stops as soon
+		// as the result is decided, so a NULL path is only guaranteed to make the
+		// result NULL when every path is NULL.
+		args := expr.GetArgs()
+		if len(args) < 3 {
+			return nullRejectProof{}
+		}
+		for _, arg := range args[:2] {
+			if proveNullRejected(ctx, innerSchema, arg, allowNullifiedFold).mustNull {
+				return nullRejectProof{nonTrue: true, mustNull: true}
+			}
+		}
+		for _, arg := range args[2:] {
+			if !proveNullRejected(ctx, innerSchema, arg, allowNullifiedFold).mustNull {
+				return nullRejectProof{}
+			}
+		}
+		return nullRejectProof{nonTrue: true, mustNull: true}
 	}
 
 	if mode, ok := nullRejectRejectNullTests[expr.FuncName.L]; ok {

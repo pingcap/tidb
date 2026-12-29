@@ -115,6 +115,28 @@ func TestOuter2InnerSuite(t *testing.T) {
   from t1 left join t0 on t1.c0 = t0.c0
   where coalesce(t0.c0 < t1.c0, t1.c0)`).Check(testkit.Rows())
 
+			// Issue #75668: JSON_CONTAINS_PATH can decide its result before reaching a NULL path.
+			tk.MustExec("drop table if exists t0, t1")
+			tk.MustExec("create table t0(id int primary key, path varchar(20))")
+			tk.MustExec("create table t1(id int primary key, doc json)")
+			tk.MustExec(`insert into t0 values (1, '$.b')`)
+			tk.MustExec(`insert into t1 values (1, '{"a": 1}'), (2, '{"a": 1}')`)
+			tk.MustQuery(`explain format = 'plan_tree' select t1.id
+  from t1 left join t0 on t1.id = t0.id
+  where json_contains_path(t1.doc, 'one', '$.a', t0.path)`).CheckContain("left outer join")
+			tk.MustQuery(`select t1.id
+  from t1 left join t0 on t1.id = t0.id
+  where json_contains_path(t1.doc, 'one', '$.a', t0.path) order by t1.id`).Check(testkit.Rows("1", "2"))
+			tk.MustQuery(`explain format = 'plan_tree' select t1.id
+  from t1 left join t0 on t1.id = t0.id
+  where not json_contains_path(t1.doc, 'all', '$.z', t0.path)`).CheckContain("left outer join")
+			tk.MustQuery(`select t1.id
+  from t1 left join t0 on t1.id = t0.id
+  where not json_contains_path(t1.doc, 'all', '$.z', t0.path) order by t1.id`).Check(testkit.Rows("1", "2"))
+			tk.MustQuery(`explain format = 'plan_tree' select t1.id
+  from t1 left join t0 on t1.id = t0.id
+  where json_contains_path(t1.doc, 'one', t0.path)`).CheckContain("inner join")
+
 			tk.MustExec("drop table if exists t_outer, t")
 			tk.MustExec(`CREATE TABLE t_outer (
 			id bigint(20) NOT NULL,
