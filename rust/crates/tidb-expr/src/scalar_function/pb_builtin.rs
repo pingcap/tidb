@@ -232,11 +232,6 @@ fn field_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Resu
     Ok(Datum::Int(0))
 }
 
-/// Go `builtinHexStrArgSig` / `builtinHexIntArgSig` over the argument's type.
-fn hex_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    crate::string_fn::hex_with_type(values, function.args.first().and_then(Expression::static_type), ctx)
-}
-
 /// Go `builtinFromDaysSig.evalTime`: a DATE.
 fn from_days_values(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
     let date = crate::time_fn::calendar::from_days(values)?;
@@ -1256,7 +1251,8 @@ impl PbBuiltin {
             Strcmp => Kernel::Method(strcmp_method),
             Elt => Kernel::Values(|values, _| crate::string_fn::elt(values)),
             FieldInt | FieldReal | FieldString => Kernel::Method(field_method),
-            HexStrArg | HexIntArg => Kernel::Method(hex_method),
+            HexStrArg => Kernel::Values(|values, _| crate::string_fn::hex_str_arg(&values[0])),
+            HexIntArg => Kernel::Values(|values, _| crate::string_fn::hex_int_arg(&values[0])),
             LTrim => Kernel::RowAndValues {
                 row: ltrim_row,
                 values: |values, _| crate::builtin_ext::string2::ltrim(&values[0]),
@@ -1387,7 +1383,7 @@ impl PbBuiltin {
             // builtin_math.go
             Tan => Kernel::Method(class_kernels::tan),
             // builtin_string.go
-            Bin => Kernel::Values(crate::string_fn::bin),
+            Bin => Kernel::Values(|values, _| crate::string_fn::bin(&values[0])),
             SubstringIndex => Kernel::Values(|values, _| crate::string_fn::substring_index(values)),
             ToBase64 => Kernel::Values(crate::string_packet::to_base64),
             FromBase64 => Kernel::Values(|values, ctx| {
@@ -1456,8 +1452,8 @@ impl PbBuiltin {
         Some(match signature {
             // builtin_miscellaneous.go
             IsUuid => Kernel::Values(|values, _| crate::builtin_ext::misc::is_uuid(&values[0])),
-            TiDbShard => Kernel::Values(|values, ctx| crate::builtin_ext::misc::tidb_shard(&values[0], ctx)),
-            VitessHash => Kernel::Values(|values, ctx| crate::builtin_ext::misc::vitess_hash(&values[0], ctx)),
+            TiDbShard => Kernel::Values(|values, _| crate::builtin_ext::misc::tidb_shard(&values[0])),
+            VitessHash => Kernel::Values(|values, _| crate::builtin_ext::misc::vitess_hash(&values[0])),
             // builtin_encryption.go
             Encode => Kernel::Values(|values, _| crate::builtin_ext::crypto::sql_encode(&values[0], &values[1])),
             Decode => Kernel::Values(|values, _| crate::builtin_ext::crypto::sql_decode(&values[0], &values[1])),
@@ -1607,7 +1603,7 @@ impl PbBuiltin {
                                 };
                                 Ok(string_length(bytes, binary))
                             }
-                            StringOp::Substring => crate::string_fn::substring(&values, ctx, binary),
+                            StringOp::Substring => crate::string_fn::substring(&values, binary),
                             StringOp::Upper | StringOp::Lower => {
                                 let bytes = crate::arg_eval_type::eval_string(value)?
                                     .ok_or(EvalError::Unsupported("protobuf string argument"))?;
@@ -1872,7 +1868,7 @@ impl PbBuiltin {
                         .map(|length| length.eval_arg(ctx, row))
                         .transpose()?;
                     let Some((pos, length)) =
-                        crate::string_fn::substring_arguments(&pos, length.as_ref(), ctx)?
+                        crate::string_fn::substring_arguments(&pos, length.as_ref())?
                     else {
                         return Ok(StringSlice::Null);
                     };

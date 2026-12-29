@@ -16,7 +16,6 @@
 
 use crate::db::DBInfo;
 use crate::go_runtime::{GoShared, GoSharedPointerSlice};
-use crate::serde_helpers::GoJsonMerge;
 use crate::table_info::TableInfo;
 
 /// The schema snapshot recorded when a DDL job finishes.
@@ -43,14 +42,7 @@ impl HistoryInfo {
     /// Decodes Go JSON into the existing receiver, retaining History's shared
     /// pointer/backing aliases and field updates applied before an error.
     pub fn decode(&mut self, bytes: &[u8]) -> Result<(), serde_json::Error> {
-        let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
-        if raw.get() == "null" {
-            return Ok(());
-        }
-        let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-        self.go_json_merge(&mut deserializer)
-            .map_err(crate::serde_helpers::normalize_fatal_json_error)?;
-        deserializer.end()
+        crate::serde_helpers::go_json_unmarshal(self, bytes)
     }
 
     /// Go `HistoryInfo.AddDBInfo`.

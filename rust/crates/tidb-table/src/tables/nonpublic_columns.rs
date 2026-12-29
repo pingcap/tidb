@@ -134,11 +134,7 @@ impl TableCommon {
             None => Ok(value
                 .convert_to_in_context(
                     &column.read().field_type,
-                    &tidb_datatype::ConversionContext::new(
-                        flags,
-                        tidb_datatype::ConversionLocation::from_time_zone(zone),
-                        &tidb_context::IGNORE_CONVERSION_WARNINGS,
-                    ),
+                    &tidb_datatype::ConversionContext::without_warnings(flags, zone),
                     zone,
                 )
                 .ok()

@@ -110,11 +110,7 @@ pub fn convert_column_value(
     let converted = value
         .convert_to_in_context(
             field_type,
-            &tidb_datatype::ConversionContext::new(
-                ctx.get_expr_ctx().get_eval_ctx().type_ctx_flags(),
-                tidb_datatype::ConversionLocation::from_time_zone(&zone),
-                &tidb_context::IGNORE_CONVERSION_WARNINGS,
-            ),
+            &tidb_datatype::ConversionContext::without_warnings(ctx.get_expr_ctx().get_eval_ctx().type_ctx_flags(), &zone),
             &zone,
         )
         .map_err(|_| wrong_type_column_value())?;

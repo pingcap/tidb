@@ -1037,11 +1037,7 @@ use tidb_charset::Collation;
         let mut converted = input
             .convert_to_in_context(
                 field_type,
-                &tidb_datatype::ConversionContext::new(
-                    ctx.write_conversion_flags(),
-                    tidb_datatype::ConversionLocation::from_time_zone(&zone),
-                    &tidb_context::IGNORE_CONVERSION_WARNINGS,
-                ),
+                &tidb_datatype::ConversionContext::without_warnings(ctx.write_conversion_flags(), &zone),
                 &zone,
             )
             .unwrap();
@@ -1077,11 +1073,7 @@ use tidb_charset::Collation;
         let converted = Datum::new_string_datum("test")
             .convert_to_in_context(
                 &integer,
-                &tidb_datatype::ConversionContext::new(
-                    ctx.write_conversion_flags(),
-                    tidb_datatype::ConversionLocation::from_time_zone(&zone),
-                    &tidb_context::IGNORE_CONVERSION_WARNINGS,
-                ),
+                &tidb_datatype::ConversionContext::without_warnings(ctx.write_conversion_flags(), &zone),
                 &zone,
             )
             .unwrap();

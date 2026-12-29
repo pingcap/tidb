@@ -615,7 +615,7 @@ fn test_window_expression_work() {
             ret_type: tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
         },
     };
-    let item = || tidb_planner_property::ColumnSortItem { col: order_col.clone(), desc: false };
+    let item = || tidb_planner_property::SortItem::new(order_col.clone(), false);
     let window = PhysicalPlan::Window(tidb_planner_core_operator_physicalop::PlanBox::new(
         tidb_planner_core_operator_physicalop::PhysicalWindow {
             base: node(1, "Window", vec![reader(2, 3)]),

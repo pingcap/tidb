@@ -126,7 +126,7 @@ impl CorrelateSolver {
 
         reset_stats_for_correlated_ds(&mut inner_plan);
 
-        if !has_limit(&inner_plan) {
+        if !crate::expression_rewriter::has_limit(&inner_plan) {
             let mut limit = LogicalLimit::new(
                 BaseLogicalPlan::new(ctx.allocator, LogicalLimit::TYPE, query_block_offset),
                 0,
@@ -356,11 +356,6 @@ fn fresh_access_path(src: &AccessPath) -> AccessPath {
         noncacheable_reason: src.noncacheable_reason.clone(),
         ..AccessPath::default()
     }
-}
-
-/// Go `hasLimit`.
-fn has_limit(plan: &LogicalPlan) -> bool {
-    matches!(plan, LogicalPlan::Limit(_)) || plan.children().iter().any(has_limit)
 }
 
 impl LogicalOptRule for CorrelateSolver {

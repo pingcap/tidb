@@ -458,16 +458,7 @@ impl TableInfo {
     /// preflight, top-level-null no-op, ordered partial mutation and reuse of
     /// shared pointer/slice receivers.
     pub fn decode(&mut self, bytes: &[u8]) -> Result<(), serde_json::Error> {
-        use crate::serde_helpers::GoJsonMerge;
-
-        let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
-        if raw.get() == "null" {
-            return Ok(());
-        }
-        let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-        self.go_json_merge(&mut deserializer)
-            .map_err(crate::serde_helpers::normalize_fatal_json_error)?;
-        deserializer.end()
+        crate::serde_helpers::go_json_unmarshal(self, bytes)
     }
 
     /// Nil-receiver-capable Go `Clone` boundary. A non-nil receiver allocates

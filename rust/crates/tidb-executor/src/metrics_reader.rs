@@ -272,13 +272,11 @@ fn query_range(
 ) -> Result<Matrix, QueryError> {
     let other = |error: reqwest::Error| QueryError::Other(error.to_string());
     let url = format!("{}{EP_QUERY_RANGE}", address.trim_end_matches('/'));
-    // Go `url.Values.Encode` writes the keys sorted.
-    let args = [
-        ("end", format_time(end)),
-        ("query", query.to_owned()),
-        ("start", format_time(start)),
-        ("step", tidb_go_strconv::format_float(step as f64, b'f', -1, 64)),
-    ];
+    let mut args = tidb_go_url::Values::default();
+    args.set("query", query);
+    args.set("start", format_time(start));
+    args.set("end", format_time(end));
+    args.set("step", tidb_go_strconv::format_float(step as f64, b'f', -1, 64));
     // Go's Prometheus `api.Client` sends over `api.DefaultRoundTripper`,
     // `http.DefaultTransport`'s proxy and dialer.
     let client = tidb_go_httpproxy::default_transport_client_builder()
@@ -287,11 +285,7 @@ fn query_range(
         .map_err(other)?;
     let remaining = || deadline.saturating_duration_since(Instant::now());
     // Go `DoGetFallback`: the request as a POST, and on a 405 or 501 a GET.
-    let encoded = args
-        .iter()
-        .map(|(key, value)| format!("{key}={}", query_escape(value)))
-        .collect::<Vec<_>>()
-        .join("&");
+    let encoded = String::from_utf8(args.encode()).expect("percent-encoded text is ASCII");
     let response = client
         .post(&url)
         .header("Content-Type", "application/x-www-form-urlencoded")
@@ -309,8 +303,6 @@ fn query_range(
     let data = api_response_data(code, &body)?;
     query_result(&data)
 }
-
-use tidb_go_url::query_escape_string as query_escape;
 
 /// Go `apiClientImpl.Do` after the round trip: the response's `data`, or the
 /// error its code and body state.

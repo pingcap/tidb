@@ -2316,12 +2316,15 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn on_accounts(accounts: &tidb_privilege::PrivilegeRegistry) -> Self {
         let domain = match crate::domain::mock_store::domain_of_accounts(accounts) {
-            Some(domain) => domain,
-            None => crate::domain::mock_store::MockStoreDomain::create_with_accounts(Some(
-                accounts.clone(),
-            ))
-            .unwrap_or_else(|error| panic!("boot the mock store: {error}")),
+            Some(domain) => Ok(domain),
+            None => crate::domain::mock_store::MockStoreDomain::create_with_accounts(Some(accounts.clone())),
         };
+        Self::on_mock_store(domain)
+    }
+
+    /// A session on the booted mock store `domain`, in the `test` database.
+    fn on_mock_store(domain: Result<std::sync::Arc<crate::domain::mock_store::MockStoreDomain>, String>) -> Self {
+        let domain = domain.unwrap_or_else(|error| panic!("boot the mock store: {error}"));
         let mut session = domain
             .new_session()
             .unwrap_or_else(|error| panic!("open a mock store session: {error}"));
@@ -2339,25 +2342,13 @@ impl Session {
     /// When the embedded store cannot boot, as Go's testkit fails the test.
     #[must_use]
     pub fn new_on_mock_store() -> Self {
-        let domain = crate::domain::mock_store::MockStoreDomain::create()
-            .unwrap_or_else(|error| panic!("boot the mock store: {error}"));
-        let mut session = domain
-            .new_session()
-            .unwrap_or_else(|error| panic!("open a mock store session: {error}"));
-        session.use_test_database();
-        session
+        Self::on_mock_store(crate::domain::mock_store::MockStoreDomain::create())
     }
 
     /// [`Self::new_on_mock_store`] over a store booted with `lease` as its
     /// schema lease (Go `testkit.CreateMockStoreAndDomainWithSchemaLease`).
     pub fn new_on_mock_store_with_schema_lease(lease: std::time::Duration) -> Self {
-        let domain = crate::domain::mock_store::MockStoreDomain::create_with_schema_lease(lease)
-            .unwrap_or_else(|error| panic!("boot the mock store: {error}"));
-        let mut session = domain
-            .new_session()
-            .unwrap_or_else(|error| panic!("open a mock store session: {error}"));
-        session.use_test_database();
-        session
+        Self::on_mock_store(crate::domain::mock_store::MockStoreDomain::create_with_schema_lease(lease))
     }
 
     /// [`Self::new_on_mock_store`] over a store with `nodes` TiFlash stores
@@ -2368,13 +2359,7 @@ impl Session {
     /// When the embedded store cannot boot.
     #[must_use]
     pub fn new_with_mock_tiflash(nodes: usize) -> Self {
-        let domain = crate::domain::mock_store::MockStoreDomain::create_with_mock_tiflash(nodes)
-            .unwrap_or_else(|error| panic!("boot the mock store: {error}"));
-        let mut session = domain
-            .new_session()
-            .unwrap_or_else(|error| panic!("open a mock store session: {error}"));
-        session.use_test_database();
-        session
+        Self::on_mock_store(crate::domain::mock_store::MockStoreDomain::create_with_mock_tiflash(nodes))
     }
 
     /// The `use test` the ported Go tests begin with (Go's `CurrentDB` starts

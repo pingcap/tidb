@@ -2214,18 +2214,10 @@ impl SessionExtendedInfoSchema {
         }
     }
 
-    fn lower_cow(s: &str) -> std::borrow::Cow<'_, str> {
-        if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
-            std::borrow::Cow::Borrowed(s)
-        } else {
-            std::borrow::Cow::Owned(s.go_to_lower())
-        }
-    }
-
     /// The table `database`.`name`, case-insensitively.
     pub fn get_in(&self, database: &str, name: &str) -> Option<&TableEntry> {
-        let db = Self::lower_cow(database);
-        let tbl = Self::lower_cow(name);
+        let db = tidb_hack::go_to_lower_cow(database);
+        let tbl = tidb_hack::go_to_lower_cow(name);
         self.table_handle_ref_by_strs(&db, &tbl).map(|entry| &**entry)
     }
 
@@ -2234,8 +2226,8 @@ impl SessionExtendedInfoSchema {
     /// `SessionExtendedInfoSchema.TableByName`).
     #[must_use]
     pub fn shared_table_in(&self, database: &str, name: &str) -> Option<&TableEntry> {
-        let db = Self::lower_cow(database);
-        let tbl = Self::lower_cow(name);
+        let db = tidb_hack::go_to_lower_cow(database);
+        let tbl = tidb_hack::go_to_lower_cow(name);
         self.shared_table_handle_ref_by_strs(&db, &tbl)
             .map(|entry| &**entry)
     }
@@ -2292,7 +2284,7 @@ impl SessionExtendedInfoSchema {
     /// [`Self::table_handle_by_key`] by names, lowercased without a copy
     /// when they already are.
     pub fn table_handle_by_name(&self, database: &str, table: &str) -> Option<Arc<TableEntry>> {
-        self.table_handle_ref_by_strs(&Self::lower_cow(database), &Self::lower_cow(table))
+        self.table_handle_ref_by_strs(&tidb_hack::go_to_lower_cow(database), &tidb_hack::go_to_lower_cow(table))
             .cloned()
     }
 
@@ -2937,7 +2929,6 @@ pub fn register_performance_schema(tables: fn() -> HashMap<String, Arc<TableEntr
 #[cfg(test)]
 mod pr_t3_tests {
     use super::SessionExtendedInfoSchema;
-    use tidb_hack::GoToLower;
 
     /// The read-only schema map is computed once per image: a writer's
     /// image (ALTER DATABASE ... READ ONLY through `edit_schema_by_id`) and
@@ -2962,20 +2953,6 @@ mod pr_t3_tests {
         let mut unique = unique;
         assert!(unique.edit_schema_by_id(2, |database| database.read_only = false));
         assert!(unique.read_only_stored_schemas().is_empty(), "an image edited in place recomputes");
-    }
-
-    #[test]
-    fn lower_cow_borrows_ascii_lowercase_and_matches_go_to_lower_for_non_ascii() {
-        for ascii_lower in ["", "sbtest", "sbtest1", "orders_01"] {
-            let cow = SessionExtendedInfoSchema::lower_cow(ascii_lower);
-            assert!(matches!(cow, std::borrow::Cow::Borrowed(_)), "{ascii_lower}");
-            assert_eq!(cow.as_ref(), ascii_lower.go_to_lower());
-        }
-        for mixed_or_unicode in ["SBTEST", "SbTest1", "ÄBC", "Σ", "İstanbul", "Über_Table"] {
-            let cow = SessionExtendedInfoSchema::lower_cow(mixed_or_unicode);
-            assert!(matches!(cow, std::borrow::Cow::Owned(_)), "{mixed_or_unicode}");
-            assert_eq!(cow.as_ref(), mixed_or_unicode.go_to_lower());
-        }
     }
 }
 

@@ -714,7 +714,7 @@ pub fn register_metrics() {
 
 /// Registers one collector with the process default registry, once: Go's
 /// `pkg/metrics.RegisterMetrics` makes every family visible to `/metrics`.
-fn register_once<C>(collector: prometheus::Result<C>, what: &'static str) -> C
+pub(crate) fn register_once<C>(collector: prometheus::Result<C>, what: &'static str) -> C
 where
     C: prometheus::core::Collector + Clone + 'static,
 {

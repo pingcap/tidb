@@ -16,7 +16,6 @@
 //! memory-driven cache eviction, after initial statistics publication.
 
 use std::sync::Arc;
-use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -112,10 +111,7 @@ impl StatsMaintenanceWorker {
                 .checked_add(interval)
                 .ok_or("statistics maintenance deadline overflows")?;
         }
-        let stop = Arc::new(UsageWorkerStop {
-            stopped: Mutex::new(false),
-            wake: Condvar::new(),
-        });
+        let stop = Arc::new(UsageWorkerStop::default());
         let running = Arc::clone(&stop);
         let thread = tidb_worker_stack::sql_worker_thread("statistics-maintenance")
             .spawn(move || {
@@ -185,12 +181,7 @@ impl StatsMaintenanceWorker {
 
     /// Stops the worker and joins it.
     pub fn shutdown(&mut self) {
-        *self
-            .stop
-            .stopped
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        self.stop.wake.notify_all();
+        self.stop.stop();
         // The worker recovers and logs its own panic, as Go's does.
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();

@@ -105,7 +105,7 @@
 //! default (`ON`).
 
 use tidb_planner_core_base::PlanTree;
-use tidb_planner_property::ColumnSortItem;
+use tidb_planner_property::SortItem;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -144,8 +144,8 @@ pub type WindowGroups = Vec<(SpecId, Vec<usize>)>;
 /// `PARTITION BY` items, the `ORDER BY` items and the rewritten arguments.
 pub type WindowProjection = (
     LogicalPlan,
-    Vec<ColumnSortItem>,
-    Vec<ColumnSortItem>,
+    Vec<SortItem>,
+    Vec<SortItem>,
     Vec<Expression>,
 );
 
@@ -908,7 +908,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         &self,
         bound: &AstFrameBound,
         spec: &NamedWindowSpec,
-        order_by: &[ColumnSortItem],
+        order_by: &[SortItem],
     ) -> Result<(), PlanError> {
         let Some(offset) = bound_offset(bound) else {
             // `bound.Type == ast.CurrentRow || bound.UnBounded`.
@@ -982,7 +982,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     pub fn check_origin_window_spec(
         &self,
         spec: &NamedWindowSpec,
-        order_by: &[ColumnSortItem],
+        order_by: &[SortItem],
     ) -> Result<(), PlanError> {
         let Some(frame) = &spec.def.spec.frame else {
             return Ok(());
@@ -1044,7 +1044,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     pub fn check_origin_window_funcs(
         &self,
         funcs: &[&WindowFuncCall],
-        order_by: &[ColumnSortItem],
+        order_by: &[SortItem],
     ) -> Result<(), PlanError> {
         for func in funcs {
             if func.ignore_null {
@@ -1136,7 +1136,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     pub fn build_window_function_frame_bound(
         &mut self,
         spec: &NamedWindowSpec,
-        order_by: &[ColumnSortItem],
+        order_by: &[SortItem],
         bound: &AstFrameBound,
     ) -> Result<FrameBound, PlanError> {
         let frame_kind = spec
@@ -1317,7 +1317,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     pub fn build_window_function_frame(
         &mut self,
         spec: &NamedWindowSpec,
-        order_by: &[ColumnSortItem],
+        order_by: &[SortItem],
     ) -> Result<Option<WindowFrame>, PlanError> {
         let Some(frame) = &spec.def.spec.frame else {
             return Ok(None);
@@ -1447,7 +1447,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         proj_exprs: &mut Vec<Expression>,
         proj_schema: &mut Schema,
         proj_names: &mut Vec<FieldName>,
-        sort_items: &mut Vec<ColumnSortItem>,
+        sort_items: &mut Vec<SortItem>,
     ) -> Result<LogicalPlan, PlanError> {
         for item in items {
             let built = if let Some(position) = super::item_position(&item.expr) {
@@ -1468,7 +1468,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 continue;
             }
             if let Expression::Column(column) = &built {
-                sort_items.push(ColumnSortItem::new(column.clone(), item.desc));
+                sort_items.push(SortItem::new(column.clone(), item.desc));
                 if !proj_schema.contains(column) {
                     proj_exprs.push(built.clone());
                     proj_names.push(FieldName::default());
@@ -1484,7 +1484,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             proj_names.push(FieldName::default());
             let column = Column::new(self.column_ids.alloc(), ret_type);
             proj_schema.append([column.clone()]);
-            sort_items.push(ColumnSortItem::new(column, item.desc));
+            sort_items.push(SortItem::new(column, item.desc));
         }
         Ok(plan)
     }

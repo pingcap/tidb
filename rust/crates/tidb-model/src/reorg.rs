@@ -29,7 +29,7 @@ use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::job::{JobMeta, TimeZoneLocation};
 use crate::serde_helpers::{
     deserialize_go_object, go_json_field_matches, ignore_unknown, impl_go_json_deserialize, impl_go_json_merge_object,
-    FatalSeed, FatalValueSeed, GoJsonMerge, NullDefaultSeed, NullNoopSeed,
+    FatalSeed, FatalValueSeed, NullDefaultSeed, NullNoopSeed,
     OptionSharedAtomicReplaceSeed, OptionSharedMergeSeed, OptionSharedScalarSeed,
 };
 
@@ -707,14 +707,7 @@ impl BackfillMeta {
         // Validate the whole document before mutating, as Go's scanner does;
         // then retain each raw member so duplicates and post-error members
         // remain independently observable.
-        let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
-        if raw.get() == "null" {
-            return Ok(());
-        }
-        let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-        self.go_json_merge(&mut deserializer)
-            .map_err(crate::serde_helpers::normalize_fatal_json_error)?;
-        deserializer.end()
+        crate::serde_helpers::go_json_unmarshal(self, bytes)
     }
 
     /// Explicit nullable receiver boundary for Go `(*BackfillMeta).Decode`.
@@ -778,6 +771,7 @@ impl_go_json_deserialize!(BackfillMeta);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serde_helpers::GoJsonMerge;
 
     static TEST_WORKER_COUNT: AtomicI64 = AtomicI64::new(4);
     static TEST_BATCH_SIZE: AtomicI64 = AtomicI64::new(256);

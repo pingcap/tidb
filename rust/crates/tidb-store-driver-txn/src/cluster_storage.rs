@@ -2021,14 +2021,7 @@ impl TableStorage for ClusterTableStorage {
         // ordinary merge in that case; the native one-row request is only a
         // safe replacement for a clean table.
         if !staged.is_empty() {
-            let mut iterator = self.iter(Some(start), Some(end))?;
-            let first = if iterator.valid() {
-                Some((iterator.key().clone(), iterator.value().to_vec()))
-            } else {
-                None
-            };
-            iterator.close();
-            return Ok(first);
+            return Ok(tidb_kv::storage::first_pair(self.iter(Some(start), Some(end))?));
         }
         tidb_kv::storage::note_storage_op(|ops| ops.scans += 1);
         self.shared.snapshot

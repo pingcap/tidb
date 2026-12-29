@@ -100,7 +100,7 @@ use tidb_expr::schema::Schema;
 use tidb_planner_costusage::CostVer2;
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_property::{
-    ColumnSortItem, MppPartitionType, PhysicalProperty, TaskType,
+    SortItem, MppPartitionType, PhysicalProperty, TaskType,
 };
 use crate::physical_table_reader::{
     ReadReqType, TableScanCountError,

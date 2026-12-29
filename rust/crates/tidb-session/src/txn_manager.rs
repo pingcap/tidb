@@ -803,14 +803,8 @@ impl TxnManager {
     /// the statement ctx the transaction's requests report through.
     #[must_use]
     pub fn statement_transaction_options(session: &Session) -> SessionTransactionOptions {
-        session.txn_options_from_vars()
-            .with_statement_kv_context(session.statement_kv_context_cell())
-            .with_temporary_tables(session.temporary_table_ids())
-            .with_guarantee_linearizability(session.guarantee_linearizability())
+        Self::implicit_statement_options(session)
             .with_low_resolution_tso(session.vars().use_low_resolution_tso())
-            .with_kill_signal(session.kv_kill_signal())
-            .with_lifecycle_hooks(session.commit_lifecycle_hooks())
-            .with_commit_hook(session.commit_hook())
     }
 
     /// Go `PrepareTxnCtx` for `autocommit = 0`: enters the transaction when the

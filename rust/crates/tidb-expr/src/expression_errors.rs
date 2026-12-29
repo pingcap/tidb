@@ -562,14 +562,8 @@ mod go_class_code_tests {
 // (`errors.go`'s `handleDivisionByZeroError` / `handleAllowedPacketOverflowed`,
 // and the `TypeCtx().HandleTruncate` sites), free functions as in Go.
 
-/// Go `types.Context.HandleTruncate`: applies this statement's level to a
-/// value that lost information during conversion. The best-effort value
-/// the caller already computed stands either way -- Go returns the
-/// scanned prefix from `getValidIntPrefix` before this is consulted -- so
-/// only whether the statement survives, and whether the client is told,
-/// differ.
-pub fn handle_truncate<C: Columns + ?Sized>(ctx: &C, message: &str) -> Result<(), EvalError> {
-    let error = EvalError::TruncatedWrongValue(message.to_owned());
+/// Go `errctx.Context.HandleError` of an error in the truncate group.
+fn handle_truncate_group<C: Columns + ?Sized>(ctx: &C, error: EvalError) -> Result<(), EvalError> {
     match ctx.truncate_level() {
         ErrorLevel::Ignore => Ok(()),
         ErrorLevel::Warn => {
@@ -580,19 +574,23 @@ pub fn handle_truncate<C: Columns + ?Sized>(ctx: &C, message: &str) -> Result<()
     }
 }
 
+/// Go `types.Context.HandleTruncate`: applies this statement's level to a
+/// value that lost information during conversion. The best-effort value
+/// the caller already computed stands either way -- Go returns the
+/// scanned prefix from `getValidIntPrefix` before this is consulted -- so
+/// only whether the statement survives, and whether the client is told,
+/// differ.
+pub fn handle_truncate<C: Columns + ?Sized>(ctx: &C, message: &str) -> Result<(), EvalError> {
+    let error = EvalError::TruncatedWrongValue(message.to_owned());
+    handle_truncate_group(ctx, error)
+}
+
 /// Go `errCtx(ctx).HandleError(errWrongValueForType.FastGenByArgs("string",
 /// value, function))`: 1411 is in the truncate group, so a SELECT warns and
 /// a strict DML fails.
 pub fn handle_wrong_value_for_type<C: Columns + ?Sized>(ctx: &C, value: &str, function: &'static str) -> Result<(), EvalError> {
     let error = EvalError::WrongValueForType { value_class: "string", value: value.to_owned(), function };
-    match ctx.truncate_level() {
-        ErrorLevel::Ignore => Ok(()),
-        ErrorLevel::Warn => {
-            ctx.append_error_warning(&error.to_sql_error());
-            Ok(())
-        }
-        ErrorLevel::Error => Err(error),
-    }
+    handle_truncate_group(ctx, error)
 }
 
 /// Go `handleAllowedPacketOverflowed` (`pkg/expression/errors.go:88-96`):

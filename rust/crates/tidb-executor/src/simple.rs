@@ -126,7 +126,7 @@ pub fn execute_set_role(
         roles
             .iter()
             .map(|spec| {
-                let role = role_identity(spec);
+                let role = account::role_identity(spec);
                 if checker.find_edge(&role, &account) {
                     Ok(role)
                 } else {
@@ -158,17 +158,6 @@ pub fn execute_set_role(
     ctx.session_vars_mut().active_roles = std::sync::Arc::new(active);
     Ok(())
 }
-
-/// Go `auth.RoleIdentity` of a written role: an omitted host is `%`.
-fn role_identity(spec: &tidb_ast::RoleIdentity) -> (String, String) {
-    let host = if spec.host.is_empty() {
-        "%".to_owned()
-    } else {
-        spec.host.clone()
-    };
-    (spec.role.clone(), host)
-}
-
 
 /// Go `broadcast`: one `BroadcastQuery` coprocessor request on the `kv.TiDB`
 /// store to every TiDB (`SetTiDBServerID(0)`), this one included, each of

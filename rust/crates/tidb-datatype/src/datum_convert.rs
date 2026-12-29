@@ -288,11 +288,7 @@ impl Datum {
             FieldTypeCode::Year | FieldTypeCode::Enum | FieldTypeCode::Set | FieldTypeCode::Bit
         )
         .then(|| {
-            crate::ConversionContext::new(
-                flags,
-                crate::ConversionLocation::from_time_zone(zone),
-                &tidb_context::IGNORE_CONVERSION_WARNINGS,
-            )
+            crate::ConversionContext::without_warnings(flags, zone)
         });
         self.convert_to_reported(target, flags, zone, &mut Diagnostics::new(context.as_ref()))
     }

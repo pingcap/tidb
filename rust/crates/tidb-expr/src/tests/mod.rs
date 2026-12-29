@@ -288,6 +288,7 @@ fn json_schema_valid_rewrites_and_short_circuits_like_go() {
 /// instead of being hidden by a synthetic special case.
 #[test]
 fn bin_follows_tidb_implicit_integer_coercion() {
+    use crate::arg_eval_type::int_argument;
     for (input, want) in [
         ("'10'", "STR:1010"),
         ("'10.2'", "STR:1010"),
@@ -314,24 +315,20 @@ fn bin_follows_tidb_implicit_integer_coercion() {
     // A Go `float64` table datum selects `builtinCastRealAsIntSig`, whose
     // ties-to-even rule is distinct from decimal's half-up rule.
     assert_eq!(
-        string_fn::bin(&[Datum::Real(10.0)], &NoColumns).unwrap(),
+        string_fn::bin(&int_argument(Datum::Real(10.0))).unwrap(),
         Datum::new_string_datum("1010".to_string())
     );
     assert_eq!(
-        string_fn::bin(&[Datum::Real(10.5)], &NoColumns).unwrap(),
+        string_fn::bin(&int_argument(Datum::Real(10.5))).unwrap(),
         Datum::new_string_datum("1010".to_string())
     );
     assert_eq!(
-        string_fn::bin(&[Datum::new_bytes_datum(b"10".to_vec())], &NoColumns).unwrap(),
+        string_fn::bin(&int_argument(Datum::new_bytes_datum(b"10".to_vec()))).unwrap(),
         Datum::new_string_datum("1010".to_string())
     );
     assert_eq!(
-        string_fn::bin(&[Datum::new_bytes_datum(vec![0xff])], &NoColumns).unwrap(),
+        string_fn::bin(&int_argument(Datum::new_bytes_datum(vec![0xff]))).unwrap(),
         Datum::new_string_datum("0".to_string())
-    );
-    assert_eq!(
-        string_fn::bin(&[], &NoColumns),
-        Err(EvalError::Unsupported("bad BIN arity"))
     );
 }
 

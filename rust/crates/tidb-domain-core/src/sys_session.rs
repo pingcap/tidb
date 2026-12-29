@@ -224,3 +224,13 @@ impl tidb_sqlexec::Tracker for SysProcesses {
         self.0.kill_sys_process(id);
     }
 }
+
+/// Runs `callback` on the pooled session's context.
+pub(crate) fn with_context<T>(
+    session: &tidb_syssession::Session<dyn DomainSysSession>,
+    callback: impl FnOnce(&dyn DomainSysSession) -> Result<T, String>,
+) -> Result<T, String> {
+    session
+        .with_session_context(|context| callback(context).map_err(tidb_syssession::SysSessionError::new))
+        .map_err(|error| error.to_string())
+}

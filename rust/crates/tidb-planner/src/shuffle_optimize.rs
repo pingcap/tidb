@@ -160,7 +160,7 @@ mod tests {
     use tidb_planner_core_operator_physicalop::{
         PhysicalMergeJoin, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalWindow,
     };
-    use tidb_planner_property::ColumnSortItem;
+    use tidb_planner_property::SortItem;
     use tidb_planner_property::stats_info::StatsInfo;
     use tidb_planner_core_operator_physicalop::task::RootTask;
     use tidb_datatype::{FieldType, FieldTypeCode};
@@ -206,10 +206,7 @@ mod tests {
                 let plan = match kind {
                     "window" => PhysicalPlan::Window(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalWindow {
                         base,
-                        partition_by: vec![ColumnSortItem {
-                            col: column(),
-                            desc: false,
-                        }],
+                        partition_by: vec![SortItem::new(column(), false)],
                         ..Default::default()
                     })),
                     "stream" => PhysicalPlan::StreamAgg(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalStreamAgg {

@@ -1650,11 +1650,7 @@ impl<'a> AggExec<'a> {
                 let field_type = &self.base.field_types[i];
                 if field_type.code() == tidb_datatype::FieldTypeCode::LongLong && matches!(row[i], Datum::Decimal(_)) {
                     let zone = self.base.sctx.time_zone();
-                    let context = tidb_datatype::ConversionContext::new(
-                        self.base.sctx.type_flags(),
-                        tidb_datatype::ConversionLocation::from_time_zone(&zone),
-                        &tidb_context::IGNORE_CONVERSION_WARNINGS,
-                    );
+                    let context = tidb_datatype::ConversionContext::without_warnings(self.base.sctx.type_flags(), &zone);
                     let converted = row[i]
                         .convert_to_in_context(field_type, &context, &zone)
                         .map_err(|err| MppExecError::Other(err.to_string()))?;
@@ -2043,11 +2039,7 @@ impl JoinExec<'_> {
     fn get_hash_key(&self, key_col: &Datum) -> Result<Vec<u8>, MppExecError> {
         use tidb_exprctx::Columns;
         let zone = self.base.sctx.time_zone();
-        let context = tidb_datatype::ConversionContext::new(
-            self.base.sctx.type_flags(),
-            tidb_datatype::ConversionLocation::from_time_zone(&zone),
-            &tidb_context::IGNORE_CONVERSION_WARNINGS,
-        );
+        let context = tidb_datatype::ConversionContext::without_warnings(self.base.sctx.type_flags(), &zone);
         let converted = key_col
             .convert_to_in_context(&self.com_key_tp, &context, &zone)
             .map_err(|err| MppExecError::Other(err.to_string()))?;

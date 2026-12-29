@@ -151,6 +151,13 @@ pub trait StorageIterator: Send {
     fn close(&mut self);
 }
 
+/// The entry the iterator stands on, if any; the iterator is closed.
+pub fn first_pair(mut iterator: Box<dyn StorageIterator>) -> Option<(Key, Vec<u8>)> {
+    let pair = iterator.valid().then(|| (iterator.key().clone(), iterator.value().to_vec()));
+    iterator.close();
+    pair
+}
+
 impl<I> StorageIterator for I
 where
     I: KvIterator + Send,
@@ -419,14 +426,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         start: Option<&Key>,
         upper_bound: Option<&Key>,
     ) -> Result<Option<(Key, Vec<u8>)>, StorageError> {
-        let mut iterator = self.iter(start, upper_bound)?;
-        let result = if iterator.valid() {
-            Some((iterator.key().clone(), iterator.value().to_vec()))
-        } else {
-            None
-        };
-        iterator.close();
-        Ok(result)
+        Ok(first_pair(self.iter(start, upper_bound)?))
     }
 
     /// The first pair in `[start, upper_bound)` of the transaction's READ

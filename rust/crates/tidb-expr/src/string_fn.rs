@@ -324,7 +324,6 @@ pub(crate) fn take_string_unit_slice<'a>(
 /// string.
 pub(crate) fn substring(
     vals: &[Datum],
-    cols: &dyn tidb_exprctx::context::Columns,
     binary: bool,
 ) -> Result<Datum, EvalError> {
     if vals.contains(&Datum::Null) {
@@ -341,45 +340,21 @@ pub(crate) fn substring(
         [pos, length] => (pos, Some(length)),
         _ => return Err(EvalError::Unsupported("bad SUBSTRING arguments")),
     };
-    substring_bytes(bytes, pos, length, cols, binary)
-}
-
-pub(crate) fn substring_bytes(
-    bytes: &[u8],
-    pos: &Datum,
-    length: Option<&Datum>,
-    cols: &dyn tidb_exprctx::context::Columns,
-    binary: bool,
-) -> Result<Datum, EvalError> {
-    let Some((pos, length)) = substring_arguments(pos, length, cols)? else {
+    let Some((pos, length)) = substring_arguments(pos, length)? else {
         return Ok(Datum::Null);
     };
     let units = StrUnits::from_bytes(Cow::Borrowed(bytes), binary);
     Ok(units.pack(substring_slice(&units, pos, length).to_vec()))
 }
 
-pub(crate) fn substring_arguments(
-    pos: &Datum,
-    length: Option<&Datum>,
-    cols: &dyn tidb_exprctx::context::Columns,
-) -> Result<Option<(i64, Option<i64>)>, EvalError> {
-    if pos.is_null() || length.is_some_and(Datum::is_null) {
+pub(crate) fn substring_arguments(pos: &Datum, length: Option<&Datum>) -> Result<Option<(i64, Option<i64>)>, EvalError> {
+    let Some(pos) = crate::arg_eval_type::eval_int(pos)? else {
         return Ok(None);
-    }
-    // Go builds every `substring` signature through
-    // `newBaseBuiltinFuncWithTp(..., types.ETInt, ...)` for the position and
-    // length arguments, so a non-integer argument is CAST to an integer before
-    // `evalString` runs -- exactly the coercion `LEFT`/`RIGHT` already use here.
-    // Matching only `Datum::Int` refused `SUBSTRING('hello', '2')` (Go: `ello`)
-    // and every other argument Go silently casts.
-    // go's position/length arguments are WrapWithCastAsInt-wrapped: the
-    // conversion warns `Truncated incorrect INTEGER value` exactly like an
-    // explicit CAST (`SUBSTRING('abc', 1, 'x')` warns 1292 for 'x').
-    let pos = crate::cast::to_i64_signed_with_warnings(pos, cols)?;
-    let length = length
-        .map(|length| crate::cast::to_i64_signed_with_warnings(length, cols))
-        .transpose()?;
-    Ok(Some((pos, length)))
+    };
+    let Some(length) = length else {
+        return Ok(Some((pos, None)));
+    };
+    Ok(crate::arg_eval_type::eval_int(length)?.map(|length| (pos, Some(length))))
 }
 
 pub(crate) fn substring_slice<'a>(
@@ -740,115 +715,20 @@ fn strcmp_under(
     }))
 }
 
-/// `HEX(x)`: renders a numeric argument's implicit-integer bits as uppercase
-/// base-16 (`HEX(12.8)` = `D`, `HEX(-1)` = `FFFFFFFFFFFFFFFF`), or renders a
-/// string/binary-literal argument's bytes (`HEX('abc')` = `616263`).
-///
-/// This is deliberately a type-directed split, rather than formatting every
-/// value through `coerce_str`: TiDB's `TestHexFunc` proves that decimal and
-/// real values use the integer signature while ETString values retain their
-/// original bytes. Reusing `radix_integer_bits` keeps every numeric rounding
-/// and two's-complement edge on one source-defined conversion path.
-///
-/// # A `BIT` COLUMN is an integer argument, a bit LITERAL is not
-///
-/// `hexFunctionClass.getFunction` switches on `args[0].GetType().EvalType()`,
-/// and `mysql.TypeBit`'s eval type is `types.ETInt` -- so a `BIT(48)` column
-/// is hexed through `builtinHexIntArgSig`, which formats the VALUE and
-/// therefore drops the storage width's leading zero bytes. A bit LITERAL
-/// (`b'01000001'`) is a different type: Go stores it as `KindBinaryLiteral`
-/// typed `mysql.TypeVarString`, so it takes the string branch, and it only
-/// LOOKS like the integer answer because a literal carries no padding.
-/// Measured through `gorun` on `bit(48)` holding `0x00080A0D091A`:
-///
-/// ```text
-/// hex(b)          -> 80A0D091A     (int branch: value, no leading zeros)
-/// hex(concat(b))  -> 000000000041  (string branch on bit(48) x'0041')
-/// hex(x'0041')    -> 0041          (hex literal keeps both bytes)
-/// hex(b'01000001')-> 41            (bit literal is one byte to begin with)
-/// ```
-pub(crate) fn hex(vals: &[Datum]) -> Result<Datum, EvalError> {
-    match &vals[0] {
-        Datum::Null => Ok(Datum::Null),
-        Datum::Int(_)
-        | Datum::UInt(_)
-        | Datum::Decimal(_)
-        | Datum::Real(_)
-        | Datum::Float32(_)
-        | Datum::Bit(_) => {
-            let bits = radix_integer_bits(&vals[0])?.expect("non-NULL numeric HEX input");
-            Ok(Datum::new_string_datum(format!("{bits:X}")))
-        }
-        Datum::String(_)
-        | Datum::Bytes(_)
-        | Datum::Raw(_)
-        | Datum::BinaryLiteral(_)
-        | Datum::Duration(_)
-        | Datum::Enum(_, _)
-        | Datum::Set(_, _)
-        | Datum::Time(_)
-        | Datum::Json(_) => hex_string_value(&vals[0]),
-        Datum::MinNotNull | Datum::MaxValue => {
-            Err(EvalError::Unsupported("range sentinel HEX argument"))
-        }
-        other => {
-            let bytes = other
-                .to_bytes()
-                .map_err(|_| EvalError::Unsupported("HEX argument conversion"))?;
-            Ok(Datum::new_string_datum(go_hex::encode_uppercase_to_string(
-                &bytes,
-            )))
-        }
-    }
+/// Go `builtinHexStrArgSig.evalString`: the bytes of a string argument. A bit or
+/// hex LITERAL is a string (`KindBinaryLiteral` typed `mysql.TypeVarString`),
+/// so it keeps its leading zero bytes: `hex(x'0041')` is `0041`.
+pub(crate) fn hex_str_arg(value: &Datum) -> Result<Datum, EvalError> {
+    Ok(crate::arg_eval_type::eval_string_bytes(value)?
+        .map_or(Datum::Null, |bytes| Datum::new_string_datum(go_hex::encode_uppercase_to_string(bytes))))
 }
 
-fn hex_string_value(value: &Datum) -> Result<Datum, EvalError> {
-    let bytes = match value {
-        Datum::String(_) | Datum::Bytes(_) | Datum::Raw(_) | Datum::BinaryLiteral(_) => {
-            value.go_bytes()
-        }
-        Datum::Enum(value, _) => value.name_bytes(),
-        Datum::Set(value, _) => value.name_bytes(),
-        _ => {
-            return Ok(coerce_str_bytes(value)?.map_or(Datum::Null, |bytes| {
-                Datum::new_string_datum(go_hex::encode_uppercase_to_string(&bytes))
-            }));
-        }
-    };
-    Ok(Datum::new_string_datum(go_hex::encode_uppercase_to_string(bytes)))
-}
-
-/// Go `hexFunctionClass.getFunction`: select the string or integer signature
-/// from the argument's declared eval type, then apply the corresponding
-/// build-time argument cast before evaluating the body.
-pub(crate) fn hex_with_type(
-    vals: &[Datum],
-    arg_type: Option<&FieldType>,
-    ctx: &dyn crate::Columns,
-) -> Result<Datum, EvalError> {
-    use tidb_datatype::EvalType;
-
-    let Some(arg_type) = arg_type else {
-        return hex(vals);
-    };
-    let [value] = vals else {
-        return Err(EvalError::Unsupported("bad HEX arity"));
-    };
-    match arg_type.eval_type() {
-        EvalType::String
-        | EvalType::Datetime
-        | EvalType::Timestamp
-        | EvalType::Duration
-        | EvalType::Json => {
-            let value = crate::cast::cast_arg_as_string(value, Some(arg_type), ctx)?;
-            hex_string_value(&value)
-        }
-        EvalType::Int | EvalType::Real | EvalType::Decimal => {
-            let value = crate::cast::cast_arg_as_int(value, Some(arg_type), ctx)?;
-            hex(&[value])
-        }
-        _ => Err(EvalError::Unsupported("HEX argument eval type")),
-    }
+/// Go `builtinHexIntArgSig.evalString`: the bits of an integer argument. A BIT
+/// column is one (`mysql.TypeBit` is `types.ETInt`), so the zero bytes its
+/// storage width adds are dropped: `x'0041'` in a `bit(48)` is `41`.
+pub(crate) fn hex_int_arg(value: &Datum) -> Result<Datum, EvalError> {
+    Ok(crate::arg_eval_type::eval_int(value)?
+        .map_or(Datum::Null, |bits| Datum::new_string_datum(format!("{bits:X}"))))
 }
 
 /// `UNHEX(s)`: the inverse of `HEX` for a string — each hex pair becomes one
@@ -882,28 +762,9 @@ pub(crate) fn decode_sql_hex(input: &[u8], output: &mut Vec<u8>) -> bool {
     go_hex::decode_pairs(&mut output[odd..], digits.as_chunks::<2>().0).is_ok()
 }
 
-/// `BIN(n)`: the base-2 form of an implicitly-cast integer as an unsigned
-/// 64-bit value.  TiDB's `binFunctionClass` requests `ETInt`, so strings use
-/// their leading integer run, decimals round half-up, and reals round
-/// ties-to-even before their resulting two's-complement bits are formatted.
-pub(crate) fn bin(vals: &[Datum], ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
-    if vals.len() != 1 {
-        return Err(EvalError::Unsupported("bad BIN arity"));
-    }
-    let raw: Option<&[u8]> = match &vals[0] {
-        Datum::String(text) => Some(text.bytes()),
-        Datum::Bytes(text) => Some(text),
-        _ => None,
-    };
-    if let Some(text) = raw {
-        if radix_truncated(text) {
-            ctx.append_go_warning(
-                &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                &tidb_datatype::types_errors::truncated_wrong_value_text("INTEGER", String::from_utf8_lossy(text)),
-            );
-        }
-    }
-    Ok(radix_integer_bits(&vals[0])?
+/// `BIN(n)`: the base-2 form of an integer's 64 bits.
+pub(crate) fn bin(value: &Datum) -> Result<Datum, EvalError> {
+    Ok(crate::arg_eval_type::eval_int(value)?
         .map_or(Datum::Null, |bits| Datum::new_string_datum(format!("{bits:b}"))))
 }
 
@@ -993,95 +854,6 @@ fn oct_string_bits(value: &Datum) -> Result<Option<u64>, EvalError> {
     } else {
         bits
     }))
-}
-
-/// `BIN`'s argument path.  This mirrors
-/// `newBaseBuiltinFuncWithTp(..., ETInt)` in Go: a non-negative string is
-/// parsed through `StrToUint` and its low 64 bits are retained, whereas a
-/// negative string follows the signed path.  The seed has no warning surface,
-/// so truncation/range warnings become the same clamped result TiDB produces
-/// with `IgnoreTruncateErr` in `TestBin`.
-pub(crate) fn radix_integer_bits(value: &Datum) -> Result<Option<u64>, EvalError> {
-    match value {
-        Datum::Null => Ok(None),
-        Datum::Int(value) => Ok(Some(*value as u64)),
-        Datum::UInt(value) => Ok(Some(*value)),
-        Datum::Decimal(value) => value
-            .round_to_i64()
-            .map(|value| Some(value as u64))
-            .ok_or(EvalError::IntOverflow),
-        Datum::Real(value) => Ok(Some(round_float_to_i64_saturating(*value) as u64)),
-        Datum::String(value) => Ok(Some(radix_string_bits_bytes(value.bytes()))),
-        Datum::Bytes(value) => Ok(Some(radix_string_bits_bytes(value))),
-        // A `BIT` column reaches the integer signatures through
-        // `WrapWithCastAsInt` over `mysql.TypeBit`, which is `BinaryLiteral.
-        // ToInt`: the big-endian payload read as an UNSIGNED 64-bit value.
-        // Going through `to_i64` instead would refuse `bit(64)` values with
-        // the high bit set, which Go answers as `FFFFFFFFFFFFFFFF`.
-        Datum::Bit(value) => Ok(Some(value.to_int().value())),
-        Datum::MinNotNull | Datum::MaxValue => {
-            Err(EvalError::Unsupported("range sentinel integer argument"))
-        }
-        other => other
-            .to_i64()
-            .map(|converted| Some(converted.value as u64))
-            .map_err(|_| EvalError::Unsupported("integer argument conversion")),
-    }
-}
-
-/// `builtinCastStringAsIntSig` selects its signed path only when the trimmed
-/// input has a `-` followed by at least one byte.  The other path accepts an
-/// optional `+`, parses the leading ASCII digits, and preserves all `u64`
-/// bits.  Invalid/trailing text only emits a warning in TiDB's test context,
-/// so it leaves the valid prefix (or zero) intact.
-/// go `StrToInt`/`StrToUint`: the cast warns `Truncated incorrect INTEGER
-/// value` when the text carries anything the numeric parse could not
-/// consume — a remainder after the digit run, or no digits at all.
-fn radix_truncated(value: &[u8]) -> bool {
-    let value = tidb_goruntime::go_unicode::trim_space(value);
-    let digits = if value.len() > 1 && value.starts_with(b"-") {
-        &value[1..]
-    } else {
-        value.strip_prefix(b"+").unwrap_or(value)
-    };
-    let digit_len = digits
-        .iter()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count();
-    digit_len < digits.len()
-}
-
-fn radix_string_bits_bytes(value: &[u8]) -> u64 {
-    let value = tidb_goruntime::go_unicode::trim_space(value);
-    let negative = value.len() > 1 && value.starts_with(b"-");
-    let digits = if negative {
-        &value[1..]
-    } else {
-        value.strip_prefix(b"+").unwrap_or(value)
-    };
-    let digit_len = digits
-        .iter()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count();
-    let digits = &digits[..digit_len];
-    if digits.is_empty() {
-        return 0;
-    }
-    let magnitude = digits.iter().try_fold(0_u64, |value, digit| {
-        value
-            .checked_mul(10)
-            .and_then(|value| value.checked_add(u64::from(*digit - b'0')))
-    });
-    let magnitude = magnitude.unwrap_or(u64::MAX);
-    if negative {
-        if magnitude >= 1_u64 << 63 {
-            i64::MIN as u64
-        } else {
-            (-(magnitude as i64)) as u64
-        }
-    } else {
-        magnitude
-    }
 }
 
 /// [`field`] under the collation the expression derivation aggregated over
@@ -1858,109 +1630,9 @@ pub(crate) fn quote(vals: &[Datum]) -> Result<Datum, EvalError> {
     })
 }
 
-/// `BIT_COUNT(n)`: the number of set bits in `n` (as an unsigned 64-bit
-/// value); `NULL` propagates. This follows the function's ETInt input
-/// signature: decimal/real/string values first take their MySQL integer
-/// coercion, whose statement warnings are outside this value-only domain.
-pub(crate) fn bit_count(vals: &[Datum], ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
-    let raw: Option<&[u8]> = match &vals[0] {
-        Datum::String(text) => Some(text.bytes()),
-        Datum::Bytes(text) => Some(text),
-        _ => None,
-    };
-    if let Some(text) = raw {
-        if radix_truncated(text) {
-            ctx.append_go_warning(
-                &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                &tidb_datatype::types_errors::truncated_wrong_value_text("INTEGER", String::from_utf8_lossy(text)),
-            );
-        }
-    }
-    let bits = match &vals[0] {
-        Datum::Null => return Ok(Datum::Null),
-        Datum::Int(n) => *n as u64,
-        Datum::UInt(n) => *n,
-        Datum::Decimal(n) => n.round_to_i64_saturating() as u64,
-        Datum::Real(n) => round_float_to_i64_saturating(*n) as u64,
-        // BIT_COUNT's ETInt argument is built through Go's
-        // `builtinCastStringAsIntSig`, which parses non-negative strings as
-        // UINT64 before reinterpreting the result as the signed ETInt carrier.
-        // A plain signed saturation would therefore be wrong for values in
-        // `2^63..=u64::MAX` (for example, `2^63` has one set bit, not 63).
-        // Keep the scan byte-oriented too: Go strings/bytes may contain
-        // malformed UTF-8 after an otherwise valid numeric prefix, and the
-        // source conversion still consumes that prefix.
-        Datum::String(n) => bit_count_string_bytes(n.bytes()),
-        Datum::Bytes(n) => bit_count_string_bytes(n),
-        Datum::MinNotNull | Datum::MaxValue => {
-            return Err(EvalError::Unsupported("range sentinel BIT_COUNT argument"));
-        }
-        other => {
-            other
-                .to_i64()
-                .map_err(|_| EvalError::Unsupported("BIT_COUNT argument conversion"))?
-                .value as u64
-        }
-    };
-    Ok(Datum::Int(i64::from(bits.count_ones())))
-}
-
-/// Coerces a raw string/bytes payload through the integer cast used by
-/// `builtinBitCountSig`. The source's cast selects `StrToUint` for a
-/// non-negative value, retaining all 64 bits, while a negative value uses
-/// `StrToInt` and clamps below `i64::MIN` to that endpoint. A positive value
-/// beyond `u64::MAX` likewise clamps to `u64::MAX` after the warning is
-/// handled, so all three source boundaries are represented before the
-/// population count runs.
-fn bit_count_string_bytes(raw: &[u8]) -> u64 {
-    // `strings.TrimSpace` runs before the source's sign check. Preserve its
-    // Unicode behavior for valid strings, and retain a byte-safe ASCII trim
-    // path for malformed Go string payloads.
-    let raw = match std::str::from_utf8(raw) {
-        Ok(s) => s.trim_start().as_bytes(),
-        Err(_) => raw
-            .iter()
-            .position(|byte| !byte.is_ascii_whitespace())
-            .map_or(&[][..], |start| &raw[start..]),
-    };
-    let negative = raw.len() > 1 && raw[0] == b'-';
-    let digits = if negative || raw.first() == Some(&b'+') {
-        &raw[1..]
-    } else {
-        raw
-    };
-    let digits = &digits[..digits
-        .iter()
-        .position(|byte| !byte.is_ascii_digit())
-        .unwrap_or(digits.len())];
-    if digits.is_empty() {
-        return 0;
-    }
-
-    let mut magnitude = 0u64;
-    let mut overflow = false;
-    for &digit in digits {
-        let next = magnitude
-            .checked_mul(10)
-            .and_then(|value| value.checked_add(u64::from(digit - b'0')));
-        let Some(next) = next else {
-            overflow = true;
-            break;
-        };
-        magnitude = next;
-    }
-
-    if negative {
-        if overflow || magnitude > i64::MAX as u64 {
-            i64::MIN as u64
-        } else {
-            (-(magnitude as i64)) as u64
-        }
-    } else if overflow {
-        u64::MAX
-    } else {
-        magnitude
-    }
+/// Go `builtinBitCountSig.evalInt`: the set bits of an integer.
+pub(crate) fn bit_count(value: &Datum) -> Result<Datum, EvalError> {
+    Ok(crate::arg_eval_type::eval_int(value)?.map_or(Datum::Null, |bits| Datum::Int(i64::from(bits.count_ones()))))
 }
 
 /// `FORMAT(x, d)`: the two-argument English-locale spelling.  See
@@ -2001,7 +1673,7 @@ pub(crate) fn format_num_locale(
     let Some(mut number) = format_number_text(number, ctx)? else {
         return Ok(Datum::Null);
     };
-    let Some(precision) = format_precision(precision, ctx)? else {
+    let Some(precision) = crate::arg_eval_type::eval_int(precision)? else {
         return Ok(Datum::Null);
     };
     let style = format_locale(locale, ctx);
@@ -2064,41 +1736,6 @@ fn format_number_text(
             Some(output)
         }
     })
-}
-
-fn format_precision(value: &Datum, ctx: &dyn crate::Columns) -> Result<Option<i64>, EvalError> {
-    Ok(match value {
-        Datum::Null => None,
-        Datum::Int(n) => Some(*n),
-        Datum::UInt(n) => Some(*n as i64),
-        Datum::Decimal(n) => Some(n.round_to_i64_saturating()),
-        Datum::Real(n) => Some(round_float_to_i64_saturating(*n)),
-        Datum::String(_) | Datum::Bytes(_) => {
-            Some(crate::cast::to_i64_signed_with_warnings(value, ctx)?)
-        }
-        Datum::MinNotNull | Datum::MaxValue => {
-            return Err(EvalError::Unsupported("range sentinel FORMAT precision"));
-        }
-        other => Some(
-            other
-                .to_i64()
-                .map_err(|_| EvalError::Unsupported("FORMAT precision conversion"))?
-                .value,
-        ),
-    })
-}
-
-/// Go `types.ConvertFloatToInt` to a BIGINT, whose overflow the callers drop:
-/// half to even, then the nearest bound.
-pub(crate) fn round_float_to_i64_saturating(value: f64) -> i64 {
-    let rounded = value.round_ties_even();
-    if rounded < i64::MIN as f64 {
-        i64::MIN
-    } else if rounded >= i64::MAX as f64 {
-        i64::MAX
-    } else {
-        rounded as i64
-    }
 }
 
 /// Rounds a typed numeric spelling half up, then adds the locale separators.
@@ -2367,6 +2004,7 @@ mod bit_count_tests {
     /// `TestBitCount`, including its UInt64 regression case.
     #[test]
     fn bit_count_matches_go_source_vectors() {
+        use crate::arg_eval_type::int_argument;
         let cases = [
             (Datum::Int(8), 1),
             (Datum::Int(29), 4),
@@ -2388,21 +2026,18 @@ mod bit_count_tests {
         ];
         for (input, want) in cases {
             assert_eq!(
-                bit_count(&[input], &tidb_exprctx::context::NoColumns),
+                bit_count(&int_argument(input)),
                 Ok(Datum::Int(want))
             );
         }
         assert_eq!(
-            bit_count(&[Datum::Null], &tidb_exprctx::context::NoColumns),
+            bit_count(&Datum::Null),
             Ok(Datum::Null)
         );
         // Go's string conversion is byte-prefix based, so malformed UTF-8
         // after an ASCII number must not erase the numeric prefix.
         assert_eq!(
-            bit_count(
-                &[Datum::new_bytes_datum(vec![b'1', 0xff])],
-                &tidb_exprctx::context::NoColumns
-            ),
+            bit_count(&int_argument(Datum::new_bytes_datum(vec![b'1', 0xff]))),
             Ok(Datum::Int(1))
         );
     }
@@ -2579,7 +2214,7 @@ mod format_tests {
 
 #[cfg(test)]
 mod hex_bit_column_tests {
-    use super::hex;
+    use super::{hex_int_arg, hex_str_arg};
     use crate::Datum;
     use tidb_datatype::BinaryLiteral;
 
@@ -2607,32 +2242,32 @@ mod hex_bit_column_tests {
     fn a_bit_value_is_hexed_as_a_number_and_a_blob_is_hexed_as_bytes() {
         let payload = [0x00, 0x08, 0x0A, 0x0D, 0x09, 0x1A];
         assert_eq!(
-            hex(&[bit(&payload)]).unwrap(),
+            hex_int_arg(&bit(&payload)).unwrap(),
             Datum::new_string_datum("80A0D091A".to_owned())
         );
         // The same six bytes as a blob keep their leading zero byte: this is
         // the pair the recording compares, and the whole difference is which
         // signature the argument's TYPE selects.
         assert_eq!(
-            hex(&[Datum::new_bytes_datum(payload.to_vec())]).unwrap(),
+            hex_str_arg(&Datum::new_bytes_datum(payload.to_vec())).unwrap(),
             Datum::new_string_datum("00080A0D091A".to_owned())
         );
         assert_eq!(
-            hex(&[bit(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x41])]).unwrap(),
+            hex_int_arg(&bit(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x41])).unwrap(),
             Datum::new_string_datum("41".to_owned())
         );
         // A `bit(64)` with the high bit set is why this reads the payload as
         // UNSIGNED: the signed conversion would refuse it outright.
         assert_eq!(
-            hex(&[bit(&[0xFF; 8])]).unwrap(),
+            hex_int_arg(&bit(&[0xFF; 8])).unwrap(),
             Datum::new_string_datum("FFFFFFFFFFFFFFFF".to_owned())
         );
         assert_eq!(
-            hex(&[bit(&[0x01])]).unwrap(),
+            hex_int_arg(&bit(&[0x01])).unwrap(),
             Datum::new_string_datum("1".to_owned())
         );
         assert_eq!(
-            hex(&[bit(&[0x00; 6])]).unwrap(),
+            hex_int_arg(&bit(&[0x00; 6])).unwrap(),
             Datum::new_string_datum("0".to_owned())
         );
     }
@@ -2644,7 +2279,7 @@ mod hex_bit_column_tests {
     #[test]
     fn a_binary_literal_keeps_the_string_signature() {
         assert_eq!(
-            hex(&[Datum::BinaryLiteral(BinaryLiteral::from(vec![0x00, 0x41]))]).unwrap(),
+            hex_str_arg(&Datum::BinaryLiteral(BinaryLiteral::from(vec![0x00, 0x41]))).unwrap(),
             Datum::new_string_datum("0041".to_owned())
         );
     }

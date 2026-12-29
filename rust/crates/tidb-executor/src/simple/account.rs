@@ -275,7 +275,7 @@ pub(super) fn cannot_user(operation: &'static str, subject: String) -> DriverErr
 /// The account identity a written role names. Go's role grammar defaults the
 /// omitted host to `%`, the same wildcard host `CREATE USER r` gets, which is
 /// what makes `CREATE ROLE r` and `CREATE USER r` collide.
-fn role_identity(spec: &tidb_ast::RoleIdentity) -> tidb_privilege::Account {
+pub(super) fn role_identity(spec: &tidb_ast::RoleIdentity) -> tidb_privilege::Account {
     let host = if spec.host.is_empty() {
         "%".to_owned()
     } else {

@@ -2386,24 +2386,37 @@ pub struct StatsUsageWorkers {
     pub flush_on_exit: bool,
 }
 
-/// Go `Domain.analyzeJobsCleanupWorker`.
-pub struct AnalyzeJobsCleanupWorker {
+/// One background loop of the domain, stopped and joined when dropped: Go's
+/// `do.exit` and `do.wg` for that loop.
+pub struct DomainWorker {
     stop: Arc<UsageWorkerStop>,
     thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
-/// Go `Domain.autoAnalyzeWorker`.
-pub struct AutoAnalyzeWorker {
-    stop: Arc<UsageWorkerStop>,
-    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
+impl DomainWorker {
+    fn new(stop: Arc<UsageWorkerStop>, thread: tidb_goruntime::proc::JoinHandle<()>) -> Self {
+        Self { stop, thread: Some(thread) }
+    }
 }
+
+impl Drop for DomainWorker {
+    fn drop(&mut self) {
+        self.stop.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Go `Domain.analyzeJobsCleanupWorker`.
+pub struct AnalyzeJobsCleanupWorker(#[allow(dead_code)] DomainWorker);
+
+/// Go `Domain.autoAnalyzeWorker`.
+pub struct AutoAnalyzeWorker(#[allow(dead_code)] DomainWorker);
 
 impl AutoAnalyzeWorker {
     fn start(factory: &Arc<Domain>, stats_lease: Duration) -> Self {
-        let stop = Arc::new(UsageWorkerStop {
-            stopped: Mutex::new(false),
-            wake: Condvar::new(),
-        });
+        let stop = Arc::new(UsageWorkerStop::default());
         let weak = Arc::downgrade(factory);
         let running = Arc::clone(&stop);
         let thread = tidb_worker_stack::sql_worker_thread("auto-analyze")
@@ -2420,33 +2433,13 @@ impl AutoAnalyzeWorker {
                 );
             })))
             .expect("auto-analyze worker spawns");
-        Self {
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for AutoAnalyzeWorker {
-    fn drop(&mut self) {
-        *self
-            .stop
-            .stopped
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        self.stop.wake.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        Self(DomainWorker::new(stop, thread))
     }
 }
 
 impl AnalyzeJobsCleanupWorker {
     fn start(factory: &Arc<Domain>, stats_lease: Duration) -> Self {
-        let stop = Arc::new(UsageWorkerStop {
-            stopped: Mutex::new(false),
-            wake: Condvar::new(),
-        });
+        let stop = Arc::new(UsageWorkerStop::default());
         let weak = Arc::downgrade(factory);
         let running = Arc::clone(&stop);
         let thread = tidb_worker_stack::sql_worker_thread("analyze-jobs-cleanup")
@@ -2512,10 +2505,7 @@ impl AnalyzeJobsCleanupWorker {
                 }
             })))
             .expect("analyze-jobs cleanup worker spawns");
-        Self {
-            stop,
-            thread: Some(thread),
-        }
+        Self(DomainWorker::new(stop, thread))
     }
 }
 
@@ -2534,20 +2524,6 @@ pub(crate) fn log_cleanup_analyze_jobs_current_instance_failed(error: impl std::
     );
 }
 
-impl Drop for AnalyzeJobsCleanupWorker {
-    fn drop(&mut self) {
-        *self
-            .stop
-            .stopped
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        self.stop.wake.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
 pub(crate) fn timestamp_before(duration: Duration) -> Result<tidb_datatype::Time, String> {
     let nanoseconds = i64::try_from(duration.as_nanos())
         .map_err(|_| "analyze-job cleanup duration is too large".to_owned())?;
@@ -2559,6 +2535,7 @@ pub(crate) fn timestamp_before(duration: Duration) -> Result<tidb_datatype::Time
 }
 
 /// A stop signal a worker waits on between its rounds.
+#[derive(Default)]
 pub struct UsageWorkerStop {
     /// Whether the worker was told to stop.
     pub stopped: Mutex<bool>,
@@ -2567,6 +2544,12 @@ pub struct UsageWorkerStop {
 }
 
 impl UsageWorkerStop {
+    /// Tells the workers to stop.
+    pub fn stop(&self) {
+        *self.stopped.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.wake.notify_all();
+    }
+
     /// Waits up to `interval` for a stop; true once stopped.
     pub fn wait(&self, interval: Duration) -> bool {
         let stopped = self
@@ -2586,10 +2569,7 @@ impl UsageWorkerStop {
 
 impl StatsUsageWorkers {
     fn start(factory: &Arc<Domain>, lease: crate::node_config::StatsLease) -> Self {
-        let stop = Arc::new(UsageWorkerStop {
-            stopped: Mutex::new(false),
-            wake: Condvar::new(),
-        });
+        let stop = Arc::new(UsageWorkerStop::default());
         let weak = Arc::downgrade(factory);
         let mut threads = vec![spawn_usage_worker(
             INDEX_USAGE_WORKER,
@@ -2633,12 +2613,7 @@ impl StatsUsageWorkers {
     /// Stops and joins every usage worker; true when Go's delta worker then
     /// flushes. A later call has nothing left to stop or flush.
     pub fn stop(&self) -> bool {
-        *self
-            .stop
-            .stopped
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        self.stop.wake.notify_all();
+        self.stop.stop();
         let threads = std::mem::take(
             &mut *self
                 .threads

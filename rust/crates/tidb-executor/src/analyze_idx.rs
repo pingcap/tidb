@@ -226,7 +226,7 @@ fn decode_index_cmsketch(
         if cms.rows.is_empty() && cms.top_n.is_empty() {
             return Ok((None, None));
         }
-        tidb_stats::cmsketch_and_topn_from_decoded(
+        tidb_stats::cm_sketch_and_top_n_from_proto(
             cms.rows.iter().map(|row| row.counters.as_slice()),
             cms.top_n.into_iter().map(|entry| tidb_stats::TopNEntry {
                 encoded: entry.data.unwrap_or_default(),

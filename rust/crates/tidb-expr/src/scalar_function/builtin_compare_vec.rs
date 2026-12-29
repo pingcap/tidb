@@ -422,7 +422,7 @@ impl<'a> PackedValues<'a> {
                 integer_cmp(integer(a[left], ua), integer(b[right], ub))
             }
             (Self::Real(a), Self::Real(b)) => {
-                compare_real(f64::from_ne_bytes(a[left]), f64::from_ne_bytes(b[right]))
+                tidb_goruntime::go_cmp::compare_float64(f64::from_ne_bytes(a[left]), f64::from_ne_bytes(b[right]))
             }
             (Self::Decimal(a), Self::Decimal(b)) => {
                 decimal_cell(a[left]).compare(&decimal_cell(b[right]))
@@ -447,13 +447,6 @@ impl<'a> PackedValues<'a> {
             Self::String(cells) => cache.contains_string(cells.get(row), collator),
         })
     }
-}
-
-/// Go cmp.Compare orders NaN before every numeric value, and equates NaNs
-/// with each other and positive zero with negative zero.
-fn compare_real(a: f64, b: f64) -> Ordering {
-    a.partial_cmp(&b)
-        .unwrap_or_else(|| b.is_nan().cmp(&a.is_nan()))
 }
 
 fn decimal_cell(bytes: [u8; MYDECIMAL_STRUCT_SIZE]) -> MyDecimal {

@@ -158,7 +158,7 @@ pub(crate) fn tidb_parse_tso(vals: &[Datum], cols: &dyn Columns) -> Result<Datum
     if vals.len() != 1 {
         return Err(EvalError::Unsupported("bad function arity"));
     }
-    let Some(tso) = super::int_arg(&vals[0])? else {
+    let Some(tso) = crate::arg_eval_type::eval_int(&vals[0])? else {
         return Ok(Datum::Null);
     };
     if tso <= 0 {

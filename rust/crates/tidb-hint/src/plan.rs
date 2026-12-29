@@ -970,42 +970,40 @@ fn join_hint_disallows_partitions(name: &str) -> bool {
     )
 }
 
+/// Go `restore2TableHint`.
+fn restore_2_table_hint(hint_tables: &[HintedTable]) -> String {
+    let mut buffer = String::new();
+    for (offset, table) in hint_tables.iter().enumerate() {
+        if offset > 0 {
+            buffer.push_str(", ");
+        }
+        buffer.push_str(&tidb_mysql::to_lowercase(&table.table_name));
+        if !table.partitions.is_empty() {
+            buffer.push_str(" PARTITION(");
+            buffer.push_str(&tidb_mysql::to_lowercase(&table.partitions.join(", ")));
+            buffer.push(')');
+        }
+    }
+    buffer
+}
+
 /// Go `Restore2JoinHint`.
 pub fn restore_2_join_hint(hint_type: &str, tables: &[HintedTable]) -> String {
+    let hint_type = hint_type.to_ascii_uppercase();
     if tables.is_empty() {
-        return hint_type.to_ascii_uppercase();
+        return hint_type;
     }
-    format!(
-        "/*+ {}({}) */",
-        hint_type.to_ascii_uppercase(),
-        tables
-            .iter()
-            .map(|table| {
-                let mut value = tidb_mysql::to_lowercase(&table.table_name);
-                if !table.partitions.is_empty() {
-                    value.push_str(" PARTITION(");
-                    value.push_str(&tidb_mysql::to_lowercase(&table.partitions.join(", ")));
-                    value.push(')');
-                }
-                value
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
+    format!("/*+ {hint_type}({}) */", restore_2_table_hint(tables))
 }
 
 /// Go `Restore2IndexHint`.
-pub fn restore_index_hint(hint_type: &str, hint: &HintedIndex) -> String {
-    let mut value = format!(
-        "/*+ {}({}",
-        hint_type.to_ascii_uppercase(),
-        tidb_mysql::to_lowercase(&hint.table_name)
-    );
-    if !hint.partitions.is_empty() {
-        value.push_str(" PARTITION(");
-        value.push_str(&tidb_mysql::to_lowercase(&hint.partitions.join(", ")));
-        value.push(')');
-    }
+pub fn restore_2_index_hint(hint_type: &str, hint: &HintedIndex) -> String {
+    let table = HintedTable {
+        table_name: hint.table_name.clone(),
+        partitions: hint.partitions.clone(),
+        ..HintedTable::default()
+    };
+    let mut value = format!("/*+ {}({}", hint_type.to_ascii_uppercase(), restore_2_table_hint(&[table]));
     for (offset, index) in hint.index_names.iter().enumerate() {
         if offset > 0 {
             value.push(',');
@@ -1019,39 +1017,12 @@ pub fn restore_index_hint(hint_type: &str, hint: &HintedIndex) -> String {
 
 /// Go `Restore2StorageHint`.
 pub fn restore_2_storage_hint(tiflash: &[HintedTable], tikv: &[HintedTable]) -> String {
-    let restore_tables = |tables: &[HintedTable]| {
-        tables
-            .iter()
-            .map(restore_table_argument)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut value = "/*+ READ_FROM_STORAGE(".to_owned();
-    if !tiflash.is_empty() {
-        value.push_str("tiflash[");
-        value.push_str(&restore_tables(tiflash));
-        value.push(']');
-        if !tikv.is_empty() {
-            value.push_str(", ");
-        }
-    }
-    if !tikv.is_empty() {
-        value.push_str("tikv[");
-        value.push_str(&restore_tables(tikv));
-        value.push(']');
-    }
-    value.push_str(") */");
-    value
-}
-
-fn restore_table_argument(table: &HintedTable) -> String {
-    let mut value = tidb_mysql::to_lowercase(&table.table_name);
-    if !table.partitions.is_empty() {
-        value.push_str(" PARTITION(");
-        value.push_str(&tidb_mysql::to_lowercase(&table.partitions.join(", ")));
-        value.push(')');
-    }
-    value
+    let stores: Vec<_> = [("tiflash", tiflash), ("tikv", tikv)]
+        .into_iter()
+        .filter(|(_, tables)| !tables.is_empty())
+        .map(|(store, tables)| format!("{store}[{}]", restore_2_table_hint(tables)))
+        .collect();
+    format!("/*+ READ_FROM_STORAGE({}) */", stores.join(", "))
 }
 
 /// Go `ExtractUnmatchedTables`.

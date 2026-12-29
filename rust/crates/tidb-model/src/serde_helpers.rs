@@ -620,6 +620,21 @@ pub(crate) trait GoJsonMerge {
         D: Deserializer<'de>;
 }
 
+/// Go `json.Unmarshal(bytes, receiver)` of an object: the whole document is
+/// checked before a field is assigned, as Go's scanner does, `null` leaves
+/// the receiver as it is, and the fields before a failing one stay assigned.
+/// The raw members are kept (no `serde_json::Value`), so duplicate keys, a
+/// number above `u64` and the members after an error behave as in Go.
+pub(crate) fn go_json_unmarshal<T: GoJsonMerge>(receiver: &mut T, bytes: &[u8]) -> Result<(), serde_json::Error> {
+    let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
+    if raw.get() == "null" {
+        return Ok(());
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+    receiver.go_json_merge(&mut deserializer).map_err(normalize_fatal_json_error)?;
+    deserializer.end()
+}
+
 /// Reproduces `ast.CIStr.UnmarshalJSON`: first merge the two-field `O`/`L`
 /// object into the existing receiver, then fall back to a single string and
 /// derive its lower-case form. A failed object attempt retains any members it

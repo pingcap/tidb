@@ -463,7 +463,7 @@ fn index_hints_from_plan(
                 push_down_lookup: hint.push_down_lookup,
                 force_keep_order,
                 force_no_keep_order,
-                restored: tidb_hint::restore_index_hint(hint_name, hint),
+                restored: tidb_hint::restore_2_index_hint(hint_name, hint),
                 matched: false,
             }
         })
@@ -488,7 +488,7 @@ fn index_merge_hints_from_plan(plan: &tidb_hint::PlanHints) -> Vec<IndexMergeHin
             table_name: hint.table_name.clone(),
             index_names: hint.index_names.clone(),
             partitions: hint.partitions.clone(),
-            restored: tidb_hint::restore_index_hint("USE_INDEX_MERGE", hint),
+            restored: tidb_hint::restore_2_index_hint("USE_INDEX_MERGE", hint),
             matched: false,
         })
         .collect()

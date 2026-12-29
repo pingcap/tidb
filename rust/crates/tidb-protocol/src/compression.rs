@@ -312,7 +312,7 @@ impl<R: Read> CompressedReader<R> {
 
     fn load_envelope(&mut self) -> Result<(), PacketError> {
         let mut bytes = [0u8; 7];
-        read_header_or_eof(&mut self.inner, &mut bytes)?;
+        crate::packet::read_header_or_eof(&mut self.inner, &mut bytes)?;
         let header = CompressedHeader::decode(bytes);
         if header.sequence != self.compressed_sequence {
             return Err(PacketError::InvalidCompressedSequence {
@@ -404,16 +404,3 @@ fn decode_u24(bytes: &[u8]) -> usize {
     usize::from(bytes[0]) | (usize::from(bytes[1]) << 8) | (usize::from(bytes[2]) << 16)
 }
 
-fn read_header_or_eof(reader: &mut impl Read, header: &mut [u8]) -> Result<(), PacketError> {
-    loop {
-        match reader.read(&mut header[..1]) {
-            Ok(0) => return Err(PacketError::EndOfStream),
-            Ok(_) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(PacketError::from(error)),
-        }
-    }
-    reader
-        .read_exact(&mut header[1..])
-        .map_err(PacketError::from)
-}

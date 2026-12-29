@@ -28,12 +28,6 @@
 //!
 //! # Narrowings, by name
 //!
-//! * `PartitionBy`/`OrderBy` are `[]property.SortItem`, whose `Col` is a whole
-//!   `*expression.Column`. This crate's [`tidb_planner_property::SortItem`]
-//!   narrows that to the `UniqueID`, which is enough for a required ORDER but
-//!   not for `GetPartitionByCols`, which hands the columns to
-//!   `expression.NewSchema`. So the window carries [`ColumnSortItem`], which
-//!   keeps the column.
 //! * `FrameBound.CmpFuncs []expression.CompareFunc` is a slice of FUNCTION
 //!   POINTERS, and both Go's `Hash64` and its `Equals` compare them by
 //!   `fmt.Sprintf("%p", f)` — the address, not the behaviour. There is no
@@ -45,7 +39,7 @@
 //!   `ruleutil.ResolveExprAndReplace`. None is transcreated.
 //! * `GetGroupNDVs` is vacuous: [`StatsInfo`] has no `GroupNDVs` field.
 
-use tidb_planner_property::ColumnSortItem;
+use tidb_planner_property::SortItem;
 
 use tidb_datatype::EvalType;
 use tidb_expression_aggregation::WindowFuncDesc;
@@ -305,9 +299,9 @@ pub struct LogicalWindow {
     /// `len(WindowFuncDescs)` columns of this operator's schema.
     pub window_func_descs: Vec<WindowFuncDesc>,
     /// Go `PartitionBy`.
-    pub partition_by: Vec<ColumnSortItem>,
+    pub partition_by: Vec<SortItem>,
     /// Go `OrderBy`.
-    pub order_by: Vec<ColumnSortItem>,
+    pub order_by: Vec<SortItem>,
     /// Go `Frame`.
     pub frame: Option<WindowFrame>,
 }
@@ -330,7 +324,7 @@ impl LogicalWindow {
 
     /// Go `LogicalWindow.GetPartitionBy()` (`logical_window.go:495`).
     #[must_use]
-    pub fn get_partition_by(&self) -> &[ColumnSortItem] {
+    pub fn get_partition_by(&self) -> &[SortItem] {
         &self.partition_by
     }
 

@@ -1022,11 +1022,7 @@ pub(crate) fn cast_to_duration_in(
         let zone = ctx.time_zone();
         v.convert_to_in_context(
             &target,
-            &tidb_datatype::ConversionContext::new(
-                ctx.type_flags(),
-                tidb_datatype::ConversionLocation::from_time_zone(&zone),
-                &tidb_context::IGNORE_CONVERSION_WARNINGS,
-            ),
+            &tidb_datatype::ConversionContext::without_warnings(ctx.type_flags(), &zone),
             &zone,
         )
         // The conversion's error is the truncation this cast reports itself.

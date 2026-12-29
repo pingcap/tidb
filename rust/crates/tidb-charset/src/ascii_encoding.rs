@@ -98,7 +98,7 @@ impl AsciiEncoding {
             let mut width = 1;
             let mut ok = true;
             if src[i] > 0x7f {
-                width = utf8_peek(&src[i..]).len();
+                width = crate::utf8_encoding::utf8_peek(&src[i..]).len();
                 ok = false;
             }
             let group = &src[i..i + width];
@@ -125,23 +125,6 @@ impl AsciiEncoding {
         self.foreach(src, |from, to, ok| policy.push(from, to, ok));
         policy.finish()
     }
-}
-
-/// Mirrors `encodingUTF8.Peek` without decoding or manufacturing a `str`.
-fn utf8_peek(src: &[u8]) -> &[u8] {
-    if src.is_empty() {
-        return src;
-    }
-    let expected = if src[0] < 0x80 {
-        1
-    } else if src[0] < 0xe0 {
-        2
-    } else if src[0] < 0xf0 {
-        3
-    } else {
-        4
-    };
-    &src[..expected.min(src.len())]
 }
 
 #[cfg(test)]

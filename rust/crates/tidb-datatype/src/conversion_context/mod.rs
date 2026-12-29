@@ -137,6 +137,16 @@ impl ConversionContext<'static> {
         )
     }
 
+    /// Go `types.NewContext(flags, zone, contextutil.IgnoreWarn)`.
+    #[must_use]
+    pub fn without_warnings(flags: ConversionFlags, zone: &crate::SessionTimeZone) -> Self {
+        Self::new(
+            flags,
+            ConversionLocation::from_time_zone(zone),
+            &IGNORE_CONVERSION_WARNINGS,
+        )
+    }
+
     /// Returns `DefaultStmtNoWarningContext`.
     #[must_use]
     pub fn default_statement_no_warning() -> Self {

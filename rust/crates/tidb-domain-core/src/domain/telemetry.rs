@@ -17,14 +17,13 @@
 //! `telemetry.SubWindowSize`, on one internal session.
 
 use std::sync::{Arc, Weak};
-use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 use tidb_datatype::Datum;
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 use tidb_log::{Field, Value};
 
-use super::{Domain, UsageWorkerStop};
+use super::{Domain, DomainWorker, UsageWorkerStop};
 use crate::sys_session::DomainSysSession;
 
 /// Go `ses[5]` as telemetry reads it.
@@ -35,9 +34,7 @@ struct TelemetrySession {
 
 impl TelemetrySession {
     fn with_context<T>(&self, callback: impl FnOnce(&dyn DomainSysSession) -> Result<T, String>) -> Result<T, String> {
-        self.session
-            .with_session_context(|context| callback(context).map_err(tidb_syssession::SysSessionError::new))
-            .map_err(|error| error.to_string())
+        crate::sys_session::with_context(&self.session, callback)
     }
 }
 
@@ -73,10 +70,7 @@ impl tidb_telemetry::Session for TelemetrySession {
 }
 
 /// The node's `TelemetryLoop` goroutine.
-pub(super) struct TelemetryWorker {
-    stop: Arc<UsageWorkerStop>,
-    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
-}
+pub(super) struct TelemetryWorker(#[allow(dead_code)] DomainWorker);
 
 impl TelemetryWorker {
     pub(super) fn start(factory: &Arc<Domain>) -> Option<Self> {
@@ -96,10 +90,7 @@ impl TelemetryWorker {
             session,
             catalog: Arc::clone(&factory.catalog),
         };
-        let stop = Arc::new(UsageWorkerStop {
-            stopped: Mutex::new(false),
-            wake: Condvar::new(),
-        });
+        let stop = Arc::new(UsageWorkerStop::default());
         let running = Arc::clone(&stop);
         let weak: Weak<Domain> = Arc::downgrade(factory);
         let thread = tidb_worker_stack::sql_worker_thread("telemetry-loop")
@@ -136,23 +127,7 @@ impl TelemetryWorker {
                 tidb_logutil::bg_logger().info("TelemetryReportLoop exited.", &[]);
             }))
             .expect("telemetry worker spawns");
-        Some(Self {
-            stop,
-            thread: Some(thread),
-        })
+        Some(Self(DomainWorker::new(stop, thread)))
     }
 }
 
-impl Drop for TelemetryWorker {
-    fn drop(&mut self) {
-        *self
-            .stop
-            .stopped
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        self.stop.wake.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}

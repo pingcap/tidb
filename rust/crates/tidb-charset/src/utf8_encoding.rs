@@ -187,7 +187,7 @@ fn transform_utf8(src: &[u8], op: Utf8Op, strict_mb3: bool) -> Utf8TransformResu
 }
 
 /// Mirrors `encodingUTF8.Peek` without decoding or manufacturing a `str`.
-fn utf8_peek(src: &[u8]) -> &[u8] {
+pub(crate) fn utf8_peek(src: &[u8]) -> &[u8] {
     if src.is_empty() {
         return src;
     }

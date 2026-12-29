@@ -33,10 +33,61 @@ use tidb_stats::{
     merge_topn, merge_topn_and_update_cmsketch, new_cmsketch_and_topn,
     query_top_n, query_value, sort_topn_meta,
     topn_between_count, topn_decoded_string, topn_display_string, topn_lower_bound,
-    topn_meta_compare, topn_min_count, topn_total_count, CmsSketch, CmsSketchProto,
-    CmsSketchProtoRow, CmsSketchProtoTopN, CodecError, MergeError, SharedTopNBytes, TopN,
+    topn_meta_compare, topn_min_count, topn_total_count, CmsSketch, CodecError,
+    MergeError, SharedTopNBytes, TopN,
     TopNEntry,
 };
+
+/// Native counterpart of tipb's nullable `CMSketchRow` message.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct CmsSketchProtoRow {
+    /// Nullable unpacked counter slice.
+    counters: Option<Vec<u32>>,
+}
+
+/// Native counterpart of tipb's nullable `CMSketchTopN` message.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct CmsSketchProtoTopN {
+    /// Nullable encoded-value slice.
+    data: Option<Vec<u8>>,
+    /// Estimated count for the value.
+    count: u64,
+}
+
+/// Mutable source-shaped input graph for `CMSketchAndTopNFromProto`.
+///
+/// Both repeated-message fields and their pointer elements retain Go's
+/// nil-versus-allocated representation. Counter and data byte slices do the
+/// same, including a distinct present-empty state.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct CmsSketchProto {
+    /// Nullable row-pointer slice.
+    rows: Option<Vec<Option<CmsSketchProtoRow>>>,
+    /// Nullable TopN-pointer slice.
+    top_n: Option<Vec<Option<CmsSketchProtoTopN>>>,
+    /// Sketch default value.
+    default_value: u64,
+}
+
+/// The nullable message as `cm_sketch_and_top_n_from_proto` takes it.
+fn from_proto(proto: Option<&CmsSketchProto>) -> (Option<CmsSketch>, Option<TopN>) {
+    let Some(proto) = proto else {
+        return (None, None);
+    };
+    let topn: Vec<_> = proto
+        .top_n
+        .iter()
+        .flatten()
+        .map(|entry| {
+            let entry = entry.as_ref().expect("nil CMSketchTopN message");
+            TopNEntry { encoded: entry.data.clone().unwrap_or_default(), count: entry.count }
+        })
+        .collect();
+    let rows = proto.rows.as_deref().unwrap_or_default().iter().map(|row| {
+        row.as_ref().expect("nil CMSketchRow message").counters.as_deref().unwrap_or_default()
+    });
+    cm_sketch_and_top_n_from_proto(rows, topn.into_iter(), proto.default_value).unwrap()
+}
 
 fn build_seeded_zipf_sketch(
     seed: i64,
@@ -1344,9 +1395,9 @@ fn cmsketch_wire_uses_live_shared_topn_lengths_and_preserves_empty_keys() {
 
 #[test]
 fn source_cmsketch_and_topn_from_proto_preserves_graph_and_ordering_semantics() {
-    assert_eq!(cm_sketch_and_top_n_from_proto(None), (None, None));
+    assert_eq!(from_proto(None), (None, None));
     assert_eq!(
-        cm_sketch_and_top_n_from_proto(Some(&CmsSketchProto {
+        from_proto(Some(&CmsSketchProto {
             rows: Some(Vec::new()),
             top_n: Some(Vec::new()),
             default_value: 9,
@@ -1371,7 +1422,7 @@ fn source_cmsketch_and_topn_from_proto_preserves_graph_and_ordering_semantics() 
         top_n: Some(proto_topn),
         default_value: 7,
     };
-    let (sketch, topn) = cm_sketch_and_top_n_from_proto(Some(&no_rows));
+    let (sketch, topn) = from_proto(Some(&no_rows));
     assert!(sketch.is_none());
     let topn = topn.expect("TopN is converted before the empty-row return");
     assert_eq!(
@@ -1405,7 +1456,7 @@ fn source_cmsketch_and_topn_from_proto_preserves_graph_and_ordering_semantics() 
         ]),
         default_value: 0,
     };
-    let (_, normalized) = cm_sketch_and_top_n_from_proto(Some(&nil_and_empty_data));
+    let (_, normalized) = from_proto(Some(&nil_and_empty_data));
     let normalized = normalized.expect("two TopN entries");
     assert_eq!(
         normalized
@@ -1435,7 +1486,7 @@ fn source_cmsketch_and_topn_from_proto_preserves_graph_and_ordering_semantics() 
         top_n: None,
         default_value: 9,
     };
-    let (sketch, topn) = cm_sketch_and_top_n_from_proto(Some(&rows));
+    let (sketch, topn) = from_proto(Some(&rows));
     assert!(topn.is_none());
     let sketch = sketch.expect("rows reconstruct a sketch");
     assert_eq!((sketch.depth(), sketch.width()), (2, 2));
@@ -1446,7 +1497,7 @@ fn source_cmsketch_and_topn_from_proto_preserves_graph_and_ordering_semantics() 
     assert_eq!(sketch.total_count(), 3);
     assert_eq!(sketch.default_value(), 9);
 
-    let empty_row = cm_sketch_and_top_n_from_proto(Some(&CmsSketchProto {
+    let empty_row = from_proto(Some(&CmsSketchProto {
         rows: Some(vec![Some(CmsSketchProtoRow { counters: None })]),
         top_n: None,
         default_value: 7,
@@ -1468,14 +1519,14 @@ fn source_cmsketch_and_topn_from_proto_preserves_graph_and_ordering_semantics() 
         top_n: None,
         default_value: 0,
     };
-    assert!(std::panic::catch_unwind(|| cm_sketch_and_top_n_from_proto(Some(&longer))).is_err());
+    assert!(std::panic::catch_unwind(|| from_proto(Some(&longer))).is_err());
 
     let nil_elements = CmsSketchProto {
         rows: Some(vec![None]),
         top_n: Some(vec![None]),
         default_value: 0,
     };
-    let panic = std::panic::catch_unwind(|| cm_sketch_and_top_n_from_proto(Some(&nil_elements)))
+    let panic = std::panic::catch_unwind(|| from_proto(Some(&nil_elements)))
         .expect_err("TopN nil element panics before the row nil element");
     let message = panic
         .downcast_ref::<&str>()
@@ -1492,7 +1543,7 @@ fn source_cmsketch_and_topn_from_proto_preserves_graph_and_ordering_semantics() 
         default_value: 0,
     };
     let panic =
-        std::panic::catch_unwind(|| cm_sketch_and_top_n_from_proto(Some(&nil_row_after_topn)))
+        std::panic::catch_unwind(|| from_proto(Some(&nil_row_after_topn)))
             .expect_err("row nil element panics after TopN construction");
     let message = panic
         .downcast_ref::<&str>()
@@ -1510,7 +1561,7 @@ fn source_cmsketch_and_topn_from_proto_preserves_graph_and_ordering_semantics() 
         top_n: None,
         default_value: 0,
     };
-    let panic = std::panic::catch_unwind(|| cm_sketch_and_top_n_from_proto(Some(&nil_second_row)))
+    let panic = std::panic::catch_unwind(|| from_proto(Some(&nil_second_row)))
         .expect_err("later nil row panics after allocating and filling earlier rows");
     let message = panic
         .downcast_ref::<&str>()

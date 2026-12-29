@@ -22,7 +22,7 @@
 
 use tidb_planner_core_base::PlanTree;
 use tidb_model::TableInfoHolder;
-use tidb_planner_property::ColumnSortItem;
+use tidb_planner_property::SortItem;
 
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
 use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc, ByItems};
@@ -2334,7 +2334,7 @@ fn window(descs: usize) -> LogicalWindow {
 #[test]
 fn window_pushes_down_only_partition_column_predicates() {
     let mut w = window(1);
-    w.partition_by = vec![ColumnSortItem::new(column(1), false)];
+    w.partition_by = vec![SortItem::new(column(1), false)];
     let (pushed, kept) = w.predicate_push_down(&[
         eq(col_expr(1), one()),
         eq(col_expr(2), one()),
@@ -2371,8 +2371,8 @@ fn window_pruning_strips_its_own_outputs_and_adds_what_it_reads() {
         BaseLogicalPlan::with_id(1, LogicalWindow::TYPE, 0),
         vec![window_desc(vec![col_expr(5)])],
     );
-    w.partition_by = vec![ColumnSortItem::new(column(6), false)];
-    w.order_by = vec![ColumnSortItem::new(column(7), true)];
+    w.partition_by = vec![SortItem::new(column(6), false)];
+    w.order_by = vec![SortItem::new(column(7), true)];
     let output = schema(&[1, 2, 90]);
     // The parent asks for a child column and for the window's own output.
     let used = w.prune_columns_local(&[column(1), column(90)], &output);
@@ -2418,8 +2418,8 @@ fn window_derive_stats_gives_each_result_column_the_row_count() {
 #[test]
 fn window_offers_partition_by_then_order_by() {
     let mut w = window(1);
-    w.partition_by = vec![ColumnSortItem::new(column(3), false)];
-    w.order_by = vec![ColumnSortItem::new(column(4), true)];
+    w.partition_by = vec![SortItem::new(column(3), false)];
+    w.order_by = vec![SortItem::new(column(4), true)];
     let info = w.prepare_possible_properties(Some(&PossiblePropertiesInfo {
         orders: vec![vec![column(99)]],
         has_tiflash: true,
@@ -2484,17 +2484,17 @@ fn window_extracts_correlated_cols_from_args_and_frame_calc_funcs() {
 fn window_partition_equality_ignores_order_but_order_equality_does_not() {
     let mut a = window(1);
     a.partition_by = vec![
-        ColumnSortItem::new(column(1), false),
-        ColumnSortItem::new(column(2), false),
+        SortItem::new(column(1), false),
+        SortItem::new(column(2), false),
     ];
     a.order_by = vec![
-        ColumnSortItem::new(column(3), false),
-        ColumnSortItem::new(column(4), true),
+        SortItem::new(column(3), false),
+        SortItem::new(column(4), true),
     ];
     let mut b = window(1);
     b.partition_by = vec![
-        ColumnSortItem::new(column(2), true),
-        ColumnSortItem::new(column(1), false),
+        SortItem::new(column(2), true),
+        SortItem::new(column(1), false),
     ];
     b.order_by = a.order_by.clone();
     assert!(a.equal_partition_by(&b));
@@ -2505,14 +2505,14 @@ fn window_partition_equality_ignores_order_but_order_equality_does_not() {
     assert!(!a.equal_order_by(&b));
     // A different direction breaks it too.
     b.order_by = vec![
-        ColumnSortItem::new(column(3), true),
-        ColumnSortItem::new(column(4), true),
+        SortItem::new(column(3), true),
+        SortItem::new(column(4), true),
     ];
     assert!(!a.equal_order_by(&b));
     // A different partition column set breaks partition equality.
     b.partition_by = vec![
-        ColumnSortItem::new(column(1), false),
-        ColumnSortItem::new(column(9), false),
+        SortItem::new(column(1), false),
+        SortItem::new(column(9), false),
     ];
     assert!(!a.equal_partition_by(&b));
 }
@@ -2677,13 +2677,13 @@ fn window_refuses_duration_against_datetime_on_tiflash() {
         ..FrameBound::default()
     };
     let mut w = window(1);
-    w.order_by = vec![ColumnSortItem::new(typed(FieldTypeCode::Duration), false)];
+    w.order_by = vec![SortItem::new(typed(FieldTypeCode::Duration), false)];
     assert!(!w.check_comparison_for_tiflash(&bound(FieldTypeCode::Datetime)));
     assert!(!w.check_comparison_for_tiflash(&bound(FieldTypeCode::Timestamp)));
     assert!(w.check_comparison_for_tiflash(&bound(FieldTypeCode::LongLong)));
 
     let mut w = window(1);
-    w.order_by = vec![ColumnSortItem::new(typed(FieldTypeCode::Datetime), false)];
+    w.order_by = vec![SortItem::new(typed(FieldTypeCode::Datetime), false)];
     assert!(!w.check_comparison_for_tiflash(&bound(FieldTypeCode::Duration)));
 
     // A bound with no CompareCols is not a range bound and is always fine.

@@ -379,11 +379,7 @@ fn values_equal(
     ctx: &crate::StmtContext,
 ) -> Result<bool, tidb_datatype::DatumValueError> {
     let zone = ctx.session_zone();
-    let context = tidb_datatype::ConversionContext::new(
-        tidb_exprctx::Columns::type_flags(ctx),
-        tidb_datatype::ConversionLocation::from_time_zone(&zone),
-        &tidb_context::IGNORE_CONVERSION_WARNINGS,
-    );
+    let context = tidb_datatype::ConversionContext::without_warnings(tidb_exprctx::Columns::type_flags(ctx), &zone);
     if left.len() != right.len() {
         return Ok(false);
     }

@@ -289,7 +289,7 @@ pub(crate) fn name_const(values: &[Datum], _: &dyn Columns) -> Result<Datum, Eva
 /// all 64 bits.
 pub(crate) fn bit_count(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
     match function.args[0].eval_arg(ctx, row) {
-        Ok(value) => crate::string_fn::bit_count(&[value], ctx),
+        Ok(value) => crate::string_fn::bit_count(&value),
         Err(error) if is_overflow(&error) => Ok(Datum::Int(64)),
         Err(error) => Err(error),
     }

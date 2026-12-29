@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::serde_helpers::GoJsonMerge;
 use super::*;
 
 use crate::go_any::ColumnDefaultValue;

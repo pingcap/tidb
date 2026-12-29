@@ -30,6 +30,7 @@ pub(crate) mod session_tz;
 pub(crate) mod time_diff;
 
 use self::calendar::{civil_from_days, week_core};
+use crate::arg_eval_type::eval_int;
 use crate::{Columns, Datum, EvalError};
 
 /// `TIDB_CURRENT_TSO()`: the active transaction's start timestamp, or zero
@@ -577,7 +578,7 @@ pub(crate) fn tidb_parse_tso_logical(vals: &[Datum]) -> Result<Datum, EvalError>
     if vals.len() != 1 {
         return Err(EvalError::Unsupported("bad function arity"));
     }
-    let Some(tso) = int_arg(&vals[0])? else {
+    let Some(tso) = eval_int(&vals[0])? else {
         return Ok(Datum::Null);
     };
     if tso <= 0 {
@@ -656,7 +657,7 @@ pub(crate) fn week(
         return Ok(Datum::Null);
     };
     let mode = if vals.len() == 2 {
-        int_arg(&vals[1])?.unwrap_or(0)
+        eval_int(&vals[1])?.unwrap_or(0)
     } else {
         default_week_format
     };
@@ -680,7 +681,7 @@ pub(crate) fn yearweek(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, Eval
         return Ok(Datum::Null);
     };
     let mode = if vals.len() == 2 {
-        int_arg(&vals[1])?.unwrap_or(0)
+        eval_int(&vals[1])?.unwrap_or(0)
     } else {
         0
     };
@@ -766,11 +767,6 @@ pub(crate) fn last_day(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, Eval
     }))
 }
 
-/// An argument Go casts to ETInt (`WrapWithCastAsInt`).
-fn int_arg(value: &Datum) -> Result<Option<i64>, EvalError> {
-    Ok(crate::string_fn::radix_integer_bits(value)?.map(u64::cast_signed))
-}
-
 /// `builtinTimeToSecSig` in `pkg/expression/builtin_time.go`.
 pub(crate) fn time_to_sec(vals: &[Datum]) -> Result<Datum, EvalError> {
     let duration = crate::arg_eval_type::eval_duration(&vals[0])?;
@@ -794,7 +790,7 @@ pub(crate) fn makedate(vals: &[Datum]) -> Result<Datum, EvalError> {
     if vals.len() != 2 {
         return Err(EvalError::Unsupported("bad function arity"));
     }
-    let (Some(year), Some(day)) = (int_arg(&vals[0])?, int_arg(&vals[1])?) else {
+    let (Some(year), Some(day)) = (eval_int(&vals[0])?, eval_int(&vals[1])?) else {
         return Ok(Datum::Null);
     };
     Ok(makedate_int(year, day).map_or(Datum::Null, Datum::new_time))
@@ -832,7 +828,7 @@ pub(crate) fn period_add(vals: &[Datum]) -> Result<Datum, EvalError> {
     if vals.len() != 2 {
         return Err(EvalError::Unsupported("bad function arity"));
     }
-    let (Some(period), Some(months)) = (int_arg(&vals[0])?, int_arg(&vals[1])?) else {
+    let (Some(period), Some(months)) = (eval_int(&vals[0])?, eval_int(&vals[1])?) else {
         return Ok(Datum::Null);
     };
     period_add_int(period, months).map(Datum::Int)
@@ -852,7 +848,7 @@ pub(crate) fn period_diff(vals: &[Datum]) -> Result<Datum, EvalError> {
     if vals.len() != 2 {
         return Err(EvalError::Unsupported("bad function arity"));
     }
-    let (Some(period1), Some(period2)) = (int_arg(&vals[0])?, int_arg(&vals[1])?) else {
+    let (Some(period1), Some(period2)) = (eval_int(&vals[0])?, eval_int(&vals[1])?) else {
         return Ok(Datum::Null);
     };
     period_diff_int(period1, period2).map(Datum::Int)

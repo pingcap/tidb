@@ -551,14 +551,6 @@ impl PlannerSchemaView {
         if let Some(lazy) = &self.lazy { lazy.get(key).map_err(|e| e.to_mysql_error())?; }
         Ok(())
     }
-    fn lower_cow(s: &str) -> std::borrow::Cow<'_, str> {
-        if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
-            std::borrow::Cow::Borrowed(s)
-        } else {
-            std::borrow::Cow::Owned(s.go_to_lower())
-        }
-    }
-
     /// The object `db`.`table` names when it is of one kind: `held` reads
     /// that kind off the image and `loaded` off an object loaded on demand.
     fn try_find_in<'a, T>(
@@ -569,8 +561,8 @@ impl PlannerSchemaView {
         held: impl FnOnce(&'a PlannerSchemaImage, &str, &str) -> Option<&'a T>,
         loaded: impl FnOnce(&'a LazySource) -> Option<&'a T>,
     ) -> Result<Option<&'a T>, tidb_terror::MysqlError> {
-        let db_l = Self::lower_cow(db);
-        let tbl_l = Self::lower_cow(table);
+        let db_l = tidb_hack::go_to_lower_cow(db);
+        let tbl_l = tidb_hack::go_to_lower_cow(table);
         if !image.is_empty() {
             if let Some(object) = held(image, &db_l, &tbl_l) {
                 return Ok(Some(object));

@@ -408,11 +408,7 @@ fn partition_column_tuple<S: crate::generated_column::GeneratedColumnSlot>(
             .unwrap_or(&Datum::Null)
             .convert_to_in_context(
                 field_type,
-                &tidb_datatype::ConversionContext::new(
-                    tidb_datatype::ConversionFlags::default(),
-                    tidb_datatype::ConversionLocation::from_time_zone(&zone),
-                    &tidb_context::IGNORE_CONVERSION_WARNINGS,
-                ),
+                &tidb_datatype::ConversionContext::without_warnings(tidb_datatype::ConversionFlags::default(), &zone),
                 &zone,
             )
             .map_err(|error| RoutingError::Conversion(error.to_string()))?;

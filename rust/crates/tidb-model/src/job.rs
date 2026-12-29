@@ -34,7 +34,6 @@ pub use crate::history::HistoryInfo;
 use crate::job_enums::{JobState, JobVersion};
 use crate::reorg::{DDLReorgMeta, ReorgStage, ReorgType};
 use crate::schema_state::SchemaState;
-use crate::serde_helpers::GoJsonMerge;
 use crate::table_info::TableInfo;
 
 /// Go `AdminCommandOperator` (an `int`): who issued an admin DDL command.
@@ -1007,14 +1006,7 @@ impl Job {
         // fields. The raw-member pass is still required: a Value would discard
         // duplicate keys, reject >u64 before field dispatch, and make member
         // errors transactional instead of allowing later fields to mutate.
-        let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
-        if raw.get() == "null" {
-            return Ok(());
-        }
-        let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-        self.go_json_merge(&mut deserializer)
-            .map_err(crate::serde_helpers::normalize_fatal_json_error)?;
-        deserializer.end()
+        crate::serde_helpers::go_json_unmarshal(self, bytes)
     }
 
     /// Explicit nullable receiver boundary for Go `(*Job).Decode`.

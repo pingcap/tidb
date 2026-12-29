@@ -1359,6 +1359,19 @@ impl crate::binding_arm::GlobalBindingWriter for InternalBindingWriter {
 /// Go `createSessionFunc`'s session as the domain's workers use it.
 /// Go `pkg/ddl/session`'s `sessionctx.Context`: the node's pooled system
 /// session as the DDL packages' sessions see it.
+impl ClusterStatsSessionContext {
+    /// Go `sessiontxn.NewTxn` in `mode`, with the statement's source type.
+    fn new_txn_in_mode(
+        &self,
+        context: &dyn tidb_sqlexec::ExecutionContext,
+        mode: tidb_ast::TransactionMode,
+    ) -> tidb_ddl_session::Result<()> {
+        self.state.adopt_request_source(context);
+        self.with_session(|session| session.new_txn(mode).map_err(tidb_sqlexec::SqlExecError::from))
+            .map_err(tidb_ddl_session::Error::from_source)
+    }
+}
+
 impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
     fn get_sql_executor(&self) -> &dyn tidb_sqlexec::SqlExecutor {
         &self.executor
@@ -1371,26 +1384,14 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
     fn new_txn(&self, context: &dyn tidb_sqlexec::ExecutionContext) -> tidb_ddl_session::Result<()> {
         // Go activates the transaction on the first statement, after its
         // context's source type reached the session.
-        self.state.adopt_request_source(context);
-        self.with_session(|session| {
-            session
-                .new_txn(tidb_ast::TransactionMode::Optimistic)
-                .map_err(tidb_sqlexec::SqlExecError::from)
-        })
-        .map_err(tidb_ddl_session::Error::from_source)
+        self.new_txn_in_mode(context, tidb_ast::TransactionMode::Optimistic)
     }
 
     fn enter_new_pessimistic_txn(
         &self,
         context: &dyn tidb_sqlexec::ExecutionContext,
     ) -> tidb_ddl_session::Result<()> {
-        self.state.adopt_request_source(context);
-        self.with_session(|session| {
-            session
-                .new_txn(tidb_ast::TransactionMode::Pessimistic)
-                .map_err(tidb_sqlexec::SqlExecError::from)
-        })
-        .map_err(tidb_ddl_session::Error::from_source)
+        self.new_txn_in_mode(context, tidb_ast::TransactionMode::Pessimistic)
     }
 
     /// Go `SessionVars.SetInTxn`: this session's `InTxn` is its open

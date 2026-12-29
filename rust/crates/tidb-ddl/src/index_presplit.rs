@@ -416,11 +416,7 @@ fn convert_to(
 ) -> Result<Datum, DdlPlanError> {
     let zone = tidb_exprctx::Columns::time_zone(ctx);
     // Go's static warning handler, which nothing reads.
-    let context = tidb_datatype::ConversionContext::new(
-        tidb_exprctx::Columns::type_flags(ctx),
-        tidb_datatype::ConversionLocation::from_time_zone(&zone),
-        &tidb_context::IGNORE_CONVERSION_WARNINGS,
-    );
+    let context = tidb_datatype::ConversionContext::without_warnings(tidb_exprctx::Columns::type_flags(ctx), &zone);
     tidb_util_regionsplit::convert_value_to_column_type(&value, col, &context, &zone)
         .map_err(DdlPlanError::from_mysql_error)
 }

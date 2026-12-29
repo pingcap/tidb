@@ -681,8 +681,8 @@ pub struct ConcurrentSqlNode<F: QuerySessionFactory> {
     auto_id: Option<Arc<tidb_autoid_service::Service>>,
     /// Go `Server` as a session manager, for the standby controller.
     session_manager: Option<Arc<dyn tidb_sessmgr::processinfo::SessionManager>>,
-    _server_memory_limit: Option<ServerMemoryLimitRunner>,
-    _memory_usage_alarm: Option<MemoryUsageAlarmRunner>,
+    _server_memory_limit: Option<HandleRunner>,
+    _memory_usage_alarm: Option<HandleRunner>,
 }
 
 /// Go `go dom.ExpensiveQueryHandle().SetSessionManager(svr).Run()`: the
@@ -695,13 +695,16 @@ pub(crate) fn run_expensive_query_handle(
     tidb_goruntime::go::spawn(move || handle.run());
 }
 
-struct ServerMemoryLimitRunner {
+/// One of the server's background handles: told to exit and joined when
+/// dropped.
+struct HandleRunner {
     exit: mpsc::Sender<()>,
     thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
-impl ServerMemoryLimitRunner {
-    fn start(manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>) -> Self {
+impl HandleRunner {
+    /// Go `servermemorylimit.Handle`'s.
+    fn start_server_memory_limit(manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>) -> Self {
         let (exit, receiver) = mpsc::unbounded();
         let mut handle = tidb_servermemorylimit::new_server_memory_limit_handle(receiver);
         handle.set_session_manager(manager);
@@ -713,7 +716,7 @@ impl ServerMemoryLimitRunner {
     }
 }
 
-impl Drop for ServerMemoryLimitRunner {
+impl Drop for HandleRunner {
     fn drop(&mut self) {
         let _ = self.exit.send(());
         if let Some(thread) = self.thread.take() {
@@ -722,13 +725,9 @@ impl Drop for ServerMemoryLimitRunner {
     }
 }
 
-struct MemoryUsageAlarmRunner {
-    exit: tidb_goruntime::chan::Sender<()>,
-    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
-}
-
-impl MemoryUsageAlarmRunner {
-    fn start(manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>) -> Self {
+impl HandleRunner {
+    /// Go `memoryusagealarm.Handle`'s.
+    fn start_memory_usage_alarm(manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>) -> Self {
         let (exit, receiver) = tidb_goruntime::chan::unbounded();
         let handle = tidb_memoryusagealarm::Handle::new(
             receiver,
@@ -739,15 +738,6 @@ impl MemoryUsageAlarmRunner {
         Self {
             exit,
             thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for MemoryUsageAlarmRunner {
-    fn drop(&mut self) {
-        let _ = self.exit.send(());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
         }
     }
 }
@@ -800,12 +790,12 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         let session_manager = factory.session_manager();
         let server_memory_limit = session_manager
             .as_ref()
-            .map(|manager| ServerMemoryLimitRunner::start(Arc::clone(manager)));
+            .map(|manager| HandleRunner::start_server_memory_limit(Arc::clone(manager)));
         if let (Some(handle), Some(manager)) = (factory.expensive_query_handle(), &session_manager) {
             run_expensive_query_handle(handle, Arc::clone(manager));
         }
         let standby_session_manager = session_manager.clone();
-        let memory_usage_alarm = session_manager.map(MemoryUsageAlarmRunner::start);
+        let memory_usage_alarm = session_manager.map(HandleRunner::start_memory_usage_alarm);
         let shutdown = ShutdownHandle::default();
         let tracker = Arc::new(ConnectionTracker::with_config(
             &config.global_config,

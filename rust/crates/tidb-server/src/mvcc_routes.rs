@@ -273,11 +273,7 @@ fn form_value2_datum_row(
     // HTTP request is not a database session, set timezone to UTC directly
     // here (Go `stmtctx.NewStmtCtxWithTimeZone(time.UTC)`).
     let utc = tidb_datatype::SessionTimeZone::utc();
-    let context = tidb_datatype::ConversionContext::new(
-        tidb_datatype::STRICT_FLAGS,
-        tidb_datatype::ConversionLocation::from_time_zone(&utc),
-        &tidb_context::IGNORE_CONVERSION_WARNINGS,
-    );
+    let context = tidb_datatype::ConversionContext::without_warnings(tidb_datatype::STRICT_FLAGS, &utc);
     let mut data = Vec::with_capacity(idx_cols.len());
     for col in idx_cols {
         let col = col.read();

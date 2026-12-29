@@ -265,6 +265,13 @@ pub(super) fn cop_backed_stack_with_config(
     )
     .expect("node config");
     f(&mut config);
+    // The statistics refresh looks back five leases for tables saved out of
+    // the order of their versions (`GetNextCheckVersionWithOffset`): with a
+    // zero lease its tick during an ANALYZE of partitions loses those saved
+    // after it with an older version. Such tests refresh when they ask to.
+    let _no_tick = (config.stats_lease == tidb_domain_core::node_config::StatsLease::Zero).then(|| {
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/domain/skipPeriodicStatsRefresh", "return(true)")
+    });
     let users = Arc::new(
         ConfiguredUserStore::parse(&format!("root\t%\tmysql_native_password\t{ABC_HASH}\n"))
             .expect("configured user store"),

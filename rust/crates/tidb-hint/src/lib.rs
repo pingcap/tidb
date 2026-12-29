@@ -28,7 +28,7 @@ mod statement;
 pub use plan::{
     contain_different_join_types, join_hint_flags,
     collect_unmatched_hint_warnings, extract_unmatched_tables, parse_plan_hints,
-    remove_duplicated_hints, restore_index_hint, restore_2_join_hint, restore_2_storage_hint,
+    remove_duplicated_hints, restore_2_index_hint, restore_2_join_hint, restore_2_storage_hint,
     HintedIndex, IndexHintType, HintedTable, IndexJoinHints, PlanHints, HINT_FLAG_NO_DECORRELATE,
     HINT_FLAG_SEMI_JOIN_REWRITE, PREFER_HASH_AGG, PREFER_MPP_1_PHASE_AGG, PREFER_MPP_2_PHASE_AGG,
     PREFER_STREAM_AGG,
@@ -36,7 +36,7 @@ pub use plan::{
 pub use processor::{
     bind_hint, check_binding_from_history_complete, check_insert_stmt_hint_duplicated, collect_hint, contain_table_hint, contain_table_hint_in_stmt_node,
     extract_table_hints_from_stmt_node, node_type_4_stmt, parse_hints_set,
-    restore_index_hint as restore_ast_index_hint, restore_optimizer_hints,
+    restore_index_hint, restore_optimizer_hints,
     restore_table_optimizer_hint, stmt_node_table_hints, HintsSet,
 };
 pub use query_block::{

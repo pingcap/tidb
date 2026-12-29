@@ -38,7 +38,7 @@ use tidb_size::{
 
 use super::part_info::part_info_memory_usage;
 use super::{BasePhysicalPlan, PhysicalPlan, PhysicalTableScan};
-use tidb_planner_property::{ColumnSortItem, MppPartitionColumn, PhysicalProperty};
+use tidb_planner_property::{SortItem, MppPartitionColumn, PhysicalProperty};
 
 /// Go `emptyPhysicalTableScanSize`.
 pub const GO_EMPTY_PHYSICAL_TABLE_SCAN_SIZE: i64 = 712;
@@ -75,7 +75,7 @@ fn columns_memory_usage(columns: &[Column]) -> i64 {
 }
 
 /// Go `property.SortItem.MemoryUsage`.
-fn sort_items_memory_usage(items: &[ColumnSortItem]) -> i64 {
+fn sort_items_memory_usage(items: &[SortItem]) -> i64 {
     items
         .iter()
         .map(|item| SIZE_OF_BOOL + item.col.memory_usage())
