@@ -1306,7 +1306,6 @@ impl Session {
         sql: &str,
         privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
     ) -> Result<StmtOutput, DriverError> {
-        let parameters = execution.parameters();
         let output = execution
             .with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, digest, preprocessed, .. }| {
                 self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
@@ -1318,35 +1317,15 @@ impl Session {
                 }
                 self.append_planning_warnings(execution.take_planning_warnings());
                 self.hints_from_cached_plan = execution.cache_hit();
-                let staged = self.stage_cached_dml_preprocess(preprocessed, statement, &parameters);
-                // Without SEM the funnel's steps before its walk change
-                // nothing, so it compiles the staged statement itself rather
-                // than a copy it would replace.
-                let mut kept = None;
-                let compiled = match staged {
-                    Some((walked, scan, bound)) if !tidb_sem_v2::is_enabled() => {
-                        self.statement_handles.staged_preprocess = Some(crate::StagedPreprocess::Walked(scan));
-                        kept = bound;
-                        walked
-                    }
-                    Some((walked, scan, bound)) => {
-                        kept = bound;
-                        self.statement_handles.staged_preprocess = Some(crate::StagedPreprocess::Replace(walked, scan));
-                        statement.clone()
-                    }
-                    None => statement.clone(),
-                };
+                self.statement_handles.staged_preprocess = self.cached_dml_preprocess(preprocessed, statement);
                 let output = self.execute_parsed_statement(
                     sql,
-                    compiled,
+                    statement.clone(),
                     Some(privilege_requests),
                     BroughtPlan::Dml(physical),
                 );
                 // Staged for this execution only, taken or not.
                 self.statement_handles.staged_preprocess = None;
-                if let Some((entry, tree)) = kept {
-                    entry.put_back(tree);
-                }
                 output
             })
             .ok_or_else(|| {
@@ -1360,63 +1339,35 @@ impl Session {
 
     /// Go preprocesses a prepared statement once (at PREPARE, and again
     /// only after a schema change, `planCachePreprocess`), not at every
-    /// EXECUTE. A cached DML plan keeps its statement as the preprocessor
-    /// walked it, with what the walk returned, and stages a copy bound to
-    /// this execution's parameters for the compile funnel instead of walking
-    /// it again. The kept walk is reused only under the variable table and
+    /// EXECUTE. The walk only reads a write, so its cached plan keeps what
+    /// the walk returned, for the compile funnel to take instead of walking
+    /// the statement again. It is reused only under the variable table and
     /// current database it was made under; a walk that warned is not kept.
-    fn stage_cached_dml_preprocess(
+    /// `None` when the walk fails: the funnel walks again and reports it.
+    fn cached_dml_preprocess(
         &mut self,
         slot: &tidb_planner_core_operator_physicalop::ExecMemo,
         statement: &Stmt,
-        parameters: &[tidb_datatype::Datum],
-    ) -> Option<(Stmt, tidb_planner::preprocess::PreprocessorReturn, Option<KeptDmlTree>)> {
+    ) -> Option<tidb_planner::preprocess::PreprocessorReturn> {
         let generation = self.vars.generation();
-        if let Some(kept) = slot.get::<CachedDmlPreprocess>() {
-            if kept.generation == generation && kept.current_db == self.vars.current_db {
-                let (tree, params) = kept.tree();
-                if params.bind(parameters).is_ok() {
-                    let scan = tidb_planner::preprocess::PreprocessorReturn {
-                        table_names: tidb_planner::preprocess::TableNames::Shared(std::sync::Arc::clone(&kept.table_names)),
-                        has_as_of: kept.has_as_of,
-                        ignore_calc_found_rows: kept.ignore_calc_found_rows,
-                        for_share_lock_enabled_by_noop: kept.for_share_lock_enabled_by_noop,
-                        ..Default::default()
-                    };
-                    return Some((tree.clone(), scan, Some((kept, (tree, params)))));
-                }
-                return None;
-            }
+        let kept = slot.read(|kept: &CachedDmlPreprocess| {
+            (kept.generation == generation && kept.current_db == self.vars.current_db).then(|| kept.result())
+        });
+        if let Some(Some(kept)) = kept {
+            return Some(kept);
         }
-        // The funnel's own steps before its walk, so the kept statement is
-        // the one it would have walked.
-        let mut walked = statement.clone();
-        let _ = tidb_planner::optimize::filter_sem_restricted_hints(&mut walked);
-        let Ok(mut scan) = tidb_planner::preprocess::preprocess(&mut walked, &*self) else {
-            // The funnel walks it again and reports the error.
-            return None;
-        };
-        let mut kept = None;
+        let mut scan = tidb_planner::preprocess::preprocess(&mut statement.clone(), &*self).ok()?;
         if scan.noop_warnings.is_empty() && scan.readonly_user_vars.is_empty() {
-            let mut rebound = walked.clone();
-            if tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut rebound, parameters).is_ok() {
-                let entry = std::sync::Arc::new(CachedDmlPreprocess {
-                    generation,
-                    current_db: self.vars.current_db.clone(),
-                    walked: walked.clone(),
-                    table_names: scan.table_names.share(),
-                    has_as_of: scan.has_as_of,
-                    ignore_calc_found_rows: scan.ignore_calc_found_rows,
-                    for_share_lock_enabled_by_noop: scan.for_share_lock_enabled_by_noop,
-                    spare: std::sync::Mutex::new(None),
-                });
-                slot.set(std::sync::Arc::clone(&entry));
-                let tree = entry.tree();
-                walked = tree.0.clone();
-                kept = Some((entry, tree));
-            }
+            slot.set(std::sync::Arc::new(CachedDmlPreprocess {
+                generation,
+                current_db: self.vars.current_db.clone(),
+                table_names: scan.table_names.share(),
+                has_as_of: scan.has_as_of,
+                ignore_calc_found_rows: scan.ignore_calc_found_rows,
+                for_share_lock_enabled_by_noop: scan.for_share_lock_enabled_by_noop,
+            }));
         }
-        Some((walked, scan, kept))
+        Some(scan)
     }
 
     /// Go `preprocess.go:2243-2270`: as a statement's tables are bound, each
@@ -1951,18 +1902,14 @@ impl Session {
         // A statement the node compiled ([`Self::compile_statement`]) was
         // walked there.
         let staged = match &mut plan {
-            BroughtPlan::Statement(compiled) => {
-                compiled.preprocessed.take().map(|(walked, scan)| crate::StagedPreprocess::Replace(walked, scan))
-            }
+            BroughtPlan::Statement(compiled) => compiled.preprocessed.take().map(|(walked, scan)| {
+                stmt = walked;
+                scan
+            }),
             _ => self.statement_handles.staged_preprocess.take(),
         };
         let mut scan = match staged {
-            // The statement handed in is already the walked one.
-            Some(crate::StagedPreprocess::Walked(scan)) => scan,
-            Some(crate::StagedPreprocess::Replace(walked, scan)) => {
-                stmt = walked;
-                scan
-            }
+            Some(scan) => scan,
             None => tidb_planner::preprocess::preprocess(&mut stmt, &*self)
                 .map_err(tidb_executor::driver::planner_error_to_driver)?,
         };
@@ -3689,58 +3636,27 @@ fn preserve_found_rows(stmt: &Stmt) -> bool {
 }
 
 
-/// A cached DML plan's statement as the preprocessor walked it, and what the
-/// walk returned ([`Session::stage_cached_dml_preprocess`]).
+/// What the preprocessor's walk of a cached DML plan's statement returned
+/// ([`Session::cached_dml_preprocess`]).
 struct CachedDmlPreprocess {
     /// The variable table and current database the walk ran under.
     generation: u64,
     current_db: String,
-    walked: Stmt,
     table_names: std::sync::Arc<[(tidb_ast::Name, tidb_ast::Name)]>,
     has_as_of: bool,
     ignore_calc_found_rows: bool,
     for_share_lock_enabled_by_noop: bool,
-    /// The bound tree of the last execution, which the next one binds again
-    /// (Go `PlanCacheStmt.PreparedAst` and its `Params`). An execution keeps
-    /// it out of here while it runs, so no other execution binds it then.
-    spare: std::sync::Mutex<Option<BoundDmlTree>>,
-}
-
-/// A cached DML plan's statement with its markers.
-type BoundDmlTree = (Stmt, tidb_planner::plan_cache::PlanCacheParams);
-
-/// The tree an execution bound, for [`CachedDmlPreprocess::put_back`].
-type KeptDmlTree = (std::sync::Arc<CachedDmlPreprocess>, BoundDmlTree);
-
-#[cfg(test)]
-thread_local! {
-    /// The cached DML executions on this thread that rebound the previous
-    /// execution's tree ([`CachedDmlPreprocess::tree`]).
-    pub(crate) static REBOUND_DML_TREES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// Off: every execution copies the kept tree, as before recycling.
-    pub(crate) static REBIND_DML_TREES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 impl CachedDmlPreprocess {
-    /// The tree an execution binds: the spare one, or a copy of the walked
-    /// one.
-    fn tree(&self) -> BoundDmlTree {
-        let spare = self.spare.try_lock().ok().and_then(|mut spare| spare.take());
-        #[cfg(test)]
-        let spare = spare.filter(|_| REBIND_DML_TREES.with(std::cell::Cell::get));
-        #[cfg(test)]
-        REBOUND_DML_TREES.with(|count| count.set(count.get() + u64::from(spare.is_some())));
-        spare.unwrap_or_else(|| {
-            let mut tree = self.walked.clone();
-            let params = tidb_planner::plan_cache::PlanCacheParams::collect(&mut tree);
-            (tree, params)
-        })
-    }
-
-    /// Keeps an execution's tree for the next one.
-    fn put_back(&self, tree: BoundDmlTree) {
-        if let Ok(mut spare) = self.spare.try_lock() {
-            *spare = Some(tree);
+    /// The walk's result for another execution.
+    fn result(&self) -> tidb_planner::preprocess::PreprocessorReturn {
+        tidb_planner::preprocess::PreprocessorReturn {
+            table_names: tidb_planner::preprocess::TableNames::Shared(std::sync::Arc::clone(&self.table_names)),
+            has_as_of: self.has_as_of,
+            ignore_calc_found_rows: self.ignore_calc_found_rows,
+            for_share_lock_enabled_by_noop: self.for_share_lock_enabled_by_noop,
+            ..Default::default()
         }
     }
 }

@@ -3224,13 +3224,13 @@ fn a_multi_table_update_is_cached_and_rebinds_its_parameters() {
 }
 
 /// Go rebinds a cached DML statement's one `PreparedAst` for every
-/// execution: an execution rebinds the tree the previous one ran, through a
-/// failed execution and a schema change, with the same results as a fresh
-/// copy and fewer allocations.
+/// execution: an execution binds the tree the previous one ran, through a
+/// failed execution and a schema change, and walks it neither for its
+/// markers nor to preprocess it.
 #[test]
-fn cached_prepared_dml_rebinds_the_previous_execution_tree() {
+fn cached_prepared_dml_binds_one_tree_without_walking_it() {
     use tidb_param::PreparedValue::SignedLongLong as Int;
-    let rebound = || crate::dispatch::REBOUND_DML_TREES.with(std::cell::Cell::get);
+    let walks = || (tidb_planner::plan_cache::marker_walks(), tidb_planner::preprocess::preprocess_walks());
     let mut session = Session::new();
     session
         .run("create table recycle (id int primary key, v int, u int, unique key uk (u))")
@@ -3242,19 +3242,18 @@ fn cached_prepared_dml_rebinds_the_previous_execution_tree() {
         crate::tests_support::row_text(session.run("select id, v, u from recycle order by id"))
     };
     let update = session.prepare_stmt("update recycle set v = ?, u = ? where id = ?").unwrap();
-    // The first execution plans and keeps its walked tree; the second runs
-    // the kept plan and hands its tree back.
+    // The first execution plans; the second runs the kept plan.
     for round in 0..2 {
         session.execute_prepared_stmt(&update, &[Int(round), Int(10), Int(1)]).unwrap();
     }
-    let before = rebound();
+    let before = walks();
     for round in 0..8 {
         let id = round % 3 + 1;
         session
             .execute_prepared_stmt(&update, &[Int(100 + round), Int(id * 10), Int(id)])
             .unwrap();
     }
-    assert_eq!(rebound() - before, 8, "every steady execution rebinds the previous tree");
+    assert_eq!(walks(), before, "a steady execution walked its statement");
     assert_eq!(
         rows(&mut session),
         [["1", "106", "10"], ["2", "107", "20"], ["3", "105", "30"]].map(|row| row.map(str::to_owned).to_vec())
@@ -3266,12 +3265,12 @@ fn cached_prepared_dml_rebinds_the_previous_execution_tree() {
         .execute_prepared_stmt(&update, &[Int(1), Int(20), Int(1)])
         .unwrap_err();
     assert!(error.to_string().contains("Duplicate entry '20'"), "{error}");
-    let before = rebound();
+    let before = walks();
     session.execute_prepared_stmt(&update, &[Int(7), Int(11), Int(1)]).unwrap();
-    assert_eq!(rebound() - before, 1, "the failed execution handed its tree back");
+    assert_eq!(walks(), before, "the execution after a failed one walked its statement");
     assert_eq!(rows(&mut session)[0], ["1", "7", "11"]);
 
-    // A schema change replans; the new plan's executions rebind again.
+    // A schema change replans; the new plan's executions bind its tree again.
     session.run("alter table recycle add column z int default 5").unwrap();
     for round in 0..3 {
         session.execute_prepared_stmt(&update, &[Int(200 + round), Int(12), Int(1)]).unwrap();
@@ -3280,29 +3279,10 @@ fn cached_prepared_dml_rebinds_the_previous_execution_tree() {
         crate::tests_support::row_text(session.run("select v, u, z from recycle where id = 1")),
         [["202", "12", "5"]].map(|row| row.map(str::to_owned).to_vec())
     );
-    let before = rebound();
+    let before = walks();
     session.execute_prepared_stmt(&update, &[Int(9), Int(13), Int(1)]).unwrap();
-    assert_eq!(rebound() - before, 1, "the replanned statement rebinds its tree");
+    assert_eq!(walks(), before, "an execution of the new plan walked its statement");
 
-    // The steady state allocates less than executions that copy the kept
-    // tree, with the same result.
-    let measure = |session: &mut Session| {
-        for _ in 0..3 {
-            session.execute_prepared_stmt(&update, &[Int(1), Int(30), Int(3)]).unwrap();
-        }
-        let start = tidb_jemalloc::thread_allocations();
-        for _ in 0..20 {
-            session.execute_prepared_stmt(&update, &[Int(1), Int(30), Int(3)]).unwrap();
-        }
-        (tidb_jemalloc::thread_allocations() - start) / 20
-    };
-    let recycled = measure(&mut session);
-    crate::dispatch::REBIND_DML_TREES.with(|rebind| rebind.set(false));
-    let copied = measure(&mut session);
-    crate::dispatch::REBIND_DML_TREES.with(|rebind| rebind.set(true));
-    assert!(recycled < copied, "recycled {recycled} allocations, copied {copied}");
-    eprintln!("allocations per execution: recycled {recycled}, copied {copied}");
-    assert_eq!(rows(&mut session)[2], ["3", "1", "30"]);
 }
 
 /// Go evaluates `PhysPlanPartInfo.PruningConds` against the current execute's

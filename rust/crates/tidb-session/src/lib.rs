@@ -4493,9 +4493,9 @@ pub(crate) struct StatementHandles {
     /// issuer last copied ([`Session::restricted_sql_issuer`]).
     pub(crate) restricted_sql_issuer_refreshed: std::cell::Cell<Option<(u64, usize)>>,
     /// A cached DML plan's preprocessing, staged for the execution about to
-    /// enter the compile funnel ([`Session::stage_cached_dml_preprocess`]);
+    /// enter the compile funnel ([`Session::cached_dml_preprocess`]);
     /// taken there or cleared.
-    pub(crate) staged_preprocess: Option<StagedPreprocess>,
+    pub(crate) staged_preprocess: Option<tidb_planner::preprocess::PreprocessorReturn>,
     /// The binding whose hints the EXECUTE about to enter the compile funnel
     /// carries, and the statement with its own
     /// ([`Session::hand_over_prepared_binding`]); taken there.
@@ -4747,12 +4747,3 @@ pub(crate) struct SpentObservation {
     pub(crate) ctx: crate::user_table::StatementCtxDetails,
 }
 
-/// A statement's preprocessing done before the compile funnel, which takes
-/// it instead of walking the statement.
-pub(crate) enum StagedPreprocess {
-    /// The funnel replaces the statement it is handed with this walked one.
-    Replace(tidb_ast::Stmt, tidb_planner::preprocess::PreprocessorReturn),
-    /// The funnel is handed the walked statement itself: only the walk's
-    /// results.
-    Walked(tidb_planner::preprocess::PreprocessorReturn),
-}

@@ -533,10 +533,10 @@ pub struct CachedPlan {
     /// execution and reused by every later one of this entry. A new plan
     /// (Go clears it on a schema change) starts empty.
     column_infos: std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>,
-    /// The statement as the preprocessor walked it, with what the walk
-    /// returned, for an execution to reuse instead of walking it again (Go
-    /// preprocesses a prepared statement once, and again only when the
-    /// schema changed). A new plan starts empty.
+    /// What the preprocessor's walk of the statement returned, for an
+    /// execution to reuse instead of walking it again (Go preprocesses a
+    /// prepared statement once, and again only when the schema changed). A
+    /// new plan starts empty.
     preprocessed: std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>,
     /// Go `PlanCacheValue.maskingPolicyChecks`: the planning statement's
     /// `StmtCtx.MaskingPolicyChecks`, checked again by each reuse.
@@ -650,7 +650,7 @@ pub struct CachedPlanParts<'a> {
     pub physical: &'a mut std::sync::Arc<PhysicalPlan>,
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, once computed.
     pub digest: &'a std::sync::Arc<std::sync::OnceLock<std::sync::Arc<tidb_stmtctx::process_plan::CachedPlanFacts>>>,
-    /// The preprocessed statement's slot.
+    /// The slot of the statement's preprocessor result.
     pub preprocessed: &'a tidb_planner_core_operator_physicalop::ExecMemo,
     /// Go `PlanCacheStmt.PointGet.ColumnInfos`' slot.
     pub column_infos: &'a std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>,
