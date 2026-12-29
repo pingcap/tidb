@@ -33,6 +33,28 @@ pub(crate) fn eval_subquery_first_row(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<(Vec<tidb_datatype::Datum>, bool), DriverError> {
+    if ctx.optimizer_fix_control().get_bool_with_default(tidb_fixcontrol::FIX_43817, false) {
+        return Err(DriverError::Mysql(crate::MysqlError::unknown(
+            "evaluate non-correlated sub-queries during optimization phase is not allowed by fix-control 43817",
+        )));
+    }
+    let begin = tidb_goruntime::time::Instant::now();
+    let region = tidb_tracing::start_thread_region_ex("executor.EvalSubQuery");
+    let evaluated = eval_first_row(physical, catalog, ctx);
+    region.end();
+    // Go's deferred function, error or not: the row is a constant no later
+    // EXECUTE may reuse.
+    tidb_exprctx::Columns::set_skip_plan_cache(ctx, "query has uncorrelated sub-queries is un-cacheable");
+    ctx.phase_durations().add_preprocess_sub_query(begin.elapsed());
+    evaluated
+}
+
+/// Go `EvalSubqueryFirstRow` under its deferred accounting.
+fn eval_first_row(
+    physical: &mut PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<(Vec<tidb_datatype::Datum>, bool), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
     ctx.count_subquery_keys(|| std::sync::Arc::new(crate::adapter::SubqueryKeyCounter::default()));
     let mut root = build(physical, catalog, ctx)?;

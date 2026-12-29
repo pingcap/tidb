@@ -689,21 +689,7 @@ fn evaluate_subquery(
             eval_ctx: register(physical),
         });
     }
-    let begin_evaluation = tidb_goruntime::time::Instant::now();
-    // Go `EvalSubqueryFirstRow`'s region: the subquery's executors run
-    // under it.
-    let region = tidb_tracing::start_thread_region_ex("executor.EvalSubQuery");
-    let evaluated = run(&mut physical, catalog, ctx);
-    region.end();
-    // Go `EvalSubqueryFirstRow`'s deferred function, which runs after the
-    // evaluation, error or not: the row is a constant no later EXECUTE may
-    // reuse.
-    if parts.use_plan_cache {
-        ctx.set_skip_plan_cache("query has uncorrelated sub-queries is un-cacheable");
-    }
-    ctx.phase_durations()
-        .add_preprocess_sub_query(begin_evaluation.elapsed());
-    let (row, has_row) = evaluated.map_err(driver_error_to_plan)?;
+    let (row, has_row) = run(&mut physical, catalog, ctx).map_err(driver_error_to_plan)?;
     let eval_ctx = register(physical);
     Ok(EvaluatedSubquery {
         column_ids: output_col_ids,

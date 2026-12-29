@@ -554,8 +554,6 @@ pub struct Session {
     /// Go `StmtCtx.RunawayChecker` of the running statement, replaced when
     /// each statement starts.
     statement_runaway: Arc<tidb_sessionctx::StatementRunaway>,
-    /// Go `executor.WithWriteRetryUsage`'s value, for the next statement.
-    write_retry_usage: Option<tidb_sessionctx::WriteRetryUsage>,
     /// The cluster transaction layer owns the attempt boundary while this is
     /// true, so inner pessimistic retries do not re-arm the first-run hook.
     external_executor_breakpoint_scope: bool,
@@ -1227,7 +1225,6 @@ impl Session {
             executor_first_run_breakpoint: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             in_no_delay_executor: false,
             statement_runaway: Arc::default(),
-            write_retry_usage: None,
             external_executor_breakpoint_scope: false,
             session_memory: tidb_executor::SessionMemory::new(
                 tidb_memory::DEF_MEM_QUOTA_QUERY,

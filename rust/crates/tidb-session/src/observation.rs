@@ -386,7 +386,7 @@ impl Session {
             ctx: self.ctx_exec_details.take().unwrap_or_default(),
             source: self.statement_source(sql.into()),
         });
-        let crate::user_table::StatementCtxDetails { exec_details, ru_details, ruv2_metrics } = ctx;
+        let crate::user_table::StatementCtxDetails { exec_details, ru_details, ruv2_metrics, write_retry_usage } = ctx;
         let parse = self
             .pending_observation_parse
             .take()
@@ -423,7 +423,7 @@ impl Session {
         let runaway = tidb_sessionctx::StatementRunaway::new(
             Arc::clone(&source),
             self.runaway_deriver(start_time),
-            self.write_retry_usage.take(),
+            write_retry_usage,
         );
         match std::sync::Arc::get_mut(&mut self.statement_runaway) {
             Some(slot) => *slot = runaway,
@@ -740,17 +740,18 @@ impl Session {
             return;
         };
         let keys = self.statement_runaway.checker().and_then(|checker| checker.processed_keys()).unwrap_or(0);
-        self.write_retry_usage =
+        let write_retry_usage =
             Some(tidb_sessionctx::WriteRetryUsage { ru: Arc::clone(&attempt.ctx.ru_details), keys });
-        if same_ctx {
+        self.ctx_exec_details = Some(if same_ctx {
             let ruv2_metrics = self.last_ruv2_metrics.clone();
-            self.ctx_exec_details = Some(crate::user_table::StatementCtxDetails { ruv2_metrics, ..attempt.ctx.clone() });
-        }
+            crate::user_table::StatementCtxDetails { ruv2_metrics, write_retry_usage, ..attempt.ctx.clone() }
+        } else {
+            crate::user_table::StatementCtxDetails { write_retry_usage, ..Default::default() }
+        });
     }
 
     /// The end of the ctx [`Self::with_write_retry_usage`] made.
     pub fn clear_write_retry_usage(&mut self) {
-        self.write_retry_usage = None;
         self.ctx_exec_details = None;
     }
 
@@ -761,6 +762,7 @@ impl Session {
             exec_details: Arc::clone(&observation.exec_details),
             ru_details: Arc::clone(&observation.ru_details),
             ruv2_metrics: None,
+            write_retry_usage: None,
         })
     }
 
@@ -1128,6 +1130,7 @@ impl Session {
                 exec_details: observation.exec_details,
                 ru_details: observation.ru_details,
                 ruv2_metrics: None,
+                write_retry_usage: None,
             },
         });
     }

@@ -4644,6 +4644,13 @@ impl StmtContext {
         self
     }
 
+    /// Turns the optimizer fix `key` on for this statement.
+    #[must_use]
+    pub fn with_optimizer_fix_on(mut self, key: u64) -> Self {
+        Arc::make_mut(&mut self.vars).optimizer_fix_control.set(key, "on");
+        self
+    }
+
     /// Whether planner diagnostics should use the ordinary warning handler.
     #[must_use]
     pub fn in_explain_stmt(&self) -> bool {
@@ -7471,17 +7478,20 @@ impl StmtContext {
         if self.plan_digest().is_empty() {
             let _ = self.runaway.plan_digest.set(Arc::clone(plan_digest));
         }
-        let memory = self.statement_memory();
-        let killer = Arc::clone(memory.sql_killer());
         // The background monitor runs in a separate goroutine, so it cannot
         // return an error to the executor. Cancelling the execution alone
         // won't interrupt SLEEP(), which polls the killer.
-        let cancel = Box::new(move || killer.send_kill_signal(tidb_sqlkiller::KillSignal::RunawayQueryExceeded));
+        let cancel = |memory: &StatementMemory| {
+            let killer = Arc::clone(memory.sql_killer());
+            Box::new(move || killer.send_kill_signal(tidb_sqlkiller::KillSignal::RunawayQueryExceeded))
+        };
+        let memory;
         let mut keys = 0;
         let write = if let Some(previous) = self.runaway.write_checker() {
             // A replay of the transaction reuses the checker and the RU.
             self.runaway.finish_write_runaway();
-            previous.replay(memory.dispatch(), cancel)
+            memory = self.statement_memory();
+            previous.replay(memory.dispatch(), cancel(&memory))
         } else {
             let supported = supported();
             let source = self.runaway.source.as_ref();
@@ -7513,7 +7523,8 @@ impl StmtContext {
                     dml.set_prior_write_ru(&prior.ru);
                 }
             }
-            dml.new_write_checker(memory.dispatch(), ru, cancel, switch_group)
+            memory = self.statement_memory();
+            dml.new_write_checker(memory.dispatch(), ru, cancel(&memory), switch_group)
         };
         memory.lifetime.set_execution(Some(Arc::clone(write.execution())));
         if let Some(cell) = &self.handles.statement_kv_context {

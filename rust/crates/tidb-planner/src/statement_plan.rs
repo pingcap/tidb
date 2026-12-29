@@ -472,12 +472,10 @@ pub fn insert_target(
 }
 
 /// The Index Advisor's `queryPlanCost` (`pkg/planner/optimize.go`): the
-/// root cost of the plan the optimizer picks for `query`, with the
-/// `tidb_opt_fix_control` 43817 rule the advisor turns on -- a plan that would
-/// evaluate an uncorrelated scalar subquery while planning is refused.
+/// root cost of the plan the optimizer picks for `query`.
 /// # Errors
 ///
-/// The planning's failure, or a plan that evaluated a subquery.
+/// The planning's failure.
 pub fn query_plan_cost(
     hooks: &dyn crate::optimize::PlanningHooks,
     query: &tidb_ast::QueryStmt,
@@ -486,13 +484,7 @@ pub fn query_plan_cost(
     ctx: &StmtContext,
 ) -> Result<f64, DriverError> {
     crate::preprocess::validate_query_usage(query, ctx)?;
-    let (mut physical, scalar_subqueries) =
-        optimize_query_stmt(hooks, query, catalog, current_db, ctx)?;
-    if !scalar_subqueries.is_empty() {
-        return Err(DriverError::Mysql(tidb_terror::MysqlError::unknown("evaluate non-correlated sub-queries during optimization phase is not allowed by fix-control 43817"
-                .to_owned(),
-        )));
-    }
+    let (mut physical, _) = optimize_query_stmt(hooks, query, catalog, current_db, ctx)?;
     hooks.prepare_plan(&mut physical, ctx)?;
     let coster = crate::find_best_task::coster::Ver2Coster::of_statement(ctx).with_explain_cache();
     Ok(coster

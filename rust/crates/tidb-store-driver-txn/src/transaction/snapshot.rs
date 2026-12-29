@@ -298,11 +298,11 @@ pub(crate) fn apply_statement_kv_context<S: PdClient>(
             if let Some(policy) = &context.write_runaway {
                 snapshot.set_resource_control_context_provider(Some(policy.provider.clone()));
             }
-            });
-        }
-        snapshot.set_enable_async_batch_get(
-            tidb_config::config_tree::config::get_global_config()
-                .performance
-                .enable_async_batch_get,
-        );
+        });
     }
+    snapshot.set_enable_async_batch_get(
+        tidb_config::config_tree::config::get_global_config()
+            .performance
+            .enable_async_batch_get,
+    );
+}

@@ -1456,6 +1456,7 @@ words	tidb-stmtsummary::column_factory tidb-stmtsummary::column_value_factory	27
 words	tidb-stmtsummary::timestamp_datum@column.rs tidb-stmtsummary::timestamp_datum@evicted.rs	7
 words	tidb-stmtsummary::timestamp_datum@evicted.rs tidb-stmtsummary::timestamp_datum@reader.rs	7
 words	tidb-stmtsummary::unix_seconds_in@column.rs tidb-stmtsummary::unix_seconds_in@reader.rs	4
+words	tidb-store-driver-txn::apply_statement_kv_context tidb-store-driver-txn::install_statement_kv_context	17	Go sets the options of a KVTxn and of a KVSnapshot in two calls (SetOption of txn.go and snapshot.go); the transaction also skips what it already applied
 words	tidb-store-driver-txn::inspect_stage@cluster_storage.rs tidb-store-driver-txn::inspect_stage@tikv_mem_buffer.rs	6
 words	tidb-store-driver-txn::read tidb-store-driver-txn::run_kv_txn	4
 words	tidb-store-driver-txn::scan tidb-store-driver-txn::scan_committed	17
