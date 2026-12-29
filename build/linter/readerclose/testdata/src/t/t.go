@@ -529,3 +529,76 @@ func goodWrapSameField(ctx context.Context, s Storage) (objectio.Reader, error) 
 	stash(h, r)
 	return h.r, nil
 }
+
+func identityPhi(r objectio.Reader, branch int) objectio.Reader {
+	var out objectio.Reader
+	switch branch {
+	case 0:
+		out = r
+	case 1:
+		out = nil
+	default:
+		out = r
+	}
+	return out
+}
+
+func goodIdentityPhiAlias(ctx context.Context, s Storage, branch int) error {
+	r, err := s.Open(ctx, "identity_phi.csv")
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	borrowed := identityPhi(r, branch)
+	if borrowed != nil {
+		_, err = io.ReadAll(borrowed)
+	}
+	return err
+}
+
+func badCopiedHolderOtherField(ctx context.Context, s Storage) (*fileMeta, error) {
+	r, err := s.Open(ctx, "copied_holder.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return nil, err
+	}
+	h := holder{}
+	h.r = r
+	c := h
+	return c.other, nil
+}
+
+type cbBox struct {
+	cleanup func()
+	noop    func()
+}
+
+func runCBBox(c *cbBox)      { c.cleanup() }
+func runCBNoop(c *cbBox)     { c.noop() }
+func runCBSlice(cs []func()) { cs[0]() }
+
+func goodCallbackHelperContainer(ctx context.Context, s Storage) error {
+	r1, err := s.Open(ctx, "cb_helper_struct.csv")
+	if err != nil {
+		return err
+	}
+	c := &cbBox{cleanup: func() { _ = r1.Close() }, noop: func() {}}
+	defer runCBBox(c)
+
+	r2, err := s.Open(ctx, "cb_helper_slice.csv")
+	if err != nil {
+		return err
+	}
+	cs := []func(){func() { _ = r2.Close() }}
+	defer runCBSlice(cs)
+	return nil
+}
+
+func badCallbackHelperNoop(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_helper_noop.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	c := &cbBox{cleanup: func() { _ = r.Close() }, noop: func() {}}
+	defer runCBNoop(c)
+	return nil
+}

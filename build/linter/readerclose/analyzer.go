@@ -241,24 +241,25 @@ func returnedUnchangedParam(fn *ssa.Function, resIdx int) (int, bool) {
 	return idx, idx >= 0
 }
 
-func resolveUnchangedParam(v ssa.Value, seen map[ssa.Value]bool) (*ssa.Parameter, bool, bool) {
-	if v == nil || seen[v] {
+func resolveUnchangedParam(v ssa.Value, onPath map[ssa.Value]bool) (*ssa.Parameter, bool, bool) {
+	if v == nil || onPath[v] {
 		return nil, false, false
 	}
-	seen[v] = true
+	onPath[v] = true
+	defer delete(onPath, v)
 	switch x := v.(type) {
 	case *ssa.Parameter:
 		return x, false, true
 	case *ssa.Const:
 		return nil, x.IsNil(), x.IsNil()
 	case *ssa.ChangeInterface:
-		return resolveUnchangedParam(x.X, seen)
+		return resolveUnchangedParam(x.X, onPath)
 	case *ssa.ChangeType:
-		return resolveUnchangedParam(x.X, seen)
+		return resolveUnchangedParam(x.X, onPath)
 	case *ssa.Phi:
 		var matched *ssa.Parameter
 		for _, edge := range x.Edges {
-			p, isNil, ok := resolveUnchangedParam(edge, seen)
+			p, isNil, ok := resolveUnchangedParam(edge, onPath)
 			if !ok {
 				return nil, false, false
 			}
@@ -374,7 +375,13 @@ func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(p
 				}
 				// If stored into a local variable or local struct/slice allocation,
 				// continue tracking the base local container(s) with field precision.
-				enqueueLocalStoreTargets(ins.Addr, enqueue, enqueueField)
+				if alloc, ok := ins.Addr.(*ssa.Alloc); ok && !unrestricted[cur] {
+					for f := range restrictedFields[cur] {
+						enqueueField(alloc, f)
+					}
+				} else {
+					enqueueLocalStoreTargets(ins.Addr, enqueue, enqueueField)
+				}
 
 			case *ssa.ChangeInterface:
 				enqueue(ins)
@@ -395,10 +402,22 @@ func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(p
 					enqueue(ins)
 				}
 			case *ssa.Phi:
-				enqueue(ins)
+				if unrestricted[cur] {
+					enqueue(ins)
+				} else {
+					for f := range restrictedFields[cur] {
+						enqueueField(ins, f)
+					}
+				}
 			case *ssa.UnOp:
 				// Loading back from a local pointer variable (e.g., *alloc).
-				enqueue(ins)
+				if unrestricted[cur] {
+					enqueue(ins)
+				} else {
+					for f := range restrictedFields[cur] {
+						enqueueField(ins, f)
+					}
+				}
 			case *ssa.Field:
 				if fieldAllowed(cur, ins.Field) {
 					enqueue(ins)
@@ -413,7 +432,7 @@ func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(p
 				enqueue(ins)
 
 			case *ssa.MakeClosure:
-				if closureMayBeCalled(ins) {
+				if closureMayBeCalled(ins, depth) {
 					for i, b := range ins.Bindings {
 						if b != cur {
 							continue
@@ -466,8 +485,9 @@ func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(p
 
 // closureMayBeCalled checks whether closure c is invoked directly, deferred,
 // launched in a goroutine, or passed as an argument to a call (e.g., eg.Go / terror.Call),
-// following stores into local variables, slices, or matching struct fields/indices.
-func closureMayBeCalled(c ssa.Value) bool {
+// following stores into local variables, slices, or matching struct fields/indices
+// (including across same-package helper calls that receive the container).
+func closureMayBeCalled(c ssa.Value, depth int) bool {
 	visited := map[ssa.Value]bool{c: true}
 	queue := []ssa.Value{c}
 	enqueue := func(v ssa.Value) {
@@ -491,7 +511,7 @@ func closureMayBeCalled(c ssa.Value) bool {
 				if ins.Val != cur {
 					continue
 				}
-				enqueueMatchingClosureSlot(ins.Addr, enqueue)
+				enqueueMatchingClosureSlot(ins.Addr, depth, enqueue)
 			case *ssa.UnOp:
 				enqueue(ins)
 			case *ssa.Phi:
@@ -509,18 +529,31 @@ func closureMayBeCalled(c ssa.Value) bool {
 // enqueueMatchingClosureSlot follows only the matching struct field or slice/array
 // element slot when a closure is stored into a local container, so invoking a
 // different field (e.g., cb.noop()) or distinct constant index does not credit it.
-func enqueueMatchingClosureSlot(addr ssa.Value, enqueue func(ssa.Value)) {
+func enqueueMatchingClosureSlot(addr ssa.Value, depth int, enqueue func(ssa.Value)) {
 	switch a := addr.(type) {
 	case *ssa.Alloc:
 		enqueue(a)
 	case *ssa.FieldAddr:
-		enqueueStructFieldReads(a.X, a.Field, enqueue, map[ssa.Value]bool{})
+		enqueueStructFieldReads(a.X, a.Field, depth, enqueue, map[ssa.Value]bool{})
 	case *ssa.IndexAddr:
-		enqueueSliceIndexReads(a.X, a.Index, enqueue)
+		enqueueSliceIndexReads(a.X, a.Index, depth, enqueue, map[ssa.Value]bool{})
 	}
 }
 
-func enqueueStructFieldReads(base ssa.Value, field int, enqueue func(ssa.Value), seen map[ssa.Value]bool) {
+func callCommonOf(instr ssa.Instruction) *ssa.CallCommon {
+	switch ins := instr.(type) {
+	case *ssa.Call:
+		return &ins.Call
+	case *ssa.Defer:
+		return &ins.Call
+	case *ssa.Go:
+		return &ins.Call
+	default:
+		return nil
+	}
+}
+
+func enqueueStructFieldReads(base ssa.Value, field, depth int, enqueue func(ssa.Value), seen map[ssa.Value]bool) {
 	if base == nil || seen[base] {
 		return
 	}
@@ -541,20 +574,35 @@ func enqueueStructFieldReads(base ssa.Value, field int, enqueue func(ssa.Value),
 			}
 		case *ssa.UnOp:
 			if x.Op == token.MUL && x.X == base {
-				enqueueStructFieldReads(x, field, enqueue, seen)
+				enqueueStructFieldReads(x, field, depth, enqueue, seen)
 			}
 		case *ssa.Store:
 			if x.Val == base {
-				enqueueStructFieldReads(x.Addr, field, enqueue, seen)
+				enqueueStructFieldReads(x.Addr, field, depth, enqueue, seen)
+			}
+		case *ssa.Call, *ssa.Defer, *ssa.Go:
+			if depth >= maxDepth {
+				continue
+			}
+			common := callCommonOf(x)
+			callee := common.StaticCallee()
+			if callee == nil || len(callee.Blocks) == 0 {
+				continue
+			}
+			for i, arg := range common.Args {
+				if arg == base && i < len(callee.Params) {
+					enqueueStructFieldReads(callee.Params[i], field, depth+1, enqueue, seen)
+				}
 			}
 		}
 	}
 }
 
-func enqueueSliceIndexReads(base ssa.Value, idx ssa.Value, enqueue func(ssa.Value)) {
-	if base == nil {
+func enqueueSliceIndexReads(base ssa.Value, idx ssa.Value, depth int, enqueue func(ssa.Value), seen map[ssa.Value]bool) {
+	if base == nil || seen[base] {
 		return
 	}
+	seen[base] = true
 	_, idxIsConst := idx.(*ssa.Const)
 	containers := []ssa.Value{base}
 	if refs := base.Referrers(); refs != nil {
@@ -570,13 +618,37 @@ func enqueueSliceIndexReads(base ssa.Value, idx ssa.Value, enqueue func(ssa.Valu
 			continue
 		}
 		for _, r := range *refs {
-			ia, ok := r.(*ssa.IndexAddr)
-			if !ok || ia.X != c {
-				continue
-			}
-			_, otherIsConst := ia.Index.(*ssa.Const)
-			if !idxIsConst || !otherIsConst || mapKeysMatch(idx, ia.Index) {
-				enqueue(ia)
+			switch x := r.(type) {
+			case *ssa.IndexAddr:
+				if x.X != c {
+					continue
+				}
+				_, otherIsConst := x.Index.(*ssa.Const)
+				if !idxIsConst || !otherIsConst || mapKeysMatch(idx, x.Index) {
+					enqueue(x)
+				}
+			case *ssa.Store:
+				if x.Val == c {
+					enqueueSliceIndexReads(x.Addr, idx, depth, enqueue, seen)
+				}
+			case *ssa.UnOp:
+				if x.Op == token.MUL && x.X == c {
+					enqueueSliceIndexReads(x, idx, depth, enqueue, seen)
+				}
+			case *ssa.Call, *ssa.Defer, *ssa.Go:
+				if depth >= maxDepth {
+					continue
+				}
+				common := callCommonOf(x)
+				callee := common.StaticCallee()
+				if callee == nil || len(callee.Blocks) == 0 {
+					continue
+				}
+				for i, arg := range common.Args {
+					if arg == c && i < len(callee.Params) {
+						enqueueSliceIndexReads(callee.Params[i], idx, depth+1, enqueue, seen)
+					}
+				}
 			}
 		}
 	}
@@ -859,7 +931,13 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 							onParamStore(paramIndex(p), fidx)
 						}
 					}
-					enqueueLocalStoreTargets(ins.Addr, enqueue, enqueueField)
+					if alloc, ok := ins.Addr.(*ssa.Alloc); ok && !unrestricted[cur] {
+						for f := range restrictedFields[cur] {
+							enqueueField(alloc, f)
+						}
+					} else {
+						enqueueLocalStoreTargets(ins.Addr, enqueue, enqueueField)
+					}
 				}
 			case *ssa.MapUpdate:
 				if ins.Value == cur {
@@ -890,9 +968,21 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 					enqueue(ins)
 				}
 			case *ssa.Phi:
-				enqueue(ins)
+				if unrestricted[cur] {
+					enqueue(ins)
+				} else {
+					for f := range restrictedFields[cur] {
+						enqueueField(ins, f)
+					}
+				}
 			case *ssa.UnOp:
-				enqueue(ins)
+				if unrestricted[cur] {
+					enqueue(ins)
+				} else {
+					for f := range restrictedFields[cur] {
+						enqueueField(ins, f)
+					}
+				}
 			case *ssa.Field:
 				if fieldAllowed(cur, ins.Field) {
 					enqueue(ins)
