@@ -494,7 +494,6 @@ func newRunningResetTestConn(t *testing.T, store kv.Storage, user string) (*Serv
 	tc.Session.GetSessionVars().ConnectionInfo = cc.connectInfo()
 	require.NoError(t, tc.Auth(&auth.UserIdentity{Username: user, Hostname: "localhost"}, nil, nil, nil))
 	require.True(t, srv.registerConn(cc))
-	cc.pkt.StartReadLoop()
 
 	t.Cleanup(func() {
 		_ = clientPipe.Close()
