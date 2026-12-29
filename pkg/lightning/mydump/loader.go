@@ -18,6 +18,7 @@ import (
 	"context"
 	"io"
 	"maps"
+	"math"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -292,7 +293,7 @@ type RawFile struct {
 
 type parquetInfo struct {
 	rowSize          float64 // the average row size of the parquet file
-	compressionRatio float64 // the estimated compression ratio of the parquet file
+	compressionRatio float64 // the decoded data size divided by the size of the parquet file
 }
 
 type mdLoaderSetup struct {
@@ -531,9 +532,11 @@ func (s *mdLoaderSetup) setup(ctx context.Context) error {
 			// The row size is 0 if the sampled file has no rows or only NULLs. Then keep
 			// the file size as the real size and leave the row count unknown.
 			if pinfo.rowSize > 0 {
-				info.FileMeta.RealSize = int64(float64(info.FileMeta.FileSize) * pinfo.compressionRatio)
+				// Round up, because a table with a total size of 0 is taken as empty.
+				realSize := float64(info.FileMeta.FileSize) * pinfo.compressionRatio
+				info.FileMeta.RealSize = int64(math.Ceil(realSize))
 				// Postpone reading the row count to `MakeTableRegion` if necessary.
-				info.FileMeta.Rows = int64(float64(info.FileMeta.RealSize) / pinfo.rowSize)
+				info.FileMeta.Rows = int64(math.Ceil(realSize / pinfo.rowSize))
 			}
 
 			if m, ok := metric.FromContext(ctx); ok {
@@ -702,7 +705,7 @@ func (s *mdLoaderSetup) sampleParquetFiles(ctx context.Context, infos []*FileInf
 		if err != nil {
 			return parquetInfo{}, errors.Annotatef(err, "sample parquet file '%s' of table %s failed", file.Path, table.String())
 		}
-		return parquetInfo{rowSize, float64(file.FileSize) / (rowSize * float64(rows))}, nil
+		return parquetInfo{rowSize, rowSize * float64(rows) / float64(file.FileSize)}, nil
 	})
 	if err != nil {
 		return nil, err
