@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -414,6 +415,65 @@ func TestBatchCreateTable(t *testing.T) {
 	tk.Session().SetValue(sessionctx.QueryString, "skip")
 	err = d.BatchCreateTableWithInfo(tk.Session(), ast.NewCIStr("test"), []*model.TableInfo{newinfo}, ddl.WithOnExist(ddl.OnExistError))
 	require.NoError(t, err)
+
+	t.Run("batch create ttl tables registers external workload", func(t *testing.T) {
+		mgr := &recordingExternalWorkloadManager{role: config.RoleMaster}
+		tk, store := createTTLExternalWorkloadTestKit(t, mgr)
+		d := domain.GetDomain(tk.Session()).DDLExecutor()
+		infos := make([]*model.TableInfo, 0, 2)
+		for _, name := range []string{"ttl_batch_1", "ttl_batch_2"} {
+			info, err := testTableInfo(store, name, 2)
+			require.NoError(t, err)
+			info.Columns[0].FieldType = *types.NewFieldType(mysql.TypeDatetime)
+			info.TTLInfo = &model.TTLInfo{
+				ColumnName:       info.Columns[0].Name,
+				IntervalExprStr:  "1",
+				IntervalTimeUnit: int(ast.TimeUnitDay),
+				Enable:           true,
+				JobInterval:      model.DefaultTTLJobInterval,
+			}
+			infos = append(infos, info)
+		}
+
+		tk.Session().SetValue(sessionctx.QueryString, "skip")
+		err := d.BatchCreateTableWithInfo(tk.Session(), ast.NewCIStr("test"), infos, ddl.WithOnExist(ddl.OnExistError), ddl.WithIDAllocated(true))
+		require.NoError(t, err)
+		require.Equal(t, []int64{infos[0].ID, infos[1].ID}, mgr.registeredTTLTables())
+	})
+
+	t.Run("batch create ttl tables unregisters previous external registrations on failure", func(t *testing.T) {
+		mgr := &recordingExternalWorkloadManager{role: config.RoleMaster}
+		tk, store := createTTLExternalWorkloadTestKit(t, mgr)
+		d := domain.GetDomain(tk.Session()).DDLExecutor()
+		infos := make([]*model.TableInfo, 0, 2)
+		for _, name := range []string{"ttl_batch_fail_1", "ttl_batch_fail_2"} {
+			info, err := testTableInfo(store, name, 2)
+			require.NoError(t, err)
+			info.Columns[0].FieldType = *types.NewFieldType(mysql.TypeDatetime)
+			info.TTLInfo = &model.TTLInfo{
+				ColumnName:       info.Columns[0].Name,
+				IntervalExprStr:  "1",
+				IntervalTimeUnit: int(ast.TimeUnitDay),
+				Enable:           true,
+				JobInterval:      model.DefaultTTLJobInterval,
+			}
+			infos = append(infos, info)
+		}
+		mgr.registerErrFn = func(tableID int64) error {
+			if tableID == infos[1].ID {
+				return context.DeadlineExceeded
+			}
+			return nil
+		}
+
+		tk.Session().SetValue(sessionctx.QueryString, "skip")
+		err := d.BatchCreateTableWithInfo(tk.Session(), ast.NewCIStr("test"), infos, ddl.WithOnExist(ddl.OnExistError), ddl.WithIDAllocated(true))
+		require.ErrorContains(t, err, context.DeadlineExceeded.Error())
+		require.Equal(t, []int64{infos[0].ID}, mgr.registeredTTLTables())
+		require.Equal(t, []int64{infos[0].ID}, mgr.deletedTTLTables())
+		tk.MustQuery("show tables like 'ttl_batch_fail_1'").Check(testkit.Rows())
+		tk.MustQuery("show tables like 'ttl_batch_fail_2'").Check(testkit.Rows())
+	})
 }
 
 // port from mysql
@@ -845,6 +905,24 @@ func TestDropTables(t *testing.T) {
 
 	failedSQL = "show create table t1;"
 	tk.MustGetErrCode(failedSQL, errno.ErrNoSuchTable)
+
+	t.Run("ignore legacy foreign keys", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		original := tk.MustQuery("select @@global.tidb_enable_foreign_key").Rows()[0][0]
+		t.Cleanup(func() { tk.MustExec(fmt.Sprintf("set @@global.tidb_enable_foreign_key=%v", original)) })
+		tk.MustExec("set @@global.tidb_enable_foreign_key=0")
+		tk.MustExec("create table legacy_parent (id int primary key, child_id int, foreign key (child_id) references legacy_child(id))")
+		parent := external.GetTableByName(t, tk, "test", "legacy_parent")
+		require.Len(t, parent.Meta().ForeignKeys, 1)
+		require.Less(t, parent.Meta().ForeignKeys[0].Version, model.FKVersion1)
+		tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+		tk.MustExec("create table legacy_child (id int primary key, parent_id int, foreign key (parent_id) references legacy_parent(id))")
+		// The syntax-only parent-to-child reference must not create a cycle
+		// with the enforced child-to-parent reference in the drop order.
+		tk.MustExec("drop table legacy_parent, legacy_child")
+		tk.MustQuery("show tables like 'legacy_%'").Check(testkit.Rows())
+	})
 }
 
 func TestCreateConstraintForTable(t *testing.T) {
@@ -869,6 +947,123 @@ func TestCreateConstraintForTable(t *testing.T) {
 	rs, err := tk.Exec("SHOW TABLES FROM test2 LIKE 't1'")
 	require.NoError(t, err)
 	require.Equal(t, tk.ResultSetToResult(rs, "").Rows()[0][0], "t1")
+
+	// CREATE TABLE ... LIKE must not rename constraints in the source table's cached metadata.
+	t.Run("like preserves source check constraints", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set @@global.tidb_enable_check_constraint = 1")
+		tk.MustExec("create database test2")
+		tk.MustExec("create table base (id int primary key, a int, b int, constraint base_chk_1 check(a>0), constraint base_chk_2 check(b>0), constraint base_chk_3 check(a+b>0) not enforced)")
+		tk.MustExec("alter table base drop check base_chk_1")
+		tk.MustExec("alter table base add check(a>0)")
+		before := tk.MustQuery("show create table base").Rows()
+
+		tk.MustExec("create table test2.base like test.base")
+		require.Equal(t, before, tk.MustQuery("show create table test.base").Rows())
+		tk.MustExec("create table same_schema like base")
+		require.Equal(t, before, tk.MustQuery("show create table test.base").Rows())
+
+		// base_chk_1 refers to (a>0); disabling or dropping it must leave (b>0) enforced.
+		tk.MustExec("alter table test.base alter check base_chk_1 not enforced")
+		tk.MustExec("insert into test.base values (0,-1,1)")
+		tk.MustGetErrCode("insert into test.base values (2,1,-1)", errno.ErrCheckConstraintViolated)
+		tk.MustExec("delete from test.base")
+
+		tk.MustExec("alter table test.base alter check base_chk_1 enforced")
+		tk.MustExec("alter table test.base drop check base_chk_1")
+		tk.MustExec("insert into test.base values (1,-1,1)")
+		tk.MustGetErrCode("insert into test.base values (2,1,-1)", errno.ErrCheckConstraintViolated)
+
+		// Target table enforces both public enforced constraints independently,
+		// while preserving the public NOT ENFORCED constraint as not enforced.
+		tk.MustGetErrCode("insert into test2.base values (1,-1,1)", errno.ErrCheckConstraintViolated)
+		tk.MustGetErrCode("insert into test2.base values (2,1,-1)", errno.ErrCheckConstraintViolated)
+		tk.MustExec("insert into test2.base values (3,1,1)")
+		likeCreate := tk.MustQuery("show create table test2.base").Rows()[0][1].(string)
+		require.Contains(t, likeCreate, "NOT ENFORCED")
+	})
+
+	// CREATE TABLE ... LIKE queued while EXCHANGE PARTITION is at StateWriteOnly
+	// must not persist stale ExchangePartitionInfo, DDLState, or DDLAction.
+	t.Run("like during exchange partition resets partition DDL state", func(t *testing.T) {
+		store, dom := testkit.CreateMockStoreAndDomain(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set @@global.tidb_enable_check_constraint = 1")
+		tk.MustExec(`create table pt (id int primary key, check (id > 0))
+			partition by range (id) (
+				partition p0 values less than (10),
+				partition p1 values less than (20)
+			)`)
+		tk.MustExec("create table nt (id int primary key, check (id > 0))")
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		var pauseOnce, resumeOnce sync.Once
+		resumeExchange := func() {
+			resumeOnce.Do(func() { close(resume) })
+		}
+		t.Cleanup(resumeExchange)
+
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type == model.ActionExchangeTablePartition && job.SchemaState == model.StateWriteOnly {
+				pauseOnce.Do(func() {
+					close(paused)
+					<-resume
+				})
+			}
+		})
+
+		exchangeDone := make(chan error, 1)
+		go backgroundExec(store, "test", "alter table pt exchange partition p0 with table nt", exchangeDone)
+
+		select {
+		case <-paused:
+		case <-time.After(30 * time.Second):
+			t.Fatal("timed out waiting for EXCHANGE PARTITION to reach StateWriteOnly")
+		}
+
+		// Confirm the source table carries live exchange DDLState and DDLAction at StateWriteOnly.
+		ptWhileExchanging := external.GetTableByName(t, tk, "test", "pt").Meta()
+		require.NotNil(t, ptWhileExchanging.ExchangePartitionInfo)
+		require.Equal(t, model.StateWriteOnly, ptWhileExchanging.Partition.DDLState)
+		require.Equal(t, model.ActionExchangeTablePartition, ptWhileExchanging.Partition.DDLAction)
+
+		likeDone := make(chan error, 1)
+		go backgroundExec(store, "test", "create table pt_like like pt", likeDone)
+
+		// Wait until CREATE TABLE ... LIKE has built its TableInfo and enqueued its DDL job.
+		// Avoid tk.MustQuery inside Eventually because testkit executes queries twice and
+		// asserts identical rows across both executions, which races with concurrent submission.
+		require.Eventually(t, func() bool {
+			rs, err := tk.Exec("select count(*) from information_schema.ddl_jobs where table_name = 'pt_like'")
+			if err != nil {
+				return false
+			}
+			defer func() { _ = rs.Close() }()
+			chk := rs.NewChunk(nil)
+			if err := rs.Next(context.Background(), chk); err != nil || chk.NumRows() == 0 {
+				return false
+			}
+			return chk.GetRow(0).GetInt64(0) > 0
+		}, 30*time.Second, 20*time.Millisecond)
+
+		resumeExchange()
+		require.NoError(t, <-exchangeDone)
+		require.NoError(t, <-likeDone)
+
+		// Reload from latest InfoSchema and verify pt_like persisted clean partition DDL state.
+		ptLikeTbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("pt_like"))
+		require.NoError(t, err)
+		require.Nil(t, ptLikeTbl.Meta().ExchangePartitionInfo)
+		require.NotNil(t, ptLikeTbl.Meta().Partition)
+		require.Equal(t, model.StateNone, ptLikeTbl.Meta().Partition.DDLState)
+		require.Equal(t, model.ActionNone, ptLikeTbl.Meta().Partition.DDLAction)
+		tk.MustExec("insert into pt_like values (1), (15)")
+		tk.MustExec("admin check table pt_like")
+	})
 }
 
 func TestCreateTableHandleAutoIDOnce(t *testing.T) {
@@ -901,6 +1096,10 @@ func TestCreateTableWithBR(t *testing.T) {
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/handleAutoIncID", func() {
 		count++
 	})
+	preSplitCount := 0
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/preSplitAndScatter", func(string) {
+		preSplitCount++
+	})
 
 	tblInfo := &model.TableInfo{
 		ID:   42043,
@@ -914,8 +1113,10 @@ func TestCreateTableWithBR(t *testing.T) {
 				FieldType: *types.NewFieldType(mysql.TypeLonglong),
 			},
 		},
-		State:     model.StatePublic,
-		AutoIncID: 1000,
+		State:           model.StatePublic,
+		AutoIncID:       1000,
+		ShardRowIDBits:  2,
+		PreSplitRegions: 2,
 	}
 
 	involvingRef := []model.InvolvingSchemaInfo{{
@@ -934,6 +1135,20 @@ func TestCreateTableWithBR(t *testing.T) {
 
 	// For BR execution, rebase should be called twice. And this won't affect the rebase result.
 	require.Equal(t, 2, count)
+	require.Zero(t, preSplitCount)
 	rs := tk.MustQuery("show table test.t1 next_row_id").Rows()
 	require.Equal(t, "1000", rs[0][3])
+
+	preSplitCount = 0
+	batchTableInfos := make([]*model.TableInfo, 2)
+	for i := range batchTableInfos {
+		batchTableInfos[i] = tblInfo.Clone()
+		batchTableInfos[i].ID = int64(42044 + i)
+		batchTableInfos[i].Name = ast.NewCIStr(fmt.Sprintf("batch_t%d", i))
+	}
+	se.SetValue(sessionctx.QueryString, "skip")
+	require.NoError(t, dom.DDLExecutor().BatchCreateTableWithInfo(
+		se, ast.NewCIStr("test"), batchTableInfos,
+		ddl.WithOnExist(ddl.OnExistError), ddl.WithIDAllocated(true)))
+	require.Zero(t, preSplitCount)
 }

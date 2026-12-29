@@ -33,15 +33,20 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/plugin"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/mock"
+	semv1 "github.com/pingcap/tidb/pkg/util/sem"
+	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
 	"github.com/stretchr/testify/require"
 	pd "github.com/tikv/pd/client"
@@ -986,6 +991,20 @@ func TestSetVar(t *testing.T) {
 	tk.MustExec("set session tidb_opt_range_max_size = 2097152")
 	tk.MustQuery("select @@session.tidb_opt_range_max_size").Check(testkit.Rows("2097152"))
 
+	// test tidb_opt_range_max_count
+	tk.MustQuery("select @@tidb_opt_range_max_count").Check(testkit.Rows("1000"))
+	tk.MustExec("set global tidb_opt_range_max_count = -1")
+	tk.MustQuery("show warnings").Check(testkit.RowsWithSep("|", "Warning|1292|Truncated incorrect tidb_opt_range_max_count value: '-1'"))
+	tk.MustQuery("select @@global.tidb_opt_range_max_count").Check(testkit.Rows("0"))
+	tk.MustExec("set global tidb_opt_range_max_count = 1024")
+	tk.MustQuery("select @@global.tidb_opt_range_max_count").Check(testkit.Rows("1024"))
+	tk.MustExec("set session tidb_opt_range_max_count = 2048")
+	tk.MustQuery("select @@session.tidb_opt_range_max_count").Check(testkit.Rows("2048"))
+	tk.MustExec("set session tidb_opt_range_max_count = 0")
+	require.Zero(t, tk.Session().GetSessionVars().RangeMaxCount)
+	tk.MustExec("set global tidb_opt_range_max_count = default")
+	tk.MustQuery("select @@global.tidb_opt_range_max_count").Check(testkit.Rows("1000"))
+
 	// test for password validation
 	tk.MustQuery("SELECT @@GLOBAL.validate_password.enable").Check(testkit.Rows("0"))
 	tk.MustQuery("SELECT @@GLOBAL.validate_password.length").Check(testkit.Rows("8"))
@@ -1154,6 +1173,38 @@ func TestSetCollationAndCharset(t *testing.T) {
 func TestValidateSetVar(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
+
+	t.Run("instance scope privileges", func(t *testing.T) {
+		const name = "executor_test_instance_var"
+		var value string
+		variable.RegisterSysVar(&variable.SysVar{
+			Name: name, Scope: vardef.ScopeInstance, Type: vardef.TypeStr,
+			SetGlobal: func(_ context.Context, _ *variable.SessionVars, val string) error {
+				value = val
+				return nil
+			},
+		})
+		t.Cleanup(func() { variable.UnregisterSysVar(name) })
+
+		admin := testkit.NewTestKit(t, store)
+		admin.MustExec("create user 'set_var'@'localhost'")
+		t.Cleanup(func() { admin.MustExec("drop user 'set_var'@'localhost'") })
+		user := testkit.NewTestKit(t, store)
+		require.NoError(t, user.Session().Auth(&auth.UserIdentity{Username: "set_var", Hostname: "localhost"}, nil, nil, nil))
+		const assignment = "set " + name + " = 'updated'"
+		user.MustGetErrCode(assignment, errno.ErrSpecificAccessDenied)
+		user.MustGetErrCode("set session "+name+" = 'updated'", errno.ErrSpecificAccessDenied)
+		require.Empty(t, value)
+
+		admin.MustExec("grant SYSTEM_VARIABLES_ADMIN on *.* to 'set_var'@'localhost'")
+		user.MustExec(assignment)
+		require.Equal(t, "updated", value)
+
+		internal := testkit.NewTestKit(t, store)
+		privilege.BindPrivilegeManager(internal.Session(), nil)
+		internal.MustExec("set " + name + " = 'internal'")
+		require.Equal(t, "internal", value)
+	})
 
 	err := tk.ExecToErr("set global tidb_analyze_distsql_scan_concurrency='fff';")
 	require.True(t, terror.ErrorEqual(err, variable.ErrWrongTypeForVar), fmt.Sprintf("err %v", err))
@@ -1564,6 +1615,7 @@ func TestSetConcurrency(t *testing.T) {
 	tk.MustQuery("select @@tidb_streamagg_concurrency;").Check(testkit.Rows(strconv.Itoa(vardef.DefTiDBStreamAggConcurrency)))
 	tk.MustQuery("select @@tidb_projection_concurrency;").Check(testkit.Rows(strconv.Itoa(vardef.ConcurrencyUnset)))
 	tk.MustQuery("select @@tidb_distsql_scan_concurrency;").Check(testkit.Rows(strconv.Itoa(vardef.DefDistSQLScanConcurrency)))
+	tk.MustQuery("select @@tidb_query_cop_store_limit;").Check(testkit.Rows("15"))
 
 	tk.MustQuery("select @@tidb_index_serial_scan_concurrency;").Check(testkit.Rows(strconv.Itoa(vardef.DefIndexSerialScanConcurrency)))
 
@@ -1578,6 +1630,7 @@ func TestSetConcurrency(t *testing.T) {
 	require.Equal(t, vardef.DefTiDBStreamAggConcurrency, vars.StreamAggConcurrency())
 	require.Equal(t, vardef.DefExecutorConcurrency, vars.ProjectionConcurrency())
 	require.Equal(t, vardef.DefDistSQLScanConcurrency, vars.DistSQLScanConcurrency())
+	require.Equal(t, 15, vars.QueryCopStoreLimit)
 
 	// test setting deprecated variables
 	warnTpl := "Warning 1287 '%s' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead"
@@ -1616,9 +1669,23 @@ func TestSetConcurrency(t *testing.T) {
 	tk.MustQuery(fmt.Sprintf("select @@%s;", vardef.TiDBDistSQLScanConcurrency)).Check(testkit.Rows("1"))
 	require.Equal(t, 1, vars.DistSQLScanConcurrency())
 
+	tk.MustExec(fmt.Sprintf("set @@%s=8;", vardef.TiDBQueryCopStoreLimit))
+	tk.MustQuery(fmt.Sprintf("select @@%s;", vardef.TiDBQueryCopStoreLimit)).Check(testkit.Rows("8"))
+	require.Equal(t, 8, vars.QueryCopStoreLimit)
+
 	tk.MustExec("set @@tidb_index_serial_scan_concurrency=4")
 	tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1287 The 'tidb_index_serial_scan_concurrency' variable is deprecated. Sequential scans follow 'tidb_executor_concurrency', and index statistics collection uses 'tidb_analyze_distsql_scan_concurrency'."))
 	tk.MustQuery("select @@tidb_index_serial_scan_concurrency;").Check(testkit.Rows("4"))
+
+	// tidb_merge_partition_stats_concurrency is deprecated: setting to 1 is silent, other values warn, value always stays 1.
+	tk.MustExec("set @@tidb_merge_partition_stats_concurrency=1")
+	tk.MustQuery("show warnings").Check(testkit.Rows())
+	tk.MustQuery("select @@tidb_merge_partition_stats_concurrency").Check(testkit.Rows("1"))
+	tk.MustExec("set @@tidb_merge_partition_stats_concurrency=4")
+	tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1287 tidb_merge_partition_stats_concurrency is deprecated: the merge no longer runs concurrently, so this setting has no effect. Kept for backward compatibility."))
+	tk.MustQuery("select @@tidb_merge_partition_stats_concurrency").Check(testkit.Rows("1"))
+	// Global getter is overridden too, a stale persisted non-1 value must not leak through.
+	tk.MustQuery("select @@global.tidb_merge_partition_stats_concurrency").Check(testkit.Rows("1"))
 
 	// test setting deprecated value unset
 	tk.MustExec("set @@tidb_index_lookup_concurrency=-1;")
@@ -1958,4 +2025,99 @@ func TestSetTiDBServiceScopeCaseInsensitive(t *testing.T) {
 	require.Equal(t, "background", vardef.ServiceScope.Load())
 	require.Equal(t, "background", config.GetGlobalConfig().Instance.TiDBServiceScope)
 	tk.MustQuery("select role from mysql.dist_framework_meta where host=':4000'").Check(testkit.Rows("background"))
+}
+
+func TestSetCloudStorageURICredentialsFilePrivilege(t *testing.T) {
+	// Stop at validation so an allowed assignment never opens a file or connects to GCS.
+	reachedValidation := errors.New("reached storage validation")
+	original := variable.ValidateCloudStorageURI
+	variable.ValidateCloudStorageURI = func(context.Context, string) error { return reachedValidation }
+	t.Cleanup(func() { variable.ValidateCloudStorageURI = original })
+
+	const setURI = "SET GLOBAL tidb_cloud_storage_uri = "
+	const withFile = setURI + "'gcs://sort?Credentials_File=private-credentials.json'"
+	for _, mode := range []string{"disabled", "v1", "v2"} {
+		t.Run(mode, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			admin := testkit.NewTestKit(t, store)
+			admin.MustExec("create user 'setter'@'localhost'")
+			admin.MustExec("grant SYSTEM_VARIABLES_ADMIN on *.* to 'setter'@'localhost'")
+			tk := testkit.NewTestKit(t, store)
+			require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "setter", Hostname: "localhost"}, nil, nil, nil))
+
+			switch mode {
+			case "v1":
+				admin.MustExec("grant RESTRICTED_VARIABLES_ADMIN, FILE on *.* to 'setter'@'localhost'")
+				semv1.Enable()
+				t.Cleanup(semv1.Disable)
+			case "v2":
+				require.NoError(t, semv2.EnableBy(&semv2.Config{TiDBVersion: "v0.0.0"}))
+				t.Cleanup(semv2.Disable)
+			}
+			require.ErrorIs(t, tk.ExecToErr(setURI+"'gs://sort?credentials-file='"), reachedValidation)
+			require.ErrorIs(t, tk.ExecToErr(setURI+"'s3://sort?credentials-file=ignored'"), reachedValidation)
+			tk.MustExec(setURI + "''")
+
+			err := tk.ExecToErr(withFile)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "private-credentials.json")
+			if mode == "v1" {
+				require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
+				require.ErrorContains(t, err, "with credentials-file")
+				return
+			}
+			require.ErrorIs(t, err, plannererrors.ErrSpecificAccessDenied)
+			require.ErrorContains(t, err, "FILE")
+			admin.MustExec("grant FILE on *.* to 'setter'@'localhost'")
+			require.ErrorIs(t, tk.ExecToErr(withFile), reachedValidation)
+		})
+	}
+}
+
+func TestSetVariableWithoutPrivilegeManager(t *testing.T) {
+	t.Run("sem v2 read-only variable", func(t *testing.T) {
+		require.NoError(t, semv2.EnableBy(&semv2.Config{
+			Version:     "1.0",
+			TiDBVersion: "v0.0.0",
+			RestrictedVariables: []semv2.VariableRestriction{
+				{Name: vardef.TiDBEnable1PC, Readonly: true},
+				{Name: vardef.TiDBEnableAsyncCommit, Readonly: true},
+			},
+		}))
+		t.Cleanup(semv2.Disable)
+
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+
+		// Internal sessions, such as the sessions used by the TTL job manager, have
+		// no privilege manager bound. Setting a variable which is read-only under SEM
+		// must not panic for them, otherwise those internal workers cannot work.
+		privilege.BindPrivilegeManager(tk.Session(), nil)
+		tk.MustExec("set tidb_enable_1pc=ON")
+		tk.MustExec("set tidb_enable_async_commit=ON")
+	})
+
+	t.Run("variable requiring dynamic privileges", func(t *testing.T) {
+		sysVarName := "executor_test_dynamic_privileges"
+		variable.RegisterSysVar(&variable.SysVar{
+			Scope:    vardef.ScopeGlobal | vardef.ScopeSession,
+			Name:     sysVarName,
+			Value:    "1",
+			MinValue: 0,
+			MaxValue: 100,
+			Type:     vardef.TypeInt,
+			RequireDynamicPrivileges: func(_ bool, _ bool) []string {
+				return []string{"TEST_DYNAMIC_PRIVILEGE"}
+			},
+		})
+		t.Cleanup(func() { variable.UnregisterSysVar(sysVarName) })
+
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+
+		// Same as above: the nil privilege manager must be skipped instead of
+		// dereferenced when the variable requires dynamic privileges.
+		privilege.BindPrivilegeManager(tk.Session(), nil)
+		tk.MustExec("set @@" + sysVarName + "=2")
+	})
 }

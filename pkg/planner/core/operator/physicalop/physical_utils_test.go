@@ -20,13 +20,17 @@ import (
 
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
+	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/mock"
+	"github.com/pingcap/tipb/go-tipb"
 	"github.com/stretchr/testify/require"
 )
 
@@ -118,6 +122,99 @@ func TestTryToGetMppHashAggsForMaxMinCount(t *testing.T) {
 	}
 }
 
+func TestStorageEngineUsage(t *testing.T) {
+	// A single reader reports the engine of its own StoreType. A kv.TiDB reader
+	// (cluster / memory tables) is a TiDB-side read and counts as neither engine.
+	single := []struct {
+		name       string
+		plan       base.PhysicalPlan
+		hasTiKV    bool
+		hasTiFlash bool
+	}{
+		{"tableReader-tikv", &PhysicalTableReader{StoreType: kv.TiKV}, true, false},
+		{"tableReader-tiflash", &PhysicalTableReader{StoreType: kv.TiFlash}, false, true},
+		{"tableReader-tidb", &PhysicalTableReader{StoreType: kv.TiDB}, false, false},
+		{"indexReader", &PhysicalIndexReader{}, true, false},
+		{"indexLookUpReader", &PhysicalIndexLookUpReader{}, true, false},
+		{"pointGet", &PointGetPlan{}, true, false},
+		{"batchPointGet", &BatchPointGetPlan{}, true, false},
+	}
+	for _, c := range single {
+		hasTiKV, hasTiFlash := StorageEngineUsage(c.plan)
+		require.Equal(t, c.hasTiKV, hasTiKV, "%s hasTiKV", c.name)
+		require.Equal(t, c.hasTiFlash, hasTiFlash, "%s hasTiFlash", c.name)
+	}
+
+	// A plan joining a TiFlash read with a TiDB-side (cluster-table) read must
+	// not register as a TiKV/TiFlash mix: there is no TiKV read to arm against.
+	flashAndTiDB := &PhysicalHashJoin{}
+	flashAndTiDB.SetChildren(&PhysicalTableReader{StoreType: kv.TiFlash}, &PhysicalTableReader{StoreType: kv.TiDB})
+	hasTiKV, hasTiFlash := StorageEngineUsage(flashAndTiDB)
+	require.False(t, hasTiKV)
+	require.True(t, hasTiFlash)
+
+	// A genuine TiKV/TiFlash mix reports both.
+	flashAndTiKV := &PhysicalHashJoin{}
+	flashAndTiKV.SetChildren(&PhysicalTableReader{StoreType: kv.TiFlash}, &PhysicalTableReader{StoreType: kv.TiKV})
+	hasTiKV, hasTiFlash = StorageEngineUsage(flashAndTiKV)
+	require.True(t, hasTiKV)
+	require.True(t, hasTiFlash)
+}
+
+func TestHasSingleScanIndexJoin(t *testing.T) {
+	// newIndexJoin wires an index join with the inner side on child 1, the
+	// layout the planner produces for a right-side inner.
+	newIndexJoin := func(inner base.PhysicalPlan) *PhysicalIndexJoin {
+		ij := &PhysicalIndexJoin{}
+		ij.InnerChildIdx = 1
+		ij.SetChildren(&PhysicalTableReader{StoreType: kv.TiFlash}, inner)
+		return ij
+	}
+	// A Selection wrapping the inner reader must not hide it.
+	wrapped := &PhysicalSelection{}
+	wrapped.SetChildren(&PhysicalTableReader{StoreType: kv.TiKV})
+
+	inners := []struct {
+		name       string
+		inner      base.PhysicalPlan
+		singleScan bool
+	}{
+		{"handle-probe", &PhysicalTableReader{StoreType: kv.TiKV}, true},
+		{"covering-index", &PhysicalIndexReader{}, true},
+		{"wrapped-handle-probe", wrapped, true},
+		{"double-read", &PhysicalIndexLookUpReader{}, false},
+		{"index-merge", &PhysicalIndexMergeReader{}, false},
+		{"tiflash-reader", &PhysicalTableReader{StoreType: kv.TiFlash}, false},
+	}
+	for _, c := range inners {
+		require.Equal(t, c.singleScan, HasSingleScanIndexJoin(newIndexJoin(c.inner)), c.name)
+	}
+
+	// The hash and merge variants embed PhysicalIndexJoin by value, so they must
+	// be recognised too.
+	hashJoin := &PhysicalIndexHashJoin{PhysicalIndexJoin: *newIndexJoin(&PhysicalIndexReader{})}
+	require.True(t, HasSingleScanIndexJoin(hashJoin))
+	mergeJoin := &PhysicalIndexMergeJoin{PhysicalIndexJoin: *newIndexJoin(&PhysicalIndexReader{})}
+	require.True(t, HasSingleScanIndexJoin(mergeJoin))
+
+	// Only the inner side counts: a single-scan reader on the outer side of a
+	// double-reading index join is not the access method being protected.
+	outerSingleScan := &PhysicalIndexJoin{}
+	outerSingleScan.InnerChildIdx = 1
+	outerSingleScan.SetChildren(&PhysicalTableReader{StoreType: kv.TiKV}, &PhysicalIndexLookUpReader{})
+	require.False(t, HasSingleScanIndexJoin(outerSingleScan))
+
+	// A plan without any index join reports false, and one buried under other
+	// operators is still found.
+	plainJoin := &PhysicalHashJoin{}
+	plainJoin.SetChildren(&PhysicalTableReader{StoreType: kv.TiKV}, &PhysicalIndexReader{})
+	require.False(t, HasSingleScanIndexJoin(plainJoin))
+	buried := &PhysicalHashAgg{}
+	buried.SetChildren(newIndexJoin(&PhysicalIndexReader{}))
+	require.True(t, HasSingleScanIndexJoin(buried))
+	require.False(t, HasSingleScanIndexJoin(nil))
+}
+
 func TestFlattenTreePushDownPlan(t *testing.T) {
 	//  Though the below tree is not a valid plan tree, it is only used to test the FlattenTreePushDownPlan function.
 	//	         Limit1
@@ -156,4 +253,118 @@ func TestFlattenTreePushDownPlan(t *testing.T) {
 	require.Equal(t, 2, len(m))
 	require.Equal(t, 6, m[2])
 	require.Equal(t, 5, m[3])
+}
+
+func TestMatchItems(t *testing.T) {
+	ctx := mock.NewContext()
+	newCol := func() *expression.Column {
+		return &expression.Column{UniqueID: ctx.GetSessionVars().AllocPlanColumnID(), RetType: types.NewFieldType(mysql.TypeLonglong)}
+	}
+	a, b := newCol(), newCol()
+	isNullA := expression.NewFunctionInternal(ctx.GetExprCtx(), ast.IsNull, types.NewFieldType(mysql.TypeTiny), a)
+	aPlus1 := expression.NewFunctionInternal(ctx.GetExprCtx(), ast.Plus, types.NewFieldType(mysql.TypeLonglong), a, expression.NewOne())
+	prop := func(items ...property.SortItem) *property.PhysicalProperty {
+		return &property.PhysicalProperty{SortItems: items}
+	}
+	by := func(expr expression.Expression, desc bool) *util.ByItems {
+		return &util.ByItems{Expr: expr, Desc: desc}
+	}
+
+	cases := []struct {
+		prop  *property.PhysicalProperty
+		items []*util.ByItems
+		match bool
+	}{
+		// An empty property matches anything, even non-column items.
+		{prop(), []*util.ByItems{by(aPlus1, false)}, true},
+		{prop(property.SortItem{Col: a}), []*util.ByItems{by(a, false), by(aPlus1, false)}, true},
+		{prop(property.SortItem{Col: a}), []*util.ByItems{by(a, true)}, false},
+		{prop(property.SortItem{Col: a}, property.SortItem{Col: b}), []*util.ByItems{by(a, false)}, false},
+		{prop(property.SortItem{Col: a}), []*util.ByItems{by(aPlus1, false)}, false},
+		// `ISNULL(a), a` with the same direction is a NULLs-high order on a.
+		{prop(property.SortItem{Col: a, NullsHigh: true}), []*util.ByItems{by(isNullA, false), by(a, false)}, true},
+		{prop(property.SortItem{Col: a, Desc: true, NullsHigh: true}, property.SortItem{Col: b}),
+			[]*util.ByItems{by(isNullA, true), by(a, true), by(b, false)}, true},
+		// `ISNULL(a) DESC, a` keeps NULLs low, which is the plain order on a.
+		{prop(property.SortItem{Col: a}), []*util.ByItems{by(isNullA, true), by(a, false)}, true},
+		{prop(property.SortItem{Col: a, NullsHigh: true}), []*util.ByItems{by(isNullA, true), by(a, false)}, false},
+		// NullsHigh must not match a plain column item.
+		{prop(property.SortItem{Col: a, NullsHigh: true}), []*util.ByItems{by(a, false)}, false},
+		{prop(property.SortItem{Col: a}), []*util.ByItems{by(isNullA, false), by(a, false)}, false},
+	}
+	for i, c := range cases {
+		require.Equal(t, c.match, MatchItems(c.prop, c.items), "case %d", i)
+	}
+}
+
+// TestFTSHandleRangeAndTopK checks the physical boundary after range extraction
+// has consumed a handle predicate and left TableFilters empty.
+func TestFTSHandleRangeAndTopK(t *testing.T) {
+	ctx := mock.NewContext()
+	column := &expression.Column{ID: 1, UniqueID: 1, RetType: types.NewFieldType(mysql.TypeLonglong)}
+	handleCond := expression.NewFunctionInternal(ctx.GetExprCtx(), ast.EQ,
+		types.NewFieldType(mysql.TypeTiny), column, expression.NewInt64Const(42))
+	searchColumn := &expression.Column{ID: 2, UniqueID: 2, RetType: types.NewFieldType(mysql.TypeVarchar)}
+	parserArg, err := expression.NewFTSParserArg(nil)
+	require.NoError(t, err)
+	search := expression.NewFunctionInternal(ctx.GetExprCtx(), ast.FTSMatchWord,
+		types.NewFieldType(mysql.TypeDouble), expression.NewStrConst("foo"), searchColumn, parserArg)
+	topK := uint32(10)
+	query := &tipb.FTSQueryInfo{IndexId: 3, TopK: &topK}
+	pkInfo := &model.ColumnInfo{ID: 1, FieldType: *column.RetType.Clone()}
+	pkInfo.AddFlag(mysql.PriKeyFlag)
+	ds := logicalop.DataSource{
+		TableInfo:  &model.TableInfo{ID: 1, PKIsHandle: true, Columns: []*model.ColumnInfo{pkInfo}},
+		TableStats: &property.StatsInfo{RowCount: 100},
+	}.Init(ctx, 0)
+	ds.SetSchema(expression.NewSchema(column, searchColumn))
+	ds.SetStats(&property.StatsInfo{RowCount: 8})
+	for _, tc := range []struct {
+		name                         string
+		handle, covered, tableFilter bool
+		wantTopK                     uint32
+	}{
+		{"search only", false, false, false, 10},
+		{"uncovered handle consumed by range", true, false, false, ^uint32(0)},
+		{"handle also covered by inverted query", true, true, false, 10},
+		{"table recheck", false, false, true, ^uint32(0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := &util.AccessPath{Index: &model.IndexInfo{ID: 3},
+				CountAfterAccess: 10, CountAfterIndex: 10, StoreType: kv.TiFlash,
+				IsIntHandlePath: true, AccessConds: []expression.Expression{search}, FTSQueryInfo: query,
+			}
+			ds.PushedDownConds = []expression.Expression{search}
+			var handleConds []expression.Expression
+			if tc.handle {
+				handleConds = []expression.Expression{handleCond}
+				ds.PushedDownConds = append(ds.PushedDownConds, handleCond)
+			}
+			if tc.covered {
+				path.AccessConds = append(path.AccessConds, handleCond.Clone())
+			}
+			if tc.tableFilter {
+				path.TableFilters = []expression.Expression{handleCond}
+			}
+			path = path.Clone()
+			scan, _, err := GetOriginalPhysicalTableScan(ds, &property.PhysicalProperty{ExpectedCnt: math.MaxFloat64}, path, false)
+			require.NoError(t, err)
+			require.Equal(t, handleConds, scan.AccessCondition)
+			for _, cond := range scan.AccessCondition {
+				require.False(t, expression.ContainsFullTextSearchFn(cond))
+			}
+			require.False(t, path.IsTiFlashSimpleTablePath())
+			require.Equal(t, float64(10), scan.StatsInfo().RowCount)
+			limited, _, err := GetOriginalPhysicalTableScan(ds, &property.PhysicalProperty{ExpectedCnt: 4}, path, false)
+			require.NoError(t, err)
+			require.Equal(t, float64(5), limited.StatsInfo().RowCount, "limit costing must use the access count")
+			require.Equal(t, path.CountAfterAccess, path.CountAfterIndex, "there is no separate index selection stage")
+			require.Equal(t, float64(10), path.CountAfterIndex)
+			require.NotSame(t, query, path.FTSQueryInfo)
+			actual := scan.UsedColumnarIndexes[0].QueryInfo.GetFtsQueryInfo()
+			require.Equal(t, tc.wantTopK, actual.GetTopK())
+			require.NotSame(t, query, actual)
+			require.Equal(t, uint32(10), query.GetTopK(), "costing one path must not change another path's candidate")
+		})
+	}
 }

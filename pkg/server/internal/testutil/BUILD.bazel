@@ -2,7 +2,11 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library")
 
 go_library(
     name = "testutil",
-    srcs = ["testutil.go"],
+    srcs = [
+        "conn.go",
+        "testutil.go",
+    ],
     importpath = "github.com/pingcap/tidb/pkg/server/internal/testutil",
     visibility = ["//pkg/server:__subpackages__"],
+    deps = ["@com_github_stretchr_testify//require"],
 )

@@ -920,6 +920,9 @@ func (cli *TestServerClient) RunTestLoadDataWithColumnList(t *testing.T, _ *serv
 		db.MustExec("create table t66 (id int primary key,k int,c varchar(10),dt date,vv char(1),ts datetime)")
 		db.MustExec(fmt.Sprintf("LOAD DATA LOCAL INFILE '%s' INTO TABLE t66 FIELDS TERMINATED BY ',' ENCLOSED BY '\\\"' IGNORE 1 LINES (k,id,c,dt,vv,ts) with thread=1", path))
 		rows := db.MustQuery("select * from t66")
+		defer func() {
+			require.NoError(t, rows.Close())
+		}()
 		var (
 			id sql.NullString
 			k  sql.NullString
@@ -957,6 +960,9 @@ func (cli *TestServerClient) RunTestLoadDataWithColumnList(t *testing.T, _ *serv
 		db.MustExec("create table t66 (id int primary key,k int,c varchar(10),dt date,vv char(1),ts datetime)")
 		db.MustExec(fmt.Sprintf("LOAD DATA LOCAL INFILE '%s' INTO TABLE t66 FIELDS TERMINATED BY ',' ENCLOSED BY '\\\"' IGNORE 1 LINES (k,id,c) with thread=1", path))
 		rows := db.MustQuery("select * from t66")
+		defer func() {
+			require.NoError(t, rows.Close())
+		}()
 		var (
 			id sql.NullString
 			k  sql.NullString
@@ -995,6 +1001,9 @@ func (cli *TestServerClient) RunTestLoadDataWithColumnList(t *testing.T, _ *serv
 		// We modify the upper case and lower case in the column list to test the case-insensitivity
 		db.MustExec(fmt.Sprintf("LOAD DATA LOCAL INFILE '%s' INTO TABLE t66 FIELDS TERMINATED BY ',' ENCLOSED BY '\\\"' IGNORE 1 LINES (K,Id,c,dT,Vv,Ts) with thread=1", path))
 		rows := db.MustQuery("select * from t66")
+		defer func() {
+			require.NoError(t, rows.Close())
+		}()
 		var (
 			id sql.NullString
 			k  sql.NullString
@@ -1114,6 +1123,7 @@ func (cli *TestServerClient) RunTestLoadDataInTransaction(t *testing.T) {
 			require.NoError(t, err)
 			rows, _ := txn.Query("select * from t")
 			cli.CheckRows(t, rows, "1")
+			require.NoError(t, txn.Rollback())
 		},
 	)
 
@@ -1301,7 +1311,8 @@ func (cli *TestServerClient) RunTestLoadData(t *testing.T, server *server.Server
 		err = rows.Scan(&a, &bb, &cc)
 		require.NoError(t, err)
 		require.Empty(t, a)
-		require.Empty(t, bb.String)
+		require.True(t, bb.Valid)
+		require.Equal(t, "default value", bb.String)
 		require.Equal(t, 1, cc)
 		require.Truef(t, rows.Next(), "unexpected data")
 		err = rows.Scan(&a, &b, &cc)
@@ -1848,6 +1859,9 @@ func (cli *TestServerClient) RunTestErrorCode(t *testing.T) {
 		// Schema errors
 		txn2, err := dbt.GetDB().Begin()
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, txn2.Rollback())
+		}()
 		_, err = txn2.Exec("use db_not_exists;")
 		checkErrorCode(t, err, errno.ErrBadDB)
 		_, err = txn2.Exec("select * from tbl_not_exists;")
@@ -2273,6 +2287,7 @@ func (cli *TestServerClient) RunTestMultiStatements(t *testing.T) {
 		} else {
 			require.Fail(t, "no database() result")
 		}
+		require.NoError(t, rows.Close())
 		// Because no DB is selected, if the use multistmtuse is not successful, then
 		// the create table + drop table statements will return errors.
 		dbt.MustExec("CREATE DATABASE multistmtuse")
@@ -2289,6 +2304,86 @@ func (cli *TestServerClient) RunTestMultiStatements(t *testing.T) {
 		rs = dbt.MustQuery("update t set b = 2 where a = 1; select 1;")
 		rs.Close()
 		dbt.MustExec("commit;")
+	})
+}
+
+func (cli *TestServerClient) RunTestNonPreparedPlanCacheMultiStatements(t *testing.T) {
+	cli.RunTestsOnNewDB(t, func(config *mysql.Config) {
+		config.Params["multiStatements"] = "true"
+	}, "NonPreparedPlanCacheMultiStatements", func(dbt *testkit.DBTestKit) {
+		dbt.MustExec("CREATE TABLE test (id INT, value INT)")
+		dbt.MustExec("INSERT INTO test VALUES (1, 5)")
+		dbt.MustExec("SET tidb_enable_non_prepared_plan_cache = ON")
+
+		// Non-prepared plan cache works for standalone statements.
+		rows := dbt.MustQuery("SELECT value FROM test WHERE value < 6")
+		cli.CheckRows(t, rows, "5")
+		require.NoError(t, rows.Close())
+		rows = dbt.MustQuery("SELECT value FROM test WHERE value < 7")
+		cli.CheckRows(t, rows, "5")
+		require.NoError(t, rows.Close())
+		rows = dbt.MustQuery("SELECT @@last_plan_from_cache")
+		cli.CheckRows(t, rows, "1")
+		require.NoError(t, rows.Close())
+
+		// The same cacheable statement shape can use the non-prepared plan cache
+		// when it is sent as part of one multi-statement request.
+		rows = dbt.MustQuery("SELECT value FROM test WHERE value < 8; SELECT value FROM test WHERE value < 9")
+		var value int
+		for i := range 2 {
+			require.True(t, rows.Next())
+			require.NoError(t, rows.Scan(&value))
+			require.Equal(t, 5, value)
+			require.False(t, rows.Next())
+			require.NoError(t, rows.Err())
+			require.Equal(t, i == 0, rows.NextResultSet())
+		}
+		require.NoError(t, rows.Close())
+		rows = dbt.MustQuery("SELECT @@last_plan_from_cache")
+		cli.CheckRows(t, rows, "1")
+		require.NoError(t, rows.Close())
+
+		// The multi-statement flag must not leak to the next request.
+		rows = dbt.MustQuery("SELECT value FROM test WHERE value < 10")
+		cli.CheckRows(t, rows, "5")
+		require.NoError(t, rows.Close())
+		rows = dbt.MustQuery("SELECT @@last_plan_from_cache")
+		cli.CheckRows(t, rows, "1")
+		require.NoError(t, rows.Close())
+	})
+}
+
+func (cli *TestServerClient) RunTestNonPreparedPlanCacheMultiStatementsPointGet(t *testing.T) {
+	cli.RunTestsOnNewDB(t, func(config *mysql.Config) {
+		config.Params["multiStatements"] = "true"
+	}, "NonPreparedPlanCacheMultiStatementsPointGet", func(dbt *testkit.DBTestKit) {
+		dbt.MustExec("CREATE TABLE test (id INT PRIMARY KEY, value INT)")
+		dbt.MustExec("INSERT INTO test VALUES (1, 10), (2, 20)")
+		dbt.MustExec("SET tidb_enable_non_prepared_plan_cache = ON")
+		dbt.MustExec("BEGIN OPTIMISTIC")
+		defer dbt.MustExec("ROLLBACK")
+
+		// Activate the transaction so the following multi-statement request
+		// prebuilds a PointGet plan for each statement.
+		rows := dbt.MustQuery("SELECT COUNT(*) FROM test")
+		cli.CheckRows(t, rows, "2")
+		require.NoError(t, rows.Close())
+
+		rows = dbt.MustQuery("SELECT value FROM test WHERE id = 1; SELECT value FROM test WHERE id = 2")
+		for i, expected := range []int{10, 20} {
+			var value int
+			require.True(t, rows.Next())
+			require.NoError(t, rows.Scan(&value))
+			require.Equal(t, expected, value)
+			require.False(t, rows.Next())
+			require.NoError(t, rows.Err())
+			require.Equal(t, i == 0, rows.NextResultSet())
+		}
+		require.NoError(t, rows.Close())
+
+		rows = dbt.MustQuery("SELECT @@last_plan_from_cache")
+		cli.CheckRows(t, rows, "0")
+		require.NoError(t, rows.Close())
 	})
 }
 
@@ -2675,6 +2770,9 @@ func (cli *TestServerClient) RunTestSQLModeIsLoadedBeforeQuery(t *testing.T) {
 
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 		_, err = conn.ExecContext(ctx, "set global sql_mode='NO_BACKSLASH_ESCAPES';")
 		require.NoError(t, err)
 		_, err = conn.ExecContext(ctx, `
@@ -2688,10 +2786,16 @@ func (cli *TestServerClient) RunTestSQLModeIsLoadedBeforeQuery(t *testing.T) {
 		// use another new connection
 		conn1, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn1.Close())
+		}()
 		_, err = conn1.ExecContext(ctx, "insert into t1 values (1, 'ab\\\\c');")
 		require.NoError(t, err)
 		result, err := conn1.QueryContext(ctx, "select t from t1 where id = 1;")
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, result.Close())
+		}()
 		require.True(t, result.Next())
 		var tStr string
 		require.NoError(t, result.Scan(&tStr))
@@ -2825,6 +2929,9 @@ func (cli *TestServerClient) RunTestConnectionCount(t *testing.T) {
 		ctx := context.Background()
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 		resourceGroupConnCountReached(t, "default", 1.0)
 		// Now set the resource group to `test`
 		_, err = conn.ExecContext(ctx, "set resource group test")
@@ -2835,6 +2942,9 @@ func (cli *TestServerClient) RunTestConnectionCount(t *testing.T) {
 		// Encode the session state
 		rows, err := conn.QueryContext(ctx, "show session_states")
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, rows.Close())
+		}()
 		var sessionStates, signInfo string
 		rows.Next()
 		err = rows.Scan(&sessionStates, &signInfo)
@@ -2864,16 +2974,25 @@ func (cli *TestServerClient) RunTestTypeAndCharsetOfSendLongData(t *testing.T) {
 
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 		_, err = conn.ExecContext(ctx, "CREATE TABLE t (j JSON);")
 		require.NoError(t, err)
 
 		str := `"` + strings.Repeat("a", 1024) + `"`
 		stmt, err := conn.PrepareContext(ctx, "INSERT INTO t VALUES (cast(? as JSON));")
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, stmt.Close())
+		}()
 		_, err = stmt.ExecContext(ctx, str)
 		require.NoError(t, err)
 		result, err := conn.QueryContext(ctx, "SELECT j FROM t;")
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, result.Close())
+		}()
 
 		for result.Next() {
 			var j string
@@ -2895,6 +3014,9 @@ func (cli *TestServerClient) RunTestTypeAndCharsetOfSendLongData(t *testing.T) {
 
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 		_, err = conn.ExecContext(ctx, "drop table t")
 		require.NoError(t, err)
 		_, err = conn.ExecContext(ctx, "CREATE TABLE t (t TEXT);")
@@ -2902,11 +3024,17 @@ func (cli *TestServerClient) RunTestTypeAndCharsetOfSendLongData(t *testing.T) {
 
 		stmt, err := conn.PrepareContext(ctx, "INSERT INTO t VALUES (?);")
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, stmt.Close())
+		}()
 		_, err = stmt.ExecContext(ctx, gbkStr)
 		require.NoError(t, err)
 
 		result, err := conn.QueryContext(ctx, "SELECT * FROM t;")
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, result.Close())
+		}()
 
 		for result.Next() {
 			var txt string
@@ -2924,7 +3052,8 @@ func (cli *TestServerClient) getNewDB(t *testing.T, overrider configOverrider) *
 }
 
 func MustExec(ctx context.Context, t *testing.T, conn *sql.Conn, sql string) {
-	_, err := conn.QueryContext(ctx, sql)
+	t.Helper()
+	_, err := conn.ExecContext(ctx, sql)
 	require.NoError(t, err)
 }
 
@@ -2955,6 +3084,9 @@ func (cli *TestServerClient) RunTestIssue53634(t *testing.T) {
 
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 		MustExec(ctx, t, conn, "create database test_db_state default charset utf8 default collate utf8_bin")
 		MustExec(ctx, t, conn, "use test_db_state")
 		MustExec(ctx, t, conn, `CREATE TABLE stock (
@@ -2991,6 +3123,9 @@ func (cli *TestServerClient) RunTestIssue54254(t *testing.T) {
 
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 		MustExec(ctx, t, conn, "create database test_db_state default charset utf8 default collate utf8_bin")
 		MustExec(ctx, t, conn, "use test_db_state")
 		MustExec(ctx, t, conn, `CREATE TABLE stock (
@@ -3037,10 +3172,19 @@ func runTestInSchemaState(
 	conn1, err := dbt.GetDB().Conn(ctx)
 	require.NoError(t, err)
 	defer func() {
+		require.NoError(t, conn1.Close())
 		err := dbt.GetDB().Close()
 		require.NoError(t, err)
 	}()
 	MustExec(ctx, t, conn1, "use test_db_state")
+
+	// Keep statements open through the DDL callback, then close them before conn1.
+	var preparedStmts []*sql.Stmt
+	defer func() {
+		for i := len(preparedStmts) - 1; i >= 0; i-- {
+			require.NoError(t, preparedStmts[i].Close())
+		}
+	}()
 
 	for i, sqlWithErr := range sqlWithErrs {
 		// Start the test txn.
@@ -3055,6 +3199,7 @@ func runTestInSchemaState(
 			// UPDATE stock SET c = ?, d = 'z' WHERE a= ? AND b = 'b'
 			stmt, err := conn1.PrepareContext(ctx, sqlWithErr.sql)
 			require.NoError(t, err)
+			preparedStmts = append(preparedStmts, stmt)
 			sqlWithErr.stmt = stmt
 			sqlWithErrs[i] = sqlWithErr
 		}

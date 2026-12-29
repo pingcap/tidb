@@ -17,6 +17,7 @@ package ddl
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -87,6 +88,26 @@ func (s *JobSubmitter) submitLoop() {
 
 // addBatchDDLJobs gets global job IDs and puts the DDL jobs in the DDL queue.
 func (s *JobSubmitter) addBatchDDLJobs(jobWs []*JobWrapper) {
+	// BDR denies storage class interval recalculation, and a denied job fails
+	// its whole batch, so these background jobs are submitted apart from user
+	// DDL.
+	if recalcJobWs, otherJobWs := splitStorageClassIntervalRecalcJobs(jobWs); len(recalcJobWs) > 0 && len(otherJobWs) > 0 {
+		s.addBatchDDLJobs(otherJobWs)
+		s.addBatchDDLJobs(recalcJobWs)
+		return
+	}
+	// A job creating an affinity table group fails if it would use up the global
+	// ID budget. Submit it alone so that it does not fail other jobs.
+	if i := slices.IndexFunc(jobWs, func(jobW *JobWrapper) bool {
+		return jobW.Type == model.ActionCreateAffinityTableGroup
+	}); i >= 0 && len(jobWs) > 1 {
+		for _, part := range [][]*JobWrapper{jobWs[:i], jobWs[i : i+1], jobWs[i+1:]} {
+			if len(part) > 0 {
+				s.addBatchDDLJobs(part)
+			}
+		}
+		return
+	}
 	startTime := time.Now()
 	var (
 		err   error
@@ -121,13 +142,29 @@ func (s *JobSubmitter) addBatchDDLJobs(jobWs []*JobWrapper) {
 		zap.Bool("fast_create", fastCreate))
 }
 
+func splitStorageClassIntervalRecalcJobs(jobWs []*JobWrapper) (recalcJobWs, otherJobWs []*JobWrapper) {
+	for _, jobW := range jobWs {
+		if jobW.Type == model.ActionRecalculateStorageClassInterval {
+			recalcJobWs = append(recalcJobWs, jobW)
+		} else {
+			otherJobWs = append(otherJobWs, jobW)
+		}
+	}
+	return recalcJobWs, otherJobWs
+}
+
 // mergeCreateTableJobs merges CreateTable jobs to CreateTables.
 func mergeCreateTableJobs(jobWs []*JobWrapper) ([]*JobWrapper, error) {
 	if len(jobWs) <= 1 {
 		return jobWs, nil
 	}
 	resJobWs := make([]*JobWrapper, 0, len(jobWs))
-	mergeableJobWs := make(map[string][]*JobWrapper, len(jobWs))
+	type mergeKey struct {
+		schema              string
+		checkSchemaReadOnly bool
+		defaultWeekFormat   string
+	}
+	mergeableJobWs := make(map[mergeKey][]*JobWrapper, len(jobWs))
 	for _, jobW := range jobWs {
 		// we don't merge jobs with ID pre-allocated.
 		if jobW.Type != model.ActionCreateTable || jobW.IDAllocated {
@@ -140,8 +177,14 @@ func mergeCreateTableJobs(jobWs []*JobWrapper) ([]*JobWrapper, error) {
 			resJobWs = append(resJobWs, jobW)
 			continue
 		}
-		// CreateTables only support tables of same schema now.
-		mergeableJobWs[jobW.Job.SchemaName] = append(mergeableJobWs[jobW.Job.SchemaName], jobW)
+		// The merged job keeps the first job's SessionVars, so its captured week
+		// mode must describe every CREATE in the batch.
+		key := mergeKey{
+			schema:              jobW.SchemaName,
+			checkSchemaReadOnly: jobW.CheckSchemaReadOnly,
+			defaultWeekFormat:   jobW.SessionVars[vardef.DefaultWeekFormat],
+		}
+		mergeableJobWs[key] = append(mergeableJobWs[key], jobW)
 	}
 
 	for schema, jobs := range mergeableJobWs {
@@ -160,7 +203,7 @@ func mergeCreateTableJobs(jobWs []*JobWrapper) ([]*JobWrapper, error) {
 				return nil, err
 			}
 			start += batchSize
-			logutil.DDLLogger().Info("merge create table jobs", zap.String("schema", schema),
+			logutil.DDLLogger().Info("merge create table jobs", zap.String("schema", schema.schema),
 				zap.Int("total", total), zap.Int("batch_size", batchSize))
 			resJobWs = append(resJobWs, newJobW)
 		}

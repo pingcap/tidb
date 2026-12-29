@@ -36,6 +36,10 @@ var (
 	ErrResourceGroupExists = dbterror.ClassSchema.NewStd(mysql.ErrResourceGroupExists)
 	// ErrResourceGroupNotExists return for resource group not exists.
 	ErrResourceGroupNotExists = dbterror.ClassSchema.NewStd(mysql.ErrResourceGroupNotExists)
+	// ErrAffinityTableGroupExists return for affinity table group already exists.
+	ErrAffinityTableGroupExists = dbterror.ClassSchema.NewStd(mysql.ErrAffinityTableGroupExists)
+	// ErrAffinityTableGroupNotExists return for affinity table group not exists.
+	ErrAffinityTableGroupNotExists = dbterror.ClassSchema.NewStd(mysql.ErrAffinityTableGroupNotExists)
 	// ErrResourceGroupInvalidBackgroundTaskName return for unknown resource group background task name.
 	ErrResourceGroupInvalidBackgroundTaskName = dbterror.ClassExecutor.NewStd(mysql.ErrResourceGroupInvalidBackgroundTaskName)
 	// ErrResourceGroupInvalidForRole return for invalid resource group for role.
@@ -112,4 +116,6 @@ var (
 	ErrProtectedTableMode = dbterror.ClassSchema.NewStd(mysql.ErrProtectedTableMode)
 	// ErrInvalidTableModeSet returns for invalid TableMode conversion.
 	ErrInvalidTableModeSet = dbterror.ClassSchema.NewStd(mysql.ErrInvalidTableModeSet)
+	// ErrSchemaInReadOnlyMode returns when the schema is in read-only mode.
+	ErrSchemaInReadOnlyMode = dbterror.ErrSchemaInReadOnlyMode
 )

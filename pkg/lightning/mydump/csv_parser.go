@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -50,14 +49,15 @@ type CSVParser struct {
 	blockParser
 	cfg *config.CSVConfig
 
-	comma          []byte
-	quote          []byte
-	newLine        []byte
-	startingBy     []byte
-	escapedBy      string
-	unescapeRegexp *regexp.Regexp
+	comma      []byte
+	quote      []byte
+	newLine    []byte
+	startingBy []byte
+	escapedBy  string
 
-	charsetConvertor *CharsetConvertor
+	charsetConvertor     *CharsetConvertor
+	binaryColumns        []bool
+	resolveBinaryColumns func([]string) []bool
 	// These variables are used with IndexAnyByte to search a byte slice for the
 	// first index which some special character may appear.
 	// quoteByteSet is used inside quoted fields (so the first characters of
@@ -144,7 +144,6 @@ func NewCSVParser(
 	}
 
 	escFlavor := escapeFlavorNone
-	var r *regexp.Regexp
 	if len(cfg.FieldsEscapedBy) > 0 {
 		escFlavor = escapeFlavorMySQL
 		quoteStopSet = append(quoteStopSet, cfg.FieldsEscapedBy[0])
@@ -153,14 +152,13 @@ func NewCSVParser(
 		if !cfg.NotNull && slices.Contains(cfg.FieldNullDefinedBy, cfg.FieldsEscapedBy+`N`) {
 			escFlavor = escapeFlavorMySQLWithNull
 		}
-		r, err = regexp.Compile(`(?s)` + regexp.QuoteMeta(cfg.FieldsEscapedBy) + `.`)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
 	}
 	metrics, _ := metric.FromContext(ctx)
 	return &CSVParser{
-		blockParser:       makeBlockParser(reader, blockBufSize, ioWorkers, metrics, log.Wrap(logutil.Logger(ctx))),
+		blockParser: makeBlockParser(
+			reader, blockBufSize, ioWorkers, metrics, log.Wrap(logutil.Logger(ctx)),
+			int64(LargestEntryLimit),
+		),
 		cfg:               cfg,
 		charsetConvertor:  charsetConvertor,
 		comma:             []byte(fieldTerminator),
@@ -168,7 +166,6 @@ func NewCSVParser(
 		newLine:           []byte(lineTerminator),
 		startingBy:        []byte(cfg.LinesStartingBy),
 		escapedBy:         cfg.FieldsEscapedBy,
-		unescapeRegexp:    r,
 		escFlavor:         escFlavor,
 		quoteByteSet:      makeByteSet(quoteStopSet),
 		unquoteByteSet:    makeByteSet(unquoteStopSet),
@@ -210,7 +207,7 @@ func (parser *CSVParser) unescapeString(input field) (unescaped string, isNull b
 		return input.content, true, nil
 	}
 	if len(parser.escapedBy) > 0 {
-		unescaped = unescape(unescaped, "", parser.escFlavor, parser.escapedBy[0], parser.unescapeRegexp)
+		unescaped = unescape(unescaped, "", parser.escFlavor, parser.escapedBy[0])
 	}
 	if !(len(parser.quote) > 0 && parser.quotedNullIsText && input.quoted) {
 		// this branch represents "quote is not configured" or "quoted null is null" or "this field has no quote"
@@ -223,6 +220,23 @@ func (parser *CSVParser) unescapeString(input field) (unescaped string, isNull b
 		}
 	}
 	return
+}
+
+// SetBinaryColumns selects input fields whose unescaped bytes must be preserved.
+// Columns are in file order; unspecified fields and header names are decoded normally.
+func (parser *CSVParser) SetBinaryColumns(columns []bool) {
+	parser.binaryColumns = columns
+	parser.resolveBinaryColumns = nil
+}
+
+// SetBinaryColumnResolver selects binary fields once the normalized header is
+// available. For positional input it calls resolve immediately with nil.
+func (parser *CSVParser) SetBinaryColumnResolver(resolve func([]string) []bool) {
+	if parser.shouldParseHeader && parser.cfg.HeaderSchemaMatch {
+		parser.resolveBinaryColumns = resolve
+		return
+	}
+	parser.SetBinaryColumns(resolve(nil))
 }
 
 // csvToken is a type representing either a normal byte or some CSV-specific
@@ -399,8 +413,8 @@ func (parser *CSVParser) readUntil(chars *byteSet) ([]byte, byte, error) {
 	var buf []byte
 	for {
 		buf = append(buf, parser.buf...)
-		if parser.checkRowLen && parser.pos-parser.rowStartPos+int64(len(buf)) > int64(LargestEntryLimit) {
-			return buf, 0, errors.New("size of row cannot exceed the max value of txn-entry-size-limit")
+		if err := parser.rowLenExceedsLimit(parser.pos - parser.rowStartPos + int64(len(buf))); err != nil {
+			return buf, 0, err
 		}
 		parser.buf = nil
 		if err := parser.readBlock(); err != nil || len(parser.buf) == 0 {
@@ -640,7 +654,6 @@ func (parser *CSVParser) ReadRow() error {
 		if err != nil {
 			return errors.Trace(err)
 		}
-		parser.shouldParseHeader = false
 	}
 
 	parser.beginRowLenCheck()
@@ -673,6 +686,20 @@ func (parser *CSVParser) ReadRow() error {
 		}
 		if isNull {
 			row.Row[i].SetNull()
+		} else if i < len(parser.binaryColumns) && parser.binaryColumns[i] {
+			// Only unescape the source bytes again if decoding for NULL detection
+			// could have replaced invalid bytes.
+			if parser.charsetConvertor.precheck(f.content) {
+				unescaped = f.content
+				if len(parser.escapedBy) > 0 && strings.IndexByte(unescaped, parser.escapedBy[0]) >= 0 {
+					unescaped = parser.charsetConvertor.unescapeBinary(unescaped, parser.escapedBy[0])
+				} else if len(unescaped) < len(parser.recordBuffer)/8 {
+					// A small raw field can outlive the other fields. Don't let it
+					// pin the entire record when LOAD DATA discards the rest.
+					unescaped = strings.Clone(unescaped)
+				}
+			}
+			row.Row[i].SetString(unescaped, "binary")
 		} else {
 			row.Row[i].SetString(unescaped, "utf8mb4_bin")
 		}
@@ -689,6 +716,7 @@ func (parser *CSVParser) ReadColumns() error {
 	if err != nil {
 		return errors.Trace(err)
 	}
+	parser.shouldParseHeader = false
 	if !parser.cfg.HeaderSchemaMatch {
 		return nil
 	}
@@ -699,6 +727,9 @@ func (parser *CSVParser) ReadColumns() error {
 			return errors.Trace(err)
 		}
 		parser.columns = append(parser.columns, strings.ToLower(colNameStr))
+	}
+	if parser.resolveBinaryColumns != nil {
+		parser.SetBinaryColumns(parser.resolveBinaryColumns(parser.columns))
 	}
 	return nil
 }

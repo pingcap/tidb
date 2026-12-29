@@ -265,7 +265,8 @@ func (c *hashRowContainer) GetMatchedRowsAndPtrs(probeKey uint64, probeRow chunk
 	for ; entry != nil; entry = entry.Next {
 		innerPtrs = append(innerPtrs, entry.Ptr)
 	}
-	if len(innerPtrs) == 0 {
+	numCandidates := len(innerPtrs)
+	if numCandidates == 0 {
 		return nil, nil, err
 	}
 	matched = matched[:0]
@@ -287,7 +288,9 @@ func (c *hashRowContainer) GetMatchedRowsAndPtrs(probeKey uint64, probeRow chunk
 	}
 	c.chkBufSizeForOneProbe = 0
 
-	for i, ptr := range innerPtrs {
+	// Range over the count to avoid a heap copy in Go 1.27.3 (see https://go.dev/issue/79909).
+	for i := range numCandidates {
+		ptr := innerPtrs[i]
 		matchedRow, c.chkBuf, err = c.rowContainer.GetRowAndAppendToChunkIfInDisk(ptr, c.chkBuf)
 		if err != nil {
 			return nil, nil, err
@@ -530,6 +533,17 @@ func (c *hashRowContainer) GetRow(ptr chunk.RowPtr) (chunk.Row, error) {
 // Len returns number of records in the hash table.
 func (c *hashRowContainer) Len() uint64 {
 	return c.hashTable.Len()
+}
+
+// hashStateRows returns rows admitted to completed lookup structures. Rows
+// sharing a key count separately; ordinary null-key rows rejected from the
+// hash table do not count, while NAAJ rows retained in its null bucket do.
+func (c *hashRowContainer) hashStateRows() uint64 {
+	rows := c.Len()
+	if c.hashNANullBucket == nil {
+		return rows
+	}
+	return rows + uint64(len(c.hashNANullBucket.entries))
 }
 
 func (c *hashRowContainer) Close() error {

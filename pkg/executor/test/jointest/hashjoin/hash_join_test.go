@@ -207,6 +207,362 @@ func TestHashJoin(t *testing.T) {
 	require.Equal(t, "5", outerActRows)
 }
 
+func TestFullOuterJoinHashJoinV1(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set @@tidb_enable_full_outer_join = 1")
+	tk.MustExec(join.DisableHashJoinV2)
+
+	tk.MustExec("drop table if exists t1, t2")
+	tk.MustExec("create table t1(a int, b int, c int)")
+	tk.MustExec("create table t2(a int, b int, c int)")
+	tk.MustExec("insert into t1 values (1,10,1), (2,20,0), (3,30,1), (null,40,1)")
+	tk.MustExec("insert into t2 values (1,100,1), (3,300,0), (4,400,1), (null,500,1)")
+
+	planSQL := "select * from t1 full outer join t2 on t1.a = t2.a"
+	tk.MustHavePlan(planSQL, "HashJoin")
+	tk.MustNotHavePlan(planSQL, "MergeJoin")
+	tk.MustNotHavePlan(planSQL, "IndexJoin")
+	tk.MustNotHavePlan(planSQL, "IndexHashJoin")
+
+	expectedBasicRows := testkit.Rows(
+		"1 10 1 100",
+		"2 20 <nil> <nil>",
+		"3 30 3 300",
+		"<nil> <nil> 4 400",
+		"<nil> <nil> <nil> 500",
+		"<nil> 40 <nil> <nil>",
+	)
+	basicSQL := "select t1.a, t1.b, t2.a, t2.b from t1 full outer join t2 on t1.a = t2.a order by isnull(t1.a), t1.a, isnull(t2.a), t2.a, t1.b, t2.b"
+	tk.MustQuery(basicSQL).Check(expectedBasicRows)
+
+	// No equi keys: full join should still work via cartesian hash-join path.
+	tk.MustExec("drop table if exists t13, t14")
+	tk.MustExec("create table t13(a int)")
+	tk.MustExec("create table t14(a int)")
+	tk.MustExec("insert into t13 values (1), (2)")
+	tk.MustExec("insert into t14 values (10)")
+
+	onTrueSQL := "select t13.a, t14.a from t13 full outer join t14 on true order by t13.a, t14.a"
+	tk.MustHavePlan(onTrueSQL, "HashJoin")
+	onTrueExplain := tk.MustQuery("explain format = 'brief' " + onTrueSQL).Rows()
+	onTruePlan := make([]string, 0, len(onTrueExplain))
+	for _, row := range onTrueExplain {
+		onTruePlan = append(onTruePlan, fmt.Sprint(row))
+	}
+	require.Contains(t, strings.Join(onTruePlan, "\n"), "CARTESIAN", "sql=%s, explain=%v", onTrueSQL, onTrueExplain)
+	tk.MustQuery(onTrueSQL).Check(testkit.Rows(
+		"1 10",
+		"2 10",
+	))
+
+	onFalseSQL := "select t13.a, t14.a from t13 full outer join t14 on false order by isnull(t13.a), t13.a, isnull(t14.a), t14.a"
+	tk.MustHavePlan(onFalseSQL, "HashJoin")
+	tk.MustQuery(onFalseSQL).Check(testkit.Rows(
+		"1 <nil>",
+		"2 <nil>",
+		"<nil> 10",
+	))
+
+	onNullSQL := "select t13.a, t14.a from t13 full outer join t14 on null order by isnull(t13.a), t13.a, isnull(t14.a), t14.a"
+	tk.MustHavePlan(onNullSQL, "HashJoin")
+	tk.MustQuery(onNullSQL).Check(testkit.Rows(
+		"1 <nil>",
+		"2 <nil>",
+		"<nil> 10",
+	))
+
+	nonEquiOnlySQL := "select t13.a, t14.a from t13 full outer join t14 on t13.a > t14.a order by isnull(t13.a), t13.a, isnull(t14.a), t14.a"
+	tk.MustHavePlan(nonEquiOnlySQL, "HashJoin")
+	nonEquiOnlyExplain := tk.MustQuery("explain format = 'brief' " + nonEquiOnlySQL).Rows()
+	nonEquiOnlyPlan := make([]string, 0, len(nonEquiOnlyExplain))
+	for _, row := range nonEquiOnlyExplain {
+		nonEquiOnlyPlan = append(nonEquiOnlyPlan, fmt.Sprint(row))
+	}
+	require.Contains(t, strings.Join(nonEquiOnlyPlan, "\n"), "CARTESIAN", "sql=%s, explain=%v", nonEquiOnlySQL, nonEquiOnlyExplain)
+	tk.MustQuery(nonEquiOnlySQL).Check(testkit.Rows(
+		"1 <nil>",
+		"2 <nil>",
+		"<nil> 10",
+	))
+
+	assertBuildSideForTables := func(sql, leftTable, rightTable, buildTable string) {
+		rows := tk.MustQuery("explain format = 'brief' " + sql).Rows()
+		explain := make([]string, 0, len(rows))
+		for _, row := range rows {
+			explain = append(explain, fmt.Sprint(row))
+		}
+		all := strings.Join(explain, "\n")
+		require.Contains(t, all, "TableReader(Build)", "sql=%s, explain=%v", sql, rows)
+		leftIdx, rightIdx := strings.Index(all, "table:"+leftTable), strings.Index(all, "table:"+rightTable)
+		require.NotEqual(t, -1, leftIdx, "sql=%s, explain=%v", sql, rows)
+		require.NotEqual(t, -1, rightIdx, "sql=%s, explain=%v", sql, rows)
+		if buildTable == leftTable {
+			require.Less(t, leftIdx, rightIdx, "build side is not %s, sql=%s, explain=%v", buildTable, sql, rows)
+		} else {
+			require.Less(t, rightIdx, leftIdx, "build side is not %s, sql=%s, explain=%v", buildTable, sql, rows)
+		}
+	}
+	assertBuildSide := func(sql, buildTable string) {
+		assertBuildSideForTables(sql, "t1", "t2", buildTable)
+	}
+
+	// Both build directions should be executable for full outer join.
+	sqlBuildT1 := "select /*+ HASH_JOIN_BUILD(t1) */ t1.a, t1.b, t2.a, t2.b from t1 full outer join t2 on t1.a = t2.a order by isnull(t1.a), t1.a, isnull(t2.a), t2.a, t1.b, t2.b"
+	sqlBuildT2 := "select /*+ HASH_JOIN_BUILD(t2) */ t1.a, t1.b, t2.a, t2.b from t1 full outer join t2 on t1.a = t2.a order by isnull(t1.a), t1.a, isnull(t2.a), t2.a, t1.b, t2.b"
+	assertBuildSide(sqlBuildT1, "t1")
+	assertBuildSide(sqlBuildT2, "t2")
+	tk.MustQuery(sqlBuildT1).Check(expectedBasicRows)
+	tk.MustQuery(sqlBuildT2).Check(expectedBasicRows)
+
+	// Build-side ON filters should only decide hash-table membership. A build row
+	// filtered out before probing is still a preserved full-join row and must be
+	// emitted by the tail unmatched scan.
+	tk.MustExec("drop table if exists t15, t16, t17, t18")
+	tk.MustExec("create table t15(a int, b int, c int)")
+	tk.MustExec("create table t16(a int, b int)")
+	tk.MustExec("insert into t15 values (1,10,0), (1,11,1)")
+	tk.MustExec("insert into t16 values (1,100)")
+	buildFilterT15SQL := "select /*+ HASH_JOIN_BUILD(t15) */ t15.a, t15.b, t15.c, t16.a, t16.b from t15 full outer join t16 on t15.a = t16.a and t15.c = 1 order by isnull(t15.b), t15.b, isnull(t16.b), t16.b"
+	assertBuildSideForTables(buildFilterT15SQL, "t15", "t16", "t15")
+	tk.MustQuery(buildFilterT15SQL).Check(testkit.Rows(
+		"1 10 0 <nil> <nil>",
+		"1 11 1 1 100",
+	))
+
+	tk.MustExec("create table t17(a int, b int)")
+	tk.MustExec("create table t18(a int, b int, c int)")
+	tk.MustExec("insert into t17 values (1,10)")
+	tk.MustExec("insert into t18 values (1,100,0), (1,101,1)")
+	buildFilterT18SQL := "select /*+ HASH_JOIN_BUILD(t18) */ t17.a, t17.b, t18.a, t18.b, t18.c from t17 full outer join t18 on t17.a = t18.a and t18.c = 1 order by isnull(t17.b), t17.b, isnull(t18.b), t18.b"
+	assertBuildSideForTables(buildFilterT18SQL, "t17", "t18", "t18")
+	tk.MustQuery(buildFilterT18SQL).Check(testkit.Rows(
+		"1 10 1 101 1",
+		"<nil> <nil> 1 100 0",
+	))
+
+	// t1/t2 side filters in ON should not be pushed down as child selections in full join.
+	tk.MustQuery("select t1.a, t1.b, t2.a, t2.b from t1 full outer join t2 on t1.a = t2.a and t1.c = 1 and t2.c = 1 order by isnull(t1.a), t1.a, isnull(t2.a), t2.a, t1.b, t2.b").Check(testkit.Rows(
+		"1 10 1 100",
+		"2 20 <nil> <nil>",
+		"3 30 <nil> <nil>",
+		"<nil> <nil> 3 300",
+		"<nil> <nil> 4 400",
+		"<nil> <nil> <nil> 500",
+		"<nil> 40 <nil> <nil>",
+	))
+
+	// Key bucket exists but other condition filters all rows: both sides must be preserved as unmatched.
+	tk.MustExec("drop table if exists t3, t4")
+	tk.MustExec("create table t3(a int, b int)")
+	tk.MustExec("create table t4(a int, b int)")
+	tk.MustExec("insert into t3 values (1,1)")
+	tk.MustExec("insert into t4 values (1,2)")
+	tk.MustQuery("select t3.a, t3.b, t4.a, t4.b from t3 full outer join t4 on t3.a = t4.a and t3.b > t4.b order by isnull(t3.a), t3.a, isnull(t4.a), t4.a, t3.b, t4.b").Check(testkit.Rows(
+		"1 1 <nil> <nil>",
+		"<nil> <nil> 1 2",
+	))
+
+	// Null-safe equality can match NULL keys, while normal equality cannot.
+	tk.MustQuery("select t1.b, t2.b from t1 full outer join t2 on t1.a = t2.a where t1.a is null and t2.a is null order by t1.b, t2.b").Check(testkit.Rows(
+		"<nil> 500",
+		"40 <nil>",
+	))
+	tk.MustQuery("select t1.b, t2.b from t1 full outer join t2 on t1.a <=> t2.a where t1.a is null and t2.a is null order by t1.b, t2.b").Check(testkit.Rows(
+		"40 500",
+	))
+
+	// NULL-safe equality with duplicated NULL keys should produce N x M matches.
+	tk.MustExec("drop table if exists t5, t6")
+	tk.MustExec("create table t5(a int, b int)")
+	tk.MustExec("create table t6(a int, b int)")
+	tk.MustExec("insert into t5 values (null,1), (null,2), (1,10)")
+	tk.MustExec("insert into t6 values (null,100), (null,200), (2,20)")
+	tk.MustQuery("select t5.b, t6.b from t5 full outer join t6 on t5.a <=> t6.a where t5.a is null and t6.a is null order by t5.b, t6.b").Check(testkit.Rows(
+		"1 100",
+		"1 200",
+		"2 100",
+		"2 200",
+	))
+	tk.MustQuery("select t5.b, t6.b from t5 full outer join t6 on t5.a = t6.a where t5.a is null or t6.a is null order by isnull(t5.b), t5.b, isnull(t6.b), t6.b").Check(testkit.Rows(
+		"1 <nil>",
+		"2 <nil>",
+		"10 <nil>",
+		"<nil> 20",
+		"<nil> 100",
+		"<nil> 200",
+	))
+
+	// Multi-row key bucket + other-condition all filtered: every row on both sides should remain unmatched.
+	tk.MustExec("drop table if exists t7, t8")
+	tk.MustExec("create table t7(a int, b int)")
+	tk.MustExec("create table t8(a int, b int)")
+	tk.MustExec("insert into t7 values (1,1), (1,2)")
+	tk.MustExec("insert into t8 values (1,3), (1,4)")
+	tk.MustQuery("select t7.a, t7.b, t8.a, t8.b from t7 full outer join t8 on t7.a = t8.a and t7.b > t8.b order by isnull(t7.b), t7.b, isnull(t8.b), t8.b").Check(testkit.Rows(
+		"1 1 <nil> <nil>",
+		"1 2 <nil> <nil>",
+		"<nil> <nil> 1 3",
+		"<nil> <nil> 1 4",
+	))
+
+	// In one key bucket, only matched build rows should be marked as matched.
+	tk.MustExec("drop table if exists t9, t10")
+	tk.MustExec("create table t9(a int, b int)")
+	tk.MustExec("create table t10(a int, b int)")
+	tk.MustExec("insert into t9 values (1,1), (1,10)")
+	tk.MustExec("insert into t10 values (1,5)")
+	tk.MustQuery("select t9.a, t9.b, t10.a, t10.b from t9 full outer join t10 on t9.a = t10.a and t9.b > t10.b order by isnull(t9.b), t9.b, isnull(t10.b), t10.b").Check(testkit.Rows(
+		"1 1 <nil> <nil>",
+		"1 10 1 5",
+	))
+
+	// Complex other conditions should still keep unmatched rows from both sides.
+	tk.MustExec("drop table if exists t11, t12")
+	tk.MustExec("create table t11(a int, b int, c int)")
+	tk.MustExec("create table t12(a int, b int, c int)")
+	tk.MustExec("insert into t11 values (1,10,1), (1,2,0), (2,5,1), (3,8,0)")
+	tk.MustExec("insert into t12 values (1,3,1), (1,20,0), (2,4,0), (4,7,1)")
+	tk.MustQuery("select t11.a, t11.b, t12.a, t12.b from t11 full outer join t12 on t11.a = t12.a and ((t11.b > t12.b and t12.c = 1) or (t11.c = 1 and t12.b < 5)) order by isnull(t11.a), t11.a, isnull(t12.a), t12.a, isnull(t11.b), t11.b, isnull(t12.b), t12.b").Check(testkit.Rows(
+		"1 10 1 3",
+		"1 2 <nil> <nil>",
+		"2 5 2 4",
+		"3 8 <nil> <nil>",
+		"<nil> <nil> 1 20",
+		"<nil> <nil> 4 7",
+	))
+
+	// A full join can fill a result chunk while processing one probe row.
+	// Check the SQL killer after the flush rather than after the probe row finishes.
+	tk.MustExec("set @@tidb_init_chunk_size=1")
+	tk.MustExec("set @@tidb_max_chunk_size=32")
+	tk.MustExec("drop table if exists t19, t20")
+	tk.MustExec("create table t19(a int)")
+	tk.MustExec("create table t20(a int)")
+	tk.MustExec("insert into t19 values (1)")
+	tk.MustExec("insert into t20 values (1)")
+	for range 5 {
+		tk.MustExec("insert into t20 select * from t20")
+	}
+	fullJoinFlushSQL := "select /*+ HASH_JOIN_BUILD(t20) */ * from t19 full outer join t20 on t19.a = t20.a"
+	assertBuildSideForTables(fullJoinFlushSQL, "t19", "t20", "t20")
+	fpName := "github.com/pingcap/tidb/pkg/executor/join/killedBeforeSendingResultSignalCheck"
+	require.NoError(t, failpoint.Enable(fpName, "return(true)"))
+	t.Cleanup(func() {
+		require.NoError(t, failpoint.Disable(fpName))
+		tk.Session().GetSessionVars().SQLKiller.Reset()
+	})
+	err := tk.QueryToErr(fullJoinFlushSQL)
+	require.ErrorIs(t, err, exeerrors.ErrQueryInterrupted)
+}
+
+func TestFullOuterJoinHashJoinV1Spill(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set @@tidb_enable_full_outer_join = 1")
+	tk.MustExec(join.DisableHashJoinV2)
+
+	fpName := "github.com/pingcap/tidb/pkg/executor/join/testRowContainerSpill"
+	require.NoError(t, failpoint.Enable(fpName, "return(true)"))
+	defer func() {
+		require.NoError(t, failpoint.Disable(fpName))
+	}()
+
+	originEnableTmpStorageOnOOM := fmt.Sprint(tk.MustQuery("select @@global.tidb_enable_tmp_storage_on_oom").Rows()[0][0])
+	tk.MustExec("set global tidb_enable_tmp_storage_on_oom=on")
+	defer tk.MustExec(fmt.Sprintf("set global tidb_enable_tmp_storage_on_oom=%s", originEnableTmpStorageOnOOM))
+
+	originMemOOMAction := fmt.Sprint(tk.MustQuery("select @@global.tidb_mem_oom_action").Rows()[0][0])
+	tk.MustExec("set global tidb_mem_oom_action='LOG'")
+	defer tk.MustExec(fmt.Sprintf("set global tidb_mem_oom_action='%s'", originMemOOMAction))
+
+	tk.MustExec("set @@tidb_mem_quota_query=1")
+
+	tk.MustExec("drop table if exists t1, t2")
+	tk.MustExec("create table t1(a int, b int)")
+	tk.MustExec("create table t2(a int, b int)")
+	tk.MustExec("insert into t1 values (1,10), (2,20), (2,21), (null,30)")
+	tk.MustExec("insert into t2 values (2,200), (3,300), (null,400)")
+
+	sql := "select /*+ HASH_JOIN_BUILD(t2) */ t1.a, t1.b, t2.a, t2.b from t1 full outer join t2 on t1.a = t2.a"
+	explainRows := tk.MustQuery("explain analyze " + sql).Rows()
+	foundHashJoin := false
+	for _, row := range explainRows {
+		line := fmt.Sprint(row)
+		if strings.Contains(line, "HashJoin") {
+			disk := fmt.Sprint(row[len(row)-1])
+			require.NotContains(t, disk, "0 Bytes", "hash join should spill, row=%v", row)
+			foundHashJoin = true
+		}
+	}
+	require.True(t, foundHashJoin, "explain rows=%v", explainRows)
+
+	tk.MustQuery(sql).Sort().Check(testkit.Rows(
+		"1 10 <nil> <nil>",
+		"2 20 2 200",
+		"2 21 2 200",
+		"<nil> 30 <nil> <nil>",
+		"<nil> <nil> 3 300",
+		"<nil> <nil> <nil> 400",
+	))
+}
+
+func TestFullOuterJoinHashJoinV1AgainstRewriteOracle(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set @@tidb_enable_full_outer_join = 1")
+	tk.MustExec(join.DisableHashJoinV2)
+
+	tk.MustExec("drop table if exists l, r")
+	tk.MustExec("create table l(id int primary key, k int, v int, f int)")
+	tk.MustExec("create table r(id int primary key, k int, v int, f int)")
+	tk.MustExec("insert into l values (1,1,10,1), (2,1,2,0), (3,2,5,1), (4,null,7,1), (5,3,8,0)")
+	tk.MustExec("insert into r values (11,1,3,1), (12,1,20,0), (13,2,4,0), (14,null,30,1), (15,4,9,1)")
+
+	assertEquivalent := func(fojSQL, rewriteSQL string) {
+		for _, hinted := range []string{
+			fojSQL,
+			strings.Replace(fojSQL, "select ", "select /*+ HASH_JOIN_BUILD(l) */ ", 1),
+			strings.Replace(fojSQL, "select ", "select /*+ HASH_JOIN_BUILD(r) */ ", 1),
+		} {
+			got := tk.MustQuery(hinted).Sort()
+			expected := tk.MustQuery(rewriteSQL).Sort()
+			got.Check(expected.Rows())
+		}
+	}
+
+	assertEquivalent(
+		"select l.id, l.k, l.v, r.id, r.k, r.v from l full outer join r on l.k = r.k",
+		"select l.id, l.k, l.v, r.id, r.k, r.v from l left join r on l.k = r.k "+
+			"union all "+
+			"select l2.id, l2.k, l2.v, r2.id, r2.k, r2.v from r r2 left join l l2 on l2.k = r2.k where l2.id is null",
+	)
+
+	assertEquivalent(
+		"select l.id, l.k, l.v, r.id, r.k, r.v from l full outer join r on l.k <=> r.k",
+		"select l.id, l.k, l.v, r.id, r.k, r.v from l left join r on l.k <=> r.k "+
+			"union all "+
+			"select l2.id, l2.k, l2.v, r2.id, r2.k, r2.v from r r2 left join l l2 on l2.k <=> r2.k where l2.id is null",
+	)
+
+	assertEquivalent(
+		"select l.id, l.k, l.v, r.id, r.k, r.v from l full outer join r on l.k = r.k and l.f = 1 and r.f = 1",
+		"select l.id, l.k, l.v, r.id, r.k, r.v from l left join r on l.k = r.k and l.f = 1 and r.f = 1 "+
+			"union all "+
+			"select l2.id, l2.k, l2.v, r2.id, r2.k, r2.v from r r2 left join l l2 on l2.k = r2.k and l2.f = 1 and r2.f = 1 where l2.id is null",
+	)
+
+	assertEquivalent(
+		"select l.id, l.k, l.v, r.id, r.k, r.v from l full outer join r on l.k = r.k and ((l.v > r.v and r.f = 1) or (l.f = 1 and r.v < 5))",
+		"select l.id, l.k, l.v, r.id, r.k, r.v from l left join r on l.k = r.k and ((l.v > r.v and r.f = 1) or (l.f = 1 and r.v < 5)) "+
+			"union all "+
+			"select l2.id, l2.k, l2.v, r2.id, r2.k, r2.v from r r2 left join l l2 on l2.k = r2.k and ((l2.v > r2.v and r2.f = 1) or (l2.f = 1 and r2.v < 5)) where l2.id is null",
+	)
+}
+
 func TestOuterTableBuildHashTableIsuse13933(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -678,4 +1034,135 @@ func TestIssue56825(t *testing.T) {
 		))
 		tk.MustQuery("select * from t1 right join t2 on t1.id = t2.id and t1.col1 <= t2.col1 order by t2.id").Check(testkit.Rows("1 2 1 2 3 4 5 6", "<nil> <nil> 3 4 5 6 7 8", "<nil> <nil> 4 5 6 7 8 9"))
 	}
+}
+
+func TestNullAwareLeftOuterSemiJoin(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_init_chunk_size=1, tidb_hash_join_concurrency=3")
+	tk.MustExec("create table l(id int primary key, a int, b varchar(10) collate utf8mb4_general_ci, c int)")
+	tk.MustExec("create table r(a int, b varchar(10) collate utf8mb4_general_ci, c int)")
+	tk.MustExec("insert into l values (1,1,'a',1),(2,1,'x',1),(3,2,'x',1),(4,null,'a',1),(5,2,null,1),(6,1,'a',null)")
+	single := "select a in (select a from r) from l order by id"
+	tuple := "select b, id, (a,b) in (select a,b from r where l.c < r.c) from l order by id"
+	plan := func(sql string) string {
+		return fmt.Sprint(tk.MustQuery("explain format='brief' " + sql).Rows())
+	}
+	// Toggle switch, plan selection, and empty build side.
+	tk.MustExec("set tidb_enable_null_aware_anti_join=off")
+	require.Contains(t, plan(single), "CARTESIAN left outer semi join")
+	tk.MustExec("set tidb_enable_null_aware_anti_join=on")
+	require.Contains(t, plan(single), "Null-aware left outer semi join")
+	require.Contains(t, plan(tuple), "Null-aware left outer semi join")
+	tk.MustQuery(single).Check(testkit.Rows("0", "0", "0", "0", "0", "0"))
+
+	// Non-null build row: single-key and multi-key three-valued matching with collation.
+	tk.MustExec("insert into r values (1,'A',2)")
+	tk.MustQuery(single).Check(testkit.Rows("1", "1", "0", "<nil>", "0", "1"))
+	tk.MustQuery(tuple).Check(testkit.Rows("a 1 1", "x 2 0", "x 3 0", "a 4 <nil>", "<nil> 5 0", "a 6 0"))
+
+	// After decorrelation the second comparison depends on both inputs.
+	mixedKeys := "(l.a,l.c) not in (select r.a,r.c+l.a from r)"
+	tk.MustQuery("select " + mixedKeys + " from l order by id").
+		Check(testkit.Rows("1", "1", "1", "<nil>", "1", "<nil>"))
+	tk.MustQuery("select id from l where " + mixedKeys + " order by id").
+		Check(testkit.Rows("1", "2", "3", "5"))
+
+	// Build side with NULL rows: IN / NOT IN symmetry and outer-side left cond.
+	tk.MustExec("insert into r values (null,'z',3)")
+	wantSingle := testkit.Rows("1", "1", "<nil>", "<nil>", "<nil>", "1")
+	tk.MustQuery(single).Check(wantSingle)
+	tk.MustExec("set tidb_opt_enable_hash_join=off")
+	tk.MustQuery(single).Check(wantSingle)
+	tk.MustExec("set tidb_opt_enable_hash_join=on")
+	tk.MustQuery("select /*+ no_hash_join(l, r) */ a in (select a from r) from l order by id").Check(wantSingle)
+	require.Contains(t, plan("select /*+ merge_join(r@sel_2) */ a in (select a from r) from l"), "Null-aware left outer semi join")
+	require.Contains(t, fmt.Sprint(tk.MustQuery("show warnings").Rows()), "is inapplicable")
+	tk.MustQuery("select a not in (select a from r) from l order by id").
+		Check(testkit.Rows("0", "0", "<nil>", "<nil>", "<nil>", "0"))
+	outerFilter := "select a in (select r.a from r where l.a > 1) from l order by id"
+	filterPlan := plan(outerFilter)
+	require.Contains(t, filterPlan, "Null-aware left outer semi join")
+	require.Contains(t, filterPlan, "left cond:")
+	tk.MustQuery(outerFilter).Check(testkit.Rows("0", "0", "<nil>", "0", "<nil>", "0"))
+
+	// Full build side with duplicates and partial NULLs.
+	tk.MustExec("insert into r values (1,'A',2),(1,null,2),(2,'x',null)")
+	tk.MustQuery(single).Check(testkit.Rows("1", "1", "1", "<nil>", "1", "1"))
+	want := testkit.Rows("a 1 1", "x 2 <nil>", "x 3 0", "a 4 <nil>", "<nil> 5 <nil>", "a 6 0")
+	tk.MustQuery(tuple).Check(want)
+
+	// Fallback paths that must stay off null-aware hash join.
+	ordinaryKey := "select l.b in (select r.b from r where r.a=l.a) from l order by id"
+	require.NotContains(t, plan(ordinaryKey), "Null-aware")
+	tk.MustQuery(ordinaryKey).Check(testkit.Rows("1", "<nil>", "1", "0", "<nil>", "1"))
+	apply := "select a in (select /*+ no_decorrelate() */ r.a from r where l.c < r.c) from l order by id"
+	require.Contains(t, plan(apply), "Apply")
+	tk.MustQuery(apply).Check(testkit.Rows("1", "1", "<nil>", "<nil>", "<nil>", "0"))
+	mutableKey := "select (a + rand(), b) in (select a,b from r) from l"
+	require.NotContains(t, plan(mutableKey), "Null-aware")
+
+	t.Run("tuple membership across output chunks", func(t *testing.T) {
+		tk.MustExec("create table probe_keys(id int, a int, b int)")
+		tk.MustExec("create table build_keys(a int, b int)")
+		tk.MustExec("insert into probe_keys values (1,1,1),(2,7,2),(3,3,7),(4,7,7),(5,null,7),(6,7,null)")
+		tk.MustExec("insert into build_keys values (1,1),(null,2),(3,null)")
+		q := "select (a,b) in (select a,b from build_keys) from probe_keys"
+		require.Contains(t, plan(q), "Null-aware left outer semi join")
+		tk.MustQuery(q + " order by id").Check(testkit.Rows("1", "<nil>", "<nil>", "0", "<nil>", "<nil>"))
+
+		// Return only the IN flag. With 48 rows and a 32-row limit the result spans chunks.
+		for range 3 {
+			tk.MustExec("insert into probe_keys select * from probe_keys")
+		}
+		tk.MustExec("set tidb_max_chunk_size=32")
+		defer tk.MustExec("set tidb_max_chunk_size=default")
+		rs, err := tk.Exec(q)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, rs.Close()) }()
+		chk := rs.NewChunk(nil)
+		var batches, matches, misses, unknowns int
+		for {
+			require.NoError(t, rs.Next(context.Background(), chk))
+			if chk.NumRows() == 0 {
+				break
+			}
+			batches++
+			for i := range chk.NumRows() {
+				row := chk.GetRow(i)
+				switch {
+				case row.IsNull(0):
+					unknowns++
+				case row.GetInt64(0) == 1:
+					matches++
+				default:
+					require.Zero(t, row.GetInt64(0))
+					misses++
+				}
+			}
+		}
+		require.Greater(t, batches, 1)
+		require.Equal(t, 8, matches)
+		require.Equal(t, 8, misses)
+		require.Equal(t, 32, unknowns)
+	})
+
+	// Re-run the multi-key probe after spilling its build rows.
+	fp := "github.com/pingcap/tidb/pkg/executor/join/testRowContainerSpill"
+	require.NoError(t, failpoint.Enable(fp, "return(true)"))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(fp)) })
+	oomAction := tk.MustQuery("select @@global.tidb_mem_oom_action").Rows()[0][0]
+	tk.MustExec("set global tidb_mem_oom_action='LOG'")
+	defer tk.MustExec(fmt.Sprintf("set global tidb_mem_oom_action='%s'", oomAction))
+	tk.MustExec("set tidb_mem_quota_query=1")
+	spilled := false
+	for _, row := range tk.MustQuery("explain analyze " + tuple).Rows() {
+		if strings.Contains(fmt.Sprint(row[0]), "HashJoin") {
+			disk := fmt.Sprint(row[len(row)-1])
+			spilled = disk != "0 Bytes" && disk != "N/A"
+		}
+	}
+	require.True(t, spilled)
+	tk.MustQuery(tuple).Check(want)
 }

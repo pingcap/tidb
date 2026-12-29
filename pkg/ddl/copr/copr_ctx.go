@@ -24,6 +24,8 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/collate"
+	"github.com/pingcap/tipb/go-tipb"
 )
 
 // CopContext contains the information that is needed when building a coprocessor request.
@@ -46,7 +48,15 @@ type CopContextBase struct {
 	ExprCtx        exprctx.BuildContext
 	PushDownFlags  uint64
 	RequestSource  string
-	UseNewCollate  bool
+
+	// ScanColumnInfos are the columns read by TiKV TableScan (and visible to
+	// pushed-down Selection). Equal to ColumnInfos when ProjectionPBExprs is nil.
+	ScanColumnInfos []*model.ColumnInfo
+	scanExpColInfos []*expression.Column
+	// ProjectionPBExprs are pre-encoded TiKV Projection expressions evaluated over
+	// ScanColumnInfos. When non-nil, ColumnInfos, FieldTypes, ExprColumnInfos,
+	// and all output offsets describe the Projection output schema.
+	ProjectionPBExprs []*tipb.Expr
 
 	ColumnInfos []*model.ColumnInfo
 	FieldTypes  []*types.FieldType
@@ -75,13 +85,13 @@ type CopContextMultiIndex struct {
 
 // NewCopContextBase creates a CopContextBase.
 // `idxCols` contains all the index columns and also the columns referenced by the index condition.
+// The new-collation mode is carried by `exprCtx`.
 func NewCopContextBase(
 	exprCtx exprctx.BuildContext,
 	pushDownFlags uint64,
 	tblInfo *model.TableInfo,
 	idxCols []*model.IndexColumn,
 	requestSource string,
-	useNewCollate bool,
 ) (*CopContextBase, error) {
 	var err error
 	usedColumnIDs := make(map[int64]struct{}, len(idxCols))
@@ -127,13 +137,12 @@ func NewCopContextBase(
 		handleIDs = []int64{extra.ID}
 	}
 
-	expColInfos, _, err := expression.ColumnInfos2ColumnsAndNamesWithCollate(
+	expColInfos, _, err := expression.ColumnInfos2ColumnsAndNames(
 		exprCtx,
 		ast.CIStr{}, // unused
 		tblInfo.Name,
 		colInfos,
 		tblInfo,
-		useNewCollate,
 	)
 	if err != nil {
 		return nil, err
@@ -141,30 +150,34 @@ func NewCopContextBase(
 	hdColOffsets := resolveIndicesForHandle(expColInfos, handleIDs)
 	vColOffsets, vColFts := collectVirtualColumnOffsetsAndTypes(exprCtx.GetEvalCtx(), expColInfos)
 
-	return &CopContextBase{
+	base := &CopContextBase{
 		TableInfo:                   tblInfo,
 		PrimaryKeyInfo:              primaryIdx,
 		ExprCtx:                     exprCtx,
 		PushDownFlags:               pushDownFlags,
 		RequestSource:               requestSource,
-		UseNewCollate:               useNewCollate,
+		ScanColumnInfos:             colInfos,
+		scanExpColInfos:             expColInfos,
 		ColumnInfos:                 colInfos,
 		FieldTypes:                  fieldTps,
 		ExprColumnInfos:             expColInfos,
 		HandleOutputOffsets:         hdColOffsets,
 		VirtualColumnsOutputOffsets: vColOffsets,
 		VirtualColumnsFieldTypes:    vColFts,
-	}, nil
+	}
+	if len(base.VirtualColumnsOutputOffsets) > 0 && exprCtx.NewCollationEnabled() == collate.NewCollationEnabled() {
+		base.initProjectionPlan(idxCols)
+	}
+	return base, nil
 }
 
-// NewCopContext creates a CopContext with a fixed collation mode.
+// NewCopContext creates a CopContext. The new-collation mode is carried by `exprCtx`.
 func NewCopContext(
 	exprCtx exprctx.BuildContext,
 	pushDownFlags uint64,
 	tblInfo *model.TableInfo,
 	allIdxInfo []*model.IndexInfo,
 	requestSource string,
-	useNewCollate bool,
 ) (CopContext, error) {
 	if len(allIdxInfo) == 1 {
 		return NewCopContextSingleIndex(
@@ -173,20 +186,18 @@ func NewCopContext(
 			tblInfo,
 			allIdxInfo[0],
 			requestSource,
-			useNewCollate,
 		)
 	}
-	return NewCopContextMultiIndex(exprCtx, pushDownFlags, tblInfo, allIdxInfo, requestSource, useNewCollate)
+	return NewCopContextMultiIndex(exprCtx, pushDownFlags, tblInfo, allIdxInfo, requestSource)
 }
 
-// NewCopContextSingleIndex creates a CopContextSingleIndex with a fixed collation mode.
+// NewCopContextSingleIndex creates a CopContextSingleIndex.
 func NewCopContextSingleIndex(
 	exprCtx exprctx.BuildContext,
 	pushDownFlags uint64,
 	tblInfo *model.TableInfo,
 	idxInfo *model.IndexInfo,
 	requestSource string,
-	useNewCollate bool,
 ) (*CopContextSingleIndex, error) {
 	cols := idxInfo.Columns
 	neededCols, err := tables.ExtractColumnsFromCondition(exprCtx, idxInfo, tblInfo, false)
@@ -196,7 +207,7 @@ func NewCopContextSingleIndex(
 	cols = append(cols, neededCols...)
 	cols = tables.DedupIndexColumns(cols)
 
-	base, err := NewCopContextBase(exprCtx, pushDownFlags, tblInfo, cols, requestSource, useNewCollate)
+	base, err := NewCopContextBase(exprCtx, pushDownFlags, tblInfo, cols, requestSource)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +240,7 @@ func (c *CopContextSingleIndex) GetCondition() (expression.Expression, error) {
 		return nil, nil
 	}
 
-	schema, names := c.GetBase().GetSchemaAndNames()
+	schema, names := c.GetBase().scanSchemaAndNames()
 
 	expr, err := expression.ParseSimpleExpr(c.GetBase().ExprCtx,
 		c.idxInfo.ConditionExprString,
@@ -246,14 +257,13 @@ func (c *CopContextSingleIndex) GetCondition() (expression.Expression, error) {
 	return expr, nil
 }
 
-// NewCopContextMultiIndex creates a CopContextMultiIndex with a fixed collation mode.
+// NewCopContextMultiIndex creates a CopContextMultiIndex.
 func NewCopContextMultiIndex(
 	exprCtx exprctx.BuildContext,
 	pushDownFlags uint64,
 	tblInfo *model.TableInfo,
 	allIdxInfo []*model.IndexInfo,
 	requestSource string,
-	useNewCollate bool,
 ) (*CopContextMultiIndex, error) {
 	approxColLen := 0
 	for _, idxInfo := range allIdxInfo {
@@ -271,7 +281,7 @@ func NewCopContextMultiIndex(
 	}
 	allIdxCols = tables.DedupIndexColumns(allIdxCols)
 
-	base, err := NewCopContextBase(exprCtx, pushDownFlags, tblInfo, allIdxCols, requestSource, useNewCollate)
+	base, err := NewCopContextBase(exprCtx, pushDownFlags, tblInfo, allIdxCols, requestSource)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +330,7 @@ func (c *CopContextMultiIndex) GetCondition() (expression.Expression, error) {
 			return nil, nil
 		}
 
-		schema, names := c.GetBase().GetSchemaAndNames()
+		schema, names := c.GetBase().scanSchemaAndNames()
 		expr, err := expression.ParseSimpleExpr(c.GetBase().ExprCtx,
 			idxInfo.ConditionExprString,
 			expression.WithInputSchemaAndNames(schema, names, c.GetBase().TableInfo))
@@ -415,28 +425,36 @@ func collectVirtualColumnOffsetsAndTypes(ctx expression.EvalContext, cols []*exp
 
 // GetSchemaAndNames returns the schema and nameslice returned from the internal cop request.
 func (c *CopContextBase) GetSchemaAndNames() (*expression.Schema, types.NameSlice) {
-	exprColumns := make([]*expression.Column, 0, len(c.ExprColumnInfos))
-	names := types.NameSlice{}
-	for i, col := range c.ExprColumnInfos {
+	return buildSchemaAndNames(c.TableInfo, c.ExprColumnInfos)
+}
+
+func (c *CopContextBase) scanSchemaAndNames() (*expression.Schema, types.NameSlice) {
+	return buildSchemaAndNames(c.TableInfo, c.scanExpColInfos)
+}
+
+func buildSchemaAndNames(tblInfo *model.TableInfo, cols []*expression.Column) (*expression.Schema, types.NameSlice) {
+	exprColumns := make([]*expression.Column, 0, len(cols))
+	names := make(types.NameSlice, 0, len(cols))
+	for i, col := range cols {
 		newCol := col.Clone().(*expression.Column)
 		newCol.Index = i
 		exprColumns = append(exprColumns, newCol)
 
-		// Specially handle the extra handle column.
-		// We cannot get the name of extra handle column from tableInfo.
+		// Specially handle the extra handle column and synthetic projection columns.
 		var colName ast.CIStr
-		if col.ID == model.ExtraHandleID {
+		switch col.ID {
+		case model.ExtraHandleID:
 			colName = model.ExtraHandleName
-		} else {
-			colName = c.TableInfo.Columns[col.Index].Name
+		case 0:
+			// Synthetic projected sub-expression; not addressable by table column name.
+		default:
+			colName = tblInfo.Columns[col.Index].Name
 		}
 
 		names = append(names, &types.FieldName{
-			TblName: c.TableInfo.Name,
+			TblName: tblInfo.Name,
 			ColName: colName,
 		})
 	}
-	schema := expression.NewSchema(exprColumns...)
-
-	return schema, names
+	return expression.NewSchema(exprColumns...), names
 }

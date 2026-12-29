@@ -682,7 +682,7 @@ func (c *CheckpointAdvancer) subscribeTick(ctx context.Context) error {
 	if c.subscriber == nil {
 		return nil
 	}
-	failpoint.Inject("get_subscriber", nil)
+	failpoint.InjectCall("get_subscriber")
 	if err := c.subscriber.UpdateStoreTopology(ctx); err != nil {
 		log.Warn("Error when updating store topology.",
 			zap.String("category", "log backup advancer"), logutil.ShortError(err))
@@ -990,7 +990,7 @@ func resolveLocksForRangeWithMaxVersionRetry(
 ) (rangetask.TaskStat, error) {
 	currentMaxVersion := maxVersion
 	for retry := 0; ; retry++ {
-		stat, err := tikv.ResolveLocksForRange(
+		stat, err := tikv.ResolveDataLocksForRange(
 			ctx, resolver, currentMaxVersion, startKey, endKey, tikv.NewGcResolveLockMaxBackoffer, tikv.GCScanLockLimit)
 		if err == nil || !isScanLockLockedError(err) || retry >= resolveLockMaxVersionMaxRetry {
 			return stat, err

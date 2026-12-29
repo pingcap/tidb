@@ -84,6 +84,12 @@ func (h hashCollision) Size() int                         { panic("not implement
 func (h hashCollision) BlockSize() int                    { panic("not implemented") }
 
 func TestHashRowContainer(t *testing.T) {
+	stateContainer := &hashRowContainer{
+		hashTable:        &unsafeHashTable{length: 2},
+		hashNANullBucket: &hashNANullBucket{entries: []*naEntry{{}, {}, {}}},
+	}
+	require.Equal(t, uint64(5), stateContainer.hashStateRows())
+
 	hashFunc := fnv.New64
 	rowContainer, copiedRC := testHashRowContainer(t, hashFunc, false)
 	require.Equal(t, int64(0), rowContainer.stat.probeCollision)
@@ -138,6 +144,7 @@ func testHashRowContainer(t *testing.T, hashFunc func() hash.Hash64, spill bool)
 	require.NoError(t, err)
 	err = rowContainer.PutChunk(chk1, nil)
 	require.NoError(t, err)
+	require.Equal(t, uint64(20), rowContainer.hashStateRows())
 	rowContainer.ActionSpill().(*chunk.SpillDiskAction).WaitForTest()
 	require.Equal(t, spill, rowContainer.AlreadySpilledSafeForTest())
 	require.Equal(t, spill, rowContainer.rowContainer.GetMemTracker().BytesConsumed() == 0)
@@ -162,6 +169,34 @@ func testHashRowContainer(t *testing.T, hashFunc func() hash.Hash64, spill bool)
 	require.Equal(t, chk0.GetRow(1).GetDatumRow(colTypes), matched[0].GetDatumRow(colTypes))
 	require.Equal(t, chk1.GetRow(1).GetDatumRow(colTypes), matched[1].GetDatumRow(colTypes))
 	return rowContainer, copiedRC
+}
+
+func BenchmarkGetMatchedRowsAndPtrs(b *testing.B) {
+	// Go 1.27.3 can keep up to four candidate RowPtrs on the stack.
+	for _, n := range []int{1, 4, 5} {
+		b.Run(fmt.Sprintf("matches=%d", n), func(b *testing.B) {
+			fields := []*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}
+			chk := chunk.NewChunkWithCapacity(fields, n)
+			for range n {
+				chk.AppendInt64(0, 1)
+			}
+			h := &HashContext{AllTypes: fields, KeyColIdx: []int{0}}
+			rc := newHashRowContainer(mock.NewContext(), h, fields)
+			b.Cleanup(func() { require.NoError(b, rc.Close()) })
+			require.NoError(b, rc.PutChunk(chk, nil))
+
+			// Reuse the output buffer to isolate allocations made by the probe.
+			key, row := h.HashVals[0].Sum64(), chk.GetRow(0)
+			buf := make([]chunk.Row, 0, n)
+			b.ReportAllocs()
+			for b.Loop() {
+				rows, _, err := rc.GetMatchedRowsAndPtrs(key, row, h, buf, nil, false)
+				if err != nil || len(rows) != n {
+					b.Fatalf("expected %d matches, got %d, err %v", n, len(rows), err)
+				}
+			}
+		})
+	}
 }
 
 func concurrentMapHashTableTrackedMemoryUsage(m *concurrentMapHashTable) int64 {

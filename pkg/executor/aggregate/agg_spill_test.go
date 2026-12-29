@@ -40,12 +40,15 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 )
 
 // Chunk schema in this test file: | column0: string | column1: float64 |
+
+const hashAggRuntimeStatsPlanID = 1
 
 func generateData(rowNum int, ndv int) ([]string, []float64) {
 	keys := make([]string, 0)
@@ -311,7 +314,7 @@ func buildHashAggExecutor(t *testing.T, ctx sessionctx.Context, child exec.Execu
 	}
 
 	aggExec := &aggregate.HashAggExec{
-		BaseExecutor:          exec.NewBaseExecutor(ctx, schema, 0, child),
+		BaseExecutor:          exec.NewBaseExecutor(ctx, schema, hashAggRuntimeStatsPlanID, child),
 		Sc:                    ctx.GetSessionVars().StmtCtx,
 		PartialAggFuncs:       make([]aggfuncs.AggFunc, 0, len(aggFuncs)),
 		FinalAggFuncs:         make([]aggfuncs.AggFunc, 0, len(aggFuncs)),
@@ -681,6 +684,47 @@ func randomFailTest(t *testing.T, ctx *mock.Context, aggExec *aggregate.HashAggE
 	})
 }
 
+type finalizationErrorAggFunc struct {
+	aggfuncs.AggFunc
+	err error
+}
+
+func (f finalizationErrorAggFunc) AppendFinalResult2Chunk(aggfuncs.AggFuncUpdateContext, aggfuncs.PartialResult, *chunk.Chunk) error {
+	return f.err
+}
+
+func TestHashAggFinalizationErrorPropagation(t *testing.T) {
+	for _, spill := range []bool{false, true} {
+		t.Run(fmt.Sprintf("spill=%t", spill), func(t *testing.T) {
+			t.Cleanup(config.RestoreFunc())
+			config.UpdateGlobal(func(conf *config.Config) {
+				conf.TempStoragePath = t.TempDir()
+			})
+			ctx := mock.NewContext()
+			initCtx(ctx, new(testutil.MockActionOnExceed), -1, 32)
+			dataSource := buildMockDataSource(getMockDataSourceParameters(ctx), []string{"key"}, []float64{1})
+			prefix := util.GetFunctionName()
+			aggExec := buildHashAggExecutor(t, ctx, dataSource, prefix)
+			expectedErr := fmt.Errorf("finalization failed")
+			// The first aggregate has already appended a column when the second fails.
+			aggExec.FinalAggFuncs[1] = finalizationErrorAggFunc{AggFunc: aggExec.FinalAggFuncs[1], err: expectedErr}
+			dataSource.PrepareChunks()
+			require.NoError(t, aggExec.Open(context.Background()))
+			t.Cleanup(func() {
+				require.NoError(t, aggExec.Close())
+				util.CheckNoLeakFiles(t, prefix)
+			})
+			if spill {
+				aggExec.ActionSpill().Action(ctx.GetSessionVars().MemTracker)
+			}
+			chk := exec.NewFirstChunk(aggExec)
+			require.ErrorIs(t, aggExec.Next(context.Background(), chk), expectedErr)
+			require.Zero(t, chk.NumRows())
+			require.Equal(t, spill, aggExec.IsSpillTriggeredForTest())
+		})
+	}
+}
+
 // sql: select col0, sum(col1), count(col1), avg(col1), min(col1), max(col1), var_pop(col1),
 // var_samp(col1), stddev_pop(col1), stddev_samp(col1), approx_percentile(col1, 50) from t group by t.col0;
 func TestGetCorrectResult(t *testing.T) {
@@ -701,6 +745,7 @@ func TestGetCorrectResult(t *testing.T) {
 	opt := getMockDataSourceParameters(ctx)
 	dataSource := buildMockDataSource(opt, col0, col1)
 	result := generateResult(t, ctx, dataSource, testFuncName)
+	ctx.GetSessionVars().StmtCtx.RuntimeStatsColl = execdetails.NewRuntimeStatsColl(nil)
 
 	err := failpoint.Enable("github.com/pingcap/tidb/pkg/executor/aggregate/slowSomePartialWorkers", `return(true)`)
 	require.NoError(t, err)
@@ -728,6 +773,10 @@ func TestGetCorrectResult(t *testing.T) {
 	aggExec := buildHashAggExecutor(t, ctx, dataSource, testFuncName)
 	executeCorrecResultTest(t, ctx, nil, dataSource, result, testFuncName)
 	executeCorrecResultTest(t, ctx, aggExec, dataSource, result, testFuncName)
+	hashState, found := ctx.GetSessionVars().StmtCtx.RuntimeStatsColl.GetRootHashStateRowsSnapshot(hashAggRuntimeStatsPlanID)
+	require.True(t, found)
+	require.False(t, hashState.Invalid())
+	require.Equal(t, int64(len(result)*2), hashState.Rows)
 
 	finished.Store(true)
 	wg.Wait()

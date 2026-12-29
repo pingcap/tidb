@@ -25,6 +25,29 @@ import (
 )
 
 func TestSemiJoinOrder(t *testing.T) {
+	t.Run("prefix index inner aggregation", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		for _, tc := range []struct{ columnType, indexColumn string }{
+			{"blob(54)", "c0(58)"},
+			{"blob(54)", "c0(11)"},
+			{"varbinary(54)", "c0"},
+		} {
+			tk.MustExec("create table t0(c0 " + tc.columnType + " not null)")
+			tk.MustExec("create table t1(c0 " + tc.columnType + " not null)")
+			tk.MustExec("insert into t0 values (unhex('')),(unhex('')),(unhex('302E36313136373338343339313134343736')),(unhex('2D5E097B69')),(unhex('2D31353234393434393733')),(unhex('3147')),(unhex('')),(unhex('534A4959EC92A54F5075'))")
+			tk.MustExec("insert into t1 values " + strings.Repeat("(''),", 32) + "('-1524944973')")
+			tk.MustExec("create index i0 on t0(" + tc.indexColumn + ")")
+			tk.MustExec("analyze table t0,t1")
+			tk.MustExec("drop stats t0")
+			tk.MustExec("drop stats t1")
+			rows := make([]string, 33)
+			rows[32] = "-1524944973"
+			tk.MustQuery("select t1.c0 from t1 where t1.c0 in (select t0.c0 from t0)").Sort().Check(testkit.Rows(rows...))
+			tk.MustQuery("select ref0 from (select t1.c0 as ref0,t1.c0 in (select t0.c0 from t0) as ref1 from t1) s where ref1").Sort().Check(testkit.Rows(rows...))
+			tk.MustExec("drop table t0,t1")
+		}
+	})
 	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
 		tk.MustExec("use test;")
 		tk.MustExec("create table t1 (col0 int, col1 int);")
@@ -409,4 +432,49 @@ func TestIndexJoinInnerRowCountUsesUsableJoinKeys(t *testing.T) {
 	tk.MustExec("set tidb_opt_fix_control = '44855:OFF'")
 	tk.MustQuery("explain format='plan_tree' " + query).CheckNotContain("idx_k1_k2")
 	tk.MustExec("set tidb_opt_fix_control = ''")
+}
+
+func TestIssue70757IndexJoinInnerIndexSelection(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table t_outer (
+		id int not null,
+		c varchar(36) not null,
+		primary key (id),
+		key idx_c (c))`)
+	tk.MustExec(`create table t_inner (
+		id int not null auto_increment,
+		k int not null,
+		c varchar(36) not null,
+		primary key (id),
+		key idx_k (k),
+		key idx_c (c))`)
+
+	const (
+		rowsPerC = 101
+		cNDV     = 3
+	)
+	outerValues := make([]string, 0, rowsPerC)
+	for id := 1; id <= rowsPerC; id++ {
+		outerValues = append(outerValues, fmt.Sprintf("(%d, 'cust-1')", id))
+	}
+	tk.MustExec("insert into t_outer (id, c) values " + strings.Join(outerValues, ","))
+
+	innerValues := make([]string, 0, rowsPerC*cNDV)
+	for k := 1; k <= rowsPerC*cNDV; k++ {
+		innerValues = append(innerValues, fmt.Sprintf("(%d, 'cust-%d')", k, (k-1)/rowsPerC+1))
+	}
+	tk.MustExec("insert into t_inner (k, c) values " + strings.Join(innerValues, ","))
+	tk.MustExec("analyze table t_outer, t_inner")
+
+	// This is a scaled-down form of issue 70757: idx_k has higher NDV, while idx_c
+	// gets a much smaller CountAfterAccess from the propagated c='cust-1' predicate.
+	// Lower the Fix45132 threshold so the small data set triggers the same comparison.
+	// tk.MustExec("set tidb_opt_fix_control = '45132:2'")
+	query := `select /*+ inl_join(i) */ * from t_outer o join t_inner i on i.k = o.id and i.c = o.c where o.c = 'cust-1'`
+	plan := tk.MustQuery("explain format='plan_tree' " + query)
+	plan.CheckContain("outer key:test.t_outer.id, inner key:test.t_inner.k")
+	plan.CheckContain("table:i, index:idx_k(k)")
+	plan.CheckNotContain("table:i, index:idx_c(c)")
 }

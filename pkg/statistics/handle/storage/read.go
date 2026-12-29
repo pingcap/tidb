@@ -16,15 +16,19 @@ package storage
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/parser/terror"
+	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/statistics/asyncload"
@@ -37,6 +41,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
+	"github.com/tikv/client-go/v2/oracle"
 	"go.uber.org/zap"
 )
 
@@ -82,6 +87,17 @@ func statsMetaCountAndModifyCount(
 
 // HistMetaFromStorageWithHighPriority reads the meta info of the histogram from the storage.
 func HistMetaFromStorageWithHighPriority(sctx sessionctx.Context, item *model.TableItemID, possibleColInfo *model.ColumnInfo) (*statistics.Histogram, int64, error) {
+	return histMetaFromStorage(util.StatsCtx, sctx, item, possibleColInfo, 0, kv.PriorityHigh)
+}
+
+func histMetaFromStorage(
+	ctx context.Context,
+	sctx sessionctx.Context,
+	item *model.TableItemID,
+	possibleColInfo *model.ColumnInfo,
+	snapshot uint64,
+	priority int,
+) (*statistics.Histogram, int64, error) {
 	isIndex := 0
 	var tp *types.FieldType
 	if item.IsIndex {
@@ -90,12 +106,9 @@ func HistMetaFromStorageWithHighPriority(sctx sessionctx.Context, item *model.Ta
 	} else {
 		tp = &possibleColInfo.FieldType
 	}
-	rows, _, err := util.ExecRows(sctx,
-		"select high_priority distinct_count, version, null_count, tot_col_size, stats_ver, correlation from mysql.stats_histograms where table_id = %? and hist_id = %? and is_index = %?",
-		item.TableID,
-		item.ID,
-		isIndex,
-	)
+	sql := statsSelectPrefix(priority) + "distinct_count, version, null_count, tot_col_size, stats_ver, correlation from mysql.stats_histograms where table_id = %? and hist_id = %? and is_index = %?"
+	rows, _, err := execRowsAtSnapshot(
+		ctx, sctx, snapshot, sql, item.TableID, item.ID, isIndex)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -105,6 +118,84 @@ func HistMetaFromStorageWithHighPriority(sctx sessionctx.Context, item *model.Ta
 	hist := statistics.NewHistogram(item.ID, rows[0].GetInt64(0), rows[0].GetInt64(2), rows[0].GetUint64(1), tp, chunk.InitialCapacity, rows[0].GetInt64(3))
 	hist.Correlation = rows[0].GetFloat64(5)
 	return hist, rows[0].GetInt64(4), nil
+}
+
+// ReadColumnDistributionStats reads one column's metadata, TopN, and Histogram
+// from one MVCC snapshot with normal priority. Any read or decoding failure
+// aborts the whole read so callers never plan with a partial distribution.
+// It does not update the statistics cache.
+func ReadColumnDistributionStats(
+	ctx context.Context,
+	sctx sessionctx.Context,
+	physicalTableID int64,
+	colInfo *model.ColumnInfo,
+) (*statistics.Column, error) {
+	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnStatsForegroundPriority)
+	snapshot, err := sctx.GetStore().GetOracle().GetTimestamp(
+		ctx, &oracle.Option{TxnScope: oracle.GlobalTxnScope})
+	if err != nil {
+		return nil, err
+	}
+
+	item := &model.TableItemID{TableID: physicalTableID, ID: colInfo.ID}
+	histMeta, statsVer, err := histMetaFromStorage(
+		ctx, sctx, item, colInfo, snapshot, kv.PriorityNormal)
+	if err != nil {
+		return nil, err
+	}
+	if histMeta == nil {
+		return nil, nil
+	}
+	column := &statistics.Column{
+		PhysicalID:        physicalTableID,
+		Info:              colInfo,
+		Histogram:         *histMeta,
+		StatsVer:          statsVer,
+		StatsLoadedStatus: statistics.NewStatsFullLoadStatus(),
+	}
+	if histMeta.NullCount < 0 {
+		return nil, errors.Errorf(
+			"negative null count %d for physical table %d, column %s(%d)",
+			histMeta.NullCount, physicalTableID, colInfo.Name.O, colInfo.ID)
+	}
+	if statsVer != statistics.Version2 {
+		return column, nil
+	}
+
+	histogramParams := histogramLoadParams{
+		tableID:     physicalTableID,
+		histID:      colInfo.ID,
+		tp:          &colInfo.FieldType,
+		ndv:         histMeta.NDV,
+		isIndex:     false,
+		version:     histMeta.LastUpdateVersion,
+		nullCount:   column.NullCount,
+		totColSize:  histMeta.TotColSize,
+		correlation: histMeta.Correlation,
+		priority:    kv.PriorityNormal,
+		snapshot:    snapshot,
+	}
+	topN, err := topNFromStorageWithParams(
+		ctx, sctx, topNLoadParams{
+			tableID:  physicalTableID,
+			isIndex:  false,
+			histID:   colInfo.ID,
+			priority: kv.PriorityNormal,
+			snapshot: snapshot,
+		})
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	column.TopN = topN
+
+	histogram, err := histogramFromStorageWithParams(ctx, sctx, histogramParams)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	if histogram != nil {
+		column.Histogram = *histogram
+	}
+	return column, nil
 }
 
 // HistogramFromStorageWithPriority wraps the HistogramFromStorage with the given kv.Priority.
@@ -122,26 +213,60 @@ func HistogramFromStorageWithPriority(
 	corr float64,
 	priority int,
 ) (*statistics.Histogram, error) {
-	selectPrefix := "select "
-	switch priority {
-	case kv.PriorityHigh:
-		selectPrefix += "high_priority "
-	case kv.PriorityLow:
-		selectPrefix += "low_priority "
-	}
-	rows, fields, err := util.ExecRows(sctx, selectPrefix+"count, repeats, lower_bound, upper_bound, ndv from mysql.stats_buckets where table_id = %? and is_index = %? and hist_id = %? order by bucket_id", tableID, isIndex, colID)
+	return histogramFromStorageWithParams(util.StatsCtx, sctx, histogramLoadParams{
+		tableID:     tableID,
+		histID:      colID,
+		tp:          tp,
+		ndv:         distinct,
+		isIndex:     isIndex == 1,
+		version:     ver,
+		nullCount:   nullCount,
+		totColSize:  totColSize,
+		correlation: corr,
+		priority:    priority,
+	})
+}
+
+type histogramLoadParams struct {
+	tp          *types.FieldType
+	tableID     int64
+	histID      int64
+	ndv         int64
+	isIndex     bool
+	version     uint64
+	nullCount   int64
+	totColSize  int64
+	correlation float64
+	priority    int
+	snapshot    uint64
+}
+
+func histogramFromStorageWithParams(
+	ctx context.Context,
+	sctx sessionctx.Context,
+	params histogramLoadParams,
+) (*statistics.Histogram, error) {
+	failpoint.InjectCall(
+		"beforeHistogramFromStorageWithParams",
+		params.tableID, params.isIndex, params.histID)
+	sql := statsSelectPrefix(params.priority) + "count, repeats, lower_bound, upper_bound, ndv from mysql.stats_buckets where table_id = %? and is_index = %? and hist_id = %? order by bucket_id"
+	rows, fields, err := execRowsAtSnapshot(
+		ctx, sctx, params.snapshot, sql, params.tableID, params.isIndex, params.histID)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
 	bucketSize := len(rows)
-	hg := statistics.NewHistogram(colID, distinct, nullCount, ver, tp, bucketSize, totColSize)
-	hg.Correlation = corr
+	tp := params.tp
+	hg := statistics.NewHistogram(
+		params.histID, params.ndv, params.nullCount, params.version,
+		tp, bucketSize, params.totColSize)
+	hg.Correlation = params.correlation
 	totalCount := int64(0)
 	for i := range bucketSize {
 		count := rows[i].GetInt64(0)
 		repeats := rows[i].GetInt64(1)
 		var upperBound, lowerBound types.Datum
-		if isIndex == 1 {
+		if params.isIndex {
 			lowerBound = rows[i].GetDatum(2, &fields[2].Column.FieldType)
 			upperBound = rows[i].GetDatum(3, &fields[3].Column.FieldType)
 		} else {
@@ -193,22 +318,66 @@ func CMSketchAndTopNFromStorageWithHighPriority(sctx sessionctx.Context, tblID i
 	return statistics.DecodeCMSketchAndTopN(rows[0].GetBytes(0), topNRows)
 }
 
-// CMSketchFromStorage reads CMSketch from storage
-func CMSketchFromStorage(sctx sessionctx.Context, tblID int64, isIndex int, histID int64) (_ *statistics.CMSketch, err error) {
-	rows, _, err := util.ExecRows(sctx, "select cm_sketch from mysql.stats_histograms where table_id = %? and is_index = %? and hist_id = %?", tblID, isIndex, histID)
-	if err != nil || len(rows) == 0 {
-		return nil, err
-	}
-	return statistics.DecodeCMSketch(rows[0].GetBytes(0))
-}
-
 // TopNFromStorage reads TopN from storage
 func TopNFromStorage(sctx sessionctx.Context, tblID int64, isIndex int, histID int64) (_ *statistics.TopN, err error) {
-	rows, _, err := util.ExecRows(sctx, "select HIGH_PRIORITY value, count from mysql.stats_top_n where table_id = %? and is_index = %? and hist_id = %?", tblID, isIndex, histID)
+	return topNFromStorageWithParams(util.StatsCtx, sctx, topNLoadParams{
+		tableID:  tblID,
+		isIndex:  isIndex == 1,
+		histID:   histID,
+		priority: kv.PriorityHigh,
+	})
+}
+
+type topNLoadParams struct {
+	tableID  int64
+	isIndex  bool
+	histID   int64
+	priority int
+	snapshot uint64
+}
+
+func topNFromStorageWithParams(
+	ctx context.Context,
+	sctx sessionctx.Context,
+	params topNLoadParams,
+) (_ *statistics.TopN, err error) {
+	failpoint.InjectCall(
+		"beforeTopNFromStorageWithParams",
+		params.tableID, params.isIndex, params.histID, params.priority)
+	query := statsSelectPrefix(params.priority) + "value, count from mysql.stats_top_n where table_id = %? and is_index = %? and hist_id = %?"
+	rows, _, err := execRowsAtSnapshot(
+		ctx, sctx, params.snapshot, query, params.tableID, params.isIndex, params.histID)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
 	return statistics.DecodeTopN(rows), nil
+}
+
+func statsSelectPrefix(priority int) string {
+	switch priority {
+	case kv.PriorityHigh:
+		return "select high_priority "
+	case kv.PriorityLow:
+		return "select low_priority "
+	default:
+		return "select "
+	}
+}
+
+func execRowsAtSnapshot(
+	ctx context.Context,
+	sctx sessionctx.Context,
+	snapshot uint64,
+	sql string,
+	args ...any,
+) ([]chunk.Row, []*resolve.ResultField, error) {
+	if snapshot == 0 {
+		return util.ExecRowsWithCtx(ctx, sctx, sql, args...)
+	}
+	return util.ExecWithOptsWithCtx(ctx, sctx, []sqlexec.OptionFuncAlias{
+		sqlexec.ExecOptionWithSnapshot(snapshot),
+		sqlexec.ExecOptionUseCurSession,
+	}, sql, args...)
 }
 
 // FMSketchFromStorage reads FMSketch from storage
@@ -451,6 +620,64 @@ func columnStatsFromStorage(sctx sessionctx.Context, row chunk.Row, table *stati
 	return nil
 }
 
+// AnalyzedStatsVersions reads the stats version of each table in tableIDs that has analyzed stats:
+// the last non-zero stats_ver of its histograms, in the order that TableStatsFromStorage reads them.
+func AnalyzedStatsVersions(sctx sessionctx.Context, tableIDs []int64) (map[int64]int64, error) {
+	versions := make(map[int64]int64, len(tableIDs))
+	if len(tableIDs) == 0 {
+		return versions, nil
+	}
+	tableIDStrs := make([]string, 0, len(tableIDs))
+	for _, id := range tableIDs {
+		tableIDStrs = append(tableIDStrs, strconv.FormatInt(id, 10))
+	}
+	// TableStatsFromStorage loads no stats for a table without a row in mysql.stats_meta.
+	metaRows, _, err := util.ExecRows(sctx, "select table_id from mysql.stats_meta where table_id in (%?)", tableIDStrs)
+	if err != nil {
+		return nil, err
+	}
+	hasMeta := make(map[int64]struct{}, len(metaRows))
+	for _, row := range metaRows {
+		hasMeta[row.GetInt64(0)] = struct{}{}
+	}
+
+	// The partitions of a table can have a row for each of their columns, so read the rows in chunks
+	// and keep one entry for each table. A join that finds the last row scans the rows two times.
+	rs, err := util.Exec(sctx,
+		"select table_id, is_index, hist_id, stats_ver from mysql.stats_histograms where table_id in (%?) and stats_ver != 0",
+		tableIDStrs)
+	if err != nil {
+		return nil, err
+	}
+	defer terror.Call(rs.Close)
+	// lastKeys has the largest (is_index, hist_id) of each table. The rows have no order.
+	lastKeys := make(map[int64][2]int64, len(hasMeta))
+	req := rs.NewChunk(nil)
+	for {
+		if err := rs.Next(util.StatsCtx, req); err != nil {
+			return nil, err
+		}
+		if req.NumRows() == 0 {
+			return versions, nil
+		}
+		for i := range req.NumRows() {
+			row := req.GetRow(i)
+			tableID := row.GetInt64(0)
+			if _, ok := hasMeta[tableID]; !ok {
+				continue
+			}
+			key := [2]int64{row.GetInt64(1), row.GetInt64(2)}
+			// Ignore a row that is before the last histogram seen for this table. The comparison uses
+			// is_index first and then hist_id, so an index is after all the columns.
+			if last, ok := lastKeys[tableID]; ok && slices.Compare(key[:], last[:]) < 0 {
+				continue
+			}
+			lastKeys[tableID] = key
+			versions[tableID] = row.GetInt64(3)
+		}
+	}
+}
+
 // TableStatsFromStorage loads table stats info from storage.
 func TableStatsFromStorage(sctx sessionctx.Context, snapshot uint64, tableInfo *model.TableInfo, tableID int64, loadAll bool, lease time.Duration, table *statistics.Table) (_ *statistics.Table, err error) {
 	tracker := memory.NewTracker(memory.LabelForAnalyzeMemory, -1)
@@ -572,14 +799,14 @@ func LoadHistogram(sctx sessionctx.Context, tableID int64, isIndex int, histID i
 }
 
 // LoadNeededHistograms will load histograms for those needed columns/indices.
-func LoadNeededHistograms(sctx sessionctx.Context, is infoschema.InfoSchema, statsHandle statstypes.StatsHandle) (err error) {
+func LoadNeededHistograms(sctx sessionctx.Context, is infoschema.InfoSchema, statsCache StatsCache, tables util.TableInfoGetter) (err error) {
 	items := asyncload.AsyncLoadHistogramNeededItems.AllItems()
 	for _, item := range items {
 		if !item.IsIndex {
-			err = loadNeededColumnHistograms(sctx, statsHandle, item.TableItemID, item.FullLoad)
+			err = loadNeededColumnHistograms(sctx, statsCache, tables, item.TableItemID, item.FullLoad)
 		} else {
 			// Index is always full load.
-			err = loadNeededIndexHistograms(sctx, is, statsHandle, item.TableItemID)
+			err = loadNeededIndexHistograms(sctx, is, statsCache, tables, item.TableItemID)
 		}
 		if err != nil {
 			statslogutil.StatsSampleLogger().Error("load needed histogram failed",
@@ -598,7 +825,7 @@ func LoadNeededHistograms(sctx sessionctx.Context, is infoschema.InfoSchema, sta
 }
 
 // CleanFakeItemsForShowHistInFlights cleans the invalid inserted items.
-func CleanFakeItemsForShowHistInFlights(statsCache statstypes.StatsCache) int {
+func CleanFakeItemsForShowHistInFlights(statsCache statstypes.StatsCacheGetter) int {
 	items := asyncload.AsyncLoadHistogramNeededItems.AllItems()
 	reallyNeeded := 0
 	for _, item := range items {
@@ -624,7 +851,7 @@ func CleanFakeItemsForShowHistInFlights(statsCache statstypes.StatsCache) int {
 	return reallyNeeded
 }
 
-func loadNeededColumnHistograms(sctx sessionctx.Context, statsHandle statstypes.StatsHandle, col model.TableItemID, fullLoad bool) (err error) {
+func loadNeededColumnHistograms(sctx sessionctx.Context, statsCache StatsCache, tables util.TableInfoGetter, col model.TableItemID, fullLoad bool) (err error) {
 	// Regardless of whether the load is successful or not, we must remove the item from the async load list.
 	// The principle is to load the histogram for each column at most once in async load, as we already have a retry mechanism in the sync load.
 	defer asyncload.AsyncLoadHistogramNeededItems.Delete(col)
@@ -633,7 +860,7 @@ func loadNeededColumnHistograms(sctx sessionctx.Context, statsHandle statstypes.
 	if col.ID <= 0 {
 		return nil
 	}
-	statsTbl, ok := statsHandle.Get(col.TableID)
+	statsTbl, ok := statsCache.Get(col.TableID)
 	if !ok {
 		// This could happen when the table is dropped after the async load is triggered.
 		statslogutil.StatsSampleLogger().Info(
@@ -647,7 +874,7 @@ func loadNeededColumnHistograms(sctx sessionctx.Context, statsHandle statstypes.
 	// Because we don't want to access all table information when init stats.
 	// Therefore, we need to get the column info from the domain on demand.
 	is := sctx.GetLatestInfoSchema().(infoschema.InfoSchema)
-	tbl, ok := statsHandle.TableInfoByID(is, col.TableID)
+	tbl, ok := tables.TableInfoByID(is, col.TableID)
 	if !ok {
 		// This could happen when the table is dropped after the async load is triggered.
 		statslogutil.StatsSampleLogger().Info(
@@ -678,7 +905,7 @@ func loadNeededColumnHistograms(sctx sessionctx.Context, statsHandle statstypes.
 			fakeCol := statistics.EmptyColumn(tblInfo.ID, tblInfo.PKIsHandle, colInfo)
 			statsTbl = statsTbl.CopyAs(statistics.ColumnMapWritable)
 			statsTbl.SetCol(col.ID, fakeCol)
-			statsHandle.UpdateStatsCache(statstypes.CacheUpdate{
+			statsCache.UpdateStatsCache(statstypes.CacheUpdate{
 				Updated: []*statistics.Table{statsTbl},
 			})
 		}
@@ -722,7 +949,7 @@ func loadNeededColumnHistograms(sctx sessionctx.Context, statsHandle statstypes.
 	}
 	// Reload the latest stats cache, otherwise the `updateStatsCache` may fail with high probability, because functions
 	// like `GetPartitionStats` called in `fmSketchFromStorage` would have modified the stats cache already.
-	statsTbl, ok = statsHandle.Get(col.TableID)
+	statsTbl, ok = statsCache.Get(col.TableID)
 	if !ok {
 		// This could happen when the table is dropped after the async load is triggered.
 		statslogutil.StatsSampleLogger().Info(
@@ -745,7 +972,7 @@ func loadNeededColumnHistograms(sctx sessionctx.Context, statsHandle statstypes.
 		}
 	}
 	statsTbl.SetCol(col.ID, colHist)
-	statsHandle.UpdateStatsCache(statstypes.CacheUpdate{
+	statsCache.UpdateStatsCache(statstypes.CacheUpdate{
 		Updated: []*statistics.Table{statsTbl},
 	})
 	if col.IsSyncLoadFailed {
@@ -759,12 +986,12 @@ func loadNeededColumnHistograms(sctx sessionctx.Context, statsHandle statstypes.
 
 // loadNeededIndexHistograms loads the necessary index histograms.
 // It is similar to loadNeededColumnHistograms, but for index.
-func loadNeededIndexHistograms(sctx sessionctx.Context, is infoschema.InfoSchema, statsHandle statstypes.StatsHandle, idx model.TableItemID) (err error) {
+func loadNeededIndexHistograms(sctx sessionctx.Context, is infoschema.InfoSchema, statsCache StatsCache, tables util.TableInfoGetter, idx model.TableItemID) (err error) {
 	// Regardless of whether the load is successful or not, we must remove the item from the async load list.
 	// The principle is to load the histogram for each index at most once in async load, as we already have a retry mechanism in the sync load.
 	defer asyncload.AsyncLoadHistogramNeededItems.Delete(idx)
 
-	tbl, ok := statsHandle.Get(idx.TableID)
+	tbl, ok := statsCache.Get(idx.TableID)
 	if !ok {
 		// This could happen when the table is dropped after the async load is triggered.
 		statslogutil.StatsSampleLogger().Info(
@@ -789,7 +1016,7 @@ func loadNeededIndexHistograms(sctx sessionctx.Context, is infoschema.InfoSchema
 		}
 		return err
 	}
-	tblInfo, ok := statsHandle.TableInfoByID(is, idx.TableID)
+	tblInfo, ok := tables.TableInfoByID(is, idx.TableID)
 	if !ok {
 		// This could happen when the table is dropped after the async load is triggered.
 		statslogutil.StatsSampleLogger().Info(
@@ -827,7 +1054,7 @@ func loadNeededIndexHistograms(sctx sessionctx.Context, is infoschema.InfoSchema
 		StatsLoadedStatus: statistics.NewStatsFullLoadStatus(),
 	}
 
-	tbl, ok = statsHandle.Get(idx.TableID)
+	tbl, ok = statsCache.Get(idx.TableID)
 	if !ok {
 		// This could happen when the table is dropped after the async load is triggered.
 		statslogutil.StatsSampleLogger().Info(
@@ -843,7 +1070,7 @@ func loadNeededIndexHistograms(sctx sessionctx.Context, is infoschema.InfoSchema
 		tbl.LastAnalyzeVersion = max(tbl.LastAnalyzeVersion, idxHist.LastUpdateVersion)
 	}
 	tbl.SetIdx(idx.ID, idxHist)
-	statsHandle.UpdateStatsCache(statstypes.CacheUpdate{
+	statsCache.UpdateStatsCache(statstypes.CacheUpdate{
 		Updated: []*statistics.Table{tbl},
 	})
 	if idx.IsSyncLoadFailed {
@@ -857,15 +1084,9 @@ func loadNeededIndexHistograms(sctx sessionctx.Context, is infoschema.InfoSchema
 
 // StatsMetaByTableIDFromStorage gets the stats meta of a table from storage.
 func StatsMetaByTableIDFromStorage(sctx sessionctx.Context, tableID int64, snapshot uint64) (version uint64, modifyCount, count int64, err error) {
-	var rows []chunk.Row
-	if snapshot == 0 {
-		rows, _, err = util.ExecRows(sctx,
-			"SELECT version, modify_count, count from mysql.stats_meta where table_id = %? order by version", tableID)
-	} else {
-		rows, _, err = util.ExecWithOpts(sctx,
-			[]sqlexec.OptionFuncAlias{sqlexec.ExecOptionWithSnapshot(snapshot), sqlexec.ExecOptionUseCurSession},
-			"SELECT version, modify_count, count from mysql.stats_meta where table_id = %? order by version", tableID)
-	}
+	rows, _, err := execRowsAtSnapshot(
+		util.StatsCtx, sctx, snapshot,
+		"SELECT version, modify_count, count from mysql.stats_meta where table_id = %? order by version", tableID)
 	if err != nil || len(rows) == 0 {
 		return
 	}

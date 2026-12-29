@@ -376,73 +376,151 @@ func TestAddIndexForGeneratedColumn(t *testing.T) {
 	tk.MustExec("admin check table gcai_table")
 }
 
-func TestAnalyzeStuck(t *testing.T) {
+// TestDDLWaitsForAnalyze checks that a DDL waits for a slow ANALYZE over many status
+// checks, and that the job then records a finished ANALYZE.
+func TestDDLWaitsForAnalyze(t *testing.T) {
 	store := testkit.CreateMockStoreWithSchemaLease(t, indexModifyLease, mockstore.WithDDLChecker())
-
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("set @@tidb_stats_update_during_ddl = 1")
 	tk.MustExec("use test")
-	tk.MustExec("drop table if exists t_add_index_stuck")
-	tk.MustExec("create table t_add_index_stuck (c1 int, c2 int, c3 int)")
+	tk.MustExec("create table t (a int, b int, key idx_b(b))")
+	tk.MustExec("insert into t values (1, 1)")
 
-	for i := 0; i < 10; i++ {
-		tk.MustExec("insert into t_add_index_stuck values (?, ?, ?)", i, i, i)
-	}
+	oldCheckInterval := ddl.DefaultAnalyzeCheckInterval
+	ddl.DefaultAnalyzeCheckInterval = 50 * time.Millisecond
+	t.Cleanup(func() { ddl.DefaultAnalyzeCheckInterval = oldCheckInterval })
 
-	oldCumulativeTimeout := ddl.DefaultCumulativeTimeout
-	defer func() {
-		ddl.DefaultCumulativeTimeout = oldCumulativeTimeout
-	}()
-	ddl.DefaultCumulativeTimeout = 2 * time.Second
-
-	// enable failpoint to simulate analyze stuck
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	// Unblock the ANALYZE also when the test fails, so that the store can close.
+	t.Cleanup(func() { close(release) })
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAnalyzeTable", func() {
-		time.Sleep(ddl.DefaultCumulativeTimeout + 10*time.Second)
+		started <- struct{}{}
+		<-release
+	})
+	var jobID atomic.Int64
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/analyzeTableDone", func(job *model.Job) {
+		jobID.Store(job.ID)
+	})
+
+	for _, sql := range []string{
+		"alter table t add index idx_a(a)",
+		"alter table t modify column b varchar(16)", // rebuilds idx_b
+	} {
+		done := make(chan error, 1)
+		go func() {
+			_, err := tk.Session().Execute(context.Background(), sql)
+			done <- err
+		}()
+		<-started
+		select {
+		case err := <-done:
+			t.Fatalf("%q finished before its ANALYZE, err: %v", sql, err)
+		case <-time.After(2 * time.Second):
+		}
+		release <- struct{}{}
+		require.NoError(t, <-done)
+		historyJob, err := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, err)
+		require.Equal(t, int8(model.AnalyzeStateDone), historyJob.ReorgMeta.AnalyzeState, sql)
+	}
+}
+
+// TestDDLAnalyzeScanConcurrency checks the scan concurrency of the ANALYZE that
+// each kind of DDL runs, when the DDL session has tidb_distsql_scan_concurrency 7.
+func TestDDLAnalyzeScanConcurrency(t *testing.T) {
+	store := testkit.CreateMockStoreWithSchemaLease(t, indexModifyLease, mockstore.WithDDLChecker())
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int, b int, c int, key idx_b(b), key idx_c(c))")
+	tk.MustExec("insert into t values (1, 1, 1)")
+	tk.MustExec("set @@tidb_stats_update_during_ddl = 1")
+	tk.MustExec("set @@tidb_distsql_scan_concurrency = 7")
+
+	var concurrency atomic.Int64
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/analyzeColumnsRequestBuilt", func(req *kv.Request) {
+		concurrency.Store(int64(req.Concurrency))
+	})
+	for _, sql := range []string{
+		"alter table t add index idx_a(a)",
+		"alter table t modify column b varchar(16)",   // rebuilds idx_b
+		"alter table t change column c c varchar(16)", // rebuilds idx_c
+		"alter table t add index idx_ab(a, b), add column d int",
+	} {
+		concurrency.Store(0)
+		tk.MustExec(sql)
+		require.Equal(t, int64(7), concurrency.Load(), sql)
+	}
+}
+
+// TestCancelDDLStopsAnalyze checks that cancelling a DDL that waits for its
+// ANALYZE also stops the ANALYZE.
+func TestCancelDDLStopsAnalyze(t *testing.T) {
+	store := testkit.CreateMockStoreWithSchemaLease(t, indexModifyLease, mockstore.WithDDLChecker())
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int)")
+	tk.MustExec("insert into t values (1)")
+	tk.MustExec("set @@tidb_stats_update_during_ddl = 1")
+
+	oldCheckInterval := ddl.DefaultAnalyzeCheckInterval
+	ddl.DefaultAnalyzeCheckInterval = 50 * time.Millisecond
+	t.Cleanup(func() { ddl.DefaultAnalyzeCheckInterval = oldCheckInterval })
+
+	// The ANALYZE runs until its context is cancelled.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockSlowAnalyzeV2", "return(true)")
+	var jobID atomic.Int64
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/analyzeTableDone", func(job *model.Job) {
+		jobID.Store(job.ID)
+	})
+	analyzeErr := make(chan error, 1)
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterAnalyzeTable", func(err *error) {
+		analyzeErr <- *err
 	})
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := tk.Session().Execute(context.Background(), "alter table t_add_index_stuck add index c3_index(c3)")
+		_, err := tk.Session().Execute(context.Background(), "alter table t add index idx_a(a)")
 		done <- err
 	}()
+	require.Eventually(t, func() bool { return jobID.Load() != 0 }, time.Minute, 10*time.Millisecond)
+	testkit.NewTestKit(t, store).MustExec(fmt.Sprintf("admin cancel ddl jobs %d", jobID.Load()))
+	require.ErrorContains(t, <-done, "Cancelled DDL job")
 	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(10*time.Second + time.Minute):
-		t.Fatalf("add index did not finish in expected time")
+	case err := <-analyzeErr:
+		require.Error(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the ANALYZE did not stop after its DDL was cancelled")
 	}
+}
 
-	tbl := external.GetTableByName(t, tk, "test", "t_add_index_stuck")
-	var found bool
-	for _, idx := range tbl.Indices() {
-		if strings.EqualFold(idx.Meta().Name.L, "c3_index") {
-			found = true
-			break
-		}
+func TestAnalyzeTableWithQuotedIdentifiers(t *testing.T) {
+	store := testkit.CreateMockStoreWithSchemaLease(t, indexModifyLease, mockstore.WithDDLChecker())
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@tidb_stats_update_during_ddl = 1")
+
+	quoteIdent := func(name string) string {
+		return "`" + strings.ReplaceAll(name, "`", "``") + "`"
 	}
-	require.True(t, found)
+	dbName := "db`name"
+	tableName := "table`name"
+	quotedDB := quoteIdent(dbName)
+	quotedTable := quoteIdent(tableName)
 
-	// verify analyze eventually executes successfully by checking stats_meta
-	require.Eventually(t, func() bool {
-		rows := tk.MustQuery("show stats_meta where table_name = 't_add_index_stuck'").Rows()
-		return len(rows) > 0
-	}, time.Minute, 200*time.Millisecond)
+	tk.MustExec("create database " + quotedDB)
+	t.Cleanup(func() {
+		tk.MustExec("drop database " + quotedDB)
+	})
+	tk.MustExec("create table " + quotedDB + "." + quotedTable + " (id int)")
+	tk.MustExec("insert into " + quotedDB + "." + quotedTable + " values (1)")
+	tk.MustExec("delete from mysql.analyze_jobs")
 
-	go func() {
-		_, err := tk.Session().Execute(context.Background(), "alter table t_add_index_stuck modify column c2 bigint")
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(10*time.Second + time.Minute):
-		t.Fatalf("modify column did not finish in expected time")
-	}
-
-	require.Eventually(t, func() bool {
-		rows := tk.MustQuery("show stats_meta where table_name = 't_add_index_stuck'").Rows()
-		return len(rows) > 0
-	}, time.Minute, 200*time.Millisecond)
+	tk.MustExec("alter table " + quotedDB + "." + quotedTable + " add index idx_id (id)")
+	tk.MustQuery(
+		"select count(*) from mysql.analyze_jobs where table_schema = ? and table_name = ?",
+		dbName,
+		tableName,
+	).Check(testkit.Rows("1"))
 }
 
 func TestAnalyzeOwnerResignNoReRun(t *testing.T) {
@@ -1277,7 +1355,7 @@ func TestAddIndexWithAnalyze(t *testing.T) {
 	idxBInfo := tbl.Meta().FindIndexByName("idx_b")
 	require.NotNil(t, idxBInfo)
 	// check the stats handle
-	statsTable, ok := dom.StatsHandle().StatsCache.Get(tbl.Meta().ID)
+	statsTable, ok := dom.StatsHandle().Cache().Get(tbl.Meta().ID)
 	require.True(t, ok)
 	// check the stats element is analyzed
 	require.True(t, statsTable.ColAndIdxExistenceMap.Has(aInfo.ID, false))
@@ -1309,7 +1387,7 @@ func TestAddIndexWithAnalyze(t *testing.T) {
 	idxInfo = tbl.Meta().FindIndexByName("idx")
 	require.NotNil(t, idxInfo)
 	// check the stats handle
-	statsTable, ok = dom.StatsHandle().StatsCache.Get(tbl.Meta().ID)
+	statsTable, ok = dom.StatsHandle().Cache().Get(tbl.Meta().ID)
 	require.True(t, ok)
 	// check the stats element is analyzed
 	require.True(t, statsTable.ColAndIdxExistenceMap.Has(aInfo.ID, false))
@@ -1346,7 +1424,7 @@ func TestAddIndexWithAnalyze(t *testing.T) {
 	idInfo := tbl.Meta().FindPublicColumnByName("id")
 	require.NotNil(t, idInfo)
 	// check the stats handle
-	statsTable, ok = dom.StatsHandle().StatsCache.Get(tbl.Meta().ID)
+	statsTable, ok = dom.StatsHandle().Cache().Get(tbl.Meta().ID)
 	require.True(t, ok)
 	// column is analyzed from last time.
 	require.True(t, statsTable.ColAndIdxExistenceMap.Has(idInfo.ID, false))
@@ -1364,7 +1442,7 @@ func TestAddIndexWithAnalyze(t *testing.T) {
 	require.NotNil(t, idxInfo)
 
 	// check the stats handle
-	statsTable, ok = dom.StatsHandle().StatsCache.Get(tbl.Meta().ID)
+	statsTable, ok = dom.StatsHandle().Cache().Get(tbl.Meta().ID)
 	require.True(t, ok)
 	// column is analyzed from last time.
 	require.True(t, statsTable.ColAndIdxExistenceMap.Has(idInfo.ID, false))
@@ -1400,6 +1478,7 @@ func TestCreateTableWithVectorIndex(t *testing.T) {
 		indexes := tbl.Meta().Indices
 		require.Equal(t, 2, len(indexes))
 		require.Equal(t, ast.IndexTypeVector, indexes[0].Tp)
+		require.Equal(t, model.VectorIndexKindHNSW, indexes[0].VectorInfo.Kind)
 		require.Equal(t, model.DistanceMetricCosine, indexes[0].VectorInfo.DistanceMetric)
 		require.Equal(t, "vector_index", tbl.Meta().Indices[0].Name.O)
 		require.Equal(t, "vector_index_2", tbl.Meta().Indices[1].Name.O)
@@ -1473,6 +1552,13 @@ func TestCreateTableWithColumnarIndex(t *testing.T) {
 		conf.CSE.ColumnarStoreType = "columnar"
 	})
 	checkCreateTableWithColumnarIdx(1)
+
+	tk.MustExec("set global tidb_columnar_storage_enabled = 'OFF'")
+	tk.MustGetErrCode("create table t_off(a int, b int, c int, columnar index idx(b) using inverted);", errno.ErrUnsupportedDDLOperation)
+	tk.MustContainErrMsg("create table t_off(a int, b int, c int, columnar index idx(b) using inverted);",
+		"Unsupported add columnar index: Columnar Storage is not enabled")
+	tk.MustQuery("show tables like 't_off'").Check(testkit.Rows())
+	tk.MustExec("set global tidb_columnar_storage_enabled = 'ON'")
 
 	config.UpdateGlobal(func(conf *config.Config) {
 		conf.CSE.ColumnarStoreType = "tiflash"
@@ -1573,8 +1659,8 @@ func TestAddVectorIndexSimple(t *testing.T) {
 	lastWarn := warnings[len(warnings)-1]
 	require.Truef(t, terror.ErrorEqual(dbterror.ErrDupKeyName, lastWarn.Err), "err %v", lastWarn.Err)
 	require.Equal(t, contextutil.WarnLevelNote, lastWarn.Level)
-	tk.MustContainErrMsg("alter table t add vector index if not exists idx((vec_cosine_distance(c))) USING HNSW;",
-		"[ddl:1061]vector index vecIdx function vec_cosine_distance already exist on column c")
+	// The index name already exists, so IF NOT EXISTS makes the statement a no-op.
+	tk.MustExec("alter table t add vector index if not exists idx((vec_cosine_distance(c))) USING HNSW;")
 
 	// normal test cases
 	tk.MustExec("drop table if exists t;")
@@ -1593,6 +1679,7 @@ func TestAddVectorIndexSimple(t *testing.T) {
 	indexes = tbl.Meta().Indices
 	require.Equal(t, 1, len(indexes))
 	require.Equal(t, ast.IndexTypeVector, indexes[0].Tp)
+	require.Equal(t, model.VectorIndexKindHNSW, indexes[0].VectorInfo.Kind)
 	require.Equal(t, model.DistanceMetricCosine, indexes[0].VectorInfo.DistanceMetric)
 	// test row count
 	jobs, err := getJobsBySQL(tk.Session(), "tidb_ddl_history", "order by job_id desc limit 1")
@@ -1657,6 +1744,7 @@ func TestAddVectorIndexSimple(t *testing.T) {
 	indexes = tbl.Meta().Indices
 	require.Equal(t, 1, len(indexes))
 	require.Equal(t, ast.IndexTypeVector, indexes[0].Tp)
+	require.Equal(t, model.VectorIndexKindHNSW, indexes[0].VectorInfo.Kind)
 	require.Equal(t, model.DistanceMetricCosine, indexes[0].VectorInfo.DistanceMetric)
 	tk.MustQuery("select * from t;").Check(testkit.Rows("1 [1,2.1,3.3]"))
 	tk.MustQuery("show create table t").Check(testkit.Rows("t CREATE TABLE `t` (\n" +
@@ -1749,7 +1837,8 @@ func TestAddColumnarIndexSimple(t *testing.T) {
 	lastWarn := warnings[len(warnings)-1]
 	require.Truef(t, terror.ErrorEqual(dbterror.ErrDupKeyName, lastWarn.Err), "err %v", lastWarn.Err)
 	require.Equal(t, contextutil.WarnLevelNote, lastWarn.Level)
-	tk.MustContainErrMsg("alter table t add columnar index if not exists idx(c) USING INVERTED;", "[ddl:1061]inverted columnar index  already exist on column c")
+	// The index name already exists, so IF NOT EXISTS makes the statement a no-op.
+	tk.MustExec("alter table t add columnar index if not exists idx(c) USING INVERTED;")
 
 	// normal test cases
 	tk.MustExec("drop table if exists t;")

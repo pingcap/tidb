@@ -169,6 +169,14 @@ func TestCompare(t *testing.T) {
 	args = bf.getArgs()
 	require.Equal(t, mysql.TypeJSON, args[0].GetType(ctx).GetType())
 	require.Equal(t, mysql.TypeJSON, args[1].GetType(ctx).GetType())
+
+	// Some callers override a comparison function's derived collation after construction.
+	bf, err = funcs[ast.EQ].getFunction(ctx, primitiveValsToConstants(ctx, []any{"a", "A"}))
+	require.NoError(t, err)
+	bf.SetCharsetAndCollation("utf8mb4", "utf8mb4_unicode_ci")
+	result, err := evalBuiltinFunc(bf, ctx, chunk.Row{})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), result.GetInt64())
 }
 
 func TestCoalesce(t *testing.T) {
@@ -279,6 +287,34 @@ func TestIntervalFunc(t *testing.T) {
 		v, err := evalBuiltinFunc(f, ctx, chunk.Row{})
 		require.NoError(t, err)
 		require.Equal(t, test.ret, v.GetInt64())
+	}
+}
+
+func TestIntervalFuncCloneKeepsHasNullable(t *testing.T) {
+	ctx := createContext(t)
+	intTp := types.NewFieldType(mysql.TypeLonglong)
+	notNullIntTp := types.NewFieldType(mysql.TypeLonglong)
+	notNullIntTp.AddFlag(mysql.NotNullFlag)
+	notNullRealTp := types.NewFieldType(mysql.TypeDouble)
+	notNullRealTp.AddFlag(mysql.NotNullFlag)
+	// The list is not sorted, so the linear search and the binary search give different results.
+	row := chunk.MutRowFromDatums(types.MakeDatums(10, nil, 1)).ToRow()
+	cols := []Expression{
+		&Column{Index: 0, RetType: notNullIntTp},
+		&Column{Index: 1, RetType: intTp},
+		&Column{Index: 2, RetType: notNullIntTp},
+	}
+	for _, n := range []*Constant{
+		{Value: types.NewIntDatum(5), RetType: notNullIntTp},
+		{Value: types.NewFloat64Datum(5.5), RetType: notNullRealTp},
+	} {
+		f, err := funcs[ast.Interval].getFunction(ctx, append([]Expression{n}, cols...))
+		require.NoError(t, err)
+		for _, sig := range []builtinFunc{f, f.Clone()} {
+			v, err := evalBuiltinFunc(sig, ctx, row)
+			require.NoError(t, err)
+			require.Equal(t, int64(0), v.GetInt64(), "%T", sig)
+		}
 	}
 }
 
@@ -428,6 +464,10 @@ func TestIssue46475(t *testing.T) {
 	require.Equal(t, f.GetType(ctx).GetType(), mysql.TypeDate)
 }
 
+type skipNotNullFoldingBuildContext struct{ BuildContext }
+
+func (skipNotNullFoldingBuildContext) SkipNotNullFolding() bool { return true }
+
 func TestRefineArgsWithNullableColumn(t *testing.T) {
 	ctx := createContext(t)
 	uint64Const := primitiveValsToConstants(ctx, []any{uint64(9223372036854775808)})[0]
@@ -439,4 +479,87 @@ func TestRefineArgsWithNullableColumn(t *testing.T) {
 	args := f.refineArgsByUnsignedFlag(ctx, []Expression{uint64Const, int64Column})
 	require.Equal(t, uint64Const, args[0])
 	require.Equal(t, int64Column, args[1])
+
+	// Result masking may replace a signed column with an unsigned value. Keep
+	// its dependency until substitution, even when the original column is nullable.
+	for _, notNull := range []bool{false, true} {
+		int64Column.RetType = types.NewFieldType(mysql.TypeLonglong)
+		if notNull {
+			int64Column.RetType.AddFlag(mysql.NotNullFlag)
+		}
+		for _, skipFolding := range []bool{false, true} {
+			var buildCtx BuildContext = ctx
+			if skipFolding {
+				buildCtx = skipNotNullFoldingBuildContext{ctx}
+			}
+			for _, args := range [][]Expression{{int64Column, uint64Const}, {uint64Const, int64Column}} {
+				expr, err := NewFunction(buildCtx, ast.NullEQ, types.NewFieldType(mysql.TypeLonglong), args...)
+				require.NoError(t, err)
+				if skipFolding {
+					require.Equal(t, []*Column{int64Column}, ExtractColumns(expr))
+				} else {
+					require.IsType(t, &Constant{}, expr)
+					value, isNull, err := expr.EvalInt(ctx, chunk.Row{})
+					require.NoError(t, err)
+					require.False(t, isNull)
+					require.Zero(t, value)
+				}
+			}
+		}
+	}
+
+	// An invalid TIME constant must keep the column dependency for masking,
+	// without making a NULL column match the failed cast's NULL result.
+	durationColumn := &Column{RetType: types.NewFieldType(mysql.TypeDuration)}
+	invalidDuration := primitiveValsToConstants(ctx, []any{"not-a-time"})[0]
+	for _, args := range [][]Expression{{durationColumn, invalidDuration}, {invalidDuration, durationColumn}} {
+		expr, err := NewFunction(skipNotNullFoldingBuildContext{ctx}, ast.NullEQ, types.NewFieldType(mysql.TypeLonglong), args...)
+		require.NoError(t, err)
+		require.Equal(t, []*Column{durationColumn}, ExtractColumns(expr))
+		value, isNull, err := expr.EvalInt(ctx, chunk.MutRowFromValues(nil).ToRow())
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Zero(t, value)
+	}
+}
+
+func TestIntervalClonePreservesNullable(t *testing.T) {
+	ctx := createContext(t)
+
+	intConstant := func(value any) Expression {
+		retType := types.NewFieldType(mysql.TypeLonglong)
+		if value != nil {
+			retType.AddFlag(mysql.NotNullFlag)
+		}
+		return &Constant{Value: types.NewDatum(value), RetType: retType}
+	}
+	args := []Expression{
+		intConstant(1),
+		intConstant(nil),
+		intConstant(nil),
+		intConstant(nil),
+		intConstant(2),
+	}
+	f, err := funcs[ast.Interval].getFunction(ctx, args)
+	require.NoError(t, err)
+	intSig, ok := f.(*builtinIntervalIntSig)
+	require.True(t, ok)
+	require.True(t, intSig.hasNullable)
+
+	eval := func(f builtinFunc) int64 {
+		v, err := evalBuiltinFunc(f, ctx, chunk.Row{})
+		require.NoError(t, err)
+		return v.GetInt64()
+	}
+	require.Equal(t, int64(3), eval(f))
+
+	cloned, ok := f.Clone().(*builtinIntervalIntSig)
+	require.True(t, ok)
+	require.True(t, cloned.hasNullable)
+	require.Equal(t, int64(3), eval(cloned))
+
+	clonedWithArgs, ok := f.CloneWithArgs(f.getArgs()).(*builtinIntervalIntSig)
+	require.True(t, ok)
+	require.True(t, clonedWithArgs.hasNullable)
+	require.Equal(t, int64(3), eval(clonedWithArgs))
 }

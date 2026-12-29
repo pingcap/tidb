@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/filter"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -174,6 +175,9 @@ func GenGIDAndInsertJobsWithRetry(
 			txn.GetSnapshot().SetOption(kv.SnapshotTS, forUpdateTS)
 
 			m := meta.NewMutator(txn)
+			if err = checkAffinityTableGroupIDBudgets(m, specs, count); err != nil {
+				return errors.Trace(err)
+			}
 			ids, err := m.GenGlobalIDs(count)
 			if err != nil {
 				return errors.Trace(err)
@@ -184,6 +188,9 @@ func GenGIDAndInsertJobsWithRetry(
 				}
 			})
 			assignGIDsForJobs(specs, ids)
+			if err = reserveAffinityTableGroupIDs(m, specs); err != nil {
+				return errors.Trace(err)
+			}
 
 			if beforeInsertWithAssignedIDs != nil {
 				cleanup = beforeInsertWithAssignedIDs(specs)
@@ -210,6 +217,52 @@ func GenGIDAndInsertJobsWithRetry(
 		break
 	}
 	return resErr
+}
+
+// CheckAffinityTableGroupIDBudget checks that the global ID stays within
+// tidb_affinity_table_group_max_global_id after allocating idCount IDs for the job and
+// reserving the physical IDs of the group.
+func CheckAffinityTableGroupIDBudget(currentID int64, idCount int, group *model.AffinityTableGroupInfo) error {
+	reserved := group.Partitions * group.MemberSlots
+	limit := vardef.AffinityTableGroupMaxGlobalID.Load()
+	if currentID+int64(idCount)+reserved > limit {
+		return dbterror.ErrAffinityTableGroupIDBudget.GenWithStackByArgs(reserved, currentID, vardef.TiDBAffinityTableGroupMaxGlobalID, limit)
+	}
+	return nil
+}
+
+// checkAffinityTableGroupIDBudgets runs before any ID is allocated. JobSubmitter
+// submits each job that creates an affinity table group alone.
+func checkAffinityTableGroupIDBudgets(m *meta.Mutator, specs []*JobSpec, idCount int) error {
+	for _, spec := range specs {
+		if spec.Job.Type != model.ActionCreateAffinityTableGroup {
+			continue
+		}
+		currentID, err := m.GetGlobalID()
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if err := CheckAffinityTableGroupIDBudget(currentID, idCount, spec.Args.(*model.AffinityTableGroupArgs).GroupInfo); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// reserveAffinityTableGroupIDs reserves the contiguous physical IDs of the groups.
+func reserveAffinityTableGroupIDs(m *meta.Mutator, specs []*JobSpec) error {
+	for _, spec := range specs {
+		if spec.Job.Type != model.ActionCreateAffinityTableGroup {
+			continue
+		}
+		group := spec.Args.(*model.AffinityTableGroupArgs).GroupInfo
+		currentID, err := m.AdvanceGlobalIDs(int(group.Partitions * group.MemberSlots))
+		if err != nil {
+			return errors.Trace(err)
+		}
+		group.StartID = currentID + 1
+	}
+	return nil
 }
 
 type gidAllocator struct {
@@ -253,7 +306,17 @@ func getRequiredGIDCount(specs []*JobSpec) int {
 			continue
 		}
 		switch spec.Job.Type {
-		case model.ActionCreateView, model.ActionCreateSequence, model.ActionCreateTable:
+		case model.ActionMViewRefreshOutOfPlaceCutover:
+			if spec.Args.(*model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs).OldMLogID != 0 {
+				count++
+			}
+		case model.ActionCreateMaterializedViewLog:
+			args := spec.Args.(*model.CreateMaterializedViewLogArgs)
+			count += idCountForTable(args.TableInfo)
+		case model.ActionCreateMaterializedView:
+			args := spec.Args.(*model.CreateMaterializedViewArgs)
+			count += idCountForTable(args.TableInfo)
+		case model.ActionCreateView, model.ActionCreateSequence, model.ActionCreateTable, model.ActionCreateMaterializedViewShadow:
 			args := spec.Args.(*model.CreateTableArgs)
 			count += idCountForTable(args.TableInfo)
 		case model.ActionCreateTables:
@@ -261,7 +324,7 @@ func getRequiredGIDCount(specs []*JobSpec) int {
 			for _, tblArgs := range args.Tables {
 				count += idCountForTable(tblArgs.TableInfo)
 			}
-		case model.ActionCreateSchema, model.ActionCreateResourceGroup:
+		case model.ActionCreateSchema, model.ActionCreateResourceGroup, model.ActionCreateAffinityTableGroup:
 			count++
 		case model.ActionAlterTablePartitioning:
 			args := spec.Args.(*model.TablePartitionArgs)
@@ -288,7 +351,24 @@ func assignGIDsForJobs(specs []*JobSpec, ids []int64) {
 	alloc := &gidAllocator{ids: ids}
 	for _, spec := range specs {
 		switch spec.Job.Type {
-		case model.ActionCreateView, model.ActionCreateSequence, model.ActionCreateTable:
+		case model.ActionMViewRefreshOutOfPlaceCutover:
+			args := spec.Args.(*model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs)
+			if !spec.IDAllocated && args.OldMLogID != 0 {
+				args.NewMLogID = alloc.next()
+			}
+		case model.ActionCreateMaterializedViewLog:
+			args := spec.Args.(*model.CreateMaterializedViewLogArgs)
+			if !spec.IDAllocated {
+				alloc.assignIDsForTable(args.TableInfo)
+			}
+			spec.Job.TableID = args.TableInfo.ID
+		case model.ActionCreateMaterializedView:
+			args := spec.Args.(*model.CreateMaterializedViewArgs)
+			if !spec.IDAllocated {
+				alloc.assignIDsForTable(args.TableInfo)
+			}
+			spec.Job.TableID = args.TableInfo.ID
+		case model.ActionCreateView, model.ActionCreateSequence, model.ActionCreateTable, model.ActionCreateMaterializedViewShadow:
 			args := spec.Args.(*model.CreateTableArgs)
 			if !spec.IDAllocated {
 				alloc.assignIDsForTable(args.TableInfo)
@@ -312,6 +392,12 @@ func assignGIDsForJobs(specs []*JobSpec, ids []int64) {
 				args := spec.Args.(*model.ResourceGroupArgs)
 				args.RGInfo.ID = alloc.next()
 			}
+		case model.ActionCreateAffinityTableGroup:
+			group := spec.Args.(*model.AffinityTableGroupArgs).GroupInfo
+			if !spec.IDAllocated {
+				group.ID = alloc.next()
+			}
+			spec.Job.SchemaID = group.ID
 		case model.ActionAlterTablePartitioning:
 			if !spec.IDAllocated {
 				args := spec.Args.(*model.TablePartitionArgs)
@@ -479,6 +565,33 @@ func job2TableIDs(spec *JobSpec) string {
 	case model.ActionTruncateTable:
 		newTableID := spec.Args.(*model.TruncateTableArgs).NewTableID
 		return strconv.FormatInt(spec.Job.TableID, 10) + "," + strconv.FormatInt(newTableID, 10)
+	case model.ActionCreateMaterializedView:
+		args := spec.Args.(*model.CreateMaterializedViewArgs)
+		if args != nil && len(args.MLogTableIDs) > 0 {
+			ids := make([]int64, 0, len(args.MLogTableIDs)+1)
+			ids = append(ids, spec.Job.TableID)
+			ids = append(ids, args.MLogTableIDs...)
+			return makeStringForIDs(ids)
+		}
+		return strconv.FormatInt(spec.Job.TableID, 10)
+	case model.ActionCreateMaterializedViewLog:
+		args := spec.Args.(*model.CreateMaterializedViewLogArgs)
+		if args != nil && args.TableInfo != nil && args.TableInfo.MaterializedViewLog != nil {
+			baseTableID := args.TableInfo.MaterializedViewLog.BaseTableID
+			if baseTableID > 0 {
+				return makeStringForIDs([]int64{spec.Job.TableID, baseTableID})
+			}
+		}
+		return strconv.FormatInt(spec.Job.TableID, 10)
+	case model.ActionMViewRefreshOutOfPlaceCutover:
+		args := spec.Args.(*model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs)
+		// MDL only waits on the physical objects replaced by cutover. The broader
+		// InvolvingSchemaInfo set serializes changes to upstream refs and children.
+		ids := []int64{spec.Job.TableID, args.ShadowTableID}
+		if args.OldMLogID != 0 {
+			ids = append(ids, args.OldMLogID, args.NewMLogID)
+		}
+		return makeStringForIDs(ids)
 	default:
 		return strconv.FormatInt(spec.Job.TableID, 10)
 	}

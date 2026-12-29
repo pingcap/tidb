@@ -34,6 +34,7 @@ type DistanceMetric string
 
 // Note: tipb.VectorDistanceMetric's enum names must be aligned with these constant values.
 const (
+	// DistanceMetricL2 is L2 distance.
 	DistanceMetricL2 DistanceMetric = "L2"
 	// DistanceMetricCosine is cosine distance.
 	DistanceMetricCosine DistanceMetric = "COSINE"
@@ -66,6 +67,14 @@ const (
 	// GlobalIndexVersionV2 is the next, not yet implemented format (version 2) where partition ID
 	// is encoded in the key ONLY!
 	GlobalIndexVersionV2 uint8 = 2
+)
+
+// VectorIndexKind is the kind of vector index.
+type VectorIndexKind string
+
+const (
+	// VectorIndexKindHNSW is HNSW index.
+	VectorIndexKindHNSW VectorIndexKind = "HNSW"
 )
 
 // globalIndexV1Supported tracks whether all TiDB nodes in the cluster support
@@ -117,6 +126,8 @@ var IndexableDistanceMetricToFnName = map[DistanceMetric]string{
 
 // VectorIndexInfo is the information of vector index of a column.
 type VectorIndexInfo struct {
+	// Kind is the kind of vector index. Currently only HNSW is supported.
+	Kind VectorIndexKind `json:"kind"`
 	// Dimension is the dimension of the vector.
 	Dimension uint64 `json:"dimension"`
 	// DistanceMetric is the distance metric used by the index.
@@ -180,51 +191,23 @@ func FieldTypeToInvertedIndexInfo(tp types.FieldType, columnID int64) *InvertedI
 	}
 }
 
-// FullTextParserType is the tokenizer kind.
-// Note: Must use UPPER_UNDER_SCORE naming convension.
-type FullTextParserType string
+// FullTextParserType is the tokenizer kind stored in full-text index metadata.
+type FullTextParserType = ast.FullTextParserType
 
+// Legacy full-text parser kinds retained for metadata compatibility.
 const (
-	// FullTextParserTypeInvalid is the invalid tokenizer
-	FullTextParserTypeInvalid FullTextParserType = "INVALID"
-	// FullTextParserTypeStandardV1 is the standard parser, for English texts
-	// The value matches with the supported tokenizer in Libclara.
-	FullTextParserTypeStandardV1 FullTextParserType = "STANDARD_V1"
-	// FullTextParserTypeMultilingualV1 is a parser for multilingual texts
-	// The value matches with the supported tokenizer in Libclara.
-	FullTextParserTypeMultilingualV1 FullTextParserType = "MULTILINGUAL_V1"
+	FullTextParserTypeInvalid        = ast.FullTextParserTypeInvalid
+	FullTextParserTypeStandardV1     = ast.FullTextParserTypeStandardV1
+	FullTextParserTypeMultilingualV1 = ast.FullTextParserTypeMultilingualV1
 )
 
-// SQLName returns the SQL keyword name of the fulltext parser, which must not include
-// any version or internal suffix. This is what we present to users and show in error messages.
-func (t FullTextParserType) SQLName() string {
-	switch t {
-	case FullTextParserTypeStandardV1:
-		return "STANDARD"
-	case FullTextParserTypeMultilingualV1:
-		return "MULTILINGUAL"
-	default:
-		return "INVALID"
-	}
-}
-
-// GetFullTextParserTypeBySQLName returns the FullTextParserType by a SQL name.
+// GetFullTextParserTypeBySQLName resolves a SQL parser name.
 func GetFullTextParserTypeBySQLName(name string) FullTextParserType {
-	switch strings.ToUpper(name) {
-	case "STANDARD":
-		return FullTextParserTypeStandardV1
-	case "MULTILINGUAL":
-		return FullTextParserTypeMultilingualV1
-	default:
-		return FullTextParserTypeInvalid
-	}
+	return ast.GetFullTextParserTypeBySQLName(name)
 }
 
-// FullTextIndexInfo is the information of FULLTEXT index of a column.
-type FullTextIndexInfo struct {
-	ParserType FullTextParserType `json:"parser_type"`
-	// TODO: Add other options
-}
+// FullTextIndexInfo stores full-text index analyzer metadata.
+type FullTextIndexInfo = ast.FullTextIndexInfo
 
 // ColumnarIndexType is the type of columnar index.
 type ColumnarIndexType uint8
@@ -284,6 +267,13 @@ type IndexInfo struct {
 	// 2=v2 with partition ID in key only (TODO).
 	GlobalIndexVersion uint8              `json:"global_index_version,omitempty"`
 	RegionSplitPolicy  *RegionSplitPolicy `json:"region_split_policy,omitempty"` // RegionSplitPolicy is the persistent split policy.
+}
+
+// HypoIndexInfo keeps a session-local index together with its expression columns.
+// Embedding IndexInfo preserves the session-state JSON format of ordinary hypothetical indexes.
+type HypoIndexInfo struct {
+	*IndexInfo
+	HiddenColumns []*ColumnInfo `json:"hidden_columns,omitempty"`
 }
 
 // Hash64 implement HashEquals interface.
@@ -416,6 +406,13 @@ type RegionSplitPolicy struct {
 
 	// Number of regions to split into
 	Regions int64 `json:"regions"`
+
+	// TimeZone is the session time zone that defined this policy. Temporal
+	// bounds are interpreted in this zone when the policy is applied later, so
+	// a DDL worker in another zone reproduces the same split keys.
+	// Empty means the policy was stored before the zone was persisted; the
+	// applying session's zone is used.
+	TimeZone string `json:"time_zone,omitempty"`
 }
 
 // Clone clones RegionSplitPolicy

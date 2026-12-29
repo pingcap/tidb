@@ -25,7 +25,6 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/cost"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/util"
-	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
@@ -200,7 +199,7 @@ func initUnfinishedPathsFromExpr(
 
 		// case 2: try to use the previous logic to handle mv index
 		if isMVIndexPath(path) {
-			accessFilters, remainingFilters, tp := collectFilters4MVIndex(ds.SCtx(), cnfItems, idxCols)
+			accessFilters, remainingFilters, tp := collectFilters4MVIndex(ds.SCtx(), cnfItems, idxCols, path.Index)
 			if len(accessFilters) > 0 && (tp == multiValuesOROnMVColTp || tp == singleValueOnMVColTp) {
 				ret[i].initedWithValidRange = true
 				ret[i].usableFilters = accessFilters
@@ -378,6 +377,7 @@ func buildIntoAccessPath(
 					ds.SCtx(),
 					unfinishedPath.usableFilters,
 					idxCols,
+					unfinishedPath.path.Index,
 				)
 				if len(accessFilters) == 0 {
 					continue
@@ -485,7 +485,7 @@ func buildIntoAccessPath(
 	// comparing the row count just for estimation here.
 	pathsForEstimate := make([]*util.AccessPath, 0, len(allAlternativePaths))
 	for _, oneORBranch := range allAlternativePaths {
-		pathsWithMinRowCount := slices.MinFunc(oneORBranch, cmpAlternatives(ds.SCtx().GetSessionVars()))
+		pathsWithMinRowCount := slices.MinFunc(oneORBranch, cmpAlternatives(ds))
 		pathsForEstimate = append(pathsForEstimate, pathsWithMinRowCount...)
 	}
 	possiblePath.CountAfterAccess = estimateCountAfterAccessForIndexMergeOR(ds, pathsForEstimate)
@@ -493,7 +493,7 @@ func buildIntoAccessPath(
 	return possiblePath
 }
 
-func cmpAlternatives(sessionVars *variable.SessionVars) func(lhs, rhs []*util.AccessPath) int {
+func cmpAlternatives(ds *logicalop.DataSource) func(lhs, rhs []*util.AccessPath) int {
 	allPointOrEmptyRange := func(paths []*util.AccessPath) bool {
 		// Prefer the path with empty range or all point ranges.
 		for _, path := range paths {
@@ -501,11 +501,11 @@ func cmpAlternatives(sessionVars *variable.SessionVars) func(lhs, rhs []*util.Ac
 			if len(path.Ranges) > 0 &&
 				// 2-1. It's not point range on table path.
 				((path.IsTablePath() &&
-					!path.OnlyPointRange(sessionVars.StmtCtx.TypeCtx())) ||
+					!path.OnlyPointRange(ds.SCtx().GetSessionVars().StmtCtx.TypeCtx(), ds.TableInfo)) ||
 					// 2-2. It's not point range on unique index.
 					(!path.IsTablePath() &&
 						len(path.Ranges) > 0 &&
-						!(path.OnlyPointRange(sessionVars.StmtCtx.TypeCtx()) && path.Index.Unique))) {
+						!(path.OnlyPointRange(ds.SCtx().GetSessionVars().StmtCtx.TypeCtx(), ds.TableInfo) && path.Index.Unique))) {
 				return false
 			}
 		}
@@ -570,6 +570,25 @@ func estimateCountAfterAccessForIndexMergeOR(ds *logicalop.DataSource, decidedPa
 			logutil.BgLogger().Debug("something wrong happened, use the default selectivity", zap.Error(err))
 			sel = cost.SelectionFactor
 		}
+		// The row count of a union IndexMerge is never larger than the sum of its partial paths.
+		// Selectivity() may violate this, see TestIndexMergeRowCountBoundedByPartialPaths.
+		if upperBound := sumRowCount4IndexMergeOR(decidedPartialPaths); upperBound < sel*ds.TableStats.RowCount {
+			sel = upperBound / ds.TableStats.RowCount
+		}
 	}
 	return sel * ds.TableStats.RowCount
+}
+
+// sumRowCount4IndexMergeOR returns the sum of the row estimates of the partial paths. For a partial
+// path with index filters, the rows left after the filters are counted, the same as cmpAlternatives().
+func sumRowCount4IndexMergeOR(partialPaths []*util.AccessPath) float64 {
+	total := 0.0
+	for _, p := range partialPaths {
+		rowCount := p.CountAfterAccess
+		if len(p.IndexFilters) > 0 {
+			rowCount = p.CountAfterIndex
+		}
+		total += rowCount
+	}
+	return total
 }

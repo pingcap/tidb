@@ -703,7 +703,7 @@ func (b *builtinGreatestStringSig) evalString(ctx EvalContext, row chunk.Row) (m
 		if isNull || err != nil {
 			return maxv, isNull, err
 		}
-		if types.CompareString(v, maxv, b.collation) > 0 {
+		if b.collator().Compare(v, maxv) > 0 {
 			maxv = v
 		}
 	}
@@ -1047,7 +1047,7 @@ func (b *builtinLeastStringSig) evalString(ctx EvalContext, row chunk.Row) (minv
 		if isNull || err != nil {
 			return minv, isNull, err
 		}
-		if types.CompareString(v, minv, b.collation) < 0 {
+		if b.collator().Compare(v, minv) < 0 {
 			minv = v
 		}
 	}
@@ -1234,6 +1234,7 @@ type builtinIntervalIntSig struct {
 func (b *builtinIntervalIntSig) Clone() builtinFunc {
 	newSig := &builtinIntervalIntSig{}
 	newSig.cloneFrom(&b.baseBuiltinFunc)
+	newSig.hasNullable = b.hasNullable
 	return newSig
 }
 
@@ -1667,7 +1668,8 @@ func matchRefineRule3Pattern(conEvalType types.EvalType, exprType *types.FieldTy
 }
 
 // handleDurationTypeComparisonForNullEq handles comparisons between a duration type column and a non-duration type constant.
-// If the constant cannot be cast to a duration type and the comparison operator is `<=>`, the expression is rewritten as `0 <=> 1`.
+// If the constant cannot be cast to a duration type and the comparison operator is `<=>`, the expression is rewritten as
+// `0 <=> 1` unless masking still needs its column dependency.
 // This is necessary to maintain compatibility with MySQL behavior under the following conditions:
 //  1. When a duration type column is compared with a non-duration type constant, MySQL casts the duration column to the non-duration type.
 //     This cast prevents the use of indexes on the duration column. In TiDB, we instead cast the non-duration type constant to the duration type.
@@ -1711,6 +1713,15 @@ func (c *compareFunctionClass) handleDurationTypeComparisonForNullEq(ctx BuildCo
 		return nil, err
 	}
 	if isNull {
+		if skipNotNullFolding(ctx) {
+			// Preserve the dependency until masking rebuilds the comparison.
+			// ISNULL(arg) <=> NULL stays false even when arg itself is NULL.
+			if arg0IsCon {
+				arg0 = arg1
+			}
+			arg0, err = NewFunction(ctx, ast.IsNull, types.NewFieldType(mysql.TypeTiny), arg0)
+			return []Expression{arg0, NewNull()}, err
+		}
 		return []Expression{NewZero(), NewOne()}, nil
 	}
 	return nil, nil
@@ -1720,15 +1731,16 @@ func (c *compareFunctionClass) handleDurationTypeComparisonForNullEq(ctx BuildCo
 // needs to decide to whether to skip the refining or skip plan-cache for safety.
 // For example, `unsigned_int_col > ?(-1)` can be refined to `True`, but the validation of this result
 // can be broken if the parameter changes to 1 after.
-func allowCmpArgsRefining4PlanCache(ctx BuildContext, args []Expression) (allowRefining bool) {
+func allowCmpArgsRefining4PlanCache(ctx BuildContext, args []Expression, op opcode.Op) (allowRefining bool) {
 	if !MaybeOverOptimized4PlanCache(ctx, args...) {
 		return true // plan-cache disabled or no parameter in these args
 	}
 
-	// For these 3 cases below, we apply the refining:
+	// For these cases below, we apply the refining:
 	// 1. year-expr <cmp> const
 	// 2. int-expr <cmp> string/float/double/decimal-const
 	// 3. datetime/timestamp column <cmp> int/float/double/decimal-const
+	// 4. duration-expr <=> non-duration constant
 	for conIdx := range 2 {
 		if _, isCon := args[conIdx].(*Constant); !isCon {
 			continue // not a constant
@@ -1757,6 +1769,12 @@ func allowCmpArgsRefining4PlanCache(ctx BuildContext, args []Expression) (allowR
 		// try refine numeric-const to timestamp const
 		// see https://github.com/pingcap/tidb/issues/38361 for more details
 		_, exprIsCon := args[1-conIdx].(*Constant)
+		// An invalid non-NULL value must not match a NULL duration. This requires
+		// value-dependent refinement, which cannot be skipped for cached plans.
+		if op == opcode.NullEQ && !exprIsCon && exprEvalType == types.ETDuration && conEvalType != types.ETDuration {
+			ctx.SetSkipPlanCache("NULL-safe duration comparison requires value-dependent refinement")
+			return true
+		}
 		if !exprIsCon && matchRefineRule3Pattern(conEvalType, exprType) {
 			ctx.SetSkipPlanCache(fmt.Sprintf("'%v' may be converted to datetime", args[conIdx].StringWithCtx(ctx.GetEvalCtx(), errors.RedactLogDisable)))
 			return true
@@ -1784,8 +1802,13 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 	arg1, arg1IsCon := args[1].(*Constant)
 	isExceptional, finalArg0, finalArg1 := false, args[0], args[1]
 	isPositiveInfinite, isNegativeInfinite := false, false
+	// A comparison that is always true or false for a NOT NULL argument is NULL
+	// once that argument is replaced by a nullable expression.
+	keepNotNull := !skipNotNullFolding(ctx)
+	arg0NotNull := keepNotNull && mysql.HasNotNullFlag(arg0Type.GetFlag())
+	arg1NotNull := keepNotNull && mysql.HasNotNullFlag(arg1Type.GetFlag())
 
-	if !allowCmpArgsRefining4PlanCache(ctx, args) {
+	if !allowCmpArgsRefining4PlanCache(ctx, args, c.op) {
 		return args, nil
 	}
 	// We should remove the mutable constant for correctness, because its value may be changed.
@@ -1814,12 +1837,12 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 		// Why check not null flag
 		// eg: int_col > const_val(which is less than min_int32)
 		// If int_col got null, compare result cannot be true
-		if !isExceptional || (isExceptional && mysql.HasNotNullFlag(arg0Type.GetFlag())) {
+		if !isExceptional || (isExceptional && arg0NotNull) {
 			finalArg1 = arg1
 		}
 		// TODO if the plan doesn't care about whether the result of the function is null or false, we don't need
 		// to check the NotNullFlag, then more optimizations can be enabled.
-		isExceptional = isExceptional && mysql.HasNotNullFlag(arg0Type.GetFlag())
+		isExceptional = isExceptional && arg0NotNull
 		if isExceptional && arg1.GetType(ctx.GetEvalCtx()).EvalType() == types.ETInt {
 			// Judge it is inf or -inf
 			// For int:
@@ -1838,12 +1861,12 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 	// non-int constant [cmp] int non-constant
 	if arg1IsInt && !arg1IsCon && !arg0IsInt && arg0IsCon {
 		arg0, isExceptional = RefineComparedConstant(ctx, *arg1Type, arg0, symmetricOp[c.op])
-		if !isExceptional || (isExceptional && mysql.HasNotNullFlag(arg1Type.GetFlag())) {
+		if !isExceptional || (isExceptional && arg1NotNull) {
 			finalArg0 = arg0
 		}
 		// TODO if the plan doesn't care about whether the result of the function is null or false, we don't need
 		// to check the NotNullFlag, then more optimizations can be enabled.
-		isExceptional = isExceptional && mysql.HasNotNullFlag(arg1Type.GetFlag())
+		isExceptional = isExceptional && arg1NotNull
 		if isExceptional && arg0.GetType(ctx.GetEvalCtx()).EvalType() == types.ETInt {
 			if arg0.Value.GetInt64()&1 == 1 {
 				isNegativeInfinite = true
@@ -1857,6 +1880,7 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 	if arg0IsCon && arg0IsInt && arg1Type.GetType() == mysql.TypeYear && !arg0.Value.IsNull() {
 		adjusted, failed := types.AdjustYear(arg0.Value.GetInt64(), false)
 		if failed == nil {
+			arg0 = cloneIfShared(ctx.GetEvalCtx(), arg0).(*Constant)
 			arg0.Value.SetInt64(adjusted)
 			finalArg0 = arg0
 		}
@@ -1865,6 +1889,7 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 	if arg1IsCon && arg1IsInt && arg0Type.GetType() == mysql.TypeYear && !arg1.Value.IsNull() {
 		adjusted, failed := types.AdjustYear(arg1.Value.GetInt64(), false)
 		if failed == nil {
+			arg1 = cloneIfShared(ctx.GetEvalCtx(), arg1).(*Constant)
 			arg1.Value.SetInt64(adjusted)
 			finalArg1 = arg1
 		}
@@ -1934,25 +1959,29 @@ func (c *compareFunctionClass) refineArgsByUnsignedFlag(ctx BuildContext, args [
 			colArgs[i] = &x.Column
 		}
 	}
+	keepNotNull := !skipNotNullFolding(ctx)
 	for i := range 2 {
 		if con, col := constArgs[1-i], colArgs[i]; con != nil && col != nil {
 			v, isNull, err := con.EvalInt(ctx.GetEvalCtx(), chunk.Row{})
 			if err != nil || isNull || v > 0 {
 				return args
 			}
+			colNotNull := keepNotNull && mysql.HasNotNullFlag(col.RetType.GetFlag())
 			if mysql.HasUnsignedFlag(con.RetType.GetFlag()) && !mysql.HasUnsignedFlag(col.RetType.GetFlag()) {
 				op := c.op
 				if i == 1 {
 					op = symmetricOp[c.op]
 				}
-				if (op == opcode.EQ && mysql.HasNotNullFlag(col.RetType.GetFlag())) || op == opcode.NullEQ {
+				// Masking may change signedness, so keep the column dependency
+				// until the policy is substituted, even for NULL-safe comparisons.
+				if (op == opcode.EQ && colNotNull) || (op == opcode.NullEQ && keepNotNull) {
 					if _, err := types.ConvertUintToInt(uint64(v), types.IntegerSignedUpperBound(col.RetType.GetType()), col.RetType.GetType()); err != nil {
 						args[i], args[1-i] = NewOne(), NewZero()
 						return args
 					}
 				}
 			}
-			if mysql.HasUnsignedFlag(col.RetType.GetFlag()) && mysql.HasNotNullFlag(col.RetType.GetFlag()) && !mysql.HasUnsignedFlag(con.RetType.GetFlag()) {
+			if mysql.HasUnsignedFlag(col.RetType.GetFlag()) && colNotNull && !mysql.HasUnsignedFlag(con.RetType.GetFlag()) {
 				op := c.op
 				if i == 1 {
 					op = symmetricOp[c.op]
@@ -1999,7 +2028,7 @@ func (c *compareFunctionClass) generateCmpSigs(ctx BuildContext, args []Expressi
 	if tp == types.ETJson {
 		// In compare, if we cast string to JSON, we shouldn't parse it.
 		for i := range args {
-			DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
+			args[i] = DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
 		}
 	}
 	bf.tp.SetFlen(1)
@@ -2267,7 +2296,7 @@ func (b *builtinLTStringSig) Clone() builtinFunc {
 }
 
 func (b *builtinLTStringSig) evalInt(ctx EvalContext, row chunk.Row) (val int64, isNull bool, err error) {
-	return resOfLT(CompareStringWithCollationInfo(ctx, b.args[0], b.args[1], row, row, b.collation))
+	return resOfLT(compareStringWithCollator(ctx, b.args[0], b.args[1], row, row, b.collator()))
 }
 
 type builtinLTDurationSig struct {
@@ -2403,7 +2432,7 @@ func (b *builtinLEStringSig) Clone() builtinFunc {
 }
 
 func (b *builtinLEStringSig) evalInt(ctx EvalContext, row chunk.Row) (val int64, isNull bool, err error) {
-	return resOfLE(CompareStringWithCollationInfo(ctx, b.args[0], b.args[1], row, row, b.collation))
+	return resOfLE(compareStringWithCollator(ctx, b.args[0], b.args[1], row, row, b.collator()))
 }
 
 type builtinLEDurationSig struct {
@@ -2539,7 +2568,7 @@ func (b *builtinGTStringSig) Clone() builtinFunc {
 }
 
 func (b *builtinGTStringSig) evalInt(ctx EvalContext, row chunk.Row) (val int64, isNull bool, err error) {
-	return resOfGT(CompareStringWithCollationInfo(ctx, b.args[0], b.args[1], row, row, b.collation))
+	return resOfGT(compareStringWithCollator(ctx, b.args[0], b.args[1], row, row, b.collator()))
 }
 
 type builtinGTDurationSig struct {
@@ -2675,7 +2704,7 @@ func (b *builtinGEStringSig) Clone() builtinFunc {
 }
 
 func (b *builtinGEStringSig) evalInt(ctx EvalContext, row chunk.Row) (val int64, isNull bool, err error) {
-	return resOfGE(CompareStringWithCollationInfo(ctx, b.args[0], b.args[1], row, row, b.collation))
+	return resOfGE(compareStringWithCollator(ctx, b.args[0], b.args[1], row, row, b.collator()))
 }
 
 type builtinGEDurationSig struct {
@@ -2811,7 +2840,7 @@ func (b *builtinEQStringSig) Clone() builtinFunc {
 }
 
 func (b *builtinEQStringSig) evalInt(ctx EvalContext, row chunk.Row) (val int64, isNull bool, err error) {
-	return resOfEQ(CompareStringWithCollationInfo(ctx, b.args[0], b.args[1], row, row, b.collation))
+	return resOfEQ(compareStringWithCollator(ctx, b.args[0], b.args[1], row, row, b.collator()))
 }
 
 type builtinEQDurationSig struct {
@@ -2947,7 +2976,7 @@ func (b *builtinNEStringSig) Clone() builtinFunc {
 }
 
 func (b *builtinNEStringSig) evalInt(ctx EvalContext, row chunk.Row) (val int64, isNull bool, err error) {
-	return resOfNE(CompareStringWithCollationInfo(ctx, b.args[0], b.args[1], row, row, b.collation))
+	return resOfNE(compareStringWithCollator(ctx, b.args[0], b.args[1], row, row, b.collator()))
 }
 
 type builtinNEDurationSig struct {
@@ -3151,7 +3180,7 @@ func (b *builtinNullEQStringSig) evalInt(ctx EvalContext, row chunk.Row) (val in
 		res = 1
 	case isNull0 != isNull1:
 		return res, false, nil
-	case types.CompareString(arg0, arg1, b.collation) == 0:
+	case b.collator().Compare(arg0, arg1) == 0:
 		res = 1
 	}
 	return res, false, nil
@@ -3417,6 +3446,10 @@ func genCompareString(collation string) func(sctx EvalContext, lhsArg Expression
 
 // CompareStringWithCollationInfo compares two strings with the specified collation information.
 func CompareStringWithCollationInfo(sctx EvalContext, lhsArg, rhsArg Expression, lhsRow, rhsRow chunk.Row, collation string) (int64, bool, error) {
+	return compareStringWithCollator(sctx, lhsArg, rhsArg, lhsRow, rhsRow, collate.GetCollator(collation))
+}
+
+func compareStringWithCollator(sctx EvalContext, lhsArg, rhsArg Expression, lhsRow, rhsRow chunk.Row, collator collate.Collator) (int64, bool, error) {
 	arg0, isNull0, err := lhsArg.EvalString(sctx, lhsRow)
 	if err != nil {
 		return 0, true, err
@@ -3430,7 +3463,7 @@ func CompareStringWithCollationInfo(sctx EvalContext, lhsArg, rhsArg Expression,
 	if isNull0 || isNull1 {
 		return compareNull(isNull0, isNull1), true, nil
 	}
-	return int64(types.CompareString(arg0, arg1, collation)), false, nil
+	return int64(collator.Compare(arg0, arg1)), false, nil
 }
 
 // CompareReal compares two float-point values.

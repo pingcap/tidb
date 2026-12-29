@@ -24,6 +24,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
+	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -63,6 +64,7 @@ type BatchPointGetExec struct {
 	idxVals        [][]types.Datum
 	txn            kv.Transaction
 	lock           bool
+	inShareMode    bool
 	waitTime       int64
 	inited         uint32
 	values         [][]byte
@@ -79,6 +81,9 @@ type BatchPointGetExec struct {
 
 	// virtualColumnRetFieldTypes records the RetFieldTypes of virtual columns.
 	virtualColumnRetFieldTypes []*types.FieldType
+
+	// MaskingExprs stores the masking expressions for columns that have masking policies.
+	MaskingExprs []expression.Expression
 
 	snapshot kv.Snapshot
 	stats    *runtimeStatsWithSnapshot
@@ -183,6 +188,7 @@ func (e *BatchPointGetExec) Close() error {
 	if e.RuntimeStats() != nil {
 		defer func() {
 			sc := e.Ctx().GetSessionVars().StmtCtx
+			sc.MergeScanDetail(e.stats.SnapshotRuntimeStats.GetScanDetail())
 			sc.MergeReadPoolTaskDetails(e.stats.SnapshotRuntimeStats.GetReadPoolTaskDetails())
 			sc.RuntimeStatsColl.RegisterStats(e.ID(), e.stats)
 			timeDetail := e.stats.SnapshotRuntimeStats.GetTimeDetail()
@@ -247,6 +253,13 @@ func (e *BatchPointGetExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	if err != nil {
 		return err
 	}
+
+	if e.MaskingExprs != nil && req.NumRows() > 0 {
+		if err := applyMaskingExprs(sctx, schema, e.MaskingExprs, req); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -322,8 +335,12 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 		}
 
 		e.handles = make([]kv.Handle, 0, len(toFetchIndexKeys))
+		var ignoredPartitionIDs []int64
 		if e.tblInfo.Partition != nil {
 			e.planPhysIDs = e.planPhysIDs[:0]
+			if e.idxInfo.Global {
+				ignoredPartitionIDs = e.tblInfo.Partition.IDsInDDLToIgnore()
+			}
 		}
 		for _, key := range toFetchIndexKeys {
 			handleVal := handleVals[string(key)]
@@ -342,6 +359,9 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 						return err
 					}
 					if e.singlePartID != 0 && e.singlePartID != pid {
+						continue
+					}
+					if slices.Contains(ignoredPartitionIDs, pid) {
 						continue
 					}
 					if !matchPartitionNames(pid, e.partitionNames, e.tblInfo.GetPartitionInfo()) {
@@ -436,7 +456,7 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 		lockKeys := make([]kv.Key, len(keys)+len(indexKeys))
 		copy(lockKeys, keys)
 		copy(lockKeys[len(keys):], indexKeys)
-		err = LockKeys(ctx, e.Ctx(), e.waitTime, lockKeys...)
+		err = lockKeysWithMode(ctx, e.Ctx(), e.waitTime, e.inShareMode, lockKeys...)
 		if err != nil {
 			return err
 		}
@@ -491,7 +511,7 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 	}
 	// Lock exists keys only for Read Committed Isolation.
 	if e.lock && rc {
-		err = LockKeys(ctx, e.Ctx(), e.waitTime, existKeys...)
+		err = lockKeysWithMode(ctx, e.Ctx(), e.waitTime, e.inShareMode, existKeys...)
 		if err != nil {
 			return err
 		}
@@ -502,6 +522,10 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 
 // LockKeys locks the keys for pessimistic transaction.
 func LockKeys(ctx context.Context, sctx sessionctx.Context, lockWaitTime int64, keys ...kv.Key) error {
+	return lockKeysWithMode(ctx, sctx, lockWaitTime, false, keys...)
+}
+
+func lockKeysWithMode(ctx context.Context, sctx sessionctx.Context, lockWaitTime int64, inShareMode bool, keys ...kv.Key) error {
 	sessVars := sctx.GetSessionVars()
 
 	if err := checkMaxExecutionTimeExceeded(sctx); err != nil {
@@ -509,7 +533,7 @@ func LockKeys(ctx context.Context, sctx sessionctx.Context, lockWaitTime int64, 
 	}
 
 	txnCtx := sessVars.TxnCtx
-	lctx, err := newLockCtx(sctx, lockWaitTime, len(keys), false)
+	lctx, err := newSelectLockCtx(sctx, lockWaitTime, len(keys), inShareMode)
 	if err != nil {
 		return err
 	}

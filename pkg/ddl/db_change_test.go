@@ -218,6 +218,7 @@ func TestTwoStates(t *testing.T) {
 		c4 timestamp on update current_timestamp,
 		key(c1, c2))`)
 	tk.MustExec("insert into t values(1, 'a', 'N', '2017-07-01')")
+	targetTableID := external.GetTableByName(t, tk, "test_db_state", "t").Meta().ID
 
 	prevState := model.StateNone
 	require.NoError(t, testInfo.parseSQLs(parser.New()))
@@ -232,6 +233,11 @@ func TestTwoStates(t *testing.T) {
 	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced")
 	tk.MustExec("drop table t_states_failpoint_probe")
 	runStateChecks := func(state model.SchemaState) {
+		switch state {
+		case model.StateDeleteOnly, model.StateWriteOnly, model.StateWriteReorganization:
+		default:
+			return
+		}
 		if state == prevState || checkErr != nil || times >= 3 {
 			return
 		}
@@ -284,6 +290,9 @@ func TestTwoStates(t *testing.T) {
 	}
 	runWithFailpointHook := func() {
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+			if job.Type != model.ActionAddColumn || job.TableID != targetTableID {
+				return
+			}
 			runStateChecks(job.SchemaState)
 		})
 		tk.MustExec(alterTableSQL)
@@ -1020,12 +1029,12 @@ func TestParallelAlterModifyColumnWithData(t *testing.T) {
 	testControlParallelExecSQL(t, tk, store, dom, "", sql, sql, f)
 
 	// modify column: int -> double
-	// rename column: double -> int
+	// The type change replaces b, so the queued rename targets a stale column ID.
 	sql1 := "ALTER TABLE t MODIFY b double;"
 	sql2 := "ALTER TABLE t RENAME COLUMN b to bb;"
 	f = func(err1, err2 error) {
-		require.Nil(t, err1)
-		require.Nil(t, err2)
+		require.NoError(t, err1)
+		require.EqualError(t, err2, "[ddl:8245]column b id 2 does not exist, this column may have been updated by other DDL ran in parallel")
 		rs, err := tk.Exec("select * from t")
 		require.NoError(t, err)
 		sRows, err := session.ResultSetToStringSlice(context.Background(), tk.Session(), rs)
@@ -1037,7 +1046,7 @@ func TestParallelAlterModifyColumnWithData(t *testing.T) {
 		require.NoError(t, err)
 		sRows, err = session.ResultSetToStringSlice(context.Background(), tk.Session(), rs)
 		require.NoError(t, err)
-		require.Equal(t, "22", sRows[1][1])
+		require.Equal(t, "22.2", sRows[1][1])
 		require.NoError(t, rs.Close())
 	}
 	testControlParallelExecSQL(t, tk, store, dom, "", sql1, sql2, f)

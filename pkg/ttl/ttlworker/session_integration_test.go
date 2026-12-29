@@ -22,17 +22,73 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/kv"
+	rumetrics "github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/session/syssession"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	statshandle "github.com/pingcap/tidb/pkg/statistics/handle"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/ttl/cache"
 	"github.com/pingcap/tidb/pkg/ttl/session"
+	"github.com/pingcap/tidb/pkg/ttl/sqlbuilder"
 	"github.com/pingcap/tidb/pkg/ttl/ttlworker"
+	"github.com/pingcap/tidb/pkg/types"
+	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
+
+func TestTTLDeleteRejectsReusedKeyName(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	dom.TTLJobManager().Stop()
+	require.NoError(t, dom.TTLJobManager().WaitStopped(context.Background(), time.Minute))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table ttl_key_reuse (id int primary key clustered, other int, ts datetime) TTL=ts + interval 1 day")
+	tk.MustExec("insert into ttl_key_reuse values (1,100,'2000-01-01')")
+	info, err := dom.InfoSchema().TableInfoByName(ast.NewCIStr("test"), ast.NewCIStr("ttl_key_reuse"))
+	require.NoError(t, err)
+	tbl, err := cache.NewPhysicalTable(ast.NewCIStr("test"), info, ast.NewCIStr(""))
+	require.NoError(t, err)
+	expire := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	// Retain the scanned key and metadata, then reuse its SQL name for another column.
+	rows := [][]types.Datum{types.MakeDatums(1)}
+	tk.MustExec("insert into ttl_key_reuse values (2,1,'2000-01-01')")
+	tk.MustExec("alter table ttl_key_reuse rename column id to old_id")
+	tk.MustExec("alter table ttl_key_reuse rename column other to id")
+	sql, err := sqlbuilder.BuildDeleteSQL(tbl, rows, expire)
+	require.NoError(t, err)
+	require.NoError(t, ttlworker.WithSessionForTest(dom.AdvancedSysSessionPool(), func(se session.Session) error {
+		tblSe := ttlworker.NewTableSessionForTest(se, tbl, expire)
+		_, retry, err := tblSe.ExecuteSQLWithCheck(context.Background(), sql)
+		require.ErrorContains(t, err, "key column")
+		require.False(t, retry)
+		return nil
+	}))
+	// The DELETE may run before metadata validation, but it must be rolled back.
+	tk.MustQuery("select old_id,id from ttl_key_reuse order by old_id").Check(testkit.Rows("1 100", "2 1"))
+	// A refreshed binding still deletes the originally scanned row, not the later row.
+	info, err = dom.InfoSchema().TableInfoByName(ast.NewCIStr("test"), ast.NewCIStr("ttl_key_reuse"))
+	require.NoError(t, err)
+	tbl, err = cache.NewPhysicalTable(ast.NewCIStr("test"), info, ast.NewCIStr(""))
+	require.NoError(t, err)
+	sql, err = sqlbuilder.BuildDeleteSQL(tbl, rows, expire)
+	require.NoError(t, err)
+	require.NoError(t, ttlworker.WithSessionForTest(dom.AdvancedSysSessionPool(), func(se session.Session) error {
+		tblSe := ttlworker.NewTableSessionForTest(se, tbl, expire)
+		_, retry, err := tblSe.ExecuteSQLWithCheck(context.Background(), sql)
+		require.NoError(t, err)
+		require.False(t, retry)
+		return nil
+	}))
+	tk.MustQuery("select old_id,id from ttl_key_reuse order by old_id").Check(testkit.Rows("2 1"))
+	tk.MustExec("admin check table ttl_key_reuse")
+}
 
 type fault interface {
 	// shouldFault returns whether the session should fault this time.
@@ -407,8 +463,14 @@ func TestNewScanSession(t *testing.T) {
 				return nil
 			}))
 			require.True(t, called)
-			// internal should not close
-			require.False(t, sysSe.IsInternalClosed())
+			if errSQL == "" {
+				// A successfully restored session remains reusable.
+				require.False(t, sysSe.IsInternalClosed())
+			} else {
+				// A setup statement can take effect before returning its error.
+				// Discard the session even when best-effort restoration succeeded.
+				require.True(t, sysSe.IsInternalClosed())
+			}
 		})
 	}
 
@@ -445,4 +507,111 @@ func TestNewScanSession(t *testing.T) {
 		// internal should be closed because restore failed
 		require.True(t, sysSe.IsInternalClosed())
 	}
+}
+
+func TestTTLJobRUAttribution(t *testing.T) {
+	original := config.GetGlobalConfig().Instance.EnableCollectExecutionInfo.Load()
+	config.GetGlobalConfig().Instance.EnableCollectExecutionInfo.Store(true)
+	t.Cleanup(func() { config.GetGlobalConfig().Instance.EnableCollectExecutionInfo.Store(original) })
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	waitAndStopTTLManager(t, dom)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create table test.ttl_ru_data(id int primary key, ts datetime) ttl=ts+interval 1 day")
+	tblInfo, err := dom.InfoSchema().TableInfoByName(ast.NewCIStr("test"), ast.NewCIStr("ttl_ru_data"))
+	require.NoError(t, err)
+	tbl, err := cache.NewPhysicalTable(ast.NewCIStr("test"), tblInfo, ast.CIStr{})
+	require.NoError(t, err)
+	se, closeSe := sessionFactory(t, dom)()
+	defer closeSe()
+	vars := se.GetSessionVars()
+	// SQL observation must work even when internal session logs are redacted.
+	vars.EnableRedactLog = vardef.On
+	ctx := context.Background()
+	manager := ttlworker.NewJobManager("ttl-ru-owner", nil, store, nil, nil)
+	manager.InfoSchemaCache().Tables[tbl.ID] = tbl
+
+	const jobID = "ttl-ru-job"
+	globalCounts, globalRefreshes, jobCommits := 0, 0, 0
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/observeStatementRUOwnerInstallForTest", func(stmt *executor.ExecStmt) {
+		if stmt.Ctx.GetSessionVars() != vars {
+			return
+		}
+		// Classify the original SQL independently of log redaction.
+		sql := stmt.Text()
+		if strings.HasPrefix(sql, "SELECT LOW_PRIORITY ") && strings.HasSuffix(sql, " FROM mysql.tidb_ttl_table_status") {
+			require.Empty(t, vars.TTLJobID, sql)
+			globalRefreshes++
+			return
+		}
+		if strings.EqualFold(sql, "SELECT count(1) FROM mysql.tidb_ttl_task WHERE status = 'running'") {
+			require.Empty(t, vars.TTLJobID, sql)
+			globalCounts++
+			return
+		}
+		require.Empty(t, vars.TTLJobID, sql)
+		if strings.EqualFold(sql, "COMMIT") {
+			jobCommits++
+		}
+	})
+
+	before := testutil.ToFloat64(rumetrics.RUV2TTLTotal)
+	// These maintenance queries run without a user job and remain uncharged.
+	for range 2 {
+		_, err = se.ExecuteSQL(ctx, "select * from mysql.tidb_ttl_table_status")
+		require.NoError(t, err)
+		_, err = se.ExecuteSQL(ctx, "select count(*) from mysql.tidb_ttl_task")
+		require.NoError(t, err)
+	}
+	require.Equal(t, before, testutil.ToFloat64(rumetrics.RUV2TTLTotal))
+
+	now := se.Now()
+	job, err := manager.LockJob(ctx, se, tbl, now, jobID, false)
+	require.NoError(t, err)
+	require.Equal(t, 1, globalRefreshes, "job creation refreshes the global table-status cache")
+	require.NoError(t, manager.UpdateHeartBeatForJob(ctx, se, now.Add(time.Minute), job))
+	taskManager := ttlworker.NewTaskManager(ctx, nil, manager.InfoSchemaCache(), "ttl-ru-owner", store)
+	task, err := taskManager.LockScanTask(se, &cache.TTLTask{JobID: jobID, ScanID: 0, TableID: tbl.ID}, se.Now())
+	require.NoError(t, err)
+	require.NoError(t, taskManager.UpdateHeartBeatForTask(ctx, se, now.Add(time.Minute), task))
+	task.SetResult(nil)
+	require.NoError(t, taskManager.ReportTaskFinished(se, se.Now(), task))
+	// Taking over an expired owner is also metadata work.
+	takeoverManager := ttlworker.NewJobManager("ttl-ru-takeover", nil, store, nil, nil)
+	job, err = takeoverManager.LockJob(ctx, se, tbl, now.Add(time.Hour), "", false)
+	require.NoError(t, err)
+	require.Equal(t, 2, globalRefreshes, "takeover also refreshes the global table-status cache")
+	require.NoError(t, job.Finish(se, se.Now(), &ttlworker.TTLSummary{}))
+	require.Equal(t, 1, globalCounts)
+	require.Equal(t, 4, jobCommits, "creation, task claim, takeover and job completion")
+	require.Equal(t, before, testutil.ToFloat64(rumetrics.RUV2TTLTotal))
+	require.Empty(t, vars.TTLJobID)
+
+	before = testutil.ToFloat64(rumetrics.RUV2TTLTotal)
+	_, err = se.ExecuteSQL(ctx, "select * from mysql.tidb_ttl_job_history")
+	require.NoError(t, err)
+	require.Equal(t, before, testutil.ToFloat64(rumetrics.RUV2TTLTotal))
+}
+
+func TestWithSessionUnderSEMv2(t *testing.T) {
+	require.NoError(t, semv2.EnableBy(&semv2.Config{
+		Version:     "1.0",
+		TiDBVersion: "v0.0.0",
+		RestrictedVariables: []semv2.VariableRestriction{
+			{Name: vardef.TiDBEnable1PC, Readonly: true},
+			{Name: vardef.TiDBEnableAsyncCommit, Readonly: true},
+		},
+	}))
+	t.Cleanup(semv2.Disable)
+
+	_, dom := testkit.CreateMockStoreAndDomain(t)
+	waitAndStopTTLManager(t, dom)
+
+	// The TTL worker takes its session from an internal session pool, so the
+	// session has no privilege manager bound. Preparing the session sets some
+	// variables which may be read-only under SEM, and that used to panic with a
+	// nil pointer dereference, which left the TTL job manager unable to run.
+	require.NoError(t, ttlworker.WithSessionForTest(dom.AdvancedSysSessionPool(), func(se session.Session) error {
+		require.NotNil(t, se)
+		return nil
+	}))
 }

@@ -378,6 +378,9 @@ func addUnchangedKeysForLockByRow(
 			return 0, err
 		}
 		physicalID = p.GetPhysicalID()
+	} else if pt, ok := t.(table.PhysicalTable); ok {
+		// REPLACE may have already resolved the row to a physical partition.
+		physicalID = pt.GetPhysicalID()
 	}
 	if keySet&lockRowKey > 0 {
 		unchangedRowKey := tablecodec.EncodeRowKeyWithHandle(physicalID, h)
@@ -411,7 +414,7 @@ func addUnchangedKeysForLockByRow(
 				}
 			}
 			unchangedUniqueKey, _, err := tablecodec.GenIndexKey(
-				codec.NewEncoder(collate.NewCollationEnabled()),
+				codec.NewEncoder(t.UseNewCollate()),
 				stmtCtx.TimeZone(),
 				idx.TableMeta(),
 				meta,

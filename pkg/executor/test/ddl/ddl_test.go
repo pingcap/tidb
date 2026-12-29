@@ -327,8 +327,11 @@ func TestAlterTableModifyColumn(t *testing.T) {
 	tk.MustExecToErr("alter table mc modify column c1 short")
 	tk.MustExec("alter table mc modify column c1 bigint")
 
-	tk.MustExecToErr("alter table mc modify column c2 blob")
+	tk.MustExec("insert into mc values (1, 'é', b'1')")
+	tk.MustExec("alter table mc modify column c2 blob")
+	tk.MustQuery("select hex(c2) from mc").Check(testkit.Rows("C3A9"))
 	tk.MustExec("alter table mc modify column c2 varchar(8)")
+	tk.MustQuery("select c2 from mc").Check(testkit.Rows("é"))
 	tk.MustExec("alter table mc modify column c2 varchar(11)")
 	tk.MustExec("alter table mc modify column c2 text(13)")
 	tk.MustExec("alter table mc modify column c2 text")
@@ -827,11 +830,41 @@ func TestSetDDLReorgMaxWriteSpeed(t *testing.T) {
 
 func TestLoadDDLDistributeVars(t *testing.T) {
 	if kerneltype.IsNextGen() {
+		require.Nil(t, variable.GetSysVar(vardef.TiDBDDLReorgTaskConcurrencyLimit))
+		require.Nil(t, variable.GetSysVar(vardef.TiDBDXFTaskConcurrencyLimit))
 		t.Skip("DXF is always enabled in nextgen")
 	}
+	// Register cleanup before creating the store so the limits are restored after domain shutdown.
+	prevDDLLimit := vardef.DDLReorgTaskConcurrencyLimit.Load()
+	prevDXFLimit := vardef.DXFTaskConcurrencyLimit.Load()
+	t.Cleanup(func() {
+		vardef.DDLReorgTaskConcurrencyLimit.Store(prevDDLLimit)
+		vardef.DXFTaskConcurrencyLimit.Store(prevDXFLimit)
+	})
+
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
+
+	const limits = "select @@global.tidb_ddl_reorg_task_concurrency_limit, @@global.tidb_dxf_task_concurrency_limit"
+	tk.MustQuery(limits).Check(testkit.Rows("0 0"))
+	for _, name := range []string{vardef.TiDBDDLReorgTaskConcurrencyLimit, vardef.TiDBDXFTaskConcurrencyLimit} {
+		tk.MustExecToErr("set session " + name + " = 64")
+		tk.MustGetDBError("set global "+name+" = invalid_val", variable.ErrWrongTypeForVar)
+	}
+	tk.MustExec("set global tidb_ddl_reorg_task_concurrency_limit = 128")
+	require.Equal(t, int32(128), vardef.DDLReorgTaskConcurrencyLimit.Load())
+	require.Zero(t, vardef.DXFTaskConcurrencyLimit.Load())
+	tk.MustExec("set global tidb_dxf_task_concurrency_limit = 1000")
+	tk.MustQuery(limits).Check(testkit.Rows("128 1000"))
+	tk.MustExec("set global tidb_ddl_reorg_task_concurrency_limit = 129")
+	tk.MustExec("set global tidb_dxf_task_concurrency_limit = 1001")
+	tk.MustQuery(limits).Check(testkit.Rows("128 1000"))
+	tk.MustExec("set global tidb_ddl_reorg_task_concurrency_limit = 0")
+	require.Zero(t, vardef.DDLReorgTaskConcurrencyLimit.Load())
+	require.Equal(t, int32(1000), vardef.DXFTaskConcurrencyLimit.Load())
+	tk.MustExec("set global tidb_dxf_task_concurrency_limit = default")
+	require.Zero(t, vardef.DXFTaskConcurrencyLimit.Load())
 
 	require.Equal(t, vardef.DefTiDBEnableDistTask, vardef.EnableDistTask.Load())
 	tk.MustGetDBError("set @@global.tidb_enable_dist_task = invalid_val", variable.ErrWrongValueForVar)
@@ -907,6 +940,17 @@ func TestRenameTableWithReload(t *testing.T) {
 	tk.MustExec("insert into rename2.t values ()")
 	tk.MustQuery("select * from rename2.t").Check(testkit.Rows("1", "2"))
 	tk.MustExec("drop table rename2.t")
+
+	tk.MustExec("create table rename1.t(id int primary key auto_increment, v varchar(20)) AUTO_ID_CACHE=1")
+	tk.MustExec("insert into rename1.t(v) values ('row1'), ('row2')")
+	forceFullReload(t, store, dom)
+	tk.MustExec("rename table rename1.t to rename2.t")
+	tk.MustExec("drop database rename1")
+	forceFullReload(t, store, dom)
+	tk.MustExec("replace into rename2.t(v) values ('replacement')")
+	tk.MustQuery("select * from rename2.t").Check(testkit.Rows("1 row1", "2 row2", "3 replacement"))
+	tk.MustExec("drop table rename2.t")
+	tk.MustExec("create database rename1")
 
 	tk.MustExec("create table rename1.t(id int primary key auto_increment) AUTO_ID_CACHE=1")
 	tk.MustExec("insert into rename1.t values (), ()")

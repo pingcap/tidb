@@ -26,7 +26,6 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/statistics"
@@ -53,6 +52,7 @@ import (
 func (e *AnalyzeColumnsExec) analyzeColumnsPushDown(ctx context.Context, gp *gp.Pool) *statistics.AnalyzeResults {
 	intest.Assert(e.samplingStatsConcurrency > 0,
 		"samplingStatsConcurrency must be resolved by AnalyzeExec.Next before workers fan out")
+	intest.Assert(e.tableInfo != nil, "tableInfo must be set by the executor builder")
 	var ranges []*ranger.Range
 	if hc := e.handleCols; hc != nil {
 		if hc.IsInt() {
@@ -454,7 +454,7 @@ func (e *AnalyzeColumnsExec) handleNDVForSpecialIndexes(ctx context.Context, ind
 		results: make(map[int64]*statistics.AnalyzeResults, len(indexInfos)),
 	}
 	var err error
-	statsHandle := domain.GetDomain(e.ctx).StatsHandle()
+	statsHandle := domain.GetAnalyzeStatsHandle(e.ctx)
 	for panicCnt < samplingStatsConcurrency {
 		results, ok := <-resultsCh
 		if !ok {
@@ -493,7 +493,7 @@ func (e *AnalyzeColumnsExec) handleNDVForSpecialIndexes(ctx context.Context, ind
 // subIndexWorker receive the task for each index and return the result for them.
 func (e *AnalyzeColumnsExec) subIndexWorkerForNDV(ctx context.Context, taskCh chan *analyzeTask, resultsCh chan *statistics.AnalyzeResults) {
 	var task *analyzeTask
-	statsHandle := domain.GetDomain(e.ctx).StatsHandle()
+	statsHandle := domain.GetAnalyzeStatsHandle(e.ctx)
 	defer func() {
 		if r := recover(); r != nil {
 			logutil.BgLogger().Warn("analyze worker panicked", zap.Any("recover", r), zap.Stack("stack"))
@@ -537,6 +537,7 @@ func (e *AnalyzeColumnsExec) buildSubIndexJobForSpecialIndex(ctx context.Context
 	for _, indexInfo := range indexInfos {
 		base := baseAnalyzeExec{
 			ctx:         e.ctx,
+			planID:      e.planID,
 			tableID:     e.TableID,
 			concurrency: concurrency,
 			analyzePB: &tipb.AnalyzeReq{
@@ -551,12 +552,7 @@ func (e *AnalyzeColumnsExec) buildSubIndexJobForSpecialIndex(ctx context.Context
 			isCommonHandle:  e.tableInfo.IsCommonHandle,
 			idxInfo:         indexInfo,
 		}
-		idxExec.opts = make(map[ast.AnalyzeOptionType]uint64, len(ast.AnalyzeOptionString))
-		idxExec.opts[ast.AnalyzeOptNumTopN] = 0
-		idxExec.opts[ast.AnalyzeOptCMSketchDepth] = 0
-		idxExec.opts[ast.AnalyzeOptCMSketchWidth] = 0
-		idxExec.opts[ast.AnalyzeOptNumSamples] = 0
-		idxExec.opts[ast.AnalyzeOptNumBuckets] = 1
+		idxExec.opts.Histogram.NumBuckets = 1
 		statsVersion := new(int32)
 		*statsVersion = int32(e.StatsVersion)
 		intest.Assert(*statsVersion == statistics.Version2, "the stats version should be 2 when analyzing index with virtual column")
@@ -645,7 +641,7 @@ func (e *AnalyzeColumnsExec) subMergeWorker(
 		e.memTracker.Release(retCollector.Base().MemSize)
 		retCollector.DestroyAndPutToPool()
 	}
-	statsHandle := domain.GetDomain(e.ctx).StatsHandle()
+	statsHandle := domain.GetAnalyzeStatsHandle(e.ctx)
 	// Merge sampled batches until the producer closes taskCh or cancellation arrives.
 	for {
 		select {
@@ -866,18 +862,14 @@ workLoop:
 				collector.Destroy()
 				failpoint.InjectCall("analyzeSamplingBuildAfterReleaseCollectorMemory", collectorMemSize, e.memTracker.BytesConsumed())
 			}
-			numTopN := int(e.opts[ast.AnalyzeOptNumTopN])
-			if task.isColumn {
-				if e.tableInfo != nil && isColumnCoveredBySingleColUniqueIndex(e.tableInfo, e.colsInfo[task.slicePos].Offset) {
-					numTopN = 0
-				}
-			} else {
-				idx := e.indexes[task.slicePos-colLen]
-				if isSingleColNonPrefixUniqueIndex(idx) {
-					numTopN = 0
-				}
+			histOpts := e.opts.Histogram
+			if statistics.UniqueBySchema(e.tableInfo, !task.isColumn, task.id) {
+				// Distinct values have no frequent value for TopN, and their
+				// row count is their NDV.
+				histOpts.NumTopN = 0
+				collector.Unique = true
 			}
-			hist, topn, err := statistics.BuildHistAndTopN(e.ctx, int(e.opts[ast.AnalyzeOptNumBuckets]), numTopN, task.id, collector, task.tp, task.isColumn, e.memTracker)
+			hist, topn, err := statistics.BuildHistAndTopN(e.ctx, histOpts, task.id, collector, task.tp, task.isColumn, e.memTracker)
 			if err != nil {
 				resultCh <- err
 				releaseCollectorMemory()

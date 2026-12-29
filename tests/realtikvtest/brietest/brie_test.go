@@ -22,11 +22,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/br/pkg/logutil"
 	"github.com/pingcap/tidb/pkg/executor"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zapcore"
 )
@@ -44,6 +49,61 @@ func makeTempDirForBackup(t *testing.T) string {
 		os.RemoveAll(d)
 	})
 	return d
+}
+
+func TestRestoreReadOnlyDatabaseWithGlobalIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		interrupt bool
+	}{
+		{name: "initial_restore"},
+		{name: "checkpoint_retry", interrupt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk := initTestKit(t)
+			cleanupRestoreRegistry(tk)
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return")
+			db := "br_read_only_" + tc.name
+			table := db + ".t"
+			tk.MustExec("CREATE DATABASE " + db)
+			t.Cleanup(func() {
+				cleanupRestoreRegistry(tk)
+				if len(tk.MustQuery("SELECT 1 FROM information_schema.schemata WHERE schema_name = '"+db+"'").Rows()) > 0 {
+					tk.MustExec("ALTER DATABASE " + db + " READ ONLY = 0")
+					tk.MustExec("DROP DATABASE " + db)
+				}
+			})
+			tk.MustExec("CREATE TABLE " + table + ` (id INT PRIMARY KEY CLUSTERED, a INT, KEY idx(a) GLOBAL)
+				PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN MAXVALUE)`)
+			tk.MustExec("INSERT INTO " + table + " VALUES (1, 1), (11, 2)")
+			tk.MustExec("ALTER DATABASE " + db + " READ ONLY = 1")
+
+			storage := "'local://" + strings.ReplaceAll(makeTempDirForBackup(t), "'", "''") + "'"
+			tk.MustQuery("BACKUP DATABASE " + db + " TO " + storage)
+			tk.MustExec("ALTER DATABASE " + db + " READ ONLY = 0")
+			tk.MustExec("DROP DATABASE " + db)
+
+			restoreSQL := "RESTORE DATABASE " + db + " FROM " + storage
+			if tc.interrupt {
+				const failBeforeCreate = "github.com/pingcap/tidb/br/pkg/restore/indexrepair/failed-before-create-ingest-index"
+				testfailpoint.Enable(t, failBeforeCreate, "return(true)")
+				rs, err := tk.Exec(restoreSQL)
+				require.NoError(t, err)
+				_, err = session.GetRows4Test(context.Background(), tk.Session(), rs)
+				require.NoError(t, rs.Close())
+				require.ErrorContains(t, err, "failed before create ingest index")
+				testfailpoint.Disable(t, failBeforeCreate)
+				tk.MustQuery("SHOW CREATE DATABASE " + db).CheckContain("READ ONLY = 1")
+				tk.MustQuery("SHOW INDEX FROM " + table + " WHERE Key_name = 'idx'").Check(testkit.Rows())
+			}
+			tk.MustQuery(restoreSQL)
+			tk.MustQuery("SHOW CREATE DATABASE " + db).CheckContain("READ ONLY = 1")
+			tk.MustGetErrCode("INSERT INTO "+table+" VALUES (2, 3)", 3989)
+			tk.MustExec("SET tidb_enable_fast_table_check=0")
+			tk.MustExec("ADMIN CHECK TABLE " + table)
+			tk.MustQuery("SELECT id, a FROM " + table + " FORCE INDEX(idx) ORDER BY id").Check(testkit.Rows("1 1", "11 2"))
+		})
+	}
 }
 
 func TestShowBackupQuery(t *testing.T) {
@@ -108,33 +168,90 @@ func TestShowBackupQueryRedact(t *testing.T) {
 }
 
 func TestCancel(t *testing.T) {
-	tk := initTestKit(t)
-	executor.ResetGlobalBRIEQueueForTest()
-	tk.MustExec("use test;")
-	failpoint.Enable("github.com/pingcap/tidb/pkg/executor/block-on-brie", "return")
-	defer failpoint.Disable("github.com/pingcap/tidb/pkg/executor/block-on-brie")
-
-	req := require.New(t)
-	ch := make(chan struct{})
-	go func() {
-		tk := testkit.NewTestKit(t, tk.Session().GetStore())
-		err := tk.QueryToErr("backup database * to 'noop://'")
-		req.Error(err)
-		close(ch)
-	}()
-
-	check := func() bool {
-		wb := tk.Session().GetSessionVars().StmtCtx.WarningCount()
-		tk.MustExec("cancel br job 1;")
-		wa := tk.Session().GetSessionVars().StmtCtx.WarningCount()
-		return wb == wa
+	testCases := []struct {
+		name         string
+		query        string
+		showQuery    string
+		kill         bool
+		expectedCode int
+	}{
+		{
+			name:         "cancel backup",
+			query:        "backup database * to 'noop://'",
+			showQuery:    "show backups",
+			expectedCode: int(exeerrors.ErrBRIEBackupFailed.Code()),
+		},
+		{
+			name:         "cancel restore",
+			query:        "restore database * from 'noop://'",
+			showQuery:    "show restores",
+			expectedCode: int(exeerrors.ErrBRIERestoreFailed.Code()),
+		},
+		{
+			name:         "kill backup",
+			query:        "backup database * to 'noop://'",
+			showQuery:    "show backups",
+			kill:         true,
+			expectedCode: int(exeerrors.ErrQueryInterrupted.Code()),
+		},
 	}
-	req.Eventually(check, 5*time.Second, 1*time.Second)
 
-	select {
-	case <-ch:
-	case <-time.After(5 * time.Second):
-		req.FailNow("the backup job doesn't be canceled")
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			controlTK := initTestKit(t)
+			executor.ResetGlobalBRIEQueueForTest()
+			t.Cleanup(executor.ResetGlobalBRIEQueueForTest)
+			controlTK.MustExec("use test")
+
+			taskBlocked := make(chan struct{})
+			resumeTask := make(chan struct{})
+			releaseTask := func() {
+				select {
+				case <-resumeTask:
+				default:
+					close(resumeTask)
+				}
+			}
+			t.Cleanup(releaseTask)
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/beforeRunBRIETask", func() {
+				close(taskBlocked)
+				<-resumeTask
+			})
+
+			taskTK := testkit.NewTestKit(t, controlTK.Session().GetStore())
+			taskTK.MustExec("use test")
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- taskTK.QueryToErr(testCase.query)
+			}()
+
+			select {
+			case <-taskBlocked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("BRIE task did not reach the execution hook")
+			}
+			if testCase.kill {
+				taskTK.Session().GetSessionVars().SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
+			} else {
+				controlTK.MustExec("cancel br job 1")
+			}
+			require.Eventually(t, func() bool {
+				rows := controlTK.MustQuery(testCase.showQuery).Rows()
+				return len(rows) == 1 && strings.Contains(rows[0][2].(string), "Canceled")
+			}, 5*time.Second, 10*time.Millisecond)
+			releaseTask()
+
+			var err error
+			select {
+			case err = <-errCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("BRIE task did not return after cancellation")
+			}
+			require.Error(t, err)
+			cause, ok := errors.Cause(err).(*terror.Error)
+			require.True(t, ok, "%T", errors.Cause(err))
+			require.Equal(t, testCase.expectedCode, int(terror.ToSQLError(cause).Code))
+		})
 	}
 }
 

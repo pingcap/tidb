@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
@@ -80,6 +81,7 @@ func (e *InsertExec) exec(ctx context.Context, rows [][]types.Datum) error {
 		}
 	}
 	sessVars.StmtCtx.AddRecordRows(uint64(len(rows)))
+	recordWriteCPUWork(e.writeStats, e.Table, len(rows))
 	// If you use the IGNORE keyword, duplicate-key error that occurs while executing the INSERT statement are ignored.
 	// For example, without IGNORE, a row that duplicates an existing UNIQUE index or PRIMARY KEY value in
 	// the table causes a duplicate-key error and the statement is aborted. With IGNORE, the row is discarded and no error occurs.
@@ -137,6 +139,11 @@ func prefetchUniqueIndices(ctx context.Context, txn kv.Transaction, rows []toBeC
 			nKeys++
 		}
 		nKeys += len(r.uniqueKeys)
+		for _, k := range r.uniqueKeys {
+			if tablecodec.IsTempIndexKey(k.newKey) {
+				nKeys++
+			}
+		}
 	}
 	batchKeys := make([]kv.Key, 0, nKeys)
 	for _, r := range rows {
@@ -148,6 +155,12 @@ func prefetchUniqueIndices(ctx context.Context, txn kv.Transaction, rows []toBeC
 		}
 		for _, k := range r.uniqueKeys {
 			batchKeys = append(batchKeys, k.newKey)
+			if tablecodec.IsTempIndexKey(k.newKey) {
+				// Duplicate resolution may need the current owner in the normal index.
+				originKey := k.newKey.Clone()
+				tablecodec.TempIndexKey2IndexKey(originKey)
+				batchKeys = append(batchKeys, originKey)
+			}
 		}
 	}
 	return txn.BatchGet(ctx, batchKeys)
@@ -280,7 +293,7 @@ func (e *InsertExec) batchUpdateDupRows(ctx context.Context, newRows [][]types.D
 		}
 
 		for _, uk := range r.uniqueKeys {
-			handle, err := tables.FetchDuplicatedHandle(ctx, uk.newKey, txn)
+			handle, err := tables.FetchDuplicatedHandle(ctx, uk.newKey, txn, uk.tempKeyVer)
 			if err != nil {
 				return err
 			}
@@ -344,13 +357,10 @@ func optimizeDupKeyCheckForNormalInsert(vars *variable.SessionVars, txn kv.Trans
 // The returned `PessimisticLazyDupKeyCheckMode` only takes effect for pessimistic txn with `DupKeyCheckLazy`;
 // otherwise, this option will be ignored.
 func getPessimisticLazyCheckMode(vars *variable.SessionVars) table.PessimisticLazyDupKeyCheckMode {
-	if !vars.ConstraintCheckInPlacePessimistic && vars.InTxn() && !vars.InRestrictedSQL && vars.ConnectionID > 0 {
-		// We can postpone the duplicated key check to the prewrite stage when both of the following conditions are met:
-		// - `tidb_constraint_check_in_place_pessimistic='OFF'`.
-		// - The current transaction should be an explicit transaction because an autocommit txn cannot get
-		//   any benefits from checking the duplicated key in the prewrite stage.
-		// - The current connection is a user connection, and we always check duplicated key in place for
-		//   internal connections.
+	// Only explicit user transactions benefit from deferring checks to prewrite.
+	// Doing so skips the exclusive lock needed to upgrade a shared lock.
+	if !vars.ConstraintCheckInPlacePessimistic && vars.InTxn() && !vars.InRestrictedSQL && vars.ConnectionID > 0 &&
+		!vars.EnableSelectForShare && !vars.TxnCtx.UsedSelectForShare.Load() {
 		return table.DupKeyCheckInPrewrite
 	}
 	return table.DupKeyCheckInAcquireLock
@@ -362,7 +372,6 @@ func (e *InsertExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	if e.collectRuntimeStatsEnabled() {
 		ctx = context.WithValue(ctx, autoid.AllocatorRuntimeStatsCtxKey, e.stats.AllocatorRuntimeStats)
 	}
-	e.recordRUV2RowsColMultiply = true
 
 	if !e.EmptyChildren() && e.Children(0) != nil {
 		return insertRowsFromSelect(ctx, e)
@@ -385,6 +394,9 @@ func (e *InsertExec) Next(ctx context.Context, req *chunk.Chunk) error {
 
 // Close implements the Executor Close interface.
 func (e *InsertExec) Close() error {
+	if e.writeStats != nil {
+		defer e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(e.ID(), e.writeStats)
+	}
 	if e.RuntimeStats() != nil && e.stats != nil {
 		defer e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(e.ID(), e.stats)
 	}
@@ -398,6 +410,10 @@ func (e *InsertExec) Close() error {
 
 // Open implements the Executor Open interface.
 func (e *InsertExec) Open(ctx context.Context) error {
+	e.writeStats = nil
+	if e.RuntimeStats() != nil {
+		e.writeStats = &execdetails.WriteRuntimeStats{}
+	}
 	e.memTracker = memory.NewTracker(e.ID(), -1)
 	e.memTracker.AttachTo(e.Ctx().GetSessionVars().StmtCtx.MemTracker)
 
@@ -500,7 +516,10 @@ func (e *InsertExec) doDupRowUpdate(
 	e.evalBuffer4Dup.SetDatums(e.row4Update...)
 	sctx := e.Ctx()
 	evalCtx := sctx.GetExprCtx().GetEvalCtx()
-	for _, assign := range nonGenerated {
+	numNonGenerated := len(nonGenerated)
+	// Range over the count to avoid a heap copy in Go 1.27.3 (see https://go.dev/issue/79909).
+	for i := range numNonGenerated {
+		assign := nonGenerated[i]
 		var val types.Datum
 		if assign.LazyErr != nil {
 			return assign.LazyErr

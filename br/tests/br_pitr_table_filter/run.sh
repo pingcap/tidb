@@ -319,6 +319,49 @@ test_with_full_backup_filter() {
     echo "with full backup filter test cases passed"
 }
 
+capture_log_phase_diagnostics() {
+    local sample=$1
+    local diagnostic diagnostic_sql diagnostic_log status
+
+    echo "Log-phase diagnostic sample $sample at $(date -u)"
+    if [ "$sample" = 1 ] || [ "$sample" = failure ]; then
+        timeout 20 run_curl "https://$TIDB_STATUS_ADDR/debug/pprof/goroutine?debug=2" \
+            > "$TEST_DIR/log_phase_${sample}_goroutine.log" 2>&1 || true
+        tail -n 100 "$TEST_DIR/tidb.log" "$TEST_DIR"/tiflash*.log \
+            > "$TEST_DIR/log_phase_${sample}_tail.log" 2>&1 || true
+    fi
+
+    for diagnostic in indexes tables segments replica jobs metadata_lock processlist; do
+        case "$diagnostic" in
+            indexes) diagnostic_sql="select * from information_schema.tiflash_indexes where tidb_database in ('test_snapshot_db_create', 'test_log_db_create') and tidb_table='t_add_vector_index' order by tidb_database, table_id, index_id;" ;;
+            tables) diagnostic_sql="select tidb_database, tidb_table, table_id, is_tombstone, segment_count, total_rows, background_tasks_length, tiflash_instance from information_schema.tiflash_tables where tidb_database in ('test_snapshot_db_create', 'test_log_db_create') and tidb_table='t_add_vector_index' order by tidb_database, table_id;" ;;
+            segments) diagnostic_sql="select tidb_database, tidb_table, table_id, segment_id, \`rows\`, delta_memtable_rows, delta_persisted_rows, stable_rows, tiflash_instance from information_schema.tiflash_segments where tidb_database in ('test_snapshot_db_create', 'test_log_db_create') and tidb_table='t_add_vector_index' order by tidb_database, table_id, segment_id;" ;;
+            replica) diagnostic_sql="select * from information_schema.tiflash_replica where table_schema in ('test_snapshot_db_create', 'test_log_db_create') and table_name='t_add_vector_index' order by table_schema;" ;;
+            jobs) diagnostic_sql="admin show ddl jobs 10;" ;;
+            metadata_lock) diagnostic_sql="select @@global.tidb_enable_metadata_lock;" ;;
+            processlist) diagnostic_sql="show full processlist;" ;;
+        esac
+        diagnostic_log="$TEST_DIR/log_phase_${sample}_${diagnostic}.log"
+        printf '[%s] Executing SQL: %s\n' "$(date -u)" "$diagnostic_sql" > "$diagnostic_log"
+        if TEST_NAME="${TEST_NAME}_diagnostic_${sample}_${diagnostic}" timeout 20 run_sql "$diagnostic_sql" >> "$diagnostic_log" 2>&1; then
+            echo "Log-phase diagnostic $diagnostic sample $sample completed" >> "$diagnostic_log"
+        else
+            status=$?
+            echo "Log-phase diagnostic $diagnostic sample $sample failed with status $status" >> "$diagnostic_log"
+        fi
+        cat "$diagnostic_log" || true
+    done
+
+    diagnostic_log="$TEST_DIR/log_phase_${sample}_store_status.log"
+    if timeout 10 run_curl "https://$TIFLASH_HTTP/tiflash/store-status" > "$diagnostic_log" 2>&1; then
+        echo "TiFlash store-status sample $sample completed" >> "$diagnostic_log"
+    else
+        status=$?
+        echo "TiFlash store-status sample $sample failed with status $status" >> "$diagnostic_log"
+    fi
+    cat "$diagnostic_log" || true
+}
+
 test_cover_all_ddl() {
     restart_services || { echo "Failed to restart services"; exit 1; }
     run_sql "set @@global.foreign_key_checks=1;"
@@ -330,7 +373,34 @@ test_cover_all_ddl() {
     run_br --pd $PD_ADDR log start --task-name $TASK_NAME -s "local://$TEST_DIR/$TASK_NAME/log"
     run_br backup full -s "local://$TEST_DIR/$TASK_NAME/full" --pd $PD_ADDR
 
-    run_sql_file $CUR/sqls/log.sql -vvv
+    # Capture live state if log-phase DDL stalls, before CI kills the services.
+    (
+        timer_pid=
+        trap 'kill "$timer_pid" 2>/dev/null || true; exit 0' TERM
+        trap 'kill "$timer_pid" 2>/dev/null || true' EXIT
+        sleep 120 &
+        timer_pid=$!
+        wait "$timer_pid" || exit 0
+        timer_pid=
+        diagnostic_sample=1
+        while :; do
+            capture_log_phase_diagnostics "$diagnostic_sample"
+            diagnostic_sample=$((diagnostic_sample + 1))
+            sleep 300 &
+            timer_pid=$!
+            wait "$timer_pid" || exit 0
+            timer_pid=
+        done
+    ) &
+    local probe_pid=$!
+    local sql_status=0
+    run_sql_file $CUR/sqls/log.sql -vvv || sql_status=$?
+    kill "$probe_pid" 2>/dev/null || true
+    wait "$probe_pid" 2>/dev/null || true
+    if [ "$sql_status" -ne 0 ]; then
+        capture_log_phase_diagnostics failure || true
+        return "$sql_status"
+    fi
 
     . "$CUR/../br_test_utils.sh" && wait_log_checkpoint_advance "$TASK_NAME"
 

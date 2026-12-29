@@ -59,6 +59,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
 	"github.com/pingcap/tidb/pkg/util/disk"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
@@ -196,8 +197,9 @@ func (*globalPanicOnExceed) GetPriority() int64 {
 type SelectLockExec struct {
 	exec.BaseExecutor
 
-	Lock *ast.SelectLockInfo
-	keys []kv.Key
+	Lock        *ast.SelectLockInfo
+	keys        []kv.Key
+	lockOnFetch bool
 
 	// The children may be a join of multiple tables, so we need a map.
 	tblID2Handle map[int64][]plannerutil.HandleCols
@@ -281,6 +283,11 @@ func (e *SelectLockExec) Next(ctx context.Context, req *chunk.Chunk) error {
 				}
 			}
 		}
+		// EXISTS may stop after the first nonempty chunk, before EOF.
+		if !e.lockOnFetch {
+			return nil
+		}
+	} else if e.lockOnFetch {
 		return nil
 	}
 	lockWaitTime := e.Ctx().GetSessionVars().LockWaitTimeout
@@ -298,41 +305,61 @@ func (e *SelectLockExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	for id := range e.tblID2Handle {
 		e.UpdateDeltaForTableID(id)
 	}
-	lockCtx, err := newLockCtx(e.Ctx(), lockWaitTime, len(e.keys), false)
+	lockCtx, err := newSelectLockCtx(e.Ctx(), lockWaitTime, len(e.keys), e.Ctx().GetSessionVars().UseSelectForShare(e.Lock))
 	if err != nil {
 		return err
 	}
-	return doLockKeys(ctx, e.Ctx(), lockCtx, e.keys...)
+	err = doLockKeys(ctx, e.Ctx(), lockCtx, e.keys...)
+	e.keys = e.keys[:0]
+	return err
 }
 
-// checkMaxExecutionTimeExceeded validates whether the current statement already hit the
-// max_execution_time limit. Centralized here so different executors share the same behaviour.
-func checkMaxExecutionTimeExceeded(sctx sessionctx.Context) error {
+// getMaxExecutionDeadline derives the deadline from ProcessInfo's effective timeout.
+func getMaxExecutionDeadline(sctx sessionctx.Context) (time.Time, bool) {
 	if sctx == nil {
+		return time.Time{}, false
+	}
+	var start time.Time
+	var timeout uint64
+	// Frequent deadline checks do not need the full EXPLAIN snapshot.
+	if provider, ok := sctx.(interface{ ProcessInfoTimeAndTimeout() (time.Time, uint64) }); ok {
+		start, timeout = provider.ProcessInfoTimeAndTimeout()
+	} else if info := sctx.ShowProcess(); info != nil {
+		start, timeout = info.Time, info.MaxExecutionTime
+	}
+	if start.IsZero() || timeout == 0 {
+		return time.Time{}, false
+	}
+	return start.Add(time.Duration(timeout) * time.Millisecond), true
+}
+
+// checkMaxExecutionTimeExceeded returns an error if the statement deadline has passed.
+func checkMaxExecutionTimeExceeded(sctx sessionctx.Context) error {
+	deadline, ok := getMaxExecutionDeadline(sctx)
+	if !ok {
 		return nil
 	}
-
-	sessVars := sctx.GetSessionVars()
-	if sessVars == nil {
-		return nil
-	}
-
-	maxExecTimeMS := sessVars.GetMaxExecutionTime()
-	if maxExecTimeMS == 0 {
-		return nil
-	}
-
-	processInfo := sctx.ShowProcess()
-	if processInfo == nil || processInfo.Time.IsZero() {
-		return nil
-	}
-
-	elapsed := time.Since(processInfo.Time)
-	if elapsed >= time.Duration(maxExecTimeMS)*time.Millisecond {
+	if !time.Now().Before(deadline) {
+		sessVars := sctx.GetSessionVars()
+		if sessVars != nil && sessVars.SQLKiller.GetKillSignal() != 0 {
+			if err := sessVars.SQLKiller.HandleSignal(); err != nil {
+				return err
+			}
+		}
 		return exeerrors.ErrMaxExecTimeExceeded.GenWithStackByArgs()
 	}
 
 	return nil
+}
+
+func newSelectLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inShareMode bool) (*tikvstore.LockCtx, error) {
+	lockCtx, err := newLockCtx(sctx, lockWaitTime, numKeys, inShareMode)
+	if err != nil || !inShareMode {
+		return lockCtx, err
+	}
+	lockCtx.AllowSharedLockPrimary = true
+	lockCtx.AllowSharedLockUpgrade = true
+	return lockCtx, nil
 }
 
 func newLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inSharedMode bool) (*tikvstore.LockCtx, error) {
@@ -345,14 +372,10 @@ func newLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inShar
 	lockCtx.Killed = &seVars.SQLKiller.Signal
 	lockCtx.LockExpired = &seVars.TxnCtx.LockExpire
 	lockCtx.InShareMode = inSharedMode
+	lockCtx.AllowSharedLockUpgrade = seVars.EnableSharedLockUpgrade
 
-	// Set max_execution_time deadline for SELECT statements
-	maxExectionTime := seVars.GetMaxExecutionTime()
-	if maxExectionTime > 0 {
-		if processInfo := sctx.ShowProcess(); processInfo != nil {
-			maxExecTimeMs := time.Duration(maxExectionTime) * time.Millisecond
-			lockCtx.MaxExecutionDeadline = processInfo.Time.Add(maxExecTimeMs)
-		}
+	if deadline, ok := getMaxExecutionDeadline(sctx); ok {
+		lockCtx.MaxExecutionDeadline = deadline
 	}
 
 	lockCtx.ResourceGroupTagger = func(req *kvrpcpb.PessimisticLockRequest) []byte {
@@ -409,11 +432,33 @@ func doLockKeys(ctx context.Context, se sessionctx.Context, lockCtx *tikvstore.L
 	keys = filterTemporaryTableKeys(sessVars, keys)
 
 	keys = filterLockTableKeys(sessVars.StmtCtx, keys)
+	if lockCtx.InShareMode && len(keys) > 0 {
+		if sessVars.TxnCtx.UsedDeferredConstraintCheck.Load() {
+			// A write buffered before FOR SHARE was enabled may lack an exclusive lock.
+			buf := txn.GetMemBuffer()
+			for _, key := range keys {
+				buf.RLock()
+				flags, err := buf.GetFlags(key)
+				buf.RUnlock()
+				if err != nil && !kv.IsErrNotFound(err) {
+					return err
+				}
+				if flags.HasNeedConstraintCheckInPrewrite() {
+					return plannererrors.ErrNotSupportedYet.GenWithStackByArgs("FOR SHARE on a write with deferred constraint checks; enable tidb_enable_select_for_share before the transaction")
+				}
+			}
+		}
+		sessVars.TxnCtx.UsedSelectForShare.Store(true)
+	}
 	var lockKeyStats *tikvutil.LockKeysDetails
 	ctx = context.WithValue(ctx, tikvutil.LockKeysDetailCtxKey, &lockKeyStats)
 	err = txn.LockKeys(tikvutil.SetSessionID(ctx, se.GetSessionVars().ConnectionID), lockCtx, keys...)
 	if lockKeyStats != nil {
-		sctx.MergeLockKeysExecDetails(lockKeyStats)
+		if lockCtx.InShareMode {
+			sctx.MergeSharedLockKeysExecDetails(lockKeyStats)
+		} else {
+			sctx.MergeLockKeysExecDetails(lockKeyStats)
+		}
 	}
 	return err
 }
@@ -466,6 +511,10 @@ type LimitExec struct {
 	columnIdxsUsedByChild []int
 	columnSwapHelper      *chunk.ColumnSwapHelper
 
+	// The Limit owns the statement-local controller lifecycle. Reaching LIMIT or
+	// EOF stops admission; Open resets it after all prior workers have exited.
+	adaptiveLimitController *exec.AdaptiveLimitController
+
 	// Log the close time when opentracing is enabled.
 	span opentracing.Span
 }
@@ -473,6 +522,11 @@ type LimitExec struct {
 // Next implements the Executor Next interface.
 func (e *LimitExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	req.Reset()
+	defer func() {
+		if e.adaptiveLimitController != nil && e.cursor >= e.end {
+			e.adaptiveLimitController.Stop()
+		}
+	}()
 	if e.cursor >= e.end {
 		return nil
 	}
@@ -486,6 +540,9 @@ func (e *LimitExec) Next(ctx context.Context, req *chunk.Chunk) error {
 		batchSize := uint64(e.childResult.NumRows())
 		// no more data.
 		if batchSize == 0 {
+			if e.adaptiveLimitController != nil {
+				e.adaptiveLimitController.Stop()
+			}
 			return nil
 		}
 		if newCursor := e.cursor + batchSize; newCursor >= e.begin {
@@ -517,6 +574,9 @@ func (e *LimitExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	batchSize := uint64(e.childResult.NumRows())
 	// no more data.
 	if batchSize == 0 {
+		if e.adaptiveLimitController != nil {
+			e.adaptiveLimitController.Stop()
+		}
 		return nil
 	}
 	if e.cursor+batchSize > e.end {
@@ -538,6 +598,9 @@ func (e *LimitExec) Next(ctx context.Context, req *chunk.Chunk) error {
 
 // Open implements the Executor Open interface.
 func (e *LimitExec) Open(ctx context.Context) error {
+	if e.adaptiveLimitController != nil {
+		e.adaptiveLimitController.Reset()
+	}
 	if err := e.BaseExecutor.Open(ctx); err != nil {
 		return err
 	}
@@ -557,6 +620,9 @@ func (e *LimitExec) open(ctx context.Context) error {
 // Close implements the Executor Close interface.
 func (e *LimitExec) Close() error {
 	start := time.Now()
+	if e.adaptiveLimitController != nil {
+		e.adaptiveLimitController.Stop()
+	}
 
 	e.childResult = nil
 	err := e.BaseExecutor.Close()
@@ -616,15 +682,42 @@ func init() {
 			return nil, err
 		}
 
+		// Share one counter across subqueries evaluated before prepareRunaway
+		// installs the write checker. Keep an existing execution checker intact.
+		vars := sctx.GetSessionVars()
+		sc := vars.StmtCtx
+		if sc.RunawayChecker == nil && (sc.InInsertStmt || sc.InUpdateStmt || sc.InDeleteStmt) &&
+			vars.IsAutocommit() && !vars.InTxn() && vardef.EnableResourceControl.Load() {
+			sc.RunawayChecker = &subqueryKeyCounter{}
+		}
 		e := newExecutorBuilder(ctx, sctx, is, nil)
+		e.evalSubqueryFirstRow = true
 		executor := e.build(p)
 		if e.err != nil {
 			return nil, e.err
 		}
+		// Partition pruning can replace a locking point get with TableDual.
+		if e.hasLock || sctx.GetSessionVars().StmtCtx.HasNativeSelectForShare {
+			sctx.GetSessionVars().StmtCtx.SetForcePlanCache(false)
+		}
+		// SET can execute a locking subquery before ExecStmt.buildExecutor.
+		if e.hasLock {
+			if err := validateNativeSelectForShareTxnMode(sctx, executor); err != nil {
+				return nil, err
+			}
+		}
+		// Planning bypasses handlePessimisticLockError. Map deadlocks before
+		// redaction so the session can still recognize a transaction abort.
+		subqueryError := func(err error) error {
+			if _, ok := errors.Cause(err).(*tikverr.ErrDeadlock); ok {
+				return exeerrors.ErrDeadlock
+			}
+			return pctx.GetSessionVars().StmtCtx.RedactExecError(err)
+		}
 		err = exec.Open(ctx, executor)
 		defer func() { terror.Log(exec.Close(executor)) }()
 		if err != nil {
-			return nil, err
+			return nil, subqueryError(err)
 		}
 		if pi, ok := sctx.(processinfoSetter); ok {
 			// Before executing the sub-query, we need update the processinfo to make the progress bar more accurate.
@@ -634,7 +727,7 @@ func init() {
 		chk := exec.TryNewCacheChunk(executor)
 		err = exec.Next(ctx, executor, chk)
 		if err != nil {
-			return nil, err
+			return nil, subqueryError(err)
 		}
 		if chk.NumRows() == 0 {
 			return nil, nil
@@ -932,6 +1025,10 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 		}
 	}()
 	vars := ctx.GetSessionVars()
+	// Scalar subquery plans belong to the statement being planned. Clear the
+	// registry before plan selection, including fast and cached plans that can
+	// bypass the reset in buildLogicalPlan.
+	vars.MapScalarSubQ = nil
 	for name, val := range vars.StmtCtx.SetVarHintRestore {
 		err := vars.SetSystemVar(name, val)
 		if err != nil {
@@ -982,6 +1079,7 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	sc.MatchSQLBindingCache = nil
 
 	sc.SysdateIsNow = ctx.GetSessionVars().SysdateIsNow
+	sc.EnableTiKVShortCircuitExpression = vars.EnableTiKVShortCircuitExpression
 
 	vars.MemTracker.Detach()
 	vars.MemTracker.UnbindActions()
@@ -1071,6 +1169,10 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 	// execute missed stmtID uses empty sql
 	sc.OriginalSQL = s.Text()
 	if explainStmt, ok := s.(*ast.ExplainStmt); ok {
+		// Plain EXPLAIN preserves the count; DESCRIBE table follows SHOW COLUMNS.
+		if _, isShow := explainStmt.Stmt.(*ast.ShowStmt); !isShow {
+			sc.PreserveFoundRows = !explainStmt.Analyze
+		}
 		sc.InExplainStmt = true
 		// Normalize to lowercase to avoid repeated conversions in shouldRemoveColumnNumbers and other places
 		sc.ExplainFormat = strings.ToLower(explainStmt.Format)
@@ -1082,6 +1184,7 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 		sc.ExplainFormat = ""
 	}
 	if explainForStmt, ok := s.(*ast.ExplainForStmt); ok {
+		sc.PreserveFoundRows = true
 		sc.InExplainStmt = true
 		sc.InExplainAnalyzeStmt = true
 		// Normalize to lowercase to avoid repeated conversions in shouldRemoveColumnNumbers and other places
@@ -1110,29 +1213,35 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 		sc.MemSensitive = true
 		ResetDeleteStmtCtx(sc, stmt, vars)
 		errLevels = sc.ErrLevels()
-	case *ast.InsertStmt:
+	case *ast.InsertStmt, *ast.RefreshMaterializedViewImplementStmt:
+		// FAST and COMPLETE DELTA APPLY evaluate a source query and write its
+		// results directly. Use INSERT ... SELECT semantics, including pushdown flags.
+		var ignoreErr, isSingleInsert bool
+		if insert, ok := stmt.(*ast.InsertStmt); ok {
+			ignoreErr = insert.IgnoreErr
+			isSingleInsert = len(insert.Lists) == 1
+			sc.Priority = insert.Priority
+		}
 		sc.MemSensitive = true
 		sc.InInsertStmt = true
 		// For insert statement (not for update statement), disabling the StrictSQLMode
 		// should make TruncateAsWarning and DividedByZeroAsWarning,
 		// but should not make DupKeyAsWarning.
-		if stmt.IgnoreErr {
+		if ignoreErr {
 			errLevels[errctx.ErrGroupDupKey] = errctx.LevelWarn
 			errLevels[errctx.ErrGroupAutoIncReadFailed] = errctx.LevelWarn
 			errLevels[errctx.ErrGroupNoMatchedPartition] = errctx.LevelWarn
 		}
 		// For single-row INSERT statements, ignore non-strict mode
 		// See https://dev.mysql.com/doc/refman/5.7/en/constraint-invalid-data.html
-		isSingleInsert := len(stmt.Lists) == 1
 		enableStrictNotNullCheck := vars.EnableStrictNotNullCheck
-		errLevels[errctx.ErrGroupBadNull] = errctx.ResolveErrLevel(false, !((strictSQLMode || isSingleInsert) && enableStrictNotNullCheck) || stmt.IgnoreErr)
-		errLevels[errctx.ErrGroupNoDefault] = errctx.ResolveErrLevel(false, !strictSQLMode || stmt.IgnoreErr)
+		errLevels[errctx.ErrGroupBadNull] = errctx.ResolveErrLevel(false, !((strictSQLMode || isSingleInsert) && enableStrictNotNullCheck) || ignoreErr)
+		errLevels[errctx.ErrGroupNoDefault] = errctx.ResolveErrLevel(false, !strictSQLMode || ignoreErr)
 		errLevels[errctx.ErrGroupDividedByZero] = errctx.ResolveErrLevel(
 			!vars.SQLMode.HasErrorForDivisionByZeroMode(),
-			!strictSQLMode || stmt.IgnoreErr,
+			!strictSQLMode || ignoreErr,
 		)
-		sc.Priority = stmt.Priority
-		sc.SetTypeFlags(util.GetTypeFlagsForInsert(sc.TypeFlags(), vars.SQLMode, stmt.IgnoreErr))
+		sc.SetTypeFlags(util.GetTypeFlagsForInsert(sc.TypeFlags(), vars.SQLMode, ignoreErr))
 	case *ast.CreateTableStmt, *ast.AlterTableStmt:
 		sc.InCreateOrAlterStmt = true
 		sc.SetTypeFlags(sc.TypeFlags().
@@ -1181,6 +1290,19 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 			WithIgnoreTruncateErr(true).
 			WithIgnoreZeroInDate(true).
 			WithIgnoreInvalidDateErr(vars.SQLMode.HasAllowInvalidDatesMode()))
+		// Some SHOW statements leave FOUND_ROWS() unchanged in MySQL.
+		// TiDB's additional SHOW CREATE forms follow the same introspection rule.
+		// SHOW SESSION_STATES must also preserve it when exporting session state.
+		switch stmt.Tp {
+		case ast.ShowWarnings, ast.ShowErrors:
+			// SHOW COUNT(*) WARNINGS/ERRORS sets FOUND_ROWS() to 1.
+			sc.PreserveFoundRows = !stmt.CountWarningsOrErrors
+		case ast.ShowCreateTable, ast.ShowCreateView, ast.ShowCreateDatabase, ast.ShowCreateUser,
+			ast.ShowCreateSequence, ast.ShowCreatePlacementPolicy, ast.ShowCreateResourceGroup,
+			ast.ShowGrants, ast.ShowPrivileges, ast.ShowProfiles, ast.ShowMasterStatus, ast.ShowBinlogStatus,
+			ast.ShowProcessList, ast.ShowSessionStates:
+			sc.PreserveFoundRows = true
+		}
 		if stmt.Tp == ast.ShowWarnings || stmt.Tp == ast.ShowErrors || stmt.Tp == ast.ShowSessionStates {
 			sc.InShowWarning = true
 			sc.SetWarnings(vars.StmtCtx.GetWarnings())

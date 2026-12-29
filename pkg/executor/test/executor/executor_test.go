@@ -67,8 +67,6 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
-	"github.com/pingcap/tidb/pkg/util/codec"
-	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/mock"
@@ -253,7 +251,7 @@ func setColValue(t *testing.T, txn kv.Transaction, key kv.Key, v types.Datum) {
 	colIDs := []int64{2, 3}
 	sc := stmtctx.NewStmtCtxWithTimeZone(time.Local)
 	rd := rowcodec.Encoder{Enable: true}
-	value, err := tablecodec.EncodeRow(codec.NewEncoder(collate.NewCollationEnabled()), sc.TimeZone(), row, colIDs, nil, nil, nil, &rd)
+	value, err := tablecodec.EncodeRow(sc.TimeZone(), row, colIDs, nil, nil, nil, &rd)
 	require.NoError(t, err)
 	err = txn.Set(key, value)
 	require.NoError(t, err)
@@ -1736,6 +1734,27 @@ func TestHistoryReadInTxn(t *testing.T) {
 	tk.MustExec("update his_t0 set v=v+1")
 	tk.MustExec("insert into his_t1 values(10, 100)")
 
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnOthers)
+	exec := tk.Session().GetRestrictedSQLExecutor()
+	const query = "select v from his_t0 where id=1"
+	// A separate snapshot must leave the caller's one-shot stale read pending.
+	tk.MustExec("set @@tx_read_ts = @a")
+	rows, _, err := exec.ExecRestrictedSQL(ctx,
+		[]sqlexec.OptionFuncAlias{sqlexec.ExecOptionWithSnapshot(ts2), sqlexec.ExecOptionUseCurSession}, query)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, int64(11), rows[0].GetInt64(0))
+	tk.MustQuery(query).Check(testkit.Rows("10"))
+	tk.MustQuery(query).Check(testkit.Rows("12"))
+
+	// Without a snapshot override the restricted read itself consumes tx_read_ts.
+	tk.MustExec("set @@tx_read_ts = @a")
+	rows, _, err = exec.ExecRestrictedSQL(ctx, []sqlexec.OptionFuncAlias{sqlexec.ExecOptionUseCurSession}, query)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, int64(10), rows[0].GetInt64(0))
+	tk.MustQuery(query).Check(testkit.Rows("12"))
+
 	init := func(isolation string, setSnapshotBeforeTxn bool) {
 		if isolation == "none" {
 			tk.MustExec("set @@tidb_snapshot=@a")
@@ -1803,6 +1822,7 @@ func TestHistoryReadInTxn(t *testing.T) {
 				require.Equal(t, 1, len(rows))
 				require.Equal(t, int64(1), rows[0].GetInt64(0))
 				require.Equal(t, int64(11), rows[0].GetInt64(1))
+				tk.MustQuery("select @@tidb_snapshot = @a").Check(testkit.Rows("1"))
 				tk.MustQuery("select * from his_t0 where id=1").Check(testkit.Rows("1 10"))
 				tk.MustQuery("show tables like 'his_%'").Check(testkit.Rows("his_t0"))
 

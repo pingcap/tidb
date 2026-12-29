@@ -15,12 +15,15 @@
 package core
 
 import (
+	"context"
 	"math"
 	"math/bits"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/executor/join/joinversion"
@@ -30,13 +33,16 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/planner/core/rule"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util/coretestsdk"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/store/copr"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tipb/go-tipb"
 	"github.com/stretchr/testify/require"
 )
@@ -44,6 +50,22 @@ import (
 // LogicalOptimize exports the `logicalOptimize` function for test packages and
 // doesn't affect the normal package and access control of Golang (tricky ^_^)
 var LogicalOptimize = logicalOptimize
+
+func TestFTSOptRuleListFlagAlignment(t *testing.T) {
+	require.Len(t, optRuleFlags, len(optRuleList))
+	for _, testCase := range []struct {
+		flag uint64
+		rule base.LogicalOptRule
+	}{
+		{rule.FlagFullTextIndexResolveTopN, &FullTextIndexResolverTopN{}},
+		{rule.FlagFullTextIndexResolveProjection, &FullTextIndexResolverProjection{}},
+		{rule.FlagFullTextIndexResolveReject, &FullTextIndexResolverRejectRemaining{}},
+	} {
+		ruleIndex := slices.Index(optRuleFlags, testCase.flag)
+		require.GreaterOrEqual(t, ruleIndex, 0)
+		require.IsType(t, testCase.rule, optRuleList[ruleIndex])
+	}
+}
 
 func testDecimalConvert(t *testing.T, lDec, lLen, rDec, rLen int, lConvert, rConvert bool, cDec, cLen int) {
 	lType := types.NewFieldType(mysql.TypeNewDecimal)
@@ -60,6 +82,34 @@ func testDecimalConvert(t *testing.T, lDec, lLen, rDec, rLen int, lConvert, rCon
 	require.Equal(t, cLen, cType.GetFlen())
 	require.Equal(t, lConvert, lCon)
 	require.Equal(t, rConvert, rCon)
+}
+
+type failingLogicalRule struct{ err error }
+
+func (r failingLogicalRule) Optimize(context.Context, base.LogicalPlan) (base.LogicalPlan, bool, error) {
+	return nil, false, r.err
+}
+
+func (failingLogicalRule) Name() string { return "failing_rule" }
+
+// TestLogicalOptimizeReturnsRuleError is the regression test for issue #75524: an error
+// from a logical rule was replaced by a nil pointer dereference.
+func TestLogicalOptimizeReturnsRuleError(t *testing.T) {
+	ruleErr := errors.New("the rule failed")
+	oldList, oldFlags := logicalRuleList, logicalRuleFlags
+	logicalRuleList, logicalRuleFlags = []base.LogicalOptRule{failingLogicalRule{err: ruleErr}}, []uint64{1}
+	defer func() { logicalRuleList, logicalRuleFlags = oldList, oldFlags }()
+
+	ctx := coretestsdk.MockContext()
+	defer domain.GetDomain(ctx).StatsHandle().Close()
+	dual := logicalop.LogicalTableDual{}.Init(ctx, 0)
+	var (
+		plan base.LogicalPlan
+		err  error
+	)
+	require.NotPanics(t, func() { plan, err = logicalOptimize(context.Background(), 1, dual) })
+	require.ErrorIs(t, err, ruleErr)
+	require.Nil(t, plan)
 }
 
 func TestMPPDecimalConvert(t *testing.T) {
@@ -670,4 +720,51 @@ func TestOptRuleListFlagAlignment(t *testing.T) {
 		"unique optRuleFlags count (%d) does not match Flag* count (%d); "+
 			"did you add a flag without mapping it to a rule or vice versa?",
 		len(seenFlags), numFlags)
+}
+
+func TestInternalSQLScanUserTableCollectsPredicateColumns(t *testing.T) {
+	sql := "select * from t where a > 2"
+	s := coretestsdk.CreatePlannerSuiteElems()
+	defer s.Close()
+	ctx := context.Background()
+	stmt, err := s.GetParser().ParseOneStmt(sql, "", "")
+	require.NoError(t, err)
+	nodeW := resolve.NewNodeW(stmt)
+	err = Preprocess(ctx, s.GetSCtx(), nodeW, WithPreprocessorReturn(&PreprocessorReturn{InfoSchema: s.GetIS()}))
+	require.NoError(t, err)
+	builder, _ := NewPlanBuilder().Init(s.GetCtx(), s.GetIS(), hint.NewQBHintHandler(nil))
+	p, err := builder.Build(ctx, nodeW)
+	require.NoError(t, err)
+	lp, ok := p.(base.LogicalPlan)
+	require.True(t, ok)
+	baseFlags := builder.GetOptFlag() &^ (rule.FlagCollectPredicateColumnsPoint | rule.FlagSyncWaitStatsLoadPoint)
+
+	sessVars := s.GetSCtx().GetSessionVars()
+	origRestricted := sessVars.InRestrictedSQL
+	origInternalScan := sessVars.InternalSQLScanUserTable
+	origMVMaintenance := sessVars.InMViewMaintenance
+	defer func() {
+		sessVars.InRestrictedSQL = origRestricted
+		sessVars.InternalSQLScanUserTable = origInternalScan
+		sessVars.InMViewMaintenance = origMVMaintenance
+	}()
+
+	sessVars.InRestrictedSQL = true
+	sessVars.InternalSQLScanUserTable = false
+	sessVars.InMViewMaintenance = false
+	flags := adjustOptimizationFlags(baseFlags, lp)
+	require.Zero(t, flags&rule.FlagCollectPredicateColumnsPoint)
+	require.Zero(t, flags&rule.FlagSyncWaitStatsLoadPoint)
+
+	sessVars.InMViewMaintenance = true
+	flags = adjustOptimizationFlags(baseFlags, lp)
+	require.Zero(t, flags&rule.FlagCollectPredicateColumnsPoint)
+	require.Zero(t, flags&rule.FlagSyncWaitStatsLoadPoint)
+
+	sessVars.InternalSQLScanUserTable = true
+	flags = adjustOptimizationFlags(baseFlags, lp)
+	require.NotZero(t, flags&rule.FlagCollectPredicateColumnsPoint)
+	require.NotZero(t, flags&rule.FlagSyncWaitStatsLoadPoint)
+	_, err = logicalOptimize(ctx, flags, lp)
+	require.NoError(t, err)
 }

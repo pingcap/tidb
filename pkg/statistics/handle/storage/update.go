@@ -61,6 +61,39 @@ func NewDeltaUpdate(tableID int64, delta variable.TableDelta, isLocked bool) *De
 	}
 }
 
+const (
+	// StatsMetaLockBucketWidth is the number of consecutive table IDs that share one bucket lock key.
+	// Wider buckets make dumps of unrelated tables wait for each other, and narrower ones make a dump
+	// lock more keys. 128 did well for both in a test with up to 300 TiDB nodes.
+	StatsMetaLockBucketWidth = 128
+	// statsMetaLockBucketBase puts the bucket keys below all real table IDs, which are positive,
+	// so that no bucket key is a real row and all bucket keys are next to each other in one region.
+	statsMetaLockBucketBase = -(int64(1) << 50)
+)
+
+// LockStatsMetaBuckets locks one key in mysql.stats_meta for each bucket of table IDs in tableIDs.
+// Stats delta dumps take these locks before row locks, so dumps of the same tables wait for each
+// other with no row locks held and cannot deadlock on rows in different regions.
+// Note: Make sure call this function in a pessimistic transaction.
+func LockStatsMetaBuckets(ctx context.Context, sctx sessionctx.Context, tableIDs ...int64) error {
+	if len(tableIDs) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(tableIDs))
+	keys := make([]string, 0, len(tableIDs))
+	for _, id := range tableIDs {
+		key := statsMetaLockBucketBase - id/StatsMetaLockBucketWidth
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, fmt.Sprintf("%d", key))
+	}
+	_, _, err := statsutil.ExecRowsWithCtx(ctx, sctx, fmt.Sprintf(
+		"select table_id from mysql.stats_meta where table_id in (%s) for update", strings.Join(keys, ",")))
+	return err
+}
+
 // UpdateStatsMeta updates the stats meta for multiple tables.
 // It uses the INSERT INTO ... ON DUPLICATE KEY UPDATE syntax to fill the missing records.
 // Note: Make sure call this function in a transaction.
@@ -107,14 +140,14 @@ func UpdateStatsMeta(
 	// of encountering lock conflicts during the update process.
 	lockedTableIDsStr := strings.Join(lockedTableIDs, ",")
 	if lockedTableIDsStr != "" {
-		if _, err = statsutil.ExecWithCtx(ctx, sctx, fmt.Sprintf("select * from mysql.stats_table_locked where table_id in (%s) for update", lockedTableIDsStr)); err != nil {
+		if err = execAndCloseRecordSet(ctx, sctx, fmt.Sprintf("select * from mysql.stats_table_locked where table_id in (%s) for update", lockedTableIDsStr)); err != nil {
 			return err
 		}
 	}
 
 	unlockedTableIDsStr := strings.Join(unlockedTableIDs, ",")
 	if unlockedTableIDsStr != "" {
-		if _, err = statsutil.ExecWithCtx(ctx, sctx, fmt.Sprintf("select * from mysql.stats_meta where table_id in (%s) for update", unlockedTableIDsStr)); err != nil {
+		if err = execAndCloseRecordSet(ctx, sctx, fmt.Sprintf("select * from mysql.stats_meta where table_id in (%s) for update", unlockedTableIDsStr)); err != nil {
 			return err
 		}
 	}
@@ -151,6 +184,19 @@ func UpdateStatsMeta(
 	return nil
 }
 
+// execAndCloseRecordSet executes a statement whose rows are not needed, such as a lock read.
+// The statement reaches the slow log and the execution duration metrics only when its RecordSet is closed.
+func execAndCloseRecordSet(ctx context.Context, sctx sessionctx.Context, sql string) error {
+	rs, err := statsutil.ExecWithCtx(ctx, sctx, sql)
+	if err != nil {
+		return err
+	}
+	if rs != nil {
+		return rs.Close()
+	}
+	return nil
+}
+
 var changeGlobalStatsTables = []string{
 	"stats_meta", "stats_top_n", "stats_fm_sketch", "stats_buckets",
 	"stats_histograms", "column_stats_usage",
@@ -181,16 +227,41 @@ func UpdateStatsMetaVerAndLastHistUpdateVer(
 	sctx sessionctx.Context,
 	physicalID int64,
 ) (uint64, error) {
+	return updateStatsMetaVersion(ctx, sctx, true, physicalID)
+}
+
+// UpdateStatsMetaVer updates the version to the newest TS for the tables.
+// It keeps last_stats_histograms_version, so the stats cache does not reload the column and index stats.
+func UpdateStatsMetaVer(
+	ctx context.Context,
+	sctx sessionctx.Context,
+	physicalIDs ...int64,
+) (uint64, error) {
+	return updateStatsMetaVersion(ctx, sctx, false, physicalIDs...)
+}
+
+func updateStatsMetaVersion(
+	ctx context.Context,
+	sctx sessionctx.Context,
+	updateHistVersion bool,
+	physicalIDs ...int64,
+) (uint64, error) {
 	startTS, err := statsutil.GetStartTS(sctx)
 	if err != nil {
 		return 0, errors.Trace(err)
 	}
-	if _, err = statsutil.ExecWithCtx(
-		ctx,
-		sctx,
-		"update mysql.stats_meta set version=%?, last_stats_histograms_version=%? where table_id =%?",
-		startTS, startTS, physicalID,
-	); err != nil {
+	ids := make([]string, 0, len(physicalIDs))
+	for _, id := range physicalIDs {
+		ids = append(ids, fmt.Sprintf("%d", id))
+	}
+	sql := "update mysql.stats_meta set version = %?"
+	args := []any{startTS}
+	if updateHistVersion {
+		sql += ", last_stats_histograms_version = %?"
+		args = append(args, startTS)
+	}
+	sql += fmt.Sprintf(" where table_id in (%s)", strings.Join(ids, ","))
+	if _, err = statsutil.ExecWithCtx(ctx, sctx, sql, args...); err != nil {
 		return 0, errors.Trace(err)
 	}
 	return startTS, nil
