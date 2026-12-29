@@ -232,6 +232,12 @@ go_test(
         "@com_github_stretchr_testify//require",
         "@com_github_tikv_client_go_v2//tikv",
         "@com_github_tikv_client_go_v2//tikvrpc",
+<<<<<<< HEAD
+=======
+        "@com_github_tikv_pd_client//:client",
+        "@com_github_tikv_pd_client//http",
+        "@com_github_tikv_pd_client//resource_group/controller",
+>>>>>>> c49fe0b7615 (executor, session: reuse RUv2 full reports and avoid unnecessary DistSQL setup (#75610))
         "@io_etcd_go_etcd_client_v3//:client",
         "@io_etcd_go_etcd_tests_v3//integration",
         "@org_golang_google_grpc//codes",

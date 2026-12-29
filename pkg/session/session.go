@@ -3425,20 +3425,46 @@ func (s *session) GetTableCtx() tblctx.MutateContext {
 	return s.tblctx
 }
 
+// GetRUV2ConsumptionReporter reuses the reporting destination captured by
+// DistSQL, even if the statement's resource group has since changed. Point
+// lookups and other statements without DistSQL only need these two fields.
+func (s *session) GetRUV2ConsumptionReporter() (resourcegroup.ConsumptionReporter, string) {
+	sc := s.GetSessionVars().StmtCtx
+	// DistSQL setup also validates replica read hints. It can be the only
+	// source of the ignored-hint warning in an active local transaction.
+	if sc.HasCachedDistSQLCtx() || sc.HasReplicaReadHint {
+		dctx := s.GetDistSQLCtx()
+		return dctx.RUConsumptionReporter, dctx.ResourceGroupName
+	}
+	return ruConsumptionReporter(s.GetDomain().(*domain.Domain)), sc.ResourceGroupName
+}
+
+func ruConsumptionReporter(dom *domain.Domain) resourcegroup.ConsumptionReporter {
+	// Cross-keyspace sessions have no domain. Avoid returning a typed nil.
+	if dom != nil {
+		if controller := dom.ResourceGroupsController(); controller != nil {
+			return controller
+		}
+	}
+	return nil
+}
+
 // GetDistSQLCtx returns the context used in DistSQL
 func (s *session) GetDistSQLCtx() *distsqlctx.DistSQLContext {
 	vars := s.GetSessionVars()
 	sc := vars.StmtCtx
 
 	dctx := sc.GetOrInitDistSQLFromCache(func() *distsqlctx.DistSQLContext {
+<<<<<<< HEAD
 		// cross ks session does not have domain.
-		dom := s.GetDomain().(*domain.Domain)
-		var ruConsumptionReporter resourcegroup.ConsumptionReporter
-		if dom != nil {
-			if rgCtl := dom.ResourceGroupsController(); rgCtl != nil {
-				ruConsumptionReporter = rgCtl
-			}
+=======
+		var queryCopStoreLimiter *kv.QueryCopStoreLimiter
+		if vars.QueryCopStoreLimit > 0 {
+			queryCopStoreLimiter = kv.NewQueryCopStoreLimiter(vars.QueryCopStoreLimit)
 		}
+>>>>>>> c49fe0b7615 (executor, session: reuse RUv2 full reports and avoid unnecessary DistSQL setup (#75610))
+		dom := s.GetDomain().(*domain.Domain)
+		reporter := ruConsumptionReporter(dom)
 		// Capture the latest global budget for this context; existing requests keep their budget.
 		pagingSizeBytes := int(vardef.PagingSizeBytes.Load())
 		if pagingSizeBytes > 0 && (!vardef.EnableResourceControl.Load() || !resourceGroupAllowsPagingSizeBytes(dom, sc.ResourceGroupName)) {
@@ -3489,7 +3515,7 @@ func (s *session) GetDistSQLCtx() *distsqlctx.DistSQLContext {
 			ResourceGroupName:             sc.ResourceGroupName,
 			LoadBasedReplicaReadThreshold: vars.LoadBasedReplicaReadThreshold,
 			RunawayChecker:                sc.RunawayChecker,
-			RUConsumptionReporter:         ruConsumptionReporter,
+			RUConsumptionReporter:         reporter,
 			TiKVClientReadTimeout:         vars.GetTiKVClientReadTimeout(),
 			MaxExecutionTime:              vars.GetMaxExecutionTime(),
 
