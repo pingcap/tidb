@@ -5809,6 +5809,8 @@ dependencies = [
  "tidb-copr",
  "tidb-dbterror",
  "tidb-ddl-bdr",
+ "tidb-ddl-logutil",
+ "tidb-ddl-util",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -5819,6 +5821,7 @@ dependencies = [
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
+ "tidb-log",
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",
@@ -6110,16 +6113,24 @@ dependencies = [
 name = "tidb-ddl-util"
 version = "0.0.0"
 dependencies = [
+ "tidb-cgroup",
  "tidb-config-kerneltype",
+ "tidb-dbterror",
  "tidb-ddl-logutil",
  "tidb-dev-unify",
+ "tidb-failpoint",
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
+ "tidb-memory",
+ "tidb-metadef",
  "tidb-metrics",
+ "tidb-model",
  "tidb-pd-client",
+ "tidb-sqlkiller",
+ "tidb-terror",
  "tidb-tracing",
 ]
 

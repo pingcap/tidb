@@ -331,8 +331,8 @@ pub use job_worker::{job_need_gc, transit_one_job_step};
 use schema_version::{set_schema_diff_for_multi_infos, update_schema_version};
 pub(crate) mod recover_table;
 pub use recover_table::{
-    get_drop_or_truncate_table_info_from_jobs_by_store, get_gc_safe_point, get_recover_snapshot_ts, DdlStepWorker,
-    SnapshotMetaAt,
+    get_drop_or_truncate_table_info_from_jobs_by_store, get_gc_safe_point, get_recover_snapshot_ts, snapshot_table,
+    DdlStepWorker,
 };
 
 /// Go `sysTblMgr.GetMDLVer` on the scheduler's session pool: the version a

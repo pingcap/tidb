@@ -22,6 +22,7 @@ use tidb_dbterror as dbterror;
 use crate::ddl_job_scheduler::{get_jobs_by_sql, update_ddl_job_2_table};
 use tidb_ddl_build::session_pool::session_error;
 use tidb_ddl_session::DdlSession;
+use tidb_ddl_util::pause_running_job;
 use tidb_model::{AdminCommandOperator, Job, JobState};
 use tidb_terror::{MysqlError, TerrorError};
 
@@ -69,29 +70,6 @@ pub fn cancel_running_job(job: &mut Job, by_who: AdminCommandOperator) -> Result
         );
     }
     job.state = JobState::CANCELLING;
-    job.admin_operator = by_who;
-    Ok(())
-}
-
-/// Go `util.PauseRunningJob`.
-///
-/// # Errors
-///
-/// `ErrPausedDDLJob` for a pausing or paused job, `ErrCannotPauseDDLJob`
-/// for one that cannot pause in its state.
-pub fn pause_running_job(job: &mut Job, by_who: AdminCommandOperator) -> Result<(), TerrorError> {
-    if job.is_pausing() || job.is_paused() {
-        return Err(dbterror::ERR_PAUSED_DDL_JOB.gen_with_stack_by_args(&[job.id.into()]));
-    }
-    if !job.is_pausable() {
-        let message = format!(
-            "state [{}] or schema state [{}]",
-            job.state, job.schema_state
-        );
-        return Err(dbterror::ERR_CANNOT_PAUSE_DDL_JOB
-            .gen_with_stack_by_args(&[job.id.into(), message.into()]));
-    }
-    job.state = JobState::PAUSING;
     job.admin_operator = by_who;
     Ok(())
 }
@@ -266,15 +244,6 @@ fn one_job(
         },
         Err(error) => Err(JobCommandError::Sql(error)),
     }
-}
-
-/// Go `util.HasSysDB`: whether the job involves a system-related database.
-#[must_use]
-pub fn has_sys_db(job: &Job) -> bool {
-    job.get_involving_schema_info()
-        .snapshot()
-        .iter()
-        .any(|info| tidb_metadef::db::is_system_related_db(&info.database.to_utf8_lossy_go()))
 }
 
 /// Go `resumePausedJobForUpgradeFinish`: a job the system paused for a full

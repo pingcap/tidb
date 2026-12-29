@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/ddl/util/util.go`'s constants: the etcd paths DDL and the
-//! domain share, and the session TTL. Go's functions in that package live
-//! with their callers' ports.
+//! Go `pkg/ddl/util/util.go`: the etcd paths DDL and the domain share, the
+//! session TTL, and what every submitter of a job does to it. Go's other
+//! functions in that package live with their callers' ports.
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+
+use tidb_model::{AdminCommandOperator, Job, JobState};
+use tidb_terror::TerrorError;
 
 pub mod watcher;
 
@@ -60,4 +63,36 @@ pub fn emulator_gc_disable() {
 #[must_use]
 pub fn is_emulator_gc_enable() -> bool {
     EMULATOR_GC_ENABLE.load(std::sync::atomic::Ordering::SeqCst) == 1
+}
+
+/// Go `HasSysDB`: whether the job involves a system-related database.
+#[must_use]
+pub fn has_sys_db(job: &Job) -> bool {
+    job.get_involving_schema_info()
+        .snapshot()
+        .iter()
+        .any(|info| tidb_metadef::is_system_related_db(&info.database.to_utf8_lossy_go()))
+}
+
+/// Go `PauseRunningJob`.
+///
+/// # Errors
+///
+/// `ErrPausedDDLJob` for a pausing or paused job, `ErrCannotPauseDDLJob`
+/// for one that cannot pause in its state.
+pub fn pause_running_job(job: &mut Job, by_who: AdminCommandOperator) -> Result<(), TerrorError> {
+    if job.is_pausing() || job.is_paused() {
+        return Err(tidb_dbterror::ERR_PAUSED_DDL_JOB.gen_with_stack_by_args(&[job.id.into()]));
+    }
+    if !job.is_pausable() {
+        let message = format!(
+            "state [{}] or schema state [{}]",
+            job.state, job.schema_state
+        );
+        return Err(tidb_dbterror::ERR_CANNOT_PAUSE_DDL_JOB
+            .gen_with_stack_by_args(&[job.id.into(), message.into()]));
+    }
+    job.state = JobState::PAUSING;
+    job.admin_operator = by_who;
+    Ok(())
 }

@@ -123,7 +123,7 @@ pub(crate) fn init_job_reorg_meta_from_variables(
         } else {
             vars.max_dist_task_nodes
         };
-        if crate::job_control::has_sys_db(job) {
+        if tidb_ddl_util::has_sys_db(job) {
             if meta.is_dist_reorg {
                 tidb_ddl_logutil::ddl_logger().info(
                     "cannot use distributed task execution on system DB",

@@ -957,7 +957,7 @@ fn run_delivered_job<S: StoreClient>(
         step_buffer: MutationBuffer::new(),
         step_start: Default::default(),
         step_sql: Default::default(),
-        store: Some(Arc::new(StoreSnapshotMeta { opener: Arc::clone(&opener) })),
+        store: Some(Arc::clone(&opener) as _),
         region_store: backfiller.region_store(),
         auto_ids: backfiller.auto_id_client(),
         start_mode: backfiller.start_mode(),
@@ -1462,11 +1462,75 @@ fn after_job_step_committed(
     Ok(())
 }
 
+/// Go `jobsubmit.SubmitOptions`: what submitting a job to the DDL job table
+/// needs, without a DDL that runs it.
+pub struct SubmitOptions<'a, S: StoreClient> {
+    /// Go `Store`.
+    pub store: &'a Arc<TikvStorage<S>>,
+    /// Go `SessPool`: the store's DDL session pool.
+    pub sess_pool: &'a dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    /// Go `MinJobIDRefresher`.
+    pub min_job_id_refresher: &'a tidb_ddl_systable::MinJobIdRefresher,
+    /// Go `ServerStateSyncer`.
+    pub server_state_syncer: &'a dyn tidb_ddl_serverstate::Syncer,
+}
+
+/// Go `jobsubmit.SubmitBatch`: admits the jobs of `specs`, assigns their IDs
+/// and inserts them into the DDL job table. `before_insert_with_assigned_ids`
+/// runs once they have IDs; the function it answers undoes it when the insert
+/// fails.
+pub fn submit_batch<S, F, Cleanup>(
+    ctx: &tidb_gocontext::Context,
+    opts: &SubmitOptions<'_, S>,
+    specs: &mut [tidb_ddl_jobsubmit::JobSpec],
+    before_insert_with_assigned_ids: F,
+) -> Result<(), ClusterDdlError>
+where
+    S: StoreClient,
+    F: FnMut(&[tidb_ddl_jobsubmit::JobSpec]) -> Option<Cleanup>,
+    Cleanup: FnOnce(),
+{
+    if specs.is_empty() {
+        return Ok(());
+    }
+    let ctx = tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_DDL);
+    let ended = || ctx.err().map_or(Ok(()), |error| Err(ClusterDdlError::from(error)));
+    ended()?;
+    let systable = |error: tidb_ddl_systable::SystemTableManagerError| {
+        ClusterDdlError::from(tidb_ddl_jobsubmit::JobSubmitError::Encode(error.to_string()))
+    };
+    let pool = opts.sess_pool.sess_pool().ok_or_else(|| {
+        systable(tidb_ddl_systable::SystemTableManagerError::Sql("the DDL session pool has no sessions".to_owned()))
+    })?;
+    let found = tidb_ddl_systable::Manager::has_flashback_cluster_job(
+        &tidb_ddl_systable::SystemTableManager::new(pool),
+        opts.min_job_id_refresher.get_curr_min_job_id(),
+    )
+    .map_err(systable)?;
+    if found {
+        return Err(tidb_ddl_jobsubmit::JobSubmitError::FlashbackClusterJob.into());
+    }
+
+    let mut start_ts = 0;
+    let mut bdr_role = Vec::new();
+    tidb_kv::run_in_new_txn(&ctx, opts.store.as_ref(), true, |_, txn| {
+        start_ts = txn.start_ts();
+        bdr_role = Mutator::new(KvTransaction::new(txn)).bdr_role()?;
+        Ok(())
+    })?;
+    let upgrading = opts.server_state_syncer.is_upgrading_state();
+    for spec in specs.iter_mut() {
+        tidb_ddl_jobsubmit::prepare_spec_for_submit(spec, start_ts, &bdr_role, upgrading)?;
+    }
+    ended()?;
+    gen_gid_and_insert_jobs_with_retry(opts.store, opts.sess_pool, specs, before_insert_with_assigned_ids)
+}
+
 /// Go `GenGIDAndInsertJobsWithRetry`: job ID allocation and job insertion are
 /// in the same transaction, so DDL jobs are inserted in ID order. It sets the
 /// table, database and job IDs of the jobs in `specs`.
 pub fn gen_gid_and_insert_jobs_with_retry<S, F, Cleanup>(
-    opener: Arc<TikvStorage<S>>,
+    opener: &Arc<TikvStorage<S>>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     specs: &mut [tidb_ddl_jobsubmit::JobSpec],
     mut before_insert_with_assigned_ids: F,
@@ -1479,7 +1543,7 @@ where
     let max_retry_cnt = tidb_kv::MAX_RETRY_CNT.load(std::sync::atomic::Ordering::Relaxed);
     let mut res = Ok(());
     for i in 0..max_retry_cnt {
-        res = gen_gid_and_insert_jobs(&opener, sess_pool, specs, &mut before_insert_with_assigned_ids);
+        res = gen_gid_and_insert_jobs(opener, sess_pool, specs, &mut before_insert_with_assigned_ids);
         match &res {
             Err(error) if error.is_txn_retryable() => {
                 tidb_ddl_logutil::ddl_logger().warn(
@@ -1647,127 +1711,6 @@ fn check_cache_table_size(store: &dyn Storage, table_id: i64) -> Result<bool, Cl
         it.close();
         Ok(total_size <= CACHE_TABLE_SIZE_LIMIT)
     })
-}
-
-/// Go `dom.GetSnapshotMeta(ts)`: a meta reader over the store's snapshot at
-/// `ts` (`store.GetSnapshot(kv.NewVersion(ts))`), outside any transaction.
-pub(crate) struct StoreSnapshotMeta<S: StoreClient> {
-    pub(crate) opener: Arc<TikvStorage<S>>,
-}
-
-impl<S: StoreClient> StoreSnapshotMeta<S> {
-    fn meta_at(&self, ts: u64) -> Result<SnapshotMetaSnapshot, DdlPlanError> {
-        let snapshot = tidb_store_driver_txn::cluster_table_storage::StatementSnapshot::open_at(
-            Arc::clone(&self.opener),
-            ts,
-        )
-            .map_err(|error| {
-                DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error.to_string()))
-            })?;
-        Ok(SnapshotMetaSnapshot::new(Box::new(snapshot)))
-    }
-}
-
-impl<S: StoreClient> crate::cluster_ddl::SnapshotMetaAt for StoreSnapshotMeta<S> {
-    fn table_at(
-        &self,
-        ts: u64,
-        schema_id: i64,
-        table_id: i64,
-    ) -> Result<Option<tidb_model::TableInfo>, DdlPlanError> {
-        let mut meta = self.meta_at(ts)?;
-        tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| {
-            match reader.table(schema_id, table_id) {
-                Err(tidb_meta::MetaError::DatabaseNotExists) => Ok(None),
-                other => other,
-            }
-        })
-        .map_err(DdlPlanError::Meta)
-    }
-
-    fn auto_ids_at(
-        &self,
-        ts: u64,
-        schema_id: i64,
-        table_id: i64,
-    ) -> Result<tidb_model::AutoIdGroup, DdlPlanError> {
-        let mut meta = self.meta_at(ts)?;
-        tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| {
-            reader.auto_ids(schema_id, table_id).get()
-        })
-        .map_err(DdlPlanError::Meta)
-    }
-
-    fn database_at(
-        &self,
-        ts: u64,
-        schema_id: i64,
-    ) -> Result<Option<tidb_model::db::DBInfo>, DdlPlanError> {
-        let mut meta = self.meta_at(ts)?;
-        tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| {
-            reader.database(schema_id)
-        })
-        .map_err(DdlPlanError::Meta)
-    }
-
-    fn tables_at(&self, ts: u64, schema_id: i64) -> Result<Vec<tidb_model::TableInfo>, DdlPlanError> {
-        let mut meta = self.meta_at(ts)?;
-        tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| {
-            reader.tables(schema_id)
-        })
-        .map_err(DdlPlanError::Meta)
-    }
-
-    fn schema_version_at(&self, ts: u64) -> Result<i64, DdlPlanError> {
-        let mut meta = self.meta_at(ts)?;
-        tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| reader.schema_version())
-            .map_err(DdlPlanError::Meta)
-    }
-
-    fn databases_at(&self, ts: u64) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
-        let mut meta = self.meta_at(ts)?;
-        tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| reader.databases())
-            .map_err(DdlPlanError::Meta)
-    }
-
-    fn affinity_table_groups_at(&self, ts: u64) -> Result<Vec<tidb_model::AffinityTableGroupInfo>, DdlPlanError> {
-        let mut meta = self.meta_at(ts)?;
-        tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| reader.affinity_table_groups())
-            .map_err(DdlPlanError::Meta)
-    }
-
-    fn schema_diff_commit_ts(&self, version: i64, start_ts: u64) -> Result<u64, DdlPlanError> {
-        tidb_meta::transaction::get_schema_diff_commit_ts(&self.opener, version, start_ts)
-            .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error.to_string())))
-    }
-}
-
-/// Go `JobSubmitter.SubmitBatch`'s admission:
-/// `sysTblMgr.HasFlashbackClusterJob(ctx, minJobIDRefresher.GetCurrMinJobID())`
-/// on a session of `ddl.sessPool`.
-pub fn check_flashback_cluster_job(
-    session_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
-    min_job_id: i64,
-) -> Result<(), ClusterDdlError> {
-    let encode = |error: tidb_ddl_systable::SystemTableManagerError| {
-        ClusterDdlError::from(tidb_ddl_jobsubmit::JobSubmitError::Encode(
-            error.to_string(),
-        ))
-    };
-    let pool = session_pool.sess_pool().ok_or_else(|| {
-        encode(tidb_ddl_systable::SystemTableManagerError::Sql(
-            "the DDL session pool has no sessions".to_owned(),
-        ))
-    })?;
-    let has_flashback_cluster_job = tidb_ddl_systable::Manager::has_flashback_cluster_job(
-        &tidb_ddl_systable::SystemTableManager::new(pool),
-        min_job_id,
-    )
-    .map_err(encode)?;
-    if has_flashback_cluster_job {
-        return Err(tidb_ddl_jobsubmit::JobSubmitError::FlashbackClusterJob.into());
-    }
-    Ok(())
 }
 
 /// Go `GetHistoryJobByID`: the finished DDL job `id` in meta's history.
@@ -2133,6 +2076,7 @@ pub fn cluster_ddl_error(error: ClusterDdlError) -> tidb_terror::MysqlError {
         ClusterDdlError::Undetermined(_) => tidb_terror::MysqlError::result_undetermined(),
         ClusterDdlError::Commit(error) => error,
         ClusterDdlError::IndexBackfill(error) => error,
+        ClusterDdlError::Transaction(error) => tidb_terror::MysqlError::of_cause(&*error),
         // The wire triple of the persisted job error, labelled with the Go
         // identity only when the refusal was a Go error (a plain one has none).
         ClusterDdlError::Plan(error) => tidb_terror::MysqlError::from_sql_error(error.to_sql_error())

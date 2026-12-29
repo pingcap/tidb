@@ -8,7 +8,7 @@ use crate::cluster_ddl::Executor;
 use super::*;
 use crate::cluster_ddl::split_name;
 use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs, MetaSnapshot};
-use crate::real_tikv_ddl::{check_flashback_cluster_job, ddl_transaction_options};
+use crate::real_tikv_ddl::ddl_transaction_options;
 use tidb_ddl_build::session_context::DdlSessionContext;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 use tidb_store_driver_txn::open_transaction::OpenClusterTransaction as _;
@@ -440,10 +440,6 @@ pub(crate) fn note_of_job_error(
 pub struct StatementMeta<Snapshot> {
     /// The metadata snapshot.
     pub snapshot: Snapshot,
-    /// The transaction's start timestamp.
-    pub start_ts: u64,
-    /// Whether the cluster is upgrading.
-    pub upgrading: bool,
     /// The transaction the snapshot reads through, dropped after it.
     pub transaction: Option<Box<dyn std::any::Any>>,
 }
@@ -598,8 +594,6 @@ impl<'a, S: MetaSnapshot> ExecutorStore for JobCapture<'a, S> {
     fn open_meta(&self) -> Result<StatementMeta<Self::Snapshot>, MysqlError> {
         Ok(StatementMeta {
             snapshot: CaptureSnapshot(std::rc::Rc::clone(&self.snapshot)),
-            start_ts: self.start_ts,
-            upgrading: false,
             transaction: None,
         })
     }
@@ -607,8 +601,10 @@ impl<'a, S: MetaSnapshot> ExecutorStore for JobCapture<'a, S> {
     fn submit_job(
         &self,
         _context: &dyn DdlSessionContext,
-        job: crate::JobWrapper,
+        mut job: crate::JobWrapper,
     ) -> Result<ClusterDdlReport, MysqlError> {
+        tidb_ddl_jobsubmit::prepare_spec_for_submit(&mut job, self.start_ts, b"", false)
+            .map_err(|error| self.refuse(error.into()))?;
         *self.job.borrow_mut() = Some(job);
         Ok(ClusterDdlReport::AlreadySatisfied {
             detail: "the job is kept for its caller".to_owned(),
@@ -665,8 +661,6 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
         .with_latest_info_schema(self.latest_schema());
         Ok(StatementMeta {
             snapshot,
-            start_ts: transaction.start_ts(),
-            upgrading: self.server_state.is_upgrading_state(),
             transaction: Some(Box::new(transaction)),
         })
     }
@@ -698,13 +692,6 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
             .with_region_store(self.scheduler.region_store.get().cloned())
             .with_start_mode(self.scheduler.start_mode()),
             &job,
-        )
-        .map_err(cluster_ddl_error)?;
-        // Go `SubmitBatch`: only a statement that submits a job is
-        // refused, after its own checks.
-        check_flashback_cluster_job(
-            self.scheduler.session_pool.as_ref(),
-            self.min_job_id_refresher.get_curr_min_job_id(),
         )
         .map_err(cluster_ddl_error)?;
         self.deliver_job_and_wait(context, job)
@@ -1066,7 +1053,7 @@ pub(super) fn recover_table<S: StoreClient>(
         let source = recover_table::RecoverSource {
             catalog: &catalog,
             gc_safe_point: &|| recover_table::get_gc_safe_point(session_pool),
-            at: &crate::real_tikv_ddl::StoreSnapshotMeta { opener },
+            store: &*opener,
         };
         let snapshot = executor.snapshot()?;
         let job = match &table {
@@ -1098,7 +1085,7 @@ pub(super) fn recover_schema<S: StoreClient>(
             &new_name.to_owned(),
             context,
             safe_point,
-            &crate::real_tikv_ddl::StoreSnapshotMeta { opener },
+            &*opener,
         )?;
         executor.do_ddl_job_wrapper(job)
     })
@@ -1304,8 +1291,6 @@ mod concurrent_if_not_exists_tests {
         fn open_meta(&self) -> Result<StatementMeta<Self::Snapshot>, MysqlError> {
             Ok(StatementMeta {
                 snapshot: SchemaSnapshot(self.latest_schema()),
-                start_ts: 1,
-                upgrading: false,
                 transaction: None,
             })
         }

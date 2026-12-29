@@ -159,13 +159,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
 
     /// Go `executor.DoDDLJobWrapper`: the job is submitted and waited for.
     pub(crate) fn do_ddl_job_wrapper(&mut self, job: JobSpec) -> ExecutorResult {
-        self.meta()?;
-        let (mut meta, _) = self.meta.take().expect("opened above");
-        let mut jobs = [job];
-        tidb_ddl_jobsubmit::prepare_submit_batch(&mut meta.snapshot, &mut jobs, meta.start_ts, meta.upgrading)
-            .map_err(DdlPlanError::from)?;
-        drop(meta);
-        let [job] = jobs;
+        self.meta = None;
         let mut report = self
             .store
             .submit_job(self.context, job)

@@ -3394,7 +3394,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
         let sess = crate::ddl_session_pool::ddl_session(session);
         let process: job_control::JobCommand = match kind {
             tidb_ast::AdminDdlJobControlKind::Cancel => job_control::cancel_running_job,
-            tidb_ast::AdminDdlJobControlKind::Pause => job_control::pause_running_job,
+            tidb_ast::AdminDdlJobControlKind::Pause => tidb_ddl_util::pause_running_job,
             tidb_ast::AdminDdlJobControlKind::Resume => job_control::resume_paused_job,
         };
         let errs = job_control::process_jobs(

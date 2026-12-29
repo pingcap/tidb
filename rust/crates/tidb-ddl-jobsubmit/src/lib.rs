@@ -625,12 +625,8 @@ pub fn build_alter_table_mode_job(
     Ok(Some((job, args)))
 }
 
-/// Go `SubmitBatch`'s action-independent mutation of one job envelope.
-///
-/// BDR admission, flashback exclusion, and ID assignment require the submit
-/// transaction's metadata snapshot and are performed by the transaction-level
-/// planner. This function is deliberately limited to the exact per-job common
-/// state Go applies before allocating IDs.
+/// The body of Go `SubmitBatch`'s loop over the specs: one job's admission
+/// and envelope, before it has an ID.
 pub fn prepare_spec_for_submit(
     spec: &mut JobSpec,
     start_ts: u64,
@@ -673,14 +669,14 @@ pub fn prepare_spec_for_submit(
     }
     set_job_state_to_queueing(job);
 
-    let has_system_database = job
-        .get_involving_schema_info()
-        .snapshot()
-        .iter()
-        .any(|info| tidb_metadef::is_system_related_db(&info.database.to_utf8_lossy_go()));
-    if upgrading && !has_system_database {
-        job.state = JobState::PAUSING;
-        job.admin_operator = AdminCommandOperator::BY_SYSTEM;
+    if upgrading && !tidb_ddl_util::has_sys_db(job) {
+        let logger = tidb_ddl_logutil::ddl_upgrading_logger();
+        let job_field = |job: &Job| tidb_log::Field::string("job", job.to_string());
+        if let Err(error) = tidb_ddl_util::pause_running_job(job, AdminCommandOperator::BY_SYSTEM) {
+            logger.warn("pause user DDL by system failed", &[job_field(job), tidb_logutil::zap_error(&error)]);
+            return Err(JobSubmitError::Sql(tidb_terror::MysqlError::from_terror(&error)));
+        }
+        logger.info("pause user DDL by system successful", &[job_field(job)]);
     }
     Ok(())
 }
@@ -779,24 +775,6 @@ pub fn job_2_table_ids(spec: &JobSpec) -> String {
         }
         _ => spec.job.table_id.to_string(),
     }
-}
-
-/// Applies pinned Go `SubmitBatch`'s one-time admission and envelope mutation.
-/// This phase is deliberately outside the ID-allocation retry loop.
-pub fn prepare_submit_batch<S: MetaSnapshot>(
-    snapshot: &mut S,
-    specs: &mut [JobSpec],
-    start_ts: u64,
-    upgrading: bool,
-) -> Result<(), JobSubmitError> {
-    if specs.is_empty() {
-        return Ok(());
-    }
-    let bdr_role = snapshot.get(&key::bdr_role_kv_key())?.unwrap_or_default();
-    for spec in specs.iter_mut() {
-        prepare_spec_for_submit(spec, start_ts, &bdr_role, upgrading)?;
-    }
-    Ok(())
 }
 
 /// Plans pinned Go's locked `GenGlobalIDs` and `assignGIDsForJobs` portion of

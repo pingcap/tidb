@@ -65,7 +65,7 @@ fn test_create_tables() {
     let pool = crate::ddl_session_pool::NodeDdlSessionPool::default();
     pool.bind(&stack.factory);
     tidb_ddl::real_tikv_ddl::gen_gid_and_insert_jobs_with_retry(
-        Arc::new(stack.opener.clone()),
+        &Arc::new(stack.opener.clone()),
         &pool,
         std::slice::from_mut(&mut spec),
         |_| Option::<fn()>::None,
@@ -347,7 +347,7 @@ fn test_gen_gid_and_insert_jobs_with_retry_on_err() {
     let mut registered = Vec::new();
     let cleaned = std::cell::RefCell::new(Vec::new());
     tidb_ddl::real_tikv_ddl::gen_gid_and_insert_jobs_with_retry(
-        Arc::new(stack.opener.clone()),
+        &Arc::new(stack.opener.clone()),
         &pool,
         std::slice::from_mut(&mut spec),
         |specs| {
@@ -405,7 +405,7 @@ fn a_conflict_on_the_global_id_key_is_not_an_attempt() {
     let pool = crate::ddl_session_pool::NodeDdlSessionPool::default();
     pool.bind(&stack.factory);
     let submitted = tidb_ddl::real_tikv_ddl::gen_gid_and_insert_jobs_with_retry(
-        Arc::new(stack.opener.clone()),
+        &Arc::new(stack.opener.clone()),
         &pool,
         std::slice::from_mut(&mut spec),
         |_| Option::<fn()>::None,

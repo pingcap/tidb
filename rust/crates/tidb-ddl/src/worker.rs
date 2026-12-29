@@ -1048,7 +1048,7 @@ fn process_job_during_upgrade(
     job: &tidb_model::Job,
 ) -> Result<bool, String> {
     use crate::job_control::{
-        has_sys_db, pause_job_by_system, resume_job_by_system, JobCommandError,
+        pause_job_by_system, resume_job_by_system, JobCommandError,
     };
     let job_field = || tidb_log::Field::new("job", tidb_log::Value::Str(job.to_string()));
     if server_state.is_upgrading_state() {
@@ -1057,7 +1057,7 @@ fn process_job_during_upgrade(
         }
         // The 'pausing' job turns 'paused' in the worker, which also stops
         // its reorganization.
-        if job.is_pausing() || has_sys_db(job) {
+        if job.is_pausing() || tidb_ddl_util::has_sys_db(job) {
             return Ok(true);
         }
         // During binary upgrade, pause all running DDL jobs.
@@ -1934,9 +1934,9 @@ where
         let submitter = crate::job_submitter::JobSubmitter::start(
             Arc::clone(&scheduler.opener),
             Arc::clone(&scheduler.session_pool),
-            timeout,
-            Arc::clone(&scheduler.ddl_job_done_ch_map),
+            Arc::clone(&scheduler.min_job_id_refresher),
             Arc::clone(&scheduler.server_state),
+            Arc::clone(&scheduler.ddl_job_done_ch_map),
         );
         let _ = scheduler.submitter.set(submitter.clone());
         let owner: Arc<dyn tidb_owner::Manager> = match (global_owner.as_ref(), notifier.as_ref()) {

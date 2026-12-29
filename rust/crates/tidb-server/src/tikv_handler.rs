@@ -21,7 +21,6 @@ use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use serde::{Deserialize, Serialize};
-use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_domain_core::domain::Domain;
 use tidb_model::table_info::TableInfo;
 use tidb_model::serde_helpers::GoValueSlice;
@@ -143,18 +142,10 @@ impl FlashReplicaDeprecated {
             append_tiflash_replica_info(&mut replica_infos, &tbl_info);
             Ok(false)
         };
+        let store = domain.store.get().ok_or_else(|| "the domain has no store".to_owned())?;
         // Go `executor.GetDropOrTruncateTableInfoFromJobs`' `getTable`.
         let get_table = |start_ts: u64, schema_id: i64, table_id: i64| {
-            let mut snap_meta = domain
-                .get_snapshot_meta(start_ts)
-                .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)))?;
-            tidb_infoschema::cluster_catalog::with_meta_reader(&mut snap_meta, |reader| {
-                match reader.table(schema_id, table_id) {
-                    Err(tidb_meta::MetaError::DatabaseNotExists) => Ok(None),
-                    other => other,
-                }
-            })
-            .map_err(DdlPlanError::Meta)
+            tidb_ddl::cluster_ddl::snapshot_table(&**store, start_ts, schema_id, table_id)
         };
         let history = domain
             .ddl_job_history_store
