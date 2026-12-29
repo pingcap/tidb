@@ -443,6 +443,18 @@ pub fn check_table_info_valid_extra(
     checked
 }
 
+/// The SRID option of a column of type `code`; the last one wins, as in MySQL.
+fn set_column_srid(info: &mut ColumnInfo, code: FieldTypeCode, srid: u32) -> Refusal<()> {
+    if code != FieldTypeCode::Geometry {
+        return Err(DdlAdmissionError::from_terror(
+            &tidb_dbterror::ERR_WRONG_USAGE.gen_with_stack_by_args(&["SRID".into(), "non-geometry column".into()]),
+        ));
+    }
+    info.has_srid = true;
+    info.srid = srid;
+    Ok(())
+}
+
 /// Go `checkGeometryColumn`: the SRID attribute of a geometry column is one of
 /// the spatial reference systems TiDB supports. Generated geometry columns are
 /// not supported yet.
@@ -1554,19 +1566,7 @@ pub fn process_modify_column_options(
             ColumnOption::Collate(collate) => field_type.set_collation_name(collate.clone()),
             ColumnOption::Reference(_) => return Err(unsupported("can't modify with references")),
             ColumnOption::Check(_) => return Err(unsupported("can't modify with check")),
-            ColumnOption::Srid(srid) => {
-                if field_type.code() != FieldTypeCode::Geometry {
-                    return Err(DdlAdmissionError::from_terror(
-                        &tidb_dbterror::ERR_WRONG_USAGE.gen_with_stack_by_args(&[
-                            "SRID".into(),
-                            "non-geometry column".into(),
-                        ]),
-                    ));
-                }
-                // The last SRID wins, as in MySQL.
-                info.has_srid = true;
-                info.srid = *srid;
-            }
+            ColumnOption::Srid(srid) => set_column_srid(info, field_type.code(), *srid)?,
             // Handled by `checkAutoRandom` later.
             ColumnOption::AutoRandom(_) => {}
             // Go's default arm names the `ast.ColumnOptionType` number.
@@ -2152,19 +2152,7 @@ fn column_def_to_col<'a>(
                 }
                 field_type.add_flags(FieldTypeFlags::AUTO_INCREMENT | FieldTypeFlags::NOT_NULL);
             }
-            ColumnOption::Srid(srid) => {
-                if field_type.code() != FieldTypeCode::Geometry {
-                    return Err(DdlAdmissionError::from_terror(
-                        &tidb_dbterror::ERR_WRONG_USAGE.gen_with_stack_by_args(&[
-                            "SRID".into(),
-                            "non-geometry column".into(),
-                        ]),
-                    ));
-                }
-                // The last SRID wins, as in MySQL.
-                info.has_srid = true;
-                info.srid = *srid;
-            }
+            ColumnOption::Srid(srid) => set_column_srid(&mut info, field_type.code(), *srid)?,
             // The persisted bit layout is validated and installed after the
             // clustered handle has been selected, because that decision is
             // part of the AUTO_RANDOM contract.

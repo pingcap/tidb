@@ -5,7 +5,6 @@ code	tidb-autoid-service::alloc_auto_id tidb-autoid::alloc	44
 code	tidb-copr::build_exceeds_bound_diag_fields tidb-copr::handle_cop_other_error	125
 code	tidb-ddl-build::add_index_column_flag tidb-ddl::drop_index_column_flag	41
 code	tidb-ddl-build::build_table_info_with_like tidb-ddl::on_refresh_materialized_view_complete_out_of_place_cutover	46
-code	tidb-ddl-build::column_def_to_col tidb-ddl-build::process_modify_column_options	102	Go writes columnDefToCol and processModifyColumnOptions apart: the options they refuse and the flags they keep differ
 code	tidb-ddl-build::convert tidb-table::convert_column_value	42
 code	tidb-ddl-build::from_kv tidb-executor::new	44
 code	tidb-ddl::alter_materialized_view_steps tidb-ddl::drop_materialized_view_target	101
@@ -48,7 +47,6 @@ code	tidb-planner-core-operator-physicalop::partition_table_scan_to_pb_for_flash
 code	tidb-planner::build_compare_materialized_view tidb-planner::build_ddl	123
 code	tidb-planner::build_complete_diff_handle_cols tidb-planner::build_mv_table_pk_handle_cols	103
 code	tidb-planner::get_full_analyze_columns_info tidb-stats-handle-autoanalyze-priorityqueue::current_index_names	50
-code	tidb-planner::map_min_max_to_count_expr_dependencies tidb-planner::map_sum_to_count_expr_dependencies	101
 code	tidb-planner::rebuild_index_scan tidb-planner::rebuild_table_scan	101
 code	tidb-ranger::build_column_ranges_for tidb-ranger::build_index_ranges_for	144
 code	tidb-ranger::build_column_ranges_for tidb-ranger::build_ranges_for	158
@@ -441,6 +439,7 @@ name	histogram_definitions	2
 name	histogram_opts	2
 name	indent_4_child	2
 name	index_ranges_to_kv_ranges	2
+name	infer_materialized_view_schema	2	the executor half adds the planning hooks and the client's error
 name	ingest_error	2
 name	init_connect	2	the variable's validator in tidb-variable, and Go clientConn.initConnect in tidb-server
 name	init_dashboard_series	3
@@ -721,7 +720,7 @@ near	tidb-server::read_nonblocking tidb-server::write_vectored	43
 near	tidb-server::set_read_timeout tidb-server::socket_handle	53
 near	tidb-server::write tidb-server::write_vectored	91
 near	tidb-session::alter_ddl_job tidb-session::command_ddl_jobs	63
-near	tidb-session::call_with_sctx tidb-session::execute	71
+near	tidb-session::call_with_sctx tidb-session::execute	68
 near	tidb-session::close tidb-session::drop	101
 near	tidb-session::get tidb-session::open_sql_session	48
 near	tidb-session::get_store tidb-session::store_keyspace	45
@@ -916,6 +915,7 @@ text	LockOnlyIfExists is set for LockKeys but ReturnValues is not set	2
 text	Optimizer hint syntax error at line	2
 text	PURGE MATERIALIZED VIEW LOG	2
 text	SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME=%?	2
+text	SPATIAL index is not supported	3	Go refuses it at the same three places: the preprocessor, createIndex and checkIndexColumn
 text	TLS reload requires a running server	2
 text	TiFlash compute topology fetcher is not initialized	2
 text	Truncated incorrect DECIMAL value	3
@@ -1280,7 +1280,6 @@ words	tidb-ddl-ingest::create_dir tidb-disk::create_dir_all_0750	6
 words	tidb-ddl-ingest::create_dir tidb-extsort::create_sort_directory	6
 words	tidb-ddl::check_request@foreign_key.rs tidb-ddl::check_request@modify_column.rs	15
 words	tidb-ddl::drop_table_meta tidb-ddl::rollback_create_materialized_view	30	Go writes the two sequences apart: onDropTableOrView's last step and rollbackCreateMaterializedView, with their own log lines
-words	tidb-ddl::expr_contains_column_ref tidb-session::has_stale_read	9
 words	tidb-ddl::internal_ddl_context tidb-ddl::split_context	2
 words	tidb-ddl::masking_policy_type_from_expr tidb-model::new	9
 words	tidb-ddl::on_drop_index tidb-ddl::plan_rollback_add_index	46

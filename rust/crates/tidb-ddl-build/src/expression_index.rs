@@ -688,7 +688,7 @@ fn hidden_column_name(index_name: &CiString, position: usize) -> String {
 
 /// The columns an expression on the table may name. One never names the
 /// hidden column of another index.
-fn expression_columns(tbl_info: &TableInfo) -> (Vec<String>, Vec<FieldType>) {
+pub(crate) fn expression_columns(tbl_info: &TableInfo) -> (Vec<String>, Vec<FieldType>) {
     tbl_info
         .columns
         .iter_deref()
@@ -701,7 +701,7 @@ fn expression_columns(tbl_info: &TableInfo) -> (Vec<String>, Vec<FieldType>) {
 
 /// Go `expression.WithTableInfo(CurrentDB, tblInfo)`, over
 /// [`expression_columns`].
-fn expression_resolver<'a>(
+pub(crate) fn expression_resolver<'a>(
     ctx: &tidb_metabuild::Context,
     tbl_info: &TableInfo,
     names: &'a [String],
