@@ -1396,20 +1396,16 @@ impl CachedPlanBindFailure {
         }
     }
 
-    /// Go `RebuildPlan4CachedPlan` warns and `generateNewPlan` replans. The
-    /// entry stays: a cacheable new plan replaces it under the same key, an
-    /// uncacheable one leaves it for the next execute. A context-free probe
-    /// answers `false`, so the bind that carries the statement replans.
-    pub fn replan(&self, ctx: Option<&StmtContext>) -> bool {
-        let (
-            Self::Rejected {
-                rebuild_error,
-                skip_plan_cache,
-            },
-            Some(ctx),
-        ) = (self, ctx)
+    /// What Go `RebuildPlan4CachedPlan` warns before `generateNewPlan`
+    /// replans. The entry stays: a cacheable new plan replaces it under the
+    /// same key, an uncacheable one leaves it for the next execute.
+    pub fn warn(&self, ctx: &StmtContext) {
+        let Self::Rejected {
+            rebuild_error,
+            skip_plan_cache,
+        } = self
         else {
-            return false;
+            return;
         };
         if let Some(reason) = skip_plan_cache {
             ctx.start_prepared_range_tracking();
@@ -1421,7 +1417,6 @@ impl CachedPlanBindFailure {
                 &format!("skip plan-cache: plan rebuild failed, {error}"),
             );
         }
-        true
     }
 }
 

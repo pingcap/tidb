@@ -1670,42 +1670,7 @@ impl PlanCacheStmt {
         }
         let parameters: Arc<[Datum]> = Arc::from(values);
         let rebound = match cached {
-            Some(plan) => {
-                let Ok(mut guard) = plan.lock() else {
-                    return Ok(None);
-                };
-                // Go `adjustCachedPlan`: `checkCachedMaskingPolicyAccess`,
-                // read under the entry's lock (the entry is shared by every
-                // session: no count is taken on its checks).
-                if !guard.masking_policy_checks.is_empty() {
-                    let Some(ctx) = ctx else {
-                        return Ok(None);
-                    };
-                    crate::masking_policy_restrict::check_cached_masking_policy_access(
-                        catalog,
-                        ctx,
-                        &guard.masking_policy_checks,
-                    )
-                    .map_err(crate::optimize::planner_error_to_driver)?;
-                }
-                let generation = guard.bind(values, ctx);
-                drop(guard);
-                match generation {
-                    Ok(generation) => Some((plan, generation)),
-                    // Every hit rebuilds each range from its access
-                    // conditions, so a partially rebuilt entry is safe to
-                    // keep, as Go keeps it.
-                    Err(failure) if failure.replan(ctx) => None,
-                    // A context-free lookup leaves the entry for the bind
-                    // that carries the statement.
-                    Err(failure) => {
-                        if failure == crate::plan_cache_rebuild::CachedPlanBindFailure::NeedsStatement {
-                            self.rebuild_needs_statement.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        return Ok(None);
-                    }
-                }
-            }
+            Some(plan) => self.adjust_cached_plan(plan, values, catalog, ctx)?,
             None => None,
         };
         if let Some((cached_plan, generation)) = rebound {
@@ -1749,6 +1714,56 @@ impl PlanCacheStmt {
             },
             reads_masked_column: ctx.reads_masked_column(),
         }))
+    }
+
+    /// Go `adjustCachedPlan`: `checkCachedMaskingPolicyAccess`, then
+    /// `RebuildPlan4CachedPlan` in place. The entry and its generation, or
+    /// `None` when a new plan replaces it; a lookup without a statement
+    /// context also answers `None` for an entry that needs one, and leaves it
+    /// for the bind that carries the statement.
+    ///
+    /// # Errors
+    ///
+    /// The masking policy's refusal.
+    fn adjust_cached_plan(
+        &self,
+        plan: Arc<Mutex<CachedPlan>>,
+        values: &[Datum],
+        catalog: &SessionExtendedInfoSchema,
+        ctx: Option<&StmtContext>,
+    ) -> Result<Option<(Arc<Mutex<CachedPlan>>, u64)>, DriverError> {
+        let Ok(mut guard) = plan.lock() else {
+            return Ok(None);
+        };
+        // Read under the entry's lock (the entry is shared by every session:
+        // no count is taken on its checks).
+        if !guard.masking_policy_checks.is_empty() {
+            let Some(ctx) = ctx else {
+                return Ok(None);
+            };
+            crate::masking_policy_restrict::check_cached_masking_policy_access(
+                catalog,
+                ctx,
+                &guard.masking_policy_checks,
+            )
+            .map_err(crate::optimize::planner_error_to_driver)?;
+        }
+        let bound = guard.bind(values, ctx);
+        drop(guard);
+        match bound {
+            Ok(generation) => Ok(Some((plan, generation))),
+            // Every hit rebuilds each range from its access conditions, so a
+            // partially rebuilt entry is safe to keep, as Go keeps it.
+            Err(failure) => {
+                if failure == crate::plan_cache_rebuild::CachedPlanBindFailure::NeedsStatement {
+                    self.rebuild_needs_statement.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(ctx) = ctx {
+                    failure.warn(ctx);
+                }
+                Ok(None)
+            }
+        }
     }
 }
 
