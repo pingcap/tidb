@@ -1449,7 +1449,12 @@ func (e *InsertValues) handleDuplicateKey(ctx context.Context, txn kv.Transactio
 			return false, nil
 		}
 		if replace {
-			return e.removeRow(ctx, txn, handle, r, true)
+			unchanged, err := e.removeRow(ctx, txn, handle, r, true)
+			if err == nil && !unchanged {
+				// Only LOAD DATA ... REPLACE reaches here, and its result message reports the deleted rows.
+				e.Ctx().GetSessionVars().StmtCtx.AddDeletedRows(1)
+			}
+			return unchanged, err
 		}
 	}
 	e.Ctx().GetSessionVars().StmtCtx.AppendWarning(uk.dupErr)
