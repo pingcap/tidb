@@ -422,8 +422,8 @@ pub fn key_range_slice_mem_usage(ranges: &[KeyRange], capacity: usize) -> i64 {
     let allocation = GO_KEY_RANGE_SIZE.saturating_mul(capacity);
     let key_bytes = ranges.iter().fold(0_usize, |total, range| {
         total
-            .saturating_add(range.start_key.capacity())
-            .saturating_add(range.end_key.capacity())
+            .saturating_add(range.start_key.len())
+            .saturating_add(range.end_key.len())
     });
     i64::try_from(allocation.saturating_add(key_bytes)).unwrap_or(i64::MAX)
 }

@@ -221,7 +221,7 @@ pub fn get_skip_scan_agg_requirement(
         if col.virtual_expr.is_some() {
             return (None, false, false);
         }
-        if group_by.iter().any(|group| group.unique_id == col.unique_id) {
+        if col.in_column_array(&group_by) {
             // Aggregates on grouping keys can use any representative row.
             continue;
         }

@@ -131,9 +131,7 @@ impl Schema {
         keys.iter().any(|key| {
             key.len() <= columns.len()
                 && key.iter().all(|key_column| {
-                    columns
-                        .iter()
-                        .any(|column| column.unique_id == key_column.unique_id)
+                    key_column.in_column_array(&columns)
                 })
         })
     }

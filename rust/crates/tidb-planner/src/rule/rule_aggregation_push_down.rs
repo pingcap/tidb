@@ -170,7 +170,7 @@ fn collect_agg_funcs(
 /// Go `addGbyCol` (`rule_aggregation_push_down.go:198`): dedup by column
 /// identity. Go's `Column.Equal` is `UniqueID` equality.
 fn add_gby_col(gby_cols: &mut Vec<Column>, col: Column) {
-    if !gby_cols.iter().any(|gby| gby.unique_id == col.unique_id) {
+    if !col.in_column_array(&gby_cols) {
         gby_cols.push(col);
     }
 }

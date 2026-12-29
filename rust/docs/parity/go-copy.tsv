@@ -95,11 +95,9 @@ idle	tidb-config::initialize_config	18
 idle	tidb-config::merge_config_items	87
 idle	tidb-config::to_tracing_config	8
 idle	tidb-context::warn_skip_plan_cache	7
-idle	tidb-copr::small_task_concurrency	4
 idle	tidb-datatype::align_frac	13
 idle	tidb-datatype::get_collator_by_id	7
 idle	tidb-datatype::hash_key_size	4
-idle	tidb-datatype::is_default_collation_for_utf8mb4	6
 idle	tidb-datatype::parse_date_format	9
 idle	tidb-datatype::to_bin	9
 idle	tidb-datatype::vec_compare_ii	6
@@ -147,7 +145,6 @@ idle	tidb-expr::filter_out_in_place	15
 idle	tidb-expr::find_field_name_idx_by_col_name	5
 idle	tidb-expr::get_extra_handle_column	10
 idle	tidb-expr::get_time_value	78
-idle	tidb-expr::in_column_array	5
 idle	tidb-expr::maketime_row	21
 idle	tidb-expr::pos_from_position_expr	14
 idle	tidb-expr::sec_to_time_row	12
@@ -175,7 +172,6 @@ idle	tidb-keyspace::get_original_username	10
 idle	tidb-keyspace::make_keyspace_etcd_namespace_slash	6
 idle	tidb-kv::for_each_partition	5
 idle	tidb-kv::inc_int64	14
-idle	tidb-kv::key_range_slice_mem_usage	10
 idle	tidb-kv::next_until	10
 idle	tidb-kv::set_to_non_partitioned	7
 idle	tidb-lightning-backend::unsafe_close_engine	4
@@ -1388,7 +1384,6 @@ words	tidb-planner::is_semi_join@plan_hint.rs tidb-planner::is_semi_join@rule_co
 words	tidb-planner::point_get_value tidb-planner::point_get_value_overflowed	8
 words	tidb-planner::resolve_from_plan_name tidb-planner::source_name	20
 words	tidb-planner::rewrite_gby_exprs_with_plan tidb-planner::rewrite_on_condition	8
-words	tidb-planner::row_number_partition_is_unique tidb-planner::window_is_topn	22
 words	tidb-planner::view_invalid tidb-session::view_invalid	4
 words	tidb-privilege::export_attributes tidb-privilege::patch	14
 words	tidb-server::poll_readable tidb-server::thread_io	17

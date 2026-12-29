@@ -744,7 +744,7 @@ impl LogicalAggregation {
         }
         schema.pk_or_uk.iter().any(|key| {
             key.len() >= 2
-                && key.iter().any(|col| col.unique_id == group.unique_id)
+                && group.in_column_array(&key)
                 && key.iter().all(|col| col.unique_id == group.unique_id || fixed.contains(&col.unique_id))
         })
     }

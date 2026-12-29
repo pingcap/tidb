@@ -1102,8 +1102,8 @@ impl DataSource {
         let column = not_null_index_column(predicate)?;
         let schema = self.base.base.schema()?;
         let position = schema.columns.iter().position(|output| output.unique_id == column.unique_id)?;
-        if parent.columns.iter().any(|output| output.unique_id == column.unique_id)
-            || requiring_full_len.iter().any(|output| output.unique_id == column.unique_id)
+        if column.in_column_array(&parent.columns)
+            || column.in_column_array(&requiring_full_len)
         {
             return None;
         }
@@ -1306,7 +1306,7 @@ impl DataSource {
                 schema.columns.push(col.clone());
             }
             if let Some(required) = &mut self.cols_requiring_full_len {
-                if !required.iter().any(|kept| kept.unique_id == col.unique_id) {
+                if !col.in_column_array(&required) {
                     required.push(col.clone());
                 }
             }

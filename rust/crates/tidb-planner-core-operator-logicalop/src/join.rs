@@ -1642,8 +1642,7 @@ fn covers_a_key(cols: &[Column], keys: &[Vec<Column>]) -> bool {
     }
     keys.iter().any(|key| {
         key.iter().all(|key_column| {
-            cols.iter()
-                .any(|column| column.unique_id == key_column.unique_id)
+            key_column.in_column_array(&cols)
         })
     })
 }

@@ -586,9 +586,7 @@ fn admit_index_join_inner_child_pattern(
                 .iter()
                 .filter(|key| schema.contains(key))
                 .all(|key| {
-                    groups
-                        .iter()
-                        .any(|column| column.unique_id == key.unique_id)
+                    key.in_column_array(&groups)
                 })
         }
         LogicalPlan::UnionScan(_) => true,

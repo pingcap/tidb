@@ -433,7 +433,6 @@ impl TableReaderExecutor {
         let ranges = self.ranges.len() * SIZEOF_POINTER
             + self.ranges.iter().map(|range| range.mem_usage() as usize).sum::<usize>();
         let kv_ranges = self.kv_ranges();
-        let key_bytes: usize = kv_ranges.iter().map(|range| range.start_key.len() + range.end_key.len()).sum();
         let kv_ranges_cap = if kv_ranges.is_empty() {
             0
         } else {
@@ -444,7 +443,8 @@ impl TableReaderExecutor {
                 tidb_goruntime::go_runtime::GoSliceElementLayout::PointerBearing,
             )
         };
-        (SIZEOF_TABLE_READER_EXECUTOR + ranges + kv_ranges_cap * SIZEOF_KEY_RANGE + key_bytes + self.dag_size) as i64
+        (SIZEOF_TABLE_READER_EXECUTOR + ranges + self.dag_size) as i64
+            + tidb_kv::key_range_slice_mem_usage(&kv_ranges, kv_ranges_cap)
     }
 
     /// Go `buildTableReader`'s partitions: a dynamically pruned partitioned

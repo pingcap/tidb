@@ -401,9 +401,7 @@ impl LogicalWindow {
         let mut used: Vec<Column> = parent_used_cols
             .iter()
             .filter(|col| {
-                !window_columns
-                    .iter()
-                    .any(|window_col| window_col.unique_id == col.unique_id)
+                !col.in_column_array(&window_columns)
             })
             .cloned()
             .collect();

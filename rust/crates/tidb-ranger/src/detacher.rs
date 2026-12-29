@@ -2829,9 +2829,7 @@ pub fn extract_columns_from_expr(
             match arg {
                 Expression::ScalarFunction(inner) => walk(inner, fields),
                 Expression::Column(column) => {
-                    if !fields
-                        .iter()
-                        .any(|field| field.unique_id == column.unique_id)
+                    if !column.in_column_array(&fields)
                     {
                         fields.push(column.clone());
                     }

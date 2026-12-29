@@ -4563,9 +4563,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 let Ok(child_index) = usize::try_from(child_schema.column_index(&column)) else {
                     continue;
                 };
-                if projection_columns
-                    .iter()
-                    .any(|projected| projected.unique_id == column.unique_id)
+                if column.in_column_array(&projection_columns)
                 {
                     continue;
                 }

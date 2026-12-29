@@ -539,10 +539,7 @@ fn default_collation_for_utf8mb4_closure(
     let collation =
         tidb_datatype::get_collation_by_name(&validated)
             .map_err(|error| ValidationError::SqlError(error.to_sql_error()))?;
-    if !matches!(
-        collation.name.as_str(),
-        "utf8mb4_bin" | "utf8mb4_general_ci" | "utf8mb4_0900_ai_ci"
-    ) {
+    if !tidb_datatype::is_default_collation_for_utf8mb4(&collation.name) {
         return Err(ValidationError::SqlError(SqlError::new_f(
             tidb_errno::errcode::ErrInvalidDefaultUTF8MB4Collation,
             tidb_errno::errname::ErrInvalidDefaultUTF8MB4Collation.raw,

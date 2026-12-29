@@ -195,7 +195,7 @@ pub(super) fn match_property(ds: &DataSource, path: &AccessPath, prop: &Physical
         let cond_cols = tidb_expr::simple_expr::extract_columns(cond);
         let widened = nulls_high_col_idxs.iter().flat_map(|&idx| &idx_cols[..idx]).any(|(column, _)| {
             column.ret_type.as_deref().is_some_and(|ft| ft.code() == FieldTypeCode::Timestamp)
-                && cond_cols.iter().any(|cond_col| cond_col.unique_id == column.unique_id)
+                && column.in_column_array(&cond_cols)
         });
         if widened {
             return OrderMatch::NOT_MATCHED;
