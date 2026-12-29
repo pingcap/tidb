@@ -849,30 +849,6 @@ impl Session {
                 assert_eq!((ts >> 18) / 1000, value.int() as u64, "different tso");
             }
         }
-        // Go `executor.newLockCtx`: process start time plus the statement's
-        // timeout (`getMaxExecutionDeadline`, Go `ExecStmt.getMaxExecutionTime`).
-        let dml_ms = self.vars.dml_max_execution_time();
-        let max_ms = match stmt {
-            Stmt::Query(_) => {
-                if self.stmt_hints.has_max_execution_time { self.stmt_hints.max_execution_time }
-                else { self.vars.max_execution_time() }
-            }
-            Stmt::Dml(dml) if dml_ms > 0 => {
-                let exempt = tidb_executor::stmt_ctx_build::ResetContextOfStmt::dml_timeout_exempt(self);
-                let batch = match dml.as_ref() {
-                    DmlStmt::Insert(_) => exempt.batch_insert,
-                    DmlStmt::Delete(_) => exempt.batch_delete,
-                    _ => false,
-                };
-                if exempt.all || batch { 0 } else { dml_ms }
-            }
-            _ => 0,
-        };
-        let max_execution_deadline = (max_ms > 0).then(|| {
-            let elapsed = self.statement_observation.as_ref().map_or(std::time::Duration::ZERO, |obs| obs.started.elapsed());
-            std::time::SystemTime::now() - elapsed + std::time::Duration::from_millis(max_ms)
-        });
-        self.statement_kv_context.update(|kv_context| kv_context.max_execution_deadline = max_execution_deadline);
         tidb_executor::adapter::check_no_delay_snapshot_writes(self, stmt)?;
         self.check_local_temporary_ddl(stmt)?;
         if matches!(stmt, Stmt::Ddl(_)) && !self.ddl_preserves_transaction(stmt) {

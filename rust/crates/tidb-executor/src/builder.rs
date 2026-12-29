@@ -85,7 +85,7 @@ use crate::index_merge_reader::{build_partial_index_worker, build_partial_table_
 use crate::internal_exec::{GoExecutorTrace, SqlKillerCheckExec, go_executor_next_region};
 use crate::mem_reader::{build_mem_index_lookup_reader, build_mem_index_merge_reader, build_mem_index_reader, build_mem_table_reader, temporary_table_snapshot, union_cache_under_buffer};
 use crate::mem_table_retrieval::{MEMTABLE_RETRIEVER_TABLES, MEMTABLE_RETRIEVER_UNCHARGED_TABLES, MemoryTableRowsOrRetriever, cluster_table_reader_read, memory_table_rows, retrieval_error};
-use crate::point_get::{point_get_executor, register_snapshot_stats_on_close, with_select_lock};
+use crate::point_get::{point_get_executor, register_snapshot_stats_on_close};
 use tidb_ast::Stmt;
 use tidb_driver_error::DriverError;
 use tidb_planner::common_plans::Plan;
@@ -2177,47 +2177,46 @@ impl<'a> ExecutorBuilder<'a> {
 
     /// Go `buildPointGet`.
     fn build_point_get(&mut self, plan: &PhysicalPlan, point: &PointGetPlan) -> Result<Box<dyn Executor>, DriverError> {
-        let catalog = self.is;
-        self.build_point_reader(plan, point.select_lock, point.table_id, |plan, ctx, snapshot_stats| {
+        let locks_as_select = point.select_lock.is_some();
+        self.build_point_reader(plan, point.lock, locks_as_select, |ctx, catalog, snapshot_stats| {
             point_get_executor(plan, point, catalog, ctx, snapshot_stats)
         })
     }
 
     /// Go `buildBatchPointGet`.
     fn build_batch_point_get(&mut self, plan: &PhysicalPlan, batch: &BatchPointGetPlan) -> Result<Box<dyn Executor>, DriverError> {
-        let catalog = self.is;
-        self.build_point_reader(plan, batch.select_lock, batch.table_id, |plan, ctx, snapshot_stats| {
+        let locks_as_select = batch.select_lock.is_some();
+        self.build_point_reader(plan, batch.lock, locks_as_select, |ctx, catalog, snapshot_stats| {
             batch_point_get_executor(plan, batch, catalog, ctx, snapshot_stats)
         })
     }
 
     /// The part `buildPointGet` and `buildBatchPointGet` have in common: a
-    /// locking read reads in `inSelectLockStmt`, at the for-update timestamp,
-    /// under `SelectLockExec`.
+    /// locking read reads in `inSelectLockStmt`, at the for-update timestamp
+    /// (a DML's own point read is already there), and sets `hasLock`.
     fn build_point_reader(
         &mut self,
         plan: &PhysicalPlan,
-        select_lock: Option<(tidb_planner_core_operator_logicalop::SelectLockType, u64)>,
-        table_id: i64,
-        build: impl Fn(
-            &PhysicalPlan,
+        lock: bool,
+        locks_as_select: bool,
+        build: impl FnOnce(
             &crate::StmtContext,
+            &SessionExtendedInfoSchema,
             Option<Arc<tikv_client::SnapshotRuntimeStats>>,
         ) -> Result<Box<dyn Executor>, DriverError>,
     ) -> Result<Box<dyn Executor>, DriverError> {
         let reader = |b: &mut ExecutorBuilder<'_>| {
             b.get_snapshot_ts()?;
-            let ctx = b.ctx;
             let snapshot_stats = b.point_snapshot_runtime_stats();
-            with_select_lock(plan, select_lock, table_id, b.is, ctx, |plan| {
-                let executor = build(plan, ctx, snapshot_stats.clone())?;
-                Ok(register_snapshot_stats_on_close(executor, ctx, plan, snapshot_stats.as_ref()))
-            })
+            let executor = build(b.ctx, b.is, snapshot_stats.clone())?;
+            b.has_lock |= lock;
+            Ok(register_snapshot_stats_on_close(executor, b.ctx, plan, snapshot_stats.as_ref()))
         };
-        if select_lock.is_none() {
-            return reader(self);
+        if locks_as_select {
+            self.in_select_lock_stmt(reader)
+        } else {
+            reader(self)
         }
-        self.in_select_lock_stmt(reader)
     }
 
     #[inline(never)] // seldom run: kept out of its hot caller
@@ -4541,7 +4540,7 @@ pub(crate) fn table_output_columns(
 /// Go `PhysicalLock`'s executor (`SelectLockExec`) around an already built
 /// `child`: a locking read inside a transaction locks every row it returns.
 /// A shared lock is a no-op unless the session promotes it.
-pub(crate) fn select_lock_executor(
+fn select_lock_executor(
     lock: &tidb_planner_core_operator_physicalop::PhysicalLock,
     child: Box<dyn Executor>,
     selected: tidb_sessionctx::select_lock::SelectedLockKeys,
@@ -4606,24 +4605,14 @@ pub(crate) fn select_lock_executor(
             }));
         }
     }
-    let locker = selected
-        .lock_in_execution()
-        .then(|| {
-            lock_store.map(|store| {
-                crate::select_lock::StatementLocker::new(
-                    store,
-                    locked_table_ids,
-                    ctx.clone(),
-                    selected.lock_state(),
-                )
-            })
-        })
-        .flatten();
-    let mut executor = SelectLockExec::new(child, expressions, selected).with_wait(wait);
-    if let Some(locker) = locker {
-        executor = executor.with_locker(locker);
-    }
-    Ok(Box::new(executor) as Box<dyn Executor>)
+    // Go `SelectLockExec.Next`: "If there's no handle" it returns the
+    // child's rows and locks nothing.
+    let Some(store) = lock_store else {
+        return Ok(child);
+    };
+    let locker =
+        crate::select_lock::StatementLocker::new(store, locked_table_ids, ctx.clone(), selected.lock_state());
+    Ok(Box::new(SelectLockExec::new(child, expressions, wait, locker)))
 }
 
 /// How long a locking read waits on a held key: its clause's `NOWAIT` or
@@ -4646,7 +4635,7 @@ pub(crate) fn lock_wait_time(
 /// whether the key is one partition's physical ID: a static-pruned read
 /// names its partition, whose row keys are that partition's and whose rows
 /// carry no partition-ID column.
-pub(crate) fn locked_table(catalog: &SessionExtendedInfoSchema, table_id: i64) -> Option<(&tidb_table::tables::TableCommon, bool)> {
+fn locked_table(catalog: &SessionExtendedInfoSchema, table_id: i64) -> Option<(&tidb_table::tables::TableCommon, bool)> {
     if let Some(table) = catalog.kv_table_by_id(table_id) {
         return Some((table, false));
     }

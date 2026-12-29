@@ -24,17 +24,14 @@ use std::sync::Arc;
 use tidb_executor_internal_exec::index_usage_reporter::PointCommand;
 use tidb_executor_internal_exec::index_usage_reporter::PointIndexUsageExec;
 use tidb_table::tables::RowDecodeContext;
-use crate::projection::ProjectionExec;
 use crate::table_dual::TableDualExec;
-use tidb_expr::column::Column;
-use tidb_expr::expression::Expression;
 use tidb_hack::GoCaseCompare;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_planner_core_operator_physicalop::PointGetPlan;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use crate::driver::DriverError;
 use crate::batch_point_get::{batch_partition_routes, partition_ids_named};
-use crate::builder::{cached_table_data, get_snapshot_ts, locked_table, meta, plan_schema, resolve_expressions, select_lock_executor, table_output_columns, table_with_plan_index, validate_cached_table_schema};
+use crate::builder::{cached_table_data, get_snapshot_ts, meta, plan_schema, table_output_columns, table_with_plan_index, validate_cached_table_schema};
 use crate::adapter::exec_stmt::build;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType};
@@ -466,6 +463,9 @@ impl PointGetExecutor {
         req.reset();
         if std::mem::replace(&mut self.done, true) {
             return Ok(());
+        }
+        if let Some(lock) = &self.lock {
+            lock.update_delta_for_table_id(self.table.routed_physical_id().unwrap_or_else(|| self.table.table_id()));
         }
         let (handle, idx_key, partition) = match self.idx.clone() {
             None => {
@@ -1061,113 +1061,10 @@ fn ranges_for_partition(
     Ok(Some(result.ranges))
 }
 
-/// Go's `PointGetExecutor` / `BatchPointGetExec` with `lock` set: a locking
-/// SELECT inside a transaction locks the row each point read returns. The
-/// read is built over a schema that also carries the record handle (and the
-/// partition id of a partitioned table), `SelectLockExec` takes the locks
-/// from those columns, and a projection restores the plan's own columns.
-pub(crate) fn with_select_lock(
-    plan: &PhysicalPlan,
-    select_lock: Option<(tidb_planner_core_operator_logicalop::SelectLockType, u64)>,
-    table_id: i64,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    build: impl FnOnce(&PhysicalPlan) -> Result<Box<dyn Executor>, DriverError>,
-) -> Result<Box<dyn Executor>, DriverError> {
-    use tidb_datatype::{FieldType, FieldTypeCode};
-    let Some((lock_type, wait_sec)) = select_lock else {
-        return build(plan);
-    };
-    let Some(selected) = ctx.selected_lock_keys() else {
-        return build(plan);
-    };
-    let (table, single_partition) = locked_table(catalog, table_id).ok_or_else(|| {
-        DriverError::unsupported("a locking point read's table ID is absent from the catalog")
-    })?;
-    let schema = plan_schema(plan)?;
-    let mut widened = Schema::clone(&schema);
-    let mut next_unique_id = i64::MAX;
-    let mut synthetic = |id: i64, field_type: FieldType| {
-        let mut column = Column::new(next_unique_id, field_type);
-        next_unique_id -= 1;
-        column.id = id;
-        column
-    };
-    let mut handle_columns = Vec::new();
-    if table.common_handle_offsets().is_empty() {
-        handle_columns.push(synthetic(
-            tidb_model::column::EXTRA_HANDLE_ID,
-            FieldType::new(FieldTypeCode::LongLong),
-        ));
-    } else {
-        for offset in table.common_handle_offsets() {
-            let stored = table.columns().get(*offset).ok_or_else(|| {
-                DriverError::unsupported("a common handle column is outside its table")
-            })?;
-            handle_columns.push(synthetic(stored.read().id, stored.read().field_type.clone()));
-        }
-    }
-    let phys_column = (table.partition().is_some() && !single_partition).then(|| {
-        synthetic(
-            tidb_model::column::EXTRA_PHYS_TBL_ID,
-            FieldType::new(FieldTypeCode::LongLong),
-        )
-    });
-    widened.columns.extend(handle_columns.iter().cloned());
-    widened.columns.extend(phys_column.iter().cloned());
-    let mut widened_plan = plan.clone();
-    widened_plan
-        .base_mut()
-        .base
-        .set_schema(Some(widened.clone()));
-    let child = build(&widened_plan)?;
-    // Go's lock reads the handle by its resolved index (`ResolveIndices`).
-    let handle_cols = if table.common_handle_offsets().is_empty() {
-        tidb_planner_util::handle_cols::HandleCols::Int(tidb_planner_util::handle_cols::IntHandleCols {
-            col: handle_columns[0].clone(),
-        })
-    } else {
-        let tbl_info = table.meta().clone();
-        let idx_info = tidb_table::tables::scan_from_infos::find_primary_index(&tbl_info.read())
-            .ok_or_else(|| DriverError::unsupported("a common handle table has no primary index"))?;
-        tidb_planner_util::handle_cols::HandleCols::Common(tidb_planner_util::handle_cols::CommonHandleCols {
-            tbl_info,
-            idx_info,
-            columns: handle_columns,
-        })
-    }
-    .resolve_indices(&widened)
-    .map_err(DriverError::unsupported)?;
-    let lock = tidb_planner_core_operator_physicalop::PhysicalLock {
-        base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::default(),
-        lock: tidb_planner_core_operator_logicalop::lock::SelectLockInfo { lock_type, wait_sec, tables: Vec::new() },
-        tbl_id2_handle: std::collections::BTreeMap::from([(table_id, vec![handle_cols])]),
-        tbl_id2_phys_tbl_id_col: phys_column
-            .into_iter()
-            .map(|column| (table_id, column))
-            .collect(),
-    };
-    let locked = select_lock_executor(&lock, child, selected, catalog, ctx)?;
-    let expressions = resolve_expressions(
-        &schema
-            .columns
-            .iter()
-            .cloned()
-            .map(Expression::Column)
-            .collect::<Vec<_>>(),
-        locked.schema(),
-    )?;
-    // Id 0 keeps the wrapper out of the runtime statistics: they belong to
-    // the point read the plan names.
-    let (init_cap, max_chunk_size) = ctx.executor_chunk_sizes();
-    let restored = ExecutorMeta::new_shared(schema, 0, init_cap, max_chunk_size);
-    Ok(Box::new(ProjectionExec::new(restored, expressions, locked, ctx.clone())))
-}
-
 /// Go `PointGetExecutor.lock` / `BatchPointGetExec.lock`: the wait a locking
 /// point plan locks its record keys with inside `Next`, before reading them.
-/// `None` outside a pessimistic transaction's statement (which has no
-/// selected-lock owner) and for a plan that does not lock. A locking
+/// `None` for a statement that locks nothing (it has no selected-lock owner)
+/// and for a plan that does not lock. A locking
 /// SELECT's own `NOWAIT` / `WAIT n` choose the wait. A temporary table's
 /// keys are never locked: its rows are this session's alone, and a local
 /// one's are not in the store at all.
@@ -1187,8 +1084,7 @@ pub(crate) fn point_lock(
         }),
         read_committed: selected.read_committed(),
         lock_state: selected.lock_state(),
-        temporary_tables: std::sync::Arc::clone(ctx.txn_temporary_tables()),
-        kv_context: ctx.statement_kv_context(),
+        ctx: ctx.clone(),
     })
 }
 
@@ -1501,8 +1397,7 @@ pub(crate) fn build_short_point_get(
     let PhysicalPlan::PointGet(point) = plan else {
         return Ok((build(plan, catalog, ctx)?, None));
     };
-    // Go `GetStmtReadTS`, as `build` reads it; a locking read builds the
-    // lock around the reader, which is never kept.
+    // Go `GetStmtReadTS`, as `build` reads it.
     let use_max_ts = point.select_lock.is_none()
         && ctx.txn_store_ref().map(|store| store.stmt_read_ts()).transpose()? == Some(u64::MAX);
     if !use_max_ts {
@@ -1517,8 +1412,8 @@ pub(crate) fn build_short_point_get(
 /// execution (its `ExecStmt.PointGet` is autocommit's): the tree the
 /// previous execution of the cached plan kept, recreated for this one over
 /// the transaction's snapshot -- the same parts `build` derives from the
-/// plan and `ctx` -- or a new tree, kept when it closes. A locking read
-/// builds the lock around the reader, which is never kept.
+/// plan and `ctx` -- or a new tree, kept when it closes. A locking read,
+/// whose reader is over the for-update store, is built anew.
 pub(crate) fn build_txn_point_get(
     plan: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,

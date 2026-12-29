@@ -454,12 +454,10 @@ pub trait PessimisticDmlSession {
     /// pessimistic autocommit statement's implicit one) is pessimistic;
     /// `None` without one.
     fn statement_txn_pessimistic(&self) -> Option<bool>;
-    /// Whether an explicit transaction is open and optimistic.
-    fn explicit_txn_optimistic(&self) -> bool;
     /// The transaction's staged writes (`txn.GetMemBuffer()`).
     fn statement_buffer(&self) -> &tidb_store_driver_txn::cluster_storage::MutationBuffer;
-    /// The rows the statement's lock operators read, which the lock step
-    /// takes (`StmtCtx`'s selected lock keys).
+    /// The statement's unchanged keys, which the lock step takes (Go
+    /// `TransactionContext.unchangedKeys`).
     fn take_statement_selected_locks(&mut self) -> tidb_sessionctx::select_lock::TakenLocks;
     /// Go `SessionVars.ForeignKeyCheckInSharedLock`.
     fn foreign_key_check_in_shared_lock(&self) -> bool;
@@ -504,16 +502,9 @@ pub trait PessimisticDmlSession {
             return Ok(PessimisticStep::Done);
         };
         if !pessimistic {
-            self.lock_optimistic_statement_keys();
             return Ok(PessimisticStep::Done);
         }
-        // The rows a plan's `SelectLockExec` read were locked inside
-        // execution, and a key the transaction already holds takes no second
-        // request, so what is left here is what the plan did not lock: a
-        // statement whose lock operator never saw its child drained, and the
-        // keys it wrote.
         let taken = self.take_statement_selected_locks();
-        let mut requests = taken.reads;
         let mut keys = self.statement_buffer().pessimistic_keys_since(*savepoint);
         keys.extend(taken.unchanged);
         // With `tidb_foreign_key_check_in_shared_lock` off, Go locks the
@@ -542,18 +533,9 @@ pub trait PessimisticDmlSession {
         keys.sort();
         keys.dedup();
         let wait = self.statement_lock_wait();
-        if !keys.is_empty() {
-            requests.push((wait, keys));
-        }
         let mut locking = LockStepDurations::default();
         let mut start_lock = std::time::Instant::now();
-        let mut step = Ok(PessimisticStep::Done);
-        for (wait, keys) in requests {
-            step = self.lock_pessimistic_keys(savepoint, keys, wait, false, &mut locking);
-            if !matches!(step, Ok(PessimisticStep::Done)) {
-                break;
-            }
-        }
+        let mut step = self.lock_pessimistic_keys(savepoint, keys, wait, false, &mut locking);
         if shared_lock {
             start_lock = std::time::Instant::now();
         }
@@ -565,19 +547,6 @@ pub trait PessimisticDmlSession {
         }
         self.record_lock_durations(&locking);
         step
-    }
-
-    /// Go `SelectLockExec.Next` -> `doLockKeys` in an optimistic
-    /// transaction: `LockKeys` takes no lock and only flags the keys the
-    /// statement's lock operators published (see
-    /// `MutationBuffer::lock_keys_optimistically`).
-    fn lock_optimistic_statement_keys(&mut self) {
-        if !self.explicit_txn_optimistic() {
-            return;
-        }
-        let taken = self.take_statement_selected_locks();
-        let keys: Vec<Vec<u8>> = taken.reads.into_iter().flat_map(|(_, keys)| keys).collect();
-        self.statement_buffer().lock_keys_optimistically(&keys);
     }
 
     /// Go `doLockKeys` -> `txn.LockKeys` of `keys` and what

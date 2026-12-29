@@ -1624,6 +1624,18 @@ impl TableCommon {
         read_stored_record_one(store, physical_id, handle)
     }
 
+    /// Go `GetPhysID(tblInfo, partitionDefIdx)`: the partition the plan
+    /// routed the read to, or the unpartitioned table; `None` when a
+    /// partitioned table's read is not routed to one partition.
+    #[must_use]
+    pub fn routed_physical_id(&self) -> Option<i64> {
+        match (self.read_partitions.as_deref(), &self.partition) {
+            (Some(&[routed]), _) => Some(routed),
+            (None, None) => Some(self.table_id),
+            _ => None,
+        }
+    }
+
     /// The record key each of `handles` names, Go `EncodeRowKeyWithHandle(tID,
     /// handle)` with `tID` the routed partition (`planPhysIDs`) or the table.
     /// `None` when a partitioned table's handle is not routed to one
@@ -1645,12 +1657,7 @@ impl TableCommon {
             ),
             Some(_) => None,
             None => {
-                let physical_id = match (self.read_partitions.as_deref(), &self.partition) {
-                    // The plan has routed the read to its one partition.
-                    (Some(&[routed]), _) => routed,
-                    (None, None) => self.table_id,
-                    _ => return None,
-                };
+                let physical_id = self.routed_physical_id()?;
                 Some(
                     handles
                         .iter()

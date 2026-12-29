@@ -40,7 +40,6 @@ use tidb_domain_core::cluster_transactions as transactions;
 use crate::txn_manager::SessionTxnContext;
 use crate::txn_manager::TxnManager;
 use crate::Session;
-use tidb_executor::adapter::PessimisticDmlSession as _;
 
 /// The catalog a connection follows, as a statement lifecycle needs it: the
 /// version its tables were built from, and the rebuild a retried statement
@@ -252,9 +251,6 @@ impl StatementLifecycle<'_> {
     ) -> Result<T, MysqlError> {
         self.session.in_no_delay_executor = false;
         let mut savepoint = self.txn.buffer().checkpoint();
-        // An optimistic transaction's locking reads lock nothing during
-        // execution; their keys reach the owner's lock step, which flags
-        // them as Go's optimistic `LockKeys` does.
         self.session
             .set_selected_lock_keys(self.txn.explicit().map(|transaction| {
                 tidb_sessionctx::select_lock::SelectedLockKeys::new(
@@ -262,9 +258,8 @@ impl StatementLifecycle<'_> {
                         self.session.lock_wait_timeout(),
                     ),
                 )
-                .with_read_committed(self.session.is_read_committed())
+                .with_read_committed(transaction.is_pessimistic() && self.session.is_read_committed())
                 .with_lock_state_observer(self.session.transaction_lock_state_observer())
-                .with_lock_in_execution(transaction.is_pessimistic())
             }));
         let mut retried: u32 = 0;
         // Go `doCommitWithRetry` replays a statement whose commit failed, not
@@ -450,7 +445,6 @@ impl StatementLifecycle<'_> {
             )
             .with_read_committed(self.session.is_read_committed())
             .with_lock_state_observer(self.session.transaction_lock_state_observer())
-            .with_lock_in_execution(true)
         });
         self.session.set_selected_lock_keys(selected);
     }
@@ -797,7 +791,7 @@ impl StatementLifecycle<'_> {
         self.on_provider_stmt_event(false)?;
         self.set_explicit_txn_resource_group(resource_group)?;
         // An optimistic transaction's locking read runs as a read; its lock
-        // operator publishes the keys, which `end_read_statement` flags.
+        // operators flag the keys.
         if shape == StatementReadShape::LockingRead
             && self
                 .txn
@@ -849,9 +843,6 @@ impl StatementLifecycle<'_> {
             if let Some(start_ts) = statement.read_ts.get() {
                 self.session.record_started_txn_info(start_ts);
             }
-        }
-        if success && self.txn.explicit().is_some() {
-            self.lock_optimistic_statement_keys();
         }
         let result = if let Some(error) = injected {
             Err(error)
@@ -1054,10 +1045,6 @@ impl tidb_executor::adapter::PessimisticDmlSession for StatementLifecycle<'_> {
         self.txn.current().map(|transaction| transaction.is_pessimistic())
     }
 
-    fn explicit_txn_optimistic(&self) -> bool {
-        self.txn.explicit().is_some_and(|transaction| !transaction.is_pessimistic())
-    }
-
     fn statement_buffer(&self) -> &tidb_store_driver_txn::cluster_storage::MutationBuffer {
         self.txn.buffer()
     }
@@ -1145,9 +1132,9 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
     }
 
     fn begin_execution_attempt(&mut self) {
-        // Selected rows belong to this execution attempt, not an earlier
-        // plan or a partially executed failed read.
-        self.session.take_selected_lock_keys();
+        // Unchanged keys belong to this execution attempt, not an earlier
+        // one that failed.
+        self.session.take_selected_locks();
         if let Some(transaction) = self.txn.explicit() {
             let _ = transaction.take_statement_lock_failure();
         }

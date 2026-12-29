@@ -601,7 +601,6 @@ near	tidb-stats-handle-storage::loaded_columns tidb-stats-handle-storage::loaded
 near	tidb-store-driver-txn::batch_get tidb-store-driver-txn::batch_get_committed	58	read: alike in text, different rules
 near	tidb-store-driver-txn::first tidb-store-driver-txn::snapshot_first	58	read: alike in text, different rules
 near	tidb-store-driver-txn::presume_not_exists_keys tidb-store-driver-txn::take_presume_not_exists	63	read: alike in text, different rules
-near	tidb-store-driver-txn::set_resource_group_name tidb-store-driver-txn::set_statement_assertion_level	52	read: alike in text, different rules
 near	tidb-stringutil::compile_pattern_binary_into tidb-stringutil::compile_pattern_into	60	read: alike in text, different rules
 near	tidb-sysutil::sysctl_fixed tidb-sysutil::sysctl_raw	100	read: alike in text, different rules
 near	tidb-table::add_column tidb-table::add_hidden_column	57	read: alike in text, different rules

@@ -103,9 +103,6 @@ Steps:
 - [ ] P4 Transactions and cancellation (R2b-5, R2e, R3, B2.3): `LazyTxn` over
   `tikvTxn`, one `kv.Transaction`, one `context.Context`, client-go's `KVStore`
   in the coprocessor and transaction code. Client changes go upstream together.
-  A locking point read is wrapped in `SelectLockExec` over a widened schema
-  (`point_get.rs`, `with_select_lock`); Go's `PointGetExecutor` locks its own key, also
-  in an optimistic transaction, where it flags it.
 - With P3 and P4: the remaining assert sites (R5-47) and testkit (E6, R4). In every
   step: the failpoints of the Go functions it touches (R5). F7 belongs to P0.
 - [ ] P5 Read everything P1-P4 changed against Go once more, until a pass finds
@@ -205,13 +202,6 @@ of this plan.
   the pre-gate is open.
 - [ ] G5 Files: `tidb-sessionctx/src/stmt_context.rs`, then `tidb-session`: one Rust
   file per Go file.
-- [ ] G7 ADD INDEX reads its rows as Go does. Go's `tableScanWorker` sends a
-  coprocessor table scan (`buildTableScan`, `buildDAGPB`) with the index condition
-  and the generated columns' cheap expressions pushed down
-  (`pkg/ddl/copr/projection.go`), and its ingest worker encodes the chunk. Rust
-  scans whole rows as KV pairs (`table_backfill.rs`, `fetch_ingest_rows`) and
-  decodes them on the node; `tidb-ddl-copr` holds an older `CopContext` that
-  nothing uses. `buildOneRowTableScan` (`reorg.go`) belongs to it.
 - [ ] H4 Read again what the fixes changed; repeat until a pass finds nothing.
 
 ### D. Continuous
@@ -241,7 +231,7 @@ of this plan.
   the Go tests that enable them.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
-  `scripts/go-failpoint-audit.py --list` names the 118 of 858 failpoints without
+  `scripts/go-failpoint-audit.py --list` names the 106 of 858 failpoints without
   a Rust site; the count only falls.
 
 ### E. Statement spine (new, 2026-12-05; after the calc-found-rows port)

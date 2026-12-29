@@ -222,6 +222,9 @@ impl BatchPointGetExec {
         if self.table.partition().is_some() && found.iter().all(|(_, partition)| partition.is_some()) {
             self.partition_ids = Some(found.iter().filter_map(|(_, id)| *id).collect());
         }
+        if let Some(lock) = &self.lock {
+            self.partition_ids.iter().flatten().for_each(|pid| lock.update_delta_for_table_id(*pid));
+        }
         Ok((found.into_iter().map(|(handle, _)| handle).collect(), index_keys, missing_index_keys))
     }
 
@@ -387,6 +390,9 @@ impl Executor for BatchPointGetExec {
         req.reset();
         if !std::mem::replace(&mut self.initialized, true) {
             self.initialize()?;
+            if let Some(lock) = &self.lock {
+                lock.update_delta_for_table_id(self.table.table_id());
+            }
         }
         while !req.is_full() && self.index < self.handles.len() {
             let index = self.index;

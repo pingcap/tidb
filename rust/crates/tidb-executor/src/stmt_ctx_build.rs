@@ -475,15 +475,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         *self.selected_lock_keys_mut() = keys;
     }
 
-    /// Drains the current attempt's selected record keys for lock acquisition.
-    fn take_selected_lock_keys(&self) -> Vec<Vec<u8>> {
-        self.selected_lock_keys_ref()
-            .as_ref()
-            .map_or_else(Vec::new, tidb_sessionctx::select_lock::SelectedLockKeys::take)
-    }
-
-    /// Drains the current attempt's published keys, the unchanged matched
-    /// rows apart from the locking reads' (see
+    /// Drains the current attempt's unchanged keys (see
     /// [`crate::select_lock::TakenLocks`]).
     fn take_selected_locks(&self) -> tidb_sessionctx::select_lock::TakenLocks {
         self.selected_lock_keys_ref().as_ref().map_or_else(

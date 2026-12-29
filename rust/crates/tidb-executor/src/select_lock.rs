@@ -13,10 +13,8 @@
 // limitations under the License.
 
 //! Go's `SelectLockExec`. The executor extracts record keys from its output
-//! rows and, once its child is drained, locks them (`doLockKeys`) when the
-//! statement's storage locks inside execution; a tier that does not (the
-//! in-process store) has the session take the published keys at its lock step.
-//! The session owns the replay after a lock failure either way.
+//! rows and, once its child is drained, locks them (`doLockKeys`). The session
+//! owns the replay after a lock failure.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -77,8 +75,9 @@ pub fn new_lock_ctx(
 /// without a physical row, not an unknown or pruned handle.
 pub type SelectedRecordKey = Box<dyn Fn(Row<'_>) -> Result<Option<Vec<u8>>, ExecError> + Send>;
 
-/// Go `SelectLockExec.Next`'s lock step: `UpdateDeltaForTableID` for every
-/// locked table, then `doLockKeys` over the statement's transaction.
+/// Go `SelectLockExec.Next`'s lock step: the statement's deadline,
+/// `UpdateDeltaForTableID` for every locked table, then `doLockKeys` over the
+/// statement's transaction.
 pub struct StatementLocker {
     /// The statement's snapshot, which owns the transaction the keys lock
     /// in.
@@ -106,79 +105,77 @@ impl StatementLocker {
     }
 
     fn lock(&mut self, keys: &BTreeSet<Vec<u8>>, wait: LockWaitTime) -> Result<(), ExecError> {
+        check_max_execution_time_exceeded(&self.ctx)?;
         for table_id in &self.table_ids {
             self.ctx.update_delta_for_table(*table_id, 0, 0);
         }
-        // Go `doLockKeys`: "Skip the temporary table keys."
-        let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(
-            self.ctx.txn_temporary_tables(),
-            keys.iter().map(|key| tidb_kv::Key::from_bytes(key.clone())).collect::<Vec<_>>(),
-        );
-        if keys.is_empty() {
-            return Ok(());
-        }
-        if let Some(state) = &self.lock_state {
-            state.set(true);
-        }
-        let locked = self
-            .store
-            .stmt_for_update_ts()
-            .and_then(|for_update_ts| {
-                let kv_context = self.ctx.statement_kv_context();
-                let mut lock_ctx = new_lock_ctx(for_update_ts, kv_context.as_ref(), wait, false);
-                self.store.lock_keys(&mut lock_ctx, &keys)
-            })
-            .map_err(tidb_table::tables::KvTableError::from);
-        if let Some(state) = &self.lock_state {
-            state.set(false);
-        }
-        locked.map_err(ExecError::from)
+        let keys = keys.iter().map(|key| tidb_kv::Key::from_bytes(key.clone())).collect::<Vec<_>>();
+        do_lock_keys(&self.ctx, self.store.as_ref(), self.lock_state.as_ref(), &keys, wait, |_, _| {})
     }
 }
 
-/// Passes rows through unchanged and collects their physical record keys.
-/// Like Go's SelectLockExec, it acts on them only after draining its child:
-/// it locks them in that `Next` when the statement's storage locks inside
-/// execution, and otherwise publishes them for the containing session, which
-/// must acquire them before exposing query results.
+/// Go `doLockKeys`: locks `keys`, the temporary tables' ones left out, in the
+/// statement's transaction, publishing the lock wait around the request.
+/// `options` completes Go's `newLockCtx` for the number of keys locked.
+pub(crate) fn do_lock_keys(
+    ctx: &crate::StmtContext,
+    store: &dyn tidb_kv::storage::TableStorage,
+    lock_state: Option<&LockStateObserver>,
+    keys: &[tidb_kv::Key],
+    wait: LockWaitTime,
+    options: impl FnOnce(&mut tidb_kv::LockCtx, usize),
+) -> Result<(), ExecError> {
+    // "Skip the temporary table keys."
+    let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(ctx.txn_temporary_tables(), keys);
+    if keys.is_empty() {
+        return Ok(());
+    }
+    if let Some(state) = lock_state {
+        state.set(true);
+    }
+    let locked = store
+        .stmt_for_update_ts()
+        .and_then(|for_update_ts| {
+            let kv_context = ctx.statement_kv_context();
+            let mut lock_ctx = new_lock_ctx(for_update_ts, kv_context.as_ref(), wait, false);
+            options(&mut lock_ctx, keys.len());
+            store.lock_keys(&mut lock_ctx, &keys)
+        })
+        .map_err(tidb_table::tables::KvTableError::from);
+    if let Some(state) = lock_state {
+        state.set(false);
+    }
+    locked.map_err(ExecError::from)
+}
+
+/// Go `SelectLockExec`: passes rows through unchanged, collects their
+/// physical record keys, and locks them once its child is drained.
 pub struct SelectLockExec {
     child: Box<dyn Executor>,
     expressions: Vec<SelectedRecordKey>,
-    selected: SelectedLockKeys,
     pending: BTreeSet<Vec<u8>>,
     wait: LockWaitTime,
-    locker: Option<StatementLocker>,
+    locker: StatementLocker,
 }
 
 impl SelectLockExec {
     /// Wraps the plan at Go's SelectLock position; filters, sorting and LIMIT
     /// placement are planner responsibilities, not storage-read heuristics.
+    /// `wait` is the physical lock's NOWAIT/WAIT policy, resolved by
+    /// executorBuilder.
     pub fn new(
         child: Box<dyn Executor>,
         expressions: Vec<SelectedRecordKey>,
-        selected: SelectedLockKeys,
+        wait: LockWaitTime,
+        locker: StatementLocker,
     ) -> Self {
-        let wait = selected.default_wait();
         Self {
             child,
             expressions,
-            selected,
             pending: BTreeSet::new(),
             wait,
-            locker: None,
+            locker,
         }
-    }
-
-    /// The physical lock's NOWAIT/WAIT policy, resolved by executorBuilder.
-    pub fn with_wait(mut self, wait: LockWaitTime) -> Self {
-        self.wait = wait;
-        self
-    }
-
-    /// Locks inside `Next` (Go `doLockKeys`) instead of publishing the keys.
-    pub(crate) fn with_locker(mut self, locker: StatementLocker) -> Self {
-        self.locker = Some(locker);
-        self
     }
 }
 
@@ -191,11 +188,7 @@ impl Executor for SelectLockExec {
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         self.child.next(req)?;
         if req.num_rows() == 0 {
-            let keys = std::mem::take(&mut self.pending);
-            match &mut self.locker {
-                Some(locker) => locker.lock(&keys, self.wait)?,
-                None => self.selected.extend(keys, self.wait),
-            }
+            self.locker.lock(&std::mem::take(&mut self.pending), self.wait)?;
         } else {
             for index in 0..req.num_rows() {
                 for expression in &self.expressions {
@@ -232,6 +225,8 @@ impl Executor for SelectLockExec {
 
 #[cfg(test)]
 mod tests {
+    use tidb_kv::storage::{StorageError, StorageIterator, TableStorage};
+    use tidb_kv::Key;
     use super::*;
     use crate::{ExecutorMeta, LimitExec};
 
@@ -324,13 +319,58 @@ mod tests {
         Ok(Some(row.get_int64(0).to_be_bytes().to_vec()))
     }
 
+    /// A transaction that records the keys it is asked to lock.
+    #[derive(Clone, Debug, Default)]
+    struct Locked(Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+    impl Locked {
+        fn take(&self) -> Vec<Vec<u8>> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+        fn locker(&self) -> StatementLocker {
+            StatementLocker::new(Arc::new(self.clone()), Vec::new(), crate::StmtContext::default(), None)
+        }
+    }
+
+    impl TableStorage for Locked {
+        fn get(&self, _: &Key) -> Result<Vec<u8>, StorageError> {
+            unreachable!("only locks")
+        }
+        fn set(&self, _: Key, _: Vec<u8>) -> Result<(), StorageError> {
+            unreachable!("only locks")
+        }
+        fn delete(&self, _: Key) -> Result<(), StorageError> {
+            unreachable!("only locks")
+        }
+        fn iter(&self, _: Option<&Key>, _: Option<&Key>) -> Result<Box<dyn StorageIterator>, StorageError> {
+            unreachable!("only locks")
+        }
+        fn key_count(&self) -> usize {
+            unreachable!("only locks")
+        }
+        fn clear(&self) {
+            unreachable!("only locks")
+        }
+        fn clone_box(&self) -> Box<dyn TableStorage> {
+            Box::new(self.clone())
+        }
+        fn lock_keys(
+            &self,
+            _lock_ctx: &mut tidb_kv::LockCtx,
+            keys: &[Key],
+        ) -> Result<(), StorageError> {
+            self.0.lock().unwrap().extend(keys.iter().map(|key| key.as_bytes().to_vec()));
+            Ok(())
+        }
+    }
+
     #[test]
-    fn collects_only_limit_output_and_publishes_at_eof() {
+    fn collects_only_limit_output_and_locks_at_eof() {
         let child = source();
         let meta = ExecutorMeta::new(child.schema().clone(), 2, 4, 4);
         let child = Box::new(LimitExec::new(meta, 1, 2, child));
-        let selected = SelectedLockKeys::default();
-        let mut exec = SelectLockExec::new(child, vec![Box::new(key)], selected.clone());
+        let selected = Locked::default();
+        let mut exec = SelectLockExec::new(child, vec![Box::new(key)], LockWaitTime::default(), selected.locker());
         let mut chunk = exec.new_chunk();
         exec.open().unwrap();
         exec.next(&mut chunk).unwrap();
@@ -347,15 +387,15 @@ mod tests {
     }
 
     #[test]
-    fn failure_does_not_publish_a_partial_lock_set() {
-        let selected = SelectedLockKeys::default();
+    fn failure_does_not_lock_a_partial_set() {
+        let selected = Locked::default();
         let expression: SelectedRecordKey = Box::new(|row| {
             if row.get_int64(0) == 2 {
                 return Err(ExecError::internal("missing handle"));
             }
             key(row)
         });
-        let mut exec = SelectLockExec::new(source(), vec![expression], selected.clone());
+        let mut exec = SelectLockExec::new(source(), vec![expression], LockWaitTime::default(), selected.locker());
         let mut chunk = exec.new_chunk();
         exec.open().unwrap();
         assert!(exec.next(&mut chunk).is_err());
@@ -365,7 +405,7 @@ mod tests {
 
     #[test]
     fn joined_identities_skip_absent_rows_and_replay_without_old_keys() {
-        let selected = SelectedLockKeys::default();
+        let selected = Locked::default();
         let right: SelectedRecordKey = Box::new(|row| {
             // This fixture's row 1 has no matching right-side record.
             if row.get_int64(0) == 1 {
@@ -373,7 +413,7 @@ mod tests {
             }
             Ok(Some((100 + row.get_int64(0)).to_be_bytes().to_vec()))
         });
-        let mut exec = SelectLockExec::new(source(), vec![Box::new(key), right], selected.clone());
+        let mut exec = SelectLockExec::new(source(), vec![Box::new(key), right], LockWaitTime::default(), selected.locker());
         let mut chunk = exec.new_chunk();
         for _ in 0..2 {
             exec.open().unwrap();
@@ -395,14 +435,28 @@ mod tests {
     }
 }
 
+/// Go `getMaxExecutionDeadline` of the process info `ExecStmt.Exec` has just
+/// set: the statement's start plus its `getMaxExecutionTime`.
+pub(crate) fn set_max_execution_deadline(ctx: &crate::StmtContext) {
+    let max_execution_time = ctx.statement_max_execution_time_ms();
+    let Some(cell) = ctx.statement_kv_context().filter(|_| max_execution_time > 0) else {
+        return;
+    };
+    cell.update(|kv| {
+        kv.max_execution_deadline = kv.process_start.map(|start| {
+            std::time::SystemTime::now() - start.elapsed() + std::time::Duration::from_millis(max_execution_time)
+        });
+    });
+}
+
 /// Go `checkMaxExecutionTimeExceeded` (`executor/select.go`, b82bed1eca2):
 /// once the statement's deadline (`getMaxExecutionDeadline`: the process
 /// info's start before `Compile` plus `max_execution_time`) has passed, a
 /// pending kill answers first, then `ErrMaxExecTimeExceeded`.
-pub(crate) fn check_max_execution_time_exceeded(ctx: &crate::StmtContext) -> Result<(), crate::DriverError> {
+pub(crate) fn check_max_execution_time_exceeded(ctx: &crate::StmtContext) -> Result<(), ExecError> {
     let Some(deadline) = ctx
         .statement_kv_context()
-        .and_then(|cell| cell.get().max_execution_deadline)
+        .and_then(|cell| cell.with(|kv| kv.max_execution_deadline))
     else {
         return Ok(());
     };
@@ -413,10 +467,10 @@ pub(crate) fn check_max_execution_time_exceeded(ctx: &crate::StmtContext) -> Res
     let killer = memory.sql_killer();
     if killer.get_kill_signal() != tidb_sqlkiller::KillSignal::UnspecifiedKillSignal {
         if let Some(error) = killer.handle_signal() {
-            return Err(crate::DriverError::from(error));
+            return Err(ExecError::from(error));
         }
     }
-    Err(crate::DriverError::from(
+    Err(ExecError::from(
         tidb_exeerrors::ERR_MAX_EXEC_TIME_EXCEEDED.gen_with_stack_by_args(&[]),
     ))
 }

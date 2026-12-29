@@ -22,7 +22,7 @@ use tidb_ranger::types::Range;
 
 /// A locking point read's lock (Go `PointGetExecutor.lock` with its
 /// `LockWaitTime`), taken inside `Next`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct PointLock {
     /// How long the lock request waits on a held key.
     pub(crate) wait: tidb_kv::transaction::LockWaitTime,
@@ -32,44 +32,32 @@ pub(crate) struct PointLock {
     pub(crate) read_committed: bool,
     /// The transaction-state publisher, when the session has one.
     pub(crate) lock_state: Option<tidb_sessionctx::select_lock::LockStateObserver>,
-    /// Go `TxnCtx.TemporaryTables`, whose keys `doLockKeys` skips.
-    pub(crate) temporary_tables: tidb_tblctx::temporary_table::TemporaryTables,
-    /// The session's statement ctx values `newLockCtx` reads.
-    pub(crate) kv_context: Option<tidb_kv::StatementKvContextCell>,
+    /// The statement (Go `e.Ctx()`).
+    pub(crate) ctx: crate::StmtContext,
 }
 
 impl PointLock {
-    /// Go `doLockKeys` for a point read, publishing the lock wait around it.
+    /// Go `UpdateDeltaForTableID` of a locking point read: the transaction's
+    /// commit checks the table's schema, whether or not it writes.
+    pub(crate) fn update_delta_for_table_id(&self, id: i64) {
+        self.ctx.update_delta_for_table(id, 0, 0);
+    }
+
+    /// Go `lockKeyBase` / `LockKeys` for a point read, publishing the lock
+    /// wait around it.
     pub(crate) fn lock(
         &self,
         store: &dyn tidb_kv::storage::TableStorage,
         keys: &[tidb_kv::Key],
         only_if_exists: bool,
     ) -> Result<(), ExecError> {
-        // Go `doLockKeys`: "Skip the temporary table keys."
-        let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(&self.temporary_tables, keys);
-        if keys.is_empty() {
-            return Ok(());
-        }
-        if let Some(state) = &self.lock_state {
-            state.set(true);
-        }
+        crate::select_lock::check_max_execution_time_exceeded(&self.ctx)?;
         // Go `lockKeyBase`: `newLockCtx`, `InitReturnValues`, read
         // committed's `LockOnlyIfExists`, then `doLockKeys`.
-        let locked = store
-            .stmt_for_update_ts()
-            .and_then(|for_update_ts| {
-                let mut lock_ctx =
-                    crate::select_lock::new_lock_ctx(for_update_ts, self.kv_context.as_ref(), self.wait, false);
-                lock_ctx.init_return_values(keys.len());
-                lock_ctx.lock_only_if_exists = only_if_exists;
-                store.lock_keys(&mut lock_ctx, &keys)
-            })
-            .map_err(tidb_table::tables::KvTableError::from);
-        if let Some(state) = &self.lock_state {
-            state.set(false);
-        }
-        locked.map_err(ExecError::from)
+        crate::select_lock::do_lock_keys(&self.ctx, store, self.lock_state.as_ref(), keys, self.wait, |lock_ctx, count| {
+            lock_ctx.init_return_values(count);
+            lock_ctx.lock_only_if_exists = only_if_exists;
+        })
     }
 }
 

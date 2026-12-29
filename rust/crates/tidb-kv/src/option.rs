@@ -417,7 +417,10 @@ pub struct StatementKvContext {
     pub killed: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
     /// Go `newLockCtx`: transaction lifetime expiration shared with the session.
     pub lock_expired: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
-    /// Go `newLockCtx.MaxExecutionDeadline`, for SELECT statements only.
+    /// Go `processInfo.Time`: when the statement started.
+    pub process_start: Option<tidb_goruntime::time::Instant>,
+    /// Go `getMaxExecutionDeadline`: `processInfo.Time` plus its
+    /// `MaxExecutionTime`, known once the statement's executor is built.
     pub max_execution_deadline: Option<std::time::SystemTime>,
     /// Go `ctx.Value(util.RUDetailsCtxKey)`.
     pub ru_details: Option<std::sync::Arc<tikv_client::RuDetails>>,

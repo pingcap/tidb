@@ -13,9 +13,10 @@
 // limitations under the License.
 
 //! The lock hand-off a statement attempt shares between its locking
-//! operators and its owner (Go `SelectLockExec`'s `doLockKeys` inputs).
+//! operators and its owner: the wait policy the operators lock with, and the
+//! unchanged keys the owner locks after them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
@@ -46,37 +47,24 @@ impl std::fmt::Debug for LockStateObserver {
     }
 }
 
-/// Keys selected by all locking operators in one statement attempt.
-/// The owner must drain this set at every attempt boundary, including errors.
+/// Go `TransactionContext.unchangedKeys` of one statement attempt, with what
+/// its locking operators read from the session. The owner must drain the keys
+/// at every attempt boundary, including errors.
 #[derive(Clone, Debug)]
 pub struct SelectedLockKeys {
-    state: Arc<Mutex<SelectedLocks>>,
+    /// Each key and whether it is locked in share mode.
+    unchanged_keys: Arc<Mutex<BTreeMap<Vec<u8>, bool>>>,
     default_wait: LockWaitTime,
     /// Go `IsPessimisticReadConsistency`: a read-committed transaction's
     /// locking point reads read first and lock only the rows they found.
     read_committed: bool,
     /// See [`LockStateObserver`].
     lock_state: Option<LockStateObserver>,
-    /// Whether the statement's storage takes pessimistic locks while the plan
-    /// runs, so [`SelectLockExec`] locks inside `Next` as Go's does (`doLockKeys`)
-    /// instead of publishing its keys for the owner's lock step.
-    lock_in_execution: bool,
-}
-
-#[derive(Debug, Default)]
-struct SelectedLocks {
-    /// Go `TransactionContext.unchangedKeys`: each key and whether it is
-    /// locked in share mode.
-    dml: BTreeMap<Vec<u8>, bool>,
-    reads: Vec<(LockWaitTime, Vec<Vec<u8>>)>,
 }
 
 /// What one statement attempt left for its owner's lock step.
 #[derive(Debug, Default)]
 pub struct TakenLocks {
-    /// Locking reads' keys with their wait policy, in EOF order. Empty when
-    /// the operators locked inside execution.
-    pub reads: Vec<(LockWaitTime, Vec<Vec<u8>>)>,
     /// Go `TransactionContext.CollectUnchangedKeysForXLock`: matched rows an UPDATE left
     /// as they were, which Go's `handlePessimisticDML` locks together with
     /// the keys the statement wrote.
@@ -96,26 +84,11 @@ impl SelectedLockKeys {
     /// Captures the session policy shared by this attempt's locking operators.
     pub fn new(default_wait: LockWaitTime) -> Self {
         Self {
-            state: Arc::default(),
+            unchanged_keys: Arc::default(),
             default_wait,
             read_committed: false,
             lock_state: None,
-            lock_in_execution: false,
         }
-    }
-
-    /// Declares that the statement's storage locks inside execution (Go
-    /// `doLockKeys` from `SelectLockExec.Next`): the cluster node's
-    /// statements, whose lock failures carry the retry the owner acts on.
-    #[must_use]
-    pub fn with_lock_in_execution(mut self, lock_in_execution: bool) -> Self {
-        self.lock_in_execution = lock_in_execution;
-        self
-    }
-
-    /// Whether [`SelectLockExec`] locks inside `Next`.
-    pub fn lock_in_execution(&self) -> bool {
-        self.lock_in_execution
     }
 
     /// See [`LockStateObserver`].
@@ -130,7 +103,8 @@ impl SelectedLockKeys {
         self
     }
 
-    /// Records the transaction's read-committed isolation.
+    /// Records Go `IsPessimisticReadConsistency`: a pessimistic transaction
+    /// under read committed.
     #[must_use]
     pub fn with_read_committed(mut self, read_committed: bool) -> Self {
         self.read_committed = read_committed;
@@ -155,56 +129,18 @@ impl SelectedLockKeys {
     /// Go `TransactionContext.AddUnchangedKeyForLock(key, shared)`: a key
     /// stays shared only while every add of it is shared.
     pub fn add_unchanged_key_for_lock(&self, key: Vec<u8>, shared: bool) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = state.dml.entry(key).or_insert(shared);
+        let mut keys = self.unchanged_keys.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = keys.entry(key).or_insert(shared);
         *entry = shared && *entry;
     }
 
-    /// Takes the attempt's unique keys in encoded-key order.
-    pub fn take(&self) -> Vec<Vec<u8>> {
-        self.take_requests()
-            .into_iter()
-            .flat_map(|(_, keys)| keys)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    }
-
-    /// Drains operators in EOF order, preserving each operator's wait policy.
-    /// Matched DML rows follow locking reads, as in Go's statement lock step.
-    pub fn take_requests(&self) -> Vec<(LockWaitTime, Vec<Vec<u8>>)> {
-        let mut taken = self.take_all();
-        let mut unchanged = taken.unchanged;
-        unchanged.extend(taken.unchanged_shared);
-        if !unchanged.is_empty() {
-            unchanged.sort();
-            taken.reads.push((self.default_wait, unchanged));
-        }
-        taken.reads
-    }
-
-    /// Drains the attempt's published keys, keeping the matched-but-unchanged
-    /// rows apart from the locking reads' keys: Go locks the former together
-    /// with the keys the statement wrote, in one `LockKeys`.
+    /// Drains the attempt's unchanged keys, in encoded-key order.
     pub fn take_all(&self) -> TakenLocks {
-        let state = std::mem::take(&mut *self.state.lock().unwrap_or_else(|p| p.into_inner()));
-        let (shared, exclusive): (Vec<_>, Vec<_>) = state.dml.into_iter().partition(|(_, shared)| *shared);
+        let keys = std::mem::take(&mut *self.unchanged_keys.lock().unwrap_or_else(|p| p.into_inner()));
+        let (shared, exclusive): (Vec<_>, Vec<_>) = keys.into_iter().partition(|(_, shared)| *shared);
         TakenLocks {
-            reads: state.reads,
             unchanged: exclusive.into_iter().map(|(key, _)| key).collect(),
             unchanged_shared: shared.into_iter().map(|(key, _)| key).collect(),
         }
     }
-
-    /// Adds `keys` to the statement's locked keys, locked with `wait`.
-    pub fn extend(&self, keys: BTreeSet<Vec<u8>>, wait: LockWaitTime) {
-        if !keys.is_empty() {
-            self.state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .reads
-                .push((wait, keys.into_iter().collect()));
-        }
-    }
 }
-

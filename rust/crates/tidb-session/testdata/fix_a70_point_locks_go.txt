@@ -1,0 +1,68 @@
+dynamic|repeatable-read|t|id = 1|1|id = 1; u = 10
+dynamic|repeatable-read|t|id = 7||id = 7
+dynamic|repeatable-read|t|u = 10|1|id = 1; u = 10
+dynamic|repeatable-read|t|u = 70||u = 70
+dynamic|repeatable-read|t|id in (1, 7)|1|id = 1; id = 7; u = 10
+dynamic|repeatable-read|t|u in (10, 70)|1|id = 1; u = 10; u = 70
+dynamic|repeatable-read|t|id = 1 and v = 9||id = 1; u = 10
+dynamic|repeatable-read|p|id = 11|2|id = 11; id = 11 and u = 70
+dynamic|repeatable-read|p|id = 7||id = 7
+dynamic|repeatable-read|p|id in (11, 1)|2 1|id = 1; id = 11; id = 11 and u = 70; id = 1 and u = 70
+dynamic|repeatable-read|p|id in (11, 7)|2|id = 11; id = 7; id = 11 and u = 70
+dynamic|repeatable-read|p|id = 11 and u = 20|2|id = 11; id = 11 and u = 70
+dynamic|repeatable-read|p|id = 11 and u = 70||id = 11; id = 11 and u = 70
+dynamic|repeatable-read|p|(id, u) in ((11, 20), (1, 70))|2|id = 11; id = 11 and u = 70
+dynamic|repeatable-read|g|id = 2|2|id = 2; u = 20
+dynamic|repeatable-read|g|id in (1, 2, 7)|1 2|id = 1; id = 2; id = 7; u = 20
+dynamic|repeatable-read|g|u = 20|2|id = 2; u = 20
+dynamic|repeatable-read|g|u = 70||u = 70
+dynamic|repeatable-read|g|u in (10, 20, 70)|1 2|id = 1; id = 2; u = 20; u = 70
+dynamic|repeatable-read|c|a = 'x' and b = 1|1|a = 'x' and b = 1
+dynamic|repeatable-read|c|a = 'x' and b = 7||a = 'x' and b = 7
+dynamic|repeatable-read|c|(a, b) in (('x', 1), ('y', 7))|1|a = 'x' and b = 1; a = 'y' and b = 7
+dynamic|read-committed|t|id = 1|1|id = 1; u = 10
+dynamic|read-committed|t|id = 7||
+dynamic|read-committed|t|u = 10|1|id = 1; u = 10
+dynamic|read-committed|t|u = 70||
+dynamic|read-committed|t|id in (1, 7)|1|id = 1; u = 10
+dynamic|read-committed|t|u in (10, 70)|1|id = 1; u = 10
+dynamic|read-committed|t|id = 1 and v = 9||id = 1; u = 10
+dynamic|read-committed|p|id = 11|2|id = 11; id = 11 and u = 70
+dynamic|read-committed|p|id = 7||
+dynamic|read-committed|p|id in (11, 1)|2 1|id = 1; id = 11; id = 11 and u = 70; id = 1 and u = 70
+dynamic|read-committed|p|id in (11, 7)|2|id = 11; id = 11 and u = 70
+dynamic|read-committed|p|id = 11 and u = 20|2|id = 11; id = 11 and u = 70
+dynamic|read-committed|p|id = 11 and u = 70||id = 11; id = 11 and u = 70
+dynamic|read-committed|p|(id, u) in ((11, 20), (1, 70))|2|id = 11; id = 11 and u = 70
+dynamic|read-committed|g|id = 2|2|id = 2; u = 20
+dynamic|read-committed|g|id in (1, 2, 7)|1 2|id = 1; id = 2; u = 20
+dynamic|read-committed|g|u = 20|2|id = 2; u = 20
+dynamic|read-committed|g|u = 70||
+dynamic|read-committed|g|u in (10, 20, 70)|1 2|id = 1; id = 2; u = 20
+dynamic|read-committed|c|a = 'x' and b = 1|1|a = 'x' and b = 1
+dynamic|read-committed|c|a = 'x' and b = 7||
+dynamic|read-committed|c|(a, b) in (('x', 1), ('y', 7))|1|a = 'x' and b = 1
+static|repeatable-read|p|id = 11|2|id = 11; id = 11 and u = 70
+static|repeatable-read|p|id = 7||id = 7
+static|repeatable-read|p|id in (11, 1)|2 1|id = 1; id = 11; id = 11 and u = 70; id = 1 and u = 70
+static|repeatable-read|p|id in (11, 7)|2|id = 11; id = 7; id = 11 and u = 70
+static|repeatable-read|p|id = 11 and u = 20|2|id = 11; id = 11 and u = 70
+static|repeatable-read|p|id = 11 and u = 70||id = 11; id = 11 and u = 70
+static|repeatable-read|p|(id, u) in ((11, 20), (1, 70))|2|id = 11; id = 11 and u = 70
+static|repeatable-read|g|id = 2|2|id = 2; u = 20
+static|repeatable-read|g|id in (1, 2, 7)|1 2|id = 1; id = 2; id = 7; u = 20
+static|repeatable-read|g|u = 20|2|id = 2; u = 20
+static|repeatable-read|g|u = 70||u = 70
+static|repeatable-read|g|u in (10, 20, 70)|1 2|id = 1; id = 2; u = 20; u = 70
+static|read-committed|p|id = 11|2|id = 11; id = 11 and u = 70
+static|read-committed|p|id = 7||
+static|read-committed|p|id in (11, 1)|2 1|id = 1; id = 11; id = 11 and u = 70; id = 1 and u = 70
+static|read-committed|p|id in (11, 7)|2|id = 11; id = 11 and u = 70
+static|read-committed|p|id = 11 and u = 20|2|id = 11; id = 11 and u = 70
+static|read-committed|p|id = 11 and u = 70||id = 11; id = 11 and u = 70
+static|read-committed|p|(id, u) in ((11, 20), (1, 70))|2|id = 11; id = 11 and u = 70
+static|read-committed|g|id = 2|2|id = 2; u = 20
+static|read-committed|g|id in (1, 2, 7)|1 2|id = 1; id = 2; u = 20
+static|read-committed|g|u = 20|2|id = 2; u = 20
+static|read-committed|g|u = 70||
+static|read-committed|g|u in (10, 20, 70)|1 2|id = 1; id = 2; u = 20

@@ -610,12 +610,14 @@ impl Session {
         // Every field is the statement's own, assigned in place: a handle
         // the previous statement already published is kept, not recounted.
         self.statement_kv_context.reset_lock_state();
+        let started = self.statement_observation.as_ref().map(|observation| observation.started);
         self.statement_kv_context.update(|context| {
             let tidb_kv::StatementKvContext {
                 caller_context: context_caller,
                 session_id,
                 killed: context_killed,
                 lock_expired: context_lock_expired,
+                process_start,
                 max_execution_deadline,
                 ru_details: context_ru,
                 exec_details: context_exec,
@@ -635,6 +637,7 @@ impl Session {
             *session_id = self.vars.connection_id;
             keep_or_set(context_killed, Some(killed));
             keep_or_set(context_lock_expired, lock_expired);
+            *process_start = started;
             *max_execution_deadline = None;
             keep_or_set(context_ru, Some(ru_details));
             keep_or_set(context_exec, Some(exec_details));

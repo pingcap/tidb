@@ -370,11 +370,13 @@ pub mod cluster_analyze_seam;
 use tidb_infoschema::tidb_decode_key::TidbDecodeKeySnapshot;
 
 /// Go `ExecStmt.Exec` immediately after `buildExecutor` and before
-/// `openExecutor`, once per statement: `checkMaxExecutionTimeExceeded`
+/// `openExecutor`, once per statement: `SetProcessInfo` with the timeout the
+/// statement's hints and variables give it, `checkMaxExecutionTimeExceeded`
 /// rejects a statement whose deadline passed while it was planned, then
 /// `breakpoint.Inject(a.Ctx, sessiontxn.BreakPointBeforeExecutorFirstRun)`.
 pub(crate) fn notify_before_executor_first_run(ctx: &StmtContext) -> Result<(), DriverError> {
     if ctx.claim_before_executor_first_run() {
+        select_lock::set_max_execution_deadline(ctx);
         select_lock::check_max_execution_time_exceeded(ctx)?;
         tidb_breakpoint::inject_stored_value(ctx.breakpoint_notify(), "beforeExecutorFirstRun");
     }

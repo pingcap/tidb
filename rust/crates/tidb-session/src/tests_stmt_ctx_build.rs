@@ -247,47 +247,24 @@ fn range_count_threshold_uses_session_snapshot_and_refreshes_after_set() {
 
 
 #[test]
-fn selected_record_keys_reach_the_owner_from_query_and_dml_contexts() {
-    use tidb_executor::select_lock::SelectLockExec;
+fn unchanged_keys_reach_the_owner_from_query_and_dml_contexts() {
     use tidb_sessionctx::select_lock::SelectedLockKeys;
-    use tidb_executor::TableDualExec;
-    use tidb_executor_internal_exec::Executor;
-    use tidb_executor_internal_exec::ExecutorMeta;
 
     let mut session = Session::new();
-    assert!(session
-        .statement_context(false)
-        .selected_lock_keys()
-        .is_none());
+    assert!(session.statement_context(false).selected_lock_keys().is_none());
     session.set_selected_lock_keys(Some(SelectedLockKeys::default()));
     for is_dml in [false, true] {
-        let context = session.statement_context(is_dml);
-        let selected = context
-            .selected_lock_keys()
-            .expect("owner installed collector");
-        let source = TableDualExec::new(ExecutorMeta::new(Default::default(), 0, 1, 1), 1);
-        let mut exec = SelectLockExec::new(
-            Box::new(source),
-            vec![Box::new(|_| Ok(Some(b"selected-record".to_vec())))],
-            selected,
-        );
-        let mut chunk = exec.new_chunk();
-        exec.open().unwrap();
-        exec.next(&mut chunk).unwrap();
-        assert!(session.take_selected_lock_keys().is_empty());
-        exec.next(&mut chunk).unwrap();
-        assert_eq!(
-            session.take_selected_lock_keys(),
-            [b"selected-record".to_vec()]
-        );
-        exec.close().unwrap();
+        let keys = session.statement_context(is_dml).selected_lock_keys().expect("owner installed collector");
+        keys.add_unchanged_key_for_lock(b"both".to_vec(), true);
+        keys.add_unchanged_key_for_lock(b"both".to_vec(), false);
+        keys.add_unchanged_key_for_lock(b"shared".to_vec(), true);
+        let taken = session.take_selected_locks();
+        assert_eq!(taken.unchanged, [b"both".to_vec()]);
+        assert_eq!(taken.unchanged_shared, [b"shared".to_vec()]);
+        assert!(session.take_selected_locks().unchanged.is_empty());
     }
     session.set_selected_lock_keys(None);
-    assert!(session
-        .statement_context(false)
-        .selected_lock_keys()
-        .is_none());
-    assert!(session.take_selected_lock_keys().is_empty());
+    assert!(session.statement_context(false).selected_lock_keys().is_none());
 }
 
 #[test]

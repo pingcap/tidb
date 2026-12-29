@@ -350,6 +350,36 @@ fn dml_max_execution_time_bounds_a_lock_wait() {
     holder.run("rollback").unwrap();
 }
 
+/// Go `getMaxExecutionDeadline`: the timeout is the one the statement's
+/// hints leave (`SessionVars.GetMaxExecutionTime`), so a locking read waits
+/// for a lock no longer than its own `MAX_EXECUTION_TIME` hint, and one whose
+/// hint is 0 waits past the session's `max_execution_time`.
+#[test]
+fn a_max_execution_time_hint_bounds_a_lock_wait() {
+    let mut holder = Session::new();
+    holder.run("create table locked (id int primary key, v int)").unwrap();
+    holder.run("insert into locked values (1, 1)").unwrap();
+    let domain = crate::domain::mock_store::domain_of(&holder).expect("a mock store session");
+    let mut waiter = domain.new_session().expect("a second session");
+    waiter.run("use test").unwrap();
+    holder.run("begin pessimistic").unwrap();
+    holder.run("select * from locked where id = 1 for update").unwrap();
+    for (variable, hint, lock_wait, code) in [(0, 200, 10, 3024), (200, 0, 1, 1205)] {
+        waiter.run(&format!("set innodb_lock_wait_timeout = {lock_wait}")).unwrap();
+        waiter.run(&format!("set max_execution_time = {variable}")).unwrap();
+        for condition in ["id = 1", "v = 1"] {
+            waiter.run("begin pessimistic").unwrap();
+            let started = Instant::now();
+            let sql = format!("select /*+ MAX_EXECUTION_TIME({hint}) */ * from locked where {condition} for update");
+            let error = waiter.run(&sql).unwrap_err().to_mysql_error();
+            assert!(started.elapsed() < Duration::from_secs(5), "{sql}: {:?}", started.elapsed());
+            assert_eq!(error.code, code, "{sql}: {}", error.message);
+            waiter.run("rollback").unwrap();
+        }
+    }
+    holder.run("rollback").unwrap();
+}
+
 /// Go `newLockCtx`'s `lockCtx.Killed = &SQLKiller.Signal`: `KILL QUERY`
 /// (the connection's `cancel_with`) interrupts a statement waiting on a
 /// pessimistic lock (1317) instead of leaving it to wait out

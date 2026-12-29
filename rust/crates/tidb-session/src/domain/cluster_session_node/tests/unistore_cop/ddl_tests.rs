@@ -7219,13 +7219,13 @@ fn plan_stats_load_timeout_marks_the_statement_and_caps_the_wait() {
     {
         let _assert =
             tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/planner/core/rule/assertSyncWaitFailed", "return(true)");
-        // Go's `MustExec` closes the result unread. Reading it would meet the
-        // real 1ms limit whenever the expensive-query ticker (100ms) fires.
-        let mut result = session
-            .node_conn()
-            .execute("select /*+ MAX_EXECUTION_TIME(1) */ * from test.t where c > 1")
-            .expect("the query runs");
-        result.source().close().expect("close");
+        // The failpoint panics on a wait that is not capped. A wait of that
+        // 1ms uses the statement's limit up: `ExecStmt.Exec` refuses it
+        // (`checkMaxExecutionTimeExceeded`) unless the load was faster.
+        match session.node_conn().execute("select /*+ MAX_EXECUTION_TIME(1) */ * from test.t where c > 1") {
+            Ok(mut result) => result.source().close().expect("close"),
+            Err(error) => assert_eq!(error.code, 3024, "{}", error.message),
+        }
     }
     rows(&mut session, "SET GLOBAL tidb_stats_load_pseudo_timeout = DEFAULT");
 }
