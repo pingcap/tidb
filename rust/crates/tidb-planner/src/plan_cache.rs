@@ -1399,6 +1399,10 @@ pub struct PlanCacheStmt {
     /// The schema version at which none of the tables' databases was
     /// read-only.
     writable_schema_version: std::sync::atomic::AtomicU64,
+    /// Whether an entry's rebuild evaluated an expression that needs the
+    /// executing statement (`a >= ? - ?`): [`Self::bind_cached_for_statement`]
+    /// has none, so it leaves the lookup to [`Self::bind_for_statement`].
+    rebuild_needs_statement: std::sync::atomic::AtomicBool,
 }
 
 /// What planning a statement for the plan cache warned of, for the statement
@@ -1469,6 +1473,7 @@ impl PlanCacheStmt {
             last_limit_values: tidb_goruntime::sync::Mutex::default(),
             resolved_tables: tidb_goruntime::sync::Mutex::default(),
             writable_schema_version: std::sync::atomic::AtomicU64::new(u64::MAX),
+            rebuild_needs_statement: std::sync::atomic::AtomicBool::new(false),
             cache_key: statement_key(current_database, &stmt.restore()).into(),
             table_names,
             contains_sequence_functions: crate::plan_cache_utils::statement_contains_sequence_functions(stmt),
@@ -1693,7 +1698,12 @@ impl PlanCacheStmt {
                     Err(failure) if failure.replan(ctx) => None,
                     // A context-free lookup leaves the entry for the bind
                     // that carries the statement.
-                    Err(_) => return Ok(None),
+                    Err(failure) => {
+                        if failure == crate::plan_cache_rebuild::CachedPlanBindFailure::NeedsStatement {
+                            self.rebuild_needs_statement.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        return Ok(None);
+                    }
                 }
             }
             None => None,
@@ -1959,6 +1969,9 @@ impl PlanCacheStmt {
         environment: &Arc<PreparedPlanCacheEnvironment>,
         statement: &Stmt,
     ) -> Option<PlanCacheExecution> {
+        if self.rebuild_needs_statement.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         self.bind_inner(
             hooks,
             cache,

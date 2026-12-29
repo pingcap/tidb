@@ -1585,7 +1585,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         // not change the schema version. Recheck the resolved targets on
         // every execution, including cache misses."
         let lookup_start = tidb_goruntime::time::Instant::now();
-        {
+        let cached = {
             let Ok(mut catalog) = self.plan_cache_catalog() else {
                 return Ok(None);
             };
@@ -1601,7 +1601,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
                 catalog = reopened;
             }
             let hooks = self.planning_hooks(&catalog);
-            if let Some(cached) = plan.bind_cached_for_statement(
+            plan.bind_cached_for_statement(
                 &*hooks,
                 self.plan_cache_rebuild(),
                 values,
@@ -1610,22 +1610,32 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
                 &crate::plan_cache_utils::plan_cache_dirty_tables(self),
                 &environment,
                 statement,
-            ) {
-                // Go `GetPlanFromPlanCache`'s hit arm (prepared label).
-                // `lookupPlanCache`'s defer observes the lookup duration on
-                // hits only, for the prepared and non-prepared paths alike.
-                tidb_planner_core_metrics::inc_plan_cache_hit(false);
-                tidb_planner_core_metrics::get_plan_cache_lookup_duration(
-                    self.plan_cache_rebuild().uses_instance(),
-                )
-                .observe(lookup_start.elapsed().as_secs_f64());
-                return Ok(Some(cached));
-            }
+            )
+        };
+        let execution = match cached {
+            Some(cached) => Ok(Some(cached)),
+            None => self.generate_new_plan(plan, values, &environment, statement, binding, None),
+        };
+        self.count_plan_cache_lookup(execution.as_ref().ok().and_then(Option::as_ref), false, lookup_start);
+        execution
+    }
+
+    /// Go `adjustCachedPlan`'s hit counter, or `generateNewPlan`'s miss
+    /// counter when no entry served the execution. `lookupPlanCache`'s defer
+    /// observes the lookup duration on hits only.
+    fn count_plan_cache_lookup(
+        &mut self,
+        execution: Option<&crate::plan_cache::PlanCacheExecution>,
+        non_prepared: bool,
+        lookup_start: tidb_goruntime::time::Instant,
+    ) {
+        if !execution.is_some_and(crate::plan_cache::PlanCacheExecution::cache_hit) {
+            tidb_planner_core_metrics::plan_cache_miss_counter(non_prepared).inc();
+            return;
         }
-        // Go's miss arm: the replan is recorded on the miss counter
-        // (plan_cache.go:366).
-        tidb_planner_core_metrics::plan_cache_miss_counter(false).inc();
-        self.generate_new_plan(plan, values, &environment, statement, binding, None)
+        tidb_planner_core_metrics::inc_plan_cache_hit(non_prepared);
+        tidb_planner_core_metrics::get_plan_cache_lookup_duration(self.plan_cache_rebuild().uses_instance())
+            .observe(lookup_start.elapsed().as_secs_f64());
     }
 
     /// Go `generateNewPlan`: a new plan over `statement`, the one a matched
@@ -1869,22 +1879,11 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
             )
         };
         let execution = match cached {
-            Some(execution) => {
-                // Go `GetPlanFromPlanCache`'s hit arm; `lookupPlanCache`'s
-                // defer observes the lookup duration on hits only.
-                tidb_planner_core_metrics::inc_plan_cache_hit(true);
-                tidb_planner_core_metrics::get_plan_cache_lookup_duration(
-                    self.plan_cache_rebuild().uses_instance(),
-                )
-                .observe(lookup_start.elapsed().as_secs_f64());
-                Some(execution)
-            }
-            None => {
-                // Go's miss arm re-plans; its miss counter records the replan.
-                tidb_planner_core_metrics::plan_cache_miss_counter(true).inc();
-                // A statement the cache cannot plan reports why on the
-                // ordinary path.
-                self.generate_new_plan(
+            Some(execution) => Some(execution),
+            // A statement the cache cannot plan reports why on the ordinary
+            // path.
+            None => self
+                .generate_new_plan(
                     &plan,
                     &parameterized.values,
                     &environment,
@@ -1893,9 +1892,9 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
                     Some(always_warn),
                 )
                 .ok()
-                .flatten()
-            }
+                .flatten(),
         };
+        self.count_plan_cache_lookup(execution.as_ref(), true, lookup_start);
         Ok(execution.map(|execution| (execution, requests)))
     }
 
