@@ -88,6 +88,7 @@ go_test(
         "//pkg/util/sem/compat",
         "//pkg/util/sem/v2:sem",
         "//pkg/util/sqlescape",
+        "//pkg/util/stringutil",
         "@com_github_lestrrat_go_jwx_v2//jwa",
         "@com_github_lestrrat_go_jwx_v2//jwk",
         "@com_github_lestrrat_go_jwx_v2//jws",

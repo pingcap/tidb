@@ -400,6 +400,191 @@ func TestCountAndNullableSum(t *testing.T) {
 	require.True(t, sumCol.IsNull(2))
 }
 
+func TestAvgFinalizesFromUpdatedSumAndCounts(t *testing.T) {
+	sctx := mock.NewContext()
+	sctx.GetSessionVars().ExecutorConcurrency = 2
+
+	// Schema: [0] delta_count(*), [1] delta_sum(b), [2] delta_count(b), [3] group_key,
+	// [4] mv_sum(b), [5] mv_count(b), [6] mv_count(*), [7] mv_avg(b).
+	ftInt := types.NewFieldType(mysql.TypeLonglong)
+	ftSum := types.NewFieldType(mysql.TypeNewDecimal)
+	ftSum.SetFlen(41)
+	ftSum.SetDecimal(0)
+	ftAvg := types.NewFieldType(mysql.TypeNewDecimal)
+	ftAvg.SetFlen(20)
+	ftAvg.SetDecimal(2)
+	fts := []*types.FieldType{ftInt, ftSum, ftInt, ftInt, ftSum, ftInt, ftInt, ftAvg}
+	chk := chunk.NewChunkWithCapacity(fts, 2)
+
+	chk.AppendInt64(0, 1)
+	chk.AppendMyDecimal(1, types.NewDecFromInt(5))
+	chk.AppendInt64(2, 1)
+	chk.AppendInt64(3, 1)
+	chk.AppendMyDecimal(4, types.NewDecFromInt(10))
+	chk.AppendInt64(5, 2)
+	chk.AppendInt64(6, 2)
+	// Deliberately make the stored AVG stale: the merger must not reconstruct state from it.
+	chk.AppendMyDecimal(7, types.NewDecFromInt(123))
+
+	chk.AppendInt64(0, -2)
+	chk.AppendMyDecimal(1, types.NewDecFromInt(-10))
+	chk.AppendInt64(2, -2)
+	chk.AppendInt64(3, 2)
+	chk.AppendMyDecimal(4, types.NewDecFromInt(10))
+	chk.AppendInt64(5, 2)
+	chk.AppendInt64(6, 2)
+	chk.AppendMyDecimal(7, types.NewDecFromInt(5))
+
+	src := newMockSource(sctx, fts, []*chunk.Chunk{chk})
+	countStarDesc, err := aggregation.NewAggFuncDesc(sctx.GetExprCtx(), ast.AggFuncCount, []expression.Expression{expression.NewOne()}, false)
+	require.NoError(t, err)
+	countArg := &expression.Column{Index: 2, RetType: ftInt}
+	countDesc, err := aggregation.NewAggFuncDesc(sctx.GetExprCtx(), ast.AggFuncCount, []expression.Expression{countArg}, false)
+	require.NoError(t, err)
+	sumArg := &expression.Column{Index: 1, RetType: ftSum}
+	sumDesc, err := aggregation.NewAggFuncDesc(sctx.GetExprCtx(), ast.AggFuncSum, []expression.Expression{sumArg}, false)
+	require.NoError(t, err)
+	avgArg := &expression.Column{Index: 4, RetType: ftSum}
+	avgDesc, err := aggregation.NewAggFuncDesc(sctx.GetExprCtx(), ast.AggFuncAvg, []expression.Expression{avgArg}, false)
+	require.NoError(t, err)
+
+	mergeExec := &Exec{
+		BaseExecutor: exec.NewBaseExecutor(sctx, nil, 0, src),
+		AggMappings: []Mapping{
+			{AggFunc: countStarDesc, ColID: []int{6}, DependencyColID: []int{0}},
+			{AggFunc: countDesc, ColID: []int{5}, DependencyColID: []int{2}},
+			{AggFunc: sumDesc, ColID: []int{4}, DependencyColID: []int{1, 5}},
+			{AggFunc: avgDesc, ColID: []int{7}, DependencyColID: []int{4, 5, 6}},
+		},
+		DeltaAggColCount: 3,
+		WorkerCnt:        2,
+	}
+	writer := &collectWriter{}
+	mergeExec.Writer = writer
+
+	require.NoError(t, mergeExec.Open(context.Background()))
+	outChk := exec.NewFirstChunk(mergeExec)
+	require.NoError(t, mergeExec.Next(context.Background(), outChk))
+	require.NoError(t, mergeExec.Close())
+
+	require.Len(t, writer.results, 1)
+	res := writer.results[0]
+	require.Len(t, res.RowOps, 2)
+	require.Equal(t, RowOpUpdate, res.RowOps[0].Tp)
+	require.Equal(t, RowOpDelete, res.RowOps[1].Tp)
+	require.Equal(t, "15", res.ComputedCols[4].GetDecimal(0).String())
+	require.Equal(t, int64(3), res.ComputedCols[5].GetInt64(0))
+	require.Equal(t, int64(3), res.ComputedCols[6].GetInt64(0))
+	require.Equal(t, "5.00", res.ComputedCols[7].GetDecimal(0).String())
+	require.True(t, res.ComputedCols[4].IsNull(1))
+	require.True(t, res.ComputedCols[7].IsNull(1))
+
+	t.Run("incompatible SUM and AVG types", func(t *testing.T) {
+		ftReal := types.NewFieldType(mysql.TypeDouble)
+		computed := map[int]int{4: 0, 5: 1, 6: 2}
+		childTypes := append([]*types.FieldType(nil), fts...)
+		for _, pair := range [][2]*types.FieldType{{ftInt, ftAvg}, {ftReal, ftAvg}, {ftSum, ftReal}} {
+			childTypes[4], childTypes[7] = pair[0], pair[1]
+			_, err := mergeExec.buildAvgMerger(mergeExec.AggMappings[3], computed, childTypes)
+			require.ErrorContains(t, err, "AVG SUM dependency type")
+		}
+	})
+
+	t.Run("output capacity is checked at row encoding", func(t *testing.T) {
+		// Use a target column that cannot hold the computed 5.00.
+		narrowAvgType := ftAvg.Clone()
+		narrowAvgType.SetFlen(2)
+		merger := avgMerger{
+			outputCols:            []int{0},
+			sumRef:                depRef{source: depFromComputed, idx: 4},
+			countExprRef:          depRef{source: depFromComputed, idx: 5},
+			countStarRef:          depRef{source: depFromComputed, idx: 6},
+			retTp:                 narrowAvgType,
+			divPrecisionIncrement: 4,
+		}
+		input := chunk.NewChunkWithCapacity([]*types.FieldType{narrowAvgType}, 1)
+		input.AppendNull(0)
+		output := make([]*chunk.Column, 1)
+		require.NoError(t, merger.mergeChunk(input, res.ComputedCols, output, nil))
+		require.Equal(t, "5.00", output[0].GetDecimal(0).String())
+
+		var datum types.Datum
+		chunkRowColDatum(output[0], 0, narrowAvgType, &datum)
+		_, err := datum.GetMysqlDecimal().ToBin(datum.Length(), datum.Frac())
+		require.ErrorIs(t, err, types.ErrOverflow)
+	})
+}
+
+func TestAvgFinalizesFromUpdatedRealSumAndCounts(t *testing.T) {
+	sctx := mock.NewContext()
+	sctx.GetSessionVars().ExecutorConcurrency = 2
+
+	// Schema: [0] delta_count(*), [1] delta_sum(x), [2] delta_count(x), [3] group_key,
+	// [4] mv_sum(x), [5] mv_count(x), [6] mv_count(*), [7] mv_avg(x).
+	ftInt := types.NewFieldType(mysql.TypeLonglong)
+	ftReal := types.NewFieldType(mysql.TypeDouble)
+	fts := []*types.FieldType{ftInt, ftReal, ftInt, ftInt, ftReal, ftInt, ftInt, ftReal}
+	chk := chunk.NewChunkWithCapacity(fts, 2)
+
+	chk.AppendInt64(0, 1)
+	chk.AppendFloat64(1, 4.0)
+	chk.AppendInt64(2, 1)
+	chk.AppendInt64(3, 1)
+	chk.AppendFloat64(4, 6.0)
+	chk.AppendInt64(5, 2)
+	chk.AppendInt64(6, 2)
+	chk.AppendFloat64(7, 99.0)
+
+	chk.AppendInt64(0, -1)
+	chk.AppendFloat64(1, -2.0)
+	chk.AppendInt64(2, -1)
+	chk.AppendInt64(3, 2)
+	chk.AppendFloat64(4, 6.0)
+	chk.AppendInt64(5, 2)
+	chk.AppendInt64(6, 2)
+	chk.AppendFloat64(7, 99.0)
+
+	src := newMockSource(sctx, fts, []*chunk.Chunk{chk})
+	countStarDesc, err := aggregation.NewAggFuncDesc(sctx.GetExprCtx(), ast.AggFuncCount, []expression.Expression{expression.NewOne()}, false)
+	require.NoError(t, err)
+	countArg := &expression.Column{Index: 2, RetType: ftInt}
+	countDesc, err := aggregation.NewAggFuncDesc(sctx.GetExprCtx(), ast.AggFuncCount, []expression.Expression{countArg}, false)
+	require.NoError(t, err)
+	sumArg := &expression.Column{Index: 1, RetType: ftReal}
+	sumDesc, err := aggregation.NewAggFuncDesc(sctx.GetExprCtx(), ast.AggFuncSum, []expression.Expression{sumArg}, false)
+	require.NoError(t, err)
+	avgArg := &expression.Column{Index: 4, RetType: ftReal}
+	avgDesc, err := aggregation.NewAggFuncDesc(sctx.GetExprCtx(), ast.AggFuncAvg, []expression.Expression{avgArg}, false)
+	require.NoError(t, err)
+
+	mergeExec := &Exec{
+		BaseExecutor: exec.NewBaseExecutor(sctx, nil, 0, src),
+		AggMappings: []Mapping{
+			{AggFunc: countStarDesc, ColID: []int{6}, DependencyColID: []int{0}},
+			{AggFunc: countDesc, ColID: []int{5}, DependencyColID: []int{2}},
+			{AggFunc: sumDesc, ColID: []int{4}, DependencyColID: []int{1}},
+			{AggFunc: avgDesc, ColID: []int{7}, DependencyColID: []int{4, 5, 6}},
+		},
+		DeltaAggColCount: 3,
+		WorkerCnt:        2,
+	}
+	writer := &collectWriter{}
+	mergeExec.Writer = writer
+
+	require.NoError(t, mergeExec.Open(context.Background()))
+	outChk := exec.NewFirstChunk(mergeExec)
+	require.NoError(t, mergeExec.Next(context.Background(), outChk))
+	require.NoError(t, mergeExec.Close())
+
+	require.Len(t, writer.results, 1)
+	res := writer.results[0]
+	require.Len(t, res.RowOps, 2)
+	require.Equal(t, RowOpUpdate, res.RowOps[0].Tp)
+	require.Equal(t, RowOpUpdate, res.RowOps[1].Tp)
+	require.InDelta(t, 10.0/3.0, res.ComputedCols[7].GetFloat64(0), 1e-12)
+	require.InDelta(t, 4.0, res.ComputedCols[7].GetFloat64(1), 1e-12)
+}
+
 func TestCountAndNonNullSumReal(t *testing.T) {
 	sctx := mock.NewContext()
 	sctx.GetSessionVars().ExecutorConcurrency = 2
@@ -897,6 +1082,132 @@ func TestRejectMinMaxForStage1(t *testing.T) {
 	}
 	err = mergeExec.Open(context.Background())
 	require.ErrorContains(t, err, "requires MinMaxRecompute metadata")
+}
+
+func TestMinMaxTextValueTypes(t *testing.T) {
+	text := types.NewFieldType(mysql.TypeBlob)
+	text.SetCharset("utf8mb4")
+	text.SetCollate("utf8mb4_bin")
+	text.SetFlen(65535)
+	medium := text.Clone()
+	medium.SetType(mysql.TypeMediumBlob)
+	medium.SetFlen(16777215)
+	require.NoError(t, validateMinMaxValueTypes(medium, text, text))
+	require.Error(t, validateMinMaxValueTypes(text, medium, medium))
+	require.Error(t, validateMinMaxValueTypes(medium, text, medium))
+	other := text.Clone()
+	other.SetCollate("utf8mb4_general_ci")
+	require.Error(t, validateMinMaxValueTypes(medium, other, other))
+	other = text.Clone()
+	other.SetCharset("utf8")
+	other.SetCollate("utf8_bin")
+	require.Error(t, validateMinMaxValueTypes(medium, other, other))
+	other = text.Clone()
+	other.SetFlen(100)
+	require.Error(t, validateMinMaxValueTypes(medium, other, other))
+	medium.SetCharset("binary")
+	medium.SetCollate("binary")
+	text.SetCharset("binary")
+	text.SetCollate("binary")
+	require.Error(t, validateMinMaxValueTypes(medium, text, text))
+}
+
+func TestMinMaxStringCollation(t *testing.T) {
+	for _, field := range []struct {
+		collation   string
+		replacement string
+	}{
+		{collation: "utf8mb4_general_ci", replacement: "A"},
+		{collation: "utf8mb4_bin", replacement: "a "},
+		{collation: "utf8mb4_0900_bin", replacement: "a"},
+		{collation: "binary", replacement: "a"},
+	} {
+		t.Run(field.collation, func(t *testing.T) {
+			for _, aggName := range []string{ast.AggFuncMin, ast.AggFuncMax} {
+				t.Run(aggName, func(t *testing.T) {
+					sctx := mock.NewContext()
+					ft := types.NewFieldType(mysql.TypeVarString)
+					ft.SetCharset("utf8mb4")
+					ft.SetCollate(field.collation)
+					if field.collation == "binary" {
+						ft.SetCharset("binary")
+					}
+					ftInt := types.NewFieldType(mysql.TypeLonglong)
+					fts := []*types.FieldType{ft, ftInt, ft, ftInt, ft, ftInt}
+					better, worse := "0", "z"
+					if aggName == ast.AggFuncMax {
+						better, worse = worse, better
+					}
+					rows := []struct {
+						old, added, removed         string
+						addedCnt, removedCnt, count int64
+						want                        string
+						recompute                   bool
+						binaryFast                  bool
+					}{
+						// Equal and add-dominant counts cannot prove the old bytes still exist.
+						{old: "a", added: field.replacement, removed: "a", addedCnt: 1, removedCnt: 1, count: 1, want: "a", recompute: true, binaryFast: true},
+						{old: "a", added: field.replacement, removed: "a", addedCnt: 2, removedCnt: 1, count: 2, want: "a", recompute: true, binaryFast: true},
+						{old: "a", added: field.replacement, removed: "a", addedCnt: 1, removedCnt: 2, count: 1, recompute: true},
+						// Positive net counts also cannot prove the added representative still exists.
+						{old: worse, added: "a", removed: "a", addedCnt: 2, removedCnt: 1, count: 2, want: "a", recompute: true, binaryFast: true},
+						{added: "a", removed: "a", addedCnt: 2, removedCnt: 1, count: 1, want: "a", recompute: true, binaryFast: true},
+						// Without deletions, a better addition remains safe to use directly.
+						{old: worse, added: field.replacement, addedCnt: 1, count: 2, want: field.replacement},
+						// A strictly better surviving addition can still take the fast path.
+						{old: "a", added: better, removed: "a", addedCnt: 1, removedCnt: 1, count: 1, want: better},
+						// The better candidate was also deleted, so it cannot replace the old value.
+						{old: "a", added: better, removed: better, addedCnt: 1, removedCnt: 1, count: 1, recompute: true},
+						{old: "a", added: worse, removed: worse, addedCnt: 1, removedCnt: 1, count: 1, want: "a"},
+						{old: "a", added: field.replacement, addedCnt: 1, count: 2, want: "a"},
+						{old: "a", removed: "a", removedCnt: 1}, // The group was deleted.
+						{count: 1},                              // The group contains only NULL values.
+						{added: field.replacement, addedCnt: 1, count: 1, want: field.replacement},
+					}
+					input := chunk.NewChunkWithCapacity(fts, len(rows))
+					var recomputeRows []int
+					for rowIdx, row := range rows {
+						for i, value := range []string{row.added, row.removed, row.old} {
+							if value == "" {
+								input.AppendNull(2 * i)
+							} else {
+								input.AppendString(2*i, value)
+							}
+						}
+						input.AppendInt64(1, row.addedCnt)
+						input.AppendInt64(3, row.removedCnt)
+						input.AppendInt64(5, row.count)
+						if row.recompute && !(field.collation == "binary" && row.binaryFast) {
+							recomputeRows = append(recomputeRows, rowIdx)
+						}
+					}
+					desc, err := aggregation.NewAggFuncDesc(sctx.GetExprCtx(), aggName,
+						[]expression.Expression{&expression.Column{Index: 0, RetType: ft}}, false)
+					require.NoError(t, err)
+					e := &Exec{
+						BaseExecutor:     exec.NewBaseExecutor(sctx, nil, 0),
+						AggMappings:      []Mapping{{ColID: []int{5}}},
+						DeltaAggColCount: 4,
+					}
+					merger, err := e.buildMinMaxMerger(0, Mapping{
+						AggFunc: desc, ColID: []int{4}, DependencyColID: []int{0, 1, 2, 3},
+					}, map[int]int{5: 0}, fts)
+					require.NoError(t, err)
+					workerData := &mergeWorkerData{minMaxMappingIdxToRows: make([][]int, 1)}
+					output := make([]*chunk.Column, 1)
+					require.NoError(t, merger.mergeChunk(input, []*chunk.Column{input.Column(5)}, output, workerData))
+					require.Equal(t, recomputeRows, workerData.minMaxMappingIdxToRows[0])
+					for rowIdx, row := range rows {
+						if output[0].IsNull(rowIdx) {
+							require.True(t, row.want == "" || (row.recompute && field.collation != "binary"), "row %d", rowIdx)
+						} else {
+							require.Equal(t, row.want, output[0].GetString(rowIdx), "row %d", rowIdx)
+						}
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestMinMaxBitMerge(t *testing.T) {

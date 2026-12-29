@@ -100,12 +100,11 @@ func TestColumnRangeTopNKeepsMaxEst(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, histOnly.MaxEst, histOnly.Est, "in-bucket range must report a worst case")
 
-	// The TopN value 25 adds 2000 exact rows, which must move all three bounds.
+	// The TopN value 25 adds 2000 exact rows to the estimate and to the worst case.
 	col := newMaxEstColumn(1, 25, 2000)
 	est, err := getColumnRowCount(sctx, col, ran, int64(col.TotalRowCount()), 0, false)
 	require.NoError(t, err)
 	require.InDelta(t, histOnly.Est+2000, est.Est, 1e-6)
-	require.InDelta(t, histOnly.MinEst+2000, est.MinEst, 1e-6)
 	require.InDelta(t, histOnly.MaxEst+2000, est.MaxEst, 1e-6)
 }
 

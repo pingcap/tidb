@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/failpoint"
 	backuppb "github.com/pingcap/kvproto/pkg/brpb"
 	"github.com/pingcap/kvproto/pkg/encryptionpb"
+	"github.com/pingcap/tidb/br/pkg/glue"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -37,12 +38,18 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/planner/util/coretestsdk"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/stretchr/testify/require"
 )
+
+// NewBRIEGlueForTest exposes the SQL BACKUP/RESTORE glue to external package tests.
+func NewBRIEGlueForTest(sctx sessionctx.Context) glue.Glue {
+	return &tidbGlue{se: sctx}
+}
 
 func TestGlueGetVersion(t *testing.T) {
 	g := tidbGlue{}
@@ -365,4 +372,53 @@ func TestBRIEBuilderOptions(t *testing.T) {
 		require.ErrorContains(t, builder.err, "parse storage URL query failed")
 		require.NotContains(t, builder.err.Error(), "private-context")
 	}
+
+	for _, scheme := range []string{"s3", "ks3", "oss"} {
+		for _, tc := range []struct{ kind, direction string }{
+			{"BACKUP", "TO"},
+			{"RESTORE", "FROM"},
+		} {
+			t.Run(tc.kind+"/"+scheme, func(t *testing.T) {
+				rawURL := scheme + "://bucket/prefix?access-key=FAKE_AK&secret-access-key=FAKE_SK&region=us-east-1"
+				stmt, err := p.ParseOneStmt(fmt.Sprintf("%s DATABASE * %s '%s'", tc.kind, tc.direction, rawURL), "", "")
+				require.NoError(t, err)
+				builder.err = nil
+				built := builder.buildBRIE(stmt.(*ast.BRIEStmt), schema)
+				require.NoError(t, builder.err)
+				e, ok := built.(*BRIEExec)
+				require.True(t, ok)
+				require.Equal(t, scheme+"://bucket/prefix", e.info.storage)
+				require.NotContains(t, e.info.query, "FAKE_AK")
+				require.NotContains(t, e.info.query, "FAKE_SK")
+				if tc.kind == "BACKUP" {
+					require.Equal(t, "FAKE_AK", e.backupCfg.S3.AccessKey)
+					require.Equal(t, "FAKE_SK", e.backupCfg.S3.SecretAccessKey)
+					require.Equal(t, "us-east-1", e.backupCfg.S3.Region)
+				} else {
+					require.Equal(t, "FAKE_AK", e.restoreCfg.S3.AccessKey)
+					require.Equal(t, "FAKE_SK", e.restoreCfg.S3.SecretAccessKey)
+					require.Equal(t, "us-east-1", e.restoreCfg.S3.Region)
+				}
+			})
+		}
+	}
+
+	// TOS credentials must be extracted for execution and redacted from BRIE display fields.
+	stmt, err = p.ParseOneStmt("BACKUP TABLE `a` TO 'tos://bucket/prefix?region=cn-beijing&access-key=ak-1&secret-access-key=private-secret&session-token=private-token'", "", "")
+	require.NoError(t, err)
+	builder.err = nil
+	exec = builder.buildBRIE(stmt.(*ast.BRIEStmt), schema)
+	require.NoError(t, builder.err)
+	e, ok = exec.(*BRIEExec)
+	require.True(t, ok)
+	require.Equal(t, "tos://bucket/prefix", e.backupCfg.Storage)
+	require.Equal(t, "tos://bucket/prefix", e.info.storage)
+	require.Equal(t, "cn-beijing", e.backupCfg.S3.Region)
+	require.Equal(t, "ak-1", e.backupCfg.S3.AccessKey)
+	require.Equal(t, "private-secret", e.backupCfg.S3.SecretAccessKey)
+	require.Equal(t, "private-token", e.backupCfg.S3.SessionToken)
+	require.NotContains(t, e.info.storage, "private-secret")
+	require.NotContains(t, e.info.storage, "private-token")
+	require.NotContains(t, e.info.query, "private-secret")
+	require.NotContains(t, e.info.query, "private-token")
 }

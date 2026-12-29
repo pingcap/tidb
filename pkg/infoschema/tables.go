@@ -248,6 +248,8 @@ const (
 	DataLockWaitsColumnSQLDigest = "SQL_DIGEST"
 	// DataLockWaitsColumnSQLDigestText is the name of the SQL_DIGEST_TEXT column of the DATA_LOCK_WAITS table.
 	DataLockWaitsColumnSQLDigestText = "SQL_DIGEST_TEXT"
+	// DataLockWaitsColumnRequestedLockMode is the requested lock mode reported by TiKV.
+	DataLockWaitsColumnRequestedLockMode = "REQUESTED_LOCK_MODE"
 )
 
 // The following variables will only be used when PD in the microservice mode.
@@ -768,7 +770,7 @@ var tableTiDBMViewsCols = []columnInfo{
 	{name: "MVIEW_ID", tp: mysql.TypeLonglong, size: 21, flag: mysql.NotNullFlag},
 	{name: "MVIEW_NAME", tp: mysql.TypeVarchar, size: 64, flag: mysql.NotNullFlag},
 	{name: "MVIEW_SQL_CONTENT", tp: mysql.TypeLongBlob, size: types.UnspecifiedLength, flag: mysql.NotNullFlag},
-	{name: "MVIEW_COMMENT", tp: mysql.TypeVarchar, size: 128},
+	{name: "MVIEW_COMMENT", tp: mysql.TypeVarchar, size: 2048},
 	{name: "MVIEW_MODIFY_TIME", tp: mysql.TypeDatetime, flag: mysql.NotNullFlag},
 	{name: "REFRESH_METHOD", tp: mysql.TypeVarchar, size: 32},
 	{name: "REFRESH_START", tp: mysql.TypeVarchar, size: 128},
@@ -1806,6 +1808,7 @@ var tableDataLockWaitsCols = []columnInfo{
 	{name: DataLockWaitsColumnCurrentHoldingTrxID, tp: mysql.TypeLonglong, size: 21, flag: mysql.NotNullFlag | mysql.UnsignedFlag, comment: "The transaction that's holding the lock and blocks the current transaction"},
 	{name: DataLockWaitsColumnSQLDigest, tp: mysql.TypeVarchar, size: 64, comment: "Digest of the SQL that's trying to acquire the lock"},
 	{name: DataLockWaitsColumnSQLDigestText, tp: mysql.TypeBlob, size: types.UnspecifiedLength, comment: "Digest of the SQL that's trying to acquire the lock"},
+	{name: DataLockWaitsColumnRequestedLockMode, tp: mysql.TypeVarchar, size: 4, comment: "Requested mode (S, X, or S->X); NULL when unavailable"},
 }
 
 var tableStatementsSummaryEvictedCols = []columnInfo{
@@ -2016,6 +2019,8 @@ const (
 	UniqueKeyType = "UNIQUE"
 	// ForeignKeyType is the string constant of Foreign Key.
 	ForeignKeyType = "FOREIGN KEY"
+	// CheckType is the string constant of CHECK.
+	CheckType = "CHECK"
 )
 
 const (

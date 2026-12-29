@@ -46,6 +46,7 @@ go_test(
         "//pkg/parser/mysql",
         "//pkg/parser/types",
         "//pkg/testkit",
+        "//pkg/testkit/testfailpoint",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
     ],

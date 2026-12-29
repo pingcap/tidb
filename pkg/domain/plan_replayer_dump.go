@@ -442,7 +442,10 @@ func dumpConfig(zw *zip.Writer) error {
 	if err != nil {
 		return errors.AddStack(err)
 	}
-	if err := toml.NewEncoder(cf).Encode(config.GetGlobalConfig()); err != nil {
+	cfg := *config.GetGlobalConfig()
+	// Exclude configured RU formulas from the exported plan replayer archive.
+	cfg.RUV2.RUFormula = config.DefaultRUFormula()
+	if err := toml.NewEncoder(cf).Encode(&cfg); err != nil {
 		return errors.AddStack(err)
 	}
 	return nil
@@ -819,7 +822,7 @@ func getStatsForTable(do *Domain, pair tableNamePair) (*util.JSONTable, error) {
 	if err != nil {
 		return nil, err
 	}
-	jt, err := h.DumpStatsToJSON(pair.DBName, tbl.Meta(), nil, true)
+	jt, err := h.Storage().DumpStatsToJSON(pair.DBName, tbl.Meta(), nil, true)
 	return jt, err
 }
 

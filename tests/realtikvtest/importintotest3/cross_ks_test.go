@@ -58,6 +58,7 @@ func TestOnUserKeyspace(t *testing.T) {
 	runtimes := realtikvtest.PrepareForCrossKSTest(t, "keyspace1")
 	userStore := runtimes["keyspace1"].Store
 	userTK := testkit.NewTestKit(t, userStore)
+	userTK.MustExec("set global tidb_cloud_storage_allowed_endpoints = '0.0.0.0'")
 	prepareAndUseDB("cross_ks", userTK)
 	userTK.MustExec("drop table if exists t;")
 	userTK.MustExec("create table t (a bigint, b varchar(100));")
@@ -154,6 +155,7 @@ func TestImportIntoOnUserKeyspaceWithDifferentNewCollation(t *testing.T) {
 	}, userKeyspace)
 	userStore := runtimes[userKeyspace].Store
 	userTK := testkit.NewTestKit(t, userStore)
+	userTK.MustExec("set global tidb_cloud_storage_allowed_endpoints = '0.0.0.0'")
 	userTK.MustQuery(`select variable_value from mysql.tidb where variable_name = 'new_collation_enabled'`).
 		Check(testkit.Rows("False"))
 	require.False(t, collate.NewCollationEnabled())
@@ -644,6 +646,7 @@ func TestCancelDanglingImportJobOnUserKeyspace(t *testing.T) {
 	runtimes := realtikvtest.PrepareForCrossKSTest(t, keyspaceName)
 	userStore := runtimes[keyspaceName].Store
 	userTK := testkit.NewTestKit(t, userStore)
+	userTK.MustExec("set global tidb_cloud_storage_allowed_endpoints = '127.0.0.1'")
 	cancelTK := testkit.NewTestKit(t, userStore)
 	sysKSTK := testkit.NewTestKit(t, kvstore.GetSystemStorage())
 	prepareAndUseDB("cross_ks_cancel", userTK)

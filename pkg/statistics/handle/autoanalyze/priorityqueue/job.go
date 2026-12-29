@@ -20,9 +20,10 @@ import (
 
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
+	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/exec"
 	"github.com/pingcap/tidb/pkg/statistics/handle/logutil"
 	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
+	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"go.uber.org/zap"
 )
 
@@ -62,10 +63,11 @@ type AnalysisJob interface {
 		sctx sessionctx.Context,
 	) (bool, string)
 
-	// Analyze executes the analyze statement within a transaction.
+	// Analyze executes the analyze statement within a transaction. It runs in the sessions of pool,
+	// and runs the statements through runner.
 	Analyze(
-		statsHandle statstypes.StatsHandle,
-		sysProcTracker sysproctrack.Tracker,
+		pool statsutil.SessionPool,
+		runner *exec.Runner,
 	) error
 
 	// SetWeight sets the weight of the job.

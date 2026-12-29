@@ -12,17 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !linux && !darwin && !freebsd
+// Package errors is a stub of github.com/cockroachdb/errors for analyzer tests.
+package errors
 
-package util
-
-import "syscall"
-
-// probeConnAlive is a fallback for platforms without a supported raw-socket
-// peek implementation (for example Windows). It reports "unknown" so callers
-// treat the connection as alive and never kill a running statement based on an
-// unavailable check. The probe still never touches the shared bufio.Reader, so
-// it cannot corrupt the connection read loop on these platforms either.
-func probeConnAlive(_ syscall.Conn) int {
-	return -1
-}
+// New returns an error.
+func New(string) error { return nil }

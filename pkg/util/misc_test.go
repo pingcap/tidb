@@ -15,7 +15,7 @@
 package util
 
 import (
-	"bytes"
+	"context"
 	"crypto/x509/pkix"
 	"testing"
 	"time"
@@ -29,12 +29,25 @@ import (
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/fastrand"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/stretchr/testify/assert"
 )
 
 func TestRunWithRetry(t *testing.T) {
+	t.Run("cancellation interrupts backoff", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		attempts := 0
+		start := time.Now()
+		err := RunWithRetryContext(ctx, 2, 10_000, func() (bool, error) {
+			attempts++
+			cancel()
+			return true, errors.New("retry")
+		})
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, 1, attempts)
+		assert.Less(t, time.Since(start), 5*time.Second)
+	})
 	t.Run("success", func(t *testing.T) {
 		cnt := 0
 		err := RunWithRetry(3, 1, func() (bool, error) {
@@ -145,13 +158,6 @@ func TestBasicFuncProcessInfo(t *testing.T) {
 	row3 := pi.ToRow(time.UTC)
 	assert.Equal(t, row, row3[:8])
 	assert.Equal(t, int64(0), row3[9])
-}
-
-func TestBasicFuncRandomBuf(t *testing.T) {
-	buf := fastrand.Buf(5)
-	assert.Len(t, buf, 5)
-	assert.False(t, bytes.Contains(buf, []byte("$")))
-	assert.False(t, bytes.Contains(buf, []byte{0}))
 }
 
 func TestToPB(t *testing.T) {

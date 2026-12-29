@@ -56,6 +56,8 @@ type Reader interface {
 	GetRUStats() (*RUStats, error)
 	GetResourceGroup(groupID int64) (*model.ResourceGroupInfo, error)
 	ListResourceGroups() ([]*model.ResourceGroupInfo, error)
+	GetAffinityTableGroup(groupID int64) (*model.AffinityTableGroupInfo, error)
+	ListAffinityTableGroups() ([]*model.AffinityTableGroupInfo, error)
 
 	GetMetasByDBID(dbID int64) ([]structure.HashPair, error)
 	GetGlobalID() (int64, error)

@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -168,6 +169,7 @@ func isFlashbackSupportedDDLAction(action model.ActionType) bool {
 	case model.ActionSetTiFlashReplica, model.ActionUpdateTiFlashReplicaStatus, model.ActionAlterPlacementPolicy,
 		model.ActionAlterTablePlacement, model.ActionAlterTablePartitionPlacement, model.ActionCreatePlacementPolicy,
 		model.ActionDropPlacementPolicy, model.ActionModifySchemaDefaultPlacement,
+		model.ActionCreateAffinityTableGroup, model.ActionDropAffinityTableGroup,
 		model.ActionAlterTableAttributes, model.ActionAlterTablePartitionAttributes:
 		return false
 	default:
@@ -211,6 +213,53 @@ func checkFlashbackMaterializedViews(ctx context.Context, se sessionctx.Context,
 		}
 		if len(rows) != 0 {
 			return errors.Errorf("Detected %s (ID: %d) in %s, can't do flashback", object.objectType, rows[0].GetInt64(0), snapshot)
+		}
+	}
+	return nil
+}
+
+// checkSystemSchemaDiff rejects a schema diff that modifies a system schema.
+func checkSystemSchemaDiff(t meta.Reader, diff *model.SchemaDiff, flashbackTSString string) error {
+	switch diff.Type {
+	case model.ActionCreateMaskingPolicy, model.ActionAlterMaskingPolicy, model.ActionDropMaskingPolicy:
+		// SchemaID of a masking policy diff is the policy ID, which is allocated
+		// independently of database IDs. Check the bound table instead.
+		return checkSystemSchemaTableID(t, diff.TableID, flashbackTSString)
+	}
+	if err := checkSystemSchemaID(t, diff.SchemaID, flashbackTSString); err != nil {
+		return err
+	}
+	if diff.Type == model.ActionRenameTables {
+		// SchemaID is the target schema of the first table only. The targets
+		// of the other tables are in AffectedOpts.
+		for _, opt := range diff.AffectedOpts {
+			if err := checkSystemSchemaID(t, opt.SchemaID, flashbackTSString); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkSystemSchemaTableID checks whether the table was in a system schema at
+// the flashback snapshot. A table that enters a system schema later does so by
+// a diff carrying that schema ID as a target, which checkSystemSchemaDiff
+// rejects.
+func checkSystemSchemaTableID(t meta.Reader, tableID int64, flashbackTSString string) error {
+	dbs, err := t.ListDatabases()
+	if err != nil {
+		return errors.Trace(err)
+	}
+	for _, dbInfo := range dbs {
+		if !filter.IsSystemSchema(dbInfo.Name.L) {
+			continue
+		}
+		tblInfo, err := t.GetTable(dbInfo.ID, tableID)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if tblInfo != nil {
+			return errors.Errorf("Detected modified system table during [%s, now), can't do flashback", flashbackTSString)
 		}
 	}
 	return nil
@@ -276,6 +325,7 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 	}
 
 	// If flashbackSchemaVersion not same as nowSchemaVersion, we should check all schema diffs during [flashbackTs, now).
+	var affinityDiffs flashbackAffinityDiffs
 	for i := flashbackSchemaVersion + 1; i <= nowSchemaVersion; i++ {
 		diff, err := t.GetSchemaDiff(i)
 		if err != nil {
@@ -287,10 +337,11 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 		if !isFlashbackSupportedDDLAction(diff.Type) {
 			return errors.Errorf("Detected unsupported DDL job type(%s) during [%s, now), can't do flashback", diff.Type.String(), flashbackTSString)
 		}
-		err = checkSystemSchemaID(flashbackSnapshotMeta, diff.SchemaID, flashbackTSString)
+		err = checkSystemSchemaDiff(flashbackSnapshotMeta, diff, flashbackTSString)
 		if err != nil {
 			return errors.Trace(err)
 		}
+		affinityDiffs.record(diff)
 	}
 
 	jobs, err := GetAllDDLJobs(ctx, se)
@@ -313,11 +364,48 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 	if err := checkFlashbackMaterializedViews(ctx, se, 0); err != nil {
 		return err
 	}
-	return checkFlashbackMaterializedViews(ctx, se, flashbackTS)
+	if err := checkFlashbackMaterializedViews(ctx, se, flashbackTS); err != nil {
+		return err
+	}
+	if flashbackSchemaVersion != nowSchemaVersion {
+		if err = checkFlashbackAffinityGroups(ctx, se, store, flashbackSnapshotMeta, t, flashbackTS, flashbackTSString, affinityDiffs); err != nil {
+			return err
+		}
+	}
+	return checkFlashbackAffinityTableGroups(flashbackSnapshotMeta, t, flashbackTSString)
+}
+
+// checkFlashbackAffinityTableGroups compares the group sets at both endpoints,
+// because the affinity groups in PD do not flash back with the metadata, and a
+// schema diff in between may be missing.
+func checkFlashbackAffinityTableGroups(snapshot, current meta.Reader, flashbackTSString string) error {
+	groupStates := func(m meta.Reader) (map[int64]model.SchemaState, error) {
+		groups, err := m.ListAffinityTableGroups()
+		states := make(map[int64]model.SchemaState, len(groups))
+		for _, group := range groups {
+			states[group.ID] = group.State
+		}
+		return states, errors.Trace(err)
+	}
+	before, err := groupStates(snapshot)
+	if err != nil {
+		return err
+	}
+	now, err := groupStates(current)
+	if err != nil {
+		return err
+	}
+	if !maps.Equal(before, now) {
+		return errors.Errorf("Detected affinity table group changes during [%s, now), can't do flashback", flashbackTSString)
+	}
+	return nil
 }
 
 func addToSlice(schema string, tableName string, tableID int64, flashbackIDs []int64) []int64 {
-	if filter.IsSystemSchema(schema) && !strings.HasPrefix(tableName, "stats_") && tableName != "gc_delete_range" {
+	// Policies bind to the user-table IDs restored by flashback. Their rows
+	// must return to the same snapshot, including policies deleted by DROP.
+	if filter.IsSystemSchema(schema) && !strings.HasPrefix(tableName, "stats_") &&
+		tableName != "gc_delete_range" && tableName != "tidb_masking_policy" {
 		flashbackIDs = append(flashbackIDs, tableID)
 	}
 	return flashbackIDs
@@ -795,8 +883,12 @@ func (w *worker) onFlashbackCluster(jobCtx *jobContext, job *model.Job) (ver int
 	case model.StateWriteOnly:
 		// TODO: Support flashback in unistore.
 		if inFlashbackTest {
+			ver, err = updateSchemaVersion(jobCtx, job)
+			if err != nil {
+				return ver, errors.Trace(err)
+			}
 			job.SchemaState = model.StateWriteReorganization
-			return updateSchemaVersion(jobCtx, job)
+			return ver, nil
 		}
 		// Split region by keyRanges, make sure no unrelated key ranges be locked.
 		splitRegionsByKeyRanges(w.workCtx, jobCtx.store, args.FlashbackKeyRanges)
@@ -856,9 +948,13 @@ func (w *worker) onFlashbackCluster(jobCtx *jobContext, job *model.Job) (ver int
 			return ver, errors.Trace(err)
 		}
 
+		ver, err = updateSchemaVersion(jobCtx, job)
+		if err != nil {
+			return ver, errors.Trace(err)
+		}
 		job.State = model.JobStateDone
 		job.SchemaState = model.StatePublic
-		return updateSchemaVersion(jobCtx, job)
+		return ver, nil
 	}
 	return ver, nil
 }

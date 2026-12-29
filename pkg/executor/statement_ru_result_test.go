@@ -135,7 +135,7 @@ func observeStatementRUCalibrationForTest(
 	testfailpoint.EnableCall(t, statementRUCalibrationFailpointForTest, func(
 		_ uint64,
 		stateName string,
-		cpuWork, scanBytes, netBytes, frontendCompileBytes, hashStateRows, joinOutputRows, writeStatement, operatorNum, writeKeys, writeBytes, crossAZNetBytes float64,
+		units ruv2.StmtUnits,
 	) {
 		state := statementRUCalibrationUnknown
 		switch stateName {
@@ -148,16 +148,7 @@ func observeStatementRUCalibrationForTest(
 		}
 		observe(statementRUCalibrationSnapshot{
 			State: state,
-			Units: ruv2.StmtUnits{
-				CPUWork:              cpuWork,
-				ScanBytes:            scanBytes,
-				NetBytes:             netBytes,
-				CrossAZNetBytes:      crossAZNetBytes,
-				FrontendCompileBytes: frontendCompileBytes,
-				HashStateRows:        hashStateRows,
-				JoinOutputRows:       joinOutputRows,
-				WriteStatement:       writeStatement, OperatorNum: operatorNum, WriteKeys: writeKeys, WriteBytes: writeBytes,
-			},
+			Units: units,
 		})
 	})
 }
@@ -191,7 +182,7 @@ func TestStatementRUResultFinalizationAndPublication(t *testing.T) {
 	require.Equal(t, int64(1), calibrationCount.Load())
 	require.Equal(t, statementRUCalibrationIncomplete, snapshot.State)
 	require.Equal(t, ruv2.StmtUnits{
-		OperatorNum:          2,
+		OperatorNum:          1,
 		ScanBytes:            10,
 		NetBytes:             20,
 		FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -239,7 +230,7 @@ func TestStatementRUResultProjectionCompleteness(t *testing.T) {
 		totalBefore := testutil.ToFloat64(metrics.RUV2Total)
 		fixture.stmt.RecordStatementRUFinalOutcome(true)
 		fixture.stmt.finishStatementRUForTest(nil)
-		require.InDelta(t, float64(37), testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
+		require.InDelta(t, float64(36), testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
 		require.Equal(t, statementRUCalibrationIncomplete, snapshot.State)
 		require.Zero(t, snapshot.Units.ScanBytes)
 		require.Equal(t, float64(20), snapshot.Units.NetBytes)
@@ -255,7 +246,7 @@ func TestStatementRUResultProjectionCompleteness(t *testing.T) {
 		totalBefore := testutil.ToFloat64(metrics.RUV2Total)
 		fixture.stmt.RecordStatementRUFinalOutcome(true)
 		fixture.stmt.finishStatementRUForTest(nil)
-		require.InDelta(t, float64(27), testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
+		require.InDelta(t, float64(26), testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
 		require.Equal(t, statementRUCalibrationIncomplete, snapshot.State)
 		require.Equal(t, float64(10), snapshot.Units.ScanBytes)
 		require.Zero(t, snapshot.Units.NetBytes)
@@ -271,7 +262,7 @@ func TestStatementRUResultProjectionCompleteness(t *testing.T) {
 		totalBefore := testutil.ToFloat64(metrics.RUV2Total)
 		fixture.stmt.RecordStatementRUFinalOutcome(true)
 		fixture.stmt.finishStatementRUForTest(nil)
-		require.InDelta(t, float64(37), testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
+		require.InDelta(t, float64(36), testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
 		require.Equal(t, statementRUCalibrationIncomplete, snapshot.State)
 		require.Zero(t, snapshot.Units.CPUWork)
 		require.Zero(t, snapshot.Units.ScanBytes)
@@ -447,6 +438,7 @@ func TestStatementRUResultValueContracts(t *testing.T) {
 				JoinOutputRows:       8,
 			},
 		}
+		calculator.recordOperatorUnits(statementRUTiDB, calculator.units)
 		finalized, ok := calculator.finalize()
 		require.True(t, ok)
 		require.Equal(t, ruv2.StmtResult{TotalRU: 65}, finalized.result)
@@ -641,7 +633,7 @@ func TestStatementRUResultValueContracts(t *testing.T) {
 		}, statementRUFieldNames(calculatorType))
 		unitsType := reflect.TypeOf(ruv2.StmtUnits{})
 		require.Equal(t, []string{
-			"WriteStatement", "OperatorNum", "WriteKeys", "WriteBytes",
+			"ExprUnits", "WriteStatement", "OperatorNum", "WriteKeys", "WriteBytes",
 			"CPUWork", "ScanBytes", "NetBytes", "CrossAZNetBytes", "FrontendCompileBytes", "HashStateRows", "JoinOutputRows",
 		}, statementRUFieldNames(unitsType))
 		resultType := reflect.TypeOf(ruv2.StmtResult{})
@@ -664,6 +656,12 @@ func requireStatementRUValueOnlyType(t *testing.T, valueType reflect.Type) {
 	t.Helper()
 	for i := range valueType.NumField() {
 		fieldType := valueType.Field(i).Type
+		// The report owns its overflow storage. Inspect the entry type just
+		// like the inline array; every other slice remains disallowed.
+		if valueType == reflect.TypeFor[statementRUFullReport]() && valueType.Field(i).Name == "overflow" {
+			require.Equal(t, reflect.TypeFor[[]statementRUReportEntry](), fieldType)
+			fieldType = fieldType.Elem()
+		}
 		if fieldType == reflect.TypeOf((*statementRUFullReport)(nil)) {
 			fieldType = fieldType.Elem()
 		}

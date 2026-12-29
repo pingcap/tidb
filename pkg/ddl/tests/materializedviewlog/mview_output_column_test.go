@@ -220,7 +220,7 @@ func TestMaterializedViewOutputLogModifyColumnBatchRollback(t *testing.T) {
 			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr", "1*return(1)")
 		}
 	})
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError", func(job *model.Job) {
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", func(job *model.Job) {
 		if job.Type == model.ActionMultiSchemaChange && job.ID == failedJobID.Load() {
 			observed.Store(true)
 		}
@@ -250,6 +250,7 @@ func TestMaterializedViewOutputLogModifyColumnBatchRollback(t *testing.T) {
 	historyJob, err := ddl.GetHistoryJobByID(tk.Session(), failedJobID.Load())
 	require.NoError(t, err)
 	require.Equal(t, model.JobStateRollbackDone, historyJob.State)
+	require.Nil(t, historyJob.BinlogInfo.MultipleTableInfos)
 	require.NotNil(t, historyJob.MultiSchemaInfo)
 	require.True(t, historyJob.MultiSchemaInfo.Revertible)
 	require.Len(t, historyJob.MultiSchemaInfo.SubJobs, 2)

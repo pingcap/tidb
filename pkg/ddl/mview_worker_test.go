@@ -16,6 +16,7 @@ package ddl
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	parser_types "github.com/pingcap/tidb/pkg/parser/types"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
@@ -127,26 +129,150 @@ func TestInitCreateMaterializedViewBuildSessionAppliesDefinitionDivPrecisionIncr
 	require.Equal(t, defaultVars.DivPrecisionIncrement, sessVars.DivPrecisionIncrement)
 }
 
-func TestAnalyzeMVColumnUsageGroupByAlias(t *testing.T) {
-	sel, err := parseSelectFromSQL("select a as k, count(1) from t group by k")
-	require.NoError(t, err)
-
-	usage, err := analyzeMVColumnUsage(sel, "a")
-	require.NoError(t, err)
-	require.Empty(t, usage.unsupportedReason)
-	require.Equal(t, []int{0}, usage.directOutputOffsets)
-	require.True(t, usage.isGroupKey)
+func TestInitCreateMaterializedViewBuildSessionReadOnlyAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		name, authorizedSchema, wantError string
+		invalidTimeZone                   bool
+		legacyCodec                       bool
+		version                           model.JobVersion
+	}{
+		{name: "Authorized", authorizedSchema: "test"},
+		{name: "LegacyOwnerRoundTripV1", authorizedSchema: "test", legacyCodec: true, version: model.JobVersion1},
+		{name: "LegacyOwnerRoundTripV2", authorizedSchema: "test", legacyCodec: true, version: model.JobVersion2},
+		{name: "MissingAuthorization"},
+		{name: "LegacyOwnerMissingAuthorization", legacyCodec: true},
+		{name: "DifferentSchema", authorizedSchema: "other", wantError: "read-only authorization does not match job schema"},
+		{name: "LegacyOwnerDifferentSchema", authorizedSchema: "other", legacyCodec: true, wantError: "read-only authorization does not match job schema"},
+		{name: "InitializationFailure", authorizedSchema: "test", invalidTimeZone: true, wantError: "invalid definition timezone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sessCtx := mock.NewContext()
+			defer privilege.WithInternalSchemaReadOnlyBypass(sessCtx, "previous")()
+			job := &model.Job{
+				Version:     tc.version,
+				SchemaName:  "test",
+				SessionVars: map[string]string{mviewBuildReadOnlySchemaKey: tc.authorizedSchema},
+				ReorgMeta:   &model.DDLReorgMeta{},
+			}
+			mviewTableInfo := &model.TableInfo{MaterializedView: &model.MaterializedViewInfo{
+				DefinitionDivPrecisionIncrement: 4,
+				DefinitionTimeZone:              model.TimeZoneLocation{Name: "UTC"},
+			}}
+			if tc.invalidTimeZone {
+				mviewTableInfo.MaterializedView.DefinitionTimeZone.Name = "invalid"
+			}
+			if tc.legacyCodec {
+				// The pre-fix owner knows these fields, but drops unknown top-level fields.
+				var legacyJob struct {
+					Version     model.JobVersion    `json:"version"`
+					SchemaName  string              `json:"schema_name"`
+					ReorgMeta   *model.DDLReorgMeta `json:"reorg_meta"`
+					SessionVars map[string]string   `json:"session_vars,omitempty"`
+				}
+				data, err := job.Encode(false)
+				require.NoError(t, err)
+				require.NoError(t, json.Unmarshal(data, &legacyJob))
+				data, err = json.Marshal(legacyJob)
+				require.NoError(t, err)
+				job = &model.Job{}
+				require.NoError(t, job.Decode(data))
+				require.Equal(t, tc.version, job.Version)
+			}
+			restore, err := initCreateMaterializedViewBuildSession(sessCtx, job, mviewTableInfo, "test")
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.Nil(t, restore)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.authorizedSchema == "test", privilege.CanWriteReadOnlySchema(sessCtx, "test"))
+				require.False(t, privilege.CanWriteReadOnlySchema(sessCtx, "other"))
+				restore()
+			}
+			require.False(t, privilege.CanWriteReadOnlySchema(sessCtx, "test"))
+			require.True(t, privilege.CanWriteReadOnlySchema(sessCtx, "previous"))
+		})
+	}
 }
 
-func TestAnalyzeMVColumnUsageWhereReferenceUnsupported(t *testing.T) {
-	sel, err := parseSelectFromSQL("select a, count(1) from t where b > 0 group by a")
-	require.NoError(t, err)
+func TestAnalyzeMVColumnUsageGroupKeys(t *testing.T) {
+	oldCol := &model.ColumnInfo{Name: ast.NewCIStr("a"), FieldType: *parser_types.NewFieldType(mysql.TypeLong)}
+	oldCol.AddFlag(mysql.NotNullFlag)
+	newCol := oldCol.Clone()
+	newCol.DelFlag(mysql.NotNullFlag)
+	for _, sql := range []string{
+		"select a as k, count(1) from t group by k",
+		"select a, count(1) from t group by 1",
+		"select a, count(c), count(1) from t where b > 0 and a > 0 group by a",
+	} {
+		sel, err := parseSelectFromSQL(sql, 0)
+		require.NoError(t, err)
+		checker := mvExprChangeChecker{changes: map[string]*mvColumnChange{"a": {oldCol: oldCol, newCol: newCol}}}
+		require.ErrorContains(t, checker.checkSelect(sel), "nullability of group keys", sql)
+	}
+}
 
-	usage, err := analyzeMVColumnUsage(sel, "b")
-	require.NoError(t, err)
-	require.Equal(t, "WHERE clause", usage.unsupportedReason)
-	require.Empty(t, usage.directOutputOffsets)
-	require.False(t, usage.isGroupKey)
+func TestAnalyzeMVColumnUsageScalarExpressions(t *testing.T) {
+	const query = "select a, count(c), count(1) from t where b > 0 and a > 0 group by a"
+	// Exercise expression positions independently of CREATE MV's current syntax restrictions.
+	const expressions = "select sum(abs(b)), count(1) from t where c > 0 and d > '0' group by length(a)"
+	for _, tc := range []struct {
+		name      string
+		sql       string
+		columns   []string
+		affected  bool
+		rejectCol string
+	}{
+		{"unreferenced", query, []string{"unused"}, false, ""},
+		{"filter", query, []string{"b"}, true, ""},
+		{"aggregate", query, []string{"c"}, true, ""},
+		{"multiple_columns", query, []string{"a", "b", "c"}, true, ""},
+		{"group_expression", expressions, []string{"a"}, true, "a"},
+		{"aggregate_expression", expressions, []string{"b"}, true, "b"},
+		{"unrelated_expressions", expressions, []string{"c"}, true, ""},
+		{"mixed_comparisons", expressions, []string{"c", "d"}, true, "c, d"},
+		{"null_predicates", "select count(1) from t where (a) is null or b is not null group by k", []string{"a", "b"}, true, ""},
+		{"null_expression", "select count(1) from t where abs(b) is null group by k", []string{"b"}, true, "b"},
+		{"signed_literals", "select count(1) from t where b > -1 and +(2) >= b group by k", []string{"b"}, true, ""},
+		{"integer_limits", "select count(1) from t where -9223372036854775808 <= b and b < +18446744073709551615 group by k", []string{"b"}, true, ""},
+		{"negative_overflow", "select count(1) from t where b > -9223372036854775809 group by k", []string{"b"}, true, "b"},
+		{"signed_decimal", "select count(1) from t where b > -1.5 group by k", []string{"b"}, true, "b"},
+		{"negated_column", "select count(1) from t where -b > 0 group by k", []string{"b"}, true, "b"},
+		{"signed_expression", "select count(1) from t where b > -(1 + 2) group by k", []string{"b"}, true, ""},
+		{"column_comparison", "select count(1) from t where a > b group by k", []string{"b"}, true, ""},
+		{"nested_arithmetic", "select count(1) from t where abs(a + b) - (a * b) > 0 group by k", []string{"a", "b"}, true, ""},
+		{"unsupported_child", "select count(1) from t where a + abs(b) > 0 group by k", []string{"a", "b"}, true, "a, b"},
+		{"unrelated_child", "select count(1) from t where a + abs(b) > 0 group by k", []string{"a"}, true, ""},
+		{"bare_predicate", "select count(1) from t where b group by k", []string{"b"}, true, "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sel, err := parseSelectFromSQL(tc.sql, 0)
+			require.NoError(t, err)
+			base := &model.TableInfo{Name: ast.NewCIStr("t")}
+			for i, name := range []string{"a", "b", "c", "d", "k", "unused"} {
+				base.Columns = append(base.Columns, &model.ColumnInfo{
+					ID: int64(i + 1), Offset: i, State: model.StatePublic, Name: ast.NewCIStr(name),
+					FieldType: *parser_types.NewFieldType(mysql.TypeLong),
+				})
+			}
+			changes := make(map[string]*mvColumnChange, len(tc.columns))
+			for _, name := range tc.columns {
+				col := model.FindColumnInfo(base.Columns, name)
+				changes[name] = &mvColumnChange{oldCol: col.Clone(), newCol: col}
+				col.FieldType = *parser_types.NewFieldType(mysql.TypeLonglong)
+			}
+			checker := mvExprChangeChecker{changes: changes, op: "MODIFY COLUMN", viewName: "mv"}
+			err = checker.checkSelect(sel)
+			if err == nil {
+				err = checker.checkPredicate(mock.NewContext(), &ast.TableName{Name: base.Name}, base, sel)
+			}
+			if tc.rejectCol != "" {
+				require.ErrorContains(t, err, "on column "+tc.rejectCol+" may change")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.affected, checker.affected)
+		})
+	}
 }
 
 func TestFieldTypeForMVRelatedColumnClearsBaseOnlyFlags(t *testing.T) {
@@ -167,17 +293,6 @@ func TestFieldTypeForMVRelatedColumnClearsBaseOnlyFlags(t *testing.T) {
 	require.False(t, mysql.HasOnUpdateNowFlag(newFieldType.GetFlag()))
 	require.False(t, mysql.HasPreventNullInsertFlag(newFieldType.GetFlag()))
 	require.Zero(t, newFieldType.GetFlag()&mysql.GeneratedColumnFlag)
-}
-
-func TestAnalyzeMVColumnUsageGroupByOrdinal(t *testing.T) {
-	sel, err := parseSelectFromSQL("select a, count(1) from t group by 1")
-	require.NoError(t, err)
-
-	usage, err := analyzeMVColumnUsage(sel, "a")
-	require.NoError(t, err)
-	require.Empty(t, usage.unsupportedReason)
-	require.Equal(t, []int{0}, usage.directOutputOffsets)
-	require.True(t, usage.isGroupKey)
 }
 
 func TestUpdateMaterializedViewBaseInfoOnCreateMissingBaseTable(t *testing.T) {
@@ -552,6 +667,25 @@ func TestInitMViewSession(t *testing.T) {
 		require.True(t, keep)
 		require.Equal(t, expected, value, name)
 	}
+
+	definition := &model.MaterializedViewInfo{DefinitionTimeZone: model.TimeZoneLocation{Name: "UTC"}}
+	restore, err = InitMViewSession(sessVars, definition, "mv_db", "mv_group")
+	require.NoError(t, err)
+	require.Equal(t, vardef.DefDivPrecisionIncrement, sessVars.DivPrecisionIncrement)
+	value, keep, err := sessVars.GetSessionStatesSystemVar(vardef.DivPrecisionIncrement)
+	require.NoError(t, err)
+	require.True(t, keep)
+	require.Equal(t, "0", value)
+	require.NoError(t, workerVars.SetSystemVar(vardef.DivPrecisionIncrement, value))
+	require.Equal(t, sessVars.DivPrecisionIncrement, workerVars.DivPrecisionIncrement)
+	restore()
+	require.Equal(t, 2, sessVars.DivPrecisionIncrement)
+
+	definition.DefinitionDivPrecisionIncrement = int(variable.GetSysVar(vardef.DivPrecisionIncrement).MaxValue) + 1
+	restore, err = InitMViewSession(sessVars, definition, "mv_db", "mv_group")
+	require.ErrorContains(t, err, "invalid maintenance numeric metadata")
+	require.Nil(t, restore)
+	require.Equal(t, 2, sessVars.DivPrecisionIncrement)
 }
 
 func TestFormatSQLMode(t *testing.T) {

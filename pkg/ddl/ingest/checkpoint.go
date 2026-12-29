@@ -175,6 +175,7 @@ type CheckpointManager struct {
 
 	// Derived and unchanged after the initialization.
 	instanceAddr     string
+	allowLocalResume bool
 	localDataIsValid bool
 
 	// Live in memory.
@@ -214,27 +215,30 @@ func newCheckpointManagerWithStorage(
 	physicalID int64,
 	localStoreDir string,
 	pdCli pd.Client,
+	allowLocalResume bool,
 ) (*CheckpointManager, error) {
 	instanceAddr := InstanceAddr()
 	ctx2, cancel := context.WithCancel(ctx)
 	logger := logutil.DDLIngestLogger().With(zap.Int64("physicalID", physicalID))
 
 	cm := &CheckpointManager{
-		ctx:           ctx2,
-		cancel:        cancel,
-		storage:       storage,
-		localStoreDir: localStoreDir,
-		pdCli:         pdCli,
-		logger:        logger,
-		checkpoints:   make(map[int]*taskCheckpoint, 16),
-		mu:            sync.Mutex{},
-		instanceAddr:  instanceAddr,
-		physicalID:    physicalID,
-		updaterWg:     sync.WaitGroup{},
-		updaterCh:     make(chan chan struct{}),
+		ctx:              ctx2,
+		cancel:           cancel,
+		storage:          storage,
+		localStoreDir:    localStoreDir,
+		pdCli:            pdCli,
+		logger:           logger,
+		checkpoints:      make(map[int]*taskCheckpoint, 16),
+		mu:               sync.Mutex{},
+		instanceAddr:     instanceAddr,
+		allowLocalResume: allowLocalResume,
+		physicalID:       physicalID,
+		updaterWg:        sync.WaitGroup{},
+		updaterCh:        make(chan chan struct{}),
 	}
 	err := cm.resumeOrInitCheckpoint()
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	cm.updaterWg.Add(1)
@@ -261,7 +265,7 @@ func NewCheckpointManager(
 		physicalID: physicalID,
 	}
 
-	return newCheckpointManagerWithStorage(ctx, storage, physicalID, localStoreDir, pdCli)
+	return newCheckpointManagerWithStorage(ctx, storage, physicalID, localStoreDir, pdCli, true)
 }
 
 // NewCheckpointManagerForDistTask creates a new checkpoint manager with distributed task storage
@@ -280,7 +284,7 @@ func NewCheckpointManagerForDistTask(
 		subtaskID:  subtaskID,
 	}
 
-	return newCheckpointManagerWithStorage(ctx, storage, physicalID, localStoreDir, pdCli)
+	return newCheckpointManagerWithStorage(ctx, storage, physicalID, localStoreDir, pdCli, false)
 }
 
 // InstanceAddr returns the string concat with instance address and temp-dir.
@@ -517,13 +521,18 @@ func (s *CheckpointManager) resumeOrInitCheckpoint() error {
 
 		s.importedKeyLowWatermark = cp.GlobalSyncKey
 		s.importedKeyCnt = cp.GlobalKeyCount
+		s.flushedKeyLowWatermark = cp.GlobalSyncKey
+		s.flushedKeyCnt = cp.GlobalKeyCount
 		s.ts = cp.TS
-		folderNotEmpty := util.FolderNotEmpty(s.localStoreDir)
-		if folderNotEmpty &&
-			(s.instanceAddr == cp.InstanceAddr || cp.InstanceAddr == "" /* initial state */) {
-			s.localDataIsValid = true
-			s.flushedKeyLowWatermark = cp.LocalSyncKey
-			s.flushedKeyCnt = cp.LocalKeyCount
+		folderNotEmpty := false
+		if s.allowLocalResume {
+			folderNotEmpty = util.FolderNotEmpty(s.localStoreDir)
+			if folderNotEmpty &&
+				(s.instanceAddr == cp.InstanceAddr || cp.InstanceAddr == "" /* initial state */) {
+				s.localDataIsValid = true
+				s.flushedKeyLowWatermark = cp.LocalSyncKey
+				s.flushedKeyCnt = cp.LocalKeyCount
+			}
 		}
 		s.logger.Info("resume checkpoint",
 			zap.String("flushed key low watermark", hex.EncodeToString(s.flushedKeyLowWatermark)),
@@ -531,6 +540,7 @@ func (s *CheckpointManager) resumeOrInitCheckpoint() error {
 			zap.Int64("physical table ID", cp.PhysicalID),
 			zap.String("previous instance", cp.InstanceAddr),
 			zap.String("current instance", s.instanceAddr),
+			zap.Bool("allow local resume", s.allowLocalResume),
 			zap.Bool("folder is empty", !folderNotEmpty))
 		return nil
 	}

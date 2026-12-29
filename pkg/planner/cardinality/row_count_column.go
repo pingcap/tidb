@@ -256,11 +256,10 @@ func betweenRowCountOnColumn(sctx planctx.PlanContext, c *statistics.Column, l, 
 	if c.StatsVer <= statistics.Version1 {
 		return histBetweenCnt
 	}
-	// The TopN rows inside the range are exact, so they shift all three estimates equally.
-	// Adding them to Est alone would leave MaxEst below Est, and the later Clamp would then
-	// discard the histogram's worst case.
 	topNCnt := float64(c.TopN.BetweenCount(sctx, lowEncoded, highEncoded))
-	histBetweenCnt.AddAll(topNCnt)
+	// The histogram excludes TopN values, which also contribute to the upper bound.
+	histBetweenCnt.Est += topNCnt
+	histBetweenCnt.MaxEst += topNCnt
 	return histBetweenCnt
 }
 
@@ -353,6 +352,7 @@ func getPseudoRowCountWithPartialStats(sctx planctx.PlanContext, coll *statistic
 		maxCount += corrSelectivity * tableRowCount
 	}
 	totalCount = mathutil.Clamp(totalCount, 1, tableRowCount)
+	// Disjoint ranges can share a histogram bucket's skew allowance.
 	maxCount = mathutil.Clamp(maxCount, totalCount, tableRowCount)
 	return totalCount, maxCount, nil
 }

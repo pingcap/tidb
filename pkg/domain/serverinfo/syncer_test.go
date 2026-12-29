@@ -33,9 +33,13 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/keyspace"
+	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/testkit/testsetup"
 	util2 "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/etcd"
+	"github.com/pingcap/tidb/pkg/util/versioninfo"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/tests/v3/integration"
@@ -89,6 +93,8 @@ func TestTopology(t *testing.T) {
 	require.Equal(t, "bar", v)
 	selfInfo := info.GetLocalServerInfo()
 	require.True(t, selfInfo.SchemaReadOnly)
+	require.True(t, selfInfo.StorageClassInterval)
+	require.False(t, selfInfo.AffinityTableGroup)
 	require.Equal(t, selfInfo.ToTopologyInfo(), *topology)
 
 	nonTTLKey := fmt.Sprintf("%s/%s:%v/info", TopologyInformationPath, selfInfo.IP, selfInfo.Port)
@@ -731,6 +737,67 @@ func TestStatusEndpointClaim(t *testing.T) {
 		close(exitCh)
 		require.True(t, isExitRequested(exitCh))
 	})
+
+	t.Run("server info sync loop cancels an in-flight restart", func(t *testing.T) {
+		faultClient, err := cluster.NewClientV3(0)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, faultClient.Close()) })
+		loopCtx, cancelLoop := context.WithCancel(ctx)
+		defer cancelLoop()
+		syncer := NewCrossKSSyncer("restart-cancel", func() uint64 { return 0 }, faultClient, nil, "tenant")
+		require.NoError(t, syncer.NewSessionAndStoreServerInfo(loopCtx))
+		defer syncer.RevokeSession()
+		syncer.session.Orphan()
+
+		started, unblock := make(chan struct{}), make(chan struct{})
+		faultClient.Lease = &blockingGrantLease{Lease: faultClient.Lease, started: started, unblock: unblock}
+		exitCh, done := make(chan struct{}), make(chan struct{})
+		stop := sync.OnceFunc(func() {
+			close(exitCh)
+			cancelLoop()
+		})
+		defer func() {
+			stop()
+			// Let a broken restart finish so a regression cannot leak the worker.
+			close(unblock)
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("server info sync loop did not finish cleanup")
+			}
+		}()
+		go func() {
+			defer close(done)
+			syncer.ServerInfoSyncLoop(loopCtx, nil, exitCh)
+		}()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("server info restart did not reach lease grant")
+		}
+		stop()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("shutdown did not cancel the in-flight server info restart")
+		}
+	})
+}
+
+type blockingGrantLease struct {
+	clientv3.Lease
+	started chan struct{}
+	unblock <-chan struct{}
+}
+
+func (lease *blockingGrantLease) Grant(ctx context.Context, _ int64) (*clientv3.LeaseGrantResponse, error) {
+	close(lease.started)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-lease.unblock:
+		return nil, context.Canceled
+	}
 }
 
 type claimRecorder struct {
@@ -1158,6 +1225,21 @@ func TestCleanupStaleServerAndOwnerInfo(t *testing.T) {
 	}
 }
 
+func TestCrossKeyspaceSyncerPreservesServerStartTime(t *testing.T) {
+	gauge := metrics.ServerInfo.WithLabelValues(mysql.TiDBReleaseVersion, versioninfo.TiDBGitHash)
+	original := testutil.ToFloat64(gauge)
+	t.Cleanup(func() { gauge.Set(original) })
+	gauge.Set(0)
+	primary := NewSyncer("primary", func() uint64 { return 1 }, nil, nil)
+	require.Equal(t, float64(primary.GetLocalServerInfo().StartTimestamp), testutil.ToFloat64(gauge))
+
+	// Model a process that has been running longer than the virtual runtime.
+	earlier := float64(primary.GetLocalServerInfo().StartTimestamp - 60)
+	gauge.Set(earlier)
+	NewCrossKSSyncer("virtual", func() uint64 { return 0 }, nil, nil, "tenant")
+	require.Equal(t, earlier, testutil.ToFloat64(gauge))
+}
+
 func TestAssumedServerInfoSyncer(t *testing.T) {
 	if kerneltype.IsClassic() {
 		t.Skip("only for nextgen kernel")
@@ -1206,4 +1288,87 @@ func TestCanServeTiDBRPC(t *testing.T) {
 	require.True(t, syncer.GetLocalServerInfo().IsDisableRPC())
 	plain := NewSyncer("tidb", func() uint64 { return 1 }, nil, nil)
 	require.False(t, plain.GetLocalServerInfo().IsDisableRPC())
+}
+
+func TestUpdateServerLabelTriggersTopologySync(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("integration.NewClusterV3 will create file contains a colon which is not allowed on Windows")
+	}
+	integration.BeforeTestExternal(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cluster := integration.NewClusterV3(t, &integration.ClusterConfig{Size: 1})
+	defer cluster.Terminate(t)
+
+	client := cluster.RandClient()
+
+	bak := config.GetGlobalConfig()
+	t.Cleanup(func() {
+		config.StoreGlobalConfig(bak)
+	})
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.AdvertiseAddress = "127.0.0.1"
+		conf.Port = 4000
+		conf.Labels = map[string]string{}
+	})
+
+	syncer := NewSyncer("label-topology-sync", func() uint64 { return 1 }, client, nil)
+	defer syncer.RevokeSession()
+
+	require.NoError(t, syncer.NewSessionAndStoreServerInfo(ctx))
+	require.NoError(t, syncer.NewTopologySessionAndStoreServerInfo(ctx))
+
+	topology, err := syncer.getTopologyFromEtcd(ctx)
+	require.NoError(t, err)
+	require.Empty(t, topology.Labels)
+
+	exitCh := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		syncer.TopologySyncLoop(exitCh)
+	}()
+	defer func() {
+		close(exitCh)
+		wg.Wait()
+		if syncer.topologySession != nil {
+			_ = syncer.topologySession.Close()
+		}
+	}()
+
+	firstLabels := map[string]string{"cidr": "10.0.0.0/24", "zone": "us-east-1a"}
+	require.NoError(t, syncer.UpdateServerLabel(ctx, firstLabels))
+	require.Eventually(t, func() bool {
+		topo, getErr := syncer.getTopologyFromEtcd(ctx)
+		if getErr != nil {
+			return false
+		}
+		return len(topo.Labels) == len(firstLabels) &&
+			topo.Labels["cidr"] == firstLabels["cidr"] &&
+			topo.Labels["zone"] == firstLabels["zone"]
+	}, 5*time.Second, 20*time.Millisecond)
+
+	updatedLabels := map[string]string{"cidr": "10.0.1.0/24", "group": "g1"}
+	expectedLabels := map[string]string{"cidr": "10.0.1.0/24", "zone": "us-east-1a", "group": "g1"}
+	require.NoError(t, syncer.UpdateServerLabel(ctx, updatedLabels))
+	require.Eventually(t, func() bool {
+		topo, getErr := syncer.getTopologyFromEtcd(ctx)
+		if getErr != nil {
+			return false
+		}
+		return len(topo.Labels) == len(expectedLabels) &&
+			topo.Labels["cidr"] == expectedLabels["cidr"] &&
+			topo.Labels["zone"] == expectedLabels["zone"] &&
+			topo.Labels["group"] == expectedLabels["group"]
+	}, 5*time.Second, 20*time.Millisecond)
+
+	// Without TopologySyncLoop or topologySession, repeated label updates must not block or panic.
+	syncerNoLoop := NewSyncer("no-topo-loop", func() uint64 { return 2 }, client, nil)
+	defer syncerNoLoop.RevokeSession()
+	require.NoError(t, syncerNoLoop.NewSessionAndStoreServerInfo(ctx))
+	require.NoError(t, syncerNoLoop.UpdateServerLabel(ctx, map[string]string{"k": "v1"}))
+	require.NoError(t, syncerNoLoop.UpdateServerLabel(ctx, map[string]string{"k": "v2"}))
 }

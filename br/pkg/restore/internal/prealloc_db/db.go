@@ -106,7 +106,10 @@ func (db *DB) ExecDDL(ctx context.Context, ddlJob *model.Job) error {
 		return nil
 	}
 
-	if tableInfo != nil {
+	// ALTER DATABASE READ ONLY and charset/collation changes may omit the database
+	// name, so replay them in the recorded schema even without table metadata.
+	if tableInfo != nil || ddlJob.Type == model.ActionModifySchemaReadOnly ||
+		ddlJob.Type == model.ActionModifySchemaCharsetAndCollate {
 		switchDBSQL := fmt.Sprintf("use %s;", utils.EncloseName(ddlJob.SchemaName))
 		err = db.se.Execute(ctx, switchDBSQL)
 		if err != nil {

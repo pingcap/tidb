@@ -247,6 +247,41 @@ func TestTableInfoCloneStorageClassTransitions(t *testing.T) {
 	require.Equal(t, StorageClassTierIA, tblInfo.Partition.Definitions[0].StorageClassTransitions[0].Tier)
 }
 
+func TestTableInfoCloneConstraints(t *testing.T) {
+	require.Nil(t, (&TableInfo{}).Clone().Constraints)
+
+	tblInfo := &TableInfo{
+		Name: ast.NewCIStr("base"),
+		Constraints: []*ConstraintInfo{
+			{
+				ID:             1,
+				Name:           ast.NewCIStr("base_chk_1"),
+				Table:          ast.NewCIStr("base"),
+				ConstraintCols: []ast.CIStr{ast.NewCIStr("a")},
+				Enforced:       true,
+				ExprString:     "a > 0",
+				State:          StatePublic,
+			},
+			nil,
+		},
+	}
+
+	cloned := tblInfo.Clone()
+	require.Len(t, cloned.Constraints, 2)
+	require.Nil(t, cloned.Constraints[1])
+	require.NotSame(t, tblInfo.Constraints[0], cloned.Constraints[0])
+
+	cloned.Constraints[0].Name = ast.NewCIStr("renamed_chk")
+	cloned.Constraints[0].Table = ast.NewCIStr("other")
+	cloned.Constraints[0].Enforced = false
+	cloned.Constraints[0].ConstraintCols[0] = ast.NewCIStr("b")
+
+	require.Equal(t, "base_chk_1", tblInfo.Constraints[0].Name.O)
+	require.Equal(t, "base", tblInfo.Constraints[0].Table.O)
+	require.True(t, tblInfo.Constraints[0].Enforced)
+	require.Equal(t, "a", tblInfo.Constraints[0].ConstraintCols[0].O)
+}
+
 func TestMaterializedViewInfoClone(t *testing.T) {
 	info := &MaterializedViewInfo{
 		BaseTableIDs:                    []int64{1, 2},
@@ -310,4 +345,35 @@ func TestTTLDefaultJobInterval(t *testing.T) {
 	d, err = duration.ParseDuration(OldDefaultTTLJobInterval)
 	require.NoError(t, err)
 	require.Equal(t, time.Hour, d)
+}
+
+func TestPartitionIDsInDDLToIgnore(t *testing.T) {
+	dropPI := &PartitionInfo{
+		DDLAction:           ActionDropTablePartition,
+		DroppingDefinitions: []PartitionDefinition{{ID: 101}, {ID: 102}},
+	}
+	require.Equal(t, []int64{101, 102}, dropPI.IDsInDDLToIgnore())
+
+	for _, action := range []ActionType{
+		ActionReorganizePartition,
+		ActionRemovePartitioning,
+		ActionAlterTablePartitioning,
+	} {
+		// Before visibility switch (StateDeleteOnly/WriteOnly/WriteReorganization), DroppingDefinitions are still live.
+		pi := &PartitionInfo{
+			DDLAction:           action,
+			DDLState:            StateDeleteOnly,
+			DroppingDefinitions: []PartitionDefinition{{ID: 101}, {ID: 102}},
+		}
+		require.Nil(t, pi.IDsInDDLToIgnore())
+
+		pi.DDLState = StateWriteReorganization
+		require.Nil(t, pi.IDsInDDLToIgnore())
+
+		pi.DDLState = StateDeleteReorganization
+		require.Equal(t, []int64{101, 102}, pi.IDsInDDLToIgnore())
+
+		pi.DDLState = StatePublic
+		require.Equal(t, []int64{101, 102}, pi.IDsInDDLToIgnore())
+	}
 }

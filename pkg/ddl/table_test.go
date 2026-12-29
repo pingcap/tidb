@@ -875,6 +875,52 @@ func TestIssue59238(t *testing.T) {
 
 // TestRefreshMetaBasic tests few scenarios of meta kv inconsistent with infoschema.
 func TestRefreshMetaBasic(t *testing.T) {
+	t.Run("ReadOnlyLogReplay", func(t *testing.T) {
+		store, dom := testkit.CreateMockStoreAndDomain(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("create database ro")
+		tk.MustExec("create table ro.t(a int)")
+		tk.MustExec("insert into ro.t values (1)")
+		db, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("ro"))
+		require.True(t, ok)
+		tbl := getClonedTableInfoFromDomain(t, "ro", "t", dom)
+		refreshTK := testkit.NewTestKit(t, store)
+		sctx := refreshTK.Session()
+		require.Nil(t, sctx.GetSessionVars().User)
+
+		// Log replay persists metadata without publishing a schema diff.
+		db = db.Clone()
+		db.ReadOnly = true
+		txn, err := store.Begin()
+		require.NoError(t, err)
+		require.NoError(t, meta.NewMutator(txn).UpdateDatabase(db))
+		require.NoError(t, txn.Commit(context.Background()))
+		cached, ok := dom.InfoSchema().SchemaByName(db.Name)
+		require.True(t, ok)
+		require.False(t, cached.ReadOnly)
+
+		for _, target := range []struct {
+			name  string
+			id    int64
+			table string
+		}{
+			{name: "Database", table: model.InvolvingAll},
+			{name: "Table", id: tbl.ID, table: tbl.Name.O},
+		} {
+			err := dom.DDLExecutor().RefreshMeta(sctx, &model.RefreshMetaArgs{
+				SchemaID: db.ID, TableID: target.id,
+				InvolvedDB: db.Name.O, InvolvedTable: target.table,
+			})
+			require.NoError(t, err, target.name)
+		}
+		cached, ok = dom.InfoSchema().SchemaByName(db.Name)
+		require.True(t, ok)
+		require.True(t, cached.ReadOnly)
+		refreshTK.MustQuery("select * from ro.t").Check(testkit.Rows("1"))
+		refreshTK.MustGetErrCode("insert into ro.t values (2)", 3989)
+		refreshTK.MustGetErrCode("alter table ro.t add column b int", 3989)
+	})
+
 	store, domain := testkit.CreateMockStoreAndDomain(t)
 	de := domain.DDLExecutor()
 	tk := testkit.NewTestKit(t, store)
