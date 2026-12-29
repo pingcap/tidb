@@ -1642,10 +1642,6 @@ pub struct StmtContextSessionState {
     /// The session-lifetime cells and callbacks every statement context of
     /// the session shares ([`StmtSessionHandles`]).
     pub handles: Arc<StmtSessionHandles>,
-    /// Go `StmtCtx.KvExecCounter`: the statement's Top SQL KV-execution
-    /// counter, owned by its observation (a context outside a session gets
-    /// its own).
-    pub kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
     /// Current domain/server-info identity used when building MPP executors.
     pub mpp_server_id: u64,
     /// Go `StmtCtx.RunawayChecker`, derived once the statement is planned.
@@ -1744,7 +1740,6 @@ impl Default for StmtContextSessionState {
             shared: Arc::default(),
             mpp_query_info: Arc::default(),
             handles: Arc::default(),
-            kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle::default(),
             mpp_server_id: 0,
             runaway: Arc::default(),
             staged_writes: Arc::default(),
@@ -3036,9 +3031,7 @@ pub struct StmtContextData {
     /// Go `StmtCtx.FTSFunctionIsUsed`: `FTS_MATCH_WORD()` appears in the
     /// statement, set where the function is built.
     fts_function_is_used: Arc<std::sync::atomic::AtomicBool>,
-    kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
-    /// Go `KvExecCounter.RPCInterceptor()`, built once per statement so every
-    /// request the statement configures runs the same interceptor.
+    /// Go `StmtCtx.KvExecCounter`, as the interceptor its requests run in.
     rpc_interceptor: tidb_kv::RpcInterceptorOption,
     keys_read: KeysReadBudget,
     /// Go `expression.DefaultExprPushDownBlacklist`, the map
@@ -3301,9 +3294,6 @@ impl StmtContextData {
         self.staged_writes = empty_staged_writes();
         self.txn_temporary_tables = empty_temporary_tables();
         self.txn_cached_tables = empty_cached_tables();
-        // The statement's KV-execution counter is left for the next
-        // statement's to replace (`build_data`): a new default here would
-        // allocate one only to discard it, and nothing runs on its drop.
         self.rpc_interceptor = Default::default();
         self.explain_table_hints.clear();
         if let Some(m) = Arc::get_mut(&mut self.used_stats_info) {
@@ -3785,11 +3775,11 @@ context_configuration! {
         self
     }
 
-    /// Retains the statement counter through every execution context clone.
+    /// Go `StmtCtx.KvExecCounter`: every request the statement configures is
+    /// counted by `counter`.
     #[must_use]
     pub fn with_kv_exec_counter(mut self, counter: tidb_topsql_stmtstats::KvExecCounterHandle) -> Self {
         self.rpc_interceptor = tidb_kv::RpcInterceptorOption::new(counter.rpc_interceptor());
-        self.kv_exec_counter = counter;
         self
     }
 
@@ -4547,7 +4537,6 @@ statement_context_fields! {
             publish_brief_binary_plan: true,
             in_execute: false,
             cached_plan_digest: None,
-            kv_exec_counter: session.kv_exec_counter,
             rpc_interceptor: Default::default(),
             sequences: session.sequences,
             memory: StatementMemorySlot(Some(memory)),
@@ -7687,11 +7676,6 @@ impl StmtContext {
     #[must_use]
     pub fn is_staleness(&self) -> bool {
         self.is_staleness
-    }
-
-    /// Borrows the counter shared by every request in this execution.
-    pub fn kv_exec_counter(&self) -> tidb_topsql_stmtstats::KvExecCounterHandle {
-        self.kv_exec_counter.clone()
     }
 
     /// Go `KvExecCounter.RPCInterceptor()` as `txn.SetOption(kv.RPCInterceptor,

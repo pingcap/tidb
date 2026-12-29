@@ -263,7 +263,10 @@ impl Session {
         self.statement_handles.release_decision_phases();
         let slot = self.statement_handles.statement_hooks.get_mut();
         match slot.as_mut().map(Arc::get_mut) {
-            Some(Some(hooks)) => hooks.phases = None,
+            Some(Some(hooks)) => {
+                hooks.phases = None;
+                hooks.kv_exec_counter = None;
+            }
             // Still shared (a statement context holds them): the session lets
             // go of its copy instead.
             Some(None) => *slot = None,
@@ -281,8 +284,8 @@ impl Session {
                 hooks.phases = Some(Arc::clone(&observation.phases));
             }
             keep_arc(&mut hooks.stats, &self.statement_stats);
-            if hooks.kv_exec_counter != observation.kv_exec_counter {
-                hooks.kv_exec_counter = observation.kv_exec_counter.clone();
+            if hooks.kv_exec_counter.as_ref() != Some(&observation.kv_exec_counter) {
+                hooks.kv_exec_counter = Some(observation.kv_exec_counter.clone());
             }
             if !std::ptr::eq(hooks.plan.as_ptr(), Arc::as_ptr(&self.process_plan_info)) {
                 hooks.plan = Arc::downgrade(&self.process_plan_info);
@@ -308,7 +311,7 @@ impl Session {
             *slot = Some(Arc::new(SessionStatementHooks {
                 phases: Some(Arc::clone(&observation.phases)),
                 stats: Arc::clone(&self.statement_stats),
-                kv_exec_counter: observation.kv_exec_counter.clone(),
+                kv_exec_counter: Some(observation.kv_exec_counter.clone()),
                 // The session owns its plan cell; a hook that outlives the
                 // statement (a plan context kept for deferred rendering) must
                 // not keep it.
@@ -432,11 +435,11 @@ impl Session {
         // The previous statement's per-statement state, reset in place where
         // nothing else holds it any more.
         self.release_statement_hooks_phases();
-        let (mut spent_cop_stats, mut phases) = self
+        let (mut spent_cop_stats, mut phases, kv_exec_counter) = self
             .statement_handles
             .spent_observation
             .take()
-            .map(|spent| (spent.cop_stats, spent.phases))
+            .map(|spent| (spent.cop_stats, spent.phases, spent.kv_exec_counter))
             .unwrap_or_default();
         self.statement_handles.compile_failed = false;
         self.statement_handles.ends_by_rollback = false;
@@ -452,7 +455,7 @@ impl Session {
             plan_replayer_continues_capture_valid: false,
             original_table_hints: Vec::new(),
             binding: Default::default(),
-            kv_exec_counter: Default::default(),
+            kv_exec_counter: kv_exec_counter.for_next_statement(),
             cop_stats: {
                 match std::sync::Arc::get_mut(&mut spent_cop_stats) {
                     Some(slot) => slot.reset(),
@@ -1129,6 +1132,7 @@ impl Session {
         self.statement_handles.spent_observation = Some(crate::SpentObservation {
             phases: observation.phases,
             cop_stats: observation.cop_stats,
+            kv_exec_counter: observation.kv_exec_counter,
             ctx: crate::user_table::StatementCtxDetails {
                 exec_details: observation.exec_details,
                 ru_details: observation.ru_details,
@@ -1847,7 +1851,8 @@ pub(crate) struct SessionStatementHooks {
     /// spent phases and resets them in place.
     phases: Option<Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>>,
     stats: Arc<tidb_topsql_stmtstats::StatementStats>,
-    kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
+    /// `None` once the statement has ended, as `phases`.
+    kv_exec_counter: Option<tidb_topsql_stmtstats::KvExecCounterHandle>,
     plan: std::sync::Weak<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>>,
     source: Arc<tidb_sessionctx::StatementSource>,
     restricted_sql: bool,
@@ -1907,7 +1912,7 @@ impl tidb_sessionctx::StatementHooks for SessionStatementHooks {
             }
         }
         // Go `observeStmtBeginForTopProfiling`.
-        let Some(plan) = self.plan.upgrade() else {
+        let (Some(plan), Some(kv_exec_counter)) = (self.plan.upgrade(), &self.kv_exec_counter) else {
             return;
         };
         // Read once: the plan text is copied only when Top Profiling
@@ -1927,7 +1932,7 @@ impl tidb_sessionctx::StatementHooks for SessionStatementHooks {
         tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(
             top_profiling,
             &self.stats,
-            &self.kv_exec_counter,
+            kv_exec_counter,
             &self.source.normalized,
             &self.source.digest,
             self.restricted_sql,

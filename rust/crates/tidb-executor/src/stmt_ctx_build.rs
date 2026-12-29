@@ -1639,7 +1639,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             mpp_query_info: Arc::clone(self.mpp_query_info_ref()),
             mpp_server_id: (self.server_id_getter_ref())(),
             handles: self.statement_session_handles(),
-            kv_exec_counter: self.statement_kv_exec_counter(),
             runaway: Arc::clone(self.statement_runaway_ref()),
             staged_writes: if self.has_statement_snapshot() {
                 std::sync::Arc::default()

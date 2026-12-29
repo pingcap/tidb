@@ -4716,6 +4716,7 @@ impl StatementHandles {
 pub(crate) struct SpentObservation {
     pub(crate) phases: std::sync::Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>,
     pub(crate) cop_stats: std::sync::Arc<tidb_execdetails::exec_details::SyncExecDetails>,
+    pub(crate) kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
     /// The details of its ctx, which the server's retry of it reads.
     pub(crate) ctx: crate::user_table::StatementCtxDetails,
 }

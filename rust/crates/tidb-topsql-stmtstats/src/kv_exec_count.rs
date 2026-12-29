@@ -29,7 +29,12 @@ use tidb_topsql_state::top_sql_enabled;
 /// executor admission. Copies share the original counter; a new statement gets
 /// a new reference even when the transaction and transport are reused.
 #[derive(Clone, Debug, Default)]
-pub struct KvExecCounterHandle(Arc<std::sync::OnceLock<Arc<KvExecCounter>>>);
+pub struct KvExecCounterHandle(Arc<StatementKvExecCounter>);
+
+/// The statement's counter, set at executor admission. It is itself the
+/// interceptor its requests run in, so binding it makes nothing.
+#[derive(Debug, Default)]
+struct StatementKvExecCounter(std::sync::OnceLock<Arc<KvExecCounter>>);
 
 impl PartialEq for KvExecCounterHandle {
     fn eq(&self, other: &Self) -> bool {
@@ -41,8 +46,19 @@ impl Eq for KvExecCounterHandle {}
 impl KvExecCounterHandle {
     /// Publishes Go's single execution counter at executor admission.
     pub fn initialize(&self, stats: &Arc<StatementStats>, sql: &[u8], plan: &[u8]) {
-        self.0
+        self.0 .0
             .get_or_init(|| stats.create_kv_exec_counter(sql, plan));
+    }
+
+    /// The next statement's counter: this one emptied in place, or a new one
+    /// while a request of the last statement still holds it.
+    #[must_use]
+    pub fn for_next_statement(mut self) -> Self {
+        match Arc::get_mut(&mut self.0) {
+            Some(counter) => counter.0 = std::sync::OnceLock::new(),
+            None => self = Self::default(),
+        }
+        self
     }
 
     /// Go `KvExecCounter.RPCInterceptor`: the client-go interceptor, bound to
@@ -50,24 +66,42 @@ impl KvExecCounterHandle {
     /// before the RPC is sent.
     #[must_use]
     pub fn rpc_interceptor(&self) -> tikv_client::RpcInterceptorHandle {
-        let counter = self.clone();
-        tikv_client::new_rpc_interceptor_with_passthrough(
-            "kv-exec-counter",
-            || !top_sql_enabled(),
-            move |target, _request, next| {
-                counter.mark(target);
-                next()
-            },
-        )
+        Arc::clone(&self.0) as tikv_client::RpcInterceptorHandle
     }
 
     /// Runs the source interceptor's current-enable check before marking a target.
     pub fn mark(&self, target: &str) {
+        self.0.mark(target);
+    }
+}
+
+impl StatementKvExecCounter {
+    fn mark(&self, target: &str) {
         if top_sql_enabled() {
             if let Some(counter) = self.0.get() {
                 counter.mark(target);
             }
         }
+    }
+}
+
+impl tikv_client::RpcInterceptor for StatementKvExecCounter {
+    fn name(&self) -> &str {
+        "kv-exec-counter"
+    }
+
+    fn is_passthrough(&self) -> bool {
+        !top_sql_enabled()
+    }
+
+    fn wrap<'a>(
+        &'a self,
+        target: &'a str,
+        _request: &'a dyn tikv_client::tikv::Request,
+        next: tikv_client::RpcNext<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = tikv_client::RpcDispatchResult> + Send + 'a>> {
+        self.mark(target);
+        next()
     }
 }
 
@@ -153,6 +187,36 @@ mod tests {
         assert_eq!(counts.len(), 2);
         assert_eq!(counts["TIKV-1"], 1);
         assert_eq!(counts["TIKV-2"], 1);
+        reset_topsql_state();
+    }
+
+    /// A statement reuses its predecessor's counter, unless a late request
+    /// still holds that one: its marks must not count for the new statement.
+    #[test]
+    fn the_next_statement_reuses_a_counter_nothing_else_holds() {
+        let _guard = global_test_guard();
+        reset_topsql_state();
+        enable_top_sql();
+        let stats = create_statement_stats();
+        let first = super::KvExecCounterHandle::default();
+        let address = std::sync::Arc::as_ptr(&first.0);
+        first.initialize(&stats, b"SQL-1", b"");
+        let second = first.for_next_statement();
+        assert_eq!(std::sync::Arc::as_ptr(&second.0), address);
+        second.mark("TIKV-1");
+        assert!(stats.lock().data.is_empty(), "the first statement's counter is gone");
+        second.initialize(&stats, b"SQL-2", b"");
+        let late_request = second.rpc_interceptor();
+        let third = second.clone().for_next_statement();
+        assert_ne!(third, second);
+        drop(second);
+        assert_eq!(std::sync::Arc::strong_count(&late_request), 1);
+        third.initialize(&stats, b"SQL-3", b"");
+        third.mark("TIKV-1");
+        let inner = stats.lock();
+        assert!(!inner.data.contains_key(&sql_plan_digest("SQL-2", "")));
+        assert_eq!(inner.data[&sql_plan_digest("SQL-3", "")].kv_stats_item.kv_exec_count["TIKV-1"], 1);
+        drop(inner);
         reset_topsql_state();
     }
 
