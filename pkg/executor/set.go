@@ -119,30 +119,11 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 		return variable.ErrUnknownSystemVar.GenWithStackByArgs(name)
 	}
 
-<<<<<<< HEAD
-	if sysVar.RequireDynamicPrivileges != nil {
-		semEnabled := sem.IsEnabled()
-		pm := privilege.GetPrivilegeManager(e.Ctx())
-		privs := sysVar.RequireDynamicPrivileges(v.IsGlobal, semEnabled)
-		for _, priv := range privs {
-			if !pm.RequestDynamicVerification(sessionVars.ActiveRoles, priv, false) {
-				msg := priv
-				if !semEnabled {
-					msg = "SUPER or " + msg
-				}
-				return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(msg)
-			}
-		}
-	}
-
-	if sysVar.IsNoop && !variable.EnableNoopVariables.Load() {
-=======
-	if err := checkSetSysVarPrivilege(e.Ctx(), v.Name, sysVar, v.IsGlobal); err != nil {
+	if err := checkSetSysVarPrivilege(e.Ctx(), sysVar, v.IsGlobal); err != nil {
 		return err
 	}
 
-	if sysVar.IsNoop && !vardef.EnableNoopVariables.Load() {
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
+	if sysVar.IsNoop && !variable.EnableNoopVariables.Load() {
 		// The variable is a noop. For compatibility we allow it to still
 		// be changed, but we append a warning since users might be expecting
 		// something that's not going to happen.
@@ -267,26 +248,8 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 	return nil
 }
 
-<<<<<<< HEAD
-=======
-func (e *SetExecutor) checkCloudStorageURIPrivilege(uri string) error {
-	u, err := objstore.ParseRawURL(uri)
-	if err != nil || !objstore.UsesCredentialsFile(u) {
-		// Leave malformed URIs to the normal storage validator.
-		return nil
-	}
-	if semv1.IsEnabled() {
-		return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("SET GLOBAL tidb_cloud_storage_uri with credentials-file")
-	}
-	pm := privilege.GetPrivilegeManager(e.Ctx())
-	if pm != nil && !pm.RequestVerification(e.Ctx().GetSessionVars().ActiveRoles, "", "", "", mysql.FilePriv) {
-		return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE")
-	}
-	return nil
-}
-
 // checkSetSysVarPrivilege checks the privileges that the system variable itself requires.
-func checkSetSysVarPrivilege(sctx sessionctx.Context, name string, sysVar *variable.SysVar, isGlobal bool) error {
+func checkSetSysVarPrivilege(sctx sessionctx.Context, sysVar *variable.SysVar, isGlobal bool) error {
 	activeRoles := sctx.GetSessionVars().ActiveRoles
 	if sysVar.RequireDynamicPrivileges != nil {
 		semEnabled := sem.IsEnabled()
@@ -304,74 +267,9 @@ func checkSetSysVarPrivilege(sctx sessionctx.Context, name string, sysVar *varia
 			}
 		}
 	}
-
-	// Check read-only system variables and the cloud storage endpoint allowlist in SEM mode.
-	if semv2.IsEnabled() && (semv2.IsReadOnlyVariable(name) || sysVar.Name == vardef.TiDBCloudStorageAllowedEndpoints) {
-		// Internal sessions (for example the sessions of the TTL job manager)
-		// have no privilege manager bound. They must not be blocked here, and
-		// the missing manager must not be dereferenced.
-		pm := privilege.GetPrivilegeManager(sctx)
-		if pm != nil && !pm.RequestDynamicVerification(activeRoles, "RESTRICTED_VARIABLES_ADMIN", false) {
-			return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_VARIABLES_ADMIN")
-		}
-	}
 	return nil
 }
 
-func redactSysVarValue(name, value string) string {
-	switch strings.ToLower(name) {
-	case vardef.TiDBCloudStorageURI:
-		return ast.RedactURL(value)
-	case vardef.TiDBExpEmbedJinaAIAPIKey,
-		vardef.TiDBExpEmbedOpenAIAPIKey,
-		vardef.TiDBExpEmbedCohereAPIKey,
-		vardef.TiDBExpEmbedHuggingFaceAPIKey,
-		vardef.TiDBExpEmbedNvidiaNIMAPIKey,
-		vardef.TiDBExpEmbedGeminiAPIKey:
-		return redactAPIKey(value)
-	default:
-		return value
-	}
-}
-
-func redactAPIKey(value string) string {
-	if value == "" {
-		return ""
-	}
-	return "******"
-}
-
-func notifyExternalWorkloadGCLifeTime(ctx context.Context, sctx sessionctx.Context, setValue string) {
-	mgr := extworkload.GetManagerFromStore(sctx.GetStore())
-	if !extworkload.IsEnabled(mgr) || !pd.IsKeyspaceUsingKeyspaceLevelGC(mgr.Meta()) {
-		return
-	}
-
-	gcLifeTimeVal, err := variable.GetSysVar(vardef.TiDBGCLifetime).GetGlobalFromHook(ctx, sctx.GetSessionVars())
-	if err != nil {
-		logutil.BgLogger().Warn("failed to load effective external workload GC life time",
-			zap.String("name", vardef.TiDBGCLifetime),
-			zap.String("val", setValue),
-			zap.Error(err))
-		return
-	}
-	gcLifeTime, err := time.ParseDuration(gcLifeTimeVal)
-	if err != nil {
-		logutil.BgLogger().Warn("failed to parse effective external workload GC life time",
-			zap.String("name", vardef.TiDBGCLifetime),
-			zap.String("val", gcLifeTimeVal),
-			zap.Error(err))
-		return
-	}
-	if err := mgr.UpdateGCLifeTime(ctx, gcLifeTime); err != nil {
-		logutil.BgLogger().Warn("failed to update external workload GC life time",
-			zap.String("name", vardef.TiDBGCLifetime),
-			zap.String("val", gcLifeTimeVal),
-			zap.Error(err))
-	}
-}
-
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 func (e *SetExecutor) setCharset(cs, co string, isSetName bool) error {
 	var err error
 	sessionVars := e.Ctx().GetSessionVars()

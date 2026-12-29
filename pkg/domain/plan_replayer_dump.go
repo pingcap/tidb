@@ -31,13 +31,9 @@ import (
 	domain_metrics "github.com/pingcap/tidb/pkg/domain/metrics"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-<<<<<<< HEAD
 	"github.com/pingcap/tidb/pkg/parser/model"
-=======
 	"github.com/pingcap/tidb/pkg/parser/mysql"
-	"github.com/pingcap/tidb/pkg/planner/extstore"
 	"github.com/pingcap/tidb/pkg/privilege"
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics"
@@ -333,7 +329,13 @@ func DumpPlanReplayerInfo(ctx context.Context, sctx sessionctx.Context,
 		return err
 	}
 
-<<<<<<< HEAD
+	for pair := range pairs {
+		if !pair.IsView && !hasPrivilege(sctx, pair.DBName, pair.TableName, mysql.SelectPriv) {
+			delete(pairs, pair)
+			skipped = append(skipped, fmt.Sprintf("skipped the statistics of `%s`.`%s`, which require the SELECT privilege", pair.DBName, pair.TableName))
+		}
+	}
+
 	// For continuous capture task, we dump stats in storage only if EnableHistoricalStatsForCapture is disabled.
 	// For manual plan replayer dump command or capture, we directly dump stats in storage
 	if task.IsCapture && task.IsContinuesCapture {
@@ -362,17 +364,6 @@ func DumpPlanReplayerInfo(ctx context.Context, sctx sessionctx.Context,
 		if len(fallbackMsg) > 0 {
 			errMsgs = append(errMsgs, fallbackMsg)
 		}
-=======
-	// Dump stats
-	for pair := range pairs {
-		if !pair.IsView && !hasPrivilege(sctx, pair.DBName, pair.TableName, mysql.SelectPriv) {
-			delete(pairs, pair)
-			skipped = append(skipped, fmt.Sprintf("skipped the statistics of `%s`.`%s`, which require the SELECT privilege", pair.DBName, pair.TableName))
-		}
-	}
-	if err = dumpStats(zw, pairs, do); err != nil {
-		return err
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 	}
 
 	if err = dumpStatsMemStatus(zw, pairs, do); err != nil {
@@ -436,9 +427,6 @@ func DumpPlanReplayerInfo(ctx context.Context, sctx sessionctx.Context,
 	return nil
 }
 
-<<<<<<< HEAD
-func generateRecords(task *PlanReplayerDumpTask) []PlanReplayerStatusRecord {
-=======
 // hasPrivilege checks the user of the session. A capture task runs in an internal session, which has no user
 // and thus passes the check.
 func hasPrivilege(sctx sessionctx.Context, dbName, tableName string, priv mysql.PrivilegeType) bool {
@@ -446,8 +434,7 @@ func hasPrivilege(sctx sessionctx.Context, dbName, tableName string, priv mysql.
 	return pm == nil || pm.RequestVerification(sctx.GetSessionVars().ActiveRoles, dbName, tableName, "", priv)
 }
 
-func generateRecords(ctx context.Context, task *PlanReplayerDumpTask) []PlanReplayerStatusRecord {
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
+func generateRecords(task *PlanReplayerDumpTask) []PlanReplayerStatusRecord {
 	records := make([]PlanReplayerStatusRecord, 0)
 	if len(task.ExecStmts) > 0 {
 		for _, execStmt := range task.ExecStmts {
@@ -649,7 +636,7 @@ func dumpVariables(sctx sessionctx.Context, sessionVars *variable.SessionVars, z
 			continue
 		}
 		// tidb_config contains the configuration too.
-		if v.Name == vardef.TiDBConfig && !hasPrivilege(sctx, "", "", mysql.ConfigPriv) {
+		if v.Name == variable.TiDBConfig && !hasPrivilege(sctx, "", "", mysql.ConfigPriv) {
 			continue
 		}
 		value, err := sessionVars.GetSessionOrGlobalSystemVar(context.Background(), v.Name)

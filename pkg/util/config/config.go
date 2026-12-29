@@ -54,15 +54,11 @@ func LoadConfigForPlanReplayerLoad(
 			logutil.BgLogger().Warn(fmt.Sprintf("skip set variable %s:%s", name, value), zap.Error(err))
 			continue
 		}
-<<<<<<< HEAD
-		sVal, err := sysVar.Validate(vars, value, variable.ScopeSession)
-=======
 		if sysVar.HasSessionScope() && !canSet(sysVar) {
 			deniedVars = append(deniedVars, name)
 			continue
 		}
-		sVal, err := sysVar.Validate(vars, value, vardef.ScopeSession)
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
+		sVal, err := sysVar.Validate(vars, value, variable.ScopeSession)
 		if err != nil {
 			unLoadVars = append(unLoadVars, name)
 			logutil.BgLogger().Warn(fmt.Sprintf("skip variable %s:%s", name, value), zap.Error(err))

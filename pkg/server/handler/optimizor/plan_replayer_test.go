@@ -46,7 +46,7 @@ import (
 	util2 "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/replayer"
-	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
+	"github.com/pingcap/tidb/pkg/util/sem"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
 )
@@ -191,30 +191,6 @@ func TestDumpPlanReplayerAPI(t *testing.T) {
 	tk.MustExec("drop table planReplayer.t")
 	tk.MustExec(fmt.Sprintf(`plan replayer load "%s"`, path))
 
-<<<<<<< HEAD
-=======
-	showWarnings := func(tk *testkit.DBTestKit) string {
-		warnRows := tk.MustQuery("show warnings")
-		warnMessages := make([]string, 0)
-		for warnRows.Next() {
-			var level, msg string
-			var code int64
-			require.NoError(t, warnRows.Scan(&level, &code, &msg))
-			warnMessages = append(warnMessages, msg)
-		}
-		require.NoError(t, warnRows.Close())
-		return strings.Join(warnMessages, "\n")
-	}
-	require.Contains(t, showWarnings(tk), "tidb_enable_auto_analyze=OFF")
-
-	autoAnalyzeRows = tk.MustQuery("select @@global.tidb_enable_auto_analyze")
-	require.True(t, autoAnalyzeRows.Next(), "unexpected data")
-	var autoAnalyzeValue int64
-	require.NoError(t, autoAnalyzeRows.Scan(&autoAnalyzeValue))
-	require.Equal(t, int64(0), autoAnalyzeValue)
-	require.NoError(t, autoAnalyzeRows.Close())
-
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 	// 3-3. assert that the count and modify count in the stats is as expected
 	rows := tk.MustQuery(`show stats_meta where table_name="t"`)
 	require.True(t, rows.Next(), "unexpected data")
@@ -227,11 +203,9 @@ func TestDumpPlanReplayerAPI(t *testing.T) {
 	require.Equal(t, "t", tableName)
 	require.Equal(t, int64(4), modifyCount)
 	require.Equal(t, int64(8), count)
-<<<<<<< HEAD
-=======
-	require.NoError(t, rows.Close())
 
-	// 3-4. PLAN REPLAYER LOAD checks privileges for the global variable and for the statistics
+	// 3-4. PLAN REPLAYER LOAD checks privileges for the load and for the statistics
+	tk.MustExec("drop table planReplayer.t")
 	tk.MustExec("create user load_user")
 	tk.MustExec("grant create on planReplayer.* to load_user")
 	userDB, err := sql.Open("mysql", client.GetDSN(func(config *mysql.Config) {
@@ -250,109 +224,35 @@ func TestDumpPlanReplayerAPI(t *testing.T) {
 	_, err = userDB.Exec(loadSQL)
 	require.ErrorContains(t, err, "SUPER or SYSTEM_VARIABLES_ADMIN")
 	tk.MustExec("grant system_variables_admin on *.* to load_user")
-	tk.MustExec("set @@global.tidb_enable_auto_analyze = ON")
 	_, err = userDB.Exec(loadSQL)
 	require.ErrorContains(t, err, "INSERT command denied to user 'load_user'@'%' for table 't'")
 	// The denied load changes nothing.
-	require.NotContains(t, showWarnings(userTK), "tidb_enable_auto_analyze=OFF")
-	require.NoError(t, db.QueryRow("select @@global.tidb_enable_auto_analyze").Scan(&autoAnalyzeValue))
-	require.Equal(t, int64(1), autoAnalyzeValue)
-	tk.MustExec("grant insert, select on planReplayer.t to load_user")
+	_, err = db.Exec("select * from planReplayer.t")
+	require.ErrorContains(t, err, "Table 'planReplayer.t' doesn't exist")
+	tk.MustExec("grant insert, select on planReplayer.* to load_user")
 
 	// PLAN REPLAYER LOAD does not change the variables that SEM restricts, the same as SET
-	userTK.MustExec("set tidb_opt_agg_push_down = ON, tidb_opt_distinct_agg_push_down = ON")
-	require.NoError(t, semv2.EnableBy(&semv2.Config{TiDBVersion: "v0.0.0", RestrictedVariables: []semv2.VariableRestriction{
-		{Name: "tidb_opt_agg_push_down", Hidden: true},
-		{Name: "tidb_opt_distinct_agg_push_down", Readonly: true},
-	}}))
+	userTK.MustExec("set tidb_metric_query_step = 30")
+	sem.Enable()
 	_, err = userDB.Exec(loadSQL)
-	semv2.Disable()
+	sem.Disable()
 	require.NoError(t, err)
-	warnings := showWarnings(userTK)
-	require.Contains(t, warnings, "tidb_opt_agg_push_down")
-	require.Contains(t, warnings, "tidb_opt_distinct_agg_push_down")
-	var aggPushDown, distinctAggPushDown bool
-	require.NoError(t, userDB.QueryRow("select @@tidb_opt_agg_push_down, @@tidb_opt_distinct_agg_push_down").Scan(&aggPushDown, &distinctAggPushDown))
-	require.True(t, aggPushDown)
-	require.True(t, distinctAggPushDown)
-
-	// Extra. check the plan replayer file not exists
-	resp2, err := client.FetchStatus(filepath.Join("/plan_replayer/dump/", filename+"a"))
-	require.NoError(t, err)
-	defer func() {
-		require.NoError(t, resp2.Body.Close())
-	}()
-	body, err = io.ReadAll(resp2.Body)
-	require.NoError(t, err)
-	require.Contains(t, string(body), "can't find dump file")
-}
-
-func TestPlanReplayerLoadWithSemicolonInColumnComment(t *testing.T) {
-	origin := config.GetGlobalConfig().TempDir
-	defer func() {
-		config.GetGlobalConfig().TempDir = origin
-	}()
-	config.GetGlobalConfig().TempDir = t.TempDir()
-	store := testkit.CreateMockStore(t)
-	dom, err := session.GetDomain(store)
-	require.NoError(t, err)
-	server, client := prepareServerAndClientForTest(t, store, dom)
-	defer server.Close()
-
-	db, err := sql.Open("mysql", client.GetDSN())
-	require.NoError(t, err, "Error connecting")
-	defer func() {
-		err := db.Close()
-		require.NoError(t, err)
-	}()
-	tk := testkit.NewDBTestKit(t, db)
-	tk.MustExec("create database planReplayerSemicolon")
-	tk.MustExec("use planReplayerSemicolon")
-	tk.MustExec("create table t(k1 int, k2 int comment 'xx;xxx')")
-	tk.MustExec("analyze table t")
-	rows := tk.MustQuery("plan replayer dump explain select * from t")
-	filename := requirePlanReplayerFileTokenFromRows(t, rows)
-
-	resp, err := client.FetchStatus(filepath.Join("/plan_replayer/dump/", filename))
-	require.NoError(t, err)
-	defer func() {
-		require.NoError(t, resp.Body.Close())
-	}()
-	body, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-
-	path := t.TempDir()
-	path = filepath.Join(path, "plan_replayer.zip")
-	fp, err := os.Create(path)
-	require.NoError(t, err)
-	require.NotNil(t, fp)
-	defer func() {
-		require.NoError(t, fp.Close())
-		require.NoError(t, os.Remove(path))
-	}()
-	_, err = io.Copy(fp, bytes.NewReader(body))
-	require.NoError(t, err)
-	require.NoError(t, fp.Sync())
-
-	db2, err := sql.Open("mysql", client.GetDSN(func(config *mysql.Config) {
-		config.AllowAllFiles = true
-	}))
-	require.NoError(t, err, "Error connecting")
-	defer func() {
-		err := db2.Close()
-		require.NoError(t, err)
-	}()
-	tk2 := testkit.NewDBTestKit(t, db2)
-	tk2.MustExec("use planReplayerSemicolon")
-	tk2.MustExec(`SET FOREIGN_KEY_CHECKS = 0;`)
-	tk2.MustExec("drop table planReplayerSemicolon.t")
-	tk2.MustExec(`SET FOREIGN_KEY_CHECKS = 1;`)
-	tk2.MustExec(fmt.Sprintf(`plan replayer load "%s"`, path))
-	tk2.MustExec("use planReplayerSemicolon")
-	rows = tk2.MustQuery("show create table t")
-	require.True(t, rows.Next(), "unexpected data")
-	require.NoError(t, rows.Close())
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
+	showWarnings := func(tk *testkit.DBTestKit) string {
+		warnRows := tk.MustQuery("show warnings")
+		warnMessages := make([]string, 0)
+		for warnRows.Next() {
+			var level, msg string
+			var code int64
+			require.NoError(t, warnRows.Scan(&level, &code, &msg))
+			warnMessages = append(warnMessages, msg)
+		}
+		require.NoError(t, warnRows.Close())
+		return strings.Join(warnMessages, "\n")
+	}
+	require.Contains(t, showWarnings(userTK), "tidb_metric_query_step")
+	var metricStep int64
+	require.NoError(t, userDB.QueryRow("select @@tidb_metric_query_step").Scan(&metricStep))
+	require.Equal(t, int64(30), metricStep)
 }
 
 // prepareData4PlanReplayer trigger tidb to dump 2 plan replayer files,

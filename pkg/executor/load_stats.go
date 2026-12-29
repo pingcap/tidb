@@ -104,10 +104,7 @@ func loadStatsFromJSONTable(sctx sessionctx.Context, jsonTbl *util.JSONTable) er
 	if h == nil {
 		return errors.New("Load Stats: handle is nil")
 	}
-<<<<<<< HEAD
-	return h.LoadStatsFromJSON(context.Background(), e.Ctx.GetInfoSchema().(infoschema.InfoSchema), jsonTbl, 0)
-=======
-	return h.Storage().LoadStatsFromJSON(context.Background(), sctx.GetInfoSchema().(infoschema.InfoSchema), jsonTbl, 0)
+	return h.LoadStatsFromJSON(context.Background(), sctx.GetInfoSchema().(infoschema.InfoSchema), jsonTbl, 0)
 }
 
 // checkLoadStatsPrivilege requires the INSERT and SELECT privileges on the table, the same as ANALYZE TABLE.
@@ -125,5 +122,4 @@ func checkLoadStatsPrivilege(sctx sessionctx.Context, dbName, tableName string) 
 		}
 	}
 	return nil
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 }
