@@ -757,7 +757,6 @@ fn a_racing_commit_on_another_key_does_not_refuse_the_prewrite() {
 #[test]
 fn txn_resource_group_is_attached_to_prewrite_and_commit_rpc_contexts() {
     use tidb_kv::transaction::BufferMutation;
-    use tidb_kv::TxnResourceGroup;
     let store = Store::new();
     let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
     let (sent, recorder) = record_requests();
@@ -788,7 +787,6 @@ fn txn_resource_group_is_attached_to_prewrite_and_commit_rpc_contexts() {
 #[test]
 fn txn_resource_group_is_attached_to_pessimistic_lock_rpc_context() {
     use tidb_kv::transaction::LockWaitTime;
-    use tidb_kv::TxnResourceGroup;
     let store = Store::new();
     let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
     let (sent, recorder) = record_requests();

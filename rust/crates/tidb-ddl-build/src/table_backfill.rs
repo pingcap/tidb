@@ -50,17 +50,51 @@ pub fn get_range_end_key(
     Ok(Key::from(last.as_deref().unwrap_or(start)).next().into_bytes())
 }
 
+/// Go `getTableRange`: the first record key of `physical_id` and the key past
+/// its largest handle, at this storage's snapshot. `None` for an empty
+/// physical table.
+pub fn get_table_range(
+    store: &dyn tidb_kv::storage::TableStorage,
+    table: &str,
+    physical_id: i64,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>, tidb_terror::MysqlError> {
+    let prefix = tidb_tablecodec::table_key::gen_table_record_prefix(physical_id);
+    let upper = Key::from_bytes(prefix.clone()).prefix_next();
+    let start = {
+        let mut iter = store
+            .iter(Some(&Key::from_bytes(prefix.clone())), Some(&upper))
+            .map_err(|error| index_backfill_error(error.into()))?;
+        let first = iter.valid().then(|| iter.key().as_bytes().to_vec());
+        iter.close();
+        first
+    };
+    let Some(start) = start else {
+        tidb_ddl_logutil::ddl_logger().info(
+            "get noop table range",
+            &[
+                tidb_log::Field::string("table", table),
+                tidb_log::Field::new("table/partition ID", tidb_log::Value::I64(physical_id)),
+                tidb_log::Field::string("start key", ""),
+                tidb_log::Field::string("end key", ""),
+                tidb_log::Field::new("is empty table", tidb_log::Value::Bool(true)),
+            ],
+        );
+        return Ok(None);
+    };
+    let last = {
+        let mut iter = store
+            .iter_reverse(Some(&upper), Some(&Key::from_bytes(prefix)))
+            .map_err(|error| index_backfill_error(error.into()))?;
+        let last = iter.valid().then(|| iter.key().as_bytes().to_vec());
+        iter.close();
+        last
+    };
+    let end = Key::from(last.as_ref().unwrap_or(&start).as_slice()).next().into_bytes();
+    Ok(Some((start, end)))
+}
+
 /// Go's DDL backfill (`addIndexTxnWorker.BackfillData`, the column and temp-index workers) over a [`TableCommon`].
 pub trait KvTableBackfill {
-    /// Go `getTableRange`: the first record key of `physical_id` and the key
-    /// past its largest handle, at this storage's snapshot. `None` for an
-    /// empty physical table.
-    fn physical_record_range(
-        &mut self,
-        store: &dyn tidb_kv::storage::TableStorage,
-        physical_id: i64,
-    ) -> Result<Option<(Vec<u8>, Vec<u8>)>, KvTableError>;
-
     /// Go `cleanUpIndexWorker.BackfillData` for one batch of a dropped
     /// partition `physical_id`'s rows in `[start, end)`: each row's entry in
     /// every global index of `index_ids` is deleted, unless a unique entry
@@ -504,34 +538,6 @@ fn check_temp_index_key(
 }
 
 impl KvTableBackfill for TableCommon {
-    fn physical_record_range(
-        &mut self,
-        store: &dyn tidb_kv::storage::TableStorage,
-        physical_id: i64,
-    ) -> Result<Option<(Vec<u8>, Vec<u8>)>, KvTableError> {
-        let prefix = tidb_tablecodec::table_key::gen_table_record_prefix(physical_id);
-        let upper = Key::from_bytes(prefix.clone()).prefix_next();
-        let start = {
-            let mut iter = store
-                .iter(Some(&Key::from_bytes(prefix.clone())), Some(&upper))?;
-            let first = iter.valid().then(|| iter.key().as_bytes().to_vec());
-            iter.close();
-            first
-        };
-        let Some(start) = start else {
-            return Ok(None);
-        };
-        let last = {
-            let mut iter = store
-                .iter_reverse(Some(&upper), Some(&Key::from_bytes(prefix)))?;
-            let last = iter.valid().then(|| iter.key().as_bytes().to_vec());
-            iter.close();
-            last
-        };
-        let end = Key::from(last.as_ref().unwrap_or(&start).as_slice()).next().into_bytes();
-        Ok(Some((start, end)))
-    }
-
     fn clean_up_global_index_batch(
         &mut self,
         store: &dyn tidb_kv::storage::TableStorage,

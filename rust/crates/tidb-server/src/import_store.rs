@@ -65,10 +65,7 @@ impl TikvImportStore {
         )
         .map_err(|e| e.to_string())?;
         Ok(Arc::new(
-            tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(
-                self.storage.clone(),
-                crate::cluster_stack::TRANSACTION_RPC_TIMEOUT,
-            )
+            tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(self.storage.clone())
             .with_service(Arc::new(service)),
         ))
     }

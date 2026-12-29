@@ -25,7 +25,7 @@ use std::time::Duration;
 use tidb_datatype::Datum;
 use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
-use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
+use tidb_meta::transaction::{KvTransaction, Mutator};
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 use crate::mysql_bootstrap::TIDB_SERVER_VERSION_VAR;
@@ -108,23 +108,11 @@ impl<'opener, S: StoreClient> TxnUpgradeStore<'opener, S> {
         &self,
         source_type: &str,
         retryable: bool,
-        mut body: impl FnMut(
-            &tidb_meta::transaction::Mutator<&mut tidb_store_driver_txn::meta_txn::MetaTxn<S>>,
-        ) -> Result<(), MetaTxnError>,
+        mut body: impl FnMut(&Mutator<KvTransaction<'_>>) -> tidb_meta::Result<()>,
     ) -> Result<(), String> {
-        let mut storage = MetaTxnStorage::new(self.opener, self.timeout);
-        let context = tidb_kv::RunInNewTxnContext {
-            request_source: Some(tidb_kv::RequestSource {
-                internal: true,
-                source_type: source_type.to_owned().into(),
-                explicit_source_type: String::new(),
-            }),
-        };
-        tidb_kv::run_in_new_txn(&context, &mut storage, retryable, |transaction| {
-            let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
-            body(&mutator)
-        })
-        .map_err(|error| error.to_string())
+        let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), source_type);
+        tidb_kv::run_in_new_txn(&ctx, self.opener, retryable, |_, txn| Ok(body(&Mutator::new(KvTransaction::new(txn)))?))
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -132,7 +120,7 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
     fn get_metadata_lock(&self) -> Result<Option<bool>, String> {
         let mut enable = None;
         self.run_in_new_txn(tidb_kv::INTERNAL_TXN_DDL, true, |mutator| {
-            enable = mutator.get_metadata_lock().map_err(MetaTxnError::from)?;
+            enable = mutator.get_metadata_lock()?;
             Ok(())
         })?;
         Ok(enable)
@@ -140,7 +128,7 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
 
     fn set_metadata_lock(&self, enable: bool) -> Result<(), String> {
         self.run_in_new_txn(tidb_kv::INTERNAL_TXN_DDL, true, |mutator| {
-            mutator.set_metadata_lock(enable).map_err(MetaTxnError::from)
+            mutator.set_metadata_lock(enable)
         })
     }
 
@@ -151,12 +139,12 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
             let stored = if policy == crate::upgrade_run::MdlInitPolicy::ForceEnable {
                 None
             } else {
-                mutator.get_metadata_lock().map_err(MetaTxnError::from)?
+                mutator.get_metadata_lock()?
             };
             let write;
             (enable, is_null, write) = crate::upgrade_run::apply_mdl_init_policy(stored, policy);
             match write {
-                Some(value) => mutator.set_metadata_lock(value).map_err(MetaTxnError::from),
+                Some(value) => mutator.set_metadata_lock(value),
                 None => Ok(()),
             }
         })?;
@@ -184,7 +172,7 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
         let mut version = 0;
         // Go `mustGetStoreBootstrapVersion`: `RunInNewTxn(..., true, ...)`.
         self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
-            version = mutator.get_bootstrap_version().map_err(MetaTxnError::from)?;
+            version = mutator.get_bootstrap_version()?;
             Ok(())
         })?;
         Ok(version)
@@ -192,14 +180,14 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
 
     fn finish_bootstrap(&self, version: i64) -> Result<(), String> {
         self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
-            mutator.finish_bootstrap(version).map_err(MetaTxnError::from)
+            mutator.finish_bootstrap(version)
         })
     }
 
     fn get_starter_bootstrap_version(&self) -> Result<i64, String> {
         let mut version = 0;
         self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, false, |mutator| {
-            version = mutator.get_starter_bootstrap_version().map_err(MetaTxnError::from)?;
+            version = mutator.get_starter_bootstrap_version()?;
             Ok(())
         })?;
         Ok(version)
@@ -207,7 +195,7 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
 
     fn finish_starter_bootstrap(&self, version: i64) -> Result<(), String> {
         self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
-            mutator.finish_starter_bootstrap(version).map_err(MetaTxnError::from)
+            mutator.finish_starter_bootstrap(version)
         })
     }
 
@@ -218,7 +206,7 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
     fn is_legacy_next_gen(&self) -> Result<bool, String> {
         let mut legacy = false;
         self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
-            legacy = mutator.is_legacy_next_gen().map_err(MetaTxnError::from)?;
+            legacy = mutator.is_legacy_next_gen()?;
             Ok(())
         })?;
         Ok(legacy)
@@ -243,9 +231,9 @@ pub fn init_legacy_ecdsa_session_token<S: StoreClient>(
     store.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
         if bootstrap {
             disabled = true;
-            return mutator.set_legacy_ecdsa_session_token_disabled().map_err(MetaTxnError::from);
+            return mutator.set_legacy_ecdsa_session_token_disabled();
         }
-        disabled = mutator.get_legacy_ecdsa_session_token_disabled().map_err(MetaTxnError::from)?;
+        disabled = mutator.get_legacy_ecdsa_session_token_disabled()?;
         Ok(())
     })?;
     if disabled {

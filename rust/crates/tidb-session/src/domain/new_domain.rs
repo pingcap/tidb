@@ -346,7 +346,7 @@ where
     // owner's and the statistics writers' `mysql.*` rows and the reload's
     // rebases use it too.
     let node_auto_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> = Arc::new(
-        tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone(), txn_timeout)
+        tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone())
             .with_service(Arc::clone(&options.auto_id_service)),
     );
     let (catalog, reloader, schema_validator) = crate::domain::real_tikv_node::spawn_catalog_reloader(
@@ -442,7 +442,6 @@ where
         Arc::new(crate::cluster_sysvar_writer::RealClusterSysvarWriter::new(
             Arc::new(opener.clone()),
             users.global_vars(),
-            txn_timeout,
             etcd.clone(),
             Arc::clone(&ddl_session_pool) as _,
         )),
@@ -486,7 +485,7 @@ where
         factory.install_etcd_client(Arc::clone(client));
     }
     factory.set_stats_lease(config.stats_lease.slow_save_interval());
-    factory.install_meta_store(Arc::new(opener.clone()), txn_timeout, Arc::clone(&ddl_session_pool) as _);
+    factory.install_store(Arc::new(opener.clone()), Arc::clone(&ddl_session_pool) as _);
     let factory = factory.shared();
     if options.cross_keyspaces {
         crate::domain::cross_ks::install_cross_ks_runtime_factory(&factory, config).map_err(engine_error)?;
@@ -590,7 +589,7 @@ where
         &resource_groups.store,
         &resource_groups.controller,
     );
-    factory.start_ru_stats_writer(Arc::new(options.opener.clone()), options.txn_timeout);
+    factory.start_ru_stats_writer(Arc::new(options.opener.clone()));
     let replica_read_checker =
         crate::domain::cluster_topology::ReplicaReadChecker::start(cluster_topology, options.users.global_vars())
             .map_err(engine_error)?;

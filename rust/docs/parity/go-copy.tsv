@@ -499,6 +499,7 @@ name	value_expr	2	different functions that share a name
 name	value_length	2	different functions that share a name
 name	varint_len	2	one per generated protobuf package, as in Go
 name	view_invalid	2	different functions that share a name
+name	with_internal_source_and_task_type	2	one calls the other and turns its error or session into this layer's type
 name	with_internal_source_type	2	one calls the other and turns its error or session into this layer's type
 name	with_retry	3	different functions that share a name
 name	with_rpc_interceptor	2	read: same name, different job
@@ -553,9 +554,6 @@ near	tidb-goruntime::lock tidb-goruntime::lock_at	50	read: alike in text, differ
 near	tidb-infoschema-issyncer::apply_create_schema tidb-infoschema-issyncer::apply_recover_schema	46	Go's applyCreateSchema and applyRecoverSchema
 near	tidb-ingestor-ingestctrl::ingest tidb-ingestor-ingestctrl::multi_ingest	57	ImportSST's Ingest and MultiIngest are two gRPC methods with their own messages
 near	tidb-ingestor-simplesst::create_dup_writer tidb-ingestor-simplesst::create_storage_writer	85	read: alike in text, different rules
-near	tidb-kv::batch_get tidb-kv::commit	49	read: alike in text, different rules
-near	tidb-kv::batch_get tidb-kv::get	50	read: alike in text, different rules
-near	tidb-kv::commit tidb-kv::get	49	read: alike in text, different rules
 near	tidb-kv::delete tidb-kv::set	177	read: alike in text, different rules
 near	tidb-kv::get_low_resolution_timestamp_async tidb-kv::get_timestamp_async	48	read: alike in text, different rules
 near	tidb-kv::get_tiflash_store_count tidb-kv::store_addresses	61	read: alike in text, different rules
@@ -808,7 +806,6 @@ text	which is already behind the txn safe point	2	read: the same text for differ
 tiny	tidb-ast::from tidb-hack::from	23	read: one-line accessors of different types
 tiny	tidb-autoid-service::seek_to_first_auto_id_signed tidb-autoid::seek_to_first_auto_id_unsigned	30	read: one-line accessors of different types
 tiny	tidb-autoid-service::seek_to_first_auto_id_unsigned tidb-autoid::seek_to_first_auto_id_unsigned	30	read: one-line accessors of different types
-tiny	tidb-autoid::call tidb-store-driver-txn::call	15	a one-line deadline of each transaction type
 tiny	tidb-br::from_session tidb-expensivequery::new	19	read: one-line accessors of different types
 tiny	tidb-checksum::close tidb-encrypt::close	16	read: one-line accessors of different types
 tiny	tidb-chunk::get_row tidb-executor-join::row	21	the probe's chkBuf chunks, which it swaps for the build side's own; no List
@@ -916,8 +913,6 @@ type	tidb-kv::GcState tidb-unistore-tikv::GcState	3	read: different types with a
 type	tidb-kv::KvIterator tidb-kv::StorageIterator	5	read: different types with alike fields
 type	tidb-kv::KvIterator tidb-structure::RawKvIterator	4	read: different types with alike fields
 type	tidb-kv::KvIterator tikv-client-rs::KvIterator	5	read: different types with alike fields
-type	tidb-kv::RequestSource tikv-client-rs::RequestSource	3	read: different types with alike fields
-type	tidb-kv::SnapshotInterceptor tidb-store-driver-txn::SnapshotInterceptor	4	read: different types with alike fields
 type	tidb-kv::StorageIterator tidb-structure::RawKvIterator	4	read: different types with alike fields
 type	tidb-kv::StorageIterator tikv-client-rs::KvIterator	5	the object-safe form of kv.Iterator over StorageError; the client's own trait returns its error text and flags
 type	tidb-kv::StoreType tidb-planner-cardinality::RowSizeStore	4	read: different types with alike fields
@@ -1024,7 +1019,6 @@ words	tidb-datatype::truncated_wrong_value_error tidb-store-driver-error::catalo
 words	tidb-dbterror::std_err_msg tidb-terror::std_err_msg	8	two error catalogs, as Go
 words	tidb-ddl-build::convert tidb-table::convert_column_value	11	a partition bound's strict conversion and a column value's; other flags and errors
 words	tidb-ddl-build::convert_in tidb-ddl::convert_to	3	two contexts over one conversion
-words	tidb-ddl-build::exec_restricted_sql_with tidb-ddl::gc_delete_range_job_ids	8	a helper and a query
 words	tidb-ddl-build::find_column_info tidb-model::find_column_info	3	two containers
 words	tidb-ddl::internal_ddl_context tidb-ddl::split_context	2	with and without a deadline
 words	tidb-ddl::masking_policy_type_from_expr tidb-model::new	9	the parsed type and the stored one
@@ -1147,7 +1141,6 @@ words	tidb-server::poll_readable tidb-server::thread_io	17	one wait and a retrie
 words	tidb-session::as_datetime_ts tidb-variable::parse_read_timestamp	14	Go parseTsExprAsDatetime (staleread) and parseTSFromTime (sysvar)
 words	tidb-session::enter_if_autocommit_off tidb-session::enter_implicit_provider	8	different statements
 words	tidb-session::log_commit_failed tidb-session::log_retried_commit	8	two messages
-words	tidb-session::run_in_new_txn tidb-store-driver-txn::run_in_new_txn	11	bootstrap's session and the store's transaction
 words	tidb-sessionctx::ddl_default_conversion_flags tidb-util::query_type_flags	5	different statements' flags
 words	tidb-sessionctx::ddl_default_conversion_flags tidb-util::show_type_flags	5	different statements' flags
 words	tidb-sessionctx::next_statement_context_id tikv-client-rs::next_backoffer_id	9	the client is a library of its own

@@ -28,7 +28,7 @@ use tidb_jemalloc as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Once, PoisonError};
 use tidb_goruntime::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tidb_autoid::cluster_auto_id::{
     get_auto_id_service_leader_etcd_path, AutoIdServiceAllocRequest, AutoIdServiceRebaseRequest, AutoIdServiceRpc,
@@ -49,9 +49,6 @@ fn err_autoinc_read_failed() -> MysqlError {
 
 /// Go `batch`: the IDs each meta transaction reserves.
 const BATCH: i64 = 4000;
-
-/// How long each meta read and the commit may take.
-const META_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Go `autoIDKey`.
 type AutoIdKey = (i64, i64);
@@ -529,7 +526,6 @@ impl Service {
         ClusterAutoIdStore::over_key(
             Arc::clone(&self.store),
             tidb_meta::key::auto_increment_id_kv_key(db_id, tbl_id),
-            META_TIMEOUT,
         )
     }
 
@@ -769,6 +765,7 @@ impl AutoIdServiceRpc for Service {
 #[cfg(test)]
 mod autoid_test {
     use super::*;
+    use std::time::Duration;
 
     /// Go's `NullspaceID` keyspace of a classic store.
     const NULLSPACE: u32 = u32::MAX;

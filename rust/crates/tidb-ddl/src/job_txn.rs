@@ -197,10 +197,16 @@ impl<'a> JobTxn<'a> {
     }
 
     /// The pairs `inner` returned for `[start, end)` with this step's writes
-    /// over them.
+    /// over them, in key order; a write without a value is a deletion.
     fn overlay(&self, stored: MetaPairs, start: &[u8], end: &[u8]) -> MetaPairs {
-        let written = self.writes.range(start.to_vec()..).take_while(|(key, _)| key.as_slice() < end);
-        tidb_store_driver_txn::meta_txn::union_writes(stored, written)
+        let mut merged: BTreeMap<_, _> = stored.into_iter().collect();
+        for (key, write) in self.writes.range(start.to_vec()..).take_while(|(key, _)| key.as_slice() < end) {
+            match write {
+                Some(value) => merged.insert(key.clone(), value.clone()),
+                None => merged.remove(key),
+            };
+        }
+        merged.into_iter().collect()
     }
 }
 
@@ -449,6 +455,25 @@ impl tidb_infoschema::cluster_catalog::MetaSnapshot for EmptySnapshot {
     }
 }
 
+/// The store of a test that opens no transaction on it.
+#[cfg(test)]
+pub(crate) struct UnusedStore;
+
+#[cfg(test)]
+impl tidb_kv::kv_storage::Storage for UnusedStore {
+    fn begin(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        unreachable!("the test opens no transaction")
+    }
+
+    fn begin_read_only(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        unreachable!("the test opens no transaction")
+    }
+
+    fn begin_read_only_at(&self, _: u64) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        unreachable!("the test opens no transaction")
+    }
+}
+
 /// A step session over a pool no statement reaches, for a test that drives a
 /// step's meta writes alone (Go `kv.RunInNewTxn` + `meta.NewMutator`).
 #[cfg(test)]
@@ -462,20 +487,6 @@ pub(crate) fn unused_step_session(start_mode: crate::StartMode) -> StepSession {
 
         fn restricted_sql_executor(&self) -> std::sync::Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
             unreachable!("the test's step runs no statement")
-        }
-    }
-
-    struct UnusedStore;
-
-    impl tidb_meta::MetaStore for UnusedStore {
-        fn run_in_new_txn(
-            &self,
-            _: &tidb_gocontext::Context,
-            _: &str,
-            _: bool,
-            _: &mut dyn FnMut(&mut dyn tidb_meta::transaction::MetaTransaction) -> Result<(), tidb_meta::MetaError>,
-        ) -> Result<(), String> {
-            unreachable!("the test's step generates no schema version")
         }
     }
 

@@ -303,7 +303,7 @@ fn test_bootstrap_in_next_gen_invalid_system_table() {
     });
     tidb_session::bootstrap_publish::override_layout_on_this_thread(Some(BootstrapLayout::NextGen));
     let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
-    let err = tidb_session::bootstrap_publish::init_system_tables(&opener, std::time::Duration::from_secs(20))
+    let err = tidb_session::bootstrap_publish::init_system_tables(&opener)
         .expect_err("a partitioned system table refuses the bootstrap");
     assert!(err.contains("system table should not be partitioned table"), "{err}");
 }

@@ -168,10 +168,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         txn.rollback()
             .map_err(|error| error.to_string())?;
         let auto_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> = Arc::new(
-            tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(
-                opener.clone(),
-                transaction_timeout,
-            ),
+            tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone()),
         );
         let catalog = Arc::new(InfoCache::new_for_cross_ks(loaded));
         if let Some(legacy) = legacy_next_gen.get() {
@@ -211,10 +208,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
                 opener.clone(),
                 transaction_timeout,
             )) as Arc<dyn ClusterTransactions>,
-            meta_store: Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(
-                Arc::new(opener.clone()),
-                transaction_timeout,
-            )),
+            store: Arc::new(opener.clone()),
             info_cache: catalog.clone(),
             schema_validator: validator.clone(),
             schema_pins: pins.clone(),
@@ -286,7 +280,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         workers.info_schema = Some(reloader);
         let ddl_client = super::cross_ks_ddl::DdlClient {
             opener: opener.clone(),
-            meta_store: resources.meta_store.clone(),
+            store: resources.store.clone(),
             pool: pool.clone(),
             server_state,
             min_job_id: min_job_id.clone(),

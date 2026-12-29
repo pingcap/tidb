@@ -638,17 +638,12 @@ impl AffinityFlashbackTest {
     /// Runs `f` on the meta of a new transaction on the store.
     fn in_meta_txn(
         &self,
-        f: impl FnMut(&tidb_meta::transaction::Mutator<&mut dyn tidb_meta::transaction::MetaTransaction>) -> tidb_meta::Result<()>,
+        f: impl FnMut(&tidb_meta::transaction::Mutator<tidb_meta::transaction::KvTransaction<'_>>) -> tidb_meta::Result<()>,
     ) {
         let mut f = f;
-        self.domain
-            .factory()
-            .meta_store
-            .get()
-            .unwrap()
-            .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
-                let meta = tidb_meta::transaction::Mutator::new(txn);
-                f(&meta)
+        tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), &**self.domain.factory().store.get().unwrap(), true, |_, txn| {
+                let meta = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
+                Ok(f(&meta)?)
             })
             .unwrap();
     }

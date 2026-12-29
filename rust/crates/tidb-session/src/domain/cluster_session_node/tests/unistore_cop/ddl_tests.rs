@@ -7361,18 +7361,13 @@ fn ddl_jobs_never_reads_history_below_min_job_id() {
     tk.must_exec("use test");
     tk.must_exec("create table hist_bound_t (a int)");
     let job_id: i64 = tk.must_query("admin show ddl jobs 1").rows()[0][0].parse().unwrap();
-    stack
-        .factory
-        .meta_store
-        .get()
-        .unwrap()
-        .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
-            let mut txn = txn;
-            tidb_structure::TxStructure::new(&mut txn, tidb_tablecodec::table_key::META_PREFIX).h_set(
+    tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), &**stack.factory.store.get().unwrap(), false, |_, txn| {
+            let mut txn = tidb_meta::transaction::KvTransaction::new(txn);
+            Ok(tidb_structure::TxStructure::new(&mut txn, tidb_tablecodec::table_key::META_PREFIX).h_set(
                 tidb_meta::key::DDL_JOB_HISTORY,
                 &tidb_meta::key::job_id_key(1),
                 b"{not a job",
-            )
+            )?)
         })
         .unwrap();
     assert!(tk.exec_to_err("select count(*) from information_schema.ddl_jobs").is_some(), "an unbounded read decodes the entry");
@@ -7422,13 +7417,8 @@ fn cancelled_job_history_entry_too_large_drops_its_args() {
     // after the limit was lowered (the history table row went in first).
     let job_id: i64 = tk.must_query("admin show ddl jobs 1").rows()[0][0].parse().unwrap();
     let mut history = None;
-    stack
-        .factory
-        .meta_store
-        .get()
-        .unwrap()
-        .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
-            history = tidb_meta::transaction::Mutator::new(txn).get_history_ddl_job::<tidb_model::Job>(job_id)?;
+    tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), &**stack.factory.store.get().unwrap(), false, |_, txn| {
+            history = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).get_history_ddl_job::<tidb_model::Job>(job_id)?;
             Ok(())
         })
         .unwrap();
@@ -7603,13 +7593,9 @@ fn reorg_partition_backfills_only_a_primary_key_with_index_entries() {
         let have_entries = |index: i64| {
             let prefix = tidb_tablecodec::table_key::encode_table_index_prefix(pid, index);
             let mut found = false;
-            stack
-                .factory
-                .meta_store
-                .get()
-                .unwrap()
-                .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_OTHERS, true, &mut |txn| {
-                    found = !tidb_structure::transaction::RawTransaction::scan_prefix(txn, &prefix)?.is_empty();
+            tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_OTHERS), &**stack.factory.store.get().unwrap(), true, |_, txn| {
+                    let end = tidb_kv::Key::from_bytes(prefix.clone()).prefix_next();
+                    found = !txn.scan(&prefix, end.as_bytes(), Some(1), &tidb_gocontext::Context::background())?.is_empty();
                     Ok(())
                 })
                 .unwrap();

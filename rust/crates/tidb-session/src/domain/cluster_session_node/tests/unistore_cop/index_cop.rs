@@ -54,12 +54,7 @@ fn scan_context(stack: &UnistoreClusterStack, table: &str, indexes: &[&str]) -> 
     let pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool> = Arc::new(pool);
     let row_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> =
         Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default());
-    let schema_ver = Arc::new(tidb_ddl::SchemaVersionManager::new(Arc::new(
-        tidb_store_driver_txn::meta_txn::MetaStore::new(
-            Arc::new(stack.opener.clone()),
-            std::time::Duration::from_secs(20),
-        ),
-    )));
+    let schema_ver = Arc::new(tidb_ddl::SchemaVersionManager::new(Arc::new(stack.opener.clone())));
     let backfiller = tidb_ddl::worker::new_index_backfiller(&row_ids, &pool, None, &schema_ver);
     let physical_id = info.id;
     ScanContext::new(backfiller, &tidb_model::Job::default(), info, ids, physical_id).unwrap()

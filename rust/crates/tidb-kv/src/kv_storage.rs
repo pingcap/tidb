@@ -12,11 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/kv`'s `Storage` and `Transaction`, the part a transaction of its
-//! own (`kv.RunInNewTxn`) uses: begin at a fresh timestamp, read a key at the
-//! transaction's start, commit a mutation set. The store driver implements
-//! them; packages below it read and write meta through them, as Go's
-//! `meta/autoid` does through `kv.Storage`.
+//! Go `pkg/kv`'s `Storage` and `Transaction`. The store driver implements
+//! them; packages below it read and write through them, as Go's `meta/autoid`
+//! does through `kv.Storage`.
 
 use crate::transaction::{
     BufferMutation,
@@ -33,7 +31,7 @@ pub struct SnapshotScanRegion {
     pub pairs: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
-/// Go `kv.Transaction`, narrowed to a transaction of its own.
+/// Go `kv.Transaction`. Its reads see what it wrote.
 pub trait Transaction: Send {
     /// Go `StartTS`.
     fn start_ts(&self) -> u64;
@@ -45,6 +43,31 @@ pub trait Transaction: Send {
     /// Go `SetOption(kv.Priority, ...)` and `SetDiskFullOpt(...)`.
     fn set_write_level(&mut self, level: crate::TxnWriteLevel);
 
+    /// Go `SetOption(kv.ResourceGroupName, name)`: the group of the
+    /// transaction's requests.
+    fn set_resource_group_name(&mut self, _name: &str) {}
+
+    /// Go `SetOption(kv.ResourceGroupTagger, tagger)`: Top SQL's tag of the
+    /// transaction's requests.
+    fn set_resource_group_tagger(&mut self, _tagger: &crate::StatementResourceGroupTagger) {}
+
+    /// Go `SetOption(kv.RPCInterceptor, interceptor)`: it wraps every request
+    /// the transaction sends.
+    fn add_rpc_interceptor(&mut self, _interceptor: tikv_client::RpcInterceptorHandle) {}
+
+    /// Go `SetOption(kv.SizeLimits, ...)` of the entry limit alone, the total
+    /// staying `kv.TxnTotalSizeLimit`.
+    fn set_entry_size_limit(&mut self, _limit: u64) {}
+
+    /// Go `SetOption(kv.TxnSource, source)`.
+    fn set_txn_source(&mut self, _source: u64) {}
+
+    /// The transaction as the table layer reads and writes it: Go's table
+    /// methods take the `kv.Transaction` itself.
+    fn table_storage(&mut self) -> Result<Box<dyn crate::storage::TableStorage>, crate::Error> {
+        Err("this transaction holds no tables".into())
+    }
+
     /// Go `SetOption(kv.CollectRuntimeStats, stats)`: the snapshot's reads
     /// also collect their RPCs into `stats`.
     fn set_snapshot_runtime_stats(&mut self, stats: crate::SnapshotRuntimeStatsHandle);
@@ -53,15 +76,15 @@ pub trait Transaction: Send {
     /// publishes its details into `slot`.
     fn set_commit_details(&mut self, slot: tikv_client::util::SharedCommitDetails);
 
-    /// Go `Get` at the transaction's start timestamp.
+    /// Go `Get`.
     fn get(
         &mut self,
         key: &[u8],
         call: &tidb_gocontext::Context,
     ) -> Result<Option<Vec<u8>>, crate::Error>;
 
-    /// Go `BatchGet` at the transaction's start timestamp: the keys that
-    /// exist, with their values.
+    /// Go `BatchGet` as `BatchGetValue` answers it: the keys that exist, with
+    /// their values.
     fn batch_get(
         &mut self,
         keys: &[Vec<u8>],
@@ -153,6 +176,12 @@ pub trait Storage: Send + Sync {
     /// Go `GetSnapshot(kv.NewVersion(startTS))`: a transaction at `start_ts`
     /// that may only read.
     fn begin_read_only_at(&self, start_ts: u64) -> Result<Box<dyn Transaction>, crate::Error>;
+}
+
+impl std::fmt::Debug for dyn Storage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Storage")
+    }
 }
 
 /// A shared storage handle is the storage, as Go's `kv.Storage` interface

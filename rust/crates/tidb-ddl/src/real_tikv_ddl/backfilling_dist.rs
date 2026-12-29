@@ -100,21 +100,12 @@ fn get_tbl_info<S: StoreClient>(
     ddl: &BackfillDdl<S>,
     job: &Job,
 ) -> Result<tidb_model::TableInfo, Error> {
-    reorg_transaction(
-        &ddl.opener,
-        &crate::job_ctx::internal_ddl_source(),
-        |meta, _, _, _| {
-            let raw = meta
-                .get(&tidb_meta::key::table_kv_key(job.schema_id, job.table_id))
-                .map_err(DdlPlanError::from)?
-                .ok_or_else(|| {
-                    ClusterDdlError::backfill_message(format!("table {} not found", job.table_id))
-                })?;
-            let table = serde_json::from_slice(&raw)
-                .map_err(|e| ClusterDdlError::backfill(&e))?;
-            Ok((table, Vec::new()))
-        },
-    )
+    run_in_new_txn(&crate::job_ctx::internal_ddl_ctx(), &ddl.opener, true, |txn| {
+        Mutator::new(KvTransaction::new(txn))
+            .table(job.schema_id, job.table_id)
+            .map_err(|error| DdlPlanError::from_cause(&error))?
+            .ok_or_else(|| ClusterDdlError::backfill_message(format!("table {} not found", job.table_id)))
+    })
     .map_err(|e| Arc::new(e) as Error)
 }
 pub(super) fn reorg_for_task(meta: &BackfillTaskMeta, table: tidb_model::TableInfo) -> AddIndexReorg {
@@ -298,18 +289,9 @@ fn generate_read_index_plan<S: StoreClient>(
     let backfiller = ddl.new_backfiller();
     let mut metas = Vec::new();
     for id in &reorg.physical_ids {
-        let range = run_in_new_txn(
-            &ddl.opener,
-            &NewTxnOptions::of_job(reorg),
-            |_, snapshot, buffer, _| {
-                Ok((
-                    table_range(backfiller.as_ref(), reorg, *id, snapshot, buffer)?,
-                    Vec::new(),
-                ))
-            },
-        )
-        .map_err(|e| Arc::new(e) as Error)?
-        .map_err(|e| plain(e.message))?;
+        let mut snap = reorg_snapshot(&ddl.opener, reorg).map_err(|e| Arc::new(e) as Error)?;
+        let store = snap.table_storage().map_err(|e| plain(e.to_string()))?;
+        let range = table_backfill::get_table_range(&*store, reorg.table.name.original(), *id).map_err(|e| plain(e.message))?;
         let Some((start, end)) = range else {
             continue;
         };

@@ -38,39 +38,6 @@ use crate::{
     GetOptions, Getter, Key, KvIterator, MemStorage, Mutator, Retriever,
 };
 
-
-/// Go `kv.Storage` as `kv.RunInNewTxn` reads through it.
-pub trait KvStorage: Send + Sync + fmt::Debug {
-    /// Go `kv.RunInNewTxn` of a read: `f` reads a new transaction's snapshot
-    /// at the transaction's start ts.
-    ///
-    /// # Errors
-    ///
-    /// The transaction's or `f`'s error.
-    fn run_in_new_txn(
-        &self,
-        f: &mut dyn FnMut(u64, &dyn TableStorage) -> Result<(), StorageError>,
-    ) -> Result<(), StorageError>;
-
-    /// Go `kv.RunInNewTxn(ctx, store, true, f)` of a write: each attempt is
-    /// a new optimistic transaction, `f` reading its snapshot at its start
-    /// ts and buffering its writes, which commit when `f` returns; a
-    /// retryable failure starts another attempt (Go's backoff loop), under
-    /// `source_type` (`kv.WithInternalSourceType`) and at `level`.
-    ///
-    /// # Errors
-    ///
-    /// `f`'s error, or the commit's.
-    fn run_in_new_write_txn(
-        &self,
-        _source_type: &str,
-        _level: crate::TxnWriteLevel,
-        _f: &mut dyn FnMut(u64, &dyn TableStorage) -> Result<(), StorageError>,
-    ) -> Result<(), StorageError> {
-        Err(StorageError::Backend("this storage runs no new write transaction".to_owned()))
-    }
-}
-
 /// A failure reported by a storage backend.
 ///
 /// Kept typed through the table and SQL adapters so a diagnostic's text never
@@ -97,6 +64,15 @@ impl fmt::Display for StorageError {
     }
 }
 
+impl std::error::Error for StorageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            StorageError::Sql(error) => Some(error),
+            StorageError::NotFound => Some(&*crate::kv_errors::ERR_NOT_EXIST),
+            StorageError::Backend(_) => None,
+        }
+    }
+}
 
 impl StorageError {
     /// Go `ToSQLError`: an error with a TiDB identity keeps it (`kv.ErrNotExist`
@@ -515,7 +491,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
 
     /// Go `sctx.GetStore()`: the storage new transactions begin on. `None`
     /// for a backend that has none, which is the in-process engine.
-    fn kv_storage(&self) -> Option<std::sync::Arc<dyn KvStorage>> {
+    fn kv_storage(&self) -> Option<std::sync::Arc<dyn crate::kv_storage::Storage>> {
         None
     }
 

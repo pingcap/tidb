@@ -88,7 +88,7 @@ impl NodeDdlSessionPool {
         let lease = tidb_domain_core::node_config::parse_file_schema_lease(
             &tidb_config::config_tree::config::get_global_config().lease,
         ).map_err(|error| error.to_string())?;
-        let row_ids = Arc::new(tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone(), timeout));
+        let row_ids = Arc::new(tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone()));
         Self::for_store_with_mode(
             opener, timeout, row_ids, false,
             lease, true, &|_| false,
@@ -107,7 +107,7 @@ impl NodeDdlSessionPool {
         let lease = tidb_domain_core::node_config::parse_file_schema_lease(
             &tidb_config::config_tree::config::get_global_config().lease,
         ).map_err(|error| error.to_string())?;
-        let row_ids = Arc::new(tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone(), timeout));
+        let row_ids = Arc::new(tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone()));
         let system_db_filter = |db: &tidb_model::db::DBInfo| !tidb_metadef::db::is_system_db(db.name.lowercase());
         Self::for_store_with_mode(opener, timeout, row_ids, false, lease, false, &system_db_filter)
     }
@@ -155,7 +155,7 @@ impl NodeDdlSessionPool {
                 privileges.clone(), None,
             )),
             Arc::new(crate::cluster_sysvar_writer::RealClusterSysvarWriter::new(
-                Arc::new(opener.clone()), globals.clone(), timeout, None, worker_pool.clone(),
+                Arc::new(opener.clone()), globals.clone(), None, worker_pool.clone(),
             )),
             catalog, privileges, globals.clone(), Arc::clone(&stats), row_ids,
             crate::domain::cluster_session_node::open_pool_session,

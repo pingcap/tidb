@@ -33,10 +33,13 @@ pub const TXN_RETRYABLE_MARK: &str = "[try again later]";
 /// Go `kv.IsTxnRetryableError`.
 #[must_use]
 pub fn is_txn_retryable_error(error: Option<&(dyn Error + 'static)>) -> bool {
-    error.is_some()
-        && (ERR_TXN_RETRYABLE.equal(error)
-            || ERR_WRITE_CONFLICT.equal(error)
-            || ERR_WRITE_CONFLICT_IN_TIDB.equal(error))
+    let Some(cause) = error.map(tidb_terror::root_cause) else {
+        return false;
+    };
+    let mysql_error = cause.downcast_ref::<tidb_terror::MysqlError>();
+    [&ERR_TXN_RETRYABLE, &ERR_WRITE_CONFLICT, &ERR_WRITE_CONFLICT_IN_TIDB]
+        .into_iter()
+        .any(|proto| mysql_error.map_or_else(|| proto.equal(Some(cause)), |error| error.equal(proto)))
 }
 
 /// Go `kv.IsErrNotFound`.

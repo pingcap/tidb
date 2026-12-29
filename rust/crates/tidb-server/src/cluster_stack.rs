@@ -329,10 +329,10 @@ fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeE
         false,
     )
     .map_err(engine_error)?;
-    let splits = tidb_session::bootstrap_publish::init_system_tables(&opener, COPROCESSOR_QUERY_TIMEOUT)
+    let splits = tidb_session::bootstrap_publish::init_system_tables(&opener)
         .map_err(engine_error)?;
     split_bootstrap_tables(process, &splits);
-    tidb_session::mysql_bootstrap::init_tidb_schema_cache_size(&opener, CONTROL_PLANE_TIMEOUT)
+    tidb_session::mysql_bootstrap::init_tidb_schema_cache_size(&opener)
         .map_err(engine_error)?;
     // Go `getStoreBootstrapVersionWithCache`.
     let upgrade_store =
@@ -487,7 +487,6 @@ fn run_in_bootstrap_session(process: &NodeProcess<'_>, ver: i64) -> Result<(), R
             // upgrade lock so only one TiDB creates the tables.
             let global_batches = tidb_session::mysql_bootstrap::init_bootstrap_dependent_tables(
                 &opener,
-                COPROCESSOR_QUERY_TIMEOUT,
                 curr_ver,
             )
             .map_err(engine_error)?;

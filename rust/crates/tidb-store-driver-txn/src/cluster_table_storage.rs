@@ -255,8 +255,6 @@ where
     /// refused.
     snapshot: Option<crate::transaction::snapshot::TikvSnapshot<S>>,
     start_ts: u64,
-    /// Reused by all reads in this statement; see `SessionSnapshot`.
-    cancellation: tidb_gocontext::Context,
 }
 
 /// One statement snapshot whose ordinary PD timestamp request is in flight.
@@ -287,7 +285,6 @@ impl<S: StoreClient> PreparedStatementSnapshot<S> {
             snapshot: Some(transaction.snapshot()),
             transaction: tidb_goruntime::sync::Mutex::new(Some(transaction)),
             start_ts,
-            cancellation: tidb_gocontext::Context::background(),
         })
     }
 }
@@ -313,7 +310,6 @@ impl StatementSnapshot {
             snapshot: Some(transaction.snapshot()),
             transaction: tidb_goruntime::sync::Mutex::new(Some(transaction)),
             start_ts,
-            cancellation: tidb_gocontext::Context::background(),
         })
     }
 
@@ -362,15 +358,6 @@ impl<S: StoreClient> StatementSnapshot<S> {
             .map_err(|error| StorageError::Backend(error.to_string()))
     }
 
-    /// A read's call context: the statement's own (Go passes the statement
-    /// ctx to `KVSnapshot.Get`, which has no deadline of its own). Each RPC
-    /// is bounded by client-go's per-request timeout (`SendReqCtx`'s
-    /// `ReadTimeoutShort`), as in Go; a call-level deadline put the call
-    /// interceptor's deadline wrapper on every RPC.
-    fn call(&self) -> tidb_gocontext::Context {
-        self.cancellation.clone()
-    }
-
     fn reader(&self) -> Result<&crate::transaction::snapshot::TikvSnapshot<S>, StorageError> {
         self.snapshot
             .as_ref()
@@ -409,6 +396,33 @@ impl<S: StoreClient> Drop for StatementSnapshot<S> {
     }
 }
 
+/// Go `tikvSnapshot`'s reads under a context without a deadline.
+impl<S: StoreClient> ClusterSnapshot for crate::transaction::snapshot::TikvSnapshot<S> {
+    fn point_rpc_counts(&self) -> (u64, u64) {
+        self.snapshot_point_rpc_counts()
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+        Self::get(self, key.as_bytes(), &tidb_gocontext::Context::background())
+            .map(|result| result.value)
+            .map_err(classify)
+    }
+
+    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+        let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
+        Self::batch_get(self, &keys, &tidb_gocontext::Context::background()).map_err(classify)
+    }
+
+    fn scan(&self, start: &Key, end: &Key, limit: Option<usize>) -> Result<SnapshotPairs, StorageError> {
+        Self::scan(self, start.as_bytes(), end.as_bytes(), limit, &tidb_gocontext::Context::background())
+            .map_err(classify)
+    }
+
+    fn start_ts(&self) -> u64 {
+        self.read_ts()
+    }
+}
+
 impl<S: StoreClient> ClusterSnapshot for StatementSnapshot<S> {
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.with_transaction(|transaction| transaction.set_snapshot_read_options(&options));
@@ -432,40 +446,15 @@ impl<S: StoreClient> ClusterSnapshot for StatementSnapshot<S> {
     }
 
     fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        let call = self.call();
-        let read_ts = self.start_ts;
-        let bytes = key.as_bytes();
-        debug_assert_eq!(read_ts, self.reader()?.read_ts());
-        self.reader()?
-            .get(bytes, &call)
-            .map(|result| result.value)
-            .map_err(classify)
+        ClusterSnapshot::get(self.reader()?, key)
     }
 
     fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
-        let call = self.call();
-        let read_ts = self.start_ts;
-        let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
-        debug_assert_eq!(read_ts, self.reader()?.read_ts());
-        self.reader()?
-            .batch_get(&keys, &call)
-            .map_err(classify)
+        ClusterSnapshot::batch_get(self.reader()?, keys)
     }
 
-    fn scan(
-        &self,
-        start: &Key,
-        end: &Key,
-        limit: Option<usize>,
-    ) -> Result<SnapshotPairs, StorageError> {
-        let call = self.call();
-        let read_ts = self.start_ts;
-        let start = start.as_bytes();
-        let end = end.as_bytes();
-        debug_assert_eq!(read_ts, self.reader()?.read_ts());
-        self.reader()?
-            .scan(start, end, limit, &call)
-            .map_err(classify)
+    fn scan(&self, start: &Key, end: &Key, limit: Option<usize>) -> Result<SnapshotPairs, StorageError> {
+        ClusterSnapshot::scan(self.reader()?, start, end, limit)
     }
 
     fn start_ts(&self) -> u64 {
@@ -1761,20 +1750,6 @@ mod tests {
         );
     }
 
-    /// A statement read runs under the statement's call context, with no
-    /// deadline of its own (Go hands `KVSnapshot.Get` the statement ctx;
-    /// each RPC carries client-go's per-request timeout instead).
-    #[test]
-    fn a_statement_read_has_no_call_deadline() {
-        let snapshot: StatementSnapshot = StatementSnapshot {
-            transaction: tidb_goruntime::sync::Mutex::new(None),
-            snapshot: None,
-            start_ts: 42,
-            cancellation: tidb_gocontext::Context::background(),
-        };
-        assert!(snapshot.call().deadline().is_none());
-    }
-
     #[test]
     /// A finished statement snapshot refuses further reads, and finishing it
     /// twice is a no-op.
@@ -1786,7 +1761,6 @@ mod tests {
             transaction: tidb_goruntime::sync::Mutex::new(None),
             snapshot: None,
             start_ts: 42,
-            cancellation: tidb_gocontext::Context::background(),
         };
         assert_eq!(snapshot.start_ts(), 42);
         assert!(

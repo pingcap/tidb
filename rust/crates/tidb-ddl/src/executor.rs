@@ -718,19 +718,11 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
     ) -> Result<(), MysqlError> {
         if self.scheduler.start_mode() == crate::StartMode::Br {
             // BR applies its own split strategy while restoring table data.
-            let store =
-                tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&self.opener), self.timeout);
-            return tidb_meta::MetaStore::run_in_new_txn(
-                &store,
-                &tidb_gocontext::Context::background(),
-                tidb_kv::INTERNAL_TXN_DDL,
-                true,
-                &mut |txn| {
-                    let meta = tidb_meta::transaction::Mutator::new(txn);
-                    crate::cluster_ddl::handle_auto_inc_id(&meta, schema_id, table)
-                },
-            )
-            .map_err(MysqlError::unknown);
+            return tidb_kv::run_in_new_txn(&crate::job_ctx::internal_ddl_ctx(), &self.opener, true, |_, txn| {
+                let meta = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
+                Ok(crate::cluster_ddl::handle_auto_inc_id(&meta, schema_id, table)?)
+            })
+            .map_err(|error| MysqlError::of_cause(&*error));
         }
         if let Some(regions) = self.scheduler.region_store.get() {
             crate::pre_split::pre_split_and_scatter_table(

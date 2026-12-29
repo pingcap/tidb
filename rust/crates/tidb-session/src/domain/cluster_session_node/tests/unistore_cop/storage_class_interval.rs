@@ -785,13 +785,12 @@ fn test_storage_class_interval_recalc_skips_tables_not_in_normal_mode() {
     let catalog = stack.factory.catalog.get_latest();
     let db_id = catalog.schema_by_name("test").unwrap().read().id;
     let table_id = catalog.table_info_by_name("test", "t").unwrap().1.read().id;
-    let meta_store = stack.factory.meta_store.get().unwrap().clone();
+    let store = stack.factory.store.get().unwrap().clone();
     // Reads the table from the metadata, or with a mode, writes that mode.
     let table_meta = move |mode: Option<tidb_model::TableMode>| -> TableInfo {
         let mut read = None;
-        meta_store
-            .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
-                let m = tidb_meta::transaction::Mutator::new(txn);
+        tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), &*store, false, |_, txn| {
+                let m = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
                 let mut info = m.table(db_id, table_id)?.expect("the table exists");
                 if let Some(mode) = mode {
                     info.mode = mode;

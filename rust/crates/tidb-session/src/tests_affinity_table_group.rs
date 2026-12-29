@@ -211,16 +211,11 @@ impl Env {
     /// Go `kv.RunInNewTxn` with a `meta.Mutator`.
     fn meta<T>(
         &self,
-        f: impl Fn(&tidb_meta::transaction::Mutator<&mut dyn tidb_meta::transaction::MetaTransaction>) -> tidb_meta::Result<T>,
+        f: impl Fn(&tidb_meta::transaction::Mutator<tidb_meta::transaction::KvTransaction<'_>>) -> tidb_meta::Result<T>,
     ) -> T {
         let mut res = None;
-        self.domain
-            .factory()
-            .meta_store
-            .get()
-            .unwrap()
-            .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
-                res = Some(f(&tidb_meta::transaction::Mutator::new(txn))?);
+        tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), &**self.domain.factory().store.get().unwrap(), true, |_, txn| {
+                res = Some(f(&tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)))?);
                 Ok(())
             })
             .unwrap();

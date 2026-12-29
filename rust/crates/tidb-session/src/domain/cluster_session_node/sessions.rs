@@ -233,9 +233,7 @@ impl DomainSessions for Domain {
         if let Some(client) = self.kv_client.as_ref() {
             storage = storage.with_client(Arc::clone(client));
         }
-        storage = storage.with_kv_storage(Arc::new(
-            tidb_domain_core::cluster_transactions::ClusterKvStorage(Arc::clone(&self.transactions)),
-        ));
+        storage = storage.with_kv_storage(self.transactions.kv_storage());
         // Go's one infoschema per schema version: the node builds it once
         // and every session takes a clone.
         let loaded = self.catalog.get_latest();

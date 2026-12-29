@@ -45,7 +45,7 @@ fn test_manager() {
         keyspace: target.factory.store_keyspace().to_owned(),
         coordinator: Arc::default(),
         transactions: target.factory.transactions.clone(),
-        meta_store: target.factory.meta_store.get().unwrap().clone(),
+        store: target.factory.store.get().unwrap().clone(),
         info_cache: Arc::new(
             tidb_infoschema_issyncer::catalog_watch::InfoCache::new_for_cross_ks(catalog),
         ),

@@ -40,7 +40,6 @@ use tidb_store_driver_txn::transaction::StoreClient;
 use tidb_ddl_serverstate::{EtcdSyncer, MemSyncer, Syncer};
 use tidb_gocontext::Context as GoContext;
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
-use crate::cluster_ddl::ExchangePartitionValidation;
 use tidb_ddl_build::plan_error::DdlPlanError;
 use crate::ddl_job_scheduler::{must_reload_schemas, SchemaLoader};
 use tidb_ddl_systable::MinJobIdRefresher;
@@ -55,8 +54,6 @@ use crate::real_tikv_ddl::{
 
 use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_infoschema_isvalidator::SchemaValidator;
-use tidb_kv::cluster_storage::ClusterSnapshot;
-use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer};
 use tidb_datatype::Datum;
 use tidb_table::tables::{RowDecodeContext, TableHandle};
 use tidb_pd_client::EtcdClient;
@@ -662,17 +659,18 @@ fn classic_compatibility_settled() -> bool {
 /// session tokens are permanently disabled once all instances are >= 8.5.9.
 fn detect_and_update_classic_compatibility_once(
     server_info: &tidb_domain_serverinfo::serverinfo_syncer::Syncer,
-    store: &dyn tidb_meta::MetaStore,
+    store: &dyn tidb_kv::kv_storage::Storage,
 ) -> Result<(), String> {
     if !tidb_vardef::is_legacy_ecdsa_session_token_disabled() {
         // Adopt a transition persisted by another node, even if this scan
         // cannot establish the cluster version. Once observed, it must never
         // be undone.
         let mut disabled = false;
-        store.run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
-            disabled = tidb_meta::transaction::Mutator::new(txn).get_legacy_ecdsa_session_token_disabled()?;
+        tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), store, true, |_, txn| {
+            disabled = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).get_legacy_ecdsa_session_token_disabled()?;
             Ok(())
-        })?;
+        })
+        .map_err(|error| error.to_string())?;
         if disabled {
             tidb_vardef::set_legacy_ecdsa_session_token_disabled(true);
         }
@@ -750,9 +748,11 @@ fn detect_and_update_classic_compatibility_once(
         tidb_model::index::set_global_index_v_1_supported(all_support_global_idx_v1);
     }
     if all_support_modern_ecdsa && !tidb_vardef::is_legacy_ecdsa_session_token_disabled() {
-        store.run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
-            tidb_meta::transaction::Mutator::new(txn).set_legacy_ecdsa_session_token_disabled()
-        })?;
+        tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), store, true, |_, txn| {
+            Ok(tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn))
+                .set_legacy_ecdsa_session_token_disabled()?)
+        })
+        .map_err(|error| error.to_string())?;
         // Legacy timestamps are not authenticated, so this is a durable
         // one-way security transition rather than a token-lifetime grace
         // period.
@@ -857,7 +857,7 @@ pub fn clean_up_temp_dir(se: &tidb_ddl_session::DdlSession, path: &std::path::Pa
 fn detect_and_update_classic_compatibility(
     has_etcd: bool,
     server_info: &Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>,
-    store: Arc<dyn tidb_meta::MetaStore>,
+    store: Arc<dyn tidb_kv::kv_storage::Storage>,
 ) -> Option<(Sender<()>, JoinHandle<()>)> {
     if !has_etcd {
         tidb_model::set_job_ver_in_use(tidb_model::JobVersion::V2);
@@ -1762,7 +1762,6 @@ where
     S: StoreClient,
 {
     opener: Arc<TikvStorage<S>>,
-    timeout: Duration,
     auto_ids: Option<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>,
     /// The etcd client this node announces its catalog changes through, so
     /// peers' watches fire promptly. `None` leaves them to their lease tick;
@@ -1929,9 +1928,7 @@ where
             region_store: Arc::default(),
             auto_ids: Arc::default(),
             start_mode: std::sync::OnceLock::new(),
-            schema_ver: Arc::new(crate::SchemaVersionManager::new(Arc::new(
-                tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&opener), timeout),
-            ))),
+            schema_ver: Arc::new(crate::SchemaVersionManager::new(Arc::clone(&opener) as _)),
             submitter: std::sync::OnceLock::new(),
         });
         let submitter = crate::job_submitter::JobSubmitter::start(
@@ -1973,7 +1970,6 @@ where
         Self {
             auto_ids: None,
             opener,
-            timeout,
             notifier,
             schema_sync,
             submitter,
@@ -2005,7 +2001,7 @@ where
             put(&self.job_version_detector, detect_and_update_classic_compatibility(
                 self.notifier.is_some(),
                 &self.server_info,
-                Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&self.opener), self.timeout)),
+                Arc::clone(&self.opener) as _,
             ));
         }
         // An upgrading node runs the upgrade's DDL itself.
@@ -2701,9 +2697,7 @@ mod schema_sync_tests {
                 (**opener).clone(), Duration::from_secs(20), Arc::clone(&row_ids), true,
                 Duration::from_millis(500), // Go testkit's schema lease.
             ).unwrap();
-        let schema_ver = Arc::new(crate::SchemaVersionManager::new(Arc::new(
-            tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(opener), Duration::from_secs(20)),
-        )));
+        let schema_ver = Arc::new(crate::SchemaVersionManager::new(Arc::clone(opener) as _));
         KvTableIndexBackfiller::new(&row_ids, &pool, &schema_ver)
     }
 
@@ -4905,131 +4899,7 @@ where
     }
 }
 
-/// The index backfill, performed by the very code an `INSERT` uses.
-///
-/// `TableCommon::create_index_with_context` expresses Go's reorg step: it walks
-/// the table's rows, computes each entry from the row, and refuses a UNIQUE
-/// index whose existing rows already collide -- leaving the table without the
-/// index, which is what TiDB answers too. Nothing about it is
-/// cluster-specific; it is the same call the in-process tier makes, over the
-/// same `TableStorage` seam, which here is bound to the DDL transaction's
-/// snapshot and staging buffer. That reuse is the point: an index whose
-/// entries were written by a second implementation would disagree with the one
-/// the write path maintains from the next `INSERT` onwards.
-/// Auto-id counters read and bumped inside the DDL transaction itself: what a
-/// row move that must allocate a fresh `_tidb_rowid` allocates from.
-#[derive(Debug)]
-struct DdlTransactionAutoIds {
-    storage: ClusterTableStorage,
-}
-
-use tidb_table::tables::TableAutoId;
-
-impl tidb_table::table_from_meta::TableAutoIds for DdlTransactionAutoIds {
-    fn allocator_for(&self, db_id: i64, table: &tidb_model::TableInfo) -> TableAutoId {
-        self.over(tidb_autoid::cluster_auto_id::auto_id_key_for(db_id, table))
-    }
-
-    fn row_allocator_for(&self, db_id: i64, table: &tidb_model::TableInfo) -> TableAutoId {
-        let db_id = if table.auto_id_schema_id == 0 {
-            db_id
-        } else {
-            table.auto_id_schema_id
-        };
-        self.over(tidb_meta::key::auto_table_id_kv_key(db_id, table.id))
-    }
-
-    fn random_allocator_for(&self, db_id: i64, table: &tidb_model::TableInfo) -> TableAutoId {
-        self.over(tidb_autoid::cluster_auto_id::auto_random_id_key_for(
-            db_id, table,
-        ))
-    }
-}
-
-impl DdlTransactionAutoIds {
-    fn over(&self, key: Vec<u8>) -> TableAutoId {
-        TableAutoId::over(
-            Arc::new(DdlTransactionAutoIdStore {
-                storage: Mutex::new(self.storage.clone()),
-                key: tidb_kv::Key::from_bytes(key),
-            }),
-            tidb_autoid::get_step(),
-        )
-    }
-}
-
-/// One counter key, as Go's `alloc4Signed` reads and bumps it, through the DDL
-/// transaction's buffer.
-#[derive(Debug)]
-struct DdlTransactionAutoIdStore {
-    storage: Mutex<ClusterTableStorage>,
-    key: tidb_kv::Key,
-}
-
-impl DdlTransactionAutoIdStore {
-    fn last(&self) -> Result<u64, tidb_autoid::AutoIdStoreError> {
-        let mut storage = self.storage.lock().expect("auto id storage poisoned");
-        match tidb_kv::storage::TableStorage::get(&mut *storage, &self.key) {
-            Ok(value) => tidb_meta::value::parse_int_value(&value)
-                .map(|value| value as u64)
-                .map_err(|error| tidb_terror::MysqlError::of_cause(&error).into()),
-            Err(tidb_kv::storage::StorageError::NotFound) => Ok(0),
-            Err(error) => Err(error.to_mysql_error().into()),
-        }
-    }
-
-    fn store(&self, end: u64) -> Result<(), tidb_autoid::AutoIdStoreError> {
-        let mut storage = self.storage.lock().expect("auto id storage poisoned");
-        tidb_kv::storage::TableStorage::set(
-            &mut *storage,
-            self.key.clone(),
-            tidb_meta::value::encode_int_value(end as i64),
-        )
-        .map_err(|error| error.to_mysql_error().into())
-    }
-}
-
-impl tidb_autoid::AutoIdStore for DdlTransactionAutoIdStore {
-    fn reserve(
-        &self,
-        step: u64,
-        unsigned: bool,
-    ) -> Result<(u64, u64), tidb_autoid::AutoIdStoreError> {
-        let base = self.last()?;
-        let end = tidb_autoid::advance(base, step, unsigned);
-        self.store(end)?;
-        Ok((base, end))
-    }
-
-    fn next_global(&self) -> Result<u64, tidb_autoid::AutoIdStoreError> {
-        Ok(self.last()?.wrapping_add(1))
-    }
-
-    fn rebase(
-        &self,
-        required: u64,
-        unsigned: bool,
-        _stats: Option<&tidb_autoid::AllocatorRuntimeStats>,
-    ) -> Result<(), tidb_autoid::AutoIdStoreError> {
-        if tidb_autoid::exceeds(required, self.last()?, unsigned) {
-            self.store(required)?;
-        }
-        Ok(())
-    }
-
-    fn force_rebase(
-        &self,
-        required: u64,
-        _unsigned: bool,
-    ) -> Result<(), tidb_autoid::AutoIdStoreError> {
-        self.store(required)
-    }
-
-    fn reset(&self) -> Result<(), tidb_autoid::AutoIdStoreError> {
-        self.store(0)
-    }
-}
-
+/// Go's backfill workers and what they reach through `ddlCtx`.
 #[derive(Clone)]
 struct KvTableIndexBackfiller {
     /// The node's row-ID allocators, for the reorg handle's row.
@@ -5136,10 +5006,11 @@ fn is_owner(owner: &dyn tidb_owner::Manager) -> bool {
 }
 
 /// Go `reorgPartitionWorker.BackfillData`: the table as the job sees it, with
-/// the counters a colliding heap row's fresh handle comes from, read and
-/// bumped in this batch's transaction.
+/// the allocators a colliding heap row's fresh handle comes from (Go
+/// `getTable(jobCtx.getAutoIDRequirement(), ...)`).
 fn reorg_partition_batch(
-    storage: &ClusterTableStorage,
+    row_ids: &dyn tidb_table::table_from_meta::TableAutoIds,
+    store: &dyn tidb_kv::storage::TableStorage,
     reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
     physical_id: i64,
     start: &[u8],
@@ -5147,17 +5018,16 @@ fn reorg_partition_batch(
     batch_size: usize,
     context: &tidb_tblctx::StaticMutateContext,
 ) -> Result<tidb_ddl_build::backfilling::ReorgBatch, MysqlError> {
-    let ids = DdlTransactionAutoIds { storage: storage.clone() };
-    cluster_table(&reorg.table, &AutoIdSource::In { db_id: reorg.schema_id, ids: &ids })?
+    cluster_table(&reorg.table, &AutoIdSource::In { db_id: reorg.schema_id, ids: row_ids })?
         .with_new_collation_mode(tidb_datatype::new_collation_enabled())
-        .reorg_partition_batch(&mut storage.clone(), physical_id, start, end, batch_size, context)
+        .reorg_partition_batch(store, physical_id, start, end, batch_size, context)
         .map_err(backfill_failure)
 }
 
 /// Go `updateColumnWorker.BackfillData`.
 fn update_column_batch(
     table: &mut tidb_table::tables::TableCommon,
-    storage: &mut ClusterTableStorage,
+    store: &dyn tidb_kv::storage::TableStorage,
     reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
     start: &[u8],
     end: &[u8],
@@ -5183,7 +5053,7 @@ fn update_column_batch(
         })?;
     table
         .update_column_batch(
-            storage,
+            store,
             old_offset,
             changing,
             start,
@@ -5193,36 +5063,6 @@ fn update_column_batch(
             context,
         )
         .map_err(tidb_ddl_build::column_changes::modify_column_error)
-}
-
-impl KvTableIndexBackfiller {
-    /// The column `check` changes, through Go `checkModifyColumnData` on a
-    /// pooled session: a found row is the change's error, any other failure
-    /// the step's.
-    fn check_column_data(
-        &self,
-        check: &crate::cluster_ddl::add_index::ColumnDataCheck,
-    ) -> Result<Option<MysqlError>, MysqlError> {
-        let old_column = check
-            .table
-            .columns
-            .iter_deref()
-            .find(|column| column.read().id == check.old_column_id)
-            .map(|column| column.read().clone_like_go())
-            .ok_or_else(|| exchange_validation_internal("the modified column is absent".to_owned()))?;
-        match crate::cluster_ddl::modify_column::check_modify_column_data(
-            self.session_pool.as_ref(),
-            &check.schema,
-            check.table.name.original(),
-            &old_column,
-            &check.new_column,
-            check.check_value_range,
-        ) {
-            Ok(()) => Ok(None),
-            Err((true, error)) => Ok(Some(error)),
-            Err((false, error)) => Err(error),
-        }
-    }
 }
 
 impl IndexBackfiller for KvTableIndexBackfiller {
@@ -5328,155 +5168,40 @@ impl IndexBackfiller for KvTableIndexBackfiller {
         }))
     }
 
-    fn reorg_add_index(
+    fn backfill_data(
         &self,
         reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
         work: crate::real_tikv_ddl::AddIndexReorgWork<'_>,
-        snapshot: Arc<dyn ClusterSnapshot>,
-        buffer: &MutationBuffer,
-    ) -> Result<crate::real_tikv_ddl::AddIndexReorgAnswer, MysqlError> {
-        use crate::real_tikv_ddl::{AddIndexReorgAnswer, AddIndexReorgWork};
-        let storage = ClusterTableStorage::new(buffer.clone(), snapshot);
+        store: &dyn tidb_kv::storage::TableStorage,
+    ) -> Result<tidb_ddl_build::backfilling::ReorgBatch, MysqlError> {
+        use crate::real_tikv_ddl::AddIndexReorgWork;
         let context = &reorg_table_mutate_context(&reorg.session_vars);
-        let mut table = match work {
-            AddIndexReorgWork::PartitionCopy { physical_id, start, end, batch_size } => {
-                return reorg_partition_batch(&storage, reorg, physical_id, start, end, batch_size, context)
-                    .map(AddIndexReorgAnswer::Batch);
-            }
-            AddIndexReorgWork::CheckColumn(check) => {
-                return self.check_column_data(check).map(AddIndexReorgAnswer::Checked);
-            }
-            _ => reorg_table(reorg)?,
-        };
-        match work {
-            AddIndexReorgWork::CheckColumn(_) | AddIndexReorgWork::PartitionCopy { .. } => {
-                unreachable!("answered above")
-            }
-            AddIndexReorgWork::UpdateColumn { start, end, batch_size, .. } => {
-                update_column_batch(&mut table, &mut storage.clone(), reorg, start, end, batch_size, context)
-                    .map(AddIndexReorgAnswer::Batch)
-            }
-            AddIndexReorgWork::TableRange { physical_id } => table
-                .physical_record_range(&mut storage.clone(), physical_id)
-                .map(AddIndexReorgAnswer::Range)
-                .map_err(backfill_failure),
-            AddIndexReorgWork::RangeEndKey { start, end } => {
-                tidb_ddl_build::table_backfill::get_range_end_key(&mut storage.clone(), start, end)
-                    .map(AddIndexReorgAnswer::EndKey)
-                    .map_err(backfill_failure)
-            }
-            AddIndexReorgWork::Backfill {
-                physical_id,
-                start,
-                end,
-                batch_size,
-            } => {
-                let decode = RowDecodeContext::for_write(context).with_qualifier(&reorg.schema_name.to_string(), reorg.table.name.original());
-                add_partial_index_conditions(&mut table, reorg, context)?;
-                table
-                    .backfill_index_batch(
-                        &mut storage.clone(),
-                        &reorg.index_ids,
-                        physical_id,
-                        start,
-                        end,
-                        batch_size,
-                        &decode,
-                    )
-                    .map(AddIndexReorgAnswer::Batch)
-                    .map_err(backfill_failure)
-            }
-            AddIndexReorgWork::CleanUpGlobalIndex {
-                physical_id,
-                start,
-                end,
-                batch_size,
-            } => {
-                add_partial_index_conditions(&mut table, reorg, context)?;
-                table
-                .clean_up_global_index_batch(
-                    &mut storage.clone(),
-                    &reorg.index_ids,
-                    physical_id,
-                    start,
-                    end,
-                    batch_size,
-                    &RowDecodeContext::for_write(context),
-                )
-                .map(AddIndexReorgAnswer::Batch)
-                .map_err(backfill_failure)
-            }
-            AddIndexReorgWork::Merge {
-                index_id,
-                physical_id,
-                start,
-                end,
-                batch_size,
-            } => table
-                .merge_temp_index_batch(
-                    &mut storage.clone(),
-                    index_id,
-                    physical_id,
-                    start,
-                    end,
-                    batch_size,
-                )
-                .map(AddIndexReorgAnswer::Batch)
-                .map_err(backfill_failure),
+        if let AddIndexReorgWork::PartitionCopy { physical_id, start, end, batch_size } = work {
+            return reorg_partition_batch(&*self.row_ids, store, reorg, physical_id, start, end, batch_size, context);
         }
+        let mut table = reorg_table(reorg)?;
+        match work {
+            AddIndexReorgWork::PartitionCopy { .. } => unreachable!("answered above"),
+            AddIndexReorgWork::UpdateColumn { start, end, batch_size, .. } => {
+                return update_column_batch(&mut table, store, reorg, start, end, batch_size, context);
+            }
+            AddIndexReorgWork::Backfill { physical_id, start, end, batch_size } => {
+                let decode = RowDecodeContext::for_write(context)
+                    .with_qualifier(&reorg.schema_name.to_string(), reorg.table.name.original());
+                add_partial_index_conditions(&mut table, reorg, context)?;
+                table.backfill_index_batch(store, &reorg.index_ids, physical_id, start, end, batch_size, &decode)
+            }
+            AddIndexReorgWork::CleanUpGlobalIndex { physical_id, start, end, batch_size } => {
+                add_partial_index_conditions(&mut table, reorg, context)?;
+                let decode = RowDecodeContext::for_write(context);
+                table.clean_up_global_index_batch(store, &reorg.index_ids, physical_id, start, end, batch_size, &decode)
+            }
+            AddIndexReorgWork::Merge { index_id, physical_id, start, end, batch_size } => {
+                table.merge_temp_index_batch(store, index_id, physical_id, start, end, batch_size)
+            }
+        }
+        .map_err(backfill_failure)
     }
-
-    fn stage_exchange_partition_check(
-        &self,
-        plan: &ExchangePartitionValidation,
-        snapshot: Arc<dyn ClusterSnapshot>,
-        buffer: &MutationBuffer,
-    ) -> Result<(), MysqlError> {
-        self.validate_exchange_partition(plan, snapshot, buffer)
-    }
-
-    /// Go `checkForeignKeyConstrain`: a restricted query on a pooled
-    /// session, reading committed rows.
-    fn stage_foreign_key_check(
-        &self,
-        plan: &tidb_ddl_build::session_pool::ForeignKeyCheck,
-        _snapshot: Arc<dyn ClusterSnapshot>,
-        _buffer: &MutationBuffer,
-    ) -> Result<(), MysqlError> {
-        crate::cluster_ddl::foreign_key::check_foreign_key_constrain(self.session_pool.as_ref(), plan)}
-    fn stage_cache_table_check(
-        &self,
-        table: &tidb_model::TableInfo,
-        snapshot: Arc<dyn ClusterSnapshot>,
-        buffer: &MutationBuffer,
-    ) -> Result<(), MysqlError> {
-        let mut storage = ClusterTableStorage::new(buffer.clone(), snapshot);
-        let mut probe = cluster_table(table, &AutoIdSource::Unavailable)?;
-        probe.enable_cache(&mut storage).map_err(|error| {
-            let error = match error {
-                tidb_table::tables::KvTableError::Mysql(error) => error,
-                other => tidb_terror::MysqlError::unknown(format!(
-                    "cache table size check failed: {other:?}"
-                )),
-            };
-            error
-        })
-    }
-}
-
-impl KvTableIndexBackfiller {
-    /// Go `checkExchangePartitionRecordValidation`: restricted queries on
-    /// pooled sessions, reading committed rows.
-    fn validate_exchange_partition(
-        &self,
-        plan: &ExchangePartitionValidation,
-        _snapshot: Arc<dyn ClusterSnapshot>,
-        _buffer: &MutationBuffer,
-    ) -> Result<(), MysqlError> {
-        crate::cluster_ddl::exchange_partition::check_exchange_partition_record_validation(
-            self.session_pool.as_ref(),
-            plan,
-        )}
 }
 
 /// Go `dbterror.ErrCheckConstraintIsViolated.GenWithStackByArgs(constr.Name.L)`.
@@ -5724,41 +5449,22 @@ mod reorg_context_tests {
 #[cfg(test)]
 mod classic_compatibility_tests {
     use super::*;
-    use tidb_goruntime::sync::Mutex;
-    use tidb_meta::transaction::MemoryTransaction;
 
-    /// Go `mockstore.NewMockStore` as the detector uses it: one meta
-    /// keyspace, and Go `mockCommitErrorInNewTxn` as `commit_error`.
-    #[derive(Default)]
-    struct MockStore {
-        data: Mutex<MemoryTransaction>,
-        commit_error: std::sync::atomic::AtomicBool,
+    /// Go `mockstore.NewMockStore`.
+    fn new_mock_store() -> Arc<crate::embedded_store::InProcessOpener> {
+        let (_, store) = crate::embedded_store::in_process_write_stack().unwrap();
+        Arc::new(store)
     }
 
-    impl tidb_meta::MetaStore for MockStore {
-        fn run_in_new_txn(
-            &self,
-            _ctx: &tidb_gocontext::Context,
-            _source_type: &str,
-            _retryable: bool,
-            f: &mut dyn FnMut(&mut dyn tidb_meta::transaction::MetaTransaction) -> tidb_meta::Result<()>,
-        ) -> Result<(), String> {
-            let mut data = self.data.lock().unwrap();
-            let mut txn = data.clone();
-            f(&mut txn).map_err(|error| error.to_string())?;
-            if self.commit_error.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err("mock commit error".to_owned());
-            }
-            *data = txn;
+    /// Go `kv.RunInNewTxn` over `meta.NewMutator(txn).GetLegacyECDSASessionTokenDisabled()`.
+    fn legacy_disabled(store: &dyn tidb_kv::kv_storage::Storage) -> bool {
+        let mut disabled = false;
+        tidb_kv::run_in_new_txn(&crate::job_ctx::internal_ddl_ctx(), store, true, |_, txn| {
+            disabled = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).get_legacy_ecdsa_session_token_disabled()?;
             Ok(())
-        }
-    }
-
-    impl MockStore {
-        fn legacy_disabled(&self) -> bool {
-            let mut txn = self.data.lock().unwrap().clone();
-            tidb_meta::transaction::Mutator::new(&mut txn).get_legacy_ecdsa_session_token_disabled().unwrap()
-        }
+        })
+        .unwrap();
+        disabled
     }
 
     fn reset() {
@@ -5792,7 +5498,7 @@ mod classic_compatibility_tests {
     fn detect_and_update_classic_compatibility_test() {
         let original_disabled = tidb_vardef::is_legacy_ecdsa_session_token_disabled();
         let server_info = syncer();
-        let store = Arc::new(MockStore::default());
+        let store = new_mock_store();
         // other ut in the same address space might change it
         reset();
         assert_eq!(tidb_model::get_job_ver_in_use(), tidb_model::JobVersion::V1);
@@ -5800,7 +5506,7 @@ mod classic_compatibility_tests {
 
         // in ut
         reset();
-        assert!(detect_and_update_classic_compatibility(false, &server_info, store.clone()).is_none());
+        assert!(detect_and_update_classic_compatibility(false, &server_info, store.clone() as _).is_none());
         assert_eq!(tidb_model::get_job_ver_in_use(), tidb_model::JobVersion::V2);
         assert!(tidb_model::index::get_global_index_v_1_supported());
 
@@ -5877,7 +5583,7 @@ mod classic_compatibility_tests {
                 }
             },
         );
-        let (_stop, worker) = detect_and_update_classic_compatibility(true, &server_info, store.clone())
+        let (_stop, worker) = detect_and_update_classic_compatibility(true, &server_info, store.clone() as _)
             .expect("the detector keeps polling");
         worker.join().unwrap();
         DETECT_CLASSIC_COMPATIBILITY_INTERVAL.store(interval, std::sync::atomic::Ordering::SeqCst);
@@ -5896,22 +5602,23 @@ mod classic_compatibility_tests {
                 ("newer versions", &["8.0.11-TiDB-v8.5.9", "8.0.11-TiDB-v9.0.0-alpha"][..], true),
             ] {
                 reset();
-                let store = MockStore::default();
+                let store = new_mock_store();
                 mock_get_all_server_info(versions);
                 detect_and_update_classic_compatibility_once(&server_info, &store).unwrap();
                 assert_eq!(tidb_vardef::is_legacy_ecdsa_session_token_disabled(), disabled, "{name}");
-                assert_eq!(store.legacy_disabled(), disabled, "{name}");
+                assert_eq!(legacy_disabled(&store), disabled, "{name}");
             }
 
             // persist before disabling and never re-enable
             reset();
-            let store = MockStore::default();
+            let store = new_mock_store();
             mock_get_all_server_info(&["8.0.11-TiDB-v8.5.9"]);
-            store.commit_error.store(true, std::sync::atomic::Ordering::SeqCst);
+            const COMMIT_FAILPOINT: &str = "github.com/pingcap/tidb/pkg/kv/mockCommitErrorInNewTxn";
+            tidb_failpoint::enable(COMMIT_FAILPOINT, "return(\"no_retry\")").unwrap();
             let error = detect_and_update_classic_compatibility_once(&server_info, &store).unwrap_err();
             assert!(error.contains("mock commit error"), "{error}");
             assert!(!tidb_vardef::is_legacy_ecdsa_session_token_disabled());
-            store.commit_error.store(false, std::sync::atomic::Ordering::SeqCst);
+            tidb_failpoint::disable(COMMIT_FAILPOINT);
             detect_and_update_classic_compatibility_once(&server_info, &store).unwrap();
             assert!(tidb_vardef::is_legacy_ecdsa_session_token_disabled());
             // A restarted node must observe the persisted switch, even with

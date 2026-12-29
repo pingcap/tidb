@@ -24,7 +24,8 @@ use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType};
 use tidb_driver_error::ExecError;
-use tidb_kv::storage::{KvStorage, TableStorage};
+use tidb_kv::kv_storage::{Storage, Transaction};
+use tidb_kv::storage::TableStorage;
 use tidb_model::{ColumnInfo, GoShared, TableInfo};
 use tidb_proto::tipb;
 use tidb_table::tables::{Index, TableCommon, TableHandle};
@@ -142,6 +143,11 @@ fn storage_error(error: tidb_kv::storage::StorageError) -> ExecError {
     }
 }
 
+/// The transaction as the table's methods take it.
+fn table_storage(txn: &mut dyn Transaction) -> Result<Box<dyn TableStorage>, ExecError> {
+    txn.table_storage().map_err(|error| ExecError::Mysql(tidb_terror::MysqlError::of_cause(&*error)))
+}
+
 /// Go `kv.Handle.Encoded()`.
 fn encoded_handle(handle: &TableHandle) -> Vec<u8> {
     match handle {
@@ -190,12 +196,13 @@ fn limit_pb(count: u64) -> tipb::Executor {
 
 /// What the admin executors share: the statement, the coprocessor client
 /// and the storage new transactions begin on.
+#[derive(Clone)]
 pub struct AdminIndexContext {
     pub(crate) ctx: crate::StmtContext,
     /// The table's database.
     pub(crate) database: String,
     pub(crate) client: Arc<dyn tidb_kv::Client>,
-    pub(crate) kv_storage: Arc<dyn KvStorage>,
+    pub(crate) kv_storage: Arc<dyn Storage>,
     pub(crate) init_cap: usize,
     pub(crate) max_chunk_size: usize,
 }
@@ -205,6 +212,16 @@ impl AdminIndexContext {
     /// for all partitions of the table, which share its ID.
     fn activate_schema_read_only_write(&self, table: &TableCommon) -> Result<(), ExecError> {
         self.ctx.activate_schema_read_only_write(table.read_meta().id, &self.database).map_err(ExecError::Mysql)
+    }
+
+    /// Go `kv.RunInNewTxn(kv.WithInternalSourceType(ctx, kv.InternalTxnAdmin),
+    /// e.Ctx().GetStore(), true, f)`.
+    fn run_in_new_txn(&self, mut f: impl FnMut(&mut dyn Transaction) -> Result<(), ExecError>) -> Result<(), ExecError> {
+        let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_ADMIN);
+        tidb_kv::run_in_new_txn(&ctx, &*self.kv_storage, true, |_, txn| {
+            f(txn).map_err(|error| crate::DriverError::from(error).to_mysql_error().into())
+        })
+        .map_err(|error| ExecError::Mysql(tidb_terror::MysqlError::of_cause(&*error)))
     }
 
     /// One DAG request over `key_ranges` at `start_ts`, kept in order
@@ -376,24 +393,10 @@ impl RecoverIndexExec {
         let mut current_handle: Option<TableHandle> = None;
         loop {
             let mut result = BackfillResult::default();
-            let mut failure = None;
-            let storage = Arc::clone(&self.admin.kv_storage);
-            let outcome = storage.run_in_new_write_txn(tidb_kv::INTERNAL_TXN_ADMIN, tidb_kv::TxnWriteLevel::default(), &mut |start_ts, store| {
-                match self.backfill_index_in_txn(start_ts, store, current_handle.as_ref()) {
-                    Ok(batch) => {
-                        result = batch;
-                        Ok(())
-                    }
-                    Err(error) => {
-                        failure = Some(error);
-                        Err(tidb_kv::storage::StorageError::Backend("recover index".to_owned()))
-                    }
-                }
-            });
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            outcome.map_err(storage_error)?;
+            self.admin.clone().run_in_new_txn(|txn| {
+                result = self.backfill_index_in_txn(txn.start_ts(), &*table_storage(txn)?, current_handle.as_ref())?;
+                Ok(())
+            })?;
             total_added_cnt += result.added_count;
             total_scan_cnt += result.scan_row_count;
             // no more rows
@@ -650,27 +653,17 @@ impl CleanupIndexExec {
     /// Go `cleanTableIndex`.
     fn clean_table_index(&mut self) -> Result<(), ExecError> {
         loop {
-            let mut failure = None;
-            let storage = Arc::clone(&self.admin.kv_storage);
-            // It frees space, so an almost full disk takes it.
-            let level = tidb_kv::TxnWriteLevel {
-                disk_full_opt: tikv_client::proto::kvrpcpb::DiskFullOpt::AllowedOnAlmostFull,
-                ..Default::default()
-            };
-            let outcome = storage.run_in_new_write_txn(tidb_kv::INTERNAL_TXN_ADMIN, level, &mut |start_ts, store| {
-                let attempt = self
-                    .fetch_index(start_ts)
-                    .and_then(|()| self.batch_get_record(store))
-                    .and_then(|(keys, values)| self.delete_dangling_idx(store, &keys, &values));
-                attempt.map_err(|error| {
-                    failure = Some(error);
-                    tidb_kv::storage::StorageError::Backend("cleanup index".to_owned())
-                })
-            });
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            outcome.map_err(storage_error)?;
+            self.admin.clone().run_in_new_txn(|txn| {
+                // It frees space, so an almost full disk takes it.
+                txn.set_write_level(tidb_kv::TxnWriteLevel {
+                    disk_full_opt: tikv_client::proto::kvrpcpb::DiskFullOpt::AllowedOnAlmostFull,
+                    ..Default::default()
+                });
+                let store = table_storage(txn)?;
+                self.fetch_index(txn.start_ts())?;
+                let (keys, values) = self.batch_get_record(&*store)?;
+                self.delete_dangling_idx(&*store, &keys, &values)
+            })?;
             if self.scan_row_cnt == 0 {
                 break;
             }

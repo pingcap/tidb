@@ -689,33 +689,8 @@ impl std::fmt::Debug for StatementKvContextCell {
     }
 }
 
-/// Request-origin metadata propagated to storage RPCs.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct RequestSource {
-    /// Whether the request is internal to TiDB.
-    pub internal: bool,
-    /// Internal request category: a statement label or an internal
-    /// source constant, shared rather than copied per request.
-    pub source_type: std::borrow::Cow<'static, str>,
-    /// Explicit user/client category.
-    pub explicit_source_type: String,
-}
-
-impl RequestSource {
-    /// Go `kv.Transaction.SetOption` of the request-source options, the only
-    /// ones `RunInNewTxn` sets.
-    pub fn set_option(&mut self, option: OptionKey, value: crate::TxnOptionValue) {
-        use crate::TxnOptionValue;
-        match (option, value) {
-            (OptionKey::RequestSourceInternal, TxnOptionValue::Bool(internal)) => self.internal = internal,
-            (OptionKey::RequestSourceType, TxnOptionValue::String(source_type)) => self.source_type = source_type.into(),
-            (OptionKey::ExplicitRequestSourceType, TxnOptionValue::String(source_type)) => {
-                self.explicit_source_type = source_type;
-            }
-            (option, value) => unreachable!("RunInNewTxn sets no option {option:?} = {value:?}"),
-        }
-    }
-}
+/// Go `kv.RequestSource`, which is client-go's.
+pub use tikv_client::util::RequestSource;
 
 /// Returns the internal source type carried by a typed request context.
 #[must_use]
@@ -796,6 +771,20 @@ pub fn with_internal_source_type(ctx: &tidb_gocontext::Context, source: &str) ->
     tidb_gocontext::Context::with_value::<TraceContextKey, _>(
         ctx,
         tikv_client::util::with_internal_source_type(&trace, source),
+    )
+}
+
+/// Go `kv.WithInternalSourceAndTaskType(ctx, source, taskName)`.
+#[must_use]
+pub fn with_internal_source_and_task_type(
+    ctx: &tidb_gocontext::Context,
+    source: &str,
+    task_name: &str,
+) -> tidb_gocontext::Context {
+    let trace = trace_context(ctx).cloned().unwrap_or_default();
+    tidb_gocontext::Context::with_value::<TraceContextKey, _>(
+        ctx,
+        tikv_client::util::with_internal_source_and_task_type(&trace, source, task_name),
     )
 }
 

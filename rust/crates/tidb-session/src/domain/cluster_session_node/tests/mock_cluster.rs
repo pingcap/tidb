@@ -455,8 +455,27 @@ impl MockTransactions {
     }
 }
 
+/// The store of sessions whose transactions are [`MockTransactions`]'s.
+struct UnusedStore;
+
+impl tidb_kv::kv_storage::Storage for UnusedStore {
+    fn begin(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        panic!("unexpected mock Store call")
+    }
+
+    fn begin_read_only(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        panic!("unexpected mock Store call")
+    }
+
+    fn begin_read_only_at(&self, _: u64) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        panic!("unexpected mock Store call")
+    }
+}
+
 impl ClusterTransactions for MockTransactions {
-    fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {panic!("unexpected mock Store call")}
+    fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {
+        Arc::new(UnusedStore)
+    }
     /// A current read is at a fresh timestamp.
     fn fresh_timestamp(&self) -> Result<u64, String> {
         Ok(self.0.timestamp())

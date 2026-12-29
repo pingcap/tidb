@@ -2608,14 +2608,14 @@ fn test_get_schedule_tune_factors() {
         },
         tune_factors: schstatus::TuneFactors { amplify_factor: 1.5 },
     };
-    let store = stack.factory.meta_store.get().unwrap();
-    store.run_in_new_txn(&ctx, tidb_kv::INTERNAL_DIST_TASK, true, &mut |txn| {
-        tidb_meta::transaction::Mutator::new(txn).set_dxf_schedule_tune_factors(keyspace, &factors)
+    let store = stack.factory.store.get().unwrap();
+    tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&ctx, tidb_kv::INTERNAL_DIST_TASK), &**store, true, |_, txn| {
+        Ok(tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).set_dxf_schedule_tune_factors(keyspace, &factors)?)
     }).unwrap();
     assert_eq!(tidb_dxf_handle::get_schedule_tune_factors(&ctx, keyspace).unwrap(), factors.tune_factors);
     factors.ttl_info.expire_time = (chrono::Utc::now() - chrono::Duration::hours(1)).fixed_offset();
-    store.run_in_new_txn(&ctx, tidb_kv::INTERNAL_DIST_TASK, true, &mut |txn| {
-        tidb_meta::transaction::Mutator::new(txn).set_dxf_schedule_tune_factors(keyspace, &factors)
+    tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&ctx, tidb_kv::INTERNAL_DIST_TASK), &**store, true, |_, txn| {
+        Ok(tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).set_dxf_schedule_tune_factors(keyspace, &factors)?)
     }).unwrap();
     assert_eq!(tidb_dxf_handle::get_schedule_tune_factors(&ctx, keyspace).unwrap(), schstatus::get_default_tune_factors());
 }

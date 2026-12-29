@@ -76,7 +76,6 @@ use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
-use tidb_kv::storage::StorageError;
 use tidb_kv::driver::transaction_error::{RedactArg, Redaction};
 use tidb_kv::transaction::SchemaLeaseChecker;
 
@@ -994,32 +993,22 @@ where
     }
 
     fn ingest_parameter(&self, param: tidb_ingestor_ingestctrl::rate_limiter_param::IngestParam, value: Option<f64>) -> Result<Option<f64>, String> {
-        use tidb_store_driver_txn::meta_txn::{MetaTxnStorage, MetaTxnError};
-        let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
         let mut result = None;
-        tidb_kv::run_in_new_txn(&tidb_kv::RunInNewTxnContext::default(), &mut storage, value.is_some(), |transaction| {
-            let m = tidb_meta::transaction::Mutator::new(&mut *transaction);
-            if let Some(value) = value { param.set(&m, value).map_err(MetaTxnError::from)?; }
-            else { result = param.get(&m).map_err(MetaTxnError::from)?; }
+        tidb_kv::run_in_new_txn(&tidb_gocontext::Context::background(), &*self.opener, value.is_some(), |_, txn| {
+            let m = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
+            if let Some(value) = value { param.set(&m, value)?; }
+            else { result = param.get(&m)?; }
             Ok(())
         }).map_err(|error| error.to_string())?;
         Ok(result)
     }
 
     fn initialize_ingest_parameters(&self) -> Result<(), String> {
-        use tidb_store_driver_txn::meta_txn::{MetaTxnStorage, MetaTxnError};
-        let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
-        // Go `kv.RunInNewTxn(ctx, ...)` under `initDistTaskLoop`'s
-        // `kv.WithInternalSourceType(context.Background(), kv.InternalDistTask)`.
-        let context = tidb_kv::RunInNewTxnContext {
-            request_source: Some(tidb_kv::RequestSource {
-                internal: true,
-                source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_DIST_TASK),
-                explicit_source_type: String::new(),
-            }),
-        };
-        tidb_kv::run_in_new_txn(&context, &mut storage, true, |transaction| {
-            tidb_ingestor_ingestctrl::rate_limiter_param::initialize_rate_limiter_param(&tidb_meta::transaction::Mutator::new(&mut *transaction)).map_err(MetaTxnError::from)
+        // Go `initDistTaskLoop`'s context.
+        let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_DIST_TASK);
+        tidb_kv::run_in_new_txn(&ctx, &*self.opener, true, |_, txn| {
+            let m = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
+            Ok(tidb_ingestor_ingestctrl::rate_limiter_param::initialize_rate_limiter_param(&m)?)
         }).map_err(|error| error.to_string())
     }
 
@@ -1548,312 +1537,6 @@ mod write_conflict_rewrite_tests {
             try_replace_write_conflict_error(error.clone(), Redaction::Disabled, tables),
             error
         );
-    }
-}
-
-/// Go `kv.Storage` as `kv.RunInNewTxn` reads through it: a fresh snapshot of
-/// the cluster, under an empty transaction buffer.
-pub struct ClusterKvStorage(pub Arc<dyn ClusterTransactions>);
-
-impl fmt::Debug for ClusterKvStorage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ClusterKvStorage")
-    }
-}
-
-impl tidb_kv::storage::KvStorage for ClusterKvStorage {
-    fn run_in_new_txn(
-        &self,
-        f: &mut dyn FnMut(u64, &dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
-    ) -> Result<(), StorageError> {
-        // Go's internal transactions run in the default resource group.
-        let snapshot = self.0.open_snapshot("default").map_err(StorageError::Backend)?;
-        let start_ts = snapshot.start_ts();
-        let snapshot: Arc<dyn ClusterSnapshot> = Arc::from(snapshot);
-        let mut storage =
-            tidb_store_driver_txn::cluster_storage::ClusterTableStorage::new(MutationBuffer::new(), snapshot);
-        f(start_ts, &mut storage)
-    }
-
-    fn run_in_new_write_txn(
-        &self,
-        source_type: &str,
-        level: tidb_kv::TxnWriteLevel,
-        f: &mut dyn FnMut(u64, &dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
-    ) -> Result<(), StorageError> {
-        let context = tidb_kv::RunInNewTxnContext {
-            request_source: Some(tidb_kv::RequestSource {
-                internal: true,
-                source_type: source_type.to_owned().into(),
-                ..tidb_kv::RequestSource::default()
-            }),
-        };
-        tidb_kv::run_in_new_txn(&context, &mut ClusterWriteTxnStorage { transactions: Arc::clone(&self.0), level }, true, |txn| {
-            f(txn.start_ts, &mut txn.storage).map_err(ClusterWriteTxnError)
-        })
-        .map_err(|error| error.0)
-    }
-}
-
-/// One [`tidb_kv::storage::KvStorage::run_in_new_write_txn`] attempt, Go
-/// `RunInNewTxn`'s `store.Begin()`: an open transaction whose MemDB the
-/// [`ClusterTableStorage`] writes into and whose snapshot it reads.
-struct ClusterWriteTxn {
-    transaction: Option<Box<dyn OpenClusterTransaction>>,
-    start_ts: u64,
-    storage: tidb_store_driver_txn::cluster_storage::ClusterTableStorage,
-    request_source: tidb_kv::RequestSource,
-}
-
-/// A [`ClusterWriteTxn`] attempt's failure.
-#[derive(Debug)]
-struct ClusterWriteTxnError(StorageError);
-
-impl fmt::Display for ClusterWriteTxnError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for ClusterWriteTxnError {}
-
-impl tidb_kv::NewTxnError for ClusterWriteTxnError {
-    /// Go `kv.IsTxnRetryableError`.
-    #[allow(non_upper_case_globals)] // Go's constant names
-    fn is_retryable(&self) -> bool {
-        use tidb_errno::errcode::{ErrTxnRetryable, ErrWriteConflict, ErrWriteConflictInTiDB};
-        match &self.0 {
-            StorageError::Sql(error) => {
-                matches!(error.code, ErrTxnRetryable | ErrWriteConflict | ErrWriteConflictInTiDB)
-            }
-            _ => false,
-        }
-    }
-
-    fn txn_retryable() -> Self {
-        Self(StorageError::Sql(tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE)))
-    }
-
-    fn new_error(message: &str) -> Self {
-        Self(StorageError::Backend(message.to_owned()))
-    }
-}
-
-impl tidb_kv::TxnResourceGroup for ClusterWriteTxn {
-    fn set_resource_group_name(&mut self, _name: &str) {}
-}
-
-impl tidb_kv::NewTxnTransaction for ClusterWriteTxn {
-    type Error = ClusterWriteTxnError;
-
-    fn start_ts(&self) -> u64 {
-        self.start_ts
-    }
-
-    fn set_option(&mut self, option: tidb_kv::OptionKey, value: tidb_kv::TxnOptionValue) {
-        self.request_source.set_option(option, value);
-        if let Some(transaction) = &self.transaction {
-            transaction.set_request_source(&self.request_source);
-        }
-    }
-
-    fn rollback(&mut self) -> Result<(), ClusterWriteTxnError> {
-        match self.transaction.take() {
-            Some(transaction) => transaction
-                .rollback()
-                .map_err(|error| ClusterWriteTxnError(StorageError::Backend(error))),
-            None => Ok(()),
-        }
-    }
-
-    fn commit(&mut self) -> Result<(), ClusterWriteTxnError> {
-        let transaction = self.transaction.take().ok_or_else(|| {
-            ClusterWriteTxnError(StorageError::Backend("the transaction already ended".to_owned()))
-        })?;
-        transaction
-            .commit(&self.storage.buffer())
-            .map(|_| ())
-            .map_err(|error| ClusterWriteTxnError(StorageError::Sql(error)))
-    }
-}
-
-/// The attempts of [`tidb_kv::storage::KvStorage::run_in_new_write_txn`].
-struct ClusterWriteTxnStorage {
-    transactions: Arc<dyn ClusterTransactions>,
-    level: tidb_kv::TxnWriteLevel,
-}
-
-impl tidb_kv::NewTxnStorage for ClusterWriteTxnStorage {
-    type Transaction = ClusterWriteTxn;
-    type Error = ClusterWriteTxnError;
-
-    fn begin(&mut self) -> Result<ClusterWriteTxn, ClusterWriteTxnError> {
-        // Go's internal transactions run in the default resource group, with
-        // `Storage.Begin`'s plain options.
-        let transaction = self
-            .transactions
-            .begin(
-                false,
-                "default",
-                SessionTransactionOptions::from(
-                    tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-                )
-                .with_write_level(self.level),
-            )
-            .map_err(|error| ClusterWriteTxnError(StorageError::Backend(error)))?;
-        let start_ts = transaction.start_ts();
-        let buffer = MutationBuffer::new();
-        transaction.bind_mutation_buffer(&buffer);
-        let snapshot = transaction
-            .snapshot()
-            .map_err(|error| ClusterWriteTxnError(StorageError::Backend(error)))?;
-        let snapshot: Arc<dyn ClusterSnapshot> = Arc::from(snapshot);
-        Ok(ClusterWriteTxn {
-            transaction: Some(transaction),
-            start_ts,
-            storage: tidb_store_driver_txn::cluster_storage::ClusterTableStorage::new(buffer, snapshot),
-            request_source: tidb_kv::RequestSource::default(),
-        })
-    }
-}
-
-/// Go `kv.Storage` as `kv.RunInNewTxn` writes through it: each attempt is a
-/// fresh snapshot whose buffered mutations commit at its timestamp, in the
-/// default resource group and with Go `Storage.Begin`'s plain options.
-pub struct ClusterNewTxnStorage(pub Arc<dyn ClusterTransactions>);
-
-/// One `ClusterNewTxnStorage` attempt.
-pub struct ClusterNewTxn {
-    transactions: Arc<dyn ClusterTransactions>,
-    start_ts: u64,
-    resource_group: String,
-    request_source: tidb_kv::RequestSource,
-    mutations: Vec<tidb_kv::transaction::BufferMutation>,
-}
-
-impl ClusterNewTxn {
-    /// Go `kv.Transaction.Delete`.
-    ///
-    /// # Errors
-    ///
-    /// The mutation's refusal of `key`.
-    pub fn delete(&mut self, key: Vec<u8>) -> Result<(), ClusterNewTxnError> {
-        let mutation = tidb_kv::transaction::BufferMutation::delete(key)
-            .map_err(|error| ClusterNewTxnError(MysqlError::unknown(error.to_string())))?;
-        self.mutations.push(mutation);
-        Ok(())
-    }
-}
-
-/// A `ClusterNewTxnStorage` attempt's failure.
-#[derive(Debug)]
-pub struct ClusterNewTxnError(pub MysqlError);
-
-impl fmt::Display for ClusterNewTxnError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0.message)
-    }
-}
-
-impl std::error::Error for ClusterNewTxnError {}
-
-impl tidb_kv::NewTxnError for ClusterNewTxnError {
-    /// Go `kv.IsTxnRetryableError`.
-    #[allow(non_upper_case_globals)] // Go's constant names
-    fn is_retryable(&self) -> bool {
-        use tidb_errno::errcode::{ErrTxnRetryable, ErrWriteConflict, ErrWriteConflictInTiDB};
-        matches!(self.0.code, ErrTxnRetryable | ErrWriteConflict | ErrWriteConflictInTiDB)
-    }
-
-    fn txn_retryable() -> Self {
-        Self(tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE))
-    }
-
-    fn new_error(message: &str) -> Self {
-        Self(MysqlError::unknown(message))
-    }
-}
-
-impl tidb_kv::TxnResourceGroup for ClusterNewTxn {
-    fn set_resource_group_name(&mut self, name: &str) {
-        name.clone_into(&mut self.resource_group);
-    }
-}
-
-impl tidb_kv::NewTxnTransaction for ClusterNewTxn {
-    type Error = ClusterNewTxnError;
-
-    fn start_ts(&self) -> u64 {
-        self.start_ts
-    }
-
-    fn set_option(&mut self, option: tidb_kv::OptionKey, value: tidb_kv::TxnOptionValue) {
-        use tidb_kv::{OptionKey, TxnOptionValue};
-        match (option, value) {
-            (OptionKey::RequestSourceInternal, TxnOptionValue::Bool(internal)) => {
-                self.request_source.internal = internal;
-            }
-            (OptionKey::RequestSourceType, TxnOptionValue::String(source_type)) => {
-                self.request_source.source_type = source_type.into();
-            }
-            (OptionKey::ExplicitRequestSourceType, TxnOptionValue::String(source_type)) => {
-                self.request_source.explicit_source_type = source_type;
-            }
-            (option, value) => unreachable!("RunInNewTxn sets no option {option:?} = {value:?}"),
-        }
-    }
-
-    fn rollback(&mut self) -> Result<(), ClusterNewTxnError> {
-        self.mutations.clear();
-        Ok(())
-    }
-
-    fn commit(&mut self) -> Result<(), ClusterNewTxnError> {
-        let options = SessionTransactionOptions::from(
-            tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-        )
-        .with_request_source(self.request_source.clone());
-        self.transactions
-            .commit_optimistic_mutations(std::mem::take(&mut self.mutations), self.start_ts, &self.resource_group, options)
-            .map_err(ClusterNewTxnError)
-    }
-}
-
-impl tidb_kv::NewTxnStorage for ClusterNewTxnStorage {
-    type Transaction = ClusterNewTxn;
-    type Error = ClusterNewTxnError;
-
-    fn begin(&mut self) -> Result<ClusterNewTxn, ClusterNewTxnError> {
-        // Go's internal transactions run in the default resource group.
-        let snapshot = self
-            .0
-            .open_snapshot("default")
-            .map_err(|error| ClusterNewTxnError(MysqlError::unknown(error)))?;
-        Ok(ClusterNewTxn {
-            transactions: Arc::clone(&self.0),
-            start_ts: snapshot.start_ts(),
-            resource_group: "default".to_owned(),
-            request_source: tidb_kv::RequestSource::default(),
-            mutations: Vec::new(),
-        })
-    }
-}
-
-#[cfg(test)]
-mod cluster_new_txn_tests {
-    use super::*;
-    use tidb_kv::NewTxnError as _;
-
-    /// Go `kv.IsTxnRetryableError`: `RunInNewTxn` retries the retryable
-    /// transaction error, the write conflicts and nothing else.
-    #[test]
-    fn cluster_new_txn_retries_gos_retryable_errors() {
-        let error = |code| ClusterNewTxnError(MysqlError::new(code, *b"HY000", "e"));
-        assert!(error(tidb_errno::errcode::ErrTxnRetryable).is_retryable());
-        assert!(error(tidb_errno::errcode::ErrWriteConflict).is_retryable());
-        assert!(error(tidb_errno::errcode::ErrWriteConflictInTiDB).is_retryable());
-        assert!(!error(tidb_errno::errcode::ErrLockExpire).is_retryable());
-        assert!(!error(tidb_errno::errcode::ErrUnknown).is_retryable());
     }
 }
 

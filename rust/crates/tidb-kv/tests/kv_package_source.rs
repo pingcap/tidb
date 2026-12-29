@@ -19,18 +19,21 @@
 
 #![allow(non_snake_case)]
 
-use std::collections::{BTreeMap, HashMap};
-use std::error::Error;
+use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prost::Message;
 use tidb_codec::encode_key;
 use tidb_datatype::{BinaryLiteral, Datum, Decimal};
 use tidb_proto::{CoprocessorKeyRange, ResourceGroupTag};
+use tidb_gocontext::Context;
+use tidb_kv::kv_storage::{SnapshotScanRegion, Storage, Transaction};
 use tidb_kv::*;
 use tidb_resourcegrouptag::FirstKeyRequest;
+use tidb_terror::TerrorError;
 
 #[test]
 fn TestVersion() {
@@ -619,118 +622,68 @@ fn statement_kv_context_cell_publishes_the_running_statement() {
 
 #[test]
 fn package_retry_and_inner_txn_defaults_are_pinned() {
-    assert_eq!(MAX_RETRY_COUNT, 100);
+    assert_eq!(MAX_RETRY_CNT.load(Relaxed), 100);
     assert!(!GLOBAL_INNER_TXN_START_TS.contains(0));
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum MockError {
-    Retryable,
-    Ordinary,
-}
-
-impl fmt::Display for MockError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{self:?}")
-    }
-}
-
-impl Error for MockError {}
-
-impl BatchGetError for MockError {
-    fn is_not_found(&self) -> bool {
-        false
-    }
-}
-
-impl NewTxnError for MockError {
-    fn is_retryable(&self) -> bool {
-        matches!(self, Self::Retryable)
-    }
-
-    fn txn_retryable() -> Self {
-        Self::Retryable
-    }
-
-    fn new_error(_message: &str) -> Self {
-        Self::Ordinary
-    }
-}
-
+/// Go `mockTxn`: every commit fails with a retryable error.
 #[derive(Default)]
-struct MockNewTransaction {
-    start_ts: u64,
-    commit_error: Option<MockError>,
-    options: Vec<(OptionKey, TxnOptionValue)>,
-    rolled_back: bool,
+struct MockTxn {
+    resource_group: Arc<Mutex<Option<String>>>,
 }
 
-impl NewTxnTransaction for MockNewTransaction {
-    type Error = MockError;
+type TxnResult<T> = Result<T, tidb_kv::Error>;
 
+impl Transaction for MockTxn {
     fn start_ts(&self) -> u64 {
-        self.start_ts
+        0
     }
-
-    fn set_option(&mut self, option: OptionKey, value: TxnOptionValue) {
-        self.options.push((option, value));
+    fn set_request_source(&mut self, _: &RequestSource) {}
+    fn set_write_level(&mut self, _: TxnWriteLevel) {}
+    fn set_resource_group_name(&mut self, name: &str) {
+        *self.resource_group.lock().unwrap() = Some(name.to_owned());
     }
-
-    fn rollback(&mut self) -> Result<(), Self::Error> {
-        self.rolled_back = true;
+    fn set_snapshot_runtime_stats(&mut self, _: SnapshotRuntimeStatsHandle) {}
+    fn set_commit_details(&mut self, _: tikv_client::util::SharedCommitDetails) {}
+    fn get(&mut self, _: &[u8], _: &Context) -> TxnResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    fn scan(&mut self, _: &[u8], _: &[u8], _: Option<usize>, _: &Context) -> TxnResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(Vec::new())
+    }
+    fn scan_regions(&mut self, _: &[u8], _: &[u8], _: &Context) -> TxnResult<Vec<SnapshotScanRegion>> {
+        Ok(Vec::new())
+    }
+    fn stage(&mut self, _: tidb_kv::transaction::BufferMutation) -> TxnResult<()> {
         Ok(())
     }
-
-    fn commit(&mut self) -> Result<(), Self::Error> {
-        self.commit_error.take().map_or(Ok(()), Err)
+    fn commit(self: Box<Self>, _: &Context) -> TxnResult<u64> {
+        Err(ERR_TXN_RETRYABLE.clone().into())
+    }
+    fn rollback(self: Box<Self>) -> TxnResult<()> {
+        Ok(())
     }
 }
 
-impl TxnResourceGroup for MockNewTransaction {
-    fn set_resource_group_name(&mut self, name: &str) {
-        self.options.push((
-            OptionKey::ResourceGroupName,
-            TxnOptionValue::String(name.to_owned()),
-        ));
-    }
-}
-
-struct MockNewStorage {
-    starts: u64,
-    commit_error: Option<MockError>,
-}
-
-impl NewTxnStorage for MockNewStorage {
-    type Transaction = MockNewTransaction;
-    type Error = MockError;
-
-    fn begin(&mut self) -> Result<Self::Transaction, Self::Error> {
-        self.starts += 1;
-        Ok(MockNewTransaction {
-            start_ts: self.starts,
-            commit_error: self.commit_error.clone(),
-            ..MockNewTransaction::default()
-        })
-    }
-}
-
+/// Go `mockStorage`, counting its transactions.
 #[derive(Default)]
-struct RetryOnceStorage {
-    starts: u64,
+struct MockStorage(AtomicU32);
+
+impl Storage for MockStorage {
+    fn begin(&self) -> TxnResult<Box<dyn Transaction>> {
+        self.0.fetch_add(1, Relaxed);
+        Ok(Box::new(MockTxn::default()))
+    }
+    fn begin_read_only(&self) -> TxnResult<Box<dyn Transaction>> {
+        Ok(Box::new(MockTxn::default()))
+    }
+    fn begin_read_only_at(&self, _: u64) -> TxnResult<Box<dyn Transaction>> {
+        Ok(Box::new(MockTxn::default()))
+    }
 }
 
-impl NewTxnStorage for RetryOnceStorage {
-    type Transaction = MockNewTransaction;
-    type Error = MockError;
-
-    fn begin(&mut self) -> Result<Self::Transaction, Self::Error> {
-        self.starts += 1;
-        Ok(MockNewTransaction {
-            start_ts: self.starts,
-            commit_error: (self.starts == 1).then_some(MockError::Retryable),
-            ..MockNewTransaction::default()
-        })
-    }
+fn foo() -> TerrorError {
+    TerrorError::compatible(tidb_terror::TerrorCode::new(1105), "foo")
 }
 
 #[test]
@@ -748,124 +701,51 @@ fn TestBackOff() {
 
 #[test]
 fn set_txn_resource_group_uses_the_package_option() {
-    let mut transaction = MockNewTransaction::default();
+    let mut transaction = MockTxn::default();
     set_txn_resource_group(&mut transaction, "analytics");
-    assert_eq!(
-        transaction.options,
-        vec![(
-            OptionKey::ResourceGroupName,
-            TxnOptionValue::String("analytics".to_owned())
-        )]
-    );
+    assert_eq!(transaction.resource_group.lock().unwrap().as_deref(), Some("analytics"));
 }
 
 #[test]
 fn TestRetryExceedCountError() {
-    let context = RunInNewTxnContext {
-        request_source: Some(RequestSource {
-            internal: true,
-            source_type: std::borrow::Cow::Borrowed(INTERNAL_TXN_OTHERS),
-            explicit_source_type: String::new(),
-        }),
+    MAX_RETRY_CNT.store(5, Relaxed);
+    let ctx = with_internal_source_type(&Context::background(), INTERNAL_TXN_OTHERS);
+    let run = |store: &dyn Storage, f: fn() -> TxnResult<()>| {
+        run_in_new_txn(&ctx, store, true, |_, _| f()).unwrap_err().to_string()
     };
-    let registry = InnerTxnStartTsBox::new();
 
-    let mut storage = MockNewStorage {
-        starts: 0,
-        commit_error: Some(MockError::Retryable),
-    };
-    let result = run_in_new_txn_with(
-        &context,
-        &mut storage,
-        true,
-        5,
-        &registry,
-        |_| Ok(()),
-        |_| {},
+    let store = MockStorage::default();
+    assert_eq!(run(&store, || Ok(())), ERR_TXN_RETRYABLE.to_string());
+    assert_eq!(store.0.load(Relaxed), 5);
+
+    // A retryable error of the function, whichever of the two forms carries it.
+    for error in [
+        || Err(ERR_TXN_RETRYABLE.clone().into()),
+        || Err(tidb_terror::MysqlError::from_terror(&ERR_WRITE_CONFLICT).into()),
+    ] {
+        let store = MockStorage::default();
+        run(&store, error);
+        assert_eq!(store.0.load(Relaxed), 5);
+    }
+
+    let store = MockStorage::default();
+    assert_eq!(run(&store, || Err("do not retry".into())), "do not retry");
+    assert_eq!(store.0.load(Relaxed), 1);
+
+    let cfg = InjectionConfig::default();
+    cfg.set_get_error(Some(foo()));
+    cfg.set_commit_error(Some(foo()));
+    let store = new_injected_store(Arc::new(MockStorage::default()), &cfg);
+    assert_eq!(run(&store, || Ok(())), foo().to_string());
+
+    // One failed commit: the next transaction's is asked for, and it commits.
+    let _once = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/kv/mockCommitErrorInNewTxn",
+        "1*return(\"retry_once\")->return(\"no_retry\")",
     );
-    assert_eq!(result, Err(MockError::Retryable));
-    assert_eq!(storage.starts, 5);
-    assert!(!registry.contains(1));
-
-    let mut storage = MockNewStorage {
-        starts: 0,
-        commit_error: None,
-    };
-    let result = run_in_new_txn_with(
-        &context,
-        &mut storage,
-        true,
-        5,
-        &registry,
-        |_| Err(MockError::Retryable),
-        |_| {},
-    );
-    assert_eq!(result, Err(MockError::Retryable));
-    assert_eq!(storage.starts, 5);
-
-    let mut storage = MockNewStorage {
-        starts: 0,
-        commit_error: None,
-    };
-    let result = run_in_new_txn_with(
-        &context,
-        &mut storage,
-        true,
-        5,
-        &registry,
-        |_| Err(MockError::Ordinary),
-        |_| {},
-    );
-    assert_eq!(result, Err(MockError::Ordinary));
-    assert_eq!(storage.starts, 1);
-
-    let mut storage = MockNewStorage {
-        starts: 0,
-        commit_error: Some(MockError::Ordinary),
-    };
-    let result = run_in_new_txn_with(
-        &context,
-        &mut storage,
-        true,
-        5,
-        &registry,
-        |_| Ok(()),
-        |_| {},
-    );
-    assert_eq!(result, Err(MockError::Ordinary));
-    assert_eq!(storage.starts, 1);
-}
-
-/// The `mockCommitErrorInNewTxn=retry_once` source failpoint: the failed
-/// commit is discarded, a fresh transaction is opened, and the second commit
-/// succeeds after exactly one backoff.
-#[test]
-fn retryable_commit_failure_succeeds_on_the_next_fresh_transaction() {
-    let context = RunInNewTxnContext {
-        request_source: Some(RequestSource {
-            internal: true,
-            source_type: std::borrow::Cow::Borrowed(INTERNAL_TXN_OTHERS),
-            explicit_source_type: String::new(),
-        }),
-    };
-    let registry = InnerTxnStartTsBox::new();
-    let mut storage = RetryOnceStorage::default();
-    let mut backoffs = Vec::new();
-
-    let result = run_in_new_txn_with(
-        &context,
-        &mut storage,
-        true,
-        5,
-        &registry,
-        |_| Ok(()),
-        |attempt| backoffs.push(attempt),
-    );
-
-    assert_eq!(result, Ok(()));
-    assert_eq!(storage.starts, 2);
-    assert_eq!(backoffs, vec![0]);
-    assert!(!registry.contains(1));
+    let store = MockStorage::default();
+    assert_eq!(run(&store, || Ok(())), "mock commit error");
+    assert_eq!(store.0.load(Relaxed), 2);
 }
 
 fn tso_at_millis(milliseconds: u64) -> u64 {
@@ -913,7 +793,7 @@ impl fmt::Display for MapError {
     }
 }
 
-impl Error for MapError {}
+impl std::error::Error for MapError {}
 
 #[derive(Default)]
 struct CounterMap(BTreeMap<Key, Vec<u8>>);
@@ -969,112 +849,33 @@ fn TestIsSystemKS() {
     assert_eq!(is_system_ks(SYSTEM_KEYSPACE), next_gen);
 }
 
-#[derive(Default)]
-struct FaultRead {
-    values: HashMap<Key, ValueEntry>,
-    commit_error: Option<MockError>,
-}
-
-impl Getter for FaultRead {
-    type Error = MockError;
-
-    fn get(&mut self, key: &Key, _: GetOptions) -> Result<ValueEntry, Self::Error> {
-        self.values.get(key).cloned().ok_or(MockError::Ordinary)
-    }
-}
-
-impl BatchGetter for FaultRead {
-    type Error = MockError;
-
-    fn batch_get(
-        &mut self,
-        keys: &[Key],
-        _: BatchGetOptions,
-    ) -> Result<HashMap<Key, ValueEntry>, Self::Error> {
-        Ok(keys
-            .iter()
-            .filter_map(|key| self.values.get(key).cloned().map(|value| (key.clone(), value)))
-            .collect())
-    }
-}
-
-impl KvTransaction for FaultRead {
-    fn commit(&mut self) -> Result<(), <Self as Getter>::Error> {
-        self.commit_error.take().map_or(Ok(()), Err)
-    }
-}
-
-impl KvSnapshot for FaultRead {}
-
-#[derive(Default)]
-struct FaultStore;
-
-impl KvStorage for FaultStore {
-    type Error = MockError;
-    type Transaction = FaultRead;
-    type Snapshot = FaultRead;
-
-    fn begin(&self) -> Result<Self::Transaction, Self::Error> {
-        Ok(FaultRead {
-            commit_error: Some(MockError::Retryable),
-            ..FaultRead::default()
-        })
-    }
-
-    fn get_snapshot(&self, _: Version) -> Self::Snapshot {
-        FaultRead::default()
-    }
-}
-
 #[test]
 fn TestFaultInjectionBasic() {
-    let config = InjectionConfig::new();
-    config.set_get_error(Some(MockError::Ordinary));
-    config.set_commit_error(Some(MockError::Ordinary));
-    let store = new_injected_store(FaultStore, &config);
-    let mut transaction = store.begin().expect("begin");
-    let mut snapshot = store.get_snapshot(Version::new(1));
-    let key = Key::from_bytes(b"a".as_slice());
-    assert_eq!(
-        transaction.get(&key, GetOptions::default()),
-        Err(MockError::Ordinary)
-    );
-    assert_eq!(
-        snapshot.get(&key, GetOptions::default()),
-        Err(MockError::Ordinary)
-    );
-    assert_eq!(
-        snapshot.batch_get(&[], BatchGetOptions::default()),
-        Err(MockError::Ordinary)
-    );
-    assert_eq!(
-        transaction.batch_get(&[], BatchGetOptions::default()),
-        Err(MockError::Ordinary)
-    );
-    assert_eq!(transaction.commit(), Err(MockError::Ordinary));
+    let call = Context::background();
+    let cfg = InjectionConfig::default();
+    cfg.set_get_error(Some(foo()));
+    cfg.set_commit_error(Some(foo()));
+    let is_foo = |error: tidb_kv::Error| assert_eq!(error.to_string(), foo().to_string());
 
-    config.set_get_error(None);
-    config.set_commit_error(None);
-    let store = new_injected_store(FaultStore, &config);
-    let mut transaction = store.begin().expect("begin");
-    let mut snapshot = store.get_snapshot(Version::new(1));
-    assert_eq!(
-        transaction.get(&key, GetOptions::default()),
-        Err(MockError::Ordinary)
-    );
-    assert_eq!(
-        transaction.batch_get(&[], BatchGetOptions::default()),
-        Ok(HashMap::new())
-    );
-    assert_eq!(
-        snapshot.get(&key, GetOptions::default()),
-        Err(MockError::Ordinary)
-    );
-    assert_eq!(
-        snapshot.batch_get(std::slice::from_ref(&key), BatchGetOptions::default()),
-        Ok(HashMap::new())
-    );
-    assert_eq!(transaction.commit(), Err(MockError::Retryable));
+    let storage = new_injected_store(MockStorage::default(), &cfg);
+    let mut txn = storage.begin().unwrap();
+    let mut snap = storage.begin_read_only_at(1).unwrap();
+    is_foo(txn.get(b"a", &call).unwrap_err());
+    is_foo(snap.get(b"a", &call).unwrap_err());
+    is_foo(snap.batch_get(&[], &call).unwrap_err());
+    is_foo(txn.batch_get(&[], &call).unwrap_err());
+    is_foo(txn.commit(&call).unwrap_err());
+
+    cfg.set_get_error(None);
+    cfg.set_commit_error(None);
+    let storage = new_injected_store(MockStorage::default(), &cfg);
+    let mut txn = storage.begin().unwrap();
+    let mut snap = storage.begin_read_only_at(1).unwrap();
+    assert_eq!(txn.get(b"a", &call).unwrap(), None);
+    assert!(txn.batch_get(&[], &call).unwrap().is_empty());
+    assert_eq!(snap.get(b"a", &call).unwrap(), None);
+    assert!(snap.batch_get(&[b"a".to_vec()], &call).unwrap().is_empty());
+    assert!(is_txn_retryable_error(Some(&*txn.commit(&call).unwrap_err())));
 }
 
 #[test]
@@ -1170,7 +971,7 @@ fn cache_db_preserves_empty_values_and_table_deletion() {
     }
 
     impl Getter for Snapshot {
-        type Error = MockError;
+        type Error = TerrorError;
 
         fn get(&mut self, _: &Key, _: GetOptions) -> Result<ValueEntry, Self::Error> {
             self.reads += 1;
@@ -1204,11 +1005,11 @@ fn cache_db_admission_failures_do_not_fail_the_read() {
     }
 
     impl Getter for Snapshot {
-        type Error = MockError;
+        type Error = TerrorError;
 
         fn get(&mut self, _: &Key, _: GetOptions) -> Result<ValueEntry, Self::Error> {
             self.reads += 1;
-            self.answer.clone().map(|value| ValueEntry::new(value, 0)).map_err(|()| MockError::Ordinary)
+            self.answer.clone().map(|value| ValueEntry::new(value, 0)).map_err(|()| foo())
         }
     }
 
@@ -1254,4 +1055,39 @@ fn long_running_inner_transaction_uses_tso_physical_time() {
         start
     );
     assert_eq!(long_running_inner_txn(SystemTime::now(), 0, true), None);
+}
+
+#[test]
+fn TestInterface() {
+    let call = Context::background();
+    let storage = MockStorage::default();
+    let mut snapshot = storage.begin_read_only_at(1).unwrap();
+    assert!(snapshot.batch_get(&[b"abc".to_vec(), b"def".to_vec()], &call).unwrap().is_empty());
+
+    let mut transaction = storage.begin().unwrap();
+    transaction.start_ts();
+    transaction.get(b"lock", &call).unwrap();
+    transaction.set(b"lock".to_vec(), b"value".to_vec()).unwrap();
+    transaction.scan(b"lock", b"", None, &call).unwrap();
+    assert!(transaction.commit(&call).is_err());
+
+    let transaction = storage.begin().unwrap();
+    transaction.rollback().unwrap();
+}
+
+/// Go `TestMPPTaskCacheKeyRequiresFTS`.
+#[test]
+fn mpp_task_cache_key_requires_fts() {
+    let ranges = vec![KeyRange { start_key: Key::from(b"a".to_vec()), end_key: Key::from(b"b".to_vec()) }];
+    for mut request in [
+        MppBuildTasksRequest { key_ranges: Some(ranges.clone()), ..Default::default() },
+        MppBuildTasksRequest {
+            partition_id_and_ranges: vec![tidb_kv::PartitionIdAndRanges { id: 1, key_ranges: ranges.clone() }],
+            ..Default::default()
+        },
+    ] {
+        let ordinary = request.cache_key();
+        request.requires_fts = true;
+        assert_ne!(ordinary, request.cache_key());
+    }
 }

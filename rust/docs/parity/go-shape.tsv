@@ -17,7 +17,7 @@ long	tidb-planner-core-operator-logicalop::descend	159
 long	tidb-planner-core-operator-logicalop::descend_with_schema	186
 long	tidb-planner-core-operator-logicalop::hash64	164
 long	tidb-session::create_session_with_opt	241
-long	tidb-session::open_storage_session_over	272
+long	tidb-session::open_storage_session_over	270
 long	tidb-variable::default	219
 twice	adaptivelimitsinglereadeligible	2
 twice	advancegcsafepoint	2
@@ -51,7 +51,7 @@ twice	newossstorage	2
 twice	persiststatsbysnapshot	2
 twice	pushdownflags	2
 twice	readlastlines	2
-twice	runinnewtxn	4
+twice	runinnewtxn	2
 twice	scheduletaskloop	2
 twice	settelemetryinfo	2
 twice	updateservicegcsafepoint	2

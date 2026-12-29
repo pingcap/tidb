@@ -107,10 +107,7 @@ pub use error::{
     TXN_RETRYABLE_MARK,
 };
 pub use farmhash::fingerprint64;
-pub use fault_injection::{
-    new_injected_storage, new_injected_store, InjectedSnapshot, InjectedStore, InjectedTransaction,
-    InjectionConfig, KvSnapshot, KvStorage, KvTransaction,
-};
+pub use fault_injection::{new_injected_store, InjectedStore, InjectionConfig};
 pub use gc_state::StoreVisibility;
 pub use handle::{
     CommonHandle, Handle, HandleCompareError, HandleMap, IntHandle, MemAwareHandleMap,
@@ -127,11 +124,7 @@ pub use key::{key_range_slice_mem_usage, Entry, Key, KeyRange};
 pub use key_flags::{AssertionState, FlagsOp, KeyFlags};
 pub use keyspace::{is_system_ks, is_user_ks, SYSTEM_KEYSPACE};
 pub use kv_api::{
-    CopErrorResponse,
-    batch_get_value, get_value, Client, ClientSendOption, Driver, EmptyIterator, EmptyRetriever,
-    EmptyRetrieverError, EtcdBackend, FairLockingController, MemBuffer, Mutator, Response,
-    ResultSubset, Retriever, RetrieverMutator, Snapshot, SnapshotInterceptor, SplittableStore,
-    StagingHandle, Storage, StorageWithPd, Transaction,
+    Client, ClientSendOption, CopErrorResponse, Mutator, Response, Retriever, RetrieverMutator, StagingHandle,
 };
 pub use kv_contract::{
     DmlRunawayChecker,
@@ -151,9 +144,7 @@ pub use kv_response::{
 pub use mem_storage::{MemIterator, MemStorage, MemStorageError};
 pub use mpp::{CancelMppTasksParam, MppBuildTasksRequest, MppClient, MppCoordinator, MppDispatchRequest, MppError, MppQueryId, MppRpcError, MppStoreTask, MppStreamResponse, MppTask, MppTaskLocation, MppTaskState, MppVersion};
 pub use new_txn::{
-    run_in_new_txn, run_in_new_txn_with, set_txn_resource_group, NewTxnError,
-    NewTxnStorage, NewTxnTransaction, RunInNewTxnContext, TxnOptionValue, TxnResourceGroup,
-    MAX_RETRY_COUNT,
+    run_in_new_txn, set_txn_resource_group, MAX_RETRY_CNT,
 };
 pub use option::{
     get_internal_source_type, OptionKey, PessimisticLockResourceGroupTagger, ReplicaReadType,
@@ -165,7 +156,7 @@ pub use option::{
     INTERNAL_TXN_GC, INTERNAL_TXN_LIGHTNING, INTERNAL_TXN_META, INTERNAL_TXN_OTHERS,
     INTERNAL_TXN_PRIVILEGE, INTERNAL_TXN_STATS, INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
     INTERNAL_TXN_SYS_VAR, INTERNAL_TXN_TELEMETRY, INTERNAL_TXN_TOOLS, INTERNAL_TXN_TRACE,
-    INTERNAL_TXN_MVIEW_MAINTENANCE, INTERNAL_TXN_TTL, INTERNAL_TXN_WORKLOAD_LEARNING, trace_context, with_internal_source_type,
+    INTERNAL_TXN_MVIEW_MAINTENANCE, INTERNAL_TXN_TTL, INTERNAL_TXN_WORKLOAD_LEARNING, trace_context, with_internal_source_and_task_type, with_internal_source_type,
     TraceContextKey,
 };
 pub use resource_group::{

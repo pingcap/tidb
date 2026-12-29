@@ -747,13 +747,8 @@ fn test_affinity_mview_out_of_place_cutover_cleanup() {
         if old_affinity {
             old_mv = with_affinity(&old_mv, "table");
             let schema_id = s.schema_id;
-            s.stack
-                .factory
-                .meta_store
-                .get()
-                .unwrap()
-                .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
-                    tidb_meta::transaction::Mutator::new(txn).update_table(schema_id, &mut old_mv.clone_like_go())?;
+            tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), &**s.stack.factory.store.get().unwrap(), true, |_, txn| {
+                    tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).update_table(schema_id, &mut old_mv.clone_like_go())?;
                     Ok(())
                 })
                 .unwrap();

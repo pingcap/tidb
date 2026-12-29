@@ -210,12 +210,8 @@ fn test_schema_read_only_rollback_retries() {
                     .expect("rollback attempt reaches the observation barrier");
                 assert_eq!(attempts.load(Ordering::SeqCst), completed_attempts);
                 let mut observed = None;
-                factory
-                    .meta_store
-                    .get()
-                    .unwrap()
-                    .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
-                        let meta = tidb_meta::transaction::Mutator::new(txn);
+                tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), &**factory.store.get().unwrap(), false, |_, txn| {
+                        let meta = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
                         let db = meta.database(schema_id)?;
                         let version = meta.schema_version()?;
                         let diff = meta.schema_diff(version)?;

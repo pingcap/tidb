@@ -24,20 +24,16 @@
 //! `RUStats` meta key, and `sessPool` runs `ExecRCRestrictedSQL`.
 
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 
 use tidb_domain::ru_stats::{
     ResourceGroupInfo, ResourceGroupWithRuStats, RuStatsDeps, RuStatsError, RuStatsWriter,
 };
-use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
 use tikv_client::pd_resource_group::controller::ResourceGroupProvider;
 use tikv_client::pd_resource_manager::with_ru_stats;
-use tidb_meta::transaction::{Consumption, Mutator, RuStats};
+use tidb_meta::transaction::{Consumption, KvTransaction, Mutator, RuStats};
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
-use tidb_kv::{
-    run_in_new_txn, NewTxnStorage, NewTxnTransaction, RequestSource, RunInNewTxnContext,
-    INTERNAL_TXN_OTHERS,
-};
+use tidb_kv::kv_storage::Storage;
+use tidb_kv::{run_in_new_txn, INTERNAL_TXN_OTHERS};
 
 use super::{Domain, DomainWorker, UsageWorkerStop};
 
@@ -51,7 +47,6 @@ pub(super) struct ClusterRuStatsDeps<S: StoreClient> {
     /// store's keyspace (Go `store.GetPDClient()`).
     opener: Arc<TikvStorage<S>>,
     pool: Arc<crate::sys_session::DomainSysSessionPool>,
-    timeout: Duration,
 }
 
 impl<S> ClusterRuStatsDeps<S>
@@ -61,13 +56,8 @@ where
     pub(super) fn new(
         opener: Arc<TikvStorage<S>>,
         pool: Arc<crate::sys_session::DomainSysSessionPool>,
-        timeout: Duration,
     ) -> Self {
-        Self {
-            opener,
-            pool,
-            timeout,
-        }
+        Self { opener, pool }
     }
 
     /// Go `runaway.ExecRCRestrictedSQL`: one pooled internal session, the
@@ -99,18 +89,17 @@ where
             .map_err(|error| RuStatsError::Other(format!("get session failed: {error}")))
     }
 
-    /// One read-only meta transaction, rolled back afterwards.
+    /// Go `meta.NewReader(store.GetSnapshot(kv.MaxVersion))`.
     fn read_meta<T>(
         &self,
-        read: impl FnOnce(&mut tidb_store_driver_txn::meta_txn::MetaTxn<S>) -> Result<T, RuStatsError>,
+        read: impl FnOnce(&Mutator<KvTransaction<'_>>) -> tidb_meta::Result<T>,
     ) -> Result<T, RuStatsError> {
-        let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
-        let mut transaction = storage
-            .begin()
+        let mut transaction = self
+            .opener
+            .begin_read_only()
             .map_err(|error| RuStatsError::Other(error.to_string()))?;
-        let result = read(&mut transaction);
-        let _ = NewTxnTransaction::rollback(&mut transaction);
-        result
+        read(&Mutator::new(KvTransaction::new(&mut *transaction)))
+            .map_err(|error| RuStatsError::Other(error.to_string()))
     }
 }
 
@@ -157,11 +146,7 @@ where
     /// is, and the original-case name is what the row keeps.
     fn resource_group_by_name(&self, name: &str) -> Option<ResourceGroupInfo> {
         let wanted = name.to_lowercase();
-        self.read_meta(|transaction| {
-            Mutator::new(transaction)
-                .resource_groups()
-                .map_err(|error| RuStatsError::Other(error.to_string()))
-        })
+        self.read_meta(|meta| meta.resource_groups())
         .ok()?
         .into_iter()
         .find(|group| group.name.lowercase() == wanted)
@@ -172,34 +157,16 @@ where
     }
 
     fn load_ru_stats(&self) -> Result<Option<RuStats>, RuStatsError> {
-        self.read_meta(|transaction| {
-            Mutator::new(transaction)
-                .ru_stats()
-                .map_err(|error| RuStatsError::Other(error.to_string()))
-        })
+        self.read_meta(|meta| meta.ru_stats())
     }
 
     /// Go `kv.RunInNewTxn(..., true, meta.NewMutator(txn).SetRUStats)`
     /// under `kv.WithInternalSourceType(ctx, kv.InternalTxnOthers)`.
     fn persist_ru_stats(&self, stats: &RuStats) -> Result<(), RuStatsError> {
-        let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
-        let context = RunInNewTxnContext {
-            request_source: Some(RequestSource {
-                internal: true,
-                source_type: std::borrow::Cow::Borrowed(INTERNAL_TXN_OTHERS),
-                explicit_source_type: String::new(),
-            }),
-        };
-        run_in_new_txn(
-            &context,
-            &mut storage,
-            true,
-            |transaction| {
-                Mutator::new(&mut *transaction)
-                    .set_ru_stats(Some(stats))
-                    .map_err(MetaTxnError::from)
-            },
-        )
+        let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), INTERNAL_TXN_OTHERS);
+        run_in_new_txn(&ctx, &*self.opener, true, |_, txn| {
+            Ok(Mutator::new(KvTransaction::new(txn)).set_ru_stats(Some(stats))?)
+        })
         .map_err(|error| RuStatsError::Other(error.to_string()))
     }
 

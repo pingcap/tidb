@@ -11,7 +11,7 @@ pub struct CrossKsSessionResources {
     /// Go `store` transaction interface.
     pub transactions: Arc<dyn ClusterTransactions>,
     /// Go `meta.NewReader`/`NewMutator` over the target store.
-    pub meta_store: Arc<dyn tidb_meta::MetaStore>,
+    pub store: Arc<dyn tidb_kv::kv_storage::Storage>,
     /// Go `infoCache`, populated by `issyncer.NewCrossKSSyncer`.
     pub info_cache: Arc<InfoCache>,
     /// Go `schemaValidator` for the target keyspace.
@@ -70,9 +70,7 @@ pub(crate) fn create_cross_ks_session_over(
     if let Some(client) = &target.mpp_client {
         storage = storage.with_mpp_client(client.clone());
     }
-    storage = storage.with_kv_storage(Arc::new(
-        tidb_domain_core::cluster_transactions::ClusterKvStorage(transactions.clone()),
-    ));
+    storage = storage.with_kv_storage(transactions.kv_storage());
     let loaded = target.info_cache.get_latest();
     let validator = target.schema_validator.clone();
     let node = Box::new(NodeConn {

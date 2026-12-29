@@ -837,8 +837,8 @@ pub struct Domain {
     workload_learning_worker: std::sync::OnceLock<workload_learning::WorkloadLearningWorker>,
     /// Go `TelemetryLoop`'s goroutine.
     telemetry_worker: std::sync::OnceLock<telemetry::TelemetryWorker>,
-    /// Go `Domain.store`, used for retryable metadata transactions.
-    pub meta_store: std::sync::OnceLock<Arc<dyn tidb_meta::MetaStore>>,
+    /// Go `Domain.store`.
+    pub store: std::sync::OnceLock<Arc<dyn tidb_kv::kv_storage::Storage>>,
     /// The DDL job history reader `ADMIN SHOW DDL JOBS` uses.
     pub ddl_job_history_store:
         std::sync::OnceLock<Arc<dyn tidb_ddl::ddl_history::DdlJobHistoryStore>>,
@@ -1164,13 +1164,15 @@ impl Domain {
             let transactions = transactions.clone();
             let data = catalog.data.clone();
             move |value| {
-                use tidb_kv::storage::KvStorage;
                 let bytes = tidb_variable::varsutil::parse_byte_size(value).map(|(bytes, _)| bytes)
                     .or_else(|| value.parse::<u64>().ok()).ok_or_else(|| "invalid schema cache size".to_owned())?;
-                let key = tidb_structure::encode_string_data_key(tidb_tablecodec::table_key::META_PREFIX, tidb_meta::key::SCHEMA_CACHE_SIZE);
-                crate::cluster_transactions::ClusterKvStorage(transactions.clone()).run_in_new_write_txn(
-                    tidb_kv::INTERNAL_TXN_DDL, tidb_kv::TxnWriteLevel::META_MUTATOR, &mut |_, txn| txn.set(key.clone().into(), bytes.to_string().into_bytes())
-                ).map_err(|error| error.to_string())?;
+                let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL);
+                tidb_kv::run_in_new_txn(&ctx, &*transactions.kv_storage(), true, |_, txn| {
+                    tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn))
+                        .set_schema_cache_size(bytes)?;
+                    Ok(())
+                })
+                .map_err(|error| error.to_string())?;
                 if bytes > 0 { data.set_cache_capacity(bytes); }
                 Ok(())
             }
@@ -1240,7 +1242,7 @@ impl Domain {
             ru_stats_writer: std::sync::OnceLock::new(),
             workload_learning_worker: std::sync::OnceLock::new(),
             telemetry_worker: std::sync::OnceLock::new(),
-            meta_store: std::sync::OnceLock::new(),
+            store: std::sync::OnceLock::new(),
             ddl_job_history_store: std::sync::OnceLock::new(),
             auto_analyze_worker: std::sync::OnceLock::new(),
             stop_auto_analyze: std::sync::atomic::AtomicBool::new(false),
@@ -1719,7 +1721,6 @@ impl Domain {
     pub fn start_ru_stats_writer<S>(
         self: &Arc<Self>,
         opener: Arc<tidb_store_driver_txn::transaction::TikvStorage<S>>,
-        timeout: Duration,
     ) where
         S: tidb_store_driver_txn::transaction::StoreClient
             + tikv_client::pd_resource_group::controller::ResourceGroupProvider
@@ -1728,32 +1729,23 @@ impl Domain {
         if self.ru_stats_writer.get().is_some() {
             return;
         }
-        let deps = ru_stats_writer::ClusterRuStatsDeps::new(
-            opener,
-            self.advanced_sys_session_pool(),
-            timeout,
-        );
+        let deps = ru_stats_writer::ClusterRuStatsDeps::new(opener, self.advanced_sys_session_pool());
         let _ = self
             .ru_stats_writer
             .set(ru_stats_writer::RuStatsWriterWorker::start(self, deps));
     }
 
-    /// Installs the transactions over TiKV meta, which the DDL job history is
-    /// read through too.
-    pub fn install_meta_store<S>(
+    /// Sets Go `Domain.store`, which the DDL job history is read through too.
+    pub fn install_store<S>(
         &self,
         opener: Arc<tidb_store_driver_txn::transaction::TikvStorage<S>>,
-        timeout: Duration,
         ddl_session_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     ) where
         S: tidb_store_driver_txn::transaction::StoreClient + 'static,
     {
-        let _ = self.meta_store.set(Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(
-            Arc::clone(&opener), timeout,
-        )));
-        // Go reads the DDL jobs through the same meta store.
+        let _ = self.store.set(Arc::clone(&opener) as Arc<dyn tidb_kv::kv_storage::Storage>);
         let _ = self.ddl_job_history_store.set(Arc::new(
-            ddl_job_history_store::ClusterDdlJobHistoryStore::new(opener, timeout, ddl_session_pool),
+            ddl_job_history_store::ClusterDdlJobHistoryStore::new(opener, ddl_session_pool),
         ));
     }
 
@@ -3116,7 +3108,7 @@ impl GlobalIdGenerator for ClusterGlobalIds {
         let mut attempt = 0;
         loop {
             match allocate_once() {
-                Err(error) if error.code == 9007 && attempt + 1 < tidb_kv::MAX_RETRY_COUNT => {
+                Err(error) if error.code == 9007 && attempt + 1 < tidb_kv::MAX_RETRY_CNT.load(std::sync::atomic::Ordering::Relaxed) => {
                     tidb_kv::back_off(attempt);
                     attempt += 1;
                 }

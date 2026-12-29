@@ -330,10 +330,7 @@ where
             TikvTxn::new_opened_with(&self.store, start_ts, read_only, pipelined, self.authority_id())?;
         transaction.set_commit_protocol(self.protocol);
         if let Some(resource_group_name) = self.resource_group_name.as_deref() {
-            tidb_kv::new_txn::TxnResourceGroup::set_resource_group_name(
-                &mut *transaction,
-                resource_group_name,
-            );
+            transaction.set_resource_group_name(resource_group_name);
         }
         Ok(transaction)
     }
@@ -402,6 +399,33 @@ where
 
     fn set_write_level(&mut self, level: tidb_kv::TxnWriteLevel) {
         TikvTxn::set_write_level(self, level);
+    }
+
+    fn set_resource_group_name(&mut self, name: &str) {
+        TikvTxn::set_resource_group_name(self, name);
+    }
+
+    fn set_resource_group_tagger(&mut self, tagger: &tidb_kv::StatementResourceGroupTagger) {
+        TikvTxn::set_resource_group_tagger(self, tagger);
+    }
+
+    fn add_rpc_interceptor(&mut self, interceptor: tikv_client::RpcInterceptorHandle) {
+        TikvTxn::add_rpc_interceptor(self, interceptor);
+    }
+
+    fn set_entry_size_limit(&mut self, limit: u64) {
+        TikvTxn::set_entry_size_limit(self, limit);
+    }
+
+    fn set_txn_source(&mut self, source: u64) {
+        TikvTxn::set_txn_source(self, source);
+    }
+
+    fn table_storage(&mut self) -> Result<Box<dyn tidb_kv::storage::TableStorage>, tidb_kv::Error> {
+        let buffer = crate::cluster_storage::MutationBuffer::new();
+        buffer.bind_native(TikvTxn::start_ts(self), |_| Some(Arc::downgrade(self.mem_buffer())));
+        self.set_idx_name_cache(buffer.table_info_cache());
+        Ok(Box::new(crate::cluster_storage::ClusterTableStorage::new(buffer, Arc::new(self.snapshot()))))
     }
 
     fn set_snapshot_runtime_stats(&mut self, stats: tidb_kv::SnapshotRuntimeStatsHandle) {

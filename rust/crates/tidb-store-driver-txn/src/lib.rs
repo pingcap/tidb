@@ -30,6 +30,5 @@ pub mod transaction;
 pub mod txn_error;
 pub mod union_iter;
 pub mod session_commit_protocol;
-pub mod meta_txn;
 
 pub use driver::tikv_transaction::TikvTransactionError;

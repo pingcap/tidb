@@ -37,7 +37,7 @@
 
 use tidb_model::table::SequenceInfo;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::sequence::{
     calc_sequence_batch_size, get_offset, SequenceCounter, SequenceError,
@@ -61,7 +61,6 @@ pub struct ClusterSequenceCounter {
     /// Go's `SEC:<tableID>` field under the same hash key; written only when
     /// the sequence cycles.
     cycle_key: Vec<u8>,
-    timeout: Duration,
 }
 
 impl std::fmt::Debug for ClusterSequenceCounter {
@@ -80,7 +79,6 @@ impl ClusterSequenceCounter {
         opener: Arc<dyn Storage>,
         db_id: i64,
         table_id: i64,
-        timeout: Duration,
     ) -> Self {
         ClusterSequenceCounter {
             opener,
@@ -91,7 +89,6 @@ impl ClusterSequenceCounter {
                 &key::db_key(db_id),
                 &key::sequence_cycle_key(table_id),
             ),
-            timeout,
         }
     }
 
@@ -110,7 +107,7 @@ fn run_out() -> tidb_terror::MysqlError {
 impl SequenceCounter for ClusterSequenceCounter {
     fn next_global_auto_id(&self) -> Result<i64, SequenceError> {
         let start_time = Instant::now();
-        let stored = run_counter_txn(&*self.opener, self.timeout, None, |txn| txn.get_counter(&self.value_key));
+        let stored = run_counter_txn(&*self.opener, None, |txn| txn.get_counter(&self.value_key));
         observe_operation(&AUTOID_OPERATION_DURATION, GLOBAL_AUTO_ID, &stored, start_time);
         Ok(stored?.wrapping_add(1))
     }
@@ -119,7 +116,7 @@ impl SequenceCounter for ClusterSequenceCounter {
     fn alloc_seq_cache(&self, info: &SequenceInfo) -> Result<(i64, i64, i64), SequenceError> {
         let cache_size = if info.cache { info.cache_value } else { 1 };
         let start_time = Instant::now();
-        let result = run_counter_txn(&*self.opener, self.timeout, None, |txn| {
+        let result = run_counter_txn(&*self.opener, None, |txn| {
             // The real offset is the wrapped-to bound once `CYCLE` has
             // wrapped at least once.
             let mut round = if info.cycle { txn.get_counter(&self.cycle_key)? } else { 0 };
@@ -174,7 +171,7 @@ impl SequenceCounter for ClusterSequenceCounter {
     /// Go `rebase4Sequence`.
     fn rebase_seq(&self, info: &SequenceInfo, required: i64) -> Result<(i64, bool), SequenceError> {
         let start_time = Instant::now();
-        let already_satisfied = run_counter_txn(&*self.opener, self.timeout, None, |txn| {
+        let already_satisfied = run_counter_txn(&*self.opener, None, |txn| {
             let current_end = txn.get_counter(&self.value_key)?;
             let satisfied = if info.increment > 0 { current_end >= required } else { current_end <= required };
             if !satisfied {

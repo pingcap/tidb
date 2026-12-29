@@ -750,13 +750,8 @@ fn test_masking_policy_modify_column_guard_charset_legacy_metadata() {
         // Go: "Persist a supported old table representation, then reload it
         // without an intervening DDL that rewrites its column metadata."
         let mut version = 0;
-        stack
-            .factory
-            .meta_store
-            .get()
-            .unwrap()
-            .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
-                let meta = tidb_meta::transaction::Mutator::new(txn);
+        tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), &**stack.factory.store.get().unwrap(), true, |_, txn| {
+                let meta = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
                 meta.update_table(schema_id, &mut legacy.clone_like_go())?;
                 version = meta.gen_schema_version()?;
                 meta.set_schema_diff(&tidb_model::SchemaDiff {

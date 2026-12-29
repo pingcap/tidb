@@ -234,25 +234,15 @@ impl tidb_br::glue::Domain for BrDomain {
     ) -> Result<()> {
         let store = self
             .0
-            .meta_store
+            .store
             .get()
             .ok_or_else(|| errorf("store is not initialized"))?;
-        let mut failed = None;
-        store
-            .run_in_new_txn(
-                &tidb_gocontext::Context::background(),
-                tidb_kv::INTERNAL_TXN_BR,
-                true,
-                &mut |txn| {
-                    let m = MetaIds(tidb_meta::transaction::Mutator::new(txn));
-                    f(&m).map_err(|e| {
-                        let text = e.to_string();
-                        failed = Some(e);
-                        tidb_meta::MetaError::Storage(text)
-                    })
-                },
-            )
-            .map_err(|e| failed.take().unwrap_or_else(|| errorf(e)))
+        let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_BR);
+        tidb_kv::run_in_new_txn(&ctx, &**store, true, |_, txn| {
+            let m = MetaIds(tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)));
+            Ok(f(&m)?)
+        })
+        .map_err(|e| e.downcast().map_or_else(|e| errorf(e.to_string()), |e| *e))
     }
 
     /// Go `Domain.InfoSchema()`: the latest loaded schema.
@@ -415,7 +405,7 @@ fn sql_error(e: tidb_terror::MysqlError) -> tidb_br::errors::Error {
 
 /// Go `meta.Mutator`'s global ID counter.
 struct MetaIds<'a>(
-    tidb_meta::transaction::Mutator<&'a mut dyn tidb_meta::transaction::MetaTransaction>,
+    tidb_meta::transaction::Mutator<tidb_meta::transaction::KvTransaction<'a>>,
 );
 
 impl tidb_br::glue::GlobalIdAllocator for MetaIds<'_> {

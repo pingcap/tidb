@@ -34,14 +34,15 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use tidb_kv::cluster_storage::ClusterSnapshot;
-use tidb_store_driver_txn::cluster_storage::{MutationBuffer, SwappableSnapshot};
+use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use tidb_model::{ActionType, Job};
 use tidb_store_driver_txn::transaction::StoreClient;
 use tidb_store_driver_txn::transaction::TikvStorage;
 
-use tidb_infoschema::cluster_catalog::{load_info_schema, MetaSnapshot};
-use crate::cluster_ddl::{transit_one_job_step, DdlWrite, ExchangePartitionValidation, PersistedDdlJobPlan};
+use tidb_infoschema::cluster_catalog::MetaSnapshot;
+use tidb_kv::kv_storage::Storage;
+use tidb_meta::transaction::{KvTransaction, Mutator};
+use crate::cluster_ddl::{transit_one_job_step, DdlWrite, PersistedDdlJobPlan};
 use tidb_ddl_build::plan_error::DdlPlanError;
 
 use tidb_store_driver_txn::cluster_table_storage::{LockKeysOutcome, SessionTransaction};
@@ -285,27 +286,6 @@ impl ClusterDdlError {
     }
 }
 
-impl tidb_kv::NewTxnError for ClusterDdlError {
-    /// Go `kv.IsTxnRetryableError`.
-    fn is_retryable(&self) -> bool {
-        match self {
-            Self::ConcurrentSchemaChange { .. } => true,
-            Self::Commit(error) | Self::IndexBackfill(error) => is_txn_retryable_identity(error.identity),
-            Self::Plan(error) | Self::Backfill(error) => is_txn_retryable_job_error(error),
-            Self::Transaction(error) => is_txn_retryable_job_error(&DdlPlanError::from_cause(error.as_ref())),
-            Self::NotCommitted(_) | Self::Undetermined(_) | Self::SchemaSync(_) => false,
-        }
-    }
-
-    fn txn_retryable() -> Self {
-        classify_session_ddl_commit_error(0, MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE))
-    }
-
-    fn new_error(message: &str) -> Self {
-        Self::backfill_message(message)
-    }
-}
-
 impl From<tidb_gocontext::CtxError> for ClusterDdlError {
     fn from(error: tidb_gocontext::CtxError) -> Self {
         Self::backfill_message(error.to_string())
@@ -317,12 +297,8 @@ impl std::error::Error for ClusterDdlError {
         match self {
             Self::Plan(error) | Self::Backfill(error) => Some(error),
             Self::Transaction(error) => Some(&**error),
-            Self::ConcurrentSchemaChange { .. }
-            | Self::Commit(_)
-            | Self::NotCommitted(_)
-            | Self::Undetermined(_)
-            | Self::IndexBackfill(_)
-            | Self::SchemaSync(_) => None,
+            Self::ConcurrentSchemaChange { error, .. } | Self::Commit(error) | Self::IndexBackfill(error) => Some(error),
+            Self::NotCommitted(_) | Self::Undetermined(_) | Self::SchemaSync(_) => None,
         }
     }
 }
@@ -465,46 +441,6 @@ pub trait IndexBackfiller: Sync {
         None
     }
 
-    /// Go `checkForeignKeyConstrain` for an `ADD FOREIGN KEY`: the child's
-    /// existing rows against its parent, through the same snapshot and
-    /// buffer as the other stages.
-    fn stage_foreign_key_check(
-        &self,
-        _plan: &tidb_ddl_build::session_pool::ForeignKeyCheck,
-        _snapshot: Arc<dyn ClusterSnapshot>,
-        _buffer: &MutationBuffer,
-    ) -> Result<(), MysqlError> {
-        Err(foreign_key_check_unavailable())
-    }
-
-    /// Go `checkExchangePartitionRecordValidation` for an `EXCHANGE
-    /// PARTITION ... WITH VALIDATION`, through the same snapshot and buffer
-    /// as the other stages.
-    fn stage_exchange_partition_check(
-        &self,
-        _plan: &ExchangePartitionValidation,
-        _snapshot: Arc<dyn ClusterSnapshot>,
-        _buffer: &MutationBuffer,
-    ) -> Result<(), MysqlError> {
-        Err(tidb_terror::MysqlError::unknown(
-            "this path cannot validate an exchanged partition's rows",
-        ))
-    }
-
-    /// Go `checkCacheTableSize` for an `ALTER TABLE ... CACHE`: the table's
-    /// stored keys and values may total at most 64 MiB (`table too large`).
-    fn stage_cache_table_check(
-        &self,
-        _table: &tidb_model::TableInfo,
-        _snapshot: Arc<dyn ClusterSnapshot>,
-        _buffer: &MutationBuffer,
-    ) -> Result<(), MysqlError> {
-        Err(cache_table_check_unavailable())
-    }
-
-    /// One unit of ADD INDEX's transactional reorganization through a batch
-    /// transaction's snapshot and buffer (Go's backfill workers). The caller
-    /// commits the buffer, with the batch's row locks, in that transaction.
     /// Go `checkForNullValue`'s query: whether `schema`.`table` holds a
     /// NULL in column `column_id`, read on a pooled session.
     fn has_null_value(
@@ -518,19 +454,15 @@ pub trait IndexBackfiller: Sync {
         ))
     }
 
-    /// Runs one ADD INDEX reorganization step over `snapshot`, staging the
-    /// index records in `buffer`.
-    fn reorg_add_index(
+    /// Go's backfill workers' `BackfillData` for one batch: reads and writes
+    /// through `store`, the batch's transaction, which the caller commits with
+    /// the batch's row locks.
+    fn backfill_data(
         &self,
-        _reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
-        _work: AddIndexReorgWork<'_>,
-        _snapshot: Arc<dyn ClusterSnapshot>,
-        _buffer: &MutationBuffer,
-    ) -> Result<AddIndexReorgAnswer, MysqlError> {
-        Err(tidb_terror::MysqlError::unknown(
-            "this path cannot reorganize an index",
-        ))
-    }
+        reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
+        work: AddIndexReorgWork<'_>,
+        store: &dyn tidb_kv::storage::TableStorage,
+    ) -> Result<tidb_ddl_build::backfilling::ReorgBatch, MysqlError>;
 
     /// Go `indexIngestWorker`'s table and index condition checkers, which
     /// `writeChunk` encodes a scanned chunk's rows with.
@@ -549,13 +481,8 @@ pub trait IndexBackfiller: Sync {
     fn system_row_ids(&self) -> Arc<dyn tidb_table::table_from_meta::TableAutoIds>;
 }
 
-/// See [`IndexBackfiller::reorg_add_index`].
+/// See [`IndexBackfiller::backfill_data`].
 pub enum AddIndexReorgWork<'a> {
-    /// Go `getTableRange` for one physical table.
-    TableRange {
-        /// The physical table.
-        physical_id: i64,
-    },
     /// Go `addIndexTxnWorker.BackfillData` for every index being added, over
     /// the rows in `[start, end)`.
     Backfill {
@@ -606,15 +533,6 @@ pub enum AddIndexReorgWork<'a> {
         /// Go `backfillCtx.batchCnt`: the rows of one batch.
         batch_size: usize,
     },
-    /// Go `GetRangeEndKey` over a backfill task's `[start, end)`.
-    RangeEndKey {
-        /// The task's first key.
-        start: &'a [u8],
-        /// The task's region end.
-        end: &'a [u8],
-    },
-    /// Go `checkModifyColumnData` over the whole table.
-    CheckColumn(&'a crate::cluster_ddl::add_index::ColumnDataCheck),
     /// Go `mergeIndexWorker.BackfillData` over one index's temporary
     /// entries in `[start, end)`.
     Merge {
@@ -645,32 +563,6 @@ pub trait IngestChunkEncoder: Send {
         chunk: &tidb_chunk::chunk::Chunk,
         skip_conditions: bool,
     ) -> Result<Vec<tidb_ddl_build::table_backfill::IndexKV>, MysqlError>;
-}
-
-/// See [`IndexBackfiller::reorg_add_index`].
-pub enum AddIndexReorgAnswer {
-    /// The record range, `None` for an empty physical table.
-    Range(Option<(Vec<u8>, Vec<u8>)>),
-    /// What a batch did.
-    Batch(tidb_ddl_build::backfilling::ReorgBatch),
-    /// What a column check found: `None` when every row fits.
-    Checked(Option<MysqlError>),
-    /// A task's actual end key.
-    EndKey(Vec<u8>),
-}
-
-/// The default for a backfiller that cannot read a table's stored bytes.
-fn cache_table_check_unavailable() -> MysqlError {
-    tidb_terror::MysqlError::unknown(
-        "this path cannot measure a table for ALTER TABLE ... CACHE",
-    )
-}
-
-/// The default for a backfiller that cannot read a child and its parent.
-fn foreign_key_check_unavailable() -> MysqlError {
-    tidb_terror::MysqlError::unknown(
-        "this path cannot check a foreign key's existing rows",
-    )
 }
 
 /// Owner-side synchronization between committed DDL schema phases.
@@ -1608,7 +1500,7 @@ where
             // treats the retryable error by starting the attempt over in a
             // new transaction (the statement's staged state is discarded
             // with it).
-            LockKeysOutcome::RetryStatement { .. } if attempt + 1 < tidb_kv::MAX_RETRY_COUNT => {
+            LockKeysOutcome::RetryStatement { .. } if attempt + 1 < tidb_kv::MAX_RETRY_CNT.load(std::sync::atomic::Ordering::Relaxed) => {
                 let _ = transaction.rollback();
                 tidb_kv::back_off(attempt);
                 attempt += 1;
@@ -1667,7 +1559,7 @@ where
             Ok(planned) => planned,
             // Go `kv.IsTxnRetryableError(resErr)`: back off and run the
             // attempt again.
-            Err(error) if retryable && attempt + 1 < tidb_kv::MAX_RETRY_COUNT => {
+            Err(error) if retryable && attempt + 1 < tidb_kv::MAX_RETRY_CNT.load(std::sync::atomic::Ordering::Relaxed) => {
                 let _ = transaction.rollback();
                 tidb_ddl_logutil::ddl_logger().warn(
                     "insert job meet retryable error",
@@ -1688,7 +1580,7 @@ where
             Err(error) => {
                 let cause = classify_session_ddl_commit_error(0, error);
                 if matches!(cause, ClusterDdlError::ConcurrentSchemaChange { .. })
-                    && attempt + 1 < tidb_kv::MAX_RETRY_COUNT
+                    && attempt + 1 < tidb_kv::MAX_RETRY_CNT.load(std::sync::atomic::Ordering::Relaxed)
                 {
                     tidb_kv::back_off(attempt);
                     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/jobsubmit/onGenGIDRetry", &mut ());
@@ -1714,27 +1606,11 @@ pub(crate) fn prepare_executor_job<S: StoreClient>(
         let sess_pool = backfiller.session_pool().ok_or_else(|| {
             ClusterDdlError::NotCommitted("the DDL worker has no session pool".to_owned())
         })?;
-        add_index_reorg::reorg_transaction(
-            &opener,
-            &crate::job_ctx::internal_ddl_source(),
-            |meta, handle, buffer, _| {
-                let catalog = load_info_schema(meta).map_err(DdlPlanError::Meta)?;
-                let table = catalog
-                    .stored_schemas()
-                    .iter()
-                    .flat_map(|database| database.read().deprecated_tables.iter_deref())
-                    .find(|table| table.read().id == table_id)
-                    .ok_or_else(|| {
-                        ClusterDdlError::backfill_message(format!("table {table_id} is gone"))
-                    })?;
-                let table = table.read();
-                backfiller
-                    .stage_cache_table_check(&table, handle, buffer)
-                    .map_err(ClusterDdlError::IndexBackfill)?;
-                buffer.reset();
-                Ok(((), Vec::new()))
-            },
-        )?;
+        if !check_cache_table_size(opener, table_id)? {
+            return Err(ClusterDdlError::IndexBackfill(MysqlError::from_terror(
+                &tidb_dbterror::ERR_OPT_ON_CACHE_TABLE.gen_with_stack_by_args(&["table too large".into()]),
+            )));
+        }
         sess_pool
             .exec_restricted_sql_with(
                 "replace into mysql.table_cache_meta values (%?, 'NONE', 0, 0)",
@@ -1745,20 +1621,33 @@ pub(crate) fn prepare_executor_job<S: StoreClient>(
     // Go `genPlacementPolicyID`: the executor draws the policy's id from the
     // policies' own sequence, in a transaction of its own, before the job.
     if spec.job.type_ == tidb_model::action_type::ActionType::ACTION_CREATE_PLACEMENT_POLICY {
-        let policy_id = add_index_reorg::run_in_new_txn(
-            &opener,
-            &add_index_reorg::NewTxnOptions {
-                level: tidb_kv::TxnWriteLevel::META_MUTATOR,
-                ..add_index_reorg::NewTxnOptions::new(crate::job_ctx::internal_ddl_source())
-            },
-            |meta, _, _, _| {
-                let (id, mutation) = tidb_ddl_jobsubmit::reserve_placement_policy_id(meta)?;
-                Ok((id, vec![mutation]))
-            },
-        )?;
+        let policy_id = add_index_reorg::run_in_new_txn(&crate::job_ctx::internal_ddl_ctx(), opener, true, |txn| {
+            Mutator::new(KvTransaction::new(txn))
+                .gen_placement_policy_id()
+                .map_err(|error| DdlPlanError::from_cause(&error).into())
+        })?;
         crate::cluster_ddl::placement_policy::gen_placement_policy_id(&spec, policy_id);
     }
     Ok(())
+}
+
+/// Go `checkCacheTableSize`: whether the table's keys and values fit a cached
+/// table.
+fn check_cache_table_size(store: &dyn Storage, table_id: i64) -> Result<bool, ClusterDdlError> {
+    const CACHE_TABLE_SIZE_LIMIT: usize = 64 * (1 << 20); // 64M
+    let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_CACHE_TABLE);
+    let prefix = tidb_kv::Key::from_bytes(tidb_tablecodec::table_key::gen_table_prefix(table_id));
+    add_index_reorg::run_in_new_txn(&ctx, store, true, |txn| {
+        let table = txn.table_storage()?;
+        let mut it = table.iter(Some(&prefix), Some(&prefix.prefix_next())).map_err(ClusterDdlError::backfill_storage)?;
+        let mut total_size = 0;
+        while it.valid() && total_size <= CACHE_TABLE_SIZE_LIMIT {
+            total_size += it.key().as_bytes().len() + it.value().len();
+            it.next().map_err(ClusterDdlError::backfill_storage)?;
+        }
+        it.close();
+        Ok(total_size <= CACHE_TABLE_SIZE_LIMIT)
+    })
 }
 
 /// Go `dom.GetSnapshotMeta(ts)`: a meta reader over the store's snapshot at

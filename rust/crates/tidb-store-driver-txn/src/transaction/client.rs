@@ -105,15 +105,12 @@ pub struct SnapshotGetResult {
 }
 use tidb_kv::kv_storage::SnapshotScanRegion;
 
-impl<S: PdClient> tidb_kv::new_txn::TxnResourceGroup for TikvTxn<S> {
-    fn set_resource_group_name(&mut self, name: &str) {
+impl<S: PdClient> TikvTxn<S> {
+    /// Go `tikvTxn.SetOption(kv.ResourceGroupName, name)`.
+    pub fn set_resource_group_name(&mut self, name: &str) {
         self.kv_txn.set_resource_group_name(name);
         self.snapshot_read_options = None;
         self.snapshot.state().rpc_interceptor = None;
-    }
-
-    fn add_rpc_interceptor(&mut self, interceptor: tikv_client::RpcInterceptorHandle) {
-        TikvTxn::add_rpc_interceptor(self, interceptor);
     }
 }
 /// The snapshot-read settings a transaction and a bare snapshot share:
@@ -417,7 +414,7 @@ impl<S: PdClient> TikvTxn<S> {
         // it takes the snapshot's state, which readers take before the cell.
         if cell.with(|context| self.install_statement_kv_context(context)) {
             if let Some(name) = self.applied_kv_context.resource_group_name.take() {
-                tidb_kv::new_txn::TxnResourceGroup::set_resource_group_name(self, &name);
+                self.set_resource_group_name(&name);
                 self.applied_kv_context.resource_group_name = Some(name);
             }
         }
@@ -513,6 +510,10 @@ impl<S: PdClient> TikvTxn<S> {
             _ => tikv_client::Priority::Normal,
         };
         self.kv_txn.inner_mut().set_priority(priority);
+    }
+    /// Go `txn.SetOption(kv.ResourceGroupTagger, tagger)`.
+    pub fn set_resource_group_tagger(&mut self, tagger: &tidb_kv::StatementResourceGroupTagger) {
+        self.kv_txn.inner_mut().set_resource_group_tagger(Some(tagger.for_requests()));
     }
     /// Go `KVTxn.SetRequestSourceInternal`.
     pub fn set_request_source_internal(&mut self, internal: bool) {

@@ -30,7 +30,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
-use std::time::Duration;
 use tidb_store_driver_txn::transaction::StoreClient;
 
 use tidb_autoid::cluster_auto_id::ClusterAutoIdStore;
@@ -55,7 +54,6 @@ where
     S: StoreClient,
 {
     opener: TikvStorage<S>,
-    timeout: Duration,
     service: Option<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>,
     allocators: Mutex<HashMap<(i64, AutoIdKind), (AllocatorMark, TableAutoId)>>,
     /// The same lifetime rule for SEQUENCE allocators: one per sequence table
@@ -82,17 +80,15 @@ impl<S> ClusterTableAutoIds<S>
 where
     S: StoreClient,
 {
-    /// Allocators reserving through `opener`, giving each meta-key
-    /// transaction `timeout` to finish. Each is Go's `kv.RunInNewTxn` over
+    /// Allocators reserving through `opener`. Each reservation is Go's `kv.RunInNewTxn` over
     /// `store.Begin()`, a two-phase commit: a session's async commit and 1PC
     /// are its own transactions' options.
     #[must_use]
-    pub fn new(opener: TikvStorage<S>, timeout: Duration) -> Self {
+    pub fn new(opener: TikvStorage<S>) -> Self {
         ClusterTableAutoIds {
             opener: opener.with_commit_protocol(
                 tidb_store_driver_txn::transaction::CommitProtocol::two_phase_only(),
             ),
-            timeout,
             service: None,
             allocators: Mutex::new(HashMap::new()),
             sequences: Mutex::new(HashMap::new()),
@@ -136,7 +132,6 @@ where
                 Arc::new(self.opener.clone()),
                 tidb_autoid::cluster_auto_id::auto_id_schema(db_id, table),
                 table.id,
-                self.timeout,
             );
         let def = SequenceDef {
             id: table.id,
@@ -283,13 +278,12 @@ where
             ClusterAutoIdStore::over_key(
                 Arc::new(self.opener.clone()),
                 tidb_meta::key::auto_table_id_kv_key(db_id, table.id),
-                self.timeout,
             )
             .shared()
         } else if kind == AutoIdKind::AutoRandom {
-            ClusterAutoIdStore::new_random(Arc::new(self.opener.clone()), db_id, table, self.timeout).shared()
+            ClusterAutoIdStore::new_random(Arc::new(self.opener.clone()), db_id, table).shared()
         } else {
-            ClusterAutoIdStore::new(Arc::new(self.opener.clone()), db_id, table, self.timeout).shared()
+            ClusterAutoIdStore::new(Arc::new(self.opener.clone()), db_id, table).shared()
         };
         let allocator = TableAutoId::over(store, step);
         allocators.insert((table.id, kind), (mark, allocator.clone()));
@@ -404,7 +398,7 @@ mod tests {
 
         let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
         for id in [0, 42, u32::MAX] {
-            let registry = ClusterTableAutoIds::new(opener.clone(), Duration::from_secs(2))
+            let registry = ClusterTableAutoIds::new(opener.clone())
                 .with_service(Arc::new(Client(id)));
             assert_eq!(next(registry.allocator_for(1, &model(5, 1))).unwrap(), Some(8));
         }
@@ -421,7 +415,7 @@ mod tests {
             .unwrap(),
         );
         let registry =
-            ClusterTableAutoIds::new(opener, Duration::from_secs(2)).with_service(service);
+            ClusterTableAutoIds::new(opener).with_service(service);
         let table = model(5, 1);
         let first = registry.allocator_for(1, &table);
         assert!(

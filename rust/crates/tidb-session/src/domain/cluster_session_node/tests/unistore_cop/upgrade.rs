@@ -400,18 +400,13 @@ fn test_init_legacy_ecdsa_session_token() {
     }
     let (stack, _users) = cop_backed_stack();
     assert!(tidb_vardef::is_legacy_ecdsa_session_token_disabled());
-    let meta = tidb_store_driver_txn::meta_txn::MetaStore::new(
-        std::sync::Arc::new(stack.opener.clone()),
-        Duration::from_secs(10),
-    );
     let mut disabled = false;
-    tidb_meta::MetaStore::run_in_new_txn(
-        &meta,
-        &tidb_gocontext::Context::background(),
-        tidb_kv::INTERNAL_TXN_BOOTSTRAP,
+    tidb_kv::run_in_new_txn(
+        &tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_BOOTSTRAP),
+        &stack.opener,
         false,
-        &mut |txn| {
-            disabled = tidb_meta::transaction::Mutator::new(txn).get_legacy_ecdsa_session_token_disabled()?;
+        |_, txn| {
+            disabled = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).get_legacy_ecdsa_session_token_disabled()?;
             Ok(())
         },
     )

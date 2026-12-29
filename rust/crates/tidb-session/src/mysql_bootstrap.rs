@@ -217,14 +217,8 @@ pub fn get_ddl_table_version<S: MetaSnapshot>(snapshot: &mut S) -> Result<i64, B
 
 /// Go `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)` for a retried meta
 /// transaction.
-fn ddl_txn_context() -> tidb_kv::RunInNewTxnContext {
-    tidb_kv::RunInNewTxnContext {
-        request_source: Some(tidb_kv::RequestSource {
-            internal: true,
-            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_DDL),
-            explicit_source_type: String::new(),
-        }),
-    }
+fn ddl_txn_context() -> tidb_gocontext::Context {
+    tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL)
 }
 
 /// Go `createAndSplitTables`' meta half: writes `tables` (built at update TS
@@ -288,7 +282,6 @@ pub(crate) fn check_bootstrap_schema_deployment<T: tidb_meta::transaction::MetaT
 /// A table does not build, or the transaction failed.
 pub fn bootstrap_next_gen_schemas<S: tidb_store_driver_txn::transaction::StoreClient>(
     opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
-    timeout: std::time::Duration,
 ) -> Result<Vec<Vec<i64>>, String> {
     use tidb_meta::transaction::NextGenBootTableVersion;
     // Go `versionedBootstrapSchemas`: each group at its
@@ -317,12 +310,10 @@ pub fn bootstrap_next_gen_schemas<S: tidb_store_driver_txn::transaction::StoreCl
         ),
     ];
     let mut batches = Vec::new();
-    let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
-    tidb_kv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
+    tidb_kv::run_in_new_txn(&ddl_txn_context(), opener, true, |_, txn| {
         batches.clear();
-        let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
-        let classic_bootstrapped = check_bootstrap_schema_deployment(&mutator)
-            .map_err(|error| <tidb_store_driver_txn::meta_txn::MetaTxnError as tidb_kv::NewTxnError>::new_error(&error))?;
+        let mutator = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
+        let classic_bootstrapped = check_bootstrap_schema_deployment(&mutator)?;
         if classic_bootstrapped {
             tidb_logutil::bg_logger().info(
                 "skip NextGen schema bootstrap for a cluster already bootstrapped with a non-NextGen binary",
@@ -408,7 +399,6 @@ const VERSION280: i64 = 280;
 /// The table does not build, or the transaction failed.
 pub fn init_bootstrap_dependent_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
     opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
-    timeout: std::time::Duration,
     ver: i64,
 ) -> Result<Vec<Vec<i64>>, String> {
     if !needs_bootstrap_dependent_tables(ver) {
@@ -419,10 +409,9 @@ pub fn init_bootstrap_dependent_tables<S: tidb_store_driver_txn::transaction::St
     }
     let tables = masking_policy_tables()?;
     let mut batches = Vec::new();
-    let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
-    tidb_kv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
+    tidb_kv::run_in_new_txn(&ddl_txn_context(), opener, true, |_, txn| {
         batches.clear();
-        let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
+        let mutator = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
         if tidb_config_kerneltype::is_next_gen() && !mutator.is_legacy_next_gen()? {
             return Ok(());
         }
@@ -467,7 +456,6 @@ fn masking_policy_tables() -> Result<Vec<TableInfo>, String> {
 /// A table does not build, or the transaction failed.
 pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
     opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
-    timeout: std::time::Duration,
     layout: BootstrapLayout,
 ) -> Result<Vec<Vec<i64>>, String> {
     use tidb_meta::transaction::DdlTableVersion;
@@ -486,10 +474,9 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
     let mut batches = Vec::new();
-    let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
-    tidb_kv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
+    tidb_kv::run_in_new_txn(&ddl_txn_context(), opener, true, |_, txn| {
         batches.clear();
-        let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
+        let mutator = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
         let current = mutator.ddl_table_version()?.0;
         // Go `Mutator.CreateMySQLDatabaseIfNotExists`, under this layout.
         let database_id = match layout {
@@ -540,12 +527,10 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
 /// The transaction failed.
 pub fn init_tidb_schema_cache_size<S: tidb_store_driver_txn::transaction::StoreClient>(
     opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
-    timeout: std::time::Duration,
 ) -> Result<(), String> {
     let mut size = 0;
-    let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
-    tidb_kv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
-        let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
+    tidb_kv::run_in_new_txn(&ddl_txn_context(), opener, true, |_, txn| {
+        let mutator = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
         size = match mutator.schema_cache_size()? {
             Some(size) => size,
             None => {

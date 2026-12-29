@@ -791,14 +791,14 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// Go `AdminShowBDRRoleExec.Next`: the role a new transaction reads.
     fn admin_show_bdr_role_next(&mut self) -> Result<Vec<u8>, DriverError> {
         let storage = self.txn_store().and_then(|txn| txn.kv_storage()).ok_or_else(|| DriverError::unsupported("this session has no TiKV storage"))?;
-        let mut role = Ok(Vec::new());
-        storage
-            .run_in_new_write_txn(tidb_kv::INTERNAL_TXN_ADMIN, tidb_kv::TxnWriteLevel::META_MUTATOR, &mut |_, txn| {
-                role = Mutator::new(StoreTransaction::new(txn)).bdr_role();
-                Ok(())
-            })
-            .map_err(DriverError::from)?;
-        role.map_err(meta_error)
+        let mut role = Vec::new();
+        let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_ADMIN);
+        tidb_kv::run_in_new_txn(&ctx, &*storage, true, |_, txn| {
+            role = Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).bdr_role()?;
+            Ok(())
+        })
+        .map_err(|error| DriverError::from(tidb_terror::MysqlError::of_cause(&*error)))?;
+        Ok(role)
     }
 
     /// Go `ExplainExec` over the planned statement.

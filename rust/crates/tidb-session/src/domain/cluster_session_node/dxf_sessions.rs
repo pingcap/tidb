@@ -58,8 +58,8 @@ impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
             .expect("a pooled system session is open")
     }
 
-    fn get_store(&self) -> std::sync::Arc<dyn tidb_meta::MetaStore> {
-        self.with_session(|session| Ok(session.node.cross_ks_store.as_ref().map_or_else(||session.node.domain().meta_store.get().expect("the opened store has a metadata transaction adapter").clone(),|store|store.meta_store.clone())))
+    fn get_store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {
+        self.with_session(|session| Ok(session.node.cross_ks_store.as_ref().map_or_else(||session.node.domain().store.get().expect("the opened store has a metadata transaction adapter").clone(),|store|store.store.clone())))
             .expect("a pooled system session is open")
     }
 

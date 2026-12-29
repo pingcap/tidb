@@ -297,10 +297,10 @@ pub fn get_schedule_tune_factors(ctx: &tidb_gocontext::Context, keyspace: &str) 
     let manager = get_dxf_svc_task_mgr()?;
     let mut factors = None;
     manager.with_new_session(&mut |session| {
-        session.get_store().run_in_new_txn(&ctx, tidb_kv::INTERNAL_DIST_TASK, true, &mut |txn| {
-            factors = tidb_meta::transaction::Mutator::new(txn).get_dxf_schedule_tune_factors(keyspace)?;
+        tidb_kv::run_in_new_txn(&ctx, &*session.get_store(), true, |_, txn| {
+            factors = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).get_dxf_schedule_tune_factors(keyspace)?;
             Ok(())
-        }).map_err(tidb_dxf_storage::StorageError::Other)
+        }).map_err(|error| tidb_dxf_storage::StorageError::Other(error.to_string()))
     })?;
     Ok(match factors {
         Some(factors) if factors.ttl_info.expire_time >= chrono::Local::now() => factors.tune_factors,

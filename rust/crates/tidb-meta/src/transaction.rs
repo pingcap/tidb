@@ -135,6 +135,56 @@ pub trait MetaSnapshot: MetaTransaction + Send {
     fn mark_internal_meta_request(&mut self);
 }
 
+/// The `kv.Transaction` Go `meta.NewMutator(txn)` takes. Its reads run under
+/// Go structure's `context.TODO()`, so without the caller's span.
+pub struct KvTransaction<'a>(&'a mut dyn tidb_kv::kv_storage::Transaction);
+
+impl<'a> KvTransaction<'a> {
+    /// The transaction a [`Mutator`] reads and writes through.
+    pub fn new(txn: &'a mut dyn tidb_kv::kv_storage::Transaction) -> Self {
+        Self(txn)
+    }
+}
+
+impl MetaTransaction for KvTransaction<'_> {
+    fn start_ts(&self) -> u64 {
+        self.0.start_ts()
+    }
+
+    fn configure_meta_mutator(&mut self) {
+        self.0.set_write_level(tidb_kv::TxnWriteLevel::META_MUTATOR);
+    }
+}
+
+impl RawTransaction for KvTransaction<'_> {
+    type Error = MetaError;
+
+    fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let _untraced = tidb_tracing::with_thread_span(None);
+        self.0.get(key, &tidb_gocontext::Context::background()).map_err(|error| MetaError::Storage(error.to_string()))
+    }
+
+    fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        self.0.set(key, value).map_err(|error| MetaError::Storage(error.to_string()))
+    }
+
+    fn delete(&mut self, key: &[u8]) -> Result<()> {
+        self.0.delete(key.to_vec()).map_err(|error| MetaError::Storage(error.to_string()))
+    }
+
+    fn iterate_range(&mut self, start: &[u8], end: &[u8], visit: &mut RawRangeVisitor<'_, MetaError>) -> Result<()> {
+        let _untraced = tidb_tracing::with_thread_span(None);
+        let pairs = self
+            .0
+            .scan(start, end, None, &tidb_gocontext::Context::background())
+            .map_err(|error| MetaError::Storage(error.to_string()))?;
+        for (key, value) in pairs {
+            visit(&key, &value)?;
+        }
+        Ok(())
+    }
+}
+
 /// A `kv.Transaction` a statement holds as its store, for [`Mutator`]: reads
 /// see its buffered writes, and writes join them.
 pub struct StoreTransaction<'a> {

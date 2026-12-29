@@ -142,15 +142,8 @@ fn handle_delete_key(
             .map_err(|error| format!("{error:?}"))?
             .0
     };
-    let context = tidb_kv::RunInNewTxnContext {
-        request_source: Some(tidb_kv::RequestSource {
-            internal: true,
-            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_TOOLS),
-            explicit_source_type: String::new(),
-        }),
-    };
-    let mut storage = tidb_domain_core::cluster_transactions::ClusterNewTxnStorage(std::sync::Arc::clone(transactions));
-    tidb_kv::run_in_new_txn(&context, &mut storage, true, |txn| txn.delete(encoded_key.clone()))
+    let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_TOOLS);
+    tidb_kv::run_in_new_txn(&ctx, &*transactions.kv_storage(), true, |_, txn| txn.delete(encoded_key.clone()))
         .map_err(|error| error.to_string())?;
     to_json(&RowKeyDeleteResponse {
         key: upper_hex(&encoded_key),

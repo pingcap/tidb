@@ -1609,7 +1609,7 @@ struct ClusterTableStorageShared {
     transaction: Arc<dyn ClusterSnapshot>,
     mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
     client: Option<Arc<dyn tidb_kv::Client>>,
-    kv_storage: Option<Arc<dyn tidb_kv::storage::KvStorage>>,
+    kv_storage: Option<Arc<dyn tidb_kv::kv_storage::Storage>>,
     read_view_slot: Option<Arc<SwappableSnapshot>>,
 }
 
@@ -1722,7 +1722,7 @@ impl ClusterTableStorage {
 
     /// Gives this session's tables the node's storage (Go `sctx.GetStore()`).
     #[must_use]
-    pub fn with_kv_storage(mut self, storage: Arc<dyn tidb_kv::storage::KvStorage>) -> Self {
+    pub fn with_kv_storage(mut self, storage: Arc<dyn tidb_kv::kv_storage::Storage>) -> Self {
         Arc::make_mut(&mut self.shared).kv_storage = Some(storage);
         self
     }
@@ -2066,7 +2066,7 @@ impl TableStorage for ClusterTableStorage {
             .start_ts()
     }
 
-    fn kv_storage(&self) -> Option<Arc<dyn tidb_kv::storage::KvStorage>> {
+    fn kv_storage(&self) -> Option<Arc<dyn tidb_kv::kv_storage::Storage>> {
         self.shared.kv_storage.clone()
     }
 

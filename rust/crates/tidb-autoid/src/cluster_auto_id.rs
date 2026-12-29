@@ -662,8 +662,6 @@ pub struct ClusterAutoIdStore {
     opener: Arc<dyn Storage>,
     /// Go's `mDBs` hash key the counter field hangs off.
     counter_key: Vec<u8>,
-    /// How long each meta read and the commit may take.
-    timeout: Duration,
 }
 
 impl std::fmt::Debug for ClusterAutoIdStore {
@@ -682,9 +680,8 @@ impl ClusterAutoIdStore {
         opener: Arc<dyn Storage>,
         db_id: i64,
         table: &TableInfo,
-        timeout: Duration,
     ) -> Self {
-        Self::over_key(opener, auto_id_key_for(db_id, table), timeout)
+        Self::over_key(opener, auto_id_key_for(db_id, table))
     }
 
     /// The distinct AUTO_RANDOM counter for `table`.
@@ -693,21 +690,18 @@ impl ClusterAutoIdStore {
         opener: Arc<dyn Storage>,
         db_id: i64,
         table: &TableInfo,
-        timeout: Duration,
     ) -> Self {
-        Self::over_key(opener, auto_random_id_key_for(db_id, table), timeout)
+        Self::over_key(opener, auto_random_id_key_for(db_id, table))
     }
 
     /// A store over the meta counter at `counter_key`.
     pub fn over_key(
         opener: Arc<dyn Storage>,
         counter_key: Vec<u8>,
-        timeout: Duration,
     ) -> Self {
         ClusterAutoIdStore {
             opener,
             counter_key,
-            timeout,
         }
     }
 
@@ -747,7 +741,7 @@ impl ClusterAutoIdStore {
         stats: Option<&AllocatorRuntimeStats>,
         mut decide: impl FnMut(u64) -> Result<(Option<u64>, T), MysqlError>,
     ) -> Result<T, MysqlError> {
-        run_counter_txn(&*self.opener, self.timeout, stats, |txn| {
+        run_counter_txn(&*self.opener, stats, |txn| {
             let _region = region.map(tidb_tracing::start_thread_region);
             let (next, outcome) = decide(txn.get_counter(&self.counter_key)? as u64)?;
             if let Some(next) = next {
@@ -938,12 +932,12 @@ mod tests {
     fn run_in_new_txn_retries_only_txn_retryable_commit_errors() {
         use crate::scripted_store::{not_retryable, write_conflict, ScriptedStore};
         let store = ScriptedStore::new([write_conflict(), Ok(())]);
-        let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec(), Duration::from_secs(1));
+        let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec());
         assert_eq!(counter.run_counter_txn(|stored| Ok((Some(stored + 1), stored))).unwrap(), 0);
         assert_eq!(store.begun(), 2);
 
         let store = ScriptedStore::new([not_retryable()]);
-        let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec(), Duration::from_secs(1));
+        let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec());
         let error = counter.run_counter_txn(|stored| Ok((Some(stored + 1), stored))).unwrap_err();
         assert!(error.to_string().contains("scripted failure"), "{error}");
         assert_eq!(store.begun(), 1);
@@ -955,7 +949,7 @@ mod tests {
     fn a_running_allocation_is_a_registered_inner_transaction() {
         use crate::scripted_store::{write_conflict, ScriptedStore};
         let store = ScriptedStore::new([write_conflict(), Ok(())]);
-        let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec(), Duration::from_secs(1));
+        let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec());
         let registered = || [1, 2].map(|start_ts| tidb_kv::GLOBAL_INNER_TXN_START_TS.contains(start_ts));
         counter
             .run_counter_txn(|stored| {
@@ -972,11 +966,12 @@ mod tests {
     #[test]
     fn run_in_new_txn_answers_the_last_error_after_max_retry_cnt() {
         use crate::scripted_store::{write_conflict, ScriptedStore};
-        let store = ScriptedStore::new((0..tidb_kv::MAX_RETRY_COUNT).map(|_| write_conflict()));
-        let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec(), Duration::from_secs(1));
+        let max_retry_cnt = tidb_kv::MAX_RETRY_CNT.load(std::sync::atomic::Ordering::Relaxed);
+        let store = ScriptedStore::new((0..max_retry_cnt).map(|_| write_conflict()));
+        let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec());
         let started = std::time::Instant::now();
         let error = counter.run_counter_txn(|stored| Ok((Some(stored + 1), stored))).unwrap_err();
-        assert_eq!(store.begun(), tidb_kv::MAX_RETRY_COUNT as usize);
+        assert_eq!(store.begun(), max_retry_cnt as usize);
         assert!(!error.to_string().contains("could not be reserved"), "{error}");
         assert!(error.to_string().contains("Write conflict, scripted"), "{error}");
         // 99 sleeps drawn from [0, min(100, 2^i)) ms average about 4.6 s.

@@ -55,6 +55,12 @@ pub struct TikvSnapshot<S: PdClient> {
     state: Arc<RwLock<SnapshotState>>,
 }
 
+impl<S: PdClient> std::fmt::Debug for TikvSnapshot<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TikvSnapshot").field("read_ts", &self.read_ts).finish_non_exhaustive()
+    }
+}
+
 impl<S: PdClient> Clone for TikvSnapshot<S> {
     fn clone(&self) -> Self {
         Self {

@@ -21,10 +21,13 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use tidb_model::JobState;
+use tidb_ddl_build::table_backfill;
+use tidb_gocontext::Context;
+use tidb_kv::kv_storage::{Storage, Transaction};
 use tidb_kv::transaction::BufferMutation;
+use tikv_client::proto::kvrpcpb::DiskFullOpt;
 
 use super::*;
-use tidb_infoschema::cluster_catalog::PagedMetaSnapshot;
 use crate::cluster_ddl::add_index::{
     AddIndexReorg, ReorgHandle, ReorgOutcome, ReorgResult, ReorgStageRequest,
 };
@@ -58,7 +61,7 @@ where
         ClusterDdlError::backfill_message("the DDL worker has no session pool".to_owned()))?;
     let mut warnings = Vec::new();
     let result = match &reorg.stage {
-        ReorgStageRequest::Init => match init_reorg(opener, backfiller, sess_pool.as_ref(), reorg) {
+        ReorgStageRequest::Init => match init_reorg(opener, sess_pool.as_ref(), reorg) {
             // Go `getReorgInfo`'s error is the job step's error, which
             // `countForError` counts, not a retry of this owner's.
             Err(error) if check_owner().is_ok() => ReorgResult::StepError(reorg_fn_error(error)),
@@ -98,39 +101,17 @@ where
             })?
         }
         ReorgStageRequest::Check(check) => {
-            reorg_transaction(opener, &crate::job_ctx::internal_ddl_source(), |_, snapshot, buffer, _| {
-                let answer = backfiller.reorg_add_index(
-                    reorg,
-                    AddIndexReorgWork::CheckColumn(check),
-                    snapshot,
-                    buffer,
-                );
-                buffer.reset();
-                Ok((answer, Vec::new()))
-            })
-            .and_then(|answer| match answer {
-                Ok(AddIndexReorgAnswer::Checked(found)) => Ok(ReorgResult::Checked(found)),
-                Ok(_) => Err(ClusterDdlError::backfill_message(
-                    "a column check answered something else".to_owned(),
-                )),
-                // Go: a failure to run the check is retried, not the job's
-                // error.
-                Err(error) => Err(ClusterDdlError::Backfill(crate::cluster_ddl::reorg_failure(
-                    error.code,
-                    &error.message,
-                    error.identity,
-                ))),
-            })?
+            // Go: a failure to run the check is retried, not the job's error.
+            ReorgResult::Checked(check_column_data(sess_pool.as_ref(), check).map_err(|error| {
+                ClusterDdlError::Backfill(crate::cluster_ddl::reorg_failure(error.code, &error.message, error.identity))
+            })?)
         }
         ReorgStageRequest::CheckForeignKey(check) => {
-            reorg_transaction(opener, &crate::job_ctx::internal_ddl_source(), |_, snapshot, buffer, _| {
-                let answer = backfiller.stage_foreign_key_check(check, snapshot, buffer);
-                buffer.reset();
-                Ok((answer, Vec::new()))
-            })
             // Go `onCreateForeignKey` rolls the job back on any error the
             // check returns.
-            .map(|answer| ReorgResult::Checked(answer.err()))?
+            ReorgResult::Checked(
+                crate::cluster_ddl::foreign_key::check_foreign_key_constrain(sess_pool.as_ref(), check).err(),
+            )
         }
         ReorgStageRequest::BuildMaterializedView(build) => {
             // Go `runReorgJob(..., buildCreateMaterializedViewData)`: an error
@@ -175,14 +156,15 @@ where
             }
         }
         ReorgStageRequest::CheckExchangePartition(check) => {
-            reorg_transaction(opener, &crate::job_ctx::internal_ddl_source(), |_, snapshot, buffer, _| {
-                let answer = backfiller.stage_exchange_partition_check(check, snapshot, buffer);
-                buffer.reset();
-                Ok((answer, Vec::new()))
-            })
             // Go `onExchangeTablePartition` rolls the job back on any error
             // the validation returns.
-            .map(|answer| ReorgResult::Checked(answer.err()))?
+            ReorgResult::Checked(
+                crate::cluster_ddl::exchange_partition::check_exchange_partition_record_validation(
+                    sess_pool.as_ref(),
+                    check,
+                )
+                .err(),
+            )
         }
     };
     Ok(ReorgOutcome {
@@ -226,195 +208,81 @@ pub(super) fn clean_ddl_reorg_handles(
     Ok(())
 }
 
-/// One reorganization transaction: `work` reads through the snapshot,
-/// stages into the buffer and names extra mutations; the whole is committed
-/// at once and retried on a write conflict.
-pub(super) fn reorg_transaction<S, T>(
-    opener: &Arc<TikvStorage<S>>,
-    source: &tidb_kv::RequestSource,
-    work: impl FnMut(
-        &mut SnapshotMetaSnapshot,
-        Arc<dyn ClusterSnapshot>,
-        &MutationBuffer,
-        u64,
-    ) -> Result<(T, Vec<BufferMutation>), ClusterDdlError>,
-) -> Result<T, ClusterDdlError>
-where
-    S: StoreClient,
-{
-    reorg_transaction_at(opener, source, None, work)
-}
-
-/// [`reorg_transaction`] reading at `start_ts` when given: the start
-/// timestamp of a transaction a pooled session opened (Go
-/// `wrapInBeginRollback`'s `txn.StartTS()`).
-pub(super) fn reorg_transaction_at<S, T>(
-    opener: &Arc<TikvStorage<S>>,
-    source: &tidb_kv::RequestSource,
-    start_ts: Option<u64>,
-    work: impl FnMut(
-        &mut SnapshotMetaSnapshot,
-        Arc<dyn ClusterSnapshot>,
-        &MutationBuffer,
-        u64,
-    ) -> Result<(T, Vec<BufferMutation>), ClusterDdlError>,
-) -> Result<T, ClusterDdlError>
-where
-    S: StoreClient,
-{
-    run_in_new_txn(opener, &NewTxnOptions { start_ts, ..NewTxnOptions::new(source.clone()) }, work)
-}
-
-/// How [`run_in_new_txn`] opens its transactions.
-pub(super) struct NewTxnOptions {
-    /// Go `kv.WithInternalSourceType`.
-    pub(super) source: tidb_kv::RequestSource,
-    /// The start timestamp of a transaction a pooled session opened.
-    pub(super) start_ts: Option<u64>,
-    /// Go `kv.TxnSource`.
-    pub(super) txn_source: u64,
-    /// Whether a retryable error (Go `kv.IsTxnRetryableError`) runs the whole
-    /// transaction again; otherwise it is the caller's.
-    pub(super) retryable: bool,
-    /// Go `kv.Priority` and `SetDiskFullOpt`.
-    pub(super) level: tidb_kv::TxnWriteLevel,
-}
-
-impl NewTxnOptions {
-    pub(super) fn new(source: tidb_kv::RequestSource) -> Self {
-        Self {
-            source,
-            start_ts: None,
-            txn_source: 0,
-            retryable: true,
-            level: tidb_kv::TxnWriteLevel::default(),
-        }
-    }
-
-    /// The transactions of `reorg`'s job, at the job's priority
-    /// (`job.Priority`).
-    pub(super) fn of_job(reorg: &AddIndexReorg) -> Self {
-        Self {
-            level: tidb_kv::TxnWriteLevel {
-                priority: tidb_kv::Priority::from_raw(reorg.priority as isize),
-                ..Default::default()
-            },
-            ..Self::new(crate::job_ctx::backfill_request_source(reorg.job_id))
-        }
+/// The column `check` changes, through Go `checkModifyColumnData` on a pooled
+/// session: a found row is the change's error, any other failure the step's.
+fn check_column_data(
+    sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    check: &crate::cluster_ddl::add_index::ColumnDataCheck,
+) -> Result<Option<MysqlError>, MysqlError> {
+    let old_column = check
+        .table
+        .columns
+        .iter_deref()
+        .find(|column| column.read().id == check.old_column_id)
+        .map(|column| column.read().clone_like_go())
+        .ok_or_else(|| MysqlError::unknown("the modified column is absent"))?;
+    match crate::cluster_ddl::modify_column::check_modify_column_data(
+        sess_pool,
+        &check.schema,
+        check.table.name.original(),
+        &old_column,
+        &check.new_column,
+        check.check_value_range,
+    ) {
+        Ok(()) => Ok(None),
+        Err((true, error)) => Ok(Some(error)),
+        Err((false, error)) => Err(error),
     }
 }
 
-/// [`tidb_kv::run_in_new_txn`] over the owner's store: `work` reads through the
-/// attempt's snapshot, stages into its buffer and names extra mutations.
-pub(super) fn run_in_new_txn<S, T>(
-    opener: &Arc<TikvStorage<S>>,
-    txn: &NewTxnOptions,
-    mut work: impl FnMut(
-        &mut SnapshotMetaSnapshot,
-        Arc<dyn ClusterSnapshot>,
-        &MutationBuffer,
-        u64,
-    ) -> Result<(T, Vec<BufferMutation>), ClusterDdlError>,
-) -> Result<T, ClusterDdlError>
-where
-    S: StoreClient,
-{
-    let context = tidb_kv::RunInNewTxnContext { request_source: Some(txn.source.clone()) };
+/// Go `kv.RunInNewTxn(ctx, store, retryable, f)` of a DDL worker: `f`'s value
+/// from the attempt that committed.
+pub(super) fn run_in_new_txn<T>(
+    ctx: &Context,
+    store: &dyn Storage,
+    retryable: bool,
+    mut f: impl FnMut(&mut dyn Transaction) -> Result<T, ClusterDdlError>,
+) -> Result<T, ClusterDdlError> {
     let mut answer = None;
-    tidb_kv::run_in_new_txn(&context, &mut ReorgTxnStorage { opener, options: txn }, txn.retryable, |attempt| {
-        let slot = Arc::new(SwappableSnapshot::new());
-        slot.bind(attempt.snapshot()?);
-        let mut meta = SnapshotMetaSnapshot::new(attempt.snapshot()?);
-        let (value, mutations) = work(&mut meta, slot, &attempt.buffer, attempt.start_ts)?;
-        attempt.mutations = mutations;
-        answer = Some(value);
+    tidb_kv::run_in_new_txn(ctx, store, retryable, |_, txn| {
+        answer = Some(f(txn)?);
         Ok(())
+    })
+    .map_err(|error| match error.downcast::<ClusterDdlError>() {
+        Ok(error) => *error,
+        Err(error) => classify_session_ddl_commit_error(0, MysqlError::of_cause(&*error)),
     })?;
     Ok(answer.expect("a committed attempt has its answer"))
 }
 
-/// Go's `kv.Storage` of a reorganization's transactions.
-struct ReorgTxnStorage<'a, S: StoreClient> {
-    opener: &'a Arc<TikvStorage<S>>,
-    options: &'a NewTxnOptions,
-}
-
-/// One attempt of [`run_in_new_txn`].
-struct ReorgTxn<S: StoreClient> {
-    /// `None` once the attempt ended.
-    transaction: Option<SessionTransaction<S>>,
-    start_ts: u64,
-    buffer: MutationBuffer,
-    mutations: Vec<BufferMutation>,
-}
-
-impl<S: StoreClient> ReorgTxn<S> {
-    fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, ClusterDdlError> {
-        let transaction = self.transaction.as_ref().expect("the attempt is running");
-        transaction.snapshot().map_err(ClusterDdlError::backfill_storage)
+/// Go `updateTxnEntrySizeLimitIfNeeded`: the GLOBAL limit, not the session's,
+/// bounds a backfill transaction's entries.
+fn update_txn_entry_size_limit_if_needed(txn: &mut dyn Transaction) {
+    let entry_size_limit = tidb_vardef::TXN_ENTRY_SIZE_LIMIT.load(Ordering::SeqCst);
+    if entry_size_limit > 0 {
+        txn.set_entry_size_limit(entry_size_limit);
     }
 }
 
-impl<S: StoreClient> tidb_kv::NewTxnStorage for ReorgTxnStorage<'_, S> {
-    type Transaction = ReorgTxn<S>;
-    type Error = ClusterDdlError;
-
-    fn begin(&mut self) -> Result<ReorgTxn<S>, ClusterDdlError> {
-        use tidb_store_driver_txn::session_commit_protocol::{bootstrap_commit_protocol, SessionTransactionOptions};
-        let mut options = SessionTransactionOptions::from(bootstrap_commit_protocol())
-            .with_request_source(self.options.source.clone())
-            .with_write_level(self.options.level);
-        // Go `updateTxnEntrySizeLimitIfNeeded`: the GLOBAL limit, not the
-        // session's, bounds a backfill transaction's entries.
-        options.entry_size_limit = tidb_vardef::TXN_ENTRY_SIZE_LIMIT.load(Ordering::SeqCst);
-        let mut transaction = match self.options.start_ts {
-            Some(start_ts) => SessionTransaction::begin_at(Arc::clone(self.opener), start_ts, options)?,
-            None => SessionTransaction::begin(Arc::clone(self.opener), options)?,
-        };
-        transaction.set_txn_source(self.options.txn_source);
-        let buffer = MutationBuffer::new();
-        transaction.bind_mutation_buffer(&buffer);
-        Ok(ReorgTxn {
-            start_ts: transaction.start_ts(),
-            transaction: Some(transaction),
-            buffer,
-            mutations: Vec::new(),
-        })
+/// The options Go's reorganization gives each snapshot and transaction of
+/// `reorg`'s job: `kv.Priority`, `kv.ResourceGroupTagger` and
+/// `kv.ResourceGroupName`.
+fn set_job_options(txn: &mut dyn Transaction, reorg: &AddIndexReorg, disk_full_opt: DiskFullOpt) {
+    let priority = tidb_kv::Priority::from_raw(reorg.priority as isize);
+    txn.set_write_level(tidb_kv::TxnWriteLevel { priority, disk_full_opt });
+    if let Some(tagger) = crate::job_ctx::get_resource_group_tagger_for_top_sql(reorg.job_id) {
+        txn.set_resource_group_tagger(&tagger);
     }
+    txn.set_resource_group_name(&crate::job_ctx::job_resource_group_name(reorg.job_id, None));
 }
 
-impl<S: StoreClient> tidb_kv::TxnResourceGroup for ReorgTxn<S> {
-    fn set_resource_group_name(&mut self, _name: &str) {}
-}
-
-impl<S: StoreClient> tidb_kv::NewTxnTransaction for ReorgTxn<S> {
-    type Error = ClusterDdlError;
-
-    fn start_ts(&self) -> u64 {
-        self.start_ts
-    }
-
-    /// The request source, the only option `RunInNewTxn` sets, is among those
-    /// the transaction began with.
-    fn set_option(&mut self, _option: tidb_kv::OptionKey, _value: tidb_kv::TxnOptionValue) {}
-
-    fn rollback(&mut self) -> Result<(), ClusterDdlError> {
-        match self.transaction.take() {
-            Some(transaction) => transaction.rollback().map_err(ClusterDdlError::NotCommitted),
-            None => Ok(()),
-        }
-    }
-
-    fn commit(&mut self) -> Result<(), ClusterDdlError> {
-        if self.buffer.is_empty() && self.mutations.is_empty() {
-            return self.rollback();
-        }
-        let transaction = self.transaction.take().expect("the attempt is running");
-        transaction
-            .commit_with(&self.buffer, std::mem::take(&mut self.mutations))
-            .map(|_| ())
-            .map_err(|error| classify_session_ddl_commit_error(0, error))
-    }
+/// Go `store.GetSnapshot(ver)` at the current version, as
+/// `iterateSnapshotKeys` and `GetRangeEndKey` read it.
+fn reorg_snapshot(store: &dyn Storage, reorg: &AddIndexReorg) -> Result<Box<dyn Transaction>, ClusterDdlError> {
+    let mut snap = store.begin_read_only()?;
+    set_job_options(&mut *snap, reorg, DiskFullOpt::NotAllowedOnFull);
+    snap.set_request_source(&crate::job_ctx::backfill_request_source(reorg.job_id));
+    Ok(snap)
 }
 
 /// Go `tablecodec.TempIndexPrefix | id`'s seek key in `physical_id`.
@@ -466,50 +334,10 @@ fn update_progress_interval() -> Duration {
         .map_or(REORG_WAIT_TIMEOUT, |ms| Duration::from_millis(ms as u64))
 }
 
-fn table_range(
-    backfiller: &dyn IndexBackfiller,
-    reorg: &AddIndexReorg,
-    physical_id: i64,
-    snapshot: Arc<dyn ClusterSnapshot>,
-    buffer: &MutationBuffer,
-) -> Result<Result<Option<(Vec<u8>, Vec<u8>)>, MysqlError>, ClusterDdlError> {
-    Ok(
-        match backfiller.reorg_add_index(
-            reorg,
-            AddIndexReorgWork::TableRange { physical_id },
-            snapshot,
-            buffer,
-        ) {
-            Ok(AddIndexReorgAnswer::Range(range)) => {
-                if range.is_none() {
-                    tidb_ddl_logutil::ddl_logger().info(
-                        "get noop table range",
-                        &[
-                            tidb_log::Field::string("table", reorg.table.name.original()),
-                            tidb_log::Field::new("table/partition ID", tidb_log::Value::I64(physical_id)),
-                            tidb_log::Field::string("start key", ""),
-                            tidb_log::Field::string("end key", ""),
-                            tidb_log::Field::new("is empty table", tidb_log::Value::Bool(true)),
-                        ],
-                    );
-                }
-                Ok(range)
-            }
-            Ok(_) => {
-                return Err(ClusterDdlError::backfill_message(
-                    "a table-range request answered something else".to_owned(),
-                ))
-            }
-            Err(error) => Err(error),
-        },
-    )
-}
-
 /// Go `getReorgInfo` with `SnapshotVer == 0`, after
 /// `checkIfTableReorgWorkCanSkip` / `checkIfTempIndexReorgWorkCanSkip`.
 fn init_reorg<S>(
     opener: &Arc<TikvStorage<S>>,
-    backfiller: &dyn IndexBackfiller,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     reorg: &AddIndexReorg,
 ) -> Result<ReorgResult, ClusterDdlError>
@@ -524,7 +352,6 @@ where
         .first()
         .ok_or_else(|| ClusterDdlError::backfill_message("ADD INDEX reorg names no table".to_owned()))?;
     crate::job_ctx::attach_reorg_skip_check(&reorg.query.to_utf8_lossy_go());
-    let mut initialized = None;
     // Go `getReorgInfo` / `getReorgInfoFromPartitions`: `delayForAsyncCommit`
     // before the reorganization's version, which is this transaction's
     // start timestamp. The empty table of `checkIfTableReorgWorkCanSkip` is
@@ -537,101 +364,91 @@ where
         );
     }
     crate::delay_for_async_commit();
-    let result = run_in_new_txn(opener, &NewTxnOptions::of_job(reorg), |meta, snapshot, buffer, start_ts| {
-        let handle = if reorg.merging {
-            // Go `checkIfTempIndexReorgWorkCanSkip`.
-            let empty = match tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/skipReorgWorkForTempIndex") {
-                Some(value) => value.bool(),
-                None => {
-                    let mut empty = true;
-                    for physical_id in &reorg.physical_ids {
-                        for index_id in &reorg.index_ids {
-                            let (start, end) = temp_index_range(*physical_id, *index_id);
-                            // A failed probe only means the work is not skipped.
-                            empty &= meta.scan_page(&start, &end, 1).map(|found| found.is_empty()).unwrap_or_else(|error| {
-                                tidb_ddl_logutil::ddl_logger()
-                                    .info("check if temp index is empty failed", &[zap_error(&error)]);
-                                false
-                            });
-                        }
-                    }
-                    empty
-                }
-            };
-            if empty {
-                return Ok((ReorgResult::Skipped, Vec::new()));
-            }
-            let mut end = temp_index_seek_key(first_physical, last_index);
-            end.push(255);
-            ReorgHandle {
-                element_id: first_index,
-                element_type: INDEX_ELEMENT_KEY.to_vec(),
-                start_key: temp_index_seek_key(first_physical, first_index),
-                end_key: end,
-                physical_id: first_physical,
-            }
-        } else {
-            // Go `checkIfTableReorgWorkCanSkip`, which only CREATE INDEX asks:
-            // the other reorganizations run over an empty table too.
-            let skippable = is_index_reorg(reorg);
-            let mut first_range = None;
-            let mut empty = skippable;
-            for (offset, physical_id) in reorg.physical_ids.iter().enumerate() {
-                if offset > 0 && !empty {
-                    break;
-                }
-                let range = match table_range(
-                    backfiller,
-                    reorg,
-                    *physical_id,
-                    Arc::clone(&snapshot),
-                    buffer,
-                )? {
-                    Ok(range) => range,
-                    Err(error) => {
-                        if skippable {
+    let ctx = crate::job_ctx::backfill_ctx(reorg.job_id);
+    let mut snap = reorg_snapshot(opener, reorg)?;
+    let handle = if reorg.merging {
+        // Go `checkIfTempIndexReorgWorkCanSkip`.
+        let empty = match tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/skipReorgWorkForTempIndex") {
+            Some(value) => value.bool(),
+            None => {
+                let mut empty = true;
+                for physical_id in &reorg.physical_ids {
+                    for index_id in &reorg.index_ids {
+                        let (start, end) = temp_index_range(*physical_id, *index_id);
+                        // A failed probe only means the work is not skipped.
+                        empty &= snap.scan(&start, &end, Some(1), &ctx).map(|found| found.is_empty()).unwrap_or_else(|error| {
                             tidb_ddl_logutil::ddl_logger()
-                                .warn("check if table is empty failed", &[zap_error(&error.message)]);
-                        }
-                        return Err(ClusterDdlError::IndexBackfill(error));
+                                .info("check if temp index is empty failed", &[zap_error(&error)]);
+                            false
+                        });
                     }
-                };
-                empty &= range.is_none();
-                if offset == 0 {
-                    first_range = range;
                 }
-            }
-            if empty {
-                return Ok((ReorgResult::Skipped, Vec::new()));
-            }
-            let (start_key, end_key) = first_range.unwrap_or_default();
-            ReorgHandle {
-                element_id: first_index,
-                element_type: element_type.to_vec(),
-                start_key,
-                end_key,
-                physical_id: first_physical,
+                empty
             }
         };
-        initialized = Some(handle);
-        Ok((ReorgResult::Initialized(start_ts), Vec::new()))
-    })?;
-    if let Some(handle) = initialized {
-        log_initialized_handle(reorg, &handle);
-        // Go `getReorgInfo`, before `InitDDLReorgHandle`.
-        if !reorg.merging
-            && reorg.partition_phase.is_none()
-            && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/errorUpdateReorgHandle").is_some()
-        {
-            return Err(ClusterDdlError::backfill_message("occur an error when update reorg handle".to_owned()));
+        if empty {
+            return Ok(ReorgResult::Skipped);
         }
-        let se = sess_pool
-            .open_sql_session()
-            .map_err(DdlPlanError::from_mysql_error)?;
-        crate::ddl_reorg_table::init_ddl_reorg_handle(&se, reorg.job_id, &handle)
-            .map_err(DdlPlanError::from_mysql_error)?;
+        let mut end = temp_index_seek_key(first_physical, last_index);
+        end.push(255);
+        ReorgHandle {
+            element_id: first_index,
+            element_type: INDEX_ELEMENT_KEY.to_vec(),
+            start_key: temp_index_seek_key(first_physical, first_index),
+            end_key: end,
+            physical_id: first_physical,
+        }
+    } else {
+        // Go `checkIfTableReorgWorkCanSkip`, which only CREATE INDEX asks:
+        // the other reorganizations run over an empty table too.
+        let skippable = is_index_reorg(reorg);
+        let mut first_range = None;
+        let mut empty = skippable;
+        for (offset, physical_id) in reorg.physical_ids.iter().enumerate() {
+            if offset > 0 && !empty {
+                break;
+            }
+            let range = match table_backfill::get_table_range(&*snap.table_storage()?, reorg.table.name.original(), *physical_id) {
+                Ok(range) => range,
+                Err(error) => {
+                    if skippable {
+                        tidb_ddl_logutil::ddl_logger()
+                            .warn("check if table is empty failed", &[zap_error(&error.message)]);
+                    }
+                    return Err(ClusterDdlError::IndexBackfill(error));
+                }
+            };
+            empty &= range.is_none();
+            if offset == 0 {
+                first_range = range;
+            }
+        }
+        if empty {
+            return Ok(ReorgResult::Skipped);
+        }
+        let (start_key, end_key) = first_range.unwrap_or_default();
+        ReorgHandle {
+            element_id: first_index,
+            element_type: element_type.to_vec(),
+            start_key,
+            end_key,
+            physical_id: first_physical,
+        }
+    };
+    log_initialized_handle(reorg, &handle);
+    // Go `getReorgInfo`, before `InitDDLReorgHandle`.
+    if !reorg.merging
+        && reorg.partition_phase.is_none()
+        && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/errorUpdateReorgHandle").is_some()
+    {
+        return Err(ClusterDdlError::backfill_message("occur an error when update reorg handle".to_owned()));
     }
-    Ok(result)
+    let se = sess_pool
+        .open_sql_session()
+        .map_err(DdlPlanError::from_mysql_error)?;
+    crate::ddl_reorg_table::init_ddl_reorg_handle(&se, reorg.job_id, &handle)
+        .map_err(DdlPlanError::from_mysql_error)?;
+    Ok(ReorgResult::Initialized(snap.start_ts()))
 }
 
 /// The line Go logs for a reorganization's first handle: `getReorgInfo`,
@@ -1409,9 +1226,8 @@ impl<S: StoreClient> LocalReorg<'_, S> {
         if let ([first, ..], [.., last], true) = (&self.reorg.index_ids[..], &self.reorg.index_ids[..], self.reorg.merging) {
             return Ok(Ok((temp_index_range(physical_id, *first).0, temp_index_range(physical_id, *last).1)));
         }
-        let range = run_in_new_txn(self.opener, &NewTxnOptions::of_job(self.reorg), |_, snapshot, buffer, _| {
-            Ok((table_range(self.backfiller, self.reorg, physical_id, snapshot, buffer)?, Vec::new()))
-        })?;
+        let store = reorg_snapshot(self.opener, self.reorg)?.table_storage()?;
+        let range = table_backfill::get_table_range(&*store, self.reorg.table.name.original(), physical_id);
         Ok(range.map(Option::unwrap_or_default))
     }
 
@@ -1525,23 +1341,9 @@ impl<S: StoreClient> LocalReorg<'_, S> {
         };
         let reload_config = || latest_reorg_config(self.sess_pool, self.reorg);
         let range_end_key = |start: &[u8], end: &[u8]| {
-            run_in_new_txn(self.opener, &NewTxnOptions::of_job(self.reorg), |_, snapshot, buffer, _| {
-                let answer = self.backfiller.reorg_add_index(
-                    self.reorg,
-                    AddIndexReorgWork::RangeEndKey { start, end },
-                    snapshot,
-                    buffer,
-                );
-                buffer.reset();
-                Ok((answer, Vec::new()))
-            })
-            .and_then(|answer| match answer {
-                Ok(AddIndexReorgAnswer::EndKey(key)) => Ok(key),
-                Ok(_) => Err(ClusterDdlError::backfill_message(
-                    "a range-end request answered something else".to_owned(),
-                )),
-                Err(error) => Err(ClusterDdlError::IndexBackfill(error)),
-            })
+            let mut snap = reorg_snapshot(self.opener, self.reorg)?;
+            table_backfill::get_range_end_key(&*snap.table_storage()?, start, end)
+                .map_err(|error| ClusterDdlError::IndexBackfill(table_backfill::index_backfill_error(error)))
         };
         let update_reorg_meta = |next_key: &[u8]| {
             let next = ReorgHandle {
@@ -1603,8 +1405,8 @@ fn after_update_partition_reorg_info(
 /// Go `BackfillData` for one batch of `[start, end)`, in its own
 /// transaction, after Go's `isReorgRunnable`.
 #[allow(clippy::too_many_arguments)]
-fn run_batch<S>(
-    opener: &Arc<TikvStorage<S>>,
+fn run_batch(
+    store: &dyn Storage,
     backfiller: &dyn IndexBackfiller,
     reorg: &AddIndexReorg,
     physical_id: i64,
@@ -1614,10 +1416,7 @@ fn run_batch<S>(
     merge_index: Option<i64>,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
     step_cancelled: &AtomicBool,
-) -> Result<BatchStep, ClusterDdlError>
-where
-    S: StoreClient,
-{
+) -> Result<BatchStep, ClusterDdlError> {
     // Go's merge workers run each batch in `RunInNewTxn(..., false, ...)`
     // and retry a conflict themselves (`merge_temp_index_batch`); the other
     // backfill workers' transactions are retryable.
@@ -1629,22 +1428,26 @@ where
     {
         panic!("panic test");
     }
-    let mut txn = NewTxnOptions::of_job(reorg);
-    txn.retryable = merge_index.is_none();
-    if reorg.clean_up_global_index {
-        // Go `cleanUpIndexWorker.BackfillData`: it frees space.
-        txn.level.disk_full_opt = tikv_client::proto::kvrpcpb::DiskFullOpt::AllowedOnAlmostFull;
-    }
-    // Go `updateColumnWorker.BackfillData`: TiCDC does not want a column
-    // change's rewritten rows.
-    if reorg.column.is_some() {
-        tidb_kv::set_lossy_ddl_reorg_source(&mut txn.txn_source, tidb_kv::LOSSY_DDL_COLUMN_REORG_SOURCE)
-            .expect("the column reorg source is in range");
-    }
     let opr_start_time = std::time::Instant::now();
-    let step = run_in_new_txn(opener, &txn, |_, snapshot, buffer, _| {
+    let ctx = crate::job_ctx::backfill_ctx(reorg.job_id);
+    let step = run_in_new_txn(&ctx, store, merge_index.is_none(), |txn| {
         if !reorg_runnable(step_cancelled, check_owner)? {
-            return Ok((BatchStep::Interrupted, Vec::new()));
+            return Ok(BatchStep::Interrupted);
+        }
+        update_txn_entry_size_limit_if_needed(txn);
+        // Go `cleanUpIndexWorker.BackfillData`: it frees space.
+        let disk_full_opt = match reorg.clean_up_global_index {
+            true => DiskFullOpt::AllowedOnAlmostFull,
+            false => DiskFullOpt::NotAllowedOnFull,
+        };
+        set_job_options(txn, reorg, disk_full_opt);
+        // Go `updateColumnWorker.BackfillData`: TiCDC does not want a column
+        // change's rewritten rows.
+        if reorg.column.is_some() {
+            let mut txn_source = 0;
+            tidb_kv::set_lossy_ddl_reorg_source(&mut txn_source, tidb_kv::LOSSY_DDL_COLUMN_REORG_SOURCE)
+                .expect("the column reorg source is in range");
+            txn.set_txn_source(txn_source);
         }
         let work = match merge_index {
             Some(index_id) => AddIndexReorgWork::Merge {
@@ -1668,19 +1471,8 @@ where
             None => AddIndexReorgWork::Backfill { physical_id, start, end, batch_size },
         };
         let index_backfill = matches!(work, AddIndexReorgWork::Backfill { .. });
-        let batch = match backfiller.reorg_add_index(reorg, work, snapshot, buffer) {
-            Ok(AddIndexReorgAnswer::Batch(batch)) => batch,
-            Ok(_) => {
-                return Err(ClusterDdlError::backfill_message(
-                    "a batch request answered something else".to_owned(),
-                ))
-            }
-            Err(error) => {
-                // Nothing of a failed batch is kept (Go's txn rolls back).
-                buffer.reset();
-                return Ok((BatchStep::Failed(error), Vec::new()));
-            }
-        };
+        let batch =
+            backfiller.backfill_data(reorg, work, &*txn.table_storage()?).map_err(ClusterDdlError::IndexBackfill)?;
         // Go `handleBackfillTask` (455bee4611b): an index backfill's rows are
         // the ones it scanned, so a partial index whose predicate excludes
         // rows still reports them: one record per index, except that a
@@ -1692,25 +1484,22 @@ where
         } else {
             batch.scanned / reorg.index_ids.len() as u64
         };
-        let mut mutations = Vec::with_capacity(batch.locks.len());
-        for key in &batch.locks {
-            mutations.push(
-                BufferMutation::lock_only(key.clone())
-                    .map_err(|error| ClusterDdlError::backfill(&error))?,
-            );
+        for key in batch.locks {
+            txn.stage(BufferMutation::lock_only(key).map_err(|error| ClusterDdlError::backfill(&error))?)?;
         }
-        Ok((
-            BatchStep::Advanced {
-                next_key: batch.next_key,
-                done: batch.done,
-                scanned: batch.scanned,
-                added: batch.added,
-                row_count,
-                batch_warnings: batch.warnings,
-            },
-            mutations,
-        ))
+        Ok(BatchStep::Advanced {
+            next_key: batch.next_key,
+            done: batch.done,
+            scanned: batch.scanned,
+            added: batch.added,
+            row_count,
+            batch_warnings: batch.warnings,
+        })
     });
+    let step = match step {
+        Err(ClusterDdlError::IndexBackfill(error)) => Ok(BatchStep::Failed(error)),
+        step => step,
+    };
     // Go's workers' `BackfillData`, after the batch's transaction.
     let log_slow = |slow_msg| tidb_ddl_build::backfilling::log_slow_operations(opr_start_time.elapsed(), slow_msg, 3000);
     if merge_index.is_none() {
@@ -1740,9 +1529,9 @@ where
 /// retries it with the batch halved after `kv.BackOff`. The halved size
 /// lasts for this batch only (Go restores `batchCnt` on return).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn merge_temp_index_batch<S>(
+pub(super) fn merge_temp_index_batch(
     slow_msg: &str,
-    opener: &Arc<TikvStorage<S>>,
+    store: &dyn Storage,
     backfiller: &dyn IndexBackfiller,
     reorg: &AddIndexReorg,
     physical_id: i64,
@@ -1753,17 +1542,14 @@ pub(super) fn merge_temp_index_batch<S>(
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
     step_cancelled: &AtomicBool,
     conflict_counter: &prometheus::Counter,
-) -> Result<BatchStep, ClusterDdlError>
-where
-    S: StoreClient,
-{
+) -> Result<BatchStep, ClusterDdlError> {
     let opr_start_time = std::time::Instant::now();
     let mut batch_cnt = batch_size;
     let mut attempts: u32 = 0;
     loop {
         attempts += 1;
         let step = run_batch(
-            opener,
+            store,
             backfiller,
             reorg,
             physical_id,
@@ -1776,6 +1562,7 @@ where
         );
         let detail = match step {
             Err(ClusterDdlError::ConcurrentSchemaChange { error, .. }) => error.message,
+            Ok(BatchStep::Failed(error)) if tidb_kv::is_txn_retryable_error(Some(&error)) => error.message,
             Ok(step) => {
                 // Go `AddIndexMergeDataInTxn` /
                 // `mergeTempIndexExecutorHandleOneRange`, after the batch.
@@ -1841,13 +1628,13 @@ mod tests {
         let (_pd, opener) = crate::embedded_store::in_process_write_stack().unwrap();
         let opener = Arc::new(opener);
         let run = |retryable: bool, fail: &dyn Fn(u32) -> Result<(), ClusterDdlError>| {
-            let options = NewTxnOptions { retryable, ..NewTxnOptions::new(crate::job_ctx::internal_ddl_source()) };
+            let ctx = crate::job_ctx::internal_ddl_ctx();
             let mut attempts = 0;
-            let answer = run_in_new_txn(&opener, &options, |_, _, buffer, _| {
+            let answer = run_in_new_txn(&ctx, &opener, retryable, |txn| {
                 attempts += 1;
                 fail(attempts)?;
-                buffer.set(tidb_kv::Key::from_bytes(b"t_reorg".to_vec()), b"v".to_vec()).unwrap();
-                Ok((attempts, Vec::new()))
+                txn.set(b"t_reorg".to_vec(), b"v".to_vec()).unwrap();
+                Ok(attempts)
             });
             (answer.map_err(|error| error.to_string()), attempts)
         };

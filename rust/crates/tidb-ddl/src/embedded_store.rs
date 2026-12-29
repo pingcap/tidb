@@ -173,8 +173,6 @@ pub fn embedded_tikv_store_for_keyspace(
 #[cfg(test)]
 mod keyspace_tests {
     use super::*;
-    use tidb_structure::transaction::RawTransaction as _;
-    use tidb_kv::{NewTxnStorage as _, NewTxnTransaction as _};
 
     /// Go `zzprobe/o15_named_split.TestSplitRegionsInKeyspace`: split and
     /// duplicate/empty retries preserve logical transaction scan keys.
@@ -184,10 +182,9 @@ mod keyspace_tests {
             let stack=in_process_stack_from_image_for_keyspace(&ClusterSecurity::plaintext(),None,Some(tikv_client::proto::keyspacepb::KeyspaceMeta {
                 name:name.into(), keyspace:Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(42)), ..Default::default()
             })).unwrap();
-            let mut storage=tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(&stack.opener,IN_PROCESS_TIMEOUT);
-            let mut txn=storage.begin().unwrap();
+            let mut txn=tidb_kv::kv_storage::Storage::begin(&stack.opener).unwrap();
             for key in [b"a",b"m",b"z"] {txn.set(key.to_vec(),key.to_vec()).unwrap();}
-            txn.commit().unwrap();
+            txn.commit(&tidb_gocontext::Context::background()).unwrap();
             for keys in [vec![b"m".to_vec(),b"z".to_vec()],vec![b"m".to_vec(),b"m".to_vec()],Vec::new()] {
                 let (_,result)=stack.tikv_store.block_on(stack.tikv_store.store().split_regions(keys,false,None));
                 result.unwrap();

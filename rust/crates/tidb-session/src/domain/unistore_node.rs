@@ -544,7 +544,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             bootstrap_splits
         }
         Some(image) => {
-            crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener, IN_PROCESS_TIMEOUT)
+            crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener)
                 .map_err(|error| engine(MysqlError::unknown(error)))?;
             image.splits.clone()
         }
@@ -628,16 +628,16 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     })
 }
 
-/// [`tidb_store_driver_txn::meta_txn`] against real (embedded) storage: Go's
-/// `kv.Transaction` memory-buffer contract, `meta.NewMutator(txn)`, and
-/// `kv.RunInNewTxn`'s retry on a write conflict.
+/// Go `kv.Transaction` over real (embedded) storage: its reads see its own
+/// writes, `meta.NewMutator(txn)`, and `kv.RunInNewTxn`'s retry on a write
+/// conflict.
 #[cfg(test)]
-mod meta_txn_tests {
+mod kv_transaction_tests {
     use super::*;
-    use tidb_store_driver_txn::meta_txn::MetaTxnStorage;
-    use tidb_meta::transaction::Mutator;
-    use tidb_structure::transaction::RawTransaction;
-    use tidb_kv::{run_in_new_txn, NewTxnStorage, NewTxnTransaction, RunInNewTxnContext};
+    use tidb_gocontext::Context;
+    use tidb_kv::kv_storage::Storage;
+    use tidb_kv::run_in_new_txn;
+    use tidb_meta::transaction::{KvTransaction, Mutator};
 
     /// The embedded stack: the PD oracle and the opener over the store.
     struct Stack {
@@ -650,95 +650,96 @@ mod meta_txn_tests {
         Stack { _pd: pd, opener }
     }
 
-    /// A write is visible to the same transaction before commit, absent from
-    /// every other transaction until then, and durable after it -- Go's memory
-    /// buffer in front of the snapshot.
     /// Go `kv.RunInNewTxn` retries a meta commit that lost a write conflict:
     /// its error is `ErrWriteConflict`, which `kv.IsTxnRetryableError`
     /// accepts.
     #[test]
     fn a_meta_commit_that_loses_a_write_conflict_is_retryable() {
-        let stack = stack();
-        let mut storage = MetaTxnStorage::new(&stack.opener, IN_PROCESS_TIMEOUT);
-        let mut loser = storage.begin().unwrap();
-        assert_eq!(loser.get(b"mt/conflict").unwrap(), None);
-        let mut winner = storage.begin().unwrap();
-        winner.set(b"mt/conflict".to_vec(), b"winner".to_vec()).unwrap();
-        NewTxnTransaction::commit(&mut winner).unwrap();
-        loser.set(b"mt/conflict".to_vec(), b"loser".to_vec()).unwrap();
-        let error = NewTxnTransaction::commit(&mut loser).unwrap_err();
-        assert!(tidb_kv::new_txn::NewTxnError::is_retryable(&error), "{error}");
-    }
-
-    #[test]
-    fn writes_read_back_before_commit_and_persist_after_it() {
+        let ctx = Context::background();
         let stack = stack();
         let opener = &stack.opener;
-        let mut storage = MetaTxnStorage::new(opener, IN_PROCESS_TIMEOUT);
+        let mut loser = Storage::begin(opener).unwrap();
+        assert_eq!(loser.get(b"mt/conflict", &ctx).unwrap(), None);
+        let mut winner = Storage::begin(opener).unwrap();
+        winner.set(b"mt/conflict".to_vec(), b"winner".to_vec()).unwrap();
+        winner.commit(&ctx).unwrap();
+        loser.set(b"mt/conflict".to_vec(), b"loser".to_vec()).unwrap();
+        let error = loser.commit(&ctx).unwrap_err();
+        assert!(tidb_kv::is_txn_retryable_error(Some(&*error)), "{error}");
+    }
 
-        let mut writer = storage.begin().unwrap();
+    /// A write is visible to the same transaction before commit, absent from
+    /// every other transaction until then, and durable after it -- Go's memory
+    /// buffer in front of the snapshot.
+    #[test]
+    fn writes_read_back_before_commit_and_persist_after_it() {
+        let ctx = Context::background();
+        let stack = stack();
+        let opener = &stack.opener;
+
+        let mut writer = Storage::begin(opener).unwrap();
         writer.set(b"mt/a".to_vec(), b"1".to_vec()).unwrap();
-        assert_eq!(writer.get(b"mt/a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(writer.get(b"mt/a", &ctx).unwrap(), Some(b"1".to_vec()));
 
-        let mut peer = storage.begin().unwrap();
+        let mut peer = Storage::begin(opener).unwrap();
         assert_eq!(
-            peer.get(b"mt/a").unwrap(),
+            peer.get(b"mt/a", &ctx).unwrap(),
             None,
             "uncommitted writes stay private"
         );
-        NewTxnTransaction::rollback(&mut peer).unwrap();
+        peer.rollback().unwrap();
 
-        NewTxnTransaction::commit(&mut writer).unwrap();
-        let mut reader = storage.begin().unwrap();
-        assert_eq!(reader.get(b"mt/a").unwrap(), Some(b"1".to_vec()));
-        NewTxnTransaction::rollback(&mut reader).unwrap();
+        writer.commit(&ctx).unwrap();
+        let mut reader = Storage::begin(opener).unwrap();
+        assert_eq!(reader.get(b"mt/a", &ctx).unwrap(), Some(b"1".to_vec()));
+        reader.rollback().unwrap();
     }
 
     /// A scan merges the buffer over the snapshot: a buffered set appears, a
     /// buffered delete hides a committed key, and the order is byte order.
     #[test]
     fn scans_merge_the_buffer_over_the_snapshot() {
+        let ctx = Context::background();
         let stack = stack();
         let opener = &stack.opener;
-        let mut storage = MetaTxnStorage::new(opener, IN_PROCESS_TIMEOUT);
-        let mut seed = storage.begin().unwrap();
+        let mut seed = Storage::begin(opener).unwrap();
         seed.set(b"ms/1".to_vec(), b"one".to_vec()).unwrap();
         seed.set(b"ms/3".to_vec(), b"three".to_vec()).unwrap();
-        NewTxnTransaction::commit(&mut seed).unwrap();
+        seed.commit(&ctx).unwrap();
 
-        let mut txn = storage.begin().unwrap();
+        let mut txn = Storage::begin(opener).unwrap();
         txn.set(b"ms/2".to_vec(), b"two".to_vec()).unwrap();
-        txn.delete(b"ms/3").unwrap();
+        txn.delete(b"ms/3".to_vec()).unwrap();
         assert_eq!(
-            txn.scan_prefix(b"ms/").unwrap(),
+            txn.scan(b"ms/", b"ms0", None, &ctx).unwrap(),
             vec![
                 (b"ms/1".to_vec(), b"one".to_vec()),
                 (b"ms/2".to_vec(), b"two".to_vec()),
             ]
         );
-        NewTxnTransaction::rollback(&mut txn).unwrap();
+        txn.rollback().unwrap();
 
         // The rollback discarded both buffered changes.
-        let mut after = storage.begin().unwrap();
+        let mut after = Storage::begin(opener).unwrap();
         assert_eq!(
-            after.scan_prefix(b"ms/").unwrap(),
+            after.scan(b"ms/", b"ms0", None, &ctx).unwrap(),
             vec![
                 (b"ms/1".to_vec(), b"one".to_vec()),
                 (b"ms/3".to_vec(), b"three".to_vec()),
             ]
         );
-        NewTxnTransaction::rollback(&mut after).unwrap();
+        after.rollback().unwrap();
     }
 
-    /// The point of the adapter: Go's ported `meta.Mutator` round-trips a meta
+    /// `meta.Mutator` round-trips a meta
     /// structure through real storage. `SetRUStats` then `GetRUStats` is the
     /// pair the RU statistics writer depends on.
     #[test]
     fn the_meta_mutator_round_trips_ru_stats_through_real_storage() {
         use tidb_meta::transaction::{DailyRuStats, GroupRuStats, Consumption, RuStats};
+        let ctx = Context::background();
         let stack = stack();
         let opener = &stack.opener;
-        let mut storage = MetaTxnStorage::new(opener, IN_PROCESS_TIMEOUT);
         let stats = RuStats {
             latest: Some(DailyRuStats {
                 end_time: chrono::DateTime::parse_from_rfc3339("2026-10-08T00:00:00+08:00").unwrap(),
@@ -750,16 +751,16 @@ mod meta_txn_tests {
             }),
             previous: None,
         };
-        run_in_new_txn(&RunInNewTxnContext::default(), &mut storage, true, |txn| {
-            Mutator::new(&mut *txn).set_ru_stats(Some(&stats))?;
+        run_in_new_txn(&ctx, opener, true, |_, txn| {
+            Mutator::new(KvTransaction::new(txn)).set_ru_stats(Some(&stats))?;
             Ok(())
         })
         .unwrap();
 
-        let mut read = storage.begin().unwrap();
-        let loaded = Mutator::new(&mut read).ru_stats().unwrap();
+        let mut read = Storage::begin(opener).unwrap();
+        let loaded = Mutator::new(KvTransaction::new(&mut *read)).ru_stats().unwrap();
         assert_eq!(loaded, Some(stats));
-        NewTxnTransaction::rollback(&mut read).unwrap();
+        read.rollback().unwrap();
     }
 
     /// Go `kv.RunInNewTxn` retries a write conflict and only that: a peer that
@@ -767,24 +768,22 @@ mod meta_txn_tests {
     /// the first attempt lose, and the retry re-reads and wins.
     #[test]
     fn run_in_new_txn_retries_a_write_conflict() {
+        let ctx = Context::background();
         let stack = stack();
         let opener = &stack.opener;
-        let mut storage = MetaTxnStorage::new(opener, IN_PROCESS_TIMEOUT);
-        let mut seed = storage.begin().unwrap();
+        let mut seed = Storage::begin(opener).unwrap();
         seed.set(b"mc/k".to_vec(), b"0".to_vec()).unwrap();
-        NewTxnTransaction::commit(&mut seed).unwrap();
+        seed.commit(&ctx).unwrap();
 
         let mut attempts = 0;
-        let peer_opener = opener;
-        run_in_new_txn(&RunInNewTxnContext::default(), &mut storage, true, |txn| {
+        run_in_new_txn(&ctx, opener, true, |_, txn| {
             attempts += 1;
-            let current = txn.get(b"mc/k")?.unwrap_or_default();
+            let current = txn.get(b"mc/k", &ctx)?.unwrap_or_default();
             if attempts == 1 {
                 // A peer commits the same key after this attempt read it.
-                let mut peer_storage = MetaTxnStorage::new(peer_opener, IN_PROCESS_TIMEOUT);
-                let mut peer = peer_storage.begin().unwrap();
+                let mut peer = Storage::begin(opener).unwrap();
                 peer.set(b"mc/k".to_vec(), b"peer".to_vec()).unwrap();
-                NewTxnTransaction::commit(&mut peer).unwrap();
+                peer.commit(&ctx).unwrap();
             }
             let mut next = current.clone();
             next.extend_from_slice(b"+");
@@ -794,13 +793,13 @@ mod meta_txn_tests {
         .unwrap();
         assert_eq!(attempts, 2, "the conflicted attempt retried once");
 
-        let mut read = storage.begin().unwrap();
+        let mut read = Storage::begin(opener).unwrap();
         assert_eq!(
-            read.get(b"mc/k").unwrap(),
+            read.get(b"mc/k", &ctx).unwrap(),
             Some(b"peer+".to_vec()),
             "the retry re-read the peer's value before writing"
         );
-        NewTxnTransaction::rollback(&mut read).unwrap();
+        read.rollback().unwrap();
     }
 }
 

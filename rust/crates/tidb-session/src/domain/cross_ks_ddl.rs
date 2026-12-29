@@ -12,7 +12,7 @@ use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 /// Go `ddlClient` and its `jobsubmit.SubmitOptions` dependencies.
 pub struct DdlClient<S: StoreClient> {
     pub(crate) opener: TikvStorage<S>,
-    pub(crate) meta_store: Arc<dyn tidb_meta::MetaStore>,
+    pub(crate) store: Arc<dyn tidb_kv::kv_storage::Storage>,
     pub(crate) pool: Arc<DxfSessionPool>,
     pub(crate) server_state: Arc<dyn tidb_ddl_serverstate::Syncer>,
     pub(crate) min_job_id: Arc<tidb_ddl_systable::MinJobIdRefresher>,
@@ -30,15 +30,15 @@ impl<S: StoreClient> DdlClient<S> {
     ) -> Result<AlterTableModeTarget, String> {
         let mut database = None;
         let mut table = None;
-        self.meta_store
-            .run_in_new_txn(ctx, tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
-                let reader = tidb_meta::transaction::Mutator::new(txn);
+        tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_DDL), &*self.store, false, |_, txn| {
+                let reader = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
                 database = reader.database(req.schema_id)?;
                 if database.is_some() {
                     table = reader.table(req.schema_id, req.table_id)?;
                 }
                 Ok(())
-            })?;
+            })
+            .map_err(|error| error.to_string())?;
         let database = database.ok_or_else(|| {
             tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                 .gen_with_stack_by_args(&[format!("(Schema ID {})", req.schema_id).into()])
@@ -176,11 +176,11 @@ impl<S: StoreClient> DdlClient<S> {
     /// Go `ddlClient.getHistoryJob`.
     fn get_history_job(&self, ctx: &Context, id: i64) -> Result<Option<Job>, String> {
         let mut job = None;
-        self.meta_store
-            .run_in_new_txn(ctx, tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
-                job = tidb_meta::transaction::Mutator::new(txn).get_history_ddl_job::<Job>(id)?;
+        tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_DDL), &*self.store, false, |_, txn| {
+                job = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn)).get_history_ddl_job::<Job>(id)?;
                 Ok(())
-            })?;
+            })
+            .map_err(|error| error.to_string())?;
         Ok(job)
     }
 

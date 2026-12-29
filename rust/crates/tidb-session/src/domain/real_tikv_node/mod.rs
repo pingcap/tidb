@@ -429,14 +429,10 @@ mod tests {
         let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
         let timeout = Duration::from_secs(5);
         let set = |value: Option<bool>| {
-            let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(&opener, timeout);
-            let context = tidb_kv::RunInNewTxnContext { request_source: None };
-            tidb_kv::run_in_new_txn(&context, &mut storage, true, |transaction| {
-                let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
+            tidb_kv::run_in_new_txn(&tidb_gocontext::Context::background(), &opener, true, |_, txn| {
                 if let Some(value) = value {
-                    mutator
-                        .set_metadata_lock(value)
-                        .map_err(tidb_store_driver_txn::meta_txn::MetaTxnError::from)?;
+                    tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn))
+                        .set_metadata_lock(value)?;
                 }
                 Ok(())
             })
