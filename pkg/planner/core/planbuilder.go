@@ -4226,21 +4226,8 @@ func (b *PlanBuilder) buildSimple(ctx context.Context, node ast.StmtNode) (base.
 			err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or RESOURCE_GROUP_ADMIN or RESOURCE_GROUP_USER")
 			b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"RESOURCE_GROUP_ADMIN", "RESOURCE_GROUP_USER"}, false, err)
 		}
-<<<<<<< HEAD
-=======
-	case *ast.DropProcedureStmt:
-		procName := fmt.Sprintf("%s.%s", ast.NewCIStr(b.ctx.GetSessionVars().CurrentDB).O, raw.ProcedureName.Name.O)
-		err := plannererrors.ErrSpDoesNotExist.GenWithStackByArgs("PROCEDURE", procName)
-		if !raw.IfExists {
-			return nil, err
-		}
-		b.ctx.GetSessionVars().StmtCtx.AppendNote(err)
-	// TODO: replace this case when ADMIN REPAIR AFFINITY TABLE GROUP is implemented as a synchronous admin command.
-	case *ast.RepairAffinityTableGroupStmt:
-		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("ADMIN REPAIR AFFINITY TABLE GROUP")
 	case *ast.DropStatsStmt:
 		b.requireInsertAndSelectPriv(raw.Tables)
->>>>>>> accfa46567a (planner: check privileges for DROP STATS (#75390))
 	}
 	return p, nil
 }
