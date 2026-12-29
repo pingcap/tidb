@@ -785,9 +785,9 @@ func FetchDuplicatedHandle(ctx context.Context, key kv.Key,
 	return tablecodec.DecodeHandleInIndexValue(val)
 }
 
-// FetchDuplicatedHandleForTempIndexKey is used to find the duplicated row's handle for a given unique index key.
-// It is used when the index key is from temp index.
-// The function will check the temp index key first, if not found, it will check the origin index key.
+// FetchDuplicatedHandleForTempIndexKey resolves the owner of a unique key
+// from the temporary history and the normal index. It returns the original
+// temporary value so callers can append new operations.
 // readerTempKeyVer is derived from the caller's index state by GenTempIdxKeyByState.
 func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 	txn kv.Transaction, readerTempKeyVer byte) (dupHandle kv.Handle, oldVal []byte, err error) {
@@ -805,7 +805,7 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 	}
 	curElem := tempVal.Current()
 	if !curElem.Delete {
-		if normalIndexCovers(curElem, readerTempKeyVer) {
+		if canIgnoreTempIndexOp(curElem, readerTempKeyVer) {
 			// Temporary INSERTs can survive merge, while Inapplicable writers change only the normal key.
 			dupHandle, err = fetchOriginDuplicatedHandle(ctx, tempKey, txn)
 		} else {
@@ -828,7 +828,7 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 		tempVal = tempVal.FilterOverwritten()
 		for i := len(tempVal) - 2; i >= 0; i-- {
 			elem := tempVal[i]
-			if !elem.Delete && !normalIndexCovers(elem, readerTempKeyVer) {
+			if !elem.Delete && !canIgnoreTempIndexOp(elem, readerTempKeyVer) {
 				return elem.Handle, tempRawVal, nil
 			}
 		}
@@ -839,7 +839,7 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 		return nil, tempRawVal, err
 	}
 	for _, elem := range tempVal {
-		if elem.Delete && originHandle.Equal(elem.Handle) && !normalIndexCovers(elem, readerTempKeyVer) {
+		if elem.Delete && originHandle.Equal(elem.Handle) && !canIgnoreTempIndexOp(elem, readerTempKeyVer) {
 			// The row may still exist after moving to a different indexed value.
 			return nil, tempRawVal, nil
 		}
@@ -857,10 +857,13 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 	return originHandle, tempRawVal, nil
 }
 
-// Double writes update the normal key directly. Only merge readers can
-// rely on the normal key for pre-reorg operations, since a rollback from
-// Running can also leave a 'd' delete without updating the normal key.
-func normalIndexCovers(elem *tablecodec.TempIndexValueElem, readerTempKeyVer byte) bool {
+// canIgnoreTempIndexOp reports whether the reader can ignore this handle's
+// latest temporary operation when checking for duplicates.
+// 'm' writes also update the normal index. 'b' writes may still be pending.
+// A Running reader can see a rollback 'd' delete that leaves the normal key
+// stale. Only merge readers can ignore 'd' operations because backfill has
+// finished and a rollback from Running never reaches merge.
+func canIgnoreTempIndexOp(elem *tablecodec.TempIndexValueElem, readerTempKeyVer byte) bool {
 	return elem.KeyVer == tablecodec.TempIndexKeyTypeMerge ||
 		(elem.KeyVer == tablecodec.TempIndexKeyTypeDelete && readerTempKeyVer == tablecodec.TempIndexKeyTypeMerge)
 }
