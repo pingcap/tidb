@@ -1988,7 +1988,7 @@ fn check_column_attributes(name: &str, field_type: &FieldType) -> Refusal<()> {
 /// Go `buildColumnAndConstraint`: the column, and the constraints its options
 /// stand for.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_column_and_constraint<'a>(
+pub fn build_column_and_constraint<'a>(
     context: &tidb_metabuild::Context,
     offset: usize,
     column: &'a ColumnDef,

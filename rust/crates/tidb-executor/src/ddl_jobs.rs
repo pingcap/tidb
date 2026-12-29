@@ -77,7 +77,11 @@ pub fn ddl_job_rows(
             .iter_deref()
             .map(|info| info.read().name.lowercase().to_owned())
             .collect::<Vec<_>>();
-        if !multiple.is_empty() {
+        // ALTER targets the base table. Dependent materialized views and logs
+        // in the job history must not change its displayed name or the table
+        // used for privilege checks.
+        let alters_base = matches!(job.type_, ActionType::ACTION_MODIFY_COLUMN | ActionType::ACTION_MULTI_SCHEMA_CHANGE);
+        if !multiple.is_empty() && !alters_base {
             table_name = multiple.join(",");
         }
         if schema_name.is_empty() {

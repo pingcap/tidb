@@ -189,11 +189,8 @@ impl From<EvalError> for SimpleExprError {
 /// The `model.ColumnInfo` fields `ColumnInfos2ColumnsAndNamesWithCollate`
 /// reads, as a view.
 ///
-/// boundary: `tidb-expr` may not depend on `tidb-model` (the model crate is
-/// the higher layer). Rather than copy a `ColumnInfo` struct into this crate
-/// -- a duplicate that would silently drift -- the conversion is generic over
-/// this trait, and the one caller that owns real column metadata implements
-/// it once.
+/// The catalog's [`tidb_model::ColumnInfo`] is one; a table without catalog
+/// metadata describes its columns itself.
 pub trait ColumnInfoSource {
     /// Go `ColumnInfo.Name`.
     fn column_name(&self) -> &CiString;
@@ -214,6 +211,27 @@ pub trait ColumnInfoSource {
     /// `None`: its value is read from the row, never recomputed.
     fn virtual_generated_expr(&self) -> Option<&str> {
         None
+    }
+}
+
+impl ColumnInfoSource for tidb_model::ColumnInfo {
+    fn column_name(&self) -> &CiString {
+        &self.name
+    }
+    fn column_id(&self) -> i64 {
+        self.id
+    }
+    fn column_offset(&self) -> i64 {
+        self.offset
+    }
+    fn column_field_type(&self) -> &FieldType {
+        &self.field_type
+    }
+    fn column_hidden(&self) -> bool {
+        self.hidden
+    }
+    fn virtual_generated_expr(&self) -> Option<&str> {
+        self.is_virtual_generated().then_some(self.generated_expr_string.as_str())
     }
 }
 

@@ -1175,6 +1175,9 @@ impl Session {
     ) -> Self {
         // Go's package `init`s have run before any session exists.
         tidb_planner::init();
+        tidb_ddl::cluster_ddl::materialized_view::set_infer_materialized_view_schema(
+            tidb_executor::driver::infer_materialized_view_schema,
+        );
         let plan_cache_invalidation = catalog.plan_cache_invalidation();
         let stats_handle = catalog.stats_handle();
         let mut vars = SessionVars::new();

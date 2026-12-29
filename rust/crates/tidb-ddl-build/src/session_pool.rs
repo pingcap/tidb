@@ -26,27 +26,31 @@ pub struct ReorgSessionVars {
     pub time_zone: tidb_datatype::SessionTimeZone,
 }
 
+/// Go `TimeZoneLocation.GetLocation` as a session's time zone; `None` when
+/// the zone is unknown.
+#[must_use]
+pub fn session_time_zone(location: &tidb_model::TimeZoneLocation) -> Option<tidb_datatype::SessionTimeZone> {
+    let name = location.name.to_string();
+    if location.offset == 0 {
+        tidb_timeutil::load_location(&name).ok().map(Into::into)
+    } else {
+        Some(tidb_datatype::SessionTimeZone::Fixed {
+            name: name.into(),
+            offset_secs: location.offset as i32,
+        })
+    }
+}
+
 impl ReorgSessionVars {
     /// The job's reorganization variables.
     #[must_use]
     pub fn of_job(job: &tidb_model::Job) -> Self {
-        let utc = tidb_datatype::SessionTimeZone::utc();
         let zone = job
             .reorg_meta
             .as_ref()
             .and_then(|meta| meta.read().location.clone())
-            .map_or(utc.clone(), |location| {
-                let location = location.read();
-                let name = location.name.to_string();
-                if location.offset == 0 {
-                    tidb_timeutil::load_location(&name).map_or(utc, Into::into)
-                } else {
-                    tidb_datatype::SessionTimeZone::Fixed {
-                        name: name.into(),
-                        offset_secs: location.offset as i32,
-                    }
-                }
-            });
+            .and_then(|location| session_time_zone(&location.read()))
+            .unwrap_or_else(tidb_datatype::SessionTimeZone::utc);
         let sql_mode = job
             .reorg_meta
             .as_ref()

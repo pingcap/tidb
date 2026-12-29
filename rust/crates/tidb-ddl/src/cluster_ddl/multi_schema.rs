@@ -1170,11 +1170,12 @@ fn finish_multi_schema_job(
         .max()
         .unwrap_or(0);
     let info = check_table_exist_and_cancel_non_exist_job(txn, active.job.schema_id, active)?;
-    active.job.finish_table_job(
-        JobState::DONE,
+    super::modify_column::finish_table_job_with_mview_changes(
+        &mut active.job,
         SchemaState::NONE,
         version,
-        Some(GoShared::new(info)),
+        info,
+        Vec::new(),
     );
     Ok(action_step(job_only_write(active.job.id, Vec::new())))
 }

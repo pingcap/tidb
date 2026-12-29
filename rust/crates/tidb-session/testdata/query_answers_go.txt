@@ -3289,9 +3289,9 @@ show create materialized view v20
 => RS v20|CREATE MATERIALIZED VIEW `v20` (`x`, `y`) REFRESH FAST AS SELECT /*+ USE_INDEX(`test`.`t` ) HASH_AGG()*/ `a`,COUNT(1) FROM `test`.`t` GROUP BY `a`|utf8mb4|utf8mb4_bin
 create materialized view v21(x,y,z) as select a,sum(c),count(1) from t group by a
 alter table t modify column c int not null first
-=> ERR 8200 Unsupported MODIFY COLUMN on base table with materialized view dependencies does not support modifying columns used in non-direct SELECT expressions
+=> ERR 8200 MODIFY COLUMN on base table with materialized view dependencies only supports no-reorg compatible type changes for materialized view result columns
 alter table t modify column c bigint not null
-=> ERR 8200 Unsupported MODIFY COLUMN on base table with materialized view dependencies does not support modifying columns used in non-direct SELECT expressions
+=> ERR 8200 MODIFY COLUMN on base table with materialized view dependencies only supports no-reorg compatible type changes for materialized view result columns
 ## materialized_view_build_errors
 set tidb_mview_enable=ON
 create table j(a int,b varchar(20))

@@ -165,6 +165,29 @@ pub(crate) fn build_create_view(
         .map_err(planner_error_to_driver)
 }
 
+/// Go `plannercore.InferMaterializedViewSchema`, which the session layer sets
+/// as `ddl.InferMaterializedViewSchema`: the output types of the logical plan
+/// of a stored definition, which its CREATE preprocessed.
+///
+/// # Errors
+///
+/// The preprocessor's or the planner's.
+pub fn infer_materialized_view_schema(
+    ctx: &crate::StmtContext,
+    catalog: &SessionExtendedInfoSchema,
+    select: &tidb_ast::SelectStmt,
+    base: &tidb_model::TableInfo,
+) -> Result<Vec<FieldType>, tidb_terror::MysqlError> {
+    tidb_planner::statement_plan::infer_materialized_view_schema(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        ctx,
+        catalog,
+        select,
+        base,
+    )
+    .map_err(|error| planner_error_to_driver(error).to_mysql_error())
+}
+
 /// Go's expression builder resolves the name argument of every sequence
 /// builtin before it constructs a physical executor. Keep that ordering for
 /// Rust's row/chunk evaluators: a later invalid projection item must not allow

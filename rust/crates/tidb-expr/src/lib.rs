@@ -104,6 +104,7 @@ mod like;
 mod math_fn;
 pub mod memory_usage;
 pub mod new_function;
+pub mod predicate_compatibility;
 pub use new_function::{
     new_function, new_function_base, new_function_impl, new_function_internal,
     new_function_try_fold, new_function_with_init, scalar_funcs_2_exprs, type_infer_for_null,

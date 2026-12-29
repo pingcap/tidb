@@ -130,6 +130,26 @@ pub(super) fn locate_offset_to_move(
     }
 }
 
+/// Go `validatePosition`: a column moved after itself, or after one that does
+/// not exist, is refused.
+pub(super) fn validate_position(
+    info: &TableInfo,
+    old: &tidb_model::ColumnInfo,
+    position: &tidb_ast::ColumnPosition,
+) -> Result<(), DdlPlanError> {
+    if let tidb_ast::ColumnPosition::After(name) = position {
+        if name.last().is_some_and(|name| name.go_to_lower() == old.name.lowercase()) {
+            return Err(tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
+                .gen_with_stack_by_args(&[
+                    old.name.original().to_owned().into(),
+                    info.name.original().to_owned().into(),
+                ])
+                .into());
+        }
+    }
+    locate_offset_to_move(usize::try_from(old.offset).unwrap_or_default(), position, info).map(|_| ())
+}
+
 /// Go `isDroppableColumn` (`pkg/ddl/column.go`).
 ///
 /// `column_count` is Go's `len(tblInfo.Columns)` at the check, which inside a
@@ -140,26 +160,8 @@ pub(super) fn is_droppable_column(
     column_count: usize,
 ) -> Result<(), DdlPlanError> {
     let col_name = column.go_to_lower();
-    // Go `hasDependentByGeneratedColumn`, whose `dep` is `colName.L`.
-    if let Some(dependent) = info
-        .columns
-        .iter_deref()
-        .find(|candidate| candidate.read().dependences.contains(&col_name))
-    {
-        return Err(if dependent.read().hidden {
-            coded_refusal(
-                &tidb_dbterror::ERR_DEPENDENT_BY_FUNCTIONAL_INDEX,
-                format!(
-                    "Column '{col_name}' has an expression index dependency and cannot be \
-                     dropped or renamed"
-                ),
-            )
-        } else {
-            coded_refusal(
-                &tidb_dbterror::ERR_DEPENDENT_BY_GENERATED_COLUMN,
-                format!("Column '{col_name}' has a generated column dependency."),
-            )
-        });
+    if let Some(hidden) = super::generated_column::has_dependent_by_generated_column(info, &col_name) {
+        return Err(super::generated_column::generated_column_dependency_error(&col_name, hidden).into());
     }
     if column_count == 1 {
         return Err(coded_refusal(

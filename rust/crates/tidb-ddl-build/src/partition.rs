@@ -779,7 +779,7 @@ pub fn check_partition_func_type(
 }
 
 /// Go `unwrapParentheses`.
-pub(crate) fn unwrap_parentheses(mut expr: &Expr) -> &Expr {
+pub fn unwrap_parentheses(mut expr: &Expr) -> &Expr {
     while let Expr::Paren(inner) = expr {
         expr = inner;
     }

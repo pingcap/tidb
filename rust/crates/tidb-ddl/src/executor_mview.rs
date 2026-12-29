@@ -649,7 +649,7 @@ impl tidb_ast::Visitor for MviewCurrentTimeChecker {
 
 /// Go `dbterror.ErrGeneralUnsupportedDDL.GenWithStack(message)`: `message`
 /// in place of the template.
-fn general_unsupported(message: impl Into<String>) -> MysqlError {
+pub(crate) fn general_unsupported(message: impl Into<String>) -> MysqlError {
     MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(message.into()))
 }
 
@@ -679,7 +679,7 @@ fn check_mview_avg_column(field_type: &tidb_datatype::FieldType) -> Result<(), M
 
 /// Go master `extractSingleTableNameAndAliasFromSelect`: the table path and
 /// its alias.
-fn extract_single_table_name_and_alias_from_select(
+pub(crate) fn extract_single_table_name_and_alias_from_select(
     select: &tidb_ast::SelectStmt,
 ) -> Result<(Vec<String>, Option<String>), MysqlError> {
     let single = || general_unsupported("CREATE MATERIALIZED VIEW only supports a single base table");
@@ -744,7 +744,7 @@ fn resolve_mview_column_name(
 
 /// Go master `collectColumnNamesInExpr`: the column references in `expr`
 /// (not under a subquery).
-fn collect_column_names_in_expr(expr: &tidb_ast::Expr) -> Vec<tidb_ast::NamePath> {
+pub(crate) fn collect_column_names_in_expr(expr: &tidb_ast::Expr) -> Vec<tidb_ast::NamePath> {
     struct ColumnNameCollector(Vec<tidb_ast::NamePath>);
     impl tidb_ast::Visitor for ColumnNameCollector {
         fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
@@ -806,85 +806,28 @@ fn resolve_group_by_items(select: &mut tidb_ast::SelectStmt, base: &tidb_model::
     }
 }
 
-/// Go master `buildMViewSingleTableExpr`'s column scope: the base table's
-/// columns, named by the alias when there is one.
-struct MViewBaseColumns<'a> {
-    context: tidb_expr::column_resolver::ContextResolver<'a>,
-    schema: String,
-    table: String,
-    columns: &'a [tidb_model::ColumnInfo],
-}
-
-impl tidb_expr::column_resolver::ColumnResolver for MViewBaseColumns<'_> {
-    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
-        let lower = |name: &str| tidb_hack::go_to_lower(name);
-        let (schema, table, column) = match path {
-            [column] => (None, None, column),
-            [table, column] => (None, Some(table), column),
-            [schema, table, column] => (Some(schema), Some(table), column),
-            _ => return None,
-        };
-        if schema.is_some_and(|schema| lower(schema) != lower(&self.schema))
-            || table.is_some_and(|table| lower(table) != lower(&self.table))
-        {
-            return None;
-        }
-        let column = lower(column);
-        self.columns
-            .iter()
-            .enumerate()
-            .find(|(_, base)| base.name.lowercase() == column)
-            .map(|(offset, base)| (offset, base.field_type.clone(), base.id))
+/// Go master `buildMViewSingleTableExpr`: `expr` over the base table's public
+/// columns, named by the alias when there is one. `disable_constant_folding`
+/// is Go's `expression.WithDisableConstantFolding()`.
+pub(crate) fn build_mview_single_table_expr(
+    build_ctx: &tidb_metabuild::Context,
+    base_schema: &str,
+    base_table: &str,
+    from_alias: Option<&str>,
+    base: &tidb_model::TableInfo,
+    expr: &tidb_ast::Expr,
+    disable_constant_folding: bool,
+) -> Result<tidb_expr::expression::Expression, tidb_expr::simple_expr::SimpleExprError> {
+    let table = tidb_ast::CiString::new(from_alias.filter(|alias| !alias.is_empty()).unwrap_or(base_table));
+    let columns: Vec<tidb_model::ColumnInfo> = base.cols().iter_deref().map(|column| column.read().clone()).collect();
+    let context = tidb_expr::column_resolver::ContextResolver(build_ctx.get_expr_ctx().get_eval_ctx());
+    let ids = tidb_exprctx::SimplePlanColumnIdAllocator::new(0);
+    let mut options =
+        tidb_expr::simple_expr::BuildOptions::new().with_table_info(&context, &ids, base_schema, &table, &columns)?;
+    if disable_constant_folding {
+        options = options.with_disable_constant_folding();
     }
-    /// The planner has built the statement, so the column has a default; its
-    /// value does not decide what the view supports.
-    fn resolve_default_in_query(
-        &self,
-        path: &[tidb_ast::Name],
-    ) -> Option<Result<tidb_expr::expression::Expression, tidb_exprctx::EvalError>> {
-        let (_, field_type, _) = self.resolve(path)?;
-        Some(Ok(tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(
-            tidb_datatype::Datum::Null,
-            field_type,
-        ))))
-    }
-    fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-        self.context.time_zone()
-    }
-    fn date_modes(&self) -> tidb_datatype::DateModes {
-        self.context.date_modes()
-    }
-    fn connection_charset_info(&self) -> (&str, &str) {
-        self.context.connection_charset_info()
-    }
-    fn like_default_escape(&self) -> u8 {
-        self.context.like_default_escape()
-    }
-    fn no_unsigned_subtraction(&self) -> bool {
-        self.context.no_unsigned_subtraction()
-    }
-    fn comparison_context(&self) -> Option<&dyn tidb_exprctx::context::Columns> {
-        self.context.comparison_context()
-    }
-    fn div_precision_increment(&self) -> u32 {
-        self.context.div_precision_increment()
-    }
-    fn current_database(&self) -> Option<String> {
-        self.context.current_database()
-    }
-    fn fold_constant(
-        &self,
-        expression: &mut tidb_expr::expression::Expression,
-        mode: tidb_expr::constant_fold::ConstantFoldMode,
-    ) {
-        self.context.fold_constant(expression, mode);
-    }
-    fn eval_constant(
-        &self,
-        expression: &tidb_expr::expression::Expression,
-    ) -> Result<tidb_datatype::Datum, tidb_exprctx::EvalError> {
-        self.context.eval_constant(expression)
-    }
+    tidb_expr::simple_expr::build_simple_expr(&context, expr, &options)
 }
 
 /// Go master `validateCreateMaterializedViewQuery`: the single-table
@@ -961,13 +904,7 @@ pub(crate) fn validate_create_materialized_view_query(
     }
 
     if let Some(condition) = &select.where_clause {
-        let scope = MViewBaseColumns {
-            context: tidb_expr::column_resolver::ContextResolver(build_ctx.get_expr_ctx().get_eval_ctx()),
-            schema: base_schema.to_owned(),
-            table: alias.filter(|alias| !alias.is_empty()).unwrap_or(base_table).to_owned(),
-            columns: &base_columns,
-        };
-        let built = tidb_expr::column_resolver::rewrite_expr_resolved(condition, &scope)
+        let built = build_mview_single_table_expr(build_ctx, base_schema, base_table, alias, base, condition, false)
             .map_err(|_| general_unsupported("CREATE MATERIALIZED VIEW WHERE clause is not supported"))?;
         if tidb_expr::expr_util::predicates::check_non_deterministic(&built) {
             return Err(general_unsupported("CREATE MATERIALIZED VIEW WHERE clause must be deterministic"));
@@ -1103,6 +1040,7 @@ pub(crate) fn validate_create_materialized_view_query(
     if let Some(column) = used_cols.iter().find(|column| !mlog_columns.contains(column)) {
         return Err(general_unsupported(format!("materialized view log does not contain column {column}")));
     }
+    tidb_mviewutil::check_virtual_column_defaults(&base_columns, &used_cols)?;
     Ok(MViewQueryAnalysis { group_by_infos, group_by_cols, has_sum, has_min_or_max })
 }
 
@@ -1288,16 +1226,7 @@ pub(crate) fn create_materialized_view_job(
     }
     let field_types: Vec<tidb_datatype::FieldType> = field_types
         .into_iter()
-        .map(|mut field_type| {
-            field_type.del_flag(
-                tidb_datatype::FieldTypeFlags::PRI_KEY
-                    | tidb_datatype::FieldTypeFlags::UNIQUE_KEY
-                    | tidb_datatype::FieldTypeFlags::MULTIPLE_KEY
-                    | tidb_datatype::FieldTypeFlags::AUTO_INCREMENT
-                    | tidb_datatype::FieldTypeFlags::ON_UPDATE_NOW,
-            );
-            field_type
-        })
+        .map(crate::cluster_ddl::materialized_view::materialized_view_output_field_type)
         .collect();
     let columns: Vec<tidb_ast::ColumnDef> =
         stmt.cols.iter().map(|name| tidb_ddl_build::materialized_view::built_type_column_def(name)).collect();

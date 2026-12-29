@@ -36,7 +36,7 @@ use tidb_expr::column_resolver::ContextResolver;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{
     column_infos_2_columns_and_names_with_collate, compose_dnf_condition, extract_columns,
-    parse_simple_expr, BuildOptions, ColumnInfoSource, SimpleExprError,
+    parse_simple_expr, BuildOptions, SimpleExprError,
 };
 use tidb_proto::tipb;
 use tidb_table::tables::scan_from_infos::find_primary_index;
@@ -433,7 +433,7 @@ fn new_cop_context_base(
         .collect::<Vec<_>>();
     let views = column_infos
         .iter()
-        .map(|column| ColumnView::from_column(&column.read()))
+        .map(|column| column.read().clone())
         .collect::<Vec<_>>();
     let (expr_column_infos, _) = column_infos_2_columns_and_names_with_collate(
         &ContextResolver(&*expr_context.eval),
@@ -619,57 +619,6 @@ fn collect_virtual_column_offsets_and_types(columns: &[Column]) -> (Vec<usize>, 
         }
     }
     (offsets, field_types)
-}
-
-#[derive(Clone)]
-struct ColumnView {
-    name: CiString,
-    id: i64,
-    offset: i64,
-    field_type: FieldType,
-    hidden: bool,
-    virtual_generated_expression: Option<String>,
-}
-
-impl ColumnView {
-    fn from_column(column: &ColumnInfo) -> Self {
-        Self {
-            name: column.name.clone(),
-            id: column.id,
-            offset: column.offset,
-            field_type: column.field_type.clone(),
-            hidden: column.hidden,
-            virtual_generated_expression: (!column.generated_expr_string.is_empty()
-                && !column.generated_stored)
-                .then(|| column.generated_expr_string.clone()),
-        }
-    }
-}
-
-impl ColumnInfoSource for ColumnView {
-    fn column_name(&self) -> &CiString {
-        &self.name
-    }
-
-    fn column_id(&self) -> i64 {
-        self.id
-    }
-
-    fn column_offset(&self) -> i64 {
-        self.offset
-    }
-
-    fn column_field_type(&self) -> &FieldType {
-        &self.field_type
-    }
-
-    fn column_hidden(&self) -> bool {
-        self.hidden
-    }
-
-    fn virtual_generated_expr(&self) -> Option<&str> {
-        self.virtual_generated_expression.as_deref()
-    }
 }
 
 #[cfg(test)]

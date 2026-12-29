@@ -263,6 +263,47 @@ pub fn build_create_view(
     })
 }
 
+/// Go `InferMaterializedViewSchema` (`mview_schema.go`): the SELECT's output
+/// types over a private `base` definition, without running the query. The
+/// catalog's copy stays as it is; `ctx` carries the view's definition
+/// settings.
+///
+/// # Errors
+///
+/// The planner's, for a SELECT the changed table no longer allows.
+pub fn infer_materialized_view_schema(
+    hooks: &dyn crate::optimize::PlanningHooks,
+    ctx: &StmtContext,
+    catalog: &SessionExtendedInfoSchema,
+    select: &tidb_ast::SelectStmt,
+    base: &tidb_model::TableInfo,
+) -> Result<Vec<tidb_datatype::FieldType>, PlanError> {
+    let unknown = |text: &str| PlanError::from(tidb_terror::MysqlError::unknown(text));
+    let schema = catalog
+        .schema_name_by_table_id(base.id)
+        .ok_or_else(|| unknown("materialized view schema inference: base table schema not found"))?;
+    let table = tidb_table::table_from_meta::table_from_meta(
+        base,
+        &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+    )
+    .map_err(PlanError::from)?;
+    // This image belongs only to this inference call.
+    let mut plan_catalog = catalog.clone();
+    let entry = tidb_infoschema::TableEntry::Kv(std::sync::Arc::new(table));
+    plan_catalog.update_table_info(&schema, base.name.lowercase(), std::sync::Arc::new(entry));
+    // Inference never reads rows, so an engine restriction must not eliminate
+    // all access paths while building the logical plan.
+    let ctx = ctx.clone().with_isolation_read_engines("tikv,tiflash,tidb".to_owned());
+    let state = PlanState::default();
+    let parts = state.parts(hooks, &plan_catalog, &schema, &ctx);
+    let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
+    parts.build(None, |builder| {
+        let query = tidb_ast::QueryStmt::Select(Box::new(select.clone()));
+        let plan = builder.build_query_node(&tidb_resolve::NodeW::new(query), false)?;
+        Ok(logical_column_types(&plan))
+    })
+}
+
 /// Go `tryFillViewColumnType`'s build: `BuildDataSourceFromView` over the
 /// view `database`.`view_name`, whose body is parsed and built -- never run --
 /// under the view's own recursion guard, privilege rule and `ErrViewInvalid`

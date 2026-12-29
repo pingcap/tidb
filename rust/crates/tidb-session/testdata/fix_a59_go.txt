@@ -1,0 +1,458 @@
+## mview_base_compatible_type_change
+set tidb_mview_enable = on
+create table t_schema (id int primary key, k int not null, v int not null, f int not null, index idx_k(k))
+create materialized view log on t_schema (k, v, f)
+insert into t_schema values (1, 1, 10, 1), (2, 1, 20, 0), (3, 2, 30, 1)
+create materialized view mv_schema_count (k, cnt_v, cnt) as select k, count(v), count(1) from t_schema where f > 0 group by k
+create materialized view mv_schema_minmax (k, min_v, max_v, cnt) as select k, min(v), max(v), count(1) from t_schema group by k
+create index idx_min_v on mv_schema_minmax(min_v)
+set sql_mode = 'STRICT_ALL_TABLES,NO_UNSIGNED_SUBTRACTION'
+set time_zone = '+08:00'
+set div_precision_increment = 9
+alter table t_schema modify column v bigint not null, modify column f bigint not null
+select @@sql_mode, @@time_zone, @@div_precision_increment
+=> RS STRICT_ALL_TABLES,NO_UNSIGNED_SUBTRACTION|+08:00|9
+show columns from `$mlog$t_schema`
+=> RS _MLOG$_DML_TYPE|varchar(1)|NO||NULL|;_MLOG$_OLD_NEW|tinyint|NO||NULL|;f|bigint|NO||NULL|;k|int|NO||NULL|;v|bigint|NO||NULL|
+show columns from mv_schema_minmax
+=> RS cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|;max_v|bigint|YES||NULL|;min_v|bigint|YES|MUL|NULL|
+show columns from mv_schema_count
+=> RS cnt_v|bigint|NO||NULL|;cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|
+select * from mv_schema_count order by k
+=> RS 1|1|1;2|1|1
+select * from mv_schema_minmax order by k
+=> RS 1|10|20|2;2|30|30|1
+update t_schema set v = 2147483648 where id = 1
+update t_schema set f = 2147483648 where id = 2
+delete from t_schema where id = 3
+insert into t_schema values (4, 1, 40, 1)
+refresh materialized view mv_schema_count fast
+refresh materialized view mv_schema_minmax fast
+select * from mv_schema_count
+=> RS 1|3|3
+select * from mv_schema_minmax
+=> RS 1|20|2147483648|3
+refresh materialized view mv_schema_count complete in place
+refresh materialized view mv_schema_minmax complete in place
+select * from mv_schema_count
+=> RS 1|3|3
+select * from mv_schema_minmax
+=> RS 1|20|2147483648|3
+create materialized view mv_schema_sum (k, s, cnt_v, cnt) as select k, sum(v), count(v), count(1) from t_schema group by k
+alter table t_schema modify column v bigint
+insert into t_schema values (5, 2, null, 1)
+refresh materialized view mv_schema_count fast
+refresh materialized view mv_schema_minmax fast
+refresh materialized view mv_schema_sum fast
+select * from mv_schema_count order by k
+=> RS 1|3|3;2|0|1
+select * from mv_schema_minmax order by k
+=> RS 1|20|2147483648|3;2|NULL|NULL|1
+select * from mv_schema_sum order by k
+=> RS 1|2147483708|3|3;2|NULL|0|1
+show columns from mv_schema_sum
+=> RS cnt_v|bigint|NO||NULL|;cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|;s|decimal(41,0)|YES||NULL|
+create table t_schema_text (k int not null, v varchar(10) not null, index idx_k(k))
+create materialized view log on t_schema_text (k, v)
+insert into t_schema_text values (1, 'a'), (1, 'b')
+create materialized view mv_schema_text (k, min_v, cnt) as select k, min(v), count(1) from t_schema_text where v > 'a' group by k
+alter table t_schema_text modify column v varchar(40) not null
+select * from mv_schema_text
+=> RS 1|b|1
+insert into t_schema_text values (1, 'bbbbbbbbbbbbbbbbbbbb')
+delete from t_schema_text where v = 'b'
+refresh materialized view mv_schema_text fast
+select * from mv_schema_text
+=> RS 1|bbbbbbbbbbbbbbbbbbbb|1
+## mview_modify_column_text_aggregate
+set tidb_mview_enable = on
+create table t_text (k int not null, f int not null, txt text, index(k)) charset=utf8mb4
+create materialized view log on t_text (k, f, txt)
+create materialized view mv_text (k, lo, hi, cnt) as select k, min(txt), max(txt), count(1) from t_text where f > 0 group by k
+select column_name, column_type, is_nullable, column_default from information_schema.columns where table_schema='test' and table_name='mv_text' order by ordinal_position
+=> RS cnt|bigint|NO|NULL;hi|mediumtext|YES|NULL;k|int|NO|NULL;lo|mediumtext|YES|NULL
+alter table t_text modify column f bigint not null
+select column_name, column_type, is_nullable, column_default from information_schema.columns where table_schema='test' and table_name='mv_text' order by ordinal_position
+=> RS cnt|bigint|NO|NULL;hi|mediumtext|YES|NULL;k|int|NO|NULL;lo|mediumtext|YES|NULL
+alter table t_text modify column k bigint not null
+select column_name, column_type, is_nullable, column_default from information_schema.columns where table_schema='test' and table_name='mv_text' order by ordinal_position
+=> RS cnt|bigint|NO|NULL;hi|mediumtext|YES|NULL;k|bigint|NO|NULL;lo|mediumtext|YES|NULL
+## mview_modify_column_filter_only
+set tidb_mview_enable = on
+create table t_filter (k int not null default 1, f int not null)
+create materialized view log on t_filter (k, f)
+create materialized view mv_filter (k, cnt) as select k, count(1) from t_filter where f > 0 group by k
+create materialized view log on mv_filter (k, cnt)
+create materialized view mv_child (k, cnt) as select k, count(1) from mv_filter where cnt > 0 group by k
+alter table t_filter modify column f bigint not null
+show columns from mv_filter
+=> RS cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|
+show columns from mv_child
+=> RS cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|
+show columns from `$mlog$t_filter`
+=> RS _MLOG$_DML_TYPE|varchar(1)|NO||NULL|;_MLOG$_OLD_NEW|tinyint|NO||NULL|;f|bigint|NO||NULL|;k|int|NO||NULL|
+alter table t_filter modify column k int not null default 2
+show columns from mv_filter
+=> RS cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|
+show columns from `$mlog$t_filter`
+=> RS _MLOG$_DML_TYPE|varchar(1)|NO||NULL|;_MLOG$_OLD_NEW|tinyint|NO||NULL|;f|bigint|NO||NULL|;k|int|NO||NULL|
+alter table t_filter modify column k int not null
+show columns from mv_filter
+=> RS cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|
+alter table t_filter modify column k int not null comment 'c'
+alter table t_filter modify column f bigint not null first
+show columns from t_filter
+=> RS f|bigint|NO||NULL|;k|int|NO||NULL|
+## mview_schema_inference_isolation_read_engines
+set tidb_mview_enable = on
+create table t (k int not null, v int not null, index(k))
+create materialized view log on t (k, v)
+create materialized view mv (k, lo, cnt) as select k, min(v), count(1) from t group by k
+set tidb_isolation_read_engines = 'tiflash'
+set tidb_mview_maintain_isolation_read_engines = 'tiflash'
+alter table t modify column v bigint not null
+select * from t
+=> ERR 1815 Internal : No access path for table 't' is found with 'tidb_isolation_read_engines' = 'tiflash', valid values can be 'tikv'. Please check tiflash replica.
+select table_name, column_name, data_type from information_schema.columns where table_schema = 'test' and table_name in ('t', '$mlog$t', 'mv') and column_name in ('v', 'lo') order by table_name
+=> RS $mlog$t|v|bigint;mv|lo|bigint;t|v|bigint
+## mview_composite_index_widening_rollback
+set tidb_mview_enable = on
+create table t_idx (k int not null, a varchar(100) not null, b varchar(100) not null, index(k)) charset=utf8mb4
+create materialized view log on t_idx (k, a, b)
+create materialized view mv_idx (k, mn, mx, cnt) as select k, min(a), max(b), count(1) from t_idx group by k
+create index idx_pair on mv_idx(mn, mx)
+alter table t_idx modify column a varchar(500) not null, modify column b varchar(500) not null
+=> ERR 1071 Specified key was too long (4000 bytes); max key length is 3072 bytes
+select table_name, column_name, character_maximum_length from information_schema.columns where table_schema = 'test' and table_name in ('t_idx', '$mlog$t_idx', 'mv_idx') and column_name in ('a', 'b', 'mn', 'mx') order by table_name, ordinal_position
+=> RS $mlog$t_idx|a|100;$mlog$t_idx|b|100;mv_idx|mn|100;mv_idx|mx|100;t_idx|a|100;t_idx|b|100
+alter table t_idx modify column a varchar(500) not null
+select table_name, column_name, character_maximum_length from information_schema.columns where table_schema = 'test' and table_name in ('t_idx', '$mlog$t_idx', 'mv_idx') and column_name in ('a', 'b', 'mn', 'mx') order by table_name, ordinal_position
+=> RS $mlog$t_idx|a|500;$mlog$t_idx|b|100;mv_idx|mn|500;mv_idx|mx|100;t_idx|a|500;t_idx|b|100
+## mview_modify_column_expressions
+set tidb_mview_enable = on
+create table t (k int not null, f int, v datetime(0) not null)
+create materialized view log on t (k, f, v)
+insert into t values (1, 1, '2026-01-01 00:00:00')
+create materialized view mv (k, cnt) as select k, count(1) from t where (f >= +1 or not (-1 < f)) and length(v) = 19 group by k
+alter table t modify column f bigint
+alter table t modify column v datetime(0) not null default '2026-01-01 00:00:00'
+alter table t modify column v datetime(6) not null default '2026-01-01 00:00:00'
+=> ERR 8200 MODIFY COLUMN on column v may change the result of a materialized view expression in mv
+select length(v) from t
+=> RS 19
+insert into t (k, f) values (1, -2147483649), (1, 0)
+refresh materialized view mv fast
+select k, count(1) from t where (f >= +1 or not (-1 < f)) and length(v) = 19 group by k
+=> RS 1|2
+select * from mv
+=> RS 1|2
+create table t_pred (k int not null, i int not null, s varchar(8) not null, a int, b varchar(8))
+create materialized view log on t_pred (k, i, s, a, b)
+insert into t_pred values (1, 1, 'x', null, 'y')
+create materialized view mv_pred (k, cnt) as select k, count(1) from t_pred where i > 0 and s = 'x' and a is null and b is not null group by k
+alter table t_pred modify column i int null, modify column s varchar(8) null
+alter table t_pred modify column a bigint, modify column b varchar(16)
+insert into t_pred values (1, null, 'x', null, 'y'), (1, 1, null, null, 'y'), (1, 1, 'x', 2147483648, 'y'), (1, 1, 'x', null, null), (1, 1, 'x', null, 'longer than 8')
+refresh materialized view mv_pred fast
+select k, count(1) from t_pred where i > 0 and s = 'x' and a is null and b is not null group by k
+=> RS 1|2
+select * from mv_pred
+=> RS 1|2
+create table t_add (k int not null, a int, b int)
+create materialized view log on t_add (k, a, b)
+insert into t_add values (1, 1, 2), (1, null, 1)
+create materialized view mv_add (k, cnt) as select k, count(1) from t_add as t where abs(t.a + b) > 1 and a + b + 1 > b group by k
+update t_add set a = -2 where a = 1
+alter table t_add modify column a bigint
+insert into t_add values (1, 2147483648, 1), (1, 0, 0), (1, 1, 1)
+refresh materialized view mv_add fast
+select k, count(1) from t_add as t where abs(t.a + b) > 1 and a + b + 1 > b group by k
+=> RS 1|2
+select * from mv_add
+=> RS 1|2
+create table t_gen (v int, ts datetime(6), g int as (v + 1) virtual, d datetime(0) as (ts) virtual, s datetime(0) as (ts) stored, unused int as (v) virtual)
+create materialized view log on t_gen (g, d, s, unused)
+insert into t_gen (v, ts) values (0, '2026-01-01 00:00:00.123456')
+create materialized view mv_gen (d, s, cnt) as select d, s, count(1) from t_gen where g = 1 group by d, s
+alter table t_gen modify column g int as (v + 1) virtual comment 'same expression'
+alter table t_gen modify column unused int as (v + 2) virtual
+alter table t_gen modify column s datetime(6) as (ts) stored
+alter table t_gen modify column g int as (v + 2) virtual
+=> ERR 8200 MODIFY COLUMN on column g may change the result of a materialized view expression in mv_gen
+alter table t_gen change column g g bigint as (v + 1) virtual
+=> ERR 8200 CHANGE COLUMN on column g may change the result of a materialized view expression in mv_gen
+alter table t_gen modify column d datetime(6) as (ts) virtual
+=> ERR 8200 MODIFY COLUMN on column d may change the result of a materialized view expression in mv_gen
+refresh materialized view mv_gen fast
+select d, s, count(1) from t_gen where g = 1 group by d, s
+=> RS 2026-01-01 00:00:00|2026-01-01 00:00:00.000000|1
+select * from mv_gen
+=> RS 2026-01-01 00:00:00|2026-01-01 00:00:00.000000|1
+show columns from mv_gen
+=> RS cnt|bigint|NO||NULL|;d|datetime|YES|MUL|NULL|;s|datetime(6)|YES||NULL|
+## mview_base_type_change_rejected
+set tidb_mview_enable = on
+create table t_mixed_references (k int not null, v int not null, index idx_k(k))
+create materialized view log on t_mixed_references (k, v)
+create materialized view mv_mixed_references (v, cnt) as select v, count(1) from t_mixed_references where abs(v) > 0 or v = 0 group by v
+alter table t_mixed_references modify column v bigint not null
+=> ERR 8200 MODIFY COLUMN on column v may change the result of a materialized view expression in mv_mixed_references
+show columns from t_mixed_references
+=> RS k|int|NO|MUL|NULL|;v|int|NO||NULL|
+show columns from `$mlog$t_mixed_references`
+=> RS _MLOG$_DML_TYPE|varchar(1)|NO||NULL|;_MLOG$_OLD_NEW|tinyint|NO||NULL|;k|int|NO||NULL|;v|int|NO||NULL|
+show columns from mv_mixed_references
+=> RS cnt|bigint|NO||NULL|;v|int|NO|PRI|NULL|
+create table t_implicit_cast (k int not null, v int, index idx_k(k))
+create materialized view log on t_implicit_cast (k, v)
+create materialized view mv_implicit_cast (k, cnt) as select k, count(1) from t_implicit_cast where v > '0' group by k
+alter table t_implicit_cast modify column v bigint
+=> ERR 8200 MODIFY COLUMN on column v may change the result of a materialized view expression in mv_implicit_cast
+show columns from t_implicit_cast
+=> RS k|int|NO|MUL|NULL|;v|int|YES||NULL|
+show columns from `$mlog$t_implicit_cast`
+=> RS _MLOG$_DML_TYPE|varchar(1)|NO||NULL|;_MLOG$_OLD_NEW|tinyint|NO||NULL|;k|int|NO||NULL|;v|int|YES||NULL|
+show columns from mv_implicit_cast
+=> RS cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|
+create table t_signed_string (k int not null, v varchar(10), index idx_k(k))
+create materialized view log on t_signed_string (k, v)
+create materialized view mv_signed_string (k, cnt) as select k, count(1) from t_signed_string where v > -'1' group by k
+alter table t_signed_string modify column v varchar(20)
+=> ERR 8200 MODIFY COLUMN on column v may change the result of a materialized view expression in mv_signed_string
+show columns from t_signed_string
+=> RS k|int|NO|MUL|NULL|;v|varchar(10)|YES||NULL|
+show columns from `$mlog$t_signed_string`
+=> RS _MLOG$_DML_TYPE|varchar(1)|NO||NULL|;_MLOG$_OLD_NEW|tinyint|NO||NULL|;k|int|NO||NULL|;v|varchar(10)|YES||NULL|
+show columns from mv_signed_string
+=> RS cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|
+create table t_implicit_cast_relaxation (k int not null, v int not null, index idx_k(k))
+create materialized view log on t_implicit_cast_relaxation (k, v)
+create materialized view mv_implicit_cast_relaxation (k, cnt) as select k, count(1) from t_implicit_cast_relaxation where v > '0' group by k
+alter table t_implicit_cast_relaxation modify column v int
+=> ERR 8200 MODIFY COLUMN on column v may change the result of a materialized view expression in mv_implicit_cast_relaxation
+show columns from t_implicit_cast_relaxation
+=> RS k|int|NO|MUL|NULL|;v|int|NO||NULL|
+show columns from `$mlog$t_implicit_cast_relaxation`
+=> RS _MLOG$_DML_TYPE|varchar(1)|NO||NULL|;_MLOG$_OLD_NEW|tinyint|NO||NULL|;k|int|NO||NULL|;v|int|NO||NULL|
+show columns from mv_implicit_cast_relaxation
+=> RS cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|
+create table t_is_null_relaxation (k int not null, v int not null, index idx_k(k))
+create materialized view log on t_is_null_relaxation (k, v)
+create materialized view mv_is_null_relaxation (k, cnt) as select k, count(1) from t_is_null_relaxation where v is null group by k
+alter table t_is_null_relaxation modify column v int
+=> ERR 8200 MODIFY COLUMN on column v may change the result of a materialized view expression in mv_is_null_relaxation
+show columns from t_is_null_relaxation
+=> RS k|int|NO|MUL|NULL|;v|int|NO||NULL|
+show columns from `$mlog$t_is_null_relaxation`
+=> RS _MLOG$_DML_TYPE|varchar(1)|NO||NULL|;_MLOG$_OLD_NEW|tinyint|NO||NULL|;k|int|NO||NULL|;v|int|NO||NULL|
+show columns from mv_is_null_relaxation
+=> RS cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|
+create table t_is_not_null_widen_and_relax (k int not null, v varchar(8) not null, index idx_k(k))
+create materialized view log on t_is_not_null_widen_and_relax (k, v)
+create materialized view mv_is_not_null_widen_and_relax (k, cnt) as select k, count(1) from t_is_not_null_widen_and_relax where v = 'x' and v is not null group by k
+alter table t_is_not_null_widen_and_relax modify column v varchar(16)
+=> ERR 8200 MODIFY COLUMN on column v may change the result of a materialized view expression in mv_is_not_null_widen_and_relax
+show columns from t_is_not_null_widen_and_relax
+=> RS k|int|NO|MUL|NULL|;v|varchar(8)|NO||NULL|
+show columns from `$mlog$t_is_not_null_widen_and_relax`
+=> RS _MLOG$_DML_TYPE|varchar(1)|NO||NULL|;_MLOG$_OLD_NEW|tinyint|NO||NULL|;k|int|NO||NULL|;v|varchar(8)|NO||NULL|
+show columns from mv_is_not_null_widen_and_relax
+=> RS cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|
+create table t_scalar_relaxation (k int not null, v int not null, index idx_k(k))
+create materialized view log on t_scalar_relaxation (k, v)
+create materialized view mv_scalar_relaxation (k, cnt) as select k, count(1) from t_scalar_relaxation where v > 0 and abs(v) > 0 group by k
+alter table t_scalar_relaxation modify column v int
+=> ERR 8200 MODIFY COLUMN on column v may change the result of a materialized view expression in mv_scalar_relaxation
+show columns from t_scalar_relaxation
+=> RS k|int|NO|MUL|NULL|;v|int|NO||NULL|
+show columns from `$mlog$t_scalar_relaxation`
+=> RS _MLOG$_DML_TYPE|varchar(1)|NO||NULL|;_MLOG$_OLD_NEW|tinyint|NO||NULL|;k|int|NO||NULL|;v|int|NO||NULL|
+show columns from mv_scalar_relaxation
+=> RS cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|
+create table t_filtered_group_key (k int not null, v int not null, index idx_k(k))
+create materialized view log on t_filtered_group_key (k, v)
+create materialized view mv_filtered_group_key (v, cnt) as select v, count(1) from t_filtered_group_key where v > 0 group by v
+alter table t_filtered_group_key modify column v int
+=> ERR 8200 MODIFY COLUMN on base table with materialized view dependencies does not support changing charset/collation/nullability of group keys
+show columns from t_filtered_group_key
+=> RS k|int|NO|MUL|NULL|;v|int|NO||NULL|
+show columns from `$mlog$t_filtered_group_key`
+=> RS _MLOG$_DML_TYPE|varchar(1)|NO||NULL|;_MLOG$_OLD_NEW|tinyint|NO||NULL|;k|int|NO||NULL|;v|int|NO||NULL|
+show columns from mv_filtered_group_key
+=> RS cnt|bigint|NO||NULL|;v|int|NO|PRI|NULL|
+create table t_sum_precision (k int not null, v int not null, index idx_k(k))
+create materialized view log on t_sum_precision (k, v)
+create materialized view mv_sum_precision (k, s, cnt) as select k, sum(v), count(1) from t_sum_precision group by k
+alter table t_sum_precision modify column v bigint not null
+=> ERR 8200 MODIFY COLUMN on base table with materialized view dependencies only supports no-reorg compatible type changes for materialized view result columns
+show columns from t_sum_precision
+=> RS k|int|NO|MUL|NULL|;v|int|NO||NULL|
+show columns from `$mlog$t_sum_precision`
+=> RS _MLOG$_DML_TYPE|varchar(1)|NO||NULL|;_MLOG$_OLD_NEW|tinyint|NO||NULL|;k|int|NO||NULL|;v|int|NO||NULL|
+show columns from mv_sum_precision
+=> RS cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|;s|decimal(32,0)|YES||NULL|
+create table t_nullable_sum (k int not null, v int not null, index idx_k(k))
+create materialized view log on t_nullable_sum (k, v)
+create materialized view mv_nullable_sum (k, s, cnt) as select k, sum(v), count(1) from t_nullable_sum group by k
+alter table t_nullable_sum modify column v int
+=> ERR 8200 CREATE MATERIALIZED VIEW SUM on nullable column v requires matching COUNT(v) in SELECT list
+show columns from t_nullable_sum
+=> RS k|int|NO|MUL|NULL|;v|int|NO||NULL|
+show columns from `$mlog$t_nullable_sum`
+=> RS _MLOG$_DML_TYPE|varchar(1)|NO||NULL|;_MLOG$_OLD_NEW|tinyint|NO||NULL|;k|int|NO||NULL|;v|int|NO||NULL|
+show columns from mv_nullable_sum
+=> RS cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|;s|decimal(32,0)|YES||NULL|
+create table t_predicate_collation (k int not null, v varchar(10) character set utf8mb4 collate utf8mb4_general_ci, index idx_k(k))
+create materialized view log on t_predicate_collation (k, v)
+create materialized view mv_predicate_collation (k, cnt) as select k, count(1) from t_predicate_collation where v = 'a' group by k
+alter table t_predicate_collation modify column v varchar(10) character set utf8mb4 collate utf8mb4_bin
+=> ERR 8200 MODIFY COLUMN on base table with materialized view dependencies does not support changing charset/collation of referenced columns
+show columns from t_predicate_collation
+=> RS k|int|NO|MUL|NULL|;v|varchar(10)|YES||NULL|
+show columns from `$mlog$t_predicate_collation`
+=> RS _MLOG$_DML_TYPE|varchar(1)|NO||NULL|;_MLOG$_OLD_NEW|tinyint|NO||NULL|;k|int|NO||NULL|;v|varchar(10)|YES||NULL|
+show columns from mv_predicate_collation
+=> RS cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|
+create table t_mv_index_length (k int not null, v varchar(100) character set utf8mb4 collate utf8mb4_bin, index idx_k(k))
+create materialized view log on t_mv_index_length (k, v)
+create materialized view mv_mv_index_length (k, min_v, cnt) as select k, min(v), count(1) from t_mv_index_length group by k
+create index idx_min on mv_mv_index_length(min_v)
+alter table t_mv_index_length modify column v varchar(1000) character set utf8mb4 collate utf8mb4_bin
+=> ERR 1071 Specified key was too long (4000 bytes); max key length is 3072 bytes
+show columns from t_mv_index_length
+=> RS k|int|NO|MUL|NULL|;v|varchar(100)|YES||NULL|
+show columns from `$mlog$t_mv_index_length`
+=> RS _MLOG$_DML_TYPE|varchar(1)|NO||NULL|;_MLOG$_OLD_NEW|tinyint|NO||NULL|;k|int|NO||NULL|;v|varchar(100)|YES||NULL|
+show columns from mv_mv_index_length
+=> RS cnt|bigint|NO||NULL|;k|int|NO|PRI|NULL|;min_v|varchar(100)|YES|MUL|NULL|
+## mview_base_blob_column
+set tidb_mview_enable = on
+create table t_blob (k int not null, v varbinary(12), logged varbinary(12), untracked varbinary(12))
+create materialized view log on t_blob (k, v, logged)
+create materialized view mv_blob (k, n, cnt) as select k, count(v), count(1) from t_blob group by k
+alter table t_blob modify column v blob
+=> ERR 8200 MODIFY COLUMN on base table with materialized view log does not support BLOB column v
+alter table t_blob change column logged logged blob
+=> ERR 8200 CHANGE COLUMN on base table with materialized view log does not support BLOB column logged
+alter table t_blob modify column untracked blob
+## mview_default_column_refused
+set tidb_mview_enable = on
+create table t (a int not null, b int not null default 1, v int default null)
+create materialized view log on t (a, b)
+insert into t (a) values (1)
+select b, default(b) from t
+=> RS 1|1
+create table t_gen (k int not null, v int default 1, g int as (default(v)) virtual, x int as (coalesce(default(v), 0)) virtual, h int as (x + 1) virtual, s int as (default(v)) stored, i int as (s + 1) virtual)
+create materialized view log on t_gen (k, v, g, h, s, i)
+insert into t_gen (k) values (1)
+create materialized view mv_stored (k, cnt) as select k, count(1) from t_gen where s = 1 and i = 2 group by k
+select * from mv_stored
+=> RS 1|1
+create materialized view mv_default_cmp (a, cnt) as select a, count(1) from t where b <=> default(b) group by a
+=> ERR 8200 CREATE MATERIALIZED VIEW does not support DEFAULT(column) expressions
+create materialized view mv_default_nested (a, cnt) as select a, count(1) from t where coalesce(default(v), 0) = 0 group by a
+=> ERR 8200 CREATE MATERIALIZED VIEW does not support DEFAULT(column) expressions
+create materialized view mv_default_agg (a, s, cnt) as select a, sum(default(b)), count(1) from t group by a
+=> ERR 8200 CREATE MATERIALIZED VIEW does not support DEFAULT(column) expressions
+create materialized view mv_default_key (a, cnt) as select default(b), count(1) from t group by default(b)
+=> ERR 8200 CREATE MATERIALIZED VIEW does not support DEFAULT(column) expressions
+create materialized view mv_gen_filter (k, cnt) as select k, count(1) from t_gen where v = 1 and g = 1 group by k
+=> ERR 8200 CREATE MATERIALIZED VIEW does not support DEFAULT(column) in virtual generated column g
+create materialized view mv_gen_key (h, cnt) as select h, count(1) from t_gen group by h
+=> ERR 8200 CREATE MATERIALIZED VIEW does not support DEFAULT(column) in virtual generated column x
+create materialized view mv_gen_count (k, c, cnt) as select k, count(h), count(1) from t_gen group by k
+=> ERR 8200 CREATE MATERIALIZED VIEW does not support DEFAULT(column) in virtual generated column x
+## nested_mview_modify_column_aggregates
+set tidb_mview_enable = on
+create table t (a int not null, b int not null, v int not null, index idx_ab(a, b))
+insert into t values (1, 1, 10), (1, 2, 20)
+create materialized view log on t (a, b, v)
+create materialized view mv1 (a, b, lo, hi, cnt) as select a, b, min(v), max(v), count(1) from t group by a, b
+create materialized view log on mv1 (a, b, lo, hi, cnt)
+create materialized view mv2 (a, mn, mx, cnt) as select a, min(lo), max(hi), count(1) from mv1 group by a
+create materialized view log on mv2 (a, mn, mx, cnt)
+create materialized view mv3 (a, n, cnt) as select a, count(mn), count(1) from mv2 where mx > 100 group by a
+create materialized view sibling (a, cnt) as select a, count(1) from mv1 where hi > 100 group by a
+alter table t modify column v bigint not null
+select table_name, column_name, data_type from information_schema.columns where table_schema = 'test' and column_name in ('lo','hi','mn','mx') order by table_name, ordinal_position
+=> RS $mlog$mv1|hi|bigint;$mlog$mv1|lo|bigint;$mlog$mv2|mn|bigint;$mlog$mv2|mx|bigint;mv1|hi|bigint;mv1|lo|bigint;mv2|mn|bigint;mv2|mx|bigint
+select * from mv2
+=> RS 1|10|20|2
+select * from mv3
+=> RS 
+select * from sibling
+=> RS 
+update t set v = 2147483648 where b = 1
+update t set v = -2147483649 where b = 2
+refresh materialized view mv1 fast
+refresh materialized view mv2 fast
+refresh materialized view mv3 fast
+refresh materialized view sibling fast
+select * from mv2
+=> RS 1|-2147483649|2147483648|2
+select * from mv3
+=> RS 1|1|1
+select * from sibling
+=> RS 1|1
+## mview_base_column_refusals
+set tidb_mview_enable = on
+create table t (a int not null, b int not null, c int, d varchar(10) not null default 'x', e int not null, index(a, b))
+create materialized view log on t (a, b, c, d)
+create materialized view mv (a, b, c, d, cnt) as select a, b, max(c), min(d), count(1) from t group by a, b
+alter table t modify column a bigint
+=> ERR 8200 MODIFY COLUMN on base table with materialized view dependencies does not support changing charset/collation/nullability of group keys
+alter table t modify column c int not null
+=> ERR 8200 Unsupported MODIFY COLUMN on base table with materialized view log does not support changing tracked columns from NULL to NOT NULL
+alter table t modify column d varchar(20) default 'y'
+alter table t modify column d varchar(20) character set latin1 not null
+=> ERR 8200 Unsupported MODIFY COLUMN on base table with materialized view log does not support changing tracked columns from NULL to NOT NULL
+alter table t change column b b2 int not null
+=> ERR 8200 Unsupported CHANGE COLUMN on base table with materialized view dependencies does not support renaming
+alter table t modify column e bigint
+alter table t modify column b bigint not null after d
+show columns from t
+=> RS a|int|NO|MUL|NULL|;b|bigint|NO||NULL|;c|int|YES||NULL|;d|varchar(20)|YES||y|;e|bigint|YES||NULL|
+show columns from mv
+=> RS a|int|NO|PRI|NULL|;b|bigint|NO|PRI|NULL|;cnt|bigint|NO||NULL|;c|int|YES||NULL|;d|varchar(20)|YES||NULL|
+show columns from `$mlog$t`
+=> RS _MLOG$_DML_TYPE|varchar(1)|NO||NULL|;_MLOG$_OLD_NEW|tinyint|NO||NULL|;a|int|NO||NULL|;b|bigint|NO||NULL|;c|int|YES||NULL|;d|varchar(20)|YES||NULL|
+## auto_random_position_is_checked
+set tidb_mview_enable = on
+set tidb_allow_remove_auto_inc = 1
+create table t (a bigint auto_increment primary key clustered, b int)
+insert into t (b) values (1), (2)
+alter table t modify column a bigint auto_random(5) after a
+=> ERR 1054 Unknown column 'a' in 't'
+alter table t modify column a bigint auto_random(5) after nosuch
+=> ERR 1054 Unknown column 'nosuch' in 'generated column function'
+insert into t (b) values (3)
+select count(*), max(a) < 100000 from t
+=> RS 3|1
+alter table t modify column a bigint auto_random(5) after b
+show columns from t
+=> RS a|bigint|NO|PRI|NULL|;b|int|YES||NULL|
+## auto_random_rejected_position_keeps_the_allocator
+set tidb_mview_enable = on
+set @@tidb_allow_remove_auto_inc = 1
+create table t_10_0 (id bigint primary key clustered auto_increment, payload int, key ip(payload)) auto_id_cache=10
+insert into t_10_0 values (1,10),(2,20),(1000000,30)
+delete from t_10_0 where id=1000000
+alter table t_10_0 modify column id bigint auto_random(5) after id
+=> ERR 1054 Unknown column 'id' in 't_10_0'
+show columns from t_10_0
+=> RS id|bigint|NO|PRI|NULL|auto_increment;payload|int|YES|MUL|NULL|
+insert into t_10_0(payload) values (40)
+select count(*), min(id) > 1000000, max(id) < 2000000 from t_10_0 where payload >= 40
+=> RS 1|1|1
+admin check table t_10_0
+create table t_10_1 (id bigint primary key clustered auto_increment, payload int, key ip(payload)) auto_id_cache=10
+insert into t_10_1 values (1,10),(2,20),(1000000,30)
+delete from t_10_1 where id=1000000
+alter table t_10_1 modify column id bigint auto_random(5) after id, add column extra int
+=> ERR 1054 Unknown column 'id' in 't_10_1'
+show columns from t_10_1
+=> RS id|bigint|NO|PRI|NULL|auto_increment;payload|int|YES|MUL|NULL|
+insert into t_10_1(payload) values (40)
+select count(*), min(id) > 1000000, max(id) < 2000000 from t_10_1 where payload >= 40
+=> RS 1|1|1
+admin check table t_10_1

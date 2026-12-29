@@ -4188,7 +4188,7 @@ fn test_materialized_view_output_log_modify_column_batch_rollback() {
 
 /// The latest finished DDL job (Go `admin show ddl jobs 1` then
 /// `GetHistoryJobByID`).
-fn latest_history_job(session: &mut Session) -> tidb_model::Job {
+pub(super) fn latest_history_job(session: &mut Session) -> tidb_model::Job {
     let meta = answer(session, "select hex(job_meta) from mysql.tidb_ddl_history order by job_id desc limit 1");
     let hex = meta.trim_start_matches("RS:[[\"").trim_end_matches("\"]]");
     let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
@@ -4302,14 +4302,62 @@ fn test_nested_materialized_view_modify_column_unreferenced_output() {
     assert_eq!(answer(&mut tk, UNAFFECTED_SQL), before);
 }
 
-/// Go master `TestNestedMaterializedViewModifyColumnRejectsDownstreamUsage`,
+/// Go master `TestNestedMaterializedViewModifyColumnAggregates`: the job's
+/// history holds the tables that changed, and not `mv3` or `sibling`, which
+/// read the widened columns but keep their output types.
+#[test]
+fn test_nested_materialized_view_modify_column_aggregates() {
+    let (stack, _users, mut tk) = go_master_mview_stack();
+    must_exec_all(&mut tk, &[
+        "set tidb_mview_enable = on",
+        "use test",
+        "create table t (a int not null, b int not null, v int not null, index idx_ab(a, b))",
+        "insert into t values (1, 1, 10), (1, 2, 20)",
+        "create materialized view log on t (a, b, v)",
+        "create materialized view mv1 (a, b, lo, hi, cnt) as select a, b, min(v), max(v), count(1) from t group by a, b",
+        "create materialized view log on mv1 (a, b, lo, hi, cnt)",
+        "create materialized view mv2 (a, mn, mx, cnt) as select a, min(lo), max(hi), count(1) from mv1 group by a",
+        "create materialized view log on mv2 (a, mn, mx, cnt)",
+        "create materialized view mv3 (a, n, cnt) as select a, count(mn), count(1) from mv2 where mx > 100 group by a",
+        "create materialized view sibling (a, cnt) as select a, count(1) from mv1 where hi > 100 group by a",
+        "alter table t modify column v bigint not null",
+    ]);
+    let job = latest_history_job(&mut tk);
+    assert_eq!(history_table_names(&stack, &job), ["$mlog$mv1", "$mlog$mv2", "$mlog$t", "mv1", "mv2", "t"]);
+}
+
+/// The tables a MODIFY COLUMN job's history holds, sorted, each checked
+/// against the latest schema; the job's own table is its `table_info`.
+pub(super) fn history_table_names(stack: &UnistoreClusterStack, job: &tidb_model::Job) -> Vec<String> {
+    let history = job.binlog_info.as_ref().unwrap().read();
+    assert_eq!(history.table_info.as_ref().unwrap().read().id, job.table_id);
+    let mut names: Vec<String> = history
+        .multiple_table_infos
+        .iter_deref()
+        .map(|info| {
+            let info = info.read();
+            let name = info.name.lowercase().to_owned();
+            let current = latest_table(stack, &name);
+            assert_eq!(current.id, info.id, "{name}");
+            assert_eq!(serde_json::to_string(&current.columns).unwrap(), serde_json::to_string(&info.columns).unwrap(), "{name}");
+            name
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+const MV3_KEY_TYPE_SQL: &str = "select data_type from information_schema.columns where table_schema = 'test' and table_name = 'mv3' and column_name = 'z'";
+
+/// Go master `TestNestedMaterializedViewModifyColumnChecksDownstreamUsage`,
 /// its `preflight` mode (the `worker` modes build the job before the
 /// dependency exists through Go's `ExecutorForTest.DoDDLJobWrapper`).
 #[test]
-fn test_nested_materialized_view_modify_column_rejects_downstream_usage() {
+fn test_nested_materialized_view_modify_column_checks_downstream_usage() {
     for (name, column, columns, select_sql, err) in [
-        ("where", "a", "(z, cnt)", "select x, count(1) from mv2 where x > 0 group by x", "WHERE clause"),
-        ("aggregate", "b", "(z, total, cnt)", "select x, sum(y), count(1) from mv2 group by x", "non-direct SELECT expressions"),
+        ("where", "a", "(z, cnt)", "select x, count(1) from mv2 where x > 0 group by x", ""),
+        ("expression", "b", "(z, cnt)", "select x, count(1) from mv2 where x > 0 and length(y) = 2 group by x", "materialized view expression"),
+        ("aggregate", "b", "(z, total, cnt)", "select x, sum(y), count(1) from mv2 group by x", "materialized view result columns"),
     ] {
         let (_stack, _users, mut tk) = go_master_mview_stack();
         must_exec_all(&mut tk, &[
@@ -4326,8 +4374,14 @@ fn test_nested_materialized_view_modify_column_rejects_downstream_usage() {
         ]);
         const TYPES_SQL: &str = "select table_name, column_name, column_type from information_schema.columns where table_schema = 'test' order by table_name, ordinal_position";
         let before = answer(&mut tk, TYPES_SQL);
-        exec_err_contains(&mut tk, &format!("alter table t modify column {column} bigint not null"), err);
-        assert_eq!(answer(&mut tk, TYPES_SQL), before, "{name}");
+        let alter_sql = format!("alter table t modify column {column} bigint not null");
+        if err.is_empty() {
+            must_exec_all(&mut tk, &[&alter_sql]);
+            assert_eq!(answer(&mut tk, MV3_KEY_TYPE_SQL), r#"RS:[["bigint"]]"#, "{name}");
+        } else {
+            exec_err_contains(&mut tk, &alter_sql, err);
+            assert_eq!(answer(&mut tk, TYPES_SQL), before, "{name}");
+        }
         assert_eq!(answer(&mut tk, "select * from mv2"), r#"RS:[["1","10","1"]]"#, "{name}");
     }
 }
@@ -5554,15 +5608,16 @@ fn mview_column_chain(tk: &mut Session) {
     ]);
 }
 
-/// Go master `TestNestedMaterializedViewModifyColumnRejectsDownstreamUsage`,
+/// Go master `TestNestedMaterializedViewModifyColumnChecksDownstreamUsage`,
 /// its `worker` and `multi_worker` modes: a job built before an
 /// incompatible dependent view exists is refused by the worker.
 #[test]
-fn test_nested_materialized_view_modify_column_rejects_downstream_usage_worker() {
+fn test_nested_materialized_view_modify_column_checks_downstream_usage_worker() {
     for multi in [false, true] {
         for (name, column, columns, select_sql, err) in [
-            ("where", "a", "(z, cnt)", "select x, count(1) from mv2 where x > 0 group by x", "WHERE clause"),
-            ("aggregate", "b", "(z, total, cnt)", "select x, sum(y), count(1) from mv2 group by x", "non-direct SELECT expressions"),
+            ("where", "a", "(z, cnt)", "select x, count(1) from mv2 where x > 0 group by x", ""),
+            ("expression", "b", "(z, cnt)", "select x, count(1) from mv2 where x > 0 and length(y) = 2 group by x", "materialized view expression"),
+            ("aggregate", "b", "(z, total, cnt)", "select x, sum(y), count(1) from mv2 group by x", "materialized view result columns"),
         ] {
             let (_stack, _users, mut tk) = go_master_mview_stack();
             mview_column_chain(&mut tk);
@@ -5577,9 +5632,15 @@ fn test_nested_materialized_view_modify_column_rejects_downstream_usage_worker()
             must_exec_all(&mut tk, &[&format!("create materialized view mv3 {columns} as {select_sql}")]);
             const TYPES_SQL: &str = "select table_name, column_name, column_type from information_schema.columns where table_schema = 'test' order by table_name, ordinal_position";
             let before = answer(&mut tk, TYPES_SQL);
-            let refused = deliver_captured_job(&mut tk, job).expect_err("the worker refuses");
-            assert!(refused.contains(err), "{name}/multi={multi}: {refused}");
-            assert_eq!(answer(&mut tk, TYPES_SQL), before, "{name}/multi={multi}");
+            let delivered = deliver_captured_job(&mut tk, job);
+            if err.is_empty() {
+                delivered.unwrap_or_else(|error| panic!("{name}/multi={multi}: {error}"));
+                assert_eq!(answer(&mut tk, MV3_KEY_TYPE_SQL), r#"RS:[["bigint"]]"#, "{name}/multi={multi}");
+            } else {
+                let refused = delivered.expect_err("the worker refuses");
+                assert!(refused.contains(err), "{name}/multi={multi}: {refused}");
+                assert_eq!(answer(&mut tk, TYPES_SQL), before, "{name}/multi={multi}");
+            }
             assert_eq!(answer(&mut tk, "select * from mv2"), r#"RS:[["1","10","1"]]"#, "{name}/multi={multi}");
         }
     }
@@ -5690,7 +5751,7 @@ fn test_nested_materialized_view_modify_column_dependency_changes_after_precheck
     must_exec_all(&mut tk, &["create materialized view blocker (z, total, cnt) as select i, sum(j), count(1) from mv3 group by i"]);
     resume_tx.send(()).unwrap();
     let refused = alter.join().unwrap().expect_err("the worker refuses");
-    assert!(refused.contains("non-direct SELECT expressions"), "{refused}");
+    assert!(refused.contains("materialized view result columns"), "{refused}");
     assert_eq!(
         answer(&mut tk, "select distinct data_type from information_schema.columns where table_schema = 'test' and column_name in ('a', 'b', 'k', 'l', 'x', 'y', 'i', 'j', 'z')"),
         r#"RS:[["int"]]"#,
