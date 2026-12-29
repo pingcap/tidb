@@ -244,7 +244,7 @@ func (s *mockGCSSuite) TestDiskFullOnIngestFailFast() {
 }
 
 func (s *mockGCSSuite) TestImportFromSelectPrivilege() {
-	s.prepareAndUseDB("from_select")
+	s.prepareImportFromSelect()
 	s.tk.MustExec("DROP USER IF EXISTS 'testuser'@'localhost';")
 	s.tk.MustExec("DROP TABLE IF EXISTS test.t")
 	s.tk.MustExec("DROP TABLE IF EXISTS test.t1")
@@ -252,6 +252,9 @@ func (s *mockGCSSuite) TestImportFromSelectPrivilege() {
 	s.tk.MustExec(`CREATE TABLE test.t (a INT, b INT, c INT);`)
 	s.tk.MustExec(`CREATE TABLE test.t1 (a INT, b INT, c INT);`)
 	userTk := testkit.NewTestKit(s.T(), s.store)
+	userVars := userTk.Session().GetSessionVars()
+	userVars.InMViewMaintenance = true
+	s.T().Cleanup(func() { userVars.InMViewMaintenance = false })
 	err := userTk.Session().Auth(&auth.UserIdentity{Username: "testuser", Hostname: "localhost"}, nil, nil, nil)
 	require.NoError(s.T(), err)
 	s.tk.MustExec("GRANT ALL ON test.t1 TO 'testuser'@'localhost'")

@@ -591,9 +591,9 @@ func TestNonTransactionalDMLWithMaskedShardColumn(t *testing.T) {
 		root.MustExec("grant update, delete on test.t to nt_dml")
 		root.MustExec("grant select(id, v), update, delete on test.t to nt_other_col")
 		for user, selectErr := range map[string]string{
-			"nt_none":      "[planner:1142]SELECT command denied to user 'nt_none'@'%' for table 't'",
-			"nt_dml":       "[planner:1142]SELECT command denied to user 'nt_dml'@'%' for table 't'",
-			"nt_other_col": "[planner:1142]SELECT command denied to user 'nt_other_col'@'%' for table 't'",
+			"nt_none":      "[planner:1143]SELECT command denied to user 'nt_none'@'%' for column 'c' in table 't'",
+			"nt_dml":       "[planner:1143]SELECT command denied to user 'nt_dml'@'%' for column 'c' in table 't'",
+			"nt_other_col": "[planner:1143]SELECT command denied to user 'nt_other_col'@'%' for column 'c' in table 't'",
 		} {
 			tk := testkit.NewTestKit(t, store)
 			require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: user, Hostname: "%"}, nil, nil, nil))

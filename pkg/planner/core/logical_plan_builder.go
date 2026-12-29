@@ -7169,11 +7169,6 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 	var authErr error
 	sessionVars := b.ctx.GetSessionVars()
 
-	del := physicalop.Delete{
-		IsMultiTable: ds.IsMultiTable,
-		IgnoreErr:    ds.IgnoreErr,
-	}.Init(b.ctx)
-
 	localResolveCtx := resolve.NewContext()
 	// deletedTables holds the tables of TableRefs that rows are deleted from.
 	deletedTables := make(map[*ast.TableName]struct{})
@@ -7290,6 +7285,10 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 			return nil, err
 		}
 	}
+	del := physicalop.Delete{
+		IsMultiTable: ds.IsMultiTable,
+		IgnoreErr:    ds.IgnoreErr,
+	}.Init(b.ctx)
 	handleColsMap := b.handleHelper.tailMap()
 	tblID2Handle, err := resolveIndicesForTblID2Handle(handleColsMap, p.Schema())
 	if err != nil {
