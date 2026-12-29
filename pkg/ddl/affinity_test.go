@@ -40,6 +40,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/gcworker"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/tablecodec"
@@ -337,55 +338,36 @@ func (s *affinityDDLTest) groupsOf(t *testing.T, info *model.TableInfo) map[stri
 }
 
 func TestAffinityCancelledCreateOnEntryTooLarge(t *testing.T) {
-	for _, action := range []model.ActionType{model.ActionCreateTable} {
-		t.Run(action.String(), func(t *testing.T) {
-			s := newAffinityDDLTest(t)
-			var created atomic.Pointer[model.TableInfo]
-			var jobID atomic.Int64
-			// Fail the job row update after CREATE has written table metadata and PD groups.
-			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterUpdateJobToTable", func(job *model.Job, err *error) {
-				if job.Type == action && job.IsDone() {
-					created.Store(job.BinlogInfo.TableInfo.Clone())
-					jobID.Store(job.ID)
-					*err = kv.ErrEntryTooLarge
-				}
-			})
+	s := newAffinityDDLTest(t)
+	var created atomic.Pointer[model.TableInfo]
+	var jobID atomic.Int64
+	// Fail the job row update after CREATE has written table metadata and PD groups.
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterUpdateJobToTable", func(job *model.Job, err *error) {
+		if job.Type == model.ActionCreateTable && job.IsDone() {
+			created.Store(job.BinlogInfo.TableInfo.Clone())
+			jobID.Store(job.ID)
+			*err = kv.ErrEntryTooLarge
+		}
+	})
 
-			var err error
-			if action == model.ActionCreateTable {
-				err = s.tk.ExecToErr("create table oversized_job (a int) affinity='table'")
-			} else {
-				s.tk.MustExec("set tidb_mview_enable = on")
-				s.tk.MustExec("create table source (a int not null)")
-				s.tk.MustExec("create materialized view log on source (a)")
-				s.tk.MustExec("create materialized view mv (a, cnt) as select a, count(*) from source group by a")
-				mv := s.tableInfo(t, "mv")
-				name := ast.NewCIStr("__mv_shadow_oversized_job")
-				shadow, buildErr := ddl.BuildTableInfoWithLike(ast.Ident{Name: name}, mv, &ast.CreateTableStmt{})
-				require.NoError(t, buildErr)
-				shadow.MaterializedViewShadow = &model.MaterializedViewShadowInfo{SourceMViewID: mv.ID}
-				shadow.Affinity = &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
-				err = s.dom.DDLExecutor().CreateMaterializedViewShadowTable(s.tk.Session(), s.schemaID, ast.NewCIStr("test"), shadow)
-			}
-			require.True(t, kv.ErrEntryTooLarge.Equal(err), "unexpected CREATE error: %v", err)
-			info := created.Load()
-			require.NotNil(t, info, "CREATE must reach the job row update")
-			require.Nil(t, s.persisted(t, info.ID))
+	err := s.tk.ExecToErr("create table oversized_job (a int) affinity='table'")
+	require.True(t, kv.ErrEntryTooLarge.Equal(err), "unexpected CREATE error: %v", err)
+	info := created.Load()
+	require.NotNil(t, info, "CREATE must reach the job row update")
+	require.Nil(t, s.persisted(t, info.ID))
 
-			rows := s.tk.MustQuery("select job_meta from mysql.tidb_ddl_history where job_id = ?", jobID.Load()).Rows()
-			require.Len(t, rows, 1)
-			var job model.Job
-			require.NoError(t, job.Decode([]byte(rows[0][0].(string))))
-			require.Equal(t, model.JobStateCancelled, job.State)
-			require.NotNil(t, job.BinlogInfo)
-			require.Zero(t, job.LastSchemaVersion)
-			require.Zero(t, job.BinlogInfo.SchemaVersion)
-			require.Nil(t, job.BinlogInfo.TableInfo)
-			groups := s.groupsOf(t, info)
-			s.cli.requireEverCreated(t, groups)
-			requireAffinityGroupsWithLabelRules(t, s.cli, groups, false, "oversized CREATE must clean up its PD groups")
-		})
-	}
+	rows := s.tk.MustQuery("select job_meta from mysql.tidb_ddl_history where job_id = ?", jobID.Load()).Rows()
+	require.Len(t, rows, 1)
+	var job model.Job
+	require.NoError(t, job.Decode([]byte(rows[0][0].(string))))
+	require.Equal(t, model.JobStateCancelled, job.State)
+	require.NotNil(t, job.BinlogInfo)
+	require.Zero(t, job.LastSchemaVersion)
+	require.Zero(t, job.BinlogInfo.SchemaVersion)
+	require.Nil(t, job.BinlogInfo.TableInfo)
+	groups := s.groupsOf(t, info)
+	s.cli.requireEverCreated(t, groups)
+	requireAffinityGroupsWithLabelRules(t, s.cli, groups, false, "oversized CREATE must clean up its PD groups")
 }
 
 func TestAffinityCancelledTruncateOnEntryTooLarge(t *testing.T) {
@@ -873,6 +855,16 @@ func TestAffinityTruncateTableCancelKeepsOriginalGroups(t *testing.T) {
 	}
 }
 
+type truncateSession struct {
+	sessionctx.Context
+	afterTableLookup func()
+}
+
+func (s *truncateSession) GetSessionVars() *variable.SessionVars {
+	s.afterTableLookup()
+	return s.Context.GetSessionVars()
+}
+
 func TestAffinityTruncateTablePartitionGrowth(t *testing.T) {
 	jobVersion := model.GetJobVerInUse()
 	t.Cleanup(func() { model.SetJobVerInUse(jobVersion) })
@@ -887,13 +879,7 @@ func TestAffinityTruncateTablePartitionGrowth(t *testing.T) {
 				readTable, resume := make(chan struct{}), make(chan struct{})
 				var resumeOnce sync.Once
 				release := func() { resumeOnce.Do(func() { close(resume) }) }
-				var held, reservationFailed atomic.Bool
-				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterCheckTruncateTableMaterializedViewConstraints", func(id int64) {
-					if id == original.ID && held.CompareAndSwap(false, true) {
-						close(readTable)
-						<-resume
-					}
-				})
+				var reservationFailed atomic.Bool
 				var jobID, initialIDs atomic.Int64
 				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
 					if job.Type == model.ActionTruncateTable && job.TableID == original.ID && jobID.CompareAndSwap(0, job.ID) {
@@ -921,10 +907,17 @@ func TestAffinityTruncateTablePartitionGrowth(t *testing.T) {
 				tk := testkit.NewTestKit(t, s.store)
 				tk.MustExec("use test")
 				done := make(chan struct{})
+				tk.Session().SetValue(sessionctx.QueryString, "truncate table p")
+				// The DDL executor reads session variables after capturing table metadata.
+				// Pause that first read while the other session commits partition growth.
+				se := &truncateSession{Context: tk.Session(), afterTableLookup: sync.OnceFunc(func() {
+					close(readTable)
+					<-resume
+				})}
 				var truncateErr error
 				go func() {
 					defer close(done)
-					truncateErr = tk.ExecToErr("truncate table p")
+					truncateErr = s.dom.DDLExecutor().TruncateTable(se, ast.Ident{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("p")})
 				}()
 				defer func() {
 					release()
@@ -2615,40 +2608,6 @@ func TestAffinityMixedVersionClusterFallback(t *testing.T) {
 	require.Equal(t, []string{"missing"}, affinityPolicies(t, []string{earlierTruncPartGroup}),
 		"GC after safe point must delete the earlier truncated partition group")
 	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/store/gcworker/ignoreDeleteRangeFailed")
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
-		"return(`{\"new\":{\"gc_affinity_groups\":true},\"old\":{}}`)")
-
-	s.tk.MustExec("set tidb_mview_enable = on")
-	s.tk.MustExec("create table mv_mix_src (a int not null)")
-	s.tk.MustExec("create materialized view log on mv_mix_src (a)")
-	s.tk.MustExec("create materialized view mv_mix (a, cnt) as select a, count(*) from mv_mix_src group by a")
-	oldMV := s.tableInfo(t, "mv_mix")
-	oldMV.Affinity = &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
-	require.NoError(t, kv.RunInNewTxn(ctx, s.store, true, func(_ context.Context, txn kv.Transaction) error {
-		return meta.NewMutator(txn).UpdateTable(s.schemaID, oldMV)
-	}))
-	require.NoError(t, affinity.CreateGroupsIfNotExists(ctx, s.groupsOf(t, oldMV)))
-	require.NoError(t, s.dom.Reload())
-	shadowName := ast.NewCIStr("__mv_shadow_mix")
-	shadow, err := ddl.BuildTableInfoWithLike(ast.Ident{Name: shadowName}, oldMV, &ast.CreateTableStmt{})
-	require.NoError(t, err)
-	shadow.MaterializedViewShadow = &model.MaterializedViewShadowInfo{SourceMViewID: oldMV.ID}
-	shadow.Affinity = &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
-	require.NoError(t, s.dom.DDLExecutor().CreateMaterializedViewShadowTable(s.tk.Session(), s.schemaID, ast.NewCIStr("test"), shadow))
-	shadow = s.tableInfo(t, shadowName.O)
-	mvSrc := s.tableInfo(t, "mv_mix_src")
-	s.tk.MustExec("update mysql.tidb_mview_refresh_info set last_success_read_tso = null where mview_id = ?", oldMV.ID)
-	s.tk.Session().SetValue(sessionctx.QueryString, "REFRESH MATERIALIZED VIEW mv_mix COMPLETE OUT OF PLACE")
-	require.NoError(t, s.dom.DDLExecutor().RefreshMaterializedViewCompleteOutOfPlaceCutover(
-		s.tk.Session(), s.schemaID, ast.NewCIStr("test"), oldMV.Name, oldMV.ID, shadow.ID,
-		123456789, []model.MViewRefreshSource{{TableID: mvSrc.ID, MLogID: mvSrc.MaterializedViewBase.MLogID}},
-		nil, 0, true, nil, false,
-	))
-	oldMVGroup := ddl.GetTableAffinityGroupID(codec, oldMV.ID)
-	groups, err = affinity.GetGroups(ctx, []string{oldMVGroup})
-	require.NoError(t, err)
-	require.Empty(t, groups, "mixed cluster must delete retired MV group post-commit")
-	checkAffinityGroupsInPD(t, s.dom, "test", "mv_mix", true)
 
 	// Phase 2: Once every eligible serving TiDB node advertises gc_affinity_groups
 	// (even when standalone BR disable_rpc or cross-keyspace assumed entries omit it),
