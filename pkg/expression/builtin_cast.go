@@ -540,14 +540,13 @@ func (c *castAsTimeFunctionClass) getFunction(ctx BuildContext, args []Expressio
 	case types.ETDuration:
 		sig = &builtinCastDurationAsTimeSig{bf}
 		sig.setPbCode(tipb.ScalarFuncSig_CastDurationAsTime)
-		// Converting TIME to a calendar date uses the statement's current date.
-		// Report the dependency before a constant argument can hide the cast.
-		if tracker, ok := ctx.(interface{ MarkTimeDependent() }); ok {
-			tracker.MarkTimeDependent()
-		}
+		markTimeDependent(ctx)
 	case types.ETJson:
 		sig = &builtinCastJSONAsTimeSig{bf}
 		sig.setPbCode(tipb.ScalarFuncSig_CastJsonAsTime)
+		// Binary JSON can carry a TIME value, even through nested JSON functions.
+		// Conservatively treat every JSON-to-date conversion as time-dependent.
+		markTimeDependent(ctx)
 	case types.ETString:
 		sig = &builtinCastStringAsTimeSig{bf}
 		sig.setPbCode(tipb.ScalarFuncSig_CastStringAsTime)
@@ -558,6 +557,14 @@ func (c *castAsTimeFunctionClass) getFunction(ctx BuildContext, args []Expressio
 		return nil, errors.Errorf("cannot cast from %s to %s", argTp, "Datetime")
 	}
 	return sig, nil
+}
+
+// markTimeDependent reports a possible dependency on the current date before
+// constant folding can hide it from materialized view validation.
+func markTimeDependent(ctx BuildContext) {
+	if tracker, ok := ctx.(interface{ MarkTimeDependent() }); ok {
+		tracker.MarkTimeDependent()
+	}
 }
 
 type castAsDurationFunctionClass struct {
