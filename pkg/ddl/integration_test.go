@@ -399,6 +399,8 @@ func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		t.Cleanup(func() { tk.MustExec("drop table if exists t") })
 		tk.MustExec("create table t (id int primary key, a int, v int, index idx_partial(v) where a > 0)")
 		tk.MustExec("insert into t values (1, 1, 10), (2, -1, 20)")
 
@@ -483,6 +485,12 @@ func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
 				other := testkit.NewTestKit(t, store)
 				tk.MustExec("use test")
 				other.MustExec("use test")
+				tk.MustExec("drop table if exists t")
+				t.Cleanup(func() {
+					cleanupTK := testkit.NewTestKit(t, store)
+					cleanupTK.MustExec("use test")
+					cleanupTK.MustExec("drop table if exists t")
+				})
 				tk.MustExec(tc.createSQL)
 				tk.MustExec("insert into t values (1, 1, 10, 'x'), (2, 0, 20, 'y')")
 
@@ -546,6 +554,8 @@ func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		t.Cleanup(func() { tk.MustExec("drop table if exists t") })
 		tk.MustExec("create table t (id int primary key, a int, v int, pad int, index idx_partial(v) where a > 0)")
 		tk.MustExec("insert into t values (1, 1, 10, 5)")
 
