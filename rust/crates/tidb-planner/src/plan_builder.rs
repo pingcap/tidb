@@ -176,6 +176,8 @@ use tidb_planner_core_operator_logicalop::sort::LogicalSort;
 use tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual;
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan};
 use tidb_planner_core_base::{PlanError, PlanIdAllocator};
+use tidb_planner_core_operator_logicalop::expand::LogicalExpand;
+use std::sync::Arc;
 
 use tidb_infoschema::table_source::TableSource;
 use handle_col_helper::{HandleColHelper, HandleColMap, HandleCols};
@@ -339,29 +341,6 @@ pub struct ProjectionField {
     /// Go `AuxiliaryColInOrderBy`: a hidden source column an ORDER BY item
     /// reads outside any aggregate.
     pub auxiliary_col_in_order_by: bool,
-}
-
-/// Go `PlanBuilder.currentBlockExpand` / `outerBlockExpand`, narrowed to the
-/// grouping-set columns the ported bodies read off a `*LogicalExpand`.
-#[derive(Clone, Debug, Default)]
-pub struct BlockExpand {
-    /// Per-column grouping marks, computed by the owning LogicalExpand.
-    pub grouping_marks: Vec<BTreeSet<u64>>,
-    /// Go's grouping-id interpretation, including NumericSet for wide ROLLUP.
-    pub grouping_mode: Option<tidb_expr::GroupingMode>,
-    /// The `Expand`'s `GID`, when one has been allocated.
-    pub grouping_id_col: Option<Column>,
-    /// The `Expand`'s `GPos`, present only when two grouping sets duplicate.
-    pub grouping_pos_col: Option<Column>,
-    /// Go `LogicalExpand.DistinctGroupByCol`: the grouping columns the block's
-    /// `ROLLUP` projected.
-    pub distinct_group_by_cols: Vec<Column>,
-    /// Go `LogicalExpand.DistinctGbyColNames`, index-parallel to
-    /// [`Self::distinct_group_by_cols`].
-    pub distinct_group_by_names: Vec<FieldName>,
-    /// Go `LogicalExpand.DistinctGbyExprs`: the ORIGINAL group-by expressions,
-    /// which [`expand::PlanBuilder::replace_grouping_func`] matches against.
-    pub distinct_group_by_exprs: Vec<Expression>,
 }
 
 /// One query-block-local Go `IndexMergeHint`, reduced to the fields used by
@@ -620,9 +599,9 @@ pub struct PlanBuilder<'a, S: TableSource> {
     /// Go `outerCTEs`.
     pub outer_ctes: Vec<OuterCte>,
     /// Go `outerBlockExpand`.
-    pub outer_block_expand: Vec<BlockExpand>,
+    pub outer_block_expand: Vec<Arc<LogicalExpand>>,
     /// Go `currentBlockExpand`.
-    pub current_block_expand: Option<BlockExpand>,
+    pub current_block_expand: Option<Arc<LogicalExpand>>,
 
     /// Go `windowSpecs map[string]*ast.WindowSpec`, keyed by the LOWER-cased
     /// window name. The value keeps the name in its written case because
@@ -985,7 +964,7 @@ pub fn constant_is_always_false(
 /// SUBQUERY half stays in [`crate::expression_rewriter`], which this does not
 /// duplicate.
 pub struct PlanScopeResolver<'a> {
-    block_expand: Option<&'a BlockExpand>,
+    block_expand: Option<&'a LogicalExpand>,
     schema: &'a Schema,
     names: &'a [FieldName],
     /// The underlying join's full schema/name slice, when the visible schema
@@ -1613,7 +1592,7 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         args: &[Expression],
     ) -> Result<tidb_expr::column_resolver::RollExpandGrouping, EvalError> {
         let expand = self.block_expand.ok_or(EvalError::InvalidGroupFuncUse)?;
-        expand.roll_expand_grouping(args)
+        expand::roll_expand_grouping(expand, args)
     }
 
     fn param_value(&self, order: usize) -> Result<tidb_datatype::Datum, EvalError> {
@@ -2446,7 +2425,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
                 .filter(|_| self.preserve_masking_dependencies.get()),
         )
         .with_state_writes(&self.pending_state_writes);
-        resolver.block_expand = self.current_block_expand.as_ref();
+        resolver.block_expand = self.current_block_expand.as_deref();
         let default_lookup = |path: &[tidb_ast::Name]| self.eval_default_expr(path, names);
         let mut resolver = resolver.with_default_lookup(&default_lookup);
         let mut direct = Vec::new();

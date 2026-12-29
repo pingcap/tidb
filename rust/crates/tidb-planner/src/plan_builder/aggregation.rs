@@ -1227,11 +1227,8 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // columns, which is what separates the super-aggregate rows.
         let mut group_by_items = group_by_items;
         if let Some(expand) = &rollup_expand {
-            if let Some(gid) = &expand.grouping_id_col {
-                group_by_items.push(Expression::Column(gid.clone()));
-            }
-            if let Some(gpos) = &expand.grouping_pos_col {
-                group_by_items.push(Expression::Column(gpos.clone()));
+            for column in [&expand.gid, &expand.gpos].into_iter().flatten() {
+                group_by_items.push(Expression::Column(Column::clone(column)));
             }
         }
 

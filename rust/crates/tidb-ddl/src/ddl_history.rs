@@ -97,14 +97,16 @@ impl DdlJobsFilter {
     }
 }
 
-/// Go `get2JobsFromTable` over `mysql.tidb_ddl_job`'s rows in job order:
-/// the first job that needs no reorganization (`not reorg order by job_id
-/// limit 1`), then the first that may (`reorg order by job_id limit 1`).
-#[must_use]
-pub fn get_2_jobs_from_table(jobs: &[tidb_model::Job]) -> Vec<tidb_model::Job> {
-    let general = jobs.iter().find(|job| !job.may_need_reorg());
-    let reorg = jobs.iter().find(|job| job.may_need_reorg());
-    general.into_iter().chain(reorg).cloned().collect()
+/// Go `get2JobsFromTable`: the first job that needs no reorganization, then
+/// the first that may.
+///
+/// # Errors
+///
+/// [`crate::ddl_job_scheduler::get_jobs_by_sql`]'s.
+pub fn get_2_jobs_from_table(se: &tidb_ddl_session::DdlSession) -> Result<Vec<Job>, tidb_terror::MysqlError> {
+    let mut jobs = crate::ddl_job_scheduler::get_jobs_by_sql(se, "not reorg order by job_id limit 1")?;
+    jobs.extend(crate::ddl_job_scheduler::get_jobs_by_sql(se, "reorg order by job_id limit 1")?);
+    Ok(jobs)
 }
 
 /// Runs `read` on a session of the DDL's pool (Go `sess.NewSession` over a
@@ -304,30 +306,6 @@ fn add_meta_history_ddl_job(job: &Job, encoded: Vec<u8>, writes: &mut Vec<Buffer
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Go `get2JobsFromTable`: the first general job and the first job that
-    /// may reorganize, each the lowest job ID of its kind, general first.
-    #[test]
-    fn get_2_jobs_from_table_takes_the_first_of_each_kind() {
-        use tidb_model::ActionType;
-        let job = |id, type_| {
-            let mut job = tidb_model::Job::default();
-            job.id = id;
-            job.type_ = type_;
-            job
-        };
-        let jobs = [
-            job(3, ActionType::ACTION_ADD_INDEX),
-            job(4, ActionType::ACTION_CREATE_TABLE),
-            job(5, ActionType::ACTION_ADD_PRIMARY_KEY),
-            job(6, ActionType::ACTION_DROP_TABLE),
-        ];
-        let ids: Vec<i64> = get_2_jobs_from_table(&jobs).iter().map(|job| job.id).collect();
-        assert_eq!(ids, [4, 3]);
-        let ids: Vec<i64> = get_2_jobs_from_table(&jobs[1..2]).iter().map(|job| job.id).collect();
-        assert_eq!(ids, [4]);
-        assert!(get_2_jobs_from_table(&[]).is_empty());
-    }
 
     /// Go `ScanHistoryDDLJobs`: without a start, the newest `limit` jobs
     /// (2048 by default); from a start, a limit is required and the scan

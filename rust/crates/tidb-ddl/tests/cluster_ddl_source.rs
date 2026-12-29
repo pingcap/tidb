@@ -495,6 +495,17 @@ fn test_manager() {
     assert!(manager.has_flashback_cluster_job(0).unwrap());
     assert!(manager.has_flashback_cluster_job(123).unwrap());
     assert!(!manager.has_flashback_cluster_job(124).unwrap());
+
+    // Go `get2JobsFromTable`: the lowest job ID of each kind, general first.
+    let two_jobs = || -> Vec<i64> {
+        tidb_ddl::ddl_history::get_2_jobs_from_table(&se).unwrap().iter().map(|job| job.id).collect()
+    };
+    assert_eq!(two_jobs(), [9998]);
+    tidb_ddl_build::session_pool::execute(&se, r#"insert into mysql.tidb_ddl_job(job_id, reorg, job_meta) values
+        (6, 0, '{"id":6}'), (5, 1, '{"id":5}'), (4, 0, '{"id":4}'), (3, 1, '{"id":3}')"#, "test", &[]).unwrap();
+    assert_eq!(two_jobs(), [4, 3]);
+    tidb_ddl_build::session_pool::execute(&se, "delete from mysql.tidb_ddl_job", "test", &[]).unwrap();
+    assert!(two_jobs().is_empty());
 }
 
 #[test]

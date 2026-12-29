@@ -1550,8 +1550,7 @@ pub fn get_index_row_count_for_stats_v2(
             }
             if full_len {
                 if index.info.as_ref().is_some_and(|info| info.read().unique) {
-                    let only_null = range.low_val.iter().all(Datum::is_null);
-                    if !only_null {
+                    if !range.is_only_null() {
                         total.add_all(1.0);
                     } else {
                         total = tidb_stats::default_row_est(index.histogram.null_count as f64);

@@ -5488,6 +5488,21 @@ fn a_connection_counts_its_packet_bytes_and_a_server_its_events() {
     assert_eq!(events("kill"), 1.0);
 }
 
+/// Go `TestSystemTimeZone` (`pkg/server/tests/commontest/tidb_test.go`): the
+/// variable is the zone the cluster was bootstrapped in. Here that is not the
+/// host's, which a node must not answer with.
+#[test]
+fn test_system_time_zone() {
+    let zone = if tidb_timeutil::infer_system_tz() == "Asia/Tokyo" { "Europe/Paris" } else { "Asia/Tokyo" };
+    tidb_timeutil::set_system_tz(zone);
+    let node = serve_node(std::time::Duration::from_secs(10));
+    let (mut client, mut reader) = client_of(node.address);
+    assert_eq!(
+        run_query(&mut client, &mut reader, "select @@system_time_zone, @@global.system_time_zone"),
+        [[zone, zone]]
+    );
+}
+
 /// Go `addQueryMetrics` labels the duration by `StmtCtx.StmtType`, which
 /// `ExecStmt.Exec` sets: a statement that does not compile is `general`, one
 /// that fails while it runs keeps its type.

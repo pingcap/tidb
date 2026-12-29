@@ -100,17 +100,8 @@ where
     }
 
     fn get_ddl_info(&self) -> Result<tidb_ddl::ddl_history::DdlInfo, String> {
-        // Go `get2JobsFromTable`: `not reorg order by job_id limit 1`, then
-        // `reorg order by job_id limit 1`.
         let jobs = tidb_ddl::ddl_history::with_pool_session(self.sess_pool.as_ref(), |se| {
-            let mut jobs =
-                tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(se, "not reorg order by job_id limit 1")
-                    .map_err(|error| error.to_string())?;
-            jobs.extend(
-                tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(se, "reorg order by job_id limit 1")
-                    .map_err(|error| error.to_string())?,
-            );
-            Ok(jobs)
+            tidb_ddl::ddl_history::get_2_jobs_from_table(se).map_err(|error| error.to_string())
         })?;
         let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
         let mut transaction = storage.begin().map_err(|error| error.to_string())?;

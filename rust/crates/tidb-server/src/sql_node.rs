@@ -742,6 +742,27 @@ impl HandleRunner {
     }
 }
 
+/// Go `setSystemTimeZoneVariable`: `@@system_time_zone` is the zone the
+/// cluster was bootstrapped in, which `mysql.tidb` holds, not this host's.
+/// `setSysTimeZoneOnce` keeps servers of one process from racing on it.
+pub(crate) fn set_system_time_zone_variable() {
+    static SET_SYS_TIME_ZONE_ONCE: std::sync::Once = std::sync::Once::new();
+    SET_SYS_TIME_ZONE_ONCE.call_once(|| match tidb_timeutil::get_system_tz() {
+        Ok(tz) => tidb_variable::sysvar::set_sys_var(tidb_vardef::sysvar::SYSTEM_TIME_ZONE, &tz),
+        Err(error) => tidb_logutil::bg_logger().error(
+            "Error getting SystemTZ, use default value instead",
+            &[
+                crate::zap_error(error.to_string()),
+                tidb_log::Field::string(
+                    "default system_time_zone",
+                    tidb_variable::sysvar::get_sys_var(tidb_vardef::sysvar::SYSTEM_TIME_ZONE)
+                        .map_or("", |definition| definition.value),
+                ),
+            ],
+        ),
+    });
+}
+
 impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
     /// Go `createServer` with its listener: [`Self::new`],
     /// [`Self::prepare_for_activation`] and [`Self::init_tidb_listener`].
@@ -762,6 +783,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         factory: Arc<F>,
         users: Arc<ConfiguredUserStore>,
     ) -> Result<Self, SqlNodeError> {
+        set_system_time_zone_variable();
         let tls =
             MysqlTlsManager::new(config).map_err(|error| SqlNodeError::Tls(error.to_string()))?;
         let tls_variables = tls.variables();

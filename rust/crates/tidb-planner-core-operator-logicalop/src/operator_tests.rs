@@ -3620,10 +3620,10 @@ fn expand_resolves_grouping_arguments_to_grouping_set_columns() {
     // The ORIGINAL group-by expressions, in the same order as the columns.
     expand.distinct_gby_exprs = vec![eq(col_expr(1), one()), col_expr(2)];
 
-    let (substituted, found) = expand.try_substitute_expr_with_grouping_set_col(&col_expr(2));
+    let (substituted, found) = expand.try_substitute_expr_with_grouping_set_col(col_expr(2));
     assert!(found);
     assert!(matches!(substituted, Expression::Column(c) if c.unique_id == 12));
-    let (unchanged, found) = expand.try_substitute_expr_with_grouping_set_col(&col_expr(9));
+    let (unchanged, found) = expand.try_substitute_expr_with_grouping_set_col(col_expr(9));
     assert!(!found);
     assert!(matches!(unchanged, Expression::Column(c) if c.unique_id == 9));
 

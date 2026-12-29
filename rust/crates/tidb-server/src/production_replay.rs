@@ -368,6 +368,8 @@ impl ReplayBackend for UnistoreConnections {
         );
         let stack = unistore_cluster_session_stack(&config, &users, None, None)
             .map_err(|error| format!("unistore stack: {error:?}"))?;
+        // Go `NewServer`.
+        crate::sql_node::set_system_time_zone_variable();
         // The harness is the server's main here: Go `go dom.ExpensiveQueryHandle().
         // SetSessionManager(svr).Run()`, which interrupts a statement past its
         // `max_execution_time`.

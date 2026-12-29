@@ -37,7 +37,8 @@ use tidb_expr::simple_expr::extract_cor_columns;
 
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher, NIL_FLAG, NOT_NIL_FLAG};
 use crate::{schema_producer, BaseLogicalPlan};
-use tidb_planner_core_base::PlanError;
+use tidb_datatype::FieldName;
+use tidb_exprctx::EvalError;
 
 /// Go `logicalop.LogicalExpand` (`logical_expand.go:32`).
 #[derive(Clone, Debug, Default)]
@@ -48,10 +49,8 @@ pub struct LogicalExpand {
     /// projection below this operator materialises even for a bare column.
     /// Their ORDER is the bit order of every grouping id.
     pub distinct_group_by_col: Vec<Column>,
-    /// Go `DistinctGbyColNames`, as bare names — `types.FieldName` is carried
-    /// by [`tidb_planner_core_base::BasePlan`] elsewhere, and this list is used only
-    /// for building output names.
-    pub distinct_gby_col_names: Vec<String>,
+    /// Go `DistinctGbyColNames`.
+    pub distinct_gby_col_names: Vec<FieldName>,
     /// Go `DistinctGbyExprs`: the ORIGINAL group-by expressions, kept so
     /// `grouping(a+b)` can be resolved back to its projected column.
     pub distinct_gby_exprs: Vec<Expression>,
@@ -79,12 +78,12 @@ pub struct LogicalExpand {
     /// variant of a hot enum.
     pub gid: Option<Box<Column>>,
     /// Go `GIDName`.
-    pub gid_name: Option<String>,
+    pub gid_name: Option<FieldName>,
     /// Go `GPos`: the generated grouping-position column, present only when two
     /// grouping sets are duplicates of each other.
     pub gpos: Option<Box<Column>>,
     /// Go `GPosName`.
-    pub gpos_name: Option<String>,
+    pub gpos_name: Option<FieldName>,
 }
 
 impl LogicalExpand {
@@ -320,16 +319,10 @@ impl LogicalExpand {
     /// Returns the substituted column and whether it was found; an unfound
     /// expression comes back unchanged, as in Go.
     #[must_use]
-    pub fn try_substitute_expr_with_grouping_set_col(
-        &self,
-        expr: &Expression,
-    ) -> (Expression, bool) {
-        match self.find_distinct_gby_expr(expr) {
-            Some(i) => (
-                Expression::Column(self.distinct_group_by_col[i].clone()),
-                true,
-            ),
-            None => (expr.clone(), false),
+    pub fn try_substitute_expr_with_grouping_set_col(&self, expr: Expression) -> (Expression, bool) {
+        match self.find_distinct_gby_expr(&expr) {
+            Some(i) => (Expression::Column(self.distinct_group_by_col[i].clone()), true),
+            None => (expr, false),
         }
     }
 
@@ -343,13 +336,13 @@ impl LogicalExpand {
     /// order by grouping(year)`, `year` has already become the grouping-set
     /// column through the first select item.
     ///
-    /// Go raises `plannererrors.ErrFieldInGroupingNotGroupBy` naming the
-    /// argument's index; that error code is not transcreated, so the message
-    /// carries the same `#index`.
+    /// # Errors
+    ///
+    /// Go `plannererrors.ErrFieldInGroupingNotGroupBy`, naming the argument.
     pub fn resolve_grouping_func_args_in_group_by(
         &self,
         grouping_func_args: &[Expression],
-    ) -> Result<Vec<Column>, PlanError> {
+    ) -> Result<Vec<Column>, EvalError> {
         let distinct_ids: BTreeSet<i64> = self
             .distinct_group_by_col
             .iter()
@@ -365,11 +358,7 @@ impl LogicalExpand {
                 Expression::Column(col) if distinct_ids.contains(&col.unique_id) => {
                     rewritten.push(col.clone());
                 }
-                _ => {
-                    return Err(PlanError::internal(format!(
-                        "ErrFieldInGroupingNotGroupBy: #{arg_idx}"
-                    )))
-                }
+                _ => return Err(EvalError::FieldInGroupingNotGroupBy(arg_idx)),
             }
         }
         Ok(rewritten)

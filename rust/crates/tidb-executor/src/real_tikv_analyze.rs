@@ -23,7 +23,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use tidb_goruntime::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tidb_mysql::errors::SqlError;
 use tidb_stats::row_sampler::get_adjusted_sample_rate;
@@ -44,76 +44,25 @@ use tidb_sqlescape::SqlArg;
 pub use crate::analyze::sample_rate_reason;
 use tidb_pdhelper::ApproximateTableCountProvider;
 
-const ANALYZE_JOB_MAX_DELTA: i64 = 10_000_000;
-const ANALYZE_JOB_DUMP_INTERVAL: Duration = Duration::from_secs(5);
 
-
+use tidb_stats::analyze_jobs::AnalyzeProgress;
 pub use tidb_stats_handle_types::analyze_jobs::{AnalyzeJobKind, AnalyzeJobLifecycle, AnalyzeJobSpec};
-
-/// Go `statistics.AnalyzeProgress`: progress writes are throttled by both a
-/// row threshold and elapsed time, while finish consumes the residual count.
-struct AnalyzeJobProgress {
-    state: Mutex<AnalyzeJobProgressState>,
-}
-
-struct AnalyzeJobProgressState {
-    last_dump: Instant,
-    delta: i64,
-}
-
-impl AnalyzeJobProgress {
-    fn started() -> Self {
-        Self {
-            state: Mutex::new(AnalyzeJobProgressState {
-                last_dump: Instant::now(),
-                delta: 0,
-            }),
-        }
-    }
-
-    fn update(&self, row_count: i64) -> i64 {
-        let mut state = self.state.lock().expect("analyze job progress lock");
-        state.delta = state.delta.saturating_add(row_count);
-        let now = Instant::now();
-        if state.delta > ANALYZE_JOB_MAX_DELTA
-            && now.duration_since(state.last_dump) > ANALYZE_JOB_DUMP_INTERVAL
-        {
-            let delta = state.delta;
-            state.delta = 0;
-            state.last_dump = now;
-            delta
-        } else {
-            0
-        }
-    }
-
-    fn start(&self) {
-        self.state
-            .lock()
-            .expect("analyze job progress lock")
-            .last_dump = Instant::now();
-    }
-
-    fn residual(&self) -> i64 {
-        self.state.lock().expect("analyze job progress lock").delta
-    }
-}
 
 pub(crate) struct AnalyzeJobHandle {
     id: Option<u64>,
-    progress: AnalyzeJobProgress,
+    progress: AnalyzeProgress,
 }
 
 impl AnalyzeJobHandle {
     pub(crate) fn pending(jobs: &dyn AnalyzeJobLifecycle, spec: &AnalyzeJobSpec) -> Self {
         Self {
             id: jobs.insert(spec),
-            progress: AnalyzeJobProgress::started(),
+            progress: AnalyzeProgress::default(),
         }
     }
 
     pub(crate) fn start(&self, jobs: &dyn AnalyzeJobLifecycle) {
-        self.progress.start();
+        self.progress.set_last_dump_time(chrono::Utc::now());
         if let Some(id) = self.id {
             jobs.start(id);
         }
@@ -131,7 +80,7 @@ impl AnalyzeJobHandle {
 
     pub(crate) fn finish(&self, jobs: &dyn AnalyzeJobLifecycle, failure: Option<&str>, kind: AnalyzeJobKind) {
         if let Some(id) = self.id {
-            jobs.finish(id, self.progress.residual(), failure, kind);
+            jobs.finish(id, self.progress.get_delta_count(), failure, kind);
         }
     }
 }
@@ -1471,8 +1420,7 @@ pub fn cluster_analyze_error(error: ClusterAnalyzeError) -> tidb_terror::MysqlEr
 mod tests {
     use super::{
         automatic_sample_rate,
-        AnalyzeJobProgress, ApproximateTableCountProvider,
-        ANALYZE_JOB_MAX_DELTA,
+        ApproximateTableCountProvider,
     };
     use std::thread;
     use std::time::Duration;
@@ -1519,20 +1467,6 @@ mod tests {
             ))
         );
     }
-
-    #[test]
-    fn analyze_job_progress_uses_go_row_and_time_gates() {
-        let progress = AnalyzeJobProgress::started();
-        progress.state.lock().unwrap().last_dump =
-            std::time::Instant::now() - Duration::from_secs(6);
-
-        assert_eq!(progress.update(ANALYZE_JOB_MAX_DELTA), 0);
-        assert_eq!(progress.update(1), ANALYZE_JOB_MAX_DELTA + 1);
-        assert_eq!(progress.residual(), 0);
-        assert_eq!(progress.update(7), 0);
-        assert_eq!(progress.residual(), 7);
-    }
-
 
     #[test]
     fn the_commit_budget_is_minted_after_the_scan_not_before_it() {

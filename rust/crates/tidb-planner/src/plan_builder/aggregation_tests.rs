@@ -714,7 +714,7 @@ fn test_grouping_marks_resolve_against_the_expands_columns() {
     let error = expand
         .resolve_grouping_func_args_in_group_by(&[Expression::Column(stranger)])
         .expect_err("a non-group-by argument is refused");
-    assert!(error.message().contains("ErrFieldInGroupingNotGroupBy"));
+    assert_eq!(error, tidb_exprctx::EvalError::FieldInGroupingNotGroupBy(0));
 }
 
 // ***** DISTINCT *****
