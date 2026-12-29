@@ -1344,6 +1344,145 @@ func (cc *clientConn) Run(ctx context.Context) {
 	}
 }
 
+<<<<<<< HEAD
+=======
+// Keep cold panic logging and error response formatting out of clientConn.Run's defer closure frame.
+//
+//go:noinline
+func (cc *clientConn) handleRunPanic(ctx context.Context, r any) {
+	logutil.Logger(ctx).Error("connection running loop panic",
+		zap.Stringer("lastSQL", getLastStmtInConn{cc}),
+		zap.String("err", fmt.Sprintf("%v", r)),
+		zap.Stack("stack"),
+	)
+	err := cc.writeError(ctx, fmt.Errorf("%v", r))
+	terror.Log(err)
+	metrics.PanicCounter.WithLabelValues(metrics.LabelSession).Inc()
+}
+
+// Keep cold read-command error classification and logging out of clientConn.Run's stack frame.
+//
+//go:noinline
+func (cc *clientConn) handleReadCommandError(ctx context.Context, err error, start time.Time, waitTimeout uint64) {
+	if terror.ErrorNotEqual(err, io.EOF) {
+		if netErr, isNetErr := errors.Cause(err).(net.Error); isNetErr && netErr.Timeout() {
+			if cc.getStatus() == connStatusWaitShutdown {
+				logutil.Logger(ctx).Info("read packet timeout because of killed connection")
+			} else {
+				idleTime := time.Since(start)
+				tidbGatewayConnID := cc.attrs[tidbGatewayAttrsConnKey]
+				cc.server.SetNormalClosedConn(keyspace.GetKeyspaceNameBySettings(), tidbGatewayConnID, "read packet timeout")
+				logutil.Logger(ctx).Info("read packet timeout, close this connection",
+					zap.Duration("idle", idleTime),
+					zap.Uint64("waitTimeout", waitTimeout),
+					zap.Error(err),
+				)
+			}
+		} else if errors.ErrorEqual(err, servererr.ErrNetPacketTooLarge) {
+			err := cc.writeError(ctx, err)
+			if err != nil {
+				terror.Log(err)
+			}
+		} else {
+			errStack := errors.ErrorStack(err)
+			if !strings.Contains(errStack, "use of closed network connection") {
+				logutil.Logger(ctx).Warn("read packet failed, close this connection",
+					zap.Error(errors.SuspendStack(err)))
+			}
+		}
+	}
+	server_metrics.DisconnectByClientWithError.Inc()
+}
+
+// Keep cold dispatch-error audit, metrics, logging, and reply handling out of clientConn.Run's stack frame.
+//
+//go:noinline
+func (cc *clientConn) handleDispatchError(ctx context.Context, cmdType byte, startTime time.Time, err error) (closeConn bool) {
+	cc.audit(context.Background(), plugin.Error) // tell the plugin API there was a dispatch error
+	if terror.ErrorEqual(err, io.EOF) {
+		cc.addQueryMetrics(cmdType, startTime, nil)
+		server_metrics.DisconnectNormal.Inc()
+		return true
+	} else if terror.ErrResultUndetermined.Equal(err) {
+		logutil.Logger(ctx).Warn("result undetermined, close this connection", zap.Error(err))
+		server_metrics.DisconnectErrorUndetermined.Inc()
+		return true
+	} else if terror.ErrCritical.Equal(err) {
+		metrics.CriticalErrorCounter.Add(1)
+		logutil.Logger(ctx).Fatal("critical error, stop the server", zap.Error(err))
+	}
+	var txnMode string
+	if ctx := cc.getCtx(); ctx != nil {
+		txnMode = ctx.GetSessionVars().GetReadableTxnMode()
+	}
+	vars := cc.getCtx().GetSessionVars()
+	for _, dbName := range metricsutil.GetDBNames(vars) {
+		metrics.ExecuteErrorCounter.WithLabelValues(metrics.ExecuteErrorToLabel(err), dbName, vars.ResourceGroupName).Inc()
+	}
+
+	if storeerr.ErrLockAcquireFailAndNoWaitSet.Equal(err) {
+		logutil.Logger(ctx).Debug("Expected error for FOR UPDATE NOWAIT", zap.Error(err))
+	} else {
+		var timestamp uint64
+		if ctx := cc.getCtx(); ctx != nil && ctx.GetSessionVars() != nil && ctx.GetSessionVars().TxnCtx != nil {
+			timestamp = ctx.GetSessionVars().TxnCtx.StartTS
+			if timestamp == 0 && ctx.GetSessionVars().TxnCtx.StaleReadTs > 0 {
+				// for state-read query.
+				timestamp = ctx.GetSessionVars().TxnCtx.StaleReadTs
+			}
+		}
+		sqlStmt := getLastStmtInConn{cc}.String()
+		if sqlStmt == `select $$` {
+			// MySQL Client sends `select $$` on connection. This is used to detect support for
+			// dollar quoted function or procedure body
+			// We suppress this here to reduce the log volume and noise.
+			//
+			// As the statement is hardcoded in MySQL, we don't need to `strings.EqualFold()` this.
+			//
+			// https://github.com/mysql/mysql-server/blob/447eb26e094b444a88c532028647e48228c3c04f/client/mysql.cc#L1288-L1292
+			logutil.Logger(ctx).Debug("command dispatched failed for `select $$`, this is expected")
+		} else {
+			logutil.Logger(ctx).Warn("command dispatched failed",
+				zap.String("connInfo", cc.String()),
+				zap.String("command", mysql.Command2Str[cmdType]),
+				zap.String("status", cc.SessionStatusToString()),
+				zap.String("sql", sqlStmt),
+				zap.String("txn_mode", txnMode),
+				zap.Uint64("timestamp", timestamp),
+				zap.String("err", errStrForLog(err, cc.ctx.GetSessionVars().EnableRedactLog)),
+			)
+		}
+	}
+	err1 := cc.writeError(ctx, err)
+	terror.Log(err1)
+	if cmdType == mysql.ComResetConnection {
+		cc.addQueryMetrics(cmdType, startTime, err)
+		server_metrics.DisconnectByClientWithError.Inc()
+		// Connection pools send COM_RESET_CONNECTION to clear session state
+		// before reuse—on return (mysql-connector-python, node-mysql2 with
+		// resetOnRelease, Rust mysql_async, MariaDB Connector/J with
+		// useResetConnection) or on checkout (.NET MySqlConnector). Unlike
+		// MySQL's in-place reset, TiDB creates a replacement session that
+		// re-verifies the account and re-runs USE <db> after resetting roles to
+		// defaults, so reset can fail with account errors or error 1044/1049.
+		//
+		// Close the connection after sending the ERR packet so defer cc.Close()
+		// runs the canonical oldCtx.Close() cleanup (releasing active
+		// transactions, row/table/advisory locks, prepared statements, temp
+		// tables, and other state) instead of leaving them on a reused socket
+		// or maintaining a parallel in-place copy of session.Close().
+		//
+		// This is safe for pools while keeping the real error visible to
+		// clients: node-mysql2, mysql_async, MariaDB Connector/J, and .NET
+		// MySqlConnector discard the connection on reset error anyway, and
+		// mysql-connector-python detects the closed socket via is_connected()
+		// ping on the next get_connection() and reconnects.
+		return true
+	}
+	return false
+}
+
+>>>>>>> d62a8227b3b (server: close connection on failed COM_RESET_CONNECTION (#75560))
 func errStrForLog(err error, redactMode string) string {
 	if redactMode != errors.RedactLogDisable {
 		// currently, only ErrParse is considered when enableRedactLog because it may contain sensitive information like
@@ -2821,7 +2960,9 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Keep the old session until both account and database restoration succeed.
+	// Keep the old session until the new one is fully initialized so handleDispatchError
+	// can still log, record metrics, and send the error before closing the connection
+	// (and defer cc.Close() cleans up the old session).
 	if err := tidbCtx.ResetConnection(ctx, oldCtx.Session, cc.dbname); err != nil {
 		tidbCtx.CloseForReset()
 		return err

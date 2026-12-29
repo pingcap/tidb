@@ -60,6 +60,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
+	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/store/mockstore/unistore"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -489,23 +490,6 @@ func newResetTestConn(t *testing.T, store kv.Storage, user string) MockConn {
 	return conn
 }
 
-func TestFailedResetConnectionDoesNotBypassPrivilege(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("CREATE TABLE test.reset_priv(id INT)")
-	tk.MustExec("CREATE USER 'reset_priv'@'localhost'")
-	conn := newResetTestConn(t, store, "reset_priv")
-	old := conn.Context()
-	checkDenied := func() {
-		testkit.NewTestKitWithSession(t, store, conn.Context().Session).MustGetErrCode("SELECT * FROM test.reset_priv", mysql.ErrTableaccessDenied)
-	}
-	checkDenied()
-	tk.MustExec("DROP USER 'reset_priv'@'localhost'")
-	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
-	require.Same(t, old, conn.Context())
-	checkDenied()
-}
-
 func TestResetConnectionKeepsAuthenticatedAccount(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -541,22 +525,21 @@ func TestResetConnectionKeepsAuthPluginPrivileges(t *testing.T) {
 	tk.MustExec("CREATE USER 'reset_plugin'@'localhost' IDENTIFIED WITH 'reset_plugin'")
 	tk.MustExec("GRANT SELECT, RESTRICTED_TABLES_ADMIN ON *.* TO 'reset_plugin'@'localhost'")
 	conn := newResetTestConn(t, store, "reset_plugin")
+	conn2 := newResetTestConn(t, store, "reset_plugin")
 	ctx := context.Background()
 	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "metrics_schema"...)))
+	require.NoError(t, conn2.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "test"...)))
 	// Changing the login plugin only affects future logins.
 	tk.MustExec("ALTER USER 'reset_plugin'@'localhost' IDENTIFIED WITH 'mysql_native_password'")
 
 	// Under SEM, restoring metrics_schema must consult the plugin's dynamic privilege check.
 	sem.Enable()
 	t.Cleanup(sem.Disable)
-	old := conn.Context()
 	err := conn.Dispatch(ctx, []byte{mysql.ComResetConnection})
 	require.True(t, exeerrors.ErrDBaccessDenied.Equal(err), "unexpected reset result: %v", err)
-	require.Same(t, old, conn.Context())
 
-	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "test"...)))
-	require.NoError(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}))
-	client := testkit.NewTestKitWithSession(t, store, conn.Context().Session)
+	require.NoError(t, conn2.Dispatch(ctx, []byte{mysql.ComResetConnection}))
+	client := testkit.NewTestKitWithSession(t, store, conn2.Context().Session)
 	client.MustGetErrCode("SELECT * FROM reset_plugin", mysql.ErrTableaccessDenied)
 	client.MustGetErrCode("USE metrics_schema", mysql.ErrDBaccessDenied)
 }
@@ -576,29 +559,12 @@ func TestResetConnectionKeepsMemoryPool(t *testing.T) {
 	require.NoError(t, err)
 
 	// Check the original entry directly, even if asynchronous cleanup has already removed it.
-	tk.MustExec("ALTER USER 'reset_pool'@'localhost' ACCOUNT LOCK")
-	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
-	require.True(t, arb.RestartEntryByContext(pool, nil))
-	arb.ResetRootPoolByID(id, 0, false)
-
-	tk.MustExec("ALTER USER 'reset_pool'@'localhost' ACCOUNT UNLOCK")
 	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
 	require.True(t, arb.RestartEntryByContext(pool, nil))
 	arb.ResetRootPoolByID(id, 0, false)
 
 	conn.Close()
 	require.False(t, arb.RestartEntryByContext(pool, nil))
-}
-
-func TestResetConnectionRejectsLockedAccount(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("CREATE USER 'reset_lock'@'localhost'")
-	conn := newResetTestConn(t, store, "reset_lock")
-	old := conn.Context()
-	tk.MustExec("ALTER USER 'reset_lock'@'localhost' ACCOUNT LOCK")
-	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
-	require.Same(t, old, conn.Context())
 }
 
 func TestResetConnectionChecksAutoLock(t *testing.T) {
@@ -608,19 +574,18 @@ func TestResetConnectionChecksAutoLock(t *testing.T) {
 	// Re-matching the authenticated host '%' as a client address would select '_'.
 	tk.MustExec("CREATE USER 'reset_auto'@'_'")
 	conn := newResetTestConn(t, store, "reset_auto")
+	conn2 := newResetTestConn(t, store, "reset_auto")
 
 	// Update storage without refreshing the privilege cache to simulate a delayed notification.
 	tk.MustExec("UPDATE mysql.user SET user_attributes = JSON_SET(user_attributes, '$.Password_locking.failed_login_count', 1) WHERE user = 'reset_auto' AND host = '%'")
 	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
 	tk.MustQuery("SELECT user_attributes->>'$.Password_locking.failed_login_count' FROM mysql.user WHERE user = 'reset_auto' AND host = '%'").Check(testkit.Rows("1"))
 	tk.MustExec("UPDATE mysql.user SET user_attributes = JSON_SET(user_attributes, '$.Password_locking.auto_account_locked', 'Y') WHERE user = 'reset_auto' AND host = '%'")
-	old := conn.Context()
-	checkResetFailure := func(cause string) {
+	checkResetFailure := func(conn MockConn, cause string) {
 		t.Helper()
 		core, logs := observer.New(zap.WarnLevel)
 		ctx := logutil.WithLogger(context.Background(), zap.New(core))
 		require.EqualError(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}), "Could not reset connection")
-		require.Same(t, old, conn.Context())
 		entries := logs.FilterMessage("account verification failed during connection reset").All()
 		require.Len(t, entries, 1)
 		fields := entries[0].ContextMap()
@@ -629,11 +594,11 @@ func TestResetConnectionChecksAutoLock(t *testing.T) {
 		require.Contains(t, fields["error"], cause)
 		require.NotContains(t, fmt.Sprint(fields), "secret-lock-value")
 	}
-	checkResetFailure("Account is blocked")
+	checkResetFailure(conn, "Account is blocked")
 
 	// A timestamp parse error includes the raw value from mysql.user.
 	tk.MustExec("UPDATE mysql.user SET user_attributes = JSON_SET(user_attributes, '$.Password_locking.auto_locked_last_changed', 'secret-lock-value') WHERE user = 'reset_auto' AND host = '%'")
-	checkResetFailure("invalid password lock timestamp")
+	checkResetFailure(conn2, "invalid password lock timestamp")
 }
 
 func TestResetConnectionWithLockedUserRow(t *testing.T) {
@@ -680,10 +645,289 @@ func TestResetConnectionRestoreDBFailure(t *testing.T) {
 	conn := newResetTestConn(t, store, "reset_db")
 	ctx := context.Background()
 	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "test"...)))
-	old := conn.Context()
 	tk.MustExec("REVOKE SELECT ON test.* FROM 'reset_db'@'localhost'")
 	require.Error(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}))
-	require.Same(t, old, conn.Context())
+}
+
+func newRunningResetTestConn(t *testing.T, store kv.Storage, user string) (*Server, *clientConn, net.Conn) {
+	t.Helper()
+	srv := CreateMockServer(t, store)
+	srv.health.Store(true)
+	t.Cleanup(srv.Close)
+
+	clientPipe, serverPipe := net.Pipe()
+	cc := srv.newConn(serverPipe)
+	cc.capability = mysql.ClientProtocol41
+	cc.user = user
+	cc.peerHost = "localhost"
+
+	extensions, err := extension.GetExtensions()
+	require.NoError(t, err)
+	tc, err := srv.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, "", nil, extensions.NewSessionExtensions())
+	require.NoError(t, err)
+	cc.SetCtx(tc)
+	tc.Session.SetSessionManager(srv)
+	tc.Session.GetSessionVars().ConnectionInfo = cc.connectInfo()
+	require.NoError(t, tc.Auth(&auth.UserIdentity{Username: user, Hostname: "localhost"}, nil, nil, nil))
+	require.True(t, srv.registerConn(cc))
+	cc.pkt.StartReadLoop()
+
+	t.Cleanup(func() {
+		_ = clientPipe.Close()
+		_ = cc.Close()
+	})
+	return srv, cc, clientPipe
+}
+
+func startResetTestRun(ctx context.Context, t *testing.T, cc *clientConn, clientPipe net.Conn) <-chan struct{} {
+	t.Helper()
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		cc.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		_ = clientPipe.Close()
+		_ = cc.Close()
+		select {
+		case <-runDone:
+		case <-time.After(3 * time.Second):
+			t.Error("timed out waiting for clientConn.Run to exit")
+		}
+	})
+	return runDone
+}
+
+func writeMySQLCommandPacket(t *testing.T, conn net.Conn, payload []byte) {
+	t.Helper()
+	require.NoError(t, conn.SetWriteDeadline(time.Now().Add(3*time.Second)))
+	pkt := make([]byte, 4+len(payload))
+	pkt[0] = byte(len(payload))
+	pkt[1] = byte(len(payload) >> 8)
+	pkt[2] = byte(len(payload) >> 16)
+	pkt[3] = 0
+	copy(pkt[4:], payload)
+	_, err := conn.Write(pkt)
+	require.NoError(t, err)
+}
+
+func readMySQLPacket(t *testing.T, conn net.Conn) []byte {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+	var header [4]byte
+	_, err := io.ReadFull(conn, header[:])
+	require.NoError(t, err)
+	length := int(header[0]) | int(header[1])<<8 | int(header[2])<<16
+	payload := make([]byte, length)
+	_, err = io.ReadFull(conn, payload)
+	require.NoError(t, err)
+	return payload
+}
+
+func waitForRunDone(t *testing.T, runDone <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-runDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for clientConn.Run to exit")
+	}
+}
+
+func requireConnClosedAndRemoved(t *testing.T, srv *Server, connID uint64, clientPipe net.Conn, runDone <-chan struct{}) {
+	t.Helper()
+	if err := clientPipe.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil && errors.Cause(err) != io.ErrClosedPipe {
+		require.NoError(t, err)
+	}
+	_, err := clientPipe.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+	waitForRunDone(t, runDone)
+	srv.rwlock.RLock()
+	_, exists := srv.clients[connID]
+	srv.rwlock.RUnlock()
+	require.False(t, exists, "expected connection %d to be removed from server clients", connID)
+}
+
+func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
+	t.Run("db restore failure", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		probe := testkit.NewTestKit(t, store)
+		probe.MustExec("CREATE DATABASE repro")
+		probe.MustExec("CREATE TABLE repro.t(id INT PRIMARY KEY, n INT)")
+		probe.MustExec("INSERT INTO repro.t VALUES (1, 10)")
+		probe.MustExec("CREATE ROLE 'rtest'")
+		probe.MustExec("GRANT SELECT, UPDATE, CREATE TEMPORARY TABLES ON repro.* TO 'rtest'")
+		probe.MustExec("CREATE USER 'holder'@'localhost'")
+		probe.MustExec("GRANT 'rtest' TO 'holder'@'localhost'")
+
+		basePreparedCount := atomic.LoadInt64(&variable.PreparedStmtCount)
+		srv, cc, clientPipe := newRunningResetTestConn(t, store, "holder")
+		holder := testkit.NewTestKitWithSession(t, store, cc.getCtx().Session)
+		holder.MustExec("SET ROLE 'rtest'")
+		holder.MustExec("USE repro")
+		cc.dbname = "repro"
+		holder.MustExec("PREPARE ps FROM 'SELECT 1'")
+		_, _, _, err := cc.getCtx().Prepare("SELECT 1")
+		require.NoError(t, err)
+		holder.MustQuery("SELECT GET_LOCK('reset_db_fail_lock', 0)").Check(testkit.Rows("1"))
+		holder.MustExec("BEGIN PESSIMISTIC")
+		holder.MustQuery("SELECT * FROM t WHERE id=1 FOR UPDATE").Check(testkit.Rows("1 10"))
+
+		probe.MustExec("BEGIN PESSIMISTIC")
+		err = probe.ExecToErr("SELECT * FROM repro.t WHERE id=1 FOR UPDATE NOWAIT")
+		require.True(t, storeerr.ErrLockAcquireFailAndNoWaitSet.Equal(err), "unexpected lock error: %v", err)
+		probe.MustExec("ROLLBACK")
+		probe.MustQuery("SELECT IS_FREE_LOCK('reset_db_fail_lock')").Check(testkit.Rows("0"))
+
+		connID := cc.connectionID
+		disconnectErrBefore := promtestutils.ToFloat64(metrics.DisconnectionCounter.WithLabelValues(metrics.LblError))
+		core, logs := observer.New(zap.WarnLevel)
+		ctx := logutil.WithLogger(context.Background(), zap.New(core))
+		runDone := startResetTestRun(ctx, t, cc, clientPipe)
+		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
+
+		pkt := readMySQLPacket(t, clientPipe)
+		require.GreaterOrEqual(t, len(pkt), 9)
+		require.Equal(t, mysql.ErrHeader, pkt[0])
+		require.Equal(t, uint16(mysql.ErrDBaccessDenied), binary.LittleEndian.Uint16(pkt[1:3]))
+
+		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
+		require.Equal(t, disconnectErrBefore+1, promtestutils.ToFloat64(metrics.DisconnectionCounter.WithLabelValues(metrics.LblError)))
+		entries := logs.FilterMessage("command dispatched failed").All()
+		require.Len(t, entries, 1)
+		fields := entries[0].ContextMap()
+		require.Equal(t, mysql.Command2Str[mysql.ComResetConnection], fields["command"])
+		require.Contains(t, fields["err"], "Access denied")
+
+		probe.MustExec("BEGIN PESSIMISTIC")
+		probe.MustQuery("SELECT * FROM repro.t WHERE id=1 FOR UPDATE NOWAIT").Check(testkit.Rows("1 10"))
+		probe.MustExec("ROLLBACK")
+		probe.MustQuery("SELECT IS_FREE_LOCK('reset_db_fail_lock')").Check(testkit.Rows("1"))
+		require.Equal(t, basePreparedCount, atomic.LoadInt64(&variable.PreparedStmtCount))
+	})
+
+	t.Run("account verification failure", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		probe := testkit.NewTestKit(t, store)
+		probe.MustExec("CREATE DATABASE repro2")
+		probe.MustExec("CREATE TABLE repro2.t(id INT PRIMARY KEY, n INT)")
+		probe.MustExec("INSERT INTO repro2.t VALUES (1, 10)")
+		probe.MustExec("CREATE ROLE 'rtest2'")
+		probe.MustExec("GRANT SELECT, UPDATE, CREATE TEMPORARY TABLES ON repro2.* TO 'rtest2'")
+		probe.MustExec("CREATE USER 'holder_lock'@'localhost'")
+		probe.MustExec("GRANT 'rtest2' TO 'holder_lock'@'localhost'")
+
+		basePreparedCount := atomic.LoadInt64(&variable.PreparedStmtCount)
+		srv, cc, clientPipe := newRunningResetTestConn(t, store, "holder_lock")
+		holder := testkit.NewTestKitWithSession(t, store, cc.getCtx().Session)
+		holder.MustExec("SET ROLE 'rtest2'")
+		holder.MustExec("USE repro2")
+		cc.dbname = "repro2"
+		holder.MustExec("PREPARE ps2 FROM 'SELECT 1'")
+		_, _, _, err := cc.getCtx().Prepare("SELECT 1")
+		require.NoError(t, err)
+		holder.MustQuery("SELECT GET_LOCK('reset_acct_fail_lock', 0)").Check(testkit.Rows("1"))
+		holder.MustExec("BEGIN PESSIMISTIC")
+		holder.MustQuery("SELECT * FROM t WHERE id=1 FOR UPDATE").Check(testkit.Rows("1 10"))
+
+		probe.MustExec("BEGIN PESSIMISTIC")
+		err = probe.ExecToErr("SELECT * FROM repro2.t WHERE id=1 FOR UPDATE NOWAIT")
+		require.True(t, storeerr.ErrLockAcquireFailAndNoWaitSet.Equal(err), "unexpected lock error: %v", err)
+		probe.MustExec("ROLLBACK")
+		probe.MustQuery("SELECT IS_FREE_LOCK('reset_acct_fail_lock')").Check(testkit.Rows("0"))
+
+		probe.MustExec("ALTER USER 'holder_lock'@'localhost' ACCOUNT LOCK")
+		connID := cc.connectionID
+		disconnectErrBefore := promtestutils.ToFloat64(metrics.DisconnectionCounter.WithLabelValues(metrics.LblError))
+		core, logs := observer.New(zap.WarnLevel)
+		ctx := logutil.WithLogger(context.Background(), zap.New(core))
+		runDone := startResetTestRun(ctx, t, cc, clientPipe)
+		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
+
+		pkt := readMySQLPacket(t, clientPipe)
+		require.GreaterOrEqual(t, len(pkt), 9)
+		require.Equal(t, mysql.ErrHeader, pkt[0])
+		require.Equal(t, uint16(mysql.ErrUnknown), binary.LittleEndian.Uint16(pkt[1:3]))
+		require.Contains(t, string(pkt[9:]), "Could not reset connection")
+
+		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
+		require.Equal(t, disconnectErrBefore+1, promtestutils.ToFloat64(metrics.DisconnectionCounter.WithLabelValues(metrics.LblError)))
+		entries := logs.FilterMessage("command dispatched failed").All()
+		require.Len(t, entries, 1)
+		fields := entries[0].ContextMap()
+		require.Equal(t, mysql.Command2Str[mysql.ComResetConnection], fields["command"])
+		require.Contains(t, fields["err"], "Could not reset connection")
+
+		probe.MustExec("BEGIN PESSIMISTIC")
+		probe.MustQuery("SELECT * FROM repro2.t WHERE id=1 FOR UPDATE NOWAIT").Check(testkit.Rows("1 10"))
+		probe.MustExec("ROLLBACK")
+		probe.MustQuery("SELECT IS_FREE_LOCK('reset_acct_fail_lock')").Check(testkit.Rows("1"))
+		require.Equal(t, basePreparedCount, atomic.LoadInt64(&variable.PreparedStmtCount))
+	})
+
+	t.Run("table lock released on failed reset", func(t *testing.T) {
+		origTableLock := config.GetGlobalConfig().EnableTableLock
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.EnableTableLock = true
+		})
+		t.Cleanup(func() {
+			config.UpdateGlobal(func(conf *config.Config) {
+				conf.EnableTableLock = origTableLock
+			})
+		})
+
+		store := testkit.CreateMockStore(t)
+		probe := testkit.NewTestKit(t, store)
+		probe.MustExec("CREATE DATABASE repro3")
+		probe.MustExec("CREATE TABLE repro3.t(id INT PRIMARY KEY, n INT)")
+		probe.MustExec("INSERT INTO repro3.t VALUES (1, 10)")
+		probe.MustExec("CREATE USER 'holder_tlock'@'localhost'")
+		probe.MustExec("GRANT SELECT, UPDATE, LOCK TABLES ON repro3.* TO 'holder_tlock'@'localhost'")
+
+		srv, cc, clientPipe := newRunningResetTestConn(t, store, "holder_tlock")
+		holder := testkit.NewTestKitWithSession(t, store, cc.getCtx().Session)
+		holder.MustExec("LOCK TABLES repro3.t WRITE")
+		require.True(t, cc.getCtx().Session.HasLockedTables())
+
+		err := probe.ExecToErr("INSERT INTO repro3.t VALUES (2, 20)")
+		require.Error(t, err)
+
+		probe.MustExec("ALTER USER 'holder_tlock'@'localhost' ACCOUNT LOCK")
+		connID := cc.connectionID
+		runDone := startResetTestRun(context.Background(), t, cc, clientPipe)
+		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
+
+		pkt := readMySQLPacket(t, clientPipe)
+		require.GreaterOrEqual(t, len(pkt), 9)
+		require.Equal(t, mysql.ErrHeader, pkt[0])
+		require.Equal(t, uint16(mysql.ErrUnknown), binary.LittleEndian.Uint16(pkt[1:3]))
+		require.Contains(t, string(pkt[9:]), "Could not reset connection")
+
+		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
+
+		probe.MustExec("INSERT INTO repro3.t VALUES (2, 20)")
+	})
+
+	t.Run("successful reset keeps connection open", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		probe := testkit.NewTestKit(t, store)
+		probe.MustExec("CREATE USER 'holder_ok'@'localhost'")
+
+		_, cc, clientPipe := newRunningResetTestConn(t, store, "holder_ok")
+		runDone := startResetTestRun(context.Background(), t, cc, clientPipe)
+
+		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
+		pkt := readMySQLPacket(t, clientPipe)
+		require.NotEmpty(t, pkt)
+		require.Equal(t, mysql.OKHeader, pkt[0])
+
+		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComPing})
+		pkt = readMySQLPacket(t, clientPipe)
+		require.NotEmpty(t, pkt)
+		require.Equal(t, mysql.OKHeader, pkt[0])
+
+		require.NoError(t, clientPipe.Close())
+		waitForRunDone(t, runDone)
+	})
 }
 
 func TestMalformHandshakeHeader(t *testing.T) {
