@@ -1051,6 +1051,15 @@ func (do *Domain) GetKSGlobalVarAccessor(targetKS string) (variable.GlobalVarAcc
 	return mgr.GlobalVarAccessor(), nil
 }
 
+// GetKSServerInfoSyncer returns the syncer of the server info in the given keyspace.
+func (do *Domain) GetKSServerInfoSyncer(targetKS string) (*serverinfo.Syncer, error) {
+	mgr, err := do.crossKSSessMgr.GetOrCreate(targetKS, do.crossKSSessFactoryGetter)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	return mgr.ServerInfoSyncer(), nil
+}
+
 // GetKSSessPool returns the session pool for the given keyspace.
 func (do *Domain) GetKSSessPool(targetKS string) (util.DestroyableSessionPool, error) {
 	mgr, err := do.crossKSSessMgr.GetOrCreate(targetKS, do.crossKSSessFactoryGetter)

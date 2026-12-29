@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/resourcegroup"
 	"github.com/pingcap/tidb/pkg/store/driver/backoff"
@@ -773,7 +774,10 @@ func TestBuildCopTaskContext(t *testing.T) {
 		bo := backoff.NewBackofferWithVars(ctx, 3000, nil)
 		req := &kv.Request{StoreType: kv.TiDB, Tp: kv.ReqTypeTiDBKill, TiDBServerID: 1}
 		// Observe the lookup context without requiring an initialized info syncer.
-		_, _ = buildTestCopTasks(bo, nil, NewKeyRanges(nil), req, nil)
+		_, _ = buildCopTasks(bo, NewKeyRanges(nil), &buildCopTaskOpt{
+			req:            req,
+			getTiDBServers: infosync.GetAllServerInfo,
+		})
 		require.NotNil(t, discoveryCtx)
 		require.ErrorIs(t, discoveryCtx.Err(), context.Canceled)
 		deadline, ok := discoveryCtx.Deadline()
@@ -1620,6 +1624,19 @@ func TestHandleBatchCopResponse(t *testing.T) {
 	t.Run("backs off when TiKV ignores lock hints", testCoprocessorBacksOffWhenTiKVIgnoresLockHint)
 	t.Run("stops after repeated ignored lock hints", testCoprocessorStopsAfterRepeatedIgnoredLockHint)
 	t.Run("backs off once per response for ignored lock hints", testCoprocessorBacksOffOncePerResponseForIgnoredLockHints)
+	t.Run("does not retry a TiKV range error from a TiDB server", testNoRetryOfTiKVRangeErrorFromTiDB)
+}
+
+func testNoRetryOfTiKVRangeErrorFromTiDB(t *testing.T) {
+	worker := &copIteratorWorker{req: &kv.Request{StoreType: kv.TiDB}}
+	task := &copTask{storeType: kv.TiDB, ranges: NewKeyRanges(BuildKeyRanges("a", "b"))}
+	resp := &copResponse{pbResp: &coprocessor.Response{OtherError: "Request range exceeds bound"}}
+	result, err := worker.handleCopResponse(
+		backoff.NewBackofferWithVars(context.Background(), 3000, nil), &requestLockHints{},
+		&tikv.RPCContext{}, resp, nil, nil, task, 0,
+	)
+	require.ErrorContains(t, err, "Request range exceeds bound")
+	require.Nil(t, result)
 }
 
 func testCoprocessorBacksOffOncePerResponseForIgnoredLockHints(t *testing.T) {

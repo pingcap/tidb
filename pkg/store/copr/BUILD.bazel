@@ -21,6 +21,7 @@ go_library(
         "//pkg/config",
         "//pkg/ddl/placement",
         "//pkg/domain/infosync",
+        "//pkg/domain/serverinfo",
         "//pkg/errno",
         "//pkg/kv",
         "//pkg/metrics",
@@ -101,6 +102,7 @@ go_test(
     shard_count = 50,
     deps = [
         "//pkg/config",
+        "//pkg/domain/infosync",
         "//pkg/kv",
         "//pkg/resourcegroup",
         "//pkg/store/driver/backoff",
