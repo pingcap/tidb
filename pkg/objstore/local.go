@@ -38,6 +38,8 @@ import (
 const (
 	localDirPerm  os.FileMode = 0o777
 	localFilePerm os.FileMode = 0o644
+	// localCopyChunkSize is the size of the chunks in which a file is copied.
+	localCopyChunkSize int64 = 64 * 1024 * 1024
 	// LocalURIPrefix represents the local storage prefix.
 	LocalURIPrefix = "file://"
 )
@@ -371,7 +373,7 @@ func (l *LocalStorage) CopyFrom(ctx context.Context, e storeapi.Storage, spec st
 	err := linkFile(from, to)
 	if linkErr, ok := err.(*os.LinkError); ok && linkErr.Err == syscall.EXDEV {
 		// A hard link cannot cross file systems, copy the content instead.
-		return copyFile(from, to)
+		return copyFile(ctx, from, to)
 	}
 	return err
 }
@@ -386,8 +388,8 @@ func linkFile(from, to string) error {
 // copyFile copies the content of `from` to `to`. Like os.Link, it fails if `to` exists.
 // The content is written to a temporary file in the same directory first and then
 // hard linked to `to`, so `to` never holds a partial copy and a file created at `to`
-// in the meantime is not replaced.
-func copyFile(from, to string) (err error) {
+// in the meantime is not replaced. The copy stops when ctx is done.
+func copyFile(ctx context.Context, from, to string) (err error) {
 	if _, err = os.Lstat(to); err == nil {
 		return &os.LinkError{Op: "link", Old: from, New: to, Err: syscall.EEXIST}
 	} else if !os.IsNotExist(err) {
@@ -409,7 +411,7 @@ func copyFile(from, to string) (err error) {
 	defer func() {
 		_ = os.Remove(tmpPath)
 	}()
-	if _, err = io.Copy(dst, src); err != nil {
+	if err = copyContent(ctx, dst, src); err != nil {
 		_ = dst.Close()
 		return errors.Trace(err)
 	}
@@ -421,8 +423,28 @@ func copyFile(from, to string) (err error) {
 		return errors.Trace(err)
 	}
 	failpoint.InjectCall("local_copy_before_publish", to)
+	if err = ctx.Err(); err != nil {
+		return errors.Trace(err)
+	}
 	// Unlike a rename, a hard link fails if the target was created in the meantime.
 	return errors.Trace(os.Link(tmpPath, to))
+}
+
+// copyContent copies src to dst in chunks and checks ctx between the chunks,
+// so a large copy can be interrupted.
+func copyContent(ctx context.Context, dst, src *os.File) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err := io.CopyN(dst, src, localCopyChunkSize)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func pathExists(_path string) (bool, error) {

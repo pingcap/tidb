@@ -314,6 +314,24 @@ func TestLocalCopyFrom(t *testing.T) {
 	entries, err = os.ReadDir(filepath.Join(dst.Base(), "e"))
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
+
+	// A copy cancelled before it is published leaves nothing behind.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	require.NoError(t, failpoint.EnableCall(publishFailpointName, func(string) {
+		cancel()
+	}))
+	err = dst.CopyFrom(cancelCtx, src, storeapi.CopySpec{From: "a/1.sst", To: "f/cancelled.sst"})
+	require.ErrorIs(t, err, context.Canceled)
+	entries, err = os.ReadDir(filepath.Join(dst.Base(), "f"))
+	require.NoError(t, err)
+	require.Empty(t, entries)
+	// A copy with a cancelled context does not start.
+	err = dst.CopyFrom(cancelCtx, src, storeapi.CopySpec{From: "a/1.sst", To: "f/cancelled.sst"})
+	require.ErrorIs(t, err, context.Canceled)
+	entries, err = os.ReadDir(filepath.Join(dst.Base(), "f"))
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
 
 func TestWalkDirWithSoftLinkFile(t *testing.T) {
