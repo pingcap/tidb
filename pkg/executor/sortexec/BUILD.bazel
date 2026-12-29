@@ -55,11 +55,12 @@ go_test(
         "sort_spill_test.go",
         "sort_test.go",
         "sortexec_pkg_test.go",
+        "topn_sorted_prefix_test.go",
         "topn_spill_test.go",
     ],
     embed = [":sortexec"],
     flaky = True,
-    shard_count = 20,
+    shard_count = 21,
     deps = [
         "//pkg/config",
         "//pkg/executor/internal/exec",

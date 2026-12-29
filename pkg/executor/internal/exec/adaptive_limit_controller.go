@@ -153,6 +153,10 @@ type AdaptiveLimitConfig struct {
 	// lookup growth once an admitted window returns no rows.
 	NoOutputLookupBatchSize uint64
 	NoOutputLookupWindow    uint64
+	// OpenEnded means that the consumer may need rows beyond DemandRows, for example the rows that
+	// tie with the last row of a TopN over a sorted prefix. The controller then never stops by
+	// itself: only the consumer stops it.
+	OpenEnded bool
 }
 
 // AdaptiveLimitController bounds speculative work for an early-stop LIMIT.
@@ -273,6 +277,8 @@ type AdaptiveLimitController struct {
 	// lookupInNoOutputPhase suppresses productive lookup-yield adjustment until
 	// a subsequent lookup task returns rows.
 	lookupInNoOutputPhase bool
+	// openEnded is AdaptiveLimitConfig.OpenEnded.
+	openEnded bool
 	// mode selects the active admission stages.
 	mode adaptiveLimitMode
 }
@@ -346,6 +352,7 @@ func newAdaptiveLimitController(config AdaptiveLimitConfig, mode adaptiveLimitMo
 	c := &AdaptiveLimitController{
 		mode:                    mode,
 		demandRows:              demandRows,
+		openEnded:               config.OpenEnded,
 		initialOuterWindow:      initialOuterWindow,
 		maxOuterWindow:          maxOuterWindow,
 		outerWindow:             initialOuterWindow,
@@ -599,7 +606,7 @@ func (c *AdaptiveLimitController) ObserveJoinProgress(consumedRows, outputRows i
 		c.outputRows = saturatingAdd(c.outputRows, uint64(outputRows))
 	}
 	// A nested join has no LIMIT of its own; only its parent stops it.
-	if c.mode != adaptiveLimitNestedIndexJoin && c.outputRows >= c.demandRows {
+	if c.mode != adaptiveLimitNestedIndexJoin && !c.openEnded && c.outputRows >= c.demandRows {
 		c.stopLocked()
 		child := c.child
 		c.mu.Unlock()
@@ -711,7 +718,7 @@ func (c *AdaptiveLimitController) CompleteLookup(reserved, handles, rows int) {
 	c.lookupRows = saturatingAdd(c.lookupRows, uint64(rows))
 	if c.mode == adaptiveLimitDirectIndexLookup {
 		c.outputRows = saturatingAdd(c.outputRows, uint64(rows))
-		if c.outputRows >= c.demandRows {
+		if !c.openEnded && c.outputRows >= c.demandRows {
 			c.stopLocked()
 			c.mu.Unlock()
 			return
@@ -795,6 +802,16 @@ func (c *AdaptiveLimitController) Snapshot() AdaptiveLimitSnapshot {
 	}
 }
 
+// remainingDemandLocked returns the number of output rows that are still wanted. An open-ended
+// consumer may read past the demand, so it always wants a part of the demand more.
+func (c *AdaptiveLimitController) remainingDemandLocked() uint64 {
+	remaining := c.demandRows - min(c.demandRows, c.outputRows)
+	if c.openEnded {
+		remaining = max(remaining, divideAndRoundUp(c.demandRows, 8))
+	}
+	return remaining
+}
+
 func (c *AdaptiveLimitController) recomputeOuterWindowLocked() {
 	// Estimate the input needed for the remaining LIMIT from cumulative yield.
 	// The recent estimate can detect a low-yield region hidden by earlier
@@ -805,7 +822,7 @@ func (c *AdaptiveLimitController) recomputeOuterWindowLocked() {
 		// The output demand is what the parent wants in flight, not a remaining total.
 		remainingOutput = c.parentWindow
 	} else {
-		remainingOutput = c.demandRows - c.outputRows
+		remainingOutput = c.remainingDemandLocked()
 	}
 	estimatedInput := divideAndRoundUp(saturatingMultiply(remainingOutput, c.outerConsumed), c.outputRows)
 	recentConsumed, recentOutput := c.recentOuterYield.totals()
@@ -836,7 +853,7 @@ func (c *AdaptiveLimitController) recomputeLookupWindowLocked() {
 	}
 	var remainingRows uint64
 	if c.mode == adaptiveLimitDirectIndexLookup {
-		remainingRows = c.demandRows - min(c.demandRows, c.outputRows)
+		remainingRows = c.remainingDemandLocked()
 	} else {
 		lookupBuffered := c.lookupRows - min(c.lookupRows, c.outerConsumed)
 		// Use the larger visible buffer so rows already held by either stage

@@ -51,6 +51,11 @@ type PhysicalTopN struct {
 	// PrefixLen is the prefix index length (in bytes) for TiDB-side short-circuiting.
 	// If prefix index optimization is not used, this field is 0.
 	PrefixLen int
+
+	// SortedPrefix is the number of leading ByItems that the child already returns in order.
+	// When it is greater than 0, the TopN reads the first Offset+Count rows and the rest of the
+	// rows that tie with the last of them on these items, sorts what it has read and stops.
+	SortedPrefix int
 }
 
 // ExhaustPhysicalPlans4LogicalTopN exhausts PhysicalTopN plans from LogicalTopN.
@@ -60,9 +65,72 @@ func ExhaustPhysicalPlans4LogicalTopN(lt *logicalop.LogicalTopN, prop *property.
 		// so we can support preferring a specific LIMIT or TopN within one slice.
 		// For example, among all LIMIT tasks, we prefer the one pushed down to TiKV.
 		// Then we compare the preferred task from each slice by their actual cost.
-		return [][]base.PhysicalPlan{getPhysTopN(lt, prop), getPhysLimits(lt, prop)}, true, nil
+		plans := [][]base.PhysicalPlan{getPhysTopN(lt, prop), getPhysLimits(lt, prop)}
+		if sortedPrefixPlans := getPhysTopNOverSortedPrefix(lt, prop); len(sortedPrefixPlans) > 0 {
+			plans = append(plans, sortedPrefixPlans)
+		}
+		return plans, true, nil
 	}
 	return nil, true, nil
+}
+
+// maxSortedPrefixTieRows is the largest number of rows that are expected to tie on the sorted prefix
+// for which a TopN over a sorted prefix is still considered when the limit is smaller than it.
+// The tying rows are all read and kept in memory.
+const maxSortedPrefixTieRows = 1024
+
+// getPhysTopNOverSortedPrefix generates TopN plans whose child returns the rows in the order of the
+// leading ByItems only, for example `ORDER BY a, b LIMIT n` over an index on a. The TopN stops after
+// the rows that tie with the n-th row on the leading items, so the child returns about n rows
+// instead of all of them.
+func getPhysTopNOverSortedPrefix(lt *logicalop.LogicalTopN, prop *property.PhysicalProperty) []base.PhysicalPlan {
+	if len(lt.ByItems) < 2 || len(lt.PartitionBy) > 0 || lt.Count == 0 {
+		return nil
+	}
+	childStats := lt.Children()[0].StatsInfo()
+	if childStats == nil || childStats.RowCount <= 0 {
+		return nil
+	}
+	limit := float64(lt.Count + lt.Offset)
+	allTaskTypes := []property.TaskType{property.CopSingleReadTaskType, property.CopMultiReadTaskType, property.RootTaskType}
+	var ret []base.PhysicalPlan
+	// Longer prefixes leave fewer ties to read.
+	for prefix := len(lt.ByItems) - 1; prefix >= 1; prefix-- {
+		p, canPass := GetPropByOrderByItems(lt.ByItems[:prefix])
+		if !canPass {
+			continue
+		}
+		// The rows that tie with the last row are read as well. Without the number of distinct values
+		// of the prefix their number is unknown, so the plan is not generated.
+		ndv := 0.0
+		for _, item := range p.SortItems {
+			ndv = max(ndv, childStats.ColNDVs[item.Col.UniqueID])
+		}
+		if ndv <= 0 {
+			continue
+		}
+		tieRows := childStats.RowCount / ndv
+		if tieRows > max(limit, maxSortedPrefixTieRows) {
+			continue
+		}
+		expectedCnt := limit + max(tieRows-1, 0)
+		if expectedCnt >= childStats.RowCount {
+			continue
+		}
+		for _, tp := range allTaskTypes {
+			resultProp := &property.PhysicalProperty{TaskTp: tp, ExpectedCnt: expectedCnt, SortItems: p.SortItems,
+				CTEProducerStatus: prop.CTEProducerStatus, NoCopPushDown: prop.NoCopPushDown}
+			topN := PhysicalTopN{
+				ByItems:      lt.ByItems,
+				Count:        lt.Count,
+				Offset:       lt.Offset,
+				SortedPrefix: prefix,
+			}.Init(lt.SCtx(), lt.StatsInfo(), lt.QueryBlockOffset(), resultProp)
+			topN.SetSchema(lt.Schema())
+			ret = append(ret, topN)
+		}
+	}
+	return ret
 }
 
 // Init initializes PhysicalTopN.
@@ -167,6 +235,9 @@ func (p *PhysicalTopN) ExplainInfo() string {
 		if p.PrefixCol != nil {
 			fmt.Fprintf(buffer, ", prefix_col:?, prefix_len:?")
 		}
+	}
+	if p.SortedPrefix > 0 {
+		fmt.Fprintf(buffer, ", sorted_prefix:%d", p.SortedPrefix)
 	}
 	return buffer.String()
 }

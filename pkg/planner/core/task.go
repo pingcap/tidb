@@ -1271,6 +1271,11 @@ func attach2Task4PhysicalTopN(pp base.PhysicalPlan, tasks ...base.Task) base.Tas
 		}
 	}
 
+	// A TopN over a sorted prefix stops reading its child early, which only the root executor does.
+	if p.SortedPrefix > 0 {
+		return attachPlan2Task(p, t.ConvertToRootTask(p.SCtx()))
+	}
+
 	cols := make([]*expression.Column, 0, len(p.ByItems))
 	for _, item := range p.ByItems {
 		cols = append(cols, expression.ExtractColumns(item.Expr)...)

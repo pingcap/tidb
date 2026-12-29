@@ -95,10 +95,17 @@ type TopNExec struct {
 	typeCtx types.Context
 
 	RankInfo rankInfo
+
+	// AdaptiveLimitController bounds the read-ahead of the child when the TopN stops early over an
+	// input that is sorted on a prefix of the sort items. It is nil otherwise.
+	AdaptiveLimitController *exec.AdaptiveLimitController
 }
 
 // Open implements the Executor Open interface.
 func (e *TopNExec) Open(ctx context.Context) error {
+	if e.AdaptiveLimitController != nil {
+		e.AdaptiveLimitController.Reset()
+	}
 	if err := e.OpenSelf(); err != nil {
 		return err
 	}
@@ -163,6 +170,9 @@ func (e *TopNExec) OpenSelf() error {
 
 // Close implements the Executor Close interface.
 func (e *TopNExec) Close() error {
+	if e.AdaptiveLimitController != nil {
+		e.AdaptiveLimitController.Stop()
+	}
 	// `e.finishCh == nil` means that `Open` is not called.
 	if e.finishCh == nil {
 		return exec.Close(e.Children(0))
@@ -307,6 +317,10 @@ func (e *TopNExec) fetchChunks(ctx context.Context) error {
 
 	if len(e.RankInfo.TruncateKeyExprs) > 0 {
 		err := e.loadChunksUntilTotalLimitForRankTopN(ctx)
+		if e.AdaptiveLimitController != nil {
+			// No more rows are needed from the child.
+			e.AdaptiveLimitController.Stop()
+		}
 		if err != nil {
 			close(e.resultChannel)
 			return err

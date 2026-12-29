@@ -2266,6 +2266,24 @@ func exhaustPhysicalPlans4LogicalJoin(super base.LogicalPlan, prop *property.Phy
 	if prop.MPPPartitionTp == property.BroadcastType {
 		return nil, false, nil
 	}
+	if prop.HasNullsHigh() {
+		// Only the joins that return the rows in the order of their outer side keep a NULLs-high order
+		// (see property.SortItem.NullsHigh): they pass the property to the outer child unchanged.
+		// A merge join orders the rows itself and only knows the default NULL order.
+		// With a hint for another join method, the join is planned without the order and a Sort is added.
+		if prop.IndexJoinProp != nil || prop.IsFlashProp() || p.IsNAAJ() ||
+			p.PreferJoinType&(h.PreferMergeJoin|h.PreferHashJoin) != 0 {
+			return nil, true, nil
+		}
+		orderedJoins := make([]base.PhysicalPlan, 0, 4)
+		for _, join := range tryToEnumerateIndexJoin(super, prop, false) {
+			switch join.(type) {
+			case *physicalop.PhysicalIndexJoin, *physicalop.PhysicalIndexHashJoin:
+				orderedJoins = append(orderedJoins, join)
+			}
+		}
+		return orderedJoins, true, nil
+	}
 	joins := make([]base.PhysicalPlan, 0, 8)
 	// we lift the p.canPushToTiFlash check here, because we want to generate all the plans to be decided by the attachment layer.
 	if prop.IndexJoinProp == nil {

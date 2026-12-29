@@ -898,7 +898,7 @@ func (b *executorBuilder) buildLimit(v *physicalop.PhysicalLimit) exec.Executor 
 		begin:        v.Offset,
 		end:          v.Offset + v.Count,
 	}
-	b.attachAdaptiveLimitController(v, e, childExec)
+	e.adaptiveLimitController = b.buildAdaptiveLimitController(v.Offset+v.Count, false, childExec)
 
 	childSchemaLen := v.Children()[0].Schema().Len()
 	childUsedSchema := markChildrenUsedCols(v.Schema().Columns, v.Children()[0].Schema())[0]
@@ -913,25 +913,28 @@ func (b *executorBuilder) buildLimit(v *physicalop.PhysicalLimit) exec.Executor 
 	return e
 }
 
-func (b *executorBuilder) attachAdaptiveLimitController(
-	limitPlan *physicalop.PhysicalLimit, limitExec *LimitExec, childExec exec.Executor,
-) {
+// buildAdaptiveLimitController creates the controller that bounds the read-ahead of the child of an
+// operator that stops early after about demandRows rows, attaches it to the child and returns it.
+// It returns nil if the child is not eligible. openEnded means the operator may read past demandRows.
+// The operator has to Reset the controller when it opens and Stop it once it needs no more rows.
+func (b *executorBuilder) buildAdaptiveLimitController(
+	demandRows uint64, openEnded bool, childExec exec.Executor,
+) *exec.AdaptiveLimitController {
 	if !b.sctx.GetSessionVars().EnableAdaptiveLimitScan {
-		return
+		return nil
 	}
 	// Only projections may intervene between Limit and an eligible join or reader.
 	root := skipAdaptiveLimitProjections(childExec)
 	if indexJoin, ok := root.(*join.IndexLookUpJoin); ok && indexJoin != nil {
 		if !indexJoin.AdaptiveLimitEligible {
-			return
+			return nil
 		}
 		outer := skipAdaptiveLimitProjections(indexJoin.Children(0))
 		outerIndexLookup := adaptiveLimitIndexLookupCandidate(outer)
 		nestedJoins := adaptiveLimitNestedIndexJoins(outer)
 		if outerIndexLookup == nil && nestedJoins == nil && !adaptiveLimitSingleReadEligible(outer) {
-			return
+			return nil
 		}
-		demandRows := limitPlan.Offset + limitPlan.Count
 		vars := b.sctx.GetSessionVars()
 		initialOuterWindow := adaptiveLimitInitialWindow(demandRows, vars.IndexJoinBatchSize)
 		maxOuterWindow := uint64(vars.IndexJoinBatchSize) * uint64(vars.IndexLookupJoinConcurrency())
@@ -940,6 +943,7 @@ func (b *executorBuilder) attachAdaptiveLimitController(
 			config := b.buildAdaptiveLimitConfig(demandRows, outerIndexLookup)
 			config.InitialOuterWindow = initialOuterWindow
 			config.MaxOuterWindow = maxOuterWindow
+			config.OpenEnded = openEnded
 			controller = exec.NewAdaptiveLimitController(config)
 			outerIndexLookup.adaptiveLimitController = controller
 		} else {
@@ -947,10 +951,10 @@ func (b *executorBuilder) attachAdaptiveLimitController(
 				DemandRows:         demandRows,
 				InitialOuterWindow: min(initialOuterWindow, uint64(vars.MaxChunkSize)),
 				MaxOuterWindow:     maxOuterWindow,
+				OpenEnded:          openEnded,
 			})
 		}
 		indexJoin.AdaptiveLimitController = controller
-		limitExec.adaptiveLimitController = controller
 		// Each nested join keeps its parent's window supplied, so admission at the
 		// top join also bounds the lookups queued by the joins below it.
 		parent := controller
@@ -962,14 +966,15 @@ func (b *executorBuilder) attachAdaptiveLimitController(
 			}, parent)
 			nestedJoin.AdaptiveLimitController = parent
 		}
-		return
+		return controller
 	}
 
 	indexLookup := adaptiveLimitIndexLookupCandidate(root)
 	if indexLookup == nil {
-		return
+		return nil
 	}
-	config := b.buildAdaptiveLimitConfig(limitPlan.Offset+limitPlan.Count, indexLookup)
+	config := b.buildAdaptiveLimitConfig(demandRows, indexLookup)
+	config.OpenEnded = openEnded
 	if indexLookup.indexPaging {
 		vars := b.sctx.GetSessionVars()
 		batchFloor := min(uint64(vars.InitChunkSize), config.MaxLookupBatchSize)
@@ -981,7 +986,7 @@ func (b *executorBuilder) attachAdaptiveLimitController(
 	controller := exec.NewAdaptiveLimitLookupController(config)
 	indexLookup.adaptiveLimitController = controller
 	indexLookup.reportAdaptiveLimitStats = true
-	limitExec.adaptiveLimitController = controller
+	return controller
 }
 
 func (b *executorBuilder) buildAdaptiveLimitConfig(
@@ -1118,18 +1123,24 @@ func adaptiveLimitIndexLookupEligible(indexLookup *IndexLookUpExecutor) bool {
 }
 
 func adaptiveLimitIndexLookupMayNeedMergeSort(indexLookup *IndexLookUpExecutor) bool {
-	if indexLookup.partitionTableMode || len(indexLookup.groupedRanges) > 0 {
+	if indexLookup.partitionTableMode {
 		return true
 	}
 	if len(indexLookup.byItems) == 0 {
-		return false
+		return len(indexLookup.groupedRanges) > 0
 	}
 	if len(indexLookup.idxPlans) == 0 {
 		return true
 	}
 	// Correlated access can rebuild groupedRanges from GroupByColIdxs and NullsHighColIdxs in Open.
 	indexScan, ok := indexLookup.idxPlans[0].(*physicalop.PhysicalIndexScan)
-	return !ok || len(indexScan.GroupByColIdxs) > 0 || len(indexScan.NullsHighColIdxs) > 0
+	if !ok || len(indexScan.GroupByColIdxs) > 0 {
+		return true
+	}
+	// A NULLs-high order only splits the ranges into the NULL and the non-NULL part of each such
+	// column, so the merge sort opens few index scans at once. The handles it returns are admitted
+	// through the controller like those of a single scan.
+	return len(indexLookup.groupedRanges) > 0 && len(indexScan.NullsHighColIdxs) != 1
 }
 
 func (b *executorBuilder) buildPrepare(v *plannercore.Prepare) exec.Executor {
@@ -3149,6 +3160,20 @@ func (b *executorBuilder) buildTopN(v *physicalop.PhysicalTopN) exec.Executor {
 		t.RankInfo.TruncateKeyExprs = append(t.RankInfo.TruncateKeyExprs, v.PrefixCol)
 		t.RankInfo.TruncateKeyPrefixCharCounts = make([]int, 0, 1)
 		t.RankInfo.TruncateKeyPrefixCharCounts = append(t.RankInfo.TruncateKeyPrefixCharCounts, v.PrefixLen)
+	}
+	// The child returns the rows in the order of the leading sort items: stop after the rows that
+	// tie with the last needed row on them.
+	if v.SortedPrefix > 0 && v.PrefixCol == nil {
+		for _, item := range v.ByItems[:v.SortedPrefix] {
+			if _, isConst := item.Expr.(*expression.Constant); isConst {
+				continue
+			}
+			t.RankInfo.TruncateKeyExprs = append(t.RankInfo.TruncateKeyExprs, item.Expr)
+			t.RankInfo.TruncateKeyPrefixCharCounts = append(t.RankInfo.TruncateKeyPrefixCharCounts, -1)
+		}
+		if len(t.RankInfo.TruncateKeyExprs) > 0 {
+			t.AdaptiveLimitController = b.buildAdaptiveLimitController(v.Offset+v.Count, true, childExec)
+		}
 	}
 	return t
 }
