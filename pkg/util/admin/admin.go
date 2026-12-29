@@ -220,10 +220,12 @@ func iterRecords(sessCtx sessionctx.Context, retriever kv.Retriever, t table.Tab
 		return nil
 	}
 
-	logutil.BgLogger().Debug("record",
-		zap.String("startKey", redact.Key(startKey)),
-		zap.String("key", redact.Key(it.Key())),
-		zap.Binary("value", it.Value()))
+	if logutil.BgLogger().Core().Enabled(zap.DebugLevel) {
+		logutil.BgLogger().Debug("record",
+			zap.String("startKey", redact.Key(startKey)),
+			zap.String("key", redact.Key(it.Key())),
+			zap.String("value", redact.Key(it.Value())))
+	}
 	rowDecoder, err := makeRowDecoder(t, sessCtx)
 	if err != nil {
 		return err

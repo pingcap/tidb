@@ -478,7 +478,7 @@ func (f TiDBKVFilter) IsUnnecessaryKeyValue(key, value []byte, flags tikvstore.K
 			zap.Uint16("flags", uint16(flags)), zap.Stack("stack"))
 		return false, errors.Errorf(
 			"unexpected path the untouched key=%s value=%s contains PresumeKeyNotExists flag keyFlags=%v",
-			kv.Key(key).String(), kv.Key(value).String(), flags)
+			redact.Key(key), redact.Key(value), flags)
 	}
 	return isUntouchedValue, nil
 }

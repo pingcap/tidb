@@ -53,19 +53,28 @@ func run(pass *analysis.Pass) (any, error) {
 
 			valArg := call.Args[1]
 			switch zapFunc {
-			case "Stringer", "Stringers", "Binary", "ByteString", "ByteStrings", "Any", "Reflect", "Object", "Array":
-				if isKVKeyType(pass.TypesInfo.TypeOf(valArg)) {
-					pass.Reportf(
-						valArg.Pos(),
-						"avoid logging unredacted kv.Key via zap.%s; use redact.Key(...) or redact.Stringer(...)",
-						zapFunc,
-					)
+			case "Stringer", "Stringers", "Binary", "ByteString", "Any", "Reflect":
+				isKey, isSlice := classifyKVKeyType(pass.TypesInfo.TypeOf(valArg))
+				if isKey {
+					if isSlice {
+						pass.Reportf(
+							valArg.Pos(),
+							"avoid logging unredacted kv.Key slice via zap.%s; redact each key with redact.Key(...) before logging (e.g., via zap.Strings)",
+							zapFunc,
+						)
+					} else {
+						pass.Reportf(
+							valArg.Pos(),
+							"avoid logging unredacted kv.Key via zap.%s; use redact.Key(...)",
+							zapFunc,
+						)
+					}
 				}
 			case "String":
 				if isUnredactedKVKeyStringExpr(pass.TypesInfo, valArg) {
 					pass.Reportf(
 						valArg.Pos(),
-						"avoid logging unredacted kv.Key via zap.String; use redact.Key(...) or redact.String(...)",
+						"avoid logging unredacted kv.Key via zap.String; use redact.Key(...)",
 					)
 				}
 			}
@@ -99,10 +108,11 @@ func zapFieldFuncName(info *types.Info, fun ast.Expr) string {
 	return obj.Name()
 }
 
-// isKVKeyType matches kv.Key, *kv.Key, []kv.Key, []*kv.Key (resolving type aliases).
-func isKVKeyType(t types.Type) bool {
+// classifyKVKeyType reports whether t is kv.Key, *kv.Key, []kv.Key, or []*kv.Key
+// (resolving type aliases), and whether a slice layer was unwrapped.
+func classifyKVKeyType(t types.Type) (isKey bool, isSlice bool) {
 	if t == nil {
-		return false
+		return false, false
 	}
 	for {
 		t = types.Unalias(t)
@@ -110,16 +120,25 @@ func isKVKeyType(t types.Type) bool {
 		case *types.Pointer:
 			t = tt.Elem()
 		case *types.Slice:
+			isSlice = true
 			t = tt.Elem()
 		default:
 			named, ok := t.(*types.Named)
 			if !ok {
-				return false
+				return false, false
 			}
 			obj := named.Obj()
-			return obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == kvPkgPath && obj.Name() == "Key"
+			if obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == kvPkgPath && obj.Name() == "Key" {
+				return true, isSlice
+			}
+			return false, false
 		}
 	}
+}
+
+func isKVKeyType(t types.Type) bool {
+	isKey, _ := classifyKVKeyType(t)
+	return isKey
 }
 
 // isUnredactedKVKeyStringExpr detects direct string conversions of kv.Key passed
@@ -132,8 +151,8 @@ func isUnredactedKVKeyStringExpr(info *types.Info, expr ast.Expr) bool {
 		return false
 	}
 	callFun := ast.Unparen(call.Fun)
-	// string(k)
-	if ident, ok := callFun.(*ast.Ident); ok && ident.Name == "string" && len(call.Args) == 1 {
+	// string(k) (must refer to the predeclared string type, not a shadowed identifier).
+	if ident, ok := callFun.(*ast.Ident); ok && info.Uses[ident] == types.Universe.Lookup("string") && len(call.Args) == 1 {
 		return isKVKeyType(info.TypeOf(call.Args[0]))
 	}
 	sel, ok := callFun.(*ast.SelectorExpr)
@@ -154,9 +173,9 @@ func isUnredactedKVKeyStringExpr(info *types.Info, expr ast.Expr) bool {
 		return isKVKeyType(info.TypeOf(call.Args[0]))
 	case pkgPath == "strings" && (fn.Name() == "ToUpper" || fn.Name() == "ToLower") && len(call.Args) == 1:
 		return isUnredactedKVKeyStringExpr(info, call.Args[0])
-	case pkgPath == "fmt" && (fn.Name() == "Sprintf" || fn.Name() == "Sprint"):
+	case pkgPath == "fmt" && (fn.Name() == "Sprintf" || fn.Name() == "Sprint" || fn.Name() == "Sprintln"):
 		for _, arg := range call.Args {
-			if isKVKeyType(info.TypeOf(arg)) {
+			if isKVKeyType(info.TypeOf(arg)) || isUnredactedKVKeyStringExpr(info, arg) {
 				return true
 			}
 		}

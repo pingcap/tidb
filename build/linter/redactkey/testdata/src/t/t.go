@@ -32,23 +32,26 @@ type keyAlias = kv.Key
 type keySliceAlias = []kv.Key
 
 func bad(k kv.Key, ks []kv.Key, raw []byte, ka keyAlias, ksa keySliceAlias) {
-	_ = zap.Stringer("lockKey", k)                              // want `avoid logging unredacted kv\.Key via zap\.Stringer`
-	_ = zap.Stringer("lockKey", kv.Key(raw))                    // want `avoid logging unredacted kv\.Key via zap\.Stringer`
-	_ = zap.Stringers("keys", ks)                               // want `avoid logging unredacted kv\.Key via zap\.Stringers`
-	_ = zap.Binary("k", k)                                      // want `avoid logging unredacted kv\.Key via zap\.Binary`
-	_ = zap.ByteString("k", k)                                  // want `avoid logging unredacted kv\.Key via zap\.ByteString`
-	_ = zap.Any("k", k)                                         // want `avoid logging unredacted kv\.Key via zap\.Any`
-	_ = zap.Any("ka", ka)                                       // want `avoid logging unredacted kv\.Key via zap\.Any`
-	_ = zap.Reflect("k", ks)                                    // want `avoid logging unredacted kv\.Key via zap\.Reflect`
-	_ = zap.Reflect("ksa", ksa)                                 // want `avoid logging unredacted kv\.Key via zap\.Reflect`
-	_ = zap.String("k", k.String())                             // want `avoid logging unredacted kv\.Key via zap\.String`
-	_ = zap.String("k", (k.String()))                           // want `avoid logging unredacted kv\.Key via zap\.String`
-	_ = zap.String("k", string(k))                              // want `avoid logging unredacted kv\.Key via zap\.String`
-	_ = zap.String("k", (string(k)))                            // want `avoid logging unredacted kv\.Key via zap\.String`
-	_ = (zap.String)("k", string(k))                            // want `avoid logging unredacted kv\.Key via zap\.String`
-	_ = zap.String("k", hex.EncodeToString(k))                  // want `avoid logging unredacted kv\.Key via zap\.String`
-	_ = zap.String("k", strings.ToUpper(hex.EncodeToString(k))) // want `avoid logging unredacted kv\.Key via zap\.String`
-	_ = zap.String("k", fmt.Sprintf("key=%s", k))               // want `avoid logging unredacted kv\.Key via zap\.String`
+	_ = zap.Stringer("lockKey", k)                                                 // want `avoid logging unredacted kv\.Key via zap\.Stringer; use redact\.Key`
+	_ = zap.Stringer("lockKey", kv.Key(raw))                                       // want `avoid logging unredacted kv\.Key via zap\.Stringer; use redact\.Key`
+	_ = zap.Stringers("keys", ks)                                                  // want `avoid logging unredacted kv\.Key slice via zap\.Stringers; redact each key`
+	_ = zap.Binary("k", k)                                                         // want `avoid logging unredacted kv\.Key via zap\.Binary; use redact\.Key`
+	_ = zap.ByteString("k", k)                                                     // want `avoid logging unredacted kv\.Key via zap\.ByteString; use redact\.Key`
+	_ = zap.Any("k", k)                                                            // want `avoid logging unredacted kv\.Key via zap\.Any; use redact\.Key`
+	_ = zap.Any("ka", ka)                                                          // want `avoid logging unredacted kv\.Key via zap\.Any; use redact\.Key`
+	_ = zap.Reflect("k", ks)                                                       // want `avoid logging unredacted kv\.Key slice via zap\.Reflect; redact each key`
+	_ = zap.Reflect("ksa", ksa)                                                    // want `avoid logging unredacted kv\.Key slice via zap\.Reflect; redact each key`
+	_ = zap.String("k", k.String())                                                // want `avoid logging unredacted kv\.Key via zap\.String; use redact\.Key`
+	_ = zap.String("k", (k.String()))                                              // want `avoid logging unredacted kv\.Key via zap\.String; use redact\.Key`
+	_ = zap.String("k", string(k))                                                 // want `avoid logging unredacted kv\.Key via zap\.String; use redact\.Key`
+	_ = zap.String("k", (string(k)))                                               // want `avoid logging unredacted kv\.Key via zap\.String; use redact\.Key`
+	_ = (zap.String)("k", string(k))                                               // want `avoid logging unredacted kv\.Key via zap\.String; use redact\.Key`
+	_ = zap.String("k", hex.EncodeToString(k))                                     // want `avoid logging unredacted kv\.Key via zap\.String; use redact\.Key`
+	_ = zap.String("k", strings.ToUpper(hex.EncodeToString(k)))                    // want `avoid logging unredacted kv\.Key via zap\.String; use redact\.Key`
+	_ = zap.String("k", fmt.Sprintf("key=%s", k))                                  // want `avoid logging unredacted kv\.Key via zap\.String; use redact\.Key`
+	_ = zap.String("k", fmt.Sprintf("[%s, %s)", hex.EncodeToString(k), string(k))) // want `avoid logging unredacted kv\.Key via zap\.String; use redact\.Key`
+	_ = zap.String("k", fmt.Sprintf("key=%s", k.String()))                         // want `avoid logging unredacted kv\.Key via zap\.String; use redact\.Key`
+	_ = zap.String("k", fmt.Sprintln("key=", k.String()))                          // want `avoid logging unredacted kv\.Key via zap\.String; use redact\.Key`
 }
 
 func good(k kv.Key, ok otherKey, raw []byte) {
@@ -57,6 +60,8 @@ func good(k kv.Key, ok otherKey, raw []byte) {
 	_ = zap.Stringer("k", redact.Stringer("ON", k))
 	_ = zap.Stringer("other", ok)
 	_ = zap.Binary("raw", raw)
+	string := func(kv.Key) string { return "redacted" }
+	_ = zap.String("shadowed", string(k))
 	//nolint:redactkey
 	_ = zap.Stringer("intentional", k)
 }

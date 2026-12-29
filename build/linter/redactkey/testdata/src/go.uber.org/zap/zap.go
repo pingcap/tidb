@@ -31,9 +31,6 @@ func Binary(key string, val []byte) Field { return Field{} }
 // ByteString is a test stub for zap.ByteString.
 func ByteString(key string, val []byte) Field { return Field{} }
 
-// ByteStrings is a test stub for zap.ByteStrings.
-func ByteStrings(key string, vals [][]byte) Field { return Field{} }
-
 // Any is a test stub for zap.Any.
 func Any(key string, val any) Field { return Field{} }
 

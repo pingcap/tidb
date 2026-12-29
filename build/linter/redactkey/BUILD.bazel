@@ -17,6 +17,7 @@ go_test(
     name = "redactkey_test",
     timeout = "short",
     srcs = ["analyzer_test.go"],
+    data = glob(["testdata/**"]),
     embed = [":redactkey"],
     flaky = True,
     deps = [
