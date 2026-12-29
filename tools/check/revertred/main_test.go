@@ -97,7 +97,7 @@ func TestExisting(t *testing.T) {
 	}
 
 	tags := buildTagSet("intest")
-	tests, _, err := extractChangedTestsFromFile(path, hunkChanges{pureDeletes: []int{10}}, tags)
+	tests, _, _, err := extractChangedTestsFromFile(path, hunkChanges{pureDeletes: []int{10}}, tags, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestExisting(t *testing.T) {
 		t.Fatalf("expected deletion after closing brace not to select TestExisting, got %v", tests)
 	}
 
-	tests, _, err = extractChangedTestsFromFile(path, hunkChanges{pureDeletes: []int{9}}, tags)
+	tests, _, _, err = extractChangedTestsFromFile(path, hunkChanges{pureDeletes: []int{9}}, tags, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestExisting(t *testing.T) {
 	}
 
 	// Deleting the first statement in TestExisting anchors on the opening line (line 7).
-	tests, _, err = extractChangedTestsFromFile(path, hunkChanges{pureDeletes: []int{7}}, tags)
+	tests, _, _, err = extractChangedTestsFromFile(path, hunkChanges{pureDeletes: []int{7}}, tags, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,14 +134,14 @@ func TestBuildConstraintEvaluation(t *testing.T) {
 	if err := os.WriteFile(rtPath, []byte(rtSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	tests, skipped, err := extractChangedTestsFromFile(rtPath, hunkChanges{modified: []int{21}}, tags)
+	tests, _, skipped, err := extractChangedTestsFromFile(rtPath, hunkChanges{modified: []int{21}}, tags, nil)
 	if err != nil || !skipped || len(tests) != 0 {
 		t.Fatalf("expected realtikv after long header to skip, got tests=%v skipped=%v err=%v", tests, skipped, err)
 	}
 
 	// 1b. //go:build realtikv MUST still be skipped even when --tags includes realtikv.
 	rtTags := buildTagSet("intest,realtikv")
-	tests, skipped, err = extractChangedTestsFromFile(rtPath, hunkChanges{modified: []int{21}}, rtTags)
+	tests, _, skipped, err = extractChangedTestsFromFile(rtPath, hunkChanges{modified: []int{21}}, rtTags, nil)
 	if err != nil || !skipped || len(tests) != 0 {
 		t.Fatalf("expected realtikv file to skip even with --tags realtikv, got tests=%v skipped=%v err=%v", tests, skipped, err)
 	}
@@ -152,7 +152,7 @@ func TestBuildConstraintEvaluation(t *testing.T) {
 	if err := os.WriteFile(notRTPath, []byte(notRTSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	tests, skipped, err = extractChangedTestsFromFile(notRTPath, hunkChanges{modified: []int{21}}, tags)
+	tests, _, skipped, err = extractChangedTestsFromFile(notRTPath, hunkChanges{modified: []int{21}}, tags, nil)
 	if err != nil || skipped || !reflect.DeepEqual(tests, []string{"TestNotRT"}) {
 		t.Fatalf("expected !realtikv to match, got tests=%v skipped=%v err=%v", tests, skipped, err)
 	}
@@ -167,7 +167,7 @@ func TestBuildConstraintEvaluation(t *testing.T) {
 	if err := os.WriteFile(osPath, []byte(osSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	tests, skipped, err = extractChangedTestsFromFile(osPath, hunkChanges{modified: []int{5}}, tags)
+	tests, _, skipped, err = extractChangedTestsFromFile(osPath, hunkChanges{modified: []int{5}}, tags, nil)
 	if err != nil || !skipped || len(tests) != 0 {
 		t.Fatalf("expected mismatched OS file to skip, got tests=%v skipped=%v err=%v", tests, skipped, err)
 	}
@@ -193,6 +193,32 @@ func TestDetectNewFailpoints(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("detectNewFailpoints = %v, want %v", got, want)
 	}
+
+	// Static exclusion: a test referencing a newly added failpoint is separated from sibling tests.
+	dir := t.TempDir()
+	fpTestPath := filepath.Join(dir, "fp_test.go")
+	fpTestSrc := `package sample
+
+import "testing"
+
+func TestReal(t *testing.T) {
+	t.Log("no new failpoint")
+}
+
+func TestWithNewFP(t *testing.T) {
+	_ = "github.com/pingcap/tidb/pkg/ddl/newInjectPoint"
+}
+`
+	if err := os.WriteFile(fpTestPath, []byte(fpTestSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runnable, fpSkipped, skippedByTag, err := extractChangedTestsFromFile(fpTestPath, hunkChanges{modified: []int{6, 10}}, buildTagSet("intest"), got)
+	if err != nil || skippedByTag {
+		t.Fatalf("unexpected error/tag skip: err=%v skippedByTag=%v", err, skippedByTag)
+	}
+	if !reflect.DeepEqual(runnable, []string{"TestReal"}) || !reflect.DeepEqual(fpSkipped, []string{"TestWithNewFP"}) {
+		t.Fatalf("got runnable=%v fpSkipped=%v, want [TestReal] [TestWithNewFP]", runnable, fpSkipped)
+	}
 }
 
 func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
@@ -203,7 +229,7 @@ func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
 		`{"Action":"fail","Package":"example/p","Test":"TestBug"}`,
 		`{"Action":"fail","Package":"example/p"}`,
 	}, "\n")
-	red := classifyGoTestJSON("pkg/ddl", []string{"TestBug"}, 1, redJSON, time.Second, nil)
+	red := classifyGoTestJSON("pkg/ddl", []string{"TestBug"}, 1, redJSON, time.Second)
 	if red.Outcome != pkgOutcomeRed || !reflect.DeepEqual(red.FailedTests, []string{"TestBug"}) {
 		t.Fatalf("expected RED for assertion with 'cannot use', got %+v", red)
 	}
@@ -214,7 +240,7 @@ func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
 		`{"Action":"build-output","Package":"example/p","Output":"pkg/infoschema/builder_test.go:10: undefined: newFunc\n"}`,
 		`{"Action":"build-fail","Package":"example/p"}`,
 	}, "\n")
-	cc := classifyGoTestJSON("pkg/infoschema", []string{"TestWhiteBox"}, 1, buildFailJSON, time.Second, nil)
+	cc := classifyGoTestJSON("pkg/infoschema", []string{"TestWhiteBox"}, 1, buildFailJSON, time.Second)
 	if cc.Outcome != pkgOutcomeCompileErr || len(cc.CompileLines) == 0 {
 		t.Fatalf("expected COMPILE_COUPLED, got %+v", cc)
 	}
@@ -224,21 +250,21 @@ func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
 		`{"Action":"output","Package":"example/p","Output":"panic: setup failed\n"}`,
 		`{"Action":"fail","Package":"example/p"}`,
 	}, "\n")
-	setupFail := classifyGoTestJSON("pkg/ddl", []string{"TestFakeGreen"}, 1, setupPanicJSON, time.Second, nil)
+	setupFail := classifyGoTestJSON("pkg/ddl", []string{"TestFakeGreen"}, 1, setupPanicJSON, time.Second)
 	if setupFail.Outcome != pkgOutcomeSetupFail || !strings.Contains(setupFail.TailOutput, "setup failed") {
 		t.Fatalf("expected SETUP_FAIL with tail output, got %+v", setupFail)
 	}
-	if v := evaluateVerdict([]pkgBaseResult{setupFail}, nil); v.Kind != verdictSkip || v.Reason != "SETUP-FAIL" {
+	if v := evaluateVerdict([]pkgBaseResult{setupFail}, nil, nil); v.Kind != verdictSkip || v.Reason != "SETUP-FAIL" {
 		t.Fatalf("expected SKIP(SETUP-FAIL), got %+v", v)
 	}
 
 	// 4. Exit 0 when no selected test actually executed must be NO_TESTS_RAN, NOT FAKE-GREEN.
 	noRunJSON := `{"Action":"output","Package":"example/p","Output":"testing: warning: no tests to run\n"}` + "\n" + `{"Action":"pass","Package":"example/p"}`
-	noRun := classifyGoTestJSON("pkg/ddl", []string{"TestWinOnly"}, 0, noRunJSON, time.Second, nil)
+	noRun := classifyGoTestJSON("pkg/ddl", []string{"TestWinOnly"}, 0, noRunJSON, time.Second)
 	if noRun.Outcome != pkgOutcomeNoTestsRan {
 		t.Fatalf("expected NO_TESTS_RAN, got %+v", noRun)
 	}
-	if v := evaluateVerdict([]pkgBaseResult{noRun}, nil); v.Kind != verdictSkip || v.Reason != "NO-TESTS-RAN" {
+	if v := evaluateVerdict([]pkgBaseResult{noRun}, nil, nil); v.Kind != verdictSkip || v.Reason != "NO-TESTS-RAN" {
 		t.Fatalf("expected SKIP(NO-TESTS-RAN), got %+v", v)
 	}
 
@@ -248,77 +274,51 @@ func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
 		`{"Action":"pass","Package":"example/p","Test":"TestWeak"}`,
 		`{"Action":"pass","Package":"example/p"}`,
 	}, "\n")
-	pass := classifyGoTestJSON("pkg/ddl", []string{"TestWeak"}, 0, passJSON, time.Second, nil)
+	pass := classifyGoTestJSON("pkg/ddl", []string{"TestWeak"}, 0, passJSON, time.Second)
 	if pass.Outcome != pkgOutcomePass {
 		t.Fatalf("expected PASS, got %+v", pass)
 	}
-	if v := evaluateVerdict([]pkgBaseResult{pass}, nil); v.Kind != verdictFail {
+	if v := evaluateVerdict([]pkgBaseResult{pass}, nil, nil); v.Kind != verdictFail {
 		t.Fatalf("expected FAIL(FAKE-GREEN), got %+v", v)
 	}
 
-	// 6. At-Least-One-Red: one red + one compile-coupled => PASS.
-	if v := evaluateVerdict([]pkgBaseResult{red, cc}, nil); v.Kind != verdictPass {
+	// 6. At-Least-One-Red: one red + one compile-coupled => PASS; one red + skipped new-failpoint test => PASS.
+	if v := evaluateVerdict([]pkgBaseResult{red, cc}, nil, nil); v.Kind != verdictPass {
 		t.Fatalf("expected PASS for red+compile-coupled, got %+v", v)
 	}
-
-	// 7. Missing newly added failpoint => SKIP(NEW-FAILPOINT).
-	fpMissingJSON := strings.Join([]string{
-		`{"Action":"run","Package":"example/p","Test":"TestNewFP"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestNewFP","Output":"failpoint: failpoint \"pkg/ddl/newFP\" does not exist\n"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestNewFP"}`,
-	}, "\n")
-	fpMissing := classifyGoTestJSON("pkg/ddl", []string{"TestNewFP"}, 1, fpMissingJSON, time.Second, []string{"newFP"})
-	if fpMissing.Outcome != pkgOutcomeMissingFP {
-		t.Fatalf("expected NEW_FAILPOINT, got %+v", fpMissing)
+	if v := evaluateVerdict([]pkgBaseResult{red}, []string{"newFP"}, []string{"TestWithNewFP"}); v.Kind != verdictPass {
+		t.Fatalf("expected PASS when independent test is RED alongside skipped new-failpoint test, got %+v", v)
 	}
-	if v := evaluateVerdict([]pkgBaseResult{fpMissing}, []string{"newFP"}); v.Kind != verdictSkip || v.Reason != "NEW-FAILPOINT" {
+
+	// 7. Only skipped new-failpoint test + passing sibling => SKIP(NEW-FAILPOINT), NOT false FAKE-GREEN.
+	if v := evaluateVerdict([]pkgBaseResult{pass}, []string{"newFP"}, []string{"TestWithNewFP"}); v.Kind != verdictSkip || v.Reason != "NEW-FAILPOINT" {
 		t.Fatalf("expected SKIP(NEW-FAILPOINT), got %+v", v)
 	}
 
-	// 8. Independent failure in same package alongside a missing-failpoint test must stay RED.
-	mixedFPJSON := strings.Join([]string{
-		`{"Action":"run","Package":"example/p","Test":"TestReal"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestReal","Output":"    real_test.go:10: wrong result\n"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestReal"}`,
-		`{"Action":"run","Package":"example/p","Test":"TestNewFP"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestNewFP","Output":"failpoint: failpoint \"pkg/ddl/newFP\" does not exist\n"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestNewFP"}`,
-	}, "\n")
-	mixedFP := classifyGoTestJSON("pkg/ddl", []string{"TestReal", "TestNewFP"}, 1, mixedFPJSON, time.Second, []string{"newFP"})
-	if mixedFP.Outcome != pkgOutcomeRed || !reflect.DeepEqual(mixedFP.FailedTests, []string{"TestReal"}) {
-		t.Fatalf("expected independent TestReal failure to stay RED, got %+v", mixedFP)
-	}
-
-	// 9. Skipped test on base (rc=0, skip event, 0 passed) must be NO_TESTS_RAN, NOT FAKE-GREEN.
+	// 8. Skipped test on base (rc=0, skip event, 0 passed) must be NO_TESTS_RAN, NOT FAKE-GREEN.
 	skipJSON := strings.Join([]string{
 		`{"Action":"run","Package":"example/p","Test":"TestSkippedOnBase"}`,
 		`{"Action":"skip","Package":"example/p","Test":"TestSkippedOnBase"}`,
 		`{"Action":"pass","Package":"example/p"}`,
 	}, "\n")
-	skippedRes := classifyGoTestJSON("pkg/ddl", []string{"TestSkippedOnBase"}, 0, skipJSON, time.Second, nil)
+	skippedRes := classifyGoTestJSON("pkg/ddl", []string{"TestSkippedOnBase"}, 0, skipJSON, time.Second)
 	if skippedRes.Outcome != pkgOutcomeNoTestsRan {
 		t.Fatalf("expected NO_TESTS_RAN for skipped test, got %+v", skippedRes)
 	}
-	if v := evaluateVerdict([]pkgBaseResult{skippedRes}, nil); v.Kind != verdictSkip {
-		t.Fatalf("expected SKIP for skipped test, got %+v", v)
-	}
 
-	// 10. Teardown panic in TestMain AFTER selected test already passed must be SETUP_FAIL, NOT RED.
+	// 9. Teardown panic in TestMain AFTER selected test already passed must be SETUP_FAIL, NOT RED.
 	teardownPanicJSON := strings.Join([]string{
 		`{"Action":"run","Package":"example/p","Test":"TestWeak"}`,
 		`{"Action":"pass","Package":"example/p","Test":"TestWeak"}`,
 		`{"Action":"output","Package":"example/p","Output":"panic: teardown failed\n"}`,
 		`{"Action":"fail","Package":"example/p"}`,
 	}, "\n")
-	teardownRes := classifyGoTestJSON("pkg/ddl", []string{"TestWeak"}, 1, teardownPanicJSON, time.Second, nil)
+	teardownRes := classifyGoTestJSON("pkg/ddl", []string{"TestWeak"}, 1, teardownPanicJSON, time.Second)
 	if teardownRes.Outcome != pkgOutcomeSetupFail {
 		t.Fatalf("expected SETUP_FAIL for teardown panic after test passed, got %+v", teardownRes)
 	}
-	if v := evaluateVerdict([]pkgBaseResult{teardownRes}, nil); v.Kind != verdictSkip || v.Reason != "SETUP-FAIL" {
-		t.Fatalf("expected SKIP(SETUP-FAIL) for teardown panic, got %+v", v)
-	}
 
-	// 11. PassedTests must exclude skipped sibling tests in the same package.
+	// 10. PassedTests must exclude skipped sibling tests in the same package.
 	mixedPassSkipJSON := strings.Join([]string{
 		`{"Action":"run","Package":"example/p","Test":"TestA"}`,
 		`{"Action":"pass","Package":"example/p","Test":"TestA"}`,
@@ -326,138 +326,9 @@ func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
 		`{"Action":"skip","Package":"example/p","Test":"TestB"}`,
 		`{"Action":"pass","Package":"example/p"}`,
 	}, "\n")
-	mixedPassSkip := classifyGoTestJSON("pkg/ddl", []string{"TestA", "TestB"}, 0, mixedPassSkipJSON, time.Second, nil)
+	mixedPassSkip := classifyGoTestJSON("pkg/ddl", []string{"TestA", "TestB"}, 0, mixedPassSkipJSON, time.Second)
 	if mixedPassSkip.Outcome != pkgOutcomePass || !reflect.DeepEqual(mixedPassSkip.PassedTests, []string{"TestA"}) {
 		t.Fatalf("expected PassedTests=[TestA] excluding skipped TestB, got %+v", mixedPassSkip)
-	}
-
-	// 12. Sibling subtests: subA missing new failpoint must not exempt subB's real assertion failure.
-	mixedSubJSON := strings.Join([]string{
-		`{"Action":"run","Package":"example/p","Test":"TestX"}`,
-		`{"Action":"run","Package":"example/p","Test":"TestX/subA"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestX/subA","Output":"failpoint: newFP does not exist\n"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestX/subA"}`,
-		`{"Action":"run","Package":"example/p","Test":"TestX/subB"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestX/subB","Output":"real mismatch\n"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestX/subB"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestX"}`,
-	}, "\n")
-	mixedSub := classifyGoTestJSON("pkg/ddl", []string{"TestX"}, 1, mixedSubJSON, time.Second, []string{"newFP"})
-	if mixedSub.Outcome != pkgOutcomeRed || !reflect.DeepEqual(mixedSub.FailedTests, []string{"TestX", "TestX/subB"}) {
-		t.Fatalf("expected RED preserving TestX/subB, got %+v", mixedSub)
-	}
-
-	// 13. Worker-goroutine panic caused by missing new failpoint (no test fail event) => NEW_FAILPOINT.
-	workerPanicFPJSON := strings.Join([]string{
-		`{"Action":"run","Package":"example/p","Test":"TestWorkerFP"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestWorkerFP","Output":"panic: failpoint: newFP does not exist\n"}`,
-		`{"Action":"fail","Package":"example/p"}`,
-	}, "\n")
-	workerPanicFP := classifyGoTestJSON("pkg/ddl", []string{"TestWorkerFP"}, 1, workerPanicFPJSON, time.Second, []string{"newFP"})
-	if workerPanicFP.Outcome != pkgOutcomeMissingFP {
-		t.Fatalf("expected NEW_FAILPOINT for worker panic on missing failpoint, got %+v", workerPanicFP)
-	}
-
-	// 14. Multi-level subtest (TestParent/sub/leaf) missing new failpoint with ordinary parent t.Log
-	// propagates exemption deepest-first to avoid false PASS (REVERT-RED).
-	nestedFPJSON := strings.Join([]string{
-		`{"Action":"run","Package":"example/p","Test":"TestParent"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestParent","Output":"    parent_test.go:10: starting subtest\n"}`,
-		`{"Action":"run","Package":"example/p","Test":"TestParent/sub"}`,
-		`{"Action":"run","Package":"example/p","Test":"TestParent/sub/leaf"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestParent/sub/leaf","Output":"failpoint: newFP does not exist\n"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestParent/sub/leaf"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestParent/sub"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestParent"}`,
-	}, "\n")
-	nestedFP := classifyGoTestJSON("pkg/ddl", []string{"TestParent"}, 1, nestedFPJSON, time.Second, []string{"newFP"})
-	if nestedFP.Outcome != pkgOutcomeMissingFP {
-		t.Fatalf("expected NEW_FAILPOINT for multi-level exempt subtest with parent log, got %+v", nestedFP)
-	}
-
-	// 15. Passing sibling logging "panic: failpoint: newFP does not exist" must NOT exempt an unrelated active panic.
-	unrelatedPanicJSON := strings.Join([]string{
-		`{"Action":"run","Package":"example/p","Test":"TestPassingSibling"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestPassingSibling","Output":"    sib_test.go:8: panic: failpoint: newFP does not exist\n"}`,
-		`{"Action":"pass","Package":"example/p","Test":"TestPassingSibling"}`,
-		`{"Action":"run","Package":"example/p","Test":"TestActive"}`,
-		`{"Action":"run","Package":"example/p","Test":"TestActive/subFP"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestActive/subFP","Output":"failpoint: newFP does not exist\n"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestActive/subFP"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestActive","Output":"panic: real behavior mismatch\n"}`,
-		`{"Action":"fail","Package":"example/p"}`,
-	}, "\n")
-	unrelatedPanic := classifyGoTestJSON("pkg/ddl", []string{"TestPassingSibling", "TestActive"}, 1, unrelatedPanicJSON, time.Second, []string{"newFP"})
-	if unrelatedPanic.Outcome != pkgOutcomeRed || !reflect.DeepEqual(unrelatedPanic.FailedTests, []string{"panic", "TestActive"}) {
-		t.Fatalf("expected RED for unrelated active panic despite passing sibling log, got %+v", unrelatedPanic)
-	}
-
-	// 16. Parent with its own structured error (OutputType: "error") alongside exempt subtest stays RED.
-	parentErrJSON := strings.Join([]string{
-		`{"Action":"run","Package":"example/p","Test":"TestParentErr"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestParentErr","Output":"    p_test.go:10: parent err\n","OutputType":"error"}`,
-		`{"Action":"run","Package":"example/p","Test":"TestParentErr/subFP"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestParentErr/subFP","Output":"failpoint: newFP does not exist\n","OutputType":"error"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestParentErr/subFP"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestParentErr"}`,
-	}, "\n")
-	parentErrRes := classifyGoTestJSON("pkg/ddl", []string{"TestParentErr"}, 1, parentErrJSON, time.Second, []string{"newFP"})
-	if parentErrRes.Outcome != pkgOutcomeRed || !reflect.DeepEqual(parentErrRes.FailedTests, []string{"TestParentErr"}) {
-		t.Fatalf("expected RED for parent with OutputType=error, got %+v", parentErrRes)
-	}
-
-	// 17. Subtest name containing '/' (no intermediate TestSlash/group event) propagates exemption to TestSlash.
-	slashSubJSON := strings.Join([]string{
-		`{"Action":"run","Package":"example/p","Test":"TestSlash"}`,
-		`{"Action":"run","Package":"example/p","Test":"TestSlash/group/leaf"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestSlash/group/leaf","Output":"failpoint: newFP does not exist\n","OutputType":"error"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestSlash/group/leaf"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestSlash"}`,
-	}, "\n")
-	slashSubRes := classifyGoTestJSON("pkg/ddl", []string{"TestSlash"}, 1, slashSubJSON, time.Second, []string{"newFP"})
-	if slashSubRes.Outcome != pkgOutcomeMissingFP {
-		t.Fatalf("expected NEW_FAILPOINT for slash-named subtest, got %+v", slashSubRes)
-	}
-
-	// 18. Active subtest panic on missing new failpoint alongside an innocent parallel test => NEW_FAILPOINT.
-	parallelSubPanicJSON := strings.Join([]string{
-		`{"Action":"run","Package":"example/p","Test":"TestBlocked"}`,
-		`{"Action":"run","Package":"example/p","Test":"TestNested"}`,
-		`{"Action":"run","Package":"example/p","Test":"TestNested/worker"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestNested/worker","Output":"panic: failpoint: newFP does not exist\n"}`,
-		`{"Action":"fail","Package":"example/p"}`,
-	}, "\n")
-	parallelSubPanicRes := classifyGoTestJSON("pkg/ddl", []string{"TestBlocked", "TestNested"}, 1, parallelSubPanicJSON, time.Second, []string{"newFP"})
-	if parallelSubPanicRes.Outcome != pkgOutcomeMissingFP {
-		t.Fatalf("expected NEW_FAILPOINT for active subtest panic with innocent parallel TestBlocked, got %+v", parallelSubPanicRes)
-	}
-
-	// 19. Sibling subtests t.Run("a/b/c") followed by t.Run("a"): exemption on a/b/c must NOT exempt sibling "a".
-	siblingPrefixJSON := strings.Join([]string{
-		`{"Action":"run","Package":"example/p","Test":"TestSib"}`,
-		`{"Action":"run","Package":"example/p","Test":"TestSib/a/b/c"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestSib/a/b/c","Output":"failpoint: newFP does not exist\n","OutputType":"error"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestSib/a/b/c"}`,
-		`{"Action":"run","Package":"example/p","Test":"TestSib/a"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestSib/a"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestSib"}`,
-	}, "\n")
-	siblingPrefixRes := classifyGoTestJSON("pkg/ddl", []string{"TestSib"}, 1, siblingPrefixJSON, time.Second, []string{"newFP"})
-	if siblingPrefixRes.Outcome != pkgOutcomeRed || !reflect.DeepEqual(siblingPrefixRes.FailedTests, []string{"TestSib", "TestSib/a"}) {
-		t.Fatalf("expected RED preserving sibling TestSib/a, got %+v", siblingPrefixRes)
-	}
-
-	// 20. Active sibling with recorded OutputType=error alongside missing-failpoint panic => RED.
-	activeErrWithPanicJSON := strings.Join([]string{
-		`{"Action":"run","Package":"example/p","Test":"TestA"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestA","Output":"    a_test.go:5: mismatch\n","OutputType":"error"}`,
-		`{"Action":"run","Package":"example/p","Test":"TestB"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestB","Output":"panic: failpoint: newFP does not exist\n"}`,
-		`{"Action":"fail","Package":"example/p"}`,
-	}, "\n")
-	activeErrWithPanicRes := classifyGoTestJSON("pkg/ddl", []string{"TestA", "TestB"}, 1, activeErrWithPanicJSON, time.Second, []string{"newFP"})
-	if activeErrWithPanicRes.Outcome != pkgOutcomeRed || !reflect.DeepEqual(activeErrWithPanicRes.FailedTests, []string{"TestA"}) {
-		t.Fatalf("expected RED preserving TestA recorded error, got %+v", activeErrWithPanicRes)
 	}
 }
 

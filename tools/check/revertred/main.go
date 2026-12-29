@@ -48,7 +48,6 @@ const (
 	pkgOutcomePass        string      = "PASS"
 	pkgOutcomeRed         string      = "RED"
 	pkgOutcomeCompileErr  string      = "COMPILE_COUPLED"
-	pkgOutcomeMissingFP   string      = "NEW_FAILPOINT"
 	pkgOutcomeSetupFail   string      = "SETUP_FAIL"
 	pkgOutcomeNoTestsRan  string      = "NO_TESTS_RAN"
 	pkgOutcomeUnknownFail string      = "UNKNOWN_FAIL"
@@ -67,11 +66,10 @@ type hunkChanges struct {
 }
 
 type goTestEvent struct {
-	Action     string `json:"Action"`
-	Package    string `json:"Package"`
-	Test       string `json:"Test"`
-	Output     string `json:"Output"`
-	OutputType string `json:"OutputType"`
+	Action  string `json:"Action"`
+	Package string `json:"Package"`
+	Test    string `json:"Test"`
+	Output  string `json:"Output"`
 }
 
 type pkgBaseResult struct {
@@ -201,7 +199,7 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 	}()
 
 	activeTags := buildTagSet(opts.tags)
-	pkgTests, skippedBuildFiles, err := collectChangedTests(repoAbs, wtDir, baseSHA, headSHA, plan.testFiles, activeTags)
+	pkgTests, skippedBuildFiles, skippedNewFPTests, err := collectChangedTests(repoAbs, wtDir, baseSHA, headSHA, plan.testFiles, activeTags, newFailpoints)
 	if err != nil {
 		fmt.Fprintf(stderr, "extract changed tests: %v\n", err)
 		return 2
@@ -215,6 +213,11 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 		}
 	}
 	if len(pkgTests) == 0 {
+		if len(skippedNewFPTests) > 0 {
+			fmt.Fprintf(stdout, "VERDICT: %s (NEW-FAILPOINT: changed tests reference newly added failpoints %v: %v)\n",
+				verdictSkip, newFailpoints, skippedNewFPTests)
+			return 0
+		}
 		fmt.Fprintf(stdout, "VERDICT: %s (no runnable changed Test* functions; build_tag_skipped=%v)\n",
 			verdictSkip, skippedBuildFiles)
 		return 0
@@ -224,6 +227,9 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "=== Revert-Red Check: %s..%s ===\n", shortSHA(baseSHA), shortSHA(headSHA))
 	fmt.Fprintf(stdout, "Production files to revert: restore=%d remove=%d | New failpoints: %s\n",
 		len(plan.prodRestore), len(plan.prodRemove), formatListOrNone(newFailpoints))
+	if len(skippedNewFPTests) > 0 {
+		fmt.Fprintf(stdout, "Skipped tests referencing new failpoints: %v\n", skippedNewFPTests)
+	}
 
 	if opts.enableFailpoint {
 		if err := runMakeTarget(wtDir, "failpoint-enable"); err != nil {
@@ -237,7 +243,7 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 		for _, pkg := range pkgs {
 			tests := pkgTests[pkg]
 			rc, out, dur := runGoTestJSON(wtDir, pkg, tests, opts.tags, opts.timeout)
-			headRes := classifyGoTestJSON(pkg, tests, rc, out, dur, nil)
+			headRes := classifyGoTestJSON(pkg, tests, rc, out, dur)
 			fmt.Fprintf(stdout, "  [HEAD] ./%s (%s) -> rc=%d outcome=%s (%s)\n",
 				pkg, strings.Join(tests, ","), rc, headRes.Outcome, dur.Round(100*time.Millisecond))
 			if rc != 0 {
@@ -282,7 +288,7 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 	for _, pkg := range runnablePkgs {
 		tests := pkgTests[pkg]
 		rc, out, dur := runGoTestJSON(wtDir, pkg, tests, opts.tags, opts.timeout)
-		r := classifyGoTestJSON(pkg, tests, rc, out, dur, newFailpoints)
+		r := classifyGoTestJSON(pkg, tests, rc, out, dur)
 		results = append(results, r)
 		switch r.Outcome {
 		case pkgOutcomePass:
@@ -294,9 +300,6 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 		case pkgOutcomeCompileErr:
 			fmt.Fprintf(stdout, "  [BASE] ./%s -> COMPILE-COUPLED (%s): %v\n",
 				pkg, dur.Round(100*time.Millisecond), r.CompileLines)
-		case pkgOutcomeMissingFP:
-			fmt.Fprintf(stdout, "  [BASE] ./%s -> NEW-FAILPOINT (%s): %v\n",
-				pkg, dur.Round(100*time.Millisecond), newFailpoints)
 		case pkgOutcomeNoTestsRan:
 			fmt.Fprintf(stdout, "  [BASE] ./%s -> NO_TESTS_RAN (%s)\n",
 				pkg, dur.Round(100*time.Millisecond))
@@ -309,7 +312,7 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 		}
 	}
 
-	v := evaluateVerdict(results, newFailpoints)
+	v := evaluateVerdict(results, newFailpoints, skippedNewFPTests)
 	if v.Detail != "" {
 		fmt.Fprintf(stdout, "VERDICT: %s (%s: %s)\n", v.Kind, v.Reason, v.Detail)
 	} else {
@@ -517,22 +520,51 @@ func fileMatchesBuildConstraints(src []byte, activeTags map[string]bool) bool {
 	return evalTags(activeTags)
 }
 
-func extractChangedTestsFromFile(filePath string, hc hunkChanges, activeTags map[string]bool) ([]string, bool, error) {
+func funcReferencesNewFailpoint(fn *ast.FuncDecl, newFailpoints []string) bool {
+	if len(newFailpoints) == 0 || fn.Body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		lit, ok := n.(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return true
+		}
+		val, err := strconv.Unquote(lit.Value)
+		if err != nil {
+			return true
+		}
+		for _, fp := range newFailpoints {
+			if val == fp || strings.HasSuffix(val, "/"+fp) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func extractChangedTestsFromFile(filePath string, hc hunkChanges, activeTags map[string]bool, newFailpoints []string) ([]string, []string, bool, error) {
 	src, err := os.ReadFile(filePath)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	if !fileMatchesBuildConstraints(src, activeTags) {
-		return nil, true, nil
+		return nil, nil, true, nil
 	}
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, filePath, src, 0)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 
 	seen := map[string]bool{}
 	var tests []string
+	var skippedNewFP []string
 	for _, decl := range f.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Recv != nil || fn.Body == nil || !strings.HasPrefix(fn.Name.Name, "Test") {
@@ -563,33 +595,40 @@ func extractChangedTestsFromFile(filePath string, hc hunkChanges, activeTags map
 		}
 		if matched && !seen[fn.Name.Name] {
 			seen[fn.Name.Name] = true
+			if funcReferencesNewFailpoint(fn, newFailpoints) {
+				skippedNewFP = append(skippedNewFP, fn.Name.Name)
+				continue
+			}
 			tests = append(tests, fn.Name.Name)
 		}
 	}
 	sort.Strings(tests)
-	return tests, false, nil
+	sort.Strings(skippedNewFP)
+	return tests, skippedNewFP, false, nil
 }
 
-func collectChangedTests(repo, wtDir, baseSHA, headSHA string, testFiles []string, activeTags map[string]bool) (map[string][]string, []string, error) {
+func collectChangedTests(repo, wtDir, baseSHA, headSHA string, testFiles []string, activeTags map[string]bool, newFailpoints []string) (map[string][]string, []string, []string, error) {
 	pkgTestSets := map[string]map[string]bool{}
 	var skippedFiles []string
+	var skippedNewFP []string
 	for _, tf := range testFiles {
 		diff, err := gitOutput(repo, "diff", "-U0", baseSHA+".."+headSHA, "--", tf)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		hc := parseHunkChanges(diff)
 		if len(hc.modified) == 0 && len(hc.pureDeletes) == 0 {
 			continue
 		}
-		tests, skippedByTags, err := extractChangedTestsFromFile(filepath.Join(wtDir, tf), hc, activeTags)
+		tests, fpSkipped, skippedByTags, err := extractChangedTestsFromFile(filepath.Join(wtDir, tf), hc, activeTags, newFailpoints)
 		if err != nil {
-			return nil, nil, fmt.Errorf("parse %s: %w", tf, err)
+			return nil, nil, nil, fmt.Errorf("parse %s: %w", tf, err)
 		}
 		if skippedByTags {
 			skippedFiles = append(skippedFiles, tf)
 			continue
 		}
+		skippedNewFP = append(skippedNewFP, fpSkipped...)
 		if len(tests) == 0 {
 			continue
 		}
@@ -601,11 +640,12 @@ func collectChangedTests(repo, wtDir, baseSHA, headSHA string, testFiles []strin
 			pkgTestSets[pkg][tn] = true
 		}
 	}
+	sort.Strings(skippedNewFP)
 	result := make(map[string][]string, len(pkgTestSets))
 	for pkg, set := range pkgTestSets {
 		result[pkg] = sortedKeysBool(set)
 	}
-	return result, skippedFiles, nil
+	return result, skippedFiles, skippedNewFP, nil
 }
 
 func revertProductionFiles(wtDir, baseSHA string, plan diffPlan) error {
@@ -653,7 +693,7 @@ func resolveModuleAndPkg(wtDir, repoRelPkg string) (string, string) {
 	return wtAbs, "./" + repoRelPkg
 }
 
-func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut string, dur time.Duration, newFailpoints []string) pkgBaseResult {
+func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut string, dur time.Duration) pkgBaseResult {
 	res := pkgBaseResult{
 		Pkg:      pkg,
 		Tests:    selectedTests,
@@ -671,16 +711,8 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 	ranSet := map[string]bool{}
 	passedSet := map[string]bool{}
 	skippedSet := map[string]bool{}
-	activeExactSet := map[string]bool{}
-	parentOf := map[string]string{}
+	activeTopSet := map[string]bool{}
 	failedSet := map[string]bool{}
-	ownErrorSet := map[string]bool{}
-	panickingTests := map[string]bool{}
-	var testOutputs map[string][]string
-	if len(newFailpoints) > 0 {
-		testOutputs = map[string][]string{}
-	}
-	var unattributedPanicLines []string
 	hasPanic := false
 
 	for _, line := range rawLines {
@@ -707,59 +739,34 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 			case "run":
 				if ev.Test != "" && selectedSet[topTest] {
 					ranSet[topTest] = true
-					// Record the true runtime parent: the nearest slash-prefix currently active.
-					for anc := ev.Test; ; {
-						idx := strings.LastIndexByte(anc, '/')
-						if idx < 0 {
-							break
-						}
-						anc = anc[:idx]
-						if activeExactSet[anc] {
-							parentOf[ev.Test] = anc
-							break
-						}
+					if isTopSelected {
+						activeTopSet[topTest] = true
 					}
-					activeExactSet[ev.Test] = true
 				}
 			case "pass":
-				if ev.Test != "" && selectedSet[topTest] {
-					delete(activeExactSet, ev.Test)
-					if isTopSelected {
-						passedSet[topTest] = true
-					}
+				if isTopSelected {
+					passedSet[topTest] = true
+					delete(activeTopSet, topTest)
 				}
 			case "skip":
-				if ev.Test != "" && selectedSet[topTest] {
-					delete(activeExactSet, ev.Test)
-					if isTopSelected {
-						skippedSet[topTest] = true
-					}
+				if isTopSelected {
+					skippedSet[topTest] = true
+					delete(activeTopSet, topTest)
 				}
 			case "fail":
 				if ev.Test != "" && selectedSet[topTest] {
 					failedSet[ev.Test] = true
 					ranSet[topTest] = true
-					delete(activeExactSet, ev.Test)
+					if isTopSelected {
+						delete(activeTopSet, topTest)
+					}
 				}
 			case "output":
 				outLine := strings.TrimRight(ev.Output, "\r\n")
 				if outLine != "" {
 					plainLines = append(plainLines, outLine)
-					if ev.Test != "" && selectedSet[topTest] {
-						if testOutputs != nil {
-							testOutputs[ev.Test] = append(testOutputs[ev.Test], outLine)
-						}
-						if ev.OutputType == "error" && !isMissingNewFailpoint(outLine, newFailpoints) {
-							ownErrorSet[ev.Test] = true
-						}
-					}
 					if strings.Contains(outLine, "panic:") {
 						hasPanic = true
-						if ev.Test == "" {
-							unattributedPanicLines = append(unattributedPanicLines, outLine)
-						} else if selectedSet[topTest] {
-							panickingTests[ev.Test] = true
-						}
 					}
 				}
 			}
@@ -769,7 +776,6 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 		plainLines = append(plainLines, trimmed)
 		if strings.Contains(trimmed, "panic:") {
 			hasPanic = true
-			unattributedPanicLines = append(unattributedPanicLines, trimmed)
 		}
 		if strings.Contains(trimmed, "[build failed]") || strings.Contains(trimmed, "[setup failed]") {
 			buildFail = true
@@ -782,6 +788,7 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 	allPlain := strings.Join(plainLines, "\n")
 	res.RanTests = sortedKeysBool(ranSet)
 	res.PassedTests = sortedKeysBool(passedSet)
+	res.FailedTests = sortedKeysBool(failedSet)
 	res.TailOutput = tailLines(allPlain, 12)
 
 	if buildFail {
@@ -798,111 +805,16 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 		res.Outcome = pkgOutcomePass
 		return res
 	}
-
-	// Evaluate missing-failpoint exemptions per exact test/subtest once (O(output)),
-	// only when the diff introduced new failpoints.
-	missingFPExact := map[string]bool{}
-	if len(newFailpoints) > 0 {
-		for testName, lines := range testOutputs {
-			if isMissingNewFailpoint(strings.Join(lines, "\n"), newFailpoints) {
-				missingFPExact[testName] = true
-			}
-		}
-	}
-
-	realFailed := map[string]bool{}
-	hasMissingFPTest := false
-	// Process failed tests deepest-first so missing-failpoint exemptions propagate cleanly
-	// to the nearest existing ancestor in failedSet (handling names containing '/').
-	failedNames := sortedKeysBool(failedSet)
-	sort.SliceStable(failedNames, func(i, j int) bool {
-		di := strings.Count(failedNames[i], "/")
-		dj := strings.Count(failedNames[j], "/")
-		if di != dj {
-			return di > dj
-		}
-		return failedNames[i] < failedNames[j]
-	})
-
-	hasChildFail := map[string]bool{}
-	hasRealChildFail := map[string]bool{}
-	for _, ft := range failedNames {
-		exempt := missingFPExact[ft] || (hasChildFail[ft] && !hasRealChildFail[ft] && !ownErrorSet[ft])
-		if exempt {
-			hasMissingFPTest = true
-		} else {
-			realFailed[ft] = true
-		}
-		if parent, ok := parentOf[ft]; ok && failedSet[parent] {
-			hasChildFail[parent] = true
-			if !exempt {
-				hasRealChildFail[parent] = true
-			}
-		}
-	}
-	res.FailedTests = sortedKeysBool(realFailed)
-
 	if len(res.FailedTests) > 0 {
 		res.Outcome = pkgOutcomeRed
 		return res
 	}
-	if hasPanic && len(activeExactSet) > 0 {
-		// Check for any independently recorded assertion errors in active tests before exempting a panic.
-		activeErrors := make([]string, 0, len(activeExactSet))
-		for at := range activeExactSet {
-			if ownErrorSet[at] {
-				activeErrors = append(activeErrors, at)
-			}
-		}
-		if len(activeErrors) > 0 {
-			sort.Strings(activeErrors)
-			res.Outcome = pkgOutcomeRed
-			res.FailedTests = activeErrors
-			return res
-		}
-
-		// Attribute panics strictly to panicking active tests/subtests rather than innocent parallel tests.
-		activePanicking := make([]string, 0, len(activeExactSet))
-		for at := range activeExactSet {
-			if panickingTests[at] {
-				activePanicking = append(activePanicking, at)
-			}
-		}
-		sort.Strings(activePanicking)
-
-		if len(activePanicking) > 0 {
-			realPanicking := make([]string, 0, len(activePanicking))
-			for _, at := range activePanicking {
-				if missingFPExact[at] {
-					hasMissingFPTest = true
-					continue
-				}
-				realPanicking = append(realPanicking, at)
-			}
-			if len(realPanicking) > 0 {
-				res.Outcome = pkgOutcomeRed
-				res.FailedTests = append([]string{"panic"}, realPanicking...)
-				return res
-			}
-			if hasMissingFPTest {
-				res.Outcome = pkgOutcomeMissingFP
-				return res
-			}
-		} else {
-			if len(newFailpoints) > 0 && isMissingNewFailpoint(strings.Join(unattributedPanicLines, "\n"), newFailpoints) {
-				res.Outcome = pkgOutcomeMissingFP
-				return res
-			}
-			res.Outcome = pkgOutcomeRed
-			res.FailedTests = append([]string{"panic"}, sortedKeysBool(activeExactSet)...)
-			return res
-		}
-	}
-	if hasMissingFPTest {
-		res.Outcome = pkgOutcomeMissingFP
+	if hasPanic && len(activeTopSet) > 0 {
+		res.Outcome = pkgOutcomeRed
+		res.FailedTests = append([]string{"panic"}, sortedKeysBool(activeTopSet)...)
 		return res
 	}
-	if len(ranSet) == 0 || (len(activeExactSet) == 0 && (len(passedSet) > 0 || len(skippedSet) > 0)) {
+	if len(ranSet) == 0 || (len(activeTopSet) == 0 && (len(passedSet) > 0 || len(skippedSet) > 0)) {
 		res.Outcome = pkgOutcomeSetupFail
 		return res
 	}
@@ -929,29 +841,9 @@ func filterCompileLines(lines []string, limit int) []string {
 	return out
 }
 
-func isMissingNewFailpoint(out string, newFailpoints []string) bool {
-	if len(newFailpoints) == 0 {
-		return false
-	}
-	lower := strings.ToLower(out)
-	if !strings.Contains(lower, "failpoint") {
-		return false
-	}
-	if !strings.Contains(lower, "not exist") && !strings.Contains(lower, "not found") {
-		return false
-	}
-	for _, fp := range newFailpoints {
-		if strings.Contains(out, fp) {
-			return true
-		}
-	}
-	return false
-}
-
-func evaluateVerdict(results []pkgBaseResult, newFailpoints []string) verdict {
+func evaluateVerdict(results []pkgBaseResult, newFailpoints, skippedNewFPTests []string) verdict {
 	var redTests []string
 	var compilePkgs []string
-	var missingFPPkgs []string
 	var setupFailPkgs []string
 	var passedPkgs []string
 	noTestsOnly := len(results) > 0
@@ -965,8 +857,6 @@ func evaluateVerdict(results []pkgBaseResult, newFailpoints []string) verdict {
 			redTests = append(redTests, r.FailedTests...)
 		case pkgOutcomeCompileErr:
 			compilePkgs = append(compilePkgs, r.Pkg)
-		case pkgOutcomeMissingFP:
-			missingFPPkgs = append(missingFPPkgs, r.Pkg)
 		case pkgOutcomeSetupFail:
 			setupFailPkgs = append(setupFailPkgs, r.Pkg)
 		case pkgOutcomePass:
@@ -981,6 +871,13 @@ func evaluateVerdict(results []pkgBaseResult, newFailpoints []string) verdict {
 			Detail: strings.Join(redTests, ", "),
 		}
 	}
+	if len(skippedNewFPTests) > 0 {
+		return verdict{
+			Kind:   verdictSkip,
+			Reason: "NEW-FAILPOINT",
+			Detail: fmt.Sprintf("failpoints=%v skipped_tests=%v", newFailpoints, skippedNewFPTests),
+		}
+	}
 	if noTestsOnly {
 		return verdict{
 			Kind:   verdictSkip,
@@ -988,21 +885,21 @@ func evaluateVerdict(results []pkgBaseResult, newFailpoints []string) verdict {
 			Detail: "selected tests did not execute under active build constraints",
 		}
 	}
-	if len(passedPkgs) > 0 && len(compilePkgs) == 0 && len(missingFPPkgs) == 0 && len(setupFailPkgs) == 0 && len(passedPkgs) == countNonNoTests(results) {
+	if len(passedPkgs) > 0 && len(compilePkgs) == 0 && len(setupFailPkgs) == 0 && len(passedPkgs) == countNonNoTests(results) {
 		return verdict{
 			Kind:   verdictFail,
 			Reason: "FAKE-GREEN",
 			Detail: "all executed changed tests still passed after reverting production files to base",
 		}
 	}
-	if len(missingFPPkgs) > 0 || (len(newFailpoints) > 0 && len(compilePkgs) > 0) {
-		return verdict{
-			Kind:   verdictSkip,
-			Reason: "NEW-FAILPOINT",
-			Detail: strings.Join(newFailpoints, ", "),
-		}
-	}
 	if len(compilePkgs) > 0 {
+		if len(newFailpoints) > 0 {
+			return verdict{
+				Kind:   verdictSkip,
+				Reason: "NEW-FAILPOINT",
+				Detail: strings.Join(newFailpoints, ", "),
+			}
+		}
 		return verdict{
 			Kind:   verdictSkip,
 			Reason: "COMPILE-COUPLED",
