@@ -444,6 +444,12 @@ pub(super) fn on_set_table_flash_replica(
             .map_err(|error| cancel_ddl_job(active, error))?;
     }
 
+    // A column may have been added since the statement's check.
+    if replica_info.count > 0 {
+        tidb_ddl_build::ddl_executor::is_table_tiflash_supported(&active.job.schema_name.to_string(), &info)
+            .map_err(|error| cancel_ddl_job(active, error))?;
+    }
+
     // We should check this first, in order to avoid creating redundant DDL
     // jobs.
     let labels = replica_info.labels.clone().unwrap_or_default();

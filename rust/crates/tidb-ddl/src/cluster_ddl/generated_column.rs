@@ -168,6 +168,8 @@ pub(super) fn check_modify_generated_column(
             .find(|option| matches!(option, tidb_ast::ColumnOption::Generated { .. }))
         {
             tidb_ddl_build::expression_index::check_illegal_fn_4_generated(
+                &context.metabuild_context(),
+                stored,
                 new.name.lowercase(),
                 tidb_ddl_build::expression_index::GenType::Column,
                 expression,

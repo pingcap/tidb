@@ -47,6 +47,7 @@ members = [
     "crates/tidb-tidbmanager",
     "crates/tidb-tikvutil",
     "crates/tidb-gcutil",
+    "crates/tidb-geosrs",
     "crates/tidb-gcworker",
     "crates/tidb-build-tags",
     "crates/tidb-util",

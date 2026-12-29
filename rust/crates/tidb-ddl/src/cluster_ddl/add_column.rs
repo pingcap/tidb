@@ -163,16 +163,20 @@ pub(super) fn check_unsupported_charset_for_tiflash(
         return Ok(());
     }
     let charset = column.field_type.charset_name();
-    if matches!(charset, "utf8" | "utf8mb4" | "ascii" | "latin1" | "binary") {
+    let reason = if !tidb_charset::TIFLASH_SUPPORTED_CHARSETS.contains(&charset) {
+        format!("{charset} encoding")
+    } else if column.field_type.code() == tidb_datatype::FieldTypeCode::Geometry {
+        // TiFlash does not support geometry values.
+        "geometry type".to_owned()
+    } else {
         return Ok(());
-    }
+    };
     Err(coded_refusal(
         &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMN,
         format!(
-            "unsupported add column '{}' when altering '{}' with TiFlash replicas and {} encoding",
+            "unsupported add column '{}' when altering '{}' with TiFlash replicas and {reason}",
             column.name.original(),
             info.name.original(),
-            charset
         ),
     ))
 }
@@ -489,6 +493,21 @@ fn check_and_create_new_column(
         position,
         context.enable_check_constraint(),
     )?;
+    tidb_ddl_build::table_info_build::check_geometry_column(&added)?;
+    // Existing rows would read a zero value, and geometry has none.
+    if added.field_type.code() == tidb_datatype::FieldTypeCode::Geometry
+        && added.get_default_value().is_nil()
+        && added.field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
+    {
+        return Err(coded_refusal(
+            &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMN,
+            format!(
+                "unsupported add column '{}' constraint NOT NULL without a default value on a geometry column when altering '{schema}.{}'",
+                added.name.original(),
+                ident.name.original()
+            ),
+        ));
+    }
     add_column::check_unsupported_charset_for_tiflash(info, &added)?;
     Ok(Some(added))
 }

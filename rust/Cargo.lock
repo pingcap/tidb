@@ -5607,6 +5607,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-exprstatic",
  "tidb-failpoint",
+ "tidb-geosrs",
  "tidb-go-regexp",
  "tidb-go-strconv",
  "tidb-gocontext",
@@ -9711,6 +9712,14 @@ version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
  "tidb-goruntime",
+ "tidb-jemalloc",
+]
+
+[[package]]
+name = "tidb-geosrs"
+version = "0.0.0"
+dependencies = [
+ "tidb-dev-unify",
  "tidb-jemalloc",
 ]
 

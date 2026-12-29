@@ -112,8 +112,8 @@ pub fn is_retryable_ddl_cancel_err(error: &(dyn std::error::Error + 'static)) ->
 }
 
 /// Go `isTableTiFlashSupported`: memory and system tables, temporary tables,
-/// views and sequences, and a table with a column in a charset TiFlash
-/// lacks, cannot have a TiFlash replica.
+/// views and sequences, and a table with a geometry column or a column in a
+/// charset TiFlash lacks, cannot have a TiFlash replica.
 pub fn is_table_tiflash_supported(
     db_name: &str,
     table: &tidb_model::table_info::TableInfo,
@@ -145,6 +145,13 @@ pub fn is_table_tiflash_supported(
         let charset = column.field_type.charset_name();
         if !tidb_charset::TIFLASH_SUPPORTED_CHARSETS.contains(&charset) {
             return Err(MysqlError::from_terror(&tidb_dbterror::ERR_UNSUPPORTED_TI_FLASH_OPERATION_FOR_UNSUPPORTED_CHARSET_TABLE.gen_with_stack_by_args(&[charset.into()])));
+        }
+        // TiFlash does not support geometry values.
+        if column.field_type.code() == tidb_datatype::FieldTypeCode::Geometry {
+            return Err(MysqlError::from_terror(
+                &tidb_dbterror::ERR_UNSUPPORTED_TI_FLASH_OPERATION_FOR_GEOMETRY_TABLE
+                    .gen_with_stack_by_args(&[column.name.original().into()]),
+            ));
         }
     }
     Ok(())

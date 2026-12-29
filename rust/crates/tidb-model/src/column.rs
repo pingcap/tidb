@@ -556,6 +556,18 @@ pub struct ColumnInfo {
     /// The column-info version (see the `COLUMN_INFO_VERSION*` constants).
     #[serde(rename = "version", default)]
     pub version: u64,
+    /// Set by an `SRID` attribute; only then is [`Self::srid`] used, and
+    /// values must have it.
+    #[serde(rename = "has_srid", default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_srid: bool,
+    /// The spatial reference system of the column's values.
+    #[serde(rename = "srid", default, skip_serializing_if = "is_zero_srid")]
+    pub srid: u32,
+}
+
+/// Go's `omitempty` of `SRID`.
+fn is_zero_srid(srid: &u32) -> bool {
+    *srid == 0
 }
 
 impl_go_json_merge_object!(ColumnInfo, destination, map, key, {
@@ -598,6 +610,10 @@ impl_go_json_merge_object!(ColumnInfo, destination, map, key, {
         map.next_value_seed(OptionSharedMergeSeed(&mut destination.change_state_info))?;
     } else if go_json_field_matches(&key, "version") {
         map.next_value_seed(NullNoopSeed(&mut destination.version))?;
+    } else if go_json_field_matches(&key, "has_srid") {
+        map.next_value_seed(NullNoopSeed(&mut destination.has_srid))?;
+    } else if go_json_field_matches(&key, "srid") {
+        map.next_value_seed(NullNoopSeed(&mut destination.srid))?;
     } else {
         ignore_unknown(&mut map)?;
     }
@@ -626,6 +642,8 @@ impl Default for ColumnInfo {
             hidden: false,
             change_state_info: None,
             version: 0,
+            has_srid: false,
+            srid: 0,
         }
     }
 }
@@ -934,6 +952,8 @@ impl ColumnInfo {
             hidden: false,
             change_state_info: None,
             version: 0,
+            has_srid: false,
+            srid: 0,
         }
     }
 
@@ -959,6 +979,8 @@ impl ColumnInfo {
             hidden: false,
             change_state_info: None,
             version: 0,
+            has_srid: false,
+            srid: 0,
         };
         let (flen, decimal) = FieldTypeCode::LongLong.get_default_field_length_and_decimal();
         c.set_flen(flen);
@@ -1297,6 +1319,30 @@ mod tests {
         assert_eq!(original_snapshot, [GoString::from("b"), GoString::from("z")]);
     }
 
+    /// Go `TestColumnInfoSRID`.
+    #[test]
+    fn test_column_info_srid() {
+        for (has_srid, srid, json) in [
+            (false, 0, ""),
+            (true, 0, r#""has_srid":true"#),
+            (true, 4326, r#""has_srid":true,"srid":4326"#),
+        ] {
+            let mut col = ColumnInfo { id: 1, field_type: FieldType::new(FieldTypeCode::Geometry), ..Default::default() };
+            (col.has_srid, col.srid) = (has_srid, srid);
+            let clone = col.clone_like_go();
+            assert_eq!((clone.has_srid, clone.srid), (has_srid, srid));
+
+            let text = serde_json::to_string(&col).unwrap();
+            if json.is_empty() {
+                assert!(!text.contains("srid"), "{text}");
+            } else {
+                assert!(text.contains(json), "{text}");
+            }
+            let new_col: ColumnInfo = serde_json::from_str(&text).unwrap();
+            assert_eq!((new_col.has_srid, new_col.srid), (has_srid, srid));
+        }
+    }
+
     #[test]
     fn versions_and_change_state() {
         assert_eq!(CURR_LATEST_COLUMN_INFO_VERSION, COLUMN_INFO_VERSION2);
@@ -1369,6 +1415,8 @@ mod tests {
             hidden: false,
             change_state_info: None,
             version: 0,
+            has_srid: false,
+            srid: 0,
         }
     }
 

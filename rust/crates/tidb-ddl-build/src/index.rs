@@ -720,6 +720,16 @@ pub fn check_index_column(
         return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_JSON_USED_AS_KEY.gen_with_stack_by_args(&[(col.name.original().to_owned()).to_string().into()])));
     }
 
+    // MySQL turns any index with a geometry column into a spatial index,
+    // which TiDB does not support yet.
+    if code == FieldTypeCode::Geometry {
+        return Err(MysqlError::from_terror(&if col.hidden {
+            tidb_dbterror::ERR_SPATIAL_FUNCTIONAL_INDEX.gen_with_stack_by_args(&[])
+        } else {
+            tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE.gen_with_stack("SPATIAL index is not supported")
+        }));
+    }
+
     if code == FieldTypeCode::VectorFloat32 {
         return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX

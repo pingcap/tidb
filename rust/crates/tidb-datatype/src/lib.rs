@@ -52,6 +52,8 @@ mod explain_format;
 mod field_name;
 mod field_type;
 mod fsp;
+mod geometry;
+pub use geometry::{geometry_enabled, set_geometry_enabled, type_to_str_with_subtype};
 mod json_path;
 mod mydecimal;
 mod mysql_time;

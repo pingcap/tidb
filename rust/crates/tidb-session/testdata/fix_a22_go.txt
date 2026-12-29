@@ -294,7 +294,7 @@ alter table ac add column nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
 alter table ac add column nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn int as (zz)
 => ERR 1059 Identifier name 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn' is too long
 alter table ac add column d geometry as (rand())
-=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+=> ERR 3102 Expression of generated column 'd' contains a disallowed function.
 alter table ac add column d int as (rand()) stored
 => ERR 3102 Expression of generated column 'd' contains a disallowed function.
 alter table ac add column d int as (a + 1) stored

@@ -19,6 +19,8 @@ create table t (a int, g geomcollection)
 => ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
 create table t (g point not null srid 4326)
 => ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+create table t (g point srid 3857)
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
 create table t (g geometry as (null) stored srid 0)
 => ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
 create table t (g point default 1)
@@ -42,7 +44,11 @@ create table t (g geometry not null, spatial (g))
 create table t (a int, b int)
 alter table t add column g point
 => ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+alter table t add column g point not null
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
 alter table t add column g geometry srid 4326
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+alter table t add column g geometry srid 3857
 => ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
 alter table t add column c int srid 0
 => ERR 1221 Incorrect usage of SRID and non-geometry column

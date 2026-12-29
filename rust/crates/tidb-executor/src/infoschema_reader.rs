@@ -1660,7 +1660,7 @@ fn data_for_columns_in_table(
             text(&privileges),
             text(&column.comment),
             text(&column.generated_expr_string),
-            Datum::Null,
+            if column.has_srid { Datum::UInt(column.srid.into()) } else { Datum::Null },
         ]);
     }
 }
@@ -1762,7 +1762,7 @@ fn type_cells(field_type: &FieldType) -> TypeCells {
     cells
 }
 
-/// Go `DATA_TYPE`: the bare type name, `types.TypeToStr` of the column's code
+/// Go `DATA_TYPE`: the bare type name, `types.TypeToStrWithSubtype` of the column's code
 /// and charset -- no display width, and no `(`-truncation of the printed type
 /// to fake one.
 ///
@@ -1774,7 +1774,7 @@ fn data_type_of(field_type: &FieldType) -> String {
         FieldTypeCode::VarString => FieldTypeCode::Varchar,
         code => code,
     };
-    tidb_datatype::type_to_str(code, field_type.charset_name()).to_owned()
+    tidb_datatype::type_to_str_with_subtype(code, field_type.charset_name(), field_type.geometry_type()).to_owned()
 }
 
 /// Go `getNumericPrecision`. `flen` is the caller's length with the type's

@@ -69,6 +69,12 @@ pub fn check_column_default_value(
             "VECTOR column '{column}' can't have a literal default. Use expression default instead: ((VEC_FROM_TEXT('...')))"
         )));
     }
+    if !value.is_null() && field_type.code() == FieldTypeCode::Geometry {
+        // Refused in any SQL mode, as in MySQL: '' is not a valid geometry.
+        return Err(tidb_terror::MysqlError::from_terror(
+            &tidb_dbterror::ERR_BLOB_CANT_HAVE_DEFAULT.gen_with_stack_by_args(&[column.into()]),
+        ));
+    }
     if !value.is_null()
         && ctx.get_sql_mode().has_strict_mode()
         && ctx.get_sql_mode().has_no_zero_date_mode()
@@ -268,6 +274,7 @@ pub fn get_default_value(
                 | tidb_datatype::FieldTypeCode::LongBlob
                 | tidb_datatype::FieldTypeCode::Json
                 | tidb_datatype::FieldTypeCode::VectorFloat32
+                | tidb_datatype::FieldTypeCode::Geometry
         ) {
             literal.as_bytes().to_vec()
         } else if matches!(

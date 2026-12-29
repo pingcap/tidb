@@ -171,6 +171,7 @@ ErrUnsupportedClusteredSecondaryKey8200ddl:8200CLUSTERED/NONCLUSTERED keyword
 ErrUnsupportedLocalTempTableDDL8200ddl:8200TiDB doesn't support %s for local temporary table
 ErrInvalidAttributesSpec8237ddl:8237Invalid attributes: %s
 ErrFunctionalIndexOnJSONOrGeometryFunction3753ddl:3753Cannot create an expression index on a function that returns a JSON or GEOMETRY value
+ErrSpatialFunctionalIndex3760ddl:3760Spatial expression index is not supported
 ErrDependentByFunctionalIndex3837ddl:3837Column '%s' has an expression index dependency and cannot be dropped or renamed
 ErrFunctionalIndexOnBlob3757ddl:3757Cannot create an expression index on an expression that returns a BLOB or TEXT. Please consider using CAST
 ErrDependentByPartitionFunctional3855ddl:3855Column '%s' has a partitioning function dependency and cannot be dropped or renamed
@@ -191,6 +192,7 @@ ErrColumnInChange8245ddl:8245column %s id %d does not exist, this column may 
 ErrAlterTiFlashModeForTableWithoutTiFlashReplica0ddl:0TiFlash mode will take effect after at least one TiFlash replica is set for the table
 ErrUnsupportedTiFlashOperationForSysOrMemTable8200ddl:8200Unsupported `set TiFlash replica` settings for system table and memory table
 ErrUnsupportedTiFlashOperationForUnsupportedCharsetTable8200ddl:8200Unsupported `set TiFlash replica` settings for table contains %s charset
+ErrUnsupportedTiFlashOperationForGeometryTable8200ddl:8200Unsupported `set TiFlash replica` settings for table contains geometry column '%s'
 ErrTiFlashColumnarStorageCheckFailed8200ddl:8200Unsupported `set TiFlash replica` because the Columnar Storage status of cluster %s cannot be verified, please retry later
 ErrTiFlashColumnarStorageNotEnabled8200ddl:8200Unsupported `set TiFlash replica` because Columnar Storage is not enabled for cluster %s (tidb_columnar_storage_enabled=%q)
 ErrTiFlashBackfillIndex9014ddl:9014TiFlash backfill index failed: %s

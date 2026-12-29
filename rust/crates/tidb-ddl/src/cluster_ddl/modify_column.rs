@@ -300,6 +300,8 @@ fn get_modifiable_column_job(
         &col.generated_expr_string,
     )
         .map_err(DdlPlanError::Admission)?;
+    tidb_ddl_build::table_info_build::check_geometry_column(&new_col).map_err(DdlPlanError::Admission)?;
+    check_geometry_modify(&col, &new_col)?;
     let masked = catalog
         .masking_policy_by_table_column(&tidb_gocontext::Context::background(), stored.id, col.id)
         .map_err(DdlPlanError::from_mysql_error)?
@@ -1097,7 +1099,27 @@ fn column_not_exists(column: &str, table: &str) -> DdlPlanError {
     )
 }
 
-/// Go `ErrUnsupportedModifyColumn` with its reason.
+/// Go `checkGeometryModify`: MODIFY and CHANGE COLUMN on a geometry column, or
+/// to one, are allowed only if the type, subtype and SRID attribute stay, so
+/// stored values are never rewritten.
+fn check_geometry_modify(from: &tidb_model::ColumnInfo, to: &tidb_model::ColumnInfo) -> Result<(), DdlPlanError> {
+    let (from_code, to_code) = (from.field_type.code(), to.field_type.code());
+    if from_code != FieldTypeCode::Geometry && to_code != FieldTypeCode::Geometry {
+        return Ok(());
+    }
+    if from_code != to_code {
+        return Err(unsupported_modify_column("can't convert a column to or from a geometry type"));
+    }
+    if from.field_type.geometry_type() != to.field_type.geometry_type()
+        || (from.has_srid, from.srid) != (to.has_srid, to.srid)
+    {
+        return Err(unsupported_modify_column(
+            "a geometry column can only change its name, comment, position, nullability and default",
+        ));
+    }
+    Ok(())
+}
+
 /// Go `isMaskedColumnTypeOrCharsetChanged`.
 fn is_masked_column_type_or_charset_changed(old_col: &tidb_model::ColumnInfo, new_col: &tidb_model::ColumnInfo) -> bool {
     // Go: "The owner may read mixed-case names from stored metadata."
@@ -1371,6 +1393,11 @@ fn plan_modify_column_step_with_args(
         .clone_like_go();
     let old = target.old.read().clone_like_go();
 
+    // The column found by name may not be the one checked when the job was
+    // submitted.
+    if active.job.schema_state == SchemaState::NONE && !active.job.is_rollingback() {
+        check_geometry_modify(&old, &new).map_err(|error| cancel_ddl_job(active, error))?;
+    }
     // Go: the index prefix lengths, checked the first time.
     if active.job.schema_state == SchemaState::NONE {
         check_indexes_in_modifiable_columns(&target.info, &old, &new)

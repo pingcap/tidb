@@ -1,0 +1,230 @@
+## a_geometry_column_keeps_its_subtype_and_srid
+create table t (c1 geometry, c2 point not null srid 4326, c3 linestring srid 0, c4 polygon comment 'p', c5 multipoint, c6 multilinestring, c7 multipolygon, c8 geometrycollection, c9 geomcollection srid 0x10E6, c10 geometry srid 4326 srid 0, c11 point srid 0 not null srid 4326, c12 point srid 0 default null comment 'c')
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `c1` geometry DEFAULT NULL,\n  `c2` point NOT NULL SRID 4326,\n  `c3` linestring SRID 0 DEFAULT NULL,\n  `c4` polygon DEFAULT NULL COMMENT 'p',\n  `c5` multipoint DEFAULT NULL,\n  `c6` multilinestring DEFAULT NULL,\n  `c7` multipolygon DEFAULT NULL,\n  `c8` geomcollection DEFAULT NULL,\n  `c9` geomcollection SRID 4326 DEFAULT NULL,\n  `c10` geometry SRID 0 DEFAULT NULL,\n  `c11` point NOT NULL SRID 4326,\n  `c12` point SRID 0 DEFAULT NULL COMMENT 'c'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table t2 like t
+show create table t2
+=> RS t2|CREATE TABLE `t2` (\n  `c1` geometry DEFAULT NULL,\n  `c2` point NOT NULL SRID 4326,\n  `c3` linestring SRID 0 DEFAULT NULL,\n  `c4` polygon DEFAULT NULL COMMENT 'p',\n  `c5` multipoint DEFAULT NULL,\n  `c6` multilinestring DEFAULT NULL,\n  `c7` multipolygon DEFAULT NULL,\n  `c8` geomcollection DEFAULT NULL,\n  `c9` geomcollection SRID 4326 DEFAULT NULL,\n  `c10` geometry SRID 0 DEFAULT NULL,\n  `c11` point NOT NULL SRID 4326,\n  `c12` point SRID 0 DEFAULT NULL COMMENT 'c'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+desc t
+=> RS c10|geometry|YES||NULL|;c11|point|NO||NULL|;c12|point|YES||NULL|;c1|geometry|YES||NULL|;c2|point|NO||NULL|;c3|linestring|YES||NULL|;c4|polygon|YES||NULL|;c5|multipoint|YES||NULL|;c6|multilinestring|YES||NULL|;c7|multipolygon|YES||NULL|;c8|geomcollection|YES||NULL|;c9|geomcollection|YES||NULL|
+show full columns from t where field in ('c2', 'c4', 'c8')
+=> RS c2|point|NULL|NO||NULL||select,insert,update,references|;c4|polygon|NULL|YES||NULL||select,insert,update,references|p;c8|geomcollection|NULL|YES||NULL||select,insert,update,references|
+select column_name, data_type, column_type, character_maximum_length, character_octet_length, character_set_name, collation_name, srs_id from information_schema.columns where table_schema = 'test' and table_name = 't' order by ordinal_position
+=> RS c10|geometry|geometry|NULL|NULL|NULL|NULL|0;c11|point|point|NULL|NULL|NULL|NULL|4326;c12|point|point|NULL|NULL|NULL|NULL|0;c1|geometry|geometry|NULL|NULL|NULL|NULL|NULL;c2|point|point|NULL|NULL|NULL|NULL|4326;c3|linestring|linestring|NULL|NULL|NULL|NULL|0;c4|polygon|polygon|NULL|NULL|NULL|NULL|NULL;c5|multipoint|multipoint|NULL|NULL|NULL|NULL|NULL;c6|multilinestring|multilinestring|NULL|NULL|NULL|NULL|NULL;c7|multipolygon|multipolygon|NULL|NULL|NULL|NULL|NULL;c8|geomcollection|geomcollection|NULL|NULL|NULL|NULL|NULL;c9|geomcollection|geomcollection|NULL|NULL|NULL|NULL|4326
+create table t3 (g point srid 3857)
+=> ERR 3548 There's no spatial reference system with SRID 3857.
+create table t3 (g point srid 4294967295)
+=> ERR 3548 There's no spatial reference system with SRID 4294967295.
+create table t3 (g point srid 4326 srid 1)
+=> ERR 3548 There's no spatial reference system with SRID 1.
+create table t3 (g point srid 1, a int srid 4326)
+=> ERR 1221 Incorrect usage of SRID and non-geometry column
+create table t3 (a int srid 0)
+=> ERR 1221 Incorrect usage of SRID and non-geometry column
+create table t3 (g point srid 1 srid 4326)
+show create table t3
+=> RS t3|CREATE TABLE `t3` (\n  `g` point SRID 4326 DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t3 add column g2 polygon not null srid 0
+=> ERR 8200 unsupported add column 'g2' constraint NOT NULL without a default value on a geometry column when altering 'test.t3'
+alter table t3 add column g2 polygon srid 0, add column g4 point not null
+=> ERR 8200 unsupported add column 'g4' constraint NOT NULL without a default value on a geometry column when altering 'test.t3'
+alter table t3 add column g2 polygon srid 0, add column g3 geomcollection
+alter table t3 modify column g2 polygon not null srid 0
+show create table t3
+=> RS t3|CREATE TABLE `t3` (\n  `g` point SRID 4326 DEFAULT NULL,\n  `g2` polygon NOT NULL SRID 0,\n  `g3` geomcollection DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t3 add column g4 point srid 3857
+=> ERR 3548 There's no spatial reference system with SRID 3857.
+alter table t3 add column g4 point srid 1 srid 4326, add column g5 point srid 4326 srid 1
+=> ERR 3548 There's no spatial reference system with SRID 1.
+alter table t3 add column a int srid 0
+=> ERR 1221 Incorrect usage of SRID and non-geometry column
+create table t4 (g point as (null) virtual)
+=> ERR 3106 'Geometry type' is not supported for generated columns.
+create table t4 (g geometry as (null) stored not null srid 0)
+=> ERR 3106 'Geometry type' is not supported for generated columns.
+alter table t3 add column h point as (g) virtual
+=> ERR 3106 'Geometry type' is not supported for generated columns.
+alter table t3 add column h point as (g) virtual not null
+=> ERR 3106 'Geometry type' is not supported for generated columns.
+alter table t3 add column h int as (g is null) virtual
+show create table t3
+=> RS t3|CREATE TABLE `t3` (\n  `g` point SRID 4326 DEFAULT NULL,\n  `g2` polygon NOT NULL SRID 0,\n  `g3` geomcollection DEFAULT NULL,\n  `h` int GENERATED ALWAYS AS (`g` is null) VIRTUAL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table pt (a int, g point) partition by key (g) partitions 2
+=> ERR 1659 Field 'g' is of a not allowed type for this type of partitioning
+create table pt (a int, g point srid 4326) partition by hash (a) partitions 2
+create table nt (a int, g geometry srid 4326)
+alter table pt exchange partition p0 with table nt
+=> ERR 1736 Tables have different definitions
+drop table nt
+create table nt (a int, g point)
+alter table pt exchange partition p0 with table nt
+=> ERR 1736 Tables have different definitions
+drop table nt
+create table nt (a int, g point srid 0)
+alter table pt exchange partition p0 with table nt
+=> ERR 1736 Tables have different definitions
+drop table nt
+create table nt (a int, g point srid 4326)
+alter table pt exchange partition p0 with table nt
+## a_geometry_column_has_no_literal_default
+create table t (g point default 'x')
+=> ERR 1101 BLOB/TEXT/JSON column 'g' can't have a default value
+create table t (g point default x'00')
+=> ERR 1101 BLOB/TEXT/JSON column 'g' can't have a default value
+create table t (g geometry default 0)
+=> ERR 1101 BLOB/TEXT/JSON column 'g' can't have a default value
+create table t (g point srid 1 default 'x')
+=> ERR 1101 BLOB/TEXT/JSON column 'g' can't have a default value
+set @@sql_mode = ''
+create table t (g point default '')
+=> ERR 1101 BLOB/TEXT/JSON column 'g' can't have a default value
+set @@sql_mode = default
+create table t (g point default null, h geometry not null)
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `g` point DEFAULT NULL,\n  `h` geometry NOT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t alter column g set default 'x'
+=> ERR 1101 BLOB/TEXT/JSON column 'g' can't have a default value
+alter table t add column i point default 'x'
+=> ERR 1101 BLOB/TEXT/JSON column 'i' can't have a default value
+alter table t modify column g point default 'x'
+=> ERR 1101 BLOB/TEXT/JSON column 'g' can't have a default value
+alter table t alter column g set default null
+alter table t alter column g drop default
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `g` point,\n  `h` geometry NOT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## a_geometry_column_takes_no_index
+create table t (i int, g point not null srid 4326, key (g))
+=> ERR 8200 SPATIAL index is not supported
+create table t (i int, g point not null srid 4326, key k (i, g))
+=> ERR 8200 SPATIAL index is not supported
+create table t (i int, g point not null srid 4326, unique key (g))
+=> ERR 8200 SPATIAL index is not supported
+create table t (i int, g point not null srid 4326, primary key (g))
+=> ERR 8200 SPATIAL index is not supported
+create table t (i int, g point not null srid 4326, key (g(10)))
+=> ERR 8200 SPATIAL index is not supported
+create table t (g point not null primary key)
+=> ERR 8200 SPATIAL index is not supported
+create table t (g point unique)
+=> ERR 8200 SPATIAL index is not supported
+create table t (g point not null, key ((coalesce(g))))
+=> ERR 8200 Unsupported creating expression index containing unsafe functions without allow-expression-index in config
+create table t (i int, g point not null srid 4326)
+alter table t add index (g)
+=> ERR 8200 SPATIAL index is not supported
+alter table t add unique (i, g)
+=> ERR 8200 SPATIAL index is not supported
+alter table t add primary key (g)
+=> ERR 8200 SPATIAL index is not supported
+create index k on t (i, g)
+=> ERR 8200 SPATIAL index is not supported
+create spatial index sk on t (g)
+=> ERR 8200 SPATIAL index is not supported
+alter table t add spatial index sk (g)
+=> ERR 8200 SPATIAL index is not supported
+alter table t add index ((ifnull(g, g)))
+=> ERR 8200 Unsupported creating expression index containing unsafe functions without allow-expression-index in config
+## a_modified_geometry_column_keeps_its_values
+create table t (i int, g point not null srid 4326 comment 'c', h geometry)
+alter table t modify column g point null srid 4326 comment 'c'
+alter table t modify column g point not null srid 4326 comment 'c'
+alter table t change column g g2 point not null srid 4326 comment 'renamed'
+alter table t modify column g2 point not null srid 4326 first
+alter table t modify column h geometry not null comment 'h' after i
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `g2` point NOT NULL SRID 4326,\n  `i` int DEFAULT NULL,\n  `h` geometry NOT NULL COMMENT 'h'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t modify column h geometry null default (rand()) comment 'h'
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `g2` point NOT NULL SRID 4326,\n  `i` int DEFAULT NULL,\n  `h` geometry DEFAULT (rand()) COMMENT 'h'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t modify column h geometry default null comment 'h'
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `g2` point NOT NULL SRID 4326,\n  `i` int DEFAULT NULL,\n  `h` geometry DEFAULT NULL COMMENT 'h'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t modify column h geometry not null comment 'h'
+alter table t modify column g2 point not null
+=> ERR 8200 Unsupported modify column: a geometry column can only change its name, comment, position, nullability and default
+alter table t modify column g2 point not null srid 0
+=> ERR 8200 Unsupported modify column: a geometry column can only change its name, comment, position, nullability and default
+alter table t modify column h geometry not null srid 0
+=> ERR 8200 Unsupported modify column: a geometry column can only change its name, comment, position, nullability and default
+alter table t modify column g2 geometry not null srid 4326
+=> ERR 8200 Unsupported modify column: a geometry column can only change its name, comment, position, nullability and default
+alter table t modify column h point not null
+=> ERR 8200 Unsupported modify column: a geometry column can only change its name, comment, position, nullability and default
+alter table t change column h h2 multipoint not null
+=> ERR 8200 Unsupported modify column: a geometry column can only change its name, comment, position, nullability and default
+alter table t change column h h geometry as (g2) stored
+=> ERR 3106 'Geometry type' is not supported for generated columns.
+alter table t modify column h longblob
+=> ERR 8200 Unsupported modify column: can't convert a column to or from a geometry type
+alter table t modify column i point
+=> ERR 8200 Unsupported modify column: can't convert a column to or from a geometry type
+alter table t change column i i2 geometry srid 0
+=> ERR 8200 Unsupported modify column: can't convert a column to or from a geometry type
+alter table t modify column g2 point not null srid 3857
+=> ERR 3548 There's no spatial reference system with SRID 3857.
+alter table t modify column i int srid 0
+=> ERR 1221 Incorrect usage of SRID and non-geometry column
+alter table t rename column g2 to g3
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `g3` point NOT NULL SRID 4326,\n  `i` int DEFAULT NULL,\n  `h` geometry NOT NULL COMMENT 'h'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## a_geometry_cast_to_json_generates_no_column
+create table t (g geometry, j json as (cast(g as json)) virtual)
+=> ERR 3102 Expression of generated column 'j' contains a disallowed function.
+create table t (g point not null srid 4326, j json as (cast(g as json)) stored not null)
+=> ERR 3102 Expression of generated column 'j' contains a disallowed function.
+create table t (g geometry, j json as (convert(t.g, json)) stored)
+=> ERR 3102 Expression of generated column 'j' contains a disallowed function.
+create table t (g geometry, j json as (cast(test.t.g as json)) virtual)
+=> ERR 3102 Expression of generated column 'j' contains a disallowed function.
+create table t (g geometry, j json as (cast(coalesce(g, g) as json)) virtual)
+=> ERR 3102 Expression of generated column 'j' contains a disallowed function.
+create table t (g geometry, j int as (json_length(cast(if(g is null, null, g) as json))) stored)
+=> ERR 3102 Expression of generated column 'j' contains a disallowed function.
+create table t (g geometry, j varchar(200) as (cast(cast(g as json) as char(200))) virtual, key (j))
+=> ERR 3102 Expression of generated column 'j' contains a disallowed function.
+create table t (g geometry, key k ((cast(cast(g as json) as char(100)))))
+=> ERR 3758 Expression of expression index 'k' contains a disallowed function
+create table t (i int, g geometry, j json)
+alter table t add column k json as (cast(g as json)) virtual
+=> ERR 3102 Expression of generated column 'k' contains a disallowed function.
+alter table t add column k json as (cast(g as json)) stored
+=> ERR 3102 Expression of generated column 'k' contains a disallowed function.
+alter table t add column k varchar(200) as (cast(cast(ifnull(g, g) as json) as char(200))) virtual
+=> ERR 3102 Expression of generated column 'k' contains a disallowed function.
+alter table t add index k ((cast(cast(g as json) as char(100))))
+=> ERR 3758 Expression of expression index 'k' contains a disallowed function
+create index k on t ((json_length(cast(g as json))))
+=> ERR 3758 Expression of expression index 'k' contains a disallowed function
+create table t2 (i int, g geometry, v json as (cast(i as json)) virtual, s json as (cast(i as json)) stored, x varchar(200) as (cast(i as char(200))) virtual, key (x))
+alter table t2 modify column v json as (cast(g as json)) virtual
+=> ERR 3102 Expression of generated column 'v' contains a disallowed function.
+alter table t2 change column v v2 json as (cast(g as json)) virtual
+=> ERR 3102 Expression of generated column 'v2' contains a disallowed function.
+alter table t2 modify column s json as (cast(g as json)) stored
+=> ERR 3102 Expression of generated column 's' contains a disallowed function.
+alter table t2 change column s s2 json as (cast(g as json)) stored
+=> ERR 3102 Expression of generated column 's2' contains a disallowed function.
+alter table t2 modify column x varchar(200) as (cast(cast(g as json) as char(200))) virtual
+=> ERR 3102 Expression of generated column 'x' contains a disallowed function.
+create table t3 (g geometry, j json, s varchar(10), k json as (cast(j as json)) virtual, l json as (cast(s as json)) stored, m json as (cast(g is null as json)) virtual)
+create table t4 (j json, k json as (cast(j as json)) virtual, key ((cast(cast(j as json) as char(10)))))
+alter table t add column k json as (cast(j as json)) virtual
+alter table t add index ((cast(cast(j as json) as char(10))))
+alter table t2 modify column v json as (cast(i + 1 as json)) virtual
+alter table t2 change column v v2 json as (cast(g is null as json)) virtual
+create table t5 (g geometry, j json as (cast(1/0 as json)) virtual)
+show warnings
+=> RS 
+## a_table_with_a_geometry_column_takes_no_tiflash_replica
+create table t (id int)
+tiflash replica t
+alter table t add column g point
+=> ERR 8200 unsupported add column 'g' when altering 't' with TiFlash replicas and geometry type
+alter table t add column c int, add column g geometry srid 0
+=> ERR 8200 unsupported add column 'g' when altering 't' with TiFlash replicas and geometry type
+alter table t add column c int
+create table tgeo (id int, g geometry)
+alter table tgeo set tiflash replica 1
+=> ERR 8200 Unsupported `set TiFlash replica` settings for table contains geometry column 'g'
+alter table tgeo set tiflash replica 0
+=> ERR 8200 Unsupported `set TiFlash replica` settings for table contains geometry column 'g'

@@ -353,7 +353,7 @@ pub(crate) fn check_new_generated_column(
     position: &tidb_ast::ColumnPosition,
 ) -> crate::table_info_build::Refusal<()> {
     let name = tidb_hack::go_to_lower(&column.name);
-    crate::expression_index::check_illegal_fn_4_generated(&name, crate::expression_index::GenType::Column, expr)?;
+    crate::expression_index::check_illegal_fn_4_generated(ctx, tb_info, &name, crate::expression_index::GenType::Column, expr)?;
     if stored {
         return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN
