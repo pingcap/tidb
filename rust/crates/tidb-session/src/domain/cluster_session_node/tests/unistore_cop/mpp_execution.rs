@@ -1725,23 +1725,29 @@ fn test_dispatch_task_retry() {
     tidb_failpoint::disable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppDispatchTimeout");
 }
 
-/// Go `TestTiFlashFallback`'s MPP dispatch arm: a dispatch that keeps
-/// failing answers its own error, and the TiFlash server timeout once
-/// `tidb_allow_fallback_to_tikv` names TiFlash.
+/// Go `TestTiFlashFallback`'s MPP arms: a dispatch, a stream to TiDB or a
+/// connection that keeps failing answers its own error, and the TiFlash
+/// server timeout once `tidb_allow_fallback_to_tikv` names TiFlash.
 #[test]
-fn test_tiflash_fallback_mpp_dispatch() {
+fn test_tiflash_fallback_mpp() {
     let (_stack, mut session) = dispatch_retry_table(2198);
-    tidb_failpoint::enable("github.com/pingcap/tidb/pkg/executor/internal/mpp/ReduceCopNextMaxBackoff", "return(true)").unwrap();
-    tidb_failpoint::enable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppDispatchTimeout", "return(true)").unwrap();
+    let _backoff =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/internal/mpp/ReduceCopNextMaxBackoff", "return(true)");
     let sql = "select * from t t1 join t t2 on t1.a = t2.a";
-    rows(&mut session, "set @@tidb_allow_fallback_to_tikv=''");
-    let (code, _) = query_error(&mut session, sql);
-    assert_ne!(code, tidb_errno::errcode::ErrTiFlashServerTimeout);
-    rows(&mut session, "set @@tidb_allow_fallback_to_tikv='tiflash'");
-    let (code, _) = query_error(&mut session, sql);
-    assert_eq!(code, tidb_errno::errcode::ErrTiFlashServerTimeout);
-    tidb_failpoint::disable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppDispatchTimeout");
-    tidb_failpoint::disable("github.com/pingcap/tidb/pkg/executor/internal/mpp/ReduceCopNextMaxBackoff");
+    for (failpoint, terms) in [
+        ("github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppDispatchTimeout", "return(true)"),
+        // The receiver's task: TiDB's root is -1.
+        ("github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppRecvTimeout", "return(-1)"),
+        ("github.com/pingcap/tidb/pkg/store/mockstore/unistore/establishMppConnectionErr", "return(true)"),
+    ] {
+        let _failing = tidb_failpoint::enable_for_test(failpoint, terms);
+        rows(&mut session, "set @@tidb_allow_fallback_to_tikv=''");
+        let (code, _) = query_error(&mut session, sql);
+        assert_ne!(code, tidb_errno::errcode::ErrTiFlashServerTimeout, "{failpoint}");
+        rows(&mut session, "set @@tidb_allow_fallback_to_tikv='tiflash'");
+        let (code, _) = query_error(&mut session, sql);
+        assert_eq!(code, tidb_errno::errcode::ErrTiFlashServerTimeout, "{failpoint}");
+    }
 }
 
 /// Go `physicalplantest`'s case loop over `plan_suite_out.json`: a `set` or
