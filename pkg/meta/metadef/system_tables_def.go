@@ -836,6 +836,16 @@ const (
 		PRIMARY KEY(MVIEW_ID, MLOG_ID) CLUSTERED,
 		KEY idx_mlog (MLOG_ID, MVIEW_ID))`
 
+	// CreateTiDBMVServiceScheduleSyncStateTable tracks whether the latest MV refresh or MLog purge schedule has been applied.
+	CreateTiDBMVServiceScheduleSyncStateTable = `CREATE TABLE IF NOT EXISTS mysql.tidb_mvservice_schedule_sync_state (
+		OBJECT_TYPE varchar(4) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+		OBJECT_ID bigint NOT NULL,
+		DDL_JOB_ID bigint NOT NULL,
+		SCHEMA_VERSION bigint NOT NULL,
+		STATE varchar(7) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+		PRIMARY KEY(OBJECT_TYPE, OBJECT_ID) CLUSTERED,
+		KEY idx_state (STATE, OBJECT_TYPE, OBJECT_ID))`
+
 	// CreateTiDBMLogPurgeInfoTable is a table to store current purge scheduling info for each materialized view log.
 	CreateTiDBMLogPurgeInfoTable = `CREATE TABLE IF NOT EXISTS mysql.tidb_mlog_purge_info (
 		MLOG_ID bigint NOT NULL,
@@ -1138,6 +1148,8 @@ const (
 	TiDBMViewRefreshInfoTableName = "tidb_mview_refresh_info"
 	// TiDBMViewFastRefreshSourceInfoTableName is the name of mysql.tidb_mview_fast_refresh_source_info.
 	TiDBMViewFastRefreshSourceInfoTableName = "tidb_mview_fast_refresh_source_info"
+	// TiDBMVServiceScheduleSyncStateTableName is the name of mysql.tidb_mvservice_schedule_sync_state.
+	TiDBMVServiceScheduleSyncStateTableName = "tidb_mvservice_schedule_sync_state"
 	// TiDBMLogPurgeInfoTableName is the name of mysql.tidb_mlog_purge_info.
 	TiDBMLogPurgeInfoTableName = "tidb_mlog_purge_info"
 	// TiDBMViewRefreshHistTableName is the name of mysql.tidb_mview_refresh_hist.
@@ -1221,6 +1233,7 @@ var builtinMySQLTableNames = map[string]struct{}{
 	TiDBMaskingPolicyTableName:                 {},
 	TiDBMViewRefreshInfoTableName:              {},
 	TiDBMViewFastRefreshSourceInfoTableName:    {},
+	TiDBMVServiceScheduleSyncStateTableName:    {},
 	TiDBMLogPurgeInfoTableName:                 {},
 	TiDBMViewRefreshHistTableName:              {},
 	TiDBMViewRefreshAlertTableName:             {},
