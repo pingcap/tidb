@@ -299,17 +299,6 @@ impl replayer::PresignSource for LocalPresign {
     }
 }
 
-/// The archive the dump writes, buffered until Go's deferred close.
-struct ArchiveWriter(tidb_replayer::zip::ZipWriter<Vec<u8>>);
-
-impl replayer::DumpArchiveWriter for ArchiveWriter {
-    fn create_file(&mut self, name: &str, contents: &[u8]) -> Result<(), replayer::PlanReplayerError> {
-        self.0
-            .create_file(name, contents)
-            .map_err(|error| replayer::PlanReplayerError::Other(error.to_string()))
-    }
-}
-
 impl Session {
     /// Go `DumpPlanReplayerInfo(ctx, sctx, task)` with this session as
     /// `sctx`: the archive goes to `zf`, Go's deferred close of the zip
@@ -326,7 +315,7 @@ impl Session {
         let stats = StatsSource(self.domain_services().map(|services| (services.stats)(self)));
         let presign = LocalPresign(tidb_planner_extstore::get_global_ext_storage().ok());
         let variables = self.plan_replayer_sys_var_registry();
-        let mut archive = ArchiveWriter(tidb_replayer::zip::ZipWriter::new(Vec::new()));
+        let mut archive = tidb_replayer::zip::ZipWriter::new(Vec::new());
         let outcome = {
             let sql = SessionSql(tidb_goruntime::sync::Mutex::new(&mut *self));
             let seams = replayer::DumpSeams {
@@ -343,8 +332,8 @@ impl Session {
         };
         // Go's deferred `zw.Close` / `zf.Close`, then the status records.
         let mut close_error = String::new();
-        let bytes = match archive.0.close() {
-            Ok(()) => archive.0.into_inner(),
+        let bytes = match archive.close() {
+            Ok(()) => archive.into_inner(),
             Err(error) => {
                 close_error = error.to_string();
                 Vec::new()

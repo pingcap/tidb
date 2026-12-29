@@ -496,7 +496,7 @@ impl DataSource {
                     && columns
                         .first()
                         .and_then(Option::as_ref)
-                        .is_some_and(|(column, _)| is_shard_column(column))
+                        .is_some_and(|(column, _)| tidb_expr::column::gc_column_expr_is_tidb_shard(column.virtual_expr.as_deref()))
                     && index.read().columns.len() > 1
                     && index.read().unique;
             self.contain_expr_prefix_uk |= is_uk_shard_index_path;
@@ -1166,7 +1166,7 @@ impl DataSource {
                 .iter()
                 .enumerate()
                 .filter(|(i, column)| {
-                    used[*i] || (self.contain_expr_prefix_uk && is_shard_column(column))
+                    used[*i] || (self.contain_expr_prefix_uk && tidb_expr::column::gc_column_expr_is_tidb_shard(column.virtual_expr.as_deref()))
                 })
                 .map(|(_, column)| column.clone())
                 .collect(),
@@ -1180,7 +1180,7 @@ impl DataSource {
         let empties = (0..used.len()).all(|i| {
             !used[i]
                 && !expr_used[i]
-                && !(self.contain_expr_prefix_uk && is_shard_column(&schema.columns[i]))
+                && !(self.contain_expr_prefix_uk && tidb_expr::column::gc_column_expr_is_tidb_shard(schema.columns[i].virtual_expr.as_deref()))
         });
         let origin_columns = if empties { self.columns.clone() } else { Default::default() };
         let origin_first = empties
@@ -1190,7 +1190,7 @@ impl DataSource {
             if used[i] || expr_used[i] {
                 continue;
             }
-            if self.contain_expr_prefix_uk && is_shard_column(&schema.columns[i]) {
+            if self.contain_expr_prefix_uk && tidb_expr::column::gc_column_expr_is_tidb_shard(schema.columns[i].virtual_expr.as_deref()) {
                 continue;
             }
             schema.columns.remove(i);
@@ -1479,16 +1479,6 @@ fn is_null_condition_selectivity_with_options(
 pub const PREFER_TIKV: i32 = 1;
 /// Go `h.PreferTiFlash`.
 pub const PREFER_TIFLASH: i32 = 1 << 1;
-
-/// Go `expression.GcColumnExprIsTidbShard(col.VirtualExpr)`: the column is the
-/// generated column of a `tidb_shard()` prefix unique key.
-#[must_use]
-pub fn is_shard_column(column: &Column) -> bool {
-    matches!(
-        column.virtual_expr.as_deref(),
-        Some(Expression::ScalarFunction(function)) if function.func_name.lowercase() == "tidb_shard"
-    )
-}
 
 /// Go `exprPrefixAdder.addExprPrefix4DNFCond`: an AND item is rewritten as
 /// its CNF list, an EQ or IN item alone, and any other item kept; an error

@@ -395,27 +395,6 @@ impl<'de> DeserializeSeed<'de> for OptionSharedWarningCountMapSeed<'_> {
     }
 }
 
-struct SharedBytesSeed<'a>(&'a mut GoSharedSlice<u8>);
-
-impl<'de> DeserializeSeed<'de> for SharedBytesSeed<'_> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        match Option::<String>::deserialize(deserializer)? {
-            None => *self.0 = GoSharedSlice::default(),
-            Some(text) => {
-                let (bytes, capacity) =
-                    crate::serde_helpers::go_bytes::decode_with_capacity(&text)?;
-                *self.0 = GoSharedSlice::from_vec_with_capacity(bytes, capacity);
-            }
-        }
-        Ok(())
-    }
-}
-
 fn zero_terror_error() -> TerrorError {
     TerrorError::compatible(TerrorCode::new(0), "")
 }
@@ -754,11 +733,11 @@ impl_go_json_merge_object!(BackfillMeta, destination, map, key, {
     } else if go_json_field_matches(&key, "row_count") {
         map.next_value_seed(NullNoopSeed(&mut destination.row_count))?;
     } else if go_json_field_matches(&key, "start_key") {
-        map.next_value_seed(SharedBytesSeed(&mut destination.start_key))?;
+        map.next_value_seed(crate::serde_helpers::go_shared_bytes::SharedBytesSeed(&mut destination.start_key))?;
     } else if go_json_field_matches(&key, "end_key") {
-        map.next_value_seed(SharedBytesSeed(&mut destination.end_key))?;
+        map.next_value_seed(crate::serde_helpers::go_shared_bytes::SharedBytesSeed(&mut destination.end_key))?;
     } else if go_json_field_matches(&key, "curr_key") {
-        map.next_value_seed(SharedBytesSeed(&mut destination.current_key))?;
+        map.next_value_seed(crate::serde_helpers::go_shared_bytes::SharedBytesSeed(&mut destination.current_key))?;
     } else if go_json_field_matches(&key, "job_meta") {
         map.next_value_seed(OptionSharedMergeSeed(&mut destination.job_meta))?;
     } else {

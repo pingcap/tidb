@@ -2816,6 +2816,14 @@ pub trait DumpArchiveWriter {
     fn create_file(&mut self, name: &str, contents: &[u8]) -> Result<(), PlanReplayerError>;
 }
 
+/// The archive buffered until Go's deferred close.
+impl DumpArchiveWriter for tidb_replayer::zip::ZipWriter<Vec<u8>> {
+    fn create_file(&mut self, name: &str, contents: &[u8]) -> Result<(), PlanReplayerError> {
+        tidb_replayer::zip::ZipWriter::create_file(self, name, contents)
+            .map_err(|error| PlanReplayerError::Other(error.to_string()))
+    }
+}
+
 /// Go `dumpSQLs`: one `sql/sqlN.sql` file per statement, in order.
 pub fn dump_sqls(sqls: &[String], zw: &mut dyn DumpArchiveWriter) -> Result<(), PlanReplayerError> {
     for (index, sql) in sqls.iter().enumerate() {

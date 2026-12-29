@@ -20,8 +20,9 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use tidb_datatype::{from_go_time, Datum, Time, TimeType};
+use tidb_datatype::Datum;
 
+use crate::v2::column::timestamp_datum;
 use crate::statement_summary::{
     EvictedSink, StmtDigestKey, StmtSummaryByDigest, StmtSummaryByDigestElement,
     StmtSummaryByDigestMap, StmtSummaryStats,
@@ -35,16 +36,6 @@ use crate::statement_summary::{
 /// while the underlying instant is identical.
 fn unix_seconds(seconds: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(seconds, 0).unwrap_or_else(|| DateTime::from_timestamp_nanos(0))
-}
-
-/// Go `types.NewTime(types.FromGoTime(time.Unix(seconds, 0)), mysql.TypeTimestamp, 0)`.
-fn timestamp_datum(seconds: i64) -> Datum {
-    let core = from_go_time(unix_seconds(seconds));
-    // Go's `NewTime` cannot fail; fsp 0 is always a valid fsp here.
-    let time = Time::new(core, TimeType::Timestamp, 0).unwrap_or_else(|error| {
-        unreachable!("fsp 0 is always valid for a timestamp: {error:?}");
-    });
-    Datum::new_time(time)
 }
 
 /// Go `stmtSummaryByDigestEvicted`: the digests evicted from
@@ -310,8 +301,8 @@ impl StmtSummaryByDigestEvictedElement {
     /// Go `(*stmtSummaryByDigestEvictedElement).toEvictedCountDatum`.
     pub fn to_evicted_count_datum(&self) -> Vec<Datum> {
         vec![
-            timestamp_datum(self.begin_time),
-            timestamp_datum(self.end_time),
+            timestamp_datum(unix_seconds(self.begin_time)),
+            timestamp_datum(unix_seconds(self.end_time)),
             Datum::new_int(self.count),
         ]
     }
@@ -583,8 +574,8 @@ mod tests {
     /// Go's `expectedEvictedCount` row shape.
     fn evicted_count_row(begin_time: i64, end_time: i64, count: i64) -> Vec<Datum> {
         vec![
-            timestamp_datum(begin_time),
-            timestamp_datum(end_time),
+            timestamp_datum(unix_seconds(begin_time)),
+            timestamp_datum(unix_seconds(end_time)),
             Datum::new_int(count),
         ]
     }

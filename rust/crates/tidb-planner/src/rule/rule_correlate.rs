@@ -73,7 +73,7 @@ impl CorrelateSolver {
         let LogicalPlan::Join(join) = &p else {
             return unconverted(p);
         };
-        if !is_semi_join(join.join_type) || !join.prefer_correlate {
+        if !join.join_type.is_semi_join() || !join.prefer_correlate {
             return unconverted(p);
         }
         // A table sample does not reset its sampler when it is opened again.
@@ -197,17 +197,6 @@ impl CorrelateSolver {
             .map_err(|error| PlanError::internal(error.to_string()))?;
         Ok(Some((cond, cor_col)))
     }
-}
-
-/// Go `JoinType.IsSemiJoin()`.
-const fn is_semi_join(join_type: LogicalJoinType) -> bool {
-    matches!(
-        join_type,
-        LogicalJoinType::Semi
-            | LogicalJoinType::AntiSemi
-            | LogicalJoinType::LeftOuterSemi
-            | LogicalJoinType::AntiLeftOuterSemi
-    )
 }
 
 fn has_not_null_flag(column: &Column) -> bool {

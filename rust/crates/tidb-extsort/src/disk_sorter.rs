@@ -1145,7 +1145,7 @@ impl DiskSorter {
             |dir| dir.path().to_path_buf(),
         );
         if owned_directory.is_none() {
-            create_sort_directory(&dirname)?;
+            tidb_goruntime::go_os::mkdir_all(&dirname, 0o755)?;
         }
         let reader_pool = ReaderPool::new(dirname.clone());
         let sorter = Self {
@@ -1470,17 +1470,6 @@ impl DiskSorter {
         }
         writer.close()
     }
-}
-
-fn create_sort_directory(path: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o755);
-    }
-    builder.create(path)
 }
 
 #[derive(Clone, Debug)]

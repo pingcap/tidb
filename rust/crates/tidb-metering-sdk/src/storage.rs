@@ -4,7 +4,7 @@
 use tidb_goruntime::proc::GoBlockOn as _;
 use crate::config::MeteringConfig;
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, OnceLock};
 use tidb_gocontext::Context;
@@ -58,10 +58,7 @@ impl LocalFSProvider {
             base
         });
         if create_dirs {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(permissions)
-                .create(&base_path)
+            tidb_goruntime::go_os::mkdir_all(&base_path, permissions)
                 .map_err(|error| {
                     format!(
                         "failed to create base directory {}: {error}",
@@ -101,10 +98,7 @@ impl ObjectStorageProvider for LocalFSProvider {
         let full = self.build_path(path);
         let parent = full.parent().unwrap_or(Path::new("."));
         if self.create_dirs {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(self.permissions)
-                .create(parent)
+            tidb_goruntime::go_os::mkdir_all(parent, self.permissions)
                 .map_err(|error| {
                     format!("failed to create directory {}: {error}", parent.display())
                 })?;

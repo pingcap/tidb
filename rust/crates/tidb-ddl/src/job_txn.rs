@@ -193,11 +193,7 @@ impl<'a> JobTxn<'a> {
     }
 
     fn read<R>(&mut self, result: Result<R, ClusterCatalogError>) -> tidb_meta::Result<R> {
-        result.map_err(|error| {
-            let message = error.to_string();
-            self.failed.get_or_insert(error);
-            tidb_meta::MetaError::Storage(message)
-        })
+        tidb_infoschema::cluster_catalog::keep_storage_error(&mut self.failed, result)
     }
 
     /// The pairs `inner` returned for `[start, end)` with this step's writes

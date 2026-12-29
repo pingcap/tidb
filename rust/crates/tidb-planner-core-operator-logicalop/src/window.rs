@@ -142,8 +142,10 @@ impl FrameBound {
                     calc_type.clone(),
                 )?;
             }
-            self.update_cmp_funcs_and_cmp_data_type(calc_type.eval_type());
         }
+        use tidb_expr::builtin_compare::{get_accurate_cmp_type, CmpOperand};
+        let cmp_data_type = get_accurate_cmp_type(CmpOperand::of(&self.compare_cols[0]), CmpOperand::of(&self.calc_funcs[0]));
+        self.update_cmp_funcs_and_cmp_data_type(cmp_data_type);
         Ok(())
     }
 

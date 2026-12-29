@@ -1652,6 +1652,16 @@ pub struct CmpOperand<'a> {
 }
 
 impl<'a> CmpOperand<'a> {
+    /// What Go reads from the expression itself.
+    #[must_use]
+    pub fn of(expr: &'a Expression) -> Self {
+        Self {
+            field_type: crate::wrap_cast::type_of(expr),
+            is_constant: matches!(expr, Expression::Constant(_)),
+            is_column: matches!(expr, Expression::Column(_)),
+        }
+    }
+
     /// A non-constant column operand, the shape a scanned column takes.
     #[must_use]
     pub const fn column(field_type: &'a FieldType) -> Self {
@@ -2121,12 +2131,11 @@ impl crate::builtin::FunctionClass for CompareFunctionClass {
 
         self.refine_args(ctx, &mut args)?;
         let operand = |index: usize| CmpOperand {
-            field_type: crate::wrap_cast::type_of(&args[index]),
             // Go's `NewFunction` folds a wholly-constant subtree before
             // `GetAccurateCmpType` sees it; the Rust rewriter keeps that
             // subtree as a scalar node.
             is_constant: crate::constant_fold::folds_to_constant(&args[index]),
-            is_column: matches!(args[index], Expression::Column(_)),
+            ..CmpOperand::of(&args[index])
         };
         let tp = get_accurate_cmp_type(operand(0), operand(1));
 
@@ -2493,14 +2502,8 @@ impl CompareFunc {
 /// As Go's: a comparison type with no comparer.
 #[must_use]
 pub fn get_cmp_function(lhs: &Expression, rhs: &Expression) -> CompareFunc {
-    let (lhs_type, rhs_type) = (crate::wrap_cast::type_of(lhs), crate::wrap_cast::type_of(rhs));
-    let operand = |expr: &Expression, field_type| CmpOperand {
-        field_type,
-        is_constant: matches!(expr, Expression::Constant(_)),
-        is_column: matches!(expr, Expression::Column(_)),
-    };
-    let domain = get_accurate_cmp_type(operand(lhs, &lhs_type), operand(rhs, &rhs_type));
-    let mut collation = lhs_type.collation();
+    let domain = get_accurate_cmp_type(CmpOperand::of(lhs), CmpOperand::of(rhs));
+    let mut collation = crate::wrap_cast::type_of(lhs).collation();
     if domain == EvalType::String {
         collation = crate::collation_derive::check_and_derive_collation_from_exprs(
             "",

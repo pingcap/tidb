@@ -27,19 +27,10 @@
 //! read as one table instead of scattered through the rewrite arms.
 
 use crate::expression::Expression;
+use crate::wrap_cast::set_bin_chs_cln_flag;
 use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_mysql::consts::MaxLongBlobWidth;
 
-
-/// Go `types.SetBinChsClnFlag`: stamp binary charset, collation and flag.
-pub fn set_binary_charset(ft: &mut FieldType) {
-    ft.set_charset_name("binary");
-    // `set_collation_name` resolves the cached `Collation` enum that
-    // `is_binary_string` reads, so naming the collation once is enough; there
-    // is no second call here to keep in sync.
-    ft.set_collation_name("binary");
-    ft.add_flags(tidb_datatype::FieldTypeFlags::BINARY);
-}
 
 /// The result type `CAST(expr AS cast_type)` builds, with its character set
 /// not yet settled (Go `ast.FuncCastExpr.Tp` as the parser leaves it).
@@ -56,7 +47,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             if matches!(cast_type, CastType::Unsigned) {
                 ft.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
             }
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         CastType::Char { len, charset } => {
@@ -70,7 +61,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             // `charset.GetDefaultCollation` (parser.y:9971). The no-clause
             // shape takes the session charset — the recorded boundary here.
             match charset.as_deref() {
-                Some("BINARY") => set_binary_charset(&mut ft),
+                Some("BINARY") => set_bin_chs_cln_flag(&mut ft),
                 Some(name) => {
                     let collation = tidb_charset::get_default_collation(name).ok()?;
                     ft.set_charset_name(name.to_owned());
@@ -90,7 +81,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
                 Some(_) => FieldTypeCode::String,
                 None => FieldTypeCode::VarString,
             });
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             if let Some(len) = len {
                 ft.set_flen(*len);
             }
@@ -102,14 +93,14 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             let mut ft = FieldType::new(FieldTypeCode::NewDecimal);
             ft.set_flen(*flen);
             ft.set_decimal(*scale);
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         CastType::Date => {
             let mut ft = FieldType::new(FieldTypeCode::Date);
             ft.set_flen(10);
             ft.set_decimal(0);
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         CastType::DateTime { fsp } => {
@@ -117,7 +108,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             let mut ft = FieldType::new(FieldTypeCode::Datetime);
             ft.set_flen(if decimal > 0 { 20 + decimal } else { 19 });
             ft.set_decimal(decimal);
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         CastType::Time { fsp } => {
@@ -125,7 +116,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             let mut ft = FieldType::new(FieldTypeCode::Duration);
             ft.set_flen(if decimal > 0 { 11 + decimal } else { 10 });
             ft.set_decimal(decimal);
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         // parser.y `"YEAR"`: TypeYear + the binary charset — the eval type
@@ -137,7 +128,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             let (flen, decimal) = ft.code().get_default_field_length_and_decimal_for_cast();
             ft.set_flen(flen);
             ft.set_decimal(decimal);
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         // parser.y `"DOUBLE"`: TypeDouble + the
@@ -146,7 +137,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             let mut ft = FieldType::new(FieldTypeCode::Double);
             ft.set_flen(22);
             ft.set_decimal(tidb_datatype::UNSPECIFIED_LENGTH);
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         // parser.y `"FLOAT" FloatOpt`: TypeFloat (p <= 24; p >= 25 folds to
@@ -155,13 +146,13 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             let mut ft = FieldType::new(FieldTypeCode::Float);
             ft.set_flen(12);
             ft.set_decimal(tidb_datatype::UNSPECIFIED_LENGTH);
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         CastType::Geometry(name) => {
             let mut ft = FieldType::new(FieldTypeCode::Geometry);
             ft.set_geometry_type(tidb_parser_types::GeometryType::from_name(name)?);
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         // parser.y `"JSON"`: TypeJSON + BinaryFlag|ParseToJSONFlag + the
@@ -339,7 +330,7 @@ pub fn decimal_literal_type(value: &tidb_datatype::Decimal) -> FieldType {
     ft.set_flen_under_limit(value.to_string().chars().count() as i64);
     ft.set_decimal_under_limit(i64::from(value.scale()));
     ft.set_flen_under_limit(ft.flen() + 1);
-    set_binary_charset(&mut ft);
+    set_bin_chs_cln_flag(&mut ft);
     ft.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     ft
 }
@@ -354,7 +345,7 @@ pub fn int_literal_type(printed_len: usize, unsigned: bool) -> FieldType {
     let mut ft = FieldType::new(FieldTypeCode::LongLong);
     ft.set_flen(printed_len as i64);
     ft.set_decimal(0);
-    set_binary_charset(&mut ft);
+    set_bin_chs_cln_flag(&mut ft);
     ft.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     if unsigned {
         ft.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
@@ -368,7 +359,7 @@ pub fn float_literal_type(value: f64) -> FieldType {
     let mut ft = FieldType::new(FieldTypeCode::Double);
     ft.set_flen(tidb_go_strconv::format_float(value, b'f', -1, 64).len() as i64);
     ft.set_decimal(-1);
-    set_binary_charset(&mut ft);
+    set_bin_chs_cln_flag(&mut ft);
     ft.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     ft
 }
@@ -379,7 +370,7 @@ pub fn null_literal_type() -> FieldType {
     let mut ft = FieldType::new(FieldTypeCode::Null);
     ft.set_flen(0);
     ft.set_decimal(0);
-    set_binary_charset(&mut ft);
+    set_bin_chs_cln_flag(&mut ft);
     ft
 }
 
@@ -389,7 +380,7 @@ pub fn bool_literal_type() -> FieldType {
     let mut ft = FieldType::new(FieldTypeCode::LongLong);
     ft.set_flen(1);
     ft.set_decimal(0);
-    set_binary_charset(&mut ft);
+    set_bin_chs_cln_flag(&mut ft);
     ft.add_flags(
         tidb_datatype::FieldTypeFlags::NOT_NULL | tidb_datatype::FieldTypeFlags::IS_BOOLEAN,
     );
@@ -403,7 +394,7 @@ pub fn binary_literal_type(byte_len: usize, unsigned: bool) -> FieldType {
     let mut ft = FieldType::new(FieldTypeCode::VarString);
     ft.set_flen(byte_len as i64 * 3);
     ft.set_decimal(0);
-    set_binary_charset(&mut ft);
+    set_bin_chs_cln_flag(&mut ft);
     ft.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     if unsigned {
         ft.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
@@ -494,7 +485,7 @@ pub(crate) fn date_arithmetic_return_type(unit: &str, args: &[Expression]) -> Op
                     10
                 } + if fsp == 0 { 0 } else { fsp + 1 },
             );
-            set_binary_charset(&mut result);
+            set_bin_chs_cln_flag(&mut result);
         }
         FieldTypeCode::VarString => {
             result.set_flen(29);

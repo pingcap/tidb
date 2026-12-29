@@ -1262,6 +1262,23 @@ pub(crate) struct InternalBindingWriter {
     pub(crate) bindings: Arc<dyn tidb_bindinfo::cluster_binding_seam::ClusterBindings>,
 }
 
+impl InternalBindingWriter {
+    /// The session the binding statements run on.
+    fn bind_info_session(
+        &self,
+    ) -> Result<super::binding_maintenance::BindingRunner, tidb_driver_error::DriverError> {
+        let factory = self.factory.upgrade().ok_or_else(|| {
+            tidb_driver_error::DriverError::unsupported("global binding session factory is stopped")
+        })?;
+        let mut internal_session = factory.open_system_session().map_err(tidb_driver_error::DriverError::from)?;
+        // Go bindinfo's `kv.WithInternalSourceType(ctx, kv.InternalTxnBindInfo)`.
+        internal_session.set_internal_request_source(tidb_kv::INTERNAL_TXN_BIND_INFO);
+        internal_session.set_global_binding_cache(self.bindings.cache());
+        internal_session.enable_privilege_bypass();
+        Ok(super::binding_maintenance::BindingRunner(super::SystemSqlExecutor::new(internal_session)))
+    }
+}
+
 /// Go `bindingAuto`'s session pool: the handle's storage sessions.
 impl tidb_bindinfo::binding_auto::PlanExploreSessionPool for InternalBindingWriter {
     /// A session of its own, not a pooled one, which ends with the call: Go's
@@ -1272,15 +1289,7 @@ impl tidb_bindinfo::binding_auto::PlanExploreSessionPool for InternalBindingWrit
             &mut dyn tidb_bindinfo::binding_auto::PlanExploreSession,
         ) -> Result<(), tidb_driver_error::DriverError>,
     ) -> Result<(), tidb_driver_error::DriverError> {
-        let factory = self.factory.upgrade().ok_or_else(|| {
-            tidb_driver_error::DriverError::unsupported("global binding session factory is stopped")
-        })?;
-        let mut internal_session = factory.open_system_session().map_err(tidb_driver_error::DriverError::from)?;
-        // Go bindinfo's `kv.WithInternalSourceType(ctx, kv.InternalTxnBindInfo)`.
-        internal_session.set_internal_request_source(tidb_kv::INTERNAL_TXN_BIND_INFO);
-        internal_session.set_global_binding_cache(self.bindings.cache());
-        internal_session.enable_privilege_bypass();
-        let mut sctx = super::binding_maintenance::BindingRunner(super::SystemSqlExecutor::new(internal_session));
+        let mut sctx = self.bind_info_session()?;
         body(&mut sctx)
     }
 }
@@ -1315,17 +1324,7 @@ impl crate::binding_arm::GlobalBindingWriter for InternalBindingWriter {
             &dyn tidb_bindinfo::binding_operator::BindingOperatorSession,
         ) -> Result<u64, tidb_driver_error::DriverError>,
     ) -> Result<u64, tidb_driver_error::DriverError> {
-        let factory = self.factory.upgrade().ok_or_else(|| {
-            tidb_driver_error::DriverError::unsupported("global binding session factory is stopped")
-        })?;
-        let mut internal_session = factory
-            .open_system_session()
-            .map_err(tidb_driver_error::DriverError::from)?;
-        // Go bindinfo's `kv.WithInternalSourceType(ctx, kv.InternalTxnBindInfo)`.
-        internal_session.set_internal_request_source(tidb_kv::INTERNAL_TXN_BIND_INFO);
-        internal_session.set_global_binding_cache(self.bindings.cache());
-        internal_session.enable_privilege_bypass();
-        let sctx = super::binding_maintenance::BindingRunner(super::SystemSqlExecutor::new(internal_session));
+        let sctx = self.bind_info_session()?;
         let run = |sql: &str| {
             sctx.0
                 .with_session(|session| session.node_conn().execute_internal(sql).map(drop))

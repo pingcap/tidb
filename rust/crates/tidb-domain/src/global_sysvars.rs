@@ -1639,23 +1639,6 @@ impl tidb_sqlexec::RestrictedSqlExecutor for GlobalVariablesExecutor {
         }
         Err("storeless global variables reader only executes fetchTableValues".into())
     }
-    /// Go `sqlexec.RestrictedSQLExecutor.ExecRestrictedStmt`.
-    fn exec_restricted_stmt(
-        &self,
-        context: &dyn tidb_sqlexec::ExecutionContext,
-        stmt: &tidb_ast::Stmt,
-        options: &[tidb_sqlexec::OptionFuncAlias],
-    ) -> tidb_sqlexec::Result<(
-        Vec<Vec<tidb_datatype::Datum>>,
-        Vec<tidb_resolve::ResultFieldRef>,
-    )> {
-        self.exec_restricted_sql(
-            context,
-            options,
-            std::str::from_utf8(stmt.original_text())?,
-            &[],
-        )
-    }
     /// Go `sqlexec.RestrictedSQLExecutor.ExecRestrictedSQL`.
     fn exec_restricted_sql(
         &self,

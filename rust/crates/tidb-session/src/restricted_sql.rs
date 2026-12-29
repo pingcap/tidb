@@ -272,21 +272,6 @@ impl RestrictedSqlExecutor for SessionRestrictedSql<'_> {
         })
     }
 
-    /// Go `session.ExecRestrictedStmt`.
-    fn exec_restricted_stmt(
-        &self,
-        context: &dyn tidb_sqlexec::ExecutionContext,
-        statement: &tidb_ast::Stmt,
-        options: &[tidb_sqlexec::OptionFuncAlias],
-    ) -> tidb_sqlexec::Result<(Vec<Vec<Datum>>, Vec<tidb_resolve::ResultFieldRef>)> {
-        self.exec_restricted_sql(
-            context,
-            options,
-            std::str::from_utf8(statement.original_text())?,
-            &[],
-        )
-    }
-
     /// Go `session.ExecRestrictedSQL`.
     fn exec_restricted_sql(
         &self,

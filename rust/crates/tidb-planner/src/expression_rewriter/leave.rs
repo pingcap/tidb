@@ -48,8 +48,9 @@ mod fold_mode;
 use fold_mode::FoldModeResolver;
 use tidb_expr::result_type::{
     binary_literal_type, cast_target, decimal_literal_type, int_literal_type,
-    set_binary_charset,
 };
+use tidb_expr::builtin_compare::CmpOperand;
+use tidb_expr::wrap_cast::set_bin_chs_cln_flag;
 
 /// Go `buildSimpleExpr`, the function `expression.BuildSimpleExpr` calls.
 pub fn build_simple_expr(expr: &Expr, resolver: &dyn ColumnResolver) -> Result<Expression, EvalError> {
@@ -295,20 +296,13 @@ fn in_to_expression(
     if left_type.is_some_and(|field| field.code() == FieldTypeCode::Null) {
         return Ok(Expression::Constant(Constant::new_null()));
     }
-    fn operand(expression: &Expression) -> tidb_expr::builtin_compare::CmpOperand<'_> {
-        tidb_expr::builtin_compare::CmpOperand {
-            field_type: expression.static_type().expect("typed IN argument"),
-            is_constant: matches!(expression, Expression::Constant(_)),
-            is_column: matches!(expression, Expression::Column(_)),
-        }
-    }
     let all_same_type = left_type.is_some_and(|field| {
         args[1..].iter().all(|argument| {
             argument.static_type().is_some_and(|other| {
                 other.code() == FieldTypeCode::Null
                     || tidb_expr::builtin_compare::get_accurate_cmp_type(
-                        operand(left),
-                        operand(argument),
+                        CmpOperand::of(left),
+                        CmpOperand::of(argument),
                     ) == field.eval_type()
             })
         })
@@ -329,8 +323,8 @@ fn in_to_expression(
             )?;
             for index in 1..args.len() {
                 let compares_as_string = tidb_expr::builtin_compare::get_accurate_cmp_type(
-                    operand(&args[0]),
-                    operand(&args[index]),
+                    CmpOperand::of(&args[0]),
+                    CmpOperand::of(&args[index]),
                 ) == EvalType::String;
                 if let Some(mut cast) = tidb_expr::simple_expr::build_cast_collation_function(
                     &tidb_expr::builtin::ResolverBuildContext(resolver),
@@ -397,25 +391,8 @@ fn between_to_expression(
         &operands,
     )?;
     let [value, low, high] = operands;
-    let accurate = |left: &Expression, right: &Expression| match (
-        left.static_type(),
-        right.static_type(),
-    ) {
-        (Some(left_type), Some(right_type)) => {
-            tidb_expr::builtin_compare::get_accurate_cmp_type(
-                tidb_expr::builtin_compare::CmpOperand {
-                    field_type: left_type,
-                    is_constant: matches!(left, Expression::Constant(_)),
-                    is_column: matches!(left, Expression::Column(_)),
-                },
-                tidb_expr::builtin_compare::CmpOperand {
-                    field_type: right_type,
-                    is_constant: matches!(right, Expression::Constant(_)),
-                    is_column: matches!(right, Expression::Column(_)),
-                },
-            )
-        }
-        _ => EvalType::Int,
+    let accurate = |left: &Expression, right: &Expression| {
+        tidb_expr::builtin_compare::get_accurate_cmp_type(CmpOperand::of(left), CmpOperand::of(right))
     };
     let enum_or_set_real_type_is_str =
         accurate(&value, &low) != EvalType::Int && accurate(&value, &high) != EvalType::Int;
@@ -1031,11 +1008,11 @@ fn resolved_cast_target(
     // `TypeVarString`.
     if matches!(cast.style, tidb_ast::CastStyle::BinaryOperator) {
         ret_type = FieldType::new(FieldTypeCode::String);
-        set_binary_charset(&mut ret_type);
+        set_bin_chs_cln_flag(&mut ret_type);
     }
     if let tidb_ast::CastType::Char { charset, .. } = &cast.cast_type {
         match charset.as_deref() {
-            Some("BINARY" | "binary") => set_binary_charset(&mut ret_type),
+            Some("BINARY" | "binary") => set_bin_chs_cln_flag(&mut ret_type),
             Some(charset) => {
                 let charset = tidb_charset::Charset::from_name(charset)
                     .ok_or(EvalError::Unsupported("unknown CAST character set"))?;
@@ -1118,7 +1095,7 @@ fn rewrite_json_sum_crc32(
         }
     }
     let mut ret_type = FieldType::new(FieldTypeCode::LongLong);
-    tidb_expr::result_type::set_binary_charset(&mut ret_type);
+    tidb_expr::wrap_cast::set_bin_chs_cln_flag(&mut ret_type);
     // Go `newBaseBuiltinFunc(ctx, c.funcName, args, c.tp)`.
     let f = tidb_expr::builtin::new_base_builtin_func(
         &tidb_expr::builtin::ResolverBuildContext(resolver),

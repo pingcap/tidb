@@ -35,7 +35,7 @@ use tidb_ast::{
     Expr, FrameBound as AstFrameBound, FrameKind, OrderItem, QueryStmt, Stmt, WindowDef,
     WindowFrame as AstWindowFrame, WindowSpec,
 };
-use tidb_datatype::{EvalType, FieldType, FieldTypeCode, UNSPECIFIED_LENGTH};
+use tidb_datatype::{FieldType, FieldTypeCode, UNSPECIFIED_LENGTH};
 use tidb_expr::column::Column;
 use tidb_sessionctx::StmtContext;
 
@@ -43,7 +43,7 @@ use tidb_infoschema::table_source::TableSource;
 use tidb_infoschema::table_source::SourceTable;
 use tidb_infoschema::table_source::SourceColumn;
 use super::window::{
-    all_by_items, bound_type_of, cmp_func_token, cmp_type_for_same_field_type, compare_items,
+    all_by_items, bound_type_of, compare_items,
     un_bounded, merge_window_spec, spec_equal, window_name, NamedWindowSpec,
 };
 use super::PlanBuilder;
@@ -886,48 +886,19 @@ fn test_bound_predicates_classify_every_ast_bound() {
 }
 
 #[test]
-fn test_cmp_type_for_a_datetime_order_key_is_real_like_gos() {
-    // TRANSCREATED by case analysis over `getBaseCmpType`
-    // (`builtin_compare.go:1470`): a DATETIME/DATETIME pair matches none of
-    // the string, int, decimal or year-vs-date arms and falls through to
-    // `return types.ETReal`, and no override in `GetAccurateCmpType` rescues
-    // it because every override needs a CONSTANT on one side. Reproduced, not
-    // repaired.
-    assert_eq!(cmp_type_for_same_field_type(&datetime()), EvalType::Real);
-    assert_eq!(cmp_func_token(EvalType::Real), "CompareReal");
-
-    assert_eq!(cmp_type_for_same_field_type(&bigint()), EvalType::Int);
-    assert_eq!(cmp_type_for_same_field_type(&varchar(10)), EvalType::String);
-    assert_eq!(
-        cmp_type_for_same_field_type(&FieldType::new(FieldTypeCode::NewDecimal)),
-        EvalType::Decimal
+fn test_a_range_frame_over_a_datetime_key_compares_as_datetime() {
+    // Go `GetAccurateCmpType`: two DATETIMEs are string kinds, and a time
+    // among them makes the comparison one of their own type.
+    use tidb_planner_core_operator_logicalop::window::RangeCmpDataType;
+    let window = only_window(
+        "SELECT SUM(a) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) FROM t",
     );
-    assert_eq!(
-        cmp_type_for_same_field_type(&FieldType::new(FieldTypeCode::Duration)),
-        EvalType::Duration
-    );
-    assert_eq!(
-        cmp_type_for_same_field_type(&FieldType::new(FieldTypeCode::Double)),
-        EvalType::Real
-    );
-    // ENUM's own `EvalType` is `ETString`, and `getBaseCmpType`'s FIRST arm
-    // (`lhs.IsStringKind() && rhs.IsStringKind()`) fires before the
-    // `lft.Hybrid()` arm can — so an ENUM pair compares as a STRING, not as
-    // the integer its storage suggests. BIT, whose `EvalType` is `ETInt`,
-    // does take the hybrid arm.
-    assert_eq!(
-        cmp_type_for_same_field_type(&FieldType::new(FieldTypeCode::Enum)),
-        EvalType::String
-    );
-    assert_eq!(
-        cmp_type_for_same_field_type(&FieldType::new(FieldTypeCode::Bit)),
-        EvalType::Int
-    );
-    // Both `TypeUnspecified` -> `ETString`, the first arm of `getBaseCmpType`.
-    assert_eq!(
-        cmp_type_for_same_field_type(&FieldType::new(FieldTypeCode::Unspecified)),
-        EvalType::String
-    );
+    let frame = window.frame.as_ref().expect("an explicit frame");
+    let start = frame.start.as_ref().expect("a start bound");
+    assert_eq!(start.cmp_data_type, RangeCmpDataType::DateTime);
+    assert_eq!(start.cmp_func_tokens, ["CompareTime"]);
+    let end = frame.end.as_ref().expect("an end bound");
+    assert_eq!(end.cmp_func_tokens, ["CompareTime"]);
 }
 
 #[test]

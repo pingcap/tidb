@@ -2,7 +2,6 @@
 //! engines, encoders and parsers one import of one table runs on, over the
 //! local backend.
 
-use std::os::unix::fs::DirBuilderExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -155,7 +154,7 @@ pub fn prepare_sort_dir(
             std::fs::remove_file(&import_dir).map_err(|err| err.to_string())?;
         }
         e.logger.info("import dir not exists, create it", &[import_dir_field.clone()]);
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&import_dir).map_err(|err| {
+        tidb_goruntime::go_os::mkdir_all(&import_dir, 0o700).map_err(|err| {
             e.logger.error("failed to make dir", &[import_dir_field, tidb_logutil::zap_error(&err)]);
             err.to_string()
         })?;

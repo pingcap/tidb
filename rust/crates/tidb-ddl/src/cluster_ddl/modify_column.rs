@@ -2563,12 +2563,6 @@ fn analyze_state(job: &Job) -> i8 {
         })
 }
 
-fn set_analyze_state(job: &Job, state: i8) {
-    if let Some(meta) = &job.reorg_meta {
-        meta.write().analyze_state = state;
-    }
-}
-
 /// Go `reorderChangingIdx`: the changing indexes in the old indexes' order.
 fn reorder_changing_idx(old: &[GoShared<IndexInfo>], changing: &mut [GoShared<IndexInfo>]) {
     let by_origin: Vec<(String, GoShared<IndexInfo>)> = changing
@@ -2939,9 +2933,9 @@ fn do_modify_column_index_reorg(
                 if active.job.multi_schema_info.is_none()
                     && super::analyze::check_need_analyze(&active.job, &target.info)
                 {
-                    set_analyze_state(&active.job, tidb_model::reorg::analyze_state::RUNNING);
+                    super::analyze::set_analyze_state(&active.job, tidb_model::reorg::analyze_state::RUNNING);
                 } else {
-                    set_analyze_state(&active.job, tidb_model::reorg::analyze_state::SKIPPED);
+                    super::analyze::set_analyze_state(&active.job, tidb_model::reorg::analyze_state::SKIPPED);
                     check_and_mark_non_revertible(&mut active.job);
                 }
                 return Ok(with_args(
@@ -3248,9 +3242,9 @@ fn do_modify_column_type_with_data(
                 if active.job.multi_schema_info.is_none()
                     && super::analyze::check_need_analyze(&active.job, &target.info)
                 {
-                    set_analyze_state(&active.job, tidb_model::reorg::analyze_state::RUNNING);
+                    super::analyze::set_analyze_state(&active.job, tidb_model::reorg::analyze_state::RUNNING);
                 } else {
-                    set_analyze_state(&active.job, tidb_model::reorg::analyze_state::SKIPPED);
+                    super::analyze::set_analyze_state(&active.job, tidb_model::reorg::analyze_state::SKIPPED);
                     check_and_mark_non_revertible(&mut active.job);
                 }
                 return Ok(with_args(

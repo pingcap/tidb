@@ -86,14 +86,6 @@
 //!   (`:3101`). Aggregates in window expressions are carried by auxiliary
 //!   select fields and Column markers, matching `windowAggMap` positions.
 //!   The auxiliary-subquery-field machinery remains a boundary.
-//! * `expression.GetCmpFunction` / `expression.GetAccurateCmpType`
-//!   (`builtin_compare.go:1489` / `:1420`). Not transcreated. Every call this
-//!   stage makes compares two expressions of the SAME `FieldType` — `(col,
-//!   col)` for a `RANGE CURRENT ROW` bound, and `(col, calcFunc)` for an
-//!   explicit one, where `NewFunctionBase` was handed `col.RetType`. For that
-//!   case `GetAccurateCmpType` reduces to a pure function of the one field
-//!   type, which is [`cmp_type_for_same_field_type`]; it is not a general
-//!   stand-in and takes ONE type for that reason.
 //! * `ast.Groups` (`checkOriginWindowSpec`'s `ErrNotSupportedYet("GROUPS")`).
 //!   [`tidb_ast::FrameKind`] has only `Rows` and `Range`, so a `GROUPS` frame
 //!   is unrepresentable and the check is vacuous rather than omitted.
@@ -115,6 +107,7 @@ use tidb_ast::{
 };
 use tidb_datatype::{EvalType, FieldName, FieldType, FieldTypeCode};
 use tidb_expression_aggregation::{need_frame, use_default_frame, WindowFuncDesc};
+use tidb_expr::builtin_compare::{get_accurate_cmp_type, CmpOperand};
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::get_uint64_from_constant;
 use tidb_expr::expression::Expression;
@@ -489,65 +482,6 @@ pub fn sort_window_specs(arena: &SpecArena, ordered: &[SpecId]) -> Vec<SpecId> {
         }
     });
     windows
-}
-
-// ***** GetAccurateCmpType, for the one shape this stage needs *****
-
-/// Go `expression.GetAccurateCmpType(ctx, lhs, rhs)`
-/// (`builtin_compare.go:1420`) SPECIALISED to `lhs` and `rhs` of the SAME
-/// `FieldType`, which is the only shape a window frame bound produces; see
-/// section 3.
-///
-/// Go's `getBaseCmpType` falls through to `ETReal` for a `DATETIME` /
-/// `TIMESTAMP` / `DATE` pair — none of the string, int, decimal or
-/// year-vs-date arms matches — and no override in `GetAccurateCmpType`
-/// rescues it, because both the `ETString`-and-time arm and the
-/// temporal-column-vs-constant arm require a constant on one side. A `RANGE`
-/// frame over a datetime `ORDER BY` key therefore compares as REAL. That is a
-/// Go quirk visible through the built `FrameBound`, and it is reproduced here
-/// rather than repaired.
-#[must_use]
-pub fn cmp_type_for_same_field_type(field_type: &FieldType) -> EvalType {
-    let code = field_type.code();
-    let eval_type = field_type.eval_type();
-    // `lft.GetType() == rft.GetType() == TypeUnspecified` -> `ETString`.
-    if code == FieldTypeCode::Unspecified {
-        return EvalType::String;
-    }
-    if eval_type == EvalType::VectorFloat32 {
-        return EvalType::VectorFloat32;
-    }
-    if code == FieldTypeCode::Json {
-        return EvalType::Json;
-    }
-    // `lhs.IsStringKind() && rhs.IsStringKind()` -> `ETString`; a string-kind
-    // field type is never `IsTypeTime`, so the time override cannot fire.
-    if matches!(eval_type, EvalType::String | EvalType::Json) {
-        return EvalType::String;
-    }
-    // `(lhs == ETInt || lft.Hybrid()) && (rhs == ETInt || rft.Hybrid())`.
-    if eval_type == EvalType::Int || is_hybrid(code) {
-        return EvalType::Int;
-    }
-    if eval_type == EvalType::Decimal {
-        return EvalType::Decimal;
-    }
-    // `lhsFieldType.GetType() == TypeDuration && rhs likewise` -> `ETDuration`.
-    if code == FieldTypeCode::Duration {
-        return EvalType::Duration;
-    }
-    // Everything left — REAL, DOUBLE, FLOAT, and the temporal-with-date types
-    // — takes `getBaseCmpType`'s trailing `return types.ETReal`.
-    EvalType::Real
-}
-
-/// Go `types.FieldType.Hybrid()`: the types stored as an integer but printed
-/// as a string.
-const fn is_hybrid(code: FieldTypeCode) -> bool {
-    matches!(
-        code,
-        FieldTypeCode::Enum | FieldTypeCode::Bit | FieldTypeCode::Set
-    )
 }
 
 /// Go `expression.GetCmpFunction`'s RESULT identity
@@ -1168,11 +1102,9 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         built.cmp_func_tokens = Vec::with_capacity(order_by.len());
         if built.bound_type == BoundType::CurrentRow {
             for item in order_by {
-                let eval_type = item
-                    .col
-                    .get_static_type()
-                    .map_or(EvalType::Real, cmp_type_for_same_field_type);
-                built.calc_funcs.push(Expression::Column(item.col.clone()));
+                let col = Expression::Column(item.col.clone());
+                let eval_type = get_accurate_cmp_type(CmpOperand::of(&col), CmpOperand::of(&col));
+                built.calc_funcs.push(col);
                 built
                     .cmp_func_tokens
                     .push(cmp_func_token(eval_type).to_owned());
@@ -1296,11 +1228,10 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             (None, false) => "plus",
         };
         let calc = new_function_base(self.ctx, func_name, ret_type.clone(), args)?;
+        let cmp_data_type = get_accurate_cmp_type(CmpOperand::of(&Expression::Column(col)), CmpOperand::of(&calc));
         built.calc_funcs.push(calc);
         built.cmp_func_tokens.push(String::new());
-        // Go `GetAccurateCmpType(col, bound.CalcFuncs[0])`; the calc function
-        // was built WITH `col.RetType`, so both sides carry one field type.
-        built.update_cmp_funcs_and_cmp_data_type(cmp_type_for_same_field_type(&ret_type));
+        built.update_cmp_funcs_and_cmp_data_type(cmp_data_type);
         Ok(built)
     }
 

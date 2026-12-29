@@ -21,7 +21,6 @@ use serde_json::value::RawValue;
 use tidb_terror::{TerrorCode, TerrorError};
 
 use tidb_goruntime::go_runtime::GoSliceElementLayout;
-use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::job::{
     HistoryInfo, InvolvingSchemaInfo, Job, JobMeta, JobPauseReason, JobResumeReason,
     MultiSchemaInfo, PersistedRawJson, SubJob, TimeZoneLocation, TraceInfo,
@@ -50,27 +49,6 @@ impl<'de> DeserializeSeed<'de> for RawMessageSeed<'_> {
         let raw = <&RawValue>::deserialize(deserializer)?;
         let destination = self.0.get_or_insert_with(PersistedRawJson::default);
         destination.replace_unmarshal_json(raw.get().as_bytes().to_vec());
-        Ok(())
-    }
-}
-
-struct SharedBytesSeed<'a>(&'a mut GoSharedSlice<u8>);
-
-impl<'de> DeserializeSeed<'de> for SharedBytesSeed<'_> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        match Option::<String>::deserialize(deserializer)? {
-            None => *self.0 = GoSharedSlice::default(),
-            Some(text) => {
-                let (bytes, capacity) =
-                    crate::serde_helpers::go_bytes::decode_with_capacity(&text)?;
-                *self.0 = GoSharedSlice::from_vec_with_capacity(bytes, capacity);
-            }
-        }
         Ok(())
     }
 }
@@ -127,7 +105,7 @@ impl_go_json_merge_object!(TraceInfo, destination, map, key, {
     if go_json_field_matches(&key, "session_alias") {
         map.next_value_seed(NullNoopSeed(&mut destination.session_alias))?;
     } else if go_json_field_matches(&key, "trace_id") {
-        map.next_value_seed(SharedBytesSeed(&mut destination.trace_id))?;
+        map.next_value_seed(crate::serde_helpers::go_shared_bytes::SharedBytesSeed(&mut destination.trace_id))?;
     } else if go_json_field_matches(&key, "connection_id") {
         map.next_value_seed(NullNoopSeed(&mut destination.connection_id))?;
     } else {

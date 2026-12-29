@@ -168,6 +168,19 @@ pub fn stored_table_info_json(info: &TableInfo) -> Result<Vec<u8>, String> {
     tidb_meta::value::serialize_table_info(info).map_err(|error| error.to_string())
 }
 
+/// Keeps the first storage error of a meta transaction in `failed`, for its
+/// owner to return as it is; the meta reader sees its text.
+pub fn keep_storage_error<R>(
+    failed: &mut Option<ClusterCatalogError>,
+    result: Result<R, ClusterCatalogError>,
+) -> tidb_meta::Result<R> {
+    result.map_err(|error| {
+        let message = error.to_string();
+        failed.get_or_insert(error);
+        tidb_meta::MetaError::Storage(message)
+    })
+}
+
 /// Go `meta.NewReader(snapshot)`'s transaction: the snapshot as the raw
 /// transaction `meta.Mutator` decodes through, read-only. A snapshot read
 /// that fails keeps its own error (`failed`), so a storage error with a SQL
@@ -180,11 +193,7 @@ pub struct MetaReadView<'a, S: ?Sized> {
 
 impl<S: MetaSnapshot + ?Sized> MetaReadView<'_, S> {
     fn read<R>(&mut self, result: Result<R, ClusterCatalogError>) -> tidb_meta::Result<R> {
-        result.map_err(|error| {
-            let message = error.to_string();
-            self.failed.get_or_insert(error);
-            tidb_meta::MetaError::Storage(message)
-        })
+        keep_storage_error(&mut self.failed, result)
     }
 }
 

@@ -202,7 +202,7 @@ impl HeapProfileCollector {
         let start_time = (self.now)();
         self.trigger.last_capture_at = Some(start_time);
         self.trigger.last_capture_threshold = threshold;
-        let Ok(temporary) = create_private_dir(&self.dir).and_then(|()| TemporaryFile::create(&self.dir, "heap-profile"))
+        let Ok(temporary) = tidb_goruntime::go_os::mkdir_all(&self.dir, 0o750).and_then(|()| TemporaryFile::create(&self.dir, "heap-profile"))
         else {
             return false;
         };
@@ -264,15 +264,6 @@ impl HeapProfileCollector {
             }
         }
     }
-}
-
-/// Go `os.MkdirAll(dir, 0750)`.
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o750);
-    builder.create(dir)
 }
 
 /// Go `os.CreateTemp` with mode 0600, removed unless it is kept.

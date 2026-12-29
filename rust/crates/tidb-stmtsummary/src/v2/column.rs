@@ -151,10 +151,10 @@ pub(crate) fn timestamp_datum<TZ: TimeZone>(instant: DateTime<TZ>) -> Datum {
 }
 
 /// Go `time.Unix(seconds, 0).In(loc)`.
-fn unix_seconds_in(seconds: i64, tz: SessionTimeZone) -> DateTime<SessionTimeZone> {
+pub(crate) fn unix_seconds_in(seconds: i64, tz: &SessionTimeZone) -> DateTime<SessionTimeZone> {
     DateTime::from_timestamp(seconds, 0)
         .unwrap_or_else(|| DateTime::from_timestamp_nanos(0))
-        .with_timezone(&tz)
+        .with_timezone(tz)
 }
 
 /// Go `columnFactoryMap`.
@@ -169,10 +169,10 @@ pub fn column_factory(name: &str) -> Option<ColumnFactory> {
             |info, _| Datum::new_string_datum(info.instance_addr().as_bytes())
         }
         SUMMARY_BEGIN_TIME_STR => {
-            |info, record| timestamp_datum(unix_seconds_in(record.begin, info.time_location()))
+            |info, record| timestamp_datum(unix_seconds_in(record.begin, &info.time_location()))
         }
         SUMMARY_END_TIME_STR => {
-            |info, record| timestamp_datum(unix_seconds_in(record.end, info.time_location()))
+            |info, record| timestamp_datum(unix_seconds_in(record.end, &info.time_location()))
         }
         STMT_TYPE_STR => |_, record| Datum::new_string_datum(record.stmt_type.as_bytes()),
         SCHEMA_NAME_STR => |_, record| opt_string_datum(convert_empty_to_nil(&record.schema_name)),

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use tidb_goruntime::go_os::mkdir_all;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -62,7 +63,7 @@ pub fn initialize_temp_dir() -> io::Result<()> {
 fn initialize_temp_dir_locked(lock: &mut Option<TempDirLock>) -> io::Result<()> {
     let temp_dir = configured_temp_dir();
     if !temp_dir.exists() {
-        create_dir_all_0750(&temp_dir)?;
+        mkdir_all(&temp_dir, 0o750)?;
     }
 
     let lock_path = temp_dir.join(LOCK_FILE);
@@ -124,20 +125,9 @@ pub fn clean_up() {
 /// Go `CheckAndCreateDir`.
 pub fn check_and_create_dir(path: &Path) -> io::Result<()> {
     if !path.exists() {
-        create_dir_all_0750(path)?;
+        mkdir_all(path, 0o750)?;
     }
     Ok(())
-}
-
-fn create_dir_all_0750(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o750);
-    }
-    builder.create(path)
 }
 
 fn open_lock_file(path: &Path) -> io::Result<File> {

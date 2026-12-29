@@ -19,12 +19,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
-use chrono::{DateTime, TimeZone};
-use tidb_datatype::{from_go_time, Datum, SessionTimeZone, Time, TimeType};
+use tidb_datatype::{Datum, SessionTimeZone};
 use tidb_hack::raw_bytes::str_to_bytes;
 use tidb_model::ColumnInfo;
 use tidb_parser::auth::UserIdentity;
 
+use crate::v2::column::{timestamp_datum, unix_seconds_in};
 use crate::statement_summary::{
     avg_float, avg_float_4_uint, avg_int, avg_sum_float, convert_empty_to_nil, format_backoff_types,
     StmtSummaryByDigest, StmtSummaryByDigestElement, StmtSummaryByDigestMap, StmtSummaryStats,
@@ -743,23 +743,6 @@ fn opt_string_datum(value: Option<&str>) -> Datum {
 /// Go `types.NewDatum(bool)`: `SetInt64(1)` or `SetInt64(0)`.
 fn bool_datum(value: bool) -> Datum {
     Datum::new_int(i64::from(value))
-}
-
-/// Go `types.NewTime(types.FromGoTime(t.In(reader.tz)), mysql.TypeTimestamp, 0)`.
-fn timestamp_datum<TZ: TimeZone>(instant: DateTime<TZ>) -> Datum {
-    let core = from_go_time(instant);
-    // Go's `NewTime` cannot fail; fsp 0 is always a valid fsp here.
-    let time = Time::new(core, TimeType::Timestamp, 0).unwrap_or_else(|error| {
-        unreachable!("fsp 0 is always valid for a timestamp: {error:?}");
-    });
-    Datum::new_time(time)
-}
-
-/// Go `time.Unix(seconds, 0).In(tz)`.
-fn unix_seconds_in(seconds: i64, tz: &SessionTimeZone) -> DateTime<SessionTimeZone> {
-    DateTime::from_timestamp(seconds, 0)
-        .unwrap_or_else(|| DateTime::from_timestamp_nanos(0))
-        .with_timezone(tz)
 }
 
 /// The element a column factory needs, which Go dereferences without a nil

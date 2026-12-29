@@ -210,13 +210,15 @@ pub trait RestrictedSqlExecutor: Send + Sync {
         arguments: &[SqlArg<'_>],
     ) -> Result<Stmt>;
 
-    /// Go `ExecRestrictedStmt`.
+    /// Go `ExecRestrictedStmt`: a statement runs from its text.
     fn exec_restricted_stmt(
         &self,
         context: &dyn ExecutionContext,
         statement: &Stmt,
         options: &[OptionFuncAlias],
-    ) -> Result<(Vec<Vec<Datum>>, Vec<ResultFieldRef>)>;
+    ) -> Result<(Vec<Vec<Datum>>, Vec<ResultFieldRef>)> {
+        self.exec_restricted_sql(context, options, std::str::from_utf8(statement.original_text())?, &[])
+    }
 
     /// Go `ExecRestrictedSQL`.
     fn exec_restricted_sql(

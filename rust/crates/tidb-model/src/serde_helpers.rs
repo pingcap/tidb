@@ -1593,6 +1593,18 @@ pub mod go_shared_bytes {
         let (bytes, capacity) = super::go_bytes::decode_with_capacity(&text)?;
         Ok(GoSharedSlice::from_vec_with_capacity(bytes, capacity))
     }
+
+    /// Decodes into a `[]byte` field, which `null` empties.
+    pub struct SharedBytesSeed<'a>(pub &'a mut GoSharedSlice<u8>);
+
+    impl<'de> serde::de::DeserializeSeed<'de> for SharedBytesSeed<'_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            *self.0 = deserialize(deserializer)?;
+            Ok(())
+        }
+    }
 }
 
 /// Reproduces `encoding/json`'s float formatting, which `serde_json` does not:
