@@ -298,14 +298,11 @@ maps.
   - Then typed sysvars behind one copy-on-write `Arc`, one family per slice,
     with a sysbench ladder before and after.
 - [ ] E3 One `ExecuteStmt`/`Compile`:
-  - Go's one `ExecStmt` is still two types: `identity::CompiledStmt` (a
-    statement that is no query or DML, handed from the node's compile to its
-    executor) and `dispatch::ExecStmt` (`Session::compile`'s query or write).
-    Join them.
-  - A prepared SELECT whose plan is cached opens through
-    `prepare_cached_select_execution`, beside `open_cached_plan`.
-  - One `execute_stmt` in `executeStmtImpl` order; the node's `run_statement`
-    keeps connection-level work only.
+  - Go's one `ExecStmt` stays two types: `identity::CompiledStmt` (a statement
+    that is no query or DML) and `dispatch::ExecStmt` (a query or write). They
+    share no field but the plan, and no function takes both.
+  - The node's `run_statement` follows `executeStmtImpl`'s order; the client's
+    file request and the body of a text EXECUTE are still decided in it.
   - Done: a text EXECUTE and `COM_STMT_EXECUTE` are one `PreparedExecution`
     (`execute_prepared.rs`) inside the statement lifecycle of every statement.
 - [ ] E4 One `planner.Optimize` entry. Done: a query (`optimize_query_stmt`) and a write (`optimize_dml`, `optimize_insert`) are planned by one function each, for a text statement, a plan-cache miss and EXPLAIN. Left: `optimize_stmt` (SHOW, IMPORT's query, ADMIN SHOW DDL JOBS) and one entry over the three, all over one `PlanState`.

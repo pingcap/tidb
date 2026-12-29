@@ -1,0 +1,28 @@
+## a_refused_statement_is_not_part_of_the_transaction
+create table t(a int primary key, b int)
+insert into t values (1,1)
+begin
+select b from t where a = 1
+=> RS 1
+import into t from '/tmp/none.csv'
+=> ERR 1105 cannot run IMPORT INTO in explicit transaction
+select row_count()
+=> RS 0
+import into t from '/tmp/none.csv'
+=> ERR 1105 cannot run IMPORT INTO in explicit transaction
+show warnings
+=> RS Error|1105|cannot run IMPORT INTO in explicit transaction
+select all_sql_digests from information_schema.tidb_trx
+=> RS ["e6f07d43b5c21db0fbb9a31feac2dc599787763393dd5acbfad80e247eb02ad5","adaafa1f051648b667844976b38809f565618a6d846c2a066e3b46bf3cd0612b","33cc5dc10c2e4609204d8273a2e9fc5a733efd67a94e8a4c558391074da40340","6dae78acc59b87b958827719ab2647a96cbb99771d3c3dac06e1cbf748ed081e","d3c1853b5fdc94e8568f9ad0447275b3a79caf615347368708ff77c79a28b8b6"]
+update t set b = 2 where a = 1
+import into t from '/tmp/none.csv'
+=> ERR 1105 cannot run IMPORT INTO in explicit transaction
+select row_count()
+=> RS 0
+prepare p from 'import into t from ?'
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 20 near "?" 
+select all_sql_digests from information_schema.tidb_trx
+=> RS ["e6f07d43b5c21db0fbb9a31feac2dc599787763393dd5acbfad80e247eb02ad5","adaafa1f051648b667844976b38809f565618a6d846c2a066e3b46bf3cd0612b","33cc5dc10c2e4609204d8273a2e9fc5a733efd67a94e8a4c558391074da40340","6dae78acc59b87b958827719ab2647a96cbb99771d3c3dac06e1cbf748ed081e","d3c1853b5fdc94e8568f9ad0447275b3a79caf615347368708ff77c79a28b8b6","3b491f15bc52ff182a37547ba0ccb3103f658e6d7935303836017fbf5cc0c75c","33cc5dc10c2e4609204d8273a2e9fc5a733efd67a94e8a4c558391074da40340","488f097dc814ff12bcd7b24ece16c4fdfd3dbb5e6f041eb3f7be9a225fafa2c8","d3c1853b5fdc94e8568f9ad0447275b3a79caf615347368708ff77c79a28b8b6"]
+commit
+select b from t
+=> RS 2

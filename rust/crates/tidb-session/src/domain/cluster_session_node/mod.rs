@@ -1995,14 +1995,19 @@ impl<'s> ClusterServerSession<'s> {
         self.session.decide_autocommit_statement_txn_mode(stmt);
         self.node.parked_local_infile = None;
         self.session.clear_local_infile();
+        // Go `ExecuteStmt` checks the statement before its `onStmtStart`: a
+        // refused one is no statement of the transaction.
+        if let Err(error) = self.validate_statement(stmt) {
+            self.session.classify_statement(stmt);
+            self.session.record_compile_failure_row_count();
+            if record_failure {
+                self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
+            }
+            return Err(error);
+        }
         // Go `LoadDataExec` / `LoadStatsExec`: the statement runs far enough
         // to be admitted, then parks its file request on the session.
         if let Some(path) = self.local_infile_path_parsed(sql, stmt)? {
-            // Go `ExecuteStmt`'s `validateStatementReadOnlyInStaleness`
-            // refuses the LOAD DATA before its executor asks for the file.
-            self.session
-                .validate_statement_read_only_in_staleness(stmt)
-                .map_err(MysqlError::from)?;
             self.session
                 .validate_statement_read_only_mode(stmt)
                 .map_err(MysqlError::from)?;
@@ -2438,25 +2443,21 @@ impl<'s> ClusterServerSession<'s> {
         self.lifecycle().on_provider_stmt_start(stmt)
     }
 
+    /// Go `ExecuteStmt`'s `validateStatementInTxn` and
+    /// `validateStatementReadOnlyInStaleness`. The first asks `vars.InTxn()`:
+    /// a BEGIN, or an autocommit-off transaction once it activated -- not one
+    /// a statement that read nothing left pending.
+    fn validate_statement(&self, stmt: &Stmt) -> Result<(), MysqlError> {
+        self.session
+            .validate_statement_in_txn(stmt, self.session.server_status_in_trans())
+            .and_then(|()| self.session.validate_statement_read_only_in_staleness(stmt))
+            .map_err(MysqlError::from)
+    }
+
     /// Go `executor.Compiler.Compile` as this node runs it: the plan kind
     /// that decides which executor runs the statement, as Go's
-    /// `executorBuilder.build` switches on the plan's type. Preceded by
-    /// `ExecuteStmt`'s `validateStatementReadOnlyInStaleness`
-    /// (`session.go:2485`), and starts with `checkSEMStmt`, as Go's
-    /// `PlanBuilder.Build` does for every statement.
+    /// `executorBuilder.build` switches on the plan's type.
     fn compile(&mut self, sql: &str, stmt: &Stmt) -> Result<(CompiledStatement, Option<Box<CompiledStmt>>), MysqlError> {
-        // Go `validateStatementInTxn` asks `vars.InTxn()`: a BEGIN, or an
-        // autocommit-off transaction once it activated -- not one a
-        // statement that read nothing left pending.
-        let in_txn = self.session.server_status_in_trans();
-        self
-            .session
-            .validate_statement_in_txn(stmt, in_txn)
-            .map_err(MysqlError::from)?;
-        self
-            .session
-            .validate_statement_read_only_in_staleness(stmt)
-            .map_err(MysqlError::from)?;
         self.compile_validated(sql, stmt).map_err(|error| {
             self.session.log_compile_failure(sql, &(&error).into());
             self.redact_exec_error(error)
